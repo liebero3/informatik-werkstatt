@@ -40,7 +40,7 @@ export const DEFAULT_MPL2_PROD_PACKAGES: ReadonlySet<string> = new Set([
  * binding packages (`lightningcss-<os>-<arch>`).
  */
 export const DEFAULT_MPL2_DEV_ONLY_PATTERNS: readonly RegExp[] = [
-  /^lightningcss(?:-[a-z0-9-]+)?$/,
+  /^lightningcss(?:-(?:linux|darwin|win32|freebsd|android)-(?:x64|arm64|arm|ia32)(?:-(?:gnu|musl|msvc|eabi))?)?$/,
 ];
 
 /**
@@ -318,8 +318,10 @@ export function collectPackageRecords(
   prodLicensesJson: PnpmLicensesJson,
 ): PackageLicenseRecord[] {
   const prodKeys = new Set<string>();
+  const prodNames = new Set<string>();
   for (const entries of Object.values(prodLicensesJson)) {
     for (const entry of entries) {
+      prodNames.add(entry.name);
       const versions = entry.versions ?? [];
       if (versions.length === 0) {
         prodKeys.add(entry.name);
@@ -337,9 +339,10 @@ export function collectPackageRecords(
       const versions = entry.versions ?? [];
       const license = (entry.license ?? licenseKey).trim();
       const isProd =
-        versions.length === 0
+        prodNames.has(entry.name) ||
+        (versions.length === 0
           ? prodKeys.has(entry.name)
-          : versions.some((v) => prodKeys.has(`${entry.name}@${v}`));
+          : versions.some((v) => prodKeys.has(`${entry.name}@${v}`)));
       records.push({
         name: entry.name,
         versions,
@@ -423,6 +426,14 @@ function main(): void {
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([lic, count]) => `${lic}=${count}`)
     .join(", ");
+
+  if (audit.checkedCount === 0) {
+    console.error(
+      "[license-gate] FAILED: 0 packages were inspected from 'pnpm licenses list --json' (fail-closed).",
+    );
+    process.exitCode = 1;
+    return;
+  }
 
   console.log(
     `[license-gate] Checked ${audit.checkedCount} packages (${audit.prodCount} prod, ${audit.devOnlyCount} dev-only): ${summary}`,

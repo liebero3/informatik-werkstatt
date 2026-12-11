@@ -86,8 +86,13 @@ describe("evaluateSpdxExpression", () => {
     // lightningcss is allowlisted ONLY as dev-only build tooling (Vite 8 / Vitest 5)
     expect(evaluateSpdxExpression("MPL-2.0", "lightningcss", false).allowed).toBe(true);
     expect(evaluateSpdxExpression("MPL-2.0", "lightningcss-linux-x64-gnu", false).allowed).toBe(true);
+    expect(evaluateSpdxExpression("MPL-2.0", "lightningcss-darwin-arm64", false).allowed).toBe(true);
+    expect(evaluateSpdxExpression("MPL-2.0", "lightningcss-win32-x64-msvc", false).allowed).toBe(true);
     expect(evaluateSpdxExpression("MPL-2.0", "lightningcss", true).allowed).toBe(false);
     expect(evaluateSpdxExpression("MPL-2.0", "lightningcss-linux-x64-gnu", true).allowed).toBe(false);
+    // Arbitrary lightningcss-* package names are rejected
+    expect(evaluateSpdxExpression("MPL-2.0", "lightningcss-evil-fork", false).allowed).toBe(false);
+    expect(evaluateSpdxExpression("MPL-2.0", "lightningcss-plugin-foo", false).allowed).toBe(false);
 
     // Any other package under MPL-2.0 is rejected in both prod and dev
     expect(evaluateSpdxExpression("MPL-2.0", "random-mpl-pkg", false).allowed).toBe(false);
@@ -161,5 +166,25 @@ describe("collectPackageRecords & auditPackageLicenses", () => {
       "copyleft-lib",
       "lightningcss",
     ]);
+  });
+
+  it("defensively keeps a package marked as prod even if versions differ between --prod and full output", () => {
+    const allJson: PnpmLicensesJson = {
+      "MPL-2.0": [
+        { name: "lightningcss", versions: ["1.33.1"], license: "MPL-2.0" },
+      ],
+    };
+    const prodJson: PnpmLicensesJson = {
+      "MPL-2.0": [
+        { name: "lightningcss", versions: ["1.33.0"], license: "MPL-2.0" },
+      ],
+    };
+
+    const records = collectPackageRecords(allJson, prodJson);
+    const audit = auditPackageLicenses(records);
+
+    expect(records[0]?.isProd).toBe(true);
+    expect(audit.violations).toHaveLength(1);
+    expect(audit.violations[0]?.name).toBe("lightningcss");
   });
 });

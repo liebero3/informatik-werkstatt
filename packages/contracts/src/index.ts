@@ -22,17 +22,18 @@ export const ZoneIdSchema = Type.Union([
 export type ZoneId = Static<typeof ZoneIdSchema>;
 
 /**
- * Canonical cross-system identifier in `<namespace>/<slug>` form.
+ * Canonical cross-system identifier with two or more slash-separated lowercase
+ * segments (e.g. `q1-db/instahub` or `q1-lds/b2-queue/warteschlange-drucker`).
  * External LMS/dock references must resolve via canonical slugs rather than
  * numeric LMS IDs.
  */
 export const CANONICAL_SLUG_PATTERN =
-  "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$";
+  "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$";
 
 export const CanonicalSlugSchema = Type.String({
   pattern: CANONICAL_SLUG_PATTERN,
   minLength: 3,
-  maxLength: 127,
+  maxLength: 255,
 });
 export type CanonicalSlug = Static<typeof CanonicalSlugSchema>;
 

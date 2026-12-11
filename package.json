@@ -12,7 +12,7 @@
     "typecheck": "tsc --noEmit && pnpm -r --if-present typecheck",
     "test": "vitest run",
     "check:licenses": "node scripts/check-licenses.ts",
-    "verify": "pnpm check:licenses && pnpm typecheck && pnpm build && pnpm test"
+    "verify": "pnpm check:licenses && pnpm build && pnpm typecheck && pnpm test"
   },
   "devDependencies": {
     "@types/node": "catalog:",

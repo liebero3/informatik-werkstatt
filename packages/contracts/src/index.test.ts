@@ -24,13 +24,18 @@ describe("@oide/contracts foundational constants and schemas", () => {
     }
   });
 
-  it("validates CanonicalSlugSchema (<namespace>/<slug>)", () => {
+  it("validates CanonicalSlugSchema (2+ slash-separated segments)", () => {
     const validSlugs = [
+      "q1-db/instahub",
+      "2026-27/if-q1-gk1",
       "nrw-q1/binary-search-tree",
       "ef/hello-world",
       "a/b",
       "kl6-blockly/turtle-01",
       "school123/task-42-v2",
+      "q1-lds/b2-queue/warteschlange-drucker",
+      "q1-lds/b2-queue/einstieg",
+      "a/b/c/d",
     ];
     for (const slug of validSlugs) {
       expect(Value.Check(CanonicalSlugSchema, slug), `valid: ${slug}`).toBe(true);
@@ -38,10 +43,15 @@ describe("@oide/contracts foundational constants and schemas", () => {
 
     const invalidSlugs = [
       "",
+      "foo",
       "no-slash",
+      "/a/b",
+      "a/b/",
+      "a//b",
+      "a/-b/c",
+      "a/b-/c",
       "/leading-slash",
       "trailing-slash/",
-      "too/many/slashes",
       "Upper/case",
       "nrw_q1/underscore",
       "-leading-hyphen/slug",
