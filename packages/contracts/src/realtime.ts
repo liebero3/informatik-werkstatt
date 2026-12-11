@@ -1,5 +1,10 @@
 import { Type, type Static } from "typebox";
 import {
+  BugCategorySchema,
+  BugClusterStatusSchema,
+  BugQuarantineStateSchema,
+} from "./bug-reports.js";
+import {
   BugPublicIdSchema,
   IsoUtcTimestampSchema,
   Sha256HexSchema,
@@ -20,9 +25,9 @@ export type RealtimeTopic = Static<typeof RealtimeTopicSchema>;
  * Exam lifecycle states communicated over realtime SSE streams.
  */
 export const ExamLifecycleStateSchema = Type.Union([
-  Type.Literal("draft"),
-  Type.Literal("scheduled"),
-  Type.Literal("active"),
+  Type.Literal("preparing"),
+  Type.Literal("running"),
+  Type.Literal("collecting"),
   Type.Literal("closed"),
   Type.Literal("archived"),
 ]);
@@ -50,19 +55,25 @@ export const RealtimeEventSchema = Type.Union([
     contentSha256: Sha256HexSchema,
     clientSessionId: Type.Optional(Type.String({ minLength: 1 })),
   }),
-  Type.Object({
-    type: Type.Literal("beamer.optout"),
-    workspaceId: Type.String({ minLength: 1 }),
-    slotId: Type.Optional(Type.String({ minLength: 1 })),
-    optedOut: Type.Boolean(),
-  }),
-  Type.Object({
-    type: Type.Literal("beamer.snapshot"),
-    courseId: Type.String({ minLength: 1 }),
-    slotId: Type.String({ minLength: 1 }),
-    anonymousLabel: Type.String({ minLength: 1 }),
-    updatedAt: IsoUtcTimestampSchema,
-  }),
+  Type.Object(
+    {
+      type: Type.Literal("beamer.optout"),
+      workspaceId: Type.String({ minLength: 1 }),
+      slotId: Type.Optional(Type.String({ minLength: 1 })),
+      optedOut: Type.Boolean(),
+    },
+    { additionalProperties: false },
+  ),
+  Type.Object(
+    {
+      type: Type.Literal("beamer.snapshot"),
+      courseId: Type.String({ minLength: 1 }),
+      slotId: Type.String({ minLength: 1 }),
+      anonymousLabel: Type.String({ minLength: 1 }),
+      updatedAt: IsoUtcTimestampSchema,
+    },
+    { additionalProperties: false },
+  ),
   Type.Object({
     type: Type.Literal("exam.state"),
     examId: Type.String({ minLength: 1 }),
@@ -74,19 +85,19 @@ export const RealtimeEventSchema = Type.Union([
     examId: Type.String({ minLength: 1 }),
     examAttemptId: Type.String({ minLength: 1 }),
     bugPublicId: BugPublicIdSchema,
-    category: Type.String({ minLength: 1 }),
+    category: BugCategorySchema,
   }),
   Type.Object({
     type: Type.Literal("bug.created"),
     publicId: BugPublicIdSchema,
     clusterId: Type.String({ minLength: 1 }),
-    category: Type.String({ minLength: 1 }),
-    quarantineState: Type.String({ minLength: 1 }),
+    category: BugCategorySchema,
+    quarantineState: BugQuarantineStateSchema,
   }),
   Type.Object({
     type: Type.Literal("bug.status"),
     clusterId: Type.String({ minLength: 1 }),
-    status: Type.String({ minLength: 1 }),
+    status: BugClusterStatusSchema,
     publicId: Type.Optional(BugPublicIdSchema),
   }),
   Type.Object({

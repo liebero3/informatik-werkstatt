@@ -8,6 +8,7 @@ import {
   ZoneIdSchema,
 } from "./common.js";
 import { NativeDiagnosticsSchema } from "./native-bridge.js";
+import { StageReproBundleSchema } from "./stage-protocol.js";
 import { DiagnosticItemSchema } from "./target-ref.js";
 
 /**
@@ -110,6 +111,7 @@ export const ReproBundleV1Schema = Type.Object(
     prngSeed: Type.Optional(Type.Integer({ minimum: 0, maximum: 0xffffffff })),
     stdinLog: Type.Optional(Type.String({ maxLength: 4096 })),
     stageEventTail: Type.Optional(Type.Array(Type.Unknown(), { maxItems: 50 })),
+    stageRepro: Type.Optional(StageReproBundleSchema),
     errorStack: Type.Optional(Type.String({ maxLength: 16384 })),
   },
   { additionalProperties: false },
@@ -167,11 +169,14 @@ export type BugClusterSummary = Static<typeof BugClusterSummarySchema>;
 /**
  * Request payload for triaging a bug cluster from the teacher cockpit or agent API.
  */
-export const TriageBugClusterRequestSchema = Type.Object({
-  status: Type.Optional(BugClusterStatusSchema),
-  oracleVerdict: Type.Optional(OracleVerdictSchema),
-  agentApproved: Type.Optional(Type.Boolean()),
-  duplicateOfClusterId: Type.Optional(Type.String({ minLength: 1 })),
-  note: Type.Optional(Type.String({ maxLength: 1000 })),
-});
+export const TriageBugClusterRequestSchema = Type.Object(
+  {
+    status: Type.Optional(BugClusterStatusSchema),
+    oracleVerdict: Type.Optional(OracleVerdictSchema),
+    agentApproved: Type.Optional(Type.Boolean()),
+    duplicateOfClusterId: Type.Optional(Type.String({ minLength: 1 })),
+    note: Type.Optional(Type.String({ maxLength: 1000 })),
+  },
+  { additionalProperties: false },
+);
 export type TriageBugClusterRequest = Static<typeof TriageBugClusterRequestSchema>;

@@ -79,10 +79,13 @@ export type AuthMeResponse = Static<typeof AuthMeResponseSchema>;
  * Request payload for exchanging a one-time handoff/launch token for an in-memory Bearer token
  * (used for Safari cross-origin iframe and shared-device flows without third-party cookies).
  */
-export const TokenExchangeRequestSchema = Type.Object({
-  exchangeToken: Type.String({ minLength: 16 }),
-  deviceKind: Type.Optional(DeviceKindSchema),
-});
+export const TokenExchangeRequestSchema = Type.Object(
+  {
+    exchangeToken: Type.String({ minLength: 16 }),
+    deviceKind: Type.Optional(DeviceKindSchema),
+  },
+  { additionalProperties: false },
+);
 export type TokenExchangeRequest = Static<typeof TokenExchangeRequestSchema>;
 
 /**

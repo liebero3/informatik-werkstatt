@@ -232,6 +232,12 @@ describe("@oide/contracts auth", () => {
       }),
     ).toBe(true);
     expect(Value.Check(TokenExchangeRequestSchema, { exchangeToken: "short" })).toBe(false);
+    expect(
+      Value.Check(TokenExchangeRequestSchema, {
+        exchangeToken: "x".repeat(32),
+        unexpectedField: true,
+      }),
+    ).toBe(false);
 
     expect(
       Value.Check(TokenExchangeResponseSchema, {
@@ -380,6 +386,15 @@ describe("@oide/contracts workspace, courses, and beamer", () => {
         isKeepalive: true,
       }),
     ).toBe(true);
+    expect(
+      Value.Check(FileSaveRequestSchema, {
+        content: "class Main {}",
+        expectedVersion: 2,
+        clientSessionId: "cs_abc",
+        clientSeq: 7,
+        userId: "forbidden",
+      }),
+    ).toBe(false);
 
     for (const outcome of [
       "saved",
@@ -519,7 +534,7 @@ describe("@oide/contracts realtime SSE", () => {
         anonymousLabel: "Ansatz A",
         updatedAt: VALID_TS,
       },
-      { type: "exam.state", examId: "ex_1", state: "active", endsAt: VALID_TS },
+      { type: "exam.state", examId: "ex_1", state: "running", endsAt: VALID_TS },
       {
         type: "exam.quarantine_alert",
         examId: "ex_1",
@@ -551,6 +566,45 @@ describe("@oide/contracts realtime SSE", () => {
         `envelope:${ev.type}`,
       ).toBe(true);
     }
+
+    // Reject obsolete exam states, untyped bug strings, and PII on beamer events
+    expect(
+      Value.Check(RealtimeEventSchema, { type: "exam.state", examId: "ex_1", state: "active" }),
+    ).toBe(false);
+    expect(
+      Value.Check(RealtimeEventSchema, {
+        type: "bug.created",
+        publicId: "BR-2026-0007",
+        clusterId: "cl_1",
+        category: "invalid_category",
+        quarantineState: "none",
+      }),
+    ).toBe(false);
+    expect(
+      Value.Check(RealtimeEventSchema, {
+        type: "bug.status",
+        clusterId: "cl_1",
+        status: "not_a_real_status",
+      }),
+    ).toBe(false);
+    expect(
+      Value.Check(RealtimeEventSchema, {
+        type: "beamer.optout",
+        workspaceId: "ws_1",
+        optedOut: true,
+        userId: "usr_pii",
+      }),
+    ).toBe(false);
+    expect(
+      Value.Check(RealtimeEventSchema, {
+        type: "beamer.snapshot",
+        courseId: "crs_1",
+        slotId: "slot_1",
+        anonymousLabel: "Ansatz A",
+        updatedAt: VALID_TS,
+        displayName: "Max Mustermann",
+      }),
+    ).toBe(false);
   });
 });
 
@@ -652,12 +706,80 @@ describe("@oide/contracts bug-reports", () => {
       category: "compiler_wrong",
       summary: "Generics inference fails on Queue<String>.",
       env: validEnv,
-      reproBundle: validRepro,
+      reproBundle: {
+        ...validRepro,
+        stageRepro: {
+          schemaVersion: 1,
+          mode: 1,
+          prngSeed: 42,
+          inputs: [],
+          finalSeq: 12,
+        },
+      },
       examMode: false,
     };
     expect(Value.Check(CreateBugReportRequestSchema, validReq)).toBe(true);
     expect(
       Value.Check(CreateBugReportRequestSchema, { ...validReq, sessionId: "oides_secret" }),
+    ).toBe(false);
+
+    // Regression: reject nested PII inside diagnostics, targetRef, quickFixes, and stageRepro
+    const baseDiag = {
+      id: "d1",
+      severity: "error",
+      code: "E001",
+      messageDe: "Fehler",
+      targetRef: {
+        kind: "text_range",
+        filePath: "Main.java",
+        startLine: 1,
+        startCol: 1,
+        endLine: 1,
+        endCol: 5,
+      },
+    };
+    for (const piiKey of ["userId", "email", "ip", "username"] as const) {
+      expect(
+        Value.Check(CreateBugReportRequestSchema, {
+          ...validReq,
+          reproBundle: {
+            ...validRepro,
+            diagnostics: [{ ...baseDiag, [piiKey]: "leaked" }],
+          },
+        }),
+        `diagnostic.${piiKey}`,
+      ).toBe(false);
+      expect(
+        Value.Check(CreateBugReportRequestSchema, {
+          ...validReq,
+          reproBundle: {
+            ...validRepro,
+            diagnostics: [
+              {
+                ...baseDiag,
+                targetRef: { ...baseDiag.targetRef, [piiKey]: "leaked" },
+              },
+            ],
+          },
+        }),
+        `targetRef.${piiKey}`,
+      ).toBe(false);
+    }
+    expect(
+      Value.Check(CreateBugReportRequestSchema, {
+        ...validReq,
+        reproBundle: {
+          ...validRepro,
+          stageRepro: {
+            schemaVersion: 1,
+            mode: 1,
+            prngSeed: 42,
+            inputs: [],
+            finalSeq: 12,
+            userId: "leaked",
+          },
+        },
+      }),
     ).toBe(false);
 
     expect(
@@ -693,5 +815,11 @@ describe("@oide/contracts bug-reports", () => {
         agentApproved: true,
       }),
     ).toBe(true);
+    expect(
+      Value.Check(TriageBugClusterRequestSchema, {
+        status: "queued_for_agent",
+        extraField: "disallowed",
+      }),
+    ).toBe(false);
   });
 });

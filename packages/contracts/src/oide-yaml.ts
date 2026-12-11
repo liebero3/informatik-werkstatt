@@ -11,6 +11,19 @@ import {
 export const OIDE_YAML_API_VERSION = "oide.dev/v1" as const;
 
 /**
+ * Single lowercase DNS-label-style slug segment (e.g. `q1-lds`, `arztpraxis-db`, `block-02-queue`).
+ */
+export const SINGLE_SEGMENT_SLUG_PATTERN =
+  "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$" as const;
+
+export const SingleSegmentSlugSchema = Type.String({
+  pattern: SINGLE_SEGMENT_SLUG_PATTERN,
+  minLength: 1,
+  maxLength: 63,
+});
+export type SingleSegmentSlug = Static<typeof SingleSegmentSlugSchema>;
+
+/**
  * Task visibility scopes in `oide.yaml`.
  */
 export const TaskVisibilitySchema = Type.Union([
@@ -73,6 +86,16 @@ export const GradeBandSchema = Type.Union([
 export type GradeBand = Static<typeof GradeBandSchema>;
 
 /**
+ * Standalone dock visibility mode aligned with `courses.standalone_mode` in `001_init.sql`.
+ */
+export const StandaloneDockModeSchema = Type.Union([
+  Type.Literal("full"),
+  Type.Literal("companion"),
+  Type.Literal("hidden"),
+]);
+export type StandaloneDockMode = Static<typeof StandaloneDockModeSchema>;
+
+/**
  * Atomic task manifest schema (`oide.yaml`, `apiVersion: oide.dev/v1`, `kind: Task`).
  */
 export const OideTaskYamlV1Schema = Type.Object({
@@ -106,7 +129,7 @@ export const OideTaskYamlV1Schema = Type.Object({
       ),
       sql: Type.Optional(
         Type.Object({
-          databaseSlug: Type.String({ minLength: 1 }),
+          databaseSlug: Type.Union([SingleSegmentSlugSchema, CanonicalSlugSchema]),
           readOnly: Type.Optional(Type.Boolean()),
         }),
       ),
@@ -203,11 +226,7 @@ export type OideTaskYamlV1 = Static<typeof OideTaskYamlV1Schema>;
 export const OideCourseYamlV1Schema = Type.Object({
   apiVersion: Type.Literal(OIDE_YAML_API_VERSION),
   kind: Type.Literal("Course"),
-  namespace: Type.String({
-    pattern: "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
-    minLength: 1,
-    maxLength: 63,
-  }),
+  namespace: SingleSegmentSlugSchema,
   slug: CanonicalSlugSchema,
   title: Type.String({ minLength: 1, maxLength: 200 }),
   schoolYear: Type.String({ minLength: 4, maxLength: 32 }),
@@ -215,7 +234,7 @@ export const OideCourseYamlV1Schema = Type.Object({
   databases: Type.Optional(
     Type.Array(
       Type.Object({
-        slug: Type.String({ minLength: 1, maxLength: 128 }),
+        slug: SingleSegmentSlugSchema,
         sqlSeed: Type.String({ minLength: 1 }),
         checkSqlSeed: Type.Optional(Type.String({ minLength: 1 })),
         embedPublic: Type.Optional(Type.Boolean()),
@@ -224,7 +243,7 @@ export const OideCourseYamlV1Schema = Type.Object({
   ),
   blocks: Type.Array(
     Type.Object({
-      slug: Type.String({ minLength: 1, maxLength: 128 }),
+      slug: SingleSegmentSlugSchema,
       title: Type.String({ minLength: 1 }),
       goals: Type.Optional(Type.String({ minLength: 1 })),
       tasks: Type.Array(
@@ -240,7 +259,7 @@ export const OideCourseYamlV1Schema = Type.Object({
       standalone: Type.Optional(
         Type.Object({
           oidcGroup: Type.Optional(Type.String({ minLength: 1 })),
-          mode: Type.Optional(Type.Union([Type.Literal("full"), Type.Literal("readonly")])),
+          mode: Type.Optional(StandaloneDockModeSchema),
         }),
       ),
       moodle: Type.Optional(
@@ -262,7 +281,9 @@ export interface OideTaskInvariantViolation {
     | "EMBED_PUBLISH_FORBIDDEN_IN_EXAM_VAULT"
     | "EMBED_PUBLISH_FORBIDDEN_IN_EXAM_LAYER"
     | "EMBED_PUBLISH_FORBIDDEN_IN_EXAM_PRESET"
+    | "EMBED_PUBLISH_FORBIDDEN_WITH_EXAM_CONFIG"
     | "EXAM_PUBLIC_VISIBILITY_FORBIDDEN"
+    | "URHG_60A_PUBLIC_VISIBILITY_FORBIDDEN"
     | "OER_LICENSE_REQUIRED";
   readonly message: string;
 }
@@ -294,12 +315,31 @@ export function validateOideTaskInvariants(
         message: "embed.publish must not be true when pedagogy.preset is 'exam'.",
       });
     }
+    if (task.exam !== undefined) {
+      violations.push({
+        code: "EMBED_PUBLISH_FORBIDDEN_WITH_EXAM_CONFIG",
+        message: "embed.publish must not be true when an exam configuration block is present.",
+      });
+    }
   }
 
-  if (task.pedagogy.layer === "exam" && task.visibility === "embed_public") {
+  if (
+    task.visibility === "embed_public" &&
+    (task.pedagogy.layer === "exam" ||
+      task.pedagogy.preset === "exam" ||
+      task.exam !== undefined)
+  ) {
     violations.push({
       code: "EXAM_PUBLIC_VISIBILITY_FORBIDDEN",
-      message: "visibility must not be 'embed_public' when pedagogy.layer is 'exam'.",
+      message:
+        "visibility must not be 'embed_public' for exam tasks (layer 'exam', preset 'exam', or exam block).",
+    });
+  }
+
+  if (task.visibility === "embed_public" && task.materialScope === "urhg_60a") {
+    violations.push({
+      code: "URHG_60A_PUBLIC_VISIBILITY_FORBIDDEN",
+      message: "visibility must not be 'embed_public' when materialScope is 'urhg_60a'.",
     });
   }
 
@@ -308,6 +348,161 @@ export function validateOideTaskInvariants(
       code: "OER_LICENSE_REQUIRED",
       message: "license is required when materialScope is 'oer'.",
     });
+  }
+
+  return violations;
+}
+
+/**
+ * Directed continuation edge between a task and the upstream task it continues from.
+ */
+export interface ContinueFromEdge {
+  readonly taskSlug: string;
+  readonly continueFromSlug?: string;
+}
+
+/**
+ * Violation reported by `validateContinueFromDag` or `validateOideCourseInvariants`.
+ */
+export interface OideCourseInvariantViolation {
+  readonly code:
+    | "DUPLICATE_DATABASE_SLUG"
+    | "DUPLICATE_BLOCK_SLUG"
+    | "DUPLICATE_TASK_PATH"
+    | "CONTINUE_FROM_SELF_REFERENCE"
+    | "CONTINUE_FROM_CYCLE";
+  readonly message: string;
+}
+
+/**
+ * Validates that a set of `continueFromSlug` dependencies forms a cycle-free DAG
+ * with no self-references.
+ */
+export function validateContinueFromDag(
+  edges: readonly ContinueFromEdge[],
+): readonly OideCourseInvariantViolation[] {
+  const violations: OideCourseInvariantViolation[] = [];
+  const adjacency = new Map<string, string>();
+
+  for (const edge of edges) {
+    if (edge.continueFromSlug === undefined) {
+      continue;
+    }
+    if (edge.continueFromSlug === edge.taskSlug) {
+      violations.push({
+        code: "CONTINUE_FROM_SELF_REFERENCE",
+        message: `Task '${edge.taskSlug}' cannot continue from itself.`,
+      });
+      continue;
+    }
+    adjacency.set(edge.taskSlug, edge.continueFromSlug);
+  }
+
+  // 0 = unvisited, 1 = visiting (on current recursion stack), 2 = visited
+  const state = new Map<string, 0 | 1 | 2>();
+  const reportedCycles = new Set<string>();
+
+  for (const startNode of adjacency.keys()) {
+    if (state.get(startNode) === 2) {
+      continue;
+    }
+    const path: string[] = [];
+    const pathIndex = new Map<string, number>();
+    let current: string | undefined = startNode;
+
+    while (current !== undefined) {
+      const currentState = state.get(current) ?? 0;
+      if (currentState === 2) {
+        break;
+      }
+      if (currentState === 1) {
+        const cycleStart = pathIndex.get(current) ?? 0;
+        const cycleNodes = [...path.slice(cycleStart), current];
+        const canonicalKey = [...cycleNodes.slice(0, -1)].sort().join("|");
+        if (!reportedCycles.has(canonicalKey)) {
+          reportedCycles.add(canonicalKey);
+          violations.push({
+            code: "CONTINUE_FROM_CYCLE",
+            message: `Cycle detected in continueFromSlug chain: ${cycleNodes.join(" -> ")}.`,
+          });
+        }
+        break;
+      }
+      state.set(current, 1);
+      pathIndex.set(current, path.length);
+      path.push(current);
+      current = adjacency.get(current);
+    }
+
+    for (const node of path) {
+      state.set(node, 2);
+    }
+  }
+
+  return violations;
+}
+
+/**
+ * Enforces uniqueness and DAG invariants on a parsed `OideCourseYamlV1` manifest.
+ * When `taskSlugByPath` is supplied, also verifies the `continueFromSlug` graph for
+ * self-references and cycles.
+ */
+export function validateOideCourseInvariants(
+  course: OideCourseYamlV1,
+  taskSlugByPath?: ReadonlyMap<string, string>,
+): readonly OideCourseInvariantViolation[] {
+  const violations: OideCourseInvariantViolation[] = [];
+
+  const seenDbSlugs = new Set<string>();
+  for (const db of course.databases ?? []) {
+    if (seenDbSlugs.has(db.slug)) {
+      violations.push({
+        code: "DUPLICATE_DATABASE_SLUG",
+        message: `Duplicate database slug '${db.slug}' in course '${course.slug}'.`,
+      });
+    } else {
+      seenDbSlugs.add(db.slug);
+    }
+  }
+
+  const seenBlockSlugs = new Set<string>();
+  const seenTaskPaths = new Set<string>();
+  const edges: ContinueFromEdge[] = [];
+
+  for (const block of course.blocks) {
+    if (seenBlockSlugs.has(block.slug)) {
+      violations.push({
+        code: "DUPLICATE_BLOCK_SLUG",
+        message: `Duplicate block slug '${block.slug}' in course '${course.slug}'.`,
+      });
+    } else {
+      seenBlockSlugs.add(block.slug);
+    }
+
+    for (const taskEntry of block.tasks) {
+      if (seenTaskPaths.has(taskEntry.path)) {
+        violations.push({
+          code: "DUPLICATE_TASK_PATH",
+          message: `Duplicate task path '${taskEntry.path}' in course '${course.slug}'.`,
+        });
+      } else {
+        seenTaskPaths.add(taskEntry.path);
+      }
+
+      if (taskEntry.continueFromSlug !== undefined && taskSlugByPath !== undefined) {
+        const resolvedSlug = taskSlugByPath.get(taskEntry.path);
+        if (resolvedSlug !== undefined) {
+          edges.push({
+            taskSlug: resolvedSlug,
+            continueFromSlug: taskEntry.continueFromSlug,
+          });
+        }
+      }
+    }
+  }
+
+  if (edges.length > 0) {
+    violations.push(...validateContinueFromDag(edges));
   }
 
   return violations;

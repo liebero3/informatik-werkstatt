@@ -1,5 +1,6 @@
 import { Type, type Static } from "typebox";
 import { IsoUtcTimestampSchema, ModuleKindSchema } from "./common.js";
+import type { FileSaveOutcome } from "./workspace.js";
 
 /**
  * The four hardware-attested Apple App Attest exam lifecycle event kinds.
@@ -104,7 +105,7 @@ export interface NativeDirtyFileSnapshot {
 export interface NativeSaveAckEvent {
   readonly workspaceId: string;
   readonly fileId: string;
-  readonly outcome: string;
+  readonly outcome: FileSaveOutcome;
   readonly version: number;
   readonly savedAt: string;
 }
@@ -134,7 +135,7 @@ export interface NativeEditorContext {
  * of the iPadOS `WKWebView` thin shell.
  */
 export interface OideNativeBridgeV1 {
-  readonly version: 1;
+  readonly protocolVersion: 1;
   getEnvironment(): Promise<NativeEnvironment>;
   getDiagnostics(): Promise<NativeDiagnostics>;
   loginKeycloak(): Promise<{ readonly exchangeToken: string }>;

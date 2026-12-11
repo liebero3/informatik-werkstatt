@@ -13,11 +13,16 @@ import {
   AppAttestEventKindSchema,
   NativeDiagnosticsSchema,
   NativeEnvironmentSchema,
+  type NativeSaveAckEvent,
+  type OideNativeBridgeV1,
 } from "./native-bridge.js";
 import {
   OideCourseYamlV1Schema,
   OideTaskYamlV1Schema,
+  validateContinueFromDag,
+  validateOideCourseInvariants,
   validateOideTaskInvariants,
+  type OideCourseYamlV1,
   type OideTaskYamlV1,
 } from "./oide-yaml.js";
 import {
@@ -284,6 +289,59 @@ describe("@oide/contracts oide-yaml", () => {
     };
     expect(Value.Check(OideCourseYamlV1Schema, course)).toBe(true);
     expect(Value.Check(OideCourseYamlV1Schema, { ...course, gradeBand: "uni" })).toBe(false);
+    expect(
+      Value.Check(OideCourseYamlV1Schema, {
+        ...course,
+        docks: { standalone: { mode: "companion" } },
+      }),
+    ).toBe(true);
+    expect(
+      Value.Check(OideCourseYamlV1Schema, {
+        ...course,
+        docks: { standalone: { mode: "hidden" } },
+      }),
+    ).toBe(true);
+    expect(
+      Value.Check(OideCourseYamlV1Schema, {
+        ...course,
+        docks: { standalone: { mode: "readonly" } },
+      }),
+    ).toBe(false);
+
+    // Slug pattern enforcement on databases[].slug, blocks[].slug, and runtime.sql.databaseSlug
+    expect(
+      Value.Check(OideCourseYamlV1Schema, {
+        ...course,
+        databases: [{ slug: "Invalid_Slug!", sqlSeed: "./db/a.sql" }],
+      }),
+    ).toBe(false);
+    expect(
+      Value.Check(OideCourseYamlV1Schema, {
+        ...course,
+        blocks: [{ slug: "bad/slash", title: "Bad", tasks: [] }],
+      }),
+    ).toBe(false);
+    expect(
+      Value.Check(OideTaskYamlV1Schema, {
+        ...baseTask,
+        module: "sql",
+        runtime: { sql: { databaseSlug: "q1-db/instahub" } },
+      }),
+    ).toBe(true);
+    expect(
+      Value.Check(OideTaskYamlV1Schema, {
+        ...baseTask,
+        module: "sql",
+        runtime: { sql: { databaseSlug: "arztpraxis-db" } },
+      }),
+    ).toBe(true);
+    expect(
+      Value.Check(OideTaskYamlV1Schema, {
+        ...baseTask,
+        module: "sql",
+        runtime: { sql: { databaseSlug: "Invalid DB" } },
+      }),
+    ).toBe(false);
   });
 
   it("enforces validateOideTaskInvariants safety and OER license rules", () => {
@@ -302,22 +360,109 @@ describe("@oide/contracts oide-yaml", () => {
       ...baseTask,
       visibility: "exam_vault",
       pedagogy: { ...baseTask.pedagogy, layer: "exam", preset: "exam" },
+      exam: { mode: "exam", durationMinutes: 45 },
       embed: { publish: true },
     };
     const codes = validateOideTaskInvariants(examVaultPublished).map((v) => v.code);
     expect(codes).toContain("EMBED_PUBLISH_FORBIDDEN_IN_EXAM_VAULT");
     expect(codes).toContain("EMBED_PUBLISH_FORBIDDEN_IN_EXAM_LAYER");
     expect(codes).toContain("EMBED_PUBLISH_FORBIDDEN_IN_EXAM_PRESET");
+    expect(codes).toContain("EMBED_PUBLISH_FORBIDDEN_WITH_EXAM_CONFIG");
 
-    const publicExam: OideTaskYamlV1 = {
+    const publicExamByPreset: OideTaskYamlV1 = {
       ...baseTask,
       visibility: "embed_public",
-      pedagogy: { ...baseTask.pedagogy, layer: "exam" },
+      pedagogy: { ...baseTask.pedagogy, preset: "exam" },
       embed: { publish: false },
     };
-    expect(validateOideTaskInvariants(publicExam).map((v) => v.code)).toContain(
+    expect(validateOideTaskInvariants(publicExamByPreset).map((v) => v.code)).toContain(
       "EXAM_PUBLIC_VISIBILITY_FORBIDDEN",
     );
+
+    const publicExamByBlock: OideTaskYamlV1 = {
+      ...baseTask,
+      visibility: "embed_public",
+      exam: { mode: "test", durationMinutes: 10 },
+      embed: { publish: false },
+    };
+    expect(validateOideTaskInvariants(publicExamByBlock).map((v) => v.code)).toContain(
+      "EXAM_PUBLIC_VISIBILITY_FORBIDDEN",
+    );
+
+    const publicUrhg60a: OideTaskYamlV1 = {
+      ...baseTask,
+      visibility: "embed_public",
+      materialScope: "urhg_60a",
+      embed: { publish: false },
+    };
+    expect(validateOideTaskInvariants(publicUrhg60a).map((v) => v.code)).toContain(
+      "URHG_60A_PUBLIC_VISIBILITY_FORBIDDEN",
+    );
+  });
+
+  it("validates course uniqueness and continueFromSlug DAG invariants", () => {
+    expect(
+      validateContinueFromDag([
+        { taskSlug: "q1/b1/t1" },
+        { taskSlug: "q1/b1/t2", continueFromSlug: "q1/b1/t1" },
+        { taskSlug: "q1/b1/t3", continueFromSlug: "q1/b1/t2" },
+      ]),
+    ).toEqual([]);
+
+    expect(
+      validateContinueFromDag([
+        { taskSlug: "q1/b1/t1", continueFromSlug: "q1/b1/t1" },
+      ]).map((v) => v.code),
+    ).toEqual(["CONTINUE_FROM_SELF_REFERENCE"]);
+
+    expect(
+      validateContinueFromDag([
+        { taskSlug: "q1/b1/t1", continueFromSlug: "q1/b1/t3" },
+        { taskSlug: "q1/b1/t2", continueFromSlug: "q1/b1/t1" },
+        { taskSlug: "q1/b1/t3", continueFromSlug: "q1/b1/t2" },
+      ]).map((v) => v.code),
+    ).toEqual(["CONTINUE_FROM_CYCLE"]);
+
+    const invalidCourse: OideCourseYamlV1 = {
+      apiVersion: "oide.dev/v1",
+      kind: "Course",
+      namespace: "q1-lds",
+      slug: "2026-27/if-q1-gk1",
+      title: "Q1 Informatik",
+      schoolYear: "2026/27",
+      gradeBand: "sek2",
+      databases: [
+        { slug: "db-a", sqlSeed: "./db/a.sql" },
+        { slug: "db-a", sqlSeed: "./db/a2.sql" },
+      ],
+      blocks: [
+        {
+          slug: "block-01",
+          title: "Block 1",
+          tasks: [
+            { path: "./t1", continueFromSlug: "q1/b1/t2" },
+            { path: "./t2", continueFromSlug: "q1/b1/t1" },
+          ],
+        },
+        {
+          slug: "block-01",
+          title: "Block 1 Duplicate",
+          tasks: [{ path: "./t1" }],
+        },
+      ],
+    };
+
+    const slugMap = new Map<string, string>([
+      ["./t1", "q1/b1/t1"],
+      ["./t2", "q1/b1/t2"],
+    ]);
+    const courseViolationCodes = validateOideCourseInvariants(invalidCourse, slugMap).map(
+      (v) => v.code,
+    );
+    expect(courseViolationCodes).toContain("DUPLICATE_DATABASE_SLUG");
+    expect(courseViolationCodes).toContain("DUPLICATE_BLOCK_SLUG");
+    expect(courseViolationCodes).toContain("DUPLICATE_TASK_PATH");
+    expect(courseViolationCodes).toContain("CONTINUE_FROM_CYCLE");
   });
 });
 
@@ -358,6 +503,18 @@ describe("@oide/contracts native-bridge, embed-protocol, and agent", () => {
         appAttestSupported: true,
       }),
     ).toBe(true);
+
+    // Compile-time check for NativeSaveAckEvent.outcome & OideNativeBridgeV1.protocolVersion
+    const ack: NativeSaveAckEvent = {
+      workspaceId: "ws_1",
+      fileId: "f_1",
+      outcome: "saved",
+      version: 3,
+      savedAt: VALID_TS,
+    };
+    const bridgeVersionCheck: OideNativeBridgeV1["protocolVersion"] = 1;
+    expect(ack.outcome).toBe("saved");
+    expect(bridgeVersionCheck).toBe(1);
   });
 
   it("validates all EmbedProtocolV1 host-to-frame and frame-to-host messages", () => {

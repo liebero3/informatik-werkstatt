@@ -62,13 +62,16 @@ export type WorkspaceDetail = Static<typeof WorkspaceDetailSchema>;
 /**
  * Request body for `PUT /api/v2/workspaces/:wsId/files/:fileId` using Same-Session-OCC.
  */
-export const FileSaveRequestSchema = Type.Object({
-  content: Type.String(),
-  expectedVersion: Type.Integer({ minimum: 0 }),
-  clientSessionId: Type.String({ minLength: 1 }),
-  clientSeq: Type.Integer({ minimum: 0 }),
-  isKeepalive: Type.Optional(Type.Boolean()),
-});
+export const FileSaveRequestSchema = Type.Object(
+  {
+    content: Type.String(),
+    expectedVersion: Type.Integer({ minimum: 0 }),
+    clientSessionId: Type.String({ minLength: 1 }),
+    clientSeq: Type.Integer({ minimum: 0 }),
+    isKeepalive: Type.Optional(Type.Boolean()),
+  },
+  { additionalProperties: false },
+);
 export type FileSaveRequest = Static<typeof FileSaveRequestSchema>;
 
 /**

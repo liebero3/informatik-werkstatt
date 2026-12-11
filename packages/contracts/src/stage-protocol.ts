@@ -68,41 +68,50 @@ export type StageOpCodeValue = (typeof StageOpCode)[keyof typeof StageOpCode];
 /**
  * Source anchor mapping stage drawing/simulation commands back to a code line or Blockly block.
  */
-export const SourceAnchorSchema = Type.Object({
-  sourceId: Type.Integer({ minimum: 0 }),
-  file: Type.String({ minLength: 1 }),
-  line: Type.Integer({ minimum: 0 }),
-  col: Type.Optional(Type.Integer({ minimum: 0 })),
-  blockId: Type.Optional(Type.String({ minLength: 1 })),
-});
+export const SourceAnchorSchema = Type.Object(
+  {
+    sourceId: Type.Integer({ minimum: 0 }),
+    file: Type.String({ minLength: 1 }),
+    line: Type.Integer({ minimum: 0 }),
+    col: Type.Optional(Type.Integer({ minimum: 0 })),
+    blockId: Type.Optional(Type.String({ minLength: 1 })),
+  },
+  { additionalProperties: false },
+);
 export type SourceAnchor = Static<typeof SourceAnchorSchema>;
 
 /**
  * Deterministic per-tick input snapshot for interactive sprite stages and headless replay.
  */
-export const InputSnapshotSchema = Type.Object({
-  tick: Type.Integer({ minimum: 0 }),
-  axisX: Type.Number({ minimum: -1, maximum: 1 }),
-  axisY: Type.Number({ minimum: -1, maximum: 1 }),
-  keysDown: Type.Array(Type.String({ minLength: 1 })),
-  keysPressed: Type.Array(Type.String({ minLength: 1 })),
-  pointerX: Type.Optional(Type.Number()),
-  pointerY: Type.Optional(Type.Number()),
-  pointerDown: Type.Optional(Type.Boolean()),
-});
+export const InputSnapshotSchema = Type.Object(
+  {
+    tick: Type.Integer({ minimum: 0 }),
+    axisX: Type.Number({ minimum: -1, maximum: 1 }),
+    axisY: Type.Number({ minimum: -1, maximum: 1 }),
+    keysDown: Type.Array(Type.String({ minLength: 1 })),
+    keysPressed: Type.Array(Type.String({ minLength: 1 })),
+    pointerX: Type.Optional(Type.Number()),
+    pointerY: Type.Optional(Type.Number()),
+    pointerDown: Type.Optional(Type.Boolean()),
+  },
+  { additionalProperties: false },
+);
 export type InputSnapshot = Static<typeof InputSnapshotSchema>;
 
 /**
  * Deterministic replay bundle for stage bug reports and headless grader checks.
  */
-export const StageReproBundleSchema = Type.Object({
-  schemaVersion: Type.Literal(1),
-  mode: StageModeSchema,
-  prngSeed: Type.Integer({ minimum: 0, maximum: 0xffffffff }),
-  inputs: Type.Array(InputSnapshotSchema),
-  finalSeq: Type.Integer({ minimum: 0 }),
-  anchors: Type.Optional(Type.Array(SourceAnchorSchema)),
-});
+export const StageReproBundleSchema = Type.Object(
+  {
+    schemaVersion: Type.Literal(1),
+    mode: StageModeSchema,
+    prngSeed: Type.Integer({ minimum: 0, maximum: 0xffffffff }),
+    inputs: Type.Array(InputSnapshotSchema),
+    finalSeq: Type.Integer({ minimum: 0 }),
+    anchors: Type.Optional(Type.Array(SourceAnchorSchema)),
+  },
+  { additionalProperties: false },
+);
 export type StageReproBundle = Static<typeof StageReproBundleSchema>;
 
 /**
