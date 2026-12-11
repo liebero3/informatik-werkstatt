@@ -1,0 +1,35 @@
+# Local planning and research notes (never committed)
+_planung/
+
+# Dependencies & caches
+node_modules/
+.pnpm-store/
+.oide-cache/
+.turbo/
+.vite/
+
+# Build outputs
+dist/
+web-dist/
+web-dist-meta/
+build/
+coverage/
+*.tsbuildinfo
+
+# Local runtime data & secrets
+.env
+.env.*
+!.env.example
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
