@@ -8,6 +8,54 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./common": {
+      "types": "./dist/common.d.ts",
+      "import": "./dist/common.js"
+    },
+    "./auth": {
+      "types": "./dist/auth.d.ts",
+      "import": "./dist/auth.js"
+    },
+    "./target-ref": {
+      "types": "./dist/target-ref.d.ts",
+      "import": "./dist/target-ref.js"
+    },
+    "./workspace": {
+      "types": "./dist/workspace.d.ts",
+      "import": "./dist/workspace.js"
+    },
+    "./realtime": {
+      "types": "./dist/realtime.d.ts",
+      "import": "./dist/realtime.js"
+    },
+    "./bug-reports": {
+      "types": "./dist/bug-reports.d.ts",
+      "import": "./dist/bug-reports.js"
+    },
+    "./stage-protocol": {
+      "types": "./dist/stage-protocol.d.ts",
+      "import": "./dist/stage-protocol.js"
+    },
+    "./runtime-ports": {
+      "types": "./dist/runtime-ports.d.ts",
+      "import": "./dist/runtime-ports.js"
+    },
+    "./oide-yaml": {
+      "types": "./dist/oide-yaml.d.ts",
+      "import": "./dist/oide-yaml.js"
+    },
+    "./native-bridge": {
+      "types": "./dist/native-bridge.d.ts",
+      "import": "./dist/native-bridge.js"
+    },
+    "./embed-protocol": {
+      "types": "./dist/embed-protocol.d.ts",
+      "import": "./dist/embed-protocol.js"
+    },
+    "./agent": {
+      "types": "./dist/agent.d.ts",
+      "import": "./dist/agent.js"
     }
   },
   "scripts": {
