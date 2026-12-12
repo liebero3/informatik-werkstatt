@@ -32,6 +32,10 @@
     "./grader-node": {
       "types": "./dist/grader-node/index.d.ts",
       "import": "./dist/grader-node/index.js"
+    },
+    "./java-bridge": {
+      "types": "./dist/java-bridge/index.d.ts",
+      "import": "./dist/java-bridge/index.js"
     }
   },
   "scripts": {
