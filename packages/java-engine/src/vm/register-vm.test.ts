@@ -353,3 +353,195 @@ describe("Zero-eval hardened Node 26 subprocess gate", () => {
     }
   });
 });
+
+describe("PR #7 Review Regression Tests (GC, Tombstones, Bounds, OOM, Ringbuffer)", () => {
+  it("preserves caller high-register object refs across callee GC cycles (#1)", () => {
+    const pb = new ProgramBuilder();
+    const boxCls = pb.addClass("Box", [FieldKind.INT]);
+
+    // main (maxRegs=16): holds live Box in r14 (field 0 = 777), calls helper at argBase=1
+    const main = pb.addFunction("main", 0, 16);
+    // helper (maxRegs=4): allocates 5 temporary Boxes with gcEveryNAllocs=1
+    const helper = pb.addFunction("helper", 0, 4);
+
+    main
+      .emitABx(OpCode.NEW_OBJ, 14, boxCls)
+      .emitAsBx(OpCode.LOAD_INT_IMM, 15, 777)
+      .emitABC(OpCode.SET_FIELD, 14, 0, 15)
+      .emitABx(OpCode.CALL, 1, 1) // callee window [1..4], strictly below r14!
+      .emitABC(OpCode.GET_FIELD, 0, 14, 0)
+      .emitABC(OpCode.HALT, 0, 0, 0);
+
+    helper
+      .emitABx(OpCode.NEW_OBJ, 0, boxCls)
+      .emitABx(OpCode.NEW_OBJ, 1, boxCls)
+      .emitABx(OpCode.NEW_OBJ, 2, boxCls)
+      .emitABx(OpCode.NEW_OBJ, 3, boxCls)
+      .emitABx(OpCode.NEW_OBJ, 0, boxCls)
+      .emitABC(OpCode.RET_VOID, 0, 0, 0);
+
+    const vm = new RegisterVm(pb.build(), {
+      heap: { gcEveryNAllocs: 1 },
+    });
+    const res = vm.runFast();
+
+    expect(res.yield).toBe(VmYield.Halted);
+    expect(res.returnValue?.num).toBe(777);
+    expect(vm.heap.getStats().gcCycles).toBeGreaterThanOrEqual(5);
+  });
+
+  it("transitively revives tombstoned child objects on stepBack() in debug mode (#2)", () => {
+    const pb = new ProgramBuilder();
+    // Node { int val (0), Node next (1) }
+    const nodeCls = pb.addClass("Node", [FieldKind.INT, FieldKind.REF]);
+    const main = pb.addFunction("main", 0, 6);
+
+    main
+      .emitABx(OpCode.NEW_OBJ, 0, nodeCls) // obj1
+      .emitABx(OpCode.NEW_OBJ, 1, nodeCls) // obj2
+      .emitAsBx(OpCode.LOAD_INT_IMM, 2, 999)
+      .emitABC(OpCode.SET_FIELD, 1, 0, 2) // obj2.val = 999
+      .emitABC(OpCode.SET_FIELD, 0, 1, 1) // obj1.next = obj2
+      .emitABC(OpCode.LOAD_NULL, 1, 0, 0) // drop direct ref to obj2
+      .emitABC(OpCode.LOAD_NULL, 0, 0, 0) // drop obj1 -> obj1 & obj2 unreachable
+      .emitABx(OpCode.NEW_OBJ, 3, nodeCls) // triggers GC (gcEveryNAllocs=1) -> tombstones obj1 & obj2
+      .emitABC(OpCode.HALT, 3, 0, 0);
+
+    // Note: debugTombstones is NOT explicitly passed; runDebug must enable it automatically!
+    const vm = new RegisterVm(pb.build(), {
+      heap: { gcEveryNAllocs: 1 },
+    });
+    const res = vm.runDebug();
+    expect(res.yield).toBe(VmYield.Halted);
+    expect(vm.heap.isDebugTombstonesEnabled).toBe(true);
+    expect(vm.heap.getStats().tombstoneCount).toBeGreaterThanOrEqual(2);
+
+    // Rewind 3 steps: HALT, NEW_OBJ(r3), LOAD_NULL(r0) -> r0 holds obj1 again!
+    expect(vm.stepBack()).toBe(true);
+    expect(vm.stepBack()).toBe(true);
+    expect(vm.stepBack()).toBe(true);
+
+    const obj1Id = vm.getRegister(0).num | 0;
+    expect(obj1Id).toBeGreaterThan(0);
+    const obj1 = vm.heap.get(obj1Id) as HeapObjectRecord | null;
+    expect(obj1).not.toBeNull();
+    const obj2Id = obj1!.fieldsNum[1]! | 0;
+    expect(obj2Id).toBeGreaterThan(0);
+    const obj2 = vm.heap.get(obj2Id) as HeapObjectRecord | null;
+    expect(obj2).not.toBeNull();
+    expect(obj2!.fieldsNum[0]! | 0).toBe(999);
+  });
+
+  it("traps InvalidFieldAccess when fieldIdx exceeds object's runtime class field count (#4)", () => {
+    const pb = new ProgramBuilder();
+    const smallCls = pb.addClass("Small", [FieldKind.INT]);
+    pb.addClass("Big", [FieldKind.INT, FieldKind.INT, FieldKind.INT]);
+
+    const mainGet = pb.addFunction("mainGet", 0, 4);
+    mainGet
+      .emitABx(OpCode.NEW_OBJ, 0, smallCls)
+      .emitABC(OpCode.GET_FIELD, 1, 0, 2)
+      .emitABC(OpCode.HALT, 1, 0, 0);
+
+    const mainSet = pb.addFunction("mainSet", 0, 4);
+    mainSet
+      .emitABx(OpCode.NEW_OBJ, 0, smallCls)
+      .emitAsBx(OpCode.LOAD_INT_IMM, 1, 55)
+      .emitABC(OpCode.SET_FIELD, 0, 2, 1)
+      .emitABC(OpCode.HALT, 1, 0, 0);
+
+    const getProg = pb.setEntryFunction(0).build();
+    expect(new RegisterVm(getProg).runFast().trap?.kind).toBe(VmTrapKind.InvalidFieldAccess);
+    expect(new RegisterVm(getProg).runDebug().trap?.kind).toBe(VmTrapKind.InvalidFieldAccess);
+
+    const setProg = pb.setEntryFunction(1).build();
+    expect(new RegisterVm(setProg).runFast().trap?.kind).toBe(VmTrapKind.InvalidFieldAccess);
+    expect(new RegisterVm(setProg).runDebug().trap?.kind).toBe(VmTrapKind.InvalidFieldAccess);
+  });
+
+  it("enforces maxHeapBytes OOM guard with zero leaked slots and retries GC for arrays in runDebug (#5)", () => {
+    // 1. Huge double[] allocation traps OutOfMemoryError with 0 leaked slots
+    const pbHuge = new ProgramBuilder();
+    const cMaxInt = pbHuge.addIntConst(2_147_483_647);
+    const mainHuge = pbHuge.addFunction("main", 0, 4);
+    mainHuge
+      .emitABx(OpCode.LOAD_CONST, 0, cMaxInt)
+      .emitABC(OpCode.NEW_DOUBLE_ARRAY, 1, 0, 0)
+      .emitABC(OpCode.HALT, 1, 0, 0);
+
+    const vmHuge = new RegisterVm(pbHuge.build());
+    const hugeRes = vmHuge.runFast();
+    expect(hugeRes.yield).toBe(VmYield.Trapped);
+    expect(hugeRes.trap?.kind).toBe(VmTrapKind.OutOfMemoryError);
+    expect(vmHuge.heap.getStats().slotCount).toBe(0);
+    expect(vmHuge.heap.getStats().liveObjects).toBe(0);
+    expect(vmHuge.heap.getStats().allocatedBytes).toBe(0);
+
+    // 2. runDebug array allocation succeeds after GC retry under tight byte quota
+    const pbRetry = new ProgramBuilder();
+    const mainRetry = pbRetry.addFunction("main", 0, 4);
+    mainRetry
+      .emitAsBx(OpCode.LOAD_INT_IMM, 0, 100) // 24 + 400 = 424 bytes
+      .emitABC(OpCode.NEW_INT_ARRAY, 1, 0, 0)
+      .emitABC(OpCode.LOAD_NULL, 1, 0, 0) // drop first array
+      .emitABC(OpCode.NEW_INT_ARRAY, 2, 0, 0) // requires GC retry under 600-byte cap!
+      .emitABC(OpCode.ARRAY_LEN, 3, 2, 0)
+      .emitABC(OpCode.HALT, 3, 0, 0);
+
+    const vmRetry = new RegisterVm(pbRetry.build(), {
+      heap: { maxHeapBytes: 600 },
+    });
+    const retryRes = vmRetry.runDebug();
+    expect(retryRes.yield).toBe(VmYield.Halted);
+    expect(retryRes.returnValue?.num).toBe(100);
+    expect(vmRetry.heap.getStats().gcCycles).toBeGreaterThanOrEqual(1);
+  });
+
+  it("stops stepBack() atomically at delta ringbuffer wraparound and validates constructor capacities (#6)", () => {
+    const pb = new ProgramBuilder();
+    const main = pb.addFunction("main", 0, 4);
+    const loop = main.createLabel();
+    const done = main.createLabel();
+    main
+      .emitAsBx(OpCode.LOAD_INT_IMM, 0, 0)
+      .emitAsBx(OpCode.LOAD_INT_IMM, 1, 80);
+    main.bindLabel(loop);
+    main
+      .emitCondJmp(OpCode.JMP_ILE, 1, 0, done)
+      .emitAsBx(OpCode.IADD_IMM, 0, 1)
+      .emitJmp(loop);
+    main.bindLabel(done);
+    main.emitABC(OpCode.HALT, 0, 0, 0);
+
+    const prog = pb.build();
+
+    // Constructor validation
+    expect(() => new RegisterVm(prog, { maxCallDepth: 0 })).toThrow(RangeError);
+    expect(() => new RegisterVm(prog, { registerCapacity: 2 })).toThrow(RangeError);
+
+    // Small ringbuffer (64 entries) wraps around during ~240 steps
+    const vm = new RegisterVm(prog, { deltaRingCapacity: 64 });
+    const res = vm.runDebug();
+    expect(res.yield).toBe(VmYield.Halted);
+    expect(res.returnValue?.num).toBe(80);
+
+    let rewoundSteps = 0;
+    let prevR0 = vm.getRegister(0).num;
+    while (vm.stepBack()) {
+      rewoundSteps += 1;
+      const currR0 = vm.getRegister(0).num;
+      expect(currR0).toBeLessThanOrEqual(prevR0);
+      expect(vm.currentPc).toBeGreaterThanOrEqual(0);
+      expect(vm.currentPc).toBeLessThan(prog.functions[0]!.code.length);
+      prevR0 = currR0;
+    }
+
+    expect(rewoundSteps).toBeGreaterThan(20);
+    // Once stopped at the wraparound boundary, state remains consistent and stepBack stays false.
+    const pcAtBoundary = vm.currentPc;
+    const r0AtBoundary = vm.getRegister(0).num;
+    expect(vm.stepBack()).toBe(false);
+    expect(vm.currentPc).toBe(pcAtBoundary);
+    expect(vm.getRegister(0).num).toBe(r0AtBoundary);
+  });
+});

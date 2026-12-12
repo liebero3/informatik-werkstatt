@@ -13,6 +13,10 @@ export type ObjId = number;
 
 export const NULL_OBJ_ID: ObjId = 0;
 
+const OBJECT_HEADER_BYTES = 32;
+const ARRAY_HEADER_BYTES = 24;
+const DEFAULT_MAX_HEAP_BYTES = 64 * 1024 * 1024; // 64 MiB
+
 export const HeapRecordKind = {
   OBJECT: 0,
   INT_ARRAY: 1,
@@ -27,6 +31,7 @@ export interface HeapObjectRecord {
   readonly kind: typeof HeapRecordKind.OBJECT;
   readonly objId: ObjId;
   readonly classId: number;
+  readonly byteSize: number;
   readonly fieldsNum: Float64Array;
   readonly fieldsLong: BigInt64Array | null;
   /** Per-field `ValueTag` (`ValueTag.REF` vs primitive tags) for exact GC tracing. */
@@ -40,6 +45,7 @@ export interface HeapObjectRecord {
 export interface HeapIntArrayRecord {
   readonly kind: typeof HeapRecordKind.INT_ARRAY;
   readonly objId: ObjId;
+  readonly byteSize: number;
   readonly data: Int32Array;
   markEpoch: number;
   tombstone: boolean;
@@ -48,6 +54,7 @@ export interface HeapIntArrayRecord {
 export interface HeapDoubleArrayRecord {
   readonly kind: typeof HeapRecordKind.DOUBLE_ARRAY;
   readonly objId: ObjId;
+  readonly byteSize: number;
   readonly data: Float64Array;
   markEpoch: number;
   tombstone: boolean;
@@ -56,6 +63,7 @@ export interface HeapDoubleArrayRecord {
 export interface HeapRefArrayRecord {
   readonly kind: typeof HeapRecordKind.REF_ARRAY;
   readonly objId: ObjId;
+  readonly byteSize: number;
   readonly data: Int32Array;
   markEpoch: number;
   tombstone: boolean;
@@ -76,6 +84,8 @@ export interface HeapArenaOptions {
   readonly gcEveryNAllocs?: number;
   /** Hard cap on simultaneously live heap objects (default: 500_000). */
   readonly maxHeapObjects?: number;
+  /** Hard cap on live allocated heap bytes (default: 64 MiB). */
+  readonly maxHeapBytes?: number;
   /**
    * When `true` (debug mode), unreachable objects are marked as tombstones
    * instead of being immediately overwritten, enabling Pointer-Incident Camera
@@ -86,6 +96,7 @@ export interface HeapArenaOptions {
 
 export interface HeapStats {
   readonly liveObjects: number;
+  readonly allocatedBytes: number;
   readonly totalAllocations: number;
   readonly gcCycles: number;
   readonly totalReclaimed: number;
@@ -97,6 +108,7 @@ export interface ClassLayout {
   readonly classId: number;
   readonly fieldCount: number;
   readonly hasLongFields: boolean;
+  readonly byteSize: number;
   readonly initialTags: Uint8Array;
   readonly refFieldIndices: Int32Array;
 }
@@ -131,10 +143,17 @@ export function buildClassLayouts(classes: readonly ClassDescriptor[]): readonly
       }
     }
 
+    const byteSize =
+      OBJECT_HEADER_BYTES +
+      fieldCount * 8 +
+      (hasLongFields ? fieldCount * 8 : 0) +
+      fieldCount;
+
     return {
       classId: cls.id,
       fieldCount,
       hasLongFields,
+      byteSize,
       initialTags,
       refFieldIndices: Int32Array.from(refIndices),
     };
@@ -143,8 +162,9 @@ export function buildClassLayouts(classes: readonly ClassDescriptor[]): readonly
 
 /**
  * Non-moving object & array arena with stable `ObjId` handles (`0 === null`),
- * freelist recycling, iterative Mark-Sweep GC (zero JS recursion), and
- * optional delayed-sweep tombstones for debug/time-travel mode.
+ * freelist recycling, byte + object OOM quotas, iterative Mark-Sweep GC (zero
+ * JS recursion), and delayed-sweep tombstones with transitive revival for
+ * debug/time-travel mode.
  */
 export class HeapArena {
   /** Slot 0 is permanently `null` (`NULL_OBJ_ID`). */
@@ -154,9 +174,11 @@ export class HeapArena {
 
   private readonly gcEveryNAllocs: number;
   private readonly maxHeapObjects: number;
-  private readonly debugTombstones: boolean;
+  private readonly maxHeapBytes: number;
+  private debugTombstones: boolean;
 
   private liveObjects = 0;
+  private allocatedBytes = 0;
   private totalAllocations = 0;
   private allocsSinceLastGc = 0;
   private gcCycles = 0;
@@ -167,13 +189,34 @@ export class HeapArena {
   constructor(options: HeapArenaOptions = {}) {
     this.gcEveryNAllocs = options.gcEveryNAllocs ?? 0;
     this.maxHeapObjects = options.maxHeapObjects ?? 500_000;
+    this.maxHeapBytes = options.maxHeapBytes ?? DEFAULT_MAX_HEAP_BYTES;
     this.debugTombstones = options.debugTombstones ?? false;
   }
 
-  private allocateSlot(): ObjId {
+  get isDebugTombstonesEnabled(): boolean {
+    return this.debugTombstones;
+  }
+
+  /**
+   * Enables or disables delayed-sweep tombstone mode. `RegisterVm` enables this
+   * automatically in debug/time-travel mode so delta ringbuffer references are
+   * never aliased by recycled slots.
+   */
+  setDebugTombstones(enabled: boolean): void {
+    this.debugTombstones = enabled;
+  }
+
+  private canAllocate(byteSize: number): boolean {
     if (this.liveObjects >= this.maxHeapObjects) {
-      return -1;
+      return false;
     }
+    if (!Number.isFinite(byteSize) || byteSize < 0 || this.allocatedBytes + byteSize > this.maxHeapBytes) {
+      return false;
+    }
+    return true;
+  }
+
+  private commitSlot(byteSize: number): ObjId {
     let id: ObjId;
     if (this.freeList.length > 0) {
       id = this.freeList.pop()!;
@@ -182,6 +225,7 @@ export class HeapArena {
       this.slots.push(null);
     }
     this.liveObjects += 1;
+    this.allocatedBytes += byteSize;
     this.totalAllocations += 1;
     this.allocsSinceLastGc += 1;
     return id;
@@ -192,18 +236,28 @@ export class HeapArena {
   }
 
   allocObject(layout: ClassLayout): HeapObjectRecord | null {
-    const id = this.allocateSlot();
-    if (id < 0) {
+    const byteSize = layout.byteSize;
+    if (!this.canAllocate(byteSize)) {
       return null;
     }
-    const fieldsNum = new Float64Array(layout.fieldCount);
-    const fieldsLong = layout.hasLongFields ? new BigInt64Array(layout.fieldCount) : null;
-    const fieldsTag = new Uint8Array(layout.initialTags);
 
+    let fieldsNum: Float64Array;
+    let fieldsLong: BigInt64Array | null;
+    let fieldsTag: Uint8Array;
+    try {
+      fieldsNum = new Float64Array(layout.fieldCount);
+      fieldsLong = layout.hasLongFields ? new BigInt64Array(layout.fieldCount) : null;
+      fieldsTag = new Uint8Array(layout.initialTags);
+    } catch {
+      return null;
+    }
+
+    const id = this.commitSlot(byteSize);
     const rec: HeapObjectRecord = {
       kind: HeapRecordKind.OBJECT,
       objId: id,
       classId: layout.classId,
+      byteSize,
       fieldsNum,
       fieldsLong,
       fieldsTag,
@@ -216,14 +270,27 @@ export class HeapArena {
   }
 
   allocIntArray(length: number): HeapIntArrayRecord | null {
-    const id = this.allocateSlot();
-    if (id < 0) {
+    if (length < 0) {
       return null;
     }
+    const byteSize = ARRAY_HEADER_BYTES + length * 4;
+    if (!this.canAllocate(byteSize)) {
+      return null;
+    }
+
+    let data: Int32Array;
+    try {
+      data = new Int32Array(length);
+    } catch {
+      return null;
+    }
+
+    const id = this.commitSlot(byteSize);
     const rec: HeapIntArrayRecord = {
       kind: HeapRecordKind.INT_ARRAY,
       objId: id,
-      data: new Int32Array(length),
+      byteSize,
+      data,
       markEpoch: this.markEpoch,
       tombstone: false,
     };
@@ -232,14 +299,27 @@ export class HeapArena {
   }
 
   allocDoubleArray(length: number): HeapDoubleArrayRecord | null {
-    const id = this.allocateSlot();
-    if (id < 0) {
+    if (length < 0) {
       return null;
     }
+    const byteSize = ARRAY_HEADER_BYTES + length * 8;
+    if (!this.canAllocate(byteSize)) {
+      return null;
+    }
+
+    let data: Float64Array;
+    try {
+      data = new Float64Array(length);
+    } catch {
+      return null;
+    }
+
+    const id = this.commitSlot(byteSize);
     const rec: HeapDoubleArrayRecord = {
       kind: HeapRecordKind.DOUBLE_ARRAY,
       objId: id,
-      data: new Float64Array(length),
+      byteSize,
+      data,
       markEpoch: this.markEpoch,
       tombstone: false,
     };
@@ -248,14 +328,27 @@ export class HeapArena {
   }
 
   allocRefArray(length: number): HeapRefArrayRecord | null {
-    const id = this.allocateSlot();
-    if (id < 0) {
+    if (length < 0) {
       return null;
     }
+    const byteSize = ARRAY_HEADER_BYTES + length * 4;
+    if (!this.canAllocate(byteSize)) {
+      return null;
+    }
+
+    let data: Int32Array;
+    try {
+      data = new Int32Array(length);
+    } catch {
+      return null;
+    }
+
+    const id = this.commitSlot(byteSize);
     const rec: HeapRefArrayRecord = {
       kind: HeapRecordKind.REF_ARRAY,
       objId: id,
-      data: new Int32Array(length),
+      byteSize,
+      data,
       markEpoch: this.markEpoch,
       tombstone: false,
     };
@@ -285,14 +378,74 @@ export class HeapArena {
     return this.slots[id] ?? null;
   }
 
-  /** Revives a tombstoned record when rewinding in debug mode. */
-  reviveTombstone(id: ObjId): void {
-    const rec = this.slots[id];
-    if (rec !== undefined && rec !== null && rec.tombstone) {
-      rec.tombstone = false;
+  /**
+   * Iteratively revives a tombstoned record AND transitively revives all
+   * tombstoned child objects/arrays reachable from it via `refFieldIndices`
+   * and `REF_ARRAY.data` (explicit worklist, zero JS recursion, cycle-safe).
+   */
+  reviveTombstone(id: ObjId): number {
+    if (id <= 0 || id >= this.slots.length) {
+      return 0;
+    }
+    const start = this.slots[id];
+    if (start === undefined || start === null) {
+      return 0;
+    }
+
+    const worklist = this.worklist;
+    worklist.length = 0;
+
+    let revived = 0;
+    if (start.tombstone) {
+      start.tombstone = false;
       this.tombstoneCount -= 1;
       this.liveObjects += 1;
+      this.allocatedBytes += start.byteSize;
+      revived += 1;
     }
+    worklist.push(id);
+
+    while (worklist.length > 0) {
+      const currId = worklist.pop()!;
+      const rec = this.slots[currId]!;
+
+      if (rec.kind === HeapRecordKind.OBJECT) {
+        const refIndices = rec.refFieldIndices;
+        const fieldsNum = rec.fieldsNum;
+        for (let i = 0; i < refIndices.length; i++) {
+          const childId = fieldsNum[refIndices[i]!]! | 0;
+          if (childId > 0 && childId < this.slots.length) {
+            const child = this.slots[childId];
+            if (child !== undefined && child !== null && child.tombstone) {
+              child.tombstone = false;
+              this.tombstoneCount -= 1;
+              this.liveObjects += 1;
+              this.allocatedBytes += child.byteSize;
+              revived += 1;
+              worklist.push(childId);
+            }
+          }
+        }
+      } else if (rec.kind === HeapRecordKind.REF_ARRAY) {
+        const data = rec.data;
+        for (let i = 0; i < data.length; i++) {
+          const childId = data[i]!;
+          if (childId > 0 && childId < this.slots.length) {
+            const child = this.slots[childId];
+            if (child !== undefined && child !== null && child.tombstone) {
+              child.tombstone = false;
+              this.tombstoneCount -= 1;
+              this.liveObjects += 1;
+              this.allocatedBytes += child.byteSize;
+              revived += 1;
+              worklist.push(childId);
+            }
+          }
+        }
+      }
+    }
+
+    return revived;
   }
 
   /**
@@ -389,6 +542,7 @@ export class HeapArena {
           this.freeList.push(id);
         }
         this.liveObjects -= 1;
+        this.allocatedBytes -= rec.byteSize;
         reclaimed += 1;
       }
     }
@@ -415,6 +569,7 @@ export class HeapArena {
   getStats(): HeapStats {
     return {
       liveObjects: this.liveObjects,
+      allocatedBytes: this.allocatedBytes,
       totalAllocations: this.totalAllocations,
       gcCycles: this.gcCycles,
       totalReclaimed: this.totalReclaimed,

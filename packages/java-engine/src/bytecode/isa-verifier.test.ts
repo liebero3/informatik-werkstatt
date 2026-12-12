@@ -118,6 +118,7 @@ describe("Static Bytecode Verifier (fail-closed)", () => {
             encodeSAx(OpCode.JMP, 5),
             encodeAsBx(OpCode.JMP_IF_ZERO, 0, -3),
             encodeABC(OpCode.JMP_ILT, 0, 1, 10),
+            encodeABC(OpCode.HALT, 0, 0, 0),
           ),
         },
       ],
@@ -171,6 +172,7 @@ describe("Static Bytecode Verifier (fail-closed)", () => {
             encodeABx(OpCode.NEW_OBJ, 1, 0),
             encodeABx(OpCode.CALL, 0, 2),
             encodeABC(OpCode.CALL_HOST, 0, 1, 0),
+            encodeABC(OpCode.HALT, 0, 0, 0),
           ),
         },
       ],
@@ -184,5 +186,36 @@ describe("Static Bytecode Verifier (fail-closed)", () => {
     expect(res.errors[1]?.message).toContain("Class index");
     expect(res.errors[2]?.message).toContain("Function index");
     expect(res.errors[3]?.message).toContain("Host function index");
+  });
+
+  it("rejects functions that do not end with an unconditional terminator", () => {
+    const cases: readonly { readonly name: string; readonly lastInstr: number; readonly hostCount?: number }[] = [
+      { name: "endLoadImm", lastInstr: encodeAsBx(OpCode.LOAD_INT_IMM, 0, 42) },
+      { name: "endNop", lastInstr: encodeABC(OpCode.NOP, 0, 0, 0) },
+      { name: "endCondBranch", lastInstr: encodeAsBx(OpCode.JMP_IF_ZERO, 0, 0) },
+      { name: "endCall", lastInstr: encodeABx(OpCode.CALL, 0, 0) },
+      { name: "endCallHost", lastInstr: encodeABC(OpCode.CALL_HOST, 0, 0, 0), hostCount: 1 },
+    ];
+
+    for (const tc of cases) {
+      const program: CompiledProgram = {
+        constants: [],
+        classes: [],
+        functions: [
+          {
+            id: 0,
+            name: tc.name,
+            paramCount: 0,
+            maxRegs: 4,
+            code: Uint32Array.of(tc.lastInstr),
+          },
+        ],
+        entryFunctionId: 0,
+        hostFunctionCount: tc.hostCount ?? 0,
+      };
+      const res = verifyProgram(program);
+      expect(res.ok, `Expected '${tc.name}' to fail verification`).toBe(false);
+      expect(res.errors.some((e) => e.message.includes("unconditional terminator"))).toBe(true);
+    }
   });
 });

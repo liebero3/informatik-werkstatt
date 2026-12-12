@@ -115,6 +115,7 @@ export const VmTrapKind = {
   ArithmeticException: "ArithmeticException",
   StackOverflowError: "StackOverflowError",
   OutOfMemoryError: "OutOfMemoryError",
+  InvalidFieldAccess: "InvalidFieldAccess",
   HostCallError: "HostCallError",
 } as const;
 
@@ -346,6 +347,34 @@ class DeltaRingBuffer {
     return this.stepId[last]!;
   }
 
+  /**
+   * Verifies that all records for `targetStep`—specifically its initial
+   * `PC_STATE` boundary record—are still present in the ringbuffer and have
+   * not been truncated by wraparound.
+   */
+  hasCompleteStep(targetStep: number): boolean {
+    let remaining = this.count;
+    let cursor = (this.writePos - 1 + this.capacity) % this.capacity;
+    while (remaining > 0) {
+      if (this.stepId[cursor] !== targetStep) {
+        return false;
+      }
+      if (this.kind[cursor] === DeltaKind.PC_STATE) {
+        return true;
+      }
+      cursor = (cursor - 1 + this.capacity) % this.capacity;
+      remaining -= 1;
+    }
+    return false;
+  }
+
+  /** Drops truncated trailing records belonging to an incomplete wrapped step. */
+  discardStep(targetStep: number): void {
+    while (this.count > 0 && this.peekStepId() === targetStep) {
+      this.popLatest();
+    }
+  }
+
   popLatest(): number {
     const last = (this.writePos - 1 + this.capacity) % this.capacity;
     this.writePos = last;
@@ -461,11 +490,24 @@ export class RegisterVm {
     this.heap = new HeapArena(options.heap);
 
     this.registerCapacity = options.registerCapacity ?? 32_768;
+    this.maxCallDepth = options.maxCallDepth ?? 1024;
+    if (!Number.isInteger(this.maxCallDepth) || this.maxCallDepth < 1) {
+      throw new RangeError(`maxCallDepth (${this.maxCallDepth}) must be an integer >= 1`);
+    }
+    const entryFn = this.functions[program.entryFunctionId];
+    if (entryFn === undefined) {
+      throw new RangeError(`Entry function id ${program.entryFunctionId} is out of bounds`);
+    }
+    if (!Number.isInteger(this.registerCapacity) || this.registerCapacity < entryFn.maxRegs) {
+      throw new RangeError(
+        `registerCapacity (${this.registerCapacity}) must be >= entry function maxRegs (${entryFn.maxRegs})`,
+      );
+    }
+
     this.regsNum = new Float64Array(this.registerCapacity);
     this.regsLong = new BigInt64Array(this.registerCapacity);
     this.regsTag = new Uint8Array(this.registerCapacity);
 
-    this.maxCallDepth = options.maxCallDepth ?? 1024;
     this.frameFuncId = new Int32Array(this.maxCallDepth);
     this.frameReturnPc = new Int32Array(this.maxCallDepth);
     this.frameRegBase = new Int32Array(this.maxCallDepth);
@@ -534,15 +576,36 @@ export class RegisterVm {
     };
   }
 
-  /** Trigger a Mark-Sweep GC cycle using all live stack registers as roots. */
+  /**
+   * Trigger a Mark-Sweep GC cycle scanning live register roots across ALL
+   * active call frames `0..callDepth`.
+   */
   collectGarbage(): number {
-    const activeFn = this.functions[this.funcId]!;
-    const activeTop = Math.min(this.registerCapacity, this.regBase + activeFn.maxRegs);
+    const functions = this.functions;
+    const frameFuncId = this.frameFuncId;
+    const frameRegBase = this.frameRegBase;
+    const callDepth = this.callDepth;
+    const activeFuncId = this.funcId;
+    const activeRegBase = this.regBase;
+    const regCap = this.registerCapacity;
     const regsTag = this.regsTag;
     const regsNum = this.regsNum;
 
     function* iterRoots(): Iterable<ObjId> {
-      for (let i = 0; i < activeTop; i++) {
+      for (let d = 0; d < callDepth; d++) {
+        const fBase = frameRegBase[d]!;
+        const fEnd = Math.min(regCap, fBase + functions[frameFuncId[d]!]!.maxRegs);
+        for (let i = fBase; i < fEnd; i++) {
+          if (regsTag[i] === TAG_REF) {
+            const id = regsNum[i]! | 0;
+            if (id > 0) {
+              yield id;
+            }
+          }
+        }
+      }
+      const topEnd = Math.min(regCap, activeRegBase + functions[activeFuncId]!.maxRegs);
+      for (let i = activeRegBase; i < topEnd; i++) {
         if (regsTag[i] === TAG_REF) {
           const id = regsNum[i]! | 0;
           if (id > 0) {
@@ -1147,14 +1210,18 @@ export class RegisterVm {
         case OP_NEW_OBJ: {
           if (heap.shouldCollect()) {
             this.funcId = funcId;
+            this.pc = pc;
             this.regBase = regBase;
+            this.callDepth = callDepth;
             this.collectGarbage();
           }
           const layout = classLayouts[instr >>> 16]!;
           let obj = heap.allocObject(layout);
           if (obj === null) {
             this.funcId = funcId;
+            this.pc = pc;
             this.regBase = regBase;
+            this.callDepth = callDepth;
             this.collectGarbage();
             obj = heap.allocObject(layout);
             if (obj === null) {
@@ -1175,6 +1242,12 @@ export class RegisterVm {
           const rec = heap.get(objId);
           if (rec === null || rec.kind !== REC_OBJECT) {
             return failTrap(VmTrapKind.NullPointerException, "Cannot read field on null reference");
+          }
+          if (fieldIdx >= rec.fieldsTag.length) {
+            return failTrap(
+              VmTrapKind.InvalidFieldAccess,
+              `Field index ${fieldIdx} out of bounds for class #${rec.classId} (${rec.fieldsTag.length} fields)`,
+            );
           }
           const tag = rec.fieldsTag[fieldIdx]!;
           regsTag[dst] = tag;
@@ -1198,6 +1271,12 @@ export class RegisterVm {
               "Cannot assign field on null reference",
             );
           }
+          if (fieldIdx >= rec.fieldsTag.length) {
+            return failTrap(
+              VmTrapKind.InvalidFieldAccess,
+              `Field index ${fieldIdx} out of bounds for class #${rec.classId} (${rec.fieldsTag.length} fields)`,
+            );
+          }
           const fieldTag = rec.fieldsTag[fieldIdx]!;
           if (fieldTag === TAG_LONG) {
             rec.fieldsLong![fieldIdx] = regsLong[src]!;
@@ -1218,17 +1297,21 @@ export class RegisterVm {
           }
           if (heap.shouldCollect()) {
             this.funcId = funcId;
+            this.pc = pc;
             this.regBase = regBase;
+            this.callDepth = callDepth;
             this.collectGarbage();
           }
           let arr = heap.allocIntArray(len);
           if (arr === null) {
             this.funcId = funcId;
+            this.pc = pc;
             this.regBase = regBase;
+            this.callDepth = callDepth;
             this.collectGarbage();
             arr = heap.allocIntArray(len);
             if (arr === null) {
-              return failTrap(VmTrapKind.OutOfMemoryError, "Heap object quota exceeded");
+              return failTrap(VmTrapKind.OutOfMemoryError, "Heap quota exceeded");
             }
           }
           const dst = regBase + ((instr >>> 8) & 0xff);
@@ -1248,17 +1331,21 @@ export class RegisterVm {
           }
           if (heap.shouldCollect()) {
             this.funcId = funcId;
+            this.pc = pc;
             this.regBase = regBase;
+            this.callDepth = callDepth;
             this.collectGarbage();
           }
           let arr = heap.allocDoubleArray(len);
           if (arr === null) {
             this.funcId = funcId;
+            this.pc = pc;
             this.regBase = regBase;
+            this.callDepth = callDepth;
             this.collectGarbage();
             arr = heap.allocDoubleArray(len);
             if (arr === null) {
-              return failTrap(VmTrapKind.OutOfMemoryError, "Heap object quota exceeded");
+              return failTrap(VmTrapKind.OutOfMemoryError, "Heap quota exceeded");
             }
           }
           const dst = regBase + ((instr >>> 8) & 0xff);
@@ -1278,17 +1365,21 @@ export class RegisterVm {
           }
           if (heap.shouldCollect()) {
             this.funcId = funcId;
+            this.pc = pc;
             this.regBase = regBase;
+            this.callDepth = callDepth;
             this.collectGarbage();
           }
           let arr = heap.allocRefArray(len);
           if (arr === null) {
             this.funcId = funcId;
+            this.pc = pc;
             this.regBase = regBase;
+            this.callDepth = callDepth;
             this.collectGarbage();
             arr = heap.allocRefArray(len);
             if (arr === null) {
-              return failTrap(VmTrapKind.OutOfMemoryError, "Heap object quota exceeded");
+              return failTrap(VmTrapKind.OutOfMemoryError, "Heap quota exceeded");
             }
           }
           const dst = regBase + ((instr >>> 8) & 0xff);
@@ -1588,6 +1679,9 @@ export class RegisterVm {
 
   runDebug(stepBudget = 1_000_000): VmRunResult {
     this.assertNotReentrant();
+    // Ensure GC in debug/time-travel mode never destructively recycles slots
+    // still referenced by the delta ringbuffer.
+    this.heap.setDebugTombstones(true);
     if (this.halted) {
       if (this.lastTrap !== null) {
         return {
@@ -2116,6 +2210,12 @@ export class RegisterVm {
           if (rec === null || rec.kind !== REC_OBJECT) {
             return failTrap(VmTrapKind.NullPointerException, "Cannot read field on null reference");
           }
+          if (fieldIdx >= rec.fieldsTag.length) {
+            return failTrap(
+              VmTrapKind.InvalidFieldAccess,
+              `Field index ${fieldIdx} out of bounds for class #${rec.classId} (${rec.fieldsTag.length} fields)`,
+            );
+          }
           recordRegBeforeWrite(stepSeq, dst);
           const tag = rec.fieldsTag[fieldIdx]!;
           regsTag[dst] = tag;
@@ -2137,6 +2237,12 @@ export class RegisterVm {
             return failTrap(
               VmTrapKind.NullPointerException,
               "Cannot assign field on null reference",
+            );
+          }
+          if (fieldIdx >= rec.fieldsTag.length) {
+            return failTrap(
+              VmTrapKind.InvalidFieldAccess,
+              `Field index ${fieldIdx} out of bounds for class #${rec.classId} (${rec.fieldsTag.length} fields)`,
             );
           }
           const fieldTag = rec.fieldsTag[fieldIdx]!;
@@ -2168,9 +2274,13 @@ export class RegisterVm {
           if (heap.shouldCollect()) {
             this.collectGarbage();
           }
-          const arr = heap.allocIntArray(len);
+          let arr = heap.allocIntArray(len);
           if (arr === null) {
-            return failTrap(VmTrapKind.OutOfMemoryError, "Heap object quota exceeded");
+            this.collectGarbage();
+            arr = heap.allocIntArray(len);
+            if (arr === null) {
+              return failTrap(VmTrapKind.OutOfMemoryError, "Heap quota exceeded");
+            }
           }
           const dst = regBase + ((instr >>> 8) & 0xff);
           recordRegBeforeWrite(stepSeq, dst);
@@ -2191,9 +2301,13 @@ export class RegisterVm {
           if (heap.shouldCollect()) {
             this.collectGarbage();
           }
-          const arr = heap.allocDoubleArray(len);
+          let arr = heap.allocDoubleArray(len);
           if (arr === null) {
-            return failTrap(VmTrapKind.OutOfMemoryError, "Heap object quota exceeded");
+            this.collectGarbage();
+            arr = heap.allocDoubleArray(len);
+            if (arr === null) {
+              return failTrap(VmTrapKind.OutOfMemoryError, "Heap quota exceeded");
+            }
           }
           const dst = regBase + ((instr >>> 8) & 0xff);
           recordRegBeforeWrite(stepSeq, dst);
@@ -2214,9 +2328,13 @@ export class RegisterVm {
           if (heap.shouldCollect()) {
             this.collectGarbage();
           }
-          const arr = heap.allocRefArray(len);
+          let arr = heap.allocRefArray(len);
           if (arr === null) {
-            return failTrap(VmTrapKind.OutOfMemoryError, "Heap object quota exceeded");
+            this.collectGarbage();
+            arr = heap.allocRefArray(len);
+            if (arr === null) {
+              return failTrap(VmTrapKind.OutOfMemoryError, "Heap quota exceeded");
+            }
           }
           const dst = regBase + ((instr >>> 8) & 0xff);
           recordRegBeforeWrite(stepSeq, dst);
@@ -2529,6 +2647,10 @@ export class RegisterVm {
     const delta = this.deltaRing;
     const targetStep = delta.peekStepId();
     if (targetStep < 0) {
+      return false;
+    }
+    if (!delta.hasCompleteStep(targetStep)) {
+      delta.discardStep(targetStep);
       return false;
     }
 

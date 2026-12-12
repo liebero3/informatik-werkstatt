@@ -773,6 +773,21 @@ export function verifyProgram(program: CompiledProgram): VerificationResult {
           break;
       }
     }
+
+    const lastPc = code.length - 1;
+    const lastOp = decodeOp(code[lastPc]!);
+    if (
+      lastOp !== OpCode.JMP &&
+      lastOp !== OpCode.RET &&
+      lastOp !== OpCode.RET_VOID &&
+      lastOp !== OpCode.HALT
+    ) {
+      errors.push({
+        functionId: fid,
+        pc: lastPc,
+        message: `Function '${fn.name}' must end with an unconditional terminator (JMP, RET, RET_VOID, or HALT)`,
+      });
+    }
   }
 
   return { ok: errors.length === 0, errors };
