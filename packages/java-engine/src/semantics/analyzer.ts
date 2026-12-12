@@ -28,6 +28,7 @@ import {
 } from "../syntax/index.js";
 import {
   diagBreakContinueOutsideLoop,
+  diagCannotExtendFinal,
   diagCyclicInheritance,
   diagDuplicateDeclaration,
   diagFinalMutation,
@@ -115,6 +116,8 @@ export interface ConstructorSymbol {
   readonly className: string;
   readonly params: readonly ParameterSymbol[];
   readonly isSynthetic: boolean;
+  readonly isSyntheticRecordCtor?: boolean;
+  readonly isCompactRecordCtor?: boolean;
   readonly uri: FileUri;
   readonly nodeId: number;
   readonly span: TextSpan;
@@ -126,6 +129,25 @@ export interface TypeParamSymbol {
   readonly boundName: string;
 }
 
+export type SyntheticMethodKind =
+  | { readonly kind: "record_accessor"; readonly componentName: string }
+  | { readonly kind: "record_equals" }
+  | { readonly kind: "record_hashCode" }
+  | { readonly kind: "record_toString" }
+  | { readonly kind: "enum_name" }
+  | { readonly kind: "enum_ordinal" }
+  | { readonly kind: "enum_toString" }
+  | { readonly kind: "enum_values" }
+  | { readonly kind: "enum_valueOf" };
+
+export interface EnumConstantSymbol {
+  readonly name: string;
+  readonly ordinal: number;
+  readonly span: TextSpan;
+  readonly nodeId: number;
+  readonly argListNode: SyntaxNode | null;
+}
+
 export interface MethodSymbol {
   readonly id: string;
   readonly className: string;
@@ -134,6 +156,7 @@ export interface MethodSymbol {
   readonly params: readonly ParameterSymbol[];
   readonly isStatic: boolean;
   readonly annotations: readonly string[];
+  readonly syntheticKind?: SyntheticMethodKind;
   readonly uri: FileUri;
   readonly nodeId: number;
   readonly span: TextSpan;
@@ -144,6 +167,10 @@ export interface ClassSymbol {
   readonly name: string;
   readonly isInterface: boolean;
   readonly isFinal: boolean;
+  readonly isRecord?: boolean;
+  readonly isEnum?: boolean;
+  readonly recordComponents?: readonly ParameterSymbol[];
+  readonly enumConstants?: readonly EnumConstantSymbol[];
   readonly superClassName: string | null;
   readonly interfaceNames: readonly string[];
   readonly superTypeArgs: ReadonlyMap<string, readonly JavaType[]>;
@@ -209,6 +236,7 @@ export type BuiltinCallKind =
   | "Double.isInfinite"
   | "Object.equals"
   | "Object.toString"
+  | "Object.hashCode"
   | "OideInternal.failAssertion"
   | "OideInternal.throwIndexOutOfBounds"
   | "OideInternal.hashCode"
@@ -503,6 +531,7 @@ class SemanticAnalyzer {
   private readonly classes = new Map<string, ClassSymbol>();
   private readonly exprTypes = new Map<string, JavaType>();
   private readonly resolvedSymbols = new Map<string, ResolvedSymbol>();
+  private readonly exprFlow = new Map<string, { readonly whenTrue: readonly LocalVarSymbol[]; readonly whenFalse: readonly LocalVarSymbol[] }>();
   private readonly diagnostics: Diagnostic[] = [];
   private readonly compilationMode: CompilationUnitMode;
   private readonly staticImportsByUri = new Map<FileUri, { className: string; memberName: string | null }[]>();
@@ -611,6 +640,10 @@ class SemanticAnalyzer {
         this.indexClassDecl(child, uri, lineIndex, false);
       } else if (child.kind === SyntaxKind.InterfaceDecl) {
         this.indexClassDecl(child, uri, lineIndex, true);
+      } else if (child.kind === SyntaxKind.RecordDecl) {
+        this.indexRecordDecl(child, uri, lineIndex);
+      } else if (child.kind === SyntaxKind.EnumDecl) {
+        this.indexEnumDecl(child, uri, lineIndex);
       } else if (
         this.compilationMode === "compact_source" &&
         (child.kind === SyntaxKind.MethodDecl || child.kind === SyntaxKind.FieldDecl)
@@ -759,6 +792,10 @@ class SemanticAnalyzer {
           this.indexClassDecl(member, uri, lineIndex, false);
         } else if (member.kind === SyntaxKind.InterfaceDecl) {
           this.indexClassDecl(member, uri, lineIndex, true);
+        } else if (member.kind === SyntaxKind.RecordDecl) {
+          this.indexRecordDecl(member, uri, lineIndex);
+        } else if (member.kind === SyntaxKind.EnumDecl) {
+          this.indexEnumDecl(member, uri, lineIndex);
         }
       }
     }
@@ -766,6 +803,407 @@ class SemanticAnalyzer {
     this.activeTypeParams.clear();
     for (const [k, v] of savedTypeParams) {
       this.activeTypeParams.set(k, v);
+    }
+  }
+
+  private indexRecordDecl(
+    node: SyntaxNode,
+    uri: FileUri,
+    lineIndex: LineIndex,
+  ): void {
+    const idents = node.tokens().filter((t) => t.kind === TokenKind.Identifier);
+    const nameTok =
+      idents.length >= 2 && idents[0]!.text === "record" ? idents[1]! : (idents[0] ?? null);
+    if (nameTok === null) return;
+    const recordName = nameTok.text;
+
+    if (this.classes.has(recordName)) {
+      this.diagnostics.push(
+        diagDuplicateDeclaration(uri, nameTok.span, lineIndex, "Record", recordName, node.id),
+      );
+      return;
+    }
+
+    const typeParams = this.extractTypeParameters(node);
+    const savedTypeParams = new Map(this.activeTypeParams);
+    for (const tp of typeParams) {
+      this.activeTypeParams.set(tp.name, tp.boundName);
+    }
+
+    // Extract optional `implements` interfaces
+    const interfaceNames: string[] = [];
+    const superTypeArgs = new Map<string, readonly JavaType[]>();
+    let inImplements = false;
+    for (const el of node.allElements()) {
+      if (el instanceof SyntaxToken) {
+        if (el.kind === TokenKind.ImplementsKeyword) {
+          inImplements = true;
+          continue;
+        }
+        if (el.kind === TokenKind.LBrace) break;
+      } else if (inImplements && el.kind === SyntaxKind.TypeReference) {
+        const refName = this.extractTypeReferenceName(el);
+        if (refName.length > 0) {
+          const resolvedRef = this.resolveTypeNode(el, uri, lineIndex, false);
+          if (resolvedRef.kind === "class" && resolvedRef.typeArgs !== undefined && resolvedRef.typeArgs.length > 0) {
+            superTypeArgs.set(refName, resolvedRef.typeArgs);
+          }
+          interfaceNames.push(refName);
+        }
+      }
+    }
+
+    // Extract record components from RecordHeader
+    const components: ParameterSymbol[] = [];
+    const header = findDirectChild(node, SyntaxKind.RecordHeader);
+    if (header !== null) {
+      for (const comp of header.children()) {
+        if (comp.kind !== SyntaxKind.RecordComponent) continue;
+        const typeNode = comp.children().find((c) => isTypeNodeKind(c.kind));
+        let compType = typeNode ? this.resolveTypeNode(typeNode, uri, lineIndex, false) : TYPE_ERROR;
+        if (findDirectToken(comp, TokenKind.Ellipsis) !== null) {
+          compType = makeArrayType(compType);
+        }
+        const compNameTok = findDirectToken(comp, TokenKind.Identifier);
+        if (compNameTok === null) continue;
+        components.push({
+          name: compNameTok.text,
+          type: compType,
+          isFinal: false,
+          span: compNameTok.span,
+        });
+      }
+    }
+
+    const cls: ClassSymbol = {
+      name: recordName,
+      isInterface: false,
+      isFinal: true,
+      isRecord: true,
+      recordComponents: components,
+      superClassName: null,
+      interfaceNames,
+      superTypeArgs,
+      typeParams,
+      isCompactImplicit: false,
+      uri,
+      nodeId: node.id,
+      span: nameTok.span,
+      fields: new Map(),
+      constructors: [],
+      methods: [],
+      hasCyclicInheritance: false,
+    };
+    this.classes.set(recordName, cls);
+
+    // Synthesize private final instance fields for each component
+    for (const comp of components) {
+      this.registerField(cls, comp.name, comp.type, false, true, uri, node.id, comp.span, null, lineIndex);
+    }
+
+    // Index explicit record body members
+    const body = findDirectChild(node, SyntaxKind.ClassBody);
+    if (body !== null) {
+      for (const member of body.children()) {
+        if (member.kind === SyntaxKind.FieldDecl) {
+          this.indexFieldDecl(member, cls, uri, lineIndex);
+        } else if (member.kind === SyntaxKind.MethodDecl) {
+          this.indexMethodDecl(member, cls, uri, lineIndex);
+        } else if (member.kind === SyntaxKind.ConstructorDecl) {
+          this.indexConstructorDecl(member, cls, uri, lineIndex);
+        } else if (member.kind === SyntaxKind.ClassDecl) {
+          this.indexClassDecl(member, uri, lineIndex, false);
+        } else if (member.kind === SyntaxKind.InterfaceDecl) {
+          this.indexClassDecl(member, uri, lineIndex, true);
+        } else if (member.kind === SyntaxKind.RecordDecl) {
+          this.indexRecordDecl(member, uri, lineIndex);
+        } else if (member.kind === SyntaxKind.EnumDecl) {
+          this.indexEnumDecl(member, uri, lineIndex);
+        }
+      }
+    }
+
+    // Synthesize canonical constructor if not explicitly declared
+    const canonicalSig = methodSignatureKey(recordName, components);
+    const hasCanonical = cls.constructors.some(
+      (c) => methodSignatureKey(c.className, c.params) === canonicalSig,
+    );
+    if (!hasCanonical) {
+      cls.constructors.push({
+        id: `${recordName}.<init>(${components.map((p) => typeToString(p.type)).join(",")})`,
+        className: recordName,
+        params: components,
+        isSynthetic: true,
+        isSyntheticRecordCtor: true,
+        uri,
+        nodeId: node.id,
+        span: nameTok.span,
+        bodyNode: null,
+      });
+    }
+
+    // Synthesize component accessor methods unless explicitly overridden
+    for (const comp of components) {
+      const accSig = methodSignatureKey(comp.name, []);
+      if (!cls.methods.some((m) => methodSignatureKey(m.name, m.params) === accSig)) {
+        cls.methods.push({
+          id: `${recordName}.${accSig}`,
+          className: recordName,
+          name: comp.name,
+          returnType: comp.type,
+          params: [],
+          isStatic: false,
+          annotations: [],
+          syntheticKind: { kind: "record_accessor", componentName: comp.name },
+          uri,
+          nodeId: node.id,
+          span: comp.span,
+          bodyNode: null,
+        });
+      }
+    }
+
+    // Synthesize equals(Object), hashCode(), toString() unless explicitly overridden
+    const equalsParams: ParameterSymbol[] = [
+      { name: "other", type: TYPE_OBJECT, isFinal: false, span: nameTok.span },
+    ];
+    if (!cls.methods.some((m) => methodSignatureKey(m.name, m.params) === "equals(Object)")) {
+      cls.methods.push({
+        id: `${recordName}.equals(Object)`,
+        className: recordName,
+        name: "equals",
+        returnType: TYPE_BOOLEAN,
+        params: equalsParams,
+        isStatic: false,
+        annotations: [],
+        syntheticKind: { kind: "record_equals" },
+        uri,
+        nodeId: node.id,
+        span: nameTok.span,
+        bodyNode: null,
+      });
+    }
+    if (!cls.methods.some((m) => methodSignatureKey(m.name, m.params) === "hashCode()")) {
+      cls.methods.push({
+        id: `${recordName}.hashCode()`,
+        className: recordName,
+        name: "hashCode",
+        returnType: TYPE_INT,
+        params: [],
+        isStatic: false,
+        annotations: [],
+        syntheticKind: { kind: "record_hashCode" },
+        uri,
+        nodeId: node.id,
+        span: nameTok.span,
+        bodyNode: null,
+      });
+    }
+    if (!cls.methods.some((m) => methodSignatureKey(m.name, m.params) === "toString()")) {
+      cls.methods.push({
+        id: `${recordName}.toString()`,
+        className: recordName,
+        name: "toString",
+        returnType: TYPE_STRING,
+        params: [],
+        isStatic: false,
+        annotations: [],
+        syntheticKind: { kind: "record_toString" },
+        uri,
+        nodeId: node.id,
+        span: nameTok.span,
+        bodyNode: null,
+      });
+    }
+
+    this.activeTypeParams.clear();
+    for (const [k, v] of savedTypeParams) {
+      this.activeTypeParams.set(k, v);
+    }
+  }
+
+  private indexEnumDecl(
+    node: SyntaxNode,
+    uri: FileUri,
+    lineIndex: LineIndex,
+  ): void {
+    const nameTok = findDirectToken(node, TokenKind.Identifier);
+    if (nameTok === null) return;
+    const enumName = nameTok.text;
+
+    if (this.classes.has(enumName)) {
+      this.diagnostics.push(
+        diagDuplicateDeclaration(uri, nameTok.span, lineIndex, "Enum", enumName, node.id),
+      );
+      return;
+    }
+
+    // Extract optional `implements` interfaces
+    const interfaceNames: string[] = [];
+    const superTypeArgs = new Map<string, readonly JavaType[]>();
+    let inImplements = false;
+    for (const el of node.allElements()) {
+      if (el instanceof SyntaxToken) {
+        if (el.kind === TokenKind.ImplementsKeyword) {
+          inImplements = true;
+          continue;
+        }
+        if (el.kind === TokenKind.LBrace) break;
+      } else if (inImplements && el.kind === SyntaxKind.TypeReference) {
+        const refName = this.extractTypeReferenceName(el);
+        if (refName.length > 0) {
+          const resolvedRef = this.resolveTypeNode(el, uri, lineIndex, false);
+          if (resolvedRef.kind === "class" && resolvedRef.typeArgs !== undefined && resolvedRef.typeArgs.length > 0) {
+            superTypeArgs.set(refName, resolvedRef.typeArgs);
+          }
+          interfaceNames.push(refName);
+        }
+      }
+    }
+
+    const enumConstants: EnumConstantSymbol[] = [];
+    const enumType = makeClassType(enumName);
+
+    const cls: ClassSymbol = {
+      name: enumName,
+      isInterface: false,
+      isFinal: true,
+      isEnum: true,
+      enumConstants,
+      superClassName: null,
+      interfaceNames,
+      superTypeArgs,
+      typeParams: [],
+      isCompactImplicit: false,
+      uri,
+      nodeId: node.id,
+      span: nameTok.span,
+      fields: new Map(),
+      constructors: [],
+      methods: [],
+      hasCyclicInheritance: false,
+    };
+    this.classes.set(enumName, cls);
+
+    // Synthetic instance fields for name() and ordinal()
+    this.registerField(cls, "$name", TYPE_STRING, false, true, uri, node.id, nameTok.span, null, lineIndex);
+    this.registerField(cls, "$ordinal", TYPE_INT, false, true, uri, node.id, nameTok.span, null, lineIndex);
+
+    const body = findDirectChild(node, SyntaxKind.EnumBody);
+    if (body !== null) {
+      let ordinal = 0;
+      for (const member of body.children()) {
+        if (member.kind === SyntaxKind.EnumConstant) {
+          const constTok = findDirectToken(member, TokenKind.Identifier);
+          if (constTok === null) continue;
+          const argListNode = findDirectChild(member, SyntaxKind.ArgumentList);
+          enumConstants.push({
+            name: constTok.text,
+            ordinal,
+            span: constTok.span,
+            nodeId: member.id,
+            argListNode,
+          });
+          this.registerField(cls, constTok.text, enumType, true, true, uri, member.id, constTok.span, null, lineIndex);
+          ordinal++;
+        } else if (member.kind === SyntaxKind.FieldDecl) {
+          this.indexFieldDecl(member, cls, uri, lineIndex);
+        } else if (member.kind === SyntaxKind.MethodDecl) {
+          this.indexMethodDecl(member, cls, uri, lineIndex);
+        } else if (member.kind === SyntaxKind.ConstructorDecl) {
+          this.indexConstructorDecl(member, cls, uri, lineIndex);
+        } else if (member.kind === SyntaxKind.ClassDecl) {
+          this.indexClassDecl(member, uri, lineIndex, false);
+        } else if (member.kind === SyntaxKind.InterfaceDecl) {
+          this.indexClassDecl(member, uri, lineIndex, true);
+        } else if (member.kind === SyntaxKind.RecordDecl) {
+          this.indexRecordDecl(member, uri, lineIndex);
+        } else if (member.kind === SyntaxKind.EnumDecl) {
+          this.indexEnumDecl(member, uri, lineIndex);
+        }
+      }
+    }
+
+    // Synthesize name(), ordinal(), toString() (unless overridden), values(), valueOf(String)
+    if (!cls.methods.some((m) => methodSignatureKey(m.name, m.params) === "name()")) {
+      cls.methods.push({
+        id: `${enumName}.name()`,
+        className: enumName,
+        name: "name",
+        returnType: TYPE_STRING,
+        params: [],
+        isStatic: false,
+        annotations: [],
+        syntheticKind: { kind: "enum_name" },
+        uri,
+        nodeId: node.id,
+        span: nameTok.span,
+        bodyNode: null,
+      });
+    }
+    if (!cls.methods.some((m) => methodSignatureKey(m.name, m.params) === "ordinal()")) {
+      cls.methods.push({
+        id: `${enumName}.ordinal()`,
+        className: enumName,
+        name: "ordinal",
+        returnType: TYPE_INT,
+        params: [],
+        isStatic: false,
+        annotations: [],
+        syntheticKind: { kind: "enum_ordinal" },
+        uri,
+        nodeId: node.id,
+        span: nameTok.span,
+        bodyNode: null,
+      });
+    }
+    if (!cls.methods.some((m) => methodSignatureKey(m.name, m.params) === "toString()")) {
+      cls.methods.push({
+        id: `${enumName}.toString()`,
+        className: enumName,
+        name: "toString",
+        returnType: TYPE_STRING,
+        params: [],
+        isStatic: false,
+        annotations: [],
+        syntheticKind: { kind: "enum_toString" },
+        uri,
+        nodeId: node.id,
+        span: nameTok.span,
+        bodyNode: null,
+      });
+    }
+    if (!cls.methods.some((m) => methodSignatureKey(m.name, m.params) === "values()")) {
+      cls.methods.push({
+        id: `${enumName}.values()`,
+        className: enumName,
+        name: "values",
+        returnType: makeArrayType(enumType),
+        params: [],
+        isStatic: true,
+        annotations: [],
+        syntheticKind: { kind: "enum_values" },
+        uri,
+        nodeId: node.id,
+        span: nameTok.span,
+        bodyNode: null,
+      });
+    }
+    if (!cls.methods.some((m) => methodSignatureKey(m.name, m.params) === "valueOf(String)")) {
+      cls.methods.push({
+        id: `${enumName}.valueOf(String)`,
+        className: enumName,
+        name: "valueOf",
+        returnType: enumType,
+        params: [{ name: "name", type: TYPE_STRING, isFinal: false, span: nameTok.span }],
+        isStatic: true,
+        annotations: [],
+        syntheticKind: { kind: "enum_valueOf" },
+        uri,
+        nodeId: node.id,
+        span: nameTok.span,
+        bodyNode: null,
+      });
     }
   }
 
@@ -930,7 +1368,12 @@ class SemanticAnalyzer {
     }
 
     const paramListNode = findDirectChild(node, SyntaxKind.ParameterList);
-    const params = paramListNode ? this.extractParameters(paramListNode, uri, lineIndex) : [];
+    const isCompactRecordCtor = Boolean(cls.isRecord && paramListNode === null);
+    const params = isCompactRecordCtor
+      ? (cls.recordComponents ?? []).map((c) => ({ ...c, isFinal: false }))
+      : paramListNode
+        ? this.extractParameters(paramListNode, uri, lineIndex)
+        : [];
     const bodyNode = findDirectChild(node, SyntaxKind.Block);
 
     const sig = methodSignatureKey(cls.name, params);
@@ -947,6 +1390,7 @@ class SemanticAnalyzer {
       className: cls.name,
       params,
       isSynthetic: false,
+      ...(isCompactRecordCtor ? { isCompactRecordCtor: true } : {}),
       uri,
       nodeId: node.id,
       span: nameTok.span,
@@ -984,13 +1428,21 @@ class SemanticAnalyzer {
     for (const cls of this.classes.values()) {
       if (
         cls.superClassName !== null &&
-        cls.superClassName !== "Object" &&
-        !this.classes.has(cls.superClassName)
+        cls.superClassName !== "Object"
       ) {
-        const lineIndex = this.lineIndices.get(cls.uri)!;
-        this.diagnostics.push(
-          diagUnresolvedSymbol(cls.uri, cls.span, lineIndex, "Oberklasse", cls.superClassName, cls.nodeId),
-        );
+        const sup = this.classes.get(cls.superClassName);
+        if (sup === undefined) {
+          const lineIndex = this.lineIndices.get(cls.uri)!;
+          this.diagnostics.push(
+            diagUnresolvedSymbol(cls.uri, cls.span, lineIndex, "Oberklasse", cls.superClassName, cls.nodeId),
+          );
+        } else if (sup.isFinal || sup.isRecord || sup.isEnum) {
+          const lineIndex = this.lineIndices.get(cls.uri)!;
+          const superKind = sup.isRecord ? "record" : sup.isEnum ? "enum" : "final";
+          this.diagnostics.push(
+            diagCannotExtendFinal(cls.uri, cls.span, lineIndex, cls.name, sup.name, superKind, cls.nodeId),
+          );
+        }
       }
       for (const iface of cls.interfaceNames) {
         if (!this.classes.has(iface)) {
@@ -1166,6 +1618,7 @@ class SemanticAnalyzer {
         name !== "Exception" &&
         name !== "RuntimeException" &&
         name !== "ArithmeticException" &&
+        name !== "IllegalArgumentException" &&
         name !== "NullPointerException" &&
         name !== "ArrayIndexOutOfBoundsException"
       ) {
@@ -1204,6 +1657,29 @@ class SemanticAnalyzer {
   }
 
   private checkClassBodiesInner(cls: ClassSymbol): void {
+
+    // 0. Enum constant constructor arguments
+    if (cls.isEnum && cls.enumConstants !== undefined) {
+      this.currentIsStatic = true;
+      this.currentInConstructor = false;
+      this.currentReturnType = TYPE_VOID;
+      const emptyScope = new LexicalScope(null);
+      for (const ec of cls.enumConstants) {
+        const argNodes = ec.argListNode ? ec.argListNode.children() : [];
+        const argTypes = argNodes.map((a) => this.checkExpression(a, emptyScope));
+        const ctor = this.resolveOverload(
+          cls.constructors,
+          argTypes,
+          (c) => c.params.map((p) => p.type),
+          ec.span,
+          `${cls.name}.${ec.name}`,
+          ec.nodeId,
+        );
+        if (ctor) {
+          this.setResolvedSymbol(ec.nodeId, { kind: "constructor", symbol: ctor });
+        }
+      }
+    }
 
     // 1. Field initializers
     for (const field of cls.fields.values()) {
@@ -1333,6 +1809,10 @@ class SemanticAnalyzer {
       case SyntaxKind.IfStmt: {
         const children = stmt.children();
         const cond = children[0];
+        let condFlow: { readonly whenTrue: readonly LocalVarSymbol[]; readonly whenFalse: readonly LocalVarSymbol[] } = {
+          whenTrue: [],
+          whenFalse: [],
+        };
         if (cond) {
           const condType = this.checkExpression(cond, scope);
           if (!isBooleanType(condType) && !isErrorType(condType)) {
@@ -1340,15 +1820,50 @@ class SemanticAnalyzer {
               diagTypeMismatch(this.currentUri, cond.span, this.currentLineIndex, "boolean", typeToString(condType), cond.id),
             );
           }
+          condFlow = this.getExprFlow(cond.id);
         }
-        if (children[1]) this.checkStatement(children[1], scope);
-        if (children[2]) this.checkStatement(children[2], scope);
+        const thenStmt = children[1];
+        const elseStmt = children[2];
+        if (thenStmt) {
+          const thenScope = this.scopeWithBindings(scope, condFlow.whenTrue);
+          this.checkStatement(thenStmt, thenScope);
+        }
+        if (elseStmt) {
+          const elseScope = this.scopeWithBindings(scope, condFlow.whenFalse);
+          this.checkStatement(elseStmt, elseScope);
+        }
+        // JLS §6.3.2.2: Pattern variables in scope after an `if` statement when one branch cannot complete normally
+        if (thenStmt && !elseStmt) {
+          if (this.cannotCompleteNormally(thenStmt) && condFlow.whenFalse.length > 0) {
+            for (const sym of condFlow.whenFalse) {
+              if (!scope.vars.has(sym.name)) {
+                scope.vars.set(sym.name, sym);
+              }
+            }
+          }
+        } else if (thenStmt && elseStmt) {
+          const thenAbrupt = this.cannotCompleteNormally(thenStmt);
+          const elseAbrupt = this.cannotCompleteNormally(elseStmt);
+          if (thenAbrupt && !elseAbrupt) {
+            for (const sym of condFlow.whenFalse) {
+              if (!scope.vars.has(sym.name)) scope.vars.set(sym.name, sym);
+            }
+          } else if (!thenAbrupt && elseAbrupt) {
+            for (const sym of condFlow.whenTrue) {
+              if (!scope.vars.has(sym.name)) scope.vars.set(sym.name, sym);
+            }
+          }
+        }
         return;
       }
 
       case SyntaxKind.WhileStmt: {
         const children = stmt.children();
         const cond = children[0];
+        let condFlow: { readonly whenTrue: readonly LocalVarSymbol[]; readonly whenFalse: readonly LocalVarSymbol[] } = {
+          whenTrue: [],
+          whenFalse: [],
+        };
         if (cond) {
           const condType = this.checkExpression(cond, scope);
           if (!isBooleanType(condType) && !isErrorType(condType)) {
@@ -1356,9 +1871,13 @@ class SemanticAnalyzer {
               diagTypeMismatch(this.currentUri, cond.span, this.currentLineIndex, "boolean", typeToString(condType), cond.id),
             );
           }
+          condFlow = this.getExprFlow(cond.id);
         }
         this.loopDepth++;
-        if (children[1]) this.checkStatement(children[1], scope);
+        if (children[1]) {
+          const bodyScope = this.scopeWithBindings(scope, condFlow.whenTrue);
+          this.checkStatement(children[1], bodyScope);
+        }
         this.loopDepth--;
         return;
       }
@@ -1634,6 +2153,53 @@ class SemanticAnalyzer {
     }
   }
 
+  private checkSwitchCaseLabelExpr(
+    caseExpr: SyntaxNode,
+    selectorType: JavaType,
+    scope: LexicalScope,
+  ): void {
+    // JLS §14.11.1: Enum switch case labels use unqualified enum constant names
+    if (selectorType.kind === "class") {
+      const enumCls = this.classes.get(selectorType.name);
+      if (enumCls?.isEnum && caseExpr.kind === SyntaxKind.IdentifierExpr) {
+        const identTok = findDirectToken(caseExpr, TokenKind.Identifier);
+        if (identTok !== null) {
+          const field = enumCls.fields.get(identTok.text);
+          if (field && field.isStatic && enumCls.enumConstants?.some((c) => c.name === identTok.text)) {
+            this.setResolvedSymbol(caseExpr.id, { kind: "field", symbol: field });
+            this.setNodeType(caseExpr.id, selectorType);
+            return;
+          }
+          this.diagnostics.push(
+            diagUnresolvedSymbol(
+              this.currentUri,
+              identTok.span,
+              this.currentLineIndex,
+              "Enum-Konstante",
+              `${enumCls.name}.${identTok.text}`,
+              caseExpr.id,
+            ),
+          );
+          this.setNodeType(caseExpr.id, TYPE_ERROR);
+          return;
+        }
+      }
+    }
+    const caseType = this.checkExpression(caseExpr, scope);
+    if (!isAssignable(selectorType, caseType, (a, b) => this.isSubtype(a, b))) {
+      this.diagnostics.push(
+        diagTypeMismatch(
+          this.currentUri,
+          caseExpr.span,
+          this.currentLineIndex,
+          typeToString(selectorType),
+          typeToString(caseType),
+          caseExpr.id,
+        ),
+      );
+    }
+  }
+
   private checkSwitchRule(
     rule: SyntaxNode,
     selectorType: JavaType,
@@ -1643,19 +2209,7 @@ class SemanticAnalyzer {
     if (label) {
       for (const child of label.children()) {
         if (child.kind !== SyntaxKind.TypePattern) {
-          const caseType = this.checkExpression(child, scope);
-          if (!isAssignable(selectorType, caseType, (a, b) => this.isSubtype(a, b))) {
-            this.diagnostics.push(
-              diagTypeMismatch(
-                this.currentUri,
-                child.span,
-                this.currentLineIndex,
-                typeToString(selectorType),
-                typeToString(caseType),
-                child.id,
-              ),
-            );
-          }
+          this.checkSwitchCaseLabelExpr(child, selectorType, scope);
         }
       }
     }
@@ -1822,6 +2376,12 @@ class SemanticAnalyzer {
       case SyntaxKind.ParenthesizedExpr: {
         const inner = node.children()[0];
         const t = inner ? this.checkExpression(inner, scope) : TYPE_ERROR;
+        if (inner) {
+          const innerFlow = this.getExprFlow(inner.id);
+          if (innerFlow.whenTrue.length > 0 || innerFlow.whenFalse.length > 0) {
+            this.setExprFlow(node.id, innerFlow);
+          }
+        }
         return this.setNodeType(node.id, t);
       }
 
@@ -2478,6 +3038,10 @@ class SemanticAnalyzer {
           this.setResolvedSymbol(node.id, { kind: "builtin_call", builtin: "Object.toString", argTypes: [], returnType: TYPE_STRING });
           return TYPE_STRING;
         }
+        if (methodName === "hashCode" && argTypes.length === 0) {
+          this.setResolvedSymbol(node.id, { kind: "builtin_call", builtin: "Object.hashCode", argTypes: [], returnType: TYPE_INT });
+          return TYPE_INT;
+        }
       }
 
       this.diagnostics.push(
@@ -2714,14 +3278,22 @@ class SemanticAnalyzer {
     if (isErrorType(t)) return TYPE_ERROR;
 
     switch (opTok.kind) {
-      case TokenKind.Bang:
+      case TokenKind.Bang: {
         if (!isBooleanType(t)) {
           this.diagnostics.push(
             diagTypeMismatch(this.currentUri, operand.span, this.currentLineIndex, "boolean", typeToString(t), operand.id),
           );
           return TYPE_ERROR;
         }
+        const innerFlow = this.getExprFlow(operand.id);
+        if (innerFlow.whenTrue.length > 0 || innerFlow.whenFalse.length > 0) {
+          this.setExprFlow(node.id, {
+            whenTrue: innerFlow.whenFalse,
+            whenFalse: innerFlow.whenTrue,
+          });
+        }
         return TYPE_BOOLEAN;
+      }
 
       case TokenKind.Plus:
       case TokenKind.Minus:
@@ -2780,7 +3352,30 @@ class SemanticAnalyzer {
     if (!lhsNode || !rhsNode || !opTok) return TYPE_ERROR;
 
     const lhs = this.checkExpression(lhsNode, scope);
-    const rhs = this.checkExpression(rhsNode, scope);
+    const lhsFlow = this.getExprFlow(lhsNode.id);
+    let rhsScope = scope;
+    if (opTok.kind === TokenKind.AmpAmp && lhsFlow.whenTrue.length > 0) {
+      rhsScope = this.scopeWithBindings(scope, lhsFlow.whenTrue);
+    } else if (opTok.kind === TokenKind.PipePipe && lhsFlow.whenFalse.length > 0) {
+      rhsScope = this.scopeWithBindings(scope, lhsFlow.whenFalse);
+    }
+    const rhs = this.checkExpression(rhsNode, rhsScope);
+    const rhsFlow = this.getExprFlow(rhsNode.id);
+    if (opTok.kind === TokenKind.AmpAmp) {
+      if (lhsFlow.whenTrue.length > 0 || rhsFlow.whenTrue.length > 0) {
+        this.setExprFlow(node.id, {
+          whenTrue: [...lhsFlow.whenTrue, ...rhsFlow.whenTrue],
+          whenFalse: [],
+        });
+      }
+    } else if (opTok.kind === TokenKind.PipePipe) {
+      if (lhsFlow.whenFalse.length > 0 || rhsFlow.whenFalse.length > 0) {
+        this.setExprFlow(node.id, {
+          whenTrue: [],
+          whenFalse: [...lhsFlow.whenFalse, ...rhsFlow.whenFalse],
+        });
+      }
+    }
     if (isErrorType(lhs) || isErrorType(rhs)) {
       if (
         opTok.kind === TokenKind.EqEq ||
@@ -2989,8 +3584,9 @@ class SemanticAnalyzer {
         diagTypeMismatch(this.currentUri, cond.span, this.currentLineIndex, "boolean", typeToString(condType), cond.id),
       );
     }
-    const t1 = this.checkExpression(thenExpr, scope);
-    const t2 = this.checkExpression(elseExpr, scope);
+    const condFlow = this.getExprFlow(cond.id);
+    const t1 = this.checkExpression(thenExpr, this.scopeWithBindings(scope, condFlow.whenTrue));
+    const t2 = this.checkExpression(elseExpr, this.scopeWithBindings(scope, condFlow.whenFalse));
     if (isVoidType(t1)) {
       this.diagnostics.push(
         diagTypeMismatch(this.currentUri, thenExpr.span, this.currentLineIndex, "einen Wert", "void", thenExpr.id),
@@ -3062,11 +3658,79 @@ class SemanticAnalyzer {
         );
       }
     }
+    let targetType: JavaType = TYPE_ERROR;
     if (typeNode) {
-      const targetType = this.resolveTypeNode(typeNode, this.currentUri, this.currentLineIndex, true);
+      targetType = this.resolveTypeNode(typeNode, this.currentUri, this.currentLineIndex, true);
       this.setNodeType(typeNode.id, targetType);
     }
+    const typePat = findDirectChild(node, SyntaxKind.TypePattern);
+    if (typePat !== null) {
+      const varTok = findDirectToken(typePat, TokenKind.Identifier);
+      if (varTok !== null) {
+        if (scope.hasInChain(varTok.text)) {
+          this.diagnostics.push(
+            diagDuplicateDeclaration(
+              this.currentUri,
+              varTok.span,
+              this.currentLineIndex,
+              "Pattern-Variable",
+              varTok.text,
+              typePat.id,
+            ),
+          );
+        } else {
+          const sym: LocalVarSymbol = {
+            name: varTok.text,
+            type: targetType,
+            isFinal: false,
+            declNodeId: typePat.id,
+            span: varTok.span,
+          };
+          this.setNodeType(typePat.id, targetType);
+          this.setResolvedSymbol(typePat.id, { kind: "local", symbol: sym });
+          this.setExprFlow(node.id, { whenTrue: [sym], whenFalse: [] });
+        }
+      }
+    }
     return TYPE_BOOLEAN;
+  }
+
+  private getExprFlow(nodeId: number): { readonly whenTrue: readonly LocalVarSymbol[]; readonly whenFalse: readonly LocalVarSymbol[] } {
+    return this.exprFlow.get(makeNodeKey(this.currentUri, nodeId)) ?? { whenTrue: [], whenFalse: [] };
+  }
+
+  private setExprFlow(
+    nodeId: number,
+    flow: { readonly whenTrue: readonly LocalVarSymbol[]; readonly whenFalse: readonly LocalVarSymbol[] },
+  ): void {
+    this.exprFlow.set(makeNodeKey(this.currentUri, nodeId), flow);
+  }
+
+  private scopeWithBindings(parent: LexicalScope, bindings: readonly LocalVarSymbol[]): LexicalScope {
+    const child = new LexicalScope(parent);
+    for (const sym of bindings) {
+      child.vars.set(sym.name, sym);
+    }
+    return child;
+  }
+
+  private cannotCompleteNormally(stmt: SyntaxNode): boolean {
+    switch (stmt.kind) {
+      case SyntaxKind.ReturnStmt:
+      case SyntaxKind.ThrowStmt:
+      case SyntaxKind.BreakStmt:
+      case SyntaxKind.ContinueStmt:
+        return true;
+      case SyntaxKind.Block:
+        return stmt.children().some((c) => this.cannotCompleteNormally(c));
+      case SyntaxKind.IfStmt: {
+        const ch = stmt.children();
+        if (ch.length < 3) return false;
+        return this.cannotCompleteNormally(ch[1]!) && this.cannotCompleteNormally(ch[2]!);
+      }
+      default:
+        return false;
+    }
   }
 
   private checkSwitchExpr(node: SyntaxNode, scope: LexicalScope): JavaType {
@@ -3083,12 +3747,7 @@ class SemanticAnalyzer {
         if (label) {
           for (const c of label.children()) {
             if (c.kind !== SyntaxKind.TypePattern) {
-              const caseType = this.checkExpression(c, scope);
-              if (!isAssignable(selectorType, caseType, (a, b) => this.isSubtype(a, b))) {
-                this.diagnostics.push(
-                  diagTypeMismatch(this.currentUri, c.span, this.currentLineIndex, typeToString(selectorType), typeToString(caseType), c.id),
-                );
-              }
+              this.checkSwitchCaseLabelExpr(c, selectorType, scope);
             }
           }
         }

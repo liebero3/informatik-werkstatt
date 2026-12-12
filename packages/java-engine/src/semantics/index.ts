@@ -44,6 +44,7 @@ export {
 export {
   createSemanticDiagnostic,
   diagBreakContinueOutsideLoop,
+  diagCannotExtendFinal,
   diagCyclicInheritance,
   diagDuplicateDeclaration,
   diagFinalMutation,
@@ -62,6 +63,7 @@ export {
   type BuiltinCallKind,
   type ClassSymbol,
   type ConstructorSymbol,
+  type EnumConstantSymbol,
   type FieldSymbol,
   type LocalVarSymbol,
   type MethodSymbol,
@@ -70,5 +72,6 @@ export {
   type ResolvedSymbol,
   type SemanticModel,
   type SourceFileInput,
+  type SyntheticMethodKind,
   type TypeParamSymbol,
 } from "./analyzer.js";

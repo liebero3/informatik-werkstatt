@@ -428,6 +428,23 @@ function buildSubstMap(
   return subst;
 }
 
+function formatClassHeader(cls: ClassSymbol): string {
+  const tp =
+    cls.typeParams.length > 0
+      ? `<${cls.typeParams.map((t) => t.name).join(", ")}>`
+      : "";
+  if (cls.isRecord) {
+    const comps = (cls.recordComponents ?? [])
+      .map((c) => `${formatJavaType(c.type)} ${c.name}`)
+      .join(", ");
+    return `record ${cls.name}${tp}(${comps})`;
+  }
+  if (cls.isEnum) {
+    return `enum ${cls.name}`;
+  }
+  return `${cls.isInterface ? "interface" : "class"} ${cls.name}${tp}`;
+}
+
 function formatMethodSignature(
   name: string,
   returnType: JavaType,
@@ -448,24 +465,30 @@ function findDeepestTokenAtOffset(root: SyntaxNode, offset: number): SyntaxToken
   let node: SyntaxNode = root;
   while (true) {
     let matchedChild: SyntaxNode | null = null;
+    let boundaryToken: SyntaxToken | null = null;
     for (const el of node.allElements()) {
       if (el instanceof SyntaxToken) {
-        if (offset >= el.span.from && offset <= el.span.to && el.span.to > el.span.from) {
+        if (offset >= el.span.from && offset < el.span.to) {
           return el;
+        }
+        if (offset === el.span.to && el.span.to > el.span.from) {
+          boundaryToken = el;
         }
       } else {
         if (offset >= el.fullSpan.from && offset <= el.fullSpan.to) {
-          if (offset >= el.span.from && offset <= el.span.to) {
+          if (offset >= el.span.from && offset < el.span.to) {
             matchedChild = el;
             break;
           }
-          if (matchedChild === null) {
+          if (offset >= el.span.from && offset <= el.span.to && matchedChild === null) {
+            matchedChild = el;
+          } else if (matchedChild === null) {
             matchedChild = el;
           }
         }
       }
     }
-    if (matchedChild === null) return null;
+    if (matchedChild === null) return boundaryToken;
     node = matchedChild;
   }
 }
@@ -858,6 +881,8 @@ export class JavaLanguageService {
 
       for (const field of cur.fields.values()) {
         if (staticOnly !== field.isStatic) continue;
+        if (field.name.startsWith("$")) continue;
+        if (cur.isRecord && !field.isStatic) continue;
         const ft = subst ? substituteTypeParams(field.type, subst) : field.type;
         addItem(
           field.name,
@@ -958,7 +983,7 @@ export class JavaLanguageService {
         }
       }
 
-      // Local variable declarations before offset
+      // Local variable declarations & instanceof pattern variables before offset
       walkCst(enclosingMethod, (n) => {
         if (n.kind === SyntaxKind.VariableDeclarator && n.span.from <= offset) {
           const nameTok = findDirectToken(n, TokenKind.Identifier);
@@ -967,18 +992,33 @@ export class JavaLanguageService {
           const typeStr =
             sym?.kind === "local" ? formatJavaType(sym.symbol.type) : "var";
           addItem(nameTok.text, "variable", `${typeStr} ${nameTok.text}`, nameTok.text, undefined, 55);
+        } else if (n.kind === SyntaxKind.TypePattern && n.span.from <= offset) {
+          const nameTok = findDirectToken(n, TokenKind.Identifier);
+          if (!nameTok) return;
+          const sym = model.resolvedSymbols.get(model.nodeKey(uri, n.id));
+          const typeStr =
+            sym?.kind === "local" ? formatJavaType(sym.symbol.type) : "Object";
+          addItem(nameTok.text, "variable", `${typeStr} ${nameTok.text}`, nameTok.text, undefined, 55);
         }
       });
     }
 
-    // 2. Enclosing class fields & methods
+    // 2. Enclosing class / record / enum fields & methods
     const enclosingClassNode = findEnclosingNode(
       root,
       offset,
-      (n) => n.kind === SyntaxKind.ClassDecl || n.kind === SyntaxKind.InterfaceDecl,
+      (n) =>
+        n.kind === SyntaxKind.ClassDecl ||
+        n.kind === SyntaxKind.InterfaceDecl ||
+        n.kind === SyntaxKind.RecordDecl ||
+        n.kind === SyntaxKind.EnumDecl,
     );
     if (enclosingClassNode !== null) {
-      const classNameTok = findDirectToken(enclosingClassNode, TokenKind.Identifier);
+      const idents = enclosingClassNode.tokens().filter((t) => t.kind === TokenKind.Identifier);
+      const classNameTok =
+        enclosingClassNode.kind === SyntaxKind.RecordDecl && idents.length >= 2 && idents[0]!.text === "record"
+          ? idents[1]!
+          : (idents[0] ?? null);
       const cls = classNameTok ? model.classes.get(classNameTok.text) : undefined;
       if (cls) {
         this.collectClassMembers(model, cls, undefined, false, addItem);
@@ -996,7 +1036,7 @@ export class JavaLanguageService {
       addItem(
         cls.name,
         "class",
-        `${cls.isInterface ? "interface" : "class"} ${cls.name}${typeParamSuffix}`,
+        formatClassHeader(cls),
         cls.name,
         cls.name,
         25,
@@ -1088,21 +1128,20 @@ export class JavaLanguageService {
     // 2. Check resolved symbol on parent node (IdentifierExpr, MemberAccessExpr, VariableDeclarator, etc.)
     const sym = model.resolvedSymbols.get(model.nodeKey(uri, parent.id));
     if (sym !== undefined) {
-      return this.hoverFromResolvedSymbol(model, sym, token.span);
+      const hover = this.hoverFromResolvedSymbol(model, sym, token.span);
+      if (hover !== null) {
+        return hover;
+      }
     }
 
     // 3. Check TypeReference (class name)
     if (parent.kind === SyntaxKind.TypeReference) {
       const cls = model.classes.get(token.text);
       if (cls) {
-        const tp =
-          cls.typeParams.length > 0
-            ? `<${cls.typeParams.map((t) => t.name).join(", ")}>`
-            : "";
         const doc = SYMBOL_DOCS_DE[cls.name];
         return {
           span: token.span,
-          signature: `${cls.isInterface ? "interface" : "class"} ${cls.name}${tp}`,
+          signature: formatClassHeader(cls),
           typeName: cls.name,
           ...(doc !== undefined ? { documentationDe: doc } : {}),
         };
@@ -1116,17 +1155,53 @@ export class JavaLanguageService {
       }
     }
 
-    // 4. Check Declaration sites (ClassDecl, MethodDecl, FieldDecl, Parameter, VariableDeclarator)
-    if (parent.kind === SyntaxKind.ClassDecl || parent.kind === SyntaxKind.InterfaceDecl) {
+    // 4. Check Declaration sites (ClassDecl, InterfaceDecl, RecordDecl, EnumDecl, EnumConstant, RecordComponent, MethodDecl, FieldDecl, Parameter, VariableDeclarator)
+    if (
+      parent.kind === SyntaxKind.ClassDecl ||
+      parent.kind === SyntaxKind.InterfaceDecl ||
+      parent.kind === SyntaxKind.RecordDecl ||
+      parent.kind === SyntaxKind.EnumDecl
+    ) {
       const cls = model.classes.get(token.text);
       if (cls) {
         const doc = SYMBOL_DOCS_DE[cls.name];
         return {
           span: token.span,
-          signature: `${cls.isInterface ? "interface" : "class"} ${cls.name}`,
+          signature: formatClassHeader(cls),
           typeName: cls.name,
           ...(doc !== undefined ? { documentationDe: doc } : {}),
         };
+      }
+    }
+
+    if (parent.kind === SyntaxKind.EnumConstant) {
+      for (const cls of model.classes.values()) {
+        if (!cls.isEnum || cls.uri !== uri) continue;
+        const ec = cls.enumConstants?.find((c) => c.nodeId === parent.id);
+        if (ec) {
+          return {
+            span: token.span,
+            signature: `${cls.name}.${ec.name} (ordinal ${ec.ordinal})`,
+            typeName: cls.name,
+          };
+        }
+      }
+    }
+
+    if (parent.kind === SyntaxKind.RecordComponent) {
+      for (const cls of model.classes.values()) {
+        if (!cls.isRecord || cls.uri !== uri) continue;
+        const comp = cls.recordComponents?.find(
+          (c) => c.name === token.text && c.span.from <= token.span.from && token.span.to <= c.span.to,
+        );
+        if (comp) {
+          const tn = formatJavaType(comp.type);
+          return {
+            span: token.span,
+            signature: `(Komponente) ${tn} ${cls.name}.${comp.name}`,
+            typeName: tn,
+          };
+        }
       }
     }
 
@@ -1244,7 +1319,7 @@ export class JavaLanguageService {
         const doc = SYMBOL_DOCS_DE[sym.className];
         return {
           span,
-          signature: `${cls?.isInterface ? "interface" : "class"} ${sym.className}`,
+          signature: cls ? formatClassHeader(cls) : `class ${sym.className}`,
           typeName: sym.className,
           ...(doc !== undefined ? { documentationDe: doc } : {}),
         };

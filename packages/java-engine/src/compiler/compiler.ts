@@ -134,6 +134,14 @@ class RegAllocator {
     throw new Error(`Compiler error: unbound local '${name}'`);
   }
 
+  tryLookupLocal(name: string): number | undefined {
+    for (let i = this.scopes.length - 1; i >= 0; i--) {
+      const r = this.scopes[i]!.get(name);
+      if (r !== undefined) return r;
+    }
+    return undefined;
+  }
+
   allocTemp(): number {
     const r = this.top++;
     if (r >= 255) {
@@ -350,7 +358,7 @@ class JavaBytecodeCompiler {
     readonly fb: FunctionBuilder;
   }[] = [];
   private readonly pendingObjectVdispatch: {
-    readonly kind: "equals" | "toString";
+    readonly kind: "equals" | "toString" | "hashCode";
     readonly fb: FunctionBuilder;
   }[] = [];
 
@@ -635,6 +643,59 @@ class JavaBytecodeCompiler {
     fb.emitABC(OpCode.CALL_HOST, win, 1, HostId.SET_STATICS_OBJ);
     regs.restoreTop(saved);
 
+    // Initialize enum constant singletons in declaration order before static field initializers
+    for (const cls of this.model.classes.values()) {
+      if (!cls.isEnum || !cls.enumConstants || cls.enumConstants.length === 0) continue;
+      const layout = this.classLayouts.get(cls.name);
+      if (!layout) continue;
+      const nameFieldIdx = layout.fieldIndices.get("$name")!;
+      const ordinalFieldIdx = layout.fieldIndices.get("$ordinal")!;
+      this.currentUri = cls.uri;
+      this.currentClass = cls;
+
+      for (const ec of cls.enumConstants) {
+        const eSaved = regs.currentTop;
+        const instReg = regs.allocTemp();
+        fb.emitABx(OpCode.NEW_OBJ, instReg, layout.classId);
+
+        const nameReg = regs.allocTemp();
+        this.emitLoadStringLiteral(fb, regs, nameReg, ec.name);
+        fb.emitABC(OpCode.SET_FIELD, instReg, nameFieldIdx, nameReg);
+
+        const ordReg = regs.allocTemp();
+        this.emitLoadInt(fb, ordReg, ec.ordinal);
+        fb.emitABC(OpCode.SET_FIELD, instReg, ordinalFieldIdx, ordReg);
+
+        const resolved = this.model.resolvedSymbols.get(makeNodeKey(cls.uri, ec.nodeId));
+        const ctor =
+          resolved?.kind === "constructor"
+            ? resolved.symbol
+            : cls.constructors.find((c) => c.params.length === 0) ?? null;
+
+        if (ctor !== null) {
+          const argNodes = ec.argListNode ? ec.argListNode.children() : [];
+          const argTemps: number[] = [];
+          for (let i = 0; i < argNodes.length; i++) {
+            const tmp = regs.allocTemp();
+            const actualType = this.compileExpression(fb, regs, argNodes[i]!, tmp);
+            const paramType = ctor.params[i]?.type ?? actualType;
+            this.emitConvert(fb, regs, tmp, tmp, actualType, paramType);
+            argTemps.push(tmp);
+          }
+          const win = regs.allocWindow(1 + argTemps.length);
+          fb.emitABC(OpCode.MOV, win, instReg, 0);
+          for (let i = 0; i < argTemps.length; i++) {
+            fb.emitABC(OpCode.MOV, win + 1 + i, argTemps[i]!, 0);
+          }
+          fb.emitABx(OpCode.CALL, win, this.ctorFnIds.get(ctor.id)!);
+        }
+
+        const staticIdx = this.staticFieldIndex.get(`${cls.name}.${ec.name}`)!;
+        fb.emitABC(OpCode.SET_FIELD, 0, staticIdx, instReg);
+        regs.restoreTop(eSaved);
+      }
+    }
+
     // Run all static field initializers
     for (const field of this.staticFieldsOrdered) {
       if (field.initializerNode === null) continue;
@@ -695,6 +756,21 @@ class JavaBytecodeCompiler {
       regs.bindLocal(ctor.params[i]!.name, i + 1);
     }
 
+    if (ctor.isSyntheticRecordCtor && cls.recordComponents !== undefined) {
+      const layout = this.classLayouts.get(cls.name)!;
+      for (let i = 0; i < cls.recordComponents.length; i++) {
+        const comp = cls.recordComponents[i]!;
+        const idx = layout.fieldIndices.get(comp.name)!;
+        fb.emitABC(OpCode.SET_FIELD, 0, idx, i + 1);
+      }
+      fb.emitABC(OpCode.RET_VOID, 0, 0, 0);
+      const ctorFnId = this.ctorFnIds.get(ctor.id);
+      if (ctorFnId !== undefined) {
+        this.functionLocalSlotsById[ctorFnId] = regs.debugLocals;
+      }
+      return;
+    }
+
     const stmts = ctor.bodyNode ? ctor.bodyNode.children() : [];
     let startIdx = 0;
     let delegatingThis = false;
@@ -752,6 +828,15 @@ class JavaBytecodeCompiler {
       this.compileStatement(fb, regs, stmts[i]!);
     }
 
+    if (ctor.isCompactRecordCtor && cls.recordComponents !== undefined) {
+      const layout = this.classLayouts.get(cls.name)!;
+      for (const comp of cls.recordComponents) {
+        const idx = layout.fieldIndices.get(comp.name)!;
+        const paramReg = regs.lookupLocal(comp.name);
+        fb.emitABC(OpCode.SET_FIELD, 0, idx, paramReg);
+      }
+    }
+
     fb.emitABC(OpCode.RET_VOID, 0, 0, 0);
     const ctorFnId = this.ctorFnIds.get(ctor.id);
     if (ctorFnId !== undefined) {
@@ -786,6 +871,298 @@ class JavaBytecodeCompiler {
     regs.restoreTop(saved);
   }
 
+  private compileSyntheticMethod(
+    fb: FunctionBuilder,
+    cls: ClassSymbol,
+    method: MethodSymbol,
+  ): void {
+    const sk = method.syntheticKind!;
+    const layout = this.classLayouts.get(cls.name)!;
+    const paramBase = method.isStatic ? 0 : 1;
+    const paramCount = paramBase + method.params.length;
+    const regs = new RegAllocator(fb, Math.max(1, paramCount));
+
+    switch (sk.kind) {
+      case "record_accessor": {
+        const dst = regs.allocTemp();
+        const idx = layout.fieldIndices.get(sk.componentName)!;
+        fb.emitABC(OpCode.GET_FIELD, dst, 0, idx);
+        fb.emitABC(OpCode.RET, dst, 0, 0);
+        return;
+      }
+
+      case "record_equals": {
+        // r0 = this, r1 = other
+        const retTrue = fb.createLabel();
+        const retFalse = fb.createLabel();
+        const dst = regs.allocTemp();
+
+        // Same reference -> true
+        fb.emitCondJmp(OpCode.JMP_IEQ, 0, 1, retTrue);
+        // other == null -> false
+        fb.emitJmpIfZero(1, retFalse);
+
+        // Exact runtime class check via GET_HEAP_TAG
+        const tagReg = regs.allocTemp();
+        const expTagReg = regs.allocTemp();
+        const diffReg = regs.allocTemp();
+        fb.emitABC(OpCode.GET_HEAP_TAG, tagReg, 1, 0);
+        this.emitLoadInt(fb, expTagReg, 1000 + layout.classId);
+        fb.emitABC(OpCode.ISUB, diffReg, tagReg, expTagReg);
+        fb.emitJmpIfNz(diffReg, retFalse);
+
+        const components = cls.recordComponents ?? [];
+        for (const comp of components) {
+          const cSaved = regs.currentTop;
+          const fIdx = layout.fieldIndices.get(comp.name)!;
+          const aReg = regs.allocTemp();
+          const bReg = regs.allocTemp();
+          fb.emitABC(OpCode.GET_FIELD, aReg, 0, fIdx);
+          fb.emitABC(OpCode.GET_FIELD, bReg, 1, fIdx);
+
+          if (comp.type.kind === "primitive") {
+            if (comp.type.name === "long") {
+              const cmpReg = regs.allocTemp();
+              fb.emitABC(OpCode.LCMP, cmpReg, aReg, bReg);
+              fb.emitJmpIfNz(cmpReg, retFalse);
+            } else if (comp.type.name === "double") {
+              const win = regs.allocWindow(2);
+              fb.emitABC(OpCode.MOV, win, aReg, 0);
+              fb.emitABC(OpCode.MOV, win + 1, bReg, 0);
+              fb.emitABC(OpCode.CALL_HOST, win, 2, HostId.DOUBLE_EQUALS_BITS);
+              fb.emitJmpIfZero(win, retFalse);
+            } else {
+              fb.emitCondJmp(OpCode.JMP_INE, aReg, bReg, retFalse);
+            }
+          } else {
+            // Reference component: Objects.equals(a, b)
+            const nextComp = fb.createLabel();
+            fb.emitCondJmp(OpCode.JMP_IEQ, aReg, bReg, nextComp);
+            fb.emitJmpIfZero(aReg, retFalse);
+            const eqFnId = this.getOrCreateObjectVirtualDispatch("equals");
+            const win = regs.allocWindow(2);
+            fb.emitABC(OpCode.MOV, win, aReg, 0);
+            fb.emitABC(OpCode.MOV, win + 1, bReg, 0);
+            fb.emitABx(OpCode.CALL, win, eqFnId);
+            fb.emitJmpIfZero(win, retFalse);
+            fb.bindLabel(nextComp);
+          }
+          regs.restoreTop(cSaved);
+        }
+
+        fb.bindLabel(retTrue);
+        this.emitLoadInt(fb, dst, 1);
+        fb.emitABC(OpCode.RET, dst, 0, 0);
+
+        fb.bindLabel(retFalse);
+        this.emitLoadInt(fb, dst, 0);
+        fb.emitABC(OpCode.RET, dst, 0, 0);
+        return;
+      }
+
+      case "record_hashCode": {
+        const hReg = regs.allocTemp();
+        const c31Reg = regs.allocTemp();
+        this.emitLoadInt(fb, hReg, 0);
+        this.emitLoadInt(fb, c31Reg, 31);
+
+        const components = cls.recordComponents ?? [];
+        for (const comp of components) {
+          const cSaved = regs.currentTop;
+          const fIdx = layout.fieldIndices.get(comp.name)!;
+          const valReg = regs.allocTemp();
+          const compHashReg = regs.allocTemp();
+          fb.emitABC(OpCode.GET_FIELD, valReg, 0, fIdx);
+
+          if (comp.type.kind === "primitive") {
+            if (comp.type.name === "boolean") {
+              const falseLbl = fb.createLabel();
+              const endLbl = fb.createLabel();
+              fb.emitJmpIfZero(valReg, falseLbl);
+              this.emitLoadInt(fb, compHashReg, 1231);
+              fb.emitJmp(endLbl);
+              fb.bindLabel(falseLbl);
+              this.emitLoadInt(fb, compHashReg, 1237);
+              fb.bindLabel(endLbl);
+            } else if (comp.type.name === "long") {
+              const shiftReg = regs.allocTemp();
+              const hiReg = regs.allocTemp();
+              const xorReg = regs.allocTemp();
+              this.emitLoadInt(fb, shiftReg, 32);
+              fb.emitABC(OpCode.LUSHR, hiReg, valReg, shiftReg);
+              fb.emitABC(OpCode.LXOR, xorReg, valReg, hiReg);
+              fb.emitABC(OpCode.L2I, compHashReg, xorReg, 0);
+            } else if (comp.type.name === "double") {
+              const win = regs.allocWindow(1);
+              fb.emitABC(OpCode.MOV, win, valReg, 0);
+              fb.emitABC(OpCode.CALL_HOST, win, 1, HostId.DOUBLE_HASH_CODE);
+              fb.emitABC(OpCode.MOV, compHashReg, win, 0);
+            } else {
+              fb.emitABC(OpCode.MOV, compHashReg, valReg, 0);
+            }
+          } else {
+            const nullLbl = fb.createLabel();
+            const endLbl = fb.createLabel();
+            fb.emitJmpIfZero(valReg, nullLbl);
+            const hashFnId = this.getOrCreateObjectVirtualDispatch("hashCode");
+            const win = regs.allocWindow(1);
+            fb.emitABC(OpCode.MOV, win, valReg, 0);
+            fb.emitABx(OpCode.CALL, win, hashFnId);
+            fb.emitABC(OpCode.MOV, compHashReg, win, 0);
+            fb.emitJmp(endLbl);
+            fb.bindLabel(nullLbl);
+            this.emitLoadInt(fb, compHashReg, 0);
+            fb.bindLabel(endLbl);
+          }
+
+          fb.emitABC(OpCode.IMUL, hReg, hReg, c31Reg);
+          fb.emitABC(OpCode.IADD, hReg, hReg, compHashReg);
+          regs.restoreTop(cSaved);
+        }
+
+        fb.emitABC(OpCode.RET, hReg, 0, 0);
+        return;
+      }
+
+      case "record_toString": {
+        const accReg = regs.allocTemp();
+        this.emitLoadStringLiteral(fb, regs, accReg, `${cls.name}[`);
+
+        const components = cls.recordComponents ?? [];
+        for (let i = 0; i < components.length; i++) {
+          const comp = components[i]!;
+          const cSaved = regs.currentTop;
+          const prefixReg = regs.allocTemp();
+          this.emitLoadStringLiteral(
+            fb,
+            regs,
+            prefixReg,
+            i === 0 ? `${comp.name}=` : `, ${comp.name}=`,
+          );
+          const win1 = regs.allocWindow(2);
+          fb.emitABC(OpCode.MOV, win1, accReg, 0);
+          fb.emitABC(OpCode.MOV, win1 + 1, prefixReg, 0);
+          fb.emitABC(OpCode.CALL_HOST, win1, 2, HostId.STR_CONCAT);
+          fb.emitABC(OpCode.MOV, accReg, win1, 0);
+
+          const fIdx = layout.fieldIndices.get(comp.name)!;
+          const valReg = regs.allocTemp();
+          const valStrReg = regs.allocTemp();
+          fb.emitABC(OpCode.GET_FIELD, valReg, 0, fIdx);
+          this.emitToString(fb, regs, valStrReg, valReg, comp.type);
+
+          const win2 = regs.allocWindow(2);
+          fb.emitABC(OpCode.MOV, win2, accReg, 0);
+          fb.emitABC(OpCode.MOV, win2 + 1, valStrReg, 0);
+          fb.emitABC(OpCode.CALL_HOST, win2, 2, HostId.STR_CONCAT);
+          fb.emitABC(OpCode.MOV, accReg, win2, 0);
+          regs.restoreTop(cSaved);
+        }
+
+        const closeReg = regs.allocTemp();
+        this.emitLoadStringLiteral(fb, regs, closeReg, "]");
+        const winEnd = regs.allocWindow(2);
+        fb.emitABC(OpCode.MOV, winEnd, accReg, 0);
+        fb.emitABC(OpCode.MOV, winEnd + 1, closeReg, 0);
+        fb.emitABC(OpCode.CALL_HOST, winEnd, 2, HostId.STR_CONCAT);
+        fb.emitABC(OpCode.RET, winEnd, 0, 0);
+        return;
+      }
+
+      case "enum_name":
+      case "enum_toString": {
+        const dst = regs.allocTemp();
+        const idx = layout.fieldIndices.get("$name")!;
+        fb.emitABC(OpCode.GET_FIELD, dst, 0, idx);
+        fb.emitABC(OpCode.RET, dst, 0, 0);
+        return;
+      }
+
+      case "enum_ordinal": {
+        const dst = regs.allocTemp();
+        const idx = layout.fieldIndices.get("$ordinal")!;
+        fb.emitABC(OpCode.GET_FIELD, dst, 0, idx);
+        fb.emitABC(OpCode.RET, dst, 0, 0);
+        return;
+      }
+
+      case "enum_values": {
+        const constants = cls.enumConstants ?? [];
+        const lenReg = regs.allocTemp();
+        const arrReg = regs.allocTemp();
+        this.emitLoadInt(fb, lenReg, constants.length);
+        fb.emitABC(OpCode.NEW_REF_ARRAY, arrReg, lenReg, 0);
+
+        const staticsReg = regs.allocTemp();
+        const sWin = regs.allocWindow(1);
+        fb.emitABC(OpCode.CALL_HOST, sWin, 0, HostId.GET_STATICS_OBJ);
+        fb.emitABC(OpCode.MOV, staticsReg, sWin, 0);
+
+        const idxReg = regs.allocTemp();
+        const elemReg = regs.allocTemp();
+        for (let i = 0; i < constants.length; i++) {
+          const ec = constants[i]!;
+          const staticIdx = this.staticFieldIndex.get(`${cls.name}.${ec.name}`)!;
+          fb.emitABC(OpCode.GET_FIELD, elemReg, staticsReg, staticIdx);
+          this.emitLoadInt(fb, idxReg, i);
+          fb.emitABC(OpCode.AASTORE, arrReg, idxReg, elemReg);
+        }
+        fb.emitABC(OpCode.RET, arrReg, 0, 0);
+        return;
+      }
+
+      case "enum_valueOf": {
+        // r0 = String name
+        const notNullLabel = fb.createLabel();
+        fb.emitJmpIfNz(0, notNullLabel);
+        const npeMsgReg = regs.allocTemp();
+        this.emitLoadStringLiteral(fb, regs, npeMsgReg, "Name is null");
+        const npeWin = regs.allocWindow(1);
+        fb.emitABC(OpCode.MOV, npeWin, npeMsgReg, 0);
+        fb.emitABC(OpCode.CALL_HOST, npeWin, 1, HostId.TRAP_NULL_POINTER);
+
+        fb.bindLabel(notNullLabel);
+        const staticsReg = regs.allocTemp();
+        const sWin = regs.allocWindow(1);
+        fb.emitABC(OpCode.CALL_HOST, sWin, 0, HostId.GET_STATICS_OBJ);
+        fb.emitABC(OpCode.MOV, staticsReg, sWin, 0);
+
+        const constants = cls.enumConstants ?? [];
+        for (const ec of constants) {
+          const nextLbl = fb.createLabel();
+          const cSaved = regs.currentTop;
+          const constNameReg = regs.allocTemp();
+          this.emitLoadStringLiteral(fb, regs, constNameReg, ec.name);
+          const eqWin = regs.allocWindow(2);
+          fb.emitABC(OpCode.MOV, eqWin, 0, 0);
+          fb.emitABC(OpCode.MOV, eqWin + 1, constNameReg, 0);
+          fb.emitABC(OpCode.CALL_HOST, eqWin, 2, HostId.STR_EQUALS);
+          fb.emitJmpIfZero(eqWin, nextLbl);
+
+          const resReg = regs.allocTemp();
+          const staticIdx = this.staticFieldIndex.get(`${cls.name}.${ec.name}`)!;
+          fb.emitABC(OpCode.GET_FIELD, resReg, staticsReg, staticIdx);
+          fb.emitABC(OpCode.RET, resReg, 0, 0);
+
+          fb.bindLabel(nextLbl);
+          regs.restoreTop(cSaved);
+        }
+
+        const prefixReg = regs.allocTemp();
+        this.emitLoadStringLiteral(fb, regs, prefixReg, `No enum constant ${cls.name}.`);
+        const msgWin = regs.allocWindow(2);
+        fb.emitABC(OpCode.MOV, msgWin, prefixReg, 0);
+        fb.emitABC(OpCode.MOV, msgWin + 1, 0, 0);
+        fb.emitABC(OpCode.CALL_HOST, msgWin, 2, HostId.STR_CONCAT);
+        const trapWin = regs.allocWindow(1);
+        fb.emitABC(OpCode.MOV, trapWin, msgWin, 0);
+        fb.emitABC(OpCode.CALL_HOST, trapWin, 1, HostId.TRAP_ILLEGAL_ARGUMENT);
+        fb.emitABC(OpCode.RET, 0, 0, 0);
+        return;
+      }
+    }
+  }
+
   private compileMethod(
     fb: FunctionBuilder,
     cls: ClassSymbol,
@@ -795,6 +1172,11 @@ class JavaBytecodeCompiler {
     this.currentClass = cls;
     this.currentReturnType = method.returnType;
     this.loopStack = [];
+
+    if (method.syntheticKind !== undefined) {
+      this.compileSyntheticMethod(fb, cls, method);
+      return;
+    }
 
     const paramBase = method.isStatic ? 0 : 1;
     const paramCount = paramBase + method.params.length;
@@ -877,7 +1259,7 @@ class JavaBytecodeCompiler {
       const resolved =
         this.resolveMethodInHierarchy(clsName, sig) ??
         this.resolveBridgeMethodInHierarchy(clsName, baseClass, methodSym);
-      if (resolved && resolved.bodyNode !== null) {
+      if (resolved && (resolved.bodyNode !== null || resolved.syntheticKind !== undefined)) {
         out.push({ classId: layout.classId, method: resolved });
       }
     }
@@ -956,7 +1338,7 @@ class JavaBytecodeCompiler {
     return null;
   }
 
-  private getOrCreateObjectVirtualDispatch(kind: "equals" | "toString"): number {
+  private getOrCreateObjectVirtualDispatch(kind: "equals" | "toString" | "hashCode"): number {
     const key = `$Object::${kind}`;
     const existing = this.vdispatchFnIds.get(key);
     if (existing !== undefined) return existing;
@@ -971,10 +1353,10 @@ class JavaBytecodeCompiler {
 
   private compileObjectVirtualDispatchStub(
     fb: FunctionBuilder,
-    kind: "equals" | "toString",
+    kind: "equals" | "toString" | "hashCode",
   ): void {
     const paramCount = kind === "equals" ? 2 : 1;
-    const sig = kind === "equals" ? "equals(Object)" : "toString()";
+    const sig = kind === "equals" ? "equals(Object)" : kind === "toString" ? "toString()" : "hashCode()";
     const regs = new RegAllocator(fb, paramCount);
     const tagReg = regs.allocTemp();
     const expectedReg = regs.allocTemp();
@@ -982,13 +1364,13 @@ class JavaBytecodeCompiler {
     const callWin = regs.allocWindow(paramCount);
 
     // Use GET_HEAP_TAG (0 = null, 1..4 = arrays, 1000 + classId = objects) so arrays
-    // and null fall through cleanly to HostId.OBJ_EQUALS / HostId.OBJ_TO_STRING.
+    // and null fall through cleanly to HostId.OBJ_EQUALS / HostId.OBJ_TO_STRING / HostId.OBJ_HASH_CODE.
     fb.emitABC(OpCode.GET_HEAP_TAG, tagReg, 0, 0);
 
     for (const [clsName, layout] of this.classLayouts.entries()) {
       if (layout.classSym.isInterface) continue;
       const resolved = this.resolveMethodInHierarchy(clsName, sig);
-      if (resolved === null || resolved.isStatic || resolved.bodyNode === null) continue;
+      if (resolved === null || resolved.isStatic || (resolved.bodyNode === null && resolved.syntheticKind === undefined)) continue;
       const nextLabel = fb.createLabel();
       this.emitLoadInt(fb, expectedReg, 1000 + layout.classId);
       fb.emitABC(OpCode.ISUB, diffReg, tagReg, expectedReg);
@@ -1003,7 +1385,7 @@ class JavaBytecodeCompiler {
       fb.bindLabel(nextLabel);
     }
 
-    // Fallback to leaf host intrinsic (null -> NPE; arrays & non-overridden objects -> ref equality / display string)
+    // Fallback to leaf host intrinsic (null -> NPE; arrays & non-overridden objects -> ref equality / display string / hash)
     for (let i = 0; i < paramCount; i++) {
       fb.emitABC(OpCode.MOV, callWin + i, i, 0);
     }
@@ -1011,7 +1393,7 @@ class JavaBytecodeCompiler {
       OpCode.CALL_HOST,
       callWin,
       paramCount,
-      kind === "equals" ? HostId.OBJ_EQUALS : HostId.OBJ_TO_STRING,
+      kind === "equals" ? HostId.OBJ_EQUALS : kind === "toString" ? HostId.OBJ_TO_STRING : HostId.OBJ_HASH_CODE,
     );
     fb.emitABC(OpCode.RET, callWin, 0, 0);
   }
@@ -1104,6 +1486,22 @@ class JavaBytecodeCompiler {
         const thenBranch = children[1]!;
         const elseBranch = children[2] ?? null;
 
+        const patVars = this.collectPatternVarNames(cond);
+        const escapesToEnclosing =
+          patVars.length > 0 &&
+          ((elseBranch === null && this.cannotCompleteNormally(thenBranch)) ||
+            (elseBranch !== null &&
+              this.cannotCompleteNormally(thenBranch) !== this.cannotCompleteNormally(elseBranch)));
+
+        if (patVars.length > 0 && !escapesToEnclosing) {
+          regs.pushScope();
+        }
+        for (const pv of patVars) {
+          if (regs.tryLookupLocal(pv) === undefined) {
+            regs.bindLocal(pv);
+          }
+        }
+
         const saved = regs.currentTop;
         const condReg = regs.allocTemp();
         this.compileExpression(fb, regs, cond, condReg);
@@ -1112,16 +1510,24 @@ class JavaBytecodeCompiler {
         fb.emitJmpIfZero(condReg, elseLabel);
         regs.restoreTop(saved);
 
+        if (thenBranch.kind !== SyntaxKind.Block) regs.pushScope();
         this.compileStatement(fb, regs, thenBranch);
+        if (thenBranch.kind !== SyntaxKind.Block) regs.popScope();
 
         if (elseBranch !== null) {
           const endLabel = fb.createLabel();
           fb.emitJmp(endLabel);
           fb.bindLabel(elseLabel);
+          if (elseBranch.kind !== SyntaxKind.Block) regs.pushScope();
           this.compileStatement(fb, regs, elseBranch);
+          if (elseBranch.kind !== SyntaxKind.Block) regs.popScope();
           fb.bindLabel(endLabel);
         } else {
           fb.bindLabel(elseLabel);
+        }
+
+        if (patVars.length > 0 && !escapesToEnclosing) {
+          regs.popScope();
         }
         return;
       }
@@ -1130,6 +1536,16 @@ class JavaBytecodeCompiler {
         const children = stmt.children();
         const cond = children[0]!;
         const body = children[1]!;
+
+        const patVars = this.collectPatternVarNames(cond);
+        if (patVars.length > 0) {
+          regs.pushScope();
+          for (const pv of patVars) {
+            if (regs.tryLookupLocal(pv) === undefined) {
+              regs.bindLocal(pv);
+            }
+          }
+        }
 
         const startLabel = fb.createLabel();
         const endLabel = fb.createLabel();
@@ -1142,11 +1558,16 @@ class JavaBytecodeCompiler {
         regs.restoreTop(saved);
 
         this.loopStack.push({ breakLabel: endLabel, continueLabel: startLabel });
+        if (body.kind !== SyntaxKind.Block) regs.pushScope();
         this.compileStatement(fb, regs, body);
+        if (body.kind !== SyntaxKind.Block) regs.popScope();
         this.loopStack.pop();
 
         fb.emitJmp(startLabel);
         fb.bindLabel(endLabel);
+        if (patVars.length > 0) {
+          regs.popScope();
+        }
         return;
       }
 
@@ -1367,6 +1788,27 @@ class JavaBytecodeCompiler {
     }
   }
 
+  private emitSwitchNullCheck(
+    fb: FunctionBuilder,
+    regs: RegAllocator,
+    selReg: number,
+    selType: JavaType,
+  ): void {
+    if (selType.kind !== "class" && selType.kind !== "array" && selType.kind !== "null") {
+      return;
+    }
+    const notNullLbl = fb.createLabel();
+    fb.emitJmpIfNz(selReg, notNullLbl);
+    const saved = regs.currentTop;
+    const msgReg = regs.allocTemp();
+    this.emitLoadStringLiteral(fb, regs, msgReg, "Cannot switch on null reference");
+    const win = regs.allocWindow(1);
+    fb.emitABC(OpCode.MOV, win, msgReg, 0);
+    fb.emitABC(OpCode.CALL_HOST, win, 1, HostId.TRAP_NULL_POINTER);
+    regs.restoreTop(saved);
+    fb.bindLabel(notNullLbl);
+  }
+
   private compileSwitchStmt(fb: FunctionBuilder, regs: RegAllocator, stmt: SyntaxNode): void {
     const selector = stmt.children()[0]!;
     const switchBlock = findDirectChild(stmt, SyntaxKind.SwitchBlock);
@@ -1380,6 +1822,7 @@ class JavaBytecodeCompiler {
       this.emitConvert(fb, regs, selReg, selReg, rawSelType, TYPE_INT);
       selType = TYPE_INT;
     }
+    this.emitSwitchNullCheck(fb, regs, selReg, selType);
 
     const rules = switchBlock.children().filter((c) => c.kind === SyntaxKind.SwitchRule);
     const endLabel = fb.createLabel();
@@ -1571,6 +2014,12 @@ class JavaBytecodeCompiler {
 
       case SyntaxKind.TernaryExpr: {
         const children = node.children();
+        const patVars = this.collectPatternVarNames(children[0]!);
+        const unbound = patVars.filter((pv) => regs.tryLookupLocal(pv) === undefined);
+        if (unbound.length > 0) {
+          regs.pushScope();
+          for (const pv of unbound) regs.bindLocal(pv);
+        }
         const saved = regs.currentTop;
         const condReg = regs.allocTemp();
         this.compileExpression(fb, regs, children[0]!, condReg);
@@ -1587,6 +2036,9 @@ class JavaBytecodeCompiler {
         const t2 = this.compileExpression(fb, regs, children[2]!, dst);
         this.emitConvert(fb, regs, dst, dst, t2, exprType);
         fb.bindLabel(endLabel);
+        if (unbound.length > 0) {
+          regs.popScope();
+        }
         return exprType;
       }
 
@@ -1883,13 +2335,19 @@ class JavaBytecodeCompiler {
       return;
     }
 
-    // Object.equals / Object.toString (null-checked & virtually dispatched to user overrides!)
-    if (sym.builtin === "Object.equals" || sym.builtin === "Object.toString") {
+    // Object.equals / Object.toString / Object.hashCode (null-checked & virtually dispatched to user overrides!)
+    if (
+      sym.builtin === "Object.equals" ||
+      sym.builtin === "Object.toString" ||
+      sym.builtin === "Object.hashCode"
+    ) {
       const recvNode = callee.children()[0]!;
       const recvReg = regs.allocTemp();
       this.compileExpression(fb, regs, recvNode, recvReg);
-      if (sym.builtin === "Object.toString") {
-        const fnId = this.getOrCreateObjectVirtualDispatch("toString");
+      if (sym.builtin === "Object.toString" || sym.builtin === "Object.hashCode") {
+        const fnId = this.getOrCreateObjectVirtualDispatch(
+          sym.builtin === "Object.toString" ? "toString" : "hashCode",
+        );
         const win = regs.allocWindow(1);
         fb.emitABC(OpCode.MOV, win, recvReg, 0);
         fb.emitABx(OpCode.CALL, win, fnId);
@@ -2466,20 +2924,40 @@ class JavaBytecodeCompiler {
 
     // Short-circuit `&&` and `||`
     if (opTok.kind === TokenKind.AmpAmp) {
+      const unbound = this.collectPatternVarNames(lhsNode).filter(
+        (pv) => regs.tryLookupLocal(pv) === undefined,
+      );
+      if (unbound.length > 0) {
+        regs.pushScope();
+        for (const pv of unbound) regs.bindLocal(pv);
+      }
       const endLabel = fb.createLabel();
       this.compileExpression(fb, regs, lhsNode, dst);
       fb.emitJmpIfZero(dst, endLabel);
       this.compileExpression(fb, regs, rhsNode, dst);
       fb.bindLabel(endLabel);
+      if (unbound.length > 0) {
+        regs.popScope();
+      }
       return TYPE_BOOLEAN;
     }
 
     if (opTok.kind === TokenKind.PipePipe) {
+      const unbound = this.collectPatternVarNames(lhsNode).filter(
+        (pv) => regs.tryLookupLocal(pv) === undefined,
+      );
+      if (unbound.length > 0) {
+        regs.pushScope();
+        for (const pv of unbound) regs.bindLocal(pv);
+      }
       const endLabel = fb.createLabel();
       this.compileExpression(fb, regs, lhsNode, dst);
       fb.emitJmpIfNz(dst, endLabel);
       this.compileExpression(fb, regs, rhsNode, dst);
       fb.bindLabel(endLabel);
+      if (unbound.length > 0) {
+        regs.popScope();
+      }
       return TYPE_BOOLEAN;
     }
 
@@ -2910,6 +3388,50 @@ class JavaBytecodeCompiler {
     regs.restoreTop(saved);
   }
 
+  private collectPatternVarNames(expr: SyntaxNode): string[] {
+    const out: string[] = [];
+    const visit = (n: SyntaxNode): void => {
+      if (n.kind === SyntaxKind.InstanceofExpr) {
+        const tp = findDirectChild(n, SyntaxKind.TypePattern);
+        if (tp !== null) {
+          const tok = findDirectToken(tp, TokenKind.Identifier);
+          if (tok !== null && !out.includes(tok.text)) {
+            out.push(tok.text);
+          }
+        }
+        return;
+      }
+      if (
+        n.kind === SyntaxKind.ParenthesizedExpr ||
+        n.kind === SyntaxKind.UnaryExpr ||
+        n.kind === SyntaxKind.BinaryExpr
+      ) {
+        for (const c of n.children()) visit(c);
+      }
+    };
+    visit(expr);
+    return out;
+  }
+
+  private cannotCompleteNormally(stmt: SyntaxNode): boolean {
+    switch (stmt.kind) {
+      case SyntaxKind.ReturnStmt:
+      case SyntaxKind.ThrowStmt:
+      case SyntaxKind.BreakStmt:
+      case SyntaxKind.ContinueStmt:
+        return true;
+      case SyntaxKind.Block:
+        return stmt.children().some((c) => this.cannotCompleteNormally(c));
+      case SyntaxKind.IfStmt: {
+        const ch = stmt.children();
+        if (ch.length < 3) return false;
+        return this.cannotCompleteNormally(ch[1]!) && this.cannotCompleteNormally(ch[2]!);
+      }
+      default:
+        return false;
+    }
+  }
+
   private compileInstanceofExpr(
     fb: FunctionBuilder,
     regs: RegAllocator,
@@ -2927,6 +3449,9 @@ class JavaBytecodeCompiler {
       ? this.model.exprTypes.get(makeNodeKey(this.currentUri, typeNode.id)) ?? TYPE_INT
       : TYPE_INT;
 
+    const typePat = findDirectChild(node, SyntaxKind.TypePattern);
+    const patTok = typePat ? findDirectToken(typePat, TokenKind.Identifier) : null;
+
     const saved = regs.currentTop;
     const objReg = regs.allocTemp();
     this.compileExpression(fb, regs, exprNode, objReg);
@@ -2943,6 +3468,12 @@ class JavaBytecodeCompiler {
     this.emitLoadInt(fb, dst, 0);
     fb.emitJmp(endLabel);
     fb.bindLabel(trueLabel);
+    if (patTok !== null) {
+      const patReg = regs.tryLookupLocal(patTok.text);
+      if (patReg !== undefined) {
+        fb.emitABC(OpCode.MOV, patReg, objReg, 0);
+      }
+    }
     this.emitLoadInt(fb, dst, 1);
     fb.bindLabel(endLabel);
     regs.restoreTop(saved);
@@ -2967,6 +3498,7 @@ class JavaBytecodeCompiler {
       this.emitConvert(fb, regs, selReg, selReg, rawSelType, TYPE_INT);
       selType = TYPE_INT;
     }
+    this.emitSwitchNullCheck(fb, regs, selReg, selType);
 
     const rules = switchBlock.children().filter((c) => c.kind === SyntaxKind.SwitchRule);
     const endLabel = fb.createLabel();

@@ -112,7 +112,11 @@ export const HostId = {
   DB_GET_COL_TYPE: 83,
   DB_GET_CELL: 84,
   DB_CLOSE: 85,
-  HOST_COUNT: 86,
+  DOUBLE_EQUALS_BITS: 86,
+  DOUBLE_HASH_CODE: 87,
+  TRAP_ILLEGAL_ARGUMENT: 88,
+  TRAP_NULL_POINTER: 89,
+  HOST_COUNT: 90,
 } as const;
 
 export type HostIdValue = (typeof HostId)[keyof typeof HostId];
@@ -991,6 +995,35 @@ export function createJavaHostRuntime(
       }
     }
     return { kind: "void" };
+  };
+
+  const doubleHashBuf = new ArrayBuffer(8);
+  const doubleHashF64 = new Float64Array(doubleHashBuf);
+  const doubleHashI32 = new Int32Array(doubleHashBuf);
+
+  hostFunctions[HostId.DOUBLE_EQUALS_BITS] = (ctx) => {
+    const a = ctx.readDoubleArg(0);
+    const b = ctx.readDoubleArg(1);
+    return { kind: "int", value: Object.is(a, b) ? 1 : 0 };
+  };
+
+  hostFunctions[HostId.DOUBLE_HASH_CODE] = (ctx) => {
+    const v = ctx.readDoubleArg(0);
+    if (Number.isNaN(v)) {
+      return { kind: "int", value: 0x7ff80000 };
+    }
+    doubleHashF64[0] = v;
+    return { kind: "int", value: (doubleHashI32[0]! ^ doubleHashI32[1]!) | 0 };
+  };
+
+  hostFunctions[HostId.TRAP_ILLEGAL_ARGUMENT] = (ctx) => {
+    const msg = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "Illegal argument";
+    return { kind: "trap", trapKind: VmTrapKind.IllegalArgumentException, message: msg };
+  };
+
+  hostFunctions[HostId.TRAP_NULL_POINTER] = (ctx) => {
+    const msg = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "NullPointerException";
+    return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: msg };
   };
 
   return {
