@@ -144,7 +144,9 @@ export function WorkbenchShell({
       </header>
 
       {/* Optional Auto-ICE or Status Banner */}
-      {topBanner}
+      {topBanner !== undefined && topBanner !== null && (
+        <div class="oide-top-banner">{topBanner}</div>
+      )}
 
       {/* Compact (< 840px) Tab Switcher */}
       <div class="oide-compact-tabs" role="tablist" aria-label="Ansicht wechseln">

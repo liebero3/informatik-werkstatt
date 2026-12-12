@@ -21,12 +21,7 @@ function ControlApp() {
   }, [theme]);
 
   return (
-    <div
-      class="oide-shell"
-      data-theme={theme}
-      data-profile="sek2"
-      style={{ gridTemplateRows: "var(--oide-topbar-h) 1fr var(--oide-bottomtray-h)" }}
-    >
+    <div class="oide-shell" data-theme={theme} data-profile="sek2">
       <header class="oide-zone-a">
         <div class="oide-topbar-group">
           <strong class="oide-topbar-title">
@@ -59,7 +54,7 @@ function ControlApp() {
         </div>
       </header>
 
-      <main style={{ padding: "24px", overflow: "auto" }}>
+      <main style={{ flex: "1 1 auto", minHeight: 0, padding: "24px", overflow: "auto" }}>
         {surface === "beamer" ? (
           <SafeMarkdown
             markdown={`# Dual-Screen-Plenum (Zone 2)

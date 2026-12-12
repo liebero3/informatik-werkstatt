@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import {
   OIDE_API_PREFIX,
   type EnvSummary,
+  type Principal,
   type ThemeId,
   type UiProfileId,
 } from "@oide/contracts";
@@ -10,6 +11,7 @@ import {
   AuthClient,
   NativeHostAdapter,
   ReproCaptureService,
+  type KnownPiiIdentifiers,
 } from "@oide/client-core";
 import {
   BugReportModal,
@@ -84,6 +86,7 @@ function IdeApp() {
   const [bugModalOpen, setBugModalOpen] = useState<boolean>(false);
   const [iceFingerprint, setIceFingerprint] = useState<string | null>(null);
   const [sharedDevice, setSharedDevice] = useState<boolean>(false);
+  const [principal, setPrincipal] = useState<Principal | null>(null);
   const [authStatus, setAuthStatus] = useState<string>("Gastmodus");
 
   const editorApiRef = useRef<CodeEditorApi | null>(null);
@@ -119,6 +122,7 @@ function IdeApp() {
   useEffect(() => {
     const unsubscribe = authClient.onAuthChange((state) => {
       setSharedDevice(state.sharedDevice);
+      setPrincipal(state.principal);
       setAuthStatus(
         state.principal !== null
           ? `${state.principal.displayName} (${state.principal.schoolRole})`
@@ -235,6 +239,16 @@ function IdeApp() {
     [activeModule.kind, config.id, sharedDevice, viewport.viewportHeight],
   );
 
+  const knownIdentifiers: KnownPiiIdentifiers | undefined = useMemo(() => {
+    if (principal === null) {
+      return undefined;
+    }
+    return {
+      username: principal.username,
+      displayName: principal.displayName,
+    };
+  }, [principal]);
+
   return (
     <>
       <WorkbenchShell
@@ -313,6 +327,7 @@ function IdeApp() {
         files={[{ path: "Main.java", content: source, isActive: true }]}
         diagnostics={[]}
         examMode={config.examMode}
+        {...(knownIdentifiers !== undefined ? { knownIdentifiers } : {})}
       />
     </>
   );

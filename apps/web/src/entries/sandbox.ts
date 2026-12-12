@@ -1,30 +1,29 @@
 /**
  * Zone 4 minimal opaque-origin sandbox bootstrap (<= 4 KB).
  *
- * Safari-safe MessagePort handshake (CR2-02 §5.2 & K-14):
- * 1. Sends `{ type: "oide:sandbox:ready", nonce }` to parent.
- * 2. Accepts `{ type: "oide:sandbox:init", nonce }` carrying a `MessagePort`,
- *    binds exclusively to that port, and removes the global `message` listener.
- * 3. On `{ type: "render", files }`, revokes prior `blob:` URLs, creates fresh
- *    `blob:` URLs inside this opaque origin, rewrites relative references, and
- *    renders into an inner `<iframe srcdoc="...">` WITHOUT a nested `sandbox` attribute.
+ * Fail-closed Safari-safe MessagePort handshake (CR2-02 §5.2 & K-14):
+ * - Fails closed if `nonce` is empty or `allowedParentOrigin` cannot be resolved (`http:`/`https:`).
+ * - Sends `{ type: "oide:sandbox:ready", nonce }` strictly to `allowedParentOrigin` (never `"*"`).
+ * - Requires `event.source === window.parent && event.origin === allowedParentOrigin && data.nonce === nonce`.
+ * - Revokes `blob:` URLs on both `pagehide` (Safari/iPadOS) and `unload`.
+ * - Renders into an inner `<iframe srcdoc="...">` WITHOUT a nested `sandbox` attribute.
  */
 
-interface SandboxFile {
-  readonly path: string;
-  readonly mimeType: string;
-  readonly content: string | ArrayBuffer;
-}
-
-interface RenderMessage {
-  readonly type: "render";
-  readonly entryHtml?: string;
-  readonly files: readonly SandboxFile[];
-}
+import {
+  isValidSandboxInitEvent,
+  isValidSandboxRenderMessage,
+  normalizeSandboxPath,
+  resolveSandboxParentOrigin,
+  serializeJsonForScript,
+  type SandboxRenderMessage,
+} from "./sandbox-helpers.js";
 
 const params = new URLSearchParams(window.location.search);
-const nonce = params.get("nonce") ?? "";
-const parentOrigin = params.get("parentOrigin") || "*";
+const nonce = (params.get("nonce") ?? "").trim();
+const allowedParentOrigin = resolveSandboxParentOrigin(
+  window.location.search,
+  document.referrer,
+);
 
 const blobUrls: string[] = [];
 let innerFrame: HTMLIFrameElement | null = null;
@@ -49,14 +48,15 @@ function ensureInnerFrame(): HTMLIFrameElement {
   return innerFrame;
 }
 
-function renderFiles(msg: RenderMessage): void {
+function renderFiles(msg: SandboxRenderMessage): void {
   revokeBlobs();
   const urlByPath = new Map<string, string>();
+  const importMap: Record<string, string> = {};
   let htmlText = "<!doctype html><html><body></body></html>";
-  const targetEntry = msg.entryHtml ?? "index.html";
+  const targetEntry = normalizeSandboxPath(msg.entryHtml ?? "index.html");
 
   for (const file of msg.files) {
-    const normalized = file.path.replace(/^\.?\//, "");
+    const normalized = normalizeSandboxPath(file.path);
     if (normalized === targetEntry && typeof file.content === "string") {
       htmlText = file.content;
       continue;
@@ -65,9 +65,11 @@ function renderFiles(msg: RenderMessage): void {
     const url = URL.createObjectURL(blob);
     blobUrls.push(url);
     urlByPath.set(normalized, url);
+    if (normalized.endsWith(".js") || normalized.endsWith(".mjs")) {
+      importMap[`./${normalized}`] = url;
+    }
   }
 
-  // Rewrite relative src/href attributes to local opaque-origin blob: URLs.
   let rewritten = htmlText;
   for (const [path, url] of urlByPath) {
     const escaped = path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -75,37 +77,46 @@ function renderFiles(msg: RenderMessage): void {
     rewritten = rewritten.replace(attrRe, `$1${url}$2`);
   }
 
+  if (Object.keys(importMap).length > 0) {
+    const mapTag = `<script type="importmap">${serializeJsonForScript({ imports: importMap })}</script>`;
+    rewritten = rewritten.includes("<head>")
+      ? rewritten.replace("<head>", `<head>${mapTag}`)
+      : `${mapTag}${rewritten}`;
+  }
+
   ensureInnerFrame().srcdoc = rewritten;
 }
 
-function onBootstrapMessage(event: MessageEvent<unknown>): void {
-  const data = event.data as { type?: unknown; nonce?: unknown } | null;
-  if (
-    data === null ||
-    typeof data !== "object" ||
-    data.type !== "oide:sandbox:init" ||
-    data.nonce !== nonce
-  ) {
-    return;
-  }
-  const incomingPort = event.ports[0];
-  if (incomingPort === undefined) {
-    return;
-  }
-  port = incomingPort;
-  window.removeEventListener("message", onBootstrapMessage);
-  port.onmessage = (portEvent: MessageEvent<unknown>) => {
-    const payload = portEvent.data as RenderMessage | null;
-    if (payload !== null && typeof payload === "object" && payload.type === "render") {
-      renderFiles(payload);
+// Fail-closed: require both a non-empty nonce and a validated http(s) parent origin.
+if (nonce.length > 0 && allowedParentOrigin !== null && window.parent !== window) {
+  const onBootstrapMessage = (event: MessageEvent<unknown>): void => {
+    if (
+      !isValidSandboxInitEvent(
+        event,
+        window.parent,
+        window,
+        allowedParentOrigin,
+        nonce,
+      )
+    ) {
+      return;
     }
+    const incomingPort = event.ports[0];
+    if (incomingPort === undefined) {
+      return;
+    }
+    port = incomingPort;
+    window.removeEventListener("message", onBootstrapMessage);
+    port.onmessage = (portEvent: MessageEvent<unknown>) => {
+      if (isValidSandboxRenderMessage(portEvent.data)) {
+        renderFiles(portEvent.data);
+      }
+    };
+    port.start();
   };
-  port.start();
-}
 
-window.addEventListener("message", onBootstrapMessage);
-window.addEventListener("unload", revokeBlobs);
-
-if (window.parent !== window) {
-  window.parent.postMessage({ type: "oide:sandbox:ready", nonce }, parentOrigin);
+  window.addEventListener("message", onBootstrapMessage);
+  window.addEventListener("pagehide", revokeBlobs);
+  window.addEventListener("unload", revokeBlobs);
+  window.parent.postMessage({ type: "oide:sandbox:ready", nonce }, allowedParentOrigin);
 }

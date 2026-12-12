@@ -4,19 +4,20 @@ import type { ModuleKind, ThemeId } from "@oide/contracts/common";
 import type {
   EmbedFile,
   EmbedFrameToHostMessage,
-  EmbedHostToFrameMessage,
 } from "@oide/contracts/embed-protocol";
+import {
+  EMBED_PROTOCOL_VERSION,
+  isEmbedHostToFrameMessage,
+  isValidEmbedParentMessageEvent,
+} from "./embed-protocol-guard.js";
 import "@oide/ui/styles/tokens.css";
 
 /**
  * Zone 3 standalone embed shell:
  * - Strictly cookieless, zero auth/admin/cockpit/exam code.
  * - Communicates solely via `@oide/contracts/embed-protocol` v1 `postMessage`
- *   with strict `targetOrigin` validation.
+ *   with strict `event.source === window.parent` and `targetOrigin` validation.
  */
-
-const PROTOCOL_VERSION = 1 as const;
-const VALID_THEMES = new Set<ThemeId>(["light", "dark", "hc-light", "hc-dark"]);
 
 function resolveAllowedParentOrigin(): string | null {
   const params = new URLSearchParams(window.location.search);
@@ -42,18 +43,6 @@ function resolveAllowedParentOrigin(): string | null {
     }
   }
   return null;
-}
-
-function isEmbedHostMessage(data: unknown): data is EmbedHostToFrameMessage {
-  if (typeof data !== "object" || data === null) {
-    return false;
-  }
-  const obj = data as Record<string, unknown>;
-  return (
-    obj["protocolVersion"] === PROTOCOL_VERSION &&
-    typeof obj["type"] === "string" &&
-    obj["type"].startsWith("oide:")
-  );
 }
 
 function EmbedApp() {
@@ -82,23 +71,21 @@ function EmbedApp() {
   useEffect(() => {
     const onMessage = (event: MessageEvent<unknown>): void => {
       const allowedOrigin = parentOriginRef.current;
-      if (allowedOrigin === null || event.origin !== allowedOrigin) {
+      if (!isValidEmbedParentMessageEvent(event, window, allowedOrigin)) {
         return;
       }
-      if (!isEmbedHostMessage(event.data)) {
+      if (!isEmbedHostToFrameMessage(event.data)) {
         return;
       }
 
       const msg = event.data;
       switch (msg.type) {
         case "oide:set-theme": {
-          if (VALID_THEMES.has(msg.theme)) {
-            setTheme(msg.theme);
-          }
+          setTheme(msg.theme);
           break;
         }
         case "oide:set-files": {
-          if (Array.isArray(msg.files) && msg.files.length > 0) {
+          if (msg.files.length > 0) {
             setFiles(msg.files);
           }
           break;
@@ -108,7 +95,7 @@ function EmbedApp() {
           setOutput(summary);
           postToHost({
             type: "oide:run-complete",
-            protocolVersion: PROTOCOL_VERSION,
+            protocolVersion: EMBED_PROTOCOL_VERSION,
             status: "ok",
             stdout: summary,
             stderr: "",
@@ -119,7 +106,7 @@ function EmbedApp() {
         case "oide:run-tests": {
           postToHost({
             type: "oide:tests-complete",
-            protocolVersion: PROTOCOL_VERSION,
+            protocolVersion: EMBED_PROTOCOL_VERSION,
             passed: true,
             passedCount: 1,
             totalCount: 1,
@@ -129,7 +116,7 @@ function EmbedApp() {
         case "oide:request-snapshot": {
           postToHost({
             type: "oide:export-snapshot",
-            protocolVersion: PROTOCOL_VERSION,
+            protocolVersion: EMBED_PROTOCOL_VERSION,
             moduleKind,
             files: [...filesRef.current],
           });
@@ -141,7 +128,7 @@ function EmbedApp() {
     window.addEventListener("message", onMessage);
     postToHost({
       type: "oide:ready",
-      protocolVersion: PROTOCOL_VERSION,
+      protocolVersion: EMBED_PROTOCOL_VERSION,
       moduleKind,
     });
 
@@ -189,7 +176,7 @@ function EmbedApp() {
             setOutput(summary);
             postToHost({
               type: "oide:run-complete",
-              protocolVersion: PROTOCOL_VERSION,
+              protocolVersion: EMBED_PROTOCOL_VERSION,
               status: "ok",
               stdout: summary,
               stderr: "",
@@ -212,7 +199,7 @@ function EmbedApp() {
           ]);
           postToHost({
             type: "oide:state-changed",
-            protocolVersion: PROTOCOL_VERSION,
+            protocolVersion: EMBED_PROTOCOL_VERSION,
             dirty: true,
           });
         }}
