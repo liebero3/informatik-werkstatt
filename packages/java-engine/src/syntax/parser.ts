@@ -1,0 +1,2624 @@
+/**
+ * Lossless Java 21 Recursive-Descent + Pratt CST Parser with:
+ * - Packrat memoization for speculative lookaheads (`<...>`, lambdas, casts, local var decls)
+ * - Hard recursion cap `MAX_NESTING = 128`
+ * - Strict monotonicity & hard step budget (`maxParserSteps = Math.max(2_000, tokenCount * 20)`)
+ * - German 4-layer syntax diagnostics (`J001`, `J002`, `J110`, `J120`, `J121`)
+ * - Guaranteed lossless round-trip: `reconstructText(result.root) === source` ALWAYS.
+ */
+
+import type {
+  CompilationUnitMode,
+  Diagnostic,
+  FileUri,
+  LineIndex,
+  TextSpan,
+} from "../contracts/index.js";
+import {
+  createGreenNode,
+  createRedRoot,
+  SyntaxKind,
+  type GreenChild,
+  type GreenNode,
+  type SyntaxNode,
+} from "./cst.js";
+import {
+  diagExpectedSyntax,
+  diagMaxNestingExceeded,
+  diagMissingSemicolon,
+  diagParserStepLimit,
+  diagUnmatchedDelimiter,
+} from "./diagnostics.js";
+import { lexJava, type GreenToken, type ParsedDirectives } from "./lexer.js";
+import { GreenFlags, isPrimitiveTypeKeyword, TokenKind } from "./token-kind.js";
+
+/** Hard recursion depth cap to prevent JS stack overflow (`RangeError`) on hostile input. */
+export const MAX_NESTING = 128;
+
+const MEMO_UNKNOWN = -2;
+const MEMO_FAIL = -1;
+
+const PROD_GENERIC_ARGS = 0;
+const PROD_LAMBDA = 1;
+const PROD_CAST = 2;
+const PROD_LOCAL_VAR_DECL = 3;
+const PROD_COUNT = 4;
+
+const MAX_DIAGNOSTICS = 64;
+
+export interface ParseOptions {
+  readonly uri?: FileUri;
+  readonly compilationMode?: CompilationUnitMode;
+}
+
+export interface ParseResult {
+  readonly source: string;
+  readonly uri: FileUri;
+  readonly lineIndex: LineIndex;
+  readonly greenRoot: GreenNode;
+  readonly root: SyntaxNode;
+  readonly tokens: readonly GreenToken[];
+  readonly diagnostics: readonly Diagnostic[];
+  readonly directives: ParsedDirectives;
+  readonly stepsUsed: number;
+}
+
+function isAssignmentOperator(kind: TokenKind): boolean {
+  return (
+    kind === TokenKind.Assign ||
+    kind === TokenKind.PlusAssign ||
+    kind === TokenKind.MinusAssign ||
+    kind === TokenKind.StarAssign ||
+    kind === TokenKind.SlashAssign ||
+    kind === TokenKind.PercentAssign ||
+    kind === TokenKind.AmpAssign ||
+    kind === TokenKind.PipeAssign ||
+    kind === TokenKind.CaretAssign ||
+    kind === TokenKind.LtLtAssign ||
+    kind === TokenKind.GtGtAssign ||
+    kind === TokenKind.GtGtGtAssign
+  );
+}
+
+function getBinaryPrecedence(kind: TokenKind): number {
+  switch (kind) {
+    case TokenKind.PipePipe:
+      return 3;
+    case TokenKind.AmpAmp:
+      return 4;
+    case TokenKind.Pipe:
+      return 5;
+    case TokenKind.Caret:
+      return 6;
+    case TokenKind.Amp:
+      return 7;
+    case TokenKind.EqEq:
+    case TokenKind.BangEq:
+      return 8;
+    case TokenKind.Lt:
+    case TokenKind.LtEq:
+    case TokenKind.Gt:
+    case TokenKind.GtEq:
+    case TokenKind.InstanceofKeyword:
+      return 9;
+    case TokenKind.LtLt:
+    case TokenKind.GtGt:
+    case TokenKind.GtGtGt:
+      return 10;
+    case TokenKind.Plus:
+    case TokenKind.Minus:
+      return 11;
+    case TokenKind.Star:
+    case TokenKind.Slash:
+    case TokenKind.Percent:
+      return 12;
+    default:
+      return 0;
+  }
+}
+
+function isStandardModifierKeyword(kind: TokenKind): boolean {
+  return (
+    kind === TokenKind.PublicKeyword ||
+    kind === TokenKind.PrivateKeyword ||
+    kind === TokenKind.ProtectedKeyword ||
+    kind === TokenKind.StaticKeyword ||
+    kind === TokenKind.FinalKeyword ||
+    kind === TokenKind.AbstractKeyword ||
+    kind === TokenKind.DefaultKeyword ||
+    kind === TokenKind.SynchronizedKeyword ||
+    kind === TokenKind.NativeKeyword ||
+    kind === TokenKind.StrictfpKeyword ||
+    kind === TokenKind.TransientKeyword ||
+    kind === TokenKind.VolatileKeyword
+  );
+}
+
+function isLiteralKind(kind: TokenKind): boolean {
+  return (
+    kind === TokenKind.IntLiteral ||
+    kind === TokenKind.LongLiteral ||
+    kind === TokenKind.FloatLiteral ||
+    kind === TokenKind.DoubleLiteral ||
+    kind === TokenKind.CharLiteral ||
+    kind === TokenKind.StringLiteral ||
+    kind === TokenKind.TextBlockLiteral ||
+    kind === TokenKind.TrueKeyword ||
+    kind === TokenKind.FalseKeyword ||
+    kind === TokenKind.NullKeyword
+  );
+}
+
+class JavaParser {
+  private readonly tokens: readonly GreenToken[];
+  private readonly tokenOffsets: Uint32Array;
+  private readonly tokenTextStarts: Uint32Array;
+  private readonly uri: FileUri;
+  private readonly lineIndex: LineIndex;
+  private readonly compilationMode: CompilationUnitMode;
+  private readonly diagnostics: Diagnostic[];
+  private readonly memo: Int32Array;
+  private readonly maxSteps: number;
+
+  private cursor = 0;
+  private nesting = 0;
+  private steps = 0;
+  private aborted = false;
+  private nestingReported = false;
+  /** Remaining `>` characters when a `>>` or `>>>` token closed an inner generic argument list. */
+  private pendingGtCount = 0;
+  /** Current nesting depth of active `TypeArgumentList` / `TypeParameterList` parses. */
+  private genericDepth = 0;
+
+  constructor(
+    tokens: readonly GreenToken[],
+    uri: FileUri,
+    lineIndex: LineIndex,
+    compilationMode: CompilationUnitMode,
+    lexDiagnostics: readonly Diagnostic[],
+  ) {
+    this.tokens = tokens;
+    this.uri = uri;
+    this.lineIndex = lineIndex;
+    this.compilationMode = compilationMode;
+    this.diagnostics = [...lexDiagnostics];
+    this.maxSteps = Math.max(2_000, tokens.length * 20);
+
+    // Precompute exact UTF-16 offsets of every token for O(1) diagnostic spans
+    const count = tokens.length;
+    this.tokenOffsets = new Uint32Array(count);
+    this.tokenTextStarts = new Uint32Array(count);
+    let offset = 0;
+    for (let i = 0; i < count; i++) {
+      const tok = tokens[i]!;
+      this.tokenOffsets[i] = offset;
+      let lead = 0;
+      for (let j = 0; j < tok.leadingTrivia.length; j++) {
+        lead += tok.leadingTrivia[j]!.text.length;
+      }
+      this.tokenTextStarts[i] = offset + lead;
+      offset += tok.fullWidth;
+    }
+
+    this.memo = new Int32Array(count * PROD_COUNT);
+    this.memo.fill(MEMO_UNKNOWN);
+  }
+
+  getStepsUsed(): number {
+    return this.steps;
+  }
+
+  getDiagnostics(): readonly Diagnostic[] {
+    return this.diagnostics;
+  }
+
+  private get eofIndex(): number {
+    return this.tokens.length - 1;
+  }
+
+  private isAtEof(): boolean {
+    return this.cursor >= this.eofIndex;
+  }
+
+  private peek(offset = 0): GreenToken {
+    const idx = this.cursor + offset;
+    if (idx < 0) return this.tokens[0]!;
+    if (idx >= this.tokens.length) return this.tokens[this.eofIndex]!;
+    return this.tokens[idx]!;
+  }
+
+  private peekKind(offset = 0): TokenKind {
+    return this.peek(offset).kind;
+  }
+
+  private isContextual(word: string, offset = 0): boolean {
+    const tok = this.peek(offset);
+    return tok.kind === TokenKind.Identifier && tok.text === word;
+  }
+
+  private isNonSealedAt(offset = 0): boolean {
+    return (
+      this.isContextual("non", offset) &&
+      this.peekKind(offset + 1) === TokenKind.Minus &&
+      this.isContextual("sealed", offset + 2)
+    );
+  }
+
+  private currentSpan(): TextSpan {
+    const idx = Math.min(this.cursor, this.eofIndex);
+    const start = this.tokenTextStarts[idx]!;
+    const tok = this.tokens[idx]!;
+    return { from: start, to: start + tok.text.length };
+  }
+
+  private previousTokenEndOffset(): number {
+    if (this.cursor <= 0) return 0;
+    const prevIdx = Math.min(this.cursor - 1, this.eofIndex);
+    const tok = this.tokens[prevIdx]!;
+    return this.tokenTextStarts[prevIdx]! + tok.text.length;
+  }
+
+  private bump(): GreenToken {
+    const tok = this.tokens[Math.min(this.cursor, this.eofIndex)]!;
+    if (this.cursor < this.eofIndex) {
+      this.cursor++;
+    }
+    return tok;
+  }
+
+  private pushDiag(diag: Diagnostic): void {
+    if (this.diagnostics.length < MAX_DIAGNOSTICS) {
+      this.diagnostics.push(diag);
+    }
+  }
+
+  private step(): boolean {
+    this.steps++;
+    if (this.steps > this.maxSteps) {
+      if (!this.aborted) {
+        this.aborted = true;
+        this.pushDiag(diagParserStepLimit(this.uri, this.currentSpan(), this.lineIndex));
+      }
+      return false;
+    }
+    return true;
+  }
+
+  private enterNesting(): boolean {
+    if (this.aborted) return false;
+    if (this.nesting >= MAX_NESTING) {
+      if (!this.nestingReported) {
+        this.nestingReported = true;
+        this.pushDiag(
+          diagMaxNestingExceeded(this.uri, this.currentSpan(), this.lineIndex, MAX_NESTING),
+        );
+      }
+      return false;
+    }
+    this.nesting++;
+    return true;
+  }
+
+  private exitNesting(): void {
+    if (this.nesting > 0) {
+      this.nesting--;
+    }
+  }
+
+  private expect(kind: TokenKind, expectedText: string, children: GreenChild[]): boolean {
+    if (this.peekKind() === kind) {
+      children.push(this.bump());
+      return true;
+    }
+    if (kind === TokenKind.Semicolon) {
+      this.pushDiag(diagMissingSemicolon(this.uri, this.previousTokenEndOffset(), this.lineIndex));
+    } else if (
+      kind === TokenKind.RBrace ||
+      kind === TokenKind.RParen ||
+      kind === TokenKind.RBracket ||
+      kind === TokenKind.LBrace ||
+      kind === TokenKind.LParen ||
+      kind === TokenKind.LBracket
+    ) {
+      const found = this.isAtEof() ? undefined : this.peek().text;
+      this.pushDiag(
+        diagUnmatchedDelimiter(this.uri, this.currentSpan(), this.lineIndex, expectedText, found),
+      );
+    } else {
+      const found = this.isAtEof() ? undefined : this.peek().text;
+      this.pushDiag(
+        diagExpectedSyntax(this.uri, this.currentSpan(), this.lineIndex, expectedText, found),
+      );
+    }
+    return false;
+  }
+
+  private makeErrorToken(): GreenNode {
+    const tok = this.bump();
+    return createGreenNode(SyntaxKind.ErrorNode, [tok], GreenFlags.HasError);
+  }
+
+  // =========================================================================
+  // Packrat-Memoized Speculative Lookaheads (O(1) cached per (index, prodId))
+  // =========================================================================
+
+  private memoGet(index: number, prodId: number): number {
+    if (index < 0 || index >= this.tokens.length) return MEMO_FAIL;
+    return this.memo[index * PROD_COUNT + prodId]!;
+  }
+
+  private memoSet(index: number, prodId: number, value: number): number {
+    if (index >= 0 && index < this.tokens.length) {
+      this.memo[index * PROD_COUNT + prodId] = value;
+    }
+    return value;
+  }
+
+  /**
+   * Speculatively scan generic type arguments `<Type, ...>` starting at `startIndex`.
+   * Returns the token index immediately after the matching `>` (or `MEMO_FAIL`).
+   * Memoized per token index so nested `<` bombs like `a < b < c < ...` run in O(N).
+   */
+  private tryScanGenericTypeArguments(startIndex: number): number {
+    const cached = this.memoGet(startIndex, PROD_GENERIC_ARGS);
+    if (cached !== MEMO_UNKNOWN) return cached;
+
+    const packed = this.scanGenericTypeArgumentsPacked(startIndex, 0);
+    if (packed === MEMO_FAIL) {
+      return this.memoSet(startIndex, PROD_GENERIC_ARGS, MEMO_FAIL);
+    }
+    const rem = packed & 3;
+    if (rem !== 0) {
+      // Unbalanced extra `>` at top level (e.g. `List<String>>`) — not a clean top-level match
+      return MEMO_FAIL;
+    }
+    const endIndex = packed >>> 2;
+    return this.memoSet(startIndex, PROD_GENERIC_ARGS, endIndex);
+  }
+
+  /**
+   * Internal packed scanner returning `(index << 2) | remainingGt` (or `MEMO_FAIL`).
+   * Tracks exact remaining `>` count from `>` (1), `>>` (2), `>>>` (3) so arbitrarily
+   * nested generics (`List<List<String>>`, `A<B<C<D<E>>>>`) resolve accurately.
+   */
+  private scanGenericTypeArgumentsPacked(startIndex: number, depth: number): number {
+    if (depth === 0) {
+      const cached = this.memoGet(startIndex, PROD_GENERIC_ARGS);
+      if (cached !== MEMO_UNKNOWN) {
+        return cached === MEMO_FAIL ? MEMO_FAIL : (cached << 2);
+      }
+    } else {
+      const cached = this.memoGet(startIndex, PROD_GENERIC_ARGS);
+      if (cached >= 0) {
+        return cached << 2;
+      }
+      if (cached === MEMO_FAIL) {
+        return MEMO_FAIL;
+      }
+    }
+
+    if (depth > MAX_NESTING || startIndex >= this.eofIndex) {
+      return this.memoSet(startIndex, PROD_GENERIC_ARGS, MEMO_FAIL);
+    }
+    if (this.tokens[startIndex]!.kind !== TokenKind.Lt) {
+      return this.memoSet(startIndex, PROD_GENERIC_ARGS, MEMO_FAIL);
+    }
+
+    let i = startIndex + 1;
+
+    // Diamond `<>` (or `<<>>` when nested)
+    if (i < this.eofIndex) {
+      const k = this.tokens[i]!.kind;
+      if (k === TokenKind.Gt) {
+        const endIdx = i + 1;
+        this.memoSet(startIndex, PROD_GENERIC_ARGS, endIdx);
+        return endIdx << 2;
+      }
+      if (depth > 0 && k === TokenKind.GtGt) {
+        return (i << 2) | 1;
+      }
+      if (depth > 0 && k === TokenKind.GtGtGt) {
+        return (i << 2) | 2;
+      }
+    }
+
+    while (i < this.eofIndex) {
+      // Optional annotations before type arg
+      while (i < this.eofIndex && this.tokens[i]!.kind === TokenKind.At) {
+        i++;
+        if (i < this.eofIndex && this.tokens[i]!.kind === TokenKind.Identifier) {
+          i++;
+        } else {
+          return this.memoSet(startIndex, PROD_GENERIC_ARGS, MEMO_FAIL);
+        }
+      }
+
+      let rem = 0;
+      const kind = this.tokens[i]!.kind;
+      if (kind === TokenKind.Question) {
+        i++;
+        if (
+          i < this.eofIndex &&
+          (this.tokens[i]!.kind === TokenKind.ExtendsKeyword ||
+            this.tokens[i]!.kind === TokenKind.SuperKeyword)
+        ) {
+          i++;
+          const packedType = this.scanTypePacked(i, depth + 1);
+          if (packedType === MEMO_FAIL) {
+            return this.memoSet(startIndex, PROD_GENERIC_ARGS, MEMO_FAIL);
+          }
+          i = packedType >>> 2;
+          rem = packedType & 3;
+        }
+      } else {
+        const packedType = this.scanTypePacked(i, depth + 1);
+        if (packedType === MEMO_FAIL) {
+          return this.memoSet(startIndex, PROD_GENERIC_ARGS, MEMO_FAIL);
+        }
+        i = packedType >>> 2;
+        rem = packedType & 3;
+      }
+
+      // If an inner generic left remaining `>` characters on token `i`, consume one now
+      if (rem > 0) {
+        const nextRem = rem - 1;
+        if (nextRem === 0) {
+          const endIdx = i + 1;
+          this.memoSet(startIndex, PROD_GENERIC_ARGS, endIdx);
+          return endIdx << 2;
+        }
+        if (depth > 0) {
+          return (i << 2) | nextRem;
+        }
+        return MEMO_FAIL;
+      }
+
+      if (i >= this.eofIndex) {
+        return this.memoSet(startIndex, PROD_GENERIC_ARGS, MEMO_FAIL);
+      }
+
+      const sep = this.tokens[i]!.kind;
+      if (sep === TokenKind.Comma) {
+        i++;
+        continue;
+      }
+      if (sep === TokenKind.Gt) {
+        const endIdx = i + 1;
+        this.memoSet(startIndex, PROD_GENERIC_ARGS, endIdx);
+        return endIdx << 2;
+      }
+      if (sep === TokenKind.GtGt) {
+        if (depth > 0) {
+          return (i << 2) | 1;
+        }
+        return MEMO_FAIL;
+      }
+      if (sep === TokenKind.GtGtGt) {
+        if (depth > 0) {
+          return (i << 2) | 2;
+        }
+        return MEMO_FAIL;
+      }
+      return this.memoSet(startIndex, PROD_GENERIC_ARGS, MEMO_FAIL);
+    }
+
+    return this.memoSet(startIndex, PROD_GENERIC_ARGS, MEMO_FAIL);
+  }
+
+  /** Helper for speculative lookaheads: scan a Java type returning `(index << 2) | remainingGt`. */
+  private scanTypePacked(startIndex: number, depth: number): number {
+    if (depth > MAX_NESTING || startIndex >= this.eofIndex) return MEMO_FAIL;
+    let i = startIndex;
+    const first = this.tokens[i]!.kind;
+
+    if (isPrimitiveTypeKeyword(first)) {
+      i++;
+    } else if (first === TokenKind.Identifier) {
+      i++;
+      while (i < this.eofIndex) {
+        if (this.tokens[i]!.kind === TokenKind.Lt) {
+          const genPacked = this.scanGenericTypeArgumentsPacked(i, depth + 1);
+          if (genPacked === MEMO_FAIL) return MEMO_FAIL;
+          i = genPacked >>> 2;
+          const rem = genPacked & 3;
+          if (rem > 0) {
+            return (i << 2) | rem;
+          }
+        }
+        if (
+          i + 1 < this.eofIndex &&
+          this.tokens[i]!.kind === TokenKind.Dot &&
+          this.tokens[i + 1]!.kind === TokenKind.Identifier
+        ) {
+          i += 2;
+        } else {
+          break;
+        }
+      }
+    } else {
+      return MEMO_FAIL;
+    }
+
+    // Array dimensions `[]`
+    while (
+      i + 1 < this.eofIndex &&
+      this.tokens[i]!.kind === TokenKind.LBracket &&
+      this.tokens[i + 1]!.kind === TokenKind.RBracket
+    ) {
+      i += 2;
+    }
+
+    return i << 2;
+  }
+
+  /** Helper for top-level speculative lookaheads requiring `remainingGt === 0`. */
+  private scanTypeAt(startIndex: number, depth: number): number {
+    const packed = this.scanTypePacked(startIndex, depth);
+    if (packed === MEMO_FAIL || (packed & 3) !== 0) return MEMO_FAIL;
+    return packed >>> 2;
+  }
+
+  /** Speculatively check if `startIndex` starts a lambda (`x ->` or `(...) ->`). */
+  private tryScanLambda(startIndex: number): number {
+    const cached = this.memoGet(startIndex, PROD_LAMBDA);
+    if (cached !== MEMO_UNKNOWN) return cached;
+
+    if (startIndex >= this.eofIndex) {
+      return this.memoSet(startIndex, PROD_LAMBDA, MEMO_FAIL);
+    }
+
+    // Single unparenthesized parameter: `x -> ...`
+    if (
+      (this.tokens[startIndex]!.kind === TokenKind.Identifier ||
+        this.tokens[startIndex]!.kind === TokenKind.UnderscoreKeyword) &&
+      startIndex + 1 < this.eofIndex &&
+      this.tokens[startIndex + 1]!.kind === TokenKind.Arrow
+    ) {
+      return this.memoSet(startIndex, PROD_LAMBDA, startIndex + 2);
+    }
+
+    // Parenthesized parameter list: `(...) -> ...`
+    if (this.tokens[startIndex]!.kind !== TokenKind.LParen) {
+      return this.memoSet(startIndex, PROD_LAMBDA, MEMO_FAIL);
+    }
+
+    let i = startIndex + 1;
+    let parenDepth = 1;
+    while (i < this.eofIndex && parenDepth > 0) {
+      const k = this.tokens[i]!.kind;
+      if (k === TokenKind.LParen) {
+        parenDepth++;
+        if (parenDepth > MAX_NESTING) {
+          return this.memoSet(startIndex, PROD_LAMBDA, MEMO_FAIL);
+        }
+      } else if (k === TokenKind.RParen) {
+        parenDepth--;
+      } else if (k === TokenKind.LBrace || k === TokenKind.RBrace || k === TokenKind.Semicolon) {
+        return this.memoSet(startIndex, PROD_LAMBDA, MEMO_FAIL);
+      }
+      i++;
+    }
+
+    if (parenDepth === 0 && i < this.eofIndex && this.tokens[i]!.kind === TokenKind.Arrow) {
+      return this.memoSet(startIndex, PROD_LAMBDA, i + 1);
+    }
+
+    return this.memoSet(startIndex, PROD_LAMBDA, MEMO_FAIL);
+  }
+
+  /** Speculatively check if `startIndex` starts a cast expression `(Type) expr`. */
+  private tryScanCast(startIndex: number): number {
+    const cached = this.memoGet(startIndex, PROD_CAST);
+    if (cached !== MEMO_UNKNOWN) return cached;
+
+    if (startIndex >= this.eofIndex || this.tokens[startIndex]!.kind !== TokenKind.LParen) {
+      return this.memoSet(startIndex, PROD_CAST, MEMO_FAIL);
+    }
+
+    let i = startIndex + 1;
+    const isPrim = i < this.eofIndex && isPrimitiveTypeKeyword(this.tokens[i]!.kind);
+    // Per JLS §3.9, `yield` is a restricted identifier and cannot be a type name
+    if (
+      i < this.eofIndex &&
+      this.tokens[i]!.kind === TokenKind.Identifier &&
+      this.tokens[i]!.text === "yield"
+    ) {
+      return this.memoSet(startIndex, PROD_LOCAL_VAR_DECL, MEMO_FAIL);
+    }
+
+    const typeEnd = this.scanTypeAt(i, 1);
+    if (typeEnd === MEMO_FAIL || typeEnd >= this.eofIndex) {
+      return this.memoSet(startIndex, PROD_CAST, MEMO_FAIL);
+    }
+    i = typeEnd;
+
+    // Intersection cast bounds `(A & B)`
+    while (i < this.eofIndex && this.tokens[i]!.kind === TokenKind.Amp) {
+      const boundEnd = this.scanTypeAt(i + 1, 1);
+      if (boundEnd === MEMO_FAIL) {
+        return this.memoSet(startIndex, PROD_CAST, MEMO_FAIL);
+      }
+      i = boundEnd;
+    }
+
+    if (i >= this.eofIndex || this.tokens[i]!.kind !== TokenKind.RParen) {
+      return this.memoSet(startIndex, PROD_CAST, MEMO_FAIL);
+    }
+    i++; // past `)`
+
+    if (i >= this.eofIndex) {
+      return this.memoSet(startIndex, PROD_CAST, MEMO_FAIL);
+    }
+
+    const next = this.tokens[i]!.kind;
+    if (isPrim) {
+      // Primitive cast `(int) x`, `(double) -1`, `(char) (a + b)`
+      if (
+        next === TokenKind.Identifier ||
+        next === TokenKind.LParen ||
+        next === TokenKind.ThisKeyword ||
+        next === TokenKind.SuperKeyword ||
+        next === TokenKind.NewKeyword ||
+        next === TokenKind.Plus ||
+        next === TokenKind.Minus ||
+        next === TokenKind.PlusPlus ||
+        next === TokenKind.MinusMinus ||
+        next === TokenKind.Bang ||
+        next === TokenKind.Tilde ||
+        isLiteralKind(next)
+      ) {
+        return this.memoSet(startIndex, PROD_CAST, i);
+      }
+      return this.memoSet(startIndex, PROD_CAST, MEMO_FAIL);
+    }
+
+    // Reference type cast: cannot be followed by binary-only operators like `+`, `-`, `*`, `/`
+    if (
+      next === TokenKind.Identifier ||
+      next === TokenKind.UnderscoreKeyword ||
+      next === TokenKind.LParen ||
+      next === TokenKind.ThisKeyword ||
+      next === TokenKind.SuperKeyword ||
+      next === TokenKind.NewKeyword ||
+      next === TokenKind.Bang ||
+      next === TokenKind.Tilde ||
+      next === TokenKind.SwitchKeyword ||
+      isLiteralKind(next)
+    ) {
+      return this.memoSet(startIndex, PROD_CAST, i);
+    }
+
+    return this.memoSet(startIndex, PROD_CAST, MEMO_FAIL);
+  }
+
+  /** Speculatively check if `startIndex` starts a local variable declaration (`[final] Type name`). */
+  private tryScanLocalVarDecl(startIndex: number): number {
+    const cached = this.memoGet(startIndex, PROD_LOCAL_VAR_DECL);
+    if (cached !== MEMO_UNKNOWN) return cached;
+
+    let i = startIndex;
+    while (i < this.eofIndex) {
+      const k = this.tokens[i]!.kind;
+      if (k === TokenKind.FinalKeyword) {
+        i++;
+      } else if (k === TokenKind.At) {
+        i++;
+        if (i < this.eofIndex && this.tokens[i]!.kind === TokenKind.Identifier) {
+          i++;
+          if (i < this.eofIndex && this.tokens[i]!.kind === TokenKind.LParen) {
+            let depth = 1;
+            i++;
+            while (i < this.eofIndex && depth > 0) {
+              if (this.tokens[i]!.kind === TokenKind.LParen) depth++;
+              else if (this.tokens[i]!.kind === TokenKind.RParen) depth--;
+              i++;
+            }
+          }
+        } else {
+          return this.memoSet(startIndex, PROD_LOCAL_VAR_DECL, MEMO_FAIL);
+        }
+      } else {
+        break;
+      }
+    }
+
+    // Per JLS §3.9, `yield` is a restricted identifier and cannot be a type name
+    if (
+      i < this.eofIndex &&
+      this.tokens[i]!.kind === TokenKind.Identifier &&
+      this.tokens[i]!.text === "yield"
+    ) {
+      return this.memoSet(startIndex, PROD_LOCAL_VAR_DECL, MEMO_FAIL);
+    }
+
+    const typeEnd = this.scanTypeAt(i, 1);
+    if (typeEnd === MEMO_FAIL || typeEnd >= this.eofIndex) {
+      return this.memoSet(startIndex, PROD_LOCAL_VAR_DECL, MEMO_FAIL);
+    }
+
+    const nameKind = this.tokens[typeEnd]!.kind;
+    if (nameKind === TokenKind.Identifier || nameKind === TokenKind.UnderscoreKeyword) {
+      return this.memoSet(startIndex, PROD_LOCAL_VAR_DECL, typeEnd + 1);
+    }
+
+    return this.memoSet(startIndex, PROD_LOCAL_VAR_DECL, MEMO_FAIL);
+  }
+
+  // =========================================================================
+  // Top-Level Compilation Unit
+  // =========================================================================
+
+  parseCompilationUnit(): GreenNode {
+    const children: GreenChild[] = [];
+
+    if (this.compilationMode === "snippet") {
+      while (!this.isAtEof() && this.step()) {
+        const prev = this.cursor;
+        children.push(this.parseStatement());
+        if (this.cursor === prev && !this.isAtEof()) {
+          children.push(this.makeErrorToken());
+        }
+      }
+    } else {
+      // Optional package declaration (may have annotations before it)
+      if (this.peekKind() === TokenKind.PackageKeyword) {
+        children.push(this.parsePackageDecl());
+      }
+
+      // Imports
+      while (!this.isAtEof() && this.peekKind() === TokenKind.ImportKeyword && this.step()) {
+        const prev = this.cursor;
+        children.push(this.parseImportDecl());
+        if (this.cursor === prev && !this.isAtEof()) {
+          children.push(this.makeErrorToken());
+        }
+      }
+
+      // Type declarations (and in `compact_source` mode: top-level methods/fields)
+      while (!this.isAtEof() && this.step()) {
+        const prev = this.cursor;
+        if (this.peekKind() === TokenKind.Semicolon) {
+          children.push(createGreenNode(SyntaxKind.EmptyStmt, [this.bump()]));
+        } else if (this.peekKind() === TokenKind.ImportKeyword) {
+          children.push(this.parseImportDecl());
+        } else if (this.peekKind() === TokenKind.PackageKeyword) {
+          children.push(this.parsePackageDecl());
+        } else if (this.compilationMode === "compact_source") {
+          children.push(this.parseTopLevelOrMember(true));
+        } else {
+          children.push(this.parseTypeDecl());
+        }
+        if (this.cursor === prev && !this.isAtEof()) {
+          children.push(this.makeErrorToken());
+        }
+      }
+    }
+
+    // Lossless safety net: if aborted early, sweep all remaining non-EOF tokens into an ErrorNode
+    if (this.cursor < this.eofIndex) {
+      const leftover: GreenChild[] = [];
+      while (this.cursor < this.eofIndex) {
+        leftover.push(this.bump());
+      }
+      children.push(createGreenNode(SyntaxKind.ErrorNode, leftover, GreenFlags.HasError));
+    }
+
+    // Always attach the final EOF token (with any trailing file trivia)
+    children.push(this.tokens[this.eofIndex]!);
+    return createGreenNode(SyntaxKind.CompilationUnit, children);
+  }
+
+  private parsePackageDecl(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `package`
+    children.push(this.parseQualifiedName());
+    this.expect(TokenKind.Semicolon, ";", children);
+    return createGreenNode(SyntaxKind.PackageDecl, children);
+  }
+
+  private parseImportDecl(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `import`
+    if (this.peekKind() === TokenKind.StaticKeyword) {
+      children.push(this.bump());
+    }
+    children.push(this.parseQualifiedName(true));
+    this.expect(TokenKind.Semicolon, ";", children);
+    return createGreenNode(SyntaxKind.ImportDecl, children);
+  }
+
+  private parseQualifiedName(allowWildcard = false): GreenNode {
+    const children: GreenChild[] = [];
+    if (this.peekKind() === TokenKind.Identifier) {
+      children.push(this.bump());
+    } else {
+      const found = this.isAtEof() ? undefined : this.peek().text;
+      this.pushDiag(diagExpectedSyntax(this.uri, this.currentSpan(), this.lineIndex, "einen Bezeichner", found));
+      return createGreenNode(SyntaxKind.QualifiedName, children, GreenFlags.HasError);
+    }
+
+    while (!this.isAtEof() && this.peekKind() === TokenKind.Dot && this.step()) {
+      children.push(this.bump()); // `.`
+      if (allowWildcard && this.peekKind() === TokenKind.Star) {
+        children.push(this.bump());
+        break;
+      }
+      if (this.peekKind() === TokenKind.Identifier) {
+        children.push(this.bump());
+      } else {
+        const found = this.isAtEof() ? undefined : this.peek().text;
+        this.pushDiag(diagExpectedSyntax(this.uri, this.currentSpan(), this.lineIndex, "einen Bezeichner nach `.`", found));
+        return createGreenNode(SyntaxKind.QualifiedName, children, GreenFlags.HasError);
+      }
+    }
+
+    return createGreenNode(SyntaxKind.QualifiedName, children);
+  }
+
+  // =========================================================================
+  // Modifiers & Annotations
+  // =========================================================================
+
+  private isModifierStart(): boolean {
+    const k = this.peekKind();
+    if (k === TokenKind.At || isStandardModifierKeyword(k)) return true;
+    if (this.isContextual("sealed")) {
+      const next = this.peekKind(1);
+      return (
+        next === TokenKind.ClassKeyword ||
+        next === TokenKind.InterfaceKeyword ||
+        isStandardModifierKeyword(next) ||
+        this.isContextual("sealed", 1) ||
+        this.isNonSealedAt(1) ||
+        next === TokenKind.At
+      );
+    }
+    if (this.isNonSealedAt()) return true;
+    return false;
+  }
+
+  private parseModifiers(): GreenNode | null {
+    if (!this.isModifierStart()) return null;
+    const children: GreenChild[] = [];
+
+    while (!this.isAtEof() && this.isModifierStart() && this.step()) {
+      const prev = this.cursor;
+      if (this.peekKind() === TokenKind.At) {
+        // Distinguish `@interface` annotation type declaration from annotation usage
+        if (this.peekKind(1) === TokenKind.InterfaceKeyword) {
+          break;
+        }
+        children.push(this.parseAnnotation());
+      } else if (this.isNonSealedAt()) {
+        children.push(this.bump()); // `non`
+        children.push(this.bump()); // `-`
+        children.push(this.bump()); // `sealed`
+      } else {
+        children.push(this.bump());
+      }
+      if (this.cursor === prev) break;
+    }
+
+    if (children.length === 0) return null;
+    return createGreenNode(SyntaxKind.ModifierList, children);
+  }
+
+  private parseAnnotation(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `@`
+    children.push(this.parseQualifiedName());
+    if (this.peekKind() === TokenKind.LParen) {
+      children.push(this.parseAnnotationArgumentList());
+    }
+    return createGreenNode(SyntaxKind.Annotation, children);
+  }
+
+  private parseAnnotationArgumentList(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `(`
+    if (!this.enterNesting()) {
+      return createGreenNode(SyntaxKind.AnnotationArgumentList, children, GreenFlags.HasError);
+    }
+    try {
+      while (!this.isAtEof() && this.peekKind() !== TokenKind.RParen && this.step()) {
+        const prev = this.cursor;
+        if (
+          this.peekKind() === TokenKind.Identifier &&
+          this.peekKind(1) === TokenKind.Assign
+        ) {
+          children.push(this.bump());
+          children.push(this.bump());
+        }
+        if (this.peekKind() === TokenKind.LBrace) {
+          children.push(this.parseArrayInitializer());
+        } else {
+          children.push(this.parseExpression());
+        }
+        if (this.peekKind() === TokenKind.Comma) {
+          children.push(this.bump());
+        } else {
+          break;
+        }
+        if (this.cursor === prev) break;
+      }
+      this.expect(TokenKind.RParen, ")", children);
+    } finally {
+      this.exitNesting();
+    }
+    return createGreenNode(SyntaxKind.AnnotationArgumentList, children);
+  }
+
+  // =========================================================================
+  // Type Declarations (Class, Interface, Enum, Record)
+  // =========================================================================
+
+  private isTypeDeclKeyword(): boolean {
+    const k = this.peekKind();
+    return (
+      k === TokenKind.ClassKeyword ||
+      k === TokenKind.InterfaceKeyword ||
+      k === TokenKind.EnumKeyword ||
+      (k === TokenKind.At && this.peekKind(1) === TokenKind.InterfaceKeyword) ||
+      (this.isContextual("record") && this.peekKind(1) === TokenKind.Identifier)
+    );
+  }
+
+  private parseTypeDecl(existingModifiers?: GreenNode | null): GreenNode {
+    const modifiers = existingModifiers !== undefined ? existingModifiers : this.parseModifiers();
+    const k = this.peekKind();
+
+    if (k === TokenKind.ClassKeyword) {
+      return this.parseClassOrInterfaceDecl(SyntaxKind.ClassDecl, modifiers);
+    }
+    if (k === TokenKind.InterfaceKeyword) {
+      return this.parseClassOrInterfaceDecl(SyntaxKind.InterfaceDecl, modifiers);
+    }
+    if (k === TokenKind.At && this.peekKind(1) === TokenKind.InterfaceKeyword) {
+      return this.parseAnnotationTypeDecl(modifiers);
+    }
+    if (k === TokenKind.EnumKeyword) {
+      return this.parseEnumDecl(modifiers);
+    }
+    if (this.isContextual("record") && this.peekKind(1) === TokenKind.Identifier) {
+      return this.parseRecordDecl(modifiers);
+    }
+
+    // Recovery: unexpected token at top level
+    const children: GreenChild[] = [];
+    if (modifiers !== null) children.push(modifiers);
+    const found = this.isAtEof() ? undefined : this.peek().text;
+    this.pushDiag(
+      diagExpectedSyntax(
+        this.uri,
+        this.currentSpan(),
+        this.lineIndex,
+        "eine Klassen-, Interface-, Enum- oder Record-Deklaration",
+        found,
+      ),
+    );
+    if (!this.isAtEof()) {
+      children.push(this.bump());
+    }
+    return createGreenNode(SyntaxKind.ErrorNode, children, GreenFlags.HasError);
+  }
+
+  private parseClassOrInterfaceDecl(
+    nodeKind: typeof SyntaxKind.ClassDecl | typeof SyntaxKind.InterfaceDecl,
+    modifiers: GreenNode | null,
+  ): GreenNode {
+    const children: GreenChild[] = [];
+    if (modifiers !== null) children.push(modifiers);
+    children.push(this.bump()); // `class` or `interface`
+
+    if (this.peekKind() === TokenKind.Identifier) {
+      children.push(this.bump());
+    } else {
+      const found = this.isAtEof() ? undefined : this.peek().text;
+      this.pushDiag(diagExpectedSyntax(this.uri, this.currentSpan(), this.lineIndex, "einen Klassennamen", found));
+    }
+
+    if (this.peekKind() === TokenKind.Lt) {
+      children.push(this.parseTypeParameterList());
+    }
+
+    if (this.peekKind() === TokenKind.ExtendsKeyword) {
+      children.push(this.bump());
+      this.parseTypeList(children);
+    }
+
+    if (this.peekKind() === TokenKind.ImplementsKeyword) {
+      children.push(this.bump());
+      this.parseTypeList(children);
+    }
+
+    if (this.isContextual("permits")) {
+      children.push(this.bump());
+      this.parseTypeList(children);
+    }
+
+    children.push(this.parseClassBody());
+    return createGreenNode(nodeKind, children);
+  }
+
+  private parseAnnotationTypeDecl(modifiers: GreenNode | null): GreenNode {
+    const children: GreenChild[] = [];
+    if (modifiers !== null) children.push(modifiers);
+    children.push(this.bump()); // `@`
+    children.push(this.bump()); // `interface`
+    if (this.peekKind() === TokenKind.Identifier) {
+      children.push(this.bump());
+    }
+    children.push(this.parseClassBody());
+    return createGreenNode(SyntaxKind.InterfaceDecl, children);
+  }
+
+  private parseRecordDecl(modifiers: GreenNode | null): GreenNode {
+    const children: GreenChild[] = [];
+    if (modifiers !== null) children.push(modifiers);
+    children.push(this.bump()); // `record`
+    if (this.peekKind() === TokenKind.Identifier) {
+      children.push(this.bump());
+    }
+    if (this.peekKind() === TokenKind.Lt) {
+      children.push(this.parseTypeParameterList());
+    }
+    children.push(this.parseRecordHeader());
+
+    if (this.peekKind() === TokenKind.ImplementsKeyword) {
+      children.push(this.bump());
+      this.parseTypeList(children);
+    }
+
+    children.push(this.parseClassBody());
+    return createGreenNode(SyntaxKind.RecordDecl, children);
+  }
+
+  private parseRecordHeader(): GreenNode {
+    const children: GreenChild[] = [];
+    if (!this.expect(TokenKind.LParen, "(", children)) {
+      return createGreenNode(SyntaxKind.RecordHeader, children, GreenFlags.HasError);
+    }
+    if (!this.enterNesting()) {
+      return createGreenNode(SyntaxKind.RecordHeader, children, GreenFlags.HasError);
+    }
+    try {
+      while (!this.isAtEof() && this.peekKind() !== TokenKind.RParen && this.step()) {
+        const prev = this.cursor;
+        children.push(this.parseRecordComponent());
+        if (this.peekKind() === TokenKind.Comma) {
+          children.push(this.bump());
+        } else {
+          break;
+        }
+        if (this.cursor === prev) break;
+      }
+      this.expect(TokenKind.RParen, ")", children);
+    } finally {
+      this.exitNesting();
+    }
+    return createGreenNode(SyntaxKind.RecordHeader, children);
+  }
+
+  private parseRecordComponent(): GreenNode {
+    const children: GreenChild[] = [];
+    const mods = this.parseModifiers();
+    if (mods !== null) children.push(mods);
+    children.push(this.parseType());
+    if (this.peekKind() === TokenKind.Ellipsis) {
+      children.push(this.bump());
+    }
+    if (this.peekKind() === TokenKind.Identifier) {
+      children.push(this.bump());
+    } else {
+      this.pushDiag(diagExpectedSyntax(this.uri, this.currentSpan(), this.lineIndex, "einen Komponentennamen"));
+    }
+    return createGreenNode(SyntaxKind.RecordComponent, children);
+  }
+
+  private parseEnumDecl(modifiers: GreenNode | null): GreenNode {
+    const children: GreenChild[] = [];
+    if (modifiers !== null) children.push(modifiers);
+    children.push(this.bump()); // `enum`
+    if (this.peekKind() === TokenKind.Identifier) {
+      children.push(this.bump());
+    } else {
+      this.pushDiag(diagExpectedSyntax(this.uri, this.currentSpan(), this.lineIndex, "einen Enum-Namen"));
+    }
+    if (this.peekKind() === TokenKind.ImplementsKeyword) {
+      children.push(this.bump());
+      this.parseTypeList(children);
+    }
+    children.push(this.parseEnumBody());
+    return createGreenNode(SyntaxKind.EnumDecl, children);
+  }
+
+  private parseEnumBody(): GreenNode {
+    const children: GreenChild[] = [];
+    if (!this.expect(TokenKind.LBrace, "{", children)) {
+      return createGreenNode(SyntaxKind.EnumBody, children, GreenFlags.HasError);
+    }
+    if (!this.enterNesting()) {
+      return createGreenNode(SyntaxKind.EnumBody, children, GreenFlags.HasError);
+    }
+    try {
+      // Enum constants
+      while (
+        !this.isAtEof() &&
+        this.peekKind() !== TokenKind.RBrace &&
+        this.peekKind() !== TokenKind.Semicolon &&
+        this.step()
+      ) {
+        const prev = this.cursor;
+        children.push(this.parseEnumConstant());
+        if (this.peekKind() === TokenKind.Comma) {
+          children.push(this.bump());
+        } else {
+          break;
+        }
+        if (this.cursor === prev) break;
+      }
+
+      if (this.peekKind() === TokenKind.Semicolon) {
+        children.push(this.bump());
+        while (!this.isAtEof() && this.peekKind() !== TokenKind.RBrace && this.step()) {
+          const prev = this.cursor;
+          children.push(this.parseClassMember());
+          if (this.cursor === prev && !this.isAtEof() && this.peekKind() !== TokenKind.RBrace) {
+            children.push(this.makeErrorToken());
+          }
+        }
+      }
+
+      this.expect(TokenKind.RBrace, "}", children);
+    } finally {
+      this.exitNesting();
+    }
+    return createGreenNode(SyntaxKind.EnumBody, children);
+  }
+
+  private parseEnumConstant(): GreenNode {
+    const children: GreenChild[] = [];
+    while (this.peekKind() === TokenKind.At && this.step()) {
+      children.push(this.parseAnnotation());
+    }
+    if (this.peekKind() === TokenKind.Identifier) {
+      children.push(this.bump());
+    } else {
+      this.pushDiag(diagExpectedSyntax(this.uri, this.currentSpan(), this.lineIndex, "eine Enum-Konstante"));
+      return createGreenNode(SyntaxKind.EnumConstant, children, GreenFlags.HasError);
+    }
+    if (this.peekKind() === TokenKind.LParen) {
+      children.push(this.parseArgumentList());
+    }
+    if (this.peekKind() === TokenKind.LBrace) {
+      children.push(this.parseClassBody());
+    }
+    return createGreenNode(SyntaxKind.EnumConstant, children);
+  }
+
+  private parseClassBody(): GreenNode {
+    const children: GreenChild[] = [];
+    if (!this.expect(TokenKind.LBrace, "{", children)) {
+      return createGreenNode(SyntaxKind.ClassBody, children, GreenFlags.HasError);
+    }
+    if (!this.enterNesting()) {
+      return createGreenNode(SyntaxKind.ClassBody, children, GreenFlags.HasError);
+    }
+    try {
+      while (!this.isAtEof() && this.peekKind() !== TokenKind.RBrace && this.step()) {
+        const prev = this.cursor;
+        children.push(this.parseClassMember());
+        if (this.cursor === prev && !this.isAtEof() && this.peekKind() !== TokenKind.RBrace) {
+          children.push(this.makeErrorToken());
+        }
+      }
+      this.expect(TokenKind.RBrace, "}", children);
+    } finally {
+      this.exitNesting();
+    }
+    return createGreenNode(SyntaxKind.ClassBody, children);
+  }
+
+  private parseTopLevelOrMember(isCompactTopLevel: boolean): GreenNode {
+    const modifiers = this.parseModifiers();
+    if (this.isTypeDeclKeyword()) {
+      return this.parseTypeDecl(modifiers);
+    }
+    return this.parseClassMemberWithModifiers(modifiers, isCompactTopLevel);
+  }
+
+  private parseClassMember(): GreenNode {
+    if (this.peekKind() === TokenKind.Semicolon) {
+      return createGreenNode(SyntaxKind.EmptyStmt, [this.bump()]);
+    }
+    const modifiers = this.parseModifiers();
+    if (this.isTypeDeclKeyword()) {
+      return this.parseTypeDecl(modifiers);
+    }
+    return this.parseClassMemberWithModifiers(modifiers, false);
+  }
+
+  private parseClassMemberWithModifiers(
+    modifiers: GreenNode | null,
+    _isCompactTopLevel: boolean,
+  ): GreenNode {
+    // Static or instance initializer block: `static { ... }` or `{ ... }`
+    if (this.peekKind() === TokenKind.LBrace) {
+      const children: GreenChild[] = [];
+      if (modifiers !== null) children.push(modifiers);
+      children.push(this.parseBlock());
+      return createGreenNode(SyntaxKind.InitializerBlock, children);
+    }
+
+    const children: GreenChild[] = [];
+    if (modifiers !== null) children.push(modifiers);
+
+    // Optional generic method/constructor type parameters `<T>`
+    if (this.peekKind() === TokenKind.Lt) {
+      children.push(this.parseTypeParameterList());
+    }
+
+    // Constructor: `Name(...) { ... }` or compact record constructor `Name { ... }`
+    if (
+      this.peekKind() === TokenKind.Identifier &&
+      (this.peekKind(1) === TokenKind.LParen || this.peekKind(1) === TokenKind.LBrace)
+    ) {
+      children.push(this.bump()); // constructor name
+      if (this.peekKind() === TokenKind.LParen) {
+        children.push(this.parseParameterList());
+      }
+      if (this.peekKind() === TokenKind.ThrowsKeyword) {
+        children.push(this.parseThrowsClause());
+      }
+      children.push(this.parseBlock());
+      return createGreenNode(SyntaxKind.ConstructorDecl, children);
+    }
+
+    // Return type or field type (`void` or Type)
+    if (this.peekKind() === TokenKind.VoidKeyword) {
+      children.push(this.bump());
+    } else if (
+      isPrimitiveTypeKeyword(this.peekKind()) ||
+      this.peekKind() === TokenKind.Identifier
+    ) {
+      children.push(this.parseType());
+    } else {
+      const found = this.isAtEof() ? undefined : this.peek().text;
+      this.pushDiag(
+        diagExpectedSyntax(this.uri, this.currentSpan(), this.lineIndex, "einen Typ oder eine Deklaration", found),
+      );
+      if (!this.isAtEof() && this.peekKind() !== TokenKind.RBrace) {
+        children.push(this.bump());
+      }
+      return createGreenNode(SyntaxKind.ErrorNode, children, GreenFlags.HasError);
+    }
+
+    // Member name
+    if (this.peekKind() === TokenKind.Identifier) {
+      children.push(this.bump());
+    } else {
+      const found = this.isAtEof() ? undefined : this.peek().text;
+      this.pushDiag(diagExpectedSyntax(this.uri, this.currentSpan(), this.lineIndex, "einen Namen", found));
+      return createGreenNode(SyntaxKind.ErrorNode, children, GreenFlags.HasError);
+    }
+
+    // Method declaration: `name(...) [throws ...] ({ ... } | ;)`
+    if (this.peekKind() === TokenKind.LParen) {
+      children.push(this.parseParameterList());
+      // C-style trailing array dims on method return type
+      while (this.peekKind() === TokenKind.LBracket && this.peekKind(1) === TokenKind.RBracket) {
+        children.push(this.bump());
+        children.push(this.bump());
+      }
+      if (this.peekKind() === TokenKind.ThrowsKeyword) {
+        children.push(this.parseThrowsClause());
+      }
+      if (this.peekKind() === TokenKind.DefaultKeyword) {
+        // Annotation element default value
+        children.push(this.bump());
+        children.push(this.parseVariableInitializer());
+        this.expect(TokenKind.Semicolon, ";", children);
+      } else if (this.peekKind() === TokenKind.LBrace) {
+        children.push(this.parseBlock());
+      } else {
+        this.expect(TokenKind.Semicolon, ";", children);
+      }
+      return createGreenNode(SyntaxKind.MethodDecl, children);
+    }
+
+    // Field declaration: `Type a = 1, b[] = ...;`
+    const firstVarChildren: GreenChild[] = [];
+    this.parseVariableDeclaratorTail(firstVarChildren);
+    if (firstVarChildren.length > 0) {
+      children.push(createGreenNode(SyntaxKind.VariableDeclarator, firstVarChildren));
+    }
+    while (this.peekKind() === TokenKind.Comma && this.step()) {
+      children.push(this.bump());
+      children.push(this.parseVariableDeclarator());
+    }
+    this.expect(TokenKind.Semicolon, ";", children);
+    return createGreenNode(SyntaxKind.FieldDecl, children);
+  }
+
+  private parseParameterList(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `(`
+    if (!this.enterNesting()) {
+      return createGreenNode(SyntaxKind.ParameterList, children, GreenFlags.HasError);
+    }
+    try {
+      while (!this.isAtEof() && this.peekKind() !== TokenKind.RParen && this.step()) {
+        const prev = this.cursor;
+        children.push(this.parseParameter());
+        if (this.peekKind() === TokenKind.Comma) {
+          children.push(this.bump());
+        } else {
+          break;
+        }
+        if (this.cursor === prev) break;
+      }
+      this.expect(TokenKind.RParen, ")", children);
+    } finally {
+      this.exitNesting();
+    }
+    return createGreenNode(SyntaxKind.ParameterList, children);
+  }
+
+  private parseParameter(): GreenNode {
+    const children: GreenChild[] = [];
+    const mods = this.parseModifiers();
+    if (mods !== null) children.push(mods);
+    children.push(this.parseType());
+    if (this.peekKind() === TokenKind.Ellipsis) {
+      children.push(this.bump());
+    }
+    if (
+      this.peekKind() === TokenKind.Identifier ||
+      this.peekKind() === TokenKind.UnderscoreKeyword ||
+      this.peekKind() === TokenKind.ThisKeyword
+    ) {
+      children.push(this.bump());
+    } else {
+      this.pushDiag(diagExpectedSyntax(this.uri, this.currentSpan(), this.lineIndex, "einen Parameternamen"));
+    }
+    while (this.peekKind() === TokenKind.LBracket && this.peekKind(1) === TokenKind.RBracket) {
+      children.push(this.bump());
+      children.push(this.bump());
+    }
+    return createGreenNode(SyntaxKind.Parameter, children);
+  }
+
+  private parseThrowsClause(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `throws`
+    this.parseTypeList(children);
+    return createGreenNode(SyntaxKind.ThrowsClause, children);
+  }
+
+  // =========================================================================
+  // Types & Generics
+  // =========================================================================
+
+  private parseTypeList(target: GreenChild[]): void {
+    target.push(this.parseType());
+    while (this.peekKind() === TokenKind.Comma && this.step()) {
+      target.push(this.bump());
+      target.push(this.parseType());
+    }
+  }
+
+  private parseTypeParameterList(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `<`
+    if (!this.enterNesting()) {
+      return createGreenNode(SyntaxKind.TypeParameterList, children, GreenFlags.HasError);
+    }
+    this.genericDepth++;
+    try {
+      while (!this.isAtEof() && !this.isAtClosingGt() && this.step()) {
+        const prev = this.cursor;
+        children.push(this.parseTypeParameter());
+        if (this.peekKind() === TokenKind.Comma) {
+          children.push(this.bump());
+        } else {
+          break;
+        }
+        if (this.cursor === prev) break;
+      }
+      this.consumeClosingGt(children);
+    } finally {
+      this.genericDepth--;
+      if (this.genericDepth === 0) {
+        this.pendingGtCount = 0;
+      }
+      this.exitNesting();
+    }
+    return createGreenNode(SyntaxKind.TypeParameterList, children);
+  }
+
+  private parseTypeParameter(): GreenNode {
+    const children: GreenChild[] = [];
+    while (this.peekKind() === TokenKind.At && this.step()) {
+      children.push(this.parseAnnotation());
+    }
+    if (this.peekKind() === TokenKind.Identifier) {
+      children.push(this.bump());
+    } else {
+      this.pushDiag(diagExpectedSyntax(this.uri, this.currentSpan(), this.lineIndex, "einen Typparameter"));
+    }
+    if (this.peekKind() === TokenKind.ExtendsKeyword) {
+      children.push(this.bump());
+      children.push(this.parseType());
+      while (this.peekKind() === TokenKind.Amp && this.step()) {
+        children.push(this.bump());
+        children.push(this.parseType());
+      }
+    }
+    return createGreenNode(SyntaxKind.TypeParameter, children);
+  }
+
+  private isAtClosingGt(): boolean {
+    if (this.pendingGtCount > 0) return true;
+    const k = this.peekKind();
+    return k === TokenKind.Gt || k === TokenKind.GtGt || k === TokenKind.GtGtGt;
+  }
+
+  private consumeClosingGt(children: GreenChild[]): void {
+    if (this.pendingGtCount > 0) {
+      this.pendingGtCount--;
+      return;
+    }
+    const k = this.peekKind();
+    if (k === TokenKind.Gt) {
+      children.push(this.bump());
+    } else if (k === TokenKind.GtGt) {
+      children.push(this.bump());
+      this.pendingGtCount = 1;
+    } else if (k === TokenKind.GtGtGt) {
+      children.push(this.bump());
+      this.pendingGtCount = 2;
+    } else {
+      const found = this.isAtEof() ? undefined : this.peek().text;
+      this.pushDiag(diagUnmatchedDelimiter(this.uri, this.currentSpan(), this.lineIndex, ">", found));
+    }
+  }
+
+  private parseTypeArgumentList(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `<`
+    if (!this.enterNesting()) {
+      return createGreenNode(SyntaxKind.TypeArgumentList, children, GreenFlags.HasError);
+    }
+    this.genericDepth++;
+    try {
+      while (!this.isAtEof() && !this.isAtClosingGt() && this.step()) {
+        const prev = this.cursor;
+        if (this.peekKind() === TokenKind.Question) {
+          children.push(this.parseWildcardType());
+        } else {
+          children.push(this.parseType());
+        }
+        if (this.peekKind() === TokenKind.Comma) {
+          children.push(this.bump());
+        } else {
+          break;
+        }
+        if (this.cursor === prev) break;
+      }
+      this.consumeClosingGt(children);
+    } finally {
+      this.genericDepth--;
+      if (this.genericDepth === 0) {
+        this.pendingGtCount = 0;
+      }
+      this.exitNesting();
+    }
+    return createGreenNode(SyntaxKind.TypeArgumentList, children);
+  }
+
+  private parseWildcardType(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `?`
+    if (
+      this.peekKind() === TokenKind.ExtendsKeyword ||
+      this.peekKind() === TokenKind.SuperKeyword
+    ) {
+      children.push(this.bump());
+      children.push(this.parseType());
+    }
+    return createGreenNode(SyntaxKind.WildcardType, children);
+  }
+
+  private parseType(): GreenNode {
+    const children: GreenChild[] = [];
+    while (this.peekKind() === TokenKind.At && this.step()) {
+      children.push(this.parseAnnotation());
+    }
+
+    let baseNode: GreenNode;
+    if (isPrimitiveTypeKeyword(this.peekKind())) {
+      children.push(this.bump());
+      baseNode = createGreenNode(SyntaxKind.PrimitiveType, children);
+    } else if (this.peekKind() === TokenKind.Identifier) {
+      children.push(this.bump());
+      if (this.peekKind() === TokenKind.Lt) {
+        children.push(this.parseTypeArgumentList());
+      }
+      while (
+        this.peekKind() === TokenKind.Dot &&
+        this.peekKind(1) === TokenKind.Identifier &&
+        this.step()
+      ) {
+        children.push(this.bump()); // `.`
+        children.push(this.bump()); // identifier
+        if (this.peekKind() === TokenKind.Lt) {
+          children.push(this.parseTypeArgumentList());
+        }
+      }
+      baseNode = createGreenNode(SyntaxKind.TypeReference, children);
+    } else {
+      const found = this.isAtEof() ? undefined : this.peek().text;
+      this.pushDiag(diagExpectedSyntax(this.uri, this.currentSpan(), this.lineIndex, "einen Typ", found));
+      return createGreenNode(SyntaxKind.TypeReference, children, GreenFlags.HasError);
+    }
+
+    // Array dimensions `[]`
+    while (
+      this.peekKind() === TokenKind.LBracket &&
+      this.peekKind(1) === TokenKind.RBracket &&
+      this.step()
+    ) {
+      const lb = this.bump();
+      const rb = this.bump();
+      baseNode = createGreenNode(SyntaxKind.ArrayType, [baseNode, lb, rb]);
+    }
+
+    return baseNode;
+  }
+
+  // =========================================================================
+  // Statements
+  // =========================================================================
+
+  private parseBlock(): GreenNode {
+    const children: GreenChild[] = [];
+    if (!this.expect(TokenKind.LBrace, "{", children)) {
+      return createGreenNode(SyntaxKind.Block, children, GreenFlags.HasError);
+    }
+    if (!this.enterNesting()) {
+      return createGreenNode(SyntaxKind.Block, children, GreenFlags.HasError);
+    }
+    try {
+      while (!this.isAtEof() && this.peekKind() !== TokenKind.RBrace && this.step()) {
+        const prev = this.cursor;
+        children.push(this.parseBlockStatement());
+        if (this.cursor === prev && !this.isAtEof() && this.peekKind() !== TokenKind.RBrace) {
+          children.push(this.makeErrorToken());
+        }
+      }
+      this.expect(TokenKind.RBrace, "}", children);
+    } finally {
+      this.exitNesting();
+    }
+    return createGreenNode(SyntaxKind.Block, children);
+  }
+
+  private parseBlockStatement(): GreenNode {
+    // Local class/record/interface/enum declaration
+    if (
+      this.peekKind() === TokenKind.ClassKeyword ||
+      this.peekKind() === TokenKind.InterfaceKeyword ||
+      this.peekKind() === TokenKind.EnumKeyword ||
+      (this.isContextual("record") && this.peekKind(1) === TokenKind.Identifier)
+    ) {
+      return this.parseTypeDecl(null);
+    }
+    // Contextual `yield expr;` before local variable check (JLS §3.9: `yield` is not a type name)
+    if (this.isContextual("yield") && this.isYieldStatementStart()) {
+      return this.parseYieldStmt();
+    }
+    // Local variable declaration (Packrat-memoized)
+    if (this.tryScanLocalVarDecl(this.cursor) !== MEMO_FAIL) {
+      return this.parseLocalVarDeclStmt();
+    }
+    return this.parseStatement();
+  }
+
+  private parseStatement(): GreenNode {
+    if (!this.enterNesting()) {
+      return this.isAtEof()
+        ? createGreenNode(SyntaxKind.ErrorNode, [], GreenFlags.HasError)
+        : this.makeErrorToken();
+    }
+    try {
+      const k = this.peekKind();
+      switch (k) {
+        case TokenKind.LBrace:
+          return this.parseBlock();
+        case TokenKind.Semicolon:
+          return createGreenNode(SyntaxKind.EmptyStmt, [this.bump()]);
+        case TokenKind.IfKeyword:
+          return this.parseIfStmt();
+        case TokenKind.WhileKeyword:
+          return this.parseWhileStmt();
+        case TokenKind.DoKeyword:
+          return this.parseDoWhileStmt();
+        case TokenKind.ForKeyword:
+          return this.parseForStmt();
+        case TokenKind.SwitchKeyword:
+          return this.parseSwitchStmt();
+        case TokenKind.TryKeyword:
+          return this.parseTryStmt();
+        case TokenKind.ReturnKeyword:
+          return this.parseReturnStmt();
+        case TokenKind.ThrowKeyword:
+          return this.parseThrowStmt();
+        case TokenKind.BreakKeyword:
+          return this.parseBreakOrContinueStmt(SyntaxKind.BreakStmt);
+        case TokenKind.ContinueKeyword:
+          return this.parseBreakOrContinueStmt(SyntaxKind.ContinueStmt);
+        case TokenKind.AssertKeyword:
+          return this.parseAssertStmt();
+        case TokenKind.SynchronizedKeyword:
+          return this.parseSynchronizedStmt();
+        default:
+          break;
+      }
+
+      // Contextual `yield expr;`
+      if (this.isContextual("yield") && this.isYieldStatementStart()) {
+        return this.parseYieldStmt();
+      }
+
+      // Labeled statement: `label: stmt`
+      if (k === TokenKind.Identifier && this.peekKind(1) === TokenKind.Colon) {
+        const label = this.bump();
+        const colon = this.bump();
+        const stmt = this.parseStatement();
+        return createGreenNode(SyntaxKind.LabeledStmt, [label, colon, stmt]);
+      }
+
+      // Local variable declaration in snippet / statement position
+      if (this.tryScanLocalVarDecl(this.cursor) !== MEMO_FAIL) {
+        return this.parseLocalVarDeclStmt();
+      }
+
+      // Expression statement
+      const expr = this.parseExpression();
+      const children: GreenChild[] = [expr];
+      this.expect(TokenKind.Semicolon, ";", children);
+      return createGreenNode(SyntaxKind.ExprStmt, children);
+    } finally {
+      this.exitNesting();
+    }
+  }
+
+  private isYieldStatementStart(): boolean {
+    const next = this.peekKind(1);
+    return (
+      next !== TokenKind.Semicolon &&
+      next !== TokenKind.Assign &&
+      next !== TokenKind.Dot &&
+      next !== TokenKind.Colon &&
+      next !== TokenKind.PlusPlus &&
+      next !== TokenKind.MinusMinus &&
+      next !== TokenKind.LBracket &&
+      !isAssignmentOperator(next) &&
+      next !== TokenKind.Eof
+    );
+  }
+
+  private parseYieldStmt(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `yield`
+    children.push(this.parseExpression());
+    this.expect(TokenKind.Semicolon, ";", children);
+    return createGreenNode(SyntaxKind.YieldStmt, children);
+  }
+
+  private parseLocalVarDeclStmt(): GreenNode {
+    const children: GreenChild[] = [];
+    const mods = this.parseModifiers();
+    if (mods !== null) children.push(mods);
+    children.push(this.parseType());
+    children.push(this.parseVariableDeclarator());
+    while (this.peekKind() === TokenKind.Comma && this.step()) {
+      children.push(this.bump());
+      children.push(this.parseVariableDeclarator());
+    }
+    this.expect(TokenKind.Semicolon, ";", children);
+    return createGreenNode(SyntaxKind.LocalVarDeclStmt, children);
+  }
+
+  private parseVariableDeclarator(): GreenNode {
+    const children: GreenChild[] = [];
+    if (
+      this.peekKind() === TokenKind.Identifier ||
+      this.peekKind() === TokenKind.UnderscoreKeyword
+    ) {
+      children.push(this.bump());
+    } else {
+      this.pushDiag(diagExpectedSyntax(this.uri, this.currentSpan(), this.lineIndex, "einen Variablennamen"));
+    }
+    this.parseVariableDeclaratorTail(children);
+    return createGreenNode(SyntaxKind.VariableDeclarator, children);
+  }
+
+  private parseVariableDeclaratorTail(children: GreenChild[]): void {
+    while (
+      this.peekKind() === TokenKind.LBracket &&
+      this.peekKind(1) === TokenKind.RBracket &&
+      this.step()
+    ) {
+      children.push(this.bump());
+      children.push(this.bump());
+    }
+    if (this.peekKind() === TokenKind.Assign) {
+      children.push(this.bump());
+      children.push(this.parseVariableInitializer());
+    }
+  }
+
+  private parseVariableInitializer(): GreenNode {
+    if (this.peekKind() === TokenKind.LBrace) {
+      return this.parseArrayInitializer();
+    }
+    return this.parseExpression();
+  }
+
+  private parseArrayInitializer(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `{`
+    if (!this.enterNesting()) {
+      return createGreenNode(SyntaxKind.ArrayInitializer, children, GreenFlags.HasError);
+    }
+    try {
+      while (!this.isAtEof() && this.peekKind() !== TokenKind.RBrace && this.step()) {
+        const prev = this.cursor;
+        children.push(this.parseVariableInitializer());
+        if (this.peekKind() === TokenKind.Comma) {
+          children.push(this.bump());
+        } else {
+          break;
+        }
+        if (this.cursor === prev) break;
+      }
+      this.expect(TokenKind.RBrace, "}", children);
+    } finally {
+      this.exitNesting();
+    }
+    return createGreenNode(SyntaxKind.ArrayInitializer, children);
+  }
+
+  private parseIfStmt(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `if`
+    this.expect(TokenKind.LParen, "(", children);
+    children.push(this.parseExpression());
+    this.expect(TokenKind.RParen, ")", children);
+    children.push(this.parseStatement());
+    if (this.peekKind() === TokenKind.ElseKeyword) {
+      children.push(this.bump());
+      children.push(this.parseStatement());
+    }
+    return createGreenNode(SyntaxKind.IfStmt, children);
+  }
+
+  private parseWhileStmt(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `while`
+    this.expect(TokenKind.LParen, "(", children);
+    children.push(this.parseExpression());
+    this.expect(TokenKind.RParen, ")", children);
+    children.push(this.parseStatement());
+    return createGreenNode(SyntaxKind.WhileStmt, children);
+  }
+
+  private parseDoWhileStmt(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `do`
+    children.push(this.parseStatement());
+    this.expect(TokenKind.WhileKeyword, "while", children);
+    this.expect(TokenKind.LParen, "(", children);
+    children.push(this.parseExpression());
+    this.expect(TokenKind.RParen, ")", children);
+    this.expect(TokenKind.Semicolon, ";", children);
+    return createGreenNode(SyntaxKind.DoWhileStmt, children);
+  }
+
+  private parseForStmt(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `for`
+    this.expect(TokenKind.LParen, "(", children);
+
+    // Check for enhanced-for: `for ([final] Type name : iterable)`
+    const declEnd = this.tryScanLocalVarDecl(this.cursor);
+    if (declEnd !== MEMO_FAIL) {
+      // Skip optional `[]` after variable name
+      let probe = declEnd;
+      while (
+        probe + 1 < this.eofIndex &&
+        this.tokens[probe]!.kind === TokenKind.LBracket &&
+        this.tokens[probe + 1]!.kind === TokenKind.RBracket
+      ) {
+        probe += 2;
+      }
+      if (probe < this.eofIndex && this.tokens[probe]!.kind === TokenKind.Colon) {
+        const mods = this.parseModifiers();
+        if (mods !== null) children.push(mods);
+        children.push(this.parseType());
+        children.push(this.bump()); // identifier
+        while (this.peekKind() === TokenKind.LBracket && this.peekKind(1) === TokenKind.RBracket) {
+          children.push(this.bump());
+          children.push(this.bump());
+        }
+        children.push(this.bump()); // `:`
+        children.push(this.parseExpression());
+        this.expect(TokenKind.RParen, ")", children);
+        children.push(this.parseStatement());
+        return createGreenNode(SyntaxKind.EnhancedForStmt, children);
+      }
+    }
+
+    // Classic `for (init; cond; update)`
+    if (this.peekKind() !== TokenKind.Semicolon) {
+      if (declEnd !== MEMO_FAIL) {
+        const initChildren: GreenChild[] = [];
+        const mods = this.parseModifiers();
+        if (mods !== null) initChildren.push(mods);
+        initChildren.push(this.parseType());
+        initChildren.push(this.parseVariableDeclarator());
+        while (this.peekKind() === TokenKind.Comma && this.step()) {
+          initChildren.push(this.bump());
+          initChildren.push(this.parseVariableDeclarator());
+        }
+        children.push(createGreenNode(SyntaxKind.LocalVarDeclStmt, initChildren));
+      } else {
+        children.push(this.parseExpression());
+        while (this.peekKind() === TokenKind.Comma && this.step()) {
+          children.push(this.bump());
+          children.push(this.parseExpression());
+        }
+      }
+    }
+    this.expect(TokenKind.Semicolon, ";", children);
+
+    if (this.peekKind() !== TokenKind.Semicolon && this.peekKind() !== TokenKind.RParen) {
+      children.push(this.parseExpression());
+    }
+    this.expect(TokenKind.Semicolon, ";", children);
+
+    if (this.peekKind() !== TokenKind.RParen) {
+      children.push(this.parseExpression());
+      while (this.peekKind() === TokenKind.Comma && this.step()) {
+        children.push(this.bump());
+        children.push(this.parseExpression());
+      }
+    }
+    this.expect(TokenKind.RParen, ")", children);
+    children.push(this.parseStatement());
+    return createGreenNode(SyntaxKind.ForStmt, children);
+  }
+
+  private parseSwitchStmt(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `switch`
+    this.expect(TokenKind.LParen, "(", children);
+    children.push(this.parseExpression());
+    this.expect(TokenKind.RParen, ")", children);
+    children.push(this.parseSwitchBlock());
+    return createGreenNode(SyntaxKind.SwitchStmt, children);
+  }
+
+  private parseSwitchExpr(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `switch`
+    this.expect(TokenKind.LParen, "(", children);
+    children.push(this.parseExpression());
+    this.expect(TokenKind.RParen, ")", children);
+    children.push(this.parseSwitchBlock());
+    return createGreenNode(SyntaxKind.SwitchExpr, children);
+  }
+
+  private parseSwitchBlock(): GreenNode {
+    const children: GreenChild[] = [];
+    if (!this.expect(TokenKind.LBrace, "{", children)) {
+      return createGreenNode(SyntaxKind.SwitchBlock, children, GreenFlags.HasError);
+    }
+    if (!this.enterNesting()) {
+      return createGreenNode(SyntaxKind.SwitchBlock, children, GreenFlags.HasError);
+    }
+    try {
+      while (!this.isAtEof() && this.peekKind() !== TokenKind.RBrace && this.step()) {
+        const prev = this.cursor;
+        if (
+          this.peekKind() === TokenKind.CaseKeyword ||
+          this.peekKind() === TokenKind.DefaultKeyword
+        ) {
+          children.push(this.parseSwitchRule());
+        } else {
+          children.push(this.parseBlockStatement());
+        }
+        if (this.cursor === prev && !this.isAtEof() && this.peekKind() !== TokenKind.RBrace) {
+          children.push(this.makeErrorToken());
+        }
+      }
+      this.expect(TokenKind.RBrace, "}", children);
+    } finally {
+      this.exitNesting();
+    }
+    return createGreenNode(SyntaxKind.SwitchBlock, children);
+  }
+
+  private parseSwitchRule(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.parseSwitchLabel());
+
+    if (this.peekKind() === TokenKind.Arrow) {
+      children.push(this.bump()); // `->`
+      if (this.peekKind() === TokenKind.LBrace) {
+        children.push(this.parseBlock());
+      } else if (this.peekKind() === TokenKind.ThrowKeyword) {
+        children.push(this.parseThrowStmt());
+      } else {
+        children.push(this.parseExpression());
+        this.expect(TokenKind.Semicolon, ";", children);
+      }
+    } else if (this.peekKind() === TokenKind.Colon) {
+      children.push(this.bump()); // `:`
+      while (
+        !this.isAtEof() &&
+        this.peekKind() !== TokenKind.RBrace &&
+        this.peekKind() !== TokenKind.CaseKeyword &&
+        this.peekKind() !== TokenKind.DefaultKeyword &&
+        this.step()
+      ) {
+        const prev = this.cursor;
+        children.push(this.parseBlockStatement());
+        if (this.cursor === prev) break;
+      }
+    } else {
+      this.pushDiag(diagExpectedSyntax(this.uri, this.currentSpan(), this.lineIndex, "`->` oder `:`"));
+    }
+
+    return createGreenNode(SyntaxKind.SwitchRule, children);
+  }
+
+  private parseSwitchLabel(): GreenNode {
+    const children: GreenChild[] = [];
+    if (this.peekKind() === TokenKind.DefaultKeyword) {
+      children.push(this.bump());
+      return createGreenNode(SyntaxKind.SwitchLabel, children);
+    }
+    children.push(this.bump()); // `case`
+
+    // Pattern or comma-separated case constants
+    while (!this.isAtEof() && this.step()) {
+      const prev = this.cursor;
+      if (this.peekKind() === TokenKind.DefaultKeyword) {
+        children.push(this.bump());
+      } else {
+        const patEnd = this.tryScanLocalVarDecl(this.cursor);
+        const afterPatTok = patEnd !== MEMO_FAIL && patEnd < this.eofIndex ? this.tokens[patEnd] : undefined;
+        const isValidPatternFollower =
+          afterPatTok !== undefined &&
+          (afterPatTok.kind === TokenKind.Arrow ||
+            afterPatTok.kind === TokenKind.Colon ||
+            afterPatTok.kind === TokenKind.Comma ||
+            (afterPatTok.kind === TokenKind.Identifier && afterPatTok.text === "when"));
+
+        if (patEnd !== MEMO_FAIL && isValidPatternFollower) {
+          const patChildren: GreenChild[] = [];
+          const mods = this.parseModifiers();
+          if (mods !== null) patChildren.push(mods);
+          patChildren.push(this.parseType());
+          patChildren.push(this.bump());
+          children.push(createGreenNode(SyntaxKind.TypePattern, patChildren));
+        } else {
+          // Use `parseTernaryExpression` so `case RED -> ...` and `case (1) -> ...` do not parse as lambdas
+          children.push(this.parseTernaryExpression());
+        }
+      }
+
+      if (this.isContextual("when")) {
+        children.push(this.bump()); // `when`
+        children.push(this.parseTernaryExpression());
+      }
+
+      if (this.peekKind() === TokenKind.Comma) {
+        children.push(this.bump());
+      } else {
+        break;
+      }
+      if (this.cursor === prev) break;
+    }
+
+    return createGreenNode(SyntaxKind.SwitchLabel, children);
+  }
+
+  private parseTryStmt(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `try`
+    if (this.peekKind() === TokenKind.LParen) {
+      children.push(this.parseResourceList());
+    }
+    children.push(this.parseBlock());
+    while (this.peekKind() === TokenKind.CatchKeyword && this.step()) {
+      children.push(this.parseCatchClause());
+    }
+    if (this.peekKind() === TokenKind.FinallyKeyword) {
+      children.push(this.parseFinallyClause());
+    }
+    return createGreenNode(SyntaxKind.TryStmt, children);
+  }
+
+  private parseResourceList(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `(`
+    if (!this.enterNesting()) {
+      return createGreenNode(SyntaxKind.ResourceList, children, GreenFlags.HasError);
+    }
+    try {
+      while (!this.isAtEof() && this.peekKind() !== TokenKind.RParen && this.step()) {
+        const prev = this.cursor;
+        children.push(this.parseResource());
+        if (this.peekKind() === TokenKind.Semicolon) {
+          children.push(this.bump());
+        } else {
+          break;
+        }
+        if (this.cursor === prev) break;
+      }
+      this.expect(TokenKind.RParen, ")", children);
+    } finally {
+      this.exitNesting();
+    }
+    return createGreenNode(SyntaxKind.ResourceList, children);
+  }
+
+  private parseResource(): GreenNode {
+    const children: GreenChild[] = [];
+    if (this.tryScanLocalVarDecl(this.cursor) !== MEMO_FAIL) {
+      const mods = this.parseModifiers();
+      if (mods !== null) children.push(mods);
+      children.push(this.parseType());
+      children.push(this.parseVariableDeclarator());
+    } else {
+      children.push(this.parseExpression());
+    }
+    return createGreenNode(SyntaxKind.Resource, children);
+  }
+
+  private parseCatchClause(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `catch`
+    this.expect(TokenKind.LParen, "(", children);
+    const mods = this.parseModifiers();
+    if (mods !== null) children.push(mods);
+    children.push(this.parseType());
+    while (this.peekKind() === TokenKind.Pipe && this.step()) {
+      children.push(this.bump());
+      children.push(this.parseType());
+    }
+    if (
+      this.peekKind() === TokenKind.Identifier ||
+      this.peekKind() === TokenKind.UnderscoreKeyword
+    ) {
+      children.push(this.bump());
+    } else {
+      this.pushDiag(diagExpectedSyntax(this.uri, this.currentSpan(), this.lineIndex, "einen Exception-Namen"));
+    }
+    this.expect(TokenKind.RParen, ")", children);
+    children.push(this.parseBlock());
+    return createGreenNode(SyntaxKind.CatchClause, children);
+  }
+
+  private parseFinallyClause(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `finally`
+    children.push(this.parseBlock());
+    return createGreenNode(SyntaxKind.FinallyClause, children);
+  }
+
+  private parseReturnStmt(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `return`
+    if (this.peekKind() !== TokenKind.Semicolon && !this.isAtEof() && this.peekKind() !== TokenKind.RBrace) {
+      children.push(this.parseExpression());
+    }
+    this.expect(TokenKind.Semicolon, ";", children);
+    return createGreenNode(SyntaxKind.ReturnStmt, children);
+  }
+
+  private parseThrowStmt(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `throw`
+    children.push(this.parseExpression());
+    this.expect(TokenKind.Semicolon, ";", children);
+    return createGreenNode(SyntaxKind.ThrowStmt, children);
+  }
+
+  private parseBreakOrContinueStmt(
+    kind: typeof SyntaxKind.BreakStmt | typeof SyntaxKind.ContinueStmt,
+  ): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `break` or `continue`
+    if (this.peekKind() === TokenKind.Identifier) {
+      children.push(this.bump());
+    }
+    this.expect(TokenKind.Semicolon, ";", children);
+    return createGreenNode(kind, children);
+  }
+
+  private parseAssertStmt(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `assert`
+    children.push(this.parseExpression());
+    if (this.peekKind() === TokenKind.Colon) {
+      children.push(this.bump());
+      children.push(this.parseExpression());
+    }
+    this.expect(TokenKind.Semicolon, ";", children);
+    return createGreenNode(SyntaxKind.AssertStmt, children);
+  }
+
+  private parseSynchronizedStmt(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `synchronized`
+    this.expect(TokenKind.LParen, "(", children);
+    children.push(this.parseExpression());
+    this.expect(TokenKind.RParen, ")", children);
+    children.push(this.parseBlock());
+    return createGreenNode(SyntaxKind.SynchronizedStmt, children);
+  }
+
+  // =========================================================================
+  // Expressions (Pratt / Precedence Climbing)
+  // =========================================================================
+
+  private parseExpression(): GreenNode {
+    return this.parseAssignmentExpression();
+  }
+
+  private parseAssignmentExpression(): GreenNode {
+    if (!this.enterNesting()) {
+      return this.isAtEof()
+        ? createGreenNode(SyntaxKind.ErrorNode, [], GreenFlags.HasError)
+        : this.makeErrorToken();
+    }
+    try {
+      // Lambda check (Packrat-memoized)
+      if (this.tryScanLambda(this.cursor) !== MEMO_FAIL) {
+        return this.parseLambdaExpr();
+      }
+
+      const left = this.parseTernaryExpression();
+      if (isAssignmentOperator(this.peekKind())) {
+        const op = this.bump();
+        const right = this.parseAssignmentExpression();
+        return createGreenNode(SyntaxKind.AssignmentExpr, [left, op, right]);
+      }
+      return left;
+    } finally {
+      this.exitNesting();
+    }
+  }
+
+  private parseLambdaExpr(): GreenNode {
+    const children: GreenChild[] = [];
+    if (this.peekKind() === TokenKind.LParen) {
+      children.push(this.parseLambdaParameterList());
+    } else {
+      children.push(this.bump()); // single identifier / `_`
+    }
+    this.expect(TokenKind.Arrow, "->", children);
+    if (this.peekKind() === TokenKind.LBrace) {
+      children.push(this.parseBlock());
+    } else {
+      children.push(this.parseExpression());
+    }
+    return createGreenNode(SyntaxKind.LambdaExpr, children);
+  }
+
+  private parseLambdaParameterList(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `(`
+    while (!this.isAtEof() && this.peekKind() !== TokenKind.RParen && this.step()) {
+      const prev = this.cursor;
+      // Typed parameter `(int a, var b)` vs untyped `(a, b)`
+      if (
+        (this.peekKind() === TokenKind.Identifier ||
+          this.peekKind() === TokenKind.UnderscoreKeyword) &&
+        (this.peekKind(1) === TokenKind.Comma || this.peekKind(1) === TokenKind.RParen)
+      ) {
+        children.push(createGreenNode(SyntaxKind.Parameter, [this.bump()]));
+      } else {
+        children.push(this.parseParameter());
+      }
+      if (this.peekKind() === TokenKind.Comma) {
+        children.push(this.bump());
+      } else {
+        break;
+      }
+      if (this.cursor === prev) break;
+    }
+    this.expect(TokenKind.RParen, ")", children);
+    return createGreenNode(SyntaxKind.ParameterList, children);
+  }
+
+  private parseTernaryExpression(): GreenNode {
+    const cond = this.parseBinaryExpression(3);
+    if (this.peekKind() === TokenKind.Question) {
+      const q = this.bump();
+      const thenExpr = this.parseExpression();
+      const children: GreenChild[] = [cond, q, thenExpr];
+      this.expect(TokenKind.Colon, ":", children);
+      children.push(this.parseAssignmentExpression());
+      return createGreenNode(SyntaxKind.TernaryExpr, children);
+    }
+    return cond;
+  }
+
+  private parseBinaryExpression(minPrec: number): GreenNode {
+    if (!this.enterNesting()) {
+      return this.isAtEof()
+        ? createGreenNode(SyntaxKind.ErrorNode, [], GreenFlags.HasError)
+        : this.makeErrorToken();
+    }
+    try {
+      let left = this.parseUnaryExpression();
+
+      while (!this.isAtEof() && this.step()) {
+        const opKind = this.peekKind();
+        const prec = getBinaryPrecedence(opKind);
+        if (prec < minPrec) break;
+
+        if (opKind === TokenKind.InstanceofKeyword) {
+          const kw = this.bump();
+          const children: GreenChild[] = [left, kw];
+          const mods = this.parseModifiers();
+          if (mods !== null) children.push(mods);
+          children.push(this.parseType());
+          if (
+            this.peekKind() === TokenKind.Identifier ||
+            this.peekKind() === TokenKind.UnderscoreKeyword
+          ) {
+            const patVar = this.bump();
+            children.push(createGreenNode(SyntaxKind.TypePattern, [patVar]));
+          }
+          left = createGreenNode(SyntaxKind.InstanceofExpr, children);
+          continue;
+        }
+
+        const op = this.bump();
+        const right = this.parseBinaryExpression(prec + 1);
+        left = createGreenNode(SyntaxKind.BinaryExpr, [left, op, right]);
+      }
+
+      return left;
+    } finally {
+      this.exitNesting();
+    }
+  }
+
+  private parseUnaryExpression(): GreenNode {
+    if (!this.enterNesting()) {
+      return this.isAtEof()
+        ? createGreenNode(SyntaxKind.ErrorNode, [], GreenFlags.HasError)
+        : this.makeErrorToken();
+    }
+    try {
+      const k = this.peekKind();
+      if (
+        k === TokenKind.Plus ||
+        k === TokenKind.Minus ||
+        k === TokenKind.PlusPlus ||
+        k === TokenKind.MinusMinus ||
+        k === TokenKind.Bang ||
+        k === TokenKind.Tilde
+      ) {
+        const op = this.bump();
+        const operand = this.parseUnaryExpression();
+        return createGreenNode(SyntaxKind.UnaryExpr, [op, operand]);
+      }
+
+      // Cast expression `(Type) expr` (Packrat-memoized)
+      if (k === TokenKind.LParen && this.tryScanCast(this.cursor) !== MEMO_FAIL) {
+        const children: GreenChild[] = [];
+        children.push(this.bump()); // `(`
+        children.push(this.parseType());
+        while (this.peekKind() === TokenKind.Amp && this.step()) {
+          children.push(this.bump());
+          children.push(this.parseType());
+        }
+        this.expect(TokenKind.RParen, ")", children);
+        if (this.tryScanLambda(this.cursor) !== MEMO_FAIL) {
+          children.push(this.parseLambdaExpr());
+        } else {
+          children.push(this.parseUnaryExpression());
+        }
+        return createGreenNode(SyntaxKind.CastExpr, children);
+      }
+
+      return this.parsePostfixExpression();
+    } finally {
+      this.exitNesting();
+    }
+  }
+
+  private parsePostfixExpression(): GreenNode {
+    let expr = this.parsePrimaryExpression();
+
+    while (!this.isAtEof() && this.step()) {
+      const k = this.peekKind();
+
+      // Member access `.name`, `.class`, `.this`, `.<T>call(...)`, `.new ...`
+      if (k === TokenKind.Dot) {
+        const dot = this.bump();
+        if (this.peekKind() === TokenKind.ClassKeyword) {
+          expr = createGreenNode(SyntaxKind.ClassLiteralExpr, [expr, dot, this.bump()]);
+          continue;
+        }
+        if (this.peekKind() === TokenKind.ThisKeyword || this.peekKind() === TokenKind.SuperKeyword) {
+          expr = createGreenNode(SyntaxKind.MemberAccessExpr, [expr, dot, this.bump()]);
+          continue;
+        }
+        if (this.peekKind() === TokenKind.NewKeyword) {
+          expr = createGreenNode(SyntaxKind.MemberAccessExpr, [expr, dot, this.parseNewExpr()]);
+          continue;
+        }
+        const children: GreenChild[] = [expr, dot];
+        if (this.peekKind() === TokenKind.Lt && this.tryScanGenericTypeArguments(this.cursor) !== MEMO_FAIL) {
+          children.push(this.parseTypeArgumentList());
+        }
+        if (this.peekKind() === TokenKind.Identifier) {
+          children.push(this.bump());
+        } else {
+          const found = this.isAtEof() ? undefined : this.peek().text;
+          this.pushDiag(
+            diagExpectedSyntax(this.uri, this.currentSpan(), this.lineIndex, "einen Feld- oder Methodennamen nach `.`", found),
+          );
+          expr = createGreenNode(SyntaxKind.MemberAccessExpr, children, GreenFlags.HasError);
+          break;
+        }
+        expr = createGreenNode(SyntaxKind.MemberAccessExpr, children);
+        continue;
+      }
+
+      // Method / constructor call `expr(args)`
+      if (k === TokenKind.LParen) {
+        const args = this.parseArgumentList();
+        expr = createGreenNode(SyntaxKind.CallExpr, [expr, args]);
+        continue;
+      }
+
+      // Array indexing `expr[idx]` or array type before `::new` / `.class` (`String[]::new`, `String[].class`)
+      if (k === TokenKind.LBracket) {
+        if (this.peekKind(1) === TokenKind.RBracket) {
+          const lb = this.bump();
+          const rb = this.bump();
+          expr = createGreenNode(SyntaxKind.ArrayType, [expr, lb, rb]);
+          continue;
+        }
+        const lb = this.bump();
+        const indexExpr = this.parseExpression();
+        const children: GreenChild[] = [expr, lb, indexExpr];
+        this.expect(TokenKind.RBracket, "]", children);
+        expr = createGreenNode(SyntaxKind.ArrayAccessExpr, children);
+        continue;
+      }
+
+      // Method reference `Type::method` or `Type::new`
+      if (k === TokenKind.DoubleColon) {
+        const dc = this.bump();
+        const children: GreenChild[] = [expr, dc];
+        if (this.peekKind() === TokenKind.Lt && this.tryScanGenericTypeArguments(this.cursor) !== MEMO_FAIL) {
+          children.push(this.parseTypeArgumentList());
+        }
+        if (this.peekKind() === TokenKind.Identifier || this.peekKind() === TokenKind.NewKeyword) {
+          children.push(this.bump());
+        } else {
+          this.pushDiag(diagExpectedSyntax(this.uri, this.currentSpan(), this.lineIndex, "einen Methodennamen oder `new` nach `::`"));
+        }
+        expr = createGreenNode(SyntaxKind.MethodRefExpr, children);
+        continue;
+      }
+
+      // Postfix `++` / `--`
+      if (k === TokenKind.PlusPlus || k === TokenKind.MinusMinus) {
+        expr = createGreenNode(SyntaxKind.PostfixExpr, [expr, this.bump()]);
+        continue;
+      }
+
+      break;
+    }
+
+    return expr;
+  }
+
+  private parsePrimaryExpression(): GreenNode {
+    const k = this.peekKind();
+
+    if (isLiteralKind(k)) {
+      return createGreenNode(SyntaxKind.LiteralExpr, [this.bump()]);
+    }
+    if (k === TokenKind.ThisKeyword) {
+      return createGreenNode(SyntaxKind.ThisExpr, [this.bump()]);
+    }
+    if (k === TokenKind.SuperKeyword) {
+      return createGreenNode(SyntaxKind.SuperExpr, [this.bump()]);
+    }
+    if (k === TokenKind.Identifier || k === TokenKind.UnderscoreKeyword) {
+      const id = this.bump();
+      // Generic type before `::` (e.g., `List<String>::size`)
+      if (this.peekKind() === TokenKind.Lt) {
+        const genEnd = this.tryScanGenericTypeArguments(this.cursor);
+        if (
+          genEnd !== MEMO_FAIL &&
+          genEnd < this.eofIndex &&
+          this.tokens[genEnd]!.kind === TokenKind.DoubleColon
+        ) {
+          const typeArgs = this.parseTypeArgumentList();
+          return createGreenNode(SyntaxKind.TypeReference, [id, typeArgs]);
+        }
+      }
+      return createGreenNode(SyntaxKind.IdentifierExpr, [id]);
+    }
+    if (k === TokenKind.NewKeyword) {
+      return this.parseNewExpr();
+    }
+    if (k === TokenKind.SwitchKeyword) {
+      return this.parseSwitchExpr();
+    }
+    if (k === TokenKind.LParen) {
+      const children: GreenChild[] = [this.bump()];
+      if (this.enterNesting()) {
+        try {
+          children.push(this.parseExpression());
+          this.expect(TokenKind.RParen, ")", children);
+        } finally {
+          this.exitNesting();
+        }
+      }
+      return createGreenNode(SyntaxKind.ParenthesizedExpr, children);
+    }
+    if (isPrimitiveTypeKeyword(k) || k === TokenKind.VoidKeyword) {
+      // `int.class`, `int[].class`, `void.class`, `int[]::new`
+      return createGreenNode(SyntaxKind.PrimitiveType, [this.bump()]);
+    }
+
+    // Error recovery: emit diagnostic without losing tokens
+    const found = this.isAtEof() ? undefined : this.peek().text;
+    this.pushDiag(diagExpectedSyntax(this.uri, this.currentSpan(), this.lineIndex, "einen Ausdruck", found));
+    if (
+      !this.isAtEof() &&
+      k !== TokenKind.Semicolon &&
+      k !== TokenKind.RParen &&
+      k !== TokenKind.RBrace &&
+      k !== TokenKind.RBracket &&
+      k !== TokenKind.Comma
+    ) {
+      return this.makeErrorToken();
+    }
+    return createGreenNode(SyntaxKind.ErrorNode, [], GreenFlags.HasError);
+  }
+
+  private parseNewExpr(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `new`
+
+    // Optional constructor type arguments `new <String>Foo()`
+    if (this.peekKind() === TokenKind.Lt) {
+      children.push(this.parseTypeArgumentList());
+    }
+
+    // Base type (primitive for arrays or class type)
+    if (isPrimitiveTypeKeyword(this.peekKind())) {
+      children.push(createGreenNode(SyntaxKind.PrimitiveType, [this.bump()]));
+    } else if (this.peekKind() === TokenKind.Identifier) {
+      const typeChildren: GreenChild[] = [this.bump()];
+      if (this.peekKind() === TokenKind.Lt) {
+        typeChildren.push(this.parseTypeArgumentList());
+      }
+      while (
+        this.peekKind() === TokenKind.Dot &&
+        this.peekKind(1) === TokenKind.Identifier &&
+        this.step()
+      ) {
+        typeChildren.push(this.bump());
+        typeChildren.push(this.bump());
+        if (this.peekKind() === TokenKind.Lt) {
+          typeChildren.push(this.parseTypeArgumentList());
+        }
+      }
+      children.push(createGreenNode(SyntaxKind.TypeReference, typeChildren));
+    } else {
+      const found = this.isAtEof() ? undefined : this.peek().text;
+      this.pushDiag(diagExpectedSyntax(this.uri, this.currentSpan(), this.lineIndex, "einen Typ nach `new`", found));
+      return createGreenNode(SyntaxKind.NewExpr, children, GreenFlags.HasError);
+    }
+
+    // Array creation: `new int[10]`, `new int[]{1, 2}`, `new String[3][]`
+    if (this.peekKind() === TokenKind.LBracket) {
+      while (this.peekKind() === TokenKind.LBracket && this.step()) {
+        children.push(this.bump()); // `[`
+        if (this.peekKind() !== TokenKind.RBracket) {
+          children.push(this.parseExpression());
+        }
+        this.expect(TokenKind.RBracket, "]", children);
+      }
+      if (this.peekKind() === TokenKind.LBrace) {
+        children.push(this.parseArrayInitializer());
+      }
+      return createGreenNode(SyntaxKind.ArrayCreationExpr, children);
+    }
+
+    // Class instance creation: `new Foo(args)` [+ optional anonymous class `{ ... }`]
+    if (this.peekKind() === TokenKind.LParen) {
+      children.push(this.parseArgumentList());
+    } else {
+      this.expect(TokenKind.LParen, "(", children);
+    }
+    if (this.peekKind() === TokenKind.LBrace) {
+      children.push(this.parseClassBody());
+    }
+    return createGreenNode(SyntaxKind.NewExpr, children);
+  }
+
+  private parseArgumentList(): GreenNode {
+    const children: GreenChild[] = [];
+    children.push(this.bump()); // `(`
+    if (!this.enterNesting()) {
+      return createGreenNode(SyntaxKind.ArgumentList, children, GreenFlags.HasError);
+    }
+    try {
+      while (!this.isAtEof() && this.peekKind() !== TokenKind.RParen && this.step()) {
+        const prev = this.cursor;
+        children.push(this.parseExpression());
+        if (this.peekKind() === TokenKind.Comma) {
+          children.push(this.bump());
+        } else {
+          break;
+        }
+        if (this.cursor === prev) break;
+      }
+      this.expect(TokenKind.RParen, ")", children);
+    } finally {
+      this.exitNesting();
+    }
+    return createGreenNode(SyntaxKind.ArgumentList, children);
+  }
+}
+
+/**
+ * Parse a Java 21 source file into a lossless Green/Red CST with German syntax diagnostics
+ * and extracted comment directives.
+ *
+ * Invariant: `reconstructText(result.root) === source` ALWAYS holds.
+ */
+export function parseJava(source: string, options: ParseOptions = {}): ParseResult {
+  const uri: FileUri = options.uri ?? "ws:///Unnamed.java";
+  const compilationMode: CompilationUnitMode = options.compilationMode ?? "standard";
+  const lexResult = lexJava(source, { uri });
+  const parser = new JavaParser(
+    lexResult.tokens,
+    uri,
+    lexResult.lineIndex,
+    compilationMode,
+    lexResult.diagnostics,
+  );
+  const greenRoot = parser.parseCompilationUnit();
+  const root = createRedRoot(greenRoot);
+
+  return {
+    source,
+    uri,
+    lineIndex: lexResult.lineIndex,
+    greenRoot,
+    root,
+    tokens: lexResult.tokens,
+    diagnostics: parser.getDiagnostics(),
+    directives: lexResult.directives,
+    stepsUsed: parser.getStepsUsed(),
+  };
+}

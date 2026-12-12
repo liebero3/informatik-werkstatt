@@ -1,0 +1,182 @@
+import { performance } from "node:perf_hooks";
+import { describe, expect, it } from "vitest";
+import { anonymizeCstSource } from "./anonymize.js";
+import { reconstructText } from "./cst.js";
+import { MAX_NESTING, parseJava } from "./parser.js";
+
+/** Deterministic xorshift32 PRNG for reproducible fuzzing. */
+function makePrng(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state ^= state << 13;
+    state ^= state >>> 17;
+    state ^= state << 5;
+    return (state >>> 0) / 0x1_0000_0000;
+  };
+}
+
+describe("Java 21 Parser Torture Fuzzer & Backtracking-Bomb Gate", () => {
+  it("survives pathological backtracking & nesting bombs in < 20 ms each with lossless round-trip", () => {
+    const bombs: readonly { name: string; source: string }[] = [
+      {
+        name: "200-deep generic angle-bracket bomb",
+        source: `class B { void f() { boolean x = ${Array.from({ length: 200 }, (_, i) => `a${i}`).join(" < ")}; } }`,
+      },
+      {
+        name: "200-deep nested parentheses",
+        source: `class B { void f() { int x = ${"(".repeat(200)}1${")".repeat(200)}; } }`,
+      },
+      {
+        name: "200-deep nested braces",
+        source: `class B { void f() ${"{".repeat(200)} int x = 1; ${"}".repeat(200)} }`,
+      },
+      {
+        name: "200-deep cast/paren chain",
+        source: `class B { void f() { Object x = ${Array.from({ length: 200 }, (_, i) => `(a${i})`).join("")}y; } }`,
+      },
+      {
+        name: "250-deep unclosed generics",
+        source: `class B { ${"List<".repeat(250)}String x; }`,
+      },
+    ];
+
+    for (const bomb of bombs) {
+      const start = performance.now();
+      const res = parseJava(bomb.source, { uri: `ws:///${bomb.name}.java` });
+      const elapsed = performance.now() - start;
+
+      expect(reconstructText(res.root)).toBe(bomb.source);
+      expect(elapsed, `${bomb.name} took ${elapsed.toFixed(2)} ms`).toBeLessThan(20);
+    }
+
+    // Verify MAX_NESTING constant is strictly 128 and triggers J120 on 200-deep braces
+    expect(MAX_NESTING).toBe(128);
+    const deepBraces = `class D { void f() ${"{".repeat(200)} ${"}".repeat(200)} }`;
+    const deepRes = parseJava(deepBraces);
+    expect(reconstructText(deepRes.root)).toBe(deepBraces);
+    expect(deepRes.diagnostics.some((d) => d.code === "J120")).toBe(true);
+  });
+
+  it("survives 1,000+ deterministic prefix-typing & chaos-mutation cases with 0 crashes, < 20 ms max, and 100% lossless round-trip", () => {
+    const corpus: readonly string[] = [
+      `package demo;
+import java.util.*;
+public class Main {
+    public static void main(String[] args) {
+        var list = new ArrayList<String>();
+        for (int i = 0; i < 10; i++) {
+            list.add("item-" + i);
+        }
+        list.forEach(s -> System.out.println(s));
+    }
+}`,
+      `public record Point(double x, double y) {
+    public double dist() {
+        return Math.sqrt(x * x + y * y);
+    }
+}`,
+      `class SwitchTest {
+    String describe(Object o) {
+        return switch (o) {
+            case Integer i when i > 0 -> "pos";
+            case String s -> s.trim();
+            default -> "other";
+        };
+    }
+}`,
+    ];
+
+    const chaosSnippets = [
+      "<",
+      ">",
+      "(",
+      ")",
+      "{",
+      "}",
+      "[",
+      "]",
+      ";",
+      "->",
+      "::",
+      "...",
+      '"',
+      '"""\n',
+      "/*",
+      "//",
+      "„",
+      "“",
+      "class ",
+      "record ",
+      "switch (",
+      "var ",
+      "?",
+      ":",
+      "\u0000",
+      "§",
+    ];
+
+    const rand = makePrng(0x2026_1101);
+    let cases = 0;
+    let maxMs = 0;
+
+    // 1. Every keystroke prefix of the corpus programs
+    for (const prog of corpus) {
+      for (let cut = 0; cut <= prog.length; cut++) {
+        const prefix = prog.slice(0, cut);
+        const t0 = performance.now();
+        const res = parseJava(prefix);
+        const dt = performance.now() - t0;
+        if (dt > maxMs) maxMs = dt;
+        expect(reconstructText(res.root)).toBe(prefix);
+        expect(dt, `prefix cut=${cut} took ${dt.toFixed(2)} ms`).toBeLessThan(20);
+        cases++;
+      }
+    }
+
+    // 2. 500 deterministic chaos mutations (insertions, deletions, splices, smart quotes)
+    for (let i = 0; i < 500; i++) {
+      const base = corpus[i % corpus.length]!;
+      let mutated = base;
+      const ops = 1 + Math.floor(rand() * 6);
+      for (let op = 0; op < ops; op++) {
+        const pos = Math.floor(rand() * (mutated.length + 1));
+        const action = Math.floor(rand() * 3);
+        if (action === 0) {
+          const ins = chaosSnippets[Math.floor(rand() * chaosSnippets.length)]!;
+          mutated = mutated.slice(0, pos) + ins + mutated.slice(pos);
+        } else if (action === 1 && mutated.length > 0) {
+          const delLen = 1 + Math.floor(rand() * Math.min(12, mutated.length - pos + 1));
+          mutated = mutated.slice(0, pos) + mutated.slice(pos + delLen);
+        } else {
+          const ins = chaosSnippets[Math.floor(rand() * chaosSnippets.length)]!;
+          mutated = mutated.slice(0, pos) + ins + mutated.slice(Math.min(mutated.length, pos + 3));
+        }
+      }
+
+      const t0 = performance.now();
+      const res = parseJava(mutated);
+      const dt = performance.now() - t0;
+      if (dt > maxMs) maxMs = dt;
+      expect(reconstructText(res.root)).toBe(mutated);
+      expect(dt, `chaos case #${i} took ${dt.toFixed(2)} ms`).toBeLessThan(20);
+      cases++;
+    }
+
+    expect(cases).toBeGreaterThanOrEqual(1000);
+    expect(maxMs).toBeLessThan(20);
+  });
+
+  it("handles 15,000-element left-associative chains iteratively without RangeError in reconstructText or anonymizeCstSource", () => {
+    const addChain = `class Chain { int f() { return ${Array.from({ length: 15_000 }, () => "1").join("+")}; } }`;
+    const memberChain = `class Chain { Object f(Object root) { return root${".a".repeat(15_000)}; } }`;
+
+    for (const src of [addChain, memberChain]) {
+      const res = parseJava(src);
+      expect(res.diagnostics).toEqual([]);
+      expect(reconstructText(res.root)).toBe(src);
+
+      const anon = anonymizeCstSource(src);
+      expect(anon.length).toBeGreaterThan(15_000);
+    }
+  });
+});

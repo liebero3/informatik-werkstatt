@@ -1,0 +1,66 @@
+/**
+ * `@oide/java-engine/syntax` — Clean-Room Java 21 Zero-Alloc Lexer,
+ * Lossless Green/Red CST Parser, Comment Directives, German Syntax Diagnostics,
+ * and CST Identifier Anonymizer.
+ */
+
+export {
+  GreenFlags,
+  TokenKind,
+  isKeywordKind,
+  isPrimitiveTypeKeyword,
+  isTriviaKind,
+  lookupKeyword,
+  tokenKindName,
+  type GreenFlagBits,
+} from "./token-kind.js";
+
+export {
+  lexJava,
+  reconstructSource,
+  type GreenToken,
+  type LexOptions,
+  type LexResult,
+  type ParsedDirectives,
+  type RegionDirective,
+  type TokenBuffer,
+  type TriviaPiece,
+} from "./lexer.js";
+
+export {
+  SyntaxKind,
+  SyntaxNode,
+  SyntaxToken,
+  createGreenNode,
+  createRedRoot,
+  isGreenNode,
+  isGreenToken,
+  reconstructText,
+  syntaxKindName,
+  type GreenChild,
+  type GreenNode,
+} from "./cst.js";
+
+export {
+  MAX_NESTING,
+  parseJava,
+  type ParseOptions,
+  type ParseResult,
+} from "./parser.js";
+
+export {
+  createSyntaxDiagnostic,
+  diagExpectedSyntax,
+  diagMaxNestingExceeded,
+  diagMissingSemicolon,
+  diagParserStepLimit,
+  diagSmartQuote,
+  diagUnexpectedChar,
+  diagUnmatchedDelimiter,
+  diagUnterminatedChar,
+  diagUnterminatedComment,
+  diagUnterminatedString,
+  type SyntaxDiagnosticInput,
+} from "./diagnostics.js";
+
+export { anonymizeCstSource } from "./anonymize.js";
