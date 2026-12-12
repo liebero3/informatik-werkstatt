@@ -186,9 +186,11 @@ export function JavaWorkspaceView({
   const immediateNextLspRef = useRef<boolean>(false);
   const lastAnalyzedValueRef = useRef<string>(value);
   const [liveLspInfo, setLiveLspInfo] = useState<{
+    readonly source: string;
     readonly liveDiags: readonly Diagnostic[];
     readonly inlayHintsCount: number;
   }>(() => ({
+    source: value,
     liveDiags: lspService.getDiagnostics(MAIN_URI, value),
     inlayHintsCount: lspService.getInlayHints(MAIN_URI, value).length,
   }));
@@ -201,6 +203,7 @@ export function JavaWorkspaceView({
     const analyzeNow = () => {
       lastAnalyzedValueRef.current = value;
       setLiveLspInfo({
+        source: value,
         liveDiags: lspService.getDiagnostics(MAIN_URI, value),
         inlayHintsCount: lspService.getInlayHints(MAIN_URI, value).length,
       });
@@ -379,20 +382,25 @@ export function JavaWorkspaceView({
     [onChange],
   );
 
-  const userDiagnostics = useMemo(() => {
+  const { userDiagnostics, userDiagnosticsSource } = useMemo(() => {
     if (diagnosticsSource === value) {
       const base = diagnostics.filter((d) => !d.uri.startsWith("stdlib:///"));
-      if (base.length > 0) return base;
+      if (base.length > 0) {
+        return { userDiagnostics: base, userDiagnosticsSource: diagnosticsSource };
+      }
     }
-    return liveLspInfo.liveDiags;
-  }, [diagnostics, diagnosticsSource, liveLspInfo.liveDiags, value]);
+    return {
+      userDiagnostics: liveLspInfo.liveDiags,
+      userDiagnosticsSource: liveLspInfo.source,
+    };
+  }, [diagnostics, diagnosticsSource, liveLspInfo.liveDiags, liveLspInfo.source, value]);
 
   const quickFixes = useMemo(
     () =>
-      userDiagnostics.length > 0
+      userDiagnostics.length > 0 && userDiagnosticsSource === value
         ? lspService.getQuickFixes(MAIN_URI, value, userDiagnostics)
         : [],
-    [lspService, userDiagnostics, value],
+    [lspService, userDiagnostics, userDiagnosticsSource, value],
   );
 
   const runTooltip = useMemo(() => formatRunTooltipDe("Ausführen"), []);

@@ -108,6 +108,37 @@ describe("editor-sync (Issue #40 regression suite)", () => {
     expect(queue).toHaveLength(0);
   });
 
+  it("does not swallow a later external reset after a batched type-then-backspace cycle ('' -> 'a' -> 'ab' -> 'a')", () => {
+    const queue: string[] = [];
+    // User rapidly types "a", "b", then Backspace back to "a"
+    recordLocalEmit(queue, "a");
+    recordLocalEmit(queue, "ab");
+    recordLocalEmit(queue, "a");
+
+    // Preact batches and delivers only the final prop "a" while currentDoc is already "a"
+    const echoDecision = decideExternalSync(queue, "a", "a");
+    expect(echoDecision).toEqual({ action: "noop" });
+    expect(queue).toHaveLength(0);
+
+    // Later, a genuine external reset sets the value to "ab" — must apply, not be swallowed!
+    const externalReset = decideExternalSync(queue, "a", "ab");
+    expect(externalReset).toEqual({ action: "apply", from: 1, to: 1, insert: "b" });
+    expect(queue).toHaveLength(0);
+  });
+
+  it("trims through lastIndexOf when a stale echo matches a repeated earlier edit", () => {
+    const queue: string[] = [];
+    recordLocalEmit(queue, "a");
+    recordLocalEmit(queue, "ab");
+    recordLocalEmit(queue, "a");
+    recordLocalEmit(queue, "ac");
+
+    // Current editor is at "ac"; delayed echo "a" arrives and must trim through index 2
+    const decision = decideExternalSync(queue, "ac", "a");
+    expect(decision).toEqual({ action: "noop" });
+    expect(queue).toEqual(["ac"]);
+  });
+
   it("bounds pending emit queue to MAX_PENDING_EMITS and resets cleanly via clearPendingEmits", () => {
     const queue: string[] = [];
     for (let i = 0; i < MAX_PENDING_EMITS + 40; i += 1) {

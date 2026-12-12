@@ -73,14 +73,14 @@ export function decideExternalSync(
   currentDoc: string,
   incomingValue: string,
 ): ExternalSyncDecision {
-  const echoIndex = queue.indexOf(incomingValue);
-  if (echoIndex !== -1) {
-    queue.splice(0, echoIndex + 1);
+  if (currentDoc === incomingValue) {
+    queue.length = 0;
     return { action: "noop" };
   }
 
-  if (currentDoc === incomingValue) {
-    queue.length = 0;
+  const echoIndex = queue.lastIndexOf(incomingValue);
+  if (echoIndex !== -1) {
+    queue.splice(0, echoIndex + 1);
     return { action: "noop" };
   }
 
