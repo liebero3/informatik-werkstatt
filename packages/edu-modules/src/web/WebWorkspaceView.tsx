@@ -3,12 +3,17 @@ import type { ThemeId } from "@oide/contracts";
 import {
   CloseIcon,
   CodeEditorCm6,
+  EyeIcon,
   formatRunTooltipDe,
   isRunShortcutEvent,
   PlayIcon,
   resolveEditorLanguage,
   RUN_SHORTCUT_ARIA,
+  TerminalIcon,
   type CodeEditorApi,
+  type WorkbenchInspectorTab,
+  type WorkbenchSecondarySlotPayload,
+  type WorkbenchSecondaryTabFocusRequest,
 } from "@oide/ui";
 import {
   MAX_WEB_FILES,
@@ -32,6 +37,8 @@ export interface WebWorkspaceViewProps {
   readonly sandboxUrl?: string;
   readonly onChange?: (nextSource: string) => void;
   readonly onEditorReady?: (api: CodeEditorApi) => void;
+  /** Optional WorkbenchShell split-slot callback to project Sandbox Preview & Console into Zone D. */
+  readonly onSecondarySlotChange?: (payload: WorkbenchSecondarySlotPayload | null) => void;
 }
 
 const SANDBOX_HANDSHAKE_TIMEOUT_MS = 4000;
@@ -59,7 +66,11 @@ export function WebWorkspaceView({
   sandboxUrl = "/sandbox.html",
   onChange,
   onEditorReady,
+  onSecondarySlotChange,
 }: WebWorkspaceViewProps) {
+  const focusSeqRef = useRef<number>(0);
+  const [focusTabRequest, setFocusTabRequest] =
+    useState<WorkbenchSecondaryTabFocusRequest | null>(null);
   const parsed = useMemo(() => {
     try {
       return { doc: parseWebProjectDocument(source), error: null as string | null };
@@ -271,6 +282,8 @@ export function WebWorkspaceView({
   const runTooltip = useMemo(() => formatRunTooltipDe("Ausführen"), []);
   const handleRunPreview = useCallback(() => {
     sendRenderToSandbox(docRef.current);
+    focusSeqRef.current += 1;
+    setFocusTabRequest({ tabId: "preview", seq: focusSeqRef.current, revealOnCompact: true });
   }, [sendRenderToSandbox]);
 
   const activeLanguage = useMemo(
@@ -278,246 +291,28 @@ export function WebWorkspaceView({
     [effectiveActiveFile.path],
   );
 
-  return (
-    <div
-      onKeyDown={(e) => {
-        if (isRunShortcutEvent(e)) {
-          e.preventDefault();
-          handleRunPreview();
-        }
-      }}
-      style={{
-        display: "grid",
-        gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 300px), 1fr))",
-        height: "100%",
-        width: "100%",
-        minHeight: "360px",
-        minWidth: 0,
-        maxWidth: "100%",
-        overflow: "auto",
-        background: "var(--oide-surface)",
-        color: "var(--oide-fg)",
-      }}
-    >
-      {/* Left Pane: Multi-File Web Editor */}
-      <div
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          borderRight: "1px solid var(--oide-border)",
-          borderBottom: "1px solid var(--oide-border)",
-          minHeight: "260px",
-          minWidth: 0,
-          maxWidth: "100%",
-          overflow: "hidden",
-        }}
-      >
-        {/* Preset & File Controls — Compact Single Row */}
-        <div
-          style={{
-            display: "flex",
-            flexWrap: "nowrap",
-            alignItems: "center",
-            gap: "6px",
-            padding: "6px 10px",
-            borderBottom: "1px solid var(--oide-border)",
-            background: "var(--oide-surface-raised)",
-            overflowX: "auto",
-            minWidth: 0,
-            maxWidth: "100%",
-          }}
-        >
-          <select
-            aria-label="Web-Vorlage auswählen"
-            class="oide-select"
-            disabled={readOnly}
-            style={{ height: "28px", fontSize: "12px", maxWidth: "170px" }}
-            value={WEB_PRESETS.find((p) => p.document.meta?.title === doc.meta?.title)?.id ?? ""}
-            onChange={(e) => {
-              if (e.currentTarget.value.length > 0) {
-                handleLoadPreset(e.currentTarget.value as WebPresetId);
-              }
-            }}
-          >
-            <option value="">Vorlage laden…</option>
-            {WEB_PRESETS.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.labelDe}
-              </option>
-            ))}
-          </select>
+  const isSplitSlot = onSecondarySlotChange !== undefined;
 
-          {!readOnly ? (
-            <div style={{ display: "inline-flex", gap: "4px", marginLeft: "auto", flexShrink: 0 }}>
-              <input
-                type="text"
-                aria-label="Neuer Dateiname"
-                placeholder="z. B. extra.css"
-                value={newFileName}
-                onInput={(e) => setNewFileName(e.currentTarget.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    handleAddFile();
-                  }
-                }}
-                style={{
-                  width: "110px",
-                  height: "28px",
-                  padding: "0 8px",
-                  borderRadius: "7px",
-                  border: "1px solid var(--oide-border)",
-                  background: "var(--oide-surface)",
-                  color: "var(--oide-fg)",
-                  fontSize: "12px",
-                }}
-              />
-              <button
-                type="button"
-                class="oide-btn oide-btn--compact"
-                onClick={handleAddFile}
-              >
-                + Datei
-              </button>
-            </div>
-          ) : null}
-        </div>
-
-        {parsed.error !== null || fileError !== null ? (
-          <div
-            role="alert"
-            style={{
-              padding: "6px 10px",
-              background: "var(--oide-danger-soft)",
-              color: "var(--oide-danger)",
-              fontSize: "12.5px",
-              borderBottom: "1px solid var(--oide-border)",
-              overflowWrap: "anywhere",
-              minWidth: 0,
-              maxWidth: "100%",
-            }}
-          >
-            {fileError ?? `Ungültiges Web-Projekt (${parsed.error}) — Standard-Vorlage geladen.`}
-          </div>
-        ) : null}
-
-        {/* File Tabs — Clean Horizontal-Scrolling Bar */}
-        <div
-          style={{
-            padding: "6px 10px",
-            borderBottom: "1px solid var(--oide-border)",
-            background: "var(--oide-surface-raised)",
-            overflowX: "auto",
-            minWidth: 0,
-            maxWidth: "100%",
-          }}
-        >
-          <div
-            role="tablist"
-            aria-label="Projektdateien"
-            class="oide-tabs"
-            style={{ width: "max-content", minWidth: "100%" }}
-          >
-            {doc.files.map((file) => {
-              const isActive = file.path === effectiveActiveFile.path;
-              return (
-                <div
-                  key={file.path}
-                  style={{ display: "inline-flex", alignItems: "center", gap: "2px", flexShrink: 0 }}
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={isActive}
-                    class="oide-tab"
-                    onClick={() => setActivePath(file.path)}
-                  >
-                    {file.path}
-                  </button>
-                  {!readOnly && file.path !== doc.entryHtml ? (
-                    <button
-                      type="button"
-                      class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon"
-                      style={{ width: "22px", minWidth: "22px", height: "22px", minHeight: "22px" }}
-                      aria-label={`${file.path} löschen`}
-                      onClick={() => handleDeleteFile(file.path)}
-                    >
-                      <CloseIcon size={11} />
-                    </button>
-                  ) : null}
-                </div>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Source Editor (CodeMirror 6 with dynamic HTML / CSS / JS syntax highlighting) */}
-        <div
-          style={{
-            flex: "1 1 auto",
-            minHeight: 0,
-            minWidth: 0,
-            maxWidth: "100%",
-            overflow: "hidden",
-            display: "flex",
-            flexDirection: "column",
-          }}
-        >
-          <CodeEditorCm6
-            key={effectiveActiveFile.path}
-            value={effectiveActiveFile.content}
-            theme={theme}
-            language={activeLanguage}
-            filePath={effectiveActiveFile.path}
-            readOnly={readOnly}
-            ariaLabel={`Quelltext von ${effectiveActiveFile.path}`}
-            {...(fontSizePx !== undefined ? { fontSizePx } : {})}
-            {...(wordWrap !== undefined ? { wordWrap } : {})}
-            {...(tabSize !== undefined ? { tabSize } : {})}
-            onChange={handleEditContent}
-            onRunShortcut={handleRunPreview}
-            {...(onEditorReady !== undefined ? { onEditorReady } : {})}
-          />
-        </div>
-      </div>
-
-      {/* Right Pane: Zone-4 Opaque-Origin Sandbox Preview */}
-      <div
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          minHeight: "260px",
-          minWidth: 0,
-          maxWidth: "100%",
-          overflow: "hidden",
-        }}
-      >
+  const renderPreviewPane = useCallback(
+    () => (
+      <div class="oide-workspace-pane" style={{ minHeight: "260px" }}>
         <div
           role="toolbar"
           aria-label="Vorschau-Steuerung"
-          style={{
-            display: "flex",
-            flexWrap: "nowrap",
-            alignItems: "center",
-            gap: "8px",
-            padding: "6px 10px",
-            borderBottom: "1px solid var(--oide-border)",
-            background: "var(--oide-surface-raised)",
-            overflowX: "auto",
-            minWidth: 0,
-            maxWidth: "100%",
-          }}
+          class="oide-toolbar oide-toolbar--bar"
         >
-          <button
-            type="button"
-            class="oide-btn oide-btn--compact oide-btn--primary"
-            title={runTooltip}
-            aria-keyshortcuts={RUN_SHORTCUT_ARIA}
-            onClick={handleRunPreview}
-          >
-            <PlayIcon size={13} />
-            <span>Ausführen</span>
-          </button>
+          {!isSplitSlot ? (
+            <button
+              type="button"
+              class="oide-btn oide-btn--compact oide-btn--primary"
+              title={runTooltip}
+              aria-keyshortcuts={RUN_SHORTCUT_ARIA}
+              onClick={handleRunPreview}
+            >
+              <PlayIcon size={13} />
+              <span>Ausführen</span>
+            </button>
+          ) : null}
 
           <div
             class="oide-segmented"
@@ -547,15 +342,9 @@ export function WebWorkspaceView({
           </div>
 
           <span
+            class="oide-toolbar-meta"
             style={{
-              marginLeft: "auto",
-              fontSize: "12px",
               color: sandboxStatus === "timeout" ? "var(--oide-warning)" : "var(--oide-fg-muted)",
-              whiteSpace: "nowrap",
-              flexShrink: 0,
-              display: "inline-flex",
-              alignItems: "center",
-              gap: "6px",
             }}
           >
             {sandboxStatus === "ready" ? (
@@ -609,6 +398,239 @@ export function WebWorkspaceView({
           />
         </div>
       </div>
+    ),
+    [handleRunPreview, handshake.iframeUrl, handshake.nonce, isSplitSlot, runTooltip, sandboxStatus, viewportPreset],
+  );
+
+  const renderConsoleTab = useCallback(
+    () => (
+      <div class="oide-stack">
+        <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+          <span
+            class={`oide-status-pill ${
+              sandboxStatus === "ready"
+                ? "oide-status-pill--ok"
+                : sandboxStatus === "timeout"
+                  ? "oide-status-pill--error"
+                  : "oide-status-pill--idle"
+            }`}
+          >
+            {sandboxStatus === "ready"
+              ? "Sandbox bereit"
+              : sandboxStatus === "timeout"
+                ? "Zeitüberschreitung"
+                : "Verbinde…"}
+          </span>
+          <span style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
+            Startdatei: <code>{doc.entryHtml}</code> · {doc.files.length} Datei(en)
+          </span>
+        </div>
+        <div class="oide-card">
+          Die Vorschau läuft isoliert in einer Zone-4-Sandbox ohne Zugriff auf Cookies oder Speicher.
+          Änderungen im Editor werden automatisch über <code>MessageChannel</code> übertragen.
+        </div>
+      </div>
+    ),
+    [doc.entryHtml, doc.files.length, sandboxStatus],
+  );
+
+  const secondaryTabs: readonly WorkbenchInspectorTab[] = useMemo(
+    () => [
+      {
+        id: "preview",
+        labelDe: "Vorschau",
+        icon: <EyeIcon size={14} />,
+        keepMounted: true,
+        render: renderPreviewPane,
+      },
+      {
+        id: "console",
+        labelDe: "Konsole",
+        icon: <TerminalIcon size={14} />,
+        render: renderConsoleTab,
+      },
+    ],
+    [renderConsoleTab, renderPreviewPane],
+  );
+
+  useEffect(() => {
+    if (onSecondarySlotChange === undefined) {
+      return;
+    }
+    onSecondarySlotChange({
+      tabs: secondaryTabs,
+      defaultTabId: "preview",
+      ...(focusTabRequest !== null ? { focusTab: focusTabRequest } : {}),
+    });
+  }, [focusTabRequest, onSecondarySlotChange, secondaryTabs]);
+
+  useEffect(() => {
+    if (onSecondarySlotChange === undefined) {
+      return;
+    }
+    return () => {
+      onSecondarySlotChange(null);
+    };
+  }, [onSecondarySlotChange]);
+
+  const editorPane = (
+    <div
+      class="oide-workspace-pane"
+      style={
+        isSplitSlot
+          ? undefined
+          : {
+              borderRight: "1px solid var(--oide-border)",
+              borderBottom: "1px solid var(--oide-border)",
+              minHeight: "260px",
+            }
+      }
+    >
+      {/* Preset & File Controls — Responsive Wrap Toolbar */}
+      <div class="oide-toolbar oide-toolbar--bar">
+        {isSplitSlot ? (
+          <button
+            type="button"
+            class="oide-btn oide-btn--compact oide-btn--primary"
+            title={runTooltip}
+            aria-keyshortcuts={RUN_SHORTCUT_ARIA}
+            onClick={handleRunPreview}
+          >
+            <PlayIcon size={13} />
+            <span>Ausführen</span>
+          </button>
+        ) : null}
+
+        <select
+          aria-label="Web-Vorlage auswählen"
+          class="oide-select oide-toolbar-select"
+          disabled={readOnly}
+          value={WEB_PRESETS.find((p) => p.document.meta?.title === doc.meta?.title)?.id ?? ""}
+          onChange={(e) => {
+            if (e.currentTarget.value.length > 0) {
+              handleLoadPreset(e.currentTarget.value as WebPresetId);
+            }
+          }}
+        >
+          <option value="">Vorlage laden…</option>
+          {WEB_PRESETS.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.labelDe}
+            </option>
+          ))}
+        </select>
+
+        {!readOnly ? (
+          <div style={{ display: "inline-flex", gap: "4px", marginLeft: "auto", flexShrink: 0 }}>
+            <input
+              type="text"
+              aria-label="Neuer Dateiname"
+              placeholder="z. B. extra.css"
+              class="oide-toolbar-input"
+              value={newFileName}
+              onInput={(e) => setNewFileName(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  handleAddFile();
+                }
+              }}
+              style={{ width: "110px" }}
+            />
+            <button
+              type="button"
+              class="oide-btn oide-btn--compact"
+              onClick={handleAddFile}
+            >
+              + Datei
+            </button>
+          </div>
+        ) : null}
+      </div>
+
+      {parsed.error !== null || fileError !== null ? (
+        <div
+          role="alert"
+          class="oide-card--error"
+          style={{
+            padding: "6px 10px",
+            fontSize: "12.5px",
+            borderBottom: "1px solid var(--oide-border)",
+          }}
+        >
+          {fileError ?? `Ungültiges Web-Projekt (${parsed.error}) — Standard-Vorlage geladen.`}
+        </div>
+      ) : null}
+
+      {/* File Tabs */}
+      <div class="oide-tabbar-strip">
+        <div role="tablist" aria-label="Projektdateien" class="oide-tabs">
+          {doc.files.map((file) => {
+            const isActive = file.path === effectiveActiveFile.path;
+            return (
+              <div
+                key={file.path}
+                style={{ display: "inline-flex", alignItems: "center", gap: "2px", flexShrink: 0 }}
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  class="oide-tab"
+                  onClick={() => setActivePath(file.path)}
+                >
+                  {file.path}
+                </button>
+                {!readOnly && file.path !== doc.entryHtml ? (
+                  <button
+                    type="button"
+                    class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon"
+                    style={{ width: "22px", minWidth: "22px", height: "22px", minHeight: "22px" }}
+                    aria-label={`${file.path} löschen`}
+                    onClick={() => handleDeleteFile(file.path)}
+                  >
+                    <CloseIcon size={11} />
+                  </button>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Source Editor (CodeMirror 6 with dynamic HTML / CSS / JS syntax highlighting) */}
+      <div class="oide-workspace-editor-slot">
+        <CodeEditorCm6
+          key={effectiveActiveFile.path}
+          value={effectiveActiveFile.content}
+          theme={theme}
+          language={activeLanguage}
+          filePath={effectiveActiveFile.path}
+          readOnly={readOnly}
+          ariaLabel={`Quelltext von ${effectiveActiveFile.path}`}
+          {...(fontSizePx !== undefined ? { fontSizePx } : {})}
+          {...(wordWrap !== undefined ? { wordWrap } : {})}
+          {...(tabSize !== undefined ? { tabSize } : {})}
+          onChange={handleEditContent}
+          onRunShortcut={handleRunPreview}
+          {...(onEditorReady !== undefined ? { onEditorReady } : {})}
+        />
+      </div>
+    </div>
+  );
+
+  return (
+    <div
+      class={isSplitSlot ? "oide-workspace-pane" : "oide-workspace-pane--standalone-grid"}
+      onKeyDown={(e) => {
+        if (isRunShortcutEvent(e)) {
+          e.preventDefault();
+          handleRunPreview();
+        }
+      }}
+    >
+      {editorPane}
+      {!isSplitSlot ? renderPreviewPane() : null}
     </div>
   );
 }

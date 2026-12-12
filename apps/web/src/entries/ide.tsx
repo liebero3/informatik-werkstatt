@@ -1160,24 +1160,17 @@ function IdeApp() {
     () => ({
       id: "practice",
       labelDe: "Üben (PRIMM & Parsons)",
+      shortLabelDe: "Üben",
       render: () => (
-        <div
-          style={{
-            padding: "12px",
-            display: "flex",
-            flexDirection: "column",
-            gap: "14px",
-          }}
-        >
+        <div class="oide-stack" style={{ gap: "14px" }}>
           <section
             aria-label="PRIMM-Übung"
+            class="oide-card"
             style={{
               display: "flex",
               flexDirection: "column",
               gap: "8px",
-              padding: "12px",
-              border: "1px solid var(--oide-border, #cbd5e1)",
-              borderRadius: "8px",
+              background: "var(--oide-surface)",
             }}
           >
             <h3 style={{ margin: 0, fontSize: "1rem" }}>
@@ -1199,12 +1192,8 @@ function IdeApp() {
                 placeholder="Kurze Prognose eingeben, um die nächsten Phasen freizuschalten…"
                 value={primmPrediction}
                 onInput={(e) => setPrimmPrediction(e.currentTarget.value)}
-                style={{
-                  minHeight: "38px",
-                  padding: "0 10px",
-                  borderRadius: "6px",
-                  border: "1px solid var(--oide-border, #cbd5e1)",
-                }}
+                class="oide-toolbar-input"
+                style={{ minHeight: "38px", padding: "0 10px" }}
               />
             </label>
           </section>
@@ -1252,7 +1241,7 @@ function IdeApp() {
       id: "task",
       labelDe: "Aufgabe",
       render: () => (
-        <div style={{ padding: "12px" }}>
+        <div class="oide-stack">
           <SafeMarkdown markdown={taskMarkdown} />
         </div>
       ),
@@ -1312,7 +1301,7 @@ function IdeApp() {
         id: "workbench-sql",
         kind: "sql",
         title: activeWorkspace?.title ?? "SQL-Werkstatt (Instahub)",
-        PrimaryView: () => (
+        PrimaryView: (ctx) => (
           <SqlWorkspaceView
             value={source}
             theme={theme}
@@ -1326,24 +1315,12 @@ function IdeApp() {
             onEditorReady={(api) => {
               editorApiRef.current = api;
             }}
+            {...(ctx.registerSecondarySlot !== undefined
+              ? { onSecondarySlotChange: ctx.registerSecondarySlot }
+              : {})}
           />
         ),
-        InspectorTabs: [
-          taskInspectorTab,
-          {
-            id: "console",
-            labelDe: "Konsole",
-            render: () => (
-              <pre
-                class="oide-code"
-                style={{ margin: 0, padding: "12px", whiteSpace: "pre-wrap" }}
-              >
-                {consoleOutput}
-              </pre>
-            ),
-          },
-          practiceInspectorTab,
-        ],
+        InspectorTabs: [taskInspectorTab, practiceInspectorTab],
       };
     }
 
@@ -1352,29 +1329,18 @@ function IdeApp() {
         id: "workbench-automata",
         kind: "automata",
         title: activeWorkspace?.title ?? "Automaten & Grammatiken",
-        PrimaryView: () => (
+        PrimaryView: (ctx) => (
           <AutomataWorkspaceView
             source={source}
             theme={theme}
             readOnly={activeWorkspace?.frozen === true}
             onChange={handleContentChange}
+            {...(ctx.registerSecondarySlot !== undefined
+              ? { onSecondarySlotChange: ctx.registerSecondarySlot }
+              : {})}
           />
         ),
-        InspectorTabs: [
-          taskInspectorTab,
-          {
-            id: "console",
-            labelDe: "Konsole",
-            render: () => (
-              <pre
-                class="oide-code"
-                style={{ margin: 0, padding: "12px", whiteSpace: "pre-wrap" }}
-              >
-                {consoleOutput}
-              </pre>
-            ),
-          },
-        ],
+        InspectorTabs: [taskInspectorTab, practiceInspectorTab],
       };
     }
 
@@ -1383,29 +1349,18 @@ function IdeApp() {
         id: "workbench-blocks",
         kind: "blocks",
         title: activeWorkspace?.title ?? "Blöcke & Bühne (Kl. 6)",
-        PrimaryView: () => (
+        PrimaryView: (ctx) => (
           <BlocksWorkspaceView
             source={source}
             theme={theme}
             readOnly={activeWorkspace?.frozen === true}
             onChange={handleContentChange}
+            {...(ctx.registerSecondarySlot !== undefined
+              ? { onSecondarySlotChange: ctx.registerSecondarySlot }
+              : {})}
           />
         ),
-        InspectorTabs: [
-          taskInspectorTab,
-          {
-            id: "console",
-            labelDe: "Konsole",
-            render: () => (
-              <pre
-                class="oide-code"
-                style={{ margin: 0, padding: "12px", whiteSpace: "pre-wrap" }}
-              >
-                {consoleOutput}
-              </pre>
-            ),
-          },
-        ],
+        InspectorTabs: [taskInspectorTab, practiceInspectorTab],
       };
     }
 
@@ -1414,7 +1369,7 @@ function IdeApp() {
         id: "workbench-web",
         kind: "web",
         title: activeWorkspace?.title ?? "Web-Werkstatt",
-        PrimaryView: () => (
+        PrimaryView: (ctx) => (
           <WebWorkspaceView
             source={source}
             theme={theme}
@@ -1423,23 +1378,12 @@ function IdeApp() {
             wordWrap={editorWordWrap}
             tabSize={editorTabSize}
             onChange={handleContentChange}
+            {...(ctx.registerSecondarySlot !== undefined
+              ? { onSecondarySlotChange: ctx.registerSecondarySlot }
+              : {})}
           />
         ),
-        InspectorTabs: [
-          taskInspectorTab,
-          {
-            id: "console",
-            labelDe: "Konsole",
-            render: () => (
-              <pre
-                class="oide-code"
-                style={{ margin: 0, padding: "12px", whiteSpace: "pre-wrap" }}
-              >
-                {consoleOutput}
-              </pre>
-            ),
-          },
-        ],
+        InspectorTabs: [taskInspectorTab, practiceInspectorTab],
       };
     }
 
@@ -1448,7 +1392,7 @@ function IdeApp() {
         id: "workbench-python",
         kind: "python",
         title: activeWorkspace?.title ?? "Python-Werkstatt",
-        PrimaryView: () => (
+        PrimaryView: (ctx) => (
           <PythonWorkspaceView
             value={source}
             theme={theme}
@@ -1462,36 +1406,12 @@ function IdeApp() {
             onEditorReady={(api) => {
               editorApiRef.current = api;
             }}
+            {...(ctx.registerSecondarySlot !== undefined
+              ? { onSecondarySlotChange: ctx.registerSecondarySlot }
+              : {})}
           />
         ),
-        InspectorTabs: [
-          {
-            id: "stage",
-            labelDe: "Bühnen-Demos (A–D)",
-            render: () => (
-              <StageViewport
-                onSelectSourceAnchor={(anchor) => {
-                  setConsoleOutput(
-                    `Bühnen-Element ausgewählt: ${anchor.file}, Zeile ${anchor.line}`,
-                  );
-                }}
-              />
-            ),
-          },
-          taskInspectorTab,
-          {
-            id: "console",
-            labelDe: "Konsole",
-            render: () => (
-              <pre
-                class="oide-code"
-                style={{ margin: 0, padding: "12px", whiteSpace: "pre-wrap" }}
-              >
-                {consoleOutput}
-              </pre>
-            ),
-          },
-        ],
+        InspectorTabs: [taskInspectorTab, practiceInspectorTab],
       };
     }
 
@@ -1500,7 +1420,7 @@ function IdeApp() {
         id: "workbench-java",
         kind: "java",
         title: activeWorkspace?.title ?? "Java-21-Werkstatt",
-        PrimaryView: () => (
+        PrimaryView: (ctx) => (
           <JavaWorkspaceView
             value={source}
             theme={theme}
@@ -1514,24 +1434,12 @@ function IdeApp() {
             onEditorReady={(api) => {
               editorApiRef.current = api;
             }}
+            {...(ctx.registerSecondarySlot !== undefined
+              ? { onSecondarySlotChange: ctx.registerSecondarySlot }
+              : {})}
           />
         ),
-        InspectorTabs: [
-          taskInspectorTab,
-          {
-            id: "console",
-            labelDe: "Konsole",
-            render: () => (
-              <pre
-                class="oide-code"
-                style={{ margin: 0, padding: "12px", whiteSpace: "pre-wrap" }}
-              >
-                {consoleOutput}
-              </pre>
-            ),
-          },
-          practiceInspectorTab,
-        ],
+        InspectorTabs: [taskInspectorTab, practiceInspectorTab],
       };
     }
 
@@ -1632,19 +1540,10 @@ function IdeApp() {
     };
   }, [principal]);
 
-  const drawerSectionHeadingStyle = {
-    margin: "0 0 8px 0",
-    fontSize: "11px",
-    fontWeight: 600,
-    letterSpacing: "0.05em",
-    textTransform: "uppercase" as const,
-    color: "var(--oide-fg-muted)",
-  };
-
   const drawerContent = (
-    <div style={{ padding: "14px 12px", display: "flex", flexDirection: "column", gap: "14px" }}>
+    <div class="oide-stack" style={{ gap: "14px" }}>
       <section aria-label="Anmeldung">
-        <h3 style={drawerSectionHeadingStyle}>Konto</h3>
+        <h3 class="oide-section-heading">Konto</h3>
         {authError !== null ? (
           <p
             role="alert"
@@ -1728,7 +1627,7 @@ function IdeApp() {
           aria-label="Kurse und Aufgaben"
           style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "12px" }}
         >
-          <h3 style={drawerSectionHeadingStyle}>Kurse &amp; Aufgaben</h3>
+          <h3 class="oide-section-heading">Kurse &amp; Aufgaben</h3>
           {courses.length > 0 ? (
             <>
               <select
@@ -1793,7 +1692,7 @@ function IdeApp() {
         aria-label="Schnellstart-Module"
         style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "12px" }}
       >
-        <h3 style={drawerSectionHeadingStyle}>Schnellstart</h3>
+        <h3 class="oide-section-heading">Schnellstart</h3>
         <div
           style={{
             display: "grid",
@@ -1898,7 +1797,7 @@ function IdeApp() {
         aria-label="Übungseinheiten"
         style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "12px" }}
       >
-        <h3 style={drawerSectionHeadingStyle}>Übung</h3>
+        <h3 class="oide-section-heading">Übung</h3>
         <button
           type="button"
           class={`oide-btn oide-btn--compact${practiceOpen ? " oide-btn--primary" : ""}`}

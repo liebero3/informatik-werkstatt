@@ -101,15 +101,61 @@
     }
   }
 
-  /* Wrapping Toolbar Utility (#64) */
+  /* Wrapping Toolbar Utility (#64, #61) */
   .oide-toolbar {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: var(--oide-control-gap, 6px);
-    padding: 6px 10px;
+    padding: var(--oide-space-2, 6px) var(--oide-space-3, 10px);
     min-width: 0;
     max-width: 100%;
+  }
+
+  .oide-toolbar--bar {
+    border-bottom: 1px solid var(--oide-border);
+    background: var(--oide-surface-raised);
+  }
+
+  .oide-toolbar--footer {
+    border-top: 1px solid var(--oide-border);
+    background: var(--oide-surface-raised);
+  }
+
+  .oide-toolbar-meta {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--oide-fg-muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .oide-toolbar-select {
+    height: 28px;
+    font-size: 12px;
+    max-width: 180px;
+  }
+
+  .oide-toolbar-input {
+    height: 28px;
+    padding: 0 8px;
+    border-radius: 7px;
+    border: 1px solid var(--oide-border);
+    background: var(--oide-surface);
+    color: var(--oide-fg);
+    font-size: 12px;
+  }
+
+  .oide-running-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: var(--oide-accent);
+    flex-shrink: 0;
   }
 
   /* Overflow Menu Popover */
@@ -280,7 +326,7 @@
     position: relative;
     flex: 1 1 auto;
     display: grid;
-    grid-template-columns: minmax(260px, var(--oide-split-primary, 52%)) 1px minmax(260px, 1fr);
+    grid-template-columns: minmax(260px, var(--oide-split-primary, 58%)) 1px minmax(260px, 1fr);
     min-height: 0;
     min-width: 0;
     width: 100%;
@@ -293,16 +339,20 @@
     flex-direction: column;
     min-height: 0;
     min-width: 0;
+    width: 100%;
     overflow: hidden;
     background: var(--oide-surface);
+    container-type: inline-size;
   }
 
   .oide-zone-c {
     grid-column: 1;
+    container-name: pane-primary;
   }
 
   .oide-zone-d {
     grid-column: 3;
+    container-name: pane-stage;
   }
 
   .oide-pane-header {
@@ -331,15 +381,33 @@
     flex: 1 1 auto;
     min-height: 0;
     min-width: 0;
+    width: 100%;
     max-width: 100%;
     overflow-x: hidden;
     overflow-y: auto;
     position: relative;
+    container-type: inline-size;
+    container-name: pane-content;
   }
 
   .oide-pane-content > * {
     min-width: 0;
     max-width: 100%;
+  }
+
+  .oide-inspector-panel,
+  .oide-keep-mounted-panel {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    width: 100%;
+    min-height: 0;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .oide-keep-mounted-panel[hidden] {
+    display: none;
   }
 
   /* Apple-Style Segmented Control */
@@ -1089,6 +1157,256 @@
     border-radius: var(--oide-radius-md);
     box-shadow: var(--oide-shadow-lg);
     z-index: var(--oide-z-toast);
+  }
+
+  /* Reusable Workspace Surface, Console, Status & Card Primitives (#49, #61) */
+  .oide-workspace-pane {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    width: 100%;
+    min-height: 0;
+    min-width: 0;
+    max-width: 100%;
+    background: var(--oide-surface);
+    color: var(--oide-fg);
+    overflow: hidden;
+  }
+
+  .oide-workspace-pane--standalone-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+    height: 100%;
+    width: 100%;
+    min-height: 360px;
+    min-width: 0;
+    max-width: 100%;
+    overflow: auto;
+    background: var(--oide-surface);
+    color: var(--oide-fg);
+  }
+
+  .oide-workspace-editor-slot {
+    flex: 1 1 auto;
+    min-height: 0;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .oide-tabbar-strip {
+    padding: var(--oide-space-2, 6px) var(--oide-space-3, 10px);
+    border-bottom: 1px solid var(--oide-border);
+    background: var(--oide-surface-raised);
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .oide-stack {
+    display: flex;
+    flex-direction: column;
+    gap: var(--oide-space-2, 10px);
+    padding: var(--oide-pane-pad, 12px);
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .oide-console-pre {
+    margin: 0;
+    padding: var(--oide-space-2, 10px) var(--oide-space-3, 12px);
+    border-radius: var(--oide-radius-sm);
+    border: 1px solid var(--oide-border);
+    background: var(--oide-surface-raised);
+    font-size: 13px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    overflow-x: auto;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .oide-console-pre--error {
+    border-color: var(--oide-danger);
+    background: var(--oide-danger-soft);
+    color: var(--oide-danger);
+  }
+
+  .oide-status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .oide-status-pill--ok {
+    background: var(--oide-success-soft);
+    color: var(--oide-success);
+  }
+
+  .oide-status-pill--error {
+    background: var(--oide-danger-soft);
+    color: var(--oide-danger);
+  }
+
+  .oide-status-pill--idle {
+    background: var(--oide-surface-subtle);
+    color: var(--oide-fg-muted);
+  }
+
+  .oide-status-pill--accent {
+    background: var(--oide-accent-soft);
+    color: var(--oide-accent);
+  }
+
+  .oide-card {
+    padding: var(--oide-space-2, 10px) var(--oide-space-3, 12px);
+    border-radius: var(--oide-radius-sm);
+    border: 1px solid var(--oide-border);
+    background: var(--oide-surface-raised);
+    font-size: 13px;
+    line-height: 1.5;
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+
+  .oide-card--ok {
+    border-color: var(--oide-success);
+    background: var(--oide-success-soft);
+    color: var(--oide-fg);
+  }
+
+  .oide-card--error {
+    border-color: var(--oide-danger);
+    background: var(--oide-danger-soft);
+    color: var(--oide-danger);
+  }
+
+  .oide-card--warning {
+    border-color: var(--oide-warning);
+    background: var(--oide-warning-soft);
+    color: var(--oide-fg);
+  }
+
+  .oide-empty-state {
+    padding: var(--oide-pane-pad, 12px);
+    font-size: 13px;
+    color: var(--oide-fg-muted);
+    line-height: 1.5;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .oide-metric-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--oide-space-2, 8px);
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .oide-metric-label {
+    font-size: 11.5px;
+    color: var(--oide-fg-muted);
+  }
+
+  .oide-metric-value {
+    font-size: 18px;
+    font-weight: 700;
+    margin-top: 2px;
+  }
+
+  .oide-table-wrap {
+    overflow-x: auto;
+    min-width: 0;
+    max-width: 100%;
+    border: 1px solid var(--oide-border);
+    border-radius: var(--oide-radius-sm);
+  }
+
+  .oide-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+  }
+
+  .oide-table th {
+    text-align: left;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--oide-border);
+    background: var(--oide-surface-raised);
+    color: var(--oide-fg-muted);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .oide-table td {
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--oide-border);
+  }
+
+  .oide-section-heading {
+    margin: 0 0 8px 0;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--oide-fg-muted);
+  }
+
+  .oide-diag-btn {
+    display: block;
+    width: 100%;
+    text-align: left;
+    padding: 2px 4px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+  }
+
+  .oide-diag-btn:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  /* Container-Query Responsive Rules (#61) — adapt to actual pane width, not viewport */
+  @container (max-width: 420px) {
+    .oide-metric-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .oide-toolbar {
+      padding: 6px 8px;
+      gap: 4px;
+    }
+
+    .oide-toolbar-meta {
+      margin-left: 0;
+      width: 100%;
+    }
+  }
+
+  @container (min-width: 560px) {
+    .oide-metric-grid {
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    }
+  }
+
+  @container (max-width: 480px) {
+    .oide-stack {
+      padding: 10px;
+      gap: 8px;
+    }
   }
 
   /* Coarse Pointer (iPad / iPhone Touch) — MUST appear AFTER .oide-btn--compact & all control variants (#63) */

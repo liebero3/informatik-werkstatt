@@ -1,13 +1,18 @@
-import { useCallback, useMemo, useState } from "preact/hooks";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ThemeId } from "@oide/contracts";
 import type { SourceAnchor } from "@oide/contracts/stage-protocol";
 import { OKABE_ITO_PALETTE } from "@oide/stage/core";
 import {
+  AdaptiveTabBar,
   CloseIcon,
   PlayIcon,
   StageIcon,
   StepBackIcon,
   StepForwardIcon,
+  type AdaptiveTabItem,
+  type WorkbenchInspectorTab,
+  type WorkbenchSecondarySlotPayload,
+  type WorkbenchSecondaryTabFocusRequest,
 } from "@oide/ui";
 import { StageViewport } from "../stage/StageViewport.js";
 import {
@@ -31,6 +36,8 @@ export interface BlocksWorkspaceViewProps {
   readonly theme?: ThemeId;
   readonly readOnly?: boolean;
   readonly onChange?: (nextSource: string) => void;
+  /** Optional WorkbenchShell split-slot callback to project Stage/X-Ray/Variables into Zone D. */
+  readonly onSecondarySlotChange?: (payload: WorkbenchSecondarySlotPayload | null) => void;
 }
 
 type InspectorTab = "stage" | "xray" | "vars";
@@ -800,11 +807,20 @@ export function BlocksWorkspaceView({
   source,
   readOnly = false,
   onChange,
+  onSecondarySlotChange,
 }: BlocksWorkspaceViewProps) {
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("stage");
   const [xrayLang, setXrayLang] = useState<XRayLanguage>("python");
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
   const [scrubStep, setScrubStep] = useState<number | null>(null);
+  const focusSeqRef = useRef<number>(0);
+  const [focusTabRequest, setFocusTabRequest] =
+    useState<WorkbenchSecondaryTabFocusRequest | null>(null);
+  const requestPanelTab = useCallback((tab: InspectorTab, revealOnCompact = true) => {
+    setInspectorTab(tab);
+    focusSeqRef.current += 1;
+    setFocusTabRequest({ tabId: tab, seq: focusSeqRef.current, revealOnCompact });
+  }, []);
 
   const parsed = useMemo(() => {
     try {
@@ -934,475 +950,427 @@ export function BlocksWorkspaceView({
   const palette = useMemo(() => getPaletteForMode(doc.mode), [doc.mode]);
   const xrayLines = useMemo(() => xrayEmission.code.trimEnd().split("\n"), [xrayEmission.code]);
 
-  return (
+  const timeTravelFooter = (
     <div
-      style={{
-        display: "grid",
-        gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 300px), 1fr))",
-        height: "100%",
-        width: "100%",
-        minHeight: "360px",
-        minWidth: 0,
-        maxWidth: "100%",
-        overflow: "auto",
-        background: "var(--oide-surface)",
-        color: "var(--oide-fg)",
-      }}
+      role="toolbar"
+      aria-label="Zeitreise-Steuerung für Blöcke"
+      class="oide-toolbar oide-toolbar--footer"
+      style={{ fontSize: "12px" }}
     >
-      {/* Left Pane: Tap-to-Insert Palette + Structured Block Stack */}
-      <div
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          borderRight: "1px solid var(--oide-border)",
-          borderBottom: "1px solid var(--oide-border)",
-          minHeight: "260px",
-          minWidth: 0,
-          maxWidth: "100%",
-          overflow: "hidden",
-        }}
+      <button
+        type="button"
+        class="oide-btn oide-btn--compact"
+        aria-label="Einen Block-Schritt zurück"
+        disabled={activeStepIndex <= 0}
+        onClick={() => setScrubStep(Math.max(0, activeStepIndex - 1))}
       >
-        <div
-          role="toolbar"
-          aria-label="Blöcke-Steuerung"
-          style={{
-            display: "flex",
-            flexWrap: "nowrap",
-            alignItems: "center",
-            gap: "6px",
-            padding: "6px 10px",
-            borderBottom: "1px solid var(--oide-border)",
-            background: "var(--oide-surface-raised)",
-            overflowX: "auto",
-            minWidth: 0,
-            maxWidth: "100%",
-          }}
-        >
-          <button
-            type="button"
-            class="oide-btn oide-btn--primary oide-btn--compact"
-            onClick={() => {
-              setScrubStep(null);
-              setInspectorTab("stage");
-            }}
-          >
-            <PlayIcon size={13} />
-            <span>Ausführen</span>
-          </button>
+        <StepBackIcon size={13} />
+        <span>Zurück</span>
+      </button>
+      <button
+        type="button"
+        class="oide-btn oide-btn--compact"
+        aria-label="Einen Block-Schritt vor"
+        disabled={activeStepIndex >= fullRun.trace.length - 1}
+        onClick={() =>
+          setScrubStep(Math.min(fullRun.trace.length - 1, activeStepIndex + 1))
+        }
+      >
+        <span>Vor</span>
+        <StepForwardIcon size={13} />
+      </button>
+      <input
+        type="range"
+        aria-label="Block-Zeitreise"
+        min={0}
+        max={Math.max(0, fullRun.trace.length - 1)}
+        value={Math.max(0, activeStepIndex)}
+        disabled={fullRun.trace.length === 0}
+        onInput={(e) => setScrubStep(Number(e.currentTarget.value))}
+        style={{ flex: "1 1 100px", minWidth: "80px" }}
+      />
+      <span class="oide-code" style={{ whiteSpace: "nowrap", color: "var(--oide-fg-muted)" }}>
+        {fullRun.trace.length === 0 ? 0 : activeStepIndex + 1} / {fullRun.trace.length}
+      </span>
+    </div>
+  );
 
-          <select
-            aria-label="Block-Vorlage auswählen"
-            class="oide-select"
-            disabled={readOnly}
-            style={{ height: "28px", fontSize: "12px", maxWidth: "180px" }}
-            value={
-              BLOCKS_PRESETS.find((p) => p.document.meta?.title === doc.meta?.title)?.id ?? ""
-            }
-            onChange={(e) => {
-              if (e.currentTarget.value.length > 0) {
-                handleLoadPreset(e.currentTarget.value as BlocksPresetId);
-              }
-            }}
-          >
-            <option value="">Vorlage laden…</option>
-            {BLOCKS_PRESETS.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.labelDe}
-              </option>
-            ))}
-          </select>
-
-          <span
-            style={{
-              marginLeft: "auto",
-              fontSize: "12px",
-              color: "var(--oide-fg-muted)",
-              whiteSpace: "nowrap",
-              flexShrink: 0,
-            }}
-          >
-            {doc.mode === "turtle" ? "Turtle" : "GridWorld"} · {fullRun.stepsExecuted} Schritte
-          </span>
+  const renderStageTab = useCallback(
+    () => (
+      <div class="oide-workspace-pane">
+        <div class="oide-workspace-editor-slot">
+          <StageViewport
+            packets={stagePackets}
+            showDemoPicker={false}
+            onSelectSourceAnchor={handleStageSelectAnchor}
+            ariaLabel="Kl.-6-Blöcke-Bühne"
+          />
         </div>
+        {timeTravelFooter}
+      </div>
+    ),
+    [handleStageSelectAnchor, stagePackets, timeTravelFooter],
+  );
 
-        {parsed.error !== null ? (
+  const renderXrayTab = useCallback(
+    () => (
+      <div class="oide-workspace-pane">
+        <div class="oide-stack" style={{ flex: "1 1 auto", overflow: "auto" }}>
           <div
-            role="alert"
-            style={{
-              padding: "8px 10px",
-              background: "var(--oide-danger-soft)",
-              color: "var(--oide-danger)",
-              fontSize: "12.5px",
-              borderBottom: "1px solid var(--oide-border)",
-              overflowWrap: "anywhere",
-              minWidth: 0,
-              maxWidth: "100%",
-            }}
+            class="oide-segmented"
+            role="group"
+            aria-label="Röntgenblick-Sprache"
+            style={{ maxWidth: "280px" }}
           >
-            Ungültiges Block-Dokument ({parsed.error}) — Standard-Vorlage angezeigt.
+            <button
+              type="button"
+              class="oide-tab"
+              aria-selected={xrayLang === "python"}
+              aria-pressed={xrayLang === "python"}
+              style={{ flex: "1 0 auto" }}
+              onClick={() => setXrayLang("python")}
+            >
+              Python (Diffkurs)
+            </button>
+            <button
+              type="button"
+              class="oide-tab"
+              aria-selected={xrayLang === "java"}
+              aria-pressed={xrayLang === "java"}
+              style={{ flex: "1 0 auto" }}
+              onClick={() => setXrayLang("java")}
+            >
+              Java (Sek II)
+            </button>
           </div>
-        ) : null}
+          <div class="oide-code oide-console-pre" style={{ padding: "8px" }}>
+            {xrayLines.map((line, idx) => {
+              const lineNum = idx + 1;
+              const mappedBlockId = xrayEmission.lineToBlockId[lineNum];
+              const isActive =
+                highlightedBlockId !== null && mappedBlockId === highlightedBlockId;
+              return (
+                <div
+                  key={lineNum}
+                  onClick={() => {
+                    if (mappedBlockId !== undefined) {
+                      setScrubStep(null);
+                      setSelectedBlockId(mappedBlockId);
+                    }
+                  }}
+                  style={{
+                    display: "flex",
+                    gap: "10px",
+                    padding: "1px 6px",
+                    borderRadius: "4px",
+                    background: isActive ? "var(--oide-accent-soft)" : "transparent",
+                    cursor: mappedBlockId !== undefined ? "pointer" : "default",
+                    whiteSpace: "pre",
+                  }}
+                >
+                  <span style={{ opacity: 0.5, minWidth: "24px", textAlign: "right" }}>
+                    {lineNum}
+                  </span>
+                  <span>{line}</span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+        {timeTravelFooter}
+      </div>
+    ),
+    [highlightedBlockId, timeTravelFooter, xrayEmission.lineToBlockId, xrayLang, xrayLines],
+  );
 
-        {/* Touch-Friendly Tap-to-Insert Palette (>= 44 px buttons) */}
-        <div
-          aria-label="Baustein-Palette (Tippen zum Einfügen)"
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            gap: "6px",
-            padding: "8px 10px",
-            borderBottom: "1px solid var(--oide-border)",
-            background: "var(--oide-surface)",
+  const renderVarsTab = useCallback(
+    () => (
+      <div class="oide-workspace-pane">
+        <div class="oide-stack" style={{ flex: "1 1 auto", overflow: "auto" }}>
+          <section>
+            <h4 style={{ margin: "0 0 6px 0", fontSize: "13px" }}>
+              Variablen (Schritt {activeStepIndex + 1})
+            </h4>
+            {activeFrame !== null && Object.keys(activeFrame.vars).length > 0 ? (
+              <div class="oide-table-wrap">
+                <table class="oide-table">
+                  <thead>
+                    <tr>
+                      <th>Name</th>
+                      <th>Wert</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {Object.entries(activeFrame.vars).map(([name, val]) => (
+                      <tr key={name}>
+                        <td class="oide-code">{name}</td>
+                        <td class="oide-code">{String(val)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <p class="oide-empty-state" style={{ margin: 0, padding: 0 }}>
+                Keine Variablen gesetzt.
+              </p>
+            )}
+          </section>
+          <section>
+            <h4 style={{ margin: "0 0 6px 0", fontSize: "13px" }}>Ausgabe (Sage-Blöcke)</h4>
+            <pre class="oide-code oide-console-pre">
+              {(activeFrame?.stdout ?? fullRun.stdout).length > 0
+                ? (activeFrame?.stdout ?? fullRun.stdout).join("\n")
+                : "(Keine Ausgabe)"}
+            </pre>
+          </section>
+          {fullRun.terminatedReason === "max_steps" ? (
+            <p role="status" class="oide-card oide-card--warning" style={{ margin: 0 }}>
+              Hinweis: Maximale Schrittzahl (2000) erreicht — Programm sicher angehalten.
+            </p>
+          ) : null}
+        </div>
+        {timeTravelFooter}
+      </div>
+    ),
+    [activeFrame, activeStepIndex, fullRun.stdout, fullRun.terminatedReason, timeTravelFooter],
+  );
+
+  const secondaryTabs: readonly WorkbenchInspectorTab[] = useMemo(
+    () => [
+      {
+        id: "stage",
+        labelDe: "Bühne",
+        icon: <StageIcon size={14} />,
+        render: renderStageTab,
+      },
+      {
+        id: "xray",
+        labelDe: "Code (X-Ray)",
+        shortLabelDe: "Code",
+        render: renderXrayTab,
+      },
+      {
+        id: "vars",
+        labelDe: "Variablen",
+        render: renderVarsTab,
+      },
+    ],
+    [renderStageTab, renderVarsTab, renderXrayTab],
+  );
+
+  const standaloneTabItems: readonly AdaptiveTabItem[] = useMemo(
+    () =>
+      secondaryTabs.map((t) => ({
+        id: t.id,
+        label: t.labelDe,
+        ...(t.shortLabelDe !== undefined ? { shortLabel: t.shortLabelDe } : {}),
+        ...(t.icon !== undefined ? { icon: t.icon } : {}),
+      })),
+    [secondaryTabs],
+  );
+
+  useEffect(() => {
+    if (onSecondarySlotChange === undefined) {
+      return;
+    }
+    onSecondarySlotChange({
+      tabs: secondaryTabs,
+      defaultTabId: "stage",
+      ...(focusTabRequest !== null ? { focusTab: focusTabRequest } : {}),
+    });
+  }, [focusTabRequest, onSecondarySlotChange, secondaryTabs]);
+
+  useEffect(() => {
+    if (onSecondarySlotChange === undefined) {
+      return;
+    }
+    return () => {
+      onSecondarySlotChange(null);
+    };
+  }, [onSecondarySlotChange]);
+
+  const isSplitSlot = onSecondarySlotChange !== undefined;
+
+  const editorPane = (
+    <div
+      class="oide-workspace-pane"
+      style={
+        isSplitSlot
+          ? undefined
+          : {
+              borderRight: "1px solid var(--oide-border)",
+              borderBottom: "1px solid var(--oide-border)",
+              minHeight: "260px",
+            }
+      }
+    >
+      <div
+        role="toolbar"
+        aria-label="Blöcke-Steuerung"
+        class="oide-toolbar oide-toolbar--bar"
+      >
+        <button
+          type="button"
+          class="oide-btn oide-btn--primary oide-btn--compact"
+          onClick={() => {
+            setScrubStep(null);
+            requestPanelTab("stage");
           }}
         >
-          {palette.map((item) => (
-            <button
-              key={item.labelDe}
-              type="button"
-              disabled={readOnly}
-              onClick={() => handleInsertBlock(item)}
-              style={{
-                minHeight: "40px",
-                padding: "6px 10px",
-                borderRadius: "8px",
-                border: "1px solid var(--oide-border)",
-                borderLeft: `4px solid ${item.color}`,
-                background: "var(--oide-surface-raised)",
-                color: "var(--oide-fg)",
-                fontWeight: 500,
-                fontSize: "12.5px",
-                cursor: readOnly ? "default" : "pointer",
-              }}
-            >
-              + {item.labelDe}
-            </button>
-          ))}
-        </div>
+          <PlayIcon size={13} />
+          <span>Ausführen</span>
+        </button>
 
-        {/* Editable Block Stack */}
-        <div style={{ flex: "1 1 auto", overflowY: "auto", padding: "10px", minWidth: 0, maxWidth: "100%" }}>
-          {doc.fibers.map((fiber) => (
-            <section key={fiber.id} style={{ marginBottom: "14px" }}>
-              <div
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "6px",
-                  padding: "4px 10px",
-                  marginBottom: "8px",
-                  borderRadius: "999px",
-                  background: OKABE_ITO_PALETTE.ORANGE,
-                  color: "#111827",
-                  fontWeight: 600,
-                  fontSize: "12px",
-                }}
-              >
-                {fiber.trigger === "on_start" ? (
-                  <>
-                    <PlayIcon size={11} />
-                    <span>Wenn Start geklickt</span>
-                  </>
-                ) : fiber.trigger === "on_broadcast" ? (
-                  <span>Signal „{fiber.eventName ?? ""}“</span>
-                ) : (
-                  <span>Taste „{fiber.key ?? ""}“</span>
-                )}
-              </div>
-              {fiber.blocks.length === 0 ? (
-                <p style={{ fontSize: "12.5px", color: "var(--oide-fg-muted)", margin: "4px 0" }}>
-                  Tippe oben auf einen Baustein, um ihn hinzuzufügen.
-                </p>
-              ) : (
-                fiber.blocks.map((block) => (
-                  <BlockRow
-                    key={block.id}
-                    block={block}
-                    depth={0}
-                    highlightedBlockId={highlightedBlockId}
-                    readOnly={readOnly}
-                    onMutate={handleMutateBlock}
-                    onUpdate={handleUpdateBlock}
-                    onSelect={(id) => {
-                      setScrubStep(null);
-                      setSelectedBlockId(id);
-                    }}
-                  />
-                ))
-              )}
-            </section>
+        <select
+          aria-label="Block-Vorlage auswählen"
+          class="oide-select oide-toolbar-select"
+          disabled={readOnly}
+          value={
+            BLOCKS_PRESETS.find((p) => p.document.meta?.title === doc.meta?.title)?.id ?? ""
+          }
+          onChange={(e) => {
+            if (e.currentTarget.value.length > 0) {
+              handleLoadPreset(e.currentTarget.value as BlocksPresetId);
+            }
+          }}
+        >
+          <option value="">Vorlage laden…</option>
+          {BLOCKS_PRESETS.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.labelDe}
+            </option>
           ))}
-        </div>
+        </select>
+
+        <span class="oide-toolbar-meta">
+          {doc.mode === "turtle" ? "Turtle" : "GridWorld"} · {fullRun.stepsExecuted} Schritte
+        </span>
       </div>
 
-      {/* Right Pane: Stage / X-Ray Code / Variables + Time-Travel Scrubber */}
-      <div
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          minHeight: "260px",
-          minWidth: 0,
-          maxWidth: "100%",
-          overflow: "hidden",
-        }}
-      >
+      {parsed.error !== null ? (
         <div
+          role="alert"
+          class="oide-card--error"
           style={{
-            padding: "6px 10px",
+            padding: "8px 10px",
+            fontSize: "12.5px",
             borderBottom: "1px solid var(--oide-border)",
-            background: "var(--oide-surface-raised)",
-            overflowX: "auto",
-            minWidth: 0,
-            maxWidth: "100%",
           }}
         >
-          <div
-            role="tablist"
-            aria-label="Bühne und Röntgenblick"
-            class="oide-segmented"
-            style={{ width: "max-content", minWidth: "100%" }}
+          Ungültiges Block-Dokument ({parsed.error}) — Standard-Vorlage angezeigt.
+        </div>
+      ) : null}
+
+      {/* Touch-Friendly Tap-to-Insert Palette (>= 44 px buttons) */}
+      <div
+        aria-label="Baustein-Palette (Tippen zum Einfügen)"
+        class="oide-toolbar"
+        style={{
+          borderBottom: "1px solid var(--oide-border)",
+          background: "var(--oide-surface)",
+        }}
+      >
+        {palette.map((item) => (
+          <button
+            key={item.labelDe}
+            type="button"
+            disabled={readOnly}
+            onClick={() => handleInsertBlock(item)}
+            style={{
+              minHeight: "40px",
+              padding: "6px 10px",
+              borderRadius: "8px",
+              border: "1px solid var(--oide-border)",
+              borderLeft: `4px solid ${item.color}`,
+              background: "var(--oide-surface-raised)",
+              color: "var(--oide-fg)",
+              fontWeight: 500,
+              fontSize: "12.5px",
+              cursor: readOnly ? "default" : "pointer",
+            }}
           >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={inspectorTab === "stage"}
-              class="oide-tab"
-              style={{ flex: "1 0 auto" }}
-              onClick={() => setInspectorTab("stage")}
+            + {item.labelDe}
+          </button>
+        ))}
+      </div>
+
+      {/* Editable Block Stack */}
+      <div style={{ flex: "1 1 auto", overflowY: "auto", padding: "10px", minWidth: 0, maxWidth: "100%" }}>
+        {doc.fibers.map((fiber) => (
+          <section key={fiber.id} style={{ marginBottom: "14px" }}>
+            <div
+              class="oide-status-pill"
+              style={{
+                padding: "4px 10px",
+                marginBottom: "8px",
+                background: OKABE_ITO_PALETTE.ORANGE,
+                color: "#111827",
+                fontSize: "12px",
+              }}
             >
-              <StageIcon size={13} />
-              <span>Bühne</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={inspectorTab === "xray"}
-              class="oide-tab"
-              style={{ flex: "1 0 auto" }}
-              onClick={() => setInspectorTab("xray")}
-            >
-              <span>Röntgenblick (Python/Java)</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={inspectorTab === "vars"}
-              class="oide-tab"
-              style={{ flex: "1 0 auto" }}
-              onClick={() => setInspectorTab("vars")}
-            >
-              <span>Variablen</span>
-            </button>
-          </div>
+              {fiber.trigger === "on_start" ? (
+                <>
+                  <PlayIcon size={11} />
+                  <span>Wenn Start geklickt</span>
+                </>
+              ) : fiber.trigger === "on_broadcast" ? (
+                <span>Signal „{fiber.eventName ?? ""}“</span>
+              ) : (
+                <span>Taste „{fiber.key ?? ""}“</span>
+              )}
+            </div>
+            {fiber.blocks.length === 0 ? (
+              <p class="oide-empty-state" style={{ margin: "4px 0", padding: 0 }}>
+                Tippe oben auf einen Baustein, um ihn hinzuzufügen.
+              </p>
+            ) : (
+              fiber.blocks.map((block) => (
+                <BlockRow
+                  key={block.id}
+                  block={block}
+                  depth={0}
+                  highlightedBlockId={highlightedBlockId}
+                  readOnly={readOnly}
+                  onMutate={handleMutateBlock}
+                  onUpdate={handleUpdateBlock}
+                  onSelect={(id) => {
+                    setScrubStep(null);
+                    setSelectedBlockId(id);
+                  }}
+                />
+              ))
+            )}
+          </section>
+        ))}
+      </div>
+    </div>
+  );
+
+  if (isSplitSlot) {
+    return editorPane;
+  }
+
+  return (
+    <div class="oide-workspace-pane--standalone-grid">
+      {editorPane}
+
+      {/* Standalone Backwards-Compatible Right Pane */}
+      <div class="oide-workspace-pane" style={{ minHeight: "260px" }}>
+        <div class="oide-tabbar-strip">
+          <AdaptiveTabBar
+            items={standaloneTabItems}
+            activeId={inspectorTab}
+            onSelect={(id) => setInspectorTab(id as InspectorTab)}
+            ariaLabel="Bühne und Röntgenblick"
+            variant="segmented"
+          />
         </div>
 
         <div style={{ flex: "1 1 auto", overflow: "auto", minHeight: 0, minWidth: 0, maxWidth: "100%" }}>
-          {inspectorTab === "stage" ? (
-            <StageViewport
-              packets={stagePackets}
-              showDemoPicker={false}
-              onSelectSourceAnchor={handleStageSelectAnchor}
-              ariaLabel="Kl.-6-Blöcke-Bühne"
-            />
-          ) : null}
-
-          {inspectorTab === "xray" ? (
-            <div style={{ padding: "12px", display: "flex", flexDirection: "column", gap: "10px" }}>
-              <div
-                class="oide-segmented"
-                role="group"
-                aria-label="Röntgenblick-Sprache"
-                style={{ maxWidth: "280px" }}
-              >
-                <button
-                  type="button"
-                  class="oide-tab"
-                  aria-selected={xrayLang === "python"}
-                  aria-pressed={xrayLang === "python"}
-                  style={{ flex: "1 0 auto" }}
-                  onClick={() => setXrayLang("python")}
-                >
-                  Python (Diffkurs)
-                </button>
-                <button
-                  type="button"
-                  class="oide-tab"
-                  aria-selected={xrayLang === "java"}
-                  aria-pressed={xrayLang === "java"}
-                  style={{ flex: "1 0 auto" }}
-                  onClick={() => setXrayLang("java")}
-                >
-                  Java (Sek II)
-                </button>
-              </div>
-              <div
-                class="oide-code"
-                style={{
-                  border: "1px solid var(--oide-border)",
-                  borderRadius: "8px",
-                  padding: "8px",
-                  background: "var(--oide-surface-raised)",
-                  fontSize: "13px",
-                  overflowX: "auto",
-                  minWidth: 0,
-                  maxWidth: "100%",
-                }}
-              >
-                {xrayLines.map((line, idx) => {
-                  const lineNum = idx + 1;
-                  const mappedBlockId = xrayEmission.lineToBlockId[lineNum];
-                  const isActive =
-                    highlightedBlockId !== null && mappedBlockId === highlightedBlockId;
-                  return (
-                    <div
-                      key={lineNum}
-                      onClick={() => {
-                        if (mappedBlockId !== undefined) {
-                          setScrubStep(null);
-                          setSelectedBlockId(mappedBlockId);
-                        }
-                      }}
-                      style={{
-                        display: "flex",
-                        gap: "10px",
-                        padding: "1px 6px",
-                        borderRadius: "4px",
-                        background: isActive ? "var(--oide-accent-soft)" : "transparent",
-                        cursor: mappedBlockId !== undefined ? "pointer" : "default",
-                        whiteSpace: "pre",
-                      }}
-                    >
-                      <span style={{ opacity: 0.5, minWidth: "24px", textAlign: "right" }}>
-                        {lineNum}
-                      </span>
-                      <span>{line}</span>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          ) : null}
-
-          {inspectorTab === "vars" ? (
-            <div style={{ padding: "12px", display: "flex", flexDirection: "column", gap: "12px" }}>
-              <section>
-                <h4 style={{ margin: "0 0 6px 0", fontSize: "13px" }}>
-                  Variablen (Schritt {activeStepIndex + 1})
-                </h4>
-                {activeFrame !== null && Object.keys(activeFrame.vars).length > 0 ? (
-                  <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "12.5px" }}>
-                    <thead>
-                      <tr>
-                        <th style={{ textAlign: "left", borderBottom: "1px solid var(--oide-border)", padding: "6px 8px", color: "var(--oide-fg-muted)" }}>
-                          Name
-                        </th>
-                        <th style={{ textAlign: "left", borderBottom: "1px solid var(--oide-border)", padding: "6px 8px", color: "var(--oide-fg-muted)" }}>
-                          Wert
-                        </th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {Object.entries(activeFrame.vars).map(([name, val]) => (
-                        <tr key={name}>
-                          <td class="oide-code" style={{ padding: "6px 8px", borderBottom: "1px solid var(--oide-border)" }}>
-                            {name}
-                          </td>
-                          <td class="oide-code" style={{ padding: "6px 8px", borderBottom: "1px solid var(--oide-border)" }}>
-                            {String(val)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                ) : (
-                  <p style={{ margin: 0, fontSize: "12.5px", color: "var(--oide-fg-muted)" }}>
-                    Keine Variablen gesetzt.
-                  </p>
-                )}
-              </section>
-              <section>
-                <h4 style={{ margin: "0 0 6px 0", fontSize: "13px" }}>Ausgabe (Sage-Blöcke)</h4>
-                <pre
-                  class="oide-code"
-                  style={{
-                    margin: 0,
-                    padding: "10px 12px",
-                    borderRadius: "8px",
-                    background: "var(--oide-surface-raised)",
-                    border: "1px solid var(--oide-border)",
-                    whiteSpace: "pre-wrap",
-                    overflowWrap: "anywhere",
-                    overflowX: "auto",
-                    minWidth: 0,
-                    maxWidth: "100%",
-                  }}
-                >
-                  {(activeFrame?.stdout ?? fullRun.stdout).length > 0
-                    ? (activeFrame?.stdout ?? fullRun.stdout).join("\n")
-                    : "(Keine Ausgabe)"}
-                </pre>
-              </section>
-              {fullRun.terminatedReason === "max_steps" ? (
-                <p role="status" style={{ margin: 0, color: "var(--oide-warning)", fontSize: "12.5px" }}>
-                  Hinweis: Maximale Schrittzahl (2000) erreicht — Programm sicher angehalten.
-                </p>
-              ) : null}
-            </div>
-          ) : null}
-        </div>
-
-        {/* Synchronized Blocks Time-Travel Footer */}
-        <div
-          role="toolbar"
-          aria-label="Zeitreise-Steuerung für Blöcke"
-          style={{
-            display: "flex",
-            flexWrap: "nowrap",
-            alignItems: "center",
-            gap: "6px",
-            padding: "6px 10px",
-            borderTop: "1px solid var(--oide-border)",
-            background: "var(--oide-surface-raised)",
-            fontSize: "12px",
-            overflowX: "auto",
-            minWidth: 0,
-            maxWidth: "100%",
-          }}
-        >
-          <button
-            type="button"
-            class="oide-btn oide-btn--compact"
-            aria-label="Einen Block-Schritt zurück"
-            disabled={activeStepIndex <= 0}
-            onClick={() => setScrubStep(Math.max(0, activeStepIndex - 1))}
-          >
-            <StepBackIcon size={13} />
-            <span>Zurück</span>
-          </button>
-          <button
-            type="button"
-            class="oide-btn oide-btn--compact"
-            aria-label="Einen Block-Schritt vor"
-            disabled={activeStepIndex >= fullRun.trace.length - 1}
-            onClick={() =>
-              setScrubStep(Math.min(fullRun.trace.length - 1, activeStepIndex + 1))
-            }
-          >
-            <span>Vor</span>
-            <StepForwardIcon size={13} />
-          </button>
-          <input
-            type="range"
-            aria-label="Block-Zeitreise"
-            min={0}
-            max={Math.max(0, fullRun.trace.length - 1)}
-            value={Math.max(0, activeStepIndex)}
-            disabled={fullRun.trace.length === 0}
-            onInput={(e) => setScrubStep(Number(e.currentTarget.value))}
-            style={{ flex: "1 1 100px", minWidth: "80px" }}
-          />
-          <span class="oide-code" style={{ whiteSpace: "nowrap", color: "var(--oide-fg-muted)" }}>
-            {fullRun.trace.length === 0 ? 0 : activeStepIndex + 1} / {fullRun.trace.length}
-          </span>
+          {inspectorTab === "stage" ? renderStageTab() : null}
+          {inspectorTab === "xray" ? renderXrayTab() : null}
+          {inspectorTab === "vars" ? renderVarsTab() : null}
         </div>
       </div>
     </div>

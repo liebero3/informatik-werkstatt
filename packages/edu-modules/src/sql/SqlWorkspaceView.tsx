@@ -4,12 +4,17 @@ import { checkSqlProfile, type SqlProfile } from "@oide/sql-engine/profile";
 import type { ErSchemaModel, SqlRow } from "@oide/sql-engine/schema";
 import type { QueryStepSnapshot } from "@oide/sql-engine/stepper";
 import {
+  AdaptiveTabBar,
   CodeEditorCm6,
   formatRunTooltipDe,
   isRunShortcutEvent,
   PlayIcon,
   RUN_SHORTCUT_ARIA,
+  type AdaptiveTabItem,
   type CodeEditorApi,
+  type WorkbenchInspectorTab,
+  type WorkbenchSecondarySlotPayload,
+  type WorkbenchSecondaryTabFocusRequest,
 } from "@oide/ui";
 import { ErDiagram } from "./ErDiagram.js";
 import { QueryStepperPanel } from "./QueryStepperPanel.js";
@@ -49,6 +54,8 @@ export interface SqlWorkspaceViewProps {
     readonly profile: SqlProfile;
   }) => Promise<SqlExecuteResponse>;
   readonly onEditorReady?: (api: CodeEditorApi) => void;
+  /** Optional WorkbenchShell split-slot callback to project Result/Schema/Stepper into Zone D. */
+  readonly onSecondarySlotChange?: (payload: WorkbenchSecondarySlotPayload | null) => void;
 }
 
 export interface SqlResultNotice {
@@ -121,9 +128,21 @@ export function SqlWorkspaceView({
   onChange,
   onExecute,
   onEditorReady,
+  onSecondarySlotChange,
 }: SqlWorkspaceViewProps) {
   const [profile, setProfile] = useState<SqlProfile>(initialProfile);
   const [activeTab, setActiveTab] = useState<"result" | "er" | "stepper">(defaultTab);
+  const focusSeqRef = useRef<number>(0);
+  const [focusTabRequest, setFocusTabRequest] =
+    useState<WorkbenchSecondaryTabFocusRequest | null>(null);
+  const requestPanelTab = useCallback(
+    (tab: "result" | "er" | "stepper", revealOnCompact = true) => {
+      setActiveTab(tab);
+      focusSeqRef.current += 1;
+      setFocusTabRequest({ tabId: tab, seq: focusSeqRef.current, revealOnCompact });
+    },
+    [],
+  );
   const [running, setRunning] = useState<boolean>(false);
   const [networkError, setNetworkError] = useState<string | null>(null);
   const [response, setResponse] = useState<SqlExecuteResponse | null>(null);
@@ -186,9 +205,10 @@ export function SqlWorkspaceView({
   const runTooltip = useMemo(() => formatRunTooltipDe("Ausführen"), []);
   const handleRunQuery = useCallback(() => {
     if (!running) {
+      requestPanelTab("result");
       void runQuery(value);
     }
-  }, [runQuery, running, value]);
+  }, [requestPanelTab, runQuery, running, value]);
 
   const sqlNotice = useMemo(
     () =>
@@ -204,41 +224,178 @@ export function SqlWorkspaceView({
     [examMode, response],
   );
 
+  const renderResultTab = useCallback(
+    () => (
+      <div class="oide-stack">
+        {networkError !== null ? (
+          <div role="alert" class="oide-card oide-card--error">
+            {networkError}
+          </div>
+        ) : null}
+
+        {response?.result.error !== undefined ? (
+          <div role="alert" class="oide-card oide-card--error oide-code">
+            {response.result.error}
+          </div>
+        ) : null}
+
+        {response === null ? (
+          <p class="oide-empty-state" style={{ margin: 0, padding: 0 }}>
+            Klicke auf „Ausführen“, um deine SQL-Abfrage isoliert gegen die Schuldatenbank (Instahub) auszuführen.
+          </p>
+        ) : response.result.columns.length > 0 ? (
+          <>
+            <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
+              {response.result.rowCount} {response.result.rowCount === 1 ? "Zeile" : "Zeilen"}
+              {response.result.truncated ? " (Ausgabe gekürzt)" : ""}
+            </div>
+            <div class="oide-table-wrap">
+              <table aria-label="SQL-Ergebnistabelle" class="oide-table oide-code">
+                <thead>
+                  <tr>
+                    {response.result.columns.map((col) => (
+                      <th key={col} scope="col">
+                        {col}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {response.result.rows.length === 0 && sqlNotice?.kind === "empty_rows" ? (
+                    <tr>
+                      <td
+                        colSpan={response.result.columns.length}
+                        style={{
+                          padding: "12px 10px",
+                          fontFamily: "var(--oide-font-sans)",
+                          fontSize: "13px",
+                          color: "var(--oide-fg)",
+                          background: "var(--oide-success-soft)",
+                        }}
+                      >
+                        <div style={{ fontWeight: 500 }}>{sqlNotice.message}</div>
+                        {sqlNotice.hint !== undefined ? (
+                          <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)", marginTop: "4px" }}>
+                            {sqlNotice.hint}
+                          </div>
+                        ) : null}
+                      </td>
+                    </tr>
+                  ) : (
+                    response.result.rows.map((row, idx) => (
+                      <tr key={idx}>
+                        {response.result.columns.map((col) => {
+                          const val = row[col];
+                          const isNull = val === null || val === undefined;
+                          return (
+                            <td
+                              key={col}
+                              style={{
+                                color: isNull ? "var(--oide-fg-muted)" : "var(--oide-fg)",
+                                fontStyle: isNull ? "italic" : "normal",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {formatSqlCell(val)}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </>
+        ) : sqlNotice !== null ? (
+          <div
+            role="status"
+            class={`oide-card${sqlNotice.kind === "dml_ok" ? " oide-card--ok" : ""}`}
+          >
+            {sqlNotice.message}
+          </div>
+        ) : null}
+      </div>
+    ),
+    [networkError, response, sqlNotice],
+  );
+
+  const renderErTab = useCallback(() => <ErDiagram schema={schema} />, [schema]);
+  const renderStepperTab = useCallback(() => <QueryStepperPanel steps={steps} />, [steps]);
+
+  const secondaryTabs: readonly WorkbenchInspectorTab[] = useMemo(
+    () => [
+      {
+        id: "result",
+        labelDe: "Ergebnis",
+        render: renderResultTab,
+      },
+      {
+        id: "er",
+        labelDe: "Schema (ER)",
+        shortLabelDe: "Schema",
+        ...(schema.tables.length > 0 ? { badgeCount: schema.tables.length } : {}),
+        render: renderErTab,
+      },
+      {
+        id: "stepper",
+        labelDe: "Query-Stepper",
+        shortLabelDe: "Stepper",
+        ...(steps.length > 0 ? { badgeCount: steps.length } : {}),
+        render: renderStepperTab,
+      },
+    ],
+    [renderErTab, renderResultTab, renderStepperTab, schema.tables.length, steps.length],
+  );
+
+  const standaloneTabItems: readonly AdaptiveTabItem[] = useMemo(
+    () =>
+      secondaryTabs.map((t) => ({
+        id: t.id,
+        label: t.labelDe,
+        ...(t.shortLabelDe !== undefined ? { shortLabel: t.shortLabelDe } : {}),
+        ...(t.badgeCount !== undefined ? { badgeCount: t.badgeCount } : {}),
+      })),
+    [secondaryTabs],
+  );
+
+  useEffect(() => {
+    if (onSecondarySlotChange === undefined) {
+      return;
+    }
+    onSecondarySlotChange({
+      tabs: secondaryTabs,
+      defaultTabId: defaultTab,
+      ...(focusTabRequest !== null ? { focusTab: focusTabRequest } : {}),
+    });
+  }, [defaultTab, focusTabRequest, onSecondarySlotChange, secondaryTabs]);
+
+  useEffect(() => {
+    if (onSecondarySlotChange === undefined) {
+      return;
+    }
+    return () => {
+      onSecondarySlotChange(null);
+    };
+  }, [onSecondarySlotChange]);
+
+  const isSplitSlot = onSecondarySlotChange !== undefined;
+
   return (
     <div
+      class="oide-workspace-pane"
       onKeyDown={(e) => {
         if (isRunShortcutEvent(e)) {
           e.preventDefault();
           handleRunQuery();
         }
       }}
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        height: "100%",
-        width: "100%",
-        minHeight: 0,
-        minWidth: 0,
-        maxWidth: "100%",
-        background: "var(--oide-surface)",
-        color: "var(--oide-fg)",
-      }}
     >
       {/* SQL Control Bar — Responsive Wrap on Narrow Viewports */}
       <div
         role="toolbar"
         aria-label="SQL-Steuerung"
-        style={{
-          display: "flex",
-          flexWrap: "wrap",
-          alignItems: "center",
-          gap: "6px",
-          padding: "6px 10px",
-          borderBottom: "1px solid var(--oide-border)",
-          background: "var(--oide-surface-raised)",
-          minWidth: 0,
-          maxWidth: "100%",
-        }}
+        class="oide-toolbar oide-toolbar--bar"
       >
         <button
           type="button"
@@ -254,41 +411,33 @@ export function SqlWorkspaceView({
 
         <select
           aria-label="SQL-Profil"
-          class="oide-select"
+          class="oide-select oide-toolbar-select"
           value={profile}
           onChange={(e) => setProfile(e.currentTarget.value as SqlProfile)}
-          style={{ height: "28px", fontSize: "12px" }}
         >
           <option value="abitur-nrw">NRW-Abitur SQL</option>
           <option value="sqlite-standard">SQLite Standard</option>
         </select>
 
         {response?.durationMs !== undefined ? (
-          <span
-            style={{
-              marginLeft: "auto",
-              fontSize: "12px",
-              color: "var(--oide-fg-muted)",
-              whiteSpace: "nowrap",
-            }}
-          >
+          <span class="oide-toolbar-meta">
             {response.durationMs} ms · {schema.tables.length} Tabellen
           </span>
         ) : null}
       </div>
 
-      {/* Editor area */}
+      {/* Editor area — full height in split-slot mode, 42% in standalone embed mode */}
       <div
-        style={{
-          flex: "0 0 42%",
-          minHeight: "140px",
-          minWidth: 0,
-          maxWidth: "100%",
-          borderBottom: "1px solid var(--oide-border)",
-          overflow: "hidden",
-          display: "flex",
-          flexDirection: "column",
-        }}
+        class="oide-workspace-editor-slot"
+        style={
+          isSplitSlot
+            ? undefined
+            : {
+                flex: "0 0 42%",
+                minHeight: "140px",
+                borderBottom: "1px solid var(--oide-border)",
+              }
+        }
       >
         <CodeEditorCm6
           value={value}
@@ -311,15 +460,13 @@ export function SqlWorkspaceView({
         <div
           role="region"
           aria-label="SQL-Hinweise und Diagnosen"
+          class="oide-card--warning"
           style={{
             padding: "6px 10px",
-            borderBottom: "1px solid var(--oide-border)",
-            background: "var(--oide-warning-soft)",
+            borderTop: "1px solid var(--oide-border)",
+            borderBottom: isSplitSlot ? "none" : "1px solid var(--oide-border)",
             maxHeight: "110px",
-            minWidth: 0,
-            maxWidth: "100%",
             overflow: "auto",
-            overflowWrap: "anywhere",
             display: "flex",
             flexDirection: "column",
             gap: "4px",
@@ -333,6 +480,7 @@ export function SqlWorkspaceView({
                 <button
                   key={diag.id}
                   type="button"
+                  class="oide-diag-btn"
                   onClick={() =>
                     editorApiRef.current?.jumpToPosition(
                       textRange.startLine,
@@ -343,17 +491,6 @@ export function SqlWorkspaceView({
                       },
                     )
                   }
-                  style={{
-                    display: "block",
-                    width: "100%",
-                    textAlign: "left",
-                    padding: "2px 4px",
-                    border: "none",
-                    borderRadius: "4px",
-                    background: "transparent",
-                    color: "inherit",
-                    cursor: "pointer",
-                  }}
                 >
                   <strong>
                     [{diag.code}] {diag.severity === "error" ? "Fehler" : "Hinweis"} (Zeile{" "}
@@ -381,216 +518,26 @@ export function SqlWorkspaceView({
         </div>
       ) : null}
 
-      {/* Output Tabs — Single-Row Horizontal-Scrolling Apple-Style Segmented Control */}
-      <div
-        style={{
-          padding: "6px 10px",
-          borderBottom: "1px solid var(--oide-border)",
-          background: "var(--oide-surface-raised)",
-          overflowX: "auto",
-          minWidth: 0,
-          maxWidth: "100%",
-        }}
-      >
-        <div
-          role="tablist"
-          aria-label="SQL-Ansichten"
-          class="oide-segmented"
-          style={{ width: "max-content", minWidth: "100%" }}
-        >
-          {(
-            [
-              { id: "result", label: "Ergebnis" },
-              { id: "er", label: `ER-Diagramm (${schema.tables.length})` },
-              { id: "stepper", label: `Query-Stepper (${steps.length})` },
-            ] as const
-          ).map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={activeTab === tab.id}
-              class="oide-tab"
-              style={{ flex: "1 0 auto" }}
-              onClick={() => setActiveTab(tab.id)}
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* Tab Content */}
-      <div style={{ flex: "1 1 auto", minHeight: 0, minWidth: 0, maxWidth: "100%", overflow: "auto" }}>
-        {activeTab === "result" ? (
-          <div style={{ padding: "12px", minWidth: 0, maxWidth: "100%" }}>
-            {networkError !== null ? (
-              <div
-                role="alert"
-                style={{
-                  padding: "8px 10px",
-                  borderRadius: "6px",
-                  background: "var(--oide-danger-soft)",
-                  color: "var(--oide-danger)",
-                  marginBottom: "8px",
-                  fontSize: "0.85rem",
-                  overflowWrap: "anywhere",
-                  minWidth: 0,
-                  maxWidth: "100%",
-                }}
-              >
-                {networkError}
-              </div>
-            ) : null}
-
-            {response?.result.error !== undefined ? (
-              <div
-                role="alert"
-                style={{
-                  padding: "8px 10px",
-                  borderRadius: "6px",
-                  background: "var(--oide-danger-soft)",
-                  color: "var(--oide-danger)",
-                  marginBottom: "8px",
-                  fontFamily: "var(--oide-font-mono, monospace)",
-                  fontSize: "0.85rem",
-                  overflowWrap: "anywhere",
-                  minWidth: 0,
-                  maxWidth: "100%",
-                }}
-              >
-                {response.result.error}
-              </div>
-            ) : null}
-
-            {response === null ? (
-              <p style={{ margin: 0, color: "var(--oide-fg-muted)", fontSize: "13px" }}>
-                Klicke auf „Ausführen“, um deine SQL-Abfrage isoliert gegen die Schuldatenbank (Instahub) auszuführen.
-              </p>
-            ) : response.result.columns.length > 0 ? (
-              <>
-                <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)", marginBottom: "8px" }}>
-                  {response.result.rowCount} {response.result.rowCount === 1 ? "Zeile" : "Zeilen"}
-                  {response.result.truncated ? " (Ausgabe gekürzt)" : ""}
-                </div>
-                <div
-                  style={{
-                    overflowX: "auto",
-                    minWidth: 0,
-                    maxWidth: "100%",
-                    border: "1px solid var(--oide-border)",
-                    borderRadius: "8px",
-                  }}
-                >
-                  <table
-                    aria-label="SQL-Ergebnistabelle"
-                    style={{
-                      width: "100%",
-                      borderCollapse: "collapse",
-                      fontSize: "12.5px",
-                      fontFamily: "var(--oide-font-mono, monospace)",
-                    }}
-                  >
-                    <thead>
-                      <tr>
-                        {response.result.columns.map((col) => (
-                          <th
-                            key={col}
-                            scope="col"
-                            style={{
-                              textAlign: "left",
-                              padding: "7px 10px",
-                              borderBottom: "1px solid var(--oide-border)",
-                              background: "var(--oide-surface-raised)",
-                              color: "var(--oide-fg-muted)",
-                              fontWeight: 600,
-                              whiteSpace: "nowrap",
-                            }}
-                          >
-                            {col}
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {response.result.rows.length === 0 && sqlNotice?.kind === "empty_rows" ? (
-                        <tr>
-                          <td
-                            colSpan={response.result.columns.length}
-                            style={{
-                              padding: "12px 10px",
-                              fontFamily: "var(--oide-font-sans)",
-                              fontSize: "13px",
-                              color: "var(--oide-fg)",
-                              background: "var(--oide-success-soft)",
-                            }}
-                          >
-                            <div style={{ fontWeight: 500 }}>{sqlNotice.message}</div>
-                            {sqlNotice.hint !== undefined ? (
-                              <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)", marginTop: "4px" }}>
-                                {sqlNotice.hint}
-                              </div>
-                            ) : null}
-                          </td>
-                        </tr>
-                      ) : (
-                        response.result.rows.map((row, idx) => (
-                          <tr key={idx}>
-                            {response.result.columns.map((col) => {
-                              const val = row[col];
-                              const isNull = val === null || val === undefined;
-                              return (
-                                <td
-                                  key={col}
-                                  style={{
-                                    padding: "6px 10px",
-                                    borderBottom: "1px solid var(--oide-border)",
-                                    color: isNull ? "var(--oide-fg-muted)" : "var(--oide-fg)",
-                                    fontStyle: isNull ? "italic" : "normal",
-                                    whiteSpace: "nowrap",
-                                  }}
-                                >
-                                  {formatSqlCell(val)}
-                                </td>
-                              );
-                            })}
-                          </tr>
-                        ))
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-              </>
-            ) : sqlNotice !== null ? (
-              <div
-                role="status"
-                style={{
-                  padding: "10px 12px",
-                  borderRadius: "8px",
-                  border:
-                    sqlNotice.kind === "dml_ok"
-                      ? "1px solid var(--oide-success)"
-                      : "1px solid var(--oide-border)",
-                  background:
-                    sqlNotice.kind === "dml_ok"
-                      ? "var(--oide-success-soft)"
-                      : "var(--oide-surface-raised)",
-                  color:
-                    sqlNotice.kind === "dml_ok"
-                      ? "var(--oide-fg)"
-                      : "var(--oide-fg-muted)",
-                  fontSize: "13px",
-                }}
-              >
-                {sqlNotice.message}
-              </div>
-            ) : null}
+      {/* Standalone Backwards-Compatible Output Tabs (omitted when projected into Zone D) */}
+      {!isSplitSlot ? (
+        <>
+          <div class="oide-tabbar-strip">
+            <AdaptiveTabBar
+              items={standaloneTabItems}
+              activeId={activeTab}
+              onSelect={(id) => setActiveTab(id as "result" | "er" | "stepper")}
+              ariaLabel="SQL-Ansichten"
+              variant="segmented"
+            />
           </div>
-        ) : null}
 
-        {activeTab === "er" ? <ErDiagram schema={schema} /> : null}
-        {activeTab === "stepper" ? <QueryStepperPanel steps={steps} /> : null}
-      </div>
+          <div style={{ flex: "1 1 auto", minHeight: 0, minWidth: 0, maxWidth: "100%", overflow: "auto" }}>
+            {activeTab === "result" ? renderResultTab() : null}
+            {activeTab === "er" ? renderErTab() : null}
+            {activeTab === "stepper" ? renderStepperTab() : null}
+          </div>
+        </>
+      ) : null}
     </div>
   );
 }

@@ -93,6 +93,16 @@
     --oide-font-size: 14px;
     --oide-code-size: 13.5px;
     --oide-drawer-w: 300px;
+    --oide-editor-min-w: 480px;
+    --oide-stage-min-w: 320px;
+
+    /* Fluid Spacing Scale via clamp() (#61) */
+    --oide-space-1: clamp(4px, 0.45vw, 6px);
+    --oide-space-2: clamp(6px, 0.75vw, 10px);
+    --oide-space-3: clamp(10px, 1.1vw, 14px);
+    --oide-space-4: clamp(12px, 1.5vw, 18px);
+    --oide-pane-pad: clamp(8px, 1.1vw, 14px);
+
     --oide-radius-sm: 8px;
     --oide-radius-md: 10px;
     --oide-radius-lg: 14px;

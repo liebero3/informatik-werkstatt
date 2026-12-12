@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import type { ThemeId } from "@oide/contracts";
 import type { CommandBatchPacket, SourceAnchor } from "@oide/contracts/stage-protocol";
 import {
+  AdaptiveTabBar,
   CodeEditorCm6,
   EyeOffIcon,
   formatRunTooltipDe,
@@ -14,8 +15,12 @@ import {
   StepForwardIcon,
   StopIcon,
   TerminalIcon,
+  type AdaptiveTabItem,
   type CodeEditorApi,
   type EditorDiagnostic,
+  type WorkbenchInspectorTab,
+  type WorkbenchSecondarySlotPayload,
+  type WorkbenchSecondaryTabFocusRequest,
 } from "@oide/ui";
 import { StageViewport } from "../stage/StageViewport.js";
 import {
@@ -44,6 +49,8 @@ export interface PythonWorkspaceViewProps {
   readonly tabSize?: number;
   readonly onChange?: (nextPython: string) => void;
   readonly onEditorReady?: (api: CodeEditorApi) => void;
+  /** Optional WorkbenchShell split-slot callback to project Stage/Console/Vars/Time-Travel into Zone D. */
+  readonly onSecondarySlotChange?: (payload: WorkbenchSecondarySlotPayload | null) => void;
 }
 
 export interface PythonConsoleNotice {
@@ -140,8 +147,17 @@ export function PythonWorkspaceView({
   tabSize,
   onChange,
   onEditorReady,
+  onSecondarySlotChange,
 }: PythonWorkspaceViewProps) {
   const [activeTab, setActiveTab] = useState<PythonPanelTab>("stage");
+  const focusSeqRef = useRef<number>(0);
+  const [focusTabRequest, setFocusTabRequest] =
+    useState<WorkbenchSecondaryTabFocusRequest | null>(null);
+  const requestPanelTab = useCallback((tab: PythonPanelTab, revealOnCompact = true) => {
+    setActiveTab(tab);
+    focusSeqRef.current += 1;
+    setFocusTabRequest({ tabId: tab, seq: focusSeqRef.current, revealOnCompact });
+  }, []);
   const [selectedExample, setSelectedExample] = useState<string>("");
   const [stdout, setStdout] = useState<string>("");
   const [diagnostics, setDiagnostics] = useState<readonly PythonDiagnostic[]>([]);
@@ -252,8 +268,8 @@ export function PythonWorkspaceView({
     setTraceFrames([]);
     setTraceIndex(-1);
     setExitStatus("cancelled");
-    setActiveTab("console");
-  }, []);
+    requestPanelTab("console");
+  }, [requestPanelTab]);
 
   // Listen for Escape on `window` ONLY while a run is active so blurred/disabled
   // buttons never swallow Escape, while leaving CodeMirror Esc->Tab untouched when idle.
@@ -311,7 +327,7 @@ export function PythonWorkspaceView({
             },
           ]);
           setDiagnosticsSource(sourceToRun);
-          setActiveTab("console");
+          requestPanelTab("console");
           return;
         }
 
@@ -334,14 +350,14 @@ export function PythonWorkspaceView({
         }
 
         if (res.diagnostics.length > 0) {
-          setActiveTab("console");
+          requestPanelTab("console");
         } else if (res.stagePackets.length > 0) {
-          setActiveTab("stage");
+          requestPanelTab("stage");
         } else {
-          setActiveTab("console");
+          requestPanelTab("console");
         }
       });
-  }, []);
+  }, [requestPanelTab]);
 
   const activeFrame: PythonTraceFrame | null =
     traceIndex >= 0 && traceIndex < traceFrames.length ? traceFrames[traceIndex]! : null;
@@ -379,8 +395,220 @@ export function PythonWorkspaceView({
     [activeDiagnostics.length, activeFrame, displayedStdout, examMode, exitStatus, stagePackets.length],
   );
 
+  const renderStageTab = useCallback(
+    () => (
+      <div class="oide-workspace-pane">
+        {selectedAnchor !== null ? (
+          <div class="oide-toolbar oide-toolbar--bar oide-code" style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
+            Markiert: Zeile {selectedAnchor.line}
+          </div>
+        ) : null}
+        <div class="oide-workspace-editor-slot">
+          <StageViewport
+            packets={stagePackets}
+            showDemoPicker={false}
+            {...(activeFrame !== null ? { seekSeq: activeFrame.stageSeq } : {})}
+            onSelectSourceAnchor={(anchor) => {
+              setSelectedAnchor(anchor);
+              editorApiRef.current?.jumpToPosition(anchor.line, 1);
+            }}
+            ariaLabel="Python werkstatt-Bühne"
+          />
+        </div>
+      </div>
+    ),
+    [activeFrame, selectedAnchor, stagePackets],
+  );
+
+  const renderConsoleTab = useCallback(
+    () => (
+      <div class="oide-stack">
+        {consoleNotice !== null && consoleNotice.kind === "cancelled" ? (
+          <div role="status" class="oide-card">
+            <div>{consoleNotice.message}</div>
+          </div>
+        ) : displayedStdout.length > 0 ? (
+          <pre class="oide-code oide-console-pre">{displayedStdout}</pre>
+        ) : consoleNotice !== null ? (
+          <div
+            role="status"
+            class={`oide-card${
+              consoleNotice.kind === "empty_ok" || consoleNotice.kind === "stage_only"
+                ? " oide-card--ok"
+                : ""
+            }`}
+          >
+            <div
+              style={{
+                fontWeight:
+                  consoleNotice.kind === "empty_ok" || consoleNotice.kind === "stage_only"
+                    ? 500
+                    : 400,
+              }}
+            >
+              {consoleNotice.message}
+            </div>
+            {consoleNotice.hint !== undefined ? (
+              <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)", marginTop: "4px" }}>
+                {consoleNotice.hint}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    ),
+    [consoleNotice, displayedStdout],
+  );
+
+  const renderVariablesTab = useCallback(
+    () => (
+      <div class="oide-stack">
+        {localEntries.length === 0 ? (
+          <p class="oide-empty-state" style={{ margin: 0, padding: 0 }}>
+            Noch keine Variablen erfasst. Starte das Programm oder den Debug-Modus.
+          </p>
+        ) : (
+          <div class="oide-table-wrap">
+            <table class="oide-table">
+              <thead>
+                <tr>
+                  <th>Variable</th>
+                  <th>Wert</th>
+                </tr>
+              </thead>
+              <tbody>
+                {localEntries.map(([name, repr]) => (
+                  <tr key={name}>
+                    <td class="oide-code">{name}</td>
+                    <td class="oide-code">{repr}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    ),
+    [localEntries],
+  );
+
+  const renderTimeTravelTab = useCallback(
+    () => (
+      <div class="oide-stack">
+        {traceFrames.length === 0 ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: "8px", alignItems: "flex-start" }}>
+            <p style={{ margin: 0, fontSize: "13px", color: "var(--oide-fg-muted)" }}>
+              Starte den <strong>Debug</strong>-Modus, um jeden Ausführungsschritt rückwärts und vorwärts zu inspizieren.
+            </p>
+            <button
+              type="button"
+              class="oide-btn oide-btn--compact oide-btn--primary"
+              onClick={() => executePython(value, true)}
+            >
+              <HistoryIcon size={13} />
+              <span>Debug-Trace starten</span>
+            </button>
+          </div>
+        ) : (
+          <>
+            <div style={{ fontSize: "13px", color: "var(--oide-fg-muted)" }}>
+              Aktueller Schritt:{" "}
+              <strong style={{ color: "var(--oide-fg)" }}>
+                {traceIndex + 1} / {traceFrames.length}
+              </strong>
+              {activeFrame !== null ? (
+                <>
+                  {" "}
+                  · Zeile <strong style={{ color: "var(--oide-fg)" }}>{activeFrame.line}</strong>
+                </>
+              ) : null}
+            </div>
+            <div style={{ fontSize: "12.5px", color: "var(--oide-fg-muted)" }}>
+              Nutze die Zeitreise-Leiste, um Bühne, Konsole und Variablen synchron vor- und zurückzuspulen.
+            </div>
+          </>
+        )}
+      </div>
+    ),
+    [activeFrame, executePython, traceFrames.length, traceIndex, value],
+  );
+
+  const secondaryTabs: readonly WorkbenchInspectorTab[] = useMemo(
+    () => [
+      {
+        id: "stage",
+        labelDe: "Bühne",
+        icon: <StageIcon size={14} />,
+        render: renderStageTab,
+      },
+      {
+        id: "console",
+        labelDe: "Konsole",
+        icon: <TerminalIcon size={14} />,
+        ...(activeDiagnostics.length > 0 ? { badgeCount: activeDiagnostics.length } : {}),
+        render: renderConsoleTab,
+      },
+      {
+        id: "variables",
+        labelDe: "Variablen",
+        ...(localEntries.length > 0 ? { badgeCount: localEntries.length } : {}),
+        render: renderVariablesTab,
+      },
+      {
+        id: "timetravel",
+        labelDe: "Time-Travel",
+        shortLabelDe: "Debug",
+        icon: <HistoryIcon size={14} />,
+        render: renderTimeTravelTab,
+      },
+    ],
+    [
+      activeDiagnostics.length,
+      localEntries.length,
+      renderConsoleTab,
+      renderStageTab,
+      renderTimeTravelTab,
+      renderVariablesTab,
+    ],
+  );
+
+  const standaloneTabItems: readonly AdaptiveTabItem[] = useMemo(
+    () =>
+      secondaryTabs.map((t) => ({
+        id: t.id,
+        label: t.labelDe,
+        ...(t.shortLabelDe !== undefined ? { shortLabel: t.shortLabelDe } : {}),
+        ...(t.icon !== undefined ? { icon: t.icon } : {}),
+        ...(t.badgeCount !== undefined ? { badgeCount: t.badgeCount } : {}),
+      })),
+    [secondaryTabs],
+  );
+
+  useEffect(() => {
+    if (onSecondarySlotChange === undefined) {
+      return;
+    }
+    onSecondarySlotChange({
+      tabs: secondaryTabs,
+      defaultTabId: "stage",
+      ...(focusTabRequest !== null ? { focusTab: focusTabRequest } : {}),
+    });
+  }, [focusTabRequest, onSecondarySlotChange, secondaryTabs]);
+
+  useEffect(() => {
+    if (onSecondarySlotChange === undefined) {
+      return;
+    }
+    return () => {
+      onSecondarySlotChange(null);
+    };
+  }, [onSecondarySlotChange]);
+
+  const isSplitSlot = onSecondarySlotChange !== undefined;
+
   return (
     <div
+      class="oide-workspace-pane"
       onKeyDown={(e) => {
         if (isRunShortcutEvent(e)) {
           e.preventDefault();
@@ -388,33 +616,12 @@ export function PythonWorkspaceView({
           handleRunOrStop();
         }
       }}
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        height: "100%",
-        width: "100%",
-        minHeight: "360px",
-        minWidth: 0,
-        maxWidth: "100%",
-        background: "var(--oide-surface)",
-        color: "var(--oide-fg)",
-      }}
     >
       {/* Top Action Bar — Responsive Wrap on Narrow Viewports */}
       <div
         role="toolbar"
         aria-label="Python-Werkzeugleiste"
-        style={{
-          display: "flex",
-          flexWrap: "wrap",
-          alignItems: "center",
-          gap: "6px",
-          padding: "6px 10px",
-          borderBottom: "1px solid var(--oide-border)",
-          background: "var(--oide-surface-raised)",
-          minWidth: 0,
-          maxWidth: "100%",
-        }}
+        class="oide-toolbar oide-toolbar--bar"
       >
         {showRunningUi ? (
           <button
@@ -452,14 +659,9 @@ export function PythonWorkspaceView({
 
         <select
           aria-label="Python-Beispiel laden"
-          class="oide-select"
+          class="oide-select oide-toolbar-select"
           value={selectedExample}
           disabled={readOnly}
-          style={{
-            height: "28px",
-            fontSize: "12px",
-            maxWidth: "180px",
-          }}
           onChange={(e) => {
             const id = e.currentTarget.value as PythonStarterExampleId;
             setSelectedExample(id);
@@ -484,21 +686,7 @@ export function PythonWorkspaceView({
         </select>
 
         {optOutActive ? (
-          <span
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: "4px",
-              padding: "2px 8px",
-              borderRadius: "999px",
-              fontSize: "11.5px",
-              background: "var(--oide-accent-soft)",
-              color: "var(--oide-accent)",
-              fontWeight: 600,
-              whiteSpace: "nowrap",
-              flexShrink: 0,
-            }}
-          >
+          <span class="oide-status-pill oide-status-pill--accent">
             <EyeOffIcon size={12} />
             <span>Beamer-Schutz</span>
           </span>
@@ -507,29 +695,11 @@ export function PythonWorkspaceView({
         <span
           role={showRunningUi ? "status" : undefined}
           aria-live={showRunningUi ? "polite" : undefined}
-          style={{
-            marginLeft: "auto",
-            display: "inline-flex",
-            alignItems: "center",
-            gap: "6px",
-            fontSize: "12px",
-            color: "var(--oide-fg-muted)",
-            fontVariantNumeric: "tabular-nums",
-            whiteSpace: "nowrap",
-            flexShrink: 0,
-          }}
+          class="oide-toolbar-meta"
         >
           {showRunningUi ? (
             <>
-              <span
-                aria-hidden="true"
-                style={{
-                  width: "7px",
-                  height: "7px",
-                  borderRadius: "999px",
-                  background: "var(--oide-accent)",
-                }}
-              />
+              <span aria-hidden="true" class="oide-running-dot" />
               <span>Läuft… {formatElapsedDe(elapsedMs)}</span>
             </>
           ) : (
@@ -545,15 +715,12 @@ export function PythonWorkspaceView({
       {exitStatus !== "cancelled" && (hasAlert || activeDiagnostics.length > 0) ? (
         <div
           role="alert"
+          class="oide-card--error"
           style={{
             padding: "8px 12px",
             borderBottom: "1px solid var(--oide-border)",
-            background: "var(--oide-danger-soft)",
-            color: "var(--oide-danger)",
             fontSize: "13px",
             overflowWrap: "anywhere",
-            minWidth: 0,
-            maxWidth: "100%",
           }}
         >
           <strong>{exitStatusLabelDe(exitStatus)}:</strong>{" "}
@@ -572,20 +739,8 @@ export function PythonWorkspaceView({
                 <li key={`py-diag-${d.line}-${d.col}-${idx}`}>
                   <button
                     type="button"
+                    class="oide-diag-btn"
                     onClick={() => editorApiRef.current?.jumpToPosition(d.line, d.col)}
-                    style={{
-                      display: "block",
-                      width: "100%",
-                      textAlign: "left",
-                      padding: "2px 4px",
-                      border: "none",
-                      borderRadius: "4px",
-                      background: "transparent",
-                      color: "inherit",
-                      cursor: "pointer",
-                      textDecoration: "underline",
-                      textUnderlineOffset: "2px",
-                    }}
                   >
                     Zeile {d.line}, Spalte {d.col}: {d.messageDe}
                   </button>
@@ -603,19 +758,8 @@ export function PythonWorkspaceView({
         <div
           role="toolbar"
           aria-label="Python Zeitreise-Steuerung"
-          style={{
-            display: "flex",
-            flexWrap: "nowrap",
-            alignItems: "center",
-            gap: "6px",
-            padding: "6px 10px",
-            borderBottom: "1px solid var(--oide-border)",
-            background: "var(--oide-surface-raised)",
-            fontSize: "12px",
-            overflowX: "auto",
-            minWidth: 0,
-            maxWidth: "100%",
-          }}
+          class="oide-toolbar oide-toolbar--bar"
+          style={{ fontSize: "12px" }}
         >
           <button
             type="button"
@@ -671,31 +815,9 @@ export function PythonWorkspaceView({
         </div>
       ) : null}
 
-      {/* Main Split: Code Editor + Live Stage / Console / Variables / Time-Travel */}
-      <div
-        style={{
-          flex: "1 1 auto",
-          display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 300px), 1fr))",
-          minHeight: 0,
-          minWidth: 0,
-          maxWidth: "100%",
-          overflow: "auto",
-        }}
-      >
-        {/* Left: Code Editor */}
-        <div
-          style={{
-            borderRight: "1px solid var(--oide-border)",
-            borderBottom: "1px solid var(--oide-border)",
-            minHeight: "200px",
-            minWidth: 0,
-            maxWidth: "100%",
-            overflow: "hidden",
-            display: "flex",
-            flexDirection: "column",
-          }}
-        >
+      {/* Split-Slot Mode: Full-Height Editor in Zone C (Secondary tabs projected into Zone D) */}
+      {isSplitSlot ? (
+        <div class="oide-workspace-editor-slot">
           <CodeEditorCm6
             value={value}
             theme={theme}
@@ -710,311 +832,52 @@ export function PythonWorkspaceView({
             onEditorReady={handleEditorReady}
           />
         </div>
-
-        {/* Right: Stage / Console / Variables / Time-Travel Inspector */}
-        <div
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            minHeight: "220px",
-            minWidth: 0,
-            maxWidth: "100%",
-            overflow: "hidden",
-          }}
-        >
+      ) : (
+        /* Standalone Backwards-Compatible Layout */
+        <div class="oide-workspace-pane--standalone-grid" style={{ flex: "1 1 auto", minHeight: 0 }}>
           <div
+            class="oide-workspace-editor-slot"
             style={{
-              padding: "6px 10px",
+              borderRight: "1px solid var(--oide-border)",
               borderBottom: "1px solid var(--oide-border)",
-              background: "var(--oide-surface-raised)",
-              overflowX: "auto",
-              minWidth: 0,
-              maxWidth: "100%",
+              minHeight: "200px",
             }}
           >
-            <div
-              role="tablist"
-              aria-label="Python Ausgabe-Ansichten"
-              class="oide-segmented"
-              style={{ width: "max-content", minWidth: "100%" }}
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === "stage"}
-                class="oide-tab"
-                style={{ flex: "1 0 auto" }}
-                onClick={() => setActiveTab("stage")}
-              >
-                <StageIcon size={13} />
-                <span>Bühne</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === "console"}
-                class="oide-tab"
-                style={{ flex: "1 0 auto" }}
-                onClick={() => setActiveTab("console")}
-              >
-                <TerminalIcon size={13} />
-                <span>Konsole</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === "variables"}
-                class="oide-tab"
-                style={{ flex: "1 0 auto" }}
-                onClick={() => setActiveTab("variables")}
-              >
-                <span>Variablen ({localEntries.length})</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === "timetravel"}
-                class="oide-tab"
-                style={{ flex: "1 0 auto" }}
-                onClick={() => setActiveTab("timetravel")}
-              >
-                <HistoryIcon size={13} />
-                <span>Time-Travel</span>
-              </button>
-            </div>
+            <CodeEditorCm6
+              value={value}
+              theme={theme}
+              language="python"
+              readOnly={readOnly}
+              diagnostics={editorDiagnostics}
+              {...(fontSizePx !== undefined ? { fontSizePx } : {})}
+              {...(wordWrap !== undefined ? { wordWrap } : {})}
+              {...(tabSize !== undefined ? { tabSize } : {})}
+              onRunShortcut={handleRunOrStop}
+              onChange={(next) => onChange?.(next)}
+              onEditorReady={handleEditorReady}
+            />
           </div>
 
-          {selectedAnchor !== null ? (
-            <div
-              class="oide-code"
-              style={{
-                padding: "4px 10px",
-                fontSize: "12px",
-                color: "var(--oide-fg-muted)",
-                borderBottom: "1px solid var(--oide-border)",
-                background: "var(--oide-surface-raised)",
-              }}
-            >
-              Markiert: Zeile {selectedAnchor.line}
-            </div>
-          ) : null}
-
-          <div style={{ flex: "1 1 auto", minHeight: 0, minWidth: 0, maxWidth: "100%", overflow: "auto" }}>
-            {activeTab === "stage" ? (
-              <StageViewport
-                packets={stagePackets}
-                showDemoPicker={false}
-                {...(activeFrame !== null ? { seekSeq: activeFrame.stageSeq } : {})}
-                onSelectSourceAnchor={(anchor) => {
-                  setSelectedAnchor(anchor);
-                  editorApiRef.current?.jumpToPosition(anchor.line, 1);
-                }}
-                ariaLabel="Python werkstatt-Bühne"
+          <div class="oide-workspace-pane" style={{ minHeight: "220px" }}>
+            <div class="oide-tabbar-strip">
+              <AdaptiveTabBar
+                items={standaloneTabItems}
+                activeId={activeTab}
+                onSelect={(id) => setActiveTab(id as PythonPanelTab)}
+                ariaLabel="Python Ausgabe-Ansichten"
+                variant="segmented"
               />
-            ) : null}
+            </div>
 
-            {activeTab === "console" ? (
-              <div style={{ padding: "12px", minWidth: 0, maxWidth: "100%" }}>
-                {consoleNotice !== null && consoleNotice.kind === "cancelled" ? (
-                  <div
-                    role="status"
-                    style={{
-                      padding: "10px 12px",
-                      borderRadius: "8px",
-                      border: "1px solid var(--oide-border)",
-                      background: "var(--oide-surface-raised)",
-                      color: "var(--oide-fg-muted)",
-                      fontSize: "13px",
-                      lineHeight: 1.5,
-                      minWidth: 0,
-                      maxWidth: "100%",
-                    }}
-                  >
-                    <div>{consoleNotice.message}</div>
-                  </div>
-                ) : displayedStdout.length > 0 ? (
-                  <pre
-                    class="oide-code"
-                    style={{
-                      margin: 0,
-                      padding: "10px 12px",
-                      borderRadius: "8px",
-                      border: "1px solid var(--oide-border)",
-                      background: "var(--oide-surface-raised)",
-                      whiteSpace: "pre-wrap",
-                      overflowWrap: "anywhere",
-                      overflowX: "auto",
-                      minWidth: 0,
-                      maxWidth: "100%",
-                      fontSize: "13px",
-                      lineHeight: 1.5,
-                    }}
-                  >
-                    {displayedStdout}
-                  </pre>
-                ) : consoleNotice !== null ? (
-                  <div
-                    role="status"
-                    style={{
-                      padding: "10px 12px",
-                      borderRadius: "8px",
-                      border:
-                        consoleNotice.kind === "empty_ok" || consoleNotice.kind === "stage_only"
-                          ? "1px solid var(--oide-success)"
-                          : "1px solid var(--oide-border)",
-                      background:
-                        consoleNotice.kind === "empty_ok" || consoleNotice.kind === "stage_only"
-                          ? "var(--oide-success-soft)"
-                          : "var(--oide-surface-raised)",
-                      color:
-                        consoleNotice.kind === "empty_ok" || consoleNotice.kind === "stage_only"
-                          ? "var(--oide-fg)"
-                          : "var(--oide-fg-muted)",
-                      fontSize: "13px",
-                      lineHeight: 1.5,
-                      minWidth: 0,
-                      maxWidth: "100%",
-                    }}
-                  >
-                    <div
-                      style={{
-                        fontWeight:
-                          consoleNotice.kind === "empty_ok" || consoleNotice.kind === "stage_only"
-                            ? 500
-                            : 400,
-                      }}
-                    >
-                      {consoleNotice.message}
-                    </div>
-                    {consoleNotice.hint !== undefined ? (
-                      <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)", marginTop: "4px" }}>
-                        {consoleNotice.hint}
-                      </div>
-                    ) : null}
-                  </div>
-                ) : null}
-              </div>
-            ) : null}
-
-            {activeTab === "variables" ? (
-              <div style={{ padding: "12px" }}>
-                {localEntries.length === 0 ? (
-                  <p style={{ margin: 0, fontSize: "13px", color: "var(--oide-fg-muted)" }}>
-                    Noch keine Variablen erfasst. Starte das Programm oder den Debug-Modus.
-                  </p>
-                ) : (
-                  <div
-                    style={{
-                      overflowX: "auto",
-                      minWidth: 0,
-                      maxWidth: "100%",
-                      border: "1px solid var(--oide-border)",
-                      borderRadius: "8px",
-                    }}
-                  >
-                    <table
-                      style={{
-                        width: "100%",
-                        borderCollapse: "collapse",
-                        fontSize: "12.5px",
-                      }}
-                    >
-                      <thead>
-                        <tr>
-                          <th
-                            style={{
-                              textAlign: "left",
-                              padding: "6px 10px",
-                              borderBottom: "1px solid var(--oide-border)",
-                              background: "var(--oide-surface-raised)",
-                              color: "var(--oide-fg-muted)",
-                            }}
-                          >
-                            Variable
-                          </th>
-                          <th
-                            style={{
-                              textAlign: "left",
-                              padding: "6px 10px",
-                              borderBottom: "1px solid var(--oide-border)",
-                              background: "var(--oide-surface-raised)",
-                              color: "var(--oide-fg-muted)",
-                            }}
-                          >
-                            Wert
-                          </th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {localEntries.map(([name, repr]) => (
-                          <tr key={name}>
-                            <td
-                              class="oide-code"
-                              style={{
-                                padding: "6px 10px",
-                                borderBottom: "1px solid var(--oide-border)",
-                              }}
-                            >
-                              {name}
-                            </td>
-                            <td
-                              class="oide-code"
-                              style={{
-                                padding: "6px 10px",
-                                borderBottom: "1px solid var(--oide-border)",
-                              }}
-                            >
-                              {repr}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
-            ) : null}
-
-            {activeTab === "timetravel" ? (
-              <div style={{ padding: "12px", display: "flex", flexDirection: "column", gap: "10px" }}>
-                {traceFrames.length === 0 ? (
-                  <div style={{ display: "flex", flexDirection: "column", gap: "8px", alignItems: "flex-start" }}>
-                    <p style={{ margin: 0, fontSize: "13px", color: "var(--oide-fg-muted)" }}>
-                      Starte den <strong>Debug</strong>-Modus, um jeden Ausführungsschritt rückwärts und vorwärts zu inspizieren.
-                    </p>
-                    <button
-                      type="button"
-                      class="oide-btn oide-btn--compact oide-btn--primary"
-                      onClick={() => executePython(value, true)}
-                    >
-                      <HistoryIcon size={13} />
-                      <span>Debug-Trace starten</span>
-                    </button>
-                  </div>
-                ) : (
-                  <>
-                    <div style={{ fontSize: "13px", color: "var(--oide-fg-muted)" }}>
-                      Aktueller Schritt:{" "}
-                      <strong style={{ color: "var(--oide-fg)" }}>
-                        {traceIndex + 1} / {traceFrames.length}
-                      </strong>
-                      {activeFrame !== null ? (
-                        <>
-                          {" "}
-                          · Zeile <strong style={{ color: "var(--oide-fg)" }}>{activeFrame.line}</strong>
-                        </>
-                      ) : null}
-                    </div>
-                    <div style={{ fontSize: "12.5px", color: "var(--oide-fg-muted)" }}>
-                      Nutze die Zeitreise-Leiste oben, um Bühne, Konsole und Variablen synchron vor- und zurückzuspulen.
-                    </div>
-                  </>
-                )}
-              </div>
-            ) : null}
+            <div style={{ flex: "1 1 auto", minHeight: 0, minWidth: 0, maxWidth: "100%", overflow: "auto" }}>
+              {activeTab === "stage" ? renderStageTab() : null}
+              {activeTab === "console" ? renderConsoleTab() : null}
+              {activeTab === "variables" ? renderVariablesTab() : null}
+              {activeTab === "timetravel" ? renderTimeTravelTab() : null}
+            </div>
           </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }
