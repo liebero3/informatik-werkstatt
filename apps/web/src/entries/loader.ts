@@ -1,0 +1,281 @@
+/**
+ * `<oide-embed>` — Zero-dependency (~2 KB gzip) Web Component for Zone 3 embeds.
+ *
+ * Security invariants:
+ * - Zero `innerHTML`, zero `eval`, zero third-party dependencies.
+ * - Strict `targetOrigin` & `event.source === iframe.contentWindow` validation
+ *   implementing `@oide/embed-protocol` v1 (`protocolVersion: "2.0"`).
+ * - Lazy-loads iframe via `IntersectionObserver` by default (`lazy !== "false"`).
+ */
+
+const PROTOCOL_VERSION = "2.0";
+const VALID_MODULES = new Set([
+  "java",
+  "sql",
+  "struktogramm",
+  "automata",
+  "python",
+  "web",
+  "blocks",
+]);
+const VALID_THEMES = new Set(["light", "dark", "high-contrast"]);
+
+export function normalizeEmbedModule(raw: string | null | undefined): string {
+  const m = (raw ?? "").trim().toLowerCase();
+  return VALID_MODULES.has(m) ? m : "python";
+}
+
+export function normalizeEmbedTheme(
+  raw: string | null | undefined,
+): "light" | "dark" | "high-contrast" | null {
+  const t = (raw ?? "").trim().toLowerCase();
+  return VALID_THEMES.has(t)
+    ? (t as "light" | "dark" | "high-contrast")
+    : null;
+}
+
+export function normalizeEmbedHeight(raw: string | null | undefined): string {
+  if (!raw) return "420px";
+  const match = /^(\d{2,4})(?:px)?$/i.exec(raw.trim());
+  if (!match) return "420px";
+  const px = Math.min(2400, Math.max(120, Number.parseInt(match[1]!, 10)));
+  return `${px}px`;
+}
+
+export function normalizeEmbedOrigin(
+  raw: string | null | undefined,
+  fallbackOrigin: string,
+): string {
+  const candidate = (raw ?? "").trim();
+  if (candidate.length > 0) {
+    try {
+      const u = new URL(candidate);
+      if (u.protocol === "https:" || u.protocol === "http:") {
+        return u.origin;
+      }
+    } catch {
+      // fall through
+    }
+  }
+  return fallbackOrigin;
+}
+
+export function defaultFilePathForModule(moduleKind: string): string {
+  switch (moduleKind) {
+    case "java":
+      return "Main.java";
+    case "sql":
+      return "query.sql";
+    case "web":
+      return "index.html";
+    case "struktogramm":
+      return "diagram.json";
+    case "automata":
+      return "automaton.json";
+    case "blocks":
+      return "blocks.json";
+    default:
+      return "main.py";
+  }
+}
+
+export function encodeInlineCodeState(
+  moduleKind: string,
+  code: string,
+): string {
+  const payload = JSON.stringify({
+    m: moduleKind,
+    f: [{ p: defaultFilePathForModule(moduleKind), c: code }],
+  });
+  const bytes = new TextEncoder().encode(payload);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    bin += String.fromCharCode(bytes[i]!);
+  }
+  const b64 = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return `v1.${b64}`;
+}
+
+export interface BuildEmbedUrlOptions {
+  readonly origin: string;
+  readonly moduleKind: string;
+  readonly parentOrigin: string;
+  readonly template?: string | null;
+  readonly theme?: string | null;
+  readonly inlineCode?: string | null;
+}
+
+export function buildEmbedIframeUrl(options: BuildEmbedUrlOptions): string {
+  const mod = normalizeEmbedModule(options.moduleKind);
+  const url = new URL(`/e/${mod}`, options.origin);
+  if (options.parentOrigin) {
+    url.searchParams.set("parentOrigin", options.parentOrigin);
+  }
+  const tpl = options.template?.trim();
+  if (tpl) {
+    url.searchParams.set("template", tpl);
+  }
+  const theme = normalizeEmbedTheme(options.theme);
+  if (theme) {
+    url.searchParams.set("theme", theme);
+  }
+  if (!tpl && options.inlineCode && options.inlineCode.length > 0) {
+    url.hash = `s=${encodeInlineCodeState(mod, options.inlineCode)}`;
+  }
+  return url.toString();
+}
+
+const BaseHTMLElement: typeof HTMLElement =
+  typeof HTMLElement !== "undefined"
+    ? HTMLElement
+    : (class {} as unknown as typeof HTMLElement);
+
+export class OideEmbedElement extends BaseHTMLElement {
+  private iframe: HTMLIFrameElement | null = null;
+  private observer: IntersectionObserver | null = null;
+  private targetOrigin = "";
+  private inlineCode: string | null = null;
+  private moduleKind = "python";
+  private onMessageBound: ((ev: MessageEvent<unknown>) => void) | null = null;
+
+  connectedCallback(): void {
+    if (this.iframe !== null) return;
+    this.moduleKind = normalizeEmbedModule(this.getAttribute("module"));
+
+    const template = this.getAttribute("template")?.trim() ?? "";
+    if (!template) {
+      const codeEl = this.querySelector("pre > code, code");
+      if (codeEl && codeEl.textContent) {
+        this.inlineCode = codeEl.textContent;
+      }
+    }
+
+    const lazyAttr = (this.getAttribute("lazy") ?? "true").trim().toLowerCase();
+    const isLazy = lazyAttr !== "false" && lazyAttr !== "0";
+
+    if (isLazy && typeof IntersectionObserver !== "undefined") {
+      this.observer = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (entry.isIntersecting) {
+              this.observer?.disconnect();
+              this.observer = null;
+              this.mountIframe();
+              break;
+            }
+          }
+        },
+        { rootMargin: "120px" },
+      );
+      this.observer.observe(this);
+    } else {
+      this.mountIframe();
+    }
+  }
+
+  disconnectedCallback(): void {
+    this.observer?.disconnect();
+    this.observer = null;
+    if (this.onMessageBound !== null) {
+      window.removeEventListener("message", this.onMessageBound);
+      this.onMessageBound = null;
+    }
+  }
+
+  private mountIframe(): void {
+    if (this.iframe !== null) return;
+
+    const fallbackOrigin =
+      typeof window !== "undefined" ? window.location.origin : "";
+    this.targetOrigin = normalizeEmbedOrigin(
+      this.getAttribute("origin") ?? this.getAttribute("src"),
+      fallbackOrigin,
+    );
+
+    const src = buildEmbedIframeUrl({
+      origin: this.targetOrigin,
+      moduleKind: this.moduleKind,
+      parentOrigin: fallbackOrigin,
+      template: this.getAttribute("template"),
+      theme: this.getAttribute("theme"),
+      inlineCode: this.inlineCode,
+    });
+
+    const iframe = document.createElement("iframe");
+    iframe.src = src;
+    iframe.title = `Informatik-Werkstatt (${this.moduleKind})`;
+    iframe.loading = "lazy";
+    iframe.setAttribute("referrerpolicy", "strict-origin-when-cross-origin");
+    iframe.style.width = "100%";
+    iframe.style.height = normalizeEmbedHeight(this.getAttribute("height"));
+    iframe.style.border = "0";
+    iframe.style.display = "block";
+
+    this.onMessageBound = (ev: MessageEvent<unknown>) => {
+      if (
+        !this.iframe ||
+        ev.source !== this.iframe.contentWindow ||
+        ev.origin !== this.targetOrigin ||
+        typeof ev.data !== "object" ||
+        ev.data === null
+      ) {
+        return;
+      }
+      const msg = ev.data as Record<string, unknown>;
+      const type = typeof msg["type"] === "string" ? msg["type"] : "";
+      if (!type.startsWith("oide:")) return;
+
+      if (type === "oide:ready") {
+        const theme = normalizeEmbedTheme(this.getAttribute("theme"));
+        if (theme) this.setTheme(theme);
+        if (!this.getAttribute("template") && this.inlineCode) {
+          this.setFiles([
+            {
+              path: defaultFilePathForModule(this.moduleKind),
+              content: this.inlineCode,
+            },
+          ]);
+        }
+      } else if (type === "oide:resize" && typeof msg["heightPx"] === "number") {
+        const h = Math.min(2400, Math.max(120, Math.round(msg["heightPx"])));
+        this.iframe.style.height = `${h}px`;
+      }
+
+      this.dispatchEvent(new CustomEvent(type, { detail: msg, bubbles: true }));
+    };
+
+    window.addEventListener("message", this.onMessageBound);
+
+    // Replace fallback <pre><code> children cleanly without innerHTML.
+    while (this.firstChild) {
+      this.removeChild(this.firstChild);
+    }
+    this.appendChild(iframe);
+    this.iframe = iframe;
+  }
+
+  private post(message: Record<string, unknown>): void {
+    if (!this.iframe?.contentWindow || !this.targetOrigin) return;
+    this.iframe.contentWindow.postMessage(message, this.targetOrigin);
+  }
+
+  setTheme(theme: "light" | "dark" | "high-contrast"): void {
+    this.post({
+      type: "oide:set-theme",
+      protocolVersion: PROTOCOL_VERSION,
+      theme,
+    });
+  }
+
+  setFiles(files: ReadonlyArray<{ readonly path: string; readonly content: string }>): void {
+    this.post({
+      type: "oide:set-files",
+      protocolVersion: PROTOCOL_VERSION,
+      files,
+    });
+  }
+}
+
+if (typeof customElements !== "undefined" && !customElements.get("oide-embed")) {
+  customElements.define("oide-embed", OideEmbedElement);
+}

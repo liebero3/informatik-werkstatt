@@ -1,0 +1,523 @@
+import { randomBytes } from "node:crypto";
+import type { CourseRole, ModuleKind } from "@oide/contracts";
+import type { DatabaseManager } from "../db/database-manager.js";
+import type { SessionService } from "../auth/session-service.js";
+
+const VALID_MODULE_KINDS: ReadonlySet<string> = new Set<ModuleKind>([
+  "java",
+  "sql",
+  "struktogramm",
+  "automata",
+  "python",
+  "web",
+  "blocks",
+]);
+
+/**
+ * Normalizes any external slug, custom parameter, or title into a clean
+ * canonical `<namespace>/<slug>` or `<slug>` string (never a numeric LMS ID).
+ */
+export function normalizeCanonicalSlug(
+  raw: string | undefined | null,
+  fallbackNamespace = "lti",
+): string | null {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  // Reject bare numeric LMS IDs so ID drift can never enter canonical slug fields.
+  if (/^\d+$/.test(trimmed)) {
+    return null;
+  }
+
+  const segments = trimmed
+    .split("/")
+    .map((seg) =>
+      seg
+        .normalize("NFKD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/[^a-z0-9._-]+/g, "-")
+        .replace(/^-+|-+$/g, ""),
+    )
+    .filter((seg) => seg.length > 0 && seg !== "." && seg !== "..");
+
+  if (segments.length === 0) {
+    return null;
+  }
+  if (segments.length === 1) {
+    return `${fallbackNamespace}/${segments[0]!}`;
+  }
+  return segments.slice(0, 3).join("/");
+}
+
+/**
+ * Maps LTI 1.3 URI roles or LTI 1.1 short/URN roles strictly to a course-local
+ * `course_memberships.role`.
+ *
+ * HARD INVARIANT:
+ * - `users.school_role` is NEVER promoted to `teacher` from an LTI launch.
+ * - `TeachingAssistant` and `ContentDeveloper` ALWAYS map to course-local `tutor`,
+ *   NEVER to `teacher`.
+ */
+export function mapLtiRolesToCourseRole(roles: readonly string[]): CourseRole {
+  let hasInstructor = false;
+  let hasTutor = false;
+
+  for (const rawRole of roles) {
+    const trimmed = rawRole.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    // Extract trailing token after '#' or ':' or '/' (e.g. ".../membership#TeachingAssistant").
+    const hashIdx = trimmed.lastIndexOf("#");
+    const slashIdx = trimmed.lastIndexOf("/");
+    const colonIdx = trimmed.lastIndexOf(":");
+    const splitIdx = Math.max(hashIdx, slashIdx, colonIdx);
+    const token = (splitIdx >= 0 ? trimmed.slice(splitIdx + 1) : trimmed)
+      .trim()
+      .toLowerCase();
+
+    if (token === "instructor" || token === "administrator") {
+      hasInstructor = true;
+    } else if (
+      token === "teachingassistant" ||
+      token === "teaching_assistant" ||
+      token === "contentdeveloper" ||
+      token === "content_developer" ||
+      token === "mentor" ||
+      token === "ta"
+    ) {
+      hasTutor = true;
+    }
+  }
+
+  if (hasInstructor) {
+    return "teacher";
+  }
+  if (hasTutor) {
+    return "tutor";
+  }
+  return "student";
+}
+
+export function normalizeModuleKind(raw: string | undefined | null): ModuleKind {
+  if (raw === undefined || raw === null) {
+    return "java";
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (VALID_MODULE_KINDS.has(normalized)) {
+    return normalized as ModuleKind;
+  }
+  if (normalized === "js" || normalized === "html" || normalized === "htmlcss") {
+    return "web";
+  }
+  if (normalized === "py") {
+    return "python";
+  }
+  if (normalized === "blockly" || normalized === "scratch") {
+    return "blocks";
+  }
+  if (normalized === "nsd" || normalized === "structogram") {
+    return "struktogramm";
+  }
+  if (normalized === "fsm" || normalized === "dea" || normalized === "nea") {
+    return "automata";
+  }
+  return "java";
+}
+
+export interface LtiPlatformRow {
+  readonly id: number;
+  readonly school_id: number;
+  readonly dock_kind: "lti13" | "lti11";
+  readonly name: string;
+  readonly issuer: string;
+  readonly client_id: string;
+  readonly deployment_id: string;
+  readonly config_json: string;
+  readonly secret_enc: string | null;
+  readonly trusted_federation: number;
+  readonly enabled: number;
+}
+
+export interface LtiLaunchResolutionInput {
+  readonly platform: LtiPlatformRow;
+  readonly dockKind: "lti13" | "lti11";
+  readonly externalSubject: string;
+  readonly externalUsername?: string;
+  readonly displayName?: string;
+  readonly firstName?: string;
+  readonly lastName?: string;
+  readonly email?: string;
+  readonly rawRoles: readonly string[];
+  readonly contextId: string;
+  readonly contextTitle?: string;
+  readonly contextLabel?: string;
+  readonly resourceLinkId?: string;
+  readonly resourceLinkTitle?: string;
+  readonly assignmentSlug?: string;
+  readonly templateSlug?: string;
+  readonly continueFromSlug?: string;
+  readonly moduleKind?: string;
+  readonly claimsJson?: Record<string, unknown>;
+}
+
+export interface LtiLaunchResolutionResult {
+  readonly userId: number;
+  readonly courseId: number;
+  readonly assignmentId: number | null;
+  readonly courseRole: CourseRole;
+  readonly exchangeCode: string;
+  readonly handoffUrl: string;
+}
+
+function currentSchoolYear(): string {
+  const now = new Date();
+  const year = now.getUTCFullYear();
+  const month = now.getUTCMonth() + 1;
+  const startYear = month >= 8 ? year : year - 1;
+  const endShort = String((startYear + 1) % 100).padStart(2, "0");
+  return `${startYear}/${endShort}`;
+}
+
+/**
+ * Resolves user identity (takeover-safe, NEVER promoting `users.school_role`),
+ * course & assignment via `dock_bindings` + canonical slugs (0 LMS columns in core tables),
+ * and mints a 30s Safari-ITP-safe one-time handoff code.
+ */
+export function resolveLtiLaunchIdentityAndBindings(
+  dbManager: DatabaseManager,
+  sessionService: SessionService,
+  input: LtiLaunchResolutionInput,
+): LtiLaunchResolutionResult {
+  const courseRole = mapLtiRolesToCourseRole(input.rawRoles);
+  const schoolId = input.platform.school_id;
+  const nowIso = new Date().toISOString();
+
+  const resolved = dbManager.writeTx((db) => {
+    // 1. Takeover-safe user resolution (Stage 1: exact external_identities match).
+    let userId: number | null = null;
+    const existingIdentity = db
+      .prepare(
+        `SELECT user_id FROM external_identities
+          WHERE provider = ? AND issuer = ? AND external_subject = ?`,
+      )
+      .get(input.dockKind, input.platform.issuer, input.externalSubject) as
+      | { user_id: number }
+      | undefined;
+
+    if (existingIdentity !== undefined) {
+      userId = existingIdentity.user_id;
+      db.prepare(
+        `UPDATE external_identities
+            SET last_login_at = ?, claims_json = ?
+          WHERE provider = ? AND issuer = ? AND external_subject = ?`,
+      ).run(
+        nowIso,
+        JSON.stringify(input.claimsJson ?? {}),
+        input.dockKind,
+        input.platform.issuer,
+        input.externalSubject,
+      );
+    }
+
+    // Stage 3: Trusted federation circle (ONLY when platform.trusted_federation === 1 AND unique email).
+    if (
+      userId === null &&
+      input.platform.trusted_federation === 1 &&
+      input.email !== undefined &&
+      input.email.trim().length > 0
+    ) {
+      const matches = db
+        .prepare(
+          "SELECT id FROM users WHERE school_id = ? AND email = ? COLLATE NOCASE",
+        )
+        .all(schoolId, input.email.trim()) as Array<{ id: number }>;
+      if (matches.length === 1 && matches[0] !== undefined) {
+        userId = matches[0].id;
+        db.prepare(
+          `INSERT INTO external_identities (
+             user_id, provider, issuer, external_subject, external_username,
+             email, trusted_for_link, claims_json, last_login_at
+           ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+        ).run(
+          userId,
+          input.dockKind,
+          input.platform.issuer,
+          input.externalSubject,
+          input.externalUsername ?? null,
+          input.email.trim(),
+          JSON.stringify(input.claimsJson ?? {}),
+          nowIso,
+        );
+      }
+    }
+
+    // Stage 4: Create new isolated user with school_role = 'student' (NEVER 'teacher' from LTI!).
+    if (userId === null) {
+      const baseUsername = (
+        input.externalUsername?.trim() ||
+        `${input.dockKind}_${input.externalSubject.replace(/[^A-Za-z0-9._-]+/g, "_")}`
+      ).slice(0, 48);
+
+      let candidateUsername = baseUsername;
+      const clash = db
+        .prepare("SELECT id FROM users WHERE school_id = ? AND username = ?")
+        .get(schoolId, candidateUsername) as { id: number } | undefined;
+      if (clash !== undefined) {
+        candidateUsername = `${baseUsername.slice(0, 38)}_${randomBytes(4).toString("hex")}`;
+      }
+
+      const displayName =
+        input.displayName?.trim() ||
+        [input.firstName?.trim(), input.lastName?.trim()]
+          .filter((s): s is string => s !== undefined && s.length > 0)
+          .join(" ") ||
+        candidateUsername;
+
+      const userRes = db
+        .prepare(
+          `INSERT INTO users (
+             school_id, username, display_name, first_name, last_name, email, school_role, last_login_at
+           ) VALUES (?, ?, ?, ?, ?, ?, 'student', ?)`,
+        )
+        .run(
+          schoolId,
+          candidateUsername,
+          displayName,
+          input.firstName?.trim() ?? "",
+          input.lastName?.trim() ?? "",
+          input.email?.trim() ?? null,
+          nowIso,
+        );
+      userId = Number(userRes.lastInsertRowid);
+
+      db.prepare(
+        `INSERT INTO external_identities (
+           user_id, provider, issuer, external_subject, external_username,
+           email, trusted_for_link, claims_json, last_login_at
+         ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+      ).run(
+        userId,
+        input.dockKind,
+        input.platform.issuer,
+        input.externalSubject,
+        input.externalUsername ?? null,
+        input.email?.trim() ?? null,
+        JSON.stringify(input.claimsJson ?? {}),
+        nowIso,
+      );
+    }
+
+    // 2. Resolve or provision course via dock_bindings (0 LMS columns in courses!).
+    const courseBinding = db
+      .prepare(
+        `SELECT target_id FROM dock_bindings
+          WHERE school_id = ? AND dock_kind = ? AND platform_id = ?
+            AND target_type = 'course' AND external_context = ? AND external_resource = ''`,
+      )
+      .get(schoolId, input.dockKind, input.platform.id, input.contextId) as
+      | { target_id: number }
+      | undefined;
+
+    let courseId: number;
+    if (courseBinding !== undefined) {
+      courseId = courseBinding.target_id;
+    } else {
+      const courseTitle =
+        input.contextTitle?.trim() ||
+        input.contextLabel?.trim() ||
+        `LTI Course ${input.contextId}`;
+      const baseCourseSlug =
+        normalizeCanonicalSlug(
+          input.contextLabel || input.contextTitle || `ctx-${input.contextId}`,
+          "lti",
+        ) ?? `lti/course-${randomBytes(4).toString("hex")}`;
+
+      let courseSlug = baseCourseSlug;
+      const slugClash = db
+        .prepare("SELECT id FROM courses WHERE school_id = ? AND slug = ?")
+        .get(schoolId, courseSlug) as { id: number } | undefined;
+      if (slugClash !== undefined) {
+        courseSlug = `${baseCourseSlug}-${randomBytes(3).toString("hex")}`;
+      }
+
+      const courseRes = db
+        .prepare(
+          `INSERT INTO courses (school_id, slug, title, school_year, standalone_mode)
+           VALUES (?, ?, ?, ?, 'companion')`,
+        )
+        .run(schoolId, courseSlug, courseTitle, currentSchoolYear());
+      courseId = Number(courseRes.lastInsertRowid);
+
+      db.prepare(
+        `INSERT INTO dock_bindings (
+           school_id, platform_id, dock_kind, target_type, target_id,
+           external_context, external_resource, metadata_json
+         ) VALUES (?, ?, ?, 'course', ?, ?, '', ?)`,
+      ).run(
+        schoolId,
+        input.platform.id,
+        input.dockKind,
+        courseId,
+        input.contextId,
+        JSON.stringify({ contextLabel: input.contextLabel ?? null }),
+      );
+    }
+
+    // 3. Upsert course-local membership (strictly course-local role).
+    db.prepare(
+      `INSERT INTO course_memberships (course_id, user_id, role, source, updated_at)
+       VALUES (?, ?, ?, 'lti_launch', ?)
+       ON CONFLICT(course_id, user_id) DO UPDATE SET
+         role = excluded.role,
+         source = 'lti_launch',
+         updated_at = excluded.updated_at`,
+    ).run(courseId, userId, courseRole, nowIso);
+
+    // 4. Resolve assignment strictly via dock_bindings or canonical slugs (NEVER numeric LMS IDs!).
+    const canonicalAssignmentSlug = normalizeCanonicalSlug(input.assignmentSlug);
+    const canonicalTemplateSlug = normalizeCanonicalSlug(input.templateSlug);
+    const canonicalContinueFromSlug = normalizeCanonicalSlug(
+      input.continueFromSlug,
+    );
+    const canonicalTitleSlug = normalizeCanonicalSlug(input.resourceLinkTitle);
+    const preferredSlug =
+      canonicalAssignmentSlug ?? canonicalTemplateSlug ?? canonicalTitleSlug;
+
+    let assignmentId: number | null = null;
+
+    if (
+      input.resourceLinkId !== undefined &&
+      input.resourceLinkId.trim().length > 0
+    ) {
+      const assignBinding = db
+        .prepare(
+          `SELECT target_id FROM dock_bindings
+            WHERE school_id = ? AND dock_kind = ? AND platform_id = ?
+              AND target_type = 'assignment' AND external_context = ? AND external_resource = ?`,
+        )
+        .get(
+          schoolId,
+          input.dockKind,
+          input.platform.id,
+          input.contextId,
+          input.resourceLinkId.trim(),
+        ) as { target_id: number } | undefined;
+      if (assignBinding !== undefined) {
+        assignmentId = assignBinding.target_id;
+      }
+    }
+
+    // Self-healing slug resolution (resilient to LMS backup/restore ID drift!).
+    if (assignmentId === null && preferredSlug !== null) {
+      const slugCandidates = [
+        canonicalAssignmentSlug,
+        canonicalTemplateSlug,
+        canonicalTitleSlug,
+      ].filter((s): s is string => s !== null);
+
+      for (const candidate of slugCandidates) {
+        const found = db
+          .prepare(
+            `SELECT id FROM assignments
+              WHERE course_id = ? AND (slug = ? OR template_slug_ref = ?)
+              LIMIT 1`,
+          )
+          .get(courseId, candidate, candidate) as { id: number } | undefined;
+        if (found !== undefined) {
+          assignmentId = found.id;
+          break;
+        }
+      }
+
+      if (assignmentId === null) {
+        const title =
+          input.resourceLinkTitle?.trim() || preferredSlug.split("/").pop() || preferredSlug;
+        const kind = normalizeModuleKind(input.moduleKind);
+        const assignRes = db
+          .prepare(
+            `INSERT INTO assignments (
+               school_id, course_id, slug, title, kind,
+               template_slug_ref, continue_from_slug
+             ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            schoolId,
+            courseId,
+            preferredSlug,
+            title,
+            kind,
+            canonicalTemplateSlug,
+            canonicalContinueFromSlug,
+          );
+        assignmentId = Number(assignRes.lastInsertRowid);
+      }
+
+      if (
+        input.resourceLinkId !== undefined &&
+        input.resourceLinkId.trim().length > 0
+      ) {
+        db.prepare(
+          `INSERT OR REPLACE INTO dock_bindings (
+             school_id, platform_id, dock_kind, target_type, target_id,
+             external_context, external_resource, metadata_json, updated_at
+           ) VALUES (?, ?, ?, 'assignment', ?, ?, ?, ?, ?)`,
+        ).run(
+          schoolId,
+          input.platform.id,
+          input.dockKind,
+          assignmentId,
+          input.contextId,
+          input.resourceLinkId.trim(),
+          JSON.stringify({
+            assignmentSlug: canonicalAssignmentSlug,
+            templateSlug: canonicalTemplateSlug,
+            continueFromSlug: canonicalContinueFromSlug,
+          }),
+          nowIso,
+        );
+      }
+    }
+
+    db.prepare("UPDATE dock_platforms SET last_used_at = ? WHERE id = ?").run(
+      nowIso,
+      input.platform.id,
+    );
+
+    return { userId, courseId, assignmentId, preferredSlug };
+  }, "lti:resolve-launch");
+
+  // 5. Mint 30-second one-time handoff code (Safari-ITP safe: zero third-party cookies!).
+  const { code } = sessionService.createExchangeCode({
+    userId: resolved.userId,
+    purpose: "lti_launch",
+    authMethod: input.dockKind,
+    ttlSeconds: 30,
+  });
+
+  const fragmentParts = [
+    `code=${encodeURIComponent(code)}`,
+    `course=${encodeURIComponent(String(resolved.courseId))}`,
+  ];
+  if (resolved.assignmentId !== null) {
+    fragmentParts.push(
+      `assignment=${encodeURIComponent(String(resolved.assignmentId))}`,
+    );
+  }
+  if (resolved.preferredSlug !== null) {
+    fragmentParts.push(`slug=${encodeURIComponent(resolved.preferredSlug)}`);
+  }
+
+  return {
+    userId: resolved.userId,
+    courseId: resolved.courseId,
+    assignmentId: resolved.assignmentId,
+    courseRole,
+    exchangeCode: code,
+    handoffUrl: `/app/dock-handoff#${fragmentParts.join("&")}`,
+  };
+}

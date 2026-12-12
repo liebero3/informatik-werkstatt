@@ -156,6 +156,35 @@ export function registerStaticZoneRoutes(
     );
   }
 
+  // Zone 3 (Embed — 0 cookies): /loader.js (<oide-embed> Web Component)
+  app.get(
+    "/loader.js",
+    {
+      config: {
+        policy: {
+          zones: ["embed"],
+          auth: "public",
+        },
+      },
+    },
+    async (_request, reply) => {
+      const filePath = path.join(rootDir, "loader.js");
+      try {
+        const body = await readFile(filePath);
+        return reply
+          .code(200)
+          .header("Content-Type", "application/javascript; charset=utf-8")
+          .header("Cache-Control", "public, max-age=300")
+          .send(body);
+      } catch {
+        return reply.code(404).send({
+          code: "not_found",
+          message: "Not found",
+        });
+      }
+    },
+  );
+
   // Zone 4 (Sandbox — 0 cookies): /sandbox
   app.get(
     "/sandbox",
