@@ -55,6 +55,9 @@ export interface JavaWorkspaceViewProps {
   readonly readOnly?: boolean;
   readonly showVmMetrics?: boolean;
   readonly examMode?: boolean;
+  readonly fontSizePx?: number;
+  readonly wordWrap?: boolean;
+  readonly tabSize?: number;
   readonly onChange?: (nextJava: string) => void;
   readonly onEditorReady?: (api: CodeEditorApi) => void;
 }
@@ -157,6 +160,9 @@ export function JavaWorkspaceView({
   readOnly = false,
   showVmMetrics = false,
   examMode = false,
+  fontSizePx,
+  wordWrap,
+  tabSize,
   onChange,
   onEditorReady,
 }: JavaWorkspaceViewProps) {
@@ -604,6 +610,9 @@ export function JavaWorkspaceView({
             language="java"
             readOnly={readOnly}
             diagnostics={editorDiagnostics}
+            {...(fontSizePx !== undefined ? { fontSizePx } : {})}
+            {...(wordWrap !== undefined ? { wordWrap } : {})}
+            {...(tabSize !== undefined ? { tabSize } : {})}
             onRunShortcut={handleRunFast}
             onApplyQuickFix={handleApplyInlineQuickFix}
             {...(onChange !== undefined ? { onChange } : {})}

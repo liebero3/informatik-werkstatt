@@ -10,6 +10,7 @@ import {
   type SchoolRole,
   type ThemeId,
   type UiProfileId,
+  type UserUiPreferences,
   type WorkspaceDetail,
   type WorkspaceFile,
 } from "@oide/contracts";
@@ -30,6 +31,10 @@ import {
   CloseIcon,
   CodeEditorCm6,
   CodeSymbolBar,
+  DEFAULT_EDITOR_FONT_SIZE_PX,
+  DEFAULT_EDITOR_TAB_SIZE,
+  DEFAULT_EDITOR_WORD_WRAP,
+  EditorSettingsControls,
   EyeIcon,
   EyeOffIcon,
   GlossaryDrawer,
@@ -42,9 +47,12 @@ import {
   SafeMarkdown,
   TieredHintsPanel,
   WorkbenchShell,
+  clampEditorFontSizePx,
+  normalizeEditorTabSize,
   resolveEffectiveUiConfig,
   useVisualViewport,
   type CodeEditorApi,
+  type EditorTabSize,
   type ParsonsBlock,
   type PrimmPhase,
   type TieredHintItem,
@@ -336,6 +344,15 @@ function toggleBeamerOptOutComment(source: string, optOut: boolean): string {
 function IdeApp() {
   const [theme, setTheme] = useState<ThemeId>("light");
   const [profile, setProfile] = useState<UiProfileId>("sek2");
+  const [editorFontSizePx, setEditorFontSizePx] = useState<number>(
+    DEFAULT_EDITOR_FONT_SIZE_PX,
+  );
+  const [editorWordWrap, setEditorWordWrap] = useState<boolean>(
+    DEFAULT_EDITOR_WORD_WRAP,
+  );
+  const [editorTabSize, setEditorTabSize] = useState<EditorTabSize>(
+    DEFAULT_EDITOR_TAB_SIZE,
+  );
   const [moduleKind, setModuleKind] = useState<ModuleKind>("java");
   const [activeFilePath, setActiveFilePath] = useState<string>("Main.java");
   const [source, setSource] = useState<string>(DEFAULT_SOURCE);
@@ -383,6 +400,53 @@ function IdeApp() {
   activeWorkspaceIdRef.current = activeWorkspace?.id ?? null;
   const gradeRequestSeqRef = useRef<number>(0);
   const gradeInFlightRef = useRef<boolean>(false);
+  const hydratedUserIdRef = useRef<string | null>(null);
+  const prefsHydratedRef = useRef<boolean>(false);
+  const prefsSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const cancelPendingPrefsSave = useCallback(() => {
+    if (prefsSaveTimerRef.current !== null) {
+      clearTimeout(prefsSaveTimerRef.current);
+      prefsSaveTimerRef.current = null;
+    }
+  }, []);
+
+  const applyHydratedPreferences = useCallback(
+    (prefs: UserUiPreferences | undefined) => {
+      cancelPendingPrefsSave();
+      prefsHydratedRef.current = true;
+      if (prefs === undefined) {
+        return;
+      }
+      if (prefs.theme !== undefined) {
+        setTheme(prefs.theme);
+      }
+      if (prefs.profile !== undefined) {
+        setProfile(prefs.profile);
+      }
+      if (prefs.editorFontSizePx !== undefined) {
+        setEditorFontSizePx(clampEditorFontSizePx(prefs.editorFontSizePx));
+      }
+      if (prefs.editorWordWrap !== undefined) {
+        setEditorWordWrap(prefs.editorWordWrap);
+      }
+      if (prefs.editorTabSize !== undefined) {
+        setEditorTabSize(normalizeEditorTabSize(prefs.editorTabSize));
+      }
+    },
+    [cancelPendingPrefsSave],
+  );
+
+  const resetUiPreferences = useCallback(() => {
+    cancelPendingPrefsSave();
+    hydratedUserIdRef.current = null;
+    prefsHydratedRef.current = false;
+    setTheme("light");
+    setProfile("sek2");
+    setEditorFontSizePx(DEFAULT_EDITOR_FONT_SIZE_PX);
+    setEditorWordWrap(DEFAULT_EDITOR_WORD_WRAP);
+    setEditorTabSize(DEFAULT_EDITOR_TAB_SIZE);
+  }, [cancelPendingPrefsSave]);
 
   const resetGradeState = useCallback(() => {
     gradeRequestSeqRef.current += 1;
@@ -480,6 +544,8 @@ function IdeApp() {
       }),
     [activeWorkspace?.frozen, hostKind, profile, sharedDevice],
   );
+  const isExamMode =
+    config.examMode || principal?.sessionScope.kind === "exam_only";
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -510,6 +576,7 @@ function IdeApp() {
         setActiveWorkspace(null);
         setActiveFile(null);
         resetGradeState();
+        resetUiPreferences();
       }
     });
 
@@ -526,11 +593,19 @@ function IdeApp() {
       }
     }
 
-    void authClient.fetchMe().catch(() => {
-      // Offline / unauthenticated standalone mode remains usable.
-    });
+    void authClient
+      .fetchMe()
+      .then((me) => {
+        if (me !== null && !me.principal.sharedDevice) {
+          hydratedUserIdRef.current = me.principal.userId;
+          applyHydratedPreferences(me.preferences);
+        }
+      })
+      .catch(() => {
+        // Offline / unauthenticated standalone mode remains usable.
+      });
     return unsubscribe;
-  }, [authClient, resetGradeState]);
+  }, [applyHydratedPreferences, authClient, resetGradeState, resetUiPreferences]);
 
   const apiFetch = useCallback(
     async (path: string, init: RequestInit = {}): Promise<Response> => {
@@ -549,6 +624,107 @@ function IdeApp() {
     },
     [authClient],
   );
+
+  // Latest auth/preference refs for explicit user-action debounced saves (0 effect-driven PATCHes).
+  const prefsAuthRef = useRef({
+    principal,
+    sharedDevice,
+    isExamMode,
+  });
+  prefsAuthRef.current = { principal, sharedDevice, isExamMode };
+
+  const prefsValuesRef = useRef<Required<UserUiPreferences>>({
+    theme,
+    profile,
+    editorFontSizePx,
+    editorWordWrap,
+    editorTabSize,
+  });
+  prefsValuesRef.current = {
+    theme,
+    profile,
+    editorFontSizePx,
+    editorWordWrap,
+    editorTabSize,
+  };
+
+  // Clear any pending preference save timer on unmount.
+  useEffect(() => {
+    return () => {
+      cancelPendingPrefsSave();
+    };
+  }, [cancelPendingPrefsSave]);
+
+  const schedulePreferencesSave = useCallback(
+    (override: Partial<UserUiPreferences>) => {
+      cancelPendingPrefsSave();
+      const auth = prefsAuthRef.current;
+      if (
+        auth.principal === null ||
+        auth.sharedDevice ||
+        auth.isExamMode ||
+        !prefsHydratedRef.current
+      ) {
+        return;
+      }
+      const nextValues = {
+        ...prefsValuesRef.current,
+        ...override,
+      };
+      const payload: UserUiPreferences = {
+        theme: nextValues.theme,
+        profile: nextValues.profile,
+        editorFontSizePx: clampEditorFontSizePx(nextValues.editorFontSizePx),
+        editorWordWrap: nextValues.editorWordWrap,
+        editorTabSize: nextValues.editorTabSize,
+      };
+      prefsSaveTimerRef.current = setTimeout(() => {
+        prefsSaveTimerRef.current = null;
+        const latestAuth = prefsAuthRef.current;
+        if (
+          latestAuth.principal === null ||
+          latestAuth.sharedDevice ||
+          latestAuth.isExamMode ||
+          !prefsHydratedRef.current
+        ) {
+          return;
+        }
+        void apiFetch(`${OIDE_API_PREFIX}/auth/preferences`, {
+          method: "PATCH",
+          body: JSON.stringify(payload),
+        }).catch(() => {
+          // Non-fatal: preferences stay active in RAM for the session.
+        });
+      }, 400);
+    },
+    [apiFetch, cancelPendingPrefsSave],
+  );
+
+  // Hydrate persisted preferences when a non-shared user signs in via exchange/dev-login.
+  useEffect(() => {
+    if (principal === null || sharedDevice) {
+      return;
+    }
+    if (hydratedUserIdRef.current === principal.userId) {
+      return;
+    }
+    hydratedUserIdRef.current = principal.userId;
+    prefsHydratedRef.current = false;
+    let cancelled = false;
+    void authClient
+      .fetchMe()
+      .then((me) => {
+        if (!cancelled && me !== null && !me.principal.sharedDevice) {
+          applyHydratedPreferences(me.preferences);
+        }
+      })
+      .catch(() => {
+        // Non-fatal: keep RAM defaults.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [applyHydratedPreferences, authClient, principal, sharedDevice]);
 
   const loadCourses = useCallback(async () => {
     const res = await apiFetch(`${OIDE_API_PREFIX}/courses`);
@@ -877,6 +1053,7 @@ function IdeApp() {
   const handleSharedWipe = useCallback(() => {
     activeWorkspaceIdRef.current = null;
     resetGradeState();
+    resetUiPreferences();
     void authClient.logout();
     void nativeHost.wipeSharedDevice();
     setActiveWorkspace(null);
@@ -894,7 +1071,7 @@ function IdeApp() {
     setPrimmPhase("predict");
     setPrimmPrediction("");
     setConsoleOutput("Gerätesitzung geleert (0 Bytes lokal gespeichert).");
-  }, [authClient, nativeHost, resetGradeState]);
+  }, [authClient, nativeHost, resetGradeState, resetUiPreferences]);
 
   const usesSelfContainedView =
     moduleKind === "java" ||
@@ -1140,6 +1317,10 @@ function IdeApp() {
             value={source}
             theme={theme}
             readOnly={activeWorkspace?.frozen === true}
+            examMode={isExamMode}
+            fontSizePx={editorFontSizePx}
+            wordWrap={editorWordWrap}
+            tabSize={editorTabSize}
             onChange={handleContentChange}
             onExecute={handleExecuteSql}
             onEditorReady={(api) => {
@@ -1238,6 +1419,9 @@ function IdeApp() {
             source={source}
             theme={theme}
             readOnly={activeWorkspace?.frozen === true}
+            fontSizePx={editorFontSizePx}
+            wordWrap={editorWordWrap}
+            tabSize={editorTabSize}
             onChange={handleContentChange}
           />
         ),
@@ -1269,6 +1453,11 @@ function IdeApp() {
             value={source}
             theme={theme}
             readOnly={activeWorkspace?.frozen === true}
+            showVmMetrics={config.showVmMetrics}
+            examMode={isExamMode}
+            fontSizePx={editorFontSizePx}
+            wordWrap={editorWordWrap}
+            tabSize={editorTabSize}
             onChange={handleContentChange}
             onEditorReady={(api) => {
               editorApiRef.current = api;
@@ -1316,6 +1505,11 @@ function IdeApp() {
             value={source}
             theme={theme}
             readOnly={activeWorkspace?.frozen === true}
+            showVmMetrics={config.showVmMetrics}
+            examMode={isExamMode}
+            fontSizePx={editorFontSizePx}
+            wordWrap={editorWordWrap}
+            tabSize={editorTabSize}
             onChange={handleContentChange}
             onEditorReady={(api) => {
               editorApiRef.current = api;
@@ -1353,6 +1547,9 @@ function IdeApp() {
           value={source}
           theme={theme}
           readOnly={activeWorkspace?.frozen === true}
+          fontSizePx={editorFontSizePx}
+          wordWrap={editorWordWrap}
+          tabSize={editorTabSize}
           onChange={handleContentChange}
           onEditorReady={(api) => {
             editorApiRef.current = api;
@@ -1395,9 +1592,14 @@ function IdeApp() {
   }, [
     activeWorkspace?.frozen,
     activeWorkspace?.title,
+    config.showVmMetrics,
     consoleOutput,
+    editorFontSizePx,
+    editorTabSize,
+    editorWordWrap,
     handleContentChange,
     handleExecuteSql,
+    isExamMode,
     moduleKind,
     practiceInspectorTab,
     source,
@@ -1473,6 +1675,7 @@ function IdeApp() {
                 onClick={() => {
                   activeWorkspaceIdRef.current = null;
                   resetGradeState();
+                  resetUiPreferences();
                   setActiveWorkspace(null);
                   setActiveFile(null);
                   void authClient.logout();
@@ -1746,9 +1949,11 @@ function IdeApp() {
           class="oide-select"
           style={{ width: "100%" }}
           value={profile}
-          onChange={(event) =>
-            setProfile(event.currentTarget.value as UiProfileId)
-          }
+          onChange={(event) => {
+            const nextProfile = event.currentTarget.value as UiProfileId;
+            setProfile(nextProfile);
+            schedulePreferencesSave({ profile: nextProfile });
+          }}
         >
           {PROFILES.map((item) => (
             <option key={item.id} value={item.id}>
@@ -1774,7 +1979,11 @@ function IdeApp() {
           class="oide-select"
           style={{ width: "100%" }}
           value={theme}
-          onChange={(event) => setTheme(event.currentTarget.value as ThemeId)}
+          onChange={(event) => {
+            const nextTheme = event.currentTarget.value as ThemeId;
+            setTheme(nextTheme);
+            schedulePreferencesSave({ theme: nextTheme });
+          }}
         >
           {THEMES.map((item) => (
             <option key={item.id} value={item.id}>
@@ -1783,6 +1992,25 @@ function IdeApp() {
           ))}
         </select>
       </label>
+      <EditorSettingsControls
+        fontSizePx={editorFontSizePx}
+        wordWrap={editorWordWrap}
+        tabSize={editorTabSize}
+        defaultFontSizePx={DEFAULT_EDITOR_FONT_SIZE_PX}
+        onFontSizeChange={(nextPx) => {
+          const clamped = clampEditorFontSizePx(nextPx);
+          setEditorFontSizePx(clamped);
+          schedulePreferencesSave({ editorFontSizePx: clamped });
+        }}
+        onWordWrapChange={(nextWrap) => {
+          setEditorWordWrap(nextWrap);
+          schedulePreferencesSave({ editorWordWrap: nextWrap });
+        }}
+        onTabSizeChange={(nextTabSize) => {
+          setEditorTabSize(nextTabSize);
+          schedulePreferencesSave({ editorTabSize: nextTabSize });
+        }}
+      />
     </>
   );
 

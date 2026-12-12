@@ -37,6 +37,9 @@ export interface SqlWorkspaceViewProps {
   readonly readOnly?: boolean;
   readonly showVmMetrics?: boolean;
   readonly examMode?: boolean;
+  readonly fontSizePx?: number;
+  readonly wordWrap?: boolean;
+  readonly tabSize?: number;
   readonly initialProfile?: SqlProfile;
   readonly defaultTab?: "result" | "er" | "stepper";
   readonly autoLoadSchema?: boolean;
@@ -109,6 +112,9 @@ export function SqlWorkspaceView({
   theme,
   readOnly = false,
   examMode = false,
+  fontSizePx,
+  wordWrap,
+  tabSize,
   initialProfile = "abitur-nrw",
   defaultTab = "result",
   autoLoadSchema = false,
@@ -291,6 +297,9 @@ export function SqlWorkspaceView({
           readOnly={readOnly}
           diagnostics={liveDiagnostics}
           ariaLabel="SQL-Editor"
+          {...(fontSizePx !== undefined ? { fontSizePx } : {})}
+          {...(wordWrap !== undefined ? { wordWrap } : {})}
+          {...(tabSize !== undefined ? { tabSize } : {})}
           onRunShortcut={handleRunQuery}
           {...(onChange !== undefined ? { onChange } : {})}
           onEditorReady={handleEditorReady}
