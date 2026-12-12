@@ -108,36 +108,80 @@ export interface RegisterSqlRoutesOptions {
   readonly embedRateLimitMax?: number;
   /** Sliding window duration in ms for Zone 3 Embed SQL rate limit. @default 60000 */
   readonly embedRateLimitWindowMs?: number;
+  /** Hard cap on tracked IP entries in the sliding-window rate limiter. @default 2048 */
+  readonly embedRateLimitMaxEntries?: number;
+  /** Maximum concurrent isolated SQL worker child processes across SQL routes. @default 6 */
+  readonly maxConcurrentSqlWorkers?: number;
 }
 
-class SlidingWindowRateLimiter {
+export class SlidingWindowRateLimiter {
   private readonly hits = new Map<string, number[]>();
   private readonly maxHits: number;
   private readonly windowMs: number;
+  private readonly maxEntries: number;
 
-  constructor(maxHits: number, windowMs: number) {
-    this.maxHits = maxHits;
-    this.windowMs = windowMs;
+  constructor(maxHits: number, windowMs: number, maxEntries = 2048) {
+    this.maxHits = Math.max(1, Math.floor(maxHits));
+    this.windowMs = Math.max(1, Math.floor(windowMs));
+    this.maxEntries = Math.max(1, Math.floor(maxEntries));
+  }
+
+  get size(): number {
+    return this.hits.size;
   }
 
   allow(key: string, now = Date.now()): boolean {
     const cutoff = now - this.windowMs;
     const prev = this.hits.get(key);
+    if (prev !== undefined) {
+      // LRU refresh: move key to tail so oldest keys stay at the front
+      this.hits.delete(key);
+    }
+
     const active = prev !== undefined ? prev.filter((ts) => ts > cutoff) : [];
     if (active.length >= this.maxHits) {
       this.hits.set(key, active);
       return false;
     }
+
+    while (this.hits.size >= this.maxEntries) {
+      const oldestKey = this.hits.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      this.hits.delete(oldestKey);
+    }
+
     active.push(now);
     this.hits.set(key, active);
-    if (this.hits.size > 2048) {
-      for (const [k, list] of this.hits) {
-        if (list.length === 0 || list[list.length - 1]! <= cutoff) {
-          this.hits.delete(k);
-        }
-      }
-    }
     return true;
+  }
+}
+
+export class SqlConcurrencyGuard {
+  private activeCount = 0;
+  private readonly maxConcurrent: number;
+
+  constructor(maxConcurrent = 6) {
+    this.maxConcurrent = Math.max(1, Math.floor(maxConcurrent));
+  }
+
+  get active(): number {
+    return this.activeCount;
+  }
+
+  tryAcquire(): boolean {
+    if (this.activeCount >= this.maxConcurrent) {
+      return false;
+    }
+    this.activeCount += 1;
+    return true;
+  }
+
+  release(): void {
+    if (this.activeCount > 0) {
+      this.activeCount -= 1;
+    }
   }
 }
 
@@ -149,6 +193,7 @@ async function handleSqlExecution(
     readonly maxRowsCap: number;
     readonly timeoutMs: number;
   },
+  concurrencyGuard: SqlConcurrencyGuard,
 ): Promise<FastifyReply> {
   const { sql, seedSql, includeSteps, includeSchema } = request.body;
   const profile: SqlProfile = request.body.profile ?? "abitur-nrw";
@@ -168,52 +213,66 @@ async function handleSqlExecution(
     });
   }
 
+  if (!concurrencyGuard.tryAcquire()) {
+    return reply
+      .code(503)
+      .header("Retry-After", "1")
+      .send({
+        code: "sql_worker_busy",
+        message: "SQL execution workers are currently busy. Please retry shortly.",
+      });
+  }
+
   const requestedRows = request.body.maxRows ?? 200;
   const maxRows = Math.min(limits.maxRowsCap, Math.max(1, requestedRows));
 
-  const execRes = await executeSqlInLockdown(
-    {
-      sql,
-      seedSql: effectiveSeed,
-      profile,
-      maxRows,
-      includeSteps: includeSteps !== false,
-      includeSchema: includeSchema !== false,
-    },
-    {
-      timeoutMs: limits.timeoutMs,
-      maxStdoutBytes: 2 * 1024 * 1024,
-      maxRssBytes: 256 * 1024 * 1024,
-    },
-  );
+  try {
+    const execRes = await executeSqlInLockdown(
+      {
+        sql,
+        seedSql: effectiveSeed,
+        profile,
+        maxRows,
+        includeSteps: includeSteps !== false,
+        includeSchema: includeSchema !== false,
+      },
+      {
+        timeoutMs: limits.timeoutMs,
+        maxStdoutBytes: 2 * 1024 * 1024,
+        maxRssBytes: 256 * 1024 * 1024,
+      },
+    );
 
-  if (execRes.ok) {
+    if (execRes.ok) {
+      return reply.code(200).send({
+        ok: true,
+        durationMs: Math.round(execRes.durationMs),
+        profileDiagnostics: execRes.payload.profileDiagnostics,
+        schema: execRes.payload.schema,
+        steps: execRes.payload.steps,
+        result: execRes.payload.result,
+      });
+    }
+
+    const fallbackDiagnostics = checkSqlProfile(sql, profile);
     return reply.code(200).send({
-      ok: true,
+      ok: false,
+      errorCode: execRes.errorCode,
       durationMs: Math.round(execRes.durationMs),
-      profileDiagnostics: execRes.payload.profileDiagnostics,
-      schema: execRes.payload.schema,
-      steps: execRes.payload.steps,
-      result: execRes.payload.result,
+      profileDiagnostics: fallbackDiagnostics,
+      schema: { tables: [] },
+      steps: [],
+      result: {
+        columns: [],
+        rows: [],
+        rowCount: 0,
+        truncated: false,
+        error: execRes.message,
+      },
     });
+  } finally {
+    concurrencyGuard.release();
   }
-
-  const fallbackDiagnostics = checkSqlProfile(sql, profile);
-  return reply.code(200).send({
-    ok: false,
-    errorCode: execRes.errorCode,
-    durationMs: Math.round(execRes.durationMs),
-    profileDiagnostics: fallbackDiagnostics,
-    schema: { tables: [] },
-    steps: [],
-    result: {
-      columns: [],
-      rows: [],
-      rowCount: 0,
-      truncated: false,
-      error: execRes.message,
-    },
-  });
 }
 
 /**
@@ -222,7 +281,8 @@ async function handleSqlExecution(
  * - Zone 3 (`embed`, `auth: "public"`, strictly cookieless & rate-limited): `POST /api/v2/embed/sql/execute`
  *
  * Untrusted SQL NEVER executes inside the main Fastify process; every request spawns
- * `@oide/sql-engine/grader-node`'s hardened Node 26 lockdown worker with Parent `SIGKILL` timeout.
+ * `@oide/sql-engine/grader-node`'s hardened Node 26 lockdown worker with Parent `SIGKILL` timeout
+ * and a bounded concurrency semaphore.
  */
 export function registerSqlRoutes(
   app: FastifyInstance,
@@ -233,6 +293,10 @@ export function registerSqlRoutes(
   const embedLimiter = new SlidingWindowRateLimiter(
     options?.embedRateLimitMax ?? 30,
     options?.embedRateLimitWindowMs ?? 60_000,
+    options?.embedRateLimitMaxEntries ?? 2048,
+  );
+  const concurrencyGuard = new SqlConcurrencyGuard(
+    options?.maxConcurrentSqlWorkers ?? 6,
   );
 
   app.post<{ Body: SqlExecuteBody }>(
@@ -249,11 +313,16 @@ export function registerSqlRoutes(
       },
     },
     async (request, reply) =>
-      handleSqlExecution(request, reply, {
-        maxSqlBytes: MAX_IDE_SQL_BYTES,
-        maxRowsCap: 500,
-        timeoutMs: ideTimeoutMs,
-      }),
+      handleSqlExecution(
+        request,
+        reply,
+        {
+          maxSqlBytes: MAX_IDE_SQL_BYTES,
+          maxRowsCap: 500,
+          timeoutMs: ideTimeoutMs,
+        },
+        concurrencyGuard,
+      ),
   );
 
   app.post<{ Body: SqlExecuteBody }>(
@@ -277,11 +346,16 @@ export function registerSqlRoutes(
           message: "Too many SQL execution requests. Please wait a moment.",
         });
       }
-      return handleSqlExecution(request, reply, {
-        maxSqlBytes: MAX_EMBED_SQL_BYTES,
-        maxRowsCap: 200,
-        timeoutMs: embedTimeoutMs,
-      });
+      return handleSqlExecution(
+        request,
+        reply,
+        {
+          maxSqlBytes: MAX_EMBED_SQL_BYTES,
+          maxRowsCap: 200,
+          timeoutMs: embedTimeoutMs,
+        },
+        concurrencyGuard,
+      );
     },
   );
 }

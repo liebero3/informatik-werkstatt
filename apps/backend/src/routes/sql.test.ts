@@ -2,10 +2,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { createApp, type BackendApp } from "../app.js";
+import { createApp, type BackendApp, type CreateAppOverrides } from "../app.js";
 import { loadConfigFromEnv } from "../config.js";
+import { SlidingWindowRateLimiter } from "./sql.js";
 
-function createTestBackend(): { readonly backend: BackendApp; readonly dir: string } {
+function createTestBackend(
+  overrides?: CreateAppOverrides,
+): { readonly backend: BackendApp; readonly dir: string } {
   const dir = mkdtempSync(path.join(os.tmpdir(), "oide-sql-route-test-"));
   const config = loadConfigFromEnv({
     OIDE_DATA_DIR: dir,
@@ -16,7 +19,7 @@ function createTestBackend(): { readonly backend: BackendApp; readonly dir: stri
     OIDE_DEV_AUTH_ENABLED: "true",
     OIDE_LOG_LEVEL: "silent",
   });
-  return { backend: createApp(config), dir };
+  return { backend: createApp(config, overrides), dir };
 }
 
 describe("Isolated SQL Execution Routes (/api/v2/sql/execute & /api/v2/embed/sql/execute)", () => {
@@ -266,4 +269,106 @@ describe("Isolated SQL Execution Routes (/api/v2/sql/execute & /api/v2/embed/sql
     });
     expect(tooLarge.statusCode).toBe(400);
   });
+
+  it("enforces SlidingWindowRateLimiter hit limits and hard maxEntries cap under > maxEntries distinct keys", () => {
+    const limiter = new SlidingWindowRateLimiter(2, 10_000, 16);
+    const t0 = 1_000_000;
+
+    // Hit limit per key
+    expect(limiter.allow("ip-hot", t0)).toBe(true);
+    expect(limiter.allow("ip-hot", t0 + 100)).toBe(true);
+    expect(limiter.allow("ip-hot", t0 + 200)).toBe(false);
+    // Allowed again once window slides past
+    expect(limiter.allow("ip-hot", t0 + 10_500)).toBe(true);
+
+    // Flood with 100 distinct keys (> maxEntries = 16): size must NEVER exceed 16
+    for (let i = 0; i < 100; i += 1) {
+      expect(limiter.allow(`ip-flood-${i}`, t0 + 20_000 + i)).toBe(true);
+      expect(limiter.size).toBeLessThanOrEqual(16);
+    }
+    expect(limiter.size).toBe(16);
+  });
+
+  it("enforces Zone 3 embed HTTP 429 rate limiting", async () => {
+    const { backend, dir } = createTestBackend({
+      sqlRoutes: {
+        embedRateLimitMax: 2,
+        embedRateLimitWindowMs: 60_000,
+      },
+    });
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const r1 = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/embed/sql/execute",
+      headers: { host: "embed.school.test" },
+      payload: { sql: "SELECT 1;" },
+    });
+    const r2 = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/embed/sql/execute",
+      headers: { host: "embed.school.test" },
+      payload: { sql: "SELECT 2;" },
+    });
+    const r3 = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/embed/sql/execute",
+      headers: { host: "embed.school.test" },
+      payload: { sql: "SELECT 3;" },
+    });
+
+    expect(r1.statusCode).toBe(200);
+    expect(r2.statusCode).toBe(200);
+    expect(r3.statusCode).toBe(429);
+    expect((r3.json() as { code: string }).code).toBe("rate_limited");
+  });
+
+  it("rejects parallel bursts beyond maxConcurrentSqlWorkers with 503 + Retry-After and releases slots afterward", async () => {
+    const { backend, dir } = createTestBackend({
+      sqlRoutes: {
+        maxConcurrentSqlWorkers: 1,
+        embedTimeoutMs: 400,
+      },
+    });
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    // Fire two parallel requests: first occupies the single worker slot while second hits the guard immediately
+    const slowReq = backend.app.inject({
+      method: "POST",
+      url: "/api/v2/embed/sql/execute",
+      headers: { host: "embed.school.test" },
+      payload: {
+        sql: "WITH RECURSIVE inf(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM inf) SELECT COUNT(*) FROM inf;",
+        profile: "sqlite-standard",
+      },
+    });
+    const burstReq = backend.app.inject({
+      method: "POST",
+      url: "/api/v2/embed/sql/execute",
+      headers: { host: "embed.school.test" },
+      payload: { sql: "SELECT 1;" },
+    });
+
+    const [resA, resB] = await Promise.all([slowReq, burstReq]);
+    const statusCodes = [resA.statusCode, resB.statusCode].sort();
+    expect(statusCodes).toEqual([200, 503]);
+
+    const rejected = resA.statusCode === 503 ? resA : resB;
+    expect(rejected.headers["retry-after"]).toBe("1");
+    expect((rejected.json() as { code: string }).code).toBe("sql_worker_busy");
+
+    // After the in-flight worker finishes/is killed, the slot MUST be released cleanly
+    const afterRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/embed/sql/execute",
+      headers: { host: "embed.school.test" },
+      payload: { sql: "SELECT 42 AS answer;" },
+    });
+    expect(afterRes.statusCode).toBe(200);
+    expect((afterRes.json() as { result: { rows: Array<{ answer: number }> } }).result.rows[0]?.answer).toBe(42);
+  }, 10_000);
 });

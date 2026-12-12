@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { DiagnosticItem, ThemeId } from "@oide/contracts";
 import { checkSqlProfile, type SqlProfile } from "@oide/sql-engine/profile";
 import type { ErSchemaModel, SqlRow } from "@oide/sql-engine/schema";
@@ -71,21 +71,39 @@ export function SqlWorkspaceView({
   const [networkError, setNetworkError] = useState<string | null>(null);
   const [response, setResponse] = useState<SqlExecuteResponse | null>(null);
 
+  const requestSeqRef = useRef<number>(0);
+  const mountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const liveDiagnostics = useMemo(() => checkSqlProfile(value, profile), [value, profile]);
-  const displayedDiagnostics = response?.profileDiagnostics ?? liveDiagnostics;
 
   const runQuery = useCallback(
     async (sqlToRun: string) => {
+      const reqId = ++requestSeqRef.current;
       setRunning(true);
       setNetworkError(null);
       try {
         const res = await onExecute({ sql: sqlToRun, profile });
+        if (!mountedRef.current || reqId !== requestSeqRef.current) {
+          return;
+        }
         setResponse(res);
       } catch (err: unknown) {
+        if (!mountedRef.current || reqId !== requestSeqRef.current) {
+          return;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         setNetworkError(`Ausführung fehlgeschlagen: ${msg}`);
       } finally {
-        setRunning(false);
+        if (mountedRef.current && reqId === requestSeqRef.current) {
+          setRunning(false);
+        }
       }
     },
     [onExecute, profile],
@@ -177,7 +195,7 @@ export function SqlWorkspaceView({
       </div>
 
       {/* Live didactic diagnostics */}
-      {displayedDiagnostics.length > 0 ? (
+      {liveDiagnostics.length > 0 ? (
         <div
           role="region"
           aria-label="SQL-Hinweise und Diagnosen"
@@ -193,7 +211,7 @@ export function SqlWorkspaceView({
             fontSize: "0.82rem",
           }}
         >
-          {displayedDiagnostics.map((diag) => (
+          {liveDiagnostics.map((diag) => (
             <div key={diag.id}>
               <strong>
                 [{diag.code}] {diag.severity === "error" ? "Fehler" : "Hinweis"}:

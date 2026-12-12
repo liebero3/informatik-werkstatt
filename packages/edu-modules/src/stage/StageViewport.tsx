@@ -49,6 +49,8 @@ export function StageViewport({
   const [showProtractor, setShowProtractor] = useState<boolean>(false);
   const [showGhostPath, setShowGhostPath] = useState<boolean>(true);
   const [currentSeq, setCurrentSeq] = useState<number>(0);
+  const currentSeqRef = useRef<number>(0);
+  currentSeqRef.current = currentSeq;
   const [maxSeq, setMaxSeq] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [stageMode, setStageMode] = useState<number>(StageMode.Turtle);
@@ -149,7 +151,7 @@ export function StageViewport({
     setCurrentSeq(clamped);
   }, []);
 
-  // Playback loop for Timeline-Scrubber
+  // Playback loop for Timeline-Scrubber (keep renderer side effects outside React/Preact state updaters)
   useEffect(() => {
     if (!isPlaying) {
       return;
@@ -161,14 +163,13 @@ export function StageViewport({
         setIsPlaying(false);
         return;
       }
-      setCurrentSeq((prev) => {
-        const next = Math.min(renderer.history.maxSeq, prev + stepSize);
-        renderer.seekToSeq(next);
-        if (next >= renderer.history.maxSeq) {
-          setIsPlaying(false);
-        }
-        return next;
-      });
+      const next = Math.min(renderer.history.maxSeq, currentSeqRef.current + stepSize);
+      currentSeqRef.current = next;
+      renderer.seekToSeq(next);
+      setCurrentSeq(next);
+      if (next >= renderer.history.maxSeq) {
+        setIsPlaying(false);
+      }
     }, 35);
 
     return () => {
