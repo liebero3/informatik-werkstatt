@@ -23,6 +23,8 @@ describe("<oide-embed> zero-dependency Web Component (loader.ts)", () => {
     expect(normalizeEmbedModule("unknown-evil")).toBe("python");
 
     expect(normalizeEmbedTheme("dark")).toBe("dark");
+    expect(normalizeEmbedTheme("hc-light")).toBe("hc-light");
+    expect(normalizeEmbedTheme("hc-dark")).toBe("hc-dark");
     expect(normalizeEmbedTheme("high-contrast")).toBe("high-contrast");
     expect(normalizeEmbedTheme("neon")).toBeNull();
 

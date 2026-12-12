@@ -73,7 +73,9 @@ export const EmbedFrameToHostMessageSchema = Type.Union([
       Type.Literal("compile_error"),
       Type.Literal("runtime_error"),
       Type.Literal("timeout"),
+      Type.Literal("unsupported"),
     ]),
+    executed: Type.Optional(Type.Boolean()),
     stdout: Type.String(),
     stderr: Type.String(),
     diagnosticCount: Type.Integer({ minimum: 0 }),
@@ -84,6 +86,15 @@ export const EmbedFrameToHostMessageSchema = Type.Union([
     passed: Type.Boolean(),
     passedCount: Type.Integer({ minimum: 0 }),
     totalCount: Type.Integer({ minimum: 0 }),
+    status: Type.Optional(
+      Type.Union([
+        Type.Literal("ok"),
+        Type.Literal("failed"),
+        Type.Literal("unsupported"),
+      ]),
+    ),
+    executed: Type.Optional(Type.Boolean()),
+    message: Type.Optional(Type.String()),
   }),
   Type.Object({
     type: Type.Literal("oide:export-snapshot"),

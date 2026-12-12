@@ -4,11 +4,11 @@
  * Security invariants:
  * - Zero `innerHTML`, zero `eval`, zero third-party dependencies.
  * - Strict `targetOrigin` & `event.source === iframe.contentWindow` validation
- *   implementing `@oide/embed-protocol` v1 (`protocolVersion: "2.0"`).
+ *   implementing `@oide/embed-protocol` v1 (`protocolVersion: 1`).
  * - Lazy-loads iframe via `IntersectionObserver` by default (`lazy !== "false"`).
  */
 
-const PROTOCOL_VERSION = "2.0";
+const PROTOCOL_VERSION = 1;
 const VALID_MODULES = new Set([
   "java",
   "sql",
@@ -18,7 +18,9 @@ const VALID_MODULES = new Set([
   "web",
   "blocks",
 ]);
-const VALID_THEMES = new Set(["light", "dark", "high-contrast"]);
+const VALID_THEMES = new Set(["light", "dark", "hc-light", "hc-dark", "high-contrast"]);
+
+export type EmbedLoaderTheme = "light" | "dark" | "hc-light" | "hc-dark" | "high-contrast";
 
 export function normalizeEmbedModule(raw: string | null | undefined): string {
   const m = (raw ?? "").trim().toLowerCase();
@@ -27,11 +29,13 @@ export function normalizeEmbedModule(raw: string | null | undefined): string {
 
 export function normalizeEmbedTheme(
   raw: string | null | undefined,
-): "light" | "dark" | "high-contrast" | null {
+): EmbedLoaderTheme | null {
   const t = (raw ?? "").trim().toLowerCase();
-  return VALID_THEMES.has(t)
-    ? (t as "light" | "dark" | "high-contrast")
-    : null;
+  return VALID_THEMES.has(t) ? (t as EmbedLoaderTheme) : null;
+}
+
+function toProtocolTheme(theme: EmbedLoaderTheme): "light" | "dark" | "hc-light" | "hc-dark" {
+  return theme === "high-contrast" ? "hc-light" : theme;
 }
 
 export function normalizeEmbedHeight(raw: string | null | undefined): string {
@@ -269,11 +273,11 @@ export class OideEmbedElement extends BaseHTMLElement {
     this.iframe.contentWindow.postMessage(message, this.targetOrigin);
   }
 
-  setTheme(theme: "light" | "dark" | "high-contrast"): void {
+  setTheme(theme: EmbedLoaderTheme): void {
     this.post({
       type: "oide:set-theme",
       protocolVersion: PROTOCOL_VERSION,
-      theme,
+      theme: toProtocolTheme(theme),
     });
   }
 
