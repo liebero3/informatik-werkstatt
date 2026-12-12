@@ -268,7 +268,40 @@ export type BuiltinCallKind =
   | "OideTurtle.getX"
   | "OideTurtle.getY"
   | "OideTurtle.getHeading"
-  | "OideTurtle.isPenDown";
+  | "OideTurtle.isPenDown"
+  | "OideGrid.move"
+  | "OideGrid.turnLeft"
+  | "OideGrid.turnRight"
+  | "OideGrid.pickUp"
+  | "OideGrid.putDown"
+  | "OideGrid.setMarker"
+  | "OideGrid.clearMarker"
+  | "OideGrid.isFrontClear"
+  | "OideGrid.isLeftClear"
+  | "OideGrid.isRightClear"
+  | "OideGrid.isOnItem"
+  | "OideGrid.isOnGoal"
+  | "OideGrid.getX"
+  | "OideGrid.getY"
+  | "OideGrid.getHeading"
+  | "OideGrid.setTile"
+  | "OideGrid.setLabel"
+  | "OidePixel.create"
+  | "OidePixel.getWidth"
+  | "OidePixel.getHeight"
+  | "OidePixel.getRed"
+  | "OidePixel.getGreen"
+  | "OidePixel.getBlue"
+  | "OidePixel.setPixel"
+  | "OidePixel.fill"
+  | "OidePixel.fillRect"
+  | "OidePixel.drawLine"
+  | "OidePixel.flush"
+  | "OidePlot.create"
+  | "OidePlot.addLine"
+  | "OidePlot.addScatter"
+  | "OidePlot.addBar"
+  | "OidePlot.show";
 
 export type ResolvedSymbol =
   | { readonly kind: "local"; readonly symbol: LocalVarSymbol }
@@ -294,7 +327,10 @@ export type ResolvedSymbol =
         | "Object"
         | "OideInternal"
         | "OideTurtle"
-        | "OideDb";
+        | "OideDb"
+        | "OideGrid"
+        | "OidePixel"
+        | "OidePlot";
     };
 
 export interface SemanticModel {
@@ -507,6 +543,50 @@ const OIDE_DB_METHODS: Readonly<Record<string, readonly BuiltinMethodSpec[]>> = 
   close: [{ builtin: "OideDb.close", params: [], returnType: TYPE_VOID }],
 };
 
+const TYPE_DOUBLE_ARRAY = makeArrayType(TYPE_DOUBLE);
+
+const OIDE_GRID_METHODS: Readonly<Record<string, readonly BuiltinMethodSpec[]>> = {
+  move: [{ builtin: "OideGrid.move", params: [], returnType: TYPE_VOID }],
+  turnLeft: [{ builtin: "OideGrid.turnLeft", params: [], returnType: TYPE_VOID }],
+  turnRight: [{ builtin: "OideGrid.turnRight", params: [], returnType: TYPE_VOID }],
+  pickUp: [{ builtin: "OideGrid.pickUp", params: [], returnType: TYPE_VOID }],
+  putDown: [{ builtin: "OideGrid.putDown", params: [], returnType: TYPE_VOID }],
+  setMarker: [{ builtin: "OideGrid.setMarker", params: [], returnType: TYPE_VOID }],
+  clearMarker: [{ builtin: "OideGrid.clearMarker", params: [], returnType: TYPE_VOID }],
+  isFrontClear: [{ builtin: "OideGrid.isFrontClear", params: [], returnType: TYPE_BOOLEAN }],
+  isLeftClear: [{ builtin: "OideGrid.isLeftClear", params: [], returnType: TYPE_BOOLEAN }],
+  isRightClear: [{ builtin: "OideGrid.isRightClear", params: [], returnType: TYPE_BOOLEAN }],
+  isOnItem: [{ builtin: "OideGrid.isOnItem", params: [], returnType: TYPE_BOOLEAN }],
+  isOnGoal: [{ builtin: "OideGrid.isOnGoal", params: [], returnType: TYPE_BOOLEAN }],
+  getX: [{ builtin: "OideGrid.getX", params: [], returnType: TYPE_INT }],
+  getY: [{ builtin: "OideGrid.getY", params: [], returnType: TYPE_INT }],
+  getHeading: [{ builtin: "OideGrid.getHeading", params: [], returnType: TYPE_INT }],
+  setTile: [{ builtin: "OideGrid.setTile", params: [TYPE_INT, TYPE_INT, TYPE_STRING], returnType: TYPE_VOID }],
+  setLabel: [{ builtin: "OideGrid.setLabel", params: [TYPE_INT, TYPE_INT, TYPE_STRING], returnType: TYPE_VOID }],
+};
+
+const OIDE_PIXEL_METHODS: Readonly<Record<string, readonly BuiltinMethodSpec[]>> = {
+  create: [{ builtin: "OidePixel.create", params: [TYPE_INT, TYPE_INT], returnType: TYPE_INT }],
+  getWidth: [{ builtin: "OidePixel.getWidth", params: [TYPE_INT], returnType: TYPE_INT }],
+  getHeight: [{ builtin: "OidePixel.getHeight", params: [TYPE_INT], returnType: TYPE_INT }],
+  getRed: [{ builtin: "OidePixel.getRed", params: [TYPE_INT, TYPE_INT, TYPE_INT], returnType: TYPE_INT }],
+  getGreen: [{ builtin: "OidePixel.getGreen", params: [TYPE_INT, TYPE_INT, TYPE_INT], returnType: TYPE_INT }],
+  getBlue: [{ builtin: "OidePixel.getBlue", params: [TYPE_INT, TYPE_INT, TYPE_INT], returnType: TYPE_INT }],
+  setPixel: [{ builtin: "OidePixel.setPixel", params: [TYPE_INT, TYPE_INT, TYPE_INT, TYPE_INT, TYPE_INT, TYPE_INT], returnType: TYPE_VOID }],
+  fill: [{ builtin: "OidePixel.fill", params: [TYPE_INT, TYPE_INT, TYPE_INT, TYPE_INT], returnType: TYPE_VOID }],
+  fillRect: [{ builtin: "OidePixel.fillRect", params: [TYPE_INT, TYPE_INT, TYPE_INT, TYPE_INT, TYPE_INT, TYPE_INT, TYPE_INT, TYPE_INT], returnType: TYPE_VOID }],
+  drawLine: [{ builtin: "OidePixel.drawLine", params: [TYPE_INT, TYPE_INT, TYPE_INT, TYPE_INT, TYPE_INT, TYPE_INT, TYPE_INT, TYPE_INT], returnType: TYPE_VOID }],
+  flush: [{ builtin: "OidePixel.flush", params: [TYPE_INT], returnType: TYPE_VOID }],
+};
+
+const OIDE_PLOT_METHODS: Readonly<Record<string, readonly BuiltinMethodSpec[]>> = {
+  create: [{ builtin: "OidePlot.create", params: [TYPE_STRING, TYPE_STRING, TYPE_STRING], returnType: TYPE_INT }],
+  addLine: [{ builtin: "OidePlot.addLine", params: [TYPE_INT, TYPE_DOUBLE_ARRAY, TYPE_DOUBLE_ARRAY, TYPE_STRING, TYPE_STRING], returnType: TYPE_VOID }],
+  addScatter: [{ builtin: "OidePlot.addScatter", params: [TYPE_INT, TYPE_DOUBLE_ARRAY, TYPE_DOUBLE_ARRAY, TYPE_STRING, TYPE_STRING], returnType: TYPE_VOID }],
+  addBar: [{ builtin: "OidePlot.addBar", params: [TYPE_INT, TYPE_DOUBLE_ARRAY, TYPE_DOUBLE_ARRAY, TYPE_STRING, TYPE_STRING], returnType: TYPE_VOID }],
+  show: [{ builtin: "OidePlot.show", params: [TYPE_INT], returnType: TYPE_VOID }],
+};
+
 const BUILTIN_CLASS_NAMES = new Set<string>([
   "Object",
   "String",
@@ -519,6 +599,9 @@ const BUILTIN_CLASS_NAMES = new Set<string>([
   "OideInternal",
   "OideTurtle",
   "OideDb",
+  "OideGrid",
+  "OidePixel",
+  "OidePlot",
 ]);
 
 // ---------------------------------------------------------------------------
@@ -2529,7 +2612,10 @@ class SemanticAnalyzer {
       name === "Object" ||
       name === "OideInternal" ||
       name === "OideTurtle" ||
-      name === "OideDb"
+      name === "OideDb" ||
+      name === "OideGrid" ||
+      name === "OidePixel" ||
+      name === "OidePlot"
     ) {
       this.setResolvedSymbol(node.id, { kind: "builtin_class", className: name });
       return makeClassType(name);
@@ -2945,6 +3031,57 @@ class SemanticAnalyzer {
           const specs = OIDE_TURTLE_METHODS[methodName];
           if (specs) {
             const matched = this.resolveOverload(specs, argTypes, (s) => s.params, memberTok.span, `OideTurtle.${methodName}`, node.id);
+            if (matched) {
+              this.setResolvedSymbol(node.id, {
+                kind: "builtin_call",
+                builtin: matched.builtin,
+                argTypes: matched.params,
+                returnType: matched.returnType,
+              });
+              return matched.returnType;
+            }
+            return TYPE_ERROR;
+          }
+        }
+
+        if (recvSym.className === "OideGrid") {
+          const specs = OIDE_GRID_METHODS[methodName];
+          if (specs) {
+            const matched = this.resolveOverload(specs, argTypes, (s) => s.params, memberTok.span, `OideGrid.${methodName}`, node.id);
+            if (matched) {
+              this.setResolvedSymbol(node.id, {
+                kind: "builtin_call",
+                builtin: matched.builtin,
+                argTypes: matched.params,
+                returnType: matched.returnType,
+              });
+              return matched.returnType;
+            }
+            return TYPE_ERROR;
+          }
+        }
+
+        if (recvSym.className === "OidePixel") {
+          const specs = OIDE_PIXEL_METHODS[methodName];
+          if (specs) {
+            const matched = this.resolveOverload(specs, argTypes, (s) => s.params, memberTok.span, `OidePixel.${methodName}`, node.id);
+            if (matched) {
+              this.setResolvedSymbol(node.id, {
+                kind: "builtin_call",
+                builtin: matched.builtin,
+                argTypes: matched.params,
+                returnType: matched.returnType,
+              });
+              return matched.returnType;
+            }
+            return TYPE_ERROR;
+          }
+        }
+
+        if (recvSym.className === "OidePlot") {
+          const specs = OIDE_PLOT_METHODS[methodName];
+          if (specs) {
+            const matched = this.resolveOverload(specs, argTypes, (s) => s.params, memberTok.span, `OidePlot.${methodName}`, node.id);
             if (matched) {
               this.setResolvedSymbol(node.id, {
                 kind: "builtin_call",

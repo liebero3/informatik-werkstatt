@@ -13,7 +13,11 @@ export {
   type HostIdValue,
   type JavaDatabasePort,
   type JavaHostRuntime,
+  type JavaHostRuntimeOptions,
   type JavaQueryExecutionResult,
+  type StageGridPort,
+  type StagePixelPort,
+  type StagePlotPort,
   type StageTurtlePort,
 } from "./host-runtime.js";
 

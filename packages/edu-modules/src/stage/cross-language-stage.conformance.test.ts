@@ -1,10 +1,22 @@
 import { describe, expect, it } from "vitest";
 import { StageMode, StageOpCode, type CommandBatchPacket } from "@oide/contracts/stage-protocol";
-import { compileAndRunJavaWithStdlib } from "@oide/java-engine";
 import {
+  compileAndRunJavaWithStdlib,
+  type StageGridPort,
+  type StagePixelPort,
+  type StagePlotPort,
+} from "@oide/java-engine";
+import {
+  GridWorldEngine,
+  PixelCanvasEngine,
+  PlotEngine,
   TurtleEngine,
+  computePixelDiff,
   decodeCommandBatch,
+  directionNameToCode,
   parseGridWorldV1,
+  type GridTileName,
+  type GridWorldDocument,
   type TurtleSegment,
 } from "@oide/stage/core";
 import { HeadlessStage } from "@oide/stage/headless";
@@ -36,6 +48,127 @@ function runJavaTurtle(source: string): {
   expect(res.compiled, JSON.stringify(res.diagnostics)).toBe(true);
   expect(res.exitStatus, res.trap?.message).toBe("ok");
   return { stage, engine, stdout: res.stdout };
+}
+
+function runJavaGrid(
+  source: string,
+  mapDoc: GridWorldDocument,
+): {
+  readonly stage: HeadlessStage;
+  readonly world: GridWorldEngine;
+  readonly packets: readonly CommandBatchPacket[];
+  readonly stdout: string;
+} {
+  const stage = new HeadlessStage();
+  const packets: CommandBatchPacket[] = [];
+  const world = new GridWorldEngine(mapDoc, {
+    onBatch: (packet) => {
+      packets.push(packet);
+      stage.applyBatch(packet);
+    },
+  });
+  const bot = world.robot();
+  const gridPort: StageGridPort = {
+    move: () => bot.move(),
+    turnLeft: () => bot.turnLeft(),
+    turnRight: () => bot.turnRight(),
+    pickUp: () => bot.pickUp(),
+    putDown: () => bot.putDown(),
+    setMarker: () => bot.mark(),
+    clearMarker: () => bot.unmark(),
+    isFrontClear: () => bot.isFrontClear(),
+    isLeftClear: () => bot.isLeftClear(),
+    isRightClear: () => bot.isRightClear(),
+    isOnItem: () => bot.isOnItem(),
+    isOnGoal: () => bot.isOnGoal(),
+    getX: () => bot.x,
+    getY: () => bot.y,
+    getHeading: () => directionNameToCode(bot.dir),
+    setTile: (x, y, kind) => world.setTile(x, y, kind as GridTileName),
+    setLabel: (x, y, label) => world.setLabel(x, y, label),
+  };
+  const res = compileAndRunJavaWithStdlib(source, { gridPort });
+  world.flush();
+  expect(res.compiled, JSON.stringify(res.diagnostics)).toBe(true);
+  expect(res.exitStatus, res.trap?.message).toBe("ok");
+  return { stage, world, packets, stdout: res.stdout };
+}
+
+function runJavaPixel(source: string): {
+  readonly stage: HeadlessStage;
+  readonly engines: readonly PixelCanvasEngine[];
+  readonly stdout: string;
+} {
+  const stage = new HeadlessStage();
+  const engines: PixelCanvasEngine[] = [];
+  const pixelPort: StagePixelPort = {
+    create(width, height) {
+      const id = engines.length;
+      engines.push(
+        new PixelCanvasEngine(width, height, {
+          onBatch: (packet) => stage.applyBatch(packet),
+        }),
+      );
+      return id;
+    },
+    getWidth: (id) => engines[id]?.width ?? 0,
+    getHeight: (id) => engines[id]?.height ?? 0,
+    getRed: (id, x, y) => engines[id]?.getPixel(x, y).r ?? 0,
+    getGreen: (id, x, y) => engines[id]?.getPixel(x, y).g ?? 0,
+    getBlue: (id, x, y) => engines[id]?.getPixel(x, y).b ?? 0,
+    setPixel: (id, x, y, r, g, b) => engines[id]?.setPixel(x, y, r, g, b),
+    fill: (id, r, g, b) => engines[id]?.fill(r, g, b),
+    fillRect: (id, x, y, w, h, r, g, b) => engines[id]?.fillRect(x, y, w, h, r, g, b),
+    drawLine: (id, x0, y0, x1, y1, r, g, b) => engines[id]?.drawLine(x0, y0, x1, y1, r, g, b),
+    flush: (id) => engines[id]?.flush(),
+  };
+  const res = compileAndRunJavaWithStdlib(source, { pixelPort });
+  expect(res.compiled, JSON.stringify(res.diagnostics)).toBe(true);
+  expect(res.exitStatus, res.trap?.message).toBe("ok");
+  return { stage, engines, stdout: res.stdout };
+}
+
+function runJavaPlot(source: string): {
+  readonly stage: HeadlessStage;
+  readonly engines: readonly PlotEngine[];
+  readonly stdout: string;
+} {
+  const stage = new HeadlessStage();
+  const engines: PlotEngine[] = [];
+  const plotPort: StagePlotPort = {
+    create(title, xLabel, yLabel) {
+      const id = engines.length;
+      engines.push(
+        new PlotEngine({
+          title,
+          xLabel,
+          yLabel,
+          onBatch: (packet) => stage.applyBatch(packet),
+        }),
+      );
+      return id;
+    },
+    addLine: (id, xs, ys, label, color) =>
+      engines[id]?.line(xs, ys, {
+        label,
+        ...(color !== undefined ? { color } : {}),
+      }),
+    addScatter: (id, xs, ys, label, color) =>
+      engines[id]?.scatter(xs, ys, {
+        label,
+        ...(color !== undefined ? { color } : {}),
+      }),
+    addBar: (id, xs, ys, label, color) =>
+      engines[id]?.bar(xs, ys, {
+        label,
+        ...(color !== undefined ? { color } : {}),
+      }),
+    show: (id) => engines[id]?.commit(),
+  };
+  const res = compileAndRunJavaWithStdlib(source, { plotPort });
+  expect(res.compiled, JSON.stringify(res.diagnostics)).toBe(true);
+  expect(res.exitStatus, res.trap?.message).toBe("ok");
+  return { stage, engines, stdout: res.stdout };
 }
 
 function computeTotalPathLength(segments: readonly TurtleSegment[]): number {
@@ -301,8 +434,52 @@ print(f"{t.heading:.6f}")
     expect(Math.abs(blocksRun.turtleState!.heading - 0)).toBeLessThan(EPSILON);
   });
 
-  it("Scenario 4 — GridWorld Corridor Walk: identical final (x, y), heading, collected items, and goal reached across Python and Blocks", () => {
+  it("Scenario 4 — GridWorld Corridor Walk: identical final (x, y), heading, collected items, and goal reached across Java 21, Python, and Blocks", () => {
     // 5x2 corridor: row 0 open (S....), row 1 walled except goal at (4,1) (####G)
+    const corridorMap = parseGridWorldV1({
+      schema: "oide.gridworld.v1",
+      title: "Corridor Walk",
+      cols: 5,
+      rows: 2,
+      theme: "clean",
+      cells: [
+        "S....",
+        "####G",
+      ],
+      actors: [{ id: "bot", x: 0, y: 0, dir: "east", skin: "robot" }],
+    });
+
+    const javaRun = runJavaGrid(
+      `
+        public class Main {
+          public static void main(String[] args) {
+            GridRobot bot = GridWorld.robot();
+            int collected = 0;
+            while (bot.isFrontClear()) {
+              bot.move();
+              if (bot.isOnItem()) {
+                bot.pickUp();
+                collected++;
+              }
+            }
+            bot.turnRight();
+            while (bot.isFrontClear()) {
+              bot.move();
+              if (bot.isOnItem()) {
+                bot.pickUp();
+                collected++;
+              }
+            }
+            System.out.println(
+              bot.getX() + "," + bot.getY() + "," + bot.getHeading() + "," + collected + "," + bot.isOnGoal()
+            );
+          }
+        }
+      `,
+      corridorMap,
+    );
+    expect(javaRun.stage.mode).toBe(StageMode.GridWorld);
+
     const pyRun = runPython(`
 from werkstatt import GridWorld
 
@@ -331,19 +508,6 @@ print(f"{bot.x},{bot.y},{bot.dir},{collected},{bot.is_on_goal()}")
     expect(pyRun.exitStatus).toBe("ok");
     const pyStage = applyPacketsToStage(pyRun.stagePackets);
     expect(pyStage.mode).toBe(StageMode.GridWorld);
-
-    const corridorMap = parseGridWorldV1({
-      schema: "oide.gridworld.v1",
-      title: "Corridor Walk",
-      cols: 5,
-      rows: 2,
-      theme: "clean",
-      cells: [
-        "S....",
-        "####G",
-      ],
-      actors: [{ id: "bot", x: 0, y: 0, dir: "east", skin: "robot" }],
-    });
 
     const blocksDoc: BlockProgramDocument = {
       schema: BLOCKS_SCHEMA_VERSION,
@@ -395,7 +559,7 @@ print(f"{bot.x},{bot.y},{bot.dir},{collected},{bot.is_on_goal()}")
     const blocksStage = applyPacketsToStage(blocksRun.packets);
     expect(blocksStage.mode).toBe(StageMode.GridWorld);
 
-    // Verify identical final robot state
+    // Verify identical final robot state across all 3 engines (Java 21, Python, Blocks)
     const [pyX, pyY, pyDir, pyCollected, pyOnGoal] = pyRun.stdout.trim().split(",");
     expect(Number.parseInt(pyX!, 10)).toBe(4);
     expect(Number.parseInt(pyY!, 10)).toBe(1);
@@ -403,22 +567,135 @@ print(f"{bot.x},{bot.y},{bot.dir},{collected},{bot.is_on_goal()}")
     expect(Number.parseInt(pyCollected!, 10)).toBe(0);
     expect(pyOnGoal).toBe("True");
 
+    const javaBot = javaRun.world.robot();
+    expect(javaBot.x).toBe(Number.parseInt(pyX!, 10));
+    expect(javaBot.y).toBe(Number.parseInt(pyY!, 10));
+    expect(javaBot.dir).toBe(pyDir);
+    expect(javaBot.inventory).toBe(Number.parseInt(pyCollected!, 10));
+    expect(javaBot.isOnGoal()).toBe(true);
+    expect(javaRun.stdout.trim()).toBe("4,1,2,0,true");
+
     expect(blocksRun.gridState!.robotX).toBe(Number.parseInt(pyX!, 10));
     expect(blocksRun.gridState!.robotY).toBe(Number.parseInt(pyY!, 10));
     expect(blocksRun.gridState!.robotDir).toBe(pyDir);
     expect(blocksRun.gridState!.inventory).toBe(Number.parseInt(pyCollected!, 10));
     expect(blocksRun.gridState!.isOnGoal).toBe(true);
+
+    expect(javaRun.stage.collisions).toBe(0);
     expect(pyStage.collisions).toBe(0);
     expect(blocksStage.collisions).toBe(0);
 
     // Verify identical GridActorMove command count (4 east moves + 1 right turn + 1 south move = 6)
+    const javaMoves = javaRun.packets
+      .flatMap((pkt) => Array.from(decodeCommandBatch(pkt)))
+      .filter((cmd) => cmd.op === StageOpCode.GridActorMove);
     const pyMoves = pyRun.stagePackets
       .flatMap((pkt) => Array.from(decodeCommandBatch(pkt)))
       .filter((cmd) => cmd.op === StageOpCode.GridActorMove);
     const blocksMoves = blocksRun.packets
       .flatMap((pkt) => Array.from(decodeCommandBatch(pkt)))
       .filter((cmd) => cmd.op === StageOpCode.GridActorMove);
+    expect(javaMoves).toHaveLength(6);
     expect(pyMoves).toHaveLength(6);
-    expect(blocksMoves).toHaveLength(pyMoves.length);
+    expect(blocksMoves).toHaveLength(6);
+  });
+
+  it("Scenario 5 — PixelCanvas 8x8 Gradient + Grayscale Filter: exact bit-for-bit parity (matchRatio=1.0, maxChannelDiff=0) across Java 21 and Python", () => {
+    const javaRun = runJavaPixel(`
+      public class Main {
+        public static void main(String[] args) {
+          PixelCanvas img = new PixelCanvas(8, 8);
+          for (int y = 0; y < img.getHeight(); y++) {
+            for (int x = 0; x < img.getWidth(); x++) {
+              img.setPixel(x, y, x * 32, y * 32, (x + y) * 16);
+            }
+          }
+          for (int y = 0; y < img.getHeight(); y++) {
+            for (int x = 0; x < img.getWidth(); x++) {
+              int r = img.getRed(x, y);
+              int g = img.getGreen(x, y);
+              int b = img.getBlue(x, y);
+              int gray = (r * 299 + g * 587 + b * 114) / 1000;
+              img.setPixel(x, y, gray, gray, gray);
+            }
+          }
+          img.flush();
+        }
+      }
+    `);
+    expect(javaRun.stage.mode).toBe(StageMode.PixelCanvas);
+    expect(javaRun.engines).toHaveLength(1);
+    const javaCanvas = javaRun.engines[0]!;
+
+    const pyRun = runPython(`
+from werkstatt import PixelCanvas
+
+img = PixelCanvas(8, 8)
+for y in range(img.height):
+    for x in range(img.width):
+        img.set_pixel(x, y, x * 32, y * 32, (x + y) * 16)
+
+for y in range(img.height):
+    for x in range(img.width):
+        r, g, b, _ = img.get_pixel(x, y)
+        gray = (r * 299 + g * 587 + b * 114) // 1000
+        img.set_pixel(x, y, gray, gray, gray)
+
+img.flush()
+`);
+    expect(pyRun.exitStatus).toBe("ok");
+    const pyStage = applyPacketsToStage(pyRun.stagePackets);
+    expect(pyStage.mode).toBe(StageMode.PixelCanvas);
+
+    const pyRasterPacket = pyRun.stagePackets.find(
+      (pkt) => pkt.rasters !== undefined && pkt.rasters.length > 0,
+    );
+    expect(pyRasterPacket).toBeDefined();
+    const pyRgba = new Uint8ClampedArray(pyRasterPacket!.rasters![0]!);
+
+    const diff = computePixelDiff(javaCanvas, { width: 8, height: 8, data: pyRgba });
+    expect(diff.totalPixels).toBe(64);
+    expect(diff.matchRatio).toBe(1.0);
+    expect(diff.maxChannelDiff).toBe(0);
+    expect(diff.rmse).toBe(0);
+  });
+
+  it("Scenario 6 — Multi-Point Line Plot: identical series data and nice axis bounds across Java 21 and Python", () => {
+    const javaRun = runJavaPlot(`
+      public class Main {
+        public static void main(String[] args) {
+          double[] xs = { 0.0, 1.0, 2.0, 3.0, 4.0, 5.0 };
+          double[] ys = { 0.0, 1.0, 4.0, 9.0, 16.0, 25.0 };
+          Plot p = new Plot("Parabel", "x", "f(x)");
+          p.line(xs, ys, "x^2");
+          p.show();
+        }
+      }
+    `);
+    expect(javaRun.stage.mode).toBe(StageMode.Plot);
+    expect(javaRun.stage.lastPlotScene).not.toBeNull();
+
+    const pyRun = runPython(`
+from werkstatt import Plot
+
+xs = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+ys = [0.0, 1.0, 4.0, 9.0, 16.0, 25.0]
+p = Plot(title="Parabel", x_label="x", y_label="f(x)")
+p.line(xs, ys, label="x^2")
+p.show()
+`);
+    expect(pyRun.exitStatus).toBe("ok");
+    const pyStage = applyPacketsToStage(pyRun.stagePackets);
+    expect(pyStage.mode).toBe(StageMode.Plot);
+    expect(pyStage.lastPlotScene).not.toBeNull();
+
+    const javaScene = javaRun.stage.lastPlotScene!;
+    const pyScene = pyStage.lastPlotScene!;
+    expect(javaScene.title).toBe(pyScene.title);
+    expect(javaScene.xLabel).toBe(pyScene.xLabel);
+    expect(javaScene.yLabel).toBe(pyScene.yLabel);
+    expect(javaScene.xAxis).toEqual(pyScene.xAxis);
+    expect(javaScene.yAxis).toEqual(pyScene.yAxis);
+    expect(javaScene.series).toEqual(pyScene.series);
   });
 });

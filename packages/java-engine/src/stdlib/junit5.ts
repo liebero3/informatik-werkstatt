@@ -16,8 +16,11 @@ import { compileAndRunJava, type CompileAndRunOptions } from "../compiler/index.
 import { analyzeProgram, type SourceFileInput } from "../semantics/index.js";
 import { VmTrapKind } from "../vm/index.js";
 import { getDatabaseStdlibSources } from "./db-bridge.js";
+import { getGridStdlibSources } from "./grid-bridge.js";
 import { getNetStdlibSources } from "./net-bridge.js";
 import { getNrwStdlibSources } from "./nrw-sources.js";
+import { getPixelStdlibSource } from "./pixel-bridge.js";
+import { getPlotStdlibSource } from "./plot-bridge.js";
 import { getQ2StdlibSources } from "./q2-sources.js";
 import { extractDeclaredTypeNames } from "./source-scan.js";
 import { getTurtleStdlibSource } from "./turtle-bridge.js";
@@ -269,6 +272,12 @@ export interface RunJUnitOptions extends Omit<CompileAndRunOptions, "debug"> {
   readonly includeNetwork?: boolean;
   /** Include `Turtle` class automatically (default: `true`). */
   readonly includeTurtle?: boolean;
+  /** Include `GridWorld` & `GridRobot` classes automatically (default: `true`). */
+  readonly includeGrid?: boolean;
+  /** Include `PixelCanvas` class automatically (default: `true`). */
+  readonly includePixel?: boolean;
+  /** Include `Plot` class automatically (default: `true`). */
+  readonly includePlot?: boolean;
 }
 
 function normalizeInputs(files: string | readonly SourceFileInput[]): readonly SourceFileInput[] {
@@ -302,6 +311,15 @@ export function runJUnitTests(
   }
   if (options.includeTurtle !== false && !declaredTypes.has("Turtle")) {
     stdlibFiles.push(getTurtleStdlibSource());
+  }
+  if (options.includeGrid !== false) {
+    stdlibFiles.push(...getGridStdlibSources(userFiles));
+  }
+  if (options.includePixel !== false && !declaredTypes.has("PixelCanvas")) {
+    stdlibFiles.push(getPixelStdlibSource());
+  }
+  if (options.includePlot !== false && !declaredTypes.has("Plot")) {
+    stdlibFiles.push(getPlotStdlibSource());
   }
   if (!declaredTypes.has("Assertions")) {
     stdlibFiles.push({ uri: "stdlib:///junit/Assertions.java", source: JUNIT_ASSERTIONS_SOURCE });
@@ -402,6 +420,9 @@ export function runJUnitTests(
       ...(options.heap !== undefined ? { heap: options.heap } : {}),
       ...(options.turtlePort !== undefined ? { turtlePort: options.turtlePort } : {}),
       ...(options.databasePort !== undefined ? { databasePort: options.databasePort } : {}),
+      ...(options.gridPort !== undefined ? { gridPort: options.gridPort } : {}),
+      ...(options.pixelPort !== undefined ? { pixelPort: options.pixelPort } : {}),
+      ...(options.plotPort !== undefined ? { plotPort: options.plotPort } : {}),
     });
 
     const durationMs = Date.now() - caseStart;

@@ -17,6 +17,9 @@ import { compileToBytecode, type CompiledJavaArtifact } from "./compiler.js";
 import {
   createJavaHostRuntime,
   type JavaDatabasePort,
+  type StageGridPort,
+  type StagePixelPort,
+  type StagePlotPort,
   type StageTurtlePort,
 } from "./host-runtime.js";
 
@@ -36,6 +39,12 @@ export interface CompileAndRunOptions {
   readonly turtlePort?: StageTurtlePort;
   /** Optional JavaDatabasePort for NRW Q2 `DatabaseConnector` / `QueryResult`. */
   readonly databasePort?: JavaDatabasePort;
+  /** Optional StageGridPort for Java `GridWorld` / `GridRobot`. */
+  readonly gridPort?: StageGridPort;
+  /** Optional StagePixelPort for Java `PixelCanvas`. */
+  readonly pixelPort?: StagePixelPort;
+  /** Optional StagePlotPort for Java `Plot`. */
+  readonly plotPort?: StagePlotPort;
 }
 
 export type JavaExecutionExitStatus = "ok" | "compile_error" | "trap" | "step_limit";
@@ -101,6 +110,9 @@ export function compileAndRunJava(
     {
       ...(options.turtlePort !== undefined ? { turtlePort: options.turtlePort } : {}),
       ...(options.databasePort !== undefined ? { databasePort: options.databasePort } : {}),
+      ...(options.gridPort !== undefined ? { gridPort: options.gridPort } : {}),
+      ...(options.pixelPort !== undefined ? { pixelPort: options.pixelPort } : {}),
+      ...(options.plotPort !== undefined ? { plotPort: options.plotPort } : {}),
     },
   );
   const vm = new RegisterVm(artifact.program, {

@@ -12,9 +12,12 @@ import {
 } from "../compiler/index.js";
 import type { SourceFileInput } from "../semantics/index.js";
 import { getDatabaseStdlibSources } from "./db-bridge.js";
+import { getGridStdlibSources } from "./grid-bridge.js";
 import { JUNIT_ASSERTIONS_SOURCE } from "./junit5.js";
 import { getNetStdlibSources } from "./net-bridge.js";
 import { getNrwStdlibSources } from "./nrw-sources.js";
+import { getPixelStdlibSource } from "./pixel-bridge.js";
+import { getPlotStdlibSource } from "./plot-bridge.js";
 import { getQ2StdlibSources } from "./q2-sources.js";
 import { extractDeclaredTypeNames } from "./source-scan.js";
 import { getTurtleStdlibSource } from "./turtle-bridge.js";
@@ -25,6 +28,9 @@ export * from "./db-bridge.js";
 export * from "./net-bridge.js";
 export * from "./junit5.js";
 export * from "./turtle-bridge.js";
+export * from "./grid-bridge.js";
+export * from "./pixel-bridge.js";
+export * from "./plot-bridge.js";
 export * from "./source-scan.js";
 
 export interface StdlibInclusionOptions {
@@ -38,6 +44,12 @@ export interface StdlibInclusionOptions {
   readonly includeNetwork?: boolean;
   /** Include `Turtle` bridge class automatically (default: `true`). */
   readonly includeTurtle?: boolean;
+  /** Include `GridWorld` & `GridRobot` bridge classes automatically (default: `true`). */
+  readonly includeGrid?: boolean;
+  /** Include `PixelCanvas` bridge class automatically (default: `true`). */
+  readonly includePixel?: boolean;
+  /** Include `Plot` bridge class automatically (default: `true`). */
+  readonly includePlot?: boolean;
   /** Include JUnit `Assertions` class automatically (default: `true`). */
   readonly includeAssertions?: boolean;
 }
@@ -68,6 +80,15 @@ export function getStdlibSources(
   }
   if (options.includeTurtle !== false && !declaredTypes.has("Turtle")) {
     stdlibFiles.push(getTurtleStdlibSource());
+  }
+  if (options.includeGrid !== false) {
+    stdlibFiles.push(...getGridStdlibSources(userFiles));
+  }
+  if (options.includePixel !== false && !declaredTypes.has("PixelCanvas")) {
+    stdlibFiles.push(getPixelStdlibSource());
+  }
+  if (options.includePlot !== false && !declaredTypes.has("Plot")) {
+    stdlibFiles.push(getPlotStdlibSource());
   }
   if (options.includeAssertions !== false && !declaredTypes.has("Assertions")) {
     stdlibFiles.push({ uri: "stdlib:///junit/Assertions.java", source: JUNIT_ASSERTIONS_SOURCE });

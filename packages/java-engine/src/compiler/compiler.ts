@@ -2494,6 +2494,68 @@ class JavaBytecodeCompiler {
       return;
     }
 
+    // OideGrid.*, OidePixel.*, OidePlot.* leaf host intrinsics
+    if (
+      sym.builtin.startsWith("OideGrid.") ||
+      sym.builtin.startsWith("OidePixel.") ||
+      sym.builtin.startsWith("OidePlot.")
+    ) {
+      const argTemps: number[] = [];
+      for (let i = 0; i < argNodes.length; i++) {
+        const t = regs.allocTemp();
+        const at = this.compileExpression(fb, regs, argNodes[i]!, t);
+        const pt = sym.argTypes[i] ?? at;
+        this.emitConvert(fb, regs, t, t, at, pt);
+        argTemps.push(t);
+      }
+      const win = regs.allocWindow(Math.max(1, argTemps.length));
+      for (let i = 0; i < argTemps.length; i++) {
+        fb.emitABC(OpCode.MOV, win + i, argTemps[i]!, 0);
+      }
+      const stageHostMap: Record<string, HostIdValue> = {
+        "OideGrid.move": HostId.GRID_MOVE,
+        "OideGrid.turnLeft": HostId.GRID_TURN_LEFT,
+        "OideGrid.turnRight": HostId.GRID_TURN_RIGHT,
+        "OideGrid.pickUp": HostId.GRID_PICK_UP,
+        "OideGrid.putDown": HostId.GRID_PUT_DOWN,
+        "OideGrid.setMarker": HostId.GRID_SET_MARKER,
+        "OideGrid.clearMarker": HostId.GRID_CLEAR_MARKER,
+        "OideGrid.isFrontClear": HostId.GRID_IS_FRONT_CLEAR,
+        "OideGrid.isLeftClear": HostId.GRID_IS_LEFT_CLEAR,
+        "OideGrid.isRightClear": HostId.GRID_IS_RIGHT_CLEAR,
+        "OideGrid.isOnItem": HostId.GRID_IS_ON_ITEM,
+        "OideGrid.isOnGoal": HostId.GRID_IS_ON_GOAL,
+        "OideGrid.getX": HostId.GRID_GET_X,
+        "OideGrid.getY": HostId.GRID_GET_Y,
+        "OideGrid.getHeading": HostId.GRID_GET_HEADING,
+        "OideGrid.setTile": HostId.GRID_SET_TILE,
+        "OideGrid.setLabel": HostId.GRID_SET_LABEL,
+        "OidePixel.create": HostId.PIXEL_CREATE,
+        "OidePixel.getWidth": HostId.PIXEL_GET_WIDTH,
+        "OidePixel.getHeight": HostId.PIXEL_GET_HEIGHT,
+        "OidePixel.getRed": HostId.PIXEL_GET_RED,
+        "OidePixel.getGreen": HostId.PIXEL_GET_GREEN,
+        "OidePixel.getBlue": HostId.PIXEL_GET_BLUE,
+        "OidePixel.setPixel": HostId.PIXEL_SET_PIXEL,
+        "OidePixel.fill": HostId.PIXEL_FILL,
+        "OidePixel.fillRect": HostId.PIXEL_FILL_RECT,
+        "OidePixel.drawLine": HostId.PIXEL_DRAW_LINE,
+        "OidePixel.flush": HostId.PIXEL_FLUSH,
+        "OidePlot.create": HostId.PLOT_CREATE,
+        "OidePlot.addLine": HostId.PLOT_ADD_LINE,
+        "OidePlot.addScatter": HostId.PLOT_ADD_SCATTER,
+        "OidePlot.addBar": HostId.PLOT_ADD_BAR,
+        "OidePlot.show": HostId.PLOT_SHOW,
+      };
+      const hostId = stageHostMap[sym.builtin]!;
+      fb.emitABC(OpCode.CALL_HOST, win, argTemps.length, hostId);
+      if (!isVoidType(sym.returnType)) {
+        fb.emitABC(OpCode.MOV, dst, win, 0);
+      }
+      regs.restoreTop(saved);
+      return;
+    }
+
     // String instance methods
     if (sym.builtin.startsWith("String.")) {
       const recvNode = callee.children()[0]!;

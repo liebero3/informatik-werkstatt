@@ -185,6 +185,48 @@ const SYMBOL_DOCS_DE: Readonly<Record<string, string>> = {
   "Turtle.dot": "Zeichnet einen ausgefüllten Punkt mit dem angegebenen Radius.",
   "Turtle.home": "Bewegt die Turtle zurück zum Ursprung `(0, 0)` mit Blickrichtung 0°.",
 
+  // GridWorld & GridRobot
+  "GridWorld": "Rasterwelt für die `@oide/stage`-Bühne (`robot()`, `setTile`, `setLabel`).",
+  "GridWorld.robot": "Liefert den steuerbaren Roboter (`GridRobot`) der aktuellen Rasterwelt.",
+  "GridWorld.setTile": "Setzt den Kacheltyp (`floor`, `wall`, `goal`, `water`, `visited`, `path`) an Position `(x, y)`.",
+  "GridWorld.setLabel": "Setzt eine kurze Textbeschriftung auf der Kachel `(x, y)`.",
+  "GridRobot": "Steuerbarer Roboter in der `GridWorld`-Rasterwelt.",
+  "GridRobot.move": "Bewegt den Roboter ein Feld in Blickrichtung vorwärts.",
+  "GridRobot.turnLeft": "Dreht den Roboter um 90° nach links.",
+  "GridRobot.turnRight": "Dreht den Roboter um 90° nach rechts.",
+  "GridRobot.pickUp": "Hebt einen Gegenstand auf dem aktuellen Feld auf.",
+  "GridRobot.putDown": "Legt einen Gegenstand auf dem aktuellen Feld ab.",
+  "GridRobot.setMarker": "Setzt eine Markierung auf dem aktuellen Feld.",
+  "GridRobot.clearMarker": "Entfernt die Markierung auf dem aktuellen Feld.",
+  "GridRobot.isFrontClear": "Prüft, ob das Feld direkt vor dem Roboter begehbar ist.",
+  "GridRobot.isLeftClear": "Prüft, ob das Feld links neben dem Roboter begehbar ist.",
+  "GridRobot.isRightClear": "Prüft, ob das Feld rechts neben dem Roboter begehbar ist.",
+  "GridRobot.isOnItem": "Prüft, ob auf dem aktuellen Feld ein Gegenstand liegt.",
+  "GridRobot.isOnGoal": "Prüft, ob der Roboter auf dem Zielfeld steht.",
+  "GridRobot.getX": "Liefert die aktuelle x-Spalte des Roboters (0-basiert).",
+  "GridRobot.getY": "Liefert die aktuelle y-Zeile des Roboters (0-basiert).",
+  "GridRobot.getHeading": "Liefert die aktuelle Blickrichtung des Roboters (0=Nord, 1=Ost, 2=Süd, 3=West).",
+
+  // PixelCanvas
+  "PixelCanvas": "RGB-Pixel-Leinwand (`1..1024 × 1..1024`) für Bildverarbeitung auf `@oide/stage`.",
+  "PixelCanvas.getWidth": "Liefert die Breite der Pixel-Leinwand in Pixeln.",
+  "PixelCanvas.getHeight": "Liefert die Höhe der Pixel-Leinwand in Pixeln.",
+  "PixelCanvas.getRed": "Liefert den Rot-Anteil (`0..255`) des Pixels `(x, y)`.",
+  "PixelCanvas.getGreen": "Liefert den Grün-Anteil (`0..255`) des Pixels `(x, y)`.",
+  "PixelCanvas.getBlue": "Liefert den Blau-Anteil (`0..255`) des Pixels `(x, y)`.",
+  "PixelCanvas.setPixel": "Setzt die RGB-Farbe `(r, g, b)` des Pixels `(x, y)`.",
+  "PixelCanvas.fill": "Füllt die gesamte Leinwand einfarbig mit `(r, g, b)`.",
+  "PixelCanvas.fillRect": "Füllt ein Rechteck `(x, y, w, h)` mit der Farbe `(r, g, b)`.",
+  "PixelCanvas.drawLine": "Zeichnet eine Linie von `(x0, y0)` nach `(x1, y1)` in der Farbe `(r, g, b)`.",
+  "PixelCanvas.flush": "Überträgt alle geänderten Pixel auf die `@oide/stage`-Bühne.",
+
+  // Plot
+  "Plot": "Daten- und Funktionsplotter mit Okabe-Ito-Farben für `@oide/stage`.",
+  "Plot.line": "Fügt dem Diagramm eine Linienreihe aus `xs`- und `ys`-Werten hinzu.",
+  "Plot.scatter": "Fügt dem Diagramm ein Punktdiagramm (Scatter) hinzu.",
+  "Plot.bar": "Fügt dem Diagramm ein Balkendiagramm hinzu.",
+  "Plot.show": "Rendert das Diagramm mit allen Reihen auf der `@oide/stage`-Bühne.",
+
   // Builtins
   "String.length": "Liefert die Anzahl der Zeichen in der Zeichenkette.",
   "String.charAt": "Liefert das Zeichen am angegebenen Index (0-basiert).",
@@ -611,7 +653,7 @@ export class JavaLanguageService {
     const extraKey = options.extraFiles
       ? options.extraFiles.map((f) => `${f.uri}:${f.source.length}:${f.source}`).join("|")
       : "";
-    const cacheKey = `${uri}|${compilationMode}|${options.includeNrwStdlib !== false}|${options.includeQ2Stdlib !== false}|${options.includeDatabase !== false}|${options.includeNetwork !== false}|${options.includeTurtle !== false}|${options.includeAssertions !== false}|${source}|${extraKey}`;
+    const cacheKey = `${uri}|${compilationMode}|${options.includeNrwStdlib !== false}|${options.includeQ2Stdlib !== false}|${options.includeDatabase !== false}|${options.includeNetwork !== false}|${options.includeTurtle !== false}|${options.includeGrid !== false}|${options.includePixel !== false}|${options.includePlot !== false}|${options.includeAssertions !== false}|${source}|${extraKey}`;
 
     if (!bypassCache && this.lastCache !== null && this.lastCache.cacheKey === cacheKey) {
       return { model: this.lastCache.model, root: this.lastCache.root };
