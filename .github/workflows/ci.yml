@@ -85,7 +85,7 @@ jobs:
       - name: Install Playwright Chromium & WebKit with OS dependencies
         run: pnpm exec playwright install --with-deps chromium webkit
 
-      - name: Run Playwright E2E smoke suite
+      - name: Run Playwright E2E fast matrix & workflows
         run: pnpm test:e2e
 
       - name: Upload Playwright report and traces on failure
@@ -96,4 +96,5 @@ jobs:
           path: |
             playwright-report/
             test-results/
+          if-no-files-found: ignore
           retention-days: 7

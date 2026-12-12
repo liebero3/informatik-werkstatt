@@ -14,6 +14,8 @@ web-dist/
 web-dist-meta/
 build/
 coverage/
+playwright-report/
+test-results/
 *.tsbuildinfo
 
 # Local runtime data & secrets

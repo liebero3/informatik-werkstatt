@@ -10,6 +10,7 @@ const E2E_DATA_DIR =
 
 export default defineConfig({
   testDir: "./e2e",
+  outputDir: "test-results",
   fullyParallel: true,
   forbidOnly: Boolean(process.env["CI"]),
   retries: process.env["CI"] ? 1 : 0,

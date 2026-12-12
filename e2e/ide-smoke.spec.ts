@@ -1,21 +1,5 @@
-import { expect, test, type Page } from "@playwright/test";
-
-function trackPageErrors(page: Page): string[] {
-  const errors: string[] = [];
-  page.on("pageerror", (err) => {
-    errors.push(err instanceof Error ? `${err.name}: ${err.message}` : String(err));
-  });
-  return errors;
-}
-
-async function waitForLayoutSettle(page: Page): Promise<void> {
-  await page.evaluate(
-    () =>
-      new Promise<void>((resolve) => {
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
-      }),
-  );
-}
+import { expect, test } from "@playwright/test";
+import { assertNoHorizontalOverflow, trackPageErrors } from "./helpers.js";
 
 test.describe("Viewport matrix — zero horizontal document overflow", () => {
   const viewports = [
@@ -34,17 +18,7 @@ test.describe("Viewport matrix — zero horizontal document overflow", () => {
       await page.goto("/app", { waitUntil: "domcontentloaded" });
       await expect(page.locator('header[aria-label="Startseite"]')).toBeVisible();
       await expect(page.locator('section[aria-label="Freie Werkstätten"]')).toBeVisible();
-      await waitForLayoutSettle(page);
-
-      const metrics = await page.evaluate(() => ({
-        scrollWidth: document.documentElement.scrollWidth,
-        innerWidth: window.innerWidth,
-      }));
-
-      expect(
-        metrics.scrollWidth,
-        `Document scrollWidth (${metrics.scrollWidth}px) must not exceed innerWidth (${metrics.innerWidth}px) on ${vp.name}`,
-      ).toBeLessThanOrEqual(metrics.innerWidth);
+      await assertNoHorizontalOverflow(page, `/app on ${vp.name}`);
       expect(pageErrors).toEqual([]);
     });
 
@@ -57,17 +31,7 @@ test.describe("Viewport matrix — zero horizontal document overflow", () => {
       await page.goto("/app/werkstatt/java", { waitUntil: "domcontentloaded" });
       await expect(page.locator('header[aria-label="Werkzeugleiste"]')).toBeVisible();
       await expect(page.locator(".cm-editor").first()).toBeVisible();
-      await waitForLayoutSettle(page);
-
-      const metrics = await page.evaluate(() => ({
-        scrollWidth: document.documentElement.scrollWidth,
-        innerWidth: window.innerWidth,
-      }));
-
-      expect(
-        metrics.scrollWidth,
-        `Document scrollWidth (${metrics.scrollWidth}px) must not exceed innerWidth (${metrics.innerWidth}px) on ${vp.name}`,
-      ).toBeLessThanOrEqual(metrics.innerWidth);
+      await assertNoHorizontalOverflow(page, `/app/werkstatt/java on ${vp.name}`);
       expect(pageErrors).toEqual([]);
     });
   }
