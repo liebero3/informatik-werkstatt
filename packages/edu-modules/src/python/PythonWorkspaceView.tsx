@@ -4,8 +4,11 @@ import type { CommandBatchPacket, SourceAnchor } from "@oide/contracts/stage-pro
 import {
   CodeEditorCm6,
   EyeOffIcon,
+  formatRunTooltipDe,
   HistoryIcon,
+  isRunShortcutEvent,
   PlayIcon,
+  RUN_SHORTCUT_ARIA,
   StageIcon,
   StepBackIcon,
   StepForwardIcon,
@@ -31,8 +34,61 @@ export interface PythonWorkspaceViewProps {
   readonly value: string;
   readonly theme: ThemeId;
   readonly readOnly?: boolean;
+  readonly showVmMetrics?: boolean;
+  readonly examMode?: boolean;
   readonly onChange?: (nextPython: string) => void;
   readonly onEditorReady?: (api: CodeEditorApi) => void;
+}
+
+export interface PythonConsoleNotice {
+  readonly kind: "idle" | "empty_ok" | "stage_only" | "timetravel_empty" | "no_output";
+  readonly message: string;
+  readonly hint?: string;
+}
+
+export function resolvePythonConsoleNotice(input: {
+  readonly exitStatus: PythonExitStatus | "idle";
+  readonly displayedStdout: string;
+  readonly hasDiagnostics: boolean;
+  readonly hasStageOutput: boolean;
+  readonly inTimeTravelFrame: boolean;
+  readonly examMode: boolean;
+}): PythonConsoleNotice | null {
+  if (input.displayedStdout.length > 0) {
+    return null;
+  }
+  if (input.inTimeTravelFrame) {
+    return {
+      kind: "timetravel_empty",
+      message: "Bis zu diesem Schritt wurde noch nichts ausgegeben.",
+    };
+  }
+  if (input.exitStatus === "idle") {
+    return {
+      kind: "idle",
+      message: "Bereit. Klicke auf „Ausführen“ oder „Debug“.",
+    };
+  }
+  if (input.exitStatus === "ok" && !input.hasDiagnostics) {
+    if (input.hasStageOutput) {
+      return {
+        kind: "stage_only",
+        message: "Ausführung erfolgreich — die Grafik wird im Tab „Bühne“ angezeigt.",
+      };
+    }
+    const hint = input.examMode
+      ? undefined
+      : "Tipp: Nutze print(...), um Text in der Konsole auszugeben.";
+    return {
+      kind: "empty_ok",
+      message: "Ausführung erfolgreich — keine Konsolenausgabe.",
+      ...(hint !== undefined ? { hint } : {}),
+    };
+  }
+  return {
+    kind: "no_output",
+    message: "(Keine Konsolenausgabe)",
+  };
 }
 
 function exitStatusLabelDe(status: PythonExitStatus | "idle"): string {
@@ -63,14 +119,14 @@ export function PythonWorkspaceView({
   value,
   theme,
   readOnly = false,
+  showVmMetrics = false,
+  examMode = false,
   onChange,
   onEditorReady,
 }: PythonWorkspaceViewProps) {
   const [activeTab, setActiveTab] = useState<PythonPanelTab>("stage");
   const [selectedExample, setSelectedExample] = useState<string>("");
-  const [stdout, setStdout] = useState<string>(
-    "Bereit. Klicke auf „Ausführen“ oder „Debug“.",
-  );
+  const [stdout, setStdout] = useState<string>("");
   const [diagnostics, setDiagnostics] = useState<readonly PythonDiagnostic[]>([]);
   const [exitStatus, setExitStatus] = useState<PythonExitStatus | "idle">("idle");
   const [stepsExecuted, setStepsExecuted] = useState<number>(0);
@@ -120,8 +176,32 @@ export function PythonWorkspaceView({
   const hasAlert =
     exitStatus !== "idle" && exitStatus !== "ok";
 
+  const runTooltip = useMemo(() => formatRunTooltipDe("Ausführen"), []);
+  const handleRunFast = useCallback(() => {
+    executePython(value, false);
+  }, [executePython, value]);
+
+  const consoleNotice = useMemo(
+    () =>
+      resolvePythonConsoleNotice({
+        exitStatus,
+        displayedStdout,
+        hasDiagnostics: diagnostics.length > 0,
+        hasStageOutput: stagePackets.length > 0,
+        inTimeTravelFrame: activeFrame !== null,
+        examMode,
+      }),
+    [activeFrame, diagnostics.length, displayedStdout, examMode, exitStatus, stagePackets.length],
+  );
+
   return (
     <div
+      onKeyDown={(e) => {
+        if (isRunShortcutEvent(e)) {
+          e.preventDefault();
+          handleRunFast();
+        }
+      }}
       style={{
         display: "flex",
         flexDirection: "column",
@@ -153,7 +233,9 @@ export function PythonWorkspaceView({
         <button
           type="button"
           class="oide-btn oide-btn--compact oide-btn--primary"
-          onClick={() => executePython(value, false)}
+          title={runTooltip}
+          aria-keyshortcuts={RUN_SHORTCUT_ARIA}
+          onClick={handleRunFast}
         >
           <PlayIcon size={13} />
           <span>Ausführen</span>
@@ -225,7 +307,7 @@ export function PythonWorkspaceView({
           }}
         >
           {exitStatusLabelDe(exitStatus)}
-          {stepsExecuted > 0 ? ` · ${stepsExecuted} Schritte` : ""}
+          {showVmMetrics && stepsExecuted > 0 ? ` · ${stepsExecuted} Schritte` : ""}
         </span>
       </div>
 
@@ -355,6 +437,7 @@ export function PythonWorkspaceView({
             value={value}
             theme={theme}
             readOnly={readOnly}
+            onRunShortcut={handleRunFast}
             onChange={(next) => onChange?.(next)}
             {...(onEditorReady !== undefined ? { onEditorReady } : {})}
           />
@@ -461,25 +544,67 @@ export function PythonWorkspaceView({
 
             {activeTab === "console" ? (
               <div style={{ padding: "12px", minWidth: 0, maxWidth: "100%" }}>
-                <pre
-                  class="oide-code"
-                  style={{
-                    margin: 0,
-                    padding: "10px 12px",
-                    borderRadius: "8px",
-                    border: "1px solid var(--oide-border)",
-                    background: "var(--oide-surface-raised)",
-                    whiteSpace: "pre-wrap",
-                    overflowWrap: "anywhere",
-                    overflowX: "auto",
-                    minWidth: 0,
-                    maxWidth: "100%",
-                    fontSize: "13px",
-                    lineHeight: 1.5,
-                  }}
-                >
-                  {displayedStdout.length > 0 ? displayedStdout : "(Keine Konsolenausgabe)"}
-                </pre>
+                {displayedStdout.length > 0 ? (
+                  <pre
+                    class="oide-code"
+                    style={{
+                      margin: 0,
+                      padding: "10px 12px",
+                      borderRadius: "8px",
+                      border: "1px solid var(--oide-border)",
+                      background: "var(--oide-surface-raised)",
+                      whiteSpace: "pre-wrap",
+                      overflowWrap: "anywhere",
+                      overflowX: "auto",
+                      minWidth: 0,
+                      maxWidth: "100%",
+                      fontSize: "13px",
+                      lineHeight: 1.5,
+                    }}
+                  >
+                    {displayedStdout}
+                  </pre>
+                ) : consoleNotice !== null ? (
+                  <div
+                    role="status"
+                    style={{
+                      padding: "10px 12px",
+                      borderRadius: "8px",
+                      border:
+                        consoleNotice.kind === "empty_ok" || consoleNotice.kind === "stage_only"
+                          ? "1px solid var(--oide-success)"
+                          : "1px solid var(--oide-border)",
+                      background:
+                        consoleNotice.kind === "empty_ok" || consoleNotice.kind === "stage_only"
+                          ? "var(--oide-success-soft)"
+                          : "var(--oide-surface-raised)",
+                      color:
+                        consoleNotice.kind === "empty_ok" || consoleNotice.kind === "stage_only"
+                          ? "var(--oide-fg)"
+                          : "var(--oide-fg-muted)",
+                      fontSize: "13px",
+                      lineHeight: 1.5,
+                      minWidth: 0,
+                      maxWidth: "100%",
+                    }}
+                  >
+                    <div
+                      style={{
+                        fontWeight:
+                          consoleNotice.kind === "empty_ok" || consoleNotice.kind === "stage_only"
+                            ? 500
+                            : 400,
+                      }}
+                    >
+                      {consoleNotice.message}
+                    </div>
+                    {consoleNotice.hint !== undefined ? (
+                      <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)", marginTop: "4px" }}>
+                        {consoleNotice.hint}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
             ) : null}
 

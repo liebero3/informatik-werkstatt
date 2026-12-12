@@ -27,8 +27,11 @@ import {
   CloseIcon,
   CodeEditorCm6,
   FlaskIcon,
+  formatRunTooltipDe,
   HistoryIcon,
+  isRunShortcutEvent,
   PlayIcon,
+  RUN_SHORTCUT_ARIA,
   StageIcon,
   StepBackIcon,
   StepForwardIcon,
@@ -42,13 +45,65 @@ import { HeapCameraView } from "./HeapCameraView.js";
 export type JavaPanelTab = "console" | "stage" | "tests" | "timetravel" | "camera";
 
 const MAIN_URI = "ws:///Main.java";
+const LIVE_LSP_DEBOUNCE_MS = 180;
 
 export interface JavaWorkspaceViewProps {
   readonly value: string;
   readonly theme: ThemeId;
   readonly readOnly?: boolean;
+  readonly showVmMetrics?: boolean;
+  readonly examMode?: boolean;
   readonly onChange?: (nextJava: string) => void;
   readonly onEditorReady?: (api: CodeEditorApi) => void;
+}
+
+export interface JavaConsoleNotice {
+  readonly kind: "idle" | "empty_ok" | "stage_only";
+  readonly message: string;
+  readonly hint?: string;
+}
+
+export function resolveJavaConsoleNotice(input: {
+  readonly exitStatus: string;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly hasTrap: boolean;
+  readonly userDiagnosticsCount: number;
+  readonly hasStageOutput: boolean;
+  readonly compilationMode: string;
+  readonly examMode: boolean;
+}): JavaConsoleNotice | null {
+  if (input.exitStatus === "idle") {
+    return {
+      kind: "idle",
+      message: "Bereit. Klicke auf „Ausführen“ oder „JUnit“.",
+    };
+  }
+  if (
+    input.exitStatus === "ok" &&
+    input.stdout.length === 0 &&
+    input.stderr.length === 0 &&
+    !input.hasTrap &&
+    input.userDiagnosticsCount === 0
+  ) {
+    if (input.hasStageOutput) {
+      return {
+        kind: "stage_only",
+        message: "Ausführung erfolgreich — die Grafik wird im Tab „Bühne“ angezeigt.",
+      };
+    }
+    const hint = input.examMode
+      ? undefined
+      : input.compilationMode === "compact_source"
+        ? "Tipp: Nutze IO.println(...), um Text in der Konsole auszugeben."
+        : "Tipp: Nutze System.out.println(...), um Text in der Konsole auszugeben.";
+    return {
+      kind: "empty_ok",
+      message: "Ausführung erfolgreich — keine Konsolenausgabe.",
+      ...(hint !== undefined ? { hint } : {}),
+    };
+  }
+  return null;
 }
 
 interface DebugSnapshot {
@@ -98,14 +153,14 @@ export function JavaWorkspaceView({
   value,
   theme,
   readOnly = false,
+  showVmMetrics = false,
+  examMode = false,
   onChange,
   onEditorReady,
 }: JavaWorkspaceViewProps) {
   const [activeTab, setActiveTab] = useState<JavaPanelTab>("console");
   const [selectedExample, setSelectedExample] = useState<string>("");
-  const [stdout, setStdout] = useState<string>(
-    "Bereit. Klicke auf „Ausführen“ oder „JUnit“.",
-  );
+  const [stdout, setStdout] = useState<string>("");
   const [stderr, setStderr] = useState<string>("");
   const [diagnostics, setDiagnostics] = useState<readonly Diagnostic[]>([]);
   const [diagnosticsSource, setDiagnosticsSource] = useState<string | null>(null);
@@ -128,11 +183,42 @@ export function JavaWorkspaceView({
   const [pointerIncidents, setPointerIncidents] = useState<readonly PointerIncident[]>([]);
 
   const lspService = useMemo(() => new JavaLanguageService(), []);
-  const liveLspInfo = useMemo(() => {
-    const liveDiags = lspService.getDiagnostics(MAIN_URI, value);
-    const quickFixes = lspService.getQuickFixes(MAIN_URI, value, liveDiags);
-    const inlayHints = lspService.getInlayHints(MAIN_URI, value);
-    return { liveDiags, quickFixes, inlayHints };
+  const immediateNextLspRef = useRef<boolean>(false);
+  const lastAnalyzedValueRef = useRef<string>(value);
+  const [liveLspInfo, setLiveLspInfo] = useState<{
+    readonly source: string;
+    readonly liveDiags: readonly Diagnostic[];
+    readonly inlayHintsCount: number;
+  }>(() => ({
+    source: value,
+    liveDiags: lspService.getDiagnostics(MAIN_URI, value),
+    inlayHintsCount: lspService.getInlayHints(MAIN_URI, value).length,
+  }));
+
+  useEffect(() => {
+    if (lastAnalyzedValueRef.current === value) {
+      return;
+    }
+
+    const analyzeNow = () => {
+      lastAnalyzedValueRef.current = value;
+      setLiveLspInfo({
+        source: value,
+        liveDiags: lspService.getDiagnostics(MAIN_URI, value),
+        inlayHintsCount: lspService.getInlayHints(MAIN_URI, value).length,
+      });
+    };
+
+    if (immediateNextLspRef.current) {
+      immediateNextLspRef.current = false;
+      analyzeNow();
+      return;
+    }
+
+    const timer = setTimeout(analyzeNow, LIVE_LSP_DEBOUNCE_MS);
+    return () => {
+      clearTimeout(timer);
+    };
   }, [lspService, value]);
 
   const syncHeapCamera = useCallback(
@@ -290,26 +376,62 @@ export function JavaWorkspaceView({
       setSelectedExample(exampleId);
       const ex = JAVA_STARTER_EXAMPLES.find((e) => e.id === (exampleId as JavaStarterExampleId));
       if (!ex) return;
+      immediateNextLspRef.current = true;
       onChange?.(ex.source);
     },
     [onChange],
   );
 
-  const userDiagnostics = useMemo(() => {
+  const { userDiagnostics, userDiagnosticsSource } = useMemo(() => {
     if (diagnosticsSource === value) {
       const base = diagnostics.filter((d) => !d.uri.startsWith("stdlib:///"));
-      if (base.length > 0) return base;
+      if (base.length > 0) {
+        return { userDiagnostics: base, userDiagnosticsSource: diagnosticsSource };
+      }
     }
-    return liveLspInfo.liveDiags;
-  }, [diagnostics, diagnosticsSource, liveLspInfo.liveDiags, value]);
+    return {
+      userDiagnostics: liveLspInfo.liveDiags,
+      userDiagnosticsSource: liveLspInfo.source,
+    };
+  }, [diagnostics, diagnosticsSource, liveLspInfo.liveDiags, liveLspInfo.source, value]);
 
   const quickFixes = useMemo(
-    () => lspService.getQuickFixes(MAIN_URI, value, userDiagnostics),
-    [lspService, userDiagnostics, value],
+    () =>
+      userDiagnostics.length > 0 && userDiagnosticsSource === value
+        ? lspService.getQuickFixes(MAIN_URI, value, userDiagnostics)
+        : [],
+    [lspService, userDiagnostics, userDiagnosticsSource, value],
+  );
+
+  const runTooltip = useMemo(() => formatRunTooltipDe("Ausführen"), []);
+  const handleRunFast = useCallback(() => {
+    runJava(value, "fast");
+  }, [runJava, value]);
+
+  const compilationMode = useMemo(() => detectJavaCompilationMode(value), [value]);
+  const consoleNotice = useMemo(
+    () =>
+      resolveJavaConsoleNotice({
+        exitStatus,
+        stdout,
+        stderr,
+        hasTrap: trap !== null,
+        userDiagnosticsCount: userDiagnostics.length,
+        hasStageOutput,
+        compilationMode,
+        examMode,
+      }),
+    [compilationMode, examMode, exitStatus, hasStageOutput, stderr, stdout, trap, userDiagnostics.length],
   );
 
   return (
     <div
+      onKeyDown={(e) => {
+        if (isRunShortcutEvent(e)) {
+          e.preventDefault();
+          handleRunFast();
+        }
+      }}
       style={{
         display: "flex",
         flexDirection: "column",
@@ -341,7 +463,9 @@ export function JavaWorkspaceView({
         <button
           type="button"
           class="oide-btn oide-btn--primary oide-btn--compact"
-          onClick={() => runJava(value, "fast")}
+          title={runTooltip}
+          aria-keyshortcuts={RUN_SHORTCUT_ARIA}
+          onClick={handleRunFast}
         >
           <PlayIcon size={13} />
           <span>Ausführen</span>
@@ -411,6 +535,7 @@ export function JavaWorkspaceView({
             value={value}
             theme={theme}
             readOnly={readOnly}
+            onRunShortcut={handleRunFast}
             {...(onChange !== undefined ? { onChange } : {})}
             {...(onEditorReady !== undefined ? { onEditorReady } : {})}
           />
@@ -547,12 +672,47 @@ export function JavaWorkspaceView({
                   >
                     {javaStatusLabelDe(exitStatus)}
                   </span>
-                  {lastSteps > 0 ? (
+                  {showVmMetrics && lastSteps > 0 ? (
                     <span style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
                       {lastSteps.toLocaleString("de-DE")} VM-Schritte
                     </span>
                   ) : null}
                 </div>
+
+                {consoleNotice !== null ? (
+                  <div
+                    role="status"
+                    style={{
+                      padding: "10px 12px",
+                      borderRadius: "8px",
+                      border:
+                        consoleNotice.kind === "idle"
+                          ? "1px solid var(--oide-border)"
+                          : "1px solid var(--oide-success)",
+                      background:
+                        consoleNotice.kind === "idle"
+                          ? "var(--oide-surface-raised)"
+                          : "var(--oide-success-soft)",
+                      color:
+                        consoleNotice.kind === "idle"
+                          ? "var(--oide-fg-muted)"
+                          : "var(--oide-fg)",
+                      fontSize: "13px",
+                      lineHeight: 1.5,
+                      minWidth: 0,
+                      maxWidth: "100%",
+                    }}
+                  >
+                    <div style={{ fontWeight: consoleNotice.kind === "idle" ? 400 : 500 }}>
+                      {consoleNotice.message}
+                    </div>
+                    {consoleNotice.hint !== undefined ? (
+                      <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)", marginTop: "4px" }}>
+                        {consoleNotice.hint}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
 
                 {stdout.length > 0 ? (
                   <pre
@@ -685,9 +845,9 @@ export function JavaWorkspaceView({
                       );
                     })}
                   </ul>
-                ) : liveLspInfo.inlayHints.length > 0 ? (
+                ) : showVmMetrics && liveLspInfo.inlayHintsCount > 0 ? (
                   <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
-                    LSP aktiv: keine Fehler · {liveLspInfo.inlayHints.length} Typ-/Parameter-Hinweis(e) erkannt
+                    LSP aktiv: keine Fehler · {liveLspInfo.inlayHintsCount} Typ-/Parameter-Hinweis(e) erkannt
                   </div>
                 ) : null}
               </div>

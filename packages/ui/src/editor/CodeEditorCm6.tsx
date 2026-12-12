@@ -1,7 +1,27 @@
 import { useEffect, useRef } from "preact/hooks";
-import { Annotation, EditorState, RangeSetBuilder, StateField, type Extension } from "@codemirror/state";
-import { Decoration, EditorView, lineNumbers, type DecorationSet } from "@codemirror/view";
+import {
+  Annotation,
+  Compartment,
+  EditorState,
+  Prec,
+  RangeSetBuilder,
+  StateField,
+  type Extension,
+} from "@codemirror/state";
+import {
+  Decoration,
+  EditorView,
+  keymap,
+  lineNumbers,
+  type DecorationSet,
+} from "@codemirror/view";
 import type { DiagnosticItem, ThemeId } from "@oide/contracts";
+import {
+  clearPendingEmits,
+  decideExternalSync,
+  hasUserDocChange,
+  recordLocalEmit,
+} from "./editor-sync.js";
 import {
   isEditIntersectingLockedRegions,
   parseLockedRegions,
@@ -17,6 +37,8 @@ export interface CodeEditorCm6Props {
   readonly extraExtensions?: readonly Extension[];
   readonly ariaLabel?: string;
   readonly onChange?: (nextValue: string) => void;
+  /** Invoked when the user presses `Ctrl+Enter` / `Cmd+Enter` inside the editor. */
+  readonly onRunShortcut?: () => void;
   /** Exposes an imperative text-insert helper (used by `<CodeSymbolBar>` and native iPad bridge). */
   readonly onEditorReady?: (api: CodeEditorApi) => void;
 }
@@ -62,7 +84,71 @@ function buildLockedDecorations(state: EditorState): DecorationSet {
   return builder.finish();
 }
 
-const externalSyncAnnotation = Annotation.define<boolean>();
+export const externalSyncAnnotation = Annotation.define<boolean>();
+
+export const darkThemeCompartment = new Compartment();
+
+export function isDarkTheme(theme: ThemeId): boolean {
+  return theme === "dark" || theme === "hc-dark";
+}
+
+/**
+ * Static module-level CodeMirror 6 theme bound to `--oide-*` CSS custom properties.
+ * Mounted unlayered by StyleModule after CM6's `baseTheme` so light, dark, hc-light,
+ * and hc-dark render crisp gutters, carets, selections, and typography without leaking
+ * `<style>` tags on re-renders.
+ */
+export const oideEditorTheme: Extension = EditorView.theme({
+  "&": {
+    height: "100%",
+    maxWidth: "100%",
+    fontSize: "var(--oide-code-size)",
+    fontVariantLigatures: "none",
+    backgroundColor: "var(--oide-editor-bg)",
+    color: "var(--oide-fg)",
+  },
+  "&.cm-focused": {
+    outline: "2px solid var(--oide-focus-ring)",
+    outlineOffset: "-2px",
+  },
+  ".cm-scroller": {
+    fontFamily: "var(--oide-font-mono)",
+    overflow: "auto",
+    maxWidth: "100%",
+    WebkitOverflowScrolling: "touch",
+  },
+  ".cm-content": {
+    padding: "10px 0",
+    caretColor: "var(--oide-fg)",
+  },
+  ".cm-gutters": {
+    backgroundColor: "var(--oide-editor-gutter, var(--oide-surface-raised))",
+    color: "var(--oide-fg-muted)",
+    border: "none",
+    paddingLeft: "4px",
+    "&.cm-gutters-before": {
+      borderRight: "1px solid var(--oide-border)",
+    },
+  },
+  ".cm-activeLineGutter": {
+    backgroundColor: "var(--oide-surface-raised)",
+    color: "var(--oide-fg)",
+  },
+  ".cm-cursor, .cm-dropCursor": {
+    borderLeftColor: "var(--oide-fg)",
+  },
+  "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection":
+    {
+      backgroundColor: "var(--oide-accent-soft)",
+    },
+  ".cm-selectionMatch": {
+    backgroundColor: "var(--oide-accent-soft)",
+  },
+  ".oide-cm6-locked-line": {
+    backgroundColor: "var(--oide-editor-locked-bg)",
+    borderLeft: "3px solid var(--oide-editor-locked-border)",
+  },
+});
 
 const lockedRegionsGuard = EditorState.transactionFilter.of((tr) => {
   if (!tr.docChanged || tr.annotation(externalSyncAnnotation) === true) {
@@ -120,12 +206,18 @@ export function CodeEditorCm6({
   extraExtensions = [],
   ariaLabel = "Code-Editor",
   onChange,
+  onRunShortcut,
   onEditorReady,
 }: CodeEditorCm6Props) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
+  const onRunShortcutRef = useRef(onRunShortcut);
+  onRunShortcutRef.current = onRunShortcut;
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
+  const pendingEmitsRef = useRef<string[]>([]);
 
   useEffect(() => {
     const parent = containerRef.current;
@@ -133,16 +225,46 @@ export function CodeEditorCm6({
       return;
     }
 
+    clearPendingEmits(pendingEmitsRef.current);
+
     const updateListener = EditorView.updateListener.of((update) => {
-      if (update.docChanged) {
-        onChangeRef.current?.(update.state.doc.toString());
+      if (!update.docChanged) {
+        return;
       }
+      if (!hasUserDocChange(update.transactions, externalSyncAnnotation)) {
+        return;
+      }
+      const handler = onChangeRef.current;
+      if (!handler) {
+        return;
+      }
+      const nextDoc = update.state.doc.toString();
+      recordLocalEmit(pendingEmitsRef.current, nextDoc);
+      handler(nextDoc);
     });
+
+    const runShortcutKeymap = Prec.highest(
+      keymap.of([
+        {
+          key: "Mod-Enter",
+          run: () => {
+            if (!onRunShortcutRef.current) {
+              return false;
+            }
+            onRunShortcutRef.current();
+            return true;
+          },
+        },
+      ]),
+    );
 
     const state = EditorState.create({
       doc: value,
       extensions: [
         lineNumbers(),
+        oideEditorTheme,
+        darkThemeCompartment.of(EditorView.darkTheme.of(isDarkTheme(themeRef.current))),
+        runShortcutKeymap,
         lockedRegionsField,
         lockedLineDecorationsField,
         lockedRegionsGuard,
@@ -173,21 +295,36 @@ export function CodeEditorCm6({
     });
 
     return () => {
+      clearPendingEmits(pendingEmitsRef.current);
       view.destroy();
       viewRef.current = null;
     };
   }, [ariaLabel, readOnly]);
 
-  // Synchronize external value changes without recreating the EditorView
+  // Reconfigure CM6's darkTheme facet without recreating the EditorView
+  useEffect(() => {
+    const view = viewRef.current;
+    if (view === null) {
+      return;
+    }
+    view.dispatch({
+      effects: darkThemeCompartment.reconfigure(
+        EditorView.darkTheme.of(isDarkTheme(theme)),
+      ),
+    });
+  }, [theme]);
+
+  // Synchronize external value changes without overwriting newer local input
   useEffect(() => {
     const view = viewRef.current;
     if (view === null) {
       return;
     }
     const currentDoc = view.state.doc.toString();
-    if (currentDoc !== value) {
+    const decision = decideExternalSync(pendingEmitsRef.current, currentDoc, value);
+    if (decision.action === "apply") {
       view.dispatch({
-        changes: { from: 0, to: currentDoc.length, insert: value },
+        changes: { from: decision.from, to: decision.to, insert: decision.insert },
         annotations: externalSyncAnnotation.of(true),
       });
     }

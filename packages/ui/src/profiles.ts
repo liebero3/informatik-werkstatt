@@ -22,6 +22,7 @@ export interface UiProfileManifest {
   readonly showBugButton: boolean;
   readonly showCodeSymbolBar: boolean;
   readonly showSharedWipeButton: boolean;
+  readonly showVmMetrics: boolean;
   readonly allowLocalStorage: boolean;
 }
 
@@ -45,6 +46,7 @@ export const UI_PROFILE_MANIFESTS: Readonly<Record<UiProfileId, UiProfileManifes
     showBugButton: false, // Explorer only surfaces bug reports on internal crash
     showCodeSymbolBar: false,
     showSharedWipeButton: true,
+    showVmMetrics: false,
     allowLocalStorage: true,
   },
   workshop: {
@@ -62,6 +64,7 @@ export const UI_PROFILE_MANIFESTS: Readonly<Record<UiProfileId, UiProfileManifes
     showBugButton: true,
     showCodeSymbolBar: true,
     showSharedWipeButton: false,
+    showVmMetrics: false,
     allowLocalStorage: true,
   },
   sek2: {
@@ -79,6 +82,7 @@ export const UI_PROFILE_MANIFESTS: Readonly<Record<UiProfileId, UiProfileManifes
     showBugButton: true,
     showCodeSymbolBar: true,
     showSharedWipeButton: false,
+    showVmMetrics: true,
     allowLocalStorage: true,
   },
 } as const;
@@ -92,6 +96,7 @@ export interface UiConfigOverrides {
   readonly pinnableDrawer?: boolean;
   readonly showBugButton?: boolean;
   readonly showCodeSymbolBar?: boolean;
+  readonly showVmMetrics?: boolean;
 }
 
 export interface ResolveEffectiveUiConfigInput {
@@ -139,6 +144,7 @@ export function resolveEffectiveUiConfig(
   let showBugButton = overrides.showBugButton ?? base.showBugButton;
   let showCodeSymbolBar = overrides.showCodeSymbolBar ?? base.showCodeSymbolBar;
   let showSharedWipeButton = base.showSharedWipeButton;
+  const showVmMetrics = overrides.showVmMetrics ?? base.showVmMetrics;
   let allowLocalStorage = base.allowLocalStorage;
 
   // 2. Pedagogical preset adjustments
@@ -191,6 +197,7 @@ export function resolveEffectiveUiConfig(
     showBugButton,
     showCodeSymbolBar,
     showSharedWipeButton,
+    showVmMetrics,
     allowLocalStorage,
     preset: input.preset,
     sharedDevice: input.sharedDevice,
