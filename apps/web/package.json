@@ -1,0 +1,22 @@
+{
+  "name": "@oide/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@oide/client-core": "workspace:*",
+    "@oide/contracts": "workspace:*",
+    "@oide/ui": "workspace:*",
+    "@preact/signals": "catalog:",
+    "preact": "catalog:"
+  },
+  "devDependencies": {
+    "vite": "catalog:"
+  }
+}
