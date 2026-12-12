@@ -9,7 +9,11 @@ export type StageSpecTypeName =
   | "void"
   | "coord[]"
   | "tile"
-  | "direction";
+  | "direction"
+  | "number[]"
+  | "function"
+  | "sprite"
+  | "rgba";
 
 export interface StageApiParamSpec {
   readonly name: string;
@@ -51,6 +55,31 @@ export interface StageApiSpecV1 {
       readonly documentSchema: "oide.gridworld.v1";
       readonly actorMethods: readonly StageApiMethodSpec[];
       readonly cellMethods: readonly StageApiMethodSpec[];
+    };
+    readonly spriteStage: {
+      readonly coordinateSystem: "bottom-left-stage";
+      readonly fixedHz: 60;
+      readonly maxSprites: 512;
+      readonly maxClones: 64;
+      readonly stageMethods: readonly StageApiMethodSpec[];
+      readonly spriteMethods: readonly StageApiMethodSpec[];
+      readonly spriteProperties: readonly StageApiPropertySpec[];
+      readonly input: {
+        readonly canonicalName: "Input";
+        readonly aliases: readonly ["Key"];
+        readonly methods: readonly StageApiMethodSpec[];
+      };
+    };
+    readonly pixelCanvas: {
+      readonly coordinateSystem: "top-left-matrix";
+      readonly maxDimension: 1024;
+      readonly methods: readonly StageApiMethodSpec[];
+    };
+    readonly plot: {
+      readonly canonicalName: "Plot";
+      readonly aliases: readonly ["Plotter"];
+      readonly coordinateSystem: "center-math";
+      readonly methods: readonly StageApiMethodSpec[];
     };
   };
 }
@@ -340,6 +369,341 @@ export const STAGE_API_SPEC_V1: StageApiSpecV1 = {
           params: [],
           returns: "integer",
           docDe: "Schließt eine Berechnungsgeneration als Schritt in der Zeitleiste ab.",
+        },
+      ],
+    },
+    spriteStage: {
+      coordinateSystem: "bottom-left-stage",
+      fixedHz: 60,
+      maxSprites: 512,
+      maxClones: 64,
+      stageMethods: [
+        {
+          name: "init",
+          pythonName: "init",
+          params: [
+            { name: "width", type: "integer", optional: true, defaultValue: 800, docDe: "Bühnenbreite in Einheiten" },
+            { name: "height", type: "integer", optional: true, defaultValue: 600, docDe: "Bühnenhöhe in Einheiten" },
+            { name: "background", type: "color", optional: true, defaultValue: "#0F172A", docDe: "Hintergrundfarbe" },
+          ],
+          returns: "void",
+          docDe: "Initialisiert die 2D-Sprite-Bühne.",
+        },
+        {
+          name: "onUpdate",
+          pythonName: "on_update",
+          blocklyId: "stage_forever",
+          params: [{ name: "fn", type: "function", docDe: "Callback für jeden 60-Hz-Tick (dt)" }],
+          returns: "void",
+          docDe: "Registriert die Spiellogik, die 60-mal pro Sekunde ausgeführt wird.",
+        },
+        {
+          name: "every",
+          pythonName: "every",
+          params: [
+            { name: "intervalSec", type: "number", docDe: "Intervall in Sekunden" },
+            { name: "fn", type: "function", docDe: "Wiederkehrender Callback" },
+          ],
+          returns: "integer",
+          docDe: "Führt eine Funktion regelmäßig alle intervalSec Sekunden aus.",
+        },
+        {
+          name: "ask",
+          pythonName: "ask",
+          blocklyId: "stage_ask",
+          params: [
+            { name: "prompt", type: "string", docDe: "Frage an die Benutzerin oder den Benutzer" },
+            { name: "callback", type: "function", optional: true, docDe: "Callback mit der eingegebenen Antwort" },
+          ],
+          returns: "string",
+          docDe: "Stellt eine interaktive Eingabefrage auf der Bühne (ersetzt stage.prompt).",
+        },
+        {
+          name: "shakeCamera",
+          pythonName: "shake_camera",
+          blocklyId: "stage_camera_shake",
+          params: [
+            { name: "amp", type: "number", docDe: "Stärke des Wackelns in Einheiten" },
+            { name: "sec", type: "number", docDe: "Dauer in Sekunden" },
+          ],
+          returns: "void",
+          docDe: "Lässt die Bühnenkamera deterministisch wackeln.",
+        },
+        {
+          name: "burstParticles",
+          pythonName: "burst_particles",
+          blocklyId: "stage_particles_burst",
+          params: [
+            { name: "x", type: "number", docDe: "x-Position" },
+            { name: "y", type: "number", docDe: "y-Position" },
+            { name: "preset", type: "string", optional: true, defaultValue: "spark", docDe: "Partikel-Preset" },
+            { name: "color", type: "color", optional: true, defaultValue: "#E69F00", docDe: "Partikelfarbe" },
+            { name: "count", type: "integer", optional: true, defaultValue: 16, docDe: "Anzahl der Partikel" },
+          ],
+          returns: "void",
+          docDe: "Erzeugt einen deterministischen Partikel-Effekt an (x, y).",
+        },
+        {
+          name: "playSound",
+          pythonName: "play_sound",
+          blocklyId: "stage_play_sound",
+          params: [
+            { name: "presetOrFreq", type: "string", docDe: "Sound-Preset oder Frequenz in Hz" },
+            { name: "durationMs", type: "number", optional: true, defaultValue: 150, docDe: "Dauer in Millisekunden" },
+          ],
+          returns: "void",
+          docDe: "Spielt ein WebAudio-Sound-Preset oder einen Synthesizer-Ton ab.",
+        },
+      ],
+      spriteMethods: [
+        {
+          name: "moveAndSlide",
+          pythonName: "move_and_slide",
+          blocklyId: "sprite_move_and_slide",
+          params: [
+            { name: "dx", type: "number", docDe: "Bewegung in x-Richtung" },
+            { name: "dy", type: "number", docDe: "Bewegung in y-Richtung" },
+          ],
+          returns: "boolean",
+          docDe: "Bewegt den Sprite und gleitet sauber an soliden Hindernissen entlang.",
+        },
+        {
+          name: "moveAndBounce",
+          pythonName: "move_and_bounce",
+          blocklyId: "sprite_move_and_bounce",
+          params: [
+            { name: "dx", type: "number", docDe: "Bewegung in x-Richtung" },
+            { name: "dy", type: "number", docDe: "Bewegung in y-Richtung" },
+            { name: "restitution", type: "number", optional: true, defaultValue: 1, docDe: "Abprallfaktor (0..1)" },
+          ],
+          returns: "boolean",
+          docDe: "Bewegt den Sprite und prallt an soliden Hindernissen ab.",
+        },
+        {
+          name: "clampToStage",
+          pythonName: "clamp_to_stage",
+          blocklyId: "sprite_clamp_to_stage",
+          params: [],
+          returns: "void",
+          docDe: "Hält den Sprite innerhalb der sichtbaren Bühnengrenzen.",
+        },
+        {
+          name: "wrapAroundStage",
+          pythonName: "wrap_around_stage",
+          blocklyId: "sprite_wrap_around_stage",
+          params: [],
+          returns: "void",
+          docDe: "Lässt den Sprite am gegenüberliegenden Bühnenrand wieder erscheinen.",
+        },
+        {
+          name: "collidesWith",
+          pythonName: "collides_with",
+          blocklyId: "sprite_collides_with",
+          params: [{ name: "other", type: "sprite", docDe: "Anderer Sprite" }],
+          returns: "boolean",
+          docDe: "Prüft präzise auf Kollision (AABB, Kreis oder rotiertes OBB via SAT).",
+        },
+        {
+          name: "say",
+          pythonName: "say",
+          blocklyId: "sprite_say",
+          params: [
+            { name: "text", type: "string", docDe: "Sprechblasen-Text" },
+            { name: "ttlSec", type: "number", optional: true, defaultValue: 2, docDe: "Anzeigedauer in Sekunden" },
+          ],
+          returns: "void",
+          docDe: "Zeigt eine Sprechblase über dem Sprite an.",
+        },
+        {
+          name: "clone",
+          pythonName: "clone",
+          blocklyId: "sprite_clone",
+          params: [],
+          returns: "sprite",
+          docDe: "Erzeugt einen Klon des Sprites (maximal 64 aktive Klone).",
+        },
+      ],
+      spriteProperties: [
+        { name: "x", pythonName: "x", javaGetter: "getX", type: "number", docDe: "Aktuelle x-Position." },
+        { name: "y", pythonName: "y", javaGetter: "getY", type: "number", docDe: "Aktuelle y-Position." },
+        { name: "vx", pythonName: "vx", javaGetter: "getVx", type: "number", docDe: "Geschwindigkeit in x-Richtung." },
+        { name: "vy", pythonName: "vy", javaGetter: "getVy", type: "number", docDe: "Geschwindigkeit in y-Richtung." },
+        { name: "rotDeg", pythonName: "rot_deg", javaGetter: "getRotation", type: "number", docDe: "Drehwinkel in Grad." },
+        { name: "visible", pythonName: "visible", javaGetter: "isVisible", type: "boolean", docDe: "Sichtbarkeit des Sprites." },
+      ],
+      input: {
+        canonicalName: "Input",
+        aliases: ["Key"],
+        methods: [
+          {
+            name: "axisX",
+            pythonName: "axis_x",
+            blocklyId: "input_axis_x",
+            params: [],
+            returns: "number",
+            docDe: "Liefert die horizontale Steuerachse (-1 links, 0 neutral, +1 rechts).",
+          },
+          {
+            name: "axisY",
+            pythonName: "axis_y",
+            blocklyId: "input_axis_y",
+            params: [],
+            returns: "number",
+            docDe: "Liefert die vertikale Steuerachse (-1 unten, 0 neutral, +1 oben).",
+          },
+          {
+            name: "isKeyDown",
+            pythonName: "is_key_down",
+            blocklyId: "input_key_down",
+            params: [{ name: "key", type: "string", docDe: "Tastenname (z. B. 'Space', 'ArrowLeft')" }],
+            returns: "boolean",
+            docDe: "Prüft, ob eine Taste aktuell gedrückt gehalten wird.",
+          },
+          {
+            name: "isKeyPressed",
+            pythonName: "is_key_pressed",
+            blocklyId: "input_key_pressed",
+            params: [{ name: "key", type: "string", docDe: "Tastenname" }],
+            returns: "boolean",
+            docDe: "Prüft flankengesteuert, ob eine Taste in diesem Tick neu gedrückt wurde.",
+          },
+        ],
+      },
+    },
+    pixelCanvas: {
+      coordinateSystem: "top-left-matrix",
+      maxDimension: 1024,
+      methods: [
+        {
+          name: "getPixel",
+          pythonName: "get_pixel",
+          params: [
+            { name: "x", type: "integer", docDe: "Spalte (0..width-1)" },
+            { name: "y", type: "integer", docDe: "Zeile (0..height-1)" },
+          ],
+          returns: "rgba",
+          docDe: "Liest die RGBA-Farbwerte (0..255) eines Pixels aus.",
+        },
+        {
+          name: "setPixel",
+          pythonName: "set_pixel",
+          params: [
+            { name: "x", type: "integer", docDe: "Spalte" },
+            { name: "y", type: "integer", docDe: "Zeile" },
+            { name: "r", type: "integer", docDe: "Rot-Anteil (0..255)" },
+            { name: "g", type: "integer", docDe: "Grün-Anteil (0..255)" },
+            { name: "b", type: "integer", docDe: "Blau-Anteil (0..255)" },
+            { name: "a", type: "integer", optional: true, defaultValue: 255, docDe: "Alpha-Anteil (0..255)" },
+          ],
+          returns: "void",
+          docDe: "Setzt ein einzelnes Pixel auf die angegebene RGBA-Farbe.",
+        },
+        {
+          name: "fill",
+          pythonName: "fill",
+          params: [
+            { name: "r", type: "integer", docDe: "Rot (0..255)" },
+            { name: "g", type: "integer", docDe: "Grün (0..255)" },
+            { name: "b", type: "integer", docDe: "Blau (0..255)" },
+            { name: "a", type: "integer", optional: true, defaultValue: 255, docDe: "Alpha (0..255)" },
+          ],
+          returns: "void",
+          docDe: "Füllt die gesamte Pixel-Leinwand einfarbig.",
+        },
+        {
+          name: "fillRect",
+          pythonName: "fill_rect",
+          params: [
+            { name: "x", type: "integer", docDe: "Linke obere x-Koordinate" },
+            { name: "y", type: "integer", docDe: "Linke obere y-Koordinate" },
+            { name: "w", type: "integer", docDe: "Breite in Pixeln" },
+            { name: "h", type: "integer", docDe: "Höhe in Pixeln" },
+            { name: "r", type: "integer", docDe: "Rot (0..255)" },
+            { name: "g", type: "integer", docDe: "Grün (0..255)" },
+            { name: "b", type: "integer", docDe: "Blau (0..255)" },
+          ],
+          returns: "void",
+          docDe: "Füllt ein Rechteck mit einer RGBA-Farbe.",
+        },
+        {
+          name: "drawLine",
+          pythonName: "draw_line",
+          params: [
+            { name: "x0", type: "integer", docDe: "Start-x" },
+            { name: "y0", type: "integer", docDe: "Start-y" },
+            { name: "x1", type: "integer", docDe: "Ziel-x" },
+            { name: "y1", type: "integer", docDe: "Ziel-y" },
+            { name: "r", type: "integer", docDe: "Rot (0..255)" },
+            { name: "g", type: "integer", docDe: "Grün (0..255)" },
+            { name: "b", type: "integer", docDe: "Blau (0..255)" },
+          ],
+          returns: "void",
+          docDe: "Zeichnet eine pixelgenaue Bresenham-Linie.",
+        },
+        {
+          name: "flush",
+          pythonName: "flush",
+          params: [],
+          returns: "void",
+          docDe: "Überträgt nur den geänderten Bildbereich (Dirty-Rect) an den Renderer.",
+        },
+      ],
+    },
+    plot: {
+      canonicalName: "Plot",
+      aliases: ["Plotter"],
+      coordinateSystem: "center-math",
+      methods: [
+        {
+          name: "line",
+          pythonName: "line",
+          params: [
+            { name: "xs", type: "number[]", docDe: "x-Werte" },
+            { name: "ys", type: "number[]", docDe: "y-Werte" },
+            { name: "label", type: "string", optional: true, docDe: "Legenden-Bezeichnung" },
+          ],
+          returns: "void",
+          docDe: "Fügt eine Linienreihe mit Okabe-Ito-Farbe hinzu.",
+        },
+        {
+          name: "scatter",
+          pythonName: "scatter",
+          params: [
+            { name: "xs", type: "number[]", docDe: "x-Werte" },
+            { name: "ys", type: "number[]", docDe: "y-Werte" },
+            { name: "label", type: "string", optional: true, docDe: "Legenden-Bezeichnung" },
+          ],
+          returns: "void",
+          docDe: "Fügt ein Streudiagramm (Punktwolke) hinzu.",
+        },
+        {
+          name: "bar",
+          pythonName: "bar",
+          params: [
+            { name: "xs", type: "number[]", docDe: "x-Positionen" },
+            { name: "ys", type: "number[]", docDe: "Balkenhöhen" },
+            { name: "label", type: "string", optional: true, docDe: "Legenden-Bezeichnung" },
+          ],
+          returns: "void",
+          docDe: "Fügt ein Balkendiagramm hinzu.",
+        },
+        {
+          name: "plotFunction",
+          pythonName: "function",
+          params: [
+            { name: "fn", type: "function", docDe: "Mathematische Funktion f(x)" },
+            { name: "xMin", type: "number", docDe: "Untere Intervallgrenze" },
+            { name: "xMax", type: "number", docDe: "Obere Intervallgrenze" },
+          ],
+          returns: "void",
+          docDe: "Zeichnet einen Funktionsgraphen mit sicherer Lückenbehandlung für NaN/Infinity.",
+        },
+        {
+          name: "commit",
+          pythonName: "show",
+          params: [],
+          returns: "void",
+          docDe: "Überträgt das fertige Diagramm an den Bühnen-Renderer.",
         },
       ],
     },

@@ -6,20 +6,27 @@ import {
   type StageModeValue,
   type StagePort,
 } from "@oide/contracts/stage-protocol";
-import { OKABE_ITO_PALETTE, parseColor, rgbaToCss } from "../core/color.js";
+import { OKABE_ITO_PALETTE, OKABE_ITO_SERIES, parseColor, rgbaToCss } from "../core/color.js";
 import {
   GridDirection,
   GridItemActionCode,
   GridTileCode,
+  HudKindCode,
+  SpriteHitboxShapeCode,
   StageOriginKind,
   TurtleHeadingModeCode,
   decodeCommandBatch,
   type DecodedStageCommand,
   type GridDirectionValue,
   type GridTileCodeValue,
+  type HudKindCodeValue,
+  type SpriteFrameRecord,
+  type SpriteHitboxRecord,
   type StageOriginKindValue,
   type TurtleHeadingModeCodeValue,
 } from "../core/command-encoder.js";
+import { parsePlotSceneJson, type PlotScene } from "../core/plot-engine.js";
+import { StagePrng } from "../core/prng.js";
 import {
   findSegmentAtPoint,
   type TurtleDot,
@@ -195,6 +202,40 @@ export interface GridCollisionVisual {
   readonly reason: string;
 }
 
+export interface CameraRenderState {
+  x: number;
+  y: number;
+  zoom: number;
+  shakeAmp: number;
+  shakeSec: number;
+}
+
+export interface SpriteSpeechVisual {
+  readonly spriteId: number;
+  readonly text: string;
+  readonly ttlSec: number;
+}
+
+export interface ParticleBurstVisual {
+  readonly x: number;
+  readonly y: number;
+  readonly presetId: number;
+  readonly rgba: number;
+  readonly count: number;
+  readonly seed: number;
+}
+
+export interface HudRenderItem {
+  readonly id: number;
+  readonly kind: HudKindCodeValue;
+  readonly x: number;
+  readonly y: number;
+  readonly value: number;
+  readonly max: number;
+  readonly rgba: number;
+  readonly text: string;
+}
+
 export interface StageRenderState {
   mode: StageModeValue;
   worldWidth: number;
@@ -202,6 +243,9 @@ export interface StageRenderState {
   originKind: StageOriginKindValue;
   bgRgba: number;
   seq: number;
+
+  // Camera
+  camera: CameraRenderState;
 
   // Layer A: Turtle
   turtles: Map<number, TurtleAvatarState>;
@@ -218,6 +262,19 @@ export interface StageRenderState {
   gridActors: Map<number, GridRenderActor>;
   lastPing: GridPingVisual | null;
   lastCollision: GridCollisionVisual | null;
+
+  // Layer C: SpriteStage
+  sprites: SpriteFrameRecord[];
+  hitboxes: SpriteHitboxRecord[];
+  speeches: Map<number, SpriteSpeechVisual>;
+  particleBursts: ParticleBurstVisual[];
+  hudItems: Map<number, HudRenderItem>;
+
+  // Layer D: PixelCanvas & Plot
+  pixelWidth: number;
+  pixelHeight: number;
+  pixelRgba: Uint8ClampedArray | null;
+  plotScene: PlotScene | null;
 }
 
 function createInitialRenderState(): StageRenderState {
@@ -228,6 +285,7 @@ function createInitialRenderState(): StageRenderState {
     originKind: StageOriginKind.CenterMath,
     bgRgba: parseColor(OKABE_ITO_PALETTE.WHITE),
     seq: 0,
+    camera: { x: 0, y: 0, zoom: 1, shakeAmp: 0, shakeSec: 0 },
     turtles: new Map(),
     segments: [],
     polygons: [],
@@ -240,6 +298,15 @@ function createInitialRenderState(): StageRenderState {
     gridActors: new Map(),
     lastPing: null,
     lastCollision: null,
+    sprites: [],
+    hitboxes: [],
+    speeches: new Map(),
+    particleBursts: [],
+    hudItems: new Map(),
+    pixelWidth: 0,
+    pixelHeight: 0,
+    pixelRgba: null,
+    plotScene: null,
   };
 }
 
@@ -252,6 +319,14 @@ function cloneRenderState(state: StageRenderState): StageRenderState {
   for (const [id, a] of state.gridActors) {
     gridActors.set(id, { ...a });
   }
+  const speeches = new Map<number, SpriteSpeechVisual>();
+  for (const [id, sp] of state.speeches) {
+    speeches.set(id, { ...sp });
+  }
+  const hudItems = new Map<number, HudRenderItem>();
+  for (const [id, h] of state.hudItems) {
+    hudItems.set(id, { ...h });
+  }
   return {
     mode: state.mode,
     worldWidth: state.worldWidth,
@@ -259,6 +334,7 @@ function cloneRenderState(state: StageRenderState): StageRenderState {
     originKind: state.originKind,
     bgRgba: state.bgRgba,
     seq: state.seq,
+    camera: { ...state.camera },
     turtles,
     segments: state.segments.slice(),
     polygons: state.polygons.slice(),
@@ -271,6 +347,15 @@ function cloneRenderState(state: StageRenderState): StageRenderState {
     gridActors,
     lastPing: state.lastPing !== null ? { ...state.lastPing } : null,
     lastCollision: state.lastCollision !== null ? { ...state.lastCollision } : null,
+    sprites: state.sprites.slice(),
+    hitboxes: state.hitboxes.slice(),
+    speeches,
+    particleBursts: state.particleBursts.slice(),
+    hudItems,
+    pixelWidth: state.pixelWidth,
+    pixelHeight: state.pixelHeight,
+    pixelRgba: state.pixelRgba !== null ? new Uint8ClampedArray(state.pixelRgba) : null,
+    plotScene: state.plotScene,
   };
 }
 
@@ -283,13 +368,41 @@ function applyCommandToRenderState(state: StageRenderState, cmd: DecodedStageCom
       state.worldHeight = cmd.height;
       state.originKind = cmd.originKind;
       state.bgRgba = cmd.bgRgba;
+      state.camera = { x: 0, y: 0, zoom: 1, shakeAmp: 0, shakeSec: 0 };
+      state.sprites = [];
+      state.hitboxes = [];
+      state.speeches.clear();
+      state.particleBursts = [];
+      state.hudItems.clear();
+      state.plotScene = null;
+      if (cmd.mode === StageMode.PixelCanvas) {
+        const w = Math.max(1, Math.min(1024, Math.floor(cmd.width)));
+        const h = Math.max(1, Math.min(1024, Math.floor(cmd.height)));
+        state.pixelWidth = w;
+        state.pixelHeight = h;
+        state.pixelRgba = new Uint8ClampedArray(w * h * 4);
+      } else {
+        state.pixelWidth = 0;
+        state.pixelHeight = 0;
+        state.pixelRgba = null;
+      }
       break;
     case StageOpCode.Clear:
       state.segments.length = 0;
       state.polygons.length = 0;
       state.dots.length = 0;
       state.texts.length = 0;
+      state.particleBursts.length = 0;
       if (cmd.bgRgba !== 0) state.bgRgba = cmd.bgRgba;
+      break;
+    case StageOpCode.SetCamera:
+      state.camera = {
+        x: cmd.x,
+        y: cmd.y,
+        zoom: cmd.zoom > 0 ? cmd.zoom : 1,
+        shakeAmp: cmd.shakeAmp,
+        shakeSec: cmd.shakeSec,
+      };
       break;
     case StageOpCode.TurtleSpawn:
       state.turtles.set(cmd.turtleId, {
@@ -453,6 +566,79 @@ function applyCommandToRenderState(state: StageRenderState, cmd: DecodedStageCom
         reason: cmd.reason,
       };
       break;
+    case StageOpCode.SpriteFrameBatch:
+      state.sprites = cmd.sprites.slice();
+      state.hitboxes = [];
+      state.speeches.clear();
+      state.particleBursts = [];
+      break;
+    case StageOpCode.SpriteHitboxDbg:
+      state.hitboxes = cmd.hitboxes.slice();
+      break;
+    case StageOpCode.SpriteSpeech:
+      if (cmd.text.length > 0 && cmd.ttlSec > 0) {
+        state.speeches.set(cmd.spriteId, {
+          spriteId: cmd.spriteId,
+          text: cmd.text,
+          ttlSec: cmd.ttlSec,
+        });
+      } else {
+        state.speeches.delete(cmd.spriteId);
+      }
+      break;
+    case StageOpCode.ParticleBurst:
+      state.particleBursts.push({
+        x: cmd.x,
+        y: cmd.y,
+        presetId: cmd.presetId,
+        rgba: cmd.rgba,
+        count: cmd.count,
+        seed: cmd.seed,
+      });
+      break;
+    case StageOpCode.HudUpdate:
+      if (cmd.kind === HudKindCode.Remove) {
+        state.hudItems.delete(cmd.hudId);
+      } else {
+        state.hudItems.set(cmd.hudId, {
+          id: cmd.hudId,
+          kind: cmd.kind,
+          x: cmd.x,
+          y: cmd.y,
+          value: cmd.value,
+          max: cmd.max,
+          rgba: cmd.rgba,
+          text: cmd.text,
+        });
+      }
+      break;
+    case StageOpCode.PixelBlitRect: {
+      if (state.pixelRgba === null || state.pixelWidth <= 0 || state.pixelHeight <= 0) {
+        break;
+      }
+      const dstW = state.pixelWidth;
+      const dstH = state.pixelHeight;
+      const dst = state.pixelRgba;
+      const src = cmd.rgba;
+      for (let row = 0; row < cmd.h; row++) {
+        const dy = cmd.y + row;
+        if (dy < 0 || dy >= dstH) continue;
+        for (let col = 0; col < cmd.w; col++) {
+          const dx = cmd.x + col;
+          if (dx < 0 || dx >= dstW) continue;
+          const srcOff = (row * cmd.w + col) * 4;
+          const dstOff = (dy * dstW + dx) * 4;
+          dst[dstOff] = src[srcOff]!;
+          dst[dstOff + 1] = src[srcOff + 1]!;
+          dst[dstOff + 2] = src[srcOff + 2]!;
+          dst[dstOff + 3] = src[srcOff + 3]!;
+        }
+      }
+      break;
+    }
+    case StageOpCode.PlotCommit:
+      state.plotScene = parsePlotSceneJson(cmd.json);
+      break;
     default:
       break;
   }
@@ -561,6 +747,12 @@ export class TimelineHistory {
 
 // --- Structural Canvas2D Interfaces (0 DOM lib required!) ---
 
+export interface ImageDataLike {
+  readonly width: number;
+  readonly height: number;
+  readonly data: Uint8ClampedArray;
+}
+
 export interface Canvas2DContextLike {
   fillStyle: string;
   strokeStyle: string;
@@ -574,6 +766,9 @@ export interface Canvas2DContextLike {
   save(): void;
   restore(): void;
   setTransform(a: number, b: number, c: number, d: number, e: number, f: number): void;
+  translate?(x: number, y: number): void;
+  rotate?(angleRad: number): void;
+  scale?(x: number, y: number): void;
   clearRect(x: number, y: number, w: number, h: number): void;
   fillRect(x: number, y: number, w: number, h: number): void;
   strokeRect(x: number, y: number, w: number, h: number): void;
@@ -586,6 +781,8 @@ export interface Canvas2DContextLike {
   stroke(): void;
   fillText(text: string, x: number, y: number): void;
   setLineDash?(segments: number[]): void;
+  createImageData?(width: number, height: number): ImageDataLike;
+  putImageData?(imageData: ImageDataLike, dx: number, dy: number): void;
 }
 
 export interface CanvasLike {
@@ -593,6 +790,19 @@ export interface CanvasLike {
   height: number;
   getContext(contextId: "2d"): Canvas2DContextLike | null;
 }
+
+export interface SpriteAssetVisual {
+  readonly width?: number;
+  readonly height?: number;
+  readonly color?: string;
+  readonly label?: string;
+  readonly draw?: (ctx: Canvas2DContextLike, sprite: SpriteFrameRecord, vp: LetterboxViewport) => void;
+}
+
+export type SpriteAssetResolver = (
+  assetIdx: number,
+  frame: number,
+) => SpriteAssetVisual | null;
 
 export interface StageRendererOptions {
   readonly cssWidth?: number;
@@ -603,6 +813,7 @@ export interface StageRendererOptions {
   readonly showProtractor?: boolean;
   readonly showGhostPath?: boolean;
   readonly showTurtleAvatar?: boolean;
+  readonly assetResolver?: SpriteAssetResolver;
 }
 
 /**
@@ -626,6 +837,7 @@ export class StageCanvas2DRenderer implements StagePort {
   showProtractor: boolean;
   showGhostPath: boolean;
   showTurtleAvatar: boolean;
+  assetResolver: SpriteAssetResolver | undefined;
 
   constructor(canvas: CanvasLike, options: StageRendererOptions = {}) {
     const ctx = canvas.getContext("2d");
@@ -642,6 +854,7 @@ export class StageCanvas2DRenderer implements StagePort {
     this.showProtractor = options.showProtractor ?? false;
     this.showGhostPath = options.showGhostPath ?? false;
     this.showTurtleAvatar = options.showTurtleAvatar ?? true;
+    this.assetResolver = options.assetResolver;
 
     this.viewport = computeLetterboxViewport(
       this.cssWidth,
@@ -724,6 +937,12 @@ export class StageCanvas2DRenderer implements StagePort {
 
     if (this.renderState.mode === StageMode.GridWorld) {
       this.renderGridWorld(ctx);
+    } else if (this.renderState.mode === StageMode.SpriteStage) {
+      this.renderSpriteStage(ctx);
+    } else if (this.renderState.mode === StageMode.PixelCanvas) {
+      this.renderPixelCanvas(ctx);
+    } else if (this.renderState.mode === StageMode.Plot) {
+      this.renderPlot(ctx);
     } else {
       this.renderTurtle(ctx);
     }
@@ -1067,6 +1286,374 @@ export class StageCanvas2DRenderer implements StagePort {
     ctx.lineTo(cx + dx * len, cy + dy * len);
     ctx.stroke();
     ctx.restore();
+  }
+
+  private worldToCameraScreen(wx: number, wy: number, vp: LetterboxViewport): ScreenPoint {
+    const cam = this.renderState.camera;
+    const zoom = cam.zoom > 0 ? cam.zoom : 1;
+    const cx = vp.originKind === StageOriginKind.CenterMath ? 0 : vp.worldWidth * 0.5;
+    const cy = vp.originKind === StageOriginKind.CenterMath ? 0 : vp.worldHeight * 0.5;
+    const tx = (wx - cam.x - cx) * zoom + cx;
+    const ty = (wy - cam.y - cy) * zoom + cy;
+    return worldToScreen(tx, ty, vp);
+  }
+
+  private renderSpriteStage(ctx: Canvas2DContextLike): void {
+    const vp = this.viewport;
+    const zoom = this.renderState.camera.zoom > 0 ? this.renderState.camera.zoom : 1;
+    const scale = vp.scale * zoom;
+
+    // 1. Render sprites in z-order (already sorted by engine; keep stable order)
+    const spritePosById = new Map<number, ScreenPoint>();
+    for (let i = 0; i < this.renderState.sprites.length; i++) {
+      const s = this.renderState.sprites[i]!;
+      const p = this.worldToCameraScreen(s.x, s.y, vp);
+      spritePosById.set(s.id, p);
+
+      const resolved = this.assetResolver?.(Math.round(s.assetIdx), Math.round(s.frame)) ?? null;
+      ctx.save();
+      ctx.globalAlpha = clamp01(s.alpha);
+
+      if (resolved?.draw !== undefined) {
+        resolved.draw(ctx, s, vp);
+      } else {
+        const w = (resolved?.width ?? 32) * Math.abs(s.sx) * scale;
+        const h = (resolved?.height ?? 32) * Math.abs(s.sy) * scale;
+        const color =
+          resolved?.color ??
+          OKABE_ITO_SERIES[Math.abs(Math.round(s.assetIdx)) % OKABE_ITO_SERIES.length]!;
+
+        if (ctx.translate !== undefined && ctx.rotate !== undefined) {
+          ctx.translate(p.x, p.y);
+          ctx.rotate((-s.rot * Math.PI) / 180);
+          ctx.fillStyle = color;
+          ctx.fillRect(-w * 0.5, -h * 0.5, w, h);
+          ctx.strokeStyle = OKABE_ITO_PALETTE.WHITE;
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(-w * 0.5, -h * 0.5, w, h);
+          if (resolved?.label !== undefined) {
+            ctx.fillStyle = OKABE_ITO_PALETTE.WHITE;
+            ctx.font = `${Math.max(9, Math.round(11 * scale))}px sans-serif`;
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(resolved.label, 0, 0);
+          }
+        } else {
+          ctx.fillStyle = color;
+          ctx.fillRect(p.x - w * 0.5, p.y - h * 0.5, w, h);
+          ctx.strokeStyle = OKABE_ITO_PALETTE.WHITE;
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(p.x - w * 0.5, p.y - h * 0.5, w, h);
+        }
+      }
+      ctx.restore();
+    }
+
+    // 2. Deterministic ParticleBursts
+    for (let i = 0; i < this.renderState.particleBursts.length; i++) {
+      const burst = this.renderState.particleBursts[i]!;
+      const prng = new StagePrng(burst.seed);
+      const origin = this.worldToCameraScreen(burst.x, burst.y, vp);
+      ctx.save();
+      ctx.fillStyle = rgbaToCss(burst.rgba);
+      for (let j = 0; j < burst.count; j++) {
+        const angle = prng.nextFloat() * Math.PI * 2;
+        const dist = prng.nextRange(4, 28) * scale;
+        const rad = Math.max(1.5, prng.nextRange(1.5, 4) * scale);
+        ctx.beginPath();
+        ctx.arc(
+          origin.x + Math.cos(angle) * dist,
+          origin.y + Math.sin(angle) * dist,
+          rad,
+          0,
+          Math.PI * 2,
+        );
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // 3. Optional high-contrast dashed Hitbox Debug Overlay
+    if (this.renderState.hitboxes.length > 0) {
+      ctx.save();
+      ctx.strokeStyle = OKABE_ITO_PALETTE.SKY_BLUE;
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash?.([4, 3]);
+      for (let i = 0; i < this.renderState.hitboxes.length; i++) {
+        const hb = this.renderState.hitboxes[i]!;
+        const p = this.worldToCameraScreen(hb.x, hb.y, vp);
+        const w = hb.w * scale;
+        const h = hb.h * scale;
+        if (hb.shapeKind === SpriteHitboxShapeCode.Circle) {
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, w * 0.5, 0, Math.PI * 2);
+          ctx.stroke();
+        } else if (hb.shapeKind === SpriteHitboxShapeCode.Obb && hb.rot !== 0) {
+          const rad = (-hb.rot * Math.PI) / 180;
+          const cos = Math.cos(rad);
+          const sin = Math.sin(rad);
+          const hw = w * 0.5;
+          const hh = h * 0.5;
+          const corners: ReadonlyArray<readonly [number, number]> = [
+            [-hw, -hh],
+            [hw, -hh],
+            [hw, hh],
+            [-hw, hh],
+          ];
+          ctx.beginPath();
+          for (let c = 0; c < corners.length; c++) {
+            const [lx, ly] = corners[c]!;
+            const rx = p.x + lx * cos - ly * sin;
+            const ry = p.y + lx * sin + ly * cos;
+            if (c === 0) ctx.moveTo(rx, ry);
+            else ctx.lineTo(rx, ry);
+          }
+          ctx.closePath();
+          ctx.stroke();
+        } else {
+          ctx.strokeRect(p.x - w * 0.5, p.y - h * 0.5, w, h);
+        }
+      }
+      ctx.restore();
+    }
+
+    // 4. Sprite Speech Bubbles
+    for (const sp of this.renderState.speeches.values()) {
+      const pos = spritePosById.get(sp.spriteId);
+      if (pos === undefined) continue;
+      const bubbleW = Math.max(48, sp.text.length * 7 + 16);
+      const bubbleH = 24;
+      const bx = pos.x - bubbleW * 0.5;
+      const by = pos.y - 42 * scale;
+      ctx.save();
+      ctx.fillStyle = OKABE_ITO_PALETTE.WHITE;
+      ctx.strokeStyle = OKABE_ITO_PALETTE.MIDNIGHT;
+      ctx.lineWidth = 1.5;
+      ctx.fillRect(bx, by, bubbleW, bubbleH);
+      ctx.strokeRect(bx, by, bubbleW, bubbleH);
+      ctx.fillStyle = OKABE_ITO_PALETTE.MIDNIGHT;
+      ctx.font = "12px sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(sp.text, pos.x, by + bubbleH * 0.5);
+      ctx.restore();
+    }
+
+    // 5. HUD items (screen/stage-anchored, unaffected by camera transform)
+    for (const item of this.renderState.hudItems.values()) {
+      const hx = vp.offsetX + item.x * vp.scale;
+      const hy = vp.offsetY + item.y * vp.scale;
+      ctx.save();
+      if (item.kind === HudKindCode.Text) {
+        ctx.fillStyle = rgbaToCss(item.rgba);
+        ctx.font = `600 ${Math.max(11, Math.round(14 * vp.scale))}px sans-serif`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        ctx.fillText(item.text, hx, hy);
+      } else if (item.kind === HudKindCode.Bar) {
+        const barW = 120 * vp.scale;
+        const barH = 14 * vp.scale;
+        const ratio = clamp01(item.max > 0 ? item.value / item.max : 0);
+        ctx.fillStyle = "#1E293B";
+        ctx.fillRect(hx, hy, barW, barH);
+        ctx.fillStyle = rgbaToCss(item.rgba);
+        ctx.fillRect(hx, hy, barW * ratio, barH);
+        ctx.strokeStyle = OKABE_ITO_PALETTE.WHITE;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(hx, hy, barW, barH);
+      }
+      ctx.restore();
+    }
+  }
+
+  private renderPixelCanvas(ctx: Canvas2DContextLike): void {
+    const rgba = this.renderState.pixelRgba;
+    const pw = this.renderState.pixelWidth;
+    const ph = this.renderState.pixelHeight;
+    if (rgba === null || pw <= 0 || ph <= 0) return;
+
+    const vp = this.viewport;
+    if (
+      ctx.createImageData !== undefined &&
+      ctx.putImageData !== undefined &&
+      Math.abs(vp.scale - 1) < 1e-3 &&
+      this.dpr === 1
+    ) {
+      const imgData = ctx.createImageData(pw, ph);
+      imgData.data.set(rgba);
+      ctx.putImageData(imgData, Math.round(vp.offsetX), Math.round(vp.offsetY));
+      return;
+    }
+
+    // Nearest-neighbor pixel-grid fallback compatible with minimal Canvas2DContextLike
+    const cellW = vp.scale;
+    const cellH = vp.scale;
+    for (let y = 0; y < ph; y++) {
+      for (let x = 0; x < pw; x++) {
+        const off = (y * pw + x) * 4;
+        const a = rgba[off + 3]!;
+        if (a === 0) continue;
+        const r = rgba[off]!;
+        const g = rgba[off + 1]!;
+        const b = rgba[off + 2]!;
+        ctx.fillStyle =
+          a === 255
+            ? `rgb(${r}, ${g}, ${b})`
+            : `rgba(${r}, ${g}, ${b}, ${Math.round((a / 255) * 1000) / 1000})`;
+        ctx.fillRect(
+          vp.offsetX + x * cellW,
+          vp.offsetY + y * cellH,
+          Math.ceil(cellW),
+          Math.ceil(cellH),
+        );
+      }
+    }
+  }
+
+  private renderPlot(ctx: Canvas2DContextLike): void {
+    const scene = this.renderState.plotScene;
+    if (scene === null) return;
+
+    const vp = this.viewport;
+    const stageW = vp.worldWidth * vp.scale;
+    const stageH = vp.worldHeight * vp.scale;
+    const marginLeft = 64 * vp.scale;
+    const marginRight = 20 * vp.scale;
+    const marginTop = (scene.title.length > 0 ? 40 : 20) * vp.scale;
+    const marginBottom = 48 * vp.scale;
+    const plotX = vp.offsetX + marginLeft;
+    const plotY = vp.offsetY + marginTop;
+    const plotW = Math.max(20, stageW - marginLeft - marginRight);
+    const plotH = Math.max(20, stageH - marginTop - marginBottom);
+
+    const xSpan = Math.max(1e-12, scene.xAxis.max - scene.xAxis.min);
+    const ySpan = Math.max(1e-12, scene.yAxis.max - scene.yAxis.min);
+    const mapX = (x: number): number => plotX + ((x - scene.xAxis.min) / xSpan) * plotW;
+    const mapY = (y: number): number => plotY + plotH - ((y - scene.yAxis.min) / ySpan) * plotH;
+
+    // Title
+    if (scene.title.length > 0) {
+      ctx.save();
+      ctx.fillStyle = OKABE_ITO_PALETTE.MIDNIGHT;
+      ctx.font = `600 ${Math.max(11, Math.round(15 * vp.scale))}px sans-serif`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(scene.title, vp.offsetX + stageW * 0.5, vp.offsetY + 20 * vp.scale);
+      ctx.restore();
+    }
+
+    // Gridlines & ticks
+    ctx.save();
+    ctx.font = `${Math.max(9, Math.round(11 * vp.scale))}px sans-serif`;
+    for (const tx of scene.xAxis.ticks) {
+      const sx = mapX(tx);
+      if (scene.grid) {
+        ctx.strokeStyle = "#E2E8F0";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(sx, plotY);
+        ctx.lineTo(sx, plotY + plotH);
+        ctx.stroke();
+      }
+      ctx.fillStyle = OKABE_ITO_PALETTE.SLATE;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+      ctx.fillText(String(tx), sx, plotY + plotH + 6 * vp.scale);
+    }
+
+    for (const ty of scene.yAxis.ticks) {
+      const sy = mapY(ty);
+      if (scene.grid) {
+        ctx.strokeStyle = "#E2E8F0";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(plotX, sy);
+        ctx.lineTo(plotX + plotW, sy);
+        ctx.stroke();
+      }
+      ctx.fillStyle = OKABE_ITO_PALETTE.SLATE;
+      ctx.textAlign = "right";
+      ctx.textBaseline = "middle";
+      ctx.fillText(String(ty), plotX - 6 * vp.scale, sy);
+    }
+
+    // Frame border
+    ctx.strokeStyle = OKABE_ITO_PALETTE.SLATE;
+    ctx.lineWidth = 1.25;
+    ctx.strokeRect(plotX, plotY, plotW, plotH);
+    ctx.restore();
+
+    // Series
+    for (const s of scene.series) {
+      ctx.save();
+      ctx.strokeStyle = s.color;
+      ctx.fillStyle = s.color;
+      if (s.kind === "line" || s.kind === "function") {
+        ctx.lineWidth = Math.max(1, s.lineWidth * vp.scale);
+        ctx.beginPath();
+        let inSeg = false;
+        for (const p of s.points) {
+          if (p.y === null || !Number.isFinite(p.y)) {
+            inSeg = false;
+            continue;
+          }
+          const sx = mapX(p.x);
+          const sy = mapY(p.y);
+          if (!inSeg) {
+            ctx.moveTo(sx, sy);
+            inSeg = true;
+          } else {
+            ctx.lineTo(sx, sy);
+          }
+        }
+        ctx.stroke();
+      } else if (s.kind === "scatter") {
+        const r = Math.max(2, s.pointRadius * vp.scale);
+        for (const p of s.points) {
+          if (p.y === null || !Number.isFinite(p.y)) continue;
+          ctx.beginPath();
+          ctx.arc(mapX(p.x), mapY(p.y), r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else if (s.kind === "bar") {
+        const zeroY = mapY(Math.max(scene.yAxis.min, Math.min(scene.yAxis.max, 0)));
+        const barW = Math.max(4, Math.min(32 * vp.scale, (plotW / Math.max(1, s.points.length)) * 0.65));
+        for (const p of s.points) {
+          if (p.y === null || !Number.isFinite(p.y)) continue;
+          const cx = mapX(p.x);
+          const py = mapY(p.y);
+          const top = Math.min(zeroY, py);
+          const h = Math.max(1, Math.abs(zeroY - py));
+          ctx.fillRect(cx - barW * 0.5, top, barW, h);
+        }
+      }
+      ctx.restore();
+    }
+
+    // Legend
+    if (scene.legend && scene.series.length > 0) {
+      const lx = plotX + 10 * vp.scale;
+      const ly = plotY + 10 * vp.scale;
+      const rowH = 16 * vp.scale;
+      ctx.save();
+      ctx.fillStyle = "rgba(255, 255, 255, 0.9)";
+      ctx.strokeStyle = "#CBD5E1";
+      ctx.lineWidth = 1;
+      ctx.fillRect(lx, ly, 130 * vp.scale, scene.series.length * rowH + 8 * vp.scale);
+      ctx.strokeRect(lx, ly, 130 * vp.scale, scene.series.length * rowH + 8 * vp.scale);
+      ctx.font = `${Math.max(9, Math.round(11 * vp.scale))}px sans-serif`;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      for (let i = 0; i < scene.series.length; i++) {
+        const s = scene.series[i]!;
+        const ry = ly + 10 * vp.scale + i * rowH;
+        ctx.fillStyle = s.color;
+        ctx.fillRect(lx + 6 * vp.scale, ry - 4 * vp.scale, 10 * vp.scale, 8 * vp.scale);
+        ctx.fillStyle = OKABE_ITO_PALETTE.MIDNIGHT;
+        ctx.fillText(s.label, lx + 22 * vp.scale, ry);
+      }
+      ctx.restore();
+    }
   }
 }
 

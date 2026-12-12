@@ -7,6 +7,9 @@ import {
   GridItemActionCode,
   GridSensorKindCode,
   GridTileCode,
+  HudKindCode,
+  SoundWaveKindCode,
+  SpriteHitboxShapeCode,
   StageOriginKind,
   TurtleHeadingModeCode,
   decodeCommandBatch,
@@ -246,5 +249,188 @@ describe("CommandBatchEncoder & decodeCommandBatch", () => {
         }),
       ),
     ).toThrow(/invalid dims\/cellCount/);
+  });
+
+  it("round-trips all Layer C & D opcodes including PixelBlitRect rasters and PlotCommit JSON", () => {
+    const encoder = new CommandBatchEncoder({ runId: 17, mode: StageMode.SpriteStage });
+    const rgba = parseColor(OKABE_ITO_PALETTE.ORANGE);
+
+    encoder.emitSetCamera(120, 80, 1.5, 4, 0.25);
+    encoder.emitPlaySound(2, 440, 180, 0.7, SoundWaveKindCode.Triangle);
+    encoder.emitSpriteFrameBatch([
+      { id: 1, assetIdx: 0, frame: 2, x: 50, y: 60, rot: 45, sx: 1.5, sy: 1.5, alpha: 0.9, z: 3, flags: 1 },
+    ]);
+    encoder.emitSpriteHitboxDbg([
+      { id: 1, shapeKind: SpriteHitboxShapeCode.Obb, x: 50, y: 60, w: 32, h: 24, rot: 45 },
+    ]);
+    encoder.emitSpriteSpeech(1, "Los geht's!", 2.5);
+    encoder.emitParticleBurst(50, 60, 1, rgba, 16, 123456);
+    encoder.emitHudUpdate(10, HudKindCode.Text, 12, 16, 0, 0, rgba, "Score: 42");
+    encoder.emitHudUpdate(11, HudKindCode.Bar, 12, 40, 75, 100, rgba);
+    encoder.emitHudUpdate(11, HudKindCode.Remove, 0, 0, 0, 0, 0);
+
+    const raster = new ArrayBuffer(2 * 2 * 4);
+    new Uint8ClampedArray(raster).set([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255]);
+    encoder.emitPixelBlitRect(4, 8, 2, 2, raster);
+
+    const plotJson = JSON.stringify({ schema: "oide.plot-scene.v1", title: "Test", series: [] });
+    encoder.emitPlotCommit(plotJson);
+
+    const packet = encoder.flush()!;
+    expect(packet.rasters).toHaveLength(1);
+    expect(getTransferables(packet)).toContain(raster);
+
+    const decoded = Array.from(decodeCommandBatch(packet));
+    expect(decoded).toHaveLength(11);
+
+    const cam = decoded[0]!;
+    expect(cam.op).toBe(StageOpCode.SetCamera);
+    if (cam.op === StageOpCode.SetCamera) {
+      expect(cam.x).toBe(120);
+      expect(cam.zoom).toBeCloseTo(1.5, 5);
+    }
+
+    const sfx = decoded[1]!;
+    expect(sfx.op).toBe(StageOpCode.PlaySound);
+    if (sfx.op === StageOpCode.PlaySound) {
+      expect(sfx.presetId).toBe(2);
+      expect(sfx.waveKind).toBe(SoundWaveKindCode.Triangle);
+      expect(sfx.freqHz).toBe(440);
+    }
+
+    const batch = decoded[2]!;
+    expect(batch.op).toBe(StageOpCode.SpriteFrameBatch);
+    if (batch.op === StageOpCode.SpriteFrameBatch) {
+      expect(batch.count).toBe(1);
+      expect(batch.sprites[0]!.rot).toBe(45);
+      expect(batch.sprites[0]!.alpha).toBeCloseTo(0.9, 5);
+    }
+
+    const hb = decoded[3]!;
+    expect(hb.op).toBe(StageOpCode.SpriteHitboxDbg);
+    if (hb.op === StageOpCode.SpriteHitboxDbg) {
+      expect(hb.hitboxes[0]!.shapeKind).toBe(SpriteHitboxShapeCode.Obb);
+    }
+
+    const sp = decoded[4]!;
+    expect(sp.op).toBe(StageOpCode.SpriteSpeech);
+    if (sp.op === StageOpCode.SpriteSpeech) {
+      expect(sp.text).toBe("Los geht's!");
+      expect(sp.ttlSec).toBeCloseTo(2.5, 5);
+    }
+
+    const pb = decoded[5]!;
+    expect(pb.op).toBe(StageOpCode.ParticleBurst);
+    if (pb.op === StageOpCode.ParticleBurst) {
+      expect(pb.count).toBe(16);
+      expect(pb.seed).toBe(123456);
+    }
+
+    const blit = decoded[9]!;
+    expect(blit.op).toBe(StageOpCode.PixelBlitRect);
+    if (blit.op === StageOpCode.PixelBlitRect) {
+      expect(blit.w).toBe(2);
+      expect(blit.h).toBe(2);
+      expect(blit.rgba[0]).toBe(255);
+      expect(blit.rgba[5]).toBe(255);
+    }
+
+    const plot = decoded[10]!;
+    expect(plot.op).toBe(StageOpCode.PlotCommit);
+    if (plot.op === StageOpCode.PlotCommit) {
+      expect(plot.json).toBe(plotJson);
+    }
+  });
+
+  it("rejects adversarial malformed/overflow Layer C & D packets", () => {
+    const basePacket = {
+      kind: "stage:batch" as const,
+      runId: 1,
+      mode: StageMode.SpriteStage,
+      startSeq: 1,
+      endSeq: 1,
+      strings: [] as string[],
+      anchors: [],
+      usedInputsMask: 0,
+    };
+
+    // Overflow SpriteFrameBatch count
+    expect(() =>
+      Array.from(
+        decodeCommandBatch({
+          ...basePacket,
+          ops: new Int32Array([StageOpCode.SpriteFrameBatch, 1, -1, 1, 0x7fffffff]),
+          floats: new Float32Array(11),
+        }),
+      ),
+    ).toThrow(/SpriteFrameBatch/);
+
+    // Negative SpriteHitboxDbg count
+    expect(() =>
+      Array.from(
+        decodeCommandBatch({
+          ...basePacket,
+          ops: new Int32Array([StageOpCode.SpriteHitboxDbg, 1, -1, 1, -2]),
+          floats: new Float32Array(7),
+        }),
+      ),
+    ).toThrow(/SpriteHitboxDbg/);
+
+    // Out-of-bounds SpriteSpeech string index
+    expect(() =>
+      Array.from(
+        decodeCommandBatch({
+          ...basePacket,
+          ops: new Int32Array([StageOpCode.SpriteSpeech, 1, -1, 2, 1, 5]),
+          floats: new Float32Array([1.0]),
+        }),
+      ),
+    ).toThrow(/textStrIdx=5 out of bounds/);
+
+    // Negative ParticleBurst count
+    expect(() =>
+      Array.from(
+        decodeCommandBatch({
+          ...basePacket,
+          ops: new Int32Array([StageOpCode.ParticleBurst, 1, -1, 4, 0, 0, -10, 1]),
+          floats: new Float32Array([10, 20]),
+        }),
+      ),
+    ).toThrow(/negative count/);
+
+    // PixelBlitRect missing/out-of-bounds rasterIndex
+    expect(() =>
+      Array.from(
+        decodeCommandBatch({
+          ...basePacket,
+          ops: new Int32Array([StageOpCode.PixelBlitRect, 1, -1, 5, 0, 0, 2, 2, 0]),
+          floats: new Float32Array([]),
+        }),
+      ),
+    ).toThrow(/rasterIndex=0 out of bounds/);
+
+    // PixelBlitRect dimensions exceeding raster byteLength
+    expect(() =>
+      Array.from(
+        decodeCommandBatch({
+          ...basePacket,
+          ops: new Int32Array([StageOpCode.PixelBlitRect, 1, -1, 5, 0, 0, 100, 100, 0]),
+          floats: new Float32Array([]),
+          rasters: [new ArrayBuffer(16)],
+        }),
+      ),
+    ).toThrow(/exceed raster byteLength/);
+
+    // PlotCommit invalid JSON
+    expect(() =>
+      Array.from(
+        decodeCommandBatch({
+          ...basePacket,
+          strings: ["{not-json"],
+          ops: new Int32Array([StageOpCode.PlotCommit, 1, -1, 1, 0]),
+          floats: new Float32Array([]),
+        }),
+      ),
+    ).toThrow(/invalid JSON/);
   });
 });

@@ -79,6 +79,77 @@ export const GridSensorKindCode = {
 export type GridSensorKindCodeValue =
   (typeof GridSensorKindCode)[keyof typeof GridSensorKindCode];
 
+/**
+ * Packed float stride (11 floats = 44 bytes) per sprite in `StageOpCode.SpriteFrameBatch`.
+ * Layout: `[id, assetIdx, frame, x, y, rot, sx, sy, alpha, z, flags]`.
+ */
+export const SPRITE_FRAME_STRIDE = 11;
+export const SPRITE_FRAME_BYTES = SPRITE_FRAME_STRIDE * 4;
+
+/**
+ * Packed float stride (7 floats = 28 bytes) per hitbox in `StageOpCode.SpriteHitboxDbg`.
+ * Layout: `[id, shapeKind, x, y, w, h, rot]`.
+ */
+export const SPRITE_HITBOX_STRIDE = 7;
+
+/**
+ * Hitbox shape codes for `StageOpCode.SpriteHitboxDbg`.
+ */
+export const SpriteHitboxShapeCode = {
+  Aabb: 0,
+  Obb: 1,
+  Circle: 2,
+} as const;
+export type SpriteHitboxShapeCodeValue =
+  (typeof SpriteHitboxShapeCode)[keyof typeof SpriteHitboxShapeCode];
+
+/**
+ * HUD element kind codes for `StageOpCode.HudUpdate`.
+ */
+export const HudKindCode = {
+  Text: 0,
+  Bar: 1,
+  Remove: 2,
+} as const;
+export type HudKindCodeValue = (typeof HudKindCode)[keyof typeof HudKindCode];
+
+/**
+ * Waveform kind codes for `StageOpCode.PlaySound`.
+ */
+export const SoundWaveKindCode = {
+  Sine: 0,
+  Square: 1,
+  Triangle: 2,
+  Sawtooth: 3,
+  Noise: 4,
+} as const;
+export type SoundWaveKindCodeValue =
+  (typeof SoundWaveKindCode)[keyof typeof SoundWaveKindCode];
+
+export interface SpriteFrameRecord {
+  readonly id: number;
+  readonly assetIdx: number;
+  readonly frame: number;
+  readonly x: number;
+  readonly y: number;
+  readonly rot: number;
+  readonly sx: number;
+  readonly sy: number;
+  readonly alpha: number;
+  readonly z: number;
+  readonly flags: number;
+}
+
+export interface SpriteHitboxRecord {
+  readonly id: number;
+  readonly shapeKind: SpriteHitboxShapeCodeValue;
+  readonly x: number;
+  readonly y: number;
+  readonly w: number;
+  readonly h: number;
+  readonly rot: number;
+}
+
 export interface CommandBatchEncoderOptions {
   readonly runId?: number;
   readonly mode: StageModeValue;
@@ -249,6 +320,55 @@ export type DecodedStageCommand =
       readonly targetX: number;
       readonly targetY: number;
       readonly reason: string;
+    })
+  | (DecodedCommandBase & {
+      readonly op: typeof StageOpCode.SpriteFrameBatch;
+      readonly count: number;
+      readonly sprites: readonly SpriteFrameRecord[];
+    })
+  | (DecodedCommandBase & {
+      readonly op: typeof StageOpCode.SpriteHitboxDbg;
+      readonly count: number;
+      readonly hitboxes: readonly SpriteHitboxRecord[];
+    })
+  | (DecodedCommandBase & {
+      readonly op: typeof StageOpCode.SpriteSpeech;
+      readonly spriteId: number;
+      readonly text: string;
+      readonly ttlSec: number;
+    })
+  | (DecodedCommandBase & {
+      readonly op: typeof StageOpCode.ParticleBurst;
+      readonly x: number;
+      readonly y: number;
+      readonly presetId: number;
+      readonly rgba: number;
+      readonly count: number;
+      readonly seed: number;
+    })
+  | (DecodedCommandBase & {
+      readonly op: typeof StageOpCode.HudUpdate;
+      readonly hudId: number;
+      readonly kind: HudKindCodeValue;
+      readonly x: number;
+      readonly y: number;
+      readonly value: number;
+      readonly max: number;
+      readonly rgba: number;
+      readonly text: string;
+    })
+  | (DecodedCommandBase & {
+      readonly op: typeof StageOpCode.PixelBlitRect;
+      readonly x: number;
+      readonly y: number;
+      readonly w: number;
+      readonly h: number;
+      readonly rasterIndex: number;
+      readonly rgba: Uint8ClampedArray;
+    })
+  | (DecodedCommandBase & {
+      readonly op: typeof StageOpCode.PlotCommit;
+      readonly json: string;
     });
 
 const DEFAULT_MAX_BATCH_COMMANDS = 2048;
@@ -271,6 +391,7 @@ export class CommandBatchEncoder {
   private stringIndexMap = new Map<string, number>();
   private anchorsPool: SourceAnchor[] = [];
   private anchorIndexMap = new Map<string, number>();
+  private rastersPool: ArrayBuffer[] = [];
 
   private currentSourceId = -1;
   private nextSourceId = 1;
@@ -632,6 +753,102 @@ export class CommandBatchEncoder {
     );
   }
 
+  // --- Layer C: SpriteStage ---
+
+  emitSpriteFrameBatch(sprites: readonly SpriteFrameRecord[]): number {
+    const floatArgs = new Array<number>(sprites.length * SPRITE_FRAME_STRIDE);
+    let offset = 0;
+    for (let i = 0; i < sprites.length; i++) {
+      const s = sprites[i]!;
+      floatArgs[offset++] = s.id;
+      floatArgs[offset++] = s.assetIdx;
+      floatArgs[offset++] = s.frame;
+      floatArgs[offset++] = s.x;
+      floatArgs[offset++] = s.y;
+      floatArgs[offset++] = s.rot;
+      floatArgs[offset++] = s.sx;
+      floatArgs[offset++] = s.sy;
+      floatArgs[offset++] = s.alpha;
+      floatArgs[offset++] = s.z;
+      floatArgs[offset++] = s.flags;
+    }
+    return this.pushOp(StageOpCode.SpriteFrameBatch, [sprites.length], floatArgs);
+  }
+
+  emitSpriteHitboxDbg(hitboxes: readonly SpriteHitboxRecord[]): number {
+    const floatArgs = new Array<number>(hitboxes.length * SPRITE_HITBOX_STRIDE);
+    let offset = 0;
+    for (let i = 0; i < hitboxes.length; i++) {
+      const h = hitboxes[i]!;
+      floatArgs[offset++] = h.id;
+      floatArgs[offset++] = h.shapeKind;
+      floatArgs[offset++] = h.x;
+      floatArgs[offset++] = h.y;
+      floatArgs[offset++] = h.w;
+      floatArgs[offset++] = h.h;
+      floatArgs[offset++] = h.rot;
+    }
+    return this.pushOp(StageOpCode.SpriteHitboxDbg, [hitboxes.length], floatArgs);
+  }
+
+  emitSpriteSpeech(spriteId: number, text: string, ttlSec: number): number {
+    const textStrIdx = this.internString(text);
+    return this.pushOp(StageOpCode.SpriteSpeech, [spriteId, textStrIdx], [ttlSec]);
+  }
+
+  emitParticleBurst(
+    x: number,
+    y: number,
+    presetId: number,
+    rgba: number,
+    count: number,
+    seed: number,
+  ): number {
+    const safeCount = Math.max(0, Math.floor(count));
+    return this.pushOp(
+      StageOpCode.ParticleBurst,
+      [presetId, rgba | 0, safeCount, seed | 0],
+      [x, y],
+    );
+  }
+
+  emitHudUpdate(
+    hudId: number,
+    kind: HudKindCodeValue,
+    x: number,
+    y: number,
+    value: number,
+    max: number,
+    rgba: number,
+    text = "",
+  ): number {
+    const textStrIdx = text.length > 0 ? this.internString(text) : -1;
+    return this.pushOp(
+      StageOpCode.HudUpdate,
+      [hudId, kind, rgba | 0, textStrIdx],
+      [x, y, value, max],
+    );
+  }
+
+  // --- Layer D: PixelCanvas & Plot ---
+
+  emitPixelBlitRect(
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    rgbaBuffer: ArrayBuffer,
+  ): number {
+    const rasterIndex = this.rastersPool.length;
+    this.rastersPool.push(rgbaBuffer);
+    return this.pushOp(StageOpCode.PixelBlitRect, [x, y, w, h, rasterIndex], []);
+  }
+
+  emitPlotCommit(sceneJson: string): number {
+    const jsonStrIdx = this.internString(sceneJson);
+    return this.pushOp(StageOpCode.PlotCommit, [jsonStrIdx], []);
+  }
+
   /**
    * Flushes all buffered commands into an immutable `CommandBatchPacket` and resets batch buffers.
    * Returns `null` if no commands are buffered.
@@ -651,6 +868,7 @@ export class CommandBatchEncoder {
       floats: Float32Array.from(this.floatsBuf),
       strings: this.stringsPool.slice(),
       anchors: this.anchorsPool.slice(),
+      ...(this.rastersPool.length > 0 ? { rasters: this.rastersPool.slice() } : {}),
       usedInputsMask: this.usedInputsMask,
     };
 
@@ -658,6 +876,7 @@ export class CommandBatchEncoder {
     this.floatsBuf.length = 0;
     this.stringsPool.length = 0;
     this.stringIndexMap.clear();
+    this.rastersPool.length = 0;
     // Keep anchor lookup reset per batch so every flushed packet is self-contained.
     // Re-register active anchor on next command if needed.
     const activeAnchor =
@@ -666,6 +885,7 @@ export class CommandBatchEncoder {
         : undefined;
     this.anchorsPool.length = 0;
     this.anchorIndexMap.clear();
+    this.rastersPool.length = 0;
     if (activeAnchor !== undefined) {
       const key = `${activeAnchor.file}|${activeAnchor.line}|${activeAnchor.col ?? ""}|${activeAnchor.blockId ?? ""}`;
       this.anchorsPool.push(activeAnchor);
@@ -687,6 +907,7 @@ export class CommandBatchEncoder {
     this.stringIndexMap.clear();
     this.anchorsPool.length = 0;
     this.anchorIndexMap.clear();
+    this.rastersPool.length = 0;
     this.currentSourceId = -1;
     this.nextSourceId = 1;
     this.nextSeq = 1;
@@ -1031,6 +1252,167 @@ export function* decodeCommandBatch(
         const reasonStrIdx = ops[argStart + 3]!;
         const reason = reasonStrIdx >= 0 ? (strings[reasonStrIdx] ?? "wall") : "wall";
         yield { ...base, op: StageOpCode.GridCollision, actorId, targetX, targetY, reason };
+        break;
+      }
+      case StageOpCode.SpriteFrameBatch: {
+        requireIntArgs(argLen, 1, opCode, seq);
+        const count = ops[argStart]!;
+        const remainingFloats = floats.length - floatIdx;
+        if (count < 0 || count > Math.floor(remainingFloats / SPRITE_FRAME_STRIDE)) {
+          throw new Error(
+            `Malformed CommandBatchPacket: SpriteFrameBatch (seq=${seq}) count=${count} exceeds remaining floats (${remainingFloats}).`,
+          );
+        }
+        const sprites: SpriteFrameRecord[] = new Array<SpriteFrameRecord>(count);
+        for (let i = 0; i < count; i++) {
+          sprites[i] = {
+            id: floats[floatIdx++]!,
+            assetIdx: floats[floatIdx++]!,
+            frame: floats[floatIdx++]!,
+            x: floats[floatIdx++]!,
+            y: floats[floatIdx++]!,
+            rot: floats[floatIdx++]!,
+            sx: floats[floatIdx++]!,
+            sy: floats[floatIdx++]!,
+            alpha: floats[floatIdx++]!,
+            z: floats[floatIdx++]!,
+            flags: floats[floatIdx++]!,
+          };
+        }
+        yield { ...base, op: StageOpCode.SpriteFrameBatch, count, sprites };
+        break;
+      }
+      case StageOpCode.SpriteHitboxDbg: {
+        requireIntArgs(argLen, 1, opCode, seq);
+        const count = ops[argStart]!;
+        const remainingFloats = floats.length - floatIdx;
+        if (count < 0 || count > Math.floor(remainingFloats / SPRITE_HITBOX_STRIDE)) {
+          throw new Error(
+            `Malformed CommandBatchPacket: SpriteHitboxDbg (seq=${seq}) count=${count} exceeds remaining floats (${remainingFloats}).`,
+          );
+        }
+        const hitboxes: SpriteHitboxRecord[] = new Array<SpriteHitboxRecord>(count);
+        for (let i = 0; i < count; i++) {
+          hitboxes[i] = {
+            id: floats[floatIdx++]!,
+            shapeKind: floats[floatIdx++]! as SpriteHitboxShapeCodeValue,
+            x: floats[floatIdx++]!,
+            y: floats[floatIdx++]!,
+            w: floats[floatIdx++]!,
+            h: floats[floatIdx++]!,
+            rot: floats[floatIdx++]!,
+          };
+        }
+        yield { ...base, op: StageOpCode.SpriteHitboxDbg, count, hitboxes };
+        break;
+      }
+      case StageOpCode.SpriteSpeech: {
+        requireIntArgs(argLen, 2, opCode, seq);
+        requireFloats(1, opCode, seq);
+        const spriteId = ops[argStart]!;
+        const textStrIdx = ops[argStart + 1]!;
+        const ttlSec = floats[floatIdx++]!;
+        if (textStrIdx < -1 || textStrIdx >= strings.length) {
+          throw new Error(
+            `Malformed CommandBatchPacket: SpriteSpeech (seq=${seq}) textStrIdx=${textStrIdx} out of bounds (strings=${strings.length}).`,
+          );
+        }
+        const text = textStrIdx >= 0 ? strings[textStrIdx]! : "";
+        yield { ...base, op: StageOpCode.SpriteSpeech, spriteId, text, ttlSec };
+        break;
+      }
+      case StageOpCode.ParticleBurst: {
+        requireIntArgs(argLen, 4, opCode, seq);
+        requireFloats(2, opCode, seq);
+        const presetId = ops[argStart]!;
+        const rgba = ops[argStart + 1]! >>> 0;
+        const count = ops[argStart + 2]!;
+        const seed = ops[argStart + 3]! >>> 0;
+        const x = floats[floatIdx++]!;
+        const y = floats[floatIdx++]!;
+        if (count < 0) {
+          throw new Error(
+            `Malformed CommandBatchPacket: ParticleBurst (seq=${seq}) has negative count=${count}.`,
+          );
+        }
+        yield { ...base, op: StageOpCode.ParticleBurst, x, y, presetId, rgba, count, seed };
+        break;
+      }
+      case StageOpCode.HudUpdate: {
+        requireIntArgs(argLen, 4, opCode, seq);
+        requireFloats(4, opCode, seq);
+        const hudId = ops[argStart]!;
+        const kind = ops[argStart + 1]! as HudKindCodeValue;
+        const rgba = ops[argStart + 2]! >>> 0;
+        const textStrIdx = ops[argStart + 3]!;
+        const x = floats[floatIdx++]!;
+        const y = floats[floatIdx++]!;
+        const value = floats[floatIdx++]!;
+        const max = floats[floatIdx++]!;
+        if (textStrIdx < -1 || textStrIdx >= strings.length) {
+          throw new Error(
+            `Malformed CommandBatchPacket: HudUpdate (seq=${seq}) textStrIdx=${textStrIdx} out of bounds (strings=${strings.length}).`,
+          );
+        }
+        const text = textStrIdx >= 0 ? strings[textStrIdx]! : "";
+        yield { ...base, op: StageOpCode.HudUpdate, hudId, kind, x, y, value, max, rgba, text };
+        break;
+      }
+      case StageOpCode.PixelBlitRect: {
+        requireIntArgs(argLen, 5, opCode, seq);
+        const x = ops[argStart]!;
+        const y = ops[argStart + 1]!;
+        const w = ops[argStart + 2]!;
+        const h = ops[argStart + 3]!;
+        const rasterIndex = ops[argStart + 4]!;
+        const rasters = packet.rasters;
+        if (rasters === undefined || rasterIndex < 0 || rasterIndex >= rasters.length) {
+          throw new Error(
+            `Malformed CommandBatchPacket: PixelBlitRect (seq=${seq}) rasterIndex=${rasterIndex} out of bounds (rasters=${rasters?.length ?? 0}).`,
+          );
+        }
+        const raster = rasters[rasterIndex]!;
+        if (w <= 0 || h <= 0 || w > Math.floor(raster.byteLength / 4 / h)) {
+          throw new Error(
+            `Malformed CommandBatchPacket: PixelBlitRect (seq=${seq}) dimensions ${w}x${h} exceed raster byteLength (${raster.byteLength}).`,
+          );
+        }
+        const expectedBytes = w * h * 4;
+        yield {
+          ...base,
+          op: StageOpCode.PixelBlitRect,
+          x,
+          y,
+          w,
+          h,
+          rasterIndex,
+          rgba: new Uint8ClampedArray(raster, 0, expectedBytes),
+        };
+        break;
+      }
+      case StageOpCode.PlotCommit: {
+        requireIntArgs(argLen, 1, opCode, seq);
+        const jsonStrIdx = ops[argStart]!;
+        if (jsonStrIdx < 0 || jsonStrIdx >= strings.length) {
+          throw new Error(
+            `Malformed CommandBatchPacket: PlotCommit (seq=${seq}) jsonStrIdx=${jsonStrIdx} out of bounds (strings=${strings.length}).`,
+          );
+        }
+        const json = strings[jsonStrIdx]!;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(json);
+        } catch {
+          throw new Error(
+            `Malformed CommandBatchPacket: PlotCommit (seq=${seq}) contains invalid JSON.`,
+          );
+        }
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error(
+            `Malformed CommandBatchPacket: PlotCommit (seq=${seq}) payload must be a JSON object.`,
+          );
+        }
+        yield { ...base, op: StageOpCode.PlotCommit, json };
         break;
       }
       default:

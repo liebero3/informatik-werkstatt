@@ -2,6 +2,7 @@ import {
   StageMode,
   StageOpCode,
   type CommandBatchPacket,
+  type InputSnapshot,
   type SourceAnchor,
   type StageModeValue,
   type StagePort,
@@ -9,6 +10,7 @@ import {
 import {
   decodeCommandBatch,
   type DecodedStageCommand,
+  type SpriteFrameRecord,
 } from "../core/command-encoder.js";
 import {
   GridRobot,
@@ -17,6 +19,24 @@ import {
   type GridWorldDocument,
   type GridWorldEngineOptions,
 } from "../core/grid-engine.js";
+import {
+  computePixelDiff,
+  type PixelBufferLike,
+  type PixelDiffResult,
+} from "../core/pixel-engine.js";
+import {
+  PlotEngine,
+  parsePlotSceneJson,
+  type PlotEngineOptions,
+  type PlotScene,
+} from "../core/plot-engine.js";
+import {
+  SpriteWorldEngine,
+  type HudItemState,
+  type SpriteCollisionEvent,
+  type SpriteState,
+  type SpriteWorldOptions,
+} from "../core/sprite-engine.js";
 import {
   TurtleEngine,
   findSegmentAtPoint,
@@ -63,6 +83,58 @@ export interface GridSuiteOptions {
   readonly maxSteps?: number;
 }
 
+export interface SpriteScenarioOptions {
+  readonly ticks: number;
+  readonly seed?: number;
+  readonly inputScript?: Readonly<Record<number, Partial<InputSnapshot>>>;
+  readonly worldOptions?: Omit<SpriteWorldOptions, "seed" | "onBatch">;
+}
+
+export interface SpriteTickCollisionLog {
+  readonly tick: number;
+  readonly events: readonly SpriteCollisionEvent[];
+}
+
+export interface SpriteScenarioReport {
+  readonly ticksExecuted: number;
+  readonly finalSprites: readonly SpriteState[];
+  readonly collisionsLog: readonly SpriteTickCollisionLog[];
+  readonly score: number;
+  readonly hud: readonly HudItemState[];
+  readonly usedInputsMask: number;
+  readonly finalSnapshotHash: number;
+  readonly stage: HeadlessStage;
+}
+
+export interface PixelDiffAssertOptions {
+  readonly minMatchRatio?: number;
+  readonly maxChannelDiff?: number;
+  readonly tolerance?: number;
+}
+
+export interface PixelDiffAssertionResult {
+  readonly passed: boolean;
+  readonly diff: PixelDiffResult;
+  readonly reason?: string;
+}
+
+export interface PlotSeriesStats {
+  readonly label: string;
+  readonly kind: string;
+  readonly totalPoints: number;
+  readonly finitePoints: number;
+  readonly gapCount: number;
+  readonly minY: number | null;
+  readonly maxY: number | null;
+  readonly meanY: number | null;
+}
+
+export interface PlotScenarioReport {
+  readonly scene: PlotScene;
+  readonly seriesStats: readonly PlotSeriesStats[];
+  readonly stage: HeadlessStage;
+}
+
 /**
  * 0-DOM Node-26 / WebWorker headless stage implementing `StagePort`.
  * Records Turtle and GridWorld runs synchronously for deterministic grading assertions.
@@ -78,6 +150,9 @@ export class HeadlessStage implements StagePort {
   private _texts: TurtleTextItem[] = [];
   private _sensorPings = 0;
   private _collisions = 0;
+  private _lastSprites: SpriteFrameRecord[] = [];
+  private _lastPlotScene: PlotScene | null = null;
+  private _usedInputsMask = 0;
 
   get mode(): StageModeValue {
     return this._mode;
@@ -115,10 +190,23 @@ export class HeadlessStage implements StagePort {
     return this._collisions;
   }
 
+  get lastSprites(): readonly SpriteFrameRecord[] {
+    return this._lastSprites;
+  }
+
+  get lastPlotScene(): PlotScene | null {
+    return this._lastPlotScene;
+  }
+
+  get usedInputsMask(): number {
+    return this._usedInputsMask;
+  }
+
   // --- StagePort implementation ---
 
   applyBatch(packet: CommandBatchPacket): void {
     this._mode = packet.mode;
+    this._usedInputsMask |= packet.usedInputsMask;
     for (const cmd of decodeCommandBatch(packet)) {
       this._commands.push(cmd);
       this.applyCommand(cmd);
@@ -424,6 +512,136 @@ export class HeadlessStage implements StagePort {
     };
   }
 
+  /**
+   * Executes a deterministic 60 Hz SpriteWorld scenario with optional scripted inputs
+   * and returns a structured report for headless grading.
+   */
+  static runSpriteScenario(
+    setupAndLoop: (world: SpriteWorldEngine) => ((dt: number, tick: number) => void) | void,
+    options: SpriteScenarioOptions,
+  ): SpriteScenarioReport {
+    const stage = new HeadlessStage();
+    const world = new SpriteWorldEngine({
+      ...options.worldOptions,
+      ...(options.seed !== undefined ? { seed: options.seed } : {}),
+      onBatch: (packet) => stage.applyBatch(packet),
+    });
+
+    const onTick = setupAndLoop(world) ?? undefined;
+    const totalTicks = Math.max(0, Math.floor(options.ticks));
+    const collisionsLog: SpriteTickCollisionLog[] = [];
+
+    for (let t = 1; t <= totalTicks; t++) {
+      const scripted = options.inputScript?.[t];
+      if (scripted !== undefined) {
+        world.setInput(scripted);
+      } else {
+        // Keep held keys/axes? Reset edge-triggered keys if no script entry for this tick
+      }
+      const events = world.stepTick(onTick);
+      if (events.length > 0) {
+        collisionsLog.push({ tick: t, events: events.slice() });
+      }
+    }
+
+    world.flush();
+
+    return {
+      ticksExecuted: totalTicks,
+      finalSprites: world.getAllSprites(),
+      collisionsLog,
+      score: world.score,
+      hud: world.hud.getAll(),
+      usedInputsMask: world.usedInputsMask,
+      finalSnapshotHash: world.computeStateHash(),
+      stage,
+    };
+  }
+
+  /**
+   * Grades an actual RGBA pixel buffer against an expected reference buffer using
+   * `computePixelDiff` and optional `minMatchRatio` / `maxChannelDiff` thresholds.
+   */
+  static assertPixelDiff(
+    actual: PixelBufferLike | Uint8ClampedArray,
+    expected: PixelBufferLike | Uint8ClampedArray,
+    opts: PixelDiffAssertOptions = {},
+  ): PixelDiffAssertionResult {
+    const diff = computePixelDiff(actual, expected, opts.tolerance ?? 0);
+    const minMatchRatio = opts.minMatchRatio ?? 1;
+    const maxAllowedDiff = opts.maxChannelDiff;
+
+    const ratioOk = diff.matchRatio >= minMatchRatio;
+    const channelOk = maxAllowedDiff === undefined || diff.maxChannelDiff <= maxAllowedDiff;
+    const passed = ratioOk && channelOk;
+
+    let reason: string | undefined;
+    if (!ratioOk) {
+      reason = `Pixel match ratio ${(diff.matchRatio * 100).toFixed(2)}% is below required ${(minMatchRatio * 100).toFixed(2)}%.`;
+    } else if (!channelOk) {
+      reason = `Max channel difference ${diff.maxChannelDiff} exceeds allowed ${maxAllowedDiff}.`;
+    }
+
+    return {
+      passed,
+      diff,
+      ...(reason !== undefined ? { reason } : {}),
+    };
+  }
+
+  /**
+   * Executes a deterministic Plot scenario and returns the validated `PlotScene`
+   * along with per-series summary statistics for automated grading.
+   */
+  static runPlotScenario(
+    buildPlotFn: (plot: PlotEngine) => void,
+    options: PlotEngineOptions = {},
+  ): PlotScenarioReport {
+    const stage = new HeadlessStage();
+    const plot = new PlotEngine({
+      ...options,
+      onBatch: (packet) => {
+        stage.applyBatch(packet);
+        options.onBatch?.(packet);
+      },
+    });
+    buildPlotFn(plot);
+    const { scene } = plot.commit();
+
+    const seriesStats: PlotSeriesStats[] = scene.series.map((s) => {
+      let finitePoints = 0;
+      let gapCount = 0;
+      let minY = Number.POSITIVE_INFINITY;
+      let maxY = Number.NEGATIVE_INFINITY;
+      let sumY = 0;
+
+      for (let i = 0; i < s.points.length; i++) {
+        const y = s.points[i]!.y;
+        if (y === null || !Number.isFinite(y)) {
+          gapCount++;
+        } else {
+          finitePoints++;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+          sumY += y;
+        }
+      }
+
+      return {
+        label: s.label,
+        kind: s.kind,
+        totalPoints: s.points.length,
+        finitePoints,
+        gapCount,
+        minY: finitePoints > 0 ? minY : null,
+        maxY: finitePoints > 0 ? maxY : null,
+        meanY: finitePoints > 0 ? sumY / finitePoints : null,
+      };
+    });
+
+    return { scene, seriesStats, stage };
+  }
+
   private clearDerivedState(): void {
     this._segments.length = 0;
     this._polygons.length = 0;
@@ -431,6 +649,9 @@ export class HeadlessStage implements StagePort {
     this._texts.length = 0;
     this._sensorPings = 0;
     this._collisions = 0;
+    this._lastSprites = [];
+    this._lastPlotScene = null;
+    this._usedInputsMask = 0;
   }
 
   private applyCommand(cmd: DecodedStageCommand): void {
@@ -495,6 +716,12 @@ export class HeadlessStage implements StagePort {
         break;
       case StageOpCode.GridCollision:
         this._collisions++;
+        break;
+      case StageOpCode.SpriteFrameBatch:
+        this._lastSprites = cmd.sprites.slice();
+        break;
+      case StageOpCode.PlotCommit:
+        this._lastPlotScene = parsePlotSceneJson(cmd.json);
         break;
       default:
         break;
