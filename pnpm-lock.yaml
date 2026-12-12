@@ -122,6 +122,19 @@ importers:
         specifier: 'catalog:'
         version: 8.4.2(@types/node@26.6.12)
 
+  packages/cli:
+    dependencies:
+      '@oide/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@oide/sql-engine':
+        specifier: workspace:*
+        version: link:../sql-engine
+    devDependencies:
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.12
+
   packages/client-core:
     dependencies:
       '@oide/contracts':

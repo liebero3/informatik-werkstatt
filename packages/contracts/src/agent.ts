@@ -4,6 +4,21 @@ import { IsoUtcTimestampSchema, OIDE_PROTOCOL_VERSION } from "./common.js";
 /**
  * All twelve canonical Agent-API 2.0 capability scopes.
  */
+export const ALL_AGENT_SCOPES = [
+  "submissions:read",
+  "submissions:solutions",
+  "hints:draft",
+  "hints:publish",
+  "plenum:draft",
+  "templates:read",
+  "templates:sync",
+  "bugs:read",
+  "bugs:triage",
+  "bugs:verify",
+  "analytics:read",
+  "events:stream",
+] as const;
+
 export const AgentScopeSchema = Type.Union([
   Type.Literal("submissions:read"),
   Type.Literal("submissions:solutions"),
@@ -37,12 +52,19 @@ export type AgentKeyProfile = Static<typeof AgentKeyProfileSchema>;
  */
 export const AgentMeResponseSchema = Type.Object({
   keyId: Type.String({ minLength: 1 }),
+  keyPublicId: Type.Optional(Type.String({ minLength: 1 })),
   name: Type.String({ minLength: 1 }),
   profile: AgentKeyProfileSchema,
   scopes: Type.Array(AgentScopeSchema),
   schoolId: Type.String({ minLength: 1 }),
   expiresAt: IsoUtcTimestampSchema,
   rotatedGraceUntil: Type.Optional(IsoUtcTimestampSchema),
+  allowedCourses: Type.Optional(
+    Type.Union([Type.Array(Type.String({ minLength: 1 })), Type.Null()]),
+  ),
+  allowedNamespaces: Type.Optional(
+    Type.Union([Type.Array(Type.String({ minLength: 1 })), Type.Null()]),
+  ),
   protocolVersion: Type.Literal(OIDE_PROTOCOL_VERSION),
 });
 export type AgentMeResponse = Static<typeof AgentMeResponseSchema>;

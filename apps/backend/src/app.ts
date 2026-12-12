@@ -26,6 +26,8 @@ import { registerCourseRoutes } from "./routes/courses.js";
 import { registerBeamerRoutes } from "./routes/beamer.js";
 import { registerSqlRoutes, type RegisterSqlRoutesOptions } from "./routes/sql.js";
 import { registerExamRoutes } from "./routes/exams.js";
+import { AgentAuthService } from "./agent/agent-auth.js";
+import { registerAgentRoutes } from "./routes/agent.js";
 import {
   registerLti13Dock,
   type Lti13JwksResolver,
@@ -50,6 +52,7 @@ export interface BackendApp {
   readonly gitStore: GitObjectStore;
   readonly broker: RealtimeBroker;
   readonly sessionService: SessionService;
+  readonly agentAuthService: AgentAuthService;
   readonly oidcAdapter: OidcAdapter | undefined;
   readonly shutdownCoordinator: ShutdownCoordinator;
   readonly close: () => Promise<void>;
@@ -76,6 +79,10 @@ export function createApp(
   });
   const sessionService = new SessionService(dbManager);
   sessionService.ensureDefaultSchool();
+  const agentAuthService = new AgentAuthService(
+    dbManager,
+    config.agentTokenMasterKey,
+  );
 
   const oidcAdapter =
     config.oidcConfig !== undefined
@@ -151,6 +158,7 @@ export function createApp(
   registerSecurityLayer(app, {
     config,
     authenticator: sessionService,
+    agentAuthenticator: agentAuthService,
     ...(overrides?.onZoneCookieViolation !== undefined
       ? { onZoneCookieViolation: overrides.onZoneCookieViolation }
       : {}),
@@ -203,6 +211,9 @@ export function createApp(
   registerBeamerRoutes(app, { dbManager, sessionService, broker });
   registerSqlRoutes(app, overrides?.sqlRoutes);
   registerExamRoutes(app, { dbManager, casStore, gitStore, broker });
+  if (config.enabledDocks.includes("agent")) {
+    registerAgentRoutes(app, { config, dbManager, casStore, agentAuthService });
+  }
 
   // Hexagonal LMS Docks (controlled by config.enabledDocks).
   if (config.enabledDocks.includes("lti13")) {
@@ -283,6 +294,7 @@ export function createApp(
     gitStore,
     broker,
     sessionService,
+    agentAuthService,
     oidcAdapter,
     shutdownCoordinator,
     close: async () => {

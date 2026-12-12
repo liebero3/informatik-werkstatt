@@ -1,20 +1,24 @@
 import { timingSafeEqual } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
+  AGENT_KEY_PREFIX,
   BEAMER_TOKEN_PREFIX,
   BEARER_SESSION_PREFIX,
   SESSION_COOKIE_NAME,
+  type AgentScope,
   type Principal,
   type RouteAuthMode,
   type SchoolRole,
   type ZoneId,
 } from "@oide/contracts";
 import type { BackendConfig } from "../config.js";
+import type { AgentKeyContext } from "../agent/agent-auth.js";
 
 export interface RoutePolicy {
   readonly zones: readonly ZoneId[];
   readonly auth: RouteAuthMode;
   readonly roles?: readonly SchoolRole[];
+  readonly scopes?: readonly AgentScope[];
   readonly csrfRequired?: boolean;
   readonly allowBeamerToken?: boolean;
 }
@@ -36,6 +40,10 @@ export interface BeamerSessionContext {
   readonly expiresAt: string;
 }
 
+export interface AgentAuthenticator {
+  authenticateAgentBearer(rawToken: string): AgentKeyContext | null;
+}
+
 export interface AuthAuthenticator {
   authenticateBearer(rawToken: string): AuthSessionContext | null;
   authenticateCookie(rawCookieValue: string): AuthSessionContext | null;
@@ -50,6 +58,7 @@ declare module "fastify" {
     zone: ZoneId;
     authContext: AuthSessionContext | null;
     beamerContext: BeamerSessionContext | null;
+    agentContext: AgentKeyContext | null;
   }
 }
 
@@ -260,6 +269,7 @@ export function buildCspHeader(zone: ZoneId, config: BackendConfig): string {
 export interface RegisterSecurityOptions {
   readonly config: BackendConfig;
   readonly authenticator: AuthAuthenticator;
+  readonly agentAuthenticator?: AgentAuthenticator;
   readonly onZoneCookieViolation?: (info: {
     readonly zone: ZoneId;
     readonly url: string;
@@ -276,7 +286,7 @@ export function registerSecurityLayer(
   app: FastifyInstance,
   options: RegisterSecurityOptions,
 ): void {
-  const { config, authenticator, onZoneCookieViolation } = options;
+  const { config, authenticator, agentAuthenticator, onZoneCookieViolation } = options;
 
   interface TrackedRoute {
     readonly method: string;
@@ -289,6 +299,7 @@ export function registerSecurityLayer(
   app.decorateRequest("zone", "ide" as ZoneId);
   app.decorateRequest("authContext", null);
   app.decorateRequest("beamerContext", null);
+  app.decorateRequest("agentContext", null);
 
   app.addHook("onRoute", (routeOptions) => {
     const methods = Array.isArray(routeOptions.method)
@@ -318,6 +329,7 @@ export function registerSecurityLayer(
   app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
     request.authContext = null;
     request.beamerContext = null;
+    request.agentContext = null;
 
     const policy = request.routeOptions.config?.policy;
     const resolvedZone = resolveRequestZone(request, config, policy);
@@ -370,6 +382,52 @@ export function registerSecurityLayer(
         return reply;
       }
       bearerToken = match[1];
+    }
+
+    if (policy.auth === "agent-only") {
+      // Hard auth boundary: strictly ignores cookies & CORS, always no-store.
+      reply.header("Cache-Control", "no-store");
+
+      if (
+        agentAuthenticator === undefined ||
+        bearerToken === null ||
+        !bearerToken.startsWith(AGENT_KEY_PREFIX)
+      ) {
+        reply.code(401).send({
+          code: "unauthorized",
+          message: "Valid Agent-API 2.0 Bearer token required",
+        });
+        return reply;
+      }
+
+      const agentCtx = agentAuthenticator.authenticateAgentBearer(bearerToken);
+      if (agentCtx === null) {
+        reply.code(401).send({
+          code: "unauthorized",
+          message: "Invalid, expired, or revoked agent key",
+        });
+        return reply;
+      }
+
+      request.agentContext = agentCtx;
+
+      if (agentCtx.usedRotatedPrevious) {
+        reply.header("X-Oide-Key-Rotated", "true");
+      }
+
+      if (policy.scopes !== undefined && policy.scopes.length > 0) {
+        for (const requiredScope of policy.scopes) {
+          if (!agentCtx.scopes.includes(requiredScope)) {
+            reply.code(403).send({
+              code: "insufficient_scope",
+              message: `Missing required agent scope '${requiredScope}'`,
+            });
+            return reply;
+          }
+        }
+      }
+
+      return;
     }
 
     if (policy.auth === "beamer-token") {
@@ -507,6 +565,14 @@ export function registerSecurityLayer(
           );
           onZoneCookieViolation?.({ zone, url: request.url });
         }
+      }
+
+      // Agent-only routes strictly forbid cookies, CORS reflection, and caching.
+      if (request.routeOptions.config?.policy?.auth === "agent-only") {
+        reply.header("Cache-Control", "no-store");
+        reply.removeHeader("set-cookie");
+        reply.removeHeader("access-control-allow-origin");
+        reply.removeHeader("access-control-allow-credentials");
       }
 
       // Enforce zero COOP / COEP headers (invariant).

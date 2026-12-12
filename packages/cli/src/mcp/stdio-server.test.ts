@@ -1,0 +1,338 @@
+import { PassThrough } from "node:stream";
+import { describe, expect, it } from "vitest";
+import { McpStdioServer, type FetchLike, type JsonRpcResponse } from "./stdio-server.js";
+
+function createMockFetch(
+  routes: Readonly<
+    Record<
+      string,
+      (init?: {
+        readonly method?: string;
+        readonly headers?: Record<string, string>;
+        readonly body?: string;
+      }) => { readonly status: number; readonly body: unknown }
+    >
+  >,
+): {
+  readonly fetchFn: FetchLike;
+  readonly calls: Array<{
+    readonly url: string;
+    readonly method: string;
+    readonly authHeader: string | undefined;
+    readonly body: string | undefined;
+  }>;
+} {
+  const calls: Array<{
+    readonly url: string;
+    readonly method: string;
+    readonly authHeader: string | undefined;
+    readonly body: string | undefined;
+  }> = [];
+
+  const fetchFn: FetchLike = async (input, init) => {
+    const method = init?.method ?? "GET";
+    calls.push({
+      url: input,
+      method,
+      authHeader: init?.headers?.["Authorization"],
+      body: init?.body,
+    });
+
+    const urlObj = new URL(input);
+    const key = `${method} ${urlObj.pathname}${urlObj.search}`;
+    const handler = routes[key];
+    if (handler === undefined) {
+      return {
+        ok: false,
+        status: 404,
+        json: async () => ({ code: "not_found" }),
+        text: async () => JSON.stringify({ code: "not_found" }),
+      };
+    }
+
+    const res = handler(init);
+    return {
+      ok: res.status >= 200 && res.status < 300,
+      status: res.status,
+      json: async () => res.body,
+      text: async () => JSON.stringify(res.body),
+    };
+  };
+
+  return { fetchFn, calls };
+}
+
+describe("@oide/cli thin stdio MCP adapter (oide mcp)", () => {
+  it("dynamically registers ONLY tools matching GET /api/v2/agent/me scopes and rejects unauthorized tool calls", async () => {
+    const { fetchFn, calls } = createMockFetch({
+      "GET /api/v2/agent/me": () => ({
+        status: 200,
+        body: {
+          keyId: "kid123456789",
+          keyPublicId: "kid123456789",
+          name: "bug-reader",
+          profile: "bug-triage",
+          scopes: ["bugs:read"],
+          schoolId: "1",
+          expiresAt: "2027-01-01T00:00:00.000Z",
+          protocolVersion: 1,
+        },
+      }),
+      "GET /api/v2/agent/bug-reports?moduleKind=java&limit=10": () => ({
+        status: 200,
+        body: {
+          reports: [{ publicId: "BR-2026-0001", status: "new" }],
+        },
+      }),
+    });
+
+    const server = new McpStdioServer({
+      apiUrl: "https://ide.school.local",
+      agentToken: "oidea2_kid123456789_secretvalue",
+      fetchFn,
+    });
+
+    const initResp = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+    });
+    expect(initResp?.error).toBeUndefined();
+
+    const listResp = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/list",
+    });
+    const tools = (
+      listResp?.result as { tools: Array<{ name: string }> }
+    ).tools.map((t) => t.name);
+
+    // Only whoami + bugs:read tools should be exposed!
+    expect(tools).toEqual([
+      "oide_whoami",
+      "oide_list_bug_reports",
+      "oide_get_bug_report",
+    ]);
+    expect(tools).not.toContain("oide_list_submissions");
+    expect(tools).not.toContain("oide_create_hint_drafts");
+    expect(tools).not.toContain("oide_save_plenum_briefing");
+    expect(tools).not.toContain("oide_triage_bug_report");
+
+    // Calling an authorized tool forwards accurately with Bearer token.
+    const callOk = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "oide_list_bug_reports",
+        arguments: { moduleKind: "java", limit: 10 },
+      },
+    });
+    const okResult = callOk?.result as {
+      isError: boolean;
+      content: Array<{ text: string }>;
+    };
+    expect(okResult.isError).toBe(false);
+    expect(JSON.parse(okResult.content[0]!.text)).toEqual({
+      reports: [{ publicId: "BR-2026-0001", status: "new" }],
+    });
+    expect(calls[1]!.authHeader).toBe("Bearer oidea2_kid123456789_secretvalue");
+
+    // Calling an unauthorized tool fails with JSON-RPC -32601 without hitting the network.
+    const callDenied = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: {
+        name: "oide_list_submissions",
+        arguments: { assignmentId: "42" },
+      },
+    });
+    expect(callDenied?.error?.code).toBe(-32601);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("speaks newline-delimited JSON-RPC 2.0 over stdio streams and forwards plenum/hint calls", async () => {
+    const { fetchFn, calls } = createMockFetch({
+      "GET /api/v2/agent/me": () => ({
+        status: 200,
+        body: {
+          keyId: "kid999999999",
+          name: "nightly-prep",
+          profile: "nightly-daemon",
+          scopes: ["submissions:read", "hints:draft", "plenum:draft"],
+          schoolId: "1",
+          expiresAt: "2027-01-01T00:00:00.000Z",
+          protocolVersion: 1,
+        },
+      }),
+      "GET /api/v2/agent/assignments/7/submissions?purpose=plenum": () => ({
+        status: 200,
+        body: { assignmentId: "7", omittedByOptOut: 1, submissions: [] },
+      }),
+      "POST /api/v2/agent/assignments/7/hints": (init) => ({
+        status: 201,
+        body: { received: JSON.parse(init?.body ?? "{}") },
+      }),
+    });
+
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let outText = "";
+    output.on("data", (chunk: Buffer) => {
+      outText += chunk.toString("utf8");
+    });
+
+    const server = new McpStdioServer({
+      apiUrl: "https://ide.school.local/",
+      agentToken: "oidea2_kid999999999_secret",
+      fetchFn,
+      input,
+      output,
+    });
+
+    const runPromise = server.runStdio();
+    input.write(
+      `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })}\n`,
+    );
+    input.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "oide_list_submissions",
+          arguments: { assignmentId: "7", purpose: "plenum" },
+        },
+      })}\n`,
+    );
+    input.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "oide_create_hint_drafts",
+          arguments: {
+            assignmentId: "7",
+            hints: [
+              {
+                submissionId: "sub_abc",
+                targetRef: { kind: "workspace_root" },
+                body: "Check loop bounds.",
+              },
+            ],
+          },
+        },
+      })}\n`,
+    );
+    input.end();
+    await runPromise;
+
+    const responses = outText
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as JsonRpcResponse);
+    expect(responses).toHaveLength(3);
+
+    const listedNames = (
+      responses[0]!.result as { tools: Array<{ name: string }> }
+    ).tools.map((t) => t.name);
+    expect(listedNames).toEqual([
+      "oide_whoami",
+      "oide_list_submissions",
+      "oide_create_hint_drafts",
+      "oide_save_plenum_briefing",
+    ]);
+
+    const subPayload = JSON.parse(
+      (
+        responses[1]!.result as { content: Array<{ text: string }> }
+      ).content[0]!.text,
+    ) as { omittedByOptOut: number };
+    expect(subPayload.omittedByOptOut).toBe(1);
+
+    expect(calls[2]!.method).toBe("POST");
+    expect(calls[2]!.url).toBe("https://ide.school.local/api/v2/agent/assignments/7/hints");
+  });
+
+  it("returns -32600 for non-object JSON-RPC requests and -32602 for invalid assignmentId / publicId params", async () => {
+    const { fetchFn, calls } = createMockFetch({
+      "GET /api/v2/agent/me": () => ({
+        status: 200,
+        body: {
+          keyId: "kid123456789",
+          name: "full-agent",
+          profile: "interactive-mcp",
+          scopes: ["submissions:read", "bugs:read"],
+          schoolId: "1",
+          expiresAt: "2027-01-01T00:00:00.000Z",
+          protocolVersion: 1,
+        },
+      }),
+    });
+
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let outText = "";
+    output.on("data", (chunk: Buffer) => {
+      outText += chunk.toString("utf8");
+    });
+
+    const server = new McpStdioServer({
+      apiUrl: "https://ide.school.local",
+      agentToken: "oidea2_kid123456789_secret",
+      fetchFn,
+      input,
+      output,
+    });
+
+    const runPromise = server.runStdio();
+    // Non-object JSON payloads must return -32600 without crashing.
+    input.write("null\n");
+    input.write("[]\n");
+    input.write("123\n");
+    input.write('{"jsonrpc":"1.0","id":1,"method":"ping"}\n');
+    // Invalid path params must return -32602 without calling fetchFn.
+    input.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "oide_list_submissions",
+          arguments: { assignmentId: "../admin" },
+        },
+      })}\n`,
+    );
+    input.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "oide_get_bug_report",
+          arguments: { publicId: ".." },
+        },
+      })}\n`,
+    );
+    input.end();
+    await runPromise;
+
+    const responses = outText
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as JsonRpcResponse);
+    expect(responses).toHaveLength(6);
+    expect(responses[0]!.error?.code).toBe(-32600);
+    expect(responses[1]!.error?.code).toBe(-32600);
+    expect(responses[2]!.error?.code).toBe(-32600);
+    expect(responses[3]!.error?.code).toBe(-32600);
+    expect(responses[4]!.error?.code).toBe(-32602);
+    expect(responses[5]!.error?.code).toBe(-32602);
+
+    // Only the initial /api/v2/agent/me call should have hit fetchFn.
+    expect(calls).toHaveLength(1);
+  });
+});
