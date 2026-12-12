@@ -30,6 +30,11 @@ export const TYPE_NULL: JavaType = { kind: "null" };
 export const TYPE_ERROR: JavaType = { kind: "error" };
 export const TYPE_STRING: JavaType = { kind: "class", name: "String" };
 export const TYPE_OBJECT: JavaType = { kind: "class", name: "Object" };
+export const TYPE_INTEGER: JavaType = { kind: "class", name: "Integer" };
+
+export function isIntegerType(t: JavaType): boolean {
+  return t.kind === "class" && t.name === "Integer";
+}
 
 export function makeClassType(
   name: string,
@@ -39,6 +44,7 @@ export function makeClassType(
   if ((typeArgs === undefined || typeArgs.length === 0) && typeParam === undefined) {
     if (name === "String" || name === "java.lang.String") return TYPE_STRING;
     if (name === "Object" || name === "java.lang.Object") return TYPE_OBJECT;
+    if (name === "Integer" || name === "java.lang.Integer") return TYPE_INTEGER;
   }
   return {
     kind: "class",
@@ -47,7 +53,9 @@ export function makeClassType(
         ? "String"
         : name === "java.lang.Object"
           ? "Object"
-          : name,
+          : name === "java.lang.Integer"
+            ? "Integer"
+            : name,
     ...(typeArgs !== undefined && typeArgs.length > 0 ? { typeArgs } : {}),
     ...(typeParam !== undefined ? { typeParam } : {}),
   };
@@ -174,9 +182,10 @@ function primitiveWideningRank(name: PrimitiveName): number {
 
 /**
  * Check whether a value of type `source` can be assigned to a slot of type `target`
- * via identity, primitive widening, null conversion, or reference subtyping (JLS §5.2).
+ * via strict conversion (identity, primitive widening, null conversion, or reference subtyping;
+ * NO boxing/unboxing — JLS §15.12.2.2 Phase 1).
  */
-export function isAssignable(
+export function isAssignableStrict(
   target: JavaType,
   source: JavaType,
   isSubtype: SubtypePredicate,
@@ -205,7 +214,39 @@ export function isAssignable(
     if (target.element.kind === "primitive" || source.element.kind === "primitive") {
       return typesEqual(target.element, source.element);
     }
-    return isAssignable(target.element, source.element, isSubtype);
+    return isAssignableStrict(target.element, source.element, isSubtype);
+  }
+  return false;
+}
+
+/**
+ * Check whether a value of type `source` can be assigned to a slot of type `target`
+ * via identity, primitive widening, boxing/unboxing, null conversion, or reference subtyping (JLS §5.2).
+ */
+export function isAssignable(
+  target: JavaType,
+  source: JavaType,
+  isSubtype: SubtypePredicate,
+): boolean {
+  if (isAssignableStrict(target, source, isSubtype)) {
+    return true;
+  }
+  // JLS §5.1.7 / §5.1.8: Boxing (`int` -> `Integer` / `Object`) & unboxing (`Integer` -> `int`/`long`/`double`)
+  if (
+    source.kind === "primitive" &&
+    source.name === "int" &&
+    target.kind === "class" &&
+    (target.name === "Integer" || target.name === "Object")
+  ) {
+    return true;
+  }
+  if (
+    source.kind === "class" &&
+    source.name === "Integer" &&
+    target.kind === "primitive" &&
+    (target.name === "int" || target.name === "long" || target.name === "double")
+  ) {
+    return true;
   }
   return false;
 }
@@ -246,25 +287,28 @@ export function canCast(
   return false;
 }
 
-/** Unary numeric promotion (JLS §5.6.1): `char` promotes to `int`. */
+/** Unary numeric promotion (JLS §5.6.1): `char` and `Integer` promote to `int`. */
 export function unaryNumericPromotion(t: JavaType): JavaType {
   if (t.kind === "error") return TYPE_ERROR;
   if (t.kind === "primitive" && t.name === "char") return TYPE_INT;
+  if (isIntegerType(t)) return TYPE_INT;
   return t;
 }
 
 /** Binary numeric promotion (JLS §5.6.2). */
 export function binaryNumericPromotion(a: JavaType, b: JavaType): JavaType {
   if (a.kind === "error" || b.kind === "error") return TYPE_ERROR;
+  const ua = isIntegerType(a) ? TYPE_INT : a;
+  const ub = isIntegerType(b) ? TYPE_INT : b;
   if (
-    (a.kind === "primitive" && a.name === "double") ||
-    (b.kind === "primitive" && b.name === "double")
+    (ua.kind === "primitive" && ua.name === "double") ||
+    (ub.kind === "primitive" && ub.name === "double")
   ) {
     return TYPE_DOUBLE;
   }
   if (
-    (a.kind === "primitive" && a.name === "long") ||
-    (b.kind === "primitive" && b.name === "long")
+    (ua.kind === "primitive" && ua.name === "long") ||
+    (ub.kind === "primitive" && ub.name === "long")
   ) {
     return TYPE_LONG;
   }
@@ -272,8 +316,26 @@ export function binaryNumericPromotion(a: JavaType, b: JavaType): JavaType {
 }
 
 /**
+ * Check whether an argument list is strictly applicable (NO boxing/unboxing, JLS §15.12.2.2 Phase 1).
+ */
+export function isParamsApplicableStrict(
+  paramTypes: readonly JavaType[],
+  argTypes: readonly JavaType[],
+  isSubtype: SubtypePredicate,
+): boolean {
+  if (paramTypes.length !== argTypes.length) return false;
+  for (let i = 0; i < paramTypes.length; i++) {
+    const p = paramTypes[i]!;
+    const a = argTypes[i]!;
+    if (p.kind === "error" || a.kind === "error") continue;
+    if (!isAssignableStrict(p, a, isSubtype)) return false;
+  }
+  return true;
+}
+
+/**
  * Check whether an argument list is applicable to a parameter list via
- * identity, primitive widening, null conversion, or reference subtyping (JLS §15.12.2.2).
+ * identity, primitive widening, boxing/unboxing, null conversion, or reference subtyping (JLS §15.12.2.3).
  */
 export function isParamsApplicable(
   paramTypes: readonly JavaType[],
@@ -292,7 +354,7 @@ export function isParamsApplicable(
 
 /**
  * JLS §15.12.2.5 pairwise specificity: returns `true` iff every parameter type
- * of `moreSpecific` is assignable to the corresponding parameter type of `lessSpecific`.
+ * of `moreSpecific` is strictly assignable (without boxing) to the corresponding parameter type of `lessSpecific`.
  */
 export function isParamsMoreSpecific(
   moreSpecific: readonly JavaType[],
@@ -301,7 +363,7 @@ export function isParamsMoreSpecific(
 ): boolean {
   if (moreSpecific.length !== lessSpecific.length) return false;
   for (let i = 0; i < moreSpecific.length; i++) {
-    if (!isAssignable(lessSpecific[i]!, moreSpecific[i]!, isSubtype)) {
+    if (!isAssignableStrict(lessSpecific[i]!, moreSpecific[i]!, isSubtype)) {
       return false;
     }
   }

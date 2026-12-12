@@ -164,8 +164,11 @@ describe("Silent-Pass-Immune JUnit 5 Runner (@oide/java-engine/stdlib)", () => {
         }
       }
     `);
-    expect(mismatchTypeReport.compiled).toBe(false);
+    // With JLS int->Object boxing, assertEquals("42", 42) resolves to assertEquals(Object, Object)
+    // and MUST fail at runtime (never silently pass via toString()).
     expect(mismatchTypeReport.passed).toBe(0);
+    expect(mismatchTypeReport.failed).toBe(1);
+    expect(mismatchTypeReport.cases[0]?.status).toBe("failed");
 
     const valueFailReport = runJUnitTests(`
       import org.junit.jupiter.api.Test;

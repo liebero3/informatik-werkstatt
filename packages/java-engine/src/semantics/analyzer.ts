@@ -43,9 +43,11 @@ import {
   isAssignable,
   isBooleanType,
   isErrorType,
+  isIntegerType,
   isIntegralType,
   isNumericType,
   isParamsApplicable,
+  isParamsApplicableStrict,
   isParamsMoreSpecific,
   isReferenceType,
   isStringType,
@@ -58,6 +60,7 @@ import {
   TYPE_DOUBLE,
   TYPE_ERROR,
   TYPE_INT,
+  TYPE_INTEGER,
   TYPE_LONG,
   TYPE_NULL,
   TYPE_OBJECT,
@@ -199,12 +202,24 @@ export type BuiltinCallKind =
   | "Math.cos"
   | "Integer.parseInt"
   | "Integer.toString"
+  | "Integer.valueOf"
+  | "Integer.intValue"
   | "Double.parseDouble"
   | "Double.isNaN"
   | "Double.isInfinite"
   | "Object.equals"
   | "Object.toString"
   | "OideInternal.failAssertion"
+  | "OideInternal.throwIndexOutOfBounds"
+  | "OideInternal.hashCode"
+  | "OideDb.execute"
+  | "OideDb.getErrorMessage"
+  | "OideDb.getRowCount"
+  | "OideDb.getColumnCount"
+  | "OideDb.getColumnName"
+  | "OideDb.getColumnType"
+  | "OideDb.getCell"
+  | "OideDb.close"
   | "OideTurtle.forward"
   | "OideTurtle.backward"
   | "OideTurtle.left"
@@ -250,7 +265,8 @@ export type ResolvedSymbol =
         | "String"
         | "Object"
         | "OideInternal"
-        | "OideTurtle";
+        | "OideTurtle"
+        | "OideDb";
     };
 
 export interface SemanticModel {
@@ -452,6 +468,17 @@ const OIDE_TURTLE_METHODS: Readonly<Record<string, readonly BuiltinMethodSpec[]>
   isPenDown: [{ builtin: "OideTurtle.isPenDown", params: [], returnType: TYPE_BOOLEAN }],
 };
 
+const OIDE_DB_METHODS: Readonly<Record<string, readonly BuiltinMethodSpec[]>> = {
+  execute: [{ builtin: "OideDb.execute", params: [TYPE_STRING], returnType: TYPE_BOOLEAN }],
+  getErrorMessage: [{ builtin: "OideDb.getErrorMessage", params: [], returnType: TYPE_STRING }],
+  getRowCount: [{ builtin: "OideDb.getRowCount", params: [], returnType: TYPE_INT }],
+  getColumnCount: [{ builtin: "OideDb.getColumnCount", params: [], returnType: TYPE_INT }],
+  getColumnName: [{ builtin: "OideDb.getColumnName", params: [TYPE_INT], returnType: TYPE_STRING }],
+  getColumnType: [{ builtin: "OideDb.getColumnType", params: [TYPE_INT], returnType: TYPE_STRING }],
+  getCell: [{ builtin: "OideDb.getCell", params: [TYPE_INT, TYPE_INT], returnType: TYPE_STRING }],
+  close: [{ builtin: "OideDb.close", params: [], returnType: TYPE_VOID }],
+};
+
 const BUILTIN_CLASS_NAMES = new Set<string>([
   "Object",
   "String",
@@ -463,6 +490,7 @@ const BUILTIN_CLASS_NAMES = new Set<string>([
   "Double",
   "OideInternal",
   "OideTurtle",
+  "OideDb",
 ]);
 
 // ---------------------------------------------------------------------------
@@ -1940,7 +1968,8 @@ class SemanticAnalyzer {
       name === "String" ||
       name === "Object" ||
       name === "OideInternal" ||
-      name === "OideTurtle"
+      name === "OideTurtle" ||
+      name === "OideDb"
     ) {
       this.setResolvedSymbol(node.id, { kind: "builtin_class", className: name });
       return makeClassType(name);
@@ -2288,6 +2317,10 @@ class SemanticAnalyzer {
             this.setResolvedSymbol(node.id, { kind: "builtin_call", builtin: "Integer.toString", argTypes: [TYPE_INT], returnType: TYPE_STRING });
             return TYPE_STRING;
           }
+          if (methodName === "valueOf" && argTypes.length === 1 && isAssignable(TYPE_INT, argTypes[0]!, (a, b) => this.isSubtype(a, b))) {
+            this.setResolvedSymbol(node.id, { kind: "builtin_call", builtin: "Integer.valueOf", argTypes: [TYPE_INT], returnType: TYPE_INTEGER });
+            return TYPE_INTEGER;
+          }
         }
 
         if (recvSym.className === "Double") {
@@ -2321,6 +2354,31 @@ class SemanticAnalyzer {
             this.setResolvedSymbol(node.id, { kind: "builtin_call", builtin: "OideInternal.failAssertion", argTypes: [TYPE_STRING], returnType: TYPE_VOID });
             return TYPE_VOID;
           }
+          if (methodName === "throwIndexOutOfBounds" && argTypes.length === 1 && isAssignable(TYPE_STRING, argTypes[0]!, (a, b) => this.isSubtype(a, b))) {
+            this.setResolvedSymbol(node.id, { kind: "builtin_call", builtin: "OideInternal.throwIndexOutOfBounds", argTypes: [TYPE_STRING], returnType: TYPE_VOID });
+            return TYPE_VOID;
+          }
+          if (methodName === "hashCode" && argTypes.length === 1 && isAssignable(TYPE_OBJECT, argTypes[0]!, (a, b) => this.isSubtype(a, b))) {
+            this.setResolvedSymbol(node.id, { kind: "builtin_call", builtin: "OideInternal.hashCode", argTypes: [TYPE_OBJECT], returnType: TYPE_INT });
+            return TYPE_INT;
+          }
+        }
+
+        if (recvSym.className === "OideDb") {
+          const specs = OIDE_DB_METHODS[methodName];
+          if (specs) {
+            const matched = this.resolveOverload(specs, argTypes, (s) => s.params, memberTok.span, `OideDb.${methodName}`, node.id);
+            if (matched) {
+              this.setResolvedSymbol(node.id, {
+                kind: "builtin_call",
+                builtin: matched.builtin,
+                argTypes: matched.params,
+                returnType: matched.returnType,
+              });
+              return matched.returnType;
+            }
+            return TYPE_ERROR;
+          }
         }
 
         if (recvSym.className === "OideTurtle") {
@@ -2342,6 +2400,14 @@ class SemanticAnalyzer {
       }
 
       if (isErrorType(recvType)) return TYPE_ERROR;
+
+      // `Integer` instance method `intValue()`
+      if (isIntegerType(recvType) && recvSym?.kind !== "builtin_class") {
+        if (methodName === "intValue" && argTypes.length === 0) {
+          this.setResolvedSymbol(node.id, { kind: "builtin_call", builtin: "Integer.intValue", argTypes: [], returnType: TYPE_INT });
+          return TYPE_INT;
+        }
+      }
 
       // `String` instance methods
       if (isStringType(recvType) && recvSym?.kind !== "builtin_class") {
@@ -2399,9 +2465,9 @@ class SemanticAnalyzer {
 
         // Fallback Object methods (`equals`, `toString`)
         if (methodName === "equals" && argTypes.length === 1) {
-          if (isVoidType(argTypes[0]!)) {
+          if (isVoidType(argTypes[0]!) || !isAssignable(TYPE_OBJECT, argTypes[0]!, (a, b) => this.isSubtype(a, b))) {
             this.diagnostics.push(
-              diagTypeMismatch(this.currentUri, argNodes[0]!.span, this.currentLineIndex, "Object", "void", argNodes[0]!.id),
+              diagTypeMismatch(this.currentUri, argNodes[0]!.span, this.currentLineIndex, "Object", typeToString(argTypes[0]!), argNodes[0]!.id),
             );
             return TYPE_ERROR;
           }
@@ -2483,7 +2549,12 @@ class SemanticAnalyzer {
     }
 
     const isSub = (a: string, b: string): boolean => this.isSubtype(a, b);
-    const applicable = candidates.filter((c) => isParamsApplicable(getParams(c), argTypes, isSub));
+    // JLS §15.12.2.2 Phase 1 (strict invocation without boxing/unboxing) before Phase 2 (loose invocation)
+    const strictApplicable = candidates.filter((c) => isParamsApplicableStrict(getParams(c), argTypes, isSub));
+    const applicable =
+      strictApplicable.length > 0
+        ? strictApplicable
+        : candidates.filter((c) => isParamsApplicable(getParams(c), argTypes, isSub));
 
     if (applicable.length === 1) {
       return applicable[0]!;
@@ -2737,7 +2808,7 @@ class SemanticAnalyzer {
           }
           return TYPE_STRING;
         }
-        if (!isNumericType(lhs) || !isNumericType(rhs)) {
+        if ((!isNumericType(lhs) && !isIntegerType(lhs)) || (!isNumericType(rhs) && !isIntegerType(rhs))) {
           this.diagnostics.push(
             diagTypeMismatch(this.currentUri, node.span, this.currentLineIndex, "Zahl oder String", `${typeToString(lhs)} + ${typeToString(rhs)}`, node.id),
           );
@@ -2749,7 +2820,7 @@ class SemanticAnalyzer {
       case TokenKind.Star:
       case TokenKind.Slash:
       case TokenKind.Percent:
-        if (!isNumericType(lhs) || !isNumericType(rhs)) {
+        if ((!isNumericType(lhs) && !isIntegerType(lhs)) || (!isNumericType(rhs) && !isIntegerType(rhs))) {
           this.diagnostics.push(
             diagTypeMismatch(this.currentUri, node.span, this.currentLineIndex, "Zahlentyp", `${typeToString(lhs)} ${opTok.text} ${typeToString(rhs)}`, node.id),
           );
@@ -2782,7 +2853,7 @@ class SemanticAnalyzer {
       case TokenKind.LtEq:
       case TokenKind.Gt:
       case TokenKind.GtEq:
-        if (!isNumericType(lhs) || !isNumericType(rhs)) {
+        if ((!isNumericType(lhs) && !isIntegerType(lhs)) || (!isNumericType(rhs) && !isIntegerType(rhs))) {
           this.diagnostics.push(
             diagTypeMismatch(this.currentUri, node.span, this.currentLineIndex, "Zahlentyp", `${typeToString(lhs)} ${opTok.text} ${typeToString(rhs)}`, node.id),
           );
@@ -2804,7 +2875,7 @@ class SemanticAnalyzer {
           return TYPE_BOOLEAN;
         }
         const compatible =
-          (isNumericType(lhs) && isNumericType(rhs)) ||
+          ((isNumericType(lhs) || isIntegerType(lhs)) && (isNumericType(rhs) || isIntegerType(rhs))) ||
           (isBooleanType(lhs) && isBooleanType(rhs)) ||
           (isReferenceType(lhs) && isReferenceType(rhs));
         if (!compatible) {
@@ -2873,7 +2944,10 @@ class SemanticAnalyzer {
       }
       return TYPE_STRING;
     }
-    if (!isNumericType(lhsType) || !isNumericType(rhsType)) {
+    if (
+      (!isNumericType(lhsType) && !isIntegerType(lhsType)) ||
+      (!isNumericType(rhsType) && !isIntegerType(rhsType))
+    ) {
       this.diagnostics.push(
         diagTypeMismatch(
           this.currentUri,
@@ -2932,7 +3006,12 @@ class SemanticAnalyzer {
     if (isErrorType(t1)) return t2;
     if (isErrorType(t2)) return t1;
     if (typesEqual(t1, t2)) return t1;
-    if (isNumericType(t1) && isNumericType(t2)) return binaryNumericPromotion(t1, t2);
+    if (
+      (isNumericType(t1) || isIntegerType(t1)) &&
+      (isNumericType(t2) || isIntegerType(t2))
+    ) {
+      return binaryNumericPromotion(t1, t2);
+    }
     if (t1.kind === "null") return t2;
     if (t2.kind === "null") return t1;
     if (isAssignable(t1, t2, (a, b) => this.isSubtype(a, b))) return t1;

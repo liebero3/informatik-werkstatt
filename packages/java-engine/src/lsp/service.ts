@@ -34,10 +34,7 @@ import {
 } from "../semantics/index.js";
 import {
   detectJavaCompilationMode,
-  extractDeclaredTypeNames,
-  getNrwStdlibSources,
-  getTurtleStdlibSource,
-  JUNIT_ASSERTIONS_SOURCE,
+  getStdlibSources,
 } from "../stdlib/index.js";
 import {
   lexJava,
@@ -115,6 +112,64 @@ const SYMBOL_DOCS_DE: Readonly<Record<string, string>> = {
   "Graph": "NRW-Graph bestehend aus Knoten (`Vertex`) und gewichteten Kanten (`Edge`).",
   "Vertex": "Knoten eines NRW-Graphen mit eindeutiger ID und Markierungsflag.",
   "Edge": "Ungerichtete gewichtete Kante zwischen zwei Knoten (`Vertex`) in einem NRW-Graphen.",
+
+  // Q2 Collections & StringBuilder
+  "ArrayList": "Dynamische Liste mit wahlfreiem Indexzugriff (`get`, `set`, `add`, `remove`, `size`).",
+  "ArrayList.add": "Fügt ein Element am Ende oder an einem bestimmten Index hinzu.",
+  "ArrayList.get": "Liefert das Element am angegebenen Index (0-basiert).",
+  "ArrayList.set": "Ersetzt das Element am angegebenen Index und gibt das bisherige Element zurück.",
+  "ArrayList.remove": "Entfernt ein Element per Index oder per Wertvergleich (`equals`).",
+  "ArrayList.size": "Liefert die aktuelle Anzahl gespeicherter Elemente.",
+  "ArrayList.isEmpty": "Prüft, ob die `ArrayList` leer ist.",
+  "ArrayList.contains": "Prüft, ob ein gleiches Element in der Liste vorkommt.",
+  "ArrayList.indexOf": "Liefert den ersten Index des gesuchten Elements (oder `-1`).",
+  "ArrayList.clear": "Entfernt alle Elemente aus der Liste.",
+  "ArrayList.toString": "Formatiert die Liste als `[a, b, c]`.",
+
+  "HashMap": "Schlüssel-Wert-Zuordnung (`put`, `get`, `containsKey`, `remove`) mit durchschnittlich O(1)-Zugriff.",
+  "HashMap.put": "Speichert ein Schlüssel-Wert-Paar und gibt den ggf. bisherigen Wert zurück.",
+  "HashMap.get": "Liefert den Wert zum angegebenen Schlüssel (oder `null`).",
+  "HashMap.getOrDefault": "Liefert den Wert zum Schlüssel oder `defaultValue`, falls der Schlüssel fehlt.",
+  "HashMap.containsKey": "Prüft, ob der angegebene Schlüssel in der Map enthalten ist.",
+  "HashMap.remove": "Entfernt den Eintrag zum Schlüssel und gibt dessen bisherigen Wert zurück.",
+  "HashMap.size": "Liefert die Anzahl der gespeicherten Einträge.",
+  "HashMap.isEmpty": "Prüft, ob die `HashMap` leer ist.",
+  "HashMap.clear": "Entfernt alle Einträge aus der Map.",
+  "HashMap.keys": "Liefert alle Schlüssel als `ArrayList<K>` zur Iteration.",
+
+  "StringBuilder": "Veränderbarer Zeichenpuffer zum effizienten Zusammensetzen von Strings (`append`, `insert`, `delete`, `reverse`).",
+  "StringBuilder.append": "Hängt einen Wert an den Puffer an und gibt `this` zurück.",
+  "StringBuilder.length": "Liefert die aktuelle Zeichenanzahl im Puffer.",
+  "StringBuilder.charAt": "Liefert das Zeichen am angegebenen Index.",
+  "StringBuilder.reverse": "Kehrt die Reihenfolge aller Zeichen im Puffer um.",
+  "StringBuilder.delete": "Löscht die Zeichen im Bereich `[start, end)`.",
+  "StringBuilder.insert": "Fügt eine Zeichenkette an der Position `offset` ein.",
+  "StringBuilder.toString": "Erzeugt einen unveränderlichen `String` aus dem Pufferinhalt.",
+
+  // NRW Q2 Database
+  "DatabaseConnector": "NRW-Datenbankverbindung zum Ausführen von SQL-Anweisungen (`executeStatement`, `getCurrentQueryResult`, `getErrorMessage`, `close`).",
+  "DatabaseConnector.executeStatement": "Führt eine SQL-Anweisung auf der Datenbank aus.",
+  "DatabaseConnector.getCurrentQueryResult": "Liefert das Ergebnis der letzten `SELECT`-Abfrage als `QueryResult` (oder `null`).",
+  "DatabaseConnector.getErrorMessage": "Liefert die letzte Fehlermeldung der Datenbank (oder `null`).",
+  "DatabaseConnector.close": "Schließt die Datenbankverbindung.",
+  "QueryResult": "Ergebnistabelle einer SQL-Abfrage (`getData`, `getColumnNames`, `getColumnTypes`, `getRowCount`, `getColumnCount`).",
+  "QueryResult.getData": "Liefert alle Ergebniszeilen als zweidimensionales `String[][]`-Array.",
+  "QueryResult.getColumnNames": "Liefert die Spaltennamen der Ergebnistabelle.",
+  "QueryResult.getColumnTypes": "Liefert die Spaltentypen der Ergebnistabelle.",
+  "QueryResult.getRowCount": "Liefert die Anzahl der Ergebniszeilen.",
+  "QueryResult.getColumnCount": "Liefert die Anzahl der Spalten.",
+
+  // NRW Q2 Network
+  "Server": "Abstrakte NRW-Serverklasse für Client-Server-Protokolle (`processNewConnection`, `processMessage`, `processClosingConnection`, `send`, `sendToAll`).",
+  "Server.isOpen": "Prüft, ob der Server noch geöffnet ist.",
+  "Server.send": "Sendet eine Nachricht gezielt an einen verbundenen Client (`pClientIP`, `pClientPort`).",
+  "Server.sendToAll": "Sendet eine Nachricht an alle aktuell verbundenen Clients.",
+  "Server.closeConnection": "Trennt die Verbindung zu einem bestimmten Client.",
+  "Server.close": "Schließt den Server und trennt alle Clients.",
+  "Client": "Abstrakte NRW-Clientklasse für Client-Server-Protokolle (`send`, `close`, `isConnected`, `processMessage`).",
+  "Client.isConnected": "Prüft, ob der Client aktuell mit einem Server verbunden ist.",
+  "Client.send": "Sendet eine Textnachricht an den verbundenen Server.",
+  "Client.close": "Beendet die Verbindung zum Server.",
 
   // Turtle
   "Turtle": "Grafik-Schildkröte für die `@oide/stage`-Bühne.",
@@ -512,21 +567,7 @@ export class JavaLanguageService {
       }
     }
 
-    const declaredTypes = extractDeclaredTypeNames(userFiles);
-    const stdlibFiles: SourceFileInput[] = [];
-    if (options.includeNrwStdlib !== false) {
-      stdlibFiles.push(...getNrwStdlibSources(userFiles));
-    }
-    if (options.includeTurtle !== false && !declaredTypes.has("Turtle")) {
-      stdlibFiles.push(getTurtleStdlibSource());
-    }
-    if (options.includeAssertions !== false && !declaredTypes.has("Assertions")) {
-      stdlibFiles.push({
-        uri: "stdlib:///junit/Assertions.java",
-        source: JUNIT_ASSERTIONS_SOURCE,
-      });
-    }
-
+    const stdlibFiles = getStdlibSources(userFiles, options);
     return [...stdlibFiles, ...userFiles];
   }
 
@@ -547,7 +588,7 @@ export class JavaLanguageService {
     const extraKey = options.extraFiles
       ? options.extraFiles.map((f) => `${f.uri}:${f.source.length}:${f.source}`).join("|")
       : "";
-    const cacheKey = `${uri}|${compilationMode}|${options.includeNrwStdlib !== false}|${options.includeTurtle !== false}|${options.includeAssertions !== false}|${source}|${extraKey}`;
+    const cacheKey = `${uri}|${compilationMode}|${options.includeNrwStdlib !== false}|${options.includeQ2Stdlib !== false}|${options.includeDatabase !== false}|${options.includeNetwork !== false}|${options.includeTurtle !== false}|${options.includeAssertions !== false}|${source}|${extraKey}`;
 
     if (!bypassCache && this.lastCache !== null && this.lastCache.cacheKey === cacheKey) {
       return { model: this.lastCache.model, root: this.lastCache.root };
@@ -830,6 +871,7 @@ export class JavaLanguageService {
 
       for (const method of cur.methods) {
         if (staticOnly !== method.isStatic) continue;
+        if (method.name.startsWith("$")) continue;
         const sig = formatMethodSignature(method.name, method.returnType, method.params, subst);
         const key = `${method.name}(${method.params.map((p) => formatJavaType(p.type)).join(",")})`;
         if (seenMethodKeys.has(key)) continue;
@@ -946,7 +988,7 @@ export class JavaLanguageService {
 
     // 3. Visible classes (user + NRW stdlib + Turtle + builtins)
     for (const cls of model.classes.values()) {
-      if (cls.isCompactImplicit) continue;
+      if (cls.isCompactImplicit || cls.name.startsWith("$")) continue;
       const typeParamSuffix =
         cls.typeParams.length > 0
           ? `<${cls.typeParams.map((tp) => tp.name).join(", ")}>`

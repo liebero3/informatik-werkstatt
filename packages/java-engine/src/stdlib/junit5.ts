@@ -15,7 +15,10 @@ import type { Diagnostic } from "../contracts/index.js";
 import { compileAndRunJava, type CompileAndRunOptions } from "../compiler/index.js";
 import { analyzeProgram, type SourceFileInput } from "../semantics/index.js";
 import { VmTrapKind } from "../vm/index.js";
+import { getDatabaseStdlibSources } from "./db-bridge.js";
+import { getNetStdlibSources } from "./net-bridge.js";
 import { getNrwStdlibSources } from "./nrw-sources.js";
+import { getQ2StdlibSources } from "./q2-sources.js";
 import { extractDeclaredTypeNames } from "./source-scan.js";
 import { getTurtleStdlibSource } from "./turtle-bridge.js";
 
@@ -258,6 +261,12 @@ export interface JUnitRunReport {
 export interface RunJUnitOptions extends Omit<CompileAndRunOptions, "debug"> {
   /** Include NRW Abitur stdlib classes automatically (default: `true`). */
   readonly includeNrwStdlib?: boolean;
+  /** Include Q2 collections & `StringBuilder` automatically (default: `true`). */
+  readonly includeQ2Stdlib?: boolean;
+  /** Include NRW Q2 `DatabaseConnector` & `QueryResult` automatically (default: `true`). */
+  readonly includeDatabase?: boolean;
+  /** Include NRW Q2 `Client` & `Server` automatically (default: `true`). */
+  readonly includeNetwork?: boolean;
   /** Include `Turtle` class automatically (default: `true`). */
   readonly includeTurtle?: boolean;
 }
@@ -281,6 +290,15 @@ export function runJUnitTests(
 
   if (options.includeNrwStdlib !== false) {
     stdlibFiles.push(...getNrwStdlibSources(userFiles));
+  }
+  if (options.includeQ2Stdlib !== false) {
+    stdlibFiles.push(...getQ2StdlibSources(userFiles));
+  }
+  if (options.includeDatabase !== false) {
+    stdlibFiles.push(...getDatabaseStdlibSources(userFiles));
+  }
+  if (options.includeNetwork !== false) {
+    stdlibFiles.push(...getNetStdlibSources(userFiles));
   }
   if (options.includeTurtle !== false && !declaredTypes.has("Turtle")) {
     stdlibFiles.push(getTurtleStdlibSource());
@@ -383,6 +401,7 @@ export function runJUnitTests(
       ...(options.maxCallDepth !== undefined ? { maxCallDepth: options.maxCallDepth } : {}),
       ...(options.heap !== undefined ? { heap: options.heap } : {}),
       ...(options.turtlePort !== undefined ? { turtlePort: options.turtlePort } : {}),
+      ...(options.databasePort !== undefined ? { databasePort: options.databasePort } : {}),
     });
 
     const durationMs = Date.now() - caseStart;

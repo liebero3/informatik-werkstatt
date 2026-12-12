@@ -81,6 +81,12 @@ export interface LspDocumentOptions {
   readonly extraFiles?: readonly SourceFileInput[];
   /** Include all 9 NRW Abitur classes automatically (default: `true`). */
   readonly includeNrwStdlib?: boolean;
+  /** Include Q2 collections & `StringBuilder` automatically (default: `true`). */
+  readonly includeQ2Stdlib?: boolean;
+  /** Include NRW Q2 `DatabaseConnector` & `QueryResult` automatically (default: `true`). */
+  readonly includeDatabase?: boolean;
+  /** Include NRW Q2 `Client` & `Server` automatically (default: `true`). */
+  readonly includeNetwork?: boolean;
   /** Include `Turtle` class automatically (default: `true`). */
   readonly includeTurtle?: boolean;
   /** Include JUnit 5 `Assertions` class automatically (default: `true`). */

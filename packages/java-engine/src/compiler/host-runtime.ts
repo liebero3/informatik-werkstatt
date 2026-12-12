@@ -23,6 +23,7 @@ import {
 
 export const STRING_CLASS_ID = 0;
 export const STATICS_CLASS_ID = 1;
+export const INTEGER_CLASS_ID = 2;
 
 export const HostId = {
   STR_CONST: 0,
@@ -99,7 +100,19 @@ export const HostId = {
   TURTLE_GET_Y: 71,
   TURTLE_GET_HEADING: 72,
   TURTLE_IS_PEN_DOWN: 73,
-  HOST_COUNT: 74,
+  TRAP_INDEX_OUT_OF_BOUNDS: 74,
+  OBJ_HASH_CODE: 75,
+  BOX_INT: 76,
+  UNBOX_INT: 77,
+  DB_EXECUTE: 78,
+  DB_GET_ERROR: 79,
+  DB_GET_ROW_COUNT: 80,
+  DB_GET_COL_COUNT: 81,
+  DB_GET_COL_NAME: 82,
+  DB_GET_COL_TYPE: 83,
+  DB_GET_CELL: 84,
+  DB_CLOSE: 85,
+  HOST_COUNT: 86,
 } as const;
 
 export type HostIdValue = (typeof HostId)[keyof typeof HostId];
@@ -132,8 +145,26 @@ export interface StageTurtlePort {
   write(text: string): unknown;
 }
 
+export interface JavaQueryExecutionResult {
+  readonly ok: boolean;
+  readonly data?: readonly (readonly (string | null)[])[];
+  readonly columnNames?: readonly string[];
+  readonly columnTypes?: readonly string[];
+  readonly errorMessage?: string;
+}
+
+/**
+ * Pure 0-DOM, 0-Node port interface for NRW Q2 `DatabaseConnector` / `QueryResult`.
+ * Keeps `@oide/java-engine` 100% dependency-free (zero `node:sqlite` imports).
+ */
+export interface JavaDatabasePort {
+  executeStatement(sql: string): JavaQueryExecutionResult;
+  close?(): void;
+}
+
 export interface JavaHostRuntimeOptions {
   readonly turtlePort?: StageTurtlePort;
+  readonly databasePort?: JavaDatabasePort;
 }
 
 export interface JavaHostRuntime {
@@ -205,13 +236,55 @@ export function createJavaHostRuntime(
     write() {},
   };
   const turtlePort: StageTurtlePort = options.turtlePort ?? fallbackTurtle;
+  const databasePort: JavaDatabasePort | undefined = options.databasePort;
+  let lastDbResult: JavaQueryExecutionResult | null = null;
 
   const stringClassDesc: ClassDescriptor = {
     id: STRING_CLASS_ID,
     name: "String",
     fieldKinds: [FieldKind.INT],
   };
-  const stringLayout: ClassLayout = buildClassLayouts([stringClassDesc])[0]!;
+  const integerClassDesc: ClassDescriptor = {
+    id: INTEGER_CLASS_ID,
+    name: "Integer",
+    fieldKinds: [FieldKind.INT],
+  };
+  const builtinLayouts = buildClassLayouts([stringClassDesc, integerClassDesc]);
+  const stringLayout: ClassLayout = builtinLayouts[0]!;
+  const integerLayout: ClassLayout = builtinLayouts[1]!;
+  const smallIntCache: ObjId[] = new Array<ObjId>(256).fill(NULL_OBJ_ID);
+
+  function allocIntegerObj(ctx: HostCallContext, val: number): HostCallReturn {
+    const intVal = val | 0;
+    const cacheIdx = intVal >= -128 && intVal <= 127 ? intVal + 128 : -1;
+    if (cacheIdx >= 0) {
+      const cached = smallIntCache[cacheIdx] ?? NULL_OBJ_ID;
+      if (cached !== NULL_OBJ_ID) {
+        const rec = ctx.heap.get(cached);
+        if (
+          rec !== null &&
+          rec.kind === HeapRecordKind.OBJECT &&
+          rec.classId === INTEGER_CLASS_ID &&
+          (rec.fieldsNum[0]! | 0) === intVal
+        ) {
+          return { kind: "ref", value: cached };
+        }
+      }
+    }
+    const obj = ctx.heap.allocObject(integerLayout);
+    if (obj === null) {
+      return {
+        kind: "trap",
+        trapKind: VmTrapKind.OutOfMemoryError,
+        message: "Out of heap memory allocating Integer",
+      };
+    }
+    obj.fieldsNum[0] = intVal;
+    if (cacheIdx >= 0) {
+      smallIntCache[cacheIdx] = obj.objId;
+    }
+    return { kind: "ref", value: obj.objId };
+  }
 
   function allocStringObj(ctx: HostCallContext, text: string, literalIdx?: number): HostCallReturn {
     let strIdx: number;
@@ -267,6 +340,9 @@ export function createJavaHostRuntime(
       if (rec.classId === STRING_CLASS_ID) {
         const idx = rec.fieldsNum[0]! | 0;
         return stringTable[idx] ?? "";
+      }
+      if (rec.classId === INTEGER_CLASS_ID) {
+        return String(rec.fieldsNum[0]! | 0);
       }
       const clsName = classNamesById[rec.classId] ?? `Class#${rec.classId}`;
       return `${clsName}@${objId.toString(16)}`;
@@ -668,6 +744,14 @@ export function createJavaHostRuntime(
       const s2 = readStringOrNull(other, ctx.heap);
       return { kind: "int", value: s2 !== null && s1 === s2 ? 1 : 0 };
     }
+    const r1 = ctx.heap.get(recv);
+    if (r1 !== null && r1.kind === HeapRecordKind.OBJECT && r1.classId === INTEGER_CLASS_ID) {
+      const r2 = other === NULL_OBJ_ID ? null : ctx.heap.get(other);
+      if (r2 !== null && r2.kind === HeapRecordKind.OBJECT && r2.classId === INTEGER_CLASS_ID) {
+        return { kind: "int", value: (r1.fieldsNum[0]! | 0) === (r2.fieldsNum[0]! | 0) ? 1 : 0 };
+      }
+      return { kind: "int", value: 0 };
+    }
     return { kind: "int", value: recv === other ? 1 : 0 };
   };
 
@@ -769,6 +853,144 @@ export function createJavaHostRuntime(
   };
   hostFunctions[HostId.TURTLE_IS_PEN_DOWN] = () => {
     return { kind: "int", value: turtlePort.isPenDown ? 1 : 0 };
+  };
+
+  hostFunctions[HostId.TRAP_INDEX_OUT_OF_BOUNDS] = (ctx) => {
+    const msg = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "Index out of bounds";
+    return { kind: "trap", trapKind: VmTrapKind.IndexOutOfBoundsException, message: msg };
+  };
+
+  hostFunctions[HostId.OBJ_HASH_CODE] = (ctx) => {
+    const ref = ctx.readRefArg(0);
+    if (ref === NULL_OBJ_ID) {
+      return { kind: "int", value: 0 };
+    }
+    const rec = ctx.heap.get(ref);
+    if (rec === null) {
+      return { kind: "int", value: 0 };
+    }
+    if (rec.kind === HeapRecordKind.OBJECT) {
+      if (rec.classId === STRING_CLASS_ID) {
+        const s = stringTable[rec.fieldsNum[0]! | 0] ?? "";
+        let h = 0;
+        for (let i = 0; i < s.length; i++) {
+          h = (Math.imul(31, h) + s.charCodeAt(i)) | 0;
+        }
+        return { kind: "int", value: h };
+      }
+      if (rec.classId === INTEGER_CLASS_ID) {
+        return { kind: "int", value: rec.fieldsNum[0]! | 0 };
+      }
+    }
+    return { kind: "int", value: ref | 0 };
+  };
+
+  hostFunctions[HostId.BOX_INT] = (ctx) => {
+    return allocIntegerObj(ctx, ctx.readIntArg(0));
+  };
+
+  hostFunctions[HostId.UNBOX_INT] = (ctx) => {
+    const ref = ctx.readRefArg(0);
+    if (ref === NULL_OBJ_ID) {
+      return {
+        kind: "trap",
+        trapKind: VmTrapKind.NullPointerException,
+        message: "Cannot unbox null Integer",
+      };
+    }
+    const rec = ctx.heap.get(ref);
+    if (rec === null || rec.kind !== HeapRecordKind.OBJECT || rec.classId !== INTEGER_CLASS_ID) {
+      return {
+        kind: "trap",
+        trapKind: VmTrapKind.ClassCastException,
+        message: "Expected Integer object for unboxing",
+      };
+    }
+    return { kind: "int", value: rec.fieldsNum[0]! | 0 };
+  };
+
+  hostFunctions[HostId.DB_EXECUTE] = (ctx) => {
+    const sql = readStringOrNull(ctx.readRefArg(0), ctx.heap);
+    if (sql === null) {
+      lastDbResult = {
+        ok: false,
+        errorMessage: "SQL-Anweisung darf nicht null sein.",
+      };
+      return { kind: "int", value: 0 };
+    }
+    if (databasePort === undefined) {
+      lastDbResult = {
+        ok: false,
+        errorMessage: "Keine Datenbankverbindung konfiguriert.",
+      };
+      return { kind: "int", value: 0 };
+    }
+    try {
+      lastDbResult = databasePort.executeStatement(sql);
+      return { kind: "int", value: lastDbResult.ok ? 1 : 0 };
+    } catch (err: unknown) {
+      lastDbResult = {
+        ok: false,
+        errorMessage: err instanceof Error ? err.message : String(err),
+      };
+      return { kind: "int", value: 0 };
+    }
+  };
+
+  hostFunctions[HostId.DB_GET_ERROR] = (ctx) => {
+    const msg = lastDbResult?.errorMessage;
+    if (msg === undefined || msg === null) {
+      return { kind: "ref", value: NULL_OBJ_ID };
+    }
+    return allocStringObj(ctx, msg);
+  };
+
+  hostFunctions[HostId.DB_GET_ROW_COUNT] = () => {
+    return { kind: "int", value: lastDbResult?.data?.length ?? 0 };
+  };
+
+  hostFunctions[HostId.DB_GET_COL_COUNT] = () => {
+    return { kind: "int", value: lastDbResult?.columnNames?.length ?? 0 };
+  };
+
+  hostFunctions[HostId.DB_GET_COL_NAME] = (ctx) => {
+    const col = ctx.readIntArg(0);
+    const name = lastDbResult?.columnNames?.[col];
+    if (name === undefined || name === null) {
+      return { kind: "ref", value: NULL_OBJ_ID };
+    }
+    return allocStringObj(ctx, name);
+  };
+
+  hostFunctions[HostId.DB_GET_COL_TYPE] = (ctx) => {
+    const col = ctx.readIntArg(0);
+    const colType = lastDbResult?.columnTypes?.[col];
+    if (colType === undefined || colType === null) {
+      return { kind: "ref", value: NULL_OBJ_ID };
+    }
+    return allocStringObj(ctx, colType);
+  };
+
+  hostFunctions[HostId.DB_GET_CELL] = (ctx) => {
+    const row = ctx.readIntArg(0);
+    const col = ctx.readIntArg(1);
+    const cell = lastDbResult?.data?.[row]?.[col];
+    if (cell === undefined || cell === null) {
+      return { kind: "ref", value: NULL_OBJ_ID };
+    }
+    return allocStringObj(ctx, cell);
+  };
+
+  hostFunctions[HostId.DB_CLOSE] = () => {
+    lastDbResult = null;
+    if (databasePort?.close !== undefined) {
+      try {
+        databasePort.close();
+      } catch {
+        // Swallow port teardown errors so DatabaseConnector.close() never crashes the VM uncaught.
+      }
+    }
+    return { kind: "void" };
   };
 
   return {

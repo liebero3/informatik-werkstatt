@@ -132,6 +132,7 @@ export type VmYieldKind = (typeof VmYield)[keyof typeof VmYield];
 
 export const VmTrapKind = {
   NullPointerException: "NullPointerException",
+  IndexOutOfBoundsException: "IndexOutOfBoundsException",
   ArrayIndexOutOfBoundsException: "ArrayIndexOutOfBoundsException",
   StringIndexOutOfBoundsException: "StringIndexOutOfBoundsException",
   NegativeArraySizeException: "NegativeArraySizeException",
