@@ -37,6 +37,40 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 /**
+ * Returns true when a keyboard event should not trigger DiagramViewport shortcuts
+ * (e.g. browser `Ctrl/Cmd+F`, `Alt+...`, IME composition, or typing inside an editable control).
+ */
+export function shouldIgnoreDiagramShortcut(
+  event: Pick<KeyboardEvent, "ctrlKey" | "metaKey" | "altKey" | "target"> & {
+    readonly isComposing?: boolean;
+  },
+): boolean {
+  if (event.isComposing === true || event.ctrlKey || event.metaKey || event.altKey) {
+    return true;
+  }
+  const target = event.target;
+  if (target === null || typeof target !== "object") {
+    return false;
+  }
+  const el = target as {
+    readonly tagName?: string;
+    readonly isContentEditable?: boolean;
+    readonly closest?: (selector: string) => unknown;
+  };
+  const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+    return true;
+  }
+  if (el.isContentEditable === true) {
+    return true;
+  }
+  if (typeof el.closest === "function" && el.closest(".cm-content") !== null) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * Pure helper computing a centered scale + translate transform that fits
  * `contentBounds` inside a viewport of `viewportWidth × viewportHeight` with padding (#105).
  */
@@ -51,6 +85,17 @@ export function computeFitTransform(
   const paddingPx = Math.max(0, options.paddingPx ?? 24);
 
   if (
+    !Number.isFinite(viewportWidth) ||
+    !Number.isFinite(viewportHeight) ||
+    !Number.isFinite(contentBounds.x) ||
+    !Number.isFinite(contentBounds.y) ||
+    !Number.isFinite(contentBounds.width) ||
+    !Number.isFinite(contentBounds.height) ||
+    !Number.isFinite(minScale) ||
+    !Number.isFinite(maxScale) ||
+    !Number.isFinite(paddingPx) ||
+    minScale <= 0 ||
+    maxScale < minScale ||
     viewportWidth <= 0 ||
     viewportHeight <= 0 ||
     contentBounds.width <= 0 ||
@@ -205,6 +250,9 @@ export function DiagramViewport({
 
   const handleKeyDown = useCallback(
     (event: KeyboardEvent) => {
+      if (shouldIgnoreDiagramShortcut(event)) {
+        return;
+      }
       const panStep = 24;
       if (event.key === "+" || event.key === "=") {
         event.preventDefault();

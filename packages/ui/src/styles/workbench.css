@@ -330,7 +330,8 @@
     flex: 1 1 auto;
   }
 
-  .oide-mobile-status-chip {
+  .oide-mobile-status-chip,
+  .oide-status-pill.oide-mobile-status-chip {
     display: none;
     border: 1px solid transparent;
     cursor: pointer;
@@ -339,7 +340,8 @@
   }
 
   @media (max-width: 839px) {
-    .oide-mobile-status-chip {
+    .oide-mobile-status-chip,
+    .oide-status-pill.oide-mobile-status-chip {
       display: inline-flex;
     }
   }
@@ -674,44 +676,6 @@
 
   .oide-shell[data-keyboard-open="true"] .oide-cm6-host .cm-scroller {
     padding-bottom: 52px;
-  }
-
-  /* Short-height landscape viewports (e.g. 844 × 390): keep panes scrollable & editable (#104) */
-  @media (max-height: 500px) {
-    .oide-zone-a {
-      min-height: calc(40px + env(safe-area-inset-top, 0px));
-    }
-
-    .oide-topbar-inner {
-      height: 40px;
-    }
-
-    .oide-pane-header {
-      min-height: 32px;
-      padding: 2px 8px;
-    }
-
-    .oide-toolbar {
-      flex-wrap: nowrap;
-      overflow-x: auto;
-      padding: 4px 8px;
-      gap: 4px;
-    }
-
-    .oide-workspace-pane {
-      overflow-y: auto;
-    }
-
-    .oide-workspace-editor-slot {
-      min-height: 140px;
-      overflow: auto;
-    }
-
-    .oide-mobile-nav {
-      min-height: calc(44px + env(safe-area-inset-bottom, 0px));
-      padding-top: 2px;
-      padding-bottom: max(2px, env(safe-area-inset-bottom, 0px));
-    }
   }
 
   @media (max-width: 839px) {
@@ -2072,6 +2036,44 @@
 
     .oide-history-timeline {
       max-height: 160px;
+    }
+  }
+
+  /* Short-height landscape viewports (e.g. 844 × 390): placed AFTER workspace & mobile-nav rules so cascade wins (#104) */
+  @media (max-height: 500px) {
+    .oide-zone-a {
+      min-height: calc(40px + env(safe-area-inset-top, 0px));
+    }
+
+    .oide-topbar-inner {
+      height: 40px;
+    }
+
+    .oide-pane-header {
+      min-height: 32px;
+      padding: 2px 8px;
+    }
+
+    .oide-toolbar {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      padding: 4px 8px;
+      gap: 4px;
+    }
+
+    .oide-workspace-pane {
+      overflow-y: auto;
+    }
+
+    .oide-workspace-editor-slot {
+      min-height: 140px;
+      overflow: auto;
+    }
+
+    .oide-mobile-nav {
+      min-height: calc(44px + env(safe-area-inset-bottom, 0px));
+      padding-top: 2px;
+      padding-bottom: max(2px, env(safe-area-inset-bottom, 0px));
     }
   }
 

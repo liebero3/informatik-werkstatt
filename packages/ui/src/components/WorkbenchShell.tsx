@@ -163,11 +163,6 @@ export function deriveCompactStatusSummary(
     announcement = "";
   }
 
-  if (beamerProtected) {
-    announcement =
-      announcement.length > 0 ? `${announcement}. Beamer-Schutz aktiv` : "Beamer-Schutz aktiv";
-  }
-
   return {
     label: primary.length > 0 ? primary : beamerProtected ? "Beamer-Schutz" : "",
     details: rawParts,
@@ -176,6 +171,45 @@ export function deriveCompactStatusSummary(
     hasError,
     beamerProtected,
     announcement,
+  };
+}
+
+export interface LiveStatusTrackerState {
+  readonly lastStatusAnnouncement: string;
+  readonly lastBeamerProtected: boolean;
+}
+
+/**
+ * Computes the next polite screen-reader announcement without oscillating
+ * between save status and Beamer-Schutz on every autosave cycle (#99).
+ * Beamer-Schutz is only announced when `beamerProtected` actually toggles.
+ */
+export function resolveNextLiveStatusAnnouncement(
+  prev: LiveStatusTrackerState,
+  summary: Pick<CompactStatusSummary, "announcement" | "beamerProtected">,
+): { readonly nextState: LiveStatusTrackerState; readonly emit: string | null } {
+  const parts: string[] = [];
+
+  if (summary.beamerProtected !== prev.lastBeamerProtected) {
+    parts.push(summary.beamerProtected ? "Beamer-Schutz aktiv" : "Beamer-Schutz deaktiviert");
+  }
+
+  let nextStatusAnnouncement = prev.lastStatusAnnouncement;
+  if (summary.announcement.length > 0) {
+    if (summary.announcement !== prev.lastStatusAnnouncement) {
+      parts.push(summary.announcement);
+      nextStatusAnnouncement = summary.announcement;
+    }
+  } else {
+    nextStatusAnnouncement = "";
+  }
+
+  return {
+    nextState: {
+      lastStatusAnnouncement: nextStatusAnnouncement,
+      lastBeamerProtected: summary.beamerProtected,
+    },
+    emit: parts.length > 0 ? parts.join(". ") : null,
   };
 }
 
@@ -757,7 +791,7 @@ export function WorkbenchShell({
   const lastOutputTabIdRef = useRef<string | null>(null);
   const lastOutputTabByModuleRef = useRef<Map<string, string>>(new Map());
   const [liveStatusAnnouncement, setLiveStatusAnnouncement] = useState<string>("");
-  const lastAnnouncementRef = useRef<string>("");
+  const liveStatusTrackerRef = useRef<LiveStatusTrackerState | null>(null);
   const menuAnchorRef = useRef<HTMLDivElement | null>(null);
   const overflowTriggerRef = useRef<HTMLButtonElement | null>(null);
   const drawerTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -1038,18 +1072,27 @@ export function WorkbenchShell({
     [bottomRight, topBarActions, module.toolbarActions],
   );
 
-  // Announce meaningful status transitions politely without reading every keystroke (#99).
+  // Announce meaningful status and Beamer-Schutz transitions independently without autosave oscillation (#99).
   useEffect(() => {
-    if (
-      compactStatus.announcement.length > 0 &&
-      compactStatus.announcement !== lastAnnouncementRef.current
-    ) {
-      lastAnnouncementRef.current = compactStatus.announcement;
-      setLiveStatusAnnouncement(compactStatus.announcement);
-    } else if (compactStatus.announcement.length === 0) {
-      lastAnnouncementRef.current = "";
+    if (liveStatusTrackerRef.current === null) {
+      liveStatusTrackerRef.current = {
+        lastStatusAnnouncement: compactStatus.announcement,
+        lastBeamerProtected: compactStatus.beamerProtected,
+      };
+      if (compactStatus.announcement.length > 0) {
+        setLiveStatusAnnouncement(compactStatus.announcement);
+      }
+      return;
     }
-  }, [compactStatus.announcement]);
+    const { nextState, emit } = resolveNextLiveStatusAnnouncement(
+      liveStatusTrackerRef.current,
+      compactStatus,
+    );
+    liveStatusTrackerRef.current = nextState;
+    if (emit !== null) {
+      setLiveStatusAnnouncement(emit);
+    }
+  }, [compactStatus.announcement, compactStatus.beamerProtected]);
 
   // Reserve 1 slot for the title/drawer identity, enforce topBarMaxItems ceiling.
   const maxInlineButtons = Math.max(1, config.topBarMaxItems - 1);
@@ -1413,7 +1456,8 @@ export function WorkbenchShell({
                 <span class="oide-pane-title">
                   {config.showFileTabs ? activeFilePath : module.title}
                 </span>
-                {!hideCompactTabs &&
+                {isCompact &&
+                  !hideCompactTabs &&
                   (compactStatus.label.length > 0 || compactStatus.beamerProtected) && (
                     <button
                       type="button"
