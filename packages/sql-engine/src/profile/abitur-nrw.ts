@@ -135,6 +135,8 @@ export function checkSqlProfile(
 
   // Statement-level and token-level checks
   let inWhereDepth: number | null = null;
+  let inUpdateStatement = false;
+  let inUpdateSet = false;
   let parenDepth = 0;
 
   for (let i = 0; i < tokens.length; i += 1) {
@@ -144,6 +146,8 @@ export function checkSqlProfile(
 
     if (tok.kind === "semicolon") {
       inWhereDepth = null;
+      inUpdateStatement = false;
+      inUpdateSet = false;
       parenDepth = 0;
       continue;
     }
@@ -161,8 +165,20 @@ export function checkSqlProfile(
       continue;
     }
 
-    // Track whether we are currently inside a WHERE clause at a given parenthesis depth
+    // Track WHERE clause and UPDATE ... SET assignment context
     if (tok.kind === "word") {
+      if (parenDepth === 0 && tok.upper === "UPDATE") {
+        inUpdateStatement = true;
+      } else if (parenDepth === 0 && inUpdateStatement && tok.upper === "SET") {
+        inUpdateSet = true;
+      } else if (
+        parenDepth === 0 &&
+        inUpdateSet &&
+        (tok.upper === "WHERE" || tok.upper === "FROM" || tok.upper === "RETURNING")
+      ) {
+        inUpdateSet = false;
+      }
+
       if (tok.upper === "WHERE") {
         inWhereDepth = parenDepth;
       } else if (inWhereDepth !== null && parenDepth === inWhereDepth && CLAUSE_TERMINATORS.has(tok.upper)) {
@@ -282,10 +298,11 @@ export function checkSqlProfile(
       }
     }
 
-    // Didactic check: `= NULL`, `== NULL`, `!= NULL`, `<> NULL`
+    // Didactic check: `= NULL`, `== NULL`, `!= NULL`, `<> NULL` (skip valid `UPDATE ... SET col = NULL`)
     if (
       tok.kind === "operator" &&
       (tok.value === "=" || tok.value === "==" || tok.value === "!=" || tok.value === "<>") &&
+      !(inUpdateSet && parenDepth === 0 && tok.value === "=") &&
       next?.kind === "word" &&
       next.upper === "NULL"
     ) {

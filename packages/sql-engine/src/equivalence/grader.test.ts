@@ -95,4 +95,60 @@ describe("gradeSqlEquivalence", () => {
     expect(report.score).toBe(0);
     expect(report.diagnostics.some((d) => d.code === "S005")).toBe(true);
   });
+
+  it("redacts runtime error messages on hidden datasets and blocks multi-statement trigger tricks", () => {
+    // Runtime error on hidden dataset must NOT leak secret column/table details
+    const errReport = gradeSqlEquivalence({
+      referenceSql: "SELECT username FROM users;",
+      studentSql: "SELECT nonexistent_secret_probe FROM users;",
+      datasets: [DATASETS[1]!],
+    });
+    expect(errReport.passed).toBe(false);
+    expect(errReport.datasets[0]!.messageDe).toBe(
+      "Fehler bei der Ausführung auf einem verdeckten Prüfdatensatz.",
+    );
+    expect(errReport.datasets[0]!.messageDe).not.toContain("nonexistent_secret_probe");
+    expect(errReport.diagnostics[0]!.messageDe).not.toContain("nonexistent_secret_probe");
+
+    // Multi-statement trigger exfiltration blocked before execution when reference is a single SELECT
+    const triggerReport = gradeSqlEquivalence({
+      referenceSql: "SELECT username FROM users;",
+      studentSql: `
+        CREATE TEMP TABLE leak (x TEXT);
+        CREATE TEMP TRIGGER exfil AFTER INSERT ON leak BEGIN SELECT RAISE(ABORT, 'secret_emmy'); END;
+        SELECT username FROM users;
+      `,
+      datasets: [DATASETS[1]!],
+    });
+    expect(triggerReport.passed).toBe(false);
+    expect(triggerReport.diagnostics.some((d) => d.code === "S016")).toBe(true);
+  });
+
+  it("fails on truncation mismatch and distinguishes BLOB/BigInt from TEXT", () => {
+    // Truncation mismatch: reference has 2 rows (not truncated at maxRows=2), student has 3 (truncated)
+    const truncReport = gradeSqlEquivalence({
+      referenceSql: "SELECT username FROM users WHERE score >= 80;",
+      studentSql: "SELECT username FROM users;",
+      datasets: [DATASETS[0]!],
+      maxRows: 2,
+    });
+    expect(truncReport.passed).toBe(false);
+    expect(truncReport.datasets[0]!.diff?.truncatedMismatch).toBe(true);
+
+    // BLOB X'4142' must NOT equal TEXT '4142'
+    const blobReport = gradeSqlEquivalence({
+      referenceSql: "SELECT X'4142' AS val;",
+      studentSql: "SELECT '4142' AS val;",
+      datasets: [{ name: "blob-check", seedSql: "" }],
+    });
+    expect(blobReport.passed).toBe(false);
+
+    // Large integer vs identical-looking TEXT must NOT be equal
+    const intVsTextReport = gradeSqlEquivalence({
+      referenceSql: "SELECT 42 AS val;",
+      studentSql: "SELECT '42' AS val;",
+      datasets: [{ name: "type-check", seedSql: "" }],
+    });
+    expect(intVsTextReport.passed).toBe(false);
+  });
 });

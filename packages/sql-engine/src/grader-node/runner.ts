@@ -11,11 +11,15 @@ export interface IsolatedSqlGraderOptions {
   readonly maxRssBytes?: number;
   /** Polling interval for Linux `/proc/<pid>/status` VmRSS check. @default 50 */
   readonly rssPollIntervalMs?: number;
+  /** Maximum stdout bytes buffered from worker before SIGKILL. @default 4194304 (4 MiB) */
+  readonly maxStdoutBytes?: number;
+  /** Maximum stderr bytes buffered from worker (capped, no kill). @default 262144 (256 KiB) */
+  readonly maxStderrBytes?: number;
   /** Override path to `@oide/sql-engine` `dist/` directory. */
   readonly distDir?: string;
 }
 
-export type IsolatedSqlGraderErrorCode = "timeout" | "oom" | "crashed";
+export type IsolatedSqlGraderErrorCode = "timeout" | "oom" | "output_limit" | "crashed";
 
 export type IsolatedSqlGraderResult =
   | {
@@ -40,6 +44,15 @@ export interface SqlEngineDistPaths {
 const DEFAULT_TIMEOUT_MS = 2000;
 const DEFAULT_MAX_RSS_BYTES = 256 * 1024 * 1024;
 const DEFAULT_RSS_POLL_MS = 50;
+const DEFAULT_MAX_STDOUT_BYTES = 4 * 1024 * 1024;
+const DEFAULT_MAX_STDERR_BYTES = 256 * 1024;
+
+function clampBytes(value: unknown, fallback: number, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.min(max, Math.max(min, Math.floor(value)));
+}
 
 /**
  * Resolves the compiled `dist/` paths for `grader-lockdown.mjs` and `worker-entry.js`
@@ -91,13 +104,17 @@ export function runIsolatedSqlGrader(
   const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxRssBytes = options?.maxRssBytes ?? DEFAULT_MAX_RSS_BYTES;
   const rssPollIntervalMs = options?.rssPollIntervalMs ?? DEFAULT_RSS_POLL_MS;
+  const maxStdoutBytes = clampBytes(options?.maxStdoutBytes, DEFAULT_MAX_STDOUT_BYTES, 1024, 32 * 1024 * 1024);
+  const maxStderrBytes = clampBytes(options?.maxStderrBytes, DEFAULT_MAX_STDERR_BYTES, 1024, 4 * 1024 * 1024);
   const { distDir, lockdownPath, workerEntryPath } = resolveSqlEngineDistPaths(options?.distDir);
 
   return new Promise<IsolatedSqlGraderResult>((resolve) => {
     let settled = false;
-    let killedReason: "timeout" | "oom" | null = null;
+    let killedReason: "timeout" | "oom" | "output_limit" | null = null;
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
 
     const child = spawn(
       process.execPath,
@@ -141,11 +158,26 @@ export function runIsolatedSqlGrader(
     }, rssPollIntervalMs);
 
     child.stdout.on("data", (chunk: Buffer) => {
+      if (killedReason !== null) {
+        return;
+      }
+      if (stdoutBytes + chunk.length > maxStdoutBytes) {
+        killedReason = "output_limit";
+        child.kill("SIGKILL");
+        return;
+      }
+      stdoutBytes += chunk.length;
       stdoutChunks.push(chunk);
     });
 
     child.stderr.on("data", (chunk: Buffer) => {
-      stderrChunks.push(chunk);
+      if (stderrBytes >= maxStderrBytes) {
+        return;
+      }
+      const remaining = maxStderrBytes - stderrBytes;
+      const slice = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
+      stderrBytes += slice.length;
+      stderrChunks.push(slice);
     });
 
     child.on("error", (err: Error) => {
@@ -177,6 +209,17 @@ export function runIsolatedSqlGrader(
           ok: false,
           errorCode: "oom",
           message: `SQL grader exceeded memory limit (${maxRssBytes} bytes) and was terminated with SIGKILL.`,
+          durationMs,
+          ...(stderrText.length > 0 ? { stderr: stderrText } : {}),
+        });
+        return;
+      }
+
+      if (killedReason === "output_limit") {
+        finish({
+          ok: false,
+          errorCode: "output_limit",
+          message: `SQL grader exceeded stdout limit (${maxStdoutBytes} bytes) and was terminated with SIGKILL.`,
           durationMs,
           ...(stderrText.length > 0 ? { stderr: stderrText } : {}),
         });

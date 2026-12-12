@@ -1,7 +1,7 @@
 import type { DiagnosticItem, GraderResult, GraderTestCaseResult } from "@oide/contracts";
 import { openSealedMemoryDb } from "../lockdown/sealed-memory-db.js";
 import { checkSqlProfile, type SqlProfile } from "../profile/abitur-nrw.js";
-import { splitSqlStatements } from "../profile/sql-splitter.js";
+import { splitSqlStatements, tokenizeSql } from "../profile/sql-splitter.js";
 import type { SqlRow } from "../schema/introspect.js";
 
 const FLOAT_TOLERANCE = 1e-9;
@@ -31,6 +31,7 @@ export interface SqlDatasetDiffSummary {
   readonly extraRowCount: number;
   readonly columnMismatch: boolean;
   readonly orderMismatch: boolean;
+  readonly truncatedMismatch?: boolean;
   readonly sampleMissingRows?: readonly SqlRow[];
   readonly sampleExtraRows?: readonly SqlRow[];
 }
@@ -88,39 +89,53 @@ function executeScriptAndCaptureLast(seedSql: string, querySql: string, maxRows:
   }
 }
 
-type CanonicalCell = null | number | string;
+type CanonicalCell =
+  | { readonly kind: "null" }
+  | { readonly kind: "number"; readonly value: number }
+  | { readonly kind: "bigint"; readonly value: string }
+  | { readonly kind: "blob"; readonly hex: string }
+  | { readonly kind: "text"; readonly value: string };
 
 function normalizeCell(value: unknown): CanonicalCell {
   if (value === null || value === undefined) {
-    return null;
+    return { kind: "null" };
   }
   if (typeof value === "number") {
-    if (Object.is(value, -0)) {
-      return 0;
-    }
-    return value;
+    return { kind: "number", value: Object.is(value, -0) ? 0 : value };
   }
   if (typeof value === "bigint") {
     const asNum = Number(value);
-    return Number.isSafeInteger(asNum) ? asNum : value.toString();
+    return Number.isSafeInteger(asNum)
+      ? { kind: "number", value: asNum }
+      : { kind: "bigint", value: value.toString() };
   }
   if (value instanceof Uint8Array) {
-    return Buffer.from(value).toString("hex");
+    return { kind: "blob", hex: Buffer.from(value).toString("hex") };
   }
-  return String(value);
+  return { kind: "text", value: String(value) };
 }
 
 function cellsEqual(a: CanonicalCell, b: CanonicalCell): boolean {
-  if (a === b) {
-    return true;
+  if (a.kind !== b.kind) {
+    return false;
   }
-  if (typeof a === "number" && typeof b === "number") {
-    if (Number.isNaN(a) && Number.isNaN(b)) {
+  switch (a.kind) {
+    case "null":
       return true;
+    case "number": {
+      const bVal = (b as { readonly kind: "number"; readonly value: number }).value;
+      if (Number.isNaN(a.value) && Number.isNaN(bVal)) {
+        return true;
+      }
+      return Math.abs(a.value - bVal) <= FLOAT_TOLERANCE;
     }
-    return Math.abs(a - b) <= FLOAT_TOLERANCE;
+    case "bigint":
+      return a.value === (b as { readonly kind: "bigint"; readonly value: string }).value;
+    case "blob":
+      return a.hex === (b as { readonly kind: "blob"; readonly hex: string }).hex;
+    case "text":
+      return a.value === (b as { readonly kind: "text"; readonly value: string }).value;
   }
-  return false;
 }
 
 function rowsEqual(a: readonly CanonicalCell[], b: readonly CanonicalCell[]): boolean {
@@ -135,16 +150,30 @@ function rowsEqual(a: readonly CanonicalCell[], b: readonly CanonicalCell[]): bo
   return true;
 }
 
+function rowHasNonIntegerFloat(row: readonly CanonicalCell[]): boolean {
+  for (const cell of row) {
+    if (cell.kind === "number" && !Number.isInteger(cell.value)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function cellSortKey(cell: CanonicalCell): string {
-  if (cell === null) {
-    return "0:";
+  switch (cell.kind) {
+    case "null":
+      return "0:";
+    case "number": {
+      const quantized = Math.round(cell.value * 1e8) / 1e8;
+      return `1:${quantized.toFixed(8)}`;
+    }
+    case "bigint":
+      return `2:${cell.value}`;
+    case "blob":
+      return `3:${cell.hex}`;
+    case "text":
+      return `4:${cell.value}`;
   }
-  if (typeof cell === "number") {
-    // Quantize to 1e-8 buckets for deterministic sorting near float tolerance
-    const quantized = Math.round(cell * 1e8) / 1e8;
-    return `1:${quantized.toFixed(8)}`;
-  }
-  return `2:${cell}`;
 }
 
 function rowSortKey(row: readonly CanonicalCell[]): string {
@@ -171,6 +200,24 @@ function compareResults(
   columnAliasInsensitive: boolean,
   hidden: boolean,
 ): CompareOutcome {
+  if (expected.truncated !== actual.truncated) {
+    const diff: SqlDatasetDiffSummary = {
+      expectedRowCount: expected.rows.length,
+      actualRowCount: actual.rows.length,
+      missingRowCount: expected.truncated ? 1 : 0,
+      extraRowCount: actual.truncated ? 1 : 0,
+      columnMismatch: false,
+      orderMismatch: false,
+      truncatedMismatch: true,
+    };
+    const msg = hidden
+      ? "Die Ergebnismenge deiner Abfrage überschreitet das Zeilenlimit im verdeckten Testdatensatz."
+      : actual.truncated
+        ? "Deine Abfrage liefert mehr Zeilen als das zulässige Maximum und wurde gekürzt."
+        : "Die Zeilenanzahl deiner Abfrage weicht vom gekürzten Referenzergebnis ab.";
+    return { passed: false, diff, messageDe: msg };
+  }
+
   const colCountMismatch = expected.columns.length !== actual.columns.length;
   const colNameMismatch =
     !columnAliasInsensitive &&
@@ -257,38 +304,71 @@ function diffMultiset(
   actRows: readonly SqlRow[],
   hidden: boolean,
 ): SqlDatasetDiffSummary {
-  const expIndexed = expCanon
-    .map((cells, idx) => ({ cells, key: rowSortKey(cells), row: expRows[idx]! }))
-    .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  interface BucketEntry {
+    readonly cells: readonly CanonicalCell[];
+    readonly row: SqlRow;
+    matched: boolean;
+  }
 
-  const actIndexed = actCanon
-    .map((cells, idx) => ({ cells, key: rowSortKey(cells), row: actRows[idx]! }))
-    .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  // O(N) frequency-bucket map keyed by canonical row key
+  const actBuckets = new Map<string, BucketEntry[]>();
+  const floatEntries: BucketEntry[] = [];
 
-  const matchedAct = new Uint8Array(actIndexed.length);
+  for (let j = 0; j < actCanon.length; j += 1) {
+    const cells = actCanon[j]!;
+    const key = rowSortKey(cells);
+    const entry: BucketEntry = { cells, row: actRows[j]!, matched: false };
+    let bucket = actBuckets.get(key);
+    if (bucket === undefined) {
+      bucket = [];
+      actBuckets.set(key, bucket);
+    }
+    bucket.push(entry);
+    if (rowHasNonIntegerFloat(cells)) {
+      floatEntries.push(entry);
+    }
+  }
+
   const missingRows: SqlRow[] = [];
 
-  for (const expItem of expIndexed) {
+  for (let i = 0; i < expCanon.length; i += 1) {
+    const cells = expCanon[i]!;
+    const key = rowSortKey(cells);
     let found = false;
-    for (let j = 0; j < actIndexed.length; j += 1) {
-      if (matchedAct[j] === 1) {
-        continue;
-      }
-      if (rowsEqual(expItem.cells, actIndexed[j]!.cells)) {
-        matchedAct[j] = 1;
-        found = true;
-        break;
+
+    const bucket = actBuckets.get(key);
+    if (bucket !== undefined) {
+      for (const entry of bucket) {
+        if (!entry.matched && rowsEqual(cells, entry.cells)) {
+          entry.matched = true;
+          found = true;
+          break;
+        }
       }
     }
+
+    // Fallback for floats straddling a 1e-8 quantization boundary
+    if (!found && floatEntries.length > 0 && rowHasNonIntegerFloat(cells)) {
+      for (const entry of floatEntries) {
+        if (!entry.matched && rowsEqual(cells, entry.cells)) {
+          entry.matched = true;
+          found = true;
+          break;
+        }
+      }
+    }
+
     if (!found) {
-      missingRows.push(expItem.row);
+      missingRows.push(expRows[i]!);
     }
   }
 
   const extraRows: SqlRow[] = [];
-  for (let j = 0; j < actIndexed.length; j += 1) {
-    if (matchedAct[j] === 0) {
-      extraRows.push(actIndexed[j]!.row);
+  for (const bucket of actBuckets.values()) {
+    for (const entry of bucket) {
+      if (!entry.matched) {
+        extraRows.push(entry.row);
+      }
     }
   }
 
@@ -315,6 +395,19 @@ function formatRowDiffMessage(diff: SqlDatasetDiffSummary, hidden: boolean): str
   return `Ergebnis weicht ab: erwartet ${diff.expectedRowCount} Zeile(n), erhalten ${diff.actualRowCount} (fehlend: ${diff.missingRowCount}, überzählig: ${diff.extraRowCount}).`;
 }
 
+function isSingleReadOnlyReference(sql: string): boolean {
+  const stmts = splitSqlStatements(sql);
+  if (stmts.length !== 1) {
+    return false;
+  }
+  const { tokens } = tokenizeSql(stmts[0]!.sql);
+  const first = tokens[0];
+  return (
+    first?.kind === "word" &&
+    (first.upper === "SELECT" || first.upper === "VALUES" || first.upper === "WITH")
+  );
+}
+
 /**
  * Grades a student SQL query against a reference SQL query across one or more isolated
  * `:memory:` datasets (including optional `hidden` datasets whose row contents are never leaked).
@@ -328,6 +421,23 @@ export function gradeSqlEquivalence(request: SqlEquivalenceRequest): SqlEquivale
   const filePath = request.filePath ?? "query.sql";
 
   const diagnostics: DiagnosticItem[] = checkSqlProfile(request.studentSql, profile, { filePath });
+
+  // Prevent multi-statement DDL/trigger exfiltration tricks when grading a single SELECT task
+  if (isSingleReadOnlyReference(request.referenceSql) && splitSqlStatements(request.studentSql).length > 1) {
+    diagnostics.push({
+      id: `sql-S016-${diagnostics.length + 1}`,
+      severity: "error",
+      code: "S016",
+      messageDe: "Für diese Aufgabe ist genau eine einzelne SELECT-Abfrage erlaubt (keine Mehrfach-Statements).",
+      hintDe: "Entferne zusätzliche SQL-Anweisungen vor oder nach deiner SELECT-Abfrage.",
+      targetRef: {
+        kind: "sql_task",
+        filePath,
+        statementIndex: 1,
+      },
+    });
+  }
+
   const hasBlockingProfileError = diagnostics.some((d) => d.severity === "error");
 
   if (hasBlockingProfileError) {
@@ -372,7 +482,9 @@ export function gradeSqlEquivalence(request: SqlEquivalenceRequest): SqlEquivale
         hidden: isHidden,
         passed: false,
         durationMs: Math.max(0, performance.now() - dsStart),
-        messageDe: `Interner Fehler in der Referenzlösung: ${msg}`,
+        messageDe: isHidden
+          ? "Fehler bei der Ausführung auf einem verdeckten Prüfdatensatz."
+          : `Interner Fehler in der Referenzlösung: ${msg}`,
       });
       continue;
     }
@@ -382,13 +494,14 @@ export function gradeSqlEquivalence(request: SqlEquivalenceRequest): SqlEquivale
       actual = executeScriptAndCaptureLast(ds.seedSql, request.studentSql, maxRows);
     } catch (err: unknown) {
       const rawError = err instanceof Error ? err.message : String(err);
+      const redactedMsg = "Fehler bei der Ausführung auf einem verdeckten Prüfdatensatz.";
       if (!syntaxDiagEmitted) {
         syntaxDiagEmitted = true;
         diagnostics.push({
           id: `sql-S020-${diagnostics.length + 1}`,
           severity: "error",
           code: "S020",
-          messageDe: `SQL-Ausführungsfehler: ${rawError}`,
+          messageDe: isHidden ? redactedMsg : `SQL-Ausführungsfehler: ${rawError}`,
           hintDe: "Prüfe Tabellen- und Spaltennamen sowie die SQL-Syntax.",
           targetRef: {
             kind: "sql_task",
@@ -402,7 +515,7 @@ export function gradeSqlEquivalence(request: SqlEquivalenceRequest): SqlEquivale
         hidden: isHidden,
         passed: false,
         durationMs: Math.max(0, performance.now() - dsStart),
-        messageDe: `SQL-Fehler bei der Ausführung: ${rawError}`,
+        messageDe: isHidden ? redactedMsg : `SQL-Fehler bei der Ausführung: ${rawError}`,
       });
       continue;
     }

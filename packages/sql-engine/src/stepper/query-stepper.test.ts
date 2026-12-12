@@ -109,4 +109,26 @@ describe("stepSelectQuery", () => {
       db.close();
     }
   });
+
+  it("strictly rejects mutating statements and multi-statement scripts without touching the DB", () => {
+    const db = openSealedMemoryDb();
+    try {
+      db.exec(SEED_SQL);
+      const executor = createSealedQueryExecutor(db);
+
+      expect(() => stepSelectQuery(executor, "DROP TABLE users;")).toThrow();
+      expect(() =>
+        stepSelectQuery(executor, "WITH c AS (SELECT 1) DELETE FROM users;"),
+      ).toThrow();
+      expect(() =>
+        stepSelectQuery(executor, "SELECT * FROM users; DROP TABLE users;"),
+      ).toThrow();
+
+      // Verify users table and all 4 rows are completely untouched
+      const remaining = executor.all("SELECT COUNT(*) AS cnt FROM users");
+      expect(remaining).toEqual([{ cnt: 4 }]);
+    } finally {
+      db.close();
+    }
+  });
 });

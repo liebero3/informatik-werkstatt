@@ -81,7 +81,7 @@ export function introspectErSchema(executor: SqlQueryExecutor): ErSchemaModel {
     .map((row) => asString(row["name"]))
     .filter((name) => name.length > 0);
 
-  // First pass: collect columns per table so implicit FK target columns can resolve to target PKs
+  // First pass: collect columns per table (case-insensitive key) so implicit FK target columns resolve reliably
   const columnsByTable = new Map<string, ErColumnModel[]>();
   for (const tableName of tableNames) {
     const quoted = quoteIdentifier(tableName);
@@ -98,20 +98,20 @@ export function introspectErSchema(executor: SqlQueryExecutor): ErSchemaModel {
         defaultValue: rawDefault === null || rawDefault === undefined ? null : String(rawDefault),
       };
     });
-    columnsByTable.set(tableName, columns);
+    columnsByTable.set(tableName.toLowerCase(), columns);
   }
 
   const tables: ErTableModel[] = [];
   for (const tableName of tableNames) {
     const quoted = quoteIdentifier(tableName);
-    const columns = columnsByTable.get(tableName) ?? [];
+    const columns = columnsByTable.get(tableName.toLowerCase()) ?? [];
 
     const fkRows = executor.all(`PRAGMA foreign_key_list(${quoted})`);
     const foreignKeys: ErForeignKeyModel[] = fkRows.map((row) => {
       const toTable = asString(row["table"]);
       let toColumn = asString(row["to"]);
       if (toColumn.length === 0) {
-        const targetCols = columnsByTable.get(toTable);
+        const targetCols = columnsByTable.get(toTable.toLowerCase());
         const pkCol = targetCols?.find((col) => col.primaryKey);
         toColumn = pkCol?.name ?? "";
       }

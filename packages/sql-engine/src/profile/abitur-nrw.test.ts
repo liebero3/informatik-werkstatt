@@ -123,5 +123,11 @@ describe("checkSqlProfile", () => {
     const subquerySql =
       "SELECT * FROM posts WHERE likes > (SELECT AVG(likes) FROM posts);";
     expect(checkSqlProfile(subquerySql, "abitur-nrw")).toEqual([]);
+
+    // Valid UPDATE ... SET col = NULL must NOT trigger S014, while WHERE col = NULL still does
+    expect(checkSqlProfile("UPDATE users SET bio = NULL WHERE id = 1;", "abitur-nrw")).toEqual([]);
+    const badUpdateWhere = checkSqlProfile("UPDATE users SET bio = NULL WHERE bio = NULL;", "abitur-nrw");
+    expect(badUpdateWhere).toHaveLength(1);
+    expect(badUpdateWhere[0]!.code).toBe("S014");
   });
 });

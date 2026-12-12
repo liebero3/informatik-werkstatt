@@ -112,6 +112,13 @@ function wrapStatement(stmt: StatementSync): SealedStatement {
   return Object.freeze(facade);
 }
 
+function clampInt(value: unknown, fallback: number, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.min(max, Math.max(min, Math.floor(value)));
+}
+
 /**
  * Opens an isolated, empirically hardened `:memory:` SQLite database wrapped in a
  * null-prototype frozen facade (`Object.create(null)`).
@@ -137,12 +144,12 @@ export function openSealedMemoryDb(options?: SealedMemoryDbOptions): SealedMemor
   const rawDb = new DatabaseSync(":memory:", {
     allowExtension: false,
     defensive: true,
-    timeout: options?.timeout ?? 500,
+    timeout: clampInt(options?.timeout, 500, 1, 5_000),
     limits: {
       attach: 0,
-      sqlLength: options?.sqlLength ?? 100_000,
-      length: options?.length ?? 1_000_000,
-      vdbeOp: options?.vdbeOp ?? 500_000,
+      sqlLength: clampInt(options?.sqlLength, 100_000, 1, 250_000),
+      length: clampInt(options?.length, 1_000_000, 1, 4_000_000),
+      vdbeOp: clampInt(options?.vdbeOp, 500_000, 1, 1_000_000),
     },
   });
 

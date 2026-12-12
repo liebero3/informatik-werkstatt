@@ -1,4 +1,4 @@
-import { tokenizeSql, type SqlToken } from "../profile/sql-splitter.js";
+import { splitSqlStatements, tokenizeSql, type SqlToken } from "../profile/sql-splitter.js";
 import type { SqlQueryExecutor, SqlRow } from "../schema/introspect.js";
 
 export type QueryStepStage =
@@ -174,20 +174,126 @@ function executeSnapshot(
   };
 }
 
+function assertSingleReadOnlyQuery(sql: string): string {
+  const statements = splitSqlStatements(sql);
+  if (statements.length === 0) {
+    return "";
+  }
+  if (statements.length > 1) {
+    throw new Error(
+      "QueryStepper erlaubt genau eine schreibgeschützte SELECT-Abfrage (keine Mehrfach-Statements).",
+    );
+  }
+
+  const singleSql = stripTrailingSemicolons(statements[0]!.sql);
+  const { tokens } = tokenizeSql(singleSql);
+  if (tokens.length === 0) {
+    return "";
+  }
+
+  const first = tokens[0]!;
+  if (first.kind === "word" && (first.upper === "SELECT" || first.upper === "VALUES")) {
+    return singleSql;
+  }
+
+  if (first.kind === "word" && first.upper === "WITH") {
+    // Walk past CTE definitions: WITH [RECURSIVE] cte [(cols)] AS [NOT MATERIALIZED | MATERIALIZED] (...) [, ...] <mainVerb>
+    let i = 1;
+    if (tokens[i]?.kind === "word" && tokens[i]!.upper === "RECURSIVE") {
+      i += 1;
+    }
+
+    while (i < tokens.length) {
+      // Skip CTE name
+      const nameTok = tokens[i];
+      if (nameTok === undefined || (nameTok.kind !== "word" && nameTok.kind !== "identifier")) {
+        break;
+      }
+      i += 1;
+
+      // Optional CTE column list (...)
+      if (tokens[i]?.kind === "lparen") {
+        let depth = 0;
+        while (i < tokens.length) {
+          if (tokens[i]!.kind === "lparen") depth += 1;
+          else if (tokens[i]!.kind === "rparen") {
+            depth -= 1;
+            if (depth === 0) {
+              i += 1;
+              break;
+            }
+          }
+          i += 1;
+        }
+      }
+
+      // Expect AS
+      if (tokens[i]?.kind !== "word" || tokens[i]!.upper !== "AS") {
+        break;
+      }
+      i += 1;
+
+      // Optional [NOT] MATERIALIZED
+      if (tokens[i]?.kind === "word" && tokens[i]!.upper === "NOT") {
+        i += 1;
+      }
+      if (tokens[i]?.kind === "word" && tokens[i]!.upper === "MATERIALIZED") {
+        i += 1;
+      }
+
+      // Expect CTE body (...)
+      if (tokens[i]?.kind !== "lparen") {
+        break;
+      }
+      let depth = 0;
+      while (i < tokens.length) {
+        if (tokens[i]!.kind === "lparen") depth += 1;
+        else if (tokens[i]!.kind === "rparen") {
+          depth -= 1;
+          if (depth === 0) {
+            i += 1;
+            break;
+          }
+        }
+        i += 1;
+      }
+
+      // Another CTE?
+      if (tokens[i]?.kind === "comma") {
+        i += 1;
+        continue;
+      }
+
+      // Main statement keyword after final CTE
+      const mainVerb = tokens[i];
+      if (mainVerb?.kind === "word" && (mainVerb.upper === "SELECT" || mainVerb.upper === "VALUES")) {
+        return singleSql;
+      }
+      break;
+    }
+  }
+
+  throw new Error(
+    "QueryStepper unterstützt ausschließlich schreibgeschützte SELECT- oder VALUES-Abfragen.",
+  );
+}
+
 /**
  * Steps through a SQL `SELECT` query clause-by-clause (`FROM/JOIN`, `WHERE`, `GROUP BY`,
  * `HAVING`, `SELECT`, `ORDER BY / LIMIT`) and executes cumulative intermediate snapshots
  * for the Time-Travel SQL QueryStepper UI.
  *
- * Gracefully falls back to a single-step snapshot for CTEs (`WITH`), compound queries
- * (`UNION`/`INTERSECT`/`EXCEPT`), or queries without a `FROM` clause.
+ * Strictly rejects mutating statements (`DROP`, `DELETE`, `UPDATE`, `INSERT`, `CREATE`,
+ * `ALTER`, `PRAGMA`, `WITH ... DELETE`) and multi-statement scripts without touching the DB.
+ * Gracefully falls back to a single-step snapshot for read-only CTEs (`WITH ... SELECT`),
+ * compound queries (`UNION`/`INTERSECT`/`EXCEPT`), or queries without a `FROM` clause.
  */
 export function stepSelectQuery(
   executor: SqlQueryExecutor,
   sql: string,
   maxRowsPerStep = 200,
 ): QueryStepSnapshot[] {
-  const cleaned = stripTrailingSemicolons(sql);
+  const cleaned = assertSingleReadOnlyQuery(sql);
   if (cleaned.length === 0) {
     return [];
   }
