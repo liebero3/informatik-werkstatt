@@ -1,0 +1,47 @@
+{
+  "name": "@oide/sql-engine",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./profile": {
+      "types": "./dist/profile/index.d.ts",
+      "import": "./dist/profile/index.js"
+    },
+    "./schema": {
+      "types": "./dist/schema/index.d.ts",
+      "import": "./dist/schema/index.js"
+    },
+    "./stepper": {
+      "types": "./dist/stepper/index.d.ts",
+      "import": "./dist/stepper/index.js"
+    },
+    "./equivalence": {
+      "types": "./dist/equivalence/index.d.ts",
+      "import": "./dist/equivalence/index.js"
+    },
+    "./lockdown": {
+      "types": "./dist/lockdown/index.d.ts",
+      "import": "./dist/lockdown/index.js"
+    },
+    "./grader-node": {
+      "types": "./dist/grader-node/index.d.ts",
+      "import": "./dist/grader-node/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b tsconfig.build.json && node -e \"import('node:fs').then(fs=>{fs.mkdirSync('dist/lockdown',{recursive:true});fs.copyFileSync('src/lockdown/grader-lockdown.mjs','dist/lockdown/grader-lockdown.mjs');})\"",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@oide/contracts": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:"
+  }
+}
