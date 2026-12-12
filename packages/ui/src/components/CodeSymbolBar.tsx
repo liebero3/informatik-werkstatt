@@ -24,23 +24,29 @@ export interface CodeSymbolBarProps {
   readonly hasNativeAccessoryBar?: boolean;
   /** Profile toggle (enabled in `workshop` and `sek2`). */
   readonly enabled?: boolean;
-  /** Inserts the selected character (or two spaces for `Tab`) into the active editor. */
+  /** Indentation width used when tapping `Tab` (default 2 spaces, #103). */
+  readonly tabSize?: number;
+  /** Inserts the selected character (or configured spaces for `Tab`) into the active editor. */
   readonly onInsertSymbol: (text: string) => void;
 }
 
 /**
- * 44px iPad quick-symbol bar shown when the virtual keyboard inset exceeds 120px
- * and no native iPadOS accessory bar is active.
+ * Compact touch quick-symbol bar shown when the virtual keyboard inset exceeds 120px
+ * and no native iPadOS accessory bar is active (#103).
  */
 export function CodeSymbolBar({
   keyboardInsetPx,
   hasNativeAccessoryBar = false,
   enabled = true,
+  tabSize = 2,
   onInsertSymbol,
 }: CodeSymbolBarProps) {
   if (!enabled || hasNativeAccessoryBar || keyboardInsetPx <= 120) {
     return null;
   }
+
+  const normalizedTabSize = Math.max(1, Math.min(8, Math.round(tabSize)));
+  const tabSpaces = " ".repeat(normalizedTabSize);
 
   return (
     <div
@@ -53,11 +59,12 @@ export function CodeSymbolBar({
           key={symbol}
           type="button"
           class="oide-symbol-btn"
+          aria-label={symbol === "Tab" ? "Einrücken" : `Symbol ${symbol} einfügen`}
           onMouseDown={(event) => {
             // Keep editor focus intact on touch/mouse tap
             event.preventDefault();
           }}
-          onClick={() => onInsertSymbol(symbol === "Tab" ? "  " : symbol)}
+          onClick={() => onInsertSymbol(symbol === "Tab" ? tabSpaces : symbol)}
         >
           {symbol}
         </button>

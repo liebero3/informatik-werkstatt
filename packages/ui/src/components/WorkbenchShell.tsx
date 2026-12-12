@@ -37,6 +37,7 @@ import {
   SplitHandle,
   clampSplitPercent,
 } from "./SplitHandle.js";
+import { useDialogFocusTrap } from "./focus-trap.js";
 
 export type FullscreenSlot = "none" | "primary" | "stage";
 export type CompactActiveTab = "primary" | "stage";
@@ -51,6 +52,165 @@ export function reduceCollapsedPane(
   toggleTarget: "primary" | "stage",
 ): CollapsedPane {
   return current === toggleTarget ? "none" : toggleTarget;
+}
+
+/**
+ * Expands Zone D automatically when a module emits an explicit `focusTab`
+ * request (e.g. after Run, JUnit, or Debug) while Zone D is collapsed (#102).
+ */
+export function resolveCollapsedPaneOnFocusRequest(current: CollapsedPane): CollapsedPane {
+  return current === "stage" ? "none" : current;
+}
+
+/**
+ * Returns true when an inspector tab ID belongs to the output/results group
+ * (i.e. anything other than `task` or `practice`, #102).
+ */
+export function isOutputInspectorTabId(tabId: string): boolean {
+  return tabId.length > 0 && tabId !== "task" && tabId !== "practice";
+}
+
+export type CompactStatusSeverity = "idle" | "saving" | "ok" | "warning" | "error";
+
+export interface CompactStatusSummary {
+  readonly label: string;
+  readonly details: readonly string[];
+  readonly severity: CompactStatusSeverity;
+  readonly hasConflict: boolean;
+  readonly hasError: boolean;
+  readonly beamerProtected: boolean;
+  /** Polite screen-reader announcement for meaningful state transitions (empty for idle/saving). */
+  readonly announcement: string;
+}
+
+function collectNodeText(node: ComponentChildren, out: string[]): void {
+  if (node === null || node === undefined || typeof node === "boolean") {
+    return;
+  }
+  if (typeof node === "string" || typeof node === "number") {
+    out.push(String(node));
+    return;
+  }
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      collectNodeText(child, out);
+    }
+    return;
+  }
+  if (typeof node === "object" && "props" in node) {
+    const props = (node as { readonly props?: { readonly children?: ComponentChildren } }).props;
+    if (props?.children !== undefined) {
+      collectNodeText(props.children, out);
+    }
+  }
+}
+
+/**
+ * Extracts a concise status summary from `bottomRight` and `topBarActions` so
+ * compact (`< 840px`) viewports keep save status, conflicts, errors, and active
+ * Beamer-Schutz accessible even when Zone E is replaced by `.oide-mobile-nav` (#99).
+ */
+export function deriveCompactStatusSummary(
+  bottomRight: ComponentChildren,
+  topBarActions?: readonly WorkbenchToolbarAction[],
+): CompactStatusSummary {
+  const chunks: string[] = [];
+  collectNodeText(bottomRight, chunks);
+  const joined = chunks.join(" ").replace(/\s+/g, " ").trim();
+  const rawParts = joined
+    .split("·")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+
+  let beamerProtected = rawParts.some((part) => part.toLowerCase().includes("beamer-schutz"));
+  if (!beamerProtected && topBarActions !== undefined) {
+    beamerProtected = topBarActions.some(
+      (action) =>
+        action.pressed === true &&
+        (action.id.toLowerCase().includes("beamer") ||
+          action.labelDe.toLowerCase().includes("beamer")),
+    );
+  }
+
+  const nonBeamerParts = rawParts.filter(
+    (part) => !part.toLowerCase().includes("beamer-schutz"),
+  );
+  const primary = nonBeamerParts[0] ?? "";
+  const lower = primary.toLowerCase();
+
+  let severity: CompactStatusSeverity = "idle";
+  let hasConflict = false;
+  let hasError = false;
+  let announcement = "";
+
+  if (lower.includes("konflikt")) {
+    severity = "error";
+    hasConflict = true;
+    announcement = primary;
+  } else if (lower.includes("fehler") || lower.includes("offline")) {
+    severity = "error";
+    hasError = true;
+    announcement = primary;
+  } else if (lower.includes("eingefroren") || lower.includes("gesperrt")) {
+    severity = "warning";
+    announcement = primary;
+  } else if (lower.includes("gespeichert")) {
+    severity = "ok";
+    announcement = primary;
+  } else if (lower.includes("speichert")) {
+    severity = "saving";
+    // Do not announce every keystroke/autosave start.
+    announcement = "";
+  }
+
+  return {
+    label: primary.length > 0 ? primary : beamerProtected ? "Beamer-Schutz" : "",
+    details: rawParts,
+    severity,
+    hasConflict,
+    hasError,
+    beamerProtected,
+    announcement,
+  };
+}
+
+export interface LiveStatusTrackerState {
+  readonly lastStatusAnnouncement: string;
+  readonly lastBeamerProtected: boolean;
+}
+
+/**
+ * Computes the next polite screen-reader announcement without oscillating
+ * between save status and Beamer-Schutz on every autosave cycle (#99).
+ * Beamer-Schutz is only announced when `beamerProtected` actually toggles.
+ */
+export function resolveNextLiveStatusAnnouncement(
+  prev: LiveStatusTrackerState,
+  summary: Pick<CompactStatusSummary, "announcement" | "beamerProtected">,
+): { readonly nextState: LiveStatusTrackerState; readonly emit: string | null } {
+  const parts: string[] = [];
+
+  if (summary.beamerProtected !== prev.lastBeamerProtected) {
+    parts.push(summary.beamerProtected ? "Beamer-Schutz aktiv" : "Beamer-Schutz deaktiviert");
+  }
+
+  let nextStatusAnnouncement = prev.lastStatusAnnouncement;
+  if (summary.announcement.length > 0) {
+    if (summary.announcement !== prev.lastStatusAnnouncement) {
+      parts.push(summary.announcement);
+      nextStatusAnnouncement = summary.announcement;
+    }
+  } else {
+    nextStatusAnnouncement = "";
+  }
+
+  return {
+    nextState: {
+      lastStatusAnnouncement: nextStatusAnnouncement,
+      lastBeamerProtected: summary.beamerProtected,
+    },
+    emit: parts.length > 0 ? parts.join(". ") : null,
+  };
 }
 
 /**
@@ -154,14 +314,19 @@ export interface MobileNavItem {
   readonly targetCompactTab: CompactActiveTab;
   readonly targetInspectorId?: string;
   readonly badgeCount?: number;
+  /** True for the output/results slot representing all non-task, non-practice sub-tabs (#102). */
+  readonly isOutputGroup?: boolean;
 }
 
 /**
  * Derives thumb-friendly bottom navigation targets for compact (`< 840px`) viewports
  * so Zone C (Editor) and Zone D (`Aufgabe`, `Ausgabe`/`Bühne`, `Üben`) are always reachable.
+ * When `lastOutputTabId` is supplied and matches an available output tab, the output
+ * button returns to that exact sub-tab instead of resetting to a default (#102).
  */
 export function deriveMobileNavItems(
   inspectorTabs: readonly WorkbenchInspectorTab[],
+  lastOutputTabId?: string,
 ): readonly MobileNavItem[] {
   const items: MobileNavItem[] = [
     {
@@ -186,24 +351,37 @@ export function deriveMobileNavItems(
     });
   }
 
-  const outputTab =
+  const rememberedOutputTab =
+    lastOutputTabId !== undefined && isOutputInspectorTabId(lastOutputTabId)
+      ? inspectorTabs.find((tab) => tab.id === lastOutputTabId)
+      : undefined;
+
+  const defaultOutputTab =
     stageTab ??
     consoleTab ??
-    inspectorTabs.find((tab) => tab.id !== "task" && tab.id !== "practice");
+    inspectorTabs.find((tab) => isOutputInspectorTabId(tab.id));
+
+  const outputTab = rememberedOutputTab ?? defaultOutputTab;
 
   if (outputTab !== undefined) {
+    const outputBadgeCount =
+      outputTab.badgeCount ??
+      inspectorTabs.find((tab) => isOutputInspectorTabId(tab.id) && (tab.badgeCount ?? 0) > 0)
+        ?.badgeCount;
     items.push({
-      id: outputTab.id,
-      labelDe: outputTab.id === "stage" ? "Bühne" : "Ausgabe",
+      id: defaultOutputTab?.id ?? outputTab.id,
+      labelDe: (defaultOutputTab?.id ?? outputTab.id) === "stage" ? "Bühne" : "Ausgabe",
       targetCompactTab: "stage",
       targetInspectorId: outputTab.id,
-      ...(outputTab.badgeCount !== undefined ? { badgeCount: outputTab.badgeCount } : {}),
+      isOutputGroup: true,
+      ...(outputBadgeCount !== undefined ? { badgeCount: outputBadgeCount } : {}),
     });
   } else if (taskTab === undefined && practiceTab === undefined) {
     items.push({
       id: "stage",
       labelDe: "Aufgabe / Ausgabe",
       targetCompactTab: "stage",
+      isOutputGroup: true,
     });
   }
 
@@ -610,9 +788,14 @@ export function WorkbenchShell({
   );
   const slotInitializedModuleRef = useRef<string | null>(null);
   const lastHandledFocusSeqRef = useRef<number>(0);
+  const lastOutputTabIdRef = useRef<string | null>(null);
+  const lastOutputTabByModuleRef = useRef<Map<string, string>>(new Map());
+  const [liveStatusAnnouncement, setLiveStatusAnnouncement] = useState<string>("");
+  const liveStatusTrackerRef = useRef<LiveStatusTrackerState | null>(null);
   const menuAnchorRef = useRef<HTMLDivElement | null>(null);
   const overflowTriggerRef = useRef<HTMLButtonElement | null>(null);
   const drawerTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const wipeDialogRef = useRef<HTMLDivElement | null>(null);
   const wipeCancelRef = useRef<HTMLButtonElement | null>(null);
 
   const registerSecondarySlot = useCallback(
@@ -644,11 +827,25 @@ export function WorkbenchShell({
     [effectiveSecondarySlot?.tabs, module.InspectorTabs],
   );
 
-  // Reset slot focus tracking whenever the active module switches.
+  const selectInspectorTab = useCallback(
+    (tabId: string) => {
+      setActiveInspectorId(tabId);
+      if (isOutputInspectorTabId(tabId)) {
+        lastOutputTabIdRef.current = tabId;
+        lastOutputTabByModuleRef.current.set(module.id, tabId);
+      }
+    },
+    [module.id],
+  );
+
+  // Reset slot focus tracking whenever the active module switches, restoring per-workshop output tab memory (#102).
   useEffect(() => {
     slotInitializedModuleRef.current = null;
     lastHandledFocusSeqRef.current = 0;
-    setActiveInspectorId(module.InspectorTabs[0]?.id ?? "");
+    const remembered = lastOutputTabByModuleRef.current.get(module.id) ?? null;
+    lastOutputTabIdRef.current = remembered;
+    const fallbackId = module.InspectorTabs[0]?.id ?? "";
+    setActiveInspectorId(remembered ?? fallbackId);
   }, [module.id]);
 
   // Select the module's default secondary tab when its split-slot first registers.
@@ -658,15 +855,24 @@ export function WorkbenchShell({
     }
     if (slotInitializedModuleRef.current !== module.id) {
       slotInitializedModuleRef.current = module.id;
-      const preferred =
-        effectiveSecondarySlot.defaultTabId ?? effectiveSecondarySlot.tabs[0]?.id;
+      const remembered = lastOutputTabByModuleRef.current.get(module.id);
+      const hasRemembered =
+        remembered !== undefined &&
+        effectiveSecondarySlot.tabs.some((tab) => tab.id === remembered);
+      const preferred = hasRemembered
+        ? remembered
+        : (effectiveSecondarySlot.defaultTabId ?? effectiveSecondarySlot.tabs[0]?.id);
       if (preferred !== undefined) {
         setActiveInspectorId(preferred);
+        if (isOutputInspectorTabId(preferred)) {
+          lastOutputTabIdRef.current = preferred;
+          lastOutputTabByModuleRef.current.set(module.id, preferred);
+        }
       }
     }
   }, [effectiveSecondarySlot, module.id]);
 
-  // Honor explicit focus requests (e.g. after Run, JUnit, Debug) without overriding manual tab clicks.
+  // Honor explicit focus requests (e.g. after Run, JUnit, Debug) without overriding manual tab clicks (#102).
   useEffect(() => {
     const req = effectiveSecondarySlot?.focusTab;
     if (req === undefined || req.seq <= lastHandledFocusSeqRef.current) {
@@ -674,10 +880,15 @@ export function WorkbenchShell({
     }
     lastHandledFocusSeqRef.current = req.seq;
     setActiveInspectorId(req.tabId);
+    if (isOutputInspectorTabId(req.tabId)) {
+      lastOutputTabIdRef.current = req.tabId;
+      lastOutputTabByModuleRef.current.set(module.id, req.tabId);
+    }
     if (isCompact && req.revealOnCompact !== false) {
       setCompactTab("stage");
     }
-  }, [effectiveSecondarySlot?.focusTab, isCompact]);
+    setCollapsedPane((prev) => resolveCollapsedPaneOnFocusRequest(prev));
+  }, [effectiveSecondarySlot?.focusTab, isCompact, module.id]);
 
   const canPinDrawer = config.pinnableDrawer && isWideDesktop;
   const effectiveDrawerPinned = canPinDrawer && drawerState.pinned;
@@ -826,23 +1037,12 @@ export function WorkbenchShell({
     };
   }, [overflowOpen]);
 
-  // Close shared-wipe confirmation modal on Escape and focus the safe Cancel button on open.
-  useEffect(() => {
-    if (!wipeConfirmOpen || typeof document === "undefined") {
-      return;
-    }
-    wipeCancelRef.current?.focus();
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setWipeConfirmOpen(false);
-        overflowTriggerRef.current?.focus();
-      }
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [wipeConfirmOpen]);
+  // Trap keyboard focus inside shared-wipe confirmation modal, handle Escape, and restore focus (#113).
+  useDialogFocusTrap(wipeConfirmOpen && onSharedWipeClick !== undefined, wipeDialogRef, {
+    initialFocusRef: wipeCancelRef,
+    restoreFocusRef: overflowTriggerRef,
+    onEscape: () => setWipeConfirmOpen(false),
+  });
 
   // Assemble right-side TopBar actions (drawer toggle lives cleanly in the left group).
   const rightActions: WorkbenchToolbarAction[] = [];
@@ -867,6 +1067,33 @@ export function WorkbenchShell({
     });
   }
 
+  const compactStatus = useMemo(
+    () => deriveCompactStatusSummary(bottomRight, rightActions),
+    [bottomRight, topBarActions, module.toolbarActions],
+  );
+
+  // Announce meaningful status and Beamer-Schutz transitions independently without autosave oscillation (#99).
+  useEffect(() => {
+    if (liveStatusTrackerRef.current === null) {
+      liveStatusTrackerRef.current = {
+        lastStatusAnnouncement: compactStatus.announcement,
+        lastBeamerProtected: compactStatus.beamerProtected,
+      };
+      if (compactStatus.announcement.length > 0) {
+        setLiveStatusAnnouncement(compactStatus.announcement);
+      }
+      return;
+    }
+    const { nextState, emit } = resolveNextLiveStatusAnnouncement(
+      liveStatusTrackerRef.current,
+      compactStatus,
+    );
+    liveStatusTrackerRef.current = nextState;
+    if (emit !== null) {
+      setLiveStatusAnnouncement(emit);
+    }
+  }, [compactStatus.announcement, compactStatus.beamerProtected]);
+
   // Reserve 1 slot for the title/drawer identity, enforce topBarMaxItems ceiling.
   const maxInlineButtons = Math.max(1, config.topBarMaxItems - 1);
   const { inline: inlineActions, overflow: overflowActions } = partitionTopBarActions(
@@ -875,7 +1102,13 @@ export function WorkbenchShell({
     maxInlineButtons,
   );
   const hasOverflowFooter = overflowMenuFooter !== undefined && overflowMenuFooter !== null;
-  const showOverflowTrigger = overflowActions.length > 0 || hasOverflowFooter;
+  const hasCompactBugAction = isCompact && config.showBugButton && onBugReportClick !== undefined;
+  const hasCompactStatusInMenu =
+    isCompact &&
+    !hideCompactTabs &&
+    (compactStatus.label.length > 0 || compactStatus.beamerProtected || bottomLeft !== undefined);
+  const showOverflowTrigger =
+    overflowActions.length > 0 || hasOverflowFooter || hasCompactBugAction || hasCompactStatusInMenu;
 
   // Auto-close overflow menu when viewport resize removes the trigger.
   useEffect(() => {
@@ -905,8 +1138,8 @@ export function WorkbenchShell({
   );
 
   const mobileNavItems = useMemo(
-    () => deriveMobileNavItems(mergedInspectorTabs),
-    [mergedInspectorTabs],
+    () => deriveMobileNavItems(mergedInspectorTabs, lastOutputTabIdRef.current ?? undefined),
+    [mergedInspectorTabs, activeInspector?.id],
   );
 
   const primaryViewProps =
@@ -1056,9 +1289,68 @@ export function WorkbenchShell({
                       );
                     })}
 
-                    {overflowActions.length > 0 && hasOverflowFooter && (
-                      <div class="oide-menu-divider" role="separator" />
+                    {hasCompactStatusInMenu && (
+                      <>
+                        {overflowActions.length > 0 && (
+                          <div class="oide-menu-divider" role="separator" />
+                        )}
+                        <div class="oide-menu-status" aria-label="Speicher- und Sitzungsstatus">
+                          {bottomLeft !== undefined && bottomLeft !== null && (
+                            <div class="oide-menu-status-row">{bottomLeft}</div>
+                          )}
+                          {(compactStatus.label.length > 0 || compactStatus.beamerProtected) && (
+                            <div class="oide-menu-status-row">
+                              {compactStatus.label.length > 0 && (
+                                <span
+                                  class={`oide-status-pill ${
+                                    compactStatus.severity === "error"
+                                      ? "oide-status-pill--error"
+                                      : compactStatus.severity === "ok"
+                                        ? "oide-status-pill--ok"
+                                        : compactStatus.severity === "warning"
+                                          ? "oide-status-pill--accent"
+                                          : "oide-status-pill--idle"
+                                  }`}
+                                >
+                                  {compactStatus.label}
+                                </span>
+                              )}
+                              {compactStatus.beamerProtected && (
+                                <span class="oide-status-pill oide-status-pill--accent">
+                                  Beamer-Schutz aktiv
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </>
                     )}
+
+                    {hasCompactBugAction && (
+                      <>
+                        {(overflowActions.length > 0 || hasCompactStatusInMenu) && (
+                          <div class="oide-menu-divider" role="separator" />
+                        )}
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="oide-menu-item"
+                          aria-label="Problem melden"
+                          onClick={() => {
+                            setOverflowOpen(false);
+                            onBugReportClick();
+                          }}
+                        >
+                          <span class="oide-menu-item-icon">
+                            <BugIcon size={15} />
+                          </span>
+                          <span class="oide-menu-item-label">Problem melden</span>
+                        </button>
+                      </>
+                    )}
+
+                    {(overflowActions.length > 0 || hasCompactStatusInMenu || hasCompactBugAction) &&
+                      hasOverflowFooter && <div class="oide-menu-divider" role="separator" />}
 
                     {hasOverflowFooter && (
                       <div class="oide-menu-footer">{overflowMenuFooter}</div>
@@ -1075,6 +1367,30 @@ export function WorkbenchShell({
       {topBanner !== undefined && topBanner !== null && (
         <div class="oide-top-banner">{topBanner}</div>
       )}
+
+      {/* Compact (< 840px) persistent conflict/error status banner (#99) */}
+      {isCompact && !hideCompactTabs && (compactStatus.hasConflict || compactStatus.hasError) && (
+        <div class="oide-mobile-status-banner" role="alert">
+          <span class="oide-mobile-status-banner-text">
+            {compactStatus.details.join(" · ") || compactStatus.label}
+          </span>
+          {config.showBugButton && onBugReportClick !== undefined && (
+            <button
+              type="button"
+              class="oide-btn oide-btn--compact"
+              onClick={onBugReportClick}
+            >
+              <BugIcon size={14} />
+              <span>Problem melden</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Polite screen-reader status announcements for meaningful state changes (#99) */}
+      <div class="oide-sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {liveStatusAnnouncement}
+      </div>
 
       {/* Main Body: Zone B + Zone C + SplitHandle + Zone D */}
       <div class="oide-shell-body">
@@ -1136,9 +1452,34 @@ export function WorkbenchShell({
           {/* ZONE C: PrimaryWorkspace */}
           <section class="oide-zone-c" aria-label="Arbeitsbereich">
             <div class="oide-pane-header">
-              <span class="oide-pane-title">
-                {config.showFileTabs ? activeFilePath : module.title}
-              </span>
+              <div class="oide-pane-title-group">
+                <span class="oide-pane-title">
+                  {config.showFileTabs ? activeFilePath : module.title}
+                </span>
+                {isCompact &&
+                  !hideCompactTabs &&
+                  (compactStatus.label.length > 0 || compactStatus.beamerProtected) && (
+                    <button
+                      type="button"
+                      class={`oide-mobile-status-chip oide-status-pill ${
+                        compactStatus.severity === "error"
+                          ? "oide-status-pill--error"
+                          : compactStatus.severity === "ok"
+                            ? "oide-status-pill--ok"
+                            : compactStatus.severity === "warning" || compactStatus.beamerProtected
+                              ? "oide-status-pill--accent"
+                              : "oide-status-pill--idle"
+                      }`}
+                      aria-label={`Status: ${compactStatus.details.join(", ") || compactStatus.label}. Menü öffnen`}
+                      onClick={() => setOverflowOpen(true)}
+                    >
+                      <span>{compactStatus.label || "Beamer-Schutz"}</span>
+                      {compactStatus.beamerProtected && compactStatus.label !== "Beamer-Schutz" && (
+                        <span aria-hidden="true">· Schutz</span>
+                      )}
+                    </button>
+                  )}
+              </div>
               <div class="oide-pane-header-actions">
                 {fullscreen === "none" && (
                   <button
@@ -1204,7 +1545,7 @@ export function WorkbenchShell({
               <AdaptiveTabBar
                 items={adaptiveInspectorTabs}
                 activeId={activeInspector?.id ?? ""}
-                onSelect={setActiveInspectorId}
+                onSelect={selectInspectorTab}
                 ariaLabel="Inspektor-Ansichten"
                 compactMode={config.id === "explorer" ? "overflow-only" : "icon-active-label"}
               />
@@ -1295,8 +1636,10 @@ export function WorkbenchShell({
               item.targetCompactTab === "primary"
                 ? compactTab === "primary"
                 : compactTab === "stage" &&
-                  (item.targetInspectorId === undefined ||
-                    activeInspector?.id === item.targetInspectorId);
+                  (item.isOutputGroup === true
+                    ? activeInspector === undefined || isOutputInspectorTabId(activeInspector.id)
+                    : item.targetInspectorId === undefined ||
+                      activeInspector?.id === item.targetInspectorId);
             return (
               <button
                 key={item.id}
@@ -1306,8 +1649,18 @@ export function WorkbenchShell({
                 aria-selected={isSelected}
                 onClick={() => {
                   setCompactTab(item.targetCompactTab);
-                  if (item.targetInspectorId !== undefined) {
-                    setActiveInspectorId(item.targetInspectorId);
+                  if (item.isOutputGroup === true) {
+                    const remembered = lastOutputTabIdRef.current;
+                    const resolvedTarget =
+                      remembered !== null &&
+                      mergedInspectorTabs.some((tab) => tab.id === remembered)
+                        ? remembered
+                        : item.targetInspectorId;
+                    if (resolvedTarget !== undefined) {
+                      selectInspectorTab(resolvedTarget);
+                    }
+                  } else if (item.targetInspectorId !== undefined) {
+                    selectInspectorTab(item.targetInspectorId);
                   }
                 }}
               >
@@ -1359,6 +1712,8 @@ export function WorkbenchShell({
           }}
         >
           <div
+            ref={wipeDialogRef}
+            tabIndex={-1}
             class="oide-modal"
             role="alertdialog"
             aria-modal="true"

@@ -36,14 +36,20 @@ import {
   UI_PROFILE_MANIFESTS,
   WorkshopSkeleton,
   areSecondarySlotPayloadsEqual,
+  computeFitTransform,
   createInitialDrawerState,
+  deriveCompactStatusSummary,
   deriveMobileNavItems,
   isEditableKeyboardTarget,
+  isOutputInspectorTabId,
   isVirtualKeyboardHeightDrop,
   mergeInspectorTabs,
   partitionTopBarActions,
   reduceDrawerState,
+  resolveCollapsedPaneOnFocusRequest,
+  resolveNextLiveStatusAnnouncement,
   resolveShellMotionMode,
+  shouldIgnoreDiagramShortcut,
   type IconProps,
   type WorkbenchInspectorTab,
   type WorkbenchSecondarySlotPayload,
@@ -697,5 +703,196 @@ describe("Motion tokens, reduced-motion kill-switch, brand identity & empty stat
     expect(vnode.type).toBe("div");
     const props = vnode.props as Record<string, unknown>;
     expect(props["class"]).toBe("oide-empty-card");
+  });
+});
+
+describe("Compact status summary, mobile output memory, keyboard/short-height CSS & DiagramViewport fit (#99, #102, #103, #104, #105)", () => {
+  const mkTab = (id: string, labelDe: string, badgeCount?: number): WorkbenchInspectorTab => ({
+    id,
+    labelDe,
+    ...(badgeCount !== undefined ? { badgeCount } : {}),
+    render: () => null,
+  });
+
+  it("extracts save status, conflicts, errors, and Beamer-Schutz without announcing every keystroke (#99)", () => {
+    const saving = deriveCompactStatusSummary("Speichert…");
+    expect(saving.severity).toBe("saving");
+    expect(saving.announcement).toBe("");
+
+    const saved = deriveCompactStatusSummary("Gespeichert");
+    expect(saved.severity).toBe("ok");
+    expect(saved.announcement).toBe("Gespeichert");
+
+    const conflict = deriveCompactStatusSummary("Konflikt");
+    expect(conflict.severity).toBe("error");
+    expect(conflict.hasConflict).toBe(true);
+    expect(conflict.announcement).toBe("Konflikt");
+
+    const error = deriveCompactStatusSummary("Speicherfehler");
+    expect(error.severity).toBe("error");
+    expect(error.hasError).toBe(true);
+    expect(error.announcement).toBe("Speicherfehler");
+
+    const frozen = deriveCompactStatusSummary("Klausur eingefroren");
+    expect(frozen.severity).toBe("warning");
+    expect(frozen.announcement).toBe("Klausur eingefroren");
+
+    const beamer = deriveCompactStatusSummary("Gespeichert · Beamer-Schutz");
+    expect(beamer.beamerProtected).toBe(true);
+    expect(beamer.announcement).toBe("Gespeichert");
+
+    const beamerFromAction = deriveCompactStatusSummary("Bereit", [
+      makeAction("beamer-opt-out", { labelDe: "Beamer-Schutz", pressed: true }),
+    ]);
+    expect(beamerFromAction.beamerProtected).toBe(true);
+    expect(beamerFromAction.announcement).toBe("");
+
+    // Independent Beamer-Schutz transition tracking prevents autosave oscillation (#99)
+    const initial = { lastStatusAnnouncement: "", lastBeamerProtected: false };
+    const toggledOn = resolveNextLiveStatusAnnouncement(initial, {
+      announcement: "",
+      beamerProtected: true,
+    });
+    expect(toggledOn.emit).toBe("Beamer-Schutz aktiv");
+
+    const autosaveStart = resolveNextLiveStatusAnnouncement(toggledOn.nextState, {
+      announcement: "",
+      beamerProtected: true,
+    });
+    expect(autosaveStart.emit).toBeNull();
+
+    const autosaveDone = resolveNextLiveStatusAnnouncement(autosaveStart.nextState, {
+      announcement: "Gespeichert",
+      beamerProtected: true,
+    });
+    expect(autosaveDone.emit).toBe("Gespeichert");
+
+    const autosaveNextStart = resolveNextLiveStatusAnnouncement(autosaveDone.nextState, {
+      announcement: "",
+      beamerProtected: true,
+    });
+    expect(autosaveNextStart.emit).toBeNull();
+
+    const toggledOff = resolveNextLiveStatusAnnouncement(autosaveNextStart.nextState, {
+      announcement: "",
+      beamerProtected: false,
+    });
+    expect(toggledOff.emit).toBe("Beamer-Schutz deaktiviert");
+  });
+
+  it("remembers the last output sub-tab on mobile nav and expands collapsed Zone D on focus requests (#102)", () => {
+    expect(isOutputInspectorTabId("console")).toBe(true);
+    expect(isOutputInspectorTabId("camera")).toBe(true);
+    expect(isOutputInspectorTabId("tests")).toBe(true);
+    expect(isOutputInspectorTabId("task")).toBe(false);
+    expect(isOutputInspectorTabId("practice")).toBe(false);
+
+    const javaTabs = [
+      mkTab("stage", "Bühne"),
+      mkTab("console", "Konsole"),
+      mkTab("tests", "Tests", 3),
+      mkTab("camera", "Zeiger-Kamera"),
+      mkTab("task", "Aufgabe"),
+      mkTab("practice", "Üben"),
+    ];
+
+    const navRemembered = deriveMobileNavItems(javaTabs, "camera");
+    const outputItem = navRemembered.find((item) => item.isOutputGroup === true);
+    expect(outputItem?.targetInspectorId).toBe("camera");
+
+    const webTabs = [
+      mkTab("preview", "Vorschau"),
+      mkTab("console", "Konsole"),
+      mkTab("task", "Aufgabe"),
+    ];
+    const webRemembered = deriveMobileNavItems(webTabs, "preview");
+    expect(webRemembered.find((item) => item.isOutputGroup === true)?.targetInspectorId).toBe(
+      "preview",
+    );
+
+    expect(resolveCollapsedPaneOnFocusRequest("stage")).toBe("none");
+    expect(resolveCollapsedPaneOnFocusRequest("primary")).toBe("primary");
+    expect(resolveCollapsedPaneOnFocusRequest("none")).toBe("none");
+  });
+
+  it("compacts chrome when virtual keyboard is open and keeps short-height panes scrollable with proper CSS cascade order (#103, #104)", () => {
+    const css = readFileSync(new URL("./styles/workbench.css", import.meta.url), "utf8");
+    expect(css).toContain('.oide-shell[data-keyboard-open="true"] .oide-zone-a');
+    expect(css).toContain('.oide-shell[data-keyboard-open="true"] .oide-cm6-host .cm-scroller');
+    expect(css).toContain(".oide-mobile-status-banner");
+    expect(css).toContain(".oide-status-pill.oide-mobile-status-chip");
+
+    const workspacePaneIdx = css.indexOf(".oide-workspace-pane {");
+    const editorSlotIdx = css.indexOf(".oide-workspace-editor-slot {");
+    const mobileNavIdx = css.indexOf("@media (max-width: 839px)");
+    const shortHeightIdx = css.indexOf("@media (max-height: 500px)");
+    const coarseIdx = css.lastIndexOf("@media (pointer: coarse)");
+
+    expect(shortHeightIdx).toBeGreaterThan(workspacePaneIdx);
+    expect(shortHeightIdx).toBeGreaterThan(editorSlotIdx);
+    expect(shortHeightIdx).toBeGreaterThan(mobileNavIdx);
+    expect(shortHeightIdx).toBeLessThan(coarseIdx);
+  });
+
+  it("computes centered fit-to-content transforms with padding and guards non-finite inputs & shortcuts in DiagramViewport (#105)", () => {
+    // Wide automaton (600x260) inside narrow 390x320 viewport
+    const narrowFit = computeFitTransform(390, 320, { x: 0, y: 0, width: 600, height: 260 });
+    expect(narrowFit.scale).toBeCloseTo(0.57, 2);
+    expect(narrowFit.offsetX).toBeGreaterThanOrEqual(20);
+    expect(narrowFit.offsetY).toBeGreaterThan(0);
+
+    // Small diagram should not upscale beyond 100%
+    const smallFit = computeFitTransform(800, 600, { x: 20, y: 10, width: 200, height: 150 });
+    expect(smallFit.scale).toBe(1);
+    expect(smallFit.offsetX).toBe(280);
+    expect(smallFit.offsetY).toBe(215);
+
+    // Zero-sized & non-finite bounds fall back safely to identity
+    const identity = { scale: 1, offsetX: 0, offsetY: 0 };
+    expect(computeFitTransform(0, 300, { x: 0, y: 0, width: 100, height: 100 })).toEqual(identity);
+    expect(computeFitTransform(Number.NaN, 300, { x: 0, y: 0, width: 100, height: 100 })).toEqual(
+      identity,
+    );
+    expect(
+      computeFitTransform(400, 300, { x: Number.POSITIVE_INFINITY, y: 0, width: 100, height: 100 }),
+    ).toEqual(identity);
+    expect(
+      computeFitTransform(400, 300, { x: 0, y: 0, width: 100, height: 100 }, { paddingPx: Number.NaN }),
+    ).toEqual(identity);
+
+    // Shortcut guard ignores modifier keys and editable targets
+    expect(
+      shouldIgnoreDiagramShortcut({ ctrlKey: true, metaKey: false, altKey: false, target: null }),
+    ).toBe(true);
+    expect(
+      shouldIgnoreDiagramShortcut({ ctrlKey: false, metaKey: true, altKey: false, target: null }),
+    ).toBe(true);
+    expect(
+      shouldIgnoreDiagramShortcut({ ctrlKey: false, metaKey: false, altKey: true, target: null }),
+    ).toBe(true);
+    expect(
+      shouldIgnoreDiagramShortcut({
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        target: { tagName: "INPUT" } as unknown as EventTarget,
+      }),
+    ).toBe(true);
+    expect(
+      shouldIgnoreDiagramShortcut({
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        target: { tagName: "DIV", closest: (s: string) => (s === ".cm-content" ? {} : null) } as unknown as EventTarget,
+      }),
+    ).toBe(true);
+    expect(
+      shouldIgnoreDiagramShortcut({
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        target: { tagName: "DIV", closest: () => null } as unknown as EventTarget,
+      }),
+    ).toBe(false);
   });
 });
