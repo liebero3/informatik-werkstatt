@@ -152,6 +152,12 @@ importers:
         specifier: 'catalog:'
         version: 26.6.12
 
+  packages/stage:
+    dependencies:
+      '@oide/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+
   packages/ui:
     dependencies:
       '@codemirror/state':
