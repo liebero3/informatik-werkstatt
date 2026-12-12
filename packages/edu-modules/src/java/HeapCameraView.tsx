@@ -5,7 +5,12 @@ import type {
   HeapValue,
   PointerIncident,
 } from "@oide/java-engine/inspector";
-import { DiagramViewport } from "@oide/ui";
+import {
+  DiagramViewport,
+  HistoryIcon,
+  StepBackIcon,
+  StepForwardIcon,
+} from "@oide/ui";
 
 export interface HeapCameraViewProps {
   readonly snapshot: HeapSnapshot | null;
@@ -402,8 +407,8 @@ export function HeapCameraView({
 
   if (snapshot === null || layout === null) {
     return (
-      <div style={{ padding: "12px", fontSize: "0.9rem" }}>
-        Klicke oben auf <strong>⏪ Time-Travel (Debug)</strong>, um die{" "}
+      <div style={{ padding: "12px", fontSize: "13px", color: "var(--oide-fg-muted)" }}>
+        Klicke oben auf <strong>Debug</strong>, um die{" "}
         <strong>Zeiger-Unfall-Kamera</strong> mit Live-Heap, NRW-ADT-Karten und Rückblende zu starten.
       </div>
     );
@@ -415,13 +420,14 @@ export function HeapCameraView({
       <div
         style={{
           display: "flex",
-          flexWrap: "wrap",
-          gap: "8px",
+          flexWrap: "nowrap",
+          gap: "6px",
           alignItems: "center",
           padding: "6px 8px",
-          borderRadius: "6px",
+          borderRadius: "8px",
           background: "var(--oide-surface-raised)",
           border: "1px solid var(--oide-border)",
+          overflowX: "auto",
         }}
       >
         <button
@@ -430,7 +436,8 @@ export function HeapCameraView({
           onClick={onStepBack}
           disabled={!canStepBack || onStepBack === undefined}
         >
-          ◀ −1 Step Rückblende
+          <StepBackIcon size={13} />
+          <span>Rückblende</span>
         </button>
         <button
           type="button"
@@ -438,15 +445,17 @@ export function HeapCameraView({
           onClick={onStepForward}
           disabled={!canStepForward || onStepForward === undefined}
         >
-          ▶ +1 Step
+          <StepForwardIcon size={13} />
+          <span>+1 Step</span>
         </button>
         {onReset !== undefined ? (
           <button type="button" class="oide-btn oide-btn--compact" onClick={onReset}>
-            ↺ Neu starten
+            <HistoryIcon size={13} />
+            <span>Neu starten</span>
           </button>
         ) : null}
-        <span style={{ fontSize: "0.82rem", marginLeft: "auto" }}>
-          Schritt <strong>{snapshot.stepIndex.toLocaleString("de-DE")}</strong> ·{" "}
+        <span style={{ fontSize: "12px", color: "var(--oide-fg-muted)", marginLeft: "auto", whiteSpace: "nowrap" }}>
+          Schritt <strong style={{ color: "var(--oide-fg)" }}>{snapshot.stepIndex.toLocaleString("de-DE")}</strong> ·{" "}
           <code>{snapshot.methodName}</code> · {snapshot.objects.length} Objekt(e)
           {snapshot.truncated ? " (gekürzt)" : ""}
         </span>
@@ -462,8 +471,8 @@ export function HeapCameraView({
                 : inc.severity === "warning"
                   ? COLOR_ORANGE
                   : COLOR_BLUE;
-            const icon =
-              inc.severity === "error" ? "🚨" : inc.severity === "warning" ? "⚠️" : "🔎";
+            const badgeText =
+              inc.severity === "error" ? "Fehler" : inc.severity === "warning" ? "Warnung" : "Hinweis";
             return (
               <div
                 key={`${inc.kind}-${idx}`}
@@ -475,18 +484,19 @@ export function HeapCameraView({
                   justifyContent: "space-between",
                   gap: "8px",
                   padding: "8px 10px",
-                  borderRadius: "6px",
-                  border: `2px solid ${accent}`,
+                  borderRadius: "8px",
+                  border: `1px solid ${accent}`,
+                  borderLeft: `3px solid ${accent}`,
                   background: "var(--oide-surface-raised)",
                 }}
               >
-                <div style={{ flex: "1 1 260px" }}>
-                  <div style={{ fontWeight: 700, color: accent }}>
-                    {icon} {inc.titleDe}
+                <div style={{ flex: "1 1 240px" }}>
+                  <div style={{ fontWeight: 600, fontSize: "13px", color: accent }}>
+                    [{badgeText}] {inc.titleDe}
                   </div>
-                  <div style={{ fontSize: "0.84rem", marginTop: "2px" }}>{inc.messageDe}</div>
-                  <div style={{ fontSize: "0.8rem", opacity: 0.85, marginTop: "2px" }}>
-                    💡 {inc.suggestionDe}
+                  <div style={{ fontSize: "12.5px", marginTop: "2px" }}>{inc.messageDe}</div>
+                  <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)", marginTop: "2px" }}>
+                    Tipp: {inc.suggestionDe}
                   </div>
                 </div>
                 {onStepBack !== undefined && canStepBack ? (
@@ -495,7 +505,8 @@ export function HeapCameraView({
                     class="oide-btn oide-btn--primary oide-btn--compact"
                     onClick={onStepBack}
                   >
-                    ◀ −1 Step Rückblende
+                    <StepBackIcon size={13} />
+                    <span>−1 Step</span>
                   </button>
                 ) : null}
               </div>
@@ -548,7 +559,7 @@ export function HeapCameraView({
                           fontWeight: isCurrent ? 700 : 400,
                         }}
                       >
-                        {isCurrent ? `🧲 ${el}` : el}
+                        {isCurrent ? `→ ${el}` : el}
                       </span>
                     );
                   })}

@@ -2,6 +2,13 @@ import { useCallback, useMemo, useState } from "preact/hooks";
 import type { ThemeId } from "@oide/contracts";
 import type { SourceAnchor } from "@oide/contracts/stage-protocol";
 import { OKABE_ITO_PALETTE } from "@oide/stage/core";
+import {
+  CloseIcon,
+  PlayIcon,
+  StageIcon,
+  StepBackIcon,
+  StepForwardIcon,
+} from "@oide/ui";
 import { StageViewport } from "../stage/StageViewport.js";
 import {
   parseBlockProgram,
@@ -522,6 +529,8 @@ function BlockRow({
             <span>Stiftfarbe</span>
             <select
               aria-label="Stiftfarbe wählen"
+              class="oide-select"
+              style={{ height: "28px", fontSize: "12px" }}
               disabled={readOnly}
               value={block.color}
               onChange={(e) =>
@@ -704,14 +713,14 @@ function BlockRow({
             </button>
             <button
               type="button"
-              class="oide-btn oide-btn--compact"
+              class="oide-btn oide-btn--compact oide-btn--icon"
               aria-label="Block löschen"
               onClick={(e) => {
                 e.stopPropagation();
                 onMutate(block.id, "delete");
               }}
             >
-              ✕
+              <CloseIcon size={12} />
             </button>
           </div>
         ) : null}
@@ -929,9 +938,10 @@ export function BlocksWorkspaceView({
     <div
       style={{
         display: "grid",
-        gridTemplateColumns: "minmax(300px, 1.05fr) minmax(300px, 1fr)",
+        gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 300px), 1fr))",
         height: "100%",
-        minHeight: "420px",
+        minHeight: "360px",
+        overflow: "auto",
         background: "var(--oide-surface)",
         color: "var(--oide-fg)",
       }}
@@ -942,45 +952,69 @@ export function BlocksWorkspaceView({
           display: "flex",
           flexDirection: "column",
           borderRight: "1px solid var(--oide-border)",
+          borderBottom: "1px solid var(--oide-border)",
+          minHeight: "260px",
           overflow: "hidden",
         }}
       >
         <div
+          role="toolbar"
+          aria-label="Blöcke-Steuerung"
           style={{
             display: "flex",
-            flexWrap: "wrap",
+            flexWrap: "nowrap",
             alignItems: "center",
-            gap: "8px",
-            padding: "8px 10px",
+            gap: "6px",
+            padding: "6px 10px",
             borderBottom: "1px solid var(--oide-border)",
             background: "var(--oide-surface-raised)",
+            overflowX: "auto",
           }}
         >
-          <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "0.88rem" }}>
-            <span>Vorlage:</span>
-            <select
-              aria-label="Block-Vorlage auswählen"
-              disabled={readOnly}
-              value={
-                BLOCKS_PRESETS.find((p) => p.document.meta?.title === doc.meta?.title)?.id ?? ""
+          <button
+            type="button"
+            class="oide-btn oide-btn--primary oide-btn--compact"
+            onClick={() => {
+              setScrubStep(null);
+              setInspectorTab("stage");
+            }}
+          >
+            <PlayIcon size={13} />
+            <span>Ausführen</span>
+          </button>
+
+          <select
+            aria-label="Block-Vorlage auswählen"
+            class="oide-select"
+            disabled={readOnly}
+            style={{ height: "28px", fontSize: "12px", maxWidth: "180px" }}
+            value={
+              BLOCKS_PRESETS.find((p) => p.document.meta?.title === doc.meta?.title)?.id ?? ""
+            }
+            onChange={(e) => {
+              if (e.currentTarget.value.length > 0) {
+                handleLoadPreset(e.currentTarget.value as BlocksPresetId);
               }
-              onChange={(e) => {
-                if (e.currentTarget.value.length > 0) {
-                  handleLoadPreset(e.currentTarget.value as BlocksPresetId);
-                }
-              }}
-            >
-              <option value="">Benutzerdefiniert</option>
-              {BLOCKS_PRESETS.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.labelDe}
-                </option>
-              ))}
-            </select>
-          </label>
-          <span style={{ marginLeft: "auto", fontSize: "0.82rem", opacity: 0.8 }}>
-            Modus: <strong>{doc.mode === "turtle" ? "Turtle" : "GridWorld"}</strong> ·{" "}
-            {fullRun.stepsExecuted} Schritte
+            }}
+          >
+            <option value="">Vorlage laden…</option>
+            {BLOCKS_PRESETS.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.labelDe}
+              </option>
+            ))}
+          </select>
+
+          <span
+            style={{
+              marginLeft: "auto",
+              fontSize: "12px",
+              color: "var(--oide-fg-muted)",
+              whiteSpace: "nowrap",
+              flexShrink: 0,
+            }}
+          >
+            {doc.mode === "turtle" ? "Turtle" : "GridWorld"} · {fullRun.stepsExecuted} Schritte
           </span>
         </div>
 
@@ -989,9 +1023,9 @@ export function BlocksWorkspaceView({
             role="alert"
             style={{
               padding: "8px 10px",
-              background: "#fef2f2",
-              color: "#991b1b",
-              fontSize: "0.84rem",
+              background: "var(--oide-danger-soft)",
+              color: "var(--oide-danger)",
+              fontSize: "12.5px",
               borderBottom: "1px solid var(--oide-border)",
             }}
           >
@@ -1018,14 +1052,15 @@ export function BlocksWorkspaceView({
               disabled={readOnly}
               onClick={() => handleInsertBlock(item)}
               style={{
-                minHeight: "44px",
-                padding: "6px 12px",
+                minHeight: "40px",
+                padding: "6px 10px",
                 borderRadius: "8px",
-                border: `2px solid ${item.color}`,
+                border: "1px solid var(--oide-border)",
+                borderLeft: `4px solid ${item.color}`,
                 background: "var(--oide-surface-raised)",
                 color: "var(--oide-fg)",
-                fontWeight: 600,
-                fontSize: "0.86rem",
+                fontWeight: 500,
+                fontSize: "12.5px",
                 cursor: readOnly ? "default" : "pointer",
               }}
             >
@@ -1040,24 +1075,31 @@ export function BlocksWorkspaceView({
             <section key={fiber.id} style={{ marginBottom: "14px" }}>
               <div
                 style={{
-                  display: "inline-block",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "6px",
                   padding: "4px 10px",
                   marginBottom: "8px",
                   borderRadius: "999px",
                   background: OKABE_ITO_PALETTE.ORANGE,
                   color: "#111827",
-                  fontWeight: 700,
-                  fontSize: "0.82rem",
+                  fontWeight: 600,
+                  fontSize: "12px",
                 }}
               >
-                {fiber.trigger === "on_start"
-                  ? "▶ Wenn Start geklickt"
-                  : fiber.trigger === "on_broadcast"
-                    ? `📡 Wenn Signal „${fiber.eventName ?? ""}“`
-                    : `⌨ Wenn Taste „${fiber.key ?? ""}“`}
+                {fiber.trigger === "on_start" ? (
+                  <>
+                    <PlayIcon size={11} />
+                    <span>Wenn Start geklickt</span>
+                  </>
+                ) : fiber.trigger === "on_broadcast" ? (
+                  <span>Signal „{fiber.eventName ?? ""}“</span>
+                ) : (
+                  <span>Taste „{fiber.key ?? ""}“</span>
+                )}
               </div>
               {fiber.blocks.length === 0 ? (
-                <p style={{ fontSize: "0.85rem", opacity: 0.7, margin: "4px 0" }}>
+                <p style={{ fontSize: "12.5px", color: "var(--oide-fg-muted)", margin: "4px 0" }}>
                   Tippe oben auf einen Baustein, um ihn hinzuzufügen.
                 </p>
               ) : (
@@ -1083,46 +1125,54 @@ export function BlocksWorkspaceView({
       </div>
 
       {/* Right Pane: Stage / X-Ray Code / Variables + Time-Travel Scrubber */}
-      <div style={{ display: "flex", flexDirection: "column", overflow: "hidden" }}>
+      <div style={{ display: "flex", flexDirection: "column", minHeight: "260px", overflow: "hidden" }}>
         <div
-          role="tablist"
-          aria-label="Bühne und Röntgenblick"
           style={{
-            display: "flex",
-            alignItems: "center",
-            gap: "6px",
-            padding: "8px 10px",
+            padding: "6px 10px",
             borderBottom: "1px solid var(--oide-border)",
             background: "var(--oide-surface-raised)",
+            overflowX: "auto",
+            minWidth: 0,
           }}
         >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={inspectorTab === "stage"}
-            class={`oide-btn oide-btn--compact${inspectorTab === "stage" ? " oide-btn--primary" : ""}`}
-            onClick={() => setInspectorTab("stage")}
+          <div
+            role="tablist"
+            aria-label="Bühne und Röntgenblick"
+            class="oide-segmented"
+            style={{ width: "max-content", minWidth: "100%" }}
           >
-            Bühne
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={inspectorTab === "xray"}
-            class={`oide-btn oide-btn--compact${inspectorTab === "xray" ? " oide-btn--primary" : ""}`}
-            onClick={() => setInspectorTab("xray")}
-          >
-            Röntgenblick (Python/Java)
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={inspectorTab === "vars"}
-            class={`oide-btn oide-btn--compact${inspectorTab === "vars" ? " oide-btn--primary" : ""}`}
-            onClick={() => setInspectorTab("vars")}
-          >
-            Variablen &amp; Ausgabe
-          </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inspectorTab === "stage"}
+              class="oide-tab"
+              style={{ flex: "1 0 auto" }}
+              onClick={() => setInspectorTab("stage")}
+            >
+              <StageIcon size={13} />
+              <span>Bühne</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inspectorTab === "xray"}
+              class="oide-tab"
+              style={{ flex: "1 0 auto" }}
+              onClick={() => setInspectorTab("xray")}
+            >
+              <span>Röntgenblick (Python/Java)</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inspectorTab === "vars"}
+              class="oide-tab"
+              style={{ flex: "1 0 auto" }}
+              onClick={() => setInspectorTab("vars")}
+            >
+              <span>Variablen</span>
+            </button>
+          </div>
         </div>
 
         <div style={{ flex: "1 1 auto", overflow: "auto", minHeight: 0 }}>
@@ -1136,18 +1186,25 @@ export function BlocksWorkspaceView({
           ) : null}
 
           {inspectorTab === "xray" ? (
-            <div style={{ padding: "10px", display: "flex", flexDirection: "column", gap: "8px" }}>
-              <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+            <div style={{ padding: "12px", display: "flex", flexDirection: "column", gap: "10px" }}>
+              <div
+                class="oide-segmented"
+                role="group"
+                aria-label="Röntgenblick-Sprache"
+                style={{ maxWidth: "280px" }}
+              >
                 <button
                   type="button"
-                  class={`oide-btn oide-btn--compact${xrayLang === "python" ? " oide-btn--primary" : ""}`}
+                  class="oide-tab"
+                  aria-selected={xrayLang === "python"}
                   onClick={() => setXrayLang("python")}
                 >
                   Python (Diffkurs)
                 </button>
                 <button
                   type="button"
-                  class={`oide-btn oide-btn--compact${xrayLang === "java" ? " oide-btn--primary" : ""}`}
+                  class="oide-tab"
+                  aria-selected={xrayLang === "java"}
                   onClick={() => setXrayLang("java")}
                 >
                   Java (Sek II)
@@ -1160,7 +1217,7 @@ export function BlocksWorkspaceView({
                   borderRadius: "8px",
                   padding: "8px",
                   background: "var(--oide-surface-raised)",
-                  fontSize: "0.86rem",
+                  fontSize: "13px",
                   overflowX: "auto",
                 }}
               >
@@ -1202,15 +1259,17 @@ export function BlocksWorkspaceView({
           {inspectorTab === "vars" ? (
             <div style={{ padding: "12px", display: "flex", flexDirection: "column", gap: "12px" }}>
               <section>
-                <h4 style={{ margin: "0 0 6px 0" }}>Variablen (Schritt {activeStepIndex + 1})</h4>
+                <h4 style={{ margin: "0 0 6px 0", fontSize: "13px" }}>
+                  Variablen (Schritt {activeStepIndex + 1})
+                </h4>
                 {activeFrame !== null && Object.keys(activeFrame.vars).length > 0 ? (
-                  <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.88rem" }}>
+                  <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "12.5px" }}>
                     <thead>
                       <tr>
-                        <th style={{ textAlign: "left", borderBottom: "1px solid var(--oide-border)", padding: "4px" }}>
+                        <th style={{ textAlign: "left", borderBottom: "1px solid var(--oide-border)", padding: "6px 8px", color: "var(--oide-fg-muted)" }}>
                           Name
                         </th>
-                        <th style={{ textAlign: "left", borderBottom: "1px solid var(--oide-border)", padding: "4px" }}>
+                        <th style={{ textAlign: "left", borderBottom: "1px solid var(--oide-border)", padding: "6px 8px", color: "var(--oide-fg-muted)" }}>
                           Wert
                         </th>
                       </tr>
@@ -1218,10 +1277,10 @@ export function BlocksWorkspaceView({
                     <tbody>
                       {Object.entries(activeFrame.vars).map(([name, val]) => (
                         <tr key={name}>
-                          <td class="oide-code" style={{ padding: "4px" }}>
+                          <td class="oide-code" style={{ padding: "6px 8px", borderBottom: "1px solid var(--oide-border)" }}>
                             {name}
                           </td>
-                          <td class="oide-code" style={{ padding: "4px" }}>
+                          <td class="oide-code" style={{ padding: "6px 8px", borderBottom: "1px solid var(--oide-border)" }}>
                             {String(val)}
                           </td>
                         </tr>
@@ -1229,19 +1288,19 @@ export function BlocksWorkspaceView({
                     </tbody>
                   </table>
                 ) : (
-                  <p style={{ margin: 0, fontSize: "0.85rem", opacity: 0.75 }}>
+                  <p style={{ margin: 0, fontSize: "12.5px", color: "var(--oide-fg-muted)" }}>
                     Keine Variablen gesetzt.
                   </p>
                 )}
               </section>
               <section>
-                <h4 style={{ margin: "0 0 6px 0" }}>Ausgabe (Sage-Blöcke)</h4>
+                <h4 style={{ margin: "0 0 6px 0", fontSize: "13px" }}>Ausgabe (Sage-Blöcke)</h4>
                 <pre
                   class="oide-code"
                   style={{
                     margin: 0,
-                    padding: "8px",
-                    borderRadius: "6px",
+                    padding: "10px 12px",
+                    borderRadius: "8px",
                     background: "var(--oide-surface-raised)",
                     border: "1px solid var(--oide-border)",
                     whiteSpace: "pre-wrap",
@@ -1253,7 +1312,7 @@ export function BlocksWorkspaceView({
                 </pre>
               </section>
               {fullRun.terminatedReason === "max_steps" ? (
-                <p role="status" style={{ margin: 0, color: "#b45309", fontSize: "0.85rem" }}>
+                <p role="status" style={{ margin: 0, color: "var(--oide-warning)", fontSize: "12.5px" }}>
                   Hinweis: Maximale Schrittzahl (2000) erreicht — Programm sicher angehalten.
                 </p>
               ) : null}
@@ -1267,13 +1326,14 @@ export function BlocksWorkspaceView({
           aria-label="Zeitreise-Steuerung für Blöcke"
           style={{
             display: "flex",
-            flexWrap: "wrap",
+            flexWrap: "nowrap",
             alignItems: "center",
             gap: "6px",
-            padding: "8px 10px",
+            padding: "6px 10px",
             borderTop: "1px solid var(--oide-border)",
             background: "var(--oide-surface-raised)",
-            fontSize: "0.82rem",
+            fontSize: "12px",
+            overflowX: "auto",
           }}
         >
           <button
@@ -1283,7 +1343,8 @@ export function BlocksWorkspaceView({
             disabled={activeStepIndex <= 0}
             onClick={() => setScrubStep(Math.max(0, activeStepIndex - 1))}
           >
-            ◀ Zurück
+            <StepBackIcon size={13} />
+            <span>Zurück</span>
           </button>
           <button
             type="button"
@@ -1294,7 +1355,8 @@ export function BlocksWorkspaceView({
               setScrubStep(Math.min(fullRun.trace.length - 1, activeStepIndex + 1))
             }
           >
-            Vor ▶
+            <span>Vor</span>
+            <StepForwardIcon size={13} />
           </button>
           <input
             type="range"
@@ -1304,10 +1366,10 @@ export function BlocksWorkspaceView({
             value={Math.max(0, activeStepIndex)}
             disabled={fullRun.trace.length === 0}
             onInput={(e) => setScrubStep(Number(e.currentTarget.value))}
-            style={{ flex: "1 1 120px" }}
+            style={{ flex: "1 1 100px", minWidth: "80px" }}
           />
-          <span class="oide-code" style={{ whiteSpace: "nowrap" }}>
-            Schritt {fullRun.trace.length === 0 ? 0 : activeStepIndex + 1} / {fullRun.trace.length}
+          <span class="oide-code" style={{ whiteSpace: "nowrap", color: "var(--oide-fg-muted)" }}>
+            {fullRun.trace.length === 0 ? 0 : activeStepIndex + 1} / {fullRun.trace.length}
           </span>
         </div>
       </div>

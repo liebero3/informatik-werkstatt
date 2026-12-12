@@ -21,7 +21,20 @@ import {
 } from "@oide/java-engine/stdlib";
 import type { HeapStats, RegisterVm, VmTrap } from "@oide/java-engine/vm";
 import { TurtleEngine } from "@oide/stage/core";
-import { CodeEditorCm6, type CodeEditorApi } from "@oide/ui";
+import {
+  CameraIcon,
+  CheckIcon,
+  CloseIcon,
+  CodeEditorCm6,
+  FlaskIcon,
+  HistoryIcon,
+  PlayIcon,
+  StageIcon,
+  StepBackIcon,
+  StepForwardIcon,
+  TerminalIcon,
+  type CodeEditorApi,
+} from "@oide/ui";
 import { StageViewport } from "../stage/StageViewport.js";
 import { JAVA_STARTER_EXAMPLES, type JavaStarterExampleId } from "./examples.js";
 import { HeapCameraView } from "./HeapCameraView.js";
@@ -60,6 +73,23 @@ function snapshotVm(vm: RegisterVm, functionNames: readonly string[]): DebugSnap
   };
 }
 
+function javaStatusLabelDe(status: string): string {
+  switch (status) {
+    case "idle":
+      return "Bereit";
+    case "ok":
+      return "Erfolgreich";
+    case "compile_error":
+      return "Kompilierfehler";
+    case "trap":
+      return "Laufzeitfehler";
+    case "step_limit":
+      return "Schrittlimit";
+    default:
+      return status;
+  }
+}
+
 /**
  * Interactive 100% client-side Java 21 IDE & Time-Travel Debugger (`@oide/edu-modules/java`).
  * Zero server round-trips, zero `'unsafe-eval'`, zero WASM.
@@ -73,7 +103,9 @@ export function JavaWorkspaceView({
 }: JavaWorkspaceViewProps) {
   const [activeTab, setActiveTab] = useState<JavaPanelTab>("console");
   const [selectedExample, setSelectedExample] = useState<string>("");
-  const [stdout, setStdout] = useState<string>("Bereit. Klicke auf „▶ Ausführen“ oder „🧪 JUnit-Tests“.");
+  const [stdout, setStdout] = useState<string>(
+    "Bereit. Klicke auf „Ausführen“ oder „JUnit“.",
+  );
   const [stderr, setStderr] = useState<string>("");
   const [diagnostics, setDiagnostics] = useState<readonly Diagnostic[]>([]);
   const [diagnosticsSource, setDiagnosticsSource] = useState<string | null>(null);
@@ -287,18 +319,20 @@ export function JavaWorkspaceView({
         color: "var(--oide-fg)",
       }}
     >
-      {/* Java Control Bar */}
+      {/* Java Control Bar — Compact Single Row */}
       <div
         role="toolbar"
         aria-label="Java-Steuerung"
         style={{
           display: "flex",
-          flexWrap: "wrap",
+          flexWrap: "nowrap",
           alignItems: "center",
-          gap: "8px",
-          padding: "8px 10px",
+          gap: "6px",
+          padding: "6px 10px",
           borderBottom: "1px solid var(--oide-border)",
           background: "var(--oide-surface-raised)",
+          overflowX: "auto",
+          minWidth: 0,
         }}
       >
         <button
@@ -306,7 +340,8 @@ export function JavaWorkspaceView({
           class="oide-btn oide-btn--primary oide-btn--compact"
           onClick={() => runJava(value, "fast")}
         >
-          ▶ Ausführen
+          <PlayIcon size={13} />
+          <span>Ausführen</span>
         </button>
 
         <button
@@ -314,7 +349,8 @@ export function JavaWorkspaceView({
           class="oide-btn oide-btn--compact"
           onClick={() => runTests(value)}
         >
-          🧪 JUnit-Tests
+          <FlaskIcon size={13} />
+          <span>JUnit</span>
         </button>
 
         <button
@@ -322,39 +358,36 @@ export function JavaWorkspaceView({
           class="oide-btn oide-btn--compact"
           onClick={() => runJava(value, "debug")}
         >
-          ⏪ Time-Travel (Debug)
+          <HistoryIcon size={13} />
+          <span>Debug</span>
         </button>
 
-        <label
+        <select
+          aria-label="Starter-Beispiel auswählen"
+          class="oide-select"
+          value={selectedExample}
+          onChange={(e) => handleSelectExample(e.currentTarget.value)}
           style={{
-            display: "inline-flex",
-            alignItems: "center",
-            gap: "6px",
-            fontSize: "0.85rem",
             marginLeft: "auto",
+            height: "28px",
+            fontSize: "12px",
+            maxWidth: "180px",
           }}
         >
-          <span>Starter-Beispiele:</span>
-          <select
-            aria-label="Starter-Beispiel auswählen"
-            value={selectedExample}
-            onChange={(e) => handleSelectExample(e.currentTarget.value)}
-          >
-            <option value="">— Beispiel laden —</option>
-            {JAVA_STARTER_EXAMPLES.map((ex) => (
-              <option key={ex.id} value={ex.id}>
-                {ex.labelDe}
-              </option>
-            ))}
-          </select>
-        </label>
+          <option value="">Beispiel laden…</option>
+          {JAVA_STARTER_EXAMPLES.map((ex) => (
+            <option key={ex.id} value={ex.id}>
+              {ex.labelDe}
+            </option>
+          ))}
+        </select>
       </div>
 
       {/* Main Split: Code Editor + Zone D Output/Stage/Tests/Time-Travel */}
       <div
         style={{
           display: "grid",
-          gridTemplateRows: "minmax(220px, 1fr) minmax(220px, 1fr)",
+          gridTemplateRows: "minmax(200px, 1fr) minmax(200px, 1fr)",
           flex: 1,
           minHeight: 0,
         }}
@@ -370,74 +403,122 @@ export function JavaWorkspaceView({
         </div>
 
         <div style={{ display: "flex", flexDirection: "column", minHeight: 0 }}>
-          {/* Zone D Tabs */}
+          {/* Zone D Single-Row Horizontal-Scrolling Apple-Style Segmented Tabs */}
           <div
-            role="tablist"
-            aria-label="Java-Ausgabebereiche"
             style={{
-              display: "flex",
-              gap: "4px",
               padding: "6px 10px",
               borderBottom: "1px solid var(--oide-border)",
               background: "var(--oide-surface-raised)",
-              flexWrap: "wrap",
+              overflowX: "auto",
+              minWidth: 0,
             }}
           >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "console"}
-              class={`oide-btn oide-btn--compact${activeTab === "console" ? " oide-btn--primary" : ""}`}
-              onClick={() => setActiveTab("console")}
+            <div
+              role="tablist"
+              aria-label="Java-Ausgabebereiche"
+              class="oide-segmented"
+              style={{ width: "max-content", minWidth: "100%" }}
             >
-              Konsole &amp; Diagnosen{userDiagnostics.length > 0 ? ` (${userDiagnostics.length})` : ""}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "stage"}
-              class={`oide-btn oide-btn--compact${activeTab === "stage" ? " oide-btn--primary" : ""}`}
-              onClick={() => setActiveTab("stage")}
-            >
-              Bühne (@oide/stage){hasStageOutput ? " ●" : ""}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "tests"}
-              class={`oide-btn oide-btn--compact${activeTab === "tests" ? " oide-btn--primary" : ""}`}
-              onClick={() => setActiveTab("tests")}
-            >
-              Tests (JUnit 5)
-              {junitReport !== null ? ` (${junitReport.passed}/${junitReport.total})` : ""}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "timetravel"}
-              class={`oide-btn oide-btn--compact${activeTab === "timetravel" ? " oide-btn--primary" : ""}`}
-              onClick={() => setActiveTab("timetravel")}
-            >
-              Time-Travel
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "camera"}
-              class={`oide-btn oide-btn--compact${activeTab === "camera" ? " oide-btn--primary" : ""}`}
-              onClick={() => setActiveTab("camera")}
-            >
-              Zeiger-Kamera{pointerIncidents.length > 0 ? ` (${pointerIncidents.length})` : ""}
-            </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "console"}
+                class="oide-tab"
+                style={{ flex: "1 0 auto" }}
+                onClick={() => setActiveTab("console")}
+              >
+                <TerminalIcon size={13} />
+                <span>
+                  Konsole{userDiagnostics.length > 0 ? ` (${userDiagnostics.length})` : ""}
+                </span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "stage"}
+                class="oide-tab"
+                style={{ flex: "1 0 auto" }}
+                onClick={() => setActiveTab("stage")}
+              >
+                <StageIcon size={13} />
+                <span>Bühne{hasStageOutput ? " •" : ""}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "tests"}
+                class="oide-tab"
+                style={{ flex: "1 0 auto" }}
+                onClick={() => setActiveTab("tests")}
+              >
+                <FlaskIcon size={13} />
+                <span>
+                  Tests
+                  {junitReport !== null ? ` (${junitReport.passed}/${junitReport.total})` : ""}
+                </span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "timetravel"}
+                class="oide-tab"
+                style={{ flex: "1 0 auto" }}
+                onClick={() => setActiveTab("timetravel")}
+              >
+                <HistoryIcon size={13} />
+                <span>Time-Travel</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "camera"}
+                class="oide-tab"
+                style={{ flex: "1 0 auto" }}
+                onClick={() => setActiveTab("camera")}
+              >
+                <CameraIcon size={13} />
+                <span>
+                  Zeiger-Kamera{pointerIncidents.length > 0 ? ` (${pointerIncidents.length})` : ""}
+                </span>
+              </button>
+            </div>
           </div>
 
           {/* Tab Panel Content */}
-          <div style={{ flex: 1, minHeight: 0, overflow: "auto", padding: activeTab === "stage" ? "0" : "10px" }}>
+          <div style={{ flex: 1, minHeight: 0, overflow: "auto", padding: activeTab === "stage" ? "0" : "12px" }}>
             {activeTab === "console" ? (
               <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-                <div style={{ fontSize: "0.8rem", opacity: 0.8 }}>
-                  Status: <strong>{exitStatus}</strong>
-                  {lastSteps > 0 ? ` · ${lastSteps.toLocaleString("de-DE")} VM-Schritte` : ""}
+                <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                  <span
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: "4px",
+                      padding: "2px 8px",
+                      borderRadius: "999px",
+                      fontSize: "11.5px",
+                      fontWeight: 600,
+                      background:
+                        exitStatus === "ok"
+                          ? "var(--oide-success-soft)"
+                          : exitStatus === "idle"
+                            ? "var(--oide-surface-subtle)"
+                            : "var(--oide-danger-soft)",
+                      color:
+                        exitStatus === "ok"
+                          ? "var(--oide-success)"
+                          : exitStatus === "idle"
+                            ? "var(--oide-fg-muted)"
+                            : "var(--oide-danger)",
+                    }}
+                  >
+                    {javaStatusLabelDe(exitStatus)}
+                  </span>
+                  {lastSteps > 0 ? (
+                    <span style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
+                      {lastSteps.toLocaleString("de-DE")} VM-Schritte
+                    </span>
+                  ) : null}
                 </div>
 
                 {stdout.length > 0 ? (
@@ -445,9 +526,12 @@ export function JavaWorkspaceView({
                     class="oide-code"
                     style={{
                       margin: 0,
-                      padding: "10px",
-                      borderRadius: "6px",
+                      padding: "10px 12px",
+                      borderRadius: "8px",
+                      border: "1px solid var(--oide-border)",
                       background: "var(--oide-surface-raised)",
+                      fontSize: "13px",
+                      lineHeight: 1.5,
                       whiteSpace: "pre-wrap",
                     }}
                   >
@@ -460,10 +544,12 @@ export function JavaWorkspaceView({
                     class="oide-code"
                     style={{
                       margin: 0,
-                      padding: "10px",
-                      borderRadius: "6px",
-                      background: "rgba(185, 28, 28, 0.1)",
-                      color: "#b91c1c",
+                      padding: "10px 12px",
+                      borderRadius: "8px",
+                      border: "1px solid var(--oide-danger)",
+                      background: "var(--oide-danger-soft)",
+                      color: "var(--oide-danger)",
+                      fontSize: "13px",
                       whiteSpace: "pre-wrap",
                     }}
                   >
@@ -475,10 +561,12 @@ export function JavaWorkspaceView({
                   <div
                     role="alert"
                     style={{
-                      padding: "10px",
-                      borderRadius: "6px",
-                      border: "1px solid #b91c1c",
-                      background: "rgba(185, 28, 28, 0.08)",
+                      padding: "10px 12px",
+                      borderRadius: "8px",
+                      border: "1px solid var(--oide-danger)",
+                      background: "var(--oide-danger-soft)",
+                      color: "var(--oide-danger)",
+                      fontSize: "13px",
                     }}
                   >
                     <strong>Laufzeitfehler ({trap.kind}):</strong> {trap.message}
@@ -489,10 +577,11 @@ export function JavaWorkspaceView({
                   <div
                     role="alert"
                     style={{
-                      padding: "10px",
-                      borderRadius: "6px",
-                      border: "1px solid #b45309",
-                      background: "rgba(180, 83, 9, 0.1)",
+                      padding: "10px 12px",
+                      borderRadius: "8px",
+                      border: "1px solid var(--oide-warning)",
+                      background: "var(--oide-warning-soft)",
+                      fontSize: "13px",
                     }}
                   >
                     <strong>Schrittlimit erreicht:</strong> Die Ausführung wurde nach{" "}
@@ -514,18 +603,19 @@ export function JavaWorkspaceView({
                           key={d.id}
                           style={{
                             padding: "8px 10px",
-                            borderRadius: "6px",
-                            border: `1px solid ${d.severity === "error" ? "#b91c1c" : "#b45309"}`,
+                            borderRadius: "8px",
+                            border: `1px solid ${d.severity === "error" ? "var(--oide-danger)" : "var(--oide-warning)"}`,
                             background:
                               d.severity === "error"
-                                ? "rgba(185, 28, 28, 0.06)"
-                                : "rgba(180, 83, 9, 0.06)",
+                                ? "var(--oide-danger-soft)"
+                                : "var(--oide-warning-soft)",
+                            fontSize: "13px",
                           }}
                         >
                           <div style={{ fontWeight: 600 }}>
                             [{d.code}] Zeile {d.lineCol.start.line}, Spalte {d.lineCol.start.column}: {d.headline}
                           </div>
-                          <div style={{ fontSize: "0.85rem", marginTop: "2px" }}>{d.message}</div>
+                          <div style={{ fontSize: "12.5px", marginTop: "2px" }}>{d.message}</div>
                           {matchingFixes.length > 0 && !readOnly && onChange ? (
                             <div style={{ display: "flex", flexWrap: "wrap", gap: "6px", marginTop: "6px" }}>
                               {matchingFixes.map((fix) => (
@@ -535,7 +625,8 @@ export function JavaWorkspaceView({
                                   class="oide-btn oide-btn--compact"
                                   onClick={() => handleApplyQuickFix(fix)}
                                 >
-                                  ✨ {fix.title}
+                                  <CheckIcon size={12} />
+                                  <span>{fix.title}</span>
                                 </button>
                               ))}
                             </div>
@@ -545,7 +636,7 @@ export function JavaWorkspaceView({
                     })}
                   </ul>
                 ) : liveLspInfo.inlayHints.length > 0 ? (
-                  <div style={{ fontSize: "0.78rem", opacity: 0.75 }}>
+                  <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
                     LSP aktiv: keine Fehler · {liveLspInfo.inlayHints.length} Typ-/Parameter-Hinweis(e) erkannt
                   </div>
                 ) : null}
@@ -556,8 +647,8 @@ export function JavaWorkspaceView({
               hasStageOutput ? (
                 <StageViewport packets={stagePackets} showDemoPicker={false} />
               ) : (
-                <div style={{ padding: "12px", fontSize: "0.9rem" }}>
-                  Noch keine Turtle-Grafik erzeugt. Starte z.&nbsp;B. das Beispiel{" "}
+                <div style={{ padding: "14px", fontSize: "13px", color: "var(--oide-fg-muted)" }}>
+                  Noch keine Turtle-Grafik erzeugt. Wähle oben ein Beispiel wie{" "}
                   <strong>Java Turtle Koch-Schneeflocke</strong> oder nutze{" "}
                   <code>Turtle t = new Turtle();</code> in deinem Code.
                 </div>
@@ -566,18 +657,20 @@ export function JavaWorkspaceView({
 
             {activeTab === "tests" ? (
               junitReport === null ? (
-                <div style={{ fontSize: "0.9rem" }}>
-                  Klicke oben auf <strong>🧪 JUnit-Tests</strong>, um alle <code>@Test</code>-Methoden isoliert auszuführen.
+                <div style={{ fontSize: "13px", color: "var(--oide-fg-muted)" }}>
+                  Klicke oben auf <strong>JUnit</strong>, um alle <code>@Test</code>-Methoden isoliert auszuführen.
                 </div>
               ) : !junitReport.compiled ? (
-                <div role="alert" style={{ color: "#b91c1c" }}>
-                  Kompilierung fehlgeschlagen ({junitReport.diagnostics.length} Diagnose(n)). Siehe Tab „Konsole &amp; Diagnosen“.
+                <div role="alert" style={{ color: "var(--oide-danger)", fontSize: "13px" }}>
+                  Kompilierung fehlgeschlagen ({junitReport.diagnostics.length} Diagnose(n)). Siehe Tab „Konsole“.
                 </div>
               ) : junitReport.total === 0 ? (
-                <div>Keine <code>@Test</code>-Methoden gefunden.</div>
+                <div style={{ fontSize: "13px", color: "var(--oide-fg-muted)" }}>
+                  Keine <code>@Test</code>-Methoden gefunden.
+                </div>
               ) : (
                 <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-                  <div style={{ fontWeight: 600 }}>
+                  <div style={{ fontWeight: 600, fontSize: "13px" }}>
                     Ergebnis: {junitReport.passed} / {junitReport.total} bestanden ({junitReport.durationMs} ms)
                   </div>
                   <ul style={{ listStyle: "none", padding: 0, margin: 0, display: "flex", flexDirection: "column", gap: "6px" }}>
@@ -588,16 +681,24 @@ export function JavaWorkspaceView({
                           key={`${tc.className}.${tc.methodName}`}
                           style={{
                             padding: "8px 10px",
-                            borderRadius: "6px",
-                            border: `1px solid ${ok ? "#15803d" : "#b91c1c"}`,
-                            background: ok ? "rgba(21, 128, 61, 0.08)" : "rgba(185, 28, 28, 0.08)",
+                            borderRadius: "8px",
+                            border: `1px solid ${ok ? "var(--oide-success)" : "var(--oide-danger)"}`,
+                            background: ok ? "var(--oide-success-soft)" : "var(--oide-danger-soft)",
                           }}
                         >
-                          <div style={{ fontWeight: 600 }}>
-                            {ok ? "✅" : tc.status === "failed" ? "❌" : "💥"} {tc.className}.{tc.methodName} ({tc.durationMs} ms)
+                          <div style={{ display: "flex", alignItems: "center", gap: "6px", fontWeight: 600, fontSize: "13px" }}>
+                            <span style={{ color: ok ? "var(--oide-success)" : "var(--oide-danger)", display: "inline-flex" }}>
+                              {ok ? <CheckIcon size={14} /> : <CloseIcon size={14} />}
+                            </span>
+                            <span>
+                              {tc.className}.{tc.methodName}
+                            </span>
+                            <span style={{ fontSize: "12px", color: "var(--oide-fg-muted)", fontWeight: 400 }}>
+                              ({tc.durationMs} ms)
+                            </span>
                           </div>
                           {tc.message ? (
-                            <div class="oide-code" style={{ fontSize: "0.85rem", marginTop: "4px" }}>
+                            <div class="oide-code" style={{ fontSize: "12.5px", marginTop: "4px" }}>
                               {tc.message}
                             </div>
                           ) : null}
@@ -611,19 +712,20 @@ export function JavaWorkspaceView({
 
             {activeTab === "timetravel" ? (
               debugSnap === null ? (
-                <div style={{ fontSize: "0.9rem" }}>
-                  Klicke oben auf <strong>⏪ Time-Travel (Debug)</strong>, um das Programm im Debug-Modus mit Delta-Ringbuffer auszuführen.
+                <div style={{ fontSize: "13px", color: "var(--oide-fg-muted)" }}>
+                  Klicke oben auf <strong>Debug</strong>, um das Programm im Time-Travel-Modus mit Delta-Ringbuffer auszuführen.
                 </div>
               ) : (
                 <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-                  <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
+                  <div style={{ display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" }}>
                     <button
                       type="button"
                       class="oide-btn oide-btn--compact"
                       onClick={handleStepBack}
                       disabled={debugSnap.stepsExecuted <= 0}
                     >
-                      ⏮ Schritt zurück
+                      <StepBackIcon size={13} />
+                      <span>Zurück</span>
                     </button>
                     <button
                       type="button"
@@ -631,39 +733,40 @@ export function JavaWorkspaceView({
                       onClick={handleStepForward}
                       disabled={debugSnap.halted || debugSnap.trap !== null}
                     >
-                      ⏭ Schritt vorwärts
+                      <StepForwardIcon size={13} />
+                      <span>Vorwärts</span>
                     </button>
-                    <span>
-                      Schritt: <strong>{debugSnap.stepsExecuted.toLocaleString("de-DE")}</strong> · Funktion:{" "}
-                      <code>{debugSnap.functionName}</code> (PC {debugSnap.pc}) · Aufruftiefe:{" "}
-                      <strong>{debugSnap.callDepth}</strong>
+                    <span style={{ fontSize: "12.5px", color: "var(--oide-fg-muted)" }}>
+                      Schritt <strong style={{ color: "var(--oide-fg)" }}>{debugSnap.stepsExecuted.toLocaleString("de-DE")}</strong> ·{" "}
+                      <code>{debugSnap.functionName}</code> (PC {debugSnap.pc}) · Tiefe{" "}
+                      <strong style={{ color: "var(--oide-fg)" }}>{debugSnap.callDepth}</strong>
                     </span>
                   </div>
 
                   <div
                     style={{
                       display: "grid",
-                      gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))",
                       gap: "8px",
                     }}
                   >
-                    <div style={{ padding: "8px", borderRadius: "6px", border: "1px solid var(--oide-border)" }}>
-                      <div style={{ fontSize: "0.75rem", opacity: 0.75 }}>Lebende Heap-Objekte</div>
-                      <div style={{ fontSize: "1.1rem", fontWeight: 700 }}>{debugSnap.heapStats.liveObjects}</div>
+                    <div style={{ padding: "10px", borderRadius: "8px", border: "1px solid var(--oide-border)", background: "var(--oide-surface-raised)" }}>
+                      <div style={{ fontSize: "11.5px", color: "var(--oide-fg-muted)" }}>Lebende Heap-Objekte</div>
+                      <div style={{ fontSize: "18px", fontWeight: 700, marginTop: "2px" }}>{debugSnap.heapStats.liveObjects}</div>
                     </div>
-                    <div style={{ padding: "8px", borderRadius: "6px", border: "1px solid var(--oide-border)" }}>
-                      <div style={{ fontSize: "0.75rem", opacity: 0.75 }}>Belegte Heap-Bytes</div>
-                      <div style={{ fontSize: "1.1rem", fontWeight: 700 }}>
+                    <div style={{ padding: "10px", borderRadius: "8px", border: "1px solid var(--oide-border)", background: "var(--oide-surface-raised)" }}>
+                      <div style={{ fontSize: "11.5px", color: "var(--oide-fg-muted)" }}>Belegte Heap-Bytes</div>
+                      <div style={{ fontSize: "18px", fontWeight: 700, marginTop: "2px" }}>
                         {debugSnap.heapStats.allocatedBytes.toLocaleString("de-DE")} B
                       </div>
                     </div>
-                    <div style={{ padding: "8px", borderRadius: "6px", border: "1px solid var(--oide-border)" }}>
-                      <div style={{ fontSize: "0.75rem", opacity: 0.75 }}>Allokationen gesamt</div>
-                      <div style={{ fontSize: "1.1rem", fontWeight: 700 }}>{debugSnap.heapStats.totalAllocations}</div>
+                    <div style={{ padding: "10px", borderRadius: "8px", border: "1px solid var(--oide-border)", background: "var(--oide-surface-raised)" }}>
+                      <div style={{ fontSize: "11.5px", color: "var(--oide-fg-muted)" }}>Allokationen gesamt</div>
+                      <div style={{ fontSize: "18px", fontWeight: 700, marginTop: "2px" }}>{debugSnap.heapStats.totalAllocations}</div>
                     </div>
-                    <div style={{ padding: "8px", borderRadius: "6px", border: "1px solid var(--oide-border)" }}>
-                      <div style={{ fontSize: "0.75rem", opacity: 0.75 }}>GC-Zyklen / Tombstones</div>
-                      <div style={{ fontSize: "1.1rem", fontWeight: 700 }}>
+                    <div style={{ padding: "10px", borderRadius: "8px", border: "1px solid var(--oide-border)", background: "var(--oide-surface-raised)" }}>
+                      <div style={{ fontSize: "11.5px", color: "var(--oide-fg-muted)" }}>GC-Zyklen / Tombstones</div>
+                      <div style={{ fontSize: "18px", fontWeight: 700, marginTop: "2px" }}>
                         {debugSnap.heapStats.gcCycles} / {debugSnap.heapStats.tombstoneCount}
                       </div>
                     </div>
