@@ -20,6 +20,10 @@
     "./java": {
       "types": "./dist/java/index.d.ts",
       "import": "./dist/java/index.js"
+    },
+    "./automata": {
+      "types": "./dist/automata/index.d.ts",
+      "import": "./dist/automata/index.js"
     }
   },
   "scripts": {

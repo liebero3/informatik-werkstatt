@@ -46,6 +46,13 @@ import {
   type SqlExecuteResponse,
 } from "@oide/edu-modules/sql";
 import { JavaWorkspaceView } from "@oide/edu-modules/java";
+import {
+  AutomataWorkspaceView,
+  createEmptyAutomatonDocument,
+  hasAutomatonOptOut,
+  serializeAutomatonDocument,
+  setAutomatonOptOut,
+} from "@oide/edu-modules/automata";
 import { StageViewport } from "@oide/edu-modules/stage";
 import "@oide/ui/styles/tokens.css";
 import "@oide/ui/styles/workbench.css";
@@ -72,6 +79,10 @@ WHERE u.grade_level = 'Q1'
 GROUP BY u.username
 ORDER BY likes DESC;
 `;
+
+const DEFAULT_AUTOMATA_SOURCE = serializeAutomatonDocument(
+  createEmptyAutomatonDocument("dfa"),
+);
 
 const DEFAULT_TASK_MARKDOWN = `# Informatik-Werkstatt
 
@@ -414,7 +425,9 @@ function IdeApp() {
       const optOutDetected =
         moduleKind === "struktogramm"
           ? hasStruktogrammOptOut(nextValue)
-          : nextValue.split("\n")[0]?.trim() === BEAMER_OPT_OUT_MARKER;
+          : moduleKind === "automata"
+            ? hasAutomatonOptOut(nextValue)
+            : nextValue.split("\n")[0]?.trim() === BEAMER_OPT_OUT_MARKER;
       setBeamerOptOut(optOutDetected);
 
       if (activeWorkspace !== null && activeFile !== null) {
@@ -430,7 +443,9 @@ function IdeApp() {
     const updated =
       moduleKind === "struktogramm"
         ? setStruktogrammOptOut(source, next)
-        : toggleBeamerOptOutComment(source, next);
+        : moduleKind === "automata"
+          ? setAutomatonOptOut(source, next)
+          : toggleBeamerOptOutComment(source, next);
 
     setBeamerOptOut(next);
     setSource(updated);
@@ -581,6 +596,46 @@ function IdeApp() {
             onEditorReady={(api) => {
               editorApiRef.current = api;
             }}
+          />
+        ),
+        InspectorTabs: [
+          {
+            id: "task",
+            labelDe: "Aufgabe",
+            render: () => (
+              <div style={{ padding: "12px" }}>
+                <SafeMarkdown markdown={DEFAULT_TASK_MARKDOWN} />
+              </div>
+            ),
+          },
+          {
+            id: "console",
+            labelDe: "Konsole",
+            render: () => (
+              <pre
+                class="oide-code"
+                style={{ margin: 0, padding: "12px", whiteSpace: "pre-wrap" }}
+              >
+                {consoleOutput}
+              </pre>
+            ),
+          },
+        ],
+      };
+    }
+
+    if (moduleKind === "automata") {
+      return {
+        id: "workbench-automata",
+        kind: "automata",
+        title: activeWorkspace?.title ?? "Automaten & Reguläre Grammatiken (Q1/Q2)",
+        toolbarActions,
+        PrimaryView: () => (
+          <AutomataWorkspaceView
+            source={source}
+            theme={theme}
+            readOnly={activeWorkspace?.frozen === true}
+            onChange={handleContentChange}
           />
         ),
         InspectorTabs: [
@@ -884,6 +939,19 @@ function IdeApp() {
           >
             SQL (Instahub)
           </button>
+          <button
+            type="button"
+            class={`oide-btn oide-btn--compact${moduleKind === "automata" && activeWorkspace === null ? " oide-btn--primary" : ""}`}
+            onClick={() => {
+              setActiveWorkspace(null);
+              setActiveFile(null);
+              setModuleKind("automata");
+              setActiveFilePath("automaton.json");
+              setSource(DEFAULT_AUTOMATA_SOURCE);
+            }}
+          >
+            Automaten (Q1/Q2)
+          </button>
         </div>
       </section>
 
@@ -960,7 +1028,7 @@ function IdeApp() {
       <CodeSymbolBar
         keyboardInsetPx={viewport.keyboardInsetPx}
         hasNativeAccessoryBar={nativeHost.isAvailable()}
-        enabled={config.showCodeSymbolBar && moduleKind !== "struktogramm"}
+        enabled={config.showCodeSymbolBar && moduleKind !== "struktogramm" && moduleKind !== "automata"}
         onInsertSymbol={(text) => editorApiRef.current?.insertText(text)}
       />
 
