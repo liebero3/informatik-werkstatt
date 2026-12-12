@@ -1,3 +1,5 @@
+/// <reference types="node" />
+import { readFileSync } from "node:fs";
 import type { VNode } from "preact";
 import { describe, expect, it } from "vitest";
 import {
@@ -201,5 +203,24 @@ describe("Crisp Monochrome Inline SVG Icons", () => {
     expect(props["height"]).toBe(20);
     expect(props["stroke-width"]).toBe(2);
     expect(props["class"]).toBe("oide-icon custom-icon");
+  });
+});
+
+describe("workbench.css mobile viewport containment", () => {
+  it("enforces horizontal containment on .oide-pane-content and its direct children", () => {
+    const css = readFileSync(new URL("./styles/workbench.css", import.meta.url), "utf8");
+    const paneContentMatch = css.match(/\.oide-pane-content\s*\{([^}]*)\}/);
+    expect(paneContentMatch).not.toBeNull();
+    const paneContentBlock = paneContentMatch![1]!;
+    expect(paneContentBlock).toContain("min-width: 0;");
+    expect(paneContentBlock).toContain("max-width: 100%;");
+    expect(paneContentBlock).toContain("overflow-x: hidden;");
+    expect(paneContentBlock).toContain("overflow-y: auto;");
+
+    const directChildMatch = css.match(/\.oide-pane-content\s*>\s*\*\s*\{([^}]*)\}/);
+    expect(directChildMatch).not.toBeNull();
+    const directChildBlock = directChildMatch![1]!;
+    expect(directChildBlock).toContain("min-width: 0;");
+    expect(directChildBlock).toContain("max-width: 100%;");
   });
 });

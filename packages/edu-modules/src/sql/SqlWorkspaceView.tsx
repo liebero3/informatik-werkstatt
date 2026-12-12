@@ -125,25 +125,28 @@ export function SqlWorkspaceView({
         display: "flex",
         flexDirection: "column",
         height: "100%",
+        width: "100%",
         minHeight: 0,
+        minWidth: 0,
+        maxWidth: "100%",
         background: "var(--oide-surface)",
         color: "var(--oide-fg)",
       }}
     >
-      {/* SQL Control Bar — Compact Single Row */}
+      {/* SQL Control Bar — Responsive Wrap on Narrow Viewports */}
       <div
         role="toolbar"
         aria-label="SQL-Steuerung"
         style={{
           display: "flex",
-          flexWrap: "nowrap",
+          flexWrap: "wrap",
           alignItems: "center",
           gap: "6px",
           padding: "6px 10px",
           borderBottom: "1px solid var(--oide-border)",
           background: "var(--oide-surface-raised)",
-          overflowX: "auto",
           minWidth: 0,
+          maxWidth: "100%",
         }}
       >
         <button
@@ -186,6 +189,8 @@ export function SqlWorkspaceView({
         style={{
           flex: "0 0 42%",
           minHeight: "140px",
+          minWidth: 0,
+          maxWidth: "100%",
           borderBottom: "1px solid var(--oide-border)",
           overflow: "hidden",
           display: "flex",
@@ -213,7 +218,10 @@ export function SqlWorkspaceView({
             borderBottom: "1px solid var(--oide-border)",
             background: "var(--oide-warning-soft)",
             maxHeight: "110px",
+            minWidth: 0,
+            maxWidth: "100%",
             overflow: "auto",
+            overflowWrap: "anywhere",
             display: "flex",
             flexDirection: "column",
             gap: "4px",
@@ -242,6 +250,7 @@ export function SqlWorkspaceView({
           background: "var(--oide-surface-raised)",
           overflowX: "auto",
           minWidth: 0,
+          maxWidth: "100%",
         }}
       >
         <div
@@ -273,9 +282,9 @@ export function SqlWorkspaceView({
       </div>
 
       {/* Tab Content */}
-      <div style={{ flex: "1 1 auto", minHeight: 0, overflow: "auto" }}>
+      <div style={{ flex: "1 1 auto", minHeight: 0, minWidth: 0, maxWidth: "100%", overflow: "auto" }}>
         {activeTab === "result" ? (
-          <div style={{ padding: "12px" }}>
+          <div style={{ padding: "12px", minWidth: 0, maxWidth: "100%" }}>
             {networkError !== null ? (
               <div
                 role="alert"
@@ -286,6 +295,9 @@ export function SqlWorkspaceView({
                   color: "var(--oide-danger)",
                   marginBottom: "8px",
                   fontSize: "0.85rem",
+                  overflowWrap: "anywhere",
+                  minWidth: 0,
+                  maxWidth: "100%",
                 }}
               >
                 {networkError}
@@ -303,6 +315,9 @@ export function SqlWorkspaceView({
                   marginBottom: "8px",
                   fontFamily: "var(--oide-font-mono, monospace)",
                   fontSize: "0.85rem",
+                  overflowWrap: "anywhere",
+                  minWidth: 0,
+                  maxWidth: "100%",
                 }}
               >
                 {response.result.error}
@@ -322,6 +337,8 @@ export function SqlWorkspaceView({
                 <div
                   style={{
                     overflowX: "auto",
+                    minWidth: 0,
+                    maxWidth: "100%",
                     border: "1px solid var(--oide-border)",
                     borderRadius: "8px",
                   }}

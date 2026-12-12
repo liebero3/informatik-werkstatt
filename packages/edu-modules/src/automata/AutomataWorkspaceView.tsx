@@ -571,6 +571,9 @@ export function AutomataWorkspaceView({
         display: "flex",
         flexDirection: "column",
         height: "100%",
+        width: "100%",
+        minWidth: 0,
+        maxWidth: "100%",
         gap: "8px",
         padding: "8px",
         overflow: "hidden",
@@ -591,6 +594,7 @@ export function AutomataWorkspaceView({
           borderRadius: "8px",
           overflowX: "auto",
           minWidth: 0,
+          maxWidth: "100%",
         }}
       >
         <div
@@ -758,6 +762,8 @@ export function AutomataWorkspaceView({
           gap: "8px",
           flex: 1,
           minHeight: 0,
+          minWidth: 0,
+          maxWidth: "100%",
           overflow: "auto",
         }}
       >
@@ -767,6 +773,8 @@ export function AutomataWorkspaceView({
             display: "flex",
             flexDirection: "column",
             minHeight: 0,
+            minWidth: 0,
+            maxWidth: "100%",
             border: "1px solid var(--oide-border)",
             borderRadius: "var(--oide-radius-sm)",
             background: "var(--oide-surface)",
@@ -1034,6 +1042,9 @@ export function AutomataWorkspaceView({
               style={{
                 maxHeight: "96px",
                 overflowY: "auto",
+                overflowWrap: "anywhere",
+                minWidth: 0,
+                maxWidth: "100%",
                 padding: "6px 8px",
                 borderTop: "1px solid var(--oide-border)",
                 background: "var(--oide-surface-sunken)",
@@ -1060,6 +1071,8 @@ export function AutomataWorkspaceView({
             display: "flex",
             flexDirection: "column",
             minHeight: 0,
+            minWidth: 0,
+            maxWidth: "100%",
             border: "1px solid var(--oide-border)",
             borderRadius: "var(--oide-radius-sm)",
             background: "var(--oide-surface)",
@@ -1073,6 +1086,7 @@ export function AutomataWorkspaceView({
               borderBottom: "1px solid var(--oide-border)",
               overflowX: "auto",
               minWidth: 0,
+              maxWidth: "100%",
             }}
           >
             <div
@@ -1104,7 +1118,18 @@ export function AutomataWorkspaceView({
             </div>
           </div>
 
-          <div style={{ flex: 1, overflowY: "auto", padding: "12px", display: "flex", flexDirection: "column", gap: "10px" }}>
+          <div
+            style={{
+              flex: 1,
+              minWidth: 0,
+              maxWidth: "100%",
+              overflowY: "auto",
+              padding: "12px",
+              display: "flex",
+              flexDirection: "column",
+              gap: "10px",
+            }}
+          >
             {/* TAB 1: Word Simulator */}
             {activeTab === "simulator" ? (
               <>
@@ -1164,7 +1189,17 @@ export function AutomataWorkspaceView({
                 </div>
 
                 {/* Step controls */}
-                <div style={{ display: "flex", gap: "4px", flexWrap: "nowrap", alignItems: "center", overflowX: "auto" }}>
+                <div
+                  style={{
+                    display: "flex",
+                    gap: "4px",
+                    flexWrap: "nowrap",
+                    alignItems: "center",
+                    overflowX: "auto",
+                    minWidth: 0,
+                    maxWidth: "100%",
+                  }}
+                >
                   <button
                     type="button"
                     class="oide-btn oide-btn--compact oide-btn--icon"
@@ -1311,7 +1346,7 @@ export function AutomataWorkspaceView({
 
             {/* TAB 2: Transition Table (δ) */}
             {activeTab === "table" ? (
-              <div style={{ overflowX: "auto" }}>
+              <div style={{ overflowX: "auto", minWidth: 0, maxWidth: "100%" }}>
                 <table
                   style={{
                     width: "100%",
