@@ -57,6 +57,8 @@ export const OpCode = {
   LNEG: 35,
   I2L: 36,
   L2I: 37,
+  LAND: 38,
+  LOR: 39,
 
   // 64-bit double arithmetic
   DADD: 40,
@@ -66,6 +68,9 @@ export const OpCode = {
   DNEG: 44,
   I2D: 45,
   D2I: 46,
+  DREM: 47,
+  L2D: 48,
+  D2L: 49,
 
   // Fused comparisons & jumps
   JMP: 50,
@@ -79,6 +84,12 @@ export const OpCode = {
   JMP_REF_NE: 58,
   JMP_DLT: 59,
   JMP_DLE: 60,
+  LCMP: 61,
+  DCMP: 62,
+  LXOR: 63,
+  LSHL: 64,
+  LSHR: 65,
+  LUSHR: 66,
 
   // Heap objects & arrays
   NEW_OBJ: 70,
@@ -94,6 +105,11 @@ export const OpCode = {
   DASTORE: 80,
   AALOAD: 81,
   AASTORE: 82,
+  GET_CLASS_ID: 83,
+  NEW_LONG_ARRAY: 84,
+  LALOAD: 85,
+  LASTORE: 86,
+  GET_HEAP_TAG: 87,
 
   // Functions & host calls
   CALL: 90,
@@ -609,10 +625,15 @@ export function verifyProgram(program: CompiledProgram): VerificationResult {
         case OpCode.DNEG:
         case OpCode.I2D:
         case OpCode.D2I:
+        case OpCode.L2D:
+        case OpCode.D2L:
         case OpCode.NEW_INT_ARRAY:
         case OpCode.NEW_DOUBLE_ARRAY:
         case OpCode.NEW_REF_ARRAY:
+        case OpCode.NEW_LONG_ARRAY:
         case OpCode.ARRAY_LEN:
+        case OpCode.GET_CLASS_ID:
+        case OpCode.GET_HEAP_TAG:
           checkReg(pc, a, "a");
           checkReg(pc, b, "b");
           break;
@@ -651,16 +672,27 @@ export function verifyProgram(program: CompiledProgram): VerificationResult {
         case OpCode.LMUL:
         case OpCode.LDIV:
         case OpCode.LREM:
+        case OpCode.LAND:
+        case OpCode.LOR:
+        case OpCode.LXOR:
+        case OpCode.LSHL:
+        case OpCode.LSHR:
+        case OpCode.LUSHR:
         case OpCode.DADD:
         case OpCode.DSUB:
         case OpCode.DMUL:
         case OpCode.DDIV:
+        case OpCode.DREM:
+        case OpCode.LCMP:
+        case OpCode.DCMP:
         case OpCode.IALOAD:
         case OpCode.IASTORE:
         case OpCode.DALOAD:
         case OpCode.DASTORE:
         case OpCode.AALOAD:
         case OpCode.AASTORE:
+        case OpCode.LALOAD:
+        case OpCode.LASTORE:
           checkReg(pc, a, "a");
           checkReg(pc, b, "b");
           checkReg(pc, c, "c");

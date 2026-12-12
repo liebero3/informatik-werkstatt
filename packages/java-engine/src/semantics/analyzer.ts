@@ -1,0 +1,2826 @@
+/**
+ * 2-Phase Clean-Room Java 21 Semantic Analyzer (`@oide/java-engine/semantics`).
+ *
+ * Phase 1: Workspace Declaration Index (classes, fields, constructors, methods,
+ *          inheritance hierarchy, 3-color cycle detection, default constructors).
+ * Phase 2: Method Body Typechecking, Overload Resolution, Lexical Scoping,
+ *          `var` inference, Definite Return CFG, `final` mutation & loop checks.
+ *
+ * Clean-room MIT implementation. Zero external dependencies, zero DOM types,
+ * zero `node:*` imports.
+ */
+
+import type {
+  CompilationUnitMode,
+  Diagnostic,
+  FileUri,
+  JavaWorkspaceConfig,
+  LineIndex,
+  TextSpan,
+} from "../contracts/index.js";
+import {
+  parseJava,
+  SyntaxKind,
+  SyntaxNode,
+  SyntaxToken,
+  TokenKind,
+  type ParseResult,
+} from "../syntax/index.js";
+import {
+  diagBreakContinueOutsideLoop,
+  diagCyclicInheritance,
+  diagDuplicateDeclaration,
+  diagFinalMutation,
+  diagMissingReturn,
+  diagOverloadAmbiguous,
+  diagStringEqualityWarning,
+  diagTypeMismatch,
+  diagUnresolvedSymbol,
+} from "./diagnostics.js";
+import {
+  binaryNumericPromotion,
+  canCast,
+  isAssignable,
+  isBooleanType,
+  isErrorType,
+  isIntegralType,
+  isNumericType,
+  isParamsApplicable,
+  isParamsMoreSpecific,
+  isReferenceType,
+  isStringType,
+  isVoidType,
+  makeArrayType,
+  makeClassType,
+  TYPE_BOOLEAN,
+  TYPE_CHAR,
+  TYPE_DOUBLE,
+  TYPE_ERROR,
+  TYPE_INT,
+  TYPE_LONG,
+  TYPE_NULL,
+  TYPE_OBJECT,
+  TYPE_STRING,
+  TYPE_VOID,
+  typesEqual,
+  typeToString,
+  unaryNumericPromotion,
+  type JavaType,
+} from "./types.js";
+
+// ---------------------------------------------------------------------------
+// Public Semantic Model Data Structures
+// ---------------------------------------------------------------------------
+
+export interface SourceFileInput {
+  readonly uri: FileUri;
+  readonly source: string;
+}
+
+export interface AnalyzeOptions {
+  readonly config?: Partial<JavaWorkspaceConfig>;
+  readonly compilationMode?: CompilationUnitMode;
+}
+
+export interface ParsedFileUnit {
+  readonly uri: FileUri;
+  readonly parseResult: ParseResult;
+}
+
+export interface ParameterSymbol {
+  readonly name: string;
+  readonly type: JavaType;
+  readonly isFinal: boolean;
+  readonly span: TextSpan;
+}
+
+export interface FieldSymbol {
+  readonly className: string;
+  readonly name: string;
+  readonly type: JavaType;
+  readonly isStatic: boolean;
+  readonly isFinal: boolean;
+  readonly uri: FileUri;
+  readonly nodeId: number;
+  readonly span: TextSpan;
+  readonly initializerNode: SyntaxNode | null;
+}
+
+export interface ConstructorSymbol {
+  readonly id: string;
+  readonly className: string;
+  readonly params: readonly ParameterSymbol[];
+  readonly isSynthetic: boolean;
+  readonly uri: FileUri;
+  readonly nodeId: number;
+  readonly span: TextSpan;
+  readonly bodyNode: SyntaxNode | null;
+}
+
+export interface MethodSymbol {
+  readonly id: string;
+  readonly className: string;
+  readonly name: string;
+  readonly returnType: JavaType;
+  readonly params: readonly ParameterSymbol[];
+  readonly isStatic: boolean;
+  readonly uri: FileUri;
+  readonly nodeId: number;
+  readonly span: TextSpan;
+  readonly bodyNode: SyntaxNode | null;
+}
+
+export interface ClassSymbol {
+  readonly name: string;
+  readonly superClassName: string | null;
+  readonly isCompactImplicit: boolean;
+  readonly uri: FileUri;
+  readonly nodeId: number;
+  readonly span: TextSpan;
+  readonly fields: Map<string, FieldSymbol>;
+  readonly constructors: ConstructorSymbol[];
+  readonly methods: MethodSymbol[];
+  /** True if this class participates in an inheritance cycle. */
+  hasCyclicInheritance: boolean;
+}
+
+export interface LocalVarSymbol {
+  readonly name: string;
+  readonly type: JavaType;
+  readonly isFinal: boolean;
+  readonly declNodeId: number;
+  readonly span: TextSpan;
+}
+
+export type BuiltinCallKind =
+  | "System.out.println"
+  | "System.out.print"
+  | "IO.println"
+  | "IO.print"
+  | "String.length"
+  | "String.charAt"
+  | "String.substring1"
+  | "String.substring2"
+  | "String.equals"
+  | "String.indexOf1"
+  | "String.indexOf2"
+  | "String.toUpperCase"
+  | "String.toLowerCase"
+  | "String.trim"
+  | "String.contains"
+  | "String.startsWith"
+  | "String.endsWith"
+  | "String.isEmpty"
+  | "String.compareTo"
+  | "String.replace"
+  | "String.concat"
+  | "String.valueOf"
+  | "Math.abs"
+  | "Math.min"
+  | "Math.max"
+  | "Math.sqrt"
+  | "Math.pow"
+  | "Math.floor"
+  | "Math.ceil"
+  | "Math.round"
+  | "Math.sin"
+  | "Math.cos"
+  | "Integer.parseInt"
+  | "Integer.toString"
+  | "Double.parseDouble"
+  | "Double.isNaN"
+  | "Double.isInfinite"
+  | "Object.equals"
+  | "Object.toString";
+
+export type ResolvedSymbol =
+  | { readonly kind: "local"; readonly symbol: LocalVarSymbol }
+  | { readonly kind: "field"; readonly symbol: FieldSymbol }
+  | { readonly kind: "static_const"; readonly name: string; readonly type: JavaType; readonly value: number | bigint }
+  | { readonly kind: "array_length" }
+  | { readonly kind: "method"; readonly symbol: MethodSymbol; readonly isSuperCall: boolean }
+  | { readonly kind: "builtin_call"; readonly builtin: BuiltinCallKind; readonly argTypes: readonly JavaType[]; readonly returnType: JavaType }
+  | { readonly kind: "constructor"; readonly symbol: ConstructorSymbol }
+  | { readonly kind: "ctor_chain"; readonly kindName: "this" | "super"; readonly symbol: ConstructorSymbol | null }
+  | { readonly kind: "class_ref"; readonly className: string }
+  | { readonly kind: "system_out" }
+  | { readonly kind: "builtin_class"; readonly className: "System" | "IO" | "Math" | "Integer" | "Long" | "Double" | "String" | "Object" };
+
+export interface SemanticModel {
+  readonly files: readonly ParsedFileUnit[];
+  readonly classes: ReadonlyMap<string, ClassSymbol>;
+  readonly exprTypes: ReadonlyMap<string, JavaType>;
+  readonly resolvedSymbols: ReadonlyMap<string, ResolvedSymbol>;
+  readonly diagnostics: readonly Diagnostic[];
+  readonly hasErrors: boolean;
+  readonly compilationMode: CompilationUnitMode;
+  /** Helper to build the lookup key for any `(uri, nodeId)`. */
+  nodeKey(uri: FileUri, nodeId: number): string;
+  /** True if `subClassName` is equal to or inherits from `superClassName`. */
+  isSubtype(subClassName: string, superClassName: string): boolean;
+}
+
+export function makeNodeKey(uri: FileUri, nodeId: number): string {
+  return `${uri}#${nodeId}`;
+}
+
+// ---------------------------------------------------------------------------
+// CST Inspection Helpers
+// ---------------------------------------------------------------------------
+
+function hasModifier(node: SyntaxNode, keyword: TokenKind): boolean {
+  for (const child of node.children()) {
+    if (child.kind === SyntaxKind.ModifierList) {
+      for (const tok of child.tokens()) {
+        if (tok.kind === keyword) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function findDirectToken(node: SyntaxNode, kind: TokenKind): SyntaxToken | null {
+  for (const tok of node.tokens()) {
+    if (tok.kind === kind) return tok;
+  }
+  return null;
+}
+
+function findDirectChild(node: SyntaxNode, kind: SyntaxKind): SyntaxNode | null {
+  for (const child of node.children()) {
+    if (child.kind === kind) return child;
+  }
+  return null;
+}
+
+function countTrailingArrayBrackets(node: SyntaxNode): number {
+  let count = 0;
+  const toks = node.tokens();
+  for (let i = 0; i + 1 < toks.length; i++) {
+    if (toks[i]!.kind === TokenKind.LBracket && toks[i + 1]!.kind === TokenKind.RBracket) {
+      count++;
+      i++;
+    }
+  }
+  return count;
+}
+
+function isTypeNodeKind(kind: SyntaxKind): boolean {
+  return (
+    kind === SyntaxKind.PrimitiveType ||
+    kind === SyntaxKind.TypeReference ||
+    kind === SyntaxKind.ArrayType
+  );
+}
+
+function methodSignatureKey(name: string, params: readonly ParameterSymbol[]): string {
+  return `${name}(${params.map((p) => typeToString(p.type)).join(",")})`;
+}
+
+// ---------------------------------------------------------------------------
+// Lexical Scope Chain
+// ---------------------------------------------------------------------------
+
+class LexicalScope {
+  readonly parent: LexicalScope | null;
+  readonly vars = new Map<string, LocalVarSymbol>();
+
+  constructor(parent: LexicalScope | null) {
+    this.parent = parent;
+  }
+
+  lookup(name: string): LocalVarSymbol | null {
+    let cur: LexicalScope | null = this;
+    while (cur !== null) {
+      const found = cur.vars.get(name);
+      if (found !== undefined) return found;
+      cur = cur.parent;
+    }
+    return null;
+  }
+
+  hasInChain(name: string): boolean {
+    return this.lookup(name) !== null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in Types & Methods Table
+// ---------------------------------------------------------------------------
+
+interface BuiltinMethodSpec {
+  readonly builtin: BuiltinCallKind;
+  readonly params: readonly JavaType[];
+  readonly returnType: JavaType;
+}
+
+const STRING_METHODS: Readonly<Record<string, readonly BuiltinMethodSpec[]>> = {
+  length: [{ builtin: "String.length", params: [], returnType: TYPE_INT }],
+  charAt: [{ builtin: "String.charAt", params: [TYPE_INT], returnType: TYPE_CHAR }],
+  substring: [
+    { builtin: "String.substring1", params: [TYPE_INT], returnType: TYPE_STRING },
+    { builtin: "String.substring2", params: [TYPE_INT, TYPE_INT], returnType: TYPE_STRING },
+  ],
+  equals: [{ builtin: "String.equals", params: [TYPE_OBJECT], returnType: TYPE_BOOLEAN }],
+  indexOf: [
+    { builtin: "String.indexOf1", params: [TYPE_STRING], returnType: TYPE_INT },
+    { builtin: "String.indexOf2", params: [TYPE_STRING, TYPE_INT], returnType: TYPE_INT },
+  ],
+  toUpperCase: [{ builtin: "String.toUpperCase", params: [], returnType: TYPE_STRING }],
+  toLowerCase: [{ builtin: "String.toLowerCase", params: [], returnType: TYPE_STRING }],
+  trim: [{ builtin: "String.trim", params: [], returnType: TYPE_STRING }],
+  contains: [{ builtin: "String.contains", params: [TYPE_STRING], returnType: TYPE_BOOLEAN }],
+  startsWith: [{ builtin: "String.startsWith", params: [TYPE_STRING], returnType: TYPE_BOOLEAN }],
+  endsWith: [{ builtin: "String.endsWith", params: [TYPE_STRING], returnType: TYPE_BOOLEAN }],
+  isEmpty: [{ builtin: "String.isEmpty", params: [], returnType: TYPE_BOOLEAN }],
+  compareTo: [{ builtin: "String.compareTo", params: [TYPE_STRING], returnType: TYPE_INT }],
+  replace: [{ builtin: "String.replace", params: [TYPE_STRING, TYPE_STRING], returnType: TYPE_STRING }],
+  concat: [{ builtin: "String.concat", params: [TYPE_STRING], returnType: TYPE_STRING }],
+  toString: [{ builtin: "Object.toString" as const, params: [], returnType: TYPE_STRING }],
+};
+
+const MATH_METHODS: Readonly<Record<string, readonly BuiltinMethodSpec[]>> = {
+  abs: [
+    { builtin: "Math.abs", params: [TYPE_INT], returnType: TYPE_INT },
+    { builtin: "Math.abs", params: [TYPE_LONG], returnType: TYPE_LONG },
+    { builtin: "Math.abs", params: [TYPE_DOUBLE], returnType: TYPE_DOUBLE },
+  ],
+  min: [
+    { builtin: "Math.min", params: [TYPE_INT, TYPE_INT], returnType: TYPE_INT },
+    { builtin: "Math.min", params: [TYPE_LONG, TYPE_LONG], returnType: TYPE_LONG },
+    { builtin: "Math.min", params: [TYPE_DOUBLE, TYPE_DOUBLE], returnType: TYPE_DOUBLE },
+  ],
+  max: [
+    { builtin: "Math.max", params: [TYPE_INT, TYPE_INT], returnType: TYPE_INT },
+    { builtin: "Math.max", params: [TYPE_LONG, TYPE_LONG], returnType: TYPE_LONG },
+    { builtin: "Math.max", params: [TYPE_DOUBLE, TYPE_DOUBLE], returnType: TYPE_DOUBLE },
+  ],
+  sqrt: [{ builtin: "Math.sqrt", params: [TYPE_DOUBLE], returnType: TYPE_DOUBLE }],
+  pow: [{ builtin: "Math.pow", params: [TYPE_DOUBLE, TYPE_DOUBLE], returnType: TYPE_DOUBLE }],
+  floor: [{ builtin: "Math.floor", params: [TYPE_DOUBLE], returnType: TYPE_DOUBLE }],
+  ceil: [{ builtin: "Math.ceil", params: [TYPE_DOUBLE], returnType: TYPE_DOUBLE }],
+  round: [{ builtin: "Math.round", params: [TYPE_DOUBLE], returnType: TYPE_LONG }],
+  sin: [{ builtin: "Math.sin", params: [TYPE_DOUBLE], returnType: TYPE_DOUBLE }],
+  cos: [{ builtin: "Math.cos", params: [TYPE_DOUBLE], returnType: TYPE_DOUBLE }],
+};
+
+const BUILTIN_CLASS_NAMES = new Set<string>([
+  "Object",
+  "String",
+  "System",
+  "IO",
+  "Math",
+  "Integer",
+  "Long",
+  "Double",
+]);
+
+// ---------------------------------------------------------------------------
+// Analyzer Implementation
+// ---------------------------------------------------------------------------
+
+class SemanticAnalyzer {
+  private readonly files: ParsedFileUnit[] = [];
+  private readonly lineIndices = new Map<FileUri, LineIndex>();
+  private readonly classes = new Map<string, ClassSymbol>();
+  private readonly exprTypes = new Map<string, JavaType>();
+  private readonly resolvedSymbols = new Map<string, ResolvedSymbol>();
+  private readonly diagnostics: Diagnostic[] = [];
+  private readonly compilationMode: CompilationUnitMode;
+
+  // Current method/constructor context during Phase 2
+  private currentUri: FileUri = "";
+  private currentLineIndex!: LineIndex;
+  private currentClass: ClassSymbol | null = null;
+  private currentReturnType: JavaType = TYPE_VOID;
+  private currentIsStatic = false;
+  private currentInConstructor = false;
+  private loopDepth = 0;
+  private switchDepth = 0;
+
+  constructor(inputs: readonly SourceFileInput[], options: AnalyzeOptions) {
+    this.compilationMode =
+      options.compilationMode ?? options.config?.compilationMode ?? "standard";
+
+    for (const input of inputs) {
+      const parseResult = parseJava(input.source, {
+        uri: input.uri,
+        compilationMode: this.compilationMode,
+      });
+      this.files.push({ uri: input.uri, parseResult });
+      this.lineIndices.set(input.uri, parseResult.lineIndex);
+      for (const d of parseResult.diagnostics) {
+        this.diagnostics.push(d);
+      }
+    }
+  }
+
+  analyze(): SemanticModel {
+    // Phase 1: Declaration Index & Inheritance Validation
+    for (const unit of this.files) {
+      this.indexCompilationUnit(unit);
+    }
+    this.validateInheritanceHierarchy();
+    this.synthesizeDefaultConstructors();
+
+    // Phase 2: Body Typechecking & CFG
+    for (const cls of this.classes.values()) {
+      this.checkClassBodies(cls);
+    }
+
+    const hasErrors = this.diagnostics.some((d) => d.severity === "error");
+    const isSubtypeFn = (sub: string, sup: string): boolean => this.isSubtype(sub, sup);
+
+    return {
+      files: this.files,
+      classes: this.classes,
+      exprTypes: this.exprTypes,
+      resolvedSymbols: this.resolvedSymbols,
+      diagnostics: this.diagnostics,
+      hasErrors,
+      compilationMode: this.compilationMode,
+      nodeKey: makeNodeKey,
+      isSubtype: isSubtypeFn,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Phase 1: Workspace Declaration Index
+  // -------------------------------------------------------------------------
+
+  private indexCompilationUnit(unit: ParsedFileUnit): void {
+    const uri = unit.uri;
+    const lineIndex = unit.parseResult.lineIndex;
+    const root = unit.parseResult.root;
+
+    let compactClass: ClassSymbol | null = null;
+
+    const ensureCompactClass = (anchorNode: SyntaxNode): ClassSymbol => {
+      if (compactClass !== null) return compactClass;
+      const clsName = "$CompactMain";
+      const existing = this.classes.get(clsName);
+      if (existing !== undefined) {
+        compactClass = existing;
+        return existing;
+      }
+      compactClass = {
+        name: clsName,
+        superClassName: null,
+        isCompactImplicit: true,
+        uri,
+        nodeId: anchorNode.id,
+        span: anchorNode.span,
+        fields: new Map(),
+        constructors: [],
+        methods: [],
+        hasCyclicInheritance: false,
+      };
+      this.classes.set(clsName, compactClass);
+      return compactClass;
+    };
+
+    for (const child of root.children()) {
+      if (child.kind === SyntaxKind.ClassDecl) {
+        this.indexClassDecl(child, uri, lineIndex);
+      } else if (
+        this.compilationMode === "compact_source" &&
+        (child.kind === SyntaxKind.MethodDecl || child.kind === SyntaxKind.FieldDecl)
+      ) {
+        const cls = ensureCompactClass(child);
+        if (child.kind === SyntaxKind.MethodDecl) {
+          this.indexMethodDecl(child, cls, uri, lineIndex);
+        } else {
+          this.indexFieldDecl(child, cls, uri, lineIndex);
+        }
+      }
+    }
+  }
+
+  private indexClassDecl(node: SyntaxNode, uri: FileUri, lineIndex: LineIndex): void {
+    const nameTok = findDirectToken(node, TokenKind.Identifier);
+    if (nameTok === null) return;
+    const className = nameTok.text;
+
+    if (this.classes.has(className)) {
+      this.diagnostics.push(
+        diagDuplicateDeclaration(uri, nameTok.span, lineIndex, "Klasse", className, node.id),
+      );
+      return;
+    }
+
+    // Extract superclass name after `extends`
+    let superClassName: string | null = null;
+    const elems = node.allElements();
+    for (let i = 0; i < elems.length; i++) {
+      const el = elems[i]!;
+      if (el instanceof SyntaxToken && el.kind === TokenKind.ExtendsKeyword) {
+        for (let j = i + 1; j < elems.length; j++) {
+          const next = elems[j]!;
+          if (next instanceof SyntaxNode && next.kind === SyntaxKind.TypeReference) {
+            superClassName = this.extractTypeReferenceName(next);
+            break;
+          }
+          if (next instanceof SyntaxToken && (next.kind === TokenKind.ImplementsKeyword || next.kind === TokenKind.LBrace)) {
+            break;
+          }
+        }
+        break;
+      }
+    }
+
+    const cls: ClassSymbol = {
+      name: className,
+      superClassName,
+      isCompactImplicit: false,
+      uri,
+      nodeId: node.id,
+      span: nameTok.span,
+      fields: new Map(),
+      constructors: [],
+      methods: [],
+      hasCyclicInheritance: false,
+    };
+    this.classes.set(className, cls);
+
+    const body = findDirectChild(node, SyntaxKind.ClassBody);
+    if (body === null) return;
+
+    for (const member of body.children()) {
+      if (member.kind === SyntaxKind.FieldDecl) {
+        this.indexFieldDecl(member, cls, uri, lineIndex);
+      } else if (member.kind === SyntaxKind.MethodDecl) {
+        this.indexMethodDecl(member, cls, uri, lineIndex);
+      } else if (member.kind === SyntaxKind.ConstructorDecl) {
+        this.indexConstructorDecl(member, cls, uri, lineIndex);
+      } else if (member.kind === SyntaxKind.ClassDecl) {
+        this.indexClassDecl(member, uri, lineIndex);
+      }
+    }
+  }
+
+  private indexFieldDecl(
+    node: SyntaxNode,
+    cls: ClassSymbol,
+    uri: FileUri,
+    lineIndex: LineIndex,
+  ): void {
+    const isStatic = hasModifier(node, TokenKind.StaticKeyword);
+    const isFinal = hasModifier(node, TokenKind.FinalKeyword);
+
+    const typeNode = node.children().find((c) => isTypeNodeKind(c.kind));
+    const baseType = typeNode ? this.resolveTypeNode(typeNode, uri, lineIndex, false) : TYPE_ERROR;
+
+    // First field name is a direct Identifier token of FieldDecl; optional tail is in first VariableDeclarator
+    const directIdent = findDirectToken(node, TokenKind.Identifier);
+    const declarators = node.children().filter((c) => c.kind === SyntaxKind.VariableDeclarator);
+
+    if (directIdent !== null) {
+      // First declarator: check if first VariableDeclarator has no leading Identifier (it's the tail of directIdent!)
+      let firstTail: SyntaxNode | null = null;
+      let restStart = 0;
+      if (declarators.length > 0) {
+        const firstDecl = declarators[0]!;
+        const firstDeclToks = firstDecl.tokens();
+        const startsWithIdent =
+          firstDeclToks.length > 0 && firstDeclToks[0]!.kind === TokenKind.Identifier;
+        if (!startsWithIdent) {
+          firstTail = firstDecl;
+          restStart = 1;
+        }
+      }
+
+      let fieldType = baseType;
+      let initNode: SyntaxNode | null = null;
+      if (firstTail !== null) {
+        const extraDims = countTrailingArrayBrackets(firstTail);
+        for (let d = 0; d < extraDims; d++) fieldType = makeArrayType(fieldType);
+        const tailChildren = firstTail.children();
+        if (tailChildren.length > 0) initNode = tailChildren[0]!;
+      }
+      this.registerField(cls, directIdent.text, fieldType, isStatic, isFinal, uri, node.id, directIdent.span, initNode, lineIndex);
+
+      for (let i = restStart; i < declarators.length; i++) {
+        this.indexAdditionalFieldDeclarator(declarators[i]!, baseType, isStatic, isFinal, cls, uri, lineIndex);
+      }
+    }
+  }
+
+  private indexAdditionalFieldDeclarator(
+    decl: SyntaxNode,
+    baseType: JavaType,
+    isStatic: boolean,
+    isFinal: boolean,
+    cls: ClassSymbol,
+    uri: FileUri,
+    lineIndex: LineIndex,
+  ): void {
+    const nameTok = findDirectToken(decl, TokenKind.Identifier);
+    if (nameTok === null) return;
+    let fieldType = baseType;
+    const extraDims = countTrailingArrayBrackets(decl);
+    for (let d = 0; d < extraDims; d++) fieldType = makeArrayType(fieldType);
+    const children = decl.children();
+    const initNode = children.length > 0 ? children[0]! : null;
+    this.registerField(cls, nameTok.text, fieldType, isStatic, isFinal, uri, decl.id, nameTok.span, initNode, lineIndex);
+  }
+
+  private registerField(
+    cls: ClassSymbol,
+    name: string,
+    type: JavaType,
+    isStatic: boolean,
+    isFinal: boolean,
+    uri: FileUri,
+    nodeId: number,
+    span: TextSpan,
+    initializerNode: SyntaxNode | null,
+    lineIndex: LineIndex,
+  ): void {
+    if (cls.fields.has(name)) {
+      this.diagnostics.push(
+        diagDuplicateDeclaration(uri, span, lineIndex, "Feld", `${cls.name}.${name}`, nodeId),
+      );
+      return;
+    }
+    cls.fields.set(name, {
+      className: cls.name,
+      name,
+      type,
+      isStatic,
+      isFinal,
+      uri,
+      nodeId,
+      span,
+      initializerNode,
+    });
+  }
+
+  private indexMethodDecl(
+    node: SyntaxNode,
+    cls: ClassSymbol,
+    uri: FileUri,
+    lineIndex: LineIndex,
+  ): void {
+    const isStatic = hasModifier(node, TokenKind.StaticKeyword);
+    const nameTok = findDirectToken(node, TokenKind.Identifier);
+    if (nameTok === null) return;
+
+    let returnType: JavaType = TYPE_VOID;
+    const voidTok = findDirectToken(node, TokenKind.VoidKeyword);
+    if (voidTok === null) {
+      const typeNode = node.children().find((c) => isTypeNodeKind(c.kind));
+      returnType = typeNode ? this.resolveTypeNode(typeNode, uri, lineIndex, false) : TYPE_ERROR;
+    }
+    const extraDims = countTrailingArrayBrackets(node);
+    for (let d = 0; d < extraDims; d++) returnType = makeArrayType(returnType);
+
+    const paramListNode = findDirectChild(node, SyntaxKind.ParameterList);
+    const params = paramListNode ? this.extractParameters(paramListNode, uri, lineIndex) : [];
+    const bodyNode = findDirectChild(node, SyntaxKind.Block);
+
+    const sig = methodSignatureKey(nameTok.text, params);
+    const duplicate = cls.methods.find((m) => methodSignatureKey(m.name, m.params) === sig);
+    if (duplicate !== undefined) {
+      this.diagnostics.push(
+        diagDuplicateDeclaration(uri, nameTok.span, lineIndex, "Methode", sig, node.id),
+      );
+      return;
+    }
+
+    cls.methods.push({
+      id: `${cls.name}.${sig}`,
+      className: cls.name,
+      name: nameTok.text,
+      returnType,
+      params,
+      isStatic,
+      uri,
+      nodeId: node.id,
+      span: nameTok.span,
+      bodyNode,
+    });
+  }
+
+  private indexConstructorDecl(
+    node: SyntaxNode,
+    cls: ClassSymbol,
+    uri: FileUri,
+    lineIndex: LineIndex,
+  ): void {
+    const nameTok = findDirectToken(node, TokenKind.Identifier);
+    if (nameTok === null) return;
+    if (nameTok.text !== cls.name) {
+      this.diagnostics.push(
+        diagUnresolvedSymbol(uri, nameTok.span, lineIndex, "Konstruktor", nameTok.text, node.id),
+      );
+    }
+
+    const paramListNode = findDirectChild(node, SyntaxKind.ParameterList);
+    const params = paramListNode ? this.extractParameters(paramListNode, uri, lineIndex) : [];
+    const bodyNode = findDirectChild(node, SyntaxKind.Block);
+
+    const sig = methodSignatureKey(cls.name, params);
+    const duplicate = cls.constructors.find((c) => methodSignatureKey(c.className, c.params) === sig);
+    if (duplicate !== undefined) {
+      this.diagnostics.push(
+        diagDuplicateDeclaration(uri, nameTok.span, lineIndex, "Konstruktor", sig, node.id),
+      );
+      return;
+    }
+
+    cls.constructors.push({
+      id: `${cls.name}.<init>(${params.map((p) => typeToString(p.type)).join(",")})`,
+      className: cls.name,
+      params,
+      isSynthetic: false,
+      uri,
+      nodeId: node.id,
+      span: nameTok.span,
+      bodyNode,
+    });
+  }
+
+  private extractParameters(
+    paramListNode: SyntaxNode,
+    uri: FileUri,
+    lineIndex: LineIndex,
+  ): ParameterSymbol[] {
+    const result: ParameterSymbol[] = [];
+    for (const child of paramListNode.children()) {
+      if (child.kind !== SyntaxKind.Parameter) continue;
+      const isFinal = hasModifier(child, TokenKind.FinalKeyword);
+      const typeNode = child.children().find((c) => isTypeNodeKind(c.kind));
+      let type = typeNode ? this.resolveTypeNode(typeNode, uri, lineIndex, false) : TYPE_ERROR;
+      const extraDims = countTrailingArrayBrackets(child);
+      for (let d = 0; d < extraDims; d++) type = makeArrayType(type);
+      const nameTok = findDirectToken(child, TokenKind.Identifier);
+      if (nameTok === null) continue;
+      result.push({
+        name: nameTok.text,
+        type,
+        isFinal,
+        span: nameTok.span,
+      });
+    }
+    return result;
+  }
+
+  private validateInheritanceHierarchy(): void {
+    // 1. Check unknown superclasses
+    for (const cls of this.classes.values()) {
+      if (
+        cls.superClassName !== null &&
+        cls.superClassName !== "Object" &&
+        !this.classes.has(cls.superClassName)
+      ) {
+        const lineIndex = this.lineIndices.get(cls.uri)!;
+        this.diagnostics.push(
+          diagUnresolvedSymbol(cls.uri, cls.span, lineIndex, "Oberklasse", cls.superClassName, cls.nodeId),
+        );
+      }
+    }
+
+    // 2. 3-color DFS cycle detection (0=WHITE, 1=GRAY, 2=BLACK)
+    const color = new Map<string, number>();
+    const visit = (cls: ClassSymbol): boolean => {
+      const c = color.get(cls.name) ?? 0;
+      if (c === 2) return false;
+      if (c === 1) {
+        cls.hasCyclicInheritance = true;
+        return true;
+      }
+      color.set(cls.name, 1);
+      if (cls.superClassName !== null) {
+        const sup = this.classes.get(cls.superClassName);
+        if (sup !== undefined && visit(sup)) {
+          cls.hasCyclicInheritance = true;
+          const lineIndex = this.lineIndices.get(cls.uri)!;
+          this.diagnostics.push(
+            diagCyclicInheritance(cls.uri, cls.span, lineIndex, cls.name, cls.nodeId),
+          );
+          color.set(cls.name, 2);
+          return true;
+        }
+      }
+      color.set(cls.name, 2);
+      return false;
+    };
+
+    for (const cls of this.classes.values()) {
+      if ((color.get(cls.name) ?? 0) === 0) {
+        visit(cls);
+      }
+    }
+  }
+
+  private synthesizeDefaultConstructors(): void {
+    for (const cls of this.classes.values()) {
+      if (cls.constructors.length === 0) {
+        cls.constructors.push({
+          id: `${cls.name}.<init>()`,
+          className: cls.name,
+          params: [],
+          isSynthetic: true,
+          uri: cls.uri,
+          nodeId: cls.nodeId,
+          span: cls.span,
+          bodyNode: null,
+        });
+      }
+    }
+  }
+
+  private isSubtype(subClassName: string, superClassName: string): boolean {
+    if (subClassName === superClassName) return true;
+    if (superClassName === "Object") return true;
+    const visited = new Set<string>();
+    let cur = this.classes.get(subClassName);
+    while (cur !== undefined && cur.superClassName !== null) {
+      if (visited.has(cur.name)) return false;
+      visited.add(cur.name);
+      if (cur.superClassName === superClassName) return true;
+      cur = this.classes.get(cur.superClassName);
+    }
+    return false;
+  }
+
+  // -------------------------------------------------------------------------
+  // Type Node Resolution
+  // -------------------------------------------------------------------------
+
+  private extractTypeReferenceName(node: SyntaxNode): string {
+    const parts: string[] = [];
+    for (const tok of node.tokens()) {
+      if (tok.kind === TokenKind.Identifier) {
+        parts.push(tok.text);
+      }
+    }
+    const full = parts.join(".");
+    if (full === "java.lang.String") return "String";
+    if (full === "java.lang.Object") return "Object";
+    return full;
+  }
+
+  private resolveTypeNode(
+    node: SyntaxNode,
+    uri: FileUri,
+    lineIndex: LineIndex,
+    validateClassExists: boolean,
+  ): JavaType {
+    if (node.kind === SyntaxKind.PrimitiveType) {
+      const tok = node.tokens()[0];
+      if (!tok) return TYPE_ERROR;
+      switch (tok.kind) {
+        case TokenKind.IntKeyword:
+        case TokenKind.ByteKeyword:
+        case TokenKind.ShortKeyword:
+          return TYPE_INT;
+        case TokenKind.LongKeyword:
+          return TYPE_LONG;
+        case TokenKind.DoubleKeyword:
+        case TokenKind.FloatKeyword:
+          return TYPE_DOUBLE;
+        case TokenKind.BooleanKeyword:
+          return TYPE_BOOLEAN;
+        case TokenKind.CharKeyword:
+          return TYPE_CHAR;
+        case TokenKind.VoidKeyword:
+          return TYPE_VOID;
+        default:
+          return TYPE_ERROR;
+      }
+    }
+
+    if (node.kind === SyntaxKind.ArrayType) {
+      const baseChild = node.children()[0];
+      if (!baseChild) return TYPE_ERROR;
+      const elem = this.resolveTypeNode(baseChild, uri, lineIndex, validateClassExists);
+      return makeArrayType(elem);
+    }
+
+    if (node.kind === SyntaxKind.TypeReference) {
+      const name = this.extractTypeReferenceName(node);
+      if (name === "") return TYPE_ERROR;
+      if (name === "String") return TYPE_STRING;
+      if (name === "Object") return TYPE_OBJECT;
+      if (
+        validateClassExists &&
+        !this.classes.has(name) &&
+        !BUILTIN_CLASS_NAMES.has(name) &&
+        name !== "Exception" &&
+        name !== "RuntimeException" &&
+        name !== "ArithmeticException" &&
+        name !== "NullPointerException" &&
+        name !== "ArrayIndexOutOfBoundsException"
+      ) {
+        this.diagnostics.push(
+          diagUnresolvedSymbol(uri, node.span, lineIndex, "Typ", name, node.id),
+        );
+        return TYPE_ERROR;
+      }
+      return makeClassType(name);
+    }
+
+    return TYPE_ERROR;
+  }
+
+  // -------------------------------------------------------------------------
+  // Phase 2: Class Bodies, Constructors, Methods
+  // -------------------------------------------------------------------------
+
+  private checkClassBodies(cls: ClassSymbol): void {
+    this.currentClass = cls;
+    this.currentUri = cls.uri;
+    this.currentLineIndex = this.lineIndices.get(cls.uri)!;
+
+    // 1. Field initializers
+    for (const field of cls.fields.values()) {
+      if (field.initializerNode !== null) {
+        this.currentIsStatic = field.isStatic;
+        this.currentInConstructor = false;
+        this.currentReturnType = TYPE_VOID;
+        const emptyScope = new LexicalScope(null);
+        const initType = this.checkInitializer(field.initializerNode, field.type, emptyScope);
+        if (!isAssignable(field.type, initType, (a, b) => this.isSubtype(a, b))) {
+          this.diagnostics.push(
+            diagTypeMismatch(
+              this.currentUri,
+              field.initializerNode.span,
+              this.currentLineIndex,
+              typeToString(field.type),
+              typeToString(initType),
+              field.initializerNode.id,
+            ),
+          );
+        }
+      }
+    }
+
+    // 2. Constructors
+    for (const ctor of cls.constructors) {
+      if (ctor.bodyNode === null) continue;
+      this.currentIsStatic = false;
+      this.currentInConstructor = true;
+      this.currentReturnType = TYPE_VOID;
+      this.loopDepth = 0;
+      this.switchDepth = 0;
+
+      const scope = new LexicalScope(null);
+      for (const p of ctor.params) {
+        if (scope.vars.has(p.name)) {
+          this.diagnostics.push(
+            diagDuplicateDeclaration(this.currentUri, p.span, this.currentLineIndex, "Parameter", p.name),
+          );
+        } else {
+          scope.vars.set(p.name, {
+            name: p.name,
+            type: p.type,
+            isFinal: p.isFinal,
+            declNodeId: ctor.nodeId,
+            span: p.span,
+          });
+        }
+      }
+      this.checkBlock(ctor.bodyNode, scope);
+    }
+
+    // 3. Methods
+    for (const method of cls.methods) {
+      if (method.bodyNode === null) continue;
+      this.currentIsStatic = method.isStatic;
+      this.currentInConstructor = false;
+      this.currentReturnType = method.returnType;
+      this.loopDepth = 0;
+      this.switchDepth = 0;
+
+      const scope = new LexicalScope(null);
+      for (const p of method.params) {
+        if (scope.vars.has(p.name)) {
+          this.diagnostics.push(
+            diagDuplicateDeclaration(this.currentUri, p.span, this.currentLineIndex, "Parameter", p.name),
+          );
+        } else {
+          scope.vars.set(p.name, {
+            name: p.name,
+            type: p.type,
+            isFinal: p.isFinal,
+            declNodeId: method.nodeId,
+            span: p.span,
+          });
+        }
+      }
+      this.checkBlock(method.bodyNode, scope);
+
+      if (!isVoidType(method.returnType) && !isErrorType(method.returnType)) {
+        if (!this.alwaysReturns(method.bodyNode)) {
+          this.diagnostics.push(
+            diagMissingReturn(
+              this.currentUri,
+              method.span,
+              this.currentLineIndex,
+              method.name,
+              typeToString(method.returnType),
+              method.nodeId,
+            ),
+          );
+        }
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Statements
+  // -------------------------------------------------------------------------
+
+  private checkBlock(blockNode: SyntaxNode, parentScope: LexicalScope): void {
+    const scope = new LexicalScope(parentScope);
+    for (const stmt of blockNode.children()) {
+      this.checkStatement(stmt, scope);
+    }
+  }
+
+  private checkStatement(stmt: SyntaxNode, scope: LexicalScope): void {
+    switch (stmt.kind) {
+      case SyntaxKind.Block:
+        this.checkBlock(stmt, scope);
+        return;
+
+      case SyntaxKind.EmptyStmt:
+        return;
+
+      case SyntaxKind.LocalVarDeclStmt:
+        this.checkLocalVarDeclStmt(stmt, scope);
+        return;
+
+      case SyntaxKind.ExprStmt: {
+        const expr = stmt.children()[0];
+        if (expr) this.checkExpression(expr, scope);
+        return;
+      }
+
+      case SyntaxKind.IfStmt: {
+        const children = stmt.children();
+        const cond = children[0];
+        if (cond) {
+          const condType = this.checkExpression(cond, scope);
+          if (!isBooleanType(condType) && !isErrorType(condType)) {
+            this.diagnostics.push(
+              diagTypeMismatch(this.currentUri, cond.span, this.currentLineIndex, "boolean", typeToString(condType), cond.id),
+            );
+          }
+        }
+        if (children[1]) this.checkStatement(children[1], scope);
+        if (children[2]) this.checkStatement(children[2], scope);
+        return;
+      }
+
+      case SyntaxKind.WhileStmt: {
+        const children = stmt.children();
+        const cond = children[0];
+        if (cond) {
+          const condType = this.checkExpression(cond, scope);
+          if (!isBooleanType(condType) && !isErrorType(condType)) {
+            this.diagnostics.push(
+              diagTypeMismatch(this.currentUri, cond.span, this.currentLineIndex, "boolean", typeToString(condType), cond.id),
+            );
+          }
+        }
+        this.loopDepth++;
+        if (children[1]) this.checkStatement(children[1], scope);
+        this.loopDepth--;
+        return;
+      }
+
+      case SyntaxKind.DoWhileStmt: {
+        const children = stmt.children();
+        this.loopDepth++;
+        if (children[0]) this.checkStatement(children[0], scope);
+        this.loopDepth--;
+        const cond = children[1];
+        if (cond) {
+          const condType = this.checkExpression(cond, scope);
+          if (!isBooleanType(condType) && !isErrorType(condType)) {
+            this.diagnostics.push(
+              diagTypeMismatch(this.currentUri, cond.span, this.currentLineIndex, "boolean", typeToString(condType), cond.id),
+            );
+          }
+        }
+        return;
+      }
+
+      case SyntaxKind.ForStmt: {
+        const forScope = new LexicalScope(scope);
+        const elems = stmt.allElements();
+        let semiCount = 0;
+        let seenRParen = false;
+        let bodyNode: SyntaxNode | null = null;
+        for (const el of elems) {
+          if (el instanceof SyntaxToken) {
+            if (el.kind === TokenKind.Semicolon) semiCount++;
+            else if (el.kind === TokenKind.RParen) seenRParen = true;
+          } else {
+            if (seenRParen) {
+              bodyNode = el;
+            } else if (semiCount === 0) {
+              if (el.kind === SyntaxKind.LocalVarDeclStmt) {
+                this.checkLocalVarDeclStmt(el, forScope);
+              } else {
+                this.checkExpression(el, forScope);
+              }
+            } else if (semiCount === 1) {
+              const condType = this.checkExpression(el, forScope);
+              if (!isBooleanType(condType) && !isErrorType(condType)) {
+                this.diagnostics.push(
+                  diagTypeMismatch(this.currentUri, el.span, this.currentLineIndex, "boolean", typeToString(condType), el.id),
+                );
+              }
+            } else {
+              this.checkExpression(el, forScope);
+            }
+          }
+        }
+        this.loopDepth++;
+        if (bodyNode) this.checkStatement(bodyNode, forScope);
+        this.loopDepth--;
+        return;
+      }
+
+      case SyntaxKind.EnhancedForStmt: {
+        const forScope = new LexicalScope(scope);
+        const isFinal = hasModifier(stmt, TokenKind.FinalKeyword);
+        const children = stmt.children();
+        const typeNode = children.find((c) => isTypeNodeKind(c.kind));
+        const varTok = findDirectToken(stmt, TokenKind.Identifier);
+
+        // Find iterable expression (after `:`) and body (after `)`)
+        const elems = stmt.allElements();
+        let seenColon = false;
+        let seenRParen = false;
+        let iterableNode: SyntaxNode | null = null;
+        let bodyNode: SyntaxNode | null = null;
+        for (const el of elems) {
+          if (el instanceof SyntaxToken) {
+            if (el.kind === TokenKind.Colon) seenColon = true;
+            else if (el.kind === TokenKind.RParen) seenRParen = true;
+          } else {
+            if (seenRParen) bodyNode = el;
+            else if (seenColon && iterableNode === null) iterableNode = el;
+          }
+        }
+
+        const iterType = iterableNode ? this.checkExpression(iterableNode, scope) : TYPE_ERROR;
+        let elemType: JavaType = TYPE_ERROR;
+        if (iterType.kind === "array") {
+          elemType = iterType.element;
+        } else if (!isErrorType(iterType)) {
+          this.diagnostics.push(
+            diagTypeMismatch(this.currentUri, iterableNode?.span ?? stmt.span, this.currentLineIndex, "Array", typeToString(iterType), iterableNode?.id),
+          );
+        }
+
+        let declaredType: JavaType = elemType;
+        if (typeNode) {
+          if (typeNode.kind === SyntaxKind.TypeReference && this.extractTypeReferenceName(typeNode) === "var") {
+            declaredType = elemType;
+          } else {
+            declaredType = this.resolveTypeNode(typeNode, this.currentUri, this.currentLineIndex, true);
+            if (!isAssignable(declaredType, elemType, (a, b) => this.isSubtype(a, b))) {
+              this.diagnostics.push(
+                diagTypeMismatch(this.currentUri, typeNode.span, this.currentLineIndex, typeToString(declaredType), typeToString(elemType), typeNode.id),
+              );
+            }
+          }
+        }
+
+        if (varTok) {
+          if (scope.hasInChain(varTok.text)) {
+            this.diagnostics.push(
+              diagDuplicateDeclaration(
+                this.currentUri,
+                varTok.span,
+                this.currentLineIndex,
+                "Variable",
+                varTok.text,
+                stmt.id,
+              ),
+            );
+          } else {
+            const sym: LocalVarSymbol = {
+              name: varTok.text,
+              type: declaredType,
+              isFinal,
+              declNodeId: stmt.id,
+              span: varTok.span,
+            };
+            forScope.vars.set(varTok.text, sym);
+            this.setNodeType(stmt.id, declaredType);
+          }
+        }
+
+        this.loopDepth++;
+        if (bodyNode) this.checkStatement(bodyNode, forScope);
+        this.loopDepth--;
+        return;
+      }
+
+      case SyntaxKind.SwitchStmt: {
+        const children = stmt.children();
+        const selector = children[0];
+        const selectorType = selector ? this.checkExpression(selector, scope) : TYPE_ERROR;
+        const switchBlock = findDirectChild(stmt, SyntaxKind.SwitchBlock);
+        if (switchBlock) {
+          this.switchDepth++;
+          const switchScope = new LexicalScope(scope);
+          for (const rule of switchBlock.children()) {
+            if (rule.kind === SyntaxKind.SwitchRule) {
+              this.checkSwitchRule(rule, selectorType, switchScope);
+            } else {
+              this.checkStatement(rule, switchScope);
+            }
+          }
+          this.switchDepth--;
+        }
+        return;
+      }
+
+      case SyntaxKind.ReturnStmt: {
+        const expr = stmt.children()[0] ?? null;
+        if (isVoidType(this.currentReturnType)) {
+          if (expr !== null) {
+            const actual = this.checkExpression(expr, scope);
+            if (!isErrorType(actual)) {
+              this.diagnostics.push(
+                diagTypeMismatch(this.currentUri, expr.span, this.currentLineIndex, "void", typeToString(actual), expr.id),
+              );
+            }
+          }
+        } else {
+          if (expr === null) {
+            this.diagnostics.push(
+              diagTypeMismatch(this.currentUri, stmt.span, this.currentLineIndex, typeToString(this.currentReturnType), "void", stmt.id),
+            );
+          } else {
+            const actual = this.checkExpression(expr, scope);
+            if (!isAssignable(this.currentReturnType, actual, (a, b) => this.isSubtype(a, b))) {
+              this.diagnostics.push(
+                diagTypeMismatch(
+                  this.currentUri,
+                  expr.span,
+                  this.currentLineIndex,
+                  typeToString(this.currentReturnType),
+                  typeToString(actual),
+                  expr.id,
+                ),
+              );
+            }
+          }
+        }
+        return;
+      }
+
+      case SyntaxKind.BreakStmt: {
+        if (this.loopDepth === 0 && this.switchDepth === 0) {
+          this.diagnostics.push(
+            diagBreakContinueOutsideLoop(this.currentUri, stmt.span, this.currentLineIndex, "break", stmt.id),
+          );
+        }
+        return;
+      }
+
+      case SyntaxKind.ContinueStmt: {
+        if (this.loopDepth === 0) {
+          this.diagnostics.push(
+            diagBreakContinueOutsideLoop(this.currentUri, stmt.span, this.currentLineIndex, "continue", stmt.id),
+          );
+        }
+        return;
+      }
+
+      case SyntaxKind.TryStmt: {
+        for (const child of stmt.children()) {
+          if (child.kind === SyntaxKind.Block) {
+            this.checkBlock(child, scope);
+          } else if (child.kind === SyntaxKind.CatchClause) {
+            const catchScope = new LexicalScope(scope);
+            const varTok = findDirectToken(child, TokenKind.Identifier);
+            const typeNode = child.children().find((c) => isTypeNodeKind(c.kind));
+            const catchType = typeNode
+              ? this.resolveTypeNode(typeNode, this.currentUri, this.currentLineIndex, false)
+              : makeClassType("Exception");
+            if (varTok) {
+              if (scope.hasInChain(varTok.text)) {
+                this.diagnostics.push(
+                  diagDuplicateDeclaration(
+                    this.currentUri,
+                    varTok.span,
+                    this.currentLineIndex,
+                    "Variable",
+                    varTok.text,
+                    child.id,
+                  ),
+                );
+              } else {
+                catchScope.vars.set(varTok.text, {
+                  name: varTok.text,
+                  type: catchType,
+                  isFinal: false,
+                  declNodeId: child.id,
+                  span: varTok.span,
+                });
+              }
+            }
+            const catchBlock = findDirectChild(child, SyntaxKind.Block);
+            if (catchBlock) this.checkBlock(catchBlock, catchScope);
+          } else if (child.kind === SyntaxKind.FinallyClause) {
+            const finBlock = findDirectChild(child, SyntaxKind.Block);
+            if (finBlock) this.checkBlock(finBlock, scope);
+          }
+        }
+        return;
+      }
+
+      case SyntaxKind.ThrowStmt: {
+        const expr = stmt.children()[0];
+        if (expr) this.checkExpression(expr, scope);
+        return;
+      }
+
+      case SyntaxKind.LabeledStmt: {
+        const inner = stmt.children()[0];
+        if (inner) this.checkStatement(inner, scope);
+        return;
+      }
+
+      case SyntaxKind.YieldStmt: {
+        const expr = stmt.children()[0];
+        if (expr) this.checkExpression(expr, scope);
+        return;
+      }
+
+      default:
+        return;
+    }
+  }
+
+  private checkSwitchRule(
+    rule: SyntaxNode,
+    selectorType: JavaType,
+    scope: LexicalScope,
+  ): void {
+    const label = findDirectChild(rule, SyntaxKind.SwitchLabel);
+    if (label) {
+      for (const child of label.children()) {
+        if (child.kind !== SyntaxKind.TypePattern) {
+          const caseType = this.checkExpression(child, scope);
+          if (!isAssignable(selectorType, caseType, (a, b) => this.isSubtype(a, b))) {
+            this.diagnostics.push(
+              diagTypeMismatch(
+                this.currentUri,
+                child.span,
+                this.currentLineIndex,
+                typeToString(selectorType),
+                typeToString(caseType),
+                child.id,
+              ),
+            );
+          }
+        }
+      }
+    }
+    const isArrow = findDirectToken(rule, TokenKind.Arrow) !== null;
+    const ruleScope = isArrow ? new LexicalScope(scope) : scope;
+    for (const child of rule.children()) {
+      if (child.kind === SyntaxKind.SwitchLabel) continue;
+      if (child.kind === SyntaxKind.Block) {
+        this.checkBlock(child, ruleScope);
+      } else if (isArrow && !this.isStatementKind(child.kind)) {
+        this.checkExpression(child, ruleScope);
+      } else {
+        this.checkStatement(child, ruleScope);
+      }
+    }
+  }
+
+  private isStatementKind(kind: SyntaxKind): boolean {
+    return (
+      kind === SyntaxKind.Block ||
+      kind === SyntaxKind.LocalVarDeclStmt ||
+      kind === SyntaxKind.IfStmt ||
+      kind === SyntaxKind.WhileStmt ||
+      kind === SyntaxKind.DoWhileStmt ||
+      kind === SyntaxKind.ForStmt ||
+      kind === SyntaxKind.EnhancedForStmt ||
+      kind === SyntaxKind.SwitchStmt ||
+      kind === SyntaxKind.TryStmt ||
+      kind === SyntaxKind.ReturnStmt ||
+      kind === SyntaxKind.ThrowStmt ||
+      kind === SyntaxKind.BreakStmt ||
+      kind === SyntaxKind.ContinueStmt ||
+      kind === SyntaxKind.ExprStmt ||
+      kind === SyntaxKind.EmptyStmt ||
+      kind === SyntaxKind.YieldStmt
+    );
+  }
+
+  private checkLocalVarDeclStmt(node: SyntaxNode, scope: LexicalScope): void {
+    const isFinal = hasModifier(node, TokenKind.FinalKeyword);
+    const typeNode = node.children().find((c) => isTypeNodeKind(c.kind));
+    const isVar =
+      typeNode !== undefined &&
+      typeNode.kind === SyntaxKind.TypeReference &&
+      this.extractTypeReferenceName(typeNode) === "var";
+    const baseType = isVar
+      ? TYPE_ERROR
+      : typeNode
+        ? this.resolveTypeNode(typeNode, this.currentUri, this.currentLineIndex, true)
+        : TYPE_ERROR;
+
+    for (const decl of node.children()) {
+      if (decl.kind !== SyntaxKind.VariableDeclarator) continue;
+      const nameTok = findDirectToken(decl, TokenKind.Identifier);
+      if (nameTok === null) continue;
+      const varName = nameTok.text;
+
+      let varType = baseType;
+      const extraDims = countTrailingArrayBrackets(decl);
+      for (let d = 0; d < extraDims; d++) varType = makeArrayType(varType);
+
+      const initNode = decl.children()[0] ?? null;
+      if (isVar) {
+        if (initNode === null) {
+          this.diagnostics.push(
+            diagTypeMismatch(this.currentUri, decl.span, this.currentLineIndex, "Initialisierer für 'var'", "ohne Wert", decl.id),
+          );
+          varType = TYPE_ERROR;
+        } else {
+          const inferred = this.checkExpression(initNode, scope);
+          if (inferred.kind === "null" || inferred.kind === "void") {
+            this.diagnostics.push(
+              diagTypeMismatch(this.currentUri, initNode.span, this.currentLineIndex, "konkreter Typ für 'var'", typeToString(inferred), initNode.id),
+            );
+            varType = TYPE_ERROR;
+          } else {
+            varType = inferred;
+          }
+        }
+      } else if (initNode !== null) {
+        const initType = this.checkInitializer(initNode, varType, scope);
+        if (!isAssignable(varType, initType, (a, b) => this.isSubtype(a, b))) {
+          this.diagnostics.push(
+            diagTypeMismatch(
+              this.currentUri,
+              initNode.span,
+              this.currentLineIndex,
+              typeToString(varType),
+              typeToString(initType),
+              initNode.id,
+            ),
+          );
+        }
+      }
+
+      if (scope.hasInChain(varName)) {
+        this.diagnostics.push(
+          diagDuplicateDeclaration(this.currentUri, nameTok.span, this.currentLineIndex, "Variable", varName, decl.id),
+        );
+      } else {
+        const sym: LocalVarSymbol = {
+          name: varName,
+          type: varType,
+          isFinal,
+          declNodeId: decl.id,
+          span: nameTok.span,
+        };
+        scope.vars.set(varName, sym);
+        this.setNodeType(decl.id, varType);
+        this.setResolvedSymbol(decl.id, { kind: "local", symbol: sym });
+      }
+    }
+  }
+
+  private checkInitializer(
+    initNode: SyntaxNode,
+    expectedType: JavaType,
+    scope: LexicalScope,
+  ): JavaType {
+    if (initNode.kind === SyntaxKind.ArrayInitializer) {
+      const elemExpected = expectedType.kind === "array" ? expectedType.element : TYPE_ERROR;
+      for (const child of initNode.children()) {
+        const childType = this.checkInitializer(child, elemExpected, scope);
+        if (
+          elemExpected.kind !== "error" &&
+          !isAssignable(elemExpected, childType, (a, b) => this.isSubtype(a, b))
+        ) {
+          this.diagnostics.push(
+            diagTypeMismatch(
+              this.currentUri,
+              child.span,
+              this.currentLineIndex,
+              typeToString(elemExpected),
+              typeToString(childType),
+              child.id,
+            ),
+          );
+        }
+      }
+      this.setNodeType(initNode.id, expectedType);
+      return expectedType;
+    }
+    return this.checkExpression(initNode, scope);
+  }
+
+  // -------------------------------------------------------------------------
+  // Expressions
+  // -------------------------------------------------------------------------
+
+  private setNodeType(nodeId: number, type: JavaType): JavaType {
+    this.exprTypes.set(makeNodeKey(this.currentUri, nodeId), type);
+    return type;
+  }
+
+  private setResolvedSymbol(nodeId: number, sym: ResolvedSymbol): void {
+    this.resolvedSymbols.set(makeNodeKey(this.currentUri, nodeId), sym);
+  }
+
+  private checkExpression(node: SyntaxNode, scope: LexicalScope): JavaType {
+    switch (node.kind) {
+      case SyntaxKind.LiteralExpr:
+        return this.setNodeType(node.id, this.checkLiteral(node));
+
+      case SyntaxKind.ParenthesizedExpr: {
+        const inner = node.children()[0];
+        const t = inner ? this.checkExpression(inner, scope) : TYPE_ERROR;
+        return this.setNodeType(node.id, t);
+      }
+
+      case SyntaxKind.ThisExpr: {
+        if (this.currentIsStatic || this.currentClass === null) {
+          this.diagnostics.push(
+            diagUnresolvedSymbol(this.currentUri, node.span, this.currentLineIndex, "Referenz", "this (nicht verfügbar in static-Kontext)", node.id),
+          );
+          return this.setNodeType(node.id, TYPE_ERROR);
+        }
+        return this.setNodeType(node.id, makeClassType(this.currentClass.name));
+      }
+
+      case SyntaxKind.SuperExpr: {
+        if (this.currentIsStatic || this.currentClass === null) {
+          this.diagnostics.push(
+            diagUnresolvedSymbol(this.currentUri, node.span, this.currentLineIndex, "Referenz", "super (nicht verfügbar in static-Kontext)", node.id),
+          );
+          return this.setNodeType(node.id, TYPE_ERROR);
+        }
+        const supName = this.currentClass.superClassName ?? "Object";
+        return this.setNodeType(node.id, makeClassType(supName));
+      }
+
+      case SyntaxKind.IdentifierExpr:
+        return this.setNodeType(node.id, this.checkIdentifier(node, scope));
+
+      case SyntaxKind.MemberAccessExpr:
+        return this.setNodeType(node.id, this.checkMemberAccess(node, scope));
+
+      case SyntaxKind.CallExpr:
+        return this.setNodeType(node.id, this.checkCallExpr(node, scope));
+
+      case SyntaxKind.NewExpr:
+        return this.setNodeType(node.id, this.checkNewExpr(node, scope));
+
+      case SyntaxKind.ArrayCreationExpr:
+        return this.setNodeType(node.id, this.checkArrayCreationExpr(node, scope));
+
+      case SyntaxKind.ArrayAccessExpr:
+        return this.setNodeType(node.id, this.checkArrayAccessExpr(node, scope));
+
+      case SyntaxKind.UnaryExpr:
+        return this.setNodeType(node.id, this.checkUnaryExpr(node, scope));
+
+      case SyntaxKind.PostfixExpr:
+        return this.setNodeType(node.id, this.checkPostfixExpr(node, scope));
+
+      case SyntaxKind.BinaryExpr:
+        return this.setNodeType(node.id, this.checkBinaryExpr(node, scope));
+
+      case SyntaxKind.AssignmentExpr:
+        return this.setNodeType(node.id, this.checkAssignmentExpr(node, scope));
+
+      case SyntaxKind.TernaryExpr:
+        return this.setNodeType(node.id, this.checkTernaryExpr(node, scope));
+
+      case SyntaxKind.CastExpr:
+        return this.setNodeType(node.id, this.checkCastExpr(node, scope));
+
+      case SyntaxKind.InstanceofExpr:
+        return this.setNodeType(node.id, this.checkInstanceofExpr(node, scope));
+
+      case SyntaxKind.SwitchExpr:
+        return this.setNodeType(node.id, this.checkSwitchExpr(node, scope));
+
+      default:
+        return this.setNodeType(node.id, TYPE_ERROR);
+    }
+  }
+
+  private checkLiteral(node: SyntaxNode): JavaType {
+    const tok = node.tokens()[0];
+    if (!tok) return TYPE_ERROR;
+    switch (tok.kind) {
+      case TokenKind.IntLiteral:
+        return TYPE_INT;
+      case TokenKind.LongLiteral:
+        return TYPE_LONG;
+      case TokenKind.DoubleLiteral:
+      case TokenKind.FloatLiteral:
+        return TYPE_DOUBLE;
+      case TokenKind.CharLiteral:
+        return TYPE_CHAR;
+      case TokenKind.StringLiteral:
+      case TokenKind.TextBlockLiteral:
+        return TYPE_STRING;
+      case TokenKind.TrueKeyword:
+      case TokenKind.FalseKeyword:
+        return TYPE_BOOLEAN;
+      case TokenKind.NullKeyword:
+        return TYPE_NULL;
+      default:
+        return TYPE_ERROR;
+    }
+  }
+
+  private checkIdentifier(node: SyntaxNode, scope: LexicalScope): JavaType {
+    const tok = node.tokens()[0];
+    if (!tok) return TYPE_ERROR;
+    const name = tok.text;
+
+    // 1. Local variable / parameter
+    const local = scope.lookup(name);
+    if (local !== null) {
+      this.setResolvedSymbol(node.id, { kind: "local", symbol: local });
+      return local.type;
+    }
+
+    // 2. Field in current class or superclass
+    if (this.currentClass !== null) {
+      const field = this.lookupField(this.currentClass.name, name);
+      if (field !== null) {
+        if (!field.isStatic && this.currentIsStatic) {
+          this.diagnostics.push(
+            diagUnresolvedSymbol(
+              this.currentUri,
+              node.span,
+              this.currentLineIndex,
+              "Instanzfeld in static-Kontext",
+              name,
+              node.id,
+            ),
+          );
+          return TYPE_ERROR;
+        }
+        this.setResolvedSymbol(node.id, { kind: "field", symbol: field });
+        return field.type;
+      }
+    }
+
+    // 3. Class name (for static member access like `Foo.x`, `Math.abs`, `System.out`, `IO.println`)
+    if (this.classes.has(name)) {
+      this.setResolvedSymbol(node.id, { kind: "class_ref", className: name });
+      return makeClassType(name);
+    }
+    if (
+      name === "System" ||
+      name === "IO" ||
+      name === "Math" ||
+      name === "Integer" ||
+      name === "Long" ||
+      name === "Double" ||
+      name === "String" ||
+      name === "Object"
+    ) {
+      this.setResolvedSymbol(node.id, { kind: "builtin_class", className: name });
+      return makeClassType(name);
+    }
+
+    this.diagnostics.push(
+      diagUnresolvedSymbol(this.currentUri, node.span, this.currentLineIndex, "Variable", name, node.id),
+    );
+    return TYPE_ERROR;
+  }
+
+  private lookupField(className: string, fieldName: string): FieldSymbol | null {
+    const visited = new Set<string>();
+    let cur = this.classes.get(className);
+    while (cur !== undefined) {
+      if (visited.has(cur.name)) return null;
+      visited.add(cur.name);
+      const found = cur.fields.get(fieldName);
+      if (found !== undefined) return found;
+      cur = cur.superClassName ? this.classes.get(cur.superClassName) : undefined;
+    }
+    return null;
+  }
+
+  private checkMemberAccess(node: SyntaxNode, scope: LexicalScope): JavaType {
+    const targetNode = node.children()[0];
+    const memberTok = findDirectToken(node, TokenKind.Identifier);
+    if (!targetNode || !memberTok) return TYPE_ERROR;
+    const memberName = memberTok.text;
+
+    const targetType = this.checkExpression(targetNode, scope);
+    const targetSym = this.resolvedSymbols.get(makeNodeKey(this.currentUri, targetNode.id));
+
+    // Built-in static fields / `System.out`
+    if (targetSym?.kind === "builtin_class") {
+      if (targetSym.className === "System" && memberName === "out") {
+        this.setResolvedSymbol(node.id, { kind: "system_out" });
+        return makeClassType("PrintStream");
+      }
+      if (targetSym.className === "Math") {
+        if (memberName === "PI") {
+          this.setResolvedSymbol(node.id, { kind: "static_const", name: "Math.PI", type: TYPE_DOUBLE, value: Math.PI });
+          return TYPE_DOUBLE;
+        }
+        if (memberName === "E") {
+          this.setResolvedSymbol(node.id, { kind: "static_const", name: "Math.E", type: TYPE_DOUBLE, value: Math.E });
+          return TYPE_DOUBLE;
+        }
+      }
+      if (targetSym.className === "Integer") {
+        if (memberName === "MAX_VALUE") {
+          this.setResolvedSymbol(node.id, { kind: "static_const", name: "Integer.MAX_VALUE", type: TYPE_INT, value: 2147483647 });
+          return TYPE_INT;
+        }
+        if (memberName === "MIN_VALUE") {
+          this.setResolvedSymbol(node.id, { kind: "static_const", name: "Integer.MIN_VALUE", type: TYPE_INT, value: -2147483648 });
+          return TYPE_INT;
+        }
+      }
+      if (targetSym.className === "Long") {
+        if (memberName === "MAX_VALUE") {
+          this.setResolvedSymbol(node.id, { kind: "static_const", name: "Long.MAX_VALUE", type: TYPE_LONG, value: 9223372036854775807n });
+          return TYPE_LONG;
+        }
+        if (memberName === "MIN_VALUE") {
+          this.setResolvedSymbol(node.id, { kind: "static_const", name: "Long.MIN_VALUE", type: TYPE_LONG, value: -9223372036854775808n });
+          return TYPE_LONG;
+        }
+      }
+    }
+
+    if (isErrorType(targetType)) return TYPE_ERROR;
+
+    // Array `.length`
+    if (targetType.kind === "array" && memberName === "length") {
+      this.setResolvedSymbol(node.id, { kind: "array_length" });
+      return TYPE_INT;
+    }
+
+    // Class field (static or instance)
+    if (targetType.kind === "class") {
+      const field = this.lookupField(targetType.name, memberName);
+      if (field !== null) {
+        if (targetSym?.kind === "class_ref" && !field.isStatic) {
+          this.diagnostics.push(
+            diagUnresolvedSymbol(
+              this.currentUri,
+              memberTok.span,
+              this.currentLineIndex,
+              "Statisches Feld",
+              `${targetType.name}.${memberName}`,
+              node.id,
+            ),
+          );
+          return TYPE_ERROR;
+        }
+        this.setResolvedSymbol(node.id, { kind: "field", symbol: field });
+        return field.type;
+      }
+    }
+
+    this.diagnostics.push(
+      diagUnresolvedSymbol(
+        this.currentUri,
+        memberTok.span,
+        this.currentLineIndex,
+        "Feld",
+        `${typeToString(targetType)}.${memberName}`,
+        node.id,
+      ),
+    );
+    return TYPE_ERROR;
+  }
+
+  private checkCallExpr(node: SyntaxNode, scope: LexicalScope): JavaType {
+    const callee = node.children()[0];
+    const argListNode = findDirectChild(node, SyntaxKind.ArgumentList);
+    if (!callee) return TYPE_ERROR;
+
+    const argNodes = argListNode ? argListNode.children() : [];
+    const argTypes = argNodes.map((a) => this.checkExpression(a, scope));
+
+    // 1. Constructor chaining: `this(...)` or `super(...)`
+    if (callee.kind === SyntaxKind.ThisExpr || callee.kind === SyntaxKind.SuperExpr) {
+      const isSuper = callee.kind === SyntaxKind.SuperExpr;
+      const targetClassName = isSuper
+        ? this.currentClass?.superClassName ?? null
+        : this.currentClass?.name ?? null;
+      if (targetClassName === null || targetClassName === "Object") {
+        this.setResolvedSymbol(node.id, { kind: "ctor_chain", kindName: isSuper ? "super" : "this", symbol: null });
+        return TYPE_VOID;
+      }
+      const cls = this.classes.get(targetClassName);
+      if (!cls) return TYPE_VOID;
+      const resolvedCtor = this.resolveOverload(
+        cls.constructors,
+        argTypes,
+        (c) => c.params.map((p) => p.type),
+        callee.span,
+        isSuper ? "super" : "this",
+        node.id,
+      );
+      this.setResolvedSymbol(node.id, {
+        kind: "ctor_chain",
+        kindName: isSuper ? "super" : "this",
+        symbol: resolvedCtor,
+      });
+      return TYPE_VOID;
+    }
+
+    // 2. Unqualified call: `foo(args)` -> method on current class (or superclass)
+    if (callee.kind === SyntaxKind.IdentifierExpr) {
+      const nameTok = callee.tokens()[0];
+      if (!nameTok) return TYPE_ERROR;
+      const methodName = nameTok.text;
+
+      if (this.currentClass !== null) {
+        const candidates = this.collectMethods(this.currentClass.name, methodName);
+        if (candidates.length > 0) {
+          const resolved = this.resolveOverload(
+            candidates,
+            argTypes,
+            (m) => m.params.map((p) => p.type),
+            nameTok.span,
+            methodName,
+            node.id,
+          );
+          if (resolved !== null) {
+            if (!resolved.isStatic && this.currentIsStatic) {
+              this.diagnostics.push(
+                diagUnresolvedSymbol(
+                  this.currentUri,
+                  nameTok.span,
+                  this.currentLineIndex,
+                  "Instanzmethode in static-Kontext",
+                  methodName,
+                  node.id,
+                ),
+              );
+              return TYPE_ERROR;
+            }
+            this.setResolvedSymbol(node.id, { kind: "method", symbol: resolved, isSuperCall: false });
+            return resolved.returnType;
+          }
+          return TYPE_ERROR;
+        }
+      }
+
+      this.diagnostics.push(
+        diagUnresolvedSymbol(this.currentUri, nameTok.span, this.currentLineIndex, "Methode", methodName, node.id),
+      );
+      return TYPE_ERROR;
+    }
+
+    // 3. Qualified call: `recv.method(args)`
+    if (callee.kind === SyntaxKind.MemberAccessExpr) {
+      const recvNode = callee.children()[0];
+      const memberTok = findDirectToken(callee, TokenKind.Identifier);
+      if (!recvNode || !memberTok) return TYPE_ERROR;
+      const methodName = memberTok.text;
+
+      const recvType = this.checkExpression(recvNode, scope);
+      const recvSym = this.resolvedSymbols.get(makeNodeKey(this.currentUri, recvNode.id));
+
+      // `System.out.println(...)` / `System.out.print(...)`
+      if (recvSym?.kind === "system_out") {
+        if (methodName === "println" && argTypes.length <= 1) {
+          if (argTypes.length === 1 && isVoidType(argTypes[0]!)) {
+            this.diagnostics.push(
+              diagTypeMismatch(this.currentUri, argNodes[0]!.span, this.currentLineIndex, "einen Wert", "void", argNodes[0]!.id),
+            );
+            return TYPE_ERROR;
+          }
+          this.setResolvedSymbol(node.id, {
+            kind: "builtin_call",
+            builtin: "System.out.println",
+            argTypes,
+            returnType: TYPE_VOID,
+          });
+          return TYPE_VOID;
+        }
+        if (methodName === "print" && argTypes.length === 1) {
+          if (isVoidType(argTypes[0]!)) {
+            this.diagnostics.push(
+              diagTypeMismatch(this.currentUri, argNodes[0]!.span, this.currentLineIndex, "einen Wert", "void", argNodes[0]!.id),
+            );
+            return TYPE_ERROR;
+          }
+          this.setResolvedSymbol(node.id, {
+            kind: "builtin_call",
+            builtin: "System.out.print",
+            argTypes,
+            returnType: TYPE_VOID,
+          });
+          return TYPE_VOID;
+        }
+      }
+
+      // Built-in static classes: `IO`, `Math`, `Integer`, `Double`, `String`
+      if (recvSym?.kind === "builtin_class") {
+        if (recvSym.className === "IO") {
+          if (methodName === "println" && argTypes.length <= 1) {
+            if (argTypes.length === 1 && isVoidType(argTypes[0]!)) {
+              this.diagnostics.push(
+                diagTypeMismatch(this.currentUri, argNodes[0]!.span, this.currentLineIndex, "einen Wert", "void", argNodes[0]!.id),
+              );
+              return TYPE_ERROR;
+            }
+            this.setResolvedSymbol(node.id, {
+              kind: "builtin_call",
+              builtin: "IO.println",
+              argTypes,
+              returnType: TYPE_VOID,
+            });
+            return TYPE_VOID;
+          }
+          if (methodName === "print" && argTypes.length === 1) {
+            if (isVoidType(argTypes[0]!)) {
+              this.diagnostics.push(
+                diagTypeMismatch(this.currentUri, argNodes[0]!.span, this.currentLineIndex, "einen Wert", "void", argNodes[0]!.id),
+              );
+              return TYPE_ERROR;
+            }
+            this.setResolvedSymbol(node.id, {
+              kind: "builtin_call",
+              builtin: "IO.print",
+              argTypes,
+              returnType: TYPE_VOID,
+            });
+            return TYPE_VOID;
+          }
+        }
+
+        if (recvSym.className === "Math") {
+          const specs = MATH_METHODS[methodName];
+          if (specs) {
+            const matched = this.resolveOverload(specs, argTypes, (s) => s.params, memberTok.span, `Math.${methodName}`, node.id);
+            if (matched) {
+              this.setResolvedSymbol(node.id, {
+                kind: "builtin_call",
+                builtin: matched.builtin,
+                argTypes: matched.params,
+                returnType: matched.returnType,
+              });
+              return matched.returnType;
+            }
+            return TYPE_ERROR;
+          }
+        }
+
+        if (recvSym.className === "Integer") {
+          if (methodName === "parseInt" && argTypes.length === 1 && isAssignable(TYPE_STRING, argTypes[0]!, (a, b) => this.isSubtype(a, b))) {
+            this.setResolvedSymbol(node.id, { kind: "builtin_call", builtin: "Integer.parseInt", argTypes: [TYPE_STRING], returnType: TYPE_INT });
+            return TYPE_INT;
+          }
+          if (methodName === "toString" && argTypes.length === 1 && isAssignable(TYPE_INT, argTypes[0]!, (a, b) => this.isSubtype(a, b))) {
+            this.setResolvedSymbol(node.id, { kind: "builtin_call", builtin: "Integer.toString", argTypes: [TYPE_INT], returnType: TYPE_STRING });
+            return TYPE_STRING;
+          }
+        }
+
+        if (recvSym.className === "Double") {
+          if (methodName === "parseDouble" && argTypes.length === 1 && isAssignable(TYPE_STRING, argTypes[0]!, (a, b) => this.isSubtype(a, b))) {
+            this.setResolvedSymbol(node.id, { kind: "builtin_call", builtin: "Double.parseDouble", argTypes: [TYPE_STRING], returnType: TYPE_DOUBLE });
+            return TYPE_DOUBLE;
+          }
+          if (methodName === "isNaN" && argTypes.length === 1 && isAssignable(TYPE_DOUBLE, argTypes[0]!, (a, b) => this.isSubtype(a, b))) {
+            this.setResolvedSymbol(node.id, { kind: "builtin_call", builtin: "Double.isNaN", argTypes: [TYPE_DOUBLE], returnType: TYPE_BOOLEAN });
+            return TYPE_BOOLEAN;
+          }
+          if (methodName === "isInfinite" && argTypes.length === 1 && isAssignable(TYPE_DOUBLE, argTypes[0]!, (a, b) => this.isSubtype(a, b))) {
+            this.setResolvedSymbol(node.id, { kind: "builtin_call", builtin: "Double.isInfinite", argTypes: [TYPE_DOUBLE], returnType: TYPE_BOOLEAN });
+            return TYPE_BOOLEAN;
+          }
+        }
+
+        if (recvSym.className === "String" && methodName === "valueOf" && argTypes.length === 1) {
+          if (isVoidType(argTypes[0]!)) {
+            this.diagnostics.push(
+              diagTypeMismatch(this.currentUri, argNodes[0]!.span, this.currentLineIndex, "einen Wert", "void", argNodes[0]!.id),
+            );
+            return TYPE_ERROR;
+          }
+          this.setResolvedSymbol(node.id, { kind: "builtin_call", builtin: "String.valueOf", argTypes, returnType: TYPE_STRING });
+          return TYPE_STRING;
+        }
+      }
+
+      if (isErrorType(recvType)) return TYPE_ERROR;
+
+      // `String` instance methods
+      if (isStringType(recvType) && recvSym?.kind !== "builtin_class") {
+        const specs = STRING_METHODS[methodName];
+        if (specs) {
+          const matched = this.resolveOverload(specs, argTypes, (s) => s.params, memberTok.span, `String.${methodName}`, node.id);
+          if (matched) {
+            this.setResolvedSymbol(node.id, {
+              kind: "builtin_call",
+              builtin: matched.builtin,
+              argTypes: matched.params,
+              returnType: matched.returnType,
+            });
+            return matched.returnType;
+          }
+          return TYPE_ERROR;
+        }
+      }
+
+      // User class methods (static or instance)
+      if (recvType.kind === "class") {
+        const candidates = this.collectMethods(recvType.name, methodName);
+        if (candidates.length > 0) {
+          const resolved = this.resolveOverload(
+            candidates,
+            argTypes,
+            (m) => m.params.map((p) => p.type),
+            memberTok.span,
+            `${recvType.name}.${methodName}`,
+            node.id,
+          );
+          if (resolved !== null) {
+            if (recvSym?.kind === "class_ref" && !resolved.isStatic) {
+              this.diagnostics.push(
+                diagUnresolvedSymbol(
+                  this.currentUri,
+                  memberTok.span,
+                  this.currentLineIndex,
+                  "Statische Methode",
+                  `${recvType.name}.${methodName}`,
+                  node.id,
+                ),
+              );
+              return TYPE_ERROR;
+            }
+            this.setResolvedSymbol(node.id, {
+              kind: "method",
+              symbol: resolved,
+              isSuperCall: recvNode.kind === SyntaxKind.SuperExpr,
+            });
+            return resolved.returnType;
+          }
+          return TYPE_ERROR;
+        }
+
+        // Fallback Object methods (`equals`, `toString`)
+        if (methodName === "equals" && argTypes.length === 1) {
+          if (isVoidType(argTypes[0]!)) {
+            this.diagnostics.push(
+              diagTypeMismatch(this.currentUri, argNodes[0]!.span, this.currentLineIndex, "Object", "void", argNodes[0]!.id),
+            );
+            return TYPE_ERROR;
+          }
+          this.setResolvedSymbol(node.id, { kind: "builtin_call", builtin: "Object.equals", argTypes: [TYPE_OBJECT], returnType: TYPE_BOOLEAN });
+          return TYPE_BOOLEAN;
+        }
+        if (methodName === "toString" && argTypes.length === 0) {
+          this.setResolvedSymbol(node.id, { kind: "builtin_call", builtin: "Object.toString", argTypes: [], returnType: TYPE_STRING });
+          return TYPE_STRING;
+        }
+      }
+
+      this.diagnostics.push(
+        diagUnresolvedSymbol(
+          this.currentUri,
+          memberTok.span,
+          this.currentLineIndex,
+          "Methode",
+          `${typeToString(recvType)}.${methodName}`,
+          node.id,
+        ),
+      );
+      return TYPE_ERROR;
+    }
+
+    return TYPE_ERROR;
+  }
+
+  private collectMethods(className: string, methodName: string): MethodSymbol[] {
+    const result: MethodSymbol[] = [];
+    const seenSigs = new Set<string>();
+    const visited = new Set<string>();
+    let cur = this.classes.get(className);
+    while (cur !== undefined) {
+      if (visited.has(cur.name)) break;
+      visited.add(cur.name);
+      for (const m of cur.methods) {
+        if (m.name !== methodName) continue;
+        const sig = methodSignatureKey(m.name, m.params);
+        if (!seenSigs.has(sig)) {
+          seenSigs.add(sig);
+          result.push(m);
+        }
+      }
+      cur = cur.superClassName ? this.classes.get(cur.superClassName) : undefined;
+    }
+    return result;
+  }
+
+  private resolveOverload<T>(
+    candidates: readonly T[],
+    argTypes: readonly JavaType[],
+    getParams: (c: T) => readonly JavaType[],
+    span: TextSpan,
+    displayName: string,
+    nodeId: number,
+  ): T | null {
+    if (argTypes.some(isErrorType)) {
+      const sameArity = candidates.find((c) => getParams(c).length === argTypes.length);
+      return sameArity ?? candidates[0] ?? null;
+    }
+
+    const isSub = (a: string, b: string): boolean => this.isSubtype(a, b);
+    const applicable = candidates.filter((c) => isParamsApplicable(getParams(c), argTypes, isSub));
+
+    if (applicable.length === 1) {
+      return applicable[0]!;
+    }
+
+    if (applicable.length > 1) {
+      // JLS §15.12.2.5: select the unique candidate that is more specific than all other applicable candidates
+      const maximallySpecific: T[] = [];
+      for (let i = 0; i < applicable.length; i++) {
+        const ci = applicable[i]!;
+        const pi = getParams(ci);
+        let dominatesAll = true;
+        for (let j = 0; j < applicable.length; j++) {
+          if (i === j) continue;
+          const pj = getParams(applicable[j]!);
+          if (!isParamsMoreSpecific(pi, pj, isSub)) {
+            dominatesAll = false;
+            break;
+          }
+        }
+        if (dominatesAll) {
+          maximallySpecific.push(ci);
+        }
+      }
+
+      if (maximallySpecific.length === 1) {
+        return maximallySpecific[0]!;
+      }
+
+      this.diagnostics.push(
+        diagOverloadAmbiguous(
+          this.currentUri,
+          span,
+          this.currentLineIndex,
+          displayName,
+          argTypes.map(typeToString).join(", "),
+          nodeId,
+        ),
+      );
+      return null;
+    }
+
+    // No applicable overload -> emit TYPE_MISMATCH
+    const expectedSig =
+      candidates.length === 1
+        ? `(${getParams(candidates[0]!).map(typeToString).join(", ")})`
+        : `passende Argumente für ${displayName}`;
+    this.diagnostics.push(
+      diagTypeMismatch(
+        this.currentUri,
+        span,
+        this.currentLineIndex,
+        expectedSig,
+        `(${argTypes.map(typeToString).join(", ")})`,
+        nodeId,
+      ),
+    );
+    return null;
+  }
+
+  private checkNewExpr(node: SyntaxNode, scope: LexicalScope): JavaType {
+    const typeNode = node.children().find((c) => c.kind === SyntaxKind.TypeReference);
+    const argListNode = findDirectChild(node, SyntaxKind.ArgumentList);
+    const argNodes = argListNode ? argListNode.children() : [];
+    const argTypes = argNodes.map((a) => this.checkExpression(a, scope));
+
+    if (!typeNode) return TYPE_ERROR;
+    const className = this.extractTypeReferenceName(typeNode);
+
+    if (className === "String") {
+      return TYPE_STRING;
+    }
+
+    const cls = this.classes.get(className);
+    if (!cls) {
+      this.diagnostics.push(
+        diagUnresolvedSymbol(this.currentUri, typeNode.span, this.currentLineIndex, "Klasse", className, node.id),
+      );
+      return TYPE_ERROR;
+    }
+
+    const ctor = this.resolveOverload(
+      cls.constructors,
+      argTypes,
+      (c) => c.params.map((p) => p.type),
+      typeNode.span,
+      `new ${className}`,
+      node.id,
+    );
+    if (ctor) {
+      this.setResolvedSymbol(node.id, { kind: "constructor", symbol: ctor });
+    }
+    return makeClassType(className);
+  }
+
+  private checkArrayCreationExpr(node: SyntaxNode, scope: LexicalScope): JavaType {
+    const baseTypeNode = node.children().find((c) => isTypeNodeKind(c.kind));
+    if (!baseTypeNode) return TYPE_ERROR;
+    const baseType = this.resolveTypeNode(baseTypeNode, this.currentUri, this.currentLineIndex, true);
+
+    let dims = 0;
+    for (const tok of node.tokens()) {
+      if (tok.kind === TokenKind.LBracket) dims++;
+    }
+
+    let arrType = baseType;
+    for (let i = 0; i < dims; i++) arrType = makeArrayType(arrType);
+
+    for (const child of node.children()) {
+      if (child === baseTypeNode) continue;
+      if (child.kind === SyntaxKind.ArrayInitializer) {
+        this.checkInitializer(child, arrType, scope);
+      } else {
+        const sizeType = this.checkExpression(child, scope);
+        if (!isAssignable(TYPE_INT, sizeType, (a, b) => this.isSubtype(a, b))) {
+          this.diagnostics.push(
+            diagTypeMismatch(this.currentUri, child.span, this.currentLineIndex, "int", typeToString(sizeType), child.id),
+          );
+        }
+      }
+    }
+    return arrType;
+  }
+
+  private checkArrayAccessExpr(node: SyntaxNode, scope: LexicalScope): JavaType {
+    const children = node.children();
+    const arrNode = children[0];
+    const idxNode = children[1];
+    if (!arrNode || !idxNode) return TYPE_ERROR;
+
+    const arrType = this.checkExpression(arrNode, scope);
+    const idxType = this.checkExpression(idxNode, scope);
+
+    if (!isAssignable(TYPE_INT, idxType, (a, b) => this.isSubtype(a, b))) {
+      this.diagnostics.push(
+        diagTypeMismatch(this.currentUri, idxNode.span, this.currentLineIndex, "int", typeToString(idxType), idxNode.id),
+      );
+    }
+
+    if (isErrorType(arrType)) return TYPE_ERROR;
+    if (arrType.kind !== "array") {
+      this.diagnostics.push(
+        diagTypeMismatch(this.currentUri, arrNode.span, this.currentLineIndex, "Array", typeToString(arrType), arrNode.id),
+      );
+      return TYPE_ERROR;
+    }
+    return arrType.element;
+  }
+
+  private checkUnaryExpr(node: SyntaxNode, scope: LexicalScope): JavaType {
+    const opTok = node.tokens()[0];
+    const operand = node.children()[0];
+    if (!opTok || !operand) return TYPE_ERROR;
+
+    const t = this.checkExpression(operand, scope);
+    if (isErrorType(t)) return TYPE_ERROR;
+
+    switch (opTok.kind) {
+      case TokenKind.Bang:
+        if (!isBooleanType(t)) {
+          this.diagnostics.push(
+            diagTypeMismatch(this.currentUri, operand.span, this.currentLineIndex, "boolean", typeToString(t), operand.id),
+          );
+          return TYPE_ERROR;
+        }
+        return TYPE_BOOLEAN;
+
+      case TokenKind.Plus:
+      case TokenKind.Minus:
+        if (!isNumericType(t)) {
+          this.diagnostics.push(
+            diagTypeMismatch(this.currentUri, operand.span, this.currentLineIndex, "Zahlentyp", typeToString(t), operand.id),
+          );
+          return TYPE_ERROR;
+        }
+        return unaryNumericPromotion(t);
+
+      case TokenKind.Tilde:
+        if (!isIntegralType(t)) {
+          this.diagnostics.push(
+            diagTypeMismatch(this.currentUri, operand.span, this.currentLineIndex, "Ganzzahltyp", typeToString(t), operand.id),
+          );
+          return TYPE_ERROR;
+        }
+        return unaryNumericPromotion(t);
+
+      case TokenKind.PlusPlus:
+      case TokenKind.MinusMinus:
+        this.checkMutationAllowed(operand);
+        if (!isNumericType(t)) {
+          this.diagnostics.push(
+            diagTypeMismatch(this.currentUri, operand.span, this.currentLineIndex, "Zahlentyp", typeToString(t), operand.id),
+          );
+          return TYPE_ERROR;
+        }
+        return t;
+
+      default:
+        return TYPE_ERROR;
+    }
+  }
+
+  private checkPostfixExpr(node: SyntaxNode, scope: LexicalScope): JavaType {
+    const operand = node.children()[0];
+    if (!operand) return TYPE_ERROR;
+    const t = this.checkExpression(operand, scope);
+    this.checkMutationAllowed(operand);
+    if (!isErrorType(t) && !isNumericType(t)) {
+      this.diagnostics.push(
+        diagTypeMismatch(this.currentUri, operand.span, this.currentLineIndex, "Zahlentyp", typeToString(t), operand.id),
+      );
+      return TYPE_ERROR;
+    }
+    return t;
+  }
+
+  private checkBinaryExpr(node: SyntaxNode, scope: LexicalScope): JavaType {
+    const children = node.children();
+    const lhsNode = children[0];
+    const rhsNode = children[1];
+    const opTok = node.tokens()[0];
+    if (!lhsNode || !rhsNode || !opTok) return TYPE_ERROR;
+
+    const lhs = this.checkExpression(lhsNode, scope);
+    const rhs = this.checkExpression(rhsNode, scope);
+    if (isErrorType(lhs) || isErrorType(rhs)) {
+      if (
+        opTok.kind === TokenKind.EqEq ||
+        opTok.kind === TokenKind.BangEq ||
+        opTok.kind === TokenKind.Lt ||
+        opTok.kind === TokenKind.LtEq ||
+        opTok.kind === TokenKind.Gt ||
+        opTok.kind === TokenKind.GtEq ||
+        opTok.kind === TokenKind.AmpAmp ||
+        opTok.kind === TokenKind.PipePipe
+      ) {
+        return TYPE_BOOLEAN;
+      }
+      return TYPE_ERROR;
+    }
+
+    switch (opTok.kind) {
+      case TokenKind.Plus:
+        if (isStringType(lhs) || isStringType(rhs)) {
+          if (isVoidType(lhs) || isVoidType(rhs)) {
+            this.diagnostics.push(
+              diagTypeMismatch(this.currentUri, node.span, this.currentLineIndex, "einen Wert", "void", node.id),
+            );
+            return TYPE_ERROR;
+          }
+          return TYPE_STRING;
+        }
+        if (!isNumericType(lhs) || !isNumericType(rhs)) {
+          this.diagnostics.push(
+            diagTypeMismatch(this.currentUri, node.span, this.currentLineIndex, "Zahl oder String", `${typeToString(lhs)} + ${typeToString(rhs)}`, node.id),
+          );
+          return TYPE_ERROR;
+        }
+        return binaryNumericPromotion(lhs, rhs);
+
+      case TokenKind.Minus:
+      case TokenKind.Star:
+      case TokenKind.Slash:
+      case TokenKind.Percent:
+        if (!isNumericType(lhs) || !isNumericType(rhs)) {
+          this.diagnostics.push(
+            diagTypeMismatch(this.currentUri, node.span, this.currentLineIndex, "Zahlentyp", `${typeToString(lhs)} ${opTok.text} ${typeToString(rhs)}`, node.id),
+          );
+          return TYPE_ERROR;
+        }
+        return binaryNumericPromotion(lhs, rhs);
+
+      case TokenKind.Amp:
+      case TokenKind.Pipe:
+      case TokenKind.Caret:
+        if (isBooleanType(lhs) && isBooleanType(rhs)) return TYPE_BOOLEAN;
+        if (isIntegralType(lhs) && isIntegralType(rhs)) return binaryNumericPromotion(lhs, rhs);
+        this.diagnostics.push(
+          diagTypeMismatch(this.currentUri, node.span, this.currentLineIndex, "Ganzzahl oder boolean", `${typeToString(lhs)} ${opTok.text} ${typeToString(rhs)}`, node.id),
+        );
+        return TYPE_ERROR;
+
+      case TokenKind.LtLt:
+      case TokenKind.GtGt:
+      case TokenKind.GtGtGt:
+        if (!isIntegralType(lhs) || !isIntegralType(rhs)) {
+          this.diagnostics.push(
+            diagTypeMismatch(this.currentUri, node.span, this.currentLineIndex, "Ganzzahltyp", `${typeToString(lhs)} ${opTok.text} ${typeToString(rhs)}`, node.id),
+          );
+          return TYPE_ERROR;
+        }
+        return unaryNumericPromotion(lhs);
+
+      case TokenKind.Lt:
+      case TokenKind.LtEq:
+      case TokenKind.Gt:
+      case TokenKind.GtEq:
+        if (!isNumericType(lhs) || !isNumericType(rhs)) {
+          this.diagnostics.push(
+            diagTypeMismatch(this.currentUri, node.span, this.currentLineIndex, "Zahlentyp", `${typeToString(lhs)} ${opTok.text} ${typeToString(rhs)}`, node.id),
+          );
+        }
+        return TYPE_BOOLEAN;
+
+      case TokenKind.EqEq:
+      case TokenKind.BangEq: {
+        if (isStringType(lhs) && isStringType(rhs)) {
+          this.diagnostics.push(
+            diagStringEqualityWarning(
+              this.currentUri,
+              opTok.span,
+              this.currentLineIndex,
+              opTok.kind === TokenKind.EqEq ? "==" : "!=",
+              node.id,
+            ),
+          );
+          return TYPE_BOOLEAN;
+        }
+        const compatible =
+          (isNumericType(lhs) && isNumericType(rhs)) ||
+          (isBooleanType(lhs) && isBooleanType(rhs)) ||
+          (isReferenceType(lhs) && isReferenceType(rhs));
+        if (!compatible) {
+          this.diagnostics.push(
+            diagTypeMismatch(this.currentUri, node.span, this.currentLineIndex, typeToString(lhs), typeToString(rhs), node.id),
+          );
+        }
+        return TYPE_BOOLEAN;
+      }
+
+      case TokenKind.AmpAmp:
+      case TokenKind.PipePipe:
+        if (!isBooleanType(lhs)) {
+          this.diagnostics.push(
+            diagTypeMismatch(this.currentUri, lhsNode.span, this.currentLineIndex, "boolean", typeToString(lhs), lhsNode.id),
+          );
+        }
+        if (!isBooleanType(rhs)) {
+          this.diagnostics.push(
+            diagTypeMismatch(this.currentUri, rhsNode.span, this.currentLineIndex, "boolean", typeToString(rhs), rhsNode.id),
+          );
+        }
+        return TYPE_BOOLEAN;
+
+      default:
+        return TYPE_ERROR;
+    }
+  }
+
+  private checkAssignmentExpr(node: SyntaxNode, scope: LexicalScope): JavaType {
+    const children = node.children();
+    const lhsNode = children[0];
+    const rhsNode = children[1];
+    const opTok = node.tokens()[0];
+    if (!lhsNode || !rhsNode || !opTok) return TYPE_ERROR;
+
+    const lhsType = this.checkExpression(lhsNode, scope);
+    const rhsType = this.checkExpression(rhsNode, scope);
+    this.checkMutationAllowed(lhsNode);
+
+    if (isErrorType(lhsType) || isErrorType(rhsType)) return lhsType;
+
+    if (opTok.kind === TokenKind.Assign) {
+      if (!isAssignable(lhsType, rhsType, (a, b) => this.isSubtype(a, b))) {
+        this.diagnostics.push(
+          diagTypeMismatch(
+            this.currentUri,
+            rhsNode.span,
+            this.currentLineIndex,
+            typeToString(lhsType),
+            typeToString(rhsType),
+            rhsNode.id,
+          ),
+        );
+      }
+      return lhsType;
+    }
+
+    // Compound assignment: `+=` on String accepts any non-void value; numeric compound accepts numeric
+    if (opTok.kind === TokenKind.PlusAssign && isStringType(lhsType)) {
+      if (isVoidType(rhsType)) {
+        this.diagnostics.push(
+          diagTypeMismatch(this.currentUri, rhsNode.span, this.currentLineIndex, "einen Wert", "void", rhsNode.id),
+        );
+        return TYPE_ERROR;
+      }
+      return TYPE_STRING;
+    }
+    if (!isNumericType(lhsType) || !isNumericType(rhsType)) {
+      this.diagnostics.push(
+        diagTypeMismatch(
+          this.currentUri,
+          node.span,
+          this.currentLineIndex,
+          typeToString(lhsType),
+          typeToString(rhsType),
+          node.id,
+        ),
+      );
+    }
+    return lhsType;
+  }
+
+  private checkMutationAllowed(lhsNode: SyntaxNode): void {
+    const sym = this.resolvedSymbols.get(makeNodeKey(this.currentUri, lhsNode.id));
+    if (!sym) return;
+    if (sym.kind === "local" && sym.symbol.isFinal) {
+      this.diagnostics.push(
+        diagFinalMutation(this.currentUri, lhsNode.span, this.currentLineIndex, sym.symbol.name, lhsNode.id),
+      );
+    } else if (sym.kind === "field" && sym.symbol.isFinal && !this.currentInConstructor) {
+      this.diagnostics.push(
+        diagFinalMutation(this.currentUri, lhsNode.span, this.currentLineIndex, sym.symbol.name, lhsNode.id),
+      );
+    }
+  }
+
+  private checkTernaryExpr(node: SyntaxNode, scope: LexicalScope): JavaType {
+    const children = node.children();
+    const cond = children[0];
+    const thenExpr = children[1];
+    const elseExpr = children[2];
+    if (!cond || !thenExpr || !elseExpr) return TYPE_ERROR;
+
+    const condType = this.checkExpression(cond, scope);
+    if (!isBooleanType(condType) && !isErrorType(condType)) {
+      this.diagnostics.push(
+        diagTypeMismatch(this.currentUri, cond.span, this.currentLineIndex, "boolean", typeToString(condType), cond.id),
+      );
+    }
+    const t1 = this.checkExpression(thenExpr, scope);
+    const t2 = this.checkExpression(elseExpr, scope);
+    if (isVoidType(t1)) {
+      this.diagnostics.push(
+        diagTypeMismatch(this.currentUri, thenExpr.span, this.currentLineIndex, "einen Wert", "void", thenExpr.id),
+      );
+      return TYPE_ERROR;
+    }
+    if (isVoidType(t2)) {
+      this.diagnostics.push(
+        diagTypeMismatch(this.currentUri, elseExpr.span, this.currentLineIndex, "einen Wert", "void", elseExpr.id),
+      );
+      return TYPE_ERROR;
+    }
+    if (isErrorType(t1)) return t2;
+    if (isErrorType(t2)) return t1;
+    if (typesEqual(t1, t2)) return t1;
+    if (isNumericType(t1) && isNumericType(t2)) return binaryNumericPromotion(t1, t2);
+    if (t1.kind === "null") return t2;
+    if (t2.kind === "null") return t1;
+    if (isAssignable(t1, t2, (a, b) => this.isSubtype(a, b))) return t1;
+    if (isAssignable(t2, t1, (a, b) => this.isSubtype(a, b))) return t2;
+    return TYPE_OBJECT;
+  }
+
+  private checkCastExpr(node: SyntaxNode, scope: LexicalScope): JavaType {
+    const typeNode = node.children().find((c) => isTypeNodeKind(c.kind));
+    const exprNode = node.children()[node.children().length - 1];
+    if (!typeNode || !exprNode || exprNode === typeNode) return TYPE_ERROR;
+
+    const targetType = this.resolveTypeNode(typeNode, this.currentUri, this.currentLineIndex, true);
+    const sourceType = this.checkExpression(exprNode, scope);
+
+    if (!canCast(targetType, sourceType, (a, b) => this.isSubtype(a, b))) {
+      this.diagnostics.push(
+        diagTypeMismatch(
+          this.currentUri,
+          node.span,
+          this.currentLineIndex,
+          typeToString(targetType),
+          typeToString(sourceType),
+          node.id,
+        ),
+      );
+    }
+    return targetType;
+  }
+
+  private checkInstanceofExpr(node: SyntaxNode, scope: LexicalScope): JavaType {
+    const children = node.children();
+    const exprNode = children[0];
+    const typeNode = children.find((c) => isTypeNodeKind(c.kind));
+    if (exprNode) {
+      const exprType = this.checkExpression(exprNode, scope);
+      if (!isErrorType(exprType) && !isReferenceType(exprType)) {
+        this.diagnostics.push(
+          diagTypeMismatch(this.currentUri, exprNode.span, this.currentLineIndex, "Referenztyp", typeToString(exprType), exprNode.id),
+        );
+      }
+    }
+    if (typeNode) {
+      const targetType = this.resolveTypeNode(typeNode, this.currentUri, this.currentLineIndex, true);
+      this.setNodeType(typeNode.id, targetType);
+    }
+    return TYPE_BOOLEAN;
+  }
+
+  private checkSwitchExpr(node: SyntaxNode, scope: LexicalScope): JavaType {
+    const children = node.children();
+    const selector = children[0];
+    const selectorType = selector ? this.checkExpression(selector, scope) : TYPE_ERROR;
+    const switchBlock = findDirectChild(node, SyntaxKind.SwitchBlock);
+    let resultType: JavaType = TYPE_ERROR;
+
+    if (switchBlock) {
+      for (const rule of switchBlock.children()) {
+        if (rule.kind !== SyntaxKind.SwitchRule) continue;
+        const label = findDirectChild(rule, SyntaxKind.SwitchLabel);
+        if (label) {
+          for (const c of label.children()) {
+            if (c.kind !== SyntaxKind.TypePattern) {
+              const caseType = this.checkExpression(c, scope);
+              if (!isAssignable(selectorType, caseType, (a, b) => this.isSubtype(a, b))) {
+                this.diagnostics.push(
+                  diagTypeMismatch(this.currentUri, c.span, this.currentLineIndex, typeToString(selectorType), typeToString(caseType), c.id),
+                );
+              }
+            }
+          }
+        }
+        const body = rule.children().find((c) => c.kind !== SyntaxKind.SwitchLabel);
+        if (body) {
+          if (body.kind === SyntaxKind.Block) {
+            this.checkBlock(body, scope);
+            const yType = this.findYieldType(body);
+            if (resultType.kind === "error" && yType.kind !== "error") resultType = yType;
+          } else {
+            const exprType = this.checkExpression(body, scope);
+            if (resultType.kind === "error" && exprType.kind !== "error") resultType = exprType;
+          }
+        }
+      }
+    }
+    return resultType;
+  }
+
+  private findYieldType(node: SyntaxNode): JavaType {
+    if (node.kind === SyntaxKind.YieldStmt) {
+      const expr = node.children()[0];
+      if (expr) {
+        return this.exprTypes.get(makeNodeKey(this.currentUri, expr.id)) ?? TYPE_ERROR;
+      }
+    }
+    for (const c of node.children()) {
+      const t = this.findYieldType(c);
+      if (t.kind !== "error") return t;
+    }
+    return TYPE_ERROR;
+  }
+
+  // -------------------------------------------------------------------------
+  // Definite Return CFG Analysis
+  // -------------------------------------------------------------------------
+
+  private alwaysReturns(stmt: SyntaxNode): boolean {
+    switch (stmt.kind) {
+      case SyntaxKind.ReturnStmt:
+      case SyntaxKind.ThrowStmt:
+        return true;
+
+      case SyntaxKind.Block:
+        for (const child of stmt.children()) {
+          if (this.alwaysReturns(child)) return true;
+        }
+        return false;
+
+      case SyntaxKind.IfStmt: {
+        const children = stmt.children();
+        if (children.length < 3) return false;
+        return this.alwaysReturns(children[1]!) && this.alwaysReturns(children[2]!);
+      }
+
+      case SyntaxKind.DoWhileStmt: {
+        const body = stmt.children()[0];
+        if (!body) return false;
+        if (this.containsUnlabeledBreak(body)) return false;
+        return this.alwaysReturns(body);
+      }
+
+      case SyntaxKind.WhileStmt: {
+        const cond = stmt.children()[0];
+        const body = stmt.children()[1];
+        if (
+          cond &&
+          cond.kind === SyntaxKind.LiteralExpr &&
+          cond.tokens()[0]?.kind === TokenKind.TrueKeyword &&
+          body &&
+          !this.containsUnlabeledBreak(body)
+        ) {
+          return true;
+        }
+        return false;
+      }
+
+      case SyntaxKind.SwitchStmt: {
+        const block = findDirectChild(stmt, SyntaxKind.SwitchBlock);
+        if (!block) return false;
+        let hasDefault = false;
+        const rules = block.children().filter((c) => c.kind === SyntaxKind.SwitchRule);
+        if (rules.length === 0) return false;
+
+        const ruleReturns = new Array<boolean>(rules.length).fill(false);
+        for (let i = rules.length - 1; i >= 0; i--) {
+          const rule = rules[i]!;
+          const label = findDirectChild(rule, SyntaxKind.SwitchLabel);
+          if (label && findDirectToken(label, TokenKind.DefaultKeyword) !== null) {
+            hasDefault = true;
+          }
+          const isArrow = findDirectToken(rule, TokenKind.Arrow) !== null;
+          const stmts = rule.children().filter((c) => c.kind !== SyntaxKind.SwitchLabel);
+          const selfReturns = stmts.some((s) => this.alwaysReturns(s));
+          if (selfReturns) {
+            ruleReturns[i] = true;
+          } else if (
+            !isArrow &&
+            i + 1 < rules.length &&
+            ruleReturns[i + 1] &&
+            !stmts.some((s) => this.containsUnlabeledBreak(s))
+          ) {
+            // Classic switch fallthrough (`case 1: case 2: return 10;`)
+            ruleReturns[i] = true;
+          }
+        }
+        return hasDefault && ruleReturns.every(Boolean);
+      }
+
+      case SyntaxKind.TryStmt: {
+        const fin = findDirectChild(stmt, SyntaxKind.FinallyClause);
+        if (fin) {
+          const finBlock = findDirectChild(fin, SyntaxKind.Block);
+          if (finBlock && this.alwaysReturns(finBlock)) return true;
+        }
+        const tryBlock = findDirectChild(stmt, SyntaxKind.Block);
+        if (!tryBlock || !this.alwaysReturns(tryBlock)) return false;
+        const catches = stmt.children().filter((c) => c.kind === SyntaxKind.CatchClause);
+        return catches.every((c) => {
+          const cb = findDirectChild(c, SyntaxKind.Block);
+          return cb ? this.alwaysReturns(cb) : false;
+        });
+      }
+
+      default:
+        return false;
+    }
+  }
+
+  private containsUnlabeledBreak(node: SyntaxNode): boolean {
+    if (node.kind === SyntaxKind.BreakStmt) {
+      return findDirectToken(node, TokenKind.Identifier) === null;
+    }
+    if (
+      node.kind === SyntaxKind.WhileStmt ||
+      node.kind === SyntaxKind.DoWhileStmt ||
+      node.kind === SyntaxKind.ForStmt ||
+      node.kind === SyntaxKind.EnhancedForStmt ||
+      node.kind === SyntaxKind.SwitchStmt
+    ) {
+      return false;
+    }
+    for (const c of node.children()) {
+      if (this.containsUnlabeledBreak(c)) return true;
+    }
+    return false;
+  }
+}
+
+/**
+ * Run the 2-phase Clean-Room Java 21 Semantic Analyzer across one or more source files.
+ */
+export function analyzeProgram(
+  files: readonly SourceFileInput[],
+  options: AnalyzeOptions = {},
+): SemanticModel {
+  const analyzer = new SemanticAnalyzer(files, options);
+  return analyzer.analyze();
+}

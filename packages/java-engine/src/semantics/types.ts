@@ -1,0 +1,280 @@
+/**
+ * Algebraic Java 21 Type System for `@oide/java-engine/semantics`.
+ *
+ * Clean-room MIT implementation. Zero external dependencies, zero DOM types,
+ * zero `node:*` imports.
+ */
+
+export type PrimitiveName = "int" | "long" | "double" | "boolean" | "char";
+
+export type JavaType =
+  | { readonly kind: "primitive"; readonly name: PrimitiveName }
+  | { readonly kind: "void" }
+  | { readonly kind: "null" }
+  | { readonly kind: "class"; readonly name: string }
+  | { readonly kind: "array"; readonly element: JavaType }
+  | { readonly kind: "error" };
+
+export const TYPE_INT: JavaType = { kind: "primitive", name: "int" };
+export const TYPE_LONG: JavaType = { kind: "primitive", name: "long" };
+export const TYPE_DOUBLE: JavaType = { kind: "primitive", name: "double" };
+export const TYPE_BOOLEAN: JavaType = { kind: "primitive", name: "boolean" };
+export const TYPE_CHAR: JavaType = { kind: "primitive", name: "char" };
+export const TYPE_VOID: JavaType = { kind: "void" };
+export const TYPE_NULL: JavaType = { kind: "null" };
+export const TYPE_ERROR: JavaType = { kind: "error" };
+export const TYPE_STRING: JavaType = { kind: "class", name: "String" };
+export const TYPE_OBJECT: JavaType = { kind: "class", name: "Object" };
+
+export function makeClassType(name: string): JavaType {
+  if (name === "String" || name === "java.lang.String") return TYPE_STRING;
+  if (name === "Object" || name === "java.lang.Object") return TYPE_OBJECT;
+  return { kind: "class", name };
+}
+
+export function makeArrayType(element: JavaType): JavaType {
+  return { kind: "array", element };
+}
+
+export function isErrorType(t: JavaType): boolean {
+  return t.kind === "error";
+}
+
+export function isVoidType(t: JavaType): boolean {
+  return t.kind === "void";
+}
+
+export function isBooleanType(t: JavaType): boolean {
+  return t.kind === "primitive" && t.name === "boolean";
+}
+
+export function isIntegralType(t: JavaType): boolean {
+  return (
+    t.kind === "primitive" &&
+    (t.name === "int" || t.name === "long" || t.name === "char")
+  );
+}
+
+export function isNumericType(t: JavaType): boolean {
+  return (
+    t.kind === "primitive" &&
+    (t.name === "int" || t.name === "long" || t.name === "double" || t.name === "char")
+  );
+}
+
+export function isReferenceType(t: JavaType): boolean {
+  return t.kind === "class" || t.kind === "array" || t.kind === "null";
+}
+
+export function isStringType(t: JavaType): boolean {
+  return t.kind === "class" && t.name === "String";
+}
+
+export function typeToString(t: JavaType): string {
+  switch (t.kind) {
+    case "primitive":
+      return t.name;
+    case "void":
+      return "void";
+    case "null":
+      return "null";
+    case "class":
+      return t.name;
+    case "array":
+      return `${typeToString(t.element)}[]`;
+    case "error":
+      return "<error>";
+  }
+}
+
+export function typesEqual(a: JavaType, b: JavaType): boolean {
+  if (a.kind !== b.kind) return false;
+  switch (a.kind) {
+    case "primitive":
+      return a.name === (b as { readonly kind: "primitive"; readonly name: PrimitiveName }).name;
+    case "class":
+      return a.name === (b as { readonly kind: "class"; readonly name: string }).name;
+    case "array":
+      return typesEqual(a.element, (b as { readonly kind: "array"; readonly element: JavaType }).element);
+    default:
+      return true;
+  }
+}
+
+export type SubtypePredicate = (subClassName: string, superClassName: string) => boolean;
+
+/**
+ * Primitive widening rank (JLS §5.1.2):
+ * `char -> int -> long -> double`
+ */
+function primitiveWideningRank(name: PrimitiveName): number {
+  switch (name) {
+    case "char":
+      return 1;
+    case "int":
+      return 2;
+    case "long":
+      return 3;
+    case "double":
+      return 4;
+    case "boolean":
+      return -1;
+  }
+}
+
+/**
+ * Check whether a value of type `source` can be assigned to a slot of type `target`
+ * via identity, primitive widening, null conversion, or reference subtyping (JLS §5.2).
+ */
+export function isAssignable(
+  target: JavaType,
+  source: JavaType,
+  isSubtype: SubtypePredicate,
+): boolean {
+  if (target.kind === "error" || source.kind === "error") {
+    return true;
+  }
+  if (typesEqual(target, source)) {
+    return true;
+  }
+  if (target.kind === "primitive" && source.kind === "primitive") {
+    const tr = primitiveWideningRank(target.name);
+    const sr = primitiveWideningRank(source.name);
+    return tr > 0 && sr > 0 && sr < tr;
+  }
+  if (source.kind === "null") {
+    return target.kind === "class" || target.kind === "array";
+  }
+  if (target.kind === "class" && target.name === "Object") {
+    return source.kind === "class" || source.kind === "array";
+  }
+  if (target.kind === "class" && source.kind === "class") {
+    return isSubtype(source.name, target.name);
+  }
+  if (target.kind === "array" && source.kind === "array") {
+    if (target.element.kind === "primitive" || source.element.kind === "primitive") {
+      return typesEqual(target.element, source.element);
+    }
+    return isAssignable(target.element, source.element, isSubtype);
+  }
+  return false;
+}
+
+/**
+ * Check whether an explicit cast `(target) source` is valid in Java (JLS §5.5).
+ */
+export function canCast(
+  target: JavaType,
+  source: JavaType,
+  isSubtype: SubtypePredicate,
+): boolean {
+  if (target.kind === "error" || source.kind === "error") {
+    return true;
+  }
+  if (typesEqual(target, source)) {
+    return true;
+  }
+  if (isNumericType(target) && isNumericType(source)) {
+    return true;
+  }
+  if (isAssignable(target, source, isSubtype) || isAssignable(source, target, isSubtype)) {
+    return true;
+  }
+  return false;
+}
+
+/** Unary numeric promotion (JLS §5.6.1): `char` promotes to `int`. */
+export function unaryNumericPromotion(t: JavaType): JavaType {
+  if (t.kind === "error") return TYPE_ERROR;
+  if (t.kind === "primitive" && t.name === "char") return TYPE_INT;
+  return t;
+}
+
+/** Binary numeric promotion (JLS §5.6.2). */
+export function binaryNumericPromotion(a: JavaType, b: JavaType): JavaType {
+  if (a.kind === "error" || b.kind === "error") return TYPE_ERROR;
+  if (
+    (a.kind === "primitive" && a.name === "double") ||
+    (b.kind === "primitive" && b.name === "double")
+  ) {
+    return TYPE_DOUBLE;
+  }
+  if (
+    (a.kind === "primitive" && a.name === "long") ||
+    (b.kind === "primitive" && b.name === "long")
+  ) {
+    return TYPE_LONG;
+  }
+  return TYPE_INT;
+}
+
+/**
+ * Check whether an argument list is applicable to a parameter list via
+ * identity, primitive widening, null conversion, or reference subtyping (JLS §15.12.2.2).
+ */
+export function isParamsApplicable(
+  paramTypes: readonly JavaType[],
+  argTypes: readonly JavaType[],
+  isSubtype: SubtypePredicate,
+): boolean {
+  if (paramTypes.length !== argTypes.length) return false;
+  for (let i = 0; i < paramTypes.length; i++) {
+    const p = paramTypes[i]!;
+    const a = argTypes[i]!;
+    if (p.kind === "error" || a.kind === "error") continue;
+    if (!isAssignable(p, a, isSubtype)) return false;
+  }
+  return true;
+}
+
+/**
+ * JLS §15.12.2.5 pairwise specificity: returns `true` iff every parameter type
+ * of `moreSpecific` is assignable to the corresponding parameter type of `lessSpecific`.
+ */
+export function isParamsMoreSpecific(
+  moreSpecific: readonly JavaType[],
+  lessSpecific: readonly JavaType[],
+  isSubtype: SubtypePredicate,
+): boolean {
+  if (moreSpecific.length !== lessSpecific.length) return false;
+  for (let i = 0; i < moreSpecific.length; i++) {
+    if (!isAssignable(lessSpecific[i]!, moreSpecific[i]!, isSubtype)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Compute overload match distance between parameter types and argument types.
+ * Returns `-1` if not applicable, `0` for exact match, or positive cost for widening/subtyping.
+ */
+export function computeCallMatchCost(
+  paramTypes: readonly JavaType[],
+  argTypes: readonly JavaType[],
+  isSubtype: SubtypePredicate,
+): number {
+  if (paramTypes.length !== argTypes.length) return -1;
+  let cost = 0;
+  for (let i = 0; i < paramTypes.length; i++) {
+    const p = paramTypes[i]!;
+    const a = argTypes[i]!;
+    if (p.kind === "error" || a.kind === "error") {
+      continue;
+    }
+    if (typesEqual(p, a)) {
+      continue;
+    }
+    if (!isAssignable(p, a, isSubtype)) {
+      return -1;
+    }
+    if (p.kind === "primitive" && a.kind === "primitive") {
+      cost += primitiveWideningRank(p.name) - primitiveWideningRank(a.name);
+    } else if (p.kind === "class" && p.name === "Object") {
+      cost += 10;
+    } else {
+      cost += 2;
+    }
+  }
+  return cost;
+}

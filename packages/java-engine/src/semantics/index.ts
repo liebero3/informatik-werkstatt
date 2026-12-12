@@ -1,0 +1,68 @@
+/**
+ * `@oide/java-engine/semantics` — Clean-Room 2-Phase Java 21 Semantic Analyzer.
+ */
+
+export {
+  TYPE_BOOLEAN,
+  TYPE_CHAR,
+  TYPE_DOUBLE,
+  TYPE_ERROR,
+  TYPE_INT,
+  TYPE_LONG,
+  TYPE_NULL,
+  TYPE_OBJECT,
+  TYPE_STRING,
+  TYPE_VOID,
+  binaryNumericPromotion,
+  canCast,
+  computeCallMatchCost,
+  isAssignable,
+  isBooleanType,
+  isErrorType,
+  isIntegralType,
+  isNumericType,
+  isParamsApplicable,
+  isParamsMoreSpecific,
+  isReferenceType,
+  isStringType,
+  isVoidType,
+  makeArrayType,
+  makeClassType,
+  typeToString,
+  typesEqual,
+  unaryNumericPromotion,
+  type JavaType,
+  type PrimitiveName,
+  type SubtypePredicate,
+} from "./types.js";
+
+export {
+  createSemanticDiagnostic,
+  diagBreakContinueOutsideLoop,
+  diagCyclicInheritance,
+  diagDuplicateDeclaration,
+  diagFinalMutation,
+  diagMissingReturn,
+  diagOverloadAmbiguous,
+  diagStringEqualityWarning,
+  diagTypeMismatch,
+  diagUnresolvedSymbol,
+  type SemanticDiagnosticInput,
+} from "./diagnostics.js";
+
+export {
+  analyzeProgram,
+  makeNodeKey,
+  type AnalyzeOptions,
+  type BuiltinCallKind,
+  type ClassSymbol,
+  type ConstructorSymbol,
+  type FieldSymbol,
+  type LocalVarSymbol,
+  type MethodSymbol,
+  type ParameterSymbol,
+  type ParsedFileUnit,
+  type ResolvedSymbol,
+  type SemanticModel,
+  type SourceFileInput,
+} from "./analyzer.js";

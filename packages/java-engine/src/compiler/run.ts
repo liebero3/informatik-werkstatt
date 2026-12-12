@@ -1,0 +1,139 @@
+/**
+ * End-to-End Java-to-Bytecode Execution Facade (`@oide/java-engine/compiler`).
+ *
+ * Pipeline: `parseJava` -> `analyzeProgram` -> `compileToBytecode` -> `verifyProgram` -> `RegisterVm`.
+ * Clean-room MIT implementation. Zero external dependencies, zero DOM types, zero `node:*` imports.
+ */
+
+import type { CompilationUnitMode, Diagnostic } from "../contracts/index.js";
+import { analyzeProgram, type SourceFileInput } from "../semantics/index.js";
+import {
+  RegisterVm,
+  VmYield,
+  type HeapArenaOptions,
+  type VmTrap,
+} from "../vm/index.js";
+import { compileToBytecode, type CompiledJavaArtifact } from "./compiler.js";
+import { createJavaHostRuntime } from "./host-runtime.js";
+
+export interface CompileAndRunOptions {
+  readonly compilationMode?: CompilationUnitMode;
+  /** Run in time-travel debug mode (`runDebug`), enabling `vm.stepBack()` afterwards. */
+  readonly debug?: boolean;
+  /** Maximum bytecode instructions to execute (default: 5_000_000). */
+  readonly stepBudget?: number;
+  /** Maximum call stack depth (default: 1024). */
+  readonly maxCallDepth?: number;
+  /** Optional HeapArena options. */
+  readonly heap?: HeapArenaOptions;
+  /** Optional delta ringbuffer capacity for debug mode. */
+  readonly deltaRingCapacity?: number;
+}
+
+export type JavaExecutionExitStatus = "ok" | "compile_error" | "trap" | "step_limit";
+
+export interface JavaExecutionResult {
+  readonly compiled: boolean;
+  readonly diagnostics: readonly Diagnostic[];
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly exitStatus: JavaExecutionExitStatus;
+  readonly trap?: VmTrap;
+  readonly stepsExecuted: number;
+  readonly vm?: RegisterVm;
+  readonly artifact?: CompiledJavaArtifact;
+}
+
+/**
+ * Parse, semantically analyze, compile to verified 32-bit register bytecode,
+ * and execute one or more Java source files on `RegisterVm`.
+ */
+export function compileAndRunJava(
+  files: string | readonly SourceFileInput[],
+  options: CompileAndRunOptions = {},
+): JavaExecutionResult {
+  const inputs: readonly SourceFileInput[] =
+    typeof files === "string" ? [{ uri: "ws:///Main.java", source: files }] : files;
+
+  const model = analyzeProgram(
+    inputs,
+    options.compilationMode !== undefined ? { compilationMode: options.compilationMode } : {},
+  );
+
+  if (model.hasErrors) {
+    return {
+      compiled: false,
+      diagnostics: model.diagnostics,
+      stdout: "",
+      stderr: "",
+      exitStatus: "compile_error",
+      stepsExecuted: 0,
+    };
+  }
+
+  let artifact: CompiledJavaArtifact;
+  try {
+    artifact = compileToBytecode(model);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      compiled: false,
+      diagnostics: model.diagnostics,
+      stdout: "",
+      stderr: msg,
+      exitStatus: "compile_error",
+      stepsExecuted: 0,
+    };
+  }
+
+  const runtime = createJavaHostRuntime(artifact.stringLiterals, artifact.classNamesById);
+  const vm = new RegisterVm(artifact.program, {
+    hostFunctions: runtime.hostFunctions,
+    ...(options.maxCallDepth !== undefined ? { maxCallDepth: options.maxCallDepth } : {}),
+    ...(options.heap !== undefined ? { heap: options.heap } : {}),
+    ...(options.deltaRingCapacity !== undefined
+      ? { deltaRingCapacity: options.deltaRingCapacity }
+      : {}),
+  });
+
+  const stepBudget = options.stepBudget ?? 5_000_000;
+  const runResult = options.debug ? vm.runDebug(stepBudget) : vm.runFast(stepBudget);
+
+  if (runResult.yield === VmYield.Trapped) {
+    return {
+      compiled: true,
+      diagnostics: model.diagnostics,
+      stdout: runtime.getStdout(),
+      stderr: runtime.getStderr(),
+      exitStatus: "trap",
+      ...(runResult.trap !== undefined ? { trap: runResult.trap } : {}),
+      stepsExecuted: runResult.stepsExecuted,
+      vm,
+      artifact,
+    };
+  }
+
+  if (runResult.yield === VmYield.StepLimit) {
+    return {
+      compiled: true,
+      diagnostics: model.diagnostics,
+      stdout: runtime.getStdout(),
+      stderr: runtime.getStderr(),
+      exitStatus: "step_limit",
+      stepsExecuted: runResult.stepsExecuted,
+      vm,
+      artifact,
+    };
+  }
+
+  return {
+    compiled: true,
+    diagnostics: model.diagnostics,
+    stdout: runtime.getStdout(),
+    stderr: runtime.getStderr(),
+    exitStatus: "ok",
+    stepsExecuted: runResult.stepsExecuted,
+    vm,
+    artifact,
+  };
+}
