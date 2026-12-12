@@ -134,6 +134,20 @@ Wähle links im Aufgaben-Bereich einen Kurs und eine Aufgabe aus oder teste die 
 - **1-Klick-Fehlermeldung** mit 5-Sekunden-Undo
 `;
 
+function resolveTaskMarkdown(activeWorkspace: WorkspaceDetail | null): string {
+  if (activeWorkspace === null) {
+    return DEFAULT_TASK_MARKDOWN;
+  }
+  const trimmed = activeWorkspace.instructionsMarkdown?.trim() ?? "";
+  if (trimmed.length === 0) {
+    return `# ${activeWorkspace.title}\n\nFür diese Aufgabe wurde keine Aufgabenstellung hinterlegt.`;
+  }
+  if (/^#\s/.test(trimmed)) {
+    return activeWorkspace.instructionsMarkdown!;
+  }
+  return `# ${activeWorkspace.title}\n\n${trimmed}`;
+}
+
 const QUEUE_PARSONS_BLOCKS: readonly ParsonsBlock[] = [
   {
     id: "q-sig",
@@ -1051,6 +1065,24 @@ function IdeApp() {
     [handleContentChange, primmPhase, primmPrediction],
   );
 
+  const taskMarkdown = useMemo(
+    () => resolveTaskMarkdown(activeWorkspace),
+    [activeWorkspace],
+  );
+
+  const taskInspectorTab: WorkbenchInspectorTab = useMemo(
+    () => ({
+      id: "task",
+      labelDe: "Aufgabe",
+      render: () => (
+        <div style={{ padding: "12px" }}>
+          <SafeMarkdown markdown={taskMarkdown} />
+        </div>
+      ),
+    }),
+    [taskMarkdown],
+  );
+
   const handleExecuteSql = useCallback(
     async ({ sql, profile: sqlProfile }: { readonly sql: string; readonly profile: "abitur-nrw" | "sqlite-standard" }): Promise<SqlExecuteResponse> => {
       const res = await apiFetch(`${OIDE_API_PREFIX}/sql/execute`, {
@@ -1080,6 +1112,7 @@ function IdeApp() {
         onChange: handleContentChange,
         readOnly: activeWorkspace?.frozen === true,
         extraInspectorTabs: [
+          taskInspectorTab,
           {
             id: "console",
             labelDe: "Konsole",
@@ -1115,15 +1148,7 @@ function IdeApp() {
           />
         ),
         InspectorTabs: [
-          {
-            id: "task",
-            labelDe: "Aufgabe",
-            render: () => (
-              <div style={{ padding: "12px" }}>
-                <SafeMarkdown markdown={DEFAULT_TASK_MARKDOWN} />
-              </div>
-            ),
-          },
+          taskInspectorTab,
           {
             id: "console",
             labelDe: "Konsole",
@@ -1155,15 +1180,7 @@ function IdeApp() {
           />
         ),
         InspectorTabs: [
-          {
-            id: "task",
-            labelDe: "Aufgabe",
-            render: () => (
-              <div style={{ padding: "12px" }}>
-                <SafeMarkdown markdown={DEFAULT_TASK_MARKDOWN} />
-              </div>
-            ),
-          },
+          taskInspectorTab,
           {
             id: "console",
             labelDe: "Konsole",
@@ -1194,15 +1211,7 @@ function IdeApp() {
           />
         ),
         InspectorTabs: [
-          {
-            id: "task",
-            labelDe: "Aufgabe",
-            render: () => (
-              <div style={{ padding: "12px" }}>
-                <SafeMarkdown markdown={DEFAULT_TASK_MARKDOWN} />
-              </div>
-            ),
-          },
+          taskInspectorTab,
           {
             id: "console",
             labelDe: "Konsole",
@@ -1233,15 +1242,7 @@ function IdeApp() {
           />
         ),
         InspectorTabs: [
-          {
-            id: "task",
-            labelDe: "Aufgabe",
-            render: () => (
-              <div style={{ padding: "12px" }}>
-                <SafeMarkdown markdown={DEFAULT_TASK_MARKDOWN} />
-              </div>
-            ),
-          },
+          taskInspectorTab,
           {
             id: "console",
             labelDe: "Konsole",
@@ -1288,15 +1289,7 @@ function IdeApp() {
               />
             ),
           },
-          {
-            id: "task",
-            labelDe: "Aufgabe",
-            render: () => (
-              <div style={{ padding: "12px" }}>
-                <SafeMarkdown markdown={DEFAULT_TASK_MARKDOWN} />
-              </div>
-            ),
-          },
+          taskInspectorTab,
           {
             id: "console",
             labelDe: "Konsole",
@@ -1330,15 +1323,7 @@ function IdeApp() {
           />
         ),
         InspectorTabs: [
-          {
-            id: "task",
-            labelDe: "Aufgabe",
-            render: () => (
-              <div style={{ padding: "12px" }}>
-                <SafeMarkdown markdown={DEFAULT_TASK_MARKDOWN} />
-              </div>
-            ),
-          },
+          taskInspectorTab,
           {
             id: "console",
             labelDe: "Konsole",
@@ -1404,15 +1389,7 @@ function IdeApp() {
             </pre>
           ),
         },
-        {
-          id: "task",
-          labelDe: "Aufgabe",
-          render: () => (
-            <div style={{ padding: "12px" }}>
-              <SafeMarkdown markdown={DEFAULT_TASK_MARKDOWN} />
-            </div>
-          ),
-        },
+        taskInspectorTab,
       ],
     };
   }, [
@@ -1424,6 +1401,7 @@ function IdeApp() {
     moduleKind,
     practiceInspectorTab,
     source,
+    taskInspectorTab,
     theme,
   ]);
 
@@ -1666,7 +1644,6 @@ function IdeApp() {
               resetGradeState();
               setActiveWorkspace(null);
               setActiveFile(null);
-              setProfile("explorer");
               setModuleKind("blocks");
               setActiveFilePath("program.blocks.json");
               setSource(DEFAULT_BLOCKS_SOURCE);
@@ -1682,7 +1659,6 @@ function IdeApp() {
               resetGradeState();
               setActiveWorkspace(null);
               setActiveFile(null);
-              setProfile("workshop");
               setModuleKind("python");
               setActiveFilePath("main.py");
               setSource(DEFAULT_PYTHON_SOURCE);
@@ -1698,7 +1674,6 @@ function IdeApp() {
               resetGradeState();
               setActiveWorkspace(null);
               setActiveFile(null);
-              setProfile("workshop");
               setModuleKind("web");
               setActiveFilePath("project.web.json");
               setSource(DEFAULT_WEB_SOURCE);
@@ -1741,9 +1716,14 @@ function IdeApp() {
         </button>
       </section>
 
-      <div style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "10px" }}>
-        <SafeMarkdown markdown={DEFAULT_TASK_MARKDOWN} />
-      </div>
+      {activeWorkspace !== null ? (
+        <section
+          aria-label="Aktuelle Aufgabenstellung"
+          style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "10px" }}
+        >
+          <SafeMarkdown markdown={taskMarkdown} />
+        </section>
+      ) : null}
     </div>
   );
 

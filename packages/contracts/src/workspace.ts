@@ -55,6 +55,7 @@ export const WorkspaceDetailSchema = Type.Object({
   updatedAt: IsoUtcTimestampSchema,
   uiProfile: Type.Optional(UiProfileIdSchema),
   preset: Type.Optional(PedagogicalPresetSchema),
+  instructionsMarkdown: Type.Optional(Type.String()),
   files: Type.Array(WorkspaceFileSchema),
 });
 export type WorkspaceDetail = Static<typeof WorkspaceDetailSchema>;
@@ -143,6 +144,7 @@ export const AssignmentSummarySchema = Type.Object({
   templateSlug: Type.Optional(CanonicalSlugSchema),
   continueFromSlug: Type.Optional(CanonicalSlugSchema),
   dueAt: Type.Optional(IsoUtcTimestampSchema),
+  instructionsMarkdown: Type.Optional(Type.String()),
 });
 export type AssignmentSummary = Static<typeof AssignmentSummarySchema>;
 
@@ -169,6 +171,7 @@ export const CreateAssignmentRequestSchema = Type.Object({
   templateSlug: Type.Optional(CanonicalSlugSchema),
   continueFromSlug: Type.Optional(CanonicalSlugSchema),
   dueAt: Type.Optional(IsoUtcTimestampSchema),
+  instructionsMarkdown: Type.Optional(Type.String()),
 });
 export type CreateAssignmentRequest = Static<typeof CreateAssignmentRequestSchema>;
 

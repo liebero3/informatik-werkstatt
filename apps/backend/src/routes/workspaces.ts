@@ -99,6 +99,7 @@ interface WorkspaceRow {
   updated_at: string;
   template_slug: string | null;
   exam_attempt_state: string | null;
+  instructions_md?: string | null;
 }
 
 interface WorkspaceAuthRow {
@@ -295,10 +296,12 @@ export function loadWorkspaceDetail(
         `SELECT w.id, w.owner_id, w.course_id, w.assignment_id, w.exam_attempt_id,
                 w.kind, w.name, w.is_readonly, w.showcase_opt_out, w.updated_at,
                 t.slug AS template_slug,
-                ea.state AS exam_attempt_state
+                ea.state AS exam_attempt_state,
+                a.instructions_md AS instructions_md
            FROM workspaces w
            LEFT JOIN templates t ON t.id = w.template_id
            LEFT JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
+           LEFT JOIN assignments a ON a.id = w.assignment_id
           WHERE w.id = ?`,
       )
       .get(wsId) as unknown as WorkspaceRow | undefined;
@@ -319,8 +322,14 @@ export function loadWorkspaceDetail(
       )
       .all(wsId) as unknown as WorkspaceFileRow[];
 
+    const instructionsMarkdown =
+      typeof ws.instructions_md === "string" && ws.instructions_md.trim().length > 0
+        ? ws.instructions_md
+        : undefined;
+
     return {
       ...mapWorkspaceSummary(ws),
+      ...(instructionsMarkdown !== undefined ? { instructionsMarkdown } : {}),
       files: fileRows.map(mapWorkspaceFile),
     };
   });

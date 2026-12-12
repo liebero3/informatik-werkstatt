@@ -246,9 +246,9 @@
     pointer-events: auto;
   }
 
-  /* >= 1280px: pinnable Zone B in sek2 */
+  /* >= 1280px: pinnable Zone B in sek2 — only docked while data-open="true" */
   @media (min-width: 1280px) {
-    .oide-shell[data-drawer-pinned="true"] .oide-zone-b {
+    .oide-shell[data-drawer-pinned="true"] .oide-zone-b[data-open="true"] {
       position: relative;
       transform: none;
       box-shadow: none;

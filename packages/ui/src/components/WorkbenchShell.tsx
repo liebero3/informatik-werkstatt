@@ -19,6 +19,62 @@ import { SplitHandle } from "./SplitHandle.js";
 export type FullscreenSlot = "none" | "primary" | "stage";
 export type CompactActiveTab = "primary" | "stage";
 
+export interface DrawerState {
+  readonly open: boolean;
+  readonly pinned: boolean;
+}
+
+export type DrawerAction =
+  | { readonly type: "toggle" }
+  | { readonly type: "open" }
+  | { readonly type: "close" }
+  | { readonly type: "toggle_pin" };
+
+/**
+ * Computes a consistent initial drawer state so the TopBar toggle and CSS layout
+ * never disagree (e.g. pinned on `>= 1280px` starts visibly open).
+ */
+export function createInitialDrawerState(
+  hasDrawerContent: boolean,
+  pinnableDrawer: boolean,
+  isWideDesktop: boolean,
+): DrawerState {
+  return {
+    open: hasDrawerContent && pinnableDrawer && isWideDesktop,
+    pinned: pinnableDrawer,
+  };
+}
+
+/**
+ * Pure state transitions for Zone B drawer open/close and pinned/overlay layout mode.
+ *
+ * - `close` and `toggle` always open/close the drawer even when pinned.
+ * - `toggle_pin` switches between docked push-content mode (`pinned: true`) and
+ *   floating overlay mode (`pinned: false`) without trapping the user.
+ */
+export function reduceDrawerState(
+  state: DrawerState,
+  action: DrawerAction,
+  canPin: boolean,
+): DrawerState {
+  switch (action.type) {
+    case "toggle":
+      return { ...state, open: !state.open };
+    case "open":
+      return { ...state, open: true };
+    case "close":
+      return { ...state, open: false };
+    case "toggle_pin":
+      if (!canPin) {
+        return { open: state.open, pinned: false };
+      }
+      if (state.pinned) {
+        return { open: state.open, pinned: false };
+      }
+      return { open: true, pinned: true };
+  }
+}
+
 export interface PartitionedTopBarActions {
   readonly inline: readonly WorkbenchToolbarAction[];
   readonly overflow: readonly WorkbenchToolbarAction[];
@@ -125,30 +181,38 @@ export interface WorkbenchShellProps {
   readonly onSharedWipeClick?: () => void;
 }
 
-function useCompactViewport(): boolean {
-  const [isCompact, setIsCompact] = useState<boolean>(() => {
+function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState<boolean>(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
       return false;
     }
-    return window.matchMedia("(max-width: 839px)").matches;
+    return window.matchMedia(query).matches;
   });
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
       return;
     }
-    const mq = window.matchMedia("(max-width: 839px)");
+    const mq = window.matchMedia(query);
     const handleChange = (event: MediaQueryListEvent) => {
-      setIsCompact(event.matches);
+      setMatches(event.matches);
     };
-    setIsCompact(mq.matches);
+    setMatches(mq.matches);
     mq.addEventListener("change", handleChange);
     return () => {
       mq.removeEventListener("change", handleChange);
     };
-  }, []);
+  }, [query]);
 
-  return isCompact;
+  return matches;
+}
+
+function useCompactViewport(): boolean {
+  return useMediaQuery("(max-width: 839px)");
+}
+
+function useWideDesktopViewport(): boolean {
+  return useMediaQuery("(min-width: 1280px)");
 }
 
 /**
@@ -176,8 +240,12 @@ export function WorkbenchShell({
   onBugReportClick,
   onSharedWipeClick,
 }: WorkbenchShellProps) {
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [drawerPinned, setDrawerPinned] = useState(config.pinnableDrawer);
+  const hasDrawer = drawerContent !== undefined;
+  const isCompact = useCompactViewport();
+  const isWideDesktop = useWideDesktopViewport();
+  const [drawerState, setDrawerState] = useState<DrawerState>(() =>
+    createInitialDrawerState(hasDrawer, config.pinnableDrawer, isWideDesktop),
+  );
   const [splitPercent, setSplitPercent] = useState(52);
   const [draggingSplit, setDraggingSplit] = useState(false);
   const [fullscreen, setFullscreen] = useState<FullscreenSlot>("none");
@@ -188,11 +256,32 @@ export function WorkbenchShell({
   );
   const menuAnchorRef = useRef<HTMLDivElement | null>(null);
   const overflowTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const isCompact = useCompactViewport();
+  const drawerTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  const canPinDrawer = config.pinnableDrawer && isWideDesktop;
+  const effectiveDrawerPinned = canPinDrawer && drawerState.pinned;
+  const drawerOpen = hasDrawer && drawerState.open;
 
   const toggleFullscreen = useCallback((slot: "primary" | "stage") => {
     setFullscreen((prev) => (prev === slot ? "none" : slot));
   }, []);
+
+  // Close non-pinned overlay drawer on Escape and restore focus to the TopBar trigger.
+  useEffect(() => {
+    if (!drawerOpen || effectiveDrawerPinned || typeof document === "undefined") {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setDrawerState((prev) => reduceDrawerState(prev, { type: "close" }, canPinDrawer));
+        drawerTriggerRef.current?.focus();
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [canPinDrawer, drawerOpen, effectiveDrawerPinned]);
 
   // Close overflow menu on Escape (restoring focus to trigger) or outside pointerdown.
   useEffect(() => {
@@ -276,7 +365,7 @@ export function WorkbenchShell({
       data-fullscreen={fullscreen}
       data-dragging={draggingSplit ? "true" : "false"}
       data-compact-tab={compactTab}
-      data-drawer-pinned={config.pinnableDrawer && drawerPinned ? "true" : "false"}
+      data-drawer-pinned={effectiveDrawerPinned ? "true" : "false"}
       style={{ "--oide-split-primary": `${splitPercent}%` }}
     >
       {/* ZONE A: TopBar */}
@@ -287,13 +376,18 @@ export function WorkbenchShell({
       >
         <div class="oide-topbar-inner">
           <div class="oide-topbar-group oide-topbar-left">
-            {drawerContent !== undefined && (
+            {hasDrawer && (
               <button
+                ref={drawerTriggerRef}
                 type="button"
                 class="oide-btn oide-btn--ghost"
-                aria-label="Seitenleiste umschalten"
+                aria-label={drawerOpen ? "Seitenleiste schließen" : "Seitenleiste öffnen"}
                 aria-pressed={drawerOpen}
-                onClick={() => setDrawerOpen((prev) => !prev)}
+                onClick={() =>
+                  setDrawerState((prev) =>
+                    reduceDrawerState(prev, { type: "toggle" }, canPinDrawer),
+                  )
+                }
               >
                 {drawerOpen ? <CloseIcon size={16} /> : <MenuIcon size={16} />}
                 <span class="oide-topbar-drawer-label">
@@ -434,36 +528,57 @@ export function WorkbenchShell({
       {/* Main Body: Zone B + Zone C + SplitHandle + Zone D */}
       <div class="oide-shell-body">
         {/* ZONE B: Left Rail & Drawer */}
-        <aside
-          class="oide-zone-b"
-          aria-label="Aufgaben- und Dateileiste"
-          data-open={drawerOpen ? "true" : "false"}
-        >
-          <div class="oide-pane-header">
-            <span class="oide-pane-title">Aufgabe &amp; Dateien</span>
-            <div class="oide-topbar-group">
-              {config.pinnableDrawer && (
+        {hasDrawer && (
+          <aside
+            class="oide-zone-b"
+            aria-label="Aufgaben- und Dateileiste"
+            data-open={drawerOpen ? "true" : "false"}
+          >
+            <div class="oide-pane-header">
+              <span class="oide-pane-title">Aufgabe &amp; Dateien</span>
+              <div class="oide-topbar-group">
+                {canPinDrawer && (
+                  <button
+                    type="button"
+                    class="oide-btn oide-btn--compact"
+                    aria-pressed={drawerState.pinned}
+                    aria-label={
+                      drawerState.pinned
+                        ? "Seitenleiste als Overlay anzeigen"
+                        : "Seitenleiste anheften"
+                    }
+                    title={
+                      drawerState.pinned
+                        ? "Seitenleiste lösen und als Overlay anzeigen"
+                        : "Seitenleiste angeheftet lassen"
+                    }
+                    onClick={() =>
+                      setDrawerState((prev) =>
+                        reduceDrawerState(prev, { type: "toggle_pin" }, canPinDrawer),
+                      )
+                    }
+                  >
+                    {drawerState.pinned ? "Als Overlay" : "Anheften"}
+                  </button>
+                )}
                 <button
                   type="button"
-                  class="oide-btn oide-btn--compact"
-                  aria-pressed={drawerPinned}
-                  onClick={() => setDrawerPinned((prev) => !prev)}
+                  class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon"
+                  aria-label="Seitenleiste schließen"
+                  title="Seitenleiste schließen"
+                  onClick={() =>
+                    setDrawerState((prev) =>
+                      reduceDrawerState(prev, { type: "close" }, canPinDrawer),
+                    )
+                  }
                 >
-                  {drawerPinned ? "Lösen" : "Anheften"}
+                  <CloseIcon size={15} />
                 </button>
-              )}
-              <button
-                type="button"
-                class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon"
-                aria-label="Leiste schließen"
-                onClick={() => setDrawerOpen(false)}
-              >
-                <CloseIcon size={15} />
-              </button>
+              </div>
             </div>
-          </div>
-          <div class="oide-pane-content">{drawerContent}</div>
-        </aside>
+            <div class="oide-pane-content">{drawerContent}</div>
+          </aside>
+        )}
 
         {/* Split Panes — Zone C and Zone D NEVER change parent node */}
         <div class="oide-split-panes">
