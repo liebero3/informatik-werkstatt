@@ -23,6 +23,10 @@
     "./importer": {
       "types": "./dist/importer/index.d.ts",
       "import": "./dist/importer/index.js"
+    },
+    "./sync": {
+      "types": "./dist/sync/index.d.ts",
+      "import": "./dist/sync/index.js"
     }
   },
   "scripts": {
