@@ -13,3 +13,5 @@ export * from "./components/CodeSymbolBar.js";
 export * from "./components/WorkbenchShell.js";
 export * from "./components/BugReportModal.js";
 export * from "./components/IceBanner.js";
+export * from "./components/ParsonsWidget.js";
+export * from "./components/TieredHintsPanel.js";
