@@ -12,6 +12,7 @@ import {
   type QuickFix,
   type ReproBundleFile,
   type ReproBundleV1,
+  type SourceAnchor,
   type StageReproBundle,
   type TargetRefV1,
 } from "@oide/contracts";
@@ -208,6 +209,56 @@ function scrubDiagnostic(
   return out;
 }
 
+function scrubSourceAnchor(
+  anchor: SourceAnchor,
+  knownIdentifiers?: KnownPiiIdentifiers,
+): SourceAnchor {
+  const out: {
+    sourceId: number;
+    file: string;
+    line: number;
+    col?: number;
+    blockId?: string;
+  } = {
+    sourceId: anchor.sourceId,
+    file: scrubPiiText(anchor.file, knownIdentifiers) || "file",
+    line: anchor.line,
+  };
+  if (anchor.col !== undefined) {
+    out.col = anchor.col;
+  }
+  if (anchor.blockId !== undefined) {
+    out.blockId = scrubPiiText(anchor.blockId, knownIdentifiers) || "block";
+  }
+  return out;
+}
+
+function scrubStageRepro(
+  stageRepro: StageReproBundle,
+  knownIdentifiers?: KnownPiiIdentifiers,
+): StageReproBundle {
+  const out: {
+    schemaVersion: 1;
+    mode: StageReproBundle["mode"];
+    prngSeed: number;
+    inputs: StageReproBundle["inputs"];
+    finalSeq: number;
+    anchors?: SourceAnchor[];
+  } = {
+    schemaVersion: stageRepro.schemaVersion,
+    mode: stageRepro.mode,
+    prngSeed: stageRepro.prngSeed,
+    inputs: stageRepro.inputs,
+    finalSeq: stageRepro.finalSeq,
+  };
+  if (stageRepro.anchors !== undefined) {
+    out.anchors = stageRepro.anchors.map((anchor) =>
+      scrubSourceAnchor(anchor, knownIdentifiers),
+    );
+  }
+  return out;
+}
+
 /**
  * 1-click & 2-second bug report capture service:
  * - Hard-excludes hidden test files (`isHiddenTest === true`)
@@ -352,7 +403,7 @@ export class ReproCaptureService {
         .map((entry) => scrubPiiValue(entry, known));
     }
     if (input.stageRepro !== undefined) {
-      reproBundle.stageRepro = input.stageRepro;
+      reproBundle.stageRepro = scrubStageRepro(input.stageRepro, known);
     }
     if (input.errorStack !== undefined) {
       reproBundle.errorStack = truncateChars(

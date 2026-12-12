@@ -16,7 +16,7 @@ export interface KnownPiiIdentifiers {
 }
 
 // 1. OIDE session, beamer, and agent tokens (`oides_`, `oideb_`, `oidea2_`).
-const OIDE_TOKEN_RE = /\b(?:oides|oideb|oidea2)_[A-Za-z0-9._-]{4,}\b/g;
+const OIDE_TOKEN_RE = /(?<![A-Za-z0-9])(?:oides|oideb|oidea2)_[A-Za-z0-9._-]{4,}\b/g;
 
 // 2. HTTP Bearer tokens (keeps "Bearer " prefix for readability, redacts credential).
 const BEARER_TOKEN_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi;
@@ -24,8 +24,9 @@ const BEARER_TOKEN_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi;
 // 3. Compact JWTs (`header.payload.signature` starting with base64url JSON `eyJ`).
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g;
 
-// 4. Standard email addresses.
-const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+// 4. Linear-time bounded email regex (disjoint domain labels + negative lookbehind prevents quadratic ReDoS).
+const EMAIL_RE =
+  /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.)+[A-Za-z]{2,63}\b/g;
 
 // 5. IPv4 addresses (four 0..255 octets).
 const IPV4_RE =
@@ -101,10 +102,20 @@ export function scrubPiiText(
   result = result.replace(IPV4_RE, REDACTED_IP);
   result = result.replace(IPV6_RE, REDACTED_IP);
 
-  // Replace known user names / handles longest-first.
+  // Replace known user names / handles longest-first in a single pass,
+  // using Unicode word boundaries (excluding member-access dot prefix like `Math.max`)
+  // and skipping existing `[REDACTED_*]` placeholders.
   if (knownIdentifiers !== undefined) {
-    for (const name of collectKnownNames(knownIdentifiers)) {
-      result = result.replace(new RegExp(escapeRegExp(name), "gi"), REDACTED_NAME);
+    const names = collectKnownNames(knownIdentifiers);
+    if (names.length > 0) {
+      const nameAlts = names.map(escapeRegExp).join("|");
+      const combinedRe = new RegExp(
+        `\\[REDACTED_(?:EMAIL|TOKEN|IP|NAME)\\]|(?<![\\p{L}\\p{N}_.])(?:${nameAlts})(?![\\p{L}\\p{N}_])`,
+        "giu",
+      );
+      result = result.replace(combinedRe, (match) =>
+        match.startsWith("[REDACTED_") ? match : REDACTED_NAME,
+      );
     }
   }
 

@@ -169,17 +169,30 @@ export class KeepaliveBudgetScheduler {
 
     const sent: KeepaliveItem[] = [];
     const droppedByBudget: KeepaliveItem[] = [];
+    const dispatches: Promise<void>[] = [];
     let bytesUsed = 0;
 
+    // Kick off ALL within-budget keepalive requests synchronously inside the pagehide turn.
     for (const item of eligible) {
       const cost = this.estimateItemBytes(item);
       if (bytesUsed + cost <= this.maxBytes) {
         bytesUsed += cost;
         sent.push(item);
-        await this.sendKeepaliveFn(item);
+        try {
+          const maybePromise = this.sendKeepaliveFn(item);
+          if (maybePromise !== undefined) {
+            dispatches.push(Promise.resolve(maybePromise));
+          }
+        } catch {
+          // Never let a single synchronous send error block remaining pagehide requests.
+        }
       } else {
         droppedByBudget.push(item);
       }
+    }
+
+    if (dispatches.length > 0) {
+      await Promise.allSettled(dispatches);
     }
 
     return {

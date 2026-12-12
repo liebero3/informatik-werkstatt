@@ -385,4 +385,72 @@ describe("SaveEngine", () => {
     unbind();
     engine.dispose();
   });
+
+  it("does NOT clear dirty state on applyNativeSaveAck if a newer edit arrived after collectDirtySnapshots()", async () => {
+    const journal = new MemoryOnlyDirtyJournal();
+    const engine = new SaveEngine({
+      sharedDevice: true,
+      authClient: new AuthClient({ initialAccessToken: "oides_tok_1234567890" }),
+      dirtyJournal: journal,
+      keepaliveScheduler: new KeepaliveBudgetScheduler({ sendKeepalive: vi.fn() }),
+      fetch: vi.fn(),
+      clientSessionId: "ipad_tab_race",
+    });
+
+    engine.registerFile({ workspaceId: "ws_race", fileId: "f_1", content: "v1", version: 1 });
+    engine.markDirty("ws_race", "f_1", "v2_snapshot");
+
+    // Native host snapshots seq 1.
+    const snaps = engine.collectDirtySnapshots();
+    expect(snaps[0]?.clientSeq).toBe(1);
+
+    // User types a newer edit (seq 2) BEFORE native ack for seq 1 arrives!
+    engine.markDirty("ws_race", "f_1", "v3_newer_edit");
+
+    await engine.applyNativeSaveAck({
+      workspaceId: "ws_race",
+      fileId: "f_1",
+      outcome: "saved",
+      version: 2,
+      savedAt: "2026-12-12T10:00:00Z",
+    });
+
+    // Version advances, but newer edit MUST remain dirty and in the journal!
+    expect(engine.getFileState("ws_race", "f_1")?.expectedVersion).toBe(2);
+    expect(engine.getFileState("ws_race", "f_1")?.dirty).toBe(true);
+    expect(engine.getFileState("ws_race", "f_1")?.content).toBe("v3_newer_edit");
+    expect((await journal.get("ws_race", "f_1"))?.content).toBe("v3_newer_edit");
+
+    engine.dispose();
+  });
+
+  it("handles non-JSON / invalid FileSaveResponse payloads gracefully via onError without unhandled rejections", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("<html>502 Bad Gateway</html>", { status: 200 }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ outcome: "not_a_real_outcome" }), { status: 200 }),
+      );
+
+    const errors: unknown[] = [];
+    const engine = new SaveEngine({
+      sharedDevice: true,
+      authClient: new AuthClient({ initialAccessToken: "oides_tok_1234567890" }),
+      dirtyJournal: new MemoryOnlyDirtyJournal(),
+      keepaliveScheduler: new KeepaliveBudgetScheduler({ sendKeepalive: vi.fn() }),
+      fetch: fetchMock,
+      onError: (ev) => errors.push(ev.error),
+    });
+
+    engine.registerFile({ workspaceId: "ws_err", fileId: "f_1", content: "a", version: 1 });
+    engine.markDirty("ws_err", "f_1", "b");
+
+    await expect(engine.flushFile("ws_err", "f_1")).resolves.toBeNull();
+    await expect(engine.flushFile("ws_err", "f_1")).resolves.toBeNull();
+
+    expect(errors).toHaveLength(2);
+    expect(engine.getFileState("ws_err", "f_1")?.dirty).toBe(true);
+
+    engine.dispose();
+  });
 });

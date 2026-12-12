@@ -74,6 +74,42 @@ describe("scrubPiiText", () => {
     expect(scrubbed).toContain(REDACTED_IP);
     expect(scrubbed).toContain(REDACTED_NAME);
   });
+
+  it("handles >= 100 KB pathological ReDoS inputs in linear time (< 100 ms)", () => {
+    const input1 = "a.".repeat(50_000);
+    const input2 = `a@${"a.".repeat(50_000)}!`;
+
+    const start = performance.now();
+    const out1 = scrubPiiText(input1);
+    const out2 = scrubPiiText(input2);
+    const elapsedMs = performance.now() - start;
+
+    expect(out1).toBe(input1);
+    expect(out2).toBe(input2);
+    expect(elapsedMs).toBeLessThan(100);
+  });
+
+  it("enforces Unicode word boundaries and never corrupts code identifiers or [REDACTED_*] placeholders", () => {
+    expect(
+      scrubPiiText("public List<String> lines;", { firstName: "Li" }),
+    ).toBe("public List<String> lines;");
+
+    expect(
+      scrubPiiText("Math.max(a, Integer.MAX_VALUE)", { firstName: "Max" }),
+    ).toBe("Math.max(a, Integer.MAX_VALUE)");
+
+    expect(
+      scrubPiiText("Contact: user@school.de", { firstName: "Ed", lastName: "Email" }),
+    ).toBe(`Contact: ${REDACTED_EMAIL}`);
+
+    expect(
+      scrubPiiText("Schüler: Max, Li und Müller.", {
+        firstName: "Max",
+        lastName: "Müller",
+        extra: ["Li"],
+      }),
+    ).toBe(`Schüler: ${REDACTED_NAME}, ${REDACTED_NAME} und ${REDACTED_NAME}.`);
+  });
 });
 
 describe("ReproCaptureService", () => {
@@ -236,5 +272,42 @@ describe("ReproCaptureService", () => {
         }),
       }),
     );
+  });
+
+  it("deep-scrubs stageRepro.anchors[].file and blockId before validation", () => {
+    const service = new ReproCaptureService();
+
+    const request = service.buildRequest({
+      category: "runtime_bug",
+      env: SAMPLE_ENV,
+      moduleKind: "java",
+      files: [{ path: "Main.java", content: "class Main {}" }],
+      diagnostics: [],
+      stageRepro: {
+        schemaVersion: 1,
+        mode: 1,
+        prngSeed: 42,
+        inputs: [],
+        finalSeq: 10,
+        anchors: [
+          {
+            sourceId: 0,
+            file: "MaxMustermann_max@school.de.java",
+            line: 12,
+            blockId: "blk_Max_oides_secret123456",
+          },
+        ],
+      },
+      knownIdentifiers: {
+        firstName: "Max",
+        lastName: "Mustermann",
+      },
+    });
+
+    expect(Value.Check(CreateBugReportRequestSchema, request)).toBe(true);
+    const anchor = request.reproBundle.stageRepro?.anchors?.[0];
+    expect(anchor?.file).not.toContain("MaxMustermann");
+    expect(anchor?.file).not.toContain("max@school.de");
+    expect(anchor?.blockId).not.toContain("oides_");
   });
 });

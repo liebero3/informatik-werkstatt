@@ -87,4 +87,34 @@ describe("KeepaliveBudgetScheduler", () => {
     expect(result.sent.map((i) => i.id)).toEqual(["exam_big", "practice_big"]);
     expect(result.bytesUsed).toBeGreaterThan(KEEPALIVE_MAX_BYTES);
   });
+
+  it("dispatches all within-budget keepalive requests synchronously before awaiting, and isolates per-item failures", async () => {
+    const dispatched: string[] = [];
+    let resolveSecond!: () => void;
+    const secondPromise = new Promise<void>((resolve) => {
+      resolveSecond = resolve;
+    });
+
+    const scheduler = new KeepaliveBudgetScheduler({
+      sendKeepalive: (item) => {
+        dispatched.push(item.id);
+        if (item.id === "f1") {
+          throw new Error("sync failure on f1");
+        }
+        return secondPromise;
+      },
+    });
+
+    const flushPromise = scheduler.flushPagehide([
+      makeItem("f1", "exam_code", 100),
+      makeItem("f2", "practice_code", 100),
+    ]);
+
+    // Both f1 and f2 MUST be synchronously dispatched before any promise settles!
+    expect(dispatched).toEqual(["f1", "f2"]);
+
+    resolveSecond();
+    const result = await flushPromise;
+    expect(result.sent.map((i) => i.id)).toEqual(["f1", "f2"]);
+  });
 });

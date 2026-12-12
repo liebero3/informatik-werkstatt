@@ -408,6 +408,7 @@ export class FetchSSEClient {
       });
 
       if (generation !== this.connectionGeneration) {
+        void response.body?.cancel().catch(() => {});
         return;
       }
 
@@ -425,6 +426,9 @@ export class FetchSSEClient {
       const parser = new SseParser(
         {
           onMessage: (message) => {
+            if (generation !== this.connectionGeneration) {
+              return;
+            }
             this.resetHeartbeatWatchdog(generation);
             if (message.id !== null) {
               this.lastEventId = message.id;
@@ -432,10 +436,16 @@ export class FetchSSEClient {
             this.handleParsedMessage(generation, message);
           },
           onComment: (comment) => {
+            if (generation !== this.connectionGeneration) {
+              return;
+            }
             this.resetHeartbeatWatchdog(generation);
             this.onCommentCb?.(comment);
           },
           onRetry: (retryMs) => {
+            if (generation !== this.connectionGeneration) {
+              return;
+            }
             this.serverRetryHintMs = retryMs;
           },
         },
@@ -529,23 +539,21 @@ export class FetchSSEClient {
 
   /**
    * WebKit teardown invariant: ALWAYS `await reader.cancel()` strictly BEFORE
-   * `abortController.abort()`.
+   * `abortController.abort()`. Atomically detaches the current reader/controller
+   * and combines with any prior in-flight teardown so overlapping reconnects never leak.
    */
   private teardownActiveStream(): Promise<void> {
-    if (this.teardownPromise !== null) {
-      return this.teardownPromise;
-    }
-
     const reader = this.activeReader;
     const controller = this.activeAbortController;
     this.activeReader = null;
     this.activeAbortController = null;
 
+    const previous = this.teardownPromise;
     if (reader === null && controller === null) {
-      return Promise.resolve();
+      return previous ?? Promise.resolve();
     }
 
-    const run = (async () => {
+    const teardownCurrent = (async () => {
       if (reader !== null) {
         try {
           await reader.cancel();
@@ -558,16 +566,24 @@ export class FetchSSEClient {
       }
     })();
 
-    this.teardownPromise = run;
-    void run.finally(() => {
-      if (this.teardownPromise === run) {
+    const combined =
+      previous !== null
+        ? Promise.all([previous, teardownCurrent]).then(() => undefined)
+        : teardownCurrent;
+
+    this.teardownPromise = combined;
+    void combined.finally(() => {
+      if (this.teardownPromise === combined) {
         this.teardownPromise = null;
       }
     });
-    return run;
+    return combined;
   }
 
   private resetHeartbeatWatchdog(generation: number): void {
+    if (generation !== this.connectionGeneration) {
+      return;
+    }
     this.clearHeartbeatTimer();
     this.heartbeatTimer = setTimeout(() => {
       if (generation !== this.connectionGeneration) {

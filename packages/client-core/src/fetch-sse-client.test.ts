@@ -329,4 +329,117 @@ describe("FetchSSEClient", () => {
 
     await client.disconnect();
   });
+
+  it("suppresses trailing events/comments in the same TCP chunk after stream.evicted and leaks zero timers", async () => {
+    vi.useFakeTimers();
+
+    const streams: ControllableStream[] = [];
+    const fetchMock = vi.fn(async () => {
+      const s = createControllableStream();
+      streams.push(s);
+      return new Response(s.stream, { status: 200 });
+    });
+
+    const messages: SseMessage[] = [];
+    const comments: string[] = [];
+    const evicted: string[] = [];
+
+    const client = new FetchSSEClient({
+      fetch: fetchMock,
+      heartbeatWatchdogMs: 35_000,
+      onMessage: (m) => messages.push(m),
+      onComment: (c) => comments.push(c),
+      onEvicted: (r) => evicted.push(r),
+    });
+
+    client.connect();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Single chunk containing stream.evicted FOLLOWED by a trailing comment and event.
+    streams[0]?.push(
+      `event: stream.evicted\ndata: ${JSON.stringify({
+        type: "stream.evicted",
+        reason: "session_revoked",
+      })}\n\n: hb\n\nid: trailing-1\ndata: {"type":"beamer.optout","workspaceId":"w1","optedOut":true}\n\n`,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(evicted).toEqual(["session_revoked"]);
+    expect(messages).toHaveLength(1);
+    expect(comments).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+
+    await client.disconnect();
+  });
+
+  it("tears down a newer stream cleanly even when a prior teardown is still awaiting reader.cancel()", async () => {
+    const callOrder: string[] = [];
+    let finishFirstCancel!: () => void;
+    const firstCancelBarrier = new Promise<void>((resolve) => {
+      finishFirstCancel = resolve;
+    });
+
+    let streamIndex = 0;
+    const visibility = createMockVisibilitySource(false);
+
+    const fetchMock = vi.fn(async () => {
+      const idx = streamIndex;
+      streamIndex += 1;
+      const s = createControllableStream(async () => {
+        callOrder.push(`cancel-${idx}:start`);
+        if (idx === 0) {
+          await firstCancelBarrier;
+        }
+        callOrder.push(`cancel-${idx}:done`);
+      });
+      return new Response(s.stream, { status: 200 });
+    });
+
+    let abortIndex = 0;
+    const client = new FetchSSEClient({
+      fetch: fetchMock,
+      visibilitySource: visibility.source,
+      hiddenTeardownMs: 10,
+      createAbortController: () => {
+        const idx = abortIndex;
+        abortIndex += 1;
+        const controller = new AbortController();
+        const origAbort = controller.abort.bind(controller);
+        controller.abort = (...args: Parameters<AbortController["abort"]>) => {
+          callOrder.push(`abort-${idx}`);
+          return origAbort(...args);
+        };
+        return controller;
+      },
+    });
+
+    client.connect();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Trigger hidden teardown of stream 0 (blocks on firstCancelBarrier).
+    visibility.setHidden(true);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(callOrder).toEqual(["cancel-0:start"]);
+
+    // Foreground opens stream 1 while stream 0's cancel is STILL in flight.
+    visibility.setHidden(false);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Now disconnect() while stream 0's cancel is STILL pending -> MUST also tear down stream 1!
+    const disconnectPromise = client.disconnect();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(callOrder).toContain("cancel-1:start");
+    expect(callOrder).toContain("cancel-1:done");
+    expect(callOrder).toContain("abort-1");
+    expect(callOrder.indexOf("cancel-1:done")).toBeLessThan(callOrder.indexOf("abort-1"));
+
+    finishFirstCancel();
+    await disconnectPromise;
+
+    expect(callOrder).toContain("abort-0");
+    expect(callOrder.indexOf("cancel-0:done")).toBeLessThan(callOrder.indexOf("abort-0"));
+  });
 });

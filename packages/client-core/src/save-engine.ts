@@ -1,5 +1,7 @@
 import {
+  FileSaveResponseSchema,
   OIDE_API_PREFIX,
+  Value,
   type FileSaveOutcome,
   type FileSaveRequest,
   type FileSaveResponse,
@@ -101,6 +103,7 @@ interface InternalFileState {
   content: string;
   expectedVersion: number;
   clientSeq: number;
+  lastCollectedNativeSeq: number | null;
   dirty: boolean;
   inFlight: boolean;
   pendingFlush: boolean;
@@ -203,6 +206,7 @@ export class SaveEngine {
       content: input.content,
       expectedVersion: input.version,
       clientSeq: 0,
+      lastCollectedNativeSeq: null,
       dirty: false,
       inFlight: false,
       pendingFlush: false,
@@ -250,6 +254,7 @@ export class SaveEngine {
         content,
         expectedVersion: 0,
         clientSeq: 0,
+        lastCollectedNativeSeq: null,
         dirty: false,
         inFlight: false,
         pendingFlush: false,
@@ -434,6 +439,7 @@ export class SaveEngine {
       if (!state.dirty) {
         continue;
       }
+      state.lastCollectedNativeSeq = state.clientSeq;
       snapshots.push({
         workspaceId: state.workspaceId,
         fileId: state.fileId,
@@ -448,6 +454,8 @@ export class SaveEngine {
 
   /**
    * Applies an acknowledgement received from the native iPadOS background save manager.
+   * Only clears dirty state, debounce timer, and journal entry if no newer local edit
+   * arrived since the snapshot was collected (`clientSeq === lastCollectedNativeSeq`).
    */
   async applyNativeSaveAck(ack: NativeSaveAckEvent): Promise<void> {
     const state = this.files.get(makeFileKey(ack.workspaceId, ack.fileId));
@@ -459,9 +467,27 @@ export class SaveEngine {
       if (ack.version > state.expectedVersion) {
         state.expectedVersion = ack.version;
       }
-      if (!state.inFlight && !state.pendingFlush) {
+      if (
+        state.lastCollectedNativeSeq !== null &&
+        state.clientSeq === state.lastCollectedNativeSeq &&
+        !state.inFlight &&
+        !state.pendingFlush
+      ) {
+        if (state.debounceTimer !== null) {
+          clearTimeout(state.debounceTimer);
+          state.debounceTimer = null;
+        }
         state.dirty = false;
-        await this.dirtyJournal.delete(ack.workspaceId, ack.fileId);
+        state.lastCollectedNativeSeq = null;
+        try {
+          await this.dirtyJournal.delete(ack.workspaceId, ack.fileId);
+        } catch (error: unknown) {
+          this.onError?.({
+            workspaceId: ack.workspaceId,
+            fileId: ack.fileId,
+            error,
+          });
+        }
       }
     }
   }
@@ -540,7 +566,28 @@ export class SaveEngine {
           return lastResponse;
         }
 
-        const data = (await response.json()) as FileSaveResponse;
+        let parsedBody: unknown;
+        try {
+          parsedBody = await response.json();
+        } catch (error: unknown) {
+          this.onError?.({
+            workspaceId: state.workspaceId,
+            fileId: state.fileId,
+            error,
+          });
+          return lastResponse;
+        }
+
+        if (!Value.Check(FileSaveResponseSchema, parsedBody)) {
+          this.onError?.({
+            workspaceId: state.workspaceId,
+            fileId: state.fileId,
+            error: new Error("Invalid FileSaveResponse payload from server"),
+          });
+          return lastResponse;
+        }
+
+        const data: FileSaveResponse = parsedBody;
         lastResponse = data;
 
         const outcome = data.outcome;
@@ -550,7 +597,16 @@ export class SaveEngine {
 
           if (state.clientSeq === sentSeq) {
             state.dirty = false;
-            await this.dirtyJournal.delete(state.workspaceId, state.fileId);
+            state.lastCollectedNativeSeq = null;
+            try {
+              await this.dirtyJournal.delete(state.workspaceId, state.fileId);
+            } catch (error: unknown) {
+              this.onError?.({
+                workspaceId: state.workspaceId,
+                fileId: state.fileId,
+                error,
+              });
+            }
           }
 
           this.onSaved?.({
