@@ -193,6 +193,7 @@ export function AutomataWorkspaceView({
   const [grammarDraft, setGrammarDraft] = useState<string>(
     doc.grammarText ?? automatonToGrammar(doc),
   );
+  const lastDocGrammarTextRef = useRef<string | undefined>(doc.grammarText);
 
   // Drag state for repositioning SVG state circles
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -204,8 +205,11 @@ export function AutomataWorkspaceView({
       setNewFrom((prev) => (doc.states.some((s) => s.id === prev) ? prev : doc.states[0]!.id));
       setNewTo((prev) => (doc.states.some((s) => s.id === prev) ? prev : doc.states[0]!.id));
     }
-    if (doc.grammarText !== undefined) {
-      setGrammarDraft(doc.grammarText);
+    if (doc.grammarText !== lastDocGrammarTextRef.current) {
+      lastDocGrammarTextRef.current = doc.grammarText;
+      if (doc.grammarText !== undefined && doc.grammarText.length > 0) {
+        setGrammarDraft(doc.grammarText);
+      }
     }
   }, [doc]);
 
@@ -280,9 +284,16 @@ export function AutomataWorkspaceView({
       setSelectedStateId(null);
       setSelectedEdgeKey(null);
       setGrammarDraft(preset.document.grammarText ?? automatonToGrammar(preset.document));
-      emitDoc(preset.document);
+      const preservedOptOut = doc.meta?.showcaseOptOut;
+      emitDoc({
+        ...preset.document,
+        meta: {
+          ...(preset.document.meta ?? {}),
+          ...(preservedOptOut !== undefined ? { showcaseOptOut: preservedOptOut } : {}),
+        },
+      });
     },
-    [emitDoc],
+    [doc.meta?.showcaseOptOut, emitDoc],
   );
 
   const handleKindChange = useCallback(
@@ -505,13 +516,26 @@ export function AutomataWorkspaceView({
     if (!parsedGrammar.isValid) {
       return;
     }
-    const generatedNfa = grammarToNfa(parsedGrammar);
-    emitDoc({ ...generatedNfa, grammarText: grammarDraft });
-    setStepIndex(0);
-    setTransformMessage(
-      `ε-NEA mit ${generatedNfa.states.length} Zuständen aus der Grammatik erzeugt.`,
-    );
-  }, [emitDoc, grammarDraft, parsedGrammar]);
+    setTransformError(null);
+    try {
+      const generatedNfa = grammarToNfa(parsedGrammar);
+      const preservedOptOut = doc.meta?.showcaseOptOut;
+      emitDoc({
+        ...generatedNfa,
+        grammarText: grammarDraft,
+        meta: {
+          ...(generatedNfa.meta ?? {}),
+          ...(preservedOptOut !== undefined ? { showcaseOptOut: preservedOptOut } : {}),
+        },
+      });
+      setStepIndex(0);
+      setTransformMessage(
+        `ε-NEA mit ${generatedNfa.states.length} Zuständen aus der Grammatik erzeugt.`,
+      );
+    } catch (err) {
+      setTransformError(err instanceof Error ? err.message : String(err));
+    }
+  }, [doc.meta?.showcaseOptOut, emitDoc, grammarDraft, parsedGrammar]);
 
   const handleRunBatchTests = useCallback(() => {
     const report = evaluateWordTests(doc, activePreset.tests);
@@ -845,6 +869,9 @@ export function AutomataWorkspaceView({
                         onPointerMove={handleNodePointerMove}
                         onPointerUp={handleNodePointerUp}
                         onPointerCancel={handleNodePointerUp}
+                        onLostPointerCapture={() => {
+                          dragStateRef.current = null;
+                        }}
                         onClick={(e) => {
                           e.stopPropagation();
                           setSelectedStateId(state.id);

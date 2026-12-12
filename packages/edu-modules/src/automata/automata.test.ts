@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   EPSILON,
+  MAX_ALPHABET_SIZE,
+  MAX_GRAMMAR_RULES,
+  MAX_INPUT_STATES,
   MAX_WORD_LENGTH,
   checkEquivalence,
   evaluateWordTests,
@@ -15,6 +18,7 @@ import {
   type AutomatonDocument,
 } from "./engine.js";
 import {
+  GrammarStateLimitError,
   automatonToGrammar,
   grammarToNfa,
   parseRegularGrammar,
@@ -183,8 +187,17 @@ describe("Word Simulation (DFA, NFA, ε-NFA & ε-Cycles)", () => {
     expect(hiddenFail.hidden).toBe(true);
     expect(hiddenFail.passed).toBe(false);
     expect(hiddenFail.word).toBeNull();
+    expect(hiddenFail.expected).toBeNull();
+    expect(hiddenFail.actual).toBeNull();
     expect(hiddenFail.messageDe).not.toContain("11100");
     expect(hiddenFail.messageDe).toContain("ausgeblendet");
+
+    const hiddenPass = report.results[1]!;
+    expect(hiddenPass.hidden).toBe(true);
+    expect(hiddenPass.passed).toBe(true);
+    expect(hiddenPass.word).toBeNull();
+    expect(hiddenPass.expected).toBeNull();
+    expect(hiddenPass.actual).toBeNull();
   });
 });
 
@@ -381,6 +394,190 @@ describe("Right-Linear Regular Grammar Engine (Type 3)", () => {
       const json = serializeAutomatonDocument(rebuiltNfa);
       const reparsed = parseAutomatonDocument(json);
       expect(reparsed.ok).toBe(true);
+    }
+  });
+});
+
+describe("Security, Correctness & Review Regression Tests", () => {
+  it("preserves meta.showcaseOptOut === true across nfaToDfa and minimizeDfa", () => {
+    const nfaWithOptOut: AutomatonDocument = {
+      ...getAutomataPreset("ends-with-ab-nfa").document,
+      meta: { title: "Geheim-NEA", showcaseOptOut: true },
+    };
+
+    const dfaRes = nfaToDfa(nfaWithOptOut);
+    expect(dfaRes.ok).toBe(true);
+    if (!dfaRes.ok) return;
+    expect(dfaRes.dfa.meta?.showcaseOptOut).toBe(true);
+
+    const minRes = minimizeDfa(dfaRes.dfa);
+    expect(minRes.ok).toBe(true);
+    if (!minRes.ok) return;
+    expect(minRes.dfa.meta?.showcaseOptOut).toBe(true);
+  });
+
+  it("handles a user state literally named '__sink__' in partial DFA minimization without collision", () => {
+    const partialDfaWithSinkName: AutomatonDocument = {
+      schema: "oide.automata.v1",
+      kind: "dfa",
+      alphabet: ["a", "b"],
+      states: [
+        { id: "__sink__", label: "__sink__", x: 0, y: 0, isStart: true, isAccepting: true },
+      ],
+      transitions: [
+        // Only 'a' defined; 'b' is missing and requires a synthetic trap state
+        { id: "t0", from: "__sink__", to: "__sink__", symbol: "a" },
+      ],
+    };
+
+    const minRes = minimizeDfa(partialDfaWithSinkName);
+    expect(minRes.ok).toBe(true);
+    if (!minRes.ok) return;
+
+    // Must accept a* and reject anything containing 'b'
+    expect(simulateWord(minRes.dfa, "").accepted).toBe(true);
+    expect(simulateWord(minRes.dfa, "aaa").accepted).toBe(true);
+    expect(simulateWord(minRes.dfa, "b").accepted).toBe(false);
+    expect(simulateWord(minRes.dfa, "ab").accepted).toBe(false);
+    expect(checkEquivalence(minRes.dfa, partialDfaWithSinkName).equivalent).toBe(true);
+  });
+
+  it("rejects duplicate state IDs in minimizeDfa and nfaToDfa with invalid_automaton", () => {
+    const dupDoc: AutomatonDocument = {
+      schema: "oide.automata.v1",
+      kind: "dfa",
+      alphabet: ["0"],
+      states: [
+        { id: "q0", label: "q0", x: 0, y: 0, isStart: true, isAccepting: true },
+        { id: "q0", label: "q0_dup", x: 100, y: 0, isStart: false, isAccepting: false },
+      ],
+      transitions: [{ id: "t0", from: "q0", to: "q0", symbol: "0" }],
+    };
+
+    const minRes = minimizeDfa(dupDoc);
+    expect(minRes.ok).toBe(false);
+    if (!minRes.ok) {
+      expect(minRes.error).toBe("invalid_automaton");
+    }
+
+    const dfaRes = nfaToDfa(dupDoc);
+    expect(dfaRes.ok).toBe(false);
+    if (!dfaRes.ok) {
+      expect(dfaRes.error).toBe("invalid_automaton");
+    }
+  });
+
+  it("rejects epsilon used as a terminal in grammar productions (S -> ε A and S -> εA)", () => {
+    const spaced = parseRegularGrammar("S -> ε A\nA -> a\n");
+    expect(spaced.isValid).toBe(false);
+    expect(spaced.diagnostics.some((d) => d.code === "grammar_epsilon_as_terminal")).toBe(true);
+
+    const compact = parseRegularGrammar("S -> εA\nA -> a\n");
+    expect(compact.isValid).toBe(false);
+    expect(compact.diagnostics.some((d) => d.code === "grammar_epsilon_as_terminal")).toBe(true);
+  });
+
+  it("preserves empty language on automatonToGrammar -> grammarToNfa round-trip with dead start + unreachable accepting state", () => {
+    const emptyLangDoc: AutomatonDocument = {
+      schema: "oide.automata.v1",
+      kind: "dfa",
+      alphabet: ["a"],
+      states: [
+        { id: "q_start", label: "q0", x: 0, y: 0, isStart: true, isAccepting: false },
+        { id: "q_unreach", label: "q1", x: 100, y: 0, isStart: false, isAccepting: true },
+      ],
+      transitions: [
+        { id: "t_unreach", from: "q_unreach", to: "q_unreach", symbol: "a" },
+      ],
+    };
+
+    const grammarText = automatonToGrammar(emptyLangDoc);
+    const parsed = parseRegularGrammar(grammarText);
+    expect(parsed.isValid).toBe(true);
+
+    const rebuilt = grammarToNfa(parsed);
+    expect(simulateWord(rebuilt, "").accepted).toBe(false);
+    expect(simulateWord(rebuilt, "a").accepted).toBe(false);
+    expect(checkEquivalence(rebuilt, emptyLangDoc).equivalent).toBe(true);
+  });
+
+  it("throws state_limit_exceeded in grammarToNfa when nonterminals exceed MAX_INPUT_STATES", () => {
+    const lines: string[] = [];
+    for (let i = 0; i <= MAX_INPUT_STATES; i++) {
+      lines.push(`N${i} -> a N${i + 1}`);
+    }
+    const parsed = parseRegularGrammar(lines.join("\n"));
+    expect(parsed.isValid).toBe(true);
+
+    expect(() => grammarToNfa(parsed)).toThrowError(GrammarStateLimitError);
+    expect(() => grammarToNfa(parsed)).toThrowError(/state_limit_exceeded/);
+  });
+
+  it("emits exactly one grammar_rule_limit_exceeded diagnostic when exceeding MAX_GRAMMAR_RULES", () => {
+    const lines: string[] = [];
+    for (let i = 0; i < MAX_GRAMMAR_RULES + 50; i++) {
+      lines.push(`S -> a S`);
+    }
+    const parsed = parseRegularGrammar(lines.join("\n"));
+    expect(parsed.isValid).toBe(false);
+    const limitDiags = parsed.diagnostics.filter((d) => d.code === "grammar_rule_limit_exceeded");
+    expect(limitDiags).toHaveLength(1);
+  });
+
+  it("rejects multi-character alphabet symbols consistently in validation and checkEquivalence", () => {
+    const multiCharDoc: AutomatonDocument = {
+      schema: "oide.automata.v1",
+      kind: "dfa",
+      alphabet: ["ab"],
+      states: [
+        { id: "q0", label: "q0", x: 0, y: 0, isStart: true, isAccepting: false },
+        { id: "q1", label: "q1", x: 100, y: 0, isStart: false, isAccepting: true },
+      ],
+      transitions: [{ id: "t0", from: "q0", to: "q1", symbol: "ab" }],
+    };
+
+    const diags = validateAutomatonDocument(multiCharDoc);
+    expect(diags.some((d) => d.code === "multichar_alphabet_symbol")).toBe(true);
+
+    const eq = checkEquivalence(multiCharDoc, getAutomataPreset("ends-with-ab-nfa").document);
+    expect(eq.equivalent).toBe(false);
+    expect("error" in eq && eq.error === "invalid_automaton").toBe(true);
+  });
+
+  it("rejects oversized JSON arrays in parseAutomatonDocument before allocating", () => {
+    const oversizedStates = JSON.stringify({
+      schema: "oide.automata.v1",
+      kind: "dfa",
+      alphabet: ["a"],
+      states: Array.from({ length: MAX_INPUT_STATES + 1 }, (_, i) => ({
+        id: `q${i}`,
+        label: `q${i}`,
+        x: 0,
+        y: 0,
+        isStart: i === 0,
+        isAccepting: false,
+      })),
+      transitions: [],
+    });
+
+    const parsedStates = parseAutomatonDocument(oversizedStates);
+    expect(parsedStates.ok).toBe(false);
+    if (!parsedStates.ok) {
+      expect(parsedStates.error).toContain("state_limit_exceeded");
+    }
+
+    const oversizedAlphabet = JSON.stringify({
+      schema: "oide.automata.v1",
+      kind: "dfa",
+      alphabet: Array.from({ length: MAX_ALPHABET_SIZE + 1 }, (_, i) => `s${i}`),
+      states: [],
+      transitions: [],
+    });
+
+    const parsedAlpha = parseAutomatonDocument(oversizedAlphabet);
+    expect(parsedAlpha.ok).toBe(false);
+    if (!parsedAlpha.ok) {
+      expect(parsedAlpha.error).toContain("state_limit_exceeded");
     }
   });
 });

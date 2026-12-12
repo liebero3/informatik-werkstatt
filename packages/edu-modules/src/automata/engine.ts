@@ -92,8 +92,8 @@ export interface WordTestResult {
   readonly index: number;
   readonly word: string | null;
   readonly hidden: boolean;
-  readonly expected: boolean;
-  readonly actual: boolean;
+  readonly expected: boolean | null;
+  readonly actual: boolean | null;
   readonly passed: boolean;
   readonly messageDe: string;
 }
@@ -275,13 +275,37 @@ export function parseAutomatonDocument(raw: string): ParseAutomatonResult {
     };
   }
 
+  if (obj["alphabet"].length > MAX_ALPHABET_SIZE) {
+    return {
+      ok: false,
+      error: `state_limit_exceeded: Alphabet überschreitet das Limit (${obj["alphabet"].length} > ${MAX_ALPHABET_SIZE}).`,
+      fallback,
+    };
+  }
+  if (obj["states"].length > MAX_INPUT_STATES) {
+    return {
+      ok: false,
+      error: `state_limit_exceeded: Zustandsanzahl überschreitet das Limit (${obj["states"].length} > ${MAX_INPUT_STATES}).`,
+      fallback,
+    };
+  }
+  if (obj["transitions"].length > MAX_TRANSITIONS) {
+    return {
+      ok: false,
+      error: `state_limit_exceeded: Übergangsanzahl überschreitet das Limit (${obj["transitions"].length} > ${MAX_TRANSITIONS}).`,
+      fallback,
+    };
+  }
+
   const alphabet: string[] = [];
+  const seenAlphabet = new Set<string>();
   for (const sym of obj["alphabet"]) {
     if (typeof sym !== "string") {
       return { ok: false, error: "Alle Alphabetsymbole müssen Zeichenketten sein.", fallback };
     }
     const normalized = normalizeTransitionSymbol(sym);
-    if (normalized !== EPSILON && !alphabet.includes(normalized)) {
+    if (normalized !== EPSILON && !seenAlphabet.has(normalized)) {
+      seenAlphabet.add(normalized);
       alphabet.push(normalized);
     }
   }
@@ -502,6 +526,13 @@ export function validateAutomatonDocument(
         "error",
         "epsilon_in_alphabet",
         "Das leere Wort ε darf nicht Teil des Eingabealphabets Σ sein.",
+        { kind: "workspace_root" },
+      );
+    } else if (Array.from(norm).length !== 1) {
+      pushDiag(
+        "error",
+        "multichar_alphabet_symbol",
+        `Alphabetsymbol „${norm}“ muss genau ein einzelnes Zeichen sein.`,
         { kind: "workspace_root" },
       );
     } else if (alphabetSet.has(norm)) {
@@ -866,8 +897,8 @@ export function evaluateWordTests(
       index: i,
       word: hidden ? null : tc.word,
       hidden,
-      expected: tc.expected,
-      actual,
+      expected: hidden ? null : tc.expected,
+      actual: hidden ? null : actual,
       passed: isPass,
       messageDe,
     });
@@ -881,6 +912,38 @@ export function evaluateWordTests(
   };
 }
 
+const STRUCTURAL_ERROR_CODES = new Set<string>([
+  "duplicate_state_id",
+  "empty_automaton",
+  "missing_start_state",
+  "epsilon_in_alphabet",
+  "multichar_alphabet_symbol",
+  "unknown_source_state",
+  "unknown_target_state",
+  "symbol_outside_alphabet",
+]);
+
+const LIMIT_ERROR_CODES = new Set<string>([
+  "state_limit_exceeded",
+  "transition_limit_exceeded",
+  "alphabet_limit_exceeded",
+]);
+
+function checkStructuralValidity(
+  doc: AutomatonDocument,
+): { readonly error: "state_limit_exceeded" | "invalid_automaton"; readonly messageDe: string } | null {
+  const diags = validateAutomatonDocument(doc);
+  const limitErr = diags.find((d) => LIMIT_ERROR_CODES.has(d.code));
+  if (limitErr !== undefined) {
+    return { error: "state_limit_exceeded", messageDe: limitErr.messageDe };
+  }
+  const structErr = diags.find((d) => STRUCTURAL_ERROR_CODES.has(d.code));
+  if (structErr !== undefined) {
+    return { error: "invalid_automaton", messageDe: structErr.messageDe };
+  }
+  return null;
+}
+
 /**
  * Converts an NFA/ε-NFA (or partial DFA) into an equivalent complete DFA via
  * Powerset Construction (Potenzmengenkonstruktion), enforcing `maxStates` against exponential blowup.
@@ -890,11 +953,12 @@ export function nfaToDfa(
   options?: { readonly maxStates?: number; readonly alphabetOverride?: readonly string[] },
 ): NfaToDfaResult {
   const maxStates = options?.maxStates ?? MAX_POWERSET_STATES;
-  if (nfa.states.length > MAX_INPUT_STATES || nfa.transitions.length > MAX_TRANSITIONS) {
+  const validityErr = checkStructuralValidity(nfa);
+  if (validityErr !== null) {
     return {
       ok: false,
-      error: "state_limit_exceeded",
-      messageDe: `Eingabeautomat überschreitet das Sicherheitslimit (${MAX_INPUT_STATES} Zustände / ${MAX_TRANSITIONS} Übergänge).`,
+      error: validityErr.error,
+      messageDe: validityErr.messageDe,
     };
   }
 
@@ -909,9 +973,21 @@ export function nfaToDfa(
 
   const alphabetSource = options?.alphabetOverride ?? nfa.alphabet;
   const alphabet: string[] = [];
+  const seenAlpha = new Set<string>();
   for (const sym of alphabetSource) {
     const norm = normalizeTransitionSymbol(sym);
-    if (norm !== EPSILON && !alphabet.includes(norm)) {
+    if (norm === EPSILON) {
+      continue;
+    }
+    if (Array.from(norm).length !== 1) {
+      return {
+        ok: false,
+        error: "invalid_automaton",
+        messageDe: `Alphabetsymbol „${norm}“ muss genau ein einzelnes Zeichen sein.`,
+      };
+    }
+    if (!seenAlpha.has(norm)) {
+      seenAlpha.add(norm);
       alphabet.push(norm);
     }
   }
@@ -1043,6 +1119,9 @@ export function nfaToDfa(
       transitions: dfaTransitions,
       meta: {
         title: nfa.meta?.title ? `${nfa.meta.title} (DEA)` : "Potenzmengen-DEA",
+        ...(nfa.meta?.showcaseOptOut !== undefined
+          ? { showcaseOptOut: nfa.meta.showcaseOptOut }
+          : {}),
       },
     },
     subsetMap,
@@ -1059,11 +1138,12 @@ export function minimizeDfa(
   options?: { readonly maxStates?: number },
 ): MinimizeDfaResult {
   const maxStates = options?.maxStates ?? MAX_POWERSET_STATES;
-  if (input.states.length > MAX_INPUT_STATES || input.transitions.length > MAX_TRANSITIONS) {
+  const validityErr = checkStructuralValidity(input);
+  if (validityErr !== null) {
     return {
       ok: false,
-      error: "state_limit_exceeded",
-      messageDe: `Eingabeautomat überschreitet das Sicherheitslimit (${MAX_INPUT_STATES} Zustände).`,
+      error: validityErr.error,
+      messageDe: validityErr.messageDe,
     };
   }
 
@@ -1151,7 +1231,10 @@ export function minimizeDfa(
       }
     }
 
-    const sinkId = "__sink__";
+    let sinkId = "__sink__";
+    while (stateMap.has(sinkId)) {
+      sinkId += "_";
+    }
     const reachableStates: AutomatonState[] = input.states.filter((s) => reachable.has(s.id));
     if (needsSink) {
       reachableStates.push({
@@ -1360,6 +1443,9 @@ export function minimizeDfa(
       transitions: minTransitions,
       meta: {
         title: input.meta?.title ? `${input.meta.title} (minimal)` : "Minimaler DEA",
+        ...(input.meta?.showcaseOptOut !== undefined
+          ? { showcaseOptOut: input.meta.showcaseOptOut }
+          : {}),
       },
     },
     partition,
@@ -1378,6 +1464,24 @@ export function checkEquivalence(
   options?: { readonly maxStates?: number },
 ): EquivalenceCheckResult {
   const maxStates = options?.maxStates ?? MAX_POWERSET_STATES;
+
+  const studentErr = checkStructuralValidity(studentDoc);
+  if (studentErr !== null) {
+    return {
+      equivalent: false,
+      error: studentErr.error,
+      messageDe: `Schüler-Automat: ${studentErr.messageDe}`,
+    };
+  }
+
+  const refErr = checkStructuralValidity(referenceDoc);
+  if (refErr !== null) {
+    return {
+      equivalent: false,
+      error: refErr.error,
+      messageDe: `Referenz-Automat: ${refErr.messageDe}`,
+    };
+  }
 
   const unifiedSet = new Set<string>();
   for (const sym of studentDoc.alphabet) {

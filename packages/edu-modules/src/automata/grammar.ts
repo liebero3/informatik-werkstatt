@@ -98,7 +98,7 @@ export function parseRegularGrammar(
 
   const rawLines = text.split(/\r?\n/);
 
-  for (let idx = 0; idx < rawLines.length; idx++) {
+  outer: for (let idx = 0; idx < rawLines.length; idx++) {
     const lineNum = idx + 1;
     const cleaned = stripComment(rawLines[idx]!);
     if (cleaned.length === 0) {
@@ -153,7 +153,7 @@ export function parseRegularGrammar(
           lineNum,
           alt,
         );
-        break;
+        break outer;
       }
 
       if (alt.length === 0) {
@@ -179,12 +179,19 @@ export function parseRegularGrammar(
       let tokens = alt.split(/\s+/).filter((t) => t.length > 0);
 
       // Support compact 2-character right-linear notation like `aA` (single lowercase/digit terminal + uppercase non-terminal)
-      if (tokens.length === 1 && tokens[0]!.length >= 2 && !isNonTerminalToken(tokens[0]!)) {
+      if (tokens.length === 1 && Array.from(tokens[0]!).length >= 2 && !isNonTerminalToken(tokens[0]!)) {
         const compact = tokens[0]!;
-        const firstChar = compact[0]!;
-        const rest = compact.slice(1);
+        const chars = Array.from(compact);
+        const firstChar = chars[0]!;
+        const rest = chars.slice(1).join("");
         if (!isNonTerminalToken(firstChar) && isNonTerminalToken(rest)) {
           tokens = [firstChar, rest];
+        } else if (
+          compact.toLowerCase().startsWith("eps") &&
+          compact.length > 3 &&
+          isNonTerminalToken(compact.slice(3))
+        ) {
+          tokens = [compact.slice(0, 3), compact.slice(3)];
         }
       }
 
@@ -198,7 +205,7 @@ export function parseRegularGrammar(
             lhs,
             rhs: { kind: "unit", target: tok },
           });
-        } else if (tok.length === 1) {
+        } else if (Array.from(tok).length === 1) {
           terminalSet.add(tok);
           productions.push({
             id: `p${productions.length}`,
@@ -218,7 +225,14 @@ export function parseRegularGrammar(
         const first = tokens[0]!;
         const second = tokens[1]!;
 
-        if (isNonTerminalToken(first) && !isNonTerminalToken(second)) {
+        if (isEpsilonToken(first) || isEpsilonToken(second)) {
+          pushError(
+            "grammar_epsilon_as_terminal",
+            `Das leere Wort „ε“ darf nicht als Terminal in „${alt}“ stehen – nutze ε allein oder eine Einheitsregel (${second}).`,
+            lineNum,
+            alt,
+          );
+        } else if (isNonTerminalToken(first) && !isNonTerminalToken(second)) {
           pushError(
             "grammar_left_linear_rejected",
             `Linkslineare Produktion „${alt}“ ist nicht erlaubt – bitte rechtslineare Form (z. B. a B) verwenden.`,
@@ -232,7 +246,7 @@ export function parseRegularGrammar(
             lineNum,
             alt,
           );
-        } else if (!isNonTerminalToken(first) && first.length === 1 && isNonTerminalToken(second)) {
+        } else if (!isNonTerminalToken(first) && Array.from(first).length === 1 && isNonTerminalToken(second)) {
           terminalSet.add(first);
           nonTerminalSet.add(second);
           productions.push({
@@ -282,8 +296,24 @@ export function parseRegularGrammar(
 }
 
 /**
+ * Structured limit error thrown when a grammar requires more states than `MAX_INPUT_STATES`.
+ */
+export class GrammarStateLimitError extends Error {
+  readonly code = "state_limit_exceeded" as const;
+
+  constructor(requiredStates: number) {
+    super(
+      `state_limit_exceeded: Grammatik benötigt ${requiredStates} Zustände (Limit: ${MAX_INPUT_STATES}).`,
+    );
+    this.name = "GrammarStateLimitError";
+  }
+}
+
+/**
  * Converts a validated right-linear regular grammar into an equivalent ε-NFA
  * with clean automatic state coordinates.
+ * Throws `GrammarStateLimitError` (`code: "state_limit_exceeded"`) if the required
+ * state count exceeds `MAX_INPUT_STATES`.
  */
 export function grammarToNfa(grammar: ParsedRegularGrammar): AutomatonDocument {
   const needsFinalState = grammar.productions.some((p) => p.rhs.kind === "terminal");
@@ -293,7 +323,12 @@ export function grammarToNfa(grammar: ParsedRegularGrammar): AutomatonDocument {
   const orderedNonTerminals = [
     ...(grammar.startSymbol ? [grammar.startSymbol] : []),
     ...grammar.nonTerminals.filter((nt) => nt !== grammar.startSymbol),
-  ].slice(0, MAX_INPUT_STATES - (needsFinalState ? 1 : 0));
+  ];
+
+  const totalStates = orderedNonTerminals.length + (needsFinalState ? 1 : 0);
+  if (totalStates > MAX_INPUT_STATES) {
+    throw new GrammarStateLimitError(totalStates);
+  }
 
   const ntToStateId = new Map<string, string>();
   orderedNonTerminals.forEach((nt, idx) => {
@@ -307,7 +342,6 @@ export function grammarToNfa(grammar: ParsedRegularGrammar): AutomatonDocument {
     }
   }
 
-  const totalStates = orderedNonTerminals.length + (needsFinalState ? 1 : 0);
   const layout = computeAutoLayoutPositions(totalStates);
 
   const states: AutomatonState[] = orderedNonTerminals.map((nt, idx) => {
@@ -394,16 +428,70 @@ export function grammarToNfa(grammar: ParsedRegularGrammar): AutomatonDocument {
 
 /**
  * Converts a DFA, NFA, or ε-NFA into an equivalent right-linear regular grammar (Chomsky Type 3).
- * Guarantees `L(automatonToGrammar(A)) = L(A)` for all valid automata.
+ * Strips unreachable states first and preserves empty-language semantics (`S -> S`) when the
+ * start state has no reachable accepting path, guaranteeing `L(automatonToGrammar(A)) = L(A)`.
  */
 export function automatonToGrammar(doc: AutomatonDocument): string {
   if (doc.states.length === 0) {
-    return "# Leerer Automat\n";
+    return "S -> S\n";
   }
 
   const startStates = doc.states.filter((s) => s.isStart);
-  const multiStart = startStates.length > 1;
-  const singleStartId = startStates.length === 1 ? startStates[0]!.id : null;
+  if (startStates.length === 0) {
+    return "S -> S\n";
+  }
+
+  // BFS from start states to strip unreachable states (prevents unreachable accepting states
+  // from polluting the grammar or turning an empty-language automaton into a non-empty grammar).
+  const stateById = new Map(doc.states.map((s) => [s.id, s]));
+  const adj = new Map<string, string[]>();
+  for (const t of doc.transitions) {
+    if (!stateById.has(t.from) || !stateById.has(t.to)) {
+      continue;
+    }
+    let list = adj.get(t.from);
+    if (list === undefined) {
+      list = [];
+      adj.set(t.from, list);
+    }
+    list.push(t.to);
+  }
+
+  const reachableIds = new Set<string>();
+  const bfsQueue: string[] = [];
+  for (const st of startStates) {
+    if (!reachableIds.has(st.id)) {
+      reachableIds.add(st.id);
+      bfsQueue.push(st.id);
+    }
+  }
+  let head = 0;
+  while (head < bfsQueue.length) {
+    const cur = bfsQueue[head]!;
+    head += 1;
+    const neighbors = adj.get(cur);
+    if (neighbors === undefined) {
+      continue;
+    }
+    for (const nxt of neighbors) {
+      if (!reachableIds.has(nxt)) {
+        reachableIds.add(nxt);
+        bfsQueue.push(nxt);
+      }
+    }
+  }
+
+  const reachableStates = doc.states.filter((s) => reachableIds.has(s.id));
+  const reachableStartStates = reachableStates.filter((s) => s.isStart);
+  const hasReachableAccepting = reachableStates.some((s) => s.isAccepting);
+
+  // If no accepting state is reachable from any start state, L(A) = ∅.
+  if (!hasReachableAccepting) {
+    return "S -> S\n";
+  }
+
+  const multiStart = reachableStartStates.length > 1;
+  const singleStartId = reachableStartStates.length === 1 ? reachableStartStates[0]!.id : null;
 
   const stateToNt = new Map<string, string>();
   const usedNames = new Set<string>();
@@ -435,8 +523,8 @@ export function automatonToGrammar(doc: AutomatonDocument): string {
 
   // Assign start state(s) first so `S` is always the first production rule.
   const orderedStates = [
-    ...startStates,
-    ...doc.states.filter((s) => !s.isStart),
+    ...reachableStartStates,
+    ...reachableStates.filter((s) => !s.isStart),
   ];
 
   for (const state of orderedStates) {
@@ -456,12 +544,15 @@ export function automatonToGrammar(doc: AutomatonDocument): string {
   };
 
   if (multiStart) {
-    for (const st of startStates) {
+    for (const st of reachableStartStates) {
       addRule("S", stateToNt.get(st.id)!);
     }
   }
 
   for (const t of doc.transitions) {
+    if (!reachableIds.has(t.from) || !reachableIds.has(t.to)) {
+      continue;
+    }
     const fromNt = stateToNt.get(t.from);
     const toNt = stateToNt.get(t.to);
     if (fromNt === undefined || toNt === undefined) {
@@ -498,5 +589,5 @@ export function automatonToGrammar(doc: AutomatonDocument): string {
     }
   }
 
-  return `${lines.join("\n")}\n`;
+  return lines.length > 0 ? `${lines.join("\n")}\n` : "S -> S\n";
 }
