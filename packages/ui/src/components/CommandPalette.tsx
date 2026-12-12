@@ -37,9 +37,26 @@ export interface CommandPaletteProps {
   readonly examMode?: boolean;
   readonly theme?: ThemeId;
   readonly profileId?: string;
+  readonly motionMode?: "reduce" | "normal";
   readonly placeholder?: string;
   readonly onClose: () => void;
   readonly onOpenShortcuts?: () => void;
+}
+
+export interface CommandPaletteGroupedEntry {
+  readonly item: CommandPaletteItem;
+  readonly flatIndex: number;
+}
+
+export interface CommandPaletteSection {
+  readonly group: CommandPaletteGroup;
+  readonly labelDe: string;
+  readonly entries: readonly CommandPaletteGroupedEntry[];
+}
+
+export interface GroupedCommandPaletteResult {
+  readonly sections: readonly CommandPaletteSection[];
+  readonly orderedItems: readonly CommandPaletteItem[];
 }
 
 const MAX_QUERY_LEN = 200;
@@ -229,6 +246,48 @@ export function filterCommandPaletteItems(
 }
 
 /**
+ * Groups filtered items into display sections and assigns sequential `flatIndex`
+ * values in strict visual render order, returning both the grouped sections and
+ * the matching flattened `orderedItems` list for keyboard navigation.
+ */
+export function groupCommandPaletteItems(
+  items: readonly CommandPaletteItem[],
+): GroupedCommandPaletteResult {
+  const buckets = new Map<CommandPaletteGroup, CommandPaletteItem[]>();
+  const order: CommandPaletteGroup[] = [];
+  for (const item of items) {
+    let list = buckets.get(item.group);
+    if (list === undefined) {
+      list = [];
+      buckets.set(item.group, list);
+      order.push(item.group);
+    }
+    list.push(item);
+  }
+
+  const sections: CommandPaletteSection[] = [];
+  const orderedItems: CommandPaletteItem[] = [];
+  let flatIndex = 0;
+
+  for (const group of order) {
+    const groupItems = buckets.get(group)!;
+    const entries: CommandPaletteGroupedEntry[] = [];
+    for (const item of groupItems) {
+      entries.push({ item, flatIndex });
+      orderedItems.push(item);
+      flatIndex += 1;
+    }
+    sections.push({
+      group,
+      labelDe: GROUP_LABELS_DE[group],
+      entries,
+    });
+  }
+
+  return { sections, orderedItems };
+}
+
+/**
  * Zero-dependency accessible Command Palette (`Strg+K` / `⌘K`) with fuzzy
  * German/English search, grouped commands, keyboard navigation, and focus restoration.
  */
@@ -239,6 +298,7 @@ export function CommandPalette({
   examMode = false,
   theme,
   profileId,
+  motionMode,
   placeholder = "Befehl, Werkstatt oder Aufgabe suchen…",
   onClose,
   onOpenShortcuts,
@@ -257,29 +317,11 @@ export function CommandPalette({
     [examMode, items, query, recentIds],
   );
 
-  // Group filtered items while preserving display order and flat keyboard indices.
-  const groupedSections = useMemo(() => {
-    const groups = new Map<
-      CommandPaletteGroup,
-      Array<{ readonly item: CommandPaletteItem; readonly flatIndex: number }>
-    >();
-    const order: CommandPaletteGroup[] = [];
-    for (let i = 0; i < filtered.length; i += 1) {
-      const item = filtered[i]!;
-      let list = groups.get(item.group);
-      if (list === undefined) {
-        list = [];
-        groups.set(item.group, list);
-        order.push(item.group);
-      }
-      list.push({ item, flatIndex: i });
-    }
-    return order.map((group) => ({
-      group,
-      labelDe: GROUP_LABELS_DE[group],
-      entries: groups.get(group)!,
-    }));
-  }, [filtered]);
+  // Assign flatIndex AFTER grouping so keyboard navigation strictly follows visual order.
+  const { sections: groupedSections, orderedItems } = useMemo(
+    () => groupCommandPaletteItems(filtered),
+    [filtered],
+  );
 
   useEffect(() => {
     if (!open) {
@@ -303,16 +345,16 @@ export function CommandPalette({
   }, [open]);
 
   useEffect(() => {
-    if (activeIndex >= filtered.length) {
+    if (activeIndex >= orderedItems.length) {
       setActiveIndex(0);
     }
-  }, [activeIndex, filtered.length]);
+  }, [activeIndex, orderedItems.length]);
 
   if (!open) {
     return null;
   }
 
-  const activeItem = filtered[activeIndex];
+  const activeItem = orderedItems[activeIndex];
 
   const handleKeyDown = (event: KeyboardEvent) => {
     if (event.key === "Escape") {
@@ -323,15 +365,15 @@ export function CommandPalette({
     }
     if (event.key === "ArrowDown") {
       event.preventDefault();
-      if (filtered.length > 0) {
-        setActiveIndex((prev) => (prev + 1) % filtered.length);
+      if (orderedItems.length > 0) {
+        setActiveIndex((prev) => (prev + 1) % orderedItems.length);
       }
       return;
     }
     if (event.key === "ArrowUp") {
       event.preventDefault();
-      if (filtered.length > 0) {
-        setActiveIndex((prev) => (prev - 1 + filtered.length) % filtered.length);
+      if (orderedItems.length > 0) {
+        setActiveIndex((prev) => (prev - 1 + orderedItems.length) % orderedItems.length);
       }
       return;
     }
@@ -349,6 +391,7 @@ export function CommandPalette({
       class="oide-modal-backdrop oide-palette-backdrop"
       data-theme={theme}
       data-profile={profileId}
+      data-motion={motionMode}
       onClick={(event) => {
         if (event.target === event.currentTarget) {
           onClose();

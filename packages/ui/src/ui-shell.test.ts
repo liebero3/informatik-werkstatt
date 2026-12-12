@@ -646,6 +646,24 @@ describe("Motion tokens, reduced-motion kill-switch, brand identity & empty stat
     }
     expect(tokensCss).toContain('[data-theme="hc-light"][data-module]');
     expect(tokensCss).toContain('[data-theme="hc-dark"][data-module]');
+
+    // Isolated themed subtrees without [data-module] must re-declare module accent aliases
+    for (const themeSelector of ['[data-theme="dark"]', '[data-theme="hc-light"]', '[data-theme="hc-dark"]']) {
+      const idx = tokensCss.indexOf(`${themeSelector} {`);
+      expect(idx).toBeGreaterThan(-1);
+      const blockEnd = tokensCss.indexOf("}", idx);
+      const block = tokensCss.slice(idx, blockEnd);
+      expect(block).toContain("--oide-module-accent: var(--oide-accent);");
+      expect(block).toContain("--oide-module-accent-soft: var(--oide-accent-soft);");
+    }
+  });
+
+  it("scopes data-collapsed-pane CSS rules inside @media (min-width: 840px) so compact viewports are never trapped (#65)", () => {
+    const workbenchCss = readFileSync(new URL("./styles/workbench.css", import.meta.url), "utf8");
+    const collapsedIdx = workbenchCss.indexOf('.oide-shell[data-collapsed-pane="primary"]');
+    expect(collapsedIdx).toBeGreaterThan(-1);
+    const preceding = workbenchCss.slice(Math.max(0, collapsedIdx - 120), collapsedIdx);
+    expect(preceding).toContain("@media (min-width: 840px)");
   });
 
   it("renders BrandMarkIcon, SearchIcon, KeyboardIcon, ChevronLeftIcon, ChevronRightIcon as clean monochrome SVGs (#67, #73)", () => {

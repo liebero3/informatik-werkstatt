@@ -152,6 +152,8 @@
     --oide-accent: #4c8df6;
     --oide-accent-hover: #6ca2f8;
     --oide-accent-soft: #1a2b44;
+    --oide-module-accent: var(--oide-accent);
+    --oide-module-accent-soft: var(--oide-accent-soft);
     --oide-success: #2dd4bf;
     --oide-success-soft: #132c29;
     --oide-warning: #f59e0b;
@@ -213,6 +215,8 @@
     --oide-accent: #003b99;
     --oide-accent-hover: #00286b;
     --oide-accent-soft: #e6eefc;
+    --oide-module-accent: var(--oide-accent);
+    --oide-module-accent-soft: var(--oide-accent-soft);
     --oide-success: #005744;
     --oide-success-soft: #e6f5f0;
     --oide-warning: #7a3e00;
@@ -270,6 +274,8 @@
     --oide-accent: #82bfff;
     --oide-accent-hover: #a8d4ff;
     --oide-accent-soft: #102a4a;
+    --oide-module-accent: var(--oide-accent);
+    --oide-module-accent-soft: var(--oide-accent-soft);
     --oide-success: #6ee7b7;
     --oide-success-soft: #0c3326;
     --oide-warning: #fcd34d;

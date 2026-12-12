@@ -682,6 +682,15 @@ export function WorkbenchShell({
   const canPinDrawer = config.pinnableDrawer && isWideDesktop;
   const effectiveDrawerPinned = canPinDrawer && drawerState.pinned;
   const drawerOpen = hasDrawer && drawerState.open;
+  const effectiveCollapsedPane: CollapsedPane = isCompact ? "none" : collapsedPane;
+  const shellMotionMode = resolveShellMotionMode(config.examMode);
+
+  // Reset collapsed pane when entering compact (< 840px) viewport so rotating an iPad never hides a pane (#65).
+  useEffect(() => {
+    if (isCompact && collapsedPane !== "none") {
+      setCollapsedPane("none");
+    }
+  }, [isCompact, collapsedPane]);
 
   const toggleFullscreen = useCallback((slot: "primary" | "stage") => {
     setFullscreen((prev) => (prev === slot ? "none" : slot));
@@ -912,8 +921,8 @@ export function WorkbenchShell({
         data-theme={theme}
         data-profile={config.id}
         data-module={module.kind}
-        data-motion={resolveShellMotionMode(config.examMode)}
-        data-collapsed-pane={collapsedPane}
+        data-motion={shellMotionMode}
+        data-collapsed-pane={effectiveCollapsedPane}
         data-fullscreen={fullscreen}
         data-dragging={draggingSplit ? "true" : "false"}
         data-compact-tab={compactTab}
@@ -1340,6 +1349,7 @@ export function WorkbenchShell({
           class="oide-modal-backdrop"
           data-theme={theme}
           data-profile={config.id}
+          data-motion={shellMotionMode}
           style={{ zIndex: 95 }}
           onClick={(event) => {
             if (event.target === event.currentTarget) {
@@ -1402,6 +1412,7 @@ export function WorkbenchShell({
           examMode={config.examMode}
           theme={theme}
           profileId={config.id}
+          motionMode={shellMotionMode}
           onClose={() => setPaletteOpen(false)}
           onOpenShortcuts={() => setShortcutsOpen(true)}
         />
@@ -1412,6 +1423,7 @@ export function WorkbenchShell({
         onClose={() => setShortcutsOpen(false)}
         theme={theme}
         profileId={config.id}
+        motionMode={shellMotionMode}
       />
     </>
   );

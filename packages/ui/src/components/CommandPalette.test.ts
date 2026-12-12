@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   filterCommandPaletteItems,
+  groupCommandPaletteItems,
   normalizePaletteText,
   scoreCommandMatch,
   type CommandPaletteItem,
@@ -96,6 +97,29 @@ describe("CommandPalette fuzzy search & exam-mode filtering (#67)", () => {
       recentIds: ["glossary-loop", "theme-dark"],
     });
     expect(ordered.slice(0, 2).map((i) => i.id)).toEqual(["glossary-loop", "theme-dark"]);
+  });
+
+  it("assigns sequential flatIndex in strict grouped visual render order even when MRU/fuzzy mixes groups", () => {
+    const interleaved: readonly CommandPaletteItem[] = [
+      makeCmd("a1", "Ausführen", { group: "action" }),
+      makeCmd("m1", "Java", { group: "module" }),
+      makeCmd("a2", "Prüfen", { group: "action" }),
+      makeCmd("s1", "Dunkel", { group: "setting" }),
+      makeCmd("m2", "Python", { group: "module" }),
+    ];
+
+    const { sections, orderedItems } = groupCommandPaletteItems(interleaved);
+    expect(sections.map((s) => s.group)).toEqual(["action", "module", "setting"]);
+    expect(orderedItems.map((i) => i.id)).toEqual(["a1", "a2", "m1", "m2", "s1"]);
+
+    const flatEntries = sections.flatMap((s) => s.entries);
+    expect(flatEntries.map((e) => [e.item.id, e.flatIndex])).toEqual([
+      ["a1", 0],
+      ["a2", 1],
+      ["m1", 2],
+      ["m2", 3],
+      ["s1", 4],
+    ]);
   });
 });
 

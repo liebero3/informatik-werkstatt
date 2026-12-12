@@ -39,6 +39,7 @@ export interface SnapshotHistoryModalProps {
   readonly restoring?: boolean;
   readonly theme?: ThemeId;
   readonly profileId?: string;
+  readonly motionMode?: "reduce" | "normal";
   readonly onClose: () => void;
   readonly onRestore: (snapshotOid: string) => void;
 }
@@ -296,6 +297,7 @@ export function SnapshotHistoryModal({
   restoring = false,
   theme,
   profileId,
+  motionMode,
   onClose,
   onRestore,
 }: SnapshotHistoryModalProps) {
@@ -304,6 +306,10 @@ export function SnapshotHistoryModal({
   const [confirmRestore, setConfirmRestore] = useState(false);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const initialFilePathRef = useRef(initialFilePath);
+  initialFilePathRef.current = initialFilePath;
 
   const selectedSnapshot = snapshots[selectedIndex] ?? snapshots[0];
 
@@ -339,8 +345,8 @@ export function SnapshotHistoryModal({
     }
     setSelectedIndex(0);
     setConfirmRestore(false);
-    if (initialFilePath !== undefined) {
-      setSelectedFile(initialFilePath);
+    if (initialFilePathRef.current !== undefined) {
+      setSelectedFile(initialFilePathRef.current);
     }
     previousFocusRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -350,7 +356,7 @@ export function SnapshotHistoryModal({
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
-        onClose();
+        onCloseRef.current();
       }
     };
     document.addEventListener("keydown", handleKeyDown);
@@ -358,7 +364,7 @@ export function SnapshotHistoryModal({
       document.removeEventListener("keydown", handleKeyDown);
       previousFocusRef.current?.focus();
     };
-  }, [open, initialFilePath, onClose]);
+  }, [open]);
 
   if (!open) {
     return null;
@@ -369,6 +375,7 @@ export function SnapshotHistoryModal({
       class="oide-modal-backdrop"
       data-theme={theme}
       data-profile={profileId}
+      data-motion={motionMode}
       onClick={(event) => {
         if (event.target === event.currentTarget) {
           onClose();

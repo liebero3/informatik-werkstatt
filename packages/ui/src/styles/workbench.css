@@ -413,32 +413,34 @@
     max-width: 100%;
   }
 
-  /* Collapsible Split Panes (#65) — zero DOM reparenting, preserves CM6/Canvas/iframe state */
-  .oide-shell[data-collapsed-pane="primary"] .oide-split-panes {
-    grid-template-columns: 44px 1px minmax(260px, 1fr);
-  }
+  /* Collapsible Split Panes (#65) — desktop only (>= 840px), zero DOM reparenting */
+  @media (min-width: 840px) {
+    .oide-shell[data-collapsed-pane="primary"] .oide-split-panes {
+      grid-template-columns: 44px 1px minmax(260px, 1fr);
+    }
 
-  .oide-shell[data-collapsed-pane="stage"] .oide-split-panes {
-    grid-template-columns: minmax(260px, 1fr) 1px 44px;
-  }
+    .oide-shell[data-collapsed-pane="stage"] .oide-split-panes {
+      grid-template-columns: minmax(260px, 1fr) 1px 44px;
+    }
 
-  .oide-shell[data-collapsed-pane="primary"] .oide-zone-c .oide-pane-header,
-  .oide-shell[data-collapsed-pane="stage"] .oide-zone-d .oide-pane-header {
-    padding: 6px 4px;
-    justify-content: center;
-  }
+    .oide-shell[data-collapsed-pane="primary"] .oide-zone-c .oide-pane-header,
+    .oide-shell[data-collapsed-pane="stage"] .oide-zone-d .oide-pane-header {
+      padding: 6px 4px;
+      justify-content: center;
+    }
 
-  .oide-shell[data-collapsed-pane="primary"] .oide-zone-c .oide-pane-title,
-  .oide-shell[data-collapsed-pane="stage"] .oide-zone-d .oide-adaptive-tabs,
-  .oide-shell[data-collapsed-pane="primary"] .oide-zone-c .oide-fullscreen-btn,
-  .oide-shell[data-collapsed-pane="stage"] .oide-zone-d .oide-fullscreen-btn {
-    display: none;
-  }
+    .oide-shell[data-collapsed-pane="primary"] .oide-zone-c .oide-pane-title,
+    .oide-shell[data-collapsed-pane="stage"] .oide-zone-d .oide-adaptive-tabs,
+    .oide-shell[data-collapsed-pane="primary"] .oide-zone-c .oide-fullscreen-btn,
+    .oide-shell[data-collapsed-pane="stage"] .oide-zone-d .oide-fullscreen-btn {
+      display: none;
+    }
 
-  .oide-shell[data-collapsed-pane="primary"] .oide-zone-c .oide-pane-content,
-  .oide-shell[data-collapsed-pane="stage"] .oide-zone-d .oide-pane-content {
-    visibility: hidden;
-    pointer-events: none;
+    .oide-shell[data-collapsed-pane="primary"] .oide-zone-c .oide-pane-content,
+    .oide-shell[data-collapsed-pane="stage"] .oide-zone-d .oide-pane-content {
+      visibility: hidden;
+      pointer-events: none;
+    }
   }
 
   .oide-pane-header-actions {

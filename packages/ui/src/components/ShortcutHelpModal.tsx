@@ -18,6 +18,7 @@ export interface ShortcutHelpModalProps {
   readonly shortcuts?: readonly ShortcutReferenceItem[];
   readonly theme?: ThemeId;
   readonly profileId?: string;
+  readonly motionMode?: "reduce" | "normal";
 }
 
 const GROUP_TITLES_DE: Readonly<Record<ShortcutGroup, string>> = {
@@ -98,9 +99,12 @@ export function ShortcutHelpModal({
   shortcuts,
   theme,
   profileId,
+  motionMode,
 }: ShortcutHelpModalProps) {
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   const items = useMemo(() => shortcuts ?? getDefaultShortcuts(), [shortcuts]);
 
@@ -116,7 +120,7 @@ export function ShortcutHelpModal({
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
-        onClose();
+        onCloseRef.current();
       }
     };
     document.addEventListener("keydown", handleKeyDown);
@@ -124,7 +128,7 @@ export function ShortcutHelpModal({
       document.removeEventListener("keydown", handleKeyDown);
       previousFocusRef.current?.focus();
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) {
     return null;
@@ -135,6 +139,7 @@ export function ShortcutHelpModal({
       class="oide-modal-backdrop"
       data-theme={theme}
       data-profile={profileId}
+      data-motion={motionMode}
       onClick={(event) => {
         if (event.target === event.currentTarget) {
           onClose();
