@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   OIDE_API_PREFIX,
   type BeamerWorkspaceView,
@@ -6,8 +6,10 @@ import {
   type RealtimeTopic,
 } from "@oide/contracts";
 import { FetchSSEClient, type FetchSseStatus } from "@oide/client-core";
+import { EyeIcon } from "@oide/ui";
 import { StruktogrammView } from "@oide/edu-modules/struktogramm";
 import { parseBeamerFragment, type BeamerFragmentCredentials } from "./beamer-hash.js";
+import "./control.css";
 
 /**
  * Zone 2 Dual-Screen `/beamer` view.
@@ -142,35 +144,44 @@ export function BeamerApp() {
 
   const primaryFile = activeWorkspace?.files[0] ?? null;
 
+  const codeLines = useMemo(() => {
+    if (primaryFile === null) {
+      return [];
+    }
+    return primaryFile.content.split(/\r?\n/);
+  }, [primaryFile]);
+
   return (
     <div class="oide-shell" data-theme="hc-light" data-profile="sek2">
       <header class="oide-zone-a">
-        <div class="oide-topbar-group">
-          <strong class="oide-topbar-title">
-            Beamer-Ansicht (Anonym · 0 PII)
-          </strong>
-          {stagedLabel !== null && activeWorkspace !== null ? (
-            <span class="oide-badge">{activeWorkspace.anonymousLabel}</span>
-          ) : null}
-        </div>
-        <div class="oide-topbar-group">
-          <span>Stream: {sseStatus}</span>
-          <span>Freigegebene Lösungen: {workspaces.length}</span>
+        <div class="oide-topbar-inner">
+          <div class="oide-topbar-group oide-topbar-left">
+            <EyeIcon size={16} />
+            <strong class="oide-topbar-title">Beamer-Ansicht (Anonym · 0 PII)</strong>
+            {stagedLabel !== null && activeWorkspace !== null ? (
+              <span class="oide-beamer-pill">{activeWorkspace.anonymousLabel}</span>
+            ) : null}
+          </div>
+          <div class="oide-topbar-group oide-topbar-right" style={{ fontSize: "13px", fontWeight: 600 }}>
+            <span>Stream: {sseStatus}</span>
+            <span class="oide-ctrl-hide-xs">·</span>
+            <span class="oide-ctrl-hide-xs">Lösungen: {workspaces.length}</span>
+          </div>
         </div>
       </header>
 
-      <main style={{ flex: "1 1 auto", minHeight: 0, padding: "24px", overflow: "auto" }}>
+      <main class="oide-beamer-main">
         {activeWorkspace !== null && primaryFile !== null ? (
-          <section aria-label={activeWorkspace.anonymousLabel} style={{ height: "100%", display: "flex", flexDirection: "column", gap: "12px" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <h1 style={{ margin: 0, fontSize: "1.5rem" }}>
+          <section aria-label={activeWorkspace.anonymousLabel} class="oide-beamer-stage">
+            <div class="oide-beamer-stage-header">
+              <h1 class="oide-beamer-title">
                 {activeWorkspace.anonymousLabel} — {primaryFile.path}
               </h1>
-              <span>Modul: {activeWorkspace.moduleKind}</span>
+              <span class="oide-beamer-pill">{activeWorkspace.moduleKind}</span>
             </div>
 
             {activeWorkspace.moduleKind === "struktogramm" ? (
-              <div style={{ flex: "1 1 auto", minHeight: "420px", border: "2px solid var(--oide-border)" }}>
+              <div class="oide-beamer-diagram-frame">
                 <StruktogrammView
                   value={primaryFile.content}
                   theme="hc-light"
@@ -178,40 +189,44 @@ export function BeamerApp() {
                 />
               </div>
             ) : (
-              <pre
-                class="oide-code"
-                style={{
-                  margin: 0,
-                  padding: "16px",
-                  fontSize: "1.15rem",
-                  lineHeight: 1.5,
-                  border: "2px solid var(--oide-border)",
-                  background: "var(--oide-surface)",
-                  overflow: "auto",
-                  whiteSpace: "pre-wrap",
-                }}
-              >
-                {primaryFile.content}
-              </pre>
+              <div class="oide-beamer-code-frame">
+                <pre class="oide-beamer-code">
+                  {codeLines.map((line, idx) => (
+                    <div key={idx} class="oide-beamer-code-line">
+                      <span class="oide-beamer-code-ln">{idx + 1}</span>
+                      <span>{line}</span>
+                    </div>
+                  ))}
+                </pre>
+              </div>
             )}
           </section>
         ) : (
-          <div style={{ maxWidth: "640px", margin: "48px auto", textAlign: "center" }}>
-            <h1 style={{ fontSize: "1.6rem" }}>Plenum-Beamer bereit</h1>
-            <p style={{ fontSize: "1.1rem" }}>{statusMessage}</p>
+          <div class="oide-beamer-empty">
+            <EyeIcon size={32} />
+            <h1 class="oide-beamer-empty-title">Plenum-Beamer bereit</h1>
+            <p class="oide-beamer-empty-desc">{statusMessage}</p>
             {workspaces.length > 0 ? (
-              <p>
-                Verfügbare anonyme Lösungen:{" "}
-                {workspaces.map((ws) => ws.anonymousLabel).join(", ")}
-              </p>
+              <div class="oide-ctrl-toolbar" style={{ justifyContent: "center", marginTop: "6px" }}>
+                {workspaces.map((ws) => (
+                  <span key={ws.slotId} class="oide-beamer-pill">
+                    {ws.anonymousLabel}
+                  </span>
+                ))}
+              </div>
             ) : null}
           </div>
         )}
       </main>
 
       <footer class="oide-zone-e">
-        <span>Zone 2 (Beamer · HC Hell ≥ 7:1) · 0 PII · 0 Execution-Worker</span>
-        <span>{statusMessage}</span>
+        <div class="oide-statusbar-left">
+          <span>Zone 2 (Beamer · HC Hell ≥ 7:1)</span>
+          <span class="oide-statusbar-secondary">· 0 PII · 0 Execution-Worker</span>
+        </div>
+        <div class="oide-statusbar-right">
+          <span>{statusMessage}</span>
+        </div>
       </footer>
     </div>
   );

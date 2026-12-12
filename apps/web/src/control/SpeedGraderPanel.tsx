@@ -6,6 +6,14 @@ import {
   type ModuleKind,
 } from "@oide/contracts";
 import {
+  CheckIcon,
+  EyeIcon,
+  EyeOffIcon,
+  HistoryIcon,
+  StepBackIcon,
+  StepForwardIcon,
+} from "@oide/ui";
+import {
   DIDACTIC_CHIPS,
   buildSubmissionsUrl,
   formatBlindSubmissionLabel,
@@ -210,25 +218,20 @@ export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
   };
 
   return (
-    <section style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          flexWrap: "wrap",
-          gap: "8px",
-        }}
-      >
+    <section class="oide-ctrl-section">
+      <div class="oide-ctrl-section-header">
         <div>
-          <h2 style={{ margin: 0 }}>SpeedGrader 2.0</h2>
-          <div style={{ fontSize: "0.85rem", opacity: 0.75 }}>
-            Tastatur: <code>j</code> / <code>k</code> (Weiter / Zurück) · <code>b</code> (Blind-Korrektur)
-          </div>
+          <h2 class="oide-ctrl-heading">SpeedGrader 2.0</h2>
+          <p class="oide-ctrl-subtitle">
+            Tastatur: <kbd class="oide-ctrl-kbd">j</kbd> / <kbd class="oide-ctrl-kbd">k</kbd>{" "}
+            Weiter / Zurück · <kbd class="oide-ctrl-kbd">b</kbd> Blind-Korrektur
+          </p>
         </div>
-        <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}>
+
+        <div class="oide-ctrl-toolbar">
           <select
             aria-label="Kurs für SpeedGrader"
+            class="oide-select oide-ctrl-select"
             value={selectedCourseId}
             onChange={(e) => onSelectCourse(e.currentTarget.value)}
           >
@@ -240,6 +243,7 @@ export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
           </select>
           <select
             aria-label="Aufgabe filtern"
+            class="oide-select oide-ctrl-select"
             value={assignmentId}
             onChange={(e) => setAssignmentId(e.currentTarget.value)}
           >
@@ -253,62 +257,54 @@ export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
           <button
             type="button"
             class={`oide-btn${blindMode ? " oide-btn--primary" : ""}`}
+            aria-pressed={blindMode}
             onClick={() => setBlindMode((prev) => !prev)}
-            style={{ minHeight: "44px" }}
           >
-            {blindMode ? "Blind-Modus: AN (b)" : "Blind-Modus: AUS (b)"}
+            {blindMode ? <EyeOffIcon size={14} /> : <EyeIcon size={14} />}
+            <span>{blindMode ? "Blind: AN (b)" : "Blind: AUS (b)"}</span>
           </button>
           <button
             type="button"
             class="oide-btn"
-            style={{ minHeight: "44px" }}
             onClick={() => void loadSubmissions(selectedCourseId, assignmentId, blindMode)}
           >
-            Aktualisieren
+            <HistoryIcon size={14} />
+            <span>Aktualisieren</span>
           </button>
         </div>
       </div>
 
-      {loading ? <p>Abgaben werden geladen…</p> : null}
+      {loading ? <div class="oide-ctrl-empty">Abgaben werden geladen…</div> : null}
 
       {!loading && submissions.length === 0 ? (
-        <p>Noch keine Schüler-Abgaben in diesem Kurs/dieser Aufgabe vorhanden.</p>
+        <div class="oide-ctrl-empty">
+          Noch keine Schüler-Abgaben in diesem Kurs/dieser Aufgabe vorhanden.
+        </div>
       ) : null}
 
       {current !== null ? (
         <>
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              padding: "10px 14px",
-              border: "1px solid var(--oide-border)",
-              borderRadius: "6px",
-              gap: "12px",
-              flexWrap: "wrap",
-            }}
-          >
+          <div class="oide-ctrl-toolbar-bar">
             <button
               type="button"
               class="oide-btn"
-              style={{ minHeight: "44px", minWidth: "110px" }}
               disabled={selectedIndex <= 0}
               onClick={() => {
                 setSelectedIndex((i) => Math.max(0, i - 1));
                 setSelectedFileIndex(0);
               }}
             >
-              ◀ Zurück (k)
+              <StepBackIcon size={14} />
+              <span>Zurück (k)</span>
             </button>
 
-            <div style={{ textAlign: "center" }}>
-              <strong>
+            <div style={{ textAlign: "center", minWidth: 0, flex: "1 1 200px" }}>
+              <strong style={{ display: "block", fontSize: "14.5px" }}>
                 {current.studentLabel} ({selectedIndex + 1} / {submissions.length})
               </strong>
-              <div style={{ fontSize: "0.85rem", opacity: 0.8 }}>
-                {current.assignmentTitle} · {current.moduleKind} · Status:{" "}
-                <code>{current.submissionStatus}</code>
+              <div class="oide-ctrl-subtitle" style={{ marginTop: "2px" }}>
+                {current.assignmentTitle} · {current.moduleKind} ·{" "}
+                <span class="oide-ctrl-badge">{current.submissionStatus}</span>
                 {current.score !== undefined && current.score !== null
                   ? ` · Punkte: ${current.score}`
                   : ""}
@@ -318,95 +314,65 @@ export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
             <button
               type="button"
               class="oide-btn"
-              style={{ minHeight: "44px", minWidth: "110px" }}
               disabled={selectedIndex >= submissions.length - 1}
               onClick={() => {
                 setSelectedIndex((i) => Math.min(submissions.length - 1, i + 1));
                 setSelectedFileIndex(0);
               }}
             >
-              Weiter (j) ▶
+              <span>Weiter (j)</span>
+              <StepForwardIcon size={14} />
             </button>
           </div>
 
-          <div style={{ display: "grid", gridTemplateColumns: "1.4fr 1fr", gap: "16px" }}>
-            <div
-              style={{
-                border: "1px solid var(--oide-border)",
-                borderRadius: "6px",
-                padding: "12px",
-                display: "flex",
-                flexDirection: "column",
-                gap: "8px",
-              }}
-            >
-              <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
-                {current.files.map((f, idx) => (
-                  <button
-                    key={f.id}
-                    type="button"
-                    class={`oide-btn${idx === selectedFileIndex ? " oide-btn--primary" : ""}`}
-                    onClick={() => setSelectedFileIndex(idx)}
-                  >
-                    {f.path}
-                  </button>
-                ))}
+          <div class="oide-ctrl-split-code">
+            <div class="oide-ctrl-card oide-ctrl-card--flush">
+              <div class="oide-ctrl-card-header">
+                <div class="oide-ctrl-toolbar">
+                  {current.files.map((f, idx) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      class={`oide-btn oide-btn--compact${idx === selectedFileIndex ? " oide-btn--primary" : ""}`}
+                      onClick={() => setSelectedFileIndex(idx)}
+                    >
+                      {f.path}
+                    </button>
+                  ))}
+                </div>
+                {currentFile !== null ? (
+                  <span class="oide-ctrl-subtitle" style={{ margin: 0, fontSize: "12px" }}>
+                    {currentFile.sizeBytes} B
+                  </span>
+                ) : null}
               </div>
+
               {currentFile !== null ? (
-                <pre
-                  style={{
-                    margin: 0,
-                    padding: "12px",
-                    background: "#f8fafc",
-                    border: "1px solid var(--oide-border)",
-                    borderRadius: "4px",
-                    overflow: "auto",
-                    maxHeight: "420px",
-                    fontSize: "0.88rem",
-                    lineHeight: 1.45,
-                  }}
-                >
+                <pre class="oide-ctrl-code oide-ctrl-code--flush">
                   {currentFile.content.split("\n").map((line, i) => (
-                    <div key={i} style={{ display: "flex", gap: "12px" }}>
-                      <span
-                        style={{
-                          minWidth: "2.5ch",
-                          textAlign: "right",
-                          opacity: 0.5,
-                          userSelect: "none",
-                        }}
-                      >
-                        {i + 1}
-                      </span>
+                    <div key={i} class="oide-ctrl-code-line">
+                      <span class="oide-ctrl-code-ln">{i + 1}</span>
                       <span>{line}</span>
                     </div>
                   ))}
                 </pre>
               ) : (
-                <p>Keine Dateien in diesem Workspace.</p>
+                <div style={{ padding: "18px", color: "var(--oide-fg-muted)" }}>
+                  Keine Dateien in diesem Workspace.
+                </div>
               )}
             </div>
 
-            <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
-              <form
-                onSubmit={(e) => void handleSaveFeedback(e)}
-                style={{
-                  border: "1px solid var(--oide-border)",
-                  borderRadius: "6px",
-                  padding: "12px",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "10px",
-                }}
-              >
-                <h3 style={{ margin: 0 }}>Feedback &amp; Bewertung</h3>
-                <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: "14px", minWidth: 0 }}>
+              <form onSubmit={(e) => void handleSaveFeedback(e)} class="oide-ctrl-card">
+                <h3 class="oide-ctrl-subheading">Feedback &amp; Bewertung</h3>
+
+                <div class="oide-ctrl-toolbar">
                   {DIDACTIC_CHIPS.map((chip) => (
                     <button
                       key={chip.tag}
                       type="button"
-                      class="oide-btn"
-                      style={{ minHeight: "38px" }}
+                      class="oide-btn oide-btn--compact"
                       onClick={() =>
                         setComment((prev) => insertDidacticChip(prev, chip.tag))
                       }
@@ -415,81 +381,77 @@ export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
                     </button>
                   ))}
                 </div>
+
                 <textarea
                   rows={4}
                   aria-label="Feedback-Kommentar"
+                  class="oide-ctrl-textarea"
                   placeholder="Rückmeldung eingeben oder didaktischen Chip antippen…"
                   value={comment}
                   onInput={(e) => setComment(e.currentTarget.value)}
                 />
-                <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+
+                <div class="oide-ctrl-row-nowrap">
                   <input
                     type="number"
                     step="0.5"
                     min="0"
+                    class="oide-ctrl-input"
                     placeholder="Punkte (optional)"
                     value={scoreText}
                     onInput={(e) => setScoreText(e.currentTarget.value)}
-                    style={{ width: "140px" }}
+                    style={{ width: "136px", flexShrink: 0 }}
                   />
                   <select
                     aria-label="Bewertungsstatus"
+                    class="oide-select oide-ctrl-select"
                     value={reviewStatus}
                     onChange={(e) =>
                       setReviewStatus(
                         e.currentTarget.value as "reviewed" | "needs_revision",
                       )
                     }
-                    style={{ flex: 1 }}
+                    style={{ flex: "1 1 auto" }}
                   >
                     <option value="reviewed">Geprüft (reviewed)</option>
                     <option value="needs_revision">Nachbesserung (needs_revision)</option>
                   </select>
                 </div>
+
                 <button
                   type="submit"
                   class="oide-btn oide-btn--primary"
-                  style={{ minHeight: "44px" }}
                   disabled={saving}
                 >
-                  {saving ? "Speichern…" : "Feedback speichern"}
+                  <CheckIcon size={14} />
+                  <span>{saving ? "Speichern…" : "Feedback speichern"}</span>
                 </button>
               </form>
 
-              <div
-                style={{
-                  border: "1px solid var(--oide-border)",
-                  borderRadius: "6px",
-                  padding: "12px",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "8px",
-                }}
-              >
-                <h3 style={{ margin: 0 }}>
+              <div class="oide-ctrl-card">
+                <h3 class="oide-ctrl-subheading">
                   Bisheriges Feedback ({current.feedback.length})
                 </h3>
                 {current.feedback.length === 0 ? (
-                  <p style={{ margin: 0, opacity: 0.75 }}>Noch kein Feedback hinterlegt.</p>
+                  <p class="oide-ctrl-subtitle" style={{ margin: 0 }}>
+                    Noch kein Feedback hinterlegt.
+                  </p>
                 ) : (
-                  current.feedback.map((fb) => (
-                    <div
-                      key={fb.id}
-                      style={{
-                        padding: "8px",
-                        border: "1px solid var(--oide-border)",
-                        borderRadius: "4px",
-                        fontSize: "0.9rem",
-                      }}
-                    >
-                      <div style={{ fontWeight: 600 }}>
-                        #{fb.number} · {fb.authorName} · <code>{fb.status}</code>
+                  <div class="oide-ctrl-list">
+                    {current.feedback.map((fb) => (
+                      <div key={fb.id} class="oide-ctrl-feedback-item">
+                        <div class="oide-ctrl-row" style={{ justifyContent: "space-between" }}>
+                          <strong>
+                            #{fb.number} · {fb.authorName}
+                          </strong>
+                          <span class="oide-ctrl-badge">{fb.status}</span>
+                        </div>
+                        <div style={{ whiteSpace: "pre-wrap", marginTop: "6px" }}>
+                          {fb.body}
+                        </div>
                       </div>
-                      <div style={{ whiteSpace: "pre-wrap", marginTop: "4px" }}>
-                        {fb.body}
-                      </div>
-                    </div>
-                  ))
+                    ))}
+                  </div>
                 )}
               </div>
             </div>

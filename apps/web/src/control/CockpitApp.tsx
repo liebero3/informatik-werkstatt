@@ -11,6 +11,17 @@ import {
   type Principal,
 } from "@oide/contracts";
 import { AuthClient } from "@oide/client-core";
+import {
+  BookIcon,
+  BugIcon,
+  CheckIcon,
+  DownloadIcon,
+  ExpandIcon,
+  EyeIcon,
+  FlaskIcon,
+  HandIcon,
+  HistoryIcon,
+} from "@oide/ui";
 import { buildBeamerUrl } from "./beamer-hash.js";
 import {
   buildAssignmentCanonicalSlug,
@@ -20,6 +31,7 @@ import { SpeedGraderPanel } from "./SpeedGraderPanel.js";
 import { ExamControlPanel } from "./ExamControlPanel.js";
 import { HelpQueuePanel } from "./HelpQueuePanel.js";
 import { OralExamPanel } from "./OralExamPanel.js";
+import "./control.css";
 
 type CockpitTab =
   | "courses"
@@ -150,7 +162,9 @@ export function CockpitApp() {
         setAssignments([]);
         return;
       }
-      const res = await apiFetch(`${OIDE_API_PREFIX}/courses/${encodeURIComponent(courseId)}/assignments`);
+      const res = await apiFetch(
+        `${OIDE_API_PREFIX}/courses/${encodeURIComponent(courseId)}/assignments`,
+      );
       if (!res.ok) {
         throw new Error(`Aufgaben konnten nicht geladen werden (HTTP ${res.status})`);
       }
@@ -432,536 +446,604 @@ export function CockpitApp() {
       ? buildBeamerUrl(activeBeamer.session.token, activeBeamer.session.streamTopic)
       : null;
 
+  const oidcLoginHref = `${OIDE_API_PREFIX}/auth/oidc/login?redirectTo=${encodeURIComponent("/cockpit")}`;
+
   return (
     <div class="oide-shell" data-theme="light" data-profile="sek2">
       <header class="oide-zone-a">
-        <div class="oide-topbar-group">
-          <strong class="oide-topbar-title">Informatik-Werkstatt — Lehrer-Cockpit</strong>
-          <a href="/app" class="oide-btn">
-            IDE öffnen (/app)
-          </a>
-        </div>
-        <div class="oide-topbar-group">
-          {principal !== null ? (
-            <>
-              <span>
-                {principal.displayName} ({principal.schoolRole})
-              </span>
-              <button
-                type="button"
-                class="oide-btn"
-                onClick={() => {
-                  void authClient.logout();
-                  setNotice("Abgemeldet.");
-                }}
-              >
-                Abmelden
-              </button>
-            </>
-          ) : (
-            <>
-              <a
-                href={`${OIDE_API_PREFIX}/auth/oidc/login?redirectTo=${encodeURIComponent("/cockpit")}`}
-                class="oide-btn oide-btn--primary"
-              >
-                Schul-Login (OIDC)
-              </a>
-              <button type="button" class="oide-btn" onClick={() => void handleDevLogin()}>
-                Dev-Login (Lehrkraft)
-              </button>
-            </>
-          )}
+        <div class="oide-topbar-inner">
+          <div class="oide-topbar-group oide-topbar-left">
+            <strong class="oide-topbar-title">Lehrer-Cockpit</strong>
+            <a href="/app" class="oide-btn oide-btn--ghost oide-btn--compact oide-ctrl-link-btn">
+              <ExpandIcon size={13} />
+              <span>IDE</span>
+              <span class="oide-ctrl-hide-xs">(/app)</span>
+            </a>
+          </div>
+          <div class="oide-topbar-group oide-topbar-right">
+            {principal !== null ? (
+              <>
+                <span class="oide-ctrl-user-pill" title={`${principal.displayName} (${principal.schoolRole})`}>
+                  <span class="oide-ctrl-user-name">{principal.displayName}</span>
+                  <span class="oide-ctrl-hide-xs">· {principal.schoolRole}</span>
+                </span>
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--compact"
+                  onClick={() => {
+                    void authClient.logout();
+                    setNotice("Abgemeldet.");
+                  }}
+                >
+                  Abmelden
+                </button>
+              </>
+            ) : (
+              <>
+                <a href={oidcLoginHref} class="oide-btn oide-btn--primary oide-btn--compact oide-ctrl-link-btn">
+                  Schul-Login
+                </a>
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--compact"
+                  onClick={() => void handleDevLogin()}
+                >
+                  Dev-Login
+                </button>
+              </>
+            )}
+          </div>
         </div>
       </header>
 
-      <main style={{ flex: "1 1 auto", minHeight: 0, padding: "20px", overflow: "auto" }}>
-        {errorMsg !== null ? (
-          <div
-            role="alert"
-            style={{
-              padding: "10px 14px",
-              marginBottom: "12px",
-              border: "1px solid #dc2626",
-              background: "#fef2f2",
-              color: "#991b1b",
-              borderRadius: "6px",
-            }}
-          >
-            {errorMsg}
-          </div>
-        ) : null}
+      <main class="oide-ctrl-main">
+        <div class="oide-ctrl-container">
+          {errorMsg !== null ? (
+            <div role="alert" class="oide-ctrl-banner oide-ctrl-banner--error">
+              <span>{errorMsg}</span>
+            </div>
+          ) : null}
 
-        {notice !== null ? (
-          <div
-            role="status"
-            style={{
-              padding: "10px 14px",
-              marginBottom: "12px",
-              border: "1px solid #16a34a",
-              background: "#f0fdf4",
-              color: "#166534",
-              borderRadius: "6px",
-            }}
-          >
-            {notice}
-          </div>
-        ) : null}
+          {notice !== null ? (
+            <div role="status" class="oide-ctrl-banner oide-ctrl-banner--success">
+              <span>{notice}</span>
+            </div>
+          ) : null}
 
-        {principal === null ? (
-          <section style={{ maxWidth: "560px", margin: "40px auto" }}>
-            <h1>Anmeldung erforderlich</h1>
-            <p>
-              Melde dich als Lehrkraft über den Schul-Login (OIDC) oder im Entwicklungsmodus per
-              Dev-Login an, um Kurse, Aufgaben, Beamer-Steuerung und das Bug-Triage-Board zu nutzen.
-            </p>
-          </section>
-        ) : (
-          <>
-            <nav aria-label="Cockpit-Bereiche" style={{ display: "flex", gap: "8px", marginBottom: "16px" }}>
-              <button
-                type="button"
-                class={`oide-btn${tab === "courses" ? " oide-btn--primary" : ""}`}
-                onClick={() => setTab("courses")}
-              >
-                Kurse &amp; Aufgaben
-              </button>
-              <button
-                type="button"
-                class={`oide-btn${tab === "help" ? " oide-btn--primary" : ""}`}
-                onClick={() => setTab("help")}
-              >
-                Live-Hilfe
-              </button>
-              <button
-                type="button"
-                class={`oide-btn${tab === "speedgrader" ? " oide-btn--primary" : ""}`}
-                onClick={() => setTab("speedgrader")}
-              >
-                SpeedGrader 2.0
-              </button>
-              <button
-                type="button"
-                class={`oide-btn${tab === "oral" ? " oide-btn--primary" : ""}`}
-                onClick={() => setTab("oral")}
-              >
-                Kurzgespräch (5 Min.)
-              </button>
-              <button
-                type="button"
-                class={`oide-btn${tab === "exams" ? " oide-btn--primary" : ""}`}
-                onClick={() => setTab("exams")}
-              >
-                Prüfungen &amp; Klausuren
-              </button>
-              <button
-                type="button"
-                class={`oide-btn${tab === "beamer" ? " oide-btn--primary" : ""}`}
-                onClick={() => setTab("beamer")}
-              >
-                Beamer-Steuerung
-              </button>
-              <button
-                type="button"
-                class={`oide-btn${tab === "bugs" ? " oide-btn--primary" : ""}`}
-                onClick={() => setTab("bugs")}
-              >
-                Fehlermeldungen (Triage-Board)
-              </button>
-            </nav>
-
-            {tab === "courses" ? (
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "20px" }}>
-                <section>
-                  <h2>Kurse</h2>
-                  <form
-                    onSubmit={(e) => void handleCreateCourse(e)}
-                    style={{ display: "flex", flexDirection: "column", gap: "8px", marginBottom: "16px" }}
-                  >
-                    <input
-                      type="text"
-                      placeholder="Kurstitel (z. B. EF Informatik Kurs 1)"
-                      value={newCourseTitle}
-                      onInput={(e) => setNewCourseTitle(e.currentTarget.value)}
-                    />
-                    <div style={{ display: "flex", gap: "8px" }}>
-                      <input
-                        type="text"
-                        placeholder="Slug (optional, z. B. 2026-27/ef-inf-1)"
-                        value={newCourseSlug}
-                        onInput={(e) => setNewCourseSlug(e.currentTarget.value)}
-                        style={{ flex: 1 }}
-                      />
-                      <input
-                        type="text"
-                        placeholder="Schuljahr"
-                        value={newCourseYear}
-                        onInput={(e) => setNewCourseYear(e.currentTarget.value)}
-                        style={{ width: "110px" }}
-                      />
-                    </div>
-                    <button type="submit" class="oide-btn oide-btn--primary">
-                      Kurs anlegen
-                    </button>
-                  </form>
-
-                  <ul style={{ listStyle: "none", padding: 0, margin: 0, display: "flex", flexDirection: "column", gap: "6px" }}>
-                    {courses.map((course) => (
-                      <li key={course.id}>
-                        <button
-                          type="button"
-                          class={`oide-btn${course.id === selectedCourseId ? " oide-btn--primary" : ""}`}
-                          style={{ width: "100%", justifyContent: "space-between", display: "flex" }}
-                          onClick={() => setSelectedCourseId(course.id)}
-                        >
-                          <span>{course.title}</span>
-                          <span>
-                            {course.slug} · {course.schoolYear}
-                          </span>
-                        </button>
-                      </li>
-                    ))}
-                    {courses.length === 0 ? <li>Noch keine Kurse vorhanden.</li> : null}
-                  </ul>
-                </section>
-
-                <section>
-                  <h2>Aufgaben</h2>
-                  <form
-                    onSubmit={(e) => void handleCreateAssignment(e)}
-                    style={{ display: "flex", flexDirection: "column", gap: "8px", marginBottom: "16px" }}
-                  >
-                    <input
-                      type="text"
-                      placeholder="Aufgabentitel (z. B. Vorzeichen prüfen)"
-                      value={newAssignTitle}
-                      onInput={(e) => setNewAssignTitle(e.currentTarget.value)}
-                    />
-                    <input
-                      type="text"
-                      placeholder="Slug (optional, z. B. ef-inf-1/vorzeichen-pruefen)"
-                      value={newAssignSlug}
-                      onInput={(e) => setNewAssignSlug(e.currentTarget.value)}
-                    />
-                    <div style={{ display: "flex", gap: "8px" }}>
-                      <select
-                        aria-label="Modultyp"
-                        value={newAssignKind}
-                        onChange={(e) => setNewAssignKind(e.currentTarget.value as ModuleKind)}
-                        style={{ flex: 1 }}
-                      >
-                        {MODULE_KINDS.map((k) => (
-                          <option key={k.id} value={k.id}>
-                            {k.label}
-                          </option>
-                        ))}
-                      </select>
-                      <select
-                        aria-label="Modus"
-                        value={newAssignPreset}
-                        onChange={(e) =>
-                          setNewAssignPreset(e.currentTarget.value as PedagogicalPreset)
-                        }
-                      >
-                        {PRESETS.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.label}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <button
-                      type="submit"
-                      class="oide-btn oide-btn--primary"
-                      disabled={selectedCourseId.length === 0}
-                    >
-                      Aufgabe erstellen
-                    </button>
-                  </form>
-
-                  <ul style={{ listStyle: "none", padding: 0, margin: 0, display: "flex", flexDirection: "column", gap: "8px" }}>
-                    {assignments.map((assign) => (
-                      <li
-                        key={assign.id}
-                        style={{
-                          padding: "10px",
-                          border: "1px solid var(--oide-border)",
-                          borderRadius: "6px",
-                          display: "flex",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                        }}
-                      >
-                        <div>
-                          <strong>{assign.title}</strong>
-                          <div style={{ fontSize: "0.85rem", opacity: 0.8 }}>
-                            {assign.slug} · {assign.moduleKind} · {assign.preset}
-                          </div>
-                        </div>
-                        <a href="/app" class="oide-btn">
-                          In IDE öffnen
-                        </a>
-                      </li>
-                    ))}
-                    {assignments.length === 0 ? <li>Keine Aufgaben in diesem Kurs.</li> : null}
-                  </ul>
-                </section>
-              </div>
-            ) : null}
-
-            {tab === "help" ? (
-              <HelpQueuePanel
-                courses={courses}
-                selectedCourseId={selectedCourseId}
-                onSelectCourse={setSelectedCourseId}
-                apiFetch={apiFetch}
-                onNotice={setNotice}
-                onError={setErrorMsg}
-              />
-            ) : null}
-
-            {tab === "speedgrader" ? (
-              <SpeedGraderPanel
-                courses={courses}
-                selectedCourseId={selectedCourseId}
-                onSelectCourse={setSelectedCourseId}
-                assignments={assignments}
-                apiFetch={apiFetch}
-                onNotice={setNotice}
-                onError={setErrorMsg}
-              />
-            ) : null}
-
-            {tab === "oral" ? (
-              <OralExamPanel
-                courses={courses}
-                selectedCourseId={selectedCourseId}
-                onSelectCourse={setSelectedCourseId}
-                assignments={assignments}
-                apiFetch={apiFetch}
-                onNotice={setNotice}
-                onError={setErrorMsg}
-              />
-            ) : null}
-
-            {tab === "exams" ? (
-              <ExamControlPanel
-                courses={courses}
-                selectedCourseId={selectedCourseId}
-                onSelectCourse={setSelectedCourseId}
-                assignments={assignments}
-                apiFetch={apiFetch}
-                onNotice={setNotice}
-                onError={setErrorMsg}
-              />
-            ) : null}
-
-            {tab === "beamer" ? (
-              <section style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
-                <h2>Dual-Screen Beamer-Steuerung</h2>
-                <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}>
-                  <select
-                    aria-label="Kurs für Beamer"
-                    value={selectedCourseId}
-                    onChange={(e) => setSelectedCourseId(e.currentTarget.value)}
-                  >
-                    {courses.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.title}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    aria-label="Aufgabe filtern (optional)"
-                    value={beamerAssignmentId}
-                    onChange={(e) => setBeamerAssignmentId(e.currentTarget.value)}
-                  >
-                    <option value="">Alle Aufgaben im Kurs</option>
-                    {assignments.map((a) => (
-                      <option key={a.id} value={a.id}>
-                        {a.title} ({a.moduleKind})
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    class="oide-btn oide-btn--primary"
-                    onClick={() => void handleStartBeamer()}
-                    disabled={selectedCourseId.length === 0}
-                  >
-                    Beamer-Sitzung starten
-                  </button>
-                  {beamerOpenUrl !== null ? (
-                    <a
-                      href={beamerOpenUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      class="oide-btn oide-btn--primary"
-                    >
-                      /beamer in neuem Fenster öffnen
-                    </a>
-                  ) : null}
-                  {activeBeamer !== null ? (
-                    <button
-                      type="button"
-                      class="oide-btn"
-                      onClick={() =>
-                        void loadBeamerCandidates(
-                          activeBeamer.courseId,
-                          activeBeamer.assignmentId,
-                        )
-                      }
-                    >
-                      Lösungen aktualisieren
-                    </button>
-                  ) : null}
+          {principal === null ? (
+            <div class="oide-ctrl-signin-wrap">
+              <section class="oide-ctrl-signin-card" aria-label="Anmeldung Lehrkraft">
+                <div>
+                  <h1 class="oide-ctrl-signin-title">Lehrer-Cockpit</h1>
+                  <p class="oide-ctrl-signin-desc" style={{ marginTop: "8px" }}>
+                    Melde dich als Lehrkraft über den Schul-Login (OIDC) oder im Entwicklungsmodus
+                    per Dev-Login an, um Kurse, Aufgaben, SpeedGrader, Beamer-Steuerung und
+                    Prüfungen zu verwalten.
+                  </p>
                 </div>
-
-                {activeBeamer !== null ? (
-                  <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-                    <p style={{ margin: 0, fontSize: "0.9rem" }}>
-                      Aktives Topic: <code>{activeBeamer.session.streamTopic}</code> · Gültig bis:{" "}
-                      {activeBeamer.session.expiresAt}
-                    </p>
-                    {beamerCandidates.length === 0 ? (
-                      <p>Keine freigegebenen Schüler-Workspaces (Opt-Out wird automatisch gefiltert).</p>
-                    ) : (
-                      beamerCandidates.map((candidate) => (
-                        <div
-                          key={candidate.workspaceId}
-                          style={{
-                            padding: "12px",
-                            border: "1px solid var(--oide-border)",
-                            borderRadius: "6px",
-                            display: "flex",
-                            justifyContent: "space-between",
-                            alignItems: "center",
-                          }}
-                        >
-                          <div>
-                            <strong>{candidate.anonymousLabel}</strong> ({candidate.moduleKind})
-                            <div style={{ fontSize: "0.85rem", opacity: 0.8 }}>
-                              Slot: {candidate.slotId} · {candidate.fileCount} Datei(en)
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            class="oide-btn oide-btn--primary"
-                            onClick={() => void handleStageWorkspace(candidate)}
-                          >
-                            Auf Beamer projizieren
-                          </button>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                ) : null}
-              </section>
-            ) : null}
-
-            {tab === "bugs" ? (
-              <section style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <h2 style={{ margin: 0 }}>Fehlermeldungen (Triage-Board)</h2>
+                <div class="oide-ctrl-signin-actions">
+                  <a href={oidcLoginHref} class="oide-btn oide-btn--primary oide-ctrl-link-btn">
+                    Schul-Login (OIDC)
+                  </a>
                   <button
                     type="button"
                     class="oide-btn"
-                    onClick={() => void loadBugClusters()}
+                    onClick={() => void handleDevLogin()}
                   >
-                    Aktualisieren
+                    Dev-Login (Lehrkraft)
                   </button>
                 </div>
+              </section>
+            </div>
+          ) : (
+            <>
+              <nav aria-label="Cockpit-Bereiche" class="oide-ctrl-nav-scroll">
+                <div role="tablist" class="oide-segmented oide-ctrl-segmented">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === "courses"}
+                    class="oide-tab"
+                    onClick={() => setTab("courses")}
+                  >
+                    <BookIcon size={15} />
+                    <span>Kurse &amp; Aufgaben</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === "help"}
+                    class="oide-tab"
+                    onClick={() => setTab("help")}
+                  >
+                    <HandIcon size={15} />
+                    <span>Live-Hilfe</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === "speedgrader"}
+                    class="oide-tab"
+                    onClick={() => setTab("speedgrader")}
+                  >
+                    <CheckIcon size={15} />
+                    <span>SpeedGrader 2.0</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === "oral"}
+                    class="oide-tab"
+                    onClick={() => setTab("oral")}
+                  >
+                    <HistoryIcon size={15} />
+                    <span>Kurzgespräch (5 Min.)</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === "exams"}
+                    class="oide-tab"
+                    onClick={() => setTab("exams")}
+                  >
+                    <FlaskIcon size={15} />
+                    <span>Prüfungen &amp; Klausuren</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === "beamer"}
+                    class="oide-tab"
+                    onClick={() => setTab("beamer")}
+                  >
+                    <EyeIcon size={15} />
+                    <span>Beamer-Steuerung</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === "bugs"}
+                    class="oide-tab"
+                    onClick={() => setTab("bugs")}
+                  >
+                    <BugIcon size={15} />
+                    <span>Fehlermeldungen (Triage-Board)</span>
+                  </button>
+                </div>
+              </nav>
 
-                {bugClusters.length === 0 ? (
-                  <p>Aktuell liegen keine gemeldeten Bug-Cluster vor.</p>
-                ) : (
-                  bugClusters.map((cluster) => (
-                    <div
-                      key={cluster.clusterId}
-                      style={{
-                        padding: "12px",
-                        border: "1px solid var(--oide-border)",
-                        borderRadius: "6px",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: "8px",
-                      }}
+              {tab === "courses" ? (
+                <div class="oide-ctrl-grid-2">
+                  <section class="oide-ctrl-card">
+                    <div>
+                      <h2 class="oide-ctrl-heading">Kurse</h2>
+                      <p class="oide-ctrl-subtitle">
+                        Kurs anlegen oder auswählen, um Aufgaben zu verwalten.
+                      </p>
+                    </div>
+                    <form
+                      onSubmit={(e) => void handleCreateCourse(e)}
+                      style={{ display: "flex", flexDirection: "column", gap: "10px" }}
                     >
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-                        <div>
-                          <strong>
-                            {cluster.bestSamplePublicId} ({cluster.moduleKind} · {cluster.category})
-                          </strong>{" "}
-                          <span>· {cluster.reportCount} Meldung(en)</span>
-                          {cluster.quarantineState === "exam_quarantine" ? (
-                            <span
-                              style={{
-                                marginLeft: "8px",
-                                padding: "2px 8px",
-                                background: "#fef3c7",
-                                color: "#92400e",
-                                border: "1px solid #f59e0b",
-                                borderRadius: "4px",
-                                fontWeight: 600,
-                              }}
-                            >
-                              ⚠ Klausur-Quarantäne
+                      <input
+                        type="text"
+                        class="oide-ctrl-input"
+                        placeholder="Kurstitel (z. B. EF Informatik Kurs 1)"
+                        value={newCourseTitle}
+                        onInput={(e) => setNewCourseTitle(e.currentTarget.value)}
+                      />
+                      <div class="oide-ctrl-row-nowrap">
+                        <input
+                          type="text"
+                          class="oide-ctrl-input"
+                          placeholder="Slug (optional, z. B. 2026-27/ef-inf-1)"
+                          value={newCourseSlug}
+                          onInput={(e) => setNewCourseSlug(e.currentTarget.value)}
+                          style={{ flex: "1 1 auto" }}
+                        />
+                        <input
+                          type="text"
+                          class="oide-ctrl-input"
+                          placeholder="Schuljahr"
+                          value={newCourseYear}
+                          onInput={(e) => setNewCourseYear(e.currentTarget.value)}
+                          style={{ width: "110px", flexShrink: 0 }}
+                        />
+                      </div>
+                      <button type="submit" class="oide-btn oide-btn--primary">
+                        Kurs anlegen
+                      </button>
+                    </form>
+
+                    <ul class="oide-ctrl-list">
+                      {courses.map((course) => (
+                        <li key={course.id}>
+                          <button
+                            type="button"
+                            class="oide-ctrl-course-btn"
+                            aria-current={course.id === selectedCourseId ? "true" : undefined}
+                            onClick={() => setSelectedCourseId(course.id)}
+                          >
+                            <span style={{ fontWeight: 600, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {course.title}
                             </span>
-                          ) : null}
-                        </div>
+                            <span class="oide-ctrl-course-meta">
+                              {course.slug} · {course.schoolYear}
+                            </span>
+                          </button>
+                        </li>
+                      ))}
+                      {courses.length === 0 ? (
+                        <li class="oide-ctrl-empty">Noch keine Kurse vorhanden.</li>
+                      ) : null}
+                    </ul>
+                  </section>
+
+                  <section class="oide-ctrl-card">
+                    <div>
+                      <h2 class="oide-ctrl-heading">Aufgaben</h2>
+                      <p class="oide-ctrl-subtitle">
+                        Neue Aufgabe für den gewählten Kurs anlegen.
+                      </p>
+                    </div>
+                    <form
+                      onSubmit={(e) => void handleCreateAssignment(e)}
+                      style={{ display: "flex", flexDirection: "column", gap: "10px" }}
+                    >
+                      <input
+                        type="text"
+                        class="oide-ctrl-input"
+                        placeholder="Aufgabentitel (z. B. Vorzeichen prüfen)"
+                        value={newAssignTitle}
+                        onInput={(e) => setNewAssignTitle(e.currentTarget.value)}
+                      />
+                      <input
+                        type="text"
+                        class="oide-ctrl-input"
+                        placeholder="Slug (optional, z. B. ef-inf-1/vorzeichen-pruefen)"
+                        value={newAssignSlug}
+                        onInput={(e) => setNewAssignSlug(e.currentTarget.value)}
+                      />
+                      <div class="oide-ctrl-row-nowrap">
+                        <select
+                          aria-label="Modultyp"
+                          class="oide-select oide-ctrl-select"
+                          value={newAssignKind}
+                          onChange={(e) => setNewAssignKind(e.currentTarget.value as ModuleKind)}
+                          style={{ flex: "1 1 auto" }}
+                        >
+                          {MODULE_KINDS.map((k) => (
+                            <option key={k.id} value={k.id}>
+                              {k.label}
+                            </option>
+                          ))}
+                        </select>
+                        <select
+                          aria-label="Modus"
+                          class="oide-select oide-ctrl-select"
+                          value={newAssignPreset}
+                          onChange={(e) =>
+                            setNewAssignPreset(e.currentTarget.value as PedagogicalPreset)
+                          }
+                        >
+                          {PRESETS.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <button
+                        type="submit"
+                        class="oide-btn oide-btn--primary"
+                        disabled={selectedCourseId.length === 0}
+                      >
+                        Aufgabe erstellen
+                      </button>
+                    </form>
+
+                    <ul class="oide-ctrl-list">
+                      {assignments.map((assign) => (
+                        <li key={assign.id} class="oide-ctrl-list-item">
+                          <div style={{ minWidth: 0, flex: "1 1 200px" }}>
+                            <strong style={{ display: "block", fontSize: "14px" }}>
+                              {assign.title}
+                            </strong>
+                            <div class="oide-ctrl-subtitle" style={{ marginTop: "2px" }}>
+                              {assign.slug} · {assign.moduleKind} · {assign.preset}
+                            </div>
+                          </div>
+                          <a href="/app" class="oide-btn oide-btn--compact oide-ctrl-link-btn">
+                            <ExpandIcon size={13} />
+                            <span>In IDE öffnen</span>
+                          </a>
+                        </li>
+                      ))}
+                      {assignments.length === 0 ? (
+                        <li class="oide-ctrl-empty">Keine Aufgaben in diesem Kurs.</li>
+                      ) : null}
+                    </ul>
+                  </section>
+                </div>
+              ) : null}
+
+              {tab === "help" ? (
+                <HelpQueuePanel
+                  courses={courses}
+                  selectedCourseId={selectedCourseId}
+                  onSelectCourse={setSelectedCourseId}
+                  apiFetch={apiFetch}
+                  onNotice={setNotice}
+                  onError={setErrorMsg}
+                />
+              ) : null}
+
+              {tab === "speedgrader" ? (
+                <SpeedGraderPanel
+                  courses={courses}
+                  selectedCourseId={selectedCourseId}
+                  onSelectCourse={setSelectedCourseId}
+                  assignments={assignments}
+                  apiFetch={apiFetch}
+                  onNotice={setNotice}
+                  onError={setErrorMsg}
+                />
+              ) : null}
+
+              {tab === "oral" ? (
+                <OralExamPanel
+                  courses={courses}
+                  selectedCourseId={selectedCourseId}
+                  onSelectCourse={setSelectedCourseId}
+                  assignments={assignments}
+                  apiFetch={apiFetch}
+                  onNotice={setNotice}
+                  onError={setErrorMsg}
+                />
+              ) : null}
+
+              {tab === "exams" ? (
+                <ExamControlPanel
+                  courses={courses}
+                  selectedCourseId={selectedCourseId}
+                  onSelectCourse={setSelectedCourseId}
+                  assignments={assignments}
+                  apiFetch={apiFetch}
+                  onNotice={setNotice}
+                  onError={setErrorMsg}
+                />
+              ) : null}
+
+              {tab === "beamer" ? (
+                <section class="oide-ctrl-section">
+                  <div class="oide-ctrl-card">
+                    <div>
+                      <h2 class="oide-ctrl-heading">Dual-Screen Beamer-Steuerung</h2>
+                      <p class="oide-ctrl-subtitle">
+                        Anonyme Projektion (0 PII) im High-Contrast-Hellmodus. Opt-Out-Schüler
+                        werden automatisch herausgefiltert.
+                      </p>
+                    </div>
+
+                    <div class="oide-ctrl-toolbar">
+                      <select
+                        aria-label="Kurs für Beamer"
+                        class="oide-select oide-ctrl-select"
+                        value={selectedCourseId}
+                        onChange={(e) => setSelectedCourseId(e.currentTarget.value)}
+                      >
+                        {courses.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.title}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        aria-label="Aufgabe filtern (optional)"
+                        class="oide-select oide-ctrl-select"
+                        value={beamerAssignmentId}
+                        onChange={(e) => setBeamerAssignmentId(e.currentTarget.value)}
+                      >
+                        <option value="">Alle Aufgaben im Kurs</option>
+                        {assignments.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.title} ({a.moduleKind})
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        class="oide-btn oide-btn--primary"
+                        onClick={() => void handleStartBeamer()}
+                        disabled={selectedCourseId.length === 0}
+                      >
+                        <EyeIcon size={14} />
+                        <span>Beamer-Sitzung starten</span>
+                      </button>
+                      {beamerOpenUrl !== null ? (
+                        <a
+                          href={beamerOpenUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          class="oide-btn oide-btn--primary oide-ctrl-link-btn"
+                        >
+                          <ExpandIcon size={14} />
+                          <span>/beamer öffnen</span>
+                        </a>
+                      ) : null}
+                      {activeBeamer !== null ? (
                         <button
                           type="button"
                           class="oide-btn"
-                          onClick={() => void handleDownloadRepro(cluster.bestSamplePublicId)}
+                          onClick={() =>
+                            void loadBeamerCandidates(
+                              activeBeamer.courseId,
+                              activeBeamer.assignmentId,
+                            )
+                          }
                         >
-                          Repro-JSON herunterladen
+                          <HistoryIcon size={14} />
+                          <span>Lösungen aktualisieren</span>
                         </button>
-                      </div>
-
-                      <div style={{ display: "flex", gap: "12px", alignItems: "center", flexWrap: "wrap" }}>
-                        <label style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
-                          <span>Status:</span>
-                          <select
-                            aria-label={`Status für Cluster ${cluster.clusterId}`}
-                            value={cluster.status}
-                            onChange={(e) =>
-                              void handleTriageUpdate(cluster.clusterId, {
-                                status: e.currentTarget.value as BugClusterStatus,
-                              })
-                            }
-                          >
-                            {BUG_STATUSES.map((st) => (
-                              <option key={st} value={st}>
-                                {st}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-
-                        <label style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
-                          <input
-                            type="checkbox"
-                            checked={cluster.agentApproved}
-                            onChange={(e) =>
-                              void handleTriageUpdate(cluster.clusterId, {
-                                agentApproved: e.currentTarget.checked,
-                              })
-                            }
-                          />
-                          <span>Für Agenten freigegeben</span>
-                        </label>
-                      </div>
+                      ) : null}
                     </div>
-                  ))
-                )}
-              </section>
-            ) : null}
-          </>
-        )}
+                  </div>
+
+                  {activeBeamer !== null ? (
+                    <div class="oide-ctrl-card">
+                      <div class="oide-ctrl-row" style={{ justifyContent: "space-between" }}>
+                        <h3 class="oide-ctrl-subheading">Freigegebene Lösungen</h3>
+                        <span class="oide-ctrl-subtitle" style={{ margin: 0 }}>
+                          Topic: <code>{activeBeamer.session.streamTopic}</code> · Gültig bis:{" "}
+                          {activeBeamer.session.expiresAt}
+                        </span>
+                      </div>
+
+                      {beamerCandidates.length === 0 ? (
+                        <div class="oide-ctrl-empty">
+                          Keine freigegebenen Schüler-Workspaces (Opt-Out wird automatisch
+                          gefiltert).
+                        </div>
+                      ) : (
+                        <div class="oide-ctrl-list">
+                          {beamerCandidates.map((candidate) => (
+                            <div key={candidate.workspaceId} class="oide-ctrl-list-item">
+                              <div style={{ minWidth: 0 }}>
+                                <div class="oide-ctrl-row">
+                                  <strong>{candidate.anonymousLabel}</strong>
+                                  <span class="oide-ctrl-badge">{candidate.moduleKind}</span>
+                                </div>
+                                <div class="oide-ctrl-subtitle" style={{ marginTop: "2px" }}>
+                                  Slot: {candidate.slotId} · {candidate.fileCount} Datei(en)
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                class="oide-btn oide-btn--primary"
+                                onClick={() => void handleStageWorkspace(candidate)}
+                              >
+                                <EyeIcon size={14} />
+                                <span>Auf Beamer projizieren</span>
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ) : null}
+                </section>
+              ) : null}
+
+              {tab === "bugs" ? (
+                <section class="oide-ctrl-section">
+                  <div class="oide-ctrl-section-header">
+                    <div>
+                      <h2 class="oide-ctrl-heading">Fehlermeldungen (Triage-Board)</h2>
+                      <p class="oide-ctrl-subtitle">
+                        Gemeldete Bug-Cluster sichten, kategorisieren und bei Bedarf für den
+                        Fix-Agenten freigeben.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      class="oide-btn"
+                      onClick={() => void loadBugClusters()}
+                    >
+                      <HistoryIcon size={14} />
+                      <span>Aktualisieren</span>
+                    </button>
+                  </div>
+
+                  {bugClusters.length === 0 ? (
+                    <div class="oide-ctrl-empty">
+                      Aktuell liegen keine gemeldeten Bug-Cluster vor.
+                    </div>
+                  ) : (
+                    <div class="oide-ctrl-list">
+                      {bugClusters.map((cluster) => (
+                        <div key={cluster.clusterId} class="oide-ctrl-card">
+                          <div class="oide-ctrl-row" style={{ justifyContent: "space-between" }}>
+                            <div class="oide-ctrl-row">
+                              <strong>{cluster.bestSamplePublicId}</strong>
+                              <span class="oide-ctrl-badge">{cluster.moduleKind}</span>
+                              <span class="oide-ctrl-badge">{cluster.category}</span>
+                              <span class="oide-ctrl-subtitle" style={{ margin: 0 }}>
+                                {cluster.reportCount} Meldung(en)
+                              </span>
+                              {cluster.quarantineState === "exam_quarantine" ? (
+                                <span class="oide-ctrl-badge oide-ctrl-badge--warning">
+                                  Klausur-Quarantäne
+                                </span>
+                              ) : null}
+                            </div>
+                            <button
+                              type="button"
+                              class="oide-btn oide-btn--compact"
+                              onClick={() => void handleDownloadRepro(cluster.bestSamplePublicId)}
+                            >
+                              <DownloadIcon size={14} />
+                              <span>Repro-JSON</span>
+                            </button>
+                          </div>
+
+                          <div class="oide-ctrl-row" style={{ gap: "14px" }}>
+                            <label class="oide-ctrl-row" style={{ gap: "6px", fontSize: "13px" }}>
+                              <span style={{ color: "var(--oide-fg-muted)" }}>Status:</span>
+                              <select
+                                aria-label={`Status für Cluster ${cluster.clusterId}`}
+                                class="oide-select oide-ctrl-select"
+                                value={cluster.status}
+                                onChange={(e) =>
+                                  void handleTriageUpdate(cluster.clusterId, {
+                                    status: e.currentTarget.value as BugClusterStatus,
+                                  })
+                                }
+                              >
+                                {BUG_STATUSES.map((st) => (
+                                  <option key={st} value={st}>
+                                    {st}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+
+                            <label
+                              class="oide-ctrl-row"
+                              style={{ gap: "6px", fontSize: "13px", cursor: "pointer" }}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={cluster.agentApproved}
+                                onChange={(e) =>
+                                  void handleTriageUpdate(cluster.clusterId, {
+                                    agentApproved: e.currentTarget.checked,
+                                  })
+                                }
+                              />
+                              <span>Für Agenten freigegeben</span>
+                            </label>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              ) : null}
+            </>
+          )}
+        </div>
       </main>
 
       <footer class="oide-zone-e">
-        <span>Zone 2 (Control) · frame-ancestors &apos;none&apos; · 0 Execution-Worker</span>
-        <span>{courses.length} Kurs(e)</span>
+        <div class="oide-statusbar-left">
+          <span>Zone 2 (Control)</span>
+          <span class="oide-statusbar-secondary">
+            · frame-ancestors &apos;none&apos; · 0 Execution-Worker
+          </span>
+        </div>
+        <div class="oide-statusbar-right">
+          <span>{courses.length} Kurs(e)</span>
+        </div>
       </footer>
     </div>
   );
