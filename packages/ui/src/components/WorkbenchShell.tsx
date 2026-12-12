@@ -26,6 +26,7 @@ import {
   MenuIcon,
   MoreHorizontalIcon,
   PlayIcon,
+  SearchIcon,
   StageIcon,
   TerminalIcon,
   TrashIcon,
@@ -42,6 +43,75 @@ import { useDialogFocusTrap } from "./focus-trap.js";
 export type FullscreenSlot = "none" | "primary" | "stage";
 export type CompactActiveTab = "primary" | "stage";
 export type CollapsedPane = "none" | "primary" | "stage";
+export type WorkbenchLayoutPreset = "write" | "compare" | "debug";
+
+export interface LayoutPresetConfig {
+  readonly id: WorkbenchLayoutPreset;
+  readonly labelDe: string;
+  readonly descriptionDe: string;
+  readonly splitPercent: number;
+  readonly collapsedPane: CollapsedPane;
+  readonly preferredInspectorTabIds: readonly string[];
+}
+
+export const WORKBENCH_LAYOUT_PRESETS: readonly LayoutPresetConfig[] = [
+  {
+    id: "write",
+    labelDe: "Schreiben",
+    descriptionDe: "Großer Code-Editor, kompakte Ausgabe",
+    splitPercent: 70,
+    collapsedPane: "none",
+    preferredInspectorTabIds: ["console", "preview", "stage"],
+  },
+  {
+    id: "compare",
+    labelDe: "Vergleichen",
+    descriptionDe: "Ausgewogene 50/50-Ansicht für Aufgabe, Vorschau und Code",
+    splitPercent: 52,
+    collapsedPane: "none",
+    preferredInspectorTabIds: ["task", "preview", "stage"],
+  },
+  {
+    id: "debug",
+    labelDe: "Debuggen",
+    descriptionDe: "Mehr Platz für Konsole, Tests, Variablen und Zeitreise",
+    splitPercent: 48,
+    collapsedPane: "none",
+    preferredInspectorTabIds: ["console", "tests", "timetravel", "camera", "variables"],
+  },
+];
+
+/**
+ * Returns the deterministic layout configuration for a workbench preset (#119).
+ */
+export function resolveLayoutPreset(preset: WorkbenchLayoutPreset): LayoutPresetConfig {
+  return (
+    WORKBENCH_LAYOUT_PRESETS.find((entry) => entry.id === preset) ??
+    WORKBENCH_LAYOUT_PRESETS[0]!
+  );
+}
+
+/**
+ * Selects the best matching inspector tab for a layout preset without remounting panes (#119).
+ */
+export function resolvePresetInspectorTabId(
+  preset: WorkbenchLayoutPreset,
+  availableTabs: readonly WorkbenchInspectorTab[],
+): string | null {
+  const cfg = resolveLayoutPreset(preset);
+  for (const preferredId of cfg.preferredInspectorTabIds) {
+    if (availableTabs.some((tab) => tab.id === preferredId)) {
+      return preferredId;
+    }
+  }
+  return null;
+}
+
+export interface WorkbenchDrawerView {
+  readonly id: string;
+  readonly labelDe: string;
+  readonly render: () => ComponentChildren;
+}
 
 /**
  * Pure reducer for collapsible split panes (#65).
@@ -518,6 +588,26 @@ export interface WorkbenchShellProps {
   readonly onSplitRatioChange?: (ratio: number) => void;
   /** Whether to display the clean-room geometric brand mark in the TopBar (default true, #73). */
   readonly showBrandMark?: boolean;
+  /** Optional active layout preset ("write" | "compare" | "debug", #119). */
+  readonly layoutPreset?: WorkbenchLayoutPreset;
+  /** Called when the user switches layout presets ("Schreiben", "Vergleichen", "Debuggen", #119). */
+  readonly onLayoutPresetChange?: (preset: WorkbenchLayoutPreset) => void;
+  /** Shows the compact layout preset selector in desktop headers (#119). */
+  readonly showLayoutPresets?: boolean;
+  /** Optional custom heading for Zone B sidebar (defaults to "Aufgabe & Dateien", #119). */
+  readonly drawerTitleDe?: string;
+  /** Optional switchable views inside Zone B (e.g. task content vs. project files, #119). */
+  readonly drawerViews?: readonly WorkbenchDrawerView[];
+  readonly activeDrawerViewId?: string;
+  readonly onDrawerViewChange?: (viewId: string) => void;
+  /** Optional pinned task-step bar rendered inside Zone C above the primary workspace (#119). */
+  readonly pinnedTaskBar?: ComponentChildren;
+  /** Optional directly visible search entry button in TopBar (works without keyboard, #120). */
+  readonly onOpenSearch?: () => void;
+  /** Optional callback for opening the command palette from the visible TopBar trigger (#120). */
+  readonly onOpenCommandPalette?: () => void;
+  /** Custom label for the visible TopBar search button (defaults to "Suchen", #120). */
+  readonly searchButtonLabelDe?: string;
 }
 
 function useMediaQuery(query: string): boolean {
@@ -552,6 +642,10 @@ function useCompactViewport(): boolean {
 
 function useWideDesktopViewport(): boolean {
   return useMediaQuery("(min-width: 1280px)");
+}
+
+function useThreePaneDesktopViewport(): boolean {
+  return useMediaQuery("(min-width: 1366px)");
 }
 
 const VIRTUAL_KEYBOARD_DROP_PX = 150;
@@ -757,15 +851,36 @@ export function WorkbenchShell({
   initialSplitRatio,
   onSplitRatioChange,
   showBrandMark = true,
+  layoutPreset,
+  onLayoutPresetChange,
+  showLayoutPresets = false,
+  drawerTitleDe = "Aufgabe & Dateien",
+  drawerViews,
+  activeDrawerViewId,
+  onDrawerViewChange,
+  pinnedTaskBar,
+  onOpenSearch,
+  onOpenCommandPalette,
+  searchButtonLabelDe = "Suchen",
 }: WorkbenchShellProps) {
-  const hasDrawer = drawerContent !== undefined;
+  const hasDrawerViews = drawerViews !== undefined && drawerViews.length > 0;
+  const hasDrawer = drawerContent !== undefined || hasDrawerViews;
   const isCompact = useCompactViewport();
   const isWideDesktop = useWideDesktopViewport();
+  const isThreePaneDesktop = useThreePaneDesktopViewport();
   const detectedKeyboardOpen = useVirtualKeyboardDetected();
   const keyboardOpen = isKeyboardOpen || detectedKeyboardOpen;
   const [drawerState, setDrawerState] = useState<DrawerState>(() =>
     createInitialDrawerState(hasDrawer, config.pinnableDrawer, isWideDesktop),
   );
+  const [internalLayoutPreset, setInternalLayoutPreset] = useState<WorkbenchLayoutPreset>(
+    layoutPreset ?? "compare",
+  );
+  const [internalDrawerViewId, setInternalDrawerViewId] = useState<string>(
+    activeDrawerViewId ?? drawerViews?.[0]?.id ?? "",
+  );
+  const effectiveLayoutPreset = layoutPreset ?? internalLayoutPreset;
+  const effectiveDrawerViewId = activeDrawerViewId ?? internalDrawerViewId;
   const [splitPercent, setSplitPercent] = useState<number>(() =>
     clampSplitPercent(initialSplitRatio ?? DEFAULT_SPLIT_PERCENT, 25, 75),
   );
@@ -890,11 +1005,12 @@ export function WorkbenchShell({
     setCollapsedPane((prev) => resolveCollapsedPaneOnFocusRequest(prev));
   }, [effectiveSecondarySlot?.focusTab, isCompact, module.id]);
 
-  const canPinDrawer = config.pinnableDrawer && isWideDesktop;
+  const canPinDrawer = (config.pinnableDrawer && isWideDesktop) || isThreePaneDesktop;
   const effectiveDrawerPinned = canPinDrawer && drawerState.pinned;
   const drawerOpen = hasDrawer && drawerState.open;
   const effectiveCollapsedPane: CollapsedPane = isCompact ? "none" : collapsedPane;
   const shellMotionMode = resolveShellMotionMode(config.examMode);
+  const isThreePaneActive = isThreePaneDesktop && effectiveDrawerPinned && drawerOpen;
 
   // Reset collapsed pane when entering compact (< 840px) viewport so rotating an iPad never hides a pane (#65).
   useEffect(() => {
@@ -925,6 +1041,34 @@ export function WorkbenchShell({
       setSplitPercent(Math.round(clampSplitPercent(initialSplitRatio, 25, 75)));
     }
   }, [initialSplitRatio]);
+
+  // Apply layout preset ("Schreiben", "Vergleichen", "Debuggen") without remounting Zone C or Zone D (#119).
+  const applyLayoutPreset = useCallback(
+    (preset: WorkbenchLayoutPreset) => {
+      const cfg = resolveLayoutPreset(preset);
+      setInternalLayoutPreset(preset);
+      setSplitPercent(cfg.splitPercent);
+      setCollapsedPane(cfg.collapsedPane);
+      onSplitRatioChange?.(cfg.splitPercent);
+      const preferredTab = resolvePresetInspectorTabId(preset, mergedInspectorTabs);
+      if (preferredTab !== null) {
+        selectInspectorTab(preferredTab);
+      }
+      onLayoutPresetChange?.(preset);
+    },
+    [mergedInspectorTabs, onLayoutPresetChange, onSplitRatioChange, selectInspectorTab],
+  );
+
+  // Sync controlled layoutPreset changes from parent without remounting editors.
+  useEffect(() => {
+    if (layoutPreset === undefined) {
+      return;
+    }
+    const cfg = resolveLayoutPreset(layoutPreset);
+    setInternalLayoutPreset(layoutPreset);
+    setSplitPercent(cfg.splitPercent);
+    setCollapsedPane(cfg.collapsedPane);
+  }, [layoutPreset]);
 
   // Global keyboard shortcuts: Mod+K for Command Palette, `?` for Shortcut Help, Escape for Fullscreen (#65, #67).
   useEffect(() => {
@@ -1121,6 +1265,11 @@ export function WorkbenchShell({
     mergedInspectorTabs.find((tab) => tab.id === activeInspectorId) ??
     mergedInspectorTabs[0];
 
+  const RARE_SYMBOL_TAB_IDS = useMemo(
+    () => new Set(["timetravel", "camera", "tests", "practice", "variables"]),
+    [],
+  );
+
   const adaptiveInspectorTabs: readonly AdaptiveTabItem[] = useMemo(
     () =>
       mergedInspectorTabs.map((tab) => {
@@ -1132,9 +1281,10 @@ export function WorkbenchShell({
           ...(shortLabel !== undefined ? { shortLabel } : {}),
           ...(icon !== undefined ? { icon } : {}),
           ...(tab.badgeCount !== undefined ? { badgeCount: tab.badgeCount } : {}),
+          ...(RARE_SYMBOL_TAB_IDS.has(tab.id) ? { alwaysShowLabel: true } : {}),
         };
       }),
-    [mergedInspectorTabs],
+    [RARE_SYMBOL_TAB_IDS, mergedInspectorTabs],
   );
 
   const mobileNavItems = useMemo(
@@ -1162,6 +1312,8 @@ export function WorkbenchShell({
         data-has-mobile-nav={!hideCompactTabs ? "true" : "false"}
         data-keyboard-open={keyboardOpen ? "true" : "false"}
         data-drawer-pinned={effectiveDrawerPinned ? "true" : "false"}
+        data-three-pane={isThreePaneActive ? "true" : "false"}
+        data-layout-preset={effectiveLayoutPreset}
         style={{ "--oide-split-primary": `${splitPercent}%` }}
       >
       {/* ZONE A: TopBar */}
@@ -1200,6 +1352,27 @@ export function WorkbenchShell({
             role="toolbar"
             aria-label="Hauptaktionen"
           >
+            {(onOpenSearch !== undefined || onOpenCommandPalette !== undefined) && (
+              <button
+                type="button"
+                class="oide-btn oide-btn--ghost oide-topbar-search-btn"
+                aria-label={`${searchButtonLabelDe} öffnen`}
+                title={`${searchButtonLabelDe} (Strg+K / ⌘K)`}
+                onClick={() => {
+                  if (onOpenSearch !== undefined) {
+                    onOpenSearch();
+                  } else if (onOpenCommandPalette !== undefined) {
+                    onOpenCommandPalette();
+                  } else if (wrappedPaletteCommands.length > 0) {
+                    setPaletteOpen(true);
+                  }
+                }}
+              >
+                <SearchIcon size={15} />
+                <span>{searchButtonLabelDe}</span>
+                <kbd class="oide-kbd oide-topbar-search-kbd">⌘K</kbd>
+              </button>
+            )}
             {inlineActions.map((action) => {
               const variantClass =
                 action.variant === "primary"
@@ -1402,7 +1575,7 @@ export function WorkbenchShell({
             data-open={drawerOpen ? "true" : "false"}
           >
             <div class="oide-pane-header">
-              <span class="oide-pane-title">Aufgabe &amp; Dateien</span>
+              <span class="oide-pane-title">{drawerTitleDe}</span>
               <div class="oide-topbar-group">
                 {canPinDrawer && (
                   <button
@@ -1443,7 +1616,39 @@ export function WorkbenchShell({
                 </button>
               </div>
             </div>
-            <div class="oide-pane-content">{drawerContent}</div>
+            {hasDrawerViews && (
+              <div class="oide-drawer-tabs" role="tablist" aria-label="Seitenleisten-Ansicht">
+                {drawerViews.map((view) => {
+                  const isActive =
+                    view.id ===
+                    (drawerViews.some((v) => v.id === effectiveDrawerViewId)
+                      ? effectiveDrawerViewId
+                      : drawerViews[0]!.id);
+                  return (
+                    <button
+                      key={view.id}
+                      type="button"
+                      role="tab"
+                      class="oide-tab"
+                      aria-selected={isActive}
+                      onClick={() => {
+                        setInternalDrawerViewId(view.id);
+                        onDrawerViewChange?.(view.id);
+                      }}
+                    >
+                      {view.labelDe}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            <div class="oide-pane-content">
+              {hasDrawerViews
+                ? (
+                    drawerViews.find((v) => v.id === effectiveDrawerViewId) ?? drawerViews[0]!
+                  ).render()
+                : drawerContent}
+            </div>
           </aside>
         )}
 
@@ -1481,6 +1686,26 @@ export function WorkbenchShell({
                   )}
               </div>
               <div class="oide-pane-header-actions">
+                {showLayoutPresets && !isCompact && fullscreen === "none" && (
+                  <div
+                    class="oide-layout-presets"
+                    role="group"
+                    aria-label="Ansichts-Voreinstellung"
+                  >
+                    {WORKBENCH_LAYOUT_PRESETS.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        class="oide-btn oide-btn--ghost oide-btn--compact"
+                        aria-pressed={effectiveLayoutPreset === preset.id}
+                        title={preset.descriptionDe}
+                        onClick={() => applyLayoutPreset(preset.id)}
+                      >
+                        {preset.labelDe}
+                      </button>
+                    ))}
+                  </div>
+                )}
                 {fullscreen === "none" && (
                   <button
                     type="button"
@@ -1529,6 +1754,7 @@ export function WorkbenchShell({
                 </button>
               </div>
             </div>
+            {pinnedTaskBar !== undefined && pinnedTaskBar !== null && pinnedTaskBar}
             <div class="oide-pane-content">{module.PrimaryView(primaryViewProps)}</div>
           </section>
 

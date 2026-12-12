@@ -121,6 +121,23 @@ describe("CommandPalette fuzzy search & exam-mode filtering (#67)", () => {
       ["s1", 4],
     ]);
   });
+
+  it("supports dedicated file, task, and command categories with accurate German section labels (#120)", () => {
+    const items: readonly CommandPaletteItem[] = [
+      makeCmd("file-main", "Main.java", { group: "file", descriptionDe: "Projektdatei öffnen" }),
+      makeCmd("task-sort", "Aufgabe 2: Sortieren", { group: "task", descriptionDe: "Teilaufgabe" }),
+      makeCmd("cmd-search", "Im Projekt suchen", { group: "action", shortcut: "Strg+Umschalt+F" }),
+    ];
+    const { sections } = groupCommandPaletteItems(items);
+    expect(sections.map((s) => ({ group: s.group, labelDe: s.labelDe }))).toEqual([
+      { group: "file", labelDe: "Dateien" },
+      { group: "task", labelDe: "Aufgaben" },
+      { group: "action", labelDe: "Befehle" },
+    ]);
+
+    const fileMatch = filterCommandPaletteItems(items, "main.ja");
+    expect(fileMatch[0]?.id).toBe("file-main");
+  });
 });
 
 describe("ShortcutHelpModal defaults (#67)", () => {

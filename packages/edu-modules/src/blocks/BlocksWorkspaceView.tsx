@@ -551,7 +551,7 @@ function BlockRow({
             <select
               aria-label="Stiftfarbe wählen"
               class="oide-select"
-              style={{ height: "28px", fontSize: "12px" }}
+              style={{ fontSize: "12px" }}
               disabled={readOnly}
               value={block.color}
               onChange={(e) =>
@@ -698,11 +698,12 @@ function BlockRow({
         </div>
 
         {!readOnly ? (
-          <div style={{ display: "inline-flex", gap: "4px" }}>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: "var(--oide-control-gap, 6px)" }}>
             <button
               type="button"
               class="oide-btn oide-btn--compact"
               aria-label="Block nach oben"
+              title="Block nach oben"
               onClick={(e) => {
                 e.stopPropagation();
                 onMutate(block.id, "up");
@@ -714,6 +715,7 @@ function BlockRow({
               type="button"
               class="oide-btn oide-btn--compact"
               aria-label="Block nach unten"
+              title="Block nach unten"
               onClick={(e) => {
                 e.stopPropagation();
                 onMutate(block.id, "down");
@@ -725,6 +727,7 @@ function BlockRow({
               type="button"
               class="oide-btn oide-btn--compact"
               aria-label="Block duplizieren"
+              title="Block duplizieren"
               onClick={(e) => {
                 e.stopPropagation();
                 onMutate(block.id, "duplicate");
@@ -735,13 +738,15 @@ function BlockRow({
             <button
               type="button"
               class="oide-btn oide-btn--compact oide-btn--icon"
+              style={{ marginLeft: "4px" }}
               aria-label="Block löschen"
+              title="Block löschen"
               onClick={(e) => {
                 e.stopPropagation();
                 onMutate(block.id, "delete");
               }}
             >
-              <CloseIcon size={12} />
+              <CloseIcon size={13} />
             </button>
           </div>
         ) : null}
@@ -1427,7 +1432,7 @@ export function BlocksWorkspaceView({
             <div
               role="group"
               aria-label="Baustein-Kategorien"
-              style={{ display: "flex", flexWrap: "wrap", gap: "4px" }}
+              style={{ display: "flex", flexWrap: "wrap", gap: "var(--oide-control-gap, 6px)" }}
             >
               {PALETTE_CATEGORIES.map((cat) => (
                 <button
@@ -1435,7 +1440,7 @@ export function BlocksWorkspaceView({
                   type="button"
                   class={`oide-btn oide-btn--compact${paletteCategory === cat.id ? " oide-btn--primary" : ""}`}
                   aria-pressed={paletteCategory === cat.id}
-                  style={{ fontSize: "11.5px", minHeight: "26px", padding: "0 8px" }}
+                  style={{ fontSize: "12px", padding: "0 10px" }}
                   onClick={() => setPaletteCategory(cat.id)}
                 >
                   {cat.labelDe}
@@ -1443,24 +1448,16 @@ export function BlocksWorkspaceView({
               ))}
             </div>
 
-            <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--oide-control-gap, 6px)" }}>
               {filteredPalette.map((item) => (
                 <button
                   key={item.labelDe}
                   type="button"
+                  class="oide-blocks-palette-btn"
                   disabled={readOnly}
                   onClick={() => handleInsertBlock(item)}
                   style={{
-                    minHeight: "36px",
-                    padding: "4px 10px",
-                    borderRadius: "8px",
-                    border: "1px solid var(--oide-border)",
                     borderLeft: `4px solid ${item.color}`,
-                    background: "var(--oide-surface-raised)",
-                    color: "var(--oide-fg)",
-                    fontWeight: 500,
-                    fontSize: "12.5px",
-                    cursor: readOnly ? "default" : "pointer",
                   }}
                 >
                   + {item.labelDe}
