@@ -17,6 +17,10 @@
       "types": "./dist/stage/index.d.ts",
       "import": "./dist/stage/index.js"
     },
+    "./stage-tools": {
+      "types": "./dist/stage-tools/index.d.ts",
+      "import": "./dist/stage-tools/index.js"
+    },
     "./java": {
       "types": "./dist/java/index.d.ts",
       "import": "./dist/java/index.js"
