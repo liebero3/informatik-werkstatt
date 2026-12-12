@@ -8,6 +8,7 @@ import { CasBlobStore } from "./storage/cas-blob-store.js";
 import { GitObjectStore } from "./storage/git-object-store.js";
 import { ShutdownCoordinator } from "./lifecycle/shutdown-coordinator.js";
 import { RealtimeBroker } from "./realtime/broker.js";
+import { CollabAuthority } from "./realtime/collab-authority.js";
 import { HelpQueueService } from "./realtime/help-queue.js";
 import { SessionService } from "./auth/session-service.js";
 import {
@@ -20,6 +21,7 @@ import {
 } from "./http/security.js";
 import { registerStaticZoneRoutes } from "./http/static-zones.js";
 import { registerAuthRoutes } from "./routes/auth.js";
+import { registerCollabRoutes } from "./routes/collab.js";
 import { registerRealtimeRoutes } from "./routes/realtime.js";
 import { registerWorkspaceRoutes } from "./routes/workspaces.js";
 import { registerBugReportRoutes } from "./routes/bug-reports.js";
@@ -59,6 +61,7 @@ export interface BackendApp {
   readonly casStore: CasBlobStore;
   readonly gitStore: GitObjectStore;
   readonly broker: RealtimeBroker;
+  readonly collabAuthority: CollabAuthority;
   readonly helpQueueService: HelpQueueService;
   readonly sessionService: SessionService;
   readonly agentAuthService: AgentAuthService;
@@ -86,6 +89,11 @@ export function createApp(
   });
   const broker = new RealtimeBroker({
     heartbeatIntervalMs: config.sseHeartbeatIntervalMs,
+  });
+  const collabAuthority = new CollabAuthority({
+    dbManager,
+    casStore,
+    broker,
   });
   const helpQueueService = new HelpQueueService();
   const sessionService = new SessionService(dbManager);
@@ -133,6 +141,9 @@ export function createApp(
     },
     onDrainRequests: async () => {
       await app.close();
+    },
+    onFlushDirtyWorkspaces: async () => {
+      await collabAuthority.drainAll();
     },
   });
 
@@ -225,7 +236,8 @@ export function createApp(
     dbManager,
     ...overrides?.graderRoutes,
   });
-  registerExamRoutes(app, { dbManager, casStore, gitStore, broker });
+  registerExamRoutes(app, { dbManager, casStore, gitStore, broker, collabAuthority });
+  registerCollabRoutes(app, { dbManager, collabAuthority });
   registerHelpQueueRoutes(app, { dbManager, broker, helpQueueService });
   if (config.enabledDocks.includes("agent")) {
     registerAgentRoutes(app, { config, dbManager, casStore, agentAuthService });
@@ -309,6 +321,7 @@ export function createApp(
     casStore,
     gitStore,
     broker,
+    collabAuthority,
     helpQueueService,
     sessionService,
     agentAuthService,

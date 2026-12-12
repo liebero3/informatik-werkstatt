@@ -8,6 +8,7 @@ export * from "./editor/smart-quotes.js";
 export * from "./editor/language-extensions.js";
 export * from "./editor/diagnostics-extension.js";
 export * from "./editor/lsp-extension.js";
+export * from "./editor/collab-extension.js";
 export * from "./editor/CodeEditorCm6.js";
 export * from "./components/Icons.js";
 export * from "./components/SafeMarkdown.js";

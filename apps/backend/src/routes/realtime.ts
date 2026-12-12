@@ -135,21 +135,59 @@ function authorizeUserTopic(
     return dbManager.read((db) => {
       const ws = db
         .prepare(
-          `SELECT w.owner_id, w.course_id, u.school_id AS owner_school_id
+          `SELECT w.owner_id,
+                  w.course_id,
+                  w.exam_attempt_id,
+                  w.is_readonly,
+                  u.school_id AS owner_school_id,
+                  a.preset AS assignment_preset
              FROM workspaces w
              JOIN users u ON u.id = w.owner_id
+             LEFT JOIN assignments a ON a.id = w.assignment_id
             WHERE w.id = ?`,
         )
         .get(numericTarget) as
         | {
             owner_id: number;
             course_id: number | null;
+            exam_attempt_id: number | null;
+            is_readonly: number;
             owner_school_id: number;
+            assignment_preset: string | null;
           }
         | undefined;
       if (ws === undefined) {
         return false;
       }
+
+      // Check active exam lockdown BEFORE workspace ownership so a student in an
+      // active exam cannot subscribe to non-exam/collab workspace feeds.
+      const hasSessionExamLock =
+        principal.examLockAttemptId !== undefined ||
+        principal.sessionScope.kind === "exam_only";
+      const activeWritingExam = db
+        .prepare(
+          `SELECT id
+             FROM exam_attempts
+            WHERE user_id = ? AND state = 'writing'
+            LIMIT 1`,
+        )
+        .get(userId) as { id: number } | undefined;
+      const hasActiveExam = hasSessionExamLock || activeWritingExam !== undefined;
+
+      if (hasActiveExam) {
+        // During an active exam, a student may only subscribe to their own active exam workspace.
+        if (
+          ws.owner_id === userId &&
+          ws.exam_attempt_id !== null &&
+          (activeWritingExam === undefined ||
+            ws.exam_attempt_id === activeWritingExam.id)
+        ) {
+          return true;
+        }
+        return false;
+      }
+
       if (ws.owner_id === userId) {
         return true;
       }
@@ -159,6 +197,7 @@ function authorizeUserTopic(
       if (ws.owner_school_id !== principalSchoolId) {
         return false;
       }
+      let isCourseMember = false;
       if (ws.course_id !== null) {
         const mem = db
           .prepare(
@@ -166,13 +205,34 @@ function authorizeUserTopic(
               WHERE course_id = ? AND user_id = ?`,
           )
           .get(ws.course_id, userId) as { role: string } | undefined;
-        return (
-          mem !== undefined &&
-          (mem.role === "teacher" ||
+        if (mem !== undefined) {
+          isCourseMember = true;
+          if (
+            mem.role === "teacher" ||
             mem.role === "co_teacher" ||
             mem.role === "tutor" ||
-            mem.role === "substitute")
-        );
+            mem.role === "substitute"
+          ) {
+            return true;
+          }
+        }
+      }
+      // Authorize active non-exam collaborators in the same school AND course.
+      const isWorkspaceExamLocked =
+        ws.exam_attempt_id !== null ||
+        ws.is_readonly === 1 ||
+        ws.assignment_preset === "exam";
+      if (!isWorkspaceExamLocked && ws.course_id !== null && isCourseMember) {
+        const collab = db
+          .prepare(
+            `SELECT 1 AS ok
+               FROM workspace_collaborators
+              WHERE workspace_id = ? AND user_id = ? AND left_at IS NULL`,
+          )
+          .get(numericTarget, userId) as { ok: number } | undefined;
+        if (collab !== undefined) {
+          return true;
+        }
       }
       return false;
     });

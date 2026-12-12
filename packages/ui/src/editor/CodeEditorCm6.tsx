@@ -57,6 +57,12 @@ import {
   type LockedRegionRange,
 } from "./locked-regions.js";
 import {
+  collabEditorTheme,
+  createCollabExtension,
+  remoteCollabAnnotation,
+  type EditorCollabConfig,
+} from "./collab-extension.js";
+import {
   createLspExtension,
   lspTooltipTheme,
   type EditorLspProvider,
@@ -72,6 +78,8 @@ export interface CodeEditorCm6Props {
   readonly diagnostics?: readonly EditorDiagnosticInput[];
   /** Optional async LSP provider for autocomplete, hover tooltips, and signature help (backed by CM6 Compartment). */
   readonly lspProvider?: EditorLspProvider;
+  /** Optional realtime pair-programming collaboration config (backed by CM6 Compartment). */
+  readonly collab?: EditorCollabConfig;
   readonly extraExtensions?: readonly Extension[];
   readonly ariaLabel?: string;
   /** Optional explicit font size in px (backed by CM6 Compartment for user settings). */
@@ -148,12 +156,20 @@ export const fontSizeCompartment = new Compartment();
 export const wordWrapCompartment = new Compartment();
 export const tabSizeCompartment = new Compartment();
 export const lspCompartment = new Compartment();
+export const collabCompartment = new Compartment();
 
 export function buildLspExtension(lspProvider?: EditorLspProvider): Extension {
   if (lspProvider === undefined || lspProvider.enabled === false) {
     return [];
   }
   return createLspExtension(lspProvider);
+}
+
+export function buildCollabExtension(collab?: EditorCollabConfig): Extension {
+  if (collab === undefined || collab.enabled === false) {
+    return [];
+  }
+  return createCollabExtension(collab);
 }
 
 export function isDarkTheme(theme: ThemeId): boolean {
@@ -315,7 +331,12 @@ export const oideEditorTheme: Extension = EditorView.theme({
 });
 
 export const lockedRegionsGuard = EditorState.transactionFilter.of((tr) => {
-  if (!tr.docChanged || tr.annotation(externalSyncAnnotation) === true) {
+  if (
+    !tr.docChanged ||
+    tr.annotation(externalSyncAnnotation) === true ||
+    tr.annotation(remoteCollabAnnotation) === true ||
+    tr.annotation(Transaction.remote) === true
+  ) {
     return tr;
   }
   const locked = tr.startState.field(lockedRegionsField);
@@ -377,6 +398,7 @@ export function CodeEditorCm6({
   readOnly = false,
   diagnostics = [],
   lspProvider,
+  collab,
   extraExtensions = [],
   ariaLabel = "Code-Editor",
   fontSizePx,
@@ -405,6 +427,8 @@ export function CodeEditorCm6({
   wordWrapRef.current = wordWrap;
   const lspProviderRef = useRef(lspProvider);
   lspProviderRef.current = lspProvider;
+  const collabRef = useRef(collab);
+  collabRef.current = collab;
   const pendingEmitsRef = useRef<string[]>([]);
 
   const resolvedLanguage = useMemo(
@@ -482,14 +506,29 @@ export function CodeEditorCm6({
           getOnApplyQuickFix: () => onApplyQuickFixRef.current,
         }),
         lspTooltipTheme,
+        collabEditorTheme,
         oideEditorTheme,
         darkThemeCompartment.of(EditorView.darkTheme.of(isDarkTheme(themeRef.current))),
         languageCompartment.of(getLanguageExtension(resolvedLanguageRef.current)),
         tabSizeCompartment.of(buildTabSizeExtension(effectiveTabSizeRef.current)),
         fontSizeCompartment.of(buildFontSizeExtension(fontSizeRef.current)),
         wordWrapCompartment.of(wordWrapRef.current ? EditorView.lineWrapping : []),
-        readOnlyCompartment.of(EditorState.readOnly.of(readOnlyRef.current)),
+        readOnlyCompartment.of(
+          EditorState.readOnly.of(
+            readOnlyRef.current || collabRef.current?.role === "navigator",
+          ),
+        ),
         lspCompartment.of(buildLspExtension(lspProviderRef.current)),
+        collabCompartment.of(
+          buildCollabExtension(
+            collabRef.current !== undefined
+              ? {
+                  ...collabRef.current,
+                  getRole: () => collabRef.current?.role ?? "navigator",
+                }
+              : undefined,
+          ),
+        ),
         runShortcutKeymap,
         keymap.of([
           ...closeBracketsKeymap,
@@ -571,9 +610,11 @@ export function CodeEditorCm6({
       return;
     }
     view.dispatch({
-      effects: readOnlyCompartment.reconfigure(EditorState.readOnly.of(readOnly)),
+      effects: readOnlyCompartment.reconfigure(
+        EditorState.readOnly.of(readOnly || collab?.role === "navigator"),
+      ),
     });
-  }, [readOnly]);
+  }, [readOnly, collab?.role]);
 
   // Reconfigure fontSizePx, wordWrap, and tabSize without recreating the EditorView
   useEffect(() => {
@@ -616,6 +657,32 @@ export function CodeEditorCm6({
       effects: lspCompartment.reconfigure(buildLspExtension(lspProvider)),
     });
   }, [lspProvider, lspProvider?.enabled]);
+
+  // Reconfigure realtime collaboration compartment ONLY when session identity changes
+  // (never on React re-renders or driver/navigator role switches, which are handled by readOnlyCompartment).
+  const collabEnabled = collab?.enabled;
+  const collabSessionKey = collab?.sessionKey;
+  const collabStartVersion = collab?.startVersion;
+  const collabClientId = collab?.clientId;
+  useEffect(() => {
+    const view = viewRef.current;
+    if (view === null) {
+      return;
+    }
+    const currentCollab = collabRef.current;
+    view.dispatch({
+      effects: collabCompartment.reconfigure(
+        buildCollabExtension(
+          currentCollab !== undefined
+            ? {
+                ...currentCollab,
+                getRole: () => collabRef.current?.role ?? "navigator",
+              }
+            : undefined,
+        ),
+      ),
+    });
+  }, [collabEnabled, collabSessionKey, collabStartVersion, collabClientId]);
 
   // Update inline diagnostics without recreating the EditorView
   useEffect(() => {
