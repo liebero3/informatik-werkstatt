@@ -1,27 +1,56 @@
-import { useEffect, useRef } from "preact/hooks";
+import { useEffect, useMemo, useRef } from "preact/hooks";
+import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
+import {
+  defaultKeymap,
+  history,
+  historyKeymap,
+  indentWithTab,
+} from "@codemirror/commands";
+import {
+  bracketMatching,
+  indentOnInput,
+  indentUnit,
+} from "@codemirror/language";
 import {
   Annotation,
   Compartment,
   EditorState,
   Prec,
   RangeSetBuilder,
+  StateEffect,
   StateField,
+  Transaction,
   type Extension,
 } from "@codemirror/state";
 import {
   Decoration,
   EditorView,
+  highlightActiveLine,
+  highlightActiveLineGutter,
   keymap,
   lineNumbers,
   type DecorationSet,
 } from "@codemirror/view";
-import type { DiagnosticItem, ThemeId } from "@oide/contracts";
+import type { ThemeId } from "@oide/contracts";
+import {
+  createDiagnosticsExtension,
+  jumpToEditorPosition,
+  normalizeEditorDiagnostics,
+  setEditorDiagnostics,
+  type EditorDiagnosticInput,
+} from "./diagnostics-extension.js";
 import {
   clearPendingEmits,
   decideExternalSync,
   hasUserDocChange,
   recordLocalEmit,
 } from "./editor-sync.js";
+import {
+  getDefaultTabSize,
+  getLanguageExtension,
+  resolveEditorLanguage,
+  type EditorLanguage,
+} from "./language-extensions.js";
 import {
   isEditIntersectingLockedRegions,
   parseLockedRegions,
@@ -32,14 +61,24 @@ import { normalizeSmartQuotes } from "./smart-quotes.js";
 export interface CodeEditorCm6Props {
   readonly value: string;
   readonly theme: ThemeId;
+  readonly language?: EditorLanguage;
+  readonly filePath?: string;
   readonly readOnly?: boolean;
-  readonly diagnostics?: readonly DiagnosticItem[];
+  readonly diagnostics?: readonly EditorDiagnosticInput[];
   readonly extraExtensions?: readonly Extension[];
   readonly ariaLabel?: string;
+  /** Optional explicit font size in px (backed by CM6 Compartment for user settings). */
+  readonly fontSizePx?: number;
+  /** Optional soft line wrapping (backed by CM6 Compartment for user settings). */
+  readonly wordWrap?: boolean;
+  /** Optional tab/indent width in spaces (backed by CM6 Compartment; defaults by language). */
+  readonly tabSize?: number;
   readonly onChange?: (nextValue: string) => void;
   /** Invoked when the user presses `Ctrl+Enter` / `Cmd+Enter` inside the editor. */
   readonly onRunShortcut?: () => void;
-  /** Exposes an imperative text-insert helper (used by `<CodeSymbolBar>` and native iPad bridge). */
+  /** Invoked when the user clicks a quick-fix button inside an inline diagnostic popover. */
+  readonly onApplyQuickFix?: (diagnosticId: string, quickFixId: string) => void;
+  /** Exposes imperative editor helpers (used by `<CodeSymbolBar>`, console jump, and iPad bridge). */
   readonly onEditorReady?: (api: CodeEditorApi) => void;
 }
 
@@ -47,11 +86,20 @@ export interface CodeEditorApi {
   readonly insertText: (text: string) => void;
   readonly focus: () => void;
   readonly getLockedRegions: () => readonly LockedRegionRange[];
+  readonly jumpToPosition: (
+    line: number,
+    column?: number,
+    options?: {
+      readonly endLine?: number;
+      readonly endColumn?: number;
+      readonly focus?: boolean;
+    },
+  ) => number;
 }
 
 const lockedLineDecoration = Decoration.line({ class: "oide-cm6-locked-line" });
 
-const lockedRegionsField = StateField.define<readonly LockedRegionRange[]>({
+export const lockedRegionsField = StateField.define<readonly LockedRegionRange[]>({
   create(state) {
     return parseLockedRegions(state.doc.toString());
   },
@@ -87,16 +135,104 @@ function buildLockedDecorations(state: EditorState): DecorationSet {
 export const externalSyncAnnotation = Annotation.define<boolean>();
 
 export const darkThemeCompartment = new Compartment();
+export const languageCompartment = new Compartment();
+export const readOnlyCompartment = new Compartment();
+export const fontSizeCompartment = new Compartment();
+export const wordWrapCompartment = new Compartment();
+export const tabSizeCompartment = new Compartment();
 
 export function isDarkTheme(theme: ThemeId): boolean {
   return theme === "dark" || theme === "hc-dark";
 }
 
+export function buildFontSizeExtension(fontSizePx?: number): Extension {
+  if (fontSizePx === undefined || !Number.isFinite(fontSizePx) || fontSizePx <= 0) {
+    return [];
+  }
+  const clamped = Math.max(10, Math.min(32, Math.round(fontSizePx)));
+  return EditorView.theme({
+    "&": {
+      fontSize: `${clamped}px`,
+    },
+  });
+}
+
+export function buildTabSizeExtension(tabSize: number): Extension {
+  const clamped = Math.max(1, Math.min(8, Math.floor(tabSize)));
+  return [EditorState.tabSize.of(clamped), indentUnit.of(" ".repeat(clamped))];
+}
+
+/**
+ * WCAG 2.1.2 keyboard accessibility: `Esc` arms tab-escape so the immediately
+ * following `Tab` or `Shift-Tab` releases focus from the editor instead of indenting.
+ */
+export const setTabEscapeArmed = StateEffect.define<boolean>();
+
+export const tabEscapeArmedField = StateField.define<boolean>({
+  create() {
+    return false;
+  },
+  update(armed, tr) {
+    for (const effect of tr.effects) {
+      if (effect.is(setTabEscapeArmed)) {
+        return effect.value;
+      }
+    }
+    if (tr.docChanged || tr.selection !== null) {
+      return false;
+    }
+    return armed;
+  },
+});
+
+export function createTabEscapeKeymap(): Extension {
+  return [
+    tabEscapeArmedField,
+    keymap.of([
+      {
+        key: "Escape",
+        run(view) {
+          if (view.state.field(tabEscapeArmedField)) {
+            return false;
+          }
+          view.dispatch({ effects: setTabEscapeArmed.of(true) });
+          return true;
+        },
+      },
+      {
+        key: "Tab",
+        run(view) {
+          if (view.state.field(tabEscapeArmedField)) {
+            view.dispatch({ effects: setTabEscapeArmed.of(false) });
+            return false;
+          }
+          return indentWithTab.run ? indentWithTab.run(view) : false;
+        },
+        shift(view) {
+          if (view.state.field(tabEscapeArmedField)) {
+            view.dispatch({ effects: setTabEscapeArmed.of(false) });
+            return false;
+          }
+          return indentWithTab.shift ? indentWithTab.shift(view) : false;
+        },
+      },
+    ]),
+    EditorView.domEventHandlers({
+      blur(_event, view) {
+        if (view.state.field(tabEscapeArmedField)) {
+          view.dispatch({ effects: setTabEscapeArmed.of(false) });
+        }
+        return false;
+      },
+    }),
+  ];
+}
+
 /**
  * Static module-level CodeMirror 6 theme bound to `--oide-*` CSS custom properties.
  * Mounted unlayered by StyleModule after CM6's `baseTheme` so light, dark, hc-light,
- * and hc-dark render crisp gutters, carets, selections, and typography without leaking
- * `<style>` tags on re-renders.
+ * and hc-dark render crisp gutters, carets, selections, active lines, and bracket
+ * matches without leaking `<style>` tags on re-renders.
  */
 export const oideEditorTheme: Extension = EditorView.theme({
   "&": {
@@ -130,9 +266,22 @@ export const oideEditorTheme: Extension = EditorView.theme({
       borderRight: "1px solid var(--oide-border)",
     },
   },
+  ".cm-activeLine": {
+    backgroundColor: "var(--oide-editor-active-line, var(--oide-surface-raised))",
+  },
   ".cm-activeLineGutter": {
-    backgroundColor: "var(--oide-surface-raised)",
+    backgroundColor: "var(--oide-editor-active-gutter, var(--oide-surface-raised))",
     color: "var(--oide-fg)",
+  },
+  ".cm-matchingBracket": {
+    backgroundColor: "var(--oide-editor-bracket-match, var(--oide-accent-soft))",
+    outline: "1px solid var(--oide-editor-bracket-match-border, var(--oide-accent))",
+    borderRadius: "2px",
+  },
+  ".cm-nonmatchingBracket": {
+    backgroundColor: "var(--oide-editor-bracket-mismatch, var(--oide-danger-soft))",
+    outline: "1px solid var(--oide-editor-bracket-mismatch-border, var(--oide-danger))",
+    borderRadius: "2px",
   },
   ".cm-cursor, .cm-dropCursor": {
     borderLeftColor: "var(--oide-fg)",
@@ -150,7 +299,7 @@ export const oideEditorTheme: Extension = EditorView.theme({
   },
 });
 
-const lockedRegionsGuard = EditorState.transactionFilter.of((tr) => {
+export const lockedRegionsGuard = EditorState.transactionFilter.of((tr) => {
   if (!tr.docChanged || tr.annotation(externalSyncAnnotation) === true) {
     return tr;
   }
@@ -167,7 +316,7 @@ const lockedRegionsGuard = EditorState.transactionFilter.of((tr) => {
   return blocked ? [] : tr;
 });
 
-const smartQuotesFilter = EditorState.transactionFilter.of((tr) => {
+export const smartQuotesFilter = EditorState.transactionFilter.of((tr) => {
   if (!tr.docChanged || !tr.isUserEvent("input")) {
     return tr;
   }
@@ -184,15 +333,22 @@ const smartQuotesFilter = EditorState.transactionFilter.of((tr) => {
   if (!changed) {
     return tr;
   }
+  const userEvent = tr.annotation(Transaction.userEvent);
   return {
     changes: normalizedChanges,
     selection: tr.selection,
+    effects: tr.effects,
+    ...(userEvent !== undefined ? { userEvent } : {}),
     scrollIntoView: tr.scrollIntoView,
   };
 });
 
 /**
  * Clean-room CodeMirror 6 base editor with:
+ * - Syntax highlighting for Java, Python, SQL, HTML, CSS, and JavaScript
+ * - Undo/redo history, Tab/Shift-Tab indentation with `Esc -> Tab` WCAG 2.1.2 escape,
+ *   auto-indentation, bracket matching, auto-closing brackets, active-line highlighting
+ * - Inline diagnostics (wavy/dashed/dotted underlines, gutter markers, hover/tap popovers)
  * - Locked regions guard (`@oide:locked-start` / `@lock-start`) + visual highlighting
  * - iPad German/typographic smart-quote normalization
  * - Theme token synchronization via `data-theme`
@@ -201,12 +357,18 @@ const smartQuotesFilter = EditorState.transactionFilter.of((tr) => {
 export function CodeEditorCm6({
   value,
   theme,
+  language,
+  filePath,
   readOnly = false,
   diagnostics = [],
   extraExtensions = [],
   ariaLabel = "Code-Editor",
+  fontSizePx,
+  wordWrap = false,
+  tabSize,
   onChange,
   onRunShortcut,
+  onApplyQuickFix,
   onEditorReady,
 }: CodeEditorCm6Props) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -215,9 +377,39 @@ export function CodeEditorCm6({
   onChangeRef.current = onChange;
   const onRunShortcutRef = useRef(onRunShortcut);
   onRunShortcutRef.current = onRunShortcut;
+  const onApplyQuickFixRef = useRef(onApplyQuickFix);
+  onApplyQuickFixRef.current = onApplyQuickFix;
   const themeRef = useRef(theme);
   themeRef.current = theme;
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
+  const fontSizeRef = useRef(fontSizePx);
+  fontSizeRef.current = fontSizePx;
+  const wordWrapRef = useRef(wordWrap);
+  wordWrapRef.current = wordWrap;
   const pendingEmitsRef = useRef<string[]>([]);
+
+  const resolvedLanguage = useMemo(
+    () =>
+      resolveEditorLanguage({
+        ...(language !== undefined ? { language } : {}),
+        ...(filePath !== undefined ? { filePath } : {}),
+      }),
+    [filePath, language],
+  );
+  const resolvedLanguageRef = useRef(resolvedLanguage);
+  resolvedLanguageRef.current = resolvedLanguage;
+
+  const effectiveTabSize = tabSize ?? getDefaultTabSize(resolvedLanguage);
+  const effectiveTabSizeRef = useRef(effectiveTabSize);
+  effectiveTabSizeRef.current = effectiveTabSize;
+
+  const normalizedDiagnostics = useMemo(
+    () => normalizeEditorDiagnostics(diagnostics),
+    [diagnostics],
+  );
+  const normalizedDiagnosticsRef = useRef(normalizedDiagnostics);
+  normalizedDiagnosticsRef.current = normalizedDiagnostics;
 
   useEffect(() => {
     const parent = containerRef.current;
@@ -262,14 +454,33 @@ export function CodeEditorCm6({
       doc: value,
       extensions: [
         lineNumbers(),
+        highlightActiveLineGutter(),
+        highlightActiveLine(),
+        history(),
+        indentOnInput(),
+        bracketMatching(),
+        closeBrackets(),
         oideEditorTheme,
         darkThemeCompartment.of(EditorView.darkTheme.of(isDarkTheme(themeRef.current))),
+        languageCompartment.of(getLanguageExtension(resolvedLanguageRef.current)),
+        tabSizeCompartment.of(buildTabSizeExtension(effectiveTabSizeRef.current)),
+        fontSizeCompartment.of(buildFontSizeExtension(fontSizeRef.current)),
+        wordWrapCompartment.of(wordWrapRef.current ? EditorView.lineWrapping : []),
+        readOnlyCompartment.of(EditorState.readOnly.of(readOnlyRef.current)),
+        createDiagnosticsExtension({
+          getOnApplyQuickFix: () => onApplyQuickFixRef.current,
+        }),
         runShortcutKeymap,
+        keymap.of([
+          ...closeBracketsKeymap,
+          ...defaultKeymap,
+          ...historyKeymap,
+        ]),
+        createTabEscapeKeymap(),
         lockedRegionsField,
         lockedLineDecorationsField,
         lockedRegionsGuard,
         smartQuotesFilter,
-        EditorState.readOnly.of(readOnly),
         EditorView.contentAttributes.of({ "aria-label": ariaLabel }),
         updateListener,
         ...extraExtensions,
@@ -278,6 +489,12 @@ export function CodeEditorCm6({
 
     const view = new EditorView({ state, parent });
     viewRef.current = view;
+
+    if (normalizedDiagnosticsRef.current.length > 0) {
+      view.dispatch({
+        effects: setEditorDiagnostics.of(normalizedDiagnosticsRef.current),
+      });
+    }
 
     onEditorReady?.({
       insertText: (text: string) => {
@@ -292,6 +509,8 @@ export function CodeEditorCm6({
       },
       focus: () => view.focus(),
       getLockedRegions: () => view.state.field(lockedRegionsField),
+      jumpToPosition: (line, column, options) =>
+        jumpToEditorPosition(view, line, column, options),
     });
 
     return () => {
@@ -299,7 +518,7 @@ export function CodeEditorCm6({
       view.destroy();
       viewRef.current = null;
     };
-  }, [ariaLabel, readOnly]);
+  }, [ariaLabel]);
 
   // Reconfigure CM6's darkTheme facet without recreating the EditorView
   useEffect(() => {
@@ -314,7 +533,71 @@ export function CodeEditorCm6({
     });
   }, [theme]);
 
-  // Synchronize external value changes without overwriting newer local input
+  // Reconfigure language highlighting & parser without recreating the EditorView
+  useEffect(() => {
+    const view = viewRef.current;
+    if (view === null) {
+      return;
+    }
+    view.dispatch({
+      effects: languageCompartment.reconfigure(getLanguageExtension(resolvedLanguage)),
+    });
+  }, [resolvedLanguage]);
+
+  // Reconfigure readOnly without destroying undo history
+  useEffect(() => {
+    const view = viewRef.current;
+    if (view === null) {
+      return;
+    }
+    view.dispatch({
+      effects: readOnlyCompartment.reconfigure(EditorState.readOnly.of(readOnly)),
+    });
+  }, [readOnly]);
+
+  // Reconfigure fontSizePx, wordWrap, and tabSize without recreating the EditorView
+  useEffect(() => {
+    const view = viewRef.current;
+    if (view === null) {
+      return;
+    }
+    view.dispatch({
+      effects: fontSizeCompartment.reconfigure(buildFontSizeExtension(fontSizePx)),
+    });
+  }, [fontSizePx]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (view === null) {
+      return;
+    }
+    view.dispatch({
+      effects: wordWrapCompartment.reconfigure(wordWrap ? EditorView.lineWrapping : []),
+    });
+  }, [wordWrap]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (view === null) {
+      return;
+    }
+    view.dispatch({
+      effects: tabSizeCompartment.reconfigure(buildTabSizeExtension(effectiveTabSize)),
+    });
+  }, [effectiveTabSize]);
+
+  // Update inline diagnostics without recreating the EditorView
+  useEffect(() => {
+    const view = viewRef.current;
+    if (view === null) {
+      return;
+    }
+    view.dispatch({
+      effects: setEditorDiagnostics.of(normalizedDiagnostics),
+    });
+  }, [normalizedDiagnostics]);
+
+  // Synchronize external value changes without overwriting newer local input or polluting undo history
   useEffect(() => {
     const view = viewRef.current;
     if (view === null) {
@@ -325,18 +608,22 @@ export function CodeEditorCm6({
     if (decision.action === "apply") {
       view.dispatch({
         changes: { from: decision.from, to: decision.to, insert: decision.insert },
-        annotations: externalSyncAnnotation.of(true),
+        annotations: [
+          externalSyncAnnotation.of(true),
+          Transaction.addToHistory.of(false),
+        ],
       });
     }
   }, [value]);
 
-  const errorCount = diagnostics.filter((d) => d.severity === "error").length;
+  const errorCount = normalizedDiagnostics.filter((d) => d.severity === "error").length;
 
   return (
     <div
       ref={containerRef}
       class="oide-cm6-host"
       data-theme={theme}
+      data-language={resolvedLanguage}
       data-diagnostic-errors={errorCount}
     />
   );

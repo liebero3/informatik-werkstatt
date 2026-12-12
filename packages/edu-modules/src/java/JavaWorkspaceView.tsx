@@ -29,6 +29,7 @@ import {
   FlaskIcon,
   formatRunTooltipDe,
   HistoryIcon,
+  isEditIntersectingLockedRegions,
   isRunShortcutEvent,
   PlayIcon,
   RUN_SHORTCUT_ARIA,
@@ -37,6 +38,7 @@ import {
   StepForwardIcon,
   TerminalIcon,
   type CodeEditorApi,
+  type EditorDiagnostic,
 } from "@oide/ui";
 import { StageViewport } from "../stage/StageViewport.js";
 import { JAVA_STARTER_EXAMPLES, type JavaStarterExampleId } from "./examples.js";
@@ -181,6 +183,15 @@ export function JavaWorkspaceView({
   const [debugSnap, setDebugSnap] = useState<DebugSnapshot | null>(null);
   const [heapSnap, setHeapSnap] = useState<HeapSnapshot | null>(null);
   const [pointerIncidents, setPointerIncidents] = useState<readonly PointerIncident[]>([]);
+
+  const editorApiRef = useRef<CodeEditorApi | null>(null);
+  const handleEditorReady = useCallback(
+    (api: CodeEditorApi) => {
+      editorApiRef.current = api;
+      onEditorReady?.(api);
+    },
+    [onEditorReady],
+  );
 
   const lspService = useMemo(() => new JavaLanguageService(), []);
   const immediateNextLspRef = useRef<boolean>(false);
@@ -357,18 +368,29 @@ export function JavaWorkspaceView({
   const handleApplyQuickFix = useCallback(
     (fix: QuickFix) => {
       if (readOnly || !onChange) return;
+      if (examMode && !fix.examAllowed) return;
       // Re-validate and re-compute fixes against the current editor `value`
       // so stale-offset edits can never corrupt modified source code.
       const freshDiags = lspService.getDiagnostics(MAIN_URI, value);
       const freshFixes = lspService.getQuickFixes(MAIN_URI, value, freshDiags);
       const validatedFix = freshFixes.find((f) => f.id === fix.id);
       if (!validatedFix) return;
+      if (examMode && !validatedFix.examAllowed) return;
+      const locked = editorApiRef.current?.getLockedRegions() ?? [];
+      if (
+        locked.length > 0 &&
+        validatedFix.edits.some((edit) =>
+          isEditIntersectingLockedRegions(locked, edit.span.from, edit.span.to),
+        )
+      ) {
+        return;
+      }
       const patched = applyQuickFixToSource(value, MAIN_URI, validatedFix);
       if (patched !== value) {
         onChange(patched);
       }
     },
-    [lspService, onChange, readOnly, value],
+    [examMode, lspService, onChange, readOnly, value],
   );
 
   const handleSelectExample = useCallback(
@@ -398,9 +420,54 @@ export function JavaWorkspaceView({
   const quickFixes = useMemo(
     () =>
       userDiagnostics.length > 0 && userDiagnosticsSource === value
-        ? lspService.getQuickFixes(MAIN_URI, value, userDiagnostics)
+        ? lspService
+            .getQuickFixes(MAIN_URI, value, userDiagnostics)
+            .filter((fix) => !examMode || fix.examAllowed)
         : [],
-    [lspService, userDiagnostics, userDiagnosticsSource, value],
+    [examMode, lspService, userDiagnostics, userDiagnosticsSource, value],
+  );
+
+  const editorDiagnostics = useMemo<readonly EditorDiagnostic[]>(
+    () =>
+      userDiagnostics
+        .filter((d) => !examMode || d.examVisible)
+        .map((d) => {
+          const matching = quickFixes.filter((fix) =>
+            fix.edits.some(
+              (e) => e.span.from <= d.span.to && e.span.to >= d.span.from,
+            ),
+          );
+          return {
+            id: d.id,
+            severity: d.severity,
+            code: d.code,
+            message: d.headline,
+            ...(d.message.length > 0 && d.message !== d.headline ? { hint: d.message } : {}),
+            line: d.lineCol.start.line,
+            column: d.lineCol.start.column,
+            endLine: d.lineCol.end.line,
+            endColumn: d.lineCol.end.column,
+            ...(matching.length > 0
+              ? {
+                  quickFixes: matching.map((fix) => ({
+                    id: fix.id,
+                    title: fix.title,
+                  })),
+                }
+              : {}),
+          };
+        }),
+    [examMode, quickFixes, userDiagnostics],
+  );
+
+  const handleApplyInlineQuickFix = useCallback(
+    (_diagnosticId: string, quickFixId: string) => {
+      const fix = quickFixes.find((f) => f.id === quickFixId);
+      if (fix) {
+        handleApplyQuickFix(fix);
+      }
+    },
+    [handleApplyQuickFix, quickFixes],
   );
 
   const runTooltip = useMemo(() => formatRunTooltipDe("Ausführen"), []);
@@ -534,10 +601,13 @@ export function JavaWorkspaceView({
           <CodeEditorCm6
             value={value}
             theme={theme}
+            language="java"
             readOnly={readOnly}
+            diagnostics={editorDiagnostics}
             onRunShortcut={handleRunFast}
+            onApplyQuickFix={handleApplyInlineQuickFix}
             {...(onChange !== undefined ? { onChange } : {})}
-            {...(onEditorReady !== undefined ? { onEditorReady } : {})}
+            onEditorReady={handleEditorReady}
           />
         </div>
 
@@ -822,10 +892,34 @@ export function JavaWorkspaceView({
                             maxWidth: "100%",
                           }}
                         >
-                          <div style={{ fontWeight: 600 }}>
-                            [{d.code}] Zeile {d.lineCol.start.line}, Spalte {d.lineCol.start.column}: {d.headline}
-                          </div>
-                          <div style={{ fontSize: "12.5px", marginTop: "2px" }}>{d.message}</div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              editorApiRef.current?.jumpToPosition(
+                                d.lineCol.start.line,
+                                d.lineCol.start.column,
+                                {
+                                  endLine: d.lineCol.end.line,
+                                  endColumn: d.lineCol.end.column,
+                                },
+                              );
+                            }}
+                            style={{
+                              display: "block",
+                              width: "100%",
+                              textAlign: "left",
+                              padding: 0,
+                              border: "none",
+                              background: "transparent",
+                              cursor: "pointer",
+                              color: "inherit",
+                            }}
+                          >
+                            <div style={{ fontWeight: 600 }}>
+                              [{d.code}] Zeile {d.lineCol.start.line}, Spalte {d.lineCol.start.column}: {d.headline}
+                            </div>
+                            <div style={{ fontSize: "12.5px", marginTop: "2px" }}>{d.message}</div>
+                          </button>
                           {matchingFixes.length > 0 && !readOnly && onChange ? (
                             <div style={{ display: "flex", flexWrap: "wrap", gap: "6px", marginTop: "6px" }}>
                               {matchingFixes.map((fix) => (

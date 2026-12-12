@@ -5,6 +5,8 @@ export * from "./module-sdk.js";
 export * from "./editor/editor-sync.js";
 export * from "./editor/locked-regions.js";
 export * from "./editor/smart-quotes.js";
+export * from "./editor/language-extensions.js";
+export * from "./editor/diagnostics-extension.js";
 export * from "./editor/CodeEditorCm6.js";
 export * from "./components/Icons.js";
 export * from "./components/SafeMarkdown.js";

@@ -61,9 +61,29 @@
     /* Editor & Locked Regions */
     --oide-editor-bg: #ffffff;
     --oide-editor-gutter: #f7f8fa;
+    --oide-editor-active-line: #f3f6fb;
+    --oide-editor-active-gutter: #e8eef8;
+    --oide-editor-bracket-match: #dbeafe;
+    --oide-editor-bracket-match-border: #1d63dc;
+    --oide-editor-bracket-mismatch: #fee2e2;
+    --oide-editor-bracket-mismatch-border: #c8322b;
     --oide-editor-locked-bg: #f3f5f8;
     --oide-editor-locked-border: #93b4ec;
     --oide-focus-ring: #1d63dc;
+
+    /* Syntax Highlighting (WCAG AA >= 4.5:1 on #ffffff) */
+    --oide-syntax-keyword: #0f4c81;
+    --oide-syntax-string: #0b6b53;
+    --oide-syntax-comment: #59636e;
+    --oide-syntax-number: #9a3412;
+    --oide-syntax-type: #6b21a8;
+    --oide-syntax-function: #1d4ed8;
+    --oide-syntax-variable: #111827;
+    --oide-syntax-operator: #374151;
+    --oide-syntax-tag: #991b1b;
+    --oide-syntax-attribute: #7c2d12;
+    --oide-syntax-property: #0369a1;
+    --oide-syntax-invalid: #b91c1c;
 
     /* Layout & Profile Defaults (overridden by profile attributes) */
     --oide-topbar-h: 48px;
@@ -124,9 +144,29 @@
 
     --oide-editor-bg: #0d1117;
     --oide-editor-gutter: #131820;
+    --oide-editor-active-line: #161d29;
+    --oide-editor-active-gutter: #1c2433;
+    --oide-editor-bracket-match: #1f3a5f;
+    --oide-editor-bracket-match-border: #6ca2f8;
+    --oide-editor-bracket-mismatch: #4a1c20;
+    --oide-editor-bracket-mismatch-border: #f87171;
     --oide-editor-locked-bg: #1a212d;
     --oide-editor-locked-border: #4c8df6;
     --oide-focus-ring: #6ca2f8;
+
+    /* Syntax Highlighting (WCAG AA >= 4.5:1 on #0d1117) */
+    --oide-syntax-keyword: #79c0ff;
+    --oide-syntax-string: #7ee787;
+    --oide-syntax-comment: #8b949e;
+    --oide-syntax-number: #ffa657;
+    --oide-syntax-type: #d2a8ff;
+    --oide-syntax-function: #a5d6ff;
+    --oide-syntax-variable: #e6edf3;
+    --oide-syntax-operator: #c9d1d9;
+    --oide-syntax-tag: #ff7b72;
+    --oide-syntax-attribute: #f2cc60;
+    --oide-syntax-property: #56d4dd;
+    --oide-syntax-invalid: #ff7b72;
 
     --oide-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
     --oide-shadow-md: 0 10px 28px rgba(0, 0, 0, 0.45);
@@ -165,9 +205,29 @@
 
     --oide-editor-bg: #ffffff;
     --oide-editor-gutter: #f2f2f2;
+    --oide-editor-active-line: #eef4ff;
+    --oide-editor-active-gutter: #dbe7ff;
+    --oide-editor-bracket-match: #cfe2ff;
+    --oide-editor-bracket-match-border: #003b99;
+    --oide-editor-bracket-mismatch: #ffd6d6;
+    --oide-editor-bracket-mismatch-border: #991b1b;
     --oide-editor-locked-bg: #e6eefc;
     --oide-editor-locked-border: #003b99;
     --oide-focus-ring: #000000;
+
+    /* Syntax Highlighting (WCAG AAA >= 7:1 on #ffffff) */
+    --oide-syntax-keyword: #003380;
+    --oide-syntax-string: #00523d;
+    --oide-syntax-comment: #3d444d;
+    --oide-syntax-number: #7a2800;
+    --oide-syntax-type: #581c87;
+    --oide-syntax-function: #004080;
+    --oide-syntax-variable: #000000;
+    --oide-syntax-operator: #1a1a1a;
+    --oide-syntax-tag: #8b0000;
+    --oide-syntax-attribute: #662900;
+    --oide-syntax-property: #004d73;
+    --oide-syntax-invalid: #8b0000;
   }
 
   /* High-Contrast Dark (>= 7:1 contrast) */
@@ -202,9 +262,29 @@
 
     --oide-editor-bg: #050505;
     --oide-editor-gutter: #121212;
+    --oide-editor-active-line: #141923;
+    --oide-editor-active-gutter: #1e2636;
+    --oide-editor-bracket-match: #14345c;
+    --oide-editor-bracket-match-border: #82bfff;
+    --oide-editor-bracket-mismatch: #4f1414;
+    --oide-editor-bracket-mismatch-border: #fca5a5;
     --oide-editor-locked-bg: #10243d;
     --oide-editor-locked-border: #82bfff;
     --oide-focus-ring: #fde047;
+
+    /* Syntax Highlighting (WCAG AAA >= 7:1 on #050505) */
+    --oide-syntax-keyword: #82cfff;
+    --oide-syntax-string: #7cf2b4;
+    --oide-syntax-comment: #c8d1dc;
+    --oide-syntax-number: #ffd166;
+    --oide-syntax-type: #e5b8ff;
+    --oide-syntax-function: #a6d8ff;
+    --oide-syntax-variable: #ffffff;
+    --oide-syntax-operator: #e6e6e6;
+    --oide-syntax-tag: #ff9e9e;
+    --oide-syntax-attribute: #ffe082;
+    --oide-syntax-property: #7de8f5;
+    --oide-syntax-invalid: #ff9e9e;
   }
 
   /* Age-Profile Token Overrides */
