@@ -15,6 +15,9 @@ import {
   BugQuarantineStateSchema,
   CanonicalSlugSchema,
   CollabFileStateResponseSchema,
+  CollabHandoverRequestStateSchema,
+  CollabHandoverRespondRequestSchema,
+  CollabHandoverResponseSchema,
   CollabJoinRequestSchema,
   CollabJoinResponseSchema,
   CollabParticipantSchema,
@@ -22,6 +25,8 @@ import {
   CollabPushUpdatesRequestSchema,
   CollabRoleSchema,
   CollabRoleUpdateRequestSchema,
+  CollabSessionNoteRequestSchema,
+  CollabSessionNoteResponseSchema,
   CourseBlockSchema,
   CourseRoleSchema,
   CourseSummarySchema,
@@ -30,6 +35,7 @@ import {
   CreateBugReportResponseSchema,
   CreateCourseRequestSchema,
   CreateWorkspaceFileRequestSchema,
+  CreateWorkspaceSnapshotRequestSchema,
   DeviceKindSchema,
   DiagnosticItemSchema,
   DiagnosticSeveritySchema,
@@ -69,6 +75,7 @@ import {
   WorkspaceSnapshotFileSchema,
   WorkspaceSnapshotKindSchema,
   WorkspaceSnapshotListResponseSchema,
+  WorkspaceSnapshotRestoreRequestSchema,
   WorkspaceSnapshotRestoreResponseSchema,
   WorkspaceSnapshotSummarySchema,
   WorkspaceSummarySchema,
@@ -1056,5 +1063,167 @@ describe("@oide/contracts bug-reports", () => {
         extraField: "disallowed",
       }),
     ).toBe(false);
+  });
+
+  it("validates paginated snapshot summaries, custom labels, and single-file restore/copy schemas (#125)", () => {
+    expect(
+      Value.Check(CreateWorkspaceSnapshotRequestSchema, {
+        label: "Vor Umbau der Schleife",
+      }),
+    ).toBe(true);
+    expect(
+      Value.Check(CreateWorkspaceSnapshotRequestSchema, {
+        label: "x".repeat(81),
+      }),
+    ).toBe(false);
+
+    expect(
+      Value.Check(WorkspaceSnapshotListResponseSchema, {
+        workspaceId: "42",
+        snapshots: [
+          {
+            id: "7",
+            label: "Vor Umbau",
+            kind: "manual",
+            reason: "manual",
+            commitSha: VALID_GIT_OID,
+            createdAt: VALID_TS,
+            fileCount: 2,
+            changedFilePaths: ["Main.java", "Helper.java"],
+          },
+        ],
+        hasMore: true,
+        nextBeforeSeq: "7",
+        totalCount: 15,
+      }),
+    ).toBe(true);
+
+    expect(
+      Value.Check(WorkspaceSnapshotRestoreRequestSchema, {
+        filePath: "Main.java",
+        mode: "copy",
+        targetPath: "Main.copy.java",
+      }),
+    ).toBe(true);
+    expect(
+      Value.Check(WorkspaceSnapshotRestoreRequestSchema, {
+        filePath: "Main.java",
+        mode: "invalid",
+      }),
+    ).toBe(false);
+    expect(
+      Value.Check(WorkspaceSnapshotRestoreRequestSchema, {
+        filePath: "Main.java",
+        extra: true,
+      }),
+    ).toBe(false);
+  });
+
+  it("validates collab handover, session note, and enriched presence schemas (#128)", () => {
+    expect(
+      Value.Check(CollabPresenceRequestSchema, {
+        fileId: "12",
+        anchor: 40,
+        head: 45,
+        filePath: "Main.java",
+        line: 3,
+        column: 8,
+      }),
+    ).toBe(true);
+    expect(
+      Value.Check(CollabPresenceRequestSchema, {
+        fileId: "12",
+        anchor: 40,
+        head: 45,
+        line: 0,
+      }),
+    ).toBe(false);
+
+    expect(
+      Value.Check(CollabHandoverRequestStateSchema, {
+        requesterUserId: "11",
+        requesterDisplayName: "Alan Turing",
+        requestedAt: VALID_TS,
+      }),
+    ).toBe(true);
+
+    expect(
+      Value.Check(CollabHandoverRespondRequestSchema, {
+        accept: true,
+        requesterUserId: "11",
+      }),
+    ).toBe(true);
+
+    expect(
+      Value.Check(CollabHandoverResponseSchema, {
+        workspaceId: "42",
+        status: "accepted",
+        resolvedByUserId: "10",
+        newDriverUserId: "11",
+        participants: [],
+      }),
+    ).toBe(true);
+
+    expect(
+      Value.Check(CollabSessionNoteRequestSchema, {
+        note: "Als Naechstes testen wir den Randfall n = 0.",
+      }),
+    ).toBe(true);
+    expect(
+      Value.Check(CollabSessionNoteRequestSchema, {
+        note: "a".repeat(161),
+      }),
+    ).toBe(false);
+
+    expect(
+      Value.Check(CollabSessionNoteResponseSchema, {
+        workspaceId: "42",
+        note: "Test",
+        updatedByUserId: "10",
+        updatedByDisplayName: "Ada",
+        updatedAt: VALID_TS,
+      }),
+    ).toBe(true);
+
+    expect(
+      Value.Check(RealtimeEventSchema, {
+        type: "collab.handover",
+        workspaceId: "42",
+        status: "requested",
+        request: {
+          requesterUserId: "11",
+          requesterDisplayName: "Alan",
+          requestedAt: VALID_TS,
+        },
+      }),
+    ).toBe(true);
+
+    expect(
+      Value.Check(RealtimeEventSchema, {
+        type: "collab.note",
+        workspaceId: "42",
+        note: "Randfall pruefen",
+        updatedByUserId: "10",
+        updatedByDisplayName: "Ada",
+        updatedAt: VALID_TS,
+      }),
+    ).toBe(true);
+
+    expect(
+      Value.Check(RealtimeEventSchema, {
+        type: "collab.presence",
+        workspaceId: "42",
+        fileId: "12",
+        userId: "11",
+        displayName: "Alan",
+        colorSlot: 1,
+        role: "navigator",
+        anchor: 10,
+        head: 10,
+        filePath: "Main.java",
+        line: 2,
+        column: 4,
+      }),
+    ).toBe(true);
   });
 });

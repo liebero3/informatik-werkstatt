@@ -1185,4 +1185,354 @@ describe("Multi-File Workspace CRUD & Snapshot History/Restore", () => {
       ).statusCode,
     ).toBe(423);
   });
+
+  it("supports paginated snapshot summaries, sanitized custom labels, and changedFilePaths without leaking hidden tests (#125)", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const { headers } = await loginAs(backend, "student-hist-page", "student");
+
+    const wsRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/workspaces",
+      headers,
+      payload: {
+        title: "Paginated History",
+        moduleKind: "java",
+        files: [
+          { path: "Main.java", content: "class Main { int v = 1; }" },
+          { path: "Helper.java", content: "class Helper {}" },
+        ],
+      },
+    });
+    expect(wsRes.statusCode).toBe(201);
+    const ws = wsRes.json() as {
+      id: string;
+      files: Array<{ id: string; path: string; version: number }>;
+    };
+    const mainFile = ws.files.find((f) => f.path === "Main.java")!;
+
+    // Inject a hidden test file that must never appear in changedFilePaths
+    backend.dbManager.writeTx((db) => {
+      db.prepare(
+        `INSERT INTO workspace_files (
+           workspace_id, path, name, sorting_order, mime_type,
+           content_text, content_sha256, size_bytes, is_hidden_test
+         ) VALUES (?, 'hidden_tests/SecretTest.java', 'SecretTest.java', 99, 'text/plain', 'secret', ?, 6, 1)`,
+      ).run(Number(ws.id), "a".repeat(64));
+    });
+
+    // Create 3 named manual snapshots with different contents
+    const snapIds: string[] = [];
+    for (let i = 1; i <= 3; i += 1) {
+      const saveRes = await backend.app.inject({
+        method: "PUT",
+        url: `/api/v2/workspaces/${ws.id}/files/${mainFile.id}`,
+        headers,
+        payload: {
+          content: `class Main { int v = ${i + 1}; }`,
+          expectedVersion: mainFile.version + i - 1,
+          clientSessionId: "sess-page",
+          clientSeq: i,
+        },
+      });
+      expect(saveRes.statusCode).toBe(200);
+
+      const snapRes = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/workspaces/${ws.id}/snapshots`,
+        headers,
+        payload: {
+          label: `Stand\t#${i}\nmit\x00Steuerzeichen`,
+        },
+      });
+      expect(snapRes.statusCode).toBe(201);
+      const created = snapRes.json() as { id: string; label: string };
+      expect(created.label).toBe(`Stand #${i} mit Steuerzeichen`);
+      snapIds.push(created.id);
+    }
+
+    // Page 1: limit=2
+    const page1Res = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/workspaces/${ws.id}/snapshots?limit=2`,
+      headers,
+    });
+    expect(page1Res.statusCode).toBe(200);
+    const page1 = page1Res.json() as {
+      snapshots: Array<{
+        id: string;
+        label: string;
+        changedFilePaths?: string[];
+      }>;
+      hasMore?: boolean;
+      nextBeforeSeq?: string;
+      totalCount?: number;
+    };
+    expect(page1.snapshots).toHaveLength(2);
+    expect(page1.hasMore).toBe(true);
+    expect(page1.totalCount).toBe(3);
+    expect(page1.nextBeforeSeq).toBe(page1.snapshots[1]!.id);
+    expect(page1.snapshots[0]!.label).toBe("Stand #3 mit Steuerzeichen");
+    expect(page1.snapshots[0]!.changedFilePaths).toEqual([
+      "Helper.java",
+      "Main.java",
+    ]);
+
+    // Page 2 via beforeSeq cursor
+    const page2Res = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/workspaces/${ws.id}/snapshots?limit=2&beforeSeq=${page1.nextBeforeSeq}`,
+      headers,
+    });
+    expect(page2Res.statusCode).toBe(200);
+    const page2 = page2Res.json() as {
+      snapshots: Array<{ id: string; label: string }>;
+      hasMore?: boolean;
+      nextBeforeSeq?: string;
+    };
+    expect(page2.snapshots).toHaveLength(1);
+    expect(page2.hasMore).toBe(false);
+    expect(page2.nextBeforeSeq).toBeUndefined();
+    expect(page2.snapshots[0]!.id).toBe(snapIds[0]);
+
+    // Offset pagination
+    const offsetRes = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/workspaces/${ws.id}/snapshots?limit=1&offset=1`,
+      headers,
+    });
+    expect(offsetRes.statusCode).toBe(200);
+    const offsetBody = offsetRes.json() as {
+      snapshots: Array<{ id: string }>;
+      hasMore?: boolean;
+    };
+    expect(offsetBody.snapshots).toHaveLength(1);
+    expect(offsetBody.snapshots[0]!.id).toBe(snapIds[1]);
+    expect(offsetBody.hasMore).toBe(true);
+
+    // Invalid cursor / offset -> 400
+    expect(
+      (
+        await backend.app.inject({
+          method: "GET",
+          url: `/api/v2/workspaces/${ws.id}/snapshots?beforeSeq=abc`,
+          headers,
+        })
+      ).statusCode,
+    ).toBe(400);
+    expect(
+      (
+        await backend.app.inject({
+          method: "GET",
+          url: `/api/v2/workspaces/${ws.id}/snapshots?offset=-1`,
+          headers,
+        })
+      ).statusCode,
+    ).toBe(400);
+  });
+
+  it("supports single-file restore and copy with pre_restore safety snapshot and strict locked/hidden/frozen/traversal guards (#125)", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const { headers } = await loginAs(backend, "student-single-restore", "student");
+
+    const wsRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/workspaces",
+      headers,
+      payload: {
+        title: "Single File Restore",
+        moduleKind: "java",
+        files: [
+          { path: "Main.java", content: "// v1 main\nclass Main {}" },
+          { path: "Helper.java", content: "// v1 helper\nclass Helper {}" },
+          { path: "Locked.java", content: "// v1 locked\nclass Locked {}" },
+        ],
+      },
+    });
+    expect(wsRes.statusCode).toBe(201);
+    const ws = wsRes.json() as {
+      id: string;
+      files: Array<{ id: string; path: string; version: number }>;
+    };
+
+    // Snapshot v1
+    const snapV1Res = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/workspaces/${ws.id}/snapshots`,
+      headers,
+      payload: { label: "v1" },
+    });
+    expect(snapV1Res.statusCode).toBe(201);
+    const snapV1 = snapV1Res.json() as { id: string };
+
+    // Modify Main.java and Helper.java to v2, lock Locked.java, and add a hidden test
+    const mainFile = ws.files.find((f) => f.path === "Main.java")!;
+    const helperFile = ws.files.find((f) => f.path === "Helper.java")!;
+    const lockedFile = ws.files.find((f) => f.path === "Locked.java")!;
+
+    await backend.app.inject({
+      method: "PUT",
+      url: `/api/v2/workspaces/${ws.id}/files/${mainFile.id}`,
+      headers,
+      payload: {
+        content: "// v2 main\nclass Main {}",
+        expectedVersion: mainFile.version,
+        clientSessionId: "s1",
+        clientSeq: 1,
+      },
+    });
+    await backend.app.inject({
+      method: "PUT",
+      url: `/api/v2/workspaces/${ws.id}/files/${helperFile.id}`,
+      headers,
+      payload: {
+        content: "// v2 helper\nclass Helper {}",
+        expectedVersion: helperFile.version,
+        clientSessionId: "s1",
+        clientSeq: 2,
+      },
+    });
+
+    backend.dbManager.writeTx((db) => {
+      db.prepare("UPDATE workspace_files SET is_locked = 1 WHERE id = ?").run(
+        Number(lockedFile.id),
+      );
+      db.prepare(
+        `INSERT INTO workspace_files (
+           workspace_id, path, name, sorting_order, mime_type,
+           content_text, content_sha256, size_bytes, is_hidden_test
+         ) VALUES (?, 'hidden_tests/Hidden.java', 'Hidden.java', 99, 'text/plain', 'secret', ?, 6, 1)`,
+      ).run(Number(ws.id), "b".repeat(64));
+    });
+
+    // 1. Single-file restore of Main.java only -> Helper.java stays at v2, pre_restore safety snapshot created
+    const restoreSingleRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/workspaces/${ws.id}/snapshots/${snapV1.id}/restore`,
+      headers,
+      payload: { filePath: "Main.java", mode: "restore" },
+    });
+    expect(restoreSingleRes.statusCode).toBe(200);
+    const restoreSingle = restoreSingleRes.json() as {
+      restoredFilePath?: string;
+      mode?: string;
+      safetySnapshotId: string;
+      workspace: { files: Array<{ path: string; content: string }> };
+    };
+    expect(restoreSingle.restoredFilePath).toBe("Main.java");
+    expect(restoreSingle.mode).toBe("restore");
+    expect(
+      restoreSingle.workspace.files.find((f) => f.path === "Main.java")?.content,
+    ).toBe("// v1 main\nclass Main {}");
+    expect(
+      restoreSingle.workspace.files.find((f) => f.path === "Helper.java")?.content,
+    ).toBe("// v2 helper\nclass Helper {}");
+
+    // Verify safety snapshot never includes hidden test
+    const safetyDetailRes = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/workspaces/${ws.id}/snapshots/${restoreSingle.safetySnapshotId}`,
+      headers,
+    });
+    expect(safetyDetailRes.statusCode).toBe(200);
+    const safetyDetail = safetyDetailRes.json() as {
+      files: Array<{ path: string }>;
+    };
+    expect(safetyDetail.files.some((f) => f.path.includes("hidden_tests"))).toBe(
+      false,
+    );
+
+    // 2. Single-file copy (auto-generated copy path) -> Helper.copy.java created, Helper.java untouched
+    const copyRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/workspaces/${ws.id}/snapshots/${snapV1.id}/restore`,
+      headers,
+      payload: { filePath: "Helper.java", mode: "copy" },
+    });
+    expect(copyRes.statusCode).toBe(200);
+    const copyBody = copyRes.json() as {
+      restoredFilePath?: string;
+      mode?: string;
+      workspace: { files: Array<{ path: string; content: string }> };
+    };
+    expect(copyBody.restoredFilePath).toBe("Helper.copy.java");
+    expect(copyBody.mode).toBe("copy");
+    expect(
+      copyBody.workspace.files.find((f) => f.path === "Helper.copy.java")?.content,
+    ).toBe("// v1 helper\nclass Helper {}");
+    expect(
+      copyBody.workspace.files.find((f) => f.path === "Helper.java")?.content,
+    ).toBe("// v2 helper\nclass Helper {}");
+
+    // 3. Single-file copy with duplicate targetPath -> 409
+    const dupCopyRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/workspaces/${ws.id}/snapshots/${snapV1.id}/restore`,
+      headers,
+      payload: {
+        filePath: "Helper.java",
+        mode: "copy",
+        targetPath: "Helper.copy.java",
+      },
+    });
+    expect(dupCopyRes.statusCode).toBe(409);
+
+    // 4. Single-file restore of is_locked = 1 file -> 403 file_locked
+    const lockedRestoreRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/workspaces/${ws.id}/snapshots/${snapV1.id}/restore`,
+      headers,
+      payload: { filePath: "Locked.java", mode: "restore" },
+    });
+    expect(lockedRestoreRes.statusCode).toBe(403);
+    expect((lockedRestoreRes.json() as { code: string }).code).toBe("file_locked");
+
+    // 5. Hidden-test convention path -> 404 (never leaked)
+    const hiddenRestoreRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/workspaces/${ws.id}/snapshots/${snapV1.id}/restore`,
+      headers,
+      payload: { filePath: "hidden_tests/Hidden.java", mode: "restore" },
+    });
+    expect(hiddenRestoreRes.statusCode).toBe(404);
+
+    // 6. Path traversal -> 400
+    const traversalRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/workspaces/${ws.id}/snapshots/${snapV1.id}/restore`,
+      headers,
+      payload: { filePath: "../evil.java", mode: "restore" },
+    });
+    expect(traversalRes.statusCode).toBe(400);
+
+    // 7. Path hierarchy conflict on copy -> 409
+    const hierarchyRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/workspaces/${ws.id}/snapshots/${snapV1.id}/restore`,
+      headers,
+      payload: {
+        filePath: "Helper.java",
+        mode: "copy",
+        targetPath: "Main.java/nested.java",
+      },
+    });
+    expect(hierarchyRes.statusCode).toBe(409);
+
+    // 8. Frozen exam workspace -> 423
+    freezeWorkspaceWithExam(backend, Number(ws.id), "student-single-restore");
+    const frozenRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/workspaces/${ws.id}/snapshots/${snapV1.id}/restore`,
+      headers,
+      payload: { filePath: "Main.java", mode: "restore" },
+    });
+    expect(frozenRes.statusCode).toBe(423);
+  });
 });

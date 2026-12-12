@@ -255,6 +255,21 @@ export const WorkspaceFileMutationResponseSchema = Type.Object(
 export type WorkspaceFileMutationResponse = Static<typeof WorkspaceFileMutationResponseSchema>;
 
 /**
+ * Request body for `POST /api/v2/workspaces/:wsId/snapshots`.
+ */
+export const CreateWorkspaceSnapshotRequestSchema = Type.Object(
+  {
+    label: Type.Optional(Type.String({ maxLength: 80 })),
+    message: Type.Optional(Type.String({ maxLength: 500 })),
+    reason: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+  },
+  { additionalProperties: false },
+);
+export type CreateWorkspaceSnapshotRequest = Static<
+  typeof CreateWorkspaceSnapshotRequestSchema
+>;
+
+/**
  * Snapshot ref classification for workspace history timelines.
  */
 export const WorkspaceSnapshotKindSchema = Type.Union([
@@ -277,6 +292,11 @@ export const WorkspaceSnapshotSummarySchema = Type.Object(
     commitSha: GitOidHexSchema,
     createdAt: IsoUtcTimestampSchema,
     fileCount: Type.Integer({ minimum: 0 }),
+    changedFilePaths: Type.Optional(
+      Type.Array(Type.String({ minLength: 1, maxLength: 120 }), {
+        maxItems: 64,
+      }),
+    ),
   },
   { additionalProperties: false },
 );
@@ -289,6 +309,9 @@ export const WorkspaceSnapshotListResponseSchema = Type.Object(
   {
     workspaceId: Type.String({ minLength: 1 }),
     snapshots: Type.Array(WorkspaceSnapshotSummarySchema),
+    hasMore: Type.Optional(Type.Boolean()),
+    nextBeforeSeq: Type.Optional(Type.String({ minLength: 1 })),
+    totalCount: Type.Optional(Type.Integer({ minimum: 0 })),
   },
   { additionalProperties: false },
 );
@@ -326,6 +349,34 @@ export type WorkspaceSnapshotDetailResponse = Static<
 >;
 
 /**
+ * Restore mode for `POST /api/v2/workspaces/:wsId/snapshots/:snapId/restore`.
+ */
+export const WorkspaceSnapshotRestoreModeSchema = Type.Union([
+  Type.Literal("restore"),
+  Type.Literal("copy"),
+]);
+export type WorkspaceSnapshotRestoreMode = Static<
+  typeof WorkspaceSnapshotRestoreModeSchema
+>;
+
+/**
+ * Optional request body for `POST /api/v2/workspaces/:wsId/snapshots/:snapId/restore`.
+ * Omit or pass `{}` for a full workspace restore; supply `filePath` to restore a single
+ * file or `mode: "copy"` with optional `targetPath` to copy a single file from the snapshot.
+ */
+export const WorkspaceSnapshotRestoreRequestSchema = Type.Object(
+  {
+    filePath: Type.Optional(Type.String({ minLength: 1, maxLength: 120 })),
+    mode: Type.Optional(WorkspaceSnapshotRestoreModeSchema),
+    targetPath: Type.Optional(Type.String({ minLength: 1, maxLength: 120 })),
+  },
+  { additionalProperties: false },
+);
+export type WorkspaceSnapshotRestoreRequest = Static<
+  typeof WorkspaceSnapshotRestoreRequestSchema
+>;
+
+/**
  * Response payload for `POST /api/v2/workspaces/:wsId/snapshots/:snapId/restore`.
  */
 export const WorkspaceSnapshotRestoreResponseSchema = Type.Object(
@@ -333,6 +384,8 @@ export const WorkspaceSnapshotRestoreResponseSchema = Type.Object(
     workspace: WorkspaceDetailSchema,
     restoredSnapshotId: Type.String({ minLength: 1 }),
     safetySnapshotId: Type.String({ minLength: 1 }),
+    restoredFilePath: Type.Optional(Type.String({ minLength: 1 })),
+    mode: Type.Optional(WorkspaceSnapshotRestoreModeSchema),
   },
   { additionalProperties: false },
 );

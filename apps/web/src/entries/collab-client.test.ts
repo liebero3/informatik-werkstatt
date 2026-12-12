@@ -9,10 +9,18 @@ import type { VisibilitySource } from "@oide/client-core";
 import {
   CollabClient,
   CollabClientError,
+  consumeReturnLocation,
+  createInitialFollowState,
   filterIncomingCollabUpdates,
+  jumpOnceToPartner,
   MIN_PRESENCE_THROTTLE_MS,
+  pauseFollowOnManualScroll,
+  resolveFollowTargetOnPresence,
+  startFollowing,
+  stopFollowing,
   type CollabPresenceEvent,
   type CollabRemoteUpdateEvent,
+  type CollabSyncStatus,
 } from "./collab-client.js";
 
 function createJsonResponse(body: unknown, status = 200): Response {
@@ -670,5 +678,318 @@ describe("CollabClient", () => {
     expect(filterIncomingCollabUpdates(3, 6, [u1, u2])).toEqual({
       kind: "gap",
     });
+  });
+
+  it("supports handover request/respond, ephemeral sessionNote, and enriched presence via REST and SSE (#128)", async () => {
+    const sse = createMockSseStream();
+    const sentBodies: Array<{ path: string; body: unknown }> = [];
+
+    const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      const body =
+        typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : null;
+      sentBodies.push({ path, body });
+
+      if (path.endsWith("/collab/join")) {
+        return createJsonResponse({
+          workspaceId: "42",
+          role: "navigator",
+          colorSlot: 1,
+          participants: [...SAMPLE_PARTICIPANTS],
+          hasTeacherGuest: false,
+          sessionNote: "Startnotiz",
+        });
+      }
+      if (path.endsWith("/collab/handover/request")) {
+        return createJsonResponse({
+          workspaceId: "42",
+          status: "requested",
+          pendingHandover: {
+            requesterUserId: "11",
+            requesterDisplayName: "Alan Turing",
+            requestedAt: "2026-06-01T10:05:00.000Z",
+          },
+          participants: [...SAMPLE_PARTICIPANTS],
+        });
+      }
+      if (path.endsWith("/collab/handover/respond")) {
+        return createJsonResponse({
+          workspaceId: "42",
+          status: "accepted",
+          resolvedByUserId: "10",
+          newDriverUserId: "11",
+          participants: [
+            { ...SAMPLE_PARTICIPANTS[0]!, role: "navigator" },
+            { ...SAMPLE_PARTICIPANTS[1]!, role: "driver" },
+          ],
+        });
+      }
+      if (path.endsWith("/collab/note")) {
+        return createJsonResponse({
+          workspaceId: "42",
+          note: "Randfall testen",
+          updatedByUserId: "11",
+          updatedByDisplayName: "Alan Turing",
+          updatedAt: "2026-06-01T10:06:00.000Z",
+        });
+      }
+      if (path.endsWith("/collab/presence")) {
+        return createJsonResponse({ broadcast: true });
+      }
+      if (path.endsWith("/collab/leave")) {
+        return createJsonResponse({
+          workspaceId: "42",
+          left: true,
+          participants: [],
+        });
+      }
+      return createJsonResponse({}, 404);
+    });
+
+    const receivedNotes: string[] = [];
+    const receivedPresence: CollabPresenceEvent[] = [];
+    const handoverStatuses: Array<string | null> = [];
+
+    const client = new CollabClient({
+      workspaceId: "42",
+      selfUserId: "11",
+      apiFetch,
+      sseFetch: vi.fn(async () => sse.response),
+      visibilitySource: createMockVisibilitySource(false),
+      onHandoverChange: (pending) => {
+        handoverStatuses.push(pending?.requesterUserId ?? null);
+      },
+      onSessionNoteChange: (note) => {
+        receivedNotes.push(note);
+      },
+      onPresence: (event) => {
+        receivedPresence.push(event);
+      },
+    });
+
+    await client.join();
+    expect(client.getSessionNote()).toBe("Startnotiz");
+
+    await client.requestHandover();
+    expect(client.getPendingHandover()?.requesterUserId).toBe("11");
+
+    await client.respondHandover(true, "11");
+    expect(client.getPendingHandover()).toBeNull();
+    expect(client.getRole()).toBe("driver");
+
+    await client.setSessionNote("Randfall testen");
+    expect(client.getSessionNote()).toBe("Randfall testen");
+
+    client.updatePresence({
+      fileId: "7",
+      anchor: 24,
+      head: 28,
+      filePath: "Main.java",
+      line: 4,
+      column: 3,
+    });
+    const presenceCall = sentBodies.find((c) => c.path.endsWith("/collab/presence"));
+    expect(presenceCall?.body).toEqual({
+      fileId: "7",
+      anchor: 24,
+      head: 28,
+      filePath: "Main.java",
+      line: 4,
+      column: 3,
+    });
+
+    // SSE delivery for enriched presence, handover, and note
+    sse.emit(
+      "collab.presence",
+      {
+        type: "collab.presence",
+        workspaceId: "42",
+        fileId: "7",
+        userId: "10",
+        displayName: "Ada Lovelace",
+        colorSlot: 0,
+        role: "navigator",
+        anchor: 15,
+        head: 15,
+        filePath: "Helper.java",
+        line: 9,
+        column: 2,
+      },
+      "2",
+    );
+    sse.emit(
+      "collab.note",
+      {
+        type: "collab.note",
+        workspaceId: "42",
+        note: "SSE Notiz",
+        updatedByUserId: "10",
+        updatedByDisplayName: "Ada Lovelace",
+        updatedAt: "2026-06-01T10:07:00.000Z",
+      },
+      "3",
+    );
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(receivedPresence[0]?.filePath).toBe("Helper.java");
+    expect(receivedPresence[0]?.line).toBe(9);
+    expect(client.getSessionNote()).toBe("SSE Notiz");
+    expect(receivedNotes).toContain("SSE Notiz");
+    expect(handoverStatuses).toContain("11");
+
+    await client.destroy();
+    expect(client.getSessionNote()).toBe("");
+    expect(client.getPendingHandover()).toBeNull();
+  });
+
+  it("tracks sync status transitions and protects unsent local edits across transient disconnects (#128)", async () => {
+    vi.useFakeTimers();
+    const firstStream = createMockSseStream();
+    const secondStream = createMockSseStream();
+    const visibility = createMockVisibilitySource(false);
+    const syncStatuses: CollabSyncStatus[] = [];
+    let streamCalls = 0;
+    let failPushOnce = true;
+
+    const apiFetch = vi.fn(async (path: string) => {
+      if (path.endsWith("/collab/join")) {
+        return createJsonResponse({
+          workspaceId: "42",
+          role: "driver",
+          colorSlot: 0,
+          participants: [...SAMPLE_PARTICIPANTS],
+          hasTeacherGuest: false,
+        });
+      }
+      if (path.endsWith("/collab/files/7/updates")) {
+        if (failPushOnce) {
+          failPushOnce = false;
+          throw new TypeError("Network offline");
+        }
+        return createJsonResponse({
+          workspaceId: "42",
+          fileId: "7",
+          version: 2,
+          acceptedCount: 1,
+        });
+      }
+      if (path.endsWith("/collab/files/7/state")) {
+        return createJsonResponse({
+          workspaceId: "42",
+          fileId: "7",
+          version: 1,
+          content: "// server",
+          contentSha256: "b".repeat(64),
+          participants: [...SAMPLE_PARTICIPANTS],
+        });
+      }
+      return createJsonResponse({ workspaceId: "42", left: true, participants: [] });
+    });
+
+    const client = new CollabClient({
+      workspaceId: "42",
+      selfUserId: "10",
+      apiFetch,
+      sseFetch: vi.fn(async () => {
+        streamCalls += 1;
+        return streamCalls === 1 ? firstStream.response : secondStream.response;
+      }),
+      visibilitySource: visibility,
+      onSyncStatusChange: (status) => syncStatuses.push(status),
+    });
+
+    expect(client.getSyncStatus()).toBe("disconnected");
+    await client.join();
+    client.setActiveFileId("7");
+    await vi.advanceTimersByTimeAsync(10);
+    expect(client.getSyncStatus()).toBe("synced");
+
+    // Push fails offline -> local unsent edit is buffered in RAM, status moves to reconnecting
+    const localUpdate = { clientId: "c1", changes: [[0, "x"]] };
+    await expect(client.pushUpdates("7", 1, [localUpdate])).rejects.toThrow(
+      "Network offline",
+    );
+    expect(client.hasPendingLocalEdits("7")).toBe(true);
+    expect(client.getBufferedLocalUpdates("7")).toEqual([localUpdate]);
+    expect(client.getSyncStatus()).toBe("reconnecting");
+
+    // Reconnect triggers resyncing while preserving buffered local edits
+    visibility.setHidden(true);
+    await vi.advanceTimersByTimeAsync(9_500);
+    visibility.setHidden(false);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(syncStatuses).toContain("resyncing");
+    expect(client.hasPendingLocalEdits("7")).toBe(true);
+
+    // Retry push succeeds -> buffered edits cleared and status returns to synced
+    const res = await client.pushUpdates("7", 1, [localUpdate]);
+    expect(res.ok).toBe(true);
+    expect(client.hasPendingLocalEdits("7")).toBe(false);
+    expect(client.getSyncStatus()).toBe("synced");
+
+    await client.destroy();
+    expect(client.getSyncStatus()).toBe("disconnected");
+  });
+
+  it("manages voluntary FollowState without auto-jumping on mere presence (#128)", () => {
+    const partnerPresence = {
+      userId: "10",
+      fileId: "8",
+      filePath: "Helper.java",
+      line: 14,
+      column: 3,
+      anchor: 210,
+      head: 210,
+    };
+    const ownLocation = {
+      fileId: "7",
+      filePath: "Main.java",
+      line: 42,
+      anchor: 500,
+    };
+
+    // 1. Idle state NEVER jumps on presence alone
+    const initial = createInitialFollowState();
+    expect(resolveFollowTargetOnPresence(initial, partnerPresence)).toBeNull();
+
+    // 2. Explicit voluntary follow remembers returnLocation and tracks only target user
+    const following = startFollowing("10", ownLocation);
+    expect(following.mode).toBe("following");
+    expect(following.returnLocation).toEqual(ownLocation);
+    expect(resolveFollowTargetOnPresence(following, partnerPresence)).toEqual({
+      fileId: "8",
+      filePath: "Helper.java",
+      line: 14,
+      column: 3,
+      anchor: 210,
+      head: 210,
+    });
+    expect(
+      resolveFollowTargetOnPresence(following, { ...partnerPresence, userId: "99" }),
+    ).toBeNull();
+
+    // 3. Own scrolling immediately pauses follow while keeping returnLocation
+    const paused = pauseFollowOnManualScroll(following);
+    expect(paused.mode).toBe("paused");
+    expect(paused.returnLocation).toEqual(ownLocation);
+    expect(resolveFollowTargetOnPresence(paused, partnerPresence)).toBeNull();
+
+    // 4. Return jump restores own location and resets to idle
+    const returned = consumeReturnLocation(paused);
+    expect(returned.location).toEqual(ownLocation);
+    expect(returned.nextState.mode).toBe("idle");
+    expect(returned.nextState.returnLocation).toBeNull();
+
+    // 5. One-shot jump does not enable continuous follow
+    const jumped = jumpOnceToPartner(partnerPresence, ownLocation);
+    expect(jumped.nextState.mode).toBe("idle");
+    expect(jumped.nextState.returnLocation).toEqual(ownLocation);
+    expect(jumped.target.filePath).toBe("Helper.java");
+    expect(resolveFollowTargetOnPresence(jumped.nextState, partnerPresence)).toBeNull();
+
+    // 6. Explicit stop clears targetUserId while keeping returnLocation
+    const stopped = stopFollowing(following);
+    expect(stopped.mode).toBe("idle");
+    expect(stopped.targetUserId).toBeNull();
+    expect(stopped.returnLocation).toEqual(ownLocation);
   });
 });

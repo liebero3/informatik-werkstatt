@@ -1,15 +1,19 @@
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { Type } from "typebox";
 import {
+  CollabHandoverRespondRequestSchema,
   CollabJoinRequestSchema,
   CollabPresenceRequestSchema,
   CollabPushUpdatesRequestSchema,
   CollabRoleUpdateRequestSchema,
+  CollabSessionNoteRequestSchema,
   OIDE_API_PREFIX,
+  type CollabHandoverRespondRequest,
   type CollabJoinRequest,
   type CollabPresenceRequest,
   type CollabPushUpdatesRequest,
   type CollabRoleUpdateRequest,
+  type CollabSessionNoteRequest,
   type Principal,
 } from "@oide/contracts";
 import type { DatabaseManager } from "../db/database-manager.js";
@@ -552,8 +556,163 @@ export function registerCollabRoutes(
           workspaceId: wsId,
           fileId,
           userId: auth.ctx.userId,
+          isStaff: auth.ctx.isTeacherGuest,
           anchor: body.anchor,
           head: body.head,
+          ...(body.filePath !== undefined ? { filePath: body.filePath } : {}),
+          ...(body.line !== undefined ? { line: body.line } : {}),
+          ...(body.column !== undefined ? { column: body.column } : {}),
+        });
+        return reply.code(200).send(result);
+      } catch (err: unknown) {
+        return sendCollabError(reply, err);
+      }
+    },
+  );
+
+  // POST /api/v2/workspaces/:wsId/collab/handover/request
+  app.post(
+    `${OIDE_API_PREFIX}/workspaces/:wsId/collab/handover/request`,
+    {
+      config: {
+        policy: {
+          zones: ["ide", "control"],
+          auth: "user",
+        },
+      },
+    },
+    async (request, reply) => {
+      const principal = request.authContext!.principal;
+      const params = request.params as { wsId: string };
+      const wsId = parsePositiveIntId(params.wsId);
+      if (wsId === null) {
+        return reply.code(400).send({
+          code: "invalid_workspace_id",
+          message: "Invalid workspaceId",
+        });
+      }
+
+      const auth = authorizeCollabAccess(dbManager, principal, wsId);
+      if (!auth.ok) {
+        return reply.code(auth.statusCode).send({
+          code: auth.code,
+          message: auth.message,
+        });
+      }
+
+      try {
+        const result = collabAuthority.requestHandover({
+          workspaceId: wsId,
+          userId: auth.ctx.userId,
+        });
+        return reply.code(200).send(result);
+      } catch (err: unknown) {
+        return sendCollabError(reply, err);
+      }
+    },
+  );
+
+  // POST /api/v2/workspaces/:wsId/collab/handover/respond
+  app.post(
+    `${OIDE_API_PREFIX}/workspaces/:wsId/collab/handover/respond`,
+    {
+      config: {
+        policy: {
+          zones: ["ide", "control"],
+          auth: "user",
+        },
+      },
+      schema: {
+        body: CollabHandoverRespondRequestSchema,
+      },
+    },
+    async (request, reply) => {
+      const principal = request.authContext!.principal;
+      const params = request.params as { wsId: string };
+      const wsId = parsePositiveIntId(params.wsId);
+      if (wsId === null) {
+        return reply.code(400).send({
+          code: "invalid_workspace_id",
+          message: "Invalid workspaceId",
+        });
+      }
+
+      const auth = authorizeCollabAccess(dbManager, principal, wsId);
+      if (!auth.ok) {
+        return reply.code(auth.statusCode).send({
+          code: auth.code,
+          message: auth.message,
+        });
+      }
+
+      const body = request.body as CollabHandoverRespondRequest;
+      let requesterUserId: number | undefined;
+      if (body.requesterUserId !== undefined) {
+        const parsed = parsePositiveIntId(body.requesterUserId);
+        if (parsed === null) {
+          return reply.code(400).send({
+            code: "invalid_requester_user_id",
+            message: "Invalid requesterUserId",
+          });
+        }
+        requesterUserId = parsed;
+      }
+
+      try {
+        const result = collabAuthority.respondHandover({
+          workspaceId: wsId,
+          actorUserId: auth.ctx.userId,
+          isWorkspaceOwner: auth.ctx.isWorkspaceOwner,
+          isTeacherGuest: auth.ctx.isTeacherGuest,
+          accept: body.accept,
+          ...(requesterUserId !== undefined ? { requesterUserId } : {}),
+        });
+        return reply.code(200).send(result);
+      } catch (err: unknown) {
+        return sendCollabError(reply, err);
+      }
+    },
+  );
+
+  // POST /api/v2/workspaces/:wsId/collab/note
+  app.post(
+    `${OIDE_API_PREFIX}/workspaces/:wsId/collab/note`,
+    {
+      config: {
+        policy: {
+          zones: ["ide", "control"],
+          auth: "user",
+        },
+      },
+      schema: {
+        body: CollabSessionNoteRequestSchema,
+      },
+    },
+    async (request, reply) => {
+      const principal = request.authContext!.principal;
+      const params = request.params as { wsId: string };
+      const wsId = parsePositiveIntId(params.wsId);
+      if (wsId === null) {
+        return reply.code(400).send({
+          code: "invalid_workspace_id",
+          message: "Invalid workspaceId",
+        });
+      }
+
+      const auth = authorizeCollabAccess(dbManager, principal, wsId);
+      if (!auth.ok) {
+        return reply.code(auth.statusCode).send({
+          code: auth.code,
+          message: auth.message,
+        });
+      }
+
+      const body = request.body as CollabSessionNoteRequest;
+      try {
+        const result = collabAuthority.setSessionNote({
+          workspaceId: wsId,
+          userId: auth.ctx.userId,
+          note: body.note,
         });
         return reply.code(200).send(result);
       } catch (err: unknown) {

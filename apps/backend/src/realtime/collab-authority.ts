@@ -1,14 +1,18 @@
 import { createHash } from "node:crypto";
-import type {
-  CollabChangeSetJson,
-  CollabFileStateResponse,
-  CollabJoinResponse,
-  CollabLeaveResponse,
-  CollabParticipant,
-  CollabPushUpdatesResponse,
-  CollabRole,
-  CollabRoleUpdateResponse,
-  CollabSerializedUpdate,
+import {
+  COLLAB_SESSION_NOTE_MAX_LENGTH,
+  type CollabChangeSetJson,
+  type CollabFileStateResponse,
+  type CollabHandoverRequestState,
+  type CollabHandoverResponse,
+  type CollabJoinResponse,
+  type CollabLeaveResponse,
+  type CollabParticipant,
+  type CollabPushUpdatesResponse,
+  type CollabRole,
+  type CollabRoleUpdateResponse,
+  type CollabSerializedUpdate,
+  type CollabSessionNoteResponse,
 } from "@oide/contracts";
 import type { DatabaseManager } from "../db/database-manager.js";
 import type { CasBlobStore } from "../storage/cas-blob-store.js";
@@ -22,6 +26,30 @@ const MAX_HISTORY_UPDATES_PER_FILE = 500;
 const MAX_COLLAB_DOC_BYTES = 256 * 1024;
 const MAX_CHANGESET_OPS = 512;
 const MAX_CHANGESET_INSERT_BYTES = 128 * 1024;
+const MAX_PRESENCE_FILE_PATH_LENGTH = 120;
+const MAX_PRESENCE_LINE = 1_000_000;
+const MAX_PRESENCE_COLUMN = 100_000;
+// eslint-disable-next-line no-control-regex
+const COLLAB_CONTROL_CHARS_RE = /[\x00-\x1f\x7f]+/g;
+
+function sanitizeCollabText(raw: string, maxLength: number): string {
+  return raw
+    .replace(COLLAB_CONTROL_CHARS_RE, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLength);
+}
+
+function isHiddenTestConventionPath(filePath: string): boolean {
+  const segments = filePath.toLowerCase().split("/");
+  return segments.some(
+    (s) =>
+      s === "hidden_tests" ||
+      s === "hidden-tests" ||
+      s === ".hidden-tests" ||
+      s === "__hidden_tests__",
+  );
+}
 
 export class CollabError extends Error {
   readonly code: string;
@@ -212,16 +240,25 @@ interface CollabFileDoc {
   readonly pendingContributors: Set<number>;
 }
 
+interface PendingHandover {
+  readonly requesterUserId: number;
+  readonly requesterDisplayName: string;
+  readonly requestedAtMs: number;
+}
+
 interface WorkspaceCollabSession {
   readonly workspaceId: number;
   readonly participants: Map<number, ActiveParticipant>;
   readonly files: Map<number, CollabFileDoc>;
   readonly lastPresenceByUser: Map<number, number>;
+  pendingHandover: PendingHandover | null;
+  sessionNote: string;
   flushTimer: ReturnType<typeof setTimeout> | null;
 }
 
 interface WorkspaceFileRow {
   readonly id: number;
+  readonly path: string;
   readonly mime_type: string;
   readonly content_text: string;
   readonly version: number;
@@ -259,8 +296,32 @@ export interface CollabPresenceParams {
   readonly workspaceId: number;
   readonly fileId: number;
   readonly userId: number;
+  readonly isStaff?: boolean;
   readonly anchor: number;
   readonly head: number;
+  readonly filePath?: string;
+  readonly line?: number;
+  readonly column?: number;
+}
+
+export interface CollabRequestHandoverParams {
+  readonly workspaceId: number;
+  readonly userId: number;
+}
+
+export interface CollabRespondHandoverParams {
+  readonly workspaceId: number;
+  readonly actorUserId: number;
+  readonly isWorkspaceOwner: boolean;
+  readonly isTeacherGuest: boolean;
+  readonly accept: boolean;
+  readonly requesterUserId?: number;
+}
+
+export interface CollabSetSessionNoteParams {
+  readonly workspaceId: number;
+  readonly userId: number;
+  readonly note: string;
 }
 
 /**
@@ -335,6 +396,8 @@ export class CollabAuthority {
       participants: new Map<number, ActiveParticipant>(),
       files: new Map<number, CollabFileDoc>(),
       lastPresenceByUser: new Map<number, number>(),
+      pendingHandover: null,
+      sessionNote: "",
       flushTimer: null,
     };
     for (const p of dbParticipants) {
@@ -354,10 +417,25 @@ export class CollabAuthority {
       participants: new Map<number, ActiveParticipant>(),
       files: new Map<number, CollabFileDoc>(),
       lastPresenceByUser: new Map<number, number>(),
+      pendingHandover: null,
+      sessionNote: "",
       flushTimer: null,
     };
     this.sessions.set(workspaceId, session);
     return session;
+  }
+
+  private serializePendingHandover(
+    pending: PendingHandover | null,
+  ): CollabHandoverRequestState | undefined {
+    if (pending === null) {
+      return undefined;
+    }
+    return {
+      requesterUserId: String(pending.requesterUserId),
+      requesterDisplayName: pending.requesterDisplayName,
+      requestedAt: new Date(pending.requestedAtMs).toISOString(),
+    };
   }
 
   private serializeParticipantsList(
@@ -429,7 +507,7 @@ export class CollabAuthority {
     return this.dbManager.read((db) => {
       return db
         .prepare(
-          `SELECT id, mime_type, content_text, version, is_locked, is_hidden_test
+          `SELECT id, path, mime_type, content_text, version, is_locked, is_hidden_test
              FROM workspace_files
             WHERE id = ? AND workspace_id = ? AND is_folder = 0`,
         )
@@ -538,12 +616,15 @@ export class CollabAuthority {
     const existing = session.participants.get(params.userId);
     if (existing !== undefined) {
       const participants = this.serializeParticipants(session);
+      const pendingHandover = this.serializePendingHandover(session.pendingHandover);
       return {
         workspaceId: String(params.workspaceId),
         role: existing.role,
         colorSlot: existing.colorSlot,
         participants,
         hasTeacherGuest: this.hasActiveTeacherGuest(session),
+        ...(pendingHandover !== undefined ? { pendingHandover } : {}),
+        ...(session.sessionNote.length > 0 ? { sessionNote: session.sessionNote } : {}),
       };
     }
 
@@ -596,12 +677,15 @@ export class CollabAuthority {
     session.participants.set(params.userId, participant);
     this.broadcastParticipants(session);
 
+    const pendingHandover = this.serializePendingHandover(session.pendingHandover);
     return {
       workspaceId: String(params.workspaceId),
       role,
       colorSlot,
       participants: this.serializeParticipants(session),
       hasTeacherGuest: this.hasActiveTeacherGuest(session),
+      ...(pendingHandover !== undefined ? { pendingHandover } : {}),
+      ...(session.sessionNote.length > 0 ? { sessionNote: session.sessionNote } : {}),
     };
   }
 
@@ -633,6 +717,16 @@ export class CollabAuthority {
 
     const existed = session.participants.delete(userId);
     session.lastPresenceByUser.delete(userId);
+
+    if (session.pendingHandover?.requesterUserId === userId) {
+      session.pendingHandover = null;
+      this.broker.publish(`workspace:${workspaceId}`, {
+        type: "collab.handover",
+        workspaceId: String(workspaceId),
+        status: "cancelled",
+        resolvedByUserId: String(userId),
+      });
+    }
 
     this.dbManager.writeTx((db) => {
       db.prepare(
@@ -768,6 +862,7 @@ export class CollabAuthority {
     const session = this.getExistingOrHydrateSession(workspaceId);
     if (session !== null) {
       const fileDoc = this.getOrLoadFileDoc(session, fileId, isStaff);
+      const pendingHandover = this.serializePendingHandover(session.pendingHandover);
       return {
         workspaceId: String(workspaceId),
         fileId: String(fileId),
@@ -775,6 +870,8 @@ export class CollabAuthority {
         content: fileDoc.doc,
         contentSha256: sha256TextHex(fileDoc.doc),
         participants: this.serializeParticipants(session),
+        ...(pendingHandover !== undefined ? { pendingHandover } : {}),
+        ...(session.sessionNote.length > 0 ? { sessionNote: session.sessionNote } : {}),
       };
     }
 
@@ -889,8 +986,9 @@ export class CollabAuthority {
   }
 
   /**
-   * Broadcasts ephemeral cursor/selection presence over SSE, throttled to ~4 Hz
+   * Broadcasts ephemeral cursor/selection/location presence over SSE, throttled to ~4 Hz
    * per user with zero SQLite writes and zero Map allocation for non-joined callers.
+   * Never broadcasts presence for `is_hidden_test = 1` or hidden-test convention paths.
    */
   publishPresence(params: CollabPresenceParams): { readonly broadcast: boolean } {
     const session = this.getExistingOrHydrateSession(params.workspaceId);
@@ -902,6 +1000,35 @@ export class CollabAuthority {
         "Join the collaboration session before sending presence",
       );
     }
+
+    const fileRow = this.readWorkspaceFileRow(params.workspaceId, params.fileId);
+    if (fileRow !== undefined && fileRow.is_hidden_test === 1) {
+      this.assertNotHiddenTest(true, params.isStaff === true);
+    }
+
+    let safeFilePath: string | undefined;
+    if (fileRow !== undefined) {
+      if (!isHiddenTestConventionPath(fileRow.path)) {
+        safeFilePath = sanitizeCollabText(fileRow.path, MAX_PRESENCE_FILE_PATH_LENGTH);
+      }
+    } else if (params.filePath !== undefined) {
+      const sanitized = sanitizeCollabText(
+        params.filePath,
+        MAX_PRESENCE_FILE_PATH_LENGTH,
+      );
+      if (sanitized.length > 0 && !isHiddenTestConventionPath(sanitized)) {
+        safeFilePath = sanitized;
+      }
+    }
+
+    const safeLine =
+      params.line !== undefined && Number.isInteger(params.line)
+        ? Math.min(MAX_PRESENCE_LINE, Math.max(1, params.line))
+        : undefined;
+    const safeColumn =
+      params.column !== undefined && Number.isInteger(params.column)
+        ? Math.min(MAX_PRESENCE_COLUMN, Math.max(1, params.column))
+        : undefined;
 
     const nowMs = Date.now();
     const lastMs = session.lastPresenceByUser.get(params.userId) ?? 0;
@@ -920,9 +1047,250 @@ export class CollabAuthority {
       role: participant.role,
       anchor: params.anchor,
       head: params.head,
+      ...(safeFilePath !== undefined && safeFilePath.length > 0
+        ? { filePath: safeFilePath }
+        : {}),
+      ...(safeLine !== undefined ? { line: safeLine } : {}),
+      ...(safeColumn !== undefined ? { column: safeColumn } : {}),
     });
 
     return { broadcast: true };
+  }
+
+  /**
+   * Creates a pending keyboard-handover request from an active `navigator`.
+   * Security invariant: never promotes the requester without explicit confirmation
+   * by the active `driver`, workspace owner, or `teacher_guest`.
+   */
+  requestHandover(params: CollabRequestHandoverParams): CollabHandoverResponse {
+    const session = this.getExistingOrHydrateSession(params.workspaceId);
+    const participant = session?.participants.get(params.userId);
+    if (session === null || participant === undefined) {
+      throw new CollabError(
+        "collab_not_joined",
+        403,
+        "Join the collaboration session before requesting keyboard handover",
+      );
+    }
+    if (participant.role !== "navigator") {
+      throw new CollabError(
+        "collab_handover_not_needed",
+        409,
+        "Only a navigator collaborator can request keyboard handover",
+      );
+    }
+
+    const pending: PendingHandover = {
+      requesterUserId: participant.userId,
+      requesterDisplayName: participant.displayName,
+      requestedAtMs: Date.now(),
+    };
+    session.pendingHandover = pending;
+    const serialized = this.serializePendingHandover(pending)!;
+
+    this.broker.publish(`workspace:${params.workspaceId}`, {
+      type: "collab.handover",
+      workspaceId: String(params.workspaceId),
+      status: "requested",
+      request: serialized,
+    });
+
+    return {
+      workspaceId: String(params.workspaceId),
+      status: "requested",
+      pendingHandover: serialized,
+      participants: this.serializeParticipants(session),
+    };
+  }
+
+  /**
+   * Accepts or declines a pending keyboard-handover request.
+   *
+   * Security invariants:
+   * - Accepting (`accept: true`) is strictly restricted to an active `driver`,
+   *   the workspace owner, or a `teacher_guest` — a `navigator` (including the
+   *   requester) can NEVER self-promote.
+   * - Accepting atomically demotes previous student driver(s) to `navigator` and
+   *   promotes the requester to `driver` in SQLite and RAM.
+   * - Declining (`accept: false`) is allowed for active `driver`, owner, `teacher_guest`,
+   *   or the requester themselves (cancelling their own pending request).
+   */
+  respondHandover(params: CollabRespondHandoverParams): CollabHandoverResponse {
+    const session = this.getExistingOrHydrateSession(params.workspaceId);
+    if (session === null || session.pendingHandover === null) {
+      throw new CollabError(
+        "collab_no_pending_handover",
+        404,
+        "No pending keyboard handover request exists",
+      );
+    }
+
+    const pending = session.pendingHandover;
+    if (
+      params.requesterUserId !== undefined &&
+      params.requesterUserId !== pending.requesterUserId
+    ) {
+      throw new CollabError(
+        "collab_no_pending_handover",
+        404,
+        "Pending keyboard handover request does not match requesterUserId",
+      );
+    }
+
+    const actor = session.participants.get(params.actorUserId);
+    const canConfirmHandover =
+      params.isWorkspaceOwner ||
+      params.isTeacherGuest ||
+      actor?.role === "driver" ||
+      actor?.role === "teacher_guest";
+
+    if (params.accept) {
+      if (!canConfirmHandover) {
+        throw new CollabError(
+          "collab_handover_respond_forbidden",
+          403,
+          "Only the active driver, workspace owner, or course teacher can confirm a keyboard handover",
+        );
+      }
+
+      const requester = session.participants.get(pending.requesterUserId);
+      if (requester === undefined) {
+        session.pendingHandover = null;
+        throw new CollabError(
+          "collab_participant_not_found",
+          404,
+          "Requesting collaborator is no longer in the session",
+        );
+      }
+      if (requester.role === "teacher_guest") {
+        session.pendingHandover = null;
+        throw new CollabError(
+          "collab_cannot_change_teacher_role",
+          400,
+          "Cannot change role of a teacher_guest collaborator",
+        );
+      }
+
+      // Atomically swap roles in SQLite first, then update in-memory state.
+      const demotedUserIds: number[] = [];
+      for (const participant of session.participants.values()) {
+        if (
+          participant.role === "driver" &&
+          participant.userId !== requester.userId
+        ) {
+          demotedUserIds.push(participant.userId);
+        }
+      }
+
+      this.dbManager.writeTx((db) => {
+        const demoteStmt = db.prepare(
+          `UPDATE workspace_collaborators
+              SET collab_role = 'navigator'
+            WHERE workspace_id = ? AND user_id = ? AND left_at IS NULL`,
+        );
+        for (const uid of demotedUserIds) {
+          demoteStmt.run(params.workspaceId, uid);
+        }
+        db.prepare(
+          `UPDATE workspace_collaborators
+              SET collab_role = 'driver'
+            WHERE workspace_id = ? AND user_id = ? AND left_at IS NULL`,
+        ).run(params.workspaceId, requester.userId);
+      }, "collab:handover-accept");
+
+      for (const uid of demotedUserIds) {
+        const p = session.participants.get(uid);
+        if (p !== undefined) {
+          p.role = "navigator";
+        }
+      }
+      requester.role = "driver";
+      session.pendingHandover = null;
+
+      this.broadcastParticipants(session);
+      this.broker.publish(`workspace:${params.workspaceId}`, {
+        type: "collab.handover",
+        workspaceId: String(params.workspaceId),
+        status: "accepted",
+        resolvedByUserId: String(params.actorUserId),
+        newDriverUserId: String(requester.userId),
+      });
+
+      return {
+        workspaceId: String(params.workspaceId),
+        status: "accepted",
+        resolvedByUserId: String(params.actorUserId),
+        newDriverUserId: String(requester.userId),
+        participants: this.serializeParticipants(session),
+      };
+    }
+
+    // Decline or requester self-cancel
+    const isRequesterSelf = params.actorUserId === pending.requesterUserId;
+    if (!canConfirmHandover && !isRequesterSelf) {
+      throw new CollabError(
+        "collab_handover_respond_forbidden",
+        403,
+        "Not authorized to decline this keyboard handover request",
+      );
+    }
+
+    const status = !canConfirmHandover && isRequesterSelf ? "cancelled" : "declined";
+    session.pendingHandover = null;
+
+    this.broker.publish(`workspace:${params.workspaceId}`, {
+      type: "collab.handover",
+      workspaceId: String(params.workspaceId),
+      status,
+      resolvedByUserId: String(params.actorUserId),
+    });
+
+    return {
+      workspaceId: String(params.workspaceId),
+      status,
+      resolvedByUserId: String(params.actorUserId),
+      participants: this.serializeParticipants(session),
+    };
+  }
+
+  /**
+   * Updates the strictly ephemeral in-RAM session note (max 160 chars, 0 SQLite writes).
+   * Automatically cleared when the session ends or is emptied.
+   */
+  setSessionNote(params: CollabSetSessionNoteParams): CollabSessionNoteResponse {
+    const session = this.getExistingOrHydrateSession(params.workspaceId);
+    const participant = session?.participants.get(params.userId);
+    if (session === null || participant === undefined) {
+      throw new CollabError(
+        "collab_not_joined",
+        403,
+        "Join the collaboration session before updating the session note",
+      );
+    }
+
+    const sanitized = sanitizeCollabText(
+      params.note,
+      COLLAB_SESSION_NOTE_MAX_LENGTH,
+    );
+    session.sessionNote = sanitized;
+    const updatedAt = new Date().toISOString();
+
+    this.broker.publish(`workspace:${params.workspaceId}`, {
+      type: "collab.note",
+      workspaceId: String(params.workspaceId),
+      note: sanitized,
+      updatedByUserId: String(participant.userId),
+      updatedByDisplayName: participant.displayName,
+      updatedAt,
+    });
+
+    return {
+      workspaceId: String(params.workspaceId),
+      note: sanitized,
+      updatedByUserId: String(participant.userId),
+      updatedByDisplayName: participant.displayName,
+      updatedAt,
+    };
   }
 
   /**
