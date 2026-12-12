@@ -4,6 +4,14 @@ import {
   type AssignmentSummary,
   type CourseSummary,
 } from "@oide/contracts";
+import {
+  CheckIcon,
+  HistoryIcon,
+  PlayIcon,
+  StepBackIcon,
+  StepForwardIcon,
+  StopIcon,
+} from "@oide/ui";
 import { buildSubmissionsUrl } from "./speedgrader-helpers.js";
 import type { SubmissionItem } from "./SpeedGraderPanel.js";
 import {
@@ -229,33 +237,19 @@ export function OralExamPanel({
   }, [currentFile]);
 
   return (
-    <section style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          flexWrap: "wrap",
-          gap: "12px",
-        }}
-      >
+    <section class="oide-ctrl-section">
+      <div class="oide-ctrl-section-header">
         <div>
-          <h2 style={{ margin: 0 }}>5-Min.-Kurzgespräch-Cockpit</h2>
-          <div style={{ fontSize: "0.85rem", opacity: 0.75 }}>
+          <h2 class="oide-ctrl-heading">5-Min.-Kurzgespräch-Cockpit</h2>
+          <p class="oide-ctrl-subtitle">
             100 % clientseitige Code-Analyse · Keine Audioaufnahme · Protokoll direkt in der Abgabe
-          </div>
+          </p>
         </div>
 
-        <div
-          style={{
-            display: "flex",
-            gap: "8px",
-            flexWrap: "wrap",
-            alignItems: "center",
-          }}
-        >
+        <div class="oide-ctrl-toolbar">
           <select
             aria-label="Kurs für Kurzgespräch"
+            class="oide-select oide-ctrl-select"
             value={selectedCourseId}
             onChange={(e) => onSelectCourse(e.currentTarget.value)}
           >
@@ -267,6 +261,7 @@ export function OralExamPanel({
           </select>
           <select
             aria-label="Aufgabe für Kurzgespräch filtern"
+            class="oide-select oide-ctrl-select"
             value={assignmentId}
             onChange={(e) => setAssignmentId(e.currentTarget.value)}
           >
@@ -282,26 +277,15 @@ export function OralExamPanel({
             class="oide-btn"
             onClick={() => void loadSubmissions(selectedCourseId, assignmentId)}
           >
-            Aktualisieren
+            <HistoryIcon size={14} />
+            <span>Aktualisieren</span>
           </button>
         </div>
       </div>
 
       {/* Timer & Student Navigation Bar */}
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          flexWrap: "wrap",
-          gap: "12px",
-          padding: "10px 14px",
-          border: "1px solid var(--oide-border, #cbd5e1)",
-          borderRadius: "8px",
-          background: "var(--oide-surface, #f8fafc)",
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+      <div class="oide-ctrl-toolbar-bar">
+        <div class="oide-ctrl-toolbar" style={{ flex: "1 1 260px" }}>
           <button
             type="button"
             class="oide-btn"
@@ -311,12 +295,15 @@ export function OralExamPanel({
               setSelectedFileIndex(0);
             }}
           >
-            ◀ Zurück
+            <StepBackIcon size={14} />
+            <span>Zurück</span>
           </button>
           <select
             aria-label="Schülerabgabe auswählen"
+            class="oide-select oide-ctrl-select"
             value={String(selectedIndex)}
             disabled={submissions.length === 0}
+            style={{ flex: "1 1 180px", maxWidth: "360px" }}
             onChange={(e) => {
               setSelectedIndex(Number(e.currentTarget.value));
               setSelectedFileIndex(0);
@@ -342,40 +329,30 @@ export function OralExamPanel({
               setSelectedFileIndex(0);
             }}
           >
-            Weiter ▶
+            <span>Weiter</span>
+            <StepForwardIcon size={14} />
           </button>
         </div>
 
-        <div
-          aria-label="Kurzgespräch-Timer"
-          style={{ display: "flex", alignItems: "center", gap: "8px" }}
-        >
+        <div aria-label="Kurzgespräch-Timer" class="oide-ctrl-toolbar">
           <strong
             role="timer"
-            style={{
-              fontFamily: "var(--oide-font-mono, monospace)",
-              fontSize: "1.25rem",
-              padding: "4px 10px",
-              borderRadius: "6px",
-              border: `1.5px solid ${remainingSeconds <= 30 ? "#dc2626" : "var(--oide-border, #cbd5e1)"}`,
-              color: remainingSeconds <= 30 ? "#b91c1c" : "inherit",
-              background: "var(--oide-bg, #ffffff)",
-            }}
+            class={`oide-ctrl-timer${remainingSeconds <= 30 ? " oide-ctrl-timer--urgent" : ""}`}
           >
-            ⏱ {formatCountdownTimer(remainingSeconds)}
+            <HistoryIcon size={15} />
+            <span>{formatCountdownTimer(remainingSeconds)}</span>
           </strong>
           <button
             type="button"
             class={`oide-btn${timerRunning ? "" : " oide-btn--primary"}`}
-            style={{ minHeight: "44px" }}
             onClick={() => setTimerRunning((prev) => !prev)}
           >
-            {timerRunning ? "Pause" : "Start"}
+            {timerRunning ? <StopIcon size={14} /> : <PlayIcon size={14} />}
+            <span>{timerRunning ? "Pause" : "Start"}</span>
           </button>
           <button
             type="button"
             class="oide-btn"
-            style={{ minHeight: "44px" }}
             onClick={() => {
               setTimerRunning(false);
               setRemainingSeconds(ORAL_EXAM_DEFAULT_SECONDS);
@@ -387,47 +364,21 @@ export function OralExamPanel({
       </div>
 
       {loading ? (
-        <p>Abgaben werden geladen…</p>
+        <div class="oide-ctrl-empty">Abgaben werden geladen…</div>
       ) : current === null ? (
-        <p style={{ opacity: 0.8 }}>
+        <div class="oide-ctrl-empty">
           Noch keine Abgaben für den ausgewählten Kurs/Filter vorhanden.
-        </p>
+        </div>
       ) : (
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "minmax(0, 1.15fr) minmax(0, 1fr)",
-            gap: "16px",
-            alignItems: "start",
-          }}
-        >
+        <div class="oide-ctrl-split-code">
           {/* Left: Student Code with Line Numbers */}
-          <div
-            style={{
-              border: "1px solid var(--oide-border, #cbd5e1)",
-              borderRadius: "8px",
-              overflow: "hidden",
-              display: "flex",
-              flexDirection: "column",
-            }}
-          >
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                gap: "8px",
-                padding: "8px 12px",
-                borderBottom: "1px solid var(--oide-border, #cbd5e1)",
-                background: "var(--oide-surface, #f8fafc)",
-                flexWrap: "wrap",
-              }}
-            >
-              <strong>
+          <div class="oide-ctrl-card oide-ctrl-card--flush">
+            <div class="oide-ctrl-card-header">
+              <strong style={{ fontSize: "13.5px" }}>
                 {current.studentLabel} · {current.assignmentTitle} ({current.moduleKind})
               </strong>
               {current.files.length > 1 ? (
-                <div style={{ display: "flex", gap: "4px", flexWrap: "wrap" }}>
+                <div class="oide-ctrl-toolbar">
                   {current.files.map((f, idx) => (
                     <button
                       key={f.id}
@@ -440,39 +391,21 @@ export function OralExamPanel({
                   ))}
                 </div>
               ) : currentFile !== null ? (
-                <code style={{ fontSize: "0.85rem" }}>{currentFile.path}</code>
+                <code style={{ fontSize: "12.5px", color: "var(--oide-fg-muted)" }}>
+                  {currentFile.path}
+                </code>
               ) : null}
             </div>
 
-            <div
-              style={{
-                maxHeight: "520px",
-                overflow: "auto",
-                padding: "10px 12px",
-                fontFamily: "var(--oide-font-mono, monospace)",
-                fontSize: "0.85rem",
-                lineHeight: 1.5,
-                background: "var(--oide-bg, #ffffff)",
-              }}
-            >
+            <div class="oide-ctrl-code oide-ctrl-code--flush">
               {currentFile === null ? (
-                <p style={{ margin: 0, opacity: 0.75 }}>Keine Dateien in dieser Abgabe.</p>
+                <p style={{ margin: 0, color: "var(--oide-fg-muted)" }}>
+                  Keine Dateien in dieser Abgabe.
+                </p>
               ) : (
                 numberedLines.map((line, idx) => (
-                  <div
-                    key={idx}
-                    style={{ display: "flex", gap: "12px", whiteSpace: "pre" }}
-                  >
-                    <span
-                      style={{
-                        minWidth: "32px",
-                        textAlign: "right",
-                        opacity: 0.5,
-                        userSelect: "none",
-                      }}
-                    >
-                      {idx + 1}
-                    </span>
+                  <div key={idx} class="oide-ctrl-code-line">
+                    <span class="oide-ctrl-code-ln">{idx + 1}</span>
                     <span>{line}</span>
                   </div>
                 ))
@@ -481,49 +414,24 @@ export function OralExamPanel({
           </div>
 
           {/* Right: Generated Questions + 1-Tap Rubric + Protocol Form */}
-          <form
-            onSubmit={(e) => void handleSaveProtocol(e)}
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              gap: "14px",
-              padding: "14px",
-              border: "1px solid var(--oide-border, #cbd5e1)",
-              borderRadius: "8px",
-              background: "var(--oide-surface, #f8fafc)",
-            }}
-          >
+          <form onSubmit={(e) => void handleSaveProtocol(e)} class="oide-ctrl-card">
             <div>
-              <h3 style={{ margin: "0 0 8px 0", fontSize: "1rem" }}>
+              <h3 class="oide-ctrl-subheading" style={{ marginBottom: "10px" }}>
                 Verständnisfragen aus dem Schülercode ({questions.length})
               </h3>
-              <ul
-                style={{
-                  listStyle: "none",
-                  padding: 0,
-                  margin: 0,
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "8px",
-                }}
-              >
+              <ul class="oide-ctrl-list">
                 {questions.map((q) => {
                   const checked = checkedQuestionIds.includes(q.id);
                   return (
                     <li
                       key={q.id}
-                      style={{
-                        padding: "8px 10px",
-                        borderRadius: "6px",
-                        border: `1px solid ${checked ? "#009E73" : "var(--oide-border, #cbd5e1)"}`,
-                        background: checked ? "#ECFDF5" : "var(--oide-bg, #ffffff)",
-                      }}
+                      class={`oide-ctrl-question${checked ? " oide-ctrl-question--checked" : ""}`}
                     >
                       <label
                         style={{
                           display: "flex",
                           alignItems: "flex-start",
-                          gap: "8px",
+                          gap: "10px",
                           cursor: "pointer",
                         }}
                       >
@@ -534,11 +442,11 @@ export function OralExamPanel({
                           style={{ marginTop: "3px" }}
                         />
                         <span>
-                          <strong style={{ fontSize: "0.85rem" }}>
+                          <strong style={{ fontSize: "12.5px", color: "var(--oide-fg)" }}>
                             {q.labelDe}
                             {q.filePath !== undefined ? ` · ${q.filePath}` : ""}
                           </strong>
-                          <div style={{ fontSize: "0.9rem", marginTop: "2px" }}>
+                          <div style={{ fontSize: "13.5px", marginTop: "2px", lineHeight: 1.45 }}>
                             {q.questionDe}
                           </div>
                         </span>
@@ -550,13 +458,20 @@ export function OralExamPanel({
             </div>
 
             <div>
-              <strong style={{ display: "block", marginBottom: "6px", fontSize: "0.9rem" }}>
+              <strong
+                style={{
+                  display: "block",
+                  marginBottom: "8px",
+                  fontSize: "13px",
+                  color: "var(--oide-fg)",
+                }}
+              >
                 Gesamteinschätzung (1-Tap)
               </strong>
               <div
                 role="group"
                 aria-label="Bewertungsstufe Kurzgespräch"
-                style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}
+                class="oide-ctrl-toolbar"
               >
                 {ORAL_RUBRIC_OPTIONS.map((opt) => (
                   <button
@@ -564,7 +479,6 @@ export function OralExamPanel({
                     type="button"
                     class={`oide-btn${rubric === opt.id ? " oide-btn--primary" : ""}`}
                     aria-pressed={rubric === opt.id}
-                    style={{ minHeight: "44px" }}
                     onClick={() => setRubric(opt.id)}
                   >
                     {opt.labelDe}
@@ -573,21 +487,15 @@ export function OralExamPanel({
               </div>
             </div>
 
-            <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-              <strong style={{ fontSize: "0.9rem" }}>Kurze Notiz (optional)</strong>
+            <label style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+              <strong style={{ fontSize: "13px" }}>Kurze Notiz (optional)</strong>
               <textarea
                 rows={3}
                 maxLength={2000}
+                class="oide-ctrl-textarea"
                 placeholder="z. B. Nächster Schritt: Leerfall bei Queue sichern, Terminierung sicher erklärt…"
                 value={notes}
                 onInput={(e) => setNotes(e.currentTarget.value)}
-                style={{
-                  width: "100%",
-                  padding: "8px",
-                  borderRadius: "6px",
-                  border: "1px solid var(--oide-border, #cbd5e1)",
-                  fontFamily: "inherit",
-                }}
               />
             </label>
 
@@ -595,9 +503,9 @@ export function OralExamPanel({
               type="submit"
               class="oide-btn oide-btn--primary"
               disabled={saving}
-              style={{ minHeight: "44px" }}
             >
-              {saving ? "Speichert…" : "Kurzgespräch-Protokoll speichern"}
+              <CheckIcon size={14} />
+              <span>{saving ? "Speichert…" : "Kurzgespräch-Protokoll speichern"}</span>
             </button>
           </form>
         </div>

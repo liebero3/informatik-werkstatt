@@ -6,6 +6,7 @@ import {
   type ExamLifecycleState,
   type ModuleKind,
 } from "@oide/contracts";
+import { DownloadIcon } from "@oide/ui";
 
 export interface ExamListItem {
   readonly id: string;
@@ -45,7 +46,10 @@ const MODULE_OPTIONS: readonly { readonly id: ModuleKind; readonly label: string
 ];
 
 const NEXT_STATE_ACTIONS: Readonly<
-  Record<ExamLifecycleState, readonly { readonly target: ExamLifecycleState; readonly label: string; readonly confirm?: boolean }[]>
+  Record<
+    ExamLifecycleState,
+    readonly { readonly target: ExamLifecycleState; readonly label: string; readonly confirm?: boolean }[]
+  >
 > = {
   preparing: [
     { target: "running", label: "Starten (Freigeben)" },
@@ -253,19 +257,18 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
   };
 
   return (
-    <section style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          flexWrap: "wrap",
-          gap: "8px",
-        }}
-      >
-        <h2 style={{ margin: 0 }}>Prüfungs- &amp; Klausur-Steuerung</h2>
+    <section class="oide-ctrl-section">
+      <div class="oide-ctrl-section-header">
+        <div>
+          <h2 class="oide-ctrl-heading">Prüfungs- &amp; Klausur-Steuerung</h2>
+          <p class="oide-ctrl-subtitle">
+            Prüfungen anlegen, Lebenszyklus steuern und signierte Ed25519-Archive exportieren.
+          </p>
+        </div>
+
         <select
           aria-label="Kurs für Prüfungen"
+          class="oide-select oide-ctrl-select"
           value={selectedCourseId}
           onChange={(e) => onSelectCourse(e.currentTarget.value)}
         >
@@ -277,129 +280,118 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
         </select>
       </div>
 
-      <form
-        onSubmit={(e) => void handleCreateExam(e)}
-        style={{
-          border: "1px solid var(--oide-border)",
-          borderRadius: "6px",
-          padding: "14px",
-          display: "grid",
-          gridTemplateColumns: "1fr 1fr",
-          gap: "10px",
-        }}
-      >
-        <input
-          type="text"
-          placeholder="Prüfungstitel (z. B. Q1 Klausur 1 — Warteschlangen)"
-          value={title}
-          onInput={(e) => setTitle(e.currentTarget.value)}
-          style={{ gridColumn: "1 / -1" }}
-        />
-
-        <select
-          aria-label="Prüfungsmodul"
-          value={moduleKind}
-          onChange={(e) => setModuleKind(e.currentTarget.value as ModuleKind)}
-        >
-          {MODULE_OPTIONS.map((m) => (
-            <option key={m.id} value={m.id}>
-              {m.label}
-            </option>
-          ))}
-        </select>
-
-        <div style={{ display: "flex", gap: "8px" }}>
-          <select
-            aria-label="Prüfungsmodus"
-            value={examMode}
-            onChange={(e) =>
-              setExamMode(e.currentTarget.value as "test" | "klausur")
-            }
-            style={{ flex: 1 }}
-          >
-            <option value="klausur">Klausur (Löschschutz + Ed25519-ZIP)</option>
-            <option value="test">Kompetenztest / Änderungsaufgabe</option>
-          </select>
+      <form onSubmit={(e) => void handleCreateExam(e)} class="oide-ctrl-card">
+        <h3 class="oide-ctrl-subheading">Neue Prüfung anlegen</h3>
+        <div class="oide-ctrl-form-grid">
           <input
-            type="number"
-            min="1"
-            max="360"
-            aria-label="Dauer in Minuten"
-            value={durationMinutes}
-            onInput={(e) => setDurationMinutes(e.currentTarget.value)}
-            style={{ width: "90px" }}
+            type="text"
+            class="oide-ctrl-input oide-ctrl-form-full"
+            placeholder="Prüfungstitel (z. B. Q1 Klausur 1 — Warteschlangen)"
+            value={title}
+            onInput={(e) => setTitle(e.currentTarget.value)}
           />
-        </div>
 
-        <select
-          aria-label="Quellmodus"
-          value={sourceMode}
-          onChange={(e) =>
-            setSourceMode(
-              e.currentTarget.value as "template" | "student_workspace",
-            )
-          }
-        >
-          <option value="template">Standard-Vorlage (Template)</option>
-          <option value="student_workspace">
-            10-Min.-Änderungsaufgabe (eigener Schüler-Workspace)
-          </option>
-        </select>
-
-        {sourceMode === "student_workspace" ? (
           <select
-            aria-label="Quell-Aufgabe für Änderungsaufgabe"
-            value={sourceAssignmentSlug}
-            onChange={(e) => setSourceAssignmentSlug(e.currentTarget.value)}
+            aria-label="Prüfungsmodul"
+            class="oide-select oide-ctrl-select"
+            value={moduleKind}
+            onChange={(e) => setModuleKind(e.currentTarget.value as ModuleKind)}
           >
-            <option value="">Quell-Aufgabe wählen…</option>
-            {assignments.map((a) => (
-              <option key={a.id} value={a.slug}>
-                {a.title} ({a.slug})
+            {MODULE_OPTIONS.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.label}
               </option>
             ))}
           </select>
-        ) : (
-          <div />
-        )}
 
-        <button
-          type="submit"
-          class="oide-btn oide-btn--primary"
-          style={{ gridColumn: "1 / -1", minHeight: "44px" }}
-          disabled={selectedCourseId.length === 0}
-        >
-          Prüfung anlegen
-        </button>
+          <div class="oide-ctrl-row-nowrap">
+            <select
+              aria-label="Prüfungsmodus"
+              class="oide-select oide-ctrl-select"
+              value={examMode}
+              onChange={(e) =>
+                setExamMode(e.currentTarget.value as "test" | "klausur")
+              }
+              style={{ flex: "1 1 auto" }}
+            >
+              <option value="klausur">Klausur (Löschschutz + Ed25519-ZIP)</option>
+              <option value="test">Kompetenztest / Änderungsaufgabe</option>
+            </select>
+            <input
+              type="number"
+              min="1"
+              max="360"
+              aria-label="Dauer in Minuten"
+              class="oide-ctrl-input"
+              value={durationMinutes}
+              onInput={(e) => setDurationMinutes(e.currentTarget.value)}
+              style={{ width: "86px", flexShrink: 0 }}
+            />
+          </div>
+
+          <select
+            aria-label="Quellmodus"
+            class="oide-select oide-ctrl-select"
+            value={sourceMode}
+            onChange={(e) =>
+              setSourceMode(
+                e.currentTarget.value as "template" | "student_workspace",
+              )
+            }
+          >
+            <option value="template">Standard-Vorlage (Template)</option>
+            <option value="student_workspace">
+              10-Min.-Änderungsaufgabe (eigener Schüler-Workspace)
+            </option>
+          </select>
+
+          {sourceMode === "student_workspace" ? (
+            <select
+              aria-label="Quell-Aufgabe für Änderungsaufgabe"
+              class="oide-select oide-ctrl-select"
+              value={sourceAssignmentSlug}
+              onChange={(e) => setSourceAssignmentSlug(e.currentTarget.value)}
+            >
+              <option value="">Quell-Aufgabe wählen…</option>
+              {assignments.map((a) => (
+                <option key={a.id} value={a.slug}>
+                  {a.title} ({a.slug})
+                </option>
+              ))}
+            </select>
+          ) : (
+            <div />
+          )}
+
+          <button
+            type="submit"
+            class="oide-btn oide-btn--primary oide-ctrl-form-full"
+            disabled={selectedCourseId.length === 0}
+          >
+            Prüfung anlegen
+          </button>
+        </div>
       </form>
 
-      <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+      <div class="oide-ctrl-list">
         {exams.length === 0 ? (
-          <p>Keine Prüfungen in diesem Kurs vorhanden.</p>
+          <div class="oide-ctrl-empty">
+            Keine Prüfungen in diesem Kurs vorhanden.
+          </div>
         ) : (
           exams.map((exam) => {
             const actions = NEXT_STATE_ACTIONS[exam.state] ?? [];
             const isBusy = busyExamId === exam.id;
             return (
-              <div
-                key={exam.id}
-                style={{
-                  border: "1px solid var(--oide-border)",
-                  borderRadius: "6px",
-                  padding: "12px",
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  flexWrap: "wrap",
-                  gap: "12px",
-                }}
-              >
-                <div>
-                  <strong>{exam.title}</strong>{" "}
-                  <span>
-                    ({exam.moduleKind} · {exam.examMode} · {exam.durationMinutes} Min.)
-                  </span>
-                  <div style={{ fontSize: "0.88rem", marginTop: "4px" }}>
+              <div key={exam.id} class="oide-ctrl-list-item">
+                <div style={{ minWidth: 0, flex: "1 1 260px" }}>
+                  <div class="oide-ctrl-row">
+                    <strong>{exam.title}</strong>
+                    <span class="oide-ctrl-badge">{exam.moduleKind}</span>
+                    <span class="oide-ctrl-badge">{exam.examMode}</span>
+                    <span class="oide-ctrl-badge">{exam.durationMinutes} Min.</span>
+                  </div>
+                  <div class="oide-ctrl-subtitle" style={{ marginTop: "6px" }}>
                     Status: <code>{exam.state}</code>
                     {exam.startCode !== undefined ? (
                       <>
@@ -418,7 +410,7 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
                   </div>
                 </div>
 
-                <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                <div class="oide-ctrl-toolbar">
                   {actions.map((act) => (
                     <button
                       key={act.target}
@@ -442,7 +434,8 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
                     disabled={isBusy}
                     onClick={() => void handleDownloadArchive(exam)}
                   >
-                    Ed25519-Klausur-ZIP herunterladen
+                    <DownloadIcon size={14} />
+                    <span>Ed25519-Klausur-ZIP herunterladen</span>
                   </button>
                 </div>
               </div>

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
 import { OIDE_API_PREFIX, type CourseSummary } from "@oide/contracts";
+import { CheckIcon, HistoryIcon } from "@oide/ui";
 
 export type HelpTopicTag =
   | "syntax"
@@ -155,32 +156,22 @@ export function HelpQueuePanel({
   };
 
   return (
-    <section
-      aria-label="Ruhige Live-Hilfe-Queue"
-      style={{ display: "flex", flexDirection: "column", gap: "16px" }}
-    >
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          flexWrap: "wrap",
-          gap: "8px",
-        }}
-      >
+    <section aria-label="Ruhige Live-Hilfe-Queue" class="oide-ctrl-section">
+      <div class="oide-ctrl-section-header">
         <div>
-          <h2 style={{ margin: 0 }}>Ruhige Live-Hilfe-Queue</h2>
-          <p style={{ margin: "4px 0 0 0", fontSize: "0.85rem", opacity: 0.8 }}>
-            Reihenfolge nach Meldung (FIFO) · Kurzlebig im RAM (keine Langzeit-Statistik über Meldungen).
+          <h2 class="oide-ctrl-heading">Ruhige Live-Hilfe-Queue</h2>
+          <p class="oide-ctrl-subtitle">
+            Reihenfolge nach Meldung (FIFO) · Kurzlebig im RAM (keine Langzeit-Statistik über
+            Meldungen).
           </p>
         </div>
 
-        <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+        <div class="oide-ctrl-toolbar">
           <select
             aria-label="Kurs für Live-Hilfe"
+            class="oide-select oide-ctrl-select"
             value={selectedCourseId}
             onChange={(e) => onSelectCourse(e.currentTarget.value)}
-            style={{ minHeight: "44px", padding: "0 10px" }}
           >
             {courses.map((c) => (
               <option key={c.id} value={c.id}>
@@ -191,11 +182,11 @@ export function HelpQueuePanel({
           <button
             type="button"
             class="oide-btn"
-            style={{ minHeight: "44px" }}
             disabled={loading || selectedCourseId.length === 0}
             onClick={() => void loadQueue(selectedCourseId)}
           >
-            {loading ? "Lädt…" : "↻ Aktualisieren"}
+            <HistoryIcon size={14} />
+            <span>{loading ? "Lädt…" : "Aktualisieren"}</span>
           </button>
         </div>
       </div>
@@ -204,42 +195,19 @@ export function HelpQueuePanel({
         <div
           role="alert"
           aria-live="polite"
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            gap: "8px",
-            padding: "14px 16px",
-            borderRadius: "8px",
-            border: "2px solid #D55E00",
-            background: "#FFF4E5",
-            color: "#5C2600",
-          }}
+          class="oide-ctrl-banner oide-ctrl-banner--warning"
         >
-          <strong style={{ fontSize: "1rem" }}>
-            ▲ Sammel-Hinweis-Alarm ({clusterAlerts.length})
+          <strong style={{ fontSize: "14px" }}>
+            Sammel-Hinweis ({clusterAlerts.length})
           </strong>
           {clusterAlerts.map((alert) => (
             <div
               key={alert.topicTag}
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                gap: "12px",
-                flexWrap: "wrap",
-              }}
+              class="oide-ctrl-row"
+              style={{ justifyContent: "space-between" }}
             >
               <span>{alert.messageDe}</span>
-              <span
-                style={{
-                  fontWeight: 700,
-                  padding: "2px 10px",
-                  borderRadius: "999px",
-                  background: "#E69F00",
-                  color: "#1F1300",
-                  fontSize: "0.85rem",
-                }}
-              >
+              <span class="oide-ctrl-badge oide-ctrl-badge--warning">
                 {alert.count}× {TOPIC_LABELS_DE[alert.topicTag]}
               </span>
             </div>
@@ -248,94 +216,59 @@ export function HelpQueuePanel({
       ) : null}
 
       {selectedCourseId.length === 0 ? (
-        <p style={{ margin: 0 }}>Bitte zuerst einen Kurs auswählen.</p>
+        <div class="oide-ctrl-empty">Bitte zuerst einen Kurs auswählen.</div>
       ) : requests.length === 0 ? (
-        <div
-          style={{
-            padding: "20px",
-            border: "1px dashed var(--oide-border)",
-            borderRadius: "8px",
-            textAlign: "center",
-            opacity: 0.85,
-          }}
-        >
+        <div class="oide-ctrl-empty">
           Aktuell keine offenen Hilfe-Anfragen in diesem Kurs.
         </div>
       ) : (
-        <ol
-          style={{
-            listStyle: "none",
-            padding: 0,
-            margin: 0,
-            display: "flex",
-            flexDirection: "column",
-            gap: "10px",
-          }}
-        >
+        <ol class="oide-ctrl-list">
           {requests.map((entry, idx) => {
             const isClaimed = entry.status === "claimed";
             return (
               <li
                 key={entry.id}
-                style={{
-                  padding: "12px 14px",
-                  borderRadius: "8px",
-                  border: `1.5px solid ${isClaimed ? "#0072B2" : "var(--oide-border)"}`,
-                  background: isClaimed ? "#F0F8FF" : "var(--oide-surface, #fff)",
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  gap: "12px",
-                  flexWrap: "wrap",
-                }}
+                class={`oide-ctrl-list-item${isClaimed ? " oide-ctrl-list-item--accent" : ""}`}
               >
-                <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: "4px", minWidth: 0, flex: "1 1 240px" }}>
+                  <div class="oide-ctrl-row">
                     <strong>
                       #{idx + 1} · {entry.studentDisplayName}
                     </strong>
-                    <span
-                      style={{
-                        padding: "2px 8px",
-                        borderRadius: "999px",
-                        background: "#0072B2",
-                        color: "#FFFFFF",
-                        fontSize: "0.8rem",
-                        fontWeight: 600,
-                      }}
-                    >
+                    <span class="oide-ctrl-badge oide-ctrl-badge--accent">
                       {TOPIC_LABELS_DE[entry.topicTag]}
                     </span>
                     <span
-                      style={{
-                        padding: "2px 8px",
-                        borderRadius: "999px",
-                        background: isClaimed ? "#009E73" : "#E69F00",
-                        color: isClaimed ? "#FFFFFF" : "#1F1300",
-                        fontSize: "0.8rem",
-                        fontWeight: 600,
-                      }}
+                      class={`oide-ctrl-badge ${isClaimed ? "oide-ctrl-badge--success" : "oide-ctrl-badge--warning"}`}
                     >
+                      <span
+                        class={`oide-ctrl-dot ${isClaimed ? "oide-ctrl-dot--success" : "oide-ctrl-dot--warning"}`}
+                      />
                       {isClaimed
-                        ? `● Übernommen${entry.claimedByDisplayName ? ` (${entry.claimedByDisplayName})` : ""}`
-                        : "○ Wartet"}
+                        ? `Übernommen${entry.claimedByDisplayName ? ` (${entry.claimedByDisplayName})` : ""}`
+                        : "Wartet"}
                     </span>
                   </div>
                   {entry.note !== undefined && entry.note.length > 0 ? (
-                    <div style={{ fontSize: "0.9rem" }}>{entry.note}</div>
+                    <div style={{ fontSize: "13.5px", color: "var(--oide-fg)" }}>
+                      {entry.note}
+                    </div>
                   ) : null}
-                  <div style={{ fontSize: "0.8rem", opacity: 0.75 }}>
-                    Gemeldet: {new Date(entry.createdAt).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" })}
+                  <div class="oide-ctrl-subtitle" style={{ margin: 0, fontSize: "12px" }}>
+                    Gemeldet:{" "}
+                    {new Date(entry.createdAt).toLocaleTimeString("de-DE", {
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    })}
                     {entry.workspaceId !== undefined ? ` · Workspace #${entry.workspaceId}` : ""}
                   </div>
                 </div>
 
-                <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+                <div class="oide-ctrl-toolbar">
                   {!isClaimed ? (
                     <button
                       type="button"
                       class="oide-btn oide-btn--primary"
-                      style={{ minHeight: "44px" }}
                       disabled={busyId === entry.id}
                       onClick={() => void handleUpdateStatus(entry.id, "claimed")}
                     >
@@ -345,11 +278,11 @@ export function HelpQueuePanel({
                   <button
                     type="button"
                     class="oide-btn"
-                    style={{ minHeight: "44px" }}
                     disabled={busyId === entry.id}
                     onClick={() => void handleUpdateStatus(entry.id, "resolved")}
                   >
-                    ✓ Erledigt
+                    <CheckIcon size={14} />
+                    <span>Erledigt</span>
                   </button>
                 </div>
               </li>
