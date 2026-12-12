@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ThemeId } from "@oide/contracts";
 import type { CommandBatchPacket, SourceAnchor } from "@oide/contracts/stage-protocol";
 import {
@@ -12,22 +12,24 @@ import {
   StageIcon,
   StepBackIcon,
   StepForwardIcon,
+  StopIcon,
   TerminalIcon,
   type CodeEditorApi,
   type EditorDiagnostic,
 } from "@oide/ui";
 import { StageViewport } from "../stage/StageViewport.js";
 import {
+  formatElapsedDe,
+  PythonExecWorkerClient,
+  RUNNING_UI_DELAY_MS,
+} from "../workers/index.js";
+import {
   PYTHON_STARTER_EXAMPLES,
   hasPythonOptOut,
   type PythonStarterExampleId,
 } from "./examples.js";
 import type { PythonDiagnostic } from "./lexer.js";
-import {
-  runPython,
-  type PythonExitStatus,
-  type PythonTraceFrame,
-} from "./vm.js";
+import type { PythonExitStatus, PythonTraceFrame } from "./vm.js";
 
 export type PythonPanelTab = "stage" | "console" | "variables" | "timetravel";
 
@@ -45,19 +47,25 @@ export interface PythonWorkspaceViewProps {
 }
 
 export interface PythonConsoleNotice {
-  readonly kind: "idle" | "empty_ok" | "stage_only" | "timetravel_empty" | "no_output";
+  readonly kind: "idle" | "empty_ok" | "stage_only" | "timetravel_empty" | "no_output" | "cancelled";
   readonly message: string;
   readonly hint?: string;
 }
 
 export function resolvePythonConsoleNotice(input: {
-  readonly exitStatus: PythonExitStatus | "idle";
+  readonly exitStatus: PythonExitStatus | "idle" | "cancelled";
   readonly displayedStdout: string;
   readonly hasDiagnostics: boolean;
   readonly hasStageOutput: boolean;
   readonly inTimeTravelFrame: boolean;
   readonly examMode: boolean;
 }): PythonConsoleNotice | null {
+  if (input.exitStatus === "cancelled") {
+    return {
+      kind: "cancelled",
+      message: "Ausführung abgebrochen.",
+    };
+  }
   if (input.displayedStdout.length > 0) {
     return null;
   }
@@ -95,10 +103,12 @@ export function resolvePythonConsoleNotice(input: {
   };
 }
 
-function exitStatusLabelDe(status: PythonExitStatus | "idle"): string {
+function exitStatusLabelDe(status: PythonExitStatus | "idle" | "cancelled"): string {
   switch (status) {
     case "idle":
       return "Bereit";
+    case "cancelled":
+      return "Abgebrochen";
     case "ok":
       return "Erfolgreich beendet";
     case "syntax_error":
@@ -135,13 +145,63 @@ export function PythonWorkspaceView({
   const [selectedExample, setSelectedExample] = useState<string>("");
   const [stdout, setStdout] = useState<string>("");
   const [diagnostics, setDiagnostics] = useState<readonly PythonDiagnostic[]>([]);
-  const [exitStatus, setExitStatus] = useState<PythonExitStatus | "idle">("idle");
+  const [exitStatus, setExitStatus] = useState<PythonExitStatus | "idle" | "cancelled">("idle");
   const [stepsExecuted, setStepsExecuted] = useState<number>(0);
   const [stagePackets, setStagePackets] = useState<readonly CommandBatchPacket[]>([]);
   const [traceFrames, setTraceFrames] = useState<readonly PythonTraceFrame[]>([]);
   const [traceIndex, setTraceIndex] = useState<number>(-1);
   const [finalLocals, setFinalLocals] = useState<Readonly<Record<string, string>>>({});
   const [selectedAnchor, setSelectedAnchor] = useState<SourceAnchor | null>(null);
+
+  const [isRunning, setIsRunning] = useState<boolean>(false);
+  const [showRunningUi, setShowRunningUi] = useState<boolean>(false);
+  const [elapsedMs, setElapsedMs] = useState<number>(0);
+
+  const execClientRef = useRef<PythonExecWorkerClient | null>(null);
+  const activeRunTokenRef = useRef<number>(0);
+  if (execClientRef.current === null) {
+    execClientRef.current = new PythonExecWorkerClient();
+  }
+
+  useEffect(() => {
+    return () => {
+      activeRunTokenRef.current += 1;
+      execClientRef.current?.dispose();
+    };
+  }, []);
+
+  // Delayed non-flicker running indicator (150ms threshold + 100ms elapsed ticker).
+  useEffect(() => {
+    if (!isRunning) {
+      setShowRunningUi(false);
+      setElapsedMs(0);
+      return;
+    }
+    const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const delayTimer = setTimeout(() => {
+      setShowRunningUi(true);
+      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+      setElapsedMs(Math.max(0, now - startedAt));
+    }, RUNNING_UI_DELAY_MS);
+    const tickTimer = setInterval(() => {
+      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+      setElapsedMs(Math.max(0, now - startedAt));
+    }, 100);
+    return () => {
+      clearTimeout(delayTimer);
+      clearInterval(tickTimer);
+    };
+  }, [isRunning]);
+
+  // Cancel any in-flight execution immediately if the workspace becomes readOnly (e.g. exam freeze).
+  useEffect(() => {
+    if (readOnly && isRunning) {
+      activeRunTokenRef.current += 1;
+      execClientRef.current?.cancel();
+      setIsRunning(false);
+      setExitStatus("cancelled");
+    }
+  }, [isRunning, readOnly]);
   const editorApiRef = useRef<CodeEditorApi | null>(null);
   const handleEditorReady = useCallback(
     (api: CodeEditorApi) => {
@@ -165,31 +225,72 @@ export function PythonWorkspaceView({
 
   const optOutActive = useMemo(() => hasPythonOptOut(value), [value]);
 
+  const handleStopRun = useCallback(() => {
+    activeRunTokenRef.current += 1;
+    execClientRef.current?.cancel();
+    setIsRunning(false);
+    setExitStatus("cancelled");
+    setActiveTab("console");
+  }, []);
+
   const executePython = useCallback((sourceToRun: string, traceMode: boolean) => {
-    const res = runPython(sourceToRun, { trace: traceMode, fileName: "main.py" });
-    setExitStatus(res.exitStatus);
-    setStdout(res.stdout);
-    setDiagnostics(res.diagnostics);
-    setStepsExecuted(res.stepsExecuted);
-    setStagePackets(res.stagePackets);
-    setFinalLocals(res.finalLocals);
-    setSelectedAnchor(null);
+    const client = execClientRef.current;
+    if (!client) return;
 
-    if (traceMode && res.trace.length > 0) {
-      setTraceFrames(res.trace);
-      setTraceIndex(res.trace.length - 1);
-    } else {
-      setTraceFrames([]);
-      setTraceIndex(-1);
-    }
+    const runToken = ++activeRunTokenRef.current;
+    setIsRunning(true);
 
-    if (res.diagnostics.length > 0) {
-      setActiveTab("console");
-    } else if (res.stagePackets.length > 0) {
-      setActiveTab("stage");
-    } else {
-      setActiveTab("console");
-    }
+    void client
+      .run({ source: sourceToRun, trace: traceMode, fileName: "main.py" })
+      .then((outcome) => {
+        if (activeRunTokenRef.current !== runToken) {
+          return;
+        }
+        setIsRunning(false);
+
+        if (outcome.status === "cancelled") {
+          setExitStatus("cancelled");
+          return;
+        }
+        if (outcome.status === "error") {
+          setExitStatus("runtime_error");
+          setDiagnostics([
+            {
+              severity: "error",
+              line: 1,
+              col: 1,
+              messageDe: outcome.message,
+            },
+          ]);
+          setActiveTab("console");
+          return;
+        }
+
+        const res = outcome.value;
+        setExitStatus(res.exitStatus);
+        setStdout(res.stdout);
+        setDiagnostics(res.diagnostics);
+        setStepsExecuted(res.stepsExecuted);
+        setStagePackets(res.stagePackets);
+        setFinalLocals(res.finalLocals);
+        setSelectedAnchor(null);
+
+        if (traceMode && res.trace.length > 0) {
+          setTraceFrames(res.trace);
+          setTraceIndex(res.trace.length - 1);
+        } else {
+          setTraceFrames([]);
+          setTraceIndex(-1);
+        }
+
+        if (res.diagnostics.length > 0) {
+          setActiveTab("console");
+        } else if (res.stagePackets.length > 0) {
+          setActiveTab("stage");
+        } else {
+          setActiveTab("console");
+        }
+      });
   }, []);
 
   const activeFrame: PythonTraceFrame | null =
@@ -201,12 +302,19 @@ export function PythonWorkspaceView({
   const localEntries = Object.entries(displayedLocals);
 
   const hasAlert =
-    exitStatus !== "idle" && exitStatus !== "ok";
+    exitStatus !== "idle" && exitStatus !== "ok" && exitStatus !== "cancelled";
 
   const runTooltip = useMemo(() => formatRunTooltipDe("Ausführen"), []);
   const handleRunFast = useCallback(() => {
     executePython(value, false);
   }, [executePython, value]);
+  const handleRunOrStop = useCallback(() => {
+    if (isRunning) {
+      handleStopRun();
+    } else {
+      handleRunFast();
+    }
+  }, [handleRunFast, handleStopRun, isRunning]);
 
   const consoleNotice = useMemo(
     () =>
@@ -224,9 +332,15 @@ export function PythonWorkspaceView({
   return (
     <div
       onKeyDown={(e) => {
+        if (e.key === "Escape" && isRunning) {
+          e.preventDefault();
+          handleStopRun();
+          return;
+        }
         if (isRunShortcutEvent(e)) {
           e.preventDefault();
-          handleRunFast();
+          if (e.repeat) return;
+          handleRunOrStop();
         }
       }}
       style={{
@@ -257,19 +371,34 @@ export function PythonWorkspaceView({
           maxWidth: "100%",
         }}
       >
-        <button
-          type="button"
-          class="oide-btn oide-btn--compact oide-btn--primary"
-          title={runTooltip}
-          aria-keyshortcuts={RUN_SHORTCUT_ARIA}
-          onClick={handleRunFast}
-        >
-          <PlayIcon size={13} />
-          <span>Ausführen</span>
-        </button>
+        {showRunningUi ? (
+          <button
+            type="button"
+            class="oide-btn oide-btn--compact oide-btn--danger"
+            title="Ausführung stoppen (Esc)"
+            aria-label="Ausführung stoppen"
+            onClick={handleStopRun}
+          >
+            <StopIcon size={13} />
+            <span>Stopp</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            class="oide-btn oide-btn--compact oide-btn--primary"
+            title={runTooltip}
+            aria-keyshortcuts={RUN_SHORTCUT_ARIA}
+            disabled={isRunning}
+            onClick={handleRunFast}
+          >
+            <PlayIcon size={13} />
+            <span>Ausführen</span>
+          </button>
+        )}
         <button
           type="button"
           class="oide-btn oide-btn--compact"
+          disabled={isRunning}
           onClick={() => executePython(value, true)}
         >
           <HistoryIcon size={13} />
@@ -325,16 +454,39 @@ export function PythonWorkspaceView({
         ) : null}
 
         <span
+          role={showRunningUi ? "status" : undefined}
+          aria-live={showRunningUi ? "polite" : undefined}
           style={{
             marginLeft: "auto",
+            display: "inline-flex",
+            alignItems: "center",
+            gap: "6px",
             fontSize: "12px",
             color: "var(--oide-fg-muted)",
+            fontVariantNumeric: "tabular-nums",
             whiteSpace: "nowrap",
             flexShrink: 0,
           }}
         >
-          {exitStatusLabelDe(exitStatus)}
-          {showVmMetrics && stepsExecuted > 0 ? ` · ${stepsExecuted} Schritte` : ""}
+          {showRunningUi ? (
+            <>
+              <span
+                aria-hidden="true"
+                style={{
+                  width: "7px",
+                  height: "7px",
+                  borderRadius: "999px",
+                  background: "var(--oide-accent)",
+                }}
+              />
+              <span>Läuft… {formatElapsedDe(elapsedMs)}</span>
+            </>
+          ) : (
+            <>
+              {exitStatusLabelDe(exitStatus)}
+              {showVmMetrics && stepsExecuted > 0 ? ` · ${stepsExecuted} Schritte` : ""}
+            </>
+          )}
         </span>
       </div>
 
@@ -502,7 +654,7 @@ export function PythonWorkspaceView({
             {...(fontSizePx !== undefined ? { fontSizePx } : {})}
             {...(wordWrap !== undefined ? { wordWrap } : {})}
             {...(tabSize !== undefined ? { tabSize } : {})}
-            onRunShortcut={handleRunFast}
+            onRunShortcut={handleRunOrStop}
             onChange={(next) => onChange?.(next)}
             onEditorReady={handleEditorReady}
           />

@@ -103,7 +103,9 @@ describe("apps/web 4-zone Vite 8 build output", () => {
   it("emits hidden sourcemaps (.map files exist without public sourceMappingURL comments)", () => {
     const assetFiles = readdirSync(ASSETS_DIR);
     const jsFiles = assetFiles.filter((f) => f.endsWith(".js"));
-    const appJsFiles = jsFiles.filter((f) => !f.startsWith("modulepreload-polyfill-"));
+    const appJsFiles = jsFiles.filter(
+      (f) => !f.startsWith("modulepreload-polyfill-") && !f.startsWith("rolldown-runtime-"),
+    );
     const mapFiles = new Set(assetFiles.filter((f) => f.endsWith(".js.map")));
 
     expect(appJsFiles.length).toBeGreaterThanOrEqual(4);
@@ -114,6 +116,28 @@ describe("apps/web 4-zone Vite 8 build output", () => {
     for (const jsFile of jsFiles) {
       const content = readFileSync(join(ASSETS_DIR, jsFile), "utf8");
       expect(content).not.toContain("//# sourceMappingURL=");
+    }
+  });
+
+  it("emits Zone-1 module worker chunks (java-exec, python-exec, java-lsp) without referencing them in Zone 2/3/4", () => {
+    const assetFiles = readdirSync(ASSETS_DIR);
+    for (const workerPrefix of [
+      "java-exec.worker-",
+      "python-exec.worker-",
+      "java-lsp.worker-",
+    ]) {
+      const workerChunks = assetFiles.filter(
+        (f) => f.startsWith(workerPrefix) && f.endsWith(".js"),
+      );
+      expect(
+        workerChunks.length,
+        `expected at least one ${workerPrefix}*.js chunk in dist/assets`,
+      ).toBeGreaterThanOrEqual(1);
+    }
+
+    for (const nonIdeHtml of ["control.html", "embed.html", "sandbox.html"]) {
+      const html = readFileSync(join(DIST_DIR, nonIdeHtml), "utf8");
+      expect(html).not.toContain(".worker-");
     }
   });
 

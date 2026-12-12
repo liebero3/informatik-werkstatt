@@ -158,6 +158,7 @@ describe("ZoneFirewall, RoutePolicy Boot-Assertion & Security Headers", () => {
     const ideCsp = String(ideRes.headers["content-security-policy"] ?? "");
     expect(ideCsp).not.toContain("unsafe-eval");
     expect(ideCsp).toContain("script-src 'self'");
+    expect(ideCsp).toContain("worker-src 'self'");
     expect(ideCsp).toContain("frame-ancestors 'self' https://lms.test.local");
     expect(ideRes.headers["cross-origin-opener-policy"]).toBeUndefined();
     expect(ideRes.headers["cross-origin-embedder-policy"]).toBeUndefined();
@@ -177,7 +178,10 @@ describe("ZoneFirewall, RoutePolicy Boot-Assertion & Security Headers", () => {
       controlRes.headers["content-security-policy"] ?? "",
     );
     expect(controlCsp).toContain("frame-ancestors 'none'");
+    expect(controlCsp).toContain("worker-src 'none'");
     expect(controlCsp).not.toContain("unsafe-eval");
+    expect(controlRes.headers["cross-origin-opener-policy"]).toBeUndefined();
+    expect(controlRes.headers["cross-origin-embedder-policy"]).toBeUndefined();
 
     // Zone 3 (embed)
     const embedRes = await backend.app.inject({
@@ -187,6 +191,9 @@ describe("ZoneFirewall, RoutePolicy Boot-Assertion & Security Headers", () => {
     });
     const embedCsp = String(embedRes.headers["content-security-policy"] ?? "");
     expect(embedCsp).toContain("frame-ancestors https://docs.test.local");
+    expect(embedCsp).toContain("worker-src 'none'");
+    expect(embedRes.headers["cross-origin-opener-policy"]).toBeUndefined();
+    expect(embedRes.headers["cross-origin-embedder-policy"]).toBeUndefined();
 
     // Zone 4 (sandbox)
     const sandboxRes = await backend.app.inject({
@@ -200,6 +207,9 @@ describe("ZoneFirewall, RoutePolicy Boot-Assertion & Security Headers", () => {
     expect(sandboxCsp).toContain(
       `frame-ancestors ${config.ideOrigin} ${config.embedOrigin}`,
     );
+    expect(sandboxCsp).toContain("worker-src 'none'");
+    expect(sandboxRes.headers["cross-origin-opener-policy"]).toBeUndefined();
+    expect(sandboxRes.headers["cross-origin-embedder-policy"]).toBeUndefined();
   });
 
   it("flips /health/ready to 503 immediately when shutdownCoordinator is draining", async () => {
@@ -369,6 +379,7 @@ describe("ZoneFirewall, RoutePolicy Boot-Assertion & Security Headers", () => {
       expect(appRes.body).toContain("<title>IDE</title>");
       const appCsp = String(appRes.headers["content-security-policy"] ?? "");
       expect(appCsp).not.toContain("unsafe-eval");
+      expect(appCsp).toContain("worker-src 'self'");
       expect(appCsp).toContain(`frame-ancestors 'self' ${origin}`);
       expect(appRes.headers["cross-origin-opener-policy"]).toBeUndefined();
       expect(appRes.headers["cross-origin-embedder-policy"]).toBeUndefined();
@@ -383,6 +394,7 @@ describe("ZoneFirewall, RoutePolicy Boot-Assertion & Security Headers", () => {
       expect(cockpitRes.body).toContain("<title>CONTROL</title>");
       const cockpitCsp = String(cockpitRes.headers["content-security-policy"] ?? "");
       expect(cockpitCsp).toContain("frame-ancestors 'none'");
+      expect(cockpitCsp).toContain("worker-src 'none'");
       expect(cockpitCsp).not.toContain("unsafe-eval");
 
       // Zone 3 (embed): GET /e/sql
@@ -396,6 +408,7 @@ describe("ZoneFirewall, RoutePolicy Boot-Assertion & Security Headers", () => {
       expect(embedPageRes.headers["set-cookie"]).toBeUndefined();
       const embedPageCsp = String(embedPageRes.headers["content-security-policy"] ?? "");
       expect(embedPageCsp).toContain(`frame-ancestors 'self' ${origin}`);
+      expect(embedPageCsp).toContain("worker-src 'none'");
       expect(embedPageCsp).not.toContain("unsafe-eval");
       expect(embedPageRes.headers["cross-origin-opener-policy"]).toBeUndefined();
       expect(embedPageRes.headers["cross-origin-embedder-policy"]).toBeUndefined();
@@ -435,6 +448,7 @@ describe("ZoneFirewall, RoutePolicy Boot-Assertion & Security Headers", () => {
       expect(sandboxRes.headers["set-cookie"]).toBeUndefined();
       const sandboxCsp = String(sandboxRes.headers["content-security-policy"] ?? "");
       expect(sandboxCsp).toContain(`frame-ancestors 'self' ${origin}`);
+      expect(sandboxCsp).toContain("worker-src 'none'");
       expect(sandboxCsp).not.toContain("unsafe-eval");
       expect(sandboxRes.headers["cross-origin-opener-policy"]).toBeUndefined();
       expect(sandboxRes.headers["cross-origin-embedder-policy"]).toBeUndefined();

@@ -1,0 +1,204 @@
+/**
+ * Versioned message protocol for Zone-1 Module Web Workers (`@oide/edu-modules`).
+ *
+ * All messages carry a monotonic `requestId` so stale or cancelled responses are
+ * strictly ignored. Strictly zero `SharedArrayBuffer`, zero `eval`, 100% structured-cloneable.
+ */
+
+import type { CommandBatchPacket } from "@oide/contracts/stage-protocol";
+import type { CompilationUnitMode, Diagnostic, QuickFix } from "@oide/java-engine/contracts";
+import type { JavaExecutionExitStatus } from "@oide/java-engine/compiler";
+import type { JUnitRunReport } from "@oide/java-engine/stdlib";
+import type { VmTrap } from "@oide/java-engine/vm";
+import type { PythonRunResult } from "../python/vm.js";
+
+export const WORKER_PROTOCOL_VERSION = 1 as const;
+
+/** Delay (ms) before switching "Ausführen" to "Stopp" so fast runs never flicker. */
+export const RUNNING_UI_DELAY_MS = 150 as const;
+
+/** Formats elapsed execution milliseconds in calm German notation (e.g. `2,4 s`). */
+export function formatElapsedDe(elapsedMs: number): string {
+  const tenths = Math.round(Math.max(0, elapsedMs) / 100);
+  const seconds = tenths / 10;
+  return `${seconds.toFixed(1).replace(".", ",")} s`;
+}
+
+export interface WorkerMessageBase {
+  readonly version: typeof WORKER_PROTOCOL_VERSION;
+  readonly requestId: number;
+}
+
+// --- Java Execution Worker Protocol ---
+
+export interface JavaExecRunRequest extends WorkerMessageBase {
+  readonly kind: "java:run";
+  readonly source: string;
+  readonly compilationMode?: CompilationUnitMode;
+  readonly stepBudget?: number;
+}
+
+export interface JavaExecJUnitRequest extends WorkerMessageBase {
+  readonly kind: "java:junit";
+  readonly source: string;
+  readonly compilationMode?: CompilationUnitMode;
+}
+
+export type JavaExecRequest = JavaExecRunRequest | JavaExecJUnitRequest;
+
+export interface JavaExecRunPayload {
+  readonly compiled: boolean;
+  readonly diagnostics: readonly Diagnostic[];
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly exitStatus: JavaExecutionExitStatus;
+  readonly trap?: VmTrap;
+  readonly stepsExecuted: number;
+  readonly stagePackets: readonly CommandBatchPacket[];
+  readonly hasStageOutput: boolean;
+}
+
+export interface JavaExecRunResponse extends WorkerMessageBase {
+  readonly kind: "java:run:result";
+  readonly result: JavaExecRunPayload;
+}
+
+export interface JavaExecJUnitResponse extends WorkerMessageBase {
+  readonly kind: "java:junit:result";
+  readonly report: JUnitRunReport;
+}
+
+export interface WorkerErrorResponse extends WorkerMessageBase {
+  readonly kind: "error";
+  readonly message: string;
+}
+
+export type JavaExecResponse =
+  | JavaExecRunResponse
+  | JavaExecJUnitResponse
+  | WorkerErrorResponse;
+
+// --- Python Execution Worker Protocol ---
+
+export interface PythonExecRunRequest extends WorkerMessageBase {
+  readonly kind: "python:run";
+  readonly source: string;
+  readonly trace?: boolean;
+  readonly fileName?: string;
+  readonly maxSteps?: number;
+}
+
+export type PythonExecRequest = PythonExecRunRequest;
+
+export interface PythonExecRunResponse extends WorkerMessageBase {
+  readonly kind: "python:run:result";
+  readonly result: PythonRunResult;
+}
+
+export type PythonExecResponse = PythonExecRunResponse | WorkerErrorResponse;
+
+// --- Java Language Service (LSP) Worker Protocol ---
+
+export interface JavaLspAnalyzeRequest extends WorkerMessageBase {
+  readonly kind: "java-lsp:analyze";
+  readonly uri: string;
+  readonly source: string;
+  readonly examMode?: boolean;
+}
+
+export interface JavaLspValidateQuickFixRequest extends WorkerMessageBase {
+  readonly kind: "java-lsp:validate-quick-fix";
+  readonly uri: string;
+  readonly source: string;
+  readonly fixId: string;
+  readonly examMode?: boolean;
+}
+
+export type JavaLspRequest =
+  | JavaLspAnalyzeRequest
+  | JavaLspValidateQuickFixRequest;
+
+export interface JavaLspAnalyzePayload {
+  readonly uri: string;
+  readonly source: string;
+  readonly diagnostics: readonly Diagnostic[];
+  readonly quickFixes: readonly QuickFix[];
+  readonly inlayHintsCount: number;
+}
+
+export interface JavaLspAnalyzeResponse extends WorkerMessageBase {
+  readonly kind: "java-lsp:analyze:result";
+  readonly result: JavaLspAnalyzePayload;
+}
+
+export interface JavaLspValidateQuickFixResponse extends WorkerMessageBase {
+  readonly kind: "java-lsp:validate-quick-fix:result";
+  readonly fix: QuickFix | null;
+}
+
+export type JavaLspResponse =
+  | JavaLspAnalyzeResponse
+  | JavaLspValidateQuickFixResponse
+  | WorkerErrorResponse;
+
+// --- Client Call Outcome ---
+
+export type WorkerCallResult<T> =
+  | { readonly status: "ok"; readonly value: T }
+  | { readonly status: "cancelled" }
+  | { readonly status: "error"; readonly message: string };
+
+// --- Minimal Worker & Scope Interfaces (DOM-lib compatible, 0 `any`) ---
+
+export interface WorkerLike {
+  postMessage(message: unknown, transfer?: Transferable[]): void;
+  terminate(): void;
+  addEventListener(type: "message", listener: (event: MessageEvent<unknown>) => void): void;
+  addEventListener(type: "error", listener: (event: Event) => void): void;
+  removeEventListener(type: "message", listener: (event: MessageEvent<unknown>) => void): void;
+  removeEventListener(type: "error", listener: (event: Event) => void): void;
+}
+
+export interface DedicatedWorkerScopeLike {
+  addEventListener(type: "message", listener: (event: MessageEvent<unknown>) => void): void;
+  postMessage(message: unknown, transfer?: Transferable[]): void;
+}
+
+/**
+ * Collects unique `ArrayBuffer` instances from `CommandBatchPacket[]` for zero-copy
+ * `postMessage` transfer without triggering `DataCloneError` on duplicate buffers.
+ */
+export function collectStagePacketTransferables(
+  packets: readonly CommandBatchPacket[],
+): Transferable[] {
+  const seen = new Set<ArrayBuffer>();
+  for (const packet of packets) {
+    if (packet.ops.buffer instanceof ArrayBuffer) {
+      seen.add(packet.ops.buffer);
+    }
+    if (packet.floats.buffer instanceof ArrayBuffer) {
+      seen.add(packet.floats.buffer);
+    }
+    if (packet.rasters !== undefined) {
+      for (const raster of packet.rasters) {
+        if (raster instanceof ArrayBuffer) {
+          seen.add(raster);
+        }
+      }
+    }
+  }
+  return Array.from(seen);
+}
+
+/**
+ * Returns `true` when executing inside a dedicated Web Worker global scope
+ * (no `window`, has `postMessage` and `addEventListener`).
+ */
+export function isDedicatedWorkerGlobalScope(): boolean {
+  return (
+    typeof window === "undefined" &&
+    typeof globalThis !== "undefined" &&
+    typeof (globalThis as { postMessage?: unknown }).postMessage === "function" &&
+    typeof (globalThis as { addEventListener?: unknown }).addEventListener === "function"
+  );
+}

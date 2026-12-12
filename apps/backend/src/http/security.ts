@@ -317,10 +317,15 @@ export function buildCspHeader(zone: ZoneId, config: BackendConfig): string {
     }
   }
 
+  // Only Zone 1 (IDE) may spawn same-origin module Web Workers.
+  // Zone 2 (Control), Zone 3 (Embed), and Zone 4 (Sandbox) strictly forbid workers.
+  const workerSrc = zone === "ide" ? "'self'" : "'none'";
+
   // Strictly ZERO 'unsafe-eval' and ZERO COOP/COEP.
   return [
     "default-src 'self'",
     "script-src 'self'",
+    `worker-src ${workerSrc}`,
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: blob:",
     "font-src 'self'",
