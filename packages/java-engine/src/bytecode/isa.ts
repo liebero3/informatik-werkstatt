@@ -66,6 +66,9 @@ export const OpCode = {
   DNEG: 44,
   I2D: 45,
   D2I: 46,
+  DREM: 47,
+  L2D: 48,
+  D2L: 49,
 
   // Fused comparisons & jumps
   JMP: 50,
@@ -79,6 +82,8 @@ export const OpCode = {
   JMP_REF_NE: 58,
   JMP_DLT: 59,
   JMP_DLE: 60,
+  LCMP: 61,
+  DCMP: 62,
 
   // Heap objects & arrays
   NEW_OBJ: 70,
@@ -94,6 +99,7 @@ export const OpCode = {
   DASTORE: 80,
   AALOAD: 81,
   AASTORE: 82,
+  GET_CLASS_ID: 83,
 
   // Functions & host calls
   CALL: 90,
@@ -609,10 +615,13 @@ export function verifyProgram(program: CompiledProgram): VerificationResult {
         case OpCode.DNEG:
         case OpCode.I2D:
         case OpCode.D2I:
+        case OpCode.L2D:
+        case OpCode.D2L:
         case OpCode.NEW_INT_ARRAY:
         case OpCode.NEW_DOUBLE_ARRAY:
         case OpCode.NEW_REF_ARRAY:
         case OpCode.ARRAY_LEN:
+        case OpCode.GET_CLASS_ID:
           checkReg(pc, a, "a");
           checkReg(pc, b, "b");
           break;
@@ -655,6 +664,9 @@ export function verifyProgram(program: CompiledProgram): VerificationResult {
         case OpCode.DSUB:
         case OpCode.DMUL:
         case OpCode.DDIV:
+        case OpCode.DREM:
+        case OpCode.LCMP:
+        case OpCode.DCMP:
         case OpCode.IALOAD:
         case OpCode.IASTORE:
         case OpCode.DALOAD:

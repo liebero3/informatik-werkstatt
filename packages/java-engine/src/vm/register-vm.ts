@@ -23,6 +23,9 @@ import {
 const INT32_MIN = -2147483648;
 const INT32_MAX = 2147483647;
 const INT64_MIN = -(1n << 63n);
+const INT64_MAX = (1n << 63n) - 1n;
+const INT64_MIN_FLOAT = -9223372036854775808;
+const INT64_MAX_FLOAT = 9223372036854775808;
 
 // Compile-time literal mirrors of `OpCode` so V8/JSC always emits an O(1) jump
 // table for the hot dispatch `switch` (even under Vitest SSR module transforms).
@@ -59,6 +62,9 @@ const OP_DDIV = 43;
 const OP_DNEG = 44;
 const OP_I2D = 45;
 const OP_D2I = 46;
+const OP_DREM = 47;
+const OP_L2D = 48;
+const OP_D2L = 49;
 const OP_JMP = 50;
 const OP_JMP_IF_ZERO = 51;
 const OP_JMP_IF_NZ = 52;
@@ -70,6 +76,8 @@ const OP_JMP_REF_EQ = 57;
 const OP_JMP_REF_NE = 58;
 const OP_JMP_DLT = 59;
 const OP_JMP_DLE = 60;
+const OP_LCMP = 61;
+const OP_DCMP = 62;
 const OP_NEW_OBJ = 70;
 const OP_GET_FIELD = 71;
 const OP_SET_FIELD = 72;
@@ -83,6 +91,7 @@ const OP_DALOAD = 79;
 const OP_DASTORE = 80;
 const OP_AALOAD = 81;
 const OP_AASTORE = 82;
+const OP_GET_CLASS_ID = 83;
 const OP_CALL = 90;
 const OP_RET = 91;
 const OP_RET_VOID = 92;
@@ -111,8 +120,10 @@ export type VmYieldKind = (typeof VmYield)[keyof typeof VmYield];
 export const VmTrapKind = {
   NullPointerException: "NullPointerException",
   ArrayIndexOutOfBoundsException: "ArrayIndexOutOfBoundsException",
+  StringIndexOutOfBoundsException: "StringIndexOutOfBoundsException",
   NegativeArraySizeException: "NegativeArraySizeException",
   ArithmeticException: "ArithmeticException",
+  ClassCastException: "ClassCastException",
   StackOverflowError: "StackOverflowError",
   OutOfMemoryError: "OutOfMemoryError",
   InvalidFieldAccess: "InvalidFieldAccess",
@@ -158,7 +169,8 @@ export type HostCallReturn =
   | { readonly kind: "int"; readonly value: number }
   | { readonly kind: "long"; readonly value: bigint }
   | { readonly kind: "double"; readonly value: number }
-  | { readonly kind: "ref"; readonly value: ObjId };
+  | { readonly kind: "ref"; readonly value: ObjId }
+  | { readonly kind: "trap"; readonly trapKind: VmTrapKindValue; readonly message: string };
 
 export type HostFunction = (ctx: HostCallContext) => HostCallReturn;
 
@@ -689,6 +701,10 @@ export class RegisterVm {
       this.inHostCall = false;
     }
 
+    if (ret.kind === "trap") {
+      return this.makeTrap(ret.trapKind, ret.message, fnId, pc);
+    }
+
     if (ret.kind !== "void") {
       if (recordDeltaStep > 0) {
         this.deltaRing.recordReg(
@@ -1123,6 +1139,42 @@ export class RegisterVm {
           break;
         }
 
+        case OP_DREM: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          regsNum[dst] =
+            regsNum[regBase + ((instr >>> 16) & 0xff)]! % regsNum[regBase + (instr >>> 24)]!;
+          regsTag[dst] = TAG_DOUBLE;
+          pc += 1;
+          break;
+        }
+
+        case OP_L2D: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          regsNum[dst] = Number(regsLong[regBase + ((instr >>> 16) & 0xff)]!);
+          regsTag[dst] = TAG_DOUBLE;
+          pc += 1;
+          break;
+        }
+
+        case OP_D2L: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          const v = regsNum[regBase + ((instr >>> 16) & 0xff)]!;
+          let out: bigint;
+          if (Number.isNaN(v)) {
+            out = 0n;
+          } else if (v <= INT64_MIN_FLOAT) {
+            out = INT64_MIN;
+          } else if (v >= INT64_MAX_FLOAT) {
+            out = INT64_MAX;
+          } else {
+            out = BigInt(Math.trunc(v));
+          }
+          regsLong[dst] = out;
+          regsTag[dst] = TAG_LONG;
+          pc += 1;
+          break;
+        }
+
         // --- Fused comparisons & jumps ---
         case OP_JMP:
           pc = (pc + (instr >> 8)) | 0;
@@ -1205,6 +1257,27 @@ export class RegisterVm {
               ? (pc + (instr >> 24)) | 0
               : pc + 1;
           break;
+
+        case OP_LCMP: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          const lhs = regsLong[regBase + ((instr >>> 16) & 0xff)]!;
+          const rhs = regsLong[regBase + (instr >>> 24)]!;
+          regsNum[dst] = lhs < rhs ? -1 : lhs > rhs ? 1 : 0;
+          regsTag[dst] = TAG_INT;
+          pc += 1;
+          break;
+        }
+
+        case OP_DCMP: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          const lhs = regsNum[regBase + ((instr >>> 16) & 0xff)]!;
+          const rhs = regsNum[regBase + (instr >>> 24)]!;
+          regsNum[dst] =
+            Number.isNaN(lhs) || Number.isNaN(rhs) ? 2 : lhs < rhs ? -1 : lhs > rhs ? 1 : 0;
+          regsTag[dst] = TAG_INT;
+          pc += 1;
+          break;
+        }
 
         // --- Heap objects & arrays ---
         case OP_NEW_OBJ: {
@@ -1518,6 +1591,19 @@ export class RegisterVm {
             );
           }
           rec.data[idx] = val;
+          pc += 1;
+          break;
+        }
+
+        case OP_GET_CLASS_ID: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          const objId = regsNum[regBase + ((instr >>> 16) & 0xff)]! | 0;
+          const rec = heap.get(objId);
+          if (rec === null || rec.kind !== REC_OBJECT) {
+            return failTrap(VmTrapKind.NullPointerException, "Cannot invoke method on null reference");
+          }
+          regsNum[dst] = rec.classId;
+          regsTag[dst] = TAG_INT;
           pc += 1;
           break;
         }
@@ -2099,6 +2185,41 @@ export class RegisterVm {
           break;
         }
 
+        case OP_DREM: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          recordRegBeforeWrite(stepSeq, dst);
+          regsNum[dst] =
+            regsNum[regBase + ((instr >>> 16) & 0xff)]! % regsNum[regBase + (instr >>> 24)]!;
+          regsTag[dst] = TAG_DOUBLE;
+          this.pc += 1;
+          break;
+        }
+
+        case OP_L2D: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          recordRegBeforeWrite(stepSeq, dst);
+          regsNum[dst] = Number(regsLong[regBase + ((instr >>> 16) & 0xff)]!);
+          regsTag[dst] = TAG_DOUBLE;
+          this.pc += 1;
+          break;
+        }
+
+        case OP_D2L: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          recordRegBeforeWrite(stepSeq, dst);
+          const v = regsNum[regBase + ((instr >>> 16) & 0xff)]!;
+          regsLong[dst] = Number.isNaN(v)
+            ? 0n
+            : v <= INT64_MIN_FLOAT
+              ? INT64_MIN
+              : v >= INT64_MAX_FLOAT
+                ? INT64_MAX
+                : BigInt(Math.trunc(v));
+          regsTag[dst] = TAG_LONG;
+          this.pc += 1;
+          break;
+        }
+
         case OP_JMP:
           this.pc = (this.pc + (instr >> 8)) | 0;
           break;
@@ -2180,6 +2301,29 @@ export class RegisterVm {
               ? (this.pc + (instr >> 24)) | 0
               : this.pc + 1;
           break;
+
+        case OP_LCMP: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          recordRegBeforeWrite(stepSeq, dst);
+          const lhs = regsLong[regBase + ((instr >>> 16) & 0xff)]!;
+          const rhs = regsLong[regBase + (instr >>> 24)]!;
+          regsNum[dst] = lhs < rhs ? -1 : lhs > rhs ? 1 : 0;
+          regsTag[dst] = TAG_INT;
+          this.pc += 1;
+          break;
+        }
+
+        case OP_DCMP: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          recordRegBeforeWrite(stepSeq, dst);
+          const lhs = regsNum[regBase + ((instr >>> 16) & 0xff)]!;
+          const rhs = regsNum[regBase + (instr >>> 24)]!;
+          regsNum[dst] =
+            Number.isNaN(lhs) || Number.isNaN(rhs) ? 2 : lhs < rhs ? -1 : lhs > rhs ? 1 : 0;
+          regsTag[dst] = TAG_INT;
+          this.pc += 1;
+          break;
+        }
 
         case OP_NEW_OBJ: {
           if (heap.shouldCollect()) {
@@ -2480,6 +2624,20 @@ export class RegisterVm {
           }
           delta.recordRefElem(stepSeq, objId, idx, rec.data[idx]!);
           rec.data[idx] = val;
+          this.pc += 1;
+          break;
+        }
+
+        case OP_GET_CLASS_ID: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          const objId = regsNum[regBase + ((instr >>> 16) & 0xff)]! | 0;
+          const rec = heap.get(objId);
+          if (rec === null || rec.kind !== REC_OBJECT) {
+            return failTrap(VmTrapKind.NullPointerException, "Cannot invoke method on null reference");
+          }
+          recordRegBeforeWrite(stepSeq, dst);
+          regsNum[dst] = rec.classId;
+          regsTag[dst] = TAG_INT;
           this.pc += 1;
           break;
         }

@@ -1,0 +1,541 @@
+/**
+ * Pure Leaf Host Runtime Intrinsics for compiled Java bytecode (`@oide/java-engine/compiler`).
+ *
+ * Iron rule: No host intrinsic EVER synchronously re-enters Java bytecode.
+ * Zero external dependencies, zero DOM types, zero `node:*` imports.
+ */
+
+import {
+  FieldKind,
+  type ClassDescriptor,
+} from "../bytecode/isa.js";
+import {
+  buildClassLayouts,
+  HeapRecordKind,
+  NULL_OBJ_ID,
+  VmTrapKind,
+  type ClassLayout,
+  type HostCallContext,
+  type HostCallReturn,
+  type HostFunction,
+  type ObjId,
+} from "../vm/index.js";
+
+export const STRING_CLASS_ID = 0;
+export const STATICS_CLASS_ID = 1;
+
+export const HostId = {
+  STR_CONST: 0,
+  STR_CONCAT: 1,
+  TO_STR_INT: 2,
+  TO_STR_LONG: 3,
+  TO_STR_DOUBLE: 4,
+  TO_STR_BOOL: 5,
+  TO_STR_CHAR: 6,
+  TO_STR_OBJ: 7,
+  PRINT_STR: 8,
+  PRINTLN_EMPTY: 9,
+  STR_LENGTH: 10,
+  STR_CHAR_AT: 11,
+  STR_SUBSTRING1: 12,
+  STR_SUBSTRING2: 13,
+  STR_EQUALS: 14,
+  STR_INDEX_OF1: 15,
+  STR_INDEX_OF2: 16,
+  STR_TO_UPPER: 17,
+  STR_TO_LOWER: 18,
+  STR_TRIM: 19,
+  STR_CONTAINS: 20,
+  STR_STARTS_WITH: 21,
+  STR_ENDS_WITH: 22,
+  STR_IS_EMPTY: 23,
+  STR_COMPARE_TO: 24,
+  STR_REPLACE: 25,
+  MATH_ABS_INT: 26,
+  MATH_ABS_LONG: 27,
+  MATH_ABS_DOUBLE: 28,
+  MATH_MIN_INT: 29,
+  MATH_MIN_LONG: 30,
+  MATH_MIN_DOUBLE: 31,
+  MATH_MAX_INT: 32,
+  MATH_MAX_LONG: 33,
+  MATH_MAX_DOUBLE: 34,
+  MATH_SQRT: 35,
+  MATH_POW: 36,
+  MATH_FLOOR: 37,
+  MATH_CEIL: 38,
+  MATH_ROUND: 39,
+  MATH_SIN: 40,
+  MATH_COS: 41,
+  INT_PARSE_INT: 42,
+  DOUBLE_PARSE_DOUBLE: 43,
+  DOUBLE_IS_NAN: 44,
+  DOUBLE_IS_INFINITE: 45,
+  SET_STATICS_OBJ: 46,
+  GET_STATICS_OBJ: 47,
+  HOST_COUNT: 48,
+} as const;
+
+export type HostIdValue = (typeof HostId)[keyof typeof HostId];
+
+export interface JavaHostRuntime {
+  readonly hostFunctions: readonly HostFunction[];
+  getStdout(): string;
+  getStderr(): string;
+  readString(objId: ObjId, heap: HostCallContext["heap"]): string | null;
+}
+
+/**
+ * Format a Java `double` matching `java.lang.Double.toString(double)` for
+ * standard finite, zero, negative-zero, NaN, and Infinity values.
+ */
+export function formatJavaDouble(value: number): string {
+  if (Number.isNaN(value)) return "NaN";
+  if (value === Number.POSITIVE_INFINITY) return "Infinity";
+  if (value === Number.NEGATIVE_INFINITY) return "-Infinity";
+  if (Object.is(value, -0)) return "-0.0";
+  if (value === 0) return "0.0";
+  const abs = Math.abs(value);
+  if (abs >= 1e-3 && abs < 1e7) {
+    const s = String(value);
+    if (!s.includes(".") && !s.includes("e") && !s.includes("E")) {
+      return `${s}.0`;
+    }
+    return s;
+  }
+  // Scientific notation matching Java's `E` uppercase exponent without `+`
+  const exp = value.toExponential();
+  const [mantissa, rawExp] = exp.split("e");
+  const cleanMantissa = mantissa!.includes(".") ? mantissa! : `${mantissa!}.0`;
+  const cleanExp = rawExp!.startsWith("+") ? rawExp!.slice(1) : rawExp!;
+  return `${cleanMantissa}E${cleanExp}`;
+}
+
+export function createJavaHostRuntime(
+  initialStringLiterals: readonly string[],
+  classNamesById: readonly string[],
+): JavaHostRuntime {
+  const stringTable: string[] = [...initialStringLiterals];
+  const literalObjCache: ObjId[] = new Array<ObjId>(initialStringLiterals.length).fill(NULL_OBJ_ID);
+  const stdoutChunks: string[] = [];
+  const stderrChunks: string[] = [];
+  let staticsObjId: ObjId = NULL_OBJ_ID;
+
+  const stringClassDesc: ClassDescriptor = {
+    id: STRING_CLASS_ID,
+    name: "String",
+    fieldKinds: [FieldKind.INT],
+  };
+  const stringLayout: ClassLayout = buildClassLayouts([stringClassDesc])[0]!;
+
+  function allocStringObj(ctx: HostCallContext, text: string, literalIdx?: number): HostCallReturn {
+    let strIdx: number;
+    if (literalIdx !== undefined) {
+      strIdx = literalIdx;
+      const cached = literalObjCache[literalIdx] ?? NULL_OBJ_ID;
+      if (cached !== NULL_OBJ_ID) {
+        const rec = ctx.heap.get(cached);
+        if (
+          rec !== null &&
+          rec.kind === HeapRecordKind.OBJECT &&
+          rec.classId === STRING_CLASS_ID &&
+          (rec.fieldsNum[0]! | 0) === strIdx
+        ) {
+          return { kind: "ref", value: cached };
+        }
+      }
+    } else {
+      strIdx = stringTable.length;
+      stringTable.push(text);
+    }
+
+    let obj = ctx.heap.allocObject(stringLayout);
+    if (obj === null) {
+      return {
+        kind: "trap",
+        trapKind: VmTrapKind.OutOfMemoryError,
+        message: "Out of heap memory allocating String",
+      };
+    }
+    obj.fieldsNum[0] = strIdx;
+    if (literalIdx !== undefined) {
+      literalObjCache[literalIdx] = obj.objId;
+    }
+    return { kind: "ref", value: obj.objId };
+  }
+
+  function readStringOrNull(objId: ObjId, heap: HostCallContext["heap"]): string | null {
+    if (objId === NULL_OBJ_ID) return null;
+    const rec = heap.get(objId);
+    if (rec === null || rec.kind !== HeapRecordKind.OBJECT || rec.classId !== STRING_CLASS_ID) {
+      return null;
+    }
+    const idx = rec.fieldsNum[0]! | 0;
+    return stringTable[idx] ?? "";
+  }
+
+  function refToDisplayString(objId: ObjId, heap: HostCallContext["heap"]): string {
+    if (objId === NULL_OBJ_ID) return "null";
+    const rec = heap.get(objId);
+    if (rec === null) return "null";
+    if (rec.kind === HeapRecordKind.OBJECT) {
+      if (rec.classId === STRING_CLASS_ID) {
+        const idx = rec.fieldsNum[0]! | 0;
+        return stringTable[idx] ?? "";
+      }
+      const clsName = classNamesById[rec.classId] ?? `Class#${rec.classId}`;
+      return `${clsName}@${objId.toString(16)}`;
+    }
+    return `[Array@${objId.toString(16)}]`;
+  }
+
+  const hostFunctions: HostFunction[] = new Array<HostFunction>(HostId.HOST_COUNT);
+
+  hostFunctions[HostId.STR_CONST] = (ctx) => {
+    const idx = ctx.readIntArg(0);
+    return allocStringObj(ctx, stringTable[idx] ?? "", idx);
+  };
+
+  hostFunctions[HostId.STR_CONCAT] = (ctx) => {
+    const a = refToDisplayString(ctx.readRefArg(0), ctx.heap);
+    const b = refToDisplayString(ctx.readRefArg(1), ctx.heap);
+    return allocStringObj(ctx, a + b);
+  };
+
+  hostFunctions[HostId.TO_STR_INT] = (ctx) => {
+    return allocStringObj(ctx, String(ctx.readIntArg(0)));
+  };
+
+  hostFunctions[HostId.TO_STR_LONG] = (ctx) => {
+    return allocStringObj(ctx, ctx.readLongArg(0).toString());
+  };
+
+  hostFunctions[HostId.TO_STR_DOUBLE] = (ctx) => {
+    return allocStringObj(ctx, formatJavaDouble(ctx.readDoubleArg(0)));
+  };
+
+  hostFunctions[HostId.TO_STR_BOOL] = (ctx) => {
+    return allocStringObj(ctx, ctx.readIntArg(0) !== 0 ? "true" : "false");
+  };
+
+  hostFunctions[HostId.TO_STR_CHAR] = (ctx) => {
+    return allocStringObj(ctx, String.fromCharCode(ctx.readIntArg(0) & 0xffff));
+  };
+
+  hostFunctions[HostId.TO_STR_OBJ] = (ctx) => {
+    const ref = ctx.readRefArg(0);
+    return allocStringObj(ctx, refToDisplayString(ref, ctx.heap));
+  };
+
+  hostFunctions[HostId.PRINT_STR] = (ctx) => {
+    const ref = ctx.readRefArg(0);
+    const withNewline = ctx.readIntArg(1) !== 0;
+    const text = refToDisplayString(ref, ctx.heap);
+    stdoutChunks.push(withNewline ? `${text}\n` : text);
+    return { kind: "void" };
+  };
+
+  hostFunctions[HostId.PRINTLN_EMPTY] = () => {
+    stdoutChunks.push("\n");
+    return { kind: "void" };
+  };
+
+  hostFunctions[HostId.STR_LENGTH] = (ctx) => {
+    const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
+    if (s === null) {
+      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "Cannot invoke String.length() on null" };
+    }
+    return { kind: "int", value: s.length };
+  };
+
+  hostFunctions[HostId.STR_CHAR_AT] = (ctx) => {
+    const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
+    if (s === null) {
+      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "Cannot invoke String.charAt() on null" };
+    }
+    const idx = ctx.readIntArg(1);
+    if (idx < 0 || idx >= s.length) {
+      return {
+        kind: "trap",
+        trapKind: VmTrapKind.StringIndexOutOfBoundsException,
+        message: `String index out of range: ${idx}`,
+      };
+    }
+    return { kind: "int", value: s.charCodeAt(idx) };
+  };
+
+  hostFunctions[HostId.STR_SUBSTRING1] = (ctx) => {
+    const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
+    if (s === null) {
+      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "Cannot invoke String.substring() on null" };
+    }
+    const start = ctx.readIntArg(1);
+    if (start < 0 || start > s.length) {
+      return {
+        kind: "trap",
+        trapKind: VmTrapKind.StringIndexOutOfBoundsException,
+        message: `String index out of range: ${start}`,
+      };
+    }
+    return allocStringObj(ctx, s.slice(start));
+  };
+
+  hostFunctions[HostId.STR_SUBSTRING2] = (ctx) => {
+    const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
+    if (s === null) {
+      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "Cannot invoke String.substring() on null" };
+    }
+    const start = ctx.readIntArg(1);
+    const end = ctx.readIntArg(2);
+    if (start < 0 || end > s.length || start > end) {
+      return {
+        kind: "trap",
+        trapKind: VmTrapKind.StringIndexOutOfBoundsException,
+        message: `Range [${start}, ${end}) out of bounds for length ${s.length}`,
+      };
+    }
+    return allocStringObj(ctx, s.slice(start, end));
+  };
+
+  hostFunctions[HostId.STR_EQUALS] = (ctx) => {
+    const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
+    if (s === null) {
+      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "Cannot invoke String.equals() on null" };
+    }
+    const other = readStringOrNull(ctx.readRefArg(1), ctx.heap);
+    return { kind: "int", value: other !== null && s === other ? 1 : 0 };
+  };
+
+  hostFunctions[HostId.STR_INDEX_OF1] = (ctx) => {
+    const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
+    const sub = readStringOrNull(ctx.readRefArg(1), ctx.heap);
+    if (s === null || sub === null) {
+      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in String.indexOf" };
+    }
+    return { kind: "int", value: s.indexOf(sub) };
+  };
+
+  hostFunctions[HostId.STR_INDEX_OF2] = (ctx) => {
+    const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
+    const sub = readStringOrNull(ctx.readRefArg(1), ctx.heap);
+    if (s === null || sub === null) {
+      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in String.indexOf" };
+    }
+    const from = ctx.readIntArg(2);
+    return { kind: "int", value: s.indexOf(sub, Math.max(0, from)) };
+  };
+
+  hostFunctions[HostId.STR_TO_UPPER] = (ctx) => {
+    const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
+    if (s === null) {
+      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "Cannot invoke String.toUpperCase() on null" };
+    }
+    return allocStringObj(ctx, s.toUpperCase());
+  };
+
+  hostFunctions[HostId.STR_TO_LOWER] = (ctx) => {
+    const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
+    if (s === null) {
+      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "Cannot invoke String.toLowerCase() on null" };
+    }
+    return allocStringObj(ctx, s.toLowerCase());
+  };
+
+  hostFunctions[HostId.STR_TRIM] = (ctx) => {
+    const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
+    if (s === null) {
+      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "Cannot invoke String.trim() on null" };
+    }
+    return allocStringObj(ctx, s.trim());
+  };
+
+  hostFunctions[HostId.STR_CONTAINS] = (ctx) => {
+    const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
+    const sub = readStringOrNull(ctx.readRefArg(1), ctx.heap);
+    if (s === null || sub === null) {
+      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in String.contains" };
+    }
+    return { kind: "int", value: s.includes(sub) ? 1 : 0 };
+  };
+
+  hostFunctions[HostId.STR_STARTS_WITH] = (ctx) => {
+    const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
+    const p = readStringOrNull(ctx.readRefArg(1), ctx.heap);
+    if (s === null || p === null) {
+      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in String.startsWith" };
+    }
+    return { kind: "int", value: s.startsWith(p) ? 1 : 0 };
+  };
+
+  hostFunctions[HostId.STR_ENDS_WITH] = (ctx) => {
+    const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
+    const p = readStringOrNull(ctx.readRefArg(1), ctx.heap);
+    if (s === null || p === null) {
+      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in String.endsWith" };
+    }
+    return { kind: "int", value: s.endsWith(p) ? 1 : 0 };
+  };
+
+  hostFunctions[HostId.STR_IS_EMPTY] = (ctx) => {
+    const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
+    if (s === null) {
+      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "Cannot invoke String.isEmpty() on null" };
+    }
+    return { kind: "int", value: s.length === 0 ? 1 : 0 };
+  };
+
+  hostFunctions[HostId.STR_COMPARE_TO] = (ctx) => {
+    const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
+    const o = readStringOrNull(ctx.readRefArg(1), ctx.heap);
+    if (s === null || o === null) {
+      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in String.compareTo" };
+    }
+    const len = Math.min(s.length, o.length);
+    for (let i = 0; i < len; i++) {
+      const diff = s.charCodeAt(i) - o.charCodeAt(i);
+      if (diff !== 0) return { kind: "int", value: diff };
+    }
+    return { kind: "int", value: s.length - o.length };
+  };
+
+  hostFunctions[HostId.STR_REPLACE] = (ctx) => {
+    const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
+    const target = readStringOrNull(ctx.readRefArg(1), ctx.heap);
+    const replacement = readStringOrNull(ctx.readRefArg(2), ctx.heap);
+    if (s === null || target === null || replacement === null) {
+      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in String.replace" };
+    }
+    return allocStringObj(ctx, s.split(target).join(replacement));
+  };
+
+  hostFunctions[HostId.MATH_ABS_INT] = (ctx) => {
+    const v = ctx.readIntArg(0);
+    return { kind: "int", value: v < 0 ? (-v) | 0 : v };
+  };
+
+  hostFunctions[HostId.MATH_ABS_LONG] = (ctx) => {
+    const v = ctx.readLongArg(0);
+    return { kind: "long", value: v < 0n ? BigInt.asIntN(64, -v) : v };
+  };
+
+  hostFunctions[HostId.MATH_ABS_DOUBLE] = (ctx) => {
+    return { kind: "double", value: Math.abs(ctx.readDoubleArg(0)) };
+  };
+
+  hostFunctions[HostId.MATH_MIN_INT] = (ctx) => {
+    const a = ctx.readIntArg(0);
+    const b = ctx.readIntArg(1);
+    return { kind: "int", value: a < b ? a : b };
+  };
+
+  hostFunctions[HostId.MATH_MIN_LONG] = (ctx) => {
+    const a = ctx.readLongArg(0);
+    const b = ctx.readLongArg(1);
+    return { kind: "long", value: a < b ? a : b };
+  };
+
+  hostFunctions[HostId.MATH_MIN_DOUBLE] = (ctx) => {
+    return { kind: "double", value: Math.min(ctx.readDoubleArg(0), ctx.readDoubleArg(1)) };
+  };
+
+  hostFunctions[HostId.MATH_MAX_INT] = (ctx) => {
+    const a = ctx.readIntArg(0);
+    const b = ctx.readIntArg(1);
+    return { kind: "int", value: a > b ? a : b };
+  };
+
+  hostFunctions[HostId.MATH_MAX_LONG] = (ctx) => {
+    const a = ctx.readLongArg(0);
+    const b = ctx.readLongArg(1);
+    return { kind: "long", value: a > b ? a : b };
+  };
+
+  hostFunctions[HostId.MATH_MAX_DOUBLE] = (ctx) => {
+    return { kind: "double", value: Math.max(ctx.readDoubleArg(0), ctx.readDoubleArg(1)) };
+  };
+
+  hostFunctions[HostId.MATH_SQRT] = (ctx) => {
+    return { kind: "double", value: Math.sqrt(ctx.readDoubleArg(0)) };
+  };
+
+  hostFunctions[HostId.MATH_POW] = (ctx) => {
+    return { kind: "double", value: Math.pow(ctx.readDoubleArg(0), ctx.readDoubleArg(1)) };
+  };
+
+  hostFunctions[HostId.MATH_FLOOR] = (ctx) => {
+    return { kind: "double", value: Math.floor(ctx.readDoubleArg(0)) };
+  };
+
+  hostFunctions[HostId.MATH_CEIL] = (ctx) => {
+    return { kind: "double", value: Math.ceil(ctx.readDoubleArg(0)) };
+  };
+
+  hostFunctions[HostId.MATH_ROUND] = (ctx) => {
+    const v = ctx.readDoubleArg(0);
+    if (Number.isNaN(v)) return { kind: "long", value: 0n };
+    return { kind: "long", value: BigInt(Math.floor(v + 0.5)) };
+  };
+
+  hostFunctions[HostId.MATH_SIN] = (ctx) => {
+    return { kind: "double", value: Math.sin(ctx.readDoubleArg(0)) };
+  };
+
+  hostFunctions[HostId.MATH_COS] = (ctx) => {
+    return { kind: "double", value: Math.cos(ctx.readDoubleArg(0)) };
+  };
+
+  hostFunctions[HostId.INT_PARSE_INT] = (ctx) => {
+    const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
+    if (s === null) {
+      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in Integer.parseInt" };
+    }
+    const n = Number.parseInt(s.trim(), 10);
+    if (Number.isNaN(n)) {
+      return { kind: "trap", trapKind: VmTrapKind.HostCallError, message: `NumberFormatException: For input string: "${s}"` };
+    }
+    return { kind: "int", value: n | 0 };
+  };
+
+  hostFunctions[HostId.DOUBLE_PARSE_DOUBLE] = (ctx) => {
+    const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
+    if (s === null) {
+      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in Double.parseDouble" };
+    }
+    const n = Number.parseFloat(s.trim());
+    if (Number.isNaN(n)) {
+      return { kind: "trap", trapKind: VmTrapKind.HostCallError, message: `NumberFormatException: For input string: "${s}"` };
+    }
+    return { kind: "double", value: n };
+  };
+
+  hostFunctions[HostId.DOUBLE_IS_NAN] = (ctx) => {
+    return { kind: "int", value: Number.isNaN(ctx.readDoubleArg(0)) ? 1 : 0 };
+  };
+
+  hostFunctions[HostId.DOUBLE_IS_INFINITE] = (ctx) => {
+    const v = ctx.readDoubleArg(0);
+    return { kind: "int", value: !Number.isFinite(v) && !Number.isNaN(v) ? 1 : 0 };
+  };
+
+  hostFunctions[HostId.SET_STATICS_OBJ] = (ctx) => {
+    staticsObjId = ctx.readRefArg(0);
+    return { kind: "void" };
+  };
+
+  hostFunctions[HostId.GET_STATICS_OBJ] = () => {
+    return { kind: "ref", value: staticsObjId };
+  };
+
+  return {
+    hostFunctions,
+    getStdout(): string {
+      return stdoutChunks.join("");
+    },
+    getStderr(): string {
+      return stderrChunks.join("");
+    },
+    readString(objId: ObjId, heap: HostCallContext["heap"]): string | null {
+      return readStringOrNull(objId, heap);
+    },
+  };
+}

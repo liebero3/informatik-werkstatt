@@ -1,0 +1,1169 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  isJavaOracleAvailable,
+  resolveLocalJdk,
+  WarmJavaOracle,
+  type OracleSourceFile,
+} from "../../../../tools/java-oracle/oracle-client.js";
+import { HeapRecordKind } from "../vm/index.js";
+import { compileAndRunJava } from "./run.js";
+
+interface DifferentialCase {
+  readonly name: string;
+  readonly files: readonly OracleSourceFile[];
+  readonly mainClass?: string;
+  readonly compactSource?: boolean;
+  readonly expectCompileError?: boolean;
+  readonly expectException?: string;
+}
+
+const DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
+  // 1-4: Primitive Arithmetic, 32-bit int wraparound, 64-bit long, double, casts
+  {
+    name: "01: 32-bit int overflow, wraparound & MIN_VALUE / -1",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              int max = Integer.MAX_VALUE;
+              int min = Integer.MIN_VALUE;
+              System.out.println(max + 1);
+              System.out.println(min - 1);
+              System.out.println(min / -1);
+              System.out.println(min % -1);
+              System.out.println(-7 / 2);
+              System.out.println(-7 % 2);
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "02: 64-bit long arithmetic & Long bounds",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              long a = 1_000_000_000L * 5L;
+              long b = a / 3L;
+              long c = a % 3L;
+              System.out.println(a);
+              System.out.println(b);
+              System.out.println(c);
+              System.out.println(a > b);
+              System.out.println(Long.MAX_VALUE + 1L == Long.MIN_VALUE);
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "03: double arithmetic, formatting & narrowing/widening casts",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              double a = 5.0;
+              double b = 2.0;
+              System.out.println(a / b);
+              System.out.println(a - b);
+              System.out.println(5.5 % 2.0);
+              System.out.println((int) 3.9);
+              System.out.println((int) -3.9);
+              System.out.println((double) 7);
+              System.out.println((long) 123456789012.75);
+              char ch = (char) 65;
+              System.out.println(ch);
+              System.out.println((int) ch);
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "04: bitwise & shift operators",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              int x = 0b1010_1100;
+              int y = 0x0F;
+              System.out.println(x & y);
+              System.out.println(x | y);
+              System.out.println(x ^ y);
+              System.out.println(~y);
+              System.out.println(1 << 10);
+              System.out.println(-16 >> 2);
+              System.out.println(-16 >>> 2);
+            }
+          }
+        `,
+      },
+    ],
+  },
+
+  // 5-8: Operators (short-circuit, ternary, inc/dec, compound assignment)
+  {
+    name: "05: short-circuit && and || prevent division by zero",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              int d = 0;
+              boolean a = (d != 0) && (10 / d > 1);
+              boolean b = (d == 0) || (10 / d > 1);
+              System.out.println(a);
+              System.out.println(b);
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "06: nested ternary operator & numeric promotion",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            static String classify(int n) {
+              return n < 0 ? "neg" : (n == 0 ? "zero" : "pos");
+            }
+            public static void main(String[] args) {
+              System.out.println(classify(-5));
+              System.out.println(classify(0));
+              System.out.println(classify(7));
+              double v = true ? 3 : 4.5;
+              System.out.println(v);
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "07: prefix and postfix ++ / -- on locals and arrays",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              int x = 5;
+              System.out.println(x++);
+              System.out.println(++x);
+              System.out.println(x--);
+              System.out.println(--x);
+              int[] a = {10, 20};
+              System.out.println(a[0]++);
+              System.out.println(++a[1]);
+              System.out.println(a[0] + " " + a[1]);
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "08: compound assignments (+=, -=, *=, /=, %=, String +=)",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              int x = 10;
+              x += 5;
+              x -= 3;
+              x *= 4;
+              x /= 6;
+              x %= 5;
+              System.out.println(x);
+              String s = "A";
+              s += 1;
+              s += true;
+              System.out.println(s);
+            }
+          }
+        `,
+      },
+    ],
+  },
+
+  // 9-15: Control flow (if/else, while, do-while, for, enhanced-for, switch)
+  {
+    name: "09: if / else-if / else chains",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            static String grade(int pts) {
+              if (pts >= 90) return "sehr gut";
+              else if (pts >= 75) return "gut";
+              else if (pts >= 50) return "ausreichend";
+              else return "mangelhaft";
+            }
+            public static void main(String[] args) {
+              System.out.println(grade(95));
+              System.out.println(grade(80));
+              System.out.println(grade(50));
+              System.out.println(grade(20));
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "10: while loop with break and continue",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              int i = 0;
+              int sum = 0;
+              while (i < 20) {
+                i++;
+                if (i % 2 == 0) continue;
+                if (i > 11) break;
+                sum += i;
+              }
+              System.out.println(sum);
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "11: do-while executes body at least once",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              int n = 10;
+              do {
+                System.out.println(n);
+                n++;
+              } while (n < 5);
+              System.out.println(n);
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "12: nested for loops (multiplication table checksum)",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              int total = 0;
+              for (int i = 1; i <= 5; i++) {
+                for (int j = 1; j <= 5; j++) {
+                  total += i * j;
+                }
+              }
+              System.out.println(total);
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "13: enhanced for over int[], double[], String[]",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              int[] nums = {2, 4, 6, 8};
+              int sum = 0;
+              for (int n : nums) sum += n;
+              System.out.println(sum);
+              String[] words = {"Hallo", "Informatik", "NRW"};
+              for (String w : words) System.out.println(w);
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "14: classic switch with fallthrough and break",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            static String test(int k) {
+              String out = "";
+              switch (k) {
+                case 1:
+                  out += "one-";
+                case 2:
+                  out += "two";
+                  break;
+                default:
+                  out = "other";
+              }
+              return out;
+            }
+            public static void main(String[] args) {
+              System.out.println(test(1));
+              System.out.println(test(2));
+              System.out.println(test(9));
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "15: arrow switch statement & switch expression",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            static String dayType(int d) {
+              return switch (d) {
+                case 1, 2, 3, 4, 5 -> "weekday";
+                case 6, 7 -> "weekend";
+                default -> "invalid";
+              };
+            }
+            public static void main(String[] args) {
+              System.out.println(dayType(3));
+              System.out.println(dayType(6));
+              System.out.println(dayType(0));
+              switch ("java") {
+                case "py" -> System.out.println("python");
+                case "java" -> System.out.println("matched-java");
+                default -> System.out.println("none");
+              }
+            }
+          }
+        `,
+      },
+    ],
+  },
+
+  // 16-18: Recursion & NRW-Abitur Algorithms
+  {
+    name: "16: recursive Fibonacci and factorial",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            static int fib(int n) {
+              if (n <= 1) return n;
+              return fib(n - 1) + fib(n - 2);
+            }
+            static long fact(int n) {
+              if (n <= 1) return 1L;
+              return n * fact(n - 1);
+            }
+            public static void main(String[] args) {
+              System.out.println(fib(12));
+              System.out.println(fact(12));
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "17: recursive Quicksort on int[]",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            static void qsort(int[] a, int lo, int hi) {
+              if (lo >= hi) return;
+              int pivot = a[(lo + hi) / 2];
+              int i = lo;
+              int j = hi;
+              while (i <= j) {
+                while (a[i] < pivot) i++;
+                while (a[j] > pivot) j--;
+                if (i <= j) {
+                  int tmp = a[i];
+                  a[i] = a[j];
+                  a[j] = tmp;
+                  i++;
+                  j--;
+                }
+              }
+              qsort(a, lo, j);
+              qsort(a, i, hi);
+            }
+            public static void main(String[] args) {
+              int[] arr = {42, 7, 19, 3, 99, 12, 1, 55, 7};
+              qsort(arr, 0, arr.length - 1);
+              for (int x : arr) {
+                System.out.print(x + " ");
+              }
+              System.out.println();
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "18: binary search on sorted int[]",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            static int binarySearch(int[] a, int target) {
+              int lo = 0;
+              int hi = a.length - 1;
+              while (lo <= hi) {
+                int mid = (lo + hi) >>> 1;
+                if (a[mid] == target) return mid;
+                if (a[mid] < target) lo = mid + 1;
+                else hi = mid - 1;
+              }
+              return -1;
+            }
+            public static void main(String[] args) {
+              int[] a = {1, 3, 5, 8, 13, 21, 34};
+              System.out.println(binarySearch(a, 13));
+              System.out.println(binarySearch(a, 1));
+              System.out.println(binarySearch(a, 99));
+            }
+          }
+        `,
+      },
+    ],
+  },
+
+  // 19-26: OOP, Inheritance, Virtual Dispatch, instanceof, Statics, Multi-File, var
+  {
+    name: "19: OOP class, instance fields, constructor & methods",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          class Counter {
+            int value = 10;
+            Counter() {}
+            Counter(int start) {
+              this.value = start;
+            }
+            void inc(int by) {
+              value += by;
+            }
+            int get() {
+              return value;
+            }
+          }
+          public class Main {
+            public static void main(String[] args) {
+              Counter c1 = new Counter();
+              Counter c2 = new Counter(5);
+              c1.inc(3);
+              c2.inc(7);
+              System.out.println(c1.get());
+              System.out.println(c2.get());
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "20: constructor chaining with this(...)",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          class Box {
+            int w;
+            int h;
+            Box(int side) {
+              this(side, side);
+            }
+            Box(int w, int h) {
+              this.w = w;
+              this.h = h;
+            }
+            int area() {
+              return w * h;
+            }
+          }
+          public class Main {
+            public static void main(String[] args) {
+              Box sq = new Box(4);
+              Box rect = new Box(3, 7);
+              System.out.println(sq.area());
+              System.out.println(rect.area());
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "21: inheritance, super(...) constructor & super.method()",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          class Vehicle {
+            String brand;
+            Vehicle(String brand) {
+              this.brand = brand;
+            }
+            String describe() {
+              return "Vehicle:" + brand;
+            }
+          }
+          class Car extends Vehicle {
+            int doors;
+            Car(String brand, int doors) {
+              super(brand);
+              this.doors = doors;
+            }
+            String describe() {
+              return super.describe() + "(" + doors + ")";
+            }
+          }
+          public class Main {
+            public static void main(String[] args) {
+              Car c = new Car("VW", 5);
+              System.out.println(c.describe());
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "22: polymorphic virtual dispatch across Animal[]",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          class Animal {
+            String speak() { return "..."; }
+          }
+          class Dog extends Animal {
+            String speak() { return "Wuff"; }
+          }
+          class Cat extends Animal {
+            String speak() { return "Miau"; }
+          }
+          public class Main {
+            public static void main(String[] args) {
+              Animal[] zoo = { new Animal(), new Dog(), new Cat(), new Dog() };
+              for (Animal a : zoo) {
+                System.out.println(a.speak());
+              }
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "23: instanceof operator (exact, subtype, unrelated, null)",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          class Base {}
+          class Sub extends Base {}
+          public class Main {
+            public static void main(String[] args) {
+              Base b = new Sub();
+              Base plain = new Base();
+              Base empty = null;
+              System.out.println(b instanceof Base);
+              System.out.println(b instanceof Sub);
+              System.out.println(plain instanceof Sub);
+              System.out.println(empty instanceof Base);
+              System.out.println("hi" instanceof String);
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "24: static fields, static initializers & static methods",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          class IdGen {
+            static int nextId = 100;
+            static int next() {
+              int cur = nextId;
+              nextId++;
+              return cur;
+            }
+          }
+          public class Main {
+            public static void main(String[] args) {
+              System.out.println(IdGen.next());
+              System.out.println(IdGen.next());
+              System.out.println(IdGen.nextId);
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "25: multi-file Java program (Point.java + Main.java)",
+    files: [
+      {
+        name: "Point.java",
+        source: `
+          public class Point {
+            int x;
+            int y;
+            public Point(int x, int y) {
+              this.x = x;
+              this.y = y;
+            }
+            public int manhattan() {
+              return Math.abs(x) + Math.abs(y);
+            }
+          }
+        `,
+      },
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              Point p = new Point(-3, 4);
+              System.out.println(p.manhattan());
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "26: var local variable type inference",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              var n = 21;
+              var d = 2.5;
+              var s = "Ergebnis: ";
+              System.out.println(s + (n * 2) + " / " + d);
+            }
+          }
+        `,
+      },
+    ],
+  },
+
+  // 27-31: String, Math, Wrapper, Overloading
+  {
+    name: "27: String core methods",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              String s = "  Hallo Java 21  ";
+              String t = s.trim();
+              System.out.println(t.length());
+              System.out.println(t.charAt(0));
+              System.out.println(t.substring(6));
+              System.out.println(t.substring(6, 10));
+              System.out.println(t.indexOf("Java"));
+              System.out.println(t.toUpperCase());
+              System.out.println(t.toLowerCase());
+              System.out.println(t.contains("21"));
+              System.out.println(t.startsWith("Hallo"));
+              System.out.println(t.endsWith("21"));
+              System.out.println(t.equals("Hallo Java 21"));
+              System.out.println(t.equals("other"));
+              System.out.println(t.replace("Java", "OIDE"));
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "28: String concatenation with primitives & null",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              String n = null;
+              System.out.println("v=" + 42 + "," + 3.5 + "," + true + "," + 'X' + "," + n);
+              System.out.println(1 + 2 + "3");
+              System.out.println("1" + 2 + 3);
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "29: Math static methods",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              System.out.println(Math.abs(-42));
+              System.out.println(Math.abs(-3.25));
+              System.out.println(Math.min(10, 4));
+              System.out.println(Math.max(10, 4));
+              System.out.println(Math.sqrt(81.0));
+              System.out.println(Math.pow(2.0, 10.0));
+              System.out.println(Math.floor(3.7));
+              System.out.println(Math.ceil(3.2));
+              System.out.println(Math.round(3.5));
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "30: Integer.parseInt, Integer.toString & Double.parseDouble",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              int n = Integer.parseInt("1234");
+              double d = Double.parseDouble("12.5");
+              System.out.println(n + 6);
+              System.out.println(Integer.toString(n).length());
+              System.out.println(d * 2.0);
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "31: method overloading (exact match vs widening)",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            static String pick(int x) { return "int:" + x; }
+            static String pick(long x) { return "long:" + x; }
+            static String pick(double x) { return "double:" + x; }
+            public static void main(String[] args) {
+              System.out.println(pick(5));
+              System.out.println(pick(5L));
+              System.out.println(pick(5.0));
+              char c = 'A';
+              System.out.println(pick(c));
+            }
+          }
+        `,
+      },
+    ],
+  },
+
+  // 32-33: JEP 512 Compact Source Files (--release 25)
+  {
+    name: "32: JEP-512 compact_source void main() + IO.println",
+    compactSource: true,
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          void main() {
+            IO.println("Hallo JEP 512!");
+            int sum = 0;
+            for (int i = 1; i <= 10; i++) sum += i;
+            IO.println(sum);
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "33: JEP-512 compact_source with top-level helper method & field",
+    compactSource: true,
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          int factor = 3;
+          int triple(int x) {
+            return x * factor;
+          }
+          void main() {
+            IO.println(triple(14));
+          }
+        `,
+      },
+    ],
+  },
+
+  // 34-36: Runtime Exceptions / Traps Parity
+  {
+    name: "34: ArithmeticException on division by zero",
+    expectException: "ArithmeticException",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              int a = 10;
+              int b = 0;
+              System.out.println(a / b);
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "35: NullPointerException on null dereference",
+    expectException: "NullPointerException",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          class Node { int v; }
+          public class Main {
+            public static void main(String[] args) {
+              Node n = null;
+              System.out.println(n.v);
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "36: ArrayIndexOutOfBoundsException on bad index",
+    expectException: "ArrayIndexOutOfBoundsException",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              int[] a = new int[3];
+              System.out.println(a[5]);
+            }
+          }
+        `,
+      },
+    ],
+  },
+
+  // 37-41: Compile-Time Error Rejection Parity
+  {
+    name: "37: compile error — type mismatch (int = String)",
+    expectCompileError: true,
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              int x = "hello";
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "38: compile error — missing return statement",
+    expectCompileError: true,
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            static int f(int x) {
+              if (x > 0) return 1;
+            }
+            public static void main(String[] args) {}
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "39: compile error — duplicate local variable",
+    expectCompileError: true,
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              int x = 1;
+              int x = 2;
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "40: compile error — final variable mutation",
+    expectCompileError: true,
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              final int x = 1;
+              x = 2;
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "41: compile error — cyclic inheritance",
+    expectCompileError: true,
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          class A extends B {}
+          class B extends A {}
+          public class Main {
+            public static void main(String[] args) {}
+          }
+        `,
+      },
+    ],
+  },
+];
+
+describe("End-to-End Java-to-Bytecode Execution & OpenJDK 25 Differential Oracle", () => {
+  const oracleAvailable = isJavaOracleAvailable();
+  const jdkInfo = resolveLocalJdk();
+  const oracle = oracleAvailable ? new WarmJavaOracle() : null;
+  let totalOracleMs = 0;
+  let oracleCasesRun = 0;
+
+  beforeAll(async () => {
+    if (oracle !== null) {
+      await oracle.start();
+    }
+  }, 30_000);
+
+  afterAll(async () => {
+    if (oracle !== null) {
+      await oracle.stop();
+      // eslint-disable-next-line no-console
+      console.info(
+        `[java-oracle] OpenJDK ${jdkInfo?.majorVersion ?? "?"}: ${oracleCasesRun} differential cases verified in ${totalOracleMs.toFixed(1)} ms (${(totalOracleMs / Math.max(1, oracleCasesRun)).toFixed(1)} ms/case)`,
+      );
+    }
+  });
+
+  for (const tc of DIFFERENTIAL_CASES) {
+    it(tc.name, async () => {
+      const inputs = tc.files.map((f) => ({ uri: `ws:///${f.name}`, source: f.source }));
+      const engineRes = compileAndRunJava(inputs, {
+        compilationMode: tc.compactSource ? "compact_source" : "standard",
+      });
+
+      if (tc.expectCompileError) {
+        expect(engineRes.compiled).toBe(false);
+        expect(engineRes.exitStatus).toBe("compile_error");
+      } else if (tc.expectException) {
+        expect(engineRes.compiled).toBe(true);
+        expect(engineRes.exitStatus).toBe("trap");
+        expect(engineRes.trap?.kind).toBe(tc.expectException);
+      } else {
+        expect(engineRes.compiled, JSON.stringify(engineRes.diagnostics)).toBe(true);
+        expect(engineRes.exitStatus).toBe("ok");
+      }
+
+      // Live differential comparison against real OpenJDK 25.0.5 when available
+      if (oracle !== null) {
+        const useRelease25 = tc.compactSource === true && (jdkInfo?.majorVersion ?? 0) >= 25;
+        if (tc.compactSource && !useRelease25) {
+          return;
+        }
+        const oracleRes = await oracle.runCase({
+          files: tc.files,
+          mainClass: tc.mainClass ?? "Main",
+          release: useRelease25 ? "25" : "21",
+        });
+        totalOracleMs += oracleRes.elapsedMs;
+        oracleCasesRun += 1;
+
+        expect(engineRes.compiled).toBe(oracleRes.compiled);
+        if (tc.expectException) {
+          expect(oracleRes.exception).toBe(tc.expectException);
+          expect(engineRes.trap?.kind).toBe(oracleRes.exception);
+        } else if (!tc.expectCompileError) {
+          expect(oracleRes.exception).toBeNull();
+          expect(engineRes.stdout).toBe(oracleRes.stdout);
+        }
+      }
+    });
+  }
+
+  it("supports real Java source code Time-Travel (runDebug + stepBack rewinds heap fields & registers)", () => {
+    const source = `
+      class Box {
+        static int total = 0;
+        int count = 0;
+        void bump(int n) {
+          for (int i = 0; i < n; i++) {
+            count = count + 1;
+            total = total + 10;
+          }
+        }
+      }
+      public class Main {
+        public static void main(String[] args) {
+          Box b = new Box();
+          b.bump(5);
+          System.out.println(b.count + ":" + Box.total);
+        }
+      }
+    `;
+
+    const res = compileAndRunJava(source, { debug: true, deltaRingCapacity: 16_384 });
+    expect(res.compiled).toBe(true);
+    expect(res.exitStatus).toBe("ok");
+    expect(res.stdout).toBe("5:50\n");
+    expect(res.vm).toBeDefined();
+
+    const vm = res.vm!;
+    const finalSteps = vm.executedSteps;
+    expect(finalSteps).toBeGreaterThan(20);
+
+    // Find the allocated Box heap object and verify its final `count` field is 5
+    const boxClassId = res.artifact!.classNamesById.indexOf("Box");
+    expect(boxClassId).toBeGreaterThanOrEqual(2);
+
+    let boxObjId = -1;
+    for (let id = 1; id < 64; id++) {
+      const rec = vm.heap.get(id);
+      if (rec !== null && rec.kind === HeapRecordKind.OBJECT && rec.classId === boxClassId) {
+        boxObjId = id;
+        break;
+      }
+    }
+    expect(boxObjId).toBeGreaterThan(0);
+
+    const readBoxCount = (): number => {
+      const rec = vm.heap.get(boxObjId);
+      if (rec === null || rec.kind !== HeapRecordKind.OBJECT) return -1;
+      return rec.fieldsNum[0]! | 0;
+    };
+
+    expect(readBoxCount()).toBe(5);
+
+    // Step backward until `box.count` rewinds through 4 -> 3 -> 2 -> 1 -> 0!
+    const observedCounts = new Set<number>([readBoxCount()]);
+    let rewound = 0;
+    while (vm.stepBack() && rewound < finalSteps) {
+      rewound++;
+      observedCounts.add(readBoxCount());
+    }
+
+    expect(rewound).toBe(finalSteps);
+    expect(observedCounts.has(5)).toBe(true);
+    expect(observedCounts.has(4)).toBe(true);
+    expect(observedCounts.has(3)).toBe(true);
+    expect(observedCounts.has(2)).toBe(true);
+    expect(observedCounts.has(1)).toBe(true);
+    expect(observedCounts.has(0)).toBe(true);
+    expect(vm.executedSteps).toBe(0);
+  });
+
+  it("enforces Clean-Room, zero-Node, zero-eval, zero-const-enum, and strict acyclic DAG invariants", () => {
+    const srcRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+    const allowedImports: Record<string, readonly string[]> = {
+      contracts: [],
+      syntax: ["contracts"],
+      semantics: ["contracts", "syntax"],
+      bytecode: ["contracts"],
+      vm: ["contracts", "bytecode"],
+      compiler: ["contracts", "syntax", "semantics", "bytecode", "vm"],
+    };
+
+    for (const [layer, allowed] of Object.entries(allowedImports)) {
+      const layerDir = join(srcRoot, layer);
+      const files = readdirSync(layerDir).filter(
+        (f) => f.endsWith(".ts") && !f.endsWith(".test.ts"),
+      );
+      for (const file of files) {
+        const content = readFileSync(join(layerDir, file), "utf8");
+        expect(content, `${layer}/${file} must not import node:*`).not.toMatch(/from\s+["']node:/);
+        expect(content, `${layer}/${file} must not use eval()`).not.toMatch(/\beval\s*\(/);
+        expect(content, `${layer}/${file} must not use const enum`).not.toMatch(
+          /^\s*(?:export\s+)?const\s+enum\b/m,
+        );
+        expect(content, `${layer}/${file} must not import tools/java-oracle`).not.toContain(
+          "java-oracle",
+        );
+
+        const crossLayerMatches = content.matchAll(/from\s+["']\.\.\/([a-z-]+)\//g);
+        for (const m of crossLayerMatches) {
+          const targetLayer = m[1]!;
+          expect(
+            allowed,
+            `DAG violation: ${layer}/${file} imports ../${targetLayer}/`,
+          ).toContain(targetLayer);
+        }
+      }
+    }
+  });
+});
