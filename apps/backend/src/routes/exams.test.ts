@@ -4,7 +4,11 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createApp, type BackendApp } from "../app.js";
 import { loadConfigFromEnv, type BackendConfig } from "../config.js";
-import { verifyExamArchive } from "../exams/archive-builder.js";
+import {
+  buildDeterministicZip,
+  readZipEntries,
+  verifyExamArchive,
+} from "../exams/archive-builder.js";
 
 function makeTempConfig(
   overrides: Partial<BackendConfig> = {},
@@ -517,5 +521,170 @@ describe("Unified Exam Engine 2.0 & Ed25519-Signed Klausur Archive", () => {
       baselineOid!,
     );
     expect(baselineFiles.get("fib.py")?.toString("utf8")).toBe(priorCode);
+  });
+
+  it("blocks template-exam sourceWorkspaceId injection, cross-course cloning, concurrent double-submit 500s, Zip-Slip, and unlisted archive entries", async () => {
+    const { config, dir } = makeTempConfig();
+    cleanupDirs.push(dir);
+    const backend = createApp(config);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const teacher = await devLogin(backend, "sec-teacher", "teacher");
+    const student = await devLogin(backend, "sec-student", "student");
+
+    // Create two separate courses.
+    const c1Res = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/courses",
+      headers: { host: "ide.test.local", authorization: `Bearer ${teacher.token}` },
+      payload: { slug: "2026-27/course-a", title: "Course A", schoolYear: "2026/27" },
+    });
+    const c2Res = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/courses",
+      headers: { host: "ide.test.local", authorization: `Bearer ${teacher.token}` },
+      payload: { slug: "2026-27/course-b", title: "Course B", schoolYear: "2026/27" },
+    });
+    const courseAId = c1Res.json<{ id: string }>().id;
+    const courseBId = c2Res.json<{ id: string }>().id;
+
+    backend.dbManager.writeTx((db) => {
+      db.prepare(
+        `INSERT INTO course_memberships (course_id, user_id, role, source)
+         VALUES (?, ?, 'student', 'manual'), (?, ?, 'student', 'manual')`,
+      ).run(
+        Number.parseInt(courseAId, 10),
+        student.userId,
+        Number.parseInt(courseBId, 10),
+        student.userId,
+      );
+    }, "test:enroll-both-courses");
+
+    // Student creates a prepared workspace in Course B.
+    const wsBRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/workspaces",
+      headers: { host: "ide.test.local", authorization: `Bearer ${student.token}` },
+      payload: {
+        title: "Prepared Cheat Code",
+        moduleKind: "python",
+        courseId: courseBId,
+        files: [{ path: "main.py", content: "print('prepared')\n" }],
+      },
+    });
+    const wsBId = wsBRes.json<{ id: string }>().id;
+
+    // 1. Template exam in Course A MUST reject sourceWorkspaceId (400)!
+    const tplExamRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/courses/${courseAId}/exams`,
+      headers: { host: "ide.test.local", authorization: `Bearer ${teacher.token}` },
+      payload: {
+        title: "Regular Template Exam",
+        moduleKind: "python",
+        examMode: "test",
+        durationMinutes: 30,
+        startCode: "2222",
+      },
+    });
+    const tplExamId = tplExamRes.json<{ id: string }>().id;
+    await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/exams/${tplExamId}/state`,
+      headers: { host: "ide.test.local", authorization: `Bearer ${teacher.token}` },
+      payload: { state: "running" },
+    });
+
+    const injectOnTemplate = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/exams/${tplExamId}/enter`,
+      headers: { host: "ide.test.local", authorization: `Bearer ${student.token}` },
+      payload: { startCode: "2222", sourceWorkspaceId: wsBId },
+    });
+    expect(injectOnTemplate.statusCode).toBe(400);
+
+    // 2. student_workspace exam in Course A MUST reject cross-course workspace from Course B (403)!
+    const modExamRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/courses/${courseAId}/exams`,
+      headers: { host: "ide.test.local", authorization: `Bearer ${teacher.token}` },
+      payload: {
+        title: "Mod Exam Course A",
+        moduleKind: "python",
+        examMode: "test",
+        durationMinutes: 10,
+        startCode: "3333",
+        sourceMode: "student_workspace",
+      },
+    });
+    const modExamId = modExamRes.json<{ id: string }>().id;
+    await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/exams/${modExamId}/state`,
+      headers: { host: "ide.test.local", authorization: `Bearer ${teacher.token}` },
+      payload: { state: "running" },
+    });
+
+    const crossCourseClone = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/exams/${modExamId}/enter`,
+      headers: { host: "ide.test.local", authorization: `Bearer ${student.token}` },
+      payload: { startCode: "3333", sourceWorkspaceId: wsBId },
+    });
+    expect(crossCourseClone.statusCode).toBe(403);
+
+    // 3. Concurrent double-submit produces ZERO HTTP 500s!
+    const validEnter = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/exams/${tplExamId}/enter`,
+      headers: { host: "ide.test.local", authorization: `Bearer ${student.token}` },
+      payload: { startCode: "2222" },
+    });
+    expect(validEnter.statusCode).toBe(200);
+
+    const [sub1, sub2] = await Promise.all([
+      backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${tplExamId}/submit`,
+        headers: { host: "ide.test.local", authorization: `Bearer ${student.token}` },
+      }),
+      backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${tplExamId}/submit`,
+        headers: { host: "ide.test.local", authorization: `Bearer ${student.token}` },
+      }),
+    ]);
+    const statuses = [sub1.statusCode, sub2.statusCode].sort();
+    expect(statuses.every((s) => s < 500)).toBe(true);
+    expect(statuses).toContain(200);
+
+    // 4. ZIP Zip-Slip rejection & unlisted extra entry detection in verifyExamArchive!
+    expect(() =>
+      buildDeterministicZip([{ name: "../escape.txt", data: Buffer.from("x") }]),
+    ).toThrow(/Unsafe ZIP entry path/);
+    expect(() =>
+      buildDeterministicZip([{ name: "/etc/passwd", data: Buffer.from("x") }]),
+    ).toThrow(/Unsafe ZIP entry path/);
+
+    const expRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/exams/${tplExamId}/export`,
+      headers: { host: "ide.test.local", authorization: `Bearer ${teacher.token}` },
+    });
+    const expBody = expRes.json<{ exportId: string; publicKeyPem: string }>();
+    const dlRes = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/exams/${tplExamId}/exports/${expBody.exportId}/download`,
+      headers: { host: "ide.test.local", authorization: `Bearer ${teacher.token}` },
+    });
+    const originalEntries = readZipEntries(dlRes.rawPayload);
+    const withExtra = buildDeterministicZip([
+      ...[...originalEntries.entries()].map(([name, data]) => ({ name, data })),
+      { name: "unlisted-injected.txt", data: Buffer.from("sneaky") },
+    ]);
+    const extraResult = verifyExamArchive(withExtra, expBody.publicKeyPem);
+    expect(extraResult.valid).toBe(false);
+    expect(extraResult.reason).toContain("Unexpected unlisted entry");
   });
 });

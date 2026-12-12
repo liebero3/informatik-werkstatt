@@ -5,11 +5,16 @@ import type { DatabaseManager } from "../../db/database-manager.js";
 import { sha256Hex, type SessionService } from "../../auth/session-service.js";
 import {
   resolveLtiLaunchIdentityAndBindings,
+  UserLockedError,
   type LtiPlatformRow,
 } from "../lti-shared.js";
 
 const OAUTH1A_TIMESTAMP_WINDOW_SECONDS = 300; // 5-minute window
 const OAUTH1A_NONCE_TTL_MS = 10 * 60 * 1000; // 10-minute replay memory
+
+export type OAuth1aParamInput =
+  | Readonly<Record<string, string | readonly string[]>>
+  | readonly (readonly [string, string])[];
 
 /**
  * RFC 5849 Section 3.6 percent-encoding.
@@ -22,15 +27,53 @@ export function rfc5849PercentEncode(value: string): string {
 }
 
 /**
- * Constructs the RFC 5849 Section 3.4.1 signature base string.
+ * Normalizes a base URL strictly per RFC 5849 Section 3.4.1.2:
+ * lowercase scheme & host, strip default ports (:80 for http, :443 for https),
+ * exclude query string and fragment.
+ */
+export function normalizeRfc5849BaseUrl(rawUrl: string): string {
+  const parsed = new URL(rawUrl);
+  const protocol = parsed.protocol.toLowerCase();
+  const hostname = parsed.hostname.toLowerCase();
+  const isDefaultPort =
+    (protocol === "http:" && (parsed.port === "" || parsed.port === "80")) ||
+    (protocol === "https:" && (parsed.port === "" || parsed.port === "443"));
+  const portSuffix = isDefaultPort ? "" : `:${parsed.port}`;
+  const pathname = parsed.pathname.length > 0 ? parsed.pathname : "/";
+  return `${protocol}//${hostname}${portSuffix}${pathname}`;
+}
+
+function toParamPairs(params: OAuth1aParamInput): Array<[string, string]> {
+  if (Array.isArray(params)) {
+    return params.map(([k, v]) => [k, v]);
+  }
+  const pairs: Array<[string, string]> = [];
+  for (const [k, v] of Object.entries(params)) {
+    if (typeof v === "string") {
+      pairs.push([k, v]);
+    } else if (Array.isArray(v)) {
+      for (const item of v) {
+        if (typeof item === "string") {
+          pairs.push([k, item]);
+        }
+      }
+    }
+  }
+  return pairs;
+}
+
+/**
+ * Constructs the RFC 5849 Section 3.4.1 signature base string preserving
+ * duplicate keys and sorting by `(encodedKey, encodedValue)`.
  */
 export function buildOAuth1aBaseString(
   method: string,
   baseUrl: string,
-  params: Readonly<Record<string, string>>,
+  params: OAuth1aParamInput,
 ): string {
+  const normalizedBaseUrl = normalizeRfc5849BaseUrl(baseUrl);
   const encodedPairs: Array<[string, string]> = [];
-  for (const [k, v] of Object.entries(params)) {
+  for (const [k, v] of toParamPairs(params)) {
     if (k === "oauth_signature") {
       continue;
     }
@@ -53,7 +96,7 @@ export function buildOAuth1aBaseString(
 
   return [
     method.toUpperCase(),
-    rfc5849PercentEncode(baseUrl),
+    rfc5849PercentEncode(normalizedBaseUrl),
     rfc5849PercentEncode(normalizedParams),
   ].join("&");
 }
@@ -64,7 +107,7 @@ export function buildOAuth1aBaseString(
 export function computeOAuth1aSignature(
   method: string,
   baseUrl: string,
-  params: Readonly<Record<string, string>>,
+  params: OAuth1aParamInput,
   consumerSecret: string,
   tokenSecret = "",
 ): string {
@@ -73,10 +116,22 @@ export function computeOAuth1aSignature(
   return createHmac("sha1", signingKey).update(baseString, "utf8").digest("base64");
 }
 
+function getSingleParam(
+  pairs: readonly (readonly [string, string])[],
+  key: string,
+): string | undefined {
+  for (const [k, v] of pairs) {
+    if (k === key) {
+      return v;
+    }
+  }
+  return undefined;
+}
+
 export interface VerifyOAuth1aOptions {
   readonly method: string;
   readonly candidateBaseUrls: readonly string[];
-  readonly params: Readonly<Record<string, string>>;
+  readonly params: OAuth1aParamInput;
   readonly consumerSecret: string;
   readonly nowSeconds?: number;
 }
@@ -89,13 +144,13 @@ export interface VerifyOAuth1aResult {
 
 /**
  * Verifies an RFC 5849 OAuth 1.0a HMAC-SHA1 signature using `timingSafeEqual`,
- * enforcing a 5-minute timestamp window and supporting multiple candidate base URLs
- * (for `APP_LEGACY_ALIAS_HOSTS` cutover launches).
+ * enforcing a 5-minute timestamp window and supporting allowlisted candidate base URLs.
  */
 export function verifyOAuth1aSignature(
   options: VerifyOAuth1aOptions,
 ): VerifyOAuth1aResult {
-  const sigMethod = options.params["oauth_signature_method"];
+  const pairs = toParamPairs(options.params);
+  const sigMethod = getSingleParam(pairs, "oauth_signature_method");
   if (sigMethod !== "HMAC-SHA1") {
     return {
       valid: false,
@@ -103,12 +158,12 @@ export function verifyOAuth1aSignature(
     };
   }
 
-  const providedSig = options.params["oauth_signature"];
+  const providedSig = getSingleParam(pairs, "oauth_signature");
   if (providedSig === undefined || providedSig.length === 0) {
     return { valid: false, reason: "Missing oauth_signature" };
   }
 
-  const rawTs = options.params["oauth_timestamp"];
+  const rawTs = getSingleParam(pairs, "oauth_timestamp");
   if (rawTs === undefined || !/^\d+$/.test(rawTs)) {
     return { valid: false, reason: "Missing or invalid oauth_timestamp" };
   }
@@ -118,17 +173,18 @@ export function verifyOAuth1aSignature(
     return { valid: false, reason: "oauth_timestamp outside 5-minute window" };
   }
 
-  const nonce = options.params["oauth_nonce"];
+  const nonce = getSingleParam(pairs, "oauth_nonce");
   if (nonce === undefined || nonce.trim().length === 0) {
     return { valid: false, reason: "Missing oauth_nonce" };
   }
 
   const providedBuf = Buffer.from(providedSig, "utf8");
   for (const baseUrl of options.candidateBaseUrls) {
+    const normalizedBase = normalizeRfc5849BaseUrl(baseUrl);
     const expected = computeOAuth1aSignature(
       options.method,
-      baseUrl,
-      options.params,
+      normalizedBase,
+      pairs,
       options.consumerSecret,
     );
     const expectedBuf = Buffer.from(expected, "utf8");
@@ -136,53 +192,104 @@ export function verifyOAuth1aSignature(
       providedBuf.byteLength === expectedBuf.byteLength &&
       timingSafeEqual(providedBuf, expectedBuf)
     ) {
-      return { valid: true, matchedBaseUrl: baseUrl };
+      return { valid: true, matchedBaseUrl: normalizedBase };
     }
   }
 
   return { valid: false, reason: "Invalid OAuth 1.0a HMAC-SHA1 signature" };
 }
 
-function coerceStringRecord(raw: unknown): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (raw === null || typeof raw !== "object") {
-    return out;
-  }
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (typeof v === "string") {
-      out[k] = v;
-    } else if (Array.isArray(v) && typeof v[0] === "string") {
-      out[k] = v[0];
-    }
-  }
-  return out;
+function isLocalhostHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === "localhost" || lower === "127.0.0.1" || lower === "[::1]";
 }
 
-function buildCandidateLaunchUrls(
-  requestHost: string | undefined,
-  requestPath: string,
+function parseHostHeader(rawHost: string | undefined): {
+  readonly hostname: string;
+  readonly hostWithPort: string;
+} | null {
+  if (rawHost === undefined || rawHost.trim().length === 0) {
+    return null;
+  }
+  const trimmed = rawHost.trim().toLowerCase();
+  try {
+    const parsed = new URL(`https://${trimmed}`);
+    return {
+      hostname: parsed.hostname.toLowerCase(),
+      hostWithPort: parsed.host.toLowerCase(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Builds strict RFC 5849 candidate base URLs matching ONLY the actual request
+ * `Host` header when it is in the allowlist (`ideHost` or `legacyAliasHosts`).
+ * Non-localhost production hosts NEVER accept `http://`.
+ */
+function buildStrictCandidateLaunchUrls(
+  requestHostHeader: string | undefined,
+  requestUrl: string,
   config: BackendConfig,
 ): string[] {
-  const pathOnly = requestPath.split("?")[0] || "/dock/lti11/launch";
-  const urls = new Set<string>();
-
-  // Primary configured IDE origin.
-  urls.add(`${config.ideOrigin.replace(/\/+$/, "")}${pathOnly}`);
-
-  // Current request Host header (both https and http for reverse-proxy/local dev).
-  if (requestHost !== undefined && requestHost.trim().length > 0) {
-    const hostClean = requestHost.trim().toLowerCase();
-    urls.add(`https://${hostClean}${pathOnly}`);
-    urls.add(`http://${hostClean}${pathOnly}`);
+  const parsedHost = parseHostHeader(requestHostHeader);
+  if (parsedHost === null) {
+    return [];
   }
 
-  // Legacy cutover alias hosts (APP_LEGACY_ALIAS_HOSTS, e.g. online-ide.luisen-gym.de).
-  for (const aliasHost of config.legacyAliasHosts) {
-    urls.add(`https://${aliasHost}${pathOnly}`);
-    urls.add(`http://${aliasHost}${pathOnly}`);
+  const isAllowedHost =
+    parsedHost.hostname === config.ideHost ||
+    config.legacyAliasHosts.includes(parsedHost.hostname) ||
+    (isLocalhostHost(config.ideHost) && isLocalhostHost(parsedHost.hostname));
+
+  if (!isAllowedHost) {
+    return [];
+  }
+
+  const pathOnly = requestUrl.split("?")[0] || "/dock/lti11/launch";
+  const urls = new Set<string>();
+  urls.add(normalizeRfc5849BaseUrl(`https://${parsedHost.hostWithPort}${pathOnly}`));
+
+  // Only permit http:// on explicit localhost hosts.
+  if (isLocalhostHost(parsedHost.hostname)) {
+    urls.add(normalizeRfc5849BaseUrl(`http://${parsedHost.hostWithPort}${pathOnly}`));
   }
 
   return [...urls];
+}
+
+function extractAllRequestParamPairs(
+  requestUrl: string,
+  rawBody: unknown,
+): Array<[string, string]> {
+  const pairs: Array<[string, string]> = [];
+
+  // 1. Include query parameters per RFC 5849 §3.4.1.3.1.
+  const qIdx = requestUrl.indexOf("?");
+  if (qIdx >= 0) {
+    const searchParams = new URLSearchParams(requestUrl.slice(qIdx + 1));
+    for (const [k, v] of searchParams.entries()) {
+      pairs.push([k, v]);
+    }
+  }
+
+  // 2. Include form body parameters preserving duplicate keys.
+  if (rawBody !== null && typeof rawBody === "object") {
+    for (const [k, v] of Object.entries(rawBody as Record<string, unknown>)) {
+      if (typeof v === "string") {
+        pairs.push([k, v]);
+      } else if (Array.isArray(v)) {
+        for (const item of v) {
+          if (typeof item === "string") {
+            pairs.push([k, item]);
+          }
+        }
+      }
+    }
+  }
+
+  return pairs;
 }
 
 export interface RegisterLti11DockOptions {
@@ -212,10 +319,26 @@ export function registerLti11Dock(
       },
     },
     async (request, reply) => {
-      const params = coerceStringRecord(request.body);
-      const consumerKey = params["oauth_consumer_key"]?.trim();
-      const nonce = params["oauth_nonce"]?.trim();
-      const timestamp = params["oauth_timestamp"]?.trim();
+      const paramPairs = extractAllRequestParamPairs(request.url, request.body);
+      const getParam = (key: string): string | undefined =>
+        getSingleParam(paramPairs, key)?.trim();
+
+      const ltiMessageType = getParam("lti_message_type");
+      const ltiVersion = getParam("lti_version");
+      if (
+        ltiMessageType !== "basic-lti-launch-request" ||
+        ltiVersion !== "LTI-1p0"
+      ) {
+        return reply.code(400).send({
+          code: "invalid_lti11_launch",
+          message:
+            "Unsupported or missing lti_message_type (expected basic-lti-launch-request) or lti_version (expected LTI-1p0)",
+        });
+      }
+
+      const consumerKey = getParam("oauth_consumer_key");
+      const nonce = getParam("oauth_nonce");
+      const timestamp = getParam("oauth_timestamp");
 
       if (
         consumerKey === undefined ||
@@ -242,23 +365,34 @@ export function registerLti11Dock(
           .get(consumerKey) as unknown as LtiPlatformRow | undefined;
       });
 
-      if (platform === undefined || platform.secret_enc === null || platform.secret_enc.length === 0) {
+      if (
+        platform === undefined ||
+        platform.secret_enc === null ||
+        platform.secret_enc.length === 0
+      ) {
         return reply.code(401).send({
           code: "unknown_lti11_consumer",
           message: "Unknown or disabled LTI 1.1 consumer key",
         });
       }
 
-      const candidateBaseUrls = buildCandidateLaunchUrls(
+      const candidateBaseUrls = buildStrictCandidateLaunchUrls(
         request.headers.host,
         request.url,
         config,
       );
 
+      if (candidateBaseUrls.length === 0) {
+        return reply.code(401).send({
+          code: "disallowed_launch_host",
+          message: "Request host is not allowlisted for LTI 1.1 launch",
+        });
+      }
+
       const sigResult = verifyOAuth1aSignature({
         method: request.method,
         candidateBaseUrls,
-        params,
+        params: paramPairs,
         consumerSecret: platform.secret_enc,
       });
 
@@ -293,7 +427,7 @@ export function registerLti11Dock(
         });
       }
 
-      const userId = params["user_id"]?.trim();
+      const userId = getParam("user_id");
       if (userId === undefined || userId.length === 0) {
         return reply.code(400).send({
           code: "missing_user_id",
@@ -301,88 +435,98 @@ export function registerLti11Dock(
         });
       }
 
-      const rawRoles = (params["roles"] ?? "")
+      const rawRoles = (getParam("roles") ?? "")
         .split(",")
         .map((r) => r.trim())
         .filter((r) => r.length > 0);
 
       const contextId =
-        params["context_id"]?.trim() || `lti11-context-${platform.id}`;
-      const contextTitle = params["context_title"]?.trim();
-      const contextLabel = params["context_label"]?.trim();
-      const resourceLinkId = params["resource_link_id"]?.trim();
-      const resourceLinkTitle = params["resource_link_title"]?.trim();
+        getParam("context_id") || `lti11-context-${platform.id}`;
+      const contextTitle = getParam("context_title");
+      const contextLabel = getParam("context_label");
+      const resourceLinkId = getParam("resource_link_id");
+      const resourceLinkTitle = getParam("resource_link_title");
 
       // Normalize legacy custom_* params to canonical slugs (0 numeric LMS IDs!).
-      const assignmentSlug = params["custom_assignment_slug"]?.trim();
+      const assignmentSlug = getParam("custom_assignment_slug");
       const templateSlug =
-        params["custom_template_slug"]?.trim() ||
-        params["custom_template"]?.trim();
+        getParam("custom_template_slug") || getParam("custom_template");
       const continueFromSlug =
-        params["custom_continue_from_slug"]?.trim() ||
-        params["custom_continue_from"]?.trim() ||
-        params["custom_fortsetzen"]?.trim();
+        getParam("custom_continue_from_slug") ||
+        getParam("custom_continue_from") ||
+        getParam("custom_fortsetzen");
       const moduleKind =
-        params["custom_module_kind"]?.trim() || params["custom_typ"]?.trim();
+        getParam("custom_module_kind") || getParam("custom_typ");
 
-      const externalUsername = params["ext_user_username"]?.trim();
-      const displayName = params["lis_person_name_full"]?.trim();
-      const firstName = params["lis_person_name_given"]?.trim();
-      const lastName = params["lis_person_name_family"]?.trim();
-      const email = params["lis_person_contact_email_primary"]?.trim();
+      const externalUsername = getParam("ext_user_username");
+      const displayName = getParam("lis_person_name_full");
+      const firstName = getParam("lis_person_name_given");
+      const lastName = getParam("lis_person_name_family");
+      const email = getParam("lis_person_contact_email_primary");
 
-      const result = resolveLtiLaunchIdentityAndBindings(
-        dbManager,
-        sessionService,
-        {
-          platform,
-          dockKind: "lti11",
-          externalSubject: userId,
-          ...(externalUsername !== undefined && externalUsername.length > 0
-            ? { externalUsername }
-            : {}),
-          ...(displayName !== undefined && displayName.length > 0
-            ? { displayName }
-            : {}),
-          ...(firstName !== undefined && firstName.length > 0
-            ? { firstName }
-            : {}),
-          ...(lastName !== undefined && lastName.length > 0
-            ? { lastName }
-            : {}),
-          ...(email !== undefined && email.length > 0 ? { email } : {}),
-          rawRoles,
-          contextId,
-          ...(contextTitle !== undefined && contextTitle.length > 0
-            ? { contextTitle }
-            : {}),
-          ...(contextLabel !== undefined && contextLabel.length > 0
-            ? { contextLabel }
-            : {}),
-          ...(resourceLinkId !== undefined && resourceLinkId.length > 0
-            ? { resourceLinkId }
-            : {}),
-          ...(resourceLinkTitle !== undefined && resourceLinkTitle.length > 0
-            ? { resourceLinkTitle }
-            : {}),
-          ...(assignmentSlug !== undefined && assignmentSlug.length > 0
-            ? { assignmentSlug }
-            : {}),
-          ...(templateSlug !== undefined && templateSlug.length > 0
-            ? { templateSlug }
-            : {}),
-          ...(continueFromSlug !== undefined && continueFromSlug.length > 0
-            ? { continueFromSlug }
-            : {}),
-          ...(moduleKind !== undefined && moduleKind.length > 0
-            ? { moduleKind }
-            : {}),
-          claimsJson: {
-            roles: rawRoles,
-            matchedBaseUrl: sigResult.matchedBaseUrl ?? null,
+      let result;
+      try {
+        result = resolveLtiLaunchIdentityAndBindings(
+          dbManager,
+          sessionService,
+          {
+            platform,
+            dockKind: "lti11",
+            externalSubject: userId,
+            ...(externalUsername !== undefined && externalUsername.length > 0
+              ? { externalUsername }
+              : {}),
+            ...(displayName !== undefined && displayName.length > 0
+              ? { displayName }
+              : {}),
+            ...(firstName !== undefined && firstName.length > 0
+              ? { firstName }
+              : {}),
+            ...(lastName !== undefined && lastName.length > 0
+              ? { lastName }
+              : {}),
+            ...(email !== undefined && email.length > 0 ? { email } : {}),
+            rawRoles,
+            contextId,
+            ...(contextTitle !== undefined && contextTitle.length > 0
+              ? { contextTitle }
+              : {}),
+            ...(contextLabel !== undefined && contextLabel.length > 0
+              ? { contextLabel }
+              : {}),
+            ...(resourceLinkId !== undefined && resourceLinkId.length > 0
+              ? { resourceLinkId }
+              : {}),
+            ...(resourceLinkTitle !== undefined && resourceLinkTitle.length > 0
+              ? { resourceLinkTitle }
+              : {}),
+            ...(assignmentSlug !== undefined && assignmentSlug.length > 0
+              ? { assignmentSlug }
+              : {}),
+            ...(templateSlug !== undefined && templateSlug.length > 0
+              ? { templateSlug }
+              : {}),
+            ...(continueFromSlug !== undefined && continueFromSlug.length > 0
+              ? { continueFromSlug }
+              : {}),
+            ...(moduleKind !== undefined && moduleKind.length > 0
+              ? { moduleKind }
+              : {}),
+            claimsJson: {
+              roles: rawRoles,
+              matchedBaseUrl: sigResult.matchedBaseUrl ?? null,
+            },
           },
-        },
-      );
+        );
+      } catch (err: unknown) {
+        if (err instanceof UserLockedError) {
+          return reply.code(403).send({
+            code: "account_locked",
+            message: "User account is locked",
+          });
+        }
+        throw err;
+      }
 
       // Safari-ITP safe: 303 See Other to fragment URL (#code=...), 0 Set-Cookie headers.
       return reply.redirect(result.handoffUrl, 303);

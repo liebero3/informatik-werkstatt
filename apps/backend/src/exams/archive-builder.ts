@@ -17,6 +17,30 @@ const ZIP_UTF8_FLAG = 0x0800;
 const LOCAL_FILE_HEADER_SIG = 0x04034b50;
 const CENTRAL_DIR_HEADER_SIG = 0x02014b50;
 const EOCD_SIG = 0x06054b50;
+const MAX_ZIP_ENTRY_BYTES = 32 * 1024 * 1024; // 32 MiB zip-bomb hard cap
+
+/**
+ * Validates that a ZIP entry path is strictly relative, normalized, and free
+ * of Zip-Slip traversal (`..`, leading `/`, backslashes, NUL bytes, empty segments).
+ */
+export function assertSafeZipEntryPath(entryPath: string): void {
+  if (
+    entryPath.length === 0 ||
+    entryPath.startsWith("/") ||
+    entryPath.endsWith("/") ||
+    entryPath.includes("\\") ||
+    entryPath.includes("\0") ||
+    /^[A-Za-z]:/.test(entryPath)
+  ) {
+    throw new Error(`Unsafe ZIP entry path: '${entryPath}'`);
+  }
+  const segments = entryPath.split("/");
+  for (const seg of segments) {
+    if (seg.length === 0 || seg === "." || seg === "..") {
+      throw new Error(`Unsafe ZIP entry path segment '${seg}' in '${entryPath}'`);
+    }
+  }
+}
 
 // Precomputed IEEE 802.3 CRC-32 lookup table.
 const CRC32_TABLE = (() => {
@@ -73,6 +97,15 @@ export interface ZipInputEntry {
  * Zero external dependencies.
  */
 export function buildDeterministicZip(entries: readonly ZipInputEntry[]): Buffer {
+  const seenNames = new Set<string>();
+  for (const entry of entries) {
+    assertSafeZipEntryPath(entry.name);
+    if (seenNames.has(entry.name)) {
+      throw new Error(`Duplicate ZIP entry name: '${entry.name}'`);
+    }
+    seenNames.add(entry.name);
+  }
+
   const sorted = [...entries].sort((a, b) =>
     Buffer.compare(Buffer.from(a.name, "utf8"), Buffer.from(b.name, "utf8")),
   );
@@ -200,6 +233,11 @@ export function readZipEntries(zipBuffer: Buffer): Map<string, Buffer> {
     const name = zipBuffer.subarray(cdPos + 46, cdPos + 46 + nameLen).toString("utf8");
     cdPos += 46 + nameLen + extraLen + commentLen;
 
+    assertSafeZipEntryPath(name);
+    if (entries.has(name)) {
+      throw new Error(`Invalid ZIP: duplicate entry name '${name}'`);
+    }
+
     if (localHeaderOffset + 30 > zipBuffer.byteLength) {
       throw new Error(`Invalid ZIP: local header out of bounds for '${name}'`);
     }
@@ -207,9 +245,42 @@ export function readZipEntries(zipBuffer: Buffer): Map<string, Buffer> {
       throw new Error(`Invalid ZIP: bad local file header signature for '${name}'`);
     }
 
+    const localMethod = zipBuffer.readUInt16LE(localHeaderOffset + 8);
+    const localCrc = zipBuffer.readUInt32LE(localHeaderOffset + 14);
+    const localCompressedSize = zipBuffer.readUInt32LE(localHeaderOffset + 18);
+    const localUncompressedSize = zipBuffer.readUInt32LE(localHeaderOffset + 22);
     const localNameLen = zipBuffer.readUInt16LE(localHeaderOffset + 26);
     const localExtraLen = zipBuffer.readUInt16LE(localHeaderOffset + 28);
-    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+
+    const localNameStart = localHeaderOffset + 30;
+    const localNameEnd = localNameStart + localNameLen;
+    if (localNameEnd > zipBuffer.byteLength) {
+      throw new Error(`Invalid ZIP: local filename out of bounds for '${name}'`);
+    }
+    const localName = zipBuffer.subarray(localNameStart, localNameEnd).toString("utf8");
+    if (localName !== name) {
+      throw new Error(
+        `Invalid ZIP: local header filename '${localName}' does not match central directory '${name}'`,
+      );
+    }
+    if (
+      localMethod !== method ||
+      localCrc !== expectedCrc ||
+      localCompressedSize !== compressedSize ||
+      localUncompressedSize !== uncompressedSize
+    ) {
+      throw new Error(
+        `Invalid ZIP: local header metadata mismatch for '${name}'`,
+      );
+    }
+
+    if (uncompressedSize > MAX_ZIP_ENTRY_BYTES) {
+      throw new Error(
+        `Invalid ZIP: entry '${name}' exceeds maximum allowed uncompressed size (${MAX_ZIP_ENTRY_BYTES} bytes)`,
+      );
+    }
+
+    const dataStart = localNameEnd + localExtraLen;
     const dataEnd = dataStart + compressedSize;
     if (dataEnd > zipBuffer.byteLength) {
       throw new Error(`Invalid ZIP: compressed data out of bounds for '${name}'`);
@@ -220,7 +291,11 @@ export function readZipEntries(zipBuffer: Buffer): Map<string, Buffer> {
     if (method === 0) {
       data = Buffer.from(compressedData);
     } else if (method === 8) {
-      data = Buffer.from(inflateRawSync(compressedData));
+      data = Buffer.from(
+        inflateRawSync(compressedData, {
+          maxOutputLength: Math.min(uncompressedSize, MAX_ZIP_ENTRY_BYTES),
+        }),
+      );
     } else {
       throw new Error(`Unsupported ZIP compression method ${method} for '${name}'`);
     }
@@ -416,8 +491,10 @@ export function buildExamArchive(input: ExamArchiveBuildInput): BuiltExamArchive
 
     const manifestFiles: ExamArchiveManifestFile[] = [];
     for (const relPath of sortedPaths) {
+      assertSafeZipEntryPath(relPath);
       const fileBuf = attempt.files.get(relPath)!;
       const zipPath = `${attemptDir}/${relPath}`;
+      assertSafeZipEntryPath(zipPath);
       const fileSha256 = sha256Hex(fileBuf);
 
       zipEntries.push({ name: zipPath, data: fileBuf });
@@ -587,8 +664,32 @@ export function verifyExamArchive(
     return { valid: false, reason: "AKTE.txt SHA-256 does not match MANIFEST.json" };
   }
 
+  const expectedZipPaths = new Set<string>([
+    "MANIFEST.json",
+    "MANIFEST.sig",
+    "PUBLIC_KEY.pem",
+    "AKTE.txt",
+  ]);
+
   for (const attempt of manifest.attempts) {
     for (const file of attempt.files) {
+      try {
+        assertSafeZipEntryPath(file.zipPath);
+      } catch (err: unknown) {
+        return {
+          valid: false,
+          reason:
+            err instanceof Error ? err.message : `Unsafe manifest path '${file.zipPath}'`,
+        };
+      }
+      if (expectedZipPaths.has(file.zipPath)) {
+        return {
+          valid: false,
+          reason: `Duplicate or reserved zipPath '${file.zipPath}' in MANIFEST.json`,
+        };
+      }
+      expectedZipPaths.add(file.zipPath);
+
       const actualBuf = entries.get(file.zipPath);
       if (actualBuf === undefined) {
         return {
@@ -609,6 +710,22 @@ export function verifyExamArchive(
         };
       }
     }
+  }
+
+  // Exact entry-set verification: reject any extra/unlisted files in the archive!
+  for (const actualPath of entries.keys()) {
+    if (!expectedZipPaths.has(actualPath)) {
+      return {
+        valid: false,
+        reason: `Unexpected unlisted entry '${actualPath}' in archive`,
+      };
+    }
+  }
+  if (entries.size !== expectedZipPaths.size) {
+    return {
+      valid: false,
+      reason: "Archive entry count does not match MANIFEST.json",
+    };
   }
 
   return {

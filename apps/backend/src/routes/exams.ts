@@ -12,7 +12,10 @@ import {
 } from "@oide/contracts";
 import type { DatabaseManager } from "../db/database-manager.js";
 import type { CasBlobStore } from "../storage/cas-blob-store.js";
-import type { GitObjectStore } from "../storage/git-object-store.js";
+import {
+  ImmutableRefError,
+  type GitObjectStore,
+} from "../storage/git-object-store.js";
 import type { RealtimeBroker } from "../realtime/broker.js";
 import { sha256Hex } from "../auth/session-service.js";
 import {
@@ -725,39 +728,71 @@ export function registerExamRoutes(
       }
 
       const body = request.body as TransitionExamStateRequest;
-      const allowedNext = VALID_STATE_TRANSITIONS[exam.state];
-      if (!allowedNext.includes(body.state)) {
-        return reply.code(409).send({
-          code: "invalid_state_transition",
-          message: `Cannot transition exam from '${exam.state}' to '${body.state}'`,
-        });
-      }
-
       const nowIso = new Date().toISOString();
-      const updated = dbManager.writeTx((db) => {
-        db.prepare(
-          `UPDATE exams
-              SET state = ?,
-                  opened_at = CASE WHEN ? = 'running' AND opened_at IS NULL THEN ? ELSE opened_at END,
-                  collected_at = CASE WHEN ? = 'collecting' AND collected_at IS NULL THEN ? ELSE collected_at END,
-                  closed_at = CASE WHEN ? = 'closed' AND closed_at IS NULL THEN ? ELSE closed_at END,
-                  updated_at = ?
-            WHERE id = ?`,
-        ).run(
-          body.state,
-          body.state,
-          nowIso,
-          body.state,
-          nowIso,
-          body.state,
-          nowIso,
-          nowIso,
-          examId,
-        );
-        return db
+      const txResult = dbManager.writeTx((db) => {
+        const current = db
+          .prepare("SELECT state FROM exams WHERE id = ?")
+          .get(examId) as { state: ExamLifecycleState } | undefined;
+        if (current === undefined) {
+          return { kind: "not_found" as const };
+        }
+        const allowedNext = VALID_STATE_TRANSITIONS[current.state];
+        if (!allowedNext.includes(body.state)) {
+          return {
+            kind: "invalid" as const,
+            fromState: current.state,
+          };
+        }
+        const upd = db
+          .prepare(
+            `UPDATE exams
+                SET state = ?,
+                    opened_at = CASE WHEN ? = 'running' AND opened_at IS NULL THEN ? ELSE opened_at END,
+                    collected_at = CASE WHEN ? = 'collecting' AND collected_at IS NULL THEN ? ELSE collected_at END,
+                    closed_at = CASE WHEN ? = 'closed' AND closed_at IS NULL THEN ? ELSE closed_at END,
+                    updated_at = ?
+              WHERE id = ? AND state = ?`,
+          )
+          .run(
+            body.state,
+            body.state,
+            nowIso,
+            body.state,
+            nowIso,
+            body.state,
+            nowIso,
+            nowIso,
+            examId,
+            current.state,
+          );
+        if (Number(upd.changes) !== 1) {
+          return { kind: "conflict" as const };
+        }
+        const updatedRow = db
           .prepare("SELECT * FROM exams WHERE id = ?")
           .get(examId) as unknown as ExamRow;
+        return { kind: "ok" as const, updated: updatedRow };
       }, "exams:transition-state");
+
+      if (txResult.kind === "not_found") {
+        return reply.code(404).send({
+          code: "exam_not_found",
+          message: "Exam not found",
+        });
+      }
+      if (txResult.kind === "invalid") {
+        return reply.code(409).send({
+          code: "invalid_state_transition",
+          message: `Cannot transition exam from '${txResult.fromState}' to '${body.state}'`,
+        });
+      }
+      if (txResult.kind === "conflict") {
+        return reply.code(409).send({
+          code: "state_transition_conflict",
+          message: "Concurrent exam state transition detected",
+        });
+      }
+      const updated = txResult.updated;
 
       const endsAt =
         updated.state === "running" && updated.opened_at !== null
@@ -847,6 +882,13 @@ export function registerExamRoutes(
 
       if (existingAttempt !== undefined) {
         if (existingAttempt.state === "writing" && existingAttempt.workspace_id !== null) {
+          // Ensure current session is locked to the resumed active attempt.
+          dbManager.writeTx((db) => {
+            db.prepare(
+              "UPDATE sessions SET exam_lock_attempt_id = ? WHERE id = ?",
+            ).run(existingAttempt.id, authCtx.sessionIdHash);
+          }, "exams:resume-session-lock");
+
           const deadlineMs =
             existingAttempt.deadline_at !== null
               ? Date.parse(existingAttempt.deadline_at)
@@ -964,11 +1006,18 @@ export function registerExamRoutes(
       let originSource: "exam" | "predecessor" = "exam";
       let sourceSpec: Record<string, unknown> = { kind: "template" };
 
-      const wantsStudentClone =
-        body.sourceWorkspaceId !== undefined ||
-        settings.sourceMode === "student_workspace";
+      if (
+        body.sourceWorkspaceId !== undefined &&
+        settings.sourceMode !== "student_workspace"
+      ) {
+        return reply.code(400).send({
+          code: "source_workspace_not_allowed",
+          message:
+            "sourceWorkspaceId is only permitted for exams configured with sourceMode='student_workspace'",
+        });
+      }
 
-      if (wantsStudentClone) {
+      if (settings.sourceMode === "student_workspace") {
         if (body.sourceWorkspaceId !== undefined) {
           const parsedWsId = parsePositiveIntId(body.sourceWorkspaceId);
           if (parsedWsId === null) {
@@ -979,8 +1028,22 @@ export function registerExamRoutes(
           }
           const owned = dbManager.read((db) => {
             return db
-              .prepare("SELECT id, owner_id FROM workspaces WHERE id = ?")
-              .get(parsedWsId) as { id: number; owner_id: number } | undefined;
+              .prepare(
+                `SELECT w.id, w.owner_id, w.course_id, w.exam_attempt_id,
+                        a.slug AS assignment_slug
+                   FROM workspaces w
+                   LEFT JOIN assignments a ON a.id = w.assignment_id
+                  WHERE w.id = ?`,
+              )
+              .get(parsedWsId) as
+              | {
+                  id: number;
+                  owner_id: number;
+                  course_id: number | null;
+                  exam_attempt_id: number | null;
+                  assignment_slug: string | null;
+                }
+              | undefined;
           });
           if (owned === undefined) {
             return reply.code(404).send({
@@ -988,10 +1051,17 @@ export function registerExamRoutes(
               message: "Source workspace not found",
             });
           }
-          if (owned.owner_id !== userId) {
+          if (
+            owned.owner_id !== userId ||
+            owned.course_id !== exam.course_id ||
+            owned.exam_attempt_id !== null ||
+            (settings.sourceAssignmentSlug !== undefined &&
+              owned.assignment_slug !== settings.sourceAssignmentSlug)
+          ) {
             return reply.code(403).send({
               code: "forbidden",
-              message: "Cannot clone another student's workspace",
+              message:
+                "Source workspace must belong to the student in this course, must not be an exam workspace, and must match the configured assignment",
             });
           }
           sourceWorkspaceId = owned.id;
@@ -1246,45 +1316,60 @@ export function registerExamRoutes(
 
       const authCtx = request.authContext!;
       const userId = Number.parseInt(authCtx.principal.userId, 10);
+      const submitNowIso = new Date().toISOString();
 
-      const attempt = dbManager.read((db) => {
-        return db
+      // Step 1 (atomic short writeTx, 0 disk I/O): transition writing -> submitted,
+      // mark workspace readonly, and snapshot workspace_files to eliminate submit/save races.
+      const claimResult = dbManager.writeTx((db) => {
+        const attempt = db
           .prepare(
             `SELECT * FROM exam_attempts
               WHERE exam_id = ? AND user_id = ? AND state != 'archived'
               LIMIT 1`,
           )
           .get(examId, userId) as unknown as ExamAttemptRow | undefined;
-      });
-      if (attempt === undefined || attempt.workspace_id === null) {
-        return reply.code(404).send({
-          code: "attempt_not_found",
-          message: "No active exam attempt found for this user",
-        });
-      }
 
-      if (
-        attempt.state === "frozen" &&
-        attempt.frozen_commit_oid !== null &&
-        attempt.receipt_sha256 !== null
-      ) {
-        return reply.code(200).send({
-          attemptId: String(attempt.id),
-          state: "frozen",
-          frozenCommitOid: attempt.frozen_commit_oid,
-          receiptSha256: attempt.receipt_sha256,
-        });
-      }
+        if (attempt === undefined || attempt.workspace_id === null) {
+          return { kind: "not_found" as const };
+        }
 
-      if (attempt.state !== "writing" && attempt.state !== "submitted") {
-        return reply.code(409).send({
-          code: "attempt_not_submittable",
-          message: `Cannot submit attempt in state '${attempt.state}'`,
-        });
-      }
+        if (
+          attempt.state === "frozen" &&
+          attempt.frozen_commit_oid !== null &&
+          attempt.receipt_sha256 !== null
+        ) {
+          return {
+            kind: "already_frozen" as const,
+            attemptId: attempt.id,
+            frozenCommitOid: attempt.frozen_commit_oid,
+            receiptSha256: attempt.receipt_sha256,
+          };
+        }
 
-      const wsFiles = dbManager.read((db) => {
-        return db
+        const claim = db
+          .prepare(
+            `UPDATE exam_attempts
+                SET state = 'submitted',
+                    submitted_at = COALESCE(submitted_at, ?),
+                    ended_by = 'submit',
+                    remaining_ms = 0,
+                    updated_at = ?
+              WHERE id = ? AND state = 'writing'`,
+          )
+          .run(submitNowIso, submitNowIso, attempt.id);
+
+        if (Number(claim.changes) === 0) {
+          return {
+            kind: "conflict" as const,
+            state: attempt.state,
+          };
+        }
+
+        db.prepare(
+          "UPDATE workspaces SET is_readonly = 1, updated_at = ? WHERE id = ?",
+        ).run(submitNowIso, attempt.workspace_id);
+
+        const wsFiles = db
           .prepare(
             `SELECT path, content_text
                FROM workspace_files
@@ -1295,31 +1380,98 @@ export function registerExamRoutes(
           path: string;
           content_text: string;
         }>;
-      });
+
+        return {
+          kind: "claimed" as const,
+          attemptId: attempt.id,
+          workspaceId: attempt.workspace_id,
+          wsFiles,
+        };
+      }, "exams:submit-claim");
+
+      if (claimResult.kind === "not_found") {
+        return reply.code(404).send({
+          code: "attempt_not_found",
+          message: "No active exam attempt found for this user",
+        });
+      }
+      if (claimResult.kind === "already_frozen") {
+        return reply.code(200).send({
+          attemptId: String(claimResult.attemptId),
+          state: "frozen",
+          frozenCommitOid: claimResult.frozenCommitOid,
+          receiptSha256: claimResult.receiptSha256,
+        });
+      }
+      if (claimResult.kind === "conflict") {
+        return reply.code(409).send({
+          code: "attempt_not_submittable",
+          message: `Cannot submit attempt in state '${claimResult.state}'`,
+        });
+      }
 
       const fileMap = new Map<string, string>();
-      for (const f of wsFiles) {
+      for (const f of claimResult.wsFiles) {
         fileMap.set(f.path, f.content_text);
       }
 
       const baselineOid = await gitStore.readRef(
-        attempt.workspace_id,
+        claimResult.workspaceId,
         "refs/oide/baseline",
       );
 
-      // Seal immutable refs/oide/exam-frozen OUTSIDE writeTx!
-      const frozenCommit = await gitStore.commitSnapshot({
-        workspaceId: attempt.workspace_id,
-        ref: "refs/oide/exam-frozen",
-        files: fileMap,
-        parentOid: baselineOid,
-        message: `Exam submission freeze for exam ${examId}, attempt ${attempt.id}`,
-        author: { kind: "student", userId },
-      });
+      // Step 2 (outside writeTx): seal immutable refs/oide/exam-frozen in GitObjectStore.
+      let frozenCommit;
+      try {
+        frozenCommit = await gitStore.commitSnapshot({
+          workspaceId: claimResult.workspaceId,
+          ref: "refs/oide/exam-frozen",
+          files: fileMap,
+          parentOid: baselineOid,
+          message: `Exam submission freeze for exam ${examId}, attempt ${claimResult.attemptId}`,
+          author: { kind: "student", userId },
+        });
+      } catch (err: unknown) {
+        if (err instanceof ImmutableRefError) {
+          const raced = dbManager.read((db) => {
+            return db
+              .prepare(
+                "SELECT id, state, frozen_commit_oid, receipt_sha256 FROM exam_attempts WHERE id = ?",
+              )
+              .get(claimResult.attemptId) as
+              | {
+                  id: number;
+                  state: string;
+                  frozen_commit_oid: string | null;
+                  receipt_sha256: string | null;
+                }
+              | undefined;
+          });
+          if (
+            raced !== undefined &&
+            raced.state === "frozen" &&
+            raced.frozen_commit_oid !== null &&
+            raced.receipt_sha256 !== null
+          ) {
+            return reply.code(200).send({
+              attemptId: String(raced.id),
+              state: "frozen",
+              frozenCommitOid: raced.frozen_commit_oid,
+              receiptSha256: raced.receipt_sha256,
+            });
+          }
+          return reply.code(409).send({
+            code: "attempt_already_frozen",
+            message: "Exam attempt has already been frozen",
+          });
+        }
+        throw err;
+      }
 
       const receiptSha256 = frozenCommit.receiptSha256!;
-      const nowIso = new Date().toISOString();
+      const frozenNowIso = new Date().toISOString();
 
+      // Step 3 (short writeTx): finalize frozen metadata & unlock session.
       dbManager.writeTx((db) => {
         db.prepare(
           `INSERT OR IGNORE INTO snapshots (
@@ -1327,38 +1479,30 @@ export function registerExamRoutes(
              changed_files, created_at
            ) VALUES (?, 'refs/oide/exam-frozen', ?, ?, ?, 'exam_submit', ?, ?, ?)`,
         ).run(
-          attempt.workspace_id,
+          claimResult.workspaceId,
           frozenCommit.oid,
           baselineOid,
           frozenCommit.treeOid,
           `Exam submission freeze for exam ${examId}`,
-          wsFiles.length,
-          nowIso,
+          claimResult.wsFiles.length,
+          frozenNowIso,
         );
 
         db.prepare(
           `UPDATE exam_attempts
               SET state = 'frozen',
-                  submitted_at = COALESCE(submitted_at, ?),
                   frozen_at = ?,
                   frozen_commit_oid = ?,
                   receipt_sha256 = ?,
-                  ended_by = 'submit',
-                  remaining_ms = 0,
                   updated_at = ?
             WHERE id = ?`,
         ).run(
-          nowIso,
-          nowIso,
+          frozenNowIso,
           frozenCommit.oid,
           receiptSha256,
-          nowIso,
-          attempt.id,
+          frozenNowIso,
+          claimResult.attemptId,
         );
-
-        db.prepare(
-          "UPDATE workspaces SET is_readonly = 1, updated_at = ? WHERE id = ?",
-        ).run(nowIso, attempt.workspace_id);
 
         db.prepare(
           "UPDATE sessions SET exam_lock_attempt_id = NULL WHERE id = ?",
@@ -1368,15 +1512,15 @@ export function registerExamRoutes(
           `INSERT INTO exam_events (attempt_id, kind, at, commit_oid, detail_json)
            VALUES (?, 'submitted', ?, ?, ?)`,
         ).run(
-          attempt.id,
-          nowIso,
+          claimResult.attemptId,
+          frozenNowIso,
           frozenCommit.oid,
           JSON.stringify({ receiptSha256 }),
         );
       }, "exams:submit-freeze");
 
       return reply.code(200).send({
-        attemptId: String(attempt.id),
+        attemptId: String(claimResult.attemptId),
         state: "frozen",
         frozenCommitOid: frozenCommit.oid,
         receiptSha256,

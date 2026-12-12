@@ -143,6 +143,16 @@ export interface LtiPlatformRow {
   readonly enabled: number;
 }
 
+export class UserLockedError extends Error {
+  readonly userId: number;
+
+  constructor(userId: number) {
+    super(`User account ${userId} is locked`);
+    this.name = "UserLockedError";
+    this.userId = userId;
+  }
+}
+
 export interface LtiLaunchResolutionInput {
   readonly platform: LtiPlatformRow;
   readonly dockKind: "lti13" | "lti11";
@@ -152,6 +162,7 @@ export interface LtiLaunchResolutionInput {
   readonly firstName?: string;
   readonly lastName?: string;
   readonly email?: string;
+  readonly emailVerified?: boolean;
   readonly rawRoles: readonly string[];
   readonly contextId: string;
   readonly contextTitle?: string;
@@ -202,14 +213,19 @@ export function resolveLtiLaunchIdentityAndBindings(
     let userId: number | null = null;
     const existingIdentity = db
       .prepare(
-        `SELECT user_id FROM external_identities
-          WHERE provider = ? AND issuer = ? AND external_subject = ?`,
+        `SELECT ei.user_id, u.is_locked
+           FROM external_identities ei
+           JOIN users u ON u.id = ei.user_id
+          WHERE ei.provider = ? AND ei.issuer = ? AND ei.external_subject = ?`,
       )
       .get(input.dockKind, input.platform.issuer, input.externalSubject) as
-      | { user_id: number }
+      | { user_id: number; is_locked: number }
       | undefined;
 
     if (existingIdentity !== undefined) {
+      if (existingIdentity.is_locked === 1) {
+        throw new UserLockedError(existingIdentity.user_id);
+      }
       userId = existingIdentity.user_id;
       db.prepare(
         `UPDATE external_identities
@@ -224,16 +240,28 @@ export function resolveLtiLaunchIdentityAndBindings(
       );
     }
 
-    // Stage 3: Trusted federation circle (ONLY when platform.trusted_federation === 1 AND unique email).
+    // Stage 3: Trusted federation circle (ONLY when platform.trusted_federation === 1
+    // on BOTH sides, email is not explicitly unverified, account is not ephemeral/locked,
+    // and email uniquely matches a single user!).
     if (
       userId === null &&
       input.platform.trusted_federation === 1 &&
+      input.emailVerified !== false &&
       input.email !== undefined &&
       input.email.trim().length > 0
     ) {
       const matches = db
         .prepare(
-          "SELECT id FROM users WHERE school_id = ? AND email = ? COLLATE NOCASE",
+          `SELECT u.id
+             FROM users u
+            WHERE u.school_id = ?
+              AND u.email = ? COLLATE NOCASE
+              AND u.is_ephemeral = 0
+              AND u.is_locked = 0
+              AND EXISTS (
+                    SELECT 1 FROM external_identities ei
+                     WHERE ei.user_id = u.id AND ei.trusted_for_link = 1
+                  )`,
         )
         .all(schoolId, input.email.trim()) as Array<{ id: number }>;
       if (matches.length === 1 && matches[0] !== undefined) {
@@ -295,11 +323,12 @@ export function resolveLtiLaunchIdentityAndBindings(
         );
       userId = Number(userRes.lastInsertRowid);
 
+      const trustedForLink = input.platform.trusted_federation === 1 ? 1 : 0;
       db.prepare(
         `INSERT INTO external_identities (
            user_id, provider, issuer, external_subject, external_username,
            email, trusted_for_link, claims_json, last_login_at
-         ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         userId,
         input.dockKind,
@@ -307,6 +336,7 @@ export function resolveLtiLaunchIdentityAndBindings(
         input.externalSubject,
         input.externalUsername ?? null,
         input.email?.trim() ?? null,
+        trustedForLink,
         JSON.stringify(input.claimsJson ?? {}),
         nowIso,
       );

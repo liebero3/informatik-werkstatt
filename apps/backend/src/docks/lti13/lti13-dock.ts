@@ -13,6 +13,7 @@ import type { DatabaseManager } from "../../db/database-manager.js";
 import { sha256Hex, type SessionService } from "../../auth/session-service.js";
 import {
   resolveLtiLaunchIdentityAndBindings,
+  UserLockedError,
   type LtiPlatformRow,
 } from "../lti-shared.js";
 
@@ -129,6 +130,36 @@ function parsePlatformConfig(raw: string): Lti13PlatformConfig {
   return {};
 }
 
+function isLocalhostHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === "localhost" || lower === "127.0.0.1" || lower === "[::1]";
+}
+
+function isAllowedPlatformUrl(
+  rawUrl: string | undefined,
+  allowInsecureLocalhost: boolean,
+): boolean {
+  if (rawUrl === undefined || rawUrl.trim().length === 0) {
+    return false;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === "https:") {
+      return true;
+    }
+    if (
+      parsed.protocol === "http:" &&
+      allowInsecureLocalhost &&
+      isLocalhostHostname(parsed.hostname)
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 function getStringField(
   obj: Record<string, unknown>,
   key: string,
@@ -157,10 +188,12 @@ export function registerLti13Dock(
     jwksResolver ??
     ((_platform, platformConfig) => {
       if (
-        platformConfig.jwksUri === undefined ||
-        platformConfig.jwksUri.length === 0
+        !isAllowedPlatformUrl(platformConfig.jwksUri, config.devAuthEnabled) ||
+        platformConfig.jwksUri === undefined
       ) {
-        throw new Error("LTI 1.3 platform missing jwksUri in config_json");
+        throw new Error(
+          "LTI 1.3 platform has missing or disallowed jwksUri (https: required)",
+        );
       }
       let cached = remoteJwksCache.get(platformConfig.jwksUri);
       if (cached === undefined) {
@@ -230,25 +263,41 @@ export function registerLti13Dock(
       };
     }
 
-    const platform = dbManager.read((db) => {
+    const platformLookup = dbManager.read((db) => {
       if (clientId !== undefined) {
-        return db
+        const row = db
           .prepare(
             `SELECT * FROM dock_platforms
               WHERE dock_kind = 'lti13' AND enabled = 1 AND issuer = ? AND client_id = ?
               LIMIT 1`,
           )
           .get(iss, clientId) as unknown as LtiPlatformRow | undefined;
+        return { kind: "single" as const, platform: row };
       }
-      return db
+      const rows = db
         .prepare(
           `SELECT * FROM dock_platforms
             WHERE dock_kind = 'lti13' AND enabled = 1 AND issuer = ?
-            LIMIT 1`,
+            LIMIT 2`,
         )
-        .get(iss) as unknown as LtiPlatformRow | undefined;
+        .all(iss) as unknown as LtiPlatformRow[];
+      if (rows.length > 1) {
+        return { kind: "ambiguous" as const };
+      }
+      return { kind: "single" as const, platform: rows[0] };
     });
 
+    if (platformLookup.kind === "ambiguous") {
+      return {
+        ok: false,
+        status: 400,
+        code: "ambiguous_lti_platform",
+        message:
+          "Multiple LTI 1.3 platforms match this issuer; client_id is required",
+      };
+    }
+
+    const platform = platformLookup.platform;
     if (platform === undefined) {
       return {
         ok: false,
@@ -260,14 +309,15 @@ export function registerLti13Dock(
 
     const platformConfig = parsePlatformConfig(platform.config_json);
     if (
-      platformConfig.authEndpoint === undefined ||
-      platformConfig.authEndpoint.length === 0
+      !isAllowedPlatformUrl(platformConfig.authEndpoint, config.devAuthEnabled) ||
+      platformConfig.authEndpoint === undefined
     ) {
       return {
         ok: false,
         status: 500,
         code: "misconfigured_lti_platform",
-        message: "LTI 1.3 platform is missing authEndpoint",
+        message:
+          "LTI 1.3 platform has missing or disallowed authEndpoint (https: required)",
       };
     }
 
@@ -392,36 +442,28 @@ export function registerLti13Dock(
       const tokenKey = sha256Hex(`lti13_state:${state}`);
       const nowIso = new Date().toISOString();
       const consumed = dbManager.writeTx((db) => {
-        const row = db
-          .prepare(
-            `SELECT payload_json, expires_at, consumed_at
-               FROM ephemeral_tokens
-              WHERE token_key = ? AND purpose = 'lti_nonce'`,
-          )
-          .get(tokenKey) as
-          | {
-              payload_json: string;
-              expires_at: string;
-              consumed_at: string | null;
-            }
-          | undefined;
-
-        if (
-          row === undefined ||
-          row.consumed_at !== null ||
-          row.expires_at <= nowIso
-        ) {
-          return null;
-        }
-
         const upd = db
           .prepare(
             `UPDATE ephemeral_tokens
                 SET consumed_at = ?
-              WHERE token_key = ? AND consumed_at IS NULL`,
+              WHERE token_key = ?
+                AND purpose = 'lti_nonce'
+                AND consumed_at IS NULL
+                AND expires_at > ?`,
           )
-          .run(nowIso, tokenKey);
-        if (Number(upd.changes) === 0) {
+          .run(nowIso, tokenKey, nowIso);
+        if (Number(upd.changes) !== 1) {
+          return null;
+        }
+
+        const row = db
+          .prepare(
+            `SELECT payload_json
+               FROM ephemeral_tokens
+              WHERE token_key = ? AND purpose = 'lti_nonce'`,
+          )
+          .get(tokenKey) as { payload_json: string } | undefined;
+        if (row === undefined) {
           return null;
         }
 
@@ -463,6 +505,7 @@ export function registerLti13Dock(
           issuer: platform.issuer,
           audience: platform.client_id,
           algorithms: ["RS256"],
+          requiredClaims: ["exp", "iat", "sub", "nonce"],
         });
         payload = verified.payload as Record<string, unknown>;
       } catch (err: unknown) {
@@ -475,6 +518,16 @@ export function registerLti13Dock(
         });
       }
 
+      // Per OIDC Core §3.1.3.7: if aud is a multi-element array, azp MUST match client_id.
+      if (Array.isArray(payload["aud"]) && payload["aud"].length > 1) {
+        if (payload["azp"] !== platform.client_id) {
+          return reply.code(401).send({
+            code: "invalid_azp",
+            message: "LTI 1.3 id_token with multiple audiences must have matching azp",
+          });
+        }
+      }
+
       // Verify exact nonce match.
       if (payload["nonce"] !== consumed.nonce) {
         return reply.code(401).send({
@@ -485,23 +538,27 @@ export function registerLti13Dock(
 
       const messageType = payload[LTI_CLAIM_MESSAGE_TYPE];
       const version = payload[LTI_CLAIM_VERSION];
-      const deploymentId = payload[LTI_CLAIM_DEPLOYMENT_ID];
+      const deploymentId = getStringField(payload, LTI_CLAIM_DEPLOYMENT_ID);
       const sub = getStringField(payload, "sub");
 
       if (
         messageType !== "LtiResourceLinkRequest" ||
         version !== "1.3.0" ||
-        sub === undefined
+        sub === undefined ||
+        deploymentId === undefined
       ) {
         return reply.code(400).send({
           code: "invalid_lti_claims",
-          message: "Invalid or unsupported LTI 1.3 message claims",
+          message: "Invalid or missing required LTI 1.3 message claims",
         });
       }
 
       if (
-        platform.deployment_id.length > 0 &&
-        deploymentId !== platform.deployment_id
+        (platform.deployment_id.length > 0 &&
+          deploymentId !== platform.deployment_id) ||
+        (consumed.deploymentId !== undefined &&
+          consumed.deploymentId.length > 0 &&
+          deploymentId !== consumed.deploymentId)
       ) {
         return reply.code(401).send({
           code: "invalid_deployment_id",
@@ -554,35 +611,51 @@ export function registerLti13Dock(
       const firstName = getStringField(payload, "given_name");
       const lastName = getStringField(payload, "family_name");
       const email = getStringField(payload, "email");
+      const emailVerified =
+        typeof payload["email_verified"] === "boolean"
+          ? payload["email_verified"]
+          : undefined;
 
-      const result = resolveLtiLaunchIdentityAndBindings(
-        dbManager,
-        sessionService,
-        {
-          platform,
-          dockKind: "lti13",
-          externalSubject: sub,
-          ...(externalUsername !== undefined ? { externalUsername } : {}),
-          ...(displayName !== undefined ? { displayName } : {}),
-          ...(firstName !== undefined ? { firstName } : {}),
-          ...(lastName !== undefined ? { lastName } : {}),
-          ...(email !== undefined ? { email } : {}),
-          rawRoles,
-          contextId,
-          ...(contextTitle !== undefined ? { contextTitle } : {}),
-          ...(contextLabel !== undefined ? { contextLabel } : {}),
-          ...(resourceLinkId !== undefined ? { resourceLinkId } : {}),
-          ...(resourceLinkTitle !== undefined ? { resourceLinkTitle } : {}),
-          ...(assignmentSlug !== undefined ? { assignmentSlug } : {}),
-          ...(templateSlug !== undefined ? { templateSlug } : {}),
-          ...(continueFromSlug !== undefined ? { continueFromSlug } : {}),
-          ...(moduleKind !== undefined ? { moduleKind } : {}),
-          claimsJson: {
-            roles: rawRoles,
-            deploymentId: deploymentId ?? null,
+      let result;
+      try {
+        result = resolveLtiLaunchIdentityAndBindings(
+          dbManager,
+          sessionService,
+          {
+            platform,
+            dockKind: "lti13",
+            externalSubject: sub,
+            ...(externalUsername !== undefined ? { externalUsername } : {}),
+            ...(displayName !== undefined ? { displayName } : {}),
+            ...(firstName !== undefined ? { firstName } : {}),
+            ...(lastName !== undefined ? { lastName } : {}),
+            ...(email !== undefined ? { email } : {}),
+            ...(emailVerified !== undefined ? { emailVerified } : {}),
+            rawRoles,
+            contextId,
+            ...(contextTitle !== undefined ? { contextTitle } : {}),
+            ...(contextLabel !== undefined ? { contextLabel } : {}),
+            ...(resourceLinkId !== undefined ? { resourceLinkId } : {}),
+            ...(resourceLinkTitle !== undefined ? { resourceLinkTitle } : {}),
+            ...(assignmentSlug !== undefined ? { assignmentSlug } : {}),
+            ...(templateSlug !== undefined ? { templateSlug } : {}),
+            ...(continueFromSlug !== undefined ? { continueFromSlug } : {}),
+            ...(moduleKind !== undefined ? { moduleKind } : {}),
+            claimsJson: {
+              roles: rawRoles,
+              deploymentId,
+            },
           },
-        },
-      );
+        );
+      } catch (err: unknown) {
+        if (err instanceof UserLockedError) {
+          return reply.code(403).send({
+            code: "account_locked",
+            message: "User account is locked",
+          });
+        }
+        throw err;
+      }
 
       // Safari-ITP safe: 303 See Other to fragment URL (#code=...), 0 Set-Cookie headers.
       return reply.redirect(result.handoffUrl, 303);

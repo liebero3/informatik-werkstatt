@@ -119,15 +119,26 @@ export function createApp(
   });
 
   // Zero-dependency application/x-www-form-urlencoded parser for LTI 1.3 & LTI 1.1 launches.
+  // Stores into Object.create(null) and preserves duplicate keys as string[] for RFC 5849.
   app.addContentTypeParser(
     "application/x-www-form-urlencoded",
     { parseAs: "string" },
     (_request, body, done) => {
       try {
         const params = new URLSearchParams(typeof body === "string" ? body : "");
-        const parsed: Record<string, string> = {};
+        const parsed: Record<string, string | string[]> = Object.create(null) as Record<
+          string,
+          string | string[]
+        >;
         for (const [k, v] of params.entries()) {
-          parsed[k] = v;
+          const existing = parsed[k];
+          if (existing === undefined) {
+            parsed[k] = v;
+          } else if (Array.isArray(existing)) {
+            existing.push(v);
+          } else {
+            parsed[k] = [existing, v];
+          }
         }
         done(null, parsed);
       } catch (err) {

@@ -139,7 +139,12 @@ export class OideEmbedElement extends BaseHTMLElement {
   private onMessageBound: ((ev: MessageEvent<unknown>) => void) | null = null;
 
   connectedCallback(): void {
-    if (this.iframe !== null) return;
+    if (this.iframe !== null) {
+      if (this.onMessageBound === null && this.targetOrigin) {
+        this.attachMessageListener();
+      }
+      return;
+    }
     this.moduleKind = normalizeEmbedModule(this.getAttribute("module"));
 
     const template = this.getAttribute("template")?.trim() ?? "";
@@ -211,6 +216,18 @@ export class OideEmbedElement extends BaseHTMLElement {
     iframe.style.border = "0";
     iframe.style.display = "block";
 
+    this.attachMessageListener();
+
+    // Replace fallback <pre><code> children cleanly without innerHTML.
+    while (this.firstChild) {
+      this.removeChild(this.firstChild);
+    }
+    this.appendChild(iframe);
+    this.iframe = iframe;
+  }
+
+  private attachMessageListener(): void {
+    if (this.onMessageBound !== null) return;
     this.onMessageBound = (ev: MessageEvent<unknown>) => {
       if (
         !this.iframe ||
@@ -245,13 +262,6 @@ export class OideEmbedElement extends BaseHTMLElement {
     };
 
     window.addEventListener("message", this.onMessageBound);
-
-    // Replace fallback <pre><code> children cleanly without innerHTML.
-    while (this.firstChild) {
-      this.removeChild(this.firstChild);
-    }
-    this.appendChild(iframe);
-    this.iframe = iframe;
   }
 
   private post(message: Record<string, unknown>): void {
