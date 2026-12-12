@@ -114,6 +114,25 @@ describe("@oide/java-engine/lsp — JavaLanguageService", () => {
       expect(items[0]?.label).toBe("zaehler");
       expect(items[0]?.kind).toBe("variable");
     });
+
+    it("returns [] for completions inside string literals and comments", () => {
+      const source = `public class Main {
+  public static void main(String[] args) {
+    Queue<String> q = new Queue<>();
+    String msg = "hello";
+    // qu
+    /* block qu */
+  }
+}`;
+      const insideString = source.indexOf('"hello"') + 6; // right after `hello` inside quotes
+      expect(lsp.getCompletions(URI, source, insideString)).toEqual([]);
+
+      const insideLineComment = source.indexOf("// qu") + "// qu".length;
+      expect(lsp.getCompletions(URI, source, insideLineComment)).toEqual([]);
+
+      const insideBlockComment = source.indexOf("/* block qu") + "/* block qu".length;
+      expect(lsp.getCompletions(URI, source, insideBlockComment)).toEqual([]);
+    });
   });
 
   describe("Hover", () => {
@@ -244,6 +263,29 @@ describe("@oide/java-engine/lsp — JavaLanguageService", () => {
 
       const sig2 = lsp.getSignatureHelp(URI, source, afterSecondComma);
       expect(sig2?.activeParameter).toBe(2);
+    });
+
+    it("ignores commas inside comments and string literals in SignatureHelp", () => {
+      const source = `public class Main {
+  static void f(int a, int b) {}
+  static void greet(String msg, int times) {}
+
+  public static void main(String[] args) {
+    f(1 /* , */, 2);
+    greet("a, b", 5);
+  }
+}`;
+      const fArg2Offset = source.indexOf("/* , */, 2") + "/* , */, ".length;
+      const fSig = lsp.getSignatureHelp(URI, source, fArg2Offset);
+      expect(fSig).not.toBeNull();
+      expect(fSig!.activeParameter).toBe(1);
+      expect(fSig!.signatures[0]?.parameters.map((p) => p.name)).toEqual(["a", "b"]);
+
+      const insideGreetString = source.indexOf('"a, b"') + 4; // inside `"a, |b"`
+      const greetSig = lsp.getSignatureHelp(URI, source, insideGreetString);
+      expect(greetSig).not.toBeNull();
+      expect(greetSig!.activeParameter).toBe(0);
+      expect(greetSig!.signatures[0]?.label).toContain("greet(");
     });
   });
 

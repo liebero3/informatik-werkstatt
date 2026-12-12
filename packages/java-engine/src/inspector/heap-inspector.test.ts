@@ -303,4 +303,99 @@ public class Main {
     });
     expect(incidents.some((i) => i.kind === "ARRAY_OOB")).toBe(true);
   });
+
+  it("emits ZERO ALIASING_MUTATION false positives for a single unaliased Queue across every debug step", () => {
+    const source = `
+public class Main {
+  public static void main(String[] args) {
+    Queue<String> q = new Queue<>();
+    q.enqueue("A");
+    q.enqueue("B");
+    q.dequeue();
+  }
+}`;
+    const res = compileAndRunJavaWithStdlib(source, { debug: true });
+    expect(res.exitStatus).toBe("ok");
+    const vm = res.vm!;
+    const artifact = res.artifact!;
+
+    // Rewind all the way to step 0, then step forward instruction by instruction
+    while (vm.executedSteps > 0) {
+      vm.stepBack();
+    }
+
+    let prev: HeapSnapshot | null = null;
+    let stepsChecked = 0;
+    while (!vm.isHalted && stepsChecked < 2000) {
+      const curr = captureHeapSnapshot(vm, artifact, {
+        ...(res.readString !== undefined ? { readString: res.readString } : {}),
+      });
+      const incs = detectPointerIncidents(prev, curr);
+      expect(incs.filter((i) => i.kind === "ALIASING_MUTATION")).toEqual([]);
+      prev = curr;
+      vm.stepForward();
+      stepsChecked++;
+    }
+    expect(stepsChecked).toBeGreaterThan(20);
+  });
+
+  it("emits ZERO spurious forward mutation incidents when comparing futureSnap -> earlierSnap on stepBack()", () => {
+    const source = `
+public class Main {
+  public static void main(String[] args) {
+    Queue<String> a = new Queue<>();
+    Queue<String> b = a;
+    a.enqueue("X");
+    a.enqueue("Y");
+  }
+}`;
+    const res = compileAndRunJavaWithStdlib(source, { debug: true });
+    expect(res.exitStatus).toBe("ok");
+    const vm = res.vm!;
+    const artifact = res.artifact!;
+
+    const futureSnap = stepBackIntoMain(vm, artifact, res.readString);
+    let earlierSnap: HeapSnapshot | null = null;
+    for (let i = 0; i < 400 && vm.executedSteps > 0; i++) {
+      vm.stepBack();
+      const s = captureHeapSnapshot(vm, artifact, {
+        ...(res.readString !== undefined ? { readString: res.readString } : {}),
+      });
+      const q = s.objects.find((o) => o.kind === "nrw_queue");
+      if (q?.adtSummary === "vorn [X] hinten" && s.methodName.includes("main")) {
+        earlierSnap = s;
+        break;
+      }
+    }
+    expect(earlierSnap).not.toBeNull();
+
+    // Forward comparison detects ALIASING_MUTATION
+    const forwardIncidents = detectPointerIncidents(earlierSnap, futureSnap);
+    expect(forwardIncidents.some((i) => i.kind === "ALIASING_MUTATION")).toBe(true);
+
+    // Backward comparison (stepBack: futureSnap -> earlierSnap) must emit ZERO forward mutation incidents!
+    const backwardIncidents = detectPointerIncidents(futureSnap, earlierSnap!);
+    expect(
+      backwardIncidents.filter(
+        (i) => i.kind === "ALIASING_MUTATION" || i.kind === "ORPHANED_SUBCHAIN",
+      ),
+    ).toEqual([]);
+  });
+
+  it("bounds-checks RegisterVm.getLocalRegisterValues for out-of-range depths (-1 and 5)", () => {
+    const source = `
+public class Main {
+  public static void main(String[] args) {
+    int x = 1;
+  }
+}`;
+    const res = compileAndRunJavaWithStdlib(source, { debug: true });
+    expect(res.exitStatus).toBe("ok");
+    const vm = res.vm!;
+
+    expect(vm.currentCallDepth).toBe(0);
+    expect(vm.getLocalRegisterValues(-1)).toEqual([]);
+    expect(vm.getLocalRegisterValues(5)).toEqual([]);
+    expect(vm.getLocalRegisterValues(1.5)).toEqual([]);
+  });
 });

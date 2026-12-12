@@ -937,8 +937,10 @@ export function detectPointerIncidents(
     }
   }
 
-  // 2. ORPHANED_SUBCHAIN: previously reachable object(s) became unreachable
-  if (prev !== null && curr.stepIndex >= prev.stepIndex) {
+  const isForwardStep = prev !== null && curr.stepIndex > prev.stepIndex;
+
+  // 2. ORPHANED_SUBCHAIN: previously reachable object(s) became unreachable (forward step only)
+  if (isForwardStep) {
     const orphanedIds: number[] = [];
     for (const prevObj of prev.objects) {
       if (!prevObj.reachable) continue;
@@ -1127,30 +1129,67 @@ export function detectPointerIncidents(
     checkPair("first", "last");
   }
 
-  // 5. ALIASING_MUTATION: two distinct variables alias the same mutable object AND it mutated
-  if (prev !== null) {
+  // 5. ALIASING_MUTATION: two distinct variables in the SAME stack frame (or two distinct
+  //    user objects' fields) alias the same mutable object AND it mutated on a forward step.
+  //    Never conflates a caller variable with a callee's `this` / parameter across frames.
+  if (isForwardStep) {
     const prevById = new Map<number, HeapObjectSnapshot>();
     for (const o of prev.objects) prevById.set(o.objId, o);
 
-    const aliasMap = new Map<number, Set<string>>();
+    const aliasGroups = new Map<number, Set<string>>();
+
+    // 5a. Same-frame local variable aliases
     for (const frame of curr.stackFrames) {
+      const perFrame = new Map<number, Set<string>>();
       for (const local of frame.locals) {
-        if (local.value.kind === "ref") {
-          const label =
-            curr.stackFrames.length > 1
-              ? `${frame.methodName}.${local.name}`
-              : local.name;
-          let set = aliasMap.get(local.value.objId);
-          if (!set) {
-            set = new Set<string>();
-            aliasMap.set(local.value.objId, set);
-          }
-          set.add(label);
+        if (local.value.kind !== "ref") continue;
+        let set = perFrame.get(local.value.objId);
+        if (!set) {
+          set = new Set<string>();
+          perFrame.set(local.value.objId, set);
         }
+        set.add(local.name);
+      }
+      for (const [objId, names] of perFrame.entries()) {
+        if (names.size < 2) continue;
+        let target = aliasGroups.get(objId);
+        if (!target) {
+          target = new Set<string>();
+          aliasGroups.set(objId, target);
+        }
+        for (const n of names) target.add(n);
       }
     }
 
-    for (const [objId, labelsSet] of aliasMap.entries()) {
+    // 5b. Distinct reachable user-object field aliases (e.g. `box1.shared` and `box2.shared`)
+    const fieldOwners = new Map<number, Map<number, string>>();
+    for (const obj of curr.objects) {
+      if (!obj.reachable || obj.kind !== "object_graph") continue;
+      for (const f of obj.fields) {
+        if (f.value.kind !== "ref") continue;
+        const targetObj = currById.get(f.value.objId);
+        if (!targetObj || targetObj.kind === "linked_node") continue;
+        let owners = fieldOwners.get(f.value.objId);
+        if (!owners) {
+          owners = new Map<number, string>();
+          fieldOwners.set(f.value.objId, owners);
+        }
+        if (!owners.has(obj.objId)) {
+          owners.set(obj.objId, `${obj.className}#${obj.objId}.${f.name}`);
+        }
+      }
+    }
+    for (const [objId, owners] of fieldOwners.entries()) {
+      if (owners.size < 2) continue;
+      let target = aliasGroups.get(objId);
+      if (!target) {
+        target = new Set<string>();
+        aliasGroups.set(objId, target);
+      }
+      for (const lbl of owners.values()) target.add(lbl);
+    }
+
+    for (const [objId, labelsSet] of aliasGroups.entries()) {
       if (labelsSet.size < 2) continue;
       const currObj = currById.get(objId);
       const prevObj = prevById.get(objId);

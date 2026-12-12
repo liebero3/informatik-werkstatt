@@ -40,10 +40,12 @@ import {
   JUNIT_ASSERTIONS_SOURCE,
 } from "../stdlib/index.js";
 import {
+  lexJava,
   SyntaxKind,
   SyntaxNode,
   SyntaxToken,
   TokenKind,
+  type TokenBuffer,
 } from "../syntax/index.js";
 import type {
   CompletionItem,
@@ -446,6 +448,43 @@ function findDirectToken(node: SyntaxNode, kind: TokenKind): SyntaxToken | null 
   return null;
 }
 
+/**
+ * Returns `true` if `offset` lies inside a string literal, char literal,
+ * text block, line comment, block comment, or Javadoc comment.
+ */
+function isOffsetInsideStringOrComment(
+  source: string,
+  buffer: TokenBuffer,
+  offset: number,
+): boolean {
+  const { kinds, starts, ends, length } = buffer;
+  for (let i = 0; i < length; i++) {
+    const start = starts[i]!;
+    if (start > offset) break;
+    const end = ends[i]!;
+    if (offset < start || offset > end) continue;
+    const kind = kinds[i]!;
+
+    if (kind === TokenKind.LineComment) {
+      // Strictly after `//` up to end of line comment
+      if (offset > start && offset <= end) return true;
+    } else if (kind === TokenKind.BlockComment || kind === TokenKind.JavadocComment) {
+      const closed = end - start >= 4 && source.slice(end - 2, end) === "*/";
+      if (offset > start && (closed ? offset < end : offset <= end)) return true;
+    } else if (kind === TokenKind.StringLiteral) {
+      const closed = end - start >= 2 && source[end - 1] === '"';
+      if (offset > start && (closed ? offset < end : offset <= end)) return true;
+    } else if (kind === TokenKind.CharLiteral) {
+      const closed = end - start >= 2 && source[end - 1] === "'";
+      if (offset > start && (closed ? offset < end : offset <= end)) return true;
+    } else if (kind === TokenKind.TextBlockLiteral) {
+      const closed = end - start >= 6 && source.slice(end - 3, end) === '"""';
+      if (offset > start && (closed ? offset < end : offset <= end)) return true;
+    }
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // JavaLanguageService
 // ---------------------------------------------------------------------------
@@ -546,6 +585,12 @@ export class JavaLanguageService {
     options: LspDocumentOptions = {},
   ): readonly CompletionItem[] {
     const clampedOffset = Math.max(0, Math.min(offset, source.length));
+
+    // Lexer-aware guard: never offer completions inside strings, chars, text blocks, or comments
+    const lex = lexJava(source, { uri });
+    if (isOffsetInsideStringOrComment(source, lex.buffer, clampedOffset)) {
+      return [];
+    }
 
     // Scan backwards over partial identifier prefix
     let prefixStart = clampedOffset;
@@ -1362,55 +1407,80 @@ export class JavaLanguageService {
   ): SignatureHelpResult | null {
     const clampedOffset = Math.max(0, Math.min(offset, source.length));
 
-    // Scan backwards from cursor to find enclosing unclosed `(` and count top-level commas
+    // Lexer-aware scan backwards from cursor to find enclosing `(` and count top-level commas.
+    // Comments (`/* , */`, `// ,`) and string/char/textblock literals (`"a, b"`) are atomic
+    // lexer tokens and are therefore never miscounted as delimiters or commas.
+    const lex = lexJava(source, { uri });
+    const { kinds, starts, ends, length } = lex.buffer;
+
     let parenDepth = 0;
     let bracketDepth = 0;
     let braceDepth = 0;
     let activeParameter = 0;
     let openParenOffset = -1;
+    let openParenTokIdx = -1;
 
-    for (let i = clampedOffset - 1; i >= 0; i--) {
-      const ch = source[i]!;
-      // Skip string/char literals backwards (simple heuristic)
-      if (ch === '"' || ch === "'") {
-        const quote = ch;
-        i--;
-        while (i >= 0) {
-          if (source[i] === quote && (i === 0 || source[i - 1] !== "\\")) break;
-          i--;
-        }
-        continue;
-      }
-      if (ch === ")") parenDepth++;
-      else if (ch === "]") bracketDepth++;
-      else if (ch === "}") braceDepth++;
-      else if (ch === "(") {
+    for (let i = length - 1; i >= 0; i--) {
+      const start = starts[i]!;
+      const end = ends[i]!;
+      if (start >= clampedOffset) continue;
+      // If a token spans across `clampedOffset` (e.g. cursor inside `"a, |b"`), skip it cleanly
+      if (end > clampedOffset) continue;
+
+      const kind = kinds[i]!;
+      if (kind === TokenKind.RParen) {
+        parenDepth++;
+      } else if (kind === TokenKind.RBracket) {
+        bracketDepth++;
+      } else if (kind === TokenKind.RBrace) {
+        braceDepth++;
+      } else if (kind === TokenKind.LParen) {
         if (parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
-          openParenOffset = i;
+          openParenOffset = start;
+          openParenTokIdx = i;
           break;
         }
         if (parenDepth > 0) parenDepth--;
-      } else if (ch === "[") {
+      } else if (kind === TokenKind.LBracket) {
         if (bracketDepth > 0) bracketDepth--;
-      } else if (ch === "{") {
+      } else if (kind === TokenKind.LBrace) {
         if (braceDepth > 0) braceDepth--;
         else break; // Left block scope without finding open paren
-      } else if (ch === "," && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+      } else if (kind === TokenKind.Comma && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
         activeParameter++;
-      } else if (ch === ";" && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+      } else if (kind === TokenKind.Semicolon && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
         break;
       }
     }
 
-    if (openParenOffset < 0) return null;
+    if (openParenOffset < 0 || openParenTokIdx < 0) return null;
 
-    // Virtually close the call if needed so parsing succeeds
-    const before = source.slice(0, clampedOffset);
-    const after = source.slice(clampedOffset);
-    const needsClose = !after.trimStart().startsWith(")");
-    const patched = needsClose ? `${before});${after}` : source;
+    // Check if the enclosing `(` already has a matching `)` in the token stream;
+    // only virtually close unclosed calls (never inject `);` inside an existing string/call!).
+    let hasMatchingClose = false;
+    let fwdDepth = 0;
+    for (let i = openParenTokIdx + 1; i < length; i++) {
+      const kind = kinds[i]!;
+      if (kind === TokenKind.LParen) fwdDepth++;
+      else if (kind === TokenKind.RParen) {
+        if (fwdDepth === 0) {
+          hasMatchingClose = true;
+          break;
+        }
+        fwdDepth--;
+      } else if (
+        (kind === TokenKind.Semicolon || kind === TokenKind.RBrace) &&
+        fwdDepth === 0
+      ) {
+        break;
+      }
+    }
 
-    const { model, root } = this.analyzeDocument(uri, patched, options, true);
+    const patched = hasMatchingClose
+      ? source
+      : `${source.slice(0, clampedOffset)});${source.slice(clampedOffset)}`;
+
+    const { model, root } = this.analyzeDocument(uri, patched, options, !hasMatchingClose);
 
     // Locate the CallExpr or NewExpr whose ArgumentList starts at openParenOffset
     let callOrNew: SyntaxNode | null = null;

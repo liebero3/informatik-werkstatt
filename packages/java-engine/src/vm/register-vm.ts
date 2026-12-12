@@ -656,6 +656,9 @@ export class RegisterVm {
 
   /** Read-only snapshot of local register values for the active frame (or a specific frame depth). */
   getLocalRegisterValues(frameDepth: number = this.callDepth): readonly VmValueSnapshot[] {
+    if (!Number.isInteger(frameDepth) || frameDepth < 0 || frameDepth > this.callDepth) {
+      return [];
+    }
     const isTop = frameDepth === this.callDepth;
     const fId = isTop ? this.funcId : this.frameFuncId[frameDepth];
     const base = isTop ? this.regBase : this.frameRegBase[frameDepth];

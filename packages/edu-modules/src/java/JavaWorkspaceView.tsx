@@ -76,6 +76,7 @@ export function JavaWorkspaceView({
   const [stdout, setStdout] = useState<string>("Bereit. Klicke auf „▶ Ausführen“ oder „🧪 JUnit-Tests“.");
   const [stderr, setStderr] = useState<string>("");
   const [diagnostics, setDiagnostics] = useState<readonly Diagnostic[]>([]);
+  const [diagnosticsSource, setDiagnosticsSource] = useState<string | null>(null);
   const [trap, setTrap] = useState<VmTrap | null>(null);
   const [exitStatus, setExitStatus] = useState<string>("idle");
   const [lastSteps, setLastSteps] = useState<number>(0);
@@ -89,6 +90,7 @@ export function JavaWorkspaceView({
   const debugReadStringRef = useRef<((objId: number) => string | null) | undefined>(undefined);
   const debugFnNamesRef = useRef<readonly string[]>([]);
   const prevHeapSnapRef = useRef<HeapSnapshot | null>(null);
+  const heapHistoryRef = useRef<Map<number, HeapSnapshot>>(new Map());
   const [debugSnap, setDebugSnap] = useState<DebugSnapshot | null>(null);
   const [heapSnap, setHeapSnap] = useState<HeapSnapshot | null>(null);
   const [pointerIncidents, setPointerIncidents] = useState<readonly PointerIncident[]>([]);
@@ -101,22 +103,36 @@ export function JavaWorkspaceView({
     return { liveDiags, quickFixes, inlayHints };
   }, [lspService, value]);
 
-  const syncHeapCamera = useCallback((vm: RegisterVm, resetPrev: boolean) => {
-    const artifact = debugArtifactRef.current;
-    if (!artifact) return;
-    const prev = resetPrev ? null : prevHeapSnapRef.current;
-    const readStr = debugReadStringRef.current;
-    const nextSnap = captureHeapSnapshot(vm, artifact, {
-      ...(readStr !== undefined ? { readString: readStr } : {}),
-    });
-    const runtimeError = vm.trap ? `${vm.trap.kind}: ${vm.trap.message}` : undefined;
-    const incs = detectPointerIncidents(prev, nextSnap, {
-      ...(runtimeError !== undefined ? { runtimeError } : {}),
-    });
-    prevHeapSnapRef.current = nextSnap;
-    setHeapSnap(nextSnap);
-    setPointerIncidents(incs);
-  }, []);
+  const syncHeapCamera = useCallback(
+    (vm: RegisterVm, direction: "init" | "forward" | "back") => {
+      const artifact = debugArtifactRef.current;
+      if (!artifact) return;
+      if (direction === "init") {
+        heapHistoryRef.current.clear();
+      }
+      const readStr = debugReadStringRef.current;
+      const nextSnap = captureHeapSnapshot(vm, artifact, {
+        ...(readStr !== undefined ? { readString: readStr } : {}),
+      });
+      heapHistoryRef.current.set(nextSnap.stepIndex, nextSnap);
+
+      let prev: HeapSnapshot | null = null;
+      if (direction === "forward") {
+        prev = prevHeapSnapRef.current;
+      } else if (direction === "back") {
+        prev = heapHistoryRef.current.get(nextSnap.stepIndex - 1) ?? null;
+      }
+
+      const runtimeError = vm.trap ? `${vm.trap.kind}: ${vm.trap.message}` : undefined;
+      const incs = detectPointerIncidents(prev, nextSnap, {
+        ...(runtimeError !== undefined ? { runtimeError } : {}),
+      });
+      prevHeapSnapRef.current = nextSnap;
+      setHeapSnap(nextSnap);
+      setPointerIncidents(incs);
+    },
+    [],
+  );
 
   useEffect(() => {
     return () => {
@@ -125,6 +141,7 @@ export function JavaWorkspaceView({
       debugReadStringRef.current = undefined;
       debugFnNamesRef.current = [];
       prevHeapSnapRef.current = null;
+      heapHistoryRef.current.clear();
     };
   }, []);
 
@@ -147,6 +164,7 @@ export function JavaWorkspaceView({
         turtleEngine.texts.length > 0;
 
       setDiagnostics(res.diagnostics);
+      setDiagnosticsSource(sourceToRun);
       setStdout(res.stdout);
       setStderr(res.stderr);
       setTrap(res.trap ?? null);
@@ -167,7 +185,7 @@ export function JavaWorkspaceView({
         debugReadStringRef.current = res.readString;
         debugFnNamesRef.current = fnNames;
         setDebugSnap(snapshotVm(res.vm, fnNames));
-        syncHeapCamera(res.vm, true);
+        syncHeapCamera(res.vm, "init");
         setActiveTab("camera");
       } else {
         debugVmRef.current = null;
@@ -175,6 +193,7 @@ export function JavaWorkspaceView({
         debugReadStringRef.current = undefined;
         debugFnNamesRef.current = [];
         prevHeapSnapRef.current = null;
+        heapHistoryRef.current.clear();
         setDebugSnap(null);
         setHeapSnap(null);
         setPointerIncidents([]);
@@ -193,6 +212,7 @@ export function JavaWorkspaceView({
     const report = runJUnitTests(sourceToRun, { compilationMode });
     setJunitReport(report);
     setDiagnostics(report.diagnostics);
+    setDiagnosticsSource(sourceToRun);
     setActiveTab("tests");
   }, []);
 
@@ -201,7 +221,7 @@ export function JavaWorkspaceView({
     if (!vm) return;
     vm.stepBack();
     setDebugSnap(snapshotVm(vm, debugFnNamesRef.current));
-    syncHeapCamera(vm, false);
+    syncHeapCamera(vm, "back");
   }, [syncHeapCamera]);
 
   const handleStepForward = useCallback(() => {
@@ -209,7 +229,7 @@ export function JavaWorkspaceView({
     if (!vm) return;
     vm.stepForward();
     setDebugSnap(snapshotVm(vm, debugFnNamesRef.current));
-    syncHeapCamera(vm, false);
+    syncHeapCamera(vm, "forward");
   }, [syncHeapCamera]);
 
   const handleResetDebug = useCallback(() => {
@@ -219,12 +239,18 @@ export function JavaWorkspaceView({
   const handleApplyQuickFix = useCallback(
     (fix: QuickFix) => {
       if (readOnly || !onChange) return;
-      const patched = applyQuickFixToSource(value, MAIN_URI, fix);
+      // Re-validate and re-compute fixes against the current editor `value`
+      // so stale-offset edits can never corrupt modified source code.
+      const freshDiags = lspService.getDiagnostics(MAIN_URI, value);
+      const freshFixes = lspService.getQuickFixes(MAIN_URI, value, freshDiags);
+      const validatedFix = freshFixes.find((f) => f.id === fix.id);
+      if (!validatedFix) return;
+      const patched = applyQuickFixToSource(value, MAIN_URI, validatedFix);
       if (patched !== value) {
         onChange(patched);
       }
     },
-    [onChange, readOnly, value],
+    [lspService, onChange, readOnly, value],
   );
 
   const handleSelectExample = useCallback(
@@ -238,9 +264,12 @@ export function JavaWorkspaceView({
   );
 
   const userDiagnostics = useMemo(() => {
-    const base = diagnostics.filter((d) => !d.uri.startsWith("stdlib:///"));
-    return base.length > 0 ? base : liveLspInfo.liveDiags;
-  }, [diagnostics, liveLspInfo.liveDiags]);
+    if (diagnosticsSource === value) {
+      const base = diagnostics.filter((d) => !d.uri.startsWith("stdlib:///"));
+      if (base.length > 0) return base;
+    }
+    return liveLspInfo.liveDiags;
+  }, [diagnostics, diagnosticsSource, liveLspInfo.liveDiags, value]);
 
   const quickFixes = useMemo(
     () => lspService.getQuickFixes(MAIN_URI, value, userDiagnostics),
