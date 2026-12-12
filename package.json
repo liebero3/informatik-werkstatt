@@ -12,7 +12,9 @@
     "typecheck": "tsc --noEmit && pnpm -r --if-present typecheck",
     "test": "vitest run",
     "check:licenses": "node scripts/check-licenses.ts",
-    "verify": "pnpm check:licenses && pnpm build && pnpm typecheck && pnpm test"
+    "gen:swift-contracts": "node scripts/gen-swift-contracts.ts",
+    "check:swift-contracts": "node scripts/gen-swift-contracts.ts --check",
+    "verify": "pnpm check:licenses && pnpm build && pnpm check:swift-contracts && pnpm typecheck && pnpm test"
   },
   "devDependencies": {
     "@types/node": "catalog:",
