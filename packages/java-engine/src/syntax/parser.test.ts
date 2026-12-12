@@ -205,4 +205,200 @@ public class PatientenVerwaltung {
     // Deterministic across runs
     expect(anonymizeCstSource(src)).toBe(anon);
   });
+
+  it("prevents token merging when stripping block comments without surrounding whitespace", () => {
+    const src = "class/*secret*/Foo{int/*name*/x=1;int f(){return/*p*/x;}}";
+    const anon = anonymizeCstSource(src);
+    expect(anon).not.toContain("secret");
+    expect(anon).not.toContain("name");
+    expect(anon).not.toContain("classC0");
+    expect(anon).not.toContain("intv0");
+    expect(anon).not.toContain("returnv0");
+    expect(anon).toContain("class C0");
+    expect(anon).toContain("int v0=1;");
+    expect(anon).toContain("return v0;");
+    // Result must still parse with 0 diagnostics
+    expect(parseJava(anon).diagnostics).toEqual([]);
+  });
+
+  it("preserves contextual keywords by AST slot without flyweight collision on user variables", () => {
+    const src = `class T {
+    int f(Object o, int when) {
+        return switch (o) {
+            case String s when(s.isEmpty()) -> foo(when);
+            default -> 0;
+        };
+    }
+}`;
+    const anon = anonymizeCstSource(src);
+    // Keyword `when` in SwitchLabel is preserved, while variable `when` in parameter & call is anonymized
+    expect(anon).toMatch(/case v\d+ v\d+ when\(/);
+    expect(anon).not.toContain("(when)");
+    expect(parseJava(anon).diagnostics).toEqual([]);
+  });
+
+  it("scrubs string and text-block literal PII deterministically while preserving standard library imports", () => {
+    const src = `package de.schule.maxmustermann;
+import java.util.List;
+import nrw.BinarySearchTree;
+class A {
+    String student = "Max Mustermann";
+    String again = "Max Mustermann";
+    String note = """
+        Geheime Klausurantwort von Max Mustermann
+        """;
+}`;
+    const anon = anonymizeCstSource(src);
+    expect(anon).not.toContain("Max Mustermann");
+    expect(anon).not.toContain("Geheime Klausurantwort");
+    expect(anon).not.toContain("maxmustermann");
+    expect(anon).toContain('import java.util.List;');
+    expect(anon).toContain('import nrw.BinarySearchTree;');
+    expect(anon).toContain('"s0"');
+    expect(anon).toContain('"""\ns1\n"""');
+    expect(parseJava(anon).diagnostics).toEqual([]);
+  });
+});
+
+describe("PR #11 Reviewer Regression Suite (JLS edge cases)", () => {
+  it("parses deeply nested generics with >> and >>> with 0 diagnostics and exact AST kinds", () => {
+    const src = `class G {
+    void test(Object obj, List<List<List<String>>> xss) {
+        Map<String, List<Map<Integer, String>>> m = null;
+        List<List<String>> xs = null;
+        Map.Entry<String, List<Integer>> e = null;
+        A<B<C<D<E>>>> deep = null;
+        for (List<List<String>> item : xss) {}
+        var casted = (List<List<String>>) obj;
+        obj.<List<String>>foo(xs);
+        var ref = List<List<String>>::size;
+    }
+}`;
+    const res = parseJava(src);
+    expect(res.diagnostics).toEqual([]);
+    expect(reconstructText(res.root)).toBe(src);
+
+    // Inspect exact statement kinds inside test() body
+    const classBody = res.root.children()[0]!.children().find((c) => c.kind === SyntaxKind.ClassBody)!;
+    const methodDecl = classBody.children().find((c) => c.kind === SyntaxKind.MethodDecl)!;
+    const block = methodDecl.children().find((c) => c.kind === SyntaxKind.Block)!;
+    const stmts = block.children();
+
+    expect(stmts[0]!.kind).toBe(SyntaxKind.LocalVarDeclStmt); // Map<..., ...>>> m
+    expect(stmts[1]!.kind).toBe(SyntaxKind.LocalVarDeclStmt); // List<List<String>> xs (NOT ExprStmt!)
+    expect(stmts[2]!.kind).toBe(SyntaxKind.LocalVarDeclStmt); // Map.Entry<...> e
+    expect(stmts[3]!.kind).toBe(SyntaxKind.LocalVarDeclStmt); // A<B<C<D<E>>>> deep
+    expect(stmts[4]!.kind).toBe(SyntaxKind.EnhancedForStmt);  // for (List<List<String>> item : xss)
+    expect(stmts[5]!.kind).toBe(SyntaxKind.LocalVarDeclStmt); // var casted = (List<List<String>>) obj
+    expect(stmts[6]!.kind).toBe(SyntaxKind.ExprStmt);         // obj.<List<String>>foo(xs)
+    expect(stmts[7]!.kind).toBe(SyntaxKind.LocalVarDeclStmt); // var ref = List<List<String>>::size
+
+    // Verify CastExpr and MethodRefExpr nodes exist inside the AST
+    const allKinds = new Set<number>();
+    const stack = [block];
+    while (stack.length > 0) {
+      const n = stack.pop()!;
+      allKinds.add(n.kind);
+      for (const c of n.children()) stack.push(c);
+    }
+    expect(allKinds.has(SyntaxKind.CastExpr)).toBe(true);
+    expect(allKinds.has(SyntaxKind.MethodRefExpr)).toBe(true);
+  });
+
+  it("does not leak pendingGtCount across declarations after an extra > in broken code", () => {
+    const src = `class Leak {
+    List<String>> a;
+    List<Integer> b;
+}`;
+    const res = parseJava(src);
+    expect(reconstructText(res.root)).toBe(src);
+    // `List<Integer> b;` must still parse cleanly as a FieldDecl
+    const classBody = res.root.children()[0]!.children().find((c) => c.kind === SyntaxKind.ClassBody)!;
+    const fieldDecls = classBody.children().filter((c) => c.kind === SyntaxKind.FieldDecl);
+    expect(fieldDecls.some((f) => f.text().includes("List<Integer> b;"))).toBe(true);
+  });
+
+  it("parses switch arrow labels with identifiers, multi-labels, parenthesized constants, and when guards", () => {
+    const src = `class Sw {
+    String f(Color c, int n, boolean flag) {
+        String a = switch (c) {
+            case RED -> "r";
+            case GREEN, BLUE -> "gb";
+            default -> "x";
+        };
+        String b = switch (n) {
+            case (1) -> "a";
+            default -> "b";
+        };
+        int d = switch (c) {
+            case RED when flag -> 1;
+            default -> 0;
+        };
+        return a + b + d;
+    }
+}`;
+    const res = parseJava(src);
+    expect(res.diagnostics).toEqual([]);
+    expect(reconstructText(res.root)).toBe(src);
+  });
+
+  it("parses yield statements (identifier, binary expr, parenthesized) without breaking yield variables", () => {
+    const src = `class Y {
+    int f(int x) {
+        int yield = 1;
+        yield = 2;
+        return switch (x) {
+            case 0 -> {
+                int res = yield;
+                yield res;
+            }
+            case 1 -> {
+                int res = 1;
+                yield res + 1;
+            }
+            default -> {
+                yield(1);
+            }
+        };
+    }
+}`;
+    const res = parseJava(src);
+    expect(res.diagnostics).toEqual([]);
+    expect(reconstructText(res.root)).toBe(src);
+
+    // Count YieldStmt nodes (must be 3: `yield res;`, `yield res + 1;`, `yield(1);`)
+    let yieldCount = 0;
+    const stack = [res.root];
+    while (stack.length > 0) {
+      const n = stack.pop()!;
+      if (n.kind === SyntaxKind.YieldStmt) yieldCount++;
+      for (const c of n.children()) stack.push(c);
+    }
+    expect(yieldCount).toBe(3);
+  });
+
+  it("parses casts to lambda expressions including intersection casts", () => {
+    const src = `class C {
+    void f() {
+        var r = (Runnable) () -> {};
+        var fn = (Fn) x -> x + 1;
+        var inter = (Serializable & Runnable) () -> {};
+    }
+}`;
+    const res = parseJava(src);
+    expect(res.diagnostics).toEqual([]);
+    expect(reconstructText(res.root)).toBe(src);
+
+    let castCount = 0;
+    let lambdaCount = 0;
+    const stack = [res.root];
+    while (stack.length > 0) {
+      const n = stack.pop()!;
+      if (n.kind === SyntaxKind.CastExpr) castCount++;
+      if (n.kind === SyntaxKind.LambdaExpr) lambdaCount++;
+      for (const c of n.children()) stack.push(c);
+    }
+    expect(castCount).toBe(3);
+    expect(lambdaCount).toBe(3);
+  });
 });

@@ -364,25 +364,27 @@ export function reconstructText(node: SyntaxNode | GreenNode): string {
 
 function reconstructGreenText(green: GreenNode): string {
   const parts: string[] = [];
-  collectGreenText(green, parts);
-  return parts.join("");
-}
+  const stack: GreenChild[] = [green];
 
-function collectGreenText(child: GreenChild, parts: string[]): void {
-  if (isGreenToken(child)) {
-    for (let i = 0; i < child.leadingTrivia.length; i++) {
-      parts.push(child.leadingTrivia[i]!.text);
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (isGreenToken(current)) {
+      for (let i = 0; i < current.leadingTrivia.length; i++) {
+        parts.push(current.leadingTrivia[i]!.text);
+      }
+      if (current.text.length > 0) {
+        parts.push(current.text);
+      }
+      for (let i = 0; i < current.trailingTrivia.length; i++) {
+        parts.push(current.trailingTrivia[i]!.text);
+      }
+    } else {
+      const children = current.children;
+      for (let i = children.length - 1; i >= 0; i--) {
+        stack.push(children[i]!);
+      }
     }
-    if (child.text.length > 0) {
-      parts.push(child.text);
-    }
-    for (let i = 0; i < child.trailingTrivia.length; i++) {
-      parts.push(child.trailingTrivia[i]!.text);
-    }
-    return;
   }
-  const children = child.children;
-  for (let i = 0; i < children.length; i++) {
-    collectGreenText(children[i]!, parts);
-  }
+
+  return parts.join("");
 }

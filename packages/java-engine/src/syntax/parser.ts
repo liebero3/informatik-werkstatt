@@ -167,6 +167,8 @@ class JavaParser {
   private nestingReported = false;
   /** Remaining `>` characters when a `>>` or `>>>` token closed an inner generic argument list. */
   private pendingGtCount = 0;
+  /** Current nesting depth of active `TypeArgumentList` / `TypeParameterList` parses. */
+  private genericDepth = 0;
 
   constructor(
     tokens: readonly GreenToken[],
@@ -357,9 +359,43 @@ class JavaParser {
    * Returns the token index immediately after the matching `>` (or `MEMO_FAIL`).
    * Memoized per token index so nested `<` bombs like `a < b < c < ...` run in O(N).
    */
-  private tryScanGenericTypeArguments(startIndex: number, depth = 0): number {
+  private tryScanGenericTypeArguments(startIndex: number): number {
     const cached = this.memoGet(startIndex, PROD_GENERIC_ARGS);
     if (cached !== MEMO_UNKNOWN) return cached;
+
+    const packed = this.scanGenericTypeArgumentsPacked(startIndex, 0);
+    if (packed === MEMO_FAIL) {
+      return this.memoSet(startIndex, PROD_GENERIC_ARGS, MEMO_FAIL);
+    }
+    const rem = packed & 3;
+    if (rem !== 0) {
+      // Unbalanced extra `>` at top level (e.g. `List<String>>`) — not a clean top-level match
+      return MEMO_FAIL;
+    }
+    const endIndex = packed >>> 2;
+    return this.memoSet(startIndex, PROD_GENERIC_ARGS, endIndex);
+  }
+
+  /**
+   * Internal packed scanner returning `(index << 2) | remainingGt` (or `MEMO_FAIL`).
+   * Tracks exact remaining `>` count from `>` (1), `>>` (2), `>>>` (3) so arbitrarily
+   * nested generics (`List<List<String>>`, `A<B<C<D<E>>>>`) resolve accurately.
+   */
+  private scanGenericTypeArgumentsPacked(startIndex: number, depth: number): number {
+    if (depth === 0) {
+      const cached = this.memoGet(startIndex, PROD_GENERIC_ARGS);
+      if (cached !== MEMO_UNKNOWN) {
+        return cached === MEMO_FAIL ? MEMO_FAIL : (cached << 2);
+      }
+    } else {
+      const cached = this.memoGet(startIndex, PROD_GENERIC_ARGS);
+      if (cached >= 0) {
+        return cached << 2;
+      }
+      if (cached === MEMO_FAIL) {
+        return MEMO_FAIL;
+      }
+    }
 
     if (depth > MAX_NESTING || startIndex >= this.eofIndex) {
       return this.memoSet(startIndex, PROD_GENERIC_ARGS, MEMO_FAIL);
@@ -370,12 +406,22 @@ class JavaParser {
 
     let i = startIndex + 1;
 
-    // Diamond `<>`
-    if (i < this.eofIndex && this.tokens[i]!.kind === TokenKind.Gt) {
-      return this.memoSet(startIndex, PROD_GENERIC_ARGS, i + 1);
+    // Diamond `<>` (or `<<>>` when nested)
+    if (i < this.eofIndex) {
+      const k = this.tokens[i]!.kind;
+      if (k === TokenKind.Gt) {
+        const endIdx = i + 1;
+        this.memoSet(startIndex, PROD_GENERIC_ARGS, endIdx);
+        return endIdx << 2;
+      }
+      if (depth > 0 && k === TokenKind.GtGt) {
+        return (i << 2) | 1;
+      }
+      if (depth > 0 && k === TokenKind.GtGtGt) {
+        return (i << 2) | 2;
+      }
     }
 
-    let pendingGt = 0;
     while (i < this.eofIndex) {
       // Optional annotations before type arg
       while (i < this.eofIndex && this.tokens[i]!.kind === TokenKind.At) {
@@ -387,6 +433,7 @@ class JavaParser {
         }
       }
 
+      let rem = 0;
       const kind = this.tokens[i]!.kind;
       if (kind === TokenKind.Question) {
         i++;
@@ -396,18 +443,34 @@ class JavaParser {
             this.tokens[i]!.kind === TokenKind.SuperKeyword)
         ) {
           i++;
-          const typeEnd = this.scanTypeAt(i, depth + 1);
-          if (typeEnd === MEMO_FAIL) {
+          const packedType = this.scanTypePacked(i, depth + 1);
+          if (packedType === MEMO_FAIL) {
             return this.memoSet(startIndex, PROD_GENERIC_ARGS, MEMO_FAIL);
           }
-          i = typeEnd;
+          i = packedType >>> 2;
+          rem = packedType & 3;
         }
       } else {
-        const typeEnd = this.scanTypeAt(i, depth + 1);
-        if (typeEnd === MEMO_FAIL) {
+        const packedType = this.scanTypePacked(i, depth + 1);
+        if (packedType === MEMO_FAIL) {
           return this.memoSet(startIndex, PROD_GENERIC_ARGS, MEMO_FAIL);
         }
-        i = typeEnd;
+        i = packedType >>> 2;
+        rem = packedType & 3;
+      }
+
+      // If an inner generic left remaining `>` characters on token `i`, consume one now
+      if (rem > 0) {
+        const nextRem = rem - 1;
+        if (nextRem === 0) {
+          const endIdx = i + 1;
+          this.memoSet(startIndex, PROD_GENERIC_ARGS, endIdx);
+          return endIdx << 2;
+        }
+        if (depth > 0) {
+          return (i << 2) | nextRem;
+        }
+        return MEMO_FAIL;
       }
 
       if (i >= this.eofIndex) {
@@ -420,15 +483,21 @@ class JavaParser {
         continue;
       }
       if (sep === TokenKind.Gt) {
-        return this.memoSet(startIndex, PROD_GENERIC_ARGS, i + 1);
+        const endIdx = i + 1;
+        this.memoSet(startIndex, PROD_GENERIC_ARGS, endIdx);
+        return endIdx << 2;
       }
-      if (sep === TokenKind.GtGt || sep === TokenKind.GtGtGt) {
-        // Valid closing when nested inside outer generic type arguments
-        pendingGt++;
-        if (depth > 0 && pendingGt > 0) {
-          return this.memoSet(startIndex, PROD_GENERIC_ARGS, i);
+      if (sep === TokenKind.GtGt) {
+        if (depth > 0) {
+          return (i << 2) | 1;
         }
-        return this.memoSet(startIndex, PROD_GENERIC_ARGS, MEMO_FAIL);
+        return MEMO_FAIL;
+      }
+      if (sep === TokenKind.GtGtGt) {
+        if (depth > 0) {
+          return (i << 2) | 2;
+        }
+        return MEMO_FAIL;
       }
       return this.memoSet(startIndex, PROD_GENERIC_ARGS, MEMO_FAIL);
     }
@@ -436,8 +505,8 @@ class JavaParser {
     return this.memoSet(startIndex, PROD_GENERIC_ARGS, MEMO_FAIL);
   }
 
-  /** Helper for speculative lookaheads: scan a Java type starting at `startIndex`. */
-  private scanTypeAt(startIndex: number, depth: number): number {
+  /** Helper for speculative lookaheads: scan a Java type returning `(index << 2) | remainingGt`. */
+  private scanTypePacked(startIndex: number, depth: number): number {
     if (depth > MAX_NESTING || startIndex >= this.eofIndex) return MEMO_FAIL;
     let i = startIndex;
     const first = this.tokens[i]!.kind;
@@ -448,9 +517,13 @@ class JavaParser {
       i++;
       while (i < this.eofIndex) {
         if (this.tokens[i]!.kind === TokenKind.Lt) {
-          const genEnd = this.tryScanGenericTypeArguments(i, depth + 1);
-          if (genEnd === MEMO_FAIL) return MEMO_FAIL;
-          i = genEnd;
+          const genPacked = this.scanGenericTypeArgumentsPacked(i, depth + 1);
+          if (genPacked === MEMO_FAIL) return MEMO_FAIL;
+          i = genPacked >>> 2;
+          const rem = genPacked & 3;
+          if (rem > 0) {
+            return (i << 2) | rem;
+          }
         }
         if (
           i + 1 < this.eofIndex &&
@@ -475,7 +548,14 @@ class JavaParser {
       i += 2;
     }
 
-    return i;
+    return i << 2;
+  }
+
+  /** Helper for top-level speculative lookaheads requiring `remainingGt === 0`. */
+  private scanTypeAt(startIndex: number, depth: number): number {
+    const packed = this.scanTypePacked(startIndex, depth);
+    if (packed === MEMO_FAIL || (packed & 3) !== 0) return MEMO_FAIL;
+    return packed >>> 2;
   }
 
   /** Speculatively check if `startIndex` starts a lambda (`x ->` or `(...) ->`). */
@@ -537,6 +617,15 @@ class JavaParser {
 
     let i = startIndex + 1;
     const isPrim = i < this.eofIndex && isPrimitiveTypeKeyword(this.tokens[i]!.kind);
+    // Per JLS §3.9, `yield` is a restricted identifier and cannot be a type name
+    if (
+      i < this.eofIndex &&
+      this.tokens[i]!.kind === TokenKind.Identifier &&
+      this.tokens[i]!.text === "yield"
+    ) {
+      return this.memoSet(startIndex, PROD_LOCAL_VAR_DECL, MEMO_FAIL);
+    }
+
     const typeEnd = this.scanTypeAt(i, 1);
     if (typeEnd === MEMO_FAIL || typeEnd >= this.eofIndex) {
       return this.memoSet(startIndex, PROD_CAST, MEMO_FAIL);
@@ -586,6 +675,7 @@ class JavaParser {
     // Reference type cast: cannot be followed by binary-only operators like `+`, `-`, `*`, `/`
     if (
       next === TokenKind.Identifier ||
+      next === TokenKind.UnderscoreKeyword ||
       next === TokenKind.LParen ||
       next === TokenKind.ThisKeyword ||
       next === TokenKind.SuperKeyword ||
@@ -630,6 +720,15 @@ class JavaParser {
       } else {
         break;
       }
+    }
+
+    // Per JLS §3.9, `yield` is a restricted identifier and cannot be a type name
+    if (
+      i < this.eofIndex &&
+      this.tokens[i]!.kind === TokenKind.Identifier &&
+      this.tokens[i]!.text === "yield"
+    ) {
+      return this.memoSet(startIndex, PROD_LOCAL_VAR_DECL, MEMO_FAIL);
     }
 
     const typeEnd = this.scanTypeAt(i, 1);
@@ -1314,6 +1413,7 @@ class JavaParser {
     if (!this.enterNesting()) {
       return createGreenNode(SyntaxKind.TypeParameterList, children, GreenFlags.HasError);
     }
+    this.genericDepth++;
     try {
       while (!this.isAtEof() && !this.isAtClosingGt() && this.step()) {
         const prev = this.cursor;
@@ -1327,6 +1427,10 @@ class JavaParser {
       }
       this.consumeClosingGt(children);
     } finally {
+      this.genericDepth--;
+      if (this.genericDepth === 0) {
+        this.pendingGtCount = 0;
+      }
       this.exitNesting();
     }
     return createGreenNode(SyntaxKind.TypeParameterList, children);
@@ -1385,6 +1489,7 @@ class JavaParser {
     if (!this.enterNesting()) {
       return createGreenNode(SyntaxKind.TypeArgumentList, children, GreenFlags.HasError);
     }
+    this.genericDepth++;
     try {
       while (!this.isAtEof() && !this.isAtClosingGt() && this.step()) {
         const prev = this.cursor;
@@ -1402,6 +1507,10 @@ class JavaParser {
       }
       this.consumeClosingGt(children);
     } finally {
+      this.genericDepth--;
+      if (this.genericDepth === 0) {
+        this.pendingGtCount = 0;
+      }
       this.exitNesting();
     }
     return createGreenNode(SyntaxKind.TypeArgumentList, children);
@@ -1504,6 +1613,10 @@ class JavaParser {
     ) {
       return this.parseTypeDecl(null);
     }
+    // Contextual `yield expr;` before local variable check (JLS §3.9: `yield` is not a type name)
+    if (this.isContextual("yield") && this.isYieldStatementStart()) {
+      return this.parseYieldStmt();
+    }
     // Local variable declaration (Packrat-memoized)
     if (this.tryScanLocalVarDecl(this.cursor) !== MEMO_FAIL) {
       return this.parseLocalVarDeclStmt();
@@ -1591,7 +1704,6 @@ class JavaParser {
       next !== TokenKind.MinusMinus &&
       next !== TokenKind.LBracket &&
       !isAssignmentOperator(next) &&
-      next !== TokenKind.LParen &&
       next !== TokenKind.Eof
     );
   }
@@ -1885,20 +1997,32 @@ class JavaParser {
       const prev = this.cursor;
       if (this.peekKind() === TokenKind.DefaultKeyword) {
         children.push(this.bump());
-      } else if (this.tryScanLocalVarDecl(this.cursor) !== MEMO_FAIL) {
-        const patChildren: GreenChild[] = [];
-        const mods = this.parseModifiers();
-        if (mods !== null) patChildren.push(mods);
-        patChildren.push(this.parseType());
-        patChildren.push(this.bump());
-        children.push(createGreenNode(SyntaxKind.TypePattern, patChildren));
       } else {
-        children.push(this.parseExpression());
+        const patEnd = this.tryScanLocalVarDecl(this.cursor);
+        const afterPatTok = patEnd !== MEMO_FAIL && patEnd < this.eofIndex ? this.tokens[patEnd] : undefined;
+        const isValidPatternFollower =
+          afterPatTok !== undefined &&
+          (afterPatTok.kind === TokenKind.Arrow ||
+            afterPatTok.kind === TokenKind.Colon ||
+            afterPatTok.kind === TokenKind.Comma ||
+            (afterPatTok.kind === TokenKind.Identifier && afterPatTok.text === "when"));
+
+        if (patEnd !== MEMO_FAIL && isValidPatternFollower) {
+          const patChildren: GreenChild[] = [];
+          const mods = this.parseModifiers();
+          if (mods !== null) patChildren.push(mods);
+          patChildren.push(this.parseType());
+          patChildren.push(this.bump());
+          children.push(createGreenNode(SyntaxKind.TypePattern, patChildren));
+        } else {
+          // Use `parseTernaryExpression` so `case RED -> ...` and `case (1) -> ...` do not parse as lambdas
+          children.push(this.parseTernaryExpression());
+        }
       }
 
       if (this.isContextual("when")) {
         children.push(this.bump()); // `when`
-        children.push(this.parseExpression());
+        children.push(this.parseTernaryExpression());
       }
 
       if (this.peekKind() === TokenKind.Comma) {
@@ -2208,7 +2332,11 @@ class JavaParser {
           children.push(this.parseType());
         }
         this.expect(TokenKind.RParen, ")", children);
-        children.push(this.parseUnaryExpression());
+        if (this.tryScanLambda(this.cursor) !== MEMO_FAIL) {
+          children.push(this.parseLambdaExpr());
+        } else {
+          children.push(this.parseUnaryExpression());
+        }
         return createGreenNode(SyntaxKind.CastExpr, children);
       }
 

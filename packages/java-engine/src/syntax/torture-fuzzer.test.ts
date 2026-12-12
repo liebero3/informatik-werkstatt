@@ -1,5 +1,6 @@
 import { performance } from "node:perf_hooks";
 import { describe, expect, it } from "vitest";
+import { anonymizeCstSource } from "./anonymize.js";
 import { reconstructText } from "./cst.js";
 import { MAX_NESTING, parseJava } from "./parser.js";
 
@@ -163,5 +164,19 @@ public class Main {
 
     expect(cases).toBeGreaterThanOrEqual(1000);
     expect(maxMs).toBeLessThan(20);
+  });
+
+  it("handles 15,000-element left-associative chains iteratively without RangeError in reconstructText or anonymizeCstSource", () => {
+    const addChain = `class Chain { int f() { return ${Array.from({ length: 15_000 }, () => "1").join("+")}; } }`;
+    const memberChain = `class Chain { Object f(Object root) { return root${".a".repeat(15_000)}; } }`;
+
+    for (const src of [addChain, memberChain]) {
+      const res = parseJava(src);
+      expect(res.diagnostics).toEqual([]);
+      expect(reconstructText(res.root)).toBe(src);
+
+      const anon = anonymizeCstSource(src);
+      expect(anon.length).toBeGreaterThan(15_000);
+    }
   });
 });
