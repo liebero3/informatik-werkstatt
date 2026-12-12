@@ -3707,7 +3707,6 @@ class SemanticAnalyzer {
   }
 
   private scopeWithBindings(parent: LexicalScope, bindings: readonly LocalVarSymbol[]): LexicalScope {
-    if (bindings.length === 0) return parent;
     const child = new LexicalScope(parent);
     for (const sym of bindings) {
       child.vars.set(sym.name, sym);

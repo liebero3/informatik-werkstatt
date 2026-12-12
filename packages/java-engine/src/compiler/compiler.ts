@@ -985,7 +985,13 @@ class JavaBytecodeCompiler {
               this.emitLoadInt(fb, compHashReg, 1237);
               fb.bindLabel(endLbl);
             } else if (comp.type.name === "long") {
-              fb.emitABC(OpCode.L2I, compHashReg, valReg, 0);
+              const shiftReg = regs.allocTemp();
+              const hiReg = regs.allocTemp();
+              const xorReg = regs.allocTemp();
+              this.emitLoadInt(fb, shiftReg, 32);
+              fb.emitABC(OpCode.LUSHR, hiReg, valReg, shiftReg);
+              fb.emitABC(OpCode.LXOR, xorReg, valReg, hiReg);
+              fb.emitABC(OpCode.L2I, compHashReg, xorReg, 0);
             } else if (comp.type.name === "double") {
               const win = regs.allocWindow(1);
               fb.emitABC(OpCode.MOV, win, valReg, 0);
@@ -1504,13 +1510,17 @@ class JavaBytecodeCompiler {
         fb.emitJmpIfZero(condReg, elseLabel);
         regs.restoreTop(saved);
 
+        if (thenBranch.kind !== SyntaxKind.Block) regs.pushScope();
         this.compileStatement(fb, regs, thenBranch);
+        if (thenBranch.kind !== SyntaxKind.Block) regs.popScope();
 
         if (elseBranch !== null) {
           const endLabel = fb.createLabel();
           fb.emitJmp(endLabel);
           fb.bindLabel(elseLabel);
+          if (elseBranch.kind !== SyntaxKind.Block) regs.pushScope();
           this.compileStatement(fb, regs, elseBranch);
+          if (elseBranch.kind !== SyntaxKind.Block) regs.popScope();
           fb.bindLabel(endLabel);
         } else {
           fb.bindLabel(elseLabel);
@@ -1548,7 +1558,9 @@ class JavaBytecodeCompiler {
         regs.restoreTop(saved);
 
         this.loopStack.push({ breakLabel: endLabel, continueLabel: startLabel });
+        if (body.kind !== SyntaxKind.Block) regs.pushScope();
         this.compileStatement(fb, regs, body);
+        if (body.kind !== SyntaxKind.Block) regs.popScope();
         this.loopStack.pop();
 
         fb.emitJmp(startLabel);
@@ -1776,6 +1788,27 @@ class JavaBytecodeCompiler {
     }
   }
 
+  private emitSwitchNullCheck(
+    fb: FunctionBuilder,
+    regs: RegAllocator,
+    selReg: number,
+    selType: JavaType,
+  ): void {
+    if (selType.kind !== "class" && selType.kind !== "array" && selType.kind !== "null") {
+      return;
+    }
+    const notNullLbl = fb.createLabel();
+    fb.emitJmpIfNz(selReg, notNullLbl);
+    const saved = regs.currentTop;
+    const msgReg = regs.allocTemp();
+    this.emitLoadStringLiteral(fb, regs, msgReg, "Cannot switch on null reference");
+    const win = regs.allocWindow(1);
+    fb.emitABC(OpCode.MOV, win, msgReg, 0);
+    fb.emitABC(OpCode.CALL_HOST, win, 1, HostId.TRAP_NULL_POINTER);
+    regs.restoreTop(saved);
+    fb.bindLabel(notNullLbl);
+  }
+
   private compileSwitchStmt(fb: FunctionBuilder, regs: RegAllocator, stmt: SyntaxNode): void {
     const selector = stmt.children()[0]!;
     const switchBlock = findDirectChild(stmt, SyntaxKind.SwitchBlock);
@@ -1789,6 +1822,7 @@ class JavaBytecodeCompiler {
       this.emitConvert(fb, regs, selReg, selReg, rawSelType, TYPE_INT);
       selType = TYPE_INT;
     }
+    this.emitSwitchNullCheck(fb, regs, selReg, selType);
 
     const rules = switchBlock.children().filter((c) => c.kind === SyntaxKind.SwitchRule);
     const endLabel = fb.createLabel();
@@ -3464,6 +3498,7 @@ class JavaBytecodeCompiler {
       this.emitConvert(fb, regs, selReg, selReg, rawSelType, TYPE_INT);
       selType = TYPE_INT;
     }
+    this.emitSwitchNullCheck(fb, regs, selReg, selType);
 
     const rules = switchBlock.children().filter((c) => c.kind === SyntaxKind.SwitchRule);
     const endLabel = fb.createLabel();

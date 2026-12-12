@@ -1128,7 +1128,10 @@ export class JavaLanguageService {
     // 2. Check resolved symbol on parent node (IdentifierExpr, MemberAccessExpr, VariableDeclarator, etc.)
     const sym = model.resolvedSymbols.get(model.nodeKey(uri, parent.id));
     if (sym !== undefined) {
-      return this.hoverFromResolvedSymbol(model, sym, token.span);
+      const hover = this.hoverFromResolvedSymbol(model, sym, token.span);
+      if (hover !== null) {
+        return hover;
+      }
     }
 
     // 3. Check TypeReference (class name)

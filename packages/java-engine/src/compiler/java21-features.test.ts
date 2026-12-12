@@ -336,6 +336,132 @@ const JAVA21_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
       },
     ],
   },
+
+  // 10. Null enum switch selector (statement & expression) throws NullPointerException
+  {
+    name: "10: switch ((Direction) null) statement throws NullPointerException",
+    expectException: "NullPointerException",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          enum Direction { NORTH, EAST }
+          public class Main {
+            public static void main(String[] args) {
+              Direction d = null;
+              switch (d) {
+                default -> System.out.println("unreachable");
+              }
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "11: switch ((Direction) null) expression throws NullPointerException",
+    expectException: "NullPointerException",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          enum Direction { NORTH, EAST }
+          public class Main {
+            public static void main(String[] args) {
+              Direction d = null;
+              int x = switch (d) {
+                default -> 1;
+              };
+              System.out.println(x);
+            }
+          }
+        `,
+      },
+    ],
+  },
+
+  // 12. Null String switch selector (statement & expression) throws NullPointerException
+  {
+    name: "12: switch ((String) null) statement throws NullPointerException",
+    expectException: "NullPointerException",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              String s = null;
+              switch (s) {
+                default -> System.out.println("unreachable");
+              }
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "13: switch ((String) null) expression throws NullPointerException",
+    expectException: "NullPointerException",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              String s = null;
+              int x = switch (s) {
+                default -> 1;
+              };
+              System.out.println(x);
+            }
+          }
+        `,
+      },
+    ],
+  },
+
+  // 14. Pattern variable must NOT leak from braceless if/while body into enclosing scope
+  {
+    name: "14: compile-time rejection of pattern variable leaking out of braceless if body",
+    expectCompileError: true,
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            static void f(boolean flag, Object x) {
+              if (flag) if (!(x instanceof String s)) return;
+              System.out.println(s);
+            }
+            public static void main(String[] args) {
+              f(true, "hi");
+            }
+          }
+        `,
+      },
+    ],
+  },
+
+  // 15. Record long component hashCode matches OpenJDK Long.hashCode: (int)(v ^ (v >>> 32))
+  {
+    name: "15: record L(long v) hashCode matches OpenJDK 25.0.5 for 0L, 1L << 40, and -1L",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          record L(long v) {}
+          public class Main {
+            public static void main(String[] args) {
+              System.out.println(new L(0L).hashCode());
+              System.out.println(new L(1L << 40).hashCode());
+              System.out.println(new L(-1L).hashCode());
+            }
+          }
+        `,
+      },
+    ],
+  },
 ];
 
 describe("Java 21 Records, Enums & instanceof Pattern Matching — OpenJDK 25.0.5 Differential Oracle", () => {
@@ -462,6 +588,13 @@ describe("Java 21 Records, Enums & instanceof Pattern Matching — OpenJDK 25.0.
     expect(enumLabels).toContain("EAST");
     expect(enumLabels).toContain("values");
     expect(enumLabels).toContain("valueOf");
+
+    // EnumConstant declaration hover (`NORTH` inside `enum Direction { NORTH, EAST, ... }`)
+    const northDeclOffset = enumSrc.indexOf("NORTH") + 1;
+    const enumConstHover = lsp.getHover("file:///Main.java", enumSrc, northDeclOffset);
+    expect(enumConstHover).not.toBeNull();
+    expect(enumConstHover?.signature).toContain("Direction.NORTH");
+    expect(enumConstHover?.typeName).toBe("Direction");
 
     // 3. instanceof pattern variable dot completions (`if (o instanceof String s) { s.` -> `length`, `toUpperCase`)
     const patSrc = `
