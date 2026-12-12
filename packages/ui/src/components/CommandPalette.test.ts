@@ -1,0 +1,115 @@
+import { describe, expect, it } from "vitest";
+import {
+  filterCommandPaletteItems,
+  normalizePaletteText,
+  scoreCommandMatch,
+  type CommandPaletteItem,
+} from "./CommandPalette.js";
+import { getDefaultShortcuts } from "./ShortcutHelpModal.js";
+
+function makeCmd(
+  id: string,
+  labelDe: string,
+  overrides: Partial<CommandPaletteItem> = {},
+): CommandPaletteItem {
+  return {
+    id,
+    labelDe,
+    group: "action",
+    onSelect: () => {},
+    ...overrides,
+  };
+}
+
+describe("CommandPalette fuzzy search & exam-mode filtering (#67)", () => {
+  const sampleItems: readonly CommandPaletteItem[] = [
+    makeCmd("run", "Programm ausführen", {
+      group: "action",
+      keywords: ["run", "start", "execute"],
+      shortcut: "Strg+Enter",
+    }),
+    makeCmd("theme-dark", "Farbschema: Dunkel", {
+      group: "setting",
+      keywords: ["dark", "theme", "schriftgroesse"],
+    }),
+    makeCmd("mod-java", "Java-Werkstatt öffnen", {
+      group: "module",
+      keywords: ["java", "oop"],
+      hideInExam: true,
+    }),
+    makeCmd("ex-bubblesort", "Beispiel: Bubblesort", {
+      group: "example",
+      descriptionDe: "Sortieralgorithmus in Java",
+      hideInExam: true,
+    }),
+    makeCmd("glossary-loop", "Schleife (Glossar)", {
+      group: "glossary",
+      keywords: ["for", "while", "iteration"],
+    }),
+  ];
+
+  it("normalizes German umlauts, eszett, epsilon, and caps query length without regex backtracking", () => {
+    expect(normalizePaletteText("Ausführen & Größe")).toBe("ausfuehren & groesse");
+    expect(normalizePaletteText("Öffnen Übung ε")).toBe("oeffnen uebung epsilon");
+    expect(normalizePaletteText("a".repeat(500)).length).toBe(200);
+  });
+
+  it("matches German umlaut ASCII fallbacks and English keywords", () => {
+    const resUmlaut = filterCommandPaletteItems(sampleItems, "ausfuehren");
+    expect(resUmlaut[0]?.id).toBe("run");
+
+    const resEnglish = filterCommandPaletteItems(sampleItems, "execute");
+    expect(resEnglish[0]?.id).toBe("run");
+
+    const resFuzzy = filterCommandPaletteItems(sampleItems, "jwk");
+    expect(resFuzzy.some((item) => item.id === "mod-java")).toBe(true);
+  });
+
+  it("ranks exact and prefix matches above loose subsequence matches", () => {
+    const items = [
+      makeCmd("subseq", "Mein Titel testen"),
+      makeCmd("prefix", "Mitte anzeigen"),
+      makeCmd("exact", "Mitte"),
+    ];
+    const ranked = filterCommandPaletteItems(items, "Mitte");
+    expect(ranked.map((i) => i.id)).toEqual(["exact", "prefix", "subseq"]);
+    expect(scoreCommandMatch("Mitte", items[2]!)).toBeGreaterThan(
+      scoreCommandMatch("Mitte", items[1]!),
+    );
+    expect(scoreCommandMatch("Mitte", items[1]!)).toBeGreaterThan(
+      scoreCommandMatch("Mitte", items[0]!),
+    );
+  });
+
+  it("hides exam-disallowed commands when examMode is true", () => {
+    const inExam = filterCommandPaletteItems(sampleItems, "", { examMode: true });
+    expect(inExam.map((i) => i.id)).toEqual(["run", "theme-dark", "glossary-loop"]);
+
+    const searchingExampleInExam = filterCommandPaletteItems(sampleItems, "Bubblesort", {
+      examMode: true,
+    });
+    expect(searchingExampleInExam).toEqual([]);
+  });
+
+  it("places RAM-only recent command IDs first when query is empty", () => {
+    const ordered = filterCommandPaletteItems(sampleItems, "", {
+      recentIds: ["glossary-loop", "theme-dark"],
+    });
+    expect(ordered.slice(0, 2).map((i) => i.id)).toEqual(["glossary-loop", "theme-dark"]);
+  });
+});
+
+describe("ShortcutHelpModal defaults (#67)", () => {
+  it("returns platform-appropriate German shortcut labels for Windows/Linux and Apple", () => {
+    const winShortcuts = getDefaultShortcuts(false);
+    const macShortcuts = getDefaultShortcuts(true);
+
+    expect(winShortcuts.find((s) => s.id === "run")?.keys).toEqual(["Strg", "Enter"]);
+    expect(winShortcuts.find((s) => s.id === "command-palette")?.keys).toEqual(["Strg", "K"]);
+    expect(winShortcuts.find((s) => s.id === "escape-tab")?.keys).toEqual(["Esc", "→", "Tab"]);
+
+    expect(macShortcuts.find((s) => s.id === "run")?.keys).toEqual(["⌘", "↵"]);
+    expect(macShortcuts.find((s) => s.id === "command-palette")?.keys).toEqual(["⌘", "K"]);
+    expect(macShortcuts.find((s) => s.id === "redo")?.keys).toEqual(["⌘", "⇧", "Z"]);
+  });
+});

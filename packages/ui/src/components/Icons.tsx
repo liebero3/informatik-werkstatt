@@ -272,3 +272,56 @@ export function SettingsIcon(props: IconProps) {
     </SvgIcon>
   );
 }
+
+/**
+ * Geometric clean-room brand mark for Informatik-Werkstatt (#73):
+ * rounded workshop frame with crisp code brackets and logic node.
+ */
+export function BrandMarkIcon(props: IconProps) {
+  return (
+    <SvgIcon {...props}>
+      <rect x="3" y="3" width="18" height="18" rx="4.5" />
+      <polyline points="9.5 8.5 6.5 12 9.5 15.5" />
+      <polyline points="14.5 8.5 17.5 12 14.5 15.5" />
+      <line x1="13" y1="8" x2="11" y2="16" />
+    </SvgIcon>
+  );
+}
+
+export function SearchIcon(props: IconProps) {
+  return (
+    <SvgIcon {...props}>
+      <circle cx="11" cy="11" r="6.5" />
+      <line x1="16" y1="16" x2="20.5" y2="20.5" />
+    </SvgIcon>
+  );
+}
+
+export function KeyboardIcon(props: IconProps) {
+  return (
+    <SvgIcon {...props}>
+      <rect x="2.5" y="5.5" width="19" height="13" rx="2.5" />
+      <line x1="6.5" y1="9.5" x2="6.51" y2="9.5" />
+      <line x1="10" y1="9.5" x2="10.01" y2="9.5" />
+      <line x1="14" y1="9.5" x2="14.01" y2="9.5" />
+      <line x1="17.5" y1="9.5" x2="17.51" y2="9.5" />
+      <line x1="7" y1="14.5" x2="17" y2="14.5" />
+    </SvgIcon>
+  );
+}
+
+export function ChevronLeftIcon(props: IconProps) {
+  return (
+    <SvgIcon {...props}>
+      <polyline points="15 6 9 12 15 18" />
+    </SvgIcon>
+  );
+}
+
+export function ChevronRightIcon(props: IconProps) {
+  return (
+    <SvgIcon {...props}>
+      <polyline points="9 6 15 12 9 18" />
+    </SvgIcon>
+  );
+}

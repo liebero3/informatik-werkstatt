@@ -333,7 +333,9 @@
     background: var(--oide-surface);
     color: var(--oide-fg);
     font-size: 13.5px;
-    transition: border-color 120ms ease, background-color 120ms ease;
+    transition:
+      border-color var(--oide-motion-fast, 140ms) var(--oide-ease-standard, ease),
+      background-color var(--oide-motion-fast, 140ms) var(--oide-ease-standard, ease);
   }
 
   .oide-ctrl-input {
@@ -407,7 +409,9 @@
     gap: 12px;
     flex-wrap: wrap;
     min-width: 0;
-    transition: border-color 120ms ease, background-color 120ms ease;
+    transition:
+      border-color var(--oide-motion-fast, 140ms) var(--oide-ease-standard, ease),
+      background-color var(--oide-motion-fast, 140ms) var(--oide-ease-standard, ease);
   }
 
   .oide-ctrl-list-item--accent {
@@ -430,7 +434,14 @@
     font-size: 13.5px;
     text-align: left;
     cursor: pointer;
-    transition: border-color 120ms ease, background-color 120ms ease;
+    transition:
+      border-color var(--oide-motion-fast, 140ms) var(--oide-ease-standard, ease),
+      background-color var(--oide-motion-fast, 140ms) var(--oide-ease-standard, ease),
+      transform var(--oide-motion-instant, 80ms) var(--oide-ease-standard, ease);
+  }
+
+  .oide-ctrl-course-btn:active:not(:disabled) {
+    transform: scale(0.985);
   }
 
   .oide-ctrl-course-btn:hover {
@@ -585,7 +596,9 @@
     border-radius: 10px;
     border: 1px solid var(--oide-border);
     background: var(--oide-surface);
-    transition: border-color 120ms ease, background-color 120ms ease;
+    transition:
+      border-color var(--oide-motion-fast, 140ms) var(--oide-ease-standard, ease),
+      background-color var(--oide-motion-fast, 140ms) var(--oide-ease-standard, ease);
   }
 
   .oide-ctrl-question--checked {
@@ -747,5 +760,19 @@
     font-size: 1.15rem;
     line-height: 1.5;
     color: var(--oide-fg-muted);
+  }
+
+  /* Brand Mark & Per-Workshop Accent Support for Cockpit & Beamer (#73) */
+  .oide-ctrl-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--oide-module-accent, var(--oide-accent));
+  }
+
+  .oide-beamer-pill--accent {
+    border-color: var(--oide-module-accent, var(--oide-accent));
+    background: var(--oide-module-accent-soft, var(--oide-accent-soft));
+    color: var(--oide-module-accent, var(--oide-accent));
   }
 }
