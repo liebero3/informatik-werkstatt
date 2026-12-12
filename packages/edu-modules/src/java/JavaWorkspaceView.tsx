@@ -9,14 +9,10 @@ import {
   type HeapSnapshot,
   type PointerIncident,
 } from "@oide/java-engine/inspector";
-import {
-  applyQuickFixToSource,
-  JavaLanguageService,
-} from "@oide/java-engine/lsp";
+import { applyQuickFixToSource } from "@oide/java-engine/lsp";
 import {
   compileAndRunJavaWithStdlib,
   detectJavaCompilationMode,
-  runJUnitTests,
   type JUnitRunReport,
 } from "@oide/java-engine/stdlib";
 import type { HeapStats, RegisterVm, VmTrap } from "@oide/java-engine/vm";
@@ -36,11 +32,18 @@ import {
   StageIcon,
   StepBackIcon,
   StepForwardIcon,
+  StopIcon,
   TerminalIcon,
   type CodeEditorApi,
   type EditorDiagnostic,
 } from "@oide/ui";
 import { StageViewport } from "../stage/StageViewport.js";
+import {
+  formatElapsedDe,
+  JavaExecWorkerClient,
+  JavaLspWorkerClient,
+  RUNNING_UI_DELAY_MS,
+} from "../workers/index.js";
 import { JAVA_STARTER_EXAMPLES, type JavaStarterExampleId } from "./examples.js";
 import { HeapCameraView } from "./HeapCameraView.js";
 
@@ -63,7 +66,7 @@ export interface JavaWorkspaceViewProps {
 }
 
 export interface JavaConsoleNotice {
-  readonly kind: "idle" | "empty_ok" | "stage_only";
+  readonly kind: "idle" | "empty_ok" | "stage_only" | "cancelled";
   readonly message: string;
   readonly hint?: string;
 }
@@ -82,6 +85,12 @@ export function resolveJavaConsoleNotice(input: {
     return {
       kind: "idle",
       message: "Bereit. Klicke auf „Ausführen“ oder „JUnit“.",
+    };
+  }
+  if (input.exitStatus === "cancelled") {
+    return {
+      kind: "cancelled",
+      message: "Ausführung abgebrochen.",
     };
   }
   if (
@@ -137,6 +146,10 @@ function javaStatusLabelDe(status: string): string {
   switch (status) {
     case "idle":
       return "Bereit";
+    case "running":
+      return "Läuft…";
+    case "cancelled":
+      return "Abgebrochen";
     case "ok":
       return "Erfolgreich";
     case "compile_error":
@@ -180,6 +193,23 @@ export function JavaWorkspaceView({
   const [hasStageOutput, setHasStageOutput] = useState<boolean>(false);
   const [junitReport, setJunitReport] = useState<JUnitRunReport | null>(null);
 
+  const [isRunning, setIsRunning] = useState<boolean>(false);
+  const [showRunningUi, setShowRunningUi] = useState<boolean>(false);
+  const [elapsedMs, setElapsedMs] = useState<number>(0);
+
+  const execClientRef = useRef<JavaExecWorkerClient | null>(null);
+  const lspClientRef = useRef<JavaLspWorkerClient | null>(null);
+  const activeRunTokenRef = useRef<number>(0);
+  const latestValueRef = useRef<string>(value);
+  latestValueRef.current = value;
+
+  if (execClientRef.current === null) {
+    execClientRef.current = new JavaExecWorkerClient();
+  }
+  if (lspClientRef.current === null) {
+    lspClientRef.current = new JavaLspWorkerClient();
+  }
+
   const debugVmRef = useRef<RegisterVm | null>(null);
   const debugArtifactRef = useRef<CompiledJavaArtifact | null>(null);
   const debugReadStringRef = useRef<((objId: number) => string | null) | undefined>(undefined);
@@ -199,44 +229,92 @@ export function JavaWorkspaceView({
     [onEditorReady],
   );
 
-  const lspService = useMemo(() => new JavaLanguageService(), []);
-  const immediateNextLspRef = useRef<boolean>(false);
-  const lastAnalyzedValueRef = useRef<string>(value);
+  const immediateNextLspRef = useRef<boolean>(true);
   const [liveLspInfo, setLiveLspInfo] = useState<{
     readonly source: string;
     readonly liveDiags: readonly Diagnostic[];
+    readonly quickFixes: readonly QuickFix[];
     readonly inlayHintsCount: number;
-  }>(() => ({
-    source: value,
-    liveDiags: lspService.getDiagnostics(MAIN_URI, value),
-    inlayHintsCount: lspService.getInlayHints(MAIN_URI, value).length,
-  }));
+  }>({
+    source: "",
+    liveDiags: [],
+    quickFixes: [],
+    inlayHintsCount: 0,
+  });
 
   useEffect(() => {
-    if (lastAnalyzedValueRef.current === value) {
+    let cancelled = false;
+    const lspClient = lspClientRef.current;
+    if (!lspClient) {
       return;
     }
 
-    const analyzeNow = () => {
-      lastAnalyzedValueRef.current = value;
-      setLiveLspInfo({
-        source: value,
-        liveDiags: lspService.getDiagnostics(MAIN_URI, value),
-        inlayHintsCount: lspService.getInlayHints(MAIN_URI, value).length,
-      });
+    const analyzeAsync = () => {
+      void lspClient
+        .analyze({ uri: MAIN_URI, source: value, examMode })
+        .then((res) => {
+          if (cancelled || res.status !== "ok") {
+            return;
+          }
+          if (latestValueRef.current !== res.value.source) {
+            return;
+          }
+          setLiveLspInfo({
+            source: res.value.source,
+            liveDiags: res.value.diagnostics,
+            quickFixes: res.value.quickFixes,
+            inlayHintsCount: res.value.inlayHintsCount,
+          });
+        });
     };
 
     if (immediateNextLspRef.current) {
       immediateNextLspRef.current = false;
-      analyzeNow();
-      return;
+      analyzeAsync();
+      return () => {
+        cancelled = true;
+      };
     }
 
-    const timer = setTimeout(analyzeNow, LIVE_LSP_DEBOUNCE_MS);
+    const timer = setTimeout(analyzeAsync, LIVE_LSP_DEBOUNCE_MS);
     return () => {
+      cancelled = true;
       clearTimeout(timer);
     };
-  }, [lspService, value]);
+  }, [examMode, value]);
+
+  // Delayed non-flicker running indicator (150ms threshold + 100ms elapsed ticker).
+  useEffect(() => {
+    if (!isRunning) {
+      setShowRunningUi(false);
+      setElapsedMs(0);
+      return;
+    }
+    const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const delayTimer = setTimeout(() => {
+      setShowRunningUi(true);
+      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+      setElapsedMs(Math.max(0, now - startedAt));
+    }, RUNNING_UI_DELAY_MS);
+    const tickTimer = setInterval(() => {
+      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+      setElapsedMs(Math.max(0, now - startedAt));
+    }, 100);
+    return () => {
+      clearTimeout(delayTimer);
+      clearInterval(tickTimer);
+    };
+  }, [isRunning]);
+
+  // Cancel any in-flight execution immediately if the workspace becomes readOnly (e.g. exam freeze).
+  useEffect(() => {
+    if (readOnly && isRunning) {
+      activeRunTokenRef.current += 1;
+      execClientRef.current?.cancel();
+      setIsRunning(false);
+      setExitStatus("cancelled");
+    }
+  }, [isRunning, readOnly]);
 
   const syncHeapCamera = useCallback(
     (vm: RegisterVm, direction: "init" | "forward" | "back") => {
@@ -271,6 +349,9 @@ export function JavaWorkspaceView({
 
   useEffect(() => {
     return () => {
+      activeRunTokenRef.current += 1;
+      execClientRef.current?.dispose();
+      lspClientRef.current?.dispose();
       debugVmRef.current = null;
       debugArtifactRef.current = null;
       debugReadStringRef.current = undefined;
@@ -280,75 +361,194 @@ export function JavaWorkspaceView({
     };
   }, []);
 
+  const handleStopRun = useCallback(() => {
+    activeRunTokenRef.current += 1;
+    execClientRef.current?.cancel();
+    setIsRunning(false);
+    setShowRunningUi(false);
+    setElapsedMs(0);
+    setExitStatus("cancelled");
+    setActiveTab("console");
+  }, []);
+
+  // Listen for Escape on `window` ONLY while a run is active so blurred/disabled
+  // buttons never swallow Escape, while leaving CodeMirror Esc->Tab untouched when idle.
+  useEffect(() => {
+    if (!isRunning || typeof window === "undefined") {
+      return;
+    }
+    const handleWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.key !== "Escape") {
+        return;
+      }
+      e.preventDefault();
+      handleStopRun();
+    };
+    window.addEventListener("keydown", handleWindowKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleWindowKeyDown);
+    };
+  }, [handleStopRun, isRunning]);
+
   const runJava = useCallback(
     (sourceToRun: string, mode: "fast" | "debug") => {
       const compilationMode = detectJavaCompilationMode(sourceToRun);
-      const turtleEngine = new TurtleEngine();
 
-      const res = compileAndRunJavaWithStdlib(sourceToRun, {
-        compilationMode,
-        debug: mode === "debug",
-        turtlePort: turtleEngine,
-      });
+      if (mode === "debug") {
+        // Cancel any background worker run before starting interactive Time-Travel/Heap-Camera debug session.
+        activeRunTokenRef.current += 1;
+        execClientRef.current?.cancel();
+        setIsRunning(false);
 
-      const packets = turtleEngine.getPackets();
-      const drewAnything =
-        turtleEngine.drawnSegments.length > 0 ||
-        turtleEngine.filledPolygons.length > 0 ||
-        turtleEngine.dots.length > 0 ||
-        turtleEngine.texts.length > 0;
+        const turtleEngine = new TurtleEngine();
+        const res = compileAndRunJavaWithStdlib(sourceToRun, {
+          compilationMode,
+          debug: true,
+          turtlePort: turtleEngine,
+        });
 
-      setDiagnostics(res.diagnostics);
-      setDiagnosticsSource(sourceToRun);
-      setStdout(res.stdout);
-      setStderr(res.stderr);
-      setTrap(res.trap ?? null);
-      setExitStatus(res.exitStatus);
-      setLastSteps(res.stepsExecuted);
+        const packets = turtleEngine.getPackets();
+        const drewAnything =
+          turtleEngine.drawnSegments.length > 0 ||
+          turtleEngine.filledPolygons.length > 0 ||
+          turtleEngine.dots.length > 0 ||
+          turtleEngine.texts.length > 0;
 
-      if (drewAnything) {
-        setStagePackets(packets);
-        setHasStageOutput(true);
-      } else {
-        setHasStageOutput(false);
-      }
+        setDiagnostics(res.diagnostics);
+        setDiagnosticsSource(sourceToRun);
+        setStdout(res.stdout);
+        setStderr(res.stderr);
+        setTrap(res.trap ?? null);
+        setExitStatus(res.exitStatus);
+        setLastSteps(res.stepsExecuted);
 
-      if (mode === "debug" && res.vm && res.artifact) {
-        const fnNames = res.artifact.program.functions.map((f) => f.name);
-        debugVmRef.current = res.vm;
-        debugArtifactRef.current = res.artifact;
-        debugReadStringRef.current = res.readString;
-        debugFnNamesRef.current = fnNames;
-        setDebugSnap(snapshotVm(res.vm, fnNames));
-        syncHeapCamera(res.vm, "init");
-        setActiveTab("camera");
-      } else {
-        debugVmRef.current = null;
-        debugArtifactRef.current = null;
-        debugReadStringRef.current = undefined;
-        debugFnNamesRef.current = [];
-        prevHeapSnapRef.current = null;
-        heapHistoryRef.current.clear();
-        setDebugSnap(null);
-        setHeapSnap(null);
-        setPointerIncidents([]);
-        if (drewAnything && res.compiled && res.exitStatus === "ok") {
-          setActiveTab("stage");
+        if (drewAnything) {
+          setStagePackets(packets);
+          setHasStageOutput(true);
         } else {
+          setHasStageOutput(false);
+        }
+
+        if (res.vm && res.artifact) {
+          const fnNames = res.artifact.program.functions.map((f) => f.name);
+          debugVmRef.current = res.vm;
+          debugArtifactRef.current = res.artifact;
+          debugReadStringRef.current = res.readString;
+          debugFnNamesRef.current = fnNames;
+          setDebugSnap(snapshotVm(res.vm, fnNames));
+          syncHeapCamera(res.vm, "init");
+          setActiveTab("camera");
+        } else {
+          debugVmRef.current = null;
+          debugArtifactRef.current = null;
+          debugReadStringRef.current = undefined;
+          debugFnNamesRef.current = [];
+          prevHeapSnapRef.current = null;
+          heapHistoryRef.current.clear();
+          setDebugSnap(null);
+          setHeapSnap(null);
+          setPointerIncidents([]);
           setActiveTab("console");
         }
+        return;
       }
+
+      const client = execClientRef.current;
+      if (!client) return;
+
+      const runToken = ++activeRunTokenRef.current;
+      setIsRunning(true);
+
+      void client
+        .run({ source: sourceToRun, compilationMode })
+        .then((outcome) => {
+          if (activeRunTokenRef.current !== runToken) {
+            return;
+          }
+          setIsRunning(false);
+
+          if (outcome.status === "cancelled" || latestValueRef.current !== sourceToRun) {
+            if (outcome.status === "cancelled") {
+              setExitStatus("cancelled");
+            }
+            return;
+          }
+          if (outcome.status === "error") {
+            setStderr(outcome.message);
+            setTrap(null);
+            setExitStatus("trap");
+            setActiveTab("console");
+            return;
+          }
+
+          const res = outcome.value;
+          setDiagnostics(res.diagnostics);
+          setDiagnosticsSource(sourceToRun);
+          setStdout(res.stdout);
+          setStderr(res.stderr);
+          setTrap(res.trap ?? null);
+          setExitStatus(res.exitStatus);
+          setLastSteps(res.stepsExecuted);
+
+          if (res.hasStageOutput) {
+            setStagePackets(res.stagePackets);
+            setHasStageOutput(true);
+          } else {
+            setHasStageOutput(false);
+          }
+
+          debugVmRef.current = null;
+          debugArtifactRef.current = null;
+          debugReadStringRef.current = undefined;
+          debugFnNamesRef.current = [];
+          prevHeapSnapRef.current = null;
+          heapHistoryRef.current.clear();
+          setDebugSnap(null);
+          setHeapSnap(null);
+          setPointerIncidents([]);
+
+          if (res.hasStageOutput && res.compiled && res.exitStatus === "ok") {
+            setActiveTab("stage");
+          } else {
+            setActiveTab("console");
+          }
+        });
     },
     [syncHeapCamera],
   );
 
   const runTests = useCallback((sourceToRun: string) => {
+    const client = execClientRef.current;
+    if (!client) return;
     const compilationMode = detectJavaCompilationMode(sourceToRun);
-    const report = runJUnitTests(sourceToRun, { compilationMode });
-    setJunitReport(report);
-    setDiagnostics(report.diagnostics);
-    setDiagnosticsSource(sourceToRun);
-    setActiveTab("tests");
+    const runToken = ++activeRunTokenRef.current;
+    setIsRunning(true);
+
+    void client
+      .runJUnit({ source: sourceToRun, compilationMode })
+      .then((outcome) => {
+        if (activeRunTokenRef.current !== runToken) {
+          return;
+        }
+        setIsRunning(false);
+        if (outcome.status === "cancelled" || latestValueRef.current !== sourceToRun) {
+          if (outcome.status === "cancelled") {
+            setExitStatus("cancelled");
+          }
+          return;
+        }
+        if (outcome.status === "error") {
+          setStderr(outcome.message);
+          setExitStatus("trap");
+          setActiveTab("console");
+          return;
+        }
+        const report = outcome.value;
+        setJunitReport(report);
+        setDiagnostics(report.diagnostics);
+        setDiagnosticsSource(sourceToRun);
+        setActiveTab("tests");
+      });
   }, []);
 
   const handleStepBack = useCallback(() => {
@@ -375,28 +575,38 @@ export function JavaWorkspaceView({
     (fix: QuickFix) => {
       if (readOnly || !onChange) return;
       if (examMode && !fix.examAllowed) return;
-      // Re-validate and re-compute fixes against the current editor `value`
+      const lspClient = lspClientRef.current;
+      if (!lspClient) return;
+      const sourceSnapshot = value;
+      // Re-validate against the current editor `value` in the LSP worker
       // so stale-offset edits can never corrupt modified source code.
-      const freshDiags = lspService.getDiagnostics(MAIN_URI, value);
-      const freshFixes = lspService.getQuickFixes(MAIN_URI, value, freshDiags);
-      const validatedFix = freshFixes.find((f) => f.id === fix.id);
-      if (!validatedFix) return;
-      if (examMode && !validatedFix.examAllowed) return;
-      const locked = editorApiRef.current?.getLockedRegions() ?? [];
-      if (
-        locked.length > 0 &&
-        validatedFix.edits.some((edit) =>
-          isEditIntersectingLockedRegions(locked, edit.span.from, edit.span.to),
-        )
-      ) {
-        return;
-      }
-      const patched = applyQuickFixToSource(value, MAIN_URI, validatedFix);
-      if (patched !== value) {
-        onChange(patched);
-      }
+      void lspClient
+        .validateQuickFix({
+          uri: MAIN_URI,
+          source: sourceSnapshot,
+          fixId: fix.id,
+          examMode,
+        })
+        .then((res) => {
+          if (res.status !== "ok" || res.value === null) return;
+          if (latestValueRef.current !== sourceSnapshot) return;
+          const validatedFix = res.value;
+          const locked = editorApiRef.current?.getLockedRegions() ?? [];
+          if (
+            locked.length > 0 &&
+            validatedFix.edits.some((edit) =>
+              isEditIntersectingLockedRegions(locked, edit.span.from, edit.span.to),
+            )
+          ) {
+            return;
+          }
+          const patched = applyQuickFixToSource(sourceSnapshot, MAIN_URI, validatedFix);
+          if (patched !== sourceSnapshot) {
+            onChange(patched);
+          }
+        });
     },
-    [examMode, lspService, onChange, readOnly, value],
+    [examMode, onChange, readOnly, value],
   );
 
   const handleSelectExample = useCallback(
@@ -404,33 +614,34 @@ export function JavaWorkspaceView({
       setSelectedExample(exampleId);
       const ex = JAVA_STARTER_EXAMPLES.find((e) => e.id === (exampleId as JavaStarterExampleId));
       if (!ex) return;
+      // Cancel any in-flight worker run before replacing the editor source.
+      activeRunTokenRef.current += 1;
+      execClientRef.current?.cancel();
+      setIsRunning(false);
+      setShowRunningUi(false);
+      setElapsedMs(0);
       immediateNextLspRef.current = true;
       onChange?.(ex.source);
     },
     [onChange],
   );
 
-  const { userDiagnostics, userDiagnosticsSource } = useMemo(() => {
+  const userDiagnostics = useMemo(() => {
     if (diagnosticsSource === value) {
       const base = diagnostics.filter((d) => !d.uri.startsWith("stdlib:///"));
       if (base.length > 0) {
-        return { userDiagnostics: base, userDiagnosticsSource: diagnosticsSource };
+        return base;
       }
     }
-    return {
-      userDiagnostics: liveLspInfo.liveDiags,
-      userDiagnosticsSource: liveLspInfo.source,
-    };
-  }, [diagnostics, diagnosticsSource, liveLspInfo.liveDiags, liveLspInfo.source, value]);
+    return liveLspInfo.liveDiags;
+  }, [diagnostics, diagnosticsSource, liveLspInfo.liveDiags, value]);
 
   const quickFixes = useMemo(
     () =>
-      userDiagnostics.length > 0 && userDiagnosticsSource === value
-        ? lspService
-            .getQuickFixes(MAIN_URI, value, userDiagnostics)
-            .filter((fix) => !examMode || fix.examAllowed)
+      userDiagnostics.length > 0 && liveLspInfo.source === value
+        ? liveLspInfo.quickFixes.filter((fix) => !examMode || fix.examAllowed)
         : [],
-    [examMode, lspService, userDiagnostics, userDiagnosticsSource, value],
+    [examMode, liveLspInfo.quickFixes, liveLspInfo.source, userDiagnostics.length, value],
   );
 
   const editorDiagnostics = useMemo<readonly EditorDiagnostic[]>(
@@ -480,6 +691,13 @@ export function JavaWorkspaceView({
   const handleRunFast = useCallback(() => {
     runJava(value, "fast");
   }, [runJava, value]);
+  const handleRunOrStop = useCallback(() => {
+    if (isRunning) {
+      handleStopRun();
+    } else {
+      handleRunFast();
+    }
+  }, [handleRunFast, handleStopRun, isRunning]);
 
   const compilationMode = useMemo(() => detectJavaCompilationMode(value), [value]);
   const consoleNotice = useMemo(
@@ -502,7 +720,8 @@ export function JavaWorkspaceView({
       onKeyDown={(e) => {
         if (isRunShortcutEvent(e)) {
           e.preventDefault();
-          handleRunFast();
+          if (e.repeat) return;
+          handleRunOrStop();
         }
       }}
       style={{
@@ -533,20 +752,35 @@ export function JavaWorkspaceView({
           maxWidth: "100%",
         }}
       >
-        <button
-          type="button"
-          class="oide-btn oide-btn--primary oide-btn--compact"
-          title={runTooltip}
-          aria-keyshortcuts={RUN_SHORTCUT_ARIA}
-          onClick={handleRunFast}
-        >
-          <PlayIcon size={13} />
-          <span>Ausführen</span>
-        </button>
+        {showRunningUi ? (
+          <button
+            type="button"
+            class="oide-btn oide-btn--danger oide-btn--compact"
+            title="Ausführung stoppen (Esc)"
+            aria-label="Ausführung stoppen"
+            onClick={handleStopRun}
+          >
+            <StopIcon size={13} />
+            <span>Stopp</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            class="oide-btn oide-btn--primary oide-btn--compact"
+            title={runTooltip}
+            aria-keyshortcuts={RUN_SHORTCUT_ARIA}
+            disabled={isRunning}
+            onClick={handleRunFast}
+          >
+            <PlayIcon size={13} />
+            <span>Ausführen</span>
+          </button>
+        )}
 
         <button
           type="button"
           class="oide-btn oide-btn--compact"
+          disabled={isRunning}
           onClick={() => runTests(value)}
         >
           <FlaskIcon size={13} />
@@ -556,11 +790,39 @@ export function JavaWorkspaceView({
         <button
           type="button"
           class="oide-btn oide-btn--compact"
+          disabled={isRunning}
           onClick={() => runJava(value, "debug")}
         >
           <HistoryIcon size={13} />
           <span>Debug</span>
         </button>
+
+        {showRunningUi ? (
+          <span
+            role="status"
+            aria-live="polite"
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "6px",
+              fontSize: "12px",
+              color: "var(--oide-fg-muted)",
+              fontVariantNumeric: "tabular-nums",
+              whiteSpace: "nowrap",
+            }}
+          >
+            <span
+              aria-hidden="true"
+              style={{
+                width: "7px",
+                height: "7px",
+                borderRadius: "999px",
+                background: "var(--oide-accent)",
+              }}
+            />
+            <span>Läuft… {formatElapsedDe(elapsedMs)}</span>
+          </span>
+        ) : null}
 
         <select
           aria-label="Starter-Beispiel auswählen"
@@ -613,7 +875,7 @@ export function JavaWorkspaceView({
             {...(fontSizePx !== undefined ? { fontSizePx } : {})}
             {...(wordWrap !== undefined ? { wordWrap } : {})}
             {...(tabSize !== undefined ? { tabSize } : {})}
-            onRunShortcut={handleRunFast}
+            onRunShortcut={handleRunOrStop}
             onApplyQuickFix={handleApplyInlineQuickFix}
             {...(onChange !== undefined ? { onChange } : {})}
             onEditorReady={handleEditorReady}
@@ -738,13 +1000,13 @@ export function JavaWorkspaceView({
                       background:
                         exitStatus === "ok"
                           ? "var(--oide-success-soft)"
-                          : exitStatus === "idle"
+                          : exitStatus === "idle" || exitStatus === "cancelled"
                             ? "var(--oide-surface-subtle)"
                             : "var(--oide-danger-soft)",
                       color:
                         exitStatus === "ok"
                           ? "var(--oide-success)"
-                          : exitStatus === "idle"
+                          : exitStatus === "idle" || exitStatus === "cancelled"
                             ? "var(--oide-fg-muted)"
                             : "var(--oide-danger)",
                     }}
@@ -765,15 +1027,15 @@ export function JavaWorkspaceView({
                       padding: "10px 12px",
                       borderRadius: "8px",
                       border:
-                        consoleNotice.kind === "idle"
+                        consoleNotice.kind === "idle" || consoleNotice.kind === "cancelled"
                           ? "1px solid var(--oide-border)"
                           : "1px solid var(--oide-success)",
                       background:
-                        consoleNotice.kind === "idle"
+                        consoleNotice.kind === "idle" || consoleNotice.kind === "cancelled"
                           ? "var(--oide-surface-raised)"
                           : "var(--oide-success-soft)",
                       color:
-                        consoleNotice.kind === "idle"
+                        consoleNotice.kind === "idle" || consoleNotice.kind === "cancelled"
                           ? "var(--oide-fg-muted)"
                           : "var(--oide-fg)",
                       fontSize: "13px",
