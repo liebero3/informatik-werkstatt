@@ -13,6 +13,7 @@ import {
   type WorkerLike,
 } from "./protocol.js";
 import {
+  createJavaLspEditorProvider,
   JavaExecWorkerClient,
   JavaLspWorkerClient,
   PythonExecWorkerClient,
@@ -279,6 +280,133 @@ describe("Zone-1 Web Worker clients & protocol (#56, #59)", () => {
 
       client.dispose();
     });
+
+    it("supersedes stale complete() requests on rapid typing without cancelling concurrent hover()", async () => {
+      const spawned: MockWorker[] = [];
+      const client = new JavaLspWorkerClient({
+        workerFactory: () => {
+          const w = new MockWorker();
+          spawned.push(w);
+          return w;
+        },
+      });
+
+      const comp1 = client.complete("q.", 2);
+      const hover1 = client.hover("q.front()", 3);
+      const comp2 = client.complete("q.en", 4);
+
+      expect(spawned).toHaveLength(1);
+      const w = spawned[0]!;
+      expect(w.terminated).toBe(false);
+      expect(w.posted).toHaveLength(3);
+
+      const reqComp1 = w.posted[0] as JavaLspRequest;
+      const reqHover1 = w.posted[1] as JavaLspRequest;
+      const reqComp2 = w.posted[2] as JavaLspRequest;
+      expect(reqComp1.kind).toBe("java-lsp:complete");
+      expect(reqHover1.kind).toBe("java-lsp:hover");
+      expect(reqComp2.kind).toBe("java-lsp:complete");
+
+      // First complete() is superseded by comp2 immediately
+      expect(await comp1).toEqual({ status: "cancelled" });
+
+      // Stale response for comp1 is dropped
+      w.emitMessage({
+        version: WORKER_PROTOCOL_VERSION,
+        kind: "java-lsp:complete:result",
+        requestId: reqComp1.requestId,
+        items: [],
+      } satisfies JavaLspResponse);
+
+      // Hover response still resolves cleanly (different lane)
+      w.emitMessage({
+        version: WORKER_PROTOCOL_VERSION,
+        kind: "java-lsp:hover:result",
+        requestId: reqHover1.requestId,
+        hover: {
+          span: { from: 2, to: 7 },
+          signature: "String front()",
+          typeName: "String",
+          documentationDe: "Liefert das vorderste Element.",
+        },
+      } satisfies JavaLspResponse);
+
+      // Latest complete() resolves cleanly
+      w.emitMessage({
+        version: WORKER_PROTOCOL_VERSION,
+        kind: "java-lsp:complete:result",
+        requestId: reqComp2.requestId,
+        items: [
+          {
+            label: "enqueue",
+            kind: "method",
+            detail: "void enqueue(String pContent)",
+            insertText: "enqueue(",
+            documentationDe: "Hängt ein neues Element an.",
+            score: 800,
+          },
+        ],
+      } satisfies JavaLspResponse);
+
+      const hoverRes = await hover1;
+      expect(hoverRes.status).toBe("ok");
+      if (hoverRes.status === "ok") {
+        expect(hoverRes.value?.signature).toBe("String front()");
+      }
+
+      const comp2Res = await comp2;
+      expect(comp2Res.status).toBe("ok");
+      if (comp2Res.status === "ok") {
+        expect(comp2Res.value).toHaveLength(1);
+        expect(comp2Res.value[0]!.label).toBe("enqueue");
+      }
+
+      client.dispose();
+    });
+
+    it("supports signatureHelp() RPC via MockWorker", async () => {
+      const spawned: MockWorker[] = [];
+      const client = new JavaLspWorkerClient({
+        workerFactory: () => {
+          const w = new MockWorker();
+          spawned.push(w);
+          return w;
+        },
+      });
+
+      const sigPromise = client.signatureHelp("q.enqueue(", 10);
+      const w = spawned[0]!;
+      const req = w.posted[0] as JavaLspRequest;
+      expect(req.kind).toBe("java-lsp:signature-help");
+
+      w.emitMessage({
+        version: WORKER_PROTOCOL_VERSION,
+        kind: "java-lsp:signature-help:result",
+        requestId: req.requestId,
+        signatureHelp: {
+          signatures: [
+            {
+              label: "void enqueue(String pContent)",
+              parameters: [
+                { label: "String pContent", name: "pContent", typeName: "String" },
+              ],
+              documentationDe: "Hängt ein neues Element am hinteren Ende an.",
+            },
+          ],
+          activeSignature: 0,
+          activeParameter: 0,
+        },
+      } satisfies JavaLspResponse);
+
+      const res = await sigPromise;
+      expect(res.status).toBe("ok");
+      if (res.status === "ok") {
+        expect(res.value?.activeParameter).toBe(0);
+        expect(res.value?.signatures[0]?.label).toBe("void enqueue(String pContent)");
+      }
+
+      client.dispose();
+    });
   });
 
   describe("Graceful Node fallback (typeof Worker === 'undefined')", () => {
@@ -366,6 +494,91 @@ print("Py OK")
         expect(res.value.diagnostics).toEqual([]);
         expect(res.value.uri).toBe("ws:///Main.java");
       }
+
+      client.dispose();
+    });
+
+    it("runs real JavaLanguageService complete(), hover(), signatureHelp() and EditorLspProvider on NRW Queue<String>", async () => {
+      expect(typeof Worker).toBe("undefined");
+      const client = new JavaLspWorkerClient();
+
+      // 1. Dot completion on generic NRW Queue<String>
+      const compSource = [
+        "public class Main {",
+        "  public static void main(String[] args) {",
+        "    Queue<String> q = new Queue<String>();",
+        "    q.",
+        "  }",
+        "}",
+      ].join("\n");
+      const dotOffset = compSource.indexOf("q.") + 2;
+      const compRes = await client.complete(compSource, dotOffset);
+      expect(compRes.status).toBe("ok");
+      if (compRes.status === "ok") {
+        const labels = compRes.value.map((i) => i.label);
+        expect(labels).toContain("enqueue");
+        expect(labels).toContain("dequeue");
+        expect(labels).toContain("front");
+        expect(labels).toContain("isEmpty");
+        const frontItem = compRes.value.find((i) => i.label === "front");
+        expect(frontItem?.detail).toContain("String");
+        expect(frontItem?.documentationDe).toContain("Warteschlange");
+      }
+
+      // 2. Hover on Queue<String>.front()
+      const hoverSource = [
+        "public class Main {",
+        "  public static void main(String[] args) {",
+        "    Queue<String> q = new Queue<String>();",
+        "    String first = q.front();",
+        "  }",
+        "}",
+      ].join("\n");
+      const frontOffset = hoverSource.indexOf("front") + 2;
+      const hoverRes = await client.hover(hoverSource, frontOffset);
+      expect(hoverRes.status).toBe("ok");
+      if (hoverRes.status === "ok") {
+        expect(hoverRes.value).not.toBeNull();
+        expect(hoverRes.value!.signature).toContain("String front()");
+        expect(hoverRes.value!.documentationDe).toContain("Warteschlange");
+      }
+
+      // 3. Signature help inside q.enqueue(|
+      const sigSource = [
+        "public class Main {",
+        "  public static void main(String[] args) {",
+        "    Queue<String> q = new Queue<String>();",
+        "    q.enqueue(",
+        "  }",
+        "}",
+      ].join("\n");
+      const sigOffset = sigSource.indexOf("q.enqueue(") + "q.enqueue(".length;
+      const sigRes = await client.signatureHelp(sigSource, sigOffset);
+      expect(sigRes.status).toBe("ok");
+      if (sigRes.status === "ok") {
+        expect(sigRes.value).not.toBeNull();
+        expect(sigRes.value!.activeParameter).toBe(0);
+        expect(sigRes.value!.signatures[0]?.label).toContain("enqueue(String");
+      }
+
+      // 4. createJavaLspEditorProvider adapter (enabled & disabled)
+      const provider = createJavaLspEditorProvider(client, { enabled: true });
+      const items = await provider.complete(compSource, dotOffset, false);
+      expect(items.some((i) => i.label === "enqueue" && i.insertText === "enqueue(")).toBe(true);
+
+      const hoverInfo = await provider.hover(hoverSource, frontOffset);
+      expect(hoverInfo?.signature).toContain("String front()");
+      expect(hoverInfo?.documentation).toContain("Warteschlange");
+
+      const sigInfo = await provider.signatureHelp(sigSource, sigOffset);
+      expect(sigInfo?.label).toContain("enqueue(String");
+      expect(sigInfo?.activeParameter).toBe(0);
+      expect(sigInfo?.parameters).toHaveLength(1);
+
+      const disabledProvider = createJavaLspEditorProvider(client, { enabled: false });
+      expect(await disabledProvider.complete(compSource, dotOffset, true)).toEqual([]);
+      expect(await disabledProvider.hover(hoverSource, frontOffset)).toBeNull();
+      expect(await disabledProvider.signatureHelp(sigSource, sigOffset)).toBeNull();
 
       client.dispose();
     });

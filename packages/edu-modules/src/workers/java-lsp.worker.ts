@@ -46,6 +46,36 @@ export function executeJavaLspRequest(
       };
     }
 
+    if (req.kind === "java-lsp:complete") {
+      const items = service.getCompletions(req.uri, req.source, req.offset);
+      return {
+        version: WORKER_PROTOCOL_VERSION,
+        kind: "java-lsp:complete:result",
+        requestId: req.requestId,
+        items,
+      };
+    }
+
+    if (req.kind === "java-lsp:hover") {
+      const hover = service.getHover(req.uri, req.source, req.offset);
+      return {
+        version: WORKER_PROTOCOL_VERSION,
+        kind: "java-lsp:hover:result",
+        requestId: req.requestId,
+        hover,
+      };
+    }
+
+    if (req.kind === "java-lsp:signature-help") {
+      const signatureHelp = service.getSignatureHelp(req.uri, req.source, req.offset);
+      return {
+        version: WORKER_PROTOCOL_VERSION,
+        kind: "java-lsp:signature-help:result",
+        requestId: req.requestId,
+        signatureHelp,
+      };
+    }
+
     const freshDiags = service.getDiagnostics(req.uri, req.source);
     const freshFixes = service.getQuickFixes(req.uri, req.source, freshDiags);
     const validated =

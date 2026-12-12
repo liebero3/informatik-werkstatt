@@ -56,6 +56,11 @@ import {
   parseLockedRegions,
   type LockedRegionRange,
 } from "./locked-regions.js";
+import {
+  createLspExtension,
+  lspTooltipTheme,
+  type EditorLspProvider,
+} from "./lsp-extension.js";
 import { normalizeSmartQuotes } from "./smart-quotes.js";
 
 export interface CodeEditorCm6Props {
@@ -65,6 +70,8 @@ export interface CodeEditorCm6Props {
   readonly filePath?: string;
   readonly readOnly?: boolean;
   readonly diagnostics?: readonly EditorDiagnosticInput[];
+  /** Optional async LSP provider for autocomplete, hover tooltips, and signature help (backed by CM6 Compartment). */
+  readonly lspProvider?: EditorLspProvider;
   readonly extraExtensions?: readonly Extension[];
   readonly ariaLabel?: string;
   /** Optional explicit font size in px (backed by CM6 Compartment for user settings). */
@@ -140,6 +147,14 @@ export const readOnlyCompartment = new Compartment();
 export const fontSizeCompartment = new Compartment();
 export const wordWrapCompartment = new Compartment();
 export const tabSizeCompartment = new Compartment();
+export const lspCompartment = new Compartment();
+
+export function buildLspExtension(lspProvider?: EditorLspProvider): Extension {
+  if (lspProvider === undefined || lspProvider.enabled === false) {
+    return [];
+  }
+  return createLspExtension(lspProvider);
+}
 
 export function isDarkTheme(theme: ThemeId): boolean {
   return theme === "dark" || theme === "hc-dark";
@@ -361,6 +376,7 @@ export function CodeEditorCm6({
   filePath,
   readOnly = false,
   diagnostics = [],
+  lspProvider,
   extraExtensions = [],
   ariaLabel = "Code-Editor",
   fontSizePx,
@@ -387,6 +403,8 @@ export function CodeEditorCm6({
   fontSizeRef.current = fontSizePx;
   const wordWrapRef = useRef(wordWrap);
   wordWrapRef.current = wordWrap;
+  const lspProviderRef = useRef(lspProvider);
+  lspProviderRef.current = lspProvider;
   const pendingEmitsRef = useRef<string[]>([]);
 
   const resolvedLanguage = useMemo(
@@ -463,6 +481,7 @@ export function CodeEditorCm6({
         createDiagnosticsExtension({
           getOnApplyQuickFix: () => onApplyQuickFixRef.current,
         }),
+        lspTooltipTheme,
         oideEditorTheme,
         darkThemeCompartment.of(EditorView.darkTheme.of(isDarkTheme(themeRef.current))),
         languageCompartment.of(getLanguageExtension(resolvedLanguageRef.current)),
@@ -470,6 +489,7 @@ export function CodeEditorCm6({
         fontSizeCompartment.of(buildFontSizeExtension(fontSizeRef.current)),
         wordWrapCompartment.of(wordWrapRef.current ? EditorView.lineWrapping : []),
         readOnlyCompartment.of(EditorState.readOnly.of(readOnlyRef.current)),
+        lspCompartment.of(buildLspExtension(lspProviderRef.current)),
         runShortcutKeymap,
         keymap.of([
           ...closeBracketsKeymap,
@@ -585,6 +605,17 @@ export function CodeEditorCm6({
       effects: tabSizeCompartment.reconfigure(buildTabSizeExtension(effectiveTabSize)),
     });
   }, [effectiveTabSize]);
+
+  // Reconfigure LSP autocomplete/hover/signature-help without recreating the EditorView
+  useEffect(() => {
+    const view = viewRef.current;
+    if (view === null) {
+      return;
+    }
+    view.dispatch({
+      effects: lspCompartment.reconfigure(buildLspExtension(lspProvider)),
+    });
+  }, [lspProvider, lspProvider?.enabled]);
 
   // Update inline diagnostics without recreating the EditorView
   useEffect(() => {

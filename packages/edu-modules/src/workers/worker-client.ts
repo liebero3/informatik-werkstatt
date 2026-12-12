@@ -11,7 +11,18 @@
  */
 
 import type { CompilationUnitMode, QuickFix } from "@oide/java-engine/contracts";
+import type {
+  CompletionItem,
+  HoverResult,
+  SignatureHelpResult,
+} from "@oide/java-engine/lsp";
 import type { JUnitRunReport } from "@oide/java-engine/stdlib";
+import type {
+  EditorCompletionItem,
+  EditorHoverInfo,
+  EditorLspProvider,
+  EditorSignatureInfo,
+} from "@oide/ui";
 import type { PythonRunResult } from "../python/vm.js";
 import {
   WORKER_PROTOCOL_VERSION,
@@ -66,8 +77,11 @@ export class ManagedWorkerClient<
   private worker: WorkerLike | null = null;
   private disposed = false;
   private nextRequestId = 1;
-  private activeRequestId: number | null = null;
-  private pendingResolve: ((result: WorkerCallResult<TRes>) => void) | null = null;
+  private readonly activeRequestIdByLane = new Map<string, number>();
+  private readonly pendingByRequestId = new Map<
+    number,
+    { readonly lane: string; readonly resolve: (result: WorkerCallResult<TRes>) => void }
+  >();
   private spawnCount = 0;
 
   private readonly handleMessage = (event: MessageEvent<unknown>): void => {
@@ -80,20 +94,19 @@ export class ManagedWorkerClient<
       return;
     }
     // Strictly ignore stale or cancelled responses.
-    if (this.activeRequestId === null || data.requestId !== this.activeRequestId) {
+    const entry = this.pendingByRequestId.get(data.requestId);
+    if (entry === undefined) {
       return;
     }
-    const resolve = this.pendingResolve;
-    this.activeRequestId = null;
-    this.pendingResolve = null;
+    this.pendingByRequestId.delete(data.requestId);
+    if (this.activeRequestIdByLane.get(entry.lane) === data.requestId) {
+      this.activeRequestIdByLane.delete(entry.lane);
+    }
 
-    if (resolve === null) {
-      return;
-    }
     if (isErrorResponse(data)) {
-      resolve({ status: "error", message: data.message });
+      entry.resolve({ status: "error", message: data.message });
     } else {
-      resolve({ status: "ok", value: data });
+      entry.resolve({ status: "ok", value: data });
     }
   };
 
@@ -102,12 +115,12 @@ export class ManagedWorkerClient<
       "message" in event && typeof (event as ErrorEvent).message === "string" && (event as ErrorEvent).message.length > 0
         ? (event as ErrorEvent).message
         : "Worker execution error";
-    const resolve = this.pendingResolve;
-    this.activeRequestId = null;
-    this.pendingResolve = null;
+    const pending = [...this.pendingByRequestId.values()];
+    this.pendingByRequestId.clear();
+    this.activeRequestIdByLane.clear();
     this.terminateWorker();
-    if (resolve !== null) {
-      resolve({ status: "error", message });
+    for (const entry of pending) {
+      entry.resolve({ status: "error", message });
     }
   };
 
@@ -130,7 +143,7 @@ export class ManagedWorkerClient<
 
   /** Whether a request is currently in flight. */
   get isBusy(): boolean {
-    return this.activeRequestId !== null;
+    return this.pendingByRequestId.size > 0;
   }
 
   private ensureWorker(): WorkerLike | null {
@@ -168,73 +181,106 @@ export class ManagedWorkerClient<
 
   /**
    * Sends a versioned request with a fresh monotonic `requestId`.
-   * Supersedes any in-flight request cleanly.
+   * Supersedes any in-flight request in the same `lane` cleanly.
    */
-  send(buildRequest: (requestId: number) => TReq): Promise<WorkerCallResult<TRes>> {
+  send(
+    buildRequest: (requestId: number) => TReq,
+    lane = "default",
+  ): Promise<WorkerCallResult<TRes>> {
     if (this.disposed) {
       return Promise.resolve({ status: "cancelled" });
     }
 
-    // Cancel any previous in-flight request.
-    if (this.pendingResolve !== null) {
-      const prevResolve = this.pendingResolve;
-      this.activeRequestId = null;
-      this.pendingResolve = null;
+    // Cancel any previous in-flight request in the same lane.
+    const prevRequestId = this.activeRequestIdByLane.get(lane);
+    if (prevRequestId !== undefined) {
+      this.activeRequestIdByLane.delete(lane);
+      const prevEntry = this.pendingByRequestId.get(prevRequestId);
+      this.pendingByRequestId.delete(prevRequestId);
       if (this.terminateOnSupersede) {
+        const remaining = [...this.pendingByRequestId.values()];
+        this.pendingByRequestId.clear();
+        this.activeRequestIdByLane.clear();
         this.terminateWorker();
+        for (const entry of remaining) {
+          entry.resolve({ status: "cancelled" });
+        }
       }
-      prevResolve({ status: "cancelled" });
+      prevEntry?.resolve({ status: "cancelled" });
     }
 
     const requestId = this.nextRequestId++;
     const req = buildRequest(requestId);
-    this.activeRequestId = requestId;
+    this.activeRequestIdByLane.set(lane, requestId);
 
     const worker = this.ensureWorker();
     if (worker === null) {
       // Graceful in-process fallback (Node/Vitest SSR or Worker-less environment).
-      return this.fallbackExecute(req).then(
-        (res): WorkerCallResult<TRes> => {
-          if (this.disposed || this.activeRequestId !== requestId) {
-            return { status: "cancelled" };
-          }
-          this.activeRequestId = null;
-          if (isErrorResponse(res)) {
-            return { status: "error", message: res.message };
-          }
-          return { status: "ok", value: res };
-        },
-        (err: unknown): WorkerCallResult<TRes> => {
-          if (this.disposed || this.activeRequestId !== requestId) {
-            return { status: "cancelled" };
-          }
-          this.activeRequestId = null;
-          return {
-            status: "error",
-            message: err instanceof Error ? err.message : String(err),
-          };
-        },
-      );
+      return new Promise<WorkerCallResult<TRes>>((resolve) => {
+        this.pendingByRequestId.set(requestId, { lane, resolve });
+        void this.fallbackExecute(req).then(
+          (res) => {
+            const entry = this.pendingByRequestId.get(requestId);
+            if (entry === undefined) {
+              return;
+            }
+            this.pendingByRequestId.delete(requestId);
+            if (this.activeRequestIdByLane.get(lane) === requestId) {
+              this.activeRequestIdByLane.delete(lane);
+            }
+            if (isErrorResponse(res)) {
+              entry.resolve({ status: "error", message: res.message });
+            } else {
+              entry.resolve({ status: "ok", value: res });
+            }
+          },
+          (err: unknown) => {
+            const entry = this.pendingByRequestId.get(requestId);
+            if (entry === undefined) {
+              return;
+            }
+            this.pendingByRequestId.delete(requestId);
+            if (this.activeRequestIdByLane.get(lane) === requestId) {
+              this.activeRequestIdByLane.delete(lane);
+            }
+            entry.resolve({
+              status: "error",
+              message: err instanceof Error ? err.message : String(err),
+            });
+          },
+        );
+      });
     }
 
     return new Promise<WorkerCallResult<TRes>>((resolve) => {
-      this.pendingResolve = resolve;
-      worker.postMessage(req);
+      this.pendingByRequestId.set(requestId, { lane, resolve });
+      try {
+        worker.postMessage(req);
+      } catch (err: unknown) {
+        this.pendingByRequestId.delete(requestId);
+        if (this.activeRequestIdByLane.get(lane) === requestId) {
+          this.activeRequestIdByLane.delete(lane);
+        }
+        resolve({
+          status: "error",
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
     });
   }
 
   /**
-   * Hard-aborts any active run by calling `worker.terminate()` and resolves the
-   * pending promise with `{ status: "cancelled" }`. The next `send()` lazily
+   * Hard-aborts any active run by calling `worker.terminate()` and resolves all
+   * pending promises with `{ status: "cancelled" }`. The next `send()` lazily
    * spawns a fresh worker.
    */
   cancel(): void {
-    const resolve = this.pendingResolve;
-    this.activeRequestId = null;
-    this.pendingResolve = null;
+    const pending = [...this.pendingByRequestId.values()];
+    this.pendingByRequestId.clear();
+    this.activeRequestIdByLane.clear();
     this.terminateWorker();
-    if (resolve !== null) {
-      resolve({ status: "cancelled" });
+    for (const entry of pending) {
+      entry.resolve({ status: "cancelled" });
     }
   }
 
@@ -449,14 +495,17 @@ export class JavaLspWorkerClient {
     readonly source: string;
     readonly examMode?: boolean;
   }): Promise<WorkerCallResult<JavaLspAnalyzePayload>> {
-    const res = await this.client.send((requestId) => ({
-      version: WORKER_PROTOCOL_VERSION,
-      kind: "java-lsp:analyze",
-      requestId,
-      uri: options.uri,
-      source: options.source,
-      ...(options.examMode !== undefined ? { examMode: options.examMode } : {}),
-    }));
+    const res = await this.client.send(
+      (requestId) => ({
+        version: WORKER_PROTOCOL_VERSION,
+        kind: "java-lsp:analyze",
+        requestId,
+        uri: options.uri,
+        source: options.source,
+        ...(options.examMode !== undefined ? { examMode: options.examMode } : {}),
+      }),
+      "analyze",
+    );
     if (res.status !== "ok") {
       return res;
     }
@@ -472,15 +521,18 @@ export class JavaLspWorkerClient {
     readonly fixId: string;
     readonly examMode?: boolean;
   }): Promise<WorkerCallResult<QuickFix | null>> {
-    const res = await this.client.send((requestId) => ({
-      version: WORKER_PROTOCOL_VERSION,
-      kind: "java-lsp:validate-quick-fix",
-      requestId,
-      uri: options.uri,
-      source: options.source,
-      fixId: options.fixId,
-      ...(options.examMode !== undefined ? { examMode: options.examMode } : {}),
-    }));
+    const res = await this.client.send(
+      (requestId) => ({
+        version: WORKER_PROTOCOL_VERSION,
+        kind: "java-lsp:validate-quick-fix",
+        requestId,
+        uri: options.uri,
+        source: options.source,
+        fixId: options.fixId,
+        ...(options.examMode !== undefined ? { examMode: options.examMode } : {}),
+      }),
+      "validateQuickFix",
+    );
     if (res.status !== "ok") {
       return res;
     }
@@ -490,6 +542,84 @@ export class JavaLspWorkerClient {
     return { status: "ok", value: res.value.fix };
   }
 
+  async complete(
+    source: string,
+    offset: number,
+    options?: { readonly uri?: string },
+  ): Promise<WorkerCallResult<readonly CompletionItem[]>> {
+    const uri = options?.uri ?? "ws:///Main.java";
+    const res = await this.client.send(
+      (requestId) => ({
+        version: WORKER_PROTOCOL_VERSION,
+        kind: "java-lsp:complete",
+        requestId,
+        uri,
+        source,
+        offset,
+      }),
+      "complete",
+    );
+    if (res.status !== "ok") {
+      return res;
+    }
+    if (res.value.kind !== "java-lsp:complete:result") {
+      return { status: "error", message: `Unexpected response kind: ${res.value.kind}` };
+    }
+    return { status: "ok", value: res.value.items };
+  }
+
+  async hover(
+    source: string,
+    offset: number,
+    options?: { readonly uri?: string },
+  ): Promise<WorkerCallResult<HoverResult | null>> {
+    const uri = options?.uri ?? "ws:///Main.java";
+    const res = await this.client.send(
+      (requestId) => ({
+        version: WORKER_PROTOCOL_VERSION,
+        kind: "java-lsp:hover",
+        requestId,
+        uri,
+        source,
+        offset,
+      }),
+      "hover",
+    );
+    if (res.status !== "ok") {
+      return res;
+    }
+    if (res.value.kind !== "java-lsp:hover:result") {
+      return { status: "error", message: `Unexpected response kind: ${res.value.kind}` };
+    }
+    return { status: "ok", value: res.value.hover };
+  }
+
+  async signatureHelp(
+    source: string,
+    offset: number,
+    options?: { readonly uri?: string },
+  ): Promise<WorkerCallResult<SignatureHelpResult | null>> {
+    const uri = options?.uri ?? "ws:///Main.java";
+    const res = await this.client.send(
+      (requestId) => ({
+        version: WORKER_PROTOCOL_VERSION,
+        kind: "java-lsp:signature-help",
+        requestId,
+        uri,
+        source,
+        offset,
+      }),
+      "signatureHelp",
+    );
+    if (res.status !== "ok") {
+      return res;
+    }
+    if (res.value.kind !== "java-lsp:signature-help:result") {
+      return { status: "error", message: `Unexpected response kind: ${res.value.kind}` };
+    }
+    return { status: "ok", value: res.value.signatureHelp };
+  }
+
   cancel(): void {
     this.client.cancel();
   }
@@ -497,4 +627,79 @@ export class JavaLspWorkerClient {
   dispose(): void {
     this.client.dispose();
   }
+}
+
+export interface JavaLspEditorProviderOptions {
+  readonly enabled?: boolean;
+  readonly uri?: string;
+}
+
+/**
+ * Adapts a `JavaLspWorkerClient` into a framework-agnostic `EditorLspProvider`
+ * ready to be passed directly to `<CodeEditorCm6 lspProvider={...} />`.
+ */
+export function createJavaLspEditorProvider(
+  client: JavaLspWorkerClient,
+  options?: JavaLspEditorProviderOptions,
+): EditorLspProvider {
+  const uriOption = options?.uri !== undefined ? { uri: options.uri } : undefined;
+  return {
+    ...(options?.enabled !== undefined ? { enabled: options.enabled } : {}),
+    async complete(
+      source: string,
+      offset: number,
+      _explicit: boolean,
+    ): Promise<readonly EditorCompletionItem[]> {
+      if (options?.enabled === false) {
+        return [];
+      }
+      const res = await client.complete(source, offset, uriOption);
+      if (res.status !== "ok") {
+        return [];
+      }
+      return res.value.map((item): EditorCompletionItem => ({
+        label: item.label,
+        kind: item.kind,
+        ...(item.detail.length > 0 ? { detail: item.detail } : {}),
+        ...(item.documentationDe !== undefined ? { documentation: item.documentationDe } : {}),
+        ...(item.insertText !== undefined ? { insertText: item.insertText } : {}),
+      }));
+    },
+    async hover(source: string, offset: number): Promise<EditorHoverInfo | null> {
+      if (options?.enabled === false) {
+        return null;
+      }
+      const res = await client.hover(source, offset, uriOption);
+      if (res.status !== "ok" || res.value === null) {
+        return null;
+      }
+      return {
+        signature: res.value.signature,
+        ...(res.value.documentationDe !== undefined
+          ? { documentation: res.value.documentationDe }
+          : {}),
+        from: res.value.span.from,
+        to: res.value.span.to,
+      };
+    },
+    async signatureHelp(source: string, offset: number): Promise<EditorSignatureInfo | null> {
+      if (options?.enabled === false) {
+        return null;
+      }
+      const res = await client.signatureHelp(source, offset, uriOption);
+      if (res.status !== "ok" || res.value === null || res.value.signatures.length === 0) {
+        return null;
+      }
+      const active =
+        res.value.signatures[res.value.activeSignature] ?? res.value.signatures[0]!;
+      return {
+        label: active.label,
+        activeParameter: res.value.activeParameter,
+        parameters: active.parameters.map((p) => p.label),
+        ...(active.documentationDe !== undefined
+          ? { documentation: active.documentationDe }
+          : {}),
+      };
+    },
+  };
 }
