@@ -1,0 +1,99 @@
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { resolve } from "node:path";
+import { gzipSync } from "node:zlib";
+import { describe, expect, it } from "vitest";
+import {
+  buildEmbedIframeUrl,
+  defaultFilePathForModule,
+  encodeInlineCodeState,
+  normalizeEmbedHeight,
+  normalizeEmbedModule,
+  normalizeEmbedOrigin,
+  normalizeEmbedTheme,
+} from "./loader.js";
+
+const DIST_DIR = resolve(import.meta.dirname, "../../dist");
+const LOADER_PATH = resolve(DIST_DIR, "loader.js");
+const LOADER_MAP_PATH = resolve(DIST_DIR, "loader.js.map");
+
+describe("<oide-embed> zero-dependency Web Component (loader.ts)", () => {
+  it("normalizes module, theme, height, and origin safely", () => {
+    expect(normalizeEmbedModule("SQL")).toBe("sql");
+    expect(normalizeEmbedModule("java")).toBe("java");
+    expect(normalizeEmbedModule("unknown-evil")).toBe("python");
+
+    expect(normalizeEmbedTheme("dark")).toBe("dark");
+    expect(normalizeEmbedTheme("high-contrast")).toBe("high-contrast");
+    expect(normalizeEmbedTheme("neon")).toBeNull();
+
+    expect(normalizeEmbedHeight("500")).toBe("500px");
+    expect(normalizeEmbedHeight("320px")).toBe("320px");
+    expect(normalizeEmbedHeight("50px")).toBe("120px");
+    expect(normalizeEmbedHeight("9999px")).toBe("2400px");
+    expect(normalizeEmbedHeight("calc(100vh)")).toBe("420px");
+
+    expect(
+      normalizeEmbedOrigin("https://embed.ide.luisen-gym.de/e/sql", "https://fallback.local"),
+    ).toBe("https://embed.ide.luisen-gym.de");
+    expect(
+      normalizeEmbedOrigin("javascript:alert(1)", "https://fallback.local"),
+    ).toBe("https://fallback.local");
+  });
+
+  it("encodes inline code state and builds canonical /e/:module iframe URLs", () => {
+    expect(defaultFilePathForModule("java")).toBe("Main.java");
+    expect(defaultFilePathForModule("sql")).toBe("query.sql");
+
+    const encoded = encodeInlineCodeState("sql", "SELECT 1;");
+    expect(encoded.startsWith("v1.")).toBe(true);
+
+    const inlineUrl = buildEmbedIframeUrl({
+      origin: "https://embed.ide.luisen-gym.de",
+      moduleKind: "sql",
+      parentOrigin: "https://docs.luisen-gym.de",
+      theme: "dark",
+      inlineCode: "SELECT 1;",
+    });
+    const parsedInline = new URL(inlineUrl);
+    expect(parsedInline.pathname).toBe("/e/sql");
+    expect(parsedInline.searchParams.get("parentOrigin")).toBe(
+      "https://docs.luisen-gym.de",
+    );
+    expect(parsedInline.searchParams.get("theme")).toBe("dark");
+    expect(parsedInline.hash.startsWith("#s=v1.")).toBe(true);
+
+    const templateUrl = buildEmbedIframeUrl({
+      origin: "https://embed.ide.luisen-gym.de",
+      moduleKind: "sql",
+      parentOrigin: "https://docs.luisen-gym.de",
+      template: "q1-db/instahub-u1",
+      inlineCode: "IGNORED WHEN TEMPLATE SET",
+    });
+    const parsedTpl = new URL(templateUrl);
+    expect(parsedTpl.searchParams.get("template")).toBe("q1-db/instahub-u1");
+    expect(parsedTpl.hash).toBe("");
+  });
+
+  it("emits tiny apps/web/dist/loader.js (<= 6 KB raw, <= 2.5 KB gzip) with zero innerHTML/eval", () => {
+    expect(existsSync(LOADER_PATH)).toBe(true);
+    expect(existsSync(LOADER_MAP_PATH)).toBe(true);
+
+    const rawBytes = statSync(LOADER_PATH).size;
+    const content = readFileSync(LOADER_PATH, "utf8");
+    const gzipBytes = gzipSync(Buffer.from(content, "utf8")).byteLength;
+
+    expect(rawBytes).toBeLessThanOrEqual(6144);
+    expect(gzipBytes).toBeLessThanOrEqual(2560);
+
+    // Hidden sourcemap invariant.
+    expect(content).not.toContain("//# sourceMappingURL=");
+
+    // Zero innerHTML, zero eval, zero auth/cookie leakage.
+    expect(content).not.toContain("innerHTML");
+    expect(content).not.toContain("eval(");
+    expect(content).not.toContain("new Function");
+    expect(content).not.toContain("__Host-oide_sid");
+    expect(content).not.toContain("dev-login");
+    expect(content).toContain("oide-embed");
+  });
+});

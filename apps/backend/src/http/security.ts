@@ -202,6 +202,7 @@ export function resolveRequestZone(
 
   const matchesIdeHost =
     hostname === config.ideHost ||
+    config.legacyAliasHosts.includes(hostname) ||
     (isLocalhost(config.ideHost) && isLocalhost(hostname));
 
   if (matchesIdeHost) {

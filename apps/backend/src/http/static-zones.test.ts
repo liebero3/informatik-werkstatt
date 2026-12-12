@@ -34,6 +34,7 @@ describe("Backend static 4-zone web serving", () => {
     );
     writeFileSync(path.join(staticDir, "control.html"), "<!doctype html><title>CONTROL</title>");
     writeFileSync(path.join(staticDir, "embed.html"), "<!doctype html><title>EMBED</title>");
+    writeFileSync(path.join(staticDir, "loader.js"), "customElements.define('oide-embed',class extends HTMLElement{});");
     writeFileSync(path.join(staticDir, "sandbox.html"), "<!doctype html><title>SANDBOX</title>");
     writeFileSync(path.join(assetsDir, "ide-abc123.js"), "console.log('ok');\n");
     writeFileSync(path.join(assetsDir, "ide-abc123.js.map"), '{"version":3,"mappings":""}');
@@ -115,6 +116,24 @@ describe("Backend static 4-zone web serving", () => {
       expect(res.headers["cache-control"]).toBe("no-cache");
       expect(res.headers["set-cookie"]).toBeUndefined();
     }
+
+    // Zone 3 serves /loader.js (<oide-embed>) with 0 cookies; Zone 1 returns 404.
+    const loaderRes = await backend.app.inject({
+      method: "GET",
+      url: "/loader.js",
+      headers: { host: "embed.localhost" },
+    });
+    expect(loaderRes.statusCode).toBe(200);
+    expect(loaderRes.headers["content-type"]).toContain("application/javascript");
+    expect(loaderRes.headers["set-cookie"]).toBeUndefined();
+    expect(loaderRes.body).toContain("oide-embed");
+
+    const loaderOnIde = await backend.app.inject({
+      method: "GET",
+      url: "/loader.js",
+      headers: { host: "ide.localhost" },
+    });
+    expect(loaderOnIde.statusCode).toBe(404);
 
     // Zone 3 must NOT serve Zone 2 /cockpit.
     const forbidden = await backend.app.inject({

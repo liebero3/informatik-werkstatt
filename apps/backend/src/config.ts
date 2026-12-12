@@ -19,6 +19,18 @@ export interface OidcConfig {
   readonly groupMapping: OidcGroupMapping;
 }
 
+export type DockId = "standalone" | "lti13" | "lti11" | "embed" | "agent";
+
+const ALL_DOCK_IDS: readonly DockId[] = [
+  "standalone",
+  "lti13",
+  "lti11",
+  "embed",
+  "agent",
+];
+
+const VALID_DOCK_SET: ReadonlySet<string> = new Set(ALL_DOCK_IDS);
+
 export interface BackendConfig {
   readonly dataDir: string;
   readonly port: number;
@@ -30,6 +42,8 @@ export interface BackendConfig {
   readonly embedOrigin: string;
   readonly lmsOrigins: readonly string[];
   readonly embedAncestors: readonly string[];
+  readonly enabledDocks: readonly DockId[];
+  readonly legacyAliasHosts: readonly string[];
   readonly appBuildSha: string;
   readonly pseudonymSecret: string;
   readonly oidcConfig?: OidcConfig;
@@ -171,6 +185,33 @@ export function loadConfigFromEnv(
 
   const lmsOrigins = parseOriginList(env["OIDE_LMS_ORIGINS"]);
   const embedAncestors = parseOriginList(env["OIDE_EMBED_ANCESTORS"]);
+
+  const rawDocks = parseOriginList(env["OIDE_DOCKS"]);
+  const dockSet = new Set<DockId>(
+    rawDocks.length > 0
+      ? rawDocks.map((d) => {
+          const normalized = d.toLowerCase();
+          if (!VALID_DOCK_SET.has(normalized)) {
+            throw new Error(`Invalid dock in OIDE_DOCKS: '${d}'`);
+          }
+          return normalized as DockId;
+        })
+      : ALL_DOCK_IDS,
+  );
+  if (env["OIDE_DOCK_LTI11"] !== undefined && env["OIDE_DOCK_LTI11"].trim().length > 0) {
+    const lti11Enabled = parseBoolean(env["OIDE_DOCK_LTI11"], true);
+    if (lti11Enabled) {
+      dockSet.add("lti11");
+    } else {
+      dockSet.delete("lti11");
+    }
+  }
+  const enabledDocks: DockId[] = [...dockSet];
+
+  const legacyAliasHosts = parseOriginList(
+    env["APP_LEGACY_ALIAS_HOSTS"] ?? env["OIDE_LEGACY_ALIAS_HOSTS"],
+  ).map((h) => normalizeHostname(h));
+
   const appBuildSha = env["OIDE_APP_BUILD_SHA"]?.trim() || "dev-local";
   const pseudonymSecret =
     env["OIDE_PSEUDONYM_SECRET"]?.trim() || "dev-only-insecure-pseudonym-secret";
@@ -203,6 +244,8 @@ export function loadConfigFromEnv(
     embedOrigin,
     lmsOrigins,
     embedAncestors,
+    enabledDocks,
+    legacyAliasHosts,
     appBuildSha,
     pseudonymSecret,
     ...(oidcConfig !== undefined ? { oidcConfig } : {}),

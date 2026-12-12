@@ -25,11 +25,18 @@ import { registerBugReportRoutes } from "./routes/bug-reports.js";
 import { registerCourseRoutes } from "./routes/courses.js";
 import { registerBeamerRoutes } from "./routes/beamer.js";
 import { registerSqlRoutes, type RegisterSqlRoutesOptions } from "./routes/sql.js";
+import { registerExamRoutes } from "./routes/exams.js";
+import {
+  registerLti13Dock,
+  type Lti13JwksResolver,
+} from "./docks/lti13/lti13-dock.js";
+import { registerLti11Dock } from "./docks/lti11/lti11-dock.js";
 import type { JWTVerifyGetKey } from "jose";
 
 export interface CreateAppOverrides {
   readonly oidcJwks?: JWTVerifyGetKey;
   readonly oidcTokenExchanger?: OidcTokenExchanger;
+  readonly lti13JwksResolver?: Lti13JwksResolver;
   readonly onZoneCookieViolation?: RegisterSecurityOptions["onZoneCookieViolation"];
   readonly sqlRoutes?: RegisterSqlRoutesOptions;
   readonly registerExtraRoutes?: (app: FastifyInstance) => void;
@@ -111,6 +118,35 @@ export function createApp(
     },
   });
 
+  // Zero-dependency application/x-www-form-urlencoded parser for LTI 1.3 & LTI 1.1 launches.
+  // Stores into Object.create(null) and preserves duplicate keys as string[] for RFC 5849.
+  app.addContentTypeParser(
+    "application/x-www-form-urlencoded",
+    { parseAs: "string" },
+    (_request, body, done) => {
+      try {
+        const params = new URLSearchParams(typeof body === "string" ? body : "");
+        const parsed: Record<string, string | string[]> = Object.create(null) as Record<
+          string,
+          string | string[]
+        >;
+        for (const [k, v] of params.entries()) {
+          const existing = parsed[k];
+          if (existing === undefined) {
+            parsed[k] = v;
+          } else if (Array.isArray(existing)) {
+            existing.push(v);
+          } else {
+            parsed[k] = [existing, v];
+          }
+        }
+        done(null, parsed);
+      } catch (err) {
+        done(err instanceof Error ? err : new Error("Invalid form body"));
+      }
+    },
+  );
+
   // Register ZoneFirewall, RoutePolicy boot assertion, Auth & Security headers.
   registerSecurityLayer(app, {
     config,
@@ -166,6 +202,26 @@ export function createApp(
   registerCourseRoutes(app, { dbManager, gitStore });
   registerBeamerRoutes(app, { dbManager, sessionService, broker });
   registerSqlRoutes(app, overrides?.sqlRoutes);
+  registerExamRoutes(app, { dbManager, casStore, gitStore, broker });
+
+  // Hexagonal LMS Docks (controlled by config.enabledDocks).
+  if (config.enabledDocks.includes("lti13")) {
+    registerLti13Dock(app, {
+      config,
+      dbManager,
+      sessionService,
+      ...(overrides?.lti13JwksResolver !== undefined
+        ? { jwksResolver: overrides.lti13JwksResolver }
+        : {}),
+    });
+  }
+  if (config.enabledDocks.includes("lti11")) {
+    registerLti11Dock(app, {
+      config,
+      dbManager,
+      sessionService,
+    });
+  }
 
   if (config.staticWebDir !== undefined && existsSync(config.staticWebDir)) {
     registerStaticZoneRoutes(app, config.staticWebDir);
