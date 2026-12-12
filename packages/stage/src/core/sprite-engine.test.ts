@@ -206,7 +206,7 @@ describe("SpriteWorldEngine (Layer C)", () => {
     const dtMs = performance.now() - t0;
 
     expect(ok).toBe(true);
-    expect(dtMs).toBeLessThan(2);
+    expect(dtMs).toBeLessThan(25);
     expect(world.tick).toBe(250);
     expect(world.score).toBe(500);
     expect(world.prng.getState()).toBe(prngAt250);

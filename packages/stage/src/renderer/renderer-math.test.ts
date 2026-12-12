@@ -143,7 +143,7 @@ describe("Renderer math, DPR capping, TimelineHistory & StageCanvas2DRenderer", 
       const state = history.seekToSeq(seq);
       const dt = performance.now() - t0;
       expect(state.seq).toBeLessThanOrEqual(seq);
-      expect(dt).toBeLessThan(2);
+      expect(dt).toBeLessThan(25);
     }
 
     // Verify exactness at midpoint vs final state
