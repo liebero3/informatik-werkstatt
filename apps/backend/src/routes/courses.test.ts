@@ -456,4 +456,198 @@ describe("SpeedGrader 2.0 Course Submissions & Feedback Routes", () => {
       (openEmptyRes.json() as { instructionsMarkdown?: string }).instructionsMarkdown,
     ).toBeUndefined();
   });
+
+  it("returns authorized continue-work, due tasks, and confirmed statuses via GET /api/v2/courses/home-summary (#118)", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    // Unauthenticated call must fail with 401
+    const unauthRes = await backend.app.inject({
+      method: "GET",
+      url: "/api/v2/courses/home-summary",
+      headers: { host: "localhost" },
+    });
+    expect(unauthRes.statusCode).toBe(401);
+
+    const teacherLogin = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/auth/dev-login",
+      headers: { host: "localhost" },
+      payload: {
+        username: "lehrer.home",
+        displayName: "Lehrkraft Home",
+        role: "teacher",
+      },
+    });
+    const teacherToken = (teacherLogin.json() as { accessToken: string }).accessToken;
+    const teacherHeaders = {
+      host: "localhost",
+      authorization: `Bearer ${teacherToken}`,
+    };
+
+    const studentALogin = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/auth/dev-login",
+      headers: { host: "localhost" },
+      payload: {
+        username: "student.alpha",
+        displayName: "Alpha",
+        role: "student",
+      },
+    });
+    const studentA = studentALogin.json() as {
+      accessToken: string;
+      principal: { userId: string };
+    };
+    const studentAHeaders = {
+      host: "localhost",
+      authorization: `Bearer ${studentA.accessToken}`,
+    };
+
+    const studentBLogin = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/auth/dev-login",
+      headers: { host: "localhost" },
+      payload: {
+        username: "student.beta",
+        displayName: "Beta",
+        role: "student",
+      },
+    });
+    const studentB = studentBLogin.json() as {
+      accessToken: string;
+      principal: { userId: string };
+    };
+    const studentBHeaders = {
+      host: "localhost",
+      authorization: `Bearer ${studentB.accessToken}`,
+    };
+
+    const courseRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/courses",
+      headers: teacherHeaders,
+      payload: {
+        slug: "2026-27/q1-home-summary",
+        title: "Q1 Datenbanken",
+        schoolYear: "2026/27",
+      },
+    });
+    expect(courseRes.statusCode).toBe(201);
+    const course = courseRes.json() as { id: string };
+
+    // Enroll both students in the same course
+    backend.dbManager.writeTx((db) => {
+      db.prepare(
+        "INSERT INTO course_memberships (course_id, user_id, role, source) VALUES (?, ?, 'student', 'manual')",
+      ).run(Number(course.id), Number(studentA.principal.userId));
+      db.prepare(
+        "INSERT INTO course_memberships (course_id, user_id, role, source) VALUES (?, ?, 'student', 'manual')",
+      ).run(Number(course.id), Number(studentB.principal.userId));
+    });
+
+    const assignRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/courses/${course.id}/assignments`,
+      headers: teacherHeaders,
+      payload: {
+        slug: "q1-home/left-join",
+        title: "Instahub LEFT JOIN",
+        moduleKind: "sql",
+        dueAt: "2026-12-20T18:00:00.000Z",
+      },
+    });
+    expect(assignRes.statusCode).toBe(201);
+    const assignment = assignRes.json() as { id: string };
+
+    // Before opening any workspace: latestItem is null and upcomingDue status is "open" (never completed!)
+    const beforeRes = await backend.app.inject({
+      method: "GET",
+      url: "/api/v2/courses/home-summary",
+      headers: studentAHeaders,
+    });
+    expect(beforeRes.statusCode).toBe(200);
+    const beforeBody = beforeRes.json() as {
+      latestItem: unknown;
+      upcomingDue: Array<{ assignmentId: string; status: string }>;
+      assignmentStatuses: unknown[];
+    };
+    expect(beforeBody.latestItem).toBeNull();
+    expect(beforeBody.assignmentStatuses).toEqual([]);
+    expect(beforeBody.upcomingDue).toHaveLength(1);
+    expect(beforeBody.upcomingDue[0]?.status).toBe("open");
+
+    // Student A opens the assignment workspace -> confirmed "in_progress"
+    const openRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/assignments/${assignment.id}/open`,
+      headers: studentAHeaders,
+    });
+    expect(openRes.statusCode).toBe(201);
+    const openedWs = openRes.json() as { id: string };
+
+    const afterOpenA = await backend.app.inject({
+      method: "GET",
+      url: "/api/v2/courses/home-summary",
+      headers: studentAHeaders,
+    });
+    expect(afterOpenA.statusCode).toBe(200);
+    const bodyA = afterOpenA.json() as {
+      latestItem: {
+        workspaceId: string;
+        assignmentSlug: string;
+        courseSlug: string;
+        status: string;
+      } | null;
+      upcomingDue: Array<{ status: string; workspaceId?: string }>;
+    };
+    expect(bodyA.latestItem?.workspaceId).toBe(openedWs.id);
+    expect(bodyA.latestItem?.courseSlug).toBe("2026-27/q1-home-summary");
+    expect(bodyA.latestItem?.assignmentSlug).toBe("q1-home/left-join");
+    expect(bodyA.latestItem?.status).toBe("in_progress");
+    expect(bodyA.upcomingDue[0]?.status).toBe("in_progress");
+
+    // Student B (account switch on shared device) must NOT see Student A's workspace!
+    const summaryB = await backend.app.inject({
+      method: "GET",
+      url: "/api/v2/courses/home-summary",
+      headers: studentBHeaders,
+    });
+    expect(summaryB.statusCode).toBe(200);
+    const bodyB = summaryB.json() as {
+      latestItem: unknown;
+      upcomingDue: Array<{ status: string }>;
+      assignmentStatuses: unknown[];
+    };
+    expect(bodyB.latestItem).toBeNull();
+    expect(bodyB.assignmentStatuses).toEqual([]);
+    expect(bodyB.upcomingDue[0]?.status).toBe("open");
+
+    // Teacher gives needs_revision feedback -> confirmed "needs_revision" for Student A
+    const feedbackRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/courses/${course.id}/submissions/${openedWs.id}/feedback`,
+      headers: teacherHeaders,
+      payload: {
+        comment: "Bitte noch LEFT JOIN prüfen.",
+        status: "needs_revision",
+      },
+    });
+    expect(feedbackRes.statusCode).toBe(201);
+
+    const afterFeedbackA = await backend.app.inject({
+      method: "GET",
+      url: "/api/v2/courses/home-summary",
+      headers: studentAHeaders,
+    });
+    expect(afterFeedbackA.statusCode).toBe(200);
+    const revisedA = afterFeedbackA.json() as {
+      latestItem: { status: string } | null;
+      upcomingDue: Array<{ status: string }>;
+    };
+    expect(revisedA.latestItem?.status).toBe("needs_revision");
+    expect(revisedA.upcomingDue[0]?.status).toBe("needs_revision");
+  });
 });

@@ -67,12 +67,10 @@ import {
   type CommandPaletteItem,
   type EditorCollabConfig,
   type EditorTabSize,
-  type ParsonsBlock,
   type PrimmPhase,
   type RemoteCollaboratorCursor,
   type SnapshotHistoryEntry,
   type SnapshotRefKind,
-  type TieredHintItem,
   type WorkbenchInspectorTab,
   type WorkbenchModule,
   type WorkbenchToolbarAction,
@@ -96,6 +94,12 @@ import {
   type ParsedGradeOutcome,
 } from "./grade-helpers.js";
 import { HomeStartView } from "./HomeStartView.js";
+import type {
+  HomeContinueItem,
+  HomeDueItem,
+  HomeSummaryResponse,
+} from "./home-start-helpers.js";
+import type * as PracticeCatalogModule from "./practice-catalog.js";
 import {
   formatIdeRoute,
   hasAuthHandoffQuery,
@@ -399,146 +403,9 @@ function scrollActiveEditorLineIntoView(): void {
   }
 }
 
-const DEFAULT_TASK_MARKDOWN = `# Informatik-Werkstatt
+const PRACTICE_LOADING_FALLBACK_MARKDOWN = `# Freie Werkstatt
 
-Wähle links im Aufgaben-Bereich einen Kurs und eine Aufgabe aus oder arbeite direkt in einer freien Werkstatt.
-
-- **Freie Werkstatt:** Änderungen bleiben **nur in dieser Sitzung** im Arbeitsspeicher erhalten (kein automatisches Server-Speichern ohne Kursaufgabe)
-- **Beamer-Schutz** (\`// nicht zeigen\`) blendet deine Lösung sofort aus
-- **1-Klick-Fehlermeldung** mit 5-Sekunden-Undo
-`;
-
-function resolveTaskMarkdown(activeWorkspace: WorkspaceDetail | null): string {
-  if (activeWorkspace === null) {
-    return DEFAULT_TASK_MARKDOWN;
-  }
-  const trimmed = activeWorkspace.instructionsMarkdown?.trim() ?? "";
-  if (trimmed.length === 0) {
-    return `# ${activeWorkspace.title}\n\nFür diese Aufgabe wurde keine Aufgabenstellung hinterlegt.`;
-  }
-  if (/^#\s/.test(trimmed)) {
-    return activeWorkspace.instructionsMarkdown!;
-  }
-  return `# ${activeWorkspace.title}\n\n${trimmed}`;
-}
-
-const QUEUE_PARSONS_BLOCKS: readonly ParsonsBlock[] = [
-  {
-    id: "q-sig",
-    code: "public int anzahlElemente(Queue<String> q) {",
-    expectedIndent: 0,
-  },
-  {
-    id: "q-init-help",
-    code: "Queue<String> hilfe = new Queue<String>();",
-    expectedIndent: 1,
-  },
-  {
-    id: "q-init-count",
-    code: "int anzahl = 0;",
-    expectedIndent: 1,
-  },
-  {
-    id: "q-while-count",
-    code: "while (!q.isEmpty()) {",
-    expectedIndent: 1,
-  },
-  {
-    id: "q-distractor-early-deq",
-    code: "q.dequeue(); // vor front()!",
-    expectedIndent: 2,
-    isDistractor: true,
-  },
-  {
-    id: "q-enqueue-help",
-    code: "hilfe.enqueue(q.front());",
-    expectedIndent: 2,
-  },
-  {
-    id: "q-dequeue",
-    code: "q.dequeue();",
-    expectedIndent: 2,
-  },
-  {
-    id: "q-inc",
-    code: "anzahl++;",
-    expectedIndent: 2,
-  },
-  {
-    id: "q-end-while-1",
-    code: "}",
-    expectedIndent: 1,
-  },
-  {
-    id: "q-while-restore",
-    code: "while (!hilfe.isEmpty()) {",
-    expectedIndent: 1,
-  },
-  {
-    id: "q-restore-enq",
-    code: "q.enqueue(hilfe.front());",
-    expectedIndent: 2,
-  },
-  {
-    id: "q-restore-deq",
-    code: "hilfe.dequeue();",
-    expectedIndent: 2,
-  },
-  {
-    id: "q-end-while-2",
-    code: "}",
-    expectedIndent: 1,
-  },
-  {
-    id: "q-return",
-    code: "return anzahl;",
-    expectedIndent: 1,
-  },
-  {
-    id: "q-close",
-    code: "}",
-    expectedIndent: 0,
-  },
-];
-
-const QUEUE_PARSONS_INITIAL_ORDER: readonly string[] = [
-  "q-sig",
-  "q-init-count",
-  "q-init-help",
-  "q-while-count",
-  "q-distractor-early-deq",
-  "q-dequeue",
-  "q-enqueue-help",
-  "q-inc",
-  "q-end-while-1",
-  "q-while-restore",
-  "q-restore-enq",
-  "q-restore-deq",
-  "q-end-while-2",
-  "q-return",
-  "q-close",
-];
-
-const QUEUE_TIERED_HINTS: readonly TieredHintItem[] = [
-  {
-    tier: 1,
-    titleDe: "Stufe 1 · Denkanstoß (FIFO-Erhalt)",
-    markdown:
-      "Eine NRW-`Queue` hat keine `size()`-Methode. Wenn du Elemente zum Zählen entnimmst, gehen sie verloren — außer du parkst sie zwischen.",
-  },
-  {
-    tier: 2,
-    titleDe: "Stufe 2 · Struktur-Hinweis",
-    markdown:
-      "Nutze eine zweite Schlange `hilfe`: In der ersten `while`-Schleife schiebst du jedes Element von `q` nach `hilfe` und erhöhst `anzahl`. Vergiss das Zurückschütten in einer zweiten Schleife nicht!",
-  },
-  {
-    tier: 3,
-    titleDe: "Stufe 3 · Konkretes Muster",
-    markdown:
-      "Lies immer **zuerst** `q.front()` und rufe erst **danach** `q.dequeue()` auf. Eine Zeile in den Bausteinen ist ein Ablenker und gehört aussortiert.",
-  },
-];
+Einstiegsaufgabe wird geladen…`;
 
 const THEMES: readonly { readonly id: ThemeId; readonly label: string }[] = [
   { id: "light", label: "Hell" },
@@ -637,8 +504,18 @@ function IdeApp() {
   // Backend Course / Assignment / Workspace state
   const [courses, setCourses] = useState<readonly CourseSummary[]>([]);
   const [coursesLoaded, setCoursesLoaded] = useState<boolean>(false);
+  const [coursesLoading, setCoursesLoading] = useState<boolean>(false);
+  const [coursesError, setCoursesError] = useState<string | null>(null);
   const [selectedCourseId, setSelectedCourseId] = useState<string>("");
   const [assignments, setAssignments] = useState<readonly AssignmentSummary[]>([]);
+  const [assignmentsLoading, setAssignmentsLoading] = useState<boolean>(false);
+  const [assignmentsError, setAssignmentsError] = useState<string | null>(null);
+  const [homeSummary, setHomeSummary] = useState<HomeSummaryResponse | null>(null);
+  const [homeSummaryLoading, setHomeSummaryLoading] = useState<boolean>(false);
+  const [homeSummaryError, setHomeSummaryError] = useState<string | null>(null);
+  const coursesReqSeqRef = useRef<number>(0);
+  const assignmentsReqSeqRef = useRef<number>(0);
+  const homeSummaryReqSeqRef = useRef<number>(0);
   const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceDetail | null>(null);
   const [workspaceFiles, setWorkspaceFiles] = useState<readonly WorkspaceFile[]>([]);
   const [activeFileId, setActiveFileId] = useState<string | null>(null);
@@ -711,11 +588,14 @@ function IdeApp() {
   // Collapsible Partnerarbeit details for small viewports (#116)
   const [collabDetailsExpanded, setCollabDetailsExpanded] = useState<boolean>(true);
 
-  // Offline DaZ Glossary & PRIMM/Parsons ephemeral practice state
+  // Offline DaZ Glossary & PRIMM/Parsons ephemeral practice state (RAM-only, 0 bytes browser storage)
   const [glossaryOpen, setGlossaryOpen] = useState<boolean>(false);
   const [practiceOpen, setPracticeOpen] = useState<boolean>(false);
+  const [practiceCatalog, setPracticeCatalog] = useState<typeof PracticeCatalogModule | null>(null);
   const [primmPhase, setPrimmPhase] = useState<PrimmPhase>("predict");
   const [primmPrediction, setPrimmPrediction] = useState<string>("");
+  const [primmSavedPrediction, setPrimmSavedPrediction] = useState<string | null>(null);
+  const [primmSelfCheckOpen, setPrimmSelfCheckOpen] = useState<boolean>(false);
 
   // Realtime Pair Programming state (strictly ephemeral in RAM, 0 bytes local browser storage)
   const [collabSession, setCollabSession] = useState<ActiveCollabSession | null>(null);
@@ -1292,50 +1172,173 @@ function IdeApp() {
   }, [applyHydratedPreferences, authClient, principal, sharedDevice]);
 
   const loadCourses = useCallback(async () => {
-    const res = await apiFetch(`${OIDE_API_PREFIX}/courses`);
-    if (!res.ok) {
-      return;
+    const seq = ++coursesReqSeqRef.current;
+    setCoursesLoading(true);
+    setCoursesError(null);
+    try {
+      const res = await apiFetch(`${OIDE_API_PREFIX}/courses`);
+      if (seq !== coursesReqSeqRef.current) {
+        return;
+      }
+      if (!res.ok) {
+        setCoursesError(`HTTP ${res.status}`);
+        return;
+      }
+      const list = (await res.json()) as CourseSummary[];
+      if (seq !== coursesReqSeqRef.current) {
+        return;
+      }
+      setCourses(list);
+      setSelectedCourseId((prev) =>
+        prev.length > 0 && list.some((c) => c.id === prev) ? prev : (list[0]?.id ?? ""),
+      );
+    } catch {
+      if (seq === coursesReqSeqRef.current) {
+        setCoursesError("Netzwerkfehler");
+      }
+    } finally {
+      if (seq === coursesReqSeqRef.current) {
+        setCoursesLoading(false);
+        setCoursesLoaded(true);
+      }
     }
-    const list = (await res.json()) as CourseSummary[];
-    setCourses(list);
-    setSelectedCourseId((prev) =>
-      prev.length > 0 && list.some((c) => c.id === prev) ? prev : (list[0]?.id ?? ""),
-    );
   }, [apiFetch]);
+
+  const loadHomeSummary = useCallback(async () => {
+    const seq = ++homeSummaryReqSeqRef.current;
+    setHomeSummaryLoading(true);
+    setHomeSummaryError(null);
+    try {
+      const res = await apiFetch(`${OIDE_API_PREFIX}/courses/home-summary`);
+      if (seq !== homeSummaryReqSeqRef.current) {
+        return;
+      }
+      if (!res.ok) {
+        setHomeSummary(null);
+        setHomeSummaryError(`HTTP ${res.status}`);
+        return;
+      }
+      const data = (await res.json()) as HomeSummaryResponse;
+      if (seq !== homeSummaryReqSeqRef.current) {
+        return;
+      }
+      setHomeSummary(data);
+    } catch {
+      if (seq === homeSummaryReqSeqRef.current) {
+        setHomeSummary(null);
+        setHomeSummaryError("Netzwerkfehler");
+      }
+    } finally {
+      if (seq === homeSummaryReqSeqRef.current) {
+        setHomeSummaryLoading(false);
+      }
+    }
+  }, [apiFetch]);
+
+  const loadAssignmentsForCourse = useCallback(
+    async (courseId: string) => {
+      const seq = ++assignmentsReqSeqRef.current;
+      setAssignmentsLoading(true);
+      setAssignmentsError(null);
+      try {
+        const res = await apiFetch(
+          `${OIDE_API_PREFIX}/courses/${encodeURIComponent(courseId)}/assignments`,
+        );
+        if (seq !== assignmentsReqSeqRef.current) {
+          return;
+        }
+        if (!res.ok) {
+          setAssignments([]);
+          setAssignmentsError(`HTTP ${res.status}`);
+          return;
+        }
+        const list = (await res.json()) as AssignmentSummary[];
+        if (seq !== assignmentsReqSeqRef.current) {
+          return;
+        }
+        setAssignments(list);
+      } catch {
+        if (seq === assignmentsReqSeqRef.current) {
+          setAssignments([]);
+          setAssignmentsError("Netzwerkfehler");
+        }
+      } finally {
+        if (seq === assignmentsReqSeqRef.current) {
+          setAssignmentsLoading(false);
+        }
+      }
+    },
+    [apiFetch],
+  );
 
   useEffect(() => {
     if (principal === null) {
+      coursesReqSeqRef.current += 1;
+      assignmentsReqSeqRef.current += 1;
+      homeSummaryReqSeqRef.current += 1;
       setCourses([]);
       setAssignments([]);
+      setHomeSummary(null);
       setCoursesLoaded(false);
+      setCoursesLoading(false);
+      setCoursesError(null);
+      setAssignmentsLoading(false);
+      setAssignmentsError(null);
+      setHomeSummaryLoading(false);
+      setHomeSummaryError(null);
       return;
     }
     setCoursesLoaded(false);
-    let cancelled = false;
-    void loadCourses()
-      .catch(() => {})
-      .finally(() => {
-        if (!cancelled) {
-          setCoursesLoaded(true);
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [loadCourses, principal]);
+    void loadCourses();
+    void loadHomeSummary();
+  }, [loadCourses, loadHomeSummary, principal]);
 
   useEffect(() => {
     if (principal === null || selectedCourseId.length === 0) {
+      assignmentsReqSeqRef.current += 1;
       setAssignments([]);
+      setAssignmentsLoading(false);
+      setAssignmentsError(null);
       return;
     }
-    void apiFetch(
-      `${OIDE_API_PREFIX}/courses/${encodeURIComponent(selectedCourseId)}/assignments`,
-    )
-      .then((res) => (res.ok ? (res.json() as Promise<AssignmentSummary[]>) : []))
-      .then((list) => setAssignments(list))
+    void loadAssignmentsForCourse(selectedCourseId);
+  }, [loadAssignmentsForCourse, principal, selectedCourseId]);
+
+  // Refresh authorized server-side continue-work summary when returning to HomeStartView (#118).
+  useEffect(() => {
+    if (principal !== null && route.kind === "home") {
+      void loadHomeSummary();
+    }
+  }, [loadHomeSummary, principal, route.kind]);
+
+  // Reset ephemeral PRIMM prediction state whenever workshop, course workspace, or account changes (#117).
+  useEffect(() => {
+    setPrimmPhase("predict");
+    setPrimmPrediction("");
+    setPrimmSavedPrediction(null);
+    setPrimmSelfCheckOpen(false);
+  }, [activeWorkspace?.id, moduleKind, principal?.userId]);
+
+  // Lazy-load workshop practice catalog on demand so ide.html stays strictly under its gzip budget.
+  useEffect(() => {
+    if (practiceCatalog !== null) {
+      return;
+    }
+    if (route.kind === "home" && !practiceOpen) {
+      return;
+    }
+    let cancelled = false;
+    void import("./practice-catalog.js")
+      .then((mod) => {
+        if (!cancelled) {
+          setPracticeCatalog(mod);
+        }
+      })
       .catch(() => {});
-  }, [apiFetch, principal, selectedCourseId]);
+    return () => {
+      cancelled = true;
+    };
+  }, [practiceCatalog, practiceOpen, route.kind]);
 
   const handleDevLogin = useCallback(
     async (role: SchoolRole) => {
@@ -3116,6 +3119,12 @@ function IdeApp() {
     setPracticeOpen(false);
     setPrimmPhase("predict");
     setPrimmPrediction("");
+    setPrimmSavedPrediction(null);
+    setPrimmSelfCheckOpen(false);
+    setHomeSummary(null);
+    setHomeSummaryError(null);
+    setCoursesError(null);
+    setAssignmentsError(null);
     setRouteStatusNotice(null);
     setWipeHandoverNotice(
       "Gerätesitzung geleert — 0 Bytes lokal gespeichert. Das Gerät ist bereit für die nächste Person.",
@@ -3152,6 +3161,14 @@ function IdeApp() {
     setGuestJavaFiles([{ id: 1, path: "Main.java", content: DEFAULT_JAVA_SOURCE }]);
     setHistoryModalOpen(false);
     setHistoryEntries([]);
+    setPrimmPhase("predict");
+    setPrimmPrediction("");
+    setPrimmSavedPrediction(null);
+    setPrimmSelfCheckOpen(false);
+    setHomeSummary(null);
+    setHomeSummaryError(null);
+    setCoursesError(null);
+    setAssignmentsError(null);
     setRouteStatusNotice(null);
     void Promise.race([
       teardownPromise,
@@ -3714,83 +3731,340 @@ function IdeApp() {
       id: "practice",
       labelDe: "Üben (PRIMM & Parsons)",
       shortLabelDe: "Üben",
-      render: () => (
-        <div class="oide-stack" style={{ gap: "14px" }}>
-          <section
-            aria-label="PRIMM-Übung"
-            class="oide-card"
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              gap: "8px",
-              background: "var(--oide-surface)",
-            }}
-          >
-            <h3 style={{ margin: 0, fontSize: "1rem" }}>
-              PRIMM-Ablauf · NRW-Queue zählen
-            </h3>
-            <PrimmPhaseStepper
-              phase={primmPhase}
-              predictBeforeRun={true}
-              hasPrediction={primmPrediction.trim().length > 0}
-              onPhaseChange={setPrimmPhase}
-            />
-            <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-              <span style={{ fontSize: "0.85rem", fontWeight: 600 }}>
-                Vorhersage (Predict): Was passiert mit einer NRW-Queue, wenn du ihre Elemente nur mit{" "}
-                <code>dequeue()</code> zählst?
-              </span>
-              <input
-                type="text"
-                placeholder="Kurze Prognose eingeben, um die nächsten Phasen freizuschalten…"
-                value={primmPrediction}
-                onInput={(e) => setPrimmPrediction(e.currentTarget.value)}
-                class="oide-toolbar-input"
-                style={{ minHeight: "38px", padding: "0 10px" }}
+      render: () => {
+        if (practiceCatalog === null) {
+          return (
+            <div class="oide-stack" style={{ gap: "10px" }}>
+              <p style={{ margin: 0, fontSize: "0.9rem", color: "var(--oide-fg-muted)" }}>
+                Übungsmodul wird geladen…
+              </p>
+            </div>
+          );
+        }
+
+        const entry = practiceCatalog.getWorkshopPracticeEntry(moduleKind, profile);
+        const profileLabels = practiceCatalog.PROFILE_PRACTICE_LABELS[profile];
+        const hasLockedPrediction =
+          primmSavedPrediction !== null && primmSavedPrediction.trim().length > 0;
+        const effectiveHasPrediction =
+          hasLockedPrediction || primmPrediction.trim().length > 0;
+        const observedText = consoleOutput.trim();
+
+        return (
+          <div class="oide-stack" style={{ gap: "14px" }}>
+            {activeWorkspace !== null ? (
+              <section
+                aria-label="Kursaufgabe hat Vorrang"
+                class="oide-card"
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "6px",
+                  background: "var(--oide-accent-soft)",
+                  borderColor: "var(--oide-border-strong)",
+                }}
+              >
+                <strong style={{ fontSize: "0.92rem" }}>
+                  Aktive Kursaufgabe: {activeWorkspace.title}
+                </strong>
+                <p style={{ margin: 0, fontSize: "0.84rem", color: "var(--oide-fg-muted)" }}>
+                  Die Aufgabenstellung im Tab „Aufgabe“ hat Vorrang. Für diese Kursaufgabe ist
+                  kein eigenes Zusatzmaterial hinterlegt — du kannst hier eine Vorhersage zu deinem
+                  Programm festhalten oder die Einstiegsübung für {entry.workshopLabelDe} nutzen.
+                  Deine Kursdatei bleibt unverändert zugänglich.
+                </p>
+              </section>
+            ) : null}
+
+            <section
+              aria-label="PRIMM-Übung"
+              class="oide-card"
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                gap: "10px",
+                background: "var(--oide-surface)",
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "6px",
+                }}
+              >
+                <h3 style={{ margin: 0, fontSize: "1rem" }}>{entry.primmHeadingDe}</h3>
+                <span
+                  style={{
+                    padding: "2px 8px",
+                    borderRadius: "999px",
+                    background: "var(--oide-surface-subtle)",
+                    color: "var(--oide-fg-muted)",
+                    fontSize: "0.75rem",
+                    fontWeight: 600,
+                  }}
+                >
+                  {entry.workshopLabelDe} · {profileLabels.badgeDe}
+                </span>
+              </div>
+
+              <p style={{ margin: 0, fontSize: "0.82rem", color: "var(--oide-fg-muted)" }}>
+                {profileLabels.extensionHintDe}
+              </p>
+
+              <PrimmPhaseStepper
+                phase={primmPhase}
+                predictBeforeRun={true}
+                hasPrediction={effectiveHasPrediction}
+                onPhaseChange={setPrimmPhase}
               />
-            </label>
-          </section>
 
-          <ParsonsWidget
-            titleDe="2D-Parsons · Elemente einer NRW-Queue zerstörungsfrei zählen"
-            blocks={QUEUE_PARSONS_BLOCKS}
-            initialOrder={QUEUE_PARSONS_INITIAL_ORDER}
-            maxIndent={3}
-            onSolved={() => {
-              setConsoleOutput(
-                "[Parsons] Gelöst! Alle Zeilen der NRW-Queue-Methode sind korrekt geordnet.",
-              );
-            }}
-            onOpenInEditor={(code) => {
-              if (hasActiveExamSession || isExamMode) {
-                return;
-              }
-              const existingJavaDraft = freeDraftsRef.current.get("java");
-              if (existingJavaDraft?.dirty === true) {
-                const hasCollision = existingJavaDraft.files.some(
-                  (f) => f.path === "QueueZaehler.java",
-                );
-                setPendingParsonsHandoff({ code, hasCollision });
-                return;
-              }
-              void executeParsonsHandoff(code, "replace");
-            }}
-          />
+              <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+                <span style={{ fontSize: "0.85rem", fontWeight: 600 }}>
+                  Vorhersage (Predict): {entry.predictQuestionDe}
+                </span>
+                <input
+                  type="text"
+                  placeholder={entry.predictPlaceholderDe}
+                  value={primmPrediction}
+                  onInput={(e) => setPrimmPrediction(e.currentTarget.value)}
+                  class="oide-toolbar-input"
+                  style={{ minHeight: "38px", padding: "0 10px" }}
+                />
+              </label>
 
-          <TieredHintsPanel
-            headingDe="Gestufte Hilfen (NRW-Queue)"
-            hints={QUEUE_TIERED_HINTS}
-          />
-        </div>
-      ),
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center" }}>
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--primary oide-btn--compact"
+                  disabled={primmPrediction.trim().length === 0}
+                  onClick={() => {
+                    const locked = primmPrediction.trim();
+                    if (locked.length === 0) {
+                      return;
+                    }
+                    setPrimmSavedPrediction(locked);
+                    if (primmPhase === "predict") {
+                      setPrimmPhase("run");
+                    }
+                  }}
+                >
+                  Vorhersage festhalten
+                </button>
+                {hasLockedPrediction ? (
+                  <button
+                    type="button"
+                    class="oide-btn oide-btn--compact"
+                    onClick={() => {
+                      setPrimmSavedPrediction(null);
+                      setPrimmSelfCheckOpen(false);
+                      setPrimmPhase("predict");
+                    }}
+                  >
+                    Vorhersage ändern
+                  </button>
+                ) : null}
+              </div>
+
+              {hasLockedPrediction ? (
+                <div
+                  aria-label="Vergleich Vorhersage und Ergebnis"
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(auto-fit, minmax(min(220px, 100%), 1fr))",
+                    gap: "10px",
+                    paddingTop: "4px",
+                  }}
+                >
+                  <div
+                    style={{
+                      padding: "10px 12px",
+                      borderRadius: "var(--oide-radius-sm)",
+                      border: "1px solid var(--oide-border)",
+                      background: "var(--oide-surface-raised)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: "4px",
+                    }}
+                  >
+                    <strong style={{ fontSize: "0.82rem" }}>Deine Vorhersage</strong>
+                    <p style={{ margin: 0, fontSize: "0.86rem", overflowWrap: "anywhere" }}>
+                      {primmSavedPrediction}
+                    </p>
+                  </div>
+
+                  <div
+                    style={{
+                      padding: "10px 12px",
+                      borderRadius: "var(--oide-radius-sm)",
+                      border: "1px solid var(--oide-border)",
+                      background: "var(--oide-surface-raised)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: "6px",
+                    }}
+                  >
+                    <strong style={{ fontSize: "0.82rem" }}>
+                      Tatsächliches Ergebnis (Lauf)
+                    </strong>
+                    <pre
+                      class="oide-code"
+                      style={{
+                        margin: 0,
+                        fontSize: "0.8rem",
+                        whiteSpace: "pre-wrap",
+                        maxHeight: "120px",
+                        overflowY: "auto",
+                      }}
+                    >
+                      {observedText.length > 0
+                        ? observedText
+                        : "Noch kein Programmlauf in dieser Sitzung — starte dein Programm im Editor, es bleibt unverändert zugänglich."}
+                    </pre>
+                    <div>
+                      <button
+                        type="button"
+                        class="oide-btn oide-btn--compact"
+                        aria-expanded={primmSelfCheckOpen}
+                        onClick={() => setPrimmSelfCheckOpen((open) => !open)}
+                      >
+                        {primmSelfCheckOpen
+                          ? "Selbstcheck ausblenden"
+                          : "Selbstcheck / Auflösung anzeigen"}
+                      </button>
+                    </div>
+                    {primmSelfCheckOpen ? (
+                      <p
+                        style={{
+                          margin: 0,
+                          fontSize: "0.84rem",
+                          color: "var(--oide-fg-muted)",
+                        }}
+                      >
+                        {entry.expectedResultDe}
+                      </p>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
+            </section>
+
+            {entry.parsons !== undefined ? (
+              <ParsonsWidget
+                key={`parsons:${moduleKind}:${profile}`}
+                titleDe={entry.parsons.titleDe}
+                blocks={entry.parsons.blocks}
+                initialOrder={entry.parsons.initialOrder}
+                maxIndent={entry.parsons.maxIndent}
+                onSolved={() => {
+                  setConsoleOutput(entry.parsons!.solvedMessageDe);
+                }}
+                {...(entry.parsons.allowOpenInEditor
+                  ? {
+                      onOpenInEditor: (code: string) => {
+                        if (hasActiveExamSession || isExamMode) {
+                          return;
+                        }
+                        const existingJavaDraft = freeDraftsRef.current.get("java");
+                        if (existingJavaDraft?.dirty === true) {
+                          const hasCollision = existingJavaDraft.files.some(
+                            (f) => f.path === "QueueZaehler.java",
+                          );
+                          setPendingParsonsHandoff({ code, hasCollision });
+                          return;
+                        }
+                        void executeParsonsHandoff(code, "replace");
+                      },
+                    }
+                  : {})}
+              />
+            ) : (
+              <section
+                aria-label="Werkstatt-Check"
+                class="oide-card"
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "8px",
+                  background: "var(--oide-surface)",
+                }}
+              >
+                <h3 style={{ margin: 0, fontSize: "0.96rem" }}>
+                  {entry.alternativeTitleDe ?? "Selbstcheck für diese Werkstatt"}
+                </h3>
+                {entry.alternativeIntroDe !== undefined ? (
+                  <p style={{ margin: 0, fontSize: "0.84rem", color: "var(--oide-fg-muted)" }}>
+                    {entry.alternativeIntroDe}
+                  </p>
+                ) : null}
+                {(entry.alternativeChecks ?? []).map((item) => (
+                  <details
+                    key={item.id}
+                    style={{
+                      padding: "8px 10px",
+                      borderRadius: "var(--oide-radius-sm)",
+                      border: "1px solid var(--oide-border)",
+                      background: "var(--oide-surface-raised)",
+                      fontSize: "0.86rem",
+                    }}
+                  >
+                    <summary style={{ cursor: "pointer", fontWeight: 500 }}>
+                      {item.promptDe}
+                    </summary>
+                    <p style={{ margin: "6px 0 0", color: "var(--oide-fg-muted)" }}>
+                      {item.answerDe}
+                    </p>
+                  </details>
+                ))}
+              </section>
+            )}
+
+            <TieredHintsPanel
+              key={`hints:${moduleKind}:${profile}`}
+              headingDe={entry.hintsHeadingDe}
+              hints={entry.hints}
+            />
+          </div>
+        );
+      },
     }),
-    [executeParsonsHandoff, hasActiveExamSession, isExamMode, primmPhase, primmPrediction],
+    [
+      activeWorkspace,
+      consoleOutput,
+      executeParsonsHandoff,
+      hasActiveExamSession,
+      isExamMode,
+      moduleKind,
+      practiceCatalog,
+      primmPhase,
+      primmPrediction,
+      primmSavedPrediction,
+      primmSelfCheckOpen,
+      profile,
+    ],
   );
 
-  const taskMarkdown = useMemo(
-    () => resolveTaskMarkdown(activeWorkspace),
-    [activeWorkspace],
-  );
+  const taskMarkdown = useMemo(() => {
+    if (practiceCatalog !== null) {
+      return practiceCatalog.resolveWorkshopTaskMarkdown(
+        activeWorkspace,
+        moduleKind,
+        profile,
+      );
+    }
+    if (activeWorkspace !== null) {
+      const trimmed = activeWorkspace.instructionsMarkdown?.trim() ?? "";
+      if (trimmed.length === 0) {
+        return `# ${activeWorkspace.title}\n\nFür diese Kursaufgabe wurde keine Aufgabenstellung hinterlegt.`;
+      }
+      return /^#\s/.test(trimmed)
+        ? activeWorkspace.instructionsMarkdown!
+        : `# ${activeWorkspace.title}\n\n${trimmed}`;
+    }
+    return PRACTICE_LOADING_FALLBACK_MARKDOWN;
+  }, [activeWorkspace, moduleKind, practiceCatalog, profile]);
 
   const taskInspectorTab: WorkbenchInspectorTab = useMemo(
     () => ({
@@ -3998,6 +4272,8 @@ function IdeApp() {
             theme={theme}
             readOnly={activeWorkspace?.frozen === true}
             examMode={isExamMode}
+            isGuest={principal === null}
+            onRequestLogin={() => navigateToRoute({ kind: "home" }, "push")}
             fontSizePx={editorFontSizePx}
             wordWrap={editorWordWrap}
             tabSize={editorTabSize}
@@ -4892,14 +5168,48 @@ function IdeApp() {
           pendingRouteNotice={routeStatusNotice ?? wipeHandoverNotice}
           hasPendingDrafts={hasAnyPendingFreeDraft}
           courses={courses}
+          coursesLoading={coursesLoading}
+          coursesError={coursesError}
           selectedCourseId={selectedCourseId}
           assignments={assignments}
+          assignmentsLoading={assignmentsLoading}
+          assignmentsError={assignmentsError}
+          homeSummary={homeSummary}
+          homeSummaryLoading={homeSummaryLoading}
+          homeSummaryError={homeSummaryError}
           theme={theme}
           profile={profile}
           onSelectCourse={setSelectedCourseId}
           onOpenAssignment={(course, assignment) =>
             void handleOpenAssignment(assignment, course)
           }
+          onContinueItem={(item: HomeContinueItem) =>
+            navigateToRoute(
+              {
+                kind: "assignment",
+                courseSlug: item.courseSlug,
+                assignmentSlug: item.assignmentSlug,
+              },
+              "push",
+            )
+          }
+          onOpenDueItem={(item: HomeDueItem) =>
+            navigateToRoute(
+              {
+                kind: "assignment",
+                courseSlug: item.courseSlug,
+                assignmentSlug: item.assignmentSlug,
+              },
+              "push",
+            )
+          }
+          onRetryCourses={() => void loadCourses()}
+          onRetryAssignments={() => {
+            if (selectedCourseId.length > 0) {
+              void loadAssignmentsForCourse(selectedCourseId);
+            }
+          }}
+          onRetryHomeSummary={() => void loadHomeSummary()}
           onOpenWorkshop={(kind) =>
             navigateToRoute({ kind: "workshop", moduleKind: kind }, "push")
           }
