@@ -46,6 +46,14 @@ export function normalizeEmbedHeight(raw: string | null | undefined): string {
   return `${px}px`;
 }
 
+export function resolveExpandedEmbedHeight(viewportHeight: number): string {
+  const vh =
+    Number.isFinite(viewportHeight) && viewportHeight > 0
+      ? Math.round(viewportHeight * 0.85)
+      : 680;
+  return `${Math.min(2400, Math.max(480, vh))}px`;
+}
+
 export function normalizeEmbedOrigin(
   raw: string | null | undefined,
   fallbackOrigin: string,
@@ -140,6 +148,7 @@ export class OideEmbedElement extends BaseHTMLElement {
   private targetOrigin = "";
   private inlineCode: string | null = null;
   private moduleKind = "python";
+  private baseH = "420px";
   private onMessageBound: ((ev: MessageEvent<unknown>) => void) | null = null;
 
   connectedCallback(): void {
@@ -215,8 +224,9 @@ export class OideEmbedElement extends BaseHTMLElement {
     iframe.title = `Informatik-Werkstatt (${this.moduleKind})`;
     iframe.loading = "lazy";
     iframe.setAttribute("referrerpolicy", "strict-origin-when-cross-origin");
+    this.baseH = normalizeEmbedHeight(this.getAttribute("height"));
     iframe.style.width = "100%";
-    iframe.style.height = normalizeEmbedHeight(this.getAttribute("height"));
+    iframe.style.height = this.baseH;
     iframe.style.border = "0";
     iframe.style.display = "block";
 
@@ -257,9 +267,20 @@ export class OideEmbedElement extends BaseHTMLElement {
             },
           ]);
         }
-      } else if (type === "oide:resize" && typeof msg["heightPx"] === "number") {
+      } else if (type === "oide:expand") {
+        this.iframe.style.height = msg["expanded"]
+          ? resolveExpandedEmbedHeight(window.innerHeight)
+          : this.baseH;
+      } else if (
+        type === "oide:resize" &&
+        typeof msg["heightPx"] === "number" &&
+        Number.isFinite(msg["heightPx"])
+      ) {
         const h = Math.min(2400, Math.max(120, Math.round(msg["heightPx"])));
         this.iframe.style.height = `${h}px`;
+      } else if (type === "oide:focus-host") {
+        if (!this.hasAttribute("tabindex")) this.tabIndex = -1;
+        this.focus();
       }
 
       this.dispatchEvent(new CustomEvent(type, { detail: msg, bubbles: true }));

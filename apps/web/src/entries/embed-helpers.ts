@@ -254,3 +254,29 @@ export function resolveEmbedStageDemo(
   }
   return "koch";
 }
+
+export const COMPACT_EMBED_MAX_HEIGHT_PX = 460;
+
+/**
+ * Returns `true` when an embedded iframe has tight vertical space (e.g. `360 x 320`
+ * or `420 px` default embed height) and should switch cleanly between Editor and Result (#130).
+ */
+export function isCompactEmbedHeight(heightPx: number): boolean {
+  return Number.isFinite(heightPx) && heightPx > 0 && heightPx <= COMPACT_EMBED_MAX_HEIGHT_PX;
+}
+
+/**
+ * Computes a target expanded iframe height for `oide:resize` when the user clicks
+ * "Arbeitsfläche vergrößern" inside a compact embed (#130).
+ */
+export function computeExpandedEmbedHeightPx(
+  currentHeightPx: number,
+  screenHeightPx?: number,
+): number {
+  const base = Number.isFinite(currentHeightPx) && currentHeightPx > 0 ? currentHeightPx : 420;
+  const fromScreen =
+    screenHeightPx !== undefined && Number.isFinite(screenHeightPx) && screenHeightPx > 0
+      ? Math.round(screenHeightPx * 0.78)
+      : 680;
+  return Math.min(960, Math.max(560, fromScreen, base + 240));
+}

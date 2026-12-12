@@ -10,6 +10,7 @@ import {
   normalizeEmbedModule,
   normalizeEmbedOrigin,
   normalizeEmbedTheme,
+  resolveExpandedEmbedHeight,
 } from "./loader.js";
 
 const DIST_DIR = resolve(import.meta.dirname, "../../dist");
@@ -33,6 +34,11 @@ describe("<oide-embed> zero-dependency Web Component (loader.ts)", () => {
     expect(normalizeEmbedHeight("50px")).toBe("120px");
     expect(normalizeEmbedHeight("9999px")).toBe("2400px");
     expect(normalizeEmbedHeight("calc(100vh)")).toBe("420px");
+
+    expect(resolveExpandedEmbedHeight(800)).toBe("680px");
+    expect(resolveExpandedEmbedHeight(500)).toBe("480px");
+    expect(resolveExpandedEmbedHeight(5000)).toBe("2400px");
+    expect(resolveExpandedEmbedHeight(0)).toBe("680px");
 
     expect(
       normalizeEmbedOrigin("https://embed.ide.luisen-gym.de/e/sql", "https://fallback.local"),
