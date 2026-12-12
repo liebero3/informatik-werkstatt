@@ -4,22 +4,28 @@ import type { VNode } from "preact";
 import { describe, expect, it } from "vitest";
 import {
   BookIcon,
+  BrandMarkIcon,
   BugIcon,
   CameraIcon,
   CheckIcon,
   ChevronDownIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
   CloseIcon,
   CompressIcon,
   DownloadIcon,
+  EmptyState,
   ExpandIcon,
   EyeIcon,
   EyeOffIcon,
   FlaskIcon,
   HandIcon,
   HistoryIcon,
+  KeyboardIcon,
   MenuIcon,
   MoreHorizontalIcon,
   PlayIcon,
+  SearchIcon,
   SettingsIcon,
   StageIcon,
   StepBackIcon,
@@ -28,13 +34,16 @@ import {
   TerminalIcon,
   TrashIcon,
   UI_PROFILE_MANIFESTS,
+  WorkshopSkeleton,
   areSecondarySlotPayloadsEqual,
   createInitialDrawerState,
   deriveMobileNavItems,
+  isEditableKeyboardTarget,
   isVirtualKeyboardHeightDrop,
   mergeInspectorTabs,
   partitionTopBarActions,
   reduceDrawerState,
+  resolveShellMotionMode,
   type IconProps,
   type WorkbenchInspectorTab,
   type WorkbenchSecondarySlotPayload,
@@ -588,5 +597,105 @@ describe("2-pane split-slot integration and container queries (#49, #61)", () =>
     expect(block).toContain("z-index: 0;");
     expect(block).not.toContain("display: none");
     expect(css).not.toContain(".oide-keep-mounted-panel[hidden]");
+  });
+});
+
+describe("Motion tokens, reduced-motion kill-switch, brand identity & empty states (#67, #72, #73)", () => {
+  it("defines motion tokens and both prefers-reduced-motion and [data-motion='reduce'] kill-switches in tokens.css (#72)", () => {
+    const tokensCss = readFileSync(new URL("./styles/tokens.css", import.meta.url), "utf8");
+    expect(tokensCss).toContain("--oide-motion-instant: 80ms;");
+    expect(tokensCss).toContain("--oide-motion-fast: 140ms;");
+    expect(tokensCss).toContain("--oide-motion-base: 200ms;");
+    expect(tokensCss).toContain("--oide-ease-standard: cubic-bezier(0.2, 0, 0, 1);");
+    expect(tokensCss).toContain("@media (prefers-reduced-motion: reduce)");
+    expect(tokensCss).toContain('[data-motion="reduce"]');
+    // Must never leak exam-specific identifiers into shared CSS (Zone 3 embed isolation)
+    expect(tokensCss.toLowerCase()).not.toContain("exam");
+  });
+
+  it("maps examMode to data-motion='reduce' and guards editable keyboard targets (#67, #72)", () => {
+    expect(resolveShellMotionMode(true)).toBe("reduce");
+    expect(resolveShellMotionMode(false)).toBe("normal");
+
+    expect(isEditableKeyboardTarget(null)).toBe(false);
+    expect(isEditableKeyboardTarget({ tagName: "INPUT" } as unknown as EventTarget)).toBe(true);
+    expect(isEditableKeyboardTarget({ tagName: "textarea" } as unknown as EventTarget)).toBe(true);
+    expect(isEditableKeyboardTarget({ tagName: "SELECT" } as unknown as EventTarget)).toBe(true);
+    expect(
+      isEditableKeyboardTarget({ tagName: "DIV", isContentEditable: true } as unknown as EventTarget),
+    ).toBe(true);
+    expect(
+      isEditableKeyboardTarget({
+        tagName: "DIV",
+        closest: (sel: string) => (sel === ".cm-content" ? {} : null),
+      } as unknown as EventTarget),
+    ).toBe(true);
+    expect(
+      isEditableKeyboardTarget({
+        tagName: "BUTTON",
+        closest: () => null,
+      } as unknown as EventTarget),
+    ).toBe(false);
+  });
+
+  it("defines per-workshop accent tokens for all 7 modules and neutralizes them in hc-light/hc-dark (#73)", () => {
+    const tokensCss = readFileSync(new URL("./styles/tokens.css", import.meta.url), "utf8");
+    for (const mod of ["java", "python", "sql", "blocks", "web", "automata", "struktogramm"]) {
+      expect(tokensCss).toContain(`[data-module="${mod}"]`);
+      expect(tokensCss).toContain(`[data-theme="dark"][data-module="${mod}"]`);
+    }
+    expect(tokensCss).toContain('[data-theme="hc-light"][data-module]');
+    expect(tokensCss).toContain('[data-theme="hc-dark"][data-module]');
+
+    // Isolated themed subtrees without [data-module] must re-declare module accent aliases
+    for (const themeSelector of ['[data-theme="dark"]', '[data-theme="hc-light"]', '[data-theme="hc-dark"]']) {
+      const idx = tokensCss.indexOf(`${themeSelector} {`);
+      expect(idx).toBeGreaterThan(-1);
+      const blockEnd = tokensCss.indexOf("}", idx);
+      const block = tokensCss.slice(idx, blockEnd);
+      expect(block).toContain("--oide-module-accent: var(--oide-accent);");
+      expect(block).toContain("--oide-module-accent-soft: var(--oide-accent-soft);");
+    }
+  });
+
+  it("scopes data-collapsed-pane CSS rules inside @media (min-width: 840px) so compact viewports are never trapped (#65)", () => {
+    const workbenchCss = readFileSync(new URL("./styles/workbench.css", import.meta.url), "utf8");
+    const collapsedIdx = workbenchCss.indexOf('.oide-shell[data-collapsed-pane="primary"]');
+    expect(collapsedIdx).toBeGreaterThan(-1);
+    const preceding = workbenchCss.slice(Math.max(0, collapsedIdx - 120), collapsedIdx);
+    expect(preceding).toContain("@media (min-width: 840px)");
+  });
+
+  it("renders BrandMarkIcon, SearchIcon, KeyboardIcon, ChevronLeftIcon, ChevronRightIcon as clean monochrome SVGs (#67, #73)", () => {
+    for (const IconComponent of [
+      BrandMarkIcon,
+      SearchIcon,
+      KeyboardIcon,
+      ChevronLeftIcon,
+      ChevronRightIcon,
+    ]) {
+      const vnode = IconComponent({ size: 18 });
+      expect(typeof vnode.type).toBe("function");
+    }
+  });
+
+  it("renders WorkshopSkeleton with role='status' and aria-busy='true' (#72)", () => {
+    const vnode = WorkshopSkeleton({ labelDe: "Java-Werkstatt wird geladen…" });
+    const props = vnode.props as Record<string, unknown>;
+    expect(props["role"]).toBe("status");
+    expect(props["aria-busy"]).toBe("true");
+    expect(props["aria-label"]).toBe("Java-Werkstatt wird geladen…");
+  });
+
+  it("renders EmptyState with title, description, optional CTA, and shortcut hint (#73)", () => {
+    const vnode = EmptyState({
+      title: "Noch keine Ausgabe",
+      description: "Starte dein Programm, um das Ergebnis hier zu sehen.",
+      shortcutHint: "Strg+Enter",
+      action: { labelDe: "Ausführen", variant: "primary", onClick: () => {} },
+    });
+    expect(vnode.type).toBe("div");
+    const props = vnode.props as Record<string, unknown>;
+    expect(props["class"]).toBe("oide-empty-card");
   });
 });

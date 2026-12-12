@@ -11,9 +11,12 @@ import type { EffectiveUiConfig } from "../profiles.js";
 import { AdaptiveTabBar, type AdaptiveTabItem } from "./AdaptiveTabBar.js";
 import {
   BookIcon,
+  BrandMarkIcon,
   BugIcon,
   CameraIcon,
   CheckIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
   CloseIcon,
   CompressIcon,
   ExpandIcon,
@@ -27,10 +30,62 @@ import {
   TerminalIcon,
   TrashIcon,
 } from "./Icons.js";
-import { SplitHandle } from "./SplitHandle.js";
+import { CommandPalette, type CommandPaletteItem } from "./CommandPalette.js";
+import { ShortcutHelpModal } from "./ShortcutHelpModal.js";
+import {
+  DEFAULT_SPLIT_PERCENT,
+  SplitHandle,
+  clampSplitPercent,
+} from "./SplitHandle.js";
 
 export type FullscreenSlot = "none" | "primary" | "stage";
 export type CompactActiveTab = "primary" | "stage";
+export type CollapsedPane = "none" | "primary" | "stage";
+
+/**
+ * Pure reducer for collapsible split panes (#65).
+ * Enforces the invariant that both Zone C and Zone D can never be collapsed simultaneously.
+ */
+export function reduceCollapsedPane(
+  current: CollapsedPane,
+  toggleTarget: "primary" | "stage",
+): CollapsedPane {
+  return current === toggleTarget ? "none" : toggleTarget;
+}
+
+/**
+ * Maps `config.examMode` to the generic DOM attribute value `data-motion` (#72).
+ * Uses a generic attribute name so Zone 3 embed CSS stays free of exam-specific identifiers.
+ */
+export function resolveShellMotionMode(examMode: boolean): "reduce" | "normal" {
+  return examMode ? "reduce" : "normal";
+}
+
+/**
+ * Returns true when the keyboard event target is a text input, select, contentEditable
+ * surface, or CodeMirror editor (`.cm-content`), so bare shortcuts like `?` never fire while typing.
+ */
+export function isEditableKeyboardTarget(target: EventTarget | null): boolean {
+  if (target === null || typeof target !== "object") {
+    return false;
+  }
+  const el = target as {
+    readonly tagName?: string;
+    readonly isContentEditable?: boolean;
+    readonly closest?: (selector: string) => unknown;
+  };
+  const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+    return true;
+  }
+  if (el.isContentEditable === true) {
+    return true;
+  }
+  if (typeof el.closest === "function" && el.closest(".cm-content") !== null) {
+    return true;
+  }
+  return false;
+}
 
 export interface DrawerState {
   readonly open: boolean;
@@ -277,6 +332,14 @@ export interface WorkbenchShellProps {
   readonly topBanner?: ComponentChildren;
   readonly onBugReportClick?: () => void;
   readonly onSharedWipeClick?: () => void;
+  /** Optional command palette entries wired to global `Strg+K` / `⌘K` (#67). */
+  readonly commands?: readonly CommandPaletteItem[];
+  /** Initial Zone C primary split ratio percentage (default 58, #65). */
+  readonly initialSplitRatio?: number;
+  /** Called whenever the user resizes or resets the split ratio (persisted by parent / RAM only, #65). */
+  readonly onSplitRatioChange?: (ratio: number) => void;
+  /** Whether to display the clean-room geometric brand mark in the TopBar (default true, #73). */
+  readonly showBrandMark?: boolean;
 }
 
 function useMediaQuery(query: string): boolean {
@@ -512,6 +575,10 @@ export function WorkbenchShell({
   topBanner,
   onBugReportClick,
   onSharedWipeClick,
+  commands,
+  initialSplitRatio,
+  onSplitRatioChange,
+  showBrandMark = true,
 }: WorkbenchShellProps) {
   const hasDrawer = drawerContent !== undefined;
   const isCompact = useCompactViewport();
@@ -521,12 +588,19 @@ export function WorkbenchShell({
   const [drawerState, setDrawerState] = useState<DrawerState>(() =>
     createInitialDrawerState(hasDrawer, config.pinnableDrawer, isWideDesktop),
   );
-  const [splitPercent, setSplitPercent] = useState(58);
+  const [splitPercent, setSplitPercent] = useState<number>(() =>
+    clampSplitPercent(initialSplitRatio ?? DEFAULT_SPLIT_PERCENT, 25, 75),
+  );
+  const [collapsedPane, setCollapsedPane] = useState<CollapsedPane>("none");
   const [draggingSplit, setDraggingSplit] = useState(false);
   const [fullscreen, setFullscreen] = useState<FullscreenSlot>("none");
   const [compactTab, setCompactTab] = useState<CompactActiveTab>("primary");
   const [overflowOpen, setOverflowOpen] = useState(false);
   const [wipeConfirmOpen, setWipeConfirmOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  // Pure RAM MRU command IDs (0 bytes localStorage — sharedDevice safe)
+  const [recentCommandIds, setRecentCommandIds] = useState<readonly string[]>([]);
   const [secondarySlotState, setSecondarySlotState] = useState<{
     readonly moduleId: string;
     readonly payload: WorkbenchSecondarySlotPayload;
@@ -608,10 +682,107 @@ export function WorkbenchShell({
   const canPinDrawer = config.pinnableDrawer && isWideDesktop;
   const effectiveDrawerPinned = canPinDrawer && drawerState.pinned;
   const drawerOpen = hasDrawer && drawerState.open;
+  const effectiveCollapsedPane: CollapsedPane = isCompact ? "none" : collapsedPane;
+  const shellMotionMode = resolveShellMotionMode(config.examMode);
+
+  // Reset collapsed pane when entering compact (< 840px) viewport so rotating an iPad never hides a pane (#65).
+  useEffect(() => {
+    if (isCompact && collapsedPane !== "none") {
+      setCollapsedPane("none");
+    }
+  }, [isCompact, collapsedPane]);
 
   const toggleFullscreen = useCallback((slot: "primary" | "stage") => {
     setFullscreen((prev) => (prev === slot ? "none" : slot));
   }, []);
+
+  const handleSplitChange = useCallback(
+    (nextRatio: number) => {
+      const clamped = Math.round(clampSplitPercent(nextRatio, 25, 75));
+      setSplitPercent(clamped);
+      if (collapsedPane !== "none") {
+        setCollapsedPane("none");
+      }
+      onSplitRatioChange?.(clamped);
+    },
+    [collapsedPane, onSplitRatioChange],
+  );
+
+  // Sync splitPercent when parent switches module-specific initialSplitRatio (#65).
+  useEffect(() => {
+    if (initialSplitRatio !== undefined) {
+      setSplitPercent(Math.round(clampSplitPercent(initialSplitRatio, 25, 75)));
+    }
+  }, [initialSplitRatio]);
+
+  // Global keyboard shortcuts: Mod+K for Command Palette, `?` for Shortcut Help, Escape for Fullscreen (#65, #67).
+  useEffect(() => {
+    if (typeof document === "undefined") {
+      return;
+    }
+    const handleGlobalKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing) {
+        return;
+      }
+      if (
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === "k"
+      ) {
+        if (commands !== undefined && commands.length > 0) {
+          event.preventDefault();
+          setShortcutsOpen(false);
+          setPaletteOpen((prev) => !prev);
+        }
+        return;
+      }
+      if (
+        event.key === "?" &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        !paletteOpen &&
+        !wipeConfirmOpen &&
+        !isEditableKeyboardTarget(event.target)
+      ) {
+        event.preventDefault();
+        setShortcutsOpen((prev) => !prev);
+        return;
+      }
+      if (
+        event.key === "Escape" &&
+        !event.defaultPrevented &&
+        fullscreen !== "none" &&
+        !paletteOpen &&
+        !shortcutsOpen &&
+        !wipeConfirmOpen &&
+        !overflowOpen
+      ) {
+        setFullscreen("none");
+      }
+    };
+    document.addEventListener("keydown", handleGlobalKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleGlobalKeyDown);
+    };
+  }, [commands, fullscreen, overflowOpen, paletteOpen, shortcutsOpen, wipeConfirmOpen]);
+
+  const wrappedPaletteCommands = useMemo<readonly CommandPaletteItem[]>(() => {
+    if (commands === undefined || commands.length === 0) {
+      return [];
+    }
+    return commands.map((cmd) => ({
+      ...cmd,
+      onSelect: () => {
+        setRecentCommandIds((prev) => [
+          cmd.id,
+          ...prev.filter((id) => id !== cmd.id),
+        ].slice(0, 10));
+        cmd.onSelect();
+      },
+    }));
+  }, [commands]);
 
   // Close non-pinned overlay drawer on Escape and restore focus to the TopBar trigger.
   useEffect(() => {
@@ -749,6 +920,9 @@ export function WorkbenchShell({
         class="oide-shell"
         data-theme={theme}
         data-profile={config.id}
+        data-module={module.kind}
+        data-motion={shellMotionMode}
+        data-collapsed-pane={effectiveCollapsedPane}
         data-fullscreen={fullscreen}
         data-dragging={draggingSplit ? "true" : "false"}
         data-compact-tab={compactTab}
@@ -784,6 +958,7 @@ export function WorkbenchShell({
                 </span>
               </button>
             )}
+            {showBrandMark && <BrandMarkIcon size={18} class="oide-brand-mark" />}
             <span class="oide-topbar-title">{module.title}</span>
           </div>
 
@@ -964,33 +1139,62 @@ export function WorkbenchShell({
               <span class="oide-pane-title">
                 {config.showFileTabs ? activeFilePath : module.title}
               </span>
-              <button
-                type="button"
-                class="oide-btn oide-btn--ghost oide-btn--compact"
-                aria-label={
-                  fullscreen === "primary"
-                    ? "Vollbild beenden"
-                    : "Arbeitsbereich im Vollbild"
-                }
-                aria-pressed={fullscreen === "primary"}
-                onClick={() => toggleFullscreen("primary")}
-              >
-                {fullscreen === "primary" ? (
-                  <CompressIcon size={14} />
-                ) : (
-                  <ExpandIcon size={14} />
+              <div class="oide-pane-header-actions">
+                {fullscreen === "none" && (
+                  <button
+                    type="button"
+                    class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon oide-collapse-btn"
+                    aria-label={
+                      collapsedPane === "primary"
+                        ? "Arbeitsbereich wieder ausklappen"
+                        : "Arbeitsbereich einklappen"
+                    }
+                    title={
+                      collapsedPane === "primary"
+                        ? "Arbeitsbereich wieder ausklappen"
+                        : "Arbeitsbereich einklappen"
+                    }
+                    aria-expanded={collapsedPane !== "primary"}
+                    onClick={() =>
+                      setCollapsedPane((prev) => reduceCollapsedPane(prev, "primary"))
+                    }
+                  >
+                    {collapsedPane === "primary" ? (
+                      <ChevronRightIcon size={14} />
+                    ) : (
+                      <ChevronLeftIcon size={14} />
+                    )}
+                  </button>
                 )}
-                <span class="oide-fullscreen-label">
-                  {fullscreen === "primary" ? "Beenden" : "Vollbild"}
-                </span>
-              </button>
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--ghost oide-btn--compact oide-fullscreen-btn"
+                  aria-label={
+                    fullscreen === "primary"
+                      ? "Vollbild beenden"
+                      : "Arbeitsbereich im Vollbild"
+                  }
+                  aria-pressed={fullscreen === "primary"}
+                  onClick={() => toggleFullscreen("primary")}
+                >
+                  {fullscreen === "primary" ? (
+                    <CompressIcon size={14} />
+                  ) : (
+                    <ExpandIcon size={14} />
+                  )}
+                  <span class="oide-fullscreen-label">
+                    {fullscreen === "primary" ? "Beenden" : "Vollbild"}
+                  </span>
+                </button>
+              </div>
             </div>
             <div class="oide-pane-content">{module.PrimaryView(primaryViewProps)}</div>
           </section>
 
           <SplitHandle
             valuePercent={splitPercent}
-            onChange={setSplitPercent}
+            defaultPercent={DEFAULT_SPLIT_PERCENT}
+            onChange={handleSplitChange}
             onDragStateChange={setDraggingSplit}
           />
 
@@ -1004,26 +1208,54 @@ export function WorkbenchShell({
                 ariaLabel="Inspektor-Ansichten"
                 compactMode={config.id === "explorer" ? "overflow-only" : "icon-active-label"}
               />
-              <button
-                type="button"
-                class="oide-btn oide-btn--ghost oide-btn--compact"
-                aria-label={
-                  fullscreen === "stage"
-                    ? "Vollbild beenden"
-                    : "Bühne im Vollbild"
-                }
-                aria-pressed={fullscreen === "stage"}
-                onClick={() => toggleFullscreen("stage")}
-              >
-                {fullscreen === "stage" ? (
-                  <CompressIcon size={14} />
-                ) : (
-                  <ExpandIcon size={14} />
+              <div class="oide-pane-header-actions">
+                {fullscreen === "none" && (
+                  <button
+                    type="button"
+                    class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon oide-collapse-btn"
+                    aria-label={
+                      collapsedPane === "stage"
+                        ? "Ausgabe und Bühne wieder ausklappen"
+                        : "Ausgabe und Bühne einklappen"
+                    }
+                    title={
+                      collapsedPane === "stage"
+                        ? "Ausgabe und Bühne wieder ausklappen"
+                        : "Ausgabe und Bühne einklappen"
+                    }
+                    aria-expanded={collapsedPane !== "stage"}
+                    onClick={() =>
+                      setCollapsedPane((prev) => reduceCollapsedPane(prev, "stage"))
+                    }
+                  >
+                    {collapsedPane === "stage" ? (
+                      <ChevronLeftIcon size={14} />
+                    ) : (
+                      <ChevronRightIcon size={14} />
+                    )}
+                  </button>
                 )}
-                <span class="oide-fullscreen-label">
-                  {fullscreen === "stage" ? "Beenden" : "Vollbild"}
-                </span>
-              </button>
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--ghost oide-btn--compact oide-fullscreen-btn"
+                  aria-label={
+                    fullscreen === "stage"
+                      ? "Vollbild beenden"
+                      : "Bühne im Vollbild"
+                  }
+                  aria-pressed={fullscreen === "stage"}
+                  onClick={() => toggleFullscreen("stage")}
+                >
+                  {fullscreen === "stage" ? (
+                    <CompressIcon size={14} />
+                  ) : (
+                    <ExpandIcon size={14} />
+                  )}
+                  <span class="oide-fullscreen-label">
+                    {fullscreen === "stage" ? "Beenden" : "Vollbild"}
+                  </span>
+                </button>
+              </div>
             </div>
             <div class="oide-pane-content" role="tabpanel">
               {mergedInspectorTabs.map((tab) => {
@@ -1117,6 +1349,7 @@ export function WorkbenchShell({
           class="oide-modal-backdrop"
           data-theme={theme}
           data-profile={config.id}
+          data-motion={shellMotionMode}
           style={{ zIndex: 95 }}
           onClick={(event) => {
             if (event.target === event.currentTarget) {
@@ -1169,6 +1402,29 @@ export function WorkbenchShell({
           </div>
         </div>
       )}
+
+      {/* Command Palette & Shortcut Help Modals (#67) — rendered outside .oide-shell stacking context */}
+      {wrappedPaletteCommands.length > 0 && (
+        <CommandPalette
+          open={paletteOpen}
+          items={wrappedPaletteCommands}
+          recentIds={recentCommandIds}
+          examMode={config.examMode}
+          theme={theme}
+          profileId={config.id}
+          motionMode={shellMotionMode}
+          onClose={() => setPaletteOpen(false)}
+          onOpenShortcuts={() => setShortcutsOpen(true)}
+        />
+      )}
+
+      <ShortcutHelpModal
+        open={shortcutsOpen}
+        onClose={() => setShortcutsOpen(false)}
+        theme={theme}
+        profileId={config.id}
+        motionMode={shellMotionMode}
+      />
     </>
   );
 }

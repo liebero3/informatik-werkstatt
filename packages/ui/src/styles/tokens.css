@@ -49,6 +49,8 @@
     --oide-accent: #1d63dc;
     --oide-accent-hover: #1752ba;
     --oide-accent-soft: #ebf2fe;
+    --oide-module-accent: var(--oide-accent);
+    --oide-module-accent-soft: var(--oide-accent-soft);
     --oide-success: #0f766e;
     --oide-success-soft: #ecfdf5;
     --oide-warning: #b45309;
@@ -110,6 +112,12 @@
     --oide-shadow-md: 0 8px 24px rgba(15, 23, 42, 0.1);
     --oide-shadow-lg: 0 14px 36px rgba(15, 23, 42, 0.16);
 
+    /* Motion Tokens (#72) */
+    --oide-motion-instant: 80ms;
+    --oide-motion-fast: 140ms;
+    --oide-motion-base: 200ms;
+    --oide-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+
     /* Z-Index Scale */
     --oide-z-base: 1;
     --oide-z-handle: 20;
@@ -144,6 +152,8 @@
     --oide-accent: #4c8df6;
     --oide-accent-hover: #6ca2f8;
     --oide-accent-soft: #1a2b44;
+    --oide-module-accent: var(--oide-accent);
+    --oide-module-accent-soft: var(--oide-accent-soft);
     --oide-success: #2dd4bf;
     --oide-success-soft: #132c29;
     --oide-warning: #f59e0b;
@@ -205,6 +215,8 @@
     --oide-accent: #003b99;
     --oide-accent-hover: #00286b;
     --oide-accent-soft: #e6eefc;
+    --oide-module-accent: var(--oide-accent);
+    --oide-module-accent-soft: var(--oide-accent-soft);
     --oide-success: #005744;
     --oide-success-soft: #e6f5f0;
     --oide-warning: #7a3e00;
@@ -262,6 +274,8 @@
     --oide-accent: #82bfff;
     --oide-accent-hover: #a8d4ff;
     --oide-accent-soft: #102a4a;
+    --oide-module-accent: var(--oide-accent);
+    --oide-module-accent-soft: var(--oide-accent-soft);
     --oide-success: #6ee7b7;
     --oide-success-soft: #0c3326;
     --oide-warning: #fcd34d;
@@ -336,6 +350,128 @@
       --oide-touch-min: 48px;
       --oide-control-gap: 8px;
     }
+  }
+
+  /* Per-Workshop Subtle Accent Tokens (#73) — Okabe-Ito-derived, WCAG AA >= 4.5:1 */
+  [data-module="java"] {
+    --oide-module-accent: #1d63dc;
+    --oide-module-accent-soft: #ebf2fe;
+  }
+
+  [data-module="python"] {
+    --oide-module-accent: #0f766e;
+    --oide-module-accent-soft: #e6f7f5;
+  }
+
+  [data-module="sql"] {
+    --oide-module-accent: #0369a1;
+    --oide-module-accent-soft: #e0f2fe;
+  }
+
+  [data-module="blocks"] {
+    --oide-module-accent: #b45309;
+    --oide-module-accent-soft: #fef3c7;
+  }
+
+  [data-module="web"] {
+    --oide-module-accent: #7e22ce;
+    --oide-module-accent-soft: #f3e8ff;
+  }
+
+  [data-module="automata"] {
+    --oide-module-accent: #9d3b8b;
+    --oide-module-accent-soft: #fae8f6;
+  }
+
+  [data-module="struktogramm"] {
+    --oide-module-accent: #334155;
+    --oide-module-accent-soft: #f1f5f9;
+  }
+
+  /* Dark Theme Per-Workshop Accent Overrides (WCAG AA >= 4.5:1 on #161b22) */
+  [data-theme="dark"][data-module="java"],
+  [data-theme="dark"] [data-module="java"] {
+    --oide-module-accent: #58a6ff;
+    --oide-module-accent-soft: #1a2b44;
+  }
+
+  [data-theme="dark"][data-module="python"],
+  [data-theme="dark"] [data-module="python"] {
+    --oide-module-accent: #2dd4bf;
+    --oide-module-accent-soft: #132c29;
+  }
+
+  [data-theme="dark"][data-module="sql"],
+  [data-theme="dark"] [data-module="sql"] {
+    --oide-module-accent: #38bdf8;
+    --oide-module-accent-soft: #0e2a3d;
+  }
+
+  [data-theme="dark"][data-module="blocks"],
+  [data-theme="dark"] [data-module="blocks"] {
+    --oide-module-accent: #f59e0b;
+    --oide-module-accent-soft: #312512;
+  }
+
+  [data-theme="dark"][data-module="web"],
+  [data-theme="dark"] [data-module="web"] {
+    --oide-module-accent: #c084fc;
+    --oide-module-accent-soft: #2b1d3d;
+  }
+
+  [data-theme="dark"][data-module="automata"],
+  [data-theme="dark"] [data-module="automata"] {
+    --oide-module-accent: #e879c5;
+    --oide-module-accent-soft: #361b30;
+  }
+
+  [data-theme="dark"][data-module="struktogramm"],
+  [data-theme="dark"] [data-module="struktogramm"] {
+    --oide-module-accent: #94a3b8;
+    --oide-module-accent-soft: #1e2633;
+  }
+
+  /* High-Contrast Themes stay strictly neutral >= 7:1 across all workshops (#73) */
+  [data-theme="hc-light"][data-module],
+  [data-theme="hc-light"] [data-module],
+  [data-theme="hc-dark"][data-module],
+  [data-theme="hc-dark"] [data-module] {
+    --oide-module-accent: var(--oide-accent);
+    --oide-module-accent-soft: var(--oide-accent-soft);
+  }
+
+  /* Reduced-Motion Kill-Switch (#72): OS preference & explicit [data-motion="reduce"] */
+  @media (prefers-reduced-motion: reduce) {
+    :root {
+      --oide-motion-instant: 0ms;
+      --oide-motion-fast: 0ms;
+      --oide-motion-base: 0ms;
+    }
+
+    *,
+    *::before,
+    *::after {
+      animation: none !important;
+      transition-duration: 0ms !important;
+      transition-delay: 0ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+
+  [data-motion="reduce"] {
+    --oide-motion-instant: 0ms;
+    --oide-motion-fast: 0ms;
+    --oide-motion-base: 0ms;
+  }
+
+  [data-motion="reduce"],
+  [data-motion="reduce"] *,
+  [data-motion="reduce"] *::before,
+  [data-motion="reduce"] *::after {
+    animation: none !important;
+    transition-duration: 0ms !important;
+    transition-delay: 0ms !important;
+    scroll-behavior: auto !important;
   }
 }
 
