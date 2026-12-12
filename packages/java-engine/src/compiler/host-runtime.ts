@@ -984,7 +984,11 @@ export function createJavaHostRuntime(
   hostFunctions[HostId.DB_CLOSE] = () => {
     lastDbResult = null;
     if (databasePort?.close !== undefined) {
-      databasePort.close();
+      try {
+        databasePort.close();
+      } catch {
+        // Swallow port teardown errors so DatabaseConnector.close() never crashes the VM uncaught.
+      }
     }
     return { kind: "void" };
   };

@@ -50,8 +50,17 @@ public struct ManagedAppConfig: Sendable, Equatable {
         }
         let parts = lower.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 4 else { return false }
-        let octets = parts.compactMap { UInt8($0) }
-        guard octets.count == 4 else { return false }
+        var octets: [UInt8] = []
+        octets.reserveCapacity(4)
+        for part in parts {
+            guard !part.isEmpty,
+                  part.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  part.count == 1 || !part.hasPrefix("0"),
+                  let octet = UInt8(part) else {
+                return false
+            }
+            octets.append(octet)
+        }
         let a = octets[0], b = octets[1]
         if a == 10 { return true }                                // 10.0.0.0/8 (RFC1918)
         if a == 172 && (16 ... 31).contains(b) { return true }    // 172.16.0.0/12 (RFC1918)

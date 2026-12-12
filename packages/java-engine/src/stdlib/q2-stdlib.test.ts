@@ -171,6 +171,88 @@ const Q2_ORACLE_CASES: readonly Q2OracleCase[] = [
       }
     `,
   },
+  {
+    name: "Integer boxing/unboxing regression: Object.equals(int), instanceof/cast Integer, array len/idx, switch(Integer), ternary",
+    mainSource: `
+      public class Main {
+        public static void main(String[] args) {
+          // 1. Object.equals(int)
+          Integer a = Integer.valueOf(42);
+          Object oa = a;
+          System.out.println("eq=" + a.equals(42) + "," + a.equals(99) + "," + oa.equals(42));
+
+          // 2. instanceof Integer & (Integer) cast
+          Object strObj = "hello";
+          System.out.println("inst=" + (oa instanceof Integer) + "," + (strObj instanceof Integer));
+          Integer castBack = (Integer) oa;
+          System.out.println("cast=" + (castBack + 8));
+
+          // 3. Array length & index of type Integer (load, store, ++, +=)
+          Integer len = 4;
+          int[] arr = new int[len];
+          Integer idx = 2;
+          arr[idx] = 10;
+          arr[idx]++;
+          arr[idx] += 5;
+          System.out.println("arr=" + arr.length + ":" + arr[idx]);
+
+          // 4. switch (Integer) statement & expression
+          Integer swVal = Integer.valueOf(200);
+          String swStmt = "miss";
+          switch (swVal) {
+            case 100 -> swStmt = "hundred";
+            case 200 -> swStmt = "two-hundred";
+            default -> swStmt = "other";
+          }
+          int swExpr = switch (swVal) {
+            case 200 -> 2000;
+            default -> -1;
+          };
+          System.out.println("sw=" + swStmt + ":" + swExpr);
+
+          // 5. Ternary boolean ? Integer : int (unboxing promotion)
+          int tVal = true ? Integer.valueOf(5) : 0;
+          System.out.println("tern=" + tVal);
+        }
+      }
+    `,
+  },
+  {
+    name: "int -> Object boxing & Integer compound +=: contains(int), indexOf(int), HashMap<Integer, String>, Object o = 42, remove(int) vs remove(Integer)",
+    mainSource: `
+      import java.util.ArrayList;
+      import java.util.HashMap;
+
+      public class Main {
+        public static void main(String[] args) {
+          ArrayList<Integer> xs = new ArrayList<>();
+          xs.add(10);
+          xs.add(20);
+          xs.add(30);
+          System.out.println("contains=" + xs.contains(20) + " idx=" + xs.indexOf(20));
+
+          int sum = 0;
+          for (int i = 0; i < xs.size(); i++) {
+            sum += xs.get(i);
+          }
+          System.out.println("sum=" + sum);
+
+          // remove(0) removes by index (10), remove(Integer.valueOf(20)) removes by value (20)
+          int byIdx = xs.remove(0);
+          boolean byVal = xs.remove(Integer.valueOf(20));
+          System.out.println("rem=" + byIdx + ":" + byVal + " rest=" + xs);
+
+          HashMap<Integer, String> map = new HashMap<>();
+          map.put(1, "one");
+          map.put(2, "two");
+          System.out.println("map=" + map.get(1) + ":" + map.containsKey(2) + ":" + map.remove(1) + ":" + map.size());
+
+          Object o = 42;
+          System.out.println("obj=" + o + ":" + (o instanceof Integer));
+        }
+      }
+    `,
+  },
 ];
 
 describe("Q2 Collections & StringBuilder — OpenJDK 25.0.5 Differential Oracle", () => {
@@ -257,21 +339,89 @@ describe("Q2 Collections & StringBuilder — OpenJDK 25.0.5 Differential Oracle"
     }
   });
 
-  it("user-declared ArrayList/HashMap/StringBuilder/DatabaseConnector/Server opt out cleanly", () => {
-    const res = compileAndRunJavaWithStdlib(`
-      class ArrayList {
-        String custom() { return "user-al"; }
-      }
-      public class Main {
-        public static void main(String[] args) {
-          ArrayList a = new ArrayList();
-          System.out.println(a.custom());
+  it("switch((Integer) null) and ternary (true ? (Integer) null : 0) trap NullPointerException like OpenJDK 25", async () => {
+    const npeCases = [
+      `
+        public class Main {
+          public static void main(String[] args) {
+            Integer x = null;
+            switch (x) {
+              case 1 -> System.out.println("one");
+              default -> System.out.println("def");
+            }
+          }
         }
+      `,
+      `
+        public class Main {
+          public static void main(String[] args) {
+            Integer x = null;
+            int y = true ? x : 0;
+            System.out.println(y);
+          }
+        }
+      `,
+    ];
+
+    for (const src of npeCases) {
+      const vmRes = compileAndRunJavaWithStdlib(src);
+      expect(vmRes.compiled, vmRes.stderr || JSON.stringify(vmRes.diagnostics)).toBe(true);
+      expect(vmRes.exitStatus).toBe("trap");
+      expect(vmRes.trap?.kind).toBe(VmTrapKind.NullPointerException);
+
+      if (oracle) {
+        const ref = await oracle.runCase({
+          files: [{ name: "Main.java", source: src }],
+          mainClass: "Main",
+        });
+        expect(ref.compiled, JSON.stringify(ref)).toBe(true);
+        expect(ref.exception).toContain("NullPointerException");
       }
-    `);
-    expect(res.compiled, JSON.stringify(res.diagnostics)).toBe(true);
-    expect(res.exitStatus).toBe("ok");
-    expect(res.stdout).toBe("user-al\n");
+    }
+  });
+
+  it("user-declared ArrayList, Server, and QueryResult opt out of coupled stdlib bundles cleanly", () => {
+    const cases = [
+      {
+        src: `
+          class ArrayList { String custom() { return "user-al"; } }
+          public class Main {
+            public static void main(String[] args) {
+              System.out.println(new ArrayList().custom());
+            }
+          }
+        `,
+        expected: "user-al\n",
+      },
+      {
+        src: `
+          class Server { String custom() { return "user-server"; } }
+          public class Main {
+            public static void main(String[] args) {
+              System.out.println(new Server().custom());
+            }
+          }
+        `,
+        expected: "user-server\n",
+      },
+      {
+        src: `
+          class QueryResult { String custom() { return "user-qr"; } }
+          public class Main {
+            public static void main(String[] args) {
+              System.out.println(new QueryResult().custom());
+            }
+          }
+        `,
+        expected: "user-qr\n",
+      },
+    ];
+    for (const tc of cases) {
+      const res = compileAndRunJavaWithStdlib(tc.src);
+      expect(res.compiled, res.stderr || JSON.stringify(res.diagnostics)).toBe(true);
+      expect(res.exitStatus, res.trap?.message).toBe("ok");
+      expect(res.stdout).toBe(tc.expected);
+    }
   });
 });
 
@@ -404,6 +554,30 @@ describe("NRW Q2 DatabaseConnector & QueryResult Bridge", () => {
     expect(report.compiled, JSON.stringify(report.diagnostics)).toBe(true);
     expect(report.passed).toBe(1);
     expect(report.failed).toBe(0);
+  });
+
+  it("swallows throwing databasePort.close() without crashing the VM", () => {
+    const throwingPort: JavaDatabasePort = {
+      executeStatement: () => ({ ok: true }),
+      close() {
+        throw new Error("Simulated close failure");
+      },
+    };
+    const res = compileAndRunJavaWithStdlib(
+      `
+      public class Main {
+        public static void main(String[] args) {
+          DatabaseConnector db = new DatabaseConnector("localhost", 0, "demo", "", "");
+          db.close();
+          System.out.println("closed-ok");
+        }
+      }
+      `,
+      { databasePort: throwingPort },
+    );
+    expect(res.compiled, res.stderr || JSON.stringify(res.diagnostics)).toBe(true);
+    expect(res.exitStatus, res.trap?.message).toBe("ok");
+    expect(res.stdout).toBe("closed-ok\n");
   });
 });
 
@@ -549,6 +723,77 @@ describe("NRW Q2 Client & Server Deterministic In-Memory Network Simulation", ()
     expect(res.compiled, JSON.stringify(res.diagnostics)).toBe(true);
     expect(res.exitStatus, res.trap?.message).toBe("ok");
     expect(res.stdout).toBe("srvCount=200 cliReplies=199\n");
+  });
+
+  it("clears leftover ping-pong events after maxEvents cap and skips delivery after closeConnection", () => {
+    const res = compileAndRunJavaWithStdlib(`
+      class StormServer extends Server {
+        boolean stormMode;
+        int afterCount;
+
+        public StormServer(int port) {
+          super(port);
+          this.stormMode = true;
+          this.afterCount = 0;
+        }
+
+        public void processNewConnection(String ip, int port) {}
+
+        public void processMessage(String ip, int port, String msg) {
+          if (this.stormMode) {
+            send(ip, port, "PONG");
+            send(ip, port, "PONG");
+          } else if (msg.equals("CLOSE_AFTER_SEND")) {
+            send(ip, port, "SHOULD_NOT_ARRIVE");
+            closeConnection(ip, port);
+          } else {
+            this.afterCount = this.afterCount + 1;
+            System.out.println("AFTER:" + msg);
+          }
+        }
+
+        public void processClosingConnection(String ip, int port) {}
+      }
+
+      class StormClient extends Client {
+        StormServer srv;
+        int postCloseMsgs;
+
+        public StormClient(StormServer srv, String ip, int port) {
+          super(ip, port);
+          this.srv = srv;
+          this.postCloseMsgs = 0;
+        }
+
+        public void processMessage(String msg) {
+          if (this.srv.stormMode) {
+            send("PING");
+          } else {
+            this.postCloseMsgs = this.postCloseMsgs + 1;
+            System.out.println("UNEXPECTED:" + msg);
+          }
+        }
+      }
+
+      public class Main {
+        public static void main(String[] args) {
+          StormServer s = new StormServer(9100);
+          StormClient c = new StormClient(s, "127.0.0.1", 9100);
+          // Trigger unbounded ping-pong storm that hits maxEvents cap
+          c.send("PING");
+          // Turn off storm mode: queue must be empty, so only CLEAN arrives
+          s.stormMode = false;
+          c.send("CLEAN");
+          // Enqueue server->client message and immediately closeConnection: client must NOT receive it
+          c.send("CLOSE_AFTER_SEND");
+          System.out.println("done=" + s.afterCount + ":" + c.postCloseMsgs + ":" + c.isConnected());
+        }
+      }
+    `, { stepBudget: 25_000_000 });
+
+    expect(res.compiled, res.stderr || JSON.stringify(res.diagnostics)).toBe(true);
+    expect(res.exitStatus, res.trap?.message).toBe("ok");
+    expect(res.stdout).toBe("AFTER:CLEAN\ndone=1:0:false\n");
   });
 });
 

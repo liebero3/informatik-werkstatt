@@ -149,12 +149,13 @@ export function getDatabaseStdlibSources(
   userFiles: readonly SourceFileInput[] = [],
 ): readonly SourceFileInput[] {
   const userDeclared = extractDeclaredTypeNames(userFiles);
-  const out: SourceFileInput[] = [];
-  if (!userDeclared.has("QueryResult")) {
-    out.push({ uri: "stdlib:///nrw/QueryResult.java", source: NRW_QUERY_RESULT_SOURCE });
+  // Coupled bundle: if the user declares QueryResult or DatabaseConnector,
+  // omit the entire db-bridge bundle to prevent partial-override collisions.
+  if (userDeclared.has("QueryResult") || userDeclared.has("DatabaseConnector")) {
+    return [];
   }
-  if (!userDeclared.has("DatabaseConnector")) {
-    out.push({ uri: "stdlib:///nrw/DatabaseConnector.java", source: NRW_DATABASE_CONNECTOR_SOURCE });
-  }
-  return out;
+  return [
+    { uri: "stdlib:///nrw/QueryResult.java", source: NRW_QUERY_RESULT_SOURCE },
+    { uri: "stdlib:///nrw/DatabaseConnector.java", source: NRW_DATABASE_CONNECTOR_SOURCE },
+  ];
 }

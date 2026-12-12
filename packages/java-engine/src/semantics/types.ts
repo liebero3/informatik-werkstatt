@@ -231,12 +231,12 @@ export function isAssignable(
   if (isAssignableStrict(target, source, isSubtype)) {
     return true;
   }
-  // JLS §5.1.7 / §5.1.8: Boxing (`int` -> `Integer`) & unboxing (`Integer` -> `int`/`long`/`double`)
+  // JLS §5.1.7 / §5.1.8: Boxing (`int` -> `Integer` / `Object`) & unboxing (`Integer` -> `int`/`long`/`double`)
   if (
     source.kind === "primitive" &&
     source.name === "int" &&
     target.kind === "class" &&
-    target.name === "Integer"
+    (target.name === "Integer" || target.name === "Object")
   ) {
     return true;
   }

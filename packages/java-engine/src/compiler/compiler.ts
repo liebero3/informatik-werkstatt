@@ -32,6 +32,7 @@ import {
   TYPE_DOUBLE,
   TYPE_INT,
   TYPE_LONG,
+  TYPE_OBJECT,
   TYPE_STRING,
   TYPE_VOID,
   typeToString,
@@ -1373,7 +1374,12 @@ class JavaBytecodeCompiler {
 
     const switchSaved = regs.currentTop;
     const selReg = regs.allocTemp();
-    const selType = this.compileExpression(fb, regs, selector, selReg);
+    const rawSelType = this.compileExpression(fb, regs, selector, selReg);
+    let selType = rawSelType;
+    if (isIntegerType(rawSelType)) {
+      this.emitConvert(fb, regs, selReg, selReg, rawSelType, TYPE_INT);
+      selType = TYPE_INT;
+    }
 
     const rules = switchBlock.children().filter((c) => c.kind === SyntaxKind.SwitchRule);
     const endLabel = fb.createLabel();
@@ -1543,7 +1549,8 @@ class JavaBytecodeCompiler {
         const arrReg = regs.allocTemp();
         const idxReg = regs.allocTemp();
         const arrType = this.compileExpression(fb, regs, node.children()[0]!, arrReg);
-        this.compileExpression(fb, regs, node.children()[1]!, idxReg);
+        const idxType = this.compileExpression(fb, regs, node.children()[1]!, idxReg);
+        this.emitConvert(fb, regs, idxReg, idxReg, idxType, TYPE_INT);
         const elemType = arrType.kind === "array" ? arrType.element : exprType;
         this.emitArrayLoad(fb, dst, arrReg, idxReg, elemType);
         regs.restoreTop(saved);
@@ -1889,7 +1896,8 @@ class JavaBytecodeCompiler {
         fb.emitABC(OpCode.MOV, dst, win, 0);
       } else {
         const otherReg = regs.allocTemp();
-        this.compileExpression(fb, regs, argNodes[0]!, otherReg);
+        const otherType = this.compileExpression(fb, regs, argNodes[0]!, otherReg);
+        this.emitConvert(fb, regs, otherReg, otherReg, otherType, TYPE_OBJECT);
         const fnId = this.getOrCreateObjectVirtualDispatch("equals");
         const win = regs.allocWindow(2);
         fb.emitABC(OpCode.MOV, win, recvReg, 0);
@@ -2198,7 +2206,8 @@ class JavaBytecodeCompiler {
     const sizeRegs: number[] = [];
     for (const sNode of sizeNodes) {
       const sReg = regs.allocTemp();
-      this.compileExpression(fb, regs, sNode, sReg);
+      const sType = this.compileExpression(fb, regs, sNode, sReg);
+      this.emitConvert(fb, regs, sReg, sReg, sType, TYPE_INT);
       sizeRegs.push(sReg);
     }
     this.emitAllocMultiArray(fb, regs, dst, sizeRegs, 0, arrType);
@@ -2413,7 +2422,8 @@ class JavaBytecodeCompiler {
       const arrReg = regs.allocTemp();
       const idxReg = regs.allocTemp();
       const arrType = this.compileExpression(fb, regs, target.children()[0]!, arrReg);
-      this.compileExpression(fb, regs, target.children()[1]!, idxReg);
+      const idxType = this.compileExpression(fb, regs, target.children()[1]!, idxReg);
+      this.emitConvert(fb, regs, idxReg, idxReg, idxType, TYPE_INT);
       const elemType = arrType.kind === "array" ? arrType.element : targetType;
       this.emitArrayLoad(fb, oldVal, arrReg, idxReg, elemType);
       applyDelta();
@@ -2790,7 +2800,8 @@ class JavaBytecodeCompiler {
       const arrReg = regs.allocTemp();
       const idxReg = regs.allocTemp();
       const arrType = this.compileExpression(fb, regs, lhsNode.children()[0]!, arrReg);
-      this.compileExpression(fb, regs, lhsNode.children()[1]!, idxReg);
+      const idxType = this.compileExpression(fb, regs, lhsNode.children()[1]!, idxReg);
+      this.emitConvert(fb, regs, idxReg, idxReg, idxType, TYPE_INT);
       const elemType = arrType.kind === "array" ? arrType.element : lhsType;
 
       if (opTok.kind === TokenKind.Assign) {
@@ -2866,6 +2877,10 @@ class JavaBytecodeCompiler {
         fb.emitJmpIfNz(tagReg, trueLabel);
       } else if (targetType.name === "String") {
         this.emitLoadInt(fb, expReg, 1000 + STRING_CLASS_ID);
+        fb.emitABC(OpCode.ISUB, diffReg, tagReg, expReg);
+        fb.emitJmpIfZero(diffReg, trueLabel);
+      } else if (targetType.name === "Integer") {
+        this.emitLoadInt(fb, expReg, 1000 + INTEGER_CLASS_ID);
         fb.emitABC(OpCode.ISUB, diffReg, tagReg, expReg);
         fb.emitJmpIfZero(diffReg, trueLabel);
       } else {
@@ -2946,7 +2961,12 @@ class JavaBytecodeCompiler {
 
     const saved = regs.currentTop;
     const selReg = regs.allocTemp();
-    const selType = this.compileExpression(fb, regs, selector, selReg);
+    const rawSelType = this.compileExpression(fb, regs, selector, selReg);
+    let selType = rawSelType;
+    if (isIntegerType(rawSelType)) {
+      this.emitConvert(fb, regs, selReg, selReg, rawSelType, TYPE_INT);
+      selType = TYPE_INT;
+    }
 
     const rules = switchBlock.children().filter((c) => c.kind === SyntaxKind.SwitchRule);
     const endLabel = fb.createLabel();

@@ -2465,9 +2465,9 @@ class SemanticAnalyzer {
 
         // Fallback Object methods (`equals`, `toString`)
         if (methodName === "equals" && argTypes.length === 1) {
-          if (isVoidType(argTypes[0]!)) {
+          if (isVoidType(argTypes[0]!) || !isAssignable(TYPE_OBJECT, argTypes[0]!, (a, b) => this.isSubtype(a, b))) {
             this.diagnostics.push(
-              diagTypeMismatch(this.currentUri, argNodes[0]!.span, this.currentLineIndex, "Object", "void", argNodes[0]!.id),
+              diagTypeMismatch(this.currentUri, argNodes[0]!.span, this.currentLineIndex, "Object", typeToString(argTypes[0]!), argNodes[0]!.id),
             );
             return TYPE_ERROR;
           }
@@ -2944,7 +2944,10 @@ class SemanticAnalyzer {
       }
       return TYPE_STRING;
     }
-    if (!isNumericType(lhsType) || !isNumericType(rhsType)) {
+    if (
+      (!isNumericType(lhsType) && !isIntegerType(lhsType)) ||
+      (!isNumericType(rhsType) && !isIntegerType(rhsType))
+    ) {
       this.diagnostics.push(
         diagTypeMismatch(
           this.currentUri,
@@ -3003,7 +3006,12 @@ class SemanticAnalyzer {
     if (isErrorType(t1)) return t2;
     if (isErrorType(t2)) return t1;
     if (typesEqual(t1, t2)) return t1;
-    if (isNumericType(t1) && isNumericType(t2)) return binaryNumericPromotion(t1, t2);
+    if (
+      (isNumericType(t1) || isIntegerType(t1)) &&
+      (isNumericType(t2) || isIntegerType(t2))
+    ) {
+      return binaryNumericPromotion(t1, t2);
+    }
     if (t1.kind === "null") return t2;
     if (t2.kind === "null") return t1;
     if (isAssignable(t1, t2, (a, b) => this.isSubtype(a, b))) return t1;

@@ -167,15 +167,15 @@ export const NRW_NET_HUB_SOURCE = `class $OideNetHub {
       qHead = qHead + 1;
       processed = processed + 1;
       if (k == 0) {
-        if (s != null) {
+        if (s != null && s.isOpen() && c != null && c.isConnected()) {
           s.processNewConnection(ipAddr, p);
         }
       } else if (k == 1) {
-        if (s != null) {
+        if (s != null && s.isOpen() && c != null && c.isConnected()) {
           s.processMessage(ipAddr, p, m);
         }
       } else if (k == 2) {
-        if (c != null && c.isConnected()) {
+        if (s != null && s.isOpen() && c != null && c.isConnected()) {
           c.processMessage(m);
         }
       } else if (k == 3) {
@@ -184,10 +184,16 @@ export const NRW_NET_HUB_SOURCE = `class $OideNetHub {
         }
       }
     }
-    if (qHead >= qTail) {
-      qHead = 0;
-      qTail = 0;
+    // Always clear any remaining queued events (e.g. when maxEvents cap is hit)
+    // so leftover ping-pong traffic never leaks into subsequent send() calls.
+    for (int i = qHead; i < qTail; i++) {
+      evServer[i] = null;
+      evClient[i] = null;
+      evIp[i] = null;
+      evMsg[i] = null;
     }
+    qHead = 0;
+    qTail = 0;
     dispatching = false;
   }
 }
@@ -395,17 +401,18 @@ export function getNetStdlibSources(
   userFiles: readonly SourceFileInput[] = [],
 ): readonly SourceFileInput[] {
   const userDeclared = extractDeclaredTypeNames(userFiles);
-  const needServer = !userDeclared.has("Server");
-  const needClient = !userDeclared.has("Client");
-  const out: SourceFileInput[] = [];
-  if (needServer || needClient) {
-    out.push({ uri: "stdlib:///nrw/$OideNetHub.java", source: NRW_NET_HUB_SOURCE });
+  // Coupled bundle: if the user declares any of Server, Client, or $OideNetHub,
+  // omit the entire net-bridge bundle to avoid partial-override type collisions.
+  if (
+    userDeclared.has("Server") ||
+    userDeclared.has("Client") ||
+    userDeclared.has("$OideNetHub")
+  ) {
+    return [];
   }
-  if (needServer) {
-    out.push({ uri: "stdlib:///nrw/Server.java", source: NRW_SERVER_SOURCE });
-  }
-  if (needClient) {
-    out.push({ uri: "stdlib:///nrw/Client.java", source: NRW_CLIENT_SOURCE });
-  }
-  return out;
+  return [
+    { uri: "stdlib:///nrw/$OideNetHub.java", source: NRW_NET_HUB_SOURCE },
+    { uri: "stdlib:///nrw/Server.java", source: NRW_SERVER_SOURCE },
+    { uri: "stdlib:///nrw/Client.java", source: NRW_CLIENT_SOURCE },
+  ];
 }
