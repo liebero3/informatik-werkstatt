@@ -120,6 +120,17 @@ export function validateWorkspaceFilePath(
   };
 }
 
+function isHiddenTestConventionPath(filePath: string): boolean {
+  const segments = filePath.toLowerCase().split("/");
+  return segments.some(
+    (s) =>
+      s === "hidden_tests" ||
+      s === "hidden-tests" ||
+      s === ".hidden-tests" ||
+      s === "__hidden_tests__",
+  );
+}
+
 function hasPathHierarchyConflict(
   candidatePath: string,
   existingPaths: Iterable<string>,
@@ -1407,7 +1418,10 @@ export function registerWorkspaceRoutes(
         }
         const files = db
           .prepare(
-            "SELECT path, content_text FROM workspace_files WHERE workspace_id = ? AND is_folder = 0 ORDER BY path ASC",
+            `SELECT path, content_text
+               FROM workspace_files
+              WHERE workspace_id = ? AND is_folder = 0 AND is_hidden_test = 0
+              ORDER BY path ASC`,
           )
           .all(wsId) as Array<{ path: string; content_text: string }>;
         return { ws, files };
@@ -2576,7 +2590,11 @@ export function registerWorkspaceRoutes(
       }
 
       const sortedPaths = [...commitFiles.keys()]
-        .filter((p) => !hiddenPathSet.has(p))
+        .filter(
+          (p) =>
+            allowHidden ||
+            (!hiddenPathSet.has(p) && !isHiddenTestConventionPath(p)),
+        )
         .sort((a, b) => a.localeCompare(b));
 
       const files = sortedPaths.map((p) =>
@@ -2607,6 +2625,7 @@ export function registerWorkspaceRoutes(
           400: ApiErrorSchema,
           403: ApiErrorSchema,
           404: ApiErrorSchema,
+          409: ApiErrorSchema,
           423: ApiErrorSchema,
         },
       },
@@ -2628,7 +2647,7 @@ export function registerWorkspaceRoutes(
         const ws = db
           .prepare(
             `SELECT w.id, w.owner_id, u.school_id AS owner_school_id, w.course_id,
-                    w.is_readonly, w.showcase_opt_out,
+                    w.is_readonly, w.showcase_opt_out, w.dirty_seq,
                     ea.state AS exam_attempt_state
                FROM workspaces w
                JOIN users u ON u.id = w.owner_id
@@ -2643,6 +2662,7 @@ export function registerWorkspaceRoutes(
               course_id: number | null;
               is_readonly: number;
               showcase_opt_out: number;
+              dirty_seq: number;
               exam_attempt_state: string | null;
             }
           | undefined;
@@ -2660,11 +2680,12 @@ export function registerWorkspaceRoutes(
         if (snap === undefined) {
           return { status: "snap_not_found" as const, ws };
         }
+        // Only include non-hidden files in pre_restore safety snapshots so hidden tests are never leaked into history.
         const currentFiles = db
           .prepare(
             `SELECT path, content_text
                FROM workspace_files
-              WHERE workspace_id = ? AND is_folder = 0
+              WHERE workspace_id = ? AND is_folder = 0 AND is_hidden_test = 0
               ORDER BY path ASC`,
           )
           .all(wsId) as Array<{ path: string; content_text: string }>;
@@ -2719,6 +2740,8 @@ export function registerWorkspaceRoutes(
         });
       }
 
+      const allowHidden = canAccessHiddenFiles(dbManager, preflight.ws, principal);
+
       const restoredEntries: Array<{
         readonly path: string;
         readonly name: string;
@@ -2728,9 +2751,18 @@ export function registerWorkspaceRoutes(
       }> = [];
 
       for (const [filePath, buf] of targetCommitFiles.entries()) {
+        if (!allowHidden && isHiddenTestConventionPath(filePath)) {
+          continue;
+        }
         const validated = validateWorkspaceFilePath(filePath);
         if (!validated.ok || isBinaryBuffer(buf)) {
           continue;
+        }
+        if (buf.byteLength > MAX_INITIAL_FILE_BYTES) {
+          return reply.code(400).send({
+            code: "file_too_large",
+            message: `Snapshot file '${validated.path}' exceeds maximum restorable size of ${MAX_INITIAL_FILE_BYTES} bytes`,
+          });
         }
         const content = buf.toString("utf8");
         restoredEntries.push({
@@ -2763,12 +2795,16 @@ export function registerWorkspaceRoutes(
         author: { kind: authorKind, userId },
       });
 
-      const allowHidden = canAccessHiddenFiles(dbManager, preflight.ws, principal);
+      const preflightDirtySeq = preflight.ws.dirty_seq;
 
       type RestoreTxResult =
         | { readonly kind: "ws_not_found" }
         | { readonly kind: "exam_frozen" }
         | { readonly kind: "readonly" }
+        | { readonly kind: "concurrent_modification" }
+        | { readonly kind: "path_conflict" }
+        | { readonly kind: "empty_restore" }
+        | { readonly kind: "max_files" }
         | {
             readonly kind: "restored";
             readonly safetySnapshotId: number;
@@ -2779,7 +2815,7 @@ export function registerWorkspaceRoutes(
       const txResult: RestoreTxResult = dbManager.writeTx((db) => {
         const ws = db
           .prepare(
-            `SELECT w.course_id, w.is_readonly, w.showcase_opt_out,
+            `SELECT w.course_id, w.is_readonly, w.showcase_opt_out, w.dirty_seq,
                     ea.state AS exam_attempt_state
                FROM workspaces w
                LEFT JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
@@ -2790,6 +2826,7 @@ export function registerWorkspaceRoutes(
               course_id: number | null;
               is_readonly: number;
               showcase_opt_out: number;
+              dirty_seq: number;
               exam_attempt_state: string | null;
             }
           | undefined;
@@ -2804,6 +2841,58 @@ export function registerWorkspaceRoutes(
         }
         if (ws.is_readonly === 1) {
           return { kind: "readonly" };
+        }
+        // Guard against concurrent edits between safety-snapshot preflight and writeTx!
+        if (ws.dirty_seq !== preflightDirtySeq) {
+          return { kind: "concurrent_modification" };
+        }
+
+        const existingFiles = db
+          .prepare(
+            `SELECT id, path, is_locked, is_hidden_test, sorting_order, version
+               FROM workspace_files
+              WHERE workspace_id = ? AND is_folder = 0`,
+          )
+          .all(wsId) as Array<{
+          id: number;
+          path: string;
+          is_locked: number;
+          is_hidden_test: number;
+          sorting_order: number;
+          version: number;
+        }>;
+
+        const existingByPath = new Map(existingFiles.map((f) => [f.path, f]));
+        const protectedPaths = new Set<string>();
+        let preservedVisibleCount = 0;
+        for (const f of existingFiles) {
+          if (!allowHidden && (f.is_hidden_test === 1 || f.is_locked === 1)) {
+            protectedPaths.add(f.path);
+            if (f.is_hidden_test === 0) {
+              preservedVisibleCount += 1;
+            }
+          }
+        }
+
+        // Validate candidate restored paths against protected paths and workspace bounds BEFORE mutating!
+        const candidateEntries: typeof restoredEntries = [];
+        const acceptedPaths = new Set<string>(protectedPaths);
+        for (const entry of restoredEntries) {
+          if (protectedPaths.has(entry.path)) {
+            continue;
+          }
+          if (hasPathHierarchyConflict(entry.path, acceptedPaths)) {
+            return { kind: "path_conflict" };
+          }
+          acceptedPaths.add(entry.path);
+          candidateEntries.push(entry);
+        }
+
+        if (preservedVisibleCount + candidateEntries.length < 1) {
+          return { kind: "empty_restore" };
+        }
+        if (protectedPaths.size + candidateEntries.length > MAX_WORKSPACE_FILES) {
+          return { kind: "max_files" };
         }
 
         // Record the pre-restore safety snapshot in SQLite.
@@ -2833,29 +2922,6 @@ export function registerWorkspaceRoutes(
           safetySnapshotId = existing.id;
         } else {
           safetySnapshotId = Number(safetyInsert.lastInsertRowid);
-        }
-
-        const existingFiles = db
-          .prepare(
-            `SELECT id, path, is_locked, is_hidden_test, sorting_order, version
-               FROM workspace_files
-              WHERE workspace_id = ? AND is_folder = 0`,
-          )
-          .all(wsId) as Array<{
-          id: number;
-          path: string;
-          is_locked: number;
-          is_hidden_test: number;
-          sorting_order: number;
-          version: number;
-        }>;
-
-        const existingByPath = new Map(existingFiles.map((f) => [f.path, f]));
-        const protectedPaths = new Set<string>();
-        for (const f of existingFiles) {
-          if (!allowHidden && (f.is_hidden_test === 1 || f.is_locked === 1)) {
-            protectedPaths.add(f.path);
-          }
         }
 
         const targetPathSet = new Set<string>();
@@ -2888,10 +2954,7 @@ export function registerWorkspaceRoutes(
           "DELETE FROM workspace_files WHERE id = ? AND workspace_id = ?",
         );
 
-        for (const entry of restoredEntries) {
-          if (protectedPaths.has(entry.path)) {
-            continue;
-          }
+        for (const entry of candidateEntries) {
           targetPathSet.add(entry.path);
           if (checkBeamerOptOut(entry.content)) {
             anyOptOut = true;
@@ -2970,6 +3033,32 @@ export function registerWorkspaceRoutes(
         return reply.code(423).send({
           code: "workspace_readonly",
           message: "Workspace is read-only",
+        });
+      }
+      if (txResult.kind === "concurrent_modification") {
+        return reply.code(409).send({
+          code: "workspace_modified",
+          message: "Workspace was modified concurrently; please retry restore",
+        });
+      }
+      if (txResult.kind === "path_conflict") {
+        return reply.code(409).send({
+          code: "file_path_conflict",
+          message:
+            "Snapshot contains a file path that conflicts with a protected file",
+        });
+      }
+      if (txResult.kind === "empty_restore") {
+        return reply.code(400).send({
+          code: "empty_restore",
+          message:
+            "Cannot restore a snapshot that leaves the workspace without visible files",
+        });
+      }
+      if (txResult.kind === "max_files") {
+        return reply.code(400).send({
+          code: "max_files_exceeded",
+          message: `Restoring this snapshot would exceed the maximum of ${MAX_WORKSPACE_FILES} files`,
         });
       }
 

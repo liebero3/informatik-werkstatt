@@ -715,4 +715,474 @@ describe("Multi-File Workspace CRUD & Snapshot History/Restore", () => {
       "class Main { int step = 999; /* broken */ }",
     );
   });
+
+  it("blocks cross-workspace snapshot IDOR (404) on detail and restore", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const { headers } = await loginAs(backend, "student-cross-ws", "student");
+
+    const ws1 = (
+      await backend.app.inject({
+        method: "POST",
+        url: "/api/v2/workspaces",
+        headers,
+        payload: {
+          title: "WS 1",
+          moduleKind: "java",
+          files: [{ path: "A.java", content: "class A {}" }],
+        },
+      })
+    ).json() as { id: string };
+
+    const ws2 = (
+      await backend.app.inject({
+        method: "POST",
+        url: "/api/v2/workspaces",
+        headers,
+        payload: {
+          title: "WS 2",
+          moduleKind: "java",
+          files: [{ path: "B.java", content: "class B {}" }],
+        },
+      })
+    ).json() as { id: string };
+
+    const snapWs1 = (
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/workspaces/${ws1.id}/snapshots`,
+        headers,
+        payload: { message: "WS1 snap" },
+      })
+    ).json() as { id: string };
+
+    const crossDetail = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/workspaces/${ws2.id}/snapshots/${snapWs1.id}`,
+      headers,
+    });
+    expect(crossDetail.statusCode).toBe(404);
+
+    const crossRestore = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/workspaces/${ws2.id}/snapshots/${snapWs1.id}/restore`,
+      headers,
+    });
+    expect(crossRestore.statusCode).toBe(404);
+  });
+
+  it("never commits hidden tests into snapshots and preserves is_locked & is_hidden_test files across restore", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const { headers } = await loginAs(backend, "student-protected", "student");
+
+    const ws = (
+      await backend.app.inject({
+        method: "POST",
+        url: "/api/v2/workspaces",
+        headers,
+        payload: {
+          title: "Protected Restore WS",
+          moduleKind: "java",
+          files: [
+            { path: "Main.java", content: "class Main { int v = 1; }" },
+            { path: "Starter.java", content: "class Starter { /* v1 */ }" },
+          ],
+        },
+      })
+    ).json() as {
+      id: string;
+      files: Array<{ id: string; path: string }>;
+    };
+    const mainId = ws.files.find((f) => f.path === "Main.java")!.id;
+    const starterId = ws.files.find((f) => f.path === "Starter.java")!.id;
+
+    // Add hidden test file and lock Starter.java.
+    const hiddenId = backend.dbManager.writeTx((db) => {
+      db.prepare("UPDATE workspace_files SET is_locked = 1 WHERE id = ?").run(
+        Number(starterId),
+      );
+      const res = db
+        .prepare(
+          `INSERT INTO workspace_files (
+             workspace_id, path, name, sorting_order, content_text,
+             content_sha256, size_bytes, is_hidden_test
+           ) VALUES (?, 'SecretGraderTest.java', 'SecretGraderTest.java', 99, 'class SecretGraderTest {}', ?, 25, 1)`,
+        )
+        .run(Number(ws.id), "b".repeat(64));
+      return Number(res.lastInsertRowid);
+    });
+
+    // Take manual snapshot -> must exclude hidden test from both git tree AND fileCount!
+    const snapRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/workspaces/${ws.id}/snapshots`,
+      headers,
+      payload: { message: "v1" },
+    });
+    expect(snapRes.statusCode).toBe(201);
+    const snap = snapRes.json() as { id: string; oid: string };
+
+    const listRes = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/workspaces/${ws.id}/snapshots`,
+      headers,
+    });
+    expect(listRes.statusCode).toBe(200);
+    expect(listRes.json().snapshots[0].fileCount).toBe(2);
+
+    // Even if the hidden test file is later renamed or removed in DB, it MUST NOT appear in the snapshot!
+    backend.dbManager.writeTx((db) => {
+      db.prepare("UPDATE workspace_files SET content_text = 'class Starter { /* teacher updated */ }' WHERE id = ?").run(
+        Number(starterId),
+      );
+      db.prepare("DELETE FROM workspace_files WHERE id = ?").run(hiddenId);
+    });
+
+    const detailAfterDelete = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/workspaces/${ws.id}/snapshots/${snap.id}`,
+      headers,
+    });
+    expect(detailAfterDelete.statusCode).toBe(200);
+    const detailPaths = (
+      detailAfterDelete.json() as { files: Array<{ path: string }> }
+    ).files.map((f) => f.path);
+    expect(detailPaths).toEqual(["Main.java", "Starter.java"]);
+
+    // Re-insert hidden test file, modify Main.java, and restore v1.
+    backend.dbManager.writeTx((db) => {
+      db.prepare(
+        `INSERT INTO workspace_files (
+           workspace_id, path, name, sorting_order, content_text,
+           content_sha256, size_bytes, is_hidden_test
+         ) VALUES (?, 'SecretGraderTest.java', 'SecretGraderTest.java', 99, 'class SecretGraderTest { int secret = 42; }', ?, 43, 1)`,
+      ).run(Number(ws.id), "c".repeat(64));
+    });
+
+    expect(
+      (
+        await backend.app.inject({
+          method: "PUT",
+          url: `/api/v2/workspaces/${ws.id}/files/${mainId}`,
+          headers,
+          payload: {
+            content: "class Main { int v = 99; }",
+            expectedVersion: 1,
+            clientSessionId: "s-prot",
+            clientSeq: 1,
+          },
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    const restoreRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/workspaces/${ws.id}/snapshots/${snap.id}/restore`,
+      headers,
+    });
+    expect(restoreRes.statusCode).toBe(200);
+
+    // Verify Main.java restored to v1, locked Starter.java preserved untouched, hidden test preserved untouched!
+    const dbFiles = backend.dbManager.read((db) => {
+      return db
+        .prepare(
+          "SELECT path, content_text, is_locked, is_hidden_test FROM workspace_files WHERE workspace_id = ? ORDER BY path ASC",
+        )
+        .all(Number(ws.id)) as Array<{
+        path: string;
+        content_text: string;
+        is_locked: number;
+        is_hidden_test: number;
+      }>;
+    });
+    const byPath = new Map(dbFiles.map((f) => [f.path, f]));
+    expect(byPath.get("Main.java")?.content_text).toBe("class Main { int v = 1; }");
+    expect(byPath.get("Starter.java")?.content_text).toBe(
+      "class Starter { /* teacher updated */ }",
+    );
+    expect(byPath.get("Starter.java")?.is_locked).toBe(1);
+    expect(byPath.get("SecretGraderTest.java")?.content_text).toBe(
+      "class SecretGraderTest { int secret = 42; }",
+    );
+    expect(byPath.get("SecretGraderTest.java")?.is_hidden_test).toBe(1);
+  });
+
+  it("rejects restore with 409 when a restored path conflicts hierarchically with a protected file", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const { headers } = await loginAs(backend, "student-hier", "student");
+
+    const ws = (
+      await backend.app.inject({
+        method: "POST",
+        url: "/api/v2/workspaces",
+        headers,
+        payload: {
+          title: "Hierarchy Guard WS",
+          moduleKind: "java",
+          files: [
+            { path: "Main.java", content: "class Main {}" },
+            { path: "tests", content: "plain file named tests" },
+          ],
+        },
+      })
+    ).json() as { id: string; files: Array<{ id: string; path: string }> };
+
+    const snap = (
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/workspaces/${ws.id}/snapshots`,
+        headers,
+        payload: { message: "Has file named tests" },
+      })
+    ).json() as { id: string };
+
+    // Delete file 'tests' and add protected hidden test 'tests/SecretTest.java'.
+    const testsFileId = ws.files.find((f) => f.path === "tests")!.id;
+    expect(
+      (
+        await backend.app.inject({
+          method: "DELETE",
+          url: `/api/v2/workspaces/${ws.id}/files/${testsFileId}`,
+          headers,
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    backend.dbManager.writeTx((db) => {
+      db.prepare(
+        `INSERT INTO workspace_files (
+           workspace_id, path, name, sorting_order, content_text,
+           content_sha256, size_bytes, is_hidden_test
+         ) VALUES (?, 'tests/SecretTest.java', 'SecretTest.java', 50, 'class SecretTest {}', ?, 19, 1)`,
+      ).run(Number(ws.id), "d".repeat(64));
+    });
+
+    const restoreRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/workspaces/${ws.id}/snapshots/${snap.id}/restore`,
+      headers,
+    });
+    expect(restoreRes.statusCode).toBe(409);
+    expect(restoreRes.json().code).toBe("file_path_conflict");
+  });
+
+  it("handles binary and oversized (> 256 KiB) snapshot blobs safely on detail and rejects oversized restore", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const { headers } = await loginAs(backend, "student-blobs", "student");
+
+    const ws = (
+      await backend.app.inject({
+        method: "POST",
+        url: "/api/v2/workspaces",
+        headers,
+        payload: {
+          title: "Blob Bounds WS",
+          moduleKind: "java",
+          files: [{ path: "Main.java", content: "class Main {}" }],
+        },
+      })
+    ).json() as { id: string };
+
+    const hugeContent = "A".repeat(256 * 1024 + 512);
+    const binaryContent = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02]);
+
+    const commit = await backend.gitStore.commitSnapshot({
+      workspaceId: Number(ws.id),
+      ref: "refs/oide/manual",
+      files: new Map<string, string | Buffer>([
+        ["Main.java", "class Main {}"],
+        ["Huge.txt", hugeContent],
+        ["sprite.png", binaryContent],
+      ]),
+      message: "Binary and huge blob snapshot",
+      author: { kind: "system" },
+    });
+
+    const snapId = backend.dbManager.writeTx((db) => {
+      const res = db
+        .prepare(
+          `INSERT INTO snapshots (
+             workspace_id, ref, oid, parent_oid, tree_oid, reason, message,
+             changed_files, resolved_issues_json, created_at
+           ) VALUES (?, 'refs/oide/manual', ?, ?, ?, 'manual', 'Binary and huge blob snapshot', 3, '[]', strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
+        )
+        .run(Number(ws.id), commit.oid, commit.parentOid, commit.treeOid);
+      return String(res.lastInsertRowid);
+    });
+
+    // GET snapshot detail returns clean truncation & binary flags.
+    const detailRes = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/workspaces/${ws.id}/snapshots/${snapId}`,
+      headers,
+    });
+    expect(detailRes.statusCode).toBe(200);
+    const files = (
+      detailRes.json() as {
+        files: Array<{
+          path: string;
+          content: string;
+          sizeBytes: number;
+          truncated?: boolean;
+          isBinary?: boolean;
+        }>;
+      }
+    ).files;
+    const huge = files.find((f) => f.path === "Huge.txt")!;
+    expect(huge.truncated).toBe(true);
+    expect(huge.isBinary).toBeUndefined();
+    expect(huge.sizeBytes).toBe(256 * 1024 + 512);
+    expect(Buffer.byteLength(huge.content, "utf8")).toBe(256 * 1024);
+
+    const bin = files.find((f) => f.path === "sprite.png")!;
+    expect(bin.isBinary).toBe(true);
+    expect(bin.truncated).toBe(true);
+    expect(bin.content).toBe("");
+    expect(bin.sizeBytes).toBe(binaryContent.byteLength);
+
+    // POST restore rejects oversized text blob cleanly with 400.
+    const restoreRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/workspaces/${ws.id}/snapshots/${snapId}/restore`,
+      headers,
+    });
+    expect(restoreRes.statusCode).toBe(400);
+    expect(restoreRes.json().code).toBe("file_too_large");
+  });
+
+  it("enforces is_readonly (423) and cookie CSRF (403) on PATCH, DELETE, and snapshot restore", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const owner = await loginAs(backend, "student-ro-csrf", "student");
+
+    const ws = (
+      await backend.app.inject({
+        method: "POST",
+        url: "/api/v2/workspaces",
+        headers: owner.headers,
+        payload: {
+          title: "Readonly & CSRF WS",
+          moduleKind: "java",
+          files: [
+            { path: "Main.java", content: "class Main {}" },
+            { path: "Util.java", content: "class Util {}" },
+          ],
+        },
+      })
+    ).json() as { id: string; files: Array<{ id: string; path: string }> };
+    const utilId = ws.files.find((f) => f.path === "Util.java")!.id;
+
+    const snap = (
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/workspaces/${ws.id}/snapshots`,
+        headers: owner.headers,
+        payload: { message: "Initial" },
+      })
+    ).json() as { id: string };
+
+    // Cookie auth without CSRF token -> 403 on PATCH, DELETE, and restore.
+    const cookieHeaders = {
+      host: "localhost",
+      cookie: `__Host-oide_sid=${owner.token}`,
+    };
+
+    expect(
+      (
+        await backend.app.inject({
+          method: "PATCH",
+          url: `/api/v2/workspaces/${ws.id}/files/${utilId}`,
+          headers: cookieHeaders,
+          payload: { path: "Util2.java" },
+        })
+      ).statusCode,
+    ).toBe(403);
+
+    expect(
+      (
+        await backend.app.inject({
+          method: "DELETE",
+          url: `/api/v2/workspaces/${ws.id}/files/${utilId}`,
+          headers: cookieHeaders,
+        })
+      ).statusCode,
+    ).toBe(403);
+
+    expect(
+      (
+        await backend.app.inject({
+          method: "POST",
+          url: `/api/v2/workspaces/${ws.id}/snapshots/${snap.id}/restore`,
+          headers: cookieHeaders,
+        })
+      ).statusCode,
+    ).toBe(403);
+
+    // Set workspace is_readonly = 1 -> 423 on POST, PATCH, DELETE, and restore!
+    backend.dbManager.writeTx((db) => {
+      db.prepare("UPDATE workspaces SET is_readonly = 1 WHERE id = ?").run(
+        Number(ws.id),
+      );
+    });
+
+    expect(
+      (
+        await backend.app.inject({
+          method: "POST",
+          url: `/api/v2/workspaces/${ws.id}/files`,
+          headers: owner.headers,
+          payload: { path: "New.java", content: "" },
+        })
+      ).statusCode,
+    ).toBe(423);
+
+    expect(
+      (
+        await backend.app.inject({
+          method: "PATCH",
+          url: `/api/v2/workspaces/${ws.id}/files/${utilId}`,
+          headers: owner.headers,
+          payload: { path: "Util2.java" },
+        })
+      ).statusCode,
+    ).toBe(423);
+
+    expect(
+      (
+        await backend.app.inject({
+          method: "DELETE",
+          url: `/api/v2/workspaces/${ws.id}/files/${utilId}`,
+          headers: owner.headers,
+        })
+      ).statusCode,
+    ).toBe(423);
+
+    expect(
+      (
+        await backend.app.inject({
+          method: "POST",
+          url: `/api/v2/workspaces/${ws.id}/snapshots/${snap.id}/restore`,
+          headers: owner.headers,
+        })
+      ).statusCode,
+    ).toBe(423);
+  });
 });
