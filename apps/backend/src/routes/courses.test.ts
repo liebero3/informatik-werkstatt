@@ -649,5 +649,70 @@ describe("SpeedGrader 2.0 Course Submissions & Feedback Routes", () => {
     };
     expect(revisedA.latestItem?.status).toBe("needs_revision");
     expect(revisedA.upcomingDue[0]?.status).toBe("needs_revision");
+
+    // Draft and archived assignments with due dates MUST be hidden from students in home-summary
+    const draftAssignRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/courses/${course.id}/assignments`,
+      headers: teacherHeaders,
+      payload: {
+        slug: "q1-home/draft-exam",
+        title: "Geheimer Klausur-Entwurf",
+        moduleKind: "sql",
+        dueAt: "2026-12-15T18:00:00.000Z",
+      },
+    });
+    expect(draftAssignRes.statusCode).toBe(201);
+    const draftAssign = draftAssignRes.json() as { id: string };
+
+    const archivedAssignRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/courses/${course.id}/assignments`,
+      headers: teacherHeaders,
+      payload: {
+        slug: "q1-home/old-task",
+        title: "Archivierte Aufgabe",
+        moduleKind: "sql",
+        dueAt: "2026-12-16T18:00:00.000Z",
+      },
+    });
+    expect(archivedAssignRes.statusCode).toBe(201);
+    const archivedAssign = archivedAssignRes.json() as { id: string };
+
+    backend.dbManager.writeTx((db) => {
+      db.prepare("UPDATE assignments SET visibility = 'draft' WHERE id = ?").run(
+        Number(draftAssign.id),
+      );
+      db.prepare("UPDATE assignments SET visibility = 'archived' WHERE id = ?").run(
+        Number(archivedAssign.id),
+      );
+    });
+
+    const studentFilteredRes = await backend.app.inject({
+      method: "GET",
+      url: "/api/v2/courses/home-summary",
+      headers: studentAHeaders,
+    });
+    expect(studentFilteredRes.statusCode).toBe(200);
+    const studentFiltered = studentFilteredRes.json() as {
+      upcomingDue: Array<{ assignmentId: string; assignmentTitle: string }>;
+    };
+    expect(studentFiltered.upcomingDue.map((d) => d.assignmentId)).toEqual([assignment.id]);
+
+    // Course teacher still sees draft and archived assignments in home-summary
+    const teacherRes = await backend.app.inject({
+      method: "GET",
+      url: "/api/v2/courses/home-summary",
+      headers: teacherHeaders,
+    });
+    expect(teacherRes.statusCode).toBe(200);
+    const teacherBody = teacherRes.json() as {
+      upcomingDue: Array<{ assignmentId: string }>;
+    };
+    expect(teacherBody.upcomingDue.map((d) => d.assignmentId)).toEqual([
+      draftAssign.id,
+      archivedAssign.id,
+      assignment.id,
+    ]);
   });
 });

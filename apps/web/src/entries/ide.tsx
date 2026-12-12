@@ -516,6 +516,10 @@ function IdeApp() {
   const coursesReqSeqRef = useRef<number>(0);
   const assignmentsReqSeqRef = useRef<number>(0);
   const homeSummaryReqSeqRef = useRef<number>(0);
+  const coursesAbortRef = useRef<AbortController | null>(null);
+  const assignmentsAbortRef = useRef<AbortController | null>(null);
+  const homeSummaryAbortRef = useRef<AbortController | null>(null);
+  const loggingOutRef = useRef<boolean>(false);
   const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceDetail | null>(null);
   const [workspaceFiles, setWorkspaceFiles] = useState<readonly WorkspaceFile[]>([]);
   const [activeFileId, setActiveFileId] = useState<string | null>(null);
@@ -592,6 +596,8 @@ function IdeApp() {
   const [glossaryOpen, setGlossaryOpen] = useState<boolean>(false);
   const [practiceOpen, setPracticeOpen] = useState<boolean>(false);
   const [practiceCatalog, setPracticeCatalog] = useState<typeof PracticeCatalogModule | null>(null);
+  const [practiceCatalogError, setPracticeCatalogError] = useState<string | null>(null);
+  const [practiceCatalogRetryTick, setPracticeCatalogRetryTick] = useState<number>(0);
   const [primmPhase, setPrimmPhase] = useState<PrimmPhase>("predict");
   const [primmPrediction, setPrimmPrediction] = useState<string>("");
   const [primmSavedPrediction, setPrimmSavedPrediction] = useState<string | null>(null);
@@ -1172,12 +1178,20 @@ function IdeApp() {
   }, [applyHydratedPreferences, authClient, principal, sharedDevice]);
 
   const loadCourses = useCallback(async () => {
+    if (loggingOutRef.current) {
+      return;
+    }
+    coursesAbortRef.current?.abort();
+    const controller = new AbortController();
+    coursesAbortRef.current = controller;
     const seq = ++coursesReqSeqRef.current;
     setCoursesLoading(true);
     setCoursesError(null);
     try {
-      const res = await apiFetch(`${OIDE_API_PREFIX}/courses`);
-      if (seq !== coursesReqSeqRef.current) {
+      const res = await apiFetch(`${OIDE_API_PREFIX}/courses`, {
+        signal: controller.signal,
+      });
+      if (seq !== coursesReqSeqRef.current || loggingOutRef.current) {
         return;
       }
       if (!res.ok) {
@@ -1185,7 +1199,7 @@ function IdeApp() {
         return;
       }
       const list = (await res.json()) as CourseSummary[];
-      if (seq !== coursesReqSeqRef.current) {
+      if (seq !== coursesReqSeqRef.current || loggingOutRef.current) {
         return;
       }
       setCourses(list);
@@ -1193,11 +1207,11 @@ function IdeApp() {
         prev.length > 0 && list.some((c) => c.id === prev) ? prev : (list[0]?.id ?? ""),
       );
     } catch {
-      if (seq === coursesReqSeqRef.current) {
+      if (seq === coursesReqSeqRef.current && !controller.signal.aborted && !loggingOutRef.current) {
         setCoursesError("Netzwerkfehler");
       }
     } finally {
-      if (seq === coursesReqSeqRef.current) {
+      if (seq === coursesReqSeqRef.current && !loggingOutRef.current) {
         setCoursesLoading(false);
         setCoursesLoaded(true);
       }
@@ -1205,12 +1219,20 @@ function IdeApp() {
   }, [apiFetch]);
 
   const loadHomeSummary = useCallback(async () => {
+    if (loggingOutRef.current) {
+      return;
+    }
+    homeSummaryAbortRef.current?.abort();
+    const controller = new AbortController();
+    homeSummaryAbortRef.current = controller;
     const seq = ++homeSummaryReqSeqRef.current;
     setHomeSummaryLoading(true);
     setHomeSummaryError(null);
     try {
-      const res = await apiFetch(`${OIDE_API_PREFIX}/courses/home-summary`);
-      if (seq !== homeSummaryReqSeqRef.current) {
+      const res = await apiFetch(`${OIDE_API_PREFIX}/courses/home-summary`, {
+        signal: controller.signal,
+      });
+      if (seq !== homeSummaryReqSeqRef.current || loggingOutRef.current) {
         return;
       }
       if (!res.ok) {
@@ -1219,17 +1241,21 @@ function IdeApp() {
         return;
       }
       const data = (await res.json()) as HomeSummaryResponse;
-      if (seq !== homeSummaryReqSeqRef.current) {
+      if (seq !== homeSummaryReqSeqRef.current || loggingOutRef.current) {
         return;
       }
       setHomeSummary(data);
     } catch {
-      if (seq === homeSummaryReqSeqRef.current) {
+      if (
+        seq === homeSummaryReqSeqRef.current &&
+        !controller.signal.aborted &&
+        !loggingOutRef.current
+      ) {
         setHomeSummary(null);
         setHomeSummaryError("Netzwerkfehler");
       }
     } finally {
-      if (seq === homeSummaryReqSeqRef.current) {
+      if (seq === homeSummaryReqSeqRef.current && !loggingOutRef.current) {
         setHomeSummaryLoading(false);
       }
     }
@@ -1237,14 +1263,21 @@ function IdeApp() {
 
   const loadAssignmentsForCourse = useCallback(
     async (courseId: string) => {
+      if (loggingOutRef.current) {
+        return;
+      }
+      assignmentsAbortRef.current?.abort();
+      const controller = new AbortController();
+      assignmentsAbortRef.current = controller;
       const seq = ++assignmentsReqSeqRef.current;
       setAssignmentsLoading(true);
       setAssignmentsError(null);
       try {
         const res = await apiFetch(
           `${OIDE_API_PREFIX}/courses/${encodeURIComponent(courseId)}/assignments`,
+          { signal: controller.signal },
         );
-        if (seq !== assignmentsReqSeqRef.current) {
+        if (seq !== assignmentsReqSeqRef.current || loggingOutRef.current) {
           return;
         }
         if (!res.ok) {
@@ -1253,17 +1286,21 @@ function IdeApp() {
           return;
         }
         const list = (await res.json()) as AssignmentSummary[];
-        if (seq !== assignmentsReqSeqRef.current) {
+        if (seq !== assignmentsReqSeqRef.current || loggingOutRef.current) {
           return;
         }
         setAssignments(list);
       } catch {
-        if (seq === assignmentsReqSeqRef.current) {
+        if (
+          seq === assignmentsReqSeqRef.current &&
+          !controller.signal.aborted &&
+          !loggingOutRef.current
+        ) {
           setAssignments([]);
           setAssignmentsError("Netzwerkfehler");
         }
       } finally {
-        if (seq === assignmentsReqSeqRef.current) {
+        if (seq === assignmentsReqSeqRef.current && !loggingOutRef.current) {
           setAssignmentsLoading(false);
         }
       }
@@ -1272,29 +1309,38 @@ function IdeApp() {
   );
 
   useEffect(() => {
+    coursesAbortRef.current?.abort();
+    assignmentsAbortRef.current?.abort();
+    homeSummaryAbortRef.current?.abort();
+    coursesReqSeqRef.current += 1;
+    assignmentsReqSeqRef.current += 1;
+    homeSummaryReqSeqRef.current += 1;
+
+    setCourses([]);
+    setSelectedCourseId("");
+    setAssignments([]);
+    setHomeSummary(null);
+    setCoursesLoaded(false);
+    setCoursesLoading(false);
+    setCoursesError(null);
+    setAssignmentsLoading(false);
+    setAssignmentsError(null);
+    setHomeSummaryLoading(false);
+    setHomeSummaryError(null);
+
     if (principal === null) {
-      coursesReqSeqRef.current += 1;
-      assignmentsReqSeqRef.current += 1;
-      homeSummaryReqSeqRef.current += 1;
-      setCourses([]);
-      setAssignments([]);
-      setHomeSummary(null);
-      setCoursesLoaded(false);
-      setCoursesLoading(false);
-      setCoursesError(null);
-      setAssignmentsLoading(false);
-      setAssignmentsError(null);
-      setHomeSummaryLoading(false);
-      setHomeSummaryError(null);
+      loggingOutRef.current = false;
       return;
     }
-    setCoursesLoaded(false);
+
+    loggingOutRef.current = false;
     void loadCourses();
     void loadHomeSummary();
-  }, [loadCourses, loadHomeSummary, principal]);
+  }, [loadCourses, loadHomeSummary, principal?.userId]);
 
   useEffect(() => {
-    if (principal === null || selectedCourseId.length === 0) {
+    if (principal === null || selectedCourseId.length === 0 || loggingOutRef.current) {
+      assignmentsAbortRef.current?.abort();
       assignmentsReqSeqRef.current += 1;
       setAssignments([]);
       setAssignmentsLoading(false);
@@ -1306,7 +1352,7 @@ function IdeApp() {
 
   // Refresh authorized server-side continue-work summary when returning to HomeStartView (#118).
   useEffect(() => {
-    if (principal !== null && route.kind === "home") {
+    if (principal !== null && route.kind === "home" && !loggingOutRef.current) {
       void loadHomeSummary();
     }
   }, [loadHomeSummary, principal, route.kind]);
@@ -1328,17 +1374,27 @@ function IdeApp() {
       return;
     }
     let cancelled = false;
+    setPracticeCatalogError(null);
     void import("./practice-catalog.js")
       .then((mod) => {
         if (!cancelled) {
           setPracticeCatalog(mod);
+          setPracticeCatalogError(null);
         }
       })
-      .catch(() => {});
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setPracticeCatalogError(
+            err instanceof Error && err.message.trim().length > 0
+              ? err.message
+              : "Netzwerkfehler beim Laden des Übungskatalogs.",
+          );
+        }
+      });
     return () => {
       cancelled = true;
     };
-  }, [practiceCatalog, practiceOpen, route.kind]);
+  }, [practiceCatalog, practiceCatalogRetryTick, practiceOpen, route.kind]);
 
   const handleDevLogin = useCallback(
     async (role: SchoolRole) => {
@@ -3080,6 +3136,20 @@ function IdeApp() {
   }, [apiFetch, principal, selectedCourseId]);
 
   const handleSharedWipe = useCallback(() => {
+    // Prevent any route-triggered home-summary/course fetch from firing with the outgoing token.
+    loggingOutRef.current = true;
+    coursesAbortRef.current?.abort();
+    assignmentsAbortRef.current?.abort();
+    homeSummaryAbortRef.current?.abort();
+    coursesReqSeqRef.current += 1;
+    assignmentsReqSeqRef.current += 1;
+    homeSummaryReqSeqRef.current += 1;
+    setCourses([]);
+    setSelectedCourseId("");
+    setAssignments([]);
+    setCoursesLoading(false);
+    setAssignmentsLoading(false);
+    setHomeSummaryLoading(false);
     // Clear activeWorkspaceIdRef first so teardown skips SaveEngine re-baseline,
     // and await bounded collab leave (<= 800ms) BEFORE authClient.logout() revokes auth.
     activeWorkspaceIdRef.current = null;
@@ -3144,6 +3214,20 @@ function IdeApp() {
   ]);
 
   const handleLogout = useCallback(() => {
+    // Prevent any route-triggered home-summary/course fetch from firing with the outgoing token.
+    loggingOutRef.current = true;
+    coursesAbortRef.current?.abort();
+    assignmentsAbortRef.current?.abort();
+    homeSummaryAbortRef.current?.abort();
+    coursesReqSeqRef.current += 1;
+    assignmentsReqSeqRef.current += 1;
+    homeSummaryReqSeqRef.current += 1;
+    setCourses([]);
+    setSelectedCourseId("");
+    setAssignments([]);
+    setCoursesLoading(false);
+    setAssignmentsLoading(false);
+    setHomeSummaryLoading(false);
     // Clear activeWorkspaceIdRef first so teardown skips SaveEngine re-baseline,
     // and await bounded collab leave (<= 800ms) BEFORE authClient.logout() revokes auth.
     activeWorkspaceIdRef.current = null;
@@ -3733,6 +3817,37 @@ function IdeApp() {
       shortLabelDe: "Üben",
       render: () => {
         if (practiceCatalog === null) {
+          if (practiceCatalogError !== null) {
+            return (
+              <div
+                role="alert"
+                class="oide-card"
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "10px",
+                  borderColor: "var(--oide-danger)",
+                  background: "var(--oide-danger-soft)",
+                }}
+              >
+                <strong style={{ fontSize: "0.92rem" }}>
+                  Übungsmodul konnte nicht geladen werden
+                </strong>
+                <p style={{ margin: 0, fontSize: "0.85rem" }}>
+                  {practiceCatalogError}
+                </p>
+                <div>
+                  <button
+                    type="button"
+                    class="oide-btn oide-btn--compact"
+                    onClick={() => setPracticeCatalogRetryTick((tick) => tick + 1)}
+                  >
+                    Erneut versuchen
+                  </button>
+                </div>
+              </div>
+            );
+          }
           return (
             <div class="oide-stack" style={{ gap: "10px" }}>
               <p style={{ margin: 0, fontSize: "0.9rem", color: "var(--oide-fg-muted)" }}>
@@ -4038,6 +4153,7 @@ function IdeApp() {
       isExamMode,
       moduleKind,
       practiceCatalog,
+      practiceCatalogError,
       primmPhase,
       primmPrediction,
       primmSavedPrediction,
@@ -4071,13 +4187,50 @@ function IdeApp() {
       id: "task",
       labelDe: "Aufgabe",
       render: () => (
-        <div class="oide-stack">
-          <SafeMarkdown markdown={taskMarkdown} />
+        <div class="oide-stack" style={{ gap: "10px" }}>
+          {activeWorkspace === null &&
+          practiceCatalog === null &&
+          practiceCatalogError !== null ? (
+            <div
+              role="alert"
+              class="oide-card"
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                gap: "8px",
+                borderColor: "var(--oide-danger)",
+                background: "var(--oide-danger-soft)",
+              }}
+            >
+              <strong style={{ fontSize: "0.9rem" }}>
+                Einstiegsaufgabe konnte nicht geladen werden
+              </strong>
+              <p style={{ margin: 0, fontSize: "0.84rem" }}>
+                {practiceCatalogError}
+              </p>
+              <div>
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--compact"
+                  onClick={() => setPracticeCatalogRetryTick((tick) => tick + 1)}
+                >
+                  Erneut versuchen
+                </button>
+              </div>
+            </div>
+          ) : (
+            <SafeMarkdown markdown={taskMarkdown} />
+          )}
         </div>
       ),
     }),
-    [taskMarkdown],
+    [activeWorkspace, practiceCatalog, practiceCatalogError, taskMarkdown],
   );
+
+  const isGuestUser = principal === null;
+  const handleRequestLogin = useCallback(() => {
+    navigateToRoute({ kind: "home" }, "push");
+  }, [navigateToRoute]);
 
   const handleExecuteSql = useCallback(
     async ({ sql, profile: sqlProfile }: { readonly sql: string; readonly profile: "abitur-nrw" | "sqlite-standard" }): Promise<SqlExecuteResponse> => {
@@ -4272,8 +4425,8 @@ function IdeApp() {
             theme={theme}
             readOnly={activeWorkspace?.frozen === true}
             examMode={isExamMode}
-            isGuest={principal === null}
-            onRequestLogin={() => navigateToRoute({ kind: "home" }, "push")}
+            isGuest={isGuestUser}
+            onRequestLogin={handleRequestLogin}
             fontSizePx={editorFontSizePx}
             wordWrap={editorWordWrap}
             tabSize={editorTabSize}
@@ -4452,9 +4605,11 @@ function IdeApp() {
     handleDeleteJavaFile,
     handleExecuteSql,
     handleRenameJavaFile,
+    handleRequestLogin,
     handleRetryWorkshopLoad,
     handleSelectJavaFile,
     isExamMode,
+    isGuestUser,
     javaProjectFiles,
     loadedWorkshop,
     moduleInspectorTabs,
