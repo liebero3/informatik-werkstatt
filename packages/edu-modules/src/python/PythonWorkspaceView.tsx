@@ -38,6 +38,20 @@ import type { PythonExitStatus, PythonTraceFrame } from "./vm.js";
 
 export type PythonPanelTab = "stage" | "console" | "variables" | "timetravel";
 
+const PYTHON_INPUT_DEMO_ID = "python-input-interactive-demo";
+const PYTHON_INPUT_DEMO_LABEL_DE = "Konsole: Eingabe mit input() (interaktiv)";
+const PYTHON_INPUT_DEMO_SOURCE = `name = input("Wie heißt du? ")
+alter = int(input("Wie alt bist du? "))
+print(f"Hallo {name}! In einem Jahr bist du {alter + 1}.")
+`;
+
+function parsePythonStdinPrefillLines(rawText: string): readonly string[] {
+  if (rawText.length === 0) {
+    return [];
+  }
+  return rawText.replace(/\r\n/g, "\n").split("\n");
+}
+
 export interface PythonWorkspaceViewProps {
   readonly value: string;
   readonly theme: ThemeId;
@@ -60,13 +74,16 @@ export interface PythonConsoleNotice {
 }
 
 export function resolvePythonConsoleNotice(input: {
-  readonly exitStatus: PythonExitStatus | "idle" | "cancelled";
+  readonly exitStatus: PythonExitStatus | "idle" | "cancelled" | "awaiting_input";
   readonly displayedStdout: string;
   readonly hasDiagnostics: boolean;
   readonly hasStageOutput: boolean;
   readonly inTimeTravelFrame: boolean;
   readonly examMode: boolean;
 }): PythonConsoleNotice | null {
+  if (input.exitStatus === "awaiting_input") {
+    return null;
+  }
   if (input.exitStatus === "cancelled") {
     return {
       kind: "cancelled",
@@ -110,10 +127,12 @@ export function resolvePythonConsoleNotice(input: {
   };
 }
 
-function exitStatusLabelDe(status: PythonExitStatus | "idle" | "cancelled"): string {
+function exitStatusLabelDe(status: PythonExitStatus | "idle" | "cancelled" | "awaiting_input"): string {
   switch (status) {
     case "idle":
       return "Bereit";
+    case "awaiting_input":
+      return "Wartet auf Eingabe…";
     case "cancelled":
       return "Abgebrochen";
     case "ok":
@@ -162,7 +181,9 @@ export function PythonWorkspaceView({
   const [stdout, setStdout] = useState<string>("");
   const [diagnostics, setDiagnostics] = useState<readonly PythonDiagnostic[]>([]);
   const [diagnosticsSource, setDiagnosticsSource] = useState<string | null>(null);
-  const [exitStatus, setExitStatus] = useState<PythonExitStatus | "idle" | "cancelled">("idle");
+  const [exitStatus, setExitStatus] = useState<
+    PythonExitStatus | "idle" | "cancelled" | "awaiting_input"
+  >("idle");
   const [stepsExecuted, setStepsExecuted] = useState<number>(0);
   const [stagePackets, setStagePackets] = useState<readonly CommandBatchPacket[]>([]);
   const [traceFrames, setTraceFrames] = useState<readonly PythonTraceFrame[]>([]);
@@ -173,6 +194,22 @@ export function PythonWorkspaceView({
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [showRunningUi, setShowRunningUi] = useState<boolean>(false);
   const [elapsedMs, setElapsedMs] = useState<number>(0);
+
+  // Interactive zero-SAB stdin state (Issue #60) — strictly RAM-only (0 localStorage).
+  const [stdinHistoryLines, setStdinHistoryLines] = useState<readonly string[]>([]);
+  const [awaitingInput, setAwaitingInput] = useState<boolean>(false);
+  const [inputPrompt, setInputPrompt] = useState<string>("");
+  const [pendingInputLine, setPendingInputLine] = useState<string>("");
+  const [stdinPrefillOpen, setStdinPrefillOpen] = useState<boolean>(false);
+  const [stdinPrefillText, setStdinPrefillText] = useState<string>("");
+  const lastTraceModeRef = useRef<boolean>(false);
+  const stdinInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (awaitingInput) {
+      stdinInputRef.current?.focus();
+    }
+  }, [awaitingInput]);
 
   const execClientRef = useRef<PythonExecWorkerClient | null>(null);
   const activeRunTokenRef = useRef<number>(0);
@@ -214,12 +251,15 @@ export function PythonWorkspaceView({
 
   // Cancel any in-flight execution immediately if the workspace becomes readOnly (e.g. exam freeze).
   useEffect(() => {
-    if (readOnly && isRunning) {
+    if (readOnly && (isRunning || awaitingInput)) {
       activeRunTokenRef.current += 1;
       execClientRef.current?.cancel();
       setIsRunning(false);
       setShowRunningUi(false);
       setElapsedMs(0);
+      setAwaitingInput(false);
+      setInputPrompt("");
+      setPendingInputLine("");
       setDiagnostics([]);
       setDiagnosticsSource(null);
       setStdout("");
@@ -227,7 +267,7 @@ export function PythonWorkspaceView({
       setTraceIndex(-1);
       setExitStatus("cancelled");
     }
-  }, [isRunning, readOnly]);
+  }, [awaitingInput, isRunning, readOnly]);
   const editorApiRef = useRef<CodeEditorApi | null>(null);
   const handleEditorReady = useCallback(
     (api: CodeEditorApi) => {
@@ -262,6 +302,9 @@ export function PythonWorkspaceView({
     setIsRunning(false);
     setShowRunningUi(false);
     setElapsedMs(0);
+    setAwaitingInput(false);
+    setInputPrompt("");
+    setPendingInputLine("");
     setDiagnostics([]);
     setDiagnosticsSource(null);
     setStdout("");
@@ -290,74 +333,135 @@ export function PythonWorkspaceView({
     };
   }, [handleStopRun, isRunning]);
 
-  const executePython = useCallback((sourceToRun: string, traceMode: boolean) => {
-    const client = execClientRef.current;
-    if (!client) return;
+  const executePython = useCallback(
+    (
+      sourceToRun: string,
+      traceMode: boolean,
+      stdinOptions?: {
+        readonly stdinLines: readonly string[];
+        readonly interactiveInput: boolean;
+      },
+    ) => {
+      const client = execClientRef.current;
+      if (!client) return;
 
-    const runToken = ++activeRunTokenRef.current;
-    setIsRunning(true);
+      lastTraceModeRef.current = traceMode;
+      const effectiveStdinLines =
+        stdinOptions !== undefined
+          ? stdinOptions.stdinLines
+          : parsePythonStdinPrefillLines(stdinPrefillText);
+      const effectiveInteractive =
+        stdinOptions !== undefined ? stdinOptions.interactiveInput : true;
 
-    void client
-      .run({ source: sourceToRun, trace: traceMode, fileName: "main.py" })
-      .then((outcome) => {
-        if (activeRunTokenRef.current !== runToken) {
-          return;
-        }
-        setIsRunning(false);
+      if (stdinOptions === undefined) {
+        setStdinHistoryLines(effectiveStdinLines);
+        setPendingInputLine("");
+      }
+      setAwaitingInput(false);
+      setInputPrompt("");
 
-        if (outcome.status === "cancelled" || latestValueRef.current !== sourceToRun) {
-          if (outcome.status === "cancelled") {
-            setDiagnostics([]);
-            setDiagnosticsSource(null);
-            setStdout("");
+      const runToken = ++activeRunTokenRef.current;
+      setIsRunning(true);
+
+      void client
+        .run({
+          source: sourceToRun,
+          trace: traceMode,
+          fileName: "main.py",
+          stdinLines: effectiveStdinLines,
+          interactiveInput: effectiveInteractive,
+        })
+        .then((outcome) => {
+          if (activeRunTokenRef.current !== runToken) {
+            return;
+          }
+          setIsRunning(false);
+
+          if (outcome.status === "cancelled" || latestValueRef.current !== sourceToRun) {
+            if (outcome.status === "cancelled") {
+              setAwaitingInput(false);
+              setInputPrompt("");
+              setDiagnostics([]);
+              setDiagnosticsSource(null);
+              setStdout("");
+              setTraceFrames([]);
+              setTraceIndex(-1);
+              setExitStatus("cancelled");
+            }
+            return;
+          }
+          if (outcome.status === "error") {
+            setAwaitingInput(false);
+            setInputPrompt("");
+            setExitStatus("runtime_error");
+            setDiagnostics([
+              {
+                severity: "error",
+                line: 1,
+                col: 1,
+                messageDe: outcome.message,
+              },
+            ]);
+            setDiagnosticsSource(sourceToRun);
+            requestPanelTab("console");
+            return;
+          }
+
+          const res = outcome.value;
+          const isAwaiting =
+            res.terminatedReason === "awaiting_input" || res.awaitingInput === true;
+          setExitStatus(isAwaiting ? "awaiting_input" : res.exitStatus);
+          setAwaitingInput(isAwaiting);
+          setInputPrompt(isAwaiting ? (res.inputPrompt ?? "") : "");
+          setStdout(res.stdout);
+          setDiagnostics(res.diagnostics);
+          setDiagnosticsSource(sourceToRun);
+          setStepsExecuted(res.stepsExecuted);
+          setStagePackets(res.stagePackets);
+          setFinalLocals(res.finalLocals);
+          setSelectedAnchor(null);
+
+          if (traceMode && res.trace.length > 0) {
+            setTraceFrames(res.trace);
+            setTraceIndex(res.trace.length - 1);
+          } else {
             setTraceFrames([]);
             setTraceIndex(-1);
-            setExitStatus("cancelled");
           }
-          return;
-        }
-        if (outcome.status === "error") {
-          setExitStatus("runtime_error");
-          setDiagnostics([
-            {
-              severity: "error",
-              line: 1,
-              col: 1,
-              messageDe: outcome.message,
-            },
-          ]);
-          setDiagnosticsSource(sourceToRun);
-          requestPanelTab("console");
-          return;
-        }
 
-        const res = outcome.value;
-        setExitStatus(res.exitStatus);
-        setStdout(res.stdout);
-        setDiagnostics(res.diagnostics);
-        setDiagnosticsSource(sourceToRun);
-        setStepsExecuted(res.stepsExecuted);
-        setStagePackets(res.stagePackets);
-        setFinalLocals(res.finalLocals);
-        setSelectedAnchor(null);
+          if (isAwaiting || res.diagnostics.length > 0) {
+            requestPanelTab("console");
+          } else if (res.stagePackets.length > 0) {
+            requestPanelTab("stage");
+          } else {
+            requestPanelTab("console");
+          }
+        });
+    },
+    [requestPanelTab, stdinPrefillText],
+  );
 
-        if (traceMode && res.trace.length > 0) {
-          setTraceFrames(res.trace);
-          setTraceIndex(res.trace.length - 1);
-        } else {
-          setTraceFrames([]);
-          setTraceIndex(-1);
-        }
+  const handleSubmitStdinLine = useCallback(() => {
+    if (!awaitingInput || isRunning) return;
+    const nextLines = [...stdinHistoryLines, pendingInputLine];
+    setStdinHistoryLines(nextLines);
+    setPendingInputLine("");
+    executePython(latestValueRef.current, lastTraceModeRef.current, {
+      stdinLines: nextLines,
+      interactiveInput: true,
+    });
+  }, [awaitingInput, executePython, isRunning, pendingInputLine, stdinHistoryLines]);
 
-        if (res.diagnostics.length > 0) {
-          requestPanelTab("console");
-        } else if (res.stagePackets.length > 0) {
-          requestPanelTab("stage");
-        } else {
-          requestPanelTab("console");
-        }
-      });
-  }, [requestPanelTab]);
+  const handleSendStdinEof = useCallback(() => {
+    if (!awaitingInput || isRunning) return;
+    setAwaitingInput(false);
+    setInputPrompt("");
+    setPendingInputLine("");
+    executePython(latestValueRef.current, lastTraceModeRef.current, {
+      stdinLines: stdinHistoryLines,
+      interactiveInput: false,
+    });
+  }, [awaitingInput, executePython, isRunning, stdinHistoryLines]);
 
   const activeFrame: PythonTraceFrame | null =
     traceIndex >= 0 && traceIndex < traceFrames.length ? traceFrames[traceIndex]! : null;
@@ -368,7 +472,10 @@ export function PythonWorkspaceView({
   const localEntries = useMemo(() => Object.entries(displayedLocals), [displayedLocals]);
 
   const hasAlert =
-    exitStatus !== "idle" && exitStatus !== "ok" && exitStatus !== "cancelled";
+    exitStatus !== "idle" &&
+    exitStatus !== "ok" &&
+    exitStatus !== "cancelled" &&
+    exitStatus !== "awaiting_input";
 
   const runTooltip = useMemo(() => formatRunTooltipDe("Ausführen"), []);
   const handleRunFast = useCallback(() => {
@@ -423,6 +530,60 @@ export function PythonWorkspaceView({
   const renderConsoleTab = useCallback(
     () => (
       <div class="oide-stack">
+        <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+          <span
+            class={`oide-status-pill ${
+              exitStatus === "ok"
+                ? "oide-status-pill--ok"
+                : exitStatus === "awaiting_input"
+                  ? "oide-status-pill--accent"
+                  : exitStatus === "idle" || exitStatus === "cancelled"
+                    ? "oide-status-pill--idle"
+                    : "oide-status-pill--error"
+            }`}
+          >
+            {exitStatusLabelDe(exitStatus)}
+          </span>
+          <button
+            type="button"
+            class="oide-btn oide-btn--compact"
+            style={{ marginLeft: "auto", fontSize: "12px" }}
+            aria-expanded={stdinPrefillOpen}
+            onClick={() => setStdinPrefillOpen((prev) => !prev)}
+          >
+            {stdinPrefillOpen ? "Eingaben (stdin) ausblenden" : "Eingaben (stdin)"}
+          </button>
+        </div>
+
+        {stdinPrefillOpen ? (
+          <div class="oide-card" style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+            <label
+              style={{ fontSize: "12px", fontWeight: 500, color: "var(--oide-fg-muted)" }}
+            >
+              Vorab-Eingaben für <code>input()</code> (eine Zeile pro Eingabe, nur im RAM):
+              <textarea
+                aria-label="Vorab-Eingaben (stdin)"
+                class="oide-code"
+                rows={3}
+                value={stdinPrefillText}
+                placeholder={"Anna\n16"}
+                disabled={readOnly}
+                onInput={(e) => setStdinPrefillText(e.currentTarget.value)}
+                style={{
+                  width: "100%",
+                  marginTop: "4px",
+                  padding: "6px 8px",
+                  borderRadius: "6px",
+                  border: "1px solid var(--oide-border-strong)",
+                  background: "var(--oide-surface)",
+                  color: "var(--oide-fg)",
+                  resize: "vertical",
+                }}
+              />
+            </label>
+          </div>
+        ) : null}
+
         {consoleNotice !== null && consoleNotice.kind === "cancelled" ? (
           <div role="status" class="oide-card">
             <div>{consoleNotice.message}</div>
@@ -455,9 +616,95 @@ export function PythonWorkspaceView({
             ) : null}
           </div>
         ) : null}
+
+        {stdinHistoryLines.length > 0 ? (
+          <div
+            aria-label="Gesendete Konsoleneingaben"
+            class="oide-card"
+            style={{ padding: "6px 10px", fontSize: "12.5px" }}
+          >
+            <div style={{ fontSize: "11px", color: "var(--oide-fg-muted)", marginBottom: "2px" }}>
+              Eingaben (stdin):
+            </div>
+            <pre class="oide-code" style={{ margin: 0, whiteSpace: "pre-wrap" }}>
+              {stdinHistoryLines.map((line) => `› ${line}`).join("\n")}
+            </pre>
+          </div>
+        ) : null}
+
+        {awaitingInput ? (
+          <form
+            aria-label="Interaktive Konsoleneingabe"
+            class="oide-card"
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: "8px",
+              borderColor: "var(--oide-accent)",
+            }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleSubmitStdinLine();
+            }}
+          >
+            <div style={{ fontSize: "12.5px", fontWeight: 500 }}>
+              {inputPrompt.length > 0 ? inputPrompt : "Eingabe erwartet:"}
+            </div>
+            <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center" }}>
+              <input
+                ref={stdinInputRef}
+                type="text"
+                aria-label={inputPrompt.length > 0 ? inputPrompt : "Konsoleneingabe"}
+                class="oide-code"
+                value={pendingInputLine}
+                placeholder="Eingabe tippen und Enter drücken…"
+                disabled={isRunning || readOnly}
+                onInput={(e) => setPendingInputLine(e.currentTarget.value)}
+                style={{
+                  flex: "1 1 160px",
+                  minHeight: "36px",
+                  padding: "4px 10px",
+                  borderRadius: "6px",
+                  border: "1px solid var(--oide-border-strong)",
+                  background: "var(--oide-surface)",
+                  color: "var(--oide-fg)",
+                }}
+              />
+              <button
+                type="submit"
+                class="oide-btn oide-btn--compact oide-btn--primary"
+                disabled={isRunning || readOnly}
+              >
+                Senden
+              </button>
+              <button
+                type="button"
+                class="oide-btn oide-btn--compact"
+                disabled={isRunning}
+                onClick={handleSendStdinEof}
+              >
+                EOF / Beenden
+              </button>
+            </div>
+          </form>
+        ) : null}
       </div>
     ),
-    [consoleNotice, displayedStdout],
+    [
+      awaitingInput,
+      consoleNotice,
+      displayedStdout,
+      exitStatus,
+      handleSendStdinEof,
+      handleSubmitStdinLine,
+      inputPrompt,
+      isRunning,
+      pendingInputLine,
+      readOnly,
+      stdinHistoryLines,
+      stdinPrefillOpen,
+      stdinPrefillText,
+    ],
   );
 
   const renderVariablesTab = useCallback(
@@ -663,21 +910,30 @@ export function PythonWorkspaceView({
           value={selectedExample}
           disabled={readOnly}
           onChange={(e) => {
-            const id = e.currentTarget.value as PythonStarterExampleId;
+            const id = e.currentTarget.value;
             setSelectedExample(id);
-            const found = PYTHON_STARTER_EXAMPLES.find((ex) => ex.id === id);
-            if (found && onChange) {
+            const nextSource =
+              id === PYTHON_INPUT_DEMO_ID
+                ? PYTHON_INPUT_DEMO_SOURCE
+                : PYTHON_STARTER_EXAMPLES.find((ex) => ex.id === (id as PythonStarterExampleId))
+                    ?.source;
+            if (nextSource !== undefined && onChange) {
               // Cancel any in-flight worker run before replacing the editor source.
               activeRunTokenRef.current += 1;
               execClientRef.current?.cancel();
               setIsRunning(false);
               setShowRunningUi(false);
               setElapsedMs(0);
-              onChange(found.source);
+              setAwaitingInput(false);
+              setInputPrompt("");
+              setPendingInputLine("");
+              setStdinHistoryLines([]);
+              onChange(nextSource);
             }
           }}
         >
           <option value="">Beispiel laden…</option>
+          <option value={PYTHON_INPUT_DEMO_ID}>{PYTHON_INPUT_DEMO_LABEL_DE}</option>
           {PYTHON_STARTER_EXAMPLES.map((ex) => (
             <option key={ex.id} value={ex.id}>
               {ex.labelDe}

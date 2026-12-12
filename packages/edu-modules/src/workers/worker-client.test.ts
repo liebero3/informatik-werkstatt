@@ -582,6 +582,189 @@ print("Py OK")
 
       client.dispose();
     });
+
+    it("supports zero-SAB multi-prompt interactive stdin for Java Scanner(System.in) (#60)", async () => {
+      const client = new JavaExecWorkerClient();
+      const source = `
+        import java.util.Scanner;
+        public class Main {
+          public static void main(String[] args) {
+            Scanner sc = new Scanner(System.in);
+            System.out.print("Name: ");
+            String name = sc.nextLine();
+            System.out.print("Alter: ");
+            int alter = sc.nextInt();
+            System.out.println("Hallo " + name + " (" + (alter + 1) + ")");
+          }
+        }
+      `;
+
+      // Pass 1: no stdin yet -> pauses awaiting first input
+      const pass1 = await client.run({ source, stdinLines: [], interactiveInput: true });
+      expect(pass1.status).toBe("ok");
+      if (pass1.status === "ok") {
+        expect(pass1.value.exitStatus).toBe("awaiting_input");
+        expect(pass1.value.awaitingInput).toBe(true);
+        expect(pass1.value.stdout).toContain("Name: ");
+      }
+
+      // Pass 2: first line supplied -> advances to second prompt
+      const pass2 = await client.run({ source, stdinLines: ["Anna"], interactiveInput: true });
+      expect(pass2.status).toBe("ok");
+      if (pass2.status === "ok") {
+        expect(pass2.value.exitStatus).toBe("awaiting_input");
+        expect(pass2.value.awaitingInput).toBe(true);
+        expect(pass2.value.stdout).toContain("Alter: ");
+      }
+
+      // Pass 3: both lines supplied -> completes deterministically
+      const pass3 = await client.run({
+        source,
+        stdinLines: ["Anna", "16"],
+        interactiveInput: true,
+      });
+      expect(pass3.status).toBe("ok");
+      if (pass3.status === "ok") {
+        expect(pass3.value.exitStatus).toBe("ok");
+        expect(pass3.value.awaitingInput).toBeUndefined();
+        expect(pass3.value.stdout).toContain("Hallo Anna (17)");
+      }
+
+      client.dispose();
+    });
+
+    it("supports zero-SAB multi-prompt interactive stdin for Python input() (#60)", async () => {
+      const client = new PythonExecWorkerClient();
+      const source = [
+        'name = input("Name: ")',
+        'alter = int(input("Alter: "))',
+        'print(f"Hallo {name} ({alter + 1})")',
+      ].join("\n");
+
+      // Pass 1: pauses at first prompt
+      const pass1 = await client.run({ source, stdinLines: [], interactiveInput: true });
+      expect(pass1.status).toBe("ok");
+      if (pass1.status === "ok") {
+        expect(pass1.value.terminatedReason).toBe("awaiting_input");
+        expect(pass1.value.awaitingInput).toBe(true);
+        expect(pass1.value.inputPrompt).toBe("Name: ");
+      }
+
+      // Pass 2: pauses at second prompt
+      const pass2 = await client.run({ source, stdinLines: ["Max"], interactiveInput: true });
+      expect(pass2.status).toBe("ok");
+      if (pass2.status === "ok") {
+        expect(pass2.value.terminatedReason).toBe("awaiting_input");
+        expect(pass2.value.awaitingInput).toBe(true);
+        expect(pass2.value.inputPrompt).toBe("Alter: ");
+      }
+
+      // Pass 3: completes with both lines
+      const pass3 = await client.run({
+        source,
+        stdinLines: ["Max", "14"],
+        interactiveInput: true,
+      });
+      expect(pass3.status).toBe("ok");
+      if (pass3.status === "ok") {
+        expect(pass3.value.exitStatus).toBe("ok");
+        expect(pass3.value.awaitingInput).toBeUndefined();
+        expect(pass3.value.stdout).toContain("Hallo Max (15)");
+      }
+
+      client.dispose();
+    });
+
+    it("compiles, executes, tests, and provides cross-file LSP for multi-file Java projects (#68, #69)", async () => {
+      const execClient = new JavaExecWorkerClient();
+      const lspClient = new JavaLspWorkerClient();
+
+      const personFile = {
+        uri: "ws:///Person.java",
+        source: [
+          "public class Person {",
+          "  private String name;",
+          "  public Person(String name) { this.name = name; }",
+          "  public String greet() { return \"Hi \" + this.name; }",
+          "}",
+        ].join("\n"),
+      };
+
+      const mainSource = [
+        "public class Main {",
+        "  public static void main(String[] args) {",
+        "    Person p = new Person(\"Ada\");",
+        "    System.out.println(p.greet());",
+        "  }",
+        "}",
+      ].join("\n");
+
+      // Multi-file execution
+      const runRes = await execClient.run({
+        uri: "ws:///Main.java",
+        source: mainSource,
+        extraFiles: [personFile],
+      });
+      expect(runRes.status).toBe("ok");
+      if (runRes.status === "ok") {
+        expect(runRes.value.compiled).toBe(true);
+        expect(runRes.value.exitStatus).toBe("ok");
+        expect(runRes.value.stdout).toContain("Hi Ada");
+      }
+
+      // Multi-file JUnit test
+      const junitSource = [
+        "public class PersonTest {",
+        "  @Test",
+        "  public void greetsCorrectly() {",
+        "    Person p = new Person(\"Ada\");",
+        "    Assertions.assertEquals(\"Hi Ada\", p.greet());",
+        "  }",
+        "}",
+      ].join("\n");
+      const junitRes = await execClient.runJUnit({
+        uri: "ws:///PersonTest.java",
+        source: junitSource,
+        extraFiles: [personFile],
+      });
+      expect(junitRes.status).toBe("ok");
+      if (junitRes.status === "ok") {
+        expect(junitRes.value.compiled).toBe(true);
+        expect(junitRes.value.passed).toBe(1);
+      }
+
+      // Cross-file LSP completion via createJavaLspEditorProvider with getExtraFiles
+      const compSource = [
+        "public class Main {",
+        "  public static void main(String[] args) {",
+        "    Person p = new Person(\"Ada\");",
+        "    p.",
+        "  }",
+        "}",
+      ].join("\n");
+      const dotOffset = compSource.indexOf("p.") + 2;
+      const provider = createJavaLspEditorProvider(lspClient, {
+        enabled: true,
+        getUri: () => "ws:///Main.java",
+        getExtraFiles: () => [personFile],
+      });
+      const completions = await provider.complete(compSource, dotOffset, false);
+      expect(completions.some((item) => item.label === "greet")).toBe(true);
+
+      // Cross-file LSP diagnostics (no unknown-type error for Person)
+      const diagRes = await lspClient.analyze({
+        uri: "ws:///Main.java",
+        source: mainSource,
+        extraFiles: [personFile],
+      });
+      expect(diagRes.status).toBe("ok");
+      if (diagRes.status === "ok") {
+        expect(diagRes.value.diagnostics).toEqual([]);
+      }
+
+      execClient.dispose();
+      lspClient.dispose();
+    });
   });
 
   describe("Protocol helpers", () => {

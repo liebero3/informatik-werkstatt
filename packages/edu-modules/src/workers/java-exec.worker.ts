@@ -12,6 +12,7 @@ import type {
   StagePixelPort,
   StagePlotPort,
 } from "@oide/java-engine/compiler";
+import type { SourceFileInput } from "@oide/java-engine/semantics";
 import {
   compileAndRunJavaWithStdlib,
   detectJavaCompilationMode,
@@ -34,7 +35,29 @@ import {
   type JavaExecRequest,
   type JavaExecResponse,
   type JavaExecRunPayload,
+  type WorkerSourceFile,
 } from "./protocol.js";
+
+function buildJavaSourceInputs(
+  source: string,
+  uri?: string,
+  extraFiles?: readonly WorkerSourceFile[],
+): string | readonly SourceFileInput[] {
+  const activeUri = uri ?? "ws:///Main.java";
+  if (extraFiles !== undefined && extraFiles.length > 0) {
+    const deduped: SourceFileInput[] = [{ uri: activeUri, source }];
+    for (const extra of extraFiles) {
+      if (extra.uri !== activeUri) {
+        deduped.push({ uri: extra.uri, source: extra.source });
+      }
+    }
+    return deduped;
+  }
+  if (uri !== undefined && uri !== "ws:///Main.java") {
+    return [{ uri, source }];
+  }
+  return source;
+}
 
 function createDefaultJavaGridDoc(cols = 8, rows = 6): GridWorldDocument {
   const cells: { tile: GridTileName }[] = [];
@@ -66,10 +89,13 @@ function createDefaultJavaGridDoc(cols = 8, rows = 6): GridWorldDocument {
  */
 export function executeJavaRequest(req: JavaExecRequest): JavaExecResponse {
   try {
+    const hasExtraFiles = req.extraFiles !== undefined && req.extraFiles.length > 0;
+    const compilationMode =
+      req.compilationMode ?? (hasExtraFiles ? "standard" : detectJavaCompilationMode(req.source));
+    const sourceInputs = buildJavaSourceInputs(req.source, req.uri, req.extraFiles);
+
     if (req.kind === "java:junit") {
-      const compilationMode =
-        req.compilationMode ?? detectJavaCompilationMode(req.source);
-      const report = runJUnitTests(req.source, { compilationMode });
+      const report = runJUnitTests(sourceInputs, { compilationMode });
       return {
         version: WORKER_PROTOCOL_VERSION,
         kind: "java:junit:result",
@@ -78,8 +104,6 @@ export function executeJavaRequest(req: JavaExecRequest): JavaExecResponse {
       };
     }
 
-    const compilationMode =
-      req.compilationMode ?? detectJavaCompilationMode(req.source);
     const stagePackets: CommandBatchPacket[] = [];
     const turtleEngine = new TurtleEngine();
 
@@ -170,10 +194,12 @@ export function executeJavaRequest(req: JavaExecRequest): JavaExecResponse {
       show: (id) => plotEngines[id]?.commit(),
     };
 
-    const res = compileAndRunJavaWithStdlib(req.source, {
+    const res = compileAndRunJavaWithStdlib(sourceInputs, {
       compilationMode,
       debug: false,
       ...(req.stepBudget !== undefined ? { stepBudget: req.stepBudget } : {}),
+      ...(req.stdinLines !== undefined ? { stdinLines: req.stdinLines } : {}),
+      ...(req.interactiveInput !== undefined ? { interactiveInput: req.interactiveInput } : {}),
       turtlePort: turtleEngine,
       gridPort,
       pixelPort,
@@ -207,6 +233,8 @@ export function executeJavaRequest(req: JavaExecRequest): JavaExecResponse {
       stdout: res.stdout,
       stderr: res.stderr,
       exitStatus: res.exitStatus,
+      ...(res.exitStatus === "awaiting_input" ? { awaitingInput: true } : {}),
+      ...(res.inputPrompt !== undefined ? { inputPrompt: res.inputPrompt } : {}),
       ...(res.trap !== undefined ? { trap: res.trap } : {}),
       stepsExecuted: res.stepsExecuted,
       stagePackets: allPackets,

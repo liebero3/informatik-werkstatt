@@ -23,7 +23,6 @@ import type {
   EditorLspProvider,
   EditorSignatureInfo,
 } from "@oide/ui";
-import type { PythonRunResult } from "../python/vm.js";
 import {
   WORKER_PROTOCOL_VERSION,
   type JavaExecRequest,
@@ -34,10 +33,12 @@ import {
   type JavaLspResponse,
   type PythonExecRequest,
   type PythonExecResponse,
+  type PythonExecRunPayload,
   type WorkerCallResult,
   type WorkerErrorResponse,
   type WorkerLike,
   type WorkerMessageBase,
+  type WorkerSourceFile,
 } from "./protocol.js";
 
 export interface ManagedWorkerClientOptions<
@@ -331,19 +332,33 @@ export class JavaExecWorkerClient {
 
   async run(options: {
     readonly source: string;
+    readonly uri?: string;
+    readonly extraFiles?: readonly WorkerSourceFile[];
     readonly compilationMode?: CompilationUnitMode;
     readonly stepBudget?: number;
+    readonly stdinLines?: readonly string[];
+    readonly interactiveInput?: boolean;
   }): Promise<WorkerCallResult<JavaExecRunPayload>> {
     const res = await this.client.send((requestId) => ({
       version: WORKER_PROTOCOL_VERSION,
       kind: "java:run",
       requestId,
       source: options.source,
+      ...(options.uri !== undefined ? { uri: options.uri } : {}),
+      ...(options.extraFiles !== undefined && options.extraFiles.length > 0
+        ? { extraFiles: options.extraFiles }
+        : {}),
       ...(options.compilationMode !== undefined
         ? { compilationMode: options.compilationMode }
         : {}),
       ...(options.stepBudget !== undefined
         ? { stepBudget: options.stepBudget }
+        : {}),
+      ...(options.stdinLines !== undefined
+        ? { stdinLines: options.stdinLines }
+        : {}),
+      ...(options.interactiveInput !== undefined
+        ? { interactiveInput: options.interactiveInput }
         : {}),
     }));
     if (res.status !== "ok") {
@@ -357,6 +372,8 @@ export class JavaExecWorkerClient {
 
   async runJUnit(options: {
     readonly source: string;
+    readonly uri?: string;
+    readonly extraFiles?: readonly WorkerSourceFile[];
     readonly compilationMode?: CompilationUnitMode;
   }): Promise<WorkerCallResult<JUnitRunReport>> {
     const res = await this.client.send((requestId) => ({
@@ -364,6 +381,10 @@ export class JavaExecWorkerClient {
       kind: "java:junit",
       requestId,
       source: options.source,
+      ...(options.uri !== undefined ? { uri: options.uri } : {}),
+      ...(options.extraFiles !== undefined && options.extraFiles.length > 0
+        ? { extraFiles: options.extraFiles }
+        : {}),
       ...(options.compilationMode !== undefined
         ? { compilationMode: options.compilationMode }
         : {}),
@@ -423,7 +444,9 @@ export class PythonExecWorkerClient {
     readonly trace?: boolean;
     readonly fileName?: string;
     readonly maxSteps?: number;
-  }): Promise<WorkerCallResult<PythonRunResult>> {
+    readonly stdinLines?: readonly string[];
+    readonly interactiveInput?: boolean;
+  }): Promise<WorkerCallResult<PythonExecRunPayload>> {
     const res = await this.client.send((requestId) => ({
       version: WORKER_PROTOCOL_VERSION,
       kind: "python:run",
@@ -432,6 +455,10 @@ export class PythonExecWorkerClient {
       ...(options.trace !== undefined ? { trace: options.trace } : {}),
       ...(options.fileName !== undefined ? { fileName: options.fileName } : {}),
       ...(options.maxSteps !== undefined ? { maxSteps: options.maxSteps } : {}),
+      ...(options.stdinLines !== undefined ? { stdinLines: options.stdinLines } : {}),
+      ...(options.interactiveInput !== undefined
+        ? { interactiveInput: options.interactiveInput }
+        : {}),
     }));
     if (res.status !== "ok") {
       return res;
@@ -493,6 +520,7 @@ export class JavaLspWorkerClient {
   async analyze(options: {
     readonly uri: string;
     readonly source: string;
+    readonly extraFiles?: readonly WorkerSourceFile[];
     readonly examMode?: boolean;
   }): Promise<WorkerCallResult<JavaLspAnalyzePayload>> {
     const res = await this.client.send(
@@ -502,6 +530,9 @@ export class JavaLspWorkerClient {
         requestId,
         uri: options.uri,
         source: options.source,
+        ...(options.extraFiles !== undefined && options.extraFiles.length > 0
+          ? { extraFiles: options.extraFiles }
+          : {}),
         ...(options.examMode !== undefined ? { examMode: options.examMode } : {}),
       }),
       "analyze",
@@ -518,6 +549,7 @@ export class JavaLspWorkerClient {
   async validateQuickFix(options: {
     readonly uri: string;
     readonly source: string;
+    readonly extraFiles?: readonly WorkerSourceFile[];
     readonly fixId: string;
     readonly examMode?: boolean;
   }): Promise<WorkerCallResult<QuickFix | null>> {
@@ -528,6 +560,9 @@ export class JavaLspWorkerClient {
         requestId,
         uri: options.uri,
         source: options.source,
+        ...(options.extraFiles !== undefined && options.extraFiles.length > 0
+          ? { extraFiles: options.extraFiles }
+          : {}),
         fixId: options.fixId,
         ...(options.examMode !== undefined ? { examMode: options.examMode } : {}),
       }),
@@ -545,7 +580,7 @@ export class JavaLspWorkerClient {
   async complete(
     source: string,
     offset: number,
-    options?: { readonly uri?: string },
+    options?: { readonly uri?: string; readonly extraFiles?: readonly WorkerSourceFile[] },
   ): Promise<WorkerCallResult<readonly CompletionItem[]>> {
     const uri = options?.uri ?? "ws:///Main.java";
     const res = await this.client.send(
@@ -555,6 +590,9 @@ export class JavaLspWorkerClient {
         requestId,
         uri,
         source,
+        ...(options?.extraFiles !== undefined && options.extraFiles.length > 0
+          ? { extraFiles: options.extraFiles }
+          : {}),
         offset,
       }),
       "complete",
@@ -571,7 +609,7 @@ export class JavaLspWorkerClient {
   async hover(
     source: string,
     offset: number,
-    options?: { readonly uri?: string },
+    options?: { readonly uri?: string; readonly extraFiles?: readonly WorkerSourceFile[] },
   ): Promise<WorkerCallResult<HoverResult | null>> {
     const uri = options?.uri ?? "ws:///Main.java";
     const res = await this.client.send(
@@ -581,6 +619,9 @@ export class JavaLspWorkerClient {
         requestId,
         uri,
         source,
+        ...(options?.extraFiles !== undefined && options.extraFiles.length > 0
+          ? { extraFiles: options.extraFiles }
+          : {}),
         offset,
       }),
       "hover",
@@ -597,7 +638,7 @@ export class JavaLspWorkerClient {
   async signatureHelp(
     source: string,
     offset: number,
-    options?: { readonly uri?: string },
+    options?: { readonly uri?: string; readonly extraFiles?: readonly WorkerSourceFile[] },
   ): Promise<WorkerCallResult<SignatureHelpResult | null>> {
     const uri = options?.uri ?? "ws:///Main.java";
     const res = await this.client.send(
@@ -607,6 +648,9 @@ export class JavaLspWorkerClient {
         requestId,
         uri,
         source,
+        ...(options?.extraFiles !== undefined && options.extraFiles.length > 0
+          ? { extraFiles: options.extraFiles }
+          : {}),
         offset,
       }),
       "signatureHelp",
@@ -632,6 +676,9 @@ export class JavaLspWorkerClient {
 export interface JavaLspEditorProviderOptions {
   readonly enabled?: boolean;
   readonly uri?: string;
+  readonly getUri?: () => string;
+  readonly extraFiles?: readonly WorkerSourceFile[];
+  readonly getExtraFiles?: () => readonly WorkerSourceFile[];
 }
 
 /**
@@ -642,7 +689,20 @@ export function createJavaLspEditorProvider(
   client: JavaLspWorkerClient,
   options?: JavaLspEditorProviderOptions,
 ): EditorLspProvider {
-  const uriOption = options?.uri !== undefined ? { uri: options.uri } : undefined;
+  const resolveCallOptions = (): {
+    readonly uri?: string;
+    readonly extraFiles?: readonly WorkerSourceFile[];
+  } | undefined => {
+    const uri = options?.getUri?.() ?? options?.uri;
+    const extraFiles = options?.getExtraFiles?.() ?? options?.extraFiles;
+    if (uri === undefined && (extraFiles === undefined || extraFiles.length === 0)) {
+      return undefined;
+    }
+    return {
+      ...(uri !== undefined ? { uri } : {}),
+      ...(extraFiles !== undefined && extraFiles.length > 0 ? { extraFiles } : {}),
+    };
+  };
   return {
     ...(options?.enabled !== undefined ? { enabled: options.enabled } : {}),
     async complete(
@@ -653,7 +713,7 @@ export function createJavaLspEditorProvider(
       if (options?.enabled === false) {
         return [];
       }
-      const res = await client.complete(source, offset, uriOption);
+      const res = await client.complete(source, offset, resolveCallOptions());
       if (res.status !== "ok") {
         return [];
       }
@@ -669,7 +729,7 @@ export function createJavaLspEditorProvider(
       if (options?.enabled === false) {
         return null;
       }
-      const res = await client.hover(source, offset, uriOption);
+      const res = await client.hover(source, offset, resolveCallOptions());
       if (res.status !== "ok" || res.value === null) {
         return null;
       }
@@ -686,7 +746,7 @@ export function createJavaLspEditorProvider(
       if (options?.enabled === false) {
         return null;
       }
-      const res = await client.signatureHelp(source, offset, uriOption);
+      const res = await client.signatureHelp(source, offset, resolveCallOptions());
       if (res.status !== "ok" || res.value === null || res.value.signatures.length === 0) {
         return null;
       }
