@@ -229,6 +229,36 @@ export class RealtimeBroker {
   }
 
   /**
+   * Immediately evicts all active SSE streams owned by `ownerKey` that are
+   * subscribed to any topic starting with `topicPrefix` (e.g. `workspace:`).
+   */
+  evictOwnerTopicStreams(
+    ownerKey: string,
+    topicPrefix: string,
+    reason: "lru_limit" | "session_revoked" | "server_shutdown" = "session_revoked",
+  ): number {
+    const ownerStreams = this.streamsByOwner.get(ownerKey);
+    if (ownerStreams === undefined || ownerStreams.length === 0) {
+      return 0;
+    }
+    let evicted = 0;
+    for (const stream of [...ownerStreams]) {
+      let matches = false;
+      for (const topic of stream.topics) {
+        if (topic.startsWith(topicPrefix)) {
+          matches = true;
+          break;
+        }
+      }
+      if (matches) {
+        this.evictStream(stream, reason);
+        evicted += 1;
+      }
+    }
+    return evicted;
+  }
+
+  /**
    * Graceful shutdown Phase 2: broadcasts `server.draining` + `retry: 3000`
    * to every open stream and closes them cleanly.
    */

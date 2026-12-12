@@ -173,10 +173,18 @@ describe("applyCm6ChangeSetJson", () => {
     );
   });
 
-  it("rejects mismatched lengths or malformed changesets with HTTP 400", () => {
+  it("rejects mismatched lengths, raw newlines inside lines, or oversized changesets with HTTP 400", () => {
     expect(() => applyCm6ChangeSetJson("abc", [2])).toThrow(CollabError);
     expect(() => applyCm6ChangeSetJson("abc", [5])).toThrow(CollabError);
     expect(() => applyCm6ChangeSetJson("abc", [[4, "x"]])).toThrow(CollabError);
+    expect(() => applyCm6ChangeSetJson("abc", [3, [0, "line1\nline2"]])).toThrow(
+      CollabError,
+    );
+    expect(() => applyCm6ChangeSetJson("abc", [3, [0, "line1\rline2"]])).toThrow(
+      CollabError,
+    );
+    const tooManyOps = Array.from({ length: 513 }, () => 0);
+    expect(() => applyCm6ChangeSetJson("", tooManyOps)).toThrow(CollabError);
   });
 });
 
@@ -219,7 +227,7 @@ describe("Wave C2 Realtime Pair-Programming Collab API & Security", () => {
     expect(joinA.json().role).toBe("driver");
     expect(joinA.json().colorSlot).toBe(0);
 
-    // Bob joins as driver too (for concurrent edit test)
+    // Bob tries to join with preferredRole: "driver" -> MUST be forced to "navigator"!
     const joinB = await backend.app.inject({
       method: "POST",
       url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/join`,
@@ -227,8 +235,17 @@ describe("Wave C2 Realtime Pair-Programming Collab API & Security", () => {
       payload: { preferredRole: "driver" },
     });
     expect(joinB.statusCode).toBe(200);
-    expect(joinB.json().role).toBe("driver");
+    expect(joinB.json().role).toBe("navigator");
     expect(joinB.json().colorSlot).toBe(1);
+
+    // Owner Alice explicitly promotes Bob to "driver" for concurrent edits
+    const promoteB = await backend.app.inject({
+      method: "POST",
+      url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/role`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${alice.token}` },
+      payload: { targetUserId: String(bob.userId), role: "driver" },
+    });
+    expect(promoteB.statusCode).toBe(200);
 
     // Initial state at version 1 ("abc")
     const state0 = await backend.app.inject({
@@ -691,5 +708,250 @@ describe("Wave C2 Realtime Pair-Programming Collab API & Security", () => {
     );
     expect(peerSse.status).toBe(200);
     abort.abort();
+  });
+
+  it("blocks hidden-test files (404), locked files (403), non-joined state reads (403), and normalizes CRLF", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+
+    const owner = await devLogin(backend, "sec_owner", "student");
+    const classmate = await devLogin(backend, "sec_mate", "student");
+    const { courseId, workspaceId, fileId } = createCourseAndWorkspace(
+      backend,
+      owner.userId,
+      { initialContent: "line1\r\nline2" },
+    );
+    enroll(backend, courseId, owner.userId, "student");
+    enroll(backend, courseId, classmate.userId, "student");
+
+    // Seed a hidden test file and a locked file in the same workspace
+    const { hiddenFileId, lockedFileId } = backend.dbManager.writeTx((db) => {
+      const hidden = db
+        .prepare(
+          `INSERT INTO workspace_files (
+             workspace_id, path, name, mime_type, content_text, content_sha256, size_bytes, version, is_hidden_test
+           ) VALUES (?, 'hidden_tests/SecretTest.java', 'SecretTest.java', 'text/plain; charset=utf-8', 'secret', ?, 6, 1, 1)`,
+        )
+        .run(workspaceId, "b".repeat(64));
+      const locked = db
+        .prepare(
+          `INSERT INTO workspace_files (
+             workspace_id, path, name, mime_type, content_text, content_sha256, size_bytes, version, is_locked
+           ) VALUES (?, 'Starter.java', 'Starter.java', 'text/plain; charset=utf-8', 'locked', ?, 6, 1, 1)`,
+        )
+        .run(workspaceId, "c".repeat(64));
+      return {
+        hiddenFileId: Number(hidden.lastInsertRowid),
+        lockedFileId: Number(locked.lastInsertRowid),
+      };
+    }, "test:seed-hidden-locked");
+
+    // Non-joined classmate CANNOT read file state -> 403 collab_not_joined
+    const unjoinedState = await backend.app.inject({
+      method: "GET",
+      url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/files/${fileId}/state`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${classmate.token}` },
+    });
+    expect(unjoinedState.statusCode).toBe(403);
+    expect(unjoinedState.json().code).toBe("collab_not_joined");
+
+    // Even when owner hasn't joined yet, classmate requesting preferredRole:"driver" is forced to "navigator"
+    const firstMateJoin = await backend.app.inject({
+      method: "POST",
+      url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/join`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${classmate.token}` },
+      payload: { preferredRole: "driver" },
+    });
+    expect(firstMateJoin.statusCode).toBe(200);
+    expect(firstMateJoin.json().role).toBe("navigator");
+
+    // Owner joins as driver
+    await backend.app.inject({
+      method: "POST",
+      url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/join`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${owner.token}` },
+      payload: {},
+    });
+
+    // Hidden test file MUST return 404 on both GET state and POST updates
+    const hiddenGet = await backend.app.inject({
+      method: "GET",
+      url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/files/${hiddenFileId}/state`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${owner.token}` },
+    });
+    expect(hiddenGet.statusCode).toBe(404);
+
+    const hiddenPush = await backend.app.inject({
+      method: "POST",
+      url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/files/${hiddenFileId}/updates`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${owner.token}` },
+      payload: {
+        version: 1,
+        updates: [{ clientId: "cli_owner", changes: [6, [0, "x"]] }],
+      },
+    });
+    expect(hiddenPush.statusCode).toBe(404);
+
+    // Locked file MUST return 403 file_locked on POST updates
+    const lockedPush = await backend.app.inject({
+      method: "POST",
+      url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/files/${lockedFileId}/updates`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${owner.token}` },
+      payload: {
+        version: 1,
+        updates: [{ clientId: "cli_owner", changes: [6, [0, "x"]] }],
+      },
+    });
+    expect(lockedPush.statusCode).toBe(403);
+    expect(lockedPush.json().code).toBe("file_locked");
+
+    // CRLF file is normalized to LF ("line1\nline2", length 11) and accepts CM6 LF edits
+    const crlfState = await backend.app.inject({
+      method: "GET",
+      url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/files/${fileId}/state`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${owner.token}` },
+    });
+    expect(crlfState.statusCode).toBe(200);
+    expect(crlfState.json().content).toBe("line1\nline2");
+
+    // Raw newline inside ChangeSet line element is rejected with 400
+    const badNewline = await backend.app.inject({
+      method: "POST",
+      url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/files/${fileId}/updates`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${owner.token}` },
+      payload: {
+        version: 1,
+        updates: [{ clientId: "cli_owner", changes: [11, [0, "a\nb"]] }],
+      },
+    });
+    expect(badNewline.statusCode).toBe(400);
+    expect(badNewline.json().code).toBe("collab_invalid_changeset");
+  });
+
+  it("blocks collab across separate sessions during active exam_attempts, severs SSE, and evicts on exam resume", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+
+    const teacher = await devLogin(backend, "ex2_teacher", "teacher");
+    const studentTab1 = await devLogin(backend, "ex2_student", "student");
+    // Second independent session for the same student (simulating a second browser tab)
+    const studentTab2 = backend.sessionService.createSession({
+      userId: studentTab1.userId,
+      authMethod: "password",
+      sharedDevice: false,
+      deviceKind: "web",
+    });
+
+    const { courseId, workspaceId } = createCourseAndWorkspace(
+      backend,
+      studentTab1.userId,
+      { assignmentPreset: "practice" },
+    );
+    enroll(backend, courseId, studentTab1.userId, "student");
+    enroll(backend, courseId, teacher.userId, "teacher");
+
+    // Student joins collab & opens a live workspace SSE stream before exam
+    const joinRes = await backend.app.inject({
+      method: "POST",
+      url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/join`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${studentTab1.token}` },
+      payload: {},
+    });
+    expect(joinRes.statusCode).toBe(200);
+
+    const address = await backend.app.listen({ host: "127.0.0.1", port: 0 });
+    const abort = new AbortController();
+    const sseRes = await fetch(
+      `${address}${OIDE_API_PREFIX}/realtime/stream?topics=workspace:${workspaceId}`,
+      {
+        headers: { authorization: `Bearer ${studentTab1.token}` },
+        signal: abort.signal,
+      },
+    );
+    expect(sseRes.status).toBe(200);
+    expect(backend.broker.getOwnerStreamCount(`user:${studentTab1.userId}`)).toBe(1);
+
+    // Teacher creates & starts exam
+    const createExam = await backend.app.inject({
+      method: "POST",
+      url: `${OIDE_API_PREFIX}/courses/${courseId}/exams`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${teacher.token}` },
+      payload: {
+        title: "Klausur 2",
+        moduleKind: "java",
+        examMode: "klausur",
+        durationMinutes: 45,
+        startCode: "5678",
+        starterFiles: [{ path: "Main.java", content: "class Main {}" }],
+      },
+    });
+    expect(createExam.statusCode).toBe(201);
+    const examId = (createExam.json() as { id: string }).id;
+
+    await backend.app.inject({
+      method: "POST",
+      url: `${OIDE_API_PREFIX}/exams/${examId}/state`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${teacher.token}` },
+      payload: { state: "running" },
+    });
+
+    // Entering exam immediately severs the active workspace:* SSE stream!
+    const enterRes = await backend.app.inject({
+      method: "POST",
+      url: `${OIDE_API_PREFIX}/exams/${examId}/enter`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${studentTab1.token}` },
+      payload: { startCode: "5678" },
+    });
+    expect(enterRes.statusCode).toBe(200);
+    expect(backend.broker.getOwnerStreamCount(`user:${studentTab1.userId}`)).toBe(0);
+    abort.abort();
+
+    // Even the UNLOCKED second tab session is blocked by the DB exam_attempts check!
+    const tab2Join = await backend.app.inject({
+      method: "POST",
+      url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/join`,
+      headers: {
+        host: "127.0.0.1",
+        authorization: `Bearer ${studentTab2.accessToken}`,
+      },
+      payload: {},
+    });
+    expect(tab2Join.statusCode).toBe(403);
+    expect(tab2Join.json().code).toBe("exam_collab_forbidden");
+
+    // Non-exam workspace SSE subscription is ALSO blocked with 403 during active exam!
+    const tab2Sse = await fetch(
+      `${address}${OIDE_API_PREFIX}/realtime/stream?topics=workspace:${workspaceId}`,
+      {
+        headers: { authorization: `Bearer ${studentTab2.accessToken}` },
+      },
+    );
+    expect(tab2Sse.status).toBe(403);
+
+    // Simulate a lingering collaborator row, then resume the exam -> resume path MUST evict too!
+    backend.dbManager.writeTx((db) => {
+      db.prepare(
+        `UPDATE workspace_collaborators SET left_at = NULL WHERE workspace_id = ? AND user_id = ?`,
+      ).run(workspaceId, studentTab1.userId);
+    }, "test:simulate-stale-collab");
+    expect(
+      backend.collabAuthority.isActiveCollaborator(workspaceId, studentTab1.userId),
+    ).toBe(true);
+
+    const resumeRes = await backend.app.inject({
+      method: "POST",
+      url: `${OIDE_API_PREFIX}/exams/${examId}/enter`,
+      headers: {
+        host: "127.0.0.1",
+        authorization: `Bearer ${studentTab2.accessToken}`,
+      },
+      payload: { startCode: "5678" },
+    });
+    expect(resumeRes.statusCode).toBe(200);
+    expect(
+      backend.collabAuthority.isActiveCollaborator(workspaceId, studentTab1.userId),
+    ).toBe(false);
   });
 });

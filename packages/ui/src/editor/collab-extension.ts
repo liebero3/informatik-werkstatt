@@ -71,9 +71,13 @@ export interface CollabEditorReceiver {
 
 export interface EditorCollabConfig {
   readonly enabled?: boolean;
+  /** Stable session/file key (e.g. `${workspaceId}:${fileId}`) used to key the CM6 compartment. */
+  readonly sessionKey?: string;
   readonly startVersion: number;
   readonly clientId: string;
   readonly role: CollabRole;
+  /** Optional live role getter so role switches do not recreate the `@codemirror/collab` compartment. */
+  readonly getRole?: () => CollabRole;
   readonly remoteCursors?: readonly RemoteCollaboratorCursor[];
   readonly presenceThrottleMs?: number;
   readonly onPushUpdates?: (payload: {
@@ -316,6 +320,9 @@ export const collabEditorTheme: Extension = EditorView.theme({
  * Applies serialized remote updates to an `EditorView` via `@codemirror/collab`
  * `receiveUpdates()`. `@codemirror/collab` marks the resulting transaction with
  * `Transaction.remote`, which `lockedRegionsGuard` permits.
+ *
+ * Returns `false` (instead of throwing uncaught) if the payload is malformed or
+ * out-of-sync so the caller can trigger a deterministic full-document resync.
  */
 export function applySerializedRemoteUpdates(
   view: EditorView,
@@ -324,19 +331,35 @@ export function applySerializedRemoteUpdates(
   if (updates.length === 0) {
     return false;
   }
-  const cmUpdates: Update[] = updates.map((u) => ({
-    clientID: u.clientId,
-    changes: ChangeSet.fromJSON(u.changes),
-  }));
-  const tr = receiveUpdates(view.state, cmUpdates);
-  view.dispatch(tr);
-  return true;
+  try {
+    const cmUpdates: Update[] = [];
+    for (const u of updates) {
+      const changes = ChangeSet.fromJSON(u.changes);
+      cmUpdates.push({
+        clientID: u.clientId,
+        changes,
+      });
+    }
+    let expectedLen = view.state.doc.length;
+    for (const u of cmUpdates) {
+      if (u.changes.length !== expectedLen) {
+        return false;
+      }
+      expectedLen = u.changes.newLength;
+    }
+    const tr = receiveUpdates(view.state, cmUpdates);
+    view.dispatch(tr);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
  * Creates a CodeMirror 6 collaborative editing extension backed by
  * `@codemirror/collab` with remote cursor/selection decorations, throttled
- * presence reporting, and `navigator` read-only enforcement.
+ * presence reporting, trailing-keystroke follow-up flushing, and `navigator`
+ * read-only enforcement.
  */
 export function createCollabExtension(config: EditorCollabConfig): Extension {
   if (config.enabled === false) {
@@ -348,6 +371,8 @@ export function createCollabExtension(config: EditorCollabConfig): Extension {
   const collabPlugin = ViewPlugin.fromClass(
     class {
       private pushing = false;
+      private pendingFollowUp = false;
+      private destroyed = false;
       private lastPresenceSentMs = 0;
       private readonly view: EditorView;
 
@@ -356,8 +381,8 @@ export function createCollabExtension(config: EditorCollabConfig): Extension {
 
         if (config.remoteCursors !== undefined && config.remoteCursors.length > 0) {
           queueMicrotask(() => {
-            if (!this.view.dom.isConnected) {
-              // Still dispatch so headless tests without DOM attachment work cleanly.
+            if (this.destroyed) {
+              return;
             }
             this.view.dispatch({
               effects: setRemoteCollaboratorCursors.of(config.remoteCursors!),
@@ -369,6 +394,9 @@ export function createCollabExtension(config: EditorCollabConfig): Extension {
           applyRemoteUpdates: (updates) =>
             applySerializedRemoteUpdates(this.view, updates),
           setRemoteCursors: (cursors) => {
+            if (this.destroyed) {
+              return;
+            }
             this.view.dispatch({
               effects: setRemoteCollaboratorCursors.of(cursors),
             });
@@ -378,7 +406,8 @@ export function createCollabExtension(config: EditorCollabConfig): Extension {
       }
 
       update(update: ViewUpdate): void {
-        if (update.docChanged && config.role !== "navigator") {
+        const activeRole = config.getRole?.() ?? config.role;
+        if (update.docChanged && activeRole !== "navigator") {
           void this.flushPendingUpdates();
         }
         if (update.selectionSet && config.onPresenceChange !== undefined) {
@@ -392,7 +421,11 @@ export function createCollabExtension(config: EditorCollabConfig): Extension {
       }
 
       private async flushPendingUpdates(): Promise<void> {
-        if (this.pushing || config.onPushUpdates === undefined) {
+        if (this.destroyed || config.onPushUpdates === undefined) {
+          return;
+        }
+        if (this.pushing) {
+          this.pendingFollowUp = true;
           return;
         }
         const pending = sendableUpdates(this.view.state);
@@ -400,6 +433,7 @@ export function createCollabExtension(config: EditorCollabConfig): Extension {
           return;
         }
         this.pushing = true;
+        this.pendingFollowUp = false;
         try {
           const version = getSyncedVersion(this.view.state);
           const serialized: CollabSerializedUpdate[] = pending.map((u) => ({
@@ -409,10 +443,16 @@ export function createCollabExtension(config: EditorCollabConfig): Extension {
           await config.onPushUpdates({ version, updates: serialized });
         } finally {
           this.pushing = false;
+          if (this.pendingFollowUp && !this.destroyed) {
+            this.pendingFollowUp = false;
+            void this.flushPendingUpdates();
+          }
         }
       }
 
       destroy(): void {
+        this.destroyed = true;
+        this.pendingFollowUp = false;
         config.onRegisterReceiver?.(null);
       }
     },
@@ -428,7 +468,8 @@ export function createCollabExtension(config: EditorCollabConfig): Extension {
     collabPlugin,
   ];
 
-  if (config.role === "navigator") {
+  // When mounted standalone (without a live getRole compartment), enforce readOnly here.
+  if (config.getRole === undefined && config.role === "navigator") {
     extensions.push(EditorState.readOnly.of(true));
   }
 

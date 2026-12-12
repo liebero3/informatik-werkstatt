@@ -1,12 +1,14 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { collab, getSyncedVersion, receiveUpdates, sendableUpdates } from "@codemirror/collab";
 import { ChangeSet, EditorState } from "@codemirror/state";
+import { ViewPlugin, type EditorView } from "@codemirror/view";
 import {
   buildCollabExtension,
   lockedRegionsField,
   lockedRegionsGuard,
 } from "./CodeEditorCm6.js";
 import {
+  applySerializedRemoteUpdates,
   buildRemoteCursorDecorations,
   COLLAB_OKABE_ITO_PALETTE,
   createCollabExtension,
@@ -250,5 +252,87 @@ describe("CM6 Collab Extension & Remote Cursors", () => {
     expect(stateB.doc.toString()).toBe("hello world!");
     expect(getSyncedVersion(stateA)).toBe(2);
     expect(getSyncedVersion(stateB)).toBe(2);
+  });
+
+  it("handles malformed remote ChangeSet JSON safely without throwing uncaught exceptions", () => {
+    const state = EditorState.create({
+      doc: "hello",
+      extensions: [collab({ startVersion: 1, clientID: "clientA" })],
+    });
+    const fakeView = {
+      state,
+      dispatch: vi.fn(),
+    } as unknown as EditorView;
+
+    // Document length is 5, but ChangeSet claims length 99 -> must return false, not throw!
+    const ok = applySerializedRemoteUpdates(fakeView, [
+      { clientId: "clientB", changes: [99] },
+    ]);
+    expect(ok).toBe(false);
+    expect(fakeView.dispatch).not.toHaveBeenCalled();
+  });
+
+  it("flushes trailing keystrokes that arrive while an onPushUpdates call is in-flight", async () => {
+    let releaseFirstPush!: () => void;
+    const pushedVersions: number[] = [];
+    const pushedCounts: number[] = [];
+
+    const onPushUpdates = vi.fn(async (payload: { version: number; updates: readonly unknown[] }) => {
+      pushedVersions.push(payload.version);
+      pushedCounts.push(payload.updates.length);
+      if (pushedVersions.length === 1) {
+        await new Promise<void>((resolve) => {
+          releaseFirstPush = resolve;
+        });
+      }
+    });
+
+    const ext = createCollabExtension({
+      sessionKey: "ws1:f1",
+      startVersion: 1,
+      clientId: "clientA",
+      role: "driver",
+      onPushUpdates,
+    });
+
+    // Exercise the ViewPlugin directly with a minimal mock EditorView
+    let currentState = EditorState.create({
+      doc: "a",
+      extensions: [ext],
+    });
+
+    // Extract the ViewPlugin from the extension list and drive two overlapping docChanged updates
+    const extList = Array.isArray(ext) ? ext : [ext];
+    const plugin = extList.find((item) => item instanceof ViewPlugin) as unknown as
+      | { create: (v: EditorView) => { update: (u: unknown) => void; destroy: () => void } }
+      | undefined;
+    expect(plugin).toBeDefined();
+
+    const fakeView = {
+      get state() {
+        return currentState;
+      },
+      dispatch: vi.fn(),
+    } as unknown as EditorView;
+
+    const instance = plugin!.create(fakeView);
+
+    // First keystroke starts in-flight push
+    currentState = currentState.update({ changes: { from: 1, to: 1, insert: "b" } }).state;
+    instance.update({ docChanged: true, selectionSet: false, state: currentState });
+    expect(onPushUpdates).toHaveBeenCalledTimes(1);
+
+    // Second keystroke arrives while first push is still in-flight
+    currentState = currentState.update({ changes: { from: 2, to: 2, insert: "c" } }).state;
+    instance.update({ docChanged: true, selectionSet: false, state: currentState });
+    expect(onPushUpdates).toHaveBeenCalledTimes(1);
+
+    // Resolve first push -> follow-up push MUST fire immediately for trailing keystroke!
+    releaseFirstPush();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(onPushUpdates).toHaveBeenCalledTimes(2);
+    expect(pushedCounts).toEqual([1, 2]);
+    instance.destroy();
   });
 });

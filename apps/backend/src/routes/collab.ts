@@ -105,6 +105,27 @@ function authorizeCollabAccess(
     };
   }
 
+  // 1b. Fail-closed DB check: block ANY user with an active writing exam attempt
+  // (even across separate sessions/tabs before workspace ownership is checked).
+  const activeExamAttempt = dbManager.read((db) => {
+    return db
+      .prepare(
+        `SELECT 1 AS ok
+           FROM exam_attempts
+          WHERE user_id = ? AND state = 'writing'
+          LIMIT 1`,
+      )
+      .get(userId) as { ok: number } | undefined;
+  });
+  if (activeExamAttempt !== undefined) {
+    return {
+      ok: false,
+      statusCode: 403,
+      code: "exam_collab_forbidden",
+      message: "Collaboration is strictly forbidden during an active exam attempt",
+    };
+  }
+
   const row = dbManager.read((db) => {
     return db
       .prepare(
@@ -410,8 +431,22 @@ export function registerCollabRoutes(
         });
       }
 
+      // Require active collaborator membership (or workspace owner / course staff) to read file state.
+      if (
+        !auth.ctx.isWorkspaceOwner &&
+        !auth.ctx.isTeacherGuest &&
+        !collabAuthority.isActiveCollaborator(wsId, auth.ctx.userId)
+      ) {
+        return reply.code(403).send({
+          code: "collab_not_joined",
+          message: "Join the collaboration session before reading file state",
+        });
+      }
+
       try {
-        const state = collabAuthority.getFileState(wsId, fileId);
+        const state = collabAuthority.getFileState(wsId, fileId, {
+          isStaff: auth.ctx.isTeacherGuest,
+        });
         return reply.code(200).send(state);
       } catch (err: unknown) {
         return sendCollabError(reply, err);
@@ -459,6 +494,7 @@ export function registerCollabRoutes(
           workspaceId: wsId,
           fileId,
           userId: auth.ctx.userId,
+          isStaff: auth.ctx.isTeacherGuest,
           clientVersion: body.version,
           updates: body.updates,
         });

@@ -20,6 +20,8 @@ const DEFAULT_FLUSH_DEBOUNCE_MS = 3_000;
 const DEFAULT_PRESENCE_THROTTLE_MS = 250;
 const MAX_HISTORY_UPDATES_PER_FILE = 500;
 const MAX_COLLAB_DOC_BYTES = 256 * 1024;
+const MAX_CHANGESET_OPS = 512;
+const MAX_CHANGESET_INSERT_BYTES = 128 * 1024;
 
 export class CollabError extends Error {
   readonly code: string;
@@ -43,6 +45,17 @@ export class CollabError extends Error {
 }
 
 /**
+ * Normalizes line endings (`\r\n` and lone `\r`) to `\n` so server document
+ * offsets match CodeMirror 6 `Text.of(...)` UTF-16 positions identically.
+ */
+export function normalizeLineEndings(text: string): string {
+  if (!text.includes("\r")) {
+    return text;
+  }
+  return text.replace(/\r\n?/g, "\n");
+}
+
+/**
  * Applies a CodeMirror 6 `ChangeSet.toJSON()` representation to a UTF-16 JS string.
  *
  * CM6 ChangeSet JSON format:
@@ -50,13 +63,23 @@ export class CollabError extends Error {
  * - array `[deleteLen, ...insertedLines]`: delete `deleteLen` code units and insert
  *   `insertedLines.join("\n")` (an array `[deleteLen]` deletes without inserting).
  *
- * The total retained + deleted length MUST match `doc.length` exactly.
+ * Enforces strict op-count and inserted-byte bounds, forbids raw `\n`/`\r` inside
+ * individual line elements, and requires exact document-length coverage.
  */
 export function applyCm6ChangeSetJson(
   doc: string,
   changes: CollabChangeSetJson,
 ): string {
+  if (!Array.isArray(changes) || changes.length > MAX_CHANGESET_OPS) {
+    throw new CollabError(
+      "collab_invalid_changeset",
+      400,
+      `ChangeSet exceeds maximum of ${MAX_CHANGESET_OPS} operations`,
+    );
+  }
+
   let pos = 0;
+  let totalInsertedBytes = 0;
   const parts: string[] = [];
 
   for (const item of changes) {
@@ -82,7 +105,7 @@ export function applyCm6ChangeSetJson(
       continue;
     }
 
-    if (!Array.isArray(item) || item.length === 0) {
+    if (!Array.isArray(item) || item.length === 0 || item.length > MAX_CHANGESET_OPS) {
       throw new CollabError(
         "collab_invalid_changeset",
         400,
@@ -118,9 +141,25 @@ export function applyCm6ChangeSetJson(
             "ChangeSet inserted line must be a string",
           );
         }
+        if (line.includes("\n") || line.includes("\r")) {
+          throw new CollabError(
+            "collab_invalid_changeset",
+            400,
+            "ChangeSet line elements must not contain raw newline or carriage-return characters",
+          );
+        }
         insertedLines.push(line);
       }
-      parts.push(insertedLines.join("\n"));
+      const insertedText = insertedLines.join("\n");
+      totalInsertedBytes += Buffer.byteLength(insertedText, "utf8");
+      if (totalInsertedBytes > MAX_CHANGESET_INSERT_BYTES) {
+        throw new CollabError(
+          "collab_invalid_changeset",
+          400,
+          `ChangeSet inserted payload exceeds maximum of ${MAX_CHANGESET_INSERT_BYTES} bytes`,
+        );
+      }
+      parts.push(insertedText);
     }
   }
 
@@ -163,9 +202,12 @@ interface HistoryEntry {
 interface CollabFileDoc {
   readonly fileId: number;
   readonly mimeType: string;
+  readonly isLocked: boolean;
+  readonly isHiddenTest: boolean;
   doc: string;
   version: number;
-  dirty: boolean;
+  dirtyRevision: number;
+  flushedRevision: number;
   readonly history: HistoryEntry[];
   readonly pendingContributors: Set<number>;
 }
@@ -176,6 +218,15 @@ interface WorkspaceCollabSession {
   readonly files: Map<number, CollabFileDoc>;
   readonly lastPresenceByUser: Map<number, number>;
   flushTimer: ReturnType<typeof setTimeout> | null;
+}
+
+interface WorkspaceFileRow {
+  readonly id: number;
+  readonly mime_type: string;
+  readonly content_text: string;
+  readonly version: number;
+  readonly is_locked: number;
+  readonly is_hidden_test: number;
 }
 
 export interface CollabAuthorityOptions {
@@ -199,6 +250,7 @@ export interface CollabPushUpdatesParams {
   readonly workspaceId: number;
   readonly fileId: number;
   readonly userId: number;
+  readonly isStaff: boolean;
   readonly clientVersion: number;
   readonly updates: readonly CollabSerializedUpdate[];
 }
@@ -235,21 +287,7 @@ export class CollabAuthority {
       options.presenceThrottleMs ?? DEFAULT_PRESENCE_THROTTLE_MS;
   }
 
-  private getOrCreateSession(workspaceId: number): WorkspaceCollabSession {
-    let session = this.sessions.get(workspaceId);
-    if (session !== undefined) {
-      return session;
-    }
-
-    session = {
-      workspaceId,
-      participants: new Map<number, ActiveParticipant>(),
-      files: new Map<number, CollabFileDoc>(),
-      lastPresenceByUser: new Map<number, number>(),
-      flushTimer: null,
-    };
-
-    // Hydrate any active collaborators already present in SQLite (e.g. across restarts).
+  private loadActiveParticipantsFromDb(workspaceId: number): ActiveParticipant[] {
     const rows = this.dbManager.read((db) => {
       return db
         .prepare(
@@ -268,24 +306,64 @@ export class CollabAuthority {
       }>;
     });
 
-    for (const row of rows) {
-      session.participants.set(row.user_id, {
-        userId: row.user_id,
-        displayName: row.display_name,
-        role: row.collab_role,
-        colorSlot: row.color_slot,
-        joinedAtMs: row.joined_at,
-      });
-    }
+    return rows.map((row) => ({
+      userId: row.user_id,
+      displayName: row.display_name,
+      role: row.collab_role,
+      colorSlot: row.color_slot,
+      joinedAtMs: row.joined_at,
+    }));
+  }
 
+  /**
+   * Returns an existing in-memory session or hydrates one from SQLite ONLY if
+   * active collaborators exist (avoids unbounded RAM allocation on read-only probes).
+   */
+  private getExistingOrHydrateSession(
+    workspaceId: number,
+  ): WorkspaceCollabSession | null {
+    const existing = this.sessions.get(workspaceId);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const dbParticipants = this.loadActiveParticipantsFromDb(workspaceId);
+    if (dbParticipants.length === 0) {
+      return null;
+    }
+    const session: WorkspaceCollabSession = {
+      workspaceId,
+      participants: new Map<number, ActiveParticipant>(),
+      files: new Map<number, CollabFileDoc>(),
+      lastPresenceByUser: new Map<number, number>(),
+      flushTimer: null,
+    };
+    for (const p of dbParticipants) {
+      session.participants.set(p.userId, p);
+    }
     this.sessions.set(workspaceId, session);
     return session;
   }
 
-  private serializeParticipants(
-    session: WorkspaceCollabSession,
+  private getOrCreateSession(workspaceId: number): WorkspaceCollabSession {
+    const existing = this.getExistingOrHydrateSession(workspaceId);
+    if (existing !== undefined && existing !== null) {
+      return existing;
+    }
+    const session: WorkspaceCollabSession = {
+      workspaceId,
+      participants: new Map<number, ActiveParticipant>(),
+      files: new Map<number, CollabFileDoc>(),
+      lastPresenceByUser: new Map<number, number>(),
+      flushTimer: null,
+    };
+    this.sessions.set(workspaceId, session);
+    return session;
+  }
+
+  private serializeParticipantsList(
+    participants: Iterable<ActiveParticipant>,
   ): CollabParticipant[] {
-    return [...session.participants.values()]
+    return [...participants]
       .sort((a, b) => a.joinedAtMs - b.joinedAtMs || a.userId - b.userId)
       .map((p) => ({
         userId: String(p.userId),
@@ -294,6 +372,12 @@ export class CollabAuthority {
         colorSlot: p.colorSlot,
         joinedAt: new Date(p.joinedAtMs).toISOString(),
       }));
+  }
+
+  private serializeParticipants(
+    session: WorkspaceCollabSession,
+  ): CollabParticipant[] {
+    return this.serializeParticipantsList(session.participants.values());
   }
 
   private countActiveStudents(session: WorkspaceCollabSession): number {
@@ -338,32 +422,47 @@ export class CollabAuthority {
     });
   }
 
-  private getOrLoadFileDoc(
-    session: WorkspaceCollabSession,
+  private readWorkspaceFileRow(
+    workspaceId: number,
     fileId: number,
-  ): CollabFileDoc {
-    const existing = session.files.get(fileId);
-    if (existing !== undefined) {
-      return existing;
-    }
-
-    const row = this.dbManager.read((db) => {
+  ): WorkspaceFileRow | undefined {
+    return this.dbManager.read((db) => {
       return db
         .prepare(
-          `SELECT id, mime_type, content_text, version
+          `SELECT id, mime_type, content_text, version, is_locked, is_hidden_test
              FROM workspace_files
             WHERE id = ? AND workspace_id = ? AND is_folder = 0`,
         )
-        .get(fileId, session.workspaceId) as
-        | {
-            id: number;
-            mime_type: string;
-            content_text: string;
-            version: number;
-          }
-        | undefined;
+        .get(fileId, workspaceId) as WorkspaceFileRow | undefined;
     });
+  }
 
+  private assertNotHiddenTest(isHiddenTest: boolean, isStaff: boolean): void {
+    if (!isHiddenTest) {
+      return;
+    }
+    if (!isStaff) {
+      throw new CollabError("file_not_found", 404, "File not found");
+    }
+    throw new CollabError(
+      "hidden_test_collab_forbidden",
+      403,
+      "Hidden test files cannot be accessed or edited via collaboration",
+    );
+  }
+
+  private getOrLoadFileDoc(
+    session: WorkspaceCollabSession,
+    fileId: number,
+    isStaff: boolean,
+  ): CollabFileDoc {
+    const existing = session.files.get(fileId);
+    if (existing !== undefined) {
+      this.assertNotHiddenTest(existing.isHiddenTest, isStaff);
+      return existing;
+    }
+
+    const row = this.readWorkspaceFileRow(session.workspaceId, fileId);
     if (row === undefined) {
       throw new CollabError(
         "file_not_found",
@@ -372,12 +471,18 @@ export class CollabAuthority {
       );
     }
 
+    const isHiddenTest = row.is_hidden_test === 1;
+    this.assertNotHiddenTest(isHiddenTest, isStaff);
+
     const fileDoc: CollabFileDoc = {
       fileId: row.id,
       mimeType: row.mime_type,
-      doc: row.content_text,
+      isLocked: row.is_locked === 1,
+      isHiddenTest,
+      doc: normalizeLineEndings(row.content_text),
       version: row.version,
-      dirty: false,
+      dirtyRevision: 0,
+      flushedRevision: 0,
       history: [],
       pendingContributors: new Set<number>(),
     };
@@ -391,7 +496,10 @@ export class CollabAuthority {
     }
     session.flushTimer = setTimeout(() => {
       session.flushTimer = null;
-      void this.flushWorkspace(session.workspaceId);
+      void this.flushWorkspace(session.workspaceId).catch(() => {
+        // Never allow background flush errors to trigger unhandledRejection;
+        // dirtyRevision > flushedRevision remains set for retry or shutdown drain.
+      });
     }, this.flushDebounceMs);
     session.flushTimer.unref?.();
   }
@@ -418,7 +526,12 @@ export class CollabAuthority {
 
   /**
    * Joins a user into a workspace collaboration session.
-   * Enforces the 4-student cap (teacher_guest does not consume student slots).
+   *
+   * Security invariants:
+   * - Max 4 student collaborators (`teacher_guest` does not consume student slots).
+   * - Non-owner classmates ALWAYS join as read-only `"navigator"` (cannot self-promote
+   *   via `preferredRole: "driver"`). Only the workspace owner, course staff
+   *   (`"teacher_guest"`), or an explicit `POST /role` promotion grants write access.
    */
   join(params: CollabJoinParams): CollabJoinResponse {
     const session = this.getOrCreateSession(params.workspaceId);
@@ -449,13 +562,11 @@ export class CollabAuthority {
     let role: CollabRole;
     if (params.isTeacherGuest) {
       role = "teacher_guest";
-    } else if (params.preferredRole !== undefined) {
-      role = params.preferredRole;
+    } else if (params.isWorkspaceOwner) {
+      role = params.preferredRole ?? "driver";
     } else {
-      const hasDriver = [...session.participants.values()].some(
-        (p) => p.role === "driver",
-      );
-      role = !hasDriver || params.isWorkspaceOwner ? "driver" : "navigator";
+      // Non-owner classmates ALWAYS start as read-only navigator.
+      role = "navigator";
     }
 
     const colorSlot = this.pickColorSlot(session);
@@ -502,10 +613,26 @@ export class CollabAuthority {
     workspaceId: number,
     userId: number,
   ): Promise<CollabLeaveResponse> {
-    const session = this.getOrCreateSession(workspaceId);
+    const session = this.getExistingOrHydrateSession(workspaceId);
+    const leftAtMs = Date.now();
+
+    if (session === null) {
+      this.dbManager.writeTx((db) => {
+        db.prepare(
+          `UPDATE workspace_collaborators
+              SET left_at = ?
+            WHERE workspace_id = ? AND user_id = ? AND left_at IS NULL`,
+        ).run(leftAtMs, workspaceId, userId);
+      }, "collab:leave");
+      return {
+        workspaceId: String(workspaceId),
+        left: false,
+        participants: [],
+      };
+    }
+
     const existed = session.participants.delete(userId);
     session.lastPresenceByUser.delete(userId);
-    const leftAtMs = Date.now();
 
     this.dbManager.writeTx((db) => {
       db.prepare(
@@ -537,8 +664,8 @@ export class CollabAuthority {
   }
 
   /**
-   * Immediately evicts a user from all active collaboration sessions
-   * (invoked when a user enters an exam attempt).
+   * Immediately evicts a user from all active collaboration sessions AND severs
+   * any open `workspace:*` SSE streams owned by that user (invoked on exam entry/resume).
    */
   async evictUserFromAllSessions(userId: number): Promise<number> {
     const workspaceIds = new Set<number>();
@@ -567,6 +694,14 @@ export class CollabAuthority {
       await this.leave(wsId, userId);
       evicted += 1;
     }
+
+    // Sever all active workspace:* SSE streams for this user immediately!
+    this.broker.evictOwnerTopicStreams(
+      `user:${userId}`,
+      "workspace:",
+      "session_revoked",
+    );
+
     return evicted;
   }
 
@@ -578,7 +713,14 @@ export class CollabAuthority {
     readonly targetUserId: number;
     readonly role: "driver" | "navigator";
   }): CollabRoleUpdateResponse {
-    const session = this.getOrCreateSession(params.workspaceId);
+    const session = this.getExistingOrHydrateSession(params.workspaceId);
+    if (session === null) {
+      throw new CollabError(
+        "collab_participant_not_found",
+        404,
+        "Target user is not an active collaborator in this workspace",
+      );
+    }
     const target = session.participants.get(params.targetUserId);
     if (target === undefined) {
       throw new CollabError(
@@ -615,28 +757,57 @@ export class CollabAuthority {
   /**
    * Returns the authoritative full text, monotonic version, and participant list
    * for deterministic resync (e.g. after iPad 9s background teardown or disconnect).
+   * Does NOT allocate persistent `sessions` Map entries when no session is active.
    */
-  getFileState(workspaceId: number, fileId: number): CollabFileStateResponse {
-    const session = this.getOrCreateSession(workspaceId);
-    const fileDoc = this.getOrLoadFileDoc(session, fileId);
+  getFileState(
+    workspaceId: number,
+    fileId: number,
+    options?: { readonly isStaff?: boolean },
+  ): CollabFileStateResponse {
+    const isStaff = options?.isStaff === true;
+    const session = this.getExistingOrHydrateSession(workspaceId);
+    if (session !== null) {
+      const fileDoc = this.getOrLoadFileDoc(session, fileId, isStaff);
+      return {
+        workspaceId: String(workspaceId),
+        fileId: String(fileId),
+        version: fileDoc.version,
+        content: fileDoc.doc,
+        contentSha256: sha256TextHex(fileDoc.doc),
+        participants: this.serializeParticipants(session),
+      };
+    }
+
+    // No active collab session: read directly from SQLite without leaking a Map entry.
+    const row = this.readWorkspaceFileRow(workspaceId, fileId);
+    if (row === undefined) {
+      throw new CollabError(
+        "file_not_found",
+        404,
+        `File ${fileId} not found in workspace ${workspaceId}`,
+      );
+    }
+    this.assertNotHiddenTest(row.is_hidden_test === 1, isStaff);
+    const normalized = normalizeLineEndings(row.content_text);
     return {
       workspaceId: String(workspaceId),
       fileId: String(fileId),
-      version: fileDoc.version,
-      content: fileDoc.doc,
-      contentSha256: sha256TextHex(fileDoc.doc),
-      participants: this.serializeParticipants(session),
+      version: row.version,
+      content: normalized,
+      contentSha256: sha256TextHex(normalized),
+      participants: [],
     };
   }
 
   /**
    * Accepts a batch of CM6 operational-transform updates at `clientVersion`.
-   * Rejects `navigator` edits with HTTP 403 and stale versions with HTTP 409.
+   * Rejects `navigator` edits with 403, `is_locked` files with 403, `is_hidden_test`
+   * files unconditionally, and stale versions with 409.
    */
   pushUpdates(params: CollabPushUpdatesParams): CollabPushUpdatesResponse {
-    const session = this.getOrCreateSession(params.workspaceId);
-    const participant = session.participants.get(params.userId);
-    if (participant === undefined) {
+    const session = this.getExistingOrHydrateSession(params.workspaceId);
+    const participant = session?.participants.get(params.userId);
+    if (session === null || participant === undefined) {
       throw new CollabError(
         "collab_not_joined",
         403,
@@ -651,7 +822,15 @@ export class CollabAuthority {
       );
     }
 
-    const fileDoc = this.getOrLoadFileDoc(session, params.fileId);
+    const fileDoc = this.getOrLoadFileDoc(session, params.fileId, params.isStaff);
+    if (fileDoc.isLocked) {
+      throw new CollabError(
+        "file_locked",
+        403,
+        "This file is locked and cannot be edited",
+      );
+    }
+
     if (params.clientVersion !== fileDoc.version) {
       const missedUpdates =
         params.clientVersion < fileDoc.version
@@ -688,7 +867,7 @@ export class CollabAuthority {
     while (fileDoc.history.length > MAX_HISTORY_UPDATES_PER_FILE) {
       fileDoc.history.shift();
     }
-    fileDoc.dirty = true;
+    fileDoc.dirtyRevision += 1;
     fileDoc.pendingContributors.add(params.userId);
 
     this.scheduleFlush(session);
@@ -711,12 +890,12 @@ export class CollabAuthority {
 
   /**
    * Broadcasts ephemeral cursor/selection presence over SSE, throttled to ~4 Hz
-   * per user with zero SQLite writes.
+   * per user with zero SQLite writes and zero Map allocation for non-joined callers.
    */
   publishPresence(params: CollabPresenceParams): { readonly broadcast: boolean } {
-    const session = this.getOrCreateSession(params.workspaceId);
-    const participant = session.participants.get(params.userId);
-    if (participant === undefined) {
+    const session = this.getExistingOrHydrateSession(params.workspaceId);
+    const participant = session?.participants.get(params.userId);
+    if (session === null || participant === undefined) {
       throw new CollabError(
         "collab_not_joined",
         403,
@@ -783,6 +962,8 @@ export class CollabAuthority {
 
   /**
    * Persists all dirty collaborative files for a workspace atomically to CAS + `workspace_files`.
+   * Uses monotonic `dirtyRevision` vs `flushedRevision` so edits arriving mid-flush
+   * are guaranteed to be persisted on a follow-up pass.
    */
   async flushWorkspace(workspaceId: number): Promise<void> {
     const inFlight = this.flushInFlight.get(workspaceId);
@@ -801,25 +982,28 @@ export class CollabAuthority {
     }
 
     const run = (async () => {
-      const dirtyFiles = [...session.files.values()].filter((f) => f.dirty);
+      const dirtyFiles = [...session.files.values()].filter(
+        (f) => f.dirtyRevision > f.flushedRevision,
+      );
       if (dirtyFiles.length === 0) {
         return;
       }
 
-      const snapshots = dirtyFiles.map((fileDoc) => {
-        fileDoc.dirty = false;
-        return {
-          fileId: fileDoc.fileId,
-          mimeType: fileDoc.mimeType,
-          doc: fileDoc.doc,
-          version: fileDoc.version,
-        };
-      });
+      const snapshots = dirtyFiles.map((fileDoc) => ({
+        fileDoc,
+        fileId: fileDoc.fileId,
+        mimeType: fileDoc.mimeType,
+        doc: fileDoc.doc,
+        version: fileDoc.version,
+        targetRevision: fileDoc.dirtyRevision,
+      }));
 
       const persistedBlobs: Array<{
+        readonly fileDoc: CollabFileDoc;
         readonly fileId: number;
         readonly doc: string;
         readonly version: number;
+        readonly targetRevision: number;
         readonly sha256: string;
         readonly sizeBytes: number;
       }> = [];
@@ -828,9 +1012,11 @@ export class CollabAuthority {
         const buf = Buffer.from(snap.doc, "utf8");
         const blob = await this.casStore.put(buf, { mimeType: snap.mimeType });
         persistedBlobs.push({
+          fileDoc: snap.fileDoc,
           fileId: snap.fileId,
           doc: snap.doc,
           version: snap.version,
+          targetRevision: snap.targetRevision,
           sha256: blob.sha256,
           sizeBytes: blob.uncompressedBytes,
         });
@@ -866,6 +1052,20 @@ export class CollabAuthority {
             WHERE id = ?`,
         ).run(workspaceId);
       }, "collab:flush");
+
+      let hasMoreDirty = false;
+      for (const item of persistedBlobs) {
+        item.fileDoc.flushedRevision = Math.max(
+          item.fileDoc.flushedRevision,
+          item.targetRevision,
+        );
+        if (item.fileDoc.dirtyRevision > item.fileDoc.flushedRevision) {
+          hasMoreDirty = true;
+        }
+      }
+      if (hasMoreDirty && session.participants.size > 0) {
+        this.scheduleFlush(session);
+      }
     })();
 
     this.flushInFlight.set(workspaceId, run);

@@ -519,7 +519,16 @@ export function CodeEditorCm6({
           ),
         ),
         lspCompartment.of(buildLspExtension(lspProviderRef.current)),
-        collabCompartment.of(buildCollabExtension(collabRef.current)),
+        collabCompartment.of(
+          buildCollabExtension(
+            collabRef.current !== undefined
+              ? {
+                  ...collabRef.current,
+                  getRole: () => collabRef.current?.role ?? "navigator",
+                }
+              : undefined,
+          ),
+        ),
         runShortcutKeymap,
         keymap.of([
           ...closeBracketsKeymap,
@@ -649,22 +658,31 @@ export function CodeEditorCm6({
     });
   }, [lspProvider, lspProvider?.enabled]);
 
-  // Reconfigure realtime collaboration extension without recreating the EditorView
+  // Reconfigure realtime collaboration compartment ONLY when session identity changes
+  // (never on React re-renders or driver/navigator role switches, which are handled by readOnlyCompartment).
+  const collabEnabled = collab?.enabled;
+  const collabSessionKey = collab?.sessionKey;
+  const collabStartVersion = collab?.startVersion;
+  const collabClientId = collab?.clientId;
   useEffect(() => {
     const view = viewRef.current;
     if (view === null) {
       return;
     }
+    const currentCollab = collabRef.current;
     view.dispatch({
-      effects: collabCompartment.reconfigure(buildCollabExtension(collab)),
+      effects: collabCompartment.reconfigure(
+        buildCollabExtension(
+          currentCollab !== undefined
+            ? {
+                ...currentCollab,
+                getRole: () => collabRef.current?.role ?? "navigator",
+              }
+            : undefined,
+        ),
+      ),
     });
-  }, [
-    collab,
-    collab?.enabled,
-    collab?.startVersion,
-    collab?.clientId,
-    collab?.role,
-  ]);
+  }, [collabEnabled, collabSessionKey, collabStartVersion, collabClientId]);
 
   // Update inline diagnostics without recreating the EditorView
   useEffect(() => {

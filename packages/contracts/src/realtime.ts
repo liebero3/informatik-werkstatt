@@ -72,14 +72,20 @@ export type CollabParticipant = Static<typeof CollabParticipantSchema>;
  * Serialized CodeMirror 6 `ChangeSet.toJSON()` payload:
  * - integer `n >= 0`: retain `n` UTF-16 code units
  * - array `[deleteLen, ...insertedLines]`: delete `deleteLen` and insert `insertedLines.join("\n")`
+ * Bounded to prevent operational-transform DoS payloads.
  */
 export const CollabChangeSetJsonSchema = Type.Array(
   Type.Union([
     Type.Integer({ minimum: 0 }),
-    Type.Array(Type.Union([Type.Integer({ minimum: 0 }), Type.String()]), {
-      minItems: 1,
-    }),
+    Type.Array(
+      Type.Union([
+        Type.Integer({ minimum: 0 }),
+        Type.String({ maxLength: 65_536 }),
+      ]),
+      { minItems: 1, maxItems: 512 },
+    ),
   ]),
+  { maxItems: 512 },
 );
 export type CollabChangeSetJson = Static<typeof CollabChangeSetJsonSchema>;
 

@@ -891,6 +891,9 @@ export function registerExamRoutes(
             ).run(existingAttempt.id, authCtx.sessionIdHash);
           }, "exams:resume-session-lock");
 
+          // Evict the student from any active collaboration sessions immediately on exam resume.
+          await collabAuthority?.evictUserFromAllSessions(userId);
+
           const deadlineMs =
             existingAttempt.deadline_at !== null
               ? Date.parse(existingAttempt.deadline_at)
