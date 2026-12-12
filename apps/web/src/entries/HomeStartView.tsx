@@ -204,6 +204,7 @@ export function HomeStartView({
 
   return (
     <div
+      data-profile={profile}
       style={{
         minHeight: "100dvh",
         width: "100%",
@@ -585,7 +586,7 @@ export function HomeStartView({
             ) : (
               <>
                 <div
-                  role="tablist"
+                  role="group"
                   aria-label="Kurse"
                   style={{
                     display: "flex",
@@ -599,8 +600,7 @@ export function HomeStartView({
                       <button
                         key={course.id}
                         type="button"
-                        role="tab"
-                        aria-selected={isSelected}
+                        aria-pressed={isSelected}
                         onClick={() => onSelectCourse(course.id)}
                         style={{
                           padding: "8px 14px",

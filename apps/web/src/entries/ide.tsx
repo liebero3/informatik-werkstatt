@@ -414,6 +414,7 @@ function IdeApp() {
 
   // Backend Course / Assignment / Workspace state
   const [courses, setCourses] = useState<readonly CourseSummary[]>([]);
+  const [coursesLoaded, setCoursesLoaded] = useState<boolean>(false);
   const [selectedCourseId, setSelectedCourseId] = useState<string>("");
   const [assignments, setAssignments] = useState<readonly AssignmentSummary[]>([]);
   const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceDetail | null>(null);
@@ -806,9 +807,21 @@ function IdeApp() {
     if (principal === null) {
       setCourses([]);
       setAssignments([]);
+      setCoursesLoaded(false);
       return;
     }
-    void loadCourses().catch(() => {});
+    setCoursesLoaded(false);
+    let cancelled = false;
+    void loadCourses()
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) {
+          setCoursesLoaded(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [loadCourses, principal]);
 
   useEffect(() => {
@@ -905,7 +918,7 @@ function IdeApp() {
 
   const navigateToRoute = useCallback(
     (nextRoute: IdeRoute, mode: "push" | "replace" = "push") => {
-      if (isExamMode && nextRoute.kind === "home") {
+      if (isExamMode && !ideRoutesEqual(routeRef.current, nextRoute)) {
         return;
       }
       if (activeWorkspaceIdRef.current !== null && !ideRoutesEqual(routeRef.current, nextRoute)) {
@@ -1045,30 +1058,20 @@ function IdeApp() {
       setRouteStatusNotice(null);
       return;
     }
+    if (!coursesLoaded) {
+      return;
+    }
+    const matchedCourse = courses.find(
+      (course) => course.slug === route.courseSlug,
+    );
+    if (matchedCourse === undefined) {
+      setRouteStatusNotice(
+        `Kurs „${route.courseSlug}“ wurde nicht gefunden oder du bist nicht eingeschrieben.`,
+      );
+      return;
+    }
     void (async () => {
       try {
-        let courseList = courses;
-        if (courseList.length === 0) {
-          const coursesRes = await apiFetch(`${OIDE_API_PREFIX}/courses`);
-          if (navSeqRef.current !== seq) {
-            return;
-          }
-          if (coursesRes.ok) {
-            courseList = (await coursesRes.json()) as CourseSummary[];
-            setCourses(courseList);
-          }
-        }
-        const matchedCourse = courseList.find(
-          (course) => course.slug === route.courseSlug,
-        );
-        if (matchedCourse === undefined) {
-          if (navSeqRef.current === seq) {
-            setRouteStatusNotice(
-              `Kurs „${route.courseSlug}“ wurde nicht gefunden oder du bist nicht eingeschrieben.`,
-            );
-          }
-          return;
-        }
         setSelectedCourseId(matchedCourse.id);
         const assignRes = await apiFetch(
           `${OIDE_API_PREFIX}/courses/${encodeURIComponent(matchedCourse.id)}/assignments`,
@@ -1134,6 +1137,7 @@ function IdeApp() {
     applyFreeWorkshop,
     applyLoadedWorkspace,
     courses,
+    coursesLoaded,
     principal,
     resetGradeState,
     route,
@@ -1142,6 +1146,9 @@ function IdeApp() {
 
   const handleOpenAssignment = useCallback(
     async (assignment: AssignmentSummary, courseOverride?: CourseSummary) => {
+      if (isExamMode) {
+        return;
+      }
       setSnapshotStatus(null);
       resetGradeState();
       try {
@@ -1189,6 +1196,7 @@ function IdeApp() {
       apiFetch,
       applyLoadedWorkspace,
       courses,
+      isExamMode,
       navigateToRoute,
       resetGradeState,
       saveEngine,
@@ -2020,7 +2028,7 @@ function IdeApp() {
         )}
       </section>
 
-      {principal !== null ? (
+      {!isExamMode && principal !== null ? (
         <section
           aria-label="Kurse und Aufgaben"
           style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "12px" }}
@@ -2086,59 +2094,63 @@ function IdeApp() {
         </section>
       ) : null}
 
-      <section
-        aria-label="Schnellstart-Module"
-        style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "12px" }}
-      >
-        <h3 class="oide-section-heading">Schnellstart</h3>
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
-            gap: "6px",
-          }}
+      {!isExamMode ? (
+        <section
+          aria-label="Schnellstart-Module"
+          style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "12px" }}
         >
-          {(
-            [
-              { kind: "java", label: "Java 21" },
-              { kind: "sql", label: "SQL" },
-              { kind: "blocks", label: "Blöcke (Kl. 6)" },
-              { kind: "python", label: "Python" },
-              { kind: "web", label: "Web" },
-              { kind: "automata", label: "Automaten" },
-              { kind: "struktogramm", label: "Struktogramm" },
-            ] as const
-          ).map((item) => (
-            <button
-              key={item.kind}
-              type="button"
-              class={`oide-btn oide-btn--compact${moduleKind === item.kind && activeWorkspace === null ? " oide-btn--primary" : ""}`}
-              onClick={() =>
-                navigateToRoute({ kind: "workshop", moduleKind: item.kind }, "push")
-              }
-            >
-              {item.label}
-            </button>
-          ))}
-        </div>
-      </section>
+          <h3 class="oide-section-heading">Schnellstart</h3>
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+              gap: "6px",
+            }}
+          >
+            {(
+              [
+                { kind: "java", label: "Java 21" },
+                { kind: "sql", label: "SQL" },
+                { kind: "blocks", label: "Blöcke (Kl. 6)" },
+                { kind: "python", label: "Python" },
+                { kind: "web", label: "Web" },
+                { kind: "automata", label: "Automaten" },
+                { kind: "struktogramm", label: "Struktogramm" },
+              ] as const
+            ).map((item) => (
+              <button
+                key={item.kind}
+                type="button"
+                class={`oide-btn oide-btn--compact${moduleKind === item.kind && activeWorkspace === null ? " oide-btn--primary" : ""}`}
+                onClick={() =>
+                  navigateToRoute({ kind: "workshop", moduleKind: item.kind }, "push")
+                }
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        </section>
+      ) : null}
 
-      <section
-        aria-label="Übungseinheiten"
-        style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "12px" }}
-      >
-        <h3 class="oide-section-heading">Übung</h3>
-        <button
-          type="button"
-          class={`oide-btn oide-btn--compact${practiceOpen ? " oide-btn--primary" : ""}`}
-          style={{ width: "100%", justifyContent: "flex-start" }}
-          aria-pressed={practiceOpen}
-          onClick={() => setPracticeOpen((prev) => !prev)}
+      {!isExamMode ? (
+        <section
+          aria-label="Übungseinheiten"
+          style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "12px" }}
         >
-          <BookIcon size={14} />
-          <span>Üben (PRIMM &amp; Parsons)</span>
-        </button>
-      </section>
+          <h3 class="oide-section-heading">Übung</h3>
+          <button
+            type="button"
+            class={`oide-btn oide-btn--compact${practiceOpen ? " oide-btn--primary" : ""}`}
+            style={{ width: "100%", justifyContent: "flex-start" }}
+            aria-pressed={practiceOpen}
+            onClick={() => setPracticeOpen((prev) => !prev)}
+          >
+            <BookIcon size={14} />
+            <span>Üben (PRIMM &amp; Parsons)</span>
+          </button>
+        </section>
+      ) : null}
 
       {activeWorkspace !== null ? (
         <section
@@ -2238,8 +2250,9 @@ function IdeApp() {
   const showHomeStartView =
     !isExamMode &&
     (route.kind === "home" ||
-      (principal === null &&
-        (route.kind === "assignment" || route.kind === "workspace")));
+      ((route.kind === "assignment" || route.kind === "workspace") &&
+        (principal === null ||
+          (routeStatusNotice !== null && activeWorkspace === null))));
 
   const practiceModal = practiceOpen ? (
     <div
@@ -2333,6 +2346,33 @@ function IdeApp() {
         drawerContent={drawerContent}
         topBanner={
           <>
+            {routeStatusNotice !== null ? (
+              <div
+                role="status"
+                aria-label="Navigationshinweis"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "8px",
+                  padding: "8px 12px",
+                  borderBottom: "1px solid var(--oide-border)",
+                  background: "var(--oide-warning-soft)",
+                  color: "var(--oide-fg)",
+                  fontSize: "13px",
+                }}
+              >
+                <span>{routeStatusNotice}</span>
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon"
+                  aria-label="Navigationshinweis schließen"
+                  onClick={() => setRouteStatusNotice(null)}
+                >
+                  <CloseIcon size={14} />
+                </button>
+              </div>
+            ) : null}
             <IceBanner
               fingerprint={iceFingerprint}
               reproService={reproService}

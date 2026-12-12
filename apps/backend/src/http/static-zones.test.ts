@@ -131,7 +131,7 @@ describe("Backend static 4-zone web serving", () => {
       expect(res.headers["cross-origin-embedder-policy"]).toBeUndefined();
     }
 
-    // Unsafe /app/* subpaths (traversal, hidden sourcemaps, precompressed artifacts) must return 404.
+    // Unsafe /app/* subpaths (traversal, hidden sourcemaps, precompressed artifacts, control chars) must return 404.
     for (const unsafeUrl of [
       "/app/../secret",
       "/app/%2e%2e/secret",
@@ -139,6 +139,8 @@ describe("Backend static 4-zone web serving", () => {
       "/app/foo.map.br",
       "/app/foo.gz",
       "/app/foo%00bar",
+      "/app/foo%0d%0abar",
+      "/app/foo%1fbar",
       "/app/foo%5cbar",
     ]) {
       const res = await backend.app.inject({

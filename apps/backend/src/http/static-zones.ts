@@ -63,11 +63,14 @@ function isSafeRelativeAssetPath(rawRel: string): boolean {
   return true;
 }
 
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
 function isSafeSpaSubpath(rawRel: string): boolean {
   if (rawRel.length === 0) {
     return true;
   }
-  if (rawRel.includes("\0") || rawRel.includes("\\")) {
+  if (CONTROL_CHAR_RE.test(rawRel) || rawRel.includes("\\")) {
     return false;
   }
   let decoded: string;
@@ -76,7 +79,7 @@ function isSafeSpaSubpath(rawRel: string): boolean {
   } catch {
     return false;
   }
-  if (decoded.includes("\0") || decoded.includes("\\")) {
+  if (CONTROL_CHAR_RE.test(decoded) || decoded.includes("\\")) {
     return false;
   }
   if (isForbiddenAssetFilename(decoded)) {
