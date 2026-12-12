@@ -548,7 +548,7 @@ export const diagnosticsTheme: Extension = EditorView.theme({
   ".oide-cm6-diag-line-info": {
     borderBottom: "2px dotted var(--oide-info)",
   },
-  ".oide-cm6-jump-line": {
+  ".cm-line.oide-cm6-jump-line, .cm-line.cm-activeLine.oide-cm6-jump-line": {
     backgroundColor: "var(--oide-accent-soft)",
   },
   ".cm-gutter.oide-cm6-diag-gutter": {

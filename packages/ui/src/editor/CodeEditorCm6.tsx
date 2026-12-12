@@ -150,10 +150,8 @@ export function buildFontSizeExtension(fontSizePx?: number): Extension {
     return [];
   }
   const clamped = Math.max(10, Math.min(32, Math.round(fontSizePx)));
-  return EditorView.theme({
-    "&": {
-      fontSize: `${clamped}px`,
-    },
+  return EditorView.editorAttributes.of({
+    style: `--oide-code-size: ${clamped}px`,
   });
 }
 
@@ -273,16 +271,18 @@ export const oideEditorTheme: Extension = EditorView.theme({
     backgroundColor: "var(--oide-editor-active-gutter, var(--oide-surface-raised))",
     color: "var(--oide-fg)",
   },
-  ".cm-matchingBracket": {
-    backgroundColor: "var(--oide-editor-bracket-match, var(--oide-accent-soft))",
-    outline: "1px solid var(--oide-editor-bracket-match-border, var(--oide-accent))",
-    borderRadius: "2px",
-  },
-  ".cm-nonmatchingBracket": {
-    backgroundColor: "var(--oide-editor-bracket-mismatch, var(--oide-danger-soft))",
-    outline: "1px solid var(--oide-editor-bracket-mismatch-border, var(--oide-danger))",
-    borderRadius: "2px",
-  },
+  ".cm-matchingBracket, &.cm-focused .cm-matchingBracket, &.cm-editor.cm-focused .cm-matchingBracket":
+    {
+      backgroundColor: "var(--oide-editor-bracket-match, var(--oide-accent-soft))",
+      outline: "1px solid var(--oide-editor-bracket-match-border, var(--oide-accent))",
+      borderRadius: "2px",
+    },
+  ".cm-nonmatchingBracket, &.cm-focused .cm-nonmatchingBracket, &.cm-editor.cm-focused .cm-nonmatchingBracket":
+    {
+      backgroundColor: "var(--oide-editor-bracket-mismatch, var(--oide-danger-soft))",
+      outline: "1px solid var(--oide-editor-bracket-mismatch-border, var(--oide-danger))",
+      borderRadius: "2px",
+    },
   ".cm-cursor, .cm-dropCursor": {
     borderLeftColor: "var(--oide-fg)",
   },
@@ -460,6 +460,9 @@ export function CodeEditorCm6({
         indentOnInput(),
         bracketMatching(),
         closeBrackets(),
+        createDiagnosticsExtension({
+          getOnApplyQuickFix: () => onApplyQuickFixRef.current,
+        }),
         oideEditorTheme,
         darkThemeCompartment.of(EditorView.darkTheme.of(isDarkTheme(themeRef.current))),
         languageCompartment.of(getLanguageExtension(resolvedLanguageRef.current)),
@@ -467,9 +470,6 @@ export function CodeEditorCm6({
         fontSizeCompartment.of(buildFontSizeExtension(fontSizeRef.current)),
         wordWrapCompartment.of(wordWrapRef.current ? EditorView.lineWrapping : []),
         readOnlyCompartment.of(EditorState.readOnly.of(readOnlyRef.current)),
-        createDiagnosticsExtension({
-          getOnApplyQuickFix: () => onApplyQuickFixRef.current,
-        }),
         runShortcutKeymap,
         keymap.of([
           ...closeBracketsKeymap,

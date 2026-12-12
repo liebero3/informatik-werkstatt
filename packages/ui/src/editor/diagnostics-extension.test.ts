@@ -183,6 +183,7 @@ describe("diagnostics-extension (Issue #47)", () => {
     expect(css).toContain("wavy var(--oide-danger)");
     expect(css).toContain("dashed var(--oide-warning)");
     expect(css).toContain("dotted var(--oide-info)");
-    expect(css).toContain(".oide-cm6-jump-line");
+    expect(css).toContain(".cm-line.oide-cm6-jump-line");
+    expect(css).toContain(".cm-line.cm-activeLine.oide-cm6-jump-line");
   });
 });

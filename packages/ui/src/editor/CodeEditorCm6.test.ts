@@ -94,7 +94,10 @@ describe("CodeEditorCm6 theme & dark-mode gutter (Issue #43)", () => {
     expect(css).toContain(".cm-gutters");
     expect(css).toContain(".cm-activeLine");
     expect(css).toContain(".cm-activeLineGutter");
-    expect(css).toContain(".cm-matchingBracket");
+    expect(css).toContain(".cm-focused .cm-matchingBracket");
+    expect(css).toContain(".cm-editor.cm-focused .cm-matchingBracket");
+    expect(css).toContain(".cm-focused .cm-nonmatchingBracket");
+    expect(css).toContain(".cm-editor.cm-focused .cm-nonmatchingBracket");
     expect(css).toContain(".cm-cursor");
   });
 });
@@ -244,6 +247,8 @@ describe("CodeEditorCm6 editing ergonomics & compartments (Issues #45, #46)", ()
     expect(state.readOnly).toBe(false);
     expect(state.tabSize).toBe(2);
 
+    const initialStyleModulesCount = state.facet(EditorView.styleModule).length;
+
     state = state.update({
       effects: [
         languageCompartment.reconfigure(getLanguageExtension("python")),
@@ -256,10 +261,26 @@ describe("CodeEditorCm6 editing ergonomics & compartments (Issues #45, #46)", ()
 
     expect(state.readOnly).toBe(true);
     expect(state.tabSize).toBe(4);
-    const css = state
-      .facet(EditorView.styleModule)
-      .map((m) => m.getRules())
-      .join("\n");
-    expect(css).toContain("16px");
+
+    // fontSizePx overrides --oide-code-size via editorAttributes with zero new StyleModules
+    const editorAttrs = state.facet(EditorView.editorAttributes);
+    const styles = editorAttrs
+      .map((a) => (typeof a === "function" ? undefined : a.style))
+      .filter((s): s is string => typeof s === "string");
+    expect(styles).toContain("--oide-code-size: 16px");
+
+    const afterFirstFontChange = state.facet(EditorView.styleModule).length;
+    state = state.update({
+      effects: fontSizeCompartment.reconfigure(buildFontSizeExtension(20)),
+    }).state;
+    expect(state.facet(EditorView.styleModule).length).toBe(afterFirstFontChange);
+    expect(state.facet(EditorView.styleModule).length).toBeGreaterThanOrEqual(
+      initialStyleModulesCount,
+    );
+    const updatedStyles = state
+      .facet(EditorView.editorAttributes)
+      .map((a) => (typeof a === "function" ? undefined : a.style))
+      .filter((s): s is string => typeof s === "string");
+    expect(updatedStyles).toContain("--oide-code-size: 20px");
   });
 });
