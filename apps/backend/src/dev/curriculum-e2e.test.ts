@@ -13,6 +13,9 @@ import {
   getDatabaseStdlibSources,
   runJUnitTests,
 } from "../../../../packages/java-engine/dist/index.js";
+import { runPython } from "../../../../packages/edu-modules/dist/python/index.js";
+import { StageMode } from "@oide/contracts/stage-protocol";
+import { HeadlessStage } from "../../../../packages/stage/dist/headless/index.js";
 import { createApp } from "../app.js";
 import { loadConfigFromEnv } from "../config.js";
 import { verifyExamArchive } from "../exams/archive-builder.js";
@@ -168,6 +171,29 @@ describe("PR #29 Full-Stack Curriculum & Cross-Engine E2E Suite", () => {
     expect(starterReport.total).toBe(3);
     expect(starterReport.failed).toBeGreaterThan(0);
     expect(starterReport.passed).toBeLessThan(starterReport.total);
+  });
+
+  it("executes curriculum/diff9-python/turtle-bluete via @oide/edu-modules/python (solution draws Turtle segments, starter runs cleanly)", () => {
+    const pyTaskDir = path.join(CURRICULUM_DIR, "diff9-python/turtle-bluete");
+    const solutionSource = readFileSync(path.join(pyTaskDir, "solution/main.py"), "utf8");
+    const starterSource = readFileSync(path.join(pyTaskDir, "starter/main.py"), "utf8");
+
+    const solutionRes = runPython(solutionSource, { fileName: "solution/main.py" });
+    expect(solutionRes.exitStatus).toBe("ok");
+    expect(solutionRes.diagnostics).toEqual([]);
+    expect(solutionRes.stagePackets.length).toBeGreaterThan(0);
+
+    const stage = new HeadlessStage();
+    for (const pkt of solutionRes.stagePackets) {
+      stage.applyBatch(pkt);
+    }
+    expect(stage.mode).toBe(StageMode.Turtle);
+    // 12 petals * 4 square sides = 48 drawn Turtle line segments
+    expect(stage.drawnSegments).toHaveLength(48);
+
+    const starterRes = runPython(starterSource, { fileName: "starter/main.py" });
+    expect(starterRes.exitStatus).toBe("ok");
+    expect(starterRes.diagnostics).toEqual([]);
   });
 
   it("exercises full platform HTTP lifecycle: 4 zones, blind SpeedGrader + CSRF, Help-Queue Cluster Alert, and Exam 2.0 Ed25519 Archive", async () => {

@@ -85,13 +85,13 @@ A clean-room MIT sample curriculum lives in [`curriculum/`](./curriculum/oide-co
 
 ```bash
 # Verify the sample curriculum course & all task manifests offline
-pnpm --filter @oide/cli exec oide verify ./curriculum
+node packages/cli/dist/bin.js verify ./curriculum
 
 # Start the Model Context Protocol (MCP) stdio server
-pnpm --filter @oide/cli exec oide mcp
+node packages/cli/dist/bin.js mcp
 
-# Inspect / import a legacy database (read-only)
-pnpm --filter @oide/cli exec oide import-legacy-db --help
+# Show all CLI subcommands and options (including import-legacy-db)
+node packages/cli/dist/bin.js --help
 ```
 
 ---

@@ -1,5 +1,5 @@
 # @oide:locked-start
-import turtle
+from werkstatt import Turtle
 
 
 def zeichne_quadrat(t, laenge):
@@ -15,11 +15,10 @@ def zeichne_bluete(t, anzahl, laenge):
 
 
 def main():
-    t = turtle.Turtle()
-    t.pencolor("#0072B2")
-    t.pensize(2)
+    t = Turtle()
+    t.set_color("#0072B2")
+    t.set_width(2)
     zeichne_bluete(t, 12, 70)
 
 
-if __name__ == "__main__":
-    main()
+main()
