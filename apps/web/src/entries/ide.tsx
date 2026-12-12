@@ -128,6 +128,23 @@ const PROFILES: readonly { readonly id: UiProfileId; readonly label: string }[] 
   { id: "sek2", label: "Sek II / Abitur" },
 ];
 
+type HelpTopicTag =
+  | "syntax"
+  | "logic"
+  | "pointers"
+  | "sql"
+  | "understanding"
+  | "other";
+
+const HELP_TOPICS: readonly { readonly id: HelpTopicTag; readonly label: string }[] = [
+  { id: "syntax", label: "Syntax" },
+  { id: "logic", label: "Logik" },
+  { id: "pointers", label: "Zeiger" },
+  { id: "sql", label: "SQL" },
+  { id: "understanding", label: "Verständnis" },
+  { id: "other", label: "Sonstiges" },
+];
+
 type SaveIndicatorState =
   | "idle"
   | "saving"
@@ -190,6 +207,14 @@ function IdeApp() {
   const [activeFile, setActiveFile] = useState<WorkspaceFile | null>(null);
   const [saveState, setSaveState] = useState<SaveIndicatorState>("idle");
   const [snapshotStatus, setSnapshotStatus] = useState<string | null>(null);
+
+  // Quiet Live-Help Queue state (strictly ephemeral in RAM, 0 local browser storage)
+  const [helpPanelOpen, setHelpPanelOpen] = useState<boolean>(false);
+  const [helpRaised, setHelpRaised] = useState<boolean>(false);
+  const [helpTopic, setHelpTopic] = useState<HelpTopicTag>("understanding");
+  const [helpNote, setHelpNote] = useState<string>("");
+  const [helpBusy, setHelpBusy] = useState<boolean>(false);
+  const [helpStatus, setHelpStatus] = useState<string | null>(null);
 
   const editorApiRef = useRef<CodeEditorApi | null>(null);
   const activeWorkspaceIdRef = useRef<string | null>(null);
@@ -532,6 +557,57 @@ function IdeApp() {
     );
   }, [activeFilePath, moduleKind, source]);
 
+  const handleRaiseHand = useCallback(async () => {
+    setHelpBusy(true);
+    try {
+      const trimmedNote = helpNote.trim().slice(0, 200);
+      if (principal !== null && selectedCourseId.length > 0) {
+        const res = await apiFetch(
+          `${OIDE_API_PREFIX}/courses/${encodeURIComponent(selectedCourseId)}/help-requests`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              topicTag: helpTopic,
+              ...(trimmedNote.length > 0 ? { note: trimmedNote } : {}),
+              ...(activeWorkspace !== null ? { workspaceId: activeWorkspace.id } : {}),
+            }),
+          },
+        );
+        if (!res.ok) {
+          setHelpStatus(`Meldung fehlgeschlagen (HTTP ${res.status}).`);
+          return;
+        }
+        setHelpRaised(true);
+        setHelpStatus("Ruhig gemeldet — Lehrkraft sieht deine Anfrage.");
+      } else {
+        setHelpRaised(true);
+        setHelpStatus("Hand lokal gehoben (Offline-/Vorschau-Modus).");
+      }
+    } catch {
+      setHelpRaised(true);
+      setHelpStatus("Hand lokal gehoben (Server nicht erreichbar).");
+    } finally {
+      setHelpBusy(false);
+    }
+  }, [activeWorkspace, apiFetch, helpNote, helpTopic, principal, selectedCourseId]);
+
+  const handleLowerHand = useCallback(async () => {
+    setHelpBusy(true);
+    try {
+      if (principal !== null && selectedCourseId.length > 0) {
+        await apiFetch(
+          `${OIDE_API_PREFIX}/courses/${encodeURIComponent(selectedCourseId)}/help-requests/mine`,
+          { method: "DELETE" },
+        ).catch(() => {});
+      }
+      setHelpRaised(false);
+      setHelpNote("");
+      setHelpStatus("Meldung zurückgezogen.");
+    } finally {
+      setHelpBusy(false);
+    }
+  }, [apiFetch, principal, selectedCourseId]);
+
   const handleSharedWipe = useCallback(() => {
     void authClient.logout();
     void nativeHost.wipeSharedDevice();
@@ -541,6 +617,10 @@ function IdeApp() {
     setActiveFilePath("Main.java");
     setSource(DEFAULT_SOURCE);
     setSaveState("idle");
+    setHelpRaised(false);
+    setHelpPanelOpen(false);
+    setHelpNote("");
+    setHelpStatus(null);
     setConsoleOutput("Gerätesitzung geleert (0 Bytes lokal gespeichert).");
   }, [authClient, nativeHost]);
 
@@ -559,13 +639,19 @@ function IdeApp() {
         onClick: handleToggleBeamerOptOut,
       },
       {
+        id: "help-hand",
+        labelDe: helpRaised ? "✋ Hand gehoben" : "✋ Hand heben",
+        pressed: helpRaised,
+        onClick: () => setHelpPanelOpen((prev) => !prev),
+      },
+      {
         id: "snapshot",
         labelDe: "📌 Snapshot",
         disabled: activeWorkspace === null,
         onClick: () => void handleCreateSnapshot(),
       },
     ],
-    [activeWorkspace, beamerOptOut, handleCreateSnapshot, handleRun, handleToggleBeamerOptOut],
+    [activeWorkspace, beamerOptOut, handleCreateSnapshot, handleRun, handleToggleBeamerOptOut, helpRaised],
   );
 
   const handleExecuteSql = useCallback(
@@ -1180,12 +1266,85 @@ function IdeApp() {
         activeFilePath={activeFilePath}
         drawerContent={drawerContent}
         topBanner={
-          <IceBanner
-            fingerprint={iceFingerprint}
-            reproService={reproService}
-            onReportClick={() => setBugModalOpen(true)}
-            onDismiss={() => setIceFingerprint(null)}
-          />
+          <>
+            <IceBanner
+              fingerprint={iceFingerprint}
+              reproService={reproService}
+              onReportClick={() => setBugModalOpen(true)}
+              onDismiss={() => setIceFingerprint(null)}
+            />
+            {helpPanelOpen ? (
+              <div
+                role="region"
+                aria-label="Ruhig Hand heben"
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  gap: "8px",
+                  padding: "8px 12px",
+                  borderBottom: "1px solid var(--oide-border)",
+                  background: helpRaised ? "#FFF4E5" : "var(--oide-surface, #f8fafc)",
+                }}
+              >
+                <strong style={{ fontSize: "0.9rem" }}>✋ Ruhige Live-Hilfe:</strong>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                  <span class="oide-sr-only">Thema der Frage</span>
+                  <select
+                    aria-label="Thema der Frage"
+                    value={helpTopic}
+                    onChange={(e) => setHelpTopic(e.currentTarget.value as HelpTopicTag)}
+                    style={{ minHeight: "36px", padding: "0 8px" }}
+                  >
+                    {HELP_TOPICS.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <input
+                  type="text"
+                  maxLength={200}
+                  aria-label="Kurze Notiz (optional)"
+                  placeholder="Optional: kurze Stichworte (max. 200 Zeichen)"
+                  value={helpNote}
+                  onInput={(e) => setHelpNote(e.currentTarget.value)}
+                  style={{ flex: "1 1 200px", minHeight: "36px", padding: "0 8px" }}
+                />
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--primary"
+                  disabled={helpBusy}
+                  onClick={() => void handleRaiseHand()}
+                >
+                  {helpRaised ? "Anfrage aktualisieren" : "Hand heben"}
+                </button>
+                {helpRaised ? (
+                  <button
+                    type="button"
+                    class="oide-btn"
+                    disabled={helpBusy}
+                    onClick={() => void handleLowerHand()}
+                  >
+                    Hat sich erledigt
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  class="oide-btn"
+                  onClick={() => setHelpPanelOpen(false)}
+                >
+                  Schließen
+                </button>
+                {helpStatus !== null ? (
+                  <span role="status" style={{ fontSize: "0.85rem", fontWeight: 600 }}>
+                    {helpStatus}
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
+          </>
         }
         bottomLeft={
           <>

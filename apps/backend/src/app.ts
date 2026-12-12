@@ -8,6 +8,7 @@ import { CasBlobStore } from "./storage/cas-blob-store.js";
 import { GitObjectStore } from "./storage/git-object-store.js";
 import { ShutdownCoordinator } from "./lifecycle/shutdown-coordinator.js";
 import { RealtimeBroker } from "./realtime/broker.js";
+import { HelpQueueService } from "./realtime/help-queue.js";
 import { SessionService } from "./auth/session-service.js";
 import {
   OidcAdapter,
@@ -26,6 +27,7 @@ import { registerCourseRoutes } from "./routes/courses.js";
 import { registerBeamerRoutes } from "./routes/beamer.js";
 import { registerSqlRoutes, type RegisterSqlRoutesOptions } from "./routes/sql.js";
 import { registerExamRoutes } from "./routes/exams.js";
+import { registerHelpQueueRoutes } from "./routes/help-queue.js";
 import { AgentAuthService } from "./agent/agent-auth.js";
 import { registerAgentRoutes } from "./routes/agent.js";
 import {
@@ -51,6 +53,7 @@ export interface BackendApp {
   readonly casStore: CasBlobStore;
   readonly gitStore: GitObjectStore;
   readonly broker: RealtimeBroker;
+  readonly helpQueueService: HelpQueueService;
   readonly sessionService: SessionService;
   readonly agentAuthService: AgentAuthService;
   readonly oidcAdapter: OidcAdapter | undefined;
@@ -77,6 +80,7 @@ export function createApp(
   const broker = new RealtimeBroker({
     heartbeatIntervalMs: config.sseHeartbeatIntervalMs,
   });
+  const helpQueueService = new HelpQueueService();
   const sessionService = new SessionService(dbManager);
   sessionService.ensureDefaultSchool();
   const agentAuthService = new AgentAuthService(
@@ -211,6 +215,7 @@ export function createApp(
   registerBeamerRoutes(app, { dbManager, sessionService, broker });
   registerSqlRoutes(app, overrides?.sqlRoutes);
   registerExamRoutes(app, { dbManager, casStore, gitStore, broker });
+  registerHelpQueueRoutes(app, { dbManager, broker, helpQueueService });
   if (config.enabledDocks.includes("agent")) {
     registerAgentRoutes(app, { config, dbManager, casStore, agentAuthService });
   }
@@ -293,6 +298,7 @@ export function createApp(
     casStore,
     gitStore,
     broker,
+    helpQueueService,
     sessionService,
     agentAuthService,
     oidcAdapter,

@@ -18,8 +18,9 @@ import {
 } from "./slug-helpers.js";
 import { SpeedGraderPanel } from "./SpeedGraderPanel.js";
 import { ExamControlPanel } from "./ExamControlPanel.js";
+import { HelpQueuePanel } from "./HelpQueuePanel.js";
 
-type CockpitTab = "courses" | "speedgrader" | "exams" | "beamer" | "bugs";
+type CockpitTab = "courses" | "help" | "speedgrader" | "exams" | "beamer" | "bugs";
 
 const MODULE_KINDS: readonly { readonly id: ModuleKind; readonly label: string }[] = [
   { id: "struktogramm", label: "Struktogramm" },
@@ -518,6 +519,13 @@ export function CockpitApp() {
               </button>
               <button
                 type="button"
+                class={`oide-btn${tab === "help" ? " oide-btn--primary" : ""}`}
+                onClick={() => setTab("help")}
+              >
+                Live-Hilfe
+              </button>
+              <button
+                type="button"
                 class={`oide-btn${tab === "speedgrader" ? " oide-btn--primary" : ""}`}
                 onClick={() => setTab("speedgrader")}
               >
@@ -683,6 +691,17 @@ export function CockpitApp() {
                   </ul>
                 </section>
               </div>
+            ) : null}
+
+            {tab === "help" ? (
+              <HelpQueuePanel
+                courses={courses}
+                selectedCourseId={selectedCourseId}
+                onSelectCourse={setSelectedCourseId}
+                apiFetch={apiFetch}
+                onNotice={setNotice}
+                onError={setErrorMsg}
+              />
             ) : null}
 
             {tab === "speedgrader" ? (
