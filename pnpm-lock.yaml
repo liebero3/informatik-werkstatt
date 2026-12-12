@@ -152,6 +152,16 @@ importers:
         specifier: 'catalog:'
         version: 26.6.12
 
+  packages/sql-engine:
+    dependencies:
+      '@oide/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+    devDependencies:
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.12
+
   packages/ui:
     dependencies:
       '@codemirror/state':
