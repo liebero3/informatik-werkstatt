@@ -481,6 +481,7 @@ function IdeApp() {
 
   const [route, setRoute] = useState<IdeRoute>(initialRoute);
   const [routeStatusNotice, setRouteStatusNotice] = useState<string | null>(null);
+  const [wipeHandoverNotice, setWipeHandoverNotice] = useState<string | null>(null);
   const [theme, setTheme] = useState<ThemeId>("light");
   const [profile, setProfile] = useState<UiProfileId>("sek2");
   const [editorFontSizePx, setEditorFontSizePx] = useState<number>(
@@ -575,6 +576,12 @@ function IdeApp() {
     readonly hasCollision: boolean;
   } | null>(null);
   const parsonsCancelRef = useRef<HTMLButtonElement | null>(null);
+  const parsonsHandoffInFlightRef = useRef<boolean>(false);
+  const pendingDiagnosticJumpRef = useRef<{
+    readonly path: string;
+    readonly line: number;
+    readonly column: number;
+  } | null>(null);
 
   // Collapsible Partnerarbeit details for small viewports (#116)
   const [collabDetailsExpanded, setCollabDetailsExpanded] = useState<boolean>(true);
@@ -873,7 +880,7 @@ function IdeApp() {
   }, [pendingParsonsHandoff]);
 
   useEffect(() => {
-    if (!practiceOpen || typeof document === "undefined") {
+    if (!practiceOpen || pendingParsonsHandoff !== null || typeof document === "undefined") {
       return;
     }
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -885,16 +892,52 @@ function IdeApp() {
     return () => {
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [practiceOpen]);
+  }, [pendingParsonsHandoff, practiceOpen]);
+
+  // Execute deferred diagnostic jump after switching to another Java file (#115).
+  useEffect(() => {
+    const pending = pendingDiagnosticJumpRef.current;
+    if (pending === null || pending.path !== activeFilePath) {
+      return;
+    }
+    pendingDiagnosticJumpRef.current = null;
+    const rafId = requestAnimationFrame(() => {
+      editorApiRef.current?.jumpToPosition(pending.line, pending.column, { focus: true });
+    });
+    return () => {
+      cancelAnimationFrame(rafId);
+    };
+  }, [activeFilePath]);
+
+  // Clear wipe handover notice once the user leaves the Startseite (#101).
+  useEffect(() => {
+    if (route.kind !== "home") {
+      setWipeHandoverNotice(null);
+    }
+  }, [route.kind]);
 
   // Handle OIDC one-time handoff fragment (`#code=...`) if present, then scrub URL.
   useEffect(() => {
     const unsubscribe = authClient.onAuthChange((state) => {
       const nextUserId = state.principal?.userId ?? null;
       const prevUserId = lastPrincipalUserIdRef.current;
+      if (nextUserId !== null) {
+        setWipeHandoverNotice(null);
+      }
       if (prevUserId !== null && prevUserId !== nextUserId) {
-        // Account switch or logout: clear private free-workshop drafts (#96).
+        // Account switch or logout: clear private free-workshop drafts (#96)
+        // and reset the visible free editor state if currently on a free workshop route.
         clearAllFreeDrafts();
+        if (activeWorkspaceIdRef.current === null && routeRef.current.kind === "workshop") {
+          const currentKind = moduleKindRef.current;
+          const spec = getDefaultWorkshopSpec(currentKind);
+          setActiveFilePath(spec.filePath);
+          setSource(spec.source);
+          setBeamerOptOut(false);
+          if (currentKind === "java") {
+            setGuestJavaFiles([{ id: 1, path: spec.filePath, content: spec.source }]);
+          }
+        }
       }
       lastPrincipalUserIdRef.current = nextUserId;
 
@@ -1157,6 +1200,7 @@ function IdeApp() {
     (ws: WorkspaceDetail, statusMessage?: string, preferredPath?: string) => {
       activeWorkspaceIdRef.current = ws.id;
       historyRequestSeqRef.current += 1;
+      setParsonsReturnContext(null);
       setHistoryModalOpen(false);
       setHistoryEntries([]);
       setActiveWorkspace(ws);
@@ -2679,7 +2723,7 @@ function IdeApp() {
       setConsoleOutput(
         nonEmptyLines === 0
           ? "Struktogramm ist leer (0 Zeilen mit Anweisungen) — füge zuerst Pseudocode ein."
-          : `Struktogramm-Struktur aktualisiert (${lineCount} Zeilen) — zum Bewerten „Prüfen“ verwenden.`,
+          : `Struktogramm-Vorschau aktualisiert (${lineCount} Zeilen) — dies prüft nur die Darstellung, keine fachliche Bewertung.`,
       );
       return;
     }
@@ -2897,7 +2941,8 @@ function IdeApp() {
     setPracticeOpen(false);
     setPrimmPhase("predict");
     setPrimmPrediction("");
-    setRouteStatusNotice(
+    setRouteStatusNotice(null);
+    setWipeHandoverNotice(
       "Gerätesitzung geleert — 0 Bytes lokal gespeichert. Das Gerät ist bereit für die nächste Person.",
     );
     setConsoleOutput("Gerätesitzung geleert (0 Bytes lokal gespeichert).");
@@ -3100,51 +3145,85 @@ function IdeApp() {
   );
 
   const executeParsonsHandoff = useCallback(
-    (code: string, mode: "add_file" | "replace") => {
-      if (hasActiveExamSession || isExamMode) {
+    async (code: string, mode: "add_file" | "replace") => {
+      if (hasActiveExamSession || isExamMode || parsonsHandoffInFlightRef.current) {
         return;
       }
+      parsonsHandoffInFlightRef.current = true;
+      try {
+        // Preserve current course workspace completely untouched (#98):
+        // await authoritative flush BEFORE detaching/resetting SaveEngine, NEVER call handleContentChange.
+        if (activeWorkspace !== null) {
+          const wsIdToFlush = activeWorkspace.id;
+          const wsTitle = activeWorkspace.title;
+          const returnRoute = routeRef.current;
 
-      // Preserve current course workspace completely untouched (#98):
-      // flush any pending edits and remember a 1-click return route, NEVER call handleContentChange.
-      if (activeWorkspace !== null) {
-        const wsIdToFlush = activeWorkspace.id;
-        setParsonsReturnContext({
-          route: routeRef.current,
-          title: activeWorkspace.title,
-        });
-        void saveEngine.flushAll(wsIdToFlush).catch(() => {});
-        activeWorkspaceIdRef.current = null;
-        saveEngine.resetFiles();
-        setActiveWorkspace(null);
-        setWorkspaceFiles([]);
-        setActiveFileId(null);
-        setHistoryModalOpen(false);
-        setHistoryEntries([]);
-        resetGradeState();
-        setSaveState("idle");
+          let flushResult: Awaited<ReturnType<SaveEngine["flushAll"]>>;
+          try {
+            flushResult = await saveEngine.flushAll(wsIdToFlush);
+          } catch {
+            flushResult = {
+              ok: false,
+              failedFileIds: [activeFileIdRef.current ?? "unknown"],
+              conflictFileIds: [],
+              frozenFileIds: [],
+            };
+          }
+
+          if (activeWorkspaceIdRef.current !== wsIdToFlush) {
+            return;
+          }
+
+          if (!flushResult.ok || saveEngine.hasPendingOrFailedChanges(wsIdToFlush)) {
+            // Keep pending edits intact in SaveEngine; abort handoff instead of losing changes.
+            setPendingParsonsHandoff(null);
+            setRouteStatusNotice(
+              "Änderungen in der Kursaufgabe konnten noch nicht gespeichert werden — Parsons-Übernahme abgebrochen, deine Kursdatei bleibt erhalten.",
+            );
+            setConsoleOutput(
+              "[Parsons] Übernahme abgebrochen: offene Änderungen der Kursdatei konnten noch nicht gespeichert werden.",
+            );
+            return;
+          }
+
+          setParsonsReturnContext({
+            route: returnRoute,
+            title: wsTitle,
+          });
+          activeWorkspaceIdRef.current = null;
+          saveEngine.resetFiles(wsIdToFlush);
+          setActiveWorkspace(null);
+          setWorkspaceFiles([]);
+          setActiveFileId(null);
+          setHistoryModalOpen(false);
+          setHistoryEntries([]);
+          resetGradeState();
+          setSaveState("idle");
+        }
+
+        const nextDraft = prepareParsonsJavaDraft(
+          freeDraftsRef.current.get("java"),
+          code,
+          mode,
+        );
+        freeDraftsRef.current.set("java", nextDraft);
+        setFreeDraftRevision((rev) => rev + 1);
+        setPendingParsonsHandoff(null);
+
+        appliedRouteKeyRef.current = "workshop:java";
+        setModuleKind("java");
+        setGuestJavaFiles(nextDraft.files);
+        setActiveFilePath(nextDraft.activeFilePath);
+        setSource(nextDraft.source);
+        setBeamerOptOut(false);
+        setPracticeOpen(false);
+        navigateToRoute({ kind: "workshop", moduleKind: "java" }, "push");
+        setConsoleOutput(
+          `[Parsons] Gelöste Methode als freie Datei „${nextDraft.activeFilePath}“ geöffnet (Kursdatei bleibt unverändert).`,
+        );
+      } finally {
+        parsonsHandoffInFlightRef.current = false;
       }
-
-      const nextDraft = prepareParsonsJavaDraft(
-        freeDraftsRef.current.get("java"),
-        code,
-        mode,
-      );
-      freeDraftsRef.current.set("java", nextDraft);
-      setFreeDraftRevision((rev) => rev + 1);
-      setPendingParsonsHandoff(null);
-
-      appliedRouteKeyRef.current = "workshop:java";
-      setModuleKind("java");
-      setGuestJavaFiles(nextDraft.files);
-      setActiveFilePath(nextDraft.activeFilePath);
-      setSource(nextDraft.source);
-      setBeamerOptOut(false);
-      setPracticeOpen(false);
-      navigateToRoute({ kind: "workshop", moduleKind: "java" }, "push");
-      setConsoleOutput(
-        `[Parsons] Gelöste Methode als freie Datei „${nextDraft.activeFilePath}“ geöffnet (Kursdatei bleibt unverändert).`,
-      );
     },
     [
       activeWorkspace,
@@ -3220,7 +3299,7 @@ function IdeApp() {
                 setPendingParsonsHandoff({ code, hasCollision });
                 return;
               }
-              executeParsonsHandoff(code, "replace");
+              void executeParsonsHandoff(code, "replace");
             }}
           />
 
@@ -4214,6 +4293,112 @@ function IdeApp() {
     </div>
   ) : null;
 
+  const hasTopBannerContent =
+    isExamMode ||
+    (parsonsReturnContext !== null && activeWorkspace === null) ||
+    collabSession !== null ||
+    collabNotice !== null ||
+    routeStatusNotice !== null ||
+    iceFingerprint !== null ||
+    helpPanelOpen ||
+    (gradePanelOpen && (gradeBusy || gradeOutcome !== null));
+
+  const gradeHasExpandableDetails =
+    gradeOutcome !== null &&
+    ((gradeOutcome.ok &&
+      (gradeOutcome.tests.length > 0 ||
+        gradeOutcome.diagnostics.length > 0 ||
+        gradeOutcome.counterexample !== undefined)) ||
+      (!gradeOutcome.ok && gradeOutcome.detail !== undefined));
+
+  const handleJumpToGradeDiagnostic = useCallback(
+    (file: string | undefined, line: number | undefined, column: number | undefined) => {
+      if (file !== undefined && moduleKind === "java" && file !== activeFilePath) {
+        const match = workspaceFiles.find((f) => f.path === file || f.path.endsWith(`/${file}`));
+        if (match !== undefined) {
+          if (line !== undefined) {
+            pendingDiagnosticJumpRef.current = {
+              path: match.path,
+              line,
+              column: column ?? 1,
+            };
+          }
+          handleSelectJavaFile(match.path);
+          return;
+        }
+      }
+      if (line !== undefined) {
+        editorApiRef.current?.jumpToPosition(line, column ?? 1, { focus: true });
+      }
+    },
+    [activeFilePath, handleSelectJavaFile, moduleKind, workspaceFiles],
+  );
+
+  const parsonsHandoffModal =
+    pendingParsonsHandoff !== null && !isExamMode ? (
+      <div
+        class="oide-modal-backdrop"
+        data-theme={theme}
+        data-profile={config.id}
+        style={{ zIndex: 95 }}
+        onClick={(event) => {
+          if (event.target === event.currentTarget) {
+            setPendingParsonsHandoff(null);
+          }
+        }}
+      >
+        <div
+          class="oide-modal"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="oide-parsons-handoff-title"
+          aria-describedby="oide-parsons-handoff-desc"
+        >
+          <h2 id="oide-parsons-handoff-title" style={{ margin: 0, fontSize: "1.05rem" }}>
+            Parsons-Lösung in freie Java-Werkstatt übernehmen?
+          </h2>
+          <p
+            id="oide-parsons-handoff-desc"
+            style={{ margin: 0, fontSize: "0.92rem", color: "var(--oide-fg-muted)" }}
+          >
+            In deiner freien Java-Werkstatt liegt bereits ein eigener Entwurf
+            {pendingParsonsHandoff.hasCollision
+              ? " (inklusive einer Datei „QueueZaehler.java“)"
+              : ""}
+            .{activeWorkspace !== null ? " Deine geöffnete Kursaufgabe bleibt in jedem Fall unverändert." : ""}
+          </p>
+          <div class="oide-modal-actions">
+            <button
+              ref={parsonsCancelRef}
+              type="button"
+              class="oide-btn"
+              onClick={() => setPendingParsonsHandoff(null)}
+            >
+              Abbrechen
+            </button>
+            <button
+              type="button"
+              class="oide-btn"
+              onClick={() =>
+                void executeParsonsHandoff(pendingParsonsHandoff.code, "add_file")
+              }
+            >
+              Als neue Datei hinzufügen
+            </button>
+            <button
+              type="button"
+              class="oide-btn oide-btn--primary"
+              onClick={() =>
+                void executeParsonsHandoff(pendingParsonsHandoff.code, "replace")
+              }
+            >
+              Freien Entwurf ersetzen
+            </button>
+          </div>
+        </div>
+      </div>
+    ) : null;
+
   if (showHomeStartView) {
     return (
       <>
@@ -4223,7 +4408,7 @@ function IdeApp() {
           devSharedDeviceChecked={devSharedDeviceChecked}
           authError={authError}
           oidcRedirectTo={formatIdeRoute(route)}
-          pendingRouteNotice={routeStatusNotice}
+          pendingRouteNotice={routeStatusNotice ?? wipeHandoverNotice}
           hasPendingDrafts={hasAnyPendingFreeDraft}
           courses={courses}
           selectedCourseId={selectedCourseId}
@@ -4257,105 +4442,10 @@ function IdeApp() {
           }}
         />
         {practiceModal}
-        {pendingParsonsHandoff !== null && !isExamMode ? (
-          <div
-            class="oide-modal-backdrop"
-            data-theme={theme}
-            data-profile={config.id}
-            style={{ zIndex: 95 }}
-            onClick={(event) => {
-              if (event.target === event.currentTarget) {
-                setPendingParsonsHandoff(null);
-              }
-            }}
-          >
-            <div
-              class="oide-modal"
-              role="alertdialog"
-              aria-modal="true"
-              aria-labelledby="oide-parsons-handoff-title"
-              aria-describedby="oide-parsons-handoff-desc"
-            >
-              <h2 id="oide-parsons-handoff-title" style={{ margin: 0, fontSize: "1.05rem" }}>
-                Parsons-Lösung in freie Java-Werkstatt übernehmen?
-              </h2>
-              <p
-                id="oide-parsons-handoff-desc"
-                style={{ margin: 0, fontSize: "0.92rem", color: "var(--oide-fg-muted)" }}
-              >
-                In deiner freien Java-Werkstatt liegt bereits ein eigener Entwurf
-                {pendingParsonsHandoff.hasCollision
-                  ? " (inklusive einer Datei „QueueZaehler.java“)"
-                  : ""}
-                . Deine geöffnete Kursaufgabe bleibt in jedem Fall unverändert.
-              </p>
-              <div class="oide-modal-actions">
-                <button
-                  ref={parsonsCancelRef}
-                  type="button"
-                  class="oide-btn"
-                  onClick={() => setPendingParsonsHandoff(null)}
-                >
-                  Abbrechen
-                </button>
-                <button
-                  type="button"
-                  class="oide-btn"
-                  onClick={() =>
-                    executeParsonsHandoff(pendingParsonsHandoff.code, "add_file")
-                  }
-                >
-                  Als neue Datei hinzufügen
-                </button>
-                <button
-                  type="button"
-                  class="oide-btn oide-btn--primary"
-                  onClick={() =>
-                    executeParsonsHandoff(pendingParsonsHandoff.code, "replace")
-                  }
-                >
-                  Freien Entwurf ersetzen
-                </button>
-              </div>
-            </div>
-          </div>
-        ) : null}
+        {parsonsHandoffModal}
       </>
     );
   }
-
-  const hasTopBannerContent =
-    isExamMode ||
-    (parsonsReturnContext !== null && activeWorkspace === null) ||
-    collabSession !== null ||
-    collabNotice !== null ||
-    routeStatusNotice !== null ||
-    iceFingerprint !== null ||
-    helpPanelOpen ||
-    (gradePanelOpen && (gradeBusy || gradeOutcome !== null));
-
-  const gradeHasExpandableDetails =
-    gradeOutcome !== null &&
-    ((gradeOutcome.ok &&
-      (gradeOutcome.tests.length > 0 ||
-        gradeOutcome.diagnostics.length > 0 ||
-        gradeOutcome.counterexample !== undefined)) ||
-      (!gradeOutcome.ok && gradeOutcome.detail !== undefined));
-
-  const handleJumpToGradeDiagnostic = useCallback(
-    (file: string | undefined, line: number | undefined, column: number | undefined) => {
-      if (file !== undefined && moduleKind === "java" && file !== activeFilePath) {
-        const match = workspaceFiles.find((f) => f.path === file || f.path.endsWith(`/${file}`));
-        if (match !== undefined) {
-          handleSelectJavaFile(match.path);
-        }
-      }
-      if (line !== undefined) {
-        editorApiRef.current?.jumpToPosition(line, column ?? 1, { focus: true });
-      }
-    },
-    [activeFilePath, handleSelectJavaFile, moduleKind, workspaceFiles],
-  );
 
   return (
     <>
@@ -5169,69 +5259,7 @@ function IdeApp() {
         </div>
       ) : null}
 
-      {pendingParsonsHandoff !== null && !isExamMode ? (
-        <div
-          class="oide-modal-backdrop"
-          data-theme={theme}
-          data-profile={config.id}
-          style={{ zIndex: 95 }}
-          onClick={(event) => {
-            if (event.target === event.currentTarget) {
-              setPendingParsonsHandoff(null);
-            }
-          }}
-        >
-          <div
-            class="oide-modal"
-            role="alertdialog"
-            aria-modal="true"
-            aria-labelledby="oide-parsons-handoff-title"
-            aria-describedby="oide-parsons-handoff-desc"
-          >
-            <h2 id="oide-parsons-handoff-title" style={{ margin: 0, fontSize: "1.05rem" }}>
-              Parsons-Lösung in freie Java-Werkstatt übernehmen?
-            </h2>
-            <p
-              id="oide-parsons-handoff-desc"
-              style={{ margin: 0, fontSize: "0.92rem", color: "var(--oide-fg-muted)" }}
-            >
-              In deiner freien Java-Werkstatt liegt bereits ein eigener Entwurf
-              {pendingParsonsHandoff.hasCollision
-                ? " (inklusive einer Datei „QueueZaehler.java“)"
-                : ""}
-              . Deine geöffnete Kursaufgabe bleibt in jedem Fall unverändert.
-            </p>
-            <div class="oide-modal-actions">
-              <button
-                ref={parsonsCancelRef}
-                type="button"
-                class="oide-btn"
-                onClick={() => setPendingParsonsHandoff(null)}
-              >
-                Abbrechen
-              </button>
-              <button
-                type="button"
-                class="oide-btn"
-                onClick={() =>
-                  executeParsonsHandoff(pendingParsonsHandoff.code, "add_file")
-                }
-              >
-                Als neue Datei hinzufügen
-              </button>
-              <button
-                type="button"
-                class="oide-btn oide-btn--primary"
-                onClick={() =>
-                  executeParsonsHandoff(pendingParsonsHandoff.code, "replace")
-                }
-              >
-                Freien Entwurf ersetzen
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
+      {parsonsHandoffModal}
 
       <CodeSymbolBar
         keyboardInsetPx={viewport.keyboardInsetPx}
