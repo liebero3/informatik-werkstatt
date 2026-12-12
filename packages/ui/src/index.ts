@@ -15,6 +15,7 @@ export * from "./components/DiagramViewport.js";
 export * from "./components/ForeignDomHost.js";
 export * from "./components/useVisualViewport.js";
 export * from "./components/CodeSymbolBar.js";
+export * from "./components/AdaptiveTabBar.js";
 export * from "./components/WorkbenchShell.js";
 export * from "./components/BugReportModal.js";
 export * from "./components/IceBanner.js";

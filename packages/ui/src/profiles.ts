@@ -13,6 +13,7 @@ export interface UiProfileManifest {
   readonly topBarMaxItems: number;
   readonly topBarHeightPx: number;
   readonly touchTargetMinPx: number;
+  readonly controlGapPx: number;
   readonly baseFontSizePx: number;
   readonly gitLevel: GitUiLevel;
   readonly codeIntelligence: CodeIntelligenceLevel;
@@ -35,8 +36,9 @@ export const UI_PROFILE_MANIFESTS: Readonly<Record<UiProfileId, UiProfileManifes
     id: "explorer",
     labelDe: "Entdecker (Kl. 6)",
     topBarMaxItems: 5,
-    topBarHeightPx: 56,
+    topBarHeightPx: 52,
     touchTargetMinPx: 48,
+    controlGapPx: 8,
     baseFontSizePx: 17,
     gitLevel: "none",
     codeIntelligence: "none",
@@ -53,8 +55,9 @@ export const UI_PROFILE_MANIFESTS: Readonly<Record<UiProfileId, UiProfileManifes
     id: "workshop",
     labelDe: "Werkstatt (Kl. 9/10)",
     topBarMaxItems: 7,
-    topBarHeightPx: 48,
+    topBarHeightPx: 52,
     touchTargetMinPx: 40,
+    controlGapPx: 6,
     baseFontSizePx: 15,
     gitLevel: "milestones",
     codeIntelligence: "basic",
@@ -71,8 +74,9 @@ export const UI_PROFILE_MANIFESTS: Readonly<Record<UiProfileId, UiProfileManifes
     id: "sek2",
     labelDe: "Sek II / Abitur (EF–Q2)",
     topBarMaxItems: 9,
-    topBarHeightPx: 44,
+    topBarHeightPx: 52,
     touchTargetMinPx: 32,
+    controlGapPx: 6,
     baseFontSizePx: 14,
     gitLevel: "simple",
     codeIntelligence: "full-ide",
@@ -188,6 +192,7 @@ export function resolveEffectiveUiConfig(
     topBarMaxItems,
     topBarHeightPx: base.topBarHeightPx,
     touchTargetMinPx: base.touchTargetMinPx,
+    controlGapPx: base.controlGapPx,
     baseFontSizePx: base.baseFontSizePx,
     gitLevel,
     codeIntelligence,

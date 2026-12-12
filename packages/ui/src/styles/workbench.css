@@ -64,19 +64,19 @@
   .oide-topbar-group {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: var(--oide-control-gap, 6px);
     min-width: 0;
   }
 
   .oide-topbar-left {
     flex: 1 1 auto;
     min-width: 0;
-    gap: 8px;
+    gap: var(--oide-control-gap, 8px);
   }
 
   .oide-topbar-right {
     flex: 0 0 auto;
-    gap: 6px;
+    gap: var(--oide-control-gap, 6px);
   }
 
   .oide-topbar-title {
@@ -89,10 +89,27 @@
     min-width: 0;
   }
 
+  @media (max-width: 839px) {
+    .oide-topbar-action-label--compact-hide {
+      display: none;
+    }
+  }
+
   @media (max-width: 639px) {
     .oide-topbar-drawer-label {
       display: none;
     }
+  }
+
+  /* Wrapping Toolbar Utility (#64) */
+  .oide-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--oide-control-gap, 6px);
+    padding: 6px 10px;
+    min-width: 0;
+    max-width: 100%;
   }
 
   /* Overflow Menu Popover */
@@ -129,7 +146,7 @@
     align-items: center;
     gap: 10px;
     width: 100%;
-    min-height: 36px;
+    min-height: max(36px, var(--oide-touch-min));
     padding: 6px 10px;
     border: none;
     border-radius: 8px;
@@ -338,7 +355,8 @@
 
   .oide-segmented .oide-tab {
     flex: 1 1 0;
-    min-height: 30px;
+    min-height: max(32px, var(--oide-touch-min));
+    min-width: max(32px, var(--oide-touch-min));
     padding: 0 10px;
     border: none;
     border-radius: 7px;
@@ -362,21 +380,91 @@
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
   }
 
-  /* Compact < 840px: tab switch using visibility: hidden; pointer-events: none (NEVER display: none!) */
-  .oide-compact-tabs {
+  /* Compact < 840px: thumb-friendly bottom navigation bar (#62) + visibility switching (NEVER display: none!) */
+  .oide-mobile-nav {
     display: none;
     flex: 0 0 auto;
   }
 
+  .oide-mobile-nav-btn {
+    flex: 1 1 0;
+    min-height: 44px;
+    min-width: 44px;
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    padding: 4px 6px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--oide-fg-muted);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.15;
+    white-space: nowrap;
+    cursor: pointer;
+    position: relative;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .oide-mobile-nav-btn:hover:not(:disabled) {
+    background: var(--oide-surface-raised);
+    color: var(--oide-fg);
+  }
+
+  .oide-mobile-nav-btn[aria-selected="true"] {
+    background: var(--oide-accent-soft);
+    color: var(--oide-accent);
+    font-weight: 600;
+  }
+
+  .oide-mobile-nav-badge {
+    position: absolute;
+    top: 3px;
+    right: calc(50% - 18px);
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: var(--oide-accent);
+    color: var(--oide-fg-inverse);
+    font-size: 10px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    line-height: 1;
+  }
+
+  .oide-shell[data-keyboard-open="true"] .oide-mobile-nav,
+  .oide-shell[data-fullscreen="primary"] .oide-mobile-nav,
+  .oide-shell[data-fullscreen="stage"] .oide-mobile-nav {
+    display: none;
+  }
+
   @media (max-width: 839px) {
-    .oide-compact-tabs {
+    .oide-mobile-nav {
       display: flex;
-      padding: 6px
-        max(12px, env(safe-area-inset-right, 0px))
-        6px
-        max(12px, env(safe-area-inset-left, 0px));
+      align-items: stretch;
+      justify-content: space-around;
+      gap: 4px;
+      width: 100%;
+      max-width: 100%;
+      min-height: calc(52px + env(safe-area-inset-bottom, 0px));
+      padding: 4px
+        max(8px, env(safe-area-inset-right, 0px))
+        max(4px, env(safe-area-inset-bottom, 0px))
+        max(8px, env(safe-area-inset-left, 0px));
       background: var(--oide-surface);
-      border-bottom: 1px solid var(--oide-border);
+      border-top: 1px solid var(--oide-border);
+      z-index: 50;
+    }
+
+    /* Hide Zone E only inside .oide-shell when bottom nav is active; Zone 2 (Cockpit/Beamer) is unaffected */
+    .oide-shell[data-has-mobile-nav="true"] .oide-zone-e {
+      display: none;
     }
 
     .oide-split-panes {
@@ -535,15 +623,16 @@
     }
   }
 
-  /* Buttons & Minimalist Controls */
+  /* Buttons & Minimalist Controls — bound to --oide-touch-min (#63) */
   .oide-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 6px;
-    height: 32px;
-    min-width: 32px;
-    padding: 0 10px;
+    gap: var(--oide-control-gap, 6px);
+    min-height: max(32px, var(--oide-touch-min));
+    min-width: max(32px, var(--oide-touch-min));
+    height: auto;
+    padding: 4px 10px;
     border-radius: 8px;
     border: 1px solid var(--oide-border);
     background: var(--oide-surface);
@@ -551,17 +640,10 @@
     cursor: pointer;
     font-size: 13px;
     font-weight: 500;
-    line-height: 1;
+    line-height: 1.1;
     white-space: nowrap;
     flex-shrink: 0;
     transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
-  }
-
-  @media (max-width: 839px), (pointer: coarse) {
-    .oide-btn {
-      min-height: 36px;
-      height: auto;
-    }
   }
 
   .oide-btn:hover:not(:disabled) {
@@ -614,29 +696,25 @@
   }
 
   .oide-btn--icon {
-    width: 32px;
+    min-width: max(32px, var(--oide-touch-min));
+    min-height: max(32px, var(--oide-touch-min));
+    width: auto;
     padding: 0;
   }
 
-  @media (max-width: 839px), (pointer: coarse) {
-    .oide-btn--icon {
-      min-width: 36px;
-      width: 36px;
-    }
-  }
-
   .oide-btn--compact {
-    height: 28px;
-    min-height: 28px;
-    min-width: 28px;
-    padding: 0 8px;
+    min-height: 32px;
+    min-width: 32px;
+    height: auto;
+    padding: 2px 8px;
     font-size: 12px;
     border-radius: 7px;
   }
 
   .oide-select {
-    height: 32px;
-    padding: 0 10px;
+    min-height: max(32px, var(--oide-touch-min));
+    height: auto;
+    padding: 4px 10px;
     border-radius: 8px;
     border: 1px solid var(--oide-border);
     background: var(--oide-surface);
@@ -653,6 +731,24 @@
     background: var(--oide-surface-raised);
   }
 
+  .oide-checkbox {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-height: max(32px, var(--oide-touch-min));
+    font-size: 12.5px;
+    color: var(--oide-fg-muted);
+    cursor: pointer;
+  }
+
+  .oide-checkbox input[type="checkbox"] {
+    width: 18px;
+    height: 18px;
+    flex-shrink: 0;
+    margin: 0;
+    cursor: pointer;
+  }
+
   .oide-tabs {
     display: flex;
     align-items: center;
@@ -665,7 +761,12 @@
   }
 
   .oide-tab {
-    min-height: 28px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: max(32px, var(--oide-touch-min));
+    min-width: max(32px, var(--oide-touch-min));
     padding: 0 10px;
     border: none;
     border-radius: 6px;
@@ -688,6 +789,74 @@
     color: var(--oide-fg);
     font-weight: 600;
     box-shadow: var(--oide-shadow-sm);
+  }
+
+  /* AdaptiveTabBar (#64) — overflow-aware tab strip with fixed-position popover */
+  .oide-adaptive-tabs {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 8px;
+    background: var(--oide-surface-subtle);
+    min-width: 0;
+    max-width: 100%;
+    flex: 1 1 auto;
+    overflow: hidden;
+  }
+
+  .oide-adaptive-tabs--segmented {
+    padding: 3px;
+    border-radius: 9px;
+  }
+
+  .oide-adaptive-tabs .oide-tab {
+    flex-shrink: 0;
+  }
+
+  .oide-adaptive-tab-icon-only {
+    padding: 0 8px;
+  }
+
+  .oide-adaptive-tab-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--oide-accent-soft);
+    color: var(--oide-accent);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1;
+  }
+
+  .oide-adaptive-tab-more {
+    margin-left: auto;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    padding: 0 8px;
+  }
+
+  .oide-adaptive-tab-more[data-active-overflow="true"] {
+    background: var(--oide-accent-soft);
+    color: var(--oide-accent);
+    font-weight: 600;
+  }
+
+  .oide-adaptive-tab-popover {
+    position: fixed;
+    top: auto;
+    right: auto;
+    min-width: 180px;
+    max-width: min(280px, calc(100vw - 16px));
+    overflow-y: auto;
+    z-index: var(--oide-z-menu, 70);
   }
 
   /* iPad 44px Quick-Symbol Bar */
@@ -898,6 +1067,15 @@
     border-bottom: 1px solid var(--oide-danger);
   }
 
+  .oide-modal-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--oide-control-gap, 8px);
+    flex-wrap: wrap;
+    margin-top: 4px;
+  }
+
   .oide-toast {
     position: fixed;
     bottom: max(20px, env(safe-area-inset-bottom, 0px));
@@ -911,6 +1089,36 @@
     border-radius: var(--oide-radius-md);
     box-shadow: var(--oide-shadow-lg);
     z-index: var(--oide-z-toast);
+  }
+
+  /* Coarse Pointer (iPad / iPhone Touch) — MUST appear AFTER .oide-btn--compact & all control variants (#63) */
+  @media (pointer: coarse) {
+    .oide-btn,
+    .oide-btn--compact,
+    .oide-btn--icon,
+    .oide-tab,
+    .oide-segmented .oide-tab,
+    .oide-select,
+    .oide-menu-item,
+    .oide-mobile-nav-btn,
+    .oide-symbol-btn {
+      min-height: max(44px, var(--oide-touch-min));
+      min-width: max(44px, var(--oide-touch-min));
+    }
+
+    .oide-checkbox {
+      min-height: max(44px, var(--oide-touch-min));
+    }
+
+    .oide-select {
+      font-size: max(16px, var(--oide-font-size));
+    }
+
+    .oide-split-handle::before {
+      left: -22px;
+      right: -22px;
+      min-width: 44px;
+    }
   }
 }
 

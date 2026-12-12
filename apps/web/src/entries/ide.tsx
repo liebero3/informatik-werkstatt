@@ -1136,7 +1136,7 @@ function IdeApp() {
         id: "snapshot",
         labelDe: "Snapshot",
         icon: <HistoryIcon size={15} />,
-        priority: "secondary",
+        priority: "overflow",
         disabled: activeWorkspace === null,
         onClick: () => void handleCreateSnapshot(),
       },
@@ -1693,15 +1693,7 @@ function IdeApp() {
             >
               Schul-Login (OIDC)
             </a>
-            <label
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "6px",
-                fontSize: "12.5px",
-                color: "var(--oide-fg-muted)",
-              }}
-            >
+            <label class="oide-checkbox">
               <input
                 type="checkbox"
                 checked={devSharedDeviceChecked}
@@ -2017,14 +2009,13 @@ function IdeApp() {
   return (
     <>
       <WorkbenchShell
-        key={usesSelfContainedView ? "self-contained" : "shell-tabs"}
         config={config}
         theme={theme}
         module={activeModule}
         activeFilePath={activeFilePath}
         topBarActions={toolbarActions}
         overflowMenuFooter={overflowMenuFooter}
-        hideCompactTabs={usesSelfContainedView}
+        isKeyboardOpen={viewport.isKeyboardOpen}
         drawerContent={drawerContent}
         topBanner={
           <>

@@ -1,17 +1,26 @@
 import type { ComponentChildren } from "preact";
-import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ThemeId } from "@oide/contracts";
-import type { WorkbenchModule, WorkbenchToolbarAction } from "../module-sdk.js";
+import type {
+  WorkbenchInspectorTab,
+  WorkbenchModule,
+  WorkbenchToolbarAction,
+} from "../module-sdk.js";
 import type { EffectiveUiConfig } from "../profiles.js";
+import { AdaptiveTabBar, type AdaptiveTabItem } from "./AdaptiveTabBar.js";
 import {
+  BookIcon,
   BugIcon,
   CheckIcon,
   CloseIcon,
   CompressIcon,
   ExpandIcon,
+  FlaskIcon,
   MenuIcon,
   MoreHorizontalIcon,
   PlayIcon,
+  StageIcon,
+  TerminalIcon,
   TrashIcon,
 } from "./Icons.js";
 import { SplitHandle } from "./SplitHandle.js";
@@ -80,13 +89,88 @@ export interface PartitionedTopBarActions {
   readonly overflow: readonly WorkbenchToolbarAction[];
 }
 
+export interface MobileNavItem {
+  readonly id: string;
+  readonly labelDe: string;
+  readonly targetCompactTab: CompactActiveTab;
+  readonly targetInspectorId?: string;
+  readonly badgeCount?: number;
+}
+
+/**
+ * Derives thumb-friendly bottom navigation targets for compact (`< 840px`) viewports
+ * so Zone C (Editor) and Zone D (`Aufgabe`, `Ausgabe`/`Bühne`, `Üben`) are always reachable.
+ */
+export function deriveMobileNavItems(
+  inspectorTabs: readonly WorkbenchInspectorTab[],
+): readonly MobileNavItem[] {
+  const items: MobileNavItem[] = [
+    {
+      id: "primary",
+      labelDe: "Editor",
+      targetCompactTab: "primary",
+    },
+  ];
+
+  const taskTab = inspectorTabs.find((tab) => tab.id === "task");
+  const stageTab = inspectorTabs.find((tab) => tab.id === "stage");
+  const consoleTab = inspectorTabs.find((tab) => tab.id === "console");
+  const practiceTab = inspectorTabs.find((tab) => tab.id === "practice");
+
+  if (taskTab !== undefined) {
+    items.push({
+      id: "task",
+      labelDe: "Aufgabe",
+      targetCompactTab: "stage",
+      targetInspectorId: taskTab.id,
+      ...(taskTab.badgeCount !== undefined ? { badgeCount: taskTab.badgeCount } : {}),
+    });
+  }
+
+  const outputTab =
+    stageTab ??
+    consoleTab ??
+    inspectorTabs.find((tab) => tab.id !== "task" && tab.id !== "practice");
+
+  if (outputTab !== undefined) {
+    items.push({
+      id: outputTab.id,
+      labelDe: outputTab.id === "stage" ? "Bühne" : "Ausgabe",
+      targetCompactTab: "stage",
+      targetInspectorId: outputTab.id,
+      ...(outputTab.badgeCount !== undefined ? { badgeCount: outputTab.badgeCount } : {}),
+    });
+  } else if (taskTab === undefined && practiceTab === undefined) {
+    items.push({
+      id: "stage",
+      labelDe: "Aufgabe / Ausgabe",
+      targetCompactTab: "stage",
+    });
+  }
+
+  if (practiceTab !== undefined) {
+    items.push({
+      id: "practice",
+      labelDe: "Üben",
+      targetCompactTab: "stage",
+      targetInspectorId: practiceTab.id,
+      ...(practiceTab.badgeCount !== undefined ? { badgeCount: practiceTab.badgeCount } : {}),
+    });
+  }
+
+  return items;
+}
+
 /**
  * Pure helper that partitions TopBar actions into inline buttons and `⋯` overflow menu items.
  *
+ * - `shared-wipe` ("iPad leeren") is ALWAYS placed in `overflow` (never inline) to prevent
+ *   accidental one-tap session wipes (#51).
  * - On compact viewports (`< 840px`): keeps at most 1 primary action (`variant === "primary"`)
- *   plus the `shared-wipe` danger button inline, moving all other actions into `overflow`.
+ *   plus `help-hand` (so students can always raise their hand) inline within `maxInline`,
+ *   moving all other actions into `overflow`.
  * - On wide viewports (`>= 840px`): keeps up to `maxInline` non-overflow actions inline
- *   (prioritizing primary actions and `shared-wipe`), moving explicit `priority === "overflow"`
+ *   (prioritizing primary actions), moving explicit `priority === "overflow"`, `shared-wipe`,
  *   and excess actions into `overflow`.
  */
 export function partitionTopBarActions(
@@ -97,32 +181,39 @@ export function partitionTopBarActions(
   const limit = Math.max(0, Math.floor(maxInline));
   const inline: WorkbenchToolbarAction[] = [];
   const overflow: WorkbenchToolbarAction[] = [];
+  const trailingDangerOverflow: WorkbenchToolbarAction[] = [];
 
   if (isCompact) {
     let primaryPicked = false;
     for (const action of actions) {
+      if (action.id === "shared-wipe") {
+        trailingDangerOverflow.push(action);
+        continue;
+      }
       if (action.priority === "overflow") {
         overflow.push(action);
         continue;
       }
-      if (action.id === "shared-wipe") {
-        inline.push(action);
-        continue;
-      }
-      if (!primaryPicked && action.variant === "primary" && limit > 0) {
+      if (!primaryPicked && action.variant === "primary" && inline.length < limit) {
         inline.push(action);
         primaryPicked = true;
         continue;
       }
+      if (action.id === "help-hand" && inline.length < limit) {
+        inline.push(action);
+        continue;
+      }
       overflow.push(action);
     }
-    return { inline, overflow };
+    return { inline, overflow: [...overflow, ...trailingDangerOverflow] };
   }
 
   const candidates: WorkbenchToolbarAction[] = [];
   const forcedOverflow: WorkbenchToolbarAction[] = [];
   for (const action of actions) {
-    if (action.priority === "overflow") {
+    if (action.id === "shared-wipe") {
+      trailingDangerOverflow.push(action);
+    } else if (action.priority === "overflow") {
       forcedOverflow.push(action);
     } else {
       candidates.push(action);
@@ -130,18 +221,17 @@ export function partitionTopBarActions(
   }
 
   if (candidates.length <= limit) {
-    return { inline: candidates, overflow: forcedOverflow };
+    return {
+      inline: candidates,
+      overflow: [...forcedOverflow, ...trailingDangerOverflow],
+    };
   }
 
   // Pick high-priority actions first without exceeding `limit`, preserving original order.
   const selectedIndices = new Set<number>();
   for (let i = 0; i < candidates.length && selectedIndices.size < limit; i++) {
     const action = candidates[i]!;
-    if (
-      action.variant === "primary" ||
-      action.priority === "primary" ||
-      action.id === "shared-wipe"
-    ) {
+    if (action.variant === "primary" || action.priority === "primary") {
       selectedIndices.add(i);
     }
   }
@@ -161,6 +251,9 @@ export function partitionTopBarActions(
   for (const action of forcedOverflow) {
     overflow.push(action);
   }
+  for (const action of trailingDangerOverflow) {
+    overflow.push(action);
+  }
 
   return { inline, overflow };
 }
@@ -173,6 +266,7 @@ export interface WorkbenchShellProps {
   readonly topBarActions?: readonly WorkbenchToolbarAction[];
   readonly overflowMenuFooter?: ComponentChildren;
   readonly hideCompactTabs?: boolean;
+  readonly isKeyboardOpen?: boolean;
   readonly drawerContent?: ComponentChildren;
   readonly bottomLeft?: ComponentChildren;
   readonly bottomRight?: ComponentChildren;
@@ -215,6 +309,91 @@ function useWideDesktopViewport(): boolean {
   return useMediaQuery("(min-width: 1280px)");
 }
 
+const VIRTUAL_KEYBOARD_DROP_PX = 150;
+const PINCH_ZOOM_SCALE_THRESHOLD = 1.05;
+
+/**
+ * Pure helper detecting an open virtual keyboard from `visualViewport` metrics.
+ * Guards against iOS pinch-zoom (`scale > 1.05`) so zooming never falsely hides `.oide-mobile-nav`.
+ */
+export function isVirtualKeyboardHeightDrop(
+  innerHeight: number,
+  viewportHeight: number,
+  scale = 1,
+): boolean {
+  if (typeof scale === "number" && scale > PINCH_ZOOM_SCALE_THRESHOLD) {
+    return false;
+  }
+  return innerHeight - viewportHeight > VIRTUAL_KEYBOARD_DROP_PX;
+}
+
+/**
+ * Detects an open virtual keyboard via `visualViewport` height drop (> 150px)
+ * so `.oide-mobile-nav` hides automatically and never obscures typed code on iOS/iPadOS.
+ */
+function useVirtualKeyboardDetected(): boolean {
+  const [open, setOpen] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || window.visualViewport === null || window.visualViewport === undefined) {
+      return;
+    }
+    const vv = window.visualViewport;
+    const check = () => {
+      setOpen(isVirtualKeyboardHeightDrop(window.innerHeight, vv.height, vv.scale));
+    };
+    check();
+    vv.addEventListener("resize", check, { passive: true });
+    window.addEventListener("resize", check, { passive: true });
+    return () => {
+      vv.removeEventListener("resize", check);
+      window.removeEventListener("resize", check);
+    };
+  }, []);
+
+  return open;
+}
+
+function getInspectorTabIcon(tabId: string): ComponentChildren {
+  switch (tabId) {
+    case "task":
+      return <BookIcon size={14} />;
+    case "console":
+      return <TerminalIcon size={14} />;
+    case "stage":
+      return <StageIcon size={14} />;
+    case "practice":
+      return <FlaskIcon size={14} />;
+    default:
+      return undefined;
+  }
+}
+
+function getInspectorTabShortLabel(tab: WorkbenchInspectorTab): string | undefined {
+  if (tab.id === "practice" && tab.labelDe.length > 10) {
+    return "Üben";
+  }
+  if (tab.id === "stage" && tab.labelDe.length > 10) {
+    return "Bühne";
+  }
+  return undefined;
+}
+
+function getMobileNavIcon(id: string): ComponentChildren {
+  switch (id) {
+    case "primary":
+      return <PlayIcon size={16} />;
+    case "task":
+      return <BookIcon size={16} />;
+    case "stage":
+      return <StageIcon size={16} />;
+    case "practice":
+      return <FlaskIcon size={16} />;
+    default:
+      return <TerminalIcon size={16} />;
+  }
+}
+
 /**
  * Unified 5-Zone Workbench Shell (Zone A TopBar, Zone B Left Rail/Drawer,
  * Zone C PrimaryWorkspace, Zone D Stage & Inspector, Zone E BottomTray).
@@ -233,6 +412,7 @@ export function WorkbenchShell({
   topBarActions,
   overflowMenuFooter,
   hideCompactTabs = false,
+  isKeyboardOpen = false,
   drawerContent,
   bottomLeft,
   bottomRight,
@@ -243,6 +423,8 @@ export function WorkbenchShell({
   const hasDrawer = drawerContent !== undefined;
   const isCompact = useCompactViewport();
   const isWideDesktop = useWideDesktopViewport();
+  const detectedKeyboardOpen = useVirtualKeyboardDetected();
+  const keyboardOpen = isKeyboardOpen || detectedKeyboardOpen;
   const [drawerState, setDrawerState] = useState<DrawerState>(() =>
     createInitialDrawerState(hasDrawer, config.pinnableDrawer, isWideDesktop),
   );
@@ -251,12 +433,14 @@ export function WorkbenchShell({
   const [fullscreen, setFullscreen] = useState<FullscreenSlot>("none");
   const [compactTab, setCompactTab] = useState<CompactActiveTab>("primary");
   const [overflowOpen, setOverflowOpen] = useState(false);
+  const [wipeConfirmOpen, setWipeConfirmOpen] = useState(false);
   const [activeInspectorId, setActiveInspectorId] = useState<string>(
     module.InspectorTabs[0]?.id ?? "",
   );
   const menuAnchorRef = useRef<HTMLDivElement | null>(null);
   const overflowTriggerRef = useRef<HTMLButtonElement | null>(null);
   const drawerTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const wipeCancelRef = useRef<HTMLButtonElement | null>(null);
 
   const canPinDrawer = config.pinnableDrawer && isWideDesktop;
   const effectiveDrawerPinned = canPinDrawer && drawerState.pinned;
@@ -308,6 +492,24 @@ export function WorkbenchShell({
     };
   }, [overflowOpen]);
 
+  // Close shared-wipe confirmation modal on Escape and focus the safe Cancel button on open.
+  useEffect(() => {
+    if (!wipeConfirmOpen || typeof document === "undefined") {
+      return;
+    }
+    wipeCancelRef.current?.focus();
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setWipeConfirmOpen(false);
+        overflowTriggerRef.current?.focus();
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [wipeConfirmOpen]);
+
   // Assemble right-side TopBar actions (drawer toggle lives cleanly in the left group).
   const rightActions: WorkbenchToolbarAction[] = [];
   if (module.toolbarActions !== undefined) {
@@ -326,8 +528,8 @@ export function WorkbenchShell({
       labelDe: "iPad leeren",
       icon: <TrashIcon size={15} />,
       variant: "danger",
-      priority: "primary",
-      onClick: onSharedWipeClick,
+      priority: "overflow",
+      onClick: () => setWipeConfirmOpen(true),
     });
   }
 
@@ -352,22 +554,46 @@ export function WorkbenchShell({
     module.InspectorTabs.find((tab) => tab.id === activeInspectorId) ??
     module.InspectorTabs[0];
 
+  const adaptiveInspectorTabs: readonly AdaptiveTabItem[] = useMemo(
+    () =>
+      module.InspectorTabs.map((tab) => {
+        const icon = getInspectorTabIcon(tab.id);
+        const shortLabel = getInspectorTabShortLabel(tab);
+        return {
+          id: tab.id,
+          label: tab.labelDe,
+          ...(shortLabel !== undefined ? { shortLabel } : {}),
+          ...(icon !== undefined ? { icon } : {}),
+          ...(tab.badgeCount !== undefined ? { badgeCount: tab.badgeCount } : {}),
+        };
+      }),
+    [module.InspectorTabs],
+  );
+
+  const mobileNavItems = useMemo(
+    () => deriveMobileNavItems(module.InspectorTabs),
+    [module.InspectorTabs],
+  );
+
   const primaryViewProps =
     module.focusTarget !== undefined
       ? { activeFilePath, focusTarget: module.focusTarget }
       : { activeFilePath };
 
   return (
-    <div
-      class="oide-shell"
-      data-theme={theme}
-      data-profile={config.id}
-      data-fullscreen={fullscreen}
-      data-dragging={draggingSplit ? "true" : "false"}
-      data-compact-tab={compactTab}
-      data-drawer-pinned={effectiveDrawerPinned ? "true" : "false"}
-      style={{ "--oide-split-primary": `${splitPercent}%` }}
-    >
+    <>
+      <div
+        class="oide-shell"
+        data-theme={theme}
+        data-profile={config.id}
+        data-fullscreen={fullscreen}
+        data-dragging={draggingSplit ? "true" : "false"}
+        data-compact-tab={compactTab}
+        data-has-mobile-nav={!hideCompactTabs ? "true" : "false"}
+        data-keyboard-open={keyboardOpen ? "true" : "false"}
+        data-drawer-pinned={effectiveDrawerPinned ? "true" : "false"}
+        style={{ "--oide-split-primary": `${splitPercent}%` }}
+      >
       {/* ZONE A: TopBar */}
       <header
         class="oide-zone-a"
@@ -409,25 +635,31 @@ export function WorkbenchShell({
                   ? " oide-btn--primary"
                   : action.variant === "danger"
                     ? " oide-btn--danger"
-                    : "";
+                    : " oide-btn--ghost";
               const renderedIcon =
                 action.icon !== undefined
                   ? action.icon
                   : action.id === "run"
                     ? <PlayIcon size={14} />
                     : null;
+              const compactHideLabel = action.id === "help-hand" && renderedIcon !== null;
               return (
                 <button
                   key={action.id}
                   type="button"
                   class={`oide-btn${variantClass}`}
                   aria-label={action.ariaLabel ?? action.labelDe}
+                  title={action.ariaLabel ?? action.labelDe}
                   aria-pressed={action.pressed}
                   disabled={action.disabled}
                   onClick={action.onClick}
                 >
                   {renderedIcon}
-                  <span>{action.labelDe}</span>
+                  <span
+                    class={compactHideLabel ? "oide-topbar-action-label--compact-hide" : undefined}
+                  >
+                    {action.labelDe}
+                  </span>
                 </button>
               );
             })}
@@ -439,6 +671,7 @@ export function WorkbenchShell({
                   type="button"
                   class="oide-btn oide-btn--ghost oide-btn--icon"
                   aria-label="Weitere Aktionen"
+                  title="Weitere Aktionen"
                   aria-haspopup="menu"
                   aria-expanded={overflowOpen}
                   onClick={() => setOverflowOpen((prev) => !prev)}
@@ -448,34 +681,40 @@ export function WorkbenchShell({
 
                 {overflowOpen && (
                   <div class="oide-menu-popover" role="menu" aria-label="Weitere Aktionen">
-                    {overflowActions.map((action) => {
+                    {overflowActions.map((action, index) => {
                       const dangerClass =
                         action.variant === "danger" ? " oide-menu-item--danger" : "";
                       const isToggle = action.pressed !== undefined;
+                      const needsDangerDivider =
+                        action.id === "shared-wipe" && index > 0;
                       return (
-                        <button
-                          key={action.id}
-                          type="button"
-                          role={isToggle ? "menuitemcheckbox" : "menuitem"}
-                          class={`oide-menu-item${dangerClass}`}
-                          aria-label={action.ariaLabel ?? action.labelDe}
-                          aria-checked={isToggle ? action.pressed : undefined}
-                          disabled={action.disabled}
-                          onClick={() => {
-                            setOverflowOpen(false);
-                            action.onClick();
-                          }}
-                        >
-                          {action.icon !== undefined && (
-                            <span class="oide-menu-item-icon">{action.icon}</span>
+                        <div key={action.id}>
+                          {needsDangerDivider && (
+                            <div class="oide-menu-divider" role="separator" />
                           )}
-                          <span class="oide-menu-item-label">{action.labelDe}</span>
-                          {action.pressed === true && (
-                            <span class="oide-menu-item-check">
-                              <CheckIcon size={14} />
-                            </span>
-                          )}
-                        </button>
+                          <button
+                            type="button"
+                            role={isToggle ? "menuitemcheckbox" : "menuitem"}
+                            class={`oide-menu-item${dangerClass}`}
+                            aria-label={action.ariaLabel ?? action.labelDe}
+                            aria-checked={isToggle ? action.pressed : undefined}
+                            disabled={action.disabled}
+                            onClick={() => {
+                              setOverflowOpen(false);
+                              action.onClick();
+                            }}
+                          >
+                            {action.icon !== undefined && (
+                              <span class="oide-menu-item-icon">{action.icon}</span>
+                            )}
+                            <span class="oide-menu-item-label">{action.labelDe}</span>
+                            {action.pressed === true && (
+                              <span class="oide-menu-item-check">
+                                <CheckIcon size={14} />
+                              </span>
+                            )}
+                          </button>
+                        </div>
                       );
                     })}
 
@@ -497,32 +736,6 @@ export function WorkbenchShell({
       {/* Optional Auto-ICE or Status Banner */}
       {topBanner !== undefined && topBanner !== null && (
         <div class="oide-top-banner">{topBanner}</div>
-      )}
-
-      {/* Compact (< 840px) Apple-Style Segmented Tab Switcher */}
-      {!hideCompactTabs && (
-        <div class="oide-compact-tabs">
-          <div class="oide-segmented" role="tablist" aria-label="Ansicht wechseln">
-            <button
-              type="button"
-              role="tab"
-              class="oide-tab"
-              aria-selected={compactTab === "primary"}
-              onClick={() => setCompactTab("primary")}
-            >
-              Editor
-            </button>
-            <button
-              type="button"
-              role="tab"
-              class="oide-tab"
-              aria-selected={compactTab === "stage"}
-              onClick={() => setCompactTab("stage")}
-            >
-              Bühne &amp; Ausgabe
-            </button>
-          </div>
-        </div>
       )}
 
       {/* Main Body: Zone B + Zone C + SplitHandle + Zone D */}
@@ -621,23 +834,13 @@ export function WorkbenchShell({
           {/* ZONE D: Stage & Inspector */}
           <section class="oide-zone-d" aria-label="Bühne und Inspektor">
             <div class="oide-pane-header">
-              <div class="oide-tabs" role="tablist" aria-label="Inspektor-Ansichten">
-                {module.InspectorTabs.map((tab) => (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    role="tab"
-                    class="oide-tab"
-                    aria-selected={activeInspector?.id === tab.id}
-                    onClick={() => setActiveInspectorId(tab.id)}
-                  >
-                    {tab.labelDe}
-                    {tab.badgeCount !== undefined && tab.badgeCount > 0
-                      ? ` (${tab.badgeCount})`
-                      : ""}
-                  </button>
-                ))}
-              </div>
+              <AdaptiveTabBar
+                items={adaptiveInspectorTabs}
+                activeId={activeInspector?.id ?? ""}
+                onSelect={setActiveInspectorId}
+                ariaLabel="Inspektor-Ansichten"
+                compactMode={config.id === "explorer" ? "overflow-only" : "icon-active-label"}
+              />
               <button
                 type="button"
                 class="oide-btn oide-btn--ghost oide-btn--compact"
@@ -666,6 +869,41 @@ export function WorkbenchShell({
         </div>
       </div>
 
+      {/* Compact (< 840px) Thumb-Friendly Bottom Navigation Bar (#62) */}
+      {!hideCompactTabs && (
+        <nav class="oide-mobile-nav" aria-label="Ansicht wechseln" role="tablist">
+          {mobileNavItems.map((item) => {
+            const isSelected =
+              item.targetCompactTab === "primary"
+                ? compactTab === "primary"
+                : compactTab === "stage" &&
+                  (item.targetInspectorId === undefined ||
+                    activeInspector?.id === item.targetInspectorId);
+            return (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                class="oide-mobile-nav-btn"
+                aria-selected={isSelected}
+                onClick={() => {
+                  setCompactTab(item.targetCompactTab);
+                  if (item.targetInspectorId !== undefined) {
+                    setActiveInspectorId(item.targetInspectorId);
+                  }
+                }}
+              >
+                {getMobileNavIcon(item.id)}
+                <span>{item.labelDe}</span>
+                {item.badgeCount !== undefined && item.badgeCount > 0 ? (
+                  <span class="oide-mobile-nav-badge">{item.badgeCount}</span>
+                ) : null}
+              </button>
+            );
+          })}
+        </nav>
+      )}
+
       {/* ZONE E: BottomTray & StatusStrip */}
       <footer class="oide-zone-e" aria-label="Statusleiste">
         <div class="oide-statusbar-left">{bottomLeft}</div>
@@ -684,6 +922,67 @@ export function WorkbenchShell({
           )}
         </div>
       </footer>
-    </div>
+      </div>
+
+      {/* Accessible German Confirmation Modal for Shared-Device Wipe (#51) — rendered as sibling
+          outside .oide-shell so .oide-shell's transform stacking context never places CodeSymbolBar above it */}
+      {wipeConfirmOpen && onSharedWipeClick !== undefined && (
+        <div
+          class="oide-modal-backdrop"
+          data-theme={theme}
+          data-profile={config.id}
+          style={{ zIndex: 95 }}
+          onClick={(event) => {
+            if (event.target === event.currentTarget) {
+              setWipeConfirmOpen(false);
+              overflowTriggerRef.current?.focus();
+            }
+          }}
+        >
+          <div
+            class="oide-modal"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="oide-wipe-confirm-title"
+            aria-describedby="oide-wipe-confirm-desc"
+          >
+            <h2 id="oide-wipe-confirm-title" style={{ margin: 0, fontSize: "1.05rem" }}>
+              iPad-Sitzung wirklich leeren?
+            </h2>
+            <p
+              id="oide-wipe-confirm-desc"
+              style={{ margin: 0, fontSize: "0.92rem", color: "var(--oide-fg-muted)" }}
+            >
+              Alle ungespeicherten Änderungen im Editor werden verworfen und deine Anmeldung
+              wird beendet. Auf geteilten Geräten bleiben 0 Bytes lokal gespeichert.
+            </p>
+            <div class="oide-modal-actions">
+              <button
+                ref={wipeCancelRef}
+                type="button"
+                class="oide-btn"
+                onClick={() => {
+                  setWipeConfirmOpen(false);
+                  overflowTriggerRef.current?.focus();
+                }}
+              >
+                Abbrechen
+              </button>
+              <button
+                type="button"
+                class="oide-btn oide-btn--danger"
+                onClick={() => {
+                  setWipeConfirmOpen(false);
+                  onSharedWipeClick();
+                }}
+              >
+                <TrashIcon size={15} />
+                <span>Jetzt leeren</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
   );
 }

@@ -27,10 +27,14 @@ import {
   StopIcon,
   TerminalIcon,
   TrashIcon,
+  UI_PROFILE_MANIFESTS,
   createInitialDrawerState,
+  deriveMobileNavItems,
+  isVirtualKeyboardHeightDrop,
   partitionTopBarActions,
   reduceDrawerState,
   type IconProps,
+  type WorkbenchInspectorTab,
   type WorkbenchToolbarAction,
 } from "./index.js";
 
@@ -47,47 +51,47 @@ function makeAction(
 }
 
 describe("partitionTopBarActions", () => {
-  it("keeps at most 1 primary action plus shared-wipe inline on compact (< 840px) viewports", () => {
+  it("always moves shared-wipe into overflow and keeps primary + help-hand inline on compact (< 840px) viewports (#51)", () => {
     const actions: WorkbenchToolbarAction[] = [
       makeAction("run", { variant: "primary" }),
       makeAction("grade", { variant: "primary" }),
       makeAction("beamer"),
-      makeAction("help"),
+      makeAction("help-hand"),
       makeAction("glossary"),
       makeAction("snapshot"),
       makeAction("shared-wipe", { variant: "danger", priority: "primary" }),
     ];
 
     const result = partitionTopBarActions(actions, true, 6);
-    expect(result.inline.map((a) => a.id)).toEqual(["run", "shared-wipe"]);
+    expect(result.inline.map((a) => a.id)).toEqual(["run", "help-hand"]);
     expect(result.overflow.map((a) => a.id)).toEqual([
       "grade",
       "beamer",
-      "help",
       "glossary",
       "snapshot",
+      "shared-wipe",
     ]);
   });
 
-  it("moves all non-primary actions into overflow on compact viewports when no primary exists", () => {
+  it("keeps help-hand inline on compact viewports even when no primary action exists", () => {
     const actions: WorkbenchToolbarAction[] = [
       makeAction("beamer"),
-      makeAction("help"),
+      makeAction("help-hand"),
       makeAction("glossary"),
     ];
 
     const result = partitionTopBarActions(actions, true, 4);
-    expect(result.inline).toEqual([]);
-    expect(result.overflow.map((a) => a.id)).toEqual(["beamer", "help", "glossary"]);
+    expect(result.inline.map((a) => a.id)).toEqual(["help-hand"]);
+    expect(result.overflow.map((a) => a.id)).toEqual(["beamer", "glossary"]);
   });
 
-  it("respects maxInline budget and explicit priority='overflow' on wide (>= 840px) viewports", () => {
+  it("respects maxInline budget, explicit priority='overflow', and keeps shared-wipe in overflow on wide (>= 840px) viewports (#51)", () => {
     const actions: WorkbenchToolbarAction[] = [
       makeAction("run", { variant: "primary" }),
       makeAction("grade", { priority: "secondary" }),
       makeAction("snapshot", { priority: "secondary" }),
       makeAction("beamer", { priority: "overflow" }),
-      makeAction("help", { priority: "secondary" }),
+      makeAction("help-hand", { priority: "secondary" }),
       makeAction("glossary", { priority: "secondary" }),
       makeAction("shared-wipe", { variant: "danger", priority: "primary" }),
     ];
@@ -97,9 +101,13 @@ describe("partitionTopBarActions", () => {
       "run",
       "grade",
       "snapshot",
+      "help-hand",
+    ]);
+    expect(result.overflow.map((a) => a.id)).toEqual([
+      "glossary",
+      "beamer",
       "shared-wipe",
     ]);
-    expect(result.overflow.map((a) => a.id)).toEqual(["help", "glossary", "beamer"]);
   });
 
   it("keeps all non-overflow actions inline on wide viewports when within budget", () => {
@@ -282,5 +290,121 @@ describe("WorkbenchShell drawer state transitions (#41)", () => {
 
     const cannotPin = reduceDrawerState({ open: true, pinned: true }, { type: "toggle_pin" }, false);
     expect(cannotPin).toEqual({ open: true, pinned: false });
+  });
+});
+
+describe("deriveMobileNavItems (#62)", () => {
+  const mkTab = (id: string, labelDe: string, badgeCount?: number): WorkbenchInspectorTab => ({
+    id,
+    labelDe,
+    ...(badgeCount !== undefined ? { badgeCount } : {}),
+    render: () => null,
+  });
+
+  it("derives Editor, Aufgabe, Ausgabe, and Üben targets for Java/SQL modules", () => {
+    const items = deriveMobileNavItems([
+      mkTab("task", "Aufgabe"),
+      mkTab("console", "Konsole", 2),
+      mkTab("practice", "Üben (PRIMM & Parsons)"),
+    ]);
+    expect(items.map((i) => ({ id: i.id, label: i.labelDe, tab: i.targetCompactTab }))).toEqual([
+      { id: "primary", label: "Editor", tab: "primary" },
+      { id: "task", label: "Aufgabe", tab: "stage" },
+      { id: "console", label: "Ausgabe", tab: "stage" },
+      { id: "practice", label: "Üben", tab: "stage" },
+    ]);
+    expect(items[2]?.badgeCount).toBe(2);
+  });
+
+  it("prefers Bühne when stage tab is present (Python)", () => {
+    const items = deriveMobileNavItems([
+      mkTab("stage", "Bühnen-Demos (A–D)"),
+      mkTab("task", "Aufgabe"),
+      mkTab("console", "Konsole"),
+    ]);
+    expect(items.map((i) => i.id)).toEqual(["primary", "task", "stage"]);
+    expect(items[2]?.labelDe).toBe("Bühne");
+  });
+
+  it("falls back to Editor + Aufgabe / Ausgabe when no inspector tabs exist", () => {
+    const items = deriveMobileNavItems([]);
+    expect(items.map((i) => i.id)).toEqual(["primary", "stage"]);
+  });
+
+  it("detects virtual keyboard height drops > 150px while ignoring iOS pinch-zoom (scale > 1.05)", () => {
+    expect(isVirtualKeyboardHeightDrop(844, 520, 1)).toBe(true);
+    expect(isVirtualKeyboardHeightDrop(844, 700, 1)).toBe(false);
+    expect(isVirtualKeyboardHeightDrop(844, 420, 1.5)).toBe(false);
+    expect(isVirtualKeyboardHeightDrop(844, 520, 1.04)).toBe(true);
+  });
+});
+
+describe("CSS touch targets, fixed 52px TopBar, mobile nav, and cascade order (#51, #62, #63, #64)", () => {
+  it("standardizes --oide-topbar-h to 52px across tokens.css and all profiles.ts manifests (#51)", () => {
+    const tokensCss = readFileSync(new URL("./styles/tokens.css", import.meta.url), "utf8");
+    expect(UI_PROFILE_MANIFESTS.explorer.topBarHeightPx).toBe(52);
+    expect(UI_PROFILE_MANIFESTS.workshop.topBarHeightPx).toBe(52);
+    expect(UI_PROFILE_MANIFESTS.sek2.topBarHeightPx).toBe(52);
+
+    const topBarMatches = [...tokensCss.matchAll(/--oide-topbar-h:\s*(\d+)px;/g)];
+    expect(topBarMatches.length).toBeGreaterThanOrEqual(4);
+    for (const match of topBarMatches) {
+      expect(Number(match[1])).toBe(52);
+    }
+  });
+
+  it("synchronizes --oide-touch-min and --oide-control-gap with profiles.ts and sets 44px on pointer: coarse (#63)", () => {
+    const tokensCss = readFileSync(new URL("./styles/tokens.css", import.meta.url), "utf8");
+    expect(tokensCss).toContain("--oide-control-gap:");
+    expect(tokensCss).toContain(`--oide-touch-min: ${UI_PROFILE_MANIFESTS.explorer.touchTargetMinPx}px;`);
+    expect(tokensCss).toContain(`--oide-touch-min: ${UI_PROFILE_MANIFESTS.workshop.touchTargetMinPx}px;`);
+    expect(tokensCss).toContain(`--oide-touch-min: ${UI_PROFILE_MANIFESTS.sek2.touchTargetMinPx}px;`);
+
+    const coarseIdx = tokensCss.indexOf("@media (pointer: coarse)");
+    expect(coarseIdx).toBeGreaterThan(-1);
+    const coarseSlice = tokensCss.slice(coarseIdx);
+    expect(coarseSlice).toContain("--oide-touch-min: 44px;");
+    expect(coarseSlice).toContain("--oide-control-gap: 8px;");
+  });
+
+  it("places @media (pointer: coarse) AFTER .oide-btn--compact and enforces >= 44px on all interactive controls (#63)", () => {
+    const workbenchCss = readFileSync(new URL("./styles/workbench.css", import.meta.url), "utf8");
+    const compactIdx = workbenchCss.indexOf(".oide-btn--compact {");
+    const coarseIdx = workbenchCss.lastIndexOf("@media (pointer: coarse)");
+    expect(compactIdx).toBeGreaterThan(-1);
+    expect(coarseIdx).toBeGreaterThan(compactIdx);
+
+    const coarseBlock = workbenchCss.slice(coarseIdx);
+    for (const selector of [
+      ".oide-btn,",
+      ".oide-btn--compact,",
+      ".oide-btn--icon,",
+      ".oide-tab,",
+      ".oide-select,",
+      ".oide-menu-item,",
+      ".oide-mobile-nav-btn,",
+    ]) {
+      expect(coarseBlock, `coarse pointer block must include ${selector}`).toContain(selector);
+    }
+    expect(coarseBlock).toContain("min-height: max(44px, var(--oide-touch-min));");
+    expect(coarseBlock).toContain("min-width: max(44px, var(--oide-touch-min));");
+
+    // Desktop fine-pointer .oide-btn--compact must be >= 32px (never 28px)
+    const compactMatch = workbenchCss.match(/\.oide-btn--compact\s*\{([^}]*)\}/);
+    expect(compactMatch).not.toBeNull();
+    expect(compactMatch![1]).toContain("min-height: 32px;");
+    expect(compactMatch![1]).not.toContain("28px");
+  });
+
+  it("defines .oide-toolbar wrapping utility and keyboard-aware .oide-mobile-nav (#62, #64)", () => {
+    const workbenchCss = readFileSync(new URL("./styles/workbench.css", import.meta.url), "utf8");
+    const toolbarMatch = workbenchCss.match(/\.oide-toolbar\s*\{([^}]*)\}/);
+    expect(toolbarMatch).not.toBeNull();
+    expect(toolbarMatch![1]).toContain("flex-wrap: wrap;");
+    expect(toolbarMatch![1]).toContain("max-width: 100%;");
+
+    expect(workbenchCss).toContain('.oide-shell[data-keyboard-open="true"] .oide-mobile-nav');
+    expect(workbenchCss).toContain('.oide-shell[data-has-mobile-nav="true"] .oide-zone-e');
+    expect(workbenchCss).toContain("env(safe-area-inset-bottom, 0px)");
   });
 });
