@@ -2,6 +2,7 @@ import {
   BytecodeVerifyError,
   ValueTag,
   verifyProgram,
+  type ClassDescriptor,
   type CompiledProgram,
   type FunctionCode,
   type ValueTagValue,
@@ -157,6 +158,15 @@ export interface VmValueSnapshot {
   readonly tag: ValueTagValue;
   readonly num: number;
   readonly long: bigint;
+}
+
+export interface VmCallFrameSnapshot {
+  readonly depth: number;
+  readonly functionId: number;
+  readonly functionName: string;
+  readonly pc: number;
+  readonly regBase: number;
+  readonly maxRegs: number;
 }
 
 export interface VmRunResult {
@@ -610,6 +620,59 @@ export class RegisterVm {
       num: this.regsNum[abs]!,
       long: this.regsLong[abs]!,
     };
+  }
+
+  /** Read-only class table from the compiled bytecode program. */
+  getClassTable(): readonly ClassDescriptor[] {
+    return this.program.classes;
+  }
+
+  /** Read-only snapshot of all active call frames (`0..callDepth`). */
+  getCallStackSnapshot(): readonly VmCallFrameSnapshot[] {
+    const frames: VmCallFrameSnapshot[] = [];
+    for (let d = 0; d < this.callDepth; d++) {
+      const fId = this.frameFuncId[d]!;
+      const fn = this.functions[fId];
+      frames.push({
+        depth: d,
+        functionId: fId,
+        functionName: fn?.name ?? `fn#${fId}`,
+        pc: this.frameReturnPc[d]!,
+        regBase: this.frameRegBase[d]!,
+        maxRegs: fn?.maxRegs ?? 0,
+      });
+    }
+    const topFn = this.functions[this.funcId];
+    frames.push({
+      depth: this.callDepth,
+      functionId: this.funcId,
+      functionName: topFn?.name ?? `fn#${this.funcId}`,
+      pc: this.pc,
+      regBase: this.regBase,
+      maxRegs: topFn?.maxRegs ?? 0,
+    });
+    return frames;
+  }
+
+  /** Read-only snapshot of local register values for the active frame (or a specific frame depth). */
+  getLocalRegisterValues(frameDepth: number = this.callDepth): readonly VmValueSnapshot[] {
+    const isTop = frameDepth === this.callDepth;
+    const fId = isTop ? this.funcId : this.frameFuncId[frameDepth];
+    const base = isTop ? this.regBase : this.frameRegBase[frameDepth];
+    if (fId === undefined || base === undefined) return [];
+    const fn = this.functions[fId];
+    if (!fn) return [];
+    const count = Math.min(fn.maxRegs, this.registerCapacity - base);
+    const out: VmValueSnapshot[] = [];
+    for (let i = 0; i < count; i++) {
+      const abs = base + i;
+      out.push({
+        tag: this.regsTag[abs] as ValueTagValue,
+        num: this.regsNum[abs]!,
+        long: this.regsLong[abs]!,
+      });
+    }
+    return out;
   }
 
   /**

@@ -44,6 +44,7 @@ export interface JavaExecutionResult {
   readonly stepsExecuted: number;
   readonly vm?: RegisterVm;
   readonly artifact?: CompiledJavaArtifact;
+  readonly readString?: (objId: number) => string | null;
 }
 
 /**
@@ -105,6 +106,8 @@ export function compileAndRunJava(
   const stepBudget = options.stepBudget ?? 5_000_000;
   const runResult = options.debug ? vm.runDebug(stepBudget) : vm.runFast(stepBudget);
 
+  const readString = (objId: number): string | null => runtime.readString(objId, vm.heap);
+
   if (runResult.yield === VmYield.Trapped) {
     return {
       compiled: true,
@@ -116,6 +119,7 @@ export function compileAndRunJava(
       stepsExecuted: runResult.stepsExecuted,
       vm,
       artifact,
+      readString,
     };
   }
 
@@ -129,6 +133,7 @@ export function compileAndRunJava(
       stepsExecuted: runResult.stepsExecuted,
       vm,
       artifact,
+      readString,
     };
   }
 
@@ -141,5 +146,6 @@ export function compileAndRunJava(
     stepsExecuted: runResult.stepsExecuted,
     vm,
     artifact,
+    readString,
   };
 }

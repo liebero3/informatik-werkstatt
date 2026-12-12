@@ -1,0 +1,318 @@
+import { describe, expect, it } from "vitest";
+import { applyQuickFixToSource, JavaLanguageService } from "./index.js";
+
+const URI = "ws:///Main.java";
+
+describe("@oide/java-engine/lsp — JavaLanguageService", () => {
+  const lsp = new JavaLanguageService();
+
+  describe("Speculative Virtual Patching '.' Completion", () => {
+    it("completes Queue<String> members with substituted String return type on `q.`", () => {
+      const source = `public class Main {
+  public static void main(String[] args) {
+    Queue<String> q = new Queue<>();
+    q.
+  }
+}`;
+      const offset = source.indexOf("q.") + 2;
+      const items = lsp.getCompletions(URI, source, offset);
+      const labels = items.map((i) => i.label);
+
+      expect(labels).toContain("enqueue");
+      expect(labels).toContain("dequeue");
+      expect(labels).toContain("front");
+      expect(labels).toContain("isEmpty");
+
+      const frontItem = items.find((i) => i.label === "front");
+      expect(frontItem?.detail).toContain("String front()");
+      expect(frontItem?.documentationDe).toBeTruthy();
+
+      const enqueueItem = items.find((i) => i.label === "enqueue");
+      expect(enqueueItem?.detail).toContain("enqueue(String");
+    });
+
+    it("ranks partial prefix completions on `q.en`", () => {
+      const source = `public class Main {
+  public static void main(String[] args) {
+    Queue<String> q = new Queue<>();
+    q.en
+  }
+}`;
+      const offset = source.indexOf("q.en") + 4;
+      const items = lsp.getCompletions(URI, source, offset);
+      expect(items.length).toBeGreaterThan(0);
+      expect(items[0]!.label).toBe("enqueue");
+    });
+
+    it("completes Turtle methods on `t.`", () => {
+      const source = `public class Main {
+  public static void main(String[] args) {
+    Turtle t = new Turtle();
+    t.
+  }
+}`;
+      const offset = source.indexOf("t.") + 2;
+      const items = lsp.getCompletions(URI, source, offset);
+      const labels = items.map((i) => i.label);
+
+      expect(labels).toContain("forward");
+      expect(labels).toContain("right");
+      expect(labels).toContain("left");
+      expect(labels).toContain("penUp");
+      expect(labels).toContain("setColor");
+    });
+
+    it("completes System.out methods on `System.out.`", () => {
+      const source = `public class Main {
+  public static void main(String[] args) {
+    System.out.
+  }
+}`;
+      const offset = source.indexOf("System.out.") + "System.out.".length;
+      const items = lsp.getCompletions(URI, source, offset);
+      const labels = items.map((i) => i.label);
+
+      expect(labels).toContain("println");
+      expect(labels).toContain("print");
+    });
+
+    it("completes String methods on `s.` and array `.length` on `arr.`", () => {
+      const source = `public class Main {
+  public static void main(String[] args) {
+    String s = "Hallo";
+    s.
+  }
+}`;
+      const offset = source.indexOf("s.") + 2;
+      const items = lsp.getCompletions(URI, source, offset);
+      const labels = items.map((i) => i.label);
+      expect(labels).toContain("length");
+      expect(labels).toContain("equals");
+      expect(labels).toContain("substring");
+      expect(labels).toContain("charAt");
+
+      const arrSource = `public class Main {
+  public static void main(String[] args) {
+    int[] arr = new int[3];
+    arr.
+  }
+}`;
+      const arrOffset = arrSource.indexOf("arr.") + 4;
+      const arrItems = lsp.getCompletions(URI, arrSource, arrOffset);
+      expect(arrItems.some((i) => i.label === "length" && i.kind === "field")).toBe(true);
+    });
+
+    it("provides lexical scope completions for locals, classes, and keywords", () => {
+      const source = `public class Main {
+  public static void main(String[] args) {
+    int zaehler = 42;
+    zaeh
+  }
+}`;
+      const offset = source.indexOf("zaeh") + 4;
+      const items = lsp.getCompletions(URI, source, offset);
+      expect(items[0]?.label).toBe("zaehler");
+      expect(items[0]?.kind).toBe("variable");
+    });
+  });
+
+  describe("Hover", () => {
+    it("returns hover info for local variables, fields, method calls, and NRW classes", () => {
+      const source = `public class Main {
+  int punkte = 10;
+
+  int verdoppeln(int x) {
+    return x * 2;
+  }
+
+  public static void main(String[] args) {
+    Queue<String> warte = new Queue<>();
+    warte.enqueue("Jan");
+    Main m = new Main();
+    int erg = m.verdoppeln(m.punkte);
+  }
+}`;
+      // Hover on NRW class `Queue`
+      const queueOffset = source.indexOf("Queue<String>") + 2;
+      const queueHover = lsp.getHover(URI, source, queueOffset);
+      expect(queueHover?.typeName).toBe("Queue");
+      expect(queueHover?.documentationDe).toContain("Warteschlange");
+
+      // Hover on local variable `warte` in `warte.enqueue`
+      const warteOffset = source.indexOf("warte.enqueue") + 2;
+      const warteHover = lsp.getHover(URI, source, warteOffset);
+      expect(warteHover?.typeName).toBe("Queue<String>");
+
+      // Hover on method call `enqueue`
+      const enqueueOffset = source.indexOf("enqueue") + 2;
+      const enqueueHover = lsp.getHover(URI, source, enqueueOffset);
+      expect(enqueueHover?.signature).toContain("enqueue(String");
+      expect(enqueueHover?.documentationDe).toBeTruthy();
+
+      // Hover on field access `punkte` in `m.punkte`
+      const fieldOffset = source.indexOf("m.punkte") + 3;
+      const fieldHover = lsp.getHover(URI, source, fieldOffset);
+      expect(fieldHover?.typeName).toBe("int");
+      expect(fieldHover?.signature).toContain("Main.punkte");
+    });
+  });
+
+  describe("Go-to-Definition", () => {
+    it("resolves local variable, field, and method declaration spans accurately", () => {
+      const source = `public class Main {
+  int score = 7;
+
+  int helper(int v) {
+    return v + score;
+  }
+
+  public static void main(String[] args) {
+    Main app = new Main();
+    int total = app.helper(app.score);
+    System.out.println(total);
+  }
+}`;
+      // Local var `total` in println(total)
+      const totalUse = source.lastIndexOf("total") + 2;
+      const totalDef = lsp.getDefinition(URI, source, totalUse);
+      expect(totalDef?.kind).toBe("local");
+      expect(totalDef?.name).toBe("total");
+      expect(source.slice(totalDef!.span.from, totalDef!.span.to)).toBe("total");
+      expect(totalDef!.span.from).toBe(source.indexOf("int total") + 4);
+
+      // Field `score` in `app.score`
+      const scoreUse = source.indexOf("app.score") + 5;
+      const scoreDef = lsp.getDefinition(URI, source, scoreUse);
+      expect(scoreDef?.kind).toBe("field");
+      expect(scoreDef?.name).toBe("score");
+      expect(scoreDef!.span.from).toBe(source.indexOf("int score") + 4);
+
+      // Method `helper` in `app.helper(...)`
+      const helperUse = source.indexOf("app.helper") + 5;
+      const helperDef = lsp.getDefinition(URI, source, helperUse);
+      expect(helperDef?.kind).toBe("method");
+      expect(helperDef?.name).toBe("helper");
+      expect(helperDef!.span.from).toBeLessThan(helperUse);
+    });
+
+    it("resolves class definitions across multiple files", () => {
+      const helperUri = "ws:///Helper.java";
+      const helperSource = `public class Helper {
+  public static int add(int a, int b) {
+    return a + b;
+  }
+}`;
+      const mainSource = `public class Main {
+  public static void main(String[] args) {
+    int r = Helper.add(2, 3);
+  }
+}`;
+      const addUse = mainSource.indexOf("Helper.add") + 8;
+      const def = lsp.getDefinition(URI, mainSource, addUse, {
+        extraFiles: [{ uri: helperUri, source: helperSource }],
+      });
+      expect(def?.uri).toBe(helperUri);
+      expect(def?.kind).toBe("method");
+      expect(def?.name).toBe("add");
+    });
+  });
+
+  describe("Signature Help", () => {
+    it("tracks activeParameter index 0, 1, and 2 inside multi-arg calls", () => {
+      const source = `public class Main {
+  static int calc(int alpha, double beta, String gamma) {
+    return alpha;
+  }
+  public static void main(String[] args) {
+    calc(1, 2.5, "ok");
+  }
+}`;
+      const openParen = source.indexOf("calc(1") + "calc(".length;
+      const afterFirstComma = source.indexOf("2.5");
+      const afterSecondComma = source.indexOf('"ok"');
+
+      const sig0 = lsp.getSignatureHelp(URI, source, openParen);
+      expect(sig0?.activeParameter).toBe(0);
+      expect(sig0?.signatures[0]?.parameters.map((p) => p.name)).toEqual([
+        "alpha",
+        "beta",
+        "gamma",
+      ]);
+
+      const sig1 = lsp.getSignatureHelp(URI, source, afterFirstComma);
+      expect(sig1?.activeParameter).toBe(1);
+
+      const sig2 = lsp.getSignatureHelp(URI, source, afterSecondComma);
+      expect(sig2?.activeParameter).toBe(2);
+    });
+  });
+
+  describe("Quick Fixes", () => {
+    it("replaces String `==` and `!=` (J005) with `.equals(...)` / `!.equals(...)`", () => {
+      const source = `public class Main {
+  public static void main(String[] args) {
+    String a = "hi";
+    String b = "hi";
+    boolean eq = a == b;
+    boolean ne = a != b;
+  }
+}`;
+      const diags = lsp.getDiagnostics(URI, source);
+      const j005Diags = diags.filter((d) => d.code === "J005");
+      expect(j005Diags.length).toBe(2);
+
+      const fixes = lsp.getQuickFixes(URI, source, j005Diags);
+      expect(fixes.length).toBe(2);
+
+      const eqFix = fixes.find((f) => f.title.includes("a.equals(b)") && !f.title.includes("!"));
+      expect(eqFix).toBeDefined();
+      const patchedEq = applyQuickFixToSource(source, URI, eqFix!);
+      expect(patchedEq).toContain("boolean eq = a.equals(b);");
+
+      const neFix = fixes.find((f) => f.title.includes("!a.equals(b)"));
+      expect(neFix).toBeDefined();
+      const patchedNe = applyQuickFixToSource(source, URI, neFix!);
+      expect(patchedNe).toContain("boolean ne = !a.equals(b);");
+    });
+
+    it("suggests Levenshtein typo quick fix (`Meintest du '...'?`) for J202", () => {
+      const source = `public class Main {
+  public static void main(String[] args) {
+    int counter = 1;
+    System.out.println(countre);
+  }
+}`;
+      const diags = lsp.getDiagnostics(URI, source);
+      const unresolved = diags.filter((d) => d.code === "J202");
+      expect(unresolved.length).toBeGreaterThanOrEqual(1);
+
+      const fixes = lsp.getQuickFixes(URI, source, unresolved);
+      const typoFix = fixes.find((f) => f.title === "Meintest du 'counter'?");
+      expect(typoFix).toBeDefined();
+
+      const patched = applyQuickFixToSource(source, URI, typoFix!);
+      expect(patched).toContain("System.out.println(counter);");
+    });
+  });
+
+  describe("Inlay Hints", () => {
+    it("emits inferred type hints for `var` and parameter-name hints for multi-arg calls", () => {
+      const source = `public class Main {
+  static void drawArc(int radius, int angle) {}
+
+  public static void main(String[] args) {
+    var q = new Queue<String>();
+    var sum = 10 + 20;
+    drawArc(50, 90);
+  }
+}`;
+      const hints = lsp.getInlayHints(URI, source);
+      const typeHints = hints.filter((h) => h.kind === "type");
+      const paramHints = hints.filter((h) => h.kind === "parameter");
+
+      expect(typeHints.some((h) => h.label === ": Queue<String>")).toBe(true);
+      expect(typeHints.some((h) => h.label === ": int")).toBe(true);
+      expect(paramHints.map((h) => h.label)).toEqual(["radius:", "angle:"]);
+    });
+  });
+});

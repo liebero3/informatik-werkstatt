@@ -5,4 +5,6 @@ export * from "./bytecode/index.js";
 export * from "./vm/index.js";
 export * from "./compiler/index.js";
 export * from "./stdlib/index.js";
+export * from "./lsp/index.js";
+export * from "./inspector/index.js";
 export * from "./benchmarks/index.js";

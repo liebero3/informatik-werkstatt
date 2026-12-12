@@ -4,7 +4,8 @@ export type JavaStarterExampleId =
   | "nrw-bst"
   | "turtle-koch"
   | "jep512-ef"
-  | "junit5-suite";
+  | "junit5-suite"
+  | "pointer-camera-demo";
 
 export interface JavaStarterExample {
   readonly id: JavaStarterExampleId;
@@ -150,6 +151,37 @@ public class StackTest {
     assertEquals("zwei", stack.top());
     stack.pop();
     assertEquals("eins", stack.top());
+  }
+}
+`,
+  },
+  {
+    id: "pointer-camera-demo",
+    labelDe: "Zeiger-Unfall Demo (NRW Queue & List)",
+    compilationMode: "standard",
+    defaultAction: "run",
+    source: `// Zeiger-Unfall-Kamera Demo: NRW Queue, Aliasing & List mit current-Zeiger
+public class Main {
+  public static void main(String[] args) {
+    Queue<String> warte = new Queue<>();
+    Queue<String> alias = warte; // Aliasing: beide Variablen zeigen auf dieselbe Queue!
+
+    warte.enqueue("Jan");
+    warte.enqueue("Kim");
+    alias.enqueue("Lea");
+
+    List<String> namen = new List<>();
+    namen.append("A");
+    namen.append("B");
+    namen.append("C");
+    namen.toFirst();
+    namen.next(); // current steht auf "B"
+
+    System.out.println("Vorn in Queue: " + warte.front());
+    System.out.println("Aktuell in List: " + namen.getContent());
+
+    warte.dequeue(); // "Jan" wird abgehaengt -> Zeiger-Kamera & Time-Travel!
+    System.out.println("Nach dequeue(): " + alias.front());
   }
 }
 `,
