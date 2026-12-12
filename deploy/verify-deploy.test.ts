@@ -13,11 +13,12 @@ describe("deploy/ hardened production templates", () => {
     expect(COMPOSE_TEXT).toMatch(/cap_drop:\s*\n\s*-\s*ALL\b/);
     expect(COMPOSE_TEXT).toMatch(/no-new-privileges:true/);
     expect(COMPOSE_TEXT).toMatch(/\/tmp:rw,noexec,nosuid,size=128m/);
-    expect(COMPOSE_TEXT).toMatch(/user:\s*["']?10001:10001["']?/);
+    expect(COMPOSE_TEXT).toMatch(/user:\s*["']?1000:1000["']?/);
     expect(COMPOSE_TEXT).toMatch(/mem_limit:\s*1536m/);
     expect(COMPOSE_TEXT).toMatch(/pids_limit:\s*256/);
     expect(COMPOSE_TEXT).toMatch(/restart:\s*unless-stopped/);
     expect(COMPOSE_TEXT).toMatch(/\/health\/live/);
+    expect(COMPOSE_TEXT).toContain("||'localhost'");
     expect(COMPOSE_TEXT).toMatch(/OIDE_DEV_AUTH:\s*["']0["']/);
     expect(COMPOSE_TEXT).toMatch(/OIDE_DEV_AUTH_ENABLED:\s*["']0["']/);
   });
@@ -41,7 +42,8 @@ describe("deploy/ hardened production templates", () => {
     expect(ENV_TEXT).toContain("OIDE_DATA_DIR=/data");
     expect(ENV_TEXT).toContain("OIDE_OIDC_ISSUER=https://sso.example.org");
     expect(ENV_TEXT).toContain("OIDE_OIDC_CLIENT_ID=");
-    expect(ENV_TEXT).toContain("OIDE_LTI11_ENABLED=0");
+    expect(ENV_TEXT).toContain("OIDE_DOCK_LTI11=0");
+    expect(ENV_TEXT).not.toContain("OIDE_LTI11_ENABLED=");
     expect(ENV_TEXT).toContain("OIDE_DEV_AUTH=0");
     expect(ENV_TEXT).toContain("OIDE_DEV_AUTH_ENABLED=0");
   });

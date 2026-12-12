@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   EMBED_STAGE_DEMO_PARAMS,
+  resolveEmbedStageDemo,
+} from "./embed-helpers.js";
+import {
   GRADABLE_ENGINES,
   buildWorkspaceGradeRequest,
   formatGradeErrorBannerDe,
@@ -8,7 +11,6 @@ import {
   formatGradeTestLabelDe,
   isGradableModuleKind,
   parseGradeHttpResponse,
-  resolveEmbedStageDemo,
   resolveGraderEngine,
 } from "./grade-helpers.js";
 
@@ -192,13 +194,90 @@ describe("grade-helpers: 423 / 403 / 503 / 413 German error formatting", () => {
     expect(res.statusBannerDe).toContain("zu groß");
   });
 
-  it("handles network error (status 0) and rate limit (429)", () => {
+  it("handles network error (status 0), rate limit (429), and 400 validation_error detail", () => {
     expect(formatGradeErrorBannerDe(0).errorCode).toBe("network_error");
     expect(formatGradeErrorBannerDe(429, "rate_limited").errorCode).toBe("rate_limited");
+
+    const validation = parseGradeHttpResponse(
+      400,
+      { code: "validation_error", message: "Workspace contains no .java files to grade." },
+      "java",
+    );
+    expect(validation.ok).toBe(false);
+    if (validation.ok) return;
+    expect(validation.errorCode).toBe("validation_error");
+    expect(validation.detail).toBe("Workspace contains no .java files to grade.");
   });
 });
 
-describe("grade-helpers: /e/stage ?demo= allowlist validation", () => {
+describe("grade-helpers: HTTP-200 worker abort errors (ok: false)", () => {
+  it("maps timeout, oom, output_limit, crashed, and invalid_request to clear German banners", () => {
+    const cases: readonly {
+      readonly errorCode: string;
+      readonly expectedCode: string;
+      readonly expectedSubstring: string;
+      readonly errorMessage: string;
+    }[] = [
+      {
+        errorCode: "timeout",
+        expectedCode: "timeout",
+        expectedSubstring: "Zeitlimit überschritten",
+        errorMessage: "Worker timed out after 5000ms",
+      },
+      {
+        errorCode: "oom",
+        expectedCode: "oom",
+        expectedSubstring: "Speicherlimit überschritten",
+        errorMessage: "Heap limit exceeded",
+      },
+      {
+        errorCode: "output_limit",
+        expectedCode: "output_limit",
+        expectedSubstring: "Ausgabelimit überschritten",
+        errorMessage: "Stdout exceeded 64 KiB",
+      },
+      {
+        errorCode: "crashed",
+        expectedCode: "crashed",
+        expectedSubstring: "Prüfprozess abgebrochen",
+        errorMessage: "Worker exited with SIGKILL",
+      },
+      {
+        errorCode: "invalid_request",
+        expectedCode: "invalid_request",
+        expectedSubstring: "Ungültige Prüfungsanfrage",
+        errorMessage: "Malformed spec",
+      },
+    ];
+
+    for (const c of cases) {
+      const parsed = parseGradeHttpResponse(
+        200,
+        {
+          ok: false,
+          engine: "python",
+          passed: false,
+          summary: "Aborted",
+          totalTests: 0,
+          passedTests: 0,
+          failedTests: 0,
+          tests: [],
+          durationMs: 5000,
+          errorCode: c.errorCode,
+          errorMessage: c.errorMessage,
+        },
+        "python",
+      );
+      expect(parsed.ok).toBe(false);
+      if (parsed.ok) continue;
+      expect(parsed.errorCode).toBe(c.expectedCode);
+      expect(parsed.statusBannerDe).toContain(c.expectedSubstring);
+      expect(parsed.detail).toBe(c.errorMessage);
+    }
+  });
+});
+
+describe("embed-helpers: /e/stage ?demo= allowlist validation", () => {
   it("maps every allowlisted demo parameter to its StageViewport demo ID", () => {
     expect(EMBED_STAGE_DEMO_PARAMS).toEqual(["turtle", "grid", "sprite", "plot"]);
     expect(resolveEmbedStageDemo("turtle")).toBe("koch");

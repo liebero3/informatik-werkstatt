@@ -109,6 +109,12 @@ export type GradeErrorCode =
   | "rate_limited"
   | "unauthorized"
   | "unsupported_engine"
+  | "validation_error"
+  | "timeout"
+  | "oom"
+  | "output_limit"
+  | "crashed"
+  | "invalid_request"
   | "network_error"
   | "unknown_error";
 
@@ -250,6 +256,14 @@ export function formatGradeErrorBannerDe(
     };
   }
 
+  if (normalizedCode === "validation_error") {
+    return {
+      errorCode: "validation_error",
+      statusBannerDe:
+        "Prüfung konnte nicht gestartet werden (ungültige Arbeitsbereich-Daten).",
+    };
+  }
+
   if (httpStatus === 0) {
     return {
       errorCode: "network_error",
@@ -262,6 +276,60 @@ export function formatGradeErrorBannerDe(
     errorCode: "unknown_error",
     statusBannerDe: `Prüfung fehlgeschlagen (HTTP ${httpStatus}).`,
   };
+}
+
+/**
+ * Formats clear German banners for HTTP-200 worker abort outcomes (`ok: false`).
+ */
+export function formatWorkerAbortBannerDe(
+  rawErrorCode?: string,
+): { readonly errorCode: GradeErrorCode; readonly statusBannerDe: string } {
+  const normalized = rawErrorCode?.trim().toLowerCase() ?? "";
+  switch (normalized) {
+    case "timeout":
+      return {
+        errorCode: "timeout",
+        statusBannerDe: "Zeitlimit überschritten (Endlosschleife?).",
+      };
+    case "oom":
+      return {
+        errorCode: "oom",
+        statusBannerDe: "Speicherlimit überschritten.",
+      };
+    case "output_limit":
+      return {
+        errorCode: "output_limit",
+        statusBannerDe: "Ausgabelimit überschritten.",
+      };
+    case "crashed":
+      return {
+        errorCode: "crashed",
+        statusBannerDe: "Prüfprozess abgebrochen.",
+      };
+    case "invalid_request":
+      return {
+        errorCode: "invalid_request",
+        statusBannerDe: "Ungültige Prüfungsanfrage.",
+      };
+    case "payload_too_large":
+    case "grade_payload_too_large":
+      return {
+        errorCode: "grade_payload_too_large",
+        statusBannerDe:
+          "Die Abgabe ist zu groß für die automatische Prüfung (Limit: 1 MiB).",
+      };
+    case "grader_busy":
+      return {
+        errorCode: "grader_busy",
+        statusBannerDe:
+          "Der Prüfserver ist gerade ausgelastet. Bitte in wenigen Sekunden erneut versuchen.",
+      };
+    default:
+      return {
+        errorCode: "crashed",
+        statusBannerDe: "Prüfprozess abgebrochen.",
+      };
+  }
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -410,6 +478,31 @@ export function parseGradeHttpResponse(
     };
   }
 
+  if (obj["ok"] === false) {
+    const rawWorkerCode =
+      typeof obj["errorCode"] === "string"
+        ? obj["errorCode"]
+        : typeof obj["code"] === "string"
+          ? obj["code"]
+          : typeof obj["error"] === "string"
+            ? obj["error"]
+            : undefined;
+    const detail =
+      typeof obj["errorMessage"] === "string" && obj["errorMessage"].trim().length > 0
+        ? obj["errorMessage"]
+        : typeof obj["summary"] === "string" && obj["summary"].trim().length > 0
+          ? obj["summary"]
+          : undefined;
+    const formatted = formatWorkerAbortBannerDe(rawWorkerCode);
+    return {
+      ok: false,
+      httpStatus,
+      errorCode: formatted.errorCode,
+      statusBannerDe: formatted.statusBannerDe,
+      ...(detail !== undefined ? { detail } : {}),
+    };
+  }
+
   const rawEngine = obj["engine"];
   const engine: GradableEngine =
     typeof rawEngine === "string" && GRADABLE_ENGINE_SET.has(rawEngine)
@@ -473,45 +566,4 @@ export function parseGradeHttpResponse(
       durationMs,
     ),
   };
-}
-
-/**
- * Strictly allowlisted query values for `/e/stage?demo=turtle|grid|sprite|plot`.
- */
-export const EMBED_STAGE_DEMO_PARAMS = [
-  "turtle",
-  "grid",
-  "sprite",
-  "plot",
-] as const;
-
-export type EmbedStageDemoParam = (typeof EMBED_STAGE_DEMO_PARAMS)[number];
-
-export type ResolvedStageDemoId = "koch" | "grid-maze" | "sprite-2d" | "plot-demo";
-
-const EMBED_STAGE_DEMO_MAP: Readonly<Record<EmbedStageDemoParam, ResolvedStageDemoId>> = {
-  turtle: "koch",
-  grid: "grid-maze",
-  sprite: "sprite-2d",
-  plot: "plot-demo",
-};
-
-/**
- * Validates the `/e/stage?demo=...` query parameter against the strict allowlist
- * (`turtle`, `grid`, `sprite`, `plot`) and maps it to a `<StageViewport>` demo ID.
- * Falls back safely to `"koch"` (Turtle) for missing or unrecognized values.
- */
-export function resolveEmbedStageDemo(
-  rawDemo: string | null | undefined,
-): ResolvedStageDemoId {
-  const normalized = (rawDemo ?? "").trim().toLowerCase();
-  if (
-    normalized === "turtle" ||
-    normalized === "grid" ||
-    normalized === "sprite" ||
-    normalized === "plot"
-  ) {
-    return EMBED_STAGE_DEMO_MAP[normalized];
-  }
-  return "koch";
 }

@@ -362,6 +362,16 @@ function IdeApp() {
   const editorApiRef = useRef<CodeEditorApi | null>(null);
   const activeWorkspaceIdRef = useRef<string | null>(null);
   activeWorkspaceIdRef.current = activeWorkspace?.id ?? null;
+  const gradeRequestSeqRef = useRef<number>(0);
+  const gradeInFlightRef = useRef<boolean>(false);
+
+  const resetGradeState = useCallback(() => {
+    gradeRequestSeqRef.current += 1;
+    gradeInFlightRef.current = false;
+    setGradeBusy(false);
+    setGradeOutcome(null);
+    setGradePanelOpen(false);
+  }, []);
 
   const authClient = useMemo(() => new AuthClient(), []);
   const reproService = useMemo(
@@ -461,6 +471,12 @@ function IdeApp() {
     const unsubscribe = authClient.onAuthChange((state) => {
       setSharedDevice(state.sharedDevice);
       setPrincipal(state.principal);
+      if (state.principal === null) {
+        activeWorkspaceIdRef.current = null;
+        setActiveWorkspace(null);
+        setActiveFile(null);
+        resetGradeState();
+      }
     });
 
     const hash = window.location.hash;
@@ -480,7 +496,7 @@ function IdeApp() {
       // Offline / unauthenticated standalone mode remains usable.
     });
     return unsubscribe;
-  }, [authClient]);
+  }, [authClient, resetGradeState]);
 
   const apiFetch = useCallback(
     async (path: string, init: RequestInit = {}): Promise<Response> => {
@@ -570,8 +586,7 @@ function IdeApp() {
   const handleOpenAssignment = useCallback(
     async (assignment: AssignmentSummary) => {
       setSnapshotStatus(null);
-      setGradeOutcome(null);
-      setGradePanelOpen(false);
+      resetGradeState();
       try {
         await saveEngine.flushAll();
       } catch {
@@ -608,7 +623,7 @@ function IdeApp() {
       setSource(firstFile?.content ?? "");
       setConsoleOutput(`Aufgabe „${assignment.title}“ geladen (${ws.moduleKind}).`);
     },
-    [apiFetch, saveEngine],
+    [apiFetch, resetGradeState, saveEngine],
   );
 
   const handleContentChange = useCallback(
@@ -708,11 +723,12 @@ function IdeApp() {
     isGradableModuleKind(moduleKind);
 
   const handleServerGrade = useCallback(async () => {
-    if (principal === null || activeWorkspace === null) {
+    if (principal === null || activeWorkspace === null || gradeInFlightRef.current) {
       return;
     }
+    const targetWsId = activeWorkspace.id;
     const gradeReq = buildWorkspaceGradeRequest({
-      workspaceId: activeWorkspace.id,
+      workspaceId: targetWsId,
       moduleKind,
       entryFile: activeFilePath,
     });
@@ -720,6 +736,8 @@ function IdeApp() {
       return;
     }
 
+    const reqSeq = ++gradeRequestSeqRef.current;
+    gradeInFlightRef.current = true;
     setGradeBusy(true);
     setGradePanelOpen(true);
     try {
@@ -728,25 +746,43 @@ function IdeApp() {
       } catch {
         // Best-effort flush so server grading sees the latest saved edits.
       }
+      if (gradeRequestSeqRef.current !== reqSeq || activeWorkspaceIdRef.current !== targetWsId) {
+        return;
+      }
+
       const res = await apiFetch(gradeReq.endpoint, {
         method: "POST",
         body: JSON.stringify(gradeReq.body),
       });
+      if (gradeRequestSeqRef.current !== reqSeq || activeWorkspaceIdRef.current !== targetWsId) {
+        return;
+      }
+
       let payload: unknown = null;
       try {
         payload = await res.json();
       } catch {
         payload = null;
       }
+      if (gradeRequestSeqRef.current !== reqSeq || activeWorkspaceIdRef.current !== targetWsId) {
+        return;
+      }
+
       const outcome = parseGradeHttpResponse(res.status, payload, gradeReq.engine);
       setGradeOutcome(outcome);
       setConsoleOutput(`[Prüfung] ${outcome.statusBannerDe}`);
     } catch {
+      if (gradeRequestSeqRef.current !== reqSeq || activeWorkspaceIdRef.current !== targetWsId) {
+        return;
+      }
       const outcome = parseGradeHttpResponse(0, null, gradeReq.engine);
       setGradeOutcome(outcome);
       setConsoleOutput(`[Prüfung] ${outcome.statusBannerDe}`);
     } finally {
-      setGradeBusy(false);
+      if (gradeRequestSeqRef.current === reqSeq) {
+        gradeInFlightRef.current = false;
+        setGradeBusy(false);
+      }
     }
   }, [activeFilePath, activeWorkspace, apiFetch, moduleKind, principal, saveEngine]);
 
@@ -805,6 +841,8 @@ function IdeApp() {
   }, [apiFetch, principal, selectedCourseId]);
 
   const handleSharedWipe = useCallback(() => {
+    activeWorkspaceIdRef.current = null;
+    resetGradeState();
     void authClient.logout();
     void nativeHost.wipeSharedDevice();
     setActiveWorkspace(null);
@@ -820,10 +858,8 @@ function IdeApp() {
     setGlossaryOpen(false);
     setPrimmPhase("predict");
     setPrimmPrediction("");
-    setGradeOutcome(null);
-    setGradePanelOpen(false);
     setConsoleOutput("Gerätesitzung geleert (0 Bytes lokal gespeichert).");
-  }, [authClient, nativeHost]);
+  }, [authClient, nativeHost, resetGradeState]);
 
   const toolbarActions: readonly WorkbenchToolbarAction[] = useMemo(
     () => [
@@ -1400,7 +1436,17 @@ function IdeApp() {
                   Lehrer-Cockpit
                 </a>
               ) : null}
-              <button type="button" class="oide-btn" onClick={() => void authClient.logout()}>
+              <button
+                type="button"
+                class="oide-btn"
+                onClick={() => {
+                  activeWorkspaceIdRef.current = null;
+                  resetGradeState();
+                  setActiveWorkspace(null);
+                  setActiveFile(null);
+                  void authClient.logout();
+                }}
+              >
                 Abmelden
               </button>
             </div>
@@ -1491,6 +1537,8 @@ function IdeApp() {
             type="button"
             class={`oide-btn oide-btn--compact${moduleKind === "java" && activeWorkspace === null ? " oide-btn--primary" : ""}`}
             onClick={() => {
+              activeWorkspaceIdRef.current = null;
+              resetGradeState();
               setActiveWorkspace(null);
               setActiveFile(null);
               setModuleKind("java");
@@ -1504,6 +1552,8 @@ function IdeApp() {
             type="button"
             class={`oide-btn oide-btn--compact${moduleKind === "sql" && activeWorkspace === null ? " oide-btn--primary" : ""}`}
             onClick={() => {
+              activeWorkspaceIdRef.current = null;
+              resetGradeState();
               setActiveWorkspace(null);
               setActiveFile(null);
               setModuleKind("sql");
@@ -1517,6 +1567,8 @@ function IdeApp() {
             type="button"
             class={`oide-btn oide-btn--compact${moduleKind === "blocks" && activeWorkspace === null ? " oide-btn--primary" : ""}`}
             onClick={() => {
+              activeWorkspaceIdRef.current = null;
+              resetGradeState();
               setActiveWorkspace(null);
               setActiveFile(null);
               setProfile("explorer");
@@ -1531,6 +1583,8 @@ function IdeApp() {
             type="button"
             class={`oide-btn oide-btn--compact${moduleKind === "python" && activeWorkspace === null ? " oide-btn--primary" : ""}`}
             onClick={() => {
+              activeWorkspaceIdRef.current = null;
+              resetGradeState();
               setActiveWorkspace(null);
               setActiveFile(null);
               setProfile("workshop");
@@ -1545,6 +1599,8 @@ function IdeApp() {
             type="button"
             class={`oide-btn oide-btn--compact${moduleKind === "web" && activeWorkspace === null ? " oide-btn--primary" : ""}`}
             onClick={() => {
+              activeWorkspaceIdRef.current = null;
+              resetGradeState();
               setActiveWorkspace(null);
               setActiveFile(null);
               setProfile("workshop");
@@ -1559,6 +1615,8 @@ function IdeApp() {
             type="button"
             class={`oide-btn oide-btn--compact${moduleKind === "automata" && activeWorkspace === null ? " oide-btn--primary" : ""}`}
             onClick={() => {
+              activeWorkspaceIdRef.current = null;
+              resetGradeState();
               setActiveWorkspace(null);
               setActiveFile(null);
               setModuleKind("automata");
@@ -1672,12 +1730,15 @@ function IdeApp() {
                   gap: "8px",
                   padding: "10px 12px",
                   borderBottom: "1px solid var(--oide-border)",
-                  background:
-                    gradeOutcome !== null && gradeOutcome.ok && gradeOutcome.passed
-                      ? "#ecfdf5"
-                      : gradeOutcome !== null && !gradeOutcome.ok
-                        ? "#fef2f2"
-                        : "var(--oide-surface, #f8fafc)",
+                  borderLeft: `4px solid ${
+                    gradeBusy
+                      ? "var(--oide-border)"
+                      : gradeOutcome !== null && gradeOutcome.ok && gradeOutcome.passed
+                        ? "#15803d"
+                        : "#b91c1c"
+                  }`,
+                  background: "var(--oide-surface, #f8fafc)",
+                  color: "var(--oide-fg)",
                 }}
               >
                 <div
@@ -1699,11 +1760,11 @@ function IdeApp() {
                         fontSize: "0.8rem",
                         fontWeight: 700,
                         background: gradeBusy
-                          ? "#e2e8f0"
+                          ? "var(--oide-surface-raised, #e2e8f0)"
                           : gradeOutcome !== null && gradeOutcome.ok && gradeOutcome.passed
                             ? "#15803d"
                             : "#b91c1c",
-                        color: gradeBusy ? "#0f172a" : "#ffffff",
+                        color: gradeBusy ? "var(--oide-fg)" : "#ffffff",
                       }}
                     >
                       {gradeBusy
@@ -1736,6 +1797,14 @@ function IdeApp() {
                     Schließen
                   </button>
                 </div>
+
+                {gradeOutcome !== null &&
+                !gradeOutcome.ok &&
+                gradeOutcome.detail !== undefined ? (
+                  <div class="oide-code" style={{ fontSize: "0.82rem", opacity: 0.9 }}>
+                    {gradeOutcome.detail}
+                  </div>
+                ) : null}
 
                 {gradeOutcome !== null && gradeOutcome.ok && gradeOutcome.tests.length > 0 ? (
                   <ul

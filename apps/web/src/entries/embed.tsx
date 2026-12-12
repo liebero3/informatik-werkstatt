@@ -17,8 +17,8 @@ import {
 } from "./embed-protocol-guard.js";
 import {
   resolveEmbedStageDemo,
-  type ResolvedStageDemoId,
-} from "./grade-helpers.js";
+  type EmbedStageDemoId,
+} from "./embed-helpers.js";
 import "@oide/ui/styles/tokens.css";
 import "@oide/ui/styles/workbench.css";
 
@@ -69,7 +69,7 @@ function resolveInitialModuleKind(viewMode: EmbedViewMode): ModuleKind {
   return "python";
 }
 
-function resolveInitialStageDemo(): ResolvedStageDemoId {
+function resolveInitialStageDemo(): EmbedStageDemoId {
   const params = new URLSearchParams(window.location.search);
   return resolveEmbedStageDemo(params.get("demo"));
 }
@@ -104,7 +104,7 @@ function EmbedApp() {
   const [theme, setTheme] = useState<ThemeId>("light");
   const [viewMode] = useState<EmbedViewMode>(() => resolveInitialEmbedView());
   const [moduleKind] = useState<ModuleKind>(() => resolveInitialModuleKind(viewMode));
-  const [initialStageDemo] = useState<ResolvedStageDemoId>(() => resolveInitialStageDemo());
+  const [initialStageDemo] = useState<EmbedStageDemoId>(() => resolveInitialStageDemo());
   const [files, setFiles] = useState<readonly EmbedFile[]>(() =>
     viewMode === "sql"
       ? [{ path: "query.sql", content: DEFAULT_EMBED_SQL }]

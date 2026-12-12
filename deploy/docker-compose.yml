@@ -9,7 +9,7 @@ services:
     image: informatik-werkstatt:latest
     container_name: informatik-werkstatt
     restart: unless-stopped
-    user: "10001:10001"
+    user: "1000:1000"
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=128m
@@ -41,7 +41,7 @@ services:
           "CMD",
           "node",
           "-e",
-          "import('node:http').then(({default:h})=>{const r=h.get({host:'127.0.0.1',port:5500,path:'/health/live',headers:{Host:process.env.OIDE_IDE_HOST||'ide.example.org'}},(res)=>{process.exit(res.statusCode===200?0:1)});r.on('error',()=>process.exit(1));})",
+          "import('node:http').then(({default:h})=>{const r=h.get({host:'127.0.0.1',port:5500,path:'/health/live',headers:{Host:process.env.OIDE_IDE_HOST||'localhost'}},(res)=>{process.exit(res.statusCode===200?0:1)});r.on('error',()=>process.exit(1));})",
         ]
       interval: 30s
       timeout: 5s
