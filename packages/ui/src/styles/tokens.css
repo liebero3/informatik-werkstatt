@@ -86,9 +86,10 @@
     --oide-syntax-invalid: #b91c1c;
 
     /* Layout & Profile Defaults (overridden by profile attributes) */
-    --oide-topbar-h: 48px;
+    --oide-topbar-h: 52px;
     --oide-bottomtray-h: 34px;
-    --oide-touch-min: 36px;
+    --oide-touch-min: 32px;
+    --oide-control-gap: 6px;
     --oide-font-size: 14px;
     --oide-code-size: 13.5px;
     --oide-drawer-w: 300px;
@@ -287,31 +288,43 @@
     --oide-syntax-invalid: #ff9e9e;
   }
 
-  /* Age-Profile Token Overrides */
+  /* Age-Profile Token Overrides — fixed 52px TopBar across all profiles (#51),
+     touch targets synchronized with UI_PROFILE_MANIFESTS in profiles.ts (#63) */
   [data-profile="explorer"] {
-    --oide-topbar-h: 54px;
-    --oide-touch-min: 44px;
+    --oide-topbar-h: 52px;
+    --oide-touch-min: 48px;
+    --oide-control-gap: 8px;
     --oide-font-size: 16px;
     --oide-code-size: 15.5px;
   }
 
   [data-profile="workshop"] {
-    --oide-topbar-h: 48px;
-    --oide-touch-min: 38px;
+    --oide-topbar-h: 52px;
+    --oide-touch-min: 40px;
+    --oide-control-gap: 6px;
     --oide-font-size: 14.5px;
     --oide-code-size: 14px;
   }
 
   [data-profile="sek2"] {
-    --oide-topbar-h: 44px;
+    --oide-topbar-h: 52px;
     --oide-touch-min: 32px;
+    --oide-control-gap: 6px;
     --oide-font-size: 14px;
     --oide-code-size: 13.5px;
   }
 
   @media (pointer: coarse) {
+    :root,
+    [data-profile="workshop"],
     [data-profile="sek2"] {
-      --oide-touch-min: 38px;
+      --oide-touch-min: 44px;
+      --oide-control-gap: 8px;
+    }
+
+    [data-profile="explorer"] {
+      --oide-touch-min: 48px;
+      --oide-control-gap: 8px;
     }
   }
 }
