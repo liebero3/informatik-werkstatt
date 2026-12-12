@@ -258,13 +258,11 @@ export interface ParsonsWidgetProps {
 interface ActiveDragState {
   readonly pointerId: number;
   readonly blockId: string;
-  readonly startIndex: number;
   readonly targetIndex: number;
   readonly startClientX: number;
   readonly startIndent: number;
   readonly previewIndent: number;
   readonly stepPx: number;
-  readonly itemRects: readonly ParsonsItemRect[];
 }
 
 const FEEDBACK_STYLES: Readonly<
@@ -381,6 +379,8 @@ export function ParsonsWidget({
   const [liveAnnouncement, setLiveAnnouncement] = useState<string>("");
 
   const activeDragRef = useRef<ActiveDragState | null>(null);
+  const submissionRef = useRef<readonly ParsonsSubmissionItem[]>(submission);
+  submissionRef.current = submission;
   const listRef = useRef<HTMLOListElement | null>(null);
   const itemElementsRef = useRef<Map<string, HTMLLIElement>>(new Map());
   const prevSignatureRef = useRef<string>(puzzleSignature);
@@ -407,6 +407,11 @@ export function ParsonsWidget({
 
   const announce = useCallback((message: string) => {
     setLiveAnnouncement(message);
+  }, []);
+
+  const selectRow = useCallback((blockId: string | null) => {
+    setSelectedBlockId(blockId);
+    setKeyboardGrabbedId((prev) => (prev === blockId ? prev : null));
   }, []);
 
   const moveItem = useCallback(
@@ -449,23 +454,25 @@ export function ParsonsWidget({
       if (selectedBlockId === item.blockId) {
         setSelectedBlockId(null);
       }
-      if (keyboardGrabbedId === item.blockId) {
-        setKeyboardGrabbedId(null);
+      setKeyboardGrabbedId(null);
+      if (activeDragRef.current?.blockId === item.blockId) {
+        activeDragRef.current = null;
+        setActiveDrag(null);
       }
       announce(`Zeile ${index + 1} aussortiert.`);
     },
-    [announce, keyboardGrabbedId, selectedBlockId, submission],
+    [announce, selectedBlockId, submission],
   );
 
   const includeFromPool = useCallback(
     (blockId: string) => {
       setExcludedIds((prev) => prev.filter((id) => id !== blockId));
       setSubmission((prev) => [...prev, { blockId, indent: 0 }]);
-      setSelectedBlockId(blockId);
+      selectRow(blockId);
       setChecked(false);
       announce("Zeile wieder zur Lösung hinzugefügt.");
     },
-    [announce],
+    [announce, selectRow],
   );
 
   const releaseDragCapture = useCallback(
@@ -506,23 +513,37 @@ export function ParsonsWidget({
       releaseDragCapture(target, pointerId);
       setActiveDrag(null);
 
-      let next = submission;
-      const moved = drag.targetIndex !== drag.startIndex;
-      const indented = drag.previewIndent !== drag.startIndent;
+      const currentSubmission = submissionRef.current;
+      const currentIndex = currentSubmission.findIndex(
+        (entry) => entry.blockId === drag.blockId,
+      );
+      if (currentIndex === -1) {
+        return;
+      }
+
+      const currentItem = currentSubmission[currentIndex]!;
+      const clampedTargetIndex = Math.max(
+        0,
+        Math.min(currentSubmission.length - 1, drag.targetIndex),
+      );
+
+      let next = currentSubmission;
+      const moved = clampedTargetIndex !== currentIndex;
+      const indented = drag.previewIndent !== currentItem.indent;
 
       if (moved) {
-        next = reorderParsonsItem(next, drag.startIndex, drag.targetIndex);
+        next = reorderParsonsItem(next, currentIndex, clampedTargetIndex);
       }
       if (indented) {
-        const finalIndex = moved ? drag.targetIndex : drag.startIndex;
-        const delta = drag.previewIndent - drag.startIndent;
+        const finalIndex = moved ? clampedTargetIndex : currentIndex;
+        const delta = drag.previewIndent - currentItem.indent;
         next = adjustParsonsIndent(next, finalIndex, delta, safeMaxIndent);
       }
 
-      if (next !== submission) {
+      if (next !== currentSubmission) {
         setSubmission(next);
         setChecked(false);
-        const finalPos = (moved ? drag.targetIndex : drag.startIndex) + 1;
+        const finalPos = (moved ? clampedTargetIndex : currentIndex) + 1;
         if (moved && indented) {
           announce(
             `Zeile auf Position ${finalPos} und Einrückungsstufe ${drag.previewIndent} abgelegt.`,
@@ -536,11 +557,14 @@ export function ParsonsWidget({
         }
       }
     },
-    [announce, releaseDragCapture, safeMaxIndent, submission],
+    [announce, releaseDragCapture, safeMaxIndent],
   );
 
   const handleGripPointerDown = useCallback(
     (event: PointerEvent, blockId: string, index: number, currentIndent: number) => {
+      if (activeDragRef.current !== null || !event.isPrimary) {
+        return;
+      }
       if (event.pointerType === "mouse" && event.button !== 0) {
         return;
       }
@@ -559,7 +583,42 @@ export function ParsonsWidget({
         }
       }
 
-      const itemRects: ParsonsItemRect[] = submission.map((entry) => {
+      const listWidth = listRef.current?.getBoundingClientRect().width ?? 0;
+      const stepPx = computeIndentStepPx(listWidth);
+
+      const nextDrag: ActiveDragState = {
+        pointerId: event.pointerId,
+        blockId,
+        targetIndex: index,
+        startClientX: event.clientX,
+        startIndent: currentIndent,
+        previewIndent: currentIndent,
+        stepPx,
+      };
+      activeDragRef.current = nextDrag;
+      selectRow(blockId);
+      setKeyboardGrabbedId(null);
+      setActiveDrag(nextDrag);
+    },
+    [selectRow],
+  );
+
+  const handleGripPointerMove = useCallback(
+    (event: PointerEvent) => {
+      const drag = activeDragRef.current;
+      if (drag === null || drag.pointerId !== event.pointerId) {
+        return;
+      }
+      const currentSubmission = submissionRef.current;
+      const currentIndex = currentSubmission.findIndex(
+        (entry) => entry.blockId === drag.blockId,
+      );
+      if (currentIndex === -1) {
+        cancelPointerDrag(event.currentTarget as HTMLElement | null, event.pointerId);
+        return;
+      }
+
+      const itemRects: ParsonsItemRect[] = currentSubmission.map((entry) => {
         const el = itemElementsRef.current.get(entry.blockId);
         if (el === undefined) {
           return { top: 0, height: 44 };
@@ -569,47 +628,23 @@ export function ParsonsWidget({
       });
 
       const listWidth = listRef.current?.getBoundingClientRect().width ?? 0;
-      const stepPx = computeIndentStepPx(listWidth);
+      const stepPx = listWidth > 0 ? computeIndentStepPx(listWidth) : drag.stepPx;
 
-      const nextDrag: ActiveDragState = {
-        pointerId: event.pointerId,
-        blockId,
-        startIndex: index,
-        targetIndex: index,
-        startClientX: event.clientX,
-        startIndent: currentIndent,
-        previewIndent: currentIndent,
-        stepPx,
-        itemRects,
-      };
-      activeDragRef.current = nextDrag;
-      setSelectedBlockId(blockId);
-      setKeyboardGrabbedId(null);
-      setActiveDrag(nextDrag);
-    },
-    [submission],
-  );
-
-  const handleGripPointerMove = useCallback(
-    (event: PointerEvent) => {
-      const drag = activeDragRef.current;
-      if (drag === null || drag.pointerId !== event.pointerId) {
-        return;
-      }
       const nextTargetIndex = computeTargetIndexFromPointerY(
-        drag.itemRects,
+        itemRects,
         event.clientY,
-        drag.startIndex,
+        currentIndex,
       );
       const nextPreviewIndent = computeIndentFromDeltaX(
         drag.startIndent,
         event.clientX - drag.startClientX,
-        drag.stepPx,
+        stepPx,
         safeMaxIndent,
       );
       if (
         nextTargetIndex === drag.targetIndex &&
-        nextPreviewIndent === drag.previewIndent
+        nextPreviewIndent === drag.previewIndent &&
+        stepPx === drag.stepPx
       ) {
         return;
       }
@@ -617,11 +652,12 @@ export function ParsonsWidget({
         ...drag,
         targetIndex: nextTargetIndex,
         previewIndent: nextPreviewIndent,
+        stepPx,
       };
       activeDragRef.current = updated;
       setActiveDrag(updated);
     },
-    [safeMaxIndent],
+    [cancelPointerDrag, safeMaxIndent],
   );
 
   const handleRowKeyDown = useCallback(
@@ -836,14 +872,20 @@ export function ParsonsWidget({
             const isDraggingThis = activeDrag?.blockId === item.blockId;
             const displayIndent = isDraggingThis ? activeDrag.previewIndent : item.indent;
 
+            const dragStartIndex =
+              activeDrag !== null
+                ? submission.findIndex((entry) => entry.blockId === activeDrag.blockId)
+                : -1;
             const showDropBefore =
               activeDrag !== null &&
+              dragStartIndex !== -1 &&
               activeDrag.targetIndex === index &&
-              activeDrag.targetIndex < activeDrag.startIndex;
+              activeDrag.targetIndex < dragStartIndex;
             const showDropAfter =
               activeDrag !== null &&
+              dragStartIndex !== -1 &&
               activeDrag.targetIndex === index &&
-              activeDrag.targetIndex > activeDrag.startIndex;
+              activeDrag.targetIndex > dragStartIndex;
 
             const borderColor = isDraggingThis || isGrabbed
               ? "var(--oide-accent, #1d63dc)"
@@ -899,10 +941,11 @@ export function ParsonsWidget({
                 ) : null}
 
                 <div
+                  role="group"
                   tabIndex={0}
                   aria-label={`Zeile ${index + 1}, Einrückung ${displayIndent}: ${block.code}`}
-                  onClick={() => setSelectedBlockId(item.blockId)}
-                  onFocus={() => setSelectedBlockId(item.blockId)}
+                  onClick={() => selectRow(item.blockId)}
+                  onFocus={() => selectRow(item.blockId)}
                   onKeyDown={(e) => handleRowKeyDown(e, item.blockId, index)}
                   style={{
                     marginLeft: marginLeftExpr,
@@ -934,8 +977,7 @@ export function ParsonsWidget({
                     }}
                   >
                     <span
-                      role="button"
-                      aria-label={`Zeile ${index + 1} ziehen zum Umsortieren oder Einrücken`}
+                      aria-hidden="true"
                       title="Ziehen: hoch/runter zum Ordnen, links/rechts zum Einrücken"
                       onPointerDown={(e) =>
                         handleGripPointerDown(e, item.blockId, index, item.indent)
