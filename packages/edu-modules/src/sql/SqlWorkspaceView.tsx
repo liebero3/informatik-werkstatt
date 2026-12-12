@@ -21,11 +21,26 @@ import {
 import { ErDiagram } from "./ErDiagram.js";
 import { QueryStepperPanel } from "./QueryStepperPanel.js";
 import {
+  clearPinnedRunSnapshots,
+  compareSqlResults,
+  computeTextLineDiff,
+  createPinnedRunSnapshot,
+  pinRunSnapshot,
+  removePinnedRunSnapshot,
+  shouldResetWorkspaceSession,
+  type PinnedRunSnapshot,
+  type SqlComparableResult,
+  type SqlComparisonResult,
+} from "../run-compare.js";
+import {
   buildSqlRowDetailEntries,
   classifySqlCell,
+  formatSqlComparisonSummaryDe,
   formatSqlResultSummaryDe,
   orderColumnsWithPinned,
   resolvePinnedColumn,
+  resolveSqlCompareKeyColumn,
+  toSqlComparableResult,
   type SqlCellDisplay,
 } from "./sql-result-helpers.js";
 
@@ -52,6 +67,8 @@ export interface SqlWorkspaceViewProps {
   readonly readOnly?: boolean;
   readonly showVmMetrics?: boolean;
   readonly examMode?: boolean;
+  /** Optional session/task/workspace identity key; changing it clears RAM-only run-compare state (#122). */
+  readonly sessionKey?: string;
   readonly fontSizePx?: number;
   readonly wordWrap?: boolean;
   readonly tabSize?: number;
@@ -220,6 +237,16 @@ function SqlCellValue({
   return <span title={cell.isTruncated ? cell.fullText : undefined}>{cell.previewText}</span>;
 }
 
+const SQL_TOUCH_BUTTON_STYLE = {
+  minHeight: "var(--oide-touch-min, 44px)",
+  minWidth: "var(--oide-touch-min, 44px)",
+} as const;
+
+const SQL_TOUCH_SELECT_STYLE = {
+  minHeight: "var(--oide-touch-min, 44px)",
+  fontSize: "12px",
+} as const;
+
 interface SqlResultViewProps {
   readonly columns: readonly string[];
   readonly rows: readonly SqlRow[];
@@ -228,6 +255,8 @@ interface SqlResultViewProps {
   readonly sqlNotice: SqlResultNotice | null;
   readonly stepsCount: number;
   readonly onOpenStepper?: () => void;
+  readonly onPinRun?: () => void;
+  readonly pinnedCount?: number;
 }
 
 /**
@@ -243,6 +272,8 @@ function SqlResultView({
   sqlNotice,
   stepsCount,
   onOpenStepper,
+  onPinRun,
+  pinnedCount = 0,
 }: SqlResultViewProps) {
   const [viewMode, setViewMode] = useState<"table" | "cards">("table");
   const [pinnedOverride, setPinnedOverride] = useState<string | null | undefined>(undefined);
@@ -410,16 +441,39 @@ function SqlResultView({
           </span>
         ) : null}
 
-        {stepsCount > 0 && onOpenStepper !== undefined ? (
-          <button
-            type="button"
-            class="oide-btn oide-btn--compact"
-            style={{ marginLeft: "auto" }}
-            onClick={onOpenStepper}
-          >
-            Im Stepper ({stepsCount})
-          </button>
-        ) : null}
+        <div
+          style={{
+            display: "inline-flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: "var(--oide-control-gap, 8px)",
+            marginLeft: "auto",
+          }}
+        >
+          {onPinRun !== undefined ? (
+            <button
+              type="button"
+              class="oide-btn oide-btn--compact"
+              style={SQL_TOUCH_BUTTON_STYLE}
+              title="Aktuelle SQL-Abfrage und Ergebnistabelle zum Vergleichen im RAM festhalten"
+              onClick={onPinRun}
+            >
+              Lauf als Vergleich festhalten
+              {pinnedCount > 0 ? ` (${pinnedCount})` : ""}
+            </button>
+          ) : null}
+
+          {stepsCount > 0 && onOpenStepper !== undefined ? (
+            <button
+              type="button"
+              class="oide-btn oide-btn--compact"
+              style={SQL_TOUCH_BUTTON_STYLE}
+              onClick={onOpenStepper}
+            >
+              Im Stepper ({stepsCount})
+            </button>
+          ) : null}
+        </div>
       </div>
 
       {viewMode === "cards" && rows.length > 0 ? (
@@ -697,6 +751,541 @@ function SqlResultView({
   );
 }
 
+interface SqlRunComparePanelProps {
+  readonly pinnedRuns: readonly PinnedRunSnapshot[];
+  readonly selectedPinnedRun: PinnedRunSnapshot;
+  readonly currentResult: SqlComparableResult | null;
+  readonly currentHasError: boolean;
+  readonly currentErrorMessage: string | null;
+  readonly lastExecutedSql: string | null;
+  readonly getCurrentSql: () => string;
+  readonly onSelectPinnedRun: (id: string) => void;
+  readonly onRemovePinnedRun: (id: string) => void;
+  readonly onClearPinnedRuns: () => void;
+}
+
+const MAX_COMPARE_DISPLAY_ROWS = 100;
+
+function formatSqlCompareCell(value: string | number | boolean | null | undefined): string {
+  if (value === null || value === undefined) {
+    return "NULL";
+  }
+  if (typeof value === "string" && value.length === 0) {
+    return '""';
+  }
+  const text = String(value);
+  return text.length > 64 ? `${text.slice(0, 63)}…` : text;
+}
+
+/**
+ * Isolated RAM-only SQL Run Comparison panel (Issue #122).
+ * Keeps interactive diff/key-column/filter state local so toggling controls
+ * never triggers idle re-renders in `SqlWorkspaceView` (#89).
+ */
+function SqlRunComparePanel({
+  pinnedRuns,
+  selectedPinnedRun,
+  currentResult,
+  currentHasError,
+  currentErrorMessage,
+  lastExecutedSql,
+  getCurrentSql,
+  onSelectPinnedRun,
+  onRemovePinnedRun,
+  onClearPinnedRuns,
+}: SqlRunComparePanelProps) {
+  const [showQueryDiff, setShowQueryDiff] = useState<boolean>(false);
+  const [keyColumnSelection, setKeyColumnSelection] = useState<string>("__auto__");
+  const [showUnchangedRows, setShowUnchangedRows] = useState<boolean>(false);
+
+  const baselineResult = selectedPinnedRun.sqlResult ?? null;
+
+  const commonColumnOptions = useMemo(() => {
+    if (baselineResult === null || currentResult === null) {
+      return [] as readonly string[];
+    }
+    const baseSet = new Set(baselineResult.columns);
+    return currentResult.columns.filter((col) => baseSet.has(col));
+  }, [baselineResult, currentResult]);
+
+  const resolvedKey = useMemo(() => {
+    if (baselineResult === null || currentResult === null) {
+      return { keyColumn: undefined, mode: "position" as const, ambiguous: false };
+    }
+    return resolveSqlCompareKeyColumn(baselineResult, currentResult, keyColumnSelection);
+  }, [baselineResult, currentResult, keyColumnSelection]);
+
+  const comparison: SqlComparisonResult | null = useMemo(() => {
+    if (baselineResult === null || currentResult === null || currentHasError) {
+      return null;
+    }
+    return compareSqlResults(
+      baselineResult,
+      currentResult,
+      resolvedKey.keyColumn !== undefined ? { keyColumn: resolvedKey.keyColumn } : undefined,
+    );
+  }, [baselineResult, currentHasError, currentResult, resolvedKey.keyColumn]);
+
+  const pinnedSql = selectedPinnedRun.files[0]?.content ?? "";
+  const currentSqlForDiff = showQueryDiff ? getCurrentSql() : (lastExecutedSql ?? "");
+  const queryDiff = useMemo(
+    () => (showQueryDiff ? computeTextLineDiff(pinnedSql, currentSqlForDiff) : null),
+    [currentSqlForDiff, pinnedSql, showQueryDiff],
+  );
+
+  const visibleRows = useMemo(() => {
+    if (comparison === null) {
+      return [];
+    }
+    const filtered = showUnchangedRows
+      ? comparison.rows
+      : comparison.rows.filter((r) => r.kind !== "unchanged");
+    return filtered.slice(0, MAX_COMPARE_DISPLAY_ROWS);
+  }, [comparison, showUnchangedRows]);
+
+  const totalMatchingRows = useMemo(() => {
+    if (comparison === null) {
+      return 0;
+    }
+    return showUnchangedRows
+      ? comparison.rows.length
+      : comparison.rows.filter((r) => r.kind !== "unchanged").length;
+  }, [comparison, showUnchangedRows]);
+
+  return (
+    <section
+      aria-label="SQL-Laufvergleich"
+      class="oide-card"
+      style={{ display: "flex", flexDirection: "column", gap: "var(--oide-control-gap, 8px)" }}
+    >
+      <div
+        style={{
+          display: "flex",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: "var(--oide-control-gap, 8px)",
+        }}
+      >
+        <strong style={{ fontSize: "12.5px" }}>
+          SQL-Laufvergleich ({selectedPinnedRun.label})
+        </strong>
+
+        {pinnedRuns.length > 1 ? (
+          <select
+            aria-label="Festgehaltenen SQL-Lauf wählen"
+            class="oide-select"
+            style={SQL_TOUCH_SELECT_STYLE}
+            value={selectedPinnedRun.id}
+            onChange={(e) => onSelectPinnedRun(e.currentTarget.value)}
+          >
+            {pinnedRuns.map((snap) => (
+              <option key={snap.id} value={snap.id}>
+                {snap.label}
+              </option>
+            ))}
+          </select>
+        ) : null}
+
+        {commonColumnOptions.length > 0 ? (
+          <label
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "6px",
+              fontSize: "12px",
+              color: "var(--oide-fg-muted)",
+            }}
+          >
+            <span>Zuordnung:</span>
+            <select
+              aria-label="Zuordnungsspalte für SQL-Vergleich"
+              class="oide-select"
+              style={SQL_TOUCH_SELECT_STYLE}
+              value={keyColumnSelection}
+              onChange={(e) => setKeyColumnSelection(e.currentTarget.value)}
+            >
+              <option value="__auto__">
+                Automatisch
+                {resolvedKey.mode === "auto" && resolvedKey.keyColumn !== undefined
+                  ? ` (${resolvedKey.keyColumn})`
+                  : " (Position)"}
+              </option>
+              <option value="__position__">Zeilenposition (#)</option>
+              {commonColumnOptions.map((col) => (
+                <option key={col} value={col}>
+                  Spalte: {col}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : null}
+
+        <div
+          style={{
+            display: "inline-flex",
+            flexWrap: "wrap",
+            gap: "var(--oide-control-gap, 8px)",
+            marginLeft: "auto",
+          }}
+        >
+          <button
+            type="button"
+            class="oide-btn oide-btn--compact"
+            style={SQL_TOUCH_BUTTON_STYLE}
+            aria-expanded={showQueryDiff}
+            onClick={() => setShowQueryDiff((prev) => !prev)}
+          >
+            {showQueryDiff ? "Abfrage-Unterschied ausblenden" : "Abfrage-Unterschied anzeigen"}
+          </button>
+          <button
+            type="button"
+            class="oide-btn oide-btn--compact"
+            style={SQL_TOUCH_BUTTON_STYLE}
+            onClick={() => onRemovePinnedRun(selectedPinnedRun.id)}
+          >
+            Löschen
+          </button>
+          {pinnedRuns.length > 1 ? (
+            <button
+              type="button"
+              class="oide-btn oide-btn--compact"
+              style={SQL_TOUCH_BUTTON_STYLE}
+              onClick={onClearPinnedRuns}
+            >
+              Alle leeren
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      {currentHasError ? (
+        <div
+          role="status"
+          class="oide-card oide-card--warning"
+          style={{ padding: "8px 10px", fontSize: "12.5px" }}
+        >
+          <strong>Ergebnis nicht vergleichbar:</strong> Die aktuelle SQL-Abfrage enthält einen Fehler
+          {currentErrorMessage !== null ? ` (${currentErrorMessage})` : ""}. Du kannst unten trotzdem
+          den Abfrage-Unterschied zur letzten funktionierenden Version prüfen.
+        </div>
+      ) : null}
+
+      {!currentHasError && comparison?.warningDe !== null && comparison?.warningDe !== undefined ? (
+        <div
+          role="status"
+          class="oide-card oide-card--warning"
+          style={{ padding: "8px 10px", fontSize: "12px" }}
+        >
+          {comparison.warningDe}
+        </div>
+      ) : null}
+
+      {!currentHasError && resolvedKey.ambiguous && resolvedKey.keyColumn !== undefined ? (
+        <div
+          role="status"
+          class="oide-card oide-card--warning"
+          style={{ padding: "8px 10px", fontSize: "12px" }}
+        >
+          Hinweis: Spalte „{resolvedKey.keyColumn}“ enthält doppelte oder NULL-Werte — die Zuordnung
+          erfolgt jeweils über den ersten Treffer.
+        </div>
+      ) : null}
+
+      {comparison !== null ? (
+        <>
+          <div
+            role="status"
+            style={{
+              padding: "8px 10px",
+              borderRadius: "6px",
+              fontSize: "12.5px",
+              border: `1px solid ${comparison.identical ? "var(--oide-success)" : "var(--oide-warning)"}`,
+              background: "var(--oide-surface-raised)",
+              display: "flex",
+              flexDirection: "column",
+              gap: "4px",
+            }}
+          >
+            <div>
+              {comparison.identical ? (
+                <span>
+                  <strong>= Identisch:</strong> Spalten und Ergebniszeilen stimmen mit dem
+                  festgehaltenen Lauf überein.
+                </span>
+              ) : comparison.firstDeviationDe !== null ? (
+                <span>
+                  <strong>≠ Abweichung:</strong> {comparison.firstDeviationDe}
+                </span>
+              ) : (
+                <span>
+                  <strong>≠ Abweichung:</strong> Spaltenstruktur hat sich geändert.
+                </span>
+              )}
+            </div>
+            <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
+              {formatSqlComparisonSummaryDe(comparison)} ·{" "}
+              {resolvedKey.keyColumn !== undefined
+                ? `Eindeutige Zuordnung über „${resolvedKey.keyColumn}“`
+                : "Zuordnung nach Zeilenposition"}
+            </div>
+          </div>
+
+          {!comparison.columnsMatch ? (
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                gap: "6px",
+                fontSize: "12px",
+              }}
+            >
+              {comparison.addedColumns.map((col) => (
+                <span
+                  key={`add-col-${col}`}
+                  class="oide-code"
+                  style={{
+                    padding: "2px 8px",
+                    borderRadius: "999px",
+                    background: "var(--oide-accent-soft)",
+                    color: "var(--oide-fg)",
+                  }}
+                >
+                  + Spalte: {col}
+                </span>
+              ))}
+              {comparison.removedColumns.map((col) => (
+                <span
+                  key={`rem-col-${col}`}
+                  class="oide-code"
+                  style={{
+                    padding: "2px 8px",
+                    borderRadius: "999px",
+                    background: "var(--oide-danger-soft)",
+                    color: "var(--oide-fg)",
+                  }}
+                >
+                  − Spalte: {col}
+                </span>
+              ))}
+            </div>
+          ) : null}
+
+          {comparison.comparable && comparison.rows.length > 0 ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "var(--oide-control-gap, 8px)",
+                  fontSize: "12px",
+                  color: "var(--oide-fg-muted)",
+                }}
+              >
+                <span>
+                  {showUnchangedRows
+                    ? `Alle Zeilen (${comparison.rows.length})`
+                    : `Abweichende Zeilen (${comparison.changedRowCount + comparison.addedRowCount + comparison.removedRowCount})`}
+                  {totalMatchingRows > MAX_COMPARE_DISPLAY_ROWS
+                    ? ` — erste ${MAX_COMPARE_DISPLAY_ROWS} angezeigt`
+                    : ""}
+                </span>
+                {comparison.unchangedRowCount > 0 ? (
+                  <button
+                    type="button"
+                    class="oide-btn oide-btn--compact"
+                    style={SQL_TOUCH_BUTTON_STYLE}
+                    onClick={() => setShowUnchangedRows((prev) => !prev)}
+                  >
+                    {showUnchangedRows
+                      ? "Nur Abweichungen anzeigen"
+                      : `Auch ${comparison.unchangedRowCount} unveränderte anzeigen`}
+                  </button>
+                ) : null}
+              </div>
+
+              {visibleRows.length > 0 ? (
+                <div class="oide-table-wrap" style={{ maxHeight: "240px", overflow: "auto" }}>
+                  <table
+                    aria-label="SQL-Vergleichstabelle"
+                    class="oide-table oide-code"
+                    style={{ fontSize: "12px" }}
+                  >
+                    <thead>
+                      <tr>
+                        <th scope="col">
+                          {resolvedKey.keyColumn !== undefined ? resolvedKey.keyColumn : "#"}
+                        </th>
+                        <th scope="col">Status</th>
+                        <th scope="col">Unterschied / Werte</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {visibleRows.map((entry) => {
+                        const statusLabel =
+                          entry.kind === "added"
+                            ? "+ Neu"
+                            : entry.kind === "removed"
+                              ? "− Fehlt"
+                              : entry.kind === "changed"
+                                ? "Δ Geändert"
+                                : "= Gleich";
+                        const rowBg =
+                          entry.kind === "added"
+                            ? "var(--oide-accent-soft)"
+                            : entry.kind === "removed"
+                              ? "var(--oide-danger-soft)"
+                              : entry.kind === "changed"
+                                ? "var(--oide-warning-soft)"
+                                : undefined;
+                        return (
+                          <tr
+                            key={`${entry.kind}-${entry.rowIndex}-${entry.keyValue ?? ""}`}
+                            style={rowBg !== undefined ? { background: rowBg } : undefined}
+                          >
+                            <td style={{ whiteSpace: "nowrap", fontWeight: 600 }}>
+                              {entry.keyValue !== undefined ? entry.keyValue : `#${entry.rowIndex}`}
+                            </td>
+                            <td style={{ whiteSpace: "nowrap" }}>{statusLabel}</td>
+                            <td>
+                              {entry.kind === "changed" ? (
+                                <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
+                                  {entry.changedCells.map((cell) => (
+                                    <div key={cell.column}>
+                                      <strong>{cell.column}:</strong>{" "}
+                                      {formatSqlCompareCell(cell.baseline)} →{" "}
+                                      {formatSqlCompareCell(cell.current)}
+                                    </div>
+                                  ))}
+                                </div>
+                              ) : entry.kind === "added" && entry.currentRow !== null ? (
+                                <span>
+                                  {currentResult?.columns
+                                    .map(
+                                      (col, idx) =>
+                                        `${col}=${formatSqlCompareCell(entry.currentRow?.[idx])}`,
+                                    )
+                                    .join(" · ")}
+                                </span>
+                              ) : entry.kind === "removed" && entry.baselineRow !== null ? (
+                                <span>
+                                  {baselineResult?.columns
+                                    .map(
+                                      (col, idx) =>
+                                        `${col}=${formatSqlCompareCell(entry.baselineRow?.[idx])}`,
+                                    )
+                                    .join(" · ")}
+                                </span>
+                              ) : (
+                                <span style={{ color: "var(--oide-fg-muted)" }}>
+                                  Unverändert
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </>
+      ) : null}
+
+      {showQueryDiff && queryDiff !== null ? (
+        <div
+          aria-label="Nur-Lese-Abfragevergleich"
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: "var(--oide-control-gap, 8px)",
+            borderTop: "1px solid var(--oide-border)",
+            paddingTop: "8px",
+          }}
+        >
+          <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
+            <strong>Abfrage-Unterschied (Nur-Lese-Ansicht)</strong> — deine aktuelle SQL-Abfrage
+            bleibt unverändert{" "}
+            {queryDiff.identical
+              ? "(identisch)."
+              : `(+${queryDiff.addedCount} / −${queryDiff.removedCount} Zeilen).`}
+          </div>
+
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 240px), 1fr))",
+              gap: "var(--oide-control-gap, 8px)",
+            }}
+          >
+            <div style={{ minWidth: 0 }}>
+              <div
+                style={{
+                  fontSize: "11.5px",
+                  fontWeight: 600,
+                  color: "var(--oide-fg-muted)",
+                  marginBottom: "4px",
+                }}
+              >
+                Festgehaltene Abfrage ({selectedPinnedRun.label})
+              </div>
+              <pre
+                class="oide-code oide-console-pre"
+                style={{ margin: 0, maxHeight: "180px", overflow: "auto", fontSize: "12px" }}
+              >
+                {pinnedSql.length > 0 ? pinnedSql : "(leer)"}
+              </pre>
+            </div>
+
+            <div style={{ minWidth: 0 }}>
+              <div
+                style={{
+                  fontSize: "11.5px",
+                  fontWeight: 600,
+                  color: "var(--oide-fg-muted)",
+                  marginBottom: "4px",
+                }}
+              >
+                Aktuelle Abfrage (Unterschiede)
+              </div>
+              <div
+                class="oide-code oide-console-pre"
+                style={{ maxHeight: "180px", overflow: "auto", fontSize: "12px" }}
+              >
+                {queryDiff.lines.length === 0 ? (
+                  <span style={{ color: "var(--oide-fg-muted)" }}>(leer)</span>
+                ) : (
+                  queryDiff.lines.map((dl, i) => (
+                    <div
+                      key={`sql-diff-${i}`}
+                      style={{
+                        whiteSpace: "pre-wrap",
+                        padding: "0 4px",
+                        background:
+                          dl.kind === "added"
+                            ? "var(--oide-accent-soft)"
+                            : dl.kind === "removed"
+                              ? "var(--oide-danger-soft)"
+                              : undefined,
+                      }}
+                    >
+                      {dl.kind === "added" ? "+ " : dl.kind === "removed" ? "− " : "  "}
+                      {dl.text}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
 /**
  * Interactive SQL workspace combining CodeMirror 6 (`<CodeEditorCm6>`), NRW-Abitur /
  * SQLite-Standard profile selector, live didactic German diagnostics (`S001`–`S015`),
@@ -707,6 +1296,7 @@ export function SqlWorkspaceView({
   theme,
   readOnly = false,
   examMode = false,
+  sessionKey,
   fontSizePx,
   wordWrap,
   tabSize,
@@ -742,10 +1332,20 @@ export function SqlWorkspaceView({
   const [running, setRunning] = useState<boolean>(false);
   const [executionError, setExecutionError] = useState<SqlExecutionErrorInfo | null>(null);
   const [response, setResponse] = useState<SqlExecuteResponse | null>(null);
+  const [lastExecutedSql, setLastExecutedSql] = useState<string | null>(null);
+
+  // RAM-only SQL run comparison state (Issue #122 — 0 browser storage, auto-cleared on session/guest switch).
+  const [pinnedRuns, setPinnedRuns] = useState<readonly PinnedRunSnapshot[]>([]);
+  const [selectedPinnedRunId, setSelectedPinnedRunId] = useState<string | null>(null);
+  const pinCounterRef = useRef<number>(0);
 
   const requestSeqRef = useRef<number>(0);
   const mountedRef = useRef<boolean>(true);
   const editorApiRef = useRef<CodeEditorApi | null>(null);
+  const latestValueRef = useRef<string>(value);
+  latestValueRef.current = value;
+  const getCurrentSql = useCallback(() => latestValueRef.current, []);
+
   const handleEditorReady = useCallback(
     (api: CodeEditorApi) => {
       editorApiRef.current = api;
@@ -760,6 +1360,24 @@ export function SqlWorkspaceView({
       mountedRef.current = false;
     };
   }, []);
+
+  // Automatically clear RAM-only run-comparison snapshots on sessionKey switch or guest logout (#122).
+  const prevSessionKeyRef = useRef<string | undefined>(sessionKey);
+  useEffect(() => {
+    const prevKey = prevSessionKeyRef.current;
+    prevSessionKeyRef.current = sessionKey;
+    const sessionChanged = shouldResetWorkspaceSession({
+      prevSessionKey: prevKey,
+      nextSessionKey: sessionKey,
+    });
+    if (sessionChanged || effectiveIsGuest) {
+      setPinnedRuns((cur) => (cur.length === 0 ? cur : clearPinnedRunSnapshots()));
+      setSelectedPinnedRunId((cur) => (cur === null ? cur : null));
+      if (sessionChanged) {
+        setLastExecutedSql(null);
+      }
+    }
+  }, [effectiveIsGuest, sessionKey]);
 
   const liveDiagnostics = useMemo(() => checkSqlProfile(value, profile), [value, profile]);
 
@@ -777,6 +1395,7 @@ export function SqlWorkspaceView({
           return;
         }
         setResponse(res);
+        setLastExecutedSql(sqlToRun);
       } catch (err: unknown) {
         if (!mountedRef.current || reqId !== requestSeqRef.current) {
           return;
@@ -856,6 +1475,67 @@ export function SqlWorkspaceView({
     }
   }, [externalRunSeq, handleRunQuery]);
 
+  const currentComparableResult: SqlComparableResult | null = useMemo(() => {
+    if (
+      response === null ||
+      response.result.error !== undefined ||
+      response.result.columns.length === 0
+    ) {
+      return null;
+    }
+    return toSqlComparableResult(response.result);
+  }, [response]);
+
+  const selectedPinnedRun: PinnedRunSnapshot | null = useMemo(() => {
+    if (pinnedRuns.length === 0) {
+      return null;
+    }
+    if (selectedPinnedRunId !== null) {
+      const found = pinnedRuns.find((s) => s.id === selectedPinnedRunId);
+      if (found !== undefined) {
+        return found;
+      }
+    }
+    return pinnedRuns[pinnedRuns.length - 1] ?? null;
+  }, [pinnedRuns, selectedPinnedRunId]);
+
+  const handlePinCurrentRun = useCallback(() => {
+    if (currentComparableResult === null || executionError !== null) {
+      return;
+    }
+    pinCounterRef.current += 1;
+    const seq = pinCounterRef.current;
+    const sqlText = lastExecutedSql ?? latestValueRef.current;
+    const snap = createPinnedRunSnapshot({
+      id: `sql-run-${seq}-${Date.now()}`,
+      label: `Lauf #${seq} (${currentComparableResult.rows.length} ${
+        currentComparableResult.rows.length === 1 ? "Zeile" : "Zeilen"
+      })`,
+      workspace: "sql",
+      exitStatus: "ok",
+      files: [{ path: "abfrage.sql", content: sqlText }],
+      stdout: "",
+      sqlResult: currentComparableResult,
+    });
+    setPinnedRuns((prev) => pinRunSnapshot(prev, snap));
+    setSelectedPinnedRunId(snap.id);
+  }, [currentComparableResult, executionError, lastExecutedSql]);
+
+  const handleRemovePinnedRun = useCallback((id: string) => {
+    setPinnedRuns((prev) => {
+      const next = removePinnedRunSnapshot(prev, id);
+      setSelectedPinnedRunId((cur) =>
+        cur === id ? (next[next.length - 1]?.id ?? null) : cur,
+      );
+      return next;
+    });
+  }, []);
+
+  const handleClearPinnedRuns = useCallback(() => {
+    setPinnedRuns(clearPinnedRunSnapshots());
+    setSelectedPinnedRunId(null);
+  }, []);
+
   const sqlNotice = useMemo(
     () =>
       response !== null
@@ -869,6 +1549,13 @@ export function SqlWorkspaceView({
         : null,
     [examMode, response],
   );
+
+  const currentHasError =
+    executionError !== null || response?.result.error !== undefined;
+  const currentErrorMessage =
+    executionError !== null
+      ? executionError.titleDe
+      : response?.result.error ?? null;
 
   const renderResultTab = useCallback(
     () => (
@@ -945,6 +1632,9 @@ export function SqlWorkspaceView({
             sqlNotice={sqlNotice}
             stepsCount={steps.length}
             onOpenStepper={handleOpenStepper}
+            {...(currentComparableResult !== null && executionError === null
+              ? { onPinRun: handlePinCurrentRun, pinnedCount: pinnedRuns.length }
+              : {})}
           />
         ) : sqlNotice !== null ? (
           <div
@@ -954,9 +1644,42 @@ export function SqlWorkspaceView({
             {sqlNotice.message}
           </div>
         ) : null}
+
+        {selectedPinnedRun !== null ? (
+          <SqlRunComparePanel
+            pinnedRuns={pinnedRuns}
+            selectedPinnedRun={selectedPinnedRun}
+            currentResult={currentComparableResult}
+            currentHasError={currentHasError}
+            currentErrorMessage={currentErrorMessage}
+            lastExecutedSql={lastExecutedSql}
+            getCurrentSql={getCurrentSql}
+            onSelectPinnedRun={setSelectedPinnedRunId}
+            onRemovePinnedRun={handleRemovePinnedRun}
+            onClearPinnedRuns={handleClearPinnedRuns}
+          />
+        ) : null}
       </div>
     ),
-    [effectiveIsGuest, executionError, handleOpenStepper, onRequestLogin, response, sqlNotice, steps.length],
+    [
+      currentComparableResult,
+      currentErrorMessage,
+      currentHasError,
+      effectiveIsGuest,
+      executionError,
+      getCurrentSql,
+      handleClearPinnedRuns,
+      handleOpenStepper,
+      handlePinCurrentRun,
+      handleRemovePinnedRun,
+      lastExecutedSql,
+      onRequestLogin,
+      pinnedRuns,
+      response,
+      selectedPinnedRun,
+      sqlNotice,
+      steps.length,
+    ],
   );
 
   const renderErTab = useCallback(() => <ErDiagram schema={schema} />, [schema]);

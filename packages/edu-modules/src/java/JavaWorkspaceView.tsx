@@ -70,9 +70,26 @@ import {
   type HeapObjectDiff,
   type JavaDebugSession,
 } from "./java-debugger.js";
+import { resolveJavaFileBarActions } from "./java-file-controls.js";
 
 const EMPTY_POINTER_INCIDENTS: readonly PointerIncident[] = [];
 const EMPTY_HEAP_DIFFS: readonly HeapObjectDiff[] = [];
+
+const JAVA_TOUCH_CONTROL_STYLE = {
+  minHeight: "var(--oide-touch-min, 44px)",
+  minWidth: "var(--oide-touch-min, 44px)",
+} as const;
+
+const JAVA_TOUCH_INPUT_STYLE = {
+  width: "150px",
+  minHeight: "var(--oide-touch-min, 44px)",
+  padding: "0 8px",
+  fontSize: "12.5px",
+  borderRadius: "6px",
+  border: "1px solid var(--oide-accent)",
+  background: "var(--oide-surface)",
+  color: "var(--oide-fg)",
+} as const;
 
 export type JavaPanelTab = "console" | "stage" | "tests" | "timetravel" | "camera";
 
@@ -498,6 +515,27 @@ export function JavaWorkspaceView({
   const effectiveReadOnly = readOnly || activeFileLocked;
   const showFileTabs =
     (projectFiles !== undefined && projectFiles.length > 0) || onCreateFile !== undefined;
+  const fileBarActions = useMemo(
+    () =>
+      resolveJavaFileBarActions({
+        projectFiles,
+        activeFilePath: effectiveActivePath,
+        readOnly,
+        examMode,
+        hasCreateHandler: onCreateFile !== undefined,
+        hasRenameHandler: onRenameFile !== undefined,
+        hasDeleteHandler: onDeleteFile !== undefined,
+      }),
+    [
+      effectiveActivePath,
+      examMode,
+      onCreateFile,
+      onDeleteFile,
+      onRenameFile,
+      projectFiles,
+      readOnly,
+    ],
+  );
 
   const execClientRef = useRef<JavaExecWorkerClient | null>(null);
   const lspClientRef = useRef<JavaLspWorkerClient | null>(null);
@@ -1576,7 +1614,7 @@ export function JavaWorkspaceView({
             <button
               type="button"
               class="oide-btn oide-btn--compact"
-              style={{ fontSize: "12px" }}
+              style={{ ...JAVA_TOUCH_CONTROL_STYLE, fontSize: "12px" }}
               onClick={handlePinCurrentRun}
             >
               Lauf als Vergleich festhalten
@@ -1585,7 +1623,7 @@ export function JavaWorkspaceView({
           <button
             type="button"
             class="oide-btn oide-btn--compact"
-            style={{ marginLeft: "auto", fontSize: "12px" }}
+            style={{ ...JAVA_TOUCH_CONTROL_STYLE, marginLeft: "auto", fontSize: "12px" }}
             aria-expanded={stdinPrefillOpen}
             onClick={() => setStdinPrefillOpen((prev) => !prev)}
           >
@@ -1759,7 +1797,7 @@ export function JavaWorkspaceView({
                 onInput={(e) => setPendingInputLine(e.currentTarget.value)}
                 style={{
                   flex: "1 1 160px",
-                  minHeight: "36px",
+                  minHeight: "var(--oide-touch-min, 44px)",
                   padding: "4px 10px",
                   borderRadius: "6px",
                   border: "1px solid var(--oide-border-strong)",
@@ -1877,7 +1915,7 @@ export function JavaWorkspaceView({
                 <select
                   aria-label="Festgehaltenen Lauf wählen"
                   class="oide-select"
-                  style={{ fontSize: "12px", minHeight: "26px" }}
+                  style={{ fontSize: "12px", minHeight: "var(--oide-touch-min, 44px)" }}
                   value={selectedPinnedRun.id}
                   onChange={(e) => setSelectedPinnedRunId(e.currentTarget.value)}
                 >
@@ -1888,10 +1926,11 @@ export function JavaWorkspaceView({
                   ))}
                 </select>
               ) : null}
-              <div style={{ display: "inline-flex", flexWrap: "wrap", gap: "4px", marginLeft: "auto" }}>
+              <div style={{ display: "inline-flex", flexWrap: "wrap", gap: "var(--oide-control-gap, 8px)", marginLeft: "auto" }}>
                 <button
                   type="button"
                   class="oide-btn oide-btn--compact"
+                  style={JAVA_TOUCH_CONTROL_STYLE}
                   disabled={isRunning}
                   onClick={() => handleRerunWithPinnedInputs(selectedPinnedRun)}
                 >
@@ -1900,6 +1939,7 @@ export function JavaWorkspaceView({
                 <button
                   type="button"
                   class="oide-btn oide-btn--compact"
+                  style={JAVA_TOUCH_CONTROL_STYLE}
                   aria-expanded={showCompareSourceDiff}
                   onClick={() => setShowCompareSourceDiff((prev) => !prev)}
                 >
@@ -1910,6 +1950,7 @@ export function JavaWorkspaceView({
                 <button
                   type="button"
                   class="oide-btn oide-btn--compact"
+                  style={JAVA_TOUCH_CONTROL_STYLE}
                   onClick={() => handleRemovePinnedRun(selectedPinnedRun.id)}
                 >
                   Löschen
@@ -1918,6 +1959,7 @@ export function JavaWorkspaceView({
                   <button
                     type="button"
                     class="oide-btn oide-btn--compact"
+                    style={JAVA_TOUCH_CONTROL_STYLE}
                     onClick={handleClearPinnedRuns}
                   >
                     Alle leeren
@@ -2289,6 +2331,7 @@ export function JavaWorkspaceView({
             <button
               type="button"
               class="oide-btn oide-btn--compact oide-btn--primary"
+              style={JAVA_TOUCH_CONTROL_STYLE}
               disabled={isRunning}
               onClick={() => runJava(value, "debug")}
             >
@@ -2298,10 +2341,11 @@ export function JavaWorkspaceView({
           </div>
         ) : (
           <>
-            <div class="oide-toolbar" style={{ padding: 0, flexWrap: "wrap", gap: "6px" }}>
+            <div class="oide-toolbar" style={{ padding: 0, flexWrap: "wrap", gap: "var(--oide-control-gap, 8px)" }}>
               <button
                 type="button"
                 class="oide-btn oide-btn--compact"
+                style={JAVA_TOUCH_CONTROL_STYLE}
                 onClick={handleStepBack}
                 disabled={!canStepBack}
               >
@@ -2311,6 +2355,7 @@ export function JavaWorkspaceView({
               <button
                 type="button"
                 class="oide-btn oide-btn--compact oide-btn--primary"
+                style={JAVA_TOUCH_CONTROL_STYLE}
                 onClick={handleStepForward}
                 disabled={!canStepForward}
               >
@@ -2320,6 +2365,7 @@ export function JavaWorkspaceView({
               <button
                 type="button"
                 class="oide-btn oide-btn--compact"
+                style={JAVA_TOUCH_CONTROL_STYLE}
                 onClick={handleContinueDebug}
                 disabled={!canStepForward}
               >
@@ -2329,6 +2375,7 @@ export function JavaWorkspaceView({
               <button
                 type="button"
                 class="oide-btn oide-btn--compact"
+                style={JAVA_TOUCH_CONTROL_STYLE}
                 onClick={handleStopDebug}
               >
                 <StopIcon size={13} />
@@ -2442,7 +2489,12 @@ export function JavaWorkspaceView({
                               <button
                                 type="button"
                                 class={`oide-btn oide-btn--compact${isWatched ? " oide-btn--primary" : ""}`}
-                                style={{ fontSize: "11px", minHeight: "24px", padding: "0 6px" }}
+                                style={{
+                                  fontSize: "11.5px",
+                                  minHeight: "var(--oide-touch-min, 44px)",
+                                  minWidth: "var(--oide-touch-min, 44px)",
+                                  padding: "0 8px",
+                                }}
                                 onClick={() => setWatchedVar(isWatched ? "" : v.name)}
                               >
                                 {isWatched ? "Beobachtet ✓" : "Beobachten"}
@@ -2485,7 +2537,11 @@ export function JavaWorkspaceView({
                   <button
                     type="button"
                     class="oide-btn oide-btn--compact"
-                    style={{ fontSize: "11px", minHeight: "24px" }}
+                    style={{
+                      fontSize: "12px",
+                      minHeight: "var(--oide-touch-min, 44px)",
+                      minWidth: "var(--oide-touch-min, 44px)",
+                    }}
                     onClick={() => setWatchedVar("")}
                   >
                     Leeren
@@ -2751,16 +2807,18 @@ export function JavaWorkspaceView({
         }
       }}
     >
-      {/* Java Control Bar — Responsive Wrap on Narrow Viewports */}
+      {/* Java Control Bar — Responsive Wrap on Narrow Viewports (#129 touch targets) */}
       <div
         role="toolbar"
         aria-label="Java-Steuerung"
         class="oide-toolbar oide-toolbar--bar"
+        style={{ gap: "var(--oide-control-gap, 8px)" }}
       >
         {showRunningUi ? (
           <button
             type="button"
             class="oide-btn oide-btn--danger oide-btn--compact"
+            style={JAVA_TOUCH_CONTROL_STYLE}
             title="Ausführung stoppen (Esc)"
             aria-label="Ausführung stoppen"
             onClick={handleStopRun}
@@ -2772,6 +2830,7 @@ export function JavaWorkspaceView({
           <button
             type="button"
             class="oide-btn oide-btn--primary oide-btn--compact"
+            style={JAVA_TOUCH_CONTROL_STYLE}
             title={runTooltip}
             aria-keyshortcuts={RUN_SHORTCUT_ARIA}
             disabled={isRunning}
@@ -2785,6 +2844,7 @@ export function JavaWorkspaceView({
         <button
           type="button"
           class="oide-btn oide-btn--compact"
+          style={JAVA_TOUCH_CONTROL_STYLE}
           disabled={isRunning}
           onClick={() => runTests(value)}
         >
@@ -2795,6 +2855,7 @@ export function JavaWorkspaceView({
         <button
           type="button"
           class="oide-btn oide-btn--compact"
+          style={JAVA_TOUCH_CONTROL_STYLE}
           disabled={isRunning}
           onClick={() => runJava(value, "debug")}
         >
@@ -2815,7 +2876,7 @@ export function JavaWorkspaceView({
           value={selectedExample}
           disabled={effectiveReadOnly}
           onChange={(e) => handleSelectExample(e.currentTarget.value)}
-          style={{ marginLeft: "auto" }}
+          style={{ marginLeft: "auto", minHeight: "var(--oide-touch-min, 44px)" }}
         >
           <option value="">Beispiel laden…</option>
           <option value={JAVA_SCANNER_DEMO_ID}>{JAVA_SCANNER_DEMO_LABEL_DE}</option>
@@ -2836,7 +2897,7 @@ export function JavaWorkspaceView({
             display: "flex",
             flexWrap: "wrap",
             alignItems: "center",
-            gap: "8px",
+            gap: "var(--oide-control-gap, 8px)",
             padding: "8px 12px",
             borderBottom: "1px solid var(--oide-border)",
             background: "var(--oide-warning-soft)",
@@ -2847,10 +2908,11 @@ export function JavaWorkspaceView({
             <strong>Änderungen verwerfen?</strong> „{effectiveActivePath ?? "Main.java"}“ wird durch
             das Beispiel „{pendingExampleConfirm.label}“ ersetzt.
           </span>
-          <div style={{ display: "inline-flex", gap: "6px", flexShrink: 0 }}>
+          <div style={{ display: "inline-flex", gap: "var(--oide-control-gap, 8px)", flexShrink: 0 }}>
             <button
               type="button"
               class="oide-btn oide-btn--compact"
+              style={JAVA_TOUCH_CONTROL_STYLE}
               onClick={() => setPendingExampleConfirm(null)}
             >
               Abbrechen
@@ -2858,6 +2920,7 @@ export function JavaWorkspaceView({
             <button
               type="button"
               class="oide-btn oide-btn--compact oide-btn--primary"
+              style={JAVA_TOUCH_CONTROL_STYLE}
               onClick={() =>
                 applySelectedExample(pendingExampleConfirm.id, pendingExampleConfirm.source)
               }
@@ -2868,7 +2931,7 @@ export function JavaWorkspaceView({
         </div>
       ) : null}
 
-      {/* Multi-File Java Project Tab Strip (Refs #69 — only shown when projectFiles/onCreateFile provided) */}
+      {/* Multi-File Java Project Bar (#69, #129 — touch-safe tabs, direct file menu, separated active-file actions) */}
       {showFileTabs ? (
         <div
           style={{
@@ -2879,31 +2942,121 @@ export function JavaWorkspaceView({
           }}
         >
           <div
-            role="tablist"
-            aria-label="Java-Projektdateien"
             style={{
               display: "flex",
+              flexWrap: "wrap",
               alignItems: "center",
-              gap: "4px",
+              gap: "var(--oide-control-gap, 8px)",
               padding: "4px 8px",
-              overflowX: "auto",
-              minHeight: "36px",
             }}
           >
-            {(projectFiles ?? []).map((file) => {
-              const isActive = file.path === effectiveActivePath;
-              const canMutate = !readOnly && !examMode && file.isLocked !== true;
-              const isRenaming = renamingPath === file.path && canMutate;
-              const canDelete =
-                canMutate &&
-                onDeleteFile !== undefined &&
-                (projectFiles?.length ?? 0) > 1;
+            {fileBarActions.showFilePicker ? (
+              <select
+                aria-label="Projektdatei wählen"
+                class="oide-select oide-code"
+                value={effectiveActivePath ?? ""}
+                onChange={(e) => {
+                  setFileActionError(null);
+                  setRenamingPath(null);
+                  setPendingDeletePath(null);
+                  onSelectFile?.(e.currentTarget.value);
+                }}
+                style={{
+                  minHeight: "var(--oide-touch-min, 44px)",
+                  maxWidth: "220px",
+                  flexShrink: 0,
+                  fontSize: "12.5px",
+                }}
+              >
+                {(projectFiles ?? []).map((file) => (
+                  <option key={file.id} value={file.path}>
+                    {file.path}
+                    {file.isLocked ? " (schreibgeschützt)" : ""}
+                  </option>
+                ))}
+              </select>
+            ) : null}
 
-              if (isRenaming) {
+            <div
+              role="tablist"
+              aria-label="Java-Projektdateien"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: "var(--oide-control-gap, 8px)",
+                overflowX: "auto",
+                flex: "1 1 160px",
+                minWidth: 0,
+              }}
+            >
+              {(projectFiles ?? []).map((file) => {
+                const isActive = file.path === effectiveActivePath;
                 return (
-                  <form
+                  <button
                     key={file.id}
-                    style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    class="oide-tab oide-code"
+                    title={file.isLocked ? `${file.path} (schreibgeschützt)` : file.path}
+                    style={{
+                      minHeight: "var(--oide-touch-min, 44px)",
+                      minWidth: "var(--oide-touch-min, 44px)",
+                      padding: "0 12px",
+                      flexShrink: 0,
+                      fontSize: "12.5px",
+                      fontWeight: isActive ? 600 : 400,
+                      borderRadius: "6px",
+                      background: isActive ? "var(--oide-surface)" : "transparent",
+                      border: isActive
+                        ? "1px solid var(--oide-border-strong)"
+                        : "1px solid transparent",
+                      color: isActive ? "var(--oide-fg)" : "var(--oide-fg-muted)",
+                    }}
+                    onClick={() => {
+                      setFileActionError(null);
+                      setRenamingPath(null);
+                      setPendingDeletePath(null);
+                      onSelectFile?.(file.path);
+                    }}
+                  >
+                    <span>{file.path}</span>
+                    {file.isLocked ? (
+                      <span
+                        aria-label="Schreibgeschützt"
+                        title="Von Lehrkraft gesperrt"
+                        style={{ marginLeft: "4px", fontSize: "11px", opacity: 0.85 }}
+                      >
+                        🔒
+                      </span>
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+
+            {fileBarActions.canCreate || fileBarActions.canRename || fileBarActions.canDelete ? (
+              <div
+                role="group"
+                aria-label="Aktionen für aktive Java-Datei"
+                style={{
+                  display: "inline-flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  gap: "var(--oide-control-gap, 8px)",
+                  flexShrink: 0,
+                  borderLeft: "1px solid var(--oide-border)",
+                  paddingLeft: "8px",
+                }}
+              >
+                {renamingPath !== null && fileBarActions.canRename ? (
+                  <form
+                    style={{
+                      display: "inline-flex",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      gap: "var(--oide-control-gap, 8px)",
+                    }}
                     onSubmit={(e) => {
                       e.preventDefault();
                       handleCommitRenameFile();
@@ -2921,181 +3074,137 @@ export function JavaWorkspaceView({
                           setFileActionError(null);
                         }
                       }}
-                      style={{
-                        width: "130px",
-                        height: "26px",
-                        padding: "0 6px",
-                        fontSize: "12px",
-                        borderRadius: "4px",
-                        border: "1px solid var(--oide-accent)",
-                        background: "var(--oide-surface)",
-                        color: "var(--oide-fg)",
-                      }}
+                      style={JAVA_TOUCH_INPUT_STYLE}
                     />
-                    <button type="submit" class="oide-btn oide-btn--compact" aria-label="Umbenennen bestätigen">
-                      <CheckIcon size={12} />
+                    <button
+                      type="submit"
+                      class="oide-btn oide-btn--compact oide-btn--primary"
+                      style={JAVA_TOUCH_CONTROL_STYLE}
+                      aria-label="Umbenennen bestätigen"
+                    >
+                      <CheckIcon size={13} />
+                      <span>Speichern</span>
                     </button>
                     <button
                       type="button"
                       class="oide-btn oide-btn--compact"
+                      style={JAVA_TOUCH_CONTROL_STYLE}
                       aria-label="Umbenennen abbrechen"
                       onClick={() => {
                         setRenamingPath(null);
                         setFileActionError(null);
                       }}
                     >
-                      <CloseIcon size={12} />
+                      <CloseIcon size={13} />
+                      <span>Abbrechen</span>
                     </button>
                   </form>
-                );
-              }
-
-              return (
-                <div
-                  key={file.id}
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: "2px",
-                    flexShrink: 0,
-                    borderRadius: "6px",
-                    background: isActive ? "var(--oide-surface)" : "transparent",
-                    border: isActive
-                      ? "1px solid var(--oide-border-strong)"
-                      : "1px solid transparent",
-                  }}
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={isActive}
-                    class="oide-tab oide-code"
-                    title={file.isLocked ? `${file.path} (schreibgeschützt)` : file.path}
+                ) : creatingFile && fileBarActions.canCreate ? (
+                  <form
                     style={{
-                      minHeight: "28px",
-                      padding: "0 8px",
-                      fontSize: "12.5px",
-                      fontWeight: isActive ? 600 : 400,
-                      border: "none",
-                      background: "transparent",
+                      display: "inline-flex",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      gap: "var(--oide-control-gap, 8px)",
                     }}
-                    onClick={() => {
-                      setFileActionError(null);
-                      onSelectFile?.(file.path);
-                    }}
-                    onDblClick={() => {
-                      if (canMutate && onRenameFile !== undefined) {
-                        setRenamingPath(file.path);
-                        setRenameValue(file.path);
-                        setFileActionError(null);
-                      }
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      handleCommitCreateFile();
                     }}
                   >
-                    <span>{file.path}</span>
-                    {file.isLocked ? (
-                      <span
-                        aria-label="Schreibgeschützt"
-                        title="Von Lehrkraft gesperrt"
-                        style={{ marginLeft: "4px", fontSize: "11px", opacity: 0.8 }}
-                      >
-                        🔒
-                      </span>
-                    ) : null}
-                  </button>
-                  {isActive && canMutate && onRenameFile !== undefined ? (
+                    <input
+                      type="text"
+                      aria-label="Dateiname für neue Java-Datei"
+                      class="oide-code"
+                      value={newFileName}
+                      placeholder="Klasse.java"
+                      onInput={(e) => setNewFileName(e.currentTarget.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") {
+                          setCreatingFile(false);
+                          setNewFileName("");
+                          setFileActionError(null);
+                        }
+                      }}
+                      style={JAVA_TOUCH_INPUT_STYLE}
+                    />
+                    <button
+                      type="submit"
+                      class="oide-btn oide-btn--compact oide-btn--primary"
+                      style={JAVA_TOUCH_CONTROL_STYLE}
+                      aria-label="Datei anlegen"
+                    >
+                      <CheckIcon size={13} />
+                      <span>Anlegen</span>
+                    </button>
                     <button
                       type="button"
                       class="oide-btn oide-btn--compact"
-                      title="Datei umbenennen"
-                      aria-label={`${file.path} umbenennen`}
-                      style={{ minHeight: "24px", padding: "0 5px", fontSize: "11px" }}
+                      style={JAVA_TOUCH_CONTROL_STYLE}
+                      aria-label="Abbrechen"
                       onClick={() => {
-                        setRenamingPath(file.path);
-                        setRenameValue(file.path);
+                        setCreatingFile(false);
+                        setNewFileName("");
                         setFileActionError(null);
                       }}
                     >
-                      ✎
+                      <CloseIcon size={13} />
+                      <span>Abbrechen</span>
                     </button>
-                  ) : null}
-                  {isActive && canDelete ? (
-                    <button
-                      type="button"
-                      class="oide-btn oide-btn--compact"
-                      title="Datei löschen"
-                      aria-label={`${file.path} löschen`}
-                      style={{ minHeight: "24px", padding: "0 4px" }}
-                      onClick={() => handleRequestDeleteProjectFile(file.path)}
-                    >
-                      <TrashIcon size={12} />
-                    </button>
-                  ) : null}
-                </div>
-              );
-            })}
+                  </form>
+                ) : (
+                  <>
+                    {fileBarActions.canCreate ? (
+                      <button
+                        type="button"
+                        class="oide-btn oide-btn--compact"
+                        style={{ ...JAVA_TOUCH_CONTROL_STYLE, flexShrink: 0, fontSize: "12px" }}
+                        onClick={() => {
+                          setCreatingFile(true);
+                          setRenamingPath(null);
+                          setPendingDeletePath(null);
+                          setFileActionError(null);
+                        }}
+                      >
+                        + Neue Datei
+                      </button>
+                    ) : null}
 
-            {creatingFile && onCreateFile !== undefined && !readOnly && !examMode ? (
-              <form
-                style={{ display: "inline-flex", alignItems: "center", gap: "4px", flexShrink: 0 }}
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  handleCommitCreateFile();
-                }}
-              >
-                <input
-                  type="text"
-                  aria-label="Dateiname für neue Java-Datei"
-                  class="oide-code"
-                  value={newFileName}
-                  placeholder="Klasse.java"
-                  onInput={(e) => setNewFileName(e.currentTarget.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Escape") {
-                      setCreatingFile(false);
-                      setNewFileName("");
-                      setFileActionError(null);
-                    }
-                  }}
-                  style={{
-                    width: "130px",
-                    height: "26px",
-                    padding: "0 6px",
-                    fontSize: "12px",
-                    borderRadius: "4px",
-                    border: "1px solid var(--oide-accent)",
-                    background: "var(--oide-surface)",
-                    color: "var(--oide-fg)",
-                  }}
-                />
-                <button type="submit" class="oide-btn oide-btn--compact" aria-label="Datei anlegen">
-                  <CheckIcon size={12} />
-                </button>
-                <button
-                  type="button"
-                  class="oide-btn oide-btn--compact"
-                  aria-label="Abbrechen"
-                  onClick={() => {
-                    setCreatingFile(false);
-                    setNewFileName("");
-                    setFileActionError(null);
-                  }}
-                >
-                  <CloseIcon size={12} />
-                </button>
-              </form>
-            ) : onCreateFile !== undefined && !readOnly && !examMode ? (
-              <button
-                type="button"
-                class="oide-btn oide-btn--compact"
-                style={{ flexShrink: 0, fontSize: "12px", minHeight: "28px" }}
-                onClick={() => {
-                  setCreatingFile(true);
-                  setRenamingPath(null);
-                  setFileActionError(null);
-                }}
-              >
-                + Datei
-              </button>
+                    {fileBarActions.canRename && fileBarActions.activeFile !== null ? (
+                      <button
+                        type="button"
+                        class="oide-btn oide-btn--compact"
+                        style={{ ...JAVA_TOUCH_CONTROL_STYLE, flexShrink: 0, fontSize: "12px" }}
+                        title="Aktive Datei umbenennen"
+                        aria-label={`${fileBarActions.activeFile.path} umbenennen`}
+                        onClick={() => {
+                          setRenamingPath(fileBarActions.activeFile!.path);
+                          setRenameValue(fileBarActions.activeFile!.path);
+                          setCreatingFile(false);
+                          setPendingDeletePath(null);
+                          setFileActionError(null);
+                        }}
+                      >
+                        Umbenennen
+                      </button>
+                    ) : null}
+
+                    {fileBarActions.canDelete && fileBarActions.activeFile !== null ? (
+                      <button
+                        type="button"
+                        class="oide-btn oide-btn--compact"
+                        style={{ ...JAVA_TOUCH_CONTROL_STYLE, flexShrink: 0, fontSize: "12px" }}
+                        title="Aktive Datei löschen"
+                        aria-label={`${fileBarActions.activeFile.path} löschen`}
+                        onClick={() => handleRequestDeleteProjectFile(fileBarActions.activeFile!.path)}
+                      >
+                        <TrashIcon size={13} />
+                        <span>Datei löschen</span>
+                      </button>
+                    ) : null}
+                  </>
+                )}
+              </div>
             ) : null}
           </div>
 
@@ -3107,7 +3216,7 @@ export function JavaWorkspaceView({
                 display: "flex",
                 flexWrap: "wrap",
                 alignItems: "center",
-                gap: "8px",
+                gap: "var(--oide-control-gap, 8px)",
                 padding: "6px 10px",
                 fontSize: "12.5px",
                 background: "var(--oide-warning-soft)",
@@ -3117,10 +3226,11 @@ export function JavaWorkspaceView({
               <span style={{ flex: "1 1 180px" }}>
                 Datei <strong>„{pendingDeletePath}“</strong> wirklich löschen?
               </span>
-              <div style={{ display: "inline-flex", gap: "6px", flexShrink: 0 }}>
+              <div style={{ display: "inline-flex", gap: "var(--oide-control-gap, 8px)", flexShrink: 0 }}>
                 <button
                   type="button"
                   class="oide-btn oide-btn--compact"
+                  style={JAVA_TOUCH_CONTROL_STYLE}
                   onClick={() => setPendingDeletePath(null)}
                 >
                   Abbrechen
@@ -3128,6 +3238,7 @@ export function JavaWorkspaceView({
                 <button
                   type="button"
                   class="oide-btn oide-btn--compact oide-btn--danger"
+                  style={JAVA_TOUCH_CONTROL_STYLE}
                   onClick={handleConfirmDeleteProjectFile}
                 >
                   Bestätigen
