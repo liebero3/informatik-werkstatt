@@ -33,6 +33,10 @@
       "types": "./dist/components/SnapshotHistoryModal.d.ts",
       "import": "./dist/components/SnapshotHistoryModal.js"
     },
+    "./project-search": {
+      "types": "./dist/components/ProjectSearchModal.d.ts",
+      "import": "./dist/components/ProjectSearchModal.js"
+    },
     "./styles/tokens.css": "./src/styles/tokens.css",
     "./styles/workbench.css": "./src/styles/workbench.css"
   },

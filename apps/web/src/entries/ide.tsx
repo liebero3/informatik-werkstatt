@@ -1,8 +1,10 @@
 import { render, type ComponentType } from "preact";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
+  COLLAB_SESSION_NOTE_MAX_LENGTH,
   OIDE_API_PREFIX,
   type AssignmentSummary,
+  type CollabHandoverRequestState,
   type CollabParticipant,
   type CollabRole,
   type CollabSerializedUpdate,
@@ -45,7 +47,6 @@ import {
   EditorSettingsControls,
   EyeIcon,
   EyeOffIcon,
-  GlossaryDrawer,
   HandIcon,
   HistoryIcon,
   IceBanner,
@@ -53,10 +54,12 @@ import {
   PlayIcon,
   PrimmPhaseStepper,
   SafeMarkdown,
+  TaskStepPinBar,
   TieredHintsPanel,
   WorkbenchShell,
   WorkshopSkeleton,
   clampEditorFontSizePx,
+  extractTaskSteps,
   normalizeEditorTabSize,
   resolveEffectiveUiConfig,
   resolveShellMotionMode,
@@ -66,19 +69,30 @@ import {
   type CommandPaletteItem,
   type EditorCollabConfig,
   type EditorTabSize,
+  type GlossaryDrawerProps,
   type PrimmPhase,
+  type ProjectReplaceExecution,
+  type ProjectSearchMatch,
+  type ProjectSearchModalProps,
   type RemoteCollaboratorCursor,
+  type SearchableProjectFile,
+  type TaskStep,
+  type WorkbenchDrawerView,
   type WorkbenchInspectorTab,
+  type WorkbenchLayoutPreset,
   type WorkbenchModule,
   type WorkbenchToolbarAction,
 } from "@oide/ui";
 import type {
-  SnapshotHistoryEntry,
+  SnapshotFileRestoreMode,
+  SnapshotHistoryListState,
   SnapshotHistoryModalProps,
-  SnapshotRefKind,
+  SnapshotSummaryItem,
 } from "@oide/ui/snapshot-history";
 
 let cachedSnapshotHistoryModal: ComponentType<SnapshotHistoryModalProps> | null = null;
+let cachedProjectSearchModal: ComponentType<ProjectSearchModalProps> | null = null;
+let cachedGlossaryDrawer: ComponentType<GlossaryDrawerProps> | null = null;
 import {
   DEFAULT_JAVA_SOURCE,
   getDefaultWorkshopSpec,
@@ -119,10 +133,24 @@ import {
   workshopRegistry,
   type LoadedWorkshopExports,
 } from "./module-loader.js";
+import type * as CollabClientModule from "./collab-client.js";
 import type {
   CollabClient,
+  CollabEditorLocation,
+  CollabPresenceEvent,
+  CollabSyncStatus,
+  FollowState,
   filterIncomingCollabUpdates,
 } from "./collab-client.js";
+import {
+  applyUpdatedWebProjectFiles,
+  buildSearchableProjectFiles,
+  classifySnapshotListHttpError,
+  collabSyncStatusLabelDe,
+  mapWorkspaceSnapshotSummary,
+  offsetToLineColumn,
+  resolveActiveDriverName,
+} from "./ide-integration-helpers.js";
 import "@oide/ui/styles/tokens.css";
 import "@oide/ui/styles/workbench.css";
 
@@ -183,18 +211,15 @@ interface ActiveCollabSession {
   readonly role: CollabRole;
   readonly participants: readonly CollabParticipant[];
   readonly hasTeacherGuest: boolean;
+  readonly pendingHandover: CollabHandoverRequestState | null;
+  readonly sessionNote: string;
+  readonly syncStatus: CollabSyncStatus;
 }
 
 function createDefaultJavaClassContent(filePath: string): string {
   const baseName = filePath.replace(/\.java$/i, "").replace(/[^A-Za-z0-9_]/g, "");
   const className = baseName.length > 0 ? baseName : "Klasse";
   return `public class ${className} {\n\n}\n`;
-}
-
-function mapSnapshotRefKind(
-  kind: "baseline" | "auto" | "manual" | "exam_frozen",
-): SnapshotRefKind {
-  return kind === "exam_frozen" ? "exam-frozen" : kind;
 }
 
 function formatWorkspaceCrudErrorDe(actionDe: string, status: number): string {
@@ -542,15 +567,36 @@ function IdeApp() {
     readonly isChunkStale: boolean;
   } | null>(null);
 
-  // Snapshot History & Diff modal state (#70, lazy-loaded chunk to protect Zone-1 budget)
+  // Snapshot History & Diff modal state (#70, #125, lazy-loaded chunk to protect Zone-1 budget)
   const [historyModalOpen, setHistoryModalOpen] = useState<boolean>(false);
-  const [historyEntries, setHistoryEntries] = useState<readonly SnapshotHistoryEntry[]>([]);
+  const [historySummaries, setHistorySummaries] = useState<readonly SnapshotSummaryItem[]>([]);
+  const [historyListState, setHistoryListState] = useState<SnapshotHistoryListState>("idle");
+  const [historyListError, setHistoryListError] = useState<string | null>(null);
+  const [historyHasMore, setHistoryHasMore] = useState<boolean>(false);
+  const [historyNextBeforeSeq, setHistoryNextBeforeSeq] = useState<string | null>(null);
+  const [historyLoadingMore, setHistoryLoadingMore] = useState<boolean>(false);
+  const [historyCreatingSnapshot, setHistoryCreatingSnapshot] = useState<boolean>(false);
   const [historyRestoring, setHistoryRestoring] = useState<boolean>(false);
   const [HistoryModalComp, setHistoryModalComp] = useState<
     ComponentType<SnapshotHistoryModalProps> | null
   >(() => cachedSnapshotHistoryModal);
   const [historyChunkError, setHistoryChunkError] = useState<string | null>(null);
   const [historyChunkRetryTick, setHistoryChunkRetryTick] = useState<number>(0);
+  const historyListAbortRef = useRef<AbortController | null>(null);
+  const historyDetailAbortRef = useRef<AbortController | null>(null);
+
+  // Project-wide Search & Replace modal state (#120, lazy-loaded chunk to protect Zone-1 budget)
+  const [projectSearchOpen, setProjectSearchOpen] = useState<boolean>(false);
+  const [ProjectSearchModalComp, setProjectSearchModalComp] = useState<
+    ComponentType<ProjectSearchModalProps> | null
+  >(() => cachedProjectSearchModal);
+  const [projectSearchChunkError, setProjectSearchChunkError] = useState<string | null>(null);
+  const [projectSearchChunkRetryTick, setProjectSearchChunkRetryTick] = useState<number>(0);
+
+  // Task step pinning, layout presets & sidebar drawer views (#119, purely ephemeral in RAM)
+  const [pinnedTaskStepId, setPinnedTaskStepId] = useState<string | null>(null);
+  const [layoutPreset, setLayoutPreset] = useState<WorkbenchLayoutPreset>("compare");
+  const [activeDrawerViewId, setActiveDrawerViewId] = useState<string>("courses");
 
   useEffect(() => {
     if (!historyModalOpen || HistoryModalComp !== null) {
@@ -576,6 +622,31 @@ function IdeApp() {
       cancelled = true;
     };
   }, [historyModalOpen, HistoryModalComp, historyChunkRetryTick]);
+
+  useEffect(() => {
+    if (!projectSearchOpen || ProjectSearchModalComp !== null) {
+      return;
+    }
+    let cancelled = false;
+    setProjectSearchChunkError(null);
+    void import("@oide/ui/project-search")
+      .then((mod) => {
+        cachedProjectSearchModal = mod.ProjectSearchModal;
+        if (!cancelled) {
+          setProjectSearchModalComp(() => mod.ProjectSearchModal);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setProjectSearchChunkError(
+            "Suchdialog konnte nicht geladen werden. Bitte erneut versuchen.",
+          );
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectSearchOpen, ProjectSearchModalComp, projectSearchChunkRetryTick]);
 
   const activeFile = useMemo(
     () =>
@@ -628,6 +699,27 @@ function IdeApp() {
 
   // Offline DaZ Glossary & PRIMM/Parsons ephemeral practice state (RAM-only, 0 bytes browser storage)
   const [glossaryOpen, setGlossaryOpen] = useState<boolean>(false);
+  const [GlossaryDrawerComp, setGlossaryDrawerComp] = useState<
+    ComponentType<GlossaryDrawerProps> | null
+  >(() => cachedGlossaryDrawer);
+
+  useEffect(() => {
+    if (!glossaryOpen || GlossaryDrawerComp !== null) {
+      return;
+    }
+    let cancelled = false;
+    void import("./lazy-glossary.js")
+      .then((mod) => {
+        cachedGlossaryDrawer = mod.GlossaryDrawer;
+        if (!cancelled) {
+          setGlossaryDrawerComp(() => mod.GlossaryDrawer);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [GlossaryDrawerComp, glossaryOpen]);
   const [practiceOpen, setPracticeOpen] = useState<boolean>(false);
   const [practiceCatalog, setPracticeCatalog] = useState<typeof PracticeCatalogModule | null>(null);
   const [practiceCatalogError, setPracticeCatalogError] = useState<string | null>(null);
@@ -640,9 +732,24 @@ function IdeApp() {
   // Realtime Pair Programming state (strictly ephemeral in RAM, 0 bytes local browser storage)
   const [collabSession, setCollabSession] = useState<ActiveCollabSession | null>(null);
   const [collabBusy, setCollabBusy] = useState<boolean>(false);
+  const [collabHandoverBusy, setCollabHandoverBusy] = useState<boolean>(false);
   const [collabNotice, setCollabNotice] = useState<string | null>(null);
   const [collabLinkCopied, setCollabLinkCopied] = useState<boolean>(false);
+  const [collabSessionNoteDraft, setCollabSessionNoteDraft] = useState<string>("");
+  const [collabPartnerLocations, setCollabPartnerLocations] = useState<
+    Readonly<Record<string, CollabPresenceEvent>>
+  >({});
+  const [collabFollowState, setCollabFollowState] = useState<FollowState>({
+    mode: "idle",
+    targetUserId: null,
+    returnLocation: null,
+  });
+  const collabFollowStateRef = useRef<FollowState>(collabFollowState);
+  collabFollowStateRef.current = collabFollowState;
+  const collabLocalLocationRef = useRef<CollabEditorLocation | null>(null);
+  const collabProgrammaticJumpUntilRef = useRef<number>(0);
   const collabClientRef = useRef<CollabClient | null>(null);
+  const collabClientModuleRef = useRef<typeof CollabClientModule | null>(null);
   const collabReceiverRef = useRef<CollabEditorReceiver | null>(null);
   const collabFilterUpdatesRef = useRef<typeof filterIncomingCollabUpdates | null>(null);
   const collabSessionRef = useRef<ActiveCollabSession | null>(null);
@@ -1022,6 +1129,7 @@ function IdeApp() {
         // Account switch or logout: clear private free-workshop drafts (#96)
         // and reset the visible free editor state if currently on a free workshop route.
         clearAllFreeDrafts();
+        setPinnedTaskStepId(null);
         if (activeWorkspaceIdRef.current === null && routeRef.current.kind === "workshop") {
           const currentKind = moduleKindRef.current;
           const spec = getDefaultWorkshopSpec(currentKind);
@@ -1043,7 +1151,7 @@ function IdeApp() {
         setWorkspaceFiles([]);
         setActiveFileId(null);
         setHistoryModalOpen(false);
-        setHistoryEntries([]);
+        setHistorySummaries([]);
         clearAllFreeDrafts();
         resetGradeState();
         resetUiPreferences();
@@ -1467,9 +1575,18 @@ function IdeApp() {
     (ws: WorkspaceDetail, statusMessage?: string, preferredPath?: string) => {
       activeWorkspaceIdRef.current = ws.id;
       historyRequestSeqRef.current += 1;
+      historyListAbortRef.current?.abort();
+      historyListAbortRef.current = null;
+      historyDetailAbortRef.current?.abort();
+      historyDetailAbortRef.current = null;
       setParsonsReturnContext(null);
+      setPinnedTaskStepId(null);
       setHistoryModalOpen(false);
-      setHistoryEntries([]);
+      setHistorySummaries([]);
+      setHistoryListState("idle");
+      setHistoryListError(null);
+      setHistoryHasMore(false);
+      setHistoryNextBeforeSeq(null);
       setActiveWorkspace(ws);
       setWorkspaceFiles(ws.files);
       setModuleKind(ws.moduleKind);
@@ -1507,13 +1624,22 @@ function IdeApp() {
     (kind: ModuleKind) => {
       activeWorkspaceIdRef.current = null;
       historyRequestSeqRef.current += 1;
+      historyListAbortRef.current?.abort();
+      historyListAbortRef.current = null;
+      historyDetailAbortRef.current?.abort();
+      historyDetailAbortRef.current = null;
       saveEngine.resetFiles();
       resetGradeState();
+      setPinnedTaskStepId(null);
       setActiveWorkspace(null);
       setWorkspaceFiles([]);
       setActiveFileId(null);
       setHistoryModalOpen(false);
-      setHistoryEntries([]);
+      setHistorySummaries([]);
+      setHistoryListState("idle");
+      setHistoryListError(null);
+      setHistoryHasMore(false);
+      setHistoryNextBeforeSeq(null);
       setSaveState("idle");
       setSnapshotStatus(null);
 
@@ -1642,7 +1768,7 @@ function IdeApp() {
           setWorkspaceFiles([]);
           setActiveFileId(null);
           setHistoryModalOpen(false);
-          setHistoryEntries([]);
+          setHistorySummaries([]);
           resetGradeState();
         }
       }
@@ -1981,7 +2107,15 @@ function IdeApp() {
 
       setCollabSession(null);
       setCollabBusy(false);
+      setCollabHandoverBusy(false);
       setCollabLinkCopied(false);
+      setCollabSessionNoteDraft("");
+      setCollabPartnerLocations({});
+      setCollabFollowState({
+        mode: "idle",
+        targetUserId: null,
+        returnLocation: null,
+      });
       if (notice !== null) {
         setCollabNotice(notice);
       }
@@ -2021,9 +2155,9 @@ function IdeApp() {
       }
 
       // Lazy-load CollabClient + FetchSSEClient only when collaboration is activated.
-      const { CollabClient, filterIncomingCollabUpdates } = await import(
-        "./collab-client.js"
-      );
+      const collabMod = await import("./collab-client.js");
+      const { CollabClient, filterIncomingCollabUpdates } = collabMod;
+      collabClientModuleRef.current = collabMod;
       collabFilterUpdatesRef.current = filterIncomingCollabUpdates;
       if (
         collabLifecycleGenRef.current !== gen ||
@@ -2057,6 +2191,24 @@ function IdeApp() {
               Array.from(remoteCursorsMapRef.current.values()),
             );
           }
+          setCollabPartnerLocations((prev) => {
+            let changed = false;
+            const next: Record<string, CollabPresenceEvent> = {};
+            for (const [uid, loc] of Object.entries(prev)) {
+              if (participantIds.has(uid)) {
+                next[uid] = loc;
+              } else {
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
+          setCollabFollowState((prev) => {
+            if (prev.targetUserId !== null && !participantIds.has(prev.targetUserId)) {
+              return collabMod.stopFollowing(prev);
+            }
+            return prev;
+          });
           const selfEntry = participants.find(
             (p) => p.userId === principal.userId,
           );
@@ -2162,20 +2314,90 @@ function IdeApp() {
           if (evt.userId === principal.userId) {
             return;
           }
+          setCollabPartnerLocations((prev) => ({
+            ...prev,
+            [evt.userId]: evt,
+          }));
           const current = collabSessionRef.current;
-          if (current === null || current.fileId !== evt.fileId) {
+          if (current !== null && current.fileId === evt.fileId) {
+            remoteCursorsMapRef.current.set(evt.userId, {
+              userId: evt.userId,
+              displayName: evt.displayName,
+              role: evt.role,
+              colorSlot: evt.colorSlot,
+              anchor: evt.anchor,
+              head: evt.head,
+            });
+            collabReceiverRef.current?.setRemoteCursors(
+              Array.from(remoteCursorsMapRef.current.values()),
+            );
+          }
+          // Voluntary follow (#128): NEVER jump on mere presence unless explicitly following this user.
+          const followTarget = collabMod.resolveFollowTargetOnPresence(
+            collabFollowStateRef.current,
+            evt,
+          );
+          if (followTarget !== null) {
+            collabProgrammaticJumpUntilRef.current = Date.now() + 300;
+            const targetFile = workspaceFilesRef.current.find(
+              (f) =>
+                f.id === followTarget.fileId ||
+                (followTarget.filePath !== undefined && f.path === followTarget.filePath),
+            );
+            const targetLine = followTarget.line ?? 1;
+            const targetCol = followTarget.column ?? 1;
+            if (targetFile !== undefined && targetFile.id !== activeFileIdRef.current) {
+              pendingDiagnosticJumpRef.current = {
+                path: targetFile.path,
+                line: targetLine,
+                column: targetCol,
+              };
+              setActiveFileId(targetFile.id);
+              setActiveFilePath(targetFile.path);
+              setSource(targetFile.content);
+            } else {
+              editorApiRef.current?.jumpToPosition(targetLine, targetCol, { focus: false });
+            }
+          }
+        },
+        onHandoverChange: (pendingHandover) => {
+          if (
+            collabLifecycleGenRef.current !== gen ||
+            collabClientRef.current !== client
+          ) {
             return;
           }
-          remoteCursorsMapRef.current.set(evt.userId, {
-            userId: evt.userId,
-            displayName: evt.displayName,
-            role: evt.role,
-            colorSlot: evt.colorSlot,
-            anchor: evt.anchor,
-            head: evt.head,
-          });
-          collabReceiverRef.current?.setRemoteCursors(
-            Array.from(remoteCursorsMapRef.current.values()),
+          setCollabSession((prev) =>
+            prev !== null && prev.workspaceId === targetWsId
+              ? { ...prev, pendingHandover }
+              : prev,
+          );
+        },
+        onSessionNoteChange: (note) => {
+          if (
+            collabLifecycleGenRef.current !== gen ||
+            collabClientRef.current !== client
+          ) {
+            return;
+          }
+          setCollabSession((prev) =>
+            prev !== null && prev.workspaceId === targetWsId
+              ? { ...prev, sessionNote: note }
+              : prev,
+          );
+          setCollabSessionNoteDraft(note);
+        },
+        onSyncStatusChange: (syncStatus) => {
+          if (
+            collabLifecycleGenRef.current !== gen ||
+            collabClientRef.current !== client
+          ) {
+            return;
+          }
+          setCollabSession((prev) =>
+            prev !== null && prev.workspaceId === targetWsId
+              ? { ...prev, syncStatus }
+              : prev,
           );
         },
         onResync: (state) => {
@@ -2267,9 +2489,13 @@ function IdeApp() {
         hasTeacherGuest:
           joined.hasTeacherGuest ||
           fileState.participants.some((p) => p.role === "teacher_guest"),
+        pendingHandover: fileState.pendingHandover ?? joined.pendingHandover ?? null,
+        sessionNote: fileState.sessionNote ?? joined.sessionNote ?? "",
+        syncStatus: client.getSyncStatus(),
       };
       collabSessionRef.current = nextSession;
       setCollabSession(nextSession);
+      setCollabSessionNoteDraft(nextSession.sessionNote);
     } catch (err: unknown) {
       if (collabLifecycleGenRef.current === gen) {
         const failedClient = collabClientRef.current;
@@ -2321,6 +2547,188 @@ function IdeApp() {
     },
     [],
   );
+
+  const handleRequestCollabHandover = useCallback(async () => {
+    const client = collabClientRef.current;
+    if (client === null || collabHandoverBusy) {
+      return;
+    }
+    setCollabHandoverBusy(true);
+    try {
+      setCollabNotice(null);
+      await client.requestHandover();
+    } catch {
+      setCollabNotice("Übergabe konnte nicht angefragt werden.");
+    } finally {
+      setCollabHandoverBusy(false);
+    }
+  }, [collabHandoverBusy]);
+
+  const handleRespondCollabHandover = useCallback(
+    async (accept: boolean) => {
+      const client = collabClientRef.current;
+      const pending = collabSessionRef.current?.pendingHandover;
+      if (client === null || pending === null || pending === undefined || collabHandoverBusy) {
+        return;
+      }
+      setCollabHandoverBusy(true);
+      try {
+        setCollabNotice(null);
+        await client.respondHandover(accept, pending.requesterUserId);
+      } catch {
+        setCollabNotice("Antwort auf Übergabe-Anfrage fehlgeschlagen.");
+      } finally {
+        setCollabHandoverBusy(false);
+      }
+    },
+    [collabHandoverBusy],
+  );
+
+  const handleSaveCollabSessionNote = useCallback(async (nextNote: string) => {
+    const client = collabClientRef.current;
+    if (client === null) {
+      return;
+    }
+    try {
+      setCollabNotice(null);
+      const bounded = nextNote.slice(0, COLLAB_SESSION_NOTE_MAX_LENGTH);
+      await client.setSessionNote(bounded);
+    } catch {
+      setCollabNotice("Sitzungsnotiz konnte nicht aktualisiert werden.");
+    }
+  }, []);
+
+  const navigateToCollabLocation = useCallback(
+    (target: {
+      readonly fileId: string;
+      readonly filePath?: string;
+      readonly line?: number;
+      readonly column?: number;
+    }) => {
+      collabProgrammaticJumpUntilRef.current = Date.now() + 300;
+      const targetLine = target.line ?? 1;
+      const targetCol = target.column ?? 1;
+      const targetFile = workspaceFilesRef.current.find(
+        (f) =>
+          f.id === target.fileId ||
+          (target.filePath !== undefined && f.path === target.filePath),
+      );
+      if (targetFile !== undefined && targetFile.id !== activeFileIdRef.current) {
+        pendingDiagnosticJumpRef.current = {
+          path: targetFile.path,
+          line: targetLine,
+          column: targetCol,
+        };
+        setActiveFileId(targetFile.id);
+        setActiveFilePath(targetFile.path);
+        setSource(targetFile.content);
+        return;
+      }
+      editorApiRef.current?.jumpToPosition(targetLine, targetCol, { focus: false });
+    },
+    [],
+  );
+
+  const getCurrentLocalCollabLocation = useCallback((): CollabEditorLocation | null => {
+    if (collabLocalLocationRef.current !== null) {
+      return collabLocalLocationRef.current;
+    }
+    const fileId = activeFileIdRef.current;
+    if (fileId === null) {
+      return null;
+    }
+    return {
+      fileId,
+      filePath: activeFilePathRef.current,
+      line: 1,
+      column: 1,
+    };
+  }, []);
+
+  const handleJumpToPartner = useCallback(
+    (userId: string) => {
+      const collabMod = collabClientModuleRef.current;
+      const loc = collabPartnerLocations[userId];
+      if (collabMod === null || loc === undefined) {
+        return;
+      }
+      const { nextState, target } = collabMod.jumpOnceToPartner(
+        loc,
+        getCurrentLocalCollabLocation(),
+      );
+      setCollabFollowState(nextState);
+      navigateToCollabLocation(target);
+    },
+    [collabPartnerLocations, getCurrentLocalCollabLocation, navigateToCollabLocation],
+  );
+
+  const handleToggleFollowPartner = useCallback(
+    (userId: string) => {
+      const collabMod = collabClientModuleRef.current;
+      if (collabMod === null) {
+        return;
+      }
+      const current = collabFollowStateRef.current;
+      if (current.mode === "following" && current.targetUserId === userId) {
+        setCollabFollowState(collabMod.stopFollowing(current));
+        return;
+      }
+      const next = collabMod.startFollowing(
+        userId,
+        current.returnLocation ?? getCurrentLocalCollabLocation(),
+      );
+      setCollabFollowState(next);
+      const loc = collabPartnerLocations[userId];
+      if (loc !== undefined) {
+        navigateToCollabLocation(loc);
+      }
+    },
+    [collabPartnerLocations, getCurrentLocalCollabLocation, navigateToCollabLocation],
+  );
+
+  const handleReturnToOwnLocation = useCallback(() => {
+    const collabMod = collabClientModuleRef.current;
+    if (collabMod === null) {
+      return;
+    }
+    const { location, nextState } = collabMod.consumeReturnLocation(
+      collabFollowStateRef.current,
+    );
+    setCollabFollowState(nextState);
+    if (location !== null) {
+      navigateToCollabLocation(location);
+    }
+  }, [navigateToCollabLocation]);
+
+  // Pause voluntary following immediately on manual user scroll or typing (#128).
+  useEffect(() => {
+    if (collabFollowState.mode !== "following" || typeof document === "undefined") {
+      return;
+    }
+    const pauseIfManual = () => {
+      if (Date.now() < collabProgrammaticJumpUntilRef.current) {
+        return;
+      }
+      const collabMod = collabClientModuleRef.current;
+      if (collabMod !== null) {
+        setCollabFollowState((prev) => collabMod.pauseFollowOnManualScroll(prev));
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const target = event.target;
+      if (target instanceof Element && target.closest(".cm-editor") !== null) {
+        pauseIfManual();
+      }
+    };
+    document.addEventListener("wheel", pauseIfManual, { passive: true, capture: true });
+    document.addEventListener("touchmove", pauseIfManual, { passive: true, capture: true });
+    document.addEventListener("keydown", handleKeyDown, { capture: true });
+    return () => {
+      document.removeEventListener("wheel", pauseIfManual, { capture: true });
+      document.removeEventListener("touchmove", pauseIfManual, { capture: true });
+      document.removeEventListener("keydown", handleKeyDown, { capture: true });
+    };
+  }, [collabFollowState.mode]);
 
   const handleCopyCollabLink = useCallback(() => {
     const current = collabSessionRef.current;
@@ -2576,11 +2984,24 @@ function IdeApp() {
         }
       },
       onPresenceChange: (selection) => {
-        collabClientRef.current?.sendPresence(
-          targetFileId,
-          selection.anchor,
-          selection.head,
-        );
+        const pos = offsetToLineColumn(sourceRef.current, selection.head);
+        const currentFilePath = activeFilePathRef.current;
+        collabLocalLocationRef.current = {
+          fileId: targetFileId,
+          filePath: currentFilePath,
+          line: pos.line,
+          column: pos.column,
+          anchor: selection.anchor,
+          head: selection.head,
+        };
+        collabClientRef.current?.updatePresence({
+          fileId: targetFileId,
+          anchor: selection.anchor,
+          head: selection.head,
+          filePath: currentFilePath,
+          line: pos.line,
+          column: pos.column,
+        });
       },
       onRegisterReceiver: (receiver) => {
         collabReceiverRef.current = receiver;
@@ -2843,80 +3264,176 @@ function IdeApp() {
     [activeFilePath, activeWorkspace, apiFetch, guestJavaFiles, saveEngine, saveFreeDraft, workspaceFiles],
   );
 
-  // Snapshot History & Diff wiring (#70)
+  // Fast Snapshot History & Diff wiring (#70, #125 — immediate summaries, on-demand details, pagination, single-file restore)
+  const loadHistoryPage = useCallback(
+    async (
+      targetWsId: string,
+      options: { readonly beforeSeq?: string; readonly append?: boolean } = {},
+    ) => {
+      const append = options.append === true;
+      const seq = append ? historyRequestSeqRef.current : ++historyRequestSeqRef.current;
+      if (!append) {
+        historyListAbortRef.current?.abort();
+        setHistoryListState("loading");
+        setHistoryListError(null);
+      } else {
+        setHistoryLoadingMore(true);
+      }
+      const controller = new AbortController();
+      historyListAbortRef.current = controller;
+
+      try {
+        const params = new URLSearchParams({ limit: "15" });
+        if (options.beforeSeq !== undefined && options.beforeSeq.length > 0) {
+          params.set("beforeSeq", options.beforeSeq);
+        }
+        const listRes = await apiFetch(
+          `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(targetWsId)}/snapshots?${params.toString()}`,
+          { signal: controller.signal },
+        );
+        if (
+          controller.signal.aborted ||
+          historyRequestSeqRef.current !== seq ||
+          activeWorkspaceIdRef.current !== targetWsId
+        ) {
+          return;
+        }
+        if (!listRes.ok) {
+          const classified = classifySnapshotListHttpError(listRes.status);
+          if (!append) {
+            setHistorySummaries([]);
+            setHistoryListState(classified.state);
+          }
+          setHistoryListError(classified.messageDe);
+          setSnapshotStatus(classified.messageDe);
+          return;
+        }
+        const listData = (await listRes.json()) as WorkspaceSnapshotListResponse;
+        if (
+          controller.signal.aborted ||
+          historyRequestSeqRef.current !== seq ||
+          activeWorkspaceIdRef.current !== targetWsId
+        ) {
+          return;
+        }
+        const mapped = listData.snapshots.map(mapWorkspaceSnapshotSummary);
+        setHistorySummaries((prev) => {
+          if (!append) {
+            return mapped;
+          }
+          const seen = new Set(prev.map((item) => item.id));
+          return [...prev, ...mapped.filter((item) => !seen.has(item.id))];
+        });
+        setHistoryHasMore(listData.hasMore === true);
+        setHistoryNextBeforeSeq(listData.nextBeforeSeq ?? null);
+        setHistoryListState("ready");
+        setHistoryListError(null);
+      } catch (err: unknown) {
+        if (
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError") ||
+          historyRequestSeqRef.current !== seq ||
+          activeWorkspaceIdRef.current !== targetWsId
+        ) {
+          return;
+        }
+        const messageDe =
+          "Verlauf konnte wegen eines Netzwerkfehlers nicht geladen werden. Bitte erneut versuchen.";
+        if (!append) {
+          setHistoryListState("error");
+        }
+        setHistoryListError(messageDe);
+        setSnapshotStatus(messageDe);
+      } finally {
+        if (append) {
+          setHistoryLoadingMore(false);
+        }
+      }
+    },
+    [apiFetch],
+  );
+
   const handleOpenHistory = useCallback(async () => {
     if (activeWorkspace === null) {
       setSnapshotStatus("Bitte zuerst eine Aufgabe öffnen.");
       return;
     }
     const targetWsId = activeWorkspace.id;
-    const seq = ++historyRequestSeqRef.current;
     setHistoryModalOpen(true);
-    try {
-      await saveEngine.flushAll().catch(() => {});
-      if (historyRequestSeqRef.current !== seq || activeWorkspaceIdRef.current !== targetWsId) {
-        return;
-      }
-      const listRes = await apiFetch(
-        `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(targetWsId)}/snapshots`,
-      );
-      if (historyRequestSeqRef.current !== seq || activeWorkspaceIdRef.current !== targetWsId) {
-        return;
-      }
-      if (!listRes.ok) {
-        setHistoryEntries([]);
-        setSnapshotStatus(`Verlauf konnte nicht geladen werden (HTTP ${listRes.status}).`);
-        return;
-      }
-      const listData = (await listRes.json()) as WorkspaceSnapshotListResponse;
-      if (historyRequestSeqRef.current !== seq || activeWorkspaceIdRef.current !== targetWsId) {
-        return;
-      }
-      const summaries = listData.snapshots.slice(0, 20);
-      const details = await Promise.all(
-        summaries.map(async (summary): Promise<SnapshotHistoryEntry | null> => {
-          try {
-            const detailRes = await apiFetch(
-              `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(targetWsId)}/snapshots/${encodeURIComponent(summary.id)}`,
-            );
-            if (!detailRes.ok) {
-              return null;
-            }
-            const detail = (await detailRes.json()) as WorkspaceSnapshotDetailResponse;
-            const fileMap: Record<string, string> = {};
-            for (const f of detail.files) {
-              fileMap[f.path] = f.content;
-            }
-            return {
-              oid: detail.snapshot.id,
-              createdAt: detail.snapshot.createdAt,
-              refKind: mapSnapshotRefKind(detail.snapshot.kind),
-              labelDe: detail.snapshot.label,
-              files: fileMap,
-            };
-          } catch {
-            return null;
-          }
-        }),
-      );
-      if (historyRequestSeqRef.current === seq && activeWorkspaceIdRef.current === targetWsId) {
-        setHistoryEntries(
-          details.filter((entry): entry is SnapshotHistoryEntry => entry !== null),
-        );
-      }
-    } catch {
-      if (historyRequestSeqRef.current === seq && activeWorkspaceIdRef.current === targetWsId) {
-        setSnapshotStatus("Verlauf konnte nicht geladen werden.");
-      }
+    setHistoryListState("loading");
+    setHistoryListError(null);
+    await saveEngine.flushAll().catch(() => {});
+    if (activeWorkspaceIdRef.current !== targetWsId) {
+      return;
     }
-  }, [activeWorkspace, apiFetch, saveEngine]);
+    await loadHistoryPage(targetWsId, { append: false });
+  }, [activeWorkspace, loadHistoryPage, saveEngine]);
+
+  const handleRetryHistoryList = useCallback(() => {
+    if (activeWorkspace === null) {
+      return;
+    }
+    void loadHistoryPage(activeWorkspace.id, { append: false });
+  }, [activeWorkspace, loadHistoryPage]);
+
+  const handleLoadMoreHistory = useCallback(async () => {
+    if (
+      activeWorkspace === null ||
+      historyLoadingMore ||
+      !historyHasMore ||
+      historyNextBeforeSeq === null
+    ) {
+      return;
+    }
+    await loadHistoryPage(activeWorkspace.id, {
+      beforeSeq: historyNextBeforeSeq,
+      append: true,
+    });
+  }, [activeWorkspace, historyHasMore, historyLoadingMore, historyNextBeforeSeq, loadHistoryPage]);
+
+  const handleLoadSnapshotDetail = useCallback(
+    async (snapshotId: string): Promise<Readonly<Record<string, string>>> => {
+      const targetWsId = activeWorkspaceIdRef.current;
+      if (targetWsId === null) {
+        throw new Error("Kein aktiver Arbeitsbereich.");
+      }
+      historyDetailAbortRef.current?.abort();
+      const controller = new AbortController();
+      historyDetailAbortRef.current = controller;
+
+      const detailRes = await apiFetch(
+        `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(targetWsId)}/snapshots/${encodeURIComponent(snapshotId)}`,
+        { signal: controller.signal },
+      );
+      if (activeWorkspaceIdRef.current !== targetWsId) {
+        throw new Error("Arbeitsbereich gewechselt.");
+      }
+      if (!detailRes.ok) {
+        if (detailRes.status === 403) {
+          throw new Error("Keine Berechtigung für diesen Stand (HTTP 403).");
+        }
+        throw new Error(`Stand-Details konnten nicht geladen werden (HTTP ${detailRes.status}).`);
+      }
+      const detail = (await detailRes.json()) as WorkspaceSnapshotDetailResponse;
+      const fileMap: Record<string, string> = {};
+      for (const f of detail.files) {
+        fileMap[f.path] = f.content;
+      }
+      return fileMap;
+    },
+    [apiFetch],
+  );
 
   const handleRestoreSnapshot = useCallback(
-    async (snapshotOid: string) => {
+    async (snapshotIdOrOid: string) => {
       if (activeWorkspace === null || historyRestoring) {
         return;
       }
       const targetWsId = activeWorkspace.id;
+      const resolvedId =
+        historySummaries.find(
+          (s) => s.id === snapshotIdOrOid || s.oid === snapshotIdOrOid,
+        )?.id ?? snapshotIdOrOid;
       setHistoryRestoring(true);
       try {
         await saveEngine.flushAll().catch(() => {});
@@ -2924,7 +3441,7 @@ function IdeApp() {
           return;
         }
         const res = await apiFetch(
-          `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(targetWsId)}/snapshots/${encodeURIComponent(snapshotOid)}/restore`,
+          `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(targetWsId)}/snapshots/${encodeURIComponent(resolvedId)}/restore`,
           { method: "POST" },
         );
         if (activeWorkspaceIdRef.current !== targetWsId) {
@@ -2953,33 +3470,150 @@ function IdeApp() {
         setHistoryRestoring(false);
       }
     },
-    [activeFilePath, activeWorkspace, apiFetch, applyLoadedWorkspace, historyRestoring, saveEngine],
+    [
+      activeFilePath,
+      activeWorkspace,
+      apiFetch,
+      applyLoadedWorkspace,
+      historyRestoring,
+      historySummaries,
+      saveEngine,
+    ],
   );
 
-  const handleCreateSnapshot = useCallback(async () => {
-    if (activeWorkspace === null) {
-      setSnapshotStatus("Bitte zuerst eine Aufgabe öffnen.");
-      return;
-    }
-    await saveEngine.flushAll();
-    const res = await apiFetch(
-      `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(activeWorkspace.id)}/snapshots`,
-      {
-        method: "POST",
-        body: JSON.stringify({
-          message: "Manueller Snapshot",
-          reason: "manual",
-        }),
-      },
-    );
-    if (!res.ok) {
-      setSnapshotStatus(`Snapshot fehlgeschlagen (HTTP ${res.status})`);
-      return;
-    }
-    const created = (await res.json()) as { oid: string };
-    setSnapshotStatus(`Snapshot gespeichert (${created.oid.slice(0, 7)})`);
-    setConsoleOutput(`Manueller Snapshot erstellt: ${created.oid}`);
-  }, [activeWorkspace, apiFetch, saveEngine]);
+  const handleRestoreSnapshotFile = useCallback(
+    async (
+      snapshotIdOrOid: string,
+      filePath: string,
+      mode: SnapshotFileRestoreMode,
+      targetPath?: string,
+    ) => {
+      if (activeWorkspace === null || historyRestoring) {
+        return;
+      }
+      const targetWsId = activeWorkspace.id;
+      const resolvedId =
+        historySummaries.find(
+          (s) => s.id === snapshotIdOrOid || s.oid === snapshotIdOrOid,
+        )?.id ?? snapshotIdOrOid;
+      setHistoryRestoring(true);
+      try {
+        await saveEngine.flushAll().catch(() => {});
+        if (activeWorkspaceIdRef.current !== targetWsId) {
+          return;
+        }
+        const res = await apiFetch(
+          `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(targetWsId)}/snapshots/${encodeURIComponent(resolvedId)}/restore`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              filePath,
+              mode,
+              ...(targetPath !== undefined ? { targetPath } : {}),
+            }),
+          },
+        );
+        if (activeWorkspaceIdRef.current !== targetWsId) {
+          return;
+        }
+        if (!res.ok) {
+          if (res.status === 423) {
+            setSaveState("exam_frozen");
+          }
+          setSnapshotStatus(
+            mode === "copy"
+              ? `Kopie konnte nicht erstellt werden (HTTP ${res.status}).`
+              : `Datei konnte nicht wiederhergestellt werden (HTTP ${res.status}).`,
+          );
+          return;
+        }
+        const data = (await res.json()) as WorkspaceSnapshotRestoreResponse;
+        if (activeWorkspaceIdRef.current !== targetWsId) {
+          return;
+        }
+        const nextFocusPath = data.restoredFilePath ?? filePath;
+        const actionMsg =
+          mode === "copy"
+            ? `Datei als Kopie „${nextFocusPath}“ übernommen (Sicherung: ${data.safetySnapshotId.slice(0, 7)}).`
+            : `Datei „${nextFocusPath}“ aus Stand ${data.restoredSnapshotId.slice(0, 7)} wiederhergestellt (Sicherung: ${data.safetySnapshotId.slice(0, 7)}).`;
+        applyLoadedWorkspace(data.workspace, actionMsg, nextFocusPath);
+        setSnapshotStatus(
+          mode === "copy"
+            ? `Kopie angelegt (${nextFocusPath})`
+            : `Datei wiederhergestellt (${nextFocusPath})`,
+        );
+      } catch {
+        setSnapshotStatus("Einzeldatei-Wiederherstellung fehlgeschlagen.");
+      } finally {
+        setHistoryRestoring(false);
+      }
+    },
+    [
+      activeWorkspace,
+      apiFetch,
+      applyLoadedWorkspace,
+      historyRestoring,
+      historySummaries,
+      saveEngine,
+    ],
+  );
+
+  const handleCreateSnapshot = useCallback(
+    async (label?: string) => {
+      if (activeWorkspace === null || historyCreatingSnapshot) {
+        if (activeWorkspace === null) {
+          setSnapshotStatus("Bitte zuerst eine Aufgabe öffnen.");
+        }
+        return;
+      }
+      const targetWsId = activeWorkspace.id;
+      setHistoryCreatingSnapshot(true);
+      try {
+        await saveEngine.flushAll();
+        if (activeWorkspaceIdRef.current !== targetWsId) {
+          return;
+        }
+        const trimmedLabel = label?.trim();
+        const res = await apiFetch(
+          `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(targetWsId)}/snapshots`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              ...(trimmedLabel !== undefined && trimmedLabel.length > 0
+                ? { label: trimmedLabel, message: trimmedLabel }
+                : { message: "Manueller Snapshot" }),
+              reason: "manual",
+            }),
+          },
+        );
+        if (activeWorkspaceIdRef.current !== targetWsId) {
+          return;
+        }
+        if (!res.ok) {
+          if (res.status === 423) {
+            setSaveState("exam_frozen");
+          }
+          setSnapshotStatus(`Snapshot fehlgeschlagen (HTTP ${res.status})`);
+          return;
+        }
+        const created = (await res.json()) as { oid: string };
+        const labelSuffix =
+          trimmedLabel !== undefined && trimmedLabel.length > 0
+            ? ` „${trimmedLabel}“`
+            : "";
+        setSnapshotStatus(`Stand${labelSuffix} gespeichert (${created.oid.slice(0, 7)})`);
+        setConsoleOutput(`Manueller Snapshot erstellt${labelSuffix}: ${created.oid}`);
+        if (historyModalOpen) {
+          await loadHistoryPage(targetWsId, { append: false });
+        }
+      } catch {
+        setSnapshotStatus("Snapshot fehlgeschlagen.");
+      } finally {
+        setHistoryCreatingSnapshot(false);
+      }
+    },
+    [activeWorkspace, apiFetch, historyCreatingSnapshot, historyModalOpen, loadHistoryPage, saveEngine],
+  );
 
   const handleRun = useCallback(() => {
     const lineCount = source.split("\n").length;
@@ -3210,7 +3844,7 @@ function IdeApp() {
     setActiveFileId(null);
     setGuestJavaFiles([{ id: 1, path: "Main.java", content: DEFAULT_JAVA_SOURCE }]);
     setHistoryModalOpen(false);
-    setHistoryEntries([]);
+    setHistorySummaries([]);
     setModuleKind("java");
     setActiveFilePath("Main.java");
     setSource(DEFAULT_JAVA_SOURCE);
@@ -3278,7 +3912,7 @@ function IdeApp() {
     setActiveFileId(null);
     setGuestJavaFiles([{ id: 1, path: "Main.java", content: DEFAULT_JAVA_SOURCE }]);
     setHistoryModalOpen(false);
-    setHistoryEntries([]);
+    setHistorySummaries([]);
     setPrimmPhase("predict");
     setPrimmPrediction("");
     setPrimmSavedPrediction(null);
@@ -3333,11 +3967,46 @@ function IdeApp() {
   const hasOpenModal =
     bugModalOpen ||
     historyModalOpen ||
+    projectSearchOpen ||
     practiceOpen ||
     resetDraftConfirmOpen ||
     pendingParsonsHandoff !== null;
   const effectiveEditorFilePath =
     moduleKind === "web" ? webActiveFilePath : activeFilePath;
+
+  const handleOpenProjectSearch = useCallback(() => {
+    setProjectSearchOpen(true);
+  }, []);
+
+  // Global Mod-Shift-F shortcut for project-wide Search & Replace (#120).
+  useEffect(() => {
+    if (!isWorkbenchVisible || typeof document === "undefined") {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        event.shiftKey &&
+        !event.altKey &&
+        event.key.toLowerCase() === "f"
+      ) {
+        event.preventDefault();
+        setProjectSearchOpen(true);
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [isWorkbenchVisible]);
+
+  // Abort any in-flight history requests on unmount (#125).
+  useEffect(() => {
+    return () => {
+      historyListAbortRef.current?.abort();
+      historyDetailAbortRef.current?.abort();
+    };
+  }, []);
 
   const handleManualSave = useCallback(async () => {
     if (activeWorkspace === null || activeWorkspace.frozen) {
@@ -3805,7 +4474,7 @@ function IdeApp() {
           setWorkspaceFiles([]);
           setActiveFileId(null);
           setHistoryModalOpen(false);
-          setHistoryEntries([]);
+          setHistorySummaries([]);
           resetGradeState();
           setSaveState("idle");
         }
@@ -3980,7 +4649,7 @@ function IdeApp() {
                   value={primmPrediction}
                   onInput={(e) => setPrimmPrediction(e.currentTarget.value)}
                   class="oide-toolbar-input"
-                  style={{ minHeight: "38px", padding: "0 10px" }}
+                  style={{ minHeight: "var(--oide-touch-min, 44px)", padding: "0 10px" }}
                 />
               </label>
 
@@ -4216,12 +4885,37 @@ function IdeApp() {
     return PRACTICE_LOADING_FALLBACK_MARKDOWN;
   }, [activeWorkspace, moduleKind, practiceCatalog, profile]);
 
+  const taskSteps = useMemo(() => extractTaskSteps(taskMarkdown), [taskMarkdown]);
+
+  const handleJumpToPinnedTaskStep = useCallback((_step: TaskStep) => {
+    setActiveDrawerViewId("task");
+    if (typeof document !== "undefined") {
+      if (typeof window !== "undefined" && window.innerWidth < 840) {
+        const mobileTaskBtn = document.querySelector<HTMLButtonElement>(
+          '.oide-mobile-nav button[aria-label="Aufgabe"]',
+        );
+        mobileTaskBtn?.click();
+      } else {
+        const taskTabBtn = Array.from(
+          document.querySelectorAll<HTMLButtonElement>('.oide-zone-d [role="tab"]'),
+        ).find((btn) => btn.textContent?.trim() === "Aufgabe");
+        taskTabBtn?.click();
+      }
+    }
+  }, []);
+
   const taskInspectorTab: WorkbenchInspectorTab = useMemo(
     () => ({
       id: "task",
       labelDe: "Aufgabe",
       render: () => (
         <div class="oide-stack" style={{ gap: "10px" }}>
+          <TaskStepPinBar
+            steps={taskSteps}
+            pinnedStepId={pinnedTaskStepId}
+            onSelectStep={setPinnedTaskStepId}
+            placement="panel"
+          />
           {activeWorkspace === null &&
           practiceCatalog === null &&
           practiceCatalogError !== null ? (
@@ -4258,7 +4952,7 @@ function IdeApp() {
         </div>
       ),
     }),
-    [activeWorkspace, practiceCatalog, practiceCatalogError, taskMarkdown],
+    [activeWorkspace, pinnedTaskStepId, practiceCatalog, practiceCatalogError, taskMarkdown, taskSteps],
   );
 
   const isGuestUser = principal === null;
@@ -4344,6 +5038,27 @@ function IdeApp() {
         });
       });
   }, [moduleKind]);
+
+  const workspaceSessionKey = activeWorkspace?.id ?? `free:${moduleKind}`;
+
+  const handleEditorReady = useCallback((api: CodeEditorApi) => {
+    editorApiRef.current = api;
+  }, []);
+
+  const handleWebEditorReady = useCallback((api: CodeEditorApi) => {
+    editorApiRef.current = api;
+    if (typeof document !== "undefined") {
+      requestAnimationFrame(() => {
+        const cmContent = document.querySelector(".cm-editor .cm-content");
+        const detected = extractWebActiveFilePathFromAriaLabel(
+          cmContent?.getAttribute("aria-label"),
+        );
+        if (detected !== null) {
+          setWebActiveFilePath(detected);
+        }
+      });
+    }
+  }, []);
 
   const moduleInspectorTabs: readonly WorkbenchInspectorTab[] = useMemo(
     () => (isExamMode ? [taskInspectorTab] : [taskInspectorTab, practiceInspectorTab]),
@@ -4457,6 +5172,7 @@ function IdeApp() {
           <SqlView
             value={source}
             theme={theme}
+            sessionKey={workspaceSessionKey}
             readOnly={activeWorkspace?.frozen === true}
             examMode={isExamMode}
             isGuest={isGuestUser}
@@ -4467,9 +5183,7 @@ function IdeApp() {
             {...(editorCollabConfig !== undefined ? { collab: editorCollabConfig } : {})}
             onChange={handleContentChange}
             onExecute={handleExecuteSql}
-            onEditorReady={(api) => {
-              editorApiRef.current = api;
-            }}
+            onEditorReady={handleEditorReady}
             {...(ctx.registerSecondarySlot !== undefined
               ? { onSecondarySlotChange: ctx.registerSecondarySlot }
               : {})}
@@ -4536,20 +5250,7 @@ function IdeApp() {
             wordWrap={editorWordWrap}
             tabSize={editorTabSize}
             onChange={handleContentChange}
-            onEditorReady={(api) => {
-              editorApiRef.current = api;
-              if (typeof document !== "undefined") {
-                requestAnimationFrame(() => {
-                  const cmContent = document.querySelector(".cm-editor .cm-content");
-                  const detected = extractWebActiveFilePathFromAriaLabel(
-                    cmContent?.getAttribute("aria-label"),
-                  );
-                  if (detected !== null) {
-                    setWebActiveFilePath(detected);
-                  }
-                });
-              }
-            }}
+            onEditorReady={handleWebEditorReady}
             {...(ctx.registerSecondarySlot !== undefined
               ? { onSecondarySlotChange: ctx.registerSecondarySlot }
               : {})}
@@ -4569,6 +5270,7 @@ function IdeApp() {
           <PythonView
             value={source}
             theme={theme}
+            sessionKey={workspaceSessionKey}
             readOnly={activeWorkspace?.frozen === true}
             showVmMetrics={config.showVmMetrics}
             examMode={isExamMode}
@@ -4577,9 +5279,7 @@ function IdeApp() {
             tabSize={editorTabSize}
             {...(editorCollabConfig !== undefined ? { collab: editorCollabConfig } : {})}
             onChange={handleContentChange}
-            onEditorReady={(api) => {
-              editorApiRef.current = api;
-            }}
+            onEditorReady={handleEditorReady}
             {...(ctx.registerSecondarySlot !== undefined
               ? { onSecondarySlotChange: ctx.registerSecondarySlot }
               : {})}
@@ -4599,6 +5299,7 @@ function IdeApp() {
           value={source}
           theme={theme}
           profile={profile}
+          sessionKey={workspaceSessionKey}
           readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
           showVmMetrics={config.showVmMetrics}
           examMode={isExamMode}
@@ -4607,9 +5308,7 @@ function IdeApp() {
           tabSize={editorTabSize}
           {...(editorCollabConfig !== undefined ? { collab: editorCollabConfig } : {})}
           onChange={handleContentChange}
-          onEditorReady={(api) => {
-            editorApiRef.current = api;
-          }}
+          onEditorReady={handleEditorReady}
           projectFiles={javaProjectFiles}
           activeFilePath={activeFilePath}
           onSelectFile={handleSelectJavaFile}
@@ -4637,11 +5336,13 @@ function IdeApp() {
     handleContentChange,
     handleCreateJavaFile,
     handleDeleteJavaFile,
+    handleEditorReady,
     handleExecuteSql,
     handleRenameJavaFile,
     handleRequestLogin,
     handleRetryWorkshopLoad,
     handleSelectJavaFile,
+    handleWebEditorReady,
     isExamMode,
     isGuestUser,
     javaProjectFiles,
@@ -4655,6 +5356,7 @@ function IdeApp() {
     taskInspectorTab,
     theme,
     workshopLoadError,
+    workspaceSessionKey,
   ]);
 
   const envSummary: EnvSummary = useMemo(
@@ -4681,6 +5383,169 @@ function IdeApp() {
       displayName: principal.displayName,
     };
   }, [principal]);
+
+  const searchableProjectFiles: readonly SearchableProjectFile[] = useMemo(
+    () =>
+      buildSearchableProjectFiles({
+        moduleKind,
+        source,
+        activeFilePath,
+        activeFileId: activeFile?.id ?? null,
+        workspaceFiles,
+        guestJavaFiles,
+        isWorkspaceFrozen: activeWorkspace?.frozen === true,
+      }),
+    [
+      activeFile?.id,
+      activeFilePath,
+      activeWorkspace?.frozen,
+      guestJavaFiles,
+      moduleKind,
+      source,
+      workspaceFiles,
+    ],
+  );
+
+  const canReplaceInProjectSearch =
+    !isActiveEditorReadOnly && !isExamMode && activeWorkspace?.frozen !== true;
+
+  const handleSelectProjectFile = useCallback(
+    (targetPath: string) => {
+      if (moduleKind === "web") {
+        if (typeof document !== "undefined") {
+          const tabs = Array.from(
+            document.querySelectorAll<HTMLButtonElement>(
+              '[role="tablist"][aria-label="Projektdateien"] button[role="tab"]',
+            ),
+          );
+          const matchingTab = tabs.find((btn) => btn.textContent?.trim() === targetPath);
+          matchingTab?.click();
+        }
+        setWebActiveFilePath(targetPath);
+        return;
+      }
+      if (moduleKind === "java" || workspaceFiles.length > 0) {
+        handleSelectJavaFile(targetPath);
+      }
+    },
+    [handleSelectJavaFile, moduleKind, workspaceFiles.length],
+  );
+
+  const handleJumpToProjectSearchMatch = useCallback(
+    (match: ProjectSearchMatch) => {
+      if (moduleKind === "web") {
+        if (match.path !== webActiveFilePath) {
+          handleSelectProjectFile(match.path);
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+              editorApiRef.current?.jumpToPosition(match.line, match.column, { focus: true });
+            });
+          });
+          return;
+        }
+        editorApiRef.current?.jumpToPosition(match.line, match.column, { focus: true });
+        return;
+      }
+      if (match.path !== activeFilePath) {
+        pendingDiagnosticJumpRef.current = {
+          path: match.path,
+          line: match.line,
+          column: match.column,
+        };
+        handleSelectProjectFile(match.path);
+        return;
+      }
+      editorApiRef.current?.jumpToPosition(match.line, match.column, { focus: true });
+    },
+    [activeFilePath, handleSelectProjectFile, moduleKind, webActiveFilePath],
+  );
+
+  const handleApplyProjectSearchFiles = useCallback(
+    (
+      nextFiles: readonly SearchableProjectFile[],
+      _meta: { readonly kind: "replace" | "undo"; readonly execution?: ProjectReplaceExecution },
+    ) => {
+      if (!canReplaceInProjectSearch) {
+        return;
+      }
+      if (moduleKind === "web") {
+        const nextWebSource = applyUpdatedWebProjectFiles(sourceRef.current, nextFiles);
+        if (nextWebSource !== null) {
+          handleContentChange(nextWebSource);
+        }
+        return;
+      }
+      const nextByPath = new Map<string, SearchableProjectFile>();
+      for (const f of nextFiles) {
+        nextByPath.set(f.path, f);
+      }
+      if (activeWorkspace !== null && workspaceFiles.length > 0) {
+        let nextActiveContent: string | null = null;
+        const updatedWorkspaceFiles = workspaceFiles.map((wf) => {
+          if (wf.readOnly === true) {
+            return wf;
+          }
+          const updated = nextByPath.get(wf.path);
+          if (updated === undefined || updated.isLocked === true || updated.readOnly === true) {
+            return wf;
+          }
+          const currentContent = wf.id === activeFile?.id ? sourceRef.current : wf.content;
+          if (updated.content === currentContent) {
+            return wf;
+          }
+          if (wf.id === activeFile?.id) {
+            nextActiveContent = updated.content;
+          } else {
+            saveEngine.markDirty(activeWorkspace.id, wf.id, updated.content);
+          }
+          return { ...wf, content: updated.content };
+        });
+        setWorkspaceFiles(updatedWorkspaceFiles);
+        if (nextActiveContent !== null) {
+          handleContentChange(nextActiveContent);
+        } else {
+          setSaveState("saving");
+        }
+        return;
+      }
+      if (moduleKind === "java") {
+        let nextActiveContent = sourceRef.current;
+        const nextGuestFiles = guestJavaFilesRef.current.map((gf) => {
+          if (gf.isLocked === true) {
+            return gf;
+          }
+          const updated = nextByPath.get(gf.path);
+          if (updated === undefined || updated.isLocked === true || updated.readOnly === true) {
+            return gf;
+          }
+          if (gf.path === activeFilePath) {
+            nextActiveContent = updated.content;
+          }
+          return { ...gf, content: updated.content };
+        });
+        setGuestJavaFiles(nextGuestFiles);
+        setSource(nextActiveContent);
+        setBeamerOptOut(hasModuleOptOut("java", nextActiveContent));
+        saveFreeDraft("java", nextActiveContent, nextGuestFiles, activeFilePath);
+        return;
+      }
+      const single = nextByPath.get(activeFilePath);
+      if (single !== undefined && single.isLocked !== true && single.readOnly !== true) {
+        handleContentChange(single.content);
+      }
+    },
+    [
+      activeFile?.id,
+      activeFilePath,
+      activeWorkspace,
+      canReplaceInProjectSearch,
+      handleContentChange,
+      moduleKind,
+      saveEngine,
+      saveFreeDraft,
+      workspaceFiles,
+    ],
+  );
 
   const drawerContent = (
     <div class="oide-stack" style={{ gap: "14px" }}>
@@ -4899,16 +5764,100 @@ function IdeApp() {
           </button>
         </section>
       ) : null}
-
-      {activeWorkspace !== null ? (
-        <section
-          aria-label="Aktuelle Aufgabenstellung"
-          style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "10px" }}
-        >
-          <SafeMarkdown markdown={taskMarkdown} />
-        </section>
-      ) : null}
     </div>
+  );
+
+  const drawerViews: readonly WorkbenchDrawerView[] = useMemo(
+    () => [
+      {
+        id: "courses",
+        labelDe: "Kurse",
+        render: () => drawerContent,
+      },
+      {
+        id: "task",
+        labelDe: "Aufgabe",
+        render: () => taskInspectorTab.render(),
+      },
+      {
+        id: "files",
+        labelDe: "Projektdateien",
+        render: () => (
+          <div class="oide-stack" style={{ gap: "10px" }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px" }}>
+              <strong style={{ fontSize: "13px" }}>
+                Dateien ({searchableProjectFiles.length})
+              </strong>
+              <button
+                type="button"
+                class="oide-btn oide-btn--compact"
+                onClick={handleOpenProjectSearch}
+              >
+                Im Projekt suchen
+              </button>
+            </div>
+            {searchableProjectFiles.length === 0 ? (
+              <p style={{ margin: 0, fontSize: "12.5px", color: "var(--oide-fg-muted)" }}>
+                Keine Projektdateien verfügbar.
+              </p>
+            ) : (
+              <ul
+                style={{
+                  listStyle: "none",
+                  padding: 0,
+                  margin: 0,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "4px",
+                }}
+              >
+                {searchableProjectFiles.map((file) => {
+                  const isCurrent = file.path === effectiveEditorFilePath;
+                  return (
+                    <li key={file.path}>
+                      <button
+                        type="button"
+                        class={`oide-btn oide-btn--compact${isCurrent ? " oide-btn--primary" : ""}`}
+                        style={{
+                          width: "100%",
+                          justifyContent: "space-between",
+                          minHeight: "var(--oide-touch-min, 44px)",
+                        }}
+                        aria-current={isCurrent ? "page" : undefined}
+                        onClick={() => handleSelectProjectFile(file.path)}
+                      >
+                        <span
+                          class="oide-code"
+                          style={{
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                            fontSize: "12.5px",
+                          }}
+                        >
+                          {file.path}
+                        </span>
+                        {file.isLocked === true ? (
+                          <span class="oide-status-pill oide-status-pill--idle">Gesperrt</span>
+                        ) : null}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        ),
+      },
+    ],
+    [
+      drawerContent,
+      effectiveEditorFilePath,
+      handleOpenProjectSearch,
+      handleSelectProjectFile,
+      searchableProjectFiles,
+      taskInspectorTab,
+    ],
   );
 
   const overflowMenuFooter = (
@@ -4996,6 +5945,33 @@ function IdeApp() {
   );
 
   const paletteCommands: readonly CommandPaletteItem[] = useMemo(() => {
+    const fileItems: CommandPaletteItem[] = searchableProjectFiles.map((file) => ({
+      id: `open-file-${file.path}`,
+      labelDe: file.path,
+      group: "file" as const,
+      descriptionDe:
+        file.path === effectiveEditorFilePath
+          ? "Aktive Datei"
+          : file.isLocked === true
+            ? "Gesperrte Projektdatei"
+            : `Projektdatei (${WORKSHOP_TITLES_DE[moduleKind]})`,
+      keywords: [file.path, "datei", "file", moduleKind],
+      onSelect: () => handleSelectProjectFile(file.path),
+    }));
+
+    const taskItems: CommandPaletteItem[] =
+      !isExamMode && principal !== null
+        ? assignments.map((a) => ({
+            id: `open-assignment-${a.id}`,
+            labelDe: a.title,
+            group: "task" as const,
+            descriptionDe: `Aufgabe (${WORKSHOP_TITLES_DE[a.moduleKind]})`,
+            keywords: [a.title, a.slug, a.moduleKind, "aufgabe", "task"],
+            hideInExam: true,
+            onSelect: () => void handleOpenAssignment(a),
+          }))
+        : [];
+
     const workshopItems: CommandPaletteItem[] = (
       [
         { kind: "java", label: "Werkstatt: Java 21", keywords: ["java", "oop", "abi", "sek2"] },
@@ -5039,6 +6015,17 @@ function IdeApp() {
     }));
 
     return [
+      ...fileItems,
+      ...taskItems,
+      {
+        id: "open-project-search",
+        labelDe: "Im Projekt suchen & ersetzen",
+        group: "action",
+        descriptionDe: "Text in der aktuellen Datei oder im gesamten Projekt finden",
+        shortcut: "⇧⌘F",
+        keywords: ["suchen", "ersetzen", "search", "replace", "projekt", "find", "code"],
+        onSelect: handleOpenProjectSearch,
+      },
       {
         id: "go-home",
         labelDe: "Zur Startseite wechseln",
@@ -5133,21 +6120,29 @@ function IdeApp() {
     ];
   }, [
     activeWorkspace,
+    assignments,
     beamerOptOut,
     canUseCollab,
     collabBusy,
     collabSession,
     editorWordWrap,
+    effectiveEditorFilePath,
     glossaryOpen,
     handleCreateSnapshot,
     handleJoinCollab,
     handleLeaveCollab,
+    handleOpenAssignment,
     handleOpenHistory,
+    handleOpenProjectSearch,
     handleResetFreeWorkshopDraft,
+    handleSelectProjectFile,
     handleToggleBeamerOptOut,
     isExamMode,
+    moduleKind,
     navigateToRoute,
+    principal,
     schedulePreferencesSave,
+    searchableProjectFiles,
   ]);
 
   const currentFilesMap: Readonly<Record<string, string>> = useMemo(() => {
@@ -5433,12 +6428,29 @@ function IdeApp() {
         config={config}
         theme={theme}
         module={activeModule}
-        activeFilePath={activeFilePath}
+        activeFilePath={effectiveEditorFilePath}
         topBarActions={toolbarActions}
         commands={paletteCommands}
         overflowMenuFooter={overflowMenuFooter}
         isKeyboardOpen={viewport.isKeyboardOpen}
-        drawerContent={drawerContent}
+        layoutPreset={layoutPreset}
+        onLayoutPresetChange={setLayoutPreset}
+        showLayoutPresets={true}
+        drawerViews={drawerViews}
+        activeDrawerViewId={activeDrawerViewId}
+        onDrawerViewChange={setActiveDrawerViewId}
+        onOpenSearch={handleOpenProjectSearch}
+        pinnedTaskBar={
+          pinnedTaskStepId !== null ? (
+            <TaskStepPinBar
+              steps={taskSteps}
+              pinnedStepId={pinnedTaskStepId}
+              onSelectStep={setPinnedTaskStepId}
+              onJumpToStep={handleJumpToPinnedTaskStep}
+              placement="compact"
+            />
+          ) : undefined
+        }
         topBanner={
           hasTopBannerContent ? (
             <div
@@ -5564,10 +6576,8 @@ function IdeApp() {
                   aria-label="Partnerarbeit"
                   style={{
                     display: "flex",
-                    flexWrap: "wrap",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: "8px",
+                    flexDirection: "column",
+                    gap: "6px",
                     padding: "6px 12px",
                     borderBottom: "1px solid var(--oide-border)",
                     background: "var(--oide-surface-raised)",
@@ -5580,33 +6590,187 @@ function IdeApp() {
                       display: "flex",
                       flexWrap: "wrap",
                       alignItems: "center",
-                      gap: "6px",
+                      justifyContent: "space-between",
+                      gap: "8px",
                     }}
                   >
-                    <strong style={{ fontSize: "12.5px", marginRight: "2px" }}>
-                      Partnerarbeit
-                    </strong>
-                    <span style={{ color: "var(--oide-fg-muted)", fontSize: "12px" }}>
-                      ({collabRoleLabelDe(collabSession.role)} · {collabSession.participants.length})
-                    </span>
-                    <button
-                      type="button"
-                      class="oide-btn oide-btn--ghost oide-btn--compact"
-                      aria-expanded={collabDetailsExpanded}
-                      onClick={() => setCollabDetailsExpanded((prev) => !prev)}
+                    <div
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        gap: "6px",
+                      }}
                     >
-                      {collabDetailsExpanded ? "Weniger" : "Details"}
-                    </button>
-                    {collabDetailsExpanded
-                      ? collabSession.participants.map((p) => {
+                      <strong style={{ fontSize: "12.5px", marginRight: "2px" }}>
+                        Partnerarbeit
+                      </strong>
+                      {(() => {
+                        const activeWriter = resolveActiveDriverName(collabSession.participants);
+                        return activeWriter !== null ? (
+                          <span
+                            class="oide-status-pill oide-status-pill--accent"
+                            aria-label={`Aktuell schreibende Person: ${activeWriter}`}
+                          >
+                            ✎ Schreibt: {activeWriter}
+                          </span>
+                        ) : null;
+                      })()}
+                      <span
+                        class={`oide-status-pill ${
+                          collabSession.syncStatus === "synced"
+                            ? "oide-status-pill--ok"
+                            : collabSession.syncStatus === "reconnecting" ||
+                                collabSession.syncStatus === "disconnected"
+                              ? "oide-status-pill--error"
+                              : "oide-status-pill--idle"
+                        }`}
+                        role="status"
+                        aria-live="polite"
+                      >
+                        {collabSyncStatusLabelDe(collabSession.syncStatus)}
+                      </span>
+                      <span style={{ color: "var(--oide-fg-muted)", fontSize: "12px" }}>
+                        (Du: {collabRoleLabelDe(collabSession.role)} · {collabSession.participants.length})
+                      </span>
+                      {collabSession.role === "navigator" &&
+                      collabSession.pendingHandover?.requesterUserId !== principal?.userId ? (
+                        <button
+                          type="button"
+                          class="oide-btn oide-btn--compact"
+                          style={{ minHeight: "var(--oide-touch-min, 44px)" }}
+                          disabled={collabHandoverBusy}
+                          onClick={() => void handleRequestCollabHandover()}
+                        >
+                          Übernehmen anfragen
+                        </button>
+                      ) : null}
+                      {collabSession.role === "navigator" &&
+                      collabSession.pendingHandover?.requesterUserId === principal?.userId ? (
+                        <span class="oide-status-pill oide-status-pill--idle" role="status">
+                          Übergabe angefragt…
+                        </span>
+                      ) : null}
+                      {collabFollowState.returnLocation !== null ? (
+                        <button
+                          type="button"
+                          class="oide-btn oide-btn--compact"
+                          style={{ minHeight: "var(--oide-touch-min, 44px)" }}
+                          onClick={handleReturnToOwnLocation}
+                        >
+                          Zurück zu meinem Ort
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        class="oide-btn oide-btn--ghost oide-btn--compact"
+                        style={{ minHeight: "var(--oide-touch-min, 44px)" }}
+                        aria-expanded={collabDetailsExpanded}
+                        onClick={() => setCollabDetailsExpanded((prev) => !prev)}
+                      >
+                        {collabDetailsExpanded ? "Weniger" : "Details"}
+                      </button>
+                    </div>
+                    <div
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        gap: "6px",
+                        flexShrink: 0,
+                      }}
+                    >
+                      <button
+                        type="button"
+                        class="oide-btn oide-btn--compact"
+                        style={{ minHeight: "var(--oide-touch-min, 44px)" }}
+                        onClick={handleCopyCollabLink}
+                      >
+                        {collabLinkCopied ? "Link kopiert" : "Link kopieren"}
+                      </button>
+                      <button
+                        type="button"
+                        class="oide-btn oide-btn--compact"
+                        style={{ minHeight: "var(--oide-touch-min, 44px)" }}
+                        onClick={handleLeaveCollab}
+                      >
+                        Beenden
+                      </button>
+                    </div>
+                  </div>
+
+                  {collabSession.pendingHandover !== null &&
+                  principal !== null &&
+                  collabSession.pendingHandover.requesterUserId !== principal.userId &&
+                  (collabSession.role === "driver" || principal.schoolRole !== "student") ? (
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        gap: "8px",
+                        padding: "4px 8px",
+                        borderRadius: "var(--oide-radius-sm)",
+                        background: "var(--oide-warning-soft)",
+                        border: "1px solid var(--oide-border)",
+                      }}
+                    >
+                      <span>
+                        <strong>{collabSession.pendingHandover.requesterDisplayName}</strong> möchte
+                        die Tastatur übernehmen.
+                      </span>
+                      <button
+                        type="button"
+                        class="oide-btn oide-btn--primary oide-btn--compact"
+                        style={{ minHeight: "var(--oide-touch-min, 44px)" }}
+                        disabled={collabHandoverBusy}
+                        onClick={() => void handleRespondCollabHandover(true)}
+                      >
+                        Annehmen
+                      </button>
+                      <button
+                        type="button"
+                        class="oide-btn oide-btn--compact"
+                        style={{ minHeight: "var(--oide-touch-min, 44px)" }}
+                        disabled={collabHandoverBusy}
+                        onClick={() => void handleRespondCollabHandover(false)}
+                      >
+                        Ablehnen
+                      </button>
+                    </div>
+                  ) : null}
+
+                  {collabDetailsExpanded ? (
+                    <div
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: "6px",
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          flexWrap: "wrap",
+                          alignItems: "center",
+                          gap: "6px",
+                        }}
+                      >
+                        {collabSession.participants.map((p) => {
                           const dotColor = getCollabDotColor(p.colorSlot);
+                          const isSelf = principal !== null && p.userId === principal.userId;
+                          const partnerLoc = collabPartnerLocations[p.userId];
+                          const isFollowingThis =
+                            collabFollowState.mode === "following" &&
+                            collabFollowState.targetUserId === p.userId;
                           const canSwitchThisRole =
                             p.role !== "teacher_guest" &&
                             principal !== null &&
                             (principal.schoolRole !== "student" ||
                               collabSession.role === "driver" ||
-                              collabSession.participants[0]?.userId ===
-                                principal.userId);
+                              collabSession.participants[0]?.userId === principal.userId);
                           const nextRole: "driver" | "navigator" =
                             p.role === "driver" ? "navigator" : "driver";
                           return (
@@ -5614,10 +6778,11 @@ function IdeApp() {
                               key={p.userId}
                               style={{
                                 display: "inline-flex",
+                                flexWrap: "wrap",
                                 alignItems: "center",
                                 gap: "6px",
                                 padding: "2px 8px",
-                                borderRadius: "999px",
+                                borderRadius: "12px",
                                 border: "1px solid var(--oide-border)",
                                 background: "var(--oide-surface)",
                                 fontSize: "12px",
@@ -5633,7 +6798,10 @@ function IdeApp() {
                                   flexShrink: 0,
                                 }}
                               />
-                              <span>{p.displayName}</span>
+                              <span>
+                                {p.role === "driver" ? "✎ " : ""}
+                                {p.displayName}
+                              </span>
                               <span
                                 style={{
                                   color: "var(--oide-fg-muted)",
@@ -5642,14 +6810,53 @@ function IdeApp() {
                               >
                                 · {collabRoleLabelDe(p.role)}
                               </span>
+                              {!isSelf && partnerLoc !== undefined ? (
+                                <span
+                                  class="oide-code"
+                                  style={{
+                                    color: "var(--oide-fg-muted)",
+                                    fontSize: "11.5px",
+                                  }}
+                                >
+                                  {partnerLoc.filePath ?? activeFilePath}:Z.{partnerLoc.line ?? 1}
+                                </span>
+                              ) : null}
+                              {!isSelf && partnerLoc !== undefined ? (
+                                <button
+                                  type="button"
+                                  class="oide-btn oide-btn--ghost oide-btn--compact"
+                                  style={{
+                                    minHeight: "var(--oide-touch-min, 44px)",
+                                    fontSize: "11.5px",
+                                  }}
+                                  aria-label={`Zu ${p.displayName} hinspringen`}
+                                  onClick={() => handleJumpToPartner(p.userId)}
+                                >
+                                  Hinspringen
+                                </button>
+                              ) : null}
+                              {!isSelf ? (
+                                <button
+                                  type="button"
+                                  class={`oide-btn oide-btn--compact${isFollowingThis ? " oide-btn--primary" : " oide-btn--ghost"}`}
+                                  style={{
+                                    minHeight: "var(--oide-touch-min, 44px)",
+                                    fontSize: "11.5px",
+                                  }}
+                                  aria-pressed={isFollowingThis}
+                                  onClick={() => handleToggleFollowPartner(p.userId)}
+                                >
+                                  {isFollowingThis ? "Folgen beenden" : "Folgen"}
+                                </button>
+                              ) : null}
                               {canSwitchThisRole ? (
                                 <button
                                   type="button"
                                   class="oide-btn oide-btn--ghost oide-btn--compact"
                                   style={{
                                     padding: "2px 8px",
-                                    minHeight: "28px",
-                                    marginLeft: "4px",
+                                    minHeight: "var(--oide-touch-min, 44px)",
+                                    marginLeft: "2px",
                                     fontSize: "11.5px",
                                   }}
                                   aria-label={`${p.displayName} wechseln zu ${collabRoleLabelDe(nextRole)}`}
@@ -5662,32 +6869,49 @@ function IdeApp() {
                               ) : null}
                             </span>
                           );
-                        })
-                      : null}
-                  </div>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: "6px",
-                      flexShrink: 0,
-                    }}
-                  >
-                    <button
-                      type="button"
-                      class="oide-btn oide-btn--compact"
-                      onClick={handleCopyCollabLink}
-                    >
-                      {collabLinkCopied ? "Link kopiert" : "Link kopieren"}
-                    </button>
-                    <button
-                      type="button"
-                      class="oide-btn oide-btn--compact"
-                      onClick={handleLeaveCollab}
-                    >
-                      Beenden
-                    </button>
-                  </div>
+                        })}
+                      </div>
+
+                      <form
+                        style={{
+                          display: "flex",
+                          flexWrap: "wrap",
+                          alignItems: "center",
+                          gap: "6px",
+                        }}
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          void handleSaveCollabSessionNote(collabSessionNoteDraft);
+                        }}
+                      >
+                        <input
+                          type="text"
+                          class="oide-input"
+                          maxLength={COLLAB_SESSION_NOTE_MAX_LENGTH}
+                          aria-label="Sitzungsnotiz für Partnerarbeit"
+                          placeholder="Kurze Sitzungsnotiz zur nächsten Aufgabe (nur RAM)…"
+                          value={collabSessionNoteDraft}
+                          style={{
+                            flex: "1 1 200px",
+                            minWidth: "160px",
+                            minHeight: "var(--oide-touch-min, 44px)",
+                          }}
+                          onInput={(event) =>
+                            setCollabSessionNoteDraft(
+                              (event.currentTarget as HTMLInputElement).value,
+                            )
+                          }
+                        />
+                        <button
+                          type="submit"
+                          class="oide-btn oide-btn--compact"
+                          style={{ minHeight: "var(--oide-touch-min, 44px)" }}
+                        >
+                          Notiz setzen
+                        </button>
+                      </form>
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
             {collabNotice !== null ? (
@@ -6106,7 +7330,7 @@ function IdeApp() {
                           <button
                             type="button"
                             class="oide-btn oide-btn--ghost oide-btn--compact"
-                            style={{ padding: "0 6px", minHeight: "22px", fontSize: "12px" }}
+                            style={{ padding: "0 8px", minHeight: "var(--oide-touch-min, 44px)", fontSize: "12px" }}
                             onClick={() =>
                               handleJumpToGradeDiagnostic(diag.file, diag.line, diag.column)
                             }
@@ -6180,7 +7404,7 @@ function IdeApp() {
                   <button
                     type="button"
                     class="oide-btn oide-btn--ghost oide-btn--compact"
-                    style={{ padding: "0 6px", minHeight: "20px", fontSize: "11.5px" }}
+                    style={{ padding: "0 8px", minHeight: "var(--oide-touch-min, 44px)", fontSize: "11.5px" }}
                     onClick={() => void handleManualSave()}
                   >
                     Erneut speichern
@@ -6269,10 +7493,12 @@ function IdeApp() {
         onInsertSymbol={handleInsertEditorSymbol}
       />
 
-      <GlossaryDrawer
-        open={glossaryOpen}
-        onClose={() => setGlossaryOpen(false)}
-      />
+      {glossaryOpen && GlossaryDrawerComp !== null ? (
+        <GlossaryDrawerComp
+          open={glossaryOpen}
+          onClose={() => setGlossaryOpen(false)}
+        />
+      ) : null}
 
       <BugReportModal
         open={bugModalOpen}
@@ -6289,16 +7515,33 @@ function IdeApp() {
       {historyModalOpen && HistoryModalComp !== null ? (
         <HistoryModalComp
           open={historyModalOpen}
-          snapshots={historyEntries}
+          snapshots={[]}
+          summaries={historySummaries}
           currentFiles={currentFilesMap}
+          workspaceKey={activeWorkspace?.id ?? "none"}
           initialFilePath={activeFilePath}
           readOnly={isExamMode || activeWorkspace?.frozen === true}
           restoring={historyRestoring}
+          hasUnsavedChanges={
+            activeWorkspace !== null
+              ? saveEngine.hasPendingOrFailedChanges(activeWorkspace.id)
+              : false
+          }
+          listState={historyListState}
+          listError={historyListError}
+          hasMore={historyHasMore}
+          loadingMore={historyLoadingMore}
+          creatingSnapshot={historyCreatingSnapshot}
           theme={theme}
           profileId={profile}
           motionMode={resolveShellMotionMode(isExamMode)}
           onClose={() => setHistoryModalOpen(false)}
           onRestore={(oid) => void handleRestoreSnapshot(oid)}
+          onRestoreFile={handleRestoreSnapshotFile}
+          onLoadSnapshotDetail={handleLoadSnapshotDetail}
+          onLoadMore={handleLoadMoreHistory}
+          onRetryList={handleRetryHistoryList}
+          onCreateSnapshot={handleCreateSnapshot}
         />
       ) : historyModalOpen ? (
         <div
@@ -6341,6 +7584,68 @@ function IdeApp() {
                 </>
               ) : (
                 "Verlaufsansicht wird geladen…"
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
+      {projectSearchOpen && ProjectSearchModalComp !== null ? (
+        <ProjectSearchModalComp
+          open={projectSearchOpen}
+          files={searchableProjectFiles}
+          activeFilePath={effectiveEditorFilePath}
+          canReplace={canReplaceInProjectSearch}
+          theme={theme}
+          profileId={profile}
+          motionMode={resolveShellMotionMode(isExamMode)}
+          onClose={() => setProjectSearchOpen(false)}
+          onJumpToMatch={handleJumpToProjectSearchMatch}
+          onApplyFiles={handleApplyProjectSearchFiles}
+        />
+      ) : projectSearchOpen ? (
+        <div
+          class="oide-modal-backdrop"
+          data-theme={theme}
+          data-profile={profile}
+          data-motion={resolveShellMotionMode(isExamMode)}
+          onClick={(event) => {
+            if (event.target === event.currentTarget) {
+              setProjectSearchOpen(false);
+            }
+          }}
+        >
+          <div
+            class="oide-modal oide-search-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Suchen & Ersetzen"
+          >
+            <div
+              class="oide-empty-state"
+              role={projectSearchChunkError !== null ? "alert" : "status"}
+            >
+              {projectSearchChunkError !== null ? (
+                <>
+                  <p style={{ margin: "0 0 10px 0" }}>{projectSearchChunkError}</p>
+                  <div class="oide-topbar-group" style={{ justifyContent: "center" }}>
+                    <button
+                      type="button"
+                      class="oide-btn oide-btn--primary"
+                      onClick={() => setProjectSearchChunkRetryTick((t) => t + 1)}
+                    >
+                      Erneut versuchen
+                    </button>
+                    <button
+                      type="button"
+                      class="oide-btn"
+                      onClick={() => setProjectSearchOpen(false)}
+                    >
+                      Schließen
+                    </button>
+                  </div>
+                </>
+              ) : (
+                "Suchdialog wird geladen…"
               )}
             </div>
           </div>
