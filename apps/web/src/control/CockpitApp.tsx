@@ -1,16 +1,19 @@
-import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   OIDE_API_PREFIX,
   type AssignmentSummary,
   type BeamerSessionCreateResponse,
+  type BeamerWorkspaceView,
   type BugClusterStatus,
   type BugClusterSummary,
   type CourseSummary,
   type ModuleKind,
   type PedagogicalPreset,
   type Principal,
+  type RealtimeEvent,
+  type RealtimeTopic,
 } from "@oide/contracts";
-import { AuthClient } from "@oide/client-core";
+import { AuthClient, FetchSSEClient } from "@oide/client-core";
 import {
   BookIcon,
   BugIcon,
@@ -24,6 +27,27 @@ import {
 } from "@oide/ui";
 import { buildBeamerUrl } from "./beamer-hash.js";
 import {
+  applyBeamerOptOutEvent,
+  createInitialBeamerProjectionState,
+  formatHighlightLinesInput,
+  parseHighlightLinesInput,
+  reconcileBeamerWorkspaces,
+  resolveDisplayedWorkspace,
+  type BeamerActivePane,
+  type BeamerCompareMode,
+  type BeamerFontScale,
+  type BeamerProjectionState,
+} from "./beamer-view-helpers.js";
+import { BeamerSolutionView } from "./BeamerSolutionView.js";
+import {
+  getModuleKindLabelDe,
+  getMoreMenuSummary,
+  getPresetLabelDe,
+  partitionCockpitNavItems,
+  resolveAssignmentSelectionState,
+  type CockpitTab,
+} from "./cockpit-nav-helpers.js";
+import {
   buildAssignmentCanonicalSlug,
   buildCourseCanonicalSlug,
 } from "./slug-helpers.js";
@@ -33,16 +57,10 @@ import { HelpQueuePanel } from "./HelpQueuePanel.js";
 import { OralExamPanel } from "./OralExamPanel.js";
 import "./control.css";
 
-type CockpitTab =
-  | "courses"
-  | "help"
-  | "speedgrader"
-  | "oral"
-  | "exams"
-  | "beamer"
-  | "bugs";
-
-const MODULE_KINDS: readonly { readonly id: ModuleKind; readonly label: string }[] = [
+const MODULE_KINDS: readonly {
+  readonly id: ModuleKind;
+  readonly label: string;
+}[] = [
   { id: "struktogramm", label: "Struktogramm" },
   { id: "java", label: "Java 21" },
   { id: "sql", label: "SQL (SQLite)" },
@@ -52,7 +70,10 @@ const MODULE_KINDS: readonly { readonly id: ModuleKind; readonly label: string }
   { id: "automata", label: "Automaten" },
 ];
 
-const PRESETS: readonly { readonly id: PedagogicalPreset; readonly label: string }[] = [
+const PRESETS: readonly {
+  readonly id: PedagogicalPreset;
+  readonly label: string;
+}[] = [
   { id: "practice", label: "Übung" },
   { id: "abitur_training", label: "Abitur-Training" },
   { id: "exam", label: "Klausur" },
@@ -86,36 +107,152 @@ interface ActiveBeamerSession {
   readonly assignmentId: string;
 }
 
+function renderTabIcon(id: CockpitTab) {
+  switch (id) {
+    case "lesson":
+      return <BookIcon size={15} />;
+    case "help":
+      return <HandIcon size={15} />;
+    case "beamer":
+      return <EyeIcon size={15} />;
+    case "speedgrader":
+      return <CheckIcon size={15} />;
+    case "exams":
+      return <FlaskIcon size={15} />;
+    case "oral":
+      return <HistoryIcon size={15} />;
+    case "bugs":
+      return <BugIcon size={15} />;
+  }
+}
+
+function parseOptionalPositiveInt(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return undefined;
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : undefined;
+}
+
 export function CockpitApp() {
   const authClient = useMemo(() => new AuthClient(), []);
   const [principal, setPrincipal] = useState<Principal | null>(null);
-  const [tab, setTab] = useState<CockpitTab>("courses");
+  const [tab, setTab] = useState<CockpitTab>("lesson");
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Courses & Assignments state
+  // Viewport width & accessible "Mehr" menu state
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1024,
+  );
+  const [moreMenuOpen, setMoreMenuOpen] = useState<boolean>(false);
+  const moreButtonRef = useRef<HTMLButtonElement | null>(null);
+  const moreDialogRef = useRef<HTMLDivElement | null>(null);
+
+  // Shared Course & Assignment selection (persists across all tabs)
   const [courses, setCourses] = useState<readonly CourseSummary[]>([]);
   const [selectedCourseId, setSelectedCourseId] = useState<string>("");
-  const [assignments, setAssignments] = useState<readonly AssignmentSummary[]>([]);
+  const [assignments, setAssignments] = useState<readonly AssignmentSummary[]>(
+    [],
+  );
+  const [assignmentsLoading, setAssignmentsLoading] = useState<boolean>(false);
+  const [selectedAssignmentId, setSelectedAssignmentId] = useState<string>("");
+  const [openHelpCount, setOpenHelpCount] = useState<number>(0);
+
+  // Collapsible Course & Assignment creation drawer (behind explicit action)
+  const [showCreateForms, setShowCreateForms] = useState<boolean>(false);
   const [newCourseTitle, setNewCourseTitle] = useState<string>("");
   const [newCourseSlug, setNewCourseSlug] = useState<string>("");
   const [newCourseYear, setNewCourseYear] = useState<string>("2026/27");
   const [newAssignTitle, setNewAssignTitle] = useState<string>("");
   const [newAssignSlug, setNewAssignSlug] = useState<string>("");
-  const [newAssignKind, setNewAssignKind] = useState<ModuleKind>("struktogramm");
-  const [newAssignPreset, setNewAssignPreset] = useState<PedagogicalPreset>("practice");
+  const [newAssignKind, setNewAssignKind] =
+    useState<ModuleKind>("struktogramm");
+  const [newAssignPreset, setNewAssignPreset] =
+    useState<PedagogicalPreset>("practice");
 
-  // Beamer state
-  const [activeBeamer, setActiveBeamer] = useState<ActiveBeamerSession | null>(null);
-  const [beamerAssignmentId, setBeamerAssignmentId] = useState<string>("");
-  const [beamerCandidates, setBeamerCandidates] = useState<readonly BeamerCandidate[]>([]);
+  // Beamer session & dual-solution projection controls
+  const [activeBeamer, setActiveBeamer] =
+    useState<ActiveBeamerSession | null>(null);
+  const [beamerCandidates, setBeamerCandidates] = useState<
+    readonly BeamerCandidate[]
+  >([]);
+  const [beamerPreviewState, setBeamerPreviewState] =
+    useState<BeamerProjectionState>(() =>
+      createInitialBeamerProjectionState("Noch keine Lösung ausgewählt."),
+    );
+  const [primaryWorkspaceId, setPrimaryWorkspaceId] = useState<string>("");
+  const [secondaryWorkspaceId, setSecondaryWorkspaceId] = useState<string>("");
+  const [compareMode, setCompareMode] = useState<BeamerCompareMode>("split");
+  const [activePane, setActivePane] = useState<BeamerActivePane>("a");
+  const [fontScale, setFontScale] = useState<BeamerFontScale>("lg");
+  const [lineWrap, setLineWrap] = useState<boolean>(false);
+  const [paused, setPaused] = useState<boolean>(false);
+  const [excerptStartText, setExcerptStartText] = useState<string>("");
+  const [excerptEndText, setExcerptEndText] = useState<string>("");
+  const [highlightText, setHighlightText] = useState<string>("");
+  const [secondaryExcerptStartText, setSecondaryExcerptStartText] =
+    useState<string>("");
+  const [secondaryExcerptEndText, setSecondaryExcerptEndText] =
+    useState<string>("");
+  const [secondaryHighlightText, setSecondaryHighlightText] =
+    useState<string>("");
 
   // Bug Triage state
-  const [bugClusters, setBugClusters] = useState<readonly BugClusterSummary[]>([]);
+  const [bugClusters, setBugClusters] = useState<readonly BugClusterSummary[]>(
+    [],
+  );
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", "light");
   }, []);
+
+  useEffect(() => {
+    const onResize = () => {
+      setViewportWidth(window.innerWidth);
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  // Accessible focus trap + Escape handling for "Mehr" menu dialog
+  useEffect(() => {
+    if (!moreMenuOpen) {
+      return;
+    }
+    const dialog = moreDialogRef.current;
+    const focusables = dialog
+      ? Array.from(
+          dialog.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+          ),
+        )
+      : [];
+    focusables[0]?.focus();
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setMoreMenuOpen(false);
+        moreButtonRef.current?.focus();
+        return;
+      }
+      if (event.key === "Tab" && focusables.length > 0) {
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [moreMenuOpen]);
 
   useEffect(() => {
     const unsubscribe = authClient.onAuthChange((state) => {
@@ -131,7 +268,9 @@ export function CockpitApp() {
         includeCsrf: init.method !== undefined && init.method !== "GET",
         extra: {
           Accept: "application/json",
-          ...(init.body !== undefined ? { "Content-Type": "application/json" } : {}),
+          ...(init.body !== undefined
+            ? { "Content-Type": "application/json" }
+            : {}),
           ...(init.headers as Record<string, string> | undefined),
         },
       });
@@ -152,7 +291,9 @@ export function CockpitApp() {
     const list = (await res.json()) as CourseSummary[];
     setCourses(list);
     setSelectedCourseId((prev) =>
-      prev.length > 0 && list.some((c) => c.id === prev) ? prev : (list[0]?.id ?? ""),
+      prev.length > 0 && list.some((c) => c.id === prev)
+        ? prev
+        : (list[0]?.id ?? ""),
     );
   }, [apiFetch]);
 
@@ -162,13 +303,45 @@ export function CockpitApp() {
         setAssignments([]);
         return;
       }
-      const res = await apiFetch(
-        `${OIDE_API_PREFIX}/courses/${encodeURIComponent(courseId)}/assignments`,
-      );
-      if (!res.ok) {
-        throw new Error(`Aufgaben konnten nicht geladen werden (HTTP ${res.status})`);
+      setAssignmentsLoading(true);
+      try {
+        const res = await apiFetch(
+          `${OIDE_API_PREFIX}/courses/${encodeURIComponent(courseId)}/assignments`,
+        );
+        if (!res.ok) {
+          throw new Error(
+            `Aufgaben konnten nicht geladen werden (HTTP ${res.status})`,
+          );
+        }
+        const list = (await res.json()) as AssignmentSummary[];
+        setAssignments(list);
+      } finally {
+        setAssignmentsLoading(false);
       }
-      setAssignments((await res.json()) as AssignmentSummary[]);
+    },
+    [apiFetch],
+  );
+
+  const loadOpenHelpCount = useCallback(
+    async (courseId: string) => {
+      if (courseId.length === 0) {
+        setOpenHelpCount(0);
+        return;
+      }
+      try {
+        const res = await apiFetch(
+          `${OIDE_API_PREFIX}/courses/${encodeURIComponent(courseId)}/help-requests`,
+        );
+        if (!res.ok) {
+          return;
+        }
+        const data = (await res.json()) as {
+          requests?: readonly unknown[];
+        };
+        setOpenHelpCount(data.requests?.length ?? 0);
+      } catch {
+        // Ignore transient background count errors
+      }
     },
     [apiFetch],
   );
@@ -176,13 +349,34 @@ export function CockpitApp() {
   const loadBugClusters = useCallback(async () => {
     const res = await apiFetch(`${OIDE_API_PREFIX}/cockpit/bug-clusters`);
     if (!res.ok) {
-      throw new Error(`Fehlermeldungen konnten nicht geladen werden (HTTP ${res.status})`);
+      throw new Error(
+        `Fehlermeldungen konnten nicht geladen werden (HTTP ${res.status})`,
+      );
     }
     setBugClusters((await res.json()) as BugClusterSummary[]);
   }, [apiFetch]);
 
+  const loadBeamerWorkspacesPreview = useCallback(
+    async (beamerToken: string) => {
+      const res = await fetch(`${OIDE_API_PREFIX}/beamer/workspaces`, {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${beamerToken}`,
+          Accept: "application/json",
+        },
+        credentials: "omit",
+      });
+      if (!res.ok) {
+        return;
+      }
+      const list = (await res.json()) as BeamerWorkspaceView[];
+      setBeamerPreviewState((prev) => reconcileBeamerWorkspaces(prev, list));
+    },
+    [],
+  );
+
   const loadBeamerCandidates = useCallback(
-    async (courseId: string, assignmentId: string) => {
+    async (courseId: string, assignmentId: string, beamerToken?: string) => {
       const qs =
         assignmentId.length > 0
           ? `?assignmentId=${encodeURIComponent(assignmentId)}`
@@ -191,49 +385,157 @@ export function CockpitApp() {
         `${OIDE_API_PREFIX}/courses/${encodeURIComponent(courseId)}/beamer-candidates${qs}`,
       );
       if (!res.ok) {
-        throw new Error(`Beamer-Kandidaten konnten nicht geladen werden (HTTP ${res.status})`);
+        throw new Error(
+          `Beamer-Kandidaten konnten nicht geladen werden (HTTP ${res.status})`,
+        );
       }
-      setBeamerCandidates((await res.json()) as BeamerCandidate[]);
+      const list = (await res.json()) as BeamerCandidate[];
+      setBeamerCandidates(list);
+      setPrimaryWorkspaceId((prev) =>
+        prev.length > 0 && list.some((c) => c.workspaceId === prev)
+          ? prev
+          : (list[0]?.workspaceId ?? ""),
+      );
+      setSecondaryWorkspaceId((prev) =>
+        prev.length > 0 && list.some((c) => c.workspaceId === prev) ? prev : "",
+      );
+      if (beamerToken !== undefined) {
+        await loadBeamerWorkspacesPreview(beamerToken);
+      }
     },
-    [apiFetch],
+    [apiFetch, loadBeamerWorkspacesPreview],
   );
+
+  // Subscribe to the active Beamer SSE stream so student opt-outs immediately purge
+  // the revoked solution from the Cockpit preview & candidate list as well!
+  useEffect(() => {
+    if (activeBeamer === null) {
+      return;
+    }
+    let cancelled = false;
+    const token = activeBeamer.session.token;
+    const courseId = activeBeamer.courseId;
+    const assignmentId = activeBeamer.assignmentId;
+
+    const sseClient = new FetchSSEClient({
+      topics: [activeBeamer.session.streamTopic as RealtimeTopic],
+      getHeaders: () => ({
+        Authorization: `Bearer ${token}`,
+      }),
+      getCredentialsMode: () => "omit",
+      onStatusChange: (status) => {
+        if (!cancelled && status === "open") {
+          void loadBeamerCandidates(courseId, assignmentId, token).catch(
+            () => {},
+          );
+        }
+      },
+      onEvent: (event: RealtimeEvent) => {
+        if (cancelled) {
+          return;
+        }
+        if (event.type === "beamer.optout" && event.optedOut) {
+          setBeamerPreviewState((prev) => applyBeamerOptOutEvent(prev, event));
+          setBeamerCandidates((prev) =>
+            prev.filter((c) => c.workspaceId !== event.workspaceId),
+          );
+          setPrimaryWorkspaceId((prev) =>
+            prev === event.workspaceId ? "" : prev,
+          );
+          setSecondaryWorkspaceId((prev) =>
+            prev === event.workspaceId ? "" : prev,
+          );
+          setNotice("Eine Lösung wurde zurückgezogen und sofort entfernt.");
+          void loadBeamerWorkspacesPreview(token).catch(() => {});
+        }
+      },
+    });
+
+    sseClient.connect();
+    return () => {
+      cancelled = true;
+      void sseClient.disconnect();
+    };
+  }, [activeBeamer, loadBeamerCandidates, loadBeamerWorkspacesPreview]);
 
   useEffect(() => {
     if (principal === null) {
       setCourses([]);
       setAssignments([]);
       setBugClusters([]);
+      setOpenHelpCount(0);
       return;
     }
     void loadCourses().catch((err: unknown) => {
-      setErrorMsg(err instanceof Error ? err.message : "Fehler beim Laden der Kurse");
+      setErrorMsg(
+        err instanceof Error ? err.message : "Fehler beim Laden der Kurse",
+      );
     });
   }, [loadCourses, principal]);
 
   useEffect(() => {
     if (principal === null || selectedCourseId.length === 0) {
       setAssignments([]);
+      setOpenHelpCount(0);
       return;
     }
     void loadAssignments(selectedCourseId).catch((err: unknown) => {
-      setErrorMsg(err instanceof Error ? err.message : "Fehler beim Laden der Aufgaben");
+      setErrorMsg(
+        err instanceof Error ? err.message : "Fehler beim Laden der Aufgaben",
+      );
     });
-  }, [loadAssignments, principal, selectedCourseId]);
+    void loadOpenHelpCount(selectedCourseId);
+  }, [loadAssignments, loadOpenHelpCount, principal, selectedCourseId]);
 
   useEffect(() => {
     if (principal !== null && tab === "bugs") {
       void loadBugClusters().catch((err: unknown) => {
-        setErrorMsg(err instanceof Error ? err.message : "Fehler beim Laden der Fehlermeldungen");
+        setErrorMsg(
+          err instanceof Error
+            ? err.message
+            : "Fehler beim Laden der Fehlermeldungen",
+        );
       });
     }
   }, [loadBugClusters, principal, tab]);
+
+  const selectedCourse =
+    courses.find((c) => c.id === selectedCourseId) ?? null;
+
+  const assignmentSelection = useMemo(
+    () =>
+      resolveAssignmentSelectionState(
+        assignments,
+        selectedAssignmentId,
+        assignmentsLoading,
+      ),
+    [assignments, selectedAssignmentId, assignmentsLoading],
+  );
+
+  const effectiveAssignment = assignmentSelection.effectiveAssignment;
+  const activeAssignmentId =
+    assignmentSelection.status === "missing"
+      ? ""
+      : (effectiveAssignment?.id ?? "");
+
+  const handleSelectCourse = useCallback((courseId: string) => {
+    setSelectedCourseId(courseId);
+  }, []);
+
+  const handleSelectTab = useCallback((nextTab: CockpitTab) => {
+    setTab(nextTab);
+    setMoreMenuOpen(false);
+  }, []);
 
   const handleDevLogin = async () => {
     setErrorMsg(null);
     setNotice(null);
     const res = await fetch(`${OIDE_API_PREFIX}/auth/dev-login`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
       credentials: "omit",
       body: JSON.stringify({
         username: "demo-teacher",
@@ -243,7 +545,9 @@ export function CockpitApp() {
       }),
     });
     if (res.status === 404) {
-      setErrorMsg("Dev-Login ist auf diesem Server deaktiviert (OIDE_DEV_AUTH_ENABLED=false).");
+      setErrorMsg(
+        "Dev-Login ist auf diesem Server deaktiviert (OIDE_DEV_AUTH_ENABLED=false).",
+      );
       return;
     }
     if (!res.ok) {
@@ -280,8 +584,13 @@ export function CockpitApp() {
       }),
     });
     if (!res.ok) {
-      const errBody = (await res.json().catch(() => ({}))) as { message?: string };
-      setErrorMsg(errBody.message ?? `Kurs konnte nicht angelegt werden (HTTP ${res.status})`);
+      const errBody = (await res.json().catch(() => ({}))) as {
+        message?: string;
+      };
+      setErrorMsg(
+        errBody.message ??
+          `Kurs konnte nicht angelegt werden (HTTP ${res.status})`,
+      );
       return;
     }
     const created = (await res.json()) as CourseSummary;
@@ -289,6 +598,8 @@ export function CockpitApp() {
     setNewCourseSlug("");
     await loadCourses();
     setSelectedCourseId(created.id);
+    setSelectedAssignmentId("");
+    setShowCreateForms(false);
     setNotice(`Kurs „${created.title}“ angelegt.`);
   };
 
@@ -301,7 +612,6 @@ export function CockpitApp() {
       return;
     }
     const title = newAssignTitle.trim();
-    const selectedCourse = courses.find((c) => c.id === selectedCourseId);
     const slug = buildAssignmentCanonicalSlug(
       selectedCourse?.slug ?? "kurs",
       title,
@@ -324,15 +634,24 @@ export function CockpitApp() {
       },
     );
     if (!res.ok) {
-      const errBody = (await res.json().catch(() => ({}))) as { message?: string };
-      setErrorMsg(errBody.message ?? `Aufgabe konnte nicht angelegt werden (HTTP ${res.status})`);
+      const errBody = (await res.json().catch(() => ({}))) as {
+        message?: string;
+      };
+      setErrorMsg(
+        errBody.message ??
+          `Aufgabe konnte nicht angelegt werden (HTTP ${res.status})`,
+      );
       return;
     }
     const created = (await res.json()) as AssignmentSummary;
     setNewAssignTitle("");
     setNewAssignSlug("");
     await loadAssignments(selectedCourseId);
-    setNotice(`Aufgabe „${created.title}“ (${created.moduleKind}) erstellt.`);
+    setSelectedAssignmentId(created.id);
+    setShowCreateForms(false);
+    setNotice(
+      `Aufgabe „${created.title}“ (${getModuleKindLabelDe(created.moduleKind)}) erstellt.`,
+    );
   };
 
   const handleStartBeamer = async () => {
@@ -342,53 +661,154 @@ export function CockpitApp() {
       setErrorMsg("Bitte zuerst einen Kurs auswählen.");
       return;
     }
+    const boundAssignmentId = activeAssignmentId;
     const res = await apiFetch(
       `${OIDE_API_PREFIX}/courses/${encodeURIComponent(selectedCourseId)}/beamer-sessions`,
       {
         method: "POST",
         body: JSON.stringify(
-          beamerAssignmentId.length > 0 ? { assignmentId: beamerAssignmentId } : {},
+          boundAssignmentId.length > 0
+            ? { assignmentId: boundAssignmentId }
+            : {},
         ),
       },
     );
     if (!res.ok) {
-      const errBody = (await res.json().catch(() => ({}))) as { message?: string };
-      setErrorMsg(errBody.message ?? `Beamer-Sitzung fehlgeschlagen (HTTP ${res.status})`);
+      const errBody = (await res.json().catch(() => ({}))) as {
+        message?: string;
+      };
+      setErrorMsg(
+        errBody.message ?? `Beamer-Sitzung fehlgeschlagen (HTTP ${res.status})`,
+      );
       return;
     }
     const created = (await res.json()) as BeamerSessionCreateResponse;
     const boundCourseId = selectedCourseId;
-    const boundAssignmentId = beamerAssignmentId;
     setActiveBeamer({
       session: created,
       courseId: boundCourseId,
       assignmentId: boundAssignmentId,
     });
-    await loadBeamerCandidates(boundCourseId, boundAssignmentId);
-    setNotice("Beamer-Sitzung gestartet (Token nur im Fragment, gültig 4 h).");
+    await loadBeamerCandidates(boundCourseId, boundAssignmentId, created.token);
+    setNotice("Beamer-Sitzung gestartet (anonym, 4 Stunden gültig).");
   };
 
-  const handleStageWorkspace = async (candidate: BeamerCandidate) => {
+  const parsedPrimaryHighlights = useMemo(
+    () => parseHighlightLinesInput(highlightText),
+    [highlightText],
+  );
+  const parsedSecondaryHighlights = useMemo(
+    () => parseHighlightLinesInput(secondaryHighlightText),
+    [secondaryHighlightText],
+  );
+
+  const handleTogglePreviewHighlight = useCallback(
+    (pane: "a" | "b", lineNumber: number) => {
+      if (pane === "a") {
+        const next = parsedPrimaryHighlights.includes(lineNumber)
+          ? parsedPrimaryHighlights.filter((n) => n !== lineNumber)
+          : [...parsedPrimaryHighlights, lineNumber];
+        setHighlightText(formatHighlightLinesInput(next));
+      } else {
+        const next = parsedSecondaryHighlights.includes(lineNumber)
+          ? parsedSecondaryHighlights.filter((n) => n !== lineNumber)
+          : [...parsedSecondaryHighlights, lineNumber];
+        setSecondaryHighlightText(formatHighlightLinesInput(next));
+      }
+    },
+    [parsedPrimaryHighlights, parsedSecondaryHighlights],
+  );
+
+  const handleStageProjection = async (overrides?: {
+    primaryId?: string;
+    secondaryId?: string;
+    nextPaused?: boolean;
+    nextActivePane?: BeamerActivePane;
+  }) => {
     if (activeBeamer === null) {
       setErrorMsg("Bitte zuerst eine Beamer-Sitzung starten.");
       return;
     }
+    const pId = overrides?.primaryId ?? primaryWorkspaceId;
+    const sId = overrides?.secondaryId ?? secondaryWorkspaceId;
+    const effectivePaused = overrides?.nextPaused ?? paused;
+    const effectiveActivePane = overrides?.nextActivePane ?? activePane;
+
+    const primaryCandidate = beamerCandidates.find(
+      (c) => c.workspaceId === pId,
+    );
+    if (primaryCandidate === undefined) {
+      setErrorMsg("Bitte eine freigegebene Lösung A auswählen.");
+      return;
+    }
+    const secondaryCandidate =
+      sId.length > 0 && sId !== pId
+        ? beamerCandidates.find((c) => c.workspaceId === sId)
+        : undefined;
+
     setErrorMsg(null);
+    const excerptStartLine = parseOptionalPositiveInt(excerptStartText);
+    const excerptEndLine = parseOptionalPositiveInt(excerptEndText);
+    const secondaryExcerptStartLine = parseOptionalPositiveInt(
+      secondaryExcerptStartText,
+    );
+    const secondaryExcerptEndLine = parseOptionalPositiveInt(
+      secondaryExcerptEndText,
+    );
+
+    const effectiveMode: BeamerCompareMode =
+      secondaryCandidate !== undefined
+        ? compareMode === "single"
+          ? "split"
+          : compareMode
+        : "single";
+
     const res = await apiFetch(`${OIDE_API_PREFIX}/beamer/stage`, {
       method: "POST",
       body: JSON.stringify({
         beamerToken: activeBeamer.session.token,
-        workspaceId: candidate.workspaceId,
-        slotId: candidate.slotId,
-        anonymousLabel: candidate.anonymousLabel,
+        workspaceId: primaryCandidate.workspaceId,
+        slotId: primaryCandidate.slotId,
+        anonymousLabel: primaryCandidate.anonymousLabel,
+        ...(secondaryCandidate !== undefined
+          ? {
+              secondaryWorkspaceId: secondaryCandidate.workspaceId,
+              secondarySlotId: secondaryCandidate.slotId,
+              secondaryAnonymousLabel: secondaryCandidate.anonymousLabel,
+            }
+          : {}),
+        compareMode: effectiveMode,
+        activePane: effectiveActivePane,
+        fontScale,
+        lineWrap,
+        paused: effectivePaused,
+        ...(excerptStartLine !== undefined ? { excerptStartLine } : {}),
+        ...(excerptEndLine !== undefined ? { excerptEndLine } : {}),
+        highlightLines: parsedPrimaryHighlights,
+        ...(secondaryExcerptStartLine !== undefined
+          ? { secondaryExcerptStartLine }
+          : {}),
+        ...(secondaryExcerptEndLine !== undefined
+          ? { secondaryExcerptEndLine }
+          : {}),
+        secondaryHighlightLines: parsedSecondaryHighlights,
       }),
     });
+
     if (!res.ok) {
-      const errBody = (await res.json().catch(() => ({}))) as { message?: string };
-      setErrorMsg(errBody.message ?? `Projektion fehlgeschlagen (HTTP ${res.status})`);
+      const errBody = (await res.json().catch(() => ({}))) as {
+        message?: string;
+      };
+      setErrorMsg(
+        errBody.message ?? `Projektion fehlgeschlagen (HTTP ${res.status})`,
+      );
       return;
     }
-    setNotice(`${candidate.anonymousLabel} wird auf dem Beamer projiziert.`);
+    setNotice(
+      secondaryCandidate !== undefined
+        ? `${primaryCandidate.anonymousLabel} & ${secondaryCandidate.anonymousLabel} werden im Beamer verglichen.`
+        : `${primaryCandidate.anonymousLabel} wird auf dem Beamer projiziert.`,
+    );
   };
 
   const handleTriageUpdate = async (
@@ -405,15 +825,21 @@ export function CockpitApp() {
       },
     );
     if (res.status === 409) {
-      const errBody = (await res.json().catch(() => ({}))) as { message?: string };
+      const errBody = (await res.json().catch(() => ({}))) as {
+        message?: string;
+      };
       setErrorMsg(
         `Klausur-Quarantäne-Sperre (409): ${errBody.message ?? "Cluster darf erst nach Klausur-Freigabe für den Agenten freigegeben werden."}`,
       );
       return;
     }
     if (!res.ok) {
-      const errBody = (await res.json().catch(() => ({}))) as { message?: string };
-      setErrorMsg(errBody.message ?? `Triage fehlgeschlagen (HTTP ${res.status})`);
+      const errBody = (await res.json().catch(() => ({}))) as {
+        message?: string;
+      };
+      setErrorMsg(
+        errBody.message ?? `Triage fehlgeschlagen (HTTP ${res.status})`,
+      );
       return;
     }
     await loadBugClusters();
@@ -426,7 +852,9 @@ export function CockpitApp() {
       `${OIDE_API_PREFIX}/cockpit/bug-reports/${encodeURIComponent(publicId)}/bundle`,
     );
     if (!res.ok) {
-      setErrorMsg(`Repro-Bundle konnte nicht geladen werden (HTTP ${res.status})`);
+      setErrorMsg(
+        `Repro-Bundle konnte nicht geladen werden (HTTP ${res.status})`,
+      );
       return;
     }
     const jsonText = JSON.stringify(await res.json(), null, 2);
@@ -443,10 +871,41 @@ export function CockpitApp() {
 
   const beamerOpenUrl =
     activeBeamer !== null
-      ? buildBeamerUrl(activeBeamer.session.token, activeBeamer.session.streamTopic)
+      ? buildBeamerUrl(
+          activeBeamer.session.token,
+          activeBeamer.session.streamTopic,
+        )
       : null;
 
   const oidcLoginHref = `${OIDE_API_PREFIX}/auth/oidc/login?redirectTo=${encodeURIComponent("/cockpit")}`;
+
+  const { primary: primaryNavItems, overflow: overflowNavItems } = useMemo(
+    () => partitionCockpitNavItems(viewportWidth),
+    [viewportWidth],
+  );
+  const moreSummary = useMemo(
+    () => getMoreMenuSummary(tab, overflowNavItems),
+    [tab, overflowNavItems],
+  );
+
+  // Anonymous Beamer preview workspaces (strictly 0 PII, resolved from /api/v2/beamer/workspaces)
+  const primaryCandidate =
+    beamerCandidates.find((c) => c.workspaceId === primaryWorkspaceId) ?? null;
+  const secondaryCandidate =
+    secondaryWorkspaceId.length > 0 &&
+    secondaryWorkspaceId !== primaryWorkspaceId
+      ? (beamerCandidates.find((c) => c.workspaceId === secondaryWorkspaceId) ??
+        null)
+      : null;
+
+  const previewPrimaryWs = resolveDisplayedWorkspace(
+    beamerPreviewState,
+    primaryCandidate?.slotId ?? null,
+  );
+  const previewSecondaryWs = resolveDisplayedWorkspace(
+    beamerPreviewState,
+    secondaryCandidate?.slotId ?? null,
+  );
 
   return (
     <div class="oide-shell" data-theme="light" data-profile="sek2">
@@ -454,18 +913,21 @@ export function CockpitApp() {
         <div class="oide-topbar-inner">
           <div class="oide-topbar-group oide-topbar-left">
             <strong class="oide-topbar-title">Lehrer-Cockpit</strong>
-            <a href="/app" class="oide-btn oide-btn--ghost oide-btn--compact oide-ctrl-link-btn">
+            <a
+              href="/app"
+              class="oide-btn oide-btn--ghost oide-btn--compact oide-ctrl-link-btn"
+            >
               <ExpandIcon size={13} />
               <span>IDE</span>
-              <span class="oide-ctrl-hide-xs">(/app)</span>
             </a>
           </div>
           <div class="oide-topbar-group oide-topbar-right">
             {principal !== null ? (
               <>
-                <span class="oide-ctrl-user-pill" title={`${principal.displayName} (${principal.schoolRole})`}>
-                  <span class="oide-ctrl-user-name">{principal.displayName}</span>
-                  <span class="oide-ctrl-hide-xs">· {principal.schoolRole}</span>
+                <span class="oide-ctrl-user-pill">
+                  <span class="oide-ctrl-user-name">
+                    {principal.displayName}
+                  </span>
                 </span>
                 <button
                   type="button"
@@ -480,7 +942,10 @@ export function CockpitApp() {
               </>
             ) : (
               <>
-                <a href={oidcLoginHref} class="oide-btn oide-btn--primary oide-btn--compact oide-ctrl-link-btn">
+                <a
+                  href={oidcLoginHref}
+                  class="oide-btn oide-btn--primary oide-btn--compact oide-ctrl-link-btn"
+                >
                   Schul-Login
                 </a>
                 <button
@@ -505,24 +970,34 @@ export function CockpitApp() {
           ) : null}
 
           {notice !== null ? (
-            <div role="status" class="oide-ctrl-banner oide-ctrl-banner--success">
+            <div
+              role="status"
+              class="oide-ctrl-banner oide-ctrl-banner--success"
+            >
               <span>{notice}</span>
             </div>
           ) : null}
 
           {principal === null ? (
             <div class="oide-ctrl-signin-wrap">
-              <section class="oide-ctrl-signin-card" aria-label="Anmeldung Lehrkraft">
+              <section
+                class="oide-ctrl-signin-card"
+                aria-label="Anmeldung Lehrkraft"
+              >
                 <div>
                   <h1 class="oide-ctrl-signin-title">Lehrer-Cockpit</h1>
                   <p class="oide-ctrl-signin-desc" style={{ marginTop: "8px" }}>
-                    Melde dich als Lehrkraft über den Schul-Login (OIDC) oder im Entwicklungsmodus
-                    per Dev-Login an, um Kurse, Aufgaben, SpeedGrader, Beamer-Steuerung und
-                    Prüfungen zu verwalten.
+                    Melde dich als Lehrkraft über den Schul-Login (OIDC) oder im
+                    Entwicklungsmodus per Dev-Login an, um Unterricht,
+                    Live-Hilfe, Beamer-Projektion, SpeedGrader und Prüfungen zu
+                    steuern.
                   </p>
                 </div>
                 <div class="oide-ctrl-signin-actions">
-                  <a href={oidcLoginHref} class="oide-btn oide-btn--primary oide-ctrl-link-btn">
+                  <a
+                    href={oidcLoginHref}
+                    class="oide-btn oide-btn--primary oide-ctrl-link-btn"
+                  >
                     Schul-Login (OIDC)
                   </a>
                   <button
@@ -537,241 +1012,526 @@ export function CockpitApp() {
             </div>
           ) : (
             <>
-              <nav aria-label="Cockpit-Bereiche" class="oide-ctrl-nav-scroll">
-                <div role="tablist" class="oide-segmented oide-ctrl-segmented">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={tab === "courses"}
-                    class="oide-tab"
-                    onClick={() => setTab("courses")}
-                  >
-                    <BookIcon size={15} />
-                    <span>Kurse &amp; Aufgaben</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={tab === "help"}
-                    class="oide-tab"
-                    onClick={() => setTab("help")}
-                  >
-                    <HandIcon size={15} />
-                    <span>Live-Hilfe</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={tab === "speedgrader"}
-                    class="oide-tab"
-                    onClick={() => setTab("speedgrader")}
-                  >
-                    <CheckIcon size={15} />
-                    <span>SpeedGrader 2.0</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={tab === "oral"}
-                    class="oide-tab"
-                    onClick={() => setTab("oral")}
-                  >
-                    <HistoryIcon size={15} />
-                    <span>Kurzgespräch (5 Min.)</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={tab === "exams"}
-                    class="oide-tab"
-                    onClick={() => setTab("exams")}
-                  >
-                    <FlaskIcon size={15} />
-                    <span>Prüfungen &amp; Klausuren</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={tab === "beamer"}
-                    class="oide-tab"
-                    onClick={() => setTab("beamer")}
-                  >
-                    <EyeIcon size={15} />
-                    <span>Beamer-Steuerung</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={tab === "bugs"}
-                    class="oide-tab"
-                    onClick={() => setTab("bugs")}
-                  >
-                    <BugIcon size={15} />
-                    <span>Fehlermeldungen (Triage-Board)</span>
-                  </button>
+              <nav aria-label="Cockpit-Bereiche" class="oide-ctrl-nav">
+                <div role="tablist" class="oide-ctrl-nav-bar">
+                  {primaryNavItems.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={tab === item.id}
+                      class="oide-tab oide-ctrl-nav-tab"
+                      onClick={() => handleSelectTab(item.id)}
+                    >
+                      {renderTabIcon(item.id)}
+                      <span>{item.shortLabel}</span>
+                      {item.id === "help" && openHelpCount > 0 ? (
+                        <span
+                          class="oide-ctrl-count-pill"
+                          aria-label={`${openHelpCount} offene Hilferufe`}
+                        >
+                          {openHelpCount}
+                        </span>
+                      ) : null}
+                    </button>
+                  ))}
+
+                  {overflowNavItems.length > 0 ? (
+                    <button
+                      ref={moreButtonRef}
+                      type="button"
+                      class={`oide-tab oide-ctrl-nav-tab oide-ctrl-more-btn${moreSummary.hasActiveOverflow ? " oide-ctrl-more-btn--active" : ""}`}
+                      aria-haspopup="dialog"
+                      aria-expanded={moreMenuOpen}
+                      aria-controls="cockpit-more-dialog"
+                      aria-current={
+                        moreSummary.hasActiveOverflow ? "page" : undefined
+                      }
+                      onClick={() => setMoreMenuOpen((open) => !open)}
+                    >
+                      <span>{moreSummary.label}</span>
+                      <span aria-hidden="true">▾</span>
+                    </button>
+                  ) : null}
                 </div>
               </nav>
 
-              {tab === "courses" ? (
-                <div class="oide-ctrl-grid-2">
-                  <section class="oide-ctrl-card">
-                    <div>
-                      <h2 class="oide-ctrl-heading">Kurse</h2>
-                      <p class="oide-ctrl-subtitle">
-                        Kurs anlegen oder auswählen, um Aufgaben zu verwalten.
-                      </p>
-                    </div>
-                    <form
-                      onSubmit={(e) => void handleCreateCourse(e)}
-                      style={{ display: "flex", flexDirection: "column", gap: "10px" }}
-                    >
-                      <input
-                        type="text"
-                        class="oide-ctrl-input"
-                        placeholder="Kurstitel (z. B. EF Informatik Kurs 1)"
-                        value={newCourseTitle}
-                        onInput={(e) => setNewCourseTitle(e.currentTarget.value)}
-                      />
-                      <div class="oide-ctrl-row-nowrap">
-                        <input
-                          type="text"
-                          class="oide-ctrl-input"
-                          placeholder="Slug (optional, z. B. 2026-27/ef-inf-1)"
-                          value={newCourseSlug}
-                          onInput={(e) => setNewCourseSlug(e.currentTarget.value)}
-                          style={{ flex: "1 1 auto" }}
-                        />
-                        <input
-                          type="text"
-                          class="oide-ctrl-input"
-                          placeholder="Schuljahr"
-                          value={newCourseYear}
-                          onInput={(e) => setNewCourseYear(e.currentTarget.value)}
-                          style={{ width: "110px", flexShrink: 0 }}
-                        />
-                      </div>
-                      <button type="submit" class="oide-btn oide-btn--primary">
-                        Kurs anlegen
-                      </button>
-                    </form>
-
-                    <ul class="oide-ctrl-list">
-                      {courses.map((course) => (
-                        <li key={course.id}>
-                          <button
-                            type="button"
-                            class="oide-ctrl-course-btn"
-                            aria-current={course.id === selectedCourseId ? "true" : undefined}
-                            onClick={() => setSelectedCourseId(course.id)}
-                          >
-                            <span style={{ fontWeight: 600, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                              {course.title}
-                            </span>
-                            <span class="oide-ctrl-course-meta">
-                              {course.slug} · {course.schoolYear}
-                            </span>
-                          </button>
-                        </li>
-                      ))}
-                      {courses.length === 0 ? (
-                        <li class="oide-ctrl-empty">Noch keine Kurse vorhanden.</li>
-                      ) : null}
-                    </ul>
-                  </section>
-
-                  <section class="oide-ctrl-card">
-                    <div>
-                      <h2 class="oide-ctrl-heading">Aufgaben</h2>
-                      <p class="oide-ctrl-subtitle">
-                        Neue Aufgabe für den gewählten Kurs anlegen.
-                      </p>
-                    </div>
-                    <form
-                      onSubmit={(e) => void handleCreateAssignment(e)}
-                      style={{ display: "flex", flexDirection: "column", gap: "10px" }}
-                    >
-                      <input
-                        type="text"
-                        class="oide-ctrl-input"
-                        placeholder="Aufgabentitel (z. B. Vorzeichen prüfen)"
-                        value={newAssignTitle}
-                        onInput={(e) => setNewAssignTitle(e.currentTarget.value)}
-                      />
-                      <input
-                        type="text"
-                        class="oide-ctrl-input"
-                        placeholder="Slug (optional, z. B. ef-inf-1/vorzeichen-pruefen)"
-                        value={newAssignSlug}
-                        onInput={(e) => setNewAssignSlug(e.currentTarget.value)}
-                      />
-                      <div class="oide-ctrl-row-nowrap">
-                        <select
-                          aria-label="Modultyp"
-                          class="oide-select oide-ctrl-select"
-                          value={newAssignKind}
-                          onChange={(e) => setNewAssignKind(e.currentTarget.value as ModuleKind)}
-                          style={{ flex: "1 1 auto" }}
-                        >
-                          {MODULE_KINDS.map((k) => (
-                            <option key={k.id} value={k.id}>
-                              {k.label}
-                            </option>
-                          ))}
-                        </select>
-                        <select
-                          aria-label="Modus"
-                          class="oide-select oide-ctrl-select"
-                          value={newAssignPreset}
-                          onChange={(e) =>
-                            setNewAssignPreset(e.currentTarget.value as PedagogicalPreset)
-                          }
-                        >
-                          {PRESETS.map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
+              {moreMenuOpen ? (
+                <div
+                  class="oide-ctrl-menu-backdrop"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    moreButtonRef.current?.focus();
+                  }}
+                >
+                  <div
+                    id="cockpit-more-dialog"
+                    ref={moreDialogRef}
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label="Weitere Cockpit-Bereiche"
+                    class="oide-ctrl-menu-dialog"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <div class="oide-ctrl-menu-header">
+                      <h2 class="oide-ctrl-subheading">Weitere Bereiche</h2>
                       <button
-                        type="submit"
-                        class="oide-btn oide-btn--primary"
-                        disabled={selectedCourseId.length === 0}
+                        type="button"
+                        class="oide-btn oide-ctrl-touch-btn"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          moreButtonRef.current?.focus();
+                        }}
                       >
-                        Aufgabe erstellen
+                        Schließen
                       </button>
-                    </form>
+                    </div>
+                    <ul class="oide-ctrl-menu-list">
+                      {overflowNavItems.map((item) => {
+                        const isActive = tab === item.id;
+                        return (
+                          <li key={item.id}>
+                            <button
+                              type="button"
+                              class={`oide-ctrl-menu-item${isActive ? " oide-ctrl-menu-item--active" : ""}`}
+                              aria-current={isActive ? "page" : undefined}
+                              onClick={() => handleSelectTab(item.id)}
+                            >
+                              <span class="oide-ctrl-menu-item-icon">
+                                {renderTabIcon(item.id)}
+                              </span>
+                              <span class="oide-ctrl-menu-item-body">
+                                <span class="oide-ctrl-menu-item-title">
+                                  {item.label}
+                                </span>
+                                <span class="oide-ctrl-menu-item-desc">
+                                  {item.description}
+                                </span>
+                              </span>
+                              {isActive ? (
+                                <span class="oide-ctrl-badge oide-ctrl-badge--accent">
+                                  Aktiv
+                                </span>
+                              ) : null}
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                </div>
+              ) : null}
 
-                    <ul class="oide-ctrl-list">
-                      {assignments.map((assign) => (
-                        <li key={assign.id} class="oide-ctrl-list-item">
-                          <div style={{ minWidth: 0, flex: "1 1 200px" }}>
-                            <strong style={{ display: "block", fontSize: "14px" }}>
-                              {assign.title}
-                            </strong>
-                            <div class="oide-ctrl-subtitle" style={{ marginTop: "2px" }}>
-                              {assign.slug} · {assign.moduleKind} · {assign.preset}
+              {tab === "lesson" ? (
+                <section
+                  aria-label="Laufende Stunde"
+                  class="oide-ctrl-section"
+                >
+                  {/* Primary compact "Unterricht" summary card */}
+                  <div class="oide-ctrl-card oide-ctrl-lesson-hero">
+                    <div class="oide-ctrl-lesson-header">
+                      <div class="oide-ctrl-lesson-title-block">
+                        <span class="oide-ctrl-eyebrow">Aktuelle Stunde</span>
+                        <h1 class="oide-ctrl-lesson-title">
+                          {selectedCourse !== null
+                            ? selectedCourse.title
+                            : "Noch kein Kurs ausgewählt"}
+                        </h1>
+                        {effectiveAssignment !== null ? (
+                          <div class="oide-ctrl-lesson-assignment">
+                            <span class="oide-ctrl-lesson-assignment-title">
+                              {effectiveAssignment.title}
+                            </span>
+                            <div class="oide-ctrl-row">
+                              <span class="oide-ctrl-badge oide-ctrl-badge--accent">
+                                {getModuleKindLabelDe(
+                                  effectiveAssignment.moduleKind,
+                                )}
+                              </span>
+                              <span class="oide-ctrl-badge">
+                                {getPresetLabelDe(effectiveAssignment.preset)}
+                              </span>
+                              <span
+                                class={`oide-ctrl-badge${openHelpCount > 0 ? " oide-ctrl-badge--warning" : " oide-ctrl-badge--success"}`}
+                              >
+                                {openHelpCount === 0
+                                  ? "Keine offenen Hilferufe"
+                                  : `${openHelpCount} offene${openHelpCount === 1 ? "r Hilferuf" : " Hilferufe"}`}
+                              </span>
                             </div>
                           </div>
-                          <a href="/app" class="oide-btn oide-btn--compact oide-ctrl-link-btn">
-                            <ExpandIcon size={13} />
-                            <span>In IDE öffnen</span>
-                          </a>
-                        </li>
-                      ))}
+                        ) : (
+                          <div class="oide-ctrl-row" style={{ marginTop: "6px" }}>
+                            <span
+                              class={`oide-ctrl-badge${openHelpCount > 0 ? " oide-ctrl-badge--warning" : " oide-ctrl-badge--success"}`}
+                            >
+                              {openHelpCount === 0
+                                ? "Keine offenen Hilferufe"
+                                : `${openHelpCount} offene${openHelpCount === 1 ? "r Hilferuf" : " Hilferufe"}`}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      <div class="oide-ctrl-lesson-selectors">
+                        <div class="oide-ctrl-field">
+                          <span class="oide-ctrl-field-label">
+                            Kurs wechseln ({courses.length})
+                          </span>
+                          {courses.length === 0 ? (
+                            <span class="oide-ctrl-subtitle">
+                              Noch kein Kurs vorhanden.
+                            </span>
+                          ) : (
+                            <ul
+                              aria-label="Verfügbare Kurse"
+                              class="oide-ctrl-course-chips"
+                            >
+                              {courses.map((c) => {
+                                const isCurrent = c.id === selectedCourseId;
+                                return (
+                                  <li key={c.id}>
+                                    <button
+                                      type="button"
+                                      class={`oide-ctrl-course-chip${isCurrent ? " oide-ctrl-course-chip--active" : ""}`}
+                                      aria-current={
+                                        isCurrent ? "true" : undefined
+                                      }
+                                      onClick={() => handleSelectCourse(c.id)}
+                                    >
+                                      {c.title}
+                                    </button>
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          )}
+                        </div>
+
+                        <label class="oide-ctrl-field">
+                          <span class="oide-ctrl-field-label">Aufgabe</span>
+                          <select
+                            aria-label="Aktuelle Aufgabe"
+                            class="oide-select oide-ctrl-select oide-ctrl-touch-select"
+                            value={activeAssignmentId}
+                            disabled={assignments.length === 0}
+                            onChange={(e) =>
+                              setSelectedAssignmentId(e.currentTarget.value)
+                            }
+                          >
+                            {assignments.length === 0 ? (
+                              <option value="">Keine Aufgabe im Kurs</option>
+                            ) : null}
+                            {assignments.map((a) => (
+                              <option key={a.id} value={a.id}>
+                                {a.title}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      </div>
+                    </div>
+
+                    {assignmentSelection.warningMessage !== null ? (
+                      <div
+                        role="status"
+                        class="oide-ctrl-banner oide-ctrl-banner--warning"
+                      >
+                        <span>{assignmentSelection.warningMessage}</span>
+                      </div>
+                    ) : null}
+
+                    {/* Direct classroom actions for IDE, Hilfe, Beamer */}
+                    <div class="oide-ctrl-action-row">
+                      <a
+                        href="/app"
+                        class="oide-btn oide-btn--primary oide-ctrl-touch-btn oide-ctrl-link-btn"
+                      >
+                        <ExpandIcon size={15} />
+                        <span>In IDE öffnen</span>
+                      </a>
+                      <button
+                        type="button"
+                        class="oide-btn oide-ctrl-touch-btn"
+                        onClick={() => handleSelectTab("help")}
+                      >
+                        <HandIcon size={15} />
+                        <span>
+                          Hilfe{openHelpCount > 0 ? ` (${openHelpCount})` : ""}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        class="oide-btn oide-ctrl-touch-btn"
+                        onClick={() => handleSelectTab("beamer")}
+                      >
+                        <EyeIcon size={15} />
+                        <span>
+                          {activeBeamer !== null
+                            ? "Beamer (aktiv)"
+                            : "Beamer steuern"}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        class="oide-btn oide-btn--ghost oide-ctrl-touch-btn"
+                        aria-expanded={showCreateForms}
+                        aria-controls="cockpit-create-drawer"
+                        onClick={() => setShowCreateForms((prev) => !prev)}
+                      >
+                        <span>
+                          {showCreateForms
+                            ? "Anlegen ausblenden"
+                            : "Kurs / Aufgabe anlegen"}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Creation forms kept behind explicit action */}
+                  {showCreateForms ? (
+                    <div
+                      id="cockpit-create-drawer"
+                      class="oide-ctrl-grid-2"
+                    >
+                      <section class="oide-ctrl-card">
+                        <div>
+                          <h2 class="oide-ctrl-heading">Neuen Kurs anlegen</h2>
+                          <p class="oide-ctrl-subtitle">
+                            Kurstitel genügt — der kanonische Slug wird
+                            automatisch erzeugt.
+                          </p>
+                        </div>
+                        <form
+                          onSubmit={(e) => void handleCreateCourse(e)}
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: "10px",
+                          }}
+                        >
+                          <input
+                            type="text"
+                            class="oide-ctrl-input"
+                            placeholder="Kurstitel (z. B. EF Informatik Kurs 1)"
+                            value={newCourseTitle}
+                            onInput={(e) =>
+                              setNewCourseTitle(e.currentTarget.value)
+                            }
+                          />
+                          <div class="oide-ctrl-row-nowrap">
+                            <input
+                              type="text"
+                              class="oide-ctrl-input"
+                              placeholder="Schuljahr (z. B. 2026/27)"
+                              value={newCourseYear}
+                              onInput={(e) =>
+                                setNewCourseYear(e.currentTarget.value)
+                              }
+                            />
+                            <input
+                              type="text"
+                              class="oide-ctrl-input"
+                              placeholder="Slug (optional)"
+                              value={newCourseSlug}
+                              onInput={(e) =>
+                                setNewCourseSlug(e.currentTarget.value)
+                              }
+                            />
+                          </div>
+                          <button
+                            type="submit"
+                            class="oide-btn oide-btn--primary oide-ctrl-touch-btn"
+                          >
+                            Kurs anlegen
+                          </button>
+                        </form>
+                      </section>
+
+                      <section class="oide-ctrl-card">
+                        <div>
+                          <h2 class="oide-ctrl-heading">
+                            Neue Aufgabe anlegen
+                          </h2>
+                          <p class="oide-ctrl-subtitle">
+                            Für Kurs:{" "}
+                            <strong>
+                              {selectedCourse?.title ?? "Bitte Kurs wählen"}
+                            </strong>
+                          </p>
+                        </div>
+                        <form
+                          onSubmit={(e) => void handleCreateAssignment(e)}
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: "10px",
+                          }}
+                        >
+                          <input
+                            type="text"
+                            class="oide-ctrl-input"
+                            placeholder="Aufgabentitel (z. B. Vorzeichen prüfen)"
+                            value={newAssignTitle}
+                            onInput={(e) =>
+                              setNewAssignTitle(e.currentTarget.value)
+                            }
+                          />
+                          <div class="oide-ctrl-row-nowrap">
+                            <select
+                              aria-label="Modultyp"
+                              class="oide-select oide-ctrl-select"
+                              value={newAssignKind}
+                              onChange={(e) =>
+                                setNewAssignKind(
+                                  e.currentTarget.value as ModuleKind,
+                                )
+                              }
+                              style={{ flex: "1 1 auto" }}
+                            >
+                              {MODULE_KINDS.map((k) => (
+                                <option key={k.id} value={k.id}>
+                                  {k.label}
+                                </option>
+                              ))}
+                            </select>
+                            <select
+                              aria-label="Modus"
+                              class="oide-select oide-ctrl-select"
+                              value={newAssignPreset}
+                              onChange={(e) =>
+                                setNewAssignPreset(
+                                  e.currentTarget.value as PedagogicalPreset,
+                                )
+                              }
+                            >
+                              {PRESETS.map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <input
+                            type="text"
+                            class="oide-ctrl-input"
+                            placeholder="Slug (optional)"
+                            value={newAssignSlug}
+                            onInput={(e) =>
+                              setNewAssignSlug(e.currentTarget.value)
+                            }
+                          />
+                          <button
+                            type="submit"
+                            class="oide-btn oide-btn--primary oide-ctrl-touch-btn"
+                            disabled={selectedCourseId.length === 0}
+                          >
+                            Aufgabe erstellen
+                          </button>
+                        </form>
+                      </section>
+                    </div>
+                  ) : null}
+
+                  {/* Existing assignments list FIRST (readable full titles, zero hover dependency) */}
+                  <section class="oide-ctrl-card">
+                    <div class="oide-ctrl-row" style={{ justifyContent: "space-between" }}>
+                      <div>
+                        <h2 class="oide-ctrl-heading">Aufgaben im Kurs</h2>
+                        <p class="oide-ctrl-subtitle">
+                          {assignments.length} Aufgabe(n) verfügbar · Tippen zum
+                          Auswählen für Hilfe, Beamer und Bewertung.
+                        </p>
+                      </div>
+                    </div>
+
+                    <ul class="oide-ctrl-list">
+                      {assignments.map((assign) => {
+                        const isSelected = assign.id === activeAssignmentId;
+                        return (
+                          <li
+                            key={assign.id}
+                            class={`oide-ctrl-list-item${isSelected ? " oide-ctrl-list-item--accent" : ""}`}
+                          >
+                            <button
+                              type="button"
+                              class="oide-ctrl-assignment-pick"
+                              aria-pressed={isSelected}
+                              onClick={() => setSelectedAssignmentId(assign.id)}
+                            >
+                              <span class="oide-ctrl-full-title">
+                                {assign.title}
+                              </span>
+                              <span class="oide-ctrl-row" style={{ marginTop: "4px" }}>
+                                <span class="oide-ctrl-badge">
+                                  {getModuleKindLabelDe(assign.moduleKind)}
+                                </span>
+                                <span class="oide-ctrl-badge">
+                                  {getPresetLabelDe(assign.preset)}
+                                </span>
+                                {isSelected ? (
+                                  <span class="oide-ctrl-badge oide-ctrl-badge--accent">
+                                    Ausgewählt
+                                  </span>
+                                ) : null}
+                              </span>
+                            </button>
+                            <a
+                              href="/app"
+                              class="oide-btn oide-ctrl-touch-btn oide-ctrl-link-btn"
+                            >
+                              <ExpandIcon size={14} />
+                              <span>IDE</span>
+                            </a>
+                          </li>
+                        );
+                      })}
                       {assignments.length === 0 ? (
-                        <li class="oide-ctrl-empty">Keine Aufgaben in diesem Kurs.</li>
+                        <li class="oide-ctrl-empty">
+                          Keine Aufgaben in diesem Kurs. Nutze „Kurs / Aufgabe
+                          anlegen“, um eine erste Aufgabe zu erstellen.
+                        </li>
                       ) : null}
                     </ul>
                   </section>
-                </div>
+
+                  {/* Technical metadata tucked inside collapsible <details> */}
+                  <details class="oide-ctrl-details">
+                    <summary class="oide-ctrl-details-summary">
+                      Technische Details (Slugs &amp; Sicherheitsstatus)
+                    </summary>
+                    <div class="oide-ctrl-details-body">
+                      {selectedCourse !== null ? (
+                        <div>
+                          <strong>Kurs-Slug:</strong>{" "}
+                          <code>{selectedCourse.slug}</code> · Schuljahr:{" "}
+                          {selectedCourse.schoolYear}
+                        </div>
+                      ) : null}
+                      {effectiveAssignment !== null ? (
+                        <div>
+                          <strong>Aufgaben-Slug:</strong>{" "}
+                          <code>{effectiveAssignment.slug}</code>
+                        </div>
+                      ) : null}
+                      <div>
+                        <strong>Bereich:</strong> Zone 2 (Control ·
+                        frame-ancestors &apos;none&apos; · 0 Execution-Worker ·
+                        {courses.length} Kurs(e))
+                      </div>
+                    </div>
+                  </details>
+                </section>
               ) : null}
 
               {tab === "help" ? (
                 <HelpQueuePanel
                   courses={courses}
                   selectedCourseId={selectedCourseId}
-                  onSelectCourse={setSelectedCourseId}
+                  onSelectCourse={handleSelectCourse}
+                  selectedAssignmentTitle={effectiveAssignment?.title ?? null}
+                  onOpenAssignment={() => handleSelectTab("lesson")}
+                  onQueueCountChange={setOpenHelpCount}
                   apiFetch={apiFetch}
                   onNotice={setNotice}
                   onError={setErrorMsg}
@@ -782,8 +1542,10 @@ export function CockpitApp() {
                 <SpeedGraderPanel
                   courses={courses}
                   selectedCourseId={selectedCourseId}
-                  onSelectCourse={setSelectedCourseId}
+                  onSelectCourse={handleSelectCourse}
                   assignments={assignments}
+                  selectedAssignmentId={activeAssignmentId}
+                  onSelectAssignment={setSelectedAssignmentId}
                   apiFetch={apiFetch}
                   onNotice={setNotice}
                   onError={setErrorMsg}
@@ -794,8 +1556,10 @@ export function CockpitApp() {
                 <OralExamPanel
                   courses={courses}
                   selectedCourseId={selectedCourseId}
-                  onSelectCourse={setSelectedCourseId}
+                  onSelectCourse={handleSelectCourse}
                   assignments={assignments}
+                  selectedAssignmentId={activeAssignmentId}
+                  onSelectAssignment={setSelectedAssignmentId}
                   apiFetch={apiFetch}
                   onNotice={setNotice}
                   onError={setErrorMsg}
@@ -806,7 +1570,7 @@ export function CockpitApp() {
                 <ExamControlPanel
                   courses={courses}
                   selectedCourseId={selectedCourseId}
-                  onSelectCourse={setSelectedCourseId}
+                  onSelectCourse={handleSelectCourse}
                   assignments={assignments}
                   apiFetch={apiFetch}
                   onNotice={setNotice}
@@ -815,22 +1579,28 @@ export function CockpitApp() {
               ) : null}
 
               {tab === "beamer" ? (
-                <section class="oide-ctrl-section">
+                <section class="oide-ctrl-section" aria-label="Beamer-Steuerung">
                   <div class="oide-ctrl-card">
                     <div>
-                      <h2 class="oide-ctrl-heading">Dual-Screen Beamer-Steuerung</h2>
+                      <h2 class="oide-ctrl-heading">
+                        Beamer-Steuerung (Anonym · 0 Namen)
+                      </h2>
                       <p class="oide-ctrl-subtitle">
-                        Anonyme Projektion (0 PII) im High-Contrast-Hellmodus. Opt-Out-Schüler
-                        werden automatisch herausgefiltert.
+                        Projiziere eine oder zwei freigegebene anonyme Lösungen
+                        mit Ausschnitt, Schriftgröße, Zeilenumbruch und
+                        markierten Zeilen. Opt-out und Widerruf wirken sofort —
+                        auch bei Pause.
                       </p>
                     </div>
 
                     <div class="oide-ctrl-toolbar">
                       <select
                         aria-label="Kurs für Beamer"
-                        class="oide-select oide-ctrl-select"
+                        class="oide-select oide-ctrl-select oide-ctrl-touch-select"
                         value={selectedCourseId}
-                        onChange={(e) => setSelectedCourseId(e.currentTarget.value)}
+                        onChange={(e) =>
+                          handleSelectCourse(e.currentTarget.value)
+                        }
                       >
                         {courses.map((c) => (
                           <option key={c.id} value={c.id}>
@@ -840,49 +1610,56 @@ export function CockpitApp() {
                       </select>
                       <select
                         aria-label="Aufgabe filtern (optional)"
-                        class="oide-select oide-ctrl-select"
-                        value={beamerAssignmentId}
-                        onChange={(e) => setBeamerAssignmentId(e.currentTarget.value)}
+                        class="oide-select oide-ctrl-select oide-ctrl-touch-select"
+                        value={activeAssignmentId}
+                        onChange={(e) =>
+                          setSelectedAssignmentId(e.currentTarget.value)
+                        }
                       >
                         <option value="">Alle Aufgaben im Kurs</option>
                         {assignments.map((a) => (
                           <option key={a.id} value={a.id}>
-                            {a.title} ({a.moduleKind})
+                            {a.title}
                           </option>
                         ))}
                       </select>
                       <button
                         type="button"
-                        class="oide-btn oide-btn--primary"
+                        class="oide-btn oide-btn--primary oide-ctrl-touch-btn"
                         onClick={() => void handleStartBeamer()}
                         disabled={selectedCourseId.length === 0}
                       >
-                        <EyeIcon size={14} />
-                        <span>Beamer-Sitzung starten</span>
+                        <EyeIcon size={15} />
+                        <span>
+                          {activeBeamer !== null
+                            ? "Neue Sitzung starten"
+                            : "Beamer-Sitzung starten"}
+                        </span>
                       </button>
                       {beamerOpenUrl !== null ? (
                         <a
                           href={beamerOpenUrl}
                           target="_blank"
                           rel="noopener noreferrer"
-                          class="oide-btn oide-btn--primary oide-ctrl-link-btn"
+                          class="oide-btn oide-btn--primary oide-ctrl-touch-btn oide-ctrl-link-btn"
                         >
-                          <ExpandIcon size={14} />
-                          <span>/beamer öffnen</span>
+                          <ExpandIcon size={15} />
+                          <span>Beamer-Fenster öffnen</span>
                         </a>
                       ) : null}
                       {activeBeamer !== null ? (
                         <button
                           type="button"
-                          class="oide-btn"
+                          class="oide-btn oide-ctrl-touch-btn"
                           onClick={() =>
                             void loadBeamerCandidates(
                               activeBeamer.courseId,
                               activeBeamer.assignmentId,
+                              activeBeamer.session.token,
                             )
                           }
                         >
-                          <HistoryIcon size={14} />
+                          <HistoryIcon size={15} />
                           <span>Lösungen aktualisieren</span>
                         </button>
                       ) : null}
@@ -890,46 +1667,441 @@ export function CockpitApp() {
                   </div>
 
                   {activeBeamer !== null ? (
-                    <div class="oide-ctrl-card">
-                      <div class="oide-ctrl-row" style={{ justifyContent: "space-between" }}>
-                        <h3 class="oide-ctrl-subheading">Freigegebene Lösungen</h3>
-                        <span class="oide-ctrl-subtitle" style={{ margin: 0 }}>
-                          Topic: <code>{activeBeamer.session.streamTopic}</code> · Gültig bis:{" "}
-                          {activeBeamer.session.expiresAt}
-                        </span>
-                      </div>
+                    <>
+                      <div class="oide-ctrl-card">
+                        <h3 class="oide-ctrl-subheading">
+                          Auswahl &amp; Darstellungsoptionen
+                        </h3>
 
-                      {beamerCandidates.length === 0 ? (
-                        <div class="oide-ctrl-empty">
-                          Keine freigegebenen Schüler-Workspaces (Opt-Out wird automatisch
-                          gefiltert).
-                        </div>
-                      ) : (
-                        <div class="oide-ctrl-list">
-                          {beamerCandidates.map((candidate) => (
-                            <div key={candidate.workspaceId} class="oide-ctrl-list-item">
-                              <div style={{ minWidth: 0 }}>
-                                <div class="oide-ctrl-row">
-                                  <strong>{candidate.anonymousLabel}</strong>
-                                  <span class="oide-ctrl-badge">{candidate.moduleKind}</span>
+                        {beamerCandidates.length === 0 ? (
+                          <div class="oide-ctrl-empty">
+                            Keine freigegebenen Lösungen vorhanden (Opt-out wird
+                            automatisch ausgeschlossen).
+                          </div>
+                        ) : (
+                          <>
+                            <div class="oide-ctrl-form-grid">
+                              <label class="oide-ctrl-field">
+                                <span class="oide-ctrl-field-label">
+                                  Lösung A (Hauptansicht)
+                                </span>
+                                <select
+                                  aria-label="Lösung A auswählen"
+                                  class="oide-select oide-ctrl-select oide-ctrl-touch-select"
+                                  value={primaryWorkspaceId}
+                                  onChange={(e) => {
+                                    const next = e.currentTarget.value;
+                                    setPrimaryWorkspaceId(next);
+                                    if (secondaryWorkspaceId === next) {
+                                      setSecondaryWorkspaceId("");
+                                    }
+                                  }}
+                                >
+                                  {beamerCandidates.map((c) => (
+                                    <option
+                                      key={c.workspaceId}
+                                      value={c.workspaceId}
+                                    >
+                                      {c.anonymousLabel} (
+                                      {getModuleKindLabelDe(c.moduleKind)})
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+
+                              <label class="oide-ctrl-field">
+                                <span class="oide-ctrl-field-label">
+                                  Lösung B (optional für Vergleich)
+                                </span>
+                                <select
+                                  aria-label="Lösung B für Vergleich auswählen"
+                                  class="oide-select oide-ctrl-select oide-ctrl-touch-select"
+                                  value={secondaryWorkspaceId}
+                                  onChange={(e) =>
+                                    setSecondaryWorkspaceId(
+                                      e.currentTarget.value,
+                                    )
+                                  }
+                                >
+                                  <option value="">
+                                    Keine (Einzelansicht)
+                                  </option>
+                                  {beamerCandidates
+                                    .filter(
+                                      (c) =>
+                                        c.workspaceId !== primaryWorkspaceId,
+                                    )
+                                    .map((c) => (
+                                      <option
+                                        key={c.workspaceId}
+                                        value={c.workspaceId}
+                                      >
+                                        {c.anonymousLabel} (
+                                        {getModuleKindLabelDe(c.moduleKind)})
+                                      </option>
+                                    ))}
+                                </select>
+                              </label>
+                            </div>
+
+                            {/* Reading controls: font size, wrap, compare mode, pause */}
+                            <div class="oide-ctrl-toolbar">
+                              <label class="oide-ctrl-inline-field">
+                                <span>Schriftgröße:</span>
+                                <select
+                                  aria-label="Beamer-Schriftgröße"
+                                  class="oide-select oide-ctrl-select"
+                                  value={fontScale}
+                                  onChange={(e) =>
+                                    setFontScale(
+                                      e.currentTarget.value as BeamerFontScale,
+                                    )
+                                  }
+                                >
+                                  <option value="md">Normal</option>
+                                  <option value="lg">Groß</option>
+                                  <option value="xl">Sehr groß</option>
+                                </select>
+                              </label>
+
+                              {secondaryCandidate !== null ? (
+                                <label class="oide-ctrl-inline-field">
+                                  <span>Vergleich:</span>
+                                  <select
+                                    aria-label="Vergleichsmodus"
+                                    class="oide-select oide-ctrl-select"
+                                    value={
+                                      compareMode === "single"
+                                        ? "split"
+                                        : compareMode
+                                    }
+                                    onChange={(e) =>
+                                      setCompareMode(
+                                        e.currentTarget
+                                          .value as BeamerCompareMode,
+                                      )
+                                    }
+                                  >
+                                    <option value="split">
+                                      Nebeneinander (Full HD)
+                                    </option>
+                                    <option value="toggle">
+                                      Im Wechsel (A / B)
+                                    </option>
+                                  </select>
+                                </label>
+                              ) : null}
+
+                              {secondaryCandidate !== null &&
+                              compareMode === "toggle" ? (
+                                <div
+                                  class="oide-ctrl-row"
+                                  role="group"
+                                  aria-label="Aktive Lösung im Wechselmodus"
+                                >
+                                  <button
+                                    type="button"
+                                    class={`oide-btn oide-ctrl-touch-btn${activePane === "a" ? " oide-btn--primary" : ""}`}
+                                    onClick={() => {
+                                      setActivePane("a");
+                                      void handleStageProjection({
+                                        nextActivePane: "a",
+                                      });
+                                    }}
+                                  >
+                                    Zeige A
+                                  </button>
+                                  <button
+                                    type="button"
+                                    class={`oide-btn oide-ctrl-touch-btn${activePane === "b" ? " oide-btn--primary" : ""}`}
+                                    onClick={() => {
+                                      setActivePane("b");
+                                      void handleStageProjection({
+                                        nextActivePane: "b",
+                                      });
+                                    }}
+                                  >
+                                    Zeige B
+                                  </button>
                                 </div>
-                                <div class="oide-ctrl-subtitle" style={{ marginTop: "2px" }}>
-                                  Slot: {candidate.slotId} · {candidate.fileCount} Datei(en)
-                                </div>
-                              </div>
+                              ) : null}
+
+                              <label class="oide-ctrl-toggle-label">
+                                <input
+                                  type="checkbox"
+                                  checked={lineWrap}
+                                  onChange={(e) =>
+                                    setLineWrap(e.currentTarget.checked)
+                                  }
+                                />
+                                <span>Zeilenumbruch</span>
+                              </label>
+
                               <button
                                 type="button"
-                                class="oide-btn oide-btn--primary"
-                                onClick={() => void handleStageWorkspace(candidate)}
+                                class={`oide-btn oide-ctrl-touch-btn${paused ? " oide-btn--primary" : ""}`}
+                                aria-pressed={paused}
+                                onClick={() => {
+                                  const nextPaused = !paused;
+                                  setPaused(nextPaused);
+                                  void handleStageProjection({
+                                    nextPaused,
+                                  });
+                                }}
                               >
-                                <EyeIcon size={14} />
-                                <span>Auf Beamer projizieren</span>
+                                <span>
+                                  {paused ? "Pausiert (Fortsetzen)" : "Pausieren"}
+                                </span>
                               </button>
                             </div>
-                          ))}
+
+                            {/* Excerpt & highlighted lines for Solution A */}
+                            <div class="oide-ctrl-excerpt-grid">
+                              <label class="oide-ctrl-field">
+                                <span class="oide-ctrl-field-label">
+                                  Ausschnitt A · Von Zeile
+                                </span>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  class="oide-ctrl-input"
+                                  placeholder="1"
+                                  value={excerptStartText}
+                                  onInput={(e) =>
+                                    setExcerptStartText(e.currentTarget.value)
+                                  }
+                                />
+                              </label>
+                              <label class="oide-ctrl-field">
+                                <span class="oide-ctrl-field-label">
+                                  Ausschnitt A · Bis Zeile
+                                </span>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  class="oide-ctrl-input"
+                                  placeholder="Ende"
+                                  value={excerptEndText}
+                                  onInput={(e) =>
+                                    setExcerptEndText(e.currentTarget.value)
+                                  }
+                                />
+                              </label>
+                              <label class="oide-ctrl-field">
+                                <span class="oide-ctrl-field-label">
+                                  Markierte Zeilen A (z. B. 3, 5-7)
+                                </span>
+                                <input
+                                  type="text"
+                                  class="oide-ctrl-input"
+                                  placeholder="z. B. 2, 5-8"
+                                  value={highlightText}
+                                  onInput={(e) =>
+                                    setHighlightText(e.currentTarget.value)
+                                  }
+                                />
+                              </label>
+                            </div>
+
+                            {/* Excerpt & highlighted lines for Solution B when comparing */}
+                            {secondaryCandidate !== null ? (
+                              <div class="oide-ctrl-excerpt-grid">
+                                <label class="oide-ctrl-field">
+                                  <span class="oide-ctrl-field-label">
+                                    Ausschnitt B · Von Zeile
+                                  </span>
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    class="oide-ctrl-input"
+                                    placeholder="1"
+                                    value={secondaryExcerptStartText}
+                                    onInput={(e) =>
+                                      setSecondaryExcerptStartText(
+                                        e.currentTarget.value,
+                                      )
+                                    }
+                                  />
+                                </label>
+                                <label class="oide-ctrl-field">
+                                  <span class="oide-ctrl-field-label">
+                                    Ausschnitt B · Bis Zeile
+                                  </span>
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    class="oide-ctrl-input"
+                                    placeholder="Ende"
+                                    value={secondaryExcerptEndText}
+                                    onInput={(e) =>
+                                      setSecondaryExcerptEndText(
+                                        e.currentTarget.value,
+                                      )
+                                    }
+                                  />
+                                </label>
+                                <label class="oide-ctrl-field">
+                                  <span class="oide-ctrl-field-label">
+                                    Markierte Zeilen B (z. B. 4, 9-10)
+                                  </span>
+                                  <input
+                                    type="text"
+                                    class="oide-ctrl-input"
+                                    placeholder="z. B. 4, 9-10"
+                                    value={secondaryHighlightText}
+                                    onInput={(e) =>
+                                      setSecondaryHighlightText(
+                                        e.currentTarget.value,
+                                      )
+                                    }
+                                  />
+                                </label>
+                              </div>
+                            ) : null}
+
+                            <div class="oide-ctrl-toolbar">
+                              <button
+                                type="button"
+                                class="oide-btn oide-btn--primary oide-ctrl-touch-btn"
+                                onClick={() => void handleStageProjection()}
+                              >
+                                <EyeIcon size={15} />
+                                <span>
+                                  {secondaryCandidate !== null
+                                    ? "Vergleich auf Beamer projizieren"
+                                    : "Auf Beamer projizieren"}
+                                </span>
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </div>
+
+                      {/* Anonymous Beamer preview without admin chrome or student names */}
+                      {previewPrimaryWs !== null ? (
+                        <div class="oide-ctrl-card">
+                          <div class="oide-ctrl-row" style={{ justifyContent: "space-between" }}>
+                            <div>
+                              <h3 class="oide-ctrl-subheading">
+                                Anonyme Beamer-Vorschau
+                              </h3>
+                              <p class="oide-ctrl-subtitle">
+                                Tippe auf eine Codezeile, um sie direkt zu
+                                markieren. Keine Schülernamen, keine
+                                Ausführung.
+                              </p>
+                            </div>
+                          </div>
+
+                          <div
+                            class="oide-ctrl-beamer-preview"
+                            data-theme="hc-light"
+                          >
+                            <div
+                              class={
+                                previewSecondaryWs !== null
+                                  ? "oide-beamer-compare-grid oide-beamer-compare-grid--preview"
+                                  : undefined
+                              }
+                            >
+                              <BeamerSolutionView
+                                workspace={previewPrimaryWs}
+                                displayLabel={
+                                  primaryCandidate?.anonymousLabel ?? "Lösung A"
+                                }
+                                fontScale={fontScale}
+                                lineWrap={lineWrap}
+                                compact
+                                options={{
+                                  ...(parseOptionalPositiveInt(
+                                    excerptStartText,
+                                  ) !== undefined
+                                    ? {
+                                        excerptStartLine:
+                                          parseOptionalPositiveInt(
+                                            excerptStartText,
+                                          ),
+                                      }
+                                    : {}),
+                                  ...(parseOptionalPositiveInt(
+                                    excerptEndText,
+                                  ) !== undefined
+                                    ? {
+                                        excerptEndLine:
+                                          parseOptionalPositiveInt(
+                                            excerptEndText,
+                                          ),
+                                      }
+                                    : {}),
+                                  highlightLines: parsedPrimaryHighlights,
+                                }}
+                                onLineClick={(ln) =>
+                                  handleTogglePreviewHighlight("a", ln)
+                                }
+                              />
+                              {previewSecondaryWs !== null ? (
+                                <BeamerSolutionView
+                                  workspace={previewSecondaryWs}
+                                  displayLabel={
+                                    secondaryCandidate?.anonymousLabel ??
+                                    "Lösung B"
+                                  }
+                                  fontScale={fontScale}
+                                  lineWrap={lineWrap}
+                                  compact
+                                  options={{
+                                    ...(parseOptionalPositiveInt(
+                                      secondaryExcerptStartText,
+                                    ) !== undefined
+                                      ? {
+                                          excerptStartLine:
+                                            parseOptionalPositiveInt(
+                                              secondaryExcerptStartText,
+                                            ),
+                                        }
+                                      : {}),
+                                    ...(parseOptionalPositiveInt(
+                                      secondaryExcerptEndText,
+                                    ) !== undefined
+                                      ? {
+                                          excerptEndLine:
+                                            parseOptionalPositiveInt(
+                                              secondaryExcerptEndText,
+                                            ),
+                                        }
+                                      : {}),
+                                    highlightLines: parsedSecondaryHighlights,
+                                  }}
+                                  onLineClick={(ln) =>
+                                    handleTogglePreviewHighlight("b", ln)
+                                  }
+                                />
+                              ) : null}
+                            </div>
+                          </div>
                         </div>
-                      )}
-                    </div>
+                      ) : null}
+
+                      <details class="oide-ctrl-details">
+                        <summary class="oide-ctrl-details-summary">
+                          Technische Beamer-Details
+                        </summary>
+                        <div class="oide-ctrl-details-body">
+                          <div>
+                            <strong>Stream-Topic:</strong>{" "}
+                            <code>{activeBeamer.session.streamTopic}</code>
+                          </div>
+                          <div>
+                            <strong>Gültig bis:</strong>{" "}
+                            {activeBeamer.session.expiresAt}
+                          </div>
+                          <div>
+                            <strong>Freigegebene Lösungen:</strong>{" "}
+                            {beamerCandidates.length}
+                          </div>
+                        </div>
+                      </details>
+                    </>
                   ) : null}
                 </section>
               ) : null}
@@ -938,15 +2110,17 @@ export function CockpitApp() {
                 <section class="oide-ctrl-section">
                   <div class="oide-ctrl-section-header">
                     <div>
-                      <h2 class="oide-ctrl-heading">Fehlermeldungen (Triage-Board)</h2>
+                      <h2 class="oide-ctrl-heading">
+                        Fehlermeldungen (Triage-Board)
+                      </h2>
                       <p class="oide-ctrl-subtitle">
-                        Gemeldete Bug-Cluster sichten, kategorisieren und bei Bedarf für den
-                        Fix-Agenten freigeben.
+                        Gemeldete Bug-Cluster sichten, kategorisieren und bei
+                        Bedarf für den Fix-Agenten freigeben.
                       </p>
                     </div>
                     <button
                       type="button"
-                      class="oide-btn"
+                      class="oide-btn oide-ctrl-touch-btn"
                       onClick={() => void loadBugClusters()}
                     >
                       <HistoryIcon size={14} />
@@ -962,15 +2136,26 @@ export function CockpitApp() {
                     <div class="oide-ctrl-list">
                       {bugClusters.map((cluster) => (
                         <div key={cluster.clusterId} class="oide-ctrl-card">
-                          <div class="oide-ctrl-row" style={{ justifyContent: "space-between" }}>
+                          <div
+                            class="oide-ctrl-row"
+                            style={{ justifyContent: "space-between" }}
+                          >
                             <div class="oide-ctrl-row">
                               <strong>{cluster.bestSamplePublicId}</strong>
-                              <span class="oide-ctrl-badge">{cluster.moduleKind}</span>
-                              <span class="oide-ctrl-badge">{cluster.category}</span>
-                              <span class="oide-ctrl-subtitle" style={{ margin: 0 }}>
+                              <span class="oide-ctrl-badge">
+                                {cluster.moduleKind}
+                              </span>
+                              <span class="oide-ctrl-badge">
+                                {cluster.category}
+                              </span>
+                              <span
+                                class="oide-ctrl-subtitle"
+                                style={{ margin: 0 }}
+                              >
                                 {cluster.reportCount} Meldung(en)
                               </span>
-                              {cluster.quarantineState === "exam_quarantine" ? (
+                              {cluster.quarantineState ===
+                              "exam_quarantine" ? (
                                 <span class="oide-ctrl-badge oide-ctrl-badge--warning">
                                   Klausur-Quarantäne
                                 </span>
@@ -979,7 +2164,11 @@ export function CockpitApp() {
                             <button
                               type="button"
                               class="oide-btn oide-btn--compact"
-                              onClick={() => void handleDownloadRepro(cluster.bestSamplePublicId)}
+                              onClick={() =>
+                                void handleDownloadRepro(
+                                  cluster.bestSamplePublicId,
+                                )
+                              }
                             >
                               <DownloadIcon size={14} />
                               <span>Repro-JSON</span>
@@ -987,15 +2176,21 @@ export function CockpitApp() {
                           </div>
 
                           <div class="oide-ctrl-row" style={{ gap: "14px" }}>
-                            <label class="oide-ctrl-row" style={{ gap: "6px", fontSize: "13px" }}>
-                              <span style={{ color: "var(--oide-fg-muted)" }}>Status:</span>
+                            <label
+                              class="oide-ctrl-row"
+                              style={{ gap: "6px", fontSize: "13px" }}
+                            >
+                              <span style={{ color: "var(--oide-fg-muted)" }}>
+                                Status:
+                              </span>
                               <select
                                 aria-label={`Status für Cluster ${cluster.clusterId}`}
                                 class="oide-select oide-ctrl-select"
                                 value={cluster.status}
                                 onChange={(e) =>
                                   void handleTriageUpdate(cluster.clusterId, {
-                                    status: e.currentTarget.value as BugClusterStatus,
+                                    status: e.currentTarget
+                                      .value as BugClusterStatus,
                                   })
                                 }
                               >
@@ -1009,7 +2204,11 @@ export function CockpitApp() {
 
                             <label
                               class="oide-ctrl-row"
-                              style={{ gap: "6px", fontSize: "13px", cursor: "pointer" }}
+                              style={{
+                                gap: "6px",
+                                fontSize: "13px",
+                                cursor: "pointer",
+                              }}
                             >
                               <input
                                 type="checkbox"
@@ -1033,18 +2232,6 @@ export function CockpitApp() {
           )}
         </div>
       </main>
-
-      <footer class="oide-zone-e">
-        <div class="oide-statusbar-left">
-          <span>Zone 2 (Control)</span>
-          <span class="oide-statusbar-secondary">
-            · frame-ancestors &apos;none&apos; · 0 Execution-Worker
-          </span>
-        </div>
-        <div class="oide-statusbar-right">
-          <span>{courses.length} Kurs(e)</span>
-        </div>
-      </footer>
     </div>
   );
 }

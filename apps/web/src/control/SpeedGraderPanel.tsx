@@ -59,6 +59,8 @@ export interface SpeedGraderPanelProps {
   readonly selectedCourseId: string;
   readonly onSelectCourse: (courseId: string) => void;
   readonly assignments: readonly AssignmentSummary[];
+  readonly selectedAssignmentId?: string;
+  readonly onSelectAssignment?: (assignmentId: string) => void;
   readonly apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
   readonly onNotice: (msg: string | null) => void;
   readonly onError: (msg: string | null) => void;
@@ -70,12 +72,21 @@ export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
     selectedCourseId,
     onSelectCourse,
     assignments,
+    selectedAssignmentId,
+    onSelectAssignment,
     apiFetch,
     onNotice,
     onError,
   } = props;
 
-  const [assignmentId, setAssignmentId] = useState<string>("");
+  const [localAssignmentId, setLocalAssignmentId] = useState<string>(
+    selectedAssignmentId ?? "",
+  );
+  const assignmentId = selectedAssignmentId ?? localAssignmentId;
+  const setAssignmentId = (nextId: string) => {
+    setLocalAssignmentId(nextId);
+    onSelectAssignment?.(nextId);
+  };
   const [blindMode, setBlindMode] = useState<boolean>(false);
   const [submissions, setSubmissions] = useState<readonly SubmissionItem[]>([]);
   const [selectedIndex, setSelectedIndex] = useState<number>(0);

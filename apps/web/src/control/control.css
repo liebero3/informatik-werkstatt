@@ -775,4 +775,555 @@
     background: var(--oide-module-accent-soft, var(--oide-accent-soft));
     color: var(--oide-module-accent, var(--oide-accent));
   }
+
+  .oide-beamer-pill--highlight {
+    border-color: #9a5b00;
+    background: #fff4cc;
+    color: #5c3400;
+  }
+
+  /* ===================================================================== */
+  /* Adaptive Tablet/Mobile Cockpit Navigation & "Mehr" Dialog (#126)      */
+  /* ===================================================================== */
+  .oide-ctrl-nav {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .oide-ctrl-nav-bar {
+    display: flex;
+    align-items: stretch;
+    gap: 4px;
+    width: 100%;
+    min-width: 0;
+    padding: 4px;
+    border-radius: 12px;
+    border: 1px solid var(--oide-border);
+    background: var(--oide-surface-subtle);
+  }
+
+  .oide-ctrl-nav-tab {
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 44px;
+    padding: 0 10px;
+    border-radius: 9px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .oide-ctrl-more-btn--active {
+    background: var(--oide-accent-soft);
+    color: var(--oide-accent);
+    border: 1px solid var(--oide-accent);
+  }
+
+  .oide-ctrl-count-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 20px;
+    height: 20px;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: var(--oide-warning);
+    color: #ffffff;
+    font-size: 11.5px;
+    font-weight: 700;
+    line-height: 1;
+  }
+
+  .oide-ctrl-menu-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    background: rgba(15, 23, 42, 0.42);
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    padding: 64px 16px 24px;
+  }
+
+  .oide-ctrl-menu-dialog {
+    width: 100%;
+    max-width: 440px;
+    background: var(--oide-surface);
+    border: 1px solid var(--oide-border-strong);
+    border-radius: 14px;
+    box-shadow: var(--oide-shadow-lg, 0 18px 40px rgba(0, 0, 0, 0.2));
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .oide-ctrl-menu-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .oide-ctrl-menu-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .oide-ctrl-menu-item {
+    width: 100%;
+    min-height: 48px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--oide-border);
+    background: var(--oide-surface);
+    color: var(--oide-fg);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .oide-ctrl-menu-item:hover {
+    background: var(--oide-surface-raised);
+    border-color: var(--oide-border-strong);
+  }
+
+  .oide-ctrl-menu-item--active {
+    background: var(--oide-accent-soft);
+    border-color: var(--oide-accent);
+  }
+
+  .oide-ctrl-menu-item-icon {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--oide-accent);
+  }
+
+  .oide-ctrl-menu-item-body {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .oide-ctrl-menu-item-title {
+    font-size: 14px;
+    font-weight: 650;
+    color: var(--oide-fg);
+  }
+
+  .oide-ctrl-menu-item-desc {
+    font-size: 12.5px;
+    color: var(--oide-fg-muted);
+    line-height: 1.35;
+  }
+
+  /* ===================================================================== */
+  /* Compact "Unterricht" Primary View & Touch-Friendly Controls (#126)    */
+  /* ===================================================================== */
+  .oide-ctrl-touch-btn {
+    min-height: 44px;
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+
+  .oide-ctrl-touch-select {
+    min-height: 44px;
+    height: auto;
+    padding-top: 8px;
+    padding-bottom: 8px;
+  }
+
+  .oide-ctrl-lesson-header {
+    display: grid;
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+    gap: 16px;
+    align-items: start;
+  }
+
+  @media (max-width: 767px) {
+    .oide-ctrl-lesson-header {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  .oide-ctrl-lesson-title-block {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .oide-ctrl-eyebrow {
+    font-size: 11.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--oide-fg-muted);
+  }
+
+  .oide-ctrl-lesson-title {
+    margin: 0;
+    font-size: clamp(1.2rem, 2.2vw, 1.55rem);
+    font-weight: 700;
+    line-height: 1.25;
+    color: var(--oide-fg);
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
+  .oide-ctrl-lesson-assignment {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 4px;
+    min-width: 0;
+  }
+
+  .oide-ctrl-lesson-assignment-title {
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1.4;
+    color: var(--oide-fg);
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
+  .oide-ctrl-lesson-selectors {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .oide-ctrl-course-chips {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    max-height: 184px;
+    overflow-y: auto;
+  }
+
+  .oide-ctrl-course-chip {
+    min-height: 44px;
+    padding: 8px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--oide-border);
+    background: var(--oide-surface-raised);
+    color: var(--oide-fg);
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.3;
+    text-align: left;
+    cursor: pointer;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
+  .oide-ctrl-course-chip:hover {
+    border-color: var(--oide-border-strong);
+    background: var(--oide-surface-subtle);
+  }
+
+  .oide-ctrl-course-chip--active {
+    border-color: var(--oide-accent);
+    background: var(--oide-accent-soft);
+    color: var(--oide-accent);
+  }
+
+  .oide-ctrl-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .oide-ctrl-field-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--oide-fg-muted);
+  }
+
+  .oide-ctrl-inline-field {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--oide-fg-muted);
+  }
+
+  .oide-ctrl-toggle-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 44px;
+    padding: 0 10px;
+    border-radius: 8px;
+    border: 1px solid var(--oide-border);
+    background: var(--oide-surface-raised);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .oide-ctrl-action-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+  }
+
+  .oide-ctrl-assignment-pick {
+    flex: 1 1 220px;
+    min-width: 0;
+    min-height: 44px;
+    padding: 4px 0;
+    border: none;
+    background: transparent;
+    color: inherit;
+    text-align: left;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .oide-ctrl-full-title {
+    font-size: 14.5px;
+    font-weight: 650;
+    line-height: 1.38;
+    color: var(--oide-fg);
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
+  .oide-ctrl-context-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: baseline;
+    padding: 10px 14px;
+    border-radius: 10px;
+    border: 1px solid var(--oide-border);
+    background: var(--oide-surface);
+    font-size: 13.5px;
+  }
+
+  .oide-ctrl-context-label {
+    font-weight: 600;
+    color: var(--oide-fg-muted);
+  }
+
+  .oide-ctrl-context-title {
+    font-weight: 650;
+    color: var(--oide-fg);
+    overflow-wrap: anywhere;
+  }
+
+  .oide-ctrl-details {
+    border: 1px solid var(--oide-border);
+    border-radius: 10px;
+    background: var(--oide-surface);
+    padding: 10px 14px;
+  }
+
+  .oide-ctrl-details-summary {
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--oide-fg-muted);
+    min-height: 32px;
+    display: flex;
+    align-items: center;
+  }
+
+  .oide-ctrl-details-body {
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--oide-border);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 12.5px;
+    color: var(--oide-fg-muted);
+    overflow-wrap: anywhere;
+  }
+
+  .oide-ctrl-excerpt-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 140px) minmax(0, 140px) minmax(0, 1fr);
+    gap: 10px;
+    align-items: end;
+  }
+
+  @media (max-width: 639px) {
+    .oide-ctrl-excerpt-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .oide-ctrl-nav-tab {
+      padding: 0 6px;
+      font-size: 12.5px;
+      gap: 4px;
+    }
+  }
+
+  /* ===================================================================== */
+  /* Dual-Solution Beamer Comparison, Highlights & Cockpit Preview (#127)  */
+  /* ===================================================================== */
+  .oide-beamer-switcher {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .oide-beamer-switch-btn {
+    min-height: 36px;
+    font-weight: 700;
+  }
+
+  .oide-beamer-compare-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 18px;
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
+  .oide-beamer-compare-grid--preview {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  @media (max-width: 899px) {
+    .oide-beamer-compare-grid--preview {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  .oide-beamer-pane {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+    min-height: 0;
+    flex: 1 1 auto;
+  }
+
+  .oide-beamer-pane-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding-bottom: 8px;
+    border-bottom: 2px solid var(--oide-border);
+  }
+
+  .oide-beamer-pane-heading {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .oide-beamer-pane-file {
+    font-size: 1.05rem;
+    font-weight: 700;
+    color: var(--oide-fg);
+    overflow-wrap: anywhere;
+  }
+
+  .oide-beamer-pane-badges {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .oide-beamer-code--md {
+    font-size: clamp(0.95rem, 1.25vw, 1.15rem);
+  }
+
+  .oide-beamer-code--lg {
+    font-size: clamp(1.1rem, 1.6vw, 1.45rem);
+  }
+
+  .oide-beamer-code--xl {
+    font-size: clamp(1.35rem, 2.15vw, 1.9rem);
+  }
+
+  .oide-beamer-code--compact.oide-beamer-code--md {
+    font-size: 13px;
+  }
+
+  .oide-beamer-code--compact.oide-beamer-code--lg {
+    font-size: 15px;
+  }
+
+  .oide-beamer-code--compact.oide-beamer-code--xl {
+    font-size: 18px;
+  }
+
+  .oide-beamer-code--wrap {
+    white-space: pre-wrap;
+  }
+
+  .oide-beamer-code-line--wrap {
+    white-space: pre-wrap;
+    min-width: 0;
+  }
+
+  .oide-beamer-code-text {
+    min-width: 0;
+    flex: 1 1 auto;
+    overflow-wrap: anywhere;
+  }
+
+  .oide-beamer-code-line--highlighted {
+    background: #fff3b0;
+    border-left: 5px solid #b45309;
+    margin-left: -12px;
+    padding-left: 7px;
+    padding-right: 8px;
+    border-radius: 4px;
+    font-weight: 700;
+  }
+
+  .oide-beamer-code-line--interactive {
+    cursor: pointer;
+  }
+
+  .oide-beamer-code-line--interactive:hover {
+    background: rgba(180, 83, 9, 0.1);
+  }
+
+  .oide-beamer-diagram-frame--compact {
+    min-height: 280px;
+  }
+
+  .oide-ctrl-beamer-preview {
+    padding: 16px;
+    border-radius: 12px;
+    border: 2px solid var(--oide-border-strong);
+    background: #ffffff;
+    color: #000000;
+  }
 }

@@ -1,5 +1,4 @@
-import type { ComponentType } from "preact";
-import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import {
   OIDE_API_PREFIX,
   type BeamerWorkspaceView,
@@ -8,30 +7,22 @@ import {
 } from "@oide/contracts";
 import { FetchSSEClient, type FetchSseStatus } from "@oide/client-core";
 import { EyeIcon } from "@oide/ui";
-import type { StruktogrammRendererProps } from "@oide/edu-modules/struktogramm/renderer";
-import { parseBeamerFragment, type BeamerFragmentCredentials } from "./beamer-hash.js";
+import {
+  parseBeamerFragment,
+  type BeamerFragmentCredentials,
+} from "./beamer-hash.js";
+import {
+  applyBeamerOptOutEvent,
+  applyBeamerSnapshotEvent,
+  createInitialBeamerProjectionState,
+  reconcileBeamerWorkspaces,
+  resolveBeamerCompareLayout,
+  resolveDisplayedWorkspace,
+  type BeamerActivePane,
+  type BeamerProjectionState,
+} from "./beamer-view-helpers.js";
+import { BeamerSolutionView } from "./BeamerSolutionView.js";
 import "./control.css";
-
-let cachedStruktogrammRenderer: ComponentType<StruktogrammRendererProps> | null = null;
-let struktogrammRendererPromise: Promise<ComponentType<StruktogrammRendererProps>> | null = null;
-
-function loadStruktogrammRenderer(): Promise<ComponentType<StruktogrammRendererProps>> {
-  if (cachedStruktogrammRenderer !== null) {
-    return Promise.resolve(cachedStruktogrammRenderer);
-  }
-  if (struktogrammRendererPromise === null) {
-    struktogrammRendererPromise = import("@oide/edu-modules/struktogramm/renderer")
-      .then((mod) => {
-        cachedStruktogrammRenderer = mod.StruktogrammRenderer;
-        return mod.StruktogrammRenderer;
-      })
-      .catch((err: unknown) => {
-        struktogrammRendererPromise = null;
-        throw err;
-      });
-  }
-  return struktogrammRendererPromise;
-}
 
 /**
  * Zone 2 Dual-Screen `/beamer` view.
@@ -39,29 +30,36 @@ function loadStruktogrammRenderer(): Promise<ComponentType<StruktogrammRendererP
  * Security & privacy invariants:
  * - Defaults to `data-theme="hc-light"` (>= 7:1 contrast for classroom beamers).
  * - Reads `#token=oideb_...&topic=beamer:...` into RAM and immediately scrubs `window.location.hash`.
- * - Strictly ZERO PII rendered anywhere (`anonymousLabel` only).
- * - Express `< 200 ms` opt-out: `beamer.optout` immediately removes the workspace and blanks the stage.
+ * - Strictly ZERO PII rendered anywhere (`anonymousLabel` only) and ZERO code execution.
+ * - Express `< 200 ms` opt-out: `beamer.optout` and reconnect reconciliation immediately purge
+ *   revoked solutions from RAM (single view, dual comparison, paused, sliced, or highlighted).
  */
 export function BeamerApp() {
-  const [credentials, setCredentials] = useState<BeamerFragmentCredentials | null>(null);
-  const [workspaces, setWorkspaces] = useState<readonly BeamerWorkspaceView[]>([]);
-  const [stagedSlotId, setStagedSlotId] = useState<string | null>(null);
-  const [stagedLabel, setStagedLabel] = useState<string | null>(null);
-  const [sseStatus, setSseStatus] = useState<FetchSseStatus>("idle");
-  const [statusMessage, setStatusMessage] = useState<string>(
-    "Warte auf Kopplung aus dem Lehrer-Cockpit…",
+  const [credentials, setCredentials] =
+    useState<BeamerFragmentCredentials | null>(null);
+  const [projection, setProjection] = useState<BeamerProjectionState>(() =>
+    createInitialBeamerProjectionState(),
   );
-  const [StruktogrammRendererComp, setStruktogrammRendererComp] = useState<
-    ComponentType<StruktogrammRendererProps> | null
-  >(() => cachedStruktogrammRenderer);
-  const [rendererError, setRendererError] = useState<string | null>(null);
+  const [sseStatus, setSseStatus] = useState<FetchSseStatus>("idle");
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1280,
+  );
+  const [localActivePane, setLocalActivePane] = useState<BeamerActivePane>("a");
+  const [forceSplitOnCompact, setForceSplitOnCompact] =
+    useState<boolean>(false);
 
   const credentialsRef = useRef<BeamerFragmentCredentials | null>(null);
-  const stagedSlotIdRef = useRef<string | null>(null);
-  stagedSlotIdRef.current = stagedSlotId;
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", "hc-light");
+  }, []);
+
+  useEffect(() => {
+    const onResize = () => {
+      setViewportWidth(window.innerWidth);
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
   }, []);
 
   // Extract pairing token from URL fragment into RAM and scrub the address bar immediately.
@@ -71,32 +69,40 @@ export function BeamerApp() {
       window.history.replaceState(null, "", window.location.pathname);
     }
     if (parsed === null) {
-      setStatusMessage(
-        "Keine gültige Beamer-Kopplung gefunden. Bitte öffne /beamer über das Lehrer-Cockpit.",
-      );
+      setProjection((prev) => ({
+        ...prev,
+        statusMessage:
+          "Keine gültige Beamer-Kopplung gefunden. Bitte öffne /beamer über das Lehrer-Cockpit.",
+      }));
       return;
     }
     credentialsRef.current = parsed;
     setCredentials(parsed);
-    setStatusMessage("Verbunden. Warte auf projizierte Lösung…");
+    setProjection((prev) => ({
+      ...prev,
+      statusMessage: "Verbunden. Warte auf projizierte Lösung…",
+    }));
   }, []);
 
-  const fetchWorkspaces = useCallback(async (token: string): Promise<BeamerWorkspaceView[]> => {
-    const response = await fetch(`${OIDE_API_PREFIX}/beamer/workspaces`, {
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: "application/json",
-      },
-      credentials: "omit",
-    });
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}`);
-    }
-    const list = (await response.json()) as BeamerWorkspaceView[];
-    setWorkspaces(list);
-    return list;
-  }, []);
+  const fetchWorkspaces = useCallback(
+    async (token: string): Promise<BeamerWorkspaceView[]> => {
+      const response = await fetch(`${OIDE_API_PREFIX}/beamer/workspaces`, {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "application/json",
+        },
+        credentials: "omit",
+      });
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      const list = (await response.json()) as BeamerWorkspaceView[];
+      setProjection((prev) => reconcileBeamerWorkspaces(prev, list));
+      return list;
+    },
+    [],
+  );
 
   useEffect(() => {
     if (credentials === null) {
@@ -106,9 +112,10 @@ export function BeamerApp() {
     let cancelled = false;
     void fetchWorkspaces(credentials.token).catch((err: unknown) => {
       if (!cancelled) {
-        setStatusMessage(
-          `Fehler beim Laden der Beamer-Ansicht: ${err instanceof Error ? err.message : "Unbekannt"}`,
-        );
+        setProjection((prev) => ({
+          ...prev,
+          statusMessage: `Fehler beim Laden der Beamer-Ansicht: ${err instanceof Error ? err.message : "Unbekannt"}`,
+        }));
       }
     });
 
@@ -121,6 +128,11 @@ export function BeamerApp() {
       onStatusChange: (status) => {
         if (!cancelled) {
           setSseStatus(status);
+          // Reconcile authoritatively on every (re-)open so opt-outs during disconnect
+          // are immediately purged even while paused.
+          if (status === "open") {
+            void fetchWorkspaces(credentials.token).catch(() => {});
+          }
         }
       },
       onEvent: (event: RealtimeEvent) => {
@@ -128,24 +140,19 @@ export function BeamerApp() {
           return;
         }
         if (event.type === "beamer.snapshot") {
-          setStagedSlotId(event.slotId);
-          setStagedLabel(event.anonymousLabel);
-          setStatusMessage(`Projiziert: ${event.anonymousLabel}`);
+          setProjection((prev) => applyBeamerSnapshotEvent(prev, event));
+          if (event.activePane !== undefined) {
+            setLocalActivePane(event.activePane);
+          }
+          if (event.compareMode === "toggle") {
+            setForceSplitOnCompact(false);
+          }
           void fetchWorkspaces(credentials.token).catch(() => {});
           return;
         }
         if (event.type === "beamer.optout" && event.optedOut) {
-          const matchingSlot = event.slotId ?? `slot-${event.workspaceId}`;
-          // Immediate RAM removal & blanking (< 200 ms express opt-out guarantee).
-          setWorkspaces((prev) => prev.filter((item) => item.slotId !== matchingSlot));
-          if (
-            stagedSlotIdRef.current !== null &&
-            (event.slotId === undefined || stagedSlotIdRef.current === matchingSlot)
-          ) {
-            setStagedSlotId(null);
-            setStagedLabel(null);
-            setStatusMessage("Projektion ausgeblendet (Beamer-Schutz aktiviert).");
-          }
+          // Immediate RAM purge (< 200 ms express opt-out guarantee), even while paused.
+          setProjection((prev) => applyBeamerOptOutEvent(prev, event));
           void fetchWorkspaces(credentials.token).catch(() => {});
         }
       },
@@ -159,133 +166,176 @@ export function BeamerApp() {
     };
   }, [credentials, fetchWorkspaces]);
 
-  const activeWorkspace =
-    stagedSlotId !== null
-      ? (workspaces.find((ws) => ws.slotId === stagedSlotId) ??
-          (stagedLabel !== null
-            ? workspaces.find((ws) => ws.anonymousLabel === stagedLabel)
-            : undefined) ??
-          null)
-      : null;
+  const primaryWorkspace = resolveDisplayedWorkspace(
+    projection,
+    projection.primarySlotId,
+  );
+  const secondaryWorkspace = resolveDisplayedWorkspace(
+    projection,
+    projection.secondarySlotId,
+  );
 
-  const primaryFile = activeWorkspace?.files[0] ?? null;
-  const needsStruktogrammRenderer = activeWorkspace?.moduleKind === "struktogramm";
+  const primaryDisplayLabel =
+    projection.primaryLabel ?? primaryWorkspace?.anonymousLabel ?? "Lösung A";
+  const secondaryDisplayLabel =
+    projection.secondaryLabel ??
+    secondaryWorkspace?.anonymousLabel ??
+    "Lösung B";
 
-  useEffect(() => {
-    if (!needsStruktogrammRenderer || StruktogrammRendererComp !== null) {
-      return;
-    }
-    let cancelled = false;
-    setRendererError(null);
-    void loadStruktogrammRenderer()
-      .then((comp) => {
-        if (!cancelled) {
-          setStruktogrammRendererComp(() => comp);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setRendererError("Struktogramm-Ansicht konnte nicht geladen werden.");
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [needsStruktogrammRenderer, StruktogrammRendererComp]);
+  const hasDualComparison =
+    primaryWorkspace !== null && secondaryWorkspace !== null;
 
-  const codeLines = useMemo(() => {
-    if (primaryFile === null) {
-      return [];
-    }
-    return primaryFile.content.split(/\r?\n/);
-  }, [primaryFile]);
+  const effectiveLayout = resolveBeamerCompareLayout(
+    viewportWidth,
+    projection.compareMode,
+    primaryWorkspace !== null,
+    secondaryWorkspace !== null,
+    forceSplitOnCompact,
+  );
+
+  const isCompactBeamer = viewportWidth < 1280;
 
   return (
     <div class="oide-shell" data-theme="hc-light" data-profile="sek2">
-      <header class="oide-zone-a">
+      <header class="oide-zone-a oide-beamer-topbar">
         <div class="oide-topbar-inner">
           <div class="oide-topbar-group oide-topbar-left">
             <EyeIcon size={16} />
-            <strong class="oide-topbar-title">Beamer-Ansicht (Anonym · 0 PII)</strong>
-            {stagedLabel !== null && activeWorkspace !== null ? (
-              <span class="oide-beamer-pill">{activeWorkspace.anonymousLabel}</span>
+            <strong class="oide-topbar-title">Plenum-Beamer</strong>
+            {projection.paused && effectiveLayout !== "empty" ? (
+              <span class="oide-beamer-pill oide-beamer-pill--highlight">
+                Pausiert
+              </span>
             ) : null}
           </div>
-          <div class="oide-topbar-group oide-topbar-right" style={{ fontSize: "13px", fontWeight: 600 }}>
-            <span>Stream: {sseStatus}</span>
-            <span class="oide-ctrl-hide-xs">·</span>
-            <span class="oide-ctrl-hide-xs">Lösungen: {workspaces.length}</span>
+
+          <div class="oide-topbar-group oide-topbar-right">
+            {hasDualComparison ? (
+              <div
+                class="oide-beamer-switcher"
+                role="group"
+                aria-label="Ansicht zwischen Lösung A und Lösung B umschalten"
+              >
+                {effectiveLayout === "toggle" ? (
+                  <>
+                    <button
+                      type="button"
+                      class={`oide-btn oide-beamer-switch-btn${localActivePane === "a" ? " oide-btn--primary" : ""}`}
+                      aria-pressed={localActivePane === "a"}
+                      onClick={() => setLocalActivePane("a")}
+                    >
+                      {primaryDisplayLabel}
+                    </button>
+                    <button
+                      type="button"
+                      class={`oide-btn oide-beamer-switch-btn${localActivePane === "b" ? " oide-btn--primary" : ""}`}
+                      aria-pressed={localActivePane === "b"}
+                      onClick={() => setLocalActivePane("b")}
+                    >
+                      {secondaryDisplayLabel}
+                    </button>
+                    {isCompactBeamer ? (
+                      <button
+                        type="button"
+                        class="oide-btn oide-beamer-switch-btn"
+                        onClick={() => setForceSplitOnCompact(true)}
+                      >
+                        Nebeneinander
+                      </button>
+                    ) : null}
+                  </>
+                ) : isCompactBeamer ? (
+                  <button
+                    type="button"
+                    class="oide-btn oide-beamer-switch-btn"
+                    onClick={() => setForceSplitOnCompact(false)}
+                  >
+                    Einzeln umschalten
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+
+            {sseStatus === "reconnecting" || sseStatus === "disconnected" ? (
+              <span role="status" class="oide-beamer-pill">
+                Verbindung wird wiederhergestellt…
+              </span>
+            ) : null}
           </div>
         </div>
       </header>
 
       <main class="oide-beamer-main">
-        {activeWorkspace !== null && primaryFile !== null ? (
-          <section aria-label={activeWorkspace.anonymousLabel} class="oide-beamer-stage">
-            <div class="oide-beamer-stage-header">
-              <h1 class="oide-beamer-title">
-                {activeWorkspace.anonymousLabel} — {primaryFile.path}
-              </h1>
-              <span class="oide-beamer-pill">{activeWorkspace.moduleKind}</span>
+        {effectiveLayout === "split" &&
+        primaryWorkspace !== null &&
+        secondaryWorkspace !== null ? (
+          <div class="oide-beamer-stage">
+            <div class="oide-beamer-compare-grid">
+              <BeamerSolutionView
+                workspace={primaryWorkspace}
+                displayLabel={primaryDisplayLabel}
+                fontScale={projection.fontScale}
+                lineWrap={projection.lineWrap}
+                options={projection.primaryOptions}
+              />
+              <BeamerSolutionView
+                workspace={secondaryWorkspace}
+                displayLabel={secondaryDisplayLabel}
+                fontScale={projection.fontScale}
+                lineWrap={projection.lineWrap}
+                options={projection.secondaryOptions}
+              />
             </div>
-
-            {activeWorkspace.moduleKind === "struktogramm" ? (
-              <div class="oide-beamer-diagram-frame">
-                {StruktogrammRendererComp !== null ? (
-                  <StruktogrammRendererComp
-                    value={primaryFile.content}
-                    theme="hc-light"
-                  />
-                ) : rendererError !== null ? (
-                  <p role="alert" style={{ padding: "16px", margin: 0 }}>
-                    {rendererError}
-                  </p>
-                ) : (
-                  <p role="status" aria-busy="true" style={{ padding: "16px", margin: 0 }}>
-                    Struktogramm-Ansicht wird geladen…
-                  </p>
-                )}
-              </div>
+          </div>
+        ) : effectiveLayout === "toggle" &&
+          primaryWorkspace !== null &&
+          secondaryWorkspace !== null ? (
+          <div class="oide-beamer-stage">
+            {localActivePane === "b" ? (
+              <BeamerSolutionView
+                workspace={secondaryWorkspace}
+                displayLabel={secondaryDisplayLabel}
+                fontScale={projection.fontScale}
+                lineWrap={projection.lineWrap}
+                options={projection.secondaryOptions}
+              />
             ) : (
-              <div class="oide-beamer-code-frame">
-                <pre class="oide-beamer-code">
-                  {codeLines.map((line, idx) => (
-                    <div key={idx} class="oide-beamer-code-line">
-                      <span class="oide-beamer-code-ln">{idx + 1}</span>
-                      <span>{line}</span>
-                    </div>
-                  ))}
-                </pre>
-              </div>
+              <BeamerSolutionView
+                workspace={primaryWorkspace}
+                displayLabel={primaryDisplayLabel}
+                fontScale={projection.fontScale}
+                lineWrap={projection.lineWrap}
+                options={projection.primaryOptions}
+              />
             )}
-          </section>
+          </div>
+        ) : effectiveLayout === "single" &&
+          (primaryWorkspace !== null || secondaryWorkspace !== null) ? (
+          <div class="oide-beamer-stage">
+            <BeamerSolutionView
+              workspace={(primaryWorkspace ?? secondaryWorkspace)!}
+              displayLabel={
+                primaryWorkspace !== null
+                  ? primaryDisplayLabel
+                  : secondaryDisplayLabel
+              }
+              fontScale={projection.fontScale}
+              lineWrap={projection.lineWrap}
+              options={
+                primaryWorkspace !== null
+                  ? projection.primaryOptions
+                  : projection.secondaryOptions
+              }
+            />
+          </div>
         ) : (
           <div class="oide-beamer-empty">
             <EyeIcon size={32} />
             <h1 class="oide-beamer-empty-title">Plenum-Beamer bereit</h1>
-            <p class="oide-beamer-empty-desc">{statusMessage}</p>
-            {workspaces.length > 0 ? (
-              <div class="oide-ctrl-toolbar" style={{ justifyContent: "center", marginTop: "6px" }}>
-                {workspaces.map((ws) => (
-                  <span key={ws.slotId} class="oide-beamer-pill">
-                    {ws.anonymousLabel}
-                  </span>
-                ))}
-              </div>
-            ) : null}
+            <p class="oide-beamer-empty-desc">{projection.statusMessage}</p>
           </div>
         )}
       </main>
-
-      <footer class="oide-zone-e">
-        <div class="oide-statusbar-left">
-          <span>Zone 2 (Beamer · HC Hell ≥ 7:1)</span>
-          <span class="oide-statusbar-secondary">· 0 PII · 0 Execution-Worker</span>
-        </div>
-        <div class="oide-statusbar-right">
-          <span>{statusMessage}</span>
-        </div>
-      </footer>
     </div>
   );
 }

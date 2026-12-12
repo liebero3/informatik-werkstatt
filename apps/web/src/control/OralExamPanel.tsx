@@ -28,6 +28,8 @@ export interface OralExamPanelProps {
   readonly selectedCourseId: string;
   readonly onSelectCourse: (courseId: string) => void;
   readonly assignments: readonly AssignmentSummary[];
+  readonly selectedAssignmentId?: string;
+  readonly onSelectAssignment?: (assignmentId: string) => void;
   readonly apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
   readonly onNotice: (msg: string | null) => void;
   readonly onError: (msg: string | null) => void;
@@ -43,11 +45,20 @@ export function OralExamPanel({
   selectedCourseId,
   onSelectCourse,
   assignments,
+  selectedAssignmentId,
+  onSelectAssignment,
   apiFetch,
   onNotice,
   onError,
 }: OralExamPanelProps) {
-  const [assignmentId, setAssignmentId] = useState<string>("");
+  const [localAssignmentId, setLocalAssignmentId] = useState<string>(
+    selectedAssignmentId ?? "",
+  );
+  const assignmentId = selectedAssignmentId ?? localAssignmentId;
+  const setAssignmentId = (nextId: string) => {
+    setLocalAssignmentId(nextId);
+    onSelectAssignment?.(nextId);
+  };
   const [submissions, setSubmissions] = useState<readonly SubmissionItem[]>([]);
   const [selectedIndex, setSelectedIndex] = useState<number>(0);
   const [selectedFileIndex, setSelectedFileIndex] = useState<number>(0);

@@ -40,12 +40,46 @@ const BeamerCandidatesQuerySchema = Type.Object({
 });
 type BeamerCandidatesQuery = Static<typeof BeamerCandidatesQuerySchema>;
 
+const BeamerCompareModeSchema = Type.Union([
+  Type.Literal("single"),
+  Type.Literal("split"),
+  Type.Literal("toggle"),
+]);
+
+const BeamerFontScaleSchema = Type.Union([
+  Type.Literal("md"),
+  Type.Literal("lg"),
+  Type.Literal("xl"),
+]);
+
 const StageBeamerWorkspaceBodySchema = Type.Object(
   {
     beamerToken: Type.String({ minLength: 16 }),
     workspaceId: Type.String({ minLength: 1 }),
     slotId: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
     anonymousLabel: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+    secondaryWorkspaceId: Type.Optional(Type.String({ minLength: 1 })),
+    secondarySlotId: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+    secondaryAnonymousLabel: Type.Optional(
+      Type.String({ minLength: 1, maxLength: 64 }),
+    ),
+    compareMode: Type.Optional(BeamerCompareModeSchema),
+    activePane: Type.Optional(
+      Type.Union([Type.Literal("a"), Type.Literal("b")]),
+    ),
+    fontScale: Type.Optional(BeamerFontScaleSchema),
+    lineWrap: Type.Optional(Type.Boolean()),
+    paused: Type.Optional(Type.Boolean()),
+    excerptStartLine: Type.Optional(Type.Integer({ minimum: 1 })),
+    excerptEndLine: Type.Optional(Type.Integer({ minimum: 1 })),
+    highlightLines: Type.Optional(
+      Type.Array(Type.Integer({ minimum: 1 }), { maxItems: 128 }),
+    ),
+    secondaryExcerptStartLine: Type.Optional(Type.Integer({ minimum: 1 })),
+    secondaryExcerptEndLine: Type.Optional(Type.Integer({ minimum: 1 })),
+    secondaryHighlightLines: Type.Optional(
+      Type.Array(Type.Integer({ minimum: 1 }), { maxItems: 128 }),
+    ),
   },
   { additionalProperties: false },
 );
@@ -313,7 +347,7 @@ export function registerBeamerRoutes(
 
         return rows.map((row, idx) => ({
           workspaceId: String(row.id),
-          slotId: `slot-${idx + 1}`,
+          slotId: `slot-${row.id}`,
           anonymousLabel: `Lösung ${indexToAnonymousLetter(idx)}`,
           moduleKind: row.kind,
           fileCount: Number(row.file_count),
@@ -383,7 +417,7 @@ export function registerBeamerRoutes(
             content_text: string;
           }>;
           return {
-            slotId: `slot-${idx + 1}`,
+            slotId: `slot-${ws.id}`,
             anonymousLabel: `Lösung ${indexToAnonymousLetter(idx)}`,
             moduleKind: ws.kind,
             files: files.map((f) => ({
@@ -472,16 +506,86 @@ export function registerBeamerRoutes(
         });
       }
 
+      let secondarySlotId: string | undefined;
+      let secondaryAnonymousLabel: string | undefined;
+      if (body.secondaryWorkspaceId !== undefined) {
+        const secondaryWsId = parsePositiveIntId(body.secondaryWorkspaceId);
+        if (secondaryWsId === null) {
+          return reply.code(400).send({
+            code: "invalid_secondary_workspace_id",
+            message: "Invalid secondaryWorkspaceId",
+          });
+        }
+        const secondaryWs = dbManager.read((db) => {
+          return db
+            .prepare(
+              "SELECT id, course_id, showcase_opt_out FROM workspaces WHERE id = ?",
+            )
+            .get(secondaryWsId) as
+            | { id: number; course_id: number | null; showcase_opt_out: number }
+            | undefined;
+        });
+        if (
+          secondaryWs === undefined ||
+          secondaryWs.course_id !== beamerCtx.courseId
+        ) {
+          return reply.code(404).send({
+            code: "workspace_not_found",
+            message: "Secondary workspace not found in beamer session course",
+          });
+        }
+        if (secondaryWs.showcase_opt_out === 1) {
+          return reply.code(403).send({
+            code: "opt_out_enforced",
+            message:
+              "Secondary workspace has showcase opt-out enabled and cannot be staged to /beamer",
+          });
+        }
+        secondarySlotId = `slot-${secondaryWs.id}`;
+        secondaryAnonymousLabel = body.secondaryAnonymousLabel ?? "Lösung B";
+      }
+
       const topic = `beamer:${beamerCtx.beamerSessionId}`;
       const updatedAt = new Date().toISOString();
-      const slotId = body.slotId ?? `slot-${ws.id}`;
+      const slotId = `slot-${ws.id}`;
       const anonymousLabel = body.anonymousLabel ?? "Lösung A";
+      const compareMode =
+        secondarySlotId !== undefined
+          ? (body.compareMode === "single" ? "split" : (body.compareMode ?? "split"))
+          : "single";
 
       broker.publish(topic, {
         type: "beamer.snapshot",
         courseId: String(beamerCtx.courseId),
         slotId,
         anonymousLabel,
+        ...(secondarySlotId !== undefined ? { secondarySlotId } : {}),
+        ...(secondaryAnonymousLabel !== undefined
+          ? { secondaryAnonymousLabel }
+          : {}),
+        compareMode,
+        ...(body.activePane !== undefined ? { activePane: body.activePane } : {}),
+        ...(body.fontScale !== undefined ? { fontScale: body.fontScale } : {}),
+        ...(body.lineWrap !== undefined ? { lineWrap: body.lineWrap } : {}),
+        ...(body.paused !== undefined ? { paused: body.paused } : {}),
+        ...(body.excerptStartLine !== undefined
+          ? { excerptStartLine: body.excerptStartLine }
+          : {}),
+        ...(body.excerptEndLine !== undefined
+          ? { excerptEndLine: body.excerptEndLine }
+          : {}),
+        ...(body.highlightLines !== undefined
+          ? { highlightLines: body.highlightLines }
+          : {}),
+        ...(body.secondaryExcerptStartLine !== undefined
+          ? { secondaryExcerptStartLine: body.secondaryExcerptStartLine }
+          : {}),
+        ...(body.secondaryExcerptEndLine !== undefined
+          ? { secondaryExcerptEndLine: body.secondaryExcerptEndLine }
+          : {}),
+        ...(body.secondaryHighlightLines !== undefined
+          ? { secondaryHighlightLines: body.secondaryHighlightLines }
+          : {}),
         updatedAt,
       });
 
@@ -490,6 +594,11 @@ export function registerBeamerRoutes(
         topic,
         slotId,
         anonymousLabel,
+        ...(secondarySlotId !== undefined ? { secondarySlotId } : {}),
+        ...(secondaryAnonymousLabel !== undefined
+          ? { secondaryAnonymousLabel }
+          : {}),
+        compareMode,
         updatedAt,
       });
     },
