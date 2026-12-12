@@ -265,6 +265,16 @@ export function HelpQueuePanel({
                 </div>
 
                 <div class="oide-ctrl-toolbar">
+                  {entry.workspaceId !== undefined ? (
+                    <a
+                      href={`/app/workspace/${encodeURIComponent(entry.workspaceId)}?collab=help`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="oide-btn"
+                    >
+                      Live mitarbeiten
+                    </a>
+                  ) : null}
                   {!isClaimed ? (
                     <button
                       type="button"

@@ -17,6 +17,7 @@ import {
   type GitObjectStore,
 } from "../storage/git-object-store.js";
 import type { RealtimeBroker } from "../realtime/broker.js";
+import type { CollabAuthority } from "../realtime/collab-authority.js";
 import { sha256Hex } from "../auth/session-service.js";
 import {
   buildExamArchive,
@@ -329,13 +330,14 @@ export interface RegisterExamRoutesOptions {
   readonly casStore: CasBlobStore;
   readonly gitStore: GitObjectStore;
   readonly broker: RealtimeBroker;
+  readonly collabAuthority?: CollabAuthority;
 }
 
 export function registerExamRoutes(
   app: FastifyInstance,
   options: RegisterExamRoutesOptions,
 ): void {
-  const { dbManager, casStore, gitStore, broker } = options;
+  const { dbManager, casStore, gitStore, broker, collabAuthority } = options;
 
   // POST /api/v2/courses/:courseId/exams — Create test or klausur exam (staff only).
   app.post(
@@ -1247,6 +1249,9 @@ export function registerExamRoutes(
 
         return { attemptId, workspaceId };
       }, "exams:enter");
+
+      // Evict the student from any active collaboration sessions immediately on exam entry.
+      await collabAuthority?.evictUserFromAllSessions(userId);
 
       // Commit immutable refs/oide/baseline OUTSIDE writeTx!
       const fileMap = new Map<string, string>();

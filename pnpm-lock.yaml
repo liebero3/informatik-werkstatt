@@ -9,6 +9,9 @@ catalogs:
     '@codemirror/autocomplete':
       specifier: 6.20.4
       version: 6.20.4
+    '@codemirror/collab':
+      specifier: 6.1.1
+      version: 6.1.1
     '@codemirror/commands':
       specifier: 6.11.2
       version: 6.11.2
@@ -246,6 +249,9 @@ importers:
       '@codemirror/autocomplete':
         specifier: 'catalog:'
         version: 6.20.4
+      '@codemirror/collab':
+        specifier: 'catalog:'
+        version: 6.1.1
       '@codemirror/commands':
         specifier: 'catalog:'
         version: 6.11.2
@@ -296,6 +302,9 @@ packages:
 
   '@codemirror/autocomplete@6.20.4':
     resolution: {integrity: sha512-yF8RhOf2SXlg00+qtupzLhrglcas61boqaONiNcbPIebHCpJocpqTBA6dyrtUrQO47hqyTdeob/3XnYilT7TaQ==}
+
+  '@codemirror/collab@6.1.1':
+    resolution: {integrity: sha512-tkIn9Jguh98ie12dbBuba3lE8LHUkaMrIFuCVeVGhncSczFdKmX25vC12+58+yqQW5AXi3py6jWY0W+jelyglA==}
 
   '@codemirror/commands@6.11.2':
     resolution: {integrity: sha512-NbH6Q9lmcXvf9s5/mMJIwL2Hjl2NEdsN/dDlezGnaFOQgNZ59dT7ndKUf21/PIjJacD/Ti2Ifi4TsBkO6WHvsg==}
@@ -1112,6 +1121,10 @@ snapshots:
       '@codemirror/state': 6.7.6
       '@codemirror/view': 6.44.3
       '@lezer/common': 1.5.7
+
+  '@codemirror/collab@6.1.1':
+    dependencies:
+      '@codemirror/state': 6.7.6
 
   '@codemirror/commands@6.11.2':
     dependencies:

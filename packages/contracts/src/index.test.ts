@@ -14,6 +14,14 @@ import {
   BugPublicIdSchema,
   BugQuarantineStateSchema,
   CanonicalSlugSchema,
+  CollabFileStateResponseSchema,
+  CollabJoinRequestSchema,
+  CollabJoinResponseSchema,
+  CollabParticipantSchema,
+  CollabPresenceRequestSchema,
+  CollabPushUpdatesRequestSchema,
+  CollabRoleSchema,
+  CollabRoleUpdateRequestSchema,
   CourseBlockSchema,
   CourseRoleSchema,
   CourseSummarySchema,
@@ -645,6 +653,38 @@ describe("@oide/contracts realtime SSE", () => {
         version: 3,
         contentSha256: VALID_SHA256,
       },
+      {
+        type: "collab.update",
+        workspaceId: "ws_1",
+        fileId: "f_1",
+        version: 4,
+        updates: [{ clientId: "cli_1", changes: [5, [0, "hello"]] }],
+      },
+      {
+        type: "collab.presence",
+        workspaceId: "ws_1",
+        fileId: "f_1",
+        userId: "usr_1",
+        displayName: "Ada L.",
+        colorSlot: 2,
+        role: "driver",
+        anchor: 4,
+        head: 10,
+      },
+      {
+        type: "collab.participants",
+        workspaceId: "ws_1",
+        participants: [
+          {
+            userId: "usr_1",
+            displayName: "Ada L.",
+            role: "driver",
+            colorSlot: 0,
+            joinedAt: VALID_TS,
+          },
+        ],
+        hasTeacherGuest: false,
+      },
       { type: "beamer.optout", workspaceId: "ws_1", optedOut: true },
       {
         type: "beamer.snapshot",
@@ -724,6 +764,82 @@ describe("@oide/contracts realtime SSE", () => {
         displayName: "Max Mustermann",
       }),
     ).toBe(false);
+  });
+
+  it("validates realtime collab roles, participants, updates, and presence schemas", () => {
+    for (const role of ["driver", "navigator", "teacher_guest"]) {
+      expect(Value.Check(CollabRoleSchema, role)).toBe(true);
+    }
+    expect(Value.Check(CollabRoleSchema, "admin")).toBe(false);
+
+    const participant = {
+      userId: "usr_1",
+      displayName: "Ada L.",
+      role: "driver",
+      colorSlot: 0,
+      joinedAt: VALID_TS,
+    };
+    expect(Value.Check(CollabParticipantSchema, participant)).toBe(true);
+    expect(Value.Check(CollabParticipantSchema, { ...participant, colorSlot: 8 })).toBe(false);
+
+    expect(Value.Check(CollabJoinRequestSchema, {})).toBe(true);
+    expect(Value.Check(CollabJoinRequestSchema, { preferredRole: "navigator" })).toBe(true);
+    expect(Value.Check(CollabJoinRequestSchema, { preferredRole: "teacher_guest" })).toBe(false);
+
+    expect(
+      Value.Check(CollabJoinResponseSchema, {
+        workspaceId: "ws_1",
+        role: "driver",
+        colorSlot: 0,
+        participants: [participant],
+        hasTeacherGuest: false,
+      }),
+    ).toBe(true);
+
+    expect(
+      Value.Check(CollabRoleUpdateRequestSchema, {
+        targetUserId: "usr_2",
+        role: "driver",
+      }),
+    ).toBe(true);
+    expect(
+      Value.Check(CollabRoleUpdateRequestSchema, {
+        targetUserId: "usr_2",
+        role: "teacher_guest",
+      }),
+    ).toBe(false);
+
+    expect(
+      Value.Check(CollabFileStateResponseSchema, {
+        workspaceId: "ws_1",
+        fileId: "f_1",
+        version: 2,
+        content: "class Main {}",
+        contentSha256: VALID_SHA256,
+        participants: [participant],
+      }),
+    ).toBe(true);
+
+    expect(
+      Value.Check(CollabPushUpdatesRequestSchema, {
+        version: 2,
+        updates: [{ clientId: "cli_1", changes: [5, [0, "int x = 1;"], 8] }],
+      }),
+    ).toBe(true);
+    expect(
+      Value.Check(CollabPushUpdatesRequestSchema, {
+        version: 2,
+        updates: [],
+      }),
+    ).toBe(false);
+
+    expect(
+      Value.Check(CollabPresenceRequestSchema, {
+        fileId: "f_1",
+        anchor: 0,
+        head: 5,
+      }),
+    ).toBe(true);
   });
 });
 

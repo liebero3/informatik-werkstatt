@@ -52,6 +52,9 @@ const EXPECTED_38_TABLES = [
   "agent_keys",
   "agent_acks",
   "agent_audit_log",
+  // G. Realtime Pair-Programming Collab (2)
+  "workspace_collaborators",
+  "snapshot_contributors",
 ].sort();
 
 const EXPECTED_8_TRIGGERS = [
@@ -97,15 +100,15 @@ describe("DatabaseManager & 001_init.sql", () => {
     }
   });
 
-  it("applies 001_init.sql idempotently with exactly 38 application tables, 8 triggers, and clean FK check", () => {
+  it("applies 001_init.sql and 002_collab.sql idempotently with exactly 40 application tables, 8 triggers, and clean FK check", () => {
     const dbm = createDb();
     const first = dbm.migrate();
-    expect(first.applied).toEqual(["001_init.sql"]);
+    expect(first.applied).toEqual(["001_init.sql", "002_collab.sql"]);
     expect(first.alreadyApplied).toEqual([]);
 
     const second = dbm.migrate();
     expect(second.applied).toEqual([]);
-    expect(second.alreadyApplied).toEqual(["001_init.sql"]);
+    expect(second.alreadyApplied).toEqual(["001_init.sql", "002_collab.sql"]);
 
     const tables = dbm.read((db) => {
       return db
@@ -121,7 +124,7 @@ describe("DatabaseManager & 001_init.sql", () => {
     const tableNames = tables.map((t) => t.name);
     expect(tableNames).toContain("schema_migrations");
     const appTables = tableNames.filter((n) => n !== "schema_migrations");
-    expect(appTables).toHaveLength(38);
+    expect(appTables).toHaveLength(40);
     expect(appTables).toEqual(EXPECTED_38_TABLES);
 
     const triggers = dbm.read((db) => {

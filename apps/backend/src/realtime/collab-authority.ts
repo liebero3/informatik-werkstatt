@@ -1,0 +1,896 @@
+import { createHash } from "node:crypto";
+import type {
+  CollabChangeSetJson,
+  CollabFileStateResponse,
+  CollabJoinResponse,
+  CollabLeaveResponse,
+  CollabParticipant,
+  CollabPushUpdatesResponse,
+  CollabRole,
+  CollabRoleUpdateResponse,
+  CollabSerializedUpdate,
+} from "@oide/contracts";
+import type { DatabaseManager } from "../db/database-manager.js";
+import type { CasBlobStore } from "../storage/cas-blob-store.js";
+import type { RealtimeBroker } from "./broker.js";
+
+export const MAX_STUDENT_COLLABORATORS = 4;
+export const COLLAB_COLOR_SLOT_COUNT = 8;
+const DEFAULT_FLUSH_DEBOUNCE_MS = 3_000;
+const DEFAULT_PRESENCE_THROTTLE_MS = 250;
+const MAX_HISTORY_UPDATES_PER_FILE = 500;
+const MAX_COLLAB_DOC_BYTES = 256 * 1024;
+
+export class CollabError extends Error {
+  readonly code: string;
+  readonly statusCode: number;
+  readonly details?: Record<string, unknown>;
+
+  constructor(
+    code: string,
+    statusCode: number,
+    message: string,
+    details?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = "CollabError";
+    this.code = code;
+    this.statusCode = statusCode;
+    if (details !== undefined) {
+      this.details = details;
+    }
+  }
+}
+
+/**
+ * Applies a CodeMirror 6 `ChangeSet.toJSON()` representation to a UTF-16 JS string.
+ *
+ * CM6 ChangeSet JSON format:
+ * - integer `n >= 0`: retain `n` UTF-16 code units from the current document position
+ * - array `[deleteLen, ...insertedLines]`: delete `deleteLen` code units and insert
+ *   `insertedLines.join("\n")` (an array `[deleteLen]` deletes without inserting).
+ *
+ * The total retained + deleted length MUST match `doc.length` exactly.
+ */
+export function applyCm6ChangeSetJson(
+  doc: string,
+  changes: CollabChangeSetJson,
+): string {
+  let pos = 0;
+  const parts: string[] = [];
+
+  for (const item of changes) {
+    if (typeof item === "number") {
+      if (!Number.isInteger(item) || item < 0) {
+        throw new CollabError(
+          "collab_invalid_changeset",
+          400,
+          "Invalid retain length in ChangeSet",
+        );
+      }
+      if (pos + item > doc.length) {
+        throw new CollabError(
+          "collab_invalid_changeset",
+          400,
+          "ChangeSet retain length exceeds document length",
+        );
+      }
+      if (item > 0) {
+        parts.push(doc.slice(pos, pos + item));
+        pos += item;
+      }
+      continue;
+    }
+
+    if (!Array.isArray(item) || item.length === 0) {
+      throw new CollabError(
+        "collab_invalid_changeset",
+        400,
+        "Invalid replacement entry in ChangeSet",
+      );
+    }
+
+    const delLen = item[0];
+    if (typeof delLen !== "number" || !Number.isInteger(delLen) || delLen < 0) {
+      throw new CollabError(
+        "collab_invalid_changeset",
+        400,
+        "Invalid delete length in ChangeSet",
+      );
+    }
+    if (pos + delLen > doc.length) {
+      throw new CollabError(
+        "collab_invalid_changeset",
+        400,
+        "ChangeSet delete length exceeds document length",
+      );
+    }
+    pos += delLen;
+
+    if (item.length > 1) {
+      const insertedLines: string[] = [];
+      for (let i = 1; i < item.length; i += 1) {
+        const line = item[i];
+        if (typeof line !== "string") {
+          throw new CollabError(
+            "collab_invalid_changeset",
+            400,
+            "ChangeSet inserted line must be a string",
+          );
+        }
+        insertedLines.push(line);
+      }
+      parts.push(insertedLines.join("\n"));
+    }
+  }
+
+  if (pos !== doc.length) {
+    throw new CollabError(
+      "collab_invalid_changeset",
+      400,
+      `ChangeSet length mismatch: consumed ${pos} of ${doc.length} characters`,
+    );
+  }
+
+  const nextDoc = parts.join("");
+  if (Buffer.byteLength(nextDoc, "utf8") > MAX_COLLAB_DOC_BYTES) {
+    throw new CollabError(
+      "collab_doc_too_large",
+      413,
+      `Collaborative document exceeds maximum size of ${MAX_COLLAB_DOC_BYTES} bytes`,
+    );
+  }
+  return nextDoc;
+}
+
+function sha256TextHex(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+interface ActiveParticipant {
+  readonly userId: number;
+  readonly displayName: string;
+  role: CollabRole;
+  readonly colorSlot: number;
+  readonly joinedAtMs: number;
+}
+
+interface HistoryEntry {
+  readonly version: number;
+  readonly update: CollabSerializedUpdate;
+}
+
+interface CollabFileDoc {
+  readonly fileId: number;
+  readonly mimeType: string;
+  doc: string;
+  version: number;
+  dirty: boolean;
+  readonly history: HistoryEntry[];
+  readonly pendingContributors: Set<number>;
+}
+
+interface WorkspaceCollabSession {
+  readonly workspaceId: number;
+  readonly participants: Map<number, ActiveParticipant>;
+  readonly files: Map<number, CollabFileDoc>;
+  readonly lastPresenceByUser: Map<number, number>;
+  flushTimer: ReturnType<typeof setTimeout> | null;
+}
+
+export interface CollabAuthorityOptions {
+  readonly dbManager: DatabaseManager;
+  readonly casStore: CasBlobStore;
+  readonly broker: RealtimeBroker;
+  readonly flushDebounceMs?: number;
+  readonly presenceThrottleMs?: number;
+}
+
+export interface CollabJoinParams {
+  readonly workspaceId: number;
+  readonly userId: number;
+  readonly displayName: string;
+  readonly isTeacherGuest: boolean;
+  readonly isWorkspaceOwner: boolean;
+  readonly preferredRole?: "driver" | "navigator";
+}
+
+export interface CollabPushUpdatesParams {
+  readonly workspaceId: number;
+  readonly fileId: number;
+  readonly userId: number;
+  readonly clientVersion: number;
+  readonly updates: readonly CollabSerializedUpdate[];
+}
+
+export interface CollabPresenceParams {
+  readonly workspaceId: number;
+  readonly fileId: number;
+  readonly userId: number;
+  readonly anchor: number;
+  readonly head: number;
+}
+
+/**
+ * Server-authoritative in-memory Operational-Transform authority for realtime
+ * pair-programming and live-help sessions backed by `fetch`-SSE 2.0, CAS blob
+ * persistence, and SQLite `workspace_collaborators`.
+ */
+export class CollabAuthority {
+  private readonly dbManager: DatabaseManager;
+  private readonly casStore: CasBlobStore;
+  private readonly broker: RealtimeBroker;
+  private readonly flushDebounceMs: number;
+  private readonly presenceThrottleMs: number;
+
+  private readonly sessions = new Map<number, WorkspaceCollabSession>();
+  private readonly flushInFlight = new Map<number, Promise<void>>();
+
+  constructor(options: CollabAuthorityOptions) {
+    this.dbManager = options.dbManager;
+    this.casStore = options.casStore;
+    this.broker = options.broker;
+    this.flushDebounceMs = options.flushDebounceMs ?? DEFAULT_FLUSH_DEBOUNCE_MS;
+    this.presenceThrottleMs =
+      options.presenceThrottleMs ?? DEFAULT_PRESENCE_THROTTLE_MS;
+  }
+
+  private getOrCreateSession(workspaceId: number): WorkspaceCollabSession {
+    let session = this.sessions.get(workspaceId);
+    if (session !== undefined) {
+      return session;
+    }
+
+    session = {
+      workspaceId,
+      participants: new Map<number, ActiveParticipant>(),
+      files: new Map<number, CollabFileDoc>(),
+      lastPresenceByUser: new Map<number, number>(),
+      flushTimer: null,
+    };
+
+    // Hydrate any active collaborators already present in SQLite (e.g. across restarts).
+    const rows = this.dbManager.read((db) => {
+      return db
+        .prepare(
+          `SELECT wc.user_id, wc.collab_role, wc.color_slot, wc.joined_at, u.display_name
+             FROM workspace_collaborators wc
+             JOIN users u ON u.id = wc.user_id
+            WHERE wc.workspace_id = ? AND wc.left_at IS NULL
+            ORDER BY wc.joined_at ASC`,
+        )
+        .all(workspaceId) as Array<{
+        user_id: number;
+        collab_role: CollabRole;
+        color_slot: number;
+        joined_at: number;
+        display_name: string;
+      }>;
+    });
+
+    for (const row of rows) {
+      session.participants.set(row.user_id, {
+        userId: row.user_id,
+        displayName: row.display_name,
+        role: row.collab_role,
+        colorSlot: row.color_slot,
+        joinedAtMs: row.joined_at,
+      });
+    }
+
+    this.sessions.set(workspaceId, session);
+    return session;
+  }
+
+  private serializeParticipants(
+    session: WorkspaceCollabSession,
+  ): CollabParticipant[] {
+    return [...session.participants.values()]
+      .sort((a, b) => a.joinedAtMs - b.joinedAtMs || a.userId - b.userId)
+      .map((p) => ({
+        userId: String(p.userId),
+        displayName: p.displayName,
+        role: p.role,
+        colorSlot: p.colorSlot,
+        joinedAt: new Date(p.joinedAtMs).toISOString(),
+      }));
+  }
+
+  private countActiveStudents(session: WorkspaceCollabSession): number {
+    let count = 0;
+    for (const p of session.participants.values()) {
+      if (p.role !== "teacher_guest") {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  private pickColorSlot(session: WorkspaceCollabSession): number {
+    const used = new Set<number>();
+    for (const p of session.participants.values()) {
+      used.add(p.colorSlot);
+    }
+    for (let slot = 0; slot < COLLAB_COLOR_SLOT_COUNT; slot += 1) {
+      if (!used.has(slot)) {
+        return slot;
+      }
+    }
+    return session.participants.size % COLLAB_COLOR_SLOT_COUNT;
+  }
+
+  private hasActiveTeacherGuest(session: WorkspaceCollabSession): boolean {
+    for (const p of session.participants.values()) {
+      if (p.role === "teacher_guest") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private broadcastParticipants(session: WorkspaceCollabSession): void {
+    const participants = this.serializeParticipants(session);
+    this.broker.publish(`workspace:${session.workspaceId}`, {
+      type: "collab.participants",
+      workspaceId: String(session.workspaceId),
+      participants,
+      hasTeacherGuest: this.hasActiveTeacherGuest(session),
+    });
+  }
+
+  private getOrLoadFileDoc(
+    session: WorkspaceCollabSession,
+    fileId: number,
+  ): CollabFileDoc {
+    const existing = session.files.get(fileId);
+    if (existing !== undefined) {
+      return existing;
+    }
+
+    const row = this.dbManager.read((db) => {
+      return db
+        .prepare(
+          `SELECT id, mime_type, content_text, version
+             FROM workspace_files
+            WHERE id = ? AND workspace_id = ? AND is_folder = 0`,
+        )
+        .get(fileId, session.workspaceId) as
+        | {
+            id: number;
+            mime_type: string;
+            content_text: string;
+            version: number;
+          }
+        | undefined;
+    });
+
+    if (row === undefined) {
+      throw new CollabError(
+        "file_not_found",
+        404,
+        `File ${fileId} not found in workspace ${session.workspaceId}`,
+      );
+    }
+
+    const fileDoc: CollabFileDoc = {
+      fileId: row.id,
+      mimeType: row.mime_type,
+      doc: row.content_text,
+      version: row.version,
+      dirty: false,
+      history: [],
+      pendingContributors: new Set<number>(),
+    };
+    session.files.set(fileId, fileDoc);
+    return fileDoc;
+  }
+
+  private scheduleFlush(session: WorkspaceCollabSession): void {
+    if (session.flushTimer !== null) {
+      return;
+    }
+    session.flushTimer = setTimeout(() => {
+      session.flushTimer = null;
+      void this.flushWorkspace(session.workspaceId);
+    }, this.flushDebounceMs);
+    session.flushTimer.unref?.();
+  }
+
+  /**
+   * Checks whether `userId` is currently an active collaborator on `workspaceId`.
+   */
+  isActiveCollaborator(workspaceId: number, userId: number): boolean {
+    const session = this.sessions.get(workspaceId);
+    if (session !== undefined && session.participants.has(userId)) {
+      return true;
+    }
+    return this.dbManager.read((db) => {
+      const row = db
+        .prepare(
+          `SELECT 1 AS ok
+             FROM workspace_collaborators
+            WHERE workspace_id = ? AND user_id = ? AND left_at IS NULL`,
+        )
+        .get(workspaceId, userId) as { ok: number } | undefined;
+      return row !== undefined;
+    });
+  }
+
+  /**
+   * Joins a user into a workspace collaboration session.
+   * Enforces the 4-student cap (teacher_guest does not consume student slots).
+   */
+  join(params: CollabJoinParams): CollabJoinResponse {
+    const session = this.getOrCreateSession(params.workspaceId);
+    const existing = session.participants.get(params.userId);
+    if (existing !== undefined) {
+      const participants = this.serializeParticipants(session);
+      return {
+        workspaceId: String(params.workspaceId),
+        role: existing.role,
+        colorSlot: existing.colorSlot,
+        participants,
+        hasTeacherGuest: this.hasActiveTeacherGuest(session),
+      };
+    }
+
+    if (!params.isTeacherGuest) {
+      const studentCount = this.countActiveStudents(session);
+      if (studentCount >= MAX_STUDENT_COLLABORATORS) {
+        throw new CollabError(
+          "collab_room_full",
+          409,
+          `Collaborative session is full (maximum ${MAX_STUDENT_COLLABORATORS} students)`,
+          { maxStudents: MAX_STUDENT_COLLABORATORS },
+        );
+      }
+    }
+
+    let role: CollabRole;
+    if (params.isTeacherGuest) {
+      role = "teacher_guest";
+    } else if (params.preferredRole !== undefined) {
+      role = params.preferredRole;
+    } else {
+      const hasDriver = [...session.participants.values()].some(
+        (p) => p.role === "driver",
+      );
+      role = !hasDriver || params.isWorkspaceOwner ? "driver" : "navigator";
+    }
+
+    const colorSlot = this.pickColorSlot(session);
+    const joinedAtMs = Date.now();
+
+    const participant: ActiveParticipant = {
+      userId: params.userId,
+      displayName: params.displayName,
+      role,
+      colorSlot,
+      joinedAtMs,
+    };
+
+    this.dbManager.writeTx((db) => {
+      db.prepare(
+        `INSERT INTO workspace_collaborators (
+           workspace_id, user_id, collab_role, color_slot, joined_at, left_at
+         ) VALUES (?, ?, ?, ?, ?, NULL)
+         ON CONFLICT(workspace_id, user_id) DO UPDATE SET
+           collab_role = excluded.collab_role,
+           color_slot = excluded.color_slot,
+           joined_at = excluded.joined_at,
+           left_at = NULL`,
+      ).run(params.workspaceId, params.userId, role, colorSlot, joinedAtMs);
+    }, "collab:join");
+
+    session.participants.set(params.userId, participant);
+    this.broadcastParticipants(session);
+
+    return {
+      workspaceId: String(params.workspaceId),
+      role,
+      colorSlot,
+      participants: this.serializeParticipants(session),
+      hasTeacherGuest: this.hasActiveTeacherGuest(session),
+    };
+  }
+
+  /**
+   * Removes a participant from a workspace collaboration session.
+   * Flushes dirty files to CAS + SQLite when the last participant leaves.
+   */
+  async leave(
+    workspaceId: number,
+    userId: number,
+  ): Promise<CollabLeaveResponse> {
+    const session = this.getOrCreateSession(workspaceId);
+    const existed = session.participants.delete(userId);
+    session.lastPresenceByUser.delete(userId);
+    const leftAtMs = Date.now();
+
+    this.dbManager.writeTx((db) => {
+      db.prepare(
+        `UPDATE workspace_collaborators
+            SET left_at = ?
+          WHERE workspace_id = ? AND user_id = ? AND left_at IS NULL`,
+      ).run(leftAtMs, workspaceId, userId);
+    }, "collab:leave");
+
+    this.broadcastParticipants(session);
+    const participants = this.serializeParticipants(session);
+
+    if (session.participants.size === 0) {
+      await this.flushWorkspace(workspaceId);
+      if (session.participants.size === 0) {
+        if (session.flushTimer !== null) {
+          clearTimeout(session.flushTimer);
+          session.flushTimer = null;
+        }
+        this.sessions.delete(workspaceId);
+      }
+    }
+
+    return {
+      workspaceId: String(workspaceId),
+      left: existed,
+      participants,
+    };
+  }
+
+  /**
+   * Immediately evicts a user from all active collaboration sessions
+   * (invoked when a user enters an exam attempt).
+   */
+  async evictUserFromAllSessions(userId: number): Promise<number> {
+    const workspaceIds = new Set<number>();
+
+    for (const [wsId, session] of this.sessions.entries()) {
+      if (session.participants.has(userId)) {
+        workspaceIds.add(wsId);
+      }
+    }
+
+    const dbRows = this.dbManager.read((db) => {
+      return db
+        .prepare(
+          `SELECT workspace_id
+             FROM workspace_collaborators
+            WHERE user_id = ? AND left_at IS NULL`,
+        )
+        .all(userId) as Array<{ workspace_id: number }>;
+    });
+    for (const row of dbRows) {
+      workspaceIds.add(row.workspace_id);
+    }
+
+    let evicted = 0;
+    for (const wsId of workspaceIds) {
+      await this.leave(wsId, userId);
+      evicted += 1;
+    }
+    return evicted;
+  }
+
+  /**
+   * Switches a student collaborator between `driver` and `navigator`.
+   */
+  updateRole(params: {
+    readonly workspaceId: number;
+    readonly targetUserId: number;
+    readonly role: "driver" | "navigator";
+  }): CollabRoleUpdateResponse {
+    const session = this.getOrCreateSession(params.workspaceId);
+    const target = session.participants.get(params.targetUserId);
+    if (target === undefined) {
+      throw new CollabError(
+        "collab_participant_not_found",
+        404,
+        "Target user is not an active collaborator in this workspace",
+      );
+    }
+    if (target.role === "teacher_guest") {
+      throw new CollabError(
+        "collab_cannot_change_teacher_role",
+        400,
+        "Cannot change role of a teacher_guest collaborator",
+      );
+    }
+
+    target.role = params.role;
+    this.dbManager.writeTx((db) => {
+      db.prepare(
+        `UPDATE workspace_collaborators
+            SET collab_role = ?
+          WHERE workspace_id = ? AND user_id = ? AND left_at IS NULL`,
+      ).run(params.role, params.workspaceId, params.targetUserId);
+    }, "collab:role");
+
+    this.broadcastParticipants(session);
+
+    return {
+      workspaceId: String(params.workspaceId),
+      participants: this.serializeParticipants(session),
+    };
+  }
+
+  /**
+   * Returns the authoritative full text, monotonic version, and participant list
+   * for deterministic resync (e.g. after iPad 9s background teardown or disconnect).
+   */
+  getFileState(workspaceId: number, fileId: number): CollabFileStateResponse {
+    const session = this.getOrCreateSession(workspaceId);
+    const fileDoc = this.getOrLoadFileDoc(session, fileId);
+    return {
+      workspaceId: String(workspaceId),
+      fileId: String(fileId),
+      version: fileDoc.version,
+      content: fileDoc.doc,
+      contentSha256: sha256TextHex(fileDoc.doc),
+      participants: this.serializeParticipants(session),
+    };
+  }
+
+  /**
+   * Accepts a batch of CM6 operational-transform updates at `clientVersion`.
+   * Rejects `navigator` edits with HTTP 403 and stale versions with HTTP 409.
+   */
+  pushUpdates(params: CollabPushUpdatesParams): CollabPushUpdatesResponse {
+    const session = this.getOrCreateSession(params.workspaceId);
+    const participant = session.participants.get(params.userId);
+    if (participant === undefined) {
+      throw new CollabError(
+        "collab_not_joined",
+        403,
+        "Join the collaboration session before pushing updates",
+      );
+    }
+    if (participant.role === "navigator") {
+      throw new CollabError(
+        "collab_read_only_navigator",
+        403,
+        "Navigator role is read-only; switch to driver to edit",
+      );
+    }
+
+    const fileDoc = this.getOrLoadFileDoc(session, params.fileId);
+    if (params.clientVersion !== fileDoc.version) {
+      const missedUpdates =
+        params.clientVersion < fileDoc.version
+          ? fileDoc.history
+              .filter((entry) => entry.version > params.clientVersion)
+              .map((entry) => entry.update)
+          : [];
+      const hasCompleteCatchup =
+        params.clientVersion < fileDoc.version &&
+        missedUpdates.length === fileDoc.version - params.clientVersion;
+
+      throw new CollabError(
+        "collab_version_conflict",
+        409,
+        `Version mismatch: expected ${fileDoc.version}, got ${params.clientVersion}`,
+        {
+          serverVersion: fileDoc.version,
+          ...(hasCompleteCatchup ? { missedUpdates } : { resyncRequired: true }),
+        },
+      );
+    }
+
+    // Apply all updates atomically in memory before mutating fileDoc.
+    let nextDoc = fileDoc.doc;
+    for (const update of params.updates) {
+      nextDoc = applyCm6ChangeSetJson(nextDoc, update.changes);
+    }
+
+    fileDoc.doc = nextDoc;
+    for (const update of params.updates) {
+      fileDoc.version += 1;
+      fileDoc.history.push({ version: fileDoc.version, update });
+    }
+    while (fileDoc.history.length > MAX_HISTORY_UPDATES_PER_FILE) {
+      fileDoc.history.shift();
+    }
+    fileDoc.dirty = true;
+    fileDoc.pendingContributors.add(params.userId);
+
+    this.scheduleFlush(session);
+
+    this.broker.publish(`workspace:${params.workspaceId}`, {
+      type: "collab.update",
+      workspaceId: String(params.workspaceId),
+      fileId: String(params.fileId),
+      version: fileDoc.version,
+      updates: [...params.updates],
+    });
+
+    return {
+      workspaceId: String(params.workspaceId),
+      fileId: String(params.fileId),
+      version: fileDoc.version,
+      acceptedCount: params.updates.length,
+    };
+  }
+
+  /**
+   * Broadcasts ephemeral cursor/selection presence over SSE, throttled to ~4 Hz
+   * per user with zero SQLite writes.
+   */
+  publishPresence(params: CollabPresenceParams): { readonly broadcast: boolean } {
+    const session = this.getOrCreateSession(params.workspaceId);
+    const participant = session.participants.get(params.userId);
+    if (participant === undefined) {
+      throw new CollabError(
+        "collab_not_joined",
+        403,
+        "Join the collaboration session before sending presence",
+      );
+    }
+
+    const nowMs = Date.now();
+    const lastMs = session.lastPresenceByUser.get(params.userId) ?? 0;
+    if (nowMs - lastMs < this.presenceThrottleMs) {
+      return { broadcast: false };
+    }
+    session.lastPresenceByUser.set(params.userId, nowMs);
+
+    this.broker.publish(`workspace:${params.workspaceId}`, {
+      type: "collab.presence",
+      workspaceId: String(params.workspaceId),
+      fileId: String(params.fileId),
+      userId: String(participant.userId),
+      displayName: participant.displayName,
+      colorSlot: participant.colorSlot,
+      role: participant.role,
+      anchor: params.anchor,
+      head: params.head,
+    });
+
+    return { broadcast: true };
+  }
+
+  /**
+   * Records contributor user IDs for a snapshot (zero keystroke surveillance).
+   */
+  recordSnapshotContributors(
+    snapshotId: number,
+    workspaceId: number,
+    extraUserIds?: readonly number[],
+  ): void {
+    const contributorIds = new Set<number>(extraUserIds ?? []);
+    const session = this.sessions.get(workspaceId);
+    if (session !== undefined) {
+      for (const userId of session.participants.keys()) {
+        contributorIds.add(userId);
+      }
+      for (const fileDoc of session.files.values()) {
+        for (const userId of fileDoc.pendingContributors) {
+          contributorIds.add(userId);
+        }
+        fileDoc.pendingContributors.clear();
+      }
+    }
+    if (contributorIds.size === 0) {
+      return;
+    }
+
+    this.dbManager.writeTx((db) => {
+      const stmt = db.prepare(
+        "INSERT OR IGNORE INTO snapshot_contributors (snapshot_id, user_id) VALUES (?, ?)",
+      );
+      for (const userId of contributorIds) {
+        stmt.run(snapshotId, userId);
+      }
+    }, "collab:snapshot-contributors");
+  }
+
+  /**
+   * Persists all dirty collaborative files for a workspace atomically to CAS + `workspace_files`.
+   */
+  async flushWorkspace(workspaceId: number): Promise<void> {
+    const inFlight = this.flushInFlight.get(workspaceId);
+    if (inFlight !== undefined) {
+      await inFlight;
+    }
+
+    const session = this.sessions.get(workspaceId);
+    if (session === undefined) {
+      return;
+    }
+
+    if (session.flushTimer !== null) {
+      clearTimeout(session.flushTimer);
+      session.flushTimer = null;
+    }
+
+    const run = (async () => {
+      const dirtyFiles = [...session.files.values()].filter((f) => f.dirty);
+      if (dirtyFiles.length === 0) {
+        return;
+      }
+
+      const snapshots = dirtyFiles.map((fileDoc) => {
+        fileDoc.dirty = false;
+        return {
+          fileId: fileDoc.fileId,
+          mimeType: fileDoc.mimeType,
+          doc: fileDoc.doc,
+          version: fileDoc.version,
+        };
+      });
+
+      const persistedBlobs: Array<{
+        readonly fileId: number;
+        readonly doc: string;
+        readonly version: number;
+        readonly sha256: string;
+        readonly sizeBytes: number;
+      }> = [];
+
+      for (const snap of snapshots) {
+        const buf = Buffer.from(snap.doc, "utf8");
+        const blob = await this.casStore.put(buf, { mimeType: snap.mimeType });
+        persistedBlobs.push({
+          fileId: snap.fileId,
+          doc: snap.doc,
+          version: snap.version,
+          sha256: blob.sha256,
+          sizeBytes: blob.uncompressedBytes,
+        });
+      }
+
+      if (this.dbManager.isClosed()) {
+        return;
+      }
+
+      this.dbManager.writeTx((db) => {
+        const updateFile = db.prepare(
+          `UPDATE workspace_files
+              SET content_text = ?,
+                  content_sha256 = ?,
+                  size_bytes = ?,
+                  version = MAX(version, ?),
+                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+            WHERE id = ? AND workspace_id = ?`,
+        );
+        for (const item of persistedBlobs) {
+          updateFile.run(
+            item.doc,
+            item.sha256,
+            item.sizeBytes,
+            item.version,
+            item.fileId,
+            workspaceId,
+          );
+        }
+        db.prepare(
+          `UPDATE workspaces
+              SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+            WHERE id = ?`,
+        ).run(workspaceId);
+      }, "collab:flush");
+    })();
+
+    this.flushInFlight.set(workspaceId, run);
+    try {
+      await run;
+    } finally {
+      if (this.flushInFlight.get(workspaceId) === run) {
+        this.flushInFlight.delete(workspaceId);
+      }
+    }
+  }
+
+  /**
+   * Graceful shutdown drain: flushes all dirty collaborative files across all
+   * active workspaces and clears pending timers.
+   */
+  async drainAll(): Promise<void> {
+    const workspaceIds = [...this.sessions.keys()];
+    for (const wsId of workspaceIds) {
+      const session = this.sessions.get(wsId);
+      if (session !== undefined && session.flushTimer !== null) {
+        clearTimeout(session.flushTimer);
+        session.flushTimer = null;
+      }
+      await this.flushWorkspace(wsId);
+    }
+  }
+}

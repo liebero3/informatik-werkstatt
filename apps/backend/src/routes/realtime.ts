@@ -135,16 +135,25 @@ function authorizeUserTopic(
     return dbManager.read((db) => {
       const ws = db
         .prepare(
-          `SELECT w.owner_id, w.course_id, u.school_id AS owner_school_id
+          `SELECT w.owner_id,
+                  w.course_id,
+                  w.exam_attempt_id,
+                  w.is_readonly,
+                  u.school_id AS owner_school_id,
+                  a.preset AS assignment_preset
              FROM workspaces w
              JOIN users u ON u.id = w.owner_id
+             LEFT JOIN assignments a ON a.id = w.assignment_id
             WHERE w.id = ?`,
         )
         .get(numericTarget) as
         | {
             owner_id: number;
             course_id: number | null;
+            exam_attempt_id: number | null;
+            is_readonly: number;
             owner_school_id: number;
+            assignment_preset: string | null;
           }
         | undefined;
       if (ws === undefined) {
@@ -166,13 +175,34 @@ function authorizeUserTopic(
               WHERE course_id = ? AND user_id = ?`,
           )
           .get(ws.course_id, userId) as { role: string } | undefined;
-        return (
+        if (
           mem !== undefined &&
           (mem.role === "teacher" ||
             mem.role === "co_teacher" ||
             mem.role === "tutor" ||
             mem.role === "substitute")
-        );
+        ) {
+          return true;
+        }
+      }
+      // Authorize active non-exam collaborators in the same school.
+      const isExamLocked =
+        principal.examLockAttemptId !== undefined ||
+        principal.sessionScope.kind === "exam_only" ||
+        ws.exam_attempt_id !== null ||
+        ws.is_readonly === 1 ||
+        ws.assignment_preset === "exam";
+      if (!isExamLocked) {
+        const collab = db
+          .prepare(
+            `SELECT 1 AS ok
+               FROM workspace_collaborators
+              WHERE workspace_id = ? AND user_id = ? AND left_at IS NULL`,
+          )
+          .get(numericTarget, userId) as { ok: number } | undefined;
+        if (collab !== undefined) {
+          return true;
+        }
       }
       return false;
     });

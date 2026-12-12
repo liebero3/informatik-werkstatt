@@ -1,0 +1,254 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { collab, getSyncedVersion, receiveUpdates, sendableUpdates } from "@codemirror/collab";
+import { ChangeSet, EditorState } from "@codemirror/state";
+import {
+  buildCollabExtension,
+  lockedRegionsField,
+  lockedRegionsGuard,
+} from "./CodeEditorCm6.js";
+import {
+  buildRemoteCursorDecorations,
+  COLLAB_OKABE_ITO_PALETTE,
+  createCollabExtension,
+  getCollabSlotColors,
+  remoteCollabAnnotation,
+  RemoteCursorWidget,
+  type RemoteCollaboratorCursor,
+} from "./collab-extension.js";
+
+// Minimal zero-dep DOM stub that traps any innerHTML/outerHTML writes.
+class FakeElement {
+  readonly nodeType = 1;
+  readonly tagName: string;
+  className = "";
+  readonly style: Record<string, string> = {};
+  readonly dataset: Record<string, string> = {};
+  readonly attributes = new Map<string, string>();
+  readonly children: FakeElement[] = [];
+  private _textContent = "";
+
+  constructor(tagName: string) {
+    this.tagName = tagName.toUpperCase();
+  }
+
+  setAttribute(name: string, value: string): void {
+    this.attributes.set(name, value);
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attributes.get(name) ?? null;
+  }
+
+  appendChild(child: FakeElement): FakeElement {
+    this.children.push(child);
+    return child;
+  }
+
+  get textContent(): string {
+    if (this.children.length === 0) {
+      return this._textContent;
+    }
+    return this.children.map((c) => c.textContent).join("");
+  }
+
+  set textContent(value: string) {
+    this.children.length = 0;
+    this._textContent = value;
+  }
+
+  set innerHTML(_value: string) {
+    throw new Error("Security violation: innerHTML is forbidden in collab cursors");
+  }
+
+  set outerHTML(_value: string) {
+    throw new Error("Security violation: outerHTML is forbidden in collab cursors");
+  }
+}
+
+function createFakeDocument(): Document {
+  return {
+    createElement(tag: string) {
+      return new FakeElement(tag);
+    },
+  } as unknown as Document;
+}
+
+describe("CM6 Collab Extension & Remote Cursors", () => {
+  const originalDocument = globalThis.document;
+
+  beforeEach(() => {
+    globalThis.document = createFakeDocument();
+  });
+
+  afterEach(() => {
+    globalThis.document = originalDocument;
+  });
+
+  it("constructs remote cursor DOM with pure DOM APIs, XSS-safe textContent, and Okabe-Ito colors", () => {
+    const xssName = '<img src=x onerror="alert(1)">';
+    const studentWidget = new RemoteCursorWidget({
+      userId: "42",
+      displayName: xssName,
+      role: "driver",
+      colorSlot: 1,
+      anchor: 2,
+      head: 5,
+    });
+
+    const dom = studentWidget.toDOM() as unknown as FakeElement;
+    expect(dom.tagName).toBe("SPAN");
+    expect(dom.className).toBe("oide-collab-cursor");
+    expect(dom.getAttribute("aria-hidden")).toBe("true");
+    expect(dom.dataset["userId"]).toBe("42");
+    expect(dom.dataset["role"]).toBe("driver");
+    expect(dom.style["borderLeftColor"]).toBe(COLLAB_OKABE_ITO_PALETTE[1]!.stroke);
+
+    expect(dom.children).toHaveLength(1);
+    const label = dom.children[0]!;
+    expect(label.className).toBe("oide-collab-cursor-label");
+    expect(label.textContent).toBe(xssName);
+    expect(label.style["backgroundColor"]).toBe(COLLAB_OKABE_ITO_PALETTE[1]!.stroke);
+
+    const teacherWidget = new RemoteCursorWidget({
+      userId: "99",
+      displayName: "Frau Meyer",
+      role: "teacher_guest",
+      colorSlot: 9, // wraps safely into 0..7
+      anchor: 0,
+      head: 0,
+    });
+    const teacherDom = teacherWidget.toDOM() as unknown as FakeElement;
+    expect(teacherDom.children[0]!.textContent).toBe("Lehrkraft · Frau Meyer");
+    expect(teacherDom.style["borderLeftColor"]).toBe(getCollabSlotColors(9).stroke);
+  });
+
+  it("builds sorted remote cursor and selection decorations and clamps offsets safely", () => {
+    const cursors: RemoteCollaboratorCursor[] = [
+      {
+        userId: "u2",
+        displayName: "Bob",
+        role: "navigator",
+        colorSlot: 2,
+        anchor: 999,
+        head: 999,
+      },
+      {
+        userId: "u1",
+        displayName: "Alice",
+        role: "driver",
+        colorSlot: 0,
+        anchor: 8,
+        head: 2,
+      },
+    ];
+
+    const decos = buildRemoteCursorDecorations(10, cursors);
+    const items: Array<{ from: number; to: number }> = [];
+    const iter = decos.iter();
+    while (iter.value !== null) {
+      items.push({ from: iter.from, to: iter.to });
+      iter.next();
+    }
+    // u1 caret at 2, u1 selection [2, 8], u2 caret clamped to 10
+    expect(items).toHaveLength(3);
+    expect(items[0]).toEqual({ from: 2, to: 2 });
+    expect(items[1]).toEqual({ from: 2, to: 8 });
+    expect(items[2]).toEqual({ from: 10, to: 10 });
+  });
+
+  it("enforces readOnly for navigator role and returns [] when disabled", () => {
+    expect(buildCollabExtension(undefined)).toEqual([]);
+    expect(
+      buildCollabExtension({
+        enabled: false,
+        startVersion: 1,
+        clientId: "c1",
+        role: "driver",
+      }),
+    ).toEqual([]);
+
+    const navState = EditorState.create({
+      doc: "hello",
+      extensions: [
+        createCollabExtension({
+          startVersion: 1,
+          clientId: "c_nav",
+          role: "navigator",
+        }),
+      ],
+    });
+    expect(navState.readOnly).toBe(true);
+
+    const driverState = EditorState.create({
+      doc: "hello",
+      extensions: [
+        createCollabExtension({
+          startVersion: 1,
+          clientId: "c_drv",
+          role: "driver",
+        }),
+      ],
+    });
+    expect(driverState.readOnly).toBe(false);
+  });
+
+  it("allows remote collab updates through lockedRegionsGuard while still blocking local edits", () => {
+    const doc = [
+      "// @oide:locked-start",
+      "public class Locked {}",
+      "// @oide:locked-end",
+      "int x = 1;",
+    ].join("\n");
+
+    const state = EditorState.create({
+      doc,
+      extensions: [lockedRegionsField, lockedRegionsGuard],
+    });
+
+    // Local user edit inside locked region is blocked
+    const localBlocked = state.update({
+      changes: { from: 25, to: 31, insert: "Hacked" },
+      userEvent: "input",
+    });
+    expect(localBlocked.state.doc.toString()).toBe(doc);
+
+    // Remote authoritative collab update passes through lockedRegionsGuard
+    const remoteAllowed = state.update({
+      changes: { from: 25, to: 31, insert: "Remote" },
+      annotations: [remoteCollabAnnotation.of(true)],
+    });
+    expect(remoteAllowed.state.doc.toString()).toContain("Remote");
+  });
+
+  it("converges two @codemirror/collab states via JSON ChangeSet serialization", () => {
+    let stateA = EditorState.create({
+      doc: "hello world",
+      extensions: [collab({ startVersion: 1, clientID: "clientA" })],
+    });
+    let stateB = EditorState.create({
+      doc: "hello world",
+      extensions: [collab({ startVersion: 1, clientID: "clientB" })],
+    });
+
+    // Client A edits locally
+    stateA = stateA.update({
+      changes: { from: 11, to: 11, insert: "!" },
+    }).state;
+    const pendingA = sendableUpdates(stateA);
+    expect(pendingA).toHaveLength(1);
+
+    // Serialize through wire JSON format and deliver to both A and B
+    const wireUpdates = pendingA.map((u) => ({
+      clientID: u.clientID,
+      changes: ChangeSet.fromJSON(u.changes.toJSON()),
+    }));
+
+    stateA = receiveUpdates(stateA, wireUpdates).state;
+    stateB = receiveUpdates(stateB, wireUpdates).state;
+
+    expect(stateA.doc.toString()).toBe("hello world!");
+    expect(stateB.doc.toString()).toBe("hello world!");
+    expect(getSyncedVersion(stateA)).toBe(2);
+    expect(getSyncedVersion(stateB)).toBe(2);
+  });
+});

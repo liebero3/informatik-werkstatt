@@ -44,6 +44,149 @@ export const StreamEvictionReasonSchema = Type.Union([
 export type StreamEvictionReason = Static<typeof StreamEvictionReasonSchema>;
 
 /**
+ * Role of a participant inside a realtime collaborative editing session.
+ */
+export const CollabRoleSchema = Type.Union([
+  Type.Literal("driver"),
+  Type.Literal("navigator"),
+  Type.Literal("teacher_guest"),
+]);
+export type CollabRole = Static<typeof CollabRoleSchema>;
+
+/**
+ * Active participant metadata in a collaborative workspace session.
+ */
+export const CollabParticipantSchema = Type.Object(
+  {
+    userId: Type.String({ minLength: 1 }),
+    displayName: Type.String({ minLength: 1 }),
+    role: CollabRoleSchema,
+    colorSlot: Type.Integer({ minimum: 0, maximum: 7 }),
+    joinedAt: IsoUtcTimestampSchema,
+  },
+  { additionalProperties: false },
+);
+export type CollabParticipant = Static<typeof CollabParticipantSchema>;
+
+/**
+ * Serialized CodeMirror 6 `ChangeSet.toJSON()` payload:
+ * - integer `n >= 0`: retain `n` UTF-16 code units
+ * - array `[deleteLen, ...insertedLines]`: delete `deleteLen` and insert `insertedLines.join("\n")`
+ */
+export const CollabChangeSetJsonSchema = Type.Array(
+  Type.Union([
+    Type.Integer({ minimum: 0 }),
+    Type.Array(Type.Union([Type.Integer({ minimum: 0 }), Type.String()]), {
+      minItems: 1,
+    }),
+  ]),
+);
+export type CollabChangeSetJson = Static<typeof CollabChangeSetJsonSchema>;
+
+/**
+ * A single operational-transform update step produced by `@codemirror/collab`.
+ */
+export const CollabSerializedUpdateSchema = Type.Object(
+  {
+    clientId: Type.String({ minLength: 1, maxLength: 64 }),
+    changes: CollabChangeSetJsonSchema,
+  },
+  { additionalProperties: false },
+);
+export type CollabSerializedUpdate = Static<typeof CollabSerializedUpdateSchema>;
+
+export const CollabJoinRequestSchema = Type.Object(
+  {
+    preferredRole: Type.Optional(
+      Type.Union([Type.Literal("driver"), Type.Literal("navigator")]),
+    ),
+  },
+  { additionalProperties: false },
+);
+export type CollabJoinRequest = Static<typeof CollabJoinRequestSchema>;
+
+export const CollabJoinResponseSchema = Type.Object({
+  workspaceId: Type.String({ minLength: 1 }),
+  role: CollabRoleSchema,
+  colorSlot: Type.Integer({ minimum: 0, maximum: 7 }),
+  participants: Type.Array(CollabParticipantSchema),
+  hasTeacherGuest: Type.Boolean(),
+});
+export type CollabJoinResponse = Static<typeof CollabJoinResponseSchema>;
+
+export const CollabLeaveResponseSchema = Type.Object({
+  workspaceId: Type.String({ minLength: 1 }),
+  left: Type.Boolean(),
+  participants: Type.Array(CollabParticipantSchema),
+});
+export type CollabLeaveResponse = Static<typeof CollabLeaveResponseSchema>;
+
+export const CollabRoleUpdateRequestSchema = Type.Object(
+  {
+    targetUserId: Type.String({ minLength: 1 }),
+    role: Type.Union([Type.Literal("driver"), Type.Literal("navigator")]),
+  },
+  { additionalProperties: false },
+);
+export type CollabRoleUpdateRequest = Static<
+  typeof CollabRoleUpdateRequestSchema
+>;
+
+export const CollabRoleUpdateResponseSchema = Type.Object({
+  workspaceId: Type.String({ minLength: 1 }),
+  participants: Type.Array(CollabParticipantSchema),
+});
+export type CollabRoleUpdateResponse = Static<
+  typeof CollabRoleUpdateResponseSchema
+>;
+
+export const CollabFileStateResponseSchema = Type.Object({
+  workspaceId: Type.String({ minLength: 1 }),
+  fileId: Type.String({ minLength: 1 }),
+  version: Type.Integer({ minimum: 0 }),
+  content: Type.String(),
+  contentSha256: Sha256HexSchema,
+  participants: Type.Array(CollabParticipantSchema),
+});
+export type CollabFileStateResponse = Static<
+  typeof CollabFileStateResponseSchema
+>;
+
+export const CollabPushUpdatesRequestSchema = Type.Object(
+  {
+    version: Type.Integer({ minimum: 0 }),
+    updates: Type.Array(CollabSerializedUpdateSchema, {
+      minItems: 1,
+      maxItems: 64,
+    }),
+  },
+  { additionalProperties: false },
+);
+export type CollabPushUpdatesRequest = Static<
+  typeof CollabPushUpdatesRequestSchema
+>;
+
+export const CollabPushUpdatesResponseSchema = Type.Object({
+  workspaceId: Type.String({ minLength: 1 }),
+  fileId: Type.String({ minLength: 1 }),
+  version: Type.Integer({ minimum: 0 }),
+  acceptedCount: Type.Integer({ minimum: 0 }),
+});
+export type CollabPushUpdatesResponse = Static<
+  typeof CollabPushUpdatesResponseSchema
+>;
+
+export const CollabPresenceRequestSchema = Type.Object(
+  {
+    fileId: Type.String({ minLength: 1 }),
+    anchor: Type.Integer({ minimum: 0 }),
+    head: Type.Integer({ minimum: 0 }),
+  },
+  { additionalProperties: false },
+);
+export type CollabPresenceRequest = Static<typeof CollabPresenceRequestSchema>;
+
+/**
  * Discriminated union of all `fetch`-SSE 2.0 domain events.
  */
 export const RealtimeEventSchema = Type.Union([
@@ -55,6 +198,39 @@ export const RealtimeEventSchema = Type.Union([
     contentSha256: Sha256HexSchema,
     clientSessionId: Type.Optional(Type.String({ minLength: 1 })),
   }),
+  Type.Object(
+    {
+      type: Type.Literal("collab.update"),
+      workspaceId: Type.String({ minLength: 1 }),
+      fileId: Type.String({ minLength: 1 }),
+      version: Type.Integer({ minimum: 0 }),
+      updates: Type.Array(CollabSerializedUpdateSchema, { minItems: 1 }),
+    },
+    { additionalProperties: false },
+  ),
+  Type.Object(
+    {
+      type: Type.Literal("collab.presence"),
+      workspaceId: Type.String({ minLength: 1 }),
+      fileId: Type.String({ minLength: 1 }),
+      userId: Type.String({ minLength: 1 }),
+      displayName: Type.String({ minLength: 1 }),
+      colorSlot: Type.Integer({ minimum: 0, maximum: 7 }),
+      role: CollabRoleSchema,
+      anchor: Type.Integer({ minimum: 0 }),
+      head: Type.Integer({ minimum: 0 }),
+    },
+    { additionalProperties: false },
+  ),
+  Type.Object(
+    {
+      type: Type.Literal("collab.participants"),
+      workspaceId: Type.String({ minLength: 1 }),
+      participants: Type.Array(CollabParticipantSchema),
+      hasTeacherGuest: Type.Boolean(),
+    },
+    { additionalProperties: false },
+  ),
   Type.Object(
     {
       type: Type.Literal("beamer.optout"),
@@ -117,6 +293,9 @@ export type RealtimeEvent = Static<typeof RealtimeEventSchema>;
  */
 export const RealtimeEventTypeSchema = Type.Union([
   Type.Literal("workspace.saved"),
+  Type.Literal("collab.update"),
+  Type.Literal("collab.presence"),
+  Type.Literal("collab.participants"),
   Type.Literal("beamer.optout"),
   Type.Literal("beamer.snapshot"),
   Type.Literal("exam.state"),

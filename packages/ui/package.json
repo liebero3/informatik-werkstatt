@@ -38,6 +38,7 @@
   },
   "dependencies": {
     "@codemirror/autocomplete": "catalog:",
+    "@codemirror/collab": "catalog:",
     "@codemirror/commands": "catalog:",
     "@codemirror/lang-css": "catalog:",
     "@codemirror/lang-html": "catalog:",
