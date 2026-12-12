@@ -11,9 +11,12 @@ export type UnifiedGraderErrorCode =
   | "timeout"
   | "oom"
   | "output_limit"
+  | "payload_too_large"
   | "crashed"
   | "grader_busy"
   | "invalid_request";
+
+export const MAX_GRADE_PAYLOAD_BYTES = 1 * 1024 * 1024; // 1 MiB
 
 export interface TurtleAssertions {
   readonly minSegments?: number;

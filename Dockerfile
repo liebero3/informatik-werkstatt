@@ -44,6 +44,9 @@ COPY --from=builder --chown=node:node /app/node_modules ./node_modules
 COPY --from=builder --chown=node:node /app/packages/contracts/package.json ./packages/contracts/
 COPY --from=builder --chown=node:node /app/packages/contracts/dist ./packages/contracts/dist
 COPY --from=builder --chown=node:node /app/packages/contracts/node_modules ./packages/contracts/node_modules
+COPY --from=builder --chown=node:node /app/packages/client-core/package.json ./packages/client-core/
+COPY --from=builder --chown=node:node /app/packages/client-core/dist ./packages/client-core/dist
+COPY --from=builder --chown=node:node /app/packages/client-core/node_modules ./packages/client-core/node_modules
 COPY --from=builder --chown=node:node /app/packages/edu-modules/package.json ./packages/edu-modules/
 COPY --from=builder --chown=node:node /app/packages/edu-modules/dist ./packages/edu-modules/dist
 COPY --from=builder --chown=node:node /app/packages/edu-modules/node_modules ./packages/edu-modules/node_modules

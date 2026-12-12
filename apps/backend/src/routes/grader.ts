@@ -3,8 +3,10 @@ import type { FastifyInstance } from "fastify";
 import { OIDE_API_PREFIX, type ModuleKind, type Principal } from "@oide/contracts";
 import type { AutomatonDocument, WordTestCase } from "@oide/edu-modules/automata";
 import type { SqlDatasetSpec } from "@oide/sql-engine/equivalence";
+import type { SqlProfile } from "@oide/sql-engine/profile";
 import type { DatabaseManager } from "../db/database-manager.js";
 import {
+  MAX_GRADE_PAYLOAD_BYTES,
   UnifiedGraderService,
   type GraderEngine,
   type PythonHiddenAssertion,
@@ -35,6 +37,54 @@ const WordTestCaseSchema = Type.Object(
   { additionalProperties: false },
 );
 
+const BoundedAutomatonStateSchema = Type.Object(
+  {
+    id: Type.String({ minLength: 1, maxLength: 64 }),
+    label: Type.String({ maxLength: 64 }),
+    x: Type.Number(),
+    y: Type.Number(),
+    isStart: Type.Boolean(),
+    isAccepting: Type.Boolean(),
+  },
+  { additionalProperties: false },
+);
+
+const BoundedAutomatonTransitionSchema = Type.Object(
+  {
+    id: Type.String({ minLength: 1, maxLength: 64 }),
+    from: Type.String({ minLength: 1, maxLength: 64 }),
+    to: Type.String({ minLength: 1, maxLength: 64 }),
+    symbol: Type.String({ maxLength: 32 }),
+  },
+  { additionalProperties: false },
+);
+
+const BoundedAutomatonDocumentSchema = Type.Object(
+  {
+    schema: Type.Literal("oide.automata.v1"),
+    kind: Type.Union([Type.Literal("dfa"), Type.Literal("nfa")]),
+    alphabet: Type.Array(Type.String({ maxLength: 32 }), { maxItems: 64 }),
+    states: Type.Array(BoundedAutomatonStateSchema, { maxItems: 64 }),
+    transitions: Type.Array(BoundedAutomatonTransitionSchema, { maxItems: 1024 }),
+    grammarText: Type.Optional(Type.String({ maxLength: 32 * 1024 })),
+    meta: Type.Optional(
+      Type.Object(
+        {
+          title: Type.Optional(Type.String({ maxLength: 200 })),
+          showcaseOptOut: Type.Optional(Type.Boolean()),
+        },
+        { additionalProperties: false },
+      ),
+    ),
+  },
+  { additionalProperties: false },
+);
+
+const ReferenceAutomatonSchema = Type.Union([
+  Type.String({ maxLength: 128 * 1024 }),
+  BoundedAutomatonDocumentSchema,
+]);
+
 const SqlDatasetSpecSchema = Type.Object(
   {
     name: Type.String({ minLength: 1, maxLength: 120 }),
@@ -51,16 +101,16 @@ const GradeWorkspaceBodySchema = Type.Object(
     entryFile: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
     expectedStdout: Type.Optional(Type.String({ maxLength: 65_536 })),
     stdoutContains: Type.Optional(
-      Type.Array(Type.String({ minLength: 1, maxLength: 1024 }), { maxLength: 32 }),
+      Type.Array(Type.String({ minLength: 1, maxLength: 1024 }), { maxItems: 32 }),
     ),
     turtleAssertions: Type.Optional(TurtleAssertionsSchema),
     gridGoalRequired: Type.Optional(Type.Boolean()),
     forbidCollisions: Type.Optional(Type.Boolean()),
-    referenceAutomaton: Type.Optional(Type.Unknown()),
-    wordTests: Type.Optional(Type.Array(WordTestCaseSchema, { maxLength: 128 })),
+    referenceAutomaton: Type.Optional(ReferenceAutomatonSchema),
+    wordTests: Type.Optional(Type.Array(WordTestCaseSchema, { maxItems: 128 })),
     referenceSql: Type.Optional(Type.String({ maxLength: 32 * 1024 })),
     seedSql: Type.Optional(Type.String({ maxLength: 64 * 1024 })),
-    datasets: Type.Optional(Type.Array(SqlDatasetSpecSchema, { maxLength: 16 })),
+    datasets: Type.Optional(Type.Array(SqlDatasetSpecSchema, { maxItems: 16 })),
     orderSensitive: Type.Optional(Type.Boolean()),
     profile: Type.Optional(
       Type.Union([Type.Literal("abitur-nrw"), Type.Literal("sqlite-standard")]),
@@ -76,6 +126,11 @@ interface WorkspaceGradeAuthRow {
   owner_school_id: number;
   course_id: number | null;
   kind: ModuleKind;
+  is_readonly: number;
+  exam_attempt_id: number | null;
+  exam_attempt_state: string | null;
+  exam_state: string | null;
+  exam_check_allowed: number | null;
 }
 
 interface WorkspaceGradeFileRow {
@@ -112,31 +167,28 @@ function parsePositiveIntId(raw: string): number | null {
   return Number.isSafeInteger(n) && n > 0 ? n : null;
 }
 
-function canGradeWorkspace(
+function resolveGradeAccess(
   dbManager: DatabaseManager,
   ws: WorkspaceGradeAuthRow,
   principal: Principal,
-): boolean {
+): { readonly allowed: boolean; readonly isStaff: boolean } {
   const userId = Number.parseInt(principal.userId, 10);
   const principalSchoolId = Number.parseInt(principal.schoolId, 10);
 
   if (principal.schoolRole === "system_admin") {
-    return true;
+    return { allowed: true, isStaff: true };
   }
   if (
     principal.schoolRole === "school_admin" &&
     principalSchoolId === ws.owner_school_id
   ) {
-    return true;
+    return { allowed: true, isStaff: true };
   }
   if (ws.owner_school_id !== principalSchoolId) {
-    return false;
-  }
-  if (ws.owner_id === userId) {
-    return true;
+    return { allowed: false, isStaff: false };
   }
   if (ws.course_id !== null) {
-    return dbManager.read((db) => {
+    const isCourseStaff = dbManager.read((db) => {
       const mem = db
         .prepare(
           "SELECT role FROM course_memberships WHERE course_id = ? AND user_id = ?",
@@ -150,8 +202,17 @@ function canGradeWorkspace(
           mem.role === "substitute")
       );
     });
+    if (isCourseStaff) {
+      return { allowed: true, isStaff: true };
+    }
   }
-  return false;
+  if (ws.owner_id === userId) {
+    return {
+      allowed: true,
+      isStaff: principal.schoolRole === "teacher",
+    };
+  }
+  return { allowed: false, isStaff: false };
 }
 
 function pickStudentFile(
@@ -193,6 +254,54 @@ function tryParseHiddenJson(
   return null;
 }
 
+function parseHiddenSqlDatasets(raw: unknown): readonly SqlDatasetSpec[] | undefined {
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
+  const datasets: SqlDatasetSpec[] = [];
+  for (const item of raw) {
+    if (
+      item !== null &&
+      typeof item === "object" &&
+      typeof (item as { name?: unknown }).name === "string" &&
+      typeof (item as { seedSql?: unknown }).seedSql === "string"
+    ) {
+      // SECURITY INVARIANT: EVERY dataset from an `is_hidden_test = 1` file
+      // is forcibly marked `hidden: true` so table/column/row names can NEVER leak.
+      datasets.push({
+        name: (item as { name: string }).name,
+        seedSql: (item as { seedSql: string }).seedSql,
+        hidden: true,
+      });
+    }
+  }
+  return datasets.length > 0 ? datasets : undefined;
+}
+
+function parseHiddenWordTests(raw: unknown): readonly WordTestCase[] | undefined {
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
+  const tests: WordTestCase[] = [];
+  for (const item of raw) {
+    if (
+      item !== null &&
+      typeof item === "object" &&
+      typeof (item as { word?: unknown }).word === "string" &&
+      typeof (item as { expected?: unknown }).expected === "boolean"
+    ) {
+      // SECURITY INVARIANT: EVERY word test from an `is_hidden_test = 1` file
+      // is forcibly marked `hidden: true`.
+      tests.push({
+        word: (item as { word: string }).word,
+        expected: (item as { expected: boolean }).expected,
+        hidden: true,
+      });
+    }
+  }
+  return tests.length > 0 ? tests : undefined;
+}
+
 function buildGradeRequest(
   engine: GraderEngine,
   files: readonly WorkspaceGradeFileRow[],
@@ -200,6 +309,10 @@ function buildGradeRequest(
 ): { readonly ok: true; readonly request: UnifiedGradeRequest } | { readonly ok: false; readonly message: string } {
   const visibleFiles = files.filter((f) => f.is_hidden_test === 0);
   const hiddenFiles = files.filter((f) => f.is_hidden_test === 1);
+  const hiddenSpec = tryParseHiddenJson(hiddenFiles);
+  // When a server-side hidden spec exists, client grading spec overrides are strictly ignored
+  // so students can NEVER substitute or probe hidden reference solutions / datasets.
+  const hasServerHiddenSpec = hiddenSpec !== null;
 
   switch (engine) {
     case "java": {
@@ -229,10 +342,39 @@ function buildGradeRequest(
       if (studentFile === undefined) {
         return { ok: false, message: "Workspace contains no Python source file to grade." };
       }
-      const hiddenSpec = tryParseHiddenJson(hiddenFiles);
-      const hiddenAssertions = Array.isArray(hiddenSpec?.["hiddenAssertions"])
-        ? (hiddenSpec["hiddenAssertions"] as PythonHiddenAssertion[])
-        : undefined;
+      if (hasServerHiddenSpec) {
+        const hiddenAssertions = Array.isArray(hiddenSpec["hiddenAssertions"])
+          ? (hiddenSpec["hiddenAssertions"] as PythonHiddenAssertion[])
+          : undefined;
+        const serverExpectedStdout =
+          typeof hiddenSpec["expectedStdout"] === "string"
+            ? hiddenSpec["expectedStdout"]
+            : undefined;
+        const serverTurtleAssertions =
+          hiddenSpec["turtleAssertions"] !== null &&
+          typeof hiddenSpec["turtleAssertions"] === "object"
+            ? (hiddenSpec["turtleAssertions"] as TurtleAssertions)
+            : undefined;
+        const combinedHidden: PythonHiddenAssertion[] = [
+          ...(hiddenAssertions ?? []),
+          ...(serverExpectedStdout !== undefined
+            ? [{ expectedStdout: serverExpectedStdout }]
+            : []),
+          ...(serverTurtleAssertions !== undefined
+            ? [{ turtleAssertions: serverTurtleAssertions }]
+            : []),
+        ];
+        return {
+          ok: true,
+          request: {
+            engine: "python",
+            source: studentFile.content_text,
+            ...(body.maxSteps !== undefined ? { maxSteps: body.maxSteps } : {}),
+            ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
+            ...(combinedHidden.length > 0 ? { hiddenAssertions: combinedHidden } : {}),
+          },
+        };
+      }
       return {
         ok: true,
         request: {
@@ -249,7 +391,6 @@ function buildGradeRequest(
           ...(body.turtleAssertions !== undefined
             ? { turtleAssertions: body.turtleAssertions as TurtleAssertions }
             : {}),
-          ...(hiddenAssertions !== undefined ? { hiddenAssertions } : {}),
         },
       };
     }
@@ -261,6 +402,42 @@ function buildGradeRequest(
       ]);
       if (studentFile === undefined) {
         return { ok: false, message: "Workspace contains no Blocks JSON file to grade." };
+      }
+      if (hasServerHiddenSpec) {
+        const serverExpectedStdout =
+          typeof hiddenSpec["expectedStdout"] === "string"
+            ? hiddenSpec["expectedStdout"]
+            : undefined;
+        const serverTurtle =
+          hiddenSpec["turtleAssertions"] !== null &&
+          typeof hiddenSpec["turtleAssertions"] === "object"
+            ? (hiddenSpec["turtleAssertions"] as TurtleAssertions)
+            : undefined;
+        const serverGridGoal =
+          typeof hiddenSpec["gridGoalRequired"] === "boolean"
+            ? hiddenSpec["gridGoalRequired"]
+            : undefined;
+        const serverForbidCollisions =
+          typeof hiddenSpec["forbidCollisions"] === "boolean"
+            ? hiddenSpec["forbidCollisions"]
+            : undefined;
+        return {
+          ok: true,
+          request: {
+            engine: "blocks",
+            document: studentFile.content_text,
+            ...(body.maxSteps !== undefined ? { maxSteps: body.maxSteps } : {}),
+            ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
+            ...(serverExpectedStdout !== undefined
+              ? { expectedStdout: serverExpectedStdout }
+              : {}),
+            ...(serverTurtle !== undefined ? { turtleAssertions: serverTurtle } : {}),
+            ...(serverGridGoal !== undefined ? { gridGoalRequired: serverGridGoal } : {}),
+            ...(serverForbidCollisions !== undefined
+              ? { forbidCollisions: serverForbidCollisions }
+              : {}),
+          },
+        };
       }
       return {
         ok: true,
@@ -293,29 +470,35 @@ function buildGradeRequest(
       if (studentFile === undefined) {
         return { ok: false, message: "Workspace contains no Automata document to grade." };
       }
-      const hiddenSpec = tryParseHiddenJson(hiddenFiles);
-      const referenceDoc =
-        body.referenceAutomaton !== undefined
-          ? (body.referenceAutomaton as AutomatonDocument | string)
-          : hiddenSpec?.["schema"] === "oide.automata.v1"
+      if (hasServerHiddenSpec) {
+        // Server-side hidden spec takes strict precedence; client overrides ignored!
+        const serverRefDoc =
+          hiddenSpec["schema"] === "oide.automata.v1"
             ? (hiddenSpec as unknown as AutomatonDocument)
-            : (hiddenSpec?.["referenceDoc"] as AutomatonDocument | string | undefined);
-      const wordTests: WordTestCase[] = [];
-      if (body.wordTests !== undefined) {
-        wordTests.push(...body.wordTests);
-      }
-      if (Array.isArray(hiddenSpec?.["wordTests"])) {
-        for (const wt of hiddenSpec["wordTests"] as WordTestCase[]) {
-          wordTests.push({ ...wt, hidden: true });
-        }
+            : (hiddenSpec["referenceDoc"] as AutomatonDocument | string | undefined);
+        const serverWordTests = parseHiddenWordTests(hiddenSpec["wordTests"]);
+        return {
+          ok: true,
+          request: {
+            engine: "automata",
+            studentDoc: studentFile.content_text,
+            ...(serverRefDoc !== undefined ? { referenceDoc: serverRefDoc } : {}),
+            ...(serverWordTests !== undefined ? { wordTests: serverWordTests } : {}),
+            ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
+          },
+        };
       }
       return {
         ok: true,
         request: {
           engine: "automata",
           studentDoc: studentFile.content_text,
-          ...(referenceDoc !== undefined ? { referenceDoc } : {}),
-          ...(wordTests.length > 0 ? { wordTests } : {}),
+          ...(body.referenceAutomaton !== undefined
+            ? { referenceDoc: body.referenceAutomaton as AutomatonDocument | string }
+            : {}),
+          ...(body.wordTests !== undefined && body.wordTests.length > 0
+            ? { wordTests: body.wordTests }
+            : {}),
           ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
         },
       };
@@ -326,29 +509,52 @@ function buildGradeRequest(
       if (studentFile === undefined) {
         return { ok: false, message: "Workspace contains no .sql file to grade." };
       }
-      const hiddenSpec = tryParseHiddenJson(hiddenFiles);
-      const referenceSql =
-        body.referenceSql ??
-        (typeof hiddenSpec?.["referenceSql"] === "string"
-          ? hiddenSpec["referenceSql"]
-          : undefined);
-      const datasets =
-        body.datasets ??
-        (Array.isArray(hiddenSpec?.["datasets"])
-          ? (hiddenSpec["datasets"] as SqlDatasetSpec[])
-          : undefined);
-      const seedSql =
-        body.seedSql ??
-        (typeof hiddenSpec?.["seedSql"] === "string" ? hiddenSpec["seedSql"] : undefined);
+      if (hasServerHiddenSpec) {
+        // Server-side hidden spec takes strict precedence; client NEVER overrides
+        // referenceSql/datasets/seedSql or mixes client datasets with server referenceSql!
+        const serverRefSql =
+          typeof hiddenSpec["referenceSql"] === "string"
+            ? hiddenSpec["referenceSql"]
+            : undefined;
+        const serverDatasets = parseHiddenSqlDatasets(hiddenSpec["datasets"]);
+        const serverSeedSql =
+          typeof hiddenSpec["seedSql"] === "string" ? hiddenSpec["seedSql"] : undefined;
+        const serverOrderSensitive =
+          typeof hiddenSpec["orderSensitive"] === "boolean"
+            ? hiddenSpec["orderSensitive"]
+            : undefined;
+        const serverProfile: SqlProfile | undefined =
+          hiddenSpec["profile"] === "abitur-nrw" ||
+          hiddenSpec["profile"] === "sqlite-standard"
+            ? hiddenSpec["profile"]
+            : undefined;
+
+        return {
+          ok: true,
+          request: {
+            engine: "sql",
+            studentSql: studentFile.content_text,
+            ...(serverRefSql !== undefined ? { referenceSql: serverRefSql } : {}),
+            ...(serverDatasets !== undefined ? { datasets: serverDatasets } : {}),
+            ...(serverSeedSql !== undefined ? { seedSql: serverSeedSql } : {}),
+            ...(serverOrderSensitive !== undefined
+              ? { orderSensitive: serverOrderSensitive }
+              : {}),
+            ...(serverProfile !== undefined ? { profile: serverProfile } : {}),
+            ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
+            filePath: studentFile.path,
+          },
+        };
+      }
 
       return {
         ok: true,
         request: {
           engine: "sql",
           studentSql: studentFile.content_text,
-          ...(referenceSql !== undefined ? { referenceSql } : {}),
-          ...(datasets !== undefined ? { datasets } : {}),
-          ...(seedSql !== undefined ? { seedSql } : {}),
+          ...(body.referenceSql !== undefined ? { referenceSql: body.referenceSql } : {}),
+          ...(body.datasets !== undefined ? { datasets: body.datasets } : {}),
+          ...(body.seedSql !== undefined ? { seedSql: body.seedSql } : {}),
           ...(body.orderSensitive !== undefined
             ? { orderSensitive: body.orderSensitive }
             : {}),
@@ -405,9 +611,15 @@ export function registerGraderRoutes(
       const ws = dbManager.read((db) => {
         return db
           .prepare(
-            `SELECT w.id, w.owner_id, u.school_id AS owner_school_id, w.course_id, w.kind
+            `SELECT w.id, w.owner_id, u.school_id AS owner_school_id, w.course_id, w.kind,
+                    w.is_readonly, w.exam_attempt_id,
+                    ea.state AS exam_attempt_state,
+                    e.state AS exam_state,
+                    e.check_allowed AS exam_check_allowed
                FROM workspaces w
                JOIN users u ON u.id = w.owner_id
+               LEFT JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
+               LEFT JOIN exams e ON e.id = ea.exam_id
               WHERE w.id = ?`,
           )
           .get(wsId) as unknown as WorkspaceGradeAuthRow | undefined;
@@ -420,11 +632,35 @@ export function registerGraderRoutes(
         });
       }
 
-      if (!canGradeWorkspace(dbManager, ws, principal)) {
+      const access = resolveGradeAccess(dbManager, ws, principal);
+      if (!access.allowed) {
         return reply.code(403).send({
           code: "forbidden",
           message: "Not authorized to grade this workspace.",
         });
+      }
+
+      // Enforce Exam Isolation for students (staff remain allowed to grade for marking!)
+      if (!access.isStaff) {
+        const isFrozenAttempt =
+          ws.exam_attempt_id !== null && ws.exam_attempt_state !== "writing";
+        if (ws.is_readonly === 1 || isFrozenAttempt) {
+          return reply.code(423).send({
+            error: "exam_workspace_frozen",
+            code: "exam_workspace_frozen",
+            message: "This exam workspace is frozen or submitted and cannot be graded.",
+          });
+        }
+        if (
+          ws.exam_attempt_id !== null &&
+          (ws.exam_check_allowed === 0 || ws.exam_state !== "running")
+        ) {
+          return reply.code(403).send({
+            error: "exam_check_disallowed",
+            code: "exam_check_disallowed",
+            message: "Automated grading checks are disabled for this exam.",
+          });
+        }
       }
 
       if (!SUPPORTED_ENGINES.has(ws.kind)) {
@@ -464,6 +700,16 @@ export function registerGraderRoutes(
         });
       }
 
+      // Hard pre-spawn payload size cap (1 MiB) BEFORE invoking graderService or spawning ANY worker!
+      const payloadBytes = Buffer.byteLength(JSON.stringify(built.request), "utf8");
+      if (payloadBytes > MAX_GRADE_PAYLOAD_BYTES) {
+        return reply.code(413).send({
+          error: "grade_payload_too_large",
+          code: "grade_payload_too_large",
+          message: `Grading payload (${payloadBytes} bytes) exceeds the ${MAX_GRADE_PAYLOAD_BYTES} byte limit.`,
+        });
+      }
+
       const result = await graderService.grade(built.request);
 
       if (result.errorCode === "grader_busy") {
@@ -474,6 +720,14 @@ export function registerGraderRoutes(
             code: "grader_busy",
             message: result.summary,
           });
+      }
+
+      if (result.errorCode === "payload_too_large") {
+        return reply.code(413).send({
+          error: "grade_payload_too_large",
+          code: "grade_payload_too_large",
+          message: result.errorMessage ?? result.summary,
+        });
       }
 
       return reply.code(200).send(result);

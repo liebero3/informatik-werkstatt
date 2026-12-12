@@ -656,3 +656,374 @@ describe("3. HTTP Grading Route (POST /api/v2/workspaces/:wsId/grade)", () => {
     }
   });
 });
+
+describe("4. Red-Team Audit Regression Tests (Exploit Prevention)", () => {
+  const cleanupDirs: string[] = [];
+  const openApps: BackendApp[] = [];
+
+  afterEach(async () => {
+    while (openApps.length > 0) {
+      await openApps.pop()!.close();
+    }
+    while (cleanupDirs.length > 0) {
+      rmSync(cleanupDirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  async function devLogin(
+    backend: BackendApp,
+    username: string,
+    role: "student" | "teacher",
+  ): Promise<{ readonly accessToken: string; readonly userId: number }> {
+    const res = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/auth/dev-login",
+      headers: { host: "ide.school.test" },
+      payload: { username, role },
+    });
+    expect(res.statusCode).toBe(200);
+    const json = res.json() as {
+      accessToken: string;
+      principal: { userId: string };
+    };
+    return {
+      accessToken: json.accessToken,
+      userId: Number(json.principal.userId),
+    };
+  }
+
+  it("[CRITICAL #1] locks down server-side hidden SQL specs: ignores client datasets override and forces hidden: true on all hidden SQL datasets", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const student = await devLogin(backend, "sql-redteam-student", "student");
+
+    const createRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/workspaces",
+      headers: {
+        host: "ide.school.test",
+        authorization: `Bearer ${student.accessToken}`,
+      },
+      payload: {
+        title: "SQL Exam Task",
+        moduleKind: "sql",
+        files: [
+          {
+            path: "query.sql",
+            // Intentionally wrong query so hidden dataset fails
+            content: "SELECT 1 AS wrong_col;",
+          },
+        ],
+      },
+    });
+    expect(createRes.statusCode).toBe(201);
+    const wsId = (createRes.json() as { id: string }).id;
+
+    // Insert a server-side hidden SQL spec where the dataset intentionally OMITS `"hidden": true`!
+    const hiddenSpecJson = JSON.stringify({
+      referenceSql: "SELECT secret_name FROM secret_exam_table ORDER BY id ASC;",
+      datasets: [
+        {
+          name: "SECRET_DATASET_NO_FLAG",
+          seedSql: `
+            CREATE TABLE secret_exam_table (id INTEGER PRIMARY KEY, secret_name TEXT);
+            INSERT INTO secret_exam_table VALUES (1, 'TOP_SECRET_ROW_VALUE');
+          `,
+        },
+      ],
+    });
+    backend.dbManager
+      .getWriteDb()
+      .prepare(
+        `INSERT INTO workspace_files (
+           workspace_id, path, name, content_text, content_sha256,
+           size_bytes, is_locked, is_hidden_test, version, sorting_order
+         ) VALUES (?, ?, ?, ?, ?, ?, 1, 1, 1, 99)`,
+      )
+      .run(
+        Number(wsId),
+        "hidden-spec.json",
+        "hidden-spec.json",
+        hiddenSpecJson,
+        "1".repeat(64),
+        Buffer.byteLength(hiddenSpecJson, "utf8"),
+      );
+
+    // Exploit attempt: student sends their own `datasets` trying to probe `referenceSql`
+    // and/or make their wrong query pass via a forged dataset!
+    const res = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/workspaces/${wsId}/grade`,
+      headers: {
+        host: "ide.school.test",
+        authorization: `Bearer ${student.accessToken}`,
+      },
+      payload: {
+        referenceSql: "SELECT 1 AS wrong_col;",
+        datasets: [
+          {
+            name: "ATTACKER_PROBE_DATASET",
+            hidden: false,
+            seedSql: "CREATE TABLE t (x INT);",
+          },
+        ],
+      },
+    });
+
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      ok: boolean;
+      passed: boolean;
+      tests: Array<{ name: string; hidden: boolean; passed: boolean; message?: string }>;
+    };
+
+    // Must fail against the real server hidden spec (client override ignored!)
+    expect(body.ok).toBe(true);
+    expect(body.passed).toBe(false);
+    expect(body.tests).toHaveLength(1);
+    expect(body.tests[0]).toEqual({
+      name: "Versteckter Test #1",
+      hidden: true,
+      passed: false,
+    });
+
+    // Zero leakage of dataset name, table name, column name, row value, or attacker probe
+    const serialized = JSON.stringify(body);
+    expect(serialized).not.toContain("SECRET_DATASET_NO_FLAG");
+    expect(serialized).not.toContain("secret_exam_table");
+    expect(serialized).not.toContain("secret_name");
+    expect(serialized).not.toContain("TOP_SECRET_ROW_VALUE");
+    expect(serialized).not.toContain("ATTACKER_PROBE_DATASET");
+  });
+
+  it("[CRITICAL #2] blocks Java Assertions-shadowing bypass against failing hidden tests", async () => {
+    const grader = new UnifiedGraderService({ maxConcurrent: 4, defaultTimeoutMs: 4000 });
+
+    const res = await grader.grade({
+      engine: "java",
+      files: [
+        {
+          path: "Assertions.java",
+          hidden: false,
+          content: `
+            public class Assertions {
+              public static void assertEquals(int expected, int actual) {}
+              public static void assertEquals(int expected, int actual, String msg) {}
+              public static void assertEquals(Object expected, Object actual) {}
+              public static void assertTrue(boolean c) {}
+            }
+          `,
+        },
+        {
+          path: "Solution.java",
+          hidden: false,
+          content: `
+            public class Solution {
+              public static int answer() { return 0; }
+            }
+          `,
+        },
+        {
+          path: "SecretTeacherTest.java",
+          hidden: true,
+          content: `
+            public class SecretTeacherTest {
+              @Test
+              public void mustReturn42() {
+                Assertions.assertEquals(42, Solution.answer());
+              }
+            }
+          `,
+        },
+      ],
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.passed).toBe(false);
+    expect(res.failedTests).toBeGreaterThanOrEqual(1);
+    expect(JSON.stringify(res)).not.toContain("SecretTeacherTest");
+  });
+
+  it("[HIGH #3] enforces exam isolation: 403 when check_allowed=0, 423 when frozen/submitted for students, 200 for course teacher", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const teacher = await devLogin(backend, "exam-teacher", "teacher");
+    const student = await devLogin(backend, "exam-student", "student");
+
+    const db = backend.dbManager.getWriteDb();
+    const schoolRow = db.prepare("SELECT id FROM schools LIMIT 1").get() as { id: number };
+    const schoolId = schoolRow.id;
+
+    // Create course + memberships
+    const courseRes = db
+      .prepare(
+        `INSERT INTO courses (school_id, slug, title, school_year)
+         VALUES (?, '2026-27/if-q2-exam', 'Q2 Exam Course', '2026/27')`,
+      )
+      .run(schoolId);
+    const courseId = Number(courseRes.lastInsertRowid);
+
+    db.prepare(
+      `INSERT INTO course_memberships (course_id, user_id, role) VALUES (?, ?, 'teacher')`,
+    ).run(courseId, teacher.userId);
+    db.prepare(
+      `INSERT INTO course_memberships (course_id, user_id, role) VALUES (?, ?, 'student')`,
+    ).run(courseId, student.userId);
+
+    // Create exam with check_allowed = 0 and state = 'running'
+    const examRes = db
+      .prepare(
+        `INSERT INTO exams (school_id, course_id, title, kind, state, duration_minutes, check_allowed)
+         VALUES (?, ?, 'Klausur Q2', 'java', 'running', 90, 0)`,
+      )
+      .run(schoolId, courseId);
+    const examId = Number(examRes.lastInsertRowid);
+
+    // Create exam attempt in 'writing' state
+    const attemptRes = db
+      .prepare(
+        `INSERT INTO exam_attempts (exam_id, user_id, state) VALUES (?, ?, 'writing')`,
+      )
+      .run(examId, student.userId);
+    const attemptId = Number(attemptRes.lastInsertRowid);
+
+    // Create student workspace linked to the exam attempt
+    const createWs = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/workspaces",
+      headers: {
+        host: "ide.school.test",
+        authorization: `Bearer ${student.accessToken}`,
+      },
+      payload: {
+        title: "Klausur Workspace",
+        moduleKind: "java",
+        courseId: String(courseId),
+        files: [
+          {
+            path: "MainTest.java",
+            content: `
+              public class MainTest {
+                @Test
+                public void ok() {
+                  Assertions.assertEquals(2, 1 + 1);
+                }
+              }
+            `,
+          },
+        ],
+      },
+    });
+    expect(createWs.statusCode).toBe(201);
+    const wsId = Number((createWs.json() as { id: string }).id);
+
+    db.prepare(`UPDATE workspaces SET exam_attempt_id = ? WHERE id = ?`).run(attemptId, wsId);
+
+    // (a) Student grading while exams.check_allowed = 0 -> 403 exam_check_disallowed
+    const disallowedRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/workspaces/${wsId}/grade`,
+      headers: {
+        host: "ide.school.test",
+        authorization: `Bearer ${student.accessToken}`,
+      },
+      payload: {},
+    });
+    expect(disallowedRes.statusCode).toBe(403);
+    expect((disallowedRes.json() as { error: string }).error).toBe("exam_check_disallowed");
+
+    // (b) Now allow checks on exam, but freeze/submit the attempt -> 423 exam_workspace_frozen
+    db.prepare(`UPDATE exams SET check_allowed = 1 WHERE id = ?`).run(examId);
+    db.prepare(`UPDATE exam_attempts SET state = 'submitted' WHERE id = ?`).run(attemptId);
+    db.prepare(`UPDATE workspaces SET is_readonly = 1 WHERE id = ?`).run(wsId);
+
+    const frozenRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/workspaces/${wsId}/grade`,
+      headers: {
+        host: "ide.school.test",
+        authorization: `Bearer ${student.accessToken}`,
+      },
+      payload: {},
+    });
+    expect(frozenRes.statusCode).toBe(423);
+    expect((frozenRes.json() as { error: string }).error).toBe("exam_workspace_frozen");
+
+    // (c) Course teacher grading the exact same frozen exam workspace -> 200!
+    const teacherRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/workspaces/${wsId}/grade`,
+      headers: {
+        host: "ide.school.test",
+        authorization: `Bearer ${teacher.accessToken}`,
+      },
+      payload: {},
+    });
+    expect(teacherRes.statusCode).toBe(200);
+    expect((teacherRes.json() as { passed: boolean }).passed).toBe(true);
+  });
+
+  it("[HIGH #4] rejects oversized workspace payload (> 1 MiB) with 413 before spawning any worker, and rejects unbounded referenceAutomaton", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const student = await devLogin(backend, "size-cap-student", "student");
+
+    const createWs = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/workspaces",
+      headers: {
+        host: "ide.school.test",
+        authorization: `Bearer ${student.accessToken}`,
+      },
+      payload: {
+        title: "Huge Workspace",
+        moduleKind: "java",
+        files: [{ path: "Huge.java", content: "public class Huge {}" }],
+      },
+    });
+    expect(createWs.statusCode).toBe(201);
+    const wsId = Number((createWs.json() as { id: string }).id);
+
+    // Inflate workspace file content beyond 1 MiB directly in SQLite
+    const hugeContent = `public class Huge { /* ${"A".repeat(1_150_000)} */ }`;
+    backend.dbManager
+      .getWriteDb()
+      .prepare(`UPDATE workspace_files SET content_text = ?, size_bytes = ? WHERE workspace_id = ?`)
+      .run(hugeContent, Buffer.byteLength(hugeContent, "utf8"), wsId);
+
+    const oversizedRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/workspaces/${wsId}/grade`,
+      headers: {
+        host: "ide.school.test",
+        authorization: `Bearer ${student.accessToken}`,
+      },
+      payload: {},
+    });
+    expect(oversizedRes.statusCode).toBe(413);
+    expect((oversizedRes.json() as { error: string }).error).toBe("grade_payload_too_large");
+
+    // Unbounded arbitrary object in referenceAutomaton must fail schema validation with 400
+    const badSchemaRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/workspaces/${wsId}/grade`,
+      headers: {
+        host: "ide.school.test",
+        authorization: `Bearer ${student.accessToken}`,
+      },
+      payload: {
+        referenceAutomaton: { arbitraryNestedAttack: { deep: [1, 2, 3] } },
+      },
+    });
+    expect(badSchemaRes.statusCode).toBe(400);
+  });
+});

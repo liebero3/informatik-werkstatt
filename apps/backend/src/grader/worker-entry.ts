@@ -32,6 +32,7 @@ import {
   redactHiddenTestResults,
   type AutomataGradeRequest,
   type BlocksGradeRequest,
+  type GraderEngine,
   type JavaGradeRequest,
   type NonSqliteGradeRequest,
   type PythonGradeRequest,
@@ -42,6 +43,36 @@ import {
 } from "./types.js";
 
 const MAX_STDIN_BYTES = 2 * 1024 * 1024; // 2 MiB
+
+const RESERVED_JAVA_HARNESS_TYPES: ReadonlySet<string> = new Set([
+  "Assertions",
+  "OideInternal",
+  "$OideJUnitRunner",
+]);
+
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function redactHiddenIdentifiers(
+  text: string,
+  hiddenClassNames: ReadonlySet<string>,
+  hiddenPaths: readonly string[],
+): string {
+  let sanitized = text;
+  for (const name of hiddenClassNames) {
+    if (name.length === 0) continue;
+    sanitized = sanitized.replace(
+      new RegExp(`\\b${escapeRegExp(name)}\\b`, "g"),
+      "[versteckter Test]",
+    );
+  }
+  for (const p of hiddenPaths) {
+    if (p.length === 0) continue;
+    sanitized = sanitized.replace(new RegExp(escapeRegExp(p), "g"), "[versteckter Test]");
+  }
+  return sanitized;
+}
 
 /**
  * Ring-3 defense-in-depth: seal `process.getBuiltinModule` before reading untrusted stdin.
@@ -182,7 +213,9 @@ function evaluateTurtleAssertions(
 
 function gradeJava(request: JavaGradeRequest, startedAt: number): UnifiedGradeResponse {
   const hiddenUris = new Set<string>();
+  const hiddenPaths: string[] = [];
   const hiddenFiles: SourceFileInput[] = [];
+  const visibleFiles: SourceFileInput[] = [];
   const allFiles: SourceFileInput[] = [];
 
   for (const f of request.files) {
@@ -191,11 +224,62 @@ function gradeJava(request: JavaGradeRequest, startedAt: number): UnifiedGradeRe
     allFiles.push(src);
     if (f.hidden === true) {
       hiddenUris.add(uri);
+      hiddenPaths.push(f.path, uri);
       hiddenFiles.push(src);
+    } else {
+      visibleFiles.push(src);
     }
   }
 
   const hiddenClassNames = extractDeclaredTypeNames(hiddenFiles);
+  const visibleClassNames = extractDeclaredTypeNames(visibleFiles);
+
+  // SECURITY INVARIANT: Block student shadowing of JUnit harness types (`Assertions`,
+  // `OideInternal`, `$OideJUnitRunner`) or any class declared in hidden test files!
+  for (const declared of visibleClassNames) {
+    if (RESERVED_JAVA_HARNESS_TYPES.has(declared)) {
+      return {
+        ok: true,
+        engine: "java",
+        passed: false,
+        summary: `Unzulässige Klassendeklaration: '${declared}' ist für das Test-Framework reserviert.`,
+        totalTests: 1,
+        passedTests: 0,
+        failedTests: 1,
+        tests: [
+          {
+            name: "Sicherheitsprüfung (Reservierte Klassen)",
+            hidden: false,
+            passed: false,
+            status: "error",
+            message: `Die Klasse '${declared}' darf nicht im Schülercode neu deklariert werden.`,
+          },
+        ],
+        durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+      };
+    }
+    if (hiddenClassNames.has(declared)) {
+      return {
+        ok: true,
+        engine: "java",
+        passed: false,
+        summary: "Unzulässige Klassendeklaration kollidiert mit einem geschützten Test.",
+        totalTests: 1,
+        passedTests: 0,
+        failedTests: 1,
+        tests: [
+          {
+            name: "Sicherheitsprüfung (Reservierte Klassen)",
+            hidden: false,
+            passed: false,
+            status: "error",
+            message: "Eine Klassendeklaration kollidiert mit einem geschützten Test.",
+          },
+        ],
+        durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+      };
+    }
+  }
 
   const report = runJUnitTests(allFiles, {
     ...(request.maxSteps !== undefined ? { stepBudget: request.maxSteps } : {}),
@@ -234,7 +318,7 @@ function gradeJava(request: JavaGradeRequest, startedAt: number): UnifiedGradeRe
     } else {
       diagnostics.push({
         severity,
-        message: d.headline,
+        message: redactHiddenIdentifiers(d.headline, hiddenClassNames, hiddenPaths),
         file: uri.replace(/^ws:\/\/\//, ""),
         line: d.lineCol.start.line,
         column: d.lineCol.start.column,
@@ -268,12 +352,16 @@ function gradeJava(request: JavaGradeRequest, startedAt: number): UnifiedGradeRe
         passed: tc.status === "passed",
       };
     }
+    const sanitizedMsg =
+      tc.message !== undefined
+        ? redactHiddenIdentifiers(tc.message, hiddenClassNames, hiddenPaths)
+        : undefined;
     return {
       name: `${tc.className}.${tc.methodName}`,
       hidden: false,
       passed: tc.status === "passed",
       status: tc.status,
-      ...(tc.message !== undefined ? { message: tc.message } : {}),
+      ...(sanitizedMsg !== undefined ? { message: sanitizedMsg } : {}),
       durationMs: tc.durationMs,
     };
   });
@@ -662,13 +750,26 @@ function gradeAutomata(request: AutomataGradeRequest, startedAt: number): Unifie
   };
 }
 
+const KNOWN_ENGINES: ReadonlySet<string> = new Set<GraderEngine>([
+  "java",
+  "python",
+  "blocks",
+  "automata",
+  "sql",
+]);
+
 async function main(): Promise<void> {
   sealBuiltinAccess();
   const startedAt = performance.now();
+  let parsedEngine: GraderEngine = "java";
 
   try {
     const raw = await readBoundedStdin(MAX_STDIN_BYTES);
     const request = JSON.parse(raw) as NonSqliteGradeRequest;
+    const rawEngine = (request as { engine?: unknown }).engine;
+    if (typeof rawEngine === "string" && KNOWN_ENGINES.has(rawEngine)) {
+      parsedEngine = rawEngine as GraderEngine;
+    }
 
     let response: UnifiedGradeResponse;
     switch (request.engine) {
@@ -687,7 +788,7 @@ async function main(): Promise<void> {
       default:
         response = {
           ok: false,
-          engine: "java",
+          engine: parsedEngine,
           passed: false,
           summary: "Unbekannte Grader-Engine.",
           totalTests: 0,
@@ -696,7 +797,7 @@ async function main(): Promise<void> {
           tests: [],
           durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
           errorCode: "invalid_request",
-          errorMessage: `Unsupported worker engine: ${String((request as { engine?: unknown }).engine)}`,
+          errorMessage: `Unsupported worker engine: ${String(rawEngine)}`,
         };
         break;
     }
@@ -706,7 +807,7 @@ async function main(): Promise<void> {
     const msg = err instanceof Error ? err.message : String(err);
     const fallback: UnifiedGradeResponse = {
       ok: false,
-      engine: "java",
+      engine: parsedEngine,
       passed: false,
       summary: "Interner Fehler im Grader-Worker.",
       totalTests: 0,

@@ -7,6 +7,7 @@ import {
   runIsolatedSqlGrader,
 } from "@oide/sql-engine/grader-node";
 import {
+  MAX_GRADE_PAYLOAD_BYTES,
   redactHiddenTestResults,
   type NonSqliteGradeRequest,
   type SqlGradeRequest,
@@ -269,6 +270,24 @@ export class UnifiedGraderService {
   }
 
   async grade(request: UnifiedGradeRequest): Promise<UnifiedGradeResponse> {
+    // Hard pre-spawn payload size cap (defense-in-depth for all engines including SQL)
+    const payloadBytes = Buffer.byteLength(JSON.stringify(request), "utf8");
+    if (payloadBytes > MAX_GRADE_PAYLOAD_BYTES) {
+      return {
+        ok: false,
+        engine: request.engine,
+        passed: false,
+        summary: "Die Grader-Anfrage überschreitet das zulässige Größenlimit (1 MiB).",
+        totalTests: 0,
+        passedTests: 0,
+        failedTests: 0,
+        tests: [],
+        durationMs: 0,
+        errorCode: "payload_too_large",
+        errorMessage: `Grade payload (${payloadBytes} bytes) exceeds limit of ${MAX_GRADE_PAYLOAD_BYTES} bytes.`,
+      };
+    }
+
     if (!this.semaphore.tryAcquire()) {
       return {
         ok: false,
