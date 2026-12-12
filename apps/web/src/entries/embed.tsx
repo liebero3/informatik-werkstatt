@@ -1,23 +1,51 @@
 import { render } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
-import type { ModuleKind, ThemeId } from "@oide/contracts/common";
+import { OIDE_API_PREFIX, type ModuleKind, type ThemeId } from "@oide/contracts/common";
 import type {
   EmbedFile,
   EmbedFrameToHostMessage,
 } from "@oide/contracts/embed-protocol";
+import {
+  SqlWorkspaceView,
+  type SqlExecuteResponse,
+} from "@oide/edu-modules/sql";
 import {
   EMBED_PROTOCOL_VERSION,
   isEmbedHostToFrameMessage,
   isValidEmbedParentMessageEvent,
 } from "./embed-protocol-guard.js";
 import "@oide/ui/styles/tokens.css";
+import "@oide/ui/styles/workbench.css";
 
 /**
  * Zone 3 standalone embed shell:
- * - Strictly cookieless, zero auth/admin/cockpit/exam code.
- * - Communicates solely via `@oide/contracts/embed-protocol` v1 `postMessage`
+ * - Strictly cookieless (`credentials: "omit"`), zero storage, zero auth/admin/cockpit/exam code.
+ * - Supports `/e/sql` cookieless interactive SQL sandbox (`POST /api/v2/embed/sql/execute`).
+ * - Communicates with host pages solely via `@oide/contracts/embed-protocol` v1 `postMessage`
  *   with strict `event.source === window.parent` and `targetOrigin` validation.
  */
+
+const DEFAULT_EMBED_SQL = `-- Instahub Q1 SQL-Sandbox (cookieless Embed)
+SELECT u.username, COUNT(l.post_id) AS likes
+FROM users u
+JOIN posts p ON p.user_id = u.id
+LEFT JOIN likes l ON l.post_id = p.id
+WHERE u.grade_level = 'Q1'
+GROUP BY u.username
+ORDER BY likes DESC;
+`;
+
+function resolveInitialModuleKind(): ModuleKind {
+  const path = window.location.pathname.toLowerCase();
+  if (path === "/e/sql" || path.startsWith("/e/sql/")) {
+    return "sql";
+  }
+  const params = new URLSearchParams(window.location.search);
+  if (params.get("module")?.toLowerCase() === "sql") {
+    return "sql";
+  }
+  return "python";
+}
 
 function resolveAllowedParentOrigin(): string | null {
   const params = new URLSearchParams(window.location.search);
@@ -47,10 +75,12 @@ function resolveAllowedParentOrigin(): string | null {
 
 function EmbedApp() {
   const [theme, setTheme] = useState<ThemeId>("light");
-  const [moduleKind] = useState<ModuleKind>("python");
-  const [files, setFiles] = useState<readonly EmbedFile[]>([
-    { path: "main.py", content: 'print("Hallo Embed!")\n' },
-  ]);
+  const [moduleKind] = useState<ModuleKind>(() => resolveInitialModuleKind());
+  const [files, setFiles] = useState<readonly EmbedFile[]>(() =>
+    resolveInitialModuleKind() === "sql"
+      ? [{ path: "query.sql", content: DEFAULT_EMBED_SQL }]
+      : [{ path: "main.py", content: 'print("Hallo Embed!")\n' }],
+  );
   const [output, setOutput] = useState<string>("");
   const parentOriginRef = useRef<string | null>(resolveAllowedParentOrigin());
   const filesRef = useRef(files);
@@ -67,6 +97,49 @@ function EmbedApp() {
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
+
+  const executeEmbedSql = useCallback(
+    async ({
+      sql,
+      profile,
+    }: {
+      readonly sql: string;
+      readonly profile: "abitur-nrw" | "sqlite-standard";
+    }): Promise<SqlExecuteResponse> => {
+      const res = await fetch(`${OIDE_API_PREFIX}/embed/sql/execute`, {
+        method: "POST",
+        credentials: "omit",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({
+          sql,
+          profile,
+          dataset: "instahub",
+        }),
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const data = (await res.json()) as SqlExecuteResponse;
+      postToHost({
+        type: "oide:run-complete",
+        protocolVersion: EMBED_PROTOCOL_VERSION,
+        status:
+          data.ok && data.result.error === undefined
+            ? "ok"
+            : data.errorCode === "timeout"
+              ? "timeout"
+              : "runtime_error",
+        stdout: `${data.result.rowCount} Zeile(n)`,
+        stderr: data.result.error ?? "",
+        diagnosticCount: data.profileDiagnostics.length,
+      });
+      return data;
+    },
+    [postToHost],
+  );
 
   useEffect(() => {
     const onMessage = (event: MessageEvent<unknown>): void => {
@@ -91,6 +164,21 @@ function EmbedApp() {
           break;
         }
         case "oide:run": {
+          if (moduleKind === "sql") {
+            const sql = filesRef.current[0]?.content ?? "";
+            void executeEmbedSql({ sql, profile: "abitur-nrw" }).catch((err: unknown) => {
+              const message = err instanceof Error ? err.message : String(err);
+              postToHost({
+                type: "oide:run-complete",
+                protocolVersion: EMBED_PROTOCOL_VERSION,
+                status: "runtime_error",
+                stdout: "",
+                stderr: message,
+                diagnosticCount: 0,
+              });
+            });
+            break;
+          }
           const summary = `Ausgeführt (${filesRef.current.length} Datei(en))`;
           setOutput(summary);
           postToHost({
@@ -135,9 +223,45 @@ function EmbedApp() {
     return () => {
       window.removeEventListener("message", onMessage);
     };
-  }, [moduleKind, postToHost]);
+  }, [executeEmbedSql, moduleKind, postToHost]);
 
-  const activeFile = files[0] ?? { path: "main.py", content: "" };
+  const activeFile = files[0] ?? {
+    path: moduleKind === "sql" ? "query.sql" : "main.py",
+    content: "",
+  };
+
+  if (moduleKind === "sql") {
+    return (
+      <div
+        data-theme={theme}
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          height: "100dvh",
+          background: "var(--oide-bg)",
+          color: "var(--oide-fg)",
+        }}
+      >
+        <SqlWorkspaceView
+          value={activeFile.content}
+          theme={theme}
+          autoLoadSchema={true}
+          onChange={(nextContent) => {
+            setFiles((prev) => [
+              { path: activeFile.path, content: nextContent },
+              ...prev.slice(1),
+            ]);
+            postToHost({
+              type: "oide:state-changed",
+              protocolVersion: EMBED_PROTOCOL_VERSION,
+              dirty: true,
+            });
+          }}
+          onExecute={executeEmbedSql}
+        />
+      </div>
+    );
+  }
 
   return (
     <div
@@ -163,14 +287,7 @@ function EmbedApp() {
         <span class="oide-code">{activeFile.path}</span>
         <button
           type="button"
-          style={{
-            padding: "4px 10px",
-            borderRadius: "6px",
-            border: "1px solid var(--oide-accent)",
-            background: "var(--oide-accent)",
-            color: "var(--oide-fg-inverse)",
-            cursor: "pointer",
-          }}
+          class="oide-btn oide-btn--primary oide-btn--compact"
           onClick={() => {
             const summary = `Ausgeführt (${files.length} Datei(en))`;
             setOutput(summary);

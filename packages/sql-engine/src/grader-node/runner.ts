@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { SqlEquivalenceGradeReport, SqlEquivalenceRequest } from "../equivalence/grader.js";
+import type { SqlExecutePayload, SqlExecuteRequest } from "./execute-worker-entry.js";
 
 export interface IsolatedSqlGraderOptions {
   /** Hard SIGKILL timeout in milliseconds. @default 2000 */
@@ -35,10 +36,25 @@ export type IsolatedSqlGraderResult =
       readonly stderr?: string;
     };
 
+export type IsolatedSqlExecuteResult =
+  | {
+      readonly ok: true;
+      readonly payload: SqlExecutePayload;
+      readonly durationMs: number;
+    }
+  | {
+      readonly ok: false;
+      readonly errorCode: IsolatedSqlGraderErrorCode;
+      readonly message: string;
+      readonly durationMs: number;
+      readonly stderr?: string;
+    };
+
 export interface SqlEngineDistPaths {
   readonly distDir: string;
   readonly lockdownPath: string;
   readonly workerEntryPath: string;
+  readonly executeWorkerEntryPath: string;
 }
 
 const DEFAULT_TIMEOUT_MS = 2000;
@@ -66,6 +82,7 @@ export function resolveSqlEngineDistPaths(distDirOverride?: string): SqlEngineDi
     distDir,
     lockdownPath: path.join(distDir, "lockdown", "grader-lockdown.mjs"),
     workerEntryPath: path.join(distDir, "grader-node", "worker-entry.js"),
+    executeWorkerEntryPath: path.join(distDir, "grader-node", "execute-worker-entry.js"),
   };
 }
 
@@ -89,26 +106,30 @@ export function readLinuxProcessRssBytes(pid: number): number | null {
   }
 }
 
-/**
- * Executes SQL equivalence grading inside a hardened, isolated Node 26 child process:
- * - `--permission` + `--allow-fs-read=<distDir>`
- * - `--disallow-code-generation-from-strings`
- * - `--import <dist/lockdown/grader-lockdown.mjs>`
- * - Parent `SIGKILL` timeout watchdog + Linux `/proc/<pid>/status` `VmRSS` OOM watchdog.
- */
-export function runIsolatedSqlGrader(
-  request: SqlEquivalenceRequest,
+type RawWorkerResult<TParsed> =
+  | { readonly ok: true; readonly data: TParsed; readonly durationMs: number }
+  | {
+      readonly ok: false;
+      readonly errorCode: IsolatedSqlGraderErrorCode;
+      readonly message: string;
+      readonly durationMs: number;
+      readonly stderr?: string;
+    };
+
+function spawnLockedDownWorker<TRequest, TParsed>(
+  workerEntryPath: string,
+  request: TRequest,
   options?: IsolatedSqlGraderOptions,
-): Promise<IsolatedSqlGraderResult> {
+): Promise<RawWorkerResult<TParsed>> {
   const start = performance.now();
   const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxRssBytes = options?.maxRssBytes ?? DEFAULT_MAX_RSS_BYTES;
   const rssPollIntervalMs = options?.rssPollIntervalMs ?? DEFAULT_RSS_POLL_MS;
   const maxStdoutBytes = clampBytes(options?.maxStdoutBytes, DEFAULT_MAX_STDOUT_BYTES, 1024, 32 * 1024 * 1024);
   const maxStderrBytes = clampBytes(options?.maxStderrBytes, DEFAULT_MAX_STDERR_BYTES, 1024, 4 * 1024 * 1024);
-  const { distDir, lockdownPath, workerEntryPath } = resolveSqlEngineDistPaths(options?.distDir);
+  const { distDir, lockdownPath } = resolveSqlEngineDistPaths(options?.distDir);
 
-  return new Promise<IsolatedSqlGraderResult>((resolve) => {
+  return new Promise<RawWorkerResult<TParsed>>((resolve) => {
     let settled = false;
     let killedReason: "timeout" | "oom" | "output_limit" | null = null;
     const stdoutChunks: Buffer[] = [];
@@ -131,7 +152,7 @@ export function runIsolatedSqlGrader(
       },
     );
 
-    const finish = (result: IsolatedSqlGraderResult): void => {
+    const finish = (result: RawWorkerResult<TParsed>): void => {
       if (settled) {
         return;
       }
@@ -184,7 +205,7 @@ export function runIsolatedSqlGrader(
       finish({
         ok: false,
         errorCode: "crashed",
-        message: `Failed to spawn isolated SQL grader: ${err.message}`,
+        message: `Failed to spawn isolated SQL worker: ${err.message}`,
         durationMs: Math.max(0, performance.now() - start),
       });
     });
@@ -197,7 +218,7 @@ export function runIsolatedSqlGrader(
         finish({
           ok: false,
           errorCode: "timeout",
-          message: `SQL grader exceeded timeout (${timeoutMs} ms) and was terminated with SIGKILL.`,
+          message: `SQL worker exceeded timeout (${timeoutMs} ms) and was terminated with SIGKILL.`,
           durationMs,
           ...(stderrText.length > 0 ? { stderr: stderrText } : {}),
         });
@@ -208,7 +229,7 @@ export function runIsolatedSqlGrader(
         finish({
           ok: false,
           errorCode: "oom",
-          message: `SQL grader exceeded memory limit (${maxRssBytes} bytes) and was terminated with SIGKILL.`,
+          message: `SQL worker exceeded memory limit (${maxRssBytes} bytes) and was terminated with SIGKILL.`,
           durationMs,
           ...(stderrText.length > 0 ? { stderr: stderrText } : {}),
         });
@@ -219,7 +240,7 @@ export function runIsolatedSqlGrader(
         finish({
           ok: false,
           errorCode: "output_limit",
-          message: `SQL grader exceeded stdout limit (${maxStdoutBytes} bytes) and was terminated with SIGKILL.`,
+          message: `SQL worker exceeded stdout limit (${maxStdoutBytes} bytes) and was terminated with SIGKILL.`,
           durationMs,
           ...(stderrText.length > 0 ? { stderr: stderrText } : {}),
         });
@@ -231,7 +252,7 @@ export function runIsolatedSqlGrader(
         finish({
           ok: false,
           errorCode: "crashed",
-          message: `SQL grader exited without output (code=${String(code)}, signal=${String(signal)}).`,
+          message: `SQL worker exited without output (code=${String(code)}, signal=${String(signal)}).`,
           durationMs,
           ...(stderrText.length > 0 ? { stderr: stderrText } : {}),
         });
@@ -239,32 +260,18 @@ export function runIsolatedSqlGrader(
       }
 
       try {
-        const parsed = JSON.parse(stdoutText) as
-          | { readonly ok: true; readonly report: SqlEquivalenceGradeReport }
-          | { readonly ok: false; readonly errorCode?: IsolatedSqlGraderErrorCode; readonly message?: string };
-
-        if (parsed.ok) {
-          finish({
-            ok: true,
-            report: parsed.report,
-            durationMs,
-          });
-          return;
-        }
-
+        const parsed = JSON.parse(stdoutText) as TParsed;
         finish({
-          ok: false,
-          errorCode: parsed.errorCode ?? "crashed",
-          message: parsed.message ?? "SQL grader reported an internal error.",
+          ok: true,
+          data: parsed,
           durationMs,
-          ...(stderrText.length > 0 ? { stderr: stderrText } : {}),
         });
       } catch (parseErr: unknown) {
         const msg = parseErr instanceof Error ? parseErr.message : String(parseErr);
         finish({
           ok: false,
           errorCode: "crashed",
-          message: `Failed to parse SQL grader output: ${msg}`,
+          message: `Failed to parse SQL worker output: ${msg}`,
           durationMs,
           ...(stderrText.length > 0 ? { stderr: stderrText } : {}),
         });
@@ -276,4 +283,78 @@ export function runIsolatedSqlGrader(
     });
     child.stdin.end(JSON.stringify(request));
   });
+}
+
+/**
+ * Executes SQL equivalence grading inside a hardened, isolated Node 26 child process:
+ * - `--permission` + `--allow-fs-read=<distDir>`
+ * - `--disallow-code-generation-from-strings`
+ * - `--import <dist/lockdown/grader-lockdown.mjs>`
+ * - Parent `SIGKILL` timeout watchdog + Linux `/proc/<pid>/status` `VmRSS` OOM watchdog.
+ */
+export async function runIsolatedSqlGrader(
+  request: SqlEquivalenceRequest,
+  options?: IsolatedSqlGraderOptions,
+): Promise<IsolatedSqlGraderResult> {
+  const { workerEntryPath } = resolveSqlEngineDistPaths(options?.distDir);
+  const raw = await spawnLockedDownWorker<
+    SqlEquivalenceRequest,
+    | { readonly ok: true; readonly report: SqlEquivalenceGradeReport }
+    | { readonly ok: false; readonly errorCode?: IsolatedSqlGraderErrorCode; readonly message?: string }
+  >(workerEntryPath, request, options);
+
+  if (!raw.ok) {
+    return raw;
+  }
+
+  if (raw.data.ok) {
+    return {
+      ok: true,
+      report: raw.data.report,
+      durationMs: raw.durationMs,
+    };
+  }
+
+  return {
+    ok: false,
+    errorCode: raw.data.errorCode ?? "crashed",
+    message: raw.data.message ?? "SQL grader reported an internal error.",
+    durationMs: raw.durationMs,
+  };
+}
+
+/**
+ * Executes untrusted SQL interactively (profile diagnostics + ER schema introspection +
+ * QueryStepper + query result) inside the same hardened, isolated Node 26 child process
+ * (`--permission --disallow-code-generation-from-strings --import grader-lockdown.mjs`).
+ */
+export async function executeSqlInLockdown(
+  request: SqlExecuteRequest,
+  options?: IsolatedSqlGraderOptions,
+): Promise<IsolatedSqlExecuteResult> {
+  const { executeWorkerEntryPath } = resolveSqlEngineDistPaths(options?.distDir);
+  const raw = await spawnLockedDownWorker<
+    SqlExecuteRequest,
+    | { readonly ok: true; readonly payload: SqlExecutePayload }
+    | { readonly ok: false; readonly errorCode?: IsolatedSqlGraderErrorCode; readonly message?: string }
+  >(executeWorkerEntryPath, request, options);
+
+  if (!raw.ok) {
+    return raw;
+  }
+
+  if (raw.data.ok) {
+    return {
+      ok: true,
+      payload: raw.data.payload,
+      durationMs: raw.durationMs,
+    };
+  }
+
+  return {
+    ok: false,
+    errorCode: raw.data.errorCode ?? "crashed",
+    message: raw.data.message ?? "SQL execution worker reported an internal error.",
+    durationMs: raw.durationMs,
+  };
 }

@@ -24,6 +24,7 @@ import { registerWorkspaceRoutes } from "./routes/workspaces.js";
 import { registerBugReportRoutes } from "./routes/bug-reports.js";
 import { registerCourseRoutes } from "./routes/courses.js";
 import { registerBeamerRoutes } from "./routes/beamer.js";
+import { registerSqlRoutes } from "./routes/sql.js";
 import type { JWTVerifyGetKey } from "jose";
 
 export interface CreateAppOverrides {
@@ -163,6 +164,7 @@ export function createApp(
   registerBugReportRoutes(app, { config, dbManager, casStore, broker });
   registerCourseRoutes(app, { dbManager, gitStore });
   registerBeamerRoutes(app, { dbManager, sessionService, broker });
+  registerSqlRoutes(app);
 
   if (config.staticWebDir !== undefined && existsSync(config.staticWebDir)) {
     registerStaticZoneRoutes(app, config.staticWebDir);
