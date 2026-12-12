@@ -63,6 +63,33 @@ function isSafeRelativeAssetPath(rawRel: string): boolean {
   return true;
 }
 
+function isSafeSpaSubpath(rawRel: string): boolean {
+  if (rawRel.length === 0) {
+    return true;
+  }
+  if (rawRel.includes("\0") || rawRel.includes("\\")) {
+    return false;
+  }
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(rawRel);
+  } catch {
+    return false;
+  }
+  if (decoded.includes("\0") || decoded.includes("\\")) {
+    return false;
+  }
+  if (isForbiddenAssetFilename(decoded)) {
+    return false;
+  }
+  for (const segment of decoded.split("/")) {
+    if (segment === "." || segment === "..") {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Parses an HTTP `Accept-Encoding` header according to RFC 9110 q-values and
  * returns the preferred supported encodings ordered by descending quality with
@@ -303,21 +330,46 @@ export function registerStaticZoneRoutes(
     },
   );
 
-  // Zone 1 (IDE): /app and /app/*
-  for (const url of ["/app", "/app/*"] as const) {
-    app.get(
-      url,
-      {
-        config: {
-          policy: {
-            zones: ["ide"],
-            auth: "public",
-          },
+  // Zone 1 (IDE): /app and /app/* SPA fallback with strict subpath validation.
+  app.get(
+    "/app",
+    {
+      config: {
+        policy: {
+          zones: ["ide"],
+          auth: "public",
         },
       },
-      async (_request, reply) => sendHtmlEntry(reply, "ide.html"),
-    );
-  }
+    },
+    async (_request, reply) => sendHtmlEntry(reply, "ide.html"),
+  );
+
+  app.get(
+    "/app/*",
+    {
+      config: {
+        policy: {
+          zones: ["ide"],
+          auth: "public",
+        },
+      },
+    },
+    async (request, reply) => {
+      const params = request.params as { "*": string };
+      const rawSubpath = params["*"] ?? "";
+      const rawPathname = (request.raw.url ?? request.url).split(/[?#]/, 1)[0] ?? "";
+      const rawUrlSubpath = rawPathname.startsWith("/app/")
+        ? rawPathname.slice("/app/".length)
+        : "";
+      if (!isSafeSpaSubpath(rawSubpath) || !isSafeSpaSubpath(rawUrlSubpath)) {
+        return reply.code(404).send({
+          code: "not_found",
+          message: "Not found",
+        });
+      }
+      return sendHtmlEntry(reply, "ide.html");
+    },
+  );
 
   // Zone 2 (Control — frame-ancestors 'none'): /cockpit, /cockpit/*, /beamer
   for (const url of ["/cockpit", "/cockpit/*", "/beamer"] as const) {
