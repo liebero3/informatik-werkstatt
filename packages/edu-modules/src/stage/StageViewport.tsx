@@ -5,11 +5,13 @@ import {
   type SourceAnchor,
 } from "@oide/contracts/stage-protocol";
 import {
+  GridWorldEngine,
   OKABE_ITO_PALETTE,
   PlotEngine,
   SpriteWorldEngine,
   exportPlotSvg,
   exportTurtleSvg,
+  type GridWorldDocument,
 } from "@oide/stage/core";
 import {
   StageCanvas2DRenderer,
@@ -17,6 +19,8 @@ import {
   type CanvasLike,
 } from "@oide/stage/renderer";
 import { BUILTIN_STAGE_DEMOS, type StageDemoId } from "./demos.js";
+import { PixelSpriteEditor } from "../stage-tools/PixelSpriteEditor.js";
+import { GridLevelEditor } from "../stage-tools/GridLevelEditor.js";
 
 export type ExtendedStageDemoId = StageDemoId | "sprite-2d" | "plot-demo";
 
@@ -185,12 +189,20 @@ export function StageViewport({
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [stageMode, setStageMode] = useState<number>(StageMode.Turtle);
   const [selectedAnchor, setSelectedAnchor] = useState<SourceAnchor | null>(null);
+  const [activeToolView, setActiveToolView] = useState<"stage" | "pixel" | "grid-level">("stage");
+  const [customGridLevel, setCustomGridLevel] = useState<GridWorldDocument | null>(null);
+  const [customGridPackets, setCustomGridPackets] = useState<readonly CommandBatchPacket[] | null>(
+    null,
+  );
 
   const useDemoMode = showDemoPicker ?? packets === undefined;
 
   const activePackets = useMemo<readonly CommandBatchPacket[]>(() => {
     if (packets !== undefined) {
       return packets;
+    }
+    if (customGridPackets !== null) {
+      return customGridPackets;
     }
     if (demoId === "sprite-2d") {
       return runSprite2dDemo(showSpriteHitboxes);
@@ -200,7 +212,18 @@ export function StageViewport({
     }
     const demo = BUILTIN_STAGE_DEMOS.find((d) => d.id === demoId) ?? BUILTIN_STAGE_DEMOS[0]!;
     return demo.run();
-  }, [demoId, packets, showSpriteHitboxes]);
+  }, [customGridPackets, demoId, packets, showSpriteHitboxes]);
+
+  const handleApplyGridLevel = useCallback((spec: GridWorldDocument) => {
+    const outPackets: CommandBatchPacket[] = [];
+    const engine = new GridWorldEngine(spec, {
+      onBatch: (packet) => outPackets.push(packet),
+    });
+    engine.flush();
+    setCustomGridLevel(spec);
+    setCustomGridPackets(outPackets);
+    setActiveToolView("stage");
+  }, []);
 
   // Mount Canvas2D renderer + ResizeObserver
   useEffect(() => {
@@ -438,7 +461,11 @@ export function StageViewport({
               <select
                 aria-label="Bühnen-Demo auswählen"
                 value={demoId}
-                onChange={(e) => setDemoId(e.currentTarget.value as ExtendedStageDemoId)}
+                onChange={(e) => {
+                  setCustomGridPackets(null);
+                  setActiveToolView("stage");
+                  setDemoId(e.currentTarget.value as ExtendedStageDemoId);
+                }}
               >
                 {BUILTIN_STAGE_DEMOS.map((demo) => (
                   <option key={demo.id} value={demo.id}>
@@ -451,17 +478,45 @@ export function StageViewport({
             </label>
             <button
               type="button"
-              class={`oide-btn oide-btn--compact${demoId === "sprite-2d" ? " oide-btn--primary" : ""}`}
-              onClick={() => setDemoId("sprite-2d")}
+              class={`oide-btn oide-btn--compact${activeToolView === "stage" && customGridPackets === null && demoId === "sprite-2d" ? " oide-btn--primary" : ""}`}
+              onClick={() => {
+                setCustomGridPackets(null);
+                setActiveToolView("stage");
+                setDemoId("sprite-2d");
+              }}
             >
               2D-Sprite-Demo
             </button>
             <button
               type="button"
-              class={`oide-btn oide-btn--compact${demoId === "plot-demo" ? " oide-btn--primary" : ""}`}
-              onClick={() => setDemoId("plot-demo")}
+              class={`oide-btn oide-btn--compact${activeToolView === "stage" && customGridPackets === null && demoId === "plot-demo" ? " oide-btn--primary" : ""}`}
+              onClick={() => {
+                setCustomGridPackets(null);
+                setActiveToolView("stage");
+                setDemoId("plot-demo");
+              }}
             >
               Plot-Demo
+            </button>
+            <button
+              type="button"
+              class={`oide-btn oide-btn--compact${activeToolView === "pixel" ? " oide-btn--primary" : ""}`}
+              aria-pressed={activeToolView === "pixel"}
+              onClick={() =>
+                setActiveToolView((prev) => (prev === "pixel" ? "stage" : "pixel"))
+              }
+            >
+              Pixel-Editor
+            </button>
+            <button
+              type="button"
+              class={`oide-btn oide-btn--compact${activeToolView === "grid-level" ? " oide-btn--primary" : ""}`}
+              aria-pressed={activeToolView === "grid-level"}
+              onClick={() =>
+                setActiveToolView((prev) => (prev === "grid-level" ? "stage" : "grid-level"))
+              }
+            >
+              Level-Editor
             </button>
           </>
         ) : null}
@@ -518,10 +573,28 @@ export function StageViewport({
         ) : null}
       </div>
 
-      {/* Responsive HiDPI Canvas Container */}
+      {/* Integrated Stage Tools (Pixel/Sprite Editor & GridWorld Level Editor) */}
+      {useDemoMode && activeToolView === "pixel" ? (
+        <div style={{ flex: "1 1 auto", minHeight: "240px", overflow: "auto" }}>
+          <PixelSpriteEditor />
+        </div>
+      ) : null}
+
+      {useDemoMode && activeToolView === "grid-level" ? (
+        <div style={{ flex: "1 1 auto", minHeight: "240px", overflow: "auto" }}>
+          <GridLevelEditor
+            {...(customGridLevel !== null ? { initialLevel: customGridLevel } : {})}
+            onChange={setCustomGridLevel}
+            onApplyToStage={handleApplyGridLevel}
+          />
+        </div>
+      ) : null}
+
+      {/* Responsive HiDPI Canvas Container (kept mounted for 0 DOM-reparenting) */}
       <div
         ref={containerRef}
         style={{
+          display: activeToolView === "stage" ? "block" : "none",
           flex: "1 1 auto",
           minHeight: "180px",
           position: "relative",
@@ -547,7 +620,7 @@ export function StageViewport({
         role="toolbar"
         aria-label="Zeitachsen-Steuerung"
         style={{
-          display: "flex",
+          display: activeToolView === "stage" ? "flex" : "none",
           flexWrap: "wrap",
           alignItems: "center",
           gap: "8px",
