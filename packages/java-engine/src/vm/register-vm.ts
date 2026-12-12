@@ -126,6 +126,7 @@ export const VmYield = {
   Halted: "Halted",
   StepLimit: "StepLimit",
   Trapped: "Trapped",
+  WaitingForInput: "WaitingForInput",
 } as const;
 
 export type VmYieldKind = (typeof VmYield)[keyof typeof VmYield];
@@ -139,6 +140,9 @@ export const VmTrapKind = {
   ArithmeticException: "ArithmeticException",
   ClassCastException: "ClassCastException",
   IllegalArgumentException: "IllegalArgumentException",
+  IllegalStateException: "IllegalStateException",
+  InputMismatchException: "InputMismatchException",
+  NoSuchElementException: "NoSuchElementException",
   NumberFormatException: "NumberFormatException",
   StackOverflowError: "StackOverflowError",
   OutOfMemoryError: "OutOfMemoryError",
@@ -177,6 +181,7 @@ export interface VmRunResult {
   readonly totalSteps: number;
   readonly returnValue?: VmValueSnapshot;
   readonly trap?: VmTrap;
+  readonly inputPrompt?: string;
 }
 
 export interface HostCallContext {
@@ -196,7 +201,8 @@ export type HostCallReturn =
   | { readonly kind: "long"; readonly value: bigint }
   | { readonly kind: "double"; readonly value: number }
   | { readonly kind: "ref"; readonly value: ObjId }
-  | { readonly kind: "trap"; readonly trapKind: VmTrapKindValue; readonly message: string };
+  | { readonly kind: "trap"; readonly trapKind: VmTrapKindValue; readonly message: string }
+  | { readonly kind: "suspend_input"; readonly prompt?: string };
 
 export type HostFunction = (ctx: HostCallContext) => HostCallReturn;
 
@@ -742,15 +748,21 @@ export class RegisterVm {
     fnId: number,
     pc: number,
     recordDeltaStep: number,
-  ): VmTrap | null {
+  ):
+    | { readonly kind: "ok" }
+    | { readonly kind: "trap"; readonly trap: VmTrap }
+    | { readonly kind: "suspend_input"; readonly prompt?: string } {
     const hostFn = this.hostFunctions[hostIdx];
     if (hostFn === undefined) {
-      return this.makeTrap(
-        VmTrapKind.HostCallError,
-        `Unregistered host function #${hostIdx}`,
-        fnId,
-        pc,
-      );
+      return {
+        kind: "trap",
+        trap: this.makeTrap(
+          VmTrapKind.HostCallError,
+          `Unregistered host function #${hostIdx}`,
+          fnId,
+          pc,
+        ),
+      };
     }
 
     const base = this.regBase + argBase;
@@ -788,13 +800,25 @@ export class RegisterVm {
         throw err;
       }
       const msg = err instanceof Error ? err.message : String(err);
-      return this.makeTrap(VmTrapKind.HostCallError, msg, fnId, pc);
+      return {
+        kind: "trap",
+        trap: this.makeTrap(VmTrapKind.HostCallError, msg, fnId, pc),
+      };
     } finally {
       this.inHostCall = false;
     }
 
     if (ret.kind === "trap") {
-      return this.makeTrap(ret.trapKind, ret.message, fnId, pc);
+      return {
+        kind: "trap",
+        trap: this.makeTrap(ret.trapKind, ret.message, fnId, pc),
+      };
+    }
+
+    if (ret.kind === "suspend_input") {
+      return ret.prompt !== undefined
+        ? { kind: "suspend_input", prompt: ret.prompt }
+        : { kind: "suspend_input" };
     }
 
     if (ret.kind !== "void") {
@@ -821,7 +845,7 @@ export class RegisterVm {
         regsTag[base] = TAG_REF;
       }
     }
-    return null;
+    return { kind: "ok" };
   }
 
   // -------------------------------------------------------------------------
@@ -1950,14 +1974,24 @@ export class RegisterVm {
           this.pc = pc;
           this.regBase = regBase;
           this.callDepth = callDepth;
-          const trap = this.invokeHost(argBase, argc, hostIdx, funcId, pc, 0);
-          if (trap !== null) {
+          const hostResult = this.invokeHost(argBase, argc, hostIdx, funcId, pc, 0);
+          if (hostResult.kind === "trap") {
             this.totalSteps += steps;
             return {
               yield: VmYield.Trapped,
               stepsExecuted: steps,
               totalSteps: this.totalSteps,
-              trap,
+              trap: hostResult.trap,
+            };
+          }
+          if (hostResult.kind === "suspend_input") {
+            steps -= 1;
+            this.totalSteps += steps;
+            return {
+              yield: VmYield.WaitingForInput,
+              stepsExecuted: steps,
+              totalSteps: this.totalSteps,
+              ...(hostResult.prompt !== undefined ? { inputPrompt: hostResult.prompt } : {}),
             };
           }
           pc += 1;
@@ -3143,13 +3177,25 @@ export class RegisterVm {
           const argBase = (instr >>> 8) & 0xff;
           const argc = (instr >>> 16) & 0xff;
           const hostIdx = instr >>> 24;
-          const trap = this.invokeHost(argBase, argc, hostIdx, this.funcId, this.pc, stepSeq);
-          if (trap !== null) {
+          const hostResult = this.invokeHost(argBase, argc, hostIdx, this.funcId, this.pc, stepSeq);
+          if (hostResult.kind === "trap") {
             return {
               yield: VmYield.Trapped,
               stepsExecuted: steps,
               totalSteps: this.totalSteps,
-              trap,
+              trap: hostResult.trap,
+            };
+          }
+          if (hostResult.kind === "suspend_input") {
+            delta.discardStep(stepSeq);
+            this.debugStepSeq -= 1;
+            this.totalSteps -= 1;
+            steps -= 1;
+            return {
+              yield: VmYield.WaitingForInput,
+              stepsExecuted: steps,
+              totalSteps: this.totalSteps,
+              ...(hostResult.prompt !== undefined ? { inputPrompt: hostResult.prompt } : {}),
             };
           }
           this.pc += 1;

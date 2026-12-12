@@ -40,6 +40,8 @@ export type PythonExitStatus =
   | "call_depth_exceeded"
   | "memory_limit";
 
+export type PythonTerminatedReason = PythonExitStatus | "awaiting_input";
+
 export interface PythonTraceFrame {
   readonly stepIndex: number;
   readonly line: number;
@@ -52,10 +54,23 @@ export interface PythonRunOptions {
   readonly trace?: boolean;
   readonly maxSteps?: number;
   readonly fileName?: string;
+  /** Pre-buffered raw stdin text (lines separated by `\n` or `\r\n`). */
+  readonly stdin?: string;
+  /** Pre-buffered stdin lines (trailing `\r\n` / `\n` stripped, matching CPython 3). */
+  readonly stdinLines?: readonly string[];
+  /**
+   * When `true`, exhausting stdin returns `terminatedReason: "awaiting_input"`
+   * with `inputPrompt` instead of raising `EOFError`.
+   */
+  readonly interactiveInput?: boolean;
+  /** Optional synchronous callback invoked when stdin is exhausted; return `null` for EOF. */
+  readonly onReadLine?: (prompt: string) => string | null;
 }
 
 export interface PythonRunResult {
   readonly exitStatus: PythonExitStatus;
+  readonly terminatedReason?: PythonTerminatedReason;
+  readonly inputPrompt?: string;
   readonly stdout: string;
   readonly diagnostics: readonly PythonDiagnostic[];
   readonly stepsExecuted: number;
@@ -198,6 +213,15 @@ class PyReturnSignal {
 
 class PyBreakSignal {}
 class PyContinueSignal {}
+
+class PyAwaitingInputSignal {
+  readonly prompt: string;
+  readonly line: number;
+  constructor(prompt: string, line: number) {
+    this.prompt = prompt;
+    this.line = line;
+  }
+}
 
 function isNumeric(v: PyValue): v is Extract<PyValue, { readonly kind: "int" | "float" | "bool" }> {
   return v.kind === "int" || v.kind === "float" || v.kind === "bool";
@@ -753,14 +777,51 @@ class PythonVm {
   readonly globalEnv: PyEnv;
   private readonly builtinMap: Map<string, PyValue>;
   private readonly moduleCache = new Map<string, PyValue>();
+  private readonly stdinQueue: string[] = [];
+  private readonly interactiveInput: boolean;
+  private readonly onReadLine?: (prompt: string) => string | null;
 
   constructor(options: PythonRunOptions) {
     this.fileName = options.fileName ?? "main.py";
     this.traceEnabled = options.trace ?? false;
     this.maxSteps =
       options.maxSteps ?? (this.traceEnabled ? MAX_STEPS_TRACE : MAX_STEPS_FAST);
+    this.interactiveInput = options.interactiveInput === true;
+    if (options.onReadLine !== undefined) {
+      this.onReadLine = options.onReadLine;
+    }
+    if (options.stdinLines !== undefined) {
+      for (const line of options.stdinLines) {
+        this.stdinQueue.push(line.replace(/\r?\n$/, ""));
+      }
+    } else if (options.stdin !== undefined && options.stdin.length > 0) {
+      const parts = options.stdin.split("\n");
+      if (options.stdin.endsWith("\n")) {
+        parts.pop();
+      }
+      for (const part of parts) {
+        this.stdinQueue.push(part.endsWith("\r") ? part.slice(0, -1) : part);
+      }
+    }
     this.builtinMap = this.createBuiltins();
     this.globalEnv = { values: new Map(), parent: null };
+  }
+
+  readStdinLine(prompt: string, line: number): PyValue {
+    if (this.stdinQueue.length > 0) {
+      return pyStr(this.stdinQueue.shift()!, line);
+    }
+    if (this.onReadLine !== undefined) {
+      const next = this.onReadLine(prompt);
+      if (next !== null) {
+        return pyStr(next.replace(/\r?\n$/, ""), line);
+      }
+      throw new PyRuntimeError("EOFError: EOF when reading a line", line);
+    }
+    if (this.interactiveInput) {
+      throw new PyAwaitingInputSignal(prompt, line);
+    }
+    throw new PyRuntimeError("EOFError: EOF when reading a line", line);
   }
 
   recordStagePacket(packet: CommandBatchPacket): void {
@@ -1984,6 +2045,17 @@ class PythonVm {
       return PY_NONE;
     });
 
+    def("input", (args, kwargs, vm, line) => {
+      if (args.length > 1 || kwargs.size > 0) {
+        throw new PyRuntimeError("input() erwartet höchstens 1 Argument.", line);
+      }
+      const prompt = args.length === 1 ? formatPyValue(args[0]!, false) : "";
+      if (prompt.length > 0) {
+        vm.appendStdout(prompt, line);
+      }
+      return vm.readStdinLine(prompt, line);
+    });
+
     def("range", (args, _k, _vm, line) => {
       if (args.length === 1) {
         return createRangeValue(0, toInt(args[0]!, line, "range-Ende"), 1, line);
@@ -2968,6 +3040,20 @@ export function runPython(source: string, options: PythonRunOptions = {}): Pytho
     };
   } catch (err) {
     vm.flushAllStages();
+    if (err instanceof PyAwaitingInputSignal) {
+      return {
+        exitStatus: "ok",
+        terminatedReason: "awaiting_input",
+        inputPrompt: err.prompt,
+        stdout: vm.stdout,
+        diagnostics: [],
+        stepsExecuted: vm.stepsExecuted,
+        trace: vm.trace,
+        stagePackets: vm.stagePackets,
+        plotSvg: vm.plotSvg,
+        finalLocals: vm.snapshotEnv(vm.globalEnv),
+      };
+    }
     if (err instanceof PyRuntimeLimitError) {
       return {
         exitStatus: err.limitKind,

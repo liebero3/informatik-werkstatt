@@ -290,6 +290,7 @@ const SYSTEM_OUT_MEMBERS: readonly BuiltinMemberSpec[] = [
 
 const SYSTEM_MEMBERS: readonly BuiltinMemberSpec[] = [
   { name: "out", kind: "field", returnType: "PrintStream", params: [] },
+  { name: "in", kind: "field", returnType: "InputStream", params: [] },
 ];
 
 const IO_MEMBERS: readonly BuiltinMemberSpec[] = [
@@ -1381,6 +1382,13 @@ export class JavaLanguageService {
           signature: "PrintStream System.out",
           typeName: "PrintStream",
           documentationDe: "Standard-Konsolenausgabe (`println`, `print`).",
+        };
+      case "system_in":
+        return {
+          span,
+          signature: "InputStream System.in",
+          typeName: "InputStream",
+          documentationDe: "Standard-Konsoleneingabe (z. B. für `new Scanner(System.in)`).",
         };
       case "array_length":
         return {

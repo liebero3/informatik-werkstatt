@@ -149,7 +149,14 @@ export const HostId = {
   PLOT_ADD_SCATTER: 120,
   PLOT_ADD_BAR: 121,
   PLOT_SHOW: 122,
-  HOST_COUNT: 123,
+  GET_SYSTEM_IN: 123,
+  STDIN_READ_CHUNK: 124,
+  STDIN_IS_VALID_INT: 125,
+  STDIN_IS_VALID_DOUBLE: 126,
+  TRAP_NO_SUCH_ELEMENT: 127,
+  TRAP_INPUT_MISMATCH: 128,
+  TRAP_ILLEGAL_STATE: 129,
+  HOST_COUNT: 130,
 } as const;
 
 export type HostIdValue = (typeof HostId)[keyof typeof HostId];
@@ -295,6 +302,17 @@ export interface JavaHostRuntimeOptions {
   readonly gridPort?: StageGridPort;
   readonly pixelPort?: StagePixelPort;
   readonly plotPort?: StagePlotPort;
+  /** Pre-buffered raw stdin text (deterministic across browser, Worker, and Node grader). */
+  readonly stdin?: string;
+  /** Pre-buffered stdin lines (each line is delivered with a trailing `\\n`). */
+  readonly stdinLines?: readonly string[];
+  /**
+   * When `true`, exhausting stdin suspends execution with `VmYield.WaitingForInput`
+   * instead of returning EOF, allowing callers/Workers to prompt and resume without `SharedArrayBuffer`.
+   */
+  readonly interactiveInput?: boolean;
+  /** Optional synchronous callback invoked when stdin is exhausted; return `null` for EOF. */
+  readonly onReadLine?: (prompt: string) => string | null;
 }
 
 export interface JavaHostRuntime {
@@ -302,6 +320,8 @@ export interface JavaHostRuntime {
   getStdout(): string;
   getStderr(): string;
   readString(objId: ObjId, heap: HostCallContext["heap"]): string | null;
+  /** Enqueue an interactive input line (or `null` for EOF) before resuming a suspended VM. */
+  provideInputLine(line: string | null): void;
 }
 
 /**
@@ -340,6 +360,49 @@ export function createJavaHostRuntime(
   const stdoutChunks: string[] = [];
   const stderrChunks: string[] = [];
   let staticsObjId: ObjId = NULL_OBJ_ID;
+  let systemInObjId: ObjId = NULL_OBJ_ID;
+
+  // Zero-SharedArrayBuffer stdin queue for `System.in` / `java.util.Scanner`
+  const stdinQueue: string[] = [];
+  let stdinEof = false;
+  if (options.stdinLines !== undefined) {
+    for (const line of options.stdinLines) {
+      stdinQueue.push(`${line}\n`);
+    }
+  } else if (options.stdin !== undefined && options.stdin.length > 0) {
+    let start = 0;
+    for (let i = 0; i < options.stdin.length; i++) {
+      if (options.stdin.charCodeAt(i) === 10) {
+        stdinQueue.push(options.stdin.slice(start, i + 1));
+        start = i + 1;
+      }
+    }
+    if (start < options.stdin.length) {
+      stdinQueue.push(options.stdin.slice(start));
+    }
+  }
+
+  let lastPromptStdoutOffset = 0;
+
+  function getCurrentPrompt(): string {
+    const full = stdoutChunks.join("");
+    const sinceLast = full.slice(lastPromptStdoutOffset);
+    const lastNl = sinceLast.lastIndexOf("\n");
+    return lastNl >= 0 ? sinceLast.slice(lastNl + 1) : sinceLast;
+  }
+
+  function markPromptConsumed(): void {
+    lastPromptStdoutOffset = stdoutChunks.join("").length;
+  }
+
+  const inputStreamClassIdx = classNamesById.indexOf("InputStream");
+  const systemInLayout: ClassLayout = buildClassLayouts([
+    {
+      id: inputStreamClassIdx >= 0 ? inputStreamClassIdx : STATICS_CLASS_ID,
+      name: "InputStream",
+      fieldKinds: [],
+    },
+  ])[0]!;
 
   // Default fallback no-op turtle state if no StageTurtlePort is injected
   const fallbackTurtle: StageTurtlePort = {
@@ -1479,6 +1542,99 @@ export function createJavaHostRuntime(
       return { kind: "void" };
     });
 
+  // --- Stdin / `System.in` / `Scanner` leaf host intrinsics ---
+
+  hostFunctions[HostId.GET_SYSTEM_IN] = (ctx) => {
+    if (systemInObjId !== NULL_OBJ_ID) {
+      const existing = ctx.heap.get(systemInObjId);
+      if (existing !== null && existing.kind === HeapRecordKind.OBJECT) {
+        return { kind: "ref", value: systemInObjId };
+      }
+    }
+    const obj = ctx.heap.allocObject(systemInLayout);
+    if (obj === null) {
+      return {
+        kind: "trap",
+        trapKind: VmTrapKind.OutOfMemoryError,
+        message: "Out of heap memory allocating System.in",
+      };
+    }
+    systemInObjId = obj.objId;
+    return { kind: "ref", value: systemInObjId };
+  };
+
+  hostFunctions[HostId.STDIN_READ_CHUNK] = (ctx) => {
+    if (stdinQueue.length > 0) {
+      const next = stdinQueue.shift()!;
+      markPromptConsumed();
+      return allocStringObj(ctx, next);
+    }
+    if (stdinEof) {
+      return { kind: "ref", value: NULL_OBJ_ID };
+    }
+    if (options.onReadLine !== undefined) {
+      const prompt = getCurrentPrompt();
+      markPromptConsumed();
+      const line = options.onReadLine(prompt);
+      if (line === null) {
+        stdinEof = true;
+        return { kind: "ref", value: NULL_OBJ_ID };
+      }
+      return allocStringObj(ctx, `${line}\n`);
+    }
+    if (options.interactiveInput === true) {
+      return { kind: "suspend_input", prompt: getCurrentPrompt() };
+    }
+    stdinEof = true;
+    return { kind: "ref", value: NULL_OBJ_ID };
+  };
+
+  hostFunctions[HostId.STDIN_IS_VALID_INT] = (ctx) => {
+    const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
+    if (s === null || !/^[+-]?\d+$/.test(s)) {
+      return { kind: "int", value: 0 };
+    }
+    const big = BigInt(s);
+    return { kind: "int", value: big >= -2147483648n && big <= 2147483647n ? 1 : 0 };
+  };
+
+  hostFunctions[HostId.STDIN_IS_VALID_DOUBLE] = (ctx) => {
+    const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
+    if (s === null || s.length === 0) {
+      return { kind: "int", value: 0 };
+    }
+    if (
+      s === "NaN" ||
+      s === "+NaN" ||
+      s === "-NaN" ||
+      s === "Infinity" ||
+      s === "+Infinity" ||
+      s === "-Infinity"
+    ) {
+      return { kind: "int", value: 1 };
+    }
+    if (!/^[+-]?(?:(?:\d+\.?\d*)|(?:\.\d+))(?:[eE][+-]?\d+)?$/.test(s)) {
+      return { kind: "int", value: 0 };
+    }
+    const n = Number(s);
+    return { kind: "int", value: Number.isNaN(n) ? 0 : 1 };
+  };
+
+  hostFunctions[HostId.TRAP_NO_SUCH_ELEMENT] = (ctx) => {
+    const msg = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "NoSuchElementException";
+    return { kind: "trap", trapKind: VmTrapKind.NoSuchElementException, message: msg };
+  };
+
+  hostFunctions[HostId.TRAP_INPUT_MISMATCH] = (ctx) => {
+    const msg = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "InputMismatchException";
+    return { kind: "trap", trapKind: VmTrapKind.InputMismatchException, message: msg };
+  };
+
+  hostFunctions[HostId.TRAP_ILLEGAL_STATE] = (ctx) => {
+    const msg = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "IllegalStateException";
+    return { kind: "trap", trapKind: VmTrapKind.IllegalStateException, message: msg };
+  };
+
   return {
     hostFunctions,
     getStdout(): string {
@@ -1489,6 +1645,13 @@ export function createJavaHostRuntime(
     },
     readString(objId: ObjId, heap: HostCallContext["heap"]): string | null {
       return readStringOrNull(objId, heap);
+    },
+    provideInputLine(line: string | null): void {
+      if (line === null) {
+        stdinEof = true;
+      } else {
+        stdinQueue.push(`${line}\n`);
+      }
     },
   };
 }
