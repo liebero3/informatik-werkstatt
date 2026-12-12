@@ -11,6 +11,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  MAX_SYNC_FILES,
+  MAX_SYNC_FILE_BYTES,
   executeCoursePull,
   executeCourseSync,
   planCourseSync,
@@ -326,5 +328,221 @@ describe("@oide/cli Course-as-Code sync & pull", () => {
     expect(pullFail.writtenFiles).toEqual([]);
     expect(existsSync(path.join(hostileOut, "safe.txt"))).toBe(false);
     expect(existsSync(path.resolve(hostileOut, "../evil.txt"))).toBe(false);
+  });
+
+  it("rejects pre-existing dangling symlinks inside --out without creating outside target files, and rejects duplicate paths", async () => {
+    const outDir = makeTempDir("oide-pull-dangling-");
+    const outsideDir = makeTempDir("oide-pull-outside-");
+    const outsideTarget = path.join(outsideDir, "escaped-create.txt");
+
+    // Pre-existing DANGLING symlink inside outDir pointing to non-existent outsideTarget
+    symlinkSync(outsideTarget, path.join(outDir, "pwn.txt"));
+
+    const danglingFetch: FetchLike = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        courseSlug: "2026-27/q1-inf-gk1",
+        files: [{ path: "pwn.txt", content: "escaped!" }],
+      }),
+      text: async () => "",
+    });
+
+    const danglingRes = await executeCoursePull(
+      {
+        courseSlug: "2026-27/q1-inf-gk1",
+        outDir,
+        apiUrl: "https://ide.example.school",
+        agentToken: "oidea2_pullToken123456",
+      },
+      danglingFetch,
+    );
+    expect(danglingRes.ok).toBe(false);
+    expect(danglingRes.errorCode).toBe("PATH_TRAVERSAL_FORBIDDEN");
+    expect(existsSync(outsideTarget)).toBe(false);
+
+    // Duplicate normalized destination paths must be rejected atomically
+    const dupOut = makeTempDir("oide-pull-dup-");
+    const dupFetch: FetchLike = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        courseSlug: "2026-27/q1-inf-gk1",
+        files: [
+          { path: "starter/Main.java", content: "v1" },
+          { path: "starter\\Main.java", content: "v2" },
+        ],
+      }),
+      text: async () => "",
+    });
+    const dupRes = await executeCoursePull(
+      {
+        courseSlug: "2026-27/q1-inf-gk1",
+        outDir: dupOut,
+        apiUrl: "https://ide.example.school",
+        agentToken: "oidea2_pullToken123456",
+      },
+      dupFetch,
+    );
+    expect(dupRes.ok).toBe(false);
+    expect(dupRes.errorCode).toBe("DUPLICATE_PULL_PATH");
+    expect(existsSync(path.join(dupOut, "starter/Main.java"))).toBe(false);
+  });
+
+  it("enforces strict --api URL validation and redacts tokens BEFORE slicing at 200 chars", async () => {
+    const courseDir = createValidCourseFixture();
+    let fetchCalls = 0;
+    const neverCalledFetch: FetchLike = async () => {
+      fetchCalls += 1;
+      return { ok: true, status: 200, json: async () => ({}), text: async () => "" };
+    };
+
+    for (const badUrl of [
+      "file:///etc/passwd",
+      "https://user:pass@example.com",
+      "https://example.com/api?debug=1",
+      "https://example.com/api#frag",
+    ]) {
+      const syncBad = await executeCourseSync(
+        {
+          courseDir,
+          apiUrl: badUrl,
+          agentToken: "oidea2_validToken123456",
+          dryRun: false,
+        },
+        neverCalledFetch,
+      );
+      expect(syncBad.ok).toBe(false);
+      expect(syncBad.errorCode).toBe("INVALID_API_URL");
+
+      const pullBad = await executeCoursePull(
+        {
+          courseSlug: "2026-27/q1-inf-gk1",
+          outDir: makeTempDir("oide-bad-url-"),
+          apiUrl: badUrl,
+          agentToken: "oidea2_validToken123456",
+        },
+        neverCalledFetch,
+      );
+      expect(pullBad.ok).toBe(false);
+      expect(pullBad.errorCode).toBe("INVALID_API_URL");
+    }
+    expect(fetchCalls).toBe(0);
+
+    // Token straddling the 200-char boundary must NEVER leak a partial prefix
+    const boundaryToken = "oidea2_boundarySecret987654321";
+    const straddlingBody = `${"E".repeat(190)}${boundaryToken} trailing`;
+    const boundaryFetch: FetchLike = async () => ({
+      ok: false,
+      status: 500,
+      json: async () => ({}),
+      text: async () => straddlingBody,
+    });
+
+    const syncErr = await executeCourseSync(
+      {
+        courseDir,
+        apiUrl: "https://ide.example.school",
+        agentToken: boundaryToken,
+      },
+      boundaryFetch,
+    );
+    expect(syncErr.ok).toBe(false);
+    expect(syncErr.errorMessage).not.toContain("oidea2_");
+    expect(syncErr.errorMessage).not.toContain("boundarySecret");
+    expect(syncErr.errorMessage).toContain("[REDACTED]");
+  });
+
+  it("enforces file-count and single-file-byte limits in both planCourseSync and executeCoursePull", async () => {
+    // 1. Oversized single file in planCourseSync
+    const bigCourse = createValidCourseFixture();
+    writeFileSync(
+      path.join(bigCourse, "blocks", "01-queue", "t1-einstieg", "starter", "huge.bin"),
+      Buffer.alloc(MAX_SYNC_FILE_BYTES + 1, 0x41),
+    );
+    const bigPlan = planCourseSync(bigCourse);
+    expect(bigPlan.ok).toBe(false);
+    expect(
+      bigPlan.diagnostics.some((d) => d.code === "FILE_SIZE_LIMIT_EXCEEDED"),
+    ).toBe(true);
+
+    // 2. Oversized file count in executeCoursePull
+    const tooManyFilesFetch: FetchLike = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        courseSlug: "2026-27/q1-inf-gk1",
+        files: Array.from({ length: MAX_SYNC_FILES + 1 }, (_, i) => ({
+          path: `f_${i}.txt`,
+          content: "ok",
+        })),
+      }),
+      text: async () => "",
+    });
+    const pullCountFail = await executeCoursePull(
+      {
+        courseSlug: "2026-27/q1-inf-gk1",
+        outDir: makeTempDir("oide-pull-many-"),
+        apiUrl: "https://ide.example.school",
+        agentToken: "oidea2_pullToken123456",
+      },
+      tooManyFilesFetch,
+    );
+    expect(pullCountFail.ok).toBe(false);
+    expect(pullCountFail.errorCode).toBe("FILE_COUNT_LIMIT_EXCEEDED");
+
+    // 3. Oversized single file in executeCoursePull
+    const bigPullFetch: FetchLike = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        courseSlug: "2026-27/q1-inf-gk1",
+        files: [
+          {
+            path: "big.txt",
+            content: "A".repeat(MAX_SYNC_FILE_BYTES + 10),
+          },
+        ],
+      }),
+      text: async () => "",
+    });
+    const pullBigFail = await executeCoursePull(
+      {
+        courseSlug: "2026-27/q1-inf-gk1",
+        outDir: makeTempDir("oide-pull-big-"),
+        apiUrl: "https://ide.example.school",
+        agentToken: "oidea2_pullToken123456",
+      },
+      bigPullFetch,
+    );
+    expect(pullBigFail.ok).toBe(false);
+    expect(pullBigFail.errorCode).toBe("FILE_SIZE_LIMIT_EXCEEDED");
+  });
+
+  it("rejects escaping oide-course.yaml manifest symlinks and internal directory symlink cycles", () => {
+    // 1. Escaping oide-course.yaml symlink
+    const outsideDir = makeTempDir("oide-outside-manifest-");
+    const outsideManifest = path.join(outsideDir, "external-course.yaml");
+    writeFileSync(outsideManifest, "apiVersion: oide.dev/v1\nkind: Course\n", "utf8");
+
+    const courseWithEscapingManifest = makeTempDir("oide-symlink-manifest-");
+    symlinkSync(outsideManifest, path.join(courseWithEscapingManifest, "oide-course.yaml"));
+
+    const manifestRes = planCourseSync(courseWithEscapingManifest);
+    expect(manifestRes.ok).toBe(false);
+    expect(
+      manifestRes.diagnostics.some((d) => d.code === "PATH_TRAVERSAL_FORBIDDEN"),
+    ).toBe(true);
+
+    // 2. Internal directory symlink cycle inside task directory
+    const cycleCourse = createValidCourseFixture();
+    const task1Dir = path.join(cycleCourse, "blocks", "01-queue", "t1-einstieg");
+    symlinkSync(task1Dir, path.join(task1Dir, "starter", "self-loop"));
+
+    const cycleRes = planCourseSync(cycleCourse);
+    expect(cycleRes.ok).toBe(false);
+    expect(
+      cycleRes.diagnostics.some((d) => d.code === "SYMLINK_CYCLE_DETECTED"),
+    ).toBe(true);
   });
 });

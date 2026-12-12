@@ -1,7 +1,11 @@
 export {
+  MAX_SYNC_FILES,
+  MAX_SYNC_FILE_BYTES,
+  MAX_SYNC_TOTAL_BYTES,
   executeCoursePull,
   executeCourseSync,
   planCourseSync,
+  validateApiUrl,
   validatePullRelativePath,
   type CourseSyncFileEntry,
   type CourseSyncPlan,

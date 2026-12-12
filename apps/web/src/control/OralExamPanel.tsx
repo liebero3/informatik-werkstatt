@@ -577,6 +577,7 @@ export function OralExamPanel({
               <strong style={{ fontSize: "0.9rem" }}>Kurze Notiz (optional)</strong>
               <textarea
                 rows={3}
+                maxLength={2000}
                 placeholder="z. B. Nächster Schritt: Leerfall bei Queue sichern, Terminierung sicher erklärt…"
                 value={notes}
                 onInput={(e) => setNotes(e.currentTarget.value)}

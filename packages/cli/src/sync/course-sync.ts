@@ -1,7 +1,11 @@
 import { createHash } from "node:crypto";
 import {
+  closeSync,
+  constants as fsConstants,
   existsSync,
+  lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -24,6 +28,11 @@ import {
   type VerifyDiagnostic,
 } from "../verify/task-verifier.js";
 import type { FetchLike } from "../mcp/stdio-server.js";
+
+export const MAX_SYNC_FILES = 500;
+export const MAX_SYNC_FILE_BYTES = 1 * 1024 * 1024; // 1 MiB
+export const MAX_SYNC_TOTAL_BYTES = 16 * 1024 * 1024; // 16 MiB
+const MAX_BASE64_CHARS_PER_FILE = Math.ceil((MAX_SYNC_FILE_BYTES * 4) / 3) + 4;
 
 export interface CourseSyncFileEntry {
   readonly relativePath: string;
@@ -105,25 +114,17 @@ interface PullBundleWire {
   readonly files?: readonly PullBundleFileWire[];
 }
 
+type ManifestLookupResult =
+  | { readonly status: "found"; readonly absPath: string }
+  | { readonly status: "not_found" }
+  | { readonly status: "forbidden"; readonly fileName: string; readonly reason: string };
+
 function sha256Hex(data: Buffer | string): string {
   return createHash("sha256").update(data).digest("hex");
 }
 
 function toPosixRelative(baseDir: string, absPath: string): string {
   return path.relative(baseDir, absPath).split(path.sep).join("/");
-}
-
-function findManifest(
-  dirPath: string,
-  candidates: readonly string[],
-): string | null {
-  for (const name of candidates) {
-    const full = path.join(dirPath, name);
-    if (existsSync(full) && statSync(full).isFile()) {
-      return full;
-    }
-  }
-  return null;
 }
 
 function isWithinRealBase(realBase: string, realTarget: string): boolean {
@@ -135,10 +136,67 @@ function isWithinRealBase(realBase: string, realTarget: string): boolean {
   );
 }
 
+/**
+ * Finds a manifest file inside `dirPath` while strictly verifying that any symlinked
+ * manifest resolves inside `realBase` (rejecting escaping or broken symlinks).
+ */
+function findContainedManifest(
+  dirPath: string,
+  realBase: string,
+  candidates: readonly string[],
+): ManifestLookupResult {
+  for (const name of candidates) {
+    const full = path.join(dirPath, name);
+    let lst;
+    try {
+      lst = lstatSync(full);
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        continue;
+      }
+      return {
+        status: "forbidden",
+        fileName: name,
+        reason: `Unable to inspect manifest '${name}'.`,
+      };
+    }
+
+    if (lst.isSymbolicLink()) {
+      let realTarget: string;
+      try {
+        realTarget = realpathSync(full);
+      } catch {
+        return {
+          status: "forbidden",
+          fileName: name,
+          reason: `Manifest '${name}' is a broken symlink.`,
+        };
+      }
+      if (!isWithinRealBase(realBase, realTarget)) {
+        return {
+          status: "forbidden",
+          fileName: name,
+          reason: `Manifest '${name}' symlink escapes directory boundary.`,
+        };
+      }
+      if (statSync(realTarget).isFile()) {
+        return { status: "found", absPath: realTarget };
+      }
+      continue;
+    }
+
+    if (lst.isFile()) {
+      return { status: "found", absPath: full };
+    }
+  }
+  return { status: "not_found" };
+}
+
 function collectContainedFiles(
   startDir: string,
   realBase: string,
   diagnostics: VerifyDiagnostic[],
+  visitedRealDirs: Set<string>,
   out: string[] = [],
 ): string[] {
   if (!existsSync(startDir)) {
@@ -151,6 +209,10 @@ function collectContainedFiles(
     if (entry.name === ".git" || entry.name === "node_modules") {
       continue;
     }
+    if (out.length > MAX_SYNC_FILES) {
+      return out;
+    }
+
     const full = path.join(startDir, entry.name);
     if (entry.isSymbolicLink()) {
       let realTarget: string;
@@ -176,7 +238,17 @@ function collectContainedFiles(
       }
       const st = statSync(realTarget);
       if (st.isDirectory()) {
-        collectContainedFiles(realTarget, realBase, diagnostics, out);
+        if (visitedRealDirs.has(realTarget)) {
+          diagnostics.push({
+            severity: "error",
+            code: "SYMLINK_CYCLE_DETECTED",
+            message: `Directory symlink cycle detected at '${toPosixRelative(realBase, full)}'.`,
+            filePath: toPosixRelative(realBase, full),
+          });
+          continue;
+        }
+        visitedRealDirs.add(realTarget);
+        collectContainedFiles(realTarget, realBase, diagnostics, visitedRealDirs, out);
       } else if (st.isFile()) {
         out.push(realTarget);
       }
@@ -184,12 +256,68 @@ function collectContainedFiles(
     }
 
     if (entry.isDirectory()) {
-      collectContainedFiles(full, realBase, diagnostics, out);
+      const realSubDir = realpathSync(full);
+      if (visitedRealDirs.has(realSubDir)) {
+        diagnostics.push({
+          severity: "error",
+          code: "SYMLINK_CYCLE_DETECTED",
+          message: `Directory cycle detected at '${toPosixRelative(realBase, full)}'.`,
+          filePath: toPosixRelative(realBase, full),
+        });
+        continue;
+      }
+      visitedRealDirs.add(realSubDir);
+      collectContainedFiles(full, realBase, diagnostics, visitedRealDirs, out);
     } else if (entry.isFile()) {
       out.push(full);
     }
   }
   return out;
+}
+
+/**
+ * Strictly validates an Agent-API base URL:
+ * - Only `https:` and `http:` schemes are permitted
+ * - Rejects embedded credentials (`username`/`password`), query strings, and fragments
+ */
+export function validateApiUrl(
+  rawUrl: string,
+): { readonly ok: true; readonly normalizedBaseUrl: string } | { readonly ok: false; readonly reason: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return {
+      ok: false,
+      reason: `Invalid --api URL '${rawUrl}'.`,
+    };
+  }
+
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return {
+      ok: false,
+      reason: `Unsupported --api URL scheme '${parsed.protocol}' (only http: and https: are allowed).`,
+    };
+  }
+
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    return {
+      ok: false,
+      reason: "Embedded credentials in --api URL are forbidden.",
+    };
+  }
+
+  if (parsed.search.length > 0 || parsed.hash.length > 0) {
+    return {
+      ok: false,
+      reason: "Query strings and fragments in --api URL are forbidden.",
+    };
+  }
+
+  return {
+    ok: true,
+    normalizedBaseUrl: parsed.href.replace(/\/+$/, ""),
+  };
 }
 
 function redactToken(text: string, token?: string): string {
@@ -213,8 +341,11 @@ function defaultFetch(
 
 /**
  * Validates that a relative path from an untrusted remote pull response cannot
- * escape `outAbsDir` (rejects `..`, leading `/`, `\`, NUL bytes, Windows drive letters,
- * and symlinks escaping `outAbsDir`).
+ * escape `outAbsDir`:
+ * - Rejects `..`, `.`, leading `/` or `\`, NUL bytes, Windows drive prefixes
+ * - Walks EVERY path component below `outAbsDir` with `lstatSync` (catching `ENOENT` only)
+ *   so pre-existing symlinks — including DANGLING symlinks — along the prefix or at the
+ *   target file are unconditionally rejected!
  */
 export function validatePullRelativePath(
   outAbsDir: string,
@@ -244,22 +375,60 @@ export function validatePullRelativePath(
     }
   }
 
-  const contained = resolveContainedPath(outAbsDir, segments.join("/"));
+  const normalizedRel = segments.join("/");
+  const contained = resolveContainedPath(outAbsDir, normalizedRel);
   if (!contained.ok) {
     return { ok: false, reason: contained.reason };
+  }
+
+  // Walk every component below outAbsDir with lstatSync so dangling symlinks are caught.
+  let current = outAbsDir;
+  for (let i = 0; i < segments.length; i += 1) {
+    current = path.join(current, segments[i]!);
+    try {
+      const st = lstatSync(current);
+      if (st.isSymbolicLink()) {
+        return {
+          ok: false,
+          reason: `Symlink detected at '${segments.slice(0, i + 1).join("/")}' inside output directory.`,
+        };
+      }
+      if (i < segments.length - 1 && !st.isDirectory()) {
+        return {
+          ok: false,
+          reason: `Non-directory component '${segments.slice(0, i + 1).join("/")}' in output path.`,
+        };
+      }
+      if (i === segments.length - 1 && st.isDirectory()) {
+        return {
+          ok: false,
+          reason: `Destination path '${normalizedRel}' is an existing directory.`,
+        };
+      }
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        // Remaining deeper components do not exist yet; safe to stop walking.
+        break;
+      }
+      return {
+        ok: false,
+        reason: `Unable to inspect output path '${normalizedRel}'.`,
+      };
+    }
   }
 
   return {
     ok: true,
     absPath: contained.absPath,
-    normalizedRel: segments.join("/"),
+    normalizedRel,
   };
 }
 
 /**
  * Plans a deterministic Course-as-Code sync from `courseDir`:
  * - Parses `oide-course.yaml` + every referenced `oide.yaml` with the prototype-safe YAML parser
- * - Enforces strict `realpathSync` containment (rejects `..` and escaping symlinks)
+ * - Enforces strict `realpathSync` containment (rejects `..`, escaping manifest/file symlinks & dir cycles)
+ * - Enforces hard file-count (500), single-file-size (1 MiB), and total-size (16 MiB) limits
  * - Validates canonical slugs (`CanonicalSlugSchema`) & schema invariants
  * - Computes deterministic SHA-256 content hashes for every file, task, and the overall plan
  */
@@ -277,12 +446,21 @@ export function planCourseSync(courseDir: string): CourseSyncPlanResult {
   }
 
   const realCourseDir = realpathSync(absCourseDir);
-  const courseManifestPath = findManifest(realCourseDir, [
-    "oide-course.yaml",
-    "oide-course.yml",
-    "oide-course.json",
-  ]);
-  if (courseManifestPath === null) {
+  const courseManifestLookup = findContainedManifest(
+    realCourseDir,
+    realCourseDir,
+    ["oide-course.yaml", "oide-course.yml", "oide-course.json"],
+  );
+  if (courseManifestLookup.status === "forbidden") {
+    diagnostics.push({
+      severity: "error",
+      code: "PATH_TRAVERSAL_FORBIDDEN",
+      message: courseManifestLookup.reason,
+      filePath: courseManifestLookup.fileName,
+    });
+    return { ok: false, diagnostics };
+  }
+  if (courseManifestLookup.status === "not_found") {
     diagnostics.push({
       severity: "error",
       code: "MANIFEST_NOT_FOUND",
@@ -290,6 +468,8 @@ export function planCourseSync(courseDir: string): CourseSyncPlanResult {
     });
     return { ok: false, diagnostics };
   }
+
+  const courseManifestPath = courseManifestLookup.absPath;
 
   let parsedCourse: unknown;
   try {
@@ -328,6 +508,8 @@ export function planCourseSync(courseDir: string): CourseSyncPlanResult {
 
   const taskSlugByPath = new Map<string, string>();
   const taskPlans: CourseSyncTaskPlan[] = [];
+  let totalFiles = 0;
+  let totalBytes = 0;
 
   for (const block of course.blocks) {
     for (const entry of block.tasks) {
@@ -363,12 +545,21 @@ export function planCourseSync(courseDir: string): CourseSyncPlanResult {
         continue;
       }
 
-      const taskManifestPath = findManifest(realTaskDir, [
-        "oide.yaml",
-        "oide.yml",
-        "oide.json",
-      ]);
-      if (taskManifestPath === null) {
+      const taskManifestLookup = findContainedManifest(
+        realTaskDir,
+        realTaskDir,
+        ["oide.yaml", "oide.yml", "oide.json"],
+      );
+      if (taskManifestLookup.status === "forbidden") {
+        diagnostics.push({
+          severity: "error",
+          code: "PATH_TRAVERSAL_FORBIDDEN",
+          message: taskManifestLookup.reason,
+          filePath: path.posix.join(entry.path, taskManifestLookup.fileName),
+        });
+        continue;
+      }
+      if (taskManifestLookup.status === "not_found") {
         diagnostics.push({
           severity: "error",
           code: "MANIFEST_NOT_FOUND",
@@ -377,6 +568,7 @@ export function planCourseSync(courseDir: string): CourseSyncPlanResult {
         });
         continue;
       }
+      const taskManifestPath = taskManifestLookup.absPath;
 
       let parsedTask: unknown;
       try {
@@ -444,9 +636,15 @@ export function planCourseSync(courseDir: string): CourseSyncPlanResult {
         }
       }
 
-      // Collect all contained files in taskDir (rejects escaping symlinks)
+      // Collect all contained files in taskDir (rejects escaping symlinks & dir cycles)
       const taskDiags: VerifyDiagnostic[] = [];
-      const absFiles = collectContainedFiles(realTaskDir, realTaskDir, taskDiags);
+      const visitedRealDirs = new Set<string>([realTaskDir]);
+      const absFiles = collectContainedFiles(
+        realTaskDir,
+        realTaskDir,
+        taskDiags,
+        visitedRealDirs,
+      );
       for (const d of taskDiags) {
         diagnostics.push({
           ...d,
@@ -457,18 +655,52 @@ export function planCourseSync(courseDir: string): CourseSyncPlanResult {
         });
       }
 
-      const fileEntries: CourseSyncFileEntry[] = absFiles
-        .map((absFile) => {
-          const buf = readFileSync(absFile);
-          const relPosix = toPosixRelative(realTaskDir, absFile);
-          return {
-            relativePath: relPosix,
-            sha256: sha256Hex(buf),
-            sizeBytes: buf.byteLength,
-            contentBase64: buf.toString("base64"),
-          };
-        })
-        .sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+      const fileEntries: CourseSyncFileEntry[] = [];
+      for (const absFile of absFiles) {
+        const relPosix = toPosixRelative(realTaskDir, absFile);
+        totalFiles += 1;
+        if (totalFiles > MAX_SYNC_FILES) {
+          diagnostics.push({
+            severity: "error",
+            code: "FILE_COUNT_LIMIT_EXCEEDED",
+            message: `Course exceeds maximum allowed file count (${MAX_SYNC_FILES}).`,
+            filePath: path.posix.join(entry.path, relPosix),
+          });
+          break;
+        }
+
+        const sizeBytes = statSync(absFile).size;
+        if (sizeBytes > MAX_SYNC_FILE_BYTES) {
+          diagnostics.push({
+            severity: "error",
+            code: "FILE_SIZE_LIMIT_EXCEEDED",
+            message: `File '${relPosix}' (${sizeBytes} bytes) exceeds max file size (${MAX_SYNC_FILE_BYTES} bytes).`,
+            filePath: path.posix.join(entry.path, relPosix),
+          });
+          continue;
+        }
+
+        totalBytes += sizeBytes;
+        if (totalBytes > MAX_SYNC_TOTAL_BYTES) {
+          diagnostics.push({
+            severity: "error",
+            code: "TOTAL_SIZE_LIMIT_EXCEEDED",
+            message: `Course bundle exceeds maximum total size (${MAX_SYNC_TOTAL_BYTES} bytes).`,
+            filePath: path.posix.join(entry.path, relPosix),
+          });
+          break;
+        }
+
+        const buf = readFileSync(absFile);
+        fileEntries.push({
+          relativePath: relPosix,
+          sha256: sha256Hex(buf),
+          sizeBytes: buf.byteLength,
+          contentBase64: buf.toString("base64"),
+        });
+      }
+
+      fileEntries.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
 
       const taskHashInput = JSON.stringify({
         slug: task.slug,
@@ -540,7 +772,7 @@ export function planCourseSync(courseDir: string): CourseSyncPlanResult {
 /**
  * Executes a Course-as-Code sync against the Agent-API 2.0 endpoint.
  * In `--dry-run` mode, computes the deterministic sync plan without any HTTP writes.
- * Never logs or echoes raw `agentToken` credentials.
+ * Strictly validates `--api` URL and redacts credentials before any error truncation.
  */
 export async function executeCourseSync(
   options: ExecuteCourseSyncOptions,
@@ -571,9 +803,9 @@ export async function executeCourseSync(
     };
   }
 
-  const apiUrl = options.apiUrl?.trim();
+  const rawApiUrl = options.apiUrl?.trim();
   const agentToken = options.agentToken?.trim();
-  if (!apiUrl || !agentToken) {
+  if (!rawApiUrl || !agentToken) {
     return {
       ok: false,
       dryRun: false,
@@ -586,7 +818,20 @@ export async function executeCourseSync(
     };
   }
 
-  const endpoint = `${apiUrl.replace(/\/+$/, "")}/api/v2/agent/courses/sync`;
+  const urlCheck = validateApiUrl(rawApiUrl);
+  if (!urlCheck.ok) {
+    return {
+      ok: false,
+      dryRun: false,
+      plan: planResult.plan,
+      syncedTaskCount: 0,
+      diagnostics: planResult.diagnostics,
+      errorCode: "INVALID_API_URL",
+      errorMessage: urlCheck.reason,
+    };
+  }
+
+  const endpoint = `${urlCheck.normalizedBaseUrl}/api/v2/agent/courses/sync`;
 
   try {
     const res = await fetchImpl(endpoint, {
@@ -608,6 +853,7 @@ export async function executeCourseSync(
 
     if (!res.ok) {
       const rawErr = await res.text().catch(() => "");
+      const safeErr = redactToken(rawErr, agentToken).slice(0, 200);
       return {
         ok: false,
         dryRun: false,
@@ -616,10 +862,7 @@ export async function executeCourseSync(
         syncedTaskCount: 0,
         diagnostics: planResult.diagnostics,
         errorCode: "REMOTE_SYNC_FAILED",
-        errorMessage: redactToken(
-          `Remote sync failed (HTTP ${res.status})${rawErr.length > 0 ? `: ${rawErr.slice(0, 200)}` : ""}`,
-          agentToken,
-        ),
+        errorMessage: `Remote sync failed (HTTP ${res.status})${safeErr.length > 0 ? `: ${safeErr}` : ""}`,
       };
     }
 
@@ -649,9 +892,12 @@ export async function executeCourseSync(
 
 /**
  * Fetches a course & assignment bundle from the Agent-API 2.0 endpoint and writes
- * all files under `outDir`, strictly validating every relative path against
- * traversal (`..`, leading `/`, NUL bytes, Windows drive letters, escaping symlinks)
- * BEFORE writing any file.
+ * all files under `outDir`:
+ * - Strictly validates `--api` URL and `courseSlug`
+ * - Enforces file-count (500), single-file-size (1 MiB), and total-size (16 MiB) limits
+ * - Rejects duplicate destination paths and ANY symlink (including dangling symlinks)
+ *   along the prefix or at the target BEFORE writing any file
+ * - Writes via `openSync(..., O_NOFOLLOW)` to close TOCTOU symlink races
  */
 export async function executeCoursePull(
   options: ExecuteCoursePullOptions,
@@ -659,7 +905,7 @@ export async function executeCoursePull(
 ): Promise<ExecuteCoursePullResult> {
   const courseSlug = options.courseSlug.trim();
   const absOutDir = path.resolve(options.outDir);
-  const apiUrl = options.apiUrl.trim();
+  const rawApiUrl = options.apiUrl.trim();
   const agentToken = options.agentToken.trim();
 
   if (!Value.Check(CanonicalSlugSchema, courseSlug)) {
@@ -673,7 +919,7 @@ export async function executeCoursePull(
     };
   }
 
-  if (!apiUrl || !agentToken) {
+  if (!rawApiUrl || !agentToken) {
     return {
       ok: false,
       courseSlug,
@@ -685,7 +931,19 @@ export async function executeCoursePull(
     };
   }
 
-  const endpoint = `${apiUrl.replace(/\/+$/, "")}/api/v2/agent/courses/${encodeURIComponent(courseSlug)}/bundle`;
+  const urlCheck = validateApiUrl(rawApiUrl);
+  if (!urlCheck.ok) {
+    return {
+      ok: false,
+      courseSlug,
+      outDir: absOutDir,
+      writtenFiles: [],
+      errorCode: "INVALID_API_URL",
+      errorMessage: urlCheck.reason,
+    };
+  }
+
+  const endpoint = `${urlCheck.normalizedBaseUrl}/api/v2/agent/courses/${encodeURIComponent(courseSlug)}/bundle`;
 
   let payload: PullBundleWire;
   try {
@@ -698,16 +956,14 @@ export async function executeCoursePull(
     });
     if (!res.ok) {
       const rawErr = await res.text().catch(() => "");
+      const safeErr = redactToken(rawErr, agentToken).slice(0, 200);
       return {
         ok: false,
         courseSlug,
         outDir: absOutDir,
         writtenFiles: [],
         errorCode: "REMOTE_PULL_FAILED",
-        errorMessage: redactToken(
-          `Remote pull failed (HTTP ${res.status})${rawErr.length > 0 ? `: ${rawErr.slice(0, 200)}` : ""}`,
-          agentToken,
-        ),
+        errorMessage: `Remote pull failed (HTTP ${res.status})${safeErr.length > 0 ? `: ${safeErr}` : ""}`,
       };
     }
     payload = (await res.json()) as PullBundleWire;
@@ -736,7 +992,20 @@ export async function executeCoursePull(
     };
   }
 
-  // Validate ALL returned paths BEFORE writing a single byte to disk
+  if (payload.files.length > MAX_SYNC_FILES) {
+    return {
+      ok: false,
+      courseSlug,
+      outDir: absOutDir,
+      writtenFiles: [],
+      errorCode: "FILE_COUNT_LIMIT_EXCEEDED",
+      errorMessage: `Remote bundle contains ${payload.files.length} files, exceeding limit (${MAX_SYNC_FILES}).`,
+    };
+  }
+
+  // Validate ALL returned paths, duplicates, and byte limits BEFORE writing a single byte
+  const seenNormalizedPaths = new Set<string>();
+  let totalBytes = 0;
   const validatedWrites: Array<{
     readonly absPath: string;
     readonly normalizedRel: string;
@@ -767,10 +1036,69 @@ export async function executeCoursePull(
       };
     }
 
-    const data =
-      typeof item.contentBase64 === "string"
-        ? Buffer.from(item.contentBase64, "base64")
-        : Buffer.from(typeof item.content === "string" ? item.content : "", "utf8");
+    if (seenNormalizedPaths.has(check.normalizedRel)) {
+      return {
+        ok: false,
+        courseSlug,
+        outDir: absOutDir,
+        writtenFiles: [],
+        errorCode: "DUPLICATE_PULL_PATH",
+        errorMessage: `Duplicate destination path '${check.normalizedRel}' in pull bundle.`,
+      };
+    }
+    seenNormalizedPaths.add(check.normalizedRel);
+
+    // Enforce single-file size limit BEFORE base64 decoding / buffer allocation
+    let data: Buffer;
+    if (typeof item.contentBase64 === "string") {
+      if (item.contentBase64.length > MAX_BASE64_CHARS_PER_FILE) {
+        return {
+          ok: false,
+          courseSlug,
+          outDir: absOutDir,
+          writtenFiles: [],
+          errorCode: "FILE_SIZE_LIMIT_EXCEEDED",
+          errorMessage: `Remote file '${check.normalizedRel}' exceeds max file size (${MAX_SYNC_FILE_BYTES} bytes).`,
+        };
+      }
+      data = Buffer.from(item.contentBase64, "base64");
+    } else {
+      const rawContent = typeof item.content === "string" ? item.content : "";
+      if (Buffer.byteLength(rawContent, "utf8") > MAX_SYNC_FILE_BYTES) {
+        return {
+          ok: false,
+          courseSlug,
+          outDir: absOutDir,
+          writtenFiles: [],
+          errorCode: "FILE_SIZE_LIMIT_EXCEEDED",
+          errorMessage: `Remote file '${check.normalizedRel}' exceeds max file size (${MAX_SYNC_FILE_BYTES} bytes).`,
+        };
+      }
+      data = Buffer.from(rawContent, "utf8");
+    }
+
+    if (data.byteLength > MAX_SYNC_FILE_BYTES) {
+      return {
+        ok: false,
+        courseSlug,
+        outDir: absOutDir,
+        writtenFiles: [],
+        errorCode: "FILE_SIZE_LIMIT_EXCEEDED",
+        errorMessage: `Remote file '${check.normalizedRel}' (${data.byteLength} bytes) exceeds max file size (${MAX_SYNC_FILE_BYTES} bytes).`,
+      };
+    }
+
+    totalBytes += data.byteLength;
+    if (totalBytes > MAX_SYNC_TOTAL_BYTES) {
+      return {
+        ok: false,
+        courseSlug,
+        outDir: absOutDir,
+        writtenFiles: [],
+        errorCode: "TOTAL_SIZE_LIMIT_EXCEEDED",
+        errorMessage: `Remote bundle exceeds max total size (${MAX_SYNC_TOTAL_BYTES} bytes).`,
+      };
+    }
 
     validatedWrites.push({
       absPath: check.absPath,
@@ -797,7 +1125,19 @@ export async function executeCoursePull(
         errorMessage: `Target parent for '${entry.normalizedRel}' escaped output directory.`,
       };
     }
-    writeFileSync(entry.absPath, entry.data);
+
+    // Open with O_NOFOLLOW to prevent TOCTOU symlink escapes on write
+    const flags =
+      fsConstants.O_WRONLY |
+      fsConstants.O_CREAT |
+      fsConstants.O_TRUNC |
+      (fsConstants.O_NOFOLLOW ?? 0);
+    const fd = openSync(entry.absPath, flags, 0o644);
+    try {
+      writeFileSync(fd, entry.data);
+    } finally {
+      closeSync(fd);
+    }
     writtenFiles.push(entry.normalizedRel);
   }
 

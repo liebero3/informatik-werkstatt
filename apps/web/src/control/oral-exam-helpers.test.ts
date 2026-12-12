@@ -112,4 +112,34 @@ describe("5-Min Oral Exam Helpers", () => {
     expect(protocol).toContain("[ ]");
     expect(protocol).toContain("Notiz: Leerfall nach kurzem Impuls korrekt erklärt.");
   });
+
+  it("caps protocol length safely below backend 4000-char limit even with 10,000-char notes and huge function names", () => {
+    const hugeFnName = `f_${"x".repeat(500)}`;
+    const hugeJava = [
+      "public class Huge {",
+      `  public int ${hugeFnName}(int n) {`,
+      `    return ${hugeFnName}(n - 1);`,
+      "  }",
+      "}",
+    ].join("\n");
+
+    const questions = generateOralExamQuestions([
+      { path: "Huge.java", content: hugeJava },
+    ]);
+    // Oversized >60-char function name must not blow up question text
+    for (const q of questions) {
+      expect(q.questionDe.length).toBeLessThan(300);
+    }
+
+    const protocol = formatOralExamProtocol({
+      rubric: "partially_unsure",
+      elapsedSeconds: 299,
+      questions,
+      checkedQuestionIds: questions.map((q) => q.id),
+      notes: "N".repeat(10_000),
+    });
+
+    expect(protocol.length).toBeLessThanOrEqual(4000);
+    expect(protocol.endsWith("…")).toBe(true);
+  });
 });

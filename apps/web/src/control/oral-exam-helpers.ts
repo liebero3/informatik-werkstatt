@@ -59,6 +59,8 @@ export const ORAL_RUBRIC_OPTIONS: readonly OralRubricOption[] = [
 ];
 
 export const ORAL_EXAM_DEFAULT_SECONDS = 300;
+export const MAX_ORAL_PROTOCOL_LENGTH = 3900;
+export const MAX_ORAL_FUNCTION_NAME_LENGTH = 60;
 
 const MAX_FILES_TO_SCAN = 20;
 const MAX_CHARS_PER_FILE = 65_536;
@@ -114,7 +116,11 @@ function extractDeclaredFunctionName(line: string): string | null {
     const parenIdx = rest.indexOf("(");
     if (parenIdx > 0) {
       const name = rest.slice(0, parenIdx).trim();
-      if (name.length > 0 && !CONTROL_KEYWORDS.has(name)) {
+      if (
+        name.length > 0 &&
+        name.length <= MAX_ORAL_FUNCTION_NAME_LENGTH &&
+        !CONTROL_KEYWORDS.has(name)
+      ) {
         return name;
       }
     }
@@ -127,7 +133,11 @@ function extractDeclaredFunctionName(line: string): string | null {
     const parenIdx = rest.indexOf("(");
     if (parenIdx > 0) {
       const name = rest.slice(0, parenIdx).trim();
-      if (name.length > 0 && !CONTROL_KEYWORDS.has(name)) {
+      if (
+        name.length > 0 &&
+        name.length <= MAX_ORAL_FUNCTION_NAME_LENGTH &&
+        !CONTROL_KEYWORDS.has(name)
+      ) {
         return name;
       }
     }
@@ -151,6 +161,7 @@ function extractDeclaredFunctionName(line: string): string | null {
       const candidate = parts[parts.length - 1]!;
       if (
         candidate.length > 0 &&
+        candidate.length <= MAX_ORAL_FUNCTION_NAME_LENGTH &&
         !CONTROL_KEYWORDS.has(candidate) &&
         !candidate.includes(".") &&
         !candidate.includes("=")
@@ -466,5 +477,9 @@ export function formatOralExamProtocol(input: OralExamProtocolInput): string {
     lines.push(`Notiz: ${trimmedNotes}`);
   }
 
-  return lines.join("\n");
+  const joined = lines.join("\n");
+  if (joined.length > MAX_ORAL_PROTOCOL_LENGTH) {
+    return `${joined.slice(0, MAX_ORAL_PROTOCOL_LENGTH - 1)}…`;
+  }
+  return joined;
 }
