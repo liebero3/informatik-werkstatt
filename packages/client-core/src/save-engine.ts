@@ -259,6 +259,76 @@ export class SaveEngine {
   }
 
   /**
+   * Unregisters a deleted or removed file from the save engine, canceling any
+   * pending debounce timer, clearing `pendingFlush`/`dirty` flags, and removing
+   * its `DirtyJournal` entry so deleted files never trigger follow-up 404 saves.
+   */
+  unregisterFile(fileId: string): void;
+  unregisterFile(workspaceId: string, fileId: string): void;
+  unregisterFile(workspaceIdOrFileId: string, maybeFileId?: string): void {
+    const keysToRemove: string[] = [];
+    if (maybeFileId !== undefined) {
+      const key = makeFileKey(workspaceIdOrFileId, maybeFileId);
+      if (this.files.has(key)) {
+        keysToRemove.push(key);
+      }
+    } else {
+      for (const [key, state] of this.files.entries()) {
+        if (state.fileId === workspaceIdOrFileId) {
+          keysToRemove.push(key);
+        }
+      }
+    }
+
+    for (const key of keysToRemove) {
+      const state = this.files.get(key);
+      if (state === undefined) {
+        continue;
+      }
+      if (state.debounceTimer !== null) {
+        clearTimeout(state.debounceTimer);
+        state.debounceTimer = null;
+      }
+      state.dirty = false;
+      state.pendingFlush = false;
+      this.files.delete(key);
+      this.activeFlushes.delete(key);
+      void this.dirtyJournal.delete(state.workspaceId, state.fileId).catch(() => {});
+    }
+  }
+
+  /**
+   * Clears tracked files (all files, or only those belonging to `workspaceId`),
+   * canceling pending debounce timers, dropping pending flushes, and clearing
+   * their `DirtyJournal` entries. Use before re-registering files on workspace
+   * switch or snapshot restore.
+   */
+  resetFiles(workspaceId?: string): void {
+    const keysToRemove: string[] = [];
+    for (const [key, state] of this.files.entries()) {
+      if (workspaceId === undefined || state.workspaceId === workspaceId) {
+        keysToRemove.push(key);
+      }
+    }
+
+    for (const key of keysToRemove) {
+      const state = this.files.get(key);
+      if (state === undefined) {
+        continue;
+      }
+      if (state.debounceTimer !== null) {
+        clearTimeout(state.debounceTimer);
+        state.debounceTimer = null;
+      }
+      state.dirty = false;
+      state.pendingFlush = false;
+      this.files.delete(key);
+      this.activeFlushes.delete(key);
+      void this.dirtyJournal.delete(state.workspaceId, state.fileId).catch(() => {});
+    }
+  }
+
+  /**
    * Returns a read-only snapshot of a tracked file's save state.
    */
   getFileState(workspaceId: string, fileId: string): TrackedFileSnapshot | undefined {
@@ -552,14 +622,14 @@ export class SaveEngine {
   }
 
   private async executeFlushLoop(
-    _key: string,
+    key: string,
     state: InternalFileState,
   ): Promise<FileSaveResponse | null> {
     let lastResponse: FileSaveResponse | null = null;
     state.inFlight = true;
 
     try {
-      while (!this.disposed && state.dirty) {
+      while (!this.disposed && state.dirty && this.files.get(key) === state) {
         state.pendingFlush = false;
         const sentSeq = state.clientSeq;
         const sentContent = state.content;
@@ -590,11 +660,18 @@ export class SaveEngine {
             },
           );
         } catch (error: unknown) {
+          if (this.files.get(key) !== state) {
+            return lastResponse;
+          }
           this.onError?.({
             workspaceId: state.workspaceId,
             fileId: state.fileId,
             error,
           });
+          return lastResponse;
+        }
+
+        if (this.files.get(key) !== state) {
           return lastResponse;
         }
 

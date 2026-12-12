@@ -1,15 +1,15 @@
-import { render } from "preact";
+import { render, type ComponentType } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { OIDE_API_PREFIX, type ModuleKind, type ThemeId } from "@oide/contracts/common";
 import type {
   EmbedFile,
   EmbedFrameToHostMessage,
 } from "@oide/contracts/embed-protocol";
-import {
-  SqlWorkspaceView,
-  type SqlExecuteResponse,
+import type {
+  SqlExecuteResponse,
+  SqlWorkspaceViewProps,
 } from "@oide/edu-modules/sql";
-import { StageViewport } from "@oide/edu-modules/stage";
+import type { StageViewportProps } from "@oide/edu-modules/stage";
 import {
   EMBED_PROTOCOL_VERSION,
   isEmbedHostToFrameMessage,
@@ -111,9 +111,49 @@ function EmbedApp() {
       : [{ path: "main.py", content: 'print("Hallo Embed!")\n' }],
   );
   const [output, setOutput] = useState<string>("");
+  const [SqlViewComp, setSqlViewComp] = useState<ComponentType<SqlWorkspaceViewProps> | null>(null);
+  const [StageViewComp, setStageViewComp] = useState<ComponentType<StageViewportProps> | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState<number>(0);
   const parentOriginRef = useRef<string | null>(resolveAllowedParentOrigin());
   const filesRef = useRef(files);
   filesRef.current = files;
+
+  useEffect(() => {
+    if (viewMode !== "sql" && viewMode !== "stage") {
+      return;
+    }
+    let cancelled = false;
+    setLoadError(null);
+    if (viewMode === "sql") {
+      void import("@oide/edu-modules/sql")
+        .then((mod) => {
+          if (!cancelled) {
+            setSqlViewComp(() => mod.SqlWorkspaceView);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setLoadError("SQL-Ansicht konnte nicht geladen werden.");
+          }
+        });
+    } else {
+      void import("@oide/edu-modules/stage")
+        .then((mod) => {
+          if (!cancelled) {
+            setStageViewComp(() => mod.StageViewport);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setLoadError("Grafik-Bühne konnte nicht geladen werden.");
+          }
+        });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [loadAttempt, viewMode]);
 
   const postToHost = useCallback((message: EmbedFrameToHostMessage) => {
     const targetOrigin = parentOriginRef.current;
@@ -271,11 +311,28 @@ function EmbedApp() {
           color: "var(--oide-fg)",
         }}
       >
-        <StageViewport
-          initialDemo={initialStageDemo}
-          showDemoPicker={true}
-          ariaLabel="Eingebettete Grafik-Bühne"
-        />
+        {StageViewComp !== null ? (
+          <StageViewComp
+            initialDemo={initialStageDemo}
+            showDemoPicker={true}
+            ariaLabel="Eingebettete Grafik-Bühne"
+          />
+        ) : loadError !== null ? (
+          <div role="alert" style={{ padding: "16px", display: "flex", gap: "10px", alignItems: "center" }}>
+            <span>{loadError}</span>
+            <button
+              type="button"
+              class="oide-btn oide-btn--compact"
+              onClick={() => setLoadAttempt((prev) => prev + 1)}
+            >
+              Erneut versuchen
+            </button>
+          </div>
+        ) : (
+          <div role="status" aria-busy="true" style={{ padding: "16px", color: "var(--oide-fg-muted)" }}>
+            Grafik-Bühne wird geladen…
+          </div>
+        )}
       </div>
     );
   }
@@ -292,23 +349,40 @@ function EmbedApp() {
           color: "var(--oide-fg)",
         }}
       >
-        <SqlWorkspaceView
-          value={activeFile.content}
-          theme={theme}
-          autoLoadSchema={true}
-          onChange={(nextContent) => {
-            setFiles((prev) => [
-              { path: activeFile.path, content: nextContent },
-              ...prev.slice(1),
-            ]);
-            postToHost({
-              type: "oide:state-changed",
-              protocolVersion: EMBED_PROTOCOL_VERSION,
-              dirty: true,
-            });
-          }}
-          onExecute={executeEmbedSql}
-        />
+        {SqlViewComp !== null ? (
+          <SqlViewComp
+            value={activeFile.content}
+            theme={theme}
+            autoLoadSchema={true}
+            onChange={(nextContent) => {
+              setFiles((prev) => [
+                { path: activeFile.path, content: nextContent },
+                ...prev.slice(1),
+              ]);
+              postToHost({
+                type: "oide:state-changed",
+                protocolVersion: EMBED_PROTOCOL_VERSION,
+                dirty: true,
+              });
+            }}
+            onExecute={executeEmbedSql}
+          />
+        ) : loadError !== null ? (
+          <div role="alert" style={{ padding: "16px", display: "flex", gap: "10px", alignItems: "center" }}>
+            <span>{loadError}</span>
+            <button
+              type="button"
+              class="oide-btn oide-btn--compact"
+              onClick={() => setLoadAttempt((prev) => prev + 1)}
+            >
+              Erneut versuchen
+            </button>
+          </div>
+        ) : (
+          <div role="status" aria-busy="true" style={{ padding: "16px", color: "var(--oide-fg-muted)" }}>
+            SQL-Werkstatt wird geladen…
+          </div>
+        )}
       </div>
     );
   }
