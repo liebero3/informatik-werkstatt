@@ -1,0 +1,56 @@
+{
+  "name": "@oide/client-core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./auth-client": {
+      "types": "./dist/auth-client.d.ts",
+      "import": "./dist/auth-client.js"
+    },
+    "./dirty-journal": {
+      "types": "./dist/dirty-journal.d.ts",
+      "import": "./dist/dirty-journal.js"
+    },
+    "./keepalive-scheduler": {
+      "types": "./dist/keepalive-scheduler.d.ts",
+      "import": "./dist/keepalive-scheduler.js"
+    },
+    "./save-engine": {
+      "types": "./dist/save-engine.d.ts",
+      "import": "./dist/save-engine.js"
+    },
+    "./fetch-sse-client": {
+      "types": "./dist/fetch-sse-client.d.ts",
+      "import": "./dist/fetch-sse-client.js"
+    },
+    "./native-host-adapter": {
+      "types": "./dist/native-host-adapter.d.ts",
+      "import": "./dist/native-host-adapter.js"
+    },
+    "./pii-scrubber": {
+      "types": "./dist/pii-scrubber.d.ts",
+      "import": "./dist/pii-scrubber.js"
+    },
+    "./repro-capture": {
+      "types": "./dist/repro-capture.d.ts",
+      "import": "./dist/repro-capture.js"
+    },
+    "./wasm-asset-cache": {
+      "types": "./dist/wasm-asset-cache.d.ts",
+      "import": "./dist/wasm-asset-cache.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b tsconfig.build.json",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@oide/contracts": "workspace:*"
+  }
+}

@@ -1,0 +1,625 @@
+import {
+  OIDE_API_PREFIX,
+  type FileSaveOutcome,
+  type FileSaveRequest,
+  type FileSaveResponse,
+  type NativeDirtyFileSnapshot,
+  type NativeSaveAckEvent,
+} from "@oide/contracts";
+import type { AuthClient, FetchLike } from "./auth-client.js";
+import type { DirtyJournal } from "./dirty-journal.js";
+import type {
+  KeepaliveBudgetScheduler,
+  KeepaliveFlushResult,
+  KeepaliveItem,
+} from "./keepalive-scheduler.js";
+
+export const SHARED_DEVICE_AUTOSAVE_DEBOUNCE_MS = 1_000 as const;
+export const PERSONAL_DEVICE_AUTOSAVE_DEBOUNCE_MS = 2_500 as const;
+
+export type FileSavePriority = "exam_code" | "practice_code";
+
+export interface RegisterFileInput {
+  readonly workspaceId: string;
+  readonly fileId: string;
+  readonly content: string;
+  readonly version: number;
+  readonly priority?: FileSavePriority;
+}
+
+export interface SaveSuccessEvent {
+  readonly workspaceId: string;
+  readonly fileId: string;
+  readonly outcome: "saved" | "idempotent_replay" | "semantic_noop" | "continued";
+  readonly version: number;
+  readonly contentSha256: string;
+  readonly showcaseOptOut: boolean;
+}
+
+export interface SaveConflictEvent {
+  readonly workspaceId: string;
+  readonly fileId: string;
+  readonly localContent: string;
+  readonly serverContent: string | undefined;
+  readonly serverVersion: number;
+  readonly conflictBackupArtifactId: string | undefined;
+}
+
+export interface ExamLateSaveEvent {
+  readonly workspaceId: string;
+  readonly fileId: string;
+  readonly localContent: string;
+  readonly serverVersion: number;
+  readonly contentSha256: string;
+}
+
+export interface SaveStaleSeqEvent {
+  readonly workspaceId: string;
+  readonly fileId: string;
+  readonly sentSeq: number;
+  readonly serverVersion: number;
+}
+
+export interface SaveErrorEvent {
+  readonly workspaceId: string;
+  readonly fileId: string;
+  readonly error: unknown;
+}
+
+export interface SaveEngineOptions {
+  readonly baseUrl?: string;
+  readonly sharedDevice: boolean;
+  readonly authClient: AuthClient;
+  readonly dirtyJournal: DirtyJournal;
+  readonly keepaliveScheduler: KeepaliveBudgetScheduler;
+  readonly fetch?: FetchLike;
+  readonly clientSessionId?: string;
+  readonly debounceMs?: number;
+  readonly maxStaleSeqRetries?: number;
+  readonly now?: () => number;
+  readonly onSaved?: (event: SaveSuccessEvent) => void;
+  readonly onConflict?: (event: SaveConflictEvent) => void;
+  readonly onExamLateSave?: (event: ExamLateSaveEvent) => void;
+  readonly onStaleSeq?: (event: SaveStaleSeqEvent) => void;
+  readonly onError?: (event: SaveErrorEvent) => void;
+}
+
+export interface TrackedFileSnapshot {
+  readonly workspaceId: string;
+  readonly fileId: string;
+  readonly content: string;
+  readonly expectedVersion: number;
+  readonly clientSeq: number;
+  readonly dirty: boolean;
+  readonly inFlight: boolean;
+  readonly priority: FileSavePriority;
+}
+
+interface InternalFileState {
+  readonly workspaceId: string;
+  readonly fileId: string;
+  content: string;
+  expectedVersion: number;
+  clientSeq: number;
+  dirty: boolean;
+  inFlight: boolean;
+  pendingFlush: boolean;
+  priority: FileSavePriority;
+  debounceTimer: ReturnType<typeof setTimeout> | null;
+  staleSeqRetries: number;
+}
+
+const KEY_SEPARATOR = "\u0000";
+
+function makeFileKey(workspaceId: string, fileId: string): string {
+  return `${workspaceId}${KEY_SEPARATOR}${fileId}`;
+}
+
+function normalizeBaseUrl(baseUrl: string | undefined): string {
+  if (!baseUrl) {
+    return "";
+  }
+  return baseUrl.endsWith("/") ? baseUrl.slice(0, -1) : baseUrl;
+}
+
+function isSuccessOutcome(
+  outcome: FileSaveOutcome,
+): outcome is "saved" | "idempotent_replay" | "semantic_noop" | "continued" {
+  return (
+    outcome === "saved" ||
+    outcome === "idempotent_replay" ||
+    outcome === "semantic_noop" ||
+    outcome === "continued"
+  );
+}
+
+/**
+ * Same-Session-OCC `SaveEngine` managing:
+ * - Stable per-tab `clientSessionId` and monotonically increasing per-file `clientSeq`
+ * - Policy-driven debounced autosave (`1000 ms` on shared devices, `2500 ms` otherwise)
+ * - Coalescing of rapid edits and in-flight serialization without self-conflicts
+ * - Deterministic handling of all 7 `FileSaveOutcome` results
+ * - Integration with `DirtyJournal`, `KeepaliveBudgetScheduler`, and `NativeHostAdapter`
+ */
+export class SaveEngine {
+  readonly clientSessionId: string;
+  readonly debounceMs: number;
+
+  private readonly baseUrl: string;
+  private readonly authClient: AuthClient;
+  private readonly dirtyJournal: DirtyJournal;
+  private readonly keepaliveScheduler: KeepaliveBudgetScheduler;
+  private readonly fetchImpl: FetchLike;
+  private readonly maxStaleSeqRetries: number;
+  private readonly nowFn: () => number;
+  private readonly onSaved: ((event: SaveSuccessEvent) => void) | undefined;
+  private readonly onConflict: ((event: SaveConflictEvent) => void) | undefined;
+  private readonly onExamLateSave: ((event: ExamLateSaveEvent) => void) | undefined;
+  private readonly onStaleSeq: ((event: SaveStaleSeqEvent) => void) | undefined;
+  private readonly onError: ((event: SaveErrorEvent) => void) | undefined;
+
+  private readonly files = new Map<string, InternalFileState>();
+  private readonly activeFlushes = new Map<string, Promise<FileSaveResponse | null>>();
+  private disposed = false;
+
+  constructor(options: SaveEngineOptions) {
+    this.baseUrl = normalizeBaseUrl(options.baseUrl);
+    this.authClient = options.authClient;
+    this.dirtyJournal = options.dirtyJournal;
+    this.keepaliveScheduler = options.keepaliveScheduler;
+    this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
+    this.clientSessionId = options.clientSessionId ?? globalThis.crypto.randomUUID();
+    this.debounceMs =
+      options.debounceMs ??
+      (options.sharedDevice
+        ? SHARED_DEVICE_AUTOSAVE_DEBOUNCE_MS
+        : PERSONAL_DEVICE_AUTOSAVE_DEBOUNCE_MS);
+    this.maxStaleSeqRetries = options.maxStaleSeqRetries ?? 3;
+    this.nowFn = options.now ?? (() => Date.now());
+    this.onSaved = options.onSaved;
+    this.onConflict = options.onConflict;
+    this.onExamLateSave = options.onExamLateSave;
+    this.onStaleSeq = options.onStaleSeq;
+    this.onError = options.onError;
+  }
+
+  /**
+   * Registers or refreshes the baseline state of a workspace file.
+   */
+  registerFile(input: RegisterFileInput): void {
+    const key = makeFileKey(input.workspaceId, input.fileId);
+    const existing = this.files.get(key);
+    if (existing !== undefined) {
+      existing.content = input.content;
+      existing.expectedVersion = input.version;
+      existing.priority = input.priority ?? existing.priority;
+      existing.dirty = false;
+      return;
+    }
+
+    this.files.set(key, {
+      workspaceId: input.workspaceId,
+      fileId: input.fileId,
+      content: input.content,
+      expectedVersion: input.version,
+      clientSeq: 0,
+      dirty: false,
+      inFlight: false,
+      pendingFlush: false,
+      priority: input.priority ?? "practice_code",
+      debounceTimer: null,
+      staleSeqRetries: 0,
+    });
+  }
+
+  /**
+   * Returns a read-only snapshot of a tracked file's save state.
+   */
+  getFileState(workspaceId: string, fileId: string): TrackedFileSnapshot | undefined {
+    const state = this.files.get(makeFileKey(workspaceId, fileId));
+    if (state === undefined) {
+      return undefined;
+    }
+    return {
+      workspaceId: state.workspaceId,
+      fileId: state.fileId,
+      content: state.content,
+      expectedVersion: state.expectedVersion,
+      clientSeq: state.clientSeq,
+      dirty: state.dirty,
+      inFlight: state.inFlight,
+      priority: state.priority,
+    };
+  }
+
+  /**
+   * Records a local edit, increments the monotonic per-file `clientSeq`, persists to the
+   * policy-driven `DirtyJournal`, and schedules (or coalesces) a debounced autosave.
+   */
+  markDirty(workspaceId: string, fileId: string, content: string): void {
+    if (this.disposed) {
+      return;
+    }
+
+    const key = makeFileKey(workspaceId, fileId);
+    let state = this.files.get(key);
+    if (state === undefined) {
+      state = {
+        workspaceId,
+        fileId,
+        content,
+        expectedVersion: 0,
+        clientSeq: 0,
+        dirty: false,
+        inFlight: false,
+        pendingFlush: false,
+        priority: "practice_code",
+        debounceTimer: null,
+        staleSeqRetries: 0,
+      };
+      this.files.set(key, state);
+    }
+
+    state.content = content;
+    state.clientSeq += 1;
+    state.dirty = true;
+    state.staleSeqRetries = 0;
+
+    void this.dirtyJournal
+      .put({
+        workspaceId,
+        fileId,
+        content,
+        expectedVersion: state.expectedVersion,
+        clientSessionId: this.clientSessionId,
+        clientSeq: state.clientSeq,
+        updatedAt: this.nowFn(),
+      })
+      .catch((error: unknown) => {
+        this.onError?.({ workspaceId, fileId, error });
+      });
+
+    if (state.inFlight) {
+      state.pendingFlush = true;
+      return;
+    }
+
+    if (state.debounceTimer !== null) {
+      clearTimeout(state.debounceTimer);
+    }
+    state.debounceTimer = setTimeout(() => {
+      state.debounceTimer = null;
+      void this.flushFile(workspaceId, fileId);
+    }, this.debounceMs);
+  }
+
+  /**
+   * Resolves a previously reported 3-way merge conflict by updating the expected server
+   * version and marking the merged content dirty for the next save.
+   */
+  resolveConflict(
+    workspaceId: string,
+    fileId: string,
+    resolvedContent: string,
+    newExpectedVersion: number,
+  ): void {
+    const key = makeFileKey(workspaceId, fileId);
+    const state = this.files.get(key);
+    if (state !== undefined) {
+      state.expectedVersion = newExpectedVersion;
+    } else {
+      this.registerFile({
+        workspaceId,
+        fileId,
+        content: resolvedContent,
+        version: newExpectedVersion,
+      });
+    }
+    this.markDirty(workspaceId, fileId, resolvedContent);
+  }
+
+  /**
+   * Immediately flushes a single dirty file via `PUT /api/v2/workspaces/:wsId/files/:fileId`.
+   */
+  async flushFile(workspaceId: string, fileId: string): Promise<FileSaveResponse | null> {
+    const key = makeFileKey(workspaceId, fileId);
+    const state = this.files.get(key);
+    if (state === undefined || !state.dirty) {
+      return null;
+    }
+
+    if (state.debounceTimer !== null) {
+      clearTimeout(state.debounceTimer);
+      state.debounceTimer = null;
+    }
+
+    if (state.inFlight) {
+      state.pendingFlush = true;
+      return this.activeFlushes.get(key) ?? null;
+    }
+
+    const promise = this.executeFlushLoop(key, state);
+    this.activeFlushes.set(key, promise);
+    try {
+      return await promise;
+    } finally {
+      if (this.activeFlushes.get(key) === promise) {
+        this.activeFlushes.delete(key);
+      }
+    }
+  }
+
+  /**
+   * Flushes all currently dirty files in parallel.
+   */
+  async flushAll(): Promise<void> {
+    const dirtyTargets: Array<{ readonly workspaceId: string; readonly fileId: string }> = [];
+    for (const state of this.files.values()) {
+      if (state.dirty) {
+        dirtyTargets.push({ workspaceId: state.workspaceId, fileId: state.fileId });
+      }
+    }
+    await Promise.all(
+      dirtyTargets.map((target) => this.flushFile(target.workspaceId, target.fileId)),
+    );
+  }
+
+  /**
+   * Builds `KeepaliveItem` payloads for all dirty files (with `isKeepalive: true`) and
+   * flushes them through the 56 KiB `KeepaliveBudgetScheduler`.
+   */
+  async flushPagehide(
+    extraItems: readonly KeepaliveItem[] = [],
+  ): Promise<KeepaliveFlushResult> {
+    const items: KeepaliveItem[] = [];
+
+    for (const state of this.files.values()) {
+      if (!state.dirty) {
+        continue;
+      }
+      if (state.debounceTimer !== null) {
+        clearTimeout(state.debounceTimer);
+        state.debounceTimer = null;
+      }
+
+      const requestBody: FileSaveRequest = {
+        content: state.content,
+        expectedVersion: state.expectedVersion,
+        clientSessionId: this.clientSessionId,
+        clientSeq: state.clientSeq,
+        isKeepalive: true,
+      };
+
+      const snapshot: NativeDirtyFileSnapshot = {
+        workspaceId: state.workspaceId,
+        fileId: state.fileId,
+        content: state.content,
+        expectedVersion: state.expectedVersion,
+        clientSessionId: this.clientSessionId,
+        clientSeq: state.clientSeq,
+      };
+
+      items.push({
+        id: makeFileKey(state.workspaceId, state.fileId),
+        url: this.buildFileUrl(state.workspaceId, state.fileId),
+        method: "PUT",
+        priority: state.priority,
+        body: JSON.stringify(requestBody),
+        headers: this.authClient.buildAuthHeaders({
+          includeCsrf: true,
+          extra: {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          },
+        }),
+        credentials: this.authClient.getCredentialsMode(),
+        nativeSnapshot: snapshot,
+      });
+    }
+
+    for (const extra of extraItems) {
+      items.push(extra);
+    }
+
+    return this.keepaliveScheduler.flushPagehide(items);
+  }
+
+  /**
+   * Synchronously collects dirty file snapshots for the native iPadOS bridge
+   * (`window.oideNative.registerDirtyCollector`).
+   */
+  collectDirtySnapshots(): readonly NativeDirtyFileSnapshot[] {
+    const snapshots: NativeDirtyFileSnapshot[] = [];
+    for (const state of this.files.values()) {
+      if (!state.dirty) {
+        continue;
+      }
+      snapshots.push({
+        workspaceId: state.workspaceId,
+        fileId: state.fileId,
+        content: state.content,
+        expectedVersion: state.expectedVersion,
+        clientSessionId: this.clientSessionId,
+        clientSeq: state.clientSeq,
+      });
+    }
+    return snapshots;
+  }
+
+  /**
+   * Applies an acknowledgement received from the native iPadOS background save manager.
+   */
+  async applyNativeSaveAck(ack: NativeSaveAckEvent): Promise<void> {
+    const state = this.files.get(makeFileKey(ack.workspaceId, ack.fileId));
+    if (state === undefined) {
+      return;
+    }
+
+    if (isSuccessOutcome(ack.outcome)) {
+      if (ack.version > state.expectedVersion) {
+        state.expectedVersion = ack.version;
+      }
+      if (!state.inFlight && !state.pendingFlush) {
+        state.dirty = false;
+        await this.dirtyJournal.delete(ack.workspaceId, ack.fileId);
+      }
+    }
+  }
+
+  /**
+   * Cancels all pending autosave debounce timers.
+   */
+  dispose(): void {
+    this.disposed = true;
+    for (const state of this.files.values()) {
+      if (state.debounceTimer !== null) {
+        clearTimeout(state.debounceTimer);
+        state.debounceTimer = null;
+      }
+    }
+  }
+
+  private buildFileUrl(workspaceId: string, fileId: string): string {
+    return `${this.baseUrl}${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(workspaceId)}/files/${encodeURIComponent(fileId)}`;
+  }
+
+  private async executeFlushLoop(
+    _key: string,
+    state: InternalFileState,
+  ): Promise<FileSaveResponse | null> {
+    let lastResponse: FileSaveResponse | null = null;
+    state.inFlight = true;
+
+    try {
+      while (!this.disposed && state.dirty) {
+        state.pendingFlush = false;
+        const sentSeq = state.clientSeq;
+        const sentContent = state.content;
+
+        const payload: FileSaveRequest = {
+          content: sentContent,
+          expectedVersion: state.expectedVersion,
+          clientSessionId: this.clientSessionId,
+          clientSeq: sentSeq,
+          isKeepalive: false,
+        };
+
+        let response: Response;
+        try {
+          response = await this.fetchImpl(
+            this.buildFileUrl(state.workspaceId, state.fileId),
+            {
+              method: "PUT",
+              headers: this.authClient.buildAuthHeaders({
+                includeCsrf: true,
+                extra: {
+                  "Content-Type": "application/json",
+                  Accept: "application/json",
+                },
+              }),
+              credentials: this.authClient.getCredentialsMode(),
+              body: JSON.stringify(payload),
+            },
+          );
+        } catch (error: unknown) {
+          this.onError?.({
+            workspaceId: state.workspaceId,
+            fileId: state.fileId,
+            error,
+          });
+          return lastResponse;
+        }
+
+        // HTTP 200 (normal), 409 (conflict / stale_client_seq), and 423 (exam frozen) can return FileSaveResponse JSON.
+        if (!response.ok && response.status !== 409 && response.status !== 423) {
+          this.onError?.({
+            workspaceId: state.workspaceId,
+            fileId: state.fileId,
+            error: new Error(`File save failed with HTTP ${response.status}`),
+          });
+          return lastResponse;
+        }
+
+        const data = (await response.json()) as FileSaveResponse;
+        lastResponse = data;
+
+        const outcome = data.outcome;
+        if (isSuccessOutcome(outcome)) {
+          state.expectedVersion = data.version;
+          state.staleSeqRetries = 0;
+
+          if (state.clientSeq === sentSeq) {
+            state.dirty = false;
+            await this.dirtyJournal.delete(state.workspaceId, state.fileId);
+          }
+
+          this.onSaved?.({
+            workspaceId: state.workspaceId,
+            fileId: state.fileId,
+            outcome,
+            version: data.version,
+            contentSha256: data.contentSha256,
+            showcaseOptOut: data.showcaseOptOut,
+          });
+
+          if (state.clientSeq === sentSeq && !state.pendingFlush) {
+            break;
+          }
+          continue;
+        }
+
+        if (outcome === "stale_client_seq") {
+          state.expectedVersion = Math.max(state.expectedVersion, data.version);
+          this.onStaleSeq?.({
+            workspaceId: state.workspaceId,
+            fileId: state.fileId,
+            sentSeq,
+            serverVersion: data.version,
+          });
+
+          state.staleSeqRetries += 1;
+          if (state.staleSeqRetries > this.maxStaleSeqRetries) {
+            break;
+          }
+
+          // Ensure the re-sync flush uses a strictly newer monotonic clientSeq.
+          if (state.clientSeq <= sentSeq) {
+            state.clientSeq = sentSeq + 1;
+          }
+          continue;
+        }
+
+        if (outcome === "conflict") {
+          // Preserve user's local draft untouched; stop flushing until UI resolves conflict.
+          this.onConflict?.({
+            workspaceId: state.workspaceId,
+            fileId: state.fileId,
+            localContent: state.content,
+            serverContent: data.serverContent,
+            serverVersion: data.serverVersion ?? data.version,
+            conflictBackupArtifactId: data.conflictBackupArtifactId,
+          });
+          break;
+        }
+
+        if (outcome === "exam_late_save") {
+          // Preserve local text without losing it; notify UI that exam is frozen.
+          this.onExamLateSave?.({
+            workspaceId: state.workspaceId,
+            fileId: state.fileId,
+            localContent: state.content,
+            serverVersion: data.version,
+            contentSha256: data.contentSha256,
+          });
+          break;
+        }
+
+        break;
+      }
+    } finally {
+      state.inFlight = false;
+    }
+
+    return lastResponse;
+  }
+}
