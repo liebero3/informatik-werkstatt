@@ -177,7 +177,7 @@ export function HelpQueuePanel({
         <div class="oide-ctrl-toolbar">
           <select
             aria-label="Kurs für Live-Hilfe"
-            class="oide-select oide-ctrl-select"
+            class="oide-select oide-ctrl-select oide-ctrl-touch-select"
             value={selectedCourseId}
             onChange={(e) => onSelectCourse(e.currentTarget.value)}
           >
@@ -302,7 +302,7 @@ export function HelpQueuePanel({
                       href={`/app/workspace/${encodeURIComponent(entry.workspaceId)}?collab=help`}
                       target="_blank"
                       rel="noopener noreferrer"
-                      class="oide-btn"
+                      class="oide-btn oide-ctrl-touch-btn oide-ctrl-link-btn"
                     >
                       Live mitarbeiten
                     </a>
@@ -310,7 +310,7 @@ export function HelpQueuePanel({
                   {!isClaimed ? (
                     <button
                       type="button"
-                      class="oide-btn oide-btn--primary"
+                      class="oide-btn oide-btn--primary oide-ctrl-touch-btn"
                       disabled={busyId === entry.id}
                       onClick={() => void handleUpdateStatus(entry.id, "claimed")}
                     >
@@ -319,7 +319,7 @@ export function HelpQueuePanel({
                   ) : null}
                   <button
                     type="button"
-                    class="oide-btn"
+                    class="oide-btn oide-ctrl-touch-btn"
                     disabled={busyId === entry.id}
                     onClick={() => void handleUpdateStatus(entry.id, "resolved")}
                   >

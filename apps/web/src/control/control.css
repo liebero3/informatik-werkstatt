@@ -802,6 +802,14 @@
     background: var(--oide-surface-subtle);
   }
 
+  .oide-ctrl-tablist {
+    display: flex;
+    align-items: stretch;
+    gap: 4px;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
   .oide-ctrl-nav-tab {
     flex: 1 1 0;
     min-width: 0;
@@ -815,6 +823,23 @@
     font-size: 13px;
     font-weight: 600;
     white-space: nowrap;
+    overflow: hidden;
+  }
+
+  .oide-ctrl-nav-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .oide-ctrl-nav-caret {
+    flex-shrink: 0;
+  }
+
+  .oide-ctrl-more-btn {
+    flex: 0 1 auto;
+    max-width: 44%;
   }
 
   .oide-ctrl-more-btn--active {

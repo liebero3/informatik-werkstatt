@@ -577,5 +577,40 @@ describe("Courses, Assignments, Baseline Git Ref & Anonymous /beamer API", () =>
     });
     expect(blockedSecondaryRes.statusCode).toBe(403);
     expect(blockedSecondaryRes.json().code).toBe("opt_out_enforced");
+
+    // Assignment-scoped beamer session rejects staging a workspace from a different assignment in the same course (404).
+    const otherAssign = (
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${course.id}/assignments`,
+        headers: { host: "localhost", authorization: `Bearer ${teacherToken}` },
+        payload: {
+          slug: "dual/other-task",
+          title: "Andere Aufgabe",
+          moduleKind: "python",
+          starterFiles: [{ path: "other.py", content: "print(1)\n" }],
+        },
+      })
+    ).json() as { id: string };
+
+    const wsOtherAssign = (
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/assignments/${otherAssign.id}/open`,
+        headers: { host: "localhost", authorization: `Bearer ${s1.accessToken}` },
+      })
+    ).json() as { id: string };
+
+    const wrongScopeRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/beamer/stage",
+      headers: { host: "localhost", authorization: `Bearer ${teacherToken}` },
+      payload: {
+        beamerToken: beamerSession.token,
+        workspaceId: wsOtherAssign.id,
+      },
+    });
+    expect(wrongScopeRes.statusCode).toBe(404);
+    expect(wrongScopeRes.json().code).toBe("workspace_not_found");
   });
 });

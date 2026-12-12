@@ -484,17 +484,27 @@ export function registerBeamerRoutes(
       const ws = dbManager.read((db) => {
         return db
           .prepare(
-            "SELECT id, course_id, showcase_opt_out FROM workspaces WHERE id = ?",
+            "SELECT id, course_id, assignment_id, showcase_opt_out FROM workspaces WHERE id = ?",
           )
           .get(wsId) as
-          | { id: number; course_id: number | null; showcase_opt_out: number }
+          | {
+              id: number;
+              course_id: number | null;
+              assignment_id: number | null;
+              showcase_opt_out: number;
+            }
           | undefined;
       });
 
-      if (ws === undefined || ws.course_id !== beamerCtx.courseId) {
+      if (
+        ws === undefined ||
+        ws.course_id !== beamerCtx.courseId ||
+        (beamerCtx.assignmentId !== null &&
+          ws.assignment_id !== beamerCtx.assignmentId)
+      ) {
         return reply.code(404).send({
           code: "workspace_not_found",
-          message: "Workspace not found in beamer session course",
+          message: "Workspace not found in beamer session scope",
         });
       }
 
@@ -519,19 +529,26 @@ export function registerBeamerRoutes(
         const secondaryWs = dbManager.read((db) => {
           return db
             .prepare(
-              "SELECT id, course_id, showcase_opt_out FROM workspaces WHERE id = ?",
+              "SELECT id, course_id, assignment_id, showcase_opt_out FROM workspaces WHERE id = ?",
             )
             .get(secondaryWsId) as
-            | { id: number; course_id: number | null; showcase_opt_out: number }
+            | {
+                id: number;
+                course_id: number | null;
+                assignment_id: number | null;
+                showcase_opt_out: number;
+              }
             | undefined;
         });
         if (
           secondaryWs === undefined ||
-          secondaryWs.course_id !== beamerCtx.courseId
+          secondaryWs.course_id !== beamerCtx.courseId ||
+          (beamerCtx.assignmentId !== null &&
+            secondaryWs.assignment_id !== beamerCtx.assignmentId)
         ) {
           return reply.code(404).send({
             code: "workspace_not_found",
-            message: "Secondary workspace not found in beamer session course",
+            message: "Secondary workspace not found in beamer session scope",
           });
         }
         if (secondaryWs.showcase_opt_out === 1) {

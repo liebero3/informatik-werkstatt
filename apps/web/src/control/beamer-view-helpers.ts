@@ -213,14 +213,25 @@ export function resolveBeamerCompareLayout(
 
 function buildFrozenSnapshotMap(
   workspaces: readonly BeamerWorkspaceView[],
+  existingFrozen: Readonly<Record<string, BeamerWorkspaceView>>,
   primarySlotId: string | null,
   secondarySlotId: string | null,
 ): Record<string, BeamerWorkspaceView> {
-  const map: Record<string, BeamerWorkspaceView> = {};
+  const allowedBySlot = new Map<string, BeamerWorkspaceView>();
   for (const ws of workspaces) {
-    if (ws.slotId === primarySlotId || ws.slotId === secondarySlotId) {
-      map[ws.slotId] = ws;
+    allowedBySlot.set(ws.slotId, ws);
+  }
+  const map: Record<string, BeamerWorkspaceView> = {};
+  for (const slotId of [primarySlotId, secondarySlotId]) {
+    if (slotId === null) {
+      continue;
     }
+    const live = allowedBySlot.get(slotId);
+    if (live === undefined) {
+      continue;
+    }
+    // Preserve existing frozen snapshot while paused if still permitted by server.
+    map[slotId] = existingFrozen[slotId] ?? live;
   }
   return map;
 }
@@ -252,6 +263,7 @@ export function applyBeamerSnapshotEvent(
   const nextFrozenBySlotId = nextPaused
     ? buildFrozenSnapshotMap(
         state.workspaces,
+        state.frozenBySlotId,
         nextPrimarySlotId,
         nextSecondarySlotId,
       )
@@ -497,4 +509,51 @@ export function resolveDisplayedWorkspace(
     return state.frozenBySlotId[slotId] ?? live;
   }
   return live;
+}
+
+/**
+ * Immediately clears all workspaces, frozen snapshots, and staged slots when
+ * authentication/authorization fails (HTTP 401/403) or when a teacher logs out.
+ */
+export function clearBeamerProjectionState(
+  statusMessage: string,
+): BeamerProjectionState {
+  return createInitialBeamerProjectionState(statusMessage);
+}
+
+/**
+ * Monotonic request sequence + AbortController guard preventing stale HTTP
+ * responses from resurrecting revoked solutions after `beamer.optout`, logout,
+ * or a newer fetch.
+ */
+export interface BeamerFetchGuard {
+  beginFetch(): { readonly seq: number; readonly signal: AbortSignal };
+  isCurrent(seq: number): boolean;
+  invalidate(): void;
+}
+
+export function createBeamerFetchGuard(): BeamerFetchGuard {
+  let currentSeq = 0;
+  let activeController: AbortController | null = null;
+
+  const invalidate = () => {
+    currentSeq += 1;
+    if (activeController !== null) {
+      activeController.abort();
+      activeController = null;
+    }
+  };
+
+  return {
+    beginFetch() {
+      invalidate();
+      const controller = new AbortController();
+      activeController = controller;
+      return { seq: currentSeq, signal: controller.signal };
+    },
+    isCurrent(seq: number) {
+      return seq === currentSeq;
+    },
+    invalidate,
+  };
 }

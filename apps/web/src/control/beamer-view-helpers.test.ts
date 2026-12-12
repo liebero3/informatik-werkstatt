@@ -3,6 +3,8 @@ import type { BeamerWorkspaceView } from "@oide/contracts";
 import {
   applyBeamerOptOutEvent,
   applyBeamerSnapshotEvent,
+  clearBeamerProjectionState,
+  createBeamerFetchGuard,
   createInitialBeamerProjectionState,
   formatHighlightLinesInput,
   parseHighlightLinesInput,
@@ -139,5 +141,62 @@ describe("Beamer Projection, Excerpt, Dual-Compare & Express Opt-Out Helpers (#1
     expect(
       resolveDisplayedWorkspace(state, state.primarySlotId)?.files[0]?.content,
     ).toBe("public_b_frozen");
+  });
+
+  it("preserves frozen code when teacher adjusts excerpt or highlights while paused", () => {
+    const wsAInitial = makeWorkspace("slot-10", "Lösung A", "v1_line1\nv1_line2");
+    const wsALater = makeWorkspace("slot-10", "Lösung A", "v2_line1\nv2_line2");
+
+    let state = createInitialBeamerProjectionState();
+    state = reconcileBeamerWorkspaces(state, [wsAInitial]);
+    state = applyBeamerSnapshotEvent(state, {
+      type: "beamer.snapshot",
+      courseId: "1",
+      slotId: "slot-10",
+      anonymousLabel: "Lösung A",
+      paused: true,
+      updatedAt: "2026-12-12T10:01:00.000Z",
+    });
+
+    // Live workspace updates in background, teacher changes only highlights while still paused.
+    state = reconcileBeamerWorkspaces(state, [wsALater]);
+    state = applyBeamerSnapshotEvent(state, {
+      type: "beamer.snapshot",
+      courseId: "1",
+      slotId: "slot-10",
+      anonymousLabel: "Lösung A",
+      paused: true,
+      highlightLines: [2],
+      updatedAt: "2026-12-12T10:02:00.000Z",
+    });
+
+    expect(
+      resolveDisplayedWorkspace(state, "slot-10")?.files[0]?.content,
+    ).toBe("v1_line1\nv1_line2");
+    expect(state.primaryOptions.highlightLines).toEqual([2]);
+  });
+
+  it("prevents stale HTTP fetches from resurrecting revoked solutions after opt-out and clears state on 401/403 or logout", () => {
+    const guard = createBeamerFetchGuard();
+    const staleFetch = guard.beginFetch();
+    expect(guard.isCurrent(staleFetch.seq)).toBe(true);
+    expect(staleFetch.signal.aborted).toBe(false);
+
+    // Opt-out arrives while staleFetch is still in flight -> invalidates & aborts staleFetch.
+    guard.invalidate();
+    expect(staleFetch.signal.aborted).toBe(true);
+    expect(guard.isCurrent(staleFetch.seq)).toBe(false);
+
+    const freshFetch = guard.beginFetch();
+    expect(guard.isCurrent(freshFetch.seq)).toBe(true);
+    expect(guard.isCurrent(staleFetch.seq)).toBe(false);
+
+    // 401/403 or logout completely wipes all workspaces, frozen snapshots, and staged slots.
+    const cleared = clearBeamerProjectionState("Sitzung abgelaufen.");
+    expect(cleared.workspaces).toEqual([]);
+    expect(cleared.frozenBySlotId).toEqual({});
+    expect(cleared.primarySlotId).toBeNull();
+    expect(cleared.secondarySlotId).toBeNull();
+    expect(cleared.statusMessage).toBe("Sitzung abgelaufen.");
   });
 });

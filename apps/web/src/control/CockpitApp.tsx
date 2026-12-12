@@ -28,6 +28,8 @@ import {
 import { buildBeamerUrl } from "./beamer-hash.js";
 import {
   applyBeamerOptOutEvent,
+  clearBeamerProjectionState,
+  createBeamerFetchGuard,
   createInitialBeamerProjectionState,
   formatHighlightLinesInput,
   parseHighlightLinesInput,
@@ -35,6 +37,7 @@ import {
   resolveDisplayedWorkspace,
   type BeamerActivePane,
   type BeamerCompareMode,
+  type BeamerFetchGuard,
   type BeamerFontScale,
   type BeamerProjectionState,
 } from "./beamer-view-helpers.js";
@@ -182,6 +185,14 @@ export function CockpitApp() {
     useState<BeamerProjectionState>(() =>
       createInitialBeamerProjectionState("Noch keine Lösung ausgewählt."),
     );
+  const beamerPreviewGuardRef = useRef<BeamerFetchGuard | null>(null);
+  if (beamerPreviewGuardRef.current === null) {
+    beamerPreviewGuardRef.current = createBeamerFetchGuard();
+  }
+  const beamerCandidatesGuardRef = useRef<BeamerFetchGuard | null>(null);
+  if (beamerCandidatesGuardRef.current === null) {
+    beamerCandidatesGuardRef.current = createBeamerFetchGuard();
+  }
   const [primaryWorkspaceId, setPrimaryWorkspaceId] = useState<string>("");
   const [secondaryWorkspaceId, setSecondaryWorkspaceId] = useState<string>("");
   const [compareMode, setCompareMode] = useState<BeamerCompareMode>("split");
@@ -221,15 +232,18 @@ export function CockpitApp() {
     if (!moreMenuOpen) {
       return;
     }
-    const dialog = moreDialogRef.current;
-    const focusables = dialog
-      ? Array.from(
-          dialog.querySelectorAll<HTMLElement>(
-            'button:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
-          ),
-        )
-      : [];
-    focusables[0]?.focus();
+    const getFocusables = (): HTMLElement[] => {
+      const dialog = moreDialogRef.current;
+      if (dialog === null) {
+        return [];
+      }
+      return Array.from(
+        dialog.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+        ),
+      );
+    };
+    getFocusables()[0]?.focus();
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
@@ -238,13 +252,22 @@ export function CockpitApp() {
         moreButtonRef.current?.focus();
         return;
       }
-      if (event.key === "Tab" && focusables.length > 0) {
+      if (event.key === "Tab") {
+        const dialog = moreDialogRef.current;
+        const focusables = getFocusables();
+        if (dialog === null || focusables.length === 0) {
+          return;
+        }
         const first = focusables[0]!;
         const last = focusables[focusables.length - 1]!;
-        if (event.shiftKey && document.activeElement === first) {
+        const active = document.activeElement;
+        if (!dialog.contains(active)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+        } else if (event.shiftKey && active === first) {
           event.preventDefault();
           last.focus();
-        } else if (!event.shiftKey && document.activeElement === last) {
+        } else if (!event.shiftKey && active === last) {
           event.preventDefault();
           first.focus();
         }
@@ -356,40 +379,106 @@ export function CockpitApp() {
     setBugClusters((await res.json()) as BugClusterSummary[]);
   }, [apiFetch]);
 
+  const resetBeamerState = useCallback(() => {
+    beamerPreviewGuardRef.current?.invalidate();
+    beamerCandidatesGuardRef.current?.invalidate();
+    setActiveBeamer(null);
+    setBeamerCandidates([]);
+    setBeamerPreviewState(
+      clearBeamerProjectionState("Noch keine Lösung ausgewählt."),
+    );
+    setPrimaryWorkspaceId("");
+    setSecondaryWorkspaceId("");
+    setExcerptStartText("");
+    setExcerptEndText("");
+    setHighlightText("");
+    setSecondaryExcerptStartText("");
+    setSecondaryExcerptEndText("");
+    setSecondaryHighlightText("");
+    setPaused(false);
+  }, []);
+
   const loadBeamerWorkspacesPreview = useCallback(
     async (beamerToken: string) => {
-      const res = await fetch(`${OIDE_API_PREFIX}/beamer/workspaces`, {
-        method: "GET",
-        headers: {
-          Authorization: `Bearer ${beamerToken}`,
-          Accept: "application/json",
-        },
-        credentials: "omit",
-      });
+      const guard = beamerPreviewGuardRef.current!;
+      const { seq, signal } = guard.beginFetch();
+      let res: Response;
+      try {
+        res = await fetch(`${OIDE_API_PREFIX}/beamer/workspaces`, {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${beamerToken}`,
+            Accept: "application/json",
+          },
+          credentials: "omit",
+          signal,
+        });
+      } catch (err: unknown) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
+        return;
+      }
+      if (!guard.isCurrent(seq)) {
+        return;
+      }
+      if (res.status === 401 || res.status === 403) {
+        resetBeamerState();
+        setErrorMsg(
+          "Beamer-Sitzung abgelaufen oder nicht mehr berechtigt. Bitte neu starten.",
+        );
+        return;
+      }
       if (!res.ok) {
         return;
       }
       const list = (await res.json()) as BeamerWorkspaceView[];
+      if (!guard.isCurrent(seq)) {
+        return;
+      }
       setBeamerPreviewState((prev) => reconcileBeamerWorkspaces(prev, list));
     },
-    [],
+    [resetBeamerState],
   );
 
   const loadBeamerCandidates = useCallback(
     async (courseId: string, assignmentId: string, beamerToken?: string) => {
+      const guard = beamerCandidatesGuardRef.current!;
+      const { seq, signal } = guard.beginFetch();
       const qs =
         assignmentId.length > 0
           ? `?assignmentId=${encodeURIComponent(assignmentId)}`
           : "";
-      const res = await apiFetch(
-        `${OIDE_API_PREFIX}/courses/${encodeURIComponent(courseId)}/beamer-candidates${qs}`,
-      );
+      let res: Response;
+      try {
+        res = await apiFetch(
+          `${OIDE_API_PREFIX}/courses/${encodeURIComponent(courseId)}/beamer-candidates${qs}`,
+          { signal },
+        );
+      } catch (err: unknown) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
+        throw err;
+      }
+      if (!guard.isCurrent(seq)) {
+        return;
+      }
+      if (res.status === 401 || res.status === 403) {
+        resetBeamerState();
+        throw new Error(
+          `Beamer-Zugriff nicht mehr berechtigt (HTTP ${res.status})`,
+        );
+      }
       if (!res.ok) {
         throw new Error(
           `Beamer-Kandidaten konnten nicht geladen werden (HTTP ${res.status})`,
         );
       }
       const list = (await res.json()) as BeamerCandidate[];
+      if (!guard.isCurrent(seq)) {
+        return;
+      }
       setBeamerCandidates(list);
       setPrimaryWorkspaceId((prev) =>
         prev.length > 0 && list.some((c) => c.workspaceId === prev)
@@ -403,7 +492,7 @@ export function CockpitApp() {
         await loadBeamerWorkspacesPreview(beamerToken);
       }
     },
-    [apiFetch, loadBeamerWorkspacesPreview],
+    [apiFetch, loadBeamerWorkspacesPreview, resetBeamerState],
   );
 
   // Subscribe to the active Beamer SSE stream so student opt-outs immediately purge
@@ -435,16 +524,25 @@ export function CockpitApp() {
           return;
         }
         if (event.type === "beamer.optout" && event.optedOut) {
+          // Invalidate any in-flight stale fetches immediately before purging RAM.
+          beamerPreviewGuardRef.current?.invalidate();
+          beamerCandidatesGuardRef.current?.invalidate();
           setBeamerPreviewState((prev) => applyBeamerOptOutEvent(prev, event));
-          setBeamerCandidates((prev) =>
-            prev.filter((c) => c.workspaceId !== event.workspaceId),
-          );
-          setPrimaryWorkspaceId((prev) =>
-            prev === event.workspaceId ? "" : prev,
-          );
-          setSecondaryWorkspaceId((prev) =>
-            prev === event.workspaceId ? "" : prev,
-          );
+          setBeamerCandidates((prev) => {
+            const remaining = prev.filter(
+              (c) => c.workspaceId !== event.workspaceId,
+            );
+            setPrimaryWorkspaceId((curPrimary) => {
+              if (curPrimary !== event.workspaceId) {
+                return curPrimary;
+              }
+              return remaining[0]?.workspaceId ?? "";
+            });
+            setSecondaryWorkspaceId((curSecondary) =>
+              curSecondary === event.workspaceId ? "" : curSecondary,
+            );
+            return remaining;
+          });
           setNotice("Eine Lösung wurde zurückgezogen und sofort entfernt.");
           void loadBeamerWorkspacesPreview(token).catch(() => {});
         }
@@ -454,6 +552,8 @@ export function CockpitApp() {
     sseClient.connect();
     return () => {
       cancelled = true;
+      beamerPreviewGuardRef.current?.invalidate();
+      beamerCandidatesGuardRef.current?.invalidate();
       void sseClient.disconnect();
     };
   }, [activeBeamer, loadBeamerCandidates, loadBeamerWorkspacesPreview]);
@@ -461,9 +561,12 @@ export function CockpitApp() {
   useEffect(() => {
     if (principal === null) {
       setCourses([]);
+      setSelectedCourseId("");
       setAssignments([]);
+      setSelectedAssignmentId("");
       setBugClusters([]);
       setOpenHelpCount(0);
+      resetBeamerState();
       return;
     }
     void loadCourses().catch((err: unknown) => {
@@ -471,7 +574,7 @@ export function CockpitApp() {
         err instanceof Error ? err.message : "Fehler beim Laden der Kurse",
       );
     });
-  }, [loadCourses, principal]);
+  }, [loadCourses, principal, resetBeamerState]);
 
   useEffect(() => {
     if (principal === null || selectedCourseId.length === 0) {
@@ -933,6 +1036,7 @@ export function CockpitApp() {
                   type="button"
                   class="oide-btn oide-btn--compact"
                   onClick={() => {
+                    resetBeamerState();
                     void authClient.logout();
                     setNotice("Abgemeldet.");
                   }}
@@ -1013,28 +1117,32 @@ export function CockpitApp() {
           ) : (
             <>
               <nav aria-label="Cockpit-Bereiche" class="oide-ctrl-nav">
-                <div role="tablist" class="oide-ctrl-nav-bar">
-                  {primaryNavItems.map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={tab === item.id}
-                      class="oide-tab oide-ctrl-nav-tab"
-                      onClick={() => handleSelectTab(item.id)}
-                    >
-                      {renderTabIcon(item.id)}
-                      <span>{item.shortLabel}</span>
-                      {item.id === "help" && openHelpCount > 0 ? (
-                        <span
-                          class="oide-ctrl-count-pill"
-                          aria-label={`${openHelpCount} offene Hilferufe`}
-                        >
-                          {openHelpCount}
+                <div class="oide-ctrl-nav-bar">
+                  <div role="tablist" class="oide-ctrl-tablist">
+                    {primaryNavItems.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={tab === item.id}
+                        class="oide-tab oide-ctrl-nav-tab"
+                        onClick={() => handleSelectTab(item.id)}
+                      >
+                        {renderTabIcon(item.id)}
+                        <span class="oide-ctrl-nav-label">
+                          {item.shortLabel}
                         </span>
-                      ) : null}
-                    </button>
-                  ))}
+                        {item.id === "help" && openHelpCount > 0 ? (
+                          <span
+                            class="oide-ctrl-count-pill"
+                            aria-label={`${openHelpCount} offene Hilferufe`}
+                          >
+                            {openHelpCount}
+                          </span>
+                        ) : null}
+                      </button>
+                    ))}
+                  </div>
 
                   {overflowNavItems.length > 0 ? (
                     <button
@@ -1049,12 +1157,39 @@ export function CockpitApp() {
                       }
                       onClick={() => setMoreMenuOpen((open) => !open)}
                     >
-                      <span>{moreSummary.label}</span>
-                      <span aria-hidden="true">▾</span>
+                      <span class="oide-ctrl-nav-label">
+                        {moreSummary.label}
+                      </span>
+                      <span aria-hidden="true" class="oide-ctrl-nav-caret">
+                        ▾
+                      </span>
                     </button>
                   ) : null}
                 </div>
               </nav>
+
+              {assignmentSelection.warningMessage !== null ? (
+                <div
+                  role="status"
+                  class="oide-ctrl-banner oide-ctrl-banner--warning"
+                >
+                  <div
+                    class="oide-ctrl-row"
+                    style={{ justifyContent: "space-between", width: "100%" }}
+                  >
+                    <span>{assignmentSelection.warningMessage}</span>
+                    {tab !== "lesson" ? (
+                      <button
+                        type="button"
+                        class="oide-btn oide-ctrl-touch-btn"
+                        onClick={() => handleSelectTab("lesson")}
+                      >
+                        Aufgabe wählen
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
 
               {moreMenuOpen ? (
                 <div
@@ -1221,6 +1356,8 @@ export function CockpitApp() {
                           >
                             {assignments.length === 0 ? (
                               <option value="">Keine Aufgabe im Kurs</option>
+                            ) : activeAssignmentId.length === 0 ? (
+                              <option value="">Bitte Aufgabe wählen…</option>
                             ) : null}
                             {assignments.map((a) => (
                               <option key={a.id} value={a.id}>
@@ -1231,15 +1368,6 @@ export function CockpitApp() {
                         </label>
                       </div>
                     </div>
-
-                    {assignmentSelection.warningMessage !== null ? (
-                      <div
-                        role="status"
-                        class="oide-ctrl-banner oide-ctrl-banner--warning"
-                      >
-                        <span>{assignmentSelection.warningMessage}</span>
-                      </div>
-                    ) : null}
 
                     {/* Direct classroom actions for IDE, Hilfe, Beamer */}
                     <div class="oide-ctrl-action-row">
@@ -1697,6 +1825,7 @@ export function CockpitApp() {
                                     }
                                   }}
                                 >
+                                  <option value="">Bitte Lösung wählen…</option>
                                   {beamerCandidates.map((c) => (
                                     <option
                                       key={c.workspaceId}

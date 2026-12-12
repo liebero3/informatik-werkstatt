@@ -14,11 +14,14 @@ import {
 import {
   applyBeamerOptOutEvent,
   applyBeamerSnapshotEvent,
+  clearBeamerProjectionState,
+  createBeamerFetchGuard,
   createInitialBeamerProjectionState,
   reconcileBeamerWorkspaces,
   resolveBeamerCompareLayout,
   resolveDisplayedWorkspace,
   type BeamerActivePane,
+  type BeamerFetchGuard,
   type BeamerProjectionState,
 } from "./beamer-view-helpers.js";
 import { BeamerSolutionView } from "./BeamerSolutionView.js";
@@ -49,6 +52,10 @@ export function BeamerApp() {
     useState<boolean>(false);
 
   const credentialsRef = useRef<BeamerFragmentCredentials | null>(null);
+  const fetchGuardRef = useRef<BeamerFetchGuard | null>(null);
+  if (fetchGuardRef.current === null) {
+    fetchGuardRef.current = createBeamerFetchGuard();
+  }
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", "hc-light");
@@ -85,19 +92,44 @@ export function BeamerApp() {
   }, []);
 
   const fetchWorkspaces = useCallback(
-    async (token: string): Promise<BeamerWorkspaceView[]> => {
-      const response = await fetch(`${OIDE_API_PREFIX}/beamer/workspaces`, {
-        method: "GET",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: "application/json",
-        },
-        credentials: "omit",
-      });
+    async (token: string): Promise<BeamerWorkspaceView[] | null> => {
+      const guard = fetchGuardRef.current!;
+      const { seq, signal } = guard.beginFetch();
+      let response: Response;
+      try {
+        response = await fetch(`${OIDE_API_PREFIX}/beamer/workspaces`, {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/json",
+          },
+          credentials: "omit",
+          signal,
+        });
+      } catch (err: unknown) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return null;
+        }
+        throw err;
+      }
+      if (!guard.isCurrent(seq)) {
+        return null;
+      }
+      if (response.status === 401 || response.status === 403) {
+        setProjection(
+          clearBeamerProjectionState(
+            "Beamer-Sitzung abgelaufen oder nicht mehr berechtigt. Bitte neu über das Cockpit koppeln.",
+          ),
+        );
+        return null;
+      }
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}`);
       }
       const list = (await response.json()) as BeamerWorkspaceView[];
+      if (!guard.isCurrent(seq)) {
+        return null;
+      }
       setProjection((prev) => reconcileBeamerWorkspaces(prev, list));
       return list;
     },
@@ -151,7 +183,8 @@ export function BeamerApp() {
           return;
         }
         if (event.type === "beamer.optout" && event.optedOut) {
-          // Immediate RAM purge (< 200 ms express opt-out guarantee), even while paused.
+          // Immediately invalidate any in-flight stale fetch and purge from RAM (< 200 ms guarantee).
+          fetchGuardRef.current?.invalidate();
           setProjection((prev) => applyBeamerOptOutEvent(prev, event));
           void fetchWorkspaces(credentials.token).catch(() => {});
         }
@@ -162,6 +195,7 @@ export function BeamerApp() {
 
     return () => {
       cancelled = true;
+      fetchGuardRef.current?.invalidate();
       void sseClient.disconnect();
     };
   }, [credentials, fetchWorkspaces]);
