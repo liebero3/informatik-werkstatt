@@ -14,7 +14,11 @@ import {
   type VmTrap,
 } from "../vm/index.js";
 import { compileToBytecode, type CompiledJavaArtifact } from "./compiler.js";
-import { createJavaHostRuntime, type StageTurtlePort } from "./host-runtime.js";
+import {
+  createJavaHostRuntime,
+  type JavaDatabasePort,
+  type StageTurtlePort,
+} from "./host-runtime.js";
 
 export interface CompileAndRunOptions {
   readonly compilationMode?: CompilationUnitMode;
@@ -30,6 +34,8 @@ export interface CompileAndRunOptions {
   readonly deltaRingCapacity?: number;
   /** Optional StageTurtlePort for Java `Turtle` graphics output. */
   readonly turtlePort?: StageTurtlePort;
+  /** Optional JavaDatabasePort for NRW Q2 `DatabaseConnector` / `QueryResult`. */
+  readonly databasePort?: JavaDatabasePort;
 }
 
 export type JavaExecutionExitStatus = "ok" | "compile_error" | "trap" | "step_limit";
@@ -92,7 +98,10 @@ export function compileAndRunJava(
   const runtime = createJavaHostRuntime(
     artifact.stringLiterals,
     artifact.classNamesById,
-    options.turtlePort !== undefined ? { turtlePort: options.turtlePort } : {},
+    {
+      ...(options.turtlePort !== undefined ? { turtlePort: options.turtlePort } : {}),
+      ...(options.databasePort !== undefined ? { databasePort: options.databasePort } : {}),
+    },
   );
   const vm = new RegisterVm(artifact.program, {
     hostFunctions: runtime.hostFunctions,

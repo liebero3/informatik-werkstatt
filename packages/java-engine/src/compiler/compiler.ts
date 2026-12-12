@@ -20,6 +20,7 @@ import {
   binaryNumericPromotion,
   isAssignable,
   isBooleanType,
+  isIntegerType,
   isIntegralType,
   isNumericType,
   isStringType,
@@ -51,6 +52,7 @@ import {
 } from "../syntax/index.js";
 import {
   HostId,
+  INTEGER_CLASS_ID,
   STATICS_CLASS_ID,
   STRING_CLASS_ID,
   type HostIdValue,
@@ -397,6 +399,13 @@ class JavaBytecodeCompiler {
     this.classFieldNamesById.push(
       this.staticFieldsOrdered.map((f) => `${f.className}.${f.name}`),
     );
+
+    const intId = this.pb.addClass("Integer", [FieldKind.INT]);
+    if (intId !== INTEGER_CLASS_ID) {
+      throw new Error("Expected Integer classId 2");
+    }
+    this.classNamesById.push("Integer");
+    this.classFieldNamesById.push(["value"]);
 
     // 2. Register user classes in topological inheritance order (superclass before subclass)
     const orderedClasses = this.topologicalSortClasses();
@@ -1903,6 +1912,76 @@ class JavaBytecodeCompiler {
       return;
     }
 
+    // OideInternal.throwIndexOutOfBounds(String msg)
+    if (sym.builtin === "OideInternal.throwIndexOutOfBounds") {
+      const msgReg = regs.allocTemp();
+      this.compileExpression(fb, regs, argNodes[0]!, msgReg);
+      const win = regs.allocWindow(1);
+      fb.emitABC(OpCode.MOV, win, msgReg, 0);
+      fb.emitABC(OpCode.CALL_HOST, win, 1, HostId.TRAP_INDEX_OUT_OF_BOUNDS);
+      regs.restoreTop(saved);
+      return;
+    }
+
+    // OideInternal.hashCode(Object obj)
+    if (sym.builtin === "OideInternal.hashCode") {
+      const objReg = regs.allocTemp();
+      const at = this.compileExpression(fb, regs, argNodes[0]!, objReg);
+      this.emitConvert(fb, regs, objReg, objReg, at, sym.argTypes[0] ?? at);
+      const win = regs.allocWindow(1);
+      fb.emitABC(OpCode.MOV, win, objReg, 0);
+      fb.emitABC(OpCode.CALL_HOST, win, 1, HostId.OBJ_HASH_CODE);
+      fb.emitABC(OpCode.MOV, dst, win, 0);
+      regs.restoreTop(saved);
+      return;
+    }
+
+    // Integer.intValue() instance method
+    if (sym.builtin === "Integer.intValue") {
+      const recvNode = callee.children()[0]!;
+      const recvReg = regs.allocTemp();
+      this.compileExpression(fb, regs, recvNode, recvReg);
+      const win = regs.allocWindow(1);
+      fb.emitABC(OpCode.MOV, win, recvReg, 0);
+      fb.emitABC(OpCode.CALL_HOST, win, 1, HostId.UNBOX_INT);
+      fb.emitABC(OpCode.MOV, dst, win, 0);
+      regs.restoreTop(saved);
+      return;
+    }
+
+    // OideDb.* leaf host intrinsics
+    if (sym.builtin.startsWith("OideDb.")) {
+      const argTemps: number[] = [];
+      for (let i = 0; i < argNodes.length; i++) {
+        const t = regs.allocTemp();
+        const at = this.compileExpression(fb, regs, argNodes[i]!, t);
+        const pt = sym.argTypes[i] ?? at;
+        this.emitConvert(fb, regs, t, t, at, pt);
+        argTemps.push(t);
+      }
+      const win = regs.allocWindow(Math.max(1, argTemps.length));
+      for (let i = 0; i < argTemps.length; i++) {
+        fb.emitABC(OpCode.MOV, win + i, argTemps[i]!, 0);
+      }
+      const dbHostMap: Record<string, HostIdValue> = {
+        "OideDb.execute": HostId.DB_EXECUTE,
+        "OideDb.getErrorMessage": HostId.DB_GET_ERROR,
+        "OideDb.getRowCount": HostId.DB_GET_ROW_COUNT,
+        "OideDb.getColumnCount": HostId.DB_GET_COL_COUNT,
+        "OideDb.getColumnName": HostId.DB_GET_COL_NAME,
+        "OideDb.getColumnType": HostId.DB_GET_COL_TYPE,
+        "OideDb.getCell": HostId.DB_GET_CELL,
+        "OideDb.close": HostId.DB_CLOSE,
+      };
+      const hostId = dbHostMap[sym.builtin]!;
+      fb.emitABC(OpCode.CALL_HOST, win, argTemps.length, hostId);
+      if (!isVoidType(sym.returnType)) {
+        fb.emitABC(OpCode.MOV, dst, win, 0);
+      }
+      regs.restoreTop(saved);
+      return;
+    }
+
     // OideTurtle.* leaf host intrinsics
     if (sym.builtin.startsWith("OideTurtle.")) {
       const argTemps: number[] = [];
@@ -2038,6 +2117,7 @@ class JavaBytecodeCompiler {
     else if (sym.builtin === "Math.cos") hid = HostId.MATH_COS;
     else if (sym.builtin === "Integer.parseInt") hid = HostId.INT_PARSE_INT;
     else if (sym.builtin === "Integer.toString") hid = HostId.TO_STR_INT;
+    else if (sym.builtin === "Integer.valueOf") hid = HostId.BOX_INT;
     else if (sym.builtin === "Double.parseDouble") hid = HostId.DOUBLE_PARSE_DOUBLE;
     else if (sym.builtin === "Double.isNaN") hid = HostId.DOUBLE_IS_NAN;
     else hid = HostId.DOUBLE_IS_INFINITE;
@@ -2423,9 +2503,16 @@ class JavaBytecodeCompiler {
       opTok.kind === TokenKind.Gt ||
       opTok.kind === TokenKind.GtEq
     ) {
+      const isEquality = opTok.kind === TokenKind.EqEq || opTok.kind === TokenKind.BangEq;
+      const bothNumeric =
+        (isNumericType(lhsType) && isNumericType(rhsType)) ||
+        (!isEquality && (isNumericType(lhsType) || isIntegerType(lhsType)) && (isNumericType(rhsType) || isIntegerType(rhsType))) ||
+        (isEquality &&
+          ((isNumericType(lhsType) && isIntegerType(rhsType)) ||
+            (isIntegerType(lhsType) && isNumericType(rhsType))));
       if (isBooleanType(lhsType) && isBooleanType(rhsType)) {
         this.emitIntComparison(fb, dst, lhsReg, rhsReg, opTok.kind);
-      } else if (isNumericType(lhsType) && isNumericType(rhsType)) {
+      } else if (bothNumeric) {
         const promo = binaryNumericPromotion(lhsType, rhsType);
         this.emitConvert(fb, regs, lhsReg, lhsReg, lhsType, promo);
         this.emitConvert(fb, regs, rhsReg, rhsReg, rhsType, promo);
@@ -2454,7 +2541,10 @@ class JavaBytecodeCompiler {
         ? TYPE_BOOLEAN
         : binaryNumericPromotion(lhsType, rhsType);
 
-    if (isNumericType(lhsType) && isNumericType(rhsType)) {
+    if (
+      (isNumericType(lhsType) || isIntegerType(lhsType)) &&
+      (isNumericType(rhsType) || isIntegerType(rhsType))
+    ) {
       this.emitConvert(fb, regs, lhsReg, lhsReg, lhsType, promo);
       if (isShift) {
         this.emitConvert(fb, regs, rhsReg, rhsReg, rhsType, TYPE_INT);
@@ -2979,6 +3069,41 @@ class JavaBytecodeCompiler {
         if (dst !== src) fb.emitABC(OpCode.MOV, dst, src, 0);
         return;
       }
+    }
+    // Boxing: `int` -> `Integer` or `Object`
+    if (
+      from.kind === "primitive" &&
+      from.name === "int" &&
+      to.kind === "class" &&
+      (to.name === "Integer" || to.name === "Object")
+    ) {
+      const saved = regs.currentTop;
+      const win = regs.allocWindow(1);
+      fb.emitABC(OpCode.MOV, win, src, 0);
+      fb.emitABC(OpCode.CALL_HOST, win, 1, HostId.BOX_INT);
+      fb.emitABC(OpCode.MOV, dst, win, 0);
+      regs.restoreTop(saved);
+      return;
+    }
+    // Unboxing: `Integer` -> `int` / `long` / `double`
+    if (
+      from.kind === "class" &&
+      from.name === "Integer" &&
+      to.kind === "primitive" &&
+      (to.name === "int" || to.name === "long" || to.name === "double")
+    ) {
+      const saved = regs.currentTop;
+      const win = regs.allocWindow(1);
+      fb.emitABC(OpCode.MOV, win, src, 0);
+      fb.emitABC(OpCode.CALL_HOST, win, 1, HostId.UNBOX_INT);
+      fb.emitABC(OpCode.MOV, dst, win, 0);
+      if (to.name === "long") {
+        fb.emitABC(OpCode.I2L, dst, dst, 0);
+      } else if (to.name === "double") {
+        fb.emitABC(OpCode.I2D, dst, dst, 0);
+      }
+      regs.restoreTop(saved);
+      return;
     }
     if (dst !== src) {
       fb.emitABC(OpCode.MOV, dst, src, 0);
