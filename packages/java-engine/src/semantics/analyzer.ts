@@ -40,12 +40,13 @@ import {
 import {
   binaryNumericPromotion,
   canCast,
-  computeCallMatchCost,
   isAssignable,
   isBooleanType,
   isErrorType,
   isIntegralType,
   isNumericType,
+  isParamsApplicable,
+  isParamsMoreSpecific,
   isReferenceType,
   isStringType,
   isVoidType,
@@ -1192,15 +1193,28 @@ class SemanticAnalyzer {
         }
 
         if (varTok) {
-          const sym: LocalVarSymbol = {
-            name: varTok.text,
-            type: declaredType,
-            isFinal,
-            declNodeId: stmt.id,
-            span: varTok.span,
-          };
-          forScope.vars.set(varTok.text, sym);
-          this.setNodeType(stmt.id, declaredType);
+          if (scope.hasInChain(varTok.text)) {
+            this.diagnostics.push(
+              diagDuplicateDeclaration(
+                this.currentUri,
+                varTok.span,
+                this.currentLineIndex,
+                "Variable",
+                varTok.text,
+                stmt.id,
+              ),
+            );
+          } else {
+            const sym: LocalVarSymbol = {
+              name: varTok.text,
+              type: declaredType,
+              isFinal,
+              declNodeId: stmt.id,
+              span: varTok.span,
+            };
+            forScope.vars.set(varTok.text, sym);
+            this.setNodeType(stmt.id, declaredType);
+          }
         }
 
         this.loopDepth++;
@@ -1294,13 +1308,26 @@ class SemanticAnalyzer {
               ? this.resolveTypeNode(typeNode, this.currentUri, this.currentLineIndex, false)
               : makeClassType("Exception");
             if (varTok) {
-              catchScope.vars.set(varTok.text, {
-                name: varTok.text,
-                type: catchType,
-                isFinal: false,
-                declNodeId: child.id,
-                span: varTok.span,
-              });
+              if (scope.hasInChain(varTok.text)) {
+                this.diagnostics.push(
+                  diagDuplicateDeclaration(
+                    this.currentUri,
+                    varTok.span,
+                    this.currentLineIndex,
+                    "Variable",
+                    varTok.text,
+                    child.id,
+                  ),
+                );
+              } else {
+                catchScope.vars.set(varTok.text, {
+                  name: varTok.text,
+                  type: catchType,
+                  isFinal: false,
+                  declNodeId: child.id,
+                  span: varTok.span,
+                });
+              }
             }
             const catchBlock = findDirectChild(child, SyntaxKind.Block);
             if (catchBlock) this.checkBlock(catchBlock, catchScope);
@@ -1875,6 +1902,12 @@ class SemanticAnalyzer {
       // `System.out.println(...)` / `System.out.print(...)`
       if (recvSym?.kind === "system_out") {
         if (methodName === "println" && argTypes.length <= 1) {
+          if (argTypes.length === 1 && isVoidType(argTypes[0]!)) {
+            this.diagnostics.push(
+              diagTypeMismatch(this.currentUri, argNodes[0]!.span, this.currentLineIndex, "einen Wert", "void", argNodes[0]!.id),
+            );
+            return TYPE_ERROR;
+          }
           this.setResolvedSymbol(node.id, {
             kind: "builtin_call",
             builtin: "System.out.println",
@@ -1884,6 +1917,12 @@ class SemanticAnalyzer {
           return TYPE_VOID;
         }
         if (methodName === "print" && argTypes.length === 1) {
+          if (isVoidType(argTypes[0]!)) {
+            this.diagnostics.push(
+              diagTypeMismatch(this.currentUri, argNodes[0]!.span, this.currentLineIndex, "einen Wert", "void", argNodes[0]!.id),
+            );
+            return TYPE_ERROR;
+          }
           this.setResolvedSymbol(node.id, {
             kind: "builtin_call",
             builtin: "System.out.print",
@@ -1898,6 +1937,12 @@ class SemanticAnalyzer {
       if (recvSym?.kind === "builtin_class") {
         if (recvSym.className === "IO") {
           if (methodName === "println" && argTypes.length <= 1) {
+            if (argTypes.length === 1 && isVoidType(argTypes[0]!)) {
+              this.diagnostics.push(
+                diagTypeMismatch(this.currentUri, argNodes[0]!.span, this.currentLineIndex, "einen Wert", "void", argNodes[0]!.id),
+              );
+              return TYPE_ERROR;
+            }
             this.setResolvedSymbol(node.id, {
               kind: "builtin_call",
               builtin: "IO.println",
@@ -1907,6 +1952,12 @@ class SemanticAnalyzer {
             return TYPE_VOID;
           }
           if (methodName === "print" && argTypes.length === 1) {
+            if (isVoidType(argTypes[0]!)) {
+              this.diagnostics.push(
+                diagTypeMismatch(this.currentUri, argNodes[0]!.span, this.currentLineIndex, "einen Wert", "void", argNodes[0]!.id),
+              );
+              return TYPE_ERROR;
+            }
             this.setResolvedSymbol(node.id, {
               kind: "builtin_call",
               builtin: "IO.print",
@@ -1961,6 +2012,12 @@ class SemanticAnalyzer {
         }
 
         if (recvSym.className === "String" && methodName === "valueOf" && argTypes.length === 1) {
+          if (isVoidType(argTypes[0]!)) {
+            this.diagnostics.push(
+              diagTypeMismatch(this.currentUri, argNodes[0]!.span, this.currentLineIndex, "einen Wert", "void", argNodes[0]!.id),
+            );
+            return TYPE_ERROR;
+          }
           this.setResolvedSymbol(node.id, { kind: "builtin_call", builtin: "String.valueOf", argTypes, returnType: TYPE_STRING });
           return TYPE_STRING;
         }
@@ -2024,6 +2081,12 @@ class SemanticAnalyzer {
 
         // Fallback Object methods (`equals`, `toString`)
         if (methodName === "equals" && argTypes.length === 1) {
+          if (isVoidType(argTypes[0]!)) {
+            this.diagnostics.push(
+              diagTypeMismatch(this.currentUri, argNodes[0]!.span, this.currentLineIndex, "Object", "void", argNodes[0]!.id),
+            );
+            return TYPE_ERROR;
+          }
           this.setResolvedSymbol(node.id, { kind: "builtin_call", builtin: "Object.equals", argTypes: [TYPE_OBJECT], returnType: TYPE_BOOLEAN });
           return TYPE_BOOLEAN;
         }
@@ -2084,24 +2147,36 @@ class SemanticAnalyzer {
     }
 
     const isSub = (a: string, b: string): boolean => this.isSubtype(a, b);
-    let bestCost = Number.POSITIVE_INFINITY;
-    let bestMatches: T[] = [];
+    const applicable = candidates.filter((c) => isParamsApplicable(getParams(c), argTypes, isSub));
 
-    for (const cand of candidates) {
-      const cost = computeCallMatchCost(getParams(cand), argTypes, isSub);
-      if (cost < 0) continue;
-      if (cost < bestCost) {
-        bestCost = cost;
-        bestMatches = [cand];
-      } else if (cost === bestCost) {
-        bestMatches.push(cand);
+    if (applicable.length === 1) {
+      return applicable[0]!;
+    }
+
+    if (applicable.length > 1) {
+      // JLS §15.12.2.5: select the unique candidate that is more specific than all other applicable candidates
+      const maximallySpecific: T[] = [];
+      for (let i = 0; i < applicable.length; i++) {
+        const ci = applicable[i]!;
+        const pi = getParams(ci);
+        let dominatesAll = true;
+        for (let j = 0; j < applicable.length; j++) {
+          if (i === j) continue;
+          const pj = getParams(applicable[j]!);
+          if (!isParamsMoreSpecific(pi, pj, isSub)) {
+            dominatesAll = false;
+            break;
+          }
+        }
+        if (dominatesAll) {
+          maximallySpecific.push(ci);
+        }
       }
-    }
 
-    if (bestMatches.length === 1) {
-      return bestMatches[0]!;
-    }
-    if (bestMatches.length > 1) {
+      if (maximallySpecific.length === 1) {
+        return maximallySpecific[0]!;
+      }
+
       this.diagnostics.push(
         diagOverloadAmbiguous(
           this.currentUri,
@@ -2317,6 +2392,12 @@ class SemanticAnalyzer {
     switch (opTok.kind) {
       case TokenKind.Plus:
         if (isStringType(lhs) || isStringType(rhs)) {
+          if (isVoidType(lhs) || isVoidType(rhs)) {
+            this.diagnostics.push(
+              diagTypeMismatch(this.currentUri, node.span, this.currentLineIndex, "einen Wert", "void", node.id),
+            );
+            return TYPE_ERROR;
+          }
           return TYPE_STRING;
         }
         if (!isNumericType(lhs) || !isNumericType(rhs)) {
@@ -2445,8 +2526,14 @@ class SemanticAnalyzer {
       return lhsType;
     }
 
-    // Compound assignment: `+=` on String accepts anything; numeric compound accepts numeric
+    // Compound assignment: `+=` on String accepts any non-void value; numeric compound accepts numeric
     if (opTok.kind === TokenKind.PlusAssign && isStringType(lhsType)) {
+      if (isVoidType(rhsType)) {
+        this.diagnostics.push(
+          diagTypeMismatch(this.currentUri, rhsNode.span, this.currentLineIndex, "einen Wert", "void", rhsNode.id),
+        );
+        return TYPE_ERROR;
+      }
       return TYPE_STRING;
     }
     if (!isNumericType(lhsType) || !isNumericType(rhsType)) {
@@ -2493,6 +2580,18 @@ class SemanticAnalyzer {
     }
     const t1 = this.checkExpression(thenExpr, scope);
     const t2 = this.checkExpression(elseExpr, scope);
+    if (isVoidType(t1)) {
+      this.diagnostics.push(
+        diagTypeMismatch(this.currentUri, thenExpr.span, this.currentLineIndex, "einen Wert", "void", thenExpr.id),
+      );
+      return TYPE_ERROR;
+    }
+    if (isVoidType(t2)) {
+      this.diagnostics.push(
+        diagTypeMismatch(this.currentUri, elseExpr.span, this.currentLineIndex, "einen Wert", "void", elseExpr.id),
+      );
+      return TYPE_ERROR;
+    }
     if (isErrorType(t1)) return t2;
     if (isErrorType(t2)) return t1;
     if (typesEqual(t1, t2)) return t1;
@@ -2623,7 +2722,9 @@ class SemanticAnalyzer {
 
       case SyntaxKind.DoWhileStmt: {
         const body = stmt.children()[0];
-        return body ? this.alwaysReturns(body) : false;
+        if (!body) return false;
+        if (this.containsUnlabeledBreak(body)) return false;
+        return this.alwaysReturns(body);
       }
 
       case SyntaxKind.WhileStmt: {
@@ -2647,17 +2748,30 @@ class SemanticAnalyzer {
         let hasDefault = false;
         const rules = block.children().filter((c) => c.kind === SyntaxKind.SwitchRule);
         if (rules.length === 0) return false;
-        for (const rule of rules) {
+
+        const ruleReturns = new Array<boolean>(rules.length).fill(false);
+        for (let i = rules.length - 1; i >= 0; i--) {
+          const rule = rules[i]!;
           const label = findDirectChild(rule, SyntaxKind.SwitchLabel);
           if (label && findDirectToken(label, TokenKind.DefaultKeyword) !== null) {
             hasDefault = true;
           }
+          const isArrow = findDirectToken(rule, TokenKind.Arrow) !== null;
           const stmts = rule.children().filter((c) => c.kind !== SyntaxKind.SwitchLabel);
-          if (!stmts.some((s) => this.alwaysReturns(s))) {
-            return false;
+          const selfReturns = stmts.some((s) => this.alwaysReturns(s));
+          if (selfReturns) {
+            ruleReturns[i] = true;
+          } else if (
+            !isArrow &&
+            i + 1 < rules.length &&
+            ruleReturns[i + 1] &&
+            !stmts.some((s) => this.containsUnlabeledBreak(s))
+          ) {
+            // Classic switch fallthrough (`case 1: case 2: return 10;`)
+            ruleReturns[i] = true;
           }
         }
-        return hasDefault;
+        return hasDefault && ruleReturns.every(Boolean);
       }
 
       case SyntaxKind.TryStmt: {

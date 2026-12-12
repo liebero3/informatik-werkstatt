@@ -21,6 +21,8 @@ export {
   isErrorType,
   isIntegralType,
   isNumericType,
+  isParamsApplicable,
+  isParamsMoreSpecific,
   isReferenceType,
   isStringType,
   isVoidType,

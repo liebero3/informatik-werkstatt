@@ -209,6 +209,43 @@ export function binaryNumericPromotion(a: JavaType, b: JavaType): JavaType {
 }
 
 /**
+ * Check whether an argument list is applicable to a parameter list via
+ * identity, primitive widening, null conversion, or reference subtyping (JLS §15.12.2.2).
+ */
+export function isParamsApplicable(
+  paramTypes: readonly JavaType[],
+  argTypes: readonly JavaType[],
+  isSubtype: SubtypePredicate,
+): boolean {
+  if (paramTypes.length !== argTypes.length) return false;
+  for (let i = 0; i < paramTypes.length; i++) {
+    const p = paramTypes[i]!;
+    const a = argTypes[i]!;
+    if (p.kind === "error" || a.kind === "error") continue;
+    if (!isAssignable(p, a, isSubtype)) return false;
+  }
+  return true;
+}
+
+/**
+ * JLS §15.12.2.5 pairwise specificity: returns `true` iff every parameter type
+ * of `moreSpecific` is assignable to the corresponding parameter type of `lessSpecific`.
+ */
+export function isParamsMoreSpecific(
+  moreSpecific: readonly JavaType[],
+  lessSpecific: readonly JavaType[],
+  isSubtype: SubtypePredicate,
+): boolean {
+  if (moreSpecific.length !== lessSpecific.length) return false;
+  for (let i = 0; i < moreSpecific.length; i++) {
+    if (!isAssignable(lessSpecific[i]!, moreSpecific[i]!, isSubtype)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Compute overload match distance between parameter types and argument types.
  * Returns `-1` if not applicable, `0` for exact match, or positive cost for widening/subtyping.
  */

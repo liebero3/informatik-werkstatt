@@ -22,6 +22,7 @@ export const HeapRecordKind = {
   INT_ARRAY: 1,
   DOUBLE_ARRAY: 2,
   REF_ARRAY: 3,
+  LONG_ARRAY: 4,
 } as const;
 
 export type HeapRecordKindValue =
@@ -69,11 +70,21 @@ export interface HeapRefArrayRecord {
   tombstone: boolean;
 }
 
+export interface HeapLongArrayRecord {
+  readonly kind: typeof HeapRecordKind.LONG_ARRAY;
+  readonly objId: ObjId;
+  readonly byteSize: number;
+  readonly data: BigInt64Array;
+  markEpoch: number;
+  tombstone: boolean;
+}
+
 export type HeapRecord =
   | HeapObjectRecord
   | HeapIntArrayRecord
   | HeapDoubleArrayRecord
-  | HeapRefArrayRecord;
+  | HeapRefArrayRecord
+  | HeapLongArrayRecord;
 
 export interface HeapArenaOptions {
   /**
@@ -346,6 +357,35 @@ export class HeapArena {
     const id = this.commitSlot(byteSize);
     const rec: HeapRefArrayRecord = {
       kind: HeapRecordKind.REF_ARRAY,
+      objId: id,
+      byteSize,
+      data,
+      markEpoch: this.markEpoch,
+      tombstone: false,
+    };
+    this.slots[id] = rec;
+    return rec;
+  }
+
+  allocLongArray(length: number): HeapLongArrayRecord | null {
+    if (length < 0) {
+      return null;
+    }
+    const byteSize = ARRAY_HEADER_BYTES + length * 8;
+    if (!this.canAllocate(byteSize)) {
+      return null;
+    }
+
+    let data: BigInt64Array;
+    try {
+      data = new BigInt64Array(length);
+    } catch {
+      return null;
+    }
+
+    const id = this.commitSlot(byteSize);
+    const rec: HeapLongArrayRecord = {
+      kind: HeapRecordKind.LONG_ARRAY,
       objId: id,
       byteSize,
       data,

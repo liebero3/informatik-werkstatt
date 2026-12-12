@@ -987,6 +987,499 @@ const DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
       },
     ],
   },
+
+  // 42-64: Adversarial Review Regression Suite (all 14 JLS/VM/Compiler fixes)
+  {
+    name: "42: long[] array allocation, 64-bit load/store & enhanced-for",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              long[] a = new long[3];
+              a[0] = 1_000_000_000_000L;
+              a[1] = -9_000_000_000_000L;
+              a[2] = Long.MAX_VALUE;
+              long sum = 0L;
+              for (long x : a) {
+                System.out.println(x);
+                sum += x;
+              }
+              System.out.println(a.length);
+              System.out.println(sum);
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "43: 64-bit long bitwise, shifts, unary ~, int << long & shift compound assignments",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              long a = 0x1234_5678_9ABC_DEF0L;
+              long b = 0x0F0F_0F0F_0F0F_0F0FL;
+              System.out.println(a & b);
+              System.out.println(a | b);
+              System.out.println(a ^ b);
+              System.out.println(~a);
+              System.out.println(1L << 40);
+              System.out.println(-16L >> 2);
+              System.out.println(-16L >>> 2);
+              System.out.println(1 << 2L);
+              int k = 1;
+              k <<= 3L;
+              System.out.println(k);
+              long m = -1L;
+              m >>>= 60;
+              System.out.println(m);
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "44: negative hex, binary, and octal integer & long literals",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              System.out.println(-0x10);
+              System.out.println(-0b101);
+              System.out.println(-010);
+              System.out.println(-0x1_0000_0000L);
+              System.out.println(-0b1111L);
+              System.out.println(-077L);
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "45: JLS §15.26.2 local compound assignment evaluation order",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              int x = 10;
+              x += (x = 3);
+              System.out.println(x);
+              int y = 5;
+              y *= (y = 2) + 1;
+              System.out.println(y);
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "46: JLS §15.12.2.5 pairwise overload specificity (class hierarchy)",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          class A {}
+          class B extends A {}
+          class C extends B {}
+          public class Main {
+            static String f(A a) { return "A"; }
+            static String f(B b) { return "B"; }
+            public static void main(String[] args) {
+              System.out.println(f(new C()));
+              System.out.println(f(new A()));
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "47: JLS §15.12.2.5 ambiguous overload rejected (int,double vs long,int)",
+    expectCompileError: true,
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            static void f(int a, double b) {}
+            static void f(long a, int b) {}
+            public static void main(String[] args) {
+              f(1, 2);
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "48: compile error — void expression in value context",
+    expectCompileError: true,
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            static void noop() {}
+            public static void main(String[] args) {
+              System.out.println(noop());
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "49: runtime ClassCastException on invalid reference downcast",
+    expectException: "ClassCastException",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          class A {}
+          class B extends A {}
+          public class Main {
+            public static void main(String[] args) {
+              A a = new A();
+              B b = (B) a;
+              System.out.println(b);
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "50: valid downcast, null cast & array instanceof without spurious NPE",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          class A { int x = 7; }
+          class B extends A { int y = 9; }
+          public class Main {
+            public static void main(String[] args) {
+              A a = new B();
+              B b = (B) a;
+              System.out.println(b.y);
+              B n = (B) null;
+              System.out.println(n == null);
+              Object o = new int[3];
+              System.out.println(o instanceof String);
+              System.out.println(o instanceof int[]);
+              System.out.println(o instanceof double[]);
+              System.out.println(o instanceof Object);
+              int[] arr = (int[]) o;
+              System.out.println(arr.length);
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "51: String.concat(null) throws NullPointerException",
+    expectException: "NullPointerException",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              String s = "abc";
+              System.out.println(s.concat(null));
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "52: ((Object) null).equals(null) throws NullPointerException",
+    expectException: "NullPointerException",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              Object o = null;
+              System.out.println(o.equals(null));
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "53: ((Object) null).toString() throws NullPointerException",
+    expectException: "NullPointerException",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              Object o = null;
+              System.out.println(o.toString());
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "54: Math.round saturation for NaN, Infinity, -Infinity & large doubles",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              System.out.println(Math.round(0.0 / 0.0));
+              System.out.println(Math.round(1.0 / 0.0));
+              System.out.println(Math.round(-1.0 / 0.0));
+              System.out.println(Math.round(1e20));
+              System.out.println(Math.round(-1e20));
+              System.out.println(Math.round(-0.5));
+              System.out.println(Math.round(3.5));
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "55: Integer.parseInt rejects trailing garbage with NumberFormatException",
+    expectException: "NumberFormatException",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              System.out.println(Integer.parseInt("123abc"));
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "56: Integer.parseInt rejects 32-bit overflow with NumberFormatException",
+    expectException: "NumberFormatException",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              System.out.println(Integer.parseInt("9999999999"));
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "57: Double.parseDouble rejects trailing garbage with NumberFormatException",
+    expectException: "NumberFormatException",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              System.out.println(Double.parseDouble("12.3abc"));
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "58: multi-dimensional array allocation (new int[2][3] & new String[2][2][2])",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              int[][] m = new int[2][3];
+              for (int i = 0; i < 2; i++) {
+                for (int j = 0; j < 3; j++) {
+                  m[i][j] = i * 10 + j;
+                }
+              }
+              System.out.println(m[1][2]);
+              System.out.println(m.length + "x" + m[0].length);
+              String[][][] cube = new String[2][2][2];
+              cube[1][0][1] = "ok";
+              System.out.println(cube[1][0][1]);
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "59: nested yield inside if/else within switch expression",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            static int eval(int k, int x) {
+              return switch (k) {
+                case 1 -> {
+                  if (x > 0) {
+                    yield x * 10;
+                  } else {
+                    yield -x;
+                  }
+                }
+                default -> 0;
+              };
+            }
+            public static void main(String[] args) {
+              System.out.println(eval(1, 5));
+              System.out.println(eval(1, -3));
+              System.out.println(eval(2, 5));
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "60: classic switch fallthrough definite-return CFG",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            static int map(int x) {
+              switch (x) {
+                case 1:
+                case 2:
+                  return 10;
+                default:
+                  return 20;
+              }
+            }
+            public static void main(String[] args) {
+              System.out.println(map(1));
+              System.out.println(map(2));
+              System.out.println(map(3));
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "61: compile error — do-while with break does not always return",
+    expectCompileError: true,
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            static int f(int x) {
+              do {
+                if (x > 0) break;
+                return 1;
+              } while (true);
+            }
+            public static void main(String[] args) {}
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "62: compile error — enhanced-for variable shadows outer local",
+    expectCompileError: true,
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              int x = 0;
+              int[] a = {1, 2};
+              for (int x : a) {
+                System.out.println(x);
+              }
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "63: virtual bytecode toString() on println & string concatenation",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          class Point {
+            int x;
+            int y;
+            Point(int x, int y) { this.x = x; this.y = y; }
+            public String toString() { return "(" + x + "," + y + ")"; }
+          }
+          class Point3D extends Point {
+            int z;
+            Point3D(int x, int y, int z) { super(x, y); this.z = z; }
+            public String toString() { return "(" + x + "," + y + "," + z + ")"; }
+          }
+          public class Main {
+            public static void main(String[] args) {
+              Point p = new Point(2, 3);
+              Point p3 = new Point3D(1, 2, 3);
+              Point nil = null;
+              Object o = p3;
+              System.out.println(p);
+              System.out.println("P=" + p);
+              System.out.println(p3);
+              System.out.println("O=" + o);
+              System.out.println(nil);
+              System.out.println("N=" + nil);
+            }
+          }
+        `,
+      },
+    ],
+  },
+  {
+    name: "64: RegAllocator scope watermark recovery across 30 sequential scoped blocks",
+    files: [
+      {
+        name: "Main.java",
+        source: `
+          public class Main {
+            public static void main(String[] args) {
+              int total = 0;
+              ${Array.from({ length: 30 }, (_, i) => `{ int a = ${i + 1}; int b = a * 2; int c = b + 1; for (int k = 0; k < 2; k++) { total += c + k; } }`).join("\n")}
+              System.out.println(total);
+            }
+          }
+        `,
+      },
+    ],
+  },
 ];
 
 describe("End-to-End Java-to-Bytecode Execution & OpenJDK 25 Differential Oracle", () => {
@@ -1126,6 +1619,48 @@ describe("End-to-End Java-to-Bytecode Execution & OpenJDK 25 Differential Oracle
     expect(observedCounts.has(1)).toBe(true);
     expect(observedCounts.has(0)).toBe(true);
     expect(vm.executedSteps).toBe(0);
+  });
+
+  it("rewinds long[] heap mutations cleanly during Time-Travel stepBack()", () => {
+    const source = `
+      public class Main {
+        public static void main(String[] args) {
+          long[] a = new long[2];
+          a[0] = 1_000_000_000_000L;
+          a[0] = 2_000_000_000_000L;
+          System.out.println(a[0]);
+        }
+      }
+    `;
+    const res = compileAndRunJava(source, { debug: true, deltaRingCapacity: 16_384 });
+    expect(res.compiled).toBe(true);
+    expect(res.exitStatus).toBe("ok");
+    expect(res.stdout).toBe("2000000000000\n");
+
+    const vm = res.vm!;
+    let longArrId = -1;
+    for (let id = 1; id < 64; id++) {
+      const rec = vm.heap.get(id);
+      if (rec !== null && rec.kind === HeapRecordKind.LONG_ARRAY) {
+        longArrId = id;
+        break;
+      }
+    }
+    expect(longArrId).toBeGreaterThan(0);
+
+    const readSlot0 = (): bigint => {
+      const rec = vm.heap.get(longArrId);
+      if (rec === null || rec.kind !== HeapRecordKind.LONG_ARRAY) return -1n;
+      return rec.data[0]!;
+    };
+
+    const seen = new Set<bigint>([readSlot0()]);
+    while (vm.stepBack()) {
+      seen.add(readSlot0());
+    }
+    expect(seen.has(2_000_000_000_000n)).toBe(true);
+    expect(seen.has(1_000_000_000_000n)).toBe(true);
+    expect(seen.has(0n)).toBe(true);
   });
 
   it("enforces Clean-Room, zero-Node, zero-eval, zero-const-enum, and strict acyclic DAG invariants", () => {

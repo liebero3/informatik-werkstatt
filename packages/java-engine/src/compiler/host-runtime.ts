@@ -73,7 +73,11 @@ export const HostId = {
   DOUBLE_IS_INFINITE: 45,
   SET_STATICS_OBJ: 46,
   GET_STATICS_OBJ: 47,
-  HOST_COUNT: 48,
+  STR_CONCAT_STRICT: 48,
+  OBJ_EQUALS: 49,
+  OBJ_TO_STRING: 50,
+  TRAP_CLASS_CAST: 51,
+  HOST_COUNT: 52,
 } as const;
 
 export type HostIdValue = (typeof HostId)[keyof typeof HostId];
@@ -473,6 +477,15 @@ export function createJavaHostRuntime(
   hostFunctions[HostId.MATH_ROUND] = (ctx) => {
     const v = ctx.readDoubleArg(0);
     if (Number.isNaN(v)) return { kind: "long", value: 0n };
+    if (v >= 9223372036854775808) {
+      return { kind: "long", value: 9223372036854775807n };
+    }
+    if (v <= -9223372036854775808) {
+      return { kind: "long", value: -9223372036854775808n };
+    }
+    if (Math.abs(v) >= 4503599627370496) {
+      return { kind: "long", value: BigInt(v) };
+    }
     return { kind: "long", value: BigInt(Math.floor(v + 0.5)) };
   };
 
@@ -487,13 +500,16 @@ export function createJavaHostRuntime(
   hostFunctions[HostId.INT_PARSE_INT] = (ctx) => {
     const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
     if (s === null) {
-      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in Integer.parseInt" };
+      return { kind: "trap", trapKind: VmTrapKind.NumberFormatException, message: "Cannot parse null string" };
     }
-    const n = Number.parseInt(s.trim(), 10);
-    if (Number.isNaN(n)) {
-      return { kind: "trap", trapKind: VmTrapKind.HostCallError, message: `NumberFormatException: For input string: "${s}"` };
+    if (!/^[+-]?\d+$/.test(s)) {
+      return { kind: "trap", trapKind: VmTrapKind.NumberFormatException, message: `For input string: "${s}"` };
     }
-    return { kind: "int", value: n | 0 };
+    const big = BigInt(s);
+    if (big < -2147483648n || big > 2147483647n) {
+      return { kind: "trap", trapKind: VmTrapKind.NumberFormatException, message: `For input string: "${s}"` };
+    }
+    return { kind: "int", value: Number(big) | 0 };
   };
 
   hostFunctions[HostId.DOUBLE_PARSE_DOUBLE] = (ctx) => {
@@ -501,9 +517,31 @@ export function createJavaHostRuntime(
     if (s === null) {
       return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in Double.parseDouble" };
     }
-    const n = Number.parseFloat(s.trim());
+    // Java Double.parseDouble trims leading/trailing ASCII control & space chars (<= 0x20)
+    let start = 0;
+    let end = s.length;
+    while (start < end && s.charCodeAt(start) <= 0x20) start++;
+    while (end > start && s.charCodeAt(end - 1) <= 0x20) end--;
+    const trimmed = s.slice(start, end);
+    if (trimmed.length === 0) {
+      return { kind: "trap", trapKind: VmTrapKind.NumberFormatException, message: "empty String" };
+    }
+    if (trimmed === "NaN" || trimmed === "+NaN" || trimmed === "-NaN") {
+      return { kind: "double", value: Number.NaN };
+    }
+    if (trimmed === "Infinity" || trimmed === "+Infinity") {
+      return { kind: "double", value: Number.POSITIVE_INFINITY };
+    }
+    if (trimmed === "-Infinity") {
+      return { kind: "double", value: Number.NEGATIVE_INFINITY };
+    }
+    if (!/^[+-]?(?:(?:\d+\.?\d*)|(?:\.\d+))(?:[eE][+-]?\d+)?[fFdD]?$/.test(trimmed)) {
+      return { kind: "trap", trapKind: VmTrapKind.NumberFormatException, message: `For input string: "${s}"` };
+    }
+    const clean = /[fFdD]$/.test(trimmed) ? trimmed.slice(0, -1) : trimmed;
+    const n = Number(clean);
     if (Number.isNaN(n)) {
-      return { kind: "trap", trapKind: VmTrapKind.HostCallError, message: `NumberFormatException: For input string: "${s}"` };
+      return { kind: "trap", trapKind: VmTrapKind.NumberFormatException, message: `For input string: "${s}"` };
     }
     return { kind: "double", value: n };
   };
@@ -524,6 +562,44 @@ export function createJavaHostRuntime(
 
   hostFunctions[HostId.GET_STATICS_OBJ] = () => {
     return { kind: "ref", value: staticsObjId };
+  };
+
+  hostFunctions[HostId.STR_CONCAT_STRICT] = (ctx) => {
+    const a = readStringOrNull(ctx.readRefArg(0), ctx.heap);
+    if (a === null) {
+      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "Cannot invoke String.concat() on null" };
+    }
+    const b = readStringOrNull(ctx.readRefArg(1), ctx.heap);
+    if (b === null) {
+      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "Cannot pass null to String.concat()" };
+    }
+    return allocStringObj(ctx, a + b);
+  };
+
+  hostFunctions[HostId.OBJ_EQUALS] = (ctx) => {
+    const recv = ctx.readRefArg(0);
+    if (recv === NULL_OBJ_ID) {
+      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "Cannot invoke Object.equals() on null" };
+    }
+    const other = ctx.readRefArg(1);
+    const s1 = readStringOrNull(recv, ctx.heap);
+    if (s1 !== null) {
+      const s2 = readStringOrNull(other, ctx.heap);
+      return { kind: "int", value: s2 !== null && s1 === s2 ? 1 : 0 };
+    }
+    return { kind: "int", value: recv === other ? 1 : 0 };
+  };
+
+  hostFunctions[HostId.OBJ_TO_STRING] = (ctx) => {
+    const recv = ctx.readRefArg(0);
+    if (recv === NULL_OBJ_ID) {
+      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "Cannot invoke Object.toString() on null" };
+    }
+    return allocStringObj(ctx, refToDisplayString(recv, ctx.heap));
+  };
+
+  hostFunctions[HostId.TRAP_CLASS_CAST] = () => {
+    return { kind: "trap", trapKind: VmTrapKind.ClassCastException, message: "ClassCastException" };
   };
 
   return {

@@ -15,6 +15,7 @@ import {
   type HeapArenaOptions,
   type HeapDoubleArrayRecord,
   type HeapIntArrayRecord,
+  type HeapLongArrayRecord,
   type HeapObjectRecord,
   type HeapRefArrayRecord,
   type ObjId,
@@ -55,6 +56,8 @@ const OP_LREM = 34;
 const OP_LNEG = 35;
 const OP_I2L = 36;
 const OP_L2I = 37;
+const OP_LAND = 38;
+const OP_LOR = 39;
 const OP_DADD = 40;
 const OP_DSUB = 41;
 const OP_DMUL = 42;
@@ -78,6 +81,10 @@ const OP_JMP_DLT = 59;
 const OP_JMP_DLE = 60;
 const OP_LCMP = 61;
 const OP_DCMP = 62;
+const OP_LXOR = 63;
+const OP_LSHL = 64;
+const OP_LSHR = 65;
+const OP_LUSHR = 66;
 const OP_NEW_OBJ = 70;
 const OP_GET_FIELD = 71;
 const OP_SET_FIELD = 72;
@@ -92,6 +99,10 @@ const OP_DASTORE = 80;
 const OP_AALOAD = 81;
 const OP_AASTORE = 82;
 const OP_GET_CLASS_ID = 83;
+const OP_NEW_LONG_ARRAY = 84;
+const OP_LALOAD = 85;
+const OP_LASTORE = 86;
+const OP_GET_HEAP_TAG = 87;
 const OP_CALL = 90;
 const OP_RET = 91;
 const OP_RET_VOID = 92;
@@ -108,6 +119,7 @@ const REC_OBJECT = HeapRecordKind.OBJECT;
 const REC_INT_ARRAY = HeapRecordKind.INT_ARRAY;
 const REC_DOUBLE_ARRAY = HeapRecordKind.DOUBLE_ARRAY;
 const REC_REF_ARRAY = HeapRecordKind.REF_ARRAY;
+const REC_LONG_ARRAY = HeapRecordKind.LONG_ARRAY;
 
 export const VmYield = {
   Halted: "Halted",
@@ -124,6 +136,7 @@ export const VmTrapKind = {
   NegativeArraySizeException: "NegativeArraySizeException",
   ArithmeticException: "ArithmeticException",
   ClassCastException: "ClassCastException",
+  NumberFormatException: "NumberFormatException",
   StackOverflowError: "StackOverflowError",
   OutOfMemoryError: "OutOfMemoryError",
   InvalidFieldAccess: "InvalidFieldAccess",
@@ -208,6 +221,7 @@ const DeltaKind = {
   DOUBLE_ELEM: 5,
   REF_ELEM: 6,
   FRAME_SLOT: 7,
+  LONG_ELEM: 8,
 } as const;
 
 class DeltaRingBuffer {
@@ -333,6 +347,15 @@ class DeltaRingBuffer {
     this.objId[s] = objId;
     this.index[s] = elemIdx;
     this.prevNum[s] = prevRef;
+  }
+
+  recordLongElem(step: number, objId: ObjId, elemIdx: number, prevLong: bigint): void {
+    const s = this.pushSlot();
+    this.stepId[s] = step;
+    this.kind[s] = DeltaKind.LONG_ELEM;
+    this.objId[s] = objId;
+    this.index[s] = elemIdx;
+    this.prevLong[s] = prevLong;
   }
 
   recordFrameSlot(
@@ -1067,6 +1090,63 @@ export class RegisterVm {
           break;
         }
 
+        case OP_LAND: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          regsLong[dst] =
+            regsLong[regBase + ((instr >>> 16) & 0xff)]! & regsLong[regBase + (instr >>> 24)]!;
+          regsTag[dst] = TAG_LONG;
+          pc += 1;
+          break;
+        }
+
+        case OP_LOR: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          regsLong[dst] =
+            regsLong[regBase + ((instr >>> 16) & 0xff)]! | regsLong[regBase + (instr >>> 24)]!;
+          regsTag[dst] = TAG_LONG;
+          pc += 1;
+          break;
+        }
+
+        case OP_LXOR: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          regsLong[dst] =
+            regsLong[regBase + ((instr >>> 16) & 0xff)]! ^ regsLong[regBase + (instr >>> 24)]!;
+          regsTag[dst] = TAG_LONG;
+          pc += 1;
+          break;
+        }
+
+        case OP_LSHL: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          const lhs = regsLong[regBase + ((instr >>> 16) & 0xff)]!;
+          const shift = BigInt(regsNum[regBase + (instr >>> 24)]! & 63);
+          regsLong[dst] = BigInt.asIntN(64, lhs << shift);
+          regsTag[dst] = TAG_LONG;
+          pc += 1;
+          break;
+        }
+
+        case OP_LSHR: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          const lhs = regsLong[regBase + ((instr >>> 16) & 0xff)]!;
+          const shift = BigInt(regsNum[regBase + (instr >>> 24)]! & 63);
+          regsLong[dst] = lhs >> shift;
+          regsTag[dst] = TAG_LONG;
+          pc += 1;
+          break;
+        }
+
+        case OP_LUSHR: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          const lhs = regsLong[regBase + ((instr >>> 16) & 0xff)]!;
+          const shift = BigInt(regsNum[regBase + (instr >>> 24)]! & 63);
+          regsLong[dst] = BigInt.asIntN(64, BigInt.asUintN(64, lhs) >> shift);
+          regsTag[dst] = TAG_LONG;
+          pc += 1;
+          break;
+        }
+
         // --- 64-bit double arithmetic ---
         case OP_DADD: {
           const dst = regBase + ((instr >>> 8) & 0xff);
@@ -1608,6 +1688,97 @@ export class RegisterVm {
           break;
         }
 
+        case OP_NEW_LONG_ARRAY: {
+          const len = regsNum[regBase + ((instr >>> 16) & 0xff)]! | 0;
+          if (len < 0) {
+            return failTrap(
+              VmTrapKind.NegativeArraySizeException,
+              `Negative array length ${len}`,
+            );
+          }
+          if (heap.shouldCollect()) {
+            this.funcId = funcId;
+            this.pc = pc;
+            this.regBase = regBase;
+            this.callDepth = callDepth;
+            this.collectGarbage();
+          }
+          let arr = heap.allocLongArray(len);
+          if (arr === null) {
+            this.funcId = funcId;
+            this.pc = pc;
+            this.regBase = regBase;
+            this.callDepth = callDepth;
+            this.collectGarbage();
+            arr = heap.allocLongArray(len);
+            if (arr === null) {
+              return failTrap(VmTrapKind.OutOfMemoryError, "Heap quota exceeded");
+            }
+          }
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          regsNum[dst] = arr.objId;
+          regsTag[dst] = TAG_REF;
+          pc += 1;
+          break;
+        }
+
+        case OP_LALOAD: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          const objId = regsNum[regBase + ((instr >>> 16) & 0xff)]! | 0;
+          const idx = regsNum[regBase + (instr >>> 24)]! | 0;
+          const rec = heap.get(objId);
+          if (rec === null || rec.kind !== REC_LONG_ARRAY) {
+            return failTrap(VmTrapKind.NullPointerException, "Cannot load from null long[]");
+          }
+          if (idx < 0 || idx >= rec.data.length) {
+            return failTrap(
+              VmTrapKind.ArrayIndexOutOfBoundsException,
+              `Index ${idx} out of bounds for length ${rec.data.length}`,
+            );
+          }
+          regsLong[dst] = rec.data[idx]!;
+          regsTag[dst] = TAG_LONG;
+          pc += 1;
+          break;
+        }
+
+        case OP_LASTORE: {
+          const objId = regsNum[regBase + ((instr >>> 8) & 0xff)]! | 0;
+          const idx = regsNum[regBase + ((instr >>> 16) & 0xff)]! | 0;
+          const val = regsLong[regBase + (instr >>> 24)]!;
+          const rec = heap.get(objId);
+          if (rec === null || rec.kind !== REC_LONG_ARRAY) {
+            return failTrap(VmTrapKind.NullPointerException, "Cannot store to null long[]");
+          }
+          if (idx < 0 || idx >= rec.data.length) {
+            return failTrap(
+              VmTrapKind.ArrayIndexOutOfBoundsException,
+              `Index ${idx} out of bounds for length ${rec.data.length}`,
+            );
+          }
+          rec.data[idx] = val;
+          pc += 1;
+          break;
+        }
+
+        case OP_GET_HEAP_TAG: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          const objId = regsNum[regBase + ((instr >>> 16) & 0xff)]! | 0;
+          const rec = heap.get(objId);
+          let tag = 0;
+          if (rec !== null) {
+            if (rec.kind === REC_OBJECT) tag = 1000 + rec.classId;
+            else if (rec.kind === REC_INT_ARRAY) tag = 1;
+            else if (rec.kind === REC_LONG_ARRAY) tag = 2;
+            else if (rec.kind === REC_DOUBLE_ARRAY) tag = 3;
+            else tag = 4;
+          }
+          regsNum[dst] = tag;
+          regsTag[dst] = TAG_INT;
+          pc += 1;
+          break;
+        }
+
         // --- Functions & Host calls ---
         case OP_CALL: {
           const argBase = (instr >>> 8) & 0xff;
@@ -2107,6 +2278,69 @@ export class RegisterVm {
           recordRegBeforeWrite(stepSeq, dst);
           regsNum[dst] = Number(BigInt.asIntN(32, regsLong[regBase + ((instr >>> 16) & 0xff)]!));
           regsTag[dst] = TAG_INT;
+          this.pc += 1;
+          break;
+        }
+
+        case OP_LAND: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          recordRegBeforeWrite(stepSeq, dst);
+          regsLong[dst] =
+            regsLong[regBase + ((instr >>> 16) & 0xff)]! & regsLong[regBase + (instr >>> 24)]!;
+          regsTag[dst] = TAG_LONG;
+          this.pc += 1;
+          break;
+        }
+
+        case OP_LOR: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          recordRegBeforeWrite(stepSeq, dst);
+          regsLong[dst] =
+            regsLong[regBase + ((instr >>> 16) & 0xff)]! | regsLong[regBase + (instr >>> 24)]!;
+          regsTag[dst] = TAG_LONG;
+          this.pc += 1;
+          break;
+        }
+
+        case OP_LXOR: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          recordRegBeforeWrite(stepSeq, dst);
+          regsLong[dst] =
+            regsLong[regBase + ((instr >>> 16) & 0xff)]! ^ regsLong[regBase + (instr >>> 24)]!;
+          regsTag[dst] = TAG_LONG;
+          this.pc += 1;
+          break;
+        }
+
+        case OP_LSHL: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          recordRegBeforeWrite(stepSeq, dst);
+          const lhs = regsLong[regBase + ((instr >>> 16) & 0xff)]!;
+          const shift = BigInt(regsNum[regBase + (instr >>> 24)]! & 63);
+          regsLong[dst] = BigInt.asIntN(64, lhs << shift);
+          regsTag[dst] = TAG_LONG;
+          this.pc += 1;
+          break;
+        }
+
+        case OP_LSHR: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          recordRegBeforeWrite(stepSeq, dst);
+          const lhs = regsLong[regBase + ((instr >>> 16) & 0xff)]!;
+          const shift = BigInt(regsNum[regBase + (instr >>> 24)]! & 63);
+          regsLong[dst] = lhs >> shift;
+          regsTag[dst] = TAG_LONG;
+          this.pc += 1;
+          break;
+        }
+
+        case OP_LUSHR: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          recordRegBeforeWrite(stepSeq, dst);
+          const lhs = regsLong[regBase + ((instr >>> 16) & 0xff)]!;
+          const shift = BigInt(regsNum[regBase + (instr >>> 24)]! & 63);
+          regsLong[dst] = BigInt.asIntN(64, BigInt.asUintN(64, lhs) >> shift);
+          regsTag[dst] = TAG_LONG;
           this.pc += 1;
           break;
         }
@@ -2642,6 +2876,93 @@ export class RegisterVm {
           break;
         }
 
+        case OP_NEW_LONG_ARRAY: {
+          const len = regsNum[regBase + ((instr >>> 16) & 0xff)]! | 0;
+          if (len < 0) {
+            return failTrap(
+              VmTrapKind.NegativeArraySizeException,
+              `Negative array length ${len}`,
+            );
+          }
+          if (heap.shouldCollect()) {
+            this.collectGarbage();
+          }
+          let arr = heap.allocLongArray(len);
+          if (arr === null) {
+            this.collectGarbage();
+            arr = heap.allocLongArray(len);
+            if (arr === null) {
+              return failTrap(VmTrapKind.OutOfMemoryError, "Heap quota exceeded");
+            }
+          }
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          recordRegBeforeWrite(stepSeq, dst);
+          regsNum[dst] = arr.objId;
+          regsTag[dst] = TAG_REF;
+          this.pc += 1;
+          break;
+        }
+
+        case OP_LALOAD: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          const objId = regsNum[regBase + ((instr >>> 16) & 0xff)]! | 0;
+          const idx = regsNum[regBase + (instr >>> 24)]! | 0;
+          const rec = heap.get(objId);
+          if (rec === null || rec.kind !== REC_LONG_ARRAY) {
+            return failTrap(VmTrapKind.NullPointerException, "Cannot load from null long[]");
+          }
+          if (idx < 0 || idx >= rec.data.length) {
+            return failTrap(
+              VmTrapKind.ArrayIndexOutOfBoundsException,
+              `Index ${idx} out of bounds for length ${rec.data.length}`,
+            );
+          }
+          recordRegBeforeWrite(stepSeq, dst);
+          regsLong[dst] = rec.data[idx]!;
+          regsTag[dst] = TAG_LONG;
+          this.pc += 1;
+          break;
+        }
+
+        case OP_LASTORE: {
+          const objId = regsNum[regBase + ((instr >>> 8) & 0xff)]! | 0;
+          const idx = regsNum[regBase + ((instr >>> 16) & 0xff)]! | 0;
+          const val = regsLong[regBase + (instr >>> 24)]!;
+          const rec = heap.get(objId);
+          if (rec === null || rec.kind !== REC_LONG_ARRAY) {
+            return failTrap(VmTrapKind.NullPointerException, "Cannot store to null long[]");
+          }
+          if (idx < 0 || idx >= rec.data.length) {
+            return failTrap(
+              VmTrapKind.ArrayIndexOutOfBoundsException,
+              `Index ${idx} out of bounds for length ${rec.data.length}`,
+            );
+          }
+          delta.recordLongElem(stepSeq, objId, idx, rec.data[idx]!);
+          rec.data[idx] = val;
+          this.pc += 1;
+          break;
+        }
+
+        case OP_GET_HEAP_TAG: {
+          const dst = regBase + ((instr >>> 8) & 0xff);
+          const objId = regsNum[regBase + ((instr >>> 16) & 0xff)]! | 0;
+          const rec = heap.get(objId);
+          let tag = 0;
+          if (rec !== null) {
+            if (rec.kind === REC_OBJECT) tag = 1000 + rec.classId;
+            else if (rec.kind === REC_INT_ARRAY) tag = 1;
+            else if (rec.kind === REC_LONG_ARRAY) tag = 2;
+            else if (rec.kind === REC_DOUBLE_ARRAY) tag = 3;
+            else tag = 4;
+          }
+          recordRegBeforeWrite(stepSeq, dst);
+          regsNum[dst] = tag;
+          regsTag[dst] = TAG_INT;
+          this.pc += 1;
+          break;
+        }
+
         case OP_CALL: {
           const argBase = (instr >>> 8) & 0xff;
           const targetFnId = instr >>> 16;
@@ -2880,6 +3201,13 @@ export class RegisterVm {
           if (prevRef > 0) {
             this.heap.reviveTombstone(prevRef);
           }
+        }
+      } else if (kind === DeltaKind.LONG_ELEM) {
+        const objId = delta.getObjId(slot);
+        this.heap.reviveTombstone(objId);
+        const rec = this.heap.getIncludingTombstone(objId) as HeapLongArrayRecord | null;
+        if (rec !== null && rec.kind === REC_LONG_ARRAY) {
+          rec.data[delta.getIndex(slot)] = delta.getPrevLong(slot);
         }
       } else if (kind === DeltaKind.FRAME_SLOT) {
         const depth = delta.getIndex(slot);
