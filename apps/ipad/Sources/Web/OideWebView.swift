@@ -24,6 +24,11 @@ public final class OideWebView: WKWebView {
     private let configStore: ManagedConfigStore
     private let enableNativeBridge: Bool
     private var navigationAllowlistPrefixes: [String] = []
+    private var editorContext = NativeEditorContext(
+        moduleKind: .java,
+        readOnly: true,
+        inExam: false
+    )
     private var messageProxy: WeakScriptMessageProxy?
 
     public init(
@@ -87,6 +92,12 @@ public final class OideWebView: WKWebView {
         navigationAllowlistPrefixes = prefixes
     }
 
+    /// Updates the active web editor context so `keyCommands` only claims effective shortcuts
+    /// (respecting read-only, exam mode, and test-grading availability).
+    public func updateEditorContext(_ context: NativeEditorContext) {
+        editorContext = context
+    }
+
     /// Fail-closed check ensuring the WebView is currently displaying the verified IDE origin
     /// before any host-to-web `evaluateJavaScript` call executes.
     private var isCurrentlyOnTrustedIdeOrigin: Bool {
@@ -146,20 +157,37 @@ public final class OideWebView: WKWebView {
     public override var keyCommands: [UIKeyCommand]? {
         guard enableNativeBridge else { return super.keyCommands }
 
-        let definitions: [(input: String, flags: UIKeyModifierFlags, title: String, command: String)] = [
+        var definitions: [(input: String, flags: UIKeyModifierFlags, title: String, command: String)] = [
             ("s", .command, "Speichern", "save"),
             ("\r", .command, "Ausführen", "run"),
-            ("\r", [.command, .shift], "Tests ausführen", "runTests"),
-            ("/", .command, "Kommentar umschalten", "toggleComment"),
-            ("7", [.command, .shift], "Kommentar umschalten (QWERTZ)", "toggleComment"),
-            ("1", .command, "Prüfung Teil A", "switchPartA"),
-            ("2", .command, "Prüfung Teil B", "switchPartB"),
             ("r", .command, "Ausführen", "run"),
+            ("k", .command, "Befehlspalette", "commandPalette"),
             (".", .command, "Stopp", "stop"),
             ("f", .command, "Suchen", "find"),
             ("b", [.command, .shift], "Fehler melden", "reportBug"),
-            ("\t", [], "Einrücken", "indent"),
         ]
+
+        if editorContext.canRunTests == true {
+            definitions.append(("\r", [.command, .shift], "Prüfen", "runTests"))
+        }
+
+        let isEditableCodeEditor = !editorContext.readOnly && (
+            editorContext.moduleKind == .java
+                || editorContext.moduleKind == .python
+                || editorContext.moduleKind == .sql
+                || editorContext.moduleKind == .web
+        )
+        if isEditableCodeEditor {
+            definitions.append(("/", .command, "Kommentar umschalten", "toggleComment"))
+            definitions.append(("7", [.command, .shift], "Kommentar umschalten (QWERTZ)", "toggleComment"))
+            definitions.append(("\t", [], "Einrücken", "indent"))
+            definitions.append(("\t", .shift, "Ausrücken", "outdent"))
+        }
+
+        if editorContext.inExam {
+            definitions.append(("1", .command, "Prüfung Teil A", "switchPartA"))
+            definitions.append(("2", .command, "Prüfung Teil B", "switchPartB"))
+        }
 
         return definitions.map { item in
             let cmd = UIKeyCommand(
@@ -176,10 +204,6 @@ public final class OideWebView: WKWebView {
 
     @objc private func handleShortcutKeyCommand(_ sender: UIKeyCommand) {
         guard let command = sender.propertyList as? String else { return }
-        if command == "indent" {
-            dispatchHostEvent(.insertText(text: "    "))
-            return
-        }
         let event = NativeCommandEvent(
             command: command,
             timestamp: ISO8601DateFormatter().string(from: Date())
@@ -387,6 +411,7 @@ public final class OideWebView: WKWebView {
             loginKeycloak: function() { return invoke("loginKeycloak"); },
             scanQrLogin: function() { return invoke("scanQrLogin"); },
             wipeSharedDevice: function() { return invoke("wipeSharedDevice"); },
+            setAuthToken: function(token) { post(token ? { type: "setAuthToken", token: String(token) } : { type: "setAuthToken" }); },
             setEditorContext: function(context) { post({ type: "setEditorContext", context: context }); },
             onCommand: function(handler) { return subscribe(commandListeners, handler); },
             onInsertText: function(handler) { return subscribe(insertTextListeners, handler); },

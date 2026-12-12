@@ -27,6 +27,7 @@ public final class BackgroundSaveManager {
     private var activeTask: Task<Void, Never>?
     private var activeBackgroundTaskId: UIBackgroundTaskIdentifier = .invalid
     private var pendingOfflineQueue: [NativeDirtyFileSnapshot] = []
+    private var pendingAcksForWeb: [NativeSaveAckEvent] = []
     private var offlineEncryptionKey: SymmetricKey?
 
     public var pendingOfflineSaveCount: Int {
@@ -54,25 +55,39 @@ public final class BackgroundSaveManager {
         self.delegate = delegate
     }
 
-    /// Cancels in-flight flush tasks and clears any in-memory offline queue (used on Shared Wipe).
+    /// Cancels in-flight flush tasks and clears any in-memory offline queue and buffered
+    /// acknowledgements (used on Shared Wipe and shared-device logout — 0 bytes persistent).
     public func cancelAllAndPurgeQueue() {
         activeTask?.cancel()
         activeTask = nil
         pendingOfflineQueue.removeAll()
+        pendingAcksForWeb.removeAll()
         offlineEncryptionKey = nil
         purgeEncryptedOfflineFile()
+    }
+
+    /// Delivers any acknowledgements that completed while the app was backgrounded
+    /// back to the active WebView once the app returns to the foreground.
+    public func drainPendingAcksForWeb() {
+        guard !pendingAcksForWeb.isEmpty else { return }
+        let queued = pendingAcksForWeb
+        pendingAcksForWeb.removeAll()
+        for ack in queued {
+            delegate?.emitNativeSaveAckToWeb(ack)
+        }
     }
 
     /// Flushes dirty files from the active web workbench and any queued offline saves.
     public func flushNow(
         timeoutSeconds: TimeInterval = BackgroundSaveManager.defaultTimeoutSeconds
     ) async -> NativeFlushOfflineResult {
-        var snapshots = await delegate?.requestDirtySnapshotsFromWeb(timeoutSeconds: min(3.0, timeoutSeconds)) ?? []
+        var combinedSnapshots = await delegate?.requestDirtySnapshotsFromWeb(timeoutSeconds: min(3.0, timeoutSeconds)) ?? []
         if !pendingOfflineQueue.isEmpty {
-            snapshots.append(contentsOf: pendingOfflineQueue)
+            combinedSnapshots.append(contentsOf: pendingOfflineQueue)
             pendingOfflineQueue.removeAll()
         }
 
+        let snapshots = Self.deduplicateSnapshotsKeepingLatestSeq(combinedSnapshots)
         guard !snapshots.isEmpty else {
             return NativeFlushOfflineResult(flushedCount: 0, remainingCount: 0)
         }
@@ -87,7 +102,11 @@ public final class BackgroundSaveManager {
             }
             if let ack = await uploadSnapshot(snapshot) {
                 flushedCount += 1
-                delegate?.emitNativeSaveAckToWeb(ack)
+                if UIApplication.shared.applicationState == .active {
+                    delegate?.emitNativeSaveAckToWeb(ack)
+                } else {
+                    pendingAcksForWeb.append(ack)
+                }
             } else {
                 remaining.append(snapshot)
             }
@@ -106,6 +125,27 @@ public final class BackgroundSaveManager {
             flushedCount: flushedCount,
             remainingCount: remaining.count
         )
+    }
+
+    /// Keeps only the highest `clientSeq` per `(workspaceId, fileId)` so stale queued
+    /// snapshots never overwrite newer dirty edits collected from the web workbench.
+    private static func deduplicateSnapshotsKeepingLatestSeq(
+        _ snapshots: [NativeDirtyFileSnapshot]
+    ) -> [NativeDirtyFileSnapshot] {
+        var latestByKey: [String: NativeDirtyFileSnapshot] = [:]
+        var keyOrder: [String] = []
+        for snapshot in snapshots {
+            let key = "\(snapshot.workspaceId)\u{0000}\(snapshot.fileId)"
+            if let existing = latestByKey[key] {
+                if snapshot.clientSeq >= existing.clientSeq {
+                    latestByKey[key] = snapshot
+                }
+            } else {
+                latestByKey[key] = snapshot
+                keyOrder.append(key)
+            }
+        }
+        return keyOrder.compactMap { latestByKey[$0] }
     }
 
     private func registerLifecycleObservers() {
@@ -167,7 +207,13 @@ public final class BackgroundSaveManager {
 
     private func uploadSnapshot(_ snapshot: NativeDirtyFileSnapshot) async -> NativeSaveAckEvent? {
         let baseUrl = configStore.current.serverBaseUrl
-        let path = "\(OideProtocolConstants.apiPrefix)/workspaces/\(snapshot.workspaceId)/files/\(snapshot.fileId)"
+        var pathSegmentAllowed = CharacterSet.urlPathAllowed
+        pathSegmentAllowed.remove(charactersIn: "/")
+        guard let encodedWorkspaceId = snapshot.workspaceId.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed),
+              let encodedFileId = snapshot.fileId.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed) else {
+            return nil
+        }
+        let path = "\(OideProtocolConstants.apiPrefix)/workspaces/\(encodedWorkspaceId)/files/\(encodedFileId)"
         guard let url = URL(string: path, relativeTo: baseUrl)?.absoluteURL else {
             return nil
         }
@@ -176,6 +222,7 @@ public final class BackgroundSaveManager {
         request.httpMethod = "PUT"
         request.timeoutInterval = 8.0
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let token = delegate?.currentBearerToken(), !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
@@ -196,7 +243,9 @@ public final class BackgroundSaveManager {
         do {
             let (data, response) = try await urlSession.data(for: request)
             guard let http = response as? HTTPURLResponse,
-                  (200 ... 299).contains(http.statusCode) || http.statusCode == 409 else {
+                  (200 ... 299).contains(http.statusCode)
+                      || http.statusCode == 409
+                      || http.statusCode == 423 else {
                 return nil
             }
             let decoded = try JSONDecoder().decode(FileSaveResponse.self, from: data)
@@ -205,7 +254,14 @@ public final class BackgroundSaveManager {
                 fileId: snapshot.fileId,
                 outcome: decoded.outcome,
                 version: decoded.version,
-                savedAt: ISO8601DateFormatter().string(from: Date())
+                savedAt: ISO8601DateFormatter().string(from: Date()),
+                clientSessionId: snapshot.clientSessionId,
+                clientSeq: snapshot.clientSeq,
+                contentSha256: decoded.contentSha256,
+                showcaseOptOut: decoded.showcaseOptOut,
+                serverContent: decoded.serverContent,
+                serverVersion: decoded.serverVersion,
+                conflictBackupArtifactId: decoded.conflictBackupArtifactId
             )
         } catch {
             return nil

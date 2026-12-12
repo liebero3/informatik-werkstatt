@@ -233,6 +233,13 @@ const NativeSaveAckEventSchema: JsonSchemaNode = {
     outcome: FileSaveOutcomeSchema as JsonSchemaNode,
     version: { type: "integer", minimum: 0 },
     savedAt: { type: "string", minLength: 1 },
+    clientSessionId: { type: "string", minLength: 1 },
+    clientSeq: { type: "integer", minimum: 0 },
+    contentSha256: { type: "string" },
+    showcaseOptOut: { type: "boolean" },
+    serverContent: { type: "string" },
+    serverVersion: { type: "integer", minimum: 0 },
+    conflictBackupArtifactId: { type: "string", minLength: 1 },
   },
   additionalProperties: false,
 };
@@ -257,6 +264,9 @@ const NativeEditorContextSchema: JsonSchemaNode = {
     moduleKind: ModuleKindSchema as JsonSchemaNode,
     readOnly: { type: "boolean" },
     inExam: { type: "boolean" },
+    filePath: { type: "string", minLength: 1 },
+    canRunTests: { type: "boolean" },
+    tabSize: { type: "integer", minimum: 1, maximum: 8 },
   },
   additionalProperties: false,
 };
@@ -411,6 +421,14 @@ const NativeBridgeWebToHostMessageSchema: JsonSchemaNode = {
       properties: {
         type: { type: "string", const: "setEditorContext" },
         context: NativeEditorContextSchema,
+      },
+    },
+    {
+      type: "object",
+      required: ["type"],
+      properties: {
+        type: { type: "string", const: "setAuthToken" },
+        token: { type: "string" },
       },
     },
     {

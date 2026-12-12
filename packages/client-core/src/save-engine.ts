@@ -643,30 +643,42 @@ export class SaveEngine {
 
   /**
    * Applies an acknowledgement received from the native iPadOS background save manager.
-   * Only clears dirty state, debounce timer, and journal entry if no newer local edit
-   * arrived since the snapshot was collected (`clientSeq === lastCollectedNativeSeq`).
+   * - Rejects acknowledgements after `dispose()` or from a different `clientSessionId`.
+   * - Only clears dirty state, debounce timer, and journal entry if no newer local edit
+   *   arrived since the snapshot was collected (`ackSeq === state.clientSeq`).
+   * - Propagates `saved`, `conflict`, `exam_late_save`, and `stale_client_seq` outcomes
+   *   to the registered callbacks so the web UI stays truthful after returning from background.
    */
   async applyNativeSaveAck(ack: NativeSaveAckEvent): Promise<void> {
+    if (this.disposed) {
+      return;
+    }
+    if (
+      ack.clientSessionId !== undefined &&
+      ack.clientSessionId !== this.clientSessionId
+    ) {
+      return;
+    }
+
     const state = this.files.get(makeFileKey(ack.workspaceId, ack.fileId));
     if (state === undefined) {
       return;
     }
 
+    const ackSeq = ack.clientSeq ?? state.lastCollectedNativeSeq;
+    const matchesLatestLocalEdit = ackSeq !== null && ackSeq === state.clientSeq;
+
     if (isSuccessOutcome(ack.outcome)) {
       if (ack.version > state.expectedVersion) {
         state.expectedVersion = ack.version;
       }
-      if (
-        state.lastCollectedNativeSeq !== null &&
-        state.clientSeq === state.lastCollectedNativeSeq &&
-        !state.inFlight &&
-        !state.pendingFlush
-      ) {
+      if (matchesLatestLocalEdit && !state.inFlight && !state.pendingFlush) {
         if (state.debounceTimer !== null) {
           clearTimeout(state.debounceTimer);
           state.debounceTimer = null;
         }
         state.dirty = false;
+        state.staleSeqRetries = 0;
         state.lastFailureKind = null;
         state.lastCollectedNativeSeq = null;
         try {
@@ -678,7 +690,63 @@ export class SaveEngine {
             error,
           });
         }
+        this.onSaved?.({
+          workspaceId: ack.workspaceId,
+          fileId: ack.fileId,
+          outcome: ack.outcome,
+          version: ack.version,
+          contentSha256: ack.contentSha256 ?? "",
+          showcaseOptOut: ack.showcaseOptOut ?? false,
+        });
       }
+      return;
+    }
+
+    if (ack.outcome === "conflict") {
+      if (state.debounceTimer !== null) {
+        clearTimeout(state.debounceTimer);
+        state.debounceTimer = null;
+      }
+      state.lastFailureKind = "conflict";
+      this.onConflict?.({
+        workspaceId: ack.workspaceId,
+        fileId: ack.fileId,
+        localContent: state.content,
+        serverContent: ack.serverContent,
+        serverVersion: ack.serverVersion ?? ack.version,
+        conflictBackupArtifactId: ack.conflictBackupArtifactId,
+      });
+      return;
+    }
+
+    if (ack.outcome === "exam_late_save") {
+      if (state.debounceTimer !== null) {
+        clearTimeout(state.debounceTimer);
+        state.debounceTimer = null;
+      }
+      state.lastFailureKind = "frozen";
+      this.onExamLateSave?.({
+        workspaceId: ack.workspaceId,
+        fileId: ack.fileId,
+        localContent: state.content,
+        serverVersion: ack.version,
+        contentSha256: ack.contentSha256 ?? "",
+      });
+      return;
+    }
+
+    if (ack.outcome === "stale_client_seq") {
+      state.expectedVersion = Math.max(state.expectedVersion, ack.version);
+      const reportedSeq = ackSeq ?? state.clientSeq;
+      if (state.clientSeq <= reportedSeq) {
+        state.clientSeq = reportedSeq + 1;
+      }
+      this.onStaleSeq?.({
+        workspaceId: ack.workspaceId,
+        fileId: ack.fileId,
+        sentSeq: reportedSeq,
+        serverVersion: ack.version,
+      });
     }
   }
 

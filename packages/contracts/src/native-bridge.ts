@@ -108,6 +108,13 @@ export interface NativeSaveAckEvent {
   readonly outcome: FileSaveOutcome;
   readonly version: number;
   readonly savedAt: string;
+  readonly clientSessionId?: string;
+  readonly clientSeq?: number;
+  readonly contentSha256?: string;
+  readonly showcaseOptOut?: boolean;
+  readonly serverContent?: string;
+  readonly serverVersion?: number;
+  readonly conflictBackupArtifactId?: string;
 }
 
 /**
@@ -128,6 +135,9 @@ export interface NativeEditorContext {
   readonly moduleKind: Static<typeof ModuleKindSchema>;
   readonly readOnly: boolean;
   readonly inExam: boolean;
+  readonly filePath?: string;
+  readonly canRunTests?: boolean;
+  readonly tabSize?: number;
 }
 
 /**
@@ -141,6 +151,7 @@ export interface OideNativeBridgeV1 {
   loginKeycloak(): Promise<{ readonly exchangeToken: string }>;
   scanQrLogin(): Promise<{ readonly rawPayload: string }>;
   wipeSharedDevice(): Promise<void>;
+  setAuthToken?(token: string | null): void;
   setEditorContext(context: NativeEditorContext): void;
   onCommand(handler: (event: NativeCommandEvent) => void): () => void;
   onInsertText(handler: (text: string) => void): () => void;

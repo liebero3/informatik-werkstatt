@@ -22,6 +22,15 @@ export interface NativeSaveEngineTarget {
 }
 
 /**
+ * Minimal target interface implemented by `AuthClient` for syncing the short-lived
+ * in-RAM Bearer token to the native iPadOS `BackgroundSaveManager` (0 bytes persistent).
+ */
+export interface NativeAuthClientTarget {
+  getAccessToken(): string | null;
+  onAuthChange(listener: () => void): () => void;
+}
+
+/**
  * Container object inspected for `oideNative` (defaults to `globalThis`).
  */
 export interface NativeBridgeHostGlobal {
@@ -53,6 +62,7 @@ export function isOideNativeBridgeV1(candidate: unknown): candidate is OideNativ
  */
 export class NativeHostAdapter implements KeepaliveNativeBypassAdapter {
   private readonly bridge: OideNativeBridgeV1 | null;
+  private activeSaveBindingToken = 0;
 
   constructor(hostGlobal: NativeBridgeHostGlobal = globalThis as NativeBridgeHostGlobal) {
     this.bridge = isOideNativeBridgeV1(hostGlobal.oideNative)
@@ -86,6 +96,30 @@ export class NativeHostAdapter implements KeepaliveNativeBypassAdapter {
       return null;
     }
     return this.bridge.getDiagnostics();
+  }
+
+  setAuthToken(token: string | null): void {
+    this.bridge?.setAuthToken?.(token);
+  }
+
+  /**
+   * Synchronizes the short-lived in-RAM Bearer token from `AuthClient` to the native
+   * iPadOS host so `BackgroundSaveManager` can authorize background `PUT` requests.
+   * Clears the native token on unbind (zero persistent storage).
+   */
+  bindAuthClient(authClient: NativeAuthClientTarget): () => void {
+    if (this.bridge === null) {
+      return () => {};
+    }
+    const syncToken = () => {
+      this.setAuthToken(authClient.getAccessToken());
+    };
+    syncToken();
+    const unsubscribe = authClient.onAuthChange(syncToken);
+    return () => {
+      unsubscribe();
+      this.setAuthToken(null);
+    };
   }
 
   setEditorContext(context: NativeEditorContext): void {
@@ -132,16 +166,42 @@ export class NativeHostAdapter implements KeepaliveNativeBypassAdapter {
 
   /**
    * Wires `SaveEngine` dirty snapshot collection and native save acknowledgements
-   * to `window.oideNative`. Returns an unsubscribe callback.
+   * to `window.oideNative`. Returns an unsubscribe callback that detaches both
+   * the ack listener and the dirty snapshot collector so late callbacks never
+   * confirm edits on a replaced or disposed `SaveEngine`.
    */
   bindSaveEngine(saveEngine: NativeSaveEngineTarget): () => void {
     if (this.bridge === null) {
       return () => {};
     }
-    this.bridge.registerDirtyCollector(() => saveEngine.collectDirtySnapshots());
-    return this.bridge.onNativeSaveAck((ack) => {
+    const bindingToken = ++this.activeSaveBindingToken;
+    let active = true;
+    const bridge = this.bridge;
+
+    bridge.registerDirtyCollector(() => {
+      if (!active || this.activeSaveBindingToken !== bindingToken) {
+        return [];
+      }
+      return saveEngine.collectDirtySnapshots();
+    });
+
+    const unsubscribeAck = bridge.onNativeSaveAck((ack) => {
+      if (!active || this.activeSaveBindingToken !== bindingToken) {
+        return;
+      }
       void saveEngine.applyNativeSaveAck(ack);
     });
+
+    return () => {
+      if (!active) {
+        return;
+      }
+      active = false;
+      unsubscribeAck();
+      if (this.activeSaveBindingToken === bindingToken) {
+        bridge.registerDirtyCollector(() => []);
+      }
+    };
   }
 
   /**
