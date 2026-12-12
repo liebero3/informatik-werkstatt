@@ -1,13 +1,95 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 
 const DIST_DIR = resolve(import.meta.dirname, "../dist");
 const ASSETS_DIR = join(DIST_DIR, "assets");
 
+interface ZoneBundleBudget {
+  readonly entryHtml: string;
+  readonly maxRawBytes: number;
+  readonly maxGzipBytes: number;
+  readonly note: string;
+}
+
+/**
+ * Deterministic bundle-budget ratchet ceilings (raw + gzip) for all 4 zones.
+ *
+ * Baseline measurements (post-PR #81, ~10% ratchet headroom):
+ * - ide.html     + refs: 2,397,661 B raw | 740,471 B gz  -> post-#57 lazy-loading target: <= 1,100 KiB raw / <= 350 KiB gz
+ * - control.html + refs: 1,619,118 B raw | 540,166 B gz  -> post-#57 lazy-loading target: <=   650 KiB raw / <= 200 KiB gz
+ * - embed.html   + refs:   948,010 B raw | 318,420 B gz  -> post-#57 lazy-loading target: <=   450 KiB raw / <= 150 KiB gz
+ * - sandbox.html + refs:     3,514 B raw |   1,896 B gz  -> hard Zone-4 ceiling: <= 4 KiB (4,096 B) raw
+ * - loader.js          :     4,574 B raw |   1,867 B gz  -> keep embed loader ultra-lightweight (<= 5 KiB raw)
+ *
+ * Tighten these ceilings immediately when #57 (workspace code-splitting / lazy loading) lands.
+ */
+const ZONE_BUNDLE_BUDGETS: readonly ZoneBundleBudget[] = [
+  {
+    entryHtml: "ide.html",
+    maxRawBytes: 2_640_000,
+    maxGzipBytes: 815_000,
+    note: "Zone 1 IDE (tighten after #57 lazy-loading to <= 350 KiB gzip)",
+  },
+  {
+    entryHtml: "control.html",
+    maxRawBytes: 1_785_000,
+    maxGzipBytes: 595_000,
+    note: "Zone 2 Control/Cockpit (tighten after #57 lazy-loading to <= 200 KiB gzip)",
+  },
+  {
+    entryHtml: "embed.html",
+    maxRawBytes: 1_045_000,
+    maxGzipBytes: 351_000,
+    note: "Zone 3 Embed (tighten after #57 lazy-loading to <= 150 KiB gzip)",
+  },
+  {
+    entryHtml: "sandbox.html",
+    maxRawBytes: 4_096,
+    maxGzipBytes: 2_200,
+    note: "Zone 4 Sandbox bootstrap (hard <= 4 KB raw ceiling)",
+  },
+];
+
+const LOADER_BUDGET = {
+  maxRawBytes: 5_120,
+  maxGzipBytes: 2_100,
+} as const;
+
 function extractReferencedAssetPaths(html: string): string[] {
   const matches = [...html.matchAll(/(?:src|href)="\.?\/(assets\/[^"]+)"/g)];
-  return matches.map((m) => m[1] ?? "").filter((p) => p.length > 0);
+  return [...new Set(matches.map((m) => m[1] ?? "").filter((p) => p.length > 0))];
+}
+
+function measureFileBytes(filePath: string): { rawBytes: number; gzipBytes: number } {
+  const rawBytes = statSync(filePath).size;
+  const gzPath = `${filePath}.gz`;
+  const gzipBytes = existsSync(gzPath)
+    ? statSync(gzPath).size
+    : gzipSync(readFileSync(filePath), { level: 9 }).length;
+  return { rawBytes, gzipBytes };
+}
+
+function measureZoneBundle(entryHtml: string): {
+  rawBytes: number;
+  gzipBytes: number;
+  files: string[];
+} {
+  const htmlPath = join(DIST_DIR, entryHtml);
+  const html = readFileSync(htmlPath, "utf8");
+  const refs = extractReferencedAssetPaths(html);
+  const files = [entryHtml, ...refs];
+
+  let rawBytes = 0;
+  let gzipBytes = 0;
+  for (const relPath of files) {
+    const measured = measureFileBytes(join(DIST_DIR, relPath));
+    rawBytes += measured.rawBytes;
+    gzipBytes += measured.gzipBytes;
+  }
+
+  return { rawBytes, gzipBytes, files };
 }
 
 describe("apps/web 4-zone Vite 8 build output", () => {
@@ -114,5 +196,35 @@ describe("apps/web 4-zone Vite 8 build output", () => {
       (f) => f.includes(".map.") || f.endsWith(".map.br") || f.endsWith(".map.gz"),
     );
     expect(forbiddenCompressedMaps).toEqual([]);
+  });
+
+  it("enforces deterministic raw + gzip bundle-budget ratchet ceilings for all 4 zones and loader.js", () => {
+    for (const budget of ZONE_BUNDLE_BUDGETS) {
+      const measured = measureZoneBundle(budget.entryHtml);
+      expect(
+        measured.files.length,
+        `${budget.entryHtml} should reference at least one built asset`,
+      ).toBeGreaterThan(1);
+      expect(
+        measured.rawBytes,
+        `${budget.entryHtml} raw bundle size (${measured.rawBytes} B) exceeded ceiling (${budget.maxRawBytes} B) — ${budget.note}`,
+      ).toBeLessThanOrEqual(budget.maxRawBytes);
+      expect(
+        measured.gzipBytes,
+        `${budget.entryHtml} gzip bundle size (${measured.gzipBytes} B) exceeded ceiling (${budget.maxGzipBytes} B) — ${budget.note}`,
+      ).toBeLessThanOrEqual(budget.maxGzipBytes);
+    }
+
+    const loaderPath = join(DIST_DIR, "loader.js");
+    expect(existsSync(loaderPath), "dist/loader.js must exist").toBe(true);
+    const loaderMeasured = measureFileBytes(loaderPath);
+    expect(
+      loaderMeasured.rawBytes,
+      `loader.js raw size (${loaderMeasured.rawBytes} B) exceeded ceiling (${LOADER_BUDGET.maxRawBytes} B)`,
+    ).toBeLessThanOrEqual(LOADER_BUDGET.maxRawBytes);
+    expect(
+      loaderMeasured.gzipBytes,
+      `loader.js gzip size (${loaderMeasured.gzipBytes} B) exceeded ceiling (${LOADER_BUDGET.maxGzipBytes} B)`,
+    ).toBeLessThanOrEqual(LOADER_BUDGET.maxGzipBytes);
   });
 });
