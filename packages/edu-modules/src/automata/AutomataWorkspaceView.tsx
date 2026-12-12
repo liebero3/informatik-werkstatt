@@ -194,6 +194,9 @@ export function computeAutomatonViewBox(
   let maxY = Number.NEGATIVE_INFINITY;
 
   const includePoint = (x: number, y: number) => {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      return;
+    }
     if (x < minX) minX = x;
     if (y < minY) minY = y;
     if (x > maxX) maxX = x;
@@ -234,6 +237,15 @@ export function computeAutomatonViewBox(
       const midY = (fromState.y + toState.y) / 2 + ny * 28;
       includePoint(midX, midY);
     }
+  }
+
+  if (
+    !Number.isFinite(minX) ||
+    !Number.isFinite(minY) ||
+    !Number.isFinite(maxX) ||
+    !Number.isFinite(maxY)
+  ) {
+    return { minX: 0, minY: 0, width: 320, height: 200 };
   }
 
   minX -= padding;

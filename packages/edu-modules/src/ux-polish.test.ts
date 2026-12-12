@@ -16,7 +16,11 @@ import {
 } from "./python/PythonWorkspaceView.js";
 import { classifySqlExecutionError } from "./sql/SqlWorkspaceView.js";
 import { isShortViewportHeight } from "./blocks/BlocksWorkspaceView.js";
-import { isCompactStruktogrammViewport } from "./struktogramm/StruktogrammView.js";
+import {
+  isCompactStruktogrammViewport,
+  resolveEffectiveHideCode,
+  resolveInitialHideCodePane,
+} from "./struktogramm/StruktogrammView.js";
 import { computeAutomatonViewBox } from "./automata/AutomataWorkspaceView.js";
 import { getAutomataPreset } from "./automata/examples.js";
 
@@ -118,6 +122,22 @@ describe("Edu-modules R2-4 UX polish helpers (#100, #104, #105, #107, #114)", ()
       expect(isCompactStruktogrammViewport(320, 568)).toBe(true);
       expect(isCompactStruktogrammViewport(1280, 800)).toBe(false);
     });
+
+    it("keeps Struktogramm hideCodePane authoritative after edits unless pseudocodeLock is active", () => {
+      // Initial state honors both document setting and compact viewport thresholds
+      expect(resolveInitialHideCodePane(true, 1280, 800)).toBe(true);
+      expect(resolveInitialHideCodePane(false, 844, 390)).toBe(true);
+      expect(resolveInitialHideCodePane(false, 320, 568)).toBe(true);
+      expect(resolveInitialHideCodePane(false, 1280, 800)).toBe(false);
+
+      // Once user toggles "Pseudocode anzeigen" (hideCodePane = false), code pane becomes visible
+      // even if serialized doc previously persisted hideCode: true
+      expect(resolveEffectiveHideCode(false, false)).toBe(false);
+      expect(resolveEffectiveHideCode(false, true)).toBe(true);
+      // pseudocodeLock always forces hideCode
+      expect(resolveEffectiveHideCode(true, false)).toBe(true);
+      expect(resolveEffectiveHideCode(true, true)).toBe(true);
+    });
   });
 
   describe("#105: Automaton tight padded SVG viewBox calculation", () => {
@@ -151,6 +171,14 @@ describe("Edu-modules R2-4 UX polish helpers (#100, #104, #105, #107, #114)", ()
       for (const s of selfLoopStates) {
         expect(vb.minY).toBeLessThanOrEqual(s.y - 28 - 54);
       }
+    });
+
+    it("ignores non-finite state coordinates gracefully without producing NaN viewBox", () => {
+      const vb = computeAutomatonViewBox(
+        [{ id: "q0", label: "q0", x: Number.NaN, y: Number.POSITIVE_INFINITY, isStart: true, isAccepting: false }],
+        [],
+      );
+      expect(vb).toEqual({ minX: 0, minY: 0, width: 320, height: 200 });
     });
   });
 });

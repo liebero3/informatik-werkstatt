@@ -870,7 +870,11 @@ export function BlocksWorkspaceView({
     const scroll = () => {
       const root = blockStackRef.current;
       if (root === null) return;
-      const target = root.querySelector(`[data-block-id="${CSS.escape(blockId)}"]`);
+      const escapedId =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(blockId)
+          : blockId.replace(/["\\]/g, "\\$&");
+      const target = root.querySelector(`[data-block-id="${escapedId}"]`);
       if (target !== null && typeof target.scrollIntoView === "function") {
         target.scrollIntoView({ block: "nearest" });
       }

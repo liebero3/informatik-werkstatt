@@ -548,16 +548,6 @@ export function SqlWorkspaceView({
           <span>{running ? "Läuft…" : "Ausführen"}</span>
         </button>
 
-        {effectiveIsGuest && onRequestLogin !== undefined ? (
-          <button
-            type="button"
-            class="oide-btn oide-btn--compact oide-btn--primary"
-            onClick={onRequestLogin}
-          >
-            Anmelden
-          </button>
-        ) : null}
-
         <select
           aria-label="SQL-Profil"
           class="oide-select oide-toolbar-select"

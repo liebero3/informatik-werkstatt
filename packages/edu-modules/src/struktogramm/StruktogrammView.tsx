@@ -95,6 +95,43 @@ export function isCompactStruktogrammViewport(widthPx: number, heightPx: number)
   return (heightPx > 0 && heightPx <= 520) || (widthPx > 0 && widthPx <= 420);
 }
 
+/** Computes initial visibility of the Struktogramm code pane from document settings and viewport size (#104). */
+export function resolveInitialHideCodePane(
+  docHideCode: boolean | undefined,
+  widthPx: number,
+  heightPx: number,
+): boolean {
+  return docHideCode === true || isCompactStruktogrammViewport(widthPx, heightPx);
+}
+
+/**
+ * Computes effective `hide-code` state: `pseudocodeLock` always forces hiding,
+ * otherwise the interactive `hideCodePane` state is authoritative so toggling
+ * "Pseudocode anzeigen" works reliably even after `serializeDocument()` writes
+ * `settings.hideCode: true` back into `value` (#104).
+ */
+export function resolveEffectiveHideCode(
+  pseudocodeLock: boolean,
+  hideCodePane: boolean,
+): boolean {
+  return pseudocodeLock || hideCodePane;
+}
+
+function syncHideCodeAttribute(
+  el: HTMLElement,
+  readOnly: boolean,
+  effectiveHideCode: boolean,
+): void {
+  if (effectiveHideCode) {
+    el.setAttribute("hide-code", "");
+  } else {
+    el.removeAttribute("hide-code");
+  }
+  if (!readOnly && "codeHidden" in el) {
+    (el as StruktolabEditorElement).codeHidden = effectiveHideCode;
+  }
+}
+
 function applyDocToElement(
   el: HTMLElement,
   doc: StruktogrammDocument,
@@ -104,22 +141,17 @@ function applyDocToElement(
   hideCodeOverride: boolean,
 ): void {
   const colorMode = theme === "hc-light" || theme === "hc-dark" ? "bw" : doc.settings.colorMode;
-  const effectiveHideCode = pseudocodeLock || hideCodeOverride || doc.settings.hideCode === true;
+  const effectiveHideCode = resolveEffectiveHideCode(pseudocodeLock, hideCodeOverride);
   el.setAttribute("lang", doc.settings.lang);
   el.setAttribute("font-size", doc.settings.fontSize);
   el.setAttribute("color-mode", colorMode);
 
   if (pseudocodeLock) {
     el.setAttribute("code-mode", "pseudocode");
-    el.setAttribute("hide-code", "");
   } else {
     el.setAttribute("code-mode", doc.settings.codeMode);
-    if (effectiveHideCode) {
-      el.setAttribute("hide-code", "");
-    } else {
-      el.removeAttribute("hide-code");
-    }
   }
+  syncHideCodeAttribute(el, readOnly, effectiveHideCode);
 
   if (readOnly) {
     const renderer = el as StruktolabRendererElement;
@@ -132,7 +164,7 @@ function applyDocToElement(
       settings: {
         ...doc.settings,
         colorMode,
-        ...(effectiveHideCode ? { hideCode: true } : { hideCode: false }),
+        hideCode: effectiveHideCode,
         ...(pseudocodeLock ? { codeMode: "pseudocode" as const, hideCode: true } : {}),
       },
       ...(doc.code !== undefined && !pseudocodeLock ? { code: doc.code } : {}),
@@ -169,9 +201,11 @@ export function StruktogrammView({
   pseudocodeLockRef.current = pseudocodeLock;
 
   const [hideCodePane, setHideCodePane] = useState<boolean>(() =>
-    typeof window !== "undefined"
-      ? isCompactStruktogrammViewport(window.innerWidth, window.innerHeight)
-      : false,
+    resolveInitialHideCodePane(
+      doc.settings.hideCode,
+      typeof window !== "undefined" ? window.innerWidth : 0,
+      typeof window !== "undefined" ? window.innerHeight : 0,
+    ),
   );
   const hideCodePaneRef = useRef<boolean>(hideCodePane);
   hideCodePaneRef.current = hideCodePane;
@@ -226,7 +260,7 @@ export function StruktogrammView({
     [readOnly],
   );
 
-  // Sync external prop changes (value, theme, pseudocodeLock, compact code toggle) into the mounted element.
+  // Sync external prop changes (value, theme, pseudocodeLock) into the mounted element.
   useEffect(() => {
     const el = elementRef.current;
     if (el === null) {
@@ -236,8 +270,18 @@ export function StruktogrammView({
       lastEmittedJsonRef.current = null;
       return;
     }
-    applyDocToElement(el, doc, readOnly, theme, pseudocodeLock, hideCodePane);
-  }, [doc, hideCodePane, pseudocodeLock, readOnly, theme, value]);
+    applyDocToElement(el, doc, readOnly, theme, pseudocodeLock, hideCodePaneRef.current);
+  }, [doc, pseudocodeLock, readOnly, theme, value]);
+
+  // Toggle the code pane attribute directly without re-running `applyDocument` / `loadJSON`
+  // so `<struktolab-editor>` preserves its Undo/Redo stack across toggles (#104).
+  useEffect(() => {
+    const el = elementRef.current;
+    if (el === null) {
+      return;
+    }
+    syncHideCodeAttribute(el, readOnly, resolveEffectiveHideCode(pseudocodeLock, hideCodePane));
+  }, [hideCodePane, pseudocodeLock, readOnly]);
 
   return (
     <div
