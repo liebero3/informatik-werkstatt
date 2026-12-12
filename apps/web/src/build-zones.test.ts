@@ -16,33 +16,31 @@ interface ZoneBundleBudget {
 /**
  * Deterministic bundle-budget ratchet ceilings (raw + gzip) for all 4 zones.
  *
- * Baseline measurements (post-PR #81, ~10% ratchet headroom):
- * - ide.html     + refs: 2,397,661 B raw | 740,471 B gz  -> post-#57 lazy-loading target: <= 1,100 KiB raw / <= 350 KiB gz
- * - control.html + refs: 1,619,118 B raw | 540,166 B gz  -> post-#57 lazy-loading target: <=   650 KiB raw / <= 200 KiB gz
- * - embed.html   + refs:   948,010 B raw | 318,420 B gz  -> post-#57 lazy-loading target: <=   450 KiB raw / <= 150 KiB gz
- * - sandbox.html + refs:     3,514 B raw |   1,896 B gz  -> hard Zone-4 ceiling: <= 4 KiB (4,096 B) raw
- * - loader.js          :     4,574 B raw |   1,867 B gz  -> keep embed loader ultra-lightweight (<= 5 KiB raw)
- *
- * Tighten these ceilings immediately when #57 (workspace code-splitting / lazy loading) lands.
+ * Post-#57 lazy-loading measurements (with ~15-20% ratchet headroom):
+ * - ide.html     + refs: 431,789 B raw | 125,401 B gz (down from 2,541,904 B / 779,716 B gz, -83.9%)
+ * - control.html + refs: 328,135 B raw |  90,958 B gz (down from 1,703,446 B / 561,849 B gz, -83.8%)
+ * - embed.html   + refs: 111,081 B raw |  31,192 B gz (down from 1,028,769 B / 339,603 B gz, -90.8%)
+ * - sandbox.html + refs:   3,514 B raw |   1,896 B gz -> hard Zone-4 ceiling: <= 4 KiB (4,096 B) raw
+ * - loader.js          :   4,574 B raw |   1,867 B gz -> keep embed loader ultra-lightweight (<= 5 KiB raw)
  */
 const ZONE_BUNDLE_BUDGETS: readonly ZoneBundleBudget[] = [
   {
     entryHtml: "ide.html",
-    maxRawBytes: 2_640_000,
-    maxGzipBytes: 815_000,
-    note: "Zone 1 IDE (tighten after #57 lazy-loading to <= 350 KiB gzip)",
+    maxRawBytes: 520_000,
+    maxGzipBytes: 150_000,
+    note: "Zone 1 IDE shell (post-#57 lazy-loading ceiling <= 150 KB gzip)",
   },
   {
     entryHtml: "control.html",
-    maxRawBytes: 1_785_000,
-    maxGzipBytes: 595_000,
-    note: "Zone 2 Control/Cockpit (tighten after #57 lazy-loading to <= 200 KiB gzip)",
+    maxRawBytes: 400_000,
+    maxGzipBytes: 115_000,
+    note: "Zone 2 Control/Cockpit (post-#57 lazy StruktogrammRenderer)",
   },
   {
     entryHtml: "embed.html",
-    maxRawBytes: 1_045_000,
-    maxGzipBytes: 351_000,
-    note: "Zone 3 Embed (tighten after #57 lazy-loading to <= 150 KiB gzip)",
+    maxRawBytes: 145_000,
+    maxGzipBytes: 42_000,
+    note: "Zone 3 Embed shell (post-#57 lazy sql/stage separation)",
   },
   {
     entryHtml: "sandbox.html",
@@ -57,9 +55,56 @@ const LOADER_BUDGET = {
   maxGzipBytes: 2_100,
 } as const;
 
+const WORKSHOP_CHUNK_MAX_GZIP_BYTES = 250 * 1024;
+
 function extractReferencedAssetPaths(html: string): string[] {
   const matches = [...html.matchAll(/(?:src|href)="\.?\/(assets\/[^"]+)"/g)];
   return [...new Set(matches.map((m) => m[1] ?? "").filter((p) => p.length > 0))];
+}
+
+/**
+ * Recursively collects all JS/CSS assets reachable from an HTML entry point,
+ * following both static `import` statements and Vite's `__vite__mapDeps` dynamic
+ * import lists so zone isolation checks cover transitive lazy chunks as well.
+ */
+function collectTransitiveAssetPaths(entryHtml: string): string[] {
+  const html = readFileSync(join(DIST_DIR, entryHtml), "utf8");
+  const queue = extractReferencedAssetPaths(html);
+  const visited = new Set<string>();
+
+  while (queue.length > 0) {
+    const relPath = queue.shift()!;
+    if (visited.has(relPath)) {
+      continue;
+    }
+    const absPath = join(DIST_DIR, relPath);
+    if (!existsSync(absPath)) {
+      continue;
+    }
+    visited.add(relPath);
+
+    if (!relPath.endsWith(".js")) {
+      continue;
+    }
+    const content = readFileSync(absPath, "utf8");
+
+    // Static and dynamic relative imports: `./chunk-XYZ.js`
+    for (const match of content.matchAll(/["']\.\/([A-Za-z0-9_.-]+\.(?:js|css))["']/g)) {
+      const next = `assets/${match[1]}`;
+      if (!visited.has(next)) {
+        queue.push(next);
+      }
+    }
+    // Vite preload map entries: `"assets/chunk-XYZ.js"`
+    for (const match of content.matchAll(/["'](assets\/[A-Za-z0-9_.-]+\.(?:js|css))["']/g)) {
+      const next = match[1]!;
+      if (!visited.has(next)) {
+        queue.push(next);
+      }
+    }
+  }
+
+  return [...visited];
 }
 
 function measureFileBytes(filePath: string): { rawBytes: number; gzipBytes: number } {
@@ -104,7 +149,10 @@ describe("apps/web 4-zone Vite 8 build output", () => {
     const assetFiles = readdirSync(ASSETS_DIR);
     const jsFiles = assetFiles.filter((f) => f.endsWith(".js"));
     const appJsFiles = jsFiles.filter(
-      (f) => !f.startsWith("modulepreload-polyfill-") && !f.startsWith("rolldown-runtime-"),
+      (f) =>
+        !f.startsWith("modulepreload-polyfill-") &&
+        !f.startsWith("rolldown-runtime-") &&
+        statSync(join(ASSETS_DIR, f)).size >= 128,
     );
     const mapFiles = new Set(assetFiles.filter((f) => f.endsWith(".js.map")));
 
@@ -138,10 +186,15 @@ describe("apps/web 4-zone Vite 8 build output", () => {
     for (const nonIdeHtml of ["control.html", "embed.html", "sandbox.html"]) {
       const html = readFileSync(join(DIST_DIR, nonIdeHtml), "utf8");
       expect(html).not.toContain(".worker-");
+
+      const transitive = collectTransitiveAssetPaths(nonIdeHtml);
+      for (const relPath of transitive) {
+        expect(relPath).not.toContain(".worker-");
+      }
     }
   });
 
-  it("keeps Zone 4 sandbox bootstrap minimal (<= 4 KB JS)", () => {
+  it("keeps Zone 4 sandbox bootstrap minimal (<= 4 KB JS) and free of forbidden tokens", () => {
     const sandboxHtml = readFileSync(join(DIST_DIR, "sandbox.html"), "utf8");
     const refs = extractReferencedAssetPaths(sandboxHtml).filter((r) => r.endsWith(".js"));
     expect(refs.length).toBeGreaterThan(0);
@@ -151,12 +204,19 @@ describe("apps/web 4-zone Vite 8 build output", () => {
       totalJsBytes += statSync(join(DIST_DIR, ref)).size;
     }
     expect(totalJsBytes).toBeLessThanOrEqual(4096);
+
+    const transitive = collectTransitiveAssetPaths("sandbox.html");
+    for (const relPath of transitive) {
+      const content = readFileSync(join(DIST_DIR, relPath), "utf8");
+      expect(content).not.toContain("/api/v2/auth");
+      expect(content).not.toContain("cockpit");
+      expect(content).not.toContain("exam_quarantine");
+    }
   });
 
-  it("keeps Zone 3 embed assets free of auth, cockpit, and exam code", () => {
-    const embedHtml = readFileSync(join(DIST_DIR, "embed.html"), "utf8");
-    const refs = extractReferencedAssetPaths(embedHtml);
-    expect(refs.length).toBeGreaterThan(0);
+  it("keeps Zone 3 embed assets (including ALL transitive lazy chunks) free of auth, cockpit, and exam code", () => {
+    const transitive = collectTransitiveAssetPaths("embed.html");
+    expect(transitive.length).toBeGreaterThan(0);
 
     const forbiddenTokens = [
       "dev-login",
@@ -169,10 +229,95 @@ describe("apps/web 4-zone Vite 8 build output", () => {
       "__Host-oide_sid",
     ];
 
-    for (const ref of refs) {
+    for (const ref of transitive) {
       const content = readFileSync(join(DIST_DIR, ref), "utf8");
       for (const token of forbiddenTokens) {
-        expect(content).not.toContain(token);
+        expect(content, `Zone 3 transitive asset ${ref} must not contain "${token}"`).not.toContain(
+          token,
+        );
+      }
+    }
+  });
+
+  it("lazy-loads all 7 workshops without eager preloads and keeps control.html free of struktolab/editor", () => {
+    const ideRefs = extractReferencedAssetPaths(readFileSync(join(DIST_DIR, "ide.html"), "utf8"));
+    const forbiddenIdeEagerPrefixes = [
+      "assets/java-",
+      "assets/python-",
+      "assets/sql-",
+      "assets/blocks-",
+      "assets/web-",
+      "assets/automata-",
+      "assets/struktogramm-",
+      "assets/codemirror-",
+      "assets/stdlib-",
+      "assets/StageViewport-",
+    ];
+    for (const ref of ideRefs) {
+      for (const prefix of forbiddenIdeEagerPrefixes) {
+        expect(
+          ref.startsWith(prefix),
+          `ide.html must not eagerly preload ${ref}`,
+        ).toBe(false);
+      }
+    }
+
+    const controlRefs = extractReferencedAssetPaths(
+      readFileSync(join(DIST_DIR, "control.html"), "utf8"),
+    );
+    for (const ref of controlRefs) {
+      expect(ref.startsWith("assets/struktogramm-")).toBe(false);
+      expect(ref.startsWith("assets/StruktogrammRenderer-")).toBe(false);
+      expect(ref.startsWith("assets/codemirror-")).toBe(false);
+    }
+
+    // Verify control.html transitive graph NEVER pulls the 775 KB struktolab/editor!
+    const controlTransitive = collectTransitiveAssetPaths("control.html");
+    for (const ref of controlTransitive) {
+      const isStruktogrammEditorChunk =
+        ref.startsWith("assets/struktogramm-") && !ref.startsWith("assets/struktogramm-doc-");
+      expect(
+        isStruktogrammEditorChunk,
+        `control.html transitive graph must not pull editor chunk ${ref}`,
+      ).toBe(false);
+      if (ref.endsWith(".js")) {
+        const content = readFileSync(join(DIST_DIR, ref), "utf8");
+        expect(
+          content,
+          `control.html transitive asset ${ref} must not contain struktolab-editor`,
+        ).not.toContain("struktolab-editor");
+      }
+    }
+
+    // Verify embed.html does not eagerly preload sql or stage views
+    const embedRefs = extractReferencedAssetPaths(
+      readFileSync(join(DIST_DIR, "embed.html"), "utf8"),
+    );
+    for (const ref of embedRefs) {
+      expect(ref.startsWith("assets/sql-")).toBe(false);
+      expect(ref.startsWith("assets/StageViewport-")).toBe(false);
+      expect(ref.startsWith("assets/codemirror-")).toBe(false);
+    }
+
+    // Verify each individual workshop chunk stays <= 250 KiB gzip (#57)
+    const assetFiles = readdirSync(ASSETS_DIR);
+    for (const prefix of [
+      "java-",
+      "python-",
+      "sql-",
+      "blocks-",
+      "web-",
+      "automata-",
+      "struktogramm-",
+    ]) {
+      const matching = assetFiles.filter((f) => f.startsWith(prefix) && f.endsWith(".js"));
+      expect(matching.length, `expected lazy workshop chunk for ${prefix}*.js`).toBeGreaterThanOrEqual(1);
+      for (const chunk of matching) {
+        const measured = measureFileBytes(join(ASSETS_DIR, chunk));
+        expect(
+          measured.gzipBytes,
+          `workshop chunk ${chunk} (${measured.gzipBytes} B gz) exceeded 250 KiB gzip budget`,
+        ).toBeLessThanOrEqual(WORKSHOP_CHUNK_MAX_GZIP_BYTES);
       }
     }
   });

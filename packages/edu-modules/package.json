@@ -5,9 +5,17 @@
   "type": "module",
   "license": "MIT",
   "exports": {
+    "./meta": {
+      "types": "./dist/meta/index.d.ts",
+      "import": "./dist/meta/index.js"
+    },
     "./struktogramm": {
       "types": "./dist/struktogramm/index.d.ts",
       "import": "./dist/struktogramm/index.js"
+    },
+    "./struktogramm/renderer": {
+      "types": "./dist/struktogramm/StruktogrammRenderer.d.ts",
+      "import": "./dist/struktogramm/StruktogrammRenderer.js"
     },
     "./sql": {
       "types": "./dist/sql/index.d.ts",

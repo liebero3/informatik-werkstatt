@@ -1,6 +1,30 @@
 import { resolve } from "node:path";
 import { defineConfig } from "vite";
 
+/**
+ * Pure ESM packages in this monorepo (plus CodeMirror/Lezer) whose JS modules
+ * have no import-time side effects. Marking them side-effect-free for Rolldown
+ * allows `ide.html`, `control.html`, and `embed.html` to tree-shake unused barrel
+ * re-exports (such as `CodeEditorCm6` from `@oide/ui`) into lazy workshop chunks.
+ */
+function hasModuleSideEffects(id: string): boolean {
+  const normalized = id.replace(/\\/g, "/");
+  if (normalized.endsWith(".css")) {
+    return true;
+  }
+  if (
+    normalized.includes("/packages/ui/dist/") ||
+    normalized.includes("/packages/contracts/dist/") ||
+    normalized.includes("/node_modules/@codemirror/") ||
+    normalized.includes("/node_modules/@lezer/") ||
+    normalized.includes("/node_modules/.pnpm/@codemirror+") ||
+    normalized.includes("/node_modules/.pnpm/@lezer+")
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export default defineConfig({
   base: "/",
   build: {
@@ -8,12 +32,41 @@ export default defineConfig({
     emptyOutDir: true,
     sourcemap: "hidden",
     target: "es2024",
-    rollupOptions: {
+    rolldownOptions: {
+      treeshake: {
+        moduleSideEffects: hasModuleSideEffects,
+      },
       input: {
         ide: resolve(import.meta.dirname, "ide.html"),
         control: resolve(import.meta.dirname, "control.html"),
         embed: resolve(import.meta.dirname, "embed.html"),
         sandbox: resolve(import.meta.dirname, "sandbox.html"),
+      },
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: "preact",
+              test: /\/node_modules\/(?:\.pnpm\/)?preact/,
+              priority: 30,
+            },
+            {
+              name: "typebox",
+              test: /\/node_modules\/(?:\.pnpm\/)?typebox/,
+              priority: 25,
+            },
+            {
+              name: "codemirror",
+              test: /(?:@codemirror|@lezer|style-mod|w3c-keyname|crelt|\/packages\/ui\/dist\/editor\/)/,
+              priority: 20,
+            },
+            {
+              name: "stage-core",
+              test: /\/packages\/stage\/dist\//,
+              priority: 15,
+            },
+          ],
+        },
       },
     },
   },

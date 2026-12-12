@@ -1,3 +1,4 @@
+import type { ComponentType } from "preact";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   OIDE_API_PREFIX,
@@ -7,9 +8,30 @@ import {
 } from "@oide/contracts";
 import { FetchSSEClient, type FetchSseStatus } from "@oide/client-core";
 import { EyeIcon } from "@oide/ui";
-import { StruktogrammView } from "@oide/edu-modules/struktogramm";
+import type { StruktogrammRendererProps } from "@oide/edu-modules/struktogramm/renderer";
 import { parseBeamerFragment, type BeamerFragmentCredentials } from "./beamer-hash.js";
 import "./control.css";
+
+let cachedStruktogrammRenderer: ComponentType<StruktogrammRendererProps> | null = null;
+let struktogrammRendererPromise: Promise<ComponentType<StruktogrammRendererProps>> | null = null;
+
+function loadStruktogrammRenderer(): Promise<ComponentType<StruktogrammRendererProps>> {
+  if (cachedStruktogrammRenderer !== null) {
+    return Promise.resolve(cachedStruktogrammRenderer);
+  }
+  if (struktogrammRendererPromise === null) {
+    struktogrammRendererPromise = import("@oide/edu-modules/struktogramm/renderer")
+      .then((mod) => {
+        cachedStruktogrammRenderer = mod.StruktogrammRenderer;
+        return mod.StruktogrammRenderer;
+      })
+      .catch((err: unknown) => {
+        struktogrammRendererPromise = null;
+        throw err;
+      });
+  }
+  return struktogrammRendererPromise;
+}
 
 /**
  * Zone 2 Dual-Screen `/beamer` view.
@@ -29,6 +51,10 @@ export function BeamerApp() {
   const [statusMessage, setStatusMessage] = useState<string>(
     "Warte auf Kopplung aus dem Lehrer-Cockpit…",
   );
+  const [StruktogrammRendererComp, setStruktogrammRendererComp] = useState<
+    ComponentType<StruktogrammRendererProps> | null
+  >(() => cachedStruktogrammRenderer);
+  const [rendererError, setRendererError] = useState<string | null>(null);
 
   const credentialsRef = useRef<BeamerFragmentCredentials | null>(null);
   const stagedSlotIdRef = useRef<string | null>(null);
@@ -143,6 +169,29 @@ export function BeamerApp() {
       : null;
 
   const primaryFile = activeWorkspace?.files[0] ?? null;
+  const needsStruktogrammRenderer = activeWorkspace?.moduleKind === "struktogramm";
+
+  useEffect(() => {
+    if (!needsStruktogrammRenderer || StruktogrammRendererComp !== null) {
+      return;
+    }
+    let cancelled = false;
+    setRendererError(null);
+    void loadStruktogrammRenderer()
+      .then((comp) => {
+        if (!cancelled) {
+          setStruktogrammRendererComp(() => comp);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setRendererError("Struktogramm-Ansicht konnte nicht geladen werden.");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [needsStruktogrammRenderer, StruktogrammRendererComp]);
 
   const codeLines = useMemo(() => {
     if (primaryFile === null) {
@@ -182,11 +231,20 @@ export function BeamerApp() {
 
             {activeWorkspace.moduleKind === "struktogramm" ? (
               <div class="oide-beamer-diagram-frame">
-                <StruktogrammView
-                  value={primaryFile.content}
-                  theme="hc-light"
-                  readOnly
-                />
+                {StruktogrammRendererComp !== null ? (
+                  <StruktogrammRendererComp
+                    value={primaryFile.content}
+                    theme="hc-light"
+                  />
+                ) : rendererError !== null ? (
+                  <p role="alert" style={{ padding: "16px", margin: 0 }}>
+                    {rendererError}
+                  </p>
+                ) : (
+                  <p role="status" aria-busy="true" style={{ padding: "16px", margin: 0 }}>
+                    Struktogramm-Ansicht wird geladen…
+                  </p>
+                )}
               </div>
             ) : (
               <div class="oide-beamer-code-frame">

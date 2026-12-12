@@ -13,6 +13,10 @@ import {
   type UserUiPreferences,
   type WorkspaceDetail,
   type WorkspaceFile,
+  type WorkspaceFileMutationResponse,
+  type WorkspaceSnapshotDetailResponse,
+  type WorkspaceSnapshotListResponse,
+  type WorkspaceSnapshotRestoreResponse,
 } from "@oide/contracts";
 import {
   AuthClient,
@@ -29,7 +33,6 @@ import {
   BugReportModal,
   CheckIcon,
   CloseIcon,
-  CodeEditorCm6,
   CodeSymbolBar,
   DEFAULT_EDITOR_FONT_SIZE_PX,
   DEFAULT_EDITOR_TAB_SIZE,
@@ -45,57 +48,35 @@ import {
   PlayIcon,
   PrimmPhaseStepper,
   SafeMarkdown,
+  SnapshotHistoryModal,
   TieredHintsPanel,
   WorkbenchShell,
+  WorkshopSkeleton,
   clampEditorFontSizePx,
   normalizeEditorTabSize,
   resolveEffectiveUiConfig,
+  resolveShellMotionMode,
   useVisualViewport,
   type CodeEditorApi,
+  type CommandPaletteItem,
   type EditorTabSize,
   type ParsonsBlock,
   type PrimmPhase,
+  type SnapshotHistoryEntry,
+  type SnapshotRefKind,
   type TieredHintItem,
   type WorkbenchInspectorTab,
   type WorkbenchModule,
   type WorkbenchToolbarAction,
 } from "@oide/ui";
 import {
-  createStruktogrammModule,
-  hasStruktogrammOptOut,
-  setStruktogrammOptOut,
-} from "@oide/edu-modules/struktogramm";
-import {
-  SqlWorkspaceView,
-  type SqlExecuteResponse,
-} from "@oide/edu-modules/sql";
-import { JavaWorkspaceView } from "@oide/edu-modules/java";
-import {
-  AutomataWorkspaceView,
-  createEmptyAutomatonDocument,
-  hasAutomatonOptOut,
-  serializeAutomatonDocument,
-  setAutomatonOptOut,
-} from "@oide/edu-modules/automata";
-import {
-  BlocksWorkspaceView,
-  createDefaultBlocksSource,
-  hasBlocksOptOut,
-  setBlocksOptOut,
-} from "@oide/edu-modules/blocks";
-import {
-  WebWorkspaceView,
-  createDefaultWebSource,
-  hasWebOptOut,
-  setWebOptOut,
-} from "@oide/edu-modules/web";
-import {
-  PythonWorkspaceView,
-  createDefaultPythonSource,
-  hasPythonOptOut,
-  setPythonOptOut,
-} from "@oide/edu-modules/python";
-import { StageViewport } from "@oide/edu-modules/stage";
+  DEFAULT_JAVA_SOURCE,
+  getDefaultWorkshopSpec,
+  hasModuleOptOut,
+  setModuleOptOut,
+} from "@oide/edu-modules/meta";
+import type { SqlExecuteResponse } from "@oide/edu-modules/sql";
+import type { JavaProjectFile } from "@oide/edu-modules/java";
 import {
   buildWorkspaceGradeRequest,
   formatGradeTestLabelDe,
@@ -113,57 +94,34 @@ import {
   sanitizeAppReturnPath,
   type IdeRoute,
 } from "./ide-router.js";
+import {
+  prefetchModule,
+  workshopRegistry,
+  type LoadedWorkshopExports,
+} from "./module-loader.js";
 import "@oide/ui/styles/tokens.css";
 import "@oide/ui/styles/workbench.css";
 
-const DEFAULT_SOURCE = `public class Main {
-  public static void main(String[] args) {
-    System.out.println("Hallo Informatik-Werkstatt!");
-  }
+const WORKSHOP_TITLES_DE: Readonly<Record<ModuleKind, string>> = {
+  java: "Java-21-Werkstatt",
+  python: "Python-Werkstatt",
+  sql: "SQL-Werkstatt (Instahub)",
+  blocks: "Blöcke & Bühne (Kl. 6)",
+  web: "Web-Werkstatt",
+  automata: "Automaten & Grammatiken",
+  struktogramm: "Struktogramm (Nassi-Shneiderman)",
+};
+
+function createDefaultJavaClassContent(filePath: string): string {
+  const baseName = filePath.replace(/\.java$/i, "").replace(/[^A-Za-z0-9_]/g, "");
+  const className = baseName.length > 0 ? baseName : "Klasse";
+  return `public class ${className} {\n\n}\n`;
 }
-`;
 
-const BEAMER_OPT_OUT_MARKER = "// nicht zeigen";
-
-const DEFAULT_SQL_SOURCE = `-- Beispielabfrage auf der Q1-Schuldatenbank „Instahub“
-SELECT u.username, COUNT(l.post_id) AS likes
-FROM users u
-JOIN posts p ON p.user_id = u.id
-LEFT JOIN likes l ON l.post_id = p.id
-WHERE u.grade_level = 'Q1'
-GROUP BY u.username
-ORDER BY likes DESC;
-`;
-
-const DEFAULT_AUTOMATA_SOURCE = serializeAutomatonDocument(
-  createEmptyAutomatonDocument("dfa"),
-);
-
-const DEFAULT_BLOCKS_SOURCE = createDefaultBlocksSource();
-const DEFAULT_WEB_SOURCE = createDefaultWebSource();
-const DEFAULT_PYTHON_SOURCE = createDefaultPythonSource();
-const DEFAULT_STRUKTOGRAMM_SOURCE = "{}";
-
-function getDefaultWorkshopSpec(kind: ModuleKind): {
-  readonly filePath: string;
-  readonly source: string;
-} {
-  switch (kind) {
-    case "java":
-      return { filePath: "Main.java", source: DEFAULT_SOURCE };
-    case "sql":
-      return { filePath: "query.sql", source: DEFAULT_SQL_SOURCE };
-    case "blocks":
-      return { filePath: "program.blocks.json", source: DEFAULT_BLOCKS_SOURCE };
-    case "python":
-      return { filePath: "main.py", source: DEFAULT_PYTHON_SOURCE };
-    case "web":
-      return { filePath: "project.web.json", source: DEFAULT_WEB_SOURCE };
-    case "automata":
-      return { filePath: "automaton.json", source: DEFAULT_AUTOMATA_SOURCE };
-    case "struktogramm":
-      return { filePath: "struktogramm.json", source: DEFAULT_STRUKTOGRAMM_SOURCE };
-  }
+function mapSnapshotRefKind(
+  kind: "baseline" | "auto" | "manual" | "exam_frozen",
+): SnapshotRefKind {
+  return kind === "exam_frozen" ? "exam-frozen" : kind;
 }
 
 const DEFAULT_TASK_MARKDOWN = `# Informatik-Werkstatt
@@ -362,18 +320,6 @@ function saveIndicatorLabel(state: SaveIndicatorState): string {
   }
 }
 
-function toggleBeamerOptOutComment(source: string, optOut: boolean): string {
-  const lines = source.split("\n");
-  const hasMarker = lines[0]?.trim() === BEAMER_OPT_OUT_MARKER;
-  if (optOut && !hasMarker) {
-    return `${BEAMER_OPT_OUT_MARKER}\n${source}`;
-  }
-  if (!optOut && hasMarker) {
-    return lines.slice(1).join("\n");
-  }
-  return source;
-}
-
 function IdeApp() {
   const initialRoute = useMemo(
     () => parseIdeRoute(window.location.pathname, window.location.search),
@@ -418,9 +364,36 @@ function IdeApp() {
   const [selectedCourseId, setSelectedCourseId] = useState<string>("");
   const [assignments, setAssignments] = useState<readonly AssignmentSummary[]>([]);
   const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceDetail | null>(null);
-  const [activeFile, setActiveFile] = useState<WorkspaceFile | null>(null);
+  const [workspaceFiles, setWorkspaceFiles] = useState<readonly WorkspaceFile[]>([]);
+  const [activeFileId, setActiveFileId] = useState<string | null>(null);
+  const [guestJavaFiles, setGuestJavaFiles] = useState<readonly JavaProjectFile[]>(() => [
+    { id: 1, path: "Main.java", content: DEFAULT_JAVA_SOURCE },
+  ]);
   const [saveState, setSaveState] = useState<SaveIndicatorState>("idle");
   const [snapshotStatus, setSnapshotStatus] = useState<string | null>(null);
+
+  // Lazy-loaded workshop state (#57)
+  const [loadedWorkshop, setLoadedWorkshop] = useState<LoadedWorkshopExports | null>(() =>
+    workshopRegistry.getCached(initialWorkshopKind),
+  );
+  const [workshopLoadError, setWorkshopLoadError] = useState<{
+    readonly message: string;
+    readonly isChunkStale: boolean;
+  } | null>(null);
+  const [workshopReloadTick, setWorkshopReloadTick] = useState<number>(0);
+
+  // Snapshot History & Diff modal state (#70)
+  const [historyModalOpen, setHistoryModalOpen] = useState<boolean>(false);
+  const [historyEntries, setHistoryEntries] = useState<readonly SnapshotHistoryEntry[]>([]);
+  const [historyRestoring, setHistoryRestoring] = useState<boolean>(false);
+
+  const activeFile = useMemo(
+    () =>
+      activeFileId !== null
+        ? (workspaceFiles.find((f) => f.id === activeFileId) ?? workspaceFiles[0] ?? null)
+        : (workspaceFiles[0] ?? null),
+    [activeFileId, workspaceFiles],
+  );
 
   // Quiet Live-Help Queue state (strictly ephemeral in RAM, 0 local browser storage)
   const [helpPanelOpen, setHelpPanelOpen] = useState<boolean>(false);
@@ -630,7 +603,10 @@ function IdeApp() {
       if (state.principal === null) {
         activeWorkspaceIdRef.current = null;
         setActiveWorkspace(null);
-        setActiveFile(null);
+        setWorkspaceFiles([]);
+        setActiveFileId(null);
+        setHistoryModalOpen(false);
+        setHistoryEntries([]);
         resetGradeState();
         resetUiPreferences();
       }
@@ -871,9 +847,10 @@ function IdeApp() {
   );
 
   const applyLoadedWorkspace = useCallback(
-    (ws: WorkspaceDetail, statusMessage?: string) => {
+    (ws: WorkspaceDetail, statusMessage?: string, preferredPath?: string) => {
       activeWorkspaceIdRef.current = ws.id;
       setActiveWorkspace(ws);
+      setWorkspaceFiles(ws.files);
       setModuleKind(ws.moduleKind);
       setBeamerOptOut(ws.showcaseOptOut);
       setSaveState(ws.frozen ? "exam_frozen" : "saved");
@@ -888,10 +865,15 @@ function IdeApp() {
         });
       }
 
-      const firstFile = ws.files[0] ?? null;
-      setActiveFile(firstFile);
-      setActiveFilePath(firstFile?.path ?? "Main.java");
-      setSource(firstFile?.content ?? "");
+      const selectedFile =
+        (preferredPath !== undefined
+          ? ws.files.find((f) => f.path === preferredPath)
+          : undefined) ??
+        ws.files[0] ??
+        null;
+      setActiveFileId(selectedFile?.id ?? null);
+      setActiveFilePath(selectedFile?.path ?? getDefaultWorkshopSpec(ws.moduleKind).filePath);
+      setSource(selectedFile?.content ?? "");
       if (statusMessage !== undefined) {
         setConsoleOutput(statusMessage);
       }
@@ -904,7 +886,10 @@ function IdeApp() {
       activeWorkspaceIdRef.current = null;
       resetGradeState();
       setActiveWorkspace(null);
-      setActiveFile(null);
+      setWorkspaceFiles([]);
+      setActiveFileId(null);
+      setHistoryModalOpen(false);
+      setHistoryEntries([]);
       setBeamerOptOut(false);
       setSaveState("idle");
       setSnapshotStatus(null);
@@ -912,6 +897,9 @@ function IdeApp() {
       setModuleKind(kind);
       setActiveFilePath(spec.filePath);
       setSource(spec.source);
+      if (kind === "java") {
+        setGuestJavaFiles([{ id: 1, path: spec.filePath, content: spec.source }]);
+      }
     },
     [resetGradeState],
   );
@@ -983,7 +971,10 @@ function IdeApp() {
           void saveEngine.flushAll().catch(() => {});
           activeWorkspaceIdRef.current = null;
           setActiveWorkspace(null);
-          setActiveFile(null);
+          setWorkspaceFiles([]);
+          setActiveFileId(null);
+          setHistoryModalOpen(false);
+          setHistoryEntries([]);
           resetGradeState();
         }
       }
@@ -1206,49 +1197,40 @@ function IdeApp() {
   const handleContentChange = useCallback(
     (nextValue: string) => {
       setSource(nextValue);
-      const optOutDetected =
-        moduleKind === "struktogramm"
-          ? hasStruktogrammOptOut(nextValue)
-          : moduleKind === "automata"
-            ? hasAutomatonOptOut(nextValue)
-            : moduleKind === "blocks"
-              ? hasBlocksOptOut(nextValue)
-              : moduleKind === "web"
-                ? hasWebOptOut(nextValue)
-                : moduleKind === "python"
-                  ? hasPythonOptOut(nextValue)
-                  : nextValue.split("\n")[0]?.trim() === BEAMER_OPT_OUT_MARKER;
-      setBeamerOptOut(optOutDetected);
+      setBeamerOptOut(hasModuleOptOut(moduleKind, nextValue));
 
       if (activeWorkspace !== null && activeFile !== null) {
+        setWorkspaceFiles((prev) =>
+          prev.map((f) => (f.id === activeFile.id ? { ...f, content: nextValue } : f)),
+        );
         setSaveState("saving");
         saveEngine.markDirty(activeWorkspace.id, activeFile.id, nextValue);
+      } else if (moduleKind === "java") {
+        setGuestJavaFiles((prev) =>
+          prev.map((f) => (f.path === activeFilePath ? { ...f, content: nextValue } : f)),
+        );
       }
     },
-    [activeFile, activeWorkspace, moduleKind, saveEngine],
+    [activeFile, activeFilePath, activeWorkspace, moduleKind, saveEngine],
   );
 
   const handleToggleBeamerOptOut = useCallback(() => {
     const next = !beamerOptOut;
-    const updated =
-      moduleKind === "struktogramm"
-        ? setStruktogrammOptOut(source, next)
-        : moduleKind === "automata"
-          ? setAutomatonOptOut(source, next)
-          : moduleKind === "blocks"
-            ? setBlocksOptOut(source, next)
-            : moduleKind === "web"
-              ? setWebOptOut(source, next)
-              : moduleKind === "python"
-                ? setPythonOptOut(source, next)
-                : toggleBeamerOptOutComment(source, next);
+    const updated = setModuleOptOut(moduleKind, source, next);
 
     setBeamerOptOut(next);
     setSource(updated);
 
     if (activeWorkspace !== null && activeFile !== null) {
+      setWorkspaceFiles((prev) =>
+        prev.map((f) => (f.id === activeFile.id ? { ...f, content: updated } : f)),
+      );
       setSaveState("saving");
       saveEngine.markDirty(activeWorkspace.id, activeFile.id, updated);
+    } else if (moduleKind === "java") {
+      setGuestJavaFiles((prev) =>
+        prev.map((f) => (f.path === activeFilePath ? { ...f, content: updated } : f)),
+      );
     }
 
     if (activeWorkspace !== null) {
@@ -1260,7 +1242,288 @@ function IdeApp() {
         },
       ).catch(() => {});
     }
-  }, [activeFile, activeWorkspace, apiFetch, beamerOptOut, moduleKind, saveEngine, source]);
+  }, [activeFile, activeFilePath, activeWorkspace, apiFetch, beamerOptOut, moduleKind, saveEngine, source]);
+
+  // Multi-file Java workspace wiring (#69)
+  const javaProjectFiles: readonly JavaProjectFile[] = useMemo(() => {
+    if (moduleKind !== "java") {
+      return [];
+    }
+    if (activeWorkspace !== null && workspaceFiles.length > 0) {
+      return workspaceFiles.map((f, index) => ({
+        id: index + 1,
+        path: f.path,
+        content: f.id === activeFile?.id ? source : f.content,
+        ...(f.readOnly === true ? { isLocked: true } : {}),
+      }));
+    }
+    return guestJavaFiles.map((f) =>
+      f.path === activeFilePath ? { ...f, content: source } : f,
+    );
+  }, [activeFile?.id, activeFilePath, activeWorkspace, guestJavaFiles, moduleKind, source, workspaceFiles]);
+
+  const handleSelectJavaFile = useCallback(
+    (targetPath: string) => {
+      if (targetPath === activeFilePath) {
+        return;
+      }
+      if (activeWorkspace !== null) {
+        void saveEngine.flushAll().catch(() => {});
+        const target = workspaceFiles.find((f) => f.path === targetPath);
+        if (target === undefined) {
+          return;
+        }
+        setActiveFileId(target.id);
+        setActiveFilePath(target.path);
+        setSource(target.content);
+        setBeamerOptOut(hasModuleOptOut(moduleKind, target.content));
+        return;
+      }
+      const guestTarget = guestJavaFiles.find((f) => f.path === targetPath);
+      if (guestTarget === undefined) {
+        return;
+      }
+      setActiveFilePath(guestTarget.path);
+      setSource(guestTarget.content);
+      setBeamerOptOut(hasModuleOptOut(moduleKind, guestTarget.content));
+    },
+    [activeFilePath, activeWorkspace, guestJavaFiles, moduleKind, saveEngine, workspaceFiles],
+  );
+
+  const handleCreateJavaFile = useCallback(
+    async (newPath: string) => {
+      const initialContent = createDefaultJavaClassContent(newPath);
+      if (activeWorkspace !== null) {
+        await saveEngine.flushAll().catch(() => {});
+        const res = await apiFetch(
+          `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(activeWorkspace.id)}/files`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              path: newPath,
+              content: initialContent,
+              mimeType: "text/x-java-source",
+            }),
+          },
+        );
+        if (!res.ok) {
+          setConsoleOutput(`Datei „${newPath}“ konnte nicht angelegt werden (HTTP ${res.status}).`);
+          return;
+        }
+        const data = (await res.json()) as WorkspaceFileMutationResponse;
+        if (data.file === undefined) {
+          return;
+        }
+        const created = data.file;
+        saveEngine.registerFile({
+          workspaceId: activeWorkspace.id,
+          fileId: created.id,
+          content: created.content,
+          version: created.version,
+          priority: activeWorkspace.frozen ? "exam_code" : "practice_code",
+        });
+        setWorkspaceFiles((prev) => [...prev, created]);
+        setActiveFileId(created.id);
+        setActiveFilePath(created.path);
+        setSource(created.content);
+        setConsoleOutput(`Datei „${created.path}“ angelegt.`);
+        return;
+      }
+
+      setGuestJavaFiles((prev) => {
+        if (prev.some((f) => f.path === newPath)) {
+          return prev;
+        }
+        const nextId = prev.reduce((max, item) => Math.max(max, item.id), 0) + 1;
+        return [...prev, { id: nextId, path: newPath, content: initialContent }];
+      });
+      setActiveFilePath(newPath);
+      setSource(initialContent);
+    },
+    [activeWorkspace, apiFetch, saveEngine],
+  );
+
+  const handleRenameJavaFile = useCallback(
+    async (oldPath: string, newPath: string) => {
+      if (oldPath === newPath) {
+        return;
+      }
+      if (activeWorkspace !== null) {
+        const target = workspaceFiles.find((f) => f.path === oldPath);
+        if (target === undefined) {
+          return;
+        }
+        await saveEngine.flushAll().catch(() => {});
+        const res = await apiFetch(
+          `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(activeWorkspace.id)}/files/${encodeURIComponent(target.id)}`,
+          {
+            method: "PATCH",
+            body: JSON.stringify({ path: newPath }),
+          },
+        );
+        if (!res.ok) {
+          setConsoleOutput(`Datei „${oldPath}“ konnte nicht umbenannt werden (HTTP ${res.status}).`);
+          return;
+        }
+        const data = (await res.json()) as WorkspaceFileMutationResponse;
+        const renamed = data.file;
+        setWorkspaceFiles((prev) =>
+          prev.map((f) =>
+            f.id === target.id
+              ? renamed !== undefined
+                ? { ...renamed, content: f.content }
+                : { ...f, path: newPath }
+              : f,
+          ),
+        );
+        if (activeFile?.id === target.id) {
+          setActiveFilePath(renamed?.path ?? newPath);
+        }
+        setConsoleOutput(`Datei „${oldPath}“ umbenannt zu „${renamed?.path ?? newPath}“.`);
+        return;
+      }
+
+      setGuestJavaFiles((prev) =>
+        prev.map((f) => (f.path === oldPath ? { ...f, path: newPath } : f)),
+      );
+      if (activeFilePath === oldPath) {
+        setActiveFilePath(newPath);
+      }
+    },
+    [activeFile?.id, activeFilePath, activeWorkspace, apiFetch, saveEngine, workspaceFiles],
+  );
+
+  const handleDeleteJavaFile = useCallback(
+    async (targetPath: string) => {
+      if (activeWorkspace !== null) {
+        const target = workspaceFiles.find((f) => f.path === targetPath);
+        if (target === undefined || workspaceFiles.length <= 1) {
+          return;
+        }
+        await saveEngine.flushAll().catch(() => {});
+        const res = await apiFetch(
+          `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(activeWorkspace.id)}/files/${encodeURIComponent(target.id)}`,
+          { method: "DELETE" },
+        );
+        if (!res.ok) {
+          setConsoleOutput(`Datei „${targetPath}“ konnte nicht gelöscht werden (HTTP ${res.status}).`);
+          return;
+        }
+        const remaining = workspaceFiles.filter((f) => f.id !== target.id);
+        setWorkspaceFiles(remaining);
+        if (activeFile?.id === target.id) {
+          const fallback = remaining[0] ?? null;
+          setActiveFileId(fallback?.id ?? null);
+          setActiveFilePath(fallback?.path ?? "Main.java");
+          setSource(fallback?.content ?? "");
+        }
+        setConsoleOutput(`Datei „${targetPath}“ gelöscht.`);
+        return;
+      }
+
+      if (guestJavaFiles.length <= 1) {
+        return;
+      }
+      const remaining = guestJavaFiles.filter((f) => f.path !== targetPath);
+      setGuestJavaFiles(remaining);
+      if (activeFilePath === targetPath) {
+        const fallback = remaining[0];
+        if (fallback !== undefined) {
+          setActiveFilePath(fallback.path);
+          setSource(fallback.content);
+        }
+      }
+    },
+    [activeFile?.id, activeFilePath, activeWorkspace, apiFetch, guestJavaFiles, saveEngine, workspaceFiles],
+  );
+
+  // Snapshot History & Diff wiring (#70)
+  const handleOpenHistory = useCallback(async () => {
+    if (activeWorkspace === null) {
+      setSnapshotStatus("Bitte zuerst eine Aufgabe öffnen.");
+      return;
+    }
+    setHistoryModalOpen(true);
+    try {
+      await saveEngine.flushAll().catch(() => {});
+      const listRes = await apiFetch(
+        `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(activeWorkspace.id)}/snapshots`,
+      );
+      if (!listRes.ok) {
+        setHistoryEntries([]);
+        setSnapshotStatus(`Verlauf konnte nicht geladen werden (HTTP ${listRes.status}).`);
+        return;
+      }
+      const listData = (await listRes.json()) as WorkspaceSnapshotListResponse;
+      const summaries = listData.snapshots.slice(0, 20);
+      const details = await Promise.all(
+        summaries.map(async (summary): Promise<SnapshotHistoryEntry | null> => {
+          try {
+            const detailRes = await apiFetch(
+              `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(activeWorkspace.id)}/snapshots/${encodeURIComponent(summary.id)}`,
+            );
+            if (!detailRes.ok) {
+              return null;
+            }
+            const detail = (await detailRes.json()) as WorkspaceSnapshotDetailResponse;
+            const fileMap: Record<string, string> = {};
+            for (const f of detail.files) {
+              fileMap[f.path] = f.content;
+            }
+            return {
+              oid: detail.snapshot.id,
+              createdAt: detail.snapshot.createdAt,
+              refKind: mapSnapshotRefKind(detail.snapshot.kind),
+              labelDe: detail.snapshot.label,
+              files: fileMap,
+            };
+          } catch {
+            return null;
+          }
+        }),
+      );
+      if (activeWorkspaceIdRef.current === activeWorkspace.id) {
+        setHistoryEntries(
+          details.filter((entry): entry is SnapshotHistoryEntry => entry !== null),
+        );
+      }
+    } catch {
+      setSnapshotStatus("Verlauf konnte nicht geladen werden.");
+    }
+  }, [activeWorkspace, apiFetch, saveEngine]);
+
+  const handleRestoreSnapshot = useCallback(
+    async (snapshotOid: string) => {
+      if (activeWorkspace === null || historyRestoring) {
+        return;
+      }
+      setHistoryRestoring(true);
+      try {
+        await saveEngine.flushAll().catch(() => {});
+        const res = await apiFetch(
+          `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(activeWorkspace.id)}/snapshots/${encodeURIComponent(snapshotOid)}/restore`,
+          { method: "POST" },
+        );
+        if (!res.ok) {
+          setSnapshotStatus(`Wiederherstellen fehlgeschlagen (HTTP ${res.status}).`);
+          return;
+        }
+        const data = (await res.json()) as WorkspaceSnapshotRestoreResponse;
+        applyLoadedWorkspace(
+          data.workspace,
+          `Stand ${data.restoredSnapshotId.slice(0, 7)} wiederhergestellt (Sicherung: ${data.safetySnapshotId.slice(0, 7)}).`,
+          activeFilePath,
+        );
+        setSnapshotStatus(`Wiederhergestellt (${data.restoredSnapshotId.slice(0, 7)})`);
+        setHistoryModalOpen(false);
+      } catch {
+        setSnapshotStatus("Wiederherstellen fehlgeschlagen.");
+      } finally {
+        setHistoryRestoring(false);
+      }
+    },
+    [activeFilePath, activeWorkspace, apiFetch, applyLoadedWorkspace, historyRestoring, saveEngine],
+  );
 
   const handleCreateSnapshot = useCallback(async () => {
     if (activeWorkspace === null) {
@@ -1425,10 +1688,14 @@ function IdeApp() {
     void authClient.logout();
     void nativeHost.wipeSharedDevice();
     setActiveWorkspace(null);
-    setActiveFile(null);
+    setWorkspaceFiles([]);
+    setActiveFileId(null);
+    setGuestJavaFiles([{ id: 1, path: "Main.java", content: DEFAULT_JAVA_SOURCE }]);
+    setHistoryModalOpen(false);
+    setHistoryEntries([]);
     setModuleKind("java");
     setActiveFilePath("Main.java");
-    setSource(DEFAULT_SOURCE);
+    setSource(DEFAULT_JAVA_SOURCE);
     setSaveState("idle");
     setHelpRaised(false);
     setHelpPanelOpen(false);
@@ -1451,7 +1718,10 @@ function IdeApp() {
     resetGradeState();
     resetUiPreferences();
     setActiveWorkspace(null);
-    setActiveFile(null);
+    setWorkspaceFiles([]);
+    setActiveFileId(null);
+    setHistoryModalOpen(false);
+    setHistoryEntries([]);
     setRouteStatusNotice(null);
     void authClient.logout();
     window.history.replaceState(null, "", "/app");
@@ -1529,8 +1799,16 @@ function IdeApp() {
         onClick: () => setGlossaryOpen((prev) => !prev),
       },
       {
+        id: "history",
+        labelDe: "Verlauf / Snapshots",
+        icon: <HistoryIcon size={15} />,
+        priority: "overflow",
+        disabled: activeWorkspace === null,
+        onClick: () => void handleOpenHistory(),
+      },
+      {
         id: "snapshot",
-        labelDe: "Snapshot",
+        labelDe: "Snapshot speichern",
         icon: <HistoryIcon size={15} />,
         priority: "overflow",
         disabled: activeWorkspace === null,
@@ -1544,6 +1822,7 @@ function IdeApp() {
       glossaryOpen,
       gradeBusy,
       handleCreateSnapshot,
+      handleOpenHistory,
       handleRun,
       handleServerGrade,
       handleToggleBeamerOptOut,
@@ -1670,9 +1949,140 @@ function IdeApp() {
     [apiFetch],
   );
 
+  const showHomeStartView =
+    !isExamMode &&
+    (route.kind === "home" ||
+      ((route.kind === "assignment" || route.kind === "workspace") &&
+        (principal === null ||
+          (routeStatusNotice !== null && activeWorkspace === null))));
+
+  // Load active workshop chunk lazily with monotonic sequence guard (#57).
+  useEffect(() => {
+    if (showHomeStartView) {
+      return;
+    }
+    const cached = workshopRegistry.getCached(moduleKind);
+    if (cached !== null) {
+      setLoadedWorkshop(cached);
+      setWorkshopLoadError(null);
+      return;
+    }
+    let cancelled = false;
+    setWorkshopLoadError(null);
+    const { promise } = workshopRegistry.loadLatest(moduleKind);
+    void promise.then((result) => {
+      if (cancelled || result.stale) {
+        return;
+      }
+      if (result.status === "ready" && result.exports !== undefined) {
+        setLoadedWorkshop(result.exports);
+        setWorkshopLoadError(null);
+      } else if (result.status === "error") {
+        setWorkshopLoadError({
+          message: result.error?.message ?? "Werkstatt konnte nicht geladen werden.",
+          isChunkStale: result.isChunkStale === true,
+        });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [moduleKind, showHomeStartView, workshopReloadTick]);
+
+  const handleRetryWorkshopLoad = useCallback(() => {
+    setWorkshopLoadError(null);
+    void workshopRegistry
+      .retry(moduleKind)
+      .then((exportsObj) => {
+        setLoadedWorkshop(exportsObj);
+        setWorkshopLoadError(null);
+      })
+      .catch((err: unknown) => {
+        const message = err instanceof Error ? err.message : String(err);
+        setWorkshopLoadError({
+          message,
+          isChunkStale:
+            message.toLowerCase().includes("404") ||
+            message.toLowerCase().includes("dynamically imported module"),
+        });
+      });
+    setWorkshopReloadTick((prev) => prev + 1);
+  }, [moduleKind]);
+
   const activeModule: WorkbenchModule = useMemo(() => {
-    if (moduleKind === "struktogramm") {
-      return createStruktogrammModule({
+    const title = activeWorkspace?.title ?? WORKSHOP_TITLES_DE[moduleKind];
+    const readyExports =
+      loadedWorkshop !== null && loadedWorkshop.kind === moduleKind
+        ? loadedWorkshop
+        : null;
+
+    if (readyExports === null) {
+      return {
+        id: `workbench-${moduleKind}`,
+        kind: moduleKind,
+        title,
+        PrimaryView: () =>
+          workshopLoadError !== null ? (
+            <div
+              role="alert"
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "flex-start",
+                justifyContent: "center",
+                gap: "12px",
+                padding: "24px",
+                height: "100%",
+                maxWidth: "560px",
+                margin: "0 auto",
+              }}
+            >
+              <strong style={{ fontSize: "15px", color: "var(--oide-danger)" }}>
+                Werkstatt „{WORKSHOP_TITLES_DE[moduleKind]}“ konnte nicht geladen werden.
+              </strong>
+              <p style={{ margin: 0, fontSize: "13.5px", color: "var(--oide-fg-muted)" }}>
+                {workshopLoadError.isChunkStale
+                  ? "Die Datei konnte nicht abgerufen werden (möglicherweise wurde gerade eine neue Version bereitgestellt oder das WLAN war kurz unterbrochen)."
+                  : workshopLoadError.message}
+              </p>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--primary oide-btn--compact"
+                  onClick={handleRetryWorkshopLoad}
+                >
+                  Erneut versuchen
+                </button>
+                {workshopLoadError.isChunkStale ? (
+                  <button
+                    type="button"
+                    class="oide-btn oide-btn--compact"
+                    onClick={() => {
+                      void saveEngine
+                        .flushAll()
+                        .catch(() => {})
+                        .finally(() => {
+                          window.location.reload();
+                        });
+                    }}
+                  >
+                    Seite neu laden
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          ) : (
+            <WorkshopSkeleton
+              labelDe={`${WORKSHOP_TITLES_DE[moduleKind]} wird geladen…`}
+              showSecondaryPane={moduleKind !== "struktogramm"}
+            />
+          ),
+        InspectorTabs: [taskInspectorTab, practiceInspectorTab],
+      };
+    }
+
+    if (readyExports.kind === "struktogramm") {
+      return readyExports.createStruktogrammModule({
         value: source,
         theme,
         onChange: handleContentChange,
@@ -1696,13 +2106,14 @@ function IdeApp() {
       });
     }
 
-    if (moduleKind === "sql") {
+    if (readyExports.kind === "sql") {
+      const SqlView = readyExports.SqlWorkspaceView;
       return {
         id: "workbench-sql",
         kind: "sql",
-        title: activeWorkspace?.title ?? "SQL-Werkstatt (Instahub)",
+        title,
         PrimaryView: (ctx) => (
-          <SqlWorkspaceView
+          <SqlView
             value={source}
             theme={theme}
             readOnly={activeWorkspace?.frozen === true}
@@ -1724,13 +2135,14 @@ function IdeApp() {
       };
     }
 
-    if (moduleKind === "automata") {
+    if (readyExports.kind === "automata") {
+      const AutomataView = readyExports.AutomataWorkspaceView;
       return {
         id: "workbench-automata",
         kind: "automata",
-        title: activeWorkspace?.title ?? "Automaten & Grammatiken",
+        title,
         PrimaryView: (ctx) => (
-          <AutomataWorkspaceView
+          <AutomataView
             source={source}
             theme={theme}
             readOnly={activeWorkspace?.frozen === true}
@@ -1744,13 +2156,14 @@ function IdeApp() {
       };
     }
 
-    if (moduleKind === "blocks") {
+    if (readyExports.kind === "blocks") {
+      const BlocksView = readyExports.BlocksWorkspaceView;
       return {
         id: "workbench-blocks",
         kind: "blocks",
-        title: activeWorkspace?.title ?? "Blöcke & Bühne (Kl. 6)",
+        title,
         PrimaryView: (ctx) => (
-          <BlocksWorkspaceView
+          <BlocksView
             source={source}
             theme={theme}
             readOnly={activeWorkspace?.frozen === true}
@@ -1764,13 +2177,14 @@ function IdeApp() {
       };
     }
 
-    if (moduleKind === "web") {
+    if (readyExports.kind === "web") {
+      const WebView = readyExports.WebWorkspaceView;
       return {
         id: "workbench-web",
         kind: "web",
-        title: activeWorkspace?.title ?? "Web-Werkstatt",
+        title,
         PrimaryView: (ctx) => (
-          <WebWorkspaceView
+          <WebView
             source={source}
             theme={theme}
             readOnly={activeWorkspace?.frozen === true}
@@ -1787,13 +2201,14 @@ function IdeApp() {
       };
     }
 
-    if (moduleKind === "python") {
+    if (readyExports.kind === "python") {
+      const PythonView = readyExports.PythonWorkspaceView;
       return {
         id: "workbench-python",
         kind: "python",
-        title: activeWorkspace?.title ?? "Python-Werkstatt",
+        title,
         PrimaryView: (ctx) => (
-          <PythonWorkspaceView
+          <PythonView
             value={source}
             theme={theme}
             readOnly={activeWorkspace?.frozen === true}
@@ -1815,46 +2230,19 @@ function IdeApp() {
       };
     }
 
-    if (moduleKind === "java") {
-      return {
-        id: "workbench-java",
-        kind: "java",
-        title: activeWorkspace?.title ?? "Java-21-Werkstatt",
-        PrimaryView: (ctx) => (
-          <JavaWorkspaceView
-            value={source}
-            theme={theme}
-            readOnly={activeWorkspace?.frozen === true}
-            showVmMetrics={config.showVmMetrics}
-            examMode={isExamMode}
-            fontSizePx={editorFontSizePx}
-            wordWrap={editorWordWrap}
-            tabSize={editorTabSize}
-            onChange={handleContentChange}
-            onEditorReady={(api) => {
-              editorApiRef.current = api;
-            }}
-            {...(ctx.registerSecondarySlot !== undefined
-              ? { onSecondarySlotChange: ctx.registerSecondarySlot }
-              : {})}
-          />
-        ),
-        InspectorTabs: [taskInspectorTab, practiceInspectorTab],
-      };
-    }
-
-    const showStageTab =
-      moduleKind === "python" || moduleKind === "blocks";
-
+    const JavaView = readyExports.JavaWorkspaceView;
     return {
-      id: `workbench-${moduleKind}`,
-      kind: moduleKind,
-      title: activeWorkspace?.title ?? "Informatik-Werkstatt",
-      PrimaryView: () => (
-        <CodeEditorCm6
+      id: "workbench-java",
+      kind: "java",
+      title,
+      PrimaryView: (ctx) => (
+        <JavaView
           value={source}
           theme={theme}
-          readOnly={activeWorkspace?.frozen === true}
+          profile={profile}
+          readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
+          showVmMetrics={config.showVmMetrics}
+          examMode={isExamMode}
           fontSizePx={editorFontSizePx}
           wordWrap={editorWordWrap}
           tabSize={editorTabSize}
@@ -1862,42 +2250,22 @@ function IdeApp() {
           onEditorReady={(api) => {
             editorApiRef.current = api;
           }}
+          projectFiles={javaProjectFiles}
+          activeFilePath={activeFilePath}
+          onSelectFile={handleSelectJavaFile}
+          onCreateFile={handleCreateJavaFile}
+          onRenameFile={handleRenameJavaFile}
+          onDeleteFile={handleDeleteJavaFile}
+          {...(ctx.registerSecondarySlot !== undefined
+            ? { onSecondarySlotChange: ctx.registerSecondarySlot }
+            : {})}
         />
       ),
-      InspectorTabs: [
-        ...(showStageTab
-          ? [
-              {
-                id: "stage",
-                labelDe: "Bühne (Turtle/GridWorld)",
-                render: () => (
-                  <StageViewport
-                    onSelectSourceAnchor={(anchor) => {
-                      setConsoleOutput(
-                        `Bühnen-Element ausgewählt: ${anchor.file}, Zeile ${anchor.line}`,
-                      );
-                    }}
-                  />
-                ),
-              },
-            ]
-          : []),
-        {
-          id: "console",
-          labelDe: "Konsole",
-          render: () => (
-            <pre
-              class="oide-code"
-              style={{ margin: 0, padding: "12px", whiteSpace: "pre-wrap" }}
-            >
-              {consoleOutput}
-            </pre>
-          ),
-        },
-        taskInspectorTab,
-      ],
+      InspectorTabs: [taskInspectorTab, practiceInspectorTab],
     };
   }, [
+    activeFile?.readOnly,
+    activeFilePath,
     activeWorkspace?.frozen,
     activeWorkspace?.title,
     config.showVmMetrics,
@@ -1906,13 +2274,23 @@ function IdeApp() {
     editorTabSize,
     editorWordWrap,
     handleContentChange,
+    handleCreateJavaFile,
+    handleDeleteJavaFile,
     handleExecuteSql,
+    handleRenameJavaFile,
+    handleRetryWorkshopLoad,
+    handleSelectJavaFile,
     isExamMode,
+    javaProjectFiles,
+    loadedWorkshop,
     moduleKind,
     practiceInspectorTab,
+    profile,
+    saveEngine,
     source,
     taskInspectorTab,
     theme,
+    workshopLoadError,
   ]);
 
   const envSummary: EnvSummary = useMemo(
@@ -2065,6 +2443,9 @@ function IdeApp() {
                       type="button"
                       class={`oide-btn oide-btn--compact${activeWorkspace?.assignmentId === a.id ? " oide-btn--primary" : ""}`}
                       style={{ width: "100%", justifyContent: "flex-start" }}
+                      onPointerEnter={() => prefetchModule(a.moduleKind)}
+                      onFocus={() => prefetchModule(a.moduleKind)}
+                      onTouchStart={() => prefetchModule(a.moduleKind)}
                       onClick={() => void handleOpenAssignment(a)}
                     >
                       <span
@@ -2122,6 +2503,9 @@ function IdeApp() {
                 key={item.kind}
                 type="button"
                 class={`oide-btn oide-btn--compact${moduleKind === item.kind && activeWorkspace === null ? " oide-btn--primary" : ""}`}
+                onPointerEnter={() => prefetchModule(item.kind)}
+                onFocus={() => prefetchModule(item.kind)}
+                onTouchStart={() => prefetchModule(item.kind)}
                 onClick={() =>
                   navigateToRoute({ kind: "workshop", moduleKind: item.kind }, "push")
                 }
@@ -2247,12 +2631,158 @@ function IdeApp() {
     </>
   );
 
-  const showHomeStartView =
-    !isExamMode &&
-    (route.kind === "home" ||
-      ((route.kind === "assignment" || route.kind === "workspace") &&
-        (principal === null ||
-          (routeStatusNotice !== null && activeWorkspace === null))));
+  const paletteCommands: readonly CommandPaletteItem[] = useMemo(() => {
+    const workshopItems: CommandPaletteItem[] = (
+      [
+        { kind: "java", label: "Werkstatt: Java 21", keywords: ["java", "oop", "abi", "sek2"] },
+        { kind: "python", label: "Werkstatt: Python", keywords: ["python", "turtle", "diffkurs"] },
+        { kind: "sql", label: "Werkstatt: SQL (Instahub)", keywords: ["sql", "datenbank", "select"] },
+        { kind: "blocks", label: "Werkstatt: Blöcke (Kl. 6)", keywords: ["bloecke", "scratch", "kl6"] },
+        { kind: "web", label: "Werkstatt: Web (HTML/CSS/JS)", keywords: ["web", "html", "css", "js"] },
+        { kind: "automata", label: "Werkstatt: Automaten & Grammatiken", keywords: ["dea", "nea", "kellerautomat"] },
+        { kind: "struktogramm", label: "Werkstatt: Struktogramm", keywords: ["nassi", "shneiderman", "diagramm"] },
+      ] as const
+    ).map((w) => ({
+      id: `switch-workshop-${w.kind}`,
+      labelDe: w.label,
+      group: "module" as const,
+      keywords: w.keywords,
+      hideInExam: true,
+      onSelect: () => navigateToRoute({ kind: "workshop", moduleKind: w.kind }, "push"),
+    }));
+
+    const themeItems: CommandPaletteItem[] = THEMES.map((t) => ({
+      id: `set-theme-${t.id}`,
+      labelDe: `Farbschema: ${t.label}`,
+      group: "setting" as const,
+      keywords: ["theme", "farbschema", "hell", "dunkel", "beamer", "kontrast", t.id],
+      onSelect: () => {
+        setTheme(t.id);
+        schedulePreferencesSave({ theme: t.id });
+      },
+    }));
+
+    const profileItems: CommandPaletteItem[] = PROFILES.map((p) => ({
+      id: `set-profile-${p.id}`,
+      labelDe: `Altersprofil: ${p.label}`,
+      group: "setting" as const,
+      keywords: ["profil", "altersprofil", p.id],
+      hideInExam: true,
+      onSelect: () => {
+        setProfile(p.id);
+        schedulePreferencesSave({ profile: p.id });
+      },
+    }));
+
+    return [
+      {
+        id: "go-home",
+        labelDe: "Zur Startseite wechseln",
+        group: "action",
+        keywords: ["startseite", "home", "kurse", "uebersicht"],
+        hideInExam: true,
+        onSelect: () => navigateToRoute({ kind: "home" }, "push"),
+      },
+      {
+        id: "open-history",
+        labelDe: "Verlauf / Snapshots öffnen",
+        group: "action",
+        keywords: ["verlauf", "history", "snapshot", "diff", "wiederherstellen", "zeitreise"],
+        disabled: activeWorkspace === null,
+        onSelect: () => void handleOpenHistory(),
+      },
+      {
+        id: "create-snapshot",
+        labelDe: "Manuellen Snapshot speichern",
+        group: "action",
+        keywords: ["snapshot", "sichern", "speichern", "commit"],
+        disabled: activeWorkspace === null,
+        onSelect: () => void handleCreateSnapshot(),
+      },
+      {
+        id: "toggle-beamer-opt-out",
+        labelDe: beamerOptOut ? "Beamer-Schutz deaktivieren" : "Beamer-Schutz aktivieren",
+        group: "action",
+        keywords: ["beamer", "schutz", "nicht zeigen", "opt-out"],
+        onSelect: handleToggleBeamerOptOut,
+      },
+      {
+        id: "toggle-glossary",
+        labelDe: glossaryOpen ? "Glossar (DaZ) schließen" : "Glossar (DaZ) öffnen",
+        group: "glossary",
+        keywords: ["glossar", "daz", "begriffe", "woerterbuch"],
+        onSelect: () => setGlossaryOpen((prev) => !prev),
+      },
+      {
+        id: "toggle-practice",
+        labelDe: "Üben (PRIMM & Parsons) öffnen",
+        group: "action",
+        keywords: ["ueben", "primm", "parsons", "bausteine"],
+        hideInExam: true,
+        onSelect: () => setPracticeOpen(true),
+      },
+      {
+        id: "toggle-word-wrap",
+        labelDe: editorWordWrap ? "Zeilenumbruch ausschalten" : "Zeilenumbruch einschalten",
+        group: "setting",
+        keywords: ["wrap", "zeilenumbruch", "editor", "einstellungen"],
+        onSelect: () => {
+          const next = !editorWordWrap;
+          setEditorWordWrap(next);
+          schedulePreferencesSave({ editorWordWrap: next });
+        },
+      },
+      ...workshopItems,
+      ...themeItems,
+      ...profileItems,
+    ];
+  }, [
+    activeWorkspace,
+    beamerOptOut,
+    editorWordWrap,
+    glossaryOpen,
+    handleCreateSnapshot,
+    handleOpenHistory,
+    handleToggleBeamerOptOut,
+    navigateToRoute,
+    schedulePreferencesSave,
+  ]);
+
+  const currentFilesMap: Readonly<Record<string, string>> = useMemo(() => {
+    const map: Record<string, string> = {};
+    if (workspaceFiles.length > 0) {
+      for (const f of workspaceFiles) {
+        map[f.path] = f.id === activeFile?.id ? source : f.content;
+      }
+      return map;
+    }
+    if (moduleKind === "java") {
+      for (const f of guestJavaFiles) {
+        map[f.path] = f.path === activeFilePath ? source : f.content;
+      }
+      return map;
+    }
+    map[activeFilePath] = source;
+    return map;
+  }, [activeFile?.id, activeFilePath, guestJavaFiles, moduleKind, source, workspaceFiles]);
+
+  const bugReportFiles = useMemo(() => {
+    if (workspaceFiles.length > 0) {
+      return workspaceFiles.map((f) => ({
+        path: f.path,
+        content: f.id === activeFile?.id ? source : f.content,
+        isActive: f.id === activeFile?.id,
+      }));
+    }
+    if (moduleKind === "java") {
+      return guestJavaFiles.map((f) => ({
+        path: f.path,
+        content: f.path === activeFilePath ? source : f.content,
+        isActive: f.path === activeFilePath,
+      }));
+    }
+    return [{ path: activeFilePath, content: source, isActive: true }];
+  }, [activeFile?.id, activeFilePath, guestJavaFiles, moduleKind, source, workspaceFiles]);
 
   const practiceModal = practiceOpen ? (
     <div
@@ -2314,6 +2844,7 @@ function IdeApp() {
           onOpenWorkshop={(kind) =>
             navigateToRoute({ kind: "workshop", moduleKind: kind }, "push")
           }
+          onPrefetchWorkshop={prefetchModule}
           onOpenPractice={() => setPracticeOpen(true)}
           onDevSharedDeviceChange={setDevSharedDeviceChecked}
           onDevLogin={(role) => void handleDevLogin(role)}
@@ -2341,6 +2872,7 @@ function IdeApp() {
         module={activeModule}
         activeFilePath={activeFilePath}
         topBarActions={toolbarActions}
+        commands={paletteCommands}
         overflowMenuFooter={overflowMenuFooter}
         isKeyboardOpen={viewport.isKeyboardOpen}
         drawerContent={drawerContent}
@@ -2734,10 +3266,24 @@ function IdeApp() {
         reproService={reproService}
         env={envSummary}
         moduleKind={activeModule.kind}
-        files={[{ path: activeFilePath, content: source, isActive: true }]}
+        files={bugReportFiles}
         diagnostics={[]}
         examMode={config.examMode}
         {...(knownIdentifiers !== undefined ? { knownIdentifiers } : {})}
+      />
+
+      <SnapshotHistoryModal
+        open={historyModalOpen}
+        snapshots={historyEntries}
+        currentFiles={currentFilesMap}
+        initialFilePath={activeFilePath}
+        readOnly={isExamMode || activeWorkspace?.frozen === true}
+        restoring={historyRestoring}
+        theme={theme}
+        profileId={profile}
+        motionMode={resolveShellMotionMode(isExamMode)}
+        onClose={() => setHistoryModalOpen(false)}
+        onRestore={(oid) => void handleRestoreSnapshot(oid)}
       />
     </>
   );

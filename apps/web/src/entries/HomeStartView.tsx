@@ -39,6 +39,7 @@ export interface HomeStartViewProps {
     assignment: AssignmentSummary,
   ) => void;
   readonly onOpenWorkshop: (moduleKind: ModuleKind) => void;
+  readonly onPrefetchWorkshop?: (moduleKind: ModuleKind) => void;
   readonly onOpenPractice: () => void;
   readonly onDevSharedDeviceChange: (checked: boolean) => void;
   readonly onDevLogin: (role: SchoolRole) => void;
@@ -191,6 +192,7 @@ export function HomeStartView({
   onSelectCourse,
   onOpenAssignment,
   onOpenWorkshop,
+  onPrefetchWorkshop,
   onOpenPractice,
   onDevSharedDeviceChange,
   onDevLogin,
@@ -773,6 +775,15 @@ export function HomeStartView({
                               type="button"
                               class="oide-btn oide-btn--primary oide-btn--compact"
                               style={{ flexShrink: 0 }}
+                              onPointerEnter={() =>
+                                onPrefetchWorkshop?.(assignment.moduleKind)
+                              }
+                              onFocus={() =>
+                                onPrefetchWorkshop?.(assignment.moduleKind)
+                              }
+                              onTouchStart={() =>
+                                onPrefetchWorkshop?.(assignment.moduleKind)
+                              }
                               onClick={() => {
                                 if (selectedCourse !== null) {
                                   onOpenAssignment(selectedCourse, assignment);
@@ -836,6 +847,9 @@ export function HomeStartView({
                 key={card.kind}
                 type="button"
                 aria-label={card.title}
+                onPointerEnter={() => onPrefetchWorkshop?.(card.kind)}
+                onFocus={() => onPrefetchWorkshop?.(card.kind)}
+                onTouchStart={() => onPrefetchWorkshop?.(card.kind)}
                 onClick={() => onOpenWorkshop(card.kind)}
                 style={{
                   padding: "16px",
