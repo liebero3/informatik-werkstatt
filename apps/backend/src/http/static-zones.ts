@@ -1,7 +1,7 @@
 import { existsSync, realpathSync } from "node:fs";
 import { readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
-import type { FastifyInstance, FastifyReply } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
 const ASSET_CONTENT_TYPES: Readonly<Record<string, string>> = {
   ".js": "application/javascript; charset=utf-8",
@@ -21,10 +21,21 @@ const ASSET_CONTENT_TYPES: Readonly<Record<string, string>> = {
 };
 
 type ZoneHtmlFile = "ide.html" | "control.html" | "embed.html" | "sandbox.html";
+export type SupportedAssetEncoding = "br" | "gzip";
 
 function contentTypeForAsset(filePath: string): string {
   const ext = path.extname(filePath).toLowerCase();
   return ASSET_CONTENT_TYPES[ext] ?? "application/octet-stream";
+}
+
+function isForbiddenAssetFilename(nameOrPath: string): boolean {
+  const lower = nameOrPath.toLowerCase();
+  return (
+    lower.endsWith(".map") ||
+    lower.includes(".map.") ||
+    lower.endsWith(".br") ||
+    lower.endsWith(".gz")
+  );
 }
 
 function isSafeRelativeAssetPath(rawRel: string): boolean {
@@ -40,7 +51,7 @@ function isSafeRelativeAssetPath(rawRel: string): boolean {
   if (decoded.includes("\0") || decoded.includes("\\")) {
     return false;
   }
-  if (decoded.toLowerCase().endsWith(".map")) {
+  if (isForbiddenAssetFilename(decoded)) {
     return false;
   }
   const segments = decoded.split("/");
@@ -53,8 +64,192 @@ function isSafeRelativeAssetPath(rawRel: string): boolean {
 }
 
 /**
+ * Parses an HTTP `Accept-Encoding` header according to RFC 9110 q-values and
+ * returns the preferred supported encodings ordered by descending quality with
+ * tie-break priority `br > gzip > identity`.
+ *
+ * Explicitly rejected encodings (`q=0`, e.g. `br;q=0, *`) are excluded even
+ * when a wildcard `*` is present.
+ */
+export function parseAcceptEncoding(
+  header: string | readonly string[] | undefined,
+): readonly SupportedAssetEncoding[] {
+  if (header === undefined) {
+    return [];
+  }
+  const raw = typeof header === "string" ? header : header.join(",");
+  if (raw.trim().length === 0) {
+    return [];
+  }
+
+  const explicitQ = new Map<string, number>();
+  let wildcardQ: number | undefined;
+
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    const tokens = trimmed.split(";");
+    const rawCoding = (tokens[0] ?? "").trim().toLowerCase();
+    if (rawCoding.length === 0) {
+      continue;
+    }
+    const coding = rawCoding === "x-gzip" ? "gzip" : rawCoding;
+
+    let q = 1;
+    let valid = true;
+    for (const param of tokens.slice(1)) {
+      const trimmedParam = param.trim();
+      if (trimmedParam.length === 0) {
+        continue;
+      }
+      const eqIdx = trimmedParam.indexOf("=");
+      if (eqIdx < 0) {
+        continue;
+      }
+      const key = trimmedParam.slice(0, eqIdx).trim().toLowerCase();
+      if (key !== "q") {
+        continue;
+      }
+      const valStr = trimmedParam.slice(eqIdx + 1).trim();
+      if (!/^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.test(valStr)) {
+        valid = false;
+        break;
+      }
+      q = Number.parseFloat(valStr);
+    }
+
+    if (!valid || Number.isNaN(q) || q < 0 || q > 1) {
+      continue;
+    }
+
+    if (coding === "*") {
+      wildcardQ = wildcardQ === undefined ? q : Math.max(wildcardQ, q);
+    } else if (coding === "br" || coding === "gzip") {
+      const prev = explicitQ.get(coding);
+      if (prev === undefined) {
+        explicitQ.set(coding, q);
+      } else if (q === 0 || prev === 0) {
+        explicitQ.set(coding, 0);
+      } else {
+        explicitQ.set(coding, Math.max(prev, q));
+      }
+    }
+  }
+
+  const brQ = explicitQ.has("br") ? (explicitQ.get("br") ?? 0) : (wildcardQ ?? 0);
+  const gzipQ = explicitQ.has("gzip")
+    ? (explicitQ.get("gzip") ?? 0)
+    : (wildcardQ ?? 0);
+
+  const candidates: Array<{
+    readonly encoding: SupportedAssetEncoding;
+    readonly q: number;
+    readonly rank: number;
+  }> = [];
+  if (brQ > 0) {
+    candidates.push({ encoding: "br", q: brQ, rank: 0 });
+  }
+  if (gzipQ > 0) {
+    candidates.push({ encoding: "gzip", q: gzipQ, rank: 1 });
+  }
+
+  candidates.sort((a, b) => (b.q !== a.q ? b.q - a.q : a.rank - b.rank));
+  return candidates.map((c) => c.encoding);
+}
+
+export interface SendPrecompressedFileOptions {
+  readonly resolvedRealPath: string;
+  readonly realAllowedRoot: string;
+  readonly contentType: string;
+  readonly cacheControl: string;
+  readonly corsPublic: boolean;
+}
+
+/**
+ * Serves a verified static file with RFC 9110 `Accept-Encoding` negotiation
+ * against precompressed `.br` / `.gz` sibling files, preserving the original
+ * `Content-Type`, emitting `Vary: Accept-Encoding`, and enforcing `realpath`
+ * containment for both the source file and any precompressed variant.
+ */
+export async function sendPrecompressedFile(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  options: SendPrecompressedFileOptions,
+): Promise<FastifyReply> {
+  const {
+    resolvedRealPath,
+    realAllowedRoot,
+    contentType,
+    cacheControl,
+    corsPublic,
+  } = options;
+  const allowedPrefix = `${realAllowedRoot}${path.sep}`;
+
+  if (
+    !resolvedRealPath.startsWith(allowedPrefix) ||
+    isForbiddenAssetFilename(resolvedRealPath)
+  ) {
+    return reply.code(404).send({
+      code: "not_found",
+      message: "Not found",
+    });
+  }
+
+  const fileStat = await stat(resolvedRealPath);
+  if (!fileStat.isFile()) {
+    return reply.code(404).send({
+      code: "not_found",
+      message: "Not found",
+    });
+  }
+
+  const applyCommonHeaders = (r: FastifyReply): FastifyReply => {
+    r.header("Content-Type", contentType);
+    r.header("Cache-Control", cacheControl);
+    r.header("Vary", "Accept-Encoding");
+    if (corsPublic) {
+      // Public immutable assets and loader.js must be loadable from opaque-origin
+      // `<iframe sandbox="allow-scripts">` (`Origin: null`) without credentials.
+      r.header("Access-Control-Allow-Origin", "*");
+      r.header("Cross-Origin-Resource-Policy", "cross-origin");
+    }
+    return r;
+  };
+
+  const preferredEncodings = parseAcceptEncoding(
+    request.headers["accept-encoding"],
+  );
+  for (const encoding of preferredEncodings) {
+    const ext = encoding === "br" ? ".br" : ".gz";
+    const compressedCandidate = `${resolvedRealPath}${ext}`;
+    try {
+      const realCompressed = await realpath(compressedCandidate);
+      if (!realCompressed.startsWith(allowedPrefix)) {
+        continue;
+      }
+      const compressedStat = await stat(realCompressed);
+      if (!compressedStat.isFile()) {
+        continue;
+      }
+      const body = await readFile(realCompressed);
+      applyCommonHeaders(reply);
+      return reply.code(200).header("Content-Encoding", encoding).send(body);
+    } catch {
+      // Variant not present or unreadable; fall through to next encoding or identity.
+    }
+  }
+
+  const body = await readFile(resolvedRealPath);
+  applyCommonHeaders(reply);
+  return reply.code(200).send(body);
+}
+
+/**
  * Registers Zone-aware static HTML entry points and immutable `/assets/*` serving
- * with strict hidden-sourcemap (`*.map` -> 404) and path-traversal protection.
+ * with strict hidden-sourcemap (`*.map` -> 404), precompression (`.br`/`.gz`),
+ * opaque-origin CORS/CORP for public assets, and path-traversal protection.
  */
 export function registerStaticZoneRoutes(
   app: FastifyInstance,
@@ -167,15 +362,17 @@ export function registerStaticZoneRoutes(
         },
       },
     },
-    async (_request, reply) => {
-      const filePath = path.join(rootDir, "loader.js");
+    async (request, reply) => {
+      const candidatePath = path.join(rootDir, "loader.js");
       try {
-        const body = await readFile(filePath);
-        return reply
-          .code(200)
-          .header("Content-Type", "application/javascript; charset=utf-8")
-          .header("Cache-Control", "public, max-age=300")
-          .send(body);
+        const resolvedRealPath = await realpath(candidatePath);
+        return await sendPrecompressedFile(request, reply, {
+          resolvedRealPath,
+          realAllowedRoot: rootDir,
+          contentType: "application/javascript; charset=utf-8",
+          cacheControl: "public, max-age=300",
+          corsPublic: true,
+        });
       } catch {
         return reply.code(404).send({
           code: "not_found",
@@ -185,21 +382,23 @@ export function registerStaticZoneRoutes(
     },
   );
 
-  // Zone 4 (Sandbox — 0 cookies): /sandbox
-  app.get(
-    "/sandbox",
-    {
-      config: {
-        policy: {
-          zones: ["sandbox"],
-          auth: "public",
+  // Zone 4 (Sandbox — 0 cookies): /sandbox and /sandbox.html
+  for (const url of ["/sandbox", "/sandbox.html"] as const) {
+    app.get(
+      url,
+      {
+        config: {
+          policy: {
+            zones: ["sandbox"],
+            auth: "public",
+          },
         },
       },
-    },
-    async (_request, reply) => sendHtmlEntry(reply, "sandbox.html"),
-  );
+      async (_request, reply) => sendHtmlEntry(reply, "sandbox.html"),
+    );
+  }
 
-  // Shared hashed static assets across all 4 zones (NEVER serves *.map!).
+  // Shared hashed static assets across all 4 zones (NEVER serves *.map, *.br, *.gz directly!).
   app.get(
     "/assets/*",
     {
@@ -232,30 +431,13 @@ export function registerStaticZoneRoutes(
 
       try {
         const resolvedRealPath = await realpath(candidatePath);
-        if (
-          !resolvedRealPath.startsWith(`${realAssetsRoot}${path.sep}`) ||
-          resolvedRealPath.toLowerCase().endsWith(".map")
-        ) {
-          return reply.code(404).send({
-            code: "not_found",
-            message: "Not found",
-          });
-        }
-
-        const fileStat = await stat(resolvedRealPath);
-        if (!fileStat.isFile()) {
-          return reply.code(404).send({
-            code: "not_found",
-            message: "Not found",
-          });
-        }
-
-        const body = await readFile(resolvedRealPath);
-        return reply
-          .code(200)
-          .header("Content-Type", contentTypeForAsset(resolvedRealPath))
-          .header("Cache-Control", "public, max-age=31536000, immutable")
-          .send(body);
+        return await sendPrecompressedFile(request, reply, {
+          resolvedRealPath,
+          realAllowedRoot: realAssetsRoot,
+          contentType: contentTypeForAsset(resolvedRealPath),
+          cacheControl: "public, max-age=31536000, immutable",
+          corsPublic: true,
+        });
       } catch {
         return reply.code(404).send({
           code: "not_found",

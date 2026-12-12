@@ -1,9 +1,16 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import {
+  brotliCompressSync,
+  brotliDecompressSync,
+  gunzipSync,
+  gzipSync,
+} from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import { createApp, type BackendApp } from "../app.js";
 import { loadConfigFromEnv } from "../config.js";
+import { parseAcceptEncoding } from "./static-zones.js";
 
 describe("Backend static 4-zone web serving", () => {
   const cleanups: Array<() => Promise<void> | void> = [];
@@ -34,13 +41,46 @@ describe("Backend static 4-zone web serving", () => {
     );
     writeFileSync(path.join(staticDir, "control.html"), "<!doctype html><title>CONTROL</title>");
     writeFileSync(path.join(staticDir, "embed.html"), "<!doctype html><title>EMBED</title>");
-    writeFileSync(path.join(staticDir, "loader.js"), "customElements.define('oide-embed',class extends HTMLElement{});");
-    writeFileSync(path.join(staticDir, "sandbox.html"), "<!doctype html><title>SANDBOX</title>");
-    writeFileSync(path.join(assetsDir, "ide-abc123.js"), "console.log('ok');\n");
+    writeFileSync(
+      path.join(staticDir, "loader.js"),
+      "customElements.define('oide-embed',class extends HTMLElement{});\n".repeat(40),
+    );
+    writeFileSync(
+      path.join(staticDir, "loader.js.br"),
+      brotliCompressSync(
+        Buffer.from(
+          "customElements.define('oide-embed',class extends HTMLElement{});\n".repeat(40),
+        ),
+      ),
+    );
+    writeFileSync(
+      path.join(staticDir, "loader.js.gz"),
+      gzipSync(
+        Buffer.from(
+          "customElements.define('oide-embed',class extends HTMLElement{});\n".repeat(40),
+        ),
+      ),
+    );
+    writeFileSync(
+      path.join(staticDir, "sandbox.html"),
+      '<!doctype html><title>SANDBOX</title><script type="module" crossorigin src="/assets/sandbox-xyz987.js"></script>',
+    );
+    const ideJsPayload = "console.log('ok');\n".repeat(120);
+    const sandboxJsPayload = "window.parent.postMessage({ type: 'oide:sandbox:ready' }, '*');\n".repeat(60);
+    writeFileSync(path.join(assetsDir, "ide-abc123.js"), ideJsPayload);
+    writeFileSync(path.join(assetsDir, "ide-abc123.js.br"), brotliCompressSync(Buffer.from(ideJsPayload)));
+    writeFileSync(path.join(assetsDir, "ide-abc123.js.gz"), gzipSync(Buffer.from(ideJsPayload)));
     writeFileSync(path.join(assetsDir, "ide-abc123.js.map"), '{"version":3,"mappings":""}');
+    writeFileSync(path.join(assetsDir, "ide-abc123.js.map.br"), brotliCompressSync(Buffer.from("{}")));
+    writeFileSync(path.join(assetsDir, "ide-abc123.js.map.gz"), gzipSync(Buffer.from("{}")));
+    writeFileSync(path.join(assetsDir, "sandbox-xyz987.js"), sandboxJsPayload);
+    writeFileSync(path.join(assetsDir, "sandbox-xyz987.js.br"), brotliCompressSync(Buffer.from(sandboxJsPayload)));
+    writeFileSync(path.join(assetsDir, "sandbox-xyz987.js.gz"), gzipSync(Buffer.from(sandboxJsPayload)));
     writeFileSync(path.join(assetsDir, "style-abc123.css"), "body { color: #000; }\n");
     writeFileSync(outsideFile, "TOP_SECRET");
     symlinkSync(outsideFile, path.join(assetsDir, "escape.js"));
+    writeFileSync(path.join(assetsDir, "symlink-variant.js"), "console.log('identity');\n");
+    symlinkSync(outsideFile, path.join(assetsDir, "symlink-variant.js.br"));
 
     const config = loadConfigFromEnv({
       OIDE_DATA_DIR: dataDir,
@@ -144,11 +184,11 @@ describe("Backend static 4-zone web serving", () => {
     expect(forbidden.statusCode).toBe(404);
   });
 
-  it("serves sandbox.html on Zone 4 (sandboxHost) with 0 Set-Cookie", async () => {
+  it("serves sandbox.html on Zone 4 (sandboxHost) and its module script with opaque-origin CORS/CORP and 0 Set-Cookie", async () => {
     const { backend } = setupAppWithStaticFixtures();
     await backend.app.ready();
 
-    for (const url of ["/", "/sandbox"]) {
+    for (const url of ["/", "/sandbox", "/sandbox.html"]) {
       const res = await backend.app.inject({
         method: "GET",
         url,
@@ -156,9 +196,145 @@ describe("Backend static 4-zone web serving", () => {
       });
       expect(res.statusCode).toBe(200);
       expect(res.body).toContain("<title>SANDBOX</title>");
+      expect(res.body).toContain('src="/assets/sandbox-xyz987.js"');
       expect(res.headers["cache-control"]).toBe("no-cache");
       expect(res.headers["set-cookie"]).toBeUndefined();
+      expect(res.headers["access-control-allow-origin"]).toBeUndefined();
     }
+
+    // Opaque-origin <iframe sandbox="allow-scripts"> sends Origin: null for <script type="module">.
+    const scriptRes = await backend.app.inject({
+      method: "GET",
+      url: "/assets/sandbox-xyz987.js",
+      headers: {
+        host: "sandbox.localhost",
+        origin: "null",
+        "accept-encoding": "gzip, deflate, br",
+      },
+    });
+    expect(scriptRes.statusCode).toBe(200);
+    expect(scriptRes.headers["access-control-allow-origin"]).toBe("*");
+    expect(scriptRes.headers["cross-origin-resource-policy"]).toBe("cross-origin");
+    expect(scriptRes.headers["access-control-allow-credentials"]).toBeUndefined();
+    expect(scriptRes.headers["set-cookie"]).toBeUndefined();
+    expect(scriptRes.headers["content-encoding"]).toBe("br");
+    expect(scriptRes.headers["vary"]).toBe("Accept-Encoding");
+    expect(scriptRes.headers["content-type"]).toContain("application/javascript");
+    const decoded = brotliDecompressSync(scriptRes.rawPayload).toString("utf8");
+    expect(decoded).toContain("oide:sandbox:ready");
+  });
+
+  it("parses Accept-Encoding q-values and priority br > gzip > identity accurately", () => {
+    expect(parseAcceptEncoding(undefined)).toEqual([]);
+    expect(parseAcceptEncoding("")).toEqual([]);
+    expect(parseAcceptEncoding("identity")).toEqual([]);
+    expect(parseAcceptEncoding("gzip, deflate, br")).toEqual(["br", "gzip"]);
+    expect(parseAcceptEncoding("gzip;q=1.0, br;q=0.5")).toEqual(["gzip", "br"]);
+    expect(parseAcceptEncoding("br;q=0, gzip")).toEqual(["gzip"]);
+    expect(parseAcceptEncoding("br;q=0, gzip;q=0")).toEqual([]);
+    expect(parseAcceptEncoding("br;q=0, *;q=1")).toEqual(["gzip"]);
+    expect(parseAcceptEncoding("*")).toEqual(["br", "gzip"]);
+    expect(parseAcceptEncoding("x-gzip")).toEqual(["gzip"]);
+  });
+
+  it("negotiates precompressed .br / .gz assets, blocks direct .br/.gz/.map.* requests, and prevents symlink escapes", async () => {
+    const { backend } = setupAppWithStaticFixtures();
+    await backend.app.ready();
+
+    // 1. Brotli preferred over gzip when both accepted
+    const brRes = await backend.app.inject({
+      method: "GET",
+      url: "/assets/ide-abc123.js",
+      headers: {
+        host: "ide.localhost",
+        "accept-encoding": "gzip, deflate, br",
+      },
+    });
+    expect(brRes.statusCode).toBe(200);
+    expect(brRes.headers["content-encoding"]).toBe("br");
+    expect(brRes.headers["vary"]).toBe("Accept-Encoding");
+    expect(brRes.headers["content-type"]).toBe("application/javascript; charset=utf-8");
+    expect(brRes.headers["access-control-allow-origin"]).toBe("*");
+    expect(brRes.headers["cross-origin-resource-policy"]).toBe("cross-origin");
+    expect(brRes.headers["access-control-allow-credentials"]).toBeUndefined();
+    expect(brotliDecompressSync(brRes.rawPayload).toString("utf8")).toContain("console.log('ok')");
+
+    // 2. Gzip fallback when br;q=0
+    const gzRes = await backend.app.inject({
+      method: "GET",
+      url: "/assets/ide-abc123.js",
+      headers: {
+        host: "ide.localhost",
+        "accept-encoding": "br;q=0, gzip",
+      },
+    });
+    expect(gzRes.statusCode).toBe(200);
+    expect(gzRes.headers["content-encoding"]).toBe("gzip");
+    expect(gzRes.headers["vary"]).toBe("Accept-Encoding");
+    expect(gzRes.headers["content-type"]).toBe("application/javascript; charset=utf-8");
+    expect(gunzipSync(gzRes.rawPayload).toString("utf8")).toContain("console.log('ok')");
+
+    // 3. Identity fallback when compression rejected
+    const identityRes = await backend.app.inject({
+      method: "GET",
+      url: "/assets/ide-abc123.js",
+      headers: {
+        host: "ide.localhost",
+        "accept-encoding": "identity",
+      },
+    });
+    expect(identityRes.statusCode).toBe(200);
+    expect(identityRes.headers["content-encoding"]).toBeUndefined();
+    expect(identityRes.headers["vary"]).toBe("Accept-Encoding");
+    expect(identityRes.body).toContain("console.log('ok')");
+
+    // 4. /loader.js also negotiates .br with CORS/CORP and 0 Set-Cookie
+    const loaderBr = await backend.app.inject({
+      method: "GET",
+      url: "/loader.js",
+      headers: {
+        host: "embed.localhost",
+        "accept-encoding": "br, gzip",
+      },
+    });
+    expect(loaderBr.statusCode).toBe(200);
+    expect(loaderBr.headers["content-encoding"]).toBe("br");
+    expect(loaderBr.headers["vary"]).toBe("Accept-Encoding");
+    expect(loaderBr.headers["access-control-allow-origin"]).toBe("*");
+    expect(loaderBr.headers["cross-origin-resource-policy"]).toBe("cross-origin");
+    expect(loaderBr.headers["set-cookie"]).toBeUndefined();
+    expect(brotliDecompressSync(loaderBr.rawPayload).toString("utf8")).toContain("oide-embed");
+
+    // 5. Direct requests for .map, .map.br, .map.gz, .br, .gz MUST return 404 without CORS
+    for (const forbiddenUrl of [
+      "/assets/ide-abc123.js.map",
+      "/assets/ide-abc123.js.map.br",
+      "/assets/ide-abc123.js.map.gz",
+      "/assets/ide-abc123.js.br",
+      "/assets/ide-abc123.js.gz",
+    ]) {
+      const res = await backend.app.inject({
+        method: "GET",
+        url: forbiddenUrl,
+        headers: { host: "ide.localhost" },
+      });
+      expect(res.statusCode, `GET ${forbiddenUrl} must be 404`).toBe(404);
+      expect(res.headers["access-control-allow-origin"]).toBeUndefined();
+    }
+
+    // 6. Precompressed sibling symlink escaping assets root must be ignored (never leak outside file)
+    const symlinkRes = await backend.app.inject({
+      method: "GET",
+      url: "/assets/symlink-variant.js",
+      headers: {
+        host: "ide.localhost",
+        "accept-encoding": "br",
+      },
+    });
+    expect(symlinkRes.statusCode).toBe(200);
+    expect(symlinkRes.headers["content-encoding"]).toBeUndefined();
+    expect(symlinkRes.body).toContain("console.log('identity')");
+    expect(symlinkRes.body).not.toContain("TOP_SECRET");
   });
 
   it("serves /assets/* with immutable caching, blocks *.map with 404, and rejects path traversal & escaping symlinks", async () => {
