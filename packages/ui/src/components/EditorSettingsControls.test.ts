@@ -94,8 +94,11 @@ describe("EditorSettingsControls helpers & VDOM", () => {
     expect(incBtn!.props["disabled"]).toBe(false);
     expect(wrapBtn!.props["role"]).toBe("switch");
     expect(wrapBtn!.props["aria-checked"]).toBe(false);
+    expect(wrapBtn!.props["class"]).toBe("oide-btn");
     expect(tab2Btn!.props["aria-pressed"]).toBe(true);
+    expect(tab2Btn!.props["class"]).toBe("oide-btn oide-btn--primary");
     expect(tab4Btn!.props["aria-pressed"]).toBe(false);
+    expect(tab4Btn!.props["class"]).toBe("oide-btn");
 
     (decBtn!.props["onClick"] as () => void)();
     expect(onFontSizeChange).toHaveBeenCalledWith(12);
@@ -131,6 +134,10 @@ describe("EditorSettingsControls helpers & VDOM", () => {
       minButtons.find((b) => b.props["aria-label"] === "Schriftgröße vergrößern")
         ?.props["disabled"],
     ).toBe(false);
+    expect(
+      minButtons.find((b) => b.props["aria-label"] === "Zeilenumbruch im Editor")
+        ?.props["class"],
+    ).toBe("oide-btn oide-btn--primary");
 
     const maxTree = EditorSettingsControls({
       fontSizePx: 24,

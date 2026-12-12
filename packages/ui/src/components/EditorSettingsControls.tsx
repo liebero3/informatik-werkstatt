@@ -173,7 +173,7 @@ export function EditorSettingsControls({
           role="switch"
           aria-checked={wordWrap}
           aria-label="Zeilenumbruch im Editor"
-          class={wordWrap ? "oide-btn oide-btn-primary" : "oide-btn"}
+          class={wordWrap ? "oide-btn oide-btn--primary" : "oide-btn"}
           onClick={() => onWordWrapChange(!wordWrap)}
           style={{
             minHeight: "32px",
@@ -204,7 +204,7 @@ export function EditorSettingsControls({
               <button
                 key={spaces}
                 type="button"
-                class={active ? "oide-btn oide-btn-primary" : "oide-btn"}
+                class={active ? "oide-btn oide-btn--primary" : "oide-btn"}
                 aria-pressed={active}
                 aria-label={`${spaces} Leerzeichen`}
                 onClick={() => onTabSizeChange(spaces)}
