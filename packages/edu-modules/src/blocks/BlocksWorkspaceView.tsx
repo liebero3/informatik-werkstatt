@@ -1197,6 +1197,8 @@ export function BlocksWorkspaceView({
                   type="button"
                   class="oide-tab"
                   aria-selected={xrayLang === "python"}
+                  aria-pressed={xrayLang === "python"}
+                  style={{ flex: "1 0 auto" }}
                   onClick={() => setXrayLang("python")}
                 >
                   Python (Diffkurs)
@@ -1205,6 +1207,8 @@ export function BlocksWorkspaceView({
                   type="button"
                   class="oide-tab"
                   aria-selected={xrayLang === "java"}
+                  aria-pressed={xrayLang === "java"}
+                  style={{ flex: "1 0 auto" }}
                   onClick={() => setXrayLang("java")}
                 >
                   Java (Sek II)

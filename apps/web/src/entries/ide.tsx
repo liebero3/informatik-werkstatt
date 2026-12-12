@@ -471,6 +471,21 @@ function IdeApp() {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
 
+  useEffect(() => {
+    if (!practiceOpen || typeof document === "undefined") {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setPracticeOpen(false);
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [practiceOpen]);
+
   // Handle OIDC one-time handoff fragment (`#code=...`) if present, then scrub URL.
   useEffect(() => {
     const unsubscribe = authClient.onAuthChange((state) => {
@@ -1019,6 +1034,7 @@ function IdeApp() {
               handleContentChange(
                 `public class QueueZaehler {\n${code}\n}\n`,
               );
+              setPracticeOpen(false);
               setConsoleOutput(
                 "[Parsons] Gelöste Methode in den Java-Editor übernommen.",
               );
@@ -1793,13 +1809,14 @@ function IdeApp() {
   return (
     <>
       <WorkbenchShell
+        key={usesSelfContainedView ? "self-contained" : "shell-tabs"}
         config={config}
         theme={theme}
         module={activeModule}
         activeFilePath={activeFilePath}
         topBarActions={toolbarActions}
         overflowMenuFooter={overflowMenuFooter}
-        hideCompactTabs={usesSelfContainedView && !practiceOpen}
+        hideCompactTabs={usesSelfContainedView}
         drawerContent={drawerContent}
         topBanner={
           <>
