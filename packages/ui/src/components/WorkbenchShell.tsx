@@ -4,6 +4,7 @@ import type { ThemeId } from "@oide/contracts";
 import type {
   WorkbenchInspectorTab,
   WorkbenchModule,
+  WorkbenchSecondarySlotPayload,
   WorkbenchToolbarAction,
 } from "../module-sdk.js";
 import type { EffectiveUiConfig } from "../profiles.js";
@@ -11,11 +12,14 @@ import { AdaptiveTabBar, type AdaptiveTabItem } from "./AdaptiveTabBar.js";
 import {
   BookIcon,
   BugIcon,
+  CameraIcon,
   CheckIcon,
   CloseIcon,
   CompressIcon,
   ExpandIcon,
+  EyeIcon,
   FlaskIcon,
+  HistoryIcon,
   MenuIcon,
   MoreHorizontalIcon,
   PlayIcon,
@@ -354,8 +358,84 @@ function useVirtualKeyboardDetected(): boolean {
   return open;
 }
 
-function getInspectorTabIcon(tabId: string): ComponentChildren {
-  switch (tabId) {
+/**
+ * Structural equality check for `WorkbenchSecondarySlotPayload` so identical
+ * registrations bail out without scheduling redundant Preact re-renders.
+ */
+export function areSecondarySlotPayloadsEqual(
+  a: WorkbenchSecondarySlotPayload | null,
+  b: WorkbenchSecondarySlotPayload | null,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a === null || b === null) {
+    return false;
+  }
+  if (a.defaultTabId !== b.defaultTabId) {
+    return false;
+  }
+  if (
+    a.focusTab?.tabId !== b.focusTab?.tabId ||
+    a.focusTab?.seq !== b.focusTab?.seq ||
+    a.focusTab?.revealOnCompact !== b.focusTab?.revealOnCompact
+  ) {
+    return false;
+  }
+  if (a.tabs.length !== b.tabs.length) {
+    return false;
+  }
+  for (let i = 0; i < a.tabs.length; i++) {
+    const tabA = a.tabs[i]!;
+    const tabB = b.tabs[i]!;
+    if (
+      tabA.id !== tabB.id ||
+      tabA.labelDe !== tabB.labelDe ||
+      tabA.shortLabelDe !== tabB.shortLabelDe ||
+      tabA.badgeCount !== tabB.badgeCount ||
+      tabA.keepMounted !== tabB.keepMounted ||
+      tabA.render !== tabB.render
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Merges secondary tabs projected by a split-slot workspace module with the
+ * shell-level inspector tabs (e.g. `Aufgabe`, `Üben`), deduplicating by `id`
+ * so module-provided tabs always take precedence and appear first.
+ */
+export function mergeInspectorTabs(
+  secondaryTabs: readonly WorkbenchInspectorTab[] | undefined,
+  moduleTabs: readonly WorkbenchInspectorTab[],
+): readonly WorkbenchInspectorTab[] {
+  if (secondaryTabs === undefined || secondaryTabs.length === 0) {
+    return moduleTabs;
+  }
+  const seen = new Set<string>();
+  const merged: WorkbenchInspectorTab[] = [];
+  for (const tab of secondaryTabs) {
+    if (!seen.has(tab.id)) {
+      seen.add(tab.id);
+      merged.push(tab);
+    }
+  }
+  for (const tab of moduleTabs) {
+    if (!seen.has(tab.id)) {
+      seen.add(tab.id);
+      merged.push(tab);
+    }
+  }
+  return merged;
+}
+
+function getInspectorTabIcon(tab: WorkbenchInspectorTab): ComponentChildren {
+  if (tab.icon !== undefined) {
+    return tab.icon;
+  }
+  switch (tab.id) {
     case "task":
       return <BookIcon size={14} />;
     case "console":
@@ -363,18 +443,31 @@ function getInspectorTabIcon(tabId: string): ComponentChildren {
     case "stage":
       return <StageIcon size={14} />;
     case "practice":
+    case "tests":
       return <FlaskIcon size={14} />;
+    case "timetravel":
+      return <HistoryIcon size={14} />;
+    case "camera":
+      return <CameraIcon size={14} />;
+    case "preview":
+      return <EyeIcon size={14} />;
     default:
       return undefined;
   }
 }
 
 function getInspectorTabShortLabel(tab: WorkbenchInspectorTab): string | undefined {
+  if (tab.shortLabelDe !== undefined && tab.shortLabelDe.length > 0) {
+    return tab.shortLabelDe;
+  }
   if (tab.id === "practice" && tab.labelDe.length > 10) {
     return "Üben";
   }
   if (tab.id === "stage" && tab.labelDe.length > 10) {
     return "Bühne";
+  }
+  if (tab.id === "camera" && tab.labelDe.length > 10) {
+    return "Kamera";
   }
   return undefined;
 }
@@ -428,19 +521,89 @@ export function WorkbenchShell({
   const [drawerState, setDrawerState] = useState<DrawerState>(() =>
     createInitialDrawerState(hasDrawer, config.pinnableDrawer, isWideDesktop),
   );
-  const [splitPercent, setSplitPercent] = useState(52);
+  const [splitPercent, setSplitPercent] = useState(58);
   const [draggingSplit, setDraggingSplit] = useState(false);
   const [fullscreen, setFullscreen] = useState<FullscreenSlot>("none");
   const [compactTab, setCompactTab] = useState<CompactActiveTab>("primary");
   const [overflowOpen, setOverflowOpen] = useState(false);
   const [wipeConfirmOpen, setWipeConfirmOpen] = useState(false);
+  const [secondarySlotState, setSecondarySlotState] = useState<{
+    readonly moduleId: string;
+    readonly payload: WorkbenchSecondarySlotPayload;
+  } | null>(null);
   const [activeInspectorId, setActiveInspectorId] = useState<string>(
     module.InspectorTabs[0]?.id ?? "",
   );
+  const slotInitializedModuleRef = useRef<string | null>(null);
+  const lastHandledFocusSeqRef = useRef<number>(0);
   const menuAnchorRef = useRef<HTMLDivElement | null>(null);
   const overflowTriggerRef = useRef<HTMLButtonElement | null>(null);
   const drawerTriggerRef = useRef<HTMLButtonElement | null>(null);
   const wipeCancelRef = useRef<HTMLButtonElement | null>(null);
+
+  const registerSecondarySlot = useCallback(
+    (payload: WorkbenchSecondarySlotPayload | null) => {
+      setSecondarySlotState((prev) => {
+        if (payload === null) {
+          return prev === null ? prev : null;
+        }
+        if (
+          prev !== null &&
+          prev.moduleId === module.id &&
+          areSecondarySlotPayloadsEqual(prev.payload, payload)
+        ) {
+          return prev;
+        }
+        return { moduleId: module.id, payload };
+      });
+    },
+    [module.id],
+  );
+
+  const effectiveSecondarySlot =
+    secondarySlotState !== null && secondarySlotState.moduleId === module.id
+      ? secondarySlotState.payload
+      : null;
+
+  const mergedInspectorTabs = useMemo(
+    () => mergeInspectorTabs(effectiveSecondarySlot?.tabs, module.InspectorTabs),
+    [effectiveSecondarySlot?.tabs, module.InspectorTabs],
+  );
+
+  // Reset slot focus tracking whenever the active module switches.
+  useEffect(() => {
+    slotInitializedModuleRef.current = null;
+    lastHandledFocusSeqRef.current = 0;
+    setActiveInspectorId(module.InspectorTabs[0]?.id ?? "");
+  }, [module.id]);
+
+  // Select the module's default secondary tab when its split-slot first registers.
+  useEffect(() => {
+    if (effectiveSecondarySlot === null) {
+      return;
+    }
+    if (slotInitializedModuleRef.current !== module.id) {
+      slotInitializedModuleRef.current = module.id;
+      const preferred =
+        effectiveSecondarySlot.defaultTabId ?? effectiveSecondarySlot.tabs[0]?.id;
+      if (preferred !== undefined) {
+        setActiveInspectorId(preferred);
+      }
+    }
+  }, [effectiveSecondarySlot, module.id]);
+
+  // Honor explicit focus requests (e.g. after Run, JUnit, Debug) without overriding manual tab clicks.
+  useEffect(() => {
+    const req = effectiveSecondarySlot?.focusTab;
+    if (req === undefined || req.seq <= lastHandledFocusSeqRef.current) {
+      return;
+    }
+    lastHandledFocusSeqRef.current = req.seq;
+    setActiveInspectorId(req.tabId);
+    if (isCompact && req.revealOnCompact !== false) {
+      setCompactTab("stage");
+    }
+  }, [effectiveSecondarySlot?.focusTab, isCompact]);
 
   const canPinDrawer = config.pinnableDrawer && isWideDesktop;
   const effectiveDrawerPinned = canPinDrawer && drawerState.pinned;
@@ -551,13 +714,13 @@ export function WorkbenchShell({
   }, [showOverflowTrigger, overflowOpen]);
 
   const activeInspector =
-    module.InspectorTabs.find((tab) => tab.id === activeInspectorId) ??
-    module.InspectorTabs[0];
+    mergedInspectorTabs.find((tab) => tab.id === activeInspectorId) ??
+    mergedInspectorTabs[0];
 
   const adaptiveInspectorTabs: readonly AdaptiveTabItem[] = useMemo(
     () =>
-      module.InspectorTabs.map((tab) => {
-        const icon = getInspectorTabIcon(tab.id);
+      mergedInspectorTabs.map((tab) => {
+        const icon = getInspectorTabIcon(tab);
         const shortLabel = getInspectorTabShortLabel(tab);
         return {
           id: tab.id,
@@ -567,18 +730,18 @@ export function WorkbenchShell({
           ...(tab.badgeCount !== undefined ? { badgeCount: tab.badgeCount } : {}),
         };
       }),
-    [module.InspectorTabs],
+    [mergedInspectorTabs],
   );
 
   const mobileNavItems = useMemo(
-    () => deriveMobileNavItems(module.InspectorTabs),
-    [module.InspectorTabs],
+    () => deriveMobileNavItems(mergedInspectorTabs),
+    [mergedInspectorTabs],
   );
 
   const primaryViewProps =
     module.focusTarget !== undefined
-      ? { activeFilePath, focusTarget: module.focusTarget }
-      : { activeFilePath };
+      ? { activeFilePath, focusTarget: module.focusTarget, registerSecondarySlot }
+      : { activeFilePath, registerSecondarySlot };
 
   return (
     <>
@@ -863,7 +1026,30 @@ export function WorkbenchShell({
               </button>
             </div>
             <div class="oide-pane-content" role="tabpanel">
-              {activeInspector ? activeInspector.render() : null}
+              {mergedInspectorTabs.map((tab) => {
+                const isActive = activeInspector?.id === tab.id;
+                if (!isActive && !tab.keepMounted) {
+                  return null;
+                }
+                if (tab.keepMounted) {
+                  return (
+                    <div
+                      key={tab.id}
+                      class="oide-keep-mounted-panel"
+                      data-inactive={isActive ? "false" : "true"}
+                      aria-hidden={!isActive}
+                      ref={(el) => {
+                        if (el !== null) {
+                          el.inert = !isActive;
+                        }
+                      }}
+                    >
+                      {tab.render()}
+                    </div>
+                  );
+                }
+                return <div key={tab.id} class="oide-inspector-panel">{tab.render()}</div>;
+              })}
             </div>
           </section>
         </div>

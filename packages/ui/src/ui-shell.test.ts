@@ -28,13 +28,16 @@ import {
   TerminalIcon,
   TrashIcon,
   UI_PROFILE_MANIFESTS,
+  areSecondarySlotPayloadsEqual,
   createInitialDrawerState,
   deriveMobileNavItems,
   isVirtualKeyboardHeightDrop,
+  mergeInspectorTabs,
   partitionTopBarActions,
   reduceDrawerState,
   type IconProps,
   type WorkbenchInspectorTab,
+  type WorkbenchSecondarySlotPayload,
   type WorkbenchToolbarAction,
 } from "./index.js";
 
@@ -406,5 +409,184 @@ describe("CSS touch targets, fixed 52px TopBar, mobile nav, and cascade order (#
     expect(workbenchCss).toContain('.oide-shell[data-keyboard-open="true"] .oide-mobile-nav');
     expect(workbenchCss).toContain('.oide-shell[data-has-mobile-nav="true"] .oide-zone-e');
     expect(workbenchCss).toContain("env(safe-area-inset-bottom, 0px)");
+  });
+});
+
+describe("2-pane split-slot integration and container queries (#49, #61)", () => {
+  const mkTab = (id: string, labelDe: string, badgeCount?: number): WorkbenchInspectorTab => ({
+    id,
+    labelDe,
+    ...(badgeCount !== undefined ? { badgeCount } : {}),
+    render: () => null,
+  });
+
+  it("merges module secondary tabs ahead of shell tabs and deduplicates by id (#49)", () => {
+    const javaTabs = [
+      mkTab("console", "Konsole", 1),
+      mkTab("stage", "Bühne"),
+      mkTab("tests", "Tests"),
+      mkTab("timetravel", "Time-Travel"),
+      mkTab("camera", "Zeiger-Kamera"),
+    ];
+    const shellTabs = [
+      mkTab("console", "Shell-Konsole"),
+      mkTab("task", "Aufgabe"),
+      mkTab("practice", "Üben (PRIMM & Parsons)"),
+    ];
+
+    const merged = mergeInspectorTabs(javaTabs, shellTabs);
+    expect(merged.map((t) => t.id)).toEqual([
+      "console",
+      "stage",
+      "tests",
+      "timetravel",
+      "camera",
+      "task",
+      "practice",
+    ]);
+    // Module tab wins over duplicate shell tab id
+    expect(merged[0]?.labelDe).toBe("Konsole");
+    expect(merged[0]?.badgeCount).toBe(1);
+
+    // Fallback when module does not register a secondary slot (e.g. Struktogramm)
+    expect(mergeInspectorTabs(undefined, shellTabs)).toBe(shellTabs);
+    expect(mergeInspectorTabs([], shellTabs)).toBe(shellTabs);
+  });
+
+  it("preserves mobile bottom nav reachability for split-slot modules (#49, #62)", () => {
+    const webMerged = mergeInspectorTabs(
+      [mkTab("preview", "Vorschau"), mkTab("console", "Konsole")],
+      [mkTab("task", "Aufgabe"), mkTab("practice", "Üben (PRIMM & Parsons)")],
+    );
+    const webNav = deriveMobileNavItems(webMerged);
+    expect(webNav.map((i) => i.id)).toEqual(["primary", "task", "console", "practice"]);
+
+    const pythonMerged = mergeInspectorTabs(
+      [mkTab("stage", "Bühne"), mkTab("console", "Konsole"), mkTab("variables", "Variablen")],
+      [mkTab("task", "Aufgabe"), mkTab("practice", "Üben (PRIMM & Parsons)")],
+    );
+    const pythonNav = deriveMobileNavItems(pythonMerged);
+    expect(pythonNav.map((i) => ({ id: i.id, label: i.labelDe }))).toEqual([
+      { id: "primary", label: "Editor" },
+      { id: "task", label: "Aufgabe" },
+      { id: "stage", label: "Bühne" },
+      { id: "practice", label: "Üben" },
+    ]);
+  });
+
+  it("applies container-type: inline-size to .oide-zone-c, .oide-zone-d, and .oide-pane-content without trapping fullscreen (#61)", () => {
+    const css = readFileSync(new URL("./styles/workbench.css", import.meta.url), "utf8");
+
+    const zonesMatch = css.match(/\.oide-zone-c,\s*\.oide-zone-d\s*\{([^}]*)\}/);
+    expect(zonesMatch).not.toBeNull();
+    expect(zonesMatch![1]).toContain("container-type: inline-size;");
+    expect(zonesMatch![1]).toContain("width: 100%;");
+
+    const paneContentMatch = css.match(/\.oide-pane-content\s*\{([^}]*)\}/);
+    expect(paneContentMatch).not.toBeNull();
+    expect(paneContentMatch![1]).toContain("container-type: inline-size;");
+    expect(paneContentMatch![1]).toContain("width: 100%;");
+
+    // .oide-split-panes must NOT set container-type so position: fixed fullscreen never gets trapped
+    const splitPanesMatch = css.match(/\.oide-split-panes\s*\{([^}]*)\}/);
+    expect(splitPanesMatch).not.toBeNull();
+    expect(splitPanesMatch![1]).not.toContain("container-type");
+    expect(splitPanesMatch![1]).toContain("--oide-split-primary, 58%");
+
+    // Fullscreen rules remain intact
+    expect(css).toContain('.oide-shell[data-fullscreen="primary"] .oide-zone-c');
+    expect(css).toContain('.oide-shell[data-fullscreen="stage"] .oide-zone-d');
+  });
+
+  it("defines @container rules, fluid clamp() spacing tokens, and reusable workspace CSS classes (#61)", () => {
+    const tokensCss = readFileSync(new URL("./styles/tokens.css", import.meta.url), "utf8");
+    const workbenchCss = readFileSync(new URL("./styles/workbench.css", import.meta.url), "utf8");
+
+    expect(tokensCss).toContain("--oide-space-1: clamp(");
+    expect(tokensCss).toContain("--oide-pane-pad: clamp(");
+
+    expect(workbenchCss).toContain("@container (max-width: 420px)");
+    expect(workbenchCss).toContain("@container (min-width: 560px)");
+
+    for (const className of [
+      ".oide-workspace-pane",
+      ".oide-console-pre",
+      ".oide-status-pill",
+      ".oide-status-pill--ok",
+      ".oide-status-pill--error",
+      ".oide-status-pill--idle",
+      ".oide-card",
+      ".oide-empty-state",
+      ".oide-metric-grid",
+    ]) {
+      expect(workbenchCss, `workbench.css must define ${className}`).toContain(className);
+    }
+  });
+
+  it("stabilizes registerSecondarySlot payloads via areSecondarySlotPayloadsEqual to prevent render loops (#49)", () => {
+    const renderPreview = () => null;
+    const renderConsole = () => null;
+    const payloadA: WorkbenchSecondarySlotPayload = {
+      tabs: [
+        { id: "preview", labelDe: "Vorschau", keepMounted: true, render: renderPreview },
+        { id: "console", labelDe: "Konsole", badgeCount: 0, render: renderConsole },
+      ],
+      defaultTabId: "preview",
+      focusTab: { tabId: "preview", seq: 1, revealOnCompact: true },
+    };
+    const payloadSameShape: WorkbenchSecondarySlotPayload = {
+      tabs: [
+        { id: "preview", labelDe: "Vorschau", keepMounted: true, render: renderPreview },
+        { id: "console", labelDe: "Konsole", badgeCount: 0, render: renderConsole },
+      ],
+      defaultTabId: "preview",
+      focusTab: { tabId: "preview", seq: 1, revealOnCompact: true },
+    };
+
+    expect(areSecondarySlotPayloadsEqual(null, null)).toBe(true);
+    expect(areSecondarySlotPayloadsEqual(payloadA, null)).toBe(false);
+    expect(areSecondarySlotPayloadsEqual(payloadA, payloadSameShape)).toBe(true);
+
+    // Must detect actual state changes (badgeCount, focusTab.seq, or updated render closure)
+    expect(
+      areSecondarySlotPayloadsEqual(payloadA, {
+        ...payloadSameShape,
+        tabs: [
+          payloadSameShape.tabs[0]!,
+          { ...payloadSameShape.tabs[1]!, badgeCount: 2 },
+        ],
+      }),
+    ).toBe(false);
+    expect(
+      areSecondarySlotPayloadsEqual(payloadA, {
+        ...payloadSameShape,
+        focusTab: { tabId: "console", seq: 2, revealOnCompact: true },
+      }),
+    ).toBe(false);
+    expect(
+      areSecondarySlotPayloadsEqual(payloadA, {
+        ...payloadSameShape,
+        tabs: [
+          payloadSameShape.tabs[0]!,
+          { ...payloadSameShape.tabs[1]!, render: () => null },
+        ],
+      }),
+    ).toBe(false);
+  });
+
+  it("hides inactive keepMounted panels with visibility: hidden instead of display: none (#49)", () => {
+    const css = readFileSync(new URL("./styles/workbench.css", import.meta.url), "utf8");
+    const inactiveMatch = css.match(
+      /\.oide-keep-mounted-panel\[data-inactive="true"\]\s*\{([^}]*)\}/,
+    );
+    expect(inactiveMatch).not.toBeNull();
+    const block = inactiveMatch![1]!;
+    expect(block).toContain("position: absolute;");
+    expect(block).toContain("inset: 0;");
+    expect(block).toContain("visibility: hidden;");
+    expect(block).toContain("pointer-events: none;");
+    expect(block).toContain("z-index: 0;");
+    expect(block).not.toContain("display: none");
+    expect(css).not.toContain(".oide-keep-mounted-panel[hidden]");
   });
 });

@@ -18,13 +18,37 @@ export interface WorkbenchToolbarAction {
 export interface WorkbenchInspectorTab {
   readonly id: string;
   readonly labelDe: string;
+  readonly shortLabelDe?: string;
+  readonly icon?: ComponentChildren;
   readonly badgeCount?: number;
+  readonly keepMounted?: boolean;
   readonly render: () => ComponentChildren;
+}
+
+export interface WorkbenchSecondaryTabFocusRequest {
+  readonly tabId: string;
+  readonly seq: number;
+  readonly revealOnCompact?: boolean;
+}
+
+export interface WorkbenchSecondarySlotPayload {
+  readonly tabs: readonly WorkbenchInspectorTab[];
+  readonly defaultTabId?: string;
+  readonly focusTab?: WorkbenchSecondaryTabFocusRequest;
 }
 
 export interface WorkbenchModuleContext {
   readonly activeFilePath: string;
   readonly focusTarget?: (ref: TargetRefV1) => void;
+  /**
+   * Optional split-slot registrar provided by `WorkbenchShell`.
+   * Allows workspace modules to render their primary editor/canvas in Zone C
+   * while projecting their secondary tabs (Stage, Console, Tests, Debugger,
+   * Preview, etc.) into Zone D's unified `<AdaptiveTabBar>`.
+   */
+  readonly registerSecondarySlot?: (
+    payload: WorkbenchSecondarySlotPayload | null,
+  ) => void;
 }
 
 /**
