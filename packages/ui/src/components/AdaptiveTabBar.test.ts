@@ -108,6 +108,45 @@ describe("partitionAdaptiveTabs (#64)", () => {
     );
     expect(badged).toBeGreaterThan(plain);
   });
+
+  it("keeps visible labels at laptop widths (>= 360px) instead of collapsing inactive tabs to icon-only (#129)", () => {
+    // At 380px, FIVE_INSPECTOR_TABS (~460px total) does not fit with labels,
+    // so it overflows cleanly into Mehr while keeping visible tab labels readable.
+    const result = partitionAdaptiveTabs(FIVE_INSPECTOR_TABS, "console", 380, {
+      compactMode: "icon-active-label",
+    });
+    expect(result.iconOnlyInactive).toBe(false);
+    expect(result.overflow.length).toBeGreaterThan(0);
+    expect(result.visible.some((t) => t.id === "console")).toBe(true);
+  });
+
+  it("respects alwaysShowLabel for rare-symbol tabs even on narrow containers (#129)", () => {
+    const rareTabs: readonly AdaptiveTabItem[] = [
+      { id: "console", label: "Konsole", icon: TerminalIcon({ size: 14 }) },
+      { id: "timetravel", label: "Time-Travel", icon: BookIcon({ size: 14 }), alwaysShowLabel: true },
+    ];
+    const width = estimateTabWidthPx(rareTabs[1]!, {
+      useShortLabel: true,
+      iconOnly: true,
+      minTabWidthPx: 36,
+    });
+    const normalWidth = estimateTabWidthPx(rareTabs[0]!, {
+      useShortLabel: true,
+      iconOnly: true,
+      minTabWidthPx: 36,
+    });
+    expect(width).toBeGreaterThan(normalWidth);
+  });
+
+  it("reserves realistic width for the labeled Mehr overflow trigger to avoid clipping (#129)", () => {
+    // At 180px with overflow-only: 96px reserved for Mehr leaves ~74px budget,
+    // so only 1 tab (or 0 if wider than 74px) stays visible and nothing clips behind overflow: hidden.
+    const result = partitionAdaptiveTabs(FIVE_INSPECTOR_TABS, "console", 180, {
+      compactMode: "overflow-only",
+    });
+    expect(result.overflow.length).toBeGreaterThanOrEqual(4);
+    expect(result.visible.length).toBeLessThanOrEqual(1);
+  });
 });
 
 describe("AdaptiveTabBar popover layout & keyboard a11y", () => {

@@ -5,9 +5,10 @@ import { CloseIcon, KeyboardIcon, SearchIcon } from "./Icons.js";
 import { useDialogFocusTrap } from "./focus-trap.js";
 
 export type CommandPaletteGroup =
+  | "file"
+  | "task"
   | "action"
   | "module"
-  | "task"
   | "example"
   | "glossary"
   | "setting";
@@ -63,9 +64,10 @@ export interface GroupedCommandPaletteResult {
 const MAX_QUERY_LEN = 200;
 
 const GROUP_LABELS_DE: Readonly<Record<CommandPaletteGroup, string>> = {
-  action: "Aktionen",
-  module: "Werkstätten",
+  file: "Dateien",
   task: "Aufgaben",
+  action: "Befehle",
+  module: "Werkstätten",
   example: "Beispiele",
   glossary: "Glossar",
   setting: "Einstellungen",
@@ -300,7 +302,7 @@ export function CommandPalette({
   theme,
   profileId,
   motionMode,
-  placeholder = "Befehl, Werkstatt oder Aufgabe suchen…",
+  placeholder = "Datei, Aufgabe oder Befehl suchen…",
   onClose,
   onOpenShortcuts,
 }: CommandPaletteProps) {
@@ -449,7 +451,9 @@ export function CommandPalette({
           aria-label="Suchergebnisse"
         >
           {filtered.length === 0 ? (
-            <div class="oide-empty-state">Keine passenden Befehle gefunden.</div>
+            <div class="oide-empty-state">
+              Keine passenden Dateien, Aufgaben oder Befehle gefunden.
+            </div>
           ) : (
             groupedSections.map((section) => (
               <div key={section.group} role="group" aria-label={section.labelDe}>

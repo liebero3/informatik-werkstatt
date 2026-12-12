@@ -399,6 +399,17 @@
     }
   }
 
+  /* >= 1366px: simultaneous 3-pane layout (Zone B sidebar + Zone C program + Zone D result, #119) */
+  @media (min-width: 1366px) {
+    .oide-shell[data-three-pane="true"] .oide-zone-b[data-open="true"] {
+      flex: 0 0 clamp(260px, 22vw, 320px);
+    }
+
+    .oide-shell[data-three-pane="true"] .oide-split-panes {
+      grid-template-columns: minmax(240px, var(--oide-split-primary, 58%)) 1px minmax(240px, 1fr);
+    }
+  }
+
   /* Workspace Split Container (Zone C + Zone D) */
   .oide-split-panes {
     position: relative;
@@ -490,6 +501,8 @@
     }
 
     .oide-shell[data-collapsed-pane="primary"] .oide-zone-c .oide-pane-title,
+    .oide-shell[data-collapsed-pane="primary"] .oide-zone-c .oide-layout-presets,
+    .oide-shell[data-collapsed-pane="primary"] .oide-zone-c .oide-task-pin-bar,
     .oide-shell[data-collapsed-pane="stage"] .oide-zone-d .oide-adaptive-tabs,
     .oide-shell[data-collapsed-pane="primary"] .oide-zone-c .oide-fullscreen-btn,
     .oide-shell[data-collapsed-pane="stage"] .oide-zone-d .oide-fullscreen-btn {
@@ -672,6 +685,10 @@
 
   .oide-shell[data-keyboard-open="true"] .oide-tabbar-strip {
     padding: 2px 6px;
+  }
+
+  .oide-shell[data-keyboard-open="true"] .oide-task-pin-bar {
+    display: none;
   }
 
   .oide-shell[data-keyboard-open="true"] .oide-cm6-host .cm-scroller {
@@ -2211,8 +2228,377 @@
     }
   }
 
+  /* ===================================================================== */
+  /* Task Step Pinning (#119), Layout Presets (#119), Project Search (#120),*/
+  /* and Touch-Safe Workspace Controls (#129)                              */
+  /* ===================================================================== */
+
+  .oide-topbar-search-btn {
+    border-color: var(--oide-border);
+    background: var(--oide-surface-raised);
+    color: var(--oide-fg);
+  }
+
+  .oide-topbar-search-kbd {
+    font-size: 11px;
+    padding: 1px 5px;
+  }
+
+  @media (max-width: 839px) {
+    .oide-topbar-search-kbd {
+      display: none;
+    }
+  }
+
+  .oide-drawer-tabs {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 4px 8px;
+    border-bottom: 1px solid var(--oide-border);
+    background: var(--oide-surface-subtle);
+  }
+
+  .oide-drawer-tabs .oide-tab {
+    flex: 1 1 0;
+  }
+
+  .oide-layout-presets {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 8px;
+    background: var(--oide-surface-subtle);
+  }
+
+  .oide-task-pin-bar {
+    flex: 0 0 auto;
+    padding: 4px 10px;
+    border-bottom: 1px solid var(--oide-border);
+    background: var(--oide-accent-soft);
+    color: var(--oide-fg);
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .oide-task-pin-bar--panel {
+    border: 1px solid var(--oide-border);
+    border-radius: var(--oide-radius-sm);
+    padding: 8px 10px;
+  }
+
+  .oide-task-pin-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .oide-task-pin-summary {
+    flex: 1 1 180px;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 6px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--oide-fg);
+    text-align: left;
+    cursor: pointer;
+    font-size: 12.5px;
+    line-height: 1.35;
+  }
+
+  .oide-task-pin-summary:hover {
+    background: color-mix(in srgb, var(--oide-surface) 55%, transparent);
+  }
+
+  .oide-task-pin-summary:focus-visible {
+    outline: 2px solid var(--oide-accent);
+    outline-offset: 1px;
+  }
+
+  .oide-task-pin-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--oide-accent);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .oide-task-pin-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .oide-task-pin-text--full {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+  }
+
+  .oide-task-pin-chevron {
+    flex-shrink: 0;
+    transition: transform var(--oide-motion-fast, 140ms) var(--oide-ease-standard, ease);
+  }
+
+  .oide-task-pin-chevron--open {
+    transform: rotate(180deg);
+  }
+
+  .oide-task-pin-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--oide-control-gap, 4px);
+    flex-shrink: 0;
+  }
+
+  .oide-task-pin-select {
+    flex: 1 1 180px;
+    min-width: 0;
+  }
+
+  /* Project Search & Safe Replace Modal (#120) */
+  .oide-search-modal {
+    width: min(720px, 100%);
+    max-height: 88dvh;
+  }
+
+  .oide-search-controls-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .oide-search-scope {
+    width: auto;
+    flex: 0 1 auto;
+  }
+
+  .oide-search-toggles {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .oide-search-input-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .oide-search-field {
+    flex: 1 1 220px;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--oide-border);
+    background: var(--oide-surface-raised);
+  }
+
+  .oide-search-field:focus-within {
+    border-color: var(--oide-accent);
+    outline: 2px solid var(--oide-accent-soft);
+  }
+
+  .oide-search-nav-group {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--oide-control-gap, 6px);
+    flex-shrink: 0;
+  }
+
+  .oide-search-counter {
+    font-size: 12px;
+    color: var(--oide-fg-muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .oide-search-replace-box {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    border-radius: var(--oide-radius-sm);
+    border: 1px solid var(--oide-border);
+    background: var(--oide-surface-raised);
+  }
+
+  .oide-search-replace-input {
+    flex: 1 1 200px;
+    min-width: 0;
+    min-height: max(32px, var(--oide-touch-min));
+    height: auto;
+  }
+
+  .oide-search-preview-note {
+    font-size: 12px;
+    color: var(--oide-fg-muted);
+    line-height: 1.4;
+  }
+
+  .oide-search-skipped-note {
+    color: var(--oide-warning);
+    font-weight: 500;
+  }
+
+  .oide-search-status-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding-top: 6px;
+    border-top: 1px solid var(--oide-border);
+    font-size: 12.5px;
+    color: var(--oide-fg);
+  }
+
+  .oide-search-results {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: min(44dvh, 320px);
+    overflow-y: auto;
+    padding: 2px;
+  }
+
+  .oide-search-result-item {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    width: 100%;
+    min-height: max(44px, var(--oide-touch-min));
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--oide-border);
+    background: var(--oide-surface);
+    color: var(--oide-fg);
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .oide-search-result-item:hover,
+  .oide-search-result-item[aria-selected="true"] {
+    border-color: var(--oide-accent);
+    background: var(--oide-accent-soft);
+  }
+
+  .oide-search-result-item:focus-visible {
+    outline: 2px solid var(--oide-accent);
+    outline-offset: 1px;
+  }
+
+  .oide-search-result-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 12px;
+  }
+
+  .oide-search-result-pos {
+    color: var(--oide-fg-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .oide-search-result-preview {
+    font-size: 12.5px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .oide-search-mark {
+    background: var(--oide-warning-soft);
+    color: var(--oide-fg);
+    border-radius: 3px;
+    padding: 0 2px;
+    font-weight: 700;
+  }
+
+  /* Touch-Safe Web File Bar & Blocks Palette Buttons (#129) */
+  .oide-web-file-bar {
+    display: flex;
+    align-items: center;
+    gap: var(--oide-control-gap, 8px);
+    flex-wrap: wrap;
+  }
+
+  .oide-web-file-bar .oide-tabs {
+    flex: 1 1 200px;
+    gap: var(--oide-control-gap, 4px);
+  }
+
+  .oide-web-file-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--oide-control-gap, 6px);
+    flex-shrink: 0;
+    margin-left: auto;
+  }
+
+  .oide-web-file-picker {
+    max-width: 180px;
+  }
+
+  .oide-blocks-palette-btn {
+    min-height: var(--oide-touch-min, 44px);
+    padding: 6px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--oide-border);
+    background: var(--oide-surface-raised);
+    color: var(--oide-fg);
+    font-weight: 500;
+    font-size: 12.5px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .oide-blocks-palette-btn:hover:not(:disabled) {
+    border-color: var(--oide-border-strong);
+    background: var(--oide-surface);
+  }
+
+  .oide-blocks-palette-btn:focus-visible {
+    outline: 2px solid var(--oide-accent);
+    outline-offset: 2px;
+  }
+
+  .oide-blocks-palette-btn:disabled {
+    opacity: 0.48;
+    cursor: not-allowed;
+  }
+
+  .oide-adaptive-tab-more-label {
+    font-size: 12px;
+    font-weight: 500;
+  }
+
   /* Short-height landscape viewports (e.g. 844 × 390): placed AFTER workspace & mobile-nav rules so cascade wins (#104) */
   @media (max-height: 500px) {
+    .oide-task-pin-bar {
+      display: none;
+    }
     .oide-zone-a {
       min-height: calc(40px + env(safe-area-inset-top, 0px));
     }
@@ -2256,12 +2642,24 @@
     .oide-btn--icon,
     .oide-tab,
     .oide-segmented .oide-tab,
+    .oide-adaptive-tabs .oide-tab,
+    .oide-adaptive-tab-more,
+    .oide-blocks-palette-btn,
     .oide-select,
     .oide-menu-item,
     .oide-mobile-nav-btn,
     .oide-symbol-btn {
       min-height: max(44px, var(--oide-touch-min));
       min-width: max(44px, var(--oide-touch-min));
+    }
+
+    .oide-adaptive-tabs,
+    .oide-tabs {
+      gap: max(4px, var(--oide-control-gap, 6px));
+    }
+
+    .oide-topbar-search-kbd {
+      display: none;
     }
 
     .oide-checkbox {

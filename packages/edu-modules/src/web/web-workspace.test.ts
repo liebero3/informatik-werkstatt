@@ -1,3 +1,5 @@
+/// <reference types="node" />
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { getWebPreset } from "./examples.js";
 import {
@@ -165,5 +167,16 @@ describe("WebWorkspaceView pure helpers (#106, #123, #100)", () => {
       ],
     };
     expect(isUnmodifiedWebPreset(extraFileDoc)).toBe(false);
+  });
+
+  it("separates destructive file deletion from file tabs and avoids sub-44px inline touch overrides (#129)", () => {
+    const src = readFileSync(new URL("./WebWorkspaceView.tsx", import.meta.url), "utf8");
+    // Must not embed tiny 22px delete cross buttons directly inside the tablist
+    expect(src).not.toContain('minWidth: "22px"');
+    expect(src).not.toContain('minHeight: "22px"');
+    expect(src).not.toContain('minHeight: "26px"');
+    // Must provide a direct file picker and clearly labeled separated delete action
+    expect(src).toContain('aria-label="Projektdatei direkt wählen"');
+    expect(src).toContain("Datei löschen");
   });
 });

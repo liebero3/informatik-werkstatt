@@ -10,6 +10,7 @@ import {
   resolveEditorLanguage,
   RUN_SHORTCUT_ARIA,
   TerminalIcon,
+  TrashIcon,
   type CodeEditorApi,
   type WorkbenchInspectorTab,
   type WorkbenchSecondarySlotPayload,
@@ -790,7 +791,7 @@ export function WebWorkspaceView({
                 class="oide-tab"
                 aria-selected={viewportPreset === id}
                 aria-pressed={viewportPreset === id}
-                style={{ minHeight: "26px", padding: "0 8px", fontSize: "12px" }}
+                style={{ padding: "0 10px", fontSize: "12px" }}
                 onClick={() => {
                   setViewportPreset(id);
                   if (id === "desktop") {
@@ -1369,11 +1370,11 @@ export function WebWorkspaceView({
             </button>
             <button
               type="button"
-              class="oide-btn oide-btn--ghost oide-btn--compact"
+              class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon"
               aria-label="Hinweis schließen"
               onClick={() => setLastDeletedFile(null)}
             >
-              ×
+              <CloseIcon size={14} />
             </button>
           </div>
         </div>
@@ -1393,39 +1394,59 @@ export function WebWorkspaceView({
         </div>
       ) : null}
 
-      {/* File Tabs */}
-      <div class="oide-tabbar-strip">
+      {/* File Tabs + Quick-Jump File Picker & Separated Delete Action (#129) */}
+      <div class="oide-tabbar-strip oide-web-file-bar">
         <div role="tablist" aria-label="Projektdateien" class="oide-tabs">
           {doc.files.map((file) => {
             const isActive = file.path === effectiveActiveFile.path;
             return (
-              <div
+              <button
                 key={file.path}
-                style={{ display: "inline-flex", alignItems: "center", gap: "2px", flexShrink: 0 }}
+                type="button"
+                role="tab"
+                aria-selected={isActive}
+                class="oide-tab"
+                onClick={() => setActivePath(file.path)}
               >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={isActive}
-                  class="oide-tab"
-                  onClick={() => setActivePath(file.path)}
-                >
-                  {file.path}
-                </button>
-                {!readOnly && file.path !== doc.entryHtml ? (
-                  <button
-                    type="button"
-                    class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon"
-                    style={{ width: "22px", minWidth: "22px", height: "22px", minHeight: "22px" }}
-                    aria-label={`${file.path} löschen`}
-                    onClick={() => handleRequestDeleteFile(file.path)}
-                  >
-                    <CloseIcon size={11} />
-                  </button>
-                ) : null}
-              </div>
+                {file.path}
+              </button>
             );
           })}
+        </div>
+
+        <div class="oide-web-file-actions">
+          {doc.files.length > 1 ? (
+            <select
+              aria-label="Projektdatei direkt wählen"
+              class="oide-select oide-web-file-picker"
+              value={effectiveActiveFile.path}
+              onChange={(e) => {
+                const nextPath = e.currentTarget.value;
+                if (nextPath.length > 0) {
+                  setActivePath(nextPath);
+                }
+              }}
+            >
+              {doc.files.map((file) => (
+                <option key={file.path} value={file.path}>
+                  {file.path}
+                </option>
+              ))}
+            </select>
+          ) : null}
+
+          {!readOnly && effectiveActiveFile.path !== doc.entryHtml ? (
+            <button
+              type="button"
+              class="oide-btn oide-btn--compact"
+              aria-label={`${effectiveActiveFile.path} löschen`}
+              title={`Aktive Datei „${effectiveActiveFile.path}“ löschen`}
+              onClick={() => handleRequestDeleteFile(effectiveActiveFile.path)}
+            >
+              <TrashIcon size={14} />
+              <span>Datei löschen</span>
+            </button>
+          ) : null}
         </div>
       </div>
 

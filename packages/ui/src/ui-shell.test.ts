@@ -47,9 +47,12 @@ import {
   partitionTopBarActions,
   reduceDrawerState,
   resolveCollapsedPaneOnFocusRequest,
+  resolveLayoutPreset,
   resolveNextLiveStatusAnnouncement,
+  resolvePresetInspectorTabId,
   resolveShellMotionMode,
   shouldIgnoreDiagramShortcut,
+  WORKBENCH_LAYOUT_PRESETS,
   type IconProps,
   type WorkbenchInspectorTab,
   type WorkbenchSecondarySlotPayload,
@@ -894,5 +897,39 @@ describe("Compact status summary, mobile output memory, keyboard/short-height CS
         target: { tagName: "DIV", closest: () => null } as unknown as EventTarget,
       }),
     ).toBe(false);
+  });
+
+  it("resolves layout presets (Schreiben, Vergleichen, Debuggen) and enforces 3-pane + short-height pin-bar CSS (#119, #129)", () => {
+    expect(WORKBENCH_LAYOUT_PRESETS.map((p) => p.labelDe)).toEqual([
+      "Schreiben",
+      "Vergleichen",
+      "Debuggen",
+    ]);
+    expect(resolveLayoutPreset("write").splitPercent).toBe(70);
+    expect(resolveLayoutPreset("compare").splitPercent).toBe(52);
+    expect(resolveLayoutPreset("debug").splitPercent).toBe(48);
+
+    const tabs: readonly WorkbenchInspectorTab[] = [
+      mkTab("console", "Konsole"),
+      mkTab("task", "Aufgabe"),
+      mkTab("tests", "Tests"),
+    ];
+    expect(resolvePresetInspectorTabId("compare", tabs)).toBe("task");
+    expect(resolvePresetInspectorTabId("debug", tabs)).toBe("console");
+    expect(resolvePresetInspectorTabId("write", tabs)).toBe("console");
+
+    const css = readFileSync(new URL("./styles/workbench.css", import.meta.url), "utf8");
+    expect(css).toContain("@media (min-width: 1366px)");
+    expect(css).toContain('.oide-shell[data-three-pane="true"] .oide-zone-b[data-open="true"]');
+    expect(css).toContain('.oide-shell[data-keyboard-open="true"] .oide-task-pin-bar');
+    expect(css).toContain('.oide-shell[data-collapsed-pane="primary"] .oide-zone-c .oide-layout-presets');
+    expect(css).toContain('.oide-shell[data-collapsed-pane="primary"] .oide-zone-c .oide-task-pin-bar');
+
+    const shortHeightIdx = css.indexOf("@media (max-height: 500px)");
+    const coarseIdx = css.lastIndexOf("@media (pointer: coarse)");
+    expect(css.slice(shortHeightIdx, coarseIdx)).toContain(".oide-task-pin-bar");
+    expect(css.slice(coarseIdx)).toContain(".oide-adaptive-tabs .oide-tab,");
+    expect(css.slice(coarseIdx)).toContain(".oide-adaptive-tab-more,");
+    expect(css.slice(coarseIdx)).toContain(".oide-blocks-palette-btn,");
   });
 });
