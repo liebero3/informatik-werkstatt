@@ -37,6 +37,9 @@ export interface PythonWorkspaceViewProps {
   readonly readOnly?: boolean;
   readonly showVmMetrics?: boolean;
   readonly examMode?: boolean;
+  readonly fontSizePx?: number;
+  readonly wordWrap?: boolean;
+  readonly tabSize?: number;
   readonly onChange?: (nextPython: string) => void;
   readonly onEditorReady?: (api: CodeEditorApi) => void;
 }
@@ -122,6 +125,9 @@ export function PythonWorkspaceView({
   readOnly = false,
   showVmMetrics = false,
   examMode = false,
+  fontSizePx,
+  wordWrap,
+  tabSize,
   onChange,
   onEditorReady,
 }: PythonWorkspaceViewProps) {
@@ -493,6 +499,9 @@ export function PythonWorkspaceView({
             language="python"
             readOnly={readOnly}
             diagnostics={editorDiagnostics}
+            {...(fontSizePx !== undefined ? { fontSizePx } : {})}
+            {...(wordWrap !== undefined ? { wordWrap } : {})}
+            {...(tabSize !== undefined ? { tabSize } : {})}
             onRunShortcut={handleRunFast}
             onChange={(next) => onChange?.(next)}
             onEditorReady={handleEditorReady}

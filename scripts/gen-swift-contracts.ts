@@ -27,8 +27,11 @@ import {
   SchoolRoleSchema,
   SessionScopeSchema,
   StreamEvictionReasonSchema,
+  ThemeIdSchema,
   TokenExchangeRequestSchema,
   TokenExchangeResponseSchema,
+  UiProfileIdSchema,
+  UserUiPreferencesSchema,
 } from "../packages/contracts/dist/index.js";
 
 /**
@@ -585,6 +588,21 @@ export const CONTRACT_REGISTRY: readonly NamedSchemaEntry[] = [
   },
   // Auth & Error DTOs
   {
+    name: "ThemeId",
+    doc: "Built-in visual themes including high-contrast accessibility variants (`packages/contracts/src/common.ts`).",
+    schema: ThemeIdSchema as JsonSchemaNode,
+  },
+  {
+    name: "UiProfileId",
+    doc: "Declarative age-appropriate UI profiles (`packages/contracts/src/common.ts`).",
+    schema: UiProfileIdSchema as JsonSchemaNode,
+  },
+  {
+    name: "UserUiPreferences",
+    doc: "Bounded per-user UI and editor preferences (`packages/contracts/src/auth.ts`).",
+    schema: UserUiPreferencesSchema as unknown as JsonSchemaNode,
+  },
+  {
     name: "Principal",
     doc: "Authenticated principal metadata (`packages/contracts/src/auth.ts`).",
     schema: PrincipalSchema as JsonSchemaNode,
@@ -592,7 +610,7 @@ export const CONTRACT_REGISTRY: readonly NamedSchemaEntry[] = [
   {
     name: "AuthMeResponse",
     doc: "Response payload for `GET /api/v2/auth/me` (`packages/contracts/src/auth.ts`).",
-    schema: AuthMeResponseSchema as JsonSchemaNode,
+    schema: AuthMeResponseSchema as unknown as JsonSchemaNode,
   },
   {
     name: "TokenExchangeRequest",
@@ -757,6 +775,18 @@ function resolveSwiftType(
   }
   if (node.type === "array" && node.items !== undefined) {
     return `[${resolveSwiftType(node.items, knownTypesByFingerprint)}]`;
+  }
+  if (
+    Array.isArray(node.anyOf) &&
+    node.anyOf.length > 0 &&
+    node.anyOf.every(
+      (variant) =>
+        (variant.type === "integer" || variant.type === "number") &&
+        typeof variant.const === "number" &&
+        Number.isInteger(variant.const),
+    )
+  ) {
+    return "Int";
   }
   // Type.Unknown() in TypeBox 1.x has `{}` (no `type` field)
   if (node.type === undefined && node.anyOf === undefined) {

@@ -3,6 +3,8 @@ import {
   IsoUtcTimestampSchema,
   OIDE_PROTOCOL_VERSION,
   SchoolRoleSchema,
+  ThemeIdSchema,
+  UiProfileIdSchema,
 } from "./common.js";
 
 /**
@@ -65,6 +67,34 @@ export const PrincipalSchema = Type.Object({
 export type Principal = Static<typeof PrincipalSchema>;
 
 /**
+ * Bounded per-user UI and editor preferences persisted in `users.app_state_json`
+ * for authenticated, non-shared-device sessions.
+ */
+export const UserUiPreferencesSchema = Type.Object(
+  {
+    theme: Type.Optional(ThemeIdSchema),
+    profile: Type.Optional(UiProfileIdSchema),
+    editorFontSizePx: Type.Optional(Type.Integer({ minimum: 12, maximum: 24 })),
+    editorWordWrap: Type.Optional(Type.Boolean()),
+    editorTabSize: Type.Optional(
+      Type.Union([Type.Literal(2), Type.Literal(4)]),
+    ),
+  },
+  { additionalProperties: false },
+);
+export type UserUiPreferences = Static<typeof UserUiPreferencesSchema>;
+
+/**
+ * Response payload for `PATCH /api/v2/auth/preferences`.
+ */
+export const AuthPreferencesResponseSchema = Type.Object({
+  preferences: UserUiPreferencesSchema,
+});
+export type AuthPreferencesResponse = Static<
+  typeof AuthPreferencesResponseSchema
+>;
+
+/**
  * Response payload for `GET /api/v2/auth/me`.
  */
 export const AuthMeResponseSchema = Type.Object({
@@ -72,6 +102,7 @@ export const AuthMeResponseSchema = Type.Object({
   protocolVersion: Type.Literal(OIDE_PROTOCOL_VERSION),
   serverTime: IsoUtcTimestampSchema,
   csrfToken: Type.Optional(Type.String({ minLength: 1 })),
+  preferences: Type.Optional(UserUiPreferencesSchema),
 });
 export type AuthMeResponse = Static<typeof AuthMeResponseSchema>;
 

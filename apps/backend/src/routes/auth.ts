@@ -3,19 +3,124 @@ import type { FastifyInstance } from "fastify";
 import {
   ApiErrorSchema,
   AuthMeResponseSchema,
+  AuthPreferencesResponseSchema,
   OIDE_API_PREFIX,
   OIDE_PROTOCOL_VERSION,
   SchoolRoleSchema,
   TokenExchangeRequestSchema,
   TokenExchangeResponseSchema,
+  UserUiPreferencesSchema,
+  type ThemeId,
+  type UiProfileId,
+  type UserUiPreferences,
 } from "@oide/contracts";
 import type { BackendConfig } from "../config.js";
+import type { DatabaseManager } from "../db/database-manager.js";
 import type { OidcAdapter } from "../auth/oidc-adapter.js";
 import {
   buildClearSessionCookieHeader,
   buildSessionCookieHeader,
   type SessionService,
 } from "../auth/session-service.js";
+
+const MAX_APP_STATE_JSON_BYTES = 4096;
+const VALID_THEMES = new Set<ThemeId>(["light", "dark", "hc-light", "hc-dark"]);
+const VALID_PROFILES = new Set<UiProfileId>(["explorer", "workshop", "sek2"]);
+const ALLOWED_PREFERENCE_KEYS = new Set<string>([
+  "theme",
+  "profile",
+  "editorFontSizePx",
+  "editorWordWrap",
+  "editorTabSize",
+]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function sanitizeUserPreferences(raw: unknown): UserUiPreferences {
+  if (!isPlainRecord(raw)) {
+    return {};
+  }
+  const result: {
+    theme?: ThemeId;
+    profile?: UiProfileId;
+    editorFontSizePx?: number;
+    editorWordWrap?: boolean;
+    editorTabSize?: 2 | 4;
+  } = {};
+
+  if (typeof raw["theme"] === "string" && VALID_THEMES.has(raw["theme"] as ThemeId)) {
+    result.theme = raw["theme"] as ThemeId;
+  }
+  if (
+    typeof raw["profile"] === "string" &&
+    VALID_PROFILES.has(raw["profile"] as UiProfileId)
+  ) {
+    result.profile = raw["profile"] as UiProfileId;
+  }
+  if (
+    typeof raw["editorFontSizePx"] === "number" &&
+    Number.isInteger(raw["editorFontSizePx"]) &&
+    raw["editorFontSizePx"] >= 12 &&
+    raw["editorFontSizePx"] <= 24
+  ) {
+    result.editorFontSizePx = raw["editorFontSizePx"];
+  }
+  if (typeof raw["editorWordWrap"] === "boolean") {
+    result.editorWordWrap = raw["editorWordWrap"];
+  }
+  if (raw["editorTabSize"] === 2 || raw["editorTabSize"] === 4) {
+    result.editorTabSize = raw["editorTabSize"];
+  }
+
+  return result;
+}
+
+function parseAppStateJson(rawJson: string | undefined): Record<string, unknown> {
+  if (rawJson === undefined || rawJson.length === 0) {
+    return {};
+  }
+  try {
+    const parsed: unknown = JSON.parse(rawJson);
+    if (isPlainRecord(parsed)) {
+      return parsed;
+    }
+  } catch {
+    // Fallback to empty object on malformed legacy JSON.
+  }
+  return {};
+}
+
+function readUserPreferences(
+  dbManager: DatabaseManager,
+  userId: number,
+): UserUiPreferences | undefined {
+  const row = dbManager.read((db) => {
+    return db
+      .prepare("SELECT app_state_json FROM users WHERE id = ?")
+      .get(userId) as { app_state_json: string } | undefined;
+  });
+  if (row === undefined) {
+    return undefined;
+  }
+  const appState = parseAppStateJson(row.app_state_json);
+  const prefs = sanitizeUserPreferences(appState["uiPreferences"]);
+  return Object.keys(prefs).length > 0 ? prefs : undefined;
+}
+
+function resolveDbManager(
+  options: RegisterAuthRoutesOptions,
+): DatabaseManager | undefined {
+  if (options.dbManager !== undefined) {
+    return options.dbManager;
+  }
+  return (
+    options.sessionService as unknown as {
+      readonly dbManager?: DatabaseManager;
+    }
+  ).dbManager;
+}
 
 const DevLoginRequestSchema = Type.Object(
   {
@@ -45,6 +150,7 @@ type OidcCallbackQuery = Static<typeof OidcCallbackQuerySchema>;
 export interface RegisterAuthRoutesOptions {
   readonly config: BackendConfig;
   readonly sessionService: SessionService;
+  readonly dbManager?: DatabaseManager;
   readonly oidcAdapter?: OidcAdapter;
 }
 
@@ -53,6 +159,7 @@ export function registerAuthRoutes(
   options: RegisterAuthRoutesOptions,
 ): void {
   const { config, sessionService, oidcAdapter } = options;
+  const dbManager = resolveDbManager(options);
 
   // POST /api/v2/auth/exchange — Safari-iframe safe one-time code -> Bearer token.
   app.post(
@@ -106,6 +213,13 @@ export function registerAuthRoutes(
     },
     async (request, reply) => {
       const authCtx = request.authContext!;
+      const userId = Number(authCtx.principal.userId);
+      const preferences =
+        !authCtx.principal.sharedDevice &&
+        dbManager !== undefined &&
+        Number.isSafeInteger(userId)
+          ? readUserPreferences(dbManager, userId)
+          : undefined;
       return reply.code(200).send({
         principal: authCtx.principal,
         protocolVersion: OIDE_PROTOCOL_VERSION,
@@ -113,6 +227,125 @@ export function registerAuthRoutes(
         ...(authCtx.authKind === "cookie"
           ? { csrfToken: authCtx.csrfToken }
           : {}),
+        ...(preferences !== undefined ? { preferences } : {}),
+      });
+    },
+  );
+
+  // PATCH /api/v2/auth/preferences — Persist bounded UI/editor preferences in users.app_state_json.
+  app.patch(
+    `${OIDE_API_PREFIX}/auth/preferences`,
+    {
+      config: {
+        policy: {
+          zones: ["ide", "control"],
+          auth: "user",
+          csrfRequired: true,
+        },
+      },
+      schema: {
+        body: UserUiPreferencesSchema,
+        response: {
+          200: AuthPreferencesResponseSchema,
+          400: ApiErrorSchema,
+          403: ApiErrorSchema,
+          413: ApiErrorSchema,
+        },
+      },
+      preValidation: async (request, reply) => {
+        if (!isPlainRecord(request.body)) {
+          return reply.code(400).send({
+            code: "validation_error",
+            message: "Preferences payload must be a JSON object",
+          });
+        }
+        for (const key of Object.keys(request.body)) {
+          if (!ALLOWED_PREFERENCE_KEYS.has(key)) {
+            return reply.code(400).send({
+              code: "validation_error",
+              message: `Unknown preference property: ${key}`,
+            });
+          }
+        }
+      },
+    },
+    async (request, reply) => {
+      const authCtx = request.authContext!;
+      if (authCtx.principal.sharedDevice) {
+        return reply.code(403).send({
+          code: "shared_device_persistence_forbidden",
+          message: "Preferences cannot be persisted on a shared device",
+        });
+      }
+      if (authCtx.principal.sessionScope.kind === "exam_only") {
+        return reply.code(403).send({
+          code: "exam_mode_persistence_forbidden",
+          message: "Preferences cannot be persisted during an exam session",
+        });
+      }
+      const userId = Number(authCtx.principal.userId);
+      if (dbManager === undefined || !Number.isSafeInteger(userId)) {
+        return reply.code(400).send({
+          code: "invalid_user_id",
+          message: "Authenticated user identifier is invalid",
+        });
+      }
+
+      const patch = request.body as UserUiPreferences;
+      const result = dbManager.writeTx((db) => {
+        const row = db
+          .prepare("SELECT app_state_json FROM users WHERE id = ?")
+          .get(userId) as { app_state_json: string } | undefined;
+        if (row === undefined) {
+          return { ok: false as const, reason: "user_not_found" as const };
+        }
+        const existingState = parseAppStateJson(row.app_state_json);
+        const existingPrefs = sanitizeUserPreferences(
+          existingState["uiPreferences"],
+        );
+        const merged: UserUiPreferences = {
+          ...existingPrefs,
+          ...(patch.theme !== undefined ? { theme: patch.theme } : {}),
+          ...(patch.profile !== undefined ? { profile: patch.profile } : {}),
+          ...(patch.editorFontSizePx !== undefined
+            ? { editorFontSizePx: patch.editorFontSizePx }
+            : {}),
+          ...(patch.editorWordWrap !== undefined
+            ? { editorWordWrap: patch.editorWordWrap }
+            : {}),
+          ...(patch.editorTabSize !== undefined
+            ? { editorTabSize: patch.editorTabSize }
+            : {}),
+        };
+        const nextState: Record<string, unknown> = {
+          ...existingState,
+          uiPreferences: merged,
+        };
+        const nextJson = JSON.stringify(nextState);
+        if (Buffer.byteLength(nextJson, "utf8") > MAX_APP_STATE_JSON_BYTES) {
+          return { ok: false as const, reason: "payload_too_large" as const };
+        }
+        db.prepare(
+          "UPDATE users SET app_state_json = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?",
+        ).run(nextJson, userId);
+        return { ok: true as const, preferences: merged };
+      }, "auth:update-preferences");
+
+      if (!result.ok) {
+        if (result.reason === "payload_too_large") {
+          return reply.code(413).send({
+            code: "app_state_too_large",
+            message: `Serialized user app_state_json exceeds ${MAX_APP_STATE_JSON_BYTES} bytes`,
+          });
+        }
+        return reply.code(400).send({
+          code: "user_not_found",
+          message: "Authenticated user record not found",
+        });
+      }
+
+      return reply.code(200).send({
+        preferences: result.preferences,
       });
     },
   );

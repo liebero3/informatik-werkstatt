@@ -25,6 +25,9 @@ export interface WebWorkspaceViewProps {
   readonly source: string;
   readonly theme?: ThemeId;
   readonly readOnly?: boolean;
+  readonly fontSizePx?: number;
+  readonly wordWrap?: boolean;
+  readonly tabSize?: number;
   /** Optional Zone-4 sandbox bootstrap URL or relative path. @default "/sandbox.html" */
   readonly sandboxUrl?: string;
   readonly onChange?: (nextSource: string) => void;
@@ -50,6 +53,9 @@ export function WebWorkspaceView({
   source,
   theme = "light",
   readOnly = false,
+  fontSizePx,
+  wordWrap,
+  tabSize,
   sandboxUrl = "/sandbox.html",
   onChange,
   onEditorReady,
@@ -465,6 +471,9 @@ export function WebWorkspaceView({
             filePath={effectiveActiveFile.path}
             readOnly={readOnly}
             ariaLabel={`Quelltext von ${effectiveActiveFile.path}`}
+            {...(fontSizePx !== undefined ? { fontSizePx } : {})}
+            {...(wordWrap !== undefined ? { wordWrap } : {})}
+            {...(tabSize !== undefined ? { tabSize } : {})}
             onChange={handleEditContent}
             onRunShortcut={handleRunPreview}
             {...(onEditorReady !== undefined ? { onEditorReady } : {})}
