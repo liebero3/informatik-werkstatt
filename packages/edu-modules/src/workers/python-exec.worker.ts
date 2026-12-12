@@ -25,12 +25,18 @@ export function executePythonRequest(req: PythonExecRequest): PythonExecResponse
       ...(req.trace !== undefined ? { trace: req.trace } : {}),
       ...(req.fileName !== undefined ? { fileName: req.fileName } : {}),
       ...(req.maxSteps !== undefined ? { maxSteps: req.maxSteps } : {}),
+      ...(req.stdinLines !== undefined ? { stdinLines: req.stdinLines } : {}),
+      ...(req.interactiveInput !== undefined ? { interactiveInput: req.interactiveInput } : {}),
     });
+    const awaitingInput = result.terminatedReason === "awaiting_input";
     return {
       version: WORKER_PROTOCOL_VERSION,
       kind: "python:run:result",
       requestId: req.requestId,
-      result,
+      result: {
+        ...result,
+        ...(awaitingInput ? { awaitingInput: true } : {}),
+      },
     };
   } catch (err: unknown) {
     return {

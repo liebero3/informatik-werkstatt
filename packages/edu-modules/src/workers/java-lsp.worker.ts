@@ -23,15 +23,20 @@ export function executeJavaLspRequest(
   req: JavaLspRequest,
 ): JavaLspResponse {
   try {
+    const lspOptions =
+      req.extraFiles !== undefined && req.extraFiles.length > 0
+        ? { extraFiles: req.extraFiles, compilationMode: "standard" as const }
+        : undefined;
+
     if (req.kind === "java-lsp:analyze") {
-      const diagnostics = service.getDiagnostics(req.uri, req.source);
+      const diagnostics = service.getDiagnostics(req.uri, req.source, lspOptions);
       const quickFixes =
         diagnostics.length > 0
           ? service
-              .getQuickFixes(req.uri, req.source, diagnostics)
+              .getQuickFixes(req.uri, req.source, diagnostics, lspOptions)
               .filter((fix) => req.examMode !== true || fix.examAllowed)
           : [];
-      const inlayHintsCount = service.getInlayHints(req.uri, req.source).length;
+      const inlayHintsCount = service.getInlayHints(req.uri, req.source, lspOptions).length;
       return {
         version: WORKER_PROTOCOL_VERSION,
         kind: "java-lsp:analyze:result",
@@ -47,7 +52,7 @@ export function executeJavaLspRequest(
     }
 
     if (req.kind === "java-lsp:complete") {
-      const items = service.getCompletions(req.uri, req.source, req.offset);
+      const items = service.getCompletions(req.uri, req.source, req.offset, lspOptions);
       return {
         version: WORKER_PROTOCOL_VERSION,
         kind: "java-lsp:complete:result",
@@ -57,7 +62,7 @@ export function executeJavaLspRequest(
     }
 
     if (req.kind === "java-lsp:hover") {
-      const hover = service.getHover(req.uri, req.source, req.offset);
+      const hover = service.getHover(req.uri, req.source, req.offset, lspOptions);
       return {
         version: WORKER_PROTOCOL_VERSION,
         kind: "java-lsp:hover:result",
@@ -67,7 +72,7 @@ export function executeJavaLspRequest(
     }
 
     if (req.kind === "java-lsp:signature-help") {
-      const signatureHelp = service.getSignatureHelp(req.uri, req.source, req.offset);
+      const signatureHelp = service.getSignatureHelp(req.uri, req.source, req.offset, lspOptions);
       return {
         version: WORKER_PROTOCOL_VERSION,
         kind: "java-lsp:signature-help:result",
@@ -76,8 +81,8 @@ export function executeJavaLspRequest(
       };
     }
 
-    const freshDiags = service.getDiagnostics(req.uri, req.source);
-    const freshFixes = service.getQuickFixes(req.uri, req.source, freshDiags);
+    const freshDiags = service.getDiagnostics(req.uri, req.source, lspOptions);
+    const freshFixes = service.getQuickFixes(req.uri, req.source, freshDiags, lspOptions);
     const validated =
       freshFixes.find(
         (f) => f.id === req.fixId && (req.examMode !== true || f.examAllowed),

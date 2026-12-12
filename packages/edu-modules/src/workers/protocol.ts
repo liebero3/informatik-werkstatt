@@ -34,18 +34,30 @@ export interface WorkerMessageBase {
   readonly requestId: number;
 }
 
+/** Structured-cloneable source file entry for multi-file Java compilation & LSP. */
+export interface WorkerSourceFile {
+  readonly uri: string;
+  readonly source: string;
+}
+
 // --- Java Execution Worker Protocol ---
 
 export interface JavaExecRunRequest extends WorkerMessageBase {
   readonly kind: "java:run";
   readonly source: string;
+  readonly uri?: string;
+  readonly extraFiles?: readonly WorkerSourceFile[];
   readonly compilationMode?: CompilationUnitMode;
   readonly stepBudget?: number;
+  readonly stdinLines?: readonly string[];
+  readonly interactiveInput?: boolean;
 }
 
 export interface JavaExecJUnitRequest extends WorkerMessageBase {
   readonly kind: "java:junit";
   readonly source: string;
+  readonly uri?: string;
+  readonly extraFiles?: readonly WorkerSourceFile[];
   readonly compilationMode?: CompilationUnitMode;
 }
 
@@ -57,6 +69,8 @@ export interface JavaExecRunPayload {
   readonly stdout: string;
   readonly stderr: string;
   readonly exitStatus: JavaExecutionExitStatus;
+  readonly awaitingInput?: boolean;
+  readonly inputPrompt?: string;
   readonly trap?: VmTrap;
   readonly stepsExecuted: number;
   readonly stagePackets: readonly CommandBatchPacket[];
@@ -91,13 +105,19 @@ export interface PythonExecRunRequest extends WorkerMessageBase {
   readonly trace?: boolean;
   readonly fileName?: string;
   readonly maxSteps?: number;
+  readonly stdinLines?: readonly string[];
+  readonly interactiveInput?: boolean;
 }
 
 export type PythonExecRequest = PythonExecRunRequest;
 
+export interface PythonExecRunPayload extends PythonRunResult {
+  readonly awaitingInput?: boolean;
+}
+
 export interface PythonExecRunResponse extends WorkerMessageBase {
   readonly kind: "python:run:result";
-  readonly result: PythonRunResult;
+  readonly result: PythonExecRunPayload;
 }
 
 export type PythonExecResponse = PythonExecRunResponse | WorkerErrorResponse;
@@ -108,6 +128,7 @@ export interface JavaLspAnalyzeRequest extends WorkerMessageBase {
   readonly kind: "java-lsp:analyze";
   readonly uri: string;
   readonly source: string;
+  readonly extraFiles?: readonly WorkerSourceFile[];
   readonly examMode?: boolean;
 }
 
@@ -115,6 +136,7 @@ export interface JavaLspValidateQuickFixRequest extends WorkerMessageBase {
   readonly kind: "java-lsp:validate-quick-fix";
   readonly uri: string;
   readonly source: string;
+  readonly extraFiles?: readonly WorkerSourceFile[];
   readonly fixId: string;
   readonly examMode?: boolean;
 }
@@ -123,6 +145,7 @@ export interface JavaLspCompleteRequest extends WorkerMessageBase {
   readonly kind: "java-lsp:complete";
   readonly uri: string;
   readonly source: string;
+  readonly extraFiles?: readonly WorkerSourceFile[];
   readonly offset: number;
 }
 
@@ -130,6 +153,7 @@ export interface JavaLspHoverRequest extends WorkerMessageBase {
   readonly kind: "java-lsp:hover";
   readonly uri: string;
   readonly source: string;
+  readonly extraFiles?: readonly WorkerSourceFile[];
   readonly offset: number;
 }
 
@@ -137,6 +161,7 @@ export interface JavaLspSignatureHelpRequest extends WorkerMessageBase {
   readonly kind: "java-lsp:signature-help";
   readonly uri: string;
   readonly source: string;
+  readonly extraFiles?: readonly WorkerSourceFile[];
   readonly offset: number;
 }
 
