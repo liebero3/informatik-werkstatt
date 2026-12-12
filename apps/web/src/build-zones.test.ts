@@ -56,6 +56,9 @@ describe("apps/web 4-zone Vite 8 build output", () => {
       "dev-login",
       "cockpit",
       "exam_quarantine",
+      "exam_workspace_frozen",
+      "grader_busy",
+      "Klausur-Arbeitsbereich",
       "/api/v2/auth",
       "__Host-oide_sid",
     ];

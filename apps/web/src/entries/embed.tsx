@@ -9,21 +9,29 @@ import {
   SqlWorkspaceView,
   type SqlExecuteResponse,
 } from "@oide/edu-modules/sql";
+import { StageViewport } from "@oide/edu-modules/stage";
 import {
   EMBED_PROTOCOL_VERSION,
   isEmbedHostToFrameMessage,
   isValidEmbedParentMessageEvent,
 } from "./embed-protocol-guard.js";
+import {
+  resolveEmbedStageDemo,
+  type EmbedStageDemoId,
+} from "./embed-helpers.js";
 import "@oide/ui/styles/tokens.css";
 import "@oide/ui/styles/workbench.css";
 
 /**
  * Zone 3 standalone embed shell:
  * - Strictly cookieless (`credentials: "omit"`), zero storage, zero auth/admin/cockpit/exam code.
- * - Supports `/e/sql` cookieless interactive SQL sandbox (`POST /api/v2/embed/sql/execute`).
+ * - Supports `/e/sql` cookieless interactive SQL sandbox (`POST /api/v2/embed/sql/execute`)
+ *   and `/e/stage` cookieless interactive StageViewport (`?demo=turtle|grid|sprite|plot`).
  * - Communicates with host pages solely via `@oide/contracts/embed-protocol` v1 `postMessage`
  *   with strict `event.source === window.parent` and `targetOrigin` validation.
  */
+
+type EmbedViewMode = "sql" | "stage" | "code";
 
 const DEFAULT_EMBED_SQL = `-- Instahub Q1 SQL-Sandbox (cookieless Embed)
 SELECT u.username, COUNT(l.post_id) AS likes
@@ -35,16 +43,35 @@ GROUP BY u.username
 ORDER BY likes DESC;
 `;
 
-function resolveInitialModuleKind(): ModuleKind {
+function resolveInitialEmbedView(): EmbedViewMode {
   const path = window.location.pathname.toLowerCase();
   if (path === "/e/sql" || path.startsWith("/e/sql/")) {
     return "sql";
   }
+  if (path === "/e/stage" || path.startsWith("/e/stage/")) {
+    return "stage";
+  }
   const params = new URLSearchParams(window.location.search);
-  if (params.get("module")?.toLowerCase() === "sql") {
+  const modParam = params.get("module")?.toLowerCase();
+  if (modParam === "sql") {
+    return "sql";
+  }
+  if (modParam === "stage") {
+    return "stage";
+  }
+  return "code";
+}
+
+function resolveInitialModuleKind(viewMode: EmbedViewMode): ModuleKind {
+  if (viewMode === "sql") {
     return "sql";
   }
   return "python";
+}
+
+function resolveInitialStageDemo(): EmbedStageDemoId {
+  const params = new URLSearchParams(window.location.search);
+  return resolveEmbedStageDemo(params.get("demo"));
 }
 
 function resolveAllowedParentOrigin(): string | null {
@@ -75,9 +102,11 @@ function resolveAllowedParentOrigin(): string | null {
 
 function EmbedApp() {
   const [theme, setTheme] = useState<ThemeId>("light");
-  const [moduleKind] = useState<ModuleKind>(() => resolveInitialModuleKind());
+  const [viewMode] = useState<EmbedViewMode>(() => resolveInitialEmbedView());
+  const [moduleKind] = useState<ModuleKind>(() => resolveInitialModuleKind(viewMode));
+  const [initialStageDemo] = useState<EmbedStageDemoId>(() => resolveInitialStageDemo());
   const [files, setFiles] = useState<readonly EmbedFile[]>(() =>
-    resolveInitialModuleKind() === "sql"
+    viewMode === "sql"
       ? [{ path: "query.sql", content: DEFAULT_EMBED_SQL }]
       : [{ path: "main.py", content: 'print("Hallo Embed!")\n' }],
   );
@@ -164,7 +193,7 @@ function EmbedApp() {
           break;
         }
         case "oide:run": {
-          if (moduleKind === "sql") {
+          if (viewMode === "sql") {
             const sql = filesRef.current[0]?.content ?? "";
             void executeEmbedSql({ sql, profile: "abitur-nrw" }).catch((err: unknown) => {
               const message = err instanceof Error ? err.message : String(err);
@@ -223,14 +252,35 @@ function EmbedApp() {
     return () => {
       window.removeEventListener("message", onMessage);
     };
-  }, [executeEmbedSql, moduleKind, postToHost]);
+  }, [executeEmbedSql, moduleKind, postToHost, viewMode]);
 
   const activeFile = files[0] ?? {
     path: moduleKind === "sql" ? "query.sql" : "main.py",
     content: "",
   };
 
-  if (moduleKind === "sql") {
+  if (viewMode === "stage") {
+    return (
+      <div
+        data-theme={theme}
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          height: "100dvh",
+          background: "var(--oide-bg)",
+          color: "var(--oide-fg)",
+        }}
+      >
+        <StageViewport
+          initialDemo={initialStageDemo}
+          showDemoPicker={true}
+          ariaLabel="Eingebettete Grafik-Bühne"
+        />
+      </div>
+    );
+  }
+
+  if (viewMode === "sql") {
     return (
       <div
         data-theme={theme}

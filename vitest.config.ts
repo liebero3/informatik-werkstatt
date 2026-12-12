@@ -6,6 +6,7 @@ export default defineConfig({
       "scripts/**/*.test.ts",
       "packages/*/src/**/*.test.ts",
       "apps/*/src/**/*.test.ts",
+      "deploy/**/*.test.ts",
     ],
     environment: "node",
   },
