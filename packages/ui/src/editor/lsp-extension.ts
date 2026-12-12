@@ -1,13 +1,10 @@
 import {
   autocompletion,
-  completionKeymap,
-  startCompletion,
   type Completion,
   type CompletionContext,
   type CompletionResult,
 } from "@codemirror/autocomplete";
 import {
-  Prec,
   StateEffect,
   StateField,
   type Extension,
@@ -16,7 +13,6 @@ import {
   EditorView,
   ViewPlugin,
   hoverTooltip,
-  keymap,
   showTooltip,
   type Tooltip,
   type ViewUpdate,
@@ -227,64 +223,82 @@ export function buildSignatureHelpDom(info: EditorSignatureInfo): HTMLElement {
 }
 
 /**
- * Fast lexical scan backwards from `offset` to check whether the cursor sits inside
- * an open call parenthesis `(...)`. Avoids unnecessary async signature-help RPCs
- * when the cursor is outside any argument list.
+ * Fast lexical forward scan up to `offset` to check whether the cursor sits inside
+ * an open call parenthesis `(...)`. Properly tracks string/char literals (with `\.`
+ * escapes) and `//` / `/* *\/` comments so calls containing string arguments
+ * (`q.enqueue("a|")`) return `true` while parens inside string literals
+ * (`String s = "foo(|";`) return `false`.
  */
 export function hasEnclosingCallParen(source: string, offset: number): boolean {
   const clamped = Math.max(0, Math.min(offset, source.length));
   let parenDepth = 0;
-  let bracketDepth = 0;
-  let braceDepth = 0;
+  const braceParenStack: number[] = [];
   let inSingle = false;
   let inDouble = false;
+  let inLineComment = false;
+  let inBlockComment = false;
 
-  for (let i = clamped - 1; i >= 0; i -= 1) {
+  for (let i = 0; i < clamped; i += 1) {
     const ch = source[i]!;
+    const next = i + 1 < clamped ? source[i + 1] : undefined;
+
+    if (inLineComment) {
+      if (ch === "\n") {
+        inLineComment = false;
+      }
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === "*" && next === "/") {
+        inBlockComment = false;
+        i += 1;
+      }
+      continue;
+    }
     if (inDouble) {
-      if (ch === '"' && source[i - 1] !== "\\") {
+      if (ch === "\\") {
+        i += 1;
+      } else if (ch === '"') {
         inDouble = false;
       }
       continue;
     }
     if (inSingle) {
-      if (ch === "'" && source[i - 1] !== "\\") {
+      if (ch === "\\") {
+        i += 1;
+      } else if (ch === "'") {
         inSingle = false;
       }
       continue;
     }
-    if (ch === '"') {
+
+    if (ch === "/" && next === "/") {
+      inLineComment = true;
+      i += 1;
+    } else if (ch === "/" && next === "*") {
+      inBlockComment = true;
+      i += 1;
+    } else if (ch === '"') {
       inDouble = true;
     } else if (ch === "'") {
       inSingle = true;
-    } else if (ch === ")") {
-      parenDepth += 1;
     } else if (ch === "(") {
-      if (parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
-        return true;
-      }
+      parenDepth += 1;
+    } else if (ch === ")") {
       if (parenDepth > 0) {
         parenDepth -= 1;
       }
-    } else if (ch === "]") {
-      bracketDepth += 1;
-    } else if (ch === "[") {
-      if (bracketDepth > 0) {
-        bracketDepth -= 1;
-      }
-    } else if (ch === "}") {
-      braceDepth += 1;
     } else if (ch === "{") {
-      if (braceDepth > 0) {
-        braceDepth -= 1;
-      } else {
-        return false;
-      }
-    } else if (ch === ";" && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
-      return false;
+      braceParenStack.push(parenDepth);
+      parenDepth = 0;
+    } else if (ch === "}") {
+      parenDepth = braceParenStack.pop() ?? 0;
+    } else if (ch === ";" && parenDepth === 0) {
+      parenDepth = 0;
     }
   }
-  return false;
+
+  return parenDepth > 0;
 }
 
 /**
@@ -295,6 +309,9 @@ export const signatureHelpField = StateField.define<SignatureHelpTooltipState | 
     return null;
   },
   update(value, tr) {
+    if (tr.state.readOnly) {
+      return null;
+    }
     for (const effect of tr.effects) {
       if (effect.is(setSignatureHelp)) {
         return effect.value;
@@ -339,13 +356,13 @@ export const lspTooltipTheme: Extension = EditorView.theme({
     boxShadow: "var(--oide-shadow-md)",
     overflow: "hidden",
   },
-  ".cm-tooltip-autocomplete > ul": {
+  ".cm-tooltip.cm-tooltip-autocomplete > ul": {
     fontFamily: "var(--oide-font-mono)",
     fontSize: "12.5px",
     maxHeight: "240px",
     padding: "4px 0",
   },
-  ".cm-tooltip-autocomplete > ul > li": {
+  ".cm-tooltip.cm-tooltip-autocomplete > ul > li": {
     minHeight: "var(--oide-touch-min, 32px)",
     padding: "4px 10px",
     display: "flex",
@@ -353,7 +370,7 @@ export const lspTooltipTheme: Extension = EditorView.theme({
     gap: "8px",
     color: "var(--oide-fg)",
   },
-  ".cm-tooltip-autocomplete > ul > li[aria-selected]": {
+  ".cm-tooltip.cm-tooltip-autocomplete > ul > li[aria-selected]": {
     backgroundColor: "var(--oide-accent-soft)",
     color: "var(--oide-fg)",
   },
@@ -553,22 +570,31 @@ export function createLspExtension(provider: EditorLspProvider): Extension {
       }
 
       update(update: ViewUpdate): void {
-        if (!update.docChanged && !update.selectionSet) {
+        const dismissedByEffect = update.transactions.some((tr) =>
+          tr.effects.some((e) => e.is(setSignatureHelp) && e.value === null),
+        );
+        if (dismissedByEffect) {
+          this.cancelPending();
+          if (!update.docChanged && !update.selectionSet && !update.focusChanged) {
+            return;
+          }
+        }
+
+        if (!update.docChanged && !update.selectionSet && !update.focusChanged) {
           return;
         }
-        if (this.timer !== null) {
-          clearTimeout(this.timer);
-          this.timer = null;
-        }
+
+        this.cancelPending();
+
         if (provider.enabled === false || update.state.readOnly || !update.view.hasFocus) {
-          this.clearIfVisible();
+          this.scheduleClearIfVisible();
           return;
         }
 
         const head = update.state.selection.main.head;
         const source = update.state.doc.toString();
         if (!hasEnclosingCallParen(source, head)) {
-          this.clearIfVisible();
+          this.scheduleClearIfVisible();
           return;
         }
 
@@ -579,10 +605,23 @@ export function createLspExtension(provider: EditorLspProvider): Extension {
         }, 40);
       }
 
-      private clearIfVisible(): void {
-        if (this.view.state.field(signatureHelpField, false) !== null) {
-          this.view.dispatch({ effects: setSignatureHelp.of(null) });
+      private cancelPending(): void {
+        this.requestSeq += 1;
+        if (this.timer !== null) {
+          clearTimeout(this.timer);
+          this.timer = null;
         }
+      }
+
+      private scheduleClearIfVisible(): void {
+        if (this.view.state.field(signatureHelpField, false) == null) {
+          return;
+        }
+        queueMicrotask(() => {
+          if (!this.destroyed && this.view.state.field(signatureHelpField, false) != null) {
+            this.view.dispatch({ effects: setSignatureHelp.of(null) });
+          }
+        });
       }
 
       private async fetchSignature(seq: number, source: string, offset: number): Promise<void> {
@@ -595,6 +634,9 @@ export function createLspExtension(provider: EditorLspProvider): Extension {
         if (
           this.destroyed ||
           seq !== this.requestSeq ||
+          provider.enabled === false ||
+          this.view.state.readOnly ||
+          !this.view.hasFocus ||
           this.view.state.doc.toString() !== source ||
           this.view.state.selection.main.head !== offset
         ) {
@@ -607,10 +649,7 @@ export function createLspExtension(provider: EditorLspProvider): Extension {
 
       destroy(): void {
         this.destroyed = true;
-        if (this.timer !== null) {
-          clearTimeout(this.timer);
-          this.timer = null;
-        }
+        this.cancelPending();
       }
     },
   );
@@ -636,14 +675,9 @@ export function createLspExtension(provider: EditorLspProvider): Extension {
       override: [completionSource],
       activateOnTyping: true,
       closeOnBlur: true,
+      defaultKeymap: true,
       interactionDelay: 75,
     }),
-    Prec.high(
-      keymap.of([
-        ...completionKeymap,
-        { key: "Ctrl-Space", run: startCompletion },
-      ]),
-    ),
     lspHover,
     signatureHelpField,
     signaturePlugin,

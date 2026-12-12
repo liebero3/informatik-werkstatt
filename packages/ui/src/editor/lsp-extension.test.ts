@@ -276,12 +276,61 @@ describe("lsp-extension (Phase 4E / Issue #68)", () => {
       expect(dom.children[1]!.textContent).toBe("Liefert eine Teilzeichenkette.");
     });
 
-    it("detects enclosing call parentheses accurately", () => {
+    it("detects enclosing call parentheses accurately including string/char arguments and escapes", () => {
       expect(hasEnclosingCallParen("q.enqueue(", 10)).toBe(true);
       expect(hasEnclosingCallParen('s.substring(0, 2)', 15)).toBe(true);
       expect(hasEnclosingCallParen('s.substring(0, 2)', 17)).toBe(false);
       expect(hasEnclosingCallParen("int x = 1;", 10)).toBe(false);
       expect(hasEnclosingCallParen('String s = "foo("; int x = 1;', 28)).toBe(false);
+
+      // Cursor inside string/char arguments of a call
+      expect(hasEnclosingCallParen('q.enqueue("")', 'q.enqueue("'.length)).toBe(true);
+      expect(hasEnclosingCallParen('q.enqueue("a")', 'q.enqueue("a'.length)).toBe(true);
+      expect(hasEnclosingCallParen('foo("a", "b")', 'foo("a", "b'.length)).toBe(true);
+      expect(hasEnclosingCallParen('foo("\\\\", )', 'foo("\\\\", '.length)).toBe(true);
+      // Opening paren strictly inside a string literal must return false
+      expect(hasEnclosingCallParen('String s = "foo(";', 'String s = "foo('.length)).toBe(false);
+      // Opening paren inside comments must return false
+      expect(hasEnclosingCallParen("// foo(\nint x = 1;", 18)).toBe(false);
+      expect(hasEnclosingCallParen("/* foo( */ int x = 1;", 20)).toBe(false);
+    });
+
+    it("clears signatureHelpField when EditorState becomes readOnly", () => {
+      const provider = makeMockProvider();
+      let state = EditorState.create({
+        doc: "q.enqueue(\"a\");",
+        selection: { anchor: 11 },
+        extensions: [createLspExtension(provider), EditorState.readOnly.of(false)],
+      });
+
+      state = state.update({
+        effects: setSignatureHelp.of({
+          pos: 11,
+          info: {
+            label: "void enqueue(String pContent)",
+            activeParameter: 0,
+            parameters: ["String pContent"],
+          },
+        }),
+      }).state;
+      expect(state.field(signatureHelpField)).not.toBeNull();
+
+      const roState = EditorState.create({
+        doc: "q.enqueue(\"a\");",
+        selection: { anchor: 11 },
+        extensions: [createLspExtension(provider), EditorState.readOnly.of(true)],
+      });
+      const afterEffect = roState.update({
+        effects: setSignatureHelp.of({
+          pos: 11,
+          info: {
+            label: "void enqueue(String pContent)",
+            activeParameter: 0,
+            parameters: ["String pContent"],
+          },
+        }),
+      }).state;
+      expect(afterEffect.field(signatureHelpField)).toBeNull();
     });
 
     it("updates and clears signatureHelpField via StateEffect and cursor movement", () => {
@@ -357,7 +406,9 @@ describe("lsp-extension (Phase 4E / Issue #68)", () => {
       const modules = state.facet(EditorView.styleModule);
       const css = modules.map((m) => m.getRules()).join("\n");
 
-      expect(css).toContain(".cm-tooltip-autocomplete");
+      expect(css).toContain(".cm-tooltip.cm-tooltip-autocomplete");
+      expect(css).toContain(".cm-tooltip.cm-tooltip-autocomplete > ul");
+      expect(css).toContain(".cm-tooltip.cm-tooltip-autocomplete > ul > li[aria-selected]");
       expect(css).toContain("var(--oide-surface)");
       expect(css).toContain("var(--oide-border-strong)");
       expect(css).toContain("var(--oide-accent-soft)");

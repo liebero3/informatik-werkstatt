@@ -254,7 +254,18 @@ export class ManagedWorkerClient<
 
     return new Promise<WorkerCallResult<TRes>>((resolve) => {
       this.pendingByRequestId.set(requestId, { lane, resolve });
-      worker.postMessage(req);
+      try {
+        worker.postMessage(req);
+      } catch (err: unknown) {
+        this.pendingByRequestId.delete(requestId);
+        if (this.activeRequestIdByLane.get(lane) === requestId) {
+          this.activeRequestIdByLane.delete(lane);
+        }
+        resolve({
+          status: "error",
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
     });
   }
 
