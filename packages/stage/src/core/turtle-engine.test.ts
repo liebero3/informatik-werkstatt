@@ -109,6 +109,20 @@ describe("TurtleEngine & SVG export", () => {
 
     const miss = findSegmentAtPoint(t.drawnSegments, -50, -50, 5);
     expect(miss).toBeNull();
+
+    // Thick-stroke hit-test: width 20 -> halfWidth 10 + tolerance 2 = 12, click at y=9 must hit
+    const thick = new TurtleEngine();
+    thick.setWidth(20).setSourceAnchor({ file: "thick.py", line: 3, blockId: "blk_thick" });
+    thick.forward(100);
+    expect(findSegmentAtPoint(thick.drawnSegments, 50, 9, 2)).toMatchObject({
+      file: "thick.py",
+      line: 3,
+      blockId: "blk_thick",
+    });
+
+    // Non-finite inputs or negative tolerance must safely return null
+    expect(findSegmentAtPoint(thick.drawnSegments, Number.NaN, 0, 5)).toBeNull();
+    expect(findSegmentAtPoint(thick.drawnSegments, 50, 0, -1)).toBeNull();
   });
 
   it("exports clean self-contained SVG with strict XML escaping against script injection", () => {
@@ -137,5 +151,42 @@ describe("TurtleEngine & SVG export", () => {
     const svgFromPackets = exportTurtleSvg(t.getPackets());
     expect(svgFromPackets).toContain("&lt;script&gt;");
     expect(svgFromPackets).toContain("<polygon ");
+  });
+
+  it("clamps precision and skips non-finite geometry in exportTurtleSvg", () => {
+    const svg = exportTurtleSvg(
+      {
+        width: Number.NaN,
+        height: -100,
+        bgRgba: 0xffffffff,
+        segments: [
+          { seq: 1, x1: 0, y1: 0, x2: Number.POSITIVE_INFINITY, y2: 10, rgba: 0x000000ff, width: 2, opacity: 1 },
+          { seq: 2, x1: 0, y1: 0, x2: 50, y2: 0, rgba: 0x0072b2ff, width: 2, opacity: 2.5 },
+        ],
+        polygons: [
+          {
+            seq: 3,
+            vertices: [
+              { x: 0, y: 0 },
+              { x: Number.NaN, y: 10 },
+              { x: 10, y: 10 },
+            ],
+            rgba: 0x0072b2ff,
+            opacity: 1,
+          },
+        ],
+        dots: [{ seq: 4, x: 10, y: 10, radius: Number.NaN, rgba: 0x0072b2ff, opacity: 1 }],
+        texts: [{ seq: 5, x: 0, y: Number.POSITIVE_INFINITY, text: "bad", fontSize: 12, rgba: 0x0072b2ff, opacity: 1 }],
+      },
+      { precision: 99 },
+    );
+
+    expect(svg).not.toContain("NaN");
+    expect(svg).not.toContain("Infinity");
+    expect(svg).toContain('width="800" height="600"');
+    expect(svg).toContain("<line ");
+    expect(svg).not.toContain("<polygon ");
+    expect(svg).not.toContain("<circle ");
+    expect(svg).not.toContain("<text ");
   });
 });

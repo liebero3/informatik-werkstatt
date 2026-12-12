@@ -69,6 +69,44 @@ describe("GridWorldEngine & parseGridWorldV1", () => {
         cells: ["#####", "#S.?G", "#####"],
       }),
     ).toThrow(GridWorldValidationError);
+
+    // Malformed JSON string must throw GridWorldValidationError (not raw SyntaxError)
+    expect(() => parseGridWorldV1("{not valid json")).toThrow(GridWorldValidationError);
+
+    // Prototype-chain keys must be rejected as invalid tile names
+    for (const badTile of ["__proto__", "constructor", "toString"]) {
+      expect(() =>
+        parseGridWorldV1({
+          schema: "oide.gridworld.v1",
+          cols: 1,
+          rows: 1,
+          theme: "clean",
+          cells: [{ tile: badTile }],
+          actors: [],
+        }),
+      ).toThrow(GridWorldValidationError);
+    }
+  });
+
+  it("emits initial GridItemChange drops for multi-item stacks and items on goal/start tiles", () => {
+    const world = new GridWorldEngine({
+      schema: "oide.gridworld.v1",
+      cols: 2,
+      rows: 1,
+      theme: "clean",
+      cells: [
+        { tile: "floor", items: 3 },
+        { tile: "goal", items: 2 },
+      ],
+      actors: [{ id: "bot", x: 0, y: 0, dir: "east" }],
+    });
+
+    const drops = world
+      .getPackets()
+      .flatMap((p) => Array.from(decodeCommandBatch(p)))
+      .filter((c) => c.op === StageOpCode.GridItemChange);
+    // Floor cell gets 1 item from GridInit + 2 extra drops; Goal cell gets 2 drops -> 4 total
+    expect(drops).toHaveLength(4);
   });
 
   it("navigates with sensors (GridSensorPing), handles wall collisions (GridCollision), and pick/drop/mark", () => {

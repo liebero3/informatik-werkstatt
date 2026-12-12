@@ -273,6 +273,7 @@ export class CommandBatchEncoder {
   private anchorIndexMap = new Map<string, number>();
 
   private currentSourceId = -1;
+  private nextSourceId = 1;
   private nextSeq = 1;
   private batchStartSeq = 1;
   private batchCommandCount = 0;
@@ -321,7 +322,8 @@ export class CommandBatchEncoder {
       this.currentSourceId = existing;
       return;
     }
-    const assignedId = anchor.sourceId ?? this.anchorsPool.length;
+    const assignedId = anchor.sourceId ?? this.nextSourceId;
+    this.nextSourceId = Math.max(this.nextSourceId, assignedId + 1);
     const normalized: SourceAnchor = {
       sourceId: assignedId,
       file: anchor.file,
@@ -686,6 +688,7 @@ export class CommandBatchEncoder {
     this.anchorsPool.length = 0;
     this.anchorIndexMap.clear();
     this.currentSourceId = -1;
+    this.nextSourceId = 1;
     this.nextSeq = 1;
     this.batchStartSeq = 1;
     this.batchCommandCount = 0;
@@ -731,14 +734,30 @@ export function* decodeCommandBatch(
   let opIdx = 0;
   let floatIdx = 0;
 
+  const requireIntArgs = (argLen: number, minArgs: number, opCode: number, seq: number): void => {
+    if (argLen < minArgs) {
+      throw new Error(
+        `Malformed CommandBatchPacket: op 0x${opCode.toString(16)} (seq=${seq}) requires at least ${minArgs} int args, got ${argLen}.`,
+      );
+    }
+  };
+
+  const requireFloats = (needed: number, opCode: number, seq: number): void => {
+    if (needed < 0 || needed > floats.length - floatIdx) {
+      throw new Error(
+        `Malformed CommandBatchPacket: op 0x${opCode.toString(16)} (seq=${seq}) requires ${needed} floats, only ${floats.length - floatIdx} remaining.`,
+      );
+    }
+  };
+
   while (opIdx + 4 <= ops.length) {
     const opCode = ops[opIdx++]! as StageOpCodeValue;
     const seq = ops[opIdx++]!;
     const sourceId = ops[opIdx++]!;
     const argLen = ops[opIdx++]!;
-    if (argLen < 0 || opIdx + argLen > ops.length) {
+    if (argLen < 0 || argLen > ops.length - opIdx) {
       throw new Error(
-        `Malformed CommandBatchPacket at opIdx=${opIdx - 4}: argLen=${argLen} exceeds ops length ${ops.length}`,
+        `Malformed CommandBatchPacket at opIdx=${opIdx - 4}: argLen=${argLen} exceeds remaining ops length ${ops.length - opIdx}`,
       );
     }
     const argStart = opIdx;
@@ -750,61 +769,72 @@ export function* decodeCommandBatch(
 
     switch (opCode) {
       case StageOpCode.InitStage: {
-        const mode = (ops[argStart] ?? StageMode.Turtle) as StageModeValue;
-        const originKind = (ops[argStart + 1] ?? StageOriginKind.CenterMath) as StageOriginKindValue;
-        const bgRgba = (ops[argStart + 2] ?? 0) >>> 0;
-        const width = floats[floatIdx++] ?? 800;
-        const height = floats[floatIdx++] ?? 600;
+        requireIntArgs(argLen, 3, opCode, seq);
+        requireFloats(2, opCode, seq);
+        const mode = ops[argStart]! as StageModeValue;
+        const originKind = ops[argStart + 1]! as StageOriginKindValue;
+        const bgRgba = ops[argStart + 2]! >>> 0;
+        const width = floats[floatIdx++]!;
+        const height = floats[floatIdx++]!;
         yield { ...base, op: StageOpCode.InitStage, mode, width, height, originKind, bgRgba };
         break;
       }
       case StageOpCode.Clear: {
-        const bgRgba = (ops[argStart] ?? 0) >>> 0;
+        requireIntArgs(argLen, 1, opCode, seq);
+        const bgRgba = ops[argStart]! >>> 0;
         yield { ...base, op: StageOpCode.Clear, bgRgba };
         break;
       }
       case StageOpCode.SetCamera: {
-        const x = floats[floatIdx++] ?? 0;
-        const y = floats[floatIdx++] ?? 0;
-        const zoom = floats[floatIdx++] ?? 1;
-        const shakeAmp = floats[floatIdx++] ?? 0;
-        const shakeSec = floats[floatIdx++] ?? 0;
+        requireFloats(5, opCode, seq);
+        const x = floats[floatIdx++]!;
+        const y = floats[floatIdx++]!;
+        const zoom = floats[floatIdx++]!;
+        const shakeAmp = floats[floatIdx++]!;
+        const shakeSec = floats[floatIdx++]!;
         yield { ...base, op: StageOpCode.SetCamera, x, y, zoom, shakeAmp, shakeSec };
         break;
       }
       case StageOpCode.PlaySound: {
-        const presetId = ops[argStart] ?? 0;
-        const waveKind = ops[argStart + 1] ?? 0;
-        const freqHz = floats[floatIdx++] ?? 440;
-        const durationMs = floats[floatIdx++] ?? 100;
-        const volume = floats[floatIdx++] ?? 0.5;
+        requireIntArgs(argLen, 2, opCode, seq);
+        requireFloats(3, opCode, seq);
+        const presetId = ops[argStart]!;
+        const waveKind = ops[argStart + 1]!;
+        const freqHz = floats[floatIdx++]!;
+        const durationMs = floats[floatIdx++]!;
+        const volume = floats[floatIdx++]!;
         yield { ...base, op: StageOpCode.PlaySound, presetId, waveKind, freqHz, durationMs, volume };
         break;
       }
       case StageOpCode.StageWait: {
-        const durationMs = floats[floatIdx++] ?? 0;
+        requireFloats(1, opCode, seq);
+        const durationMs = floats[floatIdx++]!;
         yield { ...base, op: StageOpCode.StageWait, durationMs };
         break;
       }
       case StageOpCode.TurtleSpawn: {
-        const turtleId = ops[argStart] ?? 0;
-        const headingMode = (ops[argStart + 1] ?? TurtleHeadingModeCode.Math) as TurtleHeadingModeCodeValue;
-        const x = floats[floatIdx++] ?? 0;
-        const y = floats[floatIdx++] ?? 0;
-        const headingDeg = floats[floatIdx++] ?? 0;
+        requireIntArgs(argLen, 2, opCode, seq);
+        requireFloats(3, opCode, seq);
+        const turtleId = ops[argStart]!;
+        const headingMode = ops[argStart + 1]! as TurtleHeadingModeCodeValue;
+        const x = floats[floatIdx++]!;
+        const y = floats[floatIdx++]!;
+        const headingDeg = floats[floatIdx++]!;
         yield { ...base, op: StageOpCode.TurtleSpawn, turtleId, headingMode, x, y, headingDeg };
         break;
       }
       case StageOpCode.TurtleMove: {
-        const turtleId = ops[argStart] ?? 0;
-        const penDown = (ops[argStart + 1] ?? 1) !== 0;
-        const rgba = (ops[argStart + 2] ?? 0) >>> 0;
-        const x1 = floats[floatIdx++] ?? 0;
-        const y1 = floats[floatIdx++] ?? 0;
-        const x2 = floats[floatIdx++] ?? 0;
-        const y2 = floats[floatIdx++] ?? 0;
-        const width = floats[floatIdx++] ?? 2;
-        const opacity = floats[floatIdx++] ?? 1;
+        requireIntArgs(argLen, 3, opCode, seq);
+        requireFloats(6, opCode, seq);
+        const turtleId = ops[argStart]!;
+        const penDown = ops[argStart + 1]! !== 0;
+        const rgba = ops[argStart + 2]! >>> 0;
+        const x1 = floats[floatIdx++]!;
+        const y1 = floats[floatIdx++]!;
+        const x2 = floats[floatIdx++]!;
+        const y2 = floats[floatIdx++]!;
+        const width = floats[floatIdx++]!;
+        const opacity = floats[floatIdx++]!;
         yield {
           ...base,
           op: StageOpCode.TurtleMove,
@@ -821,85 +851,116 @@ export function* decodeCommandBatch(
         break;
       }
       case StageOpCode.TurtleTurn: {
-        const turtleId = ops[argStart] ?? 0;
-        const fromDeg = floats[floatIdx++] ?? 0;
-        const toDeg = floats[floatIdx++] ?? 0;
+        requireIntArgs(argLen, 1, opCode, seq);
+        requireFloats(2, opCode, seq);
+        const turtleId = ops[argStart]!;
+        const fromDeg = floats[floatIdx++]!;
+        const toDeg = floats[floatIdx++]!;
         yield { ...base, op: StageOpCode.TurtleTurn, turtleId, fromDeg, toDeg };
         break;
       }
       case StageOpCode.TurtleFillBegin: {
-        const turtleId = ops[argStart] ?? 0;
-        const rgba = (ops[argStart + 1] ?? 0) >>> 0;
-        const opacity = floats[floatIdx++] ?? 1;
+        requireIntArgs(argLen, 2, opCode, seq);
+        requireFloats(1, opCode, seq);
+        const turtleId = ops[argStart]!;
+        const rgba = ops[argStart + 1]! >>> 0;
+        const opacity = floats[floatIdx++]!;
         yield { ...base, op: StageOpCode.TurtleFillBegin, turtleId, rgba, opacity };
         break;
       }
       case StageOpCode.TurtleFillEnd: {
-        const turtleId = ops[argStart] ?? 0;
-        const rgba = (ops[argStart + 1] ?? 0) >>> 0;
-        const vertexCount = ops[argStart + 2] ?? 0;
-        const opacity = floats[floatIdx++] ?? 1;
+        requireIntArgs(argLen, 3, opCode, seq);
+        const turtleId = ops[argStart]!;
+        const rgba = ops[argStart + 1]! >>> 0;
+        const vertexCount = ops[argStart + 2]!;
+        if (vertexCount < 0) {
+          throw new Error(
+            `Malformed CommandBatchPacket: TurtleFillEnd (seq=${seq}) has negative vertexCount=${vertexCount}.`,
+          );
+        }
+        requireFloats(1, opCode, seq);
+        const remainingForVerts = floats.length - (floatIdx + 1);
+        if (vertexCount > Math.floor(remainingForVerts / 2)) {
+          throw new Error(
+            `Malformed CommandBatchPacket: TurtleFillEnd (seq=${seq}) vertexCount=${vertexCount} exceeds remaining floats (${remainingForVerts}).`,
+          );
+        }
+        const opacity = floats[floatIdx++]!;
         const vertices: { readonly x: number; readonly y: number }[] = [];
         for (let i = 0; i < vertexCount; i++) {
-          const x = floats[floatIdx++] ?? 0;
-          const y = floats[floatIdx++] ?? 0;
+          const x = floats[floatIdx++]!;
+          const y = floats[floatIdx++]!;
           vertices.push({ x, y });
         }
         yield { ...base, op: StageOpCode.TurtleFillEnd, turtleId, rgba, opacity, vertices };
         break;
       }
       case StageOpCode.TurtleDot: {
-        const turtleId = ops[argStart] ?? 0;
-        const rgba = (ops[argStart + 1] ?? 0) >>> 0;
-        const x = floats[floatIdx++] ?? 0;
-        const y = floats[floatIdx++] ?? 0;
-        const radius = floats[floatIdx++] ?? 4;
-        const opacity = floats[floatIdx++] ?? 1;
+        requireIntArgs(argLen, 2, opCode, seq);
+        requireFloats(4, opCode, seq);
+        const turtleId = ops[argStart]!;
+        const rgba = ops[argStart + 1]! >>> 0;
+        const x = floats[floatIdx++]!;
+        const y = floats[floatIdx++]!;
+        const radius = floats[floatIdx++]!;
+        const opacity = floats[floatIdx++]!;
         yield { ...base, op: StageOpCode.TurtleDot, turtleId, x, y, radius, rgba, opacity };
         break;
       }
       case StageOpCode.TurtleText: {
-        const turtleId = ops[argStart] ?? 0;
-        const rgba = (ops[argStart + 1] ?? 0) >>> 0;
-        const textStrIdx = ops[argStart + 2] ?? -1;
-        const x = floats[floatIdx++] ?? 0;
-        const y = floats[floatIdx++] ?? 0;
-        const fontSize = floats[floatIdx++] ?? 16;
-        const opacity = floats[floatIdx++] ?? 1;
+        requireIntArgs(argLen, 3, opCode, seq);
+        requireFloats(4, opCode, seq);
+        const turtleId = ops[argStart]!;
+        const rgba = ops[argStart + 1]! >>> 0;
+        const textStrIdx = ops[argStart + 2]!;
+        const x = floats[floatIdx++]!;
+        const y = floats[floatIdx++]!;
+        const fontSize = floats[floatIdx++]!;
+        const opacity = floats[floatIdx++]!;
         const text = textStrIdx >= 0 ? (strings[textStrIdx] ?? "") : "";
         yield { ...base, op: StageOpCode.TurtleText, turtleId, x, y, fontSize, rgba, opacity, text };
         break;
       }
       case StageOpCode.TurtleStyle: {
-        const turtleId = ops[argStart] ?? 0;
-        const avatarStrIdx = ops[argStart + 1] ?? -1;
-        const visible = (ops[argStart + 2] ?? 1) !== 0;
-        const instant = (ops[argStart + 3] ?? 0) !== 0;
-        const speedHint = floats[floatIdx++] ?? 5;
+        requireIntArgs(argLen, 4, opCode, seq);
+        requireFloats(1, opCode, seq);
+        const turtleId = ops[argStart]!;
+        const avatarStrIdx = ops[argStart + 1]!;
+        const visible = ops[argStart + 2]! !== 0;
+        const instant = ops[argStart + 3]! !== 0;
+        const speedHint = floats[floatIdx++]!;
         const avatar = avatarStrIdx >= 0 ? (strings[avatarStrIdx] ?? "turtle") : "turtle";
         yield { ...base, op: StageOpCode.TurtleStyle, turtleId, avatar, visible, instant, speedHint };
         break;
       }
       case StageOpCode.GridInit: {
-        const cols = ops[argStart] ?? 0;
-        const rows = ops[argStart + 1] ?? 0;
-        const themeStrIdx = ops[argStart + 2] ?? -1;
-        const cellCount = ops[argStart + 3] ?? 0;
+        requireIntArgs(argLen, 4, opCode, seq);
+        const cols = ops[argStart]!;
+        const rows = ops[argStart + 1]!;
+        const themeStrIdx = ops[argStart + 2]!;
+        const cellCount = ops[argStart + 3]!;
+        if (cols < 0 || rows < 0 || cellCount < 0 || cellCount > argLen - 4) {
+          throw new Error(
+            `Malformed CommandBatchPacket: GridInit (seq=${seq}) invalid dims/cellCount (${cols}x${rows}, cellCount=${cellCount}, argLen=${argLen}).`,
+          );
+        }
         const cells: GridTileCodeValue[] = [];
         for (let i = 0; i < cellCount; i++) {
-          cells.push((ops[argStart + 4 + i] ?? GridTileCode.Floor) as GridTileCodeValue);
+          cells.push(ops[argStart + 4 + i]! as GridTileCodeValue);
         }
         const theme = themeStrIdx >= 0 ? (strings[themeStrIdx] ?? "clean") : "clean";
         yield { ...base, op: StageOpCode.GridInit, cols, rows, theme, cells };
         break;
       }
       case StageOpCode.GridSetCell: {
-        const x = ops[argStart] ?? 0;
-        const y = ops[argStart + 1] ?? 0;
-        const tileKind = (ops[argStart + 2] ?? GridTileCode.Floor) as GridTileCodeValue;
-        const labelStrIdx = ops[argStart + 3] ?? -1;
-        const rawArrow = ops[argStart + 4] ?? -1;
-        const rawHeat = floats[floatIdx++] ?? -1;
+        requireIntArgs(argLen, 5, opCode, seq);
+        requireFloats(1, opCode, seq);
+        const x = ops[argStart]!;
+        const y = ops[argStart + 1]!;
+        const tileKind = ops[argStart + 2]! as GridTileCodeValue;
+        const labelStrIdx = ops[argStart + 3]!;
+        const rawArrow = ops[argStart + 4]!;
+        const rawHeat = floats[floatIdx++]!;
         yield {
           ...base,
           op: StageOpCode.GridSetCell,
@@ -913,31 +974,34 @@ export function* decodeCommandBatch(
         break;
       }
       case StageOpCode.GridActorSpawn: {
-        const actorId = ops[argStart] ?? 0;
-        const x = ops[argStart + 1] ?? 0;
-        const y = ops[argStart + 2] ?? 0;
-        const dir = (ops[argStart + 3] ?? GridDirection.East) as GridDirectionValue;
-        const skinStrIdx = ops[argStart + 4] ?? -1;
+        requireIntArgs(argLen, 5, opCode, seq);
+        const actorId = ops[argStart]!;
+        const x = ops[argStart + 1]!;
+        const y = ops[argStart + 2]!;
+        const dir = ops[argStart + 3]! as GridDirectionValue;
+        const skinStrIdx = ops[argStart + 4]!;
         const skin = skinStrIdx >= 0 ? (strings[skinStrIdx] ?? "robot") : "robot";
         yield { ...base, op: StageOpCode.GridActorSpawn, actorId, x, y, dir, skin };
         break;
       }
       case StageOpCode.GridActorMove: {
-        const actorId = ops[argStart] ?? 0;
-        const fromX = ops[argStart + 1] ?? 0;
-        const fromY = ops[argStart + 2] ?? 0;
-        const toX = ops[argStart + 3] ?? 0;
-        const toY = ops[argStart + 4] ?? 0;
-        const dir = (ops[argStart + 5] ?? GridDirection.East) as GridDirectionValue;
+        requireIntArgs(argLen, 6, opCode, seq);
+        const actorId = ops[argStart]!;
+        const fromX = ops[argStart + 1]!;
+        const fromY = ops[argStart + 2]!;
+        const toX = ops[argStart + 3]!;
+        const toY = ops[argStart + 4]!;
+        const dir = ops[argStart + 5]! as GridDirectionValue;
         yield { ...base, op: StageOpCode.GridActorMove, actorId, fromX, fromY, toX, toY, dir };
         break;
       }
       case StageOpCode.GridSensorPing: {
-        const actorId = ops[argStart] ?? 0;
-        const targetX = ops[argStart + 1] ?? 0;
-        const targetY = ops[argStart + 2] ?? 0;
-        const result = (ops[argStart + 3] ?? 0) !== 0;
-        const sensorKind = (ops[argStart + 4] ?? GridSensorKindCode.FrontClear) as GridSensorKindCodeValue;
+        requireIntArgs(argLen, 5, opCode, seq);
+        const actorId = ops[argStart]!;
+        const targetX = ops[argStart + 1]!;
+        const targetY = ops[argStart + 2]!;
+        const result = ops[argStart + 3]! !== 0;
+        const sensorKind = ops[argStart + 4]! as GridSensorKindCodeValue;
         yield {
           ...base,
           op: StageOpCode.GridSensorPing,
@@ -950,19 +1014,21 @@ export function* decodeCommandBatch(
         break;
       }
       case StageOpCode.GridItemChange: {
-        const x = ops[argStart] ?? 0;
-        const y = ops[argStart + 1] ?? 0;
-        const itemKindStrIdx = ops[argStart + 2] ?? -1;
-        const action = (ops[argStart + 3] ?? GridItemActionCode.Pick) as GridItemActionCodeValue;
+        requireIntArgs(argLen, 4, opCode, seq);
+        const x = ops[argStart]!;
+        const y = ops[argStart + 1]!;
+        const itemKindStrIdx = ops[argStart + 2]!;
+        const action = ops[argStart + 3]! as GridItemActionCodeValue;
         const itemKind = itemKindStrIdx >= 0 ? (strings[itemKindStrIdx] ?? "item") : "item";
         yield { ...base, op: StageOpCode.GridItemChange, x, y, itemKind, action };
         break;
       }
       case StageOpCode.GridCollision: {
-        const actorId = ops[argStart] ?? 0;
-        const targetX = ops[argStart + 1] ?? 0;
-        const targetY = ops[argStart + 2] ?? 0;
-        const reasonStrIdx = ops[argStart + 3] ?? -1;
+        requireIntArgs(argLen, 4, opCode, seq);
+        const actorId = ops[argStart]!;
+        const targetX = ops[argStart + 1]!;
+        const targetY = ops[argStart + 2]!;
+        const reasonStrIdx = ops[argStart + 3]!;
         const reason = reasonStrIdx >= 0 ? (strings[reasonStrIdx] ?? "wall") : "wall";
         yield { ...base, op: StageOpCode.GridCollision, actorId, targetX, targetY, reason };
         break;
@@ -970,5 +1036,11 @@ export function* decodeCommandBatch(
       default:
         throw new Error(`Unsupported StageOpCode in v1 decoder: 0x${(opCode as number).toString(16)}`);
     }
+  }
+
+  if (opIdx !== ops.length) {
+    throw new Error(
+      `Malformed CommandBatchPacket: ${ops.length - opIdx} trailing truncated int(s) at end of ops buffer.`,
+    );
   }
 }

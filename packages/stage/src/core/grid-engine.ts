@@ -178,7 +178,7 @@ function parseDirection(raw: unknown, context: string): GridDirectionName {
 }
 
 function parseTileName(raw: unknown, context: string): GridTileName {
-  if (typeof raw === "string" && raw in TILE_NAME_TO_CODE) {
+  if (typeof raw === "string" && Object.hasOwn(TILE_NAME_TO_CODE, raw)) {
     return raw as GridTileName;
   }
   throw new GridWorldValidationError(`Invalid tile '${String(raw)}' in ${context}.`);
@@ -342,7 +342,16 @@ function validateDimension(value: unknown, name: string, context: string): numbe
  * Strictly parses and validates an `oide.gridworld.v1` JSON string or object.
  */
 export function parseGridWorldV1(input: unknown): GridWorldDocument {
-  const raw = typeof input === "string" ? (JSON.parse(input) as unknown) : input;
+  let raw: unknown = input;
+  if (typeof input === "string") {
+    try {
+      raw = JSON.parse(input) as unknown;
+    } catch (err) {
+      throw new GridWorldValidationError(
+        `Invalid GridWorld JSON: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
   if (typeof raw !== "object" || raw === null) {
     throw new GridWorldValidationError("GridWorld document must be an object.");
   }
@@ -610,10 +619,14 @@ export class GridWorldEngine {
       this.cells.map((c) => (c.items > 0 && c.tile === "floor" ? GridTileCode.Item : tileNameToCode(c.tile))),
     );
 
-    // Emit initial overlays (markers, heat, labels, arrows) if present in document
+    // Emit initial overlays (markers, extra/non-floor items, heat, labels, arrows) if present in document
     for (let y = 0; y < this.rows; y++) {
       for (let x = 0; x < this.cols; x++) {
         const cell = this.cells[y * this.cols + x]!;
+        const initialEncodedItems = cell.items > 0 && cell.tile === "floor" ? 1 : 0;
+        for (let k = initialEncodedItems; k < cell.items; k++) {
+          this.encoder.emitGridItemChange(x, y, "item", GridItemActionCode.Drop);
+        }
         if (cell.marked) {
           this.encoder.emitGridItemChange(x, y, "marker", GridItemActionCode.MarkerSet);
         }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { StageOriginKind } from "../core/command-encoder.js";
+import { StageMode } from "@oide/contracts/stage-protocol";
+import { CommandBatchEncoder, GridItemActionCode, GridTileCode, StageOriginKind } from "../core/command-encoder.js";
 import { TurtleEngine } from "../core/turtle-engine.js";
 import { STAGE_API_SPEC_V1 } from "../spec/stage-api-spec.js";
 import {
@@ -184,5 +185,98 @@ describe("Renderer math, DPR capping, TimelineHistory & StageCanvas2DRenderer", 
     expect(STAGE_API_SPEC_V1.schema).toBe("oide.stage-api-spec.v1");
     expect(STAGE_API_SPEC_V1.layers.turtle.methods.length).toBeGreaterThanOrEqual(20);
     expect(STAGE_API_SPEC_V1.layers.gridWorld.actorMethods.length).toBeGreaterThanOrEqual(13);
+  });
+
+  it("applies semi-transparent rgba alpha once without double-multiplying globalAlpha", () => {
+    const recordedAlphas: Array<{ kind: "stroke" | "fill"; style: string; globalAlpha: number }> = [];
+    const ctx: Canvas2DContextLike = {
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      lineCap: "butt",
+      lineJoin: "miter",
+      globalAlpha: 1,
+      font: "",
+      textAlign: "left",
+      textBaseline: "alphabetic",
+      save() {},
+      restore() {
+        this.globalAlpha = 1;
+      },
+      setTransform() {},
+      clearRect() {},
+      fillRect() {},
+      strokeRect() {},
+      beginPath() {},
+      closePath() {},
+      moveTo() {},
+      lineTo() {},
+      arc() {},
+      fill() {
+        recordedAlphas.push({ kind: "fill", style: this.fillStyle, globalAlpha: this.globalAlpha });
+      },
+      stroke() {
+        recordedAlphas.push({ kind: "stroke", style: this.strokeStyle, globalAlpha: this.globalAlpha });
+      },
+      fillText() {},
+      setLineDash() {},
+    };
+    const canvas: CanvasLike = {
+      width: 0,
+      height: 0,
+      getContext: () => ctx,
+    };
+
+    const renderer = new StageCanvas2DRenderer(canvas, {
+      cssWidth: 400,
+      cssHeight: 300,
+      showTurtleAvatar: false,
+    });
+    const t = new TurtleEngine({ width: 400, height: 300 });
+    // Semi-transparent color (alpha ~ 0.5) + opacity 0.8
+    t.setColor("rgba(0, 114, 178, 0.5)").setOpacity(0.8);
+    t.beginFill();
+    t.forward(50).left(90).forward(50).home();
+    t.endFill();
+
+    for (const p of t.getPackets()) {
+      renderer.applyBatch(p);
+    }
+
+    const strokeCall = recordedAlphas.find((c) => c.kind === "stroke");
+    const fillCall = recordedAlphas.find((c) => c.kind === "fill");
+    expect(strokeCall).toBeDefined();
+    expect(strokeCall!.style).toContain("rgba(0, 114, 178, 0.5");
+    expect(strokeCall!.globalAlpha).toBeCloseTo(0.8, 5);
+    expect(fillCall).toBeDefined();
+    expect(fillCall!.style).toContain("rgba(0, 114, 178, 0.5");
+    expect(fillCall!.globalAlpha).toBeCloseTo(0.8, 5);
+  });
+
+  it("ignores out-of-bounds GridSetCell/GridItemChange and handles non-finite seekToSeq", () => {
+    const enc = new CommandBatchEncoder({ runId: 1, mode: StageMode.GridWorld });
+    enc.emitGridInit(2, 2, "clean", [
+      GridTileCode.Floor,
+      GridTileCode.Floor,
+      GridTileCode.Floor,
+      GridTileCode.Floor,
+    ]);
+    // Out-of-bounds x=2, y=0 would alias to (0, 1) without bounds check!
+    enc.emitGridSetCell(2, 0, GridTileCode.Wall, null, "oob", null);
+    enc.emitGridItemChange(-1, 1, "item", GridItemActionCode.Drop);
+    const packet = enc.flush()!;
+
+    const history = new TimelineHistory();
+    history.appendBatch(packet);
+    const state = history.seekToSeq(history.maxSeq);
+    // Cell (0, 1) must remain untouched floor with 0 items
+    expect(state.gridCells[2]!.tileKind).toBe(GridTileCode.Floor);
+    expect(state.gridCells[2]!.label).toBeNull();
+    expect(state.gridCells[1]!.items).toBe(0);
+
+    // Non-finite targetSeq safely returns initial state
+    const nanState = history.seekToSeq(Number.NaN);
+    expect(nanState.seq).toBe(0);
+    expect(nanState.gridCells).toHaveLength(0);
   });
 });

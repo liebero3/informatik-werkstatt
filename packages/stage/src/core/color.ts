@@ -147,9 +147,9 @@ export function parseColor(
   const trimmed = input.trim();
   if (trimmed.length === 0) return fallback;
 
-  // Named color lookup (case-insensitive, hyphen-insensitive)
+  // Named color lookup (case-insensitive, hyphen-insensitive, prototype-safe)
   const key = trimmed.toLowerCase().replaceAll("-", "_").replaceAll(" ", "_");
-  const named = NAMED_COLORS[key];
+  const named = Object.hasOwn(NAMED_COLORS, key) ? NAMED_COLORS[key] : undefined;
   const normalized = named ?? trimmed;
 
   // Hex formats: #rgb, #rgba, #rrggbb, #rrggbbaa

@@ -6,7 +6,7 @@ import {
   type StageModeValue,
   type StagePort,
 } from "@oide/contracts/stage-protocol";
-import { OKABE_ITO_PALETTE, parseColor, rgbaToCss, unpackRgba } from "../core/color.js";
+import { OKABE_ITO_PALETTE, parseColor, rgbaToCss } from "../core/color.js";
 import {
   GridDirection,
   GridItemActionCode,
@@ -36,6 +36,13 @@ export const MAX_STAGE_DPR = 3;
 export function clampDpr(dpr: number): number {
   if (!Number.isFinite(dpr) || dpr <= 1) return 1;
   return Math.min(MAX_STAGE_DPR, dpr);
+}
+
+function clamp01(value: number): number {
+  if (!Number.isFinite(value)) return 1;
+  if (value <= 0) return 0;
+  if (value >= 1) return 1;
+  return value;
 }
 
 export interface LetterboxViewport {
@@ -381,6 +388,9 @@ function applyCommandToRenderState(state: StageRenderState, cmd: DecodedStageCom
       state.lastCollision = null;
       break;
     case StageOpCode.GridSetCell: {
+      if (cmd.x < 0 || cmd.x >= state.gridCols || cmd.y < 0 || cmd.y >= state.gridRows) {
+        break;
+      }
       const idx = cmd.y * state.gridCols + cmd.x;
       const cell = state.gridCells[idx];
       if (cell !== undefined) {
@@ -418,6 +428,9 @@ function applyCommandToRenderState(state: StageRenderState, cmd: DecodedStageCom
       };
       break;
     case StageOpCode.GridItemChange: {
+      if (cmd.x < 0 || cmd.x >= state.gridCols || cmd.y < 0 || cmd.y >= state.gridRows) {
+        break;
+      }
       const idx = cmd.y * state.gridCols + cmd.x;
       const cell = state.gridCells[idx];
       if (cell !== undefined) {
@@ -499,7 +512,7 @@ export class TimelineHistory {
    * Reconstructs exact `StageRenderState` at `targetSeq` in O(checkpointInterval) time.
    */
   seekToSeq(targetSeq: number): StageRenderState {
-    if (this.commands.length === 0 || targetSeq <= 0) {
+    if (!Number.isFinite(targetSeq) || this.commands.length === 0 || targetSeq <= 0) {
       return createInitialRenderState();
     }
     if (targetSeq >= this.maxSeq) {
@@ -753,12 +766,12 @@ export class StageCanvas2DRenderer implements StagePort {
       ctx.restore();
     }
 
-    // Filled polygons
+    // Filled polygons (rgbaToCss already carries rgba alpha; globalAlpha applies opacity once)
     for (const poly of this.renderState.polygons) {
       if (poly.vertices.length < 3) continue;
       ctx.save();
       ctx.fillStyle = rgbaToCss(poly.rgba);
-      ctx.globalAlpha = (unpackRgba(poly.rgba).a / 255) * poly.opacity;
+      ctx.globalAlpha = clamp01(poly.opacity);
       ctx.beginPath();
       const first = worldToScreen(poly.vertices[0]!.x, poly.vertices[0]!.y, vp);
       ctx.moveTo(first.x, first.y);
@@ -780,7 +793,7 @@ export class StageCanvas2DRenderer implements StagePort {
       const p2 = worldToScreen(s.x2, s.y2, vp);
       ctx.save();
       ctx.strokeStyle = rgbaToCss(s.rgba);
-      ctx.globalAlpha = (unpackRgba(s.rgba).a / 255) * s.opacity;
+      ctx.globalAlpha = clamp01(s.opacity);
       ctx.lineWidth = Math.max(0.5, s.width * vp.scale);
       ctx.beginPath();
       ctx.moveTo(p1.x, p1.y);
@@ -794,7 +807,7 @@ export class StageCanvas2DRenderer implements StagePort {
       const p = worldToScreen(d.x, d.y, vp);
       ctx.save();
       ctx.fillStyle = rgbaToCss(d.rgba);
-      ctx.globalAlpha = (unpackRgba(d.rgba).a / 255) * d.opacity;
+      ctx.globalAlpha = clamp01(d.opacity);
       ctx.beginPath();
       ctx.arc(p.x, p.y, Math.max(1, d.radius * vp.scale), 0, Math.PI * 2);
       ctx.fill();
@@ -806,7 +819,7 @@ export class StageCanvas2DRenderer implements StagePort {
       const p = worldToScreen(t.x, t.y, vp);
       ctx.save();
       ctx.fillStyle = rgbaToCss(t.rgba);
-      ctx.globalAlpha = (unpackRgba(t.rgba).a / 255) * t.opacity;
+      ctx.globalAlpha = clamp01(t.opacity);
       ctx.font = `${Math.max(8, t.fontSize * vp.scale)}px sans-serif`;
       ctx.textAlign = "left";
       ctx.textBaseline = "alphabetic";

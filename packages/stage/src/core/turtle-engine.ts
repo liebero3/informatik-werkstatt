@@ -610,13 +610,31 @@ export function findSegmentAtPoint(
   worldY: number,
   tolerance = 6,
 ): SourceAnchor | null {
+  if (
+    !Number.isFinite(worldX) ||
+    !Number.isFinite(worldY) ||
+    !Number.isFinite(tolerance) ||
+    tolerance < 0
+  ) {
+    return null;
+  }
+
   let bestAnchor: SourceAnchor | null = null;
-  let bestDist = tolerance;
+  let bestDist = Number.POSITIVE_INFINITY;
 
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i]!;
     if (seg.anchor === undefined) continue;
-    const effectiveTol = Math.max(tolerance, seg.width * 0.5);
+    if (
+      !Number.isFinite(seg.x1) ||
+      !Number.isFinite(seg.y1) ||
+      !Number.isFinite(seg.x2) ||
+      !Number.isFinite(seg.y2) ||
+      !Number.isFinite(seg.width)
+    ) {
+      continue;
+    }
+    const effectiveTol = tolerance + Math.max(0, seg.width) * 0.5;
     const dist = pointToSegmentDistance(worldX, worldY, seg.x1, seg.y1, seg.x2, seg.y2);
     if (dist <= effectiveTol && dist <= bestDist + 1e-6) {
       bestDist = dist;
@@ -648,6 +666,7 @@ export interface ExportTurtleSvgOptions {
 }
 
 function fmtNum(value: number, precision: number): string {
+  if (!Number.isFinite(value)) return "0";
   const factor = 10 ** precision;
   const rounded = Math.round(value * factor) / factor;
   return Object.is(rounded, -0) ? "0" : String(rounded);
@@ -778,14 +797,19 @@ export function exportTurtleSvg(
     snap = source as TurtleSnapshot;
   }
 
-  const width = options.width ?? snap.width;
-  const height = options.height ?? snap.height;
-  const precision = options.precision ?? 2;
+  const rawWidth = options.width ?? snap.width;
+  const rawHeight = options.height ?? snap.height;
+  const width = Number.isFinite(rawWidth) && rawWidth > 0 ? rawWidth : 800;
+  const height = Number.isFinite(rawHeight) && rawHeight > 0 ? rawHeight : 600;
+  const rawPrecision = options.precision ?? 2;
+  const precision = Number.isFinite(rawPrecision)
+    ? Math.max(0, Math.min(6, Math.trunc(rawPrecision)))
+    : 2;
   const halfW = width / 2;
   const halfH = height / 2;
   const bgHex =
     options.background !== undefined ? escapeXml(options.background) : rgbaToHex(snap.bgRgba);
-  const bgAlpha = unpackRgba(snap.bgRgba).a / 255;
+  const bgAlpha = clamp01(unpackRgba(snap.bgRgba).a / 255);
 
   const lines: string[] = [];
   lines.push(
@@ -802,28 +826,43 @@ export function exportTurtleSvg(
     );
   }
 
-  // Filled polygons (world +y up -> SVG -y)
+  // Filled polygons (world +y up -> SVG -y); skip malformed non-finite polygons
   for (const poly of snap.polygons) {
+    if (
+      poly.vertices.length < 3 ||
+      poly.vertices.some((v) => !Number.isFinite(v.x) || !Number.isFinite(v.y))
+    ) {
+      continue;
+    }
     const pts = poly.vertices
       .map((v) => `${fmtNum(v.x, precision)},${fmtNum(-v.y, precision)}`)
       .join(" ");
-    const alpha = (unpackRgba(poly.rgba).a / 255) * poly.opacity;
+    const alpha = clamp01((unpackRgba(poly.rgba).a / 255) * clamp01(poly.opacity));
     const opacityAttr = alpha < 1 ? ` fill-opacity="${fmtNum(alpha, 3)}"` : "";
     lines.push(`  <polygon points="${pts}" fill="${rgbaToHex(poly.rgba)}"${opacityAttr} />`);
   }
 
-  // Segments grouped into contiguous polylines when stroke style matches
+  // Segments grouped into contiguous polylines when stroke style matches; skip non-finite segments
+  const validSegments = snap.segments.filter(
+    (s) =>
+      Number.isFinite(s.x1) &&
+      Number.isFinite(s.y1) &&
+      Number.isFinite(s.x2) &&
+      Number.isFinite(s.y2) &&
+      Number.isFinite(s.width) &&
+      s.width > 0,
+  );
   let i = 0;
-  while (i < snap.segments.length) {
-    const first = snap.segments[i]!;
+  while (i < validSegments.length) {
+    const first = validSegments[i]!;
     const pts: TurtlePoint[] = [
       { x: first.x1, y: first.y1 },
       { x: first.x2, y: first.y2 },
     ];
     let j = i + 1;
-    while (j < snap.segments.length) {
-      const prev = snap.segments[j - 1]!;
-      const curr = snap.segments[j]!;
+    while (j < validSegments.length) {
+      const prev = validSegments[j - 1]!;
+      const curr = validSegments[j]!;
       const contiguous =
         Math.abs(prev.x2 - curr.x1) < 1e-4 &&
         Math.abs(prev.y2 - curr.y1) < 1e-4 &&
@@ -835,7 +874,7 @@ export function exportTurtleSvg(
       j++;
     }
 
-    const alpha = (unpackRgba(first.rgba).a / 255) * first.opacity;
+    const alpha = clamp01((unpackRgba(first.rgba).a / 255) * clamp01(first.opacity));
     const opacityAttr = alpha < 1 ? ` stroke-opacity="${fmtNum(alpha, 3)}"` : "";
     const strokeHex = rgbaToHex(first.rgba);
     const strokeW = fmtNum(first.width, precision);
@@ -857,7 +896,10 @@ export function exportTurtleSvg(
 
   // Dots
   for (const d of snap.dots) {
-    const alpha = (unpackRgba(d.rgba).a / 255) * d.opacity;
+    if (!Number.isFinite(d.x) || !Number.isFinite(d.y) || !Number.isFinite(d.radius) || d.radius <= 0) {
+      continue;
+    }
+    const alpha = clamp01((unpackRgba(d.rgba).a / 255) * clamp01(d.opacity));
     const opacityAttr = alpha < 1 ? ` fill-opacity="${fmtNum(alpha, 3)}"` : "";
     lines.push(
       `  <circle cx="${fmtNum(d.x, precision)}" cy="${fmtNum(-d.y, precision)}" r="${fmtNum(d.radius, precision)}" fill="${rgbaToHex(d.rgba)}"${opacityAttr} />`,
@@ -866,7 +908,10 @@ export function exportTurtleSvg(
 
   // Texts (strictly XML-escaped!)
   for (const t of snap.texts) {
-    const alpha = (unpackRgba(t.rgba).a / 255) * t.opacity;
+    if (!Number.isFinite(t.x) || !Number.isFinite(t.y) || !Number.isFinite(t.fontSize) || t.fontSize <= 0) {
+      continue;
+    }
+    const alpha = clamp01((unpackRgba(t.rgba).a / 255) * clamp01(t.opacity));
     const opacityAttr = alpha < 1 ? ` fill-opacity="${fmtNum(alpha, 3)}"` : "";
     lines.push(
       `  <text x="${fmtNum(t.x, precision)}" y="${fmtNum(-t.y, precision)}" font-family="sans-serif" font-size="${fmtNum(t.fontSize, precision)}" fill="${rgbaToHex(t.rgba)}"${opacityAttr}>${escapeXml(t.text)}</text>`,

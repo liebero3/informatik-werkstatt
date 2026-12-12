@@ -23,6 +23,12 @@ describe("color & prng utilities", () => {
     expect(parseColor("sky-blue")).toBe(parseColor("#56B4E9"));
     expect(parseColor("#f0a")).toBe(packRgba(255, 0, 170, 255));
     expect(parseColor("rgba(10, 20, 30, 0.5)")).toBe(packRgba(10, 20, 30, 128));
+
+    // Prototype-chain keys must safely fall back rather than resolving Object.prototype methods
+    const fallback = packRgba(1, 2, 3, 255);
+    expect(parseColor("__proto__", fallback)).toBe(fallback);
+    expect(parseColor("constructor", fallback)).toBe(fallback);
+    expect(parseColor("toString", fallback)).toBe(fallback);
   });
 
   it("produces 100% deterministic PRNG streams for identical seeds", () => {
@@ -141,5 +147,104 @@ describe("CommandBatchEncoder & decodeCommandBatch", () => {
       expect(collision.targetY).toBe(1);
       expect(collision.reason).toBe("wall");
     }
+  });
+
+  it("preserves monotonic non-colliding sourceIds across multiple flushes", () => {
+    const encoder = new CommandBatchEncoder({ runId: 9, mode: StageMode.Turtle });
+    encoder.setSourceAnchor({ file: "a.py", line: 1, blockId: "blk_1" });
+    encoder.emitTurtleTurn(0, 0, 90);
+    const p1 = encoder.flush()!;
+
+    // Active anchor carries over; adding a second anchor after flush must get a distinct sourceId
+    encoder.emitTurtleTurn(0, 90, 180);
+    encoder.setSourceAnchor({ file: "a.py", line: 2, blockId: "blk_2" });
+    encoder.emitTurtleTurn(0, 180, 270);
+    const p2 = encoder.flush()!;
+
+    const d1 = Array.from(decodeCommandBatch(p1));
+    const d2 = Array.from(decodeCommandBatch(p2));
+    expect(d1[0]!.anchor?.blockId).toBe("blk_1");
+    expect(d2[0]!.anchor?.blockId).toBe("blk_1");
+    expect(d2[1]!.anchor?.blockId).toBe("blk_2");
+    expect(d2[0]!.sourceId).not.toBe(d2[1]!.sourceId);
+  });
+
+  it("rejects malformed, truncated, or overflow-count CommandBatchPackets", () => {
+    const basePacket = {
+      kind: "stage:batch" as const,
+      runId: 1,
+      mode: StageMode.Turtle,
+      startSeq: 1,
+      endSeq: 1,
+      strings: [] as string[],
+      anchors: [],
+      usedInputsMask: 0,
+    };
+
+    // 1–3 trailing truncated ints
+    expect(() =>
+      Array.from(
+        decodeCommandBatch({
+          ...basePacket,
+          ops: new Int32Array([StageOpCode.Clear, 1, -1, 1, 0, 99]),
+          floats: new Float32Array([]),
+        }),
+      ),
+    ).toThrow(/trailing truncated/);
+
+    // Too few int args for TurtleMove (requires 3)
+    expect(() =>
+      Array.from(
+        decodeCommandBatch({
+          ...basePacket,
+          ops: new Int32Array([StageOpCode.TurtleMove, 1, -1, 1, 0]),
+          floats: new Float32Array([0, 0, 10, 10, 2, 1]),
+        }),
+      ),
+    ).toThrow(/requires at least 3 int args/);
+
+    // Too few floats for TurtleMove (requires 6)
+    expect(() =>
+      Array.from(
+        decodeCommandBatch({
+          ...basePacket,
+          ops: new Int32Array([StageOpCode.TurtleMove, 1, -1, 3, 0, 1, 0]),
+          floats: new Float32Array([0, 0]),
+        }),
+      ),
+    ).toThrow(/requires 6 floats/);
+
+    // Huge/overflow vertexCount in TurtleFillEnd
+    expect(() =>
+      Array.from(
+        decodeCommandBatch({
+          ...basePacket,
+          ops: new Int32Array([StageOpCode.TurtleFillEnd, 1, -1, 3, 0, 0, 0x7fffffff]),
+          floats: new Float32Array([1, 0, 0]),
+        }),
+      ),
+    ).toThrow(/vertexCount/);
+
+    // Negative vertexCount in TurtleFillEnd
+    expect(() =>
+      Array.from(
+        decodeCommandBatch({
+          ...basePacket,
+          ops: new Int32Array([StageOpCode.TurtleFillEnd, 1, -1, 3, 0, 0, -5]),
+          floats: new Float32Array([1]),
+        }),
+      ),
+    ).toThrow(/negative vertexCount/);
+
+    // Out-of-bounds cellCount in GridInit
+    expect(() =>
+      Array.from(
+        decodeCommandBatch({
+          ...basePacket,
+          ops: new Int32Array([StageOpCode.GridInit, 1, -1, 4, 2, 2, -1, 100]),
+          floats: new Float32Array([]),
+        }),
+      ),
+    ).toThrow(/invalid dims\/cellCount/);
   });
 });
