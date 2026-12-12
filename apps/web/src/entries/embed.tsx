@@ -18,9 +18,11 @@ import {
 import {
   EMBED_UNSUPPORTED_RUN_MESSAGE_DE,
   EMBED_UNSUPPORTED_TESTS_MESSAGE_DE,
+  computeExpandedEmbedHeightPx,
   decodeEmbedHashState,
   defaultEmbedFileForModule,
   defaultEmbedFilePathForModule,
+  isCompactEmbedHeight,
   resolveEmbedModuleKind,
   resolveEmbedStageDemo,
   resolveEmbedViewMode,
@@ -101,9 +103,33 @@ function EmbedApp() {
   const [StageViewComp, setStageViewComp] = useState<ComponentType<StageViewportProps> | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadAttempt, setLoadAttempt] = useState<number>(0);
+  const [viewportHeight, setViewportHeight] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerHeight : 420,
+  );
+  const [isExpanded, setIsExpanded] = useState<boolean>(false);
+  const [codeCompactPane, setCodeCompactPane] = useState<"editor" | "result">("editor");
+  const [sqlExternalRunSeq, setSqlExternalRunSeq] = useState<number>(0);
+  const initialHeightRef = useRef<number>(
+    typeof window !== "undefined" && window.innerHeight > 0 ? window.innerHeight : 420,
+  );
+  const codeTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const savedSelectionRef = useRef<{ readonly start: number; readonly end: number }>({
+    start: 0,
+    end: 0,
+  });
   const parentOriginRef = useRef<string | null>(resolveAllowedParentOrigin());
   const filesRef = useRef(files);
   filesRef.current = files;
+
+  useEffect(() => {
+    const onResize = () => {
+      if (typeof window !== "undefined") {
+        setViewportHeight(window.innerHeight);
+      }
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   useEffect(() => {
     if (viewMode !== "sql" && viewMode !== "stage") {
@@ -141,12 +167,70 @@ function EmbedApp() {
     };
   }, [loadAttempt, viewMode]);
 
-  const postToHost = useCallback((message: EmbedFrameToHostMessage) => {
+  const postRawToHost = useCallback((message: Record<string, unknown>) => {
     const targetOrigin = parentOriginRef.current;
     if (targetOrigin === null || window.parent === window) {
       return;
     }
     window.parent.postMessage(message, targetOrigin);
+  }, []);
+
+  const postToHost = useCallback(
+    (message: EmbedFrameToHostMessage) => {
+      postRawToHost(message);
+    },
+    [postRawToHost],
+  );
+
+  const handleToggleExpand = useCallback(() => {
+    setIsExpanded((prev) => {
+      const next = !prev;
+      const targetHeight = next
+        ? computeExpandedEmbedHeightPx(
+            initialHeightRef.current,
+            typeof window !== "undefined" ? window.screen?.availHeight : undefined,
+          )
+        : initialHeightRef.current;
+      postToHost({
+        type: "oide:resize",
+        protocolVersion: EMBED_PROTOCOL_VERSION,
+        heightPx: targetHeight,
+      });
+      postRawToHost({
+        type: "oide:expand",
+        protocolVersion: EMBED_PROTOCOL_VERSION,
+        expanded: next,
+        heightPx: targetHeight,
+      });
+      return next;
+    });
+  }, [postRawToHost, postToHost]);
+
+  const handleReturnFocusToHost = useCallback(() => {
+    const active = document.activeElement;
+    if (active instanceof HTMLElement) {
+      active.blur();
+    }
+    postRawToHost({
+      type: "oide:focus-host",
+      protocolVersion: EMBED_PROTOCOL_VERSION,
+    });
+  }, [postRawToHost]);
+
+  const handleCodeBackToEditor = useCallback(() => {
+    setCodeCompactPane("editor");
+    const restore = () => {
+      const ta = codeTextareaRef.current;
+      if (ta !== null) {
+        ta.focus();
+        ta.setSelectionRange(savedSelectionRef.current.start, savedSelectionRef.current.end);
+      }
+    };
+    if (typeof requestAnimationFrame !== "undefined") {
+      requestAnimationFrame(restore);
+    } else {
+      restore();
+    }
   }, []);
 
   useEffect(() => {
@@ -221,22 +305,11 @@ function EmbedApp() {
         }
         case "oide:run": {
           if (viewMode === "sql") {
-            const sql = filesRef.current[0]?.content ?? "";
-            void executeEmbedSql({ sql, profile: "abitur-nrw" }).catch((err: unknown) => {
-              const message = err instanceof Error ? err.message : String(err);
-              postToHost({
-                type: "oide:run-complete",
-                protocolVersion: EMBED_PROTOCOL_VERSION,
-                status: "runtime_error",
-                executed: false,
-                stdout: "",
-                stderr: message,
-                diagnosticCount: 0,
-              });
-            });
+            setSqlExternalRunSeq((prev) => prev + 1);
             break;
           }
           setOutput(EMBED_UNSUPPORTED_RUN_MESSAGE_DE);
+          setCodeCompactPane("result");
           postToHost({
             type: "oide:run-complete",
             protocolVersion: EMBED_PROTOCOL_VERSION,
@@ -250,6 +323,7 @@ function EmbedApp() {
         }
         case "oide:run-tests": {
           setOutput(EMBED_UNSUPPORTED_TESTS_MESSAGE_DE);
+          setCodeCompactPane("result");
           postToHost({
             type: "oide:tests-complete",
             protocolVersion: EMBED_PROTOCOL_VERSION,
@@ -290,6 +364,54 @@ function EmbedApp() {
     path: defaultEmbedFilePathForModule(moduleKind),
     content: "",
   };
+  const isCompactHeight = isCompactEmbedHeight(viewportHeight);
+
+  const embedFrameBar = (
+    <div
+      role="toolbar"
+      aria-label="Einbettungs-Steuerung"
+      onKeyDown={(e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          handleReturnFocusToHost();
+        }
+      }}
+      style={{
+        display: "flex",
+        flexWrap: "wrap",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: "6px",
+        padding: "4px 8px",
+        borderBottom: "1px solid var(--oide-border)",
+        background: "var(--oide-surface-raised)",
+        fontSize: "12px",
+        flexShrink: 0,
+      }}
+    >
+      <span class="oide-code" style={{ color: "var(--oide-fg-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+        {viewMode === "stage" ? "Bühne" : activeFile.path}
+      </span>
+      <div style={{ display: "inline-flex", alignItems: "center", gap: "4px", flexWrap: "wrap" }}>
+        <button
+          type="button"
+          class={`oide-btn oide-btn--compact${isExpanded ? " oide-btn--primary" : ""}`}
+          aria-pressed={isExpanded}
+          onClick={handleToggleExpand}
+        >
+          {isExpanded ? "Verkleinern" : "Arbeitsfläche vergrößern"}
+        </button>
+        <button
+          type="button"
+          class="oide-btn oide-btn--compact"
+          title="Tastaturfokus zurück zur Lernseite geben (Escape)"
+          onClick={handleReturnFocusToHost}
+        >
+          Fokus zurück zur Seite
+        </button>
+      </div>
+    </div>
+  );
 
   if (viewMode === "stage") {
     return (
@@ -299,32 +421,37 @@ function EmbedApp() {
           display: "flex",
           flexDirection: "column",
           height: "100dvh",
+          minHeight: 0,
           background: "var(--oide-bg)",
           color: "var(--oide-fg)",
         }}
       >
-        {StageViewComp !== null ? (
-          <StageViewComp
-            initialDemo={initialStageDemo}
-            showDemoPicker={true}
-            ariaLabel="Eingebettete Grafik-Bühne"
-          />
-        ) : loadError !== null ? (
-          <div role="alert" style={{ padding: "16px", display: "flex", gap: "10px", alignItems: "center" }}>
-            <span>{loadError}</span>
-            <button
-              type="button"
-              class="oide-btn oide-btn--compact"
-              onClick={() => setLoadAttempt((prev) => prev + 1)}
-            >
-              Erneut versuchen
-            </button>
-          </div>
-        ) : (
-          <div role="status" aria-busy="true" style={{ padding: "16px", color: "var(--oide-fg-muted)" }}>
-            Grafik-Bühne wird geladen…
-          </div>
-        )}
+        {embedFrameBar}
+        <div style={{ flex: "1 1 auto", minHeight: 0, minWidth: 0 }}>
+          {StageViewComp !== null ? (
+            <StageViewComp
+              initialDemo={initialStageDemo}
+              showDemoPicker={true}
+              compactControls={isCompactHeight}
+              ariaLabel="Eingebettete Grafik-Bühne"
+            />
+          ) : loadError !== null ? (
+            <div role="alert" style={{ padding: "16px", display: "flex", gap: "10px", alignItems: "center" }}>
+              <span>{loadError}</span>
+              <button
+                type="button"
+                class="oide-btn oide-btn--compact"
+                onClick={() => setLoadAttempt((prev) => prev + 1)}
+              >
+                Erneut versuchen
+              </button>
+            </div>
+          ) : (
+            <div role="status" aria-busy="true" style={{ padding: "16px", color: "var(--oide-fg-muted)" }}>
+              Grafik-Bühne wird geladen…
+            </div>
+          )}
+        </div>
       </div>
     );
   }
@@ -337,47 +464,56 @@ function EmbedApp() {
           display: "flex",
           flexDirection: "column",
           height: "100dvh",
+          minHeight: 0,
           background: "var(--oide-bg)",
           color: "var(--oide-fg)",
         }}
       >
-        {SqlViewComp !== null ? (
-          <SqlViewComp
-            value={activeFile.content}
-            theme={theme}
-            autoLoadSchema={true}
-            onChange={(nextContent) => {
-              setFiles((prev) => [
-                { path: activeFile.path, content: nextContent },
-                ...prev.slice(1),
-              ]);
-              postToHost({
-                type: "oide:state-changed",
-                protocolVersion: EMBED_PROTOCOL_VERSION,
-                dirty: true,
-              });
-            }}
-            onExecute={executeEmbedSql}
-          />
-        ) : loadError !== null ? (
-          <div role="alert" style={{ padding: "16px", display: "flex", gap: "10px", alignItems: "center" }}>
-            <span>{loadError}</span>
-            <button
-              type="button"
-              class="oide-btn oide-btn--compact"
-              onClick={() => setLoadAttempt((prev) => prev + 1)}
-            >
-              Erneut versuchen
-            </button>
-          </div>
-        ) : (
-          <div role="status" aria-busy="true" style={{ padding: "16px", color: "var(--oide-fg-muted)" }}>
-            SQL-Werkstatt wird geladen…
-          </div>
-        )}
+        {embedFrameBar}
+        <div style={{ flex: "1 1 auto", minHeight: 0, minWidth: 0 }}>
+          {SqlViewComp !== null ? (
+            <SqlViewComp
+              value={activeFile.content}
+              theme={theme}
+              autoLoadSchema={true}
+              compactEmbed={isCompactHeight}
+              externalRunSeq={sqlExternalRunSeq}
+              onChange={(nextContent) => {
+                setFiles((prev) => [
+                  { path: activeFile.path, content: nextContent },
+                  ...prev.slice(1),
+                ]);
+                postToHost({
+                  type: "oide:state-changed",
+                  protocolVersion: EMBED_PROTOCOL_VERSION,
+                  dirty: true,
+                });
+              }}
+              onExecute={executeEmbedSql}
+            />
+          ) : loadError !== null ? (
+            <div role="alert" style={{ padding: "16px", display: "flex", gap: "10px", alignItems: "center" }}>
+              <span>{loadError}</span>
+              <button
+                type="button"
+                class="oide-btn oide-btn--compact"
+                onClick={() => setLoadAttempt((prev) => prev + 1)}
+              >
+                Erneut versuchen
+              </button>
+            </div>
+          ) : (
+            <div role="status" aria-busy="true" style={{ padding: "16px", color: "var(--oide-fg-muted)" }}>
+              SQL-Werkstatt wird geladen…
+            </div>
+          )}
+        </div>
       </div>
     );
   }
+
+  const showCodeEditor = !isCompactHeight || codeCompactPane === "editor";
+  const showCodeOutput = !isCompactHeight ? output.length > 0 : codeCompactPane === "result";
 
   return (
     <div
@@ -386,22 +522,56 @@ function EmbedApp() {
         display: "flex",
         flexDirection: "column",
         height: "100dvh",
+        minHeight: 0,
         background: "var(--oide-bg)",
         color: "var(--oide-fg)",
       }}
     >
+      {embedFrameBar}
       <header
         style={{
           display: "flex",
+          flexWrap: "wrap",
           alignItems: "center",
           justifyContent: "space-between",
-          gap: "8px",
-          padding: "6px 10px",
+          gap: "6px",
+          padding: "4px 8px",
           borderBottom: "1px solid var(--oide-border)",
           background: "var(--oide-surface)",
         }}
       >
-        <span class="oide-code">{activeFile.path}</span>
+        {isCompactHeight ? (
+          <div
+            role="tablist"
+            aria-label="Ansicht in kompakter Einbettung"
+            style={{ display: "inline-flex", gap: "4px" }}
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={codeCompactPane === "editor"}
+              aria-pressed={codeCompactPane === "editor"}
+              class={`oide-btn oide-btn--compact${codeCompactPane === "editor" ? " oide-btn--primary" : ""}`}
+              onClick={handleCodeBackToEditor}
+            >
+              Editor
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={codeCompactPane === "result"}
+              aria-pressed={codeCompactPane === "result"}
+              class={`oide-btn oide-btn--compact${codeCompactPane === "result" ? " oide-btn--primary" : ""}`}
+              onClick={() => setCodeCompactPane("result")}
+            >
+              Ergebnis
+            </button>
+          </div>
+        ) : (
+          <span style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
+            {EMBED_UNSUPPORTED_RUN_MESSAGE_DE}
+          </span>
+        )}
         <button
           type="button"
           class="oide-btn oide-btn--compact"
@@ -412,24 +582,23 @@ function EmbedApp() {
           ▶ Start (nur Werkbank)
         </button>
       </header>
-      <div
-        role="status"
-        style={{
-          padding: "6px 10px",
-          fontSize: "12px",
-          borderBottom: "1px solid var(--oide-border)",
-          background: "var(--oide-surface-raised)",
-          color: "var(--oide-fg-muted)",
-        }}
-      >
-        {EMBED_UNSUPPORTED_RUN_MESSAGE_DE}
-      </div>
       <textarea
+        ref={codeTextareaRef}
         aria-label="Eingebetteter Code-Editor"
         class="oide-code"
         value={activeFile.content}
+        onSelect={(event) => {
+          savedSelectionRef.current = {
+            start: event.currentTarget.selectionStart ?? 0,
+            end: event.currentTarget.selectionEnd ?? 0,
+          };
+        }}
         onInput={(event) => {
           const nextContent = event.currentTarget.value;
+          savedSelectionRef.current = {
+            start: event.currentTarget.selectionStart ?? nextContent.length,
+            end: event.currentTarget.selectionEnd ?? nextContent.length,
+          };
           setFiles((prev) => [
             { path: activeFile.path, content: nextContent },
             ...prev.slice(1),
@@ -441,8 +610,10 @@ function EmbedApp() {
           });
         }}
         style={{
+          display: showCodeEditor ? "block" : "none",
           flex: "1 1 auto",
           width: "100%",
+          minHeight: 0,
           padding: "10px",
           border: 0,
           resize: "none",
@@ -450,19 +621,35 @@ function EmbedApp() {
           color: "var(--oide-fg)",
         }}
       />
-      {output.length > 0 && (
-        <pre
-          class="oide-code"
+      {showCodeOutput ? (
+        <div
           style={{
-            margin: 0,
+            flex: isCompactHeight ? "1 1 auto" : "0 0 auto",
+            display: "flex",
+            flexDirection: "column",
+            gap: "6px",
             padding: "8px 10px",
             borderTop: "1px solid var(--oide-border)",
             background: "var(--oide-surface-raised)",
+            overflow: "auto",
           }}
         >
-          {output}
-        </pre>
-      )}
+          {isCompactHeight ? (
+            <div>
+              <button
+                type="button"
+                class="oide-btn oide-btn--compact"
+                onClick={handleCodeBackToEditor}
+              >
+                ← Zurück zum Code
+              </button>
+            </div>
+          ) : null}
+          <pre class="oide-code" style={{ margin: 0, whiteSpace: "pre-wrap" }}>
+            {output.length > 0 ? output : EMBED_UNSUPPORTED_RUN_MESSAGE_DE}
+          </pre>
+        </div>
+      ) : null}
     </div>
   );
 }

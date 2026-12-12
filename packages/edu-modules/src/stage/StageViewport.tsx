@@ -26,6 +26,7 @@ import {
   StopIcon,
 } from "@oide/ui";
 import { BUILTIN_STAGE_DEMOS, type StageDemoId } from "./demos.js";
+import { isCompactStageWidth } from "./stage-viewport-helpers.js";
 import { PixelSpriteEditor } from "../stage-tools/PixelSpriteEditor.js";
 import { GridLevelEditor } from "../stage-tools/GridLevelEditor.js";
 
@@ -42,6 +43,8 @@ export interface StageViewportProps {
   readonly seekSeq?: number;
   /** Called when the user clicks a drawn Turtle segment with a `SourceAnchor`. */
   readonly onSelectSourceAnchor?: (anchor: SourceAnchor) => void;
+  /** Force compact collapsible tools menu for tight embeds such as 360x320 (#130). */
+  readonly compactControls?: boolean;
   readonly ariaLabel?: string;
 }
 
@@ -178,13 +181,17 @@ export function StageViewport({
   initialDemo = "koch",
   seekSeq,
   onSelectSourceAnchor,
+  compactControls = false,
   ariaLabel = "Interaktive Grafik-Bühne",
 }: StageViewportProps) {
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<StageCanvas2DRenderer | null>(null);
 
   const [demoId, setDemoId] = useState<ExtendedStageDemoId>(initialDemo);
+  const [isNarrowContainer, setIsNarrowContainer] = useState<boolean>(false);
+  const [toolsMenuOpen, setToolsMenuOpen] = useState<boolean>(false);
   const [showGrid, setShowGrid] = useState<boolean>(true);
   const [showProtractor, setShowProtractor] = useState<boolean>(false);
   const [showGhostPath, setShowGhostPath] = useState<boolean>(true);
@@ -242,8 +249,9 @@ export function StageViewport({
 
     const rect = container.getBoundingClientRect();
     const cssWidth = Math.max(200, Math.floor(rect.width || 600));
-    const cssHeight = Math.max(180, Math.floor(rect.height || 360));
+    const cssHeight = Math.max(120, Math.floor(rect.height || 360));
     const dpr = clampDpr(typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1);
+    setIsNarrowContainer(isCompactStageWidth(rect.width || cssWidth));
 
     const renderer = new StageCanvas2DRenderer(canvas as unknown as CanvasLike, {
       cssWidth,
@@ -263,9 +271,11 @@ export function StageViewport({
               return;
             }
             const nextW = Math.max(120, Math.floor(entry.contentRect.width));
-            const nextH = Math.max(120, Math.floor(entry.contentRect.height));
+            const nextH = Math.max(100, Math.floor(entry.contentRect.height));
             const nextDpr = clampDpr(typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1);
             renderer.resize(nextW, nextH, nextDpr);
+            const nextNarrow = isCompactStageWidth(entry.contentRect.width);
+            setIsNarrowContainer((prev) => (prev === nextNarrow ? prev : nextNarrow));
           })
         : null;
 
@@ -435,162 +445,224 @@ export function StageViewport({
   const isPlotMode = stageMode === StageMode.Plot;
   const isSpriteMode = stageMode === StageMode.SpriteStage;
   const canExportSvg = isTurtleMode || isPlotMode;
+  const useCompactToolbar = compactControls || isNarrowContainer;
+  const compactTouchStyle = useCompactToolbar ? { minHeight: "44px" } : undefined;
+
+  const renderToolButtons = () => (
+    <>
+      {useDemoMode ? (
+        <>
+          <button
+            type="button"
+            class={`oide-btn oide-btn--compact${activeToolView === "stage" && customGridPackets === null && demoId === "sprite-2d" ? " oide-btn--primary" : ""}`}
+            style={compactTouchStyle}
+            onClick={() => {
+              setCustomGridPackets(null);
+              setActiveToolView("stage");
+              setDemoId("sprite-2d");
+              setToolsMenuOpen(false);
+            }}
+          >
+            2D-Sprite-Demo
+          </button>
+          <button
+            type="button"
+            class={`oide-btn oide-btn--compact${activeToolView === "stage" && customGridPackets === null && demoId === "plot-demo" ? " oide-btn--primary" : ""}`}
+            style={compactTouchStyle}
+            onClick={() => {
+              setCustomGridPackets(null);
+              setActiveToolView("stage");
+              setDemoId("plot-demo");
+              setToolsMenuOpen(false);
+            }}
+          >
+            Plot-Demo
+          </button>
+          <button
+            type="button"
+            class={`oide-btn oide-btn--compact${activeToolView === "pixel" ? " oide-btn--primary" : ""}`}
+            aria-pressed={activeToolView === "pixel"}
+            style={compactTouchStyle}
+            onClick={() => {
+              setActiveToolView((prev) => (prev === "pixel" ? "stage" : "pixel"));
+              setToolsMenuOpen(false);
+            }}
+          >
+            Pixel-Editor
+          </button>
+          <button
+            type="button"
+            class={`oide-btn oide-btn--compact${activeToolView === "grid-level" ? " oide-btn--primary" : ""}`}
+            aria-pressed={activeToolView === "grid-level"}
+            style={compactTouchStyle}
+            onClick={() => {
+              setActiveToolView((prev) => (prev === "grid-level" ? "stage" : "grid-level"));
+              setToolsMenuOpen(false);
+            }}
+          >
+            Level-Editor
+          </button>
+        </>
+      ) : null}
+
+      {isTurtleMode ? (
+        <>
+          <button
+            type="button"
+            class={`oide-btn oide-btn--compact${showGrid ? " oide-btn--primary" : ""}`}
+            aria-pressed={showGrid}
+            style={compactTouchStyle}
+            onClick={() => setShowGrid((prev) => !prev)}
+          >
+            Gitter
+          </button>
+          <button
+            type="button"
+            class={`oide-btn oide-btn--compact${showProtractor ? " oide-btn--primary" : ""}`}
+            aria-pressed={showProtractor}
+            style={compactTouchStyle}
+            onClick={() => setShowProtractor((prev) => !prev)}
+          >
+            Geodreieck
+          </button>
+          <button
+            type="button"
+            class={`oide-btn oide-btn--compact${showGhostPath ? " oide-btn--primary" : ""}`}
+            aria-pressed={showGhostPath}
+            style={compactTouchStyle}
+            onClick={() => setShowGhostPath((prev) => !prev)}
+          >
+            Geisterpfad
+          </button>
+        </>
+      ) : null}
+
+      {useDemoMode && isSpriteMode && demoId === "sprite-2d" ? (
+        <button
+          type="button"
+          class={`oide-btn oide-btn--compact${showSpriteHitboxes ? " oide-btn--primary" : ""}`}
+          aria-pressed={showSpriteHitboxes}
+          style={compactTouchStyle}
+          onClick={() => setShowSpriteHitboxes((prev) => !prev)}
+        >
+          Hitboxes
+        </button>
+      ) : null}
+
+      {canExportSvg ? (
+        <button
+          type="button"
+          class="oide-btn oide-btn--compact"
+          onClick={handleExportSvg}
+          style={useCompactToolbar ? compactTouchStyle : { marginLeft: "auto" }}
+        >
+          <DownloadIcon size={13} />
+          <span>SVG</span>
+        </button>
+      ) : null}
+    </>
+  );
 
   return (
     <div
+      ref={rootRef}
       style={{
         display: "flex",
         flexDirection: "column",
         height: "100%",
-        minHeight: "260px",
+        minHeight: 0,
+        minWidth: 0,
+        maxWidth: "100%",
         background: "var(--oide-surface)",
         color: "var(--oide-fg)",
       }}
     >
-      {/* Stage Toolbar — Clean Horizontal-Scrollable Single Row */}
+      {/* Stage Toolbar — collapses tools into a touch-friendly menu on narrow/compact embeds (#130) */}
       <div
         role="toolbar"
         aria-label="Bühnen-Werkzeugleiste"
         style={{
           display: "flex",
-          flexWrap: "nowrap",
+          flexWrap: useCompactToolbar ? "nowrap" : "nowrap",
           alignItems: "center",
           gap: "6px",
-          padding: "6px 10px",
+          padding: "6px 8px",
           borderBottom: "1px solid var(--oide-border)",
           background: "var(--oide-surface-raised)",
-          overflowX: "auto",
+          overflowX: useCompactToolbar ? "hidden" : "auto",
           minWidth: 0,
         }}
       >
         {useDemoMode ? (
-          <>
-            <select
-              aria-label="Bühnen-Demo auswählen"
-              class="oide-select"
-              style={{ height: "28px", fontSize: "12px", maxWidth: "180px" }}
-              value={demoId}
-              onChange={(e) => {
-                setCustomGridPackets(null);
-                setActiveToolView("stage");
-                setDemoId(e.currentTarget.value as ExtendedStageDemoId);
-              }}
-            >
-              {BUILTIN_STAGE_DEMOS.map((demo) => (
-                <option key={demo.id} value={demo.id}>
-                  {demo.labelDe}
-                </option>
-              ))}
-              <option value="sprite-2d">SpriteWorld: 2D-Orbit &amp; Kollision (Layer C)</option>
-              <option value="plot-demo">Plot: Okabe-Ito Multi-Series (Layer D)</option>
-            </select>
-            <button
-              type="button"
-              class={`oide-btn oide-btn--compact${activeToolView === "stage" && customGridPackets === null && demoId === "sprite-2d" ? " oide-btn--primary" : ""}`}
-              onClick={() => {
-                setCustomGridPackets(null);
-                setActiveToolView("stage");
-                setDemoId("sprite-2d");
-              }}
-            >
-              2D-Sprite-Demo
-            </button>
-            <button
-              type="button"
-              class={`oide-btn oide-btn--compact${activeToolView === "stage" && customGridPackets === null && demoId === "plot-demo" ? " oide-btn--primary" : ""}`}
-              onClick={() => {
-                setCustomGridPackets(null);
-                setActiveToolView("stage");
-                setDemoId("plot-demo");
-              }}
-            >
-              Plot-Demo
-            </button>
-            <button
-              type="button"
-              class={`oide-btn oide-btn--compact${activeToolView === "pixel" ? " oide-btn--primary" : ""}`}
-              aria-pressed={activeToolView === "pixel"}
-              onClick={() =>
-                setActiveToolView((prev) => (prev === "pixel" ? "stage" : "pixel"))
-              }
-            >
-              Pixel-Editor
-            </button>
-            <button
-              type="button"
-              class={`oide-btn oide-btn--compact${activeToolView === "grid-level" ? " oide-btn--primary" : ""}`}
-              aria-pressed={activeToolView === "grid-level"}
-              onClick={() =>
-                setActiveToolView((prev) => (prev === "grid-level" ? "stage" : "grid-level"))
-              }
-            >
-              Level-Editor
-            </button>
-          </>
+          <select
+            aria-label="Bühnen-Demo auswählen"
+            class="oide-select"
+            style={
+              useCompactToolbar
+                ? { flex: "1 1 0", minWidth: 0, minHeight: "44px", fontSize: "13px" }
+                : { height: "28px", fontSize: "12px", maxWidth: "180px" }
+            }
+            value={demoId}
+            onChange={(e) => {
+              setCustomGridPackets(null);
+              setActiveToolView("stage");
+              setDemoId(e.currentTarget.value as ExtendedStageDemoId);
+            }}
+          >
+            {BUILTIN_STAGE_DEMOS.map((demo) => (
+              <option key={demo.id} value={demo.id}>
+                {demo.labelDe}
+              </option>
+            ))}
+            <option value="sprite-2d">SpriteWorld: 2D-Orbit &amp; Kollision (Layer C)</option>
+            <option value="plot-demo">Plot: Okabe-Ito Multi-Series (Layer D)</option>
+          </select>
         ) : null}
 
-        {isTurtleMode ? (
-          <>
-            <button
-              type="button"
-              class={`oide-btn oide-btn--compact${showGrid ? " oide-btn--primary" : ""}`}
-              aria-pressed={showGrid}
-              onClick={() => setShowGrid((prev) => !prev)}
-            >
-              Gitter
-            </button>
-            <button
-              type="button"
-              class={`oide-btn oide-btn--compact${showProtractor ? " oide-btn--primary" : ""}`}
-              aria-pressed={showProtractor}
-              onClick={() => setShowProtractor((prev) => !prev)}
-            >
-              Geodreieck
-            </button>
-            <button
-              type="button"
-              class={`oide-btn oide-btn--compact${showGhostPath ? " oide-btn--primary" : ""}`}
-              aria-pressed={showGhostPath}
-              onClick={() => setShowGhostPath((prev) => !prev)}
-            >
-              Geisterpfad
-            </button>
-          </>
-        ) : null}
-
-        {useDemoMode && isSpriteMode && demoId === "sprite-2d" ? (
+        {useCompactToolbar ? (
           <button
             type="button"
-            class={`oide-btn oide-btn--compact${showSpriteHitboxes ? " oide-btn--primary" : ""}`}
-            aria-pressed={showSpriteHitboxes}
-            onClick={() => setShowSpriteHitboxes((prev) => !prev)}
+            class={`oide-btn oide-btn--compact${toolsMenuOpen ? " oide-btn--primary" : ""}`}
+            aria-expanded={toolsMenuOpen}
+            aria-controls="oide-stage-tools-menu"
+            style={{ minHeight: "44px", flexShrink: 0 }}
+            onClick={() => setToolsMenuOpen((prev) => !prev)}
           >
-            Hitboxes
+            {toolsMenuOpen ? "Werkzeuge ▲" : "Werkzeuge ▼"}
           </button>
-        ) : null}
-
-        {canExportSvg ? (
-          <button
-            type="button"
-            class="oide-btn oide-btn--compact"
-            onClick={handleExportSvg}
-            style={{ marginLeft: "auto" }}
-          >
-            <DownloadIcon size={13} />
-            <span>SVG</span>
-          </button>
-        ) : null}
+        ) : (
+          renderToolButtons()
+        )}
       </div>
+
+      {useCompactToolbar && toolsMenuOpen ? (
+        <div
+          id="oide-stage-tools-menu"
+          role="region"
+          aria-label="Bühnen-Werkzeuge"
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: "6px",
+            padding: "8px",
+            borderBottom: "1px solid var(--oide-border)",
+            background: "var(--oide-surface-raised)",
+          }}
+        >
+          {renderToolButtons()}
+        </div>
+      ) : null}
 
       {/* Integrated Stage Tools (Pixel/Sprite Editor & GridWorld Level Editor) */}
       {useDemoMode && activeToolView === "pixel" ? (
-        <div style={{ flex: "1 1 auto", minHeight: "240px", overflow: "auto" }}>
+        <div style={{ flex: "1 1 auto", minHeight: 0, overflow: "auto" }}>
           <PixelSpriteEditor />
         </div>
       ) : null}
 
       {useDemoMode && activeToolView === "grid-level" ? (
-        <div style={{ flex: "1 1 auto", minHeight: "240px", overflow: "auto" }}>
+        <div style={{ flex: "1 1 auto", minHeight: 0, overflow: "auto" }}>
           <GridLevelEditor
             {...(customGridLevel !== null ? { initialLevel: customGridLevel } : {})}
             onChange={setCustomGridLevel}
@@ -599,16 +671,17 @@ export function StageViewport({
         </div>
       ) : null}
 
-      {/* Responsive HiDPI Canvas Container (kept mounted for 0 DOM-reparenting) */}
+      {/* Responsive HiDPI Canvas Container (kept mounted for 0 DOM-reparenting; pan-y preserves outer page scroll #130) */}
       <div
         ref={containerRef}
         style={{
           display: activeToolView === "stage" ? "block" : "none",
           flex: "1 1 auto",
-          minHeight: "180px",
+          minHeight: "100px",
           position: "relative",
           overflow: "hidden",
           background: "#0f172a",
+          touchAction: "pan-y",
         }}
       >
         <canvas
@@ -620,40 +693,44 @@ export function StageViewport({
             width: "100%",
             height: "100%",
             cursor: isTurtleMode ? "crosshair" : "default",
+            touchAction: "pan-y",
           }}
         />
       </div>
 
-      {/* Time-Travel Scrubber Footer */}
+      {/* Time-Travel Scrubber Footer — wraps cleanly so step counter never clips right on 360px (#130) */}
       <div
         role="toolbar"
         aria-label="Zeitachsen-Steuerung"
         style={{
           display: activeToolView === "stage" ? "flex" : "none",
-          flexWrap: "nowrap",
+          flexWrap: useCompactToolbar ? "wrap" : "nowrap",
           alignItems: "center",
           gap: "6px",
-          padding: "6px 10px",
+          padding: "6px 8px",
           borderTop: "1px solid var(--oide-border)",
           background: "var(--oide-surface-raised)",
           fontSize: "12px",
-          overflowX: "auto",
+          overflowX: useCompactToolbar ? "hidden" : "auto",
+          minWidth: 0,
         }}
       >
         <button
           type="button"
           class="oide-btn oide-btn--compact oide-btn--primary"
           disabled={maxSeq === 0}
+          style={compactTouchStyle}
           onClick={handleTogglePlay}
         >
           {isPlaying ? <StopIcon size={12} /> : <PlayIcon size={12} />}
-          <span>{isPlaying ? "Pause" : "Abspielen"}</span>
+          <span>{isPlaying ? "Pause" : useCompactToolbar ? "Start" : "Abspielen"}</span>
         </button>
         <button
           type="button"
           class="oide-btn oide-btn--compact oide-btn--icon"
           aria-label="Ein Schritt zurück"
           disabled={currentSeq <= 0}
+          style={useCompactToolbar ? { minHeight: "44px", minWidth: "44px" } : undefined}
           onClick={() => {
             setIsPlaying(false);
             seekTo(currentSeq - 1);
@@ -666,6 +743,7 @@ export function StageViewport({
           class="oide-btn oide-btn--compact oide-btn--icon"
           aria-label="Ein Schritt vor"
           disabled={currentSeq >= maxSeq}
+          style={useCompactToolbar ? { minHeight: "44px", minWidth: "44px" } : undefined}
           onClick={() => {
             setIsPlaying(false);
             seekTo(currentSeq + 1);
@@ -685,10 +763,17 @@ export function StageViewport({
             setIsPlaying(false);
             seekTo(Number(e.currentTarget.value));
           }}
-          style={{ flex: "1 1 100px", minWidth: "80px" }}
+          style={{ flex: "1 1 72px", minWidth: "60px" }}
         />
 
-        <span class="oide-code" style={{ whiteSpace: "nowrap", color: "var(--oide-fg-muted)" }}>
+        <span
+          class="oide-code"
+          style={{
+            whiteSpace: "nowrap",
+            color: "var(--oide-fg-muted)",
+            fontVariantNumeric: "tabular-nums",
+          }}
+        >
           {currentSeq} / {maxSeq}
         </span>
 

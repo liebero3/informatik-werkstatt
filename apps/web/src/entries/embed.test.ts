@@ -3,9 +3,11 @@ import type { EmbedFrameToHostMessage } from "@oide/contracts/embed-protocol";
 import {
   EMBED_UNSUPPORTED_RUN_MESSAGE_DE,
   EMBED_UNSUPPORTED_TESTS_MESSAGE_DE,
+  computeExpandedEmbedHeightPx,
   decodeEmbedHashState,
   defaultEmbedFileForModule,
   defaultEmbedFilePathForModule,
+  isCompactEmbedHeight,
   resolveEmbedModuleKind,
   resolveEmbedStageDemo,
   resolveEmbedViewMode,
@@ -99,5 +101,19 @@ describe("Zone-3 embed-helpers (#109 honest embed & accurate filenames)", () => 
     expect(unsupportedTests.totalCount).toBe(0);
     expect(unsupportedTests.status).toBe("unsupported");
     expect(unsupportedTests.executed).toBe(false);
+  });
+
+  it("detects compact embed heights (320px, 420px) and computes safe expanded heights (#130)", () => {
+    expect(isCompactEmbedHeight(320)).toBe(true);
+    expect(isCompactEmbedHeight(420)).toBe(true);
+    expect(isCompactEmbedHeight(460)).toBe(true);
+    expect(isCompactEmbedHeight(461)).toBe(false);
+    expect(isCompactEmbedHeight(680)).toBe(false);
+    expect(isCompactEmbedHeight(0)).toBe(false);
+
+    expect(computeExpandedEmbedHeightPx(320, 900)).toBe(702);
+    expect(computeExpandedEmbedHeightPx(420, 600)).toBe(660);
+    expect(computeExpandedEmbedHeightPx(320, 2000)).toBe(960);
+    expect(computeExpandedEmbedHeightPx(320)).toBe(680);
   });
 });
