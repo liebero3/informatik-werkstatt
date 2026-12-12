@@ -171,6 +171,40 @@ export function diagCyclicInheritance(
   });
 }
 
+export function diagCannotExtendFinal(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  className: string,
+  superClassName: string,
+  superKind: "record" | "enum" | "final",
+  nodeId?: number,
+): Diagnostic {
+  const kindDesc =
+    superKind === "record"
+      ? `Der Record '${superClassName}' ist implizit final`
+      : superKind === "enum"
+        ? `Das Enum '${superClassName}' ist implizit final`
+        : `Die Klasse '${superClassName}' ist als final deklariert`;
+  return createSemanticDiagnostic({
+    code: "J211",
+    category: "OVERRIDE_CONTRACT",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Klasse '${className}' kann nicht von '${superClassName}' erben.`,
+    message: `${kindDesc} und darf nicht durch '${className}' erweitert werden.`,
+    explanationMarkdown:
+      superKind === "record"
+        ? "Java-Records (`record`) sind immer implizit `final` und können nicht als Oberklasse verwendet werden."
+        : superKind === "enum"
+          ? "Java-Enums (`enum`) sind implizit `final` und können nicht erweitert werden."
+          : "Klassen mit dem Modifizierer `final` dürfen keine Unterklassen haben.",
+    jlsRef: superKind === "record" ? "JLS §8.10" : superKind === "enum" ? "JLS §8.9" : "JLS §8.1.1.2",
+  });
+}
+
 export function diagMissingReturn(
   uri: FileUri,
   span: TextSpan,
