@@ -1,0 +1,834 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { SESSION_COOKIE_NAME } from "@oide/contracts";
+import { createApp, type BackendApp } from "../app.js";
+import { loadConfigFromEnv } from "../config.js";
+import { sha256Hex } from "../auth/session-service.js";
+import {
+  decodeSubmissionId,
+  encodeSubmissionId,
+  hashClientIp,
+} from "../agent/submission-token.js";
+
+function createTestBackend(): { readonly backend: BackendApp; readonly dir: string } {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "oide-agent-test-"));
+  const config = loadConfigFromEnv({
+    OIDE_DATA_DIR: dir,
+    OIDE_IDE_HOST: "ide.test.local",
+    OIDE_EMBED_HOST: "embed.test.local",
+    OIDE_SANDBOX_HOST: "sandbox.test.local",
+    OIDE_AGENT_TOKEN_MASTER_KEY: "test-agent-master-key-256bit-secret-value",
+    OIDE_DEV_AUTH_ENABLED: "true",
+    OIDE_LOG_LEVEL: "silent",
+  });
+  return { backend: createApp(config), dir };
+}
+
+function seedTeacherAndCourse(backend: BackendApp): {
+  readonly schoolId: number;
+  readonly teacherId: number;
+  readonly teacherBearer: string;
+  readonly teacherCookie: string;
+  readonly teacherCsrf: string;
+  readonly courseId: number;
+  readonly assignmentId: number;
+} {
+  const schoolId = backend.sessionService.ensureDefaultSchool();
+  const teacherId = backend.dbManager.writeTx((db) => {
+    const res = db
+      .prepare(
+        `INSERT INTO users (school_id, username, display_name, first_name, last_name, email, school_role)
+         VALUES (?, 'frau.lehrerin', 'Frau Lehrerin', 'Sabine', 'Lehrerin', 'lehrerin@schule.de', 'teacher')`,
+      )
+      .run(schoolId);
+    return Number(res.lastInsertRowid);
+  });
+
+  const session = backend.sessionService.createSession({
+    userId: teacherId,
+    authMethod: "oidc",
+    deviceKind: "web",
+    sharedDevice: false,
+  });
+
+  const { courseId, assignmentId } = backend.dbManager.writeTx((db) => {
+    const cRes = db
+      .prepare(
+        `INSERT INTO courses (school_id, slug, title, school_year, grade_band)
+         VALUES (?, '2026-27/if-q1-gk1', 'Q1 Informatik', '2026/27', 'sek2')`,
+      )
+      .run(schoolId);
+    const cId = Number(cRes.lastInsertRowid);
+
+    db.prepare(
+      `INSERT INTO course_memberships (course_id, user_id, role, source)
+       VALUES (?, ?, 'teacher', 'manual')`,
+    ).run(cId, teacherId);
+
+    const aRes = db
+      .prepare(
+        `INSERT INTO assignments (school_id, course_id, slug, title, kind, layer, preset, created_by)
+         VALUES (?, ?, 'q1-lds/b2-queue/warteschlange', 'Warteschlange', 'java', 'core', 'practice', ?)`,
+      )
+      .run(schoolId, cId, teacherId);
+
+    return { courseId: cId, assignmentId: Number(aRes.lastInsertRowid) };
+  });
+
+  return {
+    schoolId,
+    teacherId,
+    teacherBearer: session.accessToken,
+    teacherCookie: `${SESSION_COOKIE_NAME}=${session.accessToken}`,
+    teacherCsrf: session.csrfToken,
+    courseId,
+    assignmentId,
+  };
+}
+
+function seedStudentSubmission(
+  backend: BackendApp,
+  opts: {
+    readonly schoolId: number;
+    readonly courseId: number;
+    readonly assignmentId: number;
+    readonly username: string;
+    readonly displayName: string;
+    readonly email: string;
+    readonly code: string;
+    readonly showcaseOptOut?: boolean;
+  },
+): { readonly userId: number; readonly workspaceId: number; readonly fileId: number } {
+  return backend.dbManager.writeTx((db) => {
+    const uRes = db
+      .prepare(
+        `INSERT INTO users (school_id, username, display_name, first_name, last_name, email, school_role)
+         VALUES (?, ?, ?, ?, 'Nachname', ?, 'student')`,
+      )
+      .run(
+        opts.schoolId,
+        opts.username,
+        opts.displayName,
+        opts.displayName.split(" ")[0] ?? opts.username,
+        opts.email,
+      );
+    const userId = Number(uRes.lastInsertRowid);
+
+    db.prepare(
+      `INSERT INTO course_memberships (course_id, user_id, role, source)
+       VALUES (?, ?, 'student', 'manual')`,
+    ).run(opts.courseId, userId);
+
+    const wsRes = db
+      .prepare(
+        `INSERT INTO workspaces (owner_id, course_id, assignment_id, kind, name, showcase_opt_out)
+         VALUES (?, ?, ?, 'java', 'Abgabe', ?)`,
+      )
+      .run(
+        userId,
+        opts.courseId,
+        opts.assignmentId,
+        opts.showcaseOptOut === true ? 1 : 0,
+      );
+    const workspaceId = Number(wsRes.lastInsertRowid);
+
+    const fRes = db
+      .prepare(
+        `INSERT INTO workspace_files (workspace_id, path, name, content_text, content_sha256, size_bytes)
+         VALUES (?, 'Main.java', 'Main.java', ?, ?, ?)`,
+      )
+      .run(
+        workspaceId,
+        opts.code,
+        sha256Hex(opts.code),
+        Buffer.byteLength(opts.code, "utf8"),
+      );
+
+    return { userId, workspaceId, fileId: Number(fRes.lastInsertRowid) };
+  });
+}
+
+describe("Agent-API 2.0 (/api/v2/agent/*) & Security Invariants", () => {
+  const openApps: BackendApp[] = [];
+  const cleanupDirs: string[] = [];
+
+  afterEach(async () => {
+    while (openApps.length > 0) {
+      await openApps.pop()!.close();
+    }
+    while (cleanupDirs.length > 0) {
+      rmSync(cleanupDirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces deterministic, authenticated, uncorrelatable sub_... submission tokens with zero DB table", () => {
+    const masterKey = "master-secret-key";
+    const salt1 = "11".repeat(32);
+    const salt2 = "22".repeat(32);
+
+    const subA1 = encodeSubmissionId(masterKey, salt1, "kidAAAAAAAAA", 10, 42);
+    const subA1Repeat = encodeSubmissionId(masterKey, salt1, "kidAAAAAAAAA", 10, 42);
+    const subDiffAssignment = encodeSubmissionId(masterKey, salt1, "kidAAAAAAAAA", 11, 42);
+    const subDiffKey = encodeSubmissionId(masterKey, salt2, "kidBBBBBBBBB", 10, 42);
+
+    expect(subA1.startsWith("sub_")).toBe(true);
+    expect(subA1).toBe(subA1Repeat);
+    expect(subA1).not.toBe(subDiffAssignment);
+    expect(subA1).not.toBe(subDiffKey);
+
+    expect(decodeSubmissionId(masterKey, salt1, "kidAAAAAAAAA", 10, subA1)).toBe(42);
+    // Cross-assignment replay fails authentication.
+    expect(decodeSubmissionId(masterKey, salt1, "kidAAAAAAAAA", 11, subA1)).toBeNull();
+    // Cross-key replay fails authentication.
+    expect(decodeSubmissionId(masterKey, salt2, "kidBBBBBBBBB", 10, subA1)).toBeNull();
+    // Tampered token fails authentication.
+    const tampered =
+      subA1.slice(0, -2) + (subA1.endsWith("AA") ? "BB" : "AA");
+    expect(decodeSubmissionId(masterKey, salt1, "kidAAAAAAAAA", 10, tampered)).toBeNull();
+
+    // Daily salted IP hash changes across dates and never leaks raw IP.
+    const ipHashDay1 = hashClientIp(masterKey, "192.168.10.42", "2026-12-12T10:00:00Z");
+    const ipHashDay2 = hashClientIp(masterKey, "192.168.10.42", "2026-12-13T10:00:00Z");
+    expect(ipHashDay1).toMatch(/^[0-9a-f]{64}$/);
+    expect(ipHashDay1).not.toContain("192.168");
+    expect(ipHashDay1).not.toBe(ipHashDay2);
+  });
+
+  it("enforces auth: 'agent-only' (rejects cookies & oides_, sets no-store, logs zero-PII audit)", async () => {
+    const { backend, dir } = createTestBackend();
+    openApps.push(backend);
+    cleanupDirs.push(dir);
+    await backend.app.ready();
+
+    const env = seedTeacherAndCourse(backend);
+
+    // Create agent key via teacher cockpit route.
+    const createRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/cockpit/agent-keys",
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${env.teacherBearer}`,
+      },
+      payload: {
+        name: "m5-interactive",
+        profile: "interactive-mcp",
+        scopes: ["submissions:read", "hints:draft"],
+        expiresInDays: 30,
+      },
+    });
+    expect(createRes.statusCode).toBe(201);
+    const created = createRes.json() as {
+      keyId: string;
+      publicId: string;
+      token: string;
+    };
+    expect(created.token).toMatch(/^oidea2_[A-Za-z0-9_-]{12}_[A-Za-z0-9_-]{43}$/);
+
+    // 1. Reject session cookie on /api/v2/agent/me.
+    const cookieRes = await backend.app.inject({
+      method: "GET",
+      url: "/api/v2/agent/me",
+      headers: {
+        host: "ide.test.local",
+        cookie: env.teacherCookie,
+      },
+    });
+    expect(cookieRes.statusCode).toBe(401);
+    expect(cookieRes.headers["cache-control"]).toBe("no-store");
+
+    // 2. Reject oides_ user Bearer token on /api/v2/agent/me.
+    const userBearerRes = await backend.app.inject({
+      method: "GET",
+      url: "/api/v2/agent/me",
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${env.teacherBearer}`,
+      },
+    });
+    expect(userBearerRes.statusCode).toBe(401);
+
+    // 3. ZoneFirewall: /api/v2/agent/me on embed host returns 404.
+    const embedRes = await backend.app.inject({
+      method: "GET",
+      url: "/api/v2/agent/me",
+      headers: {
+        host: "embed.test.local",
+        authorization: `Bearer ${created.token}`,
+      },
+    });
+    expect(embedRes.statusCode).toBe(404);
+
+    // 4. Valid oidea2_ token succeeds with Cache-Control: no-store and writes audit log.
+    const meRes = await backend.app.inject({
+      method: "GET",
+      url: "/api/v2/agent/me",
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${created.token}`,
+      },
+    });
+    expect(meRes.statusCode).toBe(200);
+    expect(meRes.headers["cache-control"]).toBe("no-store");
+    expect(meRes.headers["x-oide-key-rotated"]).toBeUndefined();
+    const meBody = meRes.json() as {
+      keyId: string;
+      keyPublicId: string;
+      scopes: string[];
+      profile: string;
+    };
+    expect(meBody.keyId).toBe(created.publicId);
+    expect(meBody.keyPublicId).toBe(created.publicId);
+    expect(meBody.scopes).toEqual(["submissions:read", "hints:draft"]);
+
+    const auditRows = backend.dbManager.read((db) =>
+      db
+        .prepare("SELECT * FROM agent_audit_log WHERE key_public_id = ?")
+        .all(created.publicId),
+    ) as Array<{
+      key_public_id: string;
+      route_pattern: string;
+      status_code: number;
+      client_ip_hash: string;
+    }>;
+    expect(auditRows).toHaveLength(1);
+    expect(auditRows[0]!.route_pattern).toBe("/api/v2/agent/me");
+    expect(auditRows[0]!.status_code).toBe(200);
+    expect(auditRows[0]!.client_ip_hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(auditRows[0]!.client_ip_hash).not.toContain("127.0.0.1");
+  });
+
+  it("supports 24h zero-downtime key rotation with X-Oide-Key-Rotated header, grace expiry, and immediate revocation", async () => {
+    const { backend, dir } = createTestBackend();
+    openApps.push(backend);
+    cleanupDirs.push(dir);
+    await backend.app.ready();
+
+    const env = seedTeacherAndCourse(backend);
+
+    const createRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/cockpit/agent-keys",
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${env.teacherBearer}`,
+      },
+      payload: {
+        name: "nightly-rotator",
+        profile: "nightly-daemon",
+        scopes: ["submissions:read"],
+        expiresInDays: 60,
+      },
+    });
+    expect(createRes.statusCode).toBe(201);
+    const created = createRes.json() as { publicId: string; token: string };
+
+    // Rotate key.
+    const rotateRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/cockpit/agent-keys/${created.publicId}/rotate`,
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${env.teacherBearer}`,
+      },
+      payload: { graceHours: 24 },
+    });
+    expect(rotateRes.statusCode).toBe(200);
+    const rotated = rotateRes.json() as { token: string; rotatedGraceUntil: string };
+    expect(rotated.token).not.toBe(created.token);
+
+    // Old secret still works during grace window and emits X-Oide-Key-Rotated: true.
+    const oldKeyRes = await backend.app.inject({
+      method: "GET",
+      url: "/api/v2/agent/me",
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${created.token}`,
+      },
+    });
+    expect(oldKeyRes.statusCode).toBe(200);
+    expect(oldKeyRes.headers["x-oide-key-rotated"]).toBe("true");
+
+    // New secret works cleanly without X-Oide-Key-Rotated.
+    const newKeyRes = await backend.app.inject({
+      method: "GET",
+      url: "/api/v2/agent/me",
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${rotated.token}`,
+      },
+    });
+    expect(newKeyRes.statusCode).toBe(200);
+    expect(newKeyRes.headers["x-oide-key-rotated"]).toBeUndefined();
+
+    // Expire grace period in DB -> old secret immediately rejected, new secret still works.
+    backend.dbManager.writeTx((db) => {
+      db.prepare(
+        "UPDATE agent_keys SET prev_grace_until = '2020-01-01T00:00:00.000Z' WHERE public_id = ?",
+      ).run(created.publicId);
+    });
+    const expiredOldRes = await backend.app.inject({
+      method: "GET",
+      url: "/api/v2/agent/me",
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${created.token}`,
+      },
+    });
+    expect(expiredOldRes.statusCode).toBe(401);
+
+    // Immediate revocation invalidates the new secret as well.
+    const revokeRes = await backend.app.inject({
+      method: "DELETE",
+      url: `/api/v2/cockpit/agent-keys/${created.publicId}`,
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${env.teacherBearer}`,
+      },
+    });
+    expect(revokeRes.statusCode).toBe(204);
+
+    const afterRevokeRes = await backend.app.inject({
+      method: "GET",
+      url: "/api/v2/agent/me",
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${rotated.token}`,
+      },
+    });
+    expect(afterRevokeRes.statusCode).toBe(401);
+  });
+
+  it("enforces zero PII, Untrusted framing, hard '// nicht zeigen' plenum opt-out, and safe hints:draft default", async () => {
+    const { backend, dir } = createTestBackend();
+    openApps.push(backend);
+    cleanupDirs.push(dir);
+    await backend.app.ready();
+
+    const env = seedTeacherAndCourse(backend);
+    seedStudentSubmission(backend, {
+      schoolId: env.schoolId,
+      courseId: env.courseId,
+      assignmentId: env.assignmentId,
+      username: "max.mustermann",
+      displayName: "Max Mustermann",
+      email: "max.mustermann@schule.de",
+      code: "class Main { void run() { /* ok */ } }",
+      showcaseOptOut: false,
+    });
+    seedStudentSubmission(backend, {
+      schoolId: env.schoolId,
+      courseId: env.courseId,
+      assignmentId: env.assignmentId,
+      username: "erika.secret",
+      displayName: "Erika Geheim",
+      email: "erika.geheim@schule.de",
+      code: "// nicht zeigen\nclass Main { void run() { /* private */ } }",
+      showcaseOptOut: true,
+    });
+
+    const key = backend.agentAuthService.createAgentKey({
+      ownerUserId: env.teacherId,
+      schoolId: env.schoolId,
+      name: "prep-agent",
+      profile: "nightly-daemon",
+      scopes: ["submissions:read", "hints:draft", "plenum:draft"],
+      expiresInDays: 30,
+    });
+
+    // Review purpose returns both submissions, wrapped in Untrusted, with ZERO student PII.
+    const reviewRes = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/agent/assignments/${env.assignmentId}/submissions`,
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${key.token}`,
+      },
+    });
+    expect(reviewRes.statusCode).toBe(200);
+    const rawReviewText = reviewRes.body;
+    expect(rawReviewText).not.toContain("Max Mustermann");
+    expect(rawReviewText).not.toContain("max.mustermann");
+    expect(rawReviewText).not.toContain("Erika Geheim");
+    expect(rawReviewText).not.toContain("erika.geheim@schule.de");
+
+    const reviewBody = reviewRes.json() as {
+      omittedByOptOut: number;
+      submissions: Array<{
+        submissionId: string;
+        showcaseOptOut: boolean;
+        files: Array<{ path: string; content: { untrusted: string } }>;
+      }>;
+    };
+    expect(reviewBody.omittedByOptOut).toBe(0);
+    expect(reviewBody.submissions).toHaveLength(2);
+    const normalSub = reviewBody.submissions.find((s) => !s.showcaseOptOut)!;
+    const optOutSub = reviewBody.submissions.find((s) => s.showcaseOptOut)!;
+    expect(normalSub.files[0]!.content).toEqual({
+      untrusted: "class Main { void run() { /* ok */ } }",
+    });
+
+    // Plenum purpose strips opted-out workspace server-side and reports omittedByOptOut: 1.
+    const plenumListRes = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/agent/assignments/${env.assignmentId}/submissions?purpose=plenum`,
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${key.token}`,
+      },
+    });
+    expect(plenumListRes.statusCode).toBe(200);
+    const plenumListBody = plenumListRes.json() as {
+      omittedByOptOut: number;
+      submissions: Array<{ submissionId: string }>;
+    };
+    expect(plenumListBody.omittedByOptOut).toBe(1);
+    expect(plenumListBody.submissions).toHaveLength(1);
+    expect(plenumListBody.submissions[0]!.submissionId).toBe(normalSub.submissionId);
+
+    // POST /plenum-drafts referencing opted-out submissionId -> hard 403 opt_out_enforced!
+    const blockedDraftRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/agent/assignments/${env.assignmentId}/plenum-drafts`,
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${key.token}`,
+      },
+      payload: {
+        modelLabel: "local-qwen-32b",
+        summaryMd: "## Plenum",
+        selectedSubmissionIds: [normalSub.submissionId, optOutSub.submissionId],
+      },
+    });
+    expect(blockedDraftRes.statusCode).toBe(403);
+    expect(blockedDraftRes.json()).toMatchObject({ code: "opt_out_enforced" });
+
+    // POST /plenum-drafts with only non-opted-out submissionId -> 201 draft stored.
+    const okDraftRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/agent/assignments/${env.assignmentId}/plenum-drafts`,
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${key.token}`,
+      },
+      payload: {
+        modelLabel: "local-qwen-32b",
+        summaryMd: "## Plenum",
+        guideQuestion: "Welcher Guard verhindert NPE?",
+        selectedSubmissionIds: [normalSub.submissionId],
+        cards: [
+          {
+            submissionId: normalSub.submissionId,
+            anonymousLabel: "Lösung A",
+          },
+        ],
+      },
+    });
+    expect(okDraftRes.statusCode).toBe(201);
+    expect(okDraftRes.json()).toMatchObject({ status: "draft" });
+
+    // Hints: safe default visibility = 'draft'.
+    const draftHintRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/agent/assignments/${env.assignmentId}/hints`,
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${key.token}`,
+      },
+      payload: {
+        hints: [
+          {
+            submissionId: normalSub.submissionId,
+            targetRef: {
+              kind: "text_range",
+              filePath: "Main.java",
+              startLine: 1,
+              startCol: 1,
+              endLine: 1,
+              endCol: 10,
+            },
+            body: "Prüfe den leeren Zustand der Warteschlange.",
+          },
+        ],
+      },
+    });
+    expect(draftHintRes.statusCode).toBe(201);
+    expect(draftHintRes.json()).toMatchObject({
+      created: [{ visibility: "draft", submissionId: normalSub.submissionId }],
+    });
+
+    // Requesting student_visible without hints:publish -> hard 403 insufficient_scope.
+    const publishBlockedRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/agent/assignments/${env.assignmentId}/hints`,
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${key.token}`,
+      },
+      payload: {
+        hints: [
+          {
+            submissionId: normalSub.submissionId,
+            targetRef: { kind: "workspace_root" },
+            visibility: "student_visible",
+            body: "Should be rejected without hints:publish",
+          },
+        ],
+      },
+    });
+    expect(publishBlockedRes.statusCode).toBe(403);
+    expect(publishBlockedRes.json()).toMatchObject({ code: "insufficient_scope" });
+  });
+
+  it("enforces Hard Exam Firewall (404 on active exam) and k-anonymity (k >= 5) on analytics", async () => {
+    const { backend, dir } = createTestBackend();
+    openApps.push(backend);
+    cleanupDirs.push(dir);
+    await backend.app.ready();
+
+    const env = seedTeacherAndCourse(backend);
+    const key = backend.agentAuthService.createAgentKey({
+      ownerUserId: env.teacherId,
+      schoolId: env.schoolId,
+      name: "analytics-agent",
+      profile: "nightly-daemon",
+      scopes: ["submissions:read", "analytics:read"],
+      expiresInDays: 30,
+    });
+
+    // Seed 4 students -> k < 5 -> 403 insufficient_cohort_size.
+    for (let i = 1; i <= 4; i += 1) {
+      seedStudentSubmission(backend, {
+        schoolId: env.schoolId,
+        courseId: env.courseId,
+        assignmentId: env.assignmentId,
+        username: `student.${i}`,
+        displayName: `Student ${i}`,
+        email: `s${i}@schule.de`,
+        code: `class Main { int x = ${i}; }`,
+      });
+    }
+
+    const underKRes = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/agent/assignments/${env.assignmentId}/analytics`,
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${key.token}`,
+      },
+    });
+    expect(underKRes.statusCode).toBe(403);
+    expect(underKRes.json()).toMatchObject({ code: "insufficient_cohort_size" });
+
+    // Add 5th student -> k == 5 -> 200 OK.
+    seedStudentSubmission(backend, {
+      schoolId: env.schoolId,
+      courseId: env.courseId,
+      assignmentId: env.assignmentId,
+      username: "student.5",
+      displayName: "Student 5",
+      email: "s5@schule.de",
+      code: "class Main { int x = 5; }",
+    });
+
+    const atKRes = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/agent/assignments/${env.assignmentId}/analytics`,
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${key.token}`,
+      },
+    });
+    expect(atKRes.statusCode).toBe(200);
+    expect(atKRes.json()).toMatchObject({
+      cohortSize: 5,
+      kAnonymityThreshold: 5,
+      submissionCount: 5,
+    });
+
+    // Link an active (running) exam to a new assignment -> Hard Exam Firewall returns 404.
+    const examAssignmentId = backend.dbManager.writeTx((db) => {
+      const aRes = db
+        .prepare(
+          `INSERT INTO assignments (school_id, course_id, slug, title, kind, layer, preset, created_by)
+           VALUES (?, ?, 'q1-lds/exam/klausur-1', 'Klausur 1', 'java', 'exam', 'exam', ?)`,
+        )
+        .run(env.schoolId, env.courseId, env.teacherId);
+      const aId = Number(aRes.lastInsertRowid);
+      db.prepare(
+        `INSERT INTO exams (school_id, course_id, assignment_id, title, kind, exam_mode, state, duration_minutes, created_by)
+         VALUES (?, ?, ?, 'Klausur 1', 'java', 'klausur', 'running', 90, ?)`,
+      ).run(env.schoolId, env.courseId, aId, env.teacherId);
+      return aId;
+    });
+
+    const examSubRes = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/agent/assignments/${examAssignmentId}/submissions`,
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${key.token}`,
+      },
+    });
+    expect(examSubRes.statusCode).toBe(404);
+
+    const examAnalyticsRes = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/agent/assignments/${examAssignmentId}/analytics`,
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${key.token}`,
+      },
+    });
+    expect(examAnalyticsRes.statusCode).toBe(404);
+  });
+
+  it("enforces hard exam_quarantine filter on /api/v2/agent/bug-reports and wraps ReproBundleV1 in Untrusted", async () => {
+    const { backend, dir } = createTestBackend();
+    openApps.push(backend);
+    cleanupDirs.push(dir);
+    await backend.app.ready();
+
+    const env = seedTeacherAndCourse(backend);
+    const key = backend.agentAuthService.createAgentKey({
+      ownerUserId: env.teacherId,
+      schoolId: env.schoolId,
+      name: "bug-triage-bot",
+      profile: "bug-triage",
+      scopes: ["bugs:read", "bugs:triage"],
+      expiresInDays: 30,
+    });
+
+    const baseEnv = {
+      zone: "ide",
+      moduleKind: "java",
+      uiProfile: "sek2",
+      deviceKind: "web",
+      osFamily: "Linux",
+      browserFamily: "Firefox",
+      viewportWidth: 1280,
+      viewportHeight: 800,
+      appBuildSha: "abc1234",
+    };
+    const baseBundle = {
+      schemaVersion: 1,
+      moduleKind: "java",
+      files: [{ path: "Main.java", content: "class Main { int x = 1; }" }],
+      diagnostics: [],
+    };
+
+    // File 1 normal bug report.
+    const normalRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/bug-reports",
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${env.teacherBearer}`,
+      },
+      payload: {
+        category: "compiler_wrong",
+        summary: "Generics inference issue",
+        env: baseEnv,
+        reproBundle: baseBundle,
+        examMode: false,
+      },
+    });
+    expect(normalRes.statusCode).toBe(201);
+    const normalPublicId = (normalRes.json() as { publicId: string }).publicId;
+
+    // File 1 exam-quarantined bug report.
+    const quarantinedRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/bug-reports",
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${env.teacherBearer}`,
+      },
+      payload: {
+        category: "runtime_bug",
+        summary: "Secret exam task code",
+        env: baseEnv,
+        reproBundle: baseBundle,
+        examMode: true,
+      },
+    });
+    expect(quarantinedRes.statusCode).toBe(201);
+    const quarantinedPublicId = (quarantinedRes.json() as { publicId: string }).publicId;
+
+    // Agent list MUST contain ONLY the normal report, NEVER the quarantined report.
+    const listRes = await backend.app.inject({
+      method: "GET",
+      url: "/api/v2/agent/bug-reports",
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${key.token}`,
+      },
+    });
+    expect(listRes.statusCode).toBe(200);
+    const listBody = listRes.json() as { reports: Array<{ publicId: string }> };
+    expect(listBody.reports.map((r) => r.publicId)).toEqual([normalPublicId]);
+
+    // Direct GET on quarantined report -> 404.
+    const getQuarantinedRes = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/agent/bug-reports/${quarantinedPublicId}`,
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${key.token}`,
+      },
+    });
+    expect(getQuarantinedRes.statusCode).toBe(404);
+
+    // Direct PATCH triage on quarantined report -> 404.
+    const triageQuarantinedRes = await backend.app.inject({
+      method: "PATCH",
+      url: `/api/v2/agent/bug-reports/${quarantinedPublicId}/triage`,
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${key.token}`,
+      },
+      payload: { status: "needs_oracle" },
+    });
+    expect(triageQuarantinedRes.statusCode).toBe(404);
+
+    // Direct GET on normal report -> 200 with ReproBundleV1 wrapped in { untrusted }.
+    const getNormalRes = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/agent/bug-reports/${normalPublicId}`,
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${key.token}`,
+      },
+    });
+    expect(getNormalRes.statusCode).toBe(200);
+    const normalDetail = getNormalRes.json() as {
+      publicId: string;
+      reproBundle: { untrusted: { schemaVersion: number; files: Array<{ path: string }> } };
+    };
+    expect(normalDetail.publicId).toBe(normalPublicId);
+    expect(normalDetail.reproBundle.untrusted.schemaVersion).toBe(1);
+    expect(normalDetail.reproBundle.untrusted.files[0]!.path).toBe("Main.java");
+
+    // Triage normal report succeeds.
+    const triageOkRes = await backend.app.inject({
+      method: "PATCH",
+      url: `/api/v2/agent/bug-reports/${normalPublicId}/triage`,
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${key.token}`,
+      },
+      payload: {
+        status: "confirmed_engine_bug",
+        oracleVerdict: "ORACLE_ACCEPTS_ENGINE_REJECTS",
+        agentNotes: "Reproduced via javac 25 oracle",
+      },
+    });
+    expect(triageOkRes.statusCode).toBe(200);
+    expect(triageOkRes.json()).toMatchObject({
+      status: "confirmed_engine_bug",
+      oracleVerdict: "ORACLE_ACCEPTS_ENGINE_REJECTS",
+    });
+  });
+});

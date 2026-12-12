@@ -1,0 +1,450 @@
+import { createInterface } from "node:readline";
+import type { Readable, Writable } from "node:stream";
+import { Value, AgentMeResponseSchema, type AgentMeResponse, type AgentScope } from "@oide/contracts";
+
+export interface JsonRpcRequest {
+  readonly jsonrpc: "2.0";
+  readonly id?: string | number | null;
+  readonly method: string;
+  readonly params?: Record<string, unknown>;
+}
+
+export interface JsonRpcResponse {
+  readonly jsonrpc: "2.0";
+  readonly id: string | number | null;
+  readonly result?: unknown;
+  readonly error?: {
+    readonly code: number;
+    readonly message: string;
+    readonly data?: unknown;
+  };
+}
+
+export interface McpToolDefinition {
+  readonly name: string;
+  readonly description: string;
+  readonly requiredScope: AgentScope | null;
+  readonly inputSchema: Record<string, unknown>;
+}
+
+export type FetchLike = (
+  input: string,
+  init?: {
+    readonly method?: string;
+    readonly headers?: Record<string, string>;
+    readonly body?: string;
+  },
+) => Promise<{
+  readonly ok: boolean;
+  readonly status: number;
+  readonly json: () => Promise<unknown>;
+  readonly text: () => Promise<string>;
+}>;
+
+export interface McpStdioServerOptions {
+  readonly apiUrl: string;
+  readonly agentToken: string;
+  readonly fetchFn?: FetchLike;
+  readonly input?: Readable;
+  readonly output?: Writable;
+}
+
+const ALL_MCP_TOOLS: readonly McpToolDefinition[] = [
+  {
+    name: "oide_whoami",
+    description: "Inspect the active Agent-API 2.0 key identity, profile, scopes, and expiration.",
+    requiredScope: null,
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "oide_list_submissions",
+    description: "List anonymized student submissions (opaque sub_... IDs, Untrusted content) for an assignment.",
+    requiredScope: "submissions:read",
+    inputSchema: {
+      type: "object",
+      properties: {
+        assignmentId: { type: "string", minLength: 1 },
+        purpose: { type: "string", enum: ["review", "plenum"] },
+      },
+      required: ["assignmentId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "oide_create_hint_drafts",
+    description: "Create anchored hint drafts (default visibility: 'draft') for anonymized submissions.",
+    requiredScope: "hints:draft",
+    inputSchema: {
+      type: "object",
+      properties: {
+        assignmentId: { type: "string", minLength: 1 },
+        hints: { type: "array", minItems: 1, items: { type: "object" } },
+      },
+      required: ["assignmentId", "hints"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "oide_save_plenum_briefing",
+    description: "Save a draft plenum briefing referencing non-opted-out submissions.",
+    requiredScope: "plenum:draft",
+    inputSchema: {
+      type: "object",
+      properties: {
+        assignmentId: { type: "string", minLength: 1 },
+        modelLabel: { type: "string", minLength: 1 },
+        summaryMd: { type: "string", minLength: 1 },
+        guideQuestion: { type: "string" },
+        selectedSubmissionIds: { type: "array", items: { type: "string" } },
+        cards: { type: "array", items: { type: "object" } },
+        clusters: { type: "array", items: { type: "object" } },
+      },
+      required: ["assignmentId", "modelLabel", "summaryMd", "selectedSubmissionIds"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "oide_list_bug_reports",
+    description: "List non-quarantined bug reports eligible for triage.",
+    requiredScope: "bugs:read",
+    inputSchema: {
+      type: "object",
+      properties: {
+        status: { type: "string" },
+        moduleKind: { type: "string" },
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "oide_get_bug_report",
+    description: "Fetch a single non-quarantined bug report and its scrubbed ReproBundleV1 (wrapped in Untrusted).",
+    requiredScope: "bugs:read",
+    inputSchema: {
+      type: "object",
+      properties: {
+        publicId: { type: "string", minLength: 1 },
+      },
+      required: ["publicId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "oide_triage_bug_report",
+    description: "Update triage status, oracle verdict, or agent notes on a non-quarantined bug report cluster.",
+    requiredScope: "bugs:triage",
+    inputSchema: {
+      type: "object",
+      properties: {
+        publicId: { type: "string", minLength: 1 },
+        status: { type: "string" },
+        oracleVerdict: { type: "string" },
+        agentNotes: { type: "string" },
+        linkedPrUrl: { type: "string" },
+      },
+      required: ["publicId"],
+      additionalProperties: false,
+    },
+  },
+];
+
+function defaultFetch(input: string, init?: { readonly method?: string; readonly headers?: Record<string, string>; readonly body?: string }) {
+  return fetch(input, init);
+}
+
+/**
+ * Thin stdio JSON-RPC 2.0 MCP adapter (`oide mcp`).
+ * Zero HTTP server: discovers granted scopes via `GET /api/v2/agent/me` and
+ * dynamically registers ONLY the tools authorized by the active agent key.
+ */
+export class McpStdioServer {
+  private readonly apiBaseUrl: string;
+  private readonly agentToken: string;
+  private readonly fetchFn: FetchLike;
+  private readonly input: Readable;
+  private readonly output: Writable;
+
+  private meCache: AgentMeResponse | null = null;
+  private registeredTools = new Map<string, McpToolDefinition>();
+
+  constructor(options: McpStdioServerOptions) {
+    this.apiBaseUrl = options.apiUrl.replace(/\/+$/, "");
+    this.agentToken = options.agentToken;
+    this.fetchFn = options.fetchFn ?? defaultFetch;
+    this.input = options.input ?? process.stdin;
+    this.output = options.output ?? process.stdout;
+  }
+
+  async discoverCapabilities(): Promise<AgentMeResponse> {
+    const res = await this.apiRequest("GET", "/api/v2/agent/me");
+    if (!res.ok) {
+      throw new Error(`Failed to authenticate agent key (HTTP ${res.status})`);
+    }
+    if (!Value.Check(AgentMeResponseSchema, res.body)) {
+      throw new Error("Invalid response payload from GET /api/v2/agent/me");
+    }
+
+    const me = res.body;
+    this.meCache = me;
+    this.registeredTools.clear();
+    const granted = new Set<AgentScope>(me.scopes);
+
+    for (const tool of ALL_MCP_TOOLS) {
+      if (tool.requiredScope === null || granted.has(tool.requiredScope)) {
+        this.registeredTools.set(tool.name, tool);
+      }
+    }
+    return me;
+  }
+
+  getRegisteredToolNames(): readonly string[] {
+    return [...this.registeredTools.keys()];
+  }
+
+  async handleMessage(req: JsonRpcRequest): Promise<JsonRpcResponse | null> {
+    const id = req.id ?? null;
+
+    if (req.method === "notifications/initialized") {
+      return null;
+    }
+
+    if (req.method === "ping") {
+      return { jsonrpc: "2.0", id, result: {} };
+    }
+
+    if (req.method === "initialize") {
+      try {
+        await this.discoverCapabilities();
+      } catch (err: unknown) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: {
+            code: -32001,
+            message: err instanceof Error ? err.message : String(err),
+          },
+        };
+      }
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          protocolVersion: "2024-11-05",
+          serverInfo: { name: "oide-mcp", version: "0.1.0" },
+          capabilities: { tools: {} },
+        },
+      };
+    }
+
+    if (this.meCache === null) {
+      try {
+        await this.discoverCapabilities();
+      } catch (err: unknown) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: {
+            code: -32001,
+            message: err instanceof Error ? err.message : String(err),
+          },
+        };
+      }
+    }
+
+    if (req.method === "tools/list") {
+      const tools = [...this.registeredTools.values()].map((t) => ({
+        name: t.name,
+        description: t.description,
+        inputSchema: t.inputSchema,
+      }));
+      return { jsonrpc: "2.0", id, result: { tools } };
+    }
+
+    if (req.method === "tools/call") {
+      const params = req.params ?? {};
+      const toolName = typeof params["name"] === "string" ? params["name"] : "";
+      const args =
+        typeof params["arguments"] === "object" && params["arguments"] !== null
+          ? (params["arguments"] as Record<string, unknown>)
+          : {};
+
+      if (!this.registeredTools.has(toolName)) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: {
+            code: -32601,
+            message: `Tool '${toolName}' is not available for the active agent key scopes`,
+          },
+        };
+      }
+
+      try {
+        const callRes = await this.dispatchToolCall(toolName, args);
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [{ type: "text", text: JSON.stringify(callRes.body) }],
+            isError: !callRes.ok,
+          },
+        };
+      } catch (err: unknown) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  error: err instanceof Error ? err.message : String(err),
+                }),
+              },
+            ],
+            isError: true,
+          },
+        };
+      }
+    }
+
+    return {
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32601, message: `Method not found: '${req.method}'` },
+    };
+  }
+
+  async runStdio(): Promise<void> {
+    await this.discoverCapabilities();
+    const rl = createInterface({ input: this.input, crlfDelay: Infinity });
+
+    for await (const rawLine of rl) {
+      const line = rawLine.trim();
+      if (line.length === 0) {
+        continue;
+      }
+
+      let parsed: JsonRpcRequest;
+      try {
+        parsed = JSON.parse(line) as JsonRpcRequest;
+      } catch {
+        const errResp: JsonRpcResponse = {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32700, message: "Parse error" },
+        };
+        this.output.write(`${JSON.stringify(errResp)}\n`);
+        continue;
+      }
+
+      const response = await this.handleMessage(parsed);
+      if (response !== null) {
+        this.output.write(`${JSON.stringify(response)}\n`);
+      }
+    }
+  }
+
+  private async dispatchToolCall(
+    toolName: string,
+    args: Record<string, unknown>,
+  ): Promise<{ readonly ok: boolean; readonly status: number; readonly body: unknown }> {
+    switch (toolName) {
+      case "oide_whoami":
+        return this.apiRequest("GET", "/api/v2/agent/me");
+
+      case "oide_list_submissions": {
+        const assignmentId = encodeURIComponent(String(args["assignmentId"] ?? ""));
+        const purpose =
+          typeof args["purpose"] === "string"
+            ? `?purpose=${encodeURIComponent(args["purpose"])}`
+            : "";
+        return this.apiRequest(
+          "GET",
+          `/api/v2/agent/assignments/${assignmentId}/submissions${purpose}`,
+        );
+      }
+
+      case "oide_create_hint_drafts": {
+        const assignmentId = encodeURIComponent(String(args["assignmentId"] ?? ""));
+        return this.apiRequest(
+          "POST",
+          `/api/v2/agent/assignments/${assignmentId}/hints`,
+          { hints: args["hints"] },
+        );
+      }
+
+      case "oide_save_plenum_briefing": {
+        const assignmentId = encodeURIComponent(String(args["assignmentId"] ?? ""));
+        const { assignmentId: _ignored, ...payload } = args;
+        return this.apiRequest(
+          "POST",
+          `/api/v2/agent/assignments/${assignmentId}/plenum-drafts`,
+          payload,
+        );
+      }
+
+      case "oide_list_bug_reports": {
+        const qs = new URLSearchParams();
+        if (typeof args["status"] === "string") qs.set("status", args["status"]);
+        if (typeof args["moduleKind"] === "string") qs.set("moduleKind", args["moduleKind"]);
+        if (typeof args["limit"] === "number") qs.set("limit", String(args["limit"]));
+        const suffix = qs.size > 0 ? `?${qs.toString()}` : "";
+        return this.apiRequest("GET", `/api/v2/agent/bug-reports${suffix}`);
+      }
+
+      case "oide_get_bug_report": {
+        const publicId = encodeURIComponent(String(args["publicId"] ?? ""));
+        return this.apiRequest("GET", `/api/v2/agent/bug-reports/${publicId}`);
+      }
+
+      case "oide_triage_bug_report": {
+        const publicId = encodeURIComponent(String(args["publicId"] ?? ""));
+        const { publicId: _ignored, ...payload } = args;
+        return this.apiRequest(
+          "PATCH",
+          `/api/v2/agent/bug-reports/${publicId}/triage`,
+          payload,
+        );
+      }
+
+      default:
+        throw new Error(`Unsupported tool '${toolName}'`);
+    }
+  }
+
+  private async apiRequest(
+    method: "GET" | "POST" | "PATCH",
+    routePath: string,
+    payload?: unknown,
+  ): Promise<{ readonly ok: boolean; readonly status: number; readonly body: unknown }> {
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${this.agentToken}`,
+      Accept: "application/json",
+    };
+    let body: string | undefined;
+    if (payload !== undefined) {
+      headers["Content-Type"] = "application/json";
+      body = JSON.stringify(payload);
+    }
+
+    const res = await this.fetchFn(`${this.apiBaseUrl}${routePath}`, {
+      method,
+      headers,
+      ...(body !== undefined ? { body } : {}),
+    });
+
+    const rawText = await res.text();
+    let parsed: unknown = null;
+    if (rawText.length > 0) {
+      try {
+        parsed = JSON.parse(rawText) as unknown;
+      } catch {
+        parsed = { raw: rawText };
+      }
+    }
+
+    return { ok: res.ok, status: res.status, body: parsed };
+  }
+}
