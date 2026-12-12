@@ -1,3 +1,11 @@
+export * from "./config.js";
+export * from "./app.js";
 export * from "./db/database-manager.js";
 export * from "./storage/index.js";
 export * from "./lifecycle/shutdown-coordinator.js";
+export * from "./http/security.js";
+export * from "./auth/session-service.js";
+export * from "./auth/oidc-adapter.js";
+export * from "./realtime/broker.js";
+export { checkBeamerOptOut } from "./routes/workspaces.js";
+export { scrubPiiText } from "./routes/bug-reports.js";
