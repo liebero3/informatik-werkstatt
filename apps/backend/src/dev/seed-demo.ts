@@ -17,6 +17,8 @@ export interface DevSeedSummary {
     readonly annaId: number;
     readonly benId: number;
     readonly claraId: number;
+    readonly demoTeacherId: number;
+    readonly demoStudentId: number;
   };
   readonly courses: {
     readonly kl6BlocksId: number;
@@ -35,6 +37,7 @@ export interface DevSeedSummary {
     readonly benQueueId: number;
     readonly claraInstahubId: number;
     readonly teacherStarterId: number;
+    readonly demoStudentQueueId: number;
   };
   readonly templateId: number;
   readonly exam: {
@@ -75,6 +78,22 @@ export const DEV_PREVIEW_ACCOUNTS = [
     firstName: "Clara",
     lastName: "C.",
     email: "clara@preview.local",
+    schoolRole: "student" as SchoolRole,
+  },
+  {
+    username: "demo-teacher",
+    displayName: "Frau Demo (Lehrkraft)",
+    firstName: "Frau",
+    lastName: "Demo",
+    email: "demo-teacher@preview.local",
+    schoolRole: "teacher" as SchoolRole,
+  },
+  {
+    username: "demo-student",
+    displayName: "Max Demo (Lernender)",
+    firstName: "Max",
+    lastName: "Demo",
+    email: "demo-student@preview.local",
     schoolRole: "student" as SchoolRole,
   },
 ] as const;
@@ -262,6 +281,8 @@ export async function seedDevPreviewDatabase(
     const annaId = upsertUser(DEV_PREVIEW_ACCOUNTS[1]);
     const benId = upsertUser(DEV_PREVIEW_ACCOUNTS[2]);
     const claraId = upsertUser(DEV_PREVIEW_ACCOUNTS[3]);
+    const demoTeacherId = upsertUser(DEV_PREVIEW_ACCOUNTS[4]);
+    const demoStudentId = upsertUser(DEV_PREVIEW_ACCOUNTS[5]);
 
     const upsertCourse = (spec: {
       readonly slug: string;
@@ -322,6 +343,8 @@ export async function seedDevPreviewDatabase(
       upsertMembership.run(courseId, annaId, "student");
       upsertMembership.run(courseId, benId, "student");
       upsertMembership.run(courseId, claraId, "student");
+      upsertMembership.run(courseId, demoTeacherId, "teacher");
+      upsertMembership.run(courseId, demoStudentId, "student");
     }
 
     // Seed canonical starter template & CAS-backed revision 1.
@@ -648,6 +671,17 @@ export async function seedDevPreviewDatabase(
       mimeType: "text/x-java-source; charset=utf-8",
     });
 
+    const demoStudentQueueId = upsertWorkspaceWithFile({
+      ownerId: demoStudentId,
+      courseId: q1Q2InformatikId,
+      assignmentId: q1QueueId,
+      kind: "java",
+      name: "Warteschlange — Starter (Demo)",
+      filePath: "Warteschlange.java",
+      fileContent: TEACHER_STARTER_JAVA_SOURCE,
+      mimeType: "text/x-java-source; charset=utf-8",
+    });
+
     // Seed demo exam in pre-start ('preparing') state with deterministic start code "DEMO26".
     const examTitle = "Q1 Klausur — Lineare Datenstrukturen (Demo)";
     const examStartCode = "DEMO26" as const;
@@ -680,7 +714,7 @@ export async function seedDevPreviewDatabase(
           examTitle,
           examStartCode,
           templateId,
-          JSON.stringify([teacherId]),
+          JSON.stringify([teacherId, demoTeacherId]),
           JSON.stringify({ devPreview: true }),
           teacherId,
         );
@@ -696,6 +730,8 @@ export async function seedDevPreviewDatabase(
         annaId,
         benId,
         claraId,
+        demoTeacherId,
+        demoStudentId,
       },
       courses: {
         kl6BlocksId,
@@ -714,6 +750,7 @@ export async function seedDevPreviewDatabase(
         benQueueId,
         claraInstahubId,
         teacherStarterId,
+        demoStudentQueueId,
       },
       templateId,
       exam: {

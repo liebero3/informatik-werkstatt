@@ -166,12 +166,12 @@ describe("Dev-Preview Seeder & Launcher", () => {
         slug: "luisen-dev",
         name: "Luisen-Gymnasium (Dev Preview)",
       });
-      expect(counts.userCount).toBe(4);
+      expect(counts.userCount).toBe(6);
       expect(counts.courseCount).toBe(3);
-      expect(counts.membershipCount).toBe(12);
+      expect(counts.membershipCount).toBe(18);
       expect(counts.assignmentCount).toBe(5);
-      expect(counts.workspaceCount).toBe(4);
-      expect(counts.fileCount).toBe(4);
+      expect(counts.workspaceCount).toBe(5);
+      expect(counts.fileCount).toBe(5);
       expect(counts.examCount).toBe(1);
       expect(counts.benOptOut).toBe(1);
       expect(counts.annaOptOut).toBe(0);
@@ -281,6 +281,57 @@ describe("Dev-Preview Seeder & Launcher", () => {
       expect(candidateIds).toContain(String(seedSummary.workspaces.annaQueueId));
       expect(candidateIds).toContain(String(seedSummary.workspaces.claraInstahubId));
       expect(candidateIds).not.toContain(String(seedSummary.workspaces.benQueueId));
+
+      // 5. 1-click UI Dev-Login accounts (`demo-teacher` & `demo-student`) see all 3 seeded courses
+      const demoTeacherLogin = await app.inject({
+        method: "POST",
+        url: "/api/v2/auth/dev-login",
+        headers: hostHeaders,
+        payload: {
+          username: "demo-teacher",
+          role: "teacher",
+        },
+      });
+      expect(demoTeacherLogin.statusCode).toBe(200);
+      const demoTeacherToken = (demoTeacherLogin.json() as { accessToken: string }).accessToken;
+      const demoTeacherCoursesRes = await app.inject({
+        method: "GET",
+        url: "/api/v2/courses",
+        headers: {
+          ...hostHeaders,
+          authorization: `Bearer ${demoTeacherToken}`,
+        },
+      });
+      expect(demoTeacherCoursesRes.statusCode).toBe(200);
+      const demoTeacherCourses = demoTeacherCoursesRes.json() as Array<{ slug: string }>;
+      expect(demoTeacherCourses).toHaveLength(3);
+      expect(demoTeacherCourses.map((c) => c.slug).sort()).toEqual([
+        "2026-27/diff9-python-web",
+        "2026-27/kl6-blocks",
+        "2026-27/q1-q2-informatik",
+      ]);
+
+      const demoStudentLogin = await app.inject({
+        method: "POST",
+        url: "/api/v2/auth/dev-login",
+        headers: hostHeaders,
+        payload: {
+          username: "demo-student",
+          role: "student",
+        },
+      });
+      expect(demoStudentLogin.statusCode).toBe(200);
+      const demoStudentToken = (demoStudentLogin.json() as { accessToken: string }).accessToken;
+      const demoStudentCoursesRes = await app.inject({
+        method: "GET",
+        url: "/api/v2/courses",
+        headers: {
+          ...hostHeaders,
+          authorization: `Bearer ${demoStudentToken}`,
+        },
+      });
+      expect(demoStudentCoursesRes.statusCode).toBe(200);
+      expect((demoStudentCoursesRes.json() as Array<{ slug: string }>)).toHaveLength(3);
     } finally {
       await instance.backend.close();
     }

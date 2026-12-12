@@ -8,6 +8,7 @@
  */
 
 import { DatabaseSync, constants as sqliteConstants } from "node:sqlite";
+import { splitSqlStatements, tokenizeSql } from "../profile/sql-splitter.js";
 
 export interface JavaQueryExecutionResult {
   readonly ok: boolean;
@@ -32,6 +33,14 @@ export interface SqliteJavaDatabasePortOptions {
 const DEFAULT_MAX_ROWS = 500;
 const MAX_ALLOWED_ROWS = 10_000;
 
+const BLOCKED_SQLITE_FUNCTIONS: ReadonlySet<string> = new Set([
+  "load_extension",
+  "sqlite_compileoption_get",
+  "sqlite_compileoption_used",
+  "sqlite_log",
+  "fts3_tokenizer",
+]);
+
 function clampMaxRows(value: number | undefined): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
     return DEFAULT_MAX_ROWS;
@@ -39,11 +48,11 @@ function clampMaxRows(value: number | undefined): number {
   return Math.min(MAX_ALLOWED_ROWS, Math.max(1, Math.floor(value)));
 }
 
-function isLoadExtensionFunction(actionCode: number, arg2: string | null): boolean {
+function isBlockedSqliteFunction(actionCode: number, arg2: string | null): boolean {
   return (
     actionCode === sqliteConstants.SQLITE_FUNCTION &&
     typeof arg2 === "string" &&
-    arg2.toLowerCase() === "load_extension"
+    BLOCKED_SQLITE_FUNCTIONS.has(arg2.toLowerCase())
   );
 }
 
@@ -52,11 +61,12 @@ function installBaseSecurityAuthorizer(db: DatabaseSync): void {
     if (
       actionCode === sqliteConstants.SQLITE_ATTACH ||
       actionCode === sqliteConstants.SQLITE_DETACH ||
-      actionCode === sqliteConstants.SQLITE_PRAGMA
+      actionCode === sqliteConstants.SQLITE_PRAGMA ||
+      actionCode === sqliteConstants.SQLITE_RECURSIVE
     ) {
       return sqliteConstants.SQLITE_DENY;
     }
-    if (isLoadExtensionFunction(actionCode, arg2)) {
+    if (isBlockedSqliteFunction(actionCode, arg2)) {
       return sqliteConstants.SQLITE_DENY;
     }
     return sqliteConstants.SQLITE_OK;
@@ -65,13 +75,12 @@ function installBaseSecurityAuthorizer(db: DatabaseSync): void {
 
 function installReadOnlyAuthorizer(db: DatabaseSync): void {
   db.setAuthorizer((actionCode, _arg1, arg2) => {
-    if (isLoadExtensionFunction(actionCode, arg2)) {
+    if (isBlockedSqliteFunction(actionCode, arg2)) {
       return sqliteConstants.SQLITE_DENY;
     }
     if (
       actionCode === sqliteConstants.SQLITE_SELECT ||
       actionCode === sqliteConstants.SQLITE_READ ||
-      actionCode === sqliteConstants.SQLITE_RECURSIVE ||
       actionCode === sqliteConstants.SQLITE_FUNCTION
     ) {
       return sqliteConstants.SQLITE_OK;
@@ -123,7 +132,7 @@ function inferColumnTypeFromValues(
 
 function formatGermanSqlError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
-  if (/not authorized/i.test(raw)) {
+  if (/not authorized|authorization denied/i.test(raw)) {
     return `SQL-Anweisung aus Sicherheitsgründen nicht erlaubt: ${raw}`;
   }
   if (/syntax error/i.test(raw)) {
@@ -143,9 +152,12 @@ function formatGermanSqlError(err: unknown): string {
  * `JavaDatabasePort` contract (`executeStatement(sql)` + `close()`).
  *
  * - Never touches disk (strict `:memory:` database, `limits.attach = 0`).
- * - Blocks `ATTACH`, `DETACH`, `PRAGMA`, and `load_extension` via `setAuthorizer`.
+ * - Blocks `ATTACH`, `DETACH`, `PRAGMA`, `SQLITE_RECURSIVE`, `VACUUM`, and sensitive
+ *   SQLite built-in functions (`load_extension`, `sqlite_compileoption_*`, `sqlite_log`,
+ *   `fts3_tokenizer`) via `setAuthorizer`.
  * - Optionally locks the database to read-only queries after applying `schemaSql` / `seedSql`.
- * - Enforces `maxRows` (default `500`) and returns clean German `errorMessage` strings
+ * - Enforces single-statement execution, `maxRows` (default `500`), and 64-bit BigInt
+ *   safety (`setReadBigInts(true)`), returning clean German `errorMessage` strings
  *   without throwing uncaught exceptions.
  */
 export function createSqliteJavaDatabasePort(
@@ -192,15 +204,40 @@ export function createSqliteJavaDatabasePort(
           errorMessage: "Datenbankverbindung ist bereits geschlossen.",
         };
       }
-      if (typeof sql !== "string" || sql.trim().length === 0) {
+      if (typeof sql !== "string") {
         return {
           ok: false,
-          errorMessage: "SQL-Anweisung darf nicht leer sein.",
+          errorMessage: "Die SQL-Anweisung ist leer.",
+        };
+      }
+
+      const statements = splitSqlStatements(sql);
+      if (statements.length === 0) {
+        return {
+          ok: false,
+          errorMessage: "Die SQL-Anweisung ist leer.",
+        };
+      }
+      if (statements.length > 1) {
+        return {
+          ok: false,
+          errorMessage:
+            "Es ist nur genau eine SQL-Anweisung pro executeStatement()-Aufruf erlaubt.",
+        };
+      }
+
+      const singleSql = statements[0]!.sql;
+      const { tokens } = tokenizeSql(singleSql);
+      if (tokens[0]?.kind === "word" && tokens[0].upper === "VACUUM") {
+        return {
+          ok: false,
+          errorMessage:
+            "SQL-Anweisung aus Sicherheitsgründen nicht erlaubt: VACUUM ist gesperrt.",
         };
       }
 
       try {
-        const stmt = db.prepare(sql);
+        const stmt = db.prepare(singleSql);
         const colMeta = stmt.columns();
 
         if (colMeta.length === 0) {
@@ -214,6 +251,7 @@ export function createSqliteJavaDatabasePort(
         }
 
         stmt.setReturnArrays(true);
+        stmt.setReadBigInts(true);
         const data: (string | null)[][] = [];
         const rawColumns: unknown[][] = colMeta.map(() => []);
 

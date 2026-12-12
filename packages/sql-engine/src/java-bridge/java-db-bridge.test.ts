@@ -129,7 +129,90 @@ describe("createSqliteJavaDatabasePort (@oide/sql-engine/java-bridge)", () => {
 
       const extRes = port.executeStatement("SELECT load_extension('evil.so')");
       expect(extRes.ok).toBe(false);
-      expect(extRes.errorMessage).toBeDefined();
+      expect(extRes.errorMessage).toMatch(/Sicherheitsgründen|SQL-Fehler/i);
+
+      const compileOptRes = port.executeStatement("SELECT sqlite_compileoption_get(0)");
+      expect(compileOptRes.ok).toBe(false);
+      expect(compileOptRes.errorMessage).toMatch(/Sicherheitsgründen/i);
+
+      const compileUsedRes = port.executeStatement(
+        "SELECT sqlite_compileoption_used('ENABLE_FTS5')",
+      );
+      expect(compileUsedRes.ok).toBe(false);
+      expect(compileUsedRes.errorMessage).toMatch(/Sicherheitsgründen/i);
+
+      const vacuumIntoRes = port.executeStatement("VACUUM INTO '/tmp/oide-escape.db'");
+      expect(vacuumIntoRes.ok).toBe(false);
+      expect(vacuumIntoRes.errorMessage).toMatch(/Sicherheitsgründen/i);
+    } finally {
+      port.close();
+    }
+  });
+
+  it("blocks infinite WITH RECURSIVE CTEs immediately (< 50 ms) in both read-write and read-only modes", () => {
+    const infiniteCte =
+      "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt) SELECT COUNT(*) FROM cnt;";
+
+    for (const readOnlyAfterSeed of [false, true]) {
+      const port = createSqliteJavaDatabasePort({
+        schemaSql: SCHOOL_SCHEMA_SQL,
+        seedSql: SCHOOL_SEED_SQL,
+        readOnlyAfterSeed,
+      });
+
+      try {
+        const startMs = performance.now();
+        const res = port.executeStatement(infiniteCte);
+        const elapsedMs = performance.now() - startMs;
+
+        expect(res.ok).toBe(false);
+        expect(res.errorMessage).toMatch(/Sicherheitsgründen/i);
+        expect(elapsedMs).toBeLessThan(50);
+      } finally {
+        port.close();
+      }
+    }
+  });
+
+  it("handles 64-bit SQLite integers cleanly via setReadBigInts(true) without ERR_OUT_OF_RANGE", () => {
+    const port = createSqliteJavaDatabasePort();
+
+    try {
+      const res = port.executeStatement("SELECT 9223372036854775807 AS big_val");
+      expect(res.ok).toBe(true);
+      expect(res.columnNames).toEqual(["big_val"]);
+      expect(res.columnTypes).toEqual(["INTEGER"]);
+      expect(res.data).toEqual([["9223372036854775807"]]);
+    } finally {
+      port.close();
+    }
+  });
+
+  it("rejects multi-statement SQL and comment-only SQL cleanly", () => {
+    const port = createSqliteJavaDatabasePort({
+      schemaSql: SCHOOL_SCHEMA_SQL,
+      seedSql: SCHOOL_SEED_SQL,
+    });
+
+    try {
+      const multiRes = port.executeStatement("SELECT 1; DROP TABLE users;");
+      expect(multiRes.ok).toBe(false);
+      expect(multiRes.errorMessage).toBe(
+        "Es ist nur genau eine SQL-Anweisung pro executeStatement()-Aufruf erlaubt.",
+      );
+
+      // Verify `users` table was NOT dropped
+      const intactRes = port.executeStatement("SELECT COUNT(*) FROM users");
+      expect(intactRes.ok).toBe(true);
+      expect(intactRes.data).toEqual([["3"]]);
+
+      const commentOnlyRes = port.executeStatement("-- just a comment\n");
+      expect(commentOnlyRes.ok).toBe(false);
+      expect(commentOnlyRes.errorMessage).toBe("Die SQL-Anweisung ist leer.");
+
+      const semicolonOnlyRes = port.executeStatement("  ;  ");
+      expect(semicolonOnlyRes.ok).toBe(false);
+      expect(semicolonOnlyRes.errorMessage).toBe("Die SQL-Anweisung ist leer.");
     } finally {
       port.close();
     }
