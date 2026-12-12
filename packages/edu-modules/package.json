@@ -24,6 +24,14 @@
     "./automata": {
       "types": "./dist/automata/index.d.ts",
       "import": "./dist/automata/index.js"
+    },
+    "./blocks": {
+      "types": "./dist/blocks/index.d.ts",
+      "import": "./dist/blocks/index.js"
+    },
+    "./web": {
+      "types": "./dist/web/index.d.ts",
+      "import": "./dist/web/index.js"
     }
   },
   "scripts": {
