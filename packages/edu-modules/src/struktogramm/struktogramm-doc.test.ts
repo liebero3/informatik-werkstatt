@@ -1,0 +1,93 @@
+import { describe, expect, it } from "vitest";
+import {
+  createDefaultStruktogrammDocument,
+  extractStruktogrammPseudocode,
+  hasStruktogrammOptOut,
+  parseStruktogrammDocument,
+  serializeStruktogrammDocument,
+  setStruktogrammOptOut,
+} from "./struktogramm-doc.js";
+
+describe("struktogramm-doc", () => {
+  it("builds a valid German starter template with pseudocode roundtrip", () => {
+    const doc = createDefaultStruktogrammDocument();
+    expect(doc.version).toBe(2);
+    expect(doc.settings.lang).toBe("de");
+    expect(doc.model).not.toBeNull();
+
+    const pseudocode = extractStruktogrammPseudocode(doc);
+    expect(pseudocode).toContain('eingabe("Zahl n")');
+    expect(pseudocode).toContain("falls n >= 0:");
+    expect(pseudocode).toContain("sonst:");
+  });
+
+  it("normalizes empty strings and '{}' starter JSON to the default template", () => {
+    for (const raw of ["", "   \n", "{}", "{}\n"]) {
+      const result = parseStruktogrammDocument(raw);
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.doc.model).not.toBeNull();
+        expect(result.doc.settings.lang).toBe("de");
+        expect(result.doc.showcaseOptOut).toBeUndefined();
+      }
+    }
+  });
+
+  it("upgrades a bare StruktoLab node tree into a normalized v2 document", () => {
+    const bare = JSON.stringify({ type: "TaskNode", text: "summe = 0" });
+    const result = parseStruktogrammDocument(bare);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.doc.version).toBe(2);
+      expect(result.doc.model?.type).toBe("TaskNode");
+      expect(result.doc.model?.text).toBe("summe = 0");
+      expect(result.doc.settings.codeMode).toBe("pseudocode");
+    }
+  });
+
+  it("round-trips serialized documents cleanly", () => {
+    const original = createDefaultStruktogrammDocument();
+    const json = serializeStruktogrammDocument(original);
+    const parsed = parseStruktogrammDocument(json);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.doc.version).toBe(original.version);
+      expect(extractStruktogrammPseudocode(parsed.doc)).toBe(
+        extractStruktogrammPseudocode(original),
+      );
+    }
+  });
+
+  it("detects and toggles both line-1 '// nicht zeigen' and JSON showcaseOptOut flag", () => {
+    const starterJson = serializeStruktogrammDocument(createDefaultStruktogrammDocument());
+    expect(hasStruktogrammOptOut(starterJson)).toBe(false);
+
+    const withHeader = `// nicht zeigen\n${starterJson}`;
+    expect(hasStruktogrammOptOut(withHeader)).toBe(true);
+    const parsedHeader = parseStruktogrammDocument(withHeader);
+    expect(parsedHeader.ok).toBe(true);
+    if (parsedHeader.ok) {
+      expect(parsedHeader.doc.showcaseOptOut).toBe(true);
+    }
+
+    const optedOut = setStruktogrammOptOut(starterJson, true);
+    expect(hasStruktogrammOptOut(optedOut)).toBe(true);
+    expect(optedOut).toContain('"showcaseOptOut": true');
+
+    const optedBackIn = setStruktogrammOptOut(optedOut, false);
+    expect(hasStruktogrammOptOut(optedBackIn)).toBe(false);
+    expect(optedBackIn).not.toContain("showcaseOptOut");
+  });
+
+  it("fails closed on invalid JSON while providing a usable fallback", () => {
+    const bad = parseStruktogrammDocument("{not valid json");
+    expect(bad.ok).toBe(false);
+    if (!bad.ok) {
+      expect(bad.error.length).toBeGreaterThan(0);
+      expect(bad.fallback.model).not.toBeNull();
+    }
+
+    const wrongShape = parseStruktogrammDocument(JSON.stringify({ foo: "bar" }));
+    expect(wrongShape.ok).toBe(false);
+  });
+});
