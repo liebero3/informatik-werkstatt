@@ -42,6 +42,20 @@ export interface BlocksWorkspaceViewProps {
 
 type InspectorTab = "stage" | "xray" | "vars";
 type XRayLanguage = "python" | "java";
+type PaletteCategoryFilter = "all" | "motion" | "pen_world" | "control" | "vars";
+
+const PALETTE_CATEGORIES: readonly { readonly id: PaletteCategoryFilter; readonly labelDe: string }[] = [
+  { id: "all", labelDe: "Alle" },
+  { id: "motion", labelDe: "Bewegung" },
+  { id: "pen_world", labelDe: "Stift & Welt" },
+  { id: "control", labelDe: "Steuerung" },
+  { id: "vars", labelDe: "Variablen" },
+];
+
+/** Returns true when viewport height is tight (e.g. phone/tablet landscape <= 520px, Issue #104). */
+export function isShortViewportHeight(heightPx: number): boolean {
+  return heightPx > 0 && heightPx <= 520;
+}
 
 interface PaletteItem {
   readonly labelDe: string;
@@ -813,6 +827,15 @@ export function BlocksWorkspaceView({
   const [xrayLang, setXrayLang] = useState<XRayLanguage>("python");
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
   const [scrubStep, setScrubStep] = useState<number | null>(null);
+  const [paletteOpen, setPaletteOpen] = useState<boolean>(() =>
+    typeof window !== "undefined" ? !isShortViewportHeight(window.innerHeight) : true,
+  );
+  const [paletteCategory, setPaletteCategory] = useState<PaletteCategoryFilter>("all");
+  const [recentPaletteLabels, setRecentPaletteLabels] = useState<readonly string[]>([]);
+  const blockStackRef = useRef<HTMLDivElement | null>(null);
+  const wasShortViewportRef = useRef<boolean>(
+    typeof window !== "undefined" ? isShortViewportHeight(window.innerHeight) : false,
+  );
   const focusSeqRef = useRef<number>(0);
   const [focusTabRequest, setFocusTabRequest] =
     useState<WorkbenchSecondaryTabFocusRequest | null>(null);
@@ -820,6 +843,43 @@ export function BlocksWorkspaceView({
     setInspectorTab(tab);
     focusSeqRef.current += 1;
     setFocusTabRequest({ tabId: tab, seq: focusSeqRef.current, revealOnCompact });
+  }, []);
+
+  // Auto-collapse palette when rotating/resizing into a short landscape viewport (#104)
+  // without causing idle re-renders or fighting manual toggles.
+  useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+    const handleResize = () => {
+      const shortNow = isShortViewportHeight(window.innerHeight);
+      if (shortNow !== wasShortViewportRef.current) {
+        wasShortViewportRef.current = shortNow;
+        if (shortNow) {
+          setPaletteOpen(false);
+        }
+      }
+    };
+    window.addEventListener("resize", handleResize, { passive: true });
+    return () => {
+      window.removeEventListener("resize", handleResize);
+    };
+  }, []);
+
+  const scrollBlockIntoView = useCallback((blockId: string) => {
+    const scroll = () => {
+      const root = blockStackRef.current;
+      if (root === null) return;
+      const target = root.querySelector(`[data-block-id="${CSS.escape(blockId)}"]`);
+      if (target !== null && typeof target.scrollIntoView === "function") {
+        target.scrollIntoView({ block: "nearest" });
+      }
+    };
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(scroll);
+    } else {
+      scroll();
+    }
   }, []);
 
   const parsed = useMemo(() => {
@@ -907,9 +967,13 @@ export function BlocksWorkspaceView({
             )
           : [{ id: "main", trigger: "on_start", blocks: [newBlock] }];
       setSelectedBlockId(newBlock.id);
+      setRecentPaletteLabels((prev) =>
+        [item.labelDe, ...prev.filter((l) => l !== item.labelDe)].slice(0, 3),
+      );
       commitDoc({ ...doc, fibers });
+      scrollBlockIntoView(newBlock.id);
     },
-    [commitDoc, doc, readOnly],
+    [commitDoc, doc, readOnly, scrollBlockIntoView],
   );
 
   const handleMutateBlock = useCallback(
@@ -922,8 +986,11 @@ export function BlocksWorkspaceView({
         blocks: mutateBlockList(f.blocks, blockId, action),
       }));
       commitDoc({ ...doc, fibers });
+      if (action === "up" || action === "down") {
+        scrollBlockIntoView(blockId);
+      }
     },
-    [commitDoc, doc, readOnly],
+    [commitDoc, doc, readOnly, scrollBlockIntoView],
   );
 
   const handleUpdateBlock = useCallback(
@@ -948,6 +1015,20 @@ export function BlocksWorkspaceView({
   }, []);
 
   const palette = useMemo(() => getPaletteForMode(doc.mode), [doc.mode]);
+  const filteredPalette = useMemo(
+    () =>
+      paletteCategory === "all"
+        ? palette
+        : palette.filter((item) => item.category === paletteCategory),
+    [palette, paletteCategory],
+  );
+  const recentPaletteItems = useMemo(
+    () =>
+      recentPaletteLabels
+        .map((label) => palette.find((item) => item.labelDe === label))
+        .filter((item): item is PaletteItem => item !== undefined),
+    [palette, recentPaletteLabels],
+  );
   const xrayLines = useMemo(() => xrayEmission.code.trimEnd().split("\n"), [xrayEmission.code]);
 
   const timeTravelFooter = useMemo(
@@ -1200,11 +1281,11 @@ export function BlocksWorkspaceView({
       class="oide-workspace-pane"
       style={
         isSplitSlot
-          ? undefined
+          ? { minHeight: 0 }
           : {
               borderRight: "1px solid var(--oide-border)",
               borderBottom: "1px solid var(--oide-border)",
-              minHeight: "260px",
+              minHeight: 0,
             }
       }
     >
@@ -1265,41 +1346,139 @@ export function BlocksWorkspaceView({
         </div>
       ) : null}
 
-      {/* Touch-Friendly Tap-to-Insert Palette (>= 44 px buttons) */}
+      {/* Collapsible, Category-Filtered Baustein-Palette (#104) */}
       <div
-        aria-label="Baustein-Palette (Tippen zum Einfügen)"
-        class="oide-toolbar"
         style={{
+          display: "flex",
+          flexDirection: "column",
+          flexShrink: 0,
           borderBottom: "1px solid var(--oide-border)",
           background: "var(--oide-surface)",
         }}
       >
-        {palette.map((item) => (
+        <div
+          class="oide-toolbar"
+          style={{
+            padding: "4px 8px",
+            gap: "6px",
+            alignItems: "center",
+            borderBottom: paletteOpen ? "1px solid var(--oide-border)" : "none",
+          }}
+        >
           <button
-            key={item.labelDe}
             type="button"
+            class="oide-btn oide-btn--compact"
+            aria-expanded={paletteOpen}
+            aria-controls="oide-blocks-palette-drawer"
             disabled={readOnly}
-            onClick={() => handleInsertBlock(item)}
+            onClick={() => setPaletteOpen((prev) => !prev)}
+          >
+            {paletteOpen ? "Bausteine ausblenden" : "+ Bausteine einfügen"}
+          </button>
+
+          {!paletteOpen && !readOnly && recentPaletteItems.length > 0 ? (
+            <div
+              aria-label="Zuletzt benutzte Bausteine"
+              style={{ display: "inline-flex", gap: "4px", flexWrap: "wrap", alignItems: "center" }}
+            >
+              {recentPaletteItems.slice(0, 2).map((item) => (
+                <button
+                  key={`recent-${item.labelDe}`}
+                  type="button"
+                  class="oide-btn oide-btn--compact"
+                  onClick={() => handleInsertBlock(item)}
+                  style={{ borderLeft: `3px solid ${item.color}`, fontSize: "12px" }}
+                >
+                  + {item.labelDe}
+                </button>
+              ))}
+            </div>
+          ) : null}
+
+          <span
             style={{
-              minHeight: "40px",
-              padding: "6px 10px",
-              borderRadius: "8px",
-              border: "1px solid var(--oide-border)",
-              borderLeft: `4px solid ${item.color}`,
-              background: "var(--oide-surface-raised)",
-              color: "var(--oide-fg)",
-              fontWeight: 500,
-              fontSize: "12.5px",
-              cursor: readOnly ? "default" : "pointer",
+              marginLeft: "auto",
+              fontSize: "11.5px",
+              color: "var(--oide-fg-muted)",
+              whiteSpace: "nowrap",
             }}
           >
-            + {item.labelDe}
-          </button>
-        ))}
+            Einfügeort: Ende von „Wenn Start“
+          </span>
+        </div>
+
+        {paletteOpen ? (
+          <div
+            id="oide-blocks-palette-drawer"
+            aria-label="Baustein-Palette (Tippen zum Einfügen)"
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: "6px",
+              padding: "6px 8px",
+              maxHeight: "min(36vh, 152px)",
+              overflowY: "auto",
+            }}
+          >
+            <div
+              role="group"
+              aria-label="Baustein-Kategorien"
+              style={{ display: "flex", flexWrap: "wrap", gap: "4px" }}
+            >
+              {PALETTE_CATEGORIES.map((cat) => (
+                <button
+                  key={cat.id}
+                  type="button"
+                  class={`oide-btn oide-btn--compact${paletteCategory === cat.id ? " oide-btn--primary" : ""}`}
+                  aria-pressed={paletteCategory === cat.id}
+                  style={{ fontSize: "11.5px", minHeight: "26px", padding: "0 8px" }}
+                  onClick={() => setPaletteCategory(cat.id)}
+                >
+                  {cat.labelDe}
+                </button>
+              ))}
+            </div>
+
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+              {filteredPalette.map((item) => (
+                <button
+                  key={item.labelDe}
+                  type="button"
+                  disabled={readOnly}
+                  onClick={() => handleInsertBlock(item)}
+                  style={{
+                    minHeight: "36px",
+                    padding: "4px 10px",
+                    borderRadius: "8px",
+                    border: "1px solid var(--oide-border)",
+                    borderLeft: `4px solid ${item.color}`,
+                    background: "var(--oide-surface-raised)",
+                    color: "var(--oide-fg)",
+                    fontWeight: 500,
+                    fontSize: "12.5px",
+                    cursor: readOnly ? "default" : "pointer",
+                  }}
+                >
+                  + {item.labelDe}
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : null}
       </div>
 
-      {/* Editable Block Stack */}
-      <div style={{ flex: "1 1 auto", overflowY: "auto", padding: "10px", minWidth: 0, maxWidth: "100%" }}>
+      {/* Editable Block Stack — always scrollable even on 390px landscape heights (#104) */}
+      <div
+        ref={blockStackRef}
+        style={{
+          flex: "1 1 auto",
+          minHeight: 0,
+          overflowY: "auto",
+          padding: "10px",
+          minWidth: 0,
+          maxWidth: "100%",
+        }}
+      >
         {doc.fibers.map((fiber) => (
           <section key={fiber.id} style={{ marginBottom: "14px" }}>
             <div
@@ -1359,7 +1538,7 @@ export function BlocksWorkspaceView({
       {editorPane}
 
       {/* Standalone Backwards-Compatible Right Pane */}
-      <div class="oide-workspace-pane" style={{ minHeight: "260px" }}>
+      <div class="oide-workspace-pane" style={{ minHeight: 0 }}>
         <div class="oide-tabbar-strip">
           <AdaptiveTabBar
             items={standaloneTabItems}

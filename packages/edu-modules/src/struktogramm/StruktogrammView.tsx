@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef } from "preact/hooks";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ThemeId } from "@oide/contracts";
 import { ForeignDomHost } from "@oide/ui";
 import "struktolab/editor";
@@ -65,6 +65,8 @@ const SHADOW_HOST_STYLES = `
     display: block;
     width: 100%;
     height: 100%;
+    min-height: 0;
+    overflow: auto;
     box-sizing: border-box;
     background: var(--oide-bg, #ffffff);
     color: var(--oide-fg, #0f172a);
@@ -72,8 +74,10 @@ const SHADOW_HOST_STYLES = `
   [data-oide-foreign-mount="true"] {
     width: 100%;
     height: 100%;
+    min-height: 0;
     overflow: auto;
-    padding: 12px;
+    -webkit-overflow-scrolling: touch;
+    padding: 8px;
     box-sizing: border-box;
     background: var(--oide-surface, #ffffff);
     color: var(--oide-fg, #0f172a);
@@ -82,9 +86,14 @@ const SHADOW_HOST_STYLES = `
   struktolab-renderer {
     display: block;
     width: 100%;
-    min-height: 320px;
+    min-height: 0;
   }
 `;
+
+/** Returns true when viewport dimensions are tight enough to hide secondary code pane by default (#104). */
+export function isCompactStruktogrammViewport(widthPx: number, heightPx: number): boolean {
+  return (heightPx > 0 && heightPx <= 520) || (widthPx > 0 && widthPx <= 420);
+}
 
 function applyDocToElement(
   el: HTMLElement,
@@ -92,8 +101,10 @@ function applyDocToElement(
   readOnly: boolean,
   theme: ThemeId,
   pseudocodeLock: boolean,
+  hideCodeOverride: boolean,
 ): void {
   const colorMode = theme === "hc-light" || theme === "hc-dark" ? "bw" : doc.settings.colorMode;
+  const effectiveHideCode = pseudocodeLock || hideCodeOverride || doc.settings.hideCode === true;
   el.setAttribute("lang", doc.settings.lang);
   el.setAttribute("font-size", doc.settings.fontSize);
   el.setAttribute("color-mode", colorMode);
@@ -103,7 +114,7 @@ function applyDocToElement(
     el.setAttribute("hide-code", "");
   } else {
     el.setAttribute("code-mode", doc.settings.codeMode);
-    if (doc.settings.hideCode === true) {
+    if (effectiveHideCode) {
       el.setAttribute("hide-code", "");
     } else {
       el.removeAttribute("hide-code");
@@ -121,6 +132,7 @@ function applyDocToElement(
       settings: {
         ...doc.settings,
         colorMode,
+        ...(effectiveHideCode ? { hideCode: true } : { hideCode: false }),
         ...(pseudocodeLock ? { codeMode: "pseudocode" as const, hideCode: true } : {}),
       },
       ...(doc.code !== undefined && !pseudocodeLock ? { code: doc.code } : {}),
@@ -156,6 +168,14 @@ export function StruktogrammView({
   const pseudocodeLockRef = useRef<boolean>(pseudocodeLock);
   pseudocodeLockRef.current = pseudocodeLock;
 
+  const [hideCodePane, setHideCodePane] = useState<boolean>(() =>
+    typeof window !== "undefined"
+      ? isCompactStruktogrammViewport(window.innerWidth, window.innerHeight)
+      : false,
+  );
+  const hideCodePaneRef = useRef<boolean>(hideCodePane);
+  hideCodePaneRef.current = hideCodePane;
+
   const forwardedCssVars = THEME_CSS_VARS[theme];
 
   const handleMount = useCallback(
@@ -174,6 +194,7 @@ export function StruktogrammView({
         readOnly,
         themeRef.current,
         pseudocodeLockRef.current,
+        hideCodePaneRef.current,
       );
 
       const handleChange = () => {
@@ -205,7 +226,7 @@ export function StruktogrammView({
     [readOnly],
   );
 
-  // Sync external prop changes (value, theme, pseudocodeLock) into the mounted element.
+  // Sync external prop changes (value, theme, pseudocodeLock, compact code toggle) into the mounted element.
   useEffect(() => {
     const el = elementRef.current;
     if (el === null) {
@@ -215,16 +236,42 @@ export function StruktogrammView({
       lastEmittedJsonRef.current = null;
       return;
     }
-    applyDocToElement(el, doc, readOnly, theme, pseudocodeLock);
-  }, [doc, pseudocodeLock, readOnly, theme, value]);
+    applyDocToElement(el, doc, readOnly, theme, pseudocodeLock, hideCodePane);
+  }, [doc, hideCodePane, pseudocodeLock, readOnly, theme, value]);
 
   return (
-    <ForeignDomHost
-      onMount={handleMount}
-      forwardedCssVars={forwardedCssVars}
-      shadowStyles={SHADOW_HOST_STYLES}
-      ariaLabel={readOnly ? "Struktogramm-Ansicht" : "Struktogramm-Editor"}
-      {...(className !== undefined ? { className } : {})}
-    />
+    <div
+      class={`oide-workspace-pane${className !== undefined ? ` ${className}` : ""}`}
+      style={{ minHeight: 0 }}
+    >
+      {!readOnly && !pseudocodeLock ? (
+        <div
+          role="toolbar"
+          aria-label="Struktogramm-Ansicht"
+          class="oide-toolbar oide-toolbar--bar"
+          style={{ padding: "4px 8px", flexShrink: 0 }}
+        >
+          <button
+            type="button"
+            class="oide-btn oide-btn--compact"
+            aria-pressed={!hideCodePane}
+            onClick={() => setHideCodePane((prev) => !prev)}
+          >
+            {hideCodePane ? "Pseudocode anzeigen" : "Pseudocode ausblenden"}
+          </button>
+          <span style={{ fontSize: "11.5px", color: "var(--oide-fg-muted)", marginLeft: "auto" }}>
+            Diagramm scrollbar
+          </span>
+        </div>
+      ) : null}
+      <div style={{ flex: "1 1 auto", minHeight: 0, overflow: "auto" }}>
+        <ForeignDomHost
+          onMount={handleMount}
+          forwardedCssVars={forwardedCssVars}
+          shadowStyles={SHADOW_HOST_STYLES}
+          ariaLabel={readOnly ? "Struktogramm-Ansicht" : "Struktogramm-Editor"}
+        />
+      </div>
+    </div>
   );
 }
