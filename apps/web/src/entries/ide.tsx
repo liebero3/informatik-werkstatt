@@ -53,6 +53,18 @@ import {
   serializeAutomatonDocument,
   setAutomatonOptOut,
 } from "@oide/edu-modules/automata";
+import {
+  BlocksWorkspaceView,
+  createDefaultBlocksSource,
+  hasBlocksOptOut,
+  setBlocksOptOut,
+} from "@oide/edu-modules/blocks";
+import {
+  WebWorkspaceView,
+  createDefaultWebSource,
+  hasWebOptOut,
+  setWebOptOut,
+} from "@oide/edu-modules/web";
 import { StageViewport } from "@oide/edu-modules/stage";
 import "@oide/ui/styles/tokens.css";
 import "@oide/ui/styles/workbench.css";
@@ -83,6 +95,9 @@ ORDER BY likes DESC;
 const DEFAULT_AUTOMATA_SOURCE = serializeAutomatonDocument(
   createEmptyAutomatonDocument("dfa"),
 );
+
+const DEFAULT_BLOCKS_SOURCE = createDefaultBlocksSource();
+const DEFAULT_WEB_SOURCE = createDefaultWebSource();
 
 const DEFAULT_TASK_MARKDOWN = `# Informatik-Werkstatt
 
@@ -427,7 +442,11 @@ function IdeApp() {
           ? hasStruktogrammOptOut(nextValue)
           : moduleKind === "automata"
             ? hasAutomatonOptOut(nextValue)
-            : nextValue.split("\n")[0]?.trim() === BEAMER_OPT_OUT_MARKER;
+            : moduleKind === "blocks"
+              ? hasBlocksOptOut(nextValue)
+              : moduleKind === "web"
+                ? hasWebOptOut(nextValue)
+                : nextValue.split("\n")[0]?.trim() === BEAMER_OPT_OUT_MARKER;
       setBeamerOptOut(optOutDetected);
 
       if (activeWorkspace !== null && activeFile !== null) {
@@ -445,7 +464,11 @@ function IdeApp() {
         ? setStruktogrammOptOut(source, next)
         : moduleKind === "automata"
           ? setAutomatonOptOut(source, next)
-          : toggleBeamerOptOutComment(source, next);
+          : moduleKind === "blocks"
+            ? setBlocksOptOut(source, next)
+            : moduleKind === "web"
+              ? setWebOptOut(source, next)
+              : toggleBeamerOptOutComment(source, next);
 
     setBeamerOptOut(next);
     setSource(updated);
@@ -632,6 +655,86 @@ function IdeApp() {
         toolbarActions,
         PrimaryView: () => (
           <AutomataWorkspaceView
+            source={source}
+            theme={theme}
+            readOnly={activeWorkspace?.frozen === true}
+            onChange={handleContentChange}
+          />
+        ),
+        InspectorTabs: [
+          {
+            id: "task",
+            labelDe: "Aufgabe",
+            render: () => (
+              <div style={{ padding: "12px" }}>
+                <SafeMarkdown markdown={DEFAULT_TASK_MARKDOWN} />
+              </div>
+            ),
+          },
+          {
+            id: "console",
+            labelDe: "Konsole",
+            render: () => (
+              <pre
+                class="oide-code"
+                style={{ margin: 0, padding: "12px", whiteSpace: "pre-wrap" }}
+              >
+                {consoleOutput}
+              </pre>
+            ),
+          },
+        ],
+      };
+    }
+
+    if (moduleKind === "blocks") {
+      return {
+        id: "workbench-blocks",
+        kind: "blocks",
+        title: activeWorkspace?.title ?? "Blöcke & Bühne (Kl. 6)",
+        toolbarActions,
+        PrimaryView: () => (
+          <BlocksWorkspaceView
+            source={source}
+            theme={theme}
+            readOnly={activeWorkspace?.frozen === true}
+            onChange={handleContentChange}
+          />
+        ),
+        InspectorTabs: [
+          {
+            id: "task",
+            labelDe: "Aufgabe",
+            render: () => (
+              <div style={{ padding: "12px" }}>
+                <SafeMarkdown markdown={DEFAULT_TASK_MARKDOWN} />
+              </div>
+            ),
+          },
+          {
+            id: "console",
+            labelDe: "Konsole",
+            render: () => (
+              <pre
+                class="oide-code"
+                style={{ margin: 0, padding: "12px", whiteSpace: "pre-wrap" }}
+              >
+                {consoleOutput}
+              </pre>
+            ),
+          },
+        ],
+      };
+    }
+
+    if (moduleKind === "web") {
+      return {
+        id: "workbench-web",
+        kind: "web",
+        title: activeWorkspace?.title ?? "Web-Werkstatt (HTML/CSS/JS)",
+        toolbarActions,
+        PrimaryView: () => (
+          <WebWorkspaceView
             source={source}
             theme={theme}
             readOnly={activeWorkspace?.frozen === true}
@@ -941,6 +1044,34 @@ function IdeApp() {
           </button>
           <button
             type="button"
+            class={`oide-btn oide-btn--compact${moduleKind === "blocks" && activeWorkspace === null ? " oide-btn--primary" : ""}`}
+            onClick={() => {
+              setActiveWorkspace(null);
+              setActiveFile(null);
+              setProfile("explorer");
+              setModuleKind("blocks");
+              setActiveFilePath("program.blocks.json");
+              setSource(DEFAULT_BLOCKS_SOURCE);
+            }}
+          >
+            Blöcke (Kl. 6)
+          </button>
+          <button
+            type="button"
+            class={`oide-btn oide-btn--compact${moduleKind === "web" && activeWorkspace === null ? " oide-btn--primary" : ""}`}
+            onClick={() => {
+              setActiveWorkspace(null);
+              setActiveFile(null);
+              setProfile("workshop");
+              setModuleKind("web");
+              setActiveFilePath("project.web.json");
+              setSource(DEFAULT_WEB_SOURCE);
+            }}
+          >
+            Web (HTML/CSS/JS)
+          </button>
+          <button
+            type="button"
             class={`oide-btn oide-btn--compact${moduleKind === "automata" && activeWorkspace === null ? " oide-btn--primary" : ""}`}
             onClick={() => {
               setActiveWorkspace(null);
@@ -1028,7 +1159,12 @@ function IdeApp() {
       <CodeSymbolBar
         keyboardInsetPx={viewport.keyboardInsetPx}
         hasNativeAccessoryBar={nativeHost.isAvailable()}
-        enabled={config.showCodeSymbolBar && moduleKind !== "struktogramm" && moduleKind !== "automata"}
+        enabled={
+          config.showCodeSymbolBar &&
+          moduleKind !== "struktogramm" &&
+          moduleKind !== "automata" &&
+          moduleKind !== "blocks"
+        }
         onInsertSymbol={(text) => editorApiRef.current?.insertText(text)}
       />
 
