@@ -46,6 +46,7 @@ export interface BackendConfig {
   readonly legacyAliasHosts: readonly string[];
   readonly appBuildSha: string;
   readonly pseudonymSecret: string;
+  readonly agentTokenMasterKey: string;
   readonly oidcConfig?: OidcConfig;
   readonly staticWebDir?: string;
   readonly devAuthEnabled: boolean;
@@ -215,6 +216,9 @@ export function loadConfigFromEnv(
   const appBuildSha = env["OIDE_APP_BUILD_SHA"]?.trim() || "dev-local";
   const pseudonymSecret =
     env["OIDE_PSEUDONYM_SECRET"]?.trim() || "dev-only-insecure-pseudonym-secret";
+  const agentTokenMasterKey =
+    env["OIDE_AGENT_TOKEN_MASTER_KEY"]?.trim() ||
+    `${pseudonymSecret}:agent-token-master-v2`;
 
   const devAuthEnabled = parseBoolean(env["OIDE_DEV_AUTH_ENABLED"], false);
   const sseHeartbeatRaw = env["OIDE_SSE_HEARTBEAT_MS"];
@@ -248,6 +252,7 @@ export function loadConfigFromEnv(
     legacyAliasHosts,
     appBuildSha,
     pseudonymSecret,
+    agentTokenMasterKey,
     ...(oidcConfig !== undefined ? { oidcConfig } : {}),
     ...(staticWebDir !== undefined ? { staticWebDir } : {}),
     devAuthEnabled,
