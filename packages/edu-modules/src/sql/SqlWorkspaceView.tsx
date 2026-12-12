@@ -3,7 +3,14 @@ import type { DiagnosticItem, ThemeId } from "@oide/contracts";
 import { checkSqlProfile, type SqlProfile } from "@oide/sql-engine/profile";
 import type { ErSchemaModel, SqlRow } from "@oide/sql-engine/schema";
 import type { QueryStepSnapshot } from "@oide/sql-engine/stepper";
-import { CodeEditorCm6, PlayIcon, type CodeEditorApi } from "@oide/ui";
+import {
+  CodeEditorCm6,
+  formatRunTooltipDe,
+  isRunShortcutEvent,
+  PlayIcon,
+  RUN_SHORTCUT_ARIA,
+  type CodeEditorApi,
+} from "@oide/ui";
 import { ErDiagram } from "./ErDiagram.js";
 import { QueryStepperPanel } from "./QueryStepperPanel.js";
 
@@ -28,6 +35,8 @@ export interface SqlWorkspaceViewProps {
   readonly value: string;
   readonly theme: ThemeId;
   readonly readOnly?: boolean;
+  readonly showVmMetrics?: boolean;
+  readonly examMode?: boolean;
   readonly initialProfile?: SqlProfile;
   readonly defaultTab?: "result" | "er" | "stepper";
   readonly autoLoadSchema?: boolean;
@@ -37,6 +46,47 @@ export interface SqlWorkspaceViewProps {
     readonly profile: SqlProfile;
   }) => Promise<SqlExecuteResponse>;
   readonly onEditorReady?: (api: CodeEditorApi) => void;
+}
+
+export interface SqlResultNotice {
+  readonly kind: "empty_rows" | "no_statement" | "dml_ok";
+  readonly message: string;
+  readonly hint?: string;
+}
+
+export function resolveSqlResultNotice(input: {
+  readonly columnsCount: number;
+  readonly rowsCount: number;
+  readonly changes: number | undefined;
+  readonly hasError: boolean;
+  readonly examMode: boolean;
+}): SqlResultNotice | null {
+  if (input.hasError) {
+    return null;
+  }
+  if (input.columnsCount > 0 && input.rowsCount === 0) {
+    const hint = input.examMode
+      ? undefined
+      : "Tipp: Prüfe die WHERE-Bedingung oder die Tabellen im Tab „ER-Diagramm“.";
+    return {
+      kind: "empty_rows",
+      message: "Abfrage erfolgreich, aber es wurden keine passenden Zeilen gefunden (leere Ergebnismenge).",
+      ...(hint !== undefined ? { hint } : {}),
+    };
+  }
+  if (input.columnsCount === 0 && input.changes === undefined) {
+    return {
+      kind: "no_statement",
+      message: "Keine SQL-Anweisung zum Ausführen gefunden.",
+    };
+  }
+  if (input.columnsCount === 0 && input.changes !== undefined) {
+    return {
+      kind: "dml_ok",
+      message: `Anweisung erfolgreich ausgeführt (${input.changes} ${input.changes === 1 ? "Zeile" : "Zeilen"} geändert).`,
+    };
+  }
+  return null;
 }
 
 function formatSqlCell(value: unknown): string {
@@ -58,6 +108,7 @@ export function SqlWorkspaceView({
   value,
   theme,
   readOnly = false,
+  examMode = false,
   initialProfile = "abitur-nrw",
   defaultTab = "result",
   autoLoadSchema = false,
@@ -118,9 +169,35 @@ export function SqlWorkspaceView({
 
   const schema: ErSchemaModel = response?.schema ?? { tables: [] };
   const steps: readonly QueryStepSnapshot[] = response?.steps ?? [];
+  const runTooltip = useMemo(() => formatRunTooltipDe("Ausführen"), []);
+  const handleRunQuery = useCallback(() => {
+    if (!running) {
+      void runQuery(value);
+    }
+  }, [runQuery, running, value]);
+
+  const sqlNotice = useMemo(
+    () =>
+      response !== null
+        ? resolveSqlResultNotice({
+            columnsCount: response.result.columns.length,
+            rowsCount: response.result.rows.length,
+            changes: response.result.changes,
+            hasError: response.result.error !== undefined,
+            examMode,
+          })
+        : null,
+    [examMode, response],
+  );
 
   return (
     <div
+      onKeyDown={(e) => {
+        if (isRunShortcutEvent(e)) {
+          e.preventDefault();
+          handleRunQuery();
+        }
+      }}
       style={{
         display: "flex",
         flexDirection: "column",
@@ -153,7 +230,9 @@ export function SqlWorkspaceView({
           type="button"
           class="oide-btn oide-btn--primary oide-btn--compact"
           disabled={running}
-          onClick={() => void runQuery(value)}
+          title={runTooltip}
+          aria-keyshortcuts={RUN_SHORTCUT_ARIA}
+          onClick={handleRunQuery}
         >
           <PlayIcon size={13} />
           <span>{running ? "Läuft…" : "Ausführen"}</span>
@@ -203,6 +282,7 @@ export function SqlWorkspaceView({
           readOnly={readOnly}
           diagnostics={liveDiagnostics}
           ariaLabel="SQL-Editor"
+          onRunShortcut={handleRunQuery}
           {...(onChange !== undefined ? { onChange } : {})}
           {...(onEditorReady !== undefined ? { onEditorReady } : {})}
         />
@@ -374,39 +454,77 @@ export function SqlWorkspaceView({
                       </tr>
                     </thead>
                     <tbody>
-                      {response.result.rows.map((row, idx) => (
-                        <tr key={idx}>
-                          {response.result.columns.map((col) => {
-                            const val = row[col];
-                            const isNull = val === null || val === undefined;
-                            return (
-                              <td
-                                key={col}
-                                style={{
-                                  padding: "6px 10px",
-                                  borderBottom: "1px solid var(--oide-border)",
-                                  color: isNull ? "var(--oide-fg-muted)" : "var(--oide-fg)",
-                                  fontStyle: isNull ? "italic" : "normal",
-                                  whiteSpace: "nowrap",
-                                }}
-                              >
-                                {formatSqlCell(val)}
-                              </td>
-                            );
-                          })}
+                      {response.result.rows.length === 0 && sqlNotice?.kind === "empty_rows" ? (
+                        <tr>
+                          <td
+                            colSpan={response.result.columns.length}
+                            style={{
+                              padding: "12px 10px",
+                              fontFamily: "var(--oide-font-sans)",
+                              fontSize: "13px",
+                              color: "var(--oide-fg)",
+                              background: "var(--oide-success-soft)",
+                            }}
+                          >
+                            <div style={{ fontWeight: 500 }}>{sqlNotice.message}</div>
+                            {sqlNotice.hint !== undefined ? (
+                              <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)", marginTop: "4px" }}>
+                                {sqlNotice.hint}
+                              </div>
+                            ) : null}
+                          </td>
                         </tr>
-                      ))}
+                      ) : (
+                        response.result.rows.map((row, idx) => (
+                          <tr key={idx}>
+                            {response.result.columns.map((col) => {
+                              const val = row[col];
+                              const isNull = val === null || val === undefined;
+                              return (
+                                <td
+                                  key={col}
+                                  style={{
+                                    padding: "6px 10px",
+                                    borderBottom: "1px solid var(--oide-border)",
+                                    color: isNull ? "var(--oide-fg-muted)" : "var(--oide-fg)",
+                                    fontStyle: isNull ? "italic" : "normal",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                >
+                                  {formatSqlCell(val)}
+                                </td>
+                              );
+                            })}
+                          </tr>
+                        ))
+                      )}
                     </tbody>
                   </table>
                 </div>
               </>
-            ) : response.result.error === undefined ? (
-              <p style={{ margin: 0, fontSize: "0.9rem" }}>
-                Anweisung erfolgreich ausgeführt
-                {response.result.changes !== undefined
-                  ? ` (${response.result.changes} Zeile(n) geändert).`
-                  : "."}
-              </p>
+            ) : sqlNotice !== null ? (
+              <div
+                role="status"
+                style={{
+                  padding: "10px 12px",
+                  borderRadius: "8px",
+                  border:
+                    sqlNotice.kind === "dml_ok"
+                      ? "1px solid var(--oide-success)"
+                      : "1px solid var(--oide-border)",
+                  background:
+                    sqlNotice.kind === "dml_ok"
+                      ? "var(--oide-success-soft)"
+                      : "var(--oide-surface-raised)",
+                  color:
+                    sqlNotice.kind === "dml_ok"
+                      ? "var(--oide-fg)"
+                      : "var(--oide-fg-muted)",
+                  fontSize: "13px",
+                }}
+              >
+                {sqlNotice.message}
+              </div>
             ) : null}
           </div>
         ) : null}
