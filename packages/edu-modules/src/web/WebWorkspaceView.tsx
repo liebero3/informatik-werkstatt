@@ -11,7 +11,6 @@ import {
   RUN_SHORTCUT_ARIA,
   TerminalIcon,
   type CodeEditorApi,
-  type EditorCollabConfig,
   type WorkbenchInspectorTab,
   type WorkbenchSecondarySlotPayload,
   type WorkbenchSecondaryTabFocusRequest,
@@ -34,8 +33,6 @@ export interface WebWorkspaceViewProps {
   readonly fontSizePx?: number;
   readonly wordWrap?: boolean;
   readonly tabSize?: number;
-  /** Optional realtime pair-programming collaboration config forwarded to CodeEditorCm6. */
-  readonly collab?: EditorCollabConfig;
   /** Optional Zone-4 sandbox bootstrap URL or relative path. @default "/sandbox.html" */
   readonly sandboxUrl?: string;
   readonly onChange?: (nextSource: string) => void;
@@ -66,7 +63,6 @@ export function WebWorkspaceView({
   fontSizePx,
   wordWrap,
   tabSize,
-  collab,
   sandboxUrl = "/sandbox.html",
   onChange,
   onEditorReady,
@@ -612,7 +608,6 @@ export function WebWorkspaceView({
           filePath={effectiveActiveFile.path}
           readOnly={readOnly}
           ariaLabel={`Quelltext von ${effectiveActiveFile.path}`}
-          {...(collab !== undefined ? { collab } : {})}
           {...(fontSizePx !== undefined ? { fontSizePx } : {})}
           {...(wordWrap !== undefined ? { wordWrap } : {})}
           {...(tabSize !== undefined ? { tabSize } : {})}

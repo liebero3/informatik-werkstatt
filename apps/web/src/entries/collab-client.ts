@@ -55,6 +55,41 @@ export type CollabPushResult =
       readonly state: CollabFileStateResponse;
     };
 
+export type IncomingCollabUpdateDecision =
+  | { readonly kind: "already_applied" }
+  | { readonly kind: "gap" }
+  | {
+      readonly kind: "apply";
+      readonly updates: readonly CollabSerializedUpdate[];
+    };
+
+/**
+ * Compares a server-confirmed update batch ending at `batchEndVersion` against the
+ * local `@codemirror/collab` `syncedVersion`:
+ * - Drops updates whose version is `<= syncedVersion` (already applied via own-ACK or SSE replay).
+ * - Signals a genuine `"gap"` only when `firstVersion > syncedVersion + 1`.
+ * - Slices overlapping replay batches so only unseen updates (`version > syncedVersion`) are applied.
+ */
+export function filterIncomingCollabUpdates(
+  syncedVersion: number,
+  batchEndVersion: number,
+  updates: readonly CollabSerializedUpdate[],
+): IncomingCollabUpdateDecision {
+  if (updates.length === 0 || batchEndVersion <= syncedVersion) {
+    return { kind: "already_applied" };
+  }
+  const firstVersion = batchEndVersion - updates.length + 1;
+  if (firstVersion > syncedVersion + 1) {
+    return { kind: "gap" };
+  }
+  const skipCount = Math.max(0, syncedVersion - firstVersion + 1);
+  const unseen = skipCount > 0 ? updates.slice(skipCount) : updates;
+  if (unseen.length === 0) {
+    return { kind: "already_applied" };
+  }
+  return { kind: "apply", updates: unseen };
+}
+
 export class CollabClientError extends Error {
   readonly status: number;
   readonly code: string;
@@ -145,6 +180,8 @@ async function parseErrorResponse(res: Response): Promise<CollabClientError> {
  * - Automatically resyncs full file state on HTTP 409 version mismatch and SSE reconnect
  */
 export class CollabClient {
+  static readonly filterIncomingUpdates = filterIncomingCollabUpdates;
+
   readonly workspaceId: string;
   readonly selfUserId: string;
 

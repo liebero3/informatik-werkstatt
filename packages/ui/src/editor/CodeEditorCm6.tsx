@@ -172,6 +172,55 @@ export function buildCollabExtension(collab?: EditorCollabConfig): Extension {
   return createCollabExtension(collab);
 }
 
+export interface CollabSyncViewLike {
+  readonly state: EditorState;
+  dispatch: EditorView["dispatch"];
+}
+
+/**
+ * Synchronizes an authoritative document value and reconfigures `collabCompartment`
+ * without ever emitting the external document replacement diff as a local collab update.
+ *
+ * Order of operations:
+ * 1. Detach any previous `@codemirror/collab` compartment (`[]`) so its singleton
+ *    `StateField` is freshly re-created on mount and does not record the doc replacement.
+ * 2. Replace the document with `targetValue` (marked `externalSyncAnnotation` and
+ *    excluded from undo history) and clear `pendingEmits` if the text differs.
+ * 3. Mount the new `@codemirror/collab` compartment initialized at `startVersion`
+ *    directly on top of `targetValue` so `sendableUpdates(view.state)` is `[]`.
+ */
+export function syncAndReconfigureCollab(
+  view: CollabSyncViewLike,
+  targetValue: string,
+  pendingEmits: string[],
+  nextCollab: EditorCollabConfig | undefined,
+): void {
+  view.dispatch({
+    effects: collabCompartment.reconfigure([]),
+  });
+
+  if (view.state.doc.toString() !== targetValue) {
+    clearPendingEmits(pendingEmits);
+    view.dispatch({
+      changes: {
+        from: 0,
+        to: view.state.doc.length,
+        insert: targetValue,
+      },
+      annotations: [
+        externalSyncAnnotation.of(true),
+        Transaction.addToHistory.of(false),
+      ],
+    });
+  }
+
+  if (nextCollab !== undefined && nextCollab.enabled !== false) {
+    view.dispatch({
+      effects: collabCompartment.reconfigure(buildCollabExtension(nextCollab)),
+    });
+  }
+}
+
 export function isDarkTheme(theme: ThemeId): boolean {
   return theme === "dark" || theme === "hc-dark";
 }
@@ -429,6 +478,9 @@ export function CodeEditorCm6({
   lspProviderRef.current = lspProvider;
   const collabRef = useRef(collab);
   collabRef.current = collab;
+  const valueRef = useRef(value);
+  valueRef.current = value;
+  const didMountCollabEffectRef = useRef(false);
   const pendingEmitsRef = useRef<string[]>([]);
 
   const resolvedLanguage = useMemo(
@@ -660,6 +712,8 @@ export function CodeEditorCm6({
 
   // Reconfigure realtime collaboration compartment ONLY when session identity changes
   // (never on React re-renders or driver/navigator role switches, which are handled by readOnlyCompartment).
+  // Atomically syncs the authoritative document value BEFORE mounting @codemirror/collab so
+  // external doc replacements (join, 409/SSE resync, multi-file tab switch) are never pushed as local edits.
   const collabEnabled = collab?.enabled;
   const collabSessionKey = collab?.sessionKey;
   const collabStartVersion = collab?.startVersion;
@@ -669,19 +723,22 @@ export function CodeEditorCm6({
     if (view === null) {
       return;
     }
+    if (!didMountCollabEffectRef.current) {
+      didMountCollabEffectRef.current = true;
+      return;
+    }
     const currentCollab = collabRef.current;
-    view.dispatch({
-      effects: collabCompartment.reconfigure(
-        buildCollabExtension(
-          currentCollab !== undefined
-            ? {
-                ...currentCollab,
-                getRole: () => collabRef.current?.role ?? "navigator",
-              }
-            : undefined,
-        ),
-      ),
-    });
+    syncAndReconfigureCollab(
+      view,
+      valueRef.current,
+      pendingEmitsRef.current,
+      currentCollab !== undefined
+        ? {
+            ...currentCollab,
+            getRole: () => collabRef.current?.role ?? "navigator",
+          }
+        : undefined,
+    );
   }, [collabEnabled, collabSessionKey, collabStartVersion, collabClientId]);
 
   // Update inline diagnostics without recreating the EditorView

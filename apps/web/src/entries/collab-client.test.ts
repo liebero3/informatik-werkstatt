@@ -9,6 +9,7 @@ import type { VisibilitySource } from "@oide/client-core";
 import {
   CollabClient,
   CollabClientError,
+  filterIncomingCollabUpdates,
   MIN_PRESENCE_THROTTLE_MS,
   type CollabPresenceEvent,
   type CollabRemoteUpdateEvent,
@@ -638,5 +639,36 @@ describe("CollabClient", () => {
     expect(resyncs[0]?.content).toBe("// after reconnect");
 
     await client.destroy();
+  });
+
+  it("gates incoming updates by syncedVersion (drops own-ACK/replays, slices overlaps, flags genuine gaps)", () => {
+    const u1 = { clientId: "c1", changes: [[0, "a"]] };
+    const u2 = { clientId: "c1", changes: [1, [0, "b"]] };
+    const u3 = { clientId: "c2", changes: [2, [0, "c"]] };
+
+    // Already applied (e.g. own-ACK applied synchronously on HTTP 200, then SSE echo arrives)
+    expect(filterIncomingCollabUpdates(5, 5, [u1, u2])).toEqual({
+      kind: "already_applied",
+    });
+    expect(filterIncomingCollabUpdates(7, 5, [u1])).toEqual({
+      kind: "already_applied",
+    });
+
+    // Contiguous next batch (synced=3, batch covers versions 4..5)
+    expect(filterIncomingCollabUpdates(3, 5, [u1, u2])).toEqual({
+      kind: "apply",
+      updates: [u1, u2],
+    });
+
+    // Partial overlap (synced=4, batch covers versions 4..6 -> only v5 and v6 unseen)
+    expect(filterIncomingCollabUpdates(4, 6, [u1, u2, u3])).toEqual({
+      kind: "apply",
+      updates: [u2, u3],
+    });
+
+    // Genuine gap (synced=3, batch covers versions 5..6 -> v4 missing)
+    expect(filterIncomingCollabUpdates(3, 6, [u1, u2])).toEqual({
+      kind: "gap",
+    });
   });
 });
