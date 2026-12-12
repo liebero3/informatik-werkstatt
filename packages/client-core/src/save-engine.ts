@@ -384,6 +384,33 @@ export class SaveEngine {
   }
 
   /**
+   * Returns `true` if any tracked file (optionally scoped to `workspaceId`) has
+   * retryable unconfirmed edits (excluding files already halted on `conflict` or `frozen`).
+   */
+  hasRetryableDirtyChanges(workspaceId?: string): boolean {
+    for (const state of this.files.values()) {
+      if (workspaceId !== undefined && state.workspaceId !== workspaceId) {
+        continue;
+      }
+      if (
+        state.lastFailureKind === "conflict" ||
+        state.lastFailureKind === "frozen"
+      ) {
+        continue;
+      }
+      if (
+        state.dirty ||
+        state.inFlight ||
+        state.pendingFlush ||
+        state.lastFailureKind === "error"
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
    * Records a local edit, increments the monotonic per-file `clientSeq`, persists to the
    * policy-driven `DirtyJournal`, and schedules (or coalesces) a debounced autosave.
    */
@@ -508,10 +535,20 @@ export class SaveEngine {
    * authoritative structured summary indicating whether every tracked file is confirmed
    * saved on the server.
    */
-  async flushAll(workspaceId?: string): Promise<FlushAllResult> {
+  async flushAll(
+    workspaceId?: string,
+    options?: { readonly skipConflictAndFrozen?: boolean },
+  ): Promise<FlushAllResult> {
+    const skipHalted = options?.skipConflictAndFrozen === true;
     const flushPromises: Array<Promise<FileSaveResponse | null>> = [];
     for (const [key, state] of this.files.entries()) {
       if (workspaceId !== undefined && state.workspaceId !== workspaceId) {
+        continue;
+      }
+      if (
+        skipHalted &&
+        (state.lastFailureKind === "conflict" || state.lastFailureKind === "frozen")
+      ) {
         continue;
       }
       if (state.dirty) {
@@ -621,11 +658,17 @@ export class SaveEngine {
   /**
    * Synchronously collects dirty file snapshots for the native iPadOS bridge
    * (`window.oideNative.registerDirtyCollector`).
+   * Skips files already halted on `conflict` or `frozen` until a newer local edit
+   * or explicit conflict resolution resets `lastFailureKind`.
    */
   collectDirtySnapshots(): readonly NativeDirtyFileSnapshot[] {
     const snapshots: NativeDirtyFileSnapshot[] = [];
     for (const state of this.files.values()) {
-      if (!state.dirty) {
+      if (
+        !state.dirty ||
+        state.lastFailureKind === "conflict" ||
+        state.lastFailureKind === "frozen"
+      ) {
         continue;
       }
       state.lastCollectedNativeSeq = state.clientSeq;
@@ -666,6 +709,7 @@ export class SaveEngine {
     }
 
     const ackSeq = ack.clientSeq ?? state.lastCollectedNativeSeq;
+    const isStaleAck = ackSeq !== null && ackSeq < state.clientSeq;
     const matchesLatestLocalEdit = ackSeq !== null && ackSeq === state.clientSeq;
 
     if (isSuccessOutcome(ack.outcome)) {
@@ -703,6 +747,9 @@ export class SaveEngine {
     }
 
     if (ack.outcome === "conflict") {
+      if (isStaleAck) {
+        return;
+      }
       if (state.debounceTimer !== null) {
         clearTimeout(state.debounceTimer);
         state.debounceTimer = null;
@@ -737,6 +784,9 @@ export class SaveEngine {
 
     if (ack.outcome === "stale_client_seq") {
       state.expectedVersion = Math.max(state.expectedVersion, ack.version);
+      if (isStaleAck) {
+        return;
+      }
       const reportedSeq = ackSeq ?? state.clientSeq;
       if (state.clientSeq <= reportedSeq) {
         state.clientSeq = reportedSeq + 1;

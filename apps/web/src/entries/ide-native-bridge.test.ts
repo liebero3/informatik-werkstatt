@@ -34,7 +34,7 @@ describe("ide native bridge & symbol bar helpers (#103, #111)", () => {
     const base = {
       showCodeSymbolBar: true,
       hasNativeAccessoryBar: false,
-      routeKind: "workshop" as const,
+      isWorkbenchVisible: true,
       moduleKind: "web" as const,
       readOnly: false,
       hasOpenModal: false,
@@ -48,20 +48,63 @@ describe("ide native bridge & symbol bar helpers (#103, #111)", () => {
 
     // No duplicate bar on native iPadOS
     expect(shouldEnableCodeSymbolBar({ ...base, hasNativeAccessoryBar: true })).toBe(false);
-    // Visual modules & Startseite
+    // Visual modules & Startseite (isWorkbenchVisible === false)
     expect(shouldEnableCodeSymbolBar({ ...base, moduleKind: "blocks" })).toBe(false);
     expect(shouldEnableCodeSymbolBar({ ...base, moduleKind: "automata" })).toBe(false);
     expect(shouldEnableCodeSymbolBar({ ...base, moduleKind: "struktogramm" })).toBe(false);
-    expect(shouldEnableCodeSymbolBar({ ...base, routeKind: "home" })).toBe(false);
-    // Read-only, modal, foreign focus (e.g. stdin / rename input)
+    expect(shouldEnableCodeSymbolBar({ ...base, isWorkbenchVisible: false })).toBe(false);
+    // Read-only (including frozen workspace or collab navigator), modal, foreign focus
     expect(shouldEnableCodeSymbolBar({ ...base, readOnly: true })).toBe(false);
     expect(shouldEnableCodeSymbolBar({ ...base, hasOpenModal: true })).toBe(false);
     expect(shouldEnableCodeSymbolBar({ ...base, hasForeignFocus: true })).toBe(false);
   });
 
-  it("builds NativeEditorContext accurately across Java -> Python -> Web (HTML/CSS/JS) -> Blocks and exam/readOnly states", () => {
-    const javaCtx = buildNativeEditorContext({
-      routeKind: "workshop",
+  it("enables CodeSymbolBar and NativeEditorContext with canRunTests for assignment, workspace, and exam workbenches", () => {
+    // Saved assignment / workspace route (isWorkbenchVisible === true)
+    const assignmentCtx = buildNativeEditorContext({
+      isWorkbenchVisible: true,
+      moduleKind: "java",
+      readOnly: false,
+      inExam: false,
+      filePath: "QueueZaehler.java",
+      canRunTests: true,
+      tabSize: 4,
+      hasOpenModal: false,
+      hasForeignFocus: false,
+    });
+    expect(assignmentCtx).toEqual({
+      moduleKind: "java",
+      readOnly: false,
+      inExam: false,
+      filePath: "QueueZaehler.java",
+      canRunTests: true,
+      tabSize: 4,
+    });
+
+    // Active exam workspace route (isWorkbenchVisible === true, inExam === true)
+    const examWorkspaceCtx = buildNativeEditorContext({
+      isWorkbenchVisible: true,
+      moduleKind: "sql",
+      readOnly: false,
+      inExam: true,
+      filePath: "query.sql",
+      canRunTests: true,
+      tabSize: 2,
+      hasOpenModal: false,
+      hasForeignFocus: false,
+    });
+    expect(examWorkspaceCtx).toEqual({
+      moduleKind: "sql",
+      readOnly: false,
+      inExam: true,
+      filePath: "query.sql",
+      canRunTests: true,
+      tabSize: 2,
+    });
+
+    // Startseite (isWorkbenchVisible === false) disables both editor input and canRunTests
+    const homeCtx = buildNativeEditorContext({
+      isWorkbenchVisible: false,
       moduleKind: "java",
       readOnly: false,
       inExam: false,
@@ -71,17 +114,13 @@ describe("ide native bridge & symbol bar helpers (#103, #111)", () => {
       hasOpenModal: false,
       hasForeignFocus: false,
     });
-    expect(javaCtx).toEqual({
-      moduleKind: "java",
-      readOnly: false,
-      inExam: false,
-      filePath: "Main.java",
-      canRunTests: true,
-      tabSize: 4,
-    });
+    expect(homeCtx.readOnly).toBe(true);
+    expect(homeCtx.canRunTests).toBe(false);
+  });
 
+  it("builds NativeEditorContext accurately across Java -> Python -> Web (HTML/CSS/JS) -> Blocks and foreign focus states", () => {
     const webCssCtx = buildNativeEditorContext({
-      routeKind: "workshop",
+      isWorkbenchVisible: true,
       moduleKind: "web",
       readOnly: false,
       inExam: false,
@@ -102,7 +141,7 @@ describe("ide native bridge & symbol bar helpers (#103, #111)", () => {
 
     // Visual module or foreign focus marks readOnly: true so native bar and Tab stay hidden/inactive
     const blocksCtx = buildNativeEditorContext({
-      routeKind: "workshop",
+      isWorkbenchVisible: true,
       moduleKind: "blocks",
       readOnly: false,
       inExam: false,
@@ -115,7 +154,7 @@ describe("ide native bridge & symbol bar helpers (#103, #111)", () => {
     expect(blocksCtx.readOnly).toBe(true);
 
     const stdinFocusCtx = buildNativeEditorContext({
-      routeKind: "workshop",
+      isWorkbenchVisible: true,
       moduleKind: "python",
       readOnly: false,
       inExam: true,

@@ -339,7 +339,7 @@ extension RootViewController: OideWebViewBridgeDelegate {
         case .setAuthToken(let token):
             let trimmed = token?.trimmingCharacters(in: .whitespacesAndNewlines)
             inMemoryBearerToken = (trimmed?.isEmpty == false) ? trimmed : nil
-            if inMemoryBearerToken == nil && configStore.current.sharedDevice {
+            if inMemoryBearerToken == nil {
                 backgroundSaveManager.cancelAllAndPurgeQueue()
             }
 

@@ -442,6 +442,99 @@ describe("NativeHostAdapter & SaveEngine background save integration (#110)", ()
     expect(saveEngine.getFileState("ws1", "f3")?.clientSeq).toBe(2);
     expect(saveEngine.getFileState("ws1", "f3")?.dirty).toBe(true);
 
+    // Regression: collectDirtySnapshots() & hasRetryableDirtyChanges() MUST skip conflict/frozen files!
+    const retryableSnapshots = harness.collectDirty();
+    expect(retryableSnapshots.map((s) => s.fileId)).toEqual(["f3"]);
+    expect(saveEngine.hasRetryableDirtyChanges("ws1")).toBe(true);
+
+    // Foreground reconciliation with skipConflictAndFrozen MUST NOT re-upload f1 (conflict) or f2 (frozen)
+    const retryFetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          outcome: "saved",
+          version: 5,
+          contentSha256: "d".repeat(64),
+          showcaseOptOut: false,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    const engineReconcile = new SaveEngine({
+      sharedDevice: true,
+      authClient,
+      dirtyJournal: new MemoryOnlyDirtyJournal(),
+      keepaliveScheduler: scheduler,
+      fetch: retryFetch,
+      clientSessionId: "sess-reconcile",
+      debounceMs: 10_000,
+    });
+    const unbindReconcile = adapter.bindSaveEngine(engineReconcile);
+    engineReconcile.registerFile({ workspaceId: "ws1", fileId: "f1", content: "a", version: 1 });
+    engineReconcile.registerFile({ workspaceId: "ws1", fileId: "f2", content: "b", version: 1 });
+    engineReconcile.markDirty("ws1", "f1", "conflict-draft");
+    engineReconcile.markDirty("ws1", "f2", "frozen-draft");
+    harness.collectDirty();
+    harness.emitAck({
+      workspaceId: "ws1",
+      fileId: "f1",
+      outcome: "conflict",
+      version: 2,
+      savedAt: "2026-12-12T10:05:00Z",
+      clientSessionId: "sess-reconcile",
+      clientSeq: 1,
+    });
+    harness.emitAck({
+      workspaceId: "ws1",
+      fileId: "f2",
+      outcome: "exam_late_save",
+      version: 2,
+      savedAt: "2026-12-12T10:05:01Z",
+      clientSessionId: "sess-reconcile",
+      clientSeq: 1,
+    });
+    await Promise.resolve();
+
+    expect(harness.collectDirty()).toEqual([]);
+    expect(engineReconcile.hasRetryableDirtyChanges("ws1")).toBe(false);
+    await engineReconcile.flushAll("ws1", { skipConflictAndFrozen: true });
+    expect(retryFetch).not.toHaveBeenCalled();
+
+    // After resolving conflict (clientSeq advances to 2), late 409 ack for seq=1 MUST be ignored!
+    const lateConflicts: SaveConflictEvent[] = [];
+    const engineLate = new SaveEngine({
+      sharedDevice: true,
+      authClient,
+      dirtyJournal: new MemoryOnlyDirtyJournal(),
+      keepaliveScheduler: scheduler,
+      fetch: vi.fn(),
+      clientSessionId: "sess-late-409",
+      debounceMs: 10_000,
+      onConflict: (e) => lateConflicts.push(e),
+    });
+    const unbindLate = adapter.bindSaveEngine(engineLate);
+    engineLate.registerFile({ workspaceId: "ws1", fileId: "f1", content: "v1", version: 1 });
+    engineLate.markDirty("ws1", "f1", "edit-1"); // clientSeq = 1
+    harness.collectDirty();
+    engineLate.resolveConflict("ws1", "f1", "resolved-edit-2", 2); // clientSeq = 2
+    harness.emitAck({
+      workspaceId: "ws1",
+      fileId: "f1",
+      outcome: "conflict",
+      version: 2,
+      savedAt: "2026-12-12T10:06:00Z",
+      clientSessionId: "sess-late-409",
+      clientSeq: 1,
+    });
+    await Promise.resolve();
+
+    expect(lateConflicts).toHaveLength(0);
+    expect(engineLate.getFileState("ws1", "f1")?.lastFailureKind).toBeNull();
+    expect(engineLate.getFileState("ws1", "f1")?.dirty).toBe(true);
+
+    unbindLate();
+    engineLate.dispose();
+    unbindReconcile();
+    engineReconcile.dispose();
     unbind();
     saveEngine.dispose();
   });

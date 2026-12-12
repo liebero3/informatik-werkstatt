@@ -327,7 +327,7 @@ export function isForeignInputElement(
 export interface EditorBarVisibilityParams {
   readonly showCodeSymbolBar: boolean;
   readonly hasNativeAccessoryBar: boolean;
-  readonly routeKind: IdeRoute["kind"];
+  readonly isWorkbenchVisible: boolean;
   readonly moduleKind: ModuleKind;
   readonly readOnly: boolean;
   readonly hasOpenModal: boolean;
@@ -341,7 +341,7 @@ export function shouldEnableCodeSymbolBar(params: EditorBarVisibilityParams): bo
   if (!params.showCodeSymbolBar || params.hasNativeAccessoryBar) {
     return false;
   }
-  if (params.routeKind !== "workshop" || !TEXT_CODE_MODULES.has(params.moduleKind)) {
+  if (!params.isWorkbenchVisible || !TEXT_CODE_MODULES.has(params.moduleKind)) {
     return false;
   }
   if (params.readOnly || params.hasOpenModal || params.hasForeignFocus) {
@@ -351,7 +351,7 @@ export function shouldEnableCodeSymbolBar(params: EditorBarVisibilityParams): bo
 }
 
 export interface BuildNativeEditorContextParams {
-  readonly routeKind: IdeRoute["kind"];
+  readonly isWorkbenchVisible: boolean;
   readonly moduleKind: ModuleKind;
   readonly readOnly: boolean;
   readonly inExam: boolean;
@@ -371,7 +371,7 @@ export function buildNativeEditorContext(
   params: BuildNativeEditorContextParams,
 ): NativeEditorContext {
   const effectiveReadOnly =
-    params.routeKind !== "workshop" ||
+    !params.isWorkbenchVisible ||
     params.readOnly ||
     params.hasOpenModal ||
     params.hasForeignFocus ||
@@ -382,7 +382,7 @@ export function buildNativeEditorContext(
     readOnly: effectiveReadOnly,
     inExam: params.inExam,
     ...(params.filePath.length > 0 ? { filePath: params.filePath } : {}),
-    canRunTests: params.routeKind === "workshop" && params.canRunTests,
+    canRunTests: params.isWorkbenchVisible && params.canRunTests,
     tabSize: Math.max(1, Math.min(8, Math.round(params.tabSize))),
   };
 }
@@ -953,8 +953,10 @@ function IdeApp() {
             await nativeHost.flushPendingOfflineSaves().catch(() => null);
           }
           const wsId = activeWorkspaceIdRef.current;
-          if (wsId !== null && saveEngine.hasPendingOrFailedChanges(wsId)) {
-            const result = await saveEngine.flushAll(wsId);
+          if (wsId !== null && saveEngine.hasRetryableDirtyChanges(wsId)) {
+            const result = await saveEngine.flushAll(wsId, {
+              skipConflictAndFrozen: true,
+            });
             if (activeWorkspaceIdRef.current !== wsId) {
               return;
             }
@@ -3181,8 +3183,18 @@ function IdeApp() {
     moduleKind === "web" ||
     moduleKind === "automata";
 
+  const showHomeStartView =
+    !isExamMode &&
+    (route.kind === "home" ||
+      ((route.kind === "assignment" || route.kind === "workspace") &&
+        (principal === null ||
+          (routeStatusNotice !== null && activeWorkspace === null))));
+  const isWorkbenchVisible = !showHomeStartView;
+
   const isActiveEditorReadOnly =
-    activeWorkspace?.frozen === true || activeFile?.readOnly === true;
+    activeWorkspace?.frozen === true ||
+    activeFile?.readOnly === true ||
+    editorCollabConfig?.role === "navigator";
   const hasOpenModal =
     bugModalOpen ||
     historyModalOpen ||
@@ -3212,12 +3224,12 @@ function IdeApp() {
     }
   }, [activeWorkspace, saveEngine]);
 
-  // Clear stale editorApiRef when leaving a text code workshop (#103, #111).
+  // Clear stale editorApiRef when leaving a text code workbench (#103, #111).
   useEffect(() => {
-    if (route.kind !== "workshop" || !TEXT_CODE_MODULES.has(moduleKind)) {
+    if (!isWorkbenchVisible || !TEXT_CODE_MODULES.has(moduleKind)) {
       editorApiRef.current = null;
     }
-  }, [moduleKind, route.kind]);
+  }, [isWorkbenchVisible, moduleKind]);
 
   // Track foreign focus (stdin, filename input, modals) so symbol bars never inject into code (#103, #111).
   useEffect(() => {
@@ -3247,7 +3259,7 @@ function IdeApp() {
 
   // Keep cursor line visible above the virtual keyboard / symbol bar when software keyboard opens (#103).
   useEffect(() => {
-    if (!viewport.isKeyboardOpen || route.kind !== "workshop") {
+    if (!viewport.isKeyboardOpen || !isWorkbenchVisible) {
       return;
     }
     const rafId = requestAnimationFrame(() => {
@@ -3256,12 +3268,12 @@ function IdeApp() {
     return () => {
       cancelAnimationFrame(rafId);
     };
-  }, [viewport.isKeyboardOpen, viewport.keyboardInsetPx, route.kind]);
+  }, [isWorkbenchVisible, viewport.isKeyboardOpen, viewport.keyboardInsetPx]);
 
   const handleInsertEditorSymbol = useCallback(
     (text: string) => {
       if (
-        route.kind !== "workshop" ||
+        !isWorkbenchVisible ||
         !TEXT_CODE_MODULES.has(moduleKind) ||
         isActiveEditorReadOnly ||
         hasOpenModal ||
@@ -3279,7 +3291,7 @@ function IdeApp() {
         scrollActiveEditorLineIntoView();
       });
     },
-    [hasOpenModal, isActiveEditorReadOnly, moduleKind, route.kind],
+    [hasOpenModal, isActiveEditorReadOnly, isWorkbenchVisible, moduleKind],
   );
 
   // Report active editor context to native iPadOS CodeAccessoryBar & OideWebView (#111).
@@ -3289,7 +3301,7 @@ function IdeApp() {
     }
     nativeHost.setEditorContext(
       buildNativeEditorContext({
-        routeKind: route.kind,
+        isWorkbenchVisible,
         moduleKind,
         readOnly: isActiveEditorReadOnly,
         inExam: isExamMode,
@@ -3308,9 +3320,9 @@ function IdeApp() {
     hasOpenModal,
     isActiveEditorReadOnly,
     isExamMode,
+    isWorkbenchVisible,
     moduleKind,
     nativeHost,
-    route.kind,
   ]);
 
   // Receive native CodeAccessoryBar insertions and UIKeyCommand shortcuts (#111).
@@ -3343,7 +3355,7 @@ function IdeApp() {
     const unsubCommand = nativeHost.onCommand((event: NativeCommandEvent) => {
       const cmd = event.command;
       const canEdit =
-        route.kind === "workshop" &&
+        isWorkbenchVisible &&
         TEXT_CODE_MODULES.has(moduleKind) &&
         !isActiveEditorReadOnly &&
         !hasOpenModal &&
@@ -3354,7 +3366,7 @@ function IdeApp() {
           void handleManualSave();
           break;
         case "run":
-          if (route.kind !== "workshop") {
+          if (!isWorkbenchVisible) {
             break;
           }
           if (!usesSelfContainedView) {
@@ -3372,12 +3384,12 @@ function IdeApp() {
           }
           break;
         case "runTests":
-          if (route.kind === "workshop" && canServerGrade && !gradeBusy) {
+          if (isWorkbenchVisible && canServerGrade && !gradeBusy) {
             void handleServerGrade();
           }
           break;
         case "stop":
-          if (route.kind === "workshop" && typeof document !== "undefined") {
+          if (isWorkbenchVisible && typeof document !== "undefined") {
             const buttons = document.querySelectorAll<HTMLButtonElement>(
               ".oide-workspace-pane button:not(:disabled)",
             );
@@ -3391,7 +3403,7 @@ function IdeApp() {
           }
           break;
         case "commandPalette":
-          if (typeof document !== "undefined") {
+          if (isWorkbenchVisible && typeof document !== "undefined") {
             document.dispatchEvent(
               new KeyboardEvent("keydown", {
                 key: "k",
@@ -3403,10 +3415,12 @@ function IdeApp() {
           }
           break;
         case "reportBug":
-          setBugModalOpen(true);
+          if (isWorkbenchVisible) {
+            setBugModalOpen(true);
+          }
           break;
         case "find":
-          if (route.kind === "workshop" && TEXT_CODE_MODULES.has(moduleKind)) {
+          if (isWorkbenchVisible && TEXT_CODE_MODULES.has(moduleKind)) {
             dispatchEditorKey({ key: "f", metaKey: true });
           }
           break;
@@ -3417,7 +3431,9 @@ function IdeApp() {
           break;
         case "indent":
           if (canEdit) {
-            handleInsertEditorSymbol(" ".repeat(Math.max(1, Math.min(8, editorTabSize))));
+            // Delegate Tab to CodeMirror's indentWithTab so multi-line selections indent
+            // without deleting selected text and respect the configured tabSizeCompartment.
+            dispatchEditorKey({ key: "Tab" });
           }
           break;
         case "outdent":
@@ -3451,7 +3467,6 @@ function IdeApp() {
     };
   }, [
     canServerGrade,
-    editorTabSize,
     gradeBusy,
     handleInsertEditorSymbol,
     handleManualSave,
@@ -3459,9 +3474,9 @@ function IdeApp() {
     handleServerGrade,
     hasOpenModal,
     isActiveEditorReadOnly,
+    isWorkbenchVisible,
     moduleKind,
     nativeHost,
-    route.kind,
     usesSelfContainedView,
   ]);
 
@@ -3810,13 +3825,6 @@ function IdeApp() {
     },
     [apiFetch],
   );
-
-  const showHomeStartView =
-    !isExamMode &&
-    (route.kind === "home" ||
-      ((route.kind === "assignment" || route.kind === "workspace") &&
-        (principal === null ||
-          (routeStatusNotice !== null && activeWorkspace === null))));
 
   // Load active workshop chunk lazily with shared monotonic sequence guard (#57).
   useEffect(() => {
@@ -5753,7 +5761,7 @@ function IdeApp() {
         enabled={shouldEnableCodeSymbolBar({
           showCodeSymbolBar: config.showCodeSymbolBar,
           hasNativeAccessoryBar: nativeHost.isAvailable(),
-          routeKind: route.kind,
+          isWorkbenchVisible,
           moduleKind,
           readOnly: isActiveEditorReadOnly,
           hasOpenModal,

@@ -25,7 +25,9 @@ public final class BackgroundSaveManager {
 
     private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
     private var activeTask: Task<Void, Never>?
+    private var activeFlushTask: Task<NativeFlushOfflineResult, Never>?
     private var activeBackgroundTaskId: UIBackgroundTaskIdentifier = .invalid
+    private var purgeGeneration: UInt64 = 0
     private var pendingOfflineQueue: [NativeDirtyFileSnapshot] = []
     private var pendingAcksForWeb: [NativeSaveAckEvent] = []
     private var offlineEncryptionKey: SymmetricKey?
@@ -34,14 +36,24 @@ public final class BackgroundSaveManager {
         pendingOfflineQueue.count
     }
 
+    private static func makeDefaultEphemeralSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        return URLSession(configuration: config)
+    }
+
     public init(
         configStore: ManagedConfigStore,
         delegate: BackgroundSaveBridgeDelegate? = nil,
-        urlSession: URLSession = .shared
+        urlSession: URLSession? = nil
     ) {
         self.configStore = configStore
         self.delegate = delegate
-        self.urlSession = urlSession
+        self.urlSession = urlSession ?? Self.makeDefaultEphemeralSession()
         registerLifecycleObservers()
     }
 
@@ -55,11 +67,14 @@ public final class BackgroundSaveManager {
         self.delegate = delegate
     }
 
-    /// Cancels in-flight flush tasks and clears any in-memory offline queue and buffered
-    /// acknowledgements (used on Shared Wipe and shared-device logout — 0 bytes persistent).
+    /// Cancels all in-flight flush tasks (both background and direct `flushNow()` calls),
+    /// ends any active `UIBackgroundTaskIdentifier` synchronously, increments `purgeGeneration`
+    /// so stale async continuations cannot repopulate state, and wipes all queues/acks/files.
     public func cancelAllAndPurgeQueue() {
-        activeTask?.cancel()
-        activeTask = nil
+        purgeGeneration &+= 1
+        activeFlushTask?.cancel()
+        activeFlushTask = nil
+        endBackgroundTaskIfNeeded(cancelTask: true)
         pendingOfflineQueue.removeAll()
         pendingAcksForWeb.removeAll()
         offlineEncryptionKey = nil
@@ -78,10 +93,41 @@ public final class BackgroundSaveManager {
     }
 
     /// Flushes dirty files from the active web workbench and any queued offline saves.
+    /// Serializes concurrent callers and guards all post-`await` mutations against
+    /// `cancelAllAndPurgeQueue()` via `purgeGeneration`.
     public func flushNow(
         timeoutSeconds: TimeInterval = BackgroundSaveManager.defaultTimeoutSeconds
     ) async -> NativeFlushOfflineResult {
+        if let existingTask = activeFlushTask {
+            return await existingTask.value
+        }
+
+        let generation = purgeGeneration
+        let task = Task<NativeFlushOfflineResult, Never> { @MainActor [weak self] in
+            guard let self else {
+                return NativeFlushOfflineResult(flushedCount: 0, remainingCount: 0)
+            }
+            return await self.executeTrackedFlush(
+                timeoutSeconds: timeoutSeconds,
+                generation: generation
+            )
+        }
+        activeFlushTask = task
+        let result = await task.value
+        if activeFlushTask == task {
+            activeFlushTask = nil
+        }
+        return result
+    }
+
+    private func executeTrackedFlush(
+        timeoutSeconds: TimeInterval,
+        generation: UInt64
+    ) async -> NativeFlushOfflineResult {
         var combinedSnapshots = await delegate?.requestDirtySnapshotsFromWeb(timeoutSeconds: min(3.0, timeoutSeconds)) ?? []
+        guard !Task.isCancelled, purgeGeneration == generation else {
+            return NativeFlushOfflineResult(flushedCount: 0, remainingCount: 0)
+        }
         if !pendingOfflineQueue.isEmpty {
             combinedSnapshots.append(contentsOf: pendingOfflineQueue)
             pendingOfflineQueue.removeAll()
@@ -96,11 +142,13 @@ public final class BackgroundSaveManager {
         var remaining: [NativeDirtyFileSnapshot] = []
 
         for snapshot in snapshots {
-            if Task.isCancelled {
-                remaining.append(snapshot)
-                continue
+            if Task.isCancelled || purgeGeneration != generation {
+                return NativeFlushOfflineResult(flushedCount: 0, remainingCount: 0)
             }
             if let ack = await uploadSnapshot(snapshot) {
+                guard !Task.isCancelled, purgeGeneration == generation else {
+                    return NativeFlushOfflineResult(flushedCount: 0, remainingCount: 0)
+                }
                 flushedCount += 1
                 if UIApplication.shared.applicationState == .active {
                     delegate?.emitNativeSaveAckToWeb(ack)
@@ -108,8 +156,15 @@ public final class BackgroundSaveManager {
                     pendingAcksForWeb.append(ack)
                 }
             } else {
+                guard !Task.isCancelled, purgeGeneration == generation else {
+                    return NativeFlushOfflineResult(flushedCount: 0, remainingCount: 0)
+                }
                 remaining.append(snapshot)
             }
+        }
+
+        guard !Task.isCancelled, purgeGeneration == generation else {
+            return NativeFlushOfflineResult(flushedCount: 0, remainingCount: 0)
         }
 
         // Persist offline queue ONLY on 1:1 / teacher devices (0 bytes on sharedDevice == true!).
@@ -205,22 +260,37 @@ public final class BackgroundSaveManager {
         UIApplication.shared.endBackgroundTask(idToEnd)
     }
 
+    /// Validates that a workspace or file identifier is a safe single URL path segment
+    /// (rejects empty strings, `.`, `..`, `/`, `%`, and any non-identifier characters).
+    public static func isSafePathSegment(_ segment: String) -> Bool {
+        guard !segment.isEmpty, segment != ".", segment != ".." else {
+            return false
+        }
+        let allowed = CharacterSet(
+            charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
+        )
+        return segment.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
     private func uploadSnapshot(_ snapshot: NativeDirtyFileSnapshot) async -> NativeSaveAckEvent? {
-        let baseUrl = configStore.current.serverBaseUrl
-        var pathSegmentAllowed = CharacterSet.urlPathAllowed
-        pathSegmentAllowed.remove(charactersIn: "/")
-        guard let encodedWorkspaceId = snapshot.workspaceId.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed),
-              let encodedFileId = snapshot.fileId.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed) else {
+        guard Self.isSafePathSegment(snapshot.workspaceId),
+              Self.isSafePathSegment(snapshot.fileId) else {
             return nil
         }
-        let path = "\(OideProtocolConstants.apiPrefix)/workspaces/\(encodedWorkspaceId)/files/\(encodedFileId)"
-        guard let url = URL(string: path, relativeTo: baseUrl)?.absoluteURL else {
+
+        let baseUrl = configStore.current.serverBaseUrl
+        let path = "\(OideProtocolConstants.apiPrefix)/workspaces/\(snapshot.workspaceId)/files/\(snapshot.fileId)"
+        guard let url = URL(string: path, relativeTo: baseUrl)?.absoluteURL,
+              url.standardized.path.hasPrefix("\(OideProtocolConstants.apiPrefix)/workspaces/"),
+              configStore.current.isTrustedIdeOrigin(url) else {
             return nil
         }
 
         var request = URLRequest(url: url)
         request.httpMethod = "PUT"
         request.timeoutInterval = 8.0
+        request.httpShouldHandleCookies = false
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let token = delegate?.currentBearerToken(), !token.isEmpty {
