@@ -183,28 +183,26 @@ function EmbedApp() {
   );
 
   const handleToggleExpand = useCallback(() => {
-    setIsExpanded((prev) => {
-      const next = !prev;
-      const targetHeight = next
-        ? computeExpandedEmbedHeightPx(
-            initialHeightRef.current,
-            typeof window !== "undefined" ? window.screen?.availHeight : undefined,
-          )
-        : initialHeightRef.current;
-      postToHost({
-        type: "oide:resize",
-        protocolVersion: EMBED_PROTOCOL_VERSION,
-        heightPx: targetHeight,
-      });
-      postRawToHost({
-        type: "oide:expand",
-        protocolVersion: EMBED_PROTOCOL_VERSION,
-        expanded: next,
-        heightPx: targetHeight,
-      });
-      return next;
+    const next = !isExpanded;
+    setIsExpanded(next);
+    const targetHeight = next
+      ? computeExpandedEmbedHeightPx(
+          initialHeightRef.current,
+          typeof window !== "undefined" ? window.screen?.availHeight : undefined,
+        )
+      : initialHeightRef.current;
+    postToHost({
+      type: "oide:resize",
+      protocolVersion: EMBED_PROTOCOL_VERSION,
+      heightPx: targetHeight,
     });
-  }, [postRawToHost, postToHost]);
+    postRawToHost({
+      type: "oide:expand",
+      protocolVersion: EMBED_PROTOCOL_VERSION,
+      expanded: next,
+      heightPx: targetHeight,
+    });
+  }, [isExpanded, postRawToHost, postToHost]);
 
   const handleReturnFocusToHost = useCallback(() => {
     const active = document.activeElement;
@@ -550,7 +548,6 @@ function EmbedApp() {
               type="button"
               role="tab"
               aria-selected={codeCompactPane === "editor"}
-              aria-pressed={codeCompactPane === "editor"}
               class={`oide-btn oide-btn--compact${codeCompactPane === "editor" ? " oide-btn--primary" : ""}`}
               onClick={handleCodeBackToEditor}
             >
@@ -560,7 +557,6 @@ function EmbedApp() {
               type="button"
               role="tab"
               aria-selected={codeCompactPane === "result"}
-              aria-pressed={codeCompactPane === "result"}
               class={`oide-btn oide-btn--compact${codeCompactPane === "result" ? " oide-btn--primary" : ""}`}
               onClick={() => setCodeCompactPane("result")}
             >

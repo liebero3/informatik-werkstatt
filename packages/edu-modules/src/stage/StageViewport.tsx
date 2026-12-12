@@ -239,19 +239,24 @@ export function StageViewport({
     setActiveToolView("stage");
   }, []);
 
-  // Mount Canvas2D renderer + ResizeObserver
+  // Mount Canvas2D renderer + ResizeObserver (rootRef tracks compact width even when canvas is hidden)
   useEffect(() => {
     const canvas = canvasRef.current;
     const container = containerRef.current;
+    const root = rootRef.current;
     if (canvas === null || container === null) {
       return;
     }
 
     const rect = container.getBoundingClientRect();
-    const cssWidth = Math.max(200, Math.floor(rect.width || 600));
+    const rootRect = root?.getBoundingClientRect();
+    const cssWidth = Math.max(200, Math.floor(rect.width || rootRect?.width || 600));
     const cssHeight = Math.max(120, Math.floor(rect.height || 360));
     const dpr = clampDpr(typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1);
-    setIsNarrowContainer(isCompactStageWidth(rect.width || cssWidth));
+    const initialMeasuredWidth = rootRect?.width || rect.width;
+    if (initialMeasuredWidth > 0) {
+      setIsNarrowContainer(isCompactStageWidth(initialMeasuredWidth));
+    }
 
     const renderer = new StageCanvas2DRenderer(canvas as unknown as CanvasLike, {
       cssWidth,
@@ -263,26 +268,43 @@ export function StageViewport({
     });
     rendererRef.current = renderer;
 
-    const resizeObserver =
+    const canvasResizeObserver =
       typeof ResizeObserver !== "undefined"
         ? new ResizeObserver((entries) => {
             const entry = entries[0];
             if (entry === undefined) {
               return;
             }
+            if (entry.contentRect.width <= 0 || entry.contentRect.height <= 0) {
+              return;
+            }
             const nextW = Math.max(120, Math.floor(entry.contentRect.width));
             const nextH = Math.max(100, Math.floor(entry.contentRect.height));
             const nextDpr = clampDpr(typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1);
             renderer.resize(nextW, nextH, nextDpr);
+          })
+        : null;
+
+    const rootResizeObserver =
+      typeof ResizeObserver !== "undefined" && root !== null
+        ? new ResizeObserver((entries) => {
+            const entry = entries[0];
+            if (entry === undefined || entry.contentRect.width <= 0) {
+              return;
+            }
             const nextNarrow = isCompactStageWidth(entry.contentRect.width);
             setIsNarrowContainer((prev) => (prev === nextNarrow ? prev : nextNarrow));
           })
         : null;
 
-    resizeObserver?.observe(container);
+    canvasResizeObserver?.observe(container);
+    if (root !== null) {
+      rootResizeObserver?.observe(root);
+    }
 
     return () => {
-      resizeObserver?.disconnect();
+      canvasResizeObserver?.disconnect();
+      rootResizeObserver?.disconnect();
       rendererRef.current = null;
     };
   }, []);

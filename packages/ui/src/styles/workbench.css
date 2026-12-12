@@ -1598,6 +1598,7 @@
   }
 
   .oide-sql-table {
+    --oide-sql-index-col-w: 56px;
     border-collapse: separate;
     border-spacing: 0;
   }
@@ -1610,18 +1611,22 @@
     border-bottom: 2px solid var(--oide-border-strong, var(--oide-border));
   }
 
-  .oide-sql-col-index {
+  .oide-sql-table th.oide-sql-col-index,
+  .oide-sql-table td.oide-sql-col-index {
     position: sticky;
     left: 0;
     z-index: 1;
-    width: 42px;
-    min-width: 42px;
-    max-width: 42px;
+    width: var(--oide-sql-index-col-w);
+    min-width: var(--oide-sql-index-col-w);
+    max-width: var(--oide-sql-index-col-w);
+    padding: 6px 6px;
+    box-sizing: border-box;
     text-align: right;
     color: var(--oide-fg-muted);
     background: var(--oide-surface);
     border-right: 1px solid var(--oide-border);
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
 
   .oide-sql-table thead th.oide-sql-col-index {
@@ -1631,7 +1636,7 @@
 
   .oide-sql-col-pinned {
     position: sticky;
-    left: 42px;
+    left: var(--oide-sql-index-col-w);
     z-index: 1;
     background: var(--oide-surface);
     border-right: 2px solid var(--oide-border-strong, var(--oide-border));

@@ -1,3 +1,4 @@
+import { Fragment } from "preact";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { DiagnosticItem, ThemeId } from "@oide/contracts";
 import { checkSqlProfile, type SqlProfile } from "@oide/sql-engine/profile";
@@ -249,6 +250,22 @@ function SqlResultView({
   const [expandedCards, setExpandedCards] = useState<Readonly<Record<string, boolean>>>({});
   const [canScrollRight, setCanScrollRight] = useState<boolean>(false);
   const tableWrapRef = useRef<HTMLDivElement | null>(null);
+  const rowRefs = useRef<Map<number, HTMLTableRowElement>>(new Map());
+
+  const handleCloseRowDetail = useCallback(() => {
+    const returnIdx = selectedRowIndex;
+    setSelectedRowIndex(null);
+    if (returnIdx !== null) {
+      const targetRow = rowRefs.current.get(returnIdx);
+      if (targetRow !== undefined) {
+        if (typeof requestAnimationFrame !== "undefined") {
+          requestAnimationFrame(() => targetRow.focus());
+        } else {
+          targetRow.focus();
+        }
+      }
+    }
+  }, [selectedRowIndex]);
 
   const pinnedColumn = useMemo(
     () => resolvePinnedColumn(columns, pinnedOverride),
@@ -435,12 +452,12 @@ function SqlResultView({
                     const cellKey = `${idx}:${entry.column}`;
                     const isExpanded = expandedCards[cellKey] === true;
                     return (
-                      <>
-                        <dt key={`${cellKey}:dt`}>
+                      <Fragment key={cellKey}>
+                        <dt>
                           {entry.column}
                           {entry.isPinned ? " (Bezug)" : ""}
                         </dt>
-                        <dd key={`${cellKey}:dd`}>
+                        <dd>
                           <SqlCellValue cell={entry.cell} showFull={isExpanded} />
                           {entry.cell.isTruncated ? (
                             <button
@@ -458,7 +475,7 @@ function SqlResultView({
                             </button>
                           ) : null}
                         </dd>
-                      </>
+                      </Fragment>
                     );
                   })}
                 </dl>
@@ -556,8 +573,15 @@ function SqlResultView({
                       return (
                         <tr
                           key={idx}
+                          ref={(el) => {
+                            if (el !== null) {
+                              rowRefs.current.set(idx, el);
+                            } else {
+                              rowRefs.current.delete(idx);
+                            }
+                          }}
                           tabIndex={0}
-                          aria-selected={isSelected}
+                          data-selected={isSelected ? "true" : undefined}
                           class={`oide-sql-row-interactive${isSelected ? " oide-sql-row-selected" : ""}`}
                           title="Klicken oder Enter drücken für vollständige Zeilendetails"
                           onClick={() =>
@@ -598,6 +622,12 @@ function SqlResultView({
               role="region"
               aria-label={`Zeilendetails Zeile #${selectedRowIndex + 1}`}
               class="oide-sql-row-card oide-sql-row-card--detail"
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  handleCloseRowDetail();
+                }
+              }}
             >
               <div
                 style={{
@@ -640,7 +670,7 @@ function SqlResultView({
                   <button
                     type="button"
                     class="oide-btn oide-btn--compact"
-                    onClick={() => setSelectedRowIndex(null)}
+                    onClick={handleCloseRowDetail}
                   >
                     Schließen
                   </button>
@@ -648,15 +678,15 @@ function SqlResultView({
               </div>
               <dl class="oide-sql-kv-list oide-code">
                 {selectedRowEntries.map((entry) => (
-                  <>
-                    <dt key={`${entry.column}:dt`}>
+                  <Fragment key={entry.column}>
+                    <dt>
                       {entry.column}
                       {entry.isPinned ? " (Bezug)" : ""}
                     </dt>
-                    <dd key={`${entry.column}:dd`}>
+                    <dd>
                       <SqlCellValue cell={entry.cell} showFull={true} />
                     </dd>
-                  </>
+                  </Fragment>
                 ))}
               </dl>
             </section>
@@ -1040,7 +1070,6 @@ export function SqlWorkspaceView({
               type="button"
               role="tab"
               aria-selected={compactPane === "editor"}
-              aria-pressed={compactPane === "editor"}
               class={`oide-btn oide-btn--compact${compactPane === "editor" ? " oide-btn--primary" : ""}`}
               onClick={handleBackToCode}
             >
@@ -1050,7 +1079,6 @@ export function SqlWorkspaceView({
               type="button"
               role="tab"
               aria-selected={compactPane === "result"}
-              aria-pressed={compactPane === "result"}
               class={`oide-btn oide-btn--compact${compactPane === "result" ? " oide-btn--primary" : ""}`}
               onClick={() => setCompactPane("result")}
             >

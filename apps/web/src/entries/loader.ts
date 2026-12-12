@@ -271,7 +271,11 @@ export class OideEmbedElement extends BaseHTMLElement {
         this.iframe.style.height = msg["expanded"]
           ? resolveExpandedEmbedHeight(window.innerHeight)
           : this.baseH;
-      } else if (type === "oide:resize" && typeof msg["heightPx"] === "number") {
+      } else if (
+        type === "oide:resize" &&
+        typeof msg["heightPx"] === "number" &&
+        Number.isFinite(msg["heightPx"])
+      ) {
         const h = Math.min(2400, Math.max(120, Math.round(msg["heightPx"])));
         this.iframe.style.height = `${h}px`;
       } else if (type === "oide:focus-host") {

@@ -184,14 +184,15 @@ export function computeQueryStepDeltas(
     const prevRowCount = prev !== null ? prev.rowCount : null;
     const rowDelta = prevRowCount !== null ? step.rowCount - prevRowCount : null;
 
+    const unit = step.rowCount === 1 ? "Zeile" : "Zeilen";
     let rowDeltaLabelDe: string;
     if (prevRowCount === null) {
-      rowDeltaLabelDe = `${step.rowCount} ${step.rowCount === 1 ? "Zeile" : "Zeilen"} geladen`;
+      rowDeltaLabelDe = `${step.rowCount} ${unit} geladen`;
     } else if (rowDelta === 0) {
-      rowDeltaLabelDe = `${prevRowCount} → ${step.rowCount} Zeilen (unverändert)`;
+      rowDeltaLabelDe = `${prevRowCount} → ${step.rowCount} ${unit} (unverändert)`;
     } else {
       const sign = rowDelta! > 0 ? "+" : "";
-      rowDeltaLabelDe = `${prevRowCount} → ${step.rowCount} Zeilen (${sign}${rowDelta})`;
+      rowDeltaLabelDe = `${prevRowCount} → ${step.rowCount} ${unit} (${sign}${rowDelta})`;
     }
 
     const prevColSet = new Set(prev?.columns ?? []);
