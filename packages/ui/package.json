@@ -29,6 +29,10 @@
       "types": "./dist/editor/smart-quotes.d.ts",
       "import": "./dist/editor/smart-quotes.js"
     },
+    "./snapshot-history": {
+      "types": "./dist/components/SnapshotHistoryModal.d.ts",
+      "import": "./dist/components/SnapshotHistoryModal.js"
+    },
     "./styles/tokens.css": "./src/styles/tokens.css",
     "./styles/workbench.css": "./src/styles/workbench.css"
   },

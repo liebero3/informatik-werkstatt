@@ -1,4 +1,4 @@
-import { render } from "preact";
+import { render, type ComponentType } from "preact";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   OIDE_API_PREFIX,
@@ -53,7 +53,6 @@ import {
   PlayIcon,
   PrimmPhaseStepper,
   SafeMarkdown,
-  SnapshotHistoryModal,
   TieredHintsPanel,
   WorkbenchShell,
   WorkshopSkeleton,
@@ -69,12 +68,17 @@ import {
   type EditorTabSize,
   type PrimmPhase,
   type RemoteCollaboratorCursor,
-  type SnapshotHistoryEntry,
-  type SnapshotRefKind,
   type WorkbenchInspectorTab,
   type WorkbenchModule,
   type WorkbenchToolbarAction,
 } from "@oide/ui";
+import type {
+  SnapshotHistoryEntry,
+  SnapshotHistoryModalProps,
+  SnapshotRefKind,
+} from "@oide/ui/snapshot-history";
+
+let cachedSnapshotHistoryModal: ComponentType<SnapshotHistoryModalProps> | null = null;
 import {
   DEFAULT_JAVA_SOURCE,
   getDefaultWorkshopSpec,
@@ -538,10 +542,40 @@ function IdeApp() {
     readonly isChunkStale: boolean;
   } | null>(null);
 
-  // Snapshot History & Diff modal state (#70)
+  // Snapshot History & Diff modal state (#70, lazy-loaded chunk to protect Zone-1 budget)
   const [historyModalOpen, setHistoryModalOpen] = useState<boolean>(false);
   const [historyEntries, setHistoryEntries] = useState<readonly SnapshotHistoryEntry[]>([]);
   const [historyRestoring, setHistoryRestoring] = useState<boolean>(false);
+  const [HistoryModalComp, setHistoryModalComp] = useState<
+    ComponentType<SnapshotHistoryModalProps> | null
+  >(() => cachedSnapshotHistoryModal);
+  const [historyChunkError, setHistoryChunkError] = useState<string | null>(null);
+  const [historyChunkRetryTick, setHistoryChunkRetryTick] = useState<number>(0);
+
+  useEffect(() => {
+    if (!historyModalOpen || HistoryModalComp !== null) {
+      return;
+    }
+    let cancelled = false;
+    setHistoryChunkError(null);
+    void import("@oide/ui/snapshot-history")
+      .then((mod) => {
+        cachedSnapshotHistoryModal = mod.SnapshotHistoryModal;
+        if (!cancelled) {
+          setHistoryModalComp(() => mod.SnapshotHistoryModal);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setHistoryChunkError(
+            "Verlaufsansicht konnte nicht geladen werden. Bitte erneut versuchen.",
+          );
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [historyModalOpen, HistoryModalComp, historyChunkRetryTick]);
 
   const activeFile = useMemo(
     () =>
@@ -6252,19 +6286,66 @@ function IdeApp() {
         {...(knownIdentifiers !== undefined ? { knownIdentifiers } : {})}
       />
 
-      <SnapshotHistoryModal
-        open={historyModalOpen}
-        snapshots={historyEntries}
-        currentFiles={currentFilesMap}
-        initialFilePath={activeFilePath}
-        readOnly={isExamMode || activeWorkspace?.frozen === true}
-        restoring={historyRestoring}
-        theme={theme}
-        profileId={profile}
-        motionMode={resolveShellMotionMode(isExamMode)}
-        onClose={() => setHistoryModalOpen(false)}
-        onRestore={(oid) => void handleRestoreSnapshot(oid)}
-      />
+      {historyModalOpen && HistoryModalComp !== null ? (
+        <HistoryModalComp
+          open={historyModalOpen}
+          snapshots={historyEntries}
+          currentFiles={currentFilesMap}
+          initialFilePath={activeFilePath}
+          readOnly={isExamMode || activeWorkspace?.frozen === true}
+          restoring={historyRestoring}
+          theme={theme}
+          profileId={profile}
+          motionMode={resolveShellMotionMode(isExamMode)}
+          onClose={() => setHistoryModalOpen(false)}
+          onRestore={(oid) => void handleRestoreSnapshot(oid)}
+        />
+      ) : historyModalOpen ? (
+        <div
+          class="oide-modal-backdrop"
+          data-theme={theme}
+          data-profile={profile}
+          data-motion={resolveShellMotionMode(isExamMode)}
+          onClick={(event) => {
+            if (event.target === event.currentTarget) {
+              setHistoryModalOpen(false);
+            }
+          }}
+        >
+          <div
+            class="oide-modal oide-history-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Verlauf & Vergleich"
+          >
+            <div class="oide-empty-state" role={historyChunkError !== null ? "alert" : "status"}>
+              {historyChunkError !== null ? (
+                <>
+                  <p style={{ margin: "0 0 10px 0" }}>{historyChunkError}</p>
+                  <div class="oide-topbar-group" style={{ justifyContent: "center" }}>
+                    <button
+                      type="button"
+                      class="oide-btn oide-btn--primary"
+                      onClick={() => setHistoryChunkRetryTick((t) => t + 1)}
+                    >
+                      Erneut versuchen
+                    </button>
+                    <button
+                      type="button"
+                      class="oide-btn"
+                      onClick={() => setHistoryModalOpen(false)}
+                    >
+                      Schließen
+                    </button>
+                  </div>
+                </>
+              ) : (
+                "Verlaufsansicht wird geladen…"
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
     </>
   );
 }

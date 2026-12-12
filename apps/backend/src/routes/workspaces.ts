@@ -4,18 +4,22 @@ import type { FastifyInstance } from "fastify";
 import {
   ApiErrorSchema,
   CreateWorkspaceFileRequestSchema,
+  CreateWorkspaceSnapshotRequestSchema,
   FileSaveRequestSchema,
   FileSaveResponseSchema,
   ModuleKindSchema,
   OIDE_API_PREFIX,
   RenameWorkspaceFileRequestSchema,
+  Value,
   WorkspaceDetailSchema,
   WorkspaceFileMutationResponseSchema,
   WorkspaceSnapshotDetailResponseSchema,
   WorkspaceSnapshotListResponseSchema,
+  WorkspaceSnapshotRestoreRequestSchema,
   WorkspaceSnapshotRestoreResponseSchema,
   WorkspaceSummarySchema,
   type CreateWorkspaceFileRequest,
+  type CreateWorkspaceSnapshotRequest,
   type FileSaveRequest,
   type FileSaveResponse,
   type ModuleKind,
@@ -25,6 +29,8 @@ import {
   type WorkspaceFile,
   type WorkspaceSnapshotFile,
   type WorkspaceSnapshotKind,
+  type WorkspaceSnapshotRestoreMode,
+  type WorkspaceSnapshotRestoreRequest,
   type WorkspaceSnapshotSummary,
   type WorkspaceSummary,
 } from "@oide/contracts";
@@ -50,10 +56,55 @@ const MAX_FILE_PATH_DEPTH = 6;
 const MAX_WORKSPACE_FILES = 32;
 const MAX_INITIAL_FILE_BYTES = 256 * 1024;
 const MAX_SNAPSHOT_LIST_LIMIT = 50;
+const MAX_SNAPSHOT_OFFSET = 100_000;
+const MAX_SNAPSHOT_LABEL_LENGTH = 80;
 const MAX_SNAPSHOT_TEXT_BYTES = 256 * 1024;
 const DEFAULT_FILE_MIME_TYPE = "text/plain; charset=utf-8";
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS_GLOBAL_RE = /[\x00-\x1f\x7f]+/g;
+
+function sanitizeSnapshotText(raw: string | undefined, maxLength: number): string {
+  if (raw === undefined) {
+    return "";
+  }
+  return raw
+    .replace(CONTROL_CHARS_GLOBAL_RE, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLength);
+}
+
+function buildUniqueCopyPath(
+  sourcePath: string,
+  existingPaths: ReadonlySet<string>,
+): string | null {
+  const slashIdx = sourcePath.lastIndexOf("/");
+  const dir = slashIdx >= 0 ? sourcePath.slice(0, slashIdx + 1) : "";
+  const fileName = slashIdx >= 0 ? sourcePath.slice(slashIdx + 1) : sourcePath;
+  const dotIdx = fileName.lastIndexOf(".");
+  const stem = dotIdx > 0 ? fileName.slice(0, dotIdx) : fileName;
+  const ext = dotIdx > 0 ? fileName.slice(dotIdx) : "";
+
+  for (let attempt = 1; attempt <= 99; attempt += 1) {
+    const suffix = attempt === 1 ? ".copy" : `.copy-${attempt}`;
+    const maxStemLen = Math.max(
+      1,
+      MAX_FILE_PATH_LENGTH - dir.length - suffix.length - ext.length,
+    );
+    const candidate = `${dir}${stem.slice(0, maxStemLen)}${suffix}${ext}`;
+    const validated = validateWorkspaceFilePath(candidate);
+    if (
+      validated.ok &&
+      !isHiddenTestConventionPath(validated.path) &&
+      !hasPathHierarchyConflict(validated.path, existingPaths)
+    ) {
+      return validated.path;
+    }
+  }
+  return null;
+}
 
 /**
  * Validates a safe relative workspace file path (no traversal, no absolute paths,
@@ -172,11 +223,53 @@ interface SnapshotRow {
   reason: string;
   message: string | null;
   changed_files: number;
+  changes_json?: string | null;
   created_at: string;
 }
 
-function mapSnapshotSummary(row: SnapshotRow): WorkspaceSnapshotSummary {
+function parseSnapshotChangedPaths(
+  rawJson: string | null | undefined,
+  allowHidden: boolean,
+  hiddenPathSet: ReadonlySet<string>,
+): string[] | undefined {
+  if (typeof rawJson !== "string" || rawJson.length === 0) {
+    return undefined;
+  }
+  try {
+    const parsed: unknown = JSON.parse(rawJson);
+    if (!Array.isArray(parsed)) {
+      return undefined;
+    }
+    const paths: string[] = [];
+    for (const item of parsed) {
+      if (typeof item !== "string" || item.length === 0 || item.length > MAX_FILE_PATH_LENGTH) {
+        continue;
+      }
+      if (!allowHidden && (hiddenPathSet.has(item) || isHiddenTestConventionPath(item))) {
+        continue;
+      }
+      paths.push(item);
+      if (paths.length >= 64) {
+        break;
+      }
+    }
+    return paths.length > 0 ? paths : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function mapSnapshotSummary(
+  row: SnapshotRow,
+  allowHidden = false,
+  hiddenPathSet: ReadonlySet<string> = new Set(),
+): WorkspaceSnapshotSummary {
   const trimmedMsg = row.message?.trim() ?? "";
+  const changedFilePaths = parseSnapshotChangedPaths(
+    row.changes_json,
+    allowHidden,
+    hiddenPathSet,
+  );
   return {
     id: String(row.id),
     label: trimmedMsg.length > 0 ? trimmedMsg : row.reason,
@@ -185,6 +278,7 @@ function mapSnapshotSummary(row: SnapshotRow): WorkspaceSnapshotSummary {
     commitSha: row.oid,
     createdAt: row.created_at,
     fileCount: row.changed_files,
+    ...(changedFilePaths !== undefined ? { changedFilePaths } : {}),
   };
 }
 
@@ -270,14 +364,10 @@ const CreateWorkspaceRequestSchema = Type.Object(
 );
 type CreateWorkspaceRequest = Static<typeof CreateWorkspaceRequestSchema>;
 
-const CreateSnapshotRequestSchema = Type.Object(
-  {
-    message: Type.Optional(Type.String({ maxLength: 500 })),
-    reason: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
-  },
-  { additionalProperties: false },
+const CreateSnapshotRequestSchema = Type.Optional(
+  CreateWorkspaceSnapshotRequestSchema,
 );
-type CreateSnapshotRequest = Static<typeof CreateSnapshotRequestSchema>;
+type CreateSnapshotRequest = CreateWorkspaceSnapshotRequest;
 
 const ShowcaseOptOutRequestSchema = Type.Object(
   {
@@ -324,6 +414,14 @@ interface WorkspaceFileRow {
   last_save_client_seq: number;
   last_save_hash: string | null;
   updated_at: string;
+}
+
+function parseNonNegativeInt(raw: string): number | null {
+  if (!/^\d+$/.test(raw)) {
+    return null;
+  }
+  const n = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
 }
 
 function parsePositiveIntId(raw: string): number | null {
@@ -1448,8 +1546,20 @@ export function registerWorkspaceRoutes(
       const userId = Number.parseInt(principal.userId, 10);
       const authorKind =
         principal.schoolRole === "student" ? "student" : "teacher";
-      const message = body.message?.trim() || "Manual snapshot";
-      const reason = body.reason?.trim() || "manual";
+      const sanitizedLabel = sanitizeSnapshotText(
+        body.label,
+        MAX_SNAPSHOT_LABEL_LENGTH,
+      );
+      const sanitizedMessage = sanitizeSnapshotText(body.message, 500);
+      const message =
+        sanitizedLabel.length > 0
+          ? sanitizedLabel
+          : sanitizedMessage.length > 0
+            ? sanitizedMessage
+            : "Manual snapshot";
+      const sanitizedReason = sanitizeSnapshotText(body.reason, 64);
+      const reason = sanitizedReason.length > 0 ? sanitizedReason : "manual";
+      const changedPathsJson = JSON.stringify(loaded.files.map((f) => f.path));
       const nowIso = new Date().toISOString();
 
       // Commit to bare Git object store OUTSIDE writeTx!
@@ -1466,8 +1576,8 @@ export function registerWorkspaceRoutes(
           .prepare(
             `INSERT OR IGNORE INTO snapshots (
                workspace_id, ref, oid, parent_oid, tree_oid, reason, message,
-               changed_files, resolved_issues_json, created_at
-             ) VALUES (?, 'refs/oide/manual', ?, ?, ?, ?, ?, ?, ?, ?)`,
+               changed_files, changes_json, resolved_issues_json, created_at
+             ) VALUES (?, 'refs/oide/manual', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             wsId,
@@ -1477,6 +1587,7 @@ export function registerWorkspaceRoutes(
             reason,
             message,
             loaded.files.length,
+            changedPathsJson,
             JSON.stringify(commit.resolvedIssues),
             nowIso,
           );
@@ -1495,6 +1606,7 @@ export function registerWorkspaceRoutes(
         id: String(snapshotId),
         workspaceId: String(wsId),
         ref: "refs/oide/manual",
+        label: message,
         oid: commit.oid,
         treeOid: commit.treeOid,
         parentOid: commit.parentOid,
@@ -2433,7 +2545,11 @@ export function registerWorkspaceRoutes(
         });
       }
 
-      const query = (request.query ?? {}) as { limit?: string };
+      const query = (request.query ?? {}) as {
+        limit?: string;
+        beforeSeq?: string;
+        offset?: string;
+      };
       let limit = MAX_SNAPSHOT_LIST_LIMIT;
       if (query.limit !== undefined) {
         const parsedLimit = parsePositiveIntId(query.limit);
@@ -2444,6 +2560,29 @@ export function registerWorkspaceRoutes(
           });
         }
         limit = Math.min(parsedLimit, MAX_SNAPSHOT_LIST_LIMIT);
+      }
+
+      let beforeSeq: number | null = null;
+      if (query.beforeSeq !== undefined) {
+        beforeSeq = parsePositiveIntId(query.beforeSeq);
+        if (beforeSeq === null) {
+          return reply.code(400).send({
+            code: "invalid_before_seq",
+            message: "Invalid beforeSeq query parameter",
+          });
+        }
+      }
+
+      let offset = 0;
+      if (query.offset !== undefined) {
+        const parsedOffset = parseNonNegativeInt(query.offset);
+        if (parsedOffset === null || parsedOffset > MAX_SNAPSHOT_OFFSET) {
+          return reply.code(400).send({
+            code: "invalid_offset",
+            message: "Invalid offset query parameter",
+          });
+        }
+        offset = parsedOffset;
       }
 
       const wsMeta = dbManager.read((db) => {
@@ -2471,22 +2610,69 @@ export function registerWorkspaceRoutes(
         });
       }
 
-      const rows = dbManager.read((db) => {
-        return db
-          .prepare(
-            `SELECT id, workspace_id, ref, oid, parent_oid, tree_oid,
-                    reason, message, changed_files, created_at
-               FROM snapshots
-              WHERE workspace_id = ?
-              ORDER BY created_at DESC, id DESC
-              LIMIT ?`,
-          )
-          .all(wsId, limit) as unknown as SnapshotRow[];
+      const allowHidden = canAccessHiddenFiles(dbManager, wsMeta, principal);
+
+      const { rows, totalCount, hiddenPaths } = dbManager.read((db) => {
+        const countRow = db
+          .prepare("SELECT COUNT(*) AS cnt FROM snapshots WHERE workspace_id = ?")
+          .get(wsId) as { cnt: number };
+
+        const fetchedRows =
+          beforeSeq !== null
+            ? (db
+                .prepare(
+                  `SELECT id, workspace_id, ref, oid, parent_oid, tree_oid,
+                          reason, message, changed_files, changes_json, created_at
+                     FROM snapshots
+                    WHERE workspace_id = ? AND id < ?
+                    ORDER BY id DESC
+                    LIMIT ?`,
+                )
+                .all(wsId, beforeSeq, limit + 1) as unknown as SnapshotRow[])
+            : (db
+                .prepare(
+                  `SELECT id, workspace_id, ref, oid, parent_oid, tree_oid,
+                          reason, message, changed_files, changes_json, created_at
+                     FROM snapshots
+                    WHERE workspace_id = ?
+                    ORDER BY id DESC
+                    LIMIT ? OFFSET ?`,
+                )
+                .all(wsId, limit + 1, offset) as unknown as SnapshotRow[]);
+
+        const hidden = allowHidden
+          ? []
+          : (
+              db
+                .prepare(
+                  "SELECT path FROM workspace_files WHERE workspace_id = ? AND is_hidden_test = 1",
+                )
+                .all(wsId) as Array<{ path: string }>
+            ).map((r) => r.path);
+
+        return {
+          rows: fetchedRows,
+          totalCount: Number(countRow.cnt),
+          hiddenPaths: hidden,
+        };
       });
+
+      const hasMore = rows.length > limit;
+      const pageRows = hasMore ? rows.slice(0, limit) : rows;
+      const hiddenPathSet = new Set<string>(hiddenPaths);
+      const nextBeforeSeq =
+        hasMore && pageRows.length > 0
+          ? String(pageRows[pageRows.length - 1]!.id)
+          : undefined;
 
       return reply.code(200).send({
         workspaceId: String(wsId),
-        snapshots: rows.map(mapSnapshotSummary),
+        snapshots: pageRows.map((row) =>
+          mapSnapshotSummary(row, allowHidden, hiddenPathSet),
+        ),
+        hasMore,
+        ...(nextBeforeSeq !== undefined ? { nextBeforeSeq } : {}),
+        totalCount,
       });
     },
   );
@@ -2536,7 +2722,7 @@ export function registerWorkspaceRoutes(
         const snap = db
           .prepare(
             `SELECT id, workspace_id, ref, oid, parent_oid, tree_oid,
-                    reason, message, changed_files, created_at
+                    reason, message, changed_files, changes_json, created_at
                FROM snapshots
               WHERE id = ? AND workspace_id = ?`,
           )
@@ -2603,13 +2789,13 @@ export function registerWorkspaceRoutes(
 
       return reply.code(200).send({
         workspaceId: String(wsId),
-        snapshot: mapSnapshotSummary(loaded.snap),
+        snapshot: mapSnapshotSummary(loaded.snap, allowHidden, hiddenPathSet),
         files,
       });
     },
   );
 
-  // POST /api/v2/workspaces/:wsId/snapshots/:snapId/restore — Safe restore with automatic pre-restore safety snapshot
+  // POST /api/v2/workspaces/:wsId/snapshots/:snapId/restore — Safe restore (full or single-file / copy) with automatic pre-restore safety snapshot
   app.post(
     `${OIDE_API_PREFIX}/workspaces/:wsId/snapshots/:snapId/restore`,
     {
@@ -2639,6 +2825,62 @@ export function registerWorkspaceRoutes(
           code: "invalid_id",
           message: "Invalid workspaceId or snapshotId",
         });
+      }
+
+      if (
+        request.body !== undefined &&
+        request.body !== null &&
+        !Value.Check(WorkspaceSnapshotRestoreRequestSchema, request.body)
+      ) {
+        return reply.code(400).send({
+          code: "invalid_restore_request",
+          message: "Invalid snapshot restore request body",
+        });
+      }
+
+      const body = (request.body ?? {}) as WorkspaceSnapshotRestoreRequest;
+      const requestedFilePath = body.filePath;
+      const requestedMode: WorkspaceSnapshotRestoreMode = body.mode ?? "restore";
+      const requestedTargetPath = body.targetPath;
+
+      if (
+        (requestedMode === "copy" || requestedTargetPath !== undefined) &&
+        requestedFilePath === undefined
+      ) {
+        return reply.code(400).send({
+          code: "invalid_restore_request",
+          message: "filePath is required when using single-file copy or targetPath",
+        });
+      }
+
+      let validatedFilePath: { readonly path: string; readonly name: string } | null = null;
+      if (requestedFilePath !== undefined) {
+        const checked = validateWorkspaceFilePath(requestedFilePath);
+        if (!checked.ok) {
+          return reply.code(400).send({
+            code: "invalid_file_path",
+            message: checked.message,
+          });
+        }
+        validatedFilePath = { path: checked.path, name: checked.name };
+      }
+
+      let validatedTargetPath: { readonly path: string; readonly name: string } | null = null;
+      if (requestedTargetPath !== undefined) {
+        if (requestedMode !== "copy" && requestedTargetPath !== validatedFilePath?.path) {
+          return reply.code(400).send({
+            code: "invalid_restore_request",
+            message: "targetPath is only supported when mode is 'copy'",
+          });
+        }
+        const checked = validateWorkspaceFilePath(requestedTargetPath);
+        if (!checked.ok) {
+          return reply.code(400).send({
+            code: "invalid_file_path",
+            message: checked.message,
+          });
+        }
+        validatedTargetPath = { path: checked.path, name: checked.name };
       }
 
       const principal = request.authContext!.principal;
@@ -2672,7 +2914,7 @@ export function registerWorkspaceRoutes(
         const snap = db
           .prepare(
             `SELECT id, workspace_id, ref, oid, parent_oid, tree_oid,
-                    reason, message, changed_files, created_at
+                    reason, message, changed_files, changes_json, created_at
                FROM snapshots
               WHERE id = ? AND workspace_id = ?`,
           )
@@ -2689,7 +2931,16 @@ export function registerWorkspaceRoutes(
               ORDER BY path ASC`,
           )
           .all(wsId) as Array<{ path: string; content_text: string }>;
-        return { status: "ok" as const, ws, snap, currentFiles };
+        const hiddenPaths = (
+          db
+            .prepare(
+              `SELECT path
+                 FROM workspace_files
+                WHERE workspace_id = ? AND is_folder = 0 AND is_hidden_test = 1`,
+            )
+            .all(wsId) as Array<{ path: string }>
+        ).map((r) => r.path);
+        return { status: "ok" as const, ws, snap, currentFiles, hiddenPaths };
       });
 
       if (preflight.status === "ws_not_found") {
@@ -2726,6 +2977,34 @@ export function registerWorkspaceRoutes(
         });
       }
 
+      const allowHidden = canAccessHiddenFiles(dbManager, preflight.ws, principal);
+      const hiddenPathSet = allowHidden
+        ? new Set<string>()
+        : new Set<string>(preflight.hiddenPaths);
+
+      if (
+        validatedFilePath !== null &&
+        !allowHidden &&
+        (hiddenPathSet.has(validatedFilePath.path) ||
+          isHiddenTestConventionPath(validatedFilePath.path))
+      ) {
+        return reply.code(404).send({
+          code: "snapshot_file_not_found",
+          message: "File not found in snapshot",
+        });
+      }
+      if (
+        validatedTargetPath !== null &&
+        !allowHidden &&
+        (hiddenPathSet.has(validatedTargetPath.path) ||
+          isHiddenTestConventionPath(validatedTargetPath.path))
+      ) {
+        return reply.code(403).send({
+          code: "forbidden_file_path",
+          message: "Target file path is reserved",
+        });
+      }
+
       // Reconstruct target snapshot files from GitObjectStore outside writeTx.
       let targetCommitFiles: Map<string, Buffer>;
       try {
@@ -2740,8 +3019,6 @@ export function registerWorkspaceRoutes(
         });
       }
 
-      const allowHidden = canAccessHiddenFiles(dbManager, preflight.ws, principal);
-
       const restoredEntries: Array<{
         readonly path: string;
         readonly name: string;
@@ -2750,30 +3027,66 @@ export function registerWorkspaceRoutes(
         readonly sizeBytes: number;
       }> = [];
 
-      for (const [filePath, buf] of targetCommitFiles.entries()) {
-        if (!allowHidden && isHiddenTestConventionPath(filePath)) {
-          continue;
+      let singleFileEntry: {
+        readonly sourcePath: string;
+        readonly content: string;
+        readonly sha256: string;
+        readonly sizeBytes: number;
+      } | null = null;
+
+      if (validatedFilePath !== null) {
+        const buf = targetCommitFiles.get(validatedFilePath.path);
+        if (buf === undefined) {
+          return reply.code(404).send({
+            code: "snapshot_file_not_found",
+            message: `File '${validatedFilePath.path}' not found in snapshot`,
+          });
         }
-        const validated = validateWorkspaceFilePath(filePath);
-        if (!validated.ok || isBinaryBuffer(buf)) {
-          continue;
+        if (isBinaryBuffer(buf)) {
+          return reply.code(400).send({
+            code: "binary_file_not_restorable",
+            message: "Binary snapshot files cannot be restored into the text editor",
+          });
         }
         if (buf.byteLength > MAX_INITIAL_FILE_BYTES) {
           return reply.code(400).send({
             code: "file_too_large",
-            message: `Snapshot file '${validated.path}' exceeds maximum restorable size of ${MAX_INITIAL_FILE_BYTES} bytes`,
+            message: `Snapshot file '${validatedFilePath.path}' exceeds maximum restorable size of ${MAX_INITIAL_FILE_BYTES} bytes`,
           });
         }
         const content = buf.toString("utf8");
-        restoredEntries.push({
-          path: validated.path,
-          name: validated.name,
+        singleFileEntry = {
+          sourcePath: validatedFilePath.path,
           content,
           sha256: sha256Hex(content),
           sizeBytes: Buffer.byteLength(content, "utf8"),
-        });
+        };
+      } else {
+        for (const [filePath, buf] of targetCommitFiles.entries()) {
+          if (!allowHidden && isHiddenTestConventionPath(filePath)) {
+            continue;
+          }
+          const validated = validateWorkspaceFilePath(filePath);
+          if (!validated.ok || isBinaryBuffer(buf)) {
+            continue;
+          }
+          if (buf.byteLength > MAX_INITIAL_FILE_BYTES) {
+            return reply.code(400).send({
+              code: "file_too_large",
+              message: `Snapshot file '${validated.path}' exceeds maximum restorable size of ${MAX_INITIAL_FILE_BYTES} bytes`,
+            });
+          }
+          const content = buf.toString("utf8");
+          restoredEntries.push({
+            path: validated.path,
+            name: validated.name,
+            content,
+            sha256: sha256Hex(content),
+            sizeBytes: Buffer.byteLength(content, "utf8"),
+          });
+        }
+        restoredEntries.sort((a, b) => a.path.localeCompare(b.path));
       }
-      restoredEntries.sort((a, b) => a.path.localeCompare(b.path));
 
       // Create safety auto-snapshot of the current workspace state BEFORE restoring!
       const currentFileMap = new Map<string, string>();
@@ -2784,7 +3097,13 @@ export function registerWorkspaceRoutes(
       const userId = Number.parseInt(principal.userId, 10);
       const authorKind =
         principal.schoolRole === "student" ? "student" : "teacher";
-      const safetyMessage = `Auto-snapshot before restoring snapshot #${snapId}`;
+      const safetyMessage =
+        singleFileEntry !== null
+          ? `Auto-snapshot before ${requestedMode === "copy" ? "copying" : "restoring"} ${singleFileEntry.sourcePath} from snapshot #${snapId}`
+          : `Auto-snapshot before restoring snapshot #${snapId}`;
+      const safetyChangedPathsJson = JSON.stringify(
+        preflight.currentFiles.map((f) => f.path),
+      );
       const safetyNowIso = new Date().toISOString();
 
       const safetyCommit = await gitStore.commitSnapshot({
@@ -2803,6 +3122,10 @@ export function registerWorkspaceRoutes(
         | { readonly kind: "readonly" }
         | { readonly kind: "concurrent_modification" }
         | { readonly kind: "path_conflict" }
+        | { readonly kind: "file_locked" }
+        | { readonly kind: "file_hidden" }
+        | { readonly kind: "file_already_exists" }
+        | { readonly kind: "copy_path_exhausted" }
         | { readonly kind: "empty_restore" }
         | { readonly kind: "max_files" }
         | {
@@ -2810,6 +3133,7 @@ export function registerWorkspaceRoutes(
             readonly safetySnapshotId: number;
             readonly optOutBecameTrue: boolean;
             readonly courseId: number | null;
+            readonly restoredFilePath?: string;
           };
 
       const txResult: RestoreTxResult = dbManager.writeTx((db) => {
@@ -2863,6 +3187,164 @@ export function registerWorkspaceRoutes(
         }>;
 
         const existingByPath = new Map(existingFiles.map((f) => [f.path, f]));
+        const allExistingPaths = new Set(existingFiles.map((f) => f.path));
+
+        const recordSafetySnapshot = (): number => {
+          const safetyInsert = db
+            .prepare(
+              `INSERT OR IGNORE INTO snapshots (
+                 workspace_id, ref, oid, parent_oid, tree_oid, reason, message,
+                 changed_files, changes_json, resolved_issues_json, created_at
+               ) VALUES (?, 'refs/oide/auto', ?, ?, ?, 'pre_restore', ?, ?, ?, '[]', ?)`,
+            )
+            .run(
+              wsId,
+              safetyCommit.oid,
+              safetyCommit.parentOid,
+              safetyCommit.treeOid,
+              safetyMessage,
+              preflight.currentFiles.length,
+              safetyChangedPathsJson,
+              safetyNowIso,
+            );
+          if (Number(safetyInsert.changes) === 0) {
+            const existing = db
+              .prepare(
+                "SELECT id FROM snapshots WHERE workspace_id = ? AND ref = 'refs/oide/auto' AND oid = ?",
+              )
+              .get(wsId, safetyCommit.oid) as { id: number };
+            return existing.id;
+          }
+          return Number(safetyInsert.lastInsertRowid);
+        };
+
+        const updateStmt = db.prepare(
+          `UPDATE workspace_files
+              SET content_text = ?,
+                  content_sha256 = ?,
+                  size_bytes = ?,
+                  version = version + 1,
+                  last_save_session_id = NULL,
+                  last_save_client_seq = 0,
+                  last_save_hash = ?,
+                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+            WHERE id = ?`,
+        );
+        const insertStmt = db.prepare(
+          `INSERT INTO workspace_files (
+             workspace_id, path, name, sorting_order, mime_type,
+             content_text, content_sha256, size_bytes
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+
+        let nextOrder =
+          existingFiles.reduce(
+            (acc, f) => (f.sorting_order > acc ? f.sorting_order : acc),
+            -1,
+          ) + 1;
+
+        // Single-file restore or copy branch
+        if (singleFileEntry !== null) {
+          const sourceExisting = existingByPath.get(singleFileEntry.sourcePath);
+          if (sourceExisting !== undefined && sourceExisting.is_hidden_test === 1 && !allowHidden) {
+            return { kind: "file_hidden" };
+          }
+
+          let destPath: string;
+          let destName: string;
+          if (requestedMode === "copy") {
+            if (validatedTargetPath !== null) {
+              if (existingByPath.has(validatedTargetPath.path)) {
+                return { kind: "file_already_exists" };
+              }
+              if (hasPathHierarchyConflict(validatedTargetPath.path, allExistingPaths)) {
+                return { kind: "path_conflict" };
+              }
+              destPath = validatedTargetPath.path;
+              destName = validatedTargetPath.name;
+            } else {
+              const generated = buildUniqueCopyPath(
+                singleFileEntry.sourcePath,
+                allExistingPaths,
+              );
+              if (generated === null) {
+                return { kind: "copy_path_exhausted" };
+              }
+              destPath = generated;
+              destName = generated.split("/").pop() ?? generated;
+            }
+          } else {
+            destPath = singleFileEntry.sourcePath;
+            destName = destPath.split("/").pop() ?? destPath;
+            const targetExisting = existingByPath.get(destPath);
+            if (targetExisting !== undefined) {
+              if (targetExisting.is_locked === 1) {
+                return { kind: "file_locked" };
+              }
+              if (targetExisting.is_hidden_test === 1 && !allowHidden) {
+                return { kind: "file_hidden" };
+              }
+            } else if (hasPathHierarchyConflict(destPath, allExistingPaths)) {
+              return { kind: "path_conflict" };
+            }
+          }
+
+          const destExisting = existingByPath.get(destPath);
+          if (destExisting === undefined && existingFiles.length + 1 > MAX_WORKSPACE_FILES) {
+            return { kind: "max_files" };
+          }
+
+          const safetySnapshotId = recordSafetySnapshot();
+
+          if (destExisting !== undefined) {
+            updateStmt.run(
+              singleFileEntry.content,
+              singleFileEntry.sha256,
+              singleFileEntry.sizeBytes,
+              singleFileEntry.sha256,
+              destExisting.id,
+            );
+          } else {
+            insertStmt.run(
+              wsId,
+              destPath,
+              destName,
+              nextOrder++,
+              DEFAULT_FILE_MIME_TYPE,
+              singleFileEntry.content,
+              singleFileEntry.sha256,
+              singleFileEntry.sizeBytes,
+            );
+          }
+
+          const anyOptOut = checkBeamerOptOut(singleFileEntry.content);
+          let optOutBecameTrue = false;
+          if (anyOptOut && ws.showcase_opt_out === 0) {
+            db.prepare(
+              `UPDATE workspaces
+                  SET showcase_opt_out = 1,
+                      updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                WHERE id = ?`,
+            ).run(wsId);
+            optOutBecameTrue = true;
+          } else {
+            db.prepare(
+              `UPDATE workspaces
+                  SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                WHERE id = ?`,
+            ).run(wsId);
+          }
+
+          return {
+            kind: "restored",
+            safetySnapshotId,
+            optOutBecameTrue,
+            courseId: ws.course_id,
+            restoredFilePath: destPath,
+          };
+        }
+
+        // Full workspace restore branch
         const protectedPaths = new Set<string>();
         let preservedVisibleCount = 0;
         for (const f of existingFiles) {
@@ -2896,60 +3378,11 @@ export function registerWorkspaceRoutes(
         }
 
         // Record the pre-restore safety snapshot in SQLite.
-        const safetyInsert = db
-          .prepare(
-            `INSERT OR IGNORE INTO snapshots (
-               workspace_id, ref, oid, parent_oid, tree_oid, reason, message,
-               changed_files, resolved_issues_json, created_at
-             ) VALUES (?, 'refs/oide/auto', ?, ?, ?, 'pre_restore', ?, ?, '[]', ?)`,
-          )
-          .run(
-            wsId,
-            safetyCommit.oid,
-            safetyCommit.parentOid,
-            safetyCommit.treeOid,
-            safetyMessage,
-            preflight.currentFiles.length,
-            safetyNowIso,
-          );
-        let safetySnapshotId: number;
-        if (Number(safetyInsert.changes) === 0) {
-          const existing = db
-            .prepare(
-              "SELECT id FROM snapshots WHERE workspace_id = ? AND ref = 'refs/oide/auto' AND oid = ?",
-            )
-            .get(wsId, safetyCommit.oid) as { id: number };
-          safetySnapshotId = existing.id;
-        } else {
-          safetySnapshotId = Number(safetyInsert.lastInsertRowid);
-        }
+        const safetySnapshotId = recordSafetySnapshot();
 
         const targetPathSet = new Set<string>();
-        let nextOrder =
-          existingFiles.reduce(
-            (acc, f) => (f.sorting_order > acc ? f.sorting_order : acc),
-            -1,
-          ) + 1;
         let anyOptOut = false;
 
-        const updateStmt = db.prepare(
-          `UPDATE workspace_files
-              SET content_text = ?,
-                  content_sha256 = ?,
-                  size_bytes = ?,
-                  version = version + 1,
-                  last_save_session_id = NULL,
-                  last_save_client_seq = 0,
-                  last_save_hash = ?,
-                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-            WHERE id = ?`,
-        );
-        const insertStmt = db.prepare(
-          `INSERT INTO workspace_files (
-             workspace_id, path, name, sorting_order, mime_type,
-             content_text, content_sha256, size_bytes
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        );
         const deleteStmt = db.prepare(
           "DELETE FROM workspace_files WHERE id = ? AND workspace_id = ?",
         );
@@ -3041,6 +3474,30 @@ export function registerWorkspaceRoutes(
           message: "Workspace was modified concurrently; please retry restore",
         });
       }
+      if (txResult.kind === "file_locked") {
+        return reply.code(403).send({
+          code: "file_locked",
+          message: "Locked files cannot be overwritten by snapshot restore",
+        });
+      }
+      if (txResult.kind === "file_hidden") {
+        return reply.code(404).send({
+          code: "snapshot_file_not_found",
+          message: "File not found in snapshot",
+        });
+      }
+      if (txResult.kind === "file_already_exists") {
+        return reply.code(409).send({
+          code: "file_already_exists",
+          message: "Target file path already exists in workspace",
+        });
+      }
+      if (txResult.kind === "copy_path_exhausted") {
+        return reply.code(409).send({
+          code: "copy_path_exhausted",
+          message: "Could not derive a free copy filename for this file",
+        });
+      }
       if (txResult.kind === "path_conflict") {
         return reply.code(409).send({
           code: "file_path_conflict",
@@ -3071,6 +3528,12 @@ export function registerWorkspaceRoutes(
         workspace,
         restoredSnapshotId: String(snapId),
         safetySnapshotId: String(txResult.safetySnapshotId),
+        ...(txResult.restoredFilePath !== undefined
+          ? {
+              restoredFilePath: txResult.restoredFilePath,
+              mode: requestedMode,
+            }
+          : {}),
       });
     },
   );

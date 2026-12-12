@@ -1,6 +1,10 @@
 import {
+  COLLAB_SESSION_NOTE_MAX_LENGTH,
   OIDE_API_PREFIX,
   type CollabFileStateResponse,
+  type CollabHandoverRequestState,
+  type CollabHandoverResponse,
+  type CollabHandoverStatus,
   type CollabJoinResponse,
   type CollabLeaveResponse,
   type CollabParticipant,
@@ -8,6 +12,7 @@ import {
   type CollabRole,
   type CollabRoleUpdateResponse,
   type CollabSerializedUpdate,
+  type CollabSessionNoteResponse,
   type RealtimeEvent,
 } from "@oide/contracts";
 import {
@@ -20,6 +25,7 @@ import {
 } from "@oide/client-core";
 
 export const MIN_PRESENCE_THROTTLE_MS = 250 as const;
+const MAX_BUFFERED_LOCAL_UPDATES_PER_FILE = 64;
 
 export type ApiFetchLike = (
   path: string,
@@ -42,6 +48,190 @@ export interface CollabPresenceEvent {
   readonly role: CollabRole;
   readonly anchor: number;
   readonly head: number;
+  readonly filePath?: string;
+  readonly line?: number;
+  readonly column?: number;
+}
+
+export interface CollabPresenceUpdateInput {
+  readonly fileId: string;
+  readonly anchor: number;
+  readonly head: number;
+  readonly filePath?: string;
+  readonly line?: number;
+  readonly column?: number;
+}
+
+export interface CollabHandoverEvent {
+  readonly workspaceId: string;
+  readonly status: CollabHandoverStatus;
+  readonly request?: CollabHandoverRequestState;
+  readonly resolvedByUserId?: string;
+  readonly newDriverUserId?: string;
+}
+
+export interface CollabSessionNoteEvent {
+  readonly workspaceId: string;
+  readonly note: string;
+  readonly updatedByUserId: string;
+  readonly updatedByDisplayName: string;
+  readonly updatedAt: string;
+}
+
+export type CollabSyncStatus =
+  | "disconnected"
+  | "connected"
+  | "reconnecting"
+  | "resyncing"
+  | "synced";
+
+export interface CollabEditorLocation {
+  readonly fileId: string;
+  readonly filePath?: string;
+  readonly line: number;
+  readonly column?: number;
+  readonly anchor?: number;
+  readonly head?: number;
+}
+
+export type CollabFollowMode = "idle" | "following" | "paused";
+
+export interface FollowState {
+  readonly mode: CollabFollowMode;
+  readonly targetUserId: string | null;
+  readonly returnLocation: CollabEditorLocation | null;
+}
+
+export interface FollowNavigationTarget {
+  readonly fileId: string;
+  readonly filePath?: string;
+  readonly line?: number;
+  readonly column?: number;
+  readonly anchor: number;
+  readonly head: number;
+}
+
+/**
+ * Creates an initial idle follow state (never auto-follows on presence alone).
+ */
+export function createInitialFollowState(): FollowState {
+  return {
+    mode: "idle",
+    targetUserId: null,
+    returnLocation: null,
+  };
+}
+
+/**
+ * Explicitly starts voluntary following of `targetUserId`, remembering the
+ * caller's current location so they can jump back at any time.
+ */
+export function startFollowing(
+  targetUserId: string,
+  currentLocation: CollabEditorLocation | null,
+): FollowState {
+  return {
+    mode: "following",
+    targetUserId,
+    returnLocation: currentLocation,
+  };
+}
+
+/**
+ * Stops voluntary following while preserving any remembered `returnLocation`.
+ */
+export function stopFollowing(state: FollowState): FollowState {
+  return {
+    mode: "idle",
+    targetUserId: null,
+    returnLocation: state.returnLocation,
+  };
+}
+
+/**
+ * Pauses voluntary following immediately when the user scrolls manually,
+ * keeping `returnLocation` intact for one-click return.
+ */
+export function pauseFollowOnManualScroll(state: FollowState): FollowState {
+  if (state.mode !== "following") {
+    return state;
+  }
+  return {
+    mode: "paused",
+    targetUserId: state.targetUserId,
+    returnLocation: state.returnLocation,
+  };
+}
+
+/**
+ * One-shot jump to a partner's location without enabling continuous follow.
+ * Remembers `currentLocation` as `returnLocation`.
+ */
+export function jumpOnceToPartner(
+  presence: Pick<
+    CollabPresenceEvent,
+    "fileId" | "filePath" | "line" | "column" | "anchor" | "head"
+  >,
+  currentLocation: CollabEditorLocation | null,
+): {
+  readonly nextState: FollowState;
+  readonly target: FollowNavigationTarget;
+} {
+  return {
+    nextState: {
+      mode: "idle",
+      targetUserId: null,
+      returnLocation: currentLocation,
+    },
+    target: {
+      fileId: presence.fileId,
+      ...(presence.filePath !== undefined ? { filePath: presence.filePath } : {}),
+      ...(presence.line !== undefined ? { line: presence.line } : {}),
+      ...(presence.column !== undefined ? { column: presence.column } : {}),
+      anchor: presence.anchor,
+      head: presence.head,
+    },
+  };
+}
+
+/**
+ * Resolves whether an incoming presence event should move the viewport.
+ * Security/UX invariant (#128): NEVER triggers a file/scroll jump from mere
+ * presence — only returns a target when `state.mode === "following"` and
+ * `state.targetUserId === presence.userId`.
+ */
+export function resolveFollowTargetOnPresence(
+  state: FollowState,
+  presence: Pick<
+    CollabPresenceEvent,
+    "userId" | "fileId" | "filePath" | "line" | "column" | "anchor" | "head"
+  >,
+): FollowNavigationTarget | null {
+  if (state.mode !== "following" || state.targetUserId !== presence.userId) {
+    return null;
+  }
+  return {
+    fileId: presence.fileId,
+    ...(presence.filePath !== undefined ? { filePath: presence.filePath } : {}),
+    ...(presence.line !== undefined ? { line: presence.line } : {}),
+    ...(presence.column !== undefined ? { column: presence.column } : {}),
+    anchor: presence.anchor,
+    head: presence.head,
+  };
+}
+
+/**
+ * Consumes the remembered `returnLocation` so the editor can jump back to the
+ * user's previous file and line and resets follow state to idle.
+ */
+export function consumeReturnLocation(state: FollowState): {
+  readonly location: CollabEditorLocation | null;
+  readonly nextState: FollowState;
+} {
+  return {
+    location: state.returnLocation,
+    nextState: createInitialFollowState(),
+  };
 }
 
 export type CollabPushResult =
@@ -118,6 +308,15 @@ export interface CollabClientOptions {
   ) => void;
   readonly onRemoteUpdates?: (event: CollabRemoteUpdateEvent) => void;
   readonly onPresence?: (event: CollabPresenceEvent) => void;
+  readonly onHandoverChange?: (
+    pendingHandover: CollabHandoverRequestState | null,
+    event?: CollabHandoverEvent,
+  ) => void;
+  readonly onSessionNoteChange?: (
+    note: string,
+    event?: CollabSessionNoteEvent,
+  ) => void;
+  readonly onSyncStatusChange?: (status: CollabSyncStatus) => void;
   readonly onResync?: (state: CollabFileStateResponse) => void;
   readonly onEvicted?: (reason: string) => void;
   readonly onStatusChange?: (status: FetchSseStatus) => void;
@@ -205,6 +404,18 @@ export class CollabClient {
   private readonly onPresenceCb:
     | ((event: CollabPresenceEvent) => void)
     | undefined;
+  private readonly onHandoverChangeCb:
+    | ((
+        pendingHandover: CollabHandoverRequestState | null,
+        event?: CollabHandoverEvent,
+      ) => void)
+    | undefined;
+  private readonly onSessionNoteChangeCb:
+    | ((note: string, event?: CollabSessionNoteEvent) => void)
+    | undefined;
+  private readonly onSyncStatusChangeCb:
+    | ((status: CollabSyncStatus) => void)
+    | undefined;
   private readonly onResyncCb:
     | ((state: CollabFileStateResponse) => void)
     | undefined;
@@ -223,6 +434,13 @@ export class CollabClient {
   private participants: readonly CollabParticipant[] = [];
   private hasTeacherGuest = false;
   private activeFileId: string | null = null;
+  private pendingHandover: CollabHandoverRequestState | null = null;
+  private sessionNote = "";
+  private syncStatus: CollabSyncStatus = "disconnected";
+  private readonly bufferedLocalUpdates = new Map<
+    string,
+    CollabSerializedUpdate[]
+  >();
 
   private lastPresenceSentAtMs = -Infinity;
   private presenceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -230,6 +448,9 @@ export class CollabClient {
     readonly fileId: string;
     readonly anchor: number;
     readonly head: number;
+    readonly filePath?: string;
+    readonly line?: number;
+    readonly column?: number;
   } | null = null;
 
   constructor(options: CollabClientOptions) {
@@ -249,6 +470,9 @@ export class CollabClient {
     this.onParticipantsChangeCb = options.onParticipantsChange;
     this.onRemoteUpdatesCb = options.onRemoteUpdates;
     this.onPresenceCb = options.onPresence;
+    this.onHandoverChangeCb = options.onHandoverChange;
+    this.onSessionNoteChangeCb = options.onSessionNoteChange;
+    this.onSyncStatusChangeCb = options.onSyncStatusChange;
     this.onResyncCb = options.onResync;
     this.onEvictedCb = options.onEvicted;
     this.onStatusChangeCb = options.onStatusChange;
@@ -281,6 +505,72 @@ export class CollabClient {
 
   setActiveFileId(fileId: string | null): void {
     this.activeFileId = fileId;
+  }
+
+  getPendingHandover(): CollabHandoverRequestState | null {
+    return this.pendingHandover;
+  }
+
+  getSessionNote(): string {
+    return this.sessionNote;
+  }
+
+  getSyncStatus(): CollabSyncStatus {
+    return this.syncStatus;
+  }
+
+  hasPendingLocalEdits(fileId?: string): boolean {
+    if (fileId !== undefined) {
+      return (this.bufferedLocalUpdates.get(fileId)?.length ?? 0) > 0;
+    }
+    for (const queue of this.bufferedLocalUpdates.values()) {
+      if (queue.length > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  getBufferedLocalUpdates(fileId: string): readonly CollabSerializedUpdate[] {
+    return this.bufferedLocalUpdates.get(fileId) ?? [];
+  }
+
+  clearBufferedLocalUpdates(fileId?: string): void {
+    if (fileId !== undefined) {
+      this.bufferedLocalUpdates.delete(fileId);
+    } else {
+      this.bufferedLocalUpdates.clear();
+    }
+  }
+
+  private bufferLocalUpdates(
+    fileId: string,
+    updates: readonly CollabSerializedUpdate[],
+  ): void {
+    const existing = this.bufferedLocalUpdates.get(fileId) ?? [];
+    const seen = new Set<string>(existing.map((u) => JSON.stringify(u)));
+    const next = [...existing];
+    for (const update of updates) {
+      const key = JSON.stringify(update);
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      next.push(update);
+    }
+    const bounded =
+      next.length > MAX_BUFFERED_LOCAL_UPDATES_PER_FILE
+        ? next.slice(next.length - MAX_BUFFERED_LOCAL_UPDATES_PER_FILE)
+        : next;
+    this.bufferedLocalUpdates.set(fileId, bounded);
+  }
+
+  private setSyncStatus(next: CollabSyncStatus): void {
+    if (this.syncStatus === next) {
+      return;
+    }
+    this.syncStatus = next;
+    this.onSyncStatusChangeCb?.(next);
   }
 
   private buildCollabPath(suffix: string): string {
@@ -326,7 +616,15 @@ export class CollabClient {
     this.colorSlot = data.colorSlot;
     this.participants = data.participants;
     this.hasTeacherGuest = data.hasTeacherGuest;
+    this.pendingHandover = data.pendingHandover ?? null;
+    this.sessionNote = data.sessionNote ?? "";
     this.onParticipantsChangeCb?.(this.participants, this.hasTeacherGuest);
+    if (this.pendingHandover !== null) {
+      this.onHandoverChangeCb?.(this.pendingHandover);
+    }
+    if (this.sessionNote.length > 0) {
+      this.onSessionNoteChangeCb?.(this.sessionNote);
+    }
 
     this.connectSseStream();
     return data;
@@ -340,11 +638,17 @@ export class CollabClient {
     this.joined = false;
     this.clearPresenceTimer();
     this.pendingPresence = null;
+    this.bufferedLocalUpdates.clear();
     await this.disconnectSseStream();
 
     this.participants = [];
     this.hasTeacherGuest = false;
+    this.pendingHandover = null;
+    this.sessionNote = "";
+    this.setSyncStatus("disconnected");
     this.onParticipantsChangeCb?.(this.participants, false);
+    this.onHandoverChangeCb?.(null);
+    this.onSessionNoteChangeCb?.("");
 
     if (!wasJoined) {
       return null;
@@ -398,6 +702,72 @@ export class CollabClient {
   }
 
   /**
+   * Requests keyboard handover as an active `navigator` collaborator.
+   */
+  async requestHandover(): Promise<CollabHandoverResponse> {
+    const res = await this.apiFetch(this.buildCollabPath("/handover/request"), {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    if (!res.ok) {
+      throw await parseErrorResponse(res);
+    }
+    const data = (await res.json()) as CollabHandoverResponse;
+    this.pendingHandover = data.pendingHandover ?? null;
+    this.applyParticipantsUpdate(
+      data.participants,
+      data.participants.some((p) => p.role === "teacher_guest"),
+    );
+    this.onHandoverChangeCb?.(this.pendingHandover);
+    return data;
+  }
+
+  /**
+   * Accepts or declines a pending keyboard-handover request.
+   */
+  async respondHandover(
+    accept: boolean,
+    requesterUserId?: string,
+  ): Promise<CollabHandoverResponse> {
+    const res = await this.apiFetch(this.buildCollabPath("/handover/respond"), {
+      method: "POST",
+      body: JSON.stringify({
+        accept,
+        ...(requesterUserId !== undefined ? { requesterUserId } : {}),
+      }),
+    });
+    if (!res.ok) {
+      throw await parseErrorResponse(res);
+    }
+    const data = (await res.json()) as CollabHandoverResponse;
+    this.pendingHandover = data.pendingHandover ?? null;
+    this.applyParticipantsUpdate(
+      data.participants,
+      data.participants.some((p) => p.role === "teacher_guest"),
+    );
+    this.onHandoverChangeCb?.(this.pendingHandover);
+    return data;
+  }
+
+  /**
+   * Updates the ephemeral in-RAM session note (max 160 chars, 0 persistence).
+   */
+  async setSessionNote(note: string): Promise<CollabSessionNoteResponse> {
+    const bounded = note.slice(0, COLLAB_SESSION_NOTE_MAX_LENGTH);
+    const res = await this.apiFetch(this.buildCollabPath("/note"), {
+      method: "POST",
+      body: JSON.stringify({ note: bounded }),
+    });
+    if (!res.ok) {
+      throw await parseErrorResponse(res);
+    }
+    const data = (await res.json()) as CollabSessionNoteResponse;
+    this.sessionNote = data.note;
+    this.onSessionNoteChangeCb?.(this.sessionNote);
+    return data;
+  }
+
+  /**
    * Fetches the authoritative document state and version for a file.
    */
   async fetchFileState(fileId: string): Promise<CollabFileStateResponse> {
@@ -410,6 +780,8 @@ export class CollabClient {
       throw await parseErrorResponse(res);
     }
     const state = (await res.json()) as CollabFileStateResponse;
+    this.pendingHandover = state.pendingHandover ?? null;
+    this.sessionNote = state.sessionNote ?? "";
     this.applyParticipantsUpdate(
       state.participants,
       state.participants.some((p) => p.role === "teacher_guest"),
@@ -419,8 +791,8 @@ export class CollabClient {
 
   /**
    * Pushes local `@codemirror/collab` updates to the authority.
-   * On HTTP `409` version mismatch, automatically fetches the authoritative file
-   * state and invokes `onResync` so the editor can recover cleanly.
+   * Preserves unsent local edits in RAM if a network failure occurs during disconnect,
+   * and automatically resyncs full file state on HTTP `409` version mismatch.
    */
   async pushUpdates(
     fileId: string,
@@ -440,41 +812,86 @@ export class CollabClient {
     }
 
     this.activeFileId = fileId;
-    const res = await this.apiFetch(
-      this.buildCollabPath(`/files/${encodeURIComponent(fileId)}/updates`),
-      {
-        method: "POST",
-        body: JSON.stringify({ version, updates }),
-      },
-    );
+    let res: Response;
+    try {
+      res = await this.apiFetch(
+        this.buildCollabPath(`/files/${encodeURIComponent(fileId)}/updates`),
+        {
+          method: "POST",
+          body: JSON.stringify({ version, updates }),
+        },
+      );
+    } catch (err: unknown) {
+      // Protect own unsent edits in RAM across transient disconnects (deduplicated & bounded).
+      this.bufferLocalUpdates(fileId, updates);
+      if (this.joined && !this.disposed) {
+        this.setSyncStatus("reconnecting");
+      }
+      throw err;
+    }
 
     if (res.status === 409) {
+      if (this.joined && !this.disposed) {
+        this.setSyncStatus("resyncing");
+      }
       const state = await this.fetchFileState(fileId);
       if (!this.disposed && this.joined) {
         this.onResyncCb?.(state);
+        this.setSyncStatus(
+          this.hasPendingLocalEdits(fileId) ? "connected" : "synced",
+        );
       }
       return { ok: false, resynced: true, state };
     }
 
     if (!res.ok) {
+      if (res.status >= 500) {
+        this.bufferLocalUpdates(fileId, updates);
+      }
       throw await parseErrorResponse(res);
     }
 
+    this.bufferedLocalUpdates.delete(fileId);
+    if (this.joined && !this.disposed) {
+      this.setSyncStatus(this.hasPendingLocalEdits() ? "connected" : "synced");
+    }
     const response = (await res.json()) as CollabPushUpdatesResponse;
     return { ok: true, response };
   }
 
   /**
-   * Sends collaborator cursor/selection presence throttled to <= 4 Hz (`>= 250 ms`).
+   * Sends collaborator cursor/selection/location presence throttled to <= 4 Hz (`>= 250 ms`).
    * Coalesces rapid movements and flushes the final resting cursor position at the
    * end of the throttle window.
    */
-  sendPresence(fileId: string, cursorPos: number, selectionEnd: number): void {
+  updatePresence(input: CollabPresenceUpdateInput): void {
     if (this.disposed || !this.joined) {
       return;
     }
-    const anchor = clampNonNegativeInt(cursorPos);
-    const head = clampNonNegativeInt(selectionEnd);
+    const anchor = clampNonNegativeInt(input.anchor);
+    const head = clampNonNegativeInt(input.head);
+    const line =
+      input.line !== undefined && Number.isFinite(input.line)
+        ? Math.max(1, Math.floor(input.line))
+        : undefined;
+    const column =
+      input.column !== undefined && Number.isFinite(input.column)
+        ? Math.max(1, Math.floor(input.column))
+        : undefined;
+    const filePath =
+      input.filePath !== undefined && input.filePath.trim().length > 0
+        ? input.filePath.trim().slice(0, 120)
+        : undefined;
+
+    const payload = {
+      fileId: input.fileId,
+      anchor,
+      head,
+      ...(filePath !== undefined ? { filePath } : {}),
+      ...(line !== undefined ? { line } : {}),
+      ...(column !== undefined ? { column } : {}),
+    };
+
     const now = this.nowFn();
     const elapsed = now - this.lastPresenceSentAtMs;
 
@@ -482,11 +899,11 @@ export class CollabClient {
       this.clearPresenceTimer();
       this.pendingPresence = null;
       this.lastPresenceSentAtMs = now;
-      this.dispatchPresenceRequest(fileId, anchor, head);
+      this.dispatchPresenceRequest(payload);
       return;
     }
 
-    this.pendingPresence = { fileId, anchor, head };
+    this.pendingPresence = payload;
     if (this.presenceTimer === null) {
       const waitMs = Math.max(1, this.presenceThrottleMs - elapsed);
       this.presenceTimer = setTimeout(() => {
@@ -498,19 +915,33 @@ export class CollabClient {
         const next = this.pendingPresence;
         this.pendingPresence = null;
         this.lastPresenceSentAtMs = this.nowFn();
-        this.dispatchPresenceRequest(next.fileId, next.anchor, next.head);
+        this.dispatchPresenceRequest(next);
       }, waitMs);
     }
   }
 
-  private dispatchPresenceRequest(
-    fileId: string,
-    anchor: number,
-    head: number,
-  ): void {
+  /**
+   * Backwards-compatible wrapper for `updatePresence`.
+   */
+  sendPresence(fileId: string, cursorPos: number, selectionEnd: number): void {
+    this.updatePresence({
+      fileId,
+      anchor: cursorPos,
+      head: selectionEnd,
+    });
+  }
+
+  private dispatchPresenceRequest(payload: {
+    readonly fileId: string;
+    readonly anchor: number;
+    readonly head: number;
+    readonly filePath?: string;
+    readonly line?: number;
+    readonly column?: number;
+  }): void {
     void this.apiFetch(this.buildCollabPath("/presence"), {
       method: "POST",
-      body: JSON.stringify({ fileId, anchor, head }),
+      body: JSON.stringify(payload),
     }).catch((err: unknown) => {
       if (!this.disposed) {
         this.onErrorCb?.(err);
@@ -546,8 +977,17 @@ export class CollabClient {
       onStatusChange: (status: FetchSseStatus) => {
         this.onStatusChangeCb?.(status);
 
-        // Resync active file after reconnect or return from background tab
-        if (status === "open") {
+        if (
+          status === "reconnecting" ||
+          status === "paused_hidden" ||
+          status === "connecting"
+        ) {
+          if (this.hasOpenedSseOnce && this.joined && !this.disposed) {
+            this.setSyncStatus("reconnecting");
+          }
+        } else if (status === "disconnected" || status === "evicted") {
+          this.setSyncStatus("disconnected");
+        } else if (status === "open") {
           const isReconnect = this.hasOpenedSseOnce;
           this.hasOpenedSseOnce = true;
           if (
@@ -557,6 +997,7 @@ export class CollabClient {
             this.activeFileId !== null
           ) {
             const targetFileId = this.activeFileId;
+            this.setSyncStatus("resyncing");
             void this.fetchFileState(targetFileId)
               .then((state) => {
                 if (
@@ -565,13 +1006,23 @@ export class CollabClient {
                   this.activeFileId === targetFileId
                 ) {
                   this.onResyncCb?.(state);
+                  this.setSyncStatus(
+                    this.hasPendingLocalEdits(targetFileId)
+                      ? "connected"
+                      : "synced",
+                  );
                 }
               })
               .catch((err: unknown) => {
                 if (!this.disposed) {
+                  this.setSyncStatus("reconnecting");
                   this.onErrorCb?.(err);
                 }
               });
+          } else if (this.joined && !this.disposed) {
+            this.setSyncStatus(
+              this.hasPendingLocalEdits() ? "connected" : "synced",
+            );
           }
         }
       },
@@ -621,6 +1072,11 @@ export class CollabClient {
             role: event.role,
             anchor: event.anchor,
             head: event.head,
+            ...(event.filePath !== undefined
+              ? { filePath: event.filePath }
+              : {}),
+            ...(event.line !== undefined ? { line: event.line } : {}),
+            ...(event.column !== undefined ? { column: event.column } : {}),
           });
         }
         break;
@@ -630,6 +1086,35 @@ export class CollabClient {
             event.participants,
             event.hasTeacherGuest,
           );
+        }
+        break;
+      case "collab.handover":
+        if (event.workspaceId === this.workspaceId) {
+          this.pendingHandover =
+            event.status === "requested" ? (event.request ?? null) : null;
+          this.onHandoverChangeCb?.(this.pendingHandover, {
+            workspaceId: event.workspaceId,
+            status: event.status,
+            ...(event.request !== undefined ? { request: event.request } : {}),
+            ...(event.resolvedByUserId !== undefined
+              ? { resolvedByUserId: event.resolvedByUserId }
+              : {}),
+            ...(event.newDriverUserId !== undefined
+              ? { newDriverUserId: event.newDriverUserId }
+              : {}),
+          });
+        }
+        break;
+      case "collab.note":
+        if (event.workspaceId === this.workspaceId) {
+          this.sessionNote = event.note;
+          this.onSessionNoteChangeCb?.(this.sessionNote, {
+            workspaceId: event.workspaceId,
+            note: event.note,
+            updatedByUserId: event.updatedByUserId,
+            updatedByDisplayName: event.updatedByDisplayName,
+            updatedAt: event.updatedAt,
+          });
         }
         break;
       default:
@@ -671,14 +1156,20 @@ export class CollabClient {
     this.joined = false;
     this.clearPresenceTimer();
     this.pendingPresence = null;
+    this.bufferedLocalUpdates.clear();
     this.participants = [];
     this.hasTeacherGuest = false;
+    this.pendingHandover = null;
+    this.sessionNote = "";
+    this.setSyncStatus("disconnected");
     const client = this.sseClient;
     this.sseClient = null;
     if (client !== null) {
       void client.disconnect();
     }
     this.onParticipantsChangeCb?.([], false);
+    this.onHandoverChangeCb?.(null);
+    this.onSessionNoteChangeCb?.("");
     this.onEvictedCb?.(reason);
   }
 

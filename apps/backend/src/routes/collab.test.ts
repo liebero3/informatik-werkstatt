@@ -954,4 +954,346 @@ describe("Wave C2 Realtime Pair-Programming Collab API & Security", () => {
       backend.collabAuthority.isActiveCollaborator(workspaceId, studentTab1.userId),
     ).toBe(false);
   });
+
+  it("supports keyboard handover request/accept/decline with zero privilege escalation, teacher override, and course/exam guards (#128)", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const owner = await devLogin(backend, "handover-owner", "student", "Ada");
+    const partner = await devLogin(backend, "handover-partner", "student", "Alan");
+    const teacher = await devLogin(backend, "handover-teacher", "teacher", "Frau Hopper");
+    const outsider = await devLogin(backend, "handover-outsider", "student", "Mallory");
+
+    const { courseId, workspaceId } = createCourseAndWorkspace(backend, owner.userId);
+    enroll(backend, courseId, owner.userId, "student");
+    enroll(backend, courseId, partner.userId, "student");
+    enroll(backend, courseId, teacher.userId, "teacher");
+
+    // Owner joins as driver, partner joins as navigator
+    expect(
+      (
+        await backend.app.inject({
+          method: "POST",
+          url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/join`,
+          headers: { host: "127.0.0.1", authorization: `Bearer ${owner.token}` },
+          payload: {},
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    expect(
+      (
+        await backend.app.inject({
+          method: "POST",
+          url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/join`,
+          headers: { host: "127.0.0.1", authorization: `Bearer ${partner.token}` },
+          payload: {},
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    // Driver cannot request handover (409)
+    expect(
+      (
+        await backend.app.inject({
+          method: "POST",
+          url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/handover/request`,
+          headers: { host: "127.0.0.1", authorization: `Bearer ${owner.token}` },
+        })
+      ).statusCode,
+    ).toBe(409);
+
+    // Outsider cannot request handover (403 course boundary)
+    expect(
+      (
+        await backend.app.inject({
+          method: "POST",
+          url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/handover/request`,
+          headers: { host: "127.0.0.1", authorization: `Bearer ${outsider.token}` },
+        })
+      ).statusCode,
+    ).toBe(403);
+
+    // Navigator requests handover
+    const reqRes = await backend.app.inject({
+      method: "POST",
+      url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/handover/request`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${partner.token}` },
+    });
+    expect(reqRes.statusCode).toBe(200);
+    const reqBody = reqRes.json() as {
+      status: string;
+      pendingHandover?: { requesterUserId: string; requesterDisplayName: string };
+    };
+    expect(reqBody.status).toBe("requested");
+    expect(reqBody.pendingHandover?.requesterUserId).toBe(String(partner.userId));
+
+    // SECURITY: Navigator MUST NOT be able to self-accept (403)
+    const selfAccept = await backend.app.inject({
+      method: "POST",
+      url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/handover/respond`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${partner.token}` },
+      payload: { accept: true },
+    });
+    expect(selfAccept.statusCode).toBe(403);
+    expect((selfAccept.json() as { code: string }).code).toBe(
+      "collab_handover_self_accept_forbidden",
+    );
+
+    // Driver declines -> roles remain unchanged
+    const declineRes = await backend.app.inject({
+      method: "POST",
+      url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/handover/respond`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${owner.token}` },
+      payload: { accept: false },
+    });
+    expect(declineRes.statusCode).toBe(200);
+    expect((declineRes.json() as { status: string }).status).toBe("declined");
+
+    // Request again, then driver accepts -> atomic role swap!
+    expect(
+      (
+        await backend.app.inject({
+          method: "POST",
+          url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/handover/request`,
+          headers: { host: "127.0.0.1", authorization: `Bearer ${partner.token}` },
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    const acceptRes = await backend.app.inject({
+      method: "POST",
+      url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/handover/respond`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${owner.token}` },
+      payload: { accept: true },
+    });
+    expect(acceptRes.statusCode).toBe(200);
+    const acceptBody = acceptRes.json() as {
+      status: string;
+      newDriverUserId?: string;
+      participants: Array<{ userId: string; role: string }>;
+    };
+    expect(acceptBody.status).toBe("accepted");
+    expect(acceptBody.newDriverUserId).toBe(String(partner.userId));
+    expect(
+      acceptBody.participants.find((p) => p.userId === String(partner.userId))?.role,
+    ).toBe("driver");
+    expect(
+      acceptBody.participants.find((p) => p.userId === String(owner.userId))?.role,
+    ).toBe("navigator");
+
+    // Now owner (currently navigator) requests handover, and teacher_guest confirms it!
+    expect(
+      (
+        await backend.app.inject({
+          method: "POST",
+          url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/handover/request`,
+          headers: { host: "127.0.0.1", authorization: `Bearer ${owner.token}` },
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    const teacherAccept = await backend.app.inject({
+      method: "POST",
+      url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/handover/respond`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${teacher.token}` },
+      payload: { accept: true },
+    });
+    expect(teacherAccept.statusCode).toBe(200);
+    const teacherBody = teacherAccept.json() as {
+      newDriverUserId?: string;
+      participants: Array<{ userId: string; role: string }>;
+    };
+    expect(teacherBody.newDriverUserId).toBe(String(owner.userId));
+    expect(
+      teacherBody.participants.find((p) => p.userId === String(owner.userId))?.role,
+    ).toBe("driver");
+    expect(
+      teacherBody.participants.find((p) => p.userId === String(partner.userId))?.role,
+    ).toBe("navigator");
+
+    // REGRESSION (Blocker 1): If partner requests handover and owner promotes partner via /role,
+    // stale pendingHandover MUST be cleared immediately so a subsequent /handover/respond returns 404.
+    expect(
+      (
+        await backend.app.inject({
+          method: "POST",
+          url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/handover/request`,
+          headers: { host: "127.0.0.1", authorization: `Bearer ${partner.token}` },
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    expect(
+      (
+        await backend.app.inject({
+          method: "POST",
+          url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/role`,
+          headers: { host: "127.0.0.1", authorization: `Bearer ${owner.token}` },
+          payload: { targetUserId: String(partner.userId), role: "driver" },
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    const staleRespond = await backend.app.inject({
+      method: "POST",
+      url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/handover/respond`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${owner.token}` },
+      payload: { accept: true },
+    });
+    expect(staleRespond.statusCode).toBe(404);
+    expect((staleRespond.json() as { code: string }).code).toBe(
+      "collab_no_pending_handover",
+    );
+
+    // REGRESSION (Blocker 1): Even a workspace owner currently in navigator role MUST NOT self-accept their own request!
+    expect(
+      (
+        await backend.app.inject({
+          method: "POST",
+          url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/role`,
+          headers: { host: "127.0.0.1", authorization: `Bearer ${owner.token}` },
+          payload: { targetUserId: String(owner.userId), role: "navigator" },
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    expect(
+      (
+        await backend.app.inject({
+          method: "POST",
+          url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/handover/request`,
+          headers: { host: "127.0.0.1", authorization: `Bearer ${owner.token}` },
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    const ownerSelfAccept = await backend.app.inject({
+      method: "POST",
+      url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/handover/respond`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${owner.token}` },
+      payload: { accept: true },
+    });
+    expect(ownerSelfAccept.statusCode).toBe(403);
+    expect((ownerSelfAccept.json() as { code: string }).code).toBe(
+      "collab_handover_self_accept_forbidden",
+    );
+  });
+
+  it("enriches presence with filePath/line/column while blocking hidden test files, and keeps sessionNote strictly ephemeral in RAM (#128)", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const owner = await devLogin(backend, "note-owner", "student", "Ada");
+    const partner = await devLogin(backend, "note-partner", "student", "Alan");
+
+    const { courseId, workspaceId, fileId } = createCourseAndWorkspace(
+      backend,
+      owner.userId,
+    );
+    enroll(backend, courseId, owner.userId, "student");
+    enroll(backend, courseId, partner.userId, "student");
+
+    // Insert a hidden test file
+    const hiddenFileId = backend.dbManager.writeTx((db) => {
+      const res = db
+        .prepare(
+          `INSERT INTO workspace_files (
+             workspace_id, path, name, sorting_order, mime_type,
+             content_text, content_sha256, size_bytes, is_hidden_test
+           ) VALUES (?, 'hidden_tests/Secret.java', 'Secret.java', 99, 'text/plain', 'secret', ?, 6, 1)`,
+        )
+        .run(workspaceId, "c".repeat(64));
+      return Number(res.lastInsertRowid);
+    }, "test:hidden-file");
+
+    // Join owner
+    await backend.app.inject({
+      method: "POST",
+      url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/join`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${owner.token}` },
+      payload: {},
+    });
+
+    // Presence on normal file succeeds
+    const presenceOk = await backend.app.inject({
+      method: "POST",
+      url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/presence`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${owner.token}` },
+      payload: {
+        fileId: String(fileId),
+        anchor: 12,
+        head: 12,
+        filePath: "Main.java",
+        line: 2,
+        column: 5,
+      },
+    });
+    expect(presenceOk.statusCode).toBe(200);
+    expect((presenceOk.json() as { broadcast: boolean }).broadcast).toBe(true);
+
+    // Presence on hidden test file is rejected with 404 (never broadcast!)
+    const presenceHidden = await backend.app.inject({
+      method: "POST",
+      url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/presence`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${owner.token}` },
+      payload: {
+        fileId: String(hiddenFileId),
+        anchor: 0,
+        head: 0,
+        filePath: "hidden_tests/Secret.java",
+        line: 1,
+      },
+    });
+    expect(presenceHidden.statusCode).toBe(404);
+
+    // Set ephemeral session note with control characters -> sanitized
+    const noteRes = await backend.app.inject({
+      method: "POST",
+      url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/note`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${owner.token}` },
+      payload: { note: "Als\tNaechstes:\nRandfall\x00pruefen" },
+    });
+    expect(noteRes.statusCode).toBe(200);
+    expect((noteRes.json() as { note: string }).note).toBe(
+      "Als Naechstes: Randfall pruefen",
+    );
+
+    // Joining partner sees the ephemeral sessionNote immediately
+    const partnerJoin = await backend.app.inject({
+      method: "POST",
+      url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/join`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${partner.token}` },
+      payload: {},
+    });
+    expect(partnerJoin.statusCode).toBe(200);
+    expect((partnerJoin.json() as { sessionNote?: string }).sessionNote).toBe(
+      "Als Naechstes: Randfall pruefen",
+    );
+
+    // When all participants leave, the session note is automatically discarded (0 persistence!)
+    await backend.app.inject({
+      method: "POST",
+      url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/leave`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${owner.token}` },
+    });
+    await backend.app.inject({
+      method: "POST",
+      url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/leave`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${partner.token}` },
+    });
+
+    const rejoin = await backend.app.inject({
+      method: "POST",
+      url: `${OIDE_API_PREFIX}/workspaces/${workspaceId}/collab/join`,
+      headers: { host: "127.0.0.1", authorization: `Bearer ${owner.token}` },
+      payload: {},
+    });
+    expect(rejoin.statusCode).toBe(200);
+    expect((rejoin.json() as { sessionNote?: string }).sessionNote).toBeUndefined();
+  });
 });

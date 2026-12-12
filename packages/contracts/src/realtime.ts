@@ -101,6 +101,81 @@ export const CollabSerializedUpdateSchema = Type.Object(
 );
 export type CollabSerializedUpdate = Static<typeof CollabSerializedUpdateSchema>;
 
+export const COLLAB_SESSION_NOTE_MAX_LENGTH = 160 as const;
+
+/**
+ * Active pending keyboard-handover request inside a collaborative session.
+ */
+export const CollabHandoverRequestStateSchema = Type.Object(
+  {
+    requesterUserId: Type.String({ minLength: 1 }),
+    requesterDisplayName: Type.String({ minLength: 1 }),
+    requestedAt: IsoUtcTimestampSchema,
+  },
+  { additionalProperties: false },
+);
+export type CollabHandoverRequestState = Static<
+  typeof CollabHandoverRequestStateSchema
+>;
+
+export const CollabHandoverStatusSchema = Type.Union([
+  Type.Literal("requested"),
+  Type.Literal("accepted"),
+  Type.Literal("declined"),
+  Type.Literal("cancelled"),
+]);
+export type CollabHandoverStatus = Static<typeof CollabHandoverStatusSchema>;
+
+export const CollabHandoverRespondRequestSchema = Type.Object(
+  {
+    accept: Type.Boolean(),
+    requesterUserId: Type.Optional(Type.String({ minLength: 1 })),
+  },
+  { additionalProperties: false },
+);
+export type CollabHandoverRespondRequest = Static<
+  typeof CollabHandoverRespondRequestSchema
+>;
+
+export const CollabHandoverResponseSchema = Type.Object(
+  {
+    workspaceId: Type.String({ minLength: 1 }),
+    status: CollabHandoverStatusSchema,
+    pendingHandover: Type.Optional(CollabHandoverRequestStateSchema),
+    resolvedByUserId: Type.Optional(Type.String({ minLength: 1 })),
+    newDriverUserId: Type.Optional(Type.String({ minLength: 1 })),
+    participants: Type.Array(CollabParticipantSchema),
+  },
+  { additionalProperties: false },
+);
+export type CollabHandoverResponse = Static<
+  typeof CollabHandoverResponseSchema
+>;
+
+export const CollabSessionNoteRequestSchema = Type.Object(
+  {
+    note: Type.String({ maxLength: COLLAB_SESSION_NOTE_MAX_LENGTH }),
+  },
+  { additionalProperties: false },
+);
+export type CollabSessionNoteRequest = Static<
+  typeof CollabSessionNoteRequestSchema
+>;
+
+export const CollabSessionNoteResponseSchema = Type.Object(
+  {
+    workspaceId: Type.String({ minLength: 1 }),
+    note: Type.String({ maxLength: COLLAB_SESSION_NOTE_MAX_LENGTH }),
+    updatedByUserId: Type.String({ minLength: 1 }),
+    updatedByDisplayName: Type.String({ minLength: 1 }),
+    updatedAt: IsoUtcTimestampSchema,
+  },
+  { additionalProperties: false },
+);
+export type CollabSessionNoteResponse = Static<
+  typeof CollabSessionNoteResponseSchema
+>;
+
 export const CollabJoinRequestSchema = Type.Object(
   {
     preferredRole: Type.Optional(
@@ -117,6 +192,10 @@ export const CollabJoinResponseSchema = Type.Object({
   colorSlot: Type.Integer({ minimum: 0, maximum: 7 }),
   participants: Type.Array(CollabParticipantSchema),
   hasTeacherGuest: Type.Boolean(),
+  pendingHandover: Type.Optional(CollabHandoverRequestStateSchema),
+  sessionNote: Type.Optional(
+    Type.String({ maxLength: COLLAB_SESSION_NOTE_MAX_LENGTH }),
+  ),
 });
 export type CollabJoinResponse = Static<typeof CollabJoinResponseSchema>;
 
@@ -153,6 +232,10 @@ export const CollabFileStateResponseSchema = Type.Object({
   content: Type.String(),
   contentSha256: Sha256HexSchema,
   participants: Type.Array(CollabParticipantSchema),
+  pendingHandover: Type.Optional(CollabHandoverRequestStateSchema),
+  sessionNote: Type.Optional(
+    Type.String({ maxLength: COLLAB_SESSION_NOTE_MAX_LENGTH }),
+  ),
 });
 export type CollabFileStateResponse = Static<
   typeof CollabFileStateResponseSchema
@@ -187,6 +270,9 @@ export const CollabPresenceRequestSchema = Type.Object(
     fileId: Type.String({ minLength: 1 }),
     anchor: Type.Integer({ minimum: 0 }),
     head: Type.Integer({ minimum: 0 }),
+    filePath: Type.Optional(Type.String({ minLength: 1, maxLength: 120 })),
+    line: Type.Optional(Type.Integer({ minimum: 1, maximum: 1_000_000 })),
+    column: Type.Optional(Type.Integer({ minimum: 1, maximum: 100_000 })),
   },
   { additionalProperties: false },
 );
@@ -225,6 +311,9 @@ export const RealtimeEventSchema = Type.Union([
       role: CollabRoleSchema,
       anchor: Type.Integer({ minimum: 0 }),
       head: Type.Integer({ minimum: 0 }),
+      filePath: Type.Optional(Type.String({ minLength: 1, maxLength: 120 })),
+      line: Type.Optional(Type.Integer({ minimum: 1, maximum: 1_000_000 })),
+      column: Type.Optional(Type.Integer({ minimum: 1, maximum: 100_000 })),
     },
     { additionalProperties: false },
   ),
@@ -234,6 +323,28 @@ export const RealtimeEventSchema = Type.Union([
       workspaceId: Type.String({ minLength: 1 }),
       participants: Type.Array(CollabParticipantSchema),
       hasTeacherGuest: Type.Boolean(),
+    },
+    { additionalProperties: false },
+  ),
+  Type.Object(
+    {
+      type: Type.Literal("collab.handover"),
+      workspaceId: Type.String({ minLength: 1 }),
+      status: CollabHandoverStatusSchema,
+      request: Type.Optional(CollabHandoverRequestStateSchema),
+      resolvedByUserId: Type.Optional(Type.String({ minLength: 1 })),
+      newDriverUserId: Type.Optional(Type.String({ minLength: 1 })),
+    },
+    { additionalProperties: false },
+  ),
+  Type.Object(
+    {
+      type: Type.Literal("collab.note"),
+      workspaceId: Type.String({ minLength: 1 }),
+      note: Type.String({ maxLength: COLLAB_SESSION_NOTE_MAX_LENGTH }),
+      updatedByUserId: Type.String({ minLength: 1 }),
+      updatedByDisplayName: Type.String({ minLength: 1 }),
+      updatedAt: IsoUtcTimestampSchema,
     },
     { additionalProperties: false },
   ),
@@ -333,6 +444,8 @@ export const RealtimeEventTypeSchema = Type.Union([
   Type.Literal("collab.update"),
   Type.Literal("collab.presence"),
   Type.Literal("collab.participants"),
+  Type.Literal("collab.handover"),
+  Type.Literal("collab.note"),
   Type.Literal("beamer.optout"),
   Type.Literal("beamer.snapshot"),
   Type.Literal("exam.state"),
