@@ -83,9 +83,9 @@
     --oide-z-base: 1;
     --oide-z-handle: 20;
     --oide-z-drawer: 40;
-    --oide-z-menu: 60;
     --oide-z-fullscreen: 60;
-    --oide-z-symbolbar: 70;
+    --oide-z-menu: 70;
+    --oide-z-symbolbar: 80;
     --oide-z-modal: 90;
     --oide-z-toast: 100;
 

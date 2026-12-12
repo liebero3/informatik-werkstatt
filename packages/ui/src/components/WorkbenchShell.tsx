@@ -187,13 +187,14 @@ export function WorkbenchShell({
     module.InspectorTabs[0]?.id ?? "",
   );
   const menuAnchorRef = useRef<HTMLDivElement | null>(null);
+  const overflowTriggerRef = useRef<HTMLButtonElement | null>(null);
   const isCompact = useCompactViewport();
 
   const toggleFullscreen = useCallback((slot: "primary" | "stage") => {
     setFullscreen((prev) => (prev === slot ? "none" : slot));
   }, []);
 
-  // Close overflow menu on Escape or outside pointerdown.
+  // Close overflow menu on Escape (restoring focus to trigger) or outside pointerdown.
   useEffect(() => {
     if (!overflowOpen || typeof document === "undefined") {
       return;
@@ -201,6 +202,7 @@ export function WorkbenchShell({
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         setOverflowOpen(false);
+        overflowTriggerRef.current?.focus();
       }
     };
     const handlePointerDown = (event: PointerEvent) => {
@@ -250,6 +252,13 @@ export function WorkbenchShell({
   const hasOverflowFooter = overflowMenuFooter !== undefined && overflowMenuFooter !== null;
   const showOverflowTrigger = overflowActions.length > 0 || hasOverflowFooter;
 
+  // Auto-close overflow menu when viewport resize removes the trigger.
+  useEffect(() => {
+    if (!showOverflowTrigger && overflowOpen) {
+      setOverflowOpen(false);
+    }
+  }, [showOverflowTrigger, overflowOpen]);
+
   const activeInspector =
     module.InspectorTabs.find((tab) => tab.id === activeInspectorId) ??
     module.InspectorTabs[0];
@@ -271,7 +280,11 @@ export function WorkbenchShell({
       style={{ "--oide-split-primary": `${splitPercent}%` }}
     >
       {/* ZONE A: TopBar */}
-      <header class="oide-zone-a" aria-label="Werkzeugleiste">
+      <header
+        class="oide-zone-a"
+        aria-label="Werkzeugleiste"
+        data-menu-open={overflowOpen ? "true" : "false"}
+      >
         <div class="oide-topbar-inner">
           <div class="oide-topbar-group oide-topbar-left">
             {drawerContent !== undefined && (
@@ -306,7 +319,7 @@ export function WorkbenchShell({
               const renderedIcon =
                 action.icon !== undefined
                   ? action.icon
-                  : action.variant === "primary"
+                  : action.id === "run"
                     ? <PlayIcon size={14} />
                     : null;
               return (
@@ -328,6 +341,7 @@ export function WorkbenchShell({
             {showOverflowTrigger && (
               <div class="oide-menu-anchor" ref={menuAnchorRef}>
                 <button
+                  ref={overflowTriggerRef}
                   type="button"
                   class="oide-btn oide-btn--ghost oide-btn--icon"
                   aria-label="Weitere Aktionen"
@@ -343,14 +357,15 @@ export function WorkbenchShell({
                     {overflowActions.map((action) => {
                       const dangerClass =
                         action.variant === "danger" ? " oide-menu-item--danger" : "";
+                      const isToggle = action.pressed !== undefined;
                       return (
                         <button
                           key={action.id}
                           type="button"
-                          role="menuitem"
+                          role={isToggle ? "menuitemcheckbox" : "menuitem"}
                           class={`oide-menu-item${dangerClass}`}
                           aria-label={action.ariaLabel ?? action.labelDe}
-                          aria-pressed={action.pressed}
+                          aria-checked={isToggle ? action.pressed : undefined}
                           disabled={action.disabled}
                           onClick={() => {
                             setOverflowOpen(false);

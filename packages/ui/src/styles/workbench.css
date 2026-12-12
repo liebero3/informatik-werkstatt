@@ -24,11 +24,14 @@
     pointer-events: none;
   }
 
-  /* Zone A: TopBar with iOS Safe-Area Support */
+  /* Zone A: TopBar with iOS Safe-Area Support & Backwards-Compatible Direct Flex Layout */
   .oide-zone-a {
+    position: relative;
     flex: 0 0 auto;
     display: flex;
-    align-items: flex-end;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
     padding: env(safe-area-inset-top, 0px)
       max(12px, env(safe-area-inset-right, 0px))
       0
@@ -36,8 +39,12 @@
     min-height: calc(var(--oide-topbar-h) + env(safe-area-inset-top, 0px));
     background: var(--oide-surface);
     border-bottom: 1px solid var(--oide-border);
-    z-index: var(--oide-z-base);
+    z-index: 50;
     min-width: 0;
+  }
+
+  .oide-zone-a[data-menu-open="true"] {
+    z-index: var(--oide-z-menu);
   }
 
   .oide-topbar-inner {
@@ -139,6 +146,7 @@
     background: var(--oide-surface-raised);
   }
 
+  .oide-menu-item[aria-checked="true"],
   .oide-menu-item[aria-pressed="true"] {
     background: var(--oide-accent-soft);
     color: var(--oide-accent);
@@ -165,6 +173,7 @@
     color: var(--oide-fg-muted);
   }
 
+  .oide-menu-item[aria-checked="true"] .oide-menu-item-icon,
   .oide-menu-item[aria-pressed="true"] .oide-menu-item-icon {
     color: var(--oide-accent);
   }
@@ -410,11 +419,15 @@
     }
   }
 
-  /* 0 DOM Reparenting Fullscreen via position: fixed */
+  /* 0 DOM Reparenting Fullscreen via position: fixed with Full iOS Safe-Area Insets */
   .oide-shell[data-fullscreen="primary"] .oide-zone-c,
   .oide-shell[data-fullscreen="stage"] .oide-zone-d {
     position: fixed;
-    inset: calc(var(--oide-topbar-h) + env(safe-area-inset-top, 0px)) 0 0 0;
+    inset: 0;
+    padding: env(safe-area-inset-top, 0px)
+      env(safe-area-inset-right, 0px)
+      env(safe-area-inset-bottom, 0px)
+      env(safe-area-inset-left, 0px);
     z-index: var(--oide-z-fullscreen);
     visibility: visible;
     pointer-events: auto;
