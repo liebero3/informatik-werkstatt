@@ -508,4 +508,108 @@ describe("generateClientSessionUuid", () => {
       /Cryptographically secure random UUID generation is unavailable/,
     );
   });
+
+  it("unregisterFile cancels pending debounce timers, clears DirtyJournal, and prevents 404 saves", async () => {
+    vi.useFakeTimers();
+
+    const fetchMock = vi.fn(async () =>
+      jsonResponse({
+        outcome: "saved",
+        version: 2,
+        contentSha256: SHA,
+        showcaseOptOut: false,
+      }),
+    );
+    const authClient = new AuthClient({
+      initialAccessToken: "oides_unregister_test_1234",
+      fetch: fetchMock,
+    });
+    const journal = new MemoryOnlyDirtyJournal();
+    const scheduler = new KeepaliveBudgetScheduler({ sendKeepalive: vi.fn() });
+    const engine = new SaveEngine({
+      sharedDevice: true,
+      authClient,
+      dirtyJournal: journal,
+      keepaliveScheduler: scheduler,
+      fetch: fetchMock,
+    });
+
+    engine.registerFile({ workspaceId: "ws_1", fileId: "f_keep", content: "a", version: 1 });
+    engine.registerFile({ workspaceId: "ws_1", fileId: "f_del", content: "b", version: 1 });
+
+    engine.markDirty("ws_1", "f_del", "edited-before-delete");
+    expect(await journal.get("ws_1", "f_del")).toBeDefined();
+
+    engine.unregisterFile("ws_1", "f_del");
+    expect(engine.getFileState("ws_1", "f_del")).toBeUndefined();
+    expect(engine.getFileState("ws_1", "f_keep")).toBeDefined();
+    expect(await journal.get("ws_1", "f_del")).toBeUndefined();
+
+    // Advance past debounce window and call flushAll: deleted file must NEVER be PUT.
+    await vi.advanceTimersByTimeAsync(2_000);
+    await engine.flushAll();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Single-argument overload unregisterFile(fileId) also works cleanly.
+    engine.markDirty("ws_1", "f_keep", "edited-2");
+    engine.unregisterFile("f_keep");
+    expect(engine.getFileState("ws_1", "f_keep")).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    engine.dispose();
+  });
+
+  it("resetFiles cancels all timers and clears DirtyJournal before re-registering restored files", async () => {
+    vi.useFakeTimers();
+
+    const fetchMock = vi.fn(async () =>
+      jsonResponse({
+        outcome: "saved",
+        version: 5,
+        contentSha256: SHA,
+        showcaseOptOut: false,
+      }),
+    );
+    const authClient = new AuthClient({
+      initialAccessToken: "oides_reset_test_1234",
+      fetch: fetchMock,
+    });
+    const journal = new MemoryOnlyDirtyJournal();
+    const scheduler = new KeepaliveBudgetScheduler({ sendKeepalive: vi.fn() });
+    const engine = new SaveEngine({
+      sharedDevice: true,
+      authClient,
+      dirtyJournal: journal,
+      keepaliveScheduler: scheduler,
+      fetch: fetchMock,
+    });
+
+    engine.registerFile({ workspaceId: "ws_1", fileId: "f_1", content: "old", version: 2 });
+    engine.registerFile({ workspaceId: "ws_1", fileId: "f_2", content: "temp", version: 1 });
+    engine.registerFile({ workspaceId: "ws_2", fileId: "f_other", content: "x", version: 1 });
+
+    engine.markDirty("ws_1", "f_1", "dirty-1");
+    engine.markDirty("ws_1", "f_2", "dirty-2");
+    engine.markDirty("ws_2", "f_other", "dirty-other");
+
+    // Workspace-scoped reset drops only ws_1 files and leaves ws_2 intact.
+    engine.resetFiles("ws_1");
+    expect(engine.getFileState("ws_1", "f_1")).toBeUndefined();
+    expect(engine.getFileState("ws_1", "f_2")).toBeUndefined();
+    expect(engine.getFileState("ws_2", "f_other")).toBeDefined();
+    expect(await journal.get("ws_1", "f_1")).toBeUndefined();
+    expect(await journal.get("ws_1", "f_2")).toBeUndefined();
+
+    // Full reset clears remaining files as well.
+    engine.resetFiles();
+    expect(engine.getFileState("ws_2", "f_other")).toBeUndefined();
+    expect(await journal.get("ws_2", "f_other")).toBeUndefined();
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    await engine.flushAll();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    engine.dispose();
+  });
 });

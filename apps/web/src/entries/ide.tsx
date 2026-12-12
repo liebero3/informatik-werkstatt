@@ -95,6 +95,7 @@ import {
   type IdeRoute,
 } from "./ide-router.js";
 import {
+  isChunkLoad404Error,
   prefetchModule,
   workshopRegistry,
   type LoadedWorkshopExports,
@@ -122,6 +123,21 @@ function mapSnapshotRefKind(
   kind: "baseline" | "auto" | "manual" | "exam_frozen",
 ): SnapshotRefKind {
   return kind === "exam_frozen" ? "exam-frozen" : kind;
+}
+
+function formatWorkspaceCrudErrorDe(actionDe: string, status: number): string {
+  switch (status) {
+    case 423:
+      return `${actionDe}: Arbeitsbereich ist eingefroren oder schreibgeschützt (HTTP 423).`;
+    case 403:
+      return `${actionDe}: Datei ist gesperrt oder fehlende Berechtigung (HTTP 403).`;
+    case 409:
+      return `${actionDe}: Eine Datei mit diesem Namen existiert bereits (HTTP 409).`;
+    case 400:
+      return `${actionDe}: Ungültiger Dateiname oder Pfad (HTTP 400).`;
+    default:
+      return `${actionDe} fehlgeschlagen (HTTP ${status}).`;
+  }
 }
 
 const DEFAULT_TASK_MARKDOWN = `# Informatik-Werkstatt
@@ -380,7 +396,6 @@ function IdeApp() {
     readonly message: string;
     readonly isChunkStale: boolean;
   } | null>(null);
-  const [workshopReloadTick, setWorkshopReloadTick] = useState<number>(0);
 
   // Snapshot History & Diff modal state (#70)
   const [historyModalOpen, setHistoryModalOpen] = useState<boolean>(false);
@@ -417,6 +432,10 @@ function IdeApp() {
   const editorApiRef = useRef<CodeEditorApi | null>(null);
   const activeWorkspaceIdRef = useRef<string | null>(null);
   activeWorkspaceIdRef.current = activeWorkspace?.id ?? null;
+  const activeFileIdRef = useRef<string | null>(null);
+  activeFileIdRef.current = activeFile?.id ?? null;
+  const historyRequestSeqRef = useRef<number>(0);
+  const workshopLoadSeqRef = useRef<number>(0);
   const routeRef = useRef<IdeRoute>(route);
   routeRef.current = route;
   const navSeqRef = useRef<number>(0);
@@ -563,18 +582,22 @@ function IdeApp() {
       ? "lti-iframe"
       : "standalone";
 
+  const hasActiveExamSession =
+    activeWorkspace?.frozen === true ||
+    activeWorkspace?.preset === "exam" ||
+    principal?.sessionScope.kind === "exam_only";
+
   const config = useMemo(
     () =>
       resolveEffectiveUiConfig({
         profile,
-        preset: activeWorkspace?.frozen ? "exam" : "practice",
+        preset: hasActiveExamSession ? "exam" : (activeWorkspace?.preset ?? "practice"),
         sharedDevice,
         hostKind,
       }),
-    [activeWorkspace?.frozen, hostKind, profile, sharedDevice],
+    [activeWorkspace?.preset, hasActiveExamSession, hostKind, profile, sharedDevice],
   );
-  const isExamMode =
-    config.examMode || principal?.sessionScope.kind === "exam_only";
+  const isExamMode = config.examMode || hasActiveExamSession;
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -849,12 +872,16 @@ function IdeApp() {
   const applyLoadedWorkspace = useCallback(
     (ws: WorkspaceDetail, statusMessage?: string, preferredPath?: string) => {
       activeWorkspaceIdRef.current = ws.id;
+      historyRequestSeqRef.current += 1;
+      setHistoryModalOpen(false);
+      setHistoryEntries([]);
       setActiveWorkspace(ws);
       setWorkspaceFiles(ws.files);
       setModuleKind(ws.moduleKind);
       setBeamerOptOut(ws.showcaseOptOut);
       setSaveState(ws.frozen ? "exam_frozen" : "saved");
 
+      saveEngine.resetFiles();
       for (const f of ws.files) {
         saveEngine.registerFile({
           workspaceId: ws.id,
@@ -884,6 +911,8 @@ function IdeApp() {
   const applyFreeWorkshop = useCallback(
     (kind: ModuleKind) => {
       activeWorkspaceIdRef.current = null;
+      historyRequestSeqRef.current += 1;
+      saveEngine.resetFiles();
       resetGradeState();
       setActiveWorkspace(null);
       setWorkspaceFiles([]);
@@ -901,7 +930,7 @@ function IdeApp() {
         setGuestJavaFiles([{ id: 1, path: spec.filePath, content: spec.source }]);
       }
     },
-    [resetGradeState],
+    [resetGradeState, saveEngine],
   );
 
   const navigateToRoute = useCallback(
@@ -1294,9 +1323,14 @@ function IdeApp() {
     async (newPath: string) => {
       const initialContent = createDefaultJavaClassContent(newPath);
       if (activeWorkspace !== null) {
+        const targetWsId = activeWorkspace.id;
+        const targetFrozen = activeWorkspace.frozen;
         await saveEngine.flushAll().catch(() => {});
+        if (activeWorkspaceIdRef.current !== targetWsId) {
+          return;
+        }
         const res = await apiFetch(
-          `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(activeWorkspace.id)}/files`,
+          `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(targetWsId)}/files`,
           {
             method: "POST",
             body: JSON.stringify({
@@ -1306,21 +1340,28 @@ function IdeApp() {
             }),
           },
         );
-        if (!res.ok) {
-          setConsoleOutput(`Datei „${newPath}“ konnte nicht angelegt werden (HTTP ${res.status}).`);
+        if (activeWorkspaceIdRef.current !== targetWsId) {
           return;
         }
+        if (!res.ok) {
+          if (res.status === 423) {
+            setSaveState("exam_frozen");
+          }
+          const msg = formatWorkspaceCrudErrorDe(`Datei „${newPath}“ anlegen`, res.status);
+          setConsoleOutput(msg);
+          throw new Error(msg);
+        }
         const data = (await res.json()) as WorkspaceFileMutationResponse;
-        if (data.file === undefined) {
+        if (activeWorkspaceIdRef.current !== targetWsId || data.file === undefined) {
           return;
         }
         const created = data.file;
         saveEngine.registerFile({
-          workspaceId: activeWorkspace.id,
+          workspaceId: targetWsId,
           fileId: created.id,
           content: created.content,
           version: created.version,
-          priority: activeWorkspace.frozen ? "exam_code" : "practice_code",
+          priority: targetFrozen ? "exam_code" : "practice_code",
         });
         setWorkspaceFiles((prev) => [...prev, created]);
         setActiveFileId(created.id);
@@ -1349,23 +1390,37 @@ function IdeApp() {
         return;
       }
       if (activeWorkspace !== null) {
+        const targetWsId = activeWorkspace.id;
         const target = workspaceFiles.find((f) => f.path === oldPath);
         if (target === undefined) {
           return;
         }
         await saveEngine.flushAll().catch(() => {});
+        if (activeWorkspaceIdRef.current !== targetWsId) {
+          return;
+        }
         const res = await apiFetch(
-          `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(activeWorkspace.id)}/files/${encodeURIComponent(target.id)}`,
+          `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(targetWsId)}/files/${encodeURIComponent(target.id)}`,
           {
             method: "PATCH",
             body: JSON.stringify({ path: newPath }),
           },
         );
-        if (!res.ok) {
-          setConsoleOutput(`Datei „${oldPath}“ konnte nicht umbenannt werden (HTTP ${res.status}).`);
+        if (activeWorkspaceIdRef.current !== targetWsId) {
           return;
         }
+        if (!res.ok) {
+          if (res.status === 423) {
+            setSaveState("exam_frozen");
+          }
+          const msg = formatWorkspaceCrudErrorDe(`Datei „${oldPath}“ umbenennen`, res.status);
+          setConsoleOutput(msg);
+          throw new Error(msg);
+        }
         const data = (await res.json()) as WorkspaceFileMutationResponse;
+        if (activeWorkspaceIdRef.current !== targetWsId) {
+          return;
+        }
         const renamed = data.file;
         setWorkspaceFiles((prev) =>
           prev.map((f) =>
@@ -1376,7 +1431,7 @@ function IdeApp() {
               : f,
           ),
         );
-        if (activeFile?.id === target.id) {
+        if (activeFileIdRef.current === target.id) {
           setActiveFilePath(renamed?.path ?? newPath);
         }
         setConsoleOutput(`Datei „${oldPath}“ umbenannt zu „${renamed?.path ?? newPath}“.`);
@@ -1390,29 +1445,45 @@ function IdeApp() {
         setActiveFilePath(newPath);
       }
     },
-    [activeFile?.id, activeFilePath, activeWorkspace, apiFetch, saveEngine, workspaceFiles],
+    [activeFilePath, activeWorkspace, apiFetch, saveEngine, workspaceFiles],
   );
 
   const handleDeleteJavaFile = useCallback(
     async (targetPath: string) => {
       if (activeWorkspace !== null) {
+        const targetWsId = activeWorkspace.id;
         const target = workspaceFiles.find((f) => f.path === targetPath);
         if (target === undefined || workspaceFiles.length <= 1) {
           return;
         }
         await saveEngine.flushAll().catch(() => {});
-        const res = await apiFetch(
-          `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(activeWorkspace.id)}/files/${encodeURIComponent(target.id)}`,
-          { method: "DELETE" },
-        );
-        if (!res.ok) {
-          setConsoleOutput(`Datei „${targetPath}“ konnte nicht gelöscht werden (HTTP ${res.status}).`);
+        if (activeWorkspaceIdRef.current !== targetWsId) {
           return;
         }
-        const remaining = workspaceFiles.filter((f) => f.id !== target.id);
-        setWorkspaceFiles(remaining);
-        if (activeFile?.id === target.id) {
-          const fallback = remaining[0] ?? null;
+        const res = await apiFetch(
+          `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(targetWsId)}/files/${encodeURIComponent(target.id)}`,
+          { method: "DELETE" },
+        );
+        if (activeWorkspaceIdRef.current !== targetWsId) {
+          return;
+        }
+        if (!res.ok) {
+          if (res.status === 423) {
+            setSaveState("exam_frozen");
+          }
+          const msg = formatWorkspaceCrudErrorDe(`Datei „${targetPath}“ löschen`, res.status);
+          setConsoleOutput(msg);
+          throw new Error(msg);
+        }
+        saveEngine.unregisterFile(targetWsId, target.id);
+        let nextFallback: WorkspaceFile | null = null;
+        setWorkspaceFiles((prev) => {
+          const remaining = prev.filter((f) => f.id !== target.id);
+          nextFallback = remaining[0] ?? null;
+          return remaining;
+        });
+        if (activeFileIdRef.current === target.id) {
+          const fallback = nextFallback as WorkspaceFile | null;
           setActiveFileId(fallback?.id ?? null);
           setActiveFilePath(fallback?.path ?? "Main.java");
           setSource(fallback?.content ?? "");
@@ -1424,17 +1495,18 @@ function IdeApp() {
       if (guestJavaFiles.length <= 1) {
         return;
       }
-      const remaining = guestJavaFiles.filter((f) => f.path !== targetPath);
-      setGuestJavaFiles(remaining);
-      if (activeFilePath === targetPath) {
-        const fallback = remaining[0];
-        if (fallback !== undefined) {
-          setActiveFilePath(fallback.path);
-          setSource(fallback.content);
-        }
+      let nextGuestFallback: JavaProjectFile | undefined;
+      setGuestJavaFiles((prev) => {
+        const remaining = prev.filter((f) => f.path !== targetPath);
+        nextGuestFallback = remaining[0];
+        return remaining;
+      });
+      if (activeFilePath === targetPath && nextGuestFallback !== undefined) {
+        setActiveFilePath(nextGuestFallback.path);
+        setSource(nextGuestFallback.content);
       }
     },
-    [activeFile?.id, activeFilePath, activeWorkspace, apiFetch, guestJavaFiles, saveEngine, workspaceFiles],
+    [activeFilePath, activeWorkspace, apiFetch, guestJavaFiles, saveEngine, workspaceFiles],
   );
 
   // Snapshot History & Diff wiring (#70)
@@ -1443,24 +1515,35 @@ function IdeApp() {
       setSnapshotStatus("Bitte zuerst eine Aufgabe öffnen.");
       return;
     }
+    const targetWsId = activeWorkspace.id;
+    const seq = ++historyRequestSeqRef.current;
     setHistoryModalOpen(true);
     try {
       await saveEngine.flushAll().catch(() => {});
+      if (historyRequestSeqRef.current !== seq || activeWorkspaceIdRef.current !== targetWsId) {
+        return;
+      }
       const listRes = await apiFetch(
-        `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(activeWorkspace.id)}/snapshots`,
+        `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(targetWsId)}/snapshots`,
       );
+      if (historyRequestSeqRef.current !== seq || activeWorkspaceIdRef.current !== targetWsId) {
+        return;
+      }
       if (!listRes.ok) {
         setHistoryEntries([]);
         setSnapshotStatus(`Verlauf konnte nicht geladen werden (HTTP ${listRes.status}).`);
         return;
       }
       const listData = (await listRes.json()) as WorkspaceSnapshotListResponse;
+      if (historyRequestSeqRef.current !== seq || activeWorkspaceIdRef.current !== targetWsId) {
+        return;
+      }
       const summaries = listData.snapshots.slice(0, 20);
       const details = await Promise.all(
         summaries.map(async (summary): Promise<SnapshotHistoryEntry | null> => {
           try {
             const detailRes = await apiFetch(
-              `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(activeWorkspace.id)}/snapshots/${encodeURIComponent(summary.id)}`,
+              `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(targetWsId)}/snapshots/${encodeURIComponent(summary.id)}`,
             );
             if (!detailRes.ok) {
               return null;
@@ -1482,13 +1565,15 @@ function IdeApp() {
           }
         }),
       );
-      if (activeWorkspaceIdRef.current === activeWorkspace.id) {
+      if (historyRequestSeqRef.current === seq && activeWorkspaceIdRef.current === targetWsId) {
         setHistoryEntries(
           details.filter((entry): entry is SnapshotHistoryEntry => entry !== null),
         );
       }
     } catch {
-      setSnapshotStatus("Verlauf konnte nicht geladen werden.");
+      if (historyRequestSeqRef.current === seq && activeWorkspaceIdRef.current === targetWsId) {
+        setSnapshotStatus("Verlauf konnte nicht geladen werden.");
+      }
     }
   }, [activeWorkspace, apiFetch, saveEngine]);
 
@@ -1497,25 +1582,37 @@ function IdeApp() {
       if (activeWorkspace === null || historyRestoring) {
         return;
       }
+      const targetWsId = activeWorkspace.id;
       setHistoryRestoring(true);
       try {
         await saveEngine.flushAll().catch(() => {});
+        if (activeWorkspaceIdRef.current !== targetWsId) {
+          return;
+        }
         const res = await apiFetch(
-          `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(activeWorkspace.id)}/snapshots/${encodeURIComponent(snapshotOid)}/restore`,
+          `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(targetWsId)}/snapshots/${encodeURIComponent(snapshotOid)}/restore`,
           { method: "POST" },
         );
+        if (activeWorkspaceIdRef.current !== targetWsId) {
+          return;
+        }
         if (!res.ok) {
+          if (res.status === 423) {
+            setSaveState("exam_frozen");
+          }
           setSnapshotStatus(`Wiederherstellen fehlgeschlagen (HTTP ${res.status}).`);
           return;
         }
         const data = (await res.json()) as WorkspaceSnapshotRestoreResponse;
+        if (activeWorkspaceIdRef.current !== targetWsId) {
+          return;
+        }
         applyLoadedWorkspace(
           data.workspace,
           `Stand ${data.restoredSnapshotId.slice(0, 7)} wiederhergestellt (Sicherung: ${data.safetySnapshotId.slice(0, 7)}).`,
           activeFilePath,
         );
         setSnapshotStatus(`Wiederhergestellt (${data.restoredSnapshotId.slice(0, 7)})`);
-        setHistoryModalOpen(false);
       } catch {
         setSnapshotStatus("Wiederherstellen fehlgeschlagen.");
       } finally {
@@ -1682,6 +1779,8 @@ function IdeApp() {
 
   const handleSharedWipe = useCallback(() => {
     activeWorkspaceIdRef.current = null;
+    historyRequestSeqRef.current += 1;
+    saveEngine.resetFiles();
     appliedRouteKeyRef.current = "home";
     resetGradeState();
     resetUiPreferences();
@@ -1710,10 +1809,12 @@ function IdeApp() {
     window.history.replaceState(null, "", "/app");
     routeRef.current = { kind: "home" };
     setRoute({ kind: "home" });
-  }, [authClient, nativeHost, resetGradeState, resetUiPreferences]);
+  }, [authClient, nativeHost, resetGradeState, resetUiPreferences, saveEngine]);
 
   const handleLogout = useCallback(() => {
     activeWorkspaceIdRef.current = null;
+    historyRequestSeqRef.current += 1;
+    saveEngine.resetFiles();
     appliedRouteKeyRef.current = "home";
     resetGradeState();
     resetUiPreferences();
@@ -1727,7 +1828,7 @@ function IdeApp() {
     window.history.replaceState(null, "", "/app");
     routeRef.current = { kind: "home" };
     setRoute({ kind: "home" });
-  }, [authClient, resetGradeState, resetUiPreferences]);
+  }, [authClient, resetGradeState, resetUiPreferences, saveEngine]);
 
   const usesSelfContainedView =
     moduleKind === "java" ||
@@ -1956,11 +2057,12 @@ function IdeApp() {
         (principal === null ||
           (routeStatusNotice !== null && activeWorkspace === null))));
 
-  // Load active workshop chunk lazily with monotonic sequence guard (#57).
+  // Load active workshop chunk lazily with shared monotonic sequence guard (#57).
   useEffect(() => {
     if (showHomeStartView) {
       return;
     }
+    const seq = ++workshopLoadSeqRef.current;
     const cached = workshopRegistry.getCached(moduleKind);
     if (cached !== null) {
       setLoadedWorkshop(cached);
@@ -1971,7 +2073,7 @@ function IdeApp() {
     setWorkshopLoadError(null);
     const { promise } = workshopRegistry.loadLatest(moduleKind);
     void promise.then((result) => {
-      if (cancelled || result.stale) {
+      if (cancelled || result.stale || workshopLoadSeqRef.current !== seq) {
         return;
       }
       if (result.status === "ready" && result.exports !== undefined) {
@@ -1987,26 +2089,30 @@ function IdeApp() {
     return () => {
       cancelled = true;
     };
-  }, [moduleKind, showHomeStartView, workshopReloadTick]);
+  }, [moduleKind, showHomeStartView]);
 
   const handleRetryWorkshopLoad = useCallback(() => {
+    const seq = ++workshopLoadSeqRef.current;
     setWorkshopLoadError(null);
     void workshopRegistry
       .retry(moduleKind)
       .then((exportsObj) => {
+        if (workshopLoadSeqRef.current !== seq) {
+          return;
+        }
         setLoadedWorkshop(exportsObj);
         setWorkshopLoadError(null);
       })
       .catch((err: unknown) => {
+        if (workshopLoadSeqRef.current !== seq) {
+          return;
+        }
         const message = err instanceof Error ? err.message : String(err);
         setWorkshopLoadError({
           message,
-          isChunkStale:
-            message.toLowerCase().includes("404") ||
-            message.toLowerCase().includes("dynamically imported module"),
+          isChunkStale: isChunkLoad404Error(err),
         });
       });
-    setWorkshopReloadTick((prev) => prev + 1);
   }, [moduleKind]);
 
   const activeModule: WorkbenchModule = useMemo(() => {
@@ -2719,7 +2825,11 @@ function IdeApp() {
         group: "action",
         keywords: ["ueben", "primm", "parsons", "bausteine"],
         hideInExam: true,
-        onSelect: () => setPracticeOpen(true),
+        onSelect: () => {
+          if (!isExamMode) {
+            setPracticeOpen(true);
+          }
+        },
       },
       {
         id: "toggle-word-wrap",
@@ -2744,6 +2854,7 @@ function IdeApp() {
     handleCreateSnapshot,
     handleOpenHistory,
     handleToggleBeamerOptOut,
+    isExamMode,
     navigateToRoute,
     schedulePreferencesSave,
   ]);
