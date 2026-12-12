@@ -116,7 +116,40 @@ export const HostId = {
   DOUBLE_HASH_CODE: 87,
   TRAP_ILLEGAL_ARGUMENT: 88,
   TRAP_NULL_POINTER: 89,
-  HOST_COUNT: 90,
+  GRID_MOVE: 90,
+  GRID_TURN_LEFT: 91,
+  GRID_TURN_RIGHT: 92,
+  GRID_PICK_UP: 93,
+  GRID_PUT_DOWN: 94,
+  GRID_SET_MARKER: 95,
+  GRID_CLEAR_MARKER: 96,
+  GRID_IS_FRONT_CLEAR: 97,
+  GRID_IS_LEFT_CLEAR: 98,
+  GRID_IS_RIGHT_CLEAR: 99,
+  GRID_IS_ON_ITEM: 100,
+  GRID_IS_ON_GOAL: 101,
+  GRID_GET_X: 102,
+  GRID_GET_Y: 103,
+  GRID_GET_HEADING: 104,
+  GRID_SET_TILE: 105,
+  GRID_SET_LABEL: 106,
+  PIXEL_CREATE: 107,
+  PIXEL_GET_WIDTH: 108,
+  PIXEL_GET_HEIGHT: 109,
+  PIXEL_GET_RED: 110,
+  PIXEL_GET_GREEN: 111,
+  PIXEL_GET_BLUE: 112,
+  PIXEL_SET_PIXEL: 113,
+  PIXEL_FILL: 114,
+  PIXEL_FILL_RECT: 115,
+  PIXEL_DRAW_LINE: 116,
+  PIXEL_FLUSH: 117,
+  PLOT_CREATE: 118,
+  PLOT_ADD_LINE: 119,
+  PLOT_ADD_SCATTER: 120,
+  PLOT_ADD_BAR: 121,
+  PLOT_SHOW: 122,
+  HOST_COUNT: 123,
 } as const;
 
 export type HostIdValue = (typeof HostId)[keyof typeof HostId];
@@ -166,9 +199,102 @@ export interface JavaDatabasePort {
   close?(): void;
 }
 
+/**
+ * Pure 0-DOM port interface for `@oide/stage` `GridWorld` / `GridRobot`.
+ * Keeps `@oide/java-engine` 100% dependency-free.
+ */
+export interface StageGridPort {
+  move(): unknown;
+  turnLeft(): unknown;
+  turnRight(): unknown;
+  pickUp(): unknown;
+  putDown(): unknown;
+  setMarker(): unknown;
+  clearMarker(): unknown;
+  isFrontClear(): boolean;
+  isLeftClear(): boolean;
+  isRightClear(): boolean;
+  isOnItem(): boolean;
+  isOnGoal(): boolean;
+  getX(): number;
+  getY(): number;
+  getHeading(): number;
+  setTile(x: number, y: number, kind: string): unknown;
+  setLabel(x: number, y: number, label: string): unknown;
+}
+
+/**
+ * Pure 0-DOM port interface for `@oide/stage` `PixelCanvas`.
+ * Keeps `@oide/java-engine` 100% dependency-free.
+ */
+export interface StagePixelPort {
+  create(width: number, height: number): number;
+  getWidth(id: number): number;
+  getHeight(id: number): number;
+  getRed(id: number, x: number, y: number): number;
+  getGreen(id: number, x: number, y: number): number;
+  getBlue(id: number, x: number, y: number): number;
+  setPixel(id: number, x: number, y: number, r: number, g: number, b: number): unknown;
+  fill(id: number, r: number, g: number, b: number): unknown;
+  fillRect(
+    id: number,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    r: number,
+    g: number,
+    b: number,
+  ): unknown;
+  drawLine(
+    id: number,
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+    r: number,
+    g: number,
+    b: number,
+  ): unknown;
+  flush(id: number): unknown;
+}
+
+/**
+ * Pure 0-DOM port interface for `@oide/stage` `Plot`.
+ * Keeps `@oide/java-engine` 100% dependency-free.
+ */
+export interface StagePlotPort {
+  create(title: string, xLabel: string, yLabel: string): number;
+  addLine(
+    id: number,
+    xs: readonly number[],
+    ys: readonly number[],
+    label: string,
+    color?: string,
+  ): unknown;
+  addScatter(
+    id: number,
+    xs: readonly number[],
+    ys: readonly number[],
+    label: string,
+    color?: string,
+  ): unknown;
+  addBar(
+    id: number,
+    xs: readonly number[],
+    ys: readonly number[],
+    label: string,
+    color?: string,
+  ): unknown;
+  show(id: number): unknown;
+}
+
 export interface JavaHostRuntimeOptions {
   readonly turtlePort?: StageTurtlePort;
   readonly databasePort?: JavaDatabasePort;
+  readonly gridPort?: StageGridPort;
+  readonly pixelPort?: StagePixelPort;
+  readonly plotPort?: StagePlotPort;
 }
 
 export interface JavaHostRuntime {
@@ -242,6 +368,73 @@ export function createJavaHostRuntime(
   const turtlePort: StageTurtlePort = options.turtlePort ?? fallbackTurtle;
   const databasePort: JavaDatabasePort | undefined = options.databasePort;
   let lastDbResult: JavaQueryExecutionResult | null = null;
+
+  // Default fallback no-op grid state if no StageGridPort is injected
+  const fallbackGrid: StageGridPort = {
+    move() {},
+    turnLeft() {},
+    turnRight() {},
+    pickUp() {},
+    putDown() {},
+    setMarker() {},
+    clearMarker() {},
+    isFrontClear: () => false,
+    isLeftClear: () => false,
+    isRightClear: () => false,
+    isOnItem: () => false,
+    isOnGoal: () => false,
+    getX: () => 0,
+    getY: () => 0,
+    getHeading: () => 0,
+    setTile() {},
+    setLabel() {},
+  };
+  const gridPort: StageGridPort = options.gridPort ?? fallbackGrid;
+
+  // Default fallback no-op pixel state if no StagePixelPort is injected
+  const MAX_FALLBACK_CANVASES = 64;
+  let fallbackPixelNextId = 0;
+  const fallbackPixelDims = new Map<number, readonly [number, number]>();
+  const fallbackPixel: StagePixelPort = {
+    create(width: number, height: number): number {
+      if (fallbackPixelDims.size >= MAX_FALLBACK_CANVASES) {
+        throw new RangeError(
+          `Maximum fallback PixelCanvas count (${MAX_FALLBACK_CANVASES}) exceeded`,
+        );
+      }
+      const id = fallbackPixelNextId++;
+      fallbackPixelDims.set(id, [width, height]);
+      return id;
+    },
+    getWidth(id: number): number {
+      return fallbackPixelDims.get(id)?.[0] ?? 0;
+    },
+    getHeight(id: number): number {
+      return fallbackPixelDims.get(id)?.[1] ?? 0;
+    },
+    getRed: () => 0,
+    getGreen: () => 0,
+    getBlue: () => 0,
+    setPixel() {},
+    fill() {},
+    fillRect() {},
+    drawLine() {},
+    flush() {},
+  };
+  const pixelPort: StagePixelPort = options.pixelPort ?? fallbackPixel;
+
+  // Default fallback no-op plot state if no StagePlotPort is injected
+  let fallbackPlotNextId = 0;
+  const fallbackPlot: StagePlotPort = {
+    create(): number {
+      return fallbackPlotNextId++;
+    },
+    addLine() {},
+    addScatter() {},
+    addBar() {},
+    show() {},
+  };
+  const plotPort: StagePlotPort = options.plotPort ?? fallbackPlot;
 
   const stringClassDesc: ClassDescriptor = {
     id: STRING_CLASS_ID,
@@ -334,6 +527,37 @@ export function createJavaHostRuntime(
     }
     const idx = rec.fieldsNum[0]! | 0;
     return stringTable[idx] ?? "";
+  }
+
+  const MAX_PLOT_POINTS = 16_384;
+
+  function readBoundedDoubleArray(
+    objId: ObjId,
+    heap: HostCallContext["heap"],
+  ):
+    | { readonly ok: true; readonly data: number[] | null }
+    | { readonly ok: false; readonly length: number } {
+    if (objId === NULL_OBJ_ID) return { ok: true, data: null };
+    const rec = heap.get(objId);
+    if (rec === null || rec.kind !== HeapRecordKind.DOUBLE_ARRAY) {
+      return { ok: true, data: null };
+    }
+    if (rec.data.length > MAX_PLOT_POINTS) {
+      return { ok: false, length: rec.data.length };
+    }
+    return { ok: true, data: Array.from(rec.data) };
+  }
+
+  function guardPortCall(fn: () => HostCallReturn): HostCallReturn {
+    try {
+      return fn();
+    } catch (err: unknown) {
+      return {
+        kind: "trap",
+        trapKind: VmTrapKind.IllegalArgumentException,
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   function refToDisplayString(objId: ObjId, heap: HostCallContext["heap"]): string {
@@ -1025,6 +1249,235 @@ export function createJavaHostRuntime(
     const msg = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "NullPointerException";
     return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: msg };
   };
+
+  // --- StageGridPort (OideGrid.*) ---
+
+  hostFunctions[HostId.GRID_MOVE] = () =>
+    guardPortCall(() => {
+      gridPort.move();
+      return { kind: "void" };
+    });
+  hostFunctions[HostId.GRID_TURN_LEFT] = () =>
+    guardPortCall(() => {
+      gridPort.turnLeft();
+      return { kind: "void" };
+    });
+  hostFunctions[HostId.GRID_TURN_RIGHT] = () =>
+    guardPortCall(() => {
+      gridPort.turnRight();
+      return { kind: "void" };
+    });
+  hostFunctions[HostId.GRID_PICK_UP] = () =>
+    guardPortCall(() => {
+      gridPort.pickUp();
+      return { kind: "void" };
+    });
+  hostFunctions[HostId.GRID_PUT_DOWN] = () =>
+    guardPortCall(() => {
+      gridPort.putDown();
+      return { kind: "void" };
+    });
+  hostFunctions[HostId.GRID_SET_MARKER] = () =>
+    guardPortCall(() => {
+      gridPort.setMarker();
+      return { kind: "void" };
+    });
+  hostFunctions[HostId.GRID_CLEAR_MARKER] = () =>
+    guardPortCall(() => {
+      gridPort.clearMarker();
+      return { kind: "void" };
+    });
+  hostFunctions[HostId.GRID_IS_FRONT_CLEAR] = () =>
+    guardPortCall(() => ({ kind: "int", value: gridPort.isFrontClear() ? 1 : 0 }));
+  hostFunctions[HostId.GRID_IS_LEFT_CLEAR] = () =>
+    guardPortCall(() => ({ kind: "int", value: gridPort.isLeftClear() ? 1 : 0 }));
+  hostFunctions[HostId.GRID_IS_RIGHT_CLEAR] = () =>
+    guardPortCall(() => ({ kind: "int", value: gridPort.isRightClear() ? 1 : 0 }));
+  hostFunctions[HostId.GRID_IS_ON_ITEM] = () =>
+    guardPortCall(() => ({ kind: "int", value: gridPort.isOnItem() ? 1 : 0 }));
+  hostFunctions[HostId.GRID_IS_ON_GOAL] = () =>
+    guardPortCall(() => ({ kind: "int", value: gridPort.isOnGoal() ? 1 : 0 }));
+  hostFunctions[HostId.GRID_GET_X] = () =>
+    guardPortCall(() => ({ kind: "int", value: gridPort.getX() | 0 }));
+  hostFunctions[HostId.GRID_GET_Y] = () =>
+    guardPortCall(() => ({ kind: "int", value: gridPort.getY() | 0 }));
+  hostFunctions[HostId.GRID_GET_HEADING] = () =>
+    guardPortCall(() => ({ kind: "int", value: gridPort.getHeading() | 0 }));
+  hostFunctions[HostId.GRID_SET_TILE] = (ctx) => {
+    const x = ctx.readIntArg(0);
+    const y = ctx.readIntArg(1);
+    const kind = readStringOrNull(ctx.readRefArg(2), ctx.heap);
+    if (kind === null || kind.length === 0) {
+      return { kind: "void" };
+    }
+    return guardPortCall(() => {
+      gridPort.setTile(x, y, kind);
+      return { kind: "void" };
+    });
+  };
+  hostFunctions[HostId.GRID_SET_LABEL] = (ctx) => {
+    const x = ctx.readIntArg(0);
+    const y = ctx.readIntArg(1);
+    const label = readStringOrNull(ctx.readRefArg(2), ctx.heap) ?? "";
+    return guardPortCall(() => {
+      gridPort.setLabel(x, y, label);
+      return { kind: "void" };
+    });
+  };
+
+  // --- StagePixelPort (OidePixel.*) ---
+
+  hostFunctions[HostId.PIXEL_CREATE] = (ctx) => {
+    const width = ctx.readIntArg(0);
+    const height = ctx.readIntArg(1);
+    if (width < 1 || width > 1024 || height < 1 || height > 1024) {
+      return {
+        kind: "trap",
+        trapKind: VmTrapKind.IllegalArgumentException,
+        message: `Invalid PixelCanvas dimensions ${width}x${height}: must be in 1..1024`,
+      };
+    }
+    return guardPortCall(() => {
+      const id = pixelPort.create(width, height);
+      return { kind: "int", value: id | 0 };
+    });
+  };
+  hostFunctions[HostId.PIXEL_GET_WIDTH] = (ctx) =>
+    guardPortCall(() => ({ kind: "int", value: pixelPort.getWidth(ctx.readIntArg(0)) | 0 }));
+  hostFunctions[HostId.PIXEL_GET_HEIGHT] = (ctx) =>
+    guardPortCall(() => ({ kind: "int", value: pixelPort.getHeight(ctx.readIntArg(0)) | 0 }));
+  hostFunctions[HostId.PIXEL_GET_RED] = (ctx) =>
+    guardPortCall(() => ({
+      kind: "int",
+      value: pixelPort.getRed(ctx.readIntArg(0), ctx.readIntArg(1), ctx.readIntArg(2)) | 0,
+    }));
+  hostFunctions[HostId.PIXEL_GET_GREEN] = (ctx) =>
+    guardPortCall(() => ({
+      kind: "int",
+      value: pixelPort.getGreen(ctx.readIntArg(0), ctx.readIntArg(1), ctx.readIntArg(2)) | 0,
+    }));
+  hostFunctions[HostId.PIXEL_GET_BLUE] = (ctx) =>
+    guardPortCall(() => ({
+      kind: "int",
+      value: pixelPort.getBlue(ctx.readIntArg(0), ctx.readIntArg(1), ctx.readIntArg(2)) | 0,
+    }));
+  hostFunctions[HostId.PIXEL_SET_PIXEL] = (ctx) =>
+    guardPortCall(() => {
+      pixelPort.setPixel(
+        ctx.readIntArg(0),
+        ctx.readIntArg(1),
+        ctx.readIntArg(2),
+        ctx.readIntArg(3),
+        ctx.readIntArg(4),
+        ctx.readIntArg(5),
+      );
+      return { kind: "void" };
+    });
+  hostFunctions[HostId.PIXEL_FILL] = (ctx) =>
+    guardPortCall(() => {
+      pixelPort.fill(
+        ctx.readIntArg(0),
+        ctx.readIntArg(1),
+        ctx.readIntArg(2),
+        ctx.readIntArg(3),
+      );
+      return { kind: "void" };
+    });
+  hostFunctions[HostId.PIXEL_FILL_RECT] = (ctx) =>
+    guardPortCall(() => {
+      pixelPort.fillRect(
+        ctx.readIntArg(0),
+        ctx.readIntArg(1),
+        ctx.readIntArg(2),
+        ctx.readIntArg(3),
+        ctx.readIntArg(4),
+        ctx.readIntArg(5),
+        ctx.readIntArg(6),
+        ctx.readIntArg(7),
+      );
+      return { kind: "void" };
+    });
+  hostFunctions[HostId.PIXEL_DRAW_LINE] = (ctx) =>
+    guardPortCall(() => {
+      pixelPort.drawLine(
+        ctx.readIntArg(0),
+        ctx.readIntArg(1),
+        ctx.readIntArg(2),
+        ctx.readIntArg(3),
+        ctx.readIntArg(4),
+        ctx.readIntArg(5),
+        ctx.readIntArg(6),
+        ctx.readIntArg(7),
+      );
+      return { kind: "void" };
+    });
+  hostFunctions[HostId.PIXEL_FLUSH] = (ctx) =>
+    guardPortCall(() => {
+      pixelPort.flush(ctx.readIntArg(0));
+      return { kind: "void" };
+    });
+
+  // --- StagePlotPort (OidePlot.*) ---
+
+  hostFunctions[HostId.PLOT_CREATE] = (ctx) => {
+    const title = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "";
+    const xLabel = readStringOrNull(ctx.readRefArg(1), ctx.heap) ?? "x";
+    const yLabel = readStringOrNull(ctx.readRefArg(2), ctx.heap) ?? "y";
+    return guardPortCall(() => {
+      const id = plotPort.create(title, xLabel, yLabel);
+      return { kind: "int", value: id | 0 };
+    });
+  };
+
+  function handlePlotSeries(
+    ctx: HostCallContext,
+    addFn: (
+      id: number,
+      xs: readonly number[],
+      ys: readonly number[],
+      label: string,
+      color?: string,
+    ) => unknown,
+  ): HostCallReturn {
+    const id = ctx.readIntArg(0);
+    const xsRes = readBoundedDoubleArray(ctx.readRefArg(1), ctx.heap);
+    if (!xsRes.ok) {
+      return {
+        kind: "trap",
+        trapKind: VmTrapKind.IllegalArgumentException,
+        message: `Plot series x-array length ${xsRes.length} exceeds maximum ${MAX_PLOT_POINTS} points`,
+      };
+    }
+    const ysRes = readBoundedDoubleArray(ctx.readRefArg(2), ctx.heap);
+    if (!ysRes.ok) {
+      return {
+        kind: "trap",
+        trapKind: VmTrapKind.IllegalArgumentException,
+        message: `Plot series y-array length ${ysRes.length} exceeds maximum ${MAX_PLOT_POINTS} points`,
+      };
+    }
+    if (xsRes.data === null || ysRes.data === null) {
+      return { kind: "void" };
+    }
+    const label = readStringOrNull(ctx.readRefArg(3), ctx.heap) ?? "";
+    const color = readStringOrNull(ctx.readRefArg(4), ctx.heap) ?? undefined;
+    return guardPortCall(() => {
+      addFn(id, xsRes.data!, ysRes.data!, label, color);
+      return { kind: "void" };
+    });
+  }
+
+  hostFunctions[HostId.PLOT_ADD_LINE] = (ctx) =>
+    handlePlotSeries(ctx, (id, xs, ys, label, color) => plotPort.addLine(id, xs, ys, label, color));
+  hostFunctions[HostId.PLOT_ADD_SCATTER] = (ctx) =>
+    handlePlotSeries(ctx, (id, xs, ys, label, color) => plotPort.addScatter(id, xs, ys, label, color));
+  hostFunctions[HostId.PLOT_ADD_BAR] = (ctx) =>
+    handlePlotSeries(ctx, (id, xs, ys, label, color) => plotPort.addBar(id, xs, ys, label, color));
+  hostFunctions[HostId.PLOT_SHOW] = (ctx) =>
+    guardPortCall(() => {
+      plotPort.show(ctx.readIntArg(0));
+      return { kind: "void" };
+    });
 
   return {
     hostFunctions,

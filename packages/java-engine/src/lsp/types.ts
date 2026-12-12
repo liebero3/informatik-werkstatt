@@ -89,6 +89,12 @@ export interface LspDocumentOptions {
   readonly includeNetwork?: boolean;
   /** Include `Turtle` class automatically (default: `true`). */
   readonly includeTurtle?: boolean;
+  /** Include `GridWorld` & `GridRobot` classes automatically (default: `true`). */
+  readonly includeGrid?: boolean;
+  /** Include `PixelCanvas` class automatically (default: `true`). */
+  readonly includePixel?: boolean;
+  /** Include `Plot` class automatically (default: `true`). */
+  readonly includePlot?: boolean;
   /** Include JUnit 5 `Assertions` class automatically (default: `true`). */
   readonly includeAssertions?: boolean;
 }
