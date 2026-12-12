@@ -40,6 +40,7 @@ import {
   orderColumnsWithPinned,
   resolvePinnedColumn,
   resolveSqlCompareKeyColumn,
+  resolveSqlCompareNotices,
   toSqlComparableResult,
   type SqlCellDisplay,
 } from "./sql-result-helpers.js";
@@ -755,6 +756,7 @@ interface SqlRunComparePanelProps {
   readonly pinnedRuns: readonly PinnedRunSnapshot[];
   readonly selectedPinnedRun: PinnedRunSnapshot;
   readonly currentResult: SqlComparableResult | null;
+  readonly hasExecutedResponse: boolean;
   readonly currentHasError: boolean;
   readonly currentErrorMessage: string | null;
   readonly lastExecutedSql: string | null;
@@ -786,6 +788,7 @@ function SqlRunComparePanel({
   pinnedRuns,
   selectedPinnedRun,
   currentResult,
+  hasExecutedResponse,
   currentHasError,
   currentErrorMessage,
   lastExecutedSql,
@@ -825,6 +828,28 @@ function SqlRunComparePanel({
       resolvedKey.keyColumn !== undefined ? { keyColumn: resolvedKey.keyColumn } : undefined,
     );
   }, [baselineResult, currentHasError, currentResult, resolvedKey.keyColumn]);
+
+  const compareNotices = useMemo(
+    () =>
+      resolveSqlCompareNotices({
+        baselineResult,
+        currentResult,
+        currentHasError,
+        currentErrorMessage,
+        hasExecutedResponse,
+        comparison,
+        resolvedKey,
+      }),
+    [
+      baselineResult,
+      comparison,
+      currentErrorMessage,
+      currentHasError,
+      currentResult,
+      hasExecutedResponse,
+      resolvedKey,
+    ],
+  );
 
   const pinnedSql = selectedPinnedRun.files[0]?.content ?? "";
   const currentSqlForDiff = showQueryDiff ? getCurrentSql() : (lastExecutedSql ?? "");
@@ -958,38 +983,16 @@ function SqlRunComparePanel({
         </div>
       </div>
 
-      {currentHasError ? (
+      {compareNotices.warningsDe.map((warningText, idx) => (
         <div
-          role="status"
-          class="oide-card oide-card--warning"
-          style={{ padding: "8px 10px", fontSize: "12.5px" }}
-        >
-          <strong>Ergebnis nicht vergleichbar:</strong> Die aktuelle SQL-Abfrage enthält einen Fehler
-          {currentErrorMessage !== null ? ` (${currentErrorMessage})` : ""}. Du kannst unten trotzdem
-          den Abfrage-Unterschied zur letzten funktionierenden Version prüfen.
-        </div>
-      ) : null}
-
-      {!currentHasError && comparison?.warningDe !== null && comparison?.warningDe !== undefined ? (
-        <div
+          key={`sql-cmp-warn-${idx}`}
           role="status"
           class="oide-card oide-card--warning"
           style={{ padding: "8px 10px", fontSize: "12px" }}
         >
-          {comparison.warningDe}
+          {warningText}
         </div>
-      ) : null}
-
-      {!currentHasError && resolvedKey.ambiguous && resolvedKey.keyColumn !== undefined ? (
-        <div
-          role="status"
-          class="oide-card oide-card--warning"
-          style={{ padding: "8px 10px", fontSize: "12px" }}
-        >
-          Hinweis: Spalte „{resolvedKey.keyColumn}“ enthält doppelte oder NULL-Werte — die Zuordnung
-          erfolgt jeweils über den ersten Treffer.
-        </div>
-      ) : null}
+      ))}
 
       {comparison !== null ? (
         <>
@@ -1023,10 +1026,7 @@ function SqlRunComparePanel({
               )}
             </div>
             <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
-              {formatSqlComparisonSummaryDe(comparison)} ·{" "}
-              {resolvedKey.keyColumn !== undefined
-                ? `Eindeutige Zuordnung über „${resolvedKey.keyColumn}“`
-                : "Zuordnung nach Zeilenposition"}
+              {formatSqlComparisonSummaryDe(comparison)} · {compareNotices.mappingLabelDe}
             </div>
           </div>
 
@@ -1650,6 +1650,7 @@ export function SqlWorkspaceView({
             pinnedRuns={pinnedRuns}
             selectedPinnedRun={selectedPinnedRun}
             currentResult={currentComparableResult}
+            hasExecutedResponse={response !== null}
             currentHasError={currentHasError}
             currentErrorMessage={currentErrorMessage}
             lastExecutedSql={lastExecutedSql}

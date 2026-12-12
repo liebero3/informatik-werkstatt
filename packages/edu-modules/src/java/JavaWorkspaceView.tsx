@@ -82,6 +82,9 @@ const JAVA_TOUCH_CONTROL_STYLE = {
 
 const JAVA_TOUCH_INPUT_STYLE = {
   width: "150px",
+  minWidth: "120px",
+  maxWidth: "100%",
+  flex: "1 1 140px",
   minHeight: "var(--oide-touch-min, 44px)",
   padding: "0 8px",
   fontSize: "12.5px",
@@ -2963,7 +2966,7 @@ export function JavaWorkspaceView({
                 }}
                 style={{
                   minHeight: "var(--oide-touch-min, 44px)",
-                  maxWidth: "220px",
+                  maxWidth: "min(220px, 100%)",
                   flexShrink: 0,
                   fontSize: "12.5px",
                 }}
@@ -3040,11 +3043,13 @@ export function JavaWorkspaceView({
                 role="group"
                 aria-label="Aktionen für aktive Java-Datei"
                 style={{
-                  display: "inline-flex",
+                  display: "flex",
                   flexWrap: "wrap",
                   alignItems: "center",
                   gap: "var(--oide-control-gap, 8px)",
-                  flexShrink: 0,
+                  flex: "1 1 auto",
+                  minWidth: 0,
+                  maxWidth: "100%",
                   borderLeft: "1px solid var(--oide-border)",
                   paddingLeft: "8px",
                 }}
@@ -3052,10 +3057,12 @@ export function JavaWorkspaceView({
                 {renamingPath !== null && fileBarActions.canRename ? (
                   <form
                     style={{
-                      display: "inline-flex",
+                      display: "flex",
                       flexWrap: "wrap",
                       alignItems: "center",
                       gap: "var(--oide-control-gap, 8px)",
+                      minWidth: 0,
+                      maxWidth: "100%",
                     }}
                     onSubmit={(e) => {
                       e.preventDefault();
@@ -3102,10 +3109,12 @@ export function JavaWorkspaceView({
                 ) : creatingFile && fileBarActions.canCreate ? (
                   <form
                     style={{
-                      display: "inline-flex",
+                      display: "flex",
                       flexWrap: "wrap",
                       alignItems: "center",
                       gap: "var(--oide-control-gap, 8px)",
+                      minWidth: 0,
+                      maxWidth: "100%",
                     }}
                     onSubmit={(e) => {
                       e.preventDefault();

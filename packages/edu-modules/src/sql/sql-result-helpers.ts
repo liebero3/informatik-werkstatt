@@ -422,3 +422,77 @@ export function formatSqlComparisonSummaryDe(comparison: SqlComparisonResult): s
   }
   return parts.join(" · ");
 }
+
+export interface SqlCompareNoticesInput {
+  readonly baselineResult: SqlComparableResult | null;
+  readonly currentResult: SqlComparableResult | null;
+  readonly currentHasError: boolean;
+  readonly currentErrorMessage: string | null;
+  readonly hasExecutedResponse: boolean;
+  readonly comparison: SqlComparisonResult | null;
+  readonly resolvedKey: ResolvedSqlCompareKey;
+}
+
+export interface SqlCompareNotices {
+  readonly warningsDe: readonly string[];
+  readonly mappingLabelDe: string;
+}
+
+/**
+ * Builds honest, non-contradictory German warnings and row-mapping labels
+ * for all SQL comparison edge cases (#122):
+ * - SQL error in current run
+ * - Non-tabular / 0-column DML statement after a pinned SELECT
+ * - Explicit truncation warning even when column structure also changed
+ * - Honest mapping label when a manually chosen key column is ambiguous
+ */
+export function resolveSqlCompareNotices(
+  input: SqlCompareNoticesInput,
+): SqlCompareNotices {
+  const warningsDe: string[] = [];
+
+  if (input.currentHasError) {
+    warningsDe.push(
+      `Ergebnis nicht vergleichbar: Die aktuelle SQL-Abfrage enthält einen Fehler${
+        input.currentErrorMessage !== null ? ` (${input.currentErrorMessage})` : ""
+      }. Du kannst unten trotzdem den Abfrage-Unterschied zur letzten funktionierenden Version prüfen.`,
+    );
+  } else if (
+    input.baselineResult !== null &&
+    input.currentResult === null &&
+    input.hasExecutedResponse
+  ) {
+    warningsDe.push(
+      "Ergebnis nicht vergleichbar: Die aktuelle SQL-Anweisung liefert keine Ergebnistabelle (z. B. DML-Anweisung oder leere Abfrage). Du kannst unten trotzdem den Abfrage-Unterschied prüfen.",
+    );
+  } else {
+    if (input.comparison?.warningDe !== null && input.comparison?.warningDe !== undefined) {
+      warningsDe.push(input.comparison.warningDe);
+    }
+
+    const isTruncated =
+      input.baselineResult?.truncated === true || input.currentResult?.truncated === true;
+    if (isTruncated && !warningsDe.some((w) => w.includes("gekürzt"))) {
+      warningsDe.push(
+        "Hinweis: Mindestens eine Ergebnismenge wurde gekürzt — der Vergleich berücksichtigt nur die geladenen Zeilen.",
+      );
+    }
+
+    if (input.resolvedKey.ambiguous && input.resolvedKey.keyColumn !== undefined) {
+      warningsDe.push(
+        `Hinweis: Spalte „${input.resolvedKey.keyColumn}“ enthält doppelte oder NULL-Werte — die Zuordnung ist nicht eindeutig (erster Treffer wird verwendet).`,
+      );
+    }
+  }
+
+  let mappingLabelDe: string;
+  if (input.resolvedKey.keyColumn !== undefined) {
+    mappingLabelDe = input.resolvedKey.ambiguous
+      ? `Zuordnung über „${input.resolvedKey.keyColumn}“ (nicht eindeutig — erster Treffer)`
+      : `Eindeutige Zuordnung über „${input.resolvedKey.keyColumn}“`;
+  } else {
+    mappingLabelDe = "Zuordnung nach Zeilenposition";
+  }
+
+  return { warningsDe, mappingLabelDe };
+}

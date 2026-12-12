@@ -13,6 +13,7 @@ import {
   orderColumnsWithPinned,
   resolvePinnedColumn,
   resolveSqlCompareKeyColumn,
+  resolveSqlCompareNotices,
   toSqlComparableResult,
 } from "./sql-result-helpers.js";
 import { compareSqlResults } from "../run-compare.js";
@@ -250,5 +251,64 @@ describe("SQL run comparison helpers (#122)", () => {
     const cmp = compareSqlResults(baseline, current);
     expect(cmp.identical).toBe(true);
     expect(formatSqlComparisonSummaryDe(cmp)).toBe("Identisch (2 Zeilen)");
+  });
+
+  it("reports honest warnings for combined column-mismatch + truncation, ambiguous keys, and DML after SELECT", () => {
+    const truncatedBaseline = toSqlComparableResult({
+      columns: ["user_id", "grade"],
+      rows: [
+        { user_id: 1, grade: "Q1" },
+        { user_id: 2, grade: "Q1" },
+      ],
+      truncated: true,
+    });
+    const extraColumnCurrent = toSqlComparableResult({
+      columns: ["user_id", "grade", "likes"],
+      rows: [
+        { user_id: 1, grade: "Q1", likes: 4 },
+        { user_id: 2, grade: "Q1", likes: 9 },
+      ],
+      truncated: false,
+    });
+
+    const ambiguousKey = resolveSqlCompareKeyColumn(
+      truncatedBaseline,
+      extraColumnCurrent,
+      "grade",
+    );
+    const cmp = compareSqlResults(truncatedBaseline, extraColumnCurrent, {
+      keyColumn: ambiguousKey.keyColumn!,
+    });
+
+    const notices = resolveSqlCompareNotices({
+      baselineResult: truncatedBaseline,
+      currentResult: extraColumnCurrent,
+      currentHasError: false,
+      currentErrorMessage: null,
+      hasExecutedResponse: true,
+      comparison: cmp,
+      resolvedKey: ambiguousKey,
+    });
+
+    // Both column mismatch AND truncation warnings are shown explicitly
+    expect(notices.warningsDe.some((w) => w.includes("Spalten"))).toBe(true);
+    expect(notices.warningsDe.some((w) => w.includes("gekürzt"))).toBe(true);
+    // Ambiguous key warning + non-contradictory mapping label
+    expect(notices.warningsDe.some((w) => w.includes("nicht eindeutig"))).toBe(true);
+    expect(notices.mappingLabelDe).not.toContain("Eindeutige Zuordnung");
+    expect(notices.mappingLabelDe).toContain("nicht eindeutig");
+
+    // 0-column / DML statement after a pinned SELECT
+    const dmlNotices = resolveSqlCompareNotices({
+      baselineResult: truncatedBaseline,
+      currentResult: null,
+      currentHasError: false,
+      currentErrorMessage: null,
+      hasExecutedResponse: true,
+      comparison: null,
+      resolvedKey: { keyColumn: undefined, mode: "position", ambiguous: false },
+    });
+    expect(dmlNotices.warningsDe).toHaveLength(1);
+    expect(dmlNotices.warningsDe[0]).toContain("keine Ergebnistabelle");
   });
 });
