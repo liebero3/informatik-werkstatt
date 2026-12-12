@@ -2,22 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import type { ThemeId, UiProfileId } from "@oide/contracts";
 import type { CommandBatchPacket } from "@oide/contracts/stage-protocol";
 import type { Diagnostic, QuickFix } from "@oide/java-engine/contracts";
-import type { CompiledJavaArtifact } from "@oide/java-engine/compiler";
-import {
-  captureHeapSnapshot,
-  detectPointerIncidents,
-  type HeapSnapshot,
-  type PointerIncident,
-} from "@oide/java-engine/inspector";
+import type { PointerIncident } from "@oide/java-engine/inspector";
 import { applyQuickFixToSource } from "@oide/java-engine/lsp";
-import type { SourceFileInput } from "@oide/java-engine/semantics";
 import {
-  compileAndRunJavaWithStdlib,
   detectJavaCompilationMode,
   type JUnitRunReport,
 } from "@oide/java-engine/stdlib";
-import type { HeapStats, RegisterVm, VmTrap } from "@oide/java-engine/vm";
-import { TurtleEngine } from "@oide/stage/core";
+import type { VmTrap } from "@oide/java-engine/vm";
 import {
   AdaptiveTabBar,
   CameraIcon,
@@ -54,8 +45,33 @@ import {
   RUNNING_UI_DELAY_MS,
   type WorkerSourceFile,
 } from "../workers/index.js";
+import {
+  clearPinnedRunSnapshots,
+  compareRunOutputs,
+  compareStageRuns,
+  computeSourceDiff,
+  createPinnedRunSnapshot,
+  pinRunSnapshot,
+  removePinnedRunSnapshot,
+  type PinnedRunSnapshot,
+  type StageCompareViewMode,
+} from "../run-compare.js";
 import { JAVA_STARTER_EXAMPLES, type JavaStarterExampleId } from "./examples.js";
 import { HeapCameraView } from "./HeapCameraView.js";
+import {
+  buildJavaWatchTimeline,
+  continueJavaDebugSession,
+  extractSourcePreviewLines,
+  startJavaDebugSession,
+  stepJavaDebugBack,
+  stepJavaDebugForward,
+  type DebugStepRecord,
+  type HeapObjectDiff,
+  type JavaDebugSession,
+} from "./java-debugger.js";
+
+const EMPTY_POINTER_INCIDENTS: readonly PointerIncident[] = [];
+const EMPTY_HEAP_DIFFS: readonly HeapObjectDiff[] = [];
 
 export type JavaPanelTab = "console" | "stage" | "tests" | "timetravel" | "camera";
 
@@ -353,28 +369,6 @@ export function resolveJavaConsoleNotice(input: {
   return null;
 }
 
-interface DebugSnapshot {
-  readonly stepsExecuted: number;
-  readonly pc: number;
-  readonly functionName: string;
-  readonly callDepth: number;
-  readonly halted: boolean;
-  readonly trap: VmTrap | null;
-  readonly heapStats: HeapStats;
-}
-
-function snapshotVm(vm: RegisterVm, functionNames: readonly string[]): DebugSnapshot {
-  return {
-    stepsExecuted: vm.executedSteps,
-    pc: vm.currentPc,
-    functionName: functionNames[vm.currentFunctionId] ?? `fn#${vm.currentFunctionId}`,
-    callDepth: vm.currentCallDepth,
-    halted: vm.isHalted,
-    trap: vm.trap,
-    heapStats: vm.heap.getStats(),
-  };
-}
-
 function javaStatusLabelDe(status: string): string {
   switch (status) {
     case "idle":
@@ -603,15 +597,37 @@ export function JavaWorkspaceView({
     }
   }, [examMode, readOnly]);
 
-  const debugVmRef = useRef<RegisterVm | null>(null);
-  const debugArtifactRef = useRef<CompiledJavaArtifact | null>(null);
-  const debugReadStringRef = useRef<((objId: number) => string | null) | undefined>(undefined);
-  const debugFnNamesRef = useRef<readonly string[]>([]);
-  const prevHeapSnapRef = useRef<HeapSnapshot | null>(null);
-  const heapHistoryRef = useRef<Map<number, HeapSnapshot>>(new Map());
-  const [debugSnap, setDebugSnap] = useState<DebugSnapshot | null>(null);
-  const [heapSnap, setHeapSnap] = useState<HeapSnapshot | null>(null);
-  const [pointerIncidents, setPointerIncidents] = useState<readonly PointerIncident[]>([]);
+  // Source-line debugger state (Issue #121) — strictly RAM-only.
+  const debugSessionRef = useRef<JavaDebugSession | null>(null);
+  const [debugStep, setDebugStep] = useState<DebugStepRecord | null>(null);
+  const [debugStepRev, setDebugStepRev] = useState<number>(0);
+  const [breakpoints, setBreakpoints] = useState<ReadonlySet<number>>(() => new Set());
+  const breakpointsRef = useRef<ReadonlySet<number>>(breakpoints);
+  breakpointsRef.current = breakpoints;
+  const [showVmDetails, setShowVmDetails] = useState<boolean>(false);
+  const showVmDetailsRef = useRef<boolean>(showVmDetails);
+  showVmDetailsRef.current = showVmDetails;
+  const [watchedVar, setWatchedVar] = useState<string>("");
+
+  // Run comparison state (Issue #122) — strictly RAM-only, bounded, auto-cleared on switch.
+  const [pinnedRuns, setPinnedRuns] = useState<readonly PinnedRunSnapshot[]>([]);
+  const [selectedPinnedRunId, setSelectedPinnedRunId] = useState<string | null>(null);
+  const [showCompareSourceDiff, setShowCompareSourceDiff] = useState<boolean>(false);
+  const [stageCompareMode, setStageCompareMode] = useState<StageCompareViewMode>("current");
+  const [stageOverlayOpacity, setStageOverlayOpacity] = useState<number>(50);
+  const lastRunStdinRef = useRef<readonly string[]>([]);
+
+  const handleToggleBreakpoint = useCallback((lineNumber: number) => {
+    setBreakpoints((prev) => {
+      const next = new Set(prev);
+      if (next.has(lineNumber)) {
+        next.delete(lineNumber);
+      } else {
+        next.add(lineNumber);
+      }
+      return next;
+    });
+  }, []);
 
   const editorApiRef = useRef<CodeEditorApi | null>(null);
   const handleEditorReady = useCallback(
@@ -728,48 +744,18 @@ export function JavaWorkspaceView({
     }
   }, [awaitingInput, isRunning, readOnly]);
 
-  const syncHeapCamera = useCallback(
-    (vm: RegisterVm, direction: "init" | "forward" | "back") => {
-      const artifact = debugArtifactRef.current;
-      if (!artifact) return;
-      if (direction === "init") {
-        heapHistoryRef.current.clear();
-      }
-      const readStr = debugReadStringRef.current;
-      const nextSnap = captureHeapSnapshot(vm, artifact, {
-        ...(readStr !== undefined ? { readString: readStr } : {}),
-      });
-      heapHistoryRef.current.set(nextSnap.stepIndex, nextSnap);
-
-      let prev: HeapSnapshot | null = null;
-      if (direction === "forward") {
-        prev = prevHeapSnapRef.current;
-      } else if (direction === "back") {
-        prev = heapHistoryRef.current.get(nextSnap.stepIndex - 1) ?? null;
-      }
-
-      const runtimeError = vm.trap ? `${vm.trap.kind}: ${vm.trap.message}` : undefined;
-      const incs = detectPointerIncidents(prev, nextSnap, {
-        ...(runtimeError !== undefined ? { runtimeError } : {}),
-      });
-      prevHeapSnapRef.current = nextSnap;
-      setHeapSnap(nextSnap);
-      setPointerIncidents(incs);
-    },
-    [],
-  );
+  const clearDebugSession = useCallback(() => {
+    debugSessionRef.current = null;
+    setDebugStep(null);
+    setDebugStepRev((r) => r + 1);
+  }, []);
 
   useEffect(() => {
     return () => {
       activeRunTokenRef.current += 1;
       execClientRef.current?.dispose();
       lspClientRef.current?.dispose();
-      debugVmRef.current = null;
-      debugArtifactRef.current = null;
-      debugReadStringRef.current = undefined;
-      debugFnNamesRef.current = [];
-      prevHeapSnapRef.current = null;
-      heapHistoryRef.current.clear();
+      debugSessionRef.current = null;
     };
   }, []);
 
@@ -821,7 +807,7 @@ export function JavaWorkspaceView({
         currentExtras.length > 0 ? "standard" : detectJavaCompilationMode(sourceToRun);
 
       if (mode === "debug") {
-        // Cancel any background worker run before starting interactive Time-Travel/Heap-Camera debug session.
+        // Cancel any background worker run before starting interactive source-line debug session.
         activeRunTokenRef.current += 1;
         execClientRef.current?.cancel();
         setIsRunning(false);
@@ -830,60 +816,40 @@ export function JavaWorkspaceView({
         setPendingInputLine("");
         setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
 
-        const turtleEngine = new TurtleEngine();
-        const debugInputs: string | readonly SourceFileInput[] =
-          currentExtras.length > 0
-            ? [{ uri: currentUri, source: sourceToRun }, ...currentExtras]
-            : sourceToRun;
         const prefillLines = parseStdinPrefillLines(stdinPrefillText);
-        const res = compileAndRunJavaWithStdlib(debugInputs, {
+        lastRunStdinRef.current = prefillLines;
+        const started = startJavaDebugSession({
+          source: sourceToRun,
+          uri: currentUri,
+          ...(currentExtras.length > 0 ? { extraFiles: currentExtras } : {}),
           compilationMode,
-          debug: true,
           ...(prefillLines.length > 0 ? { stdinLines: prefillLines } : {}),
-          turtlePort: turtleEngine,
+          showVmDetails: showVmDetailsRef.current,
         });
 
-        const packets = turtleEngine.getPackets();
-        const drewAnything =
-          turtleEngine.drawnSegments.length > 0 ||
-          turtleEngine.filledPolygons.length > 0 ||
-          turtleEngine.dots.length > 0 ||
-          turtleEngine.texts.length > 0;
-
-        setDiagnostics(res.diagnostics);
+        setDiagnostics(started.diagnostics);
         setDiagnosticsSource(sourceToRun);
-        setStdout(res.stdout);
-        setStderr(res.stderr);
-        setTrap(res.trap ?? null);
-        setExitStatus(res.exitStatus);
-        setLastSteps(res.stepsExecuted);
+        setStdout(started.stdout);
+        setStderr(started.stderr);
+        setTrap(started.trap);
+        setExitStatus(started.exitStatus);
+        setLastSteps(started.session?.steps[0]?.vmStepIndex ?? 0);
 
-        if (drewAnything) {
-          setStagePackets(packets);
+        if (started.hasStageOutput) {
+          setStagePackets(started.stagePackets);
           setHasStageOutput(true);
         } else {
           setHasStageOutput(false);
         }
 
-        if (res.vm && res.artifact) {
-          const fnNames = res.artifact.program.functions.map((f) => f.name);
-          debugVmRef.current = res.vm;
-          debugArtifactRef.current = res.artifact;
-          debugReadStringRef.current = res.readString;
-          debugFnNamesRef.current = fnNames;
-          setDebugSnap(snapshotVm(res.vm, fnNames));
-          syncHeapCamera(res.vm, "init");
-          requestPanelTab("camera");
+        if (started.ok && started.session !== null) {
+          debugSessionRef.current = started.session;
+          const initialStep = started.session.steps[0] ?? null;
+          setDebugStep(initialStep);
+          setDebugStepRev((r) => r + 1);
+          requestPanelTab("timetravel");
         } else {
-          debugVmRef.current = null;
-          debugArtifactRef.current = null;
-          debugReadStringRef.current = undefined;
-          debugFnNamesRef.current = [];
-          prevHeapSnapRef.current = null;
-          heapHistoryRef.current.clear();
-          setDebugSnap(null);
-          setHeapSnap(null);
-          setPointerIncidents([]);
+          clearDebugSession();
           requestPanelTab("console");
         }
         return;
@@ -898,6 +864,7 @@ export function JavaWorkspaceView({
           : parseStdinPrefillLines(stdinPrefillText);
       const effectiveInteractive =
         stdinOptions !== undefined ? stdinOptions.interactiveInput : true;
+      lastRunStdinRef.current = effectiveStdinLines;
 
       if (stdinOptions === undefined) {
         setStdinHistoryLines(effectiveStdinLines);
@@ -967,15 +934,7 @@ export function JavaWorkspaceView({
             setHasStageOutput(false);
           }
 
-          debugVmRef.current = null;
-          debugArtifactRef.current = null;
-          debugReadStringRef.current = undefined;
-          debugFnNamesRef.current = [];
-          prevHeapSnapRef.current = null;
-          heapHistoryRef.current.clear();
-          setDebugSnap(null);
-          setHeapSnap(null);
-          setPointerIncidents([]);
+          clearDebugSession();
 
           if (isAwaiting) {
             requestPanelTab("console");
@@ -986,7 +945,7 @@ export function JavaWorkspaceView({
           }
         });
     },
-    [requestPanelTab, stdinPrefillText, syncHeapCamera],
+    [clearDebugSession, requestPanelTab, stdinPrefillText],
   );
 
   const handleSubmitStdinLine = useCallback(() => {
@@ -1061,25 +1020,112 @@ export function JavaWorkspaceView({
       });
   }, [requestPanelTab]);
 
+  const syncAfterDebugStep = useCallback((session: JavaDebugSession, rec: DebugStepRecord) => {
+    setDebugStep(rec);
+    setDebugStepRev((r) => r + 1);
+    setStdout(rec.stdout);
+    setTrap(rec.trap);
+    setLastSteps(rec.vmStepIndex);
+    setExitStatus(rec.trap !== null ? "trap" : "ok");
+    const drewAnything =
+      session.turtleEngine.drawnSegments.length > 0 ||
+      session.turtleEngine.filledPolygons.length > 0 ||
+      session.turtleEngine.dots.length > 0 ||
+      session.turtleEngine.texts.length > 0;
+    if (drewAnything) {
+      setStagePackets(session.turtleEngine.getPackets());
+      setHasStageOutput(true);
+    }
+  }, []);
+
   const handleStepBack = useCallback(() => {
-    const vm = debugVmRef.current;
-    if (!vm) return;
-    vm.stepBack();
-    setDebugSnap(snapshotVm(vm, debugFnNamesRef.current));
-    syncHeapCamera(vm, "back");
-  }, [syncHeapCamera]);
+    const session = debugSessionRef.current;
+    if (!session) return;
+    const prev = stepJavaDebugBack(session);
+    if (prev !== null) {
+      syncAfterDebugStep(session, prev);
+    }
+  }, [syncAfterDebugStep]);
 
   const handleStepForward = useCallback(() => {
-    const vm = debugVmRef.current;
-    if (!vm) return;
-    vm.stepForward();
-    setDebugSnap(snapshotVm(vm, debugFnNamesRef.current));
-    syncHeapCamera(vm, "forward");
-  }, [syncHeapCamera]);
+    const session = debugSessionRef.current;
+    if (!session) return;
+    const next = stepJavaDebugForward(session, {
+      showVmDetails: showVmDetailsRef.current,
+      breakpoints: breakpointsRef.current,
+    });
+    syncAfterDebugStep(session, next);
+  }, [syncAfterDebugStep]);
+
+  const handleContinueDebug = useCallback(() => {
+    const session = debugSessionRef.current;
+    if (!session) return;
+    const next = continueJavaDebugSession(session, {
+      breakpoints: breakpointsRef.current,
+      showVmDetails: showVmDetailsRef.current,
+    });
+    syncAfterDebugStep(session, next);
+  }, [syncAfterDebugStep]);
+
+  const handleStopDebug = useCallback(() => {
+    clearDebugSession();
+  }, [clearDebugSession]);
 
   const handleResetDebug = useCallback(() => {
     runJava(value, "debug");
   }, [runJava, value]);
+
+  const handlePinCurrentRun = useCallback(() => {
+    if (exitStatus === "idle") return;
+    const files: { path: string; content: string }[] =
+      projectFiles !== undefined && projectFiles.length > 0
+        ? projectFiles.map((f) => ({
+            path: f.path,
+            content: f.path === effectiveActivePath ? latestValueRef.current : f.content,
+          }))
+        : [{ path: effectiveActivePath ?? "Main.java", content: latestValueRef.current }];
+    const snap = createPinnedRunSnapshot({
+      workspace: "java",
+      label: `Lauf #${pinnedRuns.length + 1} (${javaStatusLabelDe(exitStatus)})`,
+      exitStatus,
+      files,
+      stdinLines: lastRunStdinRef.current,
+      stdout,
+      stderr,
+      ...(hasStageOutput ? { stagePackets } : {}),
+    });
+    setPinnedRuns((prev) => pinRunSnapshot(prev, snap));
+    setSelectedPinnedRunId(snap.id);
+    setShowCompareSourceDiff(false);
+  }, [effectiveActivePath, exitStatus, hasStageOutput, pinnedRuns.length, projectFiles, stagePackets, stderr, stdout]);
+
+  const handleRerunWithPinnedInputs = useCallback(
+    (snapshot: PinnedRunSnapshot) => {
+      const prefill = snapshot.stdinLines.join("\n");
+      setStdinPrefillText(prefill);
+      runJava(latestValueRef.current, "fast", {
+        stdinLines: snapshot.stdinLines,
+        interactiveInput: false,
+      });
+    },
+    [runJava],
+  );
+
+  const handleRemovePinnedRun = useCallback((id: string) => {
+    setPinnedRuns((prev) => {
+      const next = removePinnedRunSnapshot(prev, id);
+      setSelectedPinnedRunId((cur) => (cur === id ? (next[next.length - 1]?.id ?? null) : cur));
+      return next;
+    });
+    setShowCompareSourceDiff(false);
+  }, []);
+
+  const handleClearPinnedRuns = useCallback(() => {
+    setPinnedRuns(clearPinnedRunSnapshots());
+    setSelectedPinnedRunId(null);
+    setShowCompareSourceDiff(false);
+    setStageCompareMode("current");
+  }, []);
 
   const handleApplyQuickFix = useCallback(
     (fix: QuickFix) => {
@@ -1145,11 +1191,17 @@ export function JavaWorkspaceView({
       setStdinCheckpoints([]);
       setStdinEofSent(false);
       setExitStatus((status) => (status === "awaiting_input" ? "idle" : status));
+      clearDebugSession();
+      setBreakpoints(new Set());
+      setPinnedRuns(clearPinnedRunSnapshots());
+      setSelectedPinnedRunId(null);
+      setShowCompareSourceDiff(false);
+      setStageCompareMode("current");
       baselineSourceByUriRef.current.set(activeFileUriRef.current, nextSource);
       immediateNextLspRef.current = true;
       onChange?.(nextSource);
     },
-    [onChange],
+    [clearDebugSession, onChange],
   );
 
   const handleSelectExample = useCallback(
@@ -1388,6 +1440,71 @@ export function JavaWorkspaceView({
     [stdinHistoryLines, stdinPrefillCount],
   );
 
+  const activeDebugLine = debugStep !== null ? debugStep.line : null;
+  const heapSnap = debugStep !== null ? debugStep.heapSnapshot : null;
+  const pointerIncidents: readonly PointerIncident[] =
+    debugStep !== null ? debugStep.pointerIncidents : EMPTY_POINTER_INCIDENTS;
+  const debugHeapDiffs: readonly HeapObjectDiff[] =
+    debugStep !== null ? debugStep.heapDiffs : EMPTY_HEAP_DIFFS;
+  const canStepBack =
+    debugSessionRef.current !== null && debugSessionRef.current.currentIndex > 0;
+  const canStepForward =
+    debugStep !== null && !debugStep.halted && debugStep.trap === null;
+
+  const sourcePreviewLines = useMemo(
+    () => extractSourcePreviewLines(value, activeDebugLine, breakpoints, 1),
+    [activeDebugLine, breakpoints, value],
+  );
+
+  const watchTimeline = useMemo(() => {
+    const session = debugSessionRef.current;
+    if (session === null || watchedVar.trim().length === 0) {
+      return [];
+    }
+    return buildJavaWatchTimeline(session.steps, session.currentIndex, watchedVar);
+  }, [debugStepRev, watchedVar]);
+
+  const selectedPinnedRun = useMemo(
+    () =>
+      pinnedRuns.find((r) => r.id === selectedPinnedRunId) ??
+      pinnedRuns[pinnedRuns.length - 1] ??
+      null,
+    [pinnedRuns, selectedPinnedRunId],
+  );
+
+  const runComparison = useMemo(() => {
+    if (selectedPinnedRun === null) {
+      return null;
+    }
+    return compareRunOutputs(selectedPinnedRun, {
+      exitStatus,
+      stdinLines: lastRunStdinRef.current,
+      stdout,
+      stderr,
+    });
+  }, [exitStatus, selectedPinnedRun, stderr, stdout]);
+
+  const stageComparison = useMemo(() => {
+    if (selectedPinnedRun === null) {
+      return null;
+    }
+    return compareStageRuns(selectedPinnedRun.stagePackets, stagePackets);
+  }, [selectedPinnedRun, stagePackets]);
+
+  const compareSourceDiffs = useMemo(() => {
+    if (!showCompareSourceDiff || selectedPinnedRun === null) {
+      return [];
+    }
+    const currentFiles =
+      projectFiles !== undefined && projectFiles.length > 0
+        ? projectFiles.map((f) => ({
+            path: f.path,
+            content: f.path === effectiveActivePath ? value : f.content,
+          }))
+        : [{ path: effectiveActivePath ?? "Main.java", content: value }];
+    return computeSourceDiff(selectedPinnedRun.files, currentFiles);
+  }, [effectiveActivePath, projectFiles, selectedPinnedRun, showCompareSourceDiff, value]);
+
   const renderConsoleTab = useCallback(
     () => (
       <div class="oide-stack">
@@ -1412,6 +1529,16 @@ export function JavaWorkspaceView({
             <span style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
               {lastSteps.toLocaleString("de-DE")} VM-Schritte
             </span>
+          ) : null}
+          {exitStatus !== "idle" && exitStatus !== "awaiting_input" && !isRunning ? (
+            <button
+              type="button"
+              class="oide-btn oide-btn--compact"
+              style={{ fontSize: "12px" }}
+              onClick={handlePinCurrentRun}
+            >
+              Lauf als Vergleich festhalten
+            </button>
           ) : null}
           <button
             type="button"
@@ -1692,15 +1819,255 @@ export function JavaWorkspaceView({
             LSP aktiv: keine Fehler · {liveLspInfo.inlayHintsCount} Typ-/Parameter-Hinweis(e) erkannt
           </div>
         ) : null}
+
+        {/* Run Comparison Panel (Issue #122 — strictly RAM-only, never overwrites active code) */}
+        {selectedPinnedRun !== null && runComparison !== null ? (
+          <section
+            aria-label="Laufvergleich"
+            class="oide-card"
+            style={{ display: "flex", flexDirection: "column", gap: "8px" }}
+          >
+            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px" }}>
+              <strong style={{ fontSize: "12.5px" }}>
+                Laufvergleich ({selectedPinnedRun.label})
+              </strong>
+              {pinnedRuns.length > 1 ? (
+                <select
+                  aria-label="Festgehaltenen Lauf wählen"
+                  class="oide-select"
+                  style={{ fontSize: "12px", minHeight: "26px" }}
+                  value={selectedPinnedRun.id}
+                  onChange={(e) => setSelectedPinnedRunId(e.currentTarget.value)}
+                >
+                  {pinnedRuns.map((snap) => (
+                    <option key={snap.id} value={snap.id}>
+                      {snap.label}
+                    </option>
+                  ))}
+                </select>
+              ) : null}
+              <div style={{ display: "inline-flex", flexWrap: "wrap", gap: "4px", marginLeft: "auto" }}>
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--compact"
+                  disabled={isRunning}
+                  onClick={() => handleRerunWithPinnedInputs(selectedPinnedRun)}
+                >
+                  Mit gleichen Eingaben erneut ausführen
+                </button>
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--compact"
+                  aria-expanded={showCompareSourceDiff}
+                  onClick={() => setShowCompareSourceDiff((prev) => !prev)}
+                >
+                  {showCompareSourceDiff
+                    ? "Quelltext-Unterschied ausblenden"
+                    : "Quelltext-Unterschied anzeigen"}
+                </button>
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--compact"
+                  onClick={() => handleRemovePinnedRun(selectedPinnedRun.id)}
+                >
+                  Löschen
+                </button>
+                {pinnedRuns.length > 1 ? (
+                  <button
+                    type="button"
+                    class="oide-btn oide-btn--compact"
+                    onClick={handleClearPinnedRuns}
+                  >
+                    Alle leeren
+                  </button>
+                ) : null}
+              </div>
+            </div>
+
+            {runComparison.warningDe !== null ? (
+              <div
+                role="status"
+                class="oide-card oide-card--warning"
+                style={{ padding: "6px 8px", fontSize: "12px" }}
+              >
+                {runComparison.warningDe}
+              </div>
+            ) : null}
+
+            <div
+              role="status"
+              style={{
+                padding: "6px 8px",
+                borderRadius: "6px",
+                fontSize: "12.5px",
+                border: `1px solid ${runComparison.identical ? "var(--oide-success)" : "var(--oide-warning)"}`,
+                background: "var(--oide-surface-raised)",
+              }}
+            >
+              {runComparison.identical ? (
+                <span>
+                  <strong>= Identisch:</strong> Ausgabe und Status stimmen mit dem festgehaltenen Lauf überein.
+                </span>
+              ) : runComparison.firstDeviation !== null ? (
+                <span>
+                  <strong>≠ Abweichung:</strong> {runComparison.firstDeviation.summaryDe}
+                </span>
+              ) : (
+                <span>
+                  <strong>≠ Status geändert:</strong> {javaStatusLabelDe(selectedPinnedRun.exitStatus)} →{" "}
+                  {javaStatusLabelDe(exitStatus)}
+                </span>
+              )}
+            </div>
+
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 240px), 1fr))",
+                gap: "8px",
+              }}
+            >
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: "11.5px", fontWeight: 600, color: "var(--oide-fg-muted)", marginBottom: "4px" }}>
+                  Vorher ({selectedPinnedRun.label})
+                </div>
+                <div
+                  class="oide-code oide-console-pre"
+                  style={{ maxHeight: "180px", overflow: "auto", fontSize: "12px" }}
+                >
+                  {runComparison.stdoutLines.length === 0 ? (
+                    <span style={{ color: "var(--oide-fg-muted)" }}>(keine Ausgabe)</span>
+                  ) : (
+                    runComparison.stdoutLines.map((entry) => {
+                      const isFirst =
+                        runComparison.firstDeviation?.stream === "stdout" &&
+                        runComparison.firstDeviation.lineNumber === entry.lineNumber;
+                      return (
+                        <div
+                          key={`base-l-${entry.lineNumber}`}
+                          style={{
+                            whiteSpace: "pre-wrap",
+                            padding: "1px 4px",
+                            borderLeft: isFirst
+                              ? "3px solid var(--oide-danger)"
+                              : entry.kind !== "same"
+                                ? "3px solid var(--oide-warning)"
+                                : "3px solid transparent",
+                            background: isFirst ? "var(--oide-danger-soft)" : undefined,
+                          }}
+                        >
+                          <span style={{ opacity: 0.6, marginRight: "6px" }}>
+                            {entry.lineNumber} {entry.kind === "same" ? " " : "≠"}
+                          </span>
+                          {entry.baseline ?? "∅"}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: "11.5px", fontWeight: 600, color: "var(--oide-fg-muted)", marginBottom: "4px" }}>
+                  Aktuell ({javaStatusLabelDe(exitStatus)})
+                </div>
+                <div
+                  class="oide-code oide-console-pre"
+                  style={{ maxHeight: "180px", overflow: "auto", fontSize: "12px" }}
+                >
+                  {runComparison.stdoutLines.length === 0 ? (
+                    <span style={{ color: "var(--oide-fg-muted)" }}>(keine Ausgabe)</span>
+                  ) : (
+                    runComparison.stdoutLines.map((entry) => {
+                      const isFirst =
+                        runComparison.firstDeviation?.stream === "stdout" &&
+                        runComparison.firstDeviation.lineNumber === entry.lineNumber;
+                      return (
+                        <div
+                          key={`cur-l-${entry.lineNumber}`}
+                          style={{
+                            whiteSpace: "pre-wrap",
+                            padding: "1px 4px",
+                            borderLeft: isFirst
+                              ? "3px solid var(--oide-danger)"
+                              : entry.kind !== "same"
+                                ? "3px solid var(--oide-accent)"
+                                : "3px solid transparent",
+                            background: isFirst ? "var(--oide-accent-soft)" : undefined,
+                          }}
+                        >
+                          <span style={{ opacity: 0.6, marginRight: "6px" }}>
+                            {entry.lineNumber} {entry.kind === "same" ? " " : "Δ"}
+                          </span>
+                          {entry.current ?? "∅"}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {showCompareSourceDiff ? (
+              <div
+                aria-label="Nur-Lese-Quelltextvergleich"
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "6px",
+                  borderTop: "1px solid var(--oide-border)",
+                  paddingTop: "8px",
+                }}
+              >
+                <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
+                  <strong>Quelltext-Unterschied (Nur-Lese-Ansicht)</strong> — dein aktuelles Programm bleibt unverändert.
+                </div>
+                {compareSourceDiffs.map((fileDiff) => (
+                  <div key={fileDiff.path} class="oide-code oide-console-pre" style={{ maxHeight: "200px", overflow: "auto", fontSize: "12px" }}>
+                    <div style={{ fontWeight: 600, marginBottom: "4px" }}>
+                      {fileDiff.path}{" "}
+                      {fileDiff.identical
+                        ? "(unverändert)"
+                        : `(+${fileDiff.addedCount} / −${fileDiff.removedCount})`}
+                    </div>
+                    {fileDiff.lines.map((dl, i) => (
+                      <div
+                        key={`${fileDiff.path}-${i}`}
+                        style={{
+                          whiteSpace: "pre-wrap",
+                          padding: "0 4px",
+                          background:
+                            dl.kind === "added"
+                              ? "var(--oide-accent-soft)"
+                              : dl.kind === "removed"
+                                ? "var(--oide-danger-soft)"
+                                : undefined,
+                        }}
+                      >
+                        {dl.kind === "added" ? "+ " : dl.kind === "removed" ? "− " : "  "}
+                        {dl.text}
+                      </div>
+                    ))}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </section>
+        ) : null}
       </div>
     ),
     [
       awaitingInput,
+      compareSourceDiffs,
       consoleNotice,
       consoleTranscript,
       effectiveReadOnly,
       exitStatus,
       handleApplyQuickFix,
+      handleClearPinnedRuns,
+      handlePinCurrentRun,
+      handleRemovePinnedRun,
+      handleRerunWithPinnedInputs,
       handleSendStdinEof,
       handleSubmitStdinLine,
       inputPrompt,
@@ -1709,9 +2076,13 @@ export function JavaWorkspaceView({
       liveLspInfo.inlayHintsCount,
       onChange,
       pendingInputLine,
+      pinnedRuns,
       prefilledStdinLines,
       quickFixes,
       readOnly,
+      runComparison,
+      selectedPinnedRun,
+      showCompareSourceDiff,
       showVmMetrics,
       stderr,
       stdinPrefillOpen,
@@ -1724,8 +2095,81 @@ export function JavaWorkspaceView({
 
   const renderStageTab = useCallback(
     () =>
-      hasStageOutput ? (
-        <StageViewport packets={stagePackets} showDemoPicker={false} />
+      hasStageOutput || (selectedPinnedRun?.stagePackets?.length ?? 0) > 0 ? (
+        <div class="oide-workspace-pane" style={{ gap: "6px" }}>
+          {selectedPinnedRun !== null &&
+          selectedPinnedRun.stagePackets !== undefined &&
+          selectedPinnedRun.stagePackets.length > 0 &&
+          stageComparison !== null ? (
+            <div
+              class="oide-toolbar oide-toolbar--bar"
+              style={{ fontSize: "12px", gap: "6px", flexWrap: "wrap" }}
+            >
+              <span style={{ fontWeight: 600 }}>Bühnen-Vergleich:</span>
+              <button
+                type="button"
+                class={`oide-btn oide-btn--compact${stageCompareMode === "baseline" ? " oide-btn--primary" : ""}`}
+                onClick={() => setStageCompareMode("baseline")}
+              >
+                Vorher
+              </button>
+              <button
+                type="button"
+                class={`oide-btn oide-btn--compact${stageCompareMode === "current" ? " oide-btn--primary" : ""}`}
+                onClick={() => setStageCompareMode("current")}
+              >
+                Aktuell
+              </button>
+              <button
+                type="button"
+                class={`oide-btn oide-btn--compact${stageCompareMode === "overlay" ? " oide-btn--primary" : ""}`}
+                onClick={() => setStageCompareMode("overlay")}
+              >
+                Überlagerung
+              </button>
+              {stageCompareMode === "overlay" ? (
+                <label style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}>
+                  <span>Deckkraft</span>
+                  <input
+                    type="range"
+                    aria-label="Überlagerung Vorher-Bühne"
+                    min={10}
+                    max={90}
+                    value={stageOverlayOpacity}
+                    onInput={(e) => setStageOverlayOpacity(Number(e.currentTarget.value))}
+                    style={{ width: "80px" }}
+                  />
+                </label>
+              ) : null}
+              <span style={{ color: "var(--oide-fg-muted)", marginLeft: "auto" }}>
+                {stageComparison.summaryDe}
+              </span>
+            </div>
+          ) : null}
+
+          <div class="oide-workspace-editor-slot" style={{ position: "relative" }}>
+            {stageCompareMode === "baseline" && selectedPinnedRun?.stagePackets ? (
+              <StageViewport packets={selectedPinnedRun.stagePackets} showDemoPicker={false} />
+            ) : stageCompareMode === "overlay" && selectedPinnedRun?.stagePackets ? (
+              <>
+                <StageViewport packets={stagePackets} showDemoPicker={false} />
+                <div
+                  aria-label="Überlagerte Vorher-Bühne"
+                  style={{
+                    position: "absolute",
+                    inset: 0,
+                    opacity: stageOverlayOpacity / 100,
+                    pointerEvents: "none",
+                  }}
+                >
+                  <StageViewport packets={selectedPinnedRun.stagePackets} showDemoPicker={false} />
+                </div>
+              </>
+            ) : (
+              <StageViewport packets={stagePackets} showDemoPicker={false} />
+            )}
+          </div>
+        </div>
       ) : (
         <div class="oide-empty-state">
           Noch keine Turtle-Grafik erzeugt. Wähle oben ein Beispiel wie{" "}
@@ -1733,7 +2177,7 @@ export function JavaWorkspaceView({
           <code>Turtle t = new Turtle();</code> in deinem Code.
         </div>
       ),
-    [hasStageOutput, stagePackets],
+    [hasStageOutput, selectedPinnedRun, stageCompareMode, stageComparison, stageOverlayOpacity, stagePackets],
   );
 
   const renderTestsTab = useCallback(
@@ -1794,65 +2238,334 @@ export function JavaWorkspaceView({
   const renderTimeTravelTab = useCallback(
     () => (
       <div class="oide-stack">
-        {debugSnap === null ? (
-          <div class="oide-empty-state" style={{ padding: 0 }}>
-            Klicke oben auf <strong>Debug</strong>, um das Programm im Time-Travel-Modus mit Delta-Ringbuffer auszuführen.
+        {debugStep === null ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: "8px", alignItems: "flex-start" }}>
+            <div class="oide-empty-state" style={{ padding: 0 }}>
+              Klicke auf <strong>Schrittweise starten</strong>, um am ersten Quellschritt anzuhalten,
+              Haltepunkte im Editor-Rand zu setzen und Variablen- sowie Objektveränderungen Schritt für Schritt zu verfolgen.
+            </div>
+            <button
+              type="button"
+              class="oide-btn oide-btn--compact oide-btn--primary"
+              disabled={isRunning}
+              onClick={() => runJava(value, "debug")}
+            >
+              <HistoryIcon size={13} />
+              <span>Schrittweise starten</span>
+            </button>
           </div>
         ) : (
           <>
-            <div class="oide-toolbar" style={{ padding: 0 }}>
+            <div class="oide-toolbar" style={{ padding: 0, flexWrap: "wrap", gap: "6px" }}>
               <button
                 type="button"
                 class="oide-btn oide-btn--compact"
                 onClick={handleStepBack}
-                disabled={debugSnap.stepsExecuted <= 0}
+                disabled={!canStepBack}
               >
                 <StepBackIcon size={13} />
                 <span>Zurück</span>
               </button>
               <button
                 type="button"
-                class="oide-btn oide-btn--compact"
+                class="oide-btn oide-btn--compact oide-btn--primary"
                 onClick={handleStepForward}
-                disabled={debugSnap.halted || debugSnap.trap !== null}
+                disabled={!canStepForward}
               >
                 <StepForwardIcon size={13} />
-                <span>Vorwärts</span>
+                <span>Weiter</span>
               </button>
-              <span style={{ fontSize: "12.5px", color: "var(--oide-fg-muted)" }}>
-                Schritt <strong style={{ color: "var(--oide-fg)" }}>{debugSnap.stepsExecuted.toLocaleString("de-DE")}</strong> ·{" "}
-                <code>{debugSnap.functionName}</code> (PC {debugSnap.pc}) · Tiefe{" "}
-                <strong style={{ color: "var(--oide-fg)" }}>{debugSnap.callDepth}</strong>
+              <button
+                type="button"
+                class="oide-btn oide-btn--compact"
+                onClick={handleContinueDebug}
+                disabled={!canStepForward}
+              >
+                <PlayIcon size={13} />
+                <span>Bis Haltepunkt / Ende</span>
+              </button>
+              <button
+                type="button"
+                class="oide-btn oide-btn--compact"
+                onClick={handleStopDebug}
+              >
+                <StopIcon size={13} />
+                <span>Stopp</span>
+              </button>
+              <span style={{ fontSize: "12.5px", color: "var(--oide-fg-muted)", marginLeft: "auto" }}>
+                Schritt <strong style={{ color: "var(--oide-fg)" }}>{debugStep.sourceStepIndex}</strong>
+                {debugStep.line !== null ? (
+                  <>
+                    {" "}
+                    · Zeile <strong style={{ color: "var(--oide-fg)" }}>{debugStep.line}</strong>
+                  </>
+                ) : null}{" "}
+                · <code>{debugStep.displayMethodName}</code>
+                {debugStep.halted ? " (beendet)" : ""}
               </span>
             </div>
 
-            <div class="oide-metric-grid">
-              <div class="oide-card">
-                <div class="oide-metric-label">Lebende Heap-Objekte</div>
-                <div class="oide-metric-value">{debugSnap.heapStats.liveObjects}</div>
+            {/* Compact Source Preview around active line (helpful on phone & tablet, color-independent) */}
+            {sourcePreviewLines.length > 0 ? (
+              <div
+                aria-label="Aktuelle Quelltext-Vorschau"
+                class="oide-code oide-console-pre"
+                style={{ fontSize: "12px", padding: "6px 8px" }}
+              >
+                {sourcePreviewLines.map((pl) => (
+                  <div
+                    key={`src-prev-${pl.lineNumber}`}
+                    style={{
+                      display: "flex",
+                      gap: "8px",
+                      padding: "1px 4px",
+                      borderLeft: pl.isActive
+                        ? "3px solid var(--oide-accent)"
+                        : "3px solid transparent",
+                      background: pl.isActive ? "var(--oide-accent-soft)" : undefined,
+                      fontWeight: pl.isActive ? 600 : 400,
+                      whiteSpace: "pre-wrap",
+                    }}
+                  >
+                    <span style={{ minWidth: "38px", color: "var(--oide-fg-muted)", userSelect: "none" }}>
+                      {pl.hasBreakpoint ? "●" : " "}
+                      {pl.isActive ? "▶" : " "} {pl.lineNumber}
+                    </span>
+                    <span>{pl.text}</span>
+                  </div>
+                ))}
               </div>
-              <div class="oide-card">
-                <div class="oide-metric-label">Belegte Heap-Bytes</div>
-                <div class="oide-metric-value">
-                  {debugSnap.heapStats.allocatedBytes.toLocaleString("de-DE")} B
+            ) : null}
+
+            {/* Synchronized Variable Values & Changes */}
+            <div class="oide-card" style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px" }}>
+                <strong style={{ fontSize: "12.5px" }}>Variablen &amp; Veränderungen</strong>
+                <span style={{ fontSize: "11.5px", color: "var(--oide-fg-muted)" }}>
+                  {debugStep.variableDiffs.filter((v) => v.status !== "unchanged").length} geändert
+                </span>
+              </div>
+              {debugStep.variableDiffs.length === 0 ? (
+                <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
+                  Noch keine lokalen Variablen in diesem Schritt sichtbar.
                 </div>
-              </div>
-              <div class="oide-card">
-                <div class="oide-metric-label">Allokationen gesamt</div>
-                <div class="oide-metric-value">{debugSnap.heapStats.totalAllocations}</div>
-              </div>
-              <div class="oide-card">
-                <div class="oide-metric-label">GC-Zyklen / Tombstones</div>
-                <div class="oide-metric-value">
-                  {debugSnap.heapStats.gcCycles} / {debugSnap.heapStats.tombstoneCount}
+              ) : (
+                <div class="oide-table-wrap">
+                  <table class="oide-table">
+                    <thead>
+                      <tr>
+                        <th>Variable</th>
+                        <th>Wert</th>
+                        <th>Beobachtung</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {debugStep.variableDiffs.map((v) => {
+                        const isWatched = watchedVar === v.name;
+                        const isChanged = v.status === "changed" || v.status === "created";
+                        return (
+                          <tr
+                            key={`jvar-${v.name}`}
+                            style={
+                              isChanged
+                                ? { background: "var(--oide-accent-soft)", fontWeight: 600 }
+                                : undefined
+                            }
+                          >
+                            <td class="oide-code">
+                              {isChanged ? (
+                                <span aria-label="geändert" style={{ marginRight: "4px" }}>
+                                  Δ
+                                </span>
+                              ) : null}
+                              {v.name}
+                            </td>
+                            <td class="oide-code">
+                              {v.status === "changed" && v.previousValue !== null ? (
+                                <>
+                                  <span style={{ opacity: 0.7 }}>{v.previousValue}</span> →{" "}
+                                  <strong>{v.currentValue}</strong>{" "}
+                                  <span style={{ fontSize: "11px", opacity: 0.85 }}>(geändert)</span>
+                                </>
+                              ) : v.status === "created" ? (
+                                <>
+                                  <strong>{v.currentValue}</strong>{" "}
+                                  <span style={{ fontSize: "11px", opacity: 0.85 }}>(neu)</span>
+                                </>
+                              ) : (
+                                v.currentValue
+                              )}
+                            </td>
+                            <td>
+                              <button
+                                type="button"
+                                class={`oide-btn oide-btn--compact${isWatched ? " oide-btn--primary" : ""}`}
+                                style={{ fontSize: "11px", minHeight: "24px", padding: "0 6px" }}
+                                onClick={() => setWatchedVar(isWatched ? "" : v.name)}
+                              >
+                                {isWatched ? "Beobachtet ✓" : "Beobachten"}
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
                 </div>
-              </div>
+              )}
             </div>
+
+            {/* Watch Variable Timeline */}
+            <div class="oide-card" style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px" }}>
+                <label style={{ fontSize: "12px", fontWeight: 600 }}>
+                  Beobachtung (Watch):
+                  <input
+                    type="text"
+                    aria-label="Variablenname beobachten"
+                    class="oide-code"
+                    value={watchedVar}
+                    placeholder="z. B. summe"
+                    onInput={(e) => setWatchedVar(e.currentTarget.value)}
+                    style={{
+                      marginLeft: "6px",
+                      width: "130px",
+                      padding: "2px 6px",
+                      borderRadius: "4px",
+                      border: "1px solid var(--oide-border-strong)",
+                      background: "var(--oide-surface)",
+                      color: "var(--oide-fg)",
+                      fontSize: "12px",
+                    }}
+                  />
+                </label>
+                {watchedVar.trim().length > 0 ? (
+                  <button
+                    type="button"
+                    class="oide-btn oide-btn--compact"
+                    style={{ fontSize: "11px", minHeight: "24px" }}
+                    onClick={() => setWatchedVar("")}
+                  >
+                    Leeren
+                  </button>
+                ) : null}
+              </div>
+              {watchedVar.trim().length > 0 ? (
+                watchTimeline.length === 0 ? (
+                  <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
+                    Variable <code>{watchedVar.trim()}</code> wurde bis zu diesem Schritt noch nicht erfasst.
+                  </div>
+                ) : (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: "4px", fontSize: "12px" }}>
+                    {watchTimeline.map((entry, idx) => (
+                      <span
+                        key={`watch-${entry.sourceStepIndex}-${idx}`}
+                        class="oide-code"
+                        style={{
+                          padding: "2px 6px",
+                          borderRadius: "4px",
+                          border: `1px solid ${entry.changed ? "var(--oide-accent)" : "var(--oide-border)"}`,
+                          background: entry.changed ? "var(--oide-accent-soft)" : "var(--oide-surface-raised)",
+                        }}
+                      >
+                        #{entry.sourceStepIndex}
+                        {entry.line !== null ? ` (Z.${entry.line})` : ""}:{" "}
+                        {entry.changed ? "Δ " : ""}
+                        <strong>{entry.value}</strong>
+                      </span>
+                    ))}
+                  </div>
+                )
+              ) : (
+                <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
+                  Hefte eine Variable an, um ihren Wertverlauf über mehrere Schritte zu verfolgen.
+                </div>
+              )}
+            </div>
+
+            {/* Synchronized Affected Heap Objects Summary */}
+            {debugStep.heapDiffs.length > 0 ? (
+              <div class="oide-card" style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+                <strong style={{ fontSize: "12.5px" }}>Δ Betroffene Heap-Objekte</strong>
+                <ul style={{ margin: 0, paddingLeft: "18px", fontSize: "12px" }}>
+                  {debugStep.heapDiffs.map((hd) => (
+                    <li key={`step-hd-${hd.objId}-${hd.kind}`}>{hd.summaryDe}</li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+
+            {/* Optional VM-Details Toggle (hidden by default per Issue #121) */}
+            <label
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "6px",
+                fontSize: "12px",
+                color: "var(--oide-fg-muted)",
+                cursor: "pointer",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={showVmDetails}
+                onChange={(e) => setShowVmDetails(e.currentTarget.checked)}
+              />
+              <span>VM-Details anzeigen (Bytecode-Schritte, $entry, Heap-Metriken)</span>
+            </label>
+
+            {showVmDetails ? (
+              <>
+                <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
+                  VM-Schritt <strong>{debugStep.vmStepIndex.toLocaleString("de-DE")}</strong> ·{" "}
+                  <code>{debugStep.functionName}</code> (PC {debugStep.pc}) · Aufruftiefe{" "}
+                  <strong>{debugStep.callDepth}</strong>
+                </div>
+                <div class="oide-metric-grid">
+                  <div class="oide-card">
+                    <div class="oide-metric-label">Lebende Heap-Objekte</div>
+                    <div class="oide-metric-value">{debugStep.heapStats.liveObjects}</div>
+                  </div>
+                  <div class="oide-card">
+                    <div class="oide-metric-label">Belegte Heap-Bytes</div>
+                    <div class="oide-metric-value">
+                      {debugStep.heapStats.allocatedBytes.toLocaleString("de-DE")} B
+                    </div>
+                  </div>
+                  <div class="oide-card">
+                    <div class="oide-metric-label">Allokationen gesamt</div>
+                    <div class="oide-metric-value">{debugStep.heapStats.totalAllocations}</div>
+                  </div>
+                  <div class="oide-card">
+                    <div class="oide-metric-label">GC-Zyklen / Tombstones</div>
+                    <div class="oide-metric-value">
+                      {debugStep.heapStats.gcCycles} / {debugStep.heapStats.tombstoneCount}
+                    </div>
+                  </div>
+                </div>
+              </>
+            ) : null}
           </>
         )}
       </div>
     ),
-    [debugSnap, handleStepBack, handleStepForward],
+    [
+      canStepBack,
+      canStepForward,
+      debugHeapDiffs,
+      debugStep,
+      handleContinueDebug,
+      handleStepBack,
+      handleStepForward,
+      handleStopDebug,
+      isRunning,
+      runJava,
+      showVmDetails,
+      sourcePreviewLines,
+      value,
+      watchTimeline,
+      watchedVar,
+    ],
   );
 
   const renderCameraTab = useCallback(
@@ -1861,17 +2574,39 @@ export function JavaWorkspaceView({
         <HeapCameraView
           snapshot={heapSnap}
           incidents={pointerIncidents}
+          heapDiffs={debugHeapDiffs}
+          activeLine={activeDebugLine}
+          {...(debugStep !== null
+            ? {
+                stepLabelDe: `Schritt ${debugStep.sourceStepIndex}${
+                  debugStep.line !== null ? ` · Zeile ${debugStep.line}` : ""
+                } · ${debugStep.displayMethodName}`,
+              }
+            : {})}
           onStepBack={handleStepBack}
           onStepForward={handleStepForward}
+          onContinue={handleContinueDebug}
+          onStop={handleStopDebug}
           onReset={handleResetDebug}
-          canStepBack={debugSnap !== null && debugSnap.stepsExecuted > 0}
-          canStepForward={
-            debugSnap !== null && !debugSnap.halted && debugSnap.trap === null
-          }
+          canStepBack={canStepBack}
+          canStepForward={canStepForward}
         />
       </div>
     ),
-    [debugSnap, handleResetDebug, handleStepBack, handleStepForward, heapSnap, pointerIncidents],
+    [
+      activeDebugLine,
+      canStepBack,
+      canStepForward,
+      debugHeapDiffs,
+      debugStep,
+      handleContinueDebug,
+      handleResetDebug,
+      handleStepBack,
+      handleStepForward,
+      handleStopDebug,
+      heapSnap,
+      pointerIncidents,
+    ],
   );
 
   const secondaryTabs: readonly WorkbenchInspectorTab[] = useMemo(
@@ -2022,7 +2757,7 @@ export function JavaWorkspaceView({
           onClick={() => runJava(value, "debug")}
         >
           <HistoryIcon size={13} />
-          <span>Debug</span>
+          <span>Schrittweise starten</span>
         </button>
 
         {showRunningUi ? (
@@ -2385,6 +3120,9 @@ export function JavaWorkspaceView({
             readOnly={effectiveReadOnly}
             diagnostics={editorDiagnostics}
             lspProvider={javaLspProvider}
+            breakpoints={breakpoints}
+            onToggleBreakpoint={handleToggleBreakpoint}
+            activeDebugLine={activeDebugLine}
             {...(collab !== undefined ? { collab } : {})}
             {...(fontSizePx !== undefined ? { fontSizePx } : {})}
             {...(wordWrap !== undefined ? { wordWrap } : {})}
@@ -2416,6 +3154,9 @@ export function JavaWorkspaceView({
               readOnly={effectiveReadOnly}
               diagnostics={editorDiagnostics}
               lspProvider={javaLspProvider}
+              breakpoints={breakpoints}
+              onToggleBreakpoint={handleToggleBreakpoint}
+              activeDebugLine={activeDebugLine}
               {...(collab !== undefined ? { collab } : {})}
               {...(fontSizePx !== undefined ? { fontSizePx } : {})}
               {...(wordWrap !== undefined ? { wordWrap } : {})}

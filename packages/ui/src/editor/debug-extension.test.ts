@@ -1,0 +1,91 @@
+import { describe, expect, it } from "vitest";
+import { EditorState } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
+import {
+  activeDebugLineField,
+  createDebugExtension,
+  debugBreakpointsField,
+  debugEditorTheme,
+  debugGutterMarkersField,
+  debugLineDecorationsField,
+  setActiveDebugLine,
+  setDebugBreakpoints,
+} from "./debug-extension.js";
+
+describe("CodeEditorCm6 debug-extension (Issue #121)", () => {
+  it("tracks normalized breakpoints and active debug line via StateEffects", () => {
+    let state = EditorState.create({
+      doc: "int a = 1;\nint b = 2;\nint c = a + b;\nSystem.out.println(c);",
+      extensions: [createDebugExtension()],
+    });
+
+    expect(state.field(debugBreakpointsField)).toEqual([]);
+    expect(state.field(activeDebugLineField)).toBeNull();
+
+    state = state.update({
+      effects: [
+        setDebugBreakpoints.of([3, 1, 3, -2, Number.NaN]),
+        setActiveDebugLine.of(2),
+      ],
+    }).state;
+
+    expect(state.field(debugBreakpointsField)).toEqual([1, 3]);
+    expect(state.field(activeDebugLineField)).toBe(2);
+
+    const decos = state.field(debugLineDecorationsField);
+    const classes: string[] = [];
+    decos.between(0, state.doc.length, (_from, _to, value) => {
+      const cls = (value.spec as { class?: string }).class;
+      if (cls) classes.push(cls);
+    });
+    expect(classes).toContain("oide-cm6-breakpoint-line");
+    expect(classes).toContain("oide-cm6-debug-line");
+
+    const gutterMarkers = state.field(debugGutterMarkersField);
+    let markerCount = 0;
+    gutterMarkers.between(0, state.doc.length, () => {
+      markerCount += 1;
+    });
+    expect(markerCount).toBe(3);
+
+    state = state.update({
+      effects: [setActiveDebugLine.of(null), setDebugBreakpoints.of([])],
+    }).state;
+    expect(state.field(activeDebugLineField)).toBeNull();
+    expect(state.field(debugBreakpointsField)).toEqual([]);
+  });
+
+  it("ignores out-of-range breakpoint and active debug line numbers safely", () => {
+    let state = EditorState.create({
+      doc: "x = 1\ny = 2",
+      extensions: [createDebugExtension()],
+    });
+    state = state.update({
+      effects: [setDebugBreakpoints.of([99]), setActiveDebugLine.of(42)],
+    }).state;
+
+    const decos = state.field(debugLineDecorationsField);
+    let count = 0;
+    decos.between(0, state.doc.length, () => {
+      count += 1;
+    });
+    expect(count).toBe(0);
+  });
+
+  it("defines high-specificity debug line selectors beating .cm-activeLine", () => {
+    const state = EditorState.create({
+      doc: "x = 1",
+      extensions: [debugEditorTheme],
+    });
+    const css = state
+      .facet(EditorView.styleModule)
+      .map((m) => m.getRules())
+      .join("\n");
+
+    expect(css).toContain(".cm-line.oide-cm6-debug-line");
+    expect(css).toContain(".cm-line.cm-activeLine.oide-cm6-debug-line");
+    expect(css).toContain(".oide-cm6-debug-gutter");
+    expect(css).toContain("var(--oide-accent-soft)");
+    expect(css).toContain("var(--oide-accent)");
+  });
+});
