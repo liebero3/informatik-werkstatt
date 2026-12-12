@@ -136,6 +136,48 @@ function isSuccessOutcome(
   );
 }
 
+export interface ClientCryptoLike {
+  readonly randomUUID?: (() => string) | undefined;
+  readonly getRandomValues?:
+    | ((array: Uint8Array<ArrayBuffer>) => Uint8Array<ArrayBuffer>)
+    | undefined;
+}
+
+/**
+ * Generates an RFC 4122 version 4 UUID for `SaveEngine.clientSessionId`.
+ *
+ * Uses `crypto.randomUUID()` when available (Secure Contexts) and falls back to
+ * `crypto.getRandomValues()` on non-HTTPS origins (e.g. Tailscale HTTP previews)
+ * where `randomUUID` is unavailable. Fails closed if neither CSPRNG API exists.
+ */
+export function generateClientSessionUuid(
+  cryptoObj: ClientCryptoLike | null | undefined = globalThis.crypto,
+): string {
+  if (typeof cryptoObj?.randomUUID === "function") {
+    return cryptoObj.randomUUID();
+  }
+
+  if (typeof cryptoObj?.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    cryptoObj.getRandomValues(bytes);
+
+    // RFC 4122 §4.4: set version (4) and variant (10xx) bits.
+    bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40;
+    bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+
+    let hex = "";
+    for (let i = 0; i < bytes.length; i += 1) {
+      hex += (bytes[i] ?? 0).toString(16).padStart(2, "0");
+    }
+
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+  }
+
+  throw new Error(
+    "Cryptographically secure random UUID generation is unavailable (neither crypto.randomUUID nor crypto.getRandomValues is present)",
+  );
+}
+
 /**
  * Same-Session-OCC `SaveEngine` managing:
  * - Stable per-tab `clientSessionId` and monotonically increasing per-file `clientSeq`
@@ -171,7 +213,7 @@ export class SaveEngine {
     this.dirtyJournal = options.dirtyJournal;
     this.keepaliveScheduler = options.keepaliveScheduler;
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
-    this.clientSessionId = options.clientSessionId ?? globalThis.crypto.randomUUID();
+    this.clientSessionId = options.clientSessionId ?? generateClientSessionUuid();
     this.debounceMs =
       options.debounceMs ??
       (options.sharedDevice

@@ -11,6 +11,7 @@ import { MemoryOnlyDirtyJournal } from "./dirty-journal.js";
 import { KeepaliveBudgetScheduler } from "./keepalive-scheduler.js";
 import { NativeHostAdapter } from "./native-host-adapter.js";
 import {
+  generateClientSessionUuid,
   PERSONAL_DEVICE_AUTOSAVE_DEBOUNCE_MS,
   SHARED_DEVICE_AUTOSAVE_DEBOUNCE_MS,
   SaveEngine,
@@ -452,5 +453,59 @@ describe("SaveEngine", () => {
     expect(engine.getFileState("ws_err", "f_1")?.dirty).toBe(true);
 
     engine.dispose();
+  });
+});
+
+describe("generateClientSessionUuid", () => {
+  const UUID_V4_REGEX =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+  it("uses crypto.randomUUID() when present", () => {
+    const expected = "11111111-2222-4333-8444-555555555555";
+    const randomUUID = vi.fn(() => expected);
+    const getRandomValues = vi.fn((arr: Uint8Array<ArrayBuffer>) => arr);
+
+    const uuid = generateClientSessionUuid({ randomUUID, getRandomValues });
+
+    expect(uuid).toBe(expected);
+    expect(randomUUID).toHaveBeenCalledTimes(1);
+    expect(getRandomValues).not.toHaveBeenCalled();
+  });
+
+  it("generates a valid RFC 4122 v4 UUID via getRandomValues when randomUUID is undefined (non-HTTPS Tailscale HTTP)", () => {
+    const getRandomValues = vi.fn((arr: Uint8Array<ArrayBuffer>) => {
+      // Fill with deterministic bytes where version/variant bits must be masked and set.
+      arr.fill(0xff);
+      return arr;
+    });
+
+    const uuid = generateClientSessionUuid({
+      randomUUID: undefined,
+      getRandomValues,
+    });
+
+    expect(getRandomValues).toHaveBeenCalledTimes(1);
+    expect(uuid).toMatch(UUID_V4_REGEX);
+    // All 0xff masked with version 4 (0x4f) and variant 10xx (0xbf):
+    expect(uuid).toBe("ffffffff-ffff-4fff-bfff-ffffffffffff");
+
+    // Also verify with real CSPRNG bytes from globalThis.crypto.getRandomValues.
+    const realUuid = generateClientSessionUuid({
+      randomUUID: undefined,
+      getRandomValues: (arr) => globalThis.crypto.getRandomValues(arr),
+    });
+    expect(realUuid).toMatch(UUID_V4_REGEX);
+  });
+
+  it("fails closed when neither randomUUID nor getRandomValues is available", () => {
+    expect(() => generateClientSessionUuid({})).toThrow(
+      /Cryptographically secure random UUID generation is unavailable/,
+    );
+    expect(() =>
+      generateClientSessionUuid({ randomUUID: undefined, getRandomValues: undefined }),
+    ).toThrow(/Cryptographically secure random UUID generation is unavailable/);
+    expect(() => generateClientSessionUuid(null)).toThrow(
+      /Cryptographically secure random UUID generation is unavailable/,
+    );
   });
 });
