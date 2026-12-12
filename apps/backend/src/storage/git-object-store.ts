@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { access, mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { access, link, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { deflateSync, inflateSync } from "node:zlib";
 
@@ -60,6 +60,8 @@ export class ImmutableRefError extends Error {
   }
 }
 
+const ALLOWED_REFS: ReadonlySet<string> = new Set(GIT_SNAPSHOT_REFS);
+
 const IMMUTABLE_REFS: ReadonlySet<GitSnapshotRef> = new Set([
   "refs/oide/baseline",
   "refs/oide/exam-frozen",
@@ -101,13 +103,23 @@ function assertValidOid(oid: string): void {
   }
 }
 
-function isEnoent(err: unknown): boolean {
+function assertValidRef(ref: string): asserts ref is GitSnapshotRef {
+  if (!ALLOWED_REFS.has(ref)) {
+    throw new Error(`Invalid or disallowed Git snapshot ref: '${ref}'`);
+  }
+}
+
+function isErrorCode(err: unknown, code: string): boolean {
   return (
     typeof err === "object" &&
     err !== null &&
     "code" in err &&
-    (err as { code?: unknown }).code === "ENOENT"
+    (err as { code?: unknown }).code === code
   );
+}
+
+function isEnoent(err: unknown): boolean {
+  return isErrorCode(err, "ENOENT");
 }
 
 function normalizeFileMap(files: SnapshotFileInput): Map<string, Buffer> {
@@ -246,6 +258,38 @@ async function atomicWriteFile(filePath: string, data: Buffer): Promise<void> {
   }
 }
 
+/**
+ * Atomically creates a new file ONLY if `filePath` does not already exist
+ * (`tmp -> fsync -> link(tmp, filePath)`). Returns `false` on `EEXIST`.
+ */
+async function atomicCreateExclusiveFile(
+  filePath: string,
+  data: Buffer,
+): Promise<boolean> {
+  await mkdir(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp.${randomBytes(8).toString("hex")}`;
+  try {
+    const fh = await open(tmpPath, "wx", 0o600);
+    try {
+      await fh.writeFile(data);
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+    try {
+      await link(tmpPath, filePath);
+      return true;
+    } catch (err: unknown) {
+      if (isErrorCode(err, "EEXIST")) {
+        return false;
+      }
+      throw err;
+    }
+  } finally {
+    await rm(tmpPath, { force: true }).catch(() => {});
+  }
+}
+
 async function fileExists(filePath: string): Promise<boolean> {
   try {
     await access(filePath);
@@ -263,6 +307,7 @@ async function fileExists(filePath: string): Promise<boolean> {
 export class GitObjectStore {
   readonly gitRootDir: string;
   private readonly pseudonymSecret: Buffer;
+  private readonly refLocks = new Map<string, Promise<void>>();
 
   constructor(options: {
     readonly dataDir: string;
@@ -282,6 +327,31 @@ export class GitObjectStore {
       : Buffer.from(options.pseudonymSecret, "utf8");
   }
 
+  private async withRefLock<T>(
+    workspaceId: number,
+    ref: GitSnapshotRef,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const key = `${workspaceId}:${ref}`;
+    const previous = this.refLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => current);
+    this.refLocks.set(key, tail);
+
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.refLocks.get(key) === tail) {
+        this.refLocks.delete(key);
+      }
+    }
+  }
+
   getRepoDir(workspaceId: number): string {
     assertValidWorkspaceId(workspaceId);
     const shard2Hex = (workspaceId & 0xff).toString(16).padStart(2, "0");
@@ -294,6 +364,7 @@ export class GitObjectStore {
   }
 
   private getRefPath(repoDir: string, ref: GitSnapshotRef): string {
+    assertValidRef(ref);
     return path.join(repoDir, ...ref.split("/"));
   }
 
@@ -469,6 +540,7 @@ export class GitObjectStore {
     workspaceId: number,
     ref: GitSnapshotRef,
   ): Promise<string | null> {
+    assertValidRef(ref);
     const repoDir = this.getRepoDir(workspaceId);
     const refPath = this.getRefPath(repoDir, ref);
     try {
@@ -495,72 +567,87 @@ export class GitObjectStore {
   async commitSnapshot(
     options: CommitSnapshotOptions,
   ): Promise<CommitSnapshotResult> {
-    const repoDir = await this.ensureRepo(options.workspaceId);
-    const existingRefOid = await this.readRef(options.workspaceId, options.ref);
+    assertValidWorkspaceId(options.workspaceId);
+    assertValidRef(options.ref);
 
-    if (IMMUTABLE_REFS.has(options.ref) && existingRefOid !== null) {
-      throw new ImmutableRefError(options.workspaceId, options.ref);
-    }
+    return this.withRefLock(options.workspaceId, options.ref, async () => {
+      const repoDir = await this.ensureRepo(options.workspaceId);
+      const existingRefOid = await this.readRef(options.workspaceId, options.ref);
 
-    const fileMap = normalizeFileMap(options.files);
-    const treeHierarchy = buildTreeHierarchy(fileMap);
-    const treeOid = await this.writeTreeNode(repoDir, treeHierarchy);
+      if (IMMUTABLE_REFS.has(options.ref) && existingRefOid !== null) {
+        throw new ImmutableRefError(options.workspaceId, options.ref);
+      }
 
-    const parentOid =
-      options.parentOid !== undefined ? options.parentOid : existingRefOid;
-    if (parentOid !== null) {
-      assertValidOid(parentOid);
-    }
+      const fileMap = normalizeFileMap(options.files);
+      const treeHierarchy = buildTreeHierarchy(fileMap);
+      const treeOid = await this.writeTreeNode(repoDir, treeHierarchy);
 
-    const identity = this.formatIdentity(options.author);
-    const unixSec = Math.floor((options.timestamp ?? new Date()).getTime() / 1000);
+      const parentOid =
+        options.parentOid !== undefined ? options.parentOid : existingRefOid;
+      if (parentOid !== null) {
+        assertValidOid(parentOid);
+      }
 
-    let finalMessage = options.message.replace(/\r\n/g, "\n").trimEnd();
-    let receiptSha256: string | undefined;
+      const identity = this.formatIdentity(options.author);
+      const unixSec = Math.floor(
+        (options.timestamp ?? new Date()).getTime() / 1000,
+      );
 
-    if (options.ref === "refs/oide/exam-frozen") {
-      receiptSha256 = computeExamReceiptSha256(fileMap);
-      const trailer = `Oide-Receipt-Sha256: ${receiptSha256}`;
-      finalMessage =
-        finalMessage.length > 0 ? `${finalMessage}\n\n${trailer}` : trailer;
-    }
+      let finalMessage = options.message.replace(/\r\n/g, "\n").trimEnd();
+      let receiptSha256: string | undefined;
 
-    const resolvedIssues =
-      options.ref === "refs/oide/manual"
-        ? parseResolvedIssues(finalMessage)
-        : [];
+      if (options.ref === "refs/oide/exam-frozen") {
+        receiptSha256 = computeExamReceiptSha256(fileMap);
+        const trailer = `Oide-Receipt-Sha256: ${receiptSha256}`;
+        finalMessage =
+          finalMessage.length > 0 ? `${finalMessage}\n\n${trailer}` : trailer;
+      }
 
-    const commitLines: string[] = [`tree ${treeOid}`];
-    if (parentOid !== null) {
-      commitLines.push(`parent ${parentOid}`);
-    }
-    commitLines.push(`author ${identity} ${unixSec} +0000`);
-    commitLines.push(`committer ${identity} ${unixSec} +0000`);
-    commitLines.push("");
-    commitLines.push(finalMessage);
+      const resolvedIssues =
+        options.ref === "refs/oide/manual"
+          ? parseResolvedIssues(finalMessage)
+          : [];
 
-    const commitBody = Buffer.from(`${commitLines.join("\n")}\n`, "utf8");
-    const oid = await this.writeObject(repoDir, "commit", commitBody);
+      const commitLines: string[] = [`tree ${treeOid}`];
+      if (parentOid !== null) {
+        commitLines.push(`parent ${parentOid}`);
+      }
+      commitLines.push(`author ${identity} ${unixSec} +0000`);
+      commitLines.push(`committer ${identity} ${unixSec} +0000`);
+      commitLines.push("");
+      commitLines.push(finalMessage);
 
-    const refPath = this.getRefPath(repoDir, options.ref);
-    await atomicWriteFile(refPath, Buffer.from(`${oid}\n`, "utf8"));
+      const commitBody = Buffer.from(`${commitLines.join("\n")}\n`, "utf8");
+      const oid = await this.writeObject(repoDir, "commit", commitBody);
 
-    if (receiptSha256 !== undefined) {
+      const refPath = this.getRefPath(repoDir, options.ref);
+      const refData = Buffer.from(`${oid}\n`, "utf8");
+      if (IMMUTABLE_REFS.has(options.ref)) {
+        const created = await atomicCreateExclusiveFile(refPath, refData);
+        if (!created) {
+          throw new ImmutableRefError(options.workspaceId, options.ref);
+        }
+      } else {
+        await atomicWriteFile(refPath, refData);
+      }
+
+      if (receiptSha256 !== undefined) {
+        return {
+          oid,
+          treeOid,
+          parentOid,
+          receiptSha256,
+          resolvedIssues,
+        };
+      }
+
       return {
         oid,
         treeOid,
         parentOid,
-        receiptSha256,
         resolvedIssues,
       };
-    }
-
-    return {
-      oid,
-      treeOid,
-      parentOid,
-      resolvedIssues,
-    };
+    });
   }
 
   /**

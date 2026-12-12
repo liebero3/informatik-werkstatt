@@ -266,4 +266,46 @@ describe("CasBlobStore", () => {
       expect(existsSync(store.getBlobPath(kept.sha256))).toBe(true);
     }
   });
+
+  it("serializes concurrent sweepEligibleBlobs() and put() for the same sha256 without data loss", async () => {
+    const { store } = setup();
+
+    // Exercise both scheduling orders and repeated iterations to stress the race.
+    for (let i = 0; i < 10; i += 1) {
+      const payload = Buffer.from(`concurrent-gc-put-payload-${i}-`.repeat(200), "utf8");
+      const initial = await store.put(payload, { mimeType: "text/plain" });
+
+      const t0 = new Date("2026-12-01T00:00:00.000Z");
+      store.markUnreferencedBlobs({ now: t0, graceDays: 7 });
+      const pastGrace = new Date("2026-12-10T00:00:00.000Z");
+
+      if (i % 2 === 0) {
+        await Promise.all([
+          store.sweepEligibleBlobs({ now: pastGrace }),
+          store.put(payload, { mimeType: "text/plain" }),
+        ]);
+      } else {
+        await Promise.all([
+          store.put(payload, { mimeType: "text/plain" }),
+          store.sweepEligibleBlobs({ now: pastGrace }),
+        ]);
+      }
+
+      // Regardless of lock acquisition order, put() guarantees an intact blob.
+      const loaded = await store.get(initial.sha256);
+      expect(loaded.data.equals(payload)).toBe(true);
+    }
+
+    // Parallel put() calls with different compression hints must not corrupt metadata vs disk.
+    const mixedPayload = Buffer.from("parallel-compression-race-".repeat(300), "utf8");
+    const [r1, r2, r3] = await Promise.all([
+      store.put(mixedPayload, { mimeType: "text/plain", compression: "none" }),
+      store.put(mixedPayload, { mimeType: "text/plain", compression: "zstd" }),
+      store.put(mixedPayload, { mimeType: "text/plain", compression: "gzip" }),
+    ]);
+    expect(r1.sha256).toBe(r2.sha256);
+    expect(r2.sha256).toBe(r3.sha256);
+    const verified = await store.get(r1.sha256);
+    expect(verified.data.equals(mixedPayload)).toBe(true);
+  });
 });

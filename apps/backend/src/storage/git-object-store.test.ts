@@ -189,4 +189,141 @@ describe("GitObjectStore", () => {
     ]);
     expect(parseResolvedIssues("no issue refs here")).toEqual([]);
   });
+
+  it("prevents immutable ref TOCTOU races on concurrent exam-frozen commits (single and cross-instance)", async () => {
+    const store1 = createStore();
+    // Second instance pointing at the same dataDir exercises OS-level link() EEXIST.
+    const dataDir = path.dirname(store1.gitRootDir);
+    const store2 = new GitObjectStore({
+      dataDir,
+      pseudonymSecret: "test-server-pseudonym-secret-32b",
+    });
+
+    // 1. Same-instance parallel race.
+    const sameInstanceResults = await Promise.allSettled([
+      store1.commitSnapshot({
+        workspaceId: 101,
+        ref: "refs/oide/exam-frozen",
+        files: { "Main.java": "class Main { int v = 1; }\n" },
+        message: "Seal attempt A",
+        author: { kind: "student", userId: 10 },
+        timestamp: new Date("2026-12-12T09:00:00Z"),
+      }),
+      store1.commitSnapshot({
+        workspaceId: 101,
+        ref: "refs/oide/exam-frozen",
+        files: { "Main.java": "class Main { int v = 2; }\n" },
+        message: "Seal attempt B",
+        author: { kind: "student", userId: 10 },
+        timestamp: new Date("2026-12-12T09:00:01Z"),
+      }),
+    ]);
+
+    const fulfilled1 = sameInstanceResults.filter((r) => r.status === "fulfilled");
+    const rejected1 = sameInstanceResults.filter((r) => r.status === "rejected");
+    expect(fulfilled1).toHaveLength(1);
+    expect(rejected1).toHaveLength(1);
+    expect(rejected1[0]?.reason).toBeInstanceOf(ImmutableRefError);
+    expect(await store1.readRef(101, "refs/oide/exam-frozen")).toBe(
+      fulfilled1[0]?.value.oid,
+    );
+
+    // 2. Cross-instance parallel race (exercises link() EEXIST without shared in-memory lock).
+    const crossInstanceResults = await Promise.allSettled([
+      store1.commitSnapshot({
+        workspaceId: 102,
+        ref: "refs/oide/exam-frozen",
+        files: { "Main.java": "class Main { int v = 1; }\n" },
+        message: "Cross-instance seal A",
+        author: { kind: "student", userId: 11 },
+        timestamp: new Date("2026-12-12T09:00:00Z"),
+      }),
+      store2.commitSnapshot({
+        workspaceId: 102,
+        ref: "refs/oide/exam-frozen",
+        files: { "Main.java": "class Main { int v = 2; }\n" },
+        message: "Cross-instance seal B",
+        author: { kind: "student", userId: 11 },
+        timestamp: new Date("2026-12-12T09:00:01Z"),
+      }),
+    ]);
+
+    const fulfilled2 = crossInstanceResults.filter((r) => r.status === "fulfilled");
+    const rejected2 = crossInstanceResults.filter((r) => r.status === "rejected");
+    expect(fulfilled2).toHaveLength(1);
+    expect(rejected2).toHaveLength(1);
+    expect(rejected2[0]?.reason).toBeInstanceOf(ImmutableRefError);
+    expect(await store1.readRef(102, "refs/oide/exam-frozen")).toBe(
+      fulfilled2[0]?.value.oid,
+    );
+  });
+
+  it("serializes concurrent mutable ref commits into a clean linear parent chain", async () => {
+    const store = createStore();
+    const wsId = 202;
+
+    const results = await Promise.all(
+      [1, 2, 3, 4, 5].map((n) =>
+        store.commitSnapshot({
+          workspaceId: wsId,
+          ref: "refs/oide/auto",
+          files: { "Main.java": `class Main { int step = ${n}; }\n` },
+          message: `auto step ${n}`,
+          author: { kind: "student", userId: 20 },
+          timestamp: new Date(Date.UTC(2026, 11, 12, 10, 0, n)),
+        }),
+      ),
+    );
+
+    // Walk backwards from final ref tip and verify every commit is chained cleanly.
+    const tipOid = await store.readRef(wsId, "refs/oide/auto");
+    expect(tipOid).not.toBeNull();
+
+    const byOid = new Map(results.map((r) => [r.oid, r]));
+    const visited: string[] = [];
+    let cursor: string | null = tipOid;
+    while (cursor !== null) {
+      visited.push(cursor);
+      const entry = byOid.get(cursor);
+      expect(entry).toBeDefined();
+      cursor = entry?.parentOid ?? null;
+    }
+
+    expect(visited).toHaveLength(5);
+    expect(new Set(visited).size).toBe(5);
+
+    const fsckOut = execFileSync(
+      "git",
+      ["--git-dir", store.getRepoDir(wsId), "fsck", "--strict"],
+      { encoding: "utf8" },
+    );
+    expect(fsckOut).not.toContain("error");
+  });
+
+  it("rejects invalid or path-traversal refs at runtime", async () => {
+    const store = createStore();
+    const badRefs = [
+      "../../etc/passwd",
+      "refs/heads/main",
+      "refs/oide/../HEAD",
+      "refs/oide/unknown",
+      "",
+    ];
+
+    for (const badRef of badRefs) {
+      await expect(
+        store.readRef(1, badRef as unknown as "refs/oide/auto"),
+      ).rejects.toThrow(/Invalid or disallowed Git snapshot ref/);
+
+      await expect(
+        store.commitSnapshot({
+          workspaceId: 1,
+          ref: badRef as unknown as "refs/oide/auto",
+          files: { "Main.java": "class Main {}\n" },
+          message: "should reject",
+          author: { kind: "system" },
+        }),
+      ).rejects.toThrow(/Invalid or disallowed Git snapshot ref/);
+    }
+  });
 });

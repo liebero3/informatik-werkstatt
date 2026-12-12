@@ -234,6 +234,7 @@ function isEnoent(err: unknown): boolean {
 export class CasBlobStore {
   readonly blobsRootDir: string;
   private readonly dbManager: DatabaseManager;
+  private readonly blobLocks = new Map<string, Promise<void>>();
 
   constructor(options: {
     readonly dataDir: string;
@@ -241,6 +242,29 @@ export class CasBlobStore {
   }) {
     this.blobsRootDir = path.join(path.resolve(options.dataDir), "blobs", "sha256");
     this.dbManager = options.dbManager;
+  }
+
+  private async withBlobLock<T>(
+    sha256: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.blobLocks.get(sha256) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => current);
+    this.blobLocks.set(sha256, tail);
+
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.blobLocks.get(sha256) === tail) {
+        this.blobLocks.delete(sha256);
+      }
+    }
   }
 
   getBlobPath(sha256: string): string {
@@ -263,93 +287,95 @@ export class CasBlobStore {
     const uncompressedBytes = buffer.byteLength;
     const targetPath = this.getBlobPath(sha256);
 
-    const existingRow = this.dbManager.read((db) => {
-      return db
-        .prepare("SELECT * FROM blobs WHERE sha256 = ?")
-        .get(sha256) as unknown as BlobRow | undefined;
-    });
+    return this.withBlobLock(sha256, async () => {
+      const existingRow = this.dbManager.read((db) => {
+        return db
+          .prepare("SELECT * FROM blobs WHERE sha256 = ?")
+          .get(sha256) as unknown as BlobRow | undefined;
+      });
 
-    const requestedCompression =
-      options.compression ??
-      resolveAutoCompression(uncompressedBytes, options.mimeType);
+      const requestedCompression =
+        options.compression ??
+        resolveAutoCompression(uncompressedBytes, options.mimeType);
 
-    let needsDiskWrite = true;
-    let finalCompression: CasCompression = requestedCompression;
-    let finalSizeBytes = uncompressedBytes;
+      let needsDiskWrite = true;
+      let finalCompression: CasCompression = requestedCompression;
+      let finalSizeBytes = uncompressedBytes;
 
-    // Check if an intact blob already exists on disk.
-    const existingCompression: CasCompression =
-      existingRow?.compression ?? requestedCompression;
-    try {
-      const diskBytes = await readFile(targetPath);
-      const decoded = decompressPayload(diskBytes, existingCompression, sha256);
-      if (computeSha256(decoded) === sha256) {
-        needsDiskWrite = false;
-        finalCompression = existingCompression;
-        finalSizeBytes = diskBytes.byteLength;
-      }
-    } catch {
-      // Missing or corrupted file -> rewrite atomically below.
-      needsDiskWrite = true;
-    }
-
-    if (needsDiskWrite) {
-      const { encoded, actualCompression } = compressPayload(
-        buffer,
-        existingRow?.compression ?? requestedCompression,
-      );
-      finalCompression = actualCompression;
-      finalSizeBytes = encoded.byteLength;
-
-      const parentDir = path.dirname(targetPath);
-      await mkdir(parentDir, { recursive: true });
-
-      const tmpPath = `${targetPath}.tmp.${randomBytes(8).toString("hex")}`;
+      // Check if an intact blob already exists on disk.
+      const existingCompression: CasCompression =
+        existingRow?.compression ?? requestedCompression;
       try {
-        const fh = await open(tmpPath, "wx", 0o600);
-        try {
-          await fh.writeFile(encoded);
-          await fh.sync();
-        } finally {
-          await fh.close();
+        const diskBytes = await readFile(targetPath);
+        const decoded = decompressPayload(diskBytes, existingCompression, sha256);
+        if (computeSha256(decoded) === sha256) {
+          needsDiskWrite = false;
+          finalCompression = existingCompression;
+          finalSizeBytes = diskBytes.byteLength;
         }
-        await rename(tmpPath, targetPath);
-      } catch (err: unknown) {
-        await rm(tmpPath, { force: true }).catch(() => {});
-        throw err;
+      } catch {
+        // Missing or corrupted file -> rewrite atomically below.
+        needsDiskWrite = true;
       }
-    }
 
-    // Register metadata inside writeTx (zero disk I/O inside transaction).
-    const nowIso = new Date().toISOString();
-    const storedRow = this.dbManager.writeTx((db) => {
-      db.prepare(
-        `INSERT OR IGNORE INTO blobs (
-           sha256, size_bytes, uncompressed_bytes, mime_type, compression, last_verified_at
-         ) VALUES (?, ?, ?, ?, ?, ?)`,
-      ).run(
-        sha256,
-        finalSizeBytes,
-        uncompressedBytes,
-        options.mimeType,
-        finalCompression,
-        nowIso,
-      );
+      if (needsDiskWrite) {
+        const { encoded, actualCompression } = compressPayload(
+          buffer,
+          existingRow?.compression ?? requestedCompression,
+        );
+        finalCompression = actualCompression;
+        finalSizeBytes = encoded.byteLength;
 
-      // Cancel pending GC eligibility if the blob is being stored again.
-      db.prepare(
-        `UPDATE blobs
-            SET gc_eligible_at = NULL,
-                last_verified_at = ?
-          WHERE sha256 = ? AND gc_eligible_at IS NOT NULL`,
-      ).run(nowIso, sha256);
+        const parentDir = path.dirname(targetPath);
+        await mkdir(parentDir, { recursive: true });
 
-      return db
-        .prepare("SELECT * FROM blobs WHERE sha256 = ?")
-        .get(sha256) as unknown as BlobRow;
-    }, "cas:put");
+        const tmpPath = `${targetPath}.tmp.${randomBytes(8).toString("hex")}`;
+        try {
+          const fh = await open(tmpPath, "wx", 0o600);
+          try {
+            await fh.writeFile(encoded);
+            await fh.sync();
+          } finally {
+            await fh.close();
+          }
+          await rename(tmpPath, targetPath);
+        } catch (err: unknown) {
+          await rm(tmpPath, { force: true }).catch(() => {});
+          throw err;
+        }
+      }
 
-    return mapBlobRow(storedRow);
+      // Register metadata inside writeTx (zero disk I/O inside transaction).
+      const nowIso = new Date().toISOString();
+      const storedRow = this.dbManager.writeTx((db) => {
+        db.prepare(
+          `INSERT OR IGNORE INTO blobs (
+             sha256, size_bytes, uncompressed_bytes, mime_type, compression, last_verified_at
+           ) VALUES (?, ?, ?, ?, ?, ?)`,
+        ).run(
+          sha256,
+          finalSizeBytes,
+          uncompressedBytes,
+          options.mimeType,
+          finalCompression,
+          nowIso,
+        );
+
+        // Cancel pending GC eligibility if the blob is being stored again.
+        db.prepare(
+          `UPDATE blobs
+              SET gc_eligible_at = NULL,
+                  last_verified_at = ?
+            WHERE sha256 = ? AND gc_eligible_at IS NOT NULL`,
+        ).run(nowIso, sha256);
+
+        return db
+          .prepare("SELECT * FROM blobs WHERE sha256 = ?")
+          .get(sha256) as unknown as BlobRow;
+      }, "cas:put");
+
+      return mapBlobRow(storedRow);
+    });
   }
 
   /**
@@ -470,8 +496,8 @@ export class CasBlobStore {
       return { sweptCount: 0, sweptSha256s: [] };
     }
 
-    const sweptSha256s = this.dbManager.writeTx((db) => {
-      const candidates = db
+    const candidates = this.dbManager.read((db) => {
+      return db
         .prepare(
           `SELECT sha256
              FROM blobs
@@ -482,24 +508,33 @@ export class CasBlobStore {
             LIMIT ?`,
         )
         .all(nowIso, limit) as Array<{ sha256: string }>;
+    });
 
-      const deleteStmt = db.prepare("DELETE FROM blobs WHERE sha256 = ?");
-      const deleted: string[] = [];
+    const sweptSha256s: string[] = [];
 
-      for (const row of candidates) {
-        const res = deleteStmt.run(row.sha256);
-        if (Number(res.changes) > 0) {
-          deleted.push(row.sha256);
+    for (const row of candidates) {
+      const sha256 = row.sha256;
+      await this.withBlobLock(sha256, async () => {
+        // Re-verify inside writeTx that the blob is STILL eligible and unreferenced.
+        const deleted = this.dbManager.writeTx((db) => {
+          const res = db
+            .prepare(
+              `DELETE FROM blobs
+                WHERE sha256 = ?
+                  AND gc_eligible_at IS NOT NULL
+                  AND gc_eligible_at <= ?
+                  AND sha256 NOT IN (${REFERENCED_BLOB_SUBQUERY})`,
+            )
+            .run(sha256, nowIso);
+          return Number(res.changes) > 0;
+        }, "cas:gc:sweep");
+
+        if (deleted) {
+          // Unlink file outside writeTx while still holding the per-sha256 lock.
+          await rm(this.getBlobPath(sha256), { force: true });
+          sweptSha256s.push(sha256);
         }
-      }
-
-      return deleted;
-    }, "cas:gc:sweep");
-
-    // Unlink files outside writeTx.
-    for (const sha256 of sweptSha256s) {
-      const blobPath = this.getBlobPath(sha256);
-      await rm(blobPath, { force: true });
+      });
     }
 
     return {
