@@ -334,4 +334,72 @@ describe("Auth, Sessions, CSRF, Token Exchange & OIDC PKCE", () => {
     const courses = coursesRes.json() as Array<{ id: string; role: string }>;
     expect(courses.some((c) => c.id === String(courseId) && c.role === "teacher")).toBe(true);
   });
+
+  it("blocks OIDC open-redirect payloads (/\\evil.com) and fails closed on malformed Authorization + valid cookie", async () => {
+    const { sanitizeOidcRedirectPath } = await import("./oidc-adapter.js");
+    expect(sanitizeOidcRedirectPath("/\\evil.com")).toBe("/");
+    expect(sanitizeOidcRedirectPath("//evil.com/path")).toBe("/");
+    expect(sanitizeOidcRedirectPath("https://evil.com")).toBe("/");
+    expect(sanitizeOidcRedirectPath("/safe\r\nHeader: injected")).toBe("/");
+    expect(sanitizeOidcRedirectPath("/courses?tab=1#top")).toBe(
+      "/courses?tab=1#top",
+    );
+
+    const { config, dir } = makeTempConfig({ devAuthEnabled: true });
+    cleanupDirs.push(dir);
+    const backend = createApp(config);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const loginRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/auth/dev-login",
+      headers: { host: "localhost" },
+      payload: { username: "cookie-user", role: "student", mode: "cookie" },
+    });
+    const { accessToken } = loginRes.json() as { accessToken: string };
+    const validCookie = `${SESSION_COOKIE_NAME}=${accessToken}`;
+
+    // Valid cookie alone works (200).
+    const okRes = await backend.app.inject({
+      method: "GET",
+      url: "/api/v2/auth/me",
+      headers: { host: "localhost", cookie: validCookie },
+    });
+    expect(okRes.statusCode).toBe(200);
+
+    // Malformed Authorization header WITH valid cookie MUST fail closed with 401!
+    const badAuth1 = await backend.app.inject({
+      method: "GET",
+      url: "/api/v2/auth/me",
+      headers: {
+        host: "localhost",
+        cookie: validCookie,
+        authorization: "Basic dXNlcjpwYXNz",
+      },
+    });
+    expect(badAuth1.statusCode).toBe(401);
+
+    const badAuth2 = await backend.app.inject({
+      method: "GET",
+      url: "/api/v2/auth/me",
+      headers: {
+        host: "localhost",
+        cookie: validCookie,
+        authorization: "Bearer ",
+      },
+    });
+    expect(badAuth2.statusCode).toBe(401);
+
+    // Lowercase "bearer <token>" is accepted per RFC 6750/9110!
+    const lowerBearer = await backend.app.inject({
+      method: "GET",
+      url: "/api/v2/auth/me",
+      headers: {
+        host: "localhost",
+        authorization: `bearer ${accessToken}`,
+      },
+    });
+    expect(lowerBearer.statusCode).toBe(200);
+  });
 });

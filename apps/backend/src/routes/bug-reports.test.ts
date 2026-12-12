@@ -280,13 +280,72 @@ describe("1-Click Bug Report MVP, PII Scrubbing, 5-s Undo & Exam Quarantine", ()
           a.topic === `exam:${examId}` && a.type === "exam.quarantine_alert",
       ),
     ).toBe(true);
+    // Finding #4: exam.quarantine_alert must NEVER be published to student-accessible course:<id>!
     expect(
       publishedAlerts.some(
         (a) =>
           a.topic === `course:${courseId}` &&
           a.type === "exam.quarantine_alert",
       ),
-    ).toBe(true);
+    ).toBe(false);
+
+    // Multi-tenant check: a teacher from School B cannot see, download, or triage School A's quarantined exam report!
+    const schoolBTeacherToken = backend.dbManager.writeTx((db) => {
+      const schoolBId = Number(
+        db
+          .prepare(
+            "INSERT INTO schools (slug, name, short_code) VALUES ('school-b', 'School B', 'SCB')",
+          )
+          .run().lastInsertRowid,
+      );
+      const userBId = Number(
+        db
+          .prepare(
+            "INSERT INTO users (school_id, username, display_name, school_role) VALUES (?, 'teacher.b', 'Teacher B', 'teacher')",
+          )
+          .run(schoolBId).lastInsertRowid,
+      );
+      return backend.sessionService.createSession({
+        userId: userBId,
+        authMethod: "password",
+      }).accessToken;
+    });
+
+    const schoolBClusters = await backend.app.inject({
+      method: "GET",
+      url: "/api/v2/cockpit/bug-clusters",
+      headers: {
+        host: "localhost",
+        authorization: `Bearer ${schoolBTeacherToken}`,
+      },
+    });
+    expect(schoolBClusters.statusCode).toBe(200);
+    expect(
+      (schoolBClusters.json() as Array<{ clusterId: string }>).some(
+        (c) => c.clusterId === created.clusterId,
+      ),
+    ).toBe(false);
+
+    const schoolBBundle = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/cockpit/bug-reports/${created.publicId}/bundle`,
+      headers: {
+        host: "localhost",
+        authorization: `Bearer ${schoolBTeacherToken}`,
+      },
+    });
+    expect(schoolBBundle.statusCode).toBe(403);
+
+    const schoolBTriage = await backend.app.inject({
+      method: "PATCH",
+      url: `/api/v2/cockpit/bug-clusters/${created.clusterId}/triage`,
+      headers: {
+        host: "localhost",
+        authorization: `Bearer ${schoolBTeacherToken}`,
+      },
+      payload: { status: "wontfix" },
+    });
+    expect(schoolBTriage.statusCode).toBe(403);
 
     // Attempting to approve the quarantined cluster for Agent API -> blocked by SQLite trigger (409)!
     const approveRes = await backend.app.inject({
@@ -303,5 +362,132 @@ describe("1-Click Bug Report MVP, PII Scrubbing, 5-s Undo & Exam Quarantine", ()
     });
     expect(approveRes.statusCode).toBe(409);
     expect(approveRes.json().code).toBe("exam_quarantine_blocked");
+  });
+
+  it("prevents ReDoS on 120 KB pathological email input, scrubs nested PII in env & reproBundle, and handles atomic double-undo", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    // Finding #5: Linear-time ReDoS check on 120 KB pathological input (< 100 ms).
+    const { scrubPiiText } = await import("./bug-reports.js");
+    const pathological = `${"a".repeat(120_000)}@`;
+    const startMs = performance.now();
+    const scrubbed = scrubPiiText(pathological);
+    const elapsedMs = performance.now() - startMs;
+    expect(elapsedMs).toBeLessThan(100);
+    expect(scrubbed.length).toBe(pathological.length);
+
+    // Create student with first_name, last_name, email in DB.
+    const schoolId = backend.sessionService.ensureDefaultSchool();
+    const studentUserId = backend.dbManager.writeTx((db) => {
+      return Number(
+        db
+          .prepare(
+            `INSERT INTO users (school_id, username, display_name, first_name, last_name, email, school_role)
+             VALUES (?, 'lena.meyer', 'Lena Meyer', 'Lena', 'Meyer', 'lena.meyer@gymnasium.de', 'student')`,
+          )
+          .run(schoolId).lastInsertRowid,
+      );
+    });
+    const studentToken = backend.sessionService.createSession({
+      userId: studentUserId,
+      authMethod: "password",
+    }).accessToken;
+
+    const teacherLogin = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/auth/dev-login",
+      headers: { host: "localhost" },
+      payload: { username: "scrub-teacher", role: "teacher" },
+    });
+    const teacherToken = (teacherLogin.json() as { accessToken: string })
+      .accessToken;
+
+    const payload = makeSampleBugPayload({
+      env: {
+        zone: "ide",
+        moduleKind: "java",
+        uiProfile: "sek2",
+        deviceKind: "web",
+        osFamily: "macOS-LENA",
+        browserFamily: "Safari for Meyer",
+        viewportWidth: 1280,
+        viewportHeight: 800,
+        appBuildSha: "abc1234",
+      },
+      reproBundle: {
+        schemaVersion: 1,
+        moduleKind: "java",
+        files: [{ path: "Main.java", content: "// Hi LENA MEYER" }],
+        diagnostics: [
+          {
+            id: "d1",
+            severity: "error",
+            code: "ERR",
+            messageDe: "Fehler bei lena",
+            targetRef: {
+              kind: "text_range",
+              filePath: "meyer/Main.java",
+              startLine: 1,
+              startCol: 1,
+              endLine: 1,
+              endCol: 2,
+            },
+          },
+        ],
+        vmTraceTail: [{ frame: "user=LENA email=lena.meyer@gymnasium.de" }],
+      },
+    });
+
+    const submitRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/bug-reports",
+      headers: { host: "localhost", authorization: `Bearer ${studentToken}` },
+      payload,
+    });
+    expect(submitRes.statusCode).toBe(201);
+    const created = submitRes.json() as {
+      publicId: string;
+      undoToken: string;
+    };
+
+    // Verify env_summary_json in SQLite was scrubbed!
+    const envRow = backend.dbManager.read((db) => {
+      return db
+        .prepare("SELECT env_summary_json FROM bug_reports WHERE public_id = ?")
+        .get(created.publicId) as { env_summary_json: string };
+    });
+    expect(envRow.env_summary_json.toLowerCase()).not.toContain("meyer");
+    expect(envRow.env_summary_json.toLowerCase()).not.toContain("lena");
+
+    // Verify nested reproBundle fields (targetRef.filePath, vmTraceTail) were scrubbed!
+    const bundleRes = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/cockpit/bug-reports/${created.publicId}/bundle`,
+      headers: { host: "localhost", authorization: `Bearer ${teacherToken}` },
+    });
+    expect(bundleRes.statusCode).toBe(200);
+    const bundleStr = JSON.stringify(bundleRes.json()).toLowerCase();
+    expect(bundleStr).not.toContain("lena");
+    expect(bundleStr).not.toContain("meyer");
+    expect(bundleStr).not.toContain("gymnasium.de");
+
+    // Finding #6: Atomic double-undo race — exactly ONE succeeds (204), the other returns 410!
+    const [u1, u2] = await Promise.all([
+      backend.app.inject({
+        method: "DELETE",
+        url: `/api/v2/bug-reports/${created.publicId}/undo?undoToken=${encodeURIComponent(created.undoToken)}`,
+        headers: { host: "localhost", authorization: `Bearer ${studentToken}` },
+      }),
+      backend.app.inject({
+        method: "DELETE",
+        url: `/api/v2/bug-reports/${created.publicId}/undo?undoToken=${encodeURIComponent(created.undoToken)}`,
+        headers: { host: "localhost", authorization: `Bearer ${studentToken}` },
+      }),
+    ]);
+    const codes = [u1.statusCode, u2.statusCode].sort((a, b) => a - b);
+    expect(codes).toEqual([204, 410]);
   });
 });

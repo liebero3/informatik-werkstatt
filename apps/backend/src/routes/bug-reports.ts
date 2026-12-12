@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { Type, type Static } from "typebox";
+import { Type } from "typebox";
 import type { FastifyInstance } from "fastify";
 import {
   ApiErrorSchema,
@@ -14,6 +14,7 @@ import {
   type BugClusterSummary,
   type BugQuarantineState,
   type CreateBugReportRequest,
+  type EnvSummary,
   type ModuleKind,
   type OracleVerdict,
   type ReproBundleV1,
@@ -27,16 +28,45 @@ import { sha256Hex } from "../auth/session-service.js";
 
 const UNDO_TTL_MS = 5_000;
 
-// Strictly linear-time regexes for defense-in-depth server-side PII scrubbing.
-const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+// Strictly linear-time bounded regexes (zero quadratic ReDoS) for defense-in-depth PII scrubbing.
+const EMAIL_RE =
+  /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.)+[A-Za-z]{2,63}\b/g;
 const OIDE_TOKEN_RE = /\b(?:oides|oideb|oidea2)_[A-Za-z0-9_-]{8,}\b/g;
 const BEARER_HEADER_RE = /Bearer\s+[A-Za-z0-9._~+/-]+=*/gi;
 const IPV4_RE = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
 const HOME_PATH_RE = /(?:\/home\/|\/Users\/|C:\\Users\\)[A-Za-z0-9._-]+/g;
 
+function escapeRegexLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function buildUserPiiRegex(extraTokens: readonly string[]): RegExp | null {
+  const dedup = new Map<string, string>();
+  for (const raw of extraTokens) {
+    const trimmed = raw.trim();
+    if (trimmed.length >= 3) {
+      const lower = trimmed.toLowerCase();
+      if (!dedup.has(lower)) {
+        dedup.set(lower, trimmed);
+      }
+    }
+  }
+  if (dedup.size === 0) {
+    return null;
+  }
+  // Longest-first single-pass alternation skipping already-redacted placeholders.
+  const sorted = [...dedup.values()].sort((a, b) => b.length - a.length);
+  const alternation = sorted.map(escapeRegexLiteral).join("|");
+  return new RegExp(
+    `(\\[REDACTED_[A-Z_]+\\])|(?<![\\p{L}\\p{N}_])(?:${alternation})(?![\\p{L}\\p{N}_])`,
+    "giu",
+  );
+}
+
 export function scrubPiiText(
   input: string,
   extraTokens: readonly string[] = [],
+  precompiledUserRe?: RegExp | null,
 ): string {
   let out = input
     .replace(OIDE_TOKEN_RE, "[REDACTED_TOKEN]")
@@ -45,42 +75,40 @@ export function scrubPiiText(
     .replace(IPV4_RE, "[REDACTED_IP]")
     .replace(HOME_PATH_RE, "[REDACTED_HOME]");
 
-  for (const token of extraTokens) {
-    const trimmed = token.trim();
-    if (trimmed.length >= 3) {
-      out = out.split(trimmed).join("[REDACTED_USER]");
-    }
+  const userRe =
+    precompiledUserRe !== undefined
+      ? precompiledUserRe
+      : buildUserPiiRegex(extraTokens);
+
+  if (userRe !== null) {
+    userRe.lastIndex = 0;
+    out = out.replace(userRe, (match, placeholder: string | undefined) =>
+      placeholder !== undefined ? match : "[REDACTED_USER]",
+    );
   }
+
   return out;
 }
 
-function scrubReproBundle(
-  bundle: ReproBundleV1,
+function scrubDeepValue<T>(
+  value: T,
   extraTokens: readonly string[],
-): ReproBundleV1 {
-  return {
-    ...bundle,
-    files: bundle.files.map((f) => ({
-      path: scrubPiiText(f.path, extraTokens),
-      content: scrubPiiText(f.content, extraTokens),
-    })),
-    diagnostics: bundle.diagnostics.map((d) => ({
-      ...d,
-      messageDe: scrubPiiText(d.messageDe, extraTokens),
-      ...(d.explanationDe !== undefined
-        ? { explanationDe: scrubPiiText(d.explanationDe, extraTokens) }
-        : {}),
-      ...(d.hintDe !== undefined
-        ? { hintDe: scrubPiiText(d.hintDe, extraTokens) }
-        : {}),
-    })),
-    ...(bundle.stdinLog !== undefined
-      ? { stdinLog: scrubPiiText(bundle.stdinLog, extraTokens) }
-      : {}),
-    ...(bundle.errorStack !== undefined
-      ? { errorStack: scrubPiiText(bundle.errorStack, extraTokens) }
-      : {}),
-  };
+  userRe: RegExp | null,
+): T {
+  if (typeof value === "string") {
+    return scrubPiiText(value, extraTokens, userRe) as T;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => scrubDeepValue(item, extraTokens, userRe)) as T;
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = scrubDeepValue(v, extraTokens, userRe);
+    }
+    return out as T;
+  }
+  return value;
 }
 
 function deriveFingerprintKind(
@@ -103,6 +131,7 @@ function deriveFingerprintKind(
 function computeStructuralFingerprint(
   req: CreateBugReportRequest,
   scrubbedBundle: ReproBundleV1,
+  scrubbedSummary: string | undefined,
   quarantinePrefix: string | null,
 ): string {
   let detail = "";
@@ -113,13 +142,12 @@ function computeStructuralFingerprint(
     scrubbedBundle.errorStack.trim().length > 0
   ) {
     const firstLine = scrubbedBundle.errorStack.split("\n")[0]?.trim() ?? "";
-    // Normalize line/column numbers to keep structural clusters stable.
     detail = firstLine.replace(/:\d+:\d+/g, ":L:C");
   } else if (scrubbedBundle.diagnostics.length > 0) {
     const firstDiag = scrubbedBundle.diagnostics[0]!;
     detail = firstDiag.code || firstDiag.messageDe.slice(0, 80);
   } else {
-    detail = req.summary?.slice(0, 80) ?? "generic";
+    detail = scrubbedSummary?.slice(0, 80) ?? "generic";
   }
 
   const parts = [
@@ -202,12 +230,54 @@ export function registerBugReportRoutes(
       const principal = request.authContext!.principal;
       const userId = Number.parseInt(principal.userId, 10);
 
-      // Defense-in-depth server-side PII scrubbing (never store principal info in bug_reports!).
-      const extraRedactions = [principal.username, principal.displayName];
-      const scrubbedBundle = scrubReproBundle(body.reproBundle, extraRedactions);
+      // Load all user PII identifiers for thorough scrubbing (NEVER stored in bug_reports!).
+      const userPiiRow = dbManager.read((db) => {
+        return db
+          .prepare(
+            "SELECT username, display_name, first_name, last_name, email FROM users WHERE id = ?",
+          )
+          .get(userId) as
+          | {
+              username: string;
+              display_name: string;
+              first_name: string;
+              last_name: string;
+              email: string | null;
+            }
+          | undefined;
+      });
+
+      const extraRedactions: string[] = [
+        principal.username,
+        principal.displayName,
+      ];
+      if (userPiiRow !== undefined) {
+        extraRedactions.push(
+          userPiiRow.username,
+          userPiiRow.display_name,
+          userPiiRow.first_name,
+          userPiiRow.last_name,
+        );
+        if (userPiiRow.email !== null) {
+          extraRedactions.push(userPiiRow.email);
+        }
+      }
+      const userRe = buildUserPiiRegex(extraRedactions);
+
+      // Recursively scrub ALL string values inside BOTH reproBundle AND env!
+      const scrubbedBundle: ReproBundleV1 = scrubDeepValue(
+        body.reproBundle,
+        extraRedactions,
+        userRe,
+      );
+      const scrubbedEnv: EnvSummary = scrubDeepValue(
+        body.env,
+        extraRedactions,
+        userRe,
+      );
       const scrubbedSummary =
         body.summary !== undefined
-          ? scrubPiiText(body.summary, extraRedactions)
+          ? scrubPiiText(body.summary, extraRedactions, userRe)
           : undefined;
 
       // Determine exam quarantine status from session lock or active writing attempt.
@@ -217,13 +287,12 @@ export function registerBugReportRoutes(
           if (attemptId !== null) {
             const row = db
               .prepare(
-                `SELECT ea.id AS attempt_id, ea.exam_id, e.course_id
+                `SELECT ea.id AS attempt_id, ea.exam_id
                    FROM exam_attempts ea
-                   JOIN exams e ON e.id = ea.exam_id
                   WHERE ea.id = ?`,
               )
               .get(attemptId) as
-              | { attempt_id: number; exam_id: number; course_id: number }
+              | { attempt_id: number; exam_id: number }
               | undefined;
             if (row !== undefined) {
               return row;
@@ -232,15 +301,14 @@ export function registerBugReportRoutes(
         }
         return db
           .prepare(
-            `SELECT ea.id AS attempt_id, ea.exam_id, e.course_id
+            `SELECT ea.id AS attempt_id, ea.exam_id
                FROM exam_attempts ea
-               JOIN exams e ON e.id = ea.exam_id
               WHERE ea.user_id = ? AND ea.state = 'writing'
               ORDER BY ea.id DESC
               LIMIT 1`,
           )
           .get(userId) as
-          | { attempt_id: number; exam_id: number; course_id: number }
+          | { attempt_id: number; exam_id: number }
           | undefined;
       });
 
@@ -259,6 +327,7 @@ export function registerBugReportRoutes(
       const fingerprintHash = computeStructuralFingerprint(
         body,
         scrubbedBundle,
+        scrubbedSummary,
         quarantinePrefix,
       );
       const fingerprintKind = deriveFingerprintKind(body.category);
@@ -274,8 +343,8 @@ export function registerBugReportRoutes(
       const codeAttached = scrubbedBundle.files.length > 0 ? 1 : 0;
       const codeLoc = countLoc(scrubbedBundle);
       const appBuildSha =
-        body.env.appBuildSha.trim().length > 0
-          ? body.env.appBuildSha
+        scrubbedEnv.appBuildSha.trim().length > 0
+          ? scrubbedEnv.appBuildSha
           : config.appBuildSha;
       const clusterTitle =
         scrubbedSummary !== undefined && scrubbedSummary.trim().length > 0
@@ -347,7 +416,7 @@ export function registerBugReportRoutes(
             quarantineState,
             examId,
             appBuildSha,
-            JSON.stringify(body.env),
+            JSON.stringify(scrubbedEnv),
             casBlob.sha256,
             casBlob.uncompressedBytes,
             codeAttached,
@@ -373,17 +442,16 @@ export function registerBugReportRoutes(
         return { publicId, clusterId, reportId };
       }, "bug-reports:create");
 
-      // Emit immediate proctor SSE alert for exam-quarantined bug reports.
+      // Emit immediate proctor SSE alert ONLY to staff-exclusive exam:<id> topic
+      // (NEVER to student-subscribable course:<id>!).
       if (isQuarantined && activeExamInfo !== undefined) {
-        const alertEvent = {
-          type: "exam.quarantine_alert" as const,
+        broker.publish(`exam:${activeExamInfo.exam_id}`, {
+          type: "exam.quarantine_alert",
           examId: String(activeExamInfo.exam_id),
           examAttemptId: String(activeExamInfo.attempt_id),
           bugPublicId: inserted.publicId,
           category: body.category,
-        };
-        broker.publish(`exam:${activeExamInfo.exam_id}`, alertEvent);
-        broker.publish(`course:${activeExamInfo.course_id}`, alertEvent);
+        });
       }
 
       return reply.code(201).send({
@@ -396,7 +464,7 @@ export function registerBugReportRoutes(
     },
   );
 
-  // DELETE /api/v2/bug-reports/:publicId/undo — 5-second undo window
+  // DELETE /api/v2/bug-reports/:publicId/undo — Atomic 5-second undo window
   app.delete(
     `${OIDE_API_PREFIX}/bug-reports/:publicId/undo`,
     {
@@ -435,25 +503,27 @@ export function registerBugReportRoutes(
       const nowIso = new Date().toISOString();
 
       const undone = dbManager.writeTx((db) => {
-        const tokenRow = db
+        // Atomic single-use claim BEFORE any deletion.
+        const claimRes = db
           .prepare(
-            `SELECT payload_json, expires_at, consumed_at
-               FROM ephemeral_tokens
-              WHERE token_key = ? AND purpose = 'bug_undo'`,
+            `UPDATE ephemeral_tokens
+                SET consumed_at = ?
+              WHERE token_key = ?
+                AND purpose = 'bug_undo'
+                AND consumed_at IS NULL
+                AND expires_at > ?
+                AND json_extract(payload_json, '$.publicId') = ?`,
           )
-          .get(tokenKey) as
-          | {
-              payload_json: string;
-              expires_at: string;
-              consumed_at: string | null;
-            }
-          | undefined;
+          .run(nowIso, tokenKey, nowIso, params.publicId);
 
-        if (
-          tokenRow === undefined ||
-          tokenRow.consumed_at !== null ||
-          tokenRow.expires_at <= nowIso
-        ) {
+        if (Number(claimRes.changes) !== 1) {
+          return false;
+        }
+
+        const tokenRow = db
+          .prepare("SELECT payload_json FROM ephemeral_tokens WHERE token_key = ?")
+          .get(tokenKey) as { payload_json: string } | undefined;
+        if (tokenRow === undefined) {
           return false;
         }
 
@@ -465,10 +535,6 @@ export function registerBugReportRoutes(
         if (payload.publicId !== params.publicId || payload.reportId === undefined) {
           return false;
         }
-
-        db.prepare(
-          "UPDATE ephemeral_tokens SET consumed_at = ? WHERE token_key = ?",
-        ).run(nowIso, tokenKey);
 
         db.prepare("DELETE FROM bug_reports WHERE id = ?").run(payload.reportId);
 
@@ -508,7 +574,7 @@ export function registerBugReportRoutes(
     },
   );
 
-  // GET /api/v2/cockpit/bug-clusters — Teacher Cockpit Triage list
+  // GET /api/v2/cockpit/bug-clusters — Teacher Cockpit Triage list (school-scoped for exam quarantine)
   app.get(
     `${OIDE_API_PREFIX}/cockpit/bug-clusters`,
     {
@@ -525,7 +591,11 @@ export function registerBugReportRoutes(
         },
       },
     },
-    async (_request, reply) => {
+    async (request, reply) => {
+      const principal = request.authContext!.principal;
+      const isSysAdmin = principal.schoolRole === "system_admin";
+      const principalSchoolId = Number.parseInt(principal.schoolId, 10);
+
       const rows = dbManager.read((db) => {
         return db
           .prepare(
@@ -543,9 +613,18 @@ export function registerBugReportRoutes(
                     EXISTS(SELECT 1 FROM bug_reports r
                             WHERE r.cluster_id = c.id AND r.quarantine_state = 'released') AS has_released
                FROM bug_clusters c
+              WHERE (? = 1)
+                 OR NOT EXISTS (
+                      SELECT 1
+                        FROM bug_reports r
+                        JOIN exams e ON e.id = r.exam_id
+                       WHERE r.cluster_id = c.id
+                         AND r.quarantine_state = 'exam_quarantine'
+                         AND e.school_id != ?
+                    )
               ORDER BY c.updated_at DESC, c.id DESC`,
           )
-          .all() as unknown as BugClusterRow[];
+          .all(isSysAdmin ? 1 : 0, principalSchoolId) as unknown as BugClusterRow[];
       });
 
       const summaries: BugClusterSummary[] = rows
@@ -594,24 +673,51 @@ export function registerBugReportRoutes(
       schema: {
         response: {
           200: ReproBundleV1Schema,
+          403: ApiErrorSchema,
           404: ApiErrorSchema,
         },
       },
     },
     async (request, reply) => {
       const params = request.params as { publicId: string };
+      const principal = request.authContext!.principal;
+      const isSysAdmin = principal.schoolRole === "system_admin";
+      const principalSchoolId = Number.parseInt(principal.schoolId, 10);
+
       const row = dbManager.read((db) => {
         return db
           .prepare(
-            "SELECT bundle_blob_sha256 FROM bug_reports WHERE public_id = ?",
+            `SELECT r.bundle_blob_sha256, r.quarantine_state, e.school_id AS exam_school_id
+               FROM bug_reports r
+               LEFT JOIN exams e ON e.id = r.exam_id
+              WHERE r.public_id = ?`,
           )
-          .get(params.publicId) as { bundle_blob_sha256: string } | undefined;
+          .get(params.publicId) as
+          | {
+              bundle_blob_sha256: string;
+              quarantine_state: BugQuarantineState;
+              exam_school_id: number | null;
+            }
+          | undefined;
       });
 
       if (row === undefined) {
         return reply.code(404).send({
           code: "bug_report_not_found",
           message: "Bug report not found",
+        });
+      }
+
+      if (
+        !isSysAdmin &&
+        row.quarantine_state === "exam_quarantine" &&
+        row.exam_school_id !== null &&
+        row.exam_school_id !== principalSchoolId
+      ) {
+        return reply.code(403).send({
+          code: "forbidden",
+          message:
+            "Not authorized to access exam-quarantined bug reports from another school",
         });
       }
 
@@ -656,6 +762,37 @@ export function registerBugReportRoutes(
           code: "invalid_duplicate_cluster_id",
           message: "Invalid duplicateOfClusterId",
         });
+      }
+
+      const principal = request.authContext!.principal;
+      const isSysAdmin = principal.schoolRole === "system_admin";
+      const principalSchoolId = Number.parseInt(principal.schoolId, 10);
+
+      // Multi-tenant exam quarantine check before mutating cluster.
+      if (!isSysAdmin) {
+        const crossSchoolQuarantine = dbManager.read((db) => {
+          const row = db
+            .prepare(
+              `SELECT 1 AS blocked
+                 FROM bug_reports r
+                 JOIN exams e ON e.id = r.exam_id
+                WHERE r.cluster_id = ?
+                  AND r.quarantine_state = 'exam_quarantine'
+                  AND e.school_id != ?
+                LIMIT 1`,
+            )
+            .get(clusterId, principalSchoolId) as
+            | { blocked: number }
+            | undefined;
+          return row !== undefined;
+        });
+        if (crossSchoolQuarantine) {
+          return reply.code(403).send({
+            code: "forbidden",
+            message:
+              "Not authorized to triage exam-quarantined bug clusters from another school",
+          });
+        }
       }
 
       try {

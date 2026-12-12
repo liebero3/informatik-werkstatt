@@ -286,6 +286,78 @@ describe("fetch-SSE 2.0 RealtimeBroker & Topic Firewall", () => {
       streamTopic: string;
     };
 
+    // Finding #1: streamTopic MUST be a public non-secret ID and NEVER contain oideb_!
+    expect(beamer.token.startsWith("oideb_")).toBe(true);
+    expect(beamer.streamTopic.startsWith("beamer:")).toBe(true);
+    expect(beamer.streamTopic).not.toContain("oideb_");
+    expect(beamer.streamTopic).not.toContain(beamer.token);
+
+    // Finding #1: Raw secret tokens in SSE topics are rejected with 400!
+    const secretTopicRes = await fetch(
+      `${address}/api/v2/realtime/stream?topics=${encodeURIComponent(`beamer:${beamer.token}`)}`,
+      { headers: { authorization: `Bearer ${beamer.token}` } },
+    );
+    expect(secretTopicRes.status).toBe(400);
+
+    // Finding #4: Case-insensitive token query parameter rejected with 400!
+    const upperTokenQuery = await fetch(
+      `${address}/api/v2/realtime/stream?topics=${encodeURIComponent(beamer.streamTopic)}&Token=leaked`,
+      { headers: { authorization: `Bearer ${beamer.token}` } },
+    );
+    expect(upperTokenQuery.status).toBe(400);
+
+    // Finding #4: Suffix-smuggled numeric topic ID rejected with 403!
+    const suffixTopic = await fetch(
+      `${address}/api/v2/realtime/stream?topics=${encodeURIComponent("workspace:1_foo")}`,
+      { headers: { authorization: `Bearer ${teacherToken}` } },
+    );
+    expect(suffixTopic.status).toBe(403);
+
+    // Finding #4: Student CANNOT subscribe to exam:<id> proctor feed (403)!
+    const studentLogin = await fetch(`${address}/api/v2/auth/dev-login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ username: "exam-sse-student", role: "student" }),
+    });
+    const studentBody = (await studentLogin.json()) as {
+      accessToken: string;
+      principal: { userId: string };
+    };
+    const examId = backend.dbManager.writeTx((db) => {
+      const schoolId = backend.sessionService.ensureDefaultSchool();
+      const eid = Number(
+        db
+          .prepare(
+            "INSERT INTO exams (school_id, course_id, title, kind, state, duration_minutes) VALUES (?, ?, 'SSE Exam', 'java', 'running', 60)",
+          )
+          .run(schoolId, Number(course.id)).lastInsertRowid,
+      );
+      db.prepare(
+        "INSERT INTO exam_attempts (exam_id, user_id, state) VALUES (?, ?, 'writing')",
+      ).run(eid, Number(studentBody.principal.userId));
+      return eid;
+    });
+    const studentExamSse = await fetch(
+      `${address}/api/v2/realtime/stream?topics=${encodeURIComponent(`exam:${examId}`)}`,
+      { headers: { authorization: `Bearer ${studentBody.accessToken}` } },
+    );
+    expect(studentExamSse.status).toBe(403);
+
+    // Finding #4: Unrelated teacher NOT in course cannot subscribe to its beamer:<id> topic (403)!
+    const otherTeacherLogin = await fetch(`${address}/api/v2/auth/dev-login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ username: "other-teacher", role: "teacher" }),
+    });
+    const otherTeacherToken = (
+      (await otherTeacherLogin.json()) as { accessToken: string }
+    ).accessToken;
+    const otherTeacherBeamerSse = await fetch(
+      `${address}/api/v2/realtime/stream?topics=${encodeURIComponent(beamer.streamTopic)}`,
+      { headers: { authorization: `Bearer ${otherTeacherToken}` } },
+    );
+    expect(otherTeacherBeamerSse.status).toBe(403);
+
     // Beamer token trying to subscribe to user:* -> 403!
     const forbiddenUser = await fetch(
       `${address}/api/v2/realtime/stream?topics=${encodeURIComponent(`user:${teacher.userId}`)}`,
@@ -295,19 +367,19 @@ describe("fetch-SSE 2.0 RealtimeBroker & Topic Firewall", () => {
 
     // Beamer token trying to subscribe to exam:* -> 403!
     const forbiddenExam = await fetch(
-      `${address}/api/v2/realtime/stream?topics=${encodeURIComponent("exam:1")}`,
+      `${address}/api/v2/realtime/stream?topics=${encodeURIComponent(`exam:${examId}`)}`,
       { headers: { authorization: `Bearer ${beamer.token}` } },
     );
     expect(forbiddenExam.status).toBe(403);
 
     // Beamer token trying to subscribe to a different beamer:* topic -> 403!
     const forbiddenOtherBeamer = await fetch(
-      `${address}/api/v2/realtime/stream?topics=${encodeURIComponent("beamer:oideb_someone_else")}`,
+      `${address}/api/v2/realtime/stream?topics=${encodeURIComponent("beamer:0000000000000000deadbeef")}`,
       { headers: { authorization: `Bearer ${beamer.token}` } },
     );
     expect(forbiddenOtherBeamer.status).toBe(403);
 
-    // Beamer token subscribing to its OWN beamer:<token> topic -> 200!
+    // Beamer token subscribing to its OWN public beamer:<sessionId> topic -> 200!
     const abort = new AbortController();
     const allowedRes = await fetch(
       `${address}/api/v2/realtime/stream?topics=${encodeURIComponent(beamer.streamTopic)}`,

@@ -156,7 +156,7 @@ export function createApp(
     sessionService,
     ...(oidcAdapter !== undefined ? { oidcAdapter } : {}),
   });
-  registerRealtimeRoutes(app, { config, dbManager, broker });
+  registerRealtimeRoutes(app, { config, dbManager, sessionService, broker });
   registerWorkspaceRoutes(app, { dbManager, casStore, gitStore, broker });
   registerBugReportRoutes(app, { config, dbManager, casStore, broker });
   registerCourseRoutes(app, { dbManager, gitStore });

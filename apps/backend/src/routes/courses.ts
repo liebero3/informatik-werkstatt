@@ -66,6 +66,7 @@ interface CourseJoinRow {
 
 interface AssignmentRow {
   id: number;
+  school_id: number;
   course_id: number;
   block_slug: string;
   slug: string;
@@ -86,8 +87,47 @@ function parsePositiveIntId(raw: string): number | null {
   return Number.isSafeInteger(n) && n > 0 ? n : null;
 }
 
-function isAdminRole(role: Principal["schoolRole"]): boolean {
-  return role === "school_admin" || role === "system_admin";
+function isSystemAdmin(principal: Principal): boolean {
+  return principal.schoolRole === "system_admin";
+}
+
+function isSchoolAdminInSchool(principal: Principal, schoolId: number): boolean {
+  return (
+    principal.schoolRole === "school_admin" &&
+    Number.parseInt(principal.schoolId, 10) === schoolId
+  );
+}
+
+function canManageCourse(
+  dbManager: DatabaseManager,
+  principal: Principal,
+  courseId: number,
+  courseSchoolId: number,
+): boolean {
+  if (isSystemAdmin(principal)) {
+    return true;
+  }
+  const principalSchoolId = Number.parseInt(principal.schoolId, 10);
+  if (courseSchoolId !== principalSchoolId) {
+    return false;
+  }
+  if (principal.schoolRole === "school_admin") {
+    return true;
+  }
+  const userId = Number.parseInt(principal.userId, 10);
+  return dbManager.read((db) => {
+    const mem = db
+      .prepare(
+        "SELECT role FROM course_memberships WHERE course_id = ? AND user_id = ?",
+      )
+      .get(courseId, userId) as { role: string } | undefined;
+    return (
+      mem !== undefined &&
+      (mem.role === "teacher" ||
+        mem.role === "co_teacher" ||
+        mem.role === "substitute")
+    );
+  });
 }
 
 function mapCourseSummary(row: CourseJoinRow): CourseSummary {
@@ -186,7 +226,18 @@ export function registerCourseRoutes(
       const schoolId = Number.parseInt(principal.schoolId, 10);
 
       const rows = dbManager.read((db) => {
-        if (isAdminRole(principal.schoolRole)) {
+        if (isSystemAdmin(principal)) {
+          return db
+            .prepare(
+              `SELECT c.id, c.slug, c.title, c.school_year, c.archived_at, c.updated_at,
+                      COALESCE(cm.role, 'teacher') AS role
+                 FROM courses c
+                 LEFT JOIN course_memberships cm ON cm.course_id = c.id AND cm.user_id = ?
+                ORDER BY c.updated_at DESC, c.id DESC`,
+            )
+            .all(userId) as unknown as CourseJoinRow[];
+        }
+        if (principal.schoolRole === "school_admin") {
           return db
             .prepare(
               `SELECT c.id, c.slug, c.title, c.school_year, c.archived_at, c.updated_at,
@@ -204,10 +255,10 @@ export function registerCourseRoutes(
                     cm.role
                FROM courses c
                JOIN course_memberships cm ON cm.course_id = c.id
-              WHERE cm.user_id = ?
+              WHERE cm.user_id = ? AND c.school_id = ?
               ORDER BY c.updated_at DESC, c.id DESC`,
           )
-          .all(userId) as unknown as CourseJoinRow[];
+          .all(userId, schoolId) as unknown as CourseJoinRow[];
       });
 
       return reply.code(200).send(rows.map(mapCourseSummary));
@@ -291,6 +342,7 @@ export function registerCourseRoutes(
           200: Type.Array(AssignmentSummarySchema),
           400: ApiErrorSchema,
           403: ApiErrorSchema,
+          404: ApiErrorSchema,
         },
       },
     },
@@ -304,19 +356,34 @@ export function registerCourseRoutes(
         });
       }
 
+      const course = dbManager.read((db) => {
+        return db
+          .prepare("SELECT id, school_id FROM courses WHERE id = ?")
+          .get(courseId) as { id: number; school_id: number } | undefined;
+      });
+      if (course === undefined) {
+        return reply.code(404).send({
+          code: "course_not_found",
+          message: "Course not found",
+        });
+      }
+
       const principal = request.authContext!.principal;
       const userId = Number.parseInt(principal.userId, 10);
+      const principalSchoolId = Number.parseInt(principal.schoolId, 10);
 
       const allowed =
-        isAdminRole(principal.schoolRole) ||
-        dbManager.read((db) => {
-          const mem = db
-            .prepare(
-              "SELECT 1 AS ok FROM course_memberships WHERE course_id = ? AND user_id = ?",
-            )
-            .get(courseId, userId) as { ok: number } | undefined;
-          return mem !== undefined;
-        });
+        isSystemAdmin(principal) ||
+        isSchoolAdminInSchool(principal, course.school_id) ||
+        (course.school_id === principalSchoolId &&
+          dbManager.read((db) => {
+            const mem = db
+              .prepare(
+                "SELECT 1 AS ok FROM course_memberships WHERE course_id = ? AND user_id = ?",
+              )
+              .get(courseId, userId) as { ok: number } | undefined;
+            return mem !== undefined;
+          }));
 
       if (!allowed) {
         return reply.code(403).send({
@@ -328,7 +395,7 @@ export function registerCourseRoutes(
       const rows = dbManager.read((db) => {
         return db
           .prepare(
-            `SELECT id, course_id, block_slug, slug, title, kind, preset,
+            `SELECT id, school_id, course_id, block_slug, slug, title, kind, preset,
                     template_slug_ref, continue_from_slug, due_at, config_json
                FROM assignments
               WHERE course_id = ?
@@ -357,6 +424,7 @@ export function registerCourseRoutes(
         response: {
           201: AssignmentSummarySchema,
           400: ApiErrorSchema,
+          403: ApiErrorSchema,
           404: ApiErrorSchema,
           409: ApiErrorSchema,
         },
@@ -385,6 +453,13 @@ export function registerCourseRoutes(
         return reply.code(404).send({
           code: "course_not_found",
           message: "Course not found",
+        });
+      }
+
+      if (!canManageCourse(dbManager, principal, course.id, course.school_id)) {
+        return reply.code(403).send({
+          code: "forbidden",
+          message: "Not authorized to create assignments in this course",
         });
       }
 
@@ -420,7 +495,7 @@ export function registerCourseRoutes(
           const assignmentId = Number(res.lastInsertRowid);
           return db
             .prepare(
-              `SELECT id, course_id, block_slug, slug, title, kind, preset,
+              `SELECT id, school_id, course_id, block_slug, slug, title, kind, preset,
                       template_slug_ref, continue_from_slug, due_at, config_json
                  FROM assignments WHERE id = ?`,
             )
@@ -477,7 +552,7 @@ export function registerCourseRoutes(
       const assignment = dbManager.read((db) => {
         return db
           .prepare(
-            `SELECT id, course_id, block_slug, slug, title, kind, preset,
+            `SELECT id, school_id, course_id, block_slug, slug, title, kind, preset,
                     template_slug_ref, continue_from_slug, due_at, config_json
                FROM assignments WHERE id = ?`,
           )
@@ -491,16 +566,19 @@ export function registerCourseRoutes(
         });
       }
 
+      const principalSchoolId = Number.parseInt(principal.schoolId, 10);
       const isEnrolled =
-        isAdminRole(principal.schoolRole) ||
-        dbManager.read((db) => {
-          const mem = db
-            .prepare(
-              "SELECT 1 AS ok FROM course_memberships WHERE course_id = ? AND user_id = ?",
-            )
-            .get(assignment.course_id, userId) as { ok: number } | undefined;
-          return mem !== undefined;
-        });
+        isSystemAdmin(principal) ||
+        isSchoolAdminInSchool(principal, assignment.school_id) ||
+        (assignment.school_id === principalSchoolId &&
+          dbManager.read((db) => {
+            const mem = db
+              .prepare(
+                "SELECT 1 AS ok FROM course_memberships WHERE course_id = ? AND user_id = ?",
+              )
+              .get(assignment.course_id, userId) as { ok: number } | undefined;
+            return mem !== undefined;
+          }));
 
       if (!isEnrolled) {
         return reply.code(403).send({

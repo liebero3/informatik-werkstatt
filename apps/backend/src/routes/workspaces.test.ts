@@ -354,4 +354,125 @@ describe("Workspaces, Same-Session-OCC Save, Beamer Opt-Out & Snapshots", () => 
     );
     expect(refOid).toBe(snapBody.oid);
   });
+
+  it("blocks hidden-test IDOR (404), locked file overwrite (403), readonly workspace (423), and unauthorized course binding (403)", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const studentLogin = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/auth/dev-login",
+      headers: { host: "localhost" },
+      payload: { username: "idor-student", role: "student" },
+    });
+    const studentToken = (studentLogin.json() as { accessToken: string })
+      .accessToken;
+    const headers = { host: "localhost", authorization: `Bearer ${studentToken}` };
+
+    const createRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/workspaces",
+      headers,
+      payload: {
+        title: "Security WS",
+        moduleKind: "java",
+        files: [
+          { path: "Main.java", content: "class Main {}" },
+          { path: "HiddenTest.java", content: "SECRET_TEST_ORACLE_KEY_999" },
+          { path: "Locked.java", content: "LOCKED_TEMPLATE_CONTENT" },
+        ],
+      },
+    });
+    expect(createRes.statusCode).toBe(201);
+    const ws = createRes.json() as {
+      id: string;
+      files: Array<{ id: string; path: string }>;
+    };
+    const hiddenFile = ws.files.find((f) => f.path === "HiddenTest.java")!;
+    const lockedFile = ws.files.find((f) => f.path === "Locked.java")!;
+    const mainFile = ws.files.find((f) => f.path === "Main.java")!;
+
+    backend.dbManager.writeTx((db) => {
+      db.prepare("UPDATE workspace_files SET is_hidden_test = 1 WHERE id = ?").run(
+        Number(hiddenFile.id),
+      );
+      db.prepare("UPDATE workspace_files SET is_locked = 1 WHERE id = ?").run(
+        Number(lockedFile.id),
+      );
+    });
+
+    // Student attempting to probe hidden test via PUT with wrong expectedVersion -> 404, zero content leak!
+    const hiddenRes = await backend.app.inject({
+      method: "PUT",
+      url: `/api/v2/workspaces/${ws.id}/files/${hiddenFile.id}`,
+      headers,
+      payload: {
+        content: "probe",
+        expectedVersion: 0,
+        clientSessionId: "probe",
+        clientSeq: 1,
+      },
+    });
+    expect(hiddenRes.statusCode).toBe(404);
+    expect(hiddenRes.body).not.toContain("SECRET_TEST_ORACLE_KEY_999");
+
+    // Student attempting to overwrite locked file -> 403, zero serverContent leak!
+    const lockedRes = await backend.app.inject({
+      method: "PUT",
+      url: `/api/v2/workspaces/${ws.id}/files/${lockedFile.id}`,
+      headers,
+      payload: {
+        content: "hacked",
+        expectedVersion: 0,
+        clientSessionId: "probe",
+        clientSeq: 1,
+      },
+    });
+    expect(lockedRes.statusCode).toBe(403);
+    expect(lockedRes.body).not.toContain("LOCKED_TEMPLATE_CONTENT");
+
+    // Readonly workspace -> 423!
+    backend.dbManager.writeTx((db) => {
+      db.prepare("UPDATE workspaces SET is_readonly = 1 WHERE id = ?").run(
+        Number(ws.id),
+      );
+    });
+    const readonlyRes = await backend.app.inject({
+      method: "PUT",
+      url: `/api/v2/workspaces/${ws.id}/files/${mainFile.id}`,
+      headers,
+      payload: {
+        content: "edit readonly",
+        expectedVersion: 1,
+        clientSessionId: "s1",
+        clientSeq: 1,
+      },
+    });
+    expect(readonlyRes.statusCode).toBe(423);
+
+    // POST /workspaces with courseId the student is NOT enrolled in -> 403!
+    const otherCourseId = backend.dbManager.writeTx((db) => {
+      const schoolId = backend.sessionService.ensureDefaultSchool();
+      return Number(
+        db
+          .prepare(
+            "INSERT INTO courses (school_id, slug, title, school_year) VALUES (?, '2026-27/private-c', 'Private', '2026/27')",
+          )
+          .run(schoolId).lastInsertRowid,
+      );
+    });
+    const unauthCourseWs = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/workspaces",
+      headers,
+      payload: {
+        title: "Unauthorized Course WS",
+        moduleKind: "java",
+        courseId: String(otherCourseId),
+      },
+    });
+    expect(unauthCourseWs.statusCode).toBe(403);
+  });
 });

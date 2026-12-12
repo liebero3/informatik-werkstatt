@@ -40,6 +40,28 @@ function computeCodeChallengeS256(verifier: string): string {
   return createHash("sha256").update(verifier, "ascii").digest("base64url");
 }
 
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
+
+export function sanitizeOidcRedirectPath(redirectTo: string): string {
+  if (
+    !redirectTo.startsWith("/") ||
+    redirectTo.startsWith("//") ||
+    redirectTo.includes("\\") ||
+    CONTROL_CHARS_RE.test(redirectTo)
+  ) {
+    return "/";
+  }
+  try {
+    const parsed = new URL(redirectTo, "https://oide.invalid");
+    if (parsed.origin !== "https://oide.invalid") {
+      return "/";
+    }
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return "/";
+  }
+}
+
 function buildPkceTokenKey(state: string): string {
   return `oidc_pkce:${sha256Hex(state).slice(0, 48)}`;
 }
@@ -155,10 +177,7 @@ export class OidcAdapter {
       Date.now() + PKCE_TTL_SECONDS * 1000,
     ).toISOString();
 
-    const safeRedirect =
-      redirectTo.startsWith("/") && !redirectTo.startsWith("//")
-        ? redirectTo
-        : "/";
+    const safeRedirect = sanitizeOidcRedirectPath(redirectTo);
 
     this.dbManager.writeTx((db) => {
       db.prepare(

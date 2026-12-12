@@ -7,6 +7,7 @@ import {
   OIDE_API_PREFIX,
   type BeamerWorkspaceView,
   type ModuleKind,
+  type Principal,
 } from "@oide/contracts";
 import type { DatabaseManager } from "../db/database-manager.js";
 import type { SessionService } from "../auth/session-service.js";
@@ -37,6 +38,38 @@ function parsePositiveIntId(raw: string): number | null {
   }
   const n = Number.parseInt(raw, 10);
   return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+function canManageCourse(
+  dbManager: DatabaseManager,
+  principal: Principal,
+  courseId: number,
+  courseSchoolId: number,
+): boolean {
+  if (principal.schoolRole === "system_admin") {
+    return true;
+  }
+  const principalSchoolId = Number.parseInt(principal.schoolId, 10);
+  if (courseSchoolId !== principalSchoolId) {
+    return false;
+  }
+  if (principal.schoolRole === "school_admin") {
+    return true;
+  }
+  const userId = Number.parseInt(principal.userId, 10);
+  return dbManager.read((db) => {
+    const mem = db
+      .prepare(
+        "SELECT role FROM course_memberships WHERE course_id = ? AND user_id = ?",
+      )
+      .get(courseId, userId) as { role: string } | undefined;
+    return (
+      mem !== undefined &&
+      (mem.role === "teacher" ||
+        mem.role === "co_teacher" ||
+        mem.role === "substitute")
+    );
+  });
 }
 
 /**
@@ -81,6 +114,7 @@ export function registerBeamerRoutes(
         response: {
           201: BeamerSessionCreateResponseSchema,
           400: ApiErrorSchema,
+          403: ApiErrorSchema,
           404: ApiErrorSchema,
         },
       },
@@ -119,7 +153,33 @@ export function registerBeamerRoutes(
         });
       }
 
-      const userId = Number.parseInt(request.authContext!.principal.userId, 10);
+      const principal = request.authContext!.principal;
+      if (!canManageCourse(dbManager, principal, course.id, course.school_id)) {
+        return reply.code(403).send({
+          code: "forbidden",
+          message: "Not authorized to create a beamer session for this course",
+        });
+      }
+
+      // Verify assignmentId belongs to this courseId when provided.
+      if (assignmentId !== null) {
+        const assignmentExists = dbManager.read((db) => {
+          const row = db
+            .prepare(
+              "SELECT 1 AS ok FROM assignments WHERE id = ? AND course_id = ?",
+            )
+            .get(assignmentId, course.id) as { ok: number } | undefined;
+          return row !== undefined;
+        });
+        if (!assignmentExists) {
+          return reply.code(404).send({
+            code: "assignment_not_found",
+            message: "Assignment does not belong to this course",
+          });
+        }
+      }
+
+      const userId = Number.parseInt(principal.userId, 10);
       const created = sessionService.createBeamerSession({
         courseId,
         assignmentId,
@@ -231,6 +291,21 @@ export function registerBeamerRoutes(
         });
       }
 
+      const principal = request.authContext!.principal;
+      if (
+        !canManageCourse(
+          dbManager,
+          principal,
+          beamerCtx.courseId,
+          beamerCtx.schoolId,
+        )
+      ) {
+        return reply.code(403).send({
+          code: "forbidden",
+          message: "Not authorized to stage workspaces for this beamer session",
+        });
+      }
+
       const wsId = parsePositiveIntId(body.workspaceId);
       if (wsId === null) {
         return reply.code(400).send({
@@ -264,7 +339,7 @@ export function registerBeamerRoutes(
         });
       }
 
-      const topic = `beamer:${beamerCtx.rawToken}`;
+      const topic = `beamer:${beamerCtx.beamerSessionId}`;
       const updatedAt = new Date().toISOString();
       const slotId = body.slotId ?? `slot-${ws.id}`;
       const anonymousLabel = body.anonymousLabel ?? "Lösung A";

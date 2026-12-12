@@ -28,6 +28,7 @@ export interface AuthSessionContext {
 
 export interface BeamerSessionContext {
   readonly tokenKey: string;
+  readonly beamerSessionId: string;
   readonly rawToken: string;
   readonly courseId: number;
   readonly assignmentId: number | null;
@@ -342,11 +343,33 @@ export function registerSecurityLayer(
       return;
     }
 
-    const authHeader = request.headers.authorization;
-    const bearerToken =
-      typeof authHeader === "string" && authHeader.startsWith("Bearer ")
-        ? authHeader.slice("Bearer ".length).trim()
-        : null;
+    const rawAuthHeader = request.headers.authorization;
+    const hasAuthHeader =
+      rawAuthHeader !== undefined &&
+      (Array.isArray(rawAuthHeader)
+        ? rawAuthHeader.some((v) => v.trim().length > 0)
+        : rawAuthHeader.trim().length > 0);
+
+    let bearerToken: string | null = null;
+    if (hasAuthHeader) {
+      if (Array.isArray(rawAuthHeader)) {
+        reply.code(401).send({
+          code: "unauthorized",
+          message: "Multiple Authorization headers are not allowed",
+        });
+        return reply;
+      }
+      const match = /^bearer\s+(\S+)$/i.exec(rawAuthHeader.trim());
+      if (match === null || match[1] === undefined) {
+        // Fail-closed: NEVER fall back to session cookie when Authorization header is malformed!
+        reply.code(401).send({
+          code: "unauthorized",
+          message: "Malformed Authorization header",
+        });
+        return reply;
+      }
+      bearerToken = match[1];
+    }
 
     if (policy.auth === "beamer-token") {
       if (bearerToken === null || !bearerToken.startsWith(BEAMER_TOKEN_PREFIX)) {

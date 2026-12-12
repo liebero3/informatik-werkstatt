@@ -267,5 +267,112 @@ describe("Courses, Assignments, Baseline Git Ref & Anonymous /beamer API", () =>
     });
     expect(stageOk.statusCode).toBe(200);
     expect(stageOk.json().staged).toBe(true);
+    // Finding #1: Staged topic uses public non-secret ID, never oideb_!
+    expect(stageOk.json().topic).not.toContain("oideb_");
+  });
+
+  it("enforces strict multi-tenant school_id and course_memberships isolation across courses and beamer", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    // Teacher A in School A creates Course A.
+    const teacherALogin = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/auth/dev-login",
+      headers: { host: "localhost" },
+      payload: { username: "teacher.a", role: "teacher" },
+    });
+    const teacherAToken = (teacherALogin.json() as { accessToken: string })
+      .accessToken;
+
+    const courseARes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/courses",
+      headers: { host: "localhost", authorization: `Bearer ${teacherAToken}` },
+      payload: {
+        slug: "2026-27/school-a-course",
+        title: "School A Course",
+        schoolYear: "2026/27",
+      },
+    });
+    expect(courseARes.statusCode).toBe(201);
+    const courseA = courseARes.json() as { id: string };
+
+    // Unrelated Teacher A2 in SAME School A (NOT a member of Course A).
+    const teacherA2Login = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/auth/dev-login",
+      headers: { host: "localhost" },
+      payload: { username: "teacher.a2", role: "teacher" },
+    });
+    const teacherA2Token = (teacherA2Login.json() as { accessToken: string })
+      .accessToken;
+
+    // School Admin B in DIFFERENT School B.
+    const schoolBAdminToken = backend.dbManager.writeTx((db) => {
+      const schoolBId = Number(
+        db
+          .prepare(
+            "INSERT INTO schools (slug, name, short_code) VALUES ('school-b-mt', 'School B', 'SCB')",
+          )
+          .run().lastInsertRowid,
+      );
+      const adminBId = Number(
+        db
+          .prepare(
+            "INSERT INTO users (school_id, username, display_name, school_role) VALUES (?, 'admin.b', 'Admin B', 'school_admin')",
+          )
+          .run(schoolBId).lastInsertRowid,
+      );
+      return backend.sessionService.createSession({
+        userId: adminBId,
+        authMethod: "password",
+      }).accessToken;
+    });
+
+    // Neither Teacher A2 nor School B's school_admin can create assignments in Course A (403)!
+    for (const token of [teacherA2Token, schoolBAdminToken]) {
+      const res = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${courseA.id}/assignments`,
+        headers: { host: "localhost", authorization: `Bearer ${token}` },
+        payload: {
+          slug: "q1/unauth-assign",
+          title: "Unauth",
+          moduleKind: "java",
+        },
+      });
+      expect(res.statusCode).toBe(403);
+
+      const beamerRes = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${courseA.id}/beamer-sessions`,
+        headers: { host: "localhost", authorization: `Bearer ${token}` },
+        payload: {},
+      });
+      expect(beamerRes.statusCode).toBe(403);
+    }
+
+    // Teacher A creates a valid beamer session for Course A; Teacher A2 & School Admin B CANNOT stage to it (403)!
+    const beamerA = (
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${courseA.id}/beamer-sessions`,
+        headers: { host: "localhost", authorization: `Bearer ${teacherAToken}` },
+        payload: {},
+      })
+    ).json() as { token: string };
+
+    for (const token of [teacherA2Token, schoolBAdminToken]) {
+      const stageRes = await backend.app.inject({
+        method: "POST",
+        url: "/api/v2/beamer/stage",
+        headers: { host: "localhost", authorization: `Bearer ${token}` },
+        payload: { beamerToken: beamerA.token, workspaceId: "1" },
+      });
+      expect(stageRes.statusCode).toBe(403);
+    }
   });
 });

@@ -101,6 +101,12 @@ interface WorkspaceRow {
   exam_attempt_state: string | null;
 }
 
+interface WorkspaceAuthRow {
+  owner_id: number;
+  owner_school_id: number;
+  course_id: number | null;
+}
+
 interface WorkspaceFileRow {
   id: number;
   workspace_id: number;
@@ -126,18 +132,32 @@ function parsePositiveIntId(raw: string): number | null {
   return Number.isSafeInteger(n) && n > 0 ? n : null;
 }
 
-function isAdminRole(role: Principal["schoolRole"]): boolean {
-  return role === "school_admin" || role === "system_admin";
+function isSystemAdmin(principal: Principal): boolean {
+  return principal.schoolRole === "system_admin";
+}
+
+function isSchoolAdminInSchool(principal: Principal, schoolId: number): boolean {
+  return (
+    principal.schoolRole === "school_admin" &&
+    Number.parseInt(principal.schoolId, 10) === schoolId
+  );
 }
 
 function canReadWorkspace(
   dbManager: DatabaseManager,
-  ws: { owner_id: number; course_id: number | null },
+  ws: WorkspaceAuthRow,
   principal: Principal,
 ): boolean {
   const userId = Number.parseInt(principal.userId, 10);
-  if (ws.owner_id === userId || isAdminRole(principal.schoolRole)) {
+  const principalSchoolId = Number.parseInt(principal.schoolId, 10);
+  if (ws.owner_id === userId || isSystemAdmin(principal)) {
     return true;
+  }
+  if (isSchoolAdminInSchool(principal, ws.owner_school_id)) {
+    return true;
+  }
+  if (ws.owner_school_id !== principalSchoolId) {
+    return false;
   }
   if (ws.course_id !== null) {
     return dbManager.read((db) => {
@@ -160,12 +180,19 @@ function canReadWorkspace(
 
 function canWriteWorkspace(
   dbManager: DatabaseManager,
-  ws: { owner_id: number; course_id: number | null },
+  ws: WorkspaceAuthRow,
   principal: Principal,
 ): boolean {
   const userId = Number.parseInt(principal.userId, 10);
-  if (ws.owner_id === userId || isAdminRole(principal.schoolRole)) {
+  const principalSchoolId = Number.parseInt(principal.schoolId, 10);
+  if (ws.owner_id === userId || isSystemAdmin(principal)) {
     return true;
+  }
+  if (isSchoolAdminInSchool(principal, ws.owner_school_id)) {
+    return true;
+  }
+  if (ws.owner_school_id !== principalSchoolId) {
+    return false;
   }
   if (ws.course_id !== null) {
     return dbManager.read((db) => {
@@ -177,6 +204,47 @@ function canWriteWorkspace(
       return (
         mem !== undefined &&
         (mem.role === "teacher" || mem.role === "co_teacher")
+      );
+    });
+  }
+  return false;
+}
+
+function canAccessHiddenFiles(
+  dbManager: DatabaseManager,
+  ws: WorkspaceAuthRow,
+  principal: Principal,
+): boolean {
+  if (
+    isSystemAdmin(principal) ||
+    isSchoolAdminInSchool(principal, ws.owner_school_id)
+  ) {
+    return true;
+  }
+  if (principal.schoolRole === "student") {
+    return false;
+  }
+  const principalSchoolId = Number.parseInt(principal.schoolId, 10);
+  if (ws.owner_school_id !== principalSchoolId) {
+    return false;
+  }
+  const userId = Number.parseInt(principal.userId, 10);
+  if (ws.owner_id === userId) {
+    return true;
+  }
+  if (ws.course_id !== null) {
+    return dbManager.read((db) => {
+      const mem = db
+        .prepare(
+          "SELECT role FROM course_memberships WHERE course_id = ? AND user_id = ?",
+        )
+        .get(ws.course_id, userId) as { role: string } | undefined;
+      return (
+        mem !== undefined &&
+        (mem.role === "teacher" ||
+          mem.role === "co_teacher" ||
+          mem.role === "tutor" ||
+          mem.role === "substitute")
       );
     });
   }
@@ -270,8 +338,8 @@ function broadcastBeamerOptOut(
     optedOut,
   };
   broker.publish(`workspace:${wsId}`, event);
+  // Publish ONLY to active beamer:<publicSessionId> topics (never to student-accessible course:<id>).
   if (courseId !== null) {
-    broker.publish(`course:${courseId}`, event);
     broker.publishToCourseBeamers(courseId, event);
   }
 }
@@ -304,12 +372,14 @@ export function registerWorkspaceRoutes(
           200: Type.Array(WorkspaceSummarySchema),
           400: ApiErrorSchema,
           403: ApiErrorSchema,
+          404: ApiErrorSchema,
         },
       },
     },
     async (request, reply) => {
       const principal = request.authContext!.principal;
       const userId = Number.parseInt(principal.userId, 10);
+      const principalSchoolId = Number.parseInt(principal.schoolId, 10);
       const query = (request.query ?? {}) as { courseId?: string };
 
       if (query.courseId !== undefined) {
@@ -321,24 +391,38 @@ export function registerWorkspaceRoutes(
           });
         }
 
-        const isTeacherOrAdmin =
-          isAdminRole(principal.schoolRole) ||
-          dbManager.read((db) => {
-            const mem = db
-              .prepare(
-                "SELECT role FROM course_memberships WHERE course_id = ? AND user_id = ?",
-              )
-              .get(courseId, userId) as { role: string } | undefined;
-            return (
-              mem !== undefined &&
-              (mem.role === "teacher" ||
-                mem.role === "co_teacher" ||
-                mem.role === "tutor" ||
-                mem.role === "substitute")
-            );
+        const course = dbManager.read((db) => {
+          return db
+            .prepare("SELECT id, school_id FROM courses WHERE id = ?")
+            .get(courseId) as { id: number; school_id: number } | undefined;
+        });
+        if (course === undefined) {
+          return reply.code(404).send({
+            code: "course_not_found",
+            message: "Course not found",
           });
+        }
 
-        if (!isTeacherOrAdmin) {
+        const isAuthorized =
+          isSystemAdmin(principal) ||
+          isSchoolAdminInSchool(principal, course.school_id) ||
+          (course.school_id === principalSchoolId &&
+            dbManager.read((db) => {
+              const mem = db
+                .prepare(
+                  "SELECT role FROM course_memberships WHERE course_id = ? AND user_id = ?",
+                )
+                .get(courseId, userId) as { role: string } | undefined;
+              return (
+                mem !== undefined &&
+                (mem.role === "teacher" ||
+                  mem.role === "co_teacher" ||
+                  mem.role === "tutor" ||
+                  mem.role === "substitute")
+              );
+            }));
+
+        if (!isAuthorized) {
           return reply.code(403).send({
             code: "forbidden",
             message: "Only course staff may list all course workspaces",
@@ -397,15 +481,18 @@ export function registerWorkspaceRoutes(
         response: {
           201: WorkspaceDetailSchema,
           400: ApiErrorSchema,
+          403: ApiErrorSchema,
+          404: ApiErrorSchema,
         },
       },
     },
     async (request, reply) => {
       const principal = request.authContext!.principal;
       const userId = Number.parseInt(principal.userId, 10);
+      const principalSchoolId = Number.parseInt(principal.schoolId, 10);
       const body = request.body as CreateWorkspaceRequest;
 
-      const courseId =
+      let courseId =
         body.courseId !== undefined ? parsePositiveIntId(body.courseId) : null;
       const assignmentId =
         body.assignmentId !== undefined
@@ -423,6 +510,62 @@ export function registerWorkspaceRoutes(
           code: "invalid_assignment_id",
           message: "Invalid assignmentId",
         });
+      }
+
+      // Enforce multi-tenant school_id, (courseId, assignmentId) consistency & course enrollment.
+      if (assignmentId !== null) {
+        const assignment = dbManager.read((db) => {
+          return db
+            .prepare("SELECT id, course_id, school_id FROM assignments WHERE id = ?")
+            .get(assignmentId) as
+            | { id: number; course_id: number; school_id: number }
+            | undefined;
+        });
+        if (assignment === undefined) {
+          return reply.code(404).send({
+            code: "assignment_not_found",
+            message: "Assignment not found",
+          });
+        }
+        if (courseId !== null && assignment.course_id !== courseId) {
+          return reply.code(400).send({
+            code: "course_assignment_mismatch",
+            message: "Assignment does not belong to the specified course",
+          });
+        }
+        courseId = assignment.course_id;
+      }
+
+      if (courseId !== null) {
+        const course = dbManager.read((db) => {
+          return db
+            .prepare("SELECT id, school_id FROM courses WHERE id = ?")
+            .get(courseId) as { id: number; school_id: number } | undefined;
+        });
+        if (course === undefined) {
+          return reply.code(404).send({
+            code: "course_not_found",
+            message: "Course not found",
+          });
+        }
+        const allowedInCourse =
+          isSystemAdmin(principal) ||
+          isSchoolAdminInSchool(principal, course.school_id) ||
+          (course.school_id === principalSchoolId &&
+            dbManager.read((db) => {
+              const mem = db
+                .prepare(
+                  "SELECT 1 AS ok FROM course_memberships WHERE course_id = ? AND user_id = ?",
+                )
+                .get(course.id, userId) as { ok: number } | undefined;
+              return mem !== undefined;
+            }));
+        if (!allowedInCourse) {
+          return reply.code(403).send({
+            code: "forbidden",
+            message: "Not enrolled in the specified course",
+          });
+        }
       }
 
       const initialFiles = (body.files ?? []).map((f) => ({
@@ -503,10 +646,13 @@ export function registerWorkspaceRoutes(
 
       const wsMeta = dbManager.read((db) => {
         return db
-          .prepare("SELECT owner_id, course_id FROM workspaces WHERE id = ?")
-          .get(wsId) as
-          | { owner_id: number; course_id: number | null }
-          | undefined;
+          .prepare(
+            `SELECT w.owner_id, u.school_id AS owner_school_id, w.course_id
+               FROM workspaces w
+               JOIN users u ON u.id = w.owner_id
+              WHERE w.id = ?`,
+          )
+          .get(wsId) as WorkspaceAuthRow | undefined;
       });
       if (wsMeta === undefined) {
         return reply.code(404).send({
@@ -523,7 +669,7 @@ export function registerWorkspaceRoutes(
         });
       }
 
-      const includeHidden = principal.schoolRole !== "student";
+      const includeHidden = canAccessHiddenFiles(dbManager, wsMeta, principal);
       const detail = loadWorkspaceDetail(dbManager, wsId, includeHidden)!;
       return reply.code(200).send(detail);
     },
@@ -547,7 +693,7 @@ export function registerWorkspaceRoutes(
           403: ApiErrorSchema,
           404: ApiErrorSchema,
           409: FileSaveResponseSchema,
-          423: FileSaveResponseSchema,
+          423: Type.Union([FileSaveResponseSchema, ApiErrorSchema]),
         },
       },
     },
@@ -571,13 +717,15 @@ export function registerWorkspaceRoutes(
       const contentSha256 = sha256Hex(body.content);
       const line1OptOut = checkBeamerOptOut(body.content);
 
-      // Preflight read: authorization & frozen exam check.
+      // Preflight read: authorization, hidden-test, readonly/locked & frozen exam check.
       const preflight = dbManager.read((db) => {
         const ws = db
           .prepare(
-            `SELECT w.id, w.owner_id, w.course_id, w.exam_attempt_id,
-                    w.showcase_opt_out, ea.state AS exam_attempt_state
+            `SELECT w.id, w.owner_id, u.school_id AS owner_school_id, w.course_id,
+                    w.exam_attempt_id, w.is_readonly, w.showcase_opt_out,
+                    ea.state AS exam_attempt_state
                FROM workspaces w
+               JOIN users u ON u.id = w.owner_id
                LEFT JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
               WHERE w.id = ?`,
           )
@@ -585,8 +733,10 @@ export function registerWorkspaceRoutes(
           | {
               id: number;
               owner_id: number;
+              owner_school_id: number;
               course_id: number | null;
               exam_attempt_id: number | null;
+              is_readonly: number;
               showcase_opt_out: number;
               exam_attempt_state: string | null;
             }
@@ -596,10 +746,18 @@ export function registerWorkspaceRoutes(
         }
         const file = db
           .prepare(
-            "SELECT id, version, content_sha256 FROM workspace_files WHERE id = ? AND workspace_id = ?",
+            `SELECT id, version, content_sha256, is_locked, is_hidden_test
+               FROM workspace_files
+              WHERE id = ? AND workspace_id = ?`,
           )
           .get(fileId, wsId) as
-          | { id: number; version: number; content_sha256: string }
+          | {
+              id: number;
+              version: number;
+              content_sha256: string;
+              is_locked: number;
+              is_hidden_test: number;
+            }
           | undefined;
         if (file === undefined) {
           return { status: "file_not_found" as const, ws };
@@ -626,11 +784,22 @@ export function registerWorkspaceRoutes(
         });
       }
 
-      // Frozen exam attempt: leave workspace_files untouched, store late save in CAS.
-      if (
-        preflight.ws.exam_attempt_state !== null &&
-        FROZEN_EXAM_STATES.has(preflight.ws.exam_attempt_state)
-      ) {
+      const allowHidden = canAccessHiddenFiles(dbManager, preflight.ws, principal);
+
+      // Hidden test file IDOR protection: NEVER leak existence or serverContent to students!
+      if (preflight.file.is_hidden_test === 1 && !allowHidden) {
+        return reply.code(404).send({
+          code: "file_not_found",
+          message: "Workspace file not found",
+        });
+      }
+
+      const storeExamLateSave = async (
+        fileVersion: number,
+        fileSha256: string,
+        showcaseOptOut: boolean,
+        examAttemptId: number | null,
+      ) => {
         const blob = await casStore.put(contentBuffer, {
           mimeType: "text/plain; charset=utf-8",
         });
@@ -649,22 +818,59 @@ export function registerWorkspaceRoutes(
               fileId,
               clientSessionId: body.clientSessionId,
               clientSeq: body.clientSeq,
-              examAttemptId: preflight.ws.exam_attempt_id,
+              examAttemptId,
             }),
           );
         }, "workspaces:exam-late-save");
 
         const response: FileSaveResponse = {
           outcome: "exam_late_save",
-          version: preflight.file.version,
-          contentSha256: preflight.file.content_sha256,
-          showcaseOptOut: preflight.ws.showcase_opt_out === 1,
+          version: fileVersion,
+          contentSha256: fileSha256,
+          showcaseOptOut,
         };
         return reply.code(423).send(response);
+      };
+
+      // Frozen exam attempt (preflight fast-path): leave workspace_files untouched, store late save in CAS.
+      if (
+        preflight.ws.exam_attempt_state !== null &&
+        FROZEN_EXAM_STATES.has(preflight.ws.exam_attempt_state)
+      ) {
+        return storeExamLateSave(
+          preflight.file.version,
+          preflight.file.content_sha256,
+          preflight.ws.showcase_opt_out === 1,
+          preflight.ws.exam_attempt_id,
+        );
       }
 
-      // Deterministic Same-Session-OCC inside writeTx.
+      if (preflight.ws.is_readonly === 1) {
+        return reply.code(423).send({
+          code: "workspace_readonly",
+          message: "Workspace is read-only",
+        });
+      }
+
+      if (preflight.file.is_locked === 1 && !allowHidden) {
+        return reply.code(403).send({
+          code: "file_locked",
+          message: "File is locked and cannot be overwritten",
+        });
+      }
+
+      // Deterministic Same-Session-OCC inside writeTx with atomic re-checks (eliminates TOCTOU).
       type TxResult =
+        | { readonly kind: "not_found"; readonly code: "workspace_not_found" | "file_not_found" }
+        | { readonly kind: "readonly" }
+        | { readonly kind: "locked" }
+        | {
+            readonly kind: "exam_late_save";
+            readonly fileVersion: number;
+            readonly fileSha256: string;
+            readonly showcaseOptOut: boolean;
+            readonly examAttemptId: number | null;
+          }
         | {
             readonly kind: "done";
             readonly httpStatus: 200 | 409;
@@ -684,9 +890,25 @@ export function registerWorkspaceRoutes(
       const txResult: TxResult = dbManager.writeTx((db) => {
         const ws = db
           .prepare(
-            "SELECT course_id, showcase_opt_out FROM workspaces WHERE id = ?",
+            `SELECT w.course_id, w.is_readonly, w.showcase_opt_out, w.exam_attempt_id,
+                    ea.state AS exam_attempt_state
+               FROM workspaces w
+               LEFT JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
+              WHERE w.id = ?`,
           )
-          .get(wsId) as { course_id: number | null; showcase_opt_out: number };
+          .get(wsId) as
+          | {
+              course_id: number | null;
+              is_readonly: number;
+              showcase_opt_out: number;
+              exam_attempt_id: number | null;
+              exam_attempt_state: string | null;
+            }
+          | undefined;
+
+        if (ws === undefined) {
+          return { kind: "not_found", code: "workspace_not_found" };
+        }
 
         const row = db
           .prepare(
@@ -696,7 +918,33 @@ export function registerWorkspaceRoutes(
                FROM workspace_files
               WHERE id = ? AND workspace_id = ?`,
           )
-          .get(fileId, wsId) as unknown as WorkspaceFileRow;
+          .get(fileId, wsId) as unknown as WorkspaceFileRow | undefined;
+
+        if (row === undefined || (row.is_hidden_test === 1 && !allowHidden)) {
+          return { kind: "not_found", code: "file_not_found" };
+        }
+
+        // Atomic TOCTOU re-check: exam may have been frozen between preflight and writeTx!
+        if (
+          ws.exam_attempt_state !== null &&
+          FROZEN_EXAM_STATES.has(ws.exam_attempt_state)
+        ) {
+          return {
+            kind: "exam_late_save",
+            fileVersion: row.version,
+            fileSha256: row.content_sha256,
+            showcaseOptOut: ws.showcase_opt_out === 1,
+            examAttemptId: ws.exam_attempt_id,
+          };
+        }
+
+        if (ws.is_readonly === 1) {
+          return { kind: "readonly" };
+        }
+
+        if (row.is_locked === 1 && !allowHidden) {
+          return { kind: "locked" };
+        }
 
         const currentOptOut = ws.showcase_opt_out === 1;
 
@@ -829,6 +1077,36 @@ export function registerWorkspaceRoutes(
         };
       }, "workspaces:save-file");
 
+      if (txResult.kind === "not_found") {
+        return reply.code(404).send({
+          code: txResult.code,
+          message:
+            txResult.code === "workspace_not_found"
+              ? "Workspace not found"
+              : "Workspace file not found",
+        });
+      }
+      if (txResult.kind === "readonly") {
+        return reply.code(423).send({
+          code: "workspace_readonly",
+          message: "Workspace is read-only",
+        });
+      }
+      if (txResult.kind === "locked") {
+        return reply.code(403).send({
+          code: "file_locked",
+          message: "File is locked and cannot be overwritten",
+        });
+      }
+      if (txResult.kind === "exam_late_save") {
+        return storeExamLateSave(
+          txResult.fileVersion,
+          txResult.fileSha256,
+          txResult.showcaseOptOut,
+          txResult.examAttemptId,
+        );
+      }
+
       if (txResult.kind === "conflict") {
         // Store rejected draft in CAS so 0 bytes are ever lost!
         const blob = await casStore.put(contentBuffer, {
@@ -918,10 +1196,13 @@ export function registerWorkspaceRoutes(
 
       const loaded = dbManager.read((db) => {
         const ws = db
-          .prepare("SELECT owner_id, course_id FROM workspaces WHERE id = ?")
-          .get(wsId) as
-          | { owner_id: number; course_id: number | null }
-          | undefined;
+          .prepare(
+            `SELECT w.owner_id, u.school_id AS owner_school_id, w.course_id
+               FROM workspaces w
+               JOIN users u ON u.id = w.owner_id
+              WHERE w.id = ?`,
+          )
+          .get(wsId) as WorkspaceAuthRow | undefined;
         if (ws === undefined) {
           return null;
         }
@@ -1039,10 +1320,13 @@ export function registerWorkspaceRoutes(
 
       const wsMeta = dbManager.read((db) => {
         return db
-          .prepare("SELECT owner_id, course_id FROM workspaces WHERE id = ?")
-          .get(wsId) as
-          | { owner_id: number; course_id: number | null }
-          | undefined;
+          .prepare(
+            `SELECT w.owner_id, u.school_id AS owner_school_id, w.course_id
+               FROM workspaces w
+               JOIN users u ON u.id = w.owner_id
+              WHERE w.id = ?`,
+          )
+          .get(wsId) as WorkspaceAuthRow | undefined;
       });
       if (wsMeta === undefined) {
         return reply.code(404).send({

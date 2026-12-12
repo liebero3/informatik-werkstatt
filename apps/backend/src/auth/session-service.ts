@@ -438,10 +438,13 @@ export class SessionService implements AuthAuthenticator {
   }): BeamerSessionCreateResponse {
     const rawToken = `${BEAMER_TOKEN_PREFIX}${randomBytes(24).toString("base64url")}`;
     const tokenKey = sha256Hex(rawToken);
+    // Public non-secret topic identifier — NEVER expose the raw oideb_ Bearer secret in URLs/topics.
+    const beamerSessionId = randomBytes(12).toString("hex");
     const ttlSeconds = options.ttlSeconds ?? DEFAULT_BEAMER_TTL_SECONDS;
     const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString();
 
     const payload = {
+      beamerSessionId,
       courseId: options.courseId,
       assignmentId: options.assignmentId ?? null,
       schoolId: options.schoolId,
@@ -463,7 +466,7 @@ export class SessionService implements AuthAuthenticator {
       token: rawToken,
       expiresAt,
       courseId: String(options.courseId),
-      streamTopic: `beamer:${rawToken}`,
+      streamTopic: `beamer:${beamerSessionId}`,
     };
   }
 
@@ -500,11 +503,14 @@ export class SessionService implements AuthAuthenticator {
 
     try {
       const payload = JSON.parse(row.payload_json) as {
+        beamerSessionId?: string;
         courseId?: number;
         assignmentId?: number | null;
         schoolId?: number;
       };
       if (
+        typeof payload.beamerSessionId !== "string" ||
+        payload.beamerSessionId.length === 0 ||
         typeof payload.courseId !== "number" ||
         typeof payload.schoolId !== "number"
       ) {
@@ -512,12 +518,65 @@ export class SessionService implements AuthAuthenticator {
       }
       return {
         tokenKey: row.token_key,
+        beamerSessionId: payload.beamerSessionId,
         rawToken,
         courseId: payload.courseId,
         assignmentId:
           typeof payload.assignmentId === "number" ? payload.assignmentId : null,
         schoolId: payload.schoolId,
         expiresAt: row.expires_at,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  findBeamerSessionByPublicId(beamerSessionId: string): {
+    readonly beamerSessionId: string;
+    readonly courseId: number;
+    readonly assignmentId: number | null;
+    readonly schoolId: number;
+  } | null {
+    if (!/^[a-f0-9]{16,64}$/.test(beamerSessionId)) {
+      return null;
+    }
+    const nowIso = new Date().toISOString();
+    const row = this.dbManager.read((db) => {
+      return db
+        .prepare(
+          `SELECT payload_json
+             FROM ephemeral_tokens
+            WHERE purpose = 'beamer_pair'
+              AND consumed_at IS NULL
+              AND expires_at > ?
+              AND json_extract(payload_json, '$.beamerSessionId') = ?
+            LIMIT 1`,
+        )
+        .get(nowIso, beamerSessionId) as { payload_json: string } | undefined;
+    });
+    if (row === undefined) {
+      return null;
+    }
+    try {
+      const payload = JSON.parse(row.payload_json) as {
+        beamerSessionId?: string;
+        courseId?: number;
+        assignmentId?: number | null;
+        schoolId?: number;
+      };
+      if (
+        typeof payload.beamerSessionId !== "string" ||
+        typeof payload.courseId !== "number" ||
+        typeof payload.schoolId !== "number"
+      ) {
+        return null;
+      }
+      return {
+        beamerSessionId: payload.beamerSessionId,
+        courseId: payload.courseId,
+        assignmentId:
+          typeof payload.assignmentId === "number" ? payload.assignmentId : null,
+        schoolId: payload.schoolId,
       };
     } catch {
       return null;
