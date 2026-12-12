@@ -54,6 +54,38 @@ type CreateCourseAssignmentBody = Static<
   typeof CreateCourseAssignmentBodySchema
 >;
 
+const SubmissionFeedbackBodySchema = Type.Object(
+  {
+    comment: Type.String({ minLength: 1, maxLength: 4000 }),
+    targetRef: Type.Optional(
+      Type.Object(
+        {
+          v: Type.Literal(1),
+          kind: Type.Union([
+            Type.Literal("workspace"),
+            Type.Literal("text_range"),
+            Type.Literal("struktogramm_node"),
+            Type.Literal("automaton_element"),
+            Type.Literal("blockly_block"),
+          ]),
+          path: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+          start_line: Type.Optional(Type.Integer({ minimum: 1 })),
+          end_line: Type.Optional(Type.Integer({ minimum: 1 })),
+          excerpt: Type.Optional(Type.String({ maxLength: 500 })),
+        },
+        { additionalProperties: true },
+      ),
+    ),
+    score: Type.Optional(Type.Number({ minimum: 0, maximum: 1000 })),
+    scoreMax: Type.Optional(Type.Number({ minimum: 0, maximum: 1000 })),
+    status: Type.Optional(
+      Type.Union([Type.Literal("reviewed"), Type.Literal("needs_revision")]),
+    ),
+  },
+  { additionalProperties: false },
+);
+type SubmissionFeedbackBody = Static<typeof SubmissionFeedbackBodySchema>;
+
 interface CourseJoinRow {
   id: number;
   slug: string;
@@ -705,6 +737,400 @@ export function registerCourseRoutes(
         principal.schoolRole !== "student",
       )!;
       return reply.code(201).send(detail);
+    },
+  );
+
+  // GET /api/v2/courses/:courseId/submissions?assignmentId=...&blind=0|1 (SpeedGrader 2.0, staff only)
+  app.get(
+    `${OIDE_API_PREFIX}/courses/:courseId/submissions`,
+    {
+      config: {
+        policy: {
+          zones: ["ide", "control"],
+          auth: "user",
+          roles: ["teacher", "school_admin", "system_admin"],
+        },
+      },
+    },
+    async (request, reply) => {
+      const params = request.params as { courseId: string };
+      const query = request.query as {
+        assignmentId?: string;
+        blind?: string;
+      };
+      const courseId = parsePositiveIntId(params.courseId);
+      if (courseId === null) {
+        return reply.code(400).send({
+          code: "invalid_course_id",
+          message: "Invalid courseId",
+        });
+      }
+
+      const assignmentId =
+        query.assignmentId !== undefined && query.assignmentId.length > 0
+          ? parsePositiveIntId(query.assignmentId)
+          : null;
+      if (
+        query.assignmentId !== undefined &&
+        query.assignmentId.length > 0 &&
+        assignmentId === null
+      ) {
+        return reply.code(400).send({
+          code: "invalid_assignment_id",
+          message: "Invalid assignmentId",
+        });
+      }
+
+      const blind = query.blind === "1" || query.blind === "true";
+
+      const course = dbManager.read((db) => {
+        return db
+          .prepare("SELECT id, school_id FROM courses WHERE id = ?")
+          .get(courseId) as { id: number; school_id: number } | undefined;
+      });
+      if (course === undefined) {
+        return reply.code(404).send({
+          code: "course_not_found",
+          message: "Course not found",
+        });
+      }
+
+      const principal = request.authContext!.principal;
+      if (!canManageCourse(dbManager, principal, course.id, course.school_id)) {
+        return reply.code(403).send({
+          code: "forbidden",
+          message: "Not authorized to grade submissions in this course",
+        });
+      }
+
+      interface SubmissionRow {
+        workspace_id: number;
+        assignment_id: number | null;
+        assignment_title: string | null;
+        workspace_name: string;
+        kind: ModuleKind;
+        updated_at: string;
+        showcase_opt_out: number;
+        owner_id: number;
+        username: string;
+        display_name: string;
+        email: string | null;
+      }
+
+      const rows = dbManager.read((db) => {
+        const sql =
+          assignmentId !== null
+            ? `SELECT w.id AS workspace_id, w.assignment_id, a.title AS assignment_title,
+                      w.name AS workspace_name, w.kind, w.updated_at, w.showcase_opt_out,
+                      u.id AS owner_id, u.username, u.display_name, u.email
+                 FROM workspaces w
+                 JOIN users u ON u.id = w.owner_id
+                 LEFT JOIN assignments a ON a.id = w.assignment_id
+                WHERE w.course_id = ? AND w.assignment_id = ? AND w.is_folder = 0
+                ORDER BY w.id ASC`
+            : `SELECT w.id AS workspace_id, w.assignment_id, a.title AS assignment_title,
+                      w.name AS workspace_name, w.kind, w.updated_at, w.showcase_opt_out,
+                      u.id AS owner_id, u.username, u.display_name, u.email
+                 FROM workspaces w
+                 JOIN users u ON u.id = w.owner_id
+                 LEFT JOIN assignments a ON a.id = w.assignment_id
+                WHERE w.course_id = ? AND w.is_folder = 0
+                ORDER BY w.id ASC`;
+        const wsRows = (
+          assignmentId !== null
+            ? db.prepare(sql).all(courseId, assignmentId)
+            : db.prepare(sql).all(courseId)
+        ) as unknown as SubmissionRow[];
+
+        // In blind mode, deterministically shuffle by SHA-256(courseId:workspaceId) so ordering never leaks student names.
+        const orderedRows = blind
+          ? [...wsRows].sort((a, b) =>
+              sha256Hex(`${courseId}:${a.workspace_id}`).localeCompare(
+                sha256Hex(`${courseId}:${b.workspace_id}`),
+              ),
+            )
+          : wsRows;
+
+        return orderedRows.map((row, index) => {
+          const files = db
+            .prepare(
+              `SELECT id, path, name, content_text, size_bytes
+                 FROM workspace_files
+                WHERE workspace_id = ? AND is_folder = 0 AND is_hidden_test = 0
+                ORDER BY sorting_order ASC, id ASC`,
+            )
+            .all(row.workspace_id) as Array<{
+            id: number;
+            path: string;
+            name: string;
+            content_text: string;
+            size_bytes: number;
+          }>;
+
+          const issues = db
+            .prepare(
+              `SELECT id, number, body, target_ref_json, status, author_name, created_at
+                 FROM workspace_issues
+                WHERE workspace_id = ? AND author_kind = 'teacher'
+                ORDER BY id DESC`,
+            )
+            .all(row.workspace_id) as Array<{
+            id: number;
+            number: number;
+            body: string;
+            target_ref_json: string;
+            status: string;
+            author_name: string;
+            created_at: string;
+          }>;
+
+          const latestAssessment = db
+            .prepare(
+              `SELECT status, score_points, score_max, summary_comment, rubric_json, updated_at
+                 FROM workspace_assessments
+                WHERE workspace_id = ?
+                ORDER BY id DESC
+                LIMIT 1`,
+            )
+            .get(row.workspace_id) as
+            | {
+                status: string;
+                score_points: number | null;
+                score_max: number | null;
+                summary_comment: string;
+                rubric_json: string;
+                updated_at: string;
+              }
+            | undefined;
+
+          let submissionStatus: "pending" | "reviewed" | "needs_revision" =
+            "pending";
+          if (latestAssessment !== undefined) {
+            try {
+              const parsedRubric = JSON.parse(latestAssessment.rubric_json) as {
+                reviewStatus?: string;
+              };
+              if (parsedRubric.reviewStatus === "needs_revision") {
+                submissionStatus = "needs_revision";
+              } else if (
+                parsedRubric.reviewStatus === "reviewed" ||
+                latestAssessment.status === "final" ||
+                latestAssessment.status === "released"
+              ) {
+                submissionStatus = "reviewed";
+              }
+            } catch {
+              if (
+                latestAssessment.status === "final" ||
+                latestAssessment.status === "released"
+              ) {
+                submissionStatus = "reviewed";
+              }
+            }
+          }
+
+          const blindLabel = `Abgabe #${index + 1}`;
+          const normalLabel =
+            row.display_name.length > 0 ? row.display_name : row.username;
+
+          return {
+            workspaceId: String(row.workspace_id),
+            ...(row.assignment_id !== null
+              ? { assignmentId: String(row.assignment_id) }
+              : {}),
+            assignmentTitle:
+              row.assignment_title ??
+              (blind ? "Freie Abgabe" : row.workspace_name),
+            moduleKind: row.kind,
+            updatedAt: row.updated_at,
+            showcaseOptOut: row.showcase_opt_out === 1,
+            blind,
+            studentLabel: blind ? blindLabel : normalLabel,
+            ...(!blind
+              ? {
+                  student: {
+                    userId: String(row.owner_id),
+                    username: row.username,
+                    displayName: normalLabel,
+                    ...(row.email !== null ? { email: row.email } : {}),
+                  },
+                }
+              : {}),
+            submissionStatus,
+            ...(latestAssessment !== undefined
+              ? {
+                  score: latestAssessment.score_points,
+                  scoreMax: latestAssessment.score_max,
+                }
+              : {}),
+            files: files.map((f) => ({
+              id: String(f.id),
+              path: f.path,
+              name: f.name,
+              content: f.content_text,
+              sizeBytes: f.size_bytes,
+            })),
+            feedback: issues.map((iss) => {
+              let parsedRef: unknown = { v: 1, kind: "workspace" };
+              try {
+                parsedRef = JSON.parse(iss.target_ref_json);
+              } catch {
+                // default workspace target ref
+              }
+              return {
+                id: String(iss.id),
+                number: iss.number,
+                body: iss.body,
+                targetRef: parsedRef,
+                status: iss.status,
+                authorName: iss.author_name,
+                createdAt: iss.created_at,
+              };
+            }),
+          };
+        });
+      });
+
+      return reply.code(200).send(rows);
+    },
+  );
+
+  // POST /api/v2/courses/:courseId/submissions/:workspaceId/feedback (SpeedGrader 2.0, staff + CSRF)
+  app.post(
+    `${OIDE_API_PREFIX}/courses/:courseId/submissions/:workspaceId/feedback`,
+    {
+      config: {
+        policy: {
+          zones: ["ide", "control"],
+          auth: "user",
+          roles: ["teacher", "school_admin", "system_admin"],
+          csrfRequired: true,
+        },
+      },
+      schema: {
+        body: SubmissionFeedbackBodySchema,
+      },
+    },
+    async (request, reply) => {
+      const params = request.params as {
+        courseId: string;
+        workspaceId: string;
+      };
+      const courseId = parsePositiveIntId(params.courseId);
+      const workspaceId = parsePositiveIntId(params.workspaceId);
+      if (courseId === null || workspaceId === null) {
+        return reply.code(400).send({
+          code: "invalid_id",
+          message: "Invalid courseId or workspaceId",
+        });
+      }
+
+      const course = dbManager.read((db) => {
+        return db
+          .prepare("SELECT id, school_id FROM courses WHERE id = ?")
+          .get(courseId) as { id: number; school_id: number } | undefined;
+      });
+      if (course === undefined) {
+        return reply.code(404).send({
+          code: "course_not_found",
+          message: "Course not found",
+        });
+      }
+
+      const principal = request.authContext!.principal;
+      if (!canManageCourse(dbManager, principal, course.id, course.school_id)) {
+        return reply.code(403).send({
+          code: "forbidden",
+          message: "Not authorized to submit feedback in this course",
+        });
+      }
+
+      const workspace = dbManager.read((db) => {
+        return db
+          .prepare("SELECT id, course_id FROM workspaces WHERE id = ?")
+          .get(workspaceId) as
+          | { id: number; course_id: number | null }
+          | undefined;
+      });
+      if (workspace === undefined || workspace.course_id !== courseId) {
+        return reply.code(404).send({
+          code: "workspace_not_found",
+          message: "Submission workspace not found in this course",
+        });
+      }
+
+      const body = request.body as SubmissionFeedbackBody;
+      const teacherUserId = Number.parseInt(principal.userId, 10);
+      const targetRef = body.targetRef ?? { v: 1 as const, kind: "workspace" as const };
+      const targetRefJson = JSON.stringify(targetRef);
+      const reviewStatus = body.status ?? "reviewed";
+      const nowIso = new Date().toISOString();
+
+      const saved = dbManager.writeTx((db) => {
+        const wsRow = db
+          .prepare("SELECT next_issue_number FROM workspaces WHERE id = ?")
+          .get(workspaceId) as { next_issue_number: number };
+        const issueNumber = wsRow.next_issue_number;
+
+        db.prepare(
+          "UPDATE workspaces SET next_issue_number = next_issue_number + 1 WHERE id = ?",
+        ).run(workspaceId);
+
+        const issueRes = db
+          .prepare(
+            `INSERT INTO workspace_issues (
+               workspace_id, number, target_ref_json, orig_target_ref_json,
+               category, visibility, body, author_kind, author_user_id,
+               author_name, status, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, 'student_visible', ?, 'teacher', ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            workspaceId,
+            issueNumber,
+            targetRefJson,
+            targetRefJson,
+            reviewStatus === "needs_revision" ? "requirement" : "hint",
+            body.comment,
+            teacherUserId,
+            principal.displayName,
+            reviewStatus === "reviewed" ? "resolved" : "open",
+            nowIso,
+            nowIso,
+          );
+        const issueId = Number(issueRes.lastInsertRowid);
+
+        db.prepare(
+          `INSERT INTO workspace_assessments (
+             workspace_id, assessment_type, assessor_kind, assessor_user_id,
+             status, score_points, score_max, rubric_json, summary_comment,
+             created_at, updated_at
+           ) VALUES (?, 'rubric', 'teacher', ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          workspaceId,
+          teacherUserId,
+          reviewStatus === "reviewed" ? "final" : "draft",
+          body.score ?? null,
+          body.scoreMax ?? null,
+          JSON.stringify({ reviewStatus }),
+          body.comment,
+          nowIso,
+          nowIso,
+        );
+
+        return { issueId, issueNumber };
+      }, "speedgrader:feedback");
+
+      return reply.code(201).send({
+        issueId: String(saved.issueId),
+        issueNumber: saved.issueNumber,
+        workspaceId: String(workspaceId),
+        comment: body.comment,
+        targetRef,
+        ...(body.score !== undefined ? { score: body.score } : {}),
+        ...(body.scoreMax !== undefined ? { scoreMax: body.scoreMax } : {}),
+        status: reviewStatus,
+        createdAt: nowIso,
+      });
     },
   );
 }

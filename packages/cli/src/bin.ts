@@ -2,6 +2,7 @@
 import { pathToFileURL } from "node:url";
 import { verifyPath } from "./verify/task-verifier.js";
 import { McpStdioServer } from "./mcp/stdio-server.js";
+import { importLegacyDatabase } from "./importer/legacy-importer.js";
 
 function printUsage(): void {
   process.stderr.write(
@@ -9,9 +10,52 @@ function printUsage(): void {
       "Usage:",
       "  oide verify <path>   Validate an oide.yaml task or oide-course.yaml course directory",
       "  oide mcp             Start the thin stdio JSON-RPC 2.0 MCP adapter (requires OIDE_API_URL and OIDE_AGENT_TOKEN)",
+      "  oide import-legacy-db --source <legacy.db> --target <target.db> [--data-dir <legacy-data>] [--target-data-dir <new-data>] [--dry-run] [--json]",
       "",
     ].join("\n"),
   );
+}
+
+function parseImportArgs(args: readonly string[]): {
+  source?: string;
+  target?: string;
+  dataDir?: string;
+  targetDataDir?: string;
+  dryRun: boolean;
+  json: boolean;
+} {
+  let source: string | undefined;
+  let target: string | undefined;
+  let dataDir: string | undefined;
+  let targetDataDir: string | undefined;
+  let dryRun = false;
+  let json = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--source" && i + 1 < args.length) {
+      source = args[++i];
+    } else if (arg === "--target" && i + 1 < args.length) {
+      target = args[++i];
+    } else if (arg === "--data-dir" && i + 1 < args.length) {
+      dataDir = args[++i];
+    } else if (arg === "--target-data-dir" && i + 1 < args.length) {
+      targetDataDir = args[++i];
+    } else if (arg === "--dry-run") {
+      dryRun = true;
+    } else if (arg === "--json") {
+      json = true;
+    }
+  }
+
+  return {
+    ...(source !== undefined ? { source } : {}),
+    ...(target !== undefined ? { target } : {}),
+    ...(dataDir !== undefined ? { dataDir } : {}),
+    ...(targetDataDir !== undefined ? { targetDataDir } : {}),
+    dryRun,
+    json,
+  };
 }
 
 export async function runCli(
@@ -51,6 +95,38 @@ export async function runCli(
     const server = new McpStdioServer({ apiUrl, agentToken });
     await server.runStdio();
     return 0;
+  }
+
+  if (command === "import-legacy-db") {
+    const parsed = parseImportArgs(rest);
+    if (!parsed.source || !parsed.target) {
+      process.stderr.write(
+        "[oide import-legacy-db] Missing required --source <legacy.db> and --target <target.db> arguments.\n",
+      );
+      return 1;
+    }
+    const report = importLegacyDatabase({
+      sourcePath: parsed.source,
+      targetPath: parsed.target,
+      ...(parsed.dataDir !== undefined ? { dataDir: parsed.dataDir } : {}),
+      ...(parsed.targetDataDir !== undefined
+        ? { targetDataDir: parsed.targetDataDir }
+        : {}),
+      dryRun: parsed.dryRun,
+    });
+
+    if (parsed.json) {
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    } else if (report.ok) {
+      process.stdout.write(
+        `[oide import-legacy-db] ${report.dryRun ? "DRY-RUN OK" : "IMPORT OK"}: ${report.detectedLegacyTables.length} legacy table(s) inspected.\n`,
+      );
+    } else {
+      process.stderr.write(
+        `[oide import-legacy-db] FAILED (${report.errorCode ?? "error"}): ${report.errorMessage ?? "Unknown error"}\n`,
+      );
+    }
+    return report.exitCode;
   }
 
   printUsage();
