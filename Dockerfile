@@ -12,6 +12,8 @@ COPY packages/client-core/package.json ./packages/client-core/
 COPY packages/ui/package.json ./packages/ui/
 COPY packages/edu-modules/package.json ./packages/edu-modules/
 COPY packages/java-engine/package.json ./packages/java-engine/
+COPY packages/sql-engine/package.json ./packages/sql-engine/
+COPY packages/stage/package.json ./packages/stage/
 COPY apps/backend/package.json ./apps/backend/
 COPY apps/web/package.json ./apps/web/
 
