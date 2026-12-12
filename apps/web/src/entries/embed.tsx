@@ -16,8 +16,17 @@ import {
   isValidEmbedParentMessageEvent,
 } from "./embed-protocol-guard.js";
 import {
+  EMBED_UNSUPPORTED_RUN_MESSAGE_DE,
+  EMBED_UNSUPPORTED_TESTS_MESSAGE_DE,
+  decodeEmbedHashState,
+  defaultEmbedFileForModule,
+  defaultEmbedFilePathForModule,
+  resolveEmbedModuleKind,
   resolveEmbedStageDemo,
+  resolveEmbedViewMode,
+  resolveInitialEmbedTheme,
   type EmbedStageDemoId,
+  type EmbedViewMode,
 } from "./embed-helpers.js";
 import "@oide/ui/styles/tokens.css";
 import "@oide/ui/styles/workbench.css";
@@ -30,44 +39,6 @@ import "@oide/ui/styles/workbench.css";
  * - Communicates with host pages solely via `@oide/contracts/embed-protocol` v1 `postMessage`
  *   with strict `event.source === window.parent` and `targetOrigin` validation.
  */
-
-type EmbedViewMode = "sql" | "stage" | "code";
-
-const DEFAULT_EMBED_SQL = `-- Instahub Q1 SQL-Sandbox (cookieless Embed)
-SELECT u.username, COUNT(l.post_id) AS likes
-FROM users u
-JOIN posts p ON p.user_id = u.id
-LEFT JOIN likes l ON l.post_id = p.id
-WHERE u.grade_level = 'Q1'
-GROUP BY u.username
-ORDER BY likes DESC;
-`;
-
-function resolveInitialEmbedView(): EmbedViewMode {
-  const path = window.location.pathname.toLowerCase();
-  if (path === "/e/sql" || path.startsWith("/e/sql/")) {
-    return "sql";
-  }
-  if (path === "/e/stage" || path.startsWith("/e/stage/")) {
-    return "stage";
-  }
-  const params = new URLSearchParams(window.location.search);
-  const modParam = params.get("module")?.toLowerCase();
-  if (modParam === "sql") {
-    return "sql";
-  }
-  if (modParam === "stage") {
-    return "stage";
-  }
-  return "code";
-}
-
-function resolveInitialModuleKind(viewMode: EmbedViewMode): ModuleKind {
-  if (viewMode === "sql") {
-    return "sql";
-  }
-  return "python";
-}
 
 function resolveInitialStageDemo(): EmbedStageDemoId {
   const params = new URLSearchParams(window.location.search);
@@ -101,15 +72,30 @@ function resolveAllowedParentOrigin(): string | null {
 }
 
 function EmbedApp() {
-  const [theme, setTheme] = useState<ThemeId>("light");
-  const [viewMode] = useState<EmbedViewMode>(() => resolveInitialEmbedView());
-  const [moduleKind] = useState<ModuleKind>(() => resolveInitialModuleKind(viewMode));
-  const [initialStageDemo] = useState<EmbedStageDemoId>(() => resolveInitialStageDemo());
-  const [files, setFiles] = useState<readonly EmbedFile[]>(() =>
-    viewMode === "sql"
-      ? [{ path: "query.sql", content: DEFAULT_EMBED_SQL }]
-      : [{ path: "main.py", content: 'print("Hallo Embed!")\n' }],
+  const [theme, setTheme] = useState<ThemeId>(() =>
+    resolveInitialEmbedTheme(window.location.search),
   );
+  const [viewMode] = useState<EmbedViewMode>(() =>
+    resolveEmbedViewMode(window.location.pathname, window.location.search),
+  );
+  const [moduleKind] = useState<ModuleKind>(() => {
+    const hashState = decodeEmbedHashState(window.location.hash);
+    if (viewMode === "sql") {
+      return "sql";
+    }
+    return (
+      hashState?.moduleKind ??
+      resolveEmbedModuleKind(window.location.pathname, window.location.search)
+    );
+  });
+  const [initialStageDemo] = useState<EmbedStageDemoId>(() => resolveInitialStageDemo());
+  const [files, setFiles] = useState<readonly EmbedFile[]>(() => {
+    const hashState = decodeEmbedHashState(window.location.hash);
+    if (hashState !== null && hashState.files.length > 0) {
+      return hashState.files;
+    }
+    return [defaultEmbedFileForModule(moduleKind)];
+  });
   const [output, setOutput] = useState<string>("");
   const [SqlViewComp, setSqlViewComp] = useState<ComponentType<SqlWorkspaceViewProps> | null>(null);
   const [StageViewComp, setStageViewComp] = useState<ComponentType<StageViewportProps> | null>(null);
@@ -201,6 +187,7 @@ function EmbedApp() {
             : data.errorCode === "timeout"
               ? "timeout"
               : "runtime_error",
+        executed: true,
         stdout: `${data.result.rowCount} Zeile(n)`,
         stderr: data.result.error ?? "",
         diagnosticCount: data.profileDiagnostics.length,
@@ -241,6 +228,7 @@ function EmbedApp() {
                 type: "oide:run-complete",
                 protocolVersion: EMBED_PROTOCOL_VERSION,
                 status: "runtime_error",
+                executed: false,
                 stdout: "",
                 stderr: message,
                 diagnosticCount: 0,
@@ -248,25 +236,29 @@ function EmbedApp() {
             });
             break;
           }
-          const summary = `Ausgeführt (${filesRef.current.length} Datei(en))`;
-          setOutput(summary);
+          setOutput(EMBED_UNSUPPORTED_RUN_MESSAGE_DE);
           postToHost({
             type: "oide:run-complete",
             protocolVersion: EMBED_PROTOCOL_VERSION,
-            status: "ok",
-            stdout: summary,
-            stderr: "",
+            status: "unsupported",
+            executed: false,
+            stdout: "",
+            stderr: EMBED_UNSUPPORTED_RUN_MESSAGE_DE,
             diagnosticCount: 0,
           });
           break;
         }
         case "oide:run-tests": {
+          setOutput(EMBED_UNSUPPORTED_TESTS_MESSAGE_DE);
           postToHost({
             type: "oide:tests-complete",
             protocolVersion: EMBED_PROTOCOL_VERSION,
-            passed: true,
-            passedCount: 1,
-            totalCount: 1,
+            passed: false,
+            passedCount: 0,
+            totalCount: 0,
+            status: "unsupported",
+            executed: false,
+            message: EMBED_UNSUPPORTED_TESTS_MESSAGE_DE,
           });
           break;
         }
@@ -295,7 +287,7 @@ function EmbedApp() {
   }, [executeEmbedSql, moduleKind, postToHost, viewMode]);
 
   const activeFile = files[0] ?? {
-    path: moduleKind === "sql" ? "query.sql" : "main.py",
+    path: defaultEmbedFilePathForModule(moduleKind),
     content: "",
   };
 
@@ -403,6 +395,7 @@ function EmbedApp() {
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
+          gap: "8px",
           padding: "6px 10px",
           borderBottom: "1px solid var(--oide-border)",
           background: "var(--oide-surface)",
@@ -411,23 +404,26 @@ function EmbedApp() {
         <span class="oide-code">{activeFile.path}</span>
         <button
           type="button"
-          class="oide-btn oide-btn--primary oide-btn--compact"
-          onClick={() => {
-            const summary = `Ausgeführt (${files.length} Datei(en))`;
-            setOutput(summary);
-            postToHost({
-              type: "oide:run-complete",
-              protocolVersion: EMBED_PROTOCOL_VERSION,
-              status: "ok",
-              stdout: summary,
-              stderr: "",
-              diagnosticCount: 0,
-            });
-          }}
+          class="oide-btn oide-btn--compact"
+          disabled={true}
+          aria-disabled="true"
+          title={EMBED_UNSUPPORTED_RUN_MESSAGE_DE}
         >
-          ▶ Start
+          ▶ Start (nur Werkbank)
         </button>
       </header>
+      <div
+        role="status"
+        style={{
+          padding: "6px 10px",
+          fontSize: "12px",
+          borderBottom: "1px solid var(--oide-border)",
+          background: "var(--oide-surface-raised)",
+          color: "var(--oide-fg-muted)",
+        }}
+      >
+        {EMBED_UNSUPPORTED_RUN_MESSAGE_DE}
+      </div>
       <textarea
         aria-label="Eingebetteter Code-Editor"
         class="oide-code"
