@@ -1,0 +1,48 @@
+# XcodeGen project specification for the 100% MIT iPadOS Thin-App.
+# Zero third-party Swift Package Manager dependencies (Apple system frameworks only).
+name: OideIpad
+options:
+  bundleIdPrefix: de.oide
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    TARGETED_DEVICE_FAMILY: "2"
+    SUPPORTS_MACCATALYST: NO
+    CODE_SIGN_ENTITLEMENTS: Resources/Oide.entitlements
+
+targets:
+  OideIpad:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Sources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: de.oide.ipad
+        PRODUCT_NAME: InformatikWerkstatt
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Informatik-Werkstatt
+        INFOPLIST_KEY_NSCameraUsageDescription: "Die Kamera wird zum Scannen von Klassen-QR-Karten und Prüfungs-Notfall-Codes benötigt."
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown"
+    dependencies:
+      - sdk: UIKit.framework
+      - sdk: WebKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: AVFoundation.framework
+      - sdk: CryptoKit.framework
+      - sdk: DeviceCheck.framework
+      - sdk: AutomaticAssessmentConfiguration.framework
+        weak: true
+      - sdk: Security.framework
