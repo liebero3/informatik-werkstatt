@@ -16,8 +16,10 @@ import {
   buildAssignmentCanonicalSlug,
   buildCourseCanonicalSlug,
 } from "./slug-helpers.js";
+import { SpeedGraderPanel } from "./SpeedGraderPanel.js";
+import { ExamControlPanel } from "./ExamControlPanel.js";
 
-type CockpitTab = "courses" | "beamer" | "bugs";
+type CockpitTab = "courses" | "speedgrader" | "exams" | "beamer" | "bugs";
 
 const MODULE_KINDS: readonly { readonly id: ModuleKind; readonly label: string }[] = [
   { id: "struktogramm", label: "Struktogramm" },
@@ -516,6 +518,20 @@ export function CockpitApp() {
               </button>
               <button
                 type="button"
+                class={`oide-btn${tab === "speedgrader" ? " oide-btn--primary" : ""}`}
+                onClick={() => setTab("speedgrader")}
+              >
+                SpeedGrader 2.0
+              </button>
+              <button
+                type="button"
+                class={`oide-btn${tab === "exams" ? " oide-btn--primary" : ""}`}
+                onClick={() => setTab("exams")}
+              >
+                Prüfungen &amp; Klausuren
+              </button>
+              <button
+                type="button"
                 class={`oide-btn${tab === "beamer" ? " oide-btn--primary" : ""}`}
                 onClick={() => setTab("beamer")}
               >
@@ -667,6 +683,30 @@ export function CockpitApp() {
                   </ul>
                 </section>
               </div>
+            ) : null}
+
+            {tab === "speedgrader" ? (
+              <SpeedGraderPanel
+                courses={courses}
+                selectedCourseId={selectedCourseId}
+                onSelectCourse={setSelectedCourseId}
+                assignments={assignments}
+                apiFetch={apiFetch}
+                onNotice={setNotice}
+                onError={setErrorMsg}
+              />
+            ) : null}
+
+            {tab === "exams" ? (
+              <ExamControlPanel
+                courses={courses}
+                selectedCourseId={selectedCourseId}
+                onSelectCourse={setSelectedCourseId}
+                assignments={assignments}
+                apiFetch={apiFetch}
+                onNotice={setNotice}
+                onError={setErrorMsg}
+              />
             ) : null}
 
             {tab === "beamer" ? (

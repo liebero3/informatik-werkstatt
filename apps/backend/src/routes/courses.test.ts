@@ -1,0 +1,296 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { createApp, type BackendApp } from "../app.js";
+import { loadConfigFromEnv } from "../config.js";
+
+function createTestBackend(): { readonly backend: BackendApp; readonly dir: string } {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "oide-courses-sg-"));
+  const config = loadConfigFromEnv({
+    OIDE_DATA_DIR: dir,
+    OIDE_IDE_HOST: "localhost",
+    OIDE_DEV_AUTH_ENABLED: "true",
+    OIDE_LOG_LEVEL: "silent",
+  });
+  return { backend: createApp(config), dir };
+}
+
+describe("SpeedGrader 2.0 Course Submissions & Feedback Routes", () => {
+  const cleanupDirs: string[] = [];
+  const openApps: BackendApp[] = [];
+
+  afterEach(async () => {
+    while (openApps.length > 0) {
+      await openApps.pop()!.close();
+    }
+    while (cleanupDirs.length > 0) {
+      rmSync(cleanupDirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  it("lists student submissions normally and strips all PII in ?blind=1 mode, plus enforces staff authZ, CSRF & multi-tenant school isolation", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    // Teacher login (cookie mode too to test CSRF enforcement)
+    const teacherLogin = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/auth/dev-login",
+      headers: { host: "localhost" },
+      payload: {
+        username: "lehrer.ada",
+        displayName: "Ada Lovelace",
+        role: "teacher",
+        mode: "cookie",
+      },
+    });
+    expect(teacherLogin.statusCode).toBe(200);
+    const teacherCookie = teacherLogin.cookies[0]!;
+    const teacherCsrf = (teacherLogin.json() as { csrfToken: string }).csrfToken;
+    const teacherAuthHeaders = {
+      host: "localhost",
+      cookie: `${teacherCookie.name}=${teacherCookie.value}`,
+    };
+
+    // Student login
+    const studentLogin = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/auth/dev-login",
+      headers: { host: "localhost" },
+      payload: {
+        username: "max.geheim",
+        displayName: "Max Mustermann",
+        role: "student",
+      },
+    });
+    const student = studentLogin.json() as {
+      accessToken: string;
+      principal: { userId: string };
+    };
+
+    // Set student email in DB to verify 0 email leak in blind mode
+    backend.dbManager.writeTx((db) => {
+      db.prepare("UPDATE users SET email = ? WHERE id = ?").run(
+        "max.geheim@schule.example",
+        Number(student.principal.userId),
+      );
+    });
+
+    // Create course & assignment
+    const courseRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/courses",
+      headers: { ...teacherAuthHeaders, "x-csrf-token": teacherCsrf },
+      payload: {
+        slug: "2026-27/q1-inf-sg",
+        title: "Q1 SpeedGrader Kurs",
+        schoolYear: "2026/27",
+      },
+    });
+    expect(courseRes.statusCode).toBe(201);
+    const course = courseRes.json() as { id: string };
+
+    // Enroll student
+    backend.dbManager.writeTx((db) => {
+      db.prepare(
+        "INSERT INTO course_memberships (course_id, user_id, role, source) VALUES (?, ?, 'student', 'manual')",
+      ).run(Number(course.id), Number(student.principal.userId));
+    });
+
+    const assignRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/courses/${course.id}/assignments`,
+      headers: { ...teacherAuthHeaders, "x-csrf-token": teacherCsrf },
+      payload: {
+        slug: "q1-sg/stack-check",
+        title: "Stack Implementierung",
+        moduleKind: "java",
+        starterFiles: [
+          { path: "Stack.java", content: "public class Stack { /* code */ }" },
+        ],
+      },
+    });
+    expect(assignRes.statusCode).toBe(201);
+    const assignment = assignRes.json() as { id: string };
+
+    // Student opens workspace
+    const openRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/assignments/${assignment.id}/open`,
+      headers: {
+        host: "localhost",
+        authorization: `Bearer ${student.accessToken}`,
+      },
+    });
+    expect(openRes.statusCode).toBe(201);
+    const ws = openRes.json() as { id: string };
+
+    // 1. Student MUST get 403 on GET /submissions and POST /feedback
+    const studentGetRes = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/courses/${course.id}/submissions`,
+      headers: {
+        host: "localhost",
+        authorization: `Bearer ${student.accessToken}`,
+      },
+    });
+    expect(studentGetRes.statusCode).toBe(403);
+
+    const studentPostRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/courses/${course.id}/submissions/${ws.id}/feedback`,
+      headers: {
+        host: "localhost",
+        authorization: `Bearer ${student.accessToken}`,
+      },
+      payload: { comment: "Self grade" },
+    });
+    expect(studentPostRes.statusCode).toBe(403);
+
+    // 2. Teacher gets normal submissions with student identity
+    const normalRes = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/courses/${course.id}/submissions?assignmentId=${assignment.id}&blind=0`,
+      headers: teacherAuthHeaders,
+    });
+    expect(normalRes.statusCode).toBe(200);
+    const normalList = normalRes.json() as Array<{
+      workspaceId: string;
+      studentLabel: string;
+      blind: boolean;
+      student?: { userId: string; username: string; displayName: string; email?: string };
+      files: Array<{ path: string; content: string }>;
+    }>;
+    expect(normalList).toHaveLength(1);
+    expect(normalList[0]!.blind).toBe(false);
+    expect(normalList[0]!.studentLabel).toBe("Max Mustermann");
+    expect(normalList[0]!.student?.username).toBe("max.geheim");
+    expect(normalList[0]!.files[0]!.path).toBe("Stack.java");
+
+    // 3. Teacher gets ?blind=1 submissions -> strictly 0 student PII!
+    const blindRes = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/courses/${course.id}/submissions?assignmentId=${assignment.id}&blind=1`,
+      headers: teacherAuthHeaders,
+    });
+    expect(blindRes.statusCode).toBe(200);
+    const blindList = blindRes.json() as Array<{
+      workspaceId: string;
+      studentLabel: string;
+      blind: boolean;
+      student?: unknown;
+    }>;
+    expect(blindList).toHaveLength(1);
+    expect(blindList[0]!.blind).toBe(true);
+    expect(blindList[0]!.studentLabel).toBe("Abgabe #1");
+    expect(blindList[0]!.student).toBeUndefined();
+    const blindSerialized = JSON.stringify(blindList);
+    expect(blindSerialized).not.toContain("Max Mustermann");
+    expect(blindSerialized).not.toContain("max.geheim");
+    expect(blindSerialized).not.toContain("schule.example");
+
+    // 4. POST feedback without CSRF token on cookie auth MUST fail with 403
+    const noCsrfRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/courses/${course.id}/submissions/${ws.id}/feedback`,
+      headers: teacherAuthHeaders,
+      payload: {
+        comment: "#leerfall bitte abfangen",
+        score: 8,
+        status: "needs_revision",
+      },
+    });
+    expect(noCsrfRes.statusCode).toBe(403);
+
+    // 5. POST feedback WITH CSRF succeeds (201) and persists in workspace_issues + workspace_assessments
+    const feedbackRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/courses/${course.id}/submissions/${ws.id}/feedback`,
+      headers: { ...teacherAuthHeaders, "x-csrf-token": teacherCsrf },
+      payload: {
+        comment: "#leerfall Bitte isEmpty() vor top() prüfen.",
+        targetRef: { v: 1, kind: "text_range", path: "Stack.java", start_line: 1, end_line: 1 },
+        score: 8.5,
+        scoreMax: 10,
+        status: "needs_revision",
+      },
+    });
+    expect(feedbackRes.statusCode).toBe(201);
+    const saved = feedbackRes.json() as {
+      issueId: string;
+      issueNumber: number;
+      status: string;
+      score: number;
+    };
+    expect(saved.issueNumber).toBe(1);
+    expect(saved.status).toBe("needs_revision");
+    expect(saved.score).toBe(8.5);
+
+    // Verify GET submissions now reflects feedback & status
+    const afterRes = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/courses/${course.id}/submissions?assignmentId=${assignment.id}`,
+      headers: teacherAuthHeaders,
+    });
+    expect(afterRes.statusCode).toBe(200);
+    const afterList = afterRes.json() as Array<{
+      submissionStatus: string;
+      score: number;
+      feedback: Array<{ body: string }>;
+    }>;
+    expect(afterList[0]!.submissionStatus).toBe("needs_revision");
+    expect(afterList[0]!.score).toBe(8.5);
+    expect(afterList[0]!.feedback[0]!.body).toContain("#leerfall");
+
+    // 6. Multi-tenant isolation: Teacher in a different school gets 403!
+    const otherSchoolTeacherLogin = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/auth/dev-login",
+      headers: { host: "localhost" },
+      payload: {
+        username: "fremd.lehrer",
+        displayName: "Fremde Lehrkraft",
+        role: "teacher",
+      },
+    });
+    const otherTeacher = otherSchoolTeacherLogin.json() as {
+      accessToken: string;
+      principal: { userId: string };
+    };
+    // Move other teacher to a second school
+    backend.dbManager.writeTx((db) => {
+      const schRes = db
+        .prepare("INSERT INTO schools (slug, name) VALUES ('other-school', 'Other School')")
+        .run();
+      const otherSchoolId = Number(schRes.lastInsertRowid);
+      db.prepare("UPDATE users SET school_id = ? WHERE id = ?").run(
+        otherSchoolId,
+        Number(otherTeacher.principal.userId),
+      );
+    });
+
+    const crossSchoolGet = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/courses/${course.id}/submissions`,
+      headers: {
+        host: "localhost",
+        authorization: `Bearer ${otherTeacher.accessToken}`,
+      },
+    });
+    expect(crossSchoolGet.statusCode).toBe(403);
+
+    const crossSchoolPost = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/courses/${course.id}/submissions/${ws.id}/feedback`,
+      headers: {
+        host: "localhost",
+        authorization: `Bearer ${otherTeacher.accessToken}`,
+      },
+      payload: { comment: "Cross-tenant attempt" },
+    });
+    expect(crossSchoolPost.statusCode).toBe(403);
+  });
+});
