@@ -1,0 +1,30 @@
+apiVersion: oide.dev/v1
+kind: Task
+slug: q2-automata/gerade-einsen
+title: "DEA — Gerade Anzahl Einsen über {0, 1}"
+module: automata
+visibility: embed_public
+materialScope: oer
+license: MIT
+pedagogy:
+  layer: core
+  estimatedMinutes: 20
+  preset: practice
+  competencies:
+    - "Deterministische endliche Automaten (DEA) für reguläre Sprachen entwerfen"
+    - "Zustandsbedeutungen (Parität) als Invarianten begründen"
+  plenumGuideQuestion: "Warum muss der Startzustand q0 gleichzeitig ein Endzustand sein?"
+files:
+  starterDir: ./starter
+  solutionDir: ./solution
+hints:
+  - level: 1
+    unlockAfterFailedRuns: 1
+    title: "Das leere Wort hat null Einsen"
+    body: "Null ist eine gerade Zahl — markiere deshalb den Startzustand q0 als akzeptierend."
+  - level: 2
+    unlockAfterFailedRuns: 2
+    title: "Übergänge bei 0 und 1"
+    body: "Eine 0 ändert die Parität nicht (Selbstschleife), jede 1 wechselt zwischen q0 (gerade) und q1 (ungerade)."
+embed:
+  publish: true

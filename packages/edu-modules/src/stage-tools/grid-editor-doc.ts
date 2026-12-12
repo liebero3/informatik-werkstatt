@@ -366,13 +366,39 @@ export function validateGridLevel(spec: GridWorldDocument): GridLevelValidationR
     return { valid: false, reachableGoals: 0, totalGoals, issues };
   }
 
-  if (startX < 0 || startX >= cols || startY < 0 || startY >= rows) {
+  if (
+    !Number.isInteger(startX) ||
+    !Number.isInteger(startY) ||
+    startX < 0 ||
+    startX >= cols ||
+    startY < 0 ||
+    startY >= rows
+  ) {
     issues.push({
       severity: "error",
       code: "start-out-of-bounds",
       messageDe: "Der Roboter-Start liegt außerhalb des Rasters.",
     });
     return { valid: false, reachableGoals: 0, totalGoals, issues };
+  }
+
+  for (let i = 1; i < actors.length; i += 1) {
+    const actor = actors[i]!;
+    if (
+      !Number.isInteger(actor.x) ||
+      !Number.isInteger(actor.y) ||
+      actor.x < 0 ||
+      actor.x >= cols ||
+      actor.y < 0 ||
+      actor.y >= rows
+    ) {
+      issues.push({
+        severity: "error",
+        code: "start-out-of-bounds",
+        messageDe: `Akteur '${actor.id}' liegt außerhalb des Rasters.`,
+      });
+      return { valid: false, reachableGoals: 0, totalGoals, issues };
+    }
   }
 
   const startOffset = startY * cols + startX;

@@ -1,0 +1,42 @@
+apiVersion: oide.dev/v1
+kind: Task
+slug: q1-sql/instahub-top-user
+title: "InstaHub — Aktivste Accounts ermitteln"
+module: sql
+visibility: embed_public
+materialScope: oer
+license: MIT
+pedagogy:
+  layer: core
+  estimatedMinutes: 20
+  preset: practice
+  competencies:
+    - "Tabellen über Fremdschlüssel mit LEFT JOIN verknüpfen"
+    - "Datensätze mit GROUP BY aggregieren und deterministisch mit ORDER BY sortieren"
+  plenumGuideQuestion: "Warum liefert ein INNER JOIN hier ein anderes Ergebnis als ein LEFT JOIN für Accounts ohne Beiträge?"
+runtime:
+  sql:
+    databaseSlug: instahub
+    readOnly: true
+files:
+  starterDir: ./starter
+  solutionDir: ./solution
+testing:
+  runner: sql-equivalence
+  timeoutMs: 3000
+  tiers:
+    - name: default
+      dir: .
+      visibleToStudents: true
+      weight: 1
+hints:
+  - level: 1
+    unlockAfterFailedRuns: 1
+    title: "Accounts ohne Beiträge mitzählen"
+    body: "Verwende LEFT JOIN posts p ON p.user_id = u.id und COUNT(p.id), damit Accounts mit 0 Beiträgen erhalten bleiben."
+  - level: 2
+    unlockAfterFailedRuns: 2
+    title: "Eindeutige Sortierung"
+    body: "Sortiere absteigend nach post_count und bei Gleichstand aufsteigend nach u.username."
+embed:
+  publish: true

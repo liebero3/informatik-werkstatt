@@ -1,0 +1,46 @@
+apiVersion: oide.dev/v1
+kind: Task
+slug: q1-java/b2-queue-drucker
+title: "Drucker-Warteschlange mit NRW Queue<String>"
+module: java
+visibility: embed_public
+materialScope: oer
+license: MIT
+pedagogy:
+  layer: core
+  estimatedMinutes: 30
+  preset: practice
+  competencies:
+    - "Die lineare Datenstruktur Queue<T> nach dem FIFO-Prinzip anwenden"
+    - "Sichere Behandlung leerer Warteschlangen und ungültiger Eingaben implementieren"
+  plenumGuideQuestion: "Warum liefert front() bei einer leeren Queue null, und weshalb darf dequeue() den Zähler dann nicht dekrementieren?"
+runtime:
+  java:
+    profile: nrw-abitur-21
+    libraries:
+      - nrw-linear
+    mainClass: DruckerWarteschlange
+files:
+  starterDir: ./starter
+  solutionDir: ./solution
+  lockedRegions:
+    mode: markers
+testing:
+  runner: junit5
+  timeoutMs: 5000
+  tiers:
+    - name: public
+      dir: ./tests
+      visibleToStudents: true
+      weight: 1
+hints:
+  - level: 1
+    unlockAfterFailedRuns: 1
+    title: "FIFO-Reihenfolge mit enqueue / front / dequeue"
+    body: "Nutze auftraege.enqueue(dateiname) zum Anhängen und lies vor auftraege.dequeue() das erste Element mit auftraege.front() aus."
+  - level: 2
+    unlockAfterFailedRuns: 2
+    title: "Leere Eingaben abfangen"
+    body: "Prüfe in auftragHinzufuegen(String), ob dateiname != null && dateiname.length() > 0 gilt, bevor du einfügst."
+embed:
+  publish: true

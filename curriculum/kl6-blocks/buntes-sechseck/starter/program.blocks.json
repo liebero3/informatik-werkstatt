@@ -1,0 +1,42 @@
+{
+  "schema": "oide.blocks.v1",
+  "mode": "turtle",
+  "meta": {
+    "title": "Buntes Sechseck (Starter)"
+  },
+  "fibers": [
+    {
+      "id": "main",
+      "trigger": "on_start",
+      "blocks": [
+        {
+          "id": "hex-color",
+          "kind": "turtle_color",
+          "color": "#0072B2"
+        },
+        {
+          "id": "hex-width",
+          "kind": "turtle_width",
+          "width": { "kind": "number", "value": 3 }
+        },
+        {
+          "id": "hex-repeat",
+          "kind": "repeat",
+          "times": { "kind": "number", "value": 1 },
+          "body": [
+            {
+              "id": "hex-fwd",
+              "kind": "turtle_forward",
+              "steps": { "kind": "number", "value": 80 }
+            },
+            {
+              "id": "hex-left",
+              "kind": "turtle_turn_left",
+              "deg": { "kind": "number", "value": 60 }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
