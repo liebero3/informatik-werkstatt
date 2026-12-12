@@ -2,6 +2,7 @@ import { Type, type Static } from "typebox";
 import {
   CanonicalSlugSchema,
   CourseRoleSchema,
+  GitOidHexSchema,
   IsoUtcTimestampSchema,
   ModuleKindSchema,
   PedagogicalPresetSchema,
@@ -214,3 +215,127 @@ export const BeamerWorkspaceViewSchema = Type.Object(
   { additionalProperties: false },
 );
 export type BeamerWorkspaceView = Static<typeof BeamerWorkspaceViewSchema>;
+
+/**
+ * Request body for `POST /api/v2/workspaces/:wsId/files`.
+ */
+export const CreateWorkspaceFileRequestSchema = Type.Object(
+  {
+    path: Type.String({ minLength: 1, maxLength: 120 }),
+    content: Type.Optional(Type.String()),
+    mimeType: Type.Optional(Type.String({ minLength: 1, maxLength: 120 })),
+  },
+  { additionalProperties: false },
+);
+export type CreateWorkspaceFileRequest = Static<typeof CreateWorkspaceFileRequestSchema>;
+
+/**
+ * Request body for `PATCH /api/v2/workspaces/:wsId/files/:fileId` (rename/move).
+ */
+export const RenameWorkspaceFileRequestSchema = Type.Object(
+  {
+    path: Type.String({ minLength: 1, maxLength: 120 }),
+  },
+  { additionalProperties: false },
+);
+export type RenameWorkspaceFileRequest = Static<typeof RenameWorkspaceFileRequestSchema>;
+
+/**
+ * Response payload for workspace file create, rename, and delete mutations.
+ */
+export const WorkspaceFileMutationResponseSchema = Type.Object(
+  {
+    workspaceId: Type.String({ minLength: 1 }),
+    file: Type.Optional(WorkspaceFileSchema),
+    deletedFileId: Type.Optional(Type.String({ minLength: 1 })),
+    fileCount: Type.Integer({ minimum: 0 }),
+  },
+  { additionalProperties: false },
+);
+export type WorkspaceFileMutationResponse = Static<typeof WorkspaceFileMutationResponseSchema>;
+
+/**
+ * Snapshot ref classification for workspace history timelines.
+ */
+export const WorkspaceSnapshotKindSchema = Type.Union([
+  Type.Literal("baseline"),
+  Type.Literal("auto"),
+  Type.Literal("manual"),
+  Type.Literal("exam_frozen"),
+]);
+export type WorkspaceSnapshotKind = Static<typeof WorkspaceSnapshotKindSchema>;
+
+/**
+ * Summary entry for a single workspace snapshot in chronological history.
+ */
+export const WorkspaceSnapshotSummarySchema = Type.Object(
+  {
+    id: Type.String({ minLength: 1 }),
+    label: Type.String(),
+    kind: WorkspaceSnapshotKindSchema,
+    reason: Type.Optional(Type.String({ minLength: 1 })),
+    commitSha: GitOidHexSchema,
+    createdAt: IsoUtcTimestampSchema,
+    fileCount: Type.Integer({ minimum: 0 }),
+  },
+  { additionalProperties: false },
+);
+export type WorkspaceSnapshotSummary = Static<typeof WorkspaceSnapshotSummarySchema>;
+
+/**
+ * Response payload for `GET /api/v2/workspaces/:wsId/snapshots`.
+ */
+export const WorkspaceSnapshotListResponseSchema = Type.Object(
+  {
+    workspaceId: Type.String({ minLength: 1 }),
+    snapshots: Type.Array(WorkspaceSnapshotSummarySchema),
+  },
+  { additionalProperties: false },
+);
+export type WorkspaceSnapshotListResponse = Static<typeof WorkspaceSnapshotListResponseSchema>;
+
+/**
+ * Single reconstructed file entry inside a read-only workspace snapshot view.
+ */
+export const WorkspaceSnapshotFileSchema = Type.Object(
+  {
+    path: Type.String({ minLength: 1 }),
+    content: Type.String(),
+    sizeBytes: Type.Integer({ minimum: 0 }),
+    contentSha256: Sha256HexSchema,
+    truncated: Type.Optional(Type.Boolean()),
+    isBinary: Type.Optional(Type.Boolean()),
+  },
+  { additionalProperties: false },
+);
+export type WorkspaceSnapshotFile = Static<typeof WorkspaceSnapshotFileSchema>;
+
+/**
+ * Response payload for `GET /api/v2/workspaces/:wsId/snapshots/:snapId`.
+ */
+export const WorkspaceSnapshotDetailResponseSchema = Type.Object(
+  {
+    workspaceId: Type.String({ minLength: 1 }),
+    snapshot: WorkspaceSnapshotSummarySchema,
+    files: Type.Array(WorkspaceSnapshotFileSchema),
+  },
+  { additionalProperties: false },
+);
+export type WorkspaceSnapshotDetailResponse = Static<
+  typeof WorkspaceSnapshotDetailResponseSchema
+>;
+
+/**
+ * Response payload for `POST /api/v2/workspaces/:wsId/snapshots/:snapId/restore`.
+ */
+export const WorkspaceSnapshotRestoreResponseSchema = Type.Object(
+  {
+    workspace: WorkspaceDetailSchema,
+    restoredSnapshotId: Type.String({ minLength: 1 }),
+    safetySnapshotId: Type.String({ minLength: 1 }),
+  },
+  { additionalProperties: false },
+);
+export type WorkspaceSnapshotRestoreResponse = Static<
+  typeof WorkspaceSnapshotRestoreResponseSchema
+>;
