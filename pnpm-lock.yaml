@@ -152,6 +152,9 @@ importers:
       '@oide/contracts':
         specifier: workspace:*
         version: link:../contracts
+      '@oide/java-engine':
+        specifier: workspace:*
+        version: link:../java-engine
       '@oide/sql-engine':
         specifier: workspace:*
         version: link:../sql-engine
@@ -170,6 +173,9 @@ importers:
 
   packages/java-engine:
     devDependencies:
+      '@oide/stage':
+        specifier: workspace:*
+        version: link:../stage
       '@types/node':
         specifier: 'catalog:'
         version: 26.6.12
