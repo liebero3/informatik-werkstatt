@@ -166,4 +166,19 @@ describe("Diffkurs Web Document Model & Zone-4 Sandbox Handshake", () => {
     expect(renderMsg.entryHtml).toBe("index.html");
     expect(renderMsg.files).toHaveLength(3);
   });
+
+  it("enforces one-shot acceptance on ready handshake so repeated ready events are rejected", () => {
+    const cfg = createSandboxHandshakeConfig("/sandbox.html", "http://localhost:5580");
+    const fakeIframeWin = { id: "iframe-window" };
+    const readyEvent = {
+      source: fakeIframeWin,
+      origin: "null",
+      data: { type: "oide:sandbox:ready", nonce: cfg.nonce },
+    };
+
+    // First valid ready event succeeds
+    expect(cfg.acceptReadyEvent(readyEvent, fakeIframeWin)).toBe(true);
+    // Repeated ready event with same nonce/source is rejected (one-shot!)
+    expect(cfg.acceptReadyEvent(readyEvent, fakeIframeWin)).toBe(false);
+  });
 });

@@ -14,7 +14,7 @@ import {
   type BlockProgramDocument,
 } from "./ast.js";
 import { BLOCKS_PRESETS, getBlocksPreset } from "./examples.js";
-import { BlocksVm, MAX_STEPS, runBlocksProgram } from "./vm.js";
+import { BlocksVm, MAX_STEPS, MAX_STRING_LENGTH, runBlocksProgram } from "./vm.js";
 import {
   emitBlocksToJava,
   emitBlocksToPython,
@@ -275,5 +275,133 @@ describe("Kl. 6 Blocks Multi-Fiber AST VM & X-Ray Emitter", () => {
       fibers: manyFibers,
     });
     expect(fiberRes.valid).toBe(false);
+  });
+
+  it("terminates cleanly on exponential string doubling without uncaught RangeError (MAX_STRING_LENGTH)", () => {
+    const doc: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "turtle",
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            { id: "s0", kind: "set_var", name: "s", value: { kind: "string", value: "abcdefgh" } },
+            {
+              id: "rep",
+              kind: "repeat",
+              times: { kind: "number", value: 25 },
+              body: [
+                {
+                  id: "dbl",
+                  kind: "set_var",
+                  name: "s",
+                  value: {
+                    kind: "binary",
+                    op: "+",
+                    left: { kind: "var", name: "s" },
+                    right: { kind: "var", name: "s" },
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const result = runBlocksProgram(doc);
+    expect(result.terminatedReason).toBe("error");
+    expect(result.error).toContain(String(MAX_STRING_LENGTH));
+    expect(String(result.finalVars["s"]).length).toBeLessThanOrEqual(MAX_STRING_LENGTH);
+  });
+
+  it("rejects control chars & overlong fiber.id in AST validation and sanitizes X-Ray comments without shifting lineToBlockId", () => {
+    const badNewline = validateBlockProgram({
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "turtle",
+      fibers: [
+        {
+          id: "main\nprint('injected')",
+          trigger: "on_start",
+          blocks: [{ id: "b1", kind: "turtle_forward", steps: { kind: "number", value: 10 } }],
+        },
+      ],
+    });
+    expect(badNewline.valid).toBe(false);
+
+    const badLength = validateBlockProgram({
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "turtle",
+      fibers: [
+        {
+          id: "f".repeat(65),
+          trigger: "on_start",
+          blocks: [],
+        },
+      ],
+    });
+    expect(badLength.valid).toBe(false);
+
+    // Defense-in-depth: even if an unvalidated AST object with newline in fiber.id is passed to X-Ray
+    const craftedDoc: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "turtle",
+      fibers: [
+        {
+          id: "first\nprint('INJECTED')",
+          trigger: "on_start",
+          blocks: [{ id: "blk-1", kind: "turtle_forward", steps: { kind: "number", value: 42 } }],
+        },
+        {
+          id: "second\u2028# evil",
+          trigger: "on_start",
+          blocks: [{ id: "blk-2", kind: "turtle_turn_right", deg: { kind: "number", value: 90 } }],
+        },
+      ],
+    };
+
+    const py = emitBlocksToPython(craftedDoc);
+    const pyLines = py.code.split("\n");
+    expect(pyLines.some((l) => l.trim() === "print('INJECTED')")).toBe(false);
+    // Verify lineToBlockId maps to the exact emitted statement lines
+    const blk1Line = Object.entries(py.lineToBlockId).find(([, id]) => id === "blk-1");
+    const blk2Line = Object.entries(py.lineToBlockId).find(([, id]) => id === "blk-2");
+    expect(blk1Line).toBeDefined();
+    expect(blk2Line).toBeDefined();
+    expect(pyLines[Number(blk1Line![0]) - 1]).toContain("t.forward(42)");
+    expect(pyLines[Number(blk2Line![0]) - 1]).toContain("t.right(90)");
+  });
+
+  it("escapes U+2028, U+2029, and NUL in X-Ray string literals and handles Java 9+ '_' keyword", () => {
+    const doc: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "turtle",
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            {
+              id: "say-ctrl",
+              kind: "say",
+              text: { kind: "string", value: "a\u2028b\u2029c\u0000d" },
+            },
+          ],
+        },
+      ],
+    };
+
+    const py = emitBlocksToPython(doc);
+    const java = emitBlocksToJava(doc);
+
+    expect(py.code).toContain('print("a\\u2028b\\u2029c\\u0000d")');
+    expect(java.code).toContain('System.out.println("a\\u2028b\\u2029c\\u0000d");');
+    expect(py.code).not.toContain("\u2028");
+    expect(java.code).not.toContain("\u2029");
+
+    // JLS §3.9: single underscore '_' is a reserved keyword since Java 9
+    expect(sanitizeJavaIdentifier("_")).toBe("var_");
+    expect(sanitizeJavaIdentifier("!")).toBe("var_");
   });
 });

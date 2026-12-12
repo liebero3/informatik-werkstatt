@@ -238,6 +238,17 @@ const VALID_SENSORS = new Set<string>([
 
 const VALID_TRIGGERS = new Set<string>(["on_start", "on_key_pressed", "on_broadcast"]);
 
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f\u2028\u2029]/;
+
+function isSafeIdentifierString(value: unknown, maxLen = 64): value is string {
+  return (
+    typeof value === "string" &&
+    value.trim().length > 0 &&
+    value.length <= maxLen &&
+    !CONTROL_CHAR_RE.test(value)
+  );
+}
+
 interface ValidationState {
   nodeCount: number;
   maxDepth: number;
@@ -427,13 +438,15 @@ function parseBlockNode(
   }
 
   const rawId = getOwn(raw, "id");
-  const id =
-    typeof rawId === "string" && rawId.trim().length > 0 && rawId.length <= 64
-      ? rawId.trim()
-      : (() => {
-          state.issues.push({ path: `${path}.id`, message: "Block 'id' must be a non-empty string." });
-          return `missing-${state.nodeCount}`;
-        })();
+  const id = isSafeIdentifierString(rawId, 64)
+    ? rawId.trim()
+    : (() => {
+        state.issues.push({
+          path: `${path}.id`,
+          message: "Block 'id' must be a non-empty string (<= 64 chars) without control characters.",
+        });
+        return `missing-${state.nodeCount}`;
+      })();
 
   const kind = getOwn(raw, "kind");
   switch (kind) {
@@ -497,10 +510,10 @@ function parseBlockNode(
       };
     case "broadcast": {
       const eventName = getOwn(raw, "eventName");
-      if (typeof eventName !== "string" || eventName.trim().length === 0 || eventName.length > 64) {
+      if (!isSafeIdentifierString(eventName, 64)) {
         state.issues.push({
           path: `${path}.eventName`,
-          message: "Broadcast 'eventName' must be a non-empty string (<= 64 chars).",
+          message: "Broadcast 'eventName' must be a non-empty string (<= 64 chars) without control characters.",
         });
         return { id, kind: "broadcast", eventName: "" };
       }
@@ -668,12 +681,12 @@ function parseInternal(input: unknown): {
         continue;
       }
       const rawId = getOwn(fRaw, "id");
-      const id =
-        typeof rawId === "string" && rawId.trim().length > 0 && rawId.length <= 64
-          ? rawId.trim()
-          : `fiber-${i}`;
-      if (typeof rawId !== "string" || rawId.trim().length === 0) {
-        state.issues.push({ path: `${fPath}.id`, message: "Fiber 'id' must be a non-empty string." });
+      const id = isSafeIdentifierString(rawId, 64) ? rawId.trim() : `fiber-${i}`;
+      if (!isSafeIdentifierString(rawId, 64)) {
+        state.issues.push({
+          path: `${fPath}.id`,
+          message: "Fiber 'id' must be a non-empty string (<= 64 chars) without control characters.",
+        });
       } else if (seenFiberIds.has(id)) {
         state.issues.push({ path: `${fPath}.id`, message: `Duplicate fiber id '${id}'.` });
       }
@@ -690,8 +703,13 @@ function parseInternal(input: unknown): {
         rawTrigger === "on_key_pressed" || rawTrigger === "on_broadcast" ? rawTrigger : "on_start";
 
       const rawKey = getOwn(fRaw, "key");
-      const key = typeof rawKey === "string" && rawKey.trim().length > 0 ? rawKey.trim() : undefined;
-      if (trigger === "on_key_pressed" && key === undefined) {
+      const key = isSafeIdentifierString(rawKey, 64) ? rawKey.trim() : undefined;
+      if (rawKey !== undefined && key === undefined) {
+        state.issues.push({
+          path: `${fPath}.key`,
+          message: "Fiber 'key' must be a non-empty string (<= 64 chars) without control characters.",
+        });
+      } else if (trigger === "on_key_pressed" && key === undefined) {
         state.issues.push({
           path: `${fPath}.key`,
           message: "Fiber with trigger 'on_key_pressed' requires a non-empty 'key'.",
@@ -699,11 +717,15 @@ function parseInternal(input: unknown): {
       }
 
       const rawEventName = getOwn(fRaw, "eventName");
-      const eventName =
-        typeof rawEventName === "string" && rawEventName.trim().length > 0
-          ? rawEventName.trim()
-          : undefined;
-      if (trigger === "on_broadcast" && eventName === undefined) {
+      const eventName = isSafeIdentifierString(rawEventName, 64)
+        ? rawEventName.trim()
+        : undefined;
+      if (rawEventName !== undefined && eventName === undefined) {
+        state.issues.push({
+          path: `${fPath}.eventName`,
+          message: "Fiber 'eventName' must be a non-empty string (<= 64 chars) without control characters.",
+        });
+      } else if (trigger === "on_broadcast" && eventName === undefined) {
         state.issues.push({
           path: `${fPath}.eventName`,
           message: "Fiber with trigger 'on_broadcast' requires a non-empty 'eventName'.",

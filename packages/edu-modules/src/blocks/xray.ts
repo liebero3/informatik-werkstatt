@@ -111,6 +111,7 @@ const JAVA_KEYWORDS = new Set<string>([
   "false",
   "null",
   "var",
+  "_",
 ]);
 
 function transliterateGerman(raw: string): string {
@@ -147,9 +148,13 @@ export function sanitizeJavaIdentifier(raw: string): string {
     id = `_${id}`;
   }
   if (JAVA_KEYWORDS.has(id)) {
-    id = `${id}Var`;
+    id = id === "_" ? "var_" : `${id}Var`;
   }
   return id;
+}
+
+function sanitizeSingleLineComment(raw: string): string {
+  return raw.replace(/[\r\n\u2028\u2029\u0000-\u001f\u007f]+/g, " ").trim();
 }
 
 function escapeQuotedString(raw: string): string {
@@ -158,7 +163,10 @@ function escapeQuotedString(raw: string): string {
     .replaceAll('"', '\\"')
     .replaceAll("\n", "\\n")
     .replaceAll("\r", "\\r")
-    .replaceAll("\t", "\\t");
+    .replaceAll("\t", "\\t")
+    .replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, (ch) =>
+      `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+    );
 }
 
 function emitPythonSensor(sensor: SensorKind): string {
@@ -347,7 +355,7 @@ export function emitBlocksToPython(doc: BlockProgramDocument): XRayEmissionResul
   for (const fiber of startFibers) {
     pushLine("");
     if (startFibers.length > 1) {
-      pushLine(`# Start-Strang: ${fiber.id}`);
+      pushLine(`# Start-Strang: ${sanitizeSingleLineComment(fiber.id)}`);
     }
     emitBlocks(fiber.blocks, 0);
   }

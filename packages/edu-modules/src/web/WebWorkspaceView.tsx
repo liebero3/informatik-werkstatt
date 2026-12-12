@@ -63,6 +63,7 @@ export function WebWorkspaceView({
 
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const portRef = useRef<MessagePort | null>(null);
+  const lastRenderedDocRef = useRef<WebProjectDocument | null>(null);
 
   // Keep activePath valid when document files change
   const effectiveActiveFile = useMemo(() => {
@@ -80,14 +81,19 @@ export function WebWorkspaceView({
     return createSandboxHandshakeConfig(sandboxUrl, parentOrigin);
   }, [parentOrigin, reloadCounter, sandboxUrl]);
 
-  // Establish fail-closed MessageChannel handshake with Zone-4 sandbox.html
+  // Establish fail-closed one-shot MessageChannel handshake with Zone-4 sandbox.html
   useEffect(() => {
     setSandboxStatus("connecting");
+    lastRenderedDocRef.current = null;
+
     const onMessage = (event: MessageEvent<unknown>): void => {
       const iframeWin = iframeRef.current?.contentWindow ?? null;
-      if (!handshake.isValidReadyEvent(event, iframeWin)) {
+      if (!handshake.acceptReadyEvent(event, iframeWin)) {
         return;
       }
+      // One-shot teardown matching `sandbox.ts`: remove window listener immediately after valid ready
+      window.removeEventListener("message", onMessage);
+
       if (portRef.current !== null) {
         portRef.current.close();
         portRef.current = null;
@@ -98,7 +104,9 @@ export function WebWorkspaceView({
 
       const targetOrigin = handshake.getInitTargetOrigin(event.origin);
       iframeWin?.postMessage(handshake.createInitMessage(), targetOrigin, [channel.port2]);
-      channel.port1.postMessage(handshake.createRenderMessage(docRef.current));
+      const currentDoc = docRef.current;
+      channel.port1.postMessage(handshake.createRenderMessage(currentDoc));
+      lastRenderedDocRef.current = currentDoc;
       setSandboxStatus("ready");
     };
 
@@ -117,6 +125,7 @@ export function WebWorkspaceView({
       const port = portRef.current;
       if (port !== null) {
         port.postMessage(handshake.createRenderMessage(nextDoc));
+        lastRenderedDocRef.current = nextDoc;
       } else {
         setReloadCounter((c) => c + 1);
       }
@@ -124,10 +133,15 @@ export function WebWorkspaceView({
     [handshake],
   );
 
-  // Re-render live preview automatically when document changes and port is connected
+  // Re-render live preview only when document actually changes after initial handshake render
   useEffect(() => {
-    if (sandboxStatus === "ready" && portRef.current !== null) {
+    if (
+      sandboxStatus === "ready" &&
+      portRef.current !== null &&
+      lastRenderedDocRef.current !== doc
+    ) {
       portRef.current.postMessage(handshake.createRenderMessage(doc));
+      lastRenderedDocRef.current = doc;
     }
   }, [doc, handshake, sandboxStatus]);
 

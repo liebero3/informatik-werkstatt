@@ -24,6 +24,14 @@ import {
 export const MAX_ACTIVE_FIBERS = 32;
 export const MAX_STEPS = 2000;
 export const MAX_LOOPS_PER_BLOCK = 2000;
+export const MAX_STRING_LENGTH = 8192;
+
+class BlocksRuntimeLimitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "BlocksRuntimeLimitError";
+  }
+}
 
 export type BlockValue = number | string | boolean;
 
@@ -246,6 +254,11 @@ export class BlocksVm {
         case "number":
           return expr.value;
         case "string":
+          if (expr.value.length > MAX_STRING_LENGTH) {
+            throw new BlocksRuntimeLimitError(
+              `Maximale Zeichenkettenlänge überschritten (max. ${MAX_STRING_LENGTH} Zeichen).`,
+            );
+          }
           return expr.value;
         case "boolean":
           return expr.value;
@@ -270,7 +283,14 @@ export class BlocksVm {
           switch (expr.op) {
             case "+":
               if (typeof left === "string" || typeof right === "string") {
-                return `${toDisplayString(left)}${toDisplayString(right)}`;
+                const leftStr = toDisplayString(left);
+                const rightStr = toDisplayString(right);
+                if (leftStr.length + rightStr.length > MAX_STRING_LENGTH) {
+                  throw new BlocksRuntimeLimitError(
+                    `Maximale Zeichenkettenlänge überschritten (max. ${MAX_STRING_LENGTH} Zeichen).`,
+                  );
+                }
+                return `${leftStr}${rightStr}`;
               }
               return toNumber(left) + toNumber(right);
             case "-":
@@ -380,7 +400,15 @@ export class BlocksVm {
             executedBlockId = top.blockId;
             break;
           }
-          const condVal = toBoolean(evalExpr(top.cond));
+          let condVal: boolean;
+          try {
+            condVal = toBoolean(evalExpr(top.cond));
+          } catch (err) {
+            fiber.stack.pop();
+            stepError = err instanceof Error ? err.message : String(err);
+            executedBlockId = top.blockId;
+            break;
+          }
           if (!condVal) {
             fiber.stack.pop();
             executedBlockId = top.blockId;
@@ -403,6 +431,7 @@ export class BlocksVm {
         executedBlockId = node.id;
         setAnchor(node.id);
 
+        try {
         switch (node.kind) {
           case "repeat": {
             const rawTimes = Math.floor(toNumber(evalExpr(node.times)));
@@ -568,6 +597,10 @@ export class BlocksVm {
             }
             break;
           }
+        }
+        } catch (err) {
+          stepError = err instanceof Error ? err.message : String(err);
+          break;
         }
       }
 

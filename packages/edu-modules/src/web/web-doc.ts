@@ -79,6 +79,14 @@ export interface SandboxHandshakeConfig {
     event: { readonly source: unknown; readonly origin: string; readonly data: unknown },
     iframeWindow: unknown,
   ) => boolean;
+  /**
+   * One-shot guard: returns `true` at most once for the first valid ready event,
+   * rejecting any subsequent or spoofed ready messages for this handshake instance.
+   */
+  readonly acceptReadyEvent: (
+    event: { readonly source: unknown; readonly origin: string; readonly data: unknown },
+    iframeWindow: unknown,
+  ) => boolean;
   readonly createInitMessage: () => SandboxInitMessage;
   readonly getInitTargetOrigin: (readyEventOrigin: string) => string;
   readonly createRenderMessage: (doc: WebProjectDocument) => SandboxRenderPayload;
@@ -406,29 +414,43 @@ export function createSandboxHandshakeConfig(
     expectedSandboxOrigin = null;
   }
 
+  let acceptedReady = false;
+
+  const isValidReadyEvent = (
+    event: { readonly source: unknown; readonly origin: string; readonly data: unknown },
+    iframeWindow: unknown,
+  ): boolean => {
+    if (iframeWindow === null || iframeWindow === undefined || event.source !== iframeWindow) {
+      return false;
+    }
+    // `sandbox="allow-scripts"` without `allow-same-origin` always produces opaque origin `"null"`.
+    const originOk =
+      event.origin === "null" ||
+      (expectedSandboxOrigin !== null && event.origin === expectedSandboxOrigin);
+    if (!originOk) {
+      return false;
+    }
+    const data = event.data as { type?: unknown; nonce?: unknown } | null;
+    return (
+      data !== null &&
+      typeof data === "object" &&
+      data.type === "oide:sandbox:ready" &&
+      data.nonce === nonce
+    );
+  };
+
   return {
     nonce,
     iframeUrl,
     parentOrigin: new URL(parentOrigin).origin,
     expectedSandboxOrigin,
-    isValidReadyEvent(event, iframeWindow): boolean {
-      if (iframeWindow === null || iframeWindow === undefined || event.source !== iframeWindow) {
+    isValidReadyEvent,
+    acceptReadyEvent(event, iframeWindow): boolean {
+      if (acceptedReady || !isValidReadyEvent(event, iframeWindow)) {
         return false;
       }
-      // `sandbox="allow-scripts"` without `allow-same-origin` always produces opaque origin `"null"`.
-      const originOk =
-        event.origin === "null" ||
-        (expectedSandboxOrigin !== null && event.origin === expectedSandboxOrigin);
-      if (!originOk) {
-        return false;
-      }
-      const data = event.data as { type?: unknown; nonce?: unknown } | null;
-      return (
-        data !== null &&
-        typeof data === "object" &&
-        data.type === "oide:sandbox:ready" &&
-        data.nonce === nonce
-      );
+      acceptedReady = true;
+      return true;
     },
     createInitMessage(): SandboxInitMessage {
       return {
