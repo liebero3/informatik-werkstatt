@@ -5,10 +5,18 @@ import {
   buildSqlRowDetailEntries,
   classifySqlCell,
   computeQueryStepDeltas,
+  detectUniqueCommonKeyColumn,
+  formatSqlComparisonSummaryDe,
   formatSqlResultSummaryDe,
+  hasAmbiguousSqlKeyColumn,
+  normalizeSqlCellForCompare,
   orderColumnsWithPinned,
   resolvePinnedColumn,
+  resolveSqlCompareKeyColumn,
+  resolveSqlCompareNotices,
+  toSqlComparableResult,
 } from "./sql-result-helpers.js";
+import { compareSqlResults } from "../run-compare.js";
 
 describe("SQL mobile result helpers (#124)", () => {
   const eightColumns = [
@@ -156,5 +164,151 @@ describe("SQL mobile result helpers (#124)", () => {
     expect(deltas[2]?.addedColumns).toEqual(["likes_count"]);
     expect(deltas[2]?.removedColumns).toEqual(["user_id", "grade_level", "post_id"]);
     expect(deltas[2]?.affectedColumns).toEqual(["likes_count", "username"]);
+  });
+});
+
+describe("SQL run comparison helpers (#122)", () => {
+  it("normalizes record rows into SqlComparableResult while preserving NULL, empty string, and truncated", () => {
+    const comparable = toSqlComparableResult({
+      columns: ["user_id", "username", "bio", "active"],
+      rows: [
+        { user_id: 1, username: "ada", bio: null, active: true },
+        { user_id: 2, username: "alan", bio: "", active: false },
+      ],
+      truncated: true,
+    });
+
+    expect(comparable.columns).toEqual(["user_id", "username", "bio", "active"]);
+    expect(comparable.truncated).toBe(true);
+    expect(comparable.rows).toEqual([
+      [1, "ada", null, true],
+      [2, "alan", "", false],
+    ]);
+    expect(normalizeSqlCellForCompare(undefined)).toBeNull();
+    expect(normalizeSqlCellForCompare(42n)).toBe("42");
+  });
+
+  it("auto-detects an unambiguous id-like key column and rejects duplicate or NULL keys", () => {
+    const baseline = toSqlComparableResult({
+      columns: ["grade", "user_id", "likes"],
+      rows: [
+        { grade: "Q1", user_id: 10, likes: 5 },
+        { grade: "Q1", user_id: 11, likes: 9 },
+      ],
+    });
+    const current = toSqlComparableResult({
+      columns: ["grade", "user_id", "likes"],
+      rows: [
+        { grade: "Q1", user_id: 11, likes: 12 },
+        { grade: "Q1", user_id: 10, likes: 5 },
+        { grade: "EF", user_id: 12, likes: 1 },
+      ],
+    });
+
+    expect(detectUniqueCommonKeyColumn(baseline, current)).toBe("user_id");
+    expect(hasAmbiguousSqlKeyColumn(baseline, "grade")).toBe(true);
+    expect(hasAmbiguousSqlKeyColumn(baseline, "user_id")).toBe(false);
+
+    const autoKey = resolveSqlCompareKeyColumn(baseline, current, "__auto__");
+    expect(autoKey).toEqual({ keyColumn: "user_id", mode: "auto", ambiguous: false });
+
+    const posKey = resolveSqlCompareKeyColumn(baseline, current, "__position__");
+    expect(posKey).toEqual({ keyColumn: undefined, mode: "position", ambiguous: false });
+
+    const manualAmbiguous = resolveSqlCompareKeyColumn(baseline, current, "grade");
+    expect(manualAmbiguous).toEqual({ keyColumn: "grade", mode: "manual", ambiguous: true });
+
+    const cmp = compareSqlResults(baseline, current, { keyColumn: autoKey.keyColumn! });
+    expect(cmp.comparable).toBe(true);
+    expect(cmp.identical).toBe(false);
+    expect(cmp.changedRowCount).toBe(1);
+    expect(cmp.addedRowCount).toBe(1);
+    expect(cmp.unchangedRowCount).toBe(1);
+    expect(cmp.firstDeviationDe).toContain("user_id = 11");
+    expect(formatSqlComparisonSummaryDe(cmp)).toContain("Δ 1 geändert");
+    expect(formatSqlComparisonSummaryDe(cmp)).toContain("+1 neu");
+  });
+
+  it("falls back to positional comparison when no common column is unique", () => {
+    const baseline = toSqlComparableResult({
+      columns: ["grade", "likes"],
+      rows: [
+        { grade: "Q1", likes: 5 },
+        { grade: "Q1", likes: 5 },
+      ],
+    });
+    const current = toSqlComparableResult({
+      columns: ["grade", "likes"],
+      rows: [
+        { grade: "Q1", likes: 5 },
+        { grade: "Q1", likes: 5 },
+      ],
+    });
+
+    const resolved = resolveSqlCompareKeyColumn(baseline, current, "__auto__");
+    expect(resolved).toEqual({ keyColumn: undefined, mode: "position", ambiguous: false });
+
+    const cmp = compareSqlResults(baseline, current);
+    expect(cmp.identical).toBe(true);
+    expect(formatSqlComparisonSummaryDe(cmp)).toBe("Identisch (2 Zeilen)");
+  });
+
+  it("reports honest warnings for combined column-mismatch + truncation, ambiguous keys, and DML after SELECT", () => {
+    const truncatedBaseline = toSqlComparableResult({
+      columns: ["user_id", "grade"],
+      rows: [
+        { user_id: 1, grade: "Q1" },
+        { user_id: 2, grade: "Q1" },
+      ],
+      truncated: true,
+    });
+    const extraColumnCurrent = toSqlComparableResult({
+      columns: ["user_id", "grade", "likes"],
+      rows: [
+        { user_id: 1, grade: "Q1", likes: 4 },
+        { user_id: 2, grade: "Q1", likes: 9 },
+      ],
+      truncated: false,
+    });
+
+    const ambiguousKey = resolveSqlCompareKeyColumn(
+      truncatedBaseline,
+      extraColumnCurrent,
+      "grade",
+    );
+    const cmp = compareSqlResults(truncatedBaseline, extraColumnCurrent, {
+      keyColumn: ambiguousKey.keyColumn!,
+    });
+
+    const notices = resolveSqlCompareNotices({
+      baselineResult: truncatedBaseline,
+      currentResult: extraColumnCurrent,
+      currentHasError: false,
+      currentErrorMessage: null,
+      hasExecutedResponse: true,
+      comparison: cmp,
+      resolvedKey: ambiguousKey,
+    });
+
+    // Both column mismatch AND truncation warnings are shown explicitly
+    expect(notices.warningsDe.some((w) => w.includes("Spalten"))).toBe(true);
+    expect(notices.warningsDe.some((w) => w.includes("gekürzt"))).toBe(true);
+    // Ambiguous key warning + non-contradictory mapping label
+    expect(notices.warningsDe.some((w) => w.includes("nicht eindeutig"))).toBe(true);
+    expect(notices.mappingLabelDe).not.toContain("Eindeutige Zuordnung");
+    expect(notices.mappingLabelDe).toContain("nicht eindeutig");
+
+    // 0-column / DML statement after a pinned SELECT
+    const dmlNotices = resolveSqlCompareNotices({
+      baselineResult: truncatedBaseline,
+      currentResult: null,
+      currentHasError: false,
+      currentErrorMessage: null,
+      hasExecutedResponse: true,
+      comparison: null,
+      resolvedKey: { keyColumn: undefined, mode: "position", ambiguous: false },
+    });
+    expect(dmlNotices.warningsDe).toHaveLength(1);
+    expect(dmlNotices.warningsDe[0]).toContain("keine Ergebnistabelle");
   });
 });
