@@ -286,6 +286,64 @@
     gap: 8px;
   }
 
+  .oide-menu-status {
+    padding: 6px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .oide-menu-status-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .oide-mobile-status-banner {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px max(12px, env(safe-area-inset-right, 0px)) 6px
+      max(12px, env(safe-area-inset-left, 0px));
+    background: var(--oide-danger-soft);
+    border-bottom: 1px solid var(--oide-danger);
+    color: var(--oide-danger);
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+
+  .oide-mobile-status-banner-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .oide-pane-title-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .oide-mobile-status-chip {
+    display: none;
+    border: 1px solid transparent;
+    cursor: pointer;
+    min-height: 28px;
+    padding: 2px 8px;
+  }
+
+  @media (max-width: 839px) {
+    .oide-mobile-status-chip {
+      display: inline-flex;
+    }
+  }
+
   /* Main Body containing Zone B + Zone C + SplitHandle + Zone D */
   .oide-shell-body {
     flex: 1 1 auto;
@@ -587,6 +645,73 @@
   .oide-shell[data-fullscreen="primary"] .oide-mobile-nav,
   .oide-shell[data-fullscreen="stage"] .oide-mobile-nav {
     display: none;
+  }
+
+  /* Compact chrome while virtual keyboard is open so the editor stays clearly visible (#103) */
+  .oide-shell[data-keyboard-open="true"] .oide-zone-a {
+    min-height: calc(40px + env(safe-area-inset-top, 0px));
+  }
+
+  .oide-shell[data-keyboard-open="true"] .oide-topbar-inner {
+    height: 40px;
+  }
+
+  .oide-shell[data-keyboard-open="true"] .oide-pane-header {
+    min-height: 32px;
+    padding: 2px 8px;
+  }
+
+  .oide-shell[data-keyboard-open="true"] .oide-toolbar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding: 3px 6px;
+    gap: 4px;
+  }
+
+  .oide-shell[data-keyboard-open="true"] .oide-tabbar-strip {
+    padding: 2px 6px;
+  }
+
+  .oide-shell[data-keyboard-open="true"] .oide-cm6-host .cm-scroller {
+    padding-bottom: 52px;
+  }
+
+  /* Short-height landscape viewports (e.g. 844 × 390): keep panes scrollable & editable (#104) */
+  @media (max-height: 500px) {
+    .oide-zone-a {
+      min-height: calc(40px + env(safe-area-inset-top, 0px));
+    }
+
+    .oide-topbar-inner {
+      height: 40px;
+    }
+
+    .oide-pane-header {
+      min-height: 32px;
+      padding: 2px 8px;
+    }
+
+    .oide-toolbar {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      padding: 4px 8px;
+      gap: 4px;
+    }
+
+    .oide-workspace-pane {
+      overflow-y: auto;
+    }
+
+    .oide-workspace-editor-slot {
+      min-height: 140px;
+      overflow: auto;
+    }
+
+    .oide-mobile-nav {
+      min-height: calc(44px + env(safe-area-inset-bottom, 0px));
+      padding-top: 2px;
+      padding-bottom: max(2px, env(safe-area-inset-bottom, 0px));
+    }
   }
 
   @media (max-width: 839px) {

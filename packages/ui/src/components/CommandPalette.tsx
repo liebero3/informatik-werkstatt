@@ -2,6 +2,7 @@ import type { ComponentChildren } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ThemeId } from "@oide/contracts";
 import { CloseIcon, KeyboardIcon, SearchIcon } from "./Icons.js";
+import { useDialogFocusTrap } from "./focus-trap.js";
 
 export type CommandPaletteGroup =
   | "action"
@@ -305,8 +306,10 @@ export function CommandPalette({
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   const filtered = useMemo(
     () =>
@@ -323,25 +326,17 @@ export function CommandPalette({
     [filtered],
   );
 
+  useDialogFocusTrap(open, dialogRef, {
+    initialFocusRef: inputRef,
+    onEscape: () => onCloseRef.current(),
+  });
+
   useEffect(() => {
     if (!open) {
       return;
     }
     setQuery("");
     setActiveIndex(0);
-    if (typeof document !== "undefined") {
-      previousFocusRef.current =
-        document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    }
-    const frame = typeof requestAnimationFrame === "function"
-      ? requestAnimationFrame(() => inputRef.current?.focus())
-      : null;
-    return () => {
-      if (frame !== null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(frame);
-      }
-      previousFocusRef.current?.focus();
-    };
   }, [open]);
 
   useEffect(() => {
@@ -350,11 +345,21 @@ export function CommandPalette({
     }
   }, [activeIndex, orderedItems.length]);
 
+  const activeItem = orderedItems[activeIndex];
+
+  useEffect(() => {
+    if (!open || activeItem === undefined || typeof document === "undefined") {
+      return;
+    }
+    const activeEl = document.getElementById(`oide-palette-opt-${activeItem.id}`);
+    if (activeEl !== null && typeof activeEl.scrollIntoView === "function") {
+      activeEl.scrollIntoView({ block: "nearest" });
+    }
+  }, [activeItem, open]);
+
   if (!open) {
     return null;
   }
-
-  const activeItem = orderedItems[activeIndex];
 
   const handleKeyDown = (event: KeyboardEvent) => {
     if (event.key === "Escape") {
@@ -399,6 +404,8 @@ export function CommandPalette({
       }}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         class="oide-modal oide-palette"
         role="dialog"
         aria-modal="true"
@@ -454,6 +461,7 @@ export function CommandPalette({
                       key={item.id}
                       id={`oide-palette-opt-${item.id}`}
                       type="button"
+                      tabIndex={-1}
                       role="option"
                       aria-selected={selected}
                       class="oide-palette-item"

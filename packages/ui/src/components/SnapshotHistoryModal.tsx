@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ThemeId } from "@oide/contracts";
 import { CloseIcon, HistoryIcon } from "./Icons.js";
+import { useDialogFocusTrap } from "./focus-trap.js";
 
 export type LineDiffKind = "equal" | "add" | "remove";
 
@@ -304,8 +305,8 @@ export function SnapshotHistoryModal({
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [selectedFile, setSelectedFile] = useState(initialFilePath ?? "");
   const [confirmRestore, setConfirmRestore] = useState(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const initialFilePathRef = useRef(initialFilePath);
@@ -339,8 +340,13 @@ export function SnapshotHistoryModal({
     return computeLineDiff(beforeText, afterText);
   }, [currentFiles, effectiveFile, selectedSnapshot]);
 
+  useDialogFocusTrap(open, dialogRef, {
+    initialFocusRef: closeBtnRef,
+    onEscape: () => onCloseRef.current(),
+  });
+
   useEffect(() => {
-    if (!open || typeof document === "undefined") {
+    if (!open) {
       return;
     }
     setSelectedIndex(0);
@@ -348,22 +354,6 @@ export function SnapshotHistoryModal({
     if (initialFilePathRef.current !== undefined) {
       setSelectedFile(initialFilePathRef.current);
     }
-    previousFocusRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    closeBtnRef.current?.focus();
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        onCloseRef.current();
-      }
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("keydown", handleKeyDown);
-      previousFocusRef.current?.focus();
-    };
   }, [open]);
 
   if (!open) {
@@ -383,6 +373,8 @@ export function SnapshotHistoryModal({
       }}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         class="oide-modal oide-history-modal"
         role="dialog"
         aria-modal="true"

@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef } from "preact/hooks";
+import { useMemo, useRef } from "preact/hooks";
 import type { ThemeId } from "@oide/contracts";
 import { isApplePlatform } from "../shortcuts.js";
 import { CloseIcon, KeyboardIcon } from "./Icons.js";
+import { useDialogFocusTrap } from "./focus-trap.js";
 
 export type ShortcutGroup = "execution" | "navigation" | "editor";
 
@@ -101,34 +102,17 @@ export function ShortcutHelpModal({
   profileId,
   motionMode,
 }: ShortcutHelpModalProps) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
   const items = useMemo(() => shortcuts ?? getDefaultShortcuts(), [shortcuts]);
 
-  useEffect(() => {
-    if (!open || typeof document === "undefined") {
-      return;
-    }
-    previousFocusRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    closeBtnRef.current?.focus();
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        onCloseRef.current();
-      }
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("keydown", handleKeyDown);
-      previousFocusRef.current?.focus();
-    };
-  }, [open]);
+  useDialogFocusTrap(open, dialogRef, {
+    initialFocusRef: closeBtnRef,
+    onEscape: () => onCloseRef.current(),
+  });
 
   if (!open) {
     return null;
@@ -147,6 +131,8 @@ export function ShortcutHelpModal({
       }}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         class="oide-modal oide-shortcut-modal"
         role="dialog"
         aria-modal="true"

@@ -1,11 +1,34 @@
 import type { ComponentChildren } from "preact";
-import { useCallback, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+
+export interface DiagramFitBounds {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface DiagramViewportTransform {
+  readonly scale: number;
+  readonly offsetX: number;
+  readonly offsetY: number;
+}
+
+export interface DiagramFitOptions {
+  readonly minScale?: number;
+  readonly maxScale?: number;
+  readonly paddingPx?: number;
+}
 
 export interface DiagramViewportProps {
   readonly ariaLabel?: string;
   readonly minScale?: number;
   readonly maxScale?: number;
   readonly initialScale?: number;
+  /** Automatically fits SVG content into the viewport on mount and resize until the user zooms/pans manually (#105). */
+  readonly autoFit?: boolean;
+  /** Padding around fitted SVG content in pixels (default 24). */
+  readonly fitPaddingPx?: number;
   readonly children: ComponentChildren;
 }
 
@@ -14,31 +37,171 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 /**
- * Accessible SVG zoom/pan viewport with keyboard controls (`+`, `-`, `0`, Arrow keys),
- * pointer panning, wheel zooming, and a one-click reset button.
+ * Pure helper computing a centered scale + translate transform that fits
+ * `contentBounds` inside a viewport of `viewportWidth × viewportHeight` with padding (#105).
+ */
+export function computeFitTransform(
+  viewportWidth: number,
+  viewportHeight: number,
+  contentBounds: DiagramFitBounds,
+  options: DiagramFitOptions = {},
+): DiagramViewportTransform {
+  const minScale = options.minScale ?? 0.4;
+  const maxScale = options.maxScale ?? 3;
+  const paddingPx = Math.max(0, options.paddingPx ?? 24);
+
+  if (
+    viewportWidth <= 0 ||
+    viewportHeight <= 0 ||
+    contentBounds.width <= 0 ||
+    contentBounds.height <= 0
+  ) {
+    return { scale: 1, offsetX: 0, offsetY: 0 };
+  }
+
+  const availW = Math.max(1, viewportWidth - paddingPx * 2);
+  const availH = Math.max(1, viewportHeight - paddingPx * 2);
+  const fitCap = Math.min(maxScale, 1);
+  const rawScale = Math.min(availW / contentBounds.width, availH / contentBounds.height, fitCap);
+  const scale = Number(clamp(rawScale, minScale, maxScale).toFixed(2));
+  const scaledW = contentBounds.width * scale;
+  const scaledH = contentBounds.height * scale;
+  const offsetX = Math.round((viewportWidth - scaledW) / 2 - contentBounds.x * scale);
+  const offsetY = Math.round((viewportHeight - scaledH) / 2 - contentBounds.y * scale);
+
+  return { scale, offsetX, offsetY };
+}
+
+function measureSvgContentBounds(canvasEl: HTMLDivElement | null): DiagramFitBounds | null {
+  if (canvasEl === null) {
+    return null;
+  }
+  const svg = canvasEl.querySelector("svg");
+  if (svg === null) {
+    return null;
+  }
+  if (typeof svg.getBBox === "function") {
+    try {
+      const bbox = svg.getBBox();
+      if (bbox.width > 0 && bbox.height > 0) {
+        return {
+          x: bbox.x,
+          y: bbox.y,
+          width: bbox.width,
+          height: bbox.height,
+        };
+      }
+    } catch {
+      // Fallback to viewBox / explicit width & height when SVG is not yet laid out.
+    }
+  }
+  const vb = svg.viewBox?.baseVal;
+  if (vb !== undefined && vb !== null && vb.width > 0 && vb.height > 0) {
+    return { x: vb.x, y: vb.y, width: vb.width, height: vb.height };
+  }
+  const attrW = Number(svg.getAttribute("width"));
+  const attrH = Number(svg.getAttribute("height"));
+  if (Number.isFinite(attrW) && Number.isFinite(attrH) && attrW > 0 && attrH > 0) {
+    return { x: 0, y: 0, width: attrW, height: attrH };
+  }
+  return null;
+}
+
+/**
+ * Accessible SVG zoom/pan viewport with keyboard controls (`+`, `-`, `0`, `F`, Arrow keys),
+ * pointer panning, wheel zooming, auto-fit on mount/resize, and one-tap "Einpassen" + reset buttons (#105).
  */
 export function DiagramViewport({
   ariaLabel = "Interaktives Diagramm",
   minScale = 0.4,
   maxScale = 3,
   initialScale = 1,
+  autoFit = true,
+  fitPaddingPx = 24,
   children,
 }: DiagramViewportProps) {
   const [scale, setScale] = useState(initialScale);
   const [offset, setOffset] = useState({ x: 0, y: 0 });
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLDivElement | null>(null);
+  const userInteractedRef = useRef(false);
   const dragOrigin = useRef<{ pointerId: number; x: number; y: number } | null>(null);
+
+  const fitToBounds = useCallback(
+    (bounds?: DiagramFitBounds): boolean => {
+      const viewportEl = viewportRef.current;
+      if (viewportEl === null) {
+        return false;
+      }
+      const viewportW = viewportEl.clientWidth;
+      const viewportH = viewportEl.clientHeight;
+      const contentBounds = bounds ?? measureSvgContentBounds(canvasRef.current);
+      if (viewportW <= 0 || viewportH <= 0 || contentBounds === null) {
+        return false;
+      }
+      const next = computeFitTransform(viewportW, viewportH, contentBounds, {
+        minScale,
+        maxScale,
+        paddingPx: fitPaddingPx,
+      });
+      setScale(next.scale);
+      setOffset({ x: next.offsetX, y: next.offsetY });
+      return true;
+    },
+    [fitPaddingPx, maxScale, minScale],
+  );
+
+  useEffect(() => {
+    if (!autoFit) {
+      return;
+    }
+    const runFit = () => {
+      if (!userInteractedRef.current) {
+        fitToBounds();
+      }
+    };
+    const frame =
+      typeof requestAnimationFrame === "function" ? requestAnimationFrame(runFit) : null;
+    if (frame === null) {
+      runFit();
+    }
+    const viewportEl = viewportRef.current;
+    let observer: ResizeObserver | null = null;
+    if (viewportEl !== null && typeof ResizeObserver === "function") {
+      observer = new ResizeObserver(() => {
+        runFit();
+      });
+      observer.observe(viewportEl);
+    }
+    return () => {
+      if (frame !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(frame);
+      }
+      observer?.disconnect();
+    };
+  }, [autoFit, fitToBounds]);
 
   const zoomBy = useCallback(
     (factor: number) => {
+      userInteractedRef.current = true;
       setScale((prev) => Number(clamp(prev * factor, minScale, maxScale).toFixed(2)));
     },
     [maxScale, minScale],
   );
 
   const resetView = useCallback(() => {
+    userInteractedRef.current = true;
     setScale(initialScale);
     setOffset({ x: 0, y: 0 });
   }, [initialScale]);
+
+  const handleFitClick = useCallback(() => {
+    userInteractedRef.current = false;
+    if (!fitToBounds()) {
+      setScale(initialScale);
+      setOffset({ x: 0, y: 0 });
+    }
+  }, [fitToBounds, initialScale]);
 
   const handleKeyDown = useCallback(
     (event: KeyboardEvent) => {
@@ -52,21 +215,28 @@ export function DiagramViewport({
       } else if (event.key === "0") {
         event.preventDefault();
         resetView();
+      } else if (event.key === "f" || event.key === "F") {
+        event.preventDefault();
+        handleFitClick();
       } else if (event.key === "ArrowUp") {
         event.preventDefault();
+        userInteractedRef.current = true;
         setOffset((prev) => ({ x: prev.x, y: prev.y + panStep }));
       } else if (event.key === "ArrowDown") {
         event.preventDefault();
+        userInteractedRef.current = true;
         setOffset((prev) => ({ x: prev.x, y: prev.y - panStep }));
       } else if (event.key === "ArrowLeft") {
         event.preventDefault();
+        userInteractedRef.current = true;
         setOffset((prev) => ({ x: prev.x + panStep, y: prev.y }));
       } else if (event.key === "ArrowRight") {
         event.preventDefault();
+        userInteractedRef.current = true;
         setOffset((prev) => ({ x: prev.x - panStep, y: prev.y }));
       }
     },
-    [resetView, zoomBy],
+    [handleFitClick, resetView, zoomBy],
   );
 
   const handleWheel = useCallback(
@@ -92,6 +262,9 @@ export function DiagramViewport({
     }
     const dx = event.clientX - origin.x;
     const dy = event.clientY - origin.y;
+    if (dx !== 0 || dy !== 0) {
+      userInteractedRef.current = true;
+    }
     dragOrigin.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
     setOffset((prev) => ({ x: prev.x + dx, y: prev.y + dy }));
   }, []);
@@ -104,6 +277,7 @@ export function DiagramViewport({
 
   return (
     <div
+      ref={viewportRef}
       class="oide-diagram-viewport"
       role="region"
       aria-label={ariaLabel}
@@ -116,7 +290,12 @@ export function DiagramViewport({
       onPointerCancel={endPan}
       onLostPointerCapture={endPan}
     >
-      <div class="oide-diagram-controls" role="toolbar" aria-label="Diagramm-Steuerung">
+      <div
+        class="oide-diagram-controls"
+        role="toolbar"
+        aria-label="Diagramm-Steuerung"
+        onPointerDown={(event) => event.stopPropagation()}
+      >
         <button
           type="button"
           class="oide-btn oide-btn--compact"
@@ -136,6 +315,15 @@ export function DiagramViewport({
         <button
           type="button"
           class="oide-btn oide-btn--compact"
+          aria-label="Diagramm einpassen"
+          title="Alles zeigen (F)"
+          onClick={handleFitClick}
+        >
+          Einpassen
+        </button>
+        <button
+          type="button"
+          class="oide-btn oide-btn--compact"
           aria-label="Ansicht zurücksetzen"
           onClick={resetView}
         >
@@ -143,6 +331,7 @@ export function DiagramViewport({
         </button>
       </div>
       <div
+        ref={canvasRef}
         class="oide-diagram-canvas"
         style={{
           transform: `translate(${offset.x}px, ${offset.y}px) scale(${scale})`,
