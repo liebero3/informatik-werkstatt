@@ -7,6 +7,7 @@ import {
   buildFontSizeExtension,
   buildTabSizeExtension,
   darkThemeCompartment,
+  debugCompartment,
   externalSyncAnnotation,
   fontSizeCompartment,
   isDarkTheme,
@@ -22,6 +23,13 @@ import {
   wordWrapCompartment,
 } from "./CodeEditorCm6.js";
 import { getLanguageExtension } from "./language-extensions.js";
+import {
+  activeDebugLineField,
+  createDebugExtension,
+  debugBreakpointsField,
+  setActiveDebugLine,
+  setDebugBreakpoints,
+} from "./debug-extension.js";
 
 function runCommandOnState(
   state: EditorState,
@@ -282,5 +290,23 @@ describe("CodeEditorCm6 editing ergonomics & compartments (Issues #45, #46)", ()
       .map((a) => (typeof a === "function" ? undefined : a.style))
       .filter((s): s is string => typeof s === "string");
     expect(updatedStyles).toContain("--oide-code-size: 20px");
+  });
+
+  it("reconfigures debugCompartment and updates breakpoints & activeDebugLine cleanly", () => {
+    let state = EditorState.create({
+      doc: "int a = 1;\nint b = 2;\nint c = a + b;",
+      extensions: [debugCompartment.of([]), oideEditorTheme],
+    });
+
+    state = state.update({
+      effects: debugCompartment.reconfigure(createDebugExtension()),
+    }).state;
+
+    state = state.update({
+      effects: [setDebugBreakpoints.of([2]), setActiveDebugLine.of(3)],
+    }).state;
+
+    expect(state.field(debugBreakpointsField)).toEqual([2]);
+    expect(state.field(activeDebugLineField)).toBe(3);
   });
 });

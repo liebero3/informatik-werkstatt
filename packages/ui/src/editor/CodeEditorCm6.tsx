@@ -33,6 +33,11 @@ import {
 } from "@codemirror/view";
 import type { ThemeId } from "@oide/contracts";
 import {
+  createDebugExtension,
+  setActiveDebugLine,
+  setDebugBreakpoints,
+} from "./debug-extension.js";
+import {
   createDiagnosticsExtension,
   jumpToEditorPosition,
   normalizeEditorDiagnostics,
@@ -80,6 +85,12 @@ export interface CodeEditorCm6Props {
   readonly lspProvider?: EditorLspProvider;
   /** Optional realtime pair-programming collaboration config (backed by CM6 Compartment). */
   readonly collab?: EditorCollabConfig;
+  /** Optional set of 1-based line numbers with active debugger breakpoints. */
+  readonly breakpoints?: ReadonlySet<number>;
+  /** Invoked when the user clicks/taps or activates a breakpoint gutter line. */
+  readonly onToggleBreakpoint?: (lineNumber: number) => void;
+  /** Optional 1-based line number currently paused in the debugger. */
+  readonly activeDebugLine?: number | null;
   readonly extraExtensions?: readonly Extension[];
   readonly ariaLabel?: string;
   /** Optional explicit font size in px (backed by CM6 Compartment for user settings). */
@@ -157,6 +168,7 @@ export const wordWrapCompartment = new Compartment();
 export const tabSizeCompartment = new Compartment();
 export const lspCompartment = new Compartment();
 export const collabCompartment = new Compartment();
+export const debugCompartment = new Compartment();
 
 export function buildLspExtension(lspProvider?: EditorLspProvider): Extension {
   if (lspProvider === undefined || lspProvider.enabled === false) {
@@ -448,6 +460,9 @@ export function CodeEditorCm6({
   diagnostics = [],
   lspProvider,
   collab,
+  breakpoints,
+  onToggleBreakpoint,
+  activeDebugLine = null,
   extraExtensions = [],
   ariaLabel = "Code-Editor",
   fontSizePx,
@@ -466,6 +481,21 @@ export function CodeEditorCm6({
   onRunShortcutRef.current = onRunShortcut;
   const onApplyQuickFixRef = useRef(onApplyQuickFix);
   onApplyQuickFixRef.current = onApplyQuickFix;
+  const onToggleBreakpointRef = useRef(onToggleBreakpoint);
+  onToggleBreakpointRef.current = onToggleBreakpoint;
+  const breakpointsRef = useRef(breakpoints);
+  breakpointsRef.current = breakpoints;
+  const activeDebugLineRef = useRef(activeDebugLine);
+  activeDebugLineRef.current = activeDebugLine;
+  const hasBreakpointToggle = onToggleBreakpoint !== undefined;
+  const hasBreakpointToggleRef = useRef(hasBreakpointToggle);
+  hasBreakpointToggleRef.current = hasBreakpointToggle;
+  const debugEnabled =
+    hasBreakpointToggle ||
+    (breakpoints !== undefined && breakpoints.size > 0) ||
+    activeDebugLine !== null;
+  const debugEnabledRef = useRef(debugEnabled);
+  debugEnabledRef.current = debugEnabled;
   const themeRef = useRef(theme);
   themeRef.current = theme;
   const readOnlyRef = useRef(readOnly);
@@ -547,6 +577,14 @@ export function CodeEditorCm6({
     const state = EditorState.create({
       doc: value,
       extensions: [
+        debugCompartment.of(
+          debugEnabledRef.current
+            ? createDebugExtension({
+                interactive: hasBreakpointToggleRef.current,
+                getOnToggleBreakpoint: () => onToggleBreakpointRef.current,
+              })
+            : [],
+        ),
         lineNumbers(),
         highlightActiveLineGutter(),
         highlightActiveLine(),
@@ -604,6 +642,15 @@ export function CodeEditorCm6({
     if (normalizedDiagnosticsRef.current.length > 0) {
       view.dispatch({
         effects: setEditorDiagnostics.of(normalizedDiagnosticsRef.current),
+      });
+    }
+    if (debugEnabledRef.current) {
+      const initialBps = breakpointsRef.current ? Array.from(breakpointsRef.current) : [];
+      view.dispatch({
+        effects: [
+          setDebugBreakpoints.of(initialBps),
+          setActiveDebugLine.of(activeDebugLineRef.current),
+        ],
       });
     }
 
@@ -751,6 +798,81 @@ export function CodeEditorCm6({
       effects: setEditorDiagnostics.of(normalizedDiagnostics),
     });
   }, [normalizedDiagnostics]);
+
+  // Reconfigure debug gutter extension only when debug features toggle on/off
+  const didMountDebugEffectRef = useRef(false);
+  useEffect(() => {
+    const view = viewRef.current;
+    if (view === null) {
+      return;
+    }
+    if (!didMountDebugEffectRef.current) {
+      didMountDebugEffectRef.current = true;
+      return;
+    }
+    view.dispatch({
+      effects: debugCompartment.reconfigure(
+        debugEnabled
+          ? createDebugExtension({
+              interactive: hasBreakpointToggle,
+              getOnToggleBreakpoint: () => onToggleBreakpointRef.current,
+            })
+          : [],
+      ),
+    });
+    if (debugEnabled) {
+      const bpList = breakpointsRef.current ? Array.from(breakpointsRef.current) : [];
+      view.dispatch({
+        effects: [
+          setDebugBreakpoints.of(bpList),
+          setActiveDebugLine.of(activeDebugLineRef.current),
+        ],
+      });
+    }
+  }, [debugEnabled, hasBreakpointToggle]);
+
+  // Synchronize debugger breakpoints without recreating the EditorView
+  const breakpointsKey = useMemo(() => {
+    if (breakpoints === undefined || breakpoints.size === 0) {
+      return "";
+    }
+    return Array.from(breakpoints)
+      .filter((n) => Number.isFinite(n))
+      .sort((a, b) => a - b)
+      .join(",");
+  }, [breakpoints]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (view === null || !debugEnabled) {
+      return;
+    }
+    const bpList = breakpoints !== undefined ? Array.from(breakpoints) : [];
+    view.dispatch({
+      effects: setDebugBreakpoints.of(bpList),
+    });
+  }, [breakpointsKey, debugEnabled]);
+
+  // Synchronize active debugger line and scroll into view without stealing focus
+  useEffect(() => {
+    const view = viewRef.current;
+    if (view === null || !debugEnabled) {
+      return;
+    }
+    const effects: import("@codemirror/state").StateEffect<unknown>[] = [
+      setActiveDebugLine.of(activeDebugLine),
+    ];
+    if (
+      activeDebugLine !== null &&
+      Number.isFinite(activeDebugLine) &&
+      activeDebugLine >= 1 &&
+      activeDebugLine <= view.state.doc.lines
+    ) {
+      const line = view.state.doc.line(Math.floor(activeDebugLine));
+      effects.push(EditorView.scrollIntoView(line.from, { y: "center" }));
+    }
+    view.dispatch({ effects });
+  }, [activeDebugLine, debugEnabled]);
 
   // Synchronize external value changes without overwriting newer local input or polluting undo history
   useEffect(() => {

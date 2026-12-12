@@ -25,6 +25,18 @@ import {
 } from "@oide/ui";
 import { StageViewport } from "../stage/StageViewport.js";
 import {
+  clearPinnedRunSnapshots,
+  compareRunOutputs,
+  compareStageRuns,
+  computeSourceDiff,
+  createPinnedRunSnapshot,
+  pinRunSnapshot,
+  removePinnedRunSnapshot,
+  shouldResetWorkspaceSession,
+  type PinnedRunSnapshot,
+  type StageCompareViewMode,
+} from "../run-compare.js";
+import {
   formatElapsedDe,
   PythonExecWorkerClient,
   RUNNING_UI_DELAY_MS,
@@ -35,6 +47,12 @@ import {
   type PythonStarterExampleId,
 } from "./examples.js";
 import type { PythonDiagnostic } from "./lexer.js";
+import {
+  buildPythonWatchTimeline,
+  diffPythonTraceAt,
+  extractPythonSourcePreviewLines,
+  findNextPythonBreakpointIndex,
+} from "./python-debugger.js";
 import type { PythonExitStatus, PythonTraceFrame } from "./vm.js";
 
 export type PythonPanelTab = "stage" | "console" | "variables" | "timetravel";
@@ -135,6 +153,8 @@ export interface PythonWorkspaceViewProps {
   readonly readOnly?: boolean;
   readonly showVmMetrics?: boolean;
   readonly examMode?: boolean;
+  /** Optional session/task/workspace identity key; changing it clears RAM-only debug & compare state. */
+  readonly sessionKey?: string;
   readonly fontSizePx?: number;
   readonly wordWrap?: boolean;
   readonly tabSize?: number;
@@ -181,7 +201,7 @@ export function resolvePythonConsoleNotice(input: {
   if (input.exitStatus === "idle") {
     return {
       kind: "idle",
-      message: "Bereit. Klicke auf „Ausführen“ oder „Debug“.",
+      message: "Bereit. Klicke auf „Ausführen“ oder „Schrittweise starten“.",
     };
   }
   if (input.exitStatus === "ok" && !input.hasDiagnostics) {
@@ -240,6 +260,7 @@ export function PythonWorkspaceView({
   readOnly = false,
   showVmMetrics = false,
   examMode = false,
+  sessionKey,
   fontSizePx,
   wordWrap,
   tabSize,
@@ -270,6 +291,59 @@ export function PythonWorkspaceView({
   const [traceIndex, setTraceIndex] = useState<number>(-1);
   const [finalLocals, setFinalLocals] = useState<Readonly<Record<string, string>>>({});
   const [selectedAnchor, setSelectedAnchor] = useState<SourceAnchor | null>(null);
+
+  // Source-line debugger state (Issue #121) — strictly RAM-only.
+  const [breakpoints, setBreakpoints] = useState<ReadonlySet<number>>(() => new Set());
+  const [watchedVar, setWatchedVar] = useState<string>("");
+  const [showVmDetails, setShowVmDetails] = useState<boolean>(false);
+
+  // Run comparison state (Issue #122) — strictly RAM-only, bounded, auto-cleared on switch.
+  const [pinnedRuns, setPinnedRuns] = useState<readonly PinnedRunSnapshot[]>([]);
+  const [selectedPinnedRunId, setSelectedPinnedRunId] = useState<string | null>(null);
+  const [showCompareSourceDiff, setShowCompareSourceDiff] = useState<boolean>(false);
+  const [stageCompareMode, setStageCompareMode] = useState<StageCompareViewMode>("current");
+  const [stageOverlayOpacity, setStageOverlayOpacity] = useState<number>(50);
+  const [lastRunStdin, setLastRunStdin] = useState<string>("");
+  const lastRunStdinLines = useMemo(
+    () => parsePythonStdinPrefillLines(lastRunStdin),
+    [lastRunStdin],
+  );
+
+  // Automatically clear RAM-only debug & run-comparison state on session/task/workspace switch (#122).
+  const prevSessionKeyRef = useRef<string | undefined>(sessionKey);
+  useEffect(() => {
+    const prevKey = prevSessionKeyRef.current;
+    prevSessionKeyRef.current = sessionKey;
+    if (
+      !shouldResetWorkspaceSession({
+        prevSessionKey: prevKey,
+        nextSessionKey: sessionKey,
+      })
+    ) {
+      return;
+    }
+    setTraceFrames([]);
+    setTraceIndex(-1);
+    setBreakpoints((cur) => (cur.size === 0 ? cur : new Set()));
+    setWatchedVar("");
+    setPinnedRuns(clearPinnedRunSnapshots());
+    setSelectedPinnedRunId(null);
+    setShowCompareSourceDiff(false);
+    setStageCompareMode("current");
+    setLastRunStdin("");
+  }, [sessionKey]);
+
+  const handleToggleBreakpoint = useCallback((lineNumber: number) => {
+    setBreakpoints((prev) => {
+      const next = new Set(prev);
+      if (next.has(lineNumber)) {
+        next.delete(lineNumber);
+      } else {
+        next.add(lineNumber);
+      }
+      return next;
+    });
+  }, []);
 
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [showRunningUi, setShowRunningUi] = useState<boolean>(false);
@@ -499,6 +573,7 @@ export function PythonWorkspaceView({
           : parsePythonStdinPrefillLines(stdinPrefillText);
       const effectiveInteractive =
         stdinOptions !== undefined ? stdinOptions.interactiveInput : true;
+      setLastRunStdin(effectiveStdinLines.join("\n"));
 
       if (stdinOptions === undefined) {
         setStdinHistoryLines(effectiveStdinLines);
@@ -577,7 +652,8 @@ export function PythonWorkspaceView({
 
           if (traceMode && res.trace.length > 0) {
             setTraceFrames(res.trace);
-            setTraceIndex(res.trace.length - 1);
+            // Start cleanly at the first meaningful source step (frame 0), never at the end!
+            setTraceIndex(0);
           } else {
             setTraceFrames([]);
             setTraceIndex(-1);
@@ -585,6 +661,8 @@ export function PythonWorkspaceView({
 
           if (isAwaiting || res.diagnostics.length > 0) {
             requestPanelTab("console");
+          } else if (traceMode && res.trace.length > 0) {
+            requestPanelTab("timetravel");
           } else if (res.stagePackets.length > 0) {
             requestPanelTab("stage");
           } else {
@@ -637,6 +715,13 @@ export function PythonWorkspaceView({
       setStdinCheckpoints([]);
       setStdinEofSent(false);
       setExitStatus((status) => (status === "awaiting_input" ? "idle" : status));
+      setTraceFrames([]);
+      setTraceIndex(-1);
+      setBreakpoints(new Set());
+      setPinnedRuns(clearPinnedRunSnapshots());
+      setSelectedPinnedRunId(null);
+      setShowCompareSourceDiff(false);
+      setStageCompareMode("current");
       baselineSourceRef.current = nextSource;
       onChange?.(nextSource);
     },
@@ -677,11 +762,115 @@ export function PythonWorkspaceView({
 
   const activeFrame: PythonTraceFrame | null =
     traceIndex >= 0 && traceIndex < traceFrames.length ? traceFrames[traceIndex]! : null;
+  const activeDebugLine = activeFrame !== null ? activeFrame.line : null;
 
   const displayedLocals = activeFrame !== null ? activeFrame.locals : finalLocals;
   const displayedStdout =
     activeFrame !== null ? stdout.slice(0, activeFrame.stdoutLen) : stdout;
   const localEntries = useMemo(() => Object.entries(displayedLocals), [displayedLocals]);
+
+  const frameVarDiffs = useMemo(
+    () => diffPythonTraceAt(traceFrames, traceIndex),
+    [traceFrames, traceIndex],
+  );
+  const sourcePreviewLines = useMemo(
+    () => extractPythonSourcePreviewLines(value, activeDebugLine, breakpoints, 1),
+    [activeDebugLine, breakpoints, value],
+  );
+  const watchTimeline = useMemo(
+    () => buildPythonWatchTimeline(traceFrames, traceIndex, watchedVar),
+    [traceFrames, traceIndex, watchedVar],
+  );
+
+  const handleStepBack = useCallback(() => {
+    setTraceIndex((prev) => Math.max(0, prev - 1));
+  }, []);
+  const handleStepForward = useCallback(() => {
+    setTraceIndex((prev) => Math.min(traceFrames.length - 1, prev + 1));
+  }, [traceFrames.length]);
+  const handleContinueToBreakpointOrEnd = useCallback(() => {
+    setTraceIndex((prev) => findNextPythonBreakpointIndex(traceFrames, prev, breakpoints));
+  }, [breakpoints, traceFrames]);
+  const handleStopDebug = useCallback(() => {
+    setTraceFrames([]);
+    setTraceIndex(-1);
+  }, []);
+
+  const selectedPinnedRun = useMemo(
+    () =>
+      pinnedRuns.find((r) => r.id === selectedPinnedRunId) ??
+      pinnedRuns[pinnedRuns.length - 1] ??
+      null,
+    [pinnedRuns, selectedPinnedRunId],
+  );
+
+  const runComparison = useMemo(() => {
+    if (selectedPinnedRun === null) {
+      return null;
+    }
+    return compareRunOutputs(selectedPinnedRun, {
+      exitStatus,
+      stdinLines: lastRunStdinLines,
+      stdout,
+    });
+  }, [exitStatus, lastRunStdinLines, selectedPinnedRun, stdout]);
+
+  const stageComparison = useMemo(() => {
+    if (selectedPinnedRun === null) {
+      return null;
+    }
+    return compareStageRuns(selectedPinnedRun.stagePackets, stagePackets);
+  }, [selectedPinnedRun, stagePackets]);
+
+  const compareSourceDiffs = useMemo(() => {
+    if (!showCompareSourceDiff || selectedPinnedRun === null) {
+      return [];
+    }
+    return computeSourceDiff(selectedPinnedRun.files, [{ path: "main.py", content: value }]);
+  }, [selectedPinnedRun, showCompareSourceDiff, value]);
+
+  const handlePinCurrentRun = useCallback(() => {
+    if (exitStatus === "idle") return;
+    const snap = createPinnedRunSnapshot({
+      workspace: "python",
+      label: `Lauf #${pinnedRuns.length + 1} (${exitStatusLabelDe(exitStatus)})`,
+      exitStatus,
+      files: [{ path: "main.py", content: latestValueRef.current }],
+      stdinLines: lastRunStdinLines,
+      stdout,
+      ...(stagePackets.length > 0 ? { stagePackets } : {}),
+    });
+    setPinnedRuns((prev) => pinRunSnapshot(prev, snap));
+    setSelectedPinnedRunId(snap.id);
+    setShowCompareSourceDiff(false);
+  }, [exitStatus, lastRunStdinLines, pinnedRuns.length, stagePackets, stdout]);
+
+  const handleRerunWithPinnedInputs = useCallback(
+    (snapshot: PinnedRunSnapshot) => {
+      setStdinPrefillText(snapshot.stdinLines.join("\n"));
+      executePython(latestValueRef.current, false, {
+        stdinLines: snapshot.stdinLines,
+        interactiveInput: false,
+      });
+    },
+    [executePython],
+  );
+
+  const handleRemovePinnedRun = useCallback((id: string) => {
+    setPinnedRuns((prev) => {
+      const next = removePinnedRunSnapshot(prev, id);
+      setSelectedPinnedRunId((cur) => (cur === id ? (next[next.length - 1]?.id ?? null) : cur));
+      return next;
+    });
+    setShowCompareSourceDiff(false);
+  }, []);
+
+  const handleClearPinnedRuns = useCallback(() => {
+    setPinnedRuns(clearPinnedRunSnapshots());
+    setSelectedPinnedRunId(null);
+    setShowCompareSourceDiff(false);
+    setStageCompareMode("current");
+  }, []);
 
   const hasAlert =
     exitStatus !== "idle" &&
@@ -722,21 +911,124 @@ export function PythonWorkspaceView({
             Markiert: Zeile {selectedAnchor.line}
           </div>
         ) : null}
-        <div class="oide-workspace-editor-slot">
-          <StageViewport
-            packets={stagePackets}
-            showDemoPicker={false}
-            {...(activeFrame !== null ? { seekSeq: activeFrame.stageSeq } : {})}
-            onSelectSourceAnchor={(anchor) => {
-              setSelectedAnchor(anchor);
-              editorApiRef.current?.jumpToPosition(anchor.line, 1);
-            }}
-            ariaLabel="Python werkstatt-Bühne"
-          />
+        {exitStatus !== "idle" && exitStatus !== "awaiting_input" && !isRunning && stagePackets.length > 0 ? (
+          <div class="oide-toolbar oide-toolbar--bar" style={{ fontSize: "12px", gap: "6px", flexWrap: "wrap" }}>
+            <button
+              type="button"
+              class="oide-btn oide-btn--compact"
+              onClick={handlePinCurrentRun}
+            >
+              Lauf als Vergleich festhalten
+            </button>
+            {selectedPinnedRun !== null &&
+            selectedPinnedRun.stagePackets !== undefined &&
+            selectedPinnedRun.stagePackets.length > 0 &&
+            stageComparison !== null ? (
+              <>
+                <button
+                  type="button"
+                  class={`oide-btn oide-btn--compact${stageCompareMode === "baseline" ? " oide-btn--primary" : ""}`}
+                  onClick={() => setStageCompareMode("baseline")}
+                >
+                  Vorher
+                </button>
+                <button
+                  type="button"
+                  class={`oide-btn oide-btn--compact${stageCompareMode === "current" ? " oide-btn--primary" : ""}`}
+                  onClick={() => setStageCompareMode("current")}
+                >
+                  Aktuell
+                </button>
+                <button
+                  type="button"
+                  class={`oide-btn oide-btn--compact${stageCompareMode === "overlay" ? " oide-btn--primary" : ""}`}
+                  onClick={() => setStageCompareMode("overlay")}
+                >
+                  Überlagerung
+                </button>
+                {stageCompareMode === "overlay" ? (
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}>
+                    <span>Deckkraft</span>
+                    <input
+                      type="range"
+                      aria-label="Überlagerung Vorher-Bühne"
+                      min={10}
+                      max={90}
+                      value={stageOverlayOpacity}
+                      onInput={(e) => setStageOverlayOpacity(Number(e.currentTarget.value))}
+                      style={{ width: "80px" }}
+                    />
+                  </label>
+                ) : null}
+                <span style={{ color: "var(--oide-fg-muted)", marginLeft: "auto" }}>
+                  {stageComparison.summaryDe}
+                </span>
+              </>
+            ) : null}
+          </div>
+        ) : null}
+        <div class="oide-workspace-editor-slot" style={{ position: "relative" }}>
+          {stageCompareMode === "baseline" && selectedPinnedRun?.stagePackets ? (
+            <StageViewport
+              packets={selectedPinnedRun.stagePackets}
+              showDemoPicker={false}
+              ariaLabel="Python werkstatt-Bühne (Vorher)"
+            />
+          ) : stageCompareMode === "overlay" && selectedPinnedRun?.stagePackets ? (
+            <>
+              <StageViewport
+                packets={stagePackets}
+                showDemoPicker={false}
+                {...(activeFrame !== null ? { seekSeq: activeFrame.stageSeq } : {})}
+                onSelectSourceAnchor={(anchor) => {
+                  setSelectedAnchor(anchor);
+                  editorApiRef.current?.jumpToPosition(anchor.line, 1);
+                }}
+                ariaLabel="Python werkstatt-Bühne (Aktuell)"
+              />
+              <div
+                aria-label="Überlagerte Vorher-Bühne"
+                style={{
+                  position: "absolute",
+                  inset: 0,
+                  opacity: stageOverlayOpacity / 100,
+                  pointerEvents: "none",
+                }}
+              >
+                <StageViewport
+                  packets={selectedPinnedRun.stagePackets}
+                  showDemoPicker={false}
+                  ariaLabel="Python werkstatt-Bühne (Vorher-Überlagerung)"
+                />
+              </div>
+            </>
+          ) : (
+            <StageViewport
+              packets={stagePackets}
+              showDemoPicker={false}
+              {...(activeFrame !== null ? { seekSeq: activeFrame.stageSeq } : {})}
+              onSelectSourceAnchor={(anchor) => {
+                setSelectedAnchor(anchor);
+                editorApiRef.current?.jumpToPosition(anchor.line, 1);
+              }}
+              ariaLabel="Python werkstatt-Bühne"
+            />
+          )}
         </div>
       </div>
     ),
-    [activeFrame, selectedAnchor, stagePackets],
+    [
+      activeFrame,
+      exitStatus,
+      handlePinCurrentRun,
+      isRunning,
+      selectedAnchor,
+      selectedPinnedRun,
+      stageCompareMode,
+      stageComparison,
+      stageOverlayOpacity,
+      stagePackets,
+    ],
   );
 
   const consoleTranscript = useMemo(
@@ -779,6 +1071,16 @@ export function PythonWorkspaceView({
             {exitStatusLabelDe(exitStatus)}
             {awaitingInput && inputPrompt.trim().length > 0 ? `: ${inputPrompt.trim()}` : ""}
           </span>
+          {exitStatus !== "idle" && exitStatus !== "awaiting_input" && !isRunning ? (
+            <button
+              type="button"
+              class="oide-btn oide-btn--compact"
+              style={{ fontSize: "12px" }}
+              onClick={handlePinCurrentRun}
+            >
+              Lauf als Vergleich festhalten
+            </button>
+          ) : null}
           <button
             type="button"
             class="oide-btn oide-btn--compact"
@@ -992,20 +1294,263 @@ export function PythonWorkspaceView({
             </div>
           </form>
         ) : null}
+
+        {/* Run Comparison Panel (Issue #122 — strictly RAM-only, never overwrites active code) */}
+        {selectedPinnedRun !== null && runComparison !== null ? (
+          <section
+            aria-label="Laufvergleich"
+            class="oide-card"
+            style={{ display: "flex", flexDirection: "column", gap: "8px" }}
+          >
+            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px" }}>
+              <strong style={{ fontSize: "12.5px" }}>
+                Laufvergleich ({selectedPinnedRun.label})
+              </strong>
+              {pinnedRuns.length > 1 ? (
+                <select
+                  aria-label="Festgehaltenen Lauf wählen"
+                  class="oide-select"
+                  style={{ fontSize: "12px", minHeight: "26px" }}
+                  value={selectedPinnedRun.id}
+                  onChange={(e) => setSelectedPinnedRunId(e.currentTarget.value)}
+                >
+                  {pinnedRuns.map((snap) => (
+                    <option key={snap.id} value={snap.id}>
+                      {snap.label}
+                    </option>
+                  ))}
+                </select>
+              ) : null}
+              <div style={{ display: "inline-flex", flexWrap: "wrap", gap: "4px", marginLeft: "auto" }}>
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--compact"
+                  disabled={isRunning}
+                  onClick={() => handleRerunWithPinnedInputs(selectedPinnedRun)}
+                >
+                  Mit gleichen Eingaben erneut ausführen
+                </button>
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--compact"
+                  aria-expanded={showCompareSourceDiff}
+                  onClick={() => setShowCompareSourceDiff((prev) => !prev)}
+                >
+                  {showCompareSourceDiff
+                    ? "Quelltext-Unterschied ausblenden"
+                    : "Quelltext-Unterschied anzeigen"}
+                </button>
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--compact"
+                  onClick={() => handleRemovePinnedRun(selectedPinnedRun.id)}
+                >
+                  Löschen
+                </button>
+                {pinnedRuns.length > 1 ? (
+                  <button
+                    type="button"
+                    class="oide-btn oide-btn--compact"
+                    onClick={handleClearPinnedRuns}
+                  >
+                    Alle leeren
+                  </button>
+                ) : null}
+              </div>
+            </div>
+
+            {runComparison.warningDe !== null ? (
+              <div
+                role="status"
+                class="oide-card oide-card--warning"
+                style={{ padding: "6px 8px", fontSize: "12px" }}
+              >
+                {runComparison.warningDe}
+              </div>
+            ) : null}
+
+            <div
+              role="status"
+              style={{
+                padding: "6px 8px",
+                borderRadius: "6px",
+                fontSize: "12.5px",
+                border: `1px solid ${runComparison.identical ? "var(--oide-success)" : "var(--oide-warning)"}`,
+                background: "var(--oide-surface-raised)",
+              }}
+            >
+              {runComparison.identical ? (
+                <span>
+                  <strong>= Identisch:</strong> Ausgabe und Status stimmen mit dem festgehaltenen Lauf überein.
+                </span>
+              ) : runComparison.firstDeviation !== null ? (
+                <span>
+                  <strong>≠ Abweichung:</strong> {runComparison.firstDeviation.summaryDe}
+                </span>
+              ) : (
+                <span>
+                  <strong>≠ Status geändert:</strong> {selectedPinnedRun.exitStatus} → {exitStatus}
+                </span>
+              )}
+            </div>
+
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 240px), 1fr))",
+                gap: "8px",
+              }}
+            >
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: "11.5px", fontWeight: 600, color: "var(--oide-fg-muted)", marginBottom: "4px" }}>
+                  Vorher ({selectedPinnedRun.label})
+                </div>
+                <div
+                  class="oide-code oide-console-pre"
+                  style={{ maxHeight: "180px", overflow: "auto", fontSize: "12px" }}
+                >
+                  {runComparison.stdoutLines.length === 0 ? (
+                    <span style={{ color: "var(--oide-fg-muted)" }}>(keine Ausgabe)</span>
+                  ) : (
+                    runComparison.stdoutLines.map((entry) => {
+                      const isFirst =
+                        runComparison.firstDeviation?.stream === "stdout" &&
+                        runComparison.firstDeviation.lineNumber === entry.lineNumber;
+                      return (
+                        <div
+                          key={`py-base-l-${entry.lineNumber}`}
+                          style={{
+                            whiteSpace: "pre-wrap",
+                            padding: "1px 4px",
+                            borderLeft: isFirst
+                              ? "3px solid var(--oide-danger)"
+                              : entry.kind !== "same"
+                                ? "3px solid var(--oide-warning)"
+                                : "3px solid transparent",
+                            background: isFirst ? "var(--oide-danger-soft)" : undefined,
+                          }}
+                        >
+                          <span style={{ opacity: 0.6, marginRight: "6px" }}>
+                            {entry.lineNumber} {entry.kind === "same" ? " " : "≠"}
+                          </span>
+                          {entry.baseline ?? "∅"}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: "11.5px", fontWeight: 600, color: "var(--oide-fg-muted)", marginBottom: "4px" }}>
+                  Aktuell ({exitStatusLabelDe(exitStatus)})
+                </div>
+                <div
+                  class="oide-code oide-console-pre"
+                  style={{ maxHeight: "180px", overflow: "auto", fontSize: "12px" }}
+                >
+                  {runComparison.stdoutLines.length === 0 ? (
+                    <span style={{ color: "var(--oide-fg-muted)" }}>(keine Ausgabe)</span>
+                  ) : (
+                    runComparison.stdoutLines.map((entry) => {
+                      const isFirst =
+                        runComparison.firstDeviation?.stream === "stdout" &&
+                        runComparison.firstDeviation.lineNumber === entry.lineNumber;
+                      return (
+                        <div
+                          key={`py-cur-l-${entry.lineNumber}`}
+                          style={{
+                            whiteSpace: "pre-wrap",
+                            padding: "1px 4px",
+                            borderLeft: isFirst
+                              ? "3px solid var(--oide-danger)"
+                              : entry.kind !== "same"
+                                ? "3px solid var(--oide-accent)"
+                                : "3px solid transparent",
+                            background: isFirst ? "var(--oide-accent-soft)" : undefined,
+                          }}
+                        >
+                          <span style={{ opacity: 0.6, marginRight: "6px" }}>
+                            {entry.lineNumber} {entry.kind === "same" ? " " : "Δ"}
+                          </span>
+                          {entry.current ?? "∅"}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {showCompareSourceDiff ? (
+              <div
+                aria-label="Nur-Lese-Quelltextvergleich"
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "6px",
+                  borderTop: "1px solid var(--oide-border)",
+                  paddingTop: "8px",
+                }}
+              >
+                <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
+                  <strong>Quelltext-Unterschied (Nur-Lese-Ansicht)</strong> — dein aktuelles Programm bleibt unverändert.
+                </div>
+                {compareSourceDiffs.map((fileDiff) => (
+                  <div key={fileDiff.path} class="oide-code oide-console-pre" style={{ maxHeight: "200px", overflow: "auto", fontSize: "12px" }}>
+                    <div style={{ fontWeight: 600, marginBottom: "4px" }}>
+                      {fileDiff.path}{" "}
+                      {fileDiff.identical
+                        ? "(unverändert)"
+                        : `(+${fileDiff.addedCount} / −${fileDiff.removedCount})`}
+                    </div>
+                    {fileDiff.lines.map((dl, i) => (
+                      <div
+                        key={`${fileDiff.path}-${i}`}
+                        style={{
+                          whiteSpace: "pre-wrap",
+                          padding: "0 4px",
+                          background:
+                            dl.kind === "added"
+                              ? "var(--oide-accent-soft)"
+                              : dl.kind === "removed"
+                                ? "var(--oide-danger-soft)"
+                                : undefined,
+                        }}
+                      >
+                        {dl.kind === "added" ? "+ " : dl.kind === "removed" ? "− " : "  "}
+                        {dl.text}
+                      </div>
+                    ))}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </section>
+        ) : null}
       </div>
     ),
     [
       awaitingInput,
+      compareSourceDiffs,
       consoleNotice,
       consoleTranscript,
       exitStatus,
+      handleClearPinnedRuns,
+      handlePinCurrentRun,
+      handleRemovePinnedRun,
+      handleRerunWithPinnedInputs,
       handleSendStdinEof,
       handleSubmitStdinLine,
       inputPrompt,
       isRunning,
       pendingInputLine,
+      pinnedRuns,
       prefilledStdinLines,
       readOnly,
+      runComparison,
+      selectedPinnedRun,
+      showCompareSourceDiff,
       stdinPrefillOpen,
       stdinPrefillText,
       visibleInputPrompt,
@@ -1015,9 +1560,78 @@ export function PythonWorkspaceView({
   const renderVariablesTab = useCallback(
     () => (
       <div class="oide-stack">
-        {localEntries.length === 0 ? (
+        {activeFrame !== null ? (
+          frameVarDiffs.length === 0 ? (
+            <p class="oide-empty-state" style={{ margin: 0, padding: 0 }}>
+              In diesem Schritt sind noch keine Variablen gesetzt.
+            </p>
+          ) : (
+            <div class="oide-table-wrap">
+              <table class="oide-table">
+                <thead>
+                  <tr>
+                    <th>Variable</th>
+                    <th>Wert</th>
+                    <th>Beobachtung</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {frameVarDiffs.map((v) => {
+                    const isChanged = v.status === "changed" || v.status === "created";
+                    const isWatched = watchedVar === v.name;
+                    return (
+                      <tr
+                        key={v.name}
+                        style={
+                          isChanged
+                            ? { background: "var(--oide-accent-soft)", fontWeight: 600 }
+                            : undefined
+                        }
+                      >
+                        <td class="oide-code">
+                          {isChanged ? (
+                            <span aria-label="geändert" style={{ marginRight: "4px" }}>
+                              Δ
+                            </span>
+                          ) : null}
+                          {v.name}
+                        </td>
+                        <td class="oide-code">
+                          {v.status === "changed" && v.previousValue !== null ? (
+                            <>
+                              <span style={{ opacity: 0.7 }}>{v.previousValue}</span> →{" "}
+                              <strong>{v.currentValue}</strong>{" "}
+                              <span style={{ fontSize: "11px", opacity: 0.85 }}>(geändert)</span>
+                            </>
+                          ) : v.status === "created" ? (
+                            <>
+                              <strong>{v.currentValue}</strong>{" "}
+                              <span style={{ fontSize: "11px", opacity: 0.85 }}>(neu)</span>
+                            </>
+                          ) : (
+                            v.currentValue
+                          )}
+                        </td>
+                        <td>
+                          <button
+                            type="button"
+                            class={`oide-btn oide-btn--compact${isWatched ? " oide-btn--primary" : ""}`}
+                            style={{ fontSize: "11px", minHeight: "24px", padding: "0 6px" }}
+                            onClick={() => setWatchedVar(isWatched ? "" : v.name)}
+                          >
+                            {isWatched ? "Beobachtet ✓" : "Beobachten"}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )
+        ) : localEntries.length === 0 ? (
           <p class="oide-empty-state" style={{ margin: 0, padding: 0 }}>
-            Noch keine Variablen erfasst. Starte das Programm oder den Debug-Modus.
+            Noch keine Variablen erfasst. Starte das Programm oder klicke auf „Schrittweise starten“.
           </p>
         ) : (
           <div class="oide-table-wrap">
@@ -1041,7 +1655,7 @@ export function PythonWorkspaceView({
         )}
       </div>
     ),
-    [localEntries],
+    [activeFrame, frameVarDiffs, localEntries, watchedVar],
   );
 
   const renderTimeTravelTab = useCallback(
@@ -1050,39 +1664,255 @@ export function PythonWorkspaceView({
         {traceFrames.length === 0 ? (
           <div style={{ display: "flex", flexDirection: "column", gap: "8px", alignItems: "flex-start" }}>
             <p style={{ margin: 0, fontSize: "13px", color: "var(--oide-fg-muted)" }}>
-              Starte den <strong>Debug</strong>-Modus, um jeden Ausführungsschritt rückwärts und vorwärts zu inspizieren.
+              Klicke auf <strong>Schrittweise starten</strong>, um am ersten Quellschritt anzuhalten,
+              Haltepunkte im Editor-Rand zu setzen und Variablen- sowie Bühnenveränderungen Schritt für Schritt zu verfolgen.
             </p>
             <button
               type="button"
               class="oide-btn oide-btn--compact oide-btn--primary"
+              disabled={isRunning}
               onClick={() => executePython(value, true)}
             >
               <HistoryIcon size={13} />
-              <span>Debug-Trace starten</span>
+              <span>Schrittweise starten</span>
             </button>
           </div>
         ) : (
           <>
-            <div style={{ fontSize: "13px", color: "var(--oide-fg-muted)" }}>
-              Aktueller Schritt:{" "}
-              <strong style={{ color: "var(--oide-fg)" }}>
-                {traceIndex + 1} / {traceFrames.length}
-              </strong>
-              {activeFrame !== null ? (
-                <>
-                  {" "}
-                  · Zeile <strong style={{ color: "var(--oide-fg)" }}>{activeFrame.line}</strong>
-                </>
-              ) : null}
+            <div class="oide-toolbar" style={{ padding: 0, flexWrap: "wrap", gap: "6px" }}>
+              <button
+                type="button"
+                class="oide-btn oide-btn--compact"
+                disabled={traceIndex <= 0}
+                onClick={handleStepBack}
+              >
+                <StepBackIcon size={13} />
+                <span>Zurück</span>
+              </button>
+              <button
+                type="button"
+                class="oide-btn oide-btn--compact oide-btn--primary"
+                disabled={traceIndex >= traceFrames.length - 1}
+                onClick={handleStepForward}
+              >
+                <StepForwardIcon size={13} />
+                <span>Weiter</span>
+              </button>
+              <button
+                type="button"
+                class="oide-btn oide-btn--compact"
+                disabled={traceIndex >= traceFrames.length - 1}
+                onClick={handleContinueToBreakpointOrEnd}
+              >
+                <PlayIcon size={13} />
+                <span>Bis Haltepunkt / Ende</span>
+              </button>
+              <button
+                type="button"
+                class="oide-btn oide-btn--compact"
+                onClick={handleStopDebug}
+              >
+                <StopIcon size={13} />
+                <span>Stopp</span>
+              </button>
+              <span style={{ fontSize: "12.5px", color: "var(--oide-fg-muted)", marginLeft: "auto" }}>
+                Schritt{" "}
+                <strong style={{ color: "var(--oide-fg)" }}>
+                  {traceIndex + 1} / {traceFrames.length}
+                </strong>
+                {activeFrame !== null ? (
+                  <>
+                    {" "}
+                    · Zeile <strong style={{ color: "var(--oide-fg)" }}>{activeFrame.line}</strong>
+                  </>
+                ) : null}
+              </span>
             </div>
-            <div style={{ fontSize: "12.5px", color: "var(--oide-fg-muted)" }}>
-              Nutze die Zeitreise-Leiste, um Bühne, Konsole und Variablen synchron vor- und zurückzuspulen.
+
+            {/* Compact Source Preview around active line (phone-friendly, color-independent) */}
+            {sourcePreviewLines.length > 0 ? (
+              <div
+                aria-label="Aktuelle Quelltext-Vorschau"
+                class="oide-code oide-console-pre"
+                style={{ fontSize: "12px", padding: "6px 8px" }}
+              >
+                {sourcePreviewLines.map((pl) => (
+                  <div
+                    key={`py-src-prev-${pl.lineNumber}`}
+                    style={{
+                      display: "flex",
+                      gap: "8px",
+                      padding: "1px 4px",
+                      borderLeft: pl.isActive
+                        ? "3px solid var(--oide-accent)"
+                        : "3px solid transparent",
+                      background: pl.isActive ? "var(--oide-accent-soft)" : undefined,
+                      fontWeight: pl.isActive ? 600 : 400,
+                      whiteSpace: "pre-wrap",
+                    }}
+                  >
+                    <span style={{ minWidth: "38px", color: "var(--oide-fg-muted)", userSelect: "none" }}>
+                      {pl.hasBreakpoint ? "●" : " "}
+                      {pl.isActive ? "▶" : " "} {pl.lineNumber}
+                    </span>
+                    <span>{pl.text}</span>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+
+            {/* Synchronized Changed Variables Summary */}
+            <div class="oide-card" style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+              <strong style={{ fontSize: "12.5px" }}>Variablen &amp; Veränderungen</strong>
+              {frameVarDiffs.length === 0 ? (
+                <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
+                  Noch keine Variablen in diesem Schritt.
+                </div>
+              ) : (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "6px", fontSize: "12px" }}>
+                  {frameVarDiffs.map((v) => {
+                    const isChanged = v.status === "changed" || v.status === "created";
+                    const isWatched = watchedVar === v.name;
+                    return (
+                      <button
+                        key={`py-vchip-${v.name}`}
+                        type="button"
+                        class="oide-btn oide-btn--compact"
+                        title="Klicken zum Beobachten"
+                        onClick={() => setWatchedVar(isWatched ? "" : v.name)}
+                        style={{
+                          fontSize: "12px",
+                          fontFamily: "var(--oide-font-mono)",
+                          borderColor: isChanged ? "var(--oide-accent)" : undefined,
+                          background: isChanged ? "var(--oide-accent-soft)" : undefined,
+                        }}
+                      >
+                        {isChanged ? "Δ " : ""}
+                        {v.name}:{" "}
+                        {v.status === "changed" && v.previousValue !== null
+                          ? `${v.previousValue} → ${v.currentValue} (geändert)`
+                          : v.status === "created"
+                            ? `${v.currentValue} (neu)`
+                            : v.currentValue}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
+
+            {/* Watch Variable Timeline */}
+            <div class="oide-card" style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px" }}>
+                <label style={{ fontSize: "12px", fontWeight: 600 }}>
+                  Beobachtung (Watch):
+                  <input
+                    type="text"
+                    aria-label="Variablenname beobachten"
+                    class="oide-code"
+                    value={watchedVar}
+                    placeholder="z. B. summe"
+                    onInput={(e) => setWatchedVar(e.currentTarget.value)}
+                    style={{
+                      marginLeft: "6px",
+                      width: "130px",
+                      padding: "2px 6px",
+                      borderRadius: "4px",
+                      border: "1px solid var(--oide-border-strong)",
+                      background: "var(--oide-surface)",
+                      color: "var(--oide-fg)",
+                      fontSize: "12px",
+                    }}
+                  />
+                </label>
+                {watchedVar.trim().length > 0 ? (
+                  <button
+                    type="button"
+                    class="oide-btn oide-btn--compact"
+                    style={{ fontSize: "11px", minHeight: "24px" }}
+                    onClick={() => setWatchedVar("")}
+                  >
+                    Leeren
+                  </button>
+                ) : null}
+              </div>
+              {watchedVar.trim().length > 0 ? (
+                watchTimeline.length === 0 ? (
+                  <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
+                    Variable <code>{watchedVar.trim()}</code> wurde bis zu diesem Schritt noch nicht erfasst.
+                  </div>
+                ) : (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: "4px", fontSize: "12px" }}>
+                    {watchTimeline.map((entry, idx) => (
+                      <span
+                        key={`py-watch-${entry.stepNumber}-${idx}`}
+                        class="oide-code"
+                        style={{
+                          padding: "2px 6px",
+                          borderRadius: "4px",
+                          border: `1px solid ${entry.changed ? "var(--oide-accent)" : "var(--oide-border)"}`,
+                          background: entry.changed ? "var(--oide-accent-soft)" : "var(--oide-surface-raised)",
+                        }}
+                      >
+                        #{entry.stepNumber} (Z.{entry.line}): {entry.changed ? "Δ " : ""}
+                        <strong>{entry.value}</strong>
+                      </span>
+                    ))}
+                  </div>
+                )
+              ) : (
+                <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
+                  Klicke auf eine Variable oder gib ihren Namen ein, um den Verlauf zu verfolgen.
+                </div>
+              )}
+            </div>
+
+            <label
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "6px",
+                fontSize: "12px",
+                color: "var(--oide-fg-muted)",
+                cursor: "pointer",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={showVmDetails}
+                onChange={(e) => setShowVmDetails(e.currentTarget.checked)}
+              />
+              <span>VM-Details anzeigen (Step-Index, Stage-Seq, Stdout-Offset)</span>
+            </label>
+
+            {showVmDetails && activeFrame !== null ? (
+              <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
+                VM-Step <strong>{activeFrame.stepIndex}</strong> · Stage-Seq{" "}
+                <strong>{activeFrame.stageSeq}</strong> · Stdout-Offset{" "}
+                <strong>{activeFrame.stdoutLen}</strong>
+              </div>
+            ) : null}
           </>
         )}
       </div>
     ),
-    [activeFrame, executePython, traceFrames.length, traceIndex, value],
+    [
+      activeFrame,
+      executePython,
+      frameVarDiffs,
+      handleContinueToBreakpointOrEnd,
+      handleStepBack,
+      handleStepForward,
+      handleStopDebug,
+      isRunning,
+      showVmDetails,
+      sourcePreviewLines,
+      traceFrames.length,
+      traceIndex,
+      value,
+      watchTimeline,
+      watchedVar,
+    ],
   );
 
   const secondaryTabs: readonly WorkbenchInspectorTab[] = useMemo(
@@ -1206,7 +2036,7 @@ export function PythonWorkspaceView({
           onClick={() => executePython(value, true)}
         >
           <HistoryIcon size={13} />
-          <span>Debug</span>
+          <span>Schrittweise starten</span>
         </button>
 
         <select
@@ -1354,31 +2184,41 @@ export function PythonWorkspaceView({
           <button
             type="button"
             class="oide-btn oide-btn--compact"
-            aria-label="Ein Schritt zurück"
+            aria-label="Zurück"
             disabled={traceIndex <= 0}
-            onClick={() => setTraceIndex((prev) => Math.max(0, prev - 1))}
+            onClick={handleStepBack}
           >
             <StepBackIcon size={12} />
-            <span>−1</span>
+            <span>Zurück</span>
           </button>
           <button
             type="button"
-            class="oide-btn oide-btn--compact"
-            aria-label="Ein Schritt vor"
+            class="oide-btn oide-btn--compact oide-btn--primary"
+            aria-label="Weiter"
             disabled={traceIndex >= traceFrames.length - 1}
-            onClick={() => setTraceIndex((prev) => Math.min(traceFrames.length - 1, prev + 1))}
+            onClick={handleStepForward}
           >
-            <span>+1</span>
+            <span>Weiter</span>
             <StepForwardIcon size={12} />
           </button>
           <button
             type="button"
-            class="oide-btn oide-btn--compact oide-btn--icon"
-            aria-label="Zum letzten Schritt"
+            class="oide-btn oide-btn--compact"
+            aria-label="Bis Haltepunkt oder Ende"
             disabled={traceIndex >= traceFrames.length - 1}
-            onClick={() => setTraceIndex(traceFrames.length - 1)}
+            onClick={handleContinueToBreakpointOrEnd}
           >
-            <StepForwardIcon size={13} />
+            <PlayIcon size={12} />
+            <span>Bis Haltepunkt / Ende</span>
+          </button>
+          <button
+            type="button"
+            class="oide-btn oide-btn--compact"
+            aria-label="Debug stoppen"
+            onClick={handleStopDebug}
+          >
+            <StopIcon size={12} />
+            <span>Stopp</span>
           </button>
           <input
             type="range"
@@ -1405,6 +2245,9 @@ export function PythonWorkspaceView({
             language="python"
             readOnly={readOnly}
             diagnostics={editorDiagnostics}
+            breakpoints={breakpoints}
+            onToggleBreakpoint={handleToggleBreakpoint}
+            activeDebugLine={activeDebugLine}
             {...(collab !== undefined ? { collab } : {})}
             {...(fontSizePx !== undefined ? { fontSizePx } : {})}
             {...(wordWrap !== undefined ? { wordWrap } : {})}
@@ -1431,6 +2274,9 @@ export function PythonWorkspaceView({
               language="python"
               readOnly={readOnly}
               diagnostics={editorDiagnostics}
+              breakpoints={breakpoints}
+              onToggleBreakpoint={handleToggleBreakpoint}
+              activeDebugLine={activeDebugLine}
               {...(collab !== undefined ? { collab } : {})}
               {...(fontSizePx !== undefined ? { fontSizePx } : {})}
               {...(wordWrap !== undefined ? { wordWrap } : {})}
