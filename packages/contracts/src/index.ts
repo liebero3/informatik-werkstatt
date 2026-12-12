@@ -1,3 +1,4 @@
+export { Value } from "typebox/value";
 export * from "./common.js";
 export * from "./auth.js";
 export * from "./target-ref.js";
