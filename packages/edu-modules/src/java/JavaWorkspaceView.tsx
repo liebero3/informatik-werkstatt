@@ -314,25 +314,28 @@ export function JavaWorkspaceView({
         display: "flex",
         flexDirection: "column",
         height: "100%",
+        width: "100%",
         minHeight: 0,
+        minWidth: 0,
+        maxWidth: "100%",
         background: "var(--oide-surface)",
         color: "var(--oide-fg)",
       }}
     >
-      {/* Java Control Bar — Compact Single Row */}
+      {/* Java Control Bar — Responsive Wrap on Narrow Viewports */}
       <div
         role="toolbar"
         aria-label="Java-Steuerung"
         style={{
           display: "flex",
-          flexWrap: "nowrap",
+          flexWrap: "wrap",
           alignItems: "center",
           gap: "6px",
           padding: "6px 10px",
           borderBottom: "1px solid var(--oide-border)",
           background: "var(--oide-surface-raised)",
-          overflowX: "auto",
           minWidth: 0,
+          maxWidth: "100%",
         }}
       >
         <button
@@ -387,12 +390,23 @@ export function JavaWorkspaceView({
       <div
         style={{
           display: "grid",
+          gridTemplateColumns: "minmax(0, 1fr)",
           gridTemplateRows: "minmax(200px, 1fr) minmax(200px, 1fr)",
           flex: 1,
           minHeight: 0,
+          minWidth: 0,
+          maxWidth: "100%",
         }}
       >
-        <div style={{ minHeight: 0, overflow: "hidden", borderBottom: "1px solid var(--oide-border)" }}>
+        <div
+          style={{
+            minHeight: 0,
+            minWidth: 0,
+            maxWidth: "100%",
+            overflow: "hidden",
+            borderBottom: "1px solid var(--oide-border)",
+          }}
+        >
           <CodeEditorCm6
             value={value}
             theme={theme}
@@ -402,7 +416,16 @@ export function JavaWorkspaceView({
           />
         </div>
 
-        <div style={{ display: "flex", flexDirection: "column", minHeight: 0 }}>
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            minHeight: 0,
+            minWidth: 0,
+            maxWidth: "100%",
+            overflow: "hidden",
+          }}
+        >
           {/* Zone D Single-Row Horizontal-Scrolling Apple-Style Segmented Tabs */}
           <div
             style={{
@@ -411,6 +434,7 @@ export function JavaWorkspaceView({
               background: "var(--oide-surface-raised)",
               overflowX: "auto",
               minWidth: 0,
+              maxWidth: "100%",
             }}
           >
             <div
@@ -485,9 +509,18 @@ export function JavaWorkspaceView({
           </div>
 
           {/* Tab Panel Content */}
-          <div style={{ flex: 1, minHeight: 0, overflow: "auto", padding: activeTab === "stage" ? "0" : "12px" }}>
+          <div
+            style={{
+              flex: 1,
+              minHeight: 0,
+              minWidth: 0,
+              maxWidth: "100%",
+              overflow: "auto",
+              padding: activeTab === "stage" ? "0" : "12px",
+            }}
+          >
             {activeTab === "console" ? (
-              <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: "10px", minWidth: 0, maxWidth: "100%" }}>
                 <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
                   <span
                     style={{
@@ -533,6 +566,10 @@ export function JavaWorkspaceView({
                       fontSize: "13px",
                       lineHeight: 1.5,
                       whiteSpace: "pre-wrap",
+                      overflowWrap: "anywhere",
+                      overflowX: "auto",
+                      minWidth: 0,
+                      maxWidth: "100%",
                     }}
                   >
                     {stdout}
@@ -551,6 +588,10 @@ export function JavaWorkspaceView({
                       color: "var(--oide-danger)",
                       fontSize: "13px",
                       whiteSpace: "pre-wrap",
+                      overflowWrap: "anywhere",
+                      overflowX: "auto",
+                      minWidth: 0,
+                      maxWidth: "100%",
                     }}
                   >
                     {stderr}
@@ -567,6 +608,9 @@ export function JavaWorkspaceView({
                       background: "var(--oide-danger-soft)",
                       color: "var(--oide-danger)",
                       fontSize: "13px",
+                      overflowWrap: "anywhere",
+                      minWidth: 0,
+                      maxWidth: "100%",
                     }}
                   >
                     <strong>Laufzeitfehler ({trap.kind}):</strong> {trap.message}
@@ -582,6 +626,9 @@ export function JavaWorkspaceView({
                       border: "1px solid var(--oide-warning)",
                       background: "var(--oide-warning-soft)",
                       fontSize: "13px",
+                      overflowWrap: "anywhere",
+                      minWidth: 0,
+                      maxWidth: "100%",
                     }}
                   >
                     <strong>Schrittlimit erreicht:</strong> Die Ausführung wurde nach{" "}
@@ -610,6 +657,9 @@ export function JavaWorkspaceView({
                                 ? "var(--oide-danger-soft)"
                                 : "var(--oide-warning-soft)",
                             fontSize: "13px",
+                            overflowWrap: "anywhere",
+                            minWidth: 0,
+                            maxWidth: "100%",
                           }}
                         >
                           <div style={{ fontWeight: 600 }}>

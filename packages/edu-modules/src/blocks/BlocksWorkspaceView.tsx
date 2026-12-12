@@ -940,7 +940,10 @@ export function BlocksWorkspaceView({
         display: "grid",
         gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 300px), 1fr))",
         height: "100%",
+        width: "100%",
         minHeight: "360px",
+        minWidth: 0,
+        maxWidth: "100%",
         overflow: "auto",
         background: "var(--oide-surface)",
         color: "var(--oide-fg)",
@@ -954,6 +957,8 @@ export function BlocksWorkspaceView({
           borderRight: "1px solid var(--oide-border)",
           borderBottom: "1px solid var(--oide-border)",
           minHeight: "260px",
+          minWidth: 0,
+          maxWidth: "100%",
           overflow: "hidden",
         }}
       >
@@ -969,6 +974,8 @@ export function BlocksWorkspaceView({
             borderBottom: "1px solid var(--oide-border)",
             background: "var(--oide-surface-raised)",
             overflowX: "auto",
+            minWidth: 0,
+            maxWidth: "100%",
           }}
         >
           <button
@@ -1027,6 +1034,9 @@ export function BlocksWorkspaceView({
               color: "var(--oide-danger)",
               fontSize: "12.5px",
               borderBottom: "1px solid var(--oide-border)",
+              overflowWrap: "anywhere",
+              minWidth: 0,
+              maxWidth: "100%",
             }}
           >
             Ungültiges Block-Dokument ({parsed.error}) — Standard-Vorlage angezeigt.
@@ -1070,7 +1080,7 @@ export function BlocksWorkspaceView({
         </div>
 
         {/* Editable Block Stack */}
-        <div style={{ flex: "1 1 auto", overflowY: "auto", padding: "10px" }}>
+        <div style={{ flex: "1 1 auto", overflowY: "auto", padding: "10px", minWidth: 0, maxWidth: "100%" }}>
           {doc.fibers.map((fiber) => (
             <section key={fiber.id} style={{ marginBottom: "14px" }}>
               <div
@@ -1125,7 +1135,16 @@ export function BlocksWorkspaceView({
       </div>
 
       {/* Right Pane: Stage / X-Ray Code / Variables + Time-Travel Scrubber */}
-      <div style={{ display: "flex", flexDirection: "column", minHeight: "260px", overflow: "hidden" }}>
+      <div
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          minHeight: "260px",
+          minWidth: 0,
+          maxWidth: "100%",
+          overflow: "hidden",
+        }}
+      >
         <div
           style={{
             padding: "6px 10px",
@@ -1133,6 +1152,7 @@ export function BlocksWorkspaceView({
             background: "var(--oide-surface-raised)",
             overflowX: "auto",
             minWidth: 0,
+            maxWidth: "100%",
           }}
         >
           <div
@@ -1175,7 +1195,7 @@ export function BlocksWorkspaceView({
           </div>
         </div>
 
-        <div style={{ flex: "1 1 auto", overflow: "auto", minHeight: 0 }}>
+        <div style={{ flex: "1 1 auto", overflow: "auto", minHeight: 0, minWidth: 0, maxWidth: "100%" }}>
           {inspectorTab === "stage" ? (
             <StageViewport
               packets={stagePackets}
@@ -1223,6 +1243,8 @@ export function BlocksWorkspaceView({
                   background: "var(--oide-surface-raised)",
                   fontSize: "13px",
                   overflowX: "auto",
+                  minWidth: 0,
+                  maxWidth: "100%",
                 }}
               >
                 {xrayLines.map((line, idx) => {
@@ -1308,6 +1330,10 @@ export function BlocksWorkspaceView({
                     background: "var(--oide-surface-raised)",
                     border: "1px solid var(--oide-border)",
                     whiteSpace: "pre-wrap",
+                    overflowWrap: "anywhere",
+                    overflowX: "auto",
+                    minWidth: 0,
+                    maxWidth: "100%",
                   }}
                 >
                   {(activeFrame?.stdout ?? fullRun.stdout).length > 0
@@ -1338,6 +1364,8 @@ export function BlocksWorkspaceView({
             background: "var(--oide-surface-raised)",
             fontSize: "12px",
             overflowX: "auto",
+            minWidth: 0,
+            maxWidth: "100%",
           }}
         >
           <button

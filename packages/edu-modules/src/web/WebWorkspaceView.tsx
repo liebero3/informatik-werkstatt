@@ -241,7 +241,10 @@ export function WebWorkspaceView({
         display: "grid",
         gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 300px), 1fr))",
         height: "100%",
+        width: "100%",
         minHeight: "360px",
+        minWidth: 0,
+        maxWidth: "100%",
         overflow: "auto",
         background: "var(--oide-surface)",
         color: "var(--oide-fg)",
@@ -255,6 +258,8 @@ export function WebWorkspaceView({
           borderRight: "1px solid var(--oide-border)",
           borderBottom: "1px solid var(--oide-border)",
           minHeight: "260px",
+          minWidth: 0,
+          maxWidth: "100%",
           overflow: "hidden",
         }}
       >
@@ -269,6 +274,8 @@ export function WebWorkspaceView({
             borderBottom: "1px solid var(--oide-border)",
             background: "var(--oide-surface-raised)",
             overflowX: "auto",
+            minWidth: 0,
+            maxWidth: "100%",
           }}
         >
           <select
@@ -336,6 +343,9 @@ export function WebWorkspaceView({
               color: "var(--oide-danger)",
               fontSize: "12.5px",
               borderBottom: "1px solid var(--oide-border)",
+              overflowWrap: "anywhere",
+              minWidth: 0,
+              maxWidth: "100%",
             }}
           >
             {fileError ?? `Ungültiges Web-Projekt (${parsed.error}) — Standard-Vorlage geladen.`}
@@ -350,6 +360,7 @@ export function WebWorkspaceView({
             background: "var(--oide-surface-raised)",
             overflowX: "auto",
             minWidth: 0,
+            maxWidth: "100%",
           }}
         >
           <div
@@ -416,7 +427,16 @@ export function WebWorkspaceView({
       </div>
 
       {/* Right Pane: Zone-4 Opaque-Origin Sandbox Preview */}
-      <div style={{ display: "flex", flexDirection: "column", minHeight: "260px", overflow: "hidden" }}>
+      <div
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          minHeight: "260px",
+          minWidth: 0,
+          maxWidth: "100%",
+          overflow: "hidden",
+        }}
+      >
         <div
           role="toolbar"
           aria-label="Vorschau-Steuerung"
@@ -429,6 +449,8 @@ export function WebWorkspaceView({
             borderBottom: "1px solid var(--oide-border)",
             background: "var(--oide-surface-raised)",
             overflowX: "auto",
+            minWidth: 0,
+            maxWidth: "100%",
           }}
         >
           <button
@@ -489,6 +511,8 @@ export function WebWorkspaceView({
             padding: viewportPreset === "desktop" ? "0" : "12px",
             background: "var(--oide-surface-sunken)",
             overflow: "auto",
+            minWidth: 0,
+            maxWidth: "100%",
           }}
         >
           {/* Zone-4 Opaque-Origin Sandbox: strictly `sandbox="allow-scripts"` WITHOUT `allow-same-origin`! */}

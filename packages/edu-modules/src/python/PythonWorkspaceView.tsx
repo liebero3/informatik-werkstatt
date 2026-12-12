@@ -126,25 +126,28 @@ export function PythonWorkspaceView({
         display: "flex",
         flexDirection: "column",
         height: "100%",
+        width: "100%",
         minHeight: "360px",
+        minWidth: 0,
+        maxWidth: "100%",
         background: "var(--oide-surface)",
         color: "var(--oide-fg)",
       }}
     >
-      {/* Top Action Bar — Compact Single Row */}
+      {/* Top Action Bar — Responsive Wrap on Narrow Viewports */}
       <div
         role="toolbar"
         aria-label="Python-Werkzeugleiste"
         style={{
           display: "flex",
-          flexWrap: "nowrap",
+          flexWrap: "wrap",
           alignItems: "center",
           gap: "6px",
           padding: "6px 10px",
           borderBottom: "1px solid var(--oide-border)",
           background: "var(--oide-surface-raised)",
-          overflowX: "auto",
           minWidth: 0,
+          maxWidth: "100%",
         }}
       >
         <button
@@ -236,6 +239,9 @@ export function PythonWorkspaceView({
             background: "var(--oide-danger-soft)",
             color: "var(--oide-danger)",
             fontSize: "13px",
+            overflowWrap: "anywhere",
+            minWidth: 0,
+            maxWidth: "100%",
           }}
         >
           <strong>{exitStatusLabelDe(exitStatus)}:</strong>{" "}
@@ -262,6 +268,8 @@ export function PythonWorkspaceView({
             background: "var(--oide-surface-raised)",
             fontSize: "12px",
             overflowX: "auto",
+            minWidth: 0,
+            maxWidth: "100%",
           }}
         >
           <button
@@ -325,6 +333,8 @@ export function PythonWorkspaceView({
           display: "grid",
           gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 300px), 1fr))",
           minHeight: 0,
+          minWidth: 0,
+          maxWidth: "100%",
           overflow: "auto",
         }}
       >
@@ -334,6 +344,8 @@ export function PythonWorkspaceView({
             borderRight: "1px solid var(--oide-border)",
             borderBottom: "1px solid var(--oide-border)",
             minHeight: "200px",
+            minWidth: 0,
+            maxWidth: "100%",
             overflow: "hidden",
             display: "flex",
             flexDirection: "column",
@@ -354,6 +366,8 @@ export function PythonWorkspaceView({
             display: "flex",
             flexDirection: "column",
             minHeight: "220px",
+            minWidth: 0,
+            maxWidth: "100%",
             overflow: "hidden",
           }}
         >
@@ -364,6 +378,7 @@ export function PythonWorkspaceView({
               background: "var(--oide-surface-raised)",
               overflowX: "auto",
               minWidth: 0,
+              maxWidth: "100%",
             }}
           >
             <div
@@ -433,7 +448,7 @@ export function PythonWorkspaceView({
             </div>
           ) : null}
 
-          <div style={{ flex: "1 1 auto", minHeight: 0, overflow: "auto" }}>
+          <div style={{ flex: "1 1 auto", minHeight: 0, minWidth: 0, maxWidth: "100%", overflow: "auto" }}>
             {activeTab === "stage" ? (
               <StageViewport
                 packets={stagePackets}
@@ -445,7 +460,7 @@ export function PythonWorkspaceView({
             ) : null}
 
             {activeTab === "console" ? (
-              <div style={{ padding: "12px" }}>
+              <div style={{ padding: "12px", minWidth: 0, maxWidth: "100%" }}>
                 <pre
                   class="oide-code"
                   style={{
@@ -455,6 +470,10 @@ export function PythonWorkspaceView({
                     border: "1px solid var(--oide-border)",
                     background: "var(--oide-surface-raised)",
                     whiteSpace: "pre-wrap",
+                    overflowWrap: "anywhere",
+                    overflowX: "auto",
+                    minWidth: 0,
+                    maxWidth: "100%",
                     fontSize: "13px",
                     lineHeight: 1.5,
                   }}
@@ -474,6 +493,8 @@ export function PythonWorkspaceView({
                   <div
                     style={{
                       overflowX: "auto",
+                      minWidth: 0,
+                      maxWidth: "100%",
                       border: "1px solid var(--oide-border)",
                       borderRadius: "8px",
                     }}

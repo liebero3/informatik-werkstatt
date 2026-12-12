@@ -314,8 +314,15 @@
     flex: 1 1 auto;
     min-height: 0;
     min-width: 0;
-    overflow: auto;
+    max-width: 100%;
+    overflow-x: hidden;
+    overflow-y: auto;
     position: relative;
+  }
+
+  .oide-pane-content > * {
+    min-width: 0;
+    max-width: 100%;
   }
 
   /* Apple-Style Segmented Control */
