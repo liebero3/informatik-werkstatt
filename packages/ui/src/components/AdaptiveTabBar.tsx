@@ -19,6 +19,8 @@ export interface AdaptiveTabItem {
   readonly icon?: ComponentChildren;
   readonly badgeCount?: number;
   readonly disabled?: boolean;
+  /** When true, this tab always keeps a visible text label and never collapses to icon-only (#129). */
+  readonly alwaysShowLabel?: boolean;
 }
 
 export interface PartitionAdaptiveTabsOptions {
@@ -46,7 +48,7 @@ export function estimateTabWidthPx(
   },
 ): number {
   const hasBadge = item.badgeCount !== undefined && item.badgeCount > 0;
-  if (options.iconOnly && item.icon !== undefined) {
+  if (options.iconOnly && item.icon !== undefined && item.alwaysShowLabel !== true) {
     return Math.max(options.minTabWidthPx, hasBadge ? 54 : 38);
   }
   const text =
@@ -98,7 +100,7 @@ export function partitionAdaptiveTabs(
 
   const compactMode = options.compactMode ?? "icon-active-label";
   const minTabWidthPx = options.minTabWidthPx ?? 36;
-  const moreButtonWidthPx = options.moreButtonWidthPx ?? 48;
+  const moreButtonWidthPx = options.moreButtonWidthPx ?? 96;
   const gapPx = options.gapPx ?? 2;
   const paddingPx = options.paddingPx ?? 8;
   const budget = Math.max(0, availableWidthPx - paddingPx);
@@ -136,16 +138,22 @@ export function partitionAdaptiveTabs(
     }
   }
 
-  // Stage 2b: Icon-only inactive tabs (keep active tab label visible)
+  // Stage 2b: Icon-only inactive tabs (keep active tab & alwaysShowLabel tabs readable;
+  // avoid aggressive icon-only collapse at laptop widths >= 360px by preferring overflow with labels, #129).
+  const allowIconOnlyAtWidth = availableWidthPx < 360;
   const canUseIconOnly =
     compactMode === "icon-active-label" &&
-    items.some((item) => item.id !== activeId && item.icon !== undefined);
+    allowIconOnlyAtWidth &&
+    items.some(
+      (item) =>
+        item.id !== activeId && item.icon !== undefined && item.alwaysShowLabel !== true,
+    );
 
   if (canUseIconOnly) {
     const iconWidths = items.map((item) =>
       estimateTabWidthPx(item, {
         useShortLabel: true,
-        iconOnly: item.id !== activeId,
+        iconOnly: item.id !== activeId && item.alwaysShowLabel !== true,
         minTabWidthPx,
       }),
     );
@@ -165,7 +173,7 @@ export function partitionAdaptiveTabs(
   const measuredWidths = items.map((item) =>
     estimateTabWidthPx(item, {
       useShortLabel: true,
-      iconOnly: canUseIconOnly && item.id !== activeId,
+      iconOnly: canUseIconOnly && item.id !== activeId && item.alwaysShowLabel !== true,
       minTabWidthPx,
     }),
   );
@@ -562,7 +570,10 @@ export function AdaptiveTabBar({
       {partitioned.visible.map((item, idx) => {
         const isActive = item.id === activeId;
         const hideLabel =
-          partitioned.iconOnlyInactive && !isActive && item.icon !== undefined;
+          partitioned.iconOnlyInactive &&
+          !isActive &&
+          item.icon !== undefined &&
+          item.alwaysShowLabel !== true;
         const displayLabel =
           partitioned.useCompactLabels && item.shortLabel !== undefined && item.shortLabel.length > 0
             ? item.shortLabel
@@ -609,6 +620,13 @@ export function AdaptiveTabBar({
             onClick={() => setOverflowOpen((prev) => !prev)}
           >
             <MoreHorizontalIcon size={15} />
+            <span class="oide-adaptive-tab-more-label">
+              {partitioned.activeInOverflow
+                ? (partitioned.overflow.find((item) => item.id === activeId)?.shortLabel ??
+                  partitioned.overflow.find((item) => item.id === activeId)?.label ??
+                  "Mehr")
+                : "Mehr"}
+            </span>
             {partitioned.activeInOverflow || overflowBadgeTotal > 0 ? (
               <span class="oide-adaptive-tab-badge">
                 {overflowBadgeTotal > 0 ? overflowBadgeTotal : "•"}

@@ -302,6 +302,329 @@ export function registerCourseRoutes(
     },
   );
 
+  // GET /api/v2/courses/home-summary — Authorized continue-work & due-task overview for the signed-in user (#118)
+  app.get(
+    `${OIDE_API_PREFIX}/courses/home-summary`,
+    {
+      config: {
+        policy: {
+          zones: ["ide", "control"],
+          auth: "user",
+        },
+      },
+    },
+    async (request, reply) => {
+      const principal = request.authContext!.principal;
+      const userId = Number.parseInt(principal.userId, 10);
+      const schoolId = Number.parseInt(principal.schoolId, 10);
+
+      type ConfirmedWorkStatus =
+        | "open"
+        | "in_progress"
+        | "submitted"
+        | "reviewed"
+        | "needs_revision";
+
+      interface UserWorkspaceRow {
+        workspace_id: number;
+        assignment_id: number;
+        assignment_slug: string;
+        assignment_title: string;
+        assignment_due_at: string | null;
+        course_id: number;
+        course_slug: string;
+        course_title: string;
+        kind: ModuleKind;
+        is_readonly: number;
+        updated_at: string;
+        exam_attempt_state: string | null;
+      }
+
+      interface DueAssignmentRow {
+        assignment_id: number;
+        assignment_slug: string;
+        assignment_title: string;
+        due_at: string;
+        kind: ModuleKind;
+        course_id: number;
+        course_slug: string;
+        course_title: string;
+      }
+
+      const summary = dbManager.read((db) => {
+        const isAdmin =
+          isSystemAdmin(principal) || principal.schoolRole === "school_admin";
+
+        const authorizedCourses = (
+          isSystemAdmin(principal)
+            ? db
+                .prepare("SELECT id, 'teacher' AS role FROM courses WHERE archived_at IS NULL")
+                .all()
+            : principal.schoolRole === "school_admin"
+              ? db
+                  .prepare(
+                    "SELECT id, 'teacher' AS role FROM courses WHERE school_id = ? AND archived_at IS NULL",
+                  )
+                  .all(schoolId)
+              : db
+                  .prepare(
+                    `SELECT c.id, cm.role
+                       FROM courses c
+                       JOIN course_memberships cm ON cm.course_id = c.id
+                      WHERE cm.user_id = ? AND c.school_id = ? AND c.archived_at IS NULL`,
+                  )
+                  .all(userId, schoolId)
+        ) as Array<{ id: number; role: CourseRole }>;
+
+        if (authorizedCourses.length === 0) {
+          return {
+            latestItem: null,
+            upcomingDue: [],
+            assignmentStatuses: [],
+          };
+        }
+
+        const placeholders = authorizedCourses.map(() => "?").join(", ");
+        const courseIdParams = authorizedCourses.map((c) => c.id);
+
+        const visibilityJoin = isAdmin
+          ? ""
+          : "JOIN course_memberships cm ON cm.course_id = c.id AND cm.user_id = ?";
+        const visibilityFilter = isAdmin
+          ? ""
+          : "AND (cm.role != 'student' OR a.visibility = 'visible')";
+
+        const wsRows = db
+          .prepare(
+            `SELECT w.id AS workspace_id,
+                    w.assignment_id,
+                    a.slug AS assignment_slug,
+                    a.title AS assignment_title,
+                    a.due_at AS assignment_due_at,
+                    c.id AS course_id,
+                    c.slug AS course_slug,
+                    c.title AS course_title,
+                    w.kind,
+                    w.is_readonly,
+                    w.updated_at,
+                    ea.state AS exam_attempt_state
+               FROM workspaces w
+               JOIN assignments a ON a.id = w.assignment_id
+               JOIN courses c ON c.id = a.course_id
+               ${visibilityJoin}
+               LEFT JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
+              WHERE w.owner_id = ?
+                AND w.is_folder = 0
+                AND w.assignment_id IS NOT NULL
+                AND c.id IN (${placeholders})
+                ${visibilityFilter}
+              ORDER BY w.updated_at DESC, w.id DESC`,
+          )
+          .all(
+            ...(isAdmin ? [userId, ...courseIdParams] : [userId, userId, ...courseIdParams]),
+          ) as unknown as UserWorkspaceRow[];
+
+        // Keep only the most recent workspace per assignment before batch-loading status metadata.
+        const dedupedWsRows: UserWorkspaceRow[] = [];
+        const seenAssignmentIds = new Set<number>();
+        for (const row of wsRows) {
+          if (seenAssignmentIds.has(row.assignment_id)) {
+            continue;
+          }
+          seenAssignmentIds.add(row.assignment_id);
+          dedupedWsRows.push(row);
+        }
+
+        const assessmentByWsId = new Map<
+          number,
+          { readonly status: string; readonly rubric_json: string }
+        >();
+        const frozenWsIds = new Set<number>();
+
+        if (dedupedWsRows.length > 0) {
+          const wsIds = dedupedWsRows.map((r) => r.workspace_id);
+          const wsPlaceholders = wsIds.map(() => "?").join(", ");
+
+          const assessmentRows = db
+            .prepare(
+              `SELECT wa.workspace_id, wa.status, wa.rubric_json
+                 FROM workspace_assessments wa
+                 JOIN (
+                   SELECT workspace_id, MAX(id) AS max_id
+                     FROM workspace_assessments
+                    WHERE workspace_id IN (${wsPlaceholders})
+                    GROUP BY workspace_id
+                 ) latest ON latest.max_id = wa.id`,
+            )
+            .all(...wsIds) as Array<{
+            workspace_id: number;
+            status: string;
+            rubric_json: string;
+          }>;
+          for (const aRow of assessmentRows) {
+            assessmentByWsId.set(aRow.workspace_id, {
+              status: aRow.status,
+              rubric_json: aRow.rubric_json,
+            });
+          }
+
+          const frozenRows = db
+            .prepare(
+              `SELECT DISTINCT workspace_id
+                 FROM snapshots
+                WHERE workspace_id IN (${wsPlaceholders})
+                  AND ref = 'refs/oide/exam-frozen'`,
+            )
+            .all(...wsIds) as Array<{ workspace_id: number }>;
+          for (const fRow of frozenRows) {
+            frozenWsIds.add(fRow.workspace_id);
+          }
+        }
+
+        const statusByAssignmentId = new Map<
+          number,
+          {
+            readonly workspaceId: string;
+            readonly updatedAt: string;
+            readonly status: Exclude<ConfirmedWorkStatus, "open">;
+          }
+        >();
+
+        let latestItem: {
+          readonly workspaceId: string;
+          readonly assignmentId: string;
+          readonly assignmentSlug: string;
+          readonly assignmentTitle: string;
+          readonly courseId: string;
+          readonly courseSlug: string;
+          readonly courseTitle: string;
+          readonly moduleKind: ModuleKind;
+          readonly dueAt?: string;
+          readonly updatedAt: string;
+          readonly status: Exclude<ConfirmedWorkStatus, "open">;
+        } | null = null;
+
+        for (const row of dedupedWsRows) {
+          const latestAssessment = assessmentByWsId.get(row.workspace_id);
+
+          let confirmedStatus: Exclude<ConfirmedWorkStatus, "open"> = "in_progress";
+          if (latestAssessment !== undefined) {
+            let reviewStatus: string | undefined;
+            try {
+              const parsed = JSON.parse(latestAssessment.rubric_json) as {
+                reviewStatus?: string;
+              };
+              reviewStatus = parsed.reviewStatus;
+            } catch {
+              reviewStatus = undefined;
+            }
+            if (reviewStatus === "needs_revision") {
+              confirmedStatus = "needs_revision";
+            } else if (
+              reviewStatus === "reviewed" ||
+              latestAssessment.status === "final" ||
+              latestAssessment.status === "released"
+            ) {
+              confirmedStatus = "reviewed";
+            }
+          }
+
+          if (confirmedStatus === "in_progress") {
+            const isSubmitted =
+              row.is_readonly === 1 ||
+              row.exam_attempt_state === "submitted" ||
+              row.exam_attempt_state === "frozen" ||
+              row.exam_attempt_state === "archived" ||
+              frozenWsIds.has(row.workspace_id);
+            if (isSubmitted) {
+              confirmedStatus = "submitted";
+            }
+          }
+
+          statusByAssignmentId.set(row.assignment_id, {
+            workspaceId: String(row.workspace_id),
+            updatedAt: row.updated_at,
+            status: confirmedStatus,
+          });
+
+          if (latestItem === null) {
+            latestItem = {
+              workspaceId: String(row.workspace_id),
+              assignmentId: String(row.assignment_id),
+              assignmentSlug: row.assignment_slug,
+              assignmentTitle: row.assignment_title,
+              courseId: String(row.course_id),
+              courseSlug: row.course_slug,
+              courseTitle: row.course_title,
+              moduleKind: row.kind,
+              ...(row.assignment_due_at !== null
+                ? { dueAt: row.assignment_due_at }
+                : {}),
+              updatedAt: row.updated_at,
+              status: confirmedStatus,
+            };
+          }
+        }
+
+        const dueRows = db
+          .prepare(
+            `SELECT a.id AS assignment_id,
+                    a.slug AS assignment_slug,
+                    a.title AS assignment_title,
+                    a.due_at,
+                    a.kind,
+                    c.id AS course_id,
+                    c.slug AS course_slug,
+                    c.title AS course_title
+               FROM assignments a
+               JOIN courses c ON c.id = a.course_id
+               ${visibilityJoin}
+              WHERE c.id IN (${placeholders})
+                AND a.due_at IS NOT NULL
+                ${visibilityFilter}
+              ORDER BY a.due_at ASC, a.id ASC
+              LIMIT 8`,
+          )
+          .all(
+            ...(isAdmin ? courseIdParams : [userId, ...courseIdParams]),
+          ) as unknown as DueAssignmentRow[];
+
+        const upcomingDue = dueRows.map((row) => {
+          const existing = statusByAssignmentId.get(row.assignment_id);
+          return {
+            assignmentId: String(row.assignment_id),
+            assignmentSlug: row.assignment_slug,
+            assignmentTitle: row.assignment_title,
+            courseId: String(row.course_id),
+            courseSlug: row.course_slug,
+            courseTitle: row.course_title,
+            moduleKind: row.kind,
+            dueAt: row.due_at,
+            status: (existing?.status ?? "open") as ConfirmedWorkStatus,
+            ...(existing !== undefined ? { workspaceId: existing.workspaceId } : {}),
+          };
+        });
+
+        const assignmentStatuses = [...statusByAssignmentId.entries()].map(
+          ([assignmentId, info]) => ({
+            assignmentId: String(assignmentId),
+            workspaceId: info.workspaceId,
+            updatedAt: info.updatedAt,
+            status: info.status,
+          }),
+        );
+
+        return {
+          latestItem,
+          upcomingDue,
+          assignmentStatuses,
+        };
+      });
+
+      return reply.code(200).send(summary);
+    },
+  );
+
   // POST /api/v2/courses (teacher / admin)
   app.post(
     `${OIDE_API_PREFIX}/courses`,

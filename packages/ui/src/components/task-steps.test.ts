@@ -1,0 +1,73 @@
+import { describe, expect, it } from "vitest";
+import {
+  extractTaskSteps,
+  findTaskStepById,
+  getAdjacentTaskStep,
+  stripInlineMarkdown,
+} from "./task-steps.js";
+
+describe("task-steps extraction (#119)", () => {
+  it("extracts headings, numbered items, lettered sub-tasks, and paragraphs deterministically", () => {
+    const markdown = [
+      "# Projekt: Sortierverfahren",
+      "",
+      "Implementiere die folgenden Schritte in `Main.java`.",
+      "",
+      "### Teil A: Eingabe",
+      "1. Lies ein Array aus **ganzen Zahlen** ein.",
+      "a) Prüfe, ob das Array leer ist.",
+      "b) Gib bei leerem Array `0` zurück.",
+      "",
+      "```java",
+      "// 1. Code inside fences must not become a step",
+      "int x = 42;",
+      "```",
+      "",
+      "### Teil B: Ausgabe",
+      "- Gib das Ergebnis mit [System.out](https://example.org) aus.",
+    ].join("\n");
+
+    const steps = extractTaskSteps(markdown);
+    expect(steps.map((s) => ({ id: s.id, kind: s.kind, label: s.label, line: s.lineNumber }))).toEqual([
+      { id: "step-1", kind: "paragraph", label: "Schritt 1", line: 3 },
+      { id: "step-2", kind: "heading", label: "Teil A: Eingabe", line: 5 },
+      { id: "step-3", kind: "numbered", label: "1.", line: 6 },
+      { id: "step-4", kind: "lettered", label: "a)", line: 7 },
+      { id: "step-5", kind: "lettered", label: "b)", line: 8 },
+      { id: "step-6", kind: "heading", label: "Teil B: Ausgabe", line: 15 },
+      { id: "step-7", kind: "bullet", label: "Schritt 7", line: 16 },
+    ]);
+
+    expect(steps[0]?.text).toBe("Implementiere die folgenden Schritte in Main.java.");
+    expect(steps[2]?.text).toBe("Lies ein Array aus ganzen Zahlen ein.");
+    expect(steps[6]?.text).toBe("Gib das Ergebnis mit System.out aus.");
+  });
+
+  it("returns empty list for blank markdown and keeps top-level heading if it is the only content", () => {
+    expect(extractTaskSteps("   \n\t\n")).toEqual([]);
+
+    const single = extractTaskSteps("# Nur eine Überschrift");
+    expect(single).toHaveLength(1);
+    expect(single[0]?.text).toBe("Nur eine Überschrift");
+    expect(single[0]?.kind).toBe("heading");
+  });
+
+  it("strips inline markdown cleanly without regex backtracking", () => {
+    expect(stripInlineMarkdown("Nutze `for` und **Arrays** mit [Doku](https://example.test)")).toBe(
+      "Nutze for und Arrays mit Doku",
+    );
+  });
+
+  it("navigates adjacent steps safely and finds steps by id", () => {
+    const steps = extractTaskSteps("1. Erster Schritt\n2. Zweiter Schritt\n3. Dritter Schritt");
+    expect(findTaskStepById(steps, "step-2")?.text).toBe("Zweiter Schritt");
+    expect(findTaskStepById(steps, "missing")).toBeNull();
+    expect(findTaskStepById(steps, null)).toBeNull();
+
+    expect(getAdjacentTaskStep(steps, "step-1", "prev")).toBeNull();
+    expect(getAdjacentTaskStep(steps, "step-1", "next")?.id).toBe("step-2");
+    expect(getAdjacentTaskStep(steps, "step-2", "prev")?.id).toBe("step-1");
+    expect(getAdjacentTaskStep(steps, "step-3", "next")).toBeNull();
+    expect(getAdjacentTaskStep(steps, null, "next")?.id).toBe("step-1");
+  });
+});

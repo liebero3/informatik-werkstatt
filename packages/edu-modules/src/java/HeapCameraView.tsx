@@ -6,16 +6,24 @@ import type {
 import {
   DiagramViewport,
   HistoryIcon,
+  PlayIcon,
   StepBackIcon,
   StepForwardIcon,
+  StopIcon,
 } from "@oide/ui";
 import { computeHeapLayout, isAdtContainer } from "./heap-layout.js";
+import type { HeapObjectDiff } from "./java-debugger.js";
 
 export interface HeapCameraViewProps {
   readonly snapshot: HeapSnapshot | null;
   readonly incidents: readonly PointerIncident[];
+  readonly heapDiffs?: readonly HeapObjectDiff[];
+  readonly activeLine?: number | null;
+  readonly stepLabelDe?: string;
   readonly onStepBack?: () => void;
   readonly onStepForward?: () => void;
+  readonly onContinue?: () => void;
+  readonly onStop?: () => void;
   readonly onReset?: () => void;
   readonly canStepBack?: boolean;
   readonly canStepForward?: boolean;
@@ -36,8 +44,13 @@ const COLOR_PURPLE = "#CC79A7";
 export function HeapCameraView({
   snapshot,
   incidents,
+  heapDiffs = [],
+  activeLine = null,
+  stepLabelDe,
   onStepBack,
   onStepForward,
+  onContinue,
+  onStop,
   onReset,
   canStepBack = false,
   canStepForward = false,
@@ -52,11 +65,19 @@ export function HeapCameraView({
     [snapshot],
   );
 
+  const affectedMap = useMemo(() => {
+    const map = new Map<number, HeapObjectDiff>();
+    for (const diff of heapDiffs) {
+      map.set(diff.objId, diff);
+    }
+    return map;
+  }, [heapDiffs]);
+
   if (snapshot === null || layout === null) {
     return (
       <div style={{ padding: "12px", fontSize: "13px", color: "var(--oide-fg-muted)" }}>
-        Klicke oben auf <strong>Debug</strong>, um die{" "}
-        <strong>Zeiger-Unfall-Kamera</strong> mit Live-Heap, NRW-ADT-Karten und Rückblende zu starten.
+        Klicke oben auf <strong>Schrittweise starten</strong>, um die{" "}
+        <strong>Zeiger-Unfall-Kamera</strong> mit Live-Heap, NRW-ADT-Karten und Rückblende am ersten Quellschritt zu starten.
       </div>
     );
   }
@@ -95,29 +116,87 @@ export function HeapCameraView({
           disabled={!canStepBack || onStepBack === undefined}
         >
           <StepBackIcon size={13} />
-          <span>Rückblende</span>
+          <span>Zurück</span>
         </button>
         <button
           type="button"
-          class="oide-btn oide-btn--compact"
+          class="oide-btn oide-btn--compact oide-btn--primary"
           onClick={onStepForward}
           disabled={!canStepForward || onStepForward === undefined}
         >
           <StepForwardIcon size={13} />
-          <span>+1 Step</span>
+          <span>Weiter</span>
         </button>
-        {onReset !== undefined ? (
+        {onContinue !== undefined ? (
+          <button
+            type="button"
+            class="oide-btn oide-btn--compact"
+            onClick={onContinue}
+            disabled={!canStepForward}
+          >
+            <PlayIcon size={13} />
+            <span>Bis Haltepunkt / Ende</span>
+          </button>
+        ) : null}
+        {onStop !== undefined ? (
+          <button type="button" class="oide-btn oide-btn--compact" onClick={onStop}>
+            <StopIcon size={13} />
+            <span>Stopp</span>
+          </button>
+        ) : onReset !== undefined ? (
           <button type="button" class="oide-btn oide-btn--compact" onClick={onReset}>
             <HistoryIcon size={13} />
             <span>Neu starten</span>
           </button>
         ) : null}
         <span style={{ fontSize: "12px", color: "var(--oide-fg-muted)", marginLeft: "auto", whiteSpace: "nowrap" }}>
-          Schritt <strong style={{ color: "var(--oide-fg)" }}>{snapshot.stepIndex.toLocaleString("de-DE")}</strong> ·{" "}
-          <code>{snapshot.methodName}</code> · {snapshot.objects.length} Objekt(e)
+          {stepLabelDe ?? (
+            <>
+              Schritt <strong style={{ color: "var(--oide-fg)" }}>{snapshot.stepIndex.toLocaleString("de-DE")}</strong>
+              {activeLine !== null ? <> · Zeile <strong style={{ color: "var(--oide-fg)" }}>{activeLine}</strong></> : null}
+            </>
+          )}{" "}
+          · {snapshot.objects.length} Objekt(e)
           {snapshot.truncated ? " (gekürzt)" : ""}
         </span>
       </div>
+
+      {/* Synchronized Heap Object Changes Banner (Color-independent) */}
+      {heapDiffs.length > 0 ? (
+        <div
+          role="status"
+          aria-live="polite"
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            gap: "6px",
+            alignItems: "center",
+            padding: "6px 10px",
+            borderRadius: "8px",
+            border: "1px solid var(--oide-accent)",
+            borderLeft: "3px solid var(--oide-accent)",
+            background: "var(--oide-accent-soft)",
+            fontSize: "12px",
+          }}
+        >
+          <strong>Δ Betroffene Objekte:</strong>
+          {heapDiffs.slice(0, 6).map((diff) => (
+            <span
+              key={`hdiff-${diff.objId}-${diff.kind}`}
+              class="oide-code"
+              style={{
+                padding: "1px 6px",
+                borderRadius: "4px",
+                border: "1px solid var(--oide-border-strong)",
+                background: "var(--oide-surface)",
+              }}
+            >
+              {diff.kind === "created" ? "NEU" : diff.kind === "orphaned" ? "VERWAIST" : "Δ"}{" "}
+              {diff.summaryDe}
+            </span>
+          ))}
+        </div>
+      ) : null}
 
       {/* Incident Alert Banners */}
       {incidents.length > 0 ? (
@@ -182,19 +261,23 @@ export function HeapCameraView({
             gap: "8px",
           }}
         >
-          {adtObjects.map((adt) => (
+          {adtObjects.map((adt) => {
+            const adtDiff = affectedMap.get(adt.objId);
+            return (
             <div
               key={`adt-${adt.objId}`}
               style={{
                 padding: "8px 10px",
                 borderRadius: "6px",
-                border: `1px solid ${COLOR_GREEN}`,
+                border: `${adtDiff ? "2px" : "1px"} solid ${adtDiff ? COLOR_ORANGE : COLOR_GREEN}`,
                 background: "var(--oide-surface-raised)",
               }}
             >
-              <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 700, fontSize: "0.84rem" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 700, fontSize: "0.84rem", gap: "6px" }}>
                 <span style={{ color: COLOR_GREEN }}>{adt.className}</span>
-                <span style={{ opacity: 0.7 }}>#{adt.objId}</span>
+                <span style={{ opacity: 0.85 }}>
+                  {adtDiff ? `Δ ${adtDiff.kind === "created" ? "NEU" : "GEÄNDERT"} · ` : ""}#{adt.objId}
+                </span>
               </div>
               {adt.adtSummary ? (
                 <div class="oide-code" style={{ fontSize: "0.82rem", marginTop: "4px" }}>
@@ -224,7 +307,8 @@ export function HeapCameraView({
                 </div>
               ) : null}
             </div>
-          ))}
+            );
+          })}
         </div>
       ) : null}
 
@@ -386,19 +470,33 @@ export function HeapCameraView({
                 const isGhost = layout.ghostObjIds.has(b.obj.objId);
                 const aliases = layout.aliasLabelsByObjId.get(b.obj.objId);
                 const isAliased = aliases !== undefined && aliases.length >= 2;
+                const diffInfo = affectedMap.get(b.obj.objId);
+                const isChangedObj = diffInfo !== undefined;
                 const borderColor = isGhost
                   ? COLOR_VERMILION
-                  : isAliased
+                  : isChangedObj
                     ? COLOR_ORANGE
-                    : isAdtContainer(b.obj.kind)
-                      ? COLOR_GREEN
-                      : COLOR_BLUE;
+                    : isAliased
+                      ? COLOR_ORANGE
+                      : isAdtContainer(b.obj.kind)
+                        ? COLOR_GREEN
+                        : COLOR_BLUE;
+                const effectiveBadge =
+                  b.badgeText !== null
+                    ? b.badgeText
+                    : diffInfo !== undefined
+                      ? diffInfo.kind === "created"
+                        ? "Δ NEU"
+                        : diffInfo.kind === "orphaned"
+                          ? "Δ VERWAIST"
+                          : "Δ GEÄNDERT"
+                      : null;
 
                 return (
                   <g key={`obj-${b.obj.objId}`} transform={`translate(${b.x}, ${b.y})`}>
                     <title>
                       {b.headerTitle}
-                      {b.badgeText ? ` (${b.badgeText})` : ""}
+                      {effectiveBadge ? ` (${effectiveBadge})` : ""}
                     </title>
                     {/* Opaque base fill so underlying edges never bleed through ghost boxes */}
                     <rect
@@ -407,9 +505,18 @@ export function HeapCameraView({
                       rx="7"
                       fill="var(--oide-surface, #ffffff)"
                       stroke={borderColor}
-                      strokeWidth={isGhost || isAliased ? "2" : "1.5"}
+                      strokeWidth={isGhost || isAliased || isChangedObj ? "2.5" : "1.5"}
                       strokeDasharray={isGhost ? "6 4" : undefined}
                     />
+                    {isChangedObj && !isGhost ? (
+                      <rect
+                        width={b.width}
+                        height={b.height}
+                        rx="7"
+                        fill="rgba(230, 159, 0, 0.08)"
+                        pointerEvents="none"
+                      />
+                    ) : null}
                     {isGhost ? (
                       <rect
                         width={b.width}
@@ -430,16 +537,16 @@ export function HeapCameraView({
                     <text x={8} y={17} fontSize="11" fontWeight="700" fill="currentColor">
                       {b.headerTitle}
                     </text>
-                    {b.badgeText !== null ? (
+                    {effectiveBadge !== null ? (
                       <text
                         x={b.width - 8}
                         y={17}
                         fontSize="10"
                         fontWeight="700"
-                        fill={isGhost ? COLOR_VERMILION : COLOR_PURPLE}
+                        fill={isGhost ? COLOR_VERMILION : isChangedObj ? COLOR_ORANGE : COLOR_PURPLE}
                         textAnchor="end"
                       >
-                        {b.badgeText}
+                        {effectiveBadge}
                       </text>
                     ) : null}
 
