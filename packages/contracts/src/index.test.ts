@@ -21,6 +21,7 @@ import {
   CreateBugReportRequestSchema,
   CreateBugReportResponseSchema,
   CreateCourseRequestSchema,
+  CreateWorkspaceFileRequestSchema,
   DeviceKindSchema,
   DiagnosticItemSchema,
   DiagnosticSeveritySchema,
@@ -39,6 +40,7 @@ import {
   RealtimeEnvelopeSchema,
   RealtimeEventSchema,
   RealtimeTopicSchema,
+  RenameWorkspaceFileRequestSchema,
   ReproBundleV1Schema,
   RouteAuthModeSchema,
   SchoolRoleSchema,
@@ -54,6 +56,13 @@ import {
   UiProfileIdSchema,
   UntrustedSchema,
   WorkspaceDetailSchema,
+  WorkspaceFileMutationResponseSchema,
+  WorkspaceSnapshotDetailResponseSchema,
+  WorkspaceSnapshotFileSchema,
+  WorkspaceSnapshotKindSchema,
+  WorkspaceSnapshotListResponseSchema,
+  WorkspaceSnapshotRestoreResponseSchema,
+  WorkspaceSnapshotSummarySchema,
   WorkspaceSummarySchema,
   ZoneIdSchema,
 } from "./index.js";
@@ -504,6 +513,113 @@ describe("@oide/contracts workspace, courses, and beamer", () => {
     expect(
       Value.Check(BeamerWorkspaceViewSchema, { ...validView, showcaseOptOut: true }),
     ).toBe(false);
+  });
+
+  it("validates multi-file workspace CRUD and snapshot history/restore schemas", () => {
+    expect(
+      Value.Check(CreateWorkspaceFileRequestSchema, {
+        path: "src/Queue.java",
+        content: "public class Queue {}",
+        mimeType: "text/x-java-source; charset=utf-8",
+      }),
+    ).toBe(true);
+    expect(Value.Check(CreateWorkspaceFileRequestSchema, { path: "" })).toBe(false);
+    expect(
+      Value.Check(CreateWorkspaceFileRequestSchema, {
+        path: "A.java",
+        extra: true,
+      }),
+    ).toBe(false);
+
+    expect(
+      Value.Check(RenameWorkspaceFileRequestSchema, {
+        path: "src/Node.java",
+      }),
+    ).toBe(true);
+    expect(
+      Value.Check(RenameWorkspaceFileRequestSchema, {
+        path: "src/Node.java",
+        extra: 1,
+      }),
+    ).toBe(false);
+
+    const file = {
+      id: "f_2",
+      path: "src/Queue.java",
+      content: "public class Queue {}",
+      version: 1,
+      contentSha256: VALID_SHA256,
+      updatedAt: VALID_TS,
+    };
+
+    expect(
+      Value.Check(WorkspaceFileMutationResponseSchema, {
+        workspaceId: "ws_1",
+        file,
+        fileCount: 2,
+      }),
+    ).toBe(true);
+    expect(
+      Value.Check(WorkspaceFileMutationResponseSchema, {
+        workspaceId: "ws_1",
+        deletedFileId: "f_2",
+        fileCount: 1,
+      }),
+    ).toBe(true);
+
+    for (const kind of ["baseline", "auto", "manual", "exam_frozen"]) {
+      expect(Value.Check(WorkspaceSnapshotKindSchema, kind)).toBe(true);
+    }
+    expect(Value.Check(WorkspaceSnapshotKindSchema, "autosave")).toBe(false);
+
+    const snapshotSummary = {
+      id: "snap_1",
+      label: "Before refactoring",
+      kind: "manual",
+      reason: "manual",
+      commitSha: VALID_GIT_OID,
+      createdAt: VALID_TS,
+      fileCount: 2,
+    };
+    expect(Value.Check(WorkspaceSnapshotSummarySchema, snapshotSummary)).toBe(true);
+
+    expect(
+      Value.Check(WorkspaceSnapshotListResponseSchema, {
+        workspaceId: "ws_1",
+        snapshots: [snapshotSummary],
+      }),
+    ).toBe(true);
+
+    const snapFile = {
+      path: "Main.java",
+      content: "class Main {}",
+      sizeBytes: 13,
+      contentSha256: VALID_SHA256,
+    };
+    expect(Value.Check(WorkspaceSnapshotFileSchema, snapFile)).toBe(true);
+    expect(
+      Value.Check(WorkspaceSnapshotDetailResponseSchema, {
+        workspaceId: "ws_1",
+        snapshot: snapshotSummary,
+        files: [snapFile],
+      }),
+    ).toBe(true);
+
+    expect(
+      Value.Check(WorkspaceSnapshotRestoreResponseSchema, {
+        workspace: {
+          id: "ws_1",
+          title: "Queue",
+          moduleKind: "java",
+          showcaseOptOut: false,
+          frozen: false,
+          updatedAt: VALID_TS,
+          files: [file],
+        },
+        restoredSnapshotId: "snap_1",
+        safetySnapshotId: "snap_2",
+      }),
+    ).toBe(true);
   });
 });
 

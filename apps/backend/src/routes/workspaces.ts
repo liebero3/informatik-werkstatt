@@ -1,20 +1,31 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { Type, type Static } from "typebox";
 import type { FastifyInstance } from "fastify";
 import {
   ApiErrorSchema,
+  CreateWorkspaceFileRequestSchema,
   FileSaveRequestSchema,
   FileSaveResponseSchema,
   ModuleKindSchema,
   OIDE_API_PREFIX,
+  RenameWorkspaceFileRequestSchema,
   WorkspaceDetailSchema,
+  WorkspaceFileMutationResponseSchema,
+  WorkspaceSnapshotDetailResponseSchema,
+  WorkspaceSnapshotListResponseSchema,
+  WorkspaceSnapshotRestoreResponseSchema,
   WorkspaceSummarySchema,
+  type CreateWorkspaceFileRequest,
   type FileSaveRequest,
   type FileSaveResponse,
   type ModuleKind,
   type Principal,
+  type RenameWorkspaceFileRequest,
   type WorkspaceDetail,
   type WorkspaceFile,
+  type WorkspaceSnapshotFile,
+  type WorkspaceSnapshotKind,
+  type WorkspaceSnapshotSummary,
   type WorkspaceSummary,
 } from "@oide/contracts";
 import type { DatabaseManager } from "../db/database-manager.js";
@@ -33,6 +44,196 @@ const FROZEN_EXAM_STATES: ReadonlySet<string> = new Set([
 ]);
 
 const BEAMER_OPT_OUT_LINE1_RE = /^(?:\/\/|#|--|<!--)\s*nicht\s+zeigen\b/i;
+
+const MAX_FILE_PATH_LENGTH = 120;
+const MAX_FILE_PATH_DEPTH = 6;
+const MAX_WORKSPACE_FILES = 32;
+const MAX_INITIAL_FILE_BYTES = 256 * 1024;
+const MAX_SNAPSHOT_LIST_LIMIT = 50;
+const MAX_SNAPSHOT_TEXT_BYTES = 256 * 1024;
+const DEFAULT_FILE_MIME_TYPE = "text/plain; charset=utf-8";
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+/**
+ * Validates a safe relative workspace file path (no traversal, no absolute paths,
+ * no backslashes, no control characters or NUL bytes, bounded depth and length).
+ */
+export function validateWorkspaceFilePath(
+  rawPath: string,
+): { readonly ok: true; readonly path: string; readonly name: string } | { readonly ok: false; readonly message: string } {
+  if (rawPath.length === 0 || rawPath.length > MAX_FILE_PATH_LENGTH) {
+    return {
+      ok: false,
+      message: `File path must be between 1 and ${MAX_FILE_PATH_LENGTH} characters`,
+    };
+  }
+  if (rawPath !== rawPath.trim()) {
+    return {
+      ok: false,
+      message: "File path must not have leading or trailing whitespace",
+    };
+  }
+  if (CONTROL_CHAR_RE.test(rawPath)) {
+    return {
+      ok: false,
+      message: "File path must not contain control characters or NUL bytes",
+    };
+  }
+  if (rawPath.includes("\\")) {
+    return {
+      ok: false,
+      message: "File path must use forward slashes only",
+    };
+  }
+  if (rawPath.startsWith("/") || rawPath.endsWith("/")) {
+    return {
+      ok: false,
+      message: "File path must be a relative path without leading or trailing slashes",
+    };
+  }
+  const segments = rawPath.split("/");
+  if (segments.length > MAX_FILE_PATH_DEPTH) {
+    return {
+      ok: false,
+      message: `File path depth must not exceed ${MAX_FILE_PATH_DEPTH} segments`,
+    };
+  }
+  for (const segment of segments) {
+    if (
+      segment.length === 0 ||
+      segment !== segment.trim() ||
+      segment === "." ||
+      segment === ".." ||
+      segment.toLowerCase() === ".git"
+    ) {
+      return {
+        ok: false,
+        message: `Invalid path segment '${segment}'`,
+      };
+    }
+  }
+  return {
+    ok: true,
+    path: rawPath,
+    name: segments[segments.length - 1]!,
+  };
+}
+
+function isHiddenTestConventionPath(filePath: string): boolean {
+  const segments = filePath.toLowerCase().split("/");
+  return segments.some(
+    (s) =>
+      s === "hidden_tests" ||
+      s === "hidden-tests" ||
+      s === ".hidden-tests" ||
+      s === "__hidden_tests__",
+  );
+}
+
+function hasPathHierarchyConflict(
+  candidatePath: string,
+  existingPaths: Iterable<string>,
+): boolean {
+  const candidatePrefix = `${candidatePath}/`;
+  for (const existing of existingPaths) {
+    if (
+      existing === candidatePath ||
+      existing.startsWith(candidatePrefix) ||
+      candidatePath.startsWith(`${existing}/`)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function mapSnapshotRefToKind(ref: string): WorkspaceSnapshotKind {
+  switch (ref) {
+    case "refs/oide/baseline":
+      return "baseline";
+    case "refs/oide/auto":
+      return "auto";
+    case "refs/oide/exam-frozen":
+      return "exam_frozen";
+    case "refs/oide/manual":
+    default:
+      return "manual";
+  }
+}
+
+interface SnapshotRow {
+  id: number;
+  workspace_id: number;
+  ref: string;
+  oid: string;
+  parent_oid: string | null;
+  tree_oid: string;
+  reason: string;
+  message: string | null;
+  changed_files: number;
+  created_at: string;
+}
+
+function mapSnapshotSummary(row: SnapshotRow): WorkspaceSnapshotSummary {
+  const trimmedMsg = row.message?.trim() ?? "";
+  return {
+    id: String(row.id),
+    label: trimmedMsg.length > 0 ? trimmedMsg : row.reason,
+    kind: mapSnapshotRefToKind(row.ref),
+    ...(row.reason.length > 0 ? { reason: row.reason } : {}),
+    commitSha: row.oid,
+    createdAt: row.created_at,
+    fileCount: row.changed_files,
+  };
+}
+
+function sha256BufferHex(buf: Buffer): string {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+function isBinaryBuffer(buf: Buffer): boolean {
+  const sampleLen = Math.min(buf.byteLength, 8192);
+  for (let i = 0; i < sampleLen; i += 1) {
+    if (buf[i] === 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function decodeSnapshotFile(
+  filePath: string,
+  buf: Buffer,
+): WorkspaceSnapshotFile {
+  const contentSha256 = sha256BufferHex(buf);
+  const sizeBytes = buf.byteLength;
+  if (isBinaryBuffer(buf)) {
+    return {
+      path: filePath,
+      content: "",
+      sizeBytes,
+      contentSha256,
+      truncated: true,
+      isBinary: true,
+    };
+  }
+  if (sizeBytes > MAX_SNAPSHOT_TEXT_BYTES) {
+    return {
+      path: filePath,
+      content: buf.subarray(0, MAX_SNAPSHOT_TEXT_BYTES).toString("utf8"),
+      sizeBytes,
+      contentSha256,
+      truncated: true,
+    };
+  }
+  return {
+    path: filePath,
+    content: buf.toString("utf8"),
+    sizeBytes,
+    contentSha256,
+  };
+}
 
 /**
  * Checks line 1 of a text file for the student `/beamer` opt-out directive:
@@ -1217,7 +1418,10 @@ export function registerWorkspaceRoutes(
         }
         const files = db
           .prepare(
-            "SELECT path, content_text FROM workspace_files WHERE workspace_id = ? AND is_folder = 0 ORDER BY path ASC",
+            `SELECT path, content_text
+               FROM workspace_files
+              WHERE workspace_id = ? AND is_folder = 0 AND is_hidden_test = 0
+              ORDER BY path ASC`,
           )
           .all(wsId) as Array<{ path: string; content_text: string }>;
         return { ws, files };
@@ -1364,6 +1568,1509 @@ export function registerWorkspaceRoutes(
       return reply.code(200).send({
         workspaceId: String(wsId),
         showcaseOptOut: body.showcaseOptOut,
+      });
+    },
+  );
+
+  // POST /api/v2/workspaces/:wsId/files — Create new file in workspace
+  app.post(
+    `${OIDE_API_PREFIX}/workspaces/:wsId/files`,
+    {
+      config: {
+        policy: {
+          zones: ["ide", "control"],
+          auth: "user",
+        },
+      },
+      schema: {
+        body: CreateWorkspaceFileRequestSchema,
+        response: {
+          201: WorkspaceFileMutationResponseSchema,
+          400: ApiErrorSchema,
+          403: ApiErrorSchema,
+          404: ApiErrorSchema,
+          409: ApiErrorSchema,
+          423: ApiErrorSchema,
+        },
+      },
+    },
+    async (request, reply) => {
+      const params = request.params as { wsId: string };
+      const wsId = parsePositiveIntId(params.wsId);
+      if (wsId === null) {
+        return reply.code(400).send({
+          code: "invalid_workspace_id",
+          message: "Invalid workspace ID",
+        });
+      }
+
+      const body = request.body as CreateWorkspaceFileRequest;
+      const validated = validateWorkspaceFilePath(body.path);
+      if (!validated.ok) {
+        return reply.code(400).send({
+          code: "invalid_file_path",
+          message: validated.message,
+        });
+      }
+
+      const content = body.content ?? "";
+      const contentBuffer = Buffer.from(content, "utf8");
+      const sizeBytes = contentBuffer.byteLength;
+      if (sizeBytes > MAX_INITIAL_FILE_BYTES) {
+        return reply.code(400).send({
+          code: "file_too_large",
+          message: `Initial file content exceeds maximum size of ${MAX_INITIAL_FILE_BYTES} bytes`,
+        });
+      }
+
+      const mimeType = body.mimeType?.trim() || DEFAULT_FILE_MIME_TYPE;
+      if (CONTROL_CHAR_RE.test(mimeType)) {
+        return reply.code(400).send({
+          code: "invalid_mime_type",
+          message: "MIME type must not contain control characters",
+        });
+      }
+
+      const principal = request.authContext!.principal;
+
+      const preflight = dbManager.read((db) => {
+        const ws = db
+          .prepare(
+            `SELECT w.id, w.owner_id, u.school_id AS owner_school_id, w.course_id,
+                    w.is_readonly, w.showcase_opt_out,
+                    ea.state AS exam_attempt_state
+               FROM workspaces w
+               JOIN users u ON u.id = w.owner_id
+               LEFT JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
+              WHERE w.id = ?`,
+          )
+          .get(wsId) as
+          | {
+              id: number;
+              owner_id: number;
+              owner_school_id: number;
+              course_id: number | null;
+              is_readonly: number;
+              showcase_opt_out: number;
+              exam_attempt_state: string | null;
+            }
+          | undefined;
+        if (ws === undefined) {
+          return null;
+        }
+        const existingPaths = (
+          db
+            .prepare(
+              "SELECT path FROM workspace_files WHERE workspace_id = ? AND is_folder = 0",
+            )
+            .all(wsId) as Array<{ path: string }>
+        ).map((r) => r.path);
+        return { ws, existingPaths };
+      });
+
+      if (preflight === null) {
+        return reply.code(404).send({
+          code: "workspace_not_found",
+          message: "Workspace not found",
+        });
+      }
+      if (!canWriteWorkspace(dbManager, preflight.ws, principal)) {
+        return reply.code(403).send({
+          code: "forbidden",
+          message: "Not authorized to create files in this workspace",
+        });
+      }
+      if (
+        preflight.ws.exam_attempt_state !== null &&
+        FROZEN_EXAM_STATES.has(preflight.ws.exam_attempt_state)
+      ) {
+        return reply.code(423).send({
+          code: "exam_frozen",
+          message: "Workspace is frozen for a submitted or locked exam",
+        });
+      }
+      if (preflight.ws.is_readonly === 1) {
+        return reply.code(423).send({
+          code: "workspace_readonly",
+          message: "Workspace is read-only",
+        });
+      }
+      if (preflight.existingPaths.length >= MAX_WORKSPACE_FILES) {
+        return reply.code(400).send({
+          code: "max_files_exceeded",
+          message: `Workspace cannot contain more than ${MAX_WORKSPACE_FILES} files`,
+        });
+      }
+      if (hasPathHierarchyConflict(validated.path, preflight.existingPaths)) {
+        return reply.code(409).send({
+          code: "file_path_conflict",
+          message: "A file with this path already exists",
+        });
+      }
+
+      // Persist blob in CAS outside writeTx.
+      const blob = await casStore.put(contentBuffer, { mimeType });
+      const line1OptOut = checkBeamerOptOut(content);
+      const allowHidden = canAccessHiddenFiles(dbManager, preflight.ws, principal);
+
+      type CreateFileTxResult =
+        | { readonly kind: "not_found" }
+        | { readonly kind: "exam_frozen" }
+        | { readonly kind: "readonly" }
+        | { readonly kind: "max_files" }
+        | { readonly kind: "conflict" }
+        | {
+            readonly kind: "created";
+            readonly file: WorkspaceFileRow;
+            readonly fileCount: number;
+            readonly optOutBecameTrue: boolean;
+            readonly courseId: number | null;
+          };
+
+      const txResult: CreateFileTxResult = dbManager.writeTx((db) => {
+        const ws = db
+          .prepare(
+            `SELECT w.course_id, w.is_readonly, w.showcase_opt_out,
+                    ea.state AS exam_attempt_state
+               FROM workspaces w
+               LEFT JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
+              WHERE w.id = ?`,
+          )
+          .get(wsId) as
+          | {
+              course_id: number | null;
+              is_readonly: number;
+              showcase_opt_out: number;
+              exam_attempt_state: string | null;
+            }
+          | undefined;
+        if (ws === undefined) {
+          return { kind: "not_found" };
+        }
+        if (
+          ws.exam_attempt_state !== null &&
+          FROZEN_EXAM_STATES.has(ws.exam_attempt_state)
+        ) {
+          return { kind: "exam_frozen" };
+        }
+        if (ws.is_readonly === 1) {
+          return { kind: "readonly" };
+        }
+
+        const existingRows = db
+          .prepare(
+            "SELECT path, sorting_order, is_hidden_test FROM workspace_files WHERE workspace_id = ? AND is_folder = 0",
+          )
+          .all(wsId) as Array<{
+          path: string;
+          sorting_order: number;
+          is_hidden_test: number;
+        }>;
+        if (existingRows.length >= MAX_WORKSPACE_FILES) {
+          return { kind: "max_files" };
+        }
+        if (
+          hasPathHierarchyConflict(
+            validated.path,
+            existingRows.map((r) => r.path),
+          )
+        ) {
+          return { kind: "conflict" };
+        }
+
+        const maxOrder = existingRows.reduce(
+          (acc, r) => (r.sorting_order > acc ? r.sorting_order : acc),
+          -1,
+        );
+        const res = db
+          .prepare(
+            `INSERT INTO workspace_files (
+               workspace_id, path, name, sorting_order, mime_type,
+               content_text, content_sha256, size_bytes
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            wsId,
+            validated.path,
+            validated.name,
+            maxOrder + 1,
+            mimeType,
+            content,
+            blob.sha256,
+            sizeBytes,
+          );
+        const insertedId = Number(res.lastInsertRowid);
+
+        let optOutBecameTrue = false;
+        if (line1OptOut && ws.showcase_opt_out === 0) {
+          db.prepare(
+            `UPDATE workspaces
+                SET showcase_opt_out = 1,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+              WHERE id = ?`,
+          ).run(wsId);
+          optOutBecameTrue = true;
+        } else {
+          db.prepare(
+            `UPDATE workspaces
+                SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+              WHERE id = ?`,
+          ).run(wsId);
+        }
+
+        const createdRow = db
+          .prepare(
+            `SELECT id, workspace_id, path, name, content_text, content_sha256,
+                    size_bytes, is_locked, is_hidden_test, version,
+                    last_save_session_id, last_save_client_seq, last_save_hash, updated_at
+               FROM workspace_files
+              WHERE id = ?`,
+          )
+          .get(insertedId) as unknown as WorkspaceFileRow;
+
+        const visibleCount = allowHidden
+          ? existingRows.length + 1
+          : existingRows.filter((r) => r.is_hidden_test === 0).length + 1;
+
+        return {
+          kind: "created",
+          file: createdRow,
+          fileCount: visibleCount,
+          optOutBecameTrue,
+          courseId: ws.course_id,
+        };
+      }, "workspaces:create-file");
+
+      if (txResult.kind === "not_found") {
+        return reply.code(404).send({
+          code: "workspace_not_found",
+          message: "Workspace not found",
+        });
+      }
+      if (txResult.kind === "exam_frozen") {
+        return reply.code(423).send({
+          code: "exam_frozen",
+          message: "Workspace is frozen for a submitted or locked exam",
+        });
+      }
+      if (txResult.kind === "readonly") {
+        return reply.code(423).send({
+          code: "workspace_readonly",
+          message: "Workspace is read-only",
+        });
+      }
+      if (txResult.kind === "max_files") {
+        return reply.code(400).send({
+          code: "max_files_exceeded",
+          message: `Workspace cannot contain more than ${MAX_WORKSPACE_FILES} files`,
+        });
+      }
+      if (txResult.kind === "conflict") {
+        return reply.code(409).send({
+          code: "file_path_conflict",
+          message: "A file with this path already exists",
+        });
+      }
+
+      if (txResult.optOutBecameTrue) {
+        broadcastBeamerOptOut(broker, wsId, txResult.courseId, true);
+      }
+
+      return reply.code(201).send({
+        workspaceId: String(wsId),
+        file: mapWorkspaceFile(txResult.file),
+        fileCount: txResult.fileCount,
+      });
+    },
+  );
+
+  // PATCH /api/v2/workspaces/:wsId/files/:fileId — Rename file in workspace
+  app.patch(
+    `${OIDE_API_PREFIX}/workspaces/:wsId/files/:fileId`,
+    {
+      config: {
+        policy: {
+          zones: ["ide", "control"],
+          auth: "user",
+        },
+      },
+      schema: {
+        body: RenameWorkspaceFileRequestSchema,
+        response: {
+          200: WorkspaceFileMutationResponseSchema,
+          400: ApiErrorSchema,
+          403: ApiErrorSchema,
+          404: ApiErrorSchema,
+          409: ApiErrorSchema,
+          423: ApiErrorSchema,
+        },
+      },
+    },
+    async (request, reply) => {
+      const params = request.params as { wsId: string; fileId: string };
+      const wsId = parsePositiveIntId(params.wsId);
+      const fileId = parsePositiveIntId(params.fileId);
+      if (wsId === null || fileId === null) {
+        return reply.code(400).send({
+          code: "invalid_id",
+          message: "Invalid workspaceId or fileId",
+        });
+      }
+
+      const body = request.body as RenameWorkspaceFileRequest;
+      const validated = validateWorkspaceFilePath(body.path);
+      if (!validated.ok) {
+        return reply.code(400).send({
+          code: "invalid_file_path",
+          message: validated.message,
+        });
+      }
+
+      const principal = request.authContext!.principal;
+
+      const preflight = dbManager.read((db) => {
+        const ws = db
+          .prepare(
+            `SELECT w.id, w.owner_id, u.school_id AS owner_school_id, w.course_id,
+                    w.is_readonly, ea.state AS exam_attempt_state
+               FROM workspaces w
+               JOIN users u ON u.id = w.owner_id
+               LEFT JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
+              WHERE w.id = ?`,
+          )
+          .get(wsId) as
+          | {
+              id: number;
+              owner_id: number;
+              owner_school_id: number;
+              course_id: number | null;
+              is_readonly: number;
+              exam_attempt_state: string | null;
+            }
+          | undefined;
+        if (ws === undefined) {
+          return { status: "ws_not_found" as const };
+        }
+        const file = db
+          .prepare(
+            `SELECT id, path, is_locked, is_hidden_test
+               FROM workspace_files
+              WHERE id = ? AND workspace_id = ? AND is_folder = 0`,
+          )
+          .get(fileId, wsId) as
+          | {
+              id: number;
+              path: string;
+              is_locked: number;
+              is_hidden_test: number;
+            }
+          | undefined;
+        if (file === undefined) {
+          return { status: "file_not_found" as const, ws };
+        }
+        return { status: "ok" as const, ws, file };
+      });
+
+      if (preflight.status === "ws_not_found") {
+        return reply.code(404).send({
+          code: "workspace_not_found",
+          message: "Workspace not found",
+        });
+      }
+      if (!canWriteWorkspace(dbManager, preflight.ws, principal)) {
+        return reply.code(403).send({
+          code: "forbidden",
+          message: "Not authorized to rename files in this workspace",
+        });
+      }
+      if (preflight.status === "file_not_found") {
+        return reply.code(404).send({
+          code: "file_not_found",
+          message: "Workspace file not found",
+        });
+      }
+
+      const allowHidden = canAccessHiddenFiles(dbManager, preflight.ws, principal);
+      if (preflight.file.is_hidden_test === 1 && !allowHidden) {
+        return reply.code(404).send({
+          code: "file_not_found",
+          message: "Workspace file not found",
+        });
+      }
+      if (
+        preflight.ws.exam_attempt_state !== null &&
+        FROZEN_EXAM_STATES.has(preflight.ws.exam_attempt_state)
+      ) {
+        return reply.code(423).send({
+          code: "exam_frozen",
+          message: "Workspace is frozen for a submitted or locked exam",
+        });
+      }
+      if (preflight.ws.is_readonly === 1) {
+        return reply.code(423).send({
+          code: "workspace_readonly",
+          message: "Workspace is read-only",
+        });
+      }
+      if (preflight.file.is_locked === 1 && !allowHidden) {
+        return reply.code(403).send({
+          code: "file_locked",
+          message: "File is locked and cannot be renamed",
+        });
+      }
+
+      type RenameTxResult =
+        | { readonly kind: "ws_not_found" }
+        | { readonly kind: "file_not_found" }
+        | { readonly kind: "exam_frozen" }
+        | { readonly kind: "readonly" }
+        | { readonly kind: "locked" }
+        | { readonly kind: "conflict" }
+        | {
+            readonly kind: "renamed";
+            readonly file: WorkspaceFileRow;
+            readonly fileCount: number;
+          };
+
+      const txResult: RenameTxResult = dbManager.writeTx((db) => {
+        const ws = db
+          .prepare(
+            `SELECT w.is_readonly, ea.state AS exam_attempt_state
+               FROM workspaces w
+               LEFT JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
+              WHERE w.id = ?`,
+          )
+          .get(wsId) as
+          | { is_readonly: number; exam_attempt_state: string | null }
+          | undefined;
+        if (ws === undefined) {
+          return { kind: "ws_not_found" };
+        }
+        const row = db
+          .prepare(
+            `SELECT id, workspace_id, path, name, content_text, content_sha256,
+                    size_bytes, is_locked, is_hidden_test, version,
+                    last_save_session_id, last_save_client_seq, last_save_hash, updated_at
+               FROM workspace_files
+              WHERE id = ? AND workspace_id = ? AND is_folder = 0`,
+          )
+          .get(fileId, wsId) as unknown as WorkspaceFileRow | undefined;
+        if (row === undefined || (row.is_hidden_test === 1 && !allowHidden)) {
+          return { kind: "file_not_found" };
+        }
+        if (
+          ws.exam_attempt_state !== null &&
+          FROZEN_EXAM_STATES.has(ws.exam_attempt_state)
+        ) {
+          return { kind: "exam_frozen" };
+        }
+        if (ws.is_readonly === 1) {
+          return { kind: "readonly" };
+        }
+        if (row.is_locked === 1 && !allowHidden) {
+          return { kind: "locked" };
+        }
+
+        const allRows = db
+          .prepare(
+            "SELECT id, path, is_hidden_test FROM workspace_files WHERE workspace_id = ? AND is_folder = 0",
+          )
+          .all(wsId) as Array<{
+          id: number;
+          path: string;
+          is_hidden_test: number;
+        }>;
+        const visibleCount = allowHidden
+          ? allRows.length
+          : allRows.filter((r) => r.is_hidden_test === 0).length;
+
+        if (row.path === validated.path) {
+          return { kind: "renamed", file: row, fileCount: visibleCount };
+        }
+
+        const otherPaths = allRows
+          .filter((r) => r.id !== fileId)
+          .map((r) => r.path);
+        if (hasPathHierarchyConflict(validated.path, otherPaths)) {
+          return { kind: "conflict" };
+        }
+
+        db.prepare(
+          `UPDATE workspace_files
+              SET path = ?,
+                  name = ?,
+                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+            WHERE id = ?`,
+        ).run(validated.path, validated.name, fileId);
+
+        db.prepare(
+          `UPDATE workspaces
+              SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+            WHERE id = ?`,
+        ).run(wsId);
+
+        const updatedRow = db
+          .prepare(
+            `SELECT id, workspace_id, path, name, content_text, content_sha256,
+                    size_bytes, is_locked, is_hidden_test, version,
+                    last_save_session_id, last_save_client_seq, last_save_hash, updated_at
+               FROM workspace_files
+              WHERE id = ?`,
+          )
+          .get(fileId) as unknown as WorkspaceFileRow;
+
+        return { kind: "renamed", file: updatedRow, fileCount: visibleCount };
+      }, "workspaces:rename-file");
+
+      if (txResult.kind === "ws_not_found") {
+        return reply.code(404).send({
+          code: "workspace_not_found",
+          message: "Workspace not found",
+        });
+      }
+      if (txResult.kind === "file_not_found") {
+        return reply.code(404).send({
+          code: "file_not_found",
+          message: "Workspace file not found",
+        });
+      }
+      if (txResult.kind === "exam_frozen") {
+        return reply.code(423).send({
+          code: "exam_frozen",
+          message: "Workspace is frozen for a submitted or locked exam",
+        });
+      }
+      if (txResult.kind === "readonly") {
+        return reply.code(423).send({
+          code: "workspace_readonly",
+          message: "Workspace is read-only",
+        });
+      }
+      if (txResult.kind === "locked") {
+        return reply.code(403).send({
+          code: "file_locked",
+          message: "File is locked and cannot be renamed",
+        });
+      }
+      if (txResult.kind === "conflict") {
+        return reply.code(409).send({
+          code: "file_path_conflict",
+          message: "A file with this path already exists",
+        });
+      }
+
+      return reply.code(200).send({
+        workspaceId: String(wsId),
+        file: mapWorkspaceFile(txResult.file),
+        fileCount: txResult.fileCount,
+      });
+    },
+  );
+
+  // DELETE /api/v2/workspaces/:wsId/files/:fileId — Delete file from workspace
+  app.delete(
+    `${OIDE_API_PREFIX}/workspaces/:wsId/files/:fileId`,
+    {
+      config: {
+        policy: {
+          zones: ["ide", "control"],
+          auth: "user",
+        },
+      },
+      schema: {
+        response: {
+          200: WorkspaceFileMutationResponseSchema,
+          400: ApiErrorSchema,
+          403: ApiErrorSchema,
+          404: ApiErrorSchema,
+          423: ApiErrorSchema,
+        },
+      },
+    },
+    async (request, reply) => {
+      const params = request.params as { wsId: string; fileId: string };
+      const wsId = parsePositiveIntId(params.wsId);
+      const fileId = parsePositiveIntId(params.fileId);
+      if (wsId === null || fileId === null) {
+        return reply.code(400).send({
+          code: "invalid_id",
+          message: "Invalid workspaceId or fileId",
+        });
+      }
+
+      const principal = request.authContext!.principal;
+
+      const preflight = dbManager.read((db) => {
+        const ws = db
+          .prepare(
+            `SELECT w.id, w.owner_id, u.school_id AS owner_school_id, w.course_id,
+                    w.is_readonly, ea.state AS exam_attempt_state
+               FROM workspaces w
+               JOIN users u ON u.id = w.owner_id
+               LEFT JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
+              WHERE w.id = ?`,
+          )
+          .get(wsId) as
+          | {
+              id: number;
+              owner_id: number;
+              owner_school_id: number;
+              course_id: number | null;
+              is_readonly: number;
+              exam_attempt_state: string | null;
+            }
+          | undefined;
+        if (ws === undefined) {
+          return { status: "ws_not_found" as const };
+        }
+        const file = db
+          .prepare(
+            `SELECT id, is_locked, is_hidden_test
+               FROM workspace_files
+              WHERE id = ? AND workspace_id = ? AND is_folder = 0`,
+          )
+          .get(fileId, wsId) as
+          | { id: number; is_locked: number; is_hidden_test: number }
+          | undefined;
+        if (file === undefined) {
+          return { status: "file_not_found" as const, ws };
+        }
+        return { status: "ok" as const, ws, file };
+      });
+
+      if (preflight.status === "ws_not_found") {
+        return reply.code(404).send({
+          code: "workspace_not_found",
+          message: "Workspace not found",
+        });
+      }
+      if (!canWriteWorkspace(dbManager, preflight.ws, principal)) {
+        return reply.code(403).send({
+          code: "forbidden",
+          message: "Not authorized to delete files in this workspace",
+        });
+      }
+      if (preflight.status === "file_not_found") {
+        return reply.code(404).send({
+          code: "file_not_found",
+          message: "Workspace file not found",
+        });
+      }
+
+      const allowHidden = canAccessHiddenFiles(dbManager, preflight.ws, principal);
+      if (preflight.file.is_hidden_test === 1 && !allowHidden) {
+        return reply.code(404).send({
+          code: "file_not_found",
+          message: "Workspace file not found",
+        });
+      }
+      if (
+        preflight.ws.exam_attempt_state !== null &&
+        FROZEN_EXAM_STATES.has(preflight.ws.exam_attempt_state)
+      ) {
+        return reply.code(423).send({
+          code: "exam_frozen",
+          message: "Workspace is frozen for a submitted or locked exam",
+        });
+      }
+      if (preflight.ws.is_readonly === 1) {
+        return reply.code(423).send({
+          code: "workspace_readonly",
+          message: "Workspace is read-only",
+        });
+      }
+      if (preflight.file.is_locked === 1 && !allowHidden) {
+        return reply.code(400).send({
+          code: "file_locked",
+          message: "Locked or read-only files cannot be deleted",
+        });
+      }
+
+      type DeleteTxResult =
+        | { readonly kind: "ws_not_found" }
+        | { readonly kind: "file_not_found" }
+        | { readonly kind: "exam_frozen" }
+        | { readonly kind: "readonly" }
+        | { readonly kind: "locked" }
+        | { readonly kind: "last_file" }
+        | { readonly kind: "deleted"; readonly remainingCount: number };
+
+      const txResult: DeleteTxResult = dbManager.writeTx((db) => {
+        const ws = db
+          .prepare(
+            `SELECT w.is_readonly, ea.state AS exam_attempt_state
+               FROM workspaces w
+               LEFT JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
+              WHERE w.id = ?`,
+          )
+          .get(wsId) as
+          | { is_readonly: number; exam_attempt_state: string | null }
+          | undefined;
+        if (ws === undefined) {
+          return { kind: "ws_not_found" };
+        }
+        const row = db
+          .prepare(
+            `SELECT id, is_locked, is_hidden_test
+               FROM workspace_files
+              WHERE id = ? AND workspace_id = ? AND is_folder = 0`,
+          )
+          .get(fileId, wsId) as
+          | { id: number; is_locked: number; is_hidden_test: number }
+          | undefined;
+        if (row === undefined || (row.is_hidden_test === 1 && !allowHidden)) {
+          return { kind: "file_not_found" };
+        }
+        if (
+          ws.exam_attempt_state !== null &&
+          FROZEN_EXAM_STATES.has(ws.exam_attempt_state)
+        ) {
+          return { kind: "exam_frozen" };
+        }
+        if (ws.is_readonly === 1) {
+          return { kind: "readonly" };
+        }
+        if (row.is_locked === 1 && !allowHidden) {
+          return { kind: "locked" };
+        }
+
+        const countRow = db
+          .prepare(
+            `SELECT COUNT(*) AS cnt
+               FROM workspace_files
+              WHERE workspace_id = ? AND is_folder = 0
+                ${allowHidden ? "" : "AND is_hidden_test = 0"}`,
+          )
+          .get(wsId) as { cnt: number };
+        if (countRow.cnt <= 1) {
+          return { kind: "last_file" };
+        }
+
+        db.prepare(
+          "DELETE FROM workspace_files WHERE id = ? AND workspace_id = ?",
+        ).run(fileId, wsId);
+
+        db.prepare(
+          `UPDATE workspaces
+              SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+            WHERE id = ?`,
+        ).run(wsId);
+
+        return { kind: "deleted", remainingCount: countRow.cnt - 1 };
+      }, "workspaces:delete-file");
+
+      if (txResult.kind === "ws_not_found") {
+        return reply.code(404).send({
+          code: "workspace_not_found",
+          message: "Workspace not found",
+        });
+      }
+      if (txResult.kind === "file_not_found") {
+        return reply.code(404).send({
+          code: "file_not_found",
+          message: "Workspace file not found",
+        });
+      }
+      if (txResult.kind === "exam_frozen") {
+        return reply.code(423).send({
+          code: "exam_frozen",
+          message: "Workspace is frozen for a submitted or locked exam",
+        });
+      }
+      if (txResult.kind === "readonly") {
+        return reply.code(423).send({
+          code: "workspace_readonly",
+          message: "Workspace is read-only",
+        });
+      }
+      if (txResult.kind === "locked") {
+        return reply.code(400).send({
+          code: "file_locked",
+          message: "Locked or read-only files cannot be deleted",
+        });
+      }
+      if (txResult.kind === "last_file") {
+        return reply.code(400).send({
+          code: "cannot_delete_last_file",
+          message: "Cannot delete the last remaining file in a workspace",
+        });
+      }
+
+      return reply.code(200).send({
+        workspaceId: String(wsId),
+        deletedFileId: String(fileId),
+        fileCount: txResult.remainingCount,
+      });
+    },
+  );
+
+  // GET /api/v2/workspaces/:wsId/snapshots — Chronological snapshot history (newest first)
+  app.get(
+    `${OIDE_API_PREFIX}/workspaces/:wsId/snapshots`,
+    {
+      config: {
+        policy: {
+          zones: ["ide", "control"],
+          auth: "user",
+        },
+      },
+      schema: {
+        response: {
+          200: WorkspaceSnapshotListResponseSchema,
+          400: ApiErrorSchema,
+          403: ApiErrorSchema,
+          404: ApiErrorSchema,
+        },
+      },
+    },
+    async (request, reply) => {
+      const params = request.params as { wsId: string };
+      const wsId = parsePositiveIntId(params.wsId);
+      if (wsId === null) {
+        return reply.code(400).send({
+          code: "invalid_workspace_id",
+          message: "Invalid workspace ID",
+        });
+      }
+
+      const query = (request.query ?? {}) as { limit?: string };
+      let limit = MAX_SNAPSHOT_LIST_LIMIT;
+      if (query.limit !== undefined) {
+        const parsedLimit = parsePositiveIntId(query.limit);
+        if (parsedLimit === null) {
+          return reply.code(400).send({
+            code: "invalid_limit",
+            message: "Invalid limit query parameter",
+          });
+        }
+        limit = Math.min(parsedLimit, MAX_SNAPSHOT_LIST_LIMIT);
+      }
+
+      const wsMeta = dbManager.read((db) => {
+        return db
+          .prepare(
+            `SELECT w.owner_id, u.school_id AS owner_school_id, w.course_id
+               FROM workspaces w
+               JOIN users u ON u.id = w.owner_id
+              WHERE w.id = ?`,
+          )
+          .get(wsId) as WorkspaceAuthRow | undefined;
+      });
+      if (wsMeta === undefined) {
+        return reply.code(404).send({
+          code: "workspace_not_found",
+          message: "Workspace not found",
+        });
+      }
+
+      const principal = request.authContext!.principal;
+      if (!canReadWorkspace(dbManager, wsMeta, principal)) {
+        return reply.code(403).send({
+          code: "forbidden",
+          message: "Not authorized to view snapshots for this workspace",
+        });
+      }
+
+      const rows = dbManager.read((db) => {
+        return db
+          .prepare(
+            `SELECT id, workspace_id, ref, oid, parent_oid, tree_oid,
+                    reason, message, changed_files, created_at
+               FROM snapshots
+              WHERE workspace_id = ?
+              ORDER BY created_at DESC, id DESC
+              LIMIT ?`,
+          )
+          .all(wsId, limit) as unknown as SnapshotRow[];
+      });
+
+      return reply.code(200).send({
+        workspaceId: String(wsId),
+        snapshots: rows.map(mapSnapshotSummary),
+      });
+    },
+  );
+
+  // GET /api/v2/workspaces/:wsId/snapshots/:snapId — Read-only snapshot file reconstruction
+  app.get(
+    `${OIDE_API_PREFIX}/workspaces/:wsId/snapshots/:snapId`,
+    {
+      config: {
+        policy: {
+          zones: ["ide", "control"],
+          auth: "user",
+        },
+      },
+      schema: {
+        response: {
+          200: WorkspaceSnapshotDetailResponseSchema,
+          400: ApiErrorSchema,
+          403: ApiErrorSchema,
+          404: ApiErrorSchema,
+        },
+      },
+    },
+    async (request, reply) => {
+      const params = request.params as { wsId: string; snapId: string };
+      const wsId = parsePositiveIntId(params.wsId);
+      const snapId = parsePositiveIntId(params.snapId);
+      if (wsId === null || snapId === null) {
+        return reply.code(400).send({
+          code: "invalid_id",
+          message: "Invalid workspaceId or snapshotId",
+        });
+      }
+
+      const loaded = dbManager.read((db) => {
+        const ws = db
+          .prepare(
+            `SELECT w.owner_id, u.school_id AS owner_school_id, w.course_id
+               FROM workspaces w
+               JOIN users u ON u.id = w.owner_id
+              WHERE w.id = ?`,
+          )
+          .get(wsId) as WorkspaceAuthRow | undefined;
+        if (ws === undefined) {
+          return { status: "ws_not_found" as const };
+        }
+        const snap = db
+          .prepare(
+            `SELECT id, workspace_id, ref, oid, parent_oid, tree_oid,
+                    reason, message, changed_files, created_at
+               FROM snapshots
+              WHERE id = ? AND workspace_id = ?`,
+          )
+          .get(snapId, wsId) as unknown as SnapshotRow | undefined;
+        if (snap === undefined) {
+          return { status: "snap_not_found" as const, ws };
+        }
+        const hiddenPaths = (
+          db
+            .prepare(
+              "SELECT path FROM workspace_files WHERE workspace_id = ? AND is_hidden_test = 1",
+            )
+            .all(wsId) as Array<{ path: string }>
+        ).map((r) => r.path);
+        return { status: "ok" as const, ws, snap, hiddenPaths };
+      });
+
+      if (loaded.status === "ws_not_found") {
+        return reply.code(404).send({
+          code: "workspace_not_found",
+          message: "Workspace not found",
+        });
+      }
+      const principal = request.authContext!.principal;
+      if (!canReadWorkspace(dbManager, loaded.ws, principal)) {
+        return reply.code(403).send({
+          code: "forbidden",
+          message: "Not authorized to view this snapshot",
+        });
+      }
+      if (loaded.status === "snap_not_found") {
+        return reply.code(404).send({
+          code: "snapshot_not_found",
+          message: "Snapshot not found",
+        });
+      }
+
+      const allowHidden = canAccessHiddenFiles(dbManager, loaded.ws, principal);
+      const hiddenPathSet = allowHidden
+        ? new Set<string>()
+        : new Set<string>(loaded.hiddenPaths);
+
+      let commitFiles: Map<string, Buffer>;
+      try {
+        commitFiles = await gitStore.readCommitFiles(wsId, loaded.snap.oid);
+      } catch {
+        return reply.code(404).send({
+          code: "snapshot_objects_missing",
+          message: "Snapshot objects could not be reconstructed",
+        });
+      }
+
+      const sortedPaths = [...commitFiles.keys()]
+        .filter(
+          (p) =>
+            allowHidden ||
+            (!hiddenPathSet.has(p) && !isHiddenTestConventionPath(p)),
+        )
+        .sort((a, b) => a.localeCompare(b));
+
+      const files = sortedPaths.map((p) =>
+        decodeSnapshotFile(p, commitFiles.get(p)!),
+      );
+
+      return reply.code(200).send({
+        workspaceId: String(wsId),
+        snapshot: mapSnapshotSummary(loaded.snap),
+        files,
+      });
+    },
+  );
+
+  // POST /api/v2/workspaces/:wsId/snapshots/:snapId/restore — Safe restore with automatic pre-restore safety snapshot
+  app.post(
+    `${OIDE_API_PREFIX}/workspaces/:wsId/snapshots/:snapId/restore`,
+    {
+      config: {
+        policy: {
+          zones: ["ide", "control"],
+          auth: "user",
+        },
+      },
+      schema: {
+        response: {
+          200: WorkspaceSnapshotRestoreResponseSchema,
+          400: ApiErrorSchema,
+          403: ApiErrorSchema,
+          404: ApiErrorSchema,
+          409: ApiErrorSchema,
+          423: ApiErrorSchema,
+        },
+      },
+    },
+    async (request, reply) => {
+      const params = request.params as { wsId: string; snapId: string };
+      const wsId = parsePositiveIntId(params.wsId);
+      const snapId = parsePositiveIntId(params.snapId);
+      if (wsId === null || snapId === null) {
+        return reply.code(400).send({
+          code: "invalid_id",
+          message: "Invalid workspaceId or snapshotId",
+        });
+      }
+
+      const principal = request.authContext!.principal;
+
+      const preflight = dbManager.read((db) => {
+        const ws = db
+          .prepare(
+            `SELECT w.id, w.owner_id, u.school_id AS owner_school_id, w.course_id,
+                    w.is_readonly, w.showcase_opt_out, w.dirty_seq,
+                    ea.state AS exam_attempt_state
+               FROM workspaces w
+               JOIN users u ON u.id = w.owner_id
+               LEFT JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
+              WHERE w.id = ?`,
+          )
+          .get(wsId) as
+          | {
+              id: number;
+              owner_id: number;
+              owner_school_id: number;
+              course_id: number | null;
+              is_readonly: number;
+              showcase_opt_out: number;
+              dirty_seq: number;
+              exam_attempt_state: string | null;
+            }
+          | undefined;
+        if (ws === undefined) {
+          return { status: "ws_not_found" as const };
+        }
+        const snap = db
+          .prepare(
+            `SELECT id, workspace_id, ref, oid, parent_oid, tree_oid,
+                    reason, message, changed_files, created_at
+               FROM snapshots
+              WHERE id = ? AND workspace_id = ?`,
+          )
+          .get(snapId, wsId) as unknown as SnapshotRow | undefined;
+        if (snap === undefined) {
+          return { status: "snap_not_found" as const, ws };
+        }
+        // Only include non-hidden files in pre_restore safety snapshots so hidden tests are never leaked into history.
+        const currentFiles = db
+          .prepare(
+            `SELECT path, content_text
+               FROM workspace_files
+              WHERE workspace_id = ? AND is_folder = 0 AND is_hidden_test = 0
+              ORDER BY path ASC`,
+          )
+          .all(wsId) as Array<{ path: string; content_text: string }>;
+        return { status: "ok" as const, ws, snap, currentFiles };
+      });
+
+      if (preflight.status === "ws_not_found") {
+        return reply.code(404).send({
+          code: "workspace_not_found",
+          message: "Workspace not found",
+        });
+      }
+      if (!canWriteWorkspace(dbManager, preflight.ws, principal)) {
+        return reply.code(403).send({
+          code: "forbidden",
+          message: "Not authorized to restore snapshots in this workspace",
+        });
+      }
+      if (preflight.status === "snap_not_found") {
+        return reply.code(404).send({
+          code: "snapshot_not_found",
+          message: "Snapshot not found",
+        });
+      }
+      if (
+        preflight.ws.exam_attempt_state !== null &&
+        FROZEN_EXAM_STATES.has(preflight.ws.exam_attempt_state)
+      ) {
+        return reply.code(423).send({
+          code: "exam_frozen",
+          message: "Workspace is frozen for a submitted or locked exam",
+        });
+      }
+      if (preflight.ws.is_readonly === 1) {
+        return reply.code(423).send({
+          code: "workspace_readonly",
+          message: "Workspace is read-only",
+        });
+      }
+
+      // Reconstruct target snapshot files from GitObjectStore outside writeTx.
+      let targetCommitFiles: Map<string, Buffer>;
+      try {
+        targetCommitFiles = await gitStore.readCommitFiles(
+          wsId,
+          preflight.snap.oid,
+        );
+      } catch {
+        return reply.code(404).send({
+          code: "snapshot_objects_missing",
+          message: "Snapshot objects could not be reconstructed",
+        });
+      }
+
+      const allowHidden = canAccessHiddenFiles(dbManager, preflight.ws, principal);
+
+      const restoredEntries: Array<{
+        readonly path: string;
+        readonly name: string;
+        readonly content: string;
+        readonly sha256: string;
+        readonly sizeBytes: number;
+      }> = [];
+
+      for (const [filePath, buf] of targetCommitFiles.entries()) {
+        if (!allowHidden && isHiddenTestConventionPath(filePath)) {
+          continue;
+        }
+        const validated = validateWorkspaceFilePath(filePath);
+        if (!validated.ok || isBinaryBuffer(buf)) {
+          continue;
+        }
+        if (buf.byteLength > MAX_INITIAL_FILE_BYTES) {
+          return reply.code(400).send({
+            code: "file_too_large",
+            message: `Snapshot file '${validated.path}' exceeds maximum restorable size of ${MAX_INITIAL_FILE_BYTES} bytes`,
+          });
+        }
+        const content = buf.toString("utf8");
+        restoredEntries.push({
+          path: validated.path,
+          name: validated.name,
+          content,
+          sha256: sha256Hex(content),
+          sizeBytes: Buffer.byteLength(content, "utf8"),
+        });
+      }
+      restoredEntries.sort((a, b) => a.path.localeCompare(b.path));
+
+      // Create safety auto-snapshot of the current workspace state BEFORE restoring!
+      const currentFileMap = new Map<string, string>();
+      for (const f of preflight.currentFiles) {
+        currentFileMap.set(f.path, f.content_text);
+      }
+
+      const userId = Number.parseInt(principal.userId, 10);
+      const authorKind =
+        principal.schoolRole === "student" ? "student" : "teacher";
+      const safetyMessage = `Auto-snapshot before restoring snapshot #${snapId}`;
+      const safetyNowIso = new Date().toISOString();
+
+      const safetyCommit = await gitStore.commitSnapshot({
+        workspaceId: wsId,
+        ref: "refs/oide/auto",
+        files: currentFileMap,
+        message: safetyMessage,
+        author: { kind: authorKind, userId },
+      });
+
+      const preflightDirtySeq = preflight.ws.dirty_seq;
+
+      type RestoreTxResult =
+        | { readonly kind: "ws_not_found" }
+        | { readonly kind: "exam_frozen" }
+        | { readonly kind: "readonly" }
+        | { readonly kind: "concurrent_modification" }
+        | { readonly kind: "path_conflict" }
+        | { readonly kind: "empty_restore" }
+        | { readonly kind: "max_files" }
+        | {
+            readonly kind: "restored";
+            readonly safetySnapshotId: number;
+            readonly optOutBecameTrue: boolean;
+            readonly courseId: number | null;
+          };
+
+      const txResult: RestoreTxResult = dbManager.writeTx((db) => {
+        const ws = db
+          .prepare(
+            `SELECT w.course_id, w.is_readonly, w.showcase_opt_out, w.dirty_seq,
+                    ea.state AS exam_attempt_state
+               FROM workspaces w
+               LEFT JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
+              WHERE w.id = ?`,
+          )
+          .get(wsId) as
+          | {
+              course_id: number | null;
+              is_readonly: number;
+              showcase_opt_out: number;
+              dirty_seq: number;
+              exam_attempt_state: string | null;
+            }
+          | undefined;
+        if (ws === undefined) {
+          return { kind: "ws_not_found" };
+        }
+        if (
+          ws.exam_attempt_state !== null &&
+          FROZEN_EXAM_STATES.has(ws.exam_attempt_state)
+        ) {
+          return { kind: "exam_frozen" };
+        }
+        if (ws.is_readonly === 1) {
+          return { kind: "readonly" };
+        }
+        // Guard against concurrent edits between safety-snapshot preflight and writeTx!
+        if (ws.dirty_seq !== preflightDirtySeq) {
+          return { kind: "concurrent_modification" };
+        }
+
+        const existingFiles = db
+          .prepare(
+            `SELECT id, path, is_locked, is_hidden_test, sorting_order, version
+               FROM workspace_files
+              WHERE workspace_id = ? AND is_folder = 0`,
+          )
+          .all(wsId) as Array<{
+          id: number;
+          path: string;
+          is_locked: number;
+          is_hidden_test: number;
+          sorting_order: number;
+          version: number;
+        }>;
+
+        const existingByPath = new Map(existingFiles.map((f) => [f.path, f]));
+        const protectedPaths = new Set<string>();
+        let preservedVisibleCount = 0;
+        for (const f of existingFiles) {
+          if (!allowHidden && (f.is_hidden_test === 1 || f.is_locked === 1)) {
+            protectedPaths.add(f.path);
+            if (f.is_hidden_test === 0) {
+              preservedVisibleCount += 1;
+            }
+          }
+        }
+
+        // Validate candidate restored paths against protected paths and workspace bounds BEFORE mutating!
+        const candidateEntries: typeof restoredEntries = [];
+        const acceptedPaths = new Set<string>(protectedPaths);
+        for (const entry of restoredEntries) {
+          if (protectedPaths.has(entry.path)) {
+            continue;
+          }
+          if (hasPathHierarchyConflict(entry.path, acceptedPaths)) {
+            return { kind: "path_conflict" };
+          }
+          acceptedPaths.add(entry.path);
+          candidateEntries.push(entry);
+        }
+
+        if (preservedVisibleCount + candidateEntries.length < 1) {
+          return { kind: "empty_restore" };
+        }
+        if (protectedPaths.size + candidateEntries.length > MAX_WORKSPACE_FILES) {
+          return { kind: "max_files" };
+        }
+
+        // Record the pre-restore safety snapshot in SQLite.
+        const safetyInsert = db
+          .prepare(
+            `INSERT OR IGNORE INTO snapshots (
+               workspace_id, ref, oid, parent_oid, tree_oid, reason, message,
+               changed_files, resolved_issues_json, created_at
+             ) VALUES (?, 'refs/oide/auto', ?, ?, ?, 'pre_restore', ?, ?, '[]', ?)`,
+          )
+          .run(
+            wsId,
+            safetyCommit.oid,
+            safetyCommit.parentOid,
+            safetyCommit.treeOid,
+            safetyMessage,
+            preflight.currentFiles.length,
+            safetyNowIso,
+          );
+        let safetySnapshotId: number;
+        if (Number(safetyInsert.changes) === 0) {
+          const existing = db
+            .prepare(
+              "SELECT id FROM snapshots WHERE workspace_id = ? AND ref = 'refs/oide/auto' AND oid = ?",
+            )
+            .get(wsId, safetyCommit.oid) as { id: number };
+          safetySnapshotId = existing.id;
+        } else {
+          safetySnapshotId = Number(safetyInsert.lastInsertRowid);
+        }
+
+        const targetPathSet = new Set<string>();
+        let nextOrder =
+          existingFiles.reduce(
+            (acc, f) => (f.sorting_order > acc ? f.sorting_order : acc),
+            -1,
+          ) + 1;
+        let anyOptOut = false;
+
+        const updateStmt = db.prepare(
+          `UPDATE workspace_files
+              SET content_text = ?,
+                  content_sha256 = ?,
+                  size_bytes = ?,
+                  version = version + 1,
+                  last_save_session_id = NULL,
+                  last_save_client_seq = 0,
+                  last_save_hash = ?,
+                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+            WHERE id = ?`,
+        );
+        const insertStmt = db.prepare(
+          `INSERT INTO workspace_files (
+             workspace_id, path, name, sorting_order, mime_type,
+             content_text, content_sha256, size_bytes
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        const deleteStmt = db.prepare(
+          "DELETE FROM workspace_files WHERE id = ? AND workspace_id = ?",
+        );
+
+        for (const entry of candidateEntries) {
+          targetPathSet.add(entry.path);
+          if (checkBeamerOptOut(entry.content)) {
+            anyOptOut = true;
+          }
+          const existing = existingByPath.get(entry.path);
+          if (existing !== undefined) {
+            updateStmt.run(
+              entry.content,
+              entry.sha256,
+              entry.sizeBytes,
+              entry.sha256,
+              existing.id,
+            );
+          } else {
+            insertStmt.run(
+              wsId,
+              entry.path,
+              entry.name,
+              nextOrder++,
+              DEFAULT_FILE_MIME_TYPE,
+              entry.content,
+              entry.sha256,
+              entry.sizeBytes,
+            );
+          }
+        }
+
+        // Remove non-protected files that did not exist in the restored snapshot.
+        for (const f of existingFiles) {
+          if (protectedPaths.has(f.path)) {
+            continue;
+          }
+          if (!targetPathSet.has(f.path)) {
+            deleteStmt.run(f.id, wsId);
+          }
+        }
+
+        let optOutBecameTrue = false;
+        if (anyOptOut && ws.showcase_opt_out === 0) {
+          db.prepare(
+            `UPDATE workspaces
+                SET showcase_opt_out = 1,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+              WHERE id = ?`,
+          ).run(wsId);
+          optOutBecameTrue = true;
+        } else {
+          db.prepare(
+            `UPDATE workspaces
+                SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+              WHERE id = ?`,
+          ).run(wsId);
+        }
+
+        return {
+          kind: "restored",
+          safetySnapshotId,
+          optOutBecameTrue,
+          courseId: ws.course_id,
+        };
+      }, "workspaces:restore-snapshot");
+
+      if (txResult.kind === "ws_not_found") {
+        return reply.code(404).send({
+          code: "workspace_not_found",
+          message: "Workspace not found",
+        });
+      }
+      if (txResult.kind === "exam_frozen") {
+        return reply.code(423).send({
+          code: "exam_frozen",
+          message: "Workspace is frozen for a submitted or locked exam",
+        });
+      }
+      if (txResult.kind === "readonly") {
+        return reply.code(423).send({
+          code: "workspace_readonly",
+          message: "Workspace is read-only",
+        });
+      }
+      if (txResult.kind === "concurrent_modification") {
+        return reply.code(409).send({
+          code: "workspace_modified",
+          message: "Workspace was modified concurrently; please retry restore",
+        });
+      }
+      if (txResult.kind === "path_conflict") {
+        return reply.code(409).send({
+          code: "file_path_conflict",
+          message:
+            "Snapshot contains a file path that conflicts with a protected file",
+        });
+      }
+      if (txResult.kind === "empty_restore") {
+        return reply.code(400).send({
+          code: "empty_restore",
+          message:
+            "Cannot restore a snapshot that leaves the workspace without visible files",
+        });
+      }
+      if (txResult.kind === "max_files") {
+        return reply.code(400).send({
+          code: "max_files_exceeded",
+          message: `Restoring this snapshot would exceed the maximum of ${MAX_WORKSPACE_FILES} files`,
+        });
+      }
+
+      if (txResult.optOutBecameTrue) {
+        broadcastBeamerOptOut(broker, wsId, txResult.courseId, true);
+      }
+
+      const workspace = loadWorkspaceDetail(dbManager, wsId, allowHidden)!;
+      return reply.code(200).send({
+        workspace,
+        restoredSnapshotId: String(snapId),
+        safetySnapshotId: String(txResult.safetySnapshotId),
       });
     },
   );
