@@ -1,0 +1,157 @@
+import type {
+  NativeCommandEvent,
+  NativeDiagnostics,
+  NativeDirtyFileSnapshot,
+  NativeEditorContext,
+  NativeEnvironment,
+  NativeExamEvent,
+  NativeSaveAckEvent,
+  OideNativeBridgeV1,
+} from "@oide/contracts";
+import type {
+  KeepaliveItem,
+  KeepaliveNativeBypassAdapter,
+} from "./keepalive-scheduler.js";
+
+/**
+ * Minimal target interface implemented by `SaveEngine` for native iPadOS bridge integration.
+ */
+export interface NativeSaveEngineTarget {
+  collectDirtySnapshots(): readonly NativeDirtyFileSnapshot[];
+  applyNativeSaveAck(ack: NativeSaveAckEvent): Promise<void>;
+}
+
+/**
+ * Container object inspected for `oideNative` (defaults to `globalThis`).
+ */
+export interface NativeBridgeHostGlobal {
+  readonly oideNative?: unknown;
+}
+
+/**
+ * Runtime type guard validating that a host-injected `window.oideNative` object
+ * conforms to `OideNativeBridgeV1` (`protocolVersion === 1`).
+ */
+export function isOideNativeBridgeV1(candidate: unknown): candidate is OideNativeBridgeV1 {
+  if (typeof candidate !== "object" || candidate === null) {
+    return false;
+  }
+  const obj = candidate as Record<string, unknown>;
+  return (
+    obj["protocolVersion"] === 1 &&
+    typeof obj["getEnvironment"] === "function" &&
+    typeof obj["getDiagnostics"] === "function" &&
+    typeof obj["registerDirtyCollector"] === "function" &&
+    typeof obj["onNativeSaveAck"] === "function" &&
+    typeof obj["flushPendingOfflineSaves"] === "function"
+  );
+}
+
+/**
+ * Safe typed wrapper around `window.oideNative` (v1) with graceful no-op fallback
+ * on standard web browsers and Node 26 test environments.
+ */
+export class NativeHostAdapter implements KeepaliveNativeBypassAdapter {
+  private readonly bridge: OideNativeBridgeV1 | null;
+
+  constructor(hostGlobal: NativeBridgeHostGlobal = globalThis as NativeBridgeHostGlobal) {
+    this.bridge = isOideNativeBridgeV1(hostGlobal.oideNative)
+      ? hostGlobal.oideNative
+      : null;
+  }
+
+  /**
+   * Returns `true` when running inside the iPadOS thin shell with `window.oideNative` v1.
+   */
+  isAvailable(): boolean {
+    return this.bridge !== null;
+  }
+
+  /**
+   * Returns the underlying bridge instance, or `null` on plain web browsers.
+   */
+  getBridge(): OideNativeBridgeV1 | null {
+    return this.bridge;
+  }
+
+  async getEnvironment(): Promise<NativeEnvironment | null> {
+    if (this.bridge === null) {
+      return null;
+    }
+    return this.bridge.getEnvironment();
+  }
+
+  async getDiagnostics(): Promise<NativeDiagnostics | null> {
+    if (this.bridge === null) {
+      return null;
+    }
+    return this.bridge.getDiagnostics();
+  }
+
+  setEditorContext(context: NativeEditorContext): void {
+    this.bridge?.setEditorContext(context);
+  }
+
+  onCommand(handler: (event: NativeCommandEvent) => void): () => void {
+    if (this.bridge === null) {
+      return () => {};
+    }
+    return this.bridge.onCommand(handler);
+  }
+
+  onInsertText(handler: (text: string) => void): () => void {
+    if (this.bridge === null) {
+      return () => {};
+    }
+    return this.bridge.onInsertText(handler);
+  }
+
+  onExamEvent(handler: (event: NativeExamEvent) => void): () => void {
+    if (this.bridge === null) {
+      return () => {};
+    }
+    return this.bridge.onExamEvent(handler);
+  }
+
+  async wipeSharedDevice(): Promise<void> {
+    if (this.bridge === null) {
+      return;
+    }
+    await this.bridge.wipeSharedDevice();
+  }
+
+  async flushPendingOfflineSaves(): Promise<{
+    readonly flushedCount: number;
+    readonly remainingCount: number;
+  } | null> {
+    if (this.bridge === null) {
+      return null;
+    }
+    return this.bridge.flushPendingOfflineSaves();
+  }
+
+  /**
+   * Wires `SaveEngine` dirty snapshot collection and native save acknowledgements
+   * to `window.oideNative`. Returns an unsubscribe callback.
+   */
+  bindSaveEngine(saveEngine: NativeSaveEngineTarget): () => void {
+    if (this.bridge === null) {
+      return () => {};
+    }
+    this.bridge.registerDirtyCollector(() => saveEngine.collectDirtySnapshots());
+    return this.bridge.onNativeSaveAck((ack) => {
+      void saveEngine.applyNativeSaveAck(ack);
+    });
+  }
+
+  /**
+   * `KeepaliveNativeBypassAdapter` hook: delegates `pagehide` flush to native iPadOS
+   * background save handling (no 64 KiB browser keepalive cap).
+   */
+  async flushOnPagehide(_items: readonly KeepaliveItem[]): Promise<void> {
+    if (this.bridge === null) {
+      return;
+    }
+    await this.bridge.flushPendingOfflineSaves();
+  }
+}

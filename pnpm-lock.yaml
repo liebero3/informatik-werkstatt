@@ -43,6 +43,12 @@ importers:
         specifier: 'catalog:'
         version: 26.6.12
 
+  packages/client-core:
+    dependencies:
+      '@oide/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+
   packages/contracts:
     dependencies:
       typebox:
