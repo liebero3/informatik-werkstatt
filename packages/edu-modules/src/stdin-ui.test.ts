@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
+import type { Diagnostic } from "@oide/java-engine/contracts";
 import {
   buildJavaExtraFiles,
+  filterEditorDiagnosticsForFile,
   parseStdinPrefillLines,
   resolveJavaActiveFileUri,
   resolveJavaConsoleNotice,
@@ -92,6 +94,41 @@ describe("Interactive stdin & multi-file Java UI helpers (#60, #68, #69)", () =>
         { uri: "ws:///Person.java", source: "class Person {}" },
       ]);
       expect(buildJavaExtraFiles(undefined, undefined)).toEqual([]);
+    });
+
+    it("isolates editor diagnostics strictly to the active file URI and exam visibility", () => {
+      const makeDiag = (id: string, uri: string, examVisible = true): Diagnostic => ({
+        id,
+        code: "J001",
+        category: "SYNTAX",
+        severity: "error",
+        phase: "parse",
+        headline: "Fehler",
+        message: "Details",
+        uri,
+        span: { from: 0, to: 1 },
+        lineCol: { start: { line: 1, column: 1 }, end: { line: 1, column: 2 } },
+        relatedInfo: [],
+        quickFixes: [],
+        reportable: false,
+        examVisible,
+      });
+
+      const diags = [
+        makeDiag("d1", "ws:///Main.java", true),
+        makeDiag("d2", "ws:///Person.java", true),
+        makeDiag("d3", "ws:///Main.java", false),
+      ];
+
+      expect(
+        filterEditorDiagnosticsForFile(diags, "ws:///Main.java", false).map((d) => d.id),
+      ).toEqual(["d1", "d3"]);
+      expect(
+        filterEditorDiagnosticsForFile(diags, "ws:///Main.java", true).map((d) => d.id),
+      ).toEqual(["d1"]);
+      expect(
+        filterEditorDiagnosticsForFile(diags, "ws:///Person.java", false).map((d) => d.id),
+      ).toEqual(["d2"]);
     });
   });
 });

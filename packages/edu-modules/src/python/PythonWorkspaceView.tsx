@@ -211,6 +211,20 @@ export function PythonWorkspaceView({
     }
   }, [awaitingInput]);
 
+  // Clear stale interactive stdin state whenever the Python source is edited.
+  const prevValueForStdinRef = useRef<string>(value);
+  useEffect(() => {
+    if (prevValueForStdinRef.current === value) {
+      return;
+    }
+    prevValueForStdinRef.current = value;
+    setAwaitingInput(false);
+    setInputPrompt("");
+    setPendingInputLine("");
+    setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
+    setExitStatus((status) => (status === "awaiting_input" ? "idle" : status));
+  }, [value]);
+
   const execClientRef = useRef<PythonExecWorkerClient | null>(null);
   const activeRunTokenRef = useRef<number>(0);
   const latestValueRef = useRef<string>(value);
@@ -260,6 +274,7 @@ export function PythonWorkspaceView({
       setAwaitingInput(false);
       setInputPrompt("");
       setPendingInputLine("");
+      setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
       setDiagnostics([]);
       setDiagnosticsSource(null);
       setStdout("");
@@ -305,6 +320,7 @@ export function PythonWorkspaceView({
     setAwaitingInput(false);
     setInputPrompt("");
     setPendingInputLine("");
+    setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
     setDiagnostics([]);
     setDiagnosticsSource(null);
     setStdout("");
@@ -356,6 +372,7 @@ export function PythonWorkspaceView({
       if (stdinOptions === undefined) {
         setStdinHistoryLines(effectiveStdinLines);
         setPendingInputLine("");
+        setExitStatus((status) => (status === "awaiting_input" ? "idle" : status));
       }
       setAwaitingInput(false);
       setInputPrompt("");
@@ -927,7 +944,8 @@ export function PythonWorkspaceView({
               setAwaitingInput(false);
               setInputPrompt("");
               setPendingInputLine("");
-              setStdinHistoryLines([]);
+              setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
+              setExitStatus((status) => (status === "awaiting_input" ? "idle" : status));
               onChange(nextSource);
             }
           }}

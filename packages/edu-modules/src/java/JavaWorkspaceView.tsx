@@ -191,6 +191,20 @@ export function parseStdinPrefillLines(rawText: string): readonly string[] {
   return rawText.replace(/\r\n/g, "\n").split("\n");
 }
 
+/**
+ * Filters diagnostics to only those belonging to `activeFileUri` (plus `examMode` visibility)
+ * so cross-file errors never paint squiggles into the wrong editor tab.
+ */
+export function filterEditorDiagnosticsForFile(
+  diagnostics: readonly Diagnostic[],
+  activeFileUri: string,
+  examMode: boolean,
+): readonly Diagnostic[] {
+  return diagnostics.filter(
+    (d) => (!d.uri || d.uri === activeFileUri) && (!examMode || d.examVisible),
+  );
+}
+
 export interface JavaConsoleNotice {
   readonly kind: "idle" | "empty_ok" | "stage_only" | "cancelled";
   readonly message: string;
@@ -415,6 +429,33 @@ export function JavaWorkspaceView({
     }
   }, [awaitingInput]);
 
+  // Clear stale interactive stdin state whenever the source or active file changes.
+  const prevStdinContextRef = useRef<{ readonly value: string; readonly uri: string }>({
+    value,
+    uri: activeFileUri,
+  });
+  useEffect(() => {
+    const prev = prevStdinContextRef.current;
+    if (prev.value === value && prev.uri === activeFileUri) {
+      return;
+    }
+    prevStdinContextRef.current = { value, uri: activeFileUri };
+    setAwaitingInput(false);
+    setInputPrompt("");
+    setPendingInputLine("");
+    setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
+    setExitStatus((status) => (status === "awaiting_input" ? "idle" : status));
+  }, [activeFileUri, value]);
+
+  // Close inline file creation/rename forms immediately if readOnly or examMode activates.
+  useEffect(() => {
+    if (readOnly || examMode) {
+      setCreatingFile(false);
+      setRenamingPath(null);
+      setFileActionError(null);
+    }
+  }, [examMode, readOnly]);
+
   const debugVmRef = useRef<RegisterVm | null>(null);
   const debugArtifactRef = useRef<CompiledJavaArtifact | null>(null);
   const debugReadStringRef = useRef<((objId: number) => string | null) | undefined>(undefined);
@@ -436,11 +477,13 @@ export function JavaWorkspaceView({
 
   const immediateNextLspRef = useRef<boolean>(true);
   const [liveLspInfo, setLiveLspInfo] = useState<{
+    readonly uri: string;
     readonly source: string;
     readonly liveDiags: readonly Diagnostic[];
     readonly quickFixes: readonly QuickFix[];
     readonly inlayHintsCount: number;
   }>({
+    uri: MAIN_URI,
     source: "",
     liveDiags: [],
     quickFixes: [],
@@ -453,12 +496,14 @@ export function JavaWorkspaceView({
     if (!lspClient) {
       return;
     }
+    const capturedUri = activeFileUri;
+    const capturedValue = value;
 
     const analyzeAsync = () => {
       void lspClient
         .analyze({
-          uri: activeFileUri,
-          source: value,
+          uri: capturedUri,
+          source: capturedValue,
           ...(extraFiles.length > 0 ? { extraFiles } : {}),
           examMode,
         })
@@ -466,10 +511,16 @@ export function JavaWorkspaceView({
           if (cancelled || res.status !== "ok") {
             return;
           }
-          if (latestValueRef.current !== res.value.source) {
+          if (
+            latestValueRef.current !== capturedValue ||
+            activeFileUriRef.current !== capturedUri ||
+            res.value.source !== capturedValue ||
+            res.value.uri !== capturedUri
+          ) {
             return;
           }
           setLiveLspInfo({
+            uri: res.value.uri,
             source: res.value.source,
             liveDiags: res.value.diagnostics,
             quickFixes: res.value.quickFixes,
@@ -525,6 +576,7 @@ export function JavaWorkspaceView({
       setAwaitingInput(false);
       setInputPrompt("");
       setPendingInputLine("");
+      setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
       setExitStatus("cancelled");
     }
   }, [awaitingInput, isRunning, readOnly]);
@@ -583,6 +635,7 @@ export function JavaWorkspaceView({
     setAwaitingInput(false);
     setInputPrompt("");
     setPendingInputLine("");
+    setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
     setExitStatus("cancelled");
     requestPanelTab("console");
   }, [requestPanelTab]);
@@ -628,6 +681,7 @@ export function JavaWorkspaceView({
         setAwaitingInput(false);
         setInputPrompt("");
         setPendingInputLine("");
+        setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
 
         const turtleEngine = new TurtleEngine();
         const debugInputs: string | readonly SourceFileInput[] =
@@ -815,6 +869,9 @@ export function JavaWorkspaceView({
     setIsRunning(true);
     setAwaitingInput(false);
     setInputPrompt("");
+    setPendingInputLine("");
+    setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
+    setExitStatus((status) => (status === "awaiting_input" ? "idle" : status));
 
     void client
       .runJUnit({
@@ -889,7 +946,12 @@ export function JavaWorkspaceView({
         })
         .then((res) => {
           if (res.status !== "ok" || res.value === null) return;
-          if (latestValueRef.current !== sourceSnapshot) return;
+          if (
+            latestValueRef.current !== sourceSnapshot ||
+            activeFileUriRef.current !== currentUri
+          ) {
+            return;
+          }
           const validatedFix = res.value;
           const locked = editorApiRef.current?.getLockedRegions() ?? [];
           if (
@@ -926,7 +988,8 @@ export function JavaWorkspaceView({
       setAwaitingInput(false);
       setInputPrompt("");
       setPendingInputLine("");
-      setStdinHistoryLines([]);
+      setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
+      setExitStatus((status) => (status === "awaiting_input" ? "idle" : status));
       immediateNextLspRef.current = true;
       onChange?.(nextSource);
     },
@@ -934,7 +997,7 @@ export function JavaWorkspaceView({
   );
 
   const handleCommitCreateFile = useCallback(() => {
-    if (!onCreateFile || readOnly) return;
+    if (!onCreateFile || readOnly || examMode) return;
     const existingPaths = (projectFiles ?? []).map((f) => f.path);
     const validation = validateJavaFileName(newFileName, existingPaths);
     if (!validation.ok) {
@@ -947,10 +1010,18 @@ export function JavaWorkspaceView({
     void Promise.resolve(onCreateFile(validation.normalized)).catch((err: unknown) => {
       setFileActionError(err instanceof Error ? err.message : String(err));
     });
-  }, [newFileName, onCreateFile, projectFiles, readOnly]);
+  }, [examMode, newFileName, onCreateFile, projectFiles, readOnly]);
 
   const handleCommitRenameFile = useCallback(() => {
-    if (!onRenameFile || readOnly || renamingPath === null) return;
+    if (!onRenameFile || readOnly || examMode || renamingPath === null) {
+      setRenamingPath(null);
+      return;
+    }
+    const targetFile = projectFiles?.find((f) => f.path === renamingPath);
+    if (targetFile === undefined || targetFile.isLocked === true) {
+      setRenamingPath(null);
+      return;
+    }
     const existingPaths = (projectFiles ?? []).map((f) => f.path);
     const validation = validateJavaFileName(renameValue, existingPaths, renamingPath);
     if (!validation.ok) {
@@ -967,17 +1038,29 @@ export function JavaWorkspaceView({
     void Promise.resolve(onRenameFile(oldPath, validation.normalized)).catch((err: unknown) => {
       setFileActionError(err instanceof Error ? err.message : String(err));
     });
-  }, [onRenameFile, projectFiles, readOnly, renameValue, renamingPath]);
+  }, [examMode, onRenameFile, projectFiles, readOnly, renameValue, renamingPath]);
 
   const handleDeleteProjectFile = useCallback(
     (path: string) => {
-      if (!onDeleteFile || readOnly) return;
+      if (
+        !onDeleteFile ||
+        readOnly ||
+        examMode ||
+        projectFiles === undefined ||
+        projectFiles.length <= 1
+      ) {
+        return;
+      }
+      const targetFile = projectFiles.find((f) => f.path === path);
+      if (targetFile === undefined || targetFile.isLocked === true) {
+        return;
+      }
       setFileActionError(null);
       void Promise.resolve(onDeleteFile(path)).catch((err: unknown) => {
         setFileActionError(err instanceof Error ? err.message : String(err));
       });
     },
-    [onDeleteFile, readOnly],
+    [examMode, onDeleteFile, projectFiles, readOnly],
   );
 
   const userDiagnostics = useMemo(() => {
@@ -987,48 +1070,50 @@ export function JavaWorkspaceView({
         return base;
       }
     }
-    return liveLspInfo.liveDiags;
-  }, [diagnostics, diagnosticsSource, liveLspInfo.liveDiags, value]);
+    return liveLspInfo.uri === activeFileUri && liveLspInfo.source === value
+      ? liveLspInfo.liveDiags
+      : [];
+  }, [activeFileUri, diagnostics, diagnosticsSource, liveLspInfo.liveDiags, liveLspInfo.source, liveLspInfo.uri, value]);
 
   const quickFixes = useMemo(
     () =>
-      userDiagnostics.length > 0 && liveLspInfo.source === value
+      userDiagnostics.length > 0 &&
+      liveLspInfo.uri === activeFileUri &&
+      liveLspInfo.source === value
         ? liveLspInfo.quickFixes.filter((fix) => !examMode || fix.examAllowed)
         : [],
-    [examMode, liveLspInfo.quickFixes, liveLspInfo.source, userDiagnostics.length, value],
+    [activeFileUri, examMode, liveLspInfo.quickFixes, liveLspInfo.source, liveLspInfo.uri, userDiagnostics.length, value],
   );
 
   const editorDiagnostics = useMemo<readonly EditorDiagnostic[]>(
     () =>
-      userDiagnostics
-        .filter((d) => !examMode || d.examVisible)
-        .map((d) => {
-          const matching = quickFixes.filter((fix) =>
-            fix.edits.some(
-              (e) => e.span.from <= d.span.to && e.span.to >= d.span.from,
-            ),
-          );
-          return {
-            id: d.id,
-            severity: d.severity,
-            code: d.code,
-            message: d.headline,
-            ...(d.message.length > 0 && d.message !== d.headline ? { hint: d.message } : {}),
-            line: d.lineCol.start.line,
-            column: d.lineCol.start.column,
-            endLine: d.lineCol.end.line,
-            endColumn: d.lineCol.end.column,
-            ...(matching.length > 0
-              ? {
-                  quickFixes: matching.map((fix) => ({
-                    id: fix.id,
-                    title: fix.title,
-                  })),
-                }
-              : {}),
-          };
-        }),
-    [examMode, quickFixes, userDiagnostics],
+      filterEditorDiagnosticsForFile(userDiagnostics, activeFileUri, examMode).map((d) => {
+        const matching = quickFixes.filter((fix) =>
+          fix.edits.some(
+            (e) => e.span.from <= d.span.to && e.span.to >= d.span.from,
+          ),
+        );
+        return {
+          id: d.id,
+          severity: d.severity,
+          code: d.code,
+          message: d.headline,
+          ...(d.message.length > 0 && d.message !== d.headline ? { hint: d.message } : {}),
+          line: d.lineCol.start.line,
+          column: d.lineCol.start.column,
+          endLine: d.lineCol.end.line,
+          endColumn: d.lineCol.end.column,
+          ...(matching.length > 0
+            ? {
+                quickFixes: matching.map((fix) => ({
+                  id: fix.id,
+                  title: fix.title,
+                })),
+              }
+            : {}),
+        };
+      }),
+    [activeFileUri, examMode, quickFixes, userDiagnostics],
   );
 
   const handleApplyInlineQuickFix = useCallback(
@@ -1682,8 +1767,8 @@ export function JavaWorkspaceView({
           >
             {(projectFiles ?? []).map((file) => {
               const isActive = file.path === effectiveActivePath;
-              const isRenaming = renamingPath === file.path;
-              const canMutate = !readOnly && file.isLocked !== true;
+              const canMutate = !readOnly && !examMode && file.isLocked !== true;
+              const isRenaming = renamingPath === file.path && canMutate;
               const canDelete =
                 canMutate &&
                 onDeleteFile !== undefined &&
@@ -1824,7 +1909,7 @@ export function JavaWorkspaceView({
               );
             })}
 
-            {creatingFile && onCreateFile !== undefined && !readOnly ? (
+            {creatingFile && onCreateFile !== undefined && !readOnly && !examMode ? (
               <form
                 style={{ display: "inline-flex", alignItems: "center", gap: "4px", flexShrink: 0 }}
                 onSubmit={(e) => {
@@ -1873,7 +1958,7 @@ export function JavaWorkspaceView({
                   <CloseIcon size={12} />
                 </button>
               </form>
-            ) : onCreateFile !== undefined && !readOnly ? (
+            ) : onCreateFile !== undefined && !readOnly && !examMode ? (
               <button
                 type="button"
                 class="oide-btn oide-btn--compact"
