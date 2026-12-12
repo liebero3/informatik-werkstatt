@@ -9,6 +9,14 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./app": {
+      "types": "./dist/app.d.ts",
+      "import": "./dist/app.js"
+    },
+    "./config": {
+      "types": "./dist/config.d.ts",
+      "import": "./dist/config.js"
+    },
     "./db": {
       "types": "./dist/db/database-manager.d.ts",
       "import": "./dist/db/database-manager.js"
@@ -24,10 +32,17 @@
   },
   "scripts": {
     "build": "tsc -b tsconfig.build.json && node -e \"import('node:fs').then((fs) => { fs.mkdirSync('dist/db/migrations', { recursive: true }); fs.cpSync('src/db/migrations', 'dist/db/migrations', { recursive: true }); })\"",
+    "start": "node dist/server.js",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@oide/contracts": "workspace:*"
+    "@fastify/type-provider-typebox": "catalog:",
+    "@oide/contracts": "workspace:*",
+    "ajv": "catalog:",
+    "ajv-formats": "catalog:",
+    "fastify": "catalog:",
+    "jose": "catalog:",
+    "typebox": "catalog:"
   },
   "devDependencies": {
     "@types/node": "catalog:"

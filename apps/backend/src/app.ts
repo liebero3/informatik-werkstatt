@@ -1,0 +1,227 @@
+import path from "node:path";
+import Fastify, { type FastifyInstance } from "fastify";
+import type { TypeBoxTypeProvider } from "@fastify/type-provider-typebox";
+import type { BackendConfig } from "./config.js";
+import { DatabaseManager } from "./db/database-manager.js";
+import { CasBlobStore } from "./storage/cas-blob-store.js";
+import { GitObjectStore } from "./storage/git-object-store.js";
+import { ShutdownCoordinator } from "./lifecycle/shutdown-coordinator.js";
+import { RealtimeBroker } from "./realtime/broker.js";
+import { SessionService } from "./auth/session-service.js";
+import {
+  OidcAdapter,
+  type OidcTokenExchanger,
+} from "./auth/oidc-adapter.js";
+import {
+  registerSecurityLayer,
+  type RegisterSecurityOptions,
+} from "./http/security.js";
+import { registerAuthRoutes } from "./routes/auth.js";
+import { registerRealtimeRoutes } from "./routes/realtime.js";
+import { registerWorkspaceRoutes } from "./routes/workspaces.js";
+import { registerBugReportRoutes } from "./routes/bug-reports.js";
+import { registerCourseRoutes } from "./routes/courses.js";
+import { registerBeamerRoutes } from "./routes/beamer.js";
+import type { JWTVerifyGetKey } from "jose";
+
+export interface CreateAppOverrides {
+  readonly oidcJwks?: JWTVerifyGetKey;
+  readonly oidcTokenExchanger?: OidcTokenExchanger;
+  readonly onZoneCookieViolation?: RegisterSecurityOptions["onZoneCookieViolation"];
+  readonly registerExtraRoutes?: (app: FastifyInstance) => void;
+}
+
+export interface BackendApp {
+  readonly app: FastifyInstance;
+  readonly config: BackendConfig;
+  readonly dbManager: DatabaseManager;
+  readonly casStore: CasBlobStore;
+  readonly gitStore: GitObjectStore;
+  readonly broker: RealtimeBroker;
+  readonly sessionService: SessionService;
+  readonly oidcAdapter: OidcAdapter | undefined;
+  readonly shutdownCoordinator: ShutdownCoordinator;
+  readonly close: () => Promise<void>;
+}
+
+/**
+ * Constructs and wires the complete Fastify 5 clean-room backend server.
+ */
+export function createApp(
+  config: BackendConfig,
+  overrides?: CreateAppOverrides,
+): BackendApp {
+  const dbPath = path.join(config.dataDir, "onlineide.db");
+  const dbManager = new DatabaseManager({ dbPath });
+  dbManager.migrate();
+
+  const casStore = new CasBlobStore({ dataDir: config.dataDir, dbManager });
+  const gitStore = new GitObjectStore({
+    dataDir: config.dataDir,
+    pseudonymSecret: config.pseudonymSecret,
+  });
+  const broker = new RealtimeBroker({
+    heartbeatIntervalMs: config.sseHeartbeatIntervalMs,
+  });
+  const sessionService = new SessionService(dbManager);
+  sessionService.ensureDefaultSchool();
+
+  const oidcAdapter =
+    config.oidcConfig !== undefined
+      ? new OidcAdapter({
+          config: config.oidcConfig,
+          dbManager,
+          sessionService,
+          ...(overrides?.oidcJwks !== undefined
+            ? { jwks: overrides.oidcJwks }
+            : {}),
+          ...(overrides?.oidcTokenExchanger !== undefined
+            ? { tokenExchanger: overrides.oidcTokenExchanger }
+            : {}),
+        })
+      : undefined;
+
+  const app = Fastify({
+    logger:
+      config.logLevel === "silent"
+        ? false
+        : {
+            level: config.logLevel,
+          },
+    ajv: {
+      customOptions: {
+        strict: false,
+        allErrors: false,
+        coerceTypes: false,
+      },
+    },
+  }).withTypeProvider<TypeBoxTypeProvider>();
+
+  const shutdownCoordinator = new ShutdownCoordinator({
+    dbManager,
+    onDrainStreams: () => {
+      broker.drainAll(3_000);
+    },
+    onDrainRequests: async () => {
+      await app.close();
+    },
+  });
+
+  // Register ZoneFirewall, RoutePolicy boot assertion, Auth & Security headers.
+  registerSecurityLayer(app, {
+    config,
+    authenticator: sessionService,
+    ...(overrides?.onZoneCookieViolation !== undefined
+      ? { onZoneCookieViolation: overrides.onZoneCookieViolation }
+      : {}),
+  });
+
+  // Health & Readiness endpoints.
+  app.get(
+    "/health/live",
+    {
+      config: {
+        policy: {
+          zones: ["ide", "control", "embed", "sandbox"],
+          auth: "public",
+        },
+      },
+    },
+    async (_request, reply) => {
+      return reply.code(200).send({ status: "ok" });
+    },
+  );
+
+  app.get(
+    "/health/ready",
+    {
+      config: {
+        policy: {
+          zones: ["ide", "control", "embed", "sandbox"],
+          auth: "public",
+        },
+      },
+    },
+    async (_request, reply) => {
+      if (shutdownCoordinator.isDraining() || dbManager.isClosed()) {
+        return reply.code(503).send({ status: "draining" });
+      }
+      return reply.code(200).send({ status: "ready" });
+    },
+  );
+
+  // Domain API routes.
+  registerAuthRoutes(app, {
+    config,
+    sessionService,
+    ...(oidcAdapter !== undefined ? { oidcAdapter } : {}),
+  });
+  registerRealtimeRoutes(app, { config, dbManager, sessionService, broker });
+  registerWorkspaceRoutes(app, { dbManager, casStore, gitStore, broker });
+  registerBugReportRoutes(app, { config, dbManager, casStore, broker });
+  registerCourseRoutes(app, { dbManager, gitStore });
+  registerBeamerRoutes(app, { dbManager, sessionService, broker });
+
+  if (overrides?.registerExtraRoutes !== undefined) {
+    overrides.registerExtraRoutes(app);
+  }
+
+  app.setNotFoundHandler((_request, reply) => {
+    reply.code(404).send({
+      code: "not_found",
+      message: "Not found",
+    });
+  });
+
+  app.setErrorHandler((err, request, reply) => {
+    const fastifyErr = err as {
+      statusCode?: number;
+      code?: string;
+      validation?: unknown;
+      message?: string;
+    };
+
+    if (fastifyErr.validation !== undefined) {
+      return reply.code(400).send({
+        code: "validation_error",
+        message: fastifyErr.message ?? "Request validation failed",
+        requestId: request.id,
+      });
+    }
+
+    const statusCode =
+      typeof fastifyErr.statusCode === "number" &&
+      fastifyErr.statusCode >= 400 &&
+      fastifyErr.statusCode < 600
+        ? fastifyErr.statusCode
+        : 500;
+
+    if (statusCode >= 500) {
+      request.log.error({ err }, "Unhandled server error");
+    }
+
+    return reply.code(statusCode).send({
+      code: fastifyErr.code ?? "internal_error",
+      message:
+        statusCode >= 500
+          ? "Internal server error"
+          : (fastifyErr.message ?? "Request error"),
+      requestId: request.id,
+    });
+  });
+
+  return {
+    app,
+    config,
+    dbManager,
+    casStore,
+    gitStore,
+    broker,
+    sessionService,
+    oidcAdapter,
+    shutdownCoordinator,
+    close: async () => {
+      await shutdownCoordinator.shutdown();
+    },
+  };
+}
