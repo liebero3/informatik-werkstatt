@@ -36,6 +36,9 @@ catalogs:
     preact:
       specifier: 11.3.0
       version: 11.3.0
+    struktolab:
+      specifier: 0.10.2
+      version: 0.10.2
     typebox:
       specifier: 1.4.9
       version: 1.4.9
@@ -99,6 +102,9 @@ importers:
       '@oide/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@oide/edu-modules':
+        specifier: workspace:*
+        version: link:../../packages/edu-modules
       '@oide/ui':
         specifier: workspace:*
         version: link:../../packages/ui
@@ -124,6 +130,21 @@ importers:
       typebox:
         specifier: 'catalog:'
         version: 1.4.9
+
+  packages/edu-modules:
+    dependencies:
+      '@oide/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@oide/ui':
+        specifier: workspace:*
+        version: link:../ui
+      preact:
+        specifier: 'catalog:'
+        version: 11.3.0
+      struktolab:
+        specifier: 'catalog:'
+        version: 0.10.2
 
   packages/java-engine:
     devDependencies:
@@ -763,6 +784,9 @@ packages:
   std-env@4.3.0:
     resolution: {integrity: sha512-OtU/EgQ1kIm5KwqQpBC6ZEMXrZRui11w8zgfTWp8cdO9B8OaPsbA8bTHO2P+HNo1VlUTGMVBwPhydu6poeXiag==}
 
+  struktolab@0.10.2:
+    resolution: {integrity: sha512-JtlN3t+vR4FAT67Jd2+OvBcTiAYBJ575S5i3tJXdqiXtt3p4d5yqsFboo9Da6pG/Z7GOgCaKo0W3kGR3nXQOiw==}
+
   style-mod@4.1.5:
     resolution: {integrity: sha512-WQ2llCZa9sZSkJA+aOwpg5DkfbAXFKGh//t3MRTBeruFiSBC+GXUmbBzrw3bXyboCWAbtCW9InDfBsXrRD/rAg==}
 
@@ -1354,6 +1378,8 @@ snapshots:
   split2@4.2.0: {}
 
   std-env@4.3.0: {}
+
+  struktolab@0.10.2: {}
 
   style-mod@4.1.5: {}
 

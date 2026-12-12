@@ -6,7 +6,7 @@ const DIST_DIR = resolve(import.meta.dirname, "../dist");
 const ASSETS_DIR = join(DIST_DIR, "assets");
 
 function extractReferencedAssetPaths(html: string): string[] {
-  const matches = [...html.matchAll(/(?:src|href)="\.\/(assets\/[^"]+)"/g)];
+  const matches = [...html.matchAll(/(?:src|href)="\.?\/(assets\/[^"]+)"/g)];
   return matches.map((m) => m[1] ?? "").filter((p) => p.length > 0);
 }
 

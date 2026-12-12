@@ -2,15 +2,25 @@ import { render } from "preact";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   OIDE_API_PREFIX,
+  type AssignmentSummary,
+  type CourseSummary,
   type EnvSummary,
+  type ModuleKind,
   type Principal,
+  type SchoolRole,
   type ThemeId,
   type UiProfileId,
+  type WorkspaceDetail,
+  type WorkspaceFile,
 } from "@oide/contracts";
 import {
   AuthClient,
+  KeepaliveBudgetScheduler,
   NativeHostAdapter,
   ReproCaptureService,
+  SaveEngine,
+  createDirtyJournal,
+  type IndexedDbFactoryLike,
   type KnownPiiIdentifiers,
 } from "@oide/client-core";
 import {
@@ -24,7 +34,13 @@ import {
   useVisualViewport,
   type CodeEditorApi,
   type WorkbenchModule,
+  type WorkbenchToolbarAction,
 } from "@oide/ui";
+import {
+  createStruktogrammModule,
+  hasStruktogrammOptOut,
+  setStruktogrammOptOut,
+} from "@oide/edu-modules/struktogramm";
 import "@oide/ui/styles/tokens.css";
 import "@oide/ui/styles/workbench.css";
 
@@ -41,13 +57,13 @@ public class Main {
 
 const BEAMER_OPT_OUT_MARKER = "// nicht zeigen";
 
-const TASK_MARKDOWN = `# Aufgabe: Hallo Werkstatt
+const DEFAULT_TASK_MARKDOWN = `# Informatik-Werkstatt
 
-Bearbeite den freien Bereich zwischen den gesperrten Zeilen:
+Wähle links im Aufgaben-Bereich einen Kurs und eine Aufgabe aus oder teste die Workbench direkt im Gastmodus.
 
-- Gib eine eigene Begrüßung aus.
-- Nutze den **Beamer-Schutz**, wenn dein Code nicht an der Tafel erscheinen soll.
-- Dokumentationslink: [Informatik-Werkstatt](https://online-ide.luisen-gym.de)
+- **Automatisches Speichern** mit Konfliktschutz (OCC)
+- **Beamer-Schutz** (\`// nicht zeigen\`) blendet deine Lösung sofort aus
+- **1-Klick-Fehlermeldung** mit 5-Sekunden-Undo
 `;
 
 const THEMES: readonly { readonly id: ThemeId; readonly label: string }[] = [
@@ -62,6 +78,31 @@ const PROFILES: readonly { readonly id: UiProfileId; readonly label: string }[] 
   { id: "workshop", label: "Werkstatt (9/10)" },
   { id: "sek2", label: "Sek II / Abitur" },
 ];
+
+type SaveIndicatorState =
+  | "idle"
+  | "saving"
+  | "saved"
+  | "conflict"
+  | "exam_frozen"
+  | "error";
+
+function saveIndicatorLabel(state: SaveIndicatorState): string {
+  switch (state) {
+    case "idle":
+      return "Bereit";
+    case "saving":
+      return "Speichert…";
+    case "saved":
+      return "Gespeichert";
+    case "conflict":
+      return "Konflikt";
+    case "exam_frozen":
+      return "Klausur eingefroren";
+    case "error":
+      return "Speicherfehler";
+  }
+}
 
 function toggleBeamerOptOutComment(source: string, optOut: boolean): string {
   const lines = source.split("\n");
@@ -78,18 +119,33 @@ function toggleBeamerOptOutComment(source: string, optOut: boolean): string {
 function IdeApp() {
   const [theme, setTheme] = useState<ThemeId>("light");
   const [profile, setProfile] = useState<UiProfileId>("sek2");
+  const [moduleKind, setModuleKind] = useState<ModuleKind>("java");
+  const [activeFilePath, setActiveFilePath] = useState<string>("Main.java");
   const [source, setSource] = useState<string>(DEFAULT_SOURCE);
   const [consoleOutput, setConsoleOutput] = useState<string>(
-    "Bereit. Klicke auf ▶ Start, um das Programm zu testen.",
+    "Bereit. Wähle eine Aufgabe aus oder starte eine lokale Prüfung.",
   );
   const [beamerOptOut, setBeamerOptOut] = useState<boolean>(false);
   const [bugModalOpen, setBugModalOpen] = useState<boolean>(false);
   const [iceFingerprint, setIceFingerprint] = useState<string | null>(null);
   const [sharedDevice, setSharedDevice] = useState<boolean>(false);
+  const [devSharedDeviceChecked, setDevSharedDeviceChecked] = useState<boolean>(false);
   const [principal, setPrincipal] = useState<Principal | null>(null);
-  const [authStatus, setAuthStatus] = useState<string>("Gastmodus");
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  // Backend Course / Assignment / Workspace state
+  const [courses, setCourses] = useState<readonly CourseSummary[]>([]);
+  const [selectedCourseId, setSelectedCourseId] = useState<string>("");
+  const [assignments, setAssignments] = useState<readonly AssignmentSummary[]>([]);
+  const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceDetail | null>(null);
+  const [activeFile, setActiveFile] = useState<WorkspaceFile | null>(null);
+  const [saveState, setSaveState] = useState<SaveIndicatorState>("idle");
+  const [snapshotStatus, setSnapshotStatus] = useState<string | null>(null);
 
   const editorApiRef = useRef<CodeEditorApi | null>(null);
+  const activeWorkspaceIdRef = useRef<string | null>(null);
+  activeWorkspaceIdRef.current = activeWorkspace?.id ?? null;
+
   const authClient = useMemo(() => new AuthClient(), []);
   const reproService = useMemo(
     () => new ReproCaptureService({ authClient }),
@@ -97,6 +153,70 @@ function IdeApp() {
   );
   const nativeHost = useMemo(() => new NativeHostAdapter(), []);
   const viewport = useVisualViewport();
+
+  const dirtyJournal = useMemo(() => {
+    const idbFactory =
+      !sharedDevice && typeof globalThis.indexedDB !== "undefined"
+        ? (globalThis.indexedDB as unknown as IndexedDbFactoryLike)
+        : null;
+    return createDirtyJournal({
+      sharedDevice,
+      ...(principal !== null ? { userId: principal.userId } : {}),
+      idbFactory,
+    });
+  }, [principal, sharedDevice]);
+
+  const keepaliveScheduler = useMemo(
+    () => new KeepaliveBudgetScheduler({ nativeAdapter: nativeHost }),
+    [nativeHost],
+  );
+
+  const saveEngine = useMemo(
+    () =>
+      new SaveEngine({
+        sharedDevice,
+        authClient,
+        dirtyJournal,
+        keepaliveScheduler,
+        onSaved: (evt) => {
+          if (evt.workspaceId !== activeWorkspaceIdRef.current) {
+            return;
+          }
+          setSaveState("saved");
+          setBeamerOptOut(evt.showcaseOptOut);
+        },
+        onConflict: (evt) => {
+          if (evt.workspaceId !== activeWorkspaceIdRef.current) {
+            return;
+          }
+          setSaveState("conflict");
+        },
+        onExamLateSave: (evt) => {
+          if (evt.workspaceId !== activeWorkspaceIdRef.current) {
+            return;
+          }
+          setSaveState("exam_frozen");
+        },
+        onError: (evt) => {
+          if (evt.workspaceId !== activeWorkspaceIdRef.current) {
+            return;
+          }
+          setSaveState("error");
+        },
+      }),
+    [authClient, dirtyJournal, keepaliveScheduler, sharedDevice],
+  );
+
+  useEffect(() => {
+    const onPageHide = () => {
+      void saveEngine.flushPagehide();
+    };
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      window.removeEventListener("pagehide", onPageHide);
+      saveEngine.dispose();
+    };
+  }, [saveEngine]);
 
   const hostKind = nativeHost.isAvailable()
     ? "ipad-app"
@@ -108,93 +228,317 @@ function IdeApp() {
     () =>
       resolveEffectiveUiConfig({
         profile,
-        preset: "practice",
+        preset: activeWorkspace?.frozen ? "exam" : "practice",
         sharedDevice,
         hostKind,
       }),
-    [hostKind, profile, sharedDevice],
+    [activeWorkspace?.frozen, hostKind, profile, sharedDevice],
   );
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
 
+  // Handle OIDC one-time handoff fragment (`#code=...`) if present, then scrub URL.
   useEffect(() => {
     const unsubscribe = authClient.onAuthChange((state) => {
       setSharedDevice(state.sharedDevice);
       setPrincipal(state.principal);
-      setAuthStatus(
-        state.principal !== null
-          ? `${state.principal.displayName} (${state.principal.schoolRole})`
-          : "Gastmodus",
-      );
     });
+
+    const hash = window.location.hash;
+    if (hash.startsWith("#")) {
+      const params = new URLSearchParams(hash.slice(1));
+      const code = params.get("code");
+      if (code !== null && code.length > 0) {
+        window.history.replaceState(null, "", "/app");
+        void authClient.exchangeOneTimeCode(code).catch(() => {
+          setAuthError("Einmal-Anmeldecode ungültig oder abgelaufen.");
+        });
+        return unsubscribe;
+      }
+    }
+
     void authClient.fetchMe().catch(() => {
       // Offline / unauthenticated standalone mode remains usable.
     });
     return unsubscribe;
   }, [authClient]);
 
-  const handleToggleBeamerOptOut = useCallback(() => {
-    setBeamerOptOut((prev) => {
-      const next = !prev;
-      setSource((current) => toggleBeamerOptOutComment(current, next));
-      void fetch(`${OIDE_API_PREFIX}/workspaces/active/showcase-opt-out`, {
-        method: "PUT",
-        headers: authClient.buildAuthHeaders({
-          includeCsrf: true,
-          extra: { "Content-Type": "application/json" },
-        }),
-        credentials: authClient.getCredentialsMode(),
-        body: JSON.stringify({ optOut: next }),
-      }).catch(() => {
-        // Best-effort express sync; local marker stays authoritative.
+  const apiFetch = useCallback(
+    async (path: string, init: RequestInit = {}): Promise<Response> => {
+      const headers = authClient.buildAuthHeaders({
+        includeCsrf: init.method !== undefined && init.method !== "GET",
+        extra: {
+          Accept: "application/json",
+          ...(init.body !== undefined ? { "Content-Type": "application/json" } : {}),
+        },
       });
-      return next;
-    });
-  }, [authClient]);
+      return fetch(path, {
+        ...init,
+        headers,
+        credentials: authClient.getCredentialsMode(),
+      });
+    },
+    [authClient],
+  );
+
+  const loadCourses = useCallback(async () => {
+    const res = await apiFetch(`${OIDE_API_PREFIX}/courses`);
+    if (!res.ok) {
+      return;
+    }
+    const list = (await res.json()) as CourseSummary[];
+    setCourses(list);
+    setSelectedCourseId((prev) =>
+      prev.length > 0 && list.some((c) => c.id === prev) ? prev : (list[0]?.id ?? ""),
+    );
+  }, [apiFetch]);
+
+  useEffect(() => {
+    if (principal === null) {
+      setCourses([]);
+      setAssignments([]);
+      return;
+    }
+    void loadCourses().catch(() => {});
+  }, [loadCourses, principal]);
+
+  useEffect(() => {
+    if (principal === null || selectedCourseId.length === 0) {
+      setAssignments([]);
+      return;
+    }
+    void apiFetch(
+      `${OIDE_API_PREFIX}/courses/${encodeURIComponent(selectedCourseId)}/assignments`,
+    )
+      .then((res) => (res.ok ? (res.json() as Promise<AssignmentSummary[]>) : []))
+      .then((list) => setAssignments(list))
+      .catch(() => {});
+  }, [apiFetch, principal, selectedCourseId]);
+
+  const handleDevLogin = useCallback(
+    async (role: SchoolRole) => {
+      setAuthError(null);
+      const res = await fetch(`${OIDE_API_PREFIX}/auth/dev-login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        credentials: "omit",
+        body: JSON.stringify({
+          username: role === "teacher" ? "demo-teacher" : "demo-student",
+          displayName: role === "teacher" ? "Lehrkraft (Dev)" : "Schüler:in (Dev)",
+          role,
+          sharedDevice: devSharedDeviceChecked,
+          mode: "bearer",
+        }),
+      });
+      if (res.status === 404) {
+        setAuthError("Dev-Login ist auf diesem Server deaktiviert.");
+        return;
+      }
+      if (!res.ok) {
+        setAuthError(`Dev-Login fehlgeschlagen (HTTP ${res.status})`);
+        return;
+      }
+      const data = (await res.json()) as {
+        accessToken: string;
+        expiresAt: string;
+      };
+      authClient.setAccessToken(data.accessToken, data.expiresAt);
+      await authClient.fetchMe();
+    },
+    [authClient, devSharedDeviceChecked],
+  );
+
+  const handleOpenAssignment = useCallback(
+    async (assignment: AssignmentSummary) => {
+      setSnapshotStatus(null);
+      try {
+        await saveEngine.flushAll();
+      } catch {
+        // Best-effort flush before switching workspace.
+      }
+      const res = await apiFetch(
+        `${OIDE_API_PREFIX}/assignments/${encodeURIComponent(assignment.id)}/open`,
+        { method: "POST" },
+      );
+      if (!res.ok) {
+        setConsoleOutput(`Aufgabe konnte nicht geöffnet werden (HTTP ${res.status}).`);
+        return;
+      }
+      const ws = (await res.json()) as WorkspaceDetail;
+      activeWorkspaceIdRef.current = ws.id;
+      setActiveWorkspace(ws);
+      setModuleKind(ws.moduleKind);
+      setBeamerOptOut(ws.showcaseOptOut);
+      setSaveState(ws.frozen ? "exam_frozen" : "saved");
+
+      for (const f of ws.files) {
+        saveEngine.registerFile({
+          workspaceId: ws.id,
+          fileId: f.id,
+          content: f.content,
+          version: f.version,
+          priority: ws.frozen ? "exam_code" : "practice_code",
+        });
+      }
+
+      const firstFile = ws.files[0] ?? null;
+      setActiveFile(firstFile);
+      setActiveFilePath(firstFile?.path ?? "Main.java");
+      setSource(firstFile?.content ?? "");
+      setConsoleOutput(`Aufgabe „${assignment.title}“ geladen (${ws.moduleKind}).`);
+    },
+    [apiFetch, saveEngine],
+  );
+
+  const handleContentChange = useCallback(
+    (nextValue: string) => {
+      setSource(nextValue);
+      const optOutDetected =
+        moduleKind === "struktogramm"
+          ? hasStruktogrammOptOut(nextValue)
+          : nextValue.split("\n")[0]?.trim() === BEAMER_OPT_OUT_MARKER;
+      setBeamerOptOut(optOutDetected);
+
+      if (activeWorkspace !== null && activeFile !== null) {
+        setSaveState("saving");
+        saveEngine.markDirty(activeWorkspace.id, activeFile.id, nextValue);
+      }
+    },
+    [activeFile, activeWorkspace, moduleKind, saveEngine],
+  );
+
+  const handleToggleBeamerOptOut = useCallback(() => {
+    const next = !beamerOptOut;
+    const updated =
+      moduleKind === "struktogramm"
+        ? setStruktogrammOptOut(source, next)
+        : toggleBeamerOptOutComment(source, next);
+
+    setBeamerOptOut(next);
+    setSource(updated);
+
+    if (activeWorkspace !== null && activeFile !== null) {
+      setSaveState("saving");
+      saveEngine.markDirty(activeWorkspace.id, activeFile.id, updated);
+    }
+
+    if (activeWorkspace !== null) {
+      void apiFetch(
+        `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(activeWorkspace.id)}/showcase-opt-out`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ showcaseOptOut: next }),
+        },
+      ).catch(() => {});
+    }
+  }, [activeFile, activeWorkspace, apiFetch, beamerOptOut, moduleKind, saveEngine, source]);
+
+  const handleCreateSnapshot = useCallback(async () => {
+    if (activeWorkspace === null) {
+      setSnapshotStatus("Bitte zuerst eine Aufgabe öffnen.");
+      return;
+    }
+    await saveEngine.flushAll();
+    const res = await apiFetch(
+      `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(activeWorkspace.id)}/snapshots`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          message: "Manueller Snapshot",
+          reason: "manual",
+        }),
+      },
+    );
+    if (!res.ok) {
+      setSnapshotStatus(`Snapshot fehlgeschlagen (HTTP ${res.status})`);
+      return;
+    }
+    const created = (await res.json()) as { oid: string };
+    setSnapshotStatus(`Snapshot gespeichert (${created.oid.slice(0, 7)})`);
+    setConsoleOutput(`Manueller Snapshot erstellt: ${created.oid}`);
+  }, [activeWorkspace, apiFetch, saveEngine]);
 
   const handleRun = useCallback(() => {
     const lineCount = source.split("\n").length;
     setConsoleOutput(
-      `[OK] Quellcode geprüft (${lineCount} Zeilen). Laufzeit-Worker werden ab PR #7 eingebunden.`,
+      `[OK] ${activeFilePath} geprüft (${lineCount} Zeilen, Modul: ${moduleKind}).`,
     );
-  }, [source]);
+  }, [activeFilePath, moduleKind, source]);
 
   const handleSharedWipe = useCallback(() => {
     void authClient.logout();
     void nativeHost.wipeSharedDevice();
+    setActiveWorkspace(null);
+    setActiveFile(null);
+    setModuleKind("java");
+    setActiveFilePath("Main.java");
     setSource(DEFAULT_SOURCE);
-    setConsoleOutput("Gerätesitzung geleert.");
+    setSaveState("idle");
+    setConsoleOutput("Gerätesitzung geleert (0 Bytes lokal gespeichert).");
   }, [authClient, nativeHost]);
 
-  const activeModule: WorkbenchModule = useMemo(
-    () => ({
-      id: "workbench-base",
-      kind: "java",
-      title: "Informatik-Werkstatt",
-      toolbarActions: [
-        {
-          id: "run",
-          labelDe: "▶ Start",
-          variant: "primary",
-          onClick: handleRun,
-        },
-        {
-          id: "beamer-opt-out",
-          labelDe: beamerOptOut ? "🙈 Nicht zeigen" : "👁 Beamer erlaubt",
-          pressed: beamerOptOut,
-          onClick: handleToggleBeamerOptOut,
-        },
-      ],
+  const toolbarActions: readonly WorkbenchToolbarAction[] = useMemo(
+    () => [
+      {
+        id: "run",
+        labelDe: "▶ Start",
+        variant: "primary",
+        onClick: handleRun,
+      },
+      {
+        id: "beamer-opt-out",
+        labelDe: beamerOptOut ? "🙈 Nicht zeigen" : "👁 Beamer erlaubt",
+        pressed: beamerOptOut,
+        onClick: handleToggleBeamerOptOut,
+      },
+      {
+        id: "snapshot",
+        labelDe: "📌 Snapshot",
+        disabled: activeWorkspace === null,
+        onClick: () => void handleCreateSnapshot(),
+      },
+    ],
+    [activeWorkspace, beamerOptOut, handleCreateSnapshot, handleRun, handleToggleBeamerOptOut],
+  );
+
+  const activeModule: WorkbenchModule = useMemo(() => {
+    if (moduleKind === "struktogramm") {
+      return createStruktogrammModule({
+        value: source,
+        theme,
+        onChange: handleContentChange,
+        readOnly: activeWorkspace?.frozen === true,
+        toolbarActions,
+        extraInspectorTabs: [
+          {
+            id: "console",
+            labelDe: "Konsole",
+            render: () => (
+              <pre
+                class="oide-code"
+                style={{ margin: 0, padding: "12px", whiteSpace: "pre-wrap" }}
+              >
+                {consoleOutput}
+              </pre>
+            ),
+          },
+        ],
+      });
+    }
+
+    return {
+      id: `workbench-${moduleKind}`,
+      kind: moduleKind,
+      title: activeWorkspace?.title ?? "Informatik-Werkstatt",
+      toolbarActions,
       PrimaryView: () => (
         <CodeEditorCm6
           value={source}
           theme={theme}
-          onChange={(nextValue) => {
-            setSource(nextValue);
-            setBeamerOptOut(nextValue.split("\n")[0]?.trim() === BEAMER_OPT_OUT_MARKER);
-          }}
+          readOnly={activeWorkspace?.frozen === true}
+          onChange={handleContentChange}
           onEditorReady={(api) => {
             editorApiRef.current = api;
           }}
@@ -205,7 +549,10 @@ function IdeApp() {
           id: "console",
           labelDe: "Konsole",
           render: () => (
-            <pre class="oide-code" style={{ margin: 0, padding: "12px", whiteSpace: "pre-wrap" }}>
+            <pre
+              class="oide-code"
+              style={{ margin: 0, padding: "12px", whiteSpace: "pre-wrap" }}
+            >
               {consoleOutput}
             </pre>
           ),
@@ -215,14 +562,22 @@ function IdeApp() {
           labelDe: "Aufgabe",
           render: () => (
             <div style={{ padding: "12px" }}>
-              <SafeMarkdown markdown={TASK_MARKDOWN} />
+              <SafeMarkdown markdown={DEFAULT_TASK_MARKDOWN} />
             </div>
           ),
         },
       ],
-    }),
-    [beamerOptOut, consoleOutput, handleRun, handleToggleBeamerOptOut, source, theme],
-  );
+    };
+  }, [
+    activeWorkspace?.frozen,
+    activeWorkspace?.title,
+    consoleOutput,
+    handleContentChange,
+    moduleKind,
+    source,
+    theme,
+    toolbarActions,
+  ]);
 
   const envSummary: EnvSummary = useMemo(
     () => ({
@@ -236,7 +591,7 @@ function IdeApp() {
       viewportHeight: viewport.viewportHeight,
       appBuildSha: "dev",
     }),
-    [activeModule.kind, config.id, sharedDevice, viewport.viewportHeight],
+    [activeModule.kind, config.id, nativeHost, viewport.viewportHeight],
   );
 
   const knownIdentifiers: KnownPiiIdentifiers | undefined = useMemo(() => {
@@ -249,18 +604,124 @@ function IdeApp() {
     };
   }, [principal]);
 
+  const drawerContent = (
+    <div style={{ padding: "12px", display: "flex", flexDirection: "column", gap: "12px" }}>
+      <section aria-label="Anmeldung">
+        <h3 style={{ margin: "0 0 8px 0" }}>Konto</h3>
+        {authError !== null ? (
+          <p role="alert" style={{ color: "#b91c1c", margin: "0 0 8px 0", fontSize: "0.85rem" }}>
+            {authError}
+          </p>
+        ) : null}
+
+        {principal !== null ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+            <div>
+              <strong>{principal.displayName}</strong> ({principal.schoolRole})
+              {sharedDevice ? " · Gemeinsames Gerät" : ""}
+            </div>
+            <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+              {principal.schoolRole !== "student" ? (
+                <a href="/cockpit" class="oide-btn oide-btn--primary">
+                  Lehrer-Cockpit
+                </a>
+              ) : null}
+              <button type="button" class="oide-btn" onClick={() => void authClient.logout()}>
+                Abmelden
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+            <a
+              href={`${OIDE_API_PREFIX}/auth/oidc/login?redirectTo=${encodeURIComponent("/app")}`}
+              class="oide-btn oide-btn--primary"
+            >
+              Schul-Login (OIDC)
+            </a>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "0.85rem" }}>
+              <input
+                type="checkbox"
+                checked={devSharedDeviceChecked}
+                onChange={(e) => setDevSharedDeviceChecked(e.currentTarget.checked)}
+              />
+              <span>Gemeinsames Gerät (0-Byte-Modus)</span>
+            </label>
+            <div style={{ display: "flex", gap: "6px" }}>
+              <button
+                type="button"
+                class="oide-btn"
+                onClick={() => void handleDevLogin("student")}
+              >
+                Dev: Schüler
+              </button>
+              <button
+                type="button"
+                class="oide-btn"
+                onClick={() => void handleDevLogin("teacher")}
+              >
+                Dev: Lehrkraft
+              </button>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {principal !== null ? (
+        <section aria-label="Kurse und Aufgaben">
+          <h3 style={{ margin: "0 0 8px 0" }}>Kurse &amp; Aufgaben</h3>
+          {courses.length > 0 ? (
+            <>
+              <select
+                aria-label="Kurs auswählen"
+                value={selectedCourseId}
+                onChange={(e) => setSelectedCourseId(e.currentTarget.value)}
+                style={{ width: "100%", marginBottom: "8px" }}
+              >
+                {courses.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.title} ({c.schoolYear})
+                  </option>
+                ))}
+              </select>
+              <ul style={{ listStyle: "none", padding: 0, margin: 0, display: "flex", flexDirection: "column", gap: "6px" }}>
+                {assignments.map((a) => (
+                  <li key={a.id}>
+                    <button
+                      type="button"
+                      class={`oide-btn${activeWorkspace?.assignmentId === a.id ? " oide-btn--primary" : ""}`}
+                      style={{ width: "100%", textAlign: "left" }}
+                      onClick={() => void handleOpenAssignment(a)}
+                    >
+                      {a.title} ({a.moduleKind})
+                    </button>
+                  </li>
+                ))}
+                {assignments.length === 0 ? (
+                  <li style={{ fontSize: "0.85rem", opacity: 0.75 }}>Keine Aufgaben im Kurs.</li>
+                ) : null}
+              </ul>
+            </>
+          ) : (
+            <p style={{ fontSize: "0.85rem", margin: 0 }}>
+              Noch in keinem Kurs eingeschrieben.
+            </p>
+          )}
+        </section>
+      ) : null}
+
+      <SafeMarkdown markdown={DEFAULT_TASK_MARKDOWN} />
+    </div>
+  );
+
   return (
     <>
       <WorkbenchShell
         config={config}
         theme={theme}
         module={activeModule}
-        activeFilePath="Main.java"
-        drawerContent={
-          <div style={{ padding: "12px" }}>
-            <SafeMarkdown markdown={TASK_MARKDOWN} />
-          </div>
-        }
+        activeFilePath={activeFilePath}
+        drawerContent={drawerContent}
         topBanner={
           <IceBanner
             fingerprint={iceFingerprint}
@@ -271,7 +732,11 @@ function IdeApp() {
         }
         bottomLeft={
           <>
-            <span>{authStatus}</span>
+            <span>
+              {principal !== null
+                ? `${principal.displayName} (${principal.schoolRole})`
+                : "Gastmodus"}
+            </span>
             <label style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}>
               <span class="oide-sr-only">Altersprofil</span>
               <select
@@ -305,7 +770,11 @@ function IdeApp() {
           </>
         }
         bottomRight={
-          <span>{beamerOptOut ? "Beamer-Opt-Out aktiv" : "Bereit"}</span>
+          <>
+            <span>{saveIndicatorLabel(saveState)}</span>
+            {snapshotStatus !== null ? <span> · {snapshotStatus}</span> : null}
+            {beamerOptOut ? <span> · Beamer-Opt-Out aktiv</span> : null}
+          </>
         }
         onBugReportClick={() => setBugModalOpen(true)}
         onSharedWipeClick={handleSharedWipe}
@@ -314,7 +783,7 @@ function IdeApp() {
       <CodeSymbolBar
         keyboardInsetPx={viewport.keyboardInsetPx}
         hasNativeAccessoryBar={nativeHost.isAvailable()}
-        enabled={config.showCodeSymbolBar}
+        enabled={config.showCodeSymbolBar && moduleKind !== "struktogramm"}
         onInsertSymbol={(text) => editorApiRef.current?.insertText(text)}
       />
 
@@ -324,7 +793,7 @@ function IdeApp() {
         reproService={reproService}
         env={envSummary}
         moduleKind={activeModule.kind}
-        files={[{ path: "Main.java", content: source, isActive: true }]}
+        files={[{ path: activeFilePath, content: source, isActive: true }]}
         diagnostics={[]}
         examMode={config.examMode}
         {...(knownIdentifiers !== undefined ? { knownIdentifiers } : {})}

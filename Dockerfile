@@ -1,0 +1,55 @@
+# syntax=docker/dockerfile:1
+
+FROM node:26.12.0-alpine AS builder
+WORKDIR /app
+
+# Install pnpm directly via npm (never corepack, per repository invariants).
+RUN npm install -g pnpm@10.33.2
+
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json tsconfig.json ./
+COPY packages/contracts/package.json ./packages/contracts/
+COPY packages/client-core/package.json ./packages/client-core/
+COPY packages/ui/package.json ./packages/ui/
+COPY packages/edu-modules/package.json ./packages/edu-modules/
+COPY packages/java-engine/package.json ./packages/java-engine/
+COPY apps/backend/package.json ./apps/backend/
+COPY apps/web/package.json ./apps/web/
+
+RUN pnpm install --frozen-lockfile
+
+COPY packages ./packages
+COPY apps ./apps
+COPY scripts ./scripts
+
+RUN pnpm build \
+  && find apps/web/dist -type f -name '*.map' -delete \
+  && pnpm prune --prod
+
+FROM node:26.12.0-alpine AS runtime
+WORKDIR /app
+
+ENV NODE_ENV=production \
+    OIDE_HOST=0.0.0.0 \
+    OIDE_PORT=5500 \
+    OIDE_DATA_DIR=/data \
+    OIDE_STATIC_WEB_DIR=/app/apps/web/dist
+
+RUN mkdir -p /data && chown -R node:node /data /app
+
+COPY --from=builder --chown=node:node /app/package.json /app/pnpm-workspace.yaml ./
+COPY --from=builder --chown=node:node /app/node_modules ./node_modules
+COPY --from=builder --chown=node:node /app/packages/contracts/package.json ./packages/contracts/
+COPY --from=builder --chown=node:node /app/packages/contracts/dist ./packages/contracts/dist
+COPY --from=builder --chown=node:node /app/packages/contracts/node_modules ./packages/contracts/node_modules
+COPY --from=builder --chown=node:node /app/apps/backend/package.json ./apps/backend/
+COPY --from=builder --chown=node:node /app/apps/backend/dist ./apps/backend/dist
+COPY --from=builder --chown=node:node /app/apps/backend/node_modules ./apps/backend/node_modules
+COPY --from=builder --chown=node:node /app/apps/web/dist ./apps/web/dist
+
+USER node
+EXPOSE 5500
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD node -e "import('node:http').then(({default:http})=>{const req=http.get({host:'127.0.0.1',port:Number(process.env.OIDE_PORT||5500),path:'/health/live',headers:{Host:process.env.OIDE_IDE_HOST||'localhost'}},(res)=>{process.exit(res.statusCode===200?0:1)});req.on('error',()=>process.exit(1));})"
+
+CMD ["node", "apps/backend/dist/server.js"]

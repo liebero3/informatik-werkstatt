@@ -1,0 +1,23 @@
+{
+  "name": "@oide/edu-modules",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    "./struktogramm": {
+      "types": "./dist/struktogramm/index.d.ts",
+      "import": "./dist/struktogramm/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b tsconfig.build.json",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@oide/contracts": "workspace:*",
+    "@oide/ui": "workspace:*",
+    "preact": "catalog:",
+    "struktolab": "catalog:"
+  }
+}

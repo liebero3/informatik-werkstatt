@@ -12,6 +12,7 @@
   "dependencies": {
     "@oide/client-core": "workspace:*",
     "@oide/contracts": "workspace:*",
+    "@oide/edu-modules": "workspace:*",
     "@oide/ui": "workspace:*",
     "@preact/signals": "catalog:",
     "preact": "catalog:"
