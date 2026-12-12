@@ -1,0 +1,52 @@
+# Production-ready single-container deployment for informatik-werkstatt (Node 26).
+# Copy deploy/env.example to deploy/.env and configure your school's hostnames and secrets.
+
+services:
+  informatik-werkstatt:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: informatik-werkstatt:latest
+    container_name: informatik-werkstatt
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1536m
+    pids_limit: 256
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: "production"
+      OIDE_HOST: "0.0.0.0"
+      OIDE_PORT: "5500"
+      OIDE_DATA_DIR: "/data"
+      OIDE_STATIC_WEB_DIR: "/app/apps/web/dist"
+      # Strictly disable dev authentication in production.
+      OIDE_DEV_AUTH: "0"
+      OIDE_DEV_AUTH_ENABLED: "0"
+    ports:
+      - "127.0.0.1:5500:5500"
+    volumes:
+      # Persistent storage for SQLite WAL, Content-Addressed Storage (CAS), and Git 4-Ref repos.
+      - oide_data:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "import('node:http').then(({default:h})=>{const r=h.get({host:'127.0.0.1',port:5500,path:'/health/live',headers:{Host:process.env.OIDE_IDE_HOST||'ide.example.org'}},(res)=>{process.exit(res.statusCode===200?0:1)});r.on('error',()=>process.exit(1));})",
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+volumes:
+  oide_data:

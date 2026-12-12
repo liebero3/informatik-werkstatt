@@ -1,0 +1,63 @@
+# Production 4-Zone Reverse-Proxy Template for informatik-werkstatt (Caddy 2).
+#
+# Zones:
+# - Zone 1 & 2 (ide.example.org): Student Workbench, Teacher Cockpit, API v2, SSE realtime.
+# - Zone 3 (embed.example.org): Strictly cookieless embeds (/e/sql, /e/stage, /loader.js).
+# - Zone 4 (sandbox.example.org): Isolated student HTML/CSS/JS preview sandbox.
+#
+# Security notes:
+# - Deliberately omits cross-origin isolation headers (no COOP / no COEP) for LMS iframe compatibility.
+# - Blocks *.map sourcemap downloads at the edge as defense-in-depth.
+# - Uses flush_interval -1 for Server-Sent Events (/api/v2/realtime/*).
+
+(oide_common_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	@sourcemaps path *.map
+	respond @sourcemaps 404
+}
+
+# Zone 1 & 2: IDE Workbench + Teacher Cockpit + API v2
+ide.example.org {
+	import oide_common_headers
+
+	@sse path /api/v2/realtime/*
+	handle @sse {
+		reverse_proxy 127.0.0.1:5500 {
+			flush_interval -1
+		}
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:5500
+	}
+}
+
+# Zone 3: Cookieless Embed Origin (/e/sql, /e/stage, /loader.js)
+embed.example.org {
+	import oide_common_headers
+
+	handle {
+		reverse_proxy 127.0.0.1:5500
+	}
+}
+
+# Zone 4: Isolated Web-Module Sandbox Origin
+sandbox.example.org {
+	import oide_common_headers
+
+	handle {
+		reverse_proxy 127.0.0.1:5500
+	}
+}
+
+# Optional: Legacy LTI 1.1 alias host (uncomment only if migrating existing LTI 1.1 links)
+# legacy-ide.example.org {
+# 	import oide_common_headers
+# 	reverse_proxy 127.0.0.1:5500
+# }
