@@ -26,7 +26,7 @@ public final class RootViewController: UIViewController {
     private var activeExamController: DualExamContainerVC?
     private var inMemoryBearerToken: String?
     private var pendingDirtySnapshotContinuations: [String: CheckedContinuation<[NativeDirtyFileSnapshot], Never>] = [:]
-    private var keyboardObservers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var keyboardObservers: [NSObjectProtocol] = []
 
     public init(configStore: ManagedConfigStore = ManagedConfigStore()) {
         self.configStore = configStore
@@ -139,6 +139,7 @@ public final class RootViewController: UIViewController {
     }
 
     private func mountWebView(using dataStore: WKWebsiteDataStore) {
+        webView?.tearDownBridge()
         webView?.removeFromSuperview()
 
         let nextWebView = OideWebView(
@@ -147,18 +148,26 @@ public final class RootViewController: UIViewController {
             enableNativeBridge: true
         )
         nextWebView.bridgeDelegate = self
-        nextWebView.translatesAutoresizingMaskIntoConstraints = false
-        webContainer.addSubview(nextWebView)
+        webView = nextWebView
+        attachWebViewToContainer(nextWebView)
+        nextWebView.load(URLRequest(url: configStore.current.serverBaseUrl))
+    }
+
+    /// Re-attaches an existing `OideWebView` into `webContainer` with full AutoLayout constraints
+    /// and clears any exam-specific hidden/allowlist state (used on exam-lock failure recovery).
+    private func attachWebViewToContainer(_ targetWebView: OideWebView) {
+        targetWebView.setExamNavigationAllowlist([])
+        targetWebView.isHidden = false
+        targetWebView.removeFromSuperview()
+        targetWebView.translatesAutoresizingMaskIntoConstraints = false
+        webContainer.addSubview(targetWebView)
 
         NSLayoutConstraint.activate([
-            nextWebView.topAnchor.constraint(equalTo: webContainer.topAnchor),
-            nextWebView.leadingAnchor.constraint(equalTo: webContainer.leadingAnchor),
-            nextWebView.trailingAnchor.constraint(equalTo: webContainer.trailingAnchor),
-            nextWebView.bottomAnchor.constraint(equalTo: webContainer.bottomAnchor),
+            targetWebView.topAnchor.constraint(equalTo: webContainer.topAnchor),
+            targetWebView.leadingAnchor.constraint(equalTo: webContainer.leadingAnchor),
+            targetWebView.trailingAnchor.constraint(equalTo: webContainer.trailingAnchor),
+            targetWebView.bottomAnchor.constraint(equalTo: webContainer.bottomAnchor),
         ])
-
-        webView = nextWebView
-        nextWebView.load(URLRequest(url: configStore.current.serverBaseUrl))
     }
 
     private func buildEnvironmentPayload() -> NativeEnvironment {
@@ -348,9 +357,15 @@ extension RootViewController: OideWebViewBridgeDelegate {
                         try await container.enterExamLock()
                         webView.resolveBridgeVoidRequest(requestId: requestId)
                     } catch {
-                        self.dismiss(animated: true)
-                        self.activeExamController = nil
-                        webView.rejectBridgeRequest(requestId: requestId, message: error.localizedDescription)
+                        container.cleanupExamSession()
+                        self.dismiss(animated: true) {
+                            self.activeExamController = nil
+                            self.attachWebViewToContainer(webView)
+                            webView.rejectBridgeRequest(
+                                requestId: requestId,
+                                message: error.localizedDescription
+                            )
+                        }
                     }
                 }
             }
@@ -420,11 +435,17 @@ extension RootViewController: DualExamContainerDelegate {
     }
 
     public func dualExamDidEmergencyUnlock(reason: String) {
+        activeExamController?.cleanupExamSession()
         dismiss(animated: true) { [weak self] in
-            self?.activeExamController = nil
-            self?.mountWebView(
-                using: self?.configStore.current.sharedDevice == true ? .nonPersistent() : .default()
-            )
+            guard let self else { return }
+            self.activeExamController = nil
+            if self.configStore.current.sharedDevice {
+                Task { @MainActor in
+                    _ = await self.wipeCoordinator.executeWipe(aacAvailable: self.lockProvider.isAacAvailable)
+                }
+            } else {
+                self.mountWebView(using: .default())
+            }
         }
     }
 }

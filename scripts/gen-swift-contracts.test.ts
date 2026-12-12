@@ -129,12 +129,31 @@ describe("gen-swift-contracts", () => {
     for (const keyDecl of expectedCodingKeys) {
       expect(content).toContain(keyDecl);
     }
+
+    // Verify camelCase discriminator enum cases are preserved (not lowercased)
+    const expectedCamelCaseEnumCases = [
+      "case getEnvironment(requestId: String)",
+      "case getDiagnostics(requestId: String)",
+      "case setEditorContext(context: NativeEditorContext)",
+      "case startExamFromTicket(requestId: String, ticket: String)",
+      "case submitExamAndUnlock(requestId: String)",
+      "case insertText(text: String)",
+      "case nativeSaveAck(ack: NativeSaveAckEvent)",
+      "case examEvent(event: NativeExamEvent)",
+      "case requestDirtySnapshots(requestId: String)",
+    ];
+    for (const caseDecl of expectedCamelCaseEnumCases) {
+      expect(content).toContain(caseDecl);
+    }
   });
 
-  it("converts wire enum literals to deterministic camelCase Swift cases", () => {
+  it("converts wire enum literals to deterministic camelCase Swift cases while preserving camelCase", () => {
     expect(toSwiftCaseName("exam.lock_entered")).toBe("examLockEntered");
     expect(toSwiftCaseName("shared_cart")).toBe("sharedCart");
     expect(toSwiftCaseName("lti13")).toBe("lti13");
+    expect(toSwiftCaseName("getEnvironment")).toBe("getEnvironment");
+    expect(toSwiftCaseName("nativeSaveAck")).toBe("nativeSaveAck");
+    expect(toSwiftCaseName("requestDirtySnapshots")).toBe("requestDirtySnapshots");
   });
 
   it("detects drift and exits non-zero when a mutated Swift file is checked", () => {
@@ -248,6 +267,16 @@ describe("OfflinePinVerifier Node 26 crypto wire-compatibility reference", () =>
     if (!/^[0-9]{6}$/.test(enteredPin)) {
       return { valid: false };
     }
+    if (!/^[0-9]{4}$/.test(deviceChallenge)) {
+      return { valid: false };
+    }
+    if (
+      examAttemptId.length === 0 ||
+      /[:\s\x00-\x1f\x7f]/.test(examAttemptId) ||
+      examOfflineSeed.length < 16
+    ) {
+      return { valid: false };
+    }
     const currentBucket = Math.floor(nowUnixSec / TIME_BUCKET_SECONDS);
     const enteredBuf = Buffer.from(enteredPin, "utf8");
     for (let delta = -1; delta <= 1; delta += 1) {
@@ -272,11 +301,14 @@ describe("OfflinePinVerifier Node 26 crypto wire-compatibility reference", () =>
     );
     expect(swiftVerifier).toContain('"oide-exam-offline-pin-v1"');
     expect(swiftVerifier).toContain("timeBucketSeconds: Int64 = 300");
+    expect(swiftVerifier).toContain("minSeedBytes: Int = 16");
+    expect(swiftVerifier).toContain("maxTier2ValiditySeconds: Int64 = 86_400");
+    expect(swiftVerifier).toContain("ed25519SignatureBytes: Int = 64");
     expect(swiftVerifier).toContain('"oide-emergency-v1"');
     expect(swiftVerifier).toContain("Curve25519.Signing.PublicKey");
   });
 
-  it("validates Tier-1 HKDF+HMAC 6-digit PIN with +-1 bucket skew tolerance", () => {
+  it("validates Tier-1 HKDF+HMAC 6-digit PIN with +-1 bucket skew and strict input guards", () => {
     const seed = Buffer.from(
       "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
       "hex",
@@ -308,9 +340,18 @@ describe("OfflinePinVerifier Node 26 crypto wire-compatibility reference", () =>
     // Bound to both attemptId and deviceChallenge (zero leak to other iPads!)
     expect(verifyTier1Pin(pinCurrent, seed, attemptId, "9999", nowUnixSec).valid).toBe(false);
     expect(verifyTier1Pin(pinCurrent, seed, "other-attempt", challenge, nowUnixSec).valid).toBe(false);
+
+    // Strict input validation edge cases
+    const shortSeed = Buffer.alloc(15, 0xaa);
+    const shortSeedPin = computeTier1Pin(shortSeed, attemptId, challenge, bucket);
+    expect(verifyTier1Pin(shortSeedPin, shortSeed, attemptId, challenge, nowUnixSec).valid).toBe(false);
+    expect(verifyTier1Pin(pinCurrent, seed, "bad:attempt", challenge, nowUnixSec).valid).toBe(false);
+    expect(verifyTier1Pin(pinCurrent, seed, "bad attempt", challenge, nowUnixSec).valid).toBe(false);
+    expect(verifyTier1Pin(pinCurrent, seed, attemptId, "48a9", nowUnixSec).valid).toBe(false);
+    expect(verifyTier1Pin("12345", seed, attemptId, challenge, nowUnixSec).valid).toBe(false);
   });
 
-  it("validates Tier-2 Ed25519 signed daily emergency QR payload format and expiry", () => {
+  it("validates Tier-2 Ed25519 signed daily emergency QR payload, validity window, and canonical Base64URL", () => {
     const { publicKey, privateKey } = generateKeyPairSync("ed25519");
     // Raw 32-byte Ed25519 public key (last 32 bytes of SPKI DER), matching Jamf schoolEmergencyPubKeyB64
     const spkiDer = publicKey.export({ format: "der", type: "spki" });
@@ -327,27 +368,47 @@ describe("OfflinePinVerifier Node 26 crypto wire-compatibility reference", () =>
     });
 
     const nowUnixSec = 1_765_500_000;
-    const expiresAtUnixSec = nowUnixSec + 43_200; // +12h
     const schoolId = "luisen-gym";
     const nonce = "day20261212a";
-    const signedBody = `${TIER2_PREFIX}:${expiresAtUnixSec}:${schoolId}:${nonce}`;
-    const signature = sign(null, Buffer.from(signedBody, "utf8"), privateKey);
-    const qrPayload = `${signedBody}:${signature.toString("base64url")}`;
+
+    function buildTier2(issuedAt: number, expiresAt: number, overrideSig?: string): string {
+      const signedBody = `${TIER2_PREFIX}:${issuedAt}:${expiresAt}:${schoolId}:${nonce}`;
+      const signature = sign(null, Buffer.from(signedBody, "utf8"), privateKey);
+      return `${signedBody}:${overrideSig ?? signature.toString("base64url")}`;
+    }
 
     function verifyTier2(payload: string, checkUnixSec: number): boolean {
       const parts = payload.split(":");
-      if (parts.length !== 5 || parts[0] !== TIER2_PREFIX) return false;
-      const exp = Number(parts[1]);
-      if (!Number.isSafeInteger(exp) || exp <= checkUnixSec) return false;
-      const body = parts.slice(0, 4).join(":");
-      const sigBuf = Buffer.from(parts[4]!, "base64url");
+      if (parts.length !== 6 || parts[0] !== TIER2_PREFIX) return false;
+      const [_, issuedStr, expiresStr, sid, n, sigB64Url] = parts;
+      if (!/^(?:0|[1-9][0-9]{0,14})$/.test(issuedStr!) || !/^(?:0|[1-9][0-9]{0,14})$/.test(expiresStr!)) {
+        return false;
+      }
+      const issuedAt = Number(issuedStr);
+      const expiresAt = Number(expiresStr);
+      if (expiresAt <= issuedAt) return false;
+      if (expiresAt - issuedAt > 86_400) return false;
+      if (issuedAt > checkUnixSec + 300) return false;
+      if (expiresAt <= checkUnixSec) return false;
+      if (!sid || !n || /[\s\x00-\x1f\x7f]/.test(sid) || /[\s\x00-\x1f\x7f]/.test(n)) return false;
+      if (!/^[A-Za-z0-9_-]+$/.test(sigB64Url!)) return false;
+      const sigBuf = Buffer.from(sigB64Url!, "base64url");
+      if (sigBuf.length !== 64 || sigBuf.toString("base64url") !== sigB64Url) return false;
+      const body = parts.slice(0, 5).join(":");
       return verify(null, Buffer.from(body, "utf8"), reconstructedPubKey, sigBuf);
     }
 
-    expect(verifyTier2(qrPayload, nowUnixSec)).toBe(true);
+    const validQr = buildTier2(nowUnixSec, nowUnixSec + 43_200);
+    expect(verifyTier2(validQr, nowUnixSec)).toBe(true);
     // Rejects expired QR
-    expect(verifyTier2(qrPayload, expiresAtUnixSec + 1)).toBe(false);
+    expect(verifyTier2(validQr, nowUnixSec + 43_201)).toBe(false);
+    // Rejects validity window > 24h (86_401 s)
+    expect(verifyTier2(buildTier2(nowUnixSec, nowUnixSec + 86_401), nowUnixSec)).toBe(false);
+    // Rejects far-future issuedAt (> now + 300 s)
+    expect(verifyTier2(buildTier2(nowUnixSec + 301, nowUnixSec + 3_600), nowUnixSec)).toBe(false);
+    // Rejects non-canonical padded Base64URL
+    expect(verifyTier2(`${validQr}=`, nowUnixSec)).toBe(false);
     // Rejects tampered schoolId
-    expect(verifyTier2(qrPayload.replace("luisen-gym", "other-school"), nowUnixSec)).toBe(false);
+    expect(verifyTier2(validQr.replace("luisen-gym", "other-school"), nowUnixSec)).toBe(false);
   });
 });

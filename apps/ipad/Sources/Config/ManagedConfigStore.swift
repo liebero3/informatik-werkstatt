@@ -42,13 +42,35 @@ public struct ManagedAppConfig: Sendable, Equatable {
         self.allowInsecureLocalHttp = allowInsecureLocalHttp
     }
 
+    /// Returns `true` if `host` is `localhost`, loopback, RFC1918 private IPv4, or Tailscale CGNAT (`100.64.0.0/10`).
+    public static func isAllowedLocalDevHost(_ host: String) -> Bool {
+        let lower = host.lowercased()
+        if lower == "localhost" || lower == "127.0.0.1" || lower == "::1" || lower == "[::1]" {
+            return true
+        }
+        let octets = lower.split(separator: ".").compactMap { UInt8($0) }
+        guard octets.count == 4 else { return false }
+        let a = octets[0], b = octets[1]
+        if a == 10 { return true }                                // 10.0.0.0/8 (RFC1918)
+        if a == 172 && (16 ... 31).contains(b) { return true }    // 172.16.0.0/12 (RFC1918)
+        if a == 192 && b == 168 { return true }                   // 192.168.0.0/16 (RFC1918)
+        if a == 100 && (64 ... 127).contains(b) { return true }   // 100.64.0.0/10 (Tailscale CGNAT)
+        return false
+    }
+
     /// Returns `true` if `url` is allowed to load in the IDE WebView based on
-    /// `serverBaseUrl` and `allowedHostSuffixes` with HTTPS-only enforcement.
+    /// `serverBaseUrl` and `allowedHostSuffixes` with strict HTTPS-only enforcement.
     public func isAllowedNavigationUrl(_ url: URL) -> Bool {
-        guard let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased() else {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              components.user == nil,
+              components.password == nil,
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host?.lowercased(),
+              !host.isEmpty else {
             return false
         }
-        let validScheme = scheme == "https" || (allowInsecureLocalHttp && scheme == "http")
+        let validScheme = scheme == "https"
+            || (allowInsecureLocalHttp && scheme == "http" && Self.isAllowedLocalDevHost(host))
         guard validScheme else {
             return false
         }
@@ -65,20 +87,36 @@ public struct ManagedAppConfig: Sendable, Equatable {
         }
     }
 
-    /// Returns `true` strictly when `url` matches the trusted IDE origin (scheme + host + port).
-    /// Used to gate `window.oideNative` bridge injection so external/Moodle pages never receive it.
-    public func isTrustedIdeOrigin(_ url: URL) -> Bool {
-        guard let scheme = url.scheme?.lowercased(),
-              let baseScheme = serverBaseUrl.scheme?.lowercased(),
-              scheme == baseScheme,
-              let host = url.host?.lowercased(),
-              let baseHost = serverBaseUrl.host?.lowercased(),
-              host == baseHost else {
+    /// Returns `true` strictly when `(scheme, host, port)` matches the trusted IDE origin
+    /// (normalizing default ports `443` for `https` and `80` for `http`; port `0` from
+    /// `WKSecurityOrigin` is treated as the scheme default port).
+    public func isTrustedIdeOrigin(scheme: String, host: String, port: Int?) -> Bool {
+        guard let baseScheme = serverBaseUrl.scheme?.lowercased(),
+              let baseHost = serverBaseUrl.host?.lowercased() else {
             return false
         }
-        let effectivePort = url.port ?? (scheme == "https" ? 443 : 80)
-        let basePort = serverBaseUrl.port ?? (baseScheme == "https" ? 443 : 80)
-        return effectivePort == basePort
+        let normalizedScheme = scheme.lowercased()
+        let normalizedHost = host.lowercased()
+        guard normalizedScheme == baseScheme, normalizedHost == baseHost else {
+            return false
+        }
+        let defaultPort = normalizedScheme == "https" ? 443 : 80
+        let effectivePort = (port == nil || port == 0) ? defaultPort : port!
+        let baseEffectivePort = serverBaseUrl.port ?? defaultPort
+        return effectivePort == baseEffectivePort
+    }
+
+    /// Returns `true` strictly when `url` matches the trusted IDE origin (scheme + host + port)
+    /// and contains no embedded userinfo (`user@host`).
+    public func isTrustedIdeOrigin(_ url: URL) -> Bool {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              components.user == nil,
+              components.password == nil,
+              let scheme = components.scheme,
+              let host = components.host else {
+            return false
+        }
+        return isTrustedIdeOrigin(scheme: scheme, host: host, port: components.port)
     }
 }
 
@@ -95,7 +133,7 @@ public final class ManagedConfigStore {
     public static let defaultServerUrl = URL(string: "https://ide.luisen-gym.de")!
 
     private let userDefaults: UserDefaults
-    private var observer: NSObjectProtocol?
+    private nonisolated(unsafe) var observer: NSObjectProtocol?
 
     public private(set) var current: ManagedAppConfig
     public var onConfigChanged: ((ManagedAppConfig) -> Void)?
@@ -190,15 +228,18 @@ public final class ManagedConfigStore {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty,
               let url = URL(string: raw),
-              let scheme = url.scheme?.lowercased(),
-              let host = url.host,
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              components.user == nil,
+              components.password == nil,
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host,
               !host.isEmpty else {
             return nil
         }
         if scheme == "https" {
             return url
         }
-        if allowInsecureLocalHttp && scheme == "http" {
+        if allowInsecureLocalHttp && scheme == "http" && ManagedAppConfig.isAllowedLocalDevHost(host) {
             return url
         }
         return nil

@@ -62,7 +62,7 @@ public final class ExamLockProvider: NSObject, ExamLockProviding {
     public private(set) var activeMechanism: NativeLockMechanism = .none
 
     private let asamFallbackEnabled: Bool
-    private var screenCaptureObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var screenCaptureObserver: NSObjectProtocol?
 
     #if canImport(AutomaticAssessmentConfiguration)
     private var assessmentSession: AEAssessmentSession?

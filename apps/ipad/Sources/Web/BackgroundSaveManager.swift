@@ -23,8 +23,9 @@ public final class BackgroundSaveManager {
     private let urlSession: URLSession
     private weak var delegate: BackgroundSaveBridgeDelegate?
 
-    private var observers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
     private var activeTask: Task<Void, Never>?
+    private var activeBackgroundTaskId: UIBackgroundTaskIdentifier = .invalid
     private var pendingOfflineQueue: [NativeDirtyFileSnapshot] = []
     private var offlineEncryptionKey: SymmetricKey?
 
@@ -132,33 +133,36 @@ public final class BackgroundSaveManager {
     }
 
     /// Starts an iOS background task (`oide.flushSave`), runs `flushNow()`, and guarantees
-    /// `endBackgroundTask` is called on both completion and expiration (0 watchdog kills).
+    /// `endBackgroundTask` is called synchronously and idempotently on both completion and
+    /// expiration (zero Swift 6 data races, zero iOS watchdog kills).
     public func triggerBackgroundFlush() {
-        guard activeTask == nil else { return }
+        guard activeTask == nil, activeBackgroundTaskId == .invalid else { return }
 
-        var bgTaskId: UIBackgroundTaskIdentifier = .invalid
-        let finishBackgroundTask: @MainActor () -> Void = { [weak self] in
-            self?.activeTask = nil
-            if bgTaskId != .invalid {
-                let idToEnd = bgTaskId
-                bgTaskId = .invalid
-                UIApplication.shared.endBackgroundTask(idToEnd)
+        let taskId = UIApplication.shared.beginBackgroundTask(withName: Self.backgroundTaskName) { [weak self] in
+            MainActor.assumeIsolated {
+                self?.endBackgroundTaskIfNeeded(cancelTask: true)
             }
         }
 
-        bgTaskId = UIApplication.shared.beginBackgroundTask(withName: Self.backgroundTaskName) {
-            Task { @MainActor in
-                self.activeTask?.cancel()
-                finishBackgroundTask()
-            }
-        }
+        guard taskId != .invalid else { return }
+        activeBackgroundTaskId = taskId
 
-        guard bgTaskId != .invalid else { return }
-
-        activeTask = Task { @MainActor in
-            defer { finishBackgroundTask() }
+        activeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.endBackgroundTaskIfNeeded(cancelTask: false) }
             _ = await self.flushNow(timeoutSeconds: Self.defaultTimeoutSeconds)
         }
+    }
+
+    private func endBackgroundTaskIfNeeded(cancelTask: Bool) {
+        if cancelTask {
+            activeTask?.cancel()
+        }
+        activeTask = nil
+        guard activeBackgroundTaskId != .invalid else { return }
+        let idToEnd = activeBackgroundTaskId
+        activeBackgroundTaskId = .invalid
+        UIApplication.shared.endBackgroundTask(idToEnd)
     }
 
     private func uploadSnapshot(_ snapshot: NativeDirtyFileSnapshot) async -> NativeSaveAckEvent? {

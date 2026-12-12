@@ -805,18 +805,18 @@ public struct NativeExamStatus: Codable, Sendable, Equatable {
 
 /// Discriminated union of messages posted from `window.oideNative` (v1) to Swift `WKScriptMessageHandler`.
 public enum NativeBridgeWebToHostMessage: Codable, Sendable, Equatable {
-    case getenvironment(requestId: String)
-    case getdiagnostics(requestId: String)
-    case loginkeycloak(requestId: String)
-    case scanqrlogin(requestId: String)
-    case wipeshareddevice(requestId: String)
-    case seteditorcontext(context: NativeEditorContext)
-    case dirtysnapshotresponse(requestId: String, snapshots: [NativeDirtyFileSnapshot])
-    case flushpendingofflinesaves(requestId: String)
-    case startexamfromticket(requestId: String, ticket: String)
-    case switchexampart(requestId: String, part: ExamPart)
-    case submitexamandunlock(requestId: String)
-    case claimhotswapviaqr(requestId: String)
+    case getEnvironment(requestId: String)
+    case getDiagnostics(requestId: String)
+    case loginKeycloak(requestId: String)
+    case scanQrLogin(requestId: String)
+    case wipeSharedDevice(requestId: String)
+    case setEditorContext(context: NativeEditorContext)
+    case dirtySnapshotResponse(requestId: String, snapshots: [NativeDirtyFileSnapshot])
+    case flushPendingOfflineSaves(requestId: String)
+    case startExamFromTicket(requestId: String, ticket: String)
+    case switchExamPart(requestId: String, part: ExamPart)
+    case submitExamAndUnlock(requestId: String)
+    case claimHotSwapViaQr(requestId: String)
 
     public enum CodingKeys: String, CodingKey {
         case type = "type"
@@ -833,43 +833,43 @@ public enum NativeBridgeWebToHostMessage: Codable, Sendable, Equatable {
         switch discriminator {
         case "getEnvironment":
             let requestId = try container.decode(String.self, forKey: .requestId)
-            self = .getenvironment(requestId: requestId)
+            self = .getEnvironment(requestId: requestId)
         case "getDiagnostics":
             let requestId = try container.decode(String.self, forKey: .requestId)
-            self = .getdiagnostics(requestId: requestId)
+            self = .getDiagnostics(requestId: requestId)
         case "loginKeycloak":
             let requestId = try container.decode(String.self, forKey: .requestId)
-            self = .loginkeycloak(requestId: requestId)
+            self = .loginKeycloak(requestId: requestId)
         case "scanQrLogin":
             let requestId = try container.decode(String.self, forKey: .requestId)
-            self = .scanqrlogin(requestId: requestId)
+            self = .scanQrLogin(requestId: requestId)
         case "wipeSharedDevice":
             let requestId = try container.decode(String.self, forKey: .requestId)
-            self = .wipeshareddevice(requestId: requestId)
+            self = .wipeSharedDevice(requestId: requestId)
         case "setEditorContext":
             let context = try container.decode(NativeEditorContext.self, forKey: .context)
-            self = .seteditorcontext(context: context)
+            self = .setEditorContext(context: context)
         case "dirtySnapshotResponse":
             let requestId = try container.decode(String.self, forKey: .requestId)
             let snapshots = try container.decode([NativeDirtyFileSnapshot].self, forKey: .snapshots)
-            self = .dirtysnapshotresponse(requestId: requestId, snapshots: snapshots)
+            self = .dirtySnapshotResponse(requestId: requestId, snapshots: snapshots)
         case "flushPendingOfflineSaves":
             let requestId = try container.decode(String.self, forKey: .requestId)
-            self = .flushpendingofflinesaves(requestId: requestId)
+            self = .flushPendingOfflineSaves(requestId: requestId)
         case "startExamFromTicket":
             let requestId = try container.decode(String.self, forKey: .requestId)
             let ticket = try container.decode(String.self, forKey: .ticket)
-            self = .startexamfromticket(requestId: requestId, ticket: ticket)
+            self = .startExamFromTicket(requestId: requestId, ticket: ticket)
         case "switchExamPart":
             let requestId = try container.decode(String.self, forKey: .requestId)
             let part = try container.decode(ExamPart.self, forKey: .part)
-            self = .switchexampart(requestId: requestId, part: part)
+            self = .switchExamPart(requestId: requestId, part: part)
         case "submitExamAndUnlock":
             let requestId = try container.decode(String.self, forKey: .requestId)
-            self = .submitexamandunlock(requestId: requestId)
+            self = .submitExamAndUnlock(requestId: requestId)
         case "claimHotSwapViaQr":
             let requestId = try container.decode(String.self, forKey: .requestId)
-            self = .claimhotswapviaqr(requestId: requestId)
+            self = .claimHotSwapViaQr(requestId: requestId)
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type,
@@ -882,43 +882,43 @@ public enum NativeBridgeWebToHostMessage: Codable, Sendable, Equatable {
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         switch self {
-        case .getenvironment(let requestId):
+        case .getEnvironment(let requestId):
             try container.encode("getEnvironment", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
-        case .getdiagnostics(let requestId):
+        case .getDiagnostics(let requestId):
             try container.encode("getDiagnostics", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
-        case .loginkeycloak(let requestId):
+        case .loginKeycloak(let requestId):
             try container.encode("loginKeycloak", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
-        case .scanqrlogin(let requestId):
+        case .scanQrLogin(let requestId):
             try container.encode("scanQrLogin", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
-        case .wipeshareddevice(let requestId):
+        case .wipeSharedDevice(let requestId):
             try container.encode("wipeSharedDevice", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
-        case .seteditorcontext(let context):
+        case .setEditorContext(let context):
             try container.encode("setEditorContext", forKey: .type)
             try container.encode(context, forKey: .context)
-        case .dirtysnapshotresponse(let requestId, let snapshots):
+        case .dirtySnapshotResponse(let requestId, let snapshots):
             try container.encode("dirtySnapshotResponse", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
             try container.encode(snapshots, forKey: .snapshots)
-        case .flushpendingofflinesaves(let requestId):
+        case .flushPendingOfflineSaves(let requestId):
             try container.encode("flushPendingOfflineSaves", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
-        case .startexamfromticket(let requestId, let ticket):
+        case .startExamFromTicket(let requestId, let ticket):
             try container.encode("startExamFromTicket", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
             try container.encode(ticket, forKey: .ticket)
-        case .switchexampart(let requestId, let part):
+        case .switchExamPart(let requestId, let part):
             try container.encode("switchExamPart", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
             try container.encode(part, forKey: .part)
-        case .submitexamandunlock(let requestId):
+        case .submitExamAndUnlock(let requestId):
             try container.encode("submitExamAndUnlock", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
-        case .claimhotswapviaqr(let requestId):
+        case .claimHotSwapViaQr(let requestId):
             try container.encode("claimHotSwapViaQr", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
         }
@@ -928,10 +928,10 @@ public enum NativeBridgeWebToHostMessage: Codable, Sendable, Equatable {
 /// Discriminated union of events pushed from Swift native shell into `window.oideNative` (v1).
 public enum NativeBridgeHostToWebEvent: Codable, Sendable, Equatable {
     case command(event: NativeCommandEvent)
-    case inserttext(text: String)
-    case nativesaveack(ack: NativeSaveAckEvent)
-    case examevent(event: NativeExamEvent)
-    case requestdirtysnapshots(requestId: String)
+    case insertText(text: String)
+    case nativeSaveAck(ack: NativeSaveAckEvent)
+    case examEvent(event: NativeExamEvent)
+    case requestDirtySnapshots(requestId: String)
 
     public enum CodingKeys: String, CodingKey {
         case type = "type"
@@ -950,16 +950,16 @@ public enum NativeBridgeHostToWebEvent: Codable, Sendable, Equatable {
             self = .command(event: event)
         case "insertText":
             let text = try container.decode(String.self, forKey: .text)
-            self = .inserttext(text: text)
+            self = .insertText(text: text)
         case "nativeSaveAck":
             let ack = try container.decode(NativeSaveAckEvent.self, forKey: .ack)
-            self = .nativesaveack(ack: ack)
+            self = .nativeSaveAck(ack: ack)
         case "examEvent":
             let event = try container.decode(NativeExamEvent.self, forKey: .event)
-            self = .examevent(event: event)
+            self = .examEvent(event: event)
         case "requestDirtySnapshots":
             let requestId = try container.decode(String.self, forKey: .requestId)
-            self = .requestdirtysnapshots(requestId: requestId)
+            self = .requestDirtySnapshots(requestId: requestId)
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type,
@@ -975,16 +975,16 @@ public enum NativeBridgeHostToWebEvent: Codable, Sendable, Equatable {
         case .command(let event):
             try container.encode("command", forKey: .type)
             try container.encode(event, forKey: .event)
-        case .inserttext(let text):
+        case .insertText(let text):
             try container.encode("insertText", forKey: .type)
             try container.encode(text, forKey: .text)
-        case .nativesaveack(let ack):
+        case .nativeSaveAck(let ack):
             try container.encode("nativeSaveAck", forKey: .type)
             try container.encode(ack, forKey: .ack)
-        case .examevent(let event):
+        case .examEvent(let event):
             try container.encode("examEvent", forKey: .type)
             try container.encode(event, forKey: .event)
-        case .requestdirtysnapshots(let requestId):
+        case .requestDirtySnapshots(let requestId):
             try container.encode("requestDirtySnapshots", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
         }

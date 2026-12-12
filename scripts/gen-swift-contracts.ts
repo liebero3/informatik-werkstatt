@@ -96,8 +96,9 @@ export function canonicalJson(value: unknown): string {
 }
 
 /**
- * Converts a wire literal (e.g. `exam.lock_entered`, `shared_cart`, `hc-dark`)
- * into an idiomatic lowerCamelCase Swift enum case identifier.
+ * Converts a wire literal (e.g. `exam.lock_entered`, `shared_cart`, `getEnvironment`,
+ * `nativeSaveAck`) into an idiomatic lowerCamelCase Swift enum case identifier while
+ * preserving existing camelCase boundaries.
  */
 export function toSwiftCaseName(raw: string): string {
   const parts = raw
@@ -108,11 +109,12 @@ export function toSwiftCaseName(raw: string): string {
   }
   const combined = parts
     .map((segment, index) => {
-      const lower = segment.toLowerCase();
+      const isAllUpper = segment === segment.toUpperCase() && /[A-Z]/.test(segment);
+      const normalized = isAllUpper ? segment.toLowerCase() : segment;
       if (index === 0) {
-        return lower;
+        return normalized.charAt(0).toLowerCase() + normalized.slice(1);
       }
-      return lower.charAt(0).toUpperCase() + lower.slice(1);
+      return normalized.charAt(0).toUpperCase() + normalized.slice(1);
     })
     .join("");
   const escaped = SWIFT_KEYWORDS.has(combined) ? `\`${combined}\`` : combined;

@@ -85,7 +85,7 @@ private final class QrCaptureViewController: UIViewController {
     var onCodeScanned: ((String) -> Void)?
     var onPermissionDenied: (() -> Void)?
 
-    private let captureSession = AVCaptureSession()
+    private let sessionController = CaptureSessionController()
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var hasDeliveredResult = false
     private let metadataDelegate = QrMetadataDelegate()
@@ -97,7 +97,7 @@ private final class QrCaptureViewController: UIViewController {
             Task { @MainActor in
                 guard let self, !self.hasDeliveredResult else { return }
                 self.hasDeliveredResult = true
-                self.captureSession.stopRunning()
+                self.sessionController.stopRunning()
                 self.onCodeScanned?(payload)
             }
         }
@@ -111,9 +111,7 @@ private final class QrCaptureViewController: UIViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        if captureSession.isRunning {
-            captureSession.stopRunning()
-        }
+        sessionController.stopRunning()
     }
 
     private func checkCameraAuthorizationAndStart() {
@@ -138,39 +136,68 @@ private final class QrCaptureViewController: UIViewController {
     }
 
     private func configureAndStartSession() {
-        guard let device = AVCaptureDevice.default(for: .video),
-              let input = try? AVCaptureDeviceInput(device: device),
-              captureSession.canAddInput(input) else {
+        guard let layer = sessionController.configureAndMakePreviewLayer(delegate: metadataDelegate) else {
             onPermissionDenied?()
             return
         }
-
-        captureSession.beginConfiguration()
-        captureSession.addInput(input)
-
-        let metadataOutput = AVCaptureMetadataOutput()
-        if captureSession.canAddOutput(metadataOutput) {
-            captureSession.addOutput(metadataOutput)
-            metadataOutput.setMetadataObjectsDelegate(metadataDelegate, queue: .main)
-            metadataOutput.metadataObjectTypes = [.qr]
-        }
-        captureSession.commitConfiguration()
-
-        let layer = AVCaptureVideoPreviewLayer(session: captureSession)
-        layer.videoGravity = .resizeAspectFill
         layer.frame = view.bounds
         view.layer.addSublayer(layer)
         previewLayer = layer
+        sessionController.startRunning()
+    }
+}
 
-        let session = captureSession
-        DispatchQueue.global(qos: .userInitiated).async {
-            session.startRunning()
+/// Serializes all `AVCaptureSession` start/stop calls on a dedicated queue so
+/// `@MainActor` callers never capture non-`Sendable` `AVCaptureSession` across queues.
+private final class CaptureSessionController: @unchecked Sendable {
+    private let session = AVCaptureSession()
+    private let queue = DispatchQueue(label: "de.oide.ipad.qr-capture")
+
+    @MainActor
+    func configureAndMakePreviewLayer(
+        delegate: AVCaptureMetadataOutputObjectsDelegate
+    ) -> AVCaptureVideoPreviewLayer? {
+        guard let device = AVCaptureDevice.default(for: .video),
+              let input = try? AVCaptureDeviceInput(device: device),
+              session.canAddInput(input) else {
+            return nil
+        }
+
+        session.beginConfiguration()
+        session.addInput(input)
+
+        let metadataOutput = AVCaptureMetadataOutput()
+        if session.canAddOutput(metadataOutput) {
+            session.addOutput(metadataOutput)
+            metadataOutput.setMetadataObjectsDelegate(delegate, queue: .main)
+            metadataOutput.metadataObjectTypes = [.qr]
+        }
+        session.commitConfiguration()
+
+        let layer = AVCaptureVideoPreviewLayer(session: session)
+        layer.videoGravity = .resizeAspectFill
+        return layer
+    }
+
+    func startRunning() {
+        queue.async { [self] in
+            if !self.session.isRunning {
+                self.session.startRunning()
+            }
+        }
+    }
+
+    func stopRunning() {
+        queue.async { [self] in
+            if self.session.isRunning {
+                self.session.stopRunning()
+            }
         }
     }
 }
 
 private final class QrMetadataDelegate: NSObject, AVCaptureMetadataOutputObjectsDelegate, @unchecked Sendable {
-    var onPayload: ((String) -> Void)?
+    var onPayload: (@Sendable (String) -> Void)?
 
     func metadataOutput(
         _ output: AVCaptureMetadataOutput,

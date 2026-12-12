@@ -13,8 +13,9 @@ public protocol OideWebViewBridgeDelegate: AnyObject {
 /// UIKit `WKWebView` subclass implementing:
 /// - Strict `.nonPersistent()` data store isolation when `sharedDevice == true`
 /// - `window.oideNative` (v1) frozen JS bridge injected strictly ONLY on the verified IDE origin
+/// - Fail-closed origin check before every `evaluateJavaScript` dispatch
 /// - Deterministic `UIKeyCommand` responder chain (`⌘S`, `⌘Enter`, `⌘/`, `⌘1`, `⌘2`, `Tab`, etc.)
-/// - Strict `WKNavigationDelegate` allowlist
+/// - Structured `URLComponents` `WKNavigationDelegate` allowlist (immune to prefix/userinfo/traversal bypasses)
 @MainActor
 public final class OideWebView: WKWebView {
     public static let scriptMessageHandlerName = "oideNativeV1"
@@ -43,7 +44,7 @@ public final class OideWebView: WKWebView {
         if enableNativeBridge {
             let script = WKUserScript(
                 source: Self.makeBridgeBootstrapScript(
-                    trustedOrigin: Self.originString(from: configStore.current.serverBaseUrl)
+                    trustedOrigin: Self.normalizedOriginString(from: configStore.current.serverBaseUrl)
                 ),
                 injectionTime: .atDocumentStart,
                 forMainFrameOnly: true
@@ -70,10 +71,15 @@ public final class OideWebView: WKWebView {
         fatalError("init(coder:) is not supported")
     }
 
-    deinit {
-        configuration.userContentController.removeScriptMessageHandler(
-            forName: Self.scriptMessageHandlerName
-        )
+    /// Explicitly unregisters the `WKScriptMessageHandler` on the main actor before
+    /// tearing down this WebView (avoids accessing `@MainActor` state in `nonisolated deinit`).
+    public func tearDownBridge() {
+        if enableNativeBridge {
+            configuration.userContentController.removeScriptMessageHandler(
+                forName: Self.scriptMessageHandlerName
+            )
+        }
+        messageProxy = nil
     }
 
     /// Sets an explicit exam URL allowlist (overrides general managed host suffixes while active).
@@ -81,9 +87,19 @@ public final class OideWebView: WKWebView {
         navigationAllowlistPrefixes = prefixes
     }
 
+    /// Fail-closed check ensuring the WebView is currently displaying the verified IDE origin
+    /// before any host-to-web `evaluateJavaScript` call executes.
+    private var isCurrentlyOnTrustedIdeOrigin: Bool {
+        guard enableNativeBridge,
+              let currentUrl = self.url else {
+            return false
+        }
+        return configStore.current.isTrustedIdeOrigin(currentUrl)
+    }
+
     /// Pushes a typed `NativeBridgeHostToWebEvent` into `window.oideNative`.
     public func dispatchHostEvent(_ event: NativeBridgeHostToWebEvent) {
-        guard enableNativeBridge,
+        guard isCurrentlyOnTrustedIdeOrigin,
               let data = try? JSONEncoder().encode(event),
               let json = String(data: data, encoding: .utf8) else {
             return
@@ -94,11 +110,10 @@ public final class OideWebView: WKWebView {
 
     /// Resolves a pending Promise on `window.oideNative` for `requestId`.
     public func resolveBridgeRequest<T: Encodable>(requestId: String, payload: T) {
-        guard enableNativeBridge,
+        guard isCurrentlyOnTrustedIdeOrigin,
               let payloadData = try? JSONEncoder().encode(payload),
               let payloadJson = String(data: payloadData, encoding: .utf8),
-              let reqIdData = try? JSONEncoder().encode(requestId),
-              let reqIdJson = String(data: reqIdData, encoding: .utf8) else {
+              let reqIdJson = Self.encodeJsonStringLiteral(requestId) else {
             return
         }
         let js = "window.__oideNativeResolve && window.__oideNativeResolve(\(reqIdJson), \(payloadJson));"
@@ -107,9 +122,8 @@ public final class OideWebView: WKWebView {
 
     /// Resolves a void Promise on `window.oideNative` for `requestId`.
     public func resolveBridgeVoidRequest(requestId: String) {
-        guard enableNativeBridge,
-              let reqIdData = try? JSONEncoder().encode(requestId),
-              let reqIdJson = String(data: reqIdData, encoding: .utf8) else {
+        guard isCurrentlyOnTrustedIdeOrigin,
+              let reqIdJson = Self.encodeJsonStringLiteral(requestId) else {
             return
         }
         let js = "window.__oideNativeResolve && window.__oideNativeResolve(\(reqIdJson), undefined);"
@@ -118,11 +132,9 @@ public final class OideWebView: WKWebView {
 
     /// Rejects a pending Promise on `window.oideNative` for `requestId`.
     public func rejectBridgeRequest(requestId: String, message: String) {
-        guard enableNativeBridge,
-              let reqIdData = try? JSONEncoder().encode(requestId),
-              let reqIdJson = String(data: reqIdData, encoding: .utf8),
-              let msgData = try? JSONEncoder().encode(message),
-              let msgJson = String(data: msgData, encoding: .utf8) else {
+        guard isCurrentlyOnTrustedIdeOrigin,
+              let reqIdJson = Self.encodeJsonStringLiteral(requestId),
+              let msgJson = Self.encodeJsonStringLiteral(message) else {
             return
         }
         let js = "window.__oideNativeReject && window.__oideNativeReject(\(reqIdJson), \(msgJson));"
@@ -176,14 +188,29 @@ public final class OideWebView: WKWebView {
         bridgeDelegate?.webView(self, didTriggerKeyCommand: command)
     }
 
-    // MARK: - Bridge Message Decoding & Origin Guard
+    // MARK: - Bridge Message Decoding & Strict Origin Guard
 
     fileprivate func handleScriptMessage(_ message: WKScriptMessage) {
         guard enableNativeBridge,
               message.name == Self.scriptMessageHandlerName,
-              message.frameInfo.isMainFrame,
-              let originUrl = message.frameInfo.request.url,
-              configStore.current.isTrustedIdeOrigin(originUrl) else {
+              message.frameInfo.isMainFrame else {
+            return
+        }
+
+        // Verify BOTH WKSecurityOrigin (protocol, host, normalized default port)
+        // AND frameInfo.request.url strictly match the configured IDE origin.
+        let secOrigin = message.frameInfo.securityOrigin
+        let secPort: Int? = secOrigin.port == 0 ? nil : secOrigin.port
+        guard configStore.current.isTrustedIdeOrigin(
+            scheme: secOrigin.protocol,
+            host: secOrigin.host,
+            port: secPort
+        ) else {
+            return
+        }
+
+        guard let requestUrl = message.frameInfo.request.url,
+              configStore.current.isTrustedIdeOrigin(requestUrl) else {
             return
         }
 
@@ -204,24 +231,90 @@ public final class OideWebView: WKWebView {
         bridgeDelegate?.webView(self, didReceiveBridgeMessage: decoded)
     }
 
-    private static func originString(from url: URL) -> String {
-        let scheme = url.scheme ?? "https"
-        let host = url.host ?? ""
-        if let port = url.port {
+    /// Serializes any Swift string into a safe JSON string literal via `JSONEncoder`
+    /// (zero manual quote/backslash escaping).
+    private static func encodeJsonStringLiteral(_ value: String) -> String? {
+        guard let data = try? JSONEncoder().encode(value) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    /// Returns a normalized browser-compatible `window.location.origin` string
+    /// (omitting default ports `:443` for `https` and `:80` for `http`).
+    public static func normalizedOriginString(from url: URL) -> String {
+        let scheme = (url.scheme ?? "https").lowercased()
+        let host = (url.host ?? "").lowercased()
+        let defaultPort = scheme == "https" ? 443 : 80
+        if let port = url.port, port != defaultPort {
             return "\(scheme)://\(host):\(port)"
         }
         return "\(scheme)://\(host)"
     }
 
+    /// Structured exam URL allowlist matcher immune to prefix spoofing (`host.evil.com`),
+    /// userinfo spoofing (`user@evil.com`), and `..` path traversal.
+    public static func isUrl(
+        _ candidate: URL,
+        matchingAllowedPrefix rawPrefix: String,
+        allowInsecureLocalHttp: Bool
+    ) -> Bool {
+        guard let prefixUrl = URL(string: rawPrefix),
+              let candidateComponents = URLComponents(url: candidate, resolvingAgainstBaseURL: true),
+              let prefixComponents = URLComponents(url: prefixUrl, resolvingAgainstBaseURL: true),
+              candidateComponents.user == nil,
+              candidateComponents.password == nil,
+              prefixComponents.user == nil,
+              prefixComponents.password == nil,
+              let candidateScheme = candidateComponents.scheme?.lowercased(),
+              let prefixScheme = prefixComponents.scheme?.lowercased(),
+              let candidateHost = candidateComponents.host?.lowercased(),
+              let prefixHost = prefixComponents.host?.lowercased(),
+              !candidateHost.isEmpty,
+              !prefixHost.isEmpty else {
+            return false
+        }
+
+        let validScheme = candidateScheme == "https"
+            || (allowInsecureLocalHttp
+                && candidateScheme == "http"
+                && ManagedAppConfig.isAllowedLocalDevHost(candidateHost))
+        guard validScheme, candidateScheme == prefixScheme else {
+            return false
+        }
+
+        guard candidateHost == prefixHost else {
+            return false
+        }
+
+        let defaultPort = candidateScheme == "https" ? 443 : 80
+        let candidatePort = candidateComponents.port ?? defaultPort
+        let prefixPort = prefixComponents.port ?? defaultPort
+        guard candidatePort == prefixPort else {
+            return false
+        }
+
+        let candidatePath = candidate.standardized.path.isEmpty ? "/" : candidate.standardized.path
+        var allowedPath = prefixUrl.standardized.path.isEmpty ? "/" : prefixUrl.standardized.path
+        if allowedPath.count > 1 && allowedPath.hasSuffix("/") {
+            allowedPath.removeLast()
+        }
+
+        if allowedPath == "/" {
+            return true
+        }
+        return candidatePath == allowedPath || candidatePath.hasPrefix(allowedPath + "/")
+    }
+
     /// Generates the frozen `window.oideNative` (v1) bootstrap script matching
     /// `packages/contracts/src/native-bridge.ts` (`OideNativeBridgeV1`).
     private static func makeBridgeBootstrapScript(trustedOrigin: String) -> String {
-        let escapedOrigin = trustedOrigin.replacingOccurrences(of: "\"", with: "\\\"")
+        let originJson = encodeJsonStringLiteral(trustedOrigin) ?? "\"\""
+        let handlerNameJson = encodeJsonStringLiteral(Self.scriptMessageHandlerName) ?? "\"oideNativeV1\""
         return """
         (function() {
-          if (window.location.origin !== "\(escapedOrigin)") { return; }
+          if (window.location.origin !== \(originJson)) { return; }
           if (window.oideNative) { return; }
 
+          var handlerName = \(handlerNameJson);
           var pending = Object.create(null);
           var seq = 0;
           var commandListeners = [];
@@ -231,7 +324,7 @@ public final class OideWebView: WKWebView {
           var dirtyCollector = null;
 
           function post(payload) {
-            window.webkit.messageHandlers.\(Self.scriptMessageHandlerName).postMessage(JSON.stringify(payload));
+            window.webkit.messageHandlers[handlerName].postMessage(JSON.stringify(payload));
           }
 
           function invoke(type, extra) {
@@ -335,11 +428,11 @@ extension OideWebView: WKNavigationDelegate {
             return
         }
 
-        // During an active exam, enforce the strict ticket URL prefix allowlist.
+        // During an active exam, enforce the structured URL allowlist.
         if !navigationAllowlistPrefixes.isEmpty {
-            let urlString = url.absoluteString
+            let allowInsecure = configStore.current.allowInsecureLocalHttp
             let permitted = navigationAllowlistPrefixes.contains { prefix in
-                urlString.hasPrefix(prefix)
+                Self.isUrl(url, matchingAllowedPrefix: prefix, allowInsecureLocalHttp: allowInsecure)
             }
             decisionHandler(permitted ? .allow : .cancel)
             return
@@ -349,7 +442,9 @@ extension OideWebView: WKNavigationDelegate {
     }
 }
 
-/// Prevents `WKUserContentController` retain cycles when registering a script message handler.
+/// Prevents `WKUserContentController` retain cycles while matching Swift 6 `@MainActor`
+/// isolation of `WKScriptMessageHandler`.
+@MainActor
 private final class WeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
     private weak var target: OideWebView?
 
@@ -361,8 +456,6 @@ private final class WeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
         _ userContentController: WKUserContentController,
         didReceive message: WKScriptMessage
     ) {
-        Task { @MainActor in
-            target?.handleScriptMessage(message)
-        }
+        target?.handleScriptMessage(message)
     }
 }

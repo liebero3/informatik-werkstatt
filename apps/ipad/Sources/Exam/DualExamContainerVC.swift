@@ -86,10 +86,6 @@ public final class DualExamContainerVC: UIViewController {
         fatalError("init(coder:) is not supported")
     }
 
-    deinit {
-        countdownTimer?.invalidate()
-    }
-
     public override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
@@ -98,6 +94,21 @@ public final class DualExamContainerVC: UIViewController {
         applyExamAllowlistAndLoad()
         startCountdownTimer()
         lockProvider.delegate = self
+    }
+
+    public override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        if isBeingDismissed {
+            cleanupExamSession()
+        }
+    }
+
+    /// Invalidates the countdown timer and clears exam navigation allowlists cleanly on exit.
+    public func cleanupExamSession() {
+        countdownTimer?.invalidate()
+        countdownTimer = nil
+        ideWebView.setExamNavigationAllowlist([])
+        moodleWebView?.setExamNavigationAllowlist([])
     }
 
     /// Activates the AAC/ASAM exam lock and emits `exam.lock_entered`.
@@ -134,9 +145,7 @@ public final class DualExamContainerVC: UIViewController {
 
     /// Ends the exam lock cleanly after submission and emits `exam.submitted_and_unlocked`.
     public func finishAndUnlock(receipt: NativeExamSubmitReceipt) async {
-        countdownTimer?.invalidate()
-        ideWebView.setExamNavigationAllowlist([])
-        moodleWebView?.setExamNavigationAllowlist([])
+        cleanupExamSession()
         emitExamEvent(kind: .examSubmittedAndUnlocked, part: activePart, detail: "receipt=\(receipt.receipt)")
         await lockProvider.endLock()
         delegate?.dualExamDidSubmitAndUnlock(receipt: receipt)
@@ -353,6 +362,7 @@ public final class DualExamContainerVC: UIViewController {
                 guard let self else { return }
                 self.dismiss(animated: true) {
                     Task { @MainActor in
+                        self.cleanupExamSession()
                         self.emitExamEvent(
                             kind: .examLockInterrupted,
                             part: self.activePart,
@@ -429,7 +439,7 @@ private struct OfflinePinUnlockSheet: View {
                         switch onVerifyPin(enteredPin) {
                         case .validTier1(let bucket):
                             onUnlocked("offline_pin_tier1:bucket=\(bucket)")
-                        case .validTier2(let schoolId, _):
+                        case .validTier2(let schoolId, _, _):
                             onUnlocked("offline_qr_tier2:school=\(schoolId)")
                         case .invalid(let reason):
                             errorMessage = reason
@@ -462,7 +472,7 @@ private struct OfflinePinUnlockSheet: View {
                     onCodeScanned: { payload in
                         showingQrScanner = false
                         switch onVerifyEmergencyQr(payload) {
-                        case .validTier2(let schoolId, _):
+                        case .validTier2(let schoolId, _, _):
                             onUnlocked("offline_qr_tier2:school=\(schoolId)")
                         case .validTier1(let bucket):
                             onUnlocked("offline_pin_tier1:bucket=\(bucket)")
