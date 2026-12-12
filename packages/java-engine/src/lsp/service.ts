@@ -1,0 +1,1940 @@
+/**
+ * Clean-Room Java 21 Language Service (`@oide/java-engine/lsp`).
+ *
+ * Provides:
+ * 1. Speculative Virtual Patching for `.` Member Completion & Lexical Scope Completion
+ * 2. Hover (variables, parameters, fields, methods, classes, NRW stdlib)
+ * 3. Go-to-Definition (single-file & multi-file workspaces)
+ * 4. Signature Help with active parameter tracking
+ * 5. Deterministic Quick Fixes (`J005` String `==`, missing semicolon, Levenshtein typos)
+ * 6. Inlay Hints (parameter names on multi-arg calls, inferred `var` types)
+ *
+ * Zero external dependencies, zero DOM types, zero `node:*` imports.
+ */
+
+import type {
+  CompilationUnitMode,
+  Diagnostic,
+  FileUri,
+  QuickFix,
+  TextSpan,
+} from "../contracts/index.js";
+import {
+  analyzeProgram,
+  substituteTypeParams,
+  type ClassSymbol,
+  type FieldSymbol,
+  type JavaType,
+  type LocalVarSymbol,
+  type MethodSymbol,
+  type ParameterSymbol,
+  type ResolvedSymbol,
+  type SemanticModel,
+  type SourceFileInput,
+} from "../semantics/index.js";
+import {
+  detectJavaCompilationMode,
+  extractDeclaredTypeNames,
+  getNrwStdlibSources,
+  getTurtleStdlibSource,
+  JUNIT_ASSERTIONS_SOURCE,
+} from "../stdlib/index.js";
+import {
+  lexJava,
+  SyntaxKind,
+  SyntaxNode,
+  SyntaxToken,
+  TokenKind,
+  type TokenBuffer,
+} from "../syntax/index.js";
+import type {
+  CompletionItem,
+  CompletionKind,
+  DefinitionKind,
+  DefinitionLocation,
+  HoverResult,
+  InlayHint,
+  LspDocumentOptions,
+  SignatureHelpResult,
+  SignatureInformation,
+  SignatureParameter,
+} from "./types.js";
+
+const SPECULATIVE_PLACEHOLDER = "__oide_comp__";
+
+// ---------------------------------------------------------------------------
+// Didactic German Documentation Catalog (NRW Stdlib, Turtle, Core Builtins)
+// ---------------------------------------------------------------------------
+
+const SYMBOL_DOCS_DE: Readonly<Record<string, string>> = {
+  // NRW Classes
+  "Queue": "NRW-Warteschlange (FIFO: First-In, First-Out). Elemente werden hinten angehängt (`enqueue`) und vorn entnommen (`dequeue`).",
+  "Queue.isEmpty": "Prüft, ob die Warteschlange leer ist.",
+  "Queue.enqueue": "Hängt ein neues Element am hinteren Ende (`tail`) der Warteschlange an.",
+  "Queue.dequeue": "Entfernt das vorderste Element (`head`) der Warteschlange.",
+  "Queue.front": "Liefert das vorderste Element der Warteschlange ohne es zu entfernen (oder `null`, falls leer).",
+
+  "Stack": "NRW-Stapel (LIFO: Last-In, First-Out). Elemente werden oben aufgelegt (`push`) und oben entnommen (`pop`).",
+  "Stack.isEmpty": "Prüft, ob der Stapel leer ist.",
+  "Stack.push": "Legt ein neues Element oben auf den Stapel.",
+  "Stack.pop": "Entfernt das oberste Element vom Stapel.",
+  "Stack.top": "Liefert das oberste Element des Stapels ohne es zu entfernen (oder `null`, falls leer).",
+
+  "List": "NRW-Liste mit aktuellem Zeiger (`current`). Vor dem Zugriff muss `toFirst()` oder `toLast()` aufgerufen werden.",
+  "List.isEmpty": "Prüft, ob die Liste keine Elemente enthält.",
+  "List.hasAccess": "Prüft, ob es ein aktuelles Element (`current != null`) gibt.",
+  "List.next": "Bewegt den `current`-Zeiger zum nächsten Element (oder auf `null` hinter dem Ende).",
+  "List.toFirst": "Setzt den `current`-Zeiger auf das erste Element der Liste.",
+  "List.toLast": "Setzt den `current`-Zeiger auf das letzte Element der Liste.",
+  "List.getContent": "Liefert den Inhalt des aktuellen Elements (oder `null`, wenn `hasAccess() == false`).",
+  "List.setContent": "Ersetzt den Inhalt des aktuellen Elements (falls `hasAccess()` wahr ist).",
+  "List.insert": "Fügt ein Element vor dem aktuellen Element ein (oder als erstes Element in eine leere Liste).",
+  "List.append": "Hängt ein neues Element am Ende der Liste an.",
+  "List.concat": "Hängt alle Elemente einer anderen Liste an diese Liste an und leert die andere Liste.",
+  "List.remove": "Entfernt das aktuelle Element und setzt `current` auf das nachfolgende Element.",
+
+  "BinaryTree": "NRW-Binärbaum mit Inhalt, linkem und rechtem Teilbaum.",
+  "BinaryTree.isEmpty": "Prüft, ob der Binärbaum leer ist.",
+  "BinaryTree.setContent": "Setzt den Inhalt der Wurzel.",
+  "BinaryTree.getContent": "Liefert den Inhalt der Wurzel (oder `null`, falls leer).",
+  "BinaryTree.setLeftTree": "Setzt den linken Teilbaum.",
+  "BinaryTree.setRightTree": "Setzt den rechten Teilbaum.",
+  "BinaryTree.getLeftTree": "Liefert den linken Teilbaum.",
+  "BinaryTree.getRightTree": "Liefert den rechten Teilbaum.",
+
+  "BinarySearchTree": "NRW-Binärer Suchbaum für Elemente, die `ComparableContent` implementieren.",
+  "BinarySearchTree.isEmpty": "Prüft, ob der Suchbaum leer ist.",
+  "BinarySearchTree.insert": "Fügt ein Element sortiert in den binären Suchbaum ein.",
+  "BinarySearchTree.search": "Sucht ein passendes Element im binären Suchbaum (oder liefert `null`).",
+  "BinarySearchTree.remove": "Entfernt das passende Element aus dem binären Suchbaum.",
+  "BinarySearchTree.getContent": "Liefert den Inhalt der Wurzel.",
+  "BinarySearchTree.getLeftTree": "Liefert den linken Teilsuchbaum.",
+  "BinarySearchTree.getRightTree": "Liefert den rechten Teilsuchbaum.",
+
+  "ComparableContent": "NRW-Schnittstelle für vergleichbare Inhalte im `BinarySearchTree` (`isGreater`, `isEqual`, `isLess`).",
+  "Graph": "NRW-Graph bestehend aus Knoten (`Vertex`) und gewichteten Kanten (`Edge`).",
+  "Vertex": "Knoten eines NRW-Graphen mit eindeutiger ID und Markierungsflag.",
+  "Edge": "Ungerichtete gewichtete Kante zwischen zwei Knoten (`Vertex`) in einem NRW-Graphen.",
+
+  // Turtle
+  "Turtle": "Grafik-Schildkröte für die `@oide/stage`-Bühne.",
+  "Turtle.forward": "Bewegt die Turtle um `dist` Pixel vorwärts.",
+  "Turtle.backward": "Bewegt die Turtle um `dist` Pixel rückwärts.",
+  "Turtle.left": "Dreht die Turtle um `deg` Grad nach links.",
+  "Turtle.right": "Dreht die Turtle um `deg` Grad nach rechts.",
+  "Turtle.penUp": "Hebt den Stift an (Bewegungen zeichnen keine Linie).",
+  "Turtle.penDown": "Senkt den Stift ab (Bewegungen zeichnen wieder).",
+  "Turtle.setColor": "Setzt die Stiftfarbe (z. B. `\"#0072B2\"`).",
+  "Turtle.setWidth": "Setzt die Linienbreite in Pixeln.",
+  "Turtle.circle": "Zeichnet einen Kreis mit dem angegebenen Radius.",
+  "Turtle.dot": "Zeichnet einen ausgefüllten Punkt mit dem angegebenen Radius.",
+  "Turtle.home": "Bewegt die Turtle zurück zum Ursprung `(0, 0)` mit Blickrichtung 0°.",
+
+  // Builtins
+  "String.length": "Liefert die Anzahl der Zeichen in der Zeichenkette.",
+  "String.charAt": "Liefert das Zeichen am angegebenen Index (0-basiert).",
+  "String.substring": "Liefert eine Teilzeichenkette ab `beginIndex` (optional bis `endIndex`).",
+  "String.equals": "Vergleicht den Textinhalt zweier Strings zeichenweise (statt `==`!).",
+  "String.indexOf": "Sucht das erste Vorkommen eines Zeichens oder Teilstrings (oder `-1`).",
+  "String.toUpperCase": "Gibt den String in Großbuchstaben zurück.",
+  "String.toLowerCase": "Gibt den String in Kleinbuchstaben zurück.",
+  "String.trim": "Entfernt führende und abschließende Leerzeichen.",
+  "String.contains": "Prüft, ob die angegebene Teilzeichenkette enthalten ist.",
+  "String.startsWith": "Prüft, ob der String mit dem angegebenen Präfix beginnt.",
+  "String.endsWith": "Prüft, ob der String mit dem angegebenen Suffix endet.",
+  "String.isEmpty": "Prüft, ob der String die Länge 0 hat.",
+  "String.compareTo": "Vergleicht zwei Strings lexikografisch (< 0, 0, > 0).",
+  "String.replace": "Ersetzt alle Vorkommen einer Teilzeichenkette durch eine andere.",
+  "String.concat": "Hängt einen weiteren String an.",
+  "System.out.println": "Gibt einen Wert auf der Konsole aus und beginnt eine neue Zeile.",
+  "System.out.print": "Gibt einen Wert auf der Konsole ohne Zeilenumbruch aus.",
+  "IO.println": "Kompakte Konsolenausgabe mit Zeilenumbruch (JEP 512 / EF-Starter).",
+  "IO.print": "Kompakte Konsolenausgabe ohne Zeilenumbruch (JEP 512 / EF-Starter).",
+  "Math.abs": "Liefert den Betrag einer Zahl.",
+  "Math.min": "Liefert den kleineren von zwei Werten.",
+  "Math.max": "Liefert den größeren von zwei Werten.",
+  "Math.sqrt": "Berechnet die Quadratwurzel.",
+  "Math.pow": "Berechnet die Potenz `a^b`.",
+  "Math.round": "Rundet eine Gleitkommazahl auf die nächste ganze Zahl.",
+};
+
+interface BuiltinMemberSpec {
+  readonly name: string;
+  readonly kind: CompletionKind;
+  readonly returnType: string;
+  readonly params: readonly { readonly name: string; readonly type: string }[];
+  readonly docKey?: string;
+}
+
+const STRING_MEMBERS: readonly BuiltinMemberSpec[] = [
+  { name: "length", kind: "method", returnType: "int", params: [], docKey: "String.length" },
+  { name: "charAt", kind: "method", returnType: "char", params: [{ name: "index", type: "int" }], docKey: "String.charAt" },
+  { name: "substring", kind: "method", returnType: "String", params: [{ name: "beginIndex", type: "int" }], docKey: "String.substring" },
+  { name: "substring", kind: "method", returnType: "String", params: [{ name: "beginIndex", type: "int" }, { name: "endIndex", type: "int" }], docKey: "String.substring" },
+  { name: "equals", kind: "method", returnType: "boolean", params: [{ name: "other", type: "Object" }], docKey: "String.equals" },
+  { name: "indexOf", kind: "method", returnType: "int", params: [{ name: "str", type: "String" }], docKey: "String.indexOf" },
+  { name: "toUpperCase", kind: "method", returnType: "String", params: [], docKey: "String.toUpperCase" },
+  { name: "toLowerCase", kind: "method", returnType: "String", params: [], docKey: "String.toLowerCase" },
+  { name: "trim", kind: "method", returnType: "String", params: [], docKey: "String.trim" },
+  { name: "contains", kind: "method", returnType: "boolean", params: [{ name: "str", type: "String" }], docKey: "String.contains" },
+  { name: "startsWith", kind: "method", returnType: "boolean", params: [{ name: "prefix", type: "String" }], docKey: "String.startsWith" },
+  { name: "endsWith", kind: "method", returnType: "boolean", params: [{ name: "suffix", type: "String" }], docKey: "String.endsWith" },
+  { name: "isEmpty", kind: "method", returnType: "boolean", params: [], docKey: "String.isEmpty" },
+  { name: "compareTo", kind: "method", returnType: "int", params: [{ name: "other", type: "String" }], docKey: "String.compareTo" },
+  { name: "replace", kind: "method", returnType: "String", params: [{ name: "target", type: "String" }, { name: "replacement", type: "String" }], docKey: "String.replace" },
+  { name: "concat", kind: "method", returnType: "String", params: [{ name: "str", type: "String" }], docKey: "String.concat" },
+];
+
+const SYSTEM_OUT_MEMBERS: readonly BuiltinMemberSpec[] = [
+  { name: "println", kind: "method", returnType: "void", params: [{ name: "x", type: "Object" }], docKey: "System.out.println" },
+  { name: "println", kind: "method", returnType: "void", params: [], docKey: "System.out.println" },
+  { name: "print", kind: "method", returnType: "void", params: [{ name: "x", type: "Object" }], docKey: "System.out.print" },
+];
+
+const SYSTEM_MEMBERS: readonly BuiltinMemberSpec[] = [
+  { name: "out", kind: "field", returnType: "PrintStream", params: [] },
+];
+
+const IO_MEMBERS: readonly BuiltinMemberSpec[] = [
+  { name: "println", kind: "method", returnType: "void", params: [{ name: "x", type: "Object" }], docKey: "IO.println" },
+  { name: "print", kind: "method", returnType: "void", params: [{ name: "x", type: "Object" }], docKey: "IO.print" },
+];
+
+const MATH_MEMBERS: readonly BuiltinMemberSpec[] = [
+  { name: "abs", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }], docKey: "Math.abs" },
+  { name: "min", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }, { name: "b", type: "double" }], docKey: "Math.min" },
+  { name: "max", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }, { name: "b", type: "double" }], docKey: "Math.max" },
+  { name: "sqrt", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }], docKey: "Math.sqrt" },
+  { name: "pow", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }, { name: "b", type: "double" }], docKey: "Math.pow" },
+  { name: "floor", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }] },
+  { name: "ceil", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }] },
+  { name: "round", kind: "method", returnType: "long", params: [{ name: "a", type: "double" }], docKey: "Math.round" },
+  { name: "sin", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }] },
+  { name: "cos", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }] },
+  { name: "PI", kind: "field", returnType: "double", params: [] },
+  { name: "E", kind: "field", returnType: "double", params: [] },
+];
+
+const INTEGER_MEMBERS: readonly BuiltinMemberSpec[] = [
+  { name: "parseInt", kind: "method", returnType: "int", params: [{ name: "s", type: "String" }] },
+  { name: "toString", kind: "method", returnType: "String", params: [{ name: "i", type: "int" }] },
+  { name: "MAX_VALUE", kind: "field", returnType: "int", params: [] },
+  { name: "MIN_VALUE", kind: "field", returnType: "int", params: [] },
+];
+
+const DOUBLE_MEMBERS: readonly BuiltinMemberSpec[] = [
+  { name: "parseDouble", kind: "method", returnType: "double", params: [{ name: "s", type: "String" }] },
+  { name: "isNaN", kind: "method", returnType: "boolean", params: [{ name: "v", type: "double" }] },
+  { name: "isInfinite", kind: "method", returnType: "boolean", params: [{ name: "v", type: "double" }] },
+];
+
+const OBJECT_MEMBERS: readonly BuiltinMemberSpec[] = [
+  { name: "equals", kind: "method", returnType: "boolean", params: [{ name: "other", type: "Object" }] },
+  { name: "toString", kind: "method", returnType: "String", params: [] },
+];
+
+const JAVA_KEYWORDS: readonly string[] = [
+  "public",
+  "private",
+  "protected",
+  "static",
+  "final",
+  "class",
+  "interface",
+  "extends",
+  "implements",
+  "void",
+  "int",
+  "long",
+  "double",
+  "boolean",
+  "char",
+  "var",
+  "if",
+  "else",
+  "for",
+  "while",
+  "do",
+  "switch",
+  "case",
+  "default",
+  "break",
+  "continue",
+  "return",
+  "new",
+  "this",
+  "super",
+  "true",
+  "false",
+  "null",
+  "instanceof",
+];
+
+// ---------------------------------------------------------------------------
+// Utility Functions (Type Formatting, Levenshtein, CST Traversal)
+// ---------------------------------------------------------------------------
+
+/** Format a `JavaType` including generic type arguments (e.g. `Queue<String>`). */
+export function formatJavaType(t: JavaType): string {
+  switch (t.kind) {
+    case "primitive":
+      return t.name;
+    case "void":
+      return "void";
+    case "null":
+      return "null";
+    case "error":
+      return "<error>";
+    case "array":
+      return `${formatJavaType(t.element)}[]`;
+    case "class": {
+      if (t.typeArgs && t.typeArgs.length > 0) {
+        return `${t.name}<${t.typeArgs.map(formatJavaType).join(", ")}>`;
+      }
+      return t.name;
+    }
+  }
+}
+
+/** Standard Wagner-Fischer Levenshtein edit distance (O(m*n), pure TS). */
+export function levenshteinDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+
+  let prev = new Int32Array(n + 1);
+  let curr = new Int32Array(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    const ca = a.charCodeAt(i - 1);
+    for (let j = 1; j <= n; j++) {
+      const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+      const del = prev[j]! + 1;
+      const ins = curr[j - 1]! + 1;
+      const sub = prev[j - 1]! + cost;
+      curr[j] = del < ins ? (del < sub ? del : sub) : (ins < sub ? ins : sub);
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return prev[n]!;
+}
+
+function isIdentChar(ch: string): boolean {
+  if (ch.length === 0) return false;
+  const c = ch.charCodeAt(0);
+  return (
+    (c >= 0x41 && c <= 0x5a) || // A-Z
+    (c >= 0x61 && c <= 0x7a) || // a-z
+    (c >= 0x30 && c <= 0x39) || // 0-9
+    c === 0x5f || // _
+    c === 0x24 // $
+  );
+}
+
+function scoreCandidate(candidate: string, prefix: string, baseBoost = 0): number {
+  if (prefix.length === 0) return 100 + baseBoost;
+  if (candidate === prefix) return 1000 + baseBoost;
+  if (candidate.startsWith(prefix)) {
+    return 800 - (candidate.length - prefix.length) + baseBoost;
+  }
+  const lowCand = candidate.toLowerCase();
+  const lowPref = prefix.toLowerCase();
+  if (lowCand.startsWith(lowPref)) {
+    return 600 - (candidate.length - prefix.length) + baseBoost;
+  }
+  const subIdx = lowCand.indexOf(lowPref);
+  if (subIdx >= 0) {
+    return 350 - subIdx * 5 - (candidate.length - prefix.length) + baseBoost;
+  }
+  const dist = levenshteinDistance(lowCand, lowPref);
+  const maxDist = Math.max(2, Math.floor(prefix.length / 2));
+  if (dist <= maxDist) {
+    return 150 - dist * 35 + baseBoost;
+  }
+  return -1;
+}
+
+function buildSubstMap(
+  cls: ClassSymbol,
+  typeArgs?: readonly JavaType[],
+): Map<string, JavaType> {
+  const subst = new Map<string, JavaType>();
+  if (typeArgs && cls.typeParams.length > 0) {
+    const count = Math.min(cls.typeParams.length, typeArgs.length);
+    for (let i = 0; i < count; i++) {
+      subst.set(cls.typeParams[i]!.name, typeArgs[i]!);
+    }
+  }
+  return subst;
+}
+
+function formatMethodSignature(
+  name: string,
+  returnType: JavaType,
+  params: readonly ParameterSymbol[],
+  subst?: ReadonlyMap<string, JavaType>,
+): string {
+  const ret = subst ? substituteTypeParams(returnType, subst) : returnType;
+  const paramStr = params
+    .map((p) => {
+      const pt = subst ? substituteTypeParams(p.type, subst) : p.type;
+      return `${formatJavaType(pt)} ${p.name}`;
+    })
+    .join(", ");
+  return `${formatJavaType(ret)} ${name}(${paramStr})`;
+}
+
+function findDeepestTokenAtOffset(root: SyntaxNode, offset: number): SyntaxToken | null {
+  let node: SyntaxNode = root;
+  while (true) {
+    let matchedChild: SyntaxNode | null = null;
+    for (const el of node.allElements()) {
+      if (el instanceof SyntaxToken) {
+        if (offset >= el.span.from && offset <= el.span.to && el.span.to > el.span.from) {
+          return el;
+        }
+      } else {
+        if (offset >= el.fullSpan.from && offset <= el.fullSpan.to) {
+          if (offset >= el.span.from && offset <= el.span.to) {
+            matchedChild = el;
+            break;
+          }
+          if (matchedChild === null) {
+            matchedChild = el;
+          }
+        }
+      }
+    }
+    if (matchedChild === null) return null;
+    node = matchedChild;
+  }
+}
+
+function walkCst(node: SyntaxNode, visitor: (n: SyntaxNode) => void): void {
+  visitor(node);
+  for (const child of node.children()) {
+    walkCst(child, visitor);
+  }
+}
+
+function findEnclosingNode(
+  root: SyntaxNode,
+  offset: number,
+  predicate: (n: SyntaxNode) => boolean,
+): SyntaxNode | null {
+  let best: SyntaxNode | null = null;
+  walkCst(root, (n) => {
+    if (offset >= n.fullSpan.from && offset <= n.fullSpan.to && predicate(n)) {
+      if (
+        best === null ||
+        n.fullSpan.to - n.fullSpan.from <= best.fullSpan.to - best.fullSpan.from
+      ) {
+        best = n;
+      }
+    }
+  });
+  return best;
+}
+
+function findDirectToken(node: SyntaxNode, kind: TokenKind): SyntaxToken | null {
+  for (const tok of node.tokens()) {
+    if (tok.kind === kind) return tok;
+  }
+  return null;
+}
+
+/**
+ * Returns `true` if `offset` lies inside a string literal, char literal,
+ * text block, line comment, block comment, or Javadoc comment.
+ */
+function isOffsetInsideStringOrComment(
+  source: string,
+  buffer: TokenBuffer,
+  offset: number,
+): boolean {
+  const { kinds, starts, ends, length } = buffer;
+  for (let i = 0; i < length; i++) {
+    const start = starts[i]!;
+    if (start > offset) break;
+    const end = ends[i]!;
+    if (offset < start || offset > end) continue;
+    const kind = kinds[i]!;
+
+    if (kind === TokenKind.LineComment) {
+      // Strictly after `//` up to end of line comment
+      if (offset > start && offset <= end) return true;
+    } else if (kind === TokenKind.BlockComment || kind === TokenKind.JavadocComment) {
+      const closed = end - start >= 4 && source.slice(end - 2, end) === "*/";
+      if (offset > start && (closed ? offset < end : offset <= end)) return true;
+    } else if (kind === TokenKind.StringLiteral) {
+      const closed = end - start >= 2 && source[end - 1] === '"';
+      if (offset > start && (closed ? offset < end : offset <= end)) return true;
+    } else if (kind === TokenKind.CharLiteral) {
+      const closed = end - start >= 2 && source[end - 1] === "'";
+      if (offset > start && (closed ? offset < end : offset <= end)) return true;
+    } else if (kind === TokenKind.TextBlockLiteral) {
+      const closed = end - start >= 6 && source.slice(end - 3, end) === '"""';
+      if (offset > start && (closed ? offset < end : offset <= end)) return true;
+    }
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// JavaLanguageService
+// ---------------------------------------------------------------------------
+
+interface CachedAnalysis {
+  readonly cacheKey: string;
+  readonly model: SemanticModel;
+  readonly root: SyntaxNode;
+}
+
+export class JavaLanguageService {
+  private lastCache: CachedAnalysis | null = null;
+
+  private buildWorkspaceFiles(
+    uri: FileUri,
+    source: string,
+    options: LspDocumentOptions = {},
+  ): readonly SourceFileInput[] {
+    const userFiles: SourceFileInput[] = [{ uri, source }];
+    if (options.extraFiles) {
+      for (const extra of options.extraFiles) {
+        if (extra.uri !== uri) {
+          userFiles.push(extra);
+        }
+      }
+    }
+
+    const declaredTypes = extractDeclaredTypeNames(userFiles);
+    const stdlibFiles: SourceFileInput[] = [];
+    if (options.includeNrwStdlib !== false) {
+      stdlibFiles.push(...getNrwStdlibSources(userFiles));
+    }
+    if (options.includeTurtle !== false && !declaredTypes.has("Turtle")) {
+      stdlibFiles.push(getTurtleStdlibSource());
+    }
+    if (options.includeAssertions !== false && !declaredTypes.has("Assertions")) {
+      stdlibFiles.push({
+        uri: "stdlib:///junit/Assertions.java",
+        source: JUNIT_ASSERTIONS_SOURCE,
+      });
+    }
+
+    return [...stdlibFiles, ...userFiles];
+  }
+
+  private resolveCompilationMode(
+    source: string,
+    options: LspDocumentOptions = {},
+  ): CompilationUnitMode {
+    return options.compilationMode ?? detectJavaCompilationMode(source);
+  }
+
+  private analyzeDocument(
+    uri: FileUri,
+    source: string,
+    options: LspDocumentOptions = {},
+    bypassCache = false,
+  ): { readonly model: SemanticModel; readonly root: SyntaxNode } {
+    const compilationMode = this.resolveCompilationMode(source, options);
+    const extraKey = options.extraFiles
+      ? options.extraFiles.map((f) => `${f.uri}:${f.source.length}:${f.source}`).join("|")
+      : "";
+    const cacheKey = `${uri}|${compilationMode}|${options.includeNrwStdlib !== false}|${options.includeTurtle !== false}|${options.includeAssertions !== false}|${source}|${extraKey}`;
+
+    if (!bypassCache && this.lastCache !== null && this.lastCache.cacheKey === cacheKey) {
+      return { model: this.lastCache.model, root: this.lastCache.root };
+    }
+
+    const files = this.buildWorkspaceFiles(uri, source, options);
+    const model = analyzeProgram(files, { compilationMode });
+    const unit = model.files.find((f) => f.uri === uri);
+    const root = unit ? unit.parseResult.root : model.files[model.files.length - 1]!.parseResult.root;
+
+    if (!bypassCache) {
+      this.lastCache = { cacheKey, model, root };
+    }
+    return { model, root };
+  }
+
+  /** Analyze a document and return all user-relevant diagnostics (excluding stdlib files). */
+  getDiagnostics(
+    uri: FileUri,
+    source: string,
+    options: LspDocumentOptions = {},
+  ): readonly Diagnostic[] {
+    const { model } = this.analyzeDocument(uri, source, options);
+    return model.diagnostics.filter((d) => d.uri === uri);
+  }
+
+  // -------------------------------------------------------------------------
+  // 1. Speculative Virtual Patching & Lexical Scope Completion
+  // -------------------------------------------------------------------------
+
+  getCompletions(
+    uri: FileUri,
+    source: string,
+    offset: number,
+    options: LspDocumentOptions = {},
+  ): readonly CompletionItem[] {
+    const clampedOffset = Math.max(0, Math.min(offset, source.length));
+
+    // Lexer-aware guard: never offer completions inside strings, chars, text blocks, or comments
+    const lex = lexJava(source, { uri });
+    if (isOffsetInsideStringOrComment(source, lex.buffer, clampedOffset)) {
+      return [];
+    }
+
+    // Scan backwards over partial identifier prefix
+    let prefixStart = clampedOffset;
+    while (prefixStart > 0 && isIdentChar(source[prefixStart - 1]!)) {
+      prefixStart--;
+    }
+    const prefix = source.slice(prefixStart, clampedOffset);
+
+    // Check if preceded by a dot `.` (ignoring spaces/tabs)
+    let dotSearch = prefixStart - 1;
+    while (dotSearch >= 0 && (source[dotSearch] === " " || source[dotSearch] === "\t")) {
+      dotSearch--;
+    }
+
+    if (dotSearch >= 0 && source[dotSearch] === ".") {
+      return this.getDotCompletions(uri, source, dotSearch, prefixStart, clampedOffset, prefix, options);
+    }
+
+    return this.getLexicalCompletions(uri, source, clampedOffset, prefix, options);
+  }
+
+  private getDotCompletions(
+    uri: FileUri,
+    source: string,
+    dotOffset: number,
+    prefixStart: number,
+    cursorOffset: number,
+    prefix: string,
+    options: LspDocumentOptions,
+  ): readonly CompletionItem[] {
+    // Virtually patch `recv.<prefix>` -> `recv.__oide_comp__;` (without mutating user source)
+    const afterCursor = source.slice(cursorOffset);
+    const trimmedAfter = afterCursor.trimStart();
+    const needsSemicolon =
+      trimmedAfter.length === 0 ||
+      trimmedAfter.startsWith("}") ||
+      trimmedAfter.startsWith("//") ||
+      trimmedAfter.startsWith("/*") ||
+      /^[A-Za-z_]/.test(trimmedAfter);
+    const needsLineBreakCheck = afterCursor.indexOf("\n");
+    const sameLineRest =
+      needsLineBreakCheck >= 0 ? afterCursor.slice(0, needsLineBreakCheck).trim() : trimmedAfter;
+    const appendSemi = sameLineRest.length === 0 && needsSemicolon;
+
+    const patchedSource =
+      source.slice(0, prefixStart) +
+      SPECULATIVE_PLACEHOLDER +
+      (appendSemi ? ";" : "") +
+      afterCursor;
+
+    const { model, root } = this.analyzeDocument(uri, patchedSource, options, true);
+
+    // Find the MemberAccessExpr whose member token is SPECULATIVE_PLACEHOLDER
+    let targetMemberExpr: SyntaxNode | null = null;
+    walkCst(root, (n) => {
+      if (n.kind === SyntaxKind.MemberAccessExpr) {
+        const memberTok = findDirectToken(n, TokenKind.Identifier);
+        if (memberTok !== null && memberTok.text === SPECULATIVE_PLACEHOLDER) {
+          targetMemberExpr = n;
+        }
+      }
+    });
+
+    if (targetMemberExpr === null) {
+      // Fallback: find MemberAccessExpr whose dot is closest to dotOffset
+      walkCst(root, (n) => {
+        if (n.kind === SyntaxKind.MemberAccessExpr) {
+          const dotTok = findDirectToken(n, TokenKind.Dot);
+          if (dotTok !== null && Math.abs(dotTok.span.from - dotOffset) <= 2) {
+            targetMemberExpr = n;
+          }
+        }
+      });
+    }
+
+    if (targetMemberExpr === null) {
+      return [];
+    }
+
+    const recvNode = (targetMemberExpr as SyntaxNode).children()[0];
+    if (!recvNode) return [];
+
+    const recvKey = model.nodeKey(uri, recvNode.id);
+    const recvType = model.exprTypes.get(recvKey);
+    const recvSym = model.resolvedSymbols.get(recvKey);
+
+    const rawItems: CompletionItem[] = [];
+    const seen = new Set<string>();
+
+    const addItem = (
+      label: string,
+      kind: CompletionKind,
+      detail: string,
+      insertText: string,
+      docKey?: string,
+      boost = 0,
+    ) => {
+      const dedupeKey = `${kind}:${label}:${detail}`;
+      if (seen.has(dedupeKey)) return;
+      const score = scoreCandidate(label, prefix, boost);
+      if (score < 0) return;
+      seen.add(dedupeKey);
+      const doc = docKey ? SYMBOL_DOCS_DE[docKey] : undefined;
+      rawItems.push({
+        label,
+        kind,
+        detail,
+        insertText,
+        ...(doc !== undefined ? { documentationDe: doc } : {}),
+        score,
+      });
+    };
+
+    const addBuiltinSpecs = (specs: readonly BuiltinMemberSpec[]) => {
+      for (const spec of specs) {
+        const paramStr = spec.params.map((p) => `${p.type} ${p.name}`).join(", ");
+        const detail =
+          spec.kind === "method"
+            ? `${spec.returnType} ${spec.name}(${paramStr})`
+            : `${spec.returnType} ${spec.name}`;
+        const insertText =
+          spec.kind === "method"
+            ? spec.params.length === 0
+              ? `${spec.name}()`
+              : `${spec.name}(`
+            : spec.name;
+        addItem(spec.name, spec.kind, detail, insertText, spec.docKey, 20);
+      }
+    };
+
+    // Builtin static/special receivers
+    if (recvSym?.kind === "system_out") {
+      addBuiltinSpecs(SYSTEM_OUT_MEMBERS);
+      return sortCompletions(rawItems);
+    }
+    if (recvSym?.kind === "builtin_class") {
+      switch (recvSym.className) {
+        case "System":
+          addBuiltinSpecs(SYSTEM_MEMBERS);
+          break;
+        case "IO":
+          addBuiltinSpecs(IO_MEMBERS);
+          break;
+        case "Math":
+          addBuiltinSpecs(MATH_MEMBERS);
+          break;
+        case "Integer":
+          addBuiltinSpecs(INTEGER_MEMBERS);
+          break;
+        case "Double":
+          addBuiltinSpecs(DOUBLE_MEMBERS);
+          break;
+        case "String":
+          addItem("valueOf", "method", "String valueOf(Object obj)", "valueOf(", undefined, 20);
+          break;
+        default:
+          break;
+      }
+      return sortCompletions(rawItems);
+    }
+
+    // Static member access on a user/stdlib class (e.g. `Assertions.` or `MyClass.`)
+    if (recvSym?.kind === "class_ref") {
+      const cls = model.classes.get(recvSym.className);
+      if (cls) {
+        this.collectClassMembers(model, cls, undefined, true, addItem);
+      }
+      return sortCompletions(rawItems);
+    }
+
+    // Array receiver -> `.length`
+    if (recvType?.kind === "array") {
+      addItem("length", "field", "int length", "length", undefined, 30);
+      return sortCompletions(rawItems);
+    }
+
+    // Instance member access on a class type
+    if (recvType?.kind === "class") {
+      if (recvType.name === "String") {
+        addBuiltinSpecs(STRING_MEMBERS);
+        return sortCompletions(rawItems);
+      }
+      if (recvType.name === "Object") {
+        addBuiltinSpecs(OBJECT_MEMBERS);
+        return sortCompletions(rawItems);
+      }
+      const cls = model.classes.get(recvType.name);
+      if (cls) {
+        const subst = buildSubstMap(cls, recvType.typeArgs);
+        this.collectClassMembers(model, cls, subst, false, addItem);
+      }
+      // Always include Object methods as fallback
+      addBuiltinSpecs(OBJECT_MEMBERS);
+    }
+
+    return sortCompletions(rawItems);
+  }
+
+  private collectClassMembers(
+    model: SemanticModel,
+    cls: ClassSymbol,
+    subst: ReadonlyMap<string, JavaType> | undefined,
+    staticOnly: boolean,
+    addItem: (
+      label: string,
+      kind: CompletionKind,
+      detail: string,
+      insertText: string,
+      docKey?: string,
+      boost?: number,
+    ) => void,
+  ): void {
+    const visited = new Set<string>();
+    const queue: ClassSymbol[] = [cls];
+    const seenMethodKeys = new Set<string>();
+
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      if (visited.has(cur.name)) continue;
+      visited.add(cur.name);
+
+      const isDirect = cur.name === cls.name;
+      const boost = isDirect ? 30 : 10;
+
+      for (const field of cur.fields.values()) {
+        if (staticOnly !== field.isStatic) continue;
+        const ft = subst ? substituteTypeParams(field.type, subst) : field.type;
+        addItem(
+          field.name,
+          "field",
+          `${formatJavaType(ft)} ${field.name}`,
+          field.name,
+          `${cur.name}.${field.name}`,
+          boost,
+        );
+      }
+
+      for (const method of cur.methods) {
+        if (staticOnly !== method.isStatic) continue;
+        const sig = formatMethodSignature(method.name, method.returnType, method.params, subst);
+        const key = `${method.name}(${method.params.map((p) => formatJavaType(p.type)).join(",")})`;
+        if (seenMethodKeys.has(key)) continue;
+        seenMethodKeys.add(key);
+
+        const insertText = method.params.length === 0 ? `${method.name}()` : `${method.name}(`;
+        addItem(
+          method.name,
+          "method",
+          sig,
+          insertText,
+          `${cur.name}.${method.name}`,
+          boost + 5,
+        );
+      }
+
+      if (cur.superClassName) {
+        const sup = model.classes.get(cur.superClassName);
+        if (sup) queue.push(sup);
+      }
+      for (const ifaceName of cur.interfaceNames) {
+        const iface = model.classes.get(ifaceName);
+        if (iface) queue.push(iface);
+      }
+    }
+  }
+
+  private getLexicalCompletions(
+    uri: FileUri,
+    source: string,
+    offset: number,
+    prefix: string,
+    options: LspDocumentOptions,
+  ): readonly CompletionItem[] {
+    const { model, root } = this.analyzeDocument(uri, source, options);
+
+    const rawItems: CompletionItem[] = [];
+    const seen = new Set<string>();
+
+    const addItem = (
+      label: string,
+      kind: CompletionKind,
+      detail: string,
+      insertText: string,
+      docKey?: string,
+      boost = 0,
+    ) => {
+      const dedupeKey = `${kind}:${label}`;
+      if (seen.has(dedupeKey)) return;
+      const score = scoreCandidate(label, prefix, boost);
+      if (score < 0) return;
+      seen.add(dedupeKey);
+      const doc = docKey ? SYMBOL_DOCS_DE[docKey] : undefined;
+      rawItems.push({
+        label,
+        kind,
+        detail,
+        insertText,
+        ...(doc !== undefined ? { documentationDe: doc } : {}),
+        score,
+      });
+    };
+
+    // 1. Collect local variables & parameters in enclosing method/constructor before offset
+    const enclosingMethod = findEnclosingNode(
+      root,
+      offset,
+      (n) => n.kind === SyntaxKind.MethodDecl || n.kind === SyntaxKind.ConstructorDecl,
+    );
+    if (enclosingMethod !== null) {
+      // Parameters
+      for (const child of enclosingMethod.children()) {
+        if (child.kind === SyntaxKind.ParameterList) {
+          for (const param of child.children()) {
+            if (param.kind !== SyntaxKind.Parameter) continue;
+            const nameTok = findDirectToken(param, TokenKind.Identifier);
+            const sym = model.resolvedSymbols.get(model.nodeKey(uri, param.id));
+            if (nameTok) {
+              const typeStr =
+                sym?.kind === "local" ? formatJavaType(sym.symbol.type) : "Object";
+              addItem(nameTok.text, "variable", `${typeStr} ${nameTok.text}`, nameTok.text, undefined, 60);
+            }
+          }
+        }
+      }
+
+      // Local variable declarations before offset
+      walkCst(enclosingMethod, (n) => {
+        if (n.kind === SyntaxKind.VariableDeclarator && n.span.from <= offset) {
+          const nameTok = findDirectToken(n, TokenKind.Identifier);
+          if (!nameTok) return;
+          const sym = model.resolvedSymbols.get(model.nodeKey(uri, n.id));
+          const typeStr =
+            sym?.kind === "local" ? formatJavaType(sym.symbol.type) : "var";
+          addItem(nameTok.text, "variable", `${typeStr} ${nameTok.text}`, nameTok.text, undefined, 55);
+        }
+      });
+    }
+
+    // 2. Enclosing class fields & methods
+    const enclosingClassNode = findEnclosingNode(
+      root,
+      offset,
+      (n) => n.kind === SyntaxKind.ClassDecl || n.kind === SyntaxKind.InterfaceDecl,
+    );
+    if (enclosingClassNode !== null) {
+      const classNameTok = findDirectToken(enclosingClassNode, TokenKind.Identifier);
+      const cls = classNameTok ? model.classes.get(classNameTok.text) : undefined;
+      if (cls) {
+        this.collectClassMembers(model, cls, undefined, false, addItem);
+        this.collectClassMembers(model, cls, undefined, true, addItem);
+      }
+    }
+
+    // 3. Visible classes (user + NRW stdlib + Turtle + builtins)
+    for (const cls of model.classes.values()) {
+      if (cls.isCompactImplicit) continue;
+      const typeParamSuffix =
+        cls.typeParams.length > 0
+          ? `<${cls.typeParams.map((tp) => tp.name).join(", ")}>`
+          : "";
+      addItem(
+        cls.name,
+        "class",
+        `${cls.isInterface ? "interface" : "class"} ${cls.name}${typeParamSuffix}`,
+        cls.name,
+        cls.name,
+        25,
+      );
+    }
+
+    for (const builtinClass of ["String", "System", "Math", "IO", "Integer", "Double", "Object"]) {
+      addItem(builtinClass, "class", `class ${builtinClass}`, builtinClass, builtinClass, 20);
+    }
+
+    // 4. Java keywords
+    for (const kw of JAVA_KEYWORDS) {
+      addItem(kw, "keyword", "Schlüsselwort", kw, undefined, 0);
+    }
+
+    return sortCompletions(rawItems);
+  }
+
+  // -------------------------------------------------------------------------
+  // 2. Hover
+  // -------------------------------------------------------------------------
+
+  getHover(
+    uri: FileUri,
+    source: string,
+    offset: number,
+    options: LspDocumentOptions = {},
+  ): HoverResult | null {
+    const { model, root } = this.analyzeDocument(uri, source, options);
+    const token = findDeepestTokenAtOffset(root, offset);
+    if (token === null || token.kind !== TokenKind.Identifier) {
+      return null;
+    }
+
+    const parent = token.parent;
+    const grandParent = parent.parent;
+
+    // 1. Check CallExpr if hovering over method name in `recv.foo(...)` or `foo(...)`
+    const callNode =
+      parent.kind === SyntaxKind.CallExpr
+        ? parent
+        : grandParent?.kind === SyntaxKind.CallExpr && parent.kind === SyntaxKind.MemberAccessExpr
+          ? grandParent
+          : grandParent?.kind === SyntaxKind.CallExpr && parent.kind === SyntaxKind.IdentifierExpr
+            ? grandParent
+            : null;
+
+    if (callNode !== null) {
+      const sym = model.resolvedSymbols.get(model.nodeKey(uri, callNode.id));
+      const callType = model.exprTypes.get(model.nodeKey(uri, callNode.id));
+      if (sym?.kind === "method") {
+        // Compute generic substitution if called on a parameterized receiver
+        let subst: ReadonlyMap<string, JavaType> | undefined;
+        if (parent.kind === SyntaxKind.MemberAccessExpr) {
+          const recv = parent.children()[0];
+          if (recv) {
+            const rt = model.exprTypes.get(model.nodeKey(uri, recv.id));
+            if (rt?.kind === "class") {
+              const cls = model.classes.get(rt.name);
+              if (cls) subst = buildSubstMap(cls, rt.typeArgs);
+            }
+          }
+        }
+        const sig = formatMethodSignature(sym.symbol.name, sym.symbol.returnType, sym.symbol.params, subst);
+        const retType = callType
+          ? formatJavaType(callType)
+          : formatJavaType(subst ? substituteTypeParams(sym.symbol.returnType, subst) : sym.symbol.returnType);
+        const doc = SYMBOL_DOCS_DE[`${sym.symbol.className}.${sym.symbol.name}`];
+        return {
+          span: token.span,
+          signature: `${sym.symbol.className}.${sig}`,
+          typeName: retType,
+          ...(doc !== undefined ? { documentationDe: doc } : {}),
+        };
+      }
+      if (sym?.kind === "builtin_call") {
+        const retType = formatJavaType(sym.returnType);
+        const argsStr = sym.argTypes.map(formatJavaType).join(", ");
+        const doc = SYMBOL_DOCS_DE[sym.builtin] ?? SYMBOL_DOCS_DE[sym.builtin.replace(/\d+$/, "")];
+        return {
+          span: token.span,
+          signature: `${retType} ${sym.builtin}(${argsStr})`,
+          typeName: retType,
+          ...(doc !== undefined ? { documentationDe: doc } : {}),
+        };
+      }
+    }
+
+    // 2. Check resolved symbol on parent node (IdentifierExpr, MemberAccessExpr, VariableDeclarator, etc.)
+    const sym = model.resolvedSymbols.get(model.nodeKey(uri, parent.id));
+    if (sym !== undefined) {
+      return this.hoverFromResolvedSymbol(model, sym, token.span);
+    }
+
+    // 3. Check TypeReference (class name)
+    if (parent.kind === SyntaxKind.TypeReference) {
+      const cls = model.classes.get(token.text);
+      if (cls) {
+        const tp =
+          cls.typeParams.length > 0
+            ? `<${cls.typeParams.map((t) => t.name).join(", ")}>`
+            : "";
+        const doc = SYMBOL_DOCS_DE[cls.name];
+        return {
+          span: token.span,
+          signature: `${cls.isInterface ? "interface" : "class"} ${cls.name}${tp}`,
+          typeName: cls.name,
+          ...(doc !== undefined ? { documentationDe: doc } : {}),
+        };
+      }
+      if (token.text === "String" || token.text === "Object") {
+        return {
+          span: token.span,
+          signature: `class ${token.text}`,
+          typeName: token.text,
+        };
+      }
+    }
+
+    // 4. Check Declaration sites (ClassDecl, MethodDecl, FieldDecl, Parameter, VariableDeclarator)
+    if (parent.kind === SyntaxKind.ClassDecl || parent.kind === SyntaxKind.InterfaceDecl) {
+      const cls = model.classes.get(token.text);
+      if (cls) {
+        const doc = SYMBOL_DOCS_DE[cls.name];
+        return {
+          span: token.span,
+          signature: `${cls.isInterface ? "interface" : "class"} ${cls.name}`,
+          typeName: cls.name,
+          ...(doc !== undefined ? { documentationDe: doc } : {}),
+        };
+      }
+    }
+
+    if (parent.kind === SyntaxKind.MethodDecl) {
+      for (const cls of model.classes.values()) {
+        for (const m of cls.methods) {
+          if (m.uri === uri && m.nodeId === parent.id) {
+            return {
+              span: token.span,
+              signature: formatMethodSignature(m.name, m.returnType, m.params),
+              typeName: formatJavaType(m.returnType),
+            };
+          }
+        }
+      }
+    }
+
+    if (parent.kind === SyntaxKind.Parameter) {
+      for (const cls of model.classes.values()) {
+        for (const m of cls.methods) {
+          if (m.uri !== uri) continue;
+          for (const p of m.params) {
+            if (p.span.from <= token.span.from && token.span.to <= p.span.to && p.name === token.text) {
+              const tn = formatJavaType(p.type);
+              return {
+                span: token.span,
+                signature: `(Parameter) ${tn} ${p.name}`,
+                typeName: tn,
+              };
+            }
+          }
+        }
+        for (const c of cls.constructors) {
+          if (c.uri !== uri) continue;
+          for (const p of c.params) {
+            if (p.span.from <= token.span.from && token.span.to <= p.span.to && p.name === token.text) {
+              const tn = formatJavaType(p.type);
+              return {
+                span: token.span,
+                signature: `(Parameter) ${tn} ${p.name}`,
+                typeName: tn,
+              };
+            }
+          }
+        }
+      }
+    }
+
+    if (parent.kind === SyntaxKind.VariableDeclarator) {
+      // Could be a FieldDecl's declarator
+      for (const cls of model.classes.values()) {
+        for (const f of cls.fields.values()) {
+          if (f.uri === uri && f.name === token.text && f.span.from <= token.span.from && token.span.to <= f.span.to) {
+            const tn = formatJavaType(f.type);
+            return {
+              span: token.span,
+              signature: `(Attribut) ${tn} ${f.className}.${f.name}`,
+              typeName: tn,
+            };
+          }
+        }
+      }
+    }
+
+    // Fallback: expression type on parent
+    const exprType = model.exprTypes.get(model.nodeKey(uri, parent.id));
+    if (exprType !== undefined && exprType.kind !== "error") {
+      const tn = formatJavaType(exprType);
+      return {
+        span: token.span,
+        signature: `${tn} ${token.text}`,
+        typeName: tn,
+      };
+    }
+
+    return null;
+  }
+
+  private hoverFromResolvedSymbol(
+    model: SemanticModel,
+    sym: ResolvedSymbol,
+    span: TextSpan,
+  ): HoverResult | null {
+    switch (sym.kind) {
+      case "local": {
+        const tn = formatJavaType(sym.symbol.type);
+        const mod = sym.symbol.isFinal ? "final " : "";
+        return {
+          span,
+          signature: `${mod}${tn} ${sym.symbol.name}`,
+          typeName: tn,
+        };
+      }
+      case "field": {
+        const tn = formatJavaType(sym.symbol.type);
+        const doc = SYMBOL_DOCS_DE[`${sym.symbol.className}.${sym.symbol.name}`];
+        return {
+          span,
+          signature: `${sym.symbol.isStatic ? "static " : ""}${tn} ${sym.symbol.className}.${sym.symbol.name}`,
+          typeName: tn,
+          ...(doc !== undefined ? { documentationDe: doc } : {}),
+        };
+      }
+      case "method": {
+        const doc = SYMBOL_DOCS_DE[`${sym.symbol.className}.${sym.symbol.name}`];
+        return {
+          span,
+          signature: `${sym.symbol.className}.${formatMethodSignature(sym.symbol.name, sym.symbol.returnType, sym.symbol.params)}`,
+          typeName: formatJavaType(sym.symbol.returnType),
+          ...(doc !== undefined ? { documentationDe: doc } : {}),
+        };
+      }
+      case "class_ref": {
+        const cls = model.classes.get(sym.className);
+        const doc = SYMBOL_DOCS_DE[sym.className];
+        return {
+          span,
+          signature: `${cls?.isInterface ? "interface" : "class"} ${sym.className}`,
+          typeName: sym.className,
+          ...(doc !== undefined ? { documentationDe: doc } : {}),
+        };
+      }
+      case "builtin_class": {
+        const doc = SYMBOL_DOCS_DE[sym.className];
+        return {
+          span,
+          signature: `class ${sym.className}`,
+          typeName: sym.className,
+          ...(doc !== undefined ? { documentationDe: doc } : {}),
+        };
+      }
+      case "system_out":
+        return {
+          span,
+          signature: "PrintStream System.out",
+          typeName: "PrintStream",
+          documentationDe: "Standard-Konsolenausgabe (`println`, `print`).",
+        };
+      case "array_length":
+        return {
+          span,
+          signature: "final int length",
+          typeName: "int",
+          documentationDe: "Länge (Anzahl der Elemente) des Arrays.",
+        };
+      case "static_const": {
+        const tn = formatJavaType(sym.type);
+        return {
+          span,
+          signature: `static final ${tn} ${sym.name} = ${String(sym.value)}`,
+          typeName: tn,
+        };
+      }
+      default:
+        return null;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 3. Go-to-Definition
+  // -------------------------------------------------------------------------
+
+  getDefinition(
+    uri: FileUri,
+    source: string,
+    offset: number,
+    options: LspDocumentOptions = {},
+  ): DefinitionLocation | null {
+    const { model, root } = this.analyzeDocument(uri, source, options);
+    const token = findDeepestTokenAtOffset(root, offset);
+    if (token === null || token.kind !== TokenKind.Identifier) {
+      return null;
+    }
+
+    const parent = token.parent;
+    const grandParent = parent.parent;
+
+    // 1. CallExpr -> MethodSymbol or Constructor
+    const callNode =
+      parent.kind === SyntaxKind.CallExpr
+        ? parent
+        : grandParent?.kind === SyntaxKind.CallExpr &&
+            (parent.kind === SyntaxKind.MemberAccessExpr || parent.kind === SyntaxKind.IdentifierExpr)
+          ? grandParent
+          : null;
+
+    if (callNode !== null) {
+      const sym = model.resolvedSymbols.get(model.nodeKey(uri, callNode.id));
+      if (sym?.kind === "method") {
+        return {
+          uri: sym.symbol.uri,
+          span: sym.symbol.span,
+          name: sym.symbol.name,
+          kind: "method",
+        };
+      }
+    }
+
+    // 2. NewExpr -> ConstructorSymbol (or ClassSymbol if synthetic)
+    const newNode =
+      parent.kind === SyntaxKind.NewExpr
+        ? parent
+        : grandParent?.kind === SyntaxKind.NewExpr && parent.kind === SyntaxKind.TypeReference
+          ? grandParent
+          : null;
+    if (newNode !== null) {
+      const sym = model.resolvedSymbols.get(model.nodeKey(uri, newNode.id));
+      if (sym?.kind === "constructor" && !sym.symbol.isSynthetic) {
+        return {
+          uri: sym.symbol.uri,
+          span: sym.symbol.span,
+          name: sym.symbol.className,
+          kind: "constructor",
+        };
+      }
+    }
+
+    // 3. Direct resolved symbol on parent
+    const sym = model.resolvedSymbols.get(model.nodeKey(uri, parent.id));
+    if (sym !== undefined) {
+      switch (sym.kind) {
+        case "local": {
+          const kind = this.isParameterSpan(model, uri, sym.symbol) ? "parameter" : "local";
+          return {
+            uri,
+            span: sym.symbol.span,
+            name: sym.symbol.name,
+            kind,
+          };
+        }
+        case "field":
+          return {
+            uri: sym.symbol.uri,
+            span: sym.symbol.span,
+            name: sym.symbol.name,
+            kind: "field",
+          };
+        case "method":
+          return {
+            uri: sym.symbol.uri,
+            span: sym.symbol.span,
+            name: sym.symbol.name,
+            kind: "method",
+          };
+        case "constructor":
+          return {
+            uri: sym.symbol.uri,
+            span: sym.symbol.span,
+            name: sym.symbol.className,
+            kind: "constructor",
+          };
+        case "class_ref": {
+          const cls = model.classes.get(sym.className);
+          if (cls) {
+            return {
+              uri: cls.uri,
+              span: cls.span,
+              name: cls.name,
+              kind: "class",
+            };
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+
+    // 4. TypeReference -> ClassSymbol
+    if (parent.kind === SyntaxKind.TypeReference) {
+      const cls = model.classes.get(token.text);
+      if (cls) {
+        return {
+          uri: cls.uri,
+          span: cls.span,
+          name: cls.name,
+          kind: "class",
+        };
+      }
+    }
+
+    return null;
+  }
+
+  private isParameterSpan(
+    model: SemanticModel,
+    uri: FileUri,
+    localSym: LocalVarSymbol,
+  ): boolean {
+    for (const cls of model.classes.values()) {
+      for (const m of cls.methods) {
+        if (m.uri !== uri) continue;
+        for (const p of m.params) {
+          if (p.name === localSym.name && p.span.from === localSym.span.from) {
+            return true;
+          }
+        }
+      }
+      for (const c of cls.constructors) {
+        if (c.uri !== uri) continue;
+        for (const p of c.params) {
+          if (p.name === localSym.name && p.span.from === localSym.span.from) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  // -------------------------------------------------------------------------
+  // 4. Signature Help
+  // -------------------------------------------------------------------------
+
+  getSignatureHelp(
+    uri: FileUri,
+    source: string,
+    offset: number,
+    options: LspDocumentOptions = {},
+  ): SignatureHelpResult | null {
+    const clampedOffset = Math.max(0, Math.min(offset, source.length));
+
+    // Lexer-aware scan backwards from cursor to find enclosing `(` and count top-level commas.
+    // Comments (`/* , */`, `// ,`) and string/char/textblock literals (`"a, b"`) are atomic
+    // lexer tokens and are therefore never miscounted as delimiters or commas.
+    const lex = lexJava(source, { uri });
+    const { kinds, starts, ends, length } = lex.buffer;
+
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    let braceDepth = 0;
+    let activeParameter = 0;
+    let openParenOffset = -1;
+    let openParenTokIdx = -1;
+
+    for (let i = length - 1; i >= 0; i--) {
+      const start = starts[i]!;
+      const end = ends[i]!;
+      if (start >= clampedOffset) continue;
+      // If a token spans across `clampedOffset` (e.g. cursor inside `"a, |b"`), skip it cleanly
+      if (end > clampedOffset) continue;
+
+      const kind = kinds[i]!;
+      if (kind === TokenKind.RParen) {
+        parenDepth++;
+      } else if (kind === TokenKind.RBracket) {
+        bracketDepth++;
+      } else if (kind === TokenKind.RBrace) {
+        braceDepth++;
+      } else if (kind === TokenKind.LParen) {
+        if (parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+          openParenOffset = start;
+          openParenTokIdx = i;
+          break;
+        }
+        if (parenDepth > 0) parenDepth--;
+      } else if (kind === TokenKind.LBracket) {
+        if (bracketDepth > 0) bracketDepth--;
+      } else if (kind === TokenKind.LBrace) {
+        if (braceDepth > 0) braceDepth--;
+        else break; // Left block scope without finding open paren
+      } else if (kind === TokenKind.Comma && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+        activeParameter++;
+      } else if (kind === TokenKind.Semicolon && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+        break;
+      }
+    }
+
+    if (openParenOffset < 0 || openParenTokIdx < 0) return null;
+
+    // Check if the enclosing `(` already has a matching `)` in the token stream;
+    // only virtually close unclosed calls (never inject `);` inside an existing string/call!).
+    let hasMatchingClose = false;
+    let fwdDepth = 0;
+    for (let i = openParenTokIdx + 1; i < length; i++) {
+      const kind = kinds[i]!;
+      if (kind === TokenKind.LParen) fwdDepth++;
+      else if (kind === TokenKind.RParen) {
+        if (fwdDepth === 0) {
+          hasMatchingClose = true;
+          break;
+        }
+        fwdDepth--;
+      } else if (
+        (kind === TokenKind.Semicolon || kind === TokenKind.RBrace) &&
+        fwdDepth === 0
+      ) {
+        break;
+      }
+    }
+
+    const patched = hasMatchingClose
+      ? source
+      : `${source.slice(0, clampedOffset)});${source.slice(clampedOffset)}`;
+
+    const { model, root } = this.analyzeDocument(uri, patched, options, !hasMatchingClose);
+
+    // Locate the CallExpr or NewExpr whose ArgumentList starts at openParenOffset
+    let callOrNew: SyntaxNode | null = null;
+    walkCst(root, (n) => {
+      if (n.kind === SyntaxKind.CallExpr || n.kind === SyntaxKind.NewExpr) {
+        for (const ch of n.children()) {
+          if (ch.kind === SyntaxKind.ArgumentList && ch.span.from === openParenOffset) {
+            callOrNew = n;
+          }
+        }
+      }
+    });
+
+    if (callOrNew === null) return null;
+    const node = callOrNew as SyntaxNode;
+
+    const signatures: SignatureInformation[] = [];
+
+    if (node.kind === SyntaxKind.NewExpr) {
+      const typeRef = node.children().find((c) => c.kind === SyntaxKind.TypeReference);
+      const className = typeRef ? findDirectToken(typeRef, TokenKind.Identifier)?.text : undefined;
+      const cls = className ? model.classes.get(className) : undefined;
+      if (cls) {
+        for (const ctor of cls.constructors) {
+          const params: SignatureParameter[] = ctor.params.map((p) => {
+            const tn = formatJavaType(p.type);
+            return { label: `${tn} ${p.name}`, name: p.name, typeName: tn };
+          });
+          signatures.push({
+            label: `${cls.name}(${params.map((p) => p.label).join(", ")})`,
+            parameters: params,
+          });
+        }
+      }
+    } else {
+      // CallExpr
+      const callee = node.children()[0];
+      if (!callee) return null;
+
+      if (callee.kind === SyntaxKind.MemberAccessExpr) {
+        const recvNode = callee.children()[0];
+        const methodTok = findDirectToken(callee, TokenKind.Identifier);
+        if (recvNode && methodTok) {
+          const methodName = methodTok.text;
+          const recvKey = model.nodeKey(uri, recvNode.id);
+          const recvType = model.exprTypes.get(recvKey);
+          const recvSym = model.resolvedSymbols.get(recvKey);
+
+          if (recvSym?.kind === "system_out") {
+            this.pushBuiltinSignatures(SYSTEM_OUT_MEMBERS, methodName, signatures);
+          } else if (recvSym?.kind === "builtin_class") {
+            if (recvSym.className === "Math") {
+              this.pushBuiltinSignatures(MATH_MEMBERS, methodName, signatures);
+            } else if (recvSym.className === "IO") {
+              this.pushBuiltinSignatures(IO_MEMBERS, methodName, signatures);
+            } else if (recvSym.className === "Integer") {
+              this.pushBuiltinSignatures(INTEGER_MEMBERS, methodName, signatures);
+            } else if (recvSym.className === "Double") {
+              this.pushBuiltinSignatures(DOUBLE_MEMBERS, methodName, signatures);
+            }
+          } else if (recvSym?.kind === "class_ref") {
+            const cls = model.classes.get(recvSym.className);
+            if (cls) {
+              this.pushClassMethodSignatures(model, cls, methodName, undefined, true, signatures);
+            }
+          } else if (recvType?.kind === "class") {
+            if (recvType.name === "String") {
+              this.pushBuiltinSignatures(STRING_MEMBERS, methodName, signatures);
+            } else {
+              const cls = model.classes.get(recvType.name);
+              if (cls) {
+                const subst = buildSubstMap(cls, recvType.typeArgs);
+                this.pushClassMethodSignatures(model, cls, methodName, subst, false, signatures);
+              }
+            }
+          }
+        }
+      } else if (callee.kind === SyntaxKind.IdentifierExpr) {
+        const methodTok = findDirectToken(callee, TokenKind.Identifier);
+        const enclosingClassNode = findEnclosingNode(
+          root,
+          openParenOffset,
+          (n) => n.kind === SyntaxKind.ClassDecl,
+        );
+        const clsName = enclosingClassNode
+          ? findDirectToken(enclosingClassNode, TokenKind.Identifier)?.text
+          : undefined;
+        const cls = clsName ? model.classes.get(clsName) : undefined;
+        if (cls && methodTok) {
+          this.pushClassMethodSignatures(model, cls, methodTok.text, undefined, null, signatures);
+        } else if (methodTok) {
+          // Check compact implicit class or static methods in Assertions
+          for (const c of model.classes.values()) {
+            if (c.isCompactImplicit && c.uri === uri) {
+              this.pushClassMethodSignatures(model, c, methodTok.text, undefined, null, signatures);
+            }
+          }
+        }
+      }
+    }
+
+    if (signatures.length === 0) return null;
+
+    // Pick best matching overload based on activeParameter count
+    let activeSignature = 0;
+    for (let i = 0; i < signatures.length; i++) {
+      if (signatures[i]!.parameters.length > activeParameter) {
+        activeSignature = i;
+        break;
+      }
+    }
+
+    return {
+      signatures,
+      activeSignature,
+      activeParameter,
+    };
+  }
+
+  private pushBuiltinSignatures(
+    specs: readonly BuiltinMemberSpec[],
+    name: string,
+    out: SignatureInformation[],
+  ): void {
+    for (const s of specs) {
+      if (s.kind !== "method" || s.name !== name) continue;
+      const params: SignatureParameter[] = s.params.map((p) => ({
+        label: `${p.type} ${p.name}`,
+        name: p.name,
+        typeName: p.type,
+      }));
+      const doc = s.docKey ? SYMBOL_DOCS_DE[s.docKey] : undefined;
+      out.push({
+        label: `${s.returnType} ${s.name}(${params.map((p) => p.label).join(", ")})`,
+        parameters: params,
+        ...(doc !== undefined ? { documentationDe: doc } : {}),
+      });
+    }
+  }
+
+  private pushClassMethodSignatures(
+    model: SemanticModel,
+    cls: ClassSymbol,
+    methodName: string,
+    subst: ReadonlyMap<string, JavaType> | undefined,
+    staticFilter: boolean | null,
+    out: SignatureInformation[],
+  ): void {
+    const visited = new Set<string>();
+    const queue: ClassSymbol[] = [cls];
+    const seenKeys = new Set<string>();
+
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      if (visited.has(cur.name)) continue;
+      visited.add(cur.name);
+
+      for (const m of cur.methods) {
+        if (m.name !== methodName) continue;
+        if (staticFilter !== null && m.isStatic !== staticFilter) continue;
+        const key = `${m.name}(${m.params.map((p) => formatJavaType(p.type)).join(",")})`;
+        if (seenKeys.has(key)) continue;
+        seenKeys.add(key);
+
+        const params: SignatureParameter[] = m.params.map((p) => {
+          const pt = subst ? substituteTypeParams(p.type, subst) : p.type;
+          const tn = formatJavaType(pt);
+          return { label: `${tn} ${p.name}`, name: p.name, typeName: tn };
+        });
+        const retType = subst ? substituteTypeParams(m.returnType, subst) : m.returnType;
+        const doc = SYMBOL_DOCS_DE[`${cur.name}.${m.name}`];
+        out.push({
+          label: `${formatJavaType(retType)} ${m.name}(${params.map((p) => p.label).join(", ")})`,
+          parameters: params,
+          ...(doc !== undefined ? { documentationDe: doc } : {}),
+        });
+      }
+
+      if (cur.superClassName) {
+        const sup = model.classes.get(cur.superClassName);
+        if (sup) queue.push(sup);
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 5. Deterministic Quick Fixes
+  // -------------------------------------------------------------------------
+
+  getQuickFixes(
+    uri: FileUri,
+    source: string,
+    diagnostics: readonly Diagnostic[],
+    options: LspDocumentOptions = {},
+  ): readonly QuickFix[] {
+    const fixes: QuickFix[] = [];
+    const seenIds = new Set<string>();
+    const pushFix = (fix: QuickFix) => {
+      if (seenIds.has(fix.id)) return;
+      seenIds.add(fix.id);
+      fixes.push(fix);
+    };
+
+    let analyzed: { readonly model: SemanticModel; readonly root: SyntaxNode } | null = null;
+    const ensureAnalyzed = () => {
+      if (analyzed === null) {
+        analyzed = this.analyzeDocument(uri, source, options);
+      }
+      return analyzed;
+    };
+
+    for (const diag of diagnostics) {
+      if (diag.uri !== uri) continue;
+
+      // Include any QuickFixes already attached by lexer/parser (e.g. J001, J002, J019)
+      for (const existing of diag.quickFixes) {
+        pushFix(existing);
+      }
+
+      // 1. `J005`: String `==` / `!=` -> `.equals(...)` / `!.equals(...)`
+      if (diag.code === "J005") {
+        const { root } = ensureAnalyzed();
+        let binNode: SyntaxNode | null = null;
+        walkCst(root, (n) => {
+          if (
+            n.kind === SyntaxKind.BinaryExpr &&
+            n.span.from <= diag.span.from &&
+            n.span.to >= diag.span.to
+          ) {
+            if (
+              binNode === null ||
+              n.span.to - n.span.from <= binNode.span.to - binNode.span.from
+            ) {
+              binNode = n;
+            }
+          }
+        });
+
+        if (binNode !== null) {
+          const bNode = binNode as SyntaxNode;
+          const children = bNode.children();
+          const eqTok =
+            findDirectToken(bNode, TokenKind.EqEq) ??
+            findDirectToken(bNode, TokenKind.BangEq);
+          if (children.length >= 2 && eqTok !== null) {
+            const lhsText = source.slice(children[0]!.span.from, children[0]!.span.to).trim();
+            const rhsText = source.slice(children[1]!.span.from, children[1]!.span.to).trim();
+            const isNeq = eqTok.kind === TokenKind.BangEq;
+            const needsParens =
+              children[0]!.kind === SyntaxKind.BinaryExpr ||
+              children[0]!.kind === SyntaxKind.TernaryExpr ||
+              children[0]!.kind === SyntaxKind.CastExpr;
+            const lhsSafe = needsParens ? `(${lhsText})` : lhsText;
+            const replacement = isNeq
+              ? `!${lhsSafe}.equals(${rhsText})`
+              : `${lhsSafe}.equals(${rhsText})`;
+
+            pushFix({
+              id: `fix_j005_${bNode.span.from}_${bNode.span.to}`,
+              title: `Durch '${replacement}' ersetzen`,
+              kind: "quickfix",
+              isPreferred: true,
+              examAllowed: true,
+              edits: [{ uri, span: bNode.span, newText: replacement }],
+              cursorAfterOffset: bNode.span.from + replacement.length,
+            });
+          }
+        }
+      }
+
+      // 2. Missing semicolon (`J001` or `J101` when semicolon missing)
+      if (
+        (diag.code === "J001" || diag.code === "J101") &&
+        diag.quickFixes.length === 0 &&
+        (diag.headline.includes("Semikolon") || diag.message.includes(";"))
+      ) {
+        const insertSpan: TextSpan = { from: diag.span.from, to: diag.span.from };
+        pushFix({
+          id: `fix_semi_${diag.span.from}`,
+          title: "Fehlendes Semikolon ';' einfügen",
+          kind: "quickfix",
+          isPreferred: true,
+          examAllowed: true,
+          edits: [{ uri, span: insertSpan, newText: ";" }],
+          cursorAfterOffset: diag.span.from + 1,
+        });
+      }
+
+      // 3. `J202` (`UNRESOLVED_SYMBOL`): Levenshtein typo suggestion
+      if (diag.code === "J202" || diag.category === "UNRESOLVED_SYMBOL") {
+        const unknownName = source.slice(diag.span.from, diag.span.to).trim();
+        if (unknownName.length > 0 && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(unknownName)) {
+          const candidates = this.getCompletions(uri, source, diag.span.to, options);
+          let bestCandidate: string | null = null;
+          let bestDist = Infinity;
+          const maxAllowedDist = unknownName.length <= 4 ? 1 : unknownName.length <= 8 ? 2 : 3;
+
+          for (const item of candidates) {
+            if (item.kind === "keyword" || item.label === unknownName) continue;
+            const dist = levenshteinDistance(
+              unknownName.toLowerCase(),
+              item.label.toLowerCase(),
+            );
+            if (dist > 0 && dist <= maxAllowedDist && dist < bestDist) {
+              bestDist = dist;
+              bestCandidate = item.label;
+            }
+          }
+
+          if (bestCandidate !== null) {
+            pushFix({
+              id: `fix_typo_${diag.span.from}_${bestCandidate}`,
+              title: `Meintest du '${bestCandidate}'?`,
+              kind: "quickfix",
+              isPreferred: true,
+              examAllowed: true,
+              edits: [{ uri, span: diag.span, newText: bestCandidate }],
+              cursorAfterOffset: diag.span.from + bestCandidate.length,
+            });
+          }
+        }
+      }
+    }
+
+    return fixes;
+  }
+
+  // -------------------------------------------------------------------------
+  // 6. Inlay Hints
+  // -------------------------------------------------------------------------
+
+  getInlayHints(
+    uri: FileUri,
+    source: string,
+    options: LspDocumentOptions = {},
+  ): readonly InlayHint[] {
+    const { model, root } = this.analyzeDocument(uri, source, options);
+    const hints: InlayHint[] = [];
+
+    walkCst(root, (node) => {
+      // A) Inferred type hints for `var x = ...`
+      if (node.kind === SyntaxKind.LocalVarDeclStmt) {
+        const typeNode = node
+          .children()
+          .find(
+            (c) =>
+              c.kind === SyntaxKind.TypeReference ||
+              c.kind === SyntaxKind.PrimitiveType ||
+              c.kind === SyntaxKind.ArrayType,
+          );
+        if (typeNode !== undefined && typeNode.text().trim() === "var") {
+          for (const decl of node.children()) {
+            if (decl.kind !== SyntaxKind.VariableDeclarator) continue;
+            const nameTok = findDirectToken(decl, TokenKind.Identifier);
+            if (!nameTok) continue;
+            const sym = model.resolvedSymbols.get(model.nodeKey(uri, decl.id));
+            let inferredType: JavaType | undefined =
+              sym?.kind === "local" ? sym.symbol.type : undefined;
+            if (!inferredType || inferredType.kind === "error") {
+              const initNode = decl.children()[0];
+              if (initNode) {
+                inferredType = model.exprTypes.get(model.nodeKey(uri, initNode.id));
+              }
+            }
+            if (inferredType && inferredType.kind !== "error") {
+              hints.push({
+                offset: nameTok.span.to,
+                label: `: ${formatJavaType(inferredType)}`,
+                kind: "type",
+              });
+            }
+          }
+        }
+      }
+
+      // B) Parameter-name hints on multi-argument calls (`>= 2` arguments)
+      if (node.kind === SyntaxKind.CallExpr || node.kind === SyntaxKind.NewExpr) {
+        const argList = node.children().find((c) => c.kind === SyntaxKind.ArgumentList);
+        if (!argList) return;
+        const args = argList.children();
+        if (args.length < 2) return;
+
+        const sym = model.resolvedSymbols.get(model.nodeKey(uri, node.id));
+        let paramNames: readonly string[] | null = null;
+
+        if (sym?.kind === "method") {
+          paramNames = sym.symbol.params.map((p) => p.name);
+        } else if (sym?.kind === "constructor") {
+          paramNames = sym.symbol.params.map((p) => p.name);
+        } else if (sym?.kind === "builtin_call") {
+          paramNames = getBuiltinParamNames(sym.builtin, args.length);
+        }
+
+        if (paramNames === null) return;
+        const count = Math.min(args.length, paramNames.length);
+        for (let i = 0; i < count; i++) {
+          const arg = args[i]!;
+          const pName = paramNames[i]!;
+          // Skip redundant hint when argument is already an identifier with the same name
+          if (arg.kind === SyntaxKind.IdentifierExpr && arg.text().trim() === pName) {
+            continue;
+          }
+          hints.push({
+            offset: arg.span.from,
+            label: `${pName}:`,
+            kind: "parameter",
+          });
+        }
+      }
+    });
+
+    hints.sort((a, b) => a.offset - b.offset);
+    return hints;
+  }
+}
+
+function getBuiltinParamNames(builtin: string, argc: number): readonly string[] | null {
+  switch (builtin) {
+    case "String.substring2":
+      return ["beginIndex", "endIndex"];
+    case "String.indexOf2":
+      return ["str", "fromIndex"];
+    case "String.replace":
+      return ["target", "replacement"];
+    case "Math.min":
+    case "Math.max":
+      return ["a", "b"];
+    case "Math.pow":
+      return ["base", "exponent"];
+    default:
+      return argc >= 2 ? null : null;
+  }
+}
+
+function sortCompletions(items: CompletionItem[]): readonly CompletionItem[] {
+  return items.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return a.label.localeCompare(b.label);
+  });
+}
+
+/** Apply a `QuickFix`'s edits for `uri` to `source` in reverse offset order. */
+export function applyQuickFixToSource(
+  source: string,
+  uri: FileUri,
+  fix: QuickFix,
+): string {
+  const edits = fix.edits
+    .filter((e) => e.uri === uri)
+    .slice()
+    .sort((a, b) => b.span.from - a.span.from);
+  let out = source;
+  for (const edit of edits) {
+    out = out.slice(0, edit.span.from) + edit.newText + out.slice(edit.span.to);
+  }
+  return out;
+}

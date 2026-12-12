@@ -617,4 +617,33 @@ export class HeapArena {
       slotCount: this.slots.length - 1,
     };
   }
+
+  /** Read-only list of all currently live (non-tombstone) object/array handles. */
+  getLiveObjectIds(): ObjId[] {
+    const ids: ObjId[] = [];
+    for (let id = 1; id < this.slots.length; id++) {
+      const rec = this.slots[id];
+      if (rec !== null && rec !== undefined && !rec.tombstone) {
+        ids.push(id);
+      }
+    }
+    return ids;
+  }
+
+  /** Read-only list of all occupied slot handles, including debug tombstones. */
+  getAllObjectIds(): ObjId[] {
+    const ids: ObjId[] = [];
+    for (let id = 1; id < this.slots.length; id++) {
+      const rec = this.slots[id];
+      if (rec !== null && rec !== undefined) {
+        ids.push(id);
+      }
+    }
+    return ids;
+  }
+
+  /** Read-only handle lookup (including debug tombstones). */
+  getObjectInfo(id: ObjId): HeapRecord | null {
+    return this.getIncludingTombstone(id);
+  }
 }

@@ -56,10 +56,17 @@ import {
   type HostIdValue,
 } from "./host-runtime.js";
 
+export interface LocalSlotDebugInfo {
+  readonly name: string;
+  readonly reg: number;
+}
+
 export interface CompiledJavaArtifact {
   readonly program: CompiledProgram;
   readonly stringLiterals: readonly string[];
   readonly classNamesById: readonly string[];
+  readonly classFieldNamesById: readonly (readonly string[])[];
+  readonly functionLocalSlotsById: Readonly<Record<number, readonly LocalSlotDebugInfo[]>>;
   readonly entryClassName: string;
   readonly mainMethodId: string;
   readonly diagnostics: readonly Diagnostic[];
@@ -82,6 +89,7 @@ class RegAllocator {
   private readonly fb: FunctionBuilder;
   private readonly scopes: Map<string, number>[] = [new Map()];
   private readonly scopeWatermarks: number[] = [];
+  readonly debugLocals: LocalSlotDebugInfo[] = [];
 
   constructor(fb: FunctionBuilder, initialRegCount: number) {
     this.fb = fb;
@@ -111,6 +119,7 @@ class RegAllocator {
   bindLocal(name: string, reg?: number): number {
     const r = reg ?? this.allocTemp();
     this.scopes[this.scopes.length - 1]!.set(name, r);
+    this.debugLocals.push({ name, reg: r });
     return r;
   }
 
@@ -322,6 +331,8 @@ class JavaBytecodeCompiler {
   private readonly stringLiterals: string[] = [];
   private readonly stringLiteralMap = new Map<string, number>();
   private readonly classNamesById: string[] = [];
+  private readonly classFieldNamesById: string[][] = [];
+  private readonly functionLocalSlotsById: Record<number, readonly LocalSlotDebugInfo[]> = {};
   private readonly classLayouts = new Map<string, ClassLayoutInfo>();
   private readonly staticFieldIndex = new Map<string, number>();
   private readonly staticFieldsOrdered: FieldSymbol[] = [];
@@ -364,6 +375,7 @@ class JavaBytecodeCompiler {
       throw new Error("Expected String classId 0");
     }
     this.classNamesById.push("String");
+    this.classFieldNamesById.push(["$strIdx"]);
 
     // Collect all static fields across all classes
     const staticFieldKinds: FieldKindValue[] = [];
@@ -382,6 +394,9 @@ class JavaBytecodeCompiler {
       throw new Error("Expected Statics classId 1");
     }
     this.classNamesById.push("$Statics");
+    this.classFieldNamesById.push(
+      this.staticFieldsOrdered.map((f) => `${f.className}.${f.name}`),
+    );
 
     // 2. Register user classes in topological inheritance order (superclass before subclass)
     const orderedClasses = this.topologicalSortClasses();
@@ -412,6 +427,11 @@ class JavaBytecodeCompiler {
 
       const classId = this.pb.addClass(cls.name, fieldKinds);
       this.classNamesById.push(cls.name);
+      const orderedFieldNames = new Array<string>(fieldKinds.length);
+      for (const [fName, fIdx] of fieldIndices.entries()) {
+        orderedFieldNames[fIdx] = fName;
+      }
+      this.classFieldNamesById.push(orderedFieldNames);
       this.classLayouts.set(cls.name, {
         classId,
         classSym: cls,
@@ -485,6 +505,8 @@ class JavaBytecodeCompiler {
       program,
       stringLiterals: this.stringLiterals,
       classNamesById: this.classNamesById,
+      classFieldNamesById: this.classFieldNamesById,
+      functionLocalSlotsById: this.functionLocalSlotsById,
       entryClassName: entryMain.className,
       mainMethodId: entryMain.id,
       diagnostics: this.model.diagnostics,
@@ -658,6 +680,7 @@ class JavaBytecodeCompiler {
 
     const paramCount = 1 + ctor.params.length;
     const regs = new RegAllocator(fb, paramCount);
+    regs.debugLocals.push({ name: "this", reg: 0 });
     for (let i = 0; i < ctor.params.length; i++) {
       regs.bindLocal(ctor.params[i]!.name, i + 1);
     }
@@ -720,6 +743,10 @@ class JavaBytecodeCompiler {
     }
 
     fb.emitABC(OpCode.RET_VOID, 0, 0, 0);
+    const ctorFnId = this.ctorFnIds.get(ctor.id);
+    if (ctorFnId !== undefined) {
+      this.functionLocalSlotsById[ctorFnId] = regs.debugLocals;
+    }
   }
 
   private emitConstructorCallArgs(
@@ -762,12 +789,20 @@ class JavaBytecodeCompiler {
     const paramBase = method.isStatic ? 0 : 1;
     const paramCount = paramBase + method.params.length;
     const regs = new RegAllocator(fb, paramCount);
+    if (!method.isStatic) {
+      regs.debugLocals.push({ name: "this", reg: 0 });
+    }
     for (let i = 0; i < method.params.length; i++) {
       regs.bindLocal(method.params[i]!.name, paramBase + i);
     }
 
     if (method.bodyNode) {
       this.compileBlock(fb, regs, method.bodyNode);
+    }
+
+    const methodFnId = this.methodFnIds.get(method.id);
+    if (methodFnId !== undefined) {
+      this.functionLocalSlotsById[methodFnId] = regs.debugLocals;
     }
 
     if (isVoidType(method.returnType)) {

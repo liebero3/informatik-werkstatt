@@ -1,7 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ThemeId } from "@oide/contracts";
 import type { CommandBatchPacket } from "@oide/contracts/stage-protocol";
-import type { Diagnostic } from "@oide/java-engine/contracts";
+import type { Diagnostic, QuickFix } from "@oide/java-engine/contracts";
+import type { CompiledJavaArtifact } from "@oide/java-engine/compiler";
+import {
+  captureHeapSnapshot,
+  detectPointerIncidents,
+  type HeapSnapshot,
+  type PointerIncident,
+} from "@oide/java-engine/inspector";
+import {
+  applyQuickFixToSource,
+  JavaLanguageService,
+} from "@oide/java-engine/lsp";
 import {
   compileAndRunJavaWithStdlib,
   detectJavaCompilationMode,
@@ -13,8 +24,11 @@ import { TurtleEngine } from "@oide/stage/core";
 import { CodeEditorCm6, type CodeEditorApi } from "@oide/ui";
 import { StageViewport } from "../stage/StageViewport.js";
 import { JAVA_STARTER_EXAMPLES, type JavaStarterExampleId } from "./examples.js";
+import { HeapCameraView } from "./HeapCameraView.js";
 
-export type JavaPanelTab = "console" | "stage" | "tests" | "timetravel";
+export type JavaPanelTab = "console" | "stage" | "tests" | "timetravel" | "camera";
+
+const MAIN_URI = "ws:///Main.java";
 
 export interface JavaWorkspaceViewProps {
   readonly value: string;
@@ -62,6 +76,7 @@ export function JavaWorkspaceView({
   const [stdout, setStdout] = useState<string>("Bereit. Klicke auf „▶ Ausführen“ oder „🧪 JUnit-Tests“.");
   const [stderr, setStderr] = useState<string>("");
   const [diagnostics, setDiagnostics] = useState<readonly Diagnostic[]>([]);
+  const [diagnosticsSource, setDiagnosticsSource] = useState<string | null>(null);
   const [trap, setTrap] = useState<VmTrap | null>(null);
   const [exitStatus, setExitStatus] = useState<string>("idle");
   const [lastSteps, setLastSteps] = useState<number>(0);
@@ -71,13 +86,62 @@ export function JavaWorkspaceView({
   const [junitReport, setJunitReport] = useState<JUnitRunReport | null>(null);
 
   const debugVmRef = useRef<RegisterVm | null>(null);
+  const debugArtifactRef = useRef<CompiledJavaArtifact | null>(null);
+  const debugReadStringRef = useRef<((objId: number) => string | null) | undefined>(undefined);
   const debugFnNamesRef = useRef<readonly string[]>([]);
+  const prevHeapSnapRef = useRef<HeapSnapshot | null>(null);
+  const heapHistoryRef = useRef<Map<number, HeapSnapshot>>(new Map());
   const [debugSnap, setDebugSnap] = useState<DebugSnapshot | null>(null);
+  const [heapSnap, setHeapSnap] = useState<HeapSnapshot | null>(null);
+  const [pointerIncidents, setPointerIncidents] = useState<readonly PointerIncident[]>([]);
+
+  const lspService = useMemo(() => new JavaLanguageService(), []);
+  const liveLspInfo = useMemo(() => {
+    const liveDiags = lspService.getDiagnostics(MAIN_URI, value);
+    const quickFixes = lspService.getQuickFixes(MAIN_URI, value, liveDiags);
+    const inlayHints = lspService.getInlayHints(MAIN_URI, value);
+    return { liveDiags, quickFixes, inlayHints };
+  }, [lspService, value]);
+
+  const syncHeapCamera = useCallback(
+    (vm: RegisterVm, direction: "init" | "forward" | "back") => {
+      const artifact = debugArtifactRef.current;
+      if (!artifact) return;
+      if (direction === "init") {
+        heapHistoryRef.current.clear();
+      }
+      const readStr = debugReadStringRef.current;
+      const nextSnap = captureHeapSnapshot(vm, artifact, {
+        ...(readStr !== undefined ? { readString: readStr } : {}),
+      });
+      heapHistoryRef.current.set(nextSnap.stepIndex, nextSnap);
+
+      let prev: HeapSnapshot | null = null;
+      if (direction === "forward") {
+        prev = prevHeapSnapRef.current;
+      } else if (direction === "back") {
+        prev = heapHistoryRef.current.get(nextSnap.stepIndex - 1) ?? null;
+      }
+
+      const runtimeError = vm.trap ? `${vm.trap.kind}: ${vm.trap.message}` : undefined;
+      const incs = detectPointerIncidents(prev, nextSnap, {
+        ...(runtimeError !== undefined ? { runtimeError } : {}),
+      });
+      prevHeapSnapRef.current = nextSnap;
+      setHeapSnap(nextSnap);
+      setPointerIncidents(incs);
+    },
+    [],
+  );
 
   useEffect(() => {
     return () => {
       debugVmRef.current = null;
+      debugArtifactRef.current = null;
+      debugReadStringRef.current = undefined;
       debugFnNamesRef.current = [];
+      prevHeapSnapRef.current = null;
+      heapHistoryRef.current.clear();
     };
   }, []);
 
@@ -100,6 +164,7 @@ export function JavaWorkspaceView({
         turtleEngine.texts.length > 0;
 
       setDiagnostics(res.diagnostics);
+      setDiagnosticsSource(sourceToRun);
       setStdout(res.stdout);
       setStderr(res.stderr);
       setTrap(res.trap ?? null);
@@ -116,13 +181,22 @@ export function JavaWorkspaceView({
       if (mode === "debug" && res.vm && res.artifact) {
         const fnNames = res.artifact.program.functions.map((f) => f.name);
         debugVmRef.current = res.vm;
+        debugArtifactRef.current = res.artifact;
+        debugReadStringRef.current = res.readString;
         debugFnNamesRef.current = fnNames;
         setDebugSnap(snapshotVm(res.vm, fnNames));
-        setActiveTab("timetravel");
+        syncHeapCamera(res.vm, "init");
+        setActiveTab("camera");
       } else {
         debugVmRef.current = null;
+        debugArtifactRef.current = null;
+        debugReadStringRef.current = undefined;
         debugFnNamesRef.current = [];
+        prevHeapSnapRef.current = null;
+        heapHistoryRef.current.clear();
         setDebugSnap(null);
+        setHeapSnap(null);
+        setPointerIncidents([]);
         if (drewAnything && res.compiled && res.exitStatus === "ok") {
           setActiveTab("stage");
         } else {
@@ -130,7 +204,7 @@ export function JavaWorkspaceView({
         }
       }
     },
-    [],
+    [syncHeapCamera],
   );
 
   const runTests = useCallback((sourceToRun: string) => {
@@ -138,6 +212,7 @@ export function JavaWorkspaceView({
     const report = runJUnitTests(sourceToRun, { compilationMode });
     setJunitReport(report);
     setDiagnostics(report.diagnostics);
+    setDiagnosticsSource(sourceToRun);
     setActiveTab("tests");
   }, []);
 
@@ -146,14 +221,37 @@ export function JavaWorkspaceView({
     if (!vm) return;
     vm.stepBack();
     setDebugSnap(snapshotVm(vm, debugFnNamesRef.current));
-  }, []);
+    syncHeapCamera(vm, "back");
+  }, [syncHeapCamera]);
 
   const handleStepForward = useCallback(() => {
     const vm = debugVmRef.current;
     if (!vm) return;
     vm.stepForward();
     setDebugSnap(snapshotVm(vm, debugFnNamesRef.current));
-  }, []);
+    syncHeapCamera(vm, "forward");
+  }, [syncHeapCamera]);
+
+  const handleResetDebug = useCallback(() => {
+    runJava(value, "debug");
+  }, [runJava, value]);
+
+  const handleApplyQuickFix = useCallback(
+    (fix: QuickFix) => {
+      if (readOnly || !onChange) return;
+      // Re-validate and re-compute fixes against the current editor `value`
+      // so stale-offset edits can never corrupt modified source code.
+      const freshDiags = lspService.getDiagnostics(MAIN_URI, value);
+      const freshFixes = lspService.getQuickFixes(MAIN_URI, value, freshDiags);
+      const validatedFix = freshFixes.find((f) => f.id === fix.id);
+      if (!validatedFix) return;
+      const patched = applyQuickFixToSource(value, MAIN_URI, validatedFix);
+      if (patched !== value) {
+        onChange(patched);
+      }
+    },
+    [lspService, onChange, readOnly, value],
+  );
 
   const handleSelectExample = useCallback(
     (exampleId: string) => {
@@ -165,9 +263,17 @@ export function JavaWorkspaceView({
     [onChange],
   );
 
-  const userDiagnostics = useMemo(
-    () => diagnostics.filter((d) => !d.uri.startsWith("stdlib:///")),
-    [diagnostics],
+  const userDiagnostics = useMemo(() => {
+    if (diagnosticsSource === value) {
+      const base = diagnostics.filter((d) => !d.uri.startsWith("stdlib:///"));
+      if (base.length > 0) return base;
+    }
+    return liveLspInfo.liveDiags;
+  }, [diagnostics, diagnosticsSource, liveLspInfo.liveDiags, value]);
+
+  const quickFixes = useMemo(
+    () => lspService.getQuickFixes(MAIN_URI, value, userDiagnostics),
+    [lspService, userDiagnostics, value],
   );
 
   return (
@@ -314,6 +420,15 @@ export function JavaWorkspaceView({
             >
               Time-Travel
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "camera"}
+              class={`oide-btn oide-btn--compact${activeTab === "camera" ? " oide-btn--primary" : ""}`}
+              onClick={() => setActiveTab("camera")}
+            >
+              Zeiger-Kamera{pointerIncidents.length > 0 ? ` (${pointerIncidents.length})` : ""}
+            </button>
           </div>
 
           {/* Tab Panel Content */}
@@ -387,26 +502,52 @@ export function JavaWorkspaceView({
 
                 {userDiagnostics.length > 0 ? (
                   <ul style={{ listStyle: "none", padding: 0, margin: 0, display: "flex", flexDirection: "column", gap: "6px" }}>
-                    {userDiagnostics.map((d) => (
-                      <li
-                        key={d.id}
-                        style={{
-                          padding: "8px 10px",
-                          borderRadius: "6px",
-                          border: `1px solid ${d.severity === "error" ? "#b91c1c" : "#b45309"}`,
-                          background:
-                            d.severity === "error"
-                              ? "rgba(185, 28, 28, 0.06)"
-                              : "rgba(180, 83, 9, 0.06)",
-                        }}
-                      >
-                        <div style={{ fontWeight: 600 }}>
-                          [{d.code}] Zeile {d.lineCol.start.line}, Spalte {d.lineCol.start.column}: {d.headline}
-                        </div>
-                        <div style={{ fontSize: "0.85rem", marginTop: "2px" }}>{d.message}</div>
-                      </li>
-                    ))}
+                    {userDiagnostics.map((d) => {
+                      const matchingFixes = quickFixes.filter((fix) =>
+                        fix.edits.some(
+                          (e) =>
+                            e.span.from <= d.span.to && e.span.to >= d.span.from,
+                        ),
+                      );
+                      return (
+                        <li
+                          key={d.id}
+                          style={{
+                            padding: "8px 10px",
+                            borderRadius: "6px",
+                            border: `1px solid ${d.severity === "error" ? "#b91c1c" : "#b45309"}`,
+                            background:
+                              d.severity === "error"
+                                ? "rgba(185, 28, 28, 0.06)"
+                                : "rgba(180, 83, 9, 0.06)",
+                          }}
+                        >
+                          <div style={{ fontWeight: 600 }}>
+                            [{d.code}] Zeile {d.lineCol.start.line}, Spalte {d.lineCol.start.column}: {d.headline}
+                          </div>
+                          <div style={{ fontSize: "0.85rem", marginTop: "2px" }}>{d.message}</div>
+                          {matchingFixes.length > 0 && !readOnly && onChange ? (
+                            <div style={{ display: "flex", flexWrap: "wrap", gap: "6px", marginTop: "6px" }}>
+                              {matchingFixes.map((fix) => (
+                                <button
+                                  key={fix.id}
+                                  type="button"
+                                  class="oide-btn oide-btn--compact"
+                                  onClick={() => handleApplyQuickFix(fix)}
+                                >
+                                  ✨ {fix.title}
+                                </button>
+                              ))}
+                            </div>
+                          ) : null}
+                        </li>
+                      );
+                    })}
                   </ul>
+                ) : liveLspInfo.inlayHints.length > 0 ? (
+                  <div style={{ fontSize: "0.78rem", opacity: 0.75 }}>
+                    LSP aktiv: keine Fehler · {liveLspInfo.inlayHints.length} Typ-/Parameter-Hinweis(e) erkannt
+                  </div>
                 ) : null}
               </div>
             ) : null}
@@ -529,6 +670,20 @@ export function JavaWorkspaceView({
                   </div>
                 </div>
               )
+            ) : null}
+
+            {activeTab === "camera" ? (
+              <HeapCameraView
+                snapshot={heapSnap}
+                incidents={pointerIncidents}
+                onStepBack={handleStepBack}
+                onStepForward={handleStepForward}
+                onReset={handleResetDebug}
+                canStepBack={debugSnap !== null && debugSnap.stepsExecuted > 0}
+                canStepForward={
+                  debugSnap !== null && !debugSnap.halted && debugSnap.trap === null
+                }
+              />
             ) : null}
           </div>
         </div>
