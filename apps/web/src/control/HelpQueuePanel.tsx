@@ -49,6 +49,9 @@ export interface HelpQueuePanelProps {
   readonly courses: readonly CourseSummary[];
   readonly selectedCourseId: string;
   readonly onSelectCourse: (courseId: string) => void;
+  readonly selectedAssignmentTitle?: string | null;
+  readonly onOpenAssignment?: () => void;
+  readonly onQueueCountChange?: (count: number) => void;
   readonly apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
   readonly onNotice: (message: string | null) => void;
   readonly onError: (message: string | null) => void;
@@ -58,6 +61,9 @@ export function HelpQueuePanel({
   courses,
   selectedCourseId,
   onSelectCourse,
+  selectedAssignmentTitle,
+  onOpenAssignment,
+  onQueueCountChange,
   apiFetch,
   onNotice,
   onError,
@@ -74,6 +80,7 @@ export function HelpQueuePanel({
       if (courseId.length === 0) {
         setRequests([]);
         setClusterAlerts([]);
+        onQueueCountChange?.(0);
         return;
       }
       setLoading(true);
@@ -89,6 +96,7 @@ export function HelpQueuePanel({
         const data = (await res.json()) as HelpQueueResponseDto;
         setRequests(data.requests);
         setClusterAlerts(data.clusterAlerts);
+        onQueueCountChange?.(data.requests.length);
       } catch (err: unknown) {
         onError(
           err instanceof Error
@@ -99,7 +107,7 @@ export function HelpQueuePanel({
         setLoading(false);
       }
     },
-    [apiFetch, onError],
+    [apiFetch, onError, onQueueCountChange],
   );
 
   useEffect(() => {
@@ -169,7 +177,7 @@ export function HelpQueuePanel({
         <div class="oide-ctrl-toolbar">
           <select
             aria-label="Kurs für Live-Hilfe"
-            class="oide-select oide-ctrl-select"
+            class="oide-select oide-ctrl-select oide-ctrl-touch-select"
             value={selectedCourseId}
             onChange={(e) => onSelectCourse(e.currentTarget.value)}
           >
@@ -181,15 +189,39 @@ export function HelpQueuePanel({
           </select>
           <button
             type="button"
-            class="oide-btn"
+            class="oide-btn oide-ctrl-touch-btn"
             disabled={loading || selectedCourseId.length === 0}
             onClick={() => void loadQueue(selectedCourseId)}
           >
             <HistoryIcon size={14} />
             <span>{loading ? "Lädt…" : "Aktualisieren"}</span>
           </button>
+          {onOpenAssignment !== undefined ? (
+            <button
+              type="button"
+              class="oide-btn oide-ctrl-touch-btn"
+              onClick={onOpenAssignment}
+            >
+              <span>
+                {selectedAssignmentTitle !== undefined &&
+                selectedAssignmentTitle !== null &&
+                selectedAssignmentTitle.length > 0
+                  ? `Zur Aufgabe`
+                  : "Zum Unterricht"}
+              </span>
+            </button>
+          ) : null}
         </div>
       </div>
+
+      {selectedAssignmentTitle !== undefined &&
+      selectedAssignmentTitle !== null &&
+      selectedAssignmentTitle.length > 0 ? (
+        <div class="oide-ctrl-context-strip">
+          <span class="oide-ctrl-context-label">Aktive Aufgabe:</span>
+          <span class="oide-ctrl-context-title">{selectedAssignmentTitle}</span>
+        </div>
+      ) : null}
 
       {clusterAlerts.length > 0 ? (
         <div
@@ -270,7 +302,7 @@ export function HelpQueuePanel({
                       href={`/app/workspace/${encodeURIComponent(entry.workspaceId)}?collab=help`}
                       target="_blank"
                       rel="noopener noreferrer"
-                      class="oide-btn"
+                      class="oide-btn oide-ctrl-touch-btn oide-ctrl-link-btn"
                     >
                       Live mitarbeiten
                     </a>
@@ -278,7 +310,7 @@ export function HelpQueuePanel({
                   {!isClaimed ? (
                     <button
                       type="button"
-                      class="oide-btn oide-btn--primary"
+                      class="oide-btn oide-btn--primary oide-ctrl-touch-btn"
                       disabled={busyId === entry.id}
                       onClick={() => void handleUpdateStatus(entry.id, "claimed")}
                     >
@@ -287,7 +319,7 @@ export function HelpQueuePanel({
                   ) : null}
                   <button
                     type="button"
-                    class="oide-btn"
+                    class="oide-btn oide-ctrl-touch-btn"
                     disabled={busyId === entry.id}
                     onClick={() => void handleUpdateStatus(entry.id, "resolved")}
                   >

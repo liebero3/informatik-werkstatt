@@ -252,6 +252,37 @@ export const RealtimeEventSchema = Type.Union([
       courseId: Type.String({ minLength: 1 }),
       slotId: Type.String({ minLength: 1 }),
       anonymousLabel: Type.String({ minLength: 1 }),
+      secondarySlotId: Type.Optional(Type.String({ minLength: 1 })),
+      secondaryAnonymousLabel: Type.Optional(Type.String({ minLength: 1 })),
+      compareMode: Type.Optional(
+        Type.Union([
+          Type.Literal("single"),
+          Type.Literal("split"),
+          Type.Literal("toggle"),
+        ]),
+      ),
+      activePane: Type.Optional(
+        Type.Union([Type.Literal("a"), Type.Literal("b")]),
+      ),
+      fontScale: Type.Optional(
+        Type.Union([
+          Type.Literal("md"),
+          Type.Literal("lg"),
+          Type.Literal("xl"),
+        ]),
+      ),
+      lineWrap: Type.Optional(Type.Boolean()),
+      paused: Type.Optional(Type.Boolean()),
+      excerptStartLine: Type.Optional(Type.Integer({ minimum: 1 })),
+      excerptEndLine: Type.Optional(Type.Integer({ minimum: 1 })),
+      highlightLines: Type.Optional(
+        Type.Array(Type.Integer({ minimum: 1 }), { maxItems: 128 }),
+      ),
+      secondaryExcerptStartLine: Type.Optional(Type.Integer({ minimum: 1 })),
+      secondaryExcerptEndLine: Type.Optional(Type.Integer({ minimum: 1 })),
+      secondaryHighlightLines: Type.Optional(
+        Type.Array(Type.Integer({ minimum: 1 }), { maxItems: 128 }),
+      ),
       updatedAt: IsoUtcTimestampSchema,
     },
     { additionalProperties: false },

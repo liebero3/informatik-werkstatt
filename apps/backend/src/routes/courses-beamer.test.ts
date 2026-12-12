@@ -419,4 +419,198 @@ describe("Courses, Assignments, Baseline Git Ref & Anonymous /beamer API", () =>
       expect(stageRes.statusCode).toBe(403);
     }
   });
+
+  it("supports dual-solution beamer staging with excerpt/highlights and enforces opt-out on secondary + mid-comparison revocation", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const teacherLogin = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/auth/dev-login",
+      headers: { host: "localhost" },
+      payload: { username: "teacher.dual", displayName: "Frau Dual", role: "teacher" },
+    });
+    const teacherToken = (teacherLogin.json() as { accessToken: string }).accessToken;
+
+    const student1Login = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/auth/dev-login",
+      headers: { host: "localhost" },
+      payload: { username: "s1.dual", displayName: "Anna Geheim", role: "student" },
+    });
+    const s1 = student1Login.json() as { accessToken: string; principal: { userId: string } };
+
+    const student2Login = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/auth/dev-login",
+      headers: { host: "localhost" },
+      payload: { username: "s2.dual", displayName: "Ben Geheim", role: "student" },
+    });
+    const s2 = student2Login.json() as { accessToken: string; principal: { userId: string } };
+
+    const courseRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/courses",
+      headers: { host: "localhost", authorization: `Bearer ${teacherToken}` },
+      payload: { slug: "2026-27/dual-compare", title: "Dual Compare", schoolYear: "2026/27" },
+    });
+    const course = courseRes.json() as { id: string };
+
+    backend.dbManager.writeTx((db) => {
+      db.prepare(
+        "INSERT INTO course_memberships (course_id, user_id, role, source) VALUES (?, ?, 'student', 'manual')",
+      ).run(Number(course.id), Number(s1.principal.userId));
+      db.prepare(
+        "INSERT INTO course_memberships (course_id, user_id, role, source) VALUES (?, ?, 'student', 'manual')",
+      ).run(Number(course.id), Number(s2.principal.userId));
+    });
+
+    const assignRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/courses/${course.id}/assignments`,
+      headers: { host: "localhost", authorization: `Bearer ${teacherToken}` },
+      payload: {
+        slug: "dual/branching",
+        title: "Verzweigung vergleichen",
+        moduleKind: "python",
+        starterFiles: [{ path: "main.py", content: "x = 5\nif x > 0:\n    print('pos')\n" }],
+      },
+    });
+    const assignment = assignRes.json() as { id: string };
+
+    const ws1 = (
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/assignments/${assignment.id}/open`,
+        headers: { host: "localhost", authorization: `Bearer ${s1.accessToken}` },
+      })
+    ).json() as { id: string };
+
+    const ws2 = (
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/assignments/${assignment.id}/open`,
+        headers: { host: "localhost", authorization: `Bearer ${s2.accessToken}` },
+      })
+    ).json() as { id: string };
+
+    const beamerSession = (
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${course.id}/beamer-sessions`,
+        headers: { host: "localhost", authorization: `Bearer ${teacherToken}` },
+        payload: { assignmentId: assignment.id },
+      })
+    ).json() as { token: string; streamTopic: string };
+
+    // Stage dual comparison with excerpt, highlights, wrap, fontScale, paused.
+    const dualStageRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/beamer/stage",
+      headers: { host: "localhost", authorization: `Bearer ${teacherToken}` },
+      payload: {
+        beamerToken: beamerSession.token,
+        workspaceId: ws1.id,
+        anonymousLabel: "Lösung A",
+        secondaryWorkspaceId: ws2.id,
+        secondaryAnonymousLabel: "Lösung B",
+        compareMode: "split",
+        activePane: "a",
+        fontScale: "xl",
+        lineWrap: true,
+        paused: true,
+        excerptStartLine: 1,
+        excerptEndLine: 3,
+        highlightLines: [2, 3],
+        secondaryExcerptStartLine: 1,
+        secondaryExcerptEndLine: 2,
+        secondaryHighlightLines: [2],
+      },
+    });
+    expect(dualStageRes.statusCode).toBe(200);
+    const dualBody = dualStageRes.json() as {
+      staged: boolean;
+      slotId: string;
+      secondarySlotId: string;
+      compareMode: string;
+    };
+    expect(dualBody.staged).toBe(true);
+    expect(dualBody.slotId).toBe(`slot-${ws1.id}`);
+    expect(dualBody.secondarySlotId).toBe(`slot-${ws2.id}`);
+    expect(dualBody.compareMode).toBe("split");
+
+    // Student 2 revokes consent mid-comparison via explicit showcase-opt-out PATCH.
+    const optOutRes = await backend.app.inject({
+      method: "PATCH",
+      url: `/api/v2/workspaces/${ws2.id}/showcase-opt-out`,
+      headers: { host: "localhost", authorization: `Bearer ${s2.accessToken}` },
+      payload: { showcaseOptOut: true },
+    });
+    expect(optOutRes.statusCode).toBe(200);
+
+    // Re-fetching /api/v2/beamer/workspaces immediately omits ws2 while preserving ws1's stable slotId.
+    const viewsAfterOptOut = (
+      await backend.app.inject({
+        method: "GET",
+        url: "/api/v2/beamer/workspaces",
+        headers: { host: "localhost", authorization: `Bearer ${beamerSession.token}` },
+      })
+    ).json() as Array<{ slotId: string; anonymousLabel: string }>;
+    expect(viewsAfterOptOut).toHaveLength(1);
+    expect(viewsAfterOptOut[0]!.slotId).toBe(`slot-${ws1.id}`);
+    expect(JSON.stringify(viewsAfterOptOut)).not.toContain("Anna Geheim");
+    expect(JSON.stringify(viewsAfterOptOut)).not.toContain("Ben Geheim");
+
+    // Attempting to stage ws2 as secondary is now refused with 403 opt_out_enforced.
+    const blockedSecondaryRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/beamer/stage",
+      headers: { host: "localhost", authorization: `Bearer ${teacherToken}` },
+      payload: {
+        beamerToken: beamerSession.token,
+        workspaceId: ws1.id,
+        secondaryWorkspaceId: ws2.id,
+        compareMode: "split",
+      },
+    });
+    expect(blockedSecondaryRes.statusCode).toBe(403);
+    expect(blockedSecondaryRes.json().code).toBe("opt_out_enforced");
+
+    // Assignment-scoped beamer session rejects staging a workspace from a different assignment in the same course (404).
+    const otherAssign = (
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${course.id}/assignments`,
+        headers: { host: "localhost", authorization: `Bearer ${teacherToken}` },
+        payload: {
+          slug: "dual/other-task",
+          title: "Andere Aufgabe",
+          moduleKind: "python",
+          starterFiles: [{ path: "other.py", content: "print(1)\n" }],
+        },
+      })
+    ).json() as { id: string };
+
+    const wsOtherAssign = (
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/assignments/${otherAssign.id}/open`,
+        headers: { host: "localhost", authorization: `Bearer ${s1.accessToken}` },
+      })
+    ).json() as { id: string };
+
+    const wrongScopeRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/beamer/stage",
+      headers: { host: "localhost", authorization: `Bearer ${teacherToken}` },
+      payload: {
+        beamerToken: beamerSession.token,
+        workspaceId: wsOtherAssign.id,
+      },
+    });
+    expect(wrongScopeRes.statusCode).toBe(404);
+    expect(wrongScopeRes.json().code).toBe("workspace_not_found");
+  });
 });
