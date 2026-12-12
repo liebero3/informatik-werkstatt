@@ -851,6 +851,24 @@ function IdeApp() {
     setGradeSnapshotHash(null);
   }, []);
 
+  const resetHistoryState = useCallback(() => {
+    historyRequestSeqRef.current += 1;
+    historyListAbortRef.current?.abort();
+    historyListAbortRef.current = null;
+    historyDetailAbortRef.current?.abort();
+    historyDetailAbortRef.current = null;
+    setHistoryModalOpen(false);
+    setHistorySummaries([]);
+    setHistoryListState("idle");
+    setHistoryListError(null);
+    setHistoryHasMore(false);
+    setHistoryNextBeforeSeq(null);
+    setHistoryLoadingMore(false);
+    setHistoryCreatingSnapshot(false);
+    setHistoryRestoring(false);
+    setSnapshotStatus(null);
+  }, []);
+
   const saveFreeDraft = useCallback(
     (
       kind: ModuleKind,
@@ -1041,6 +1059,7 @@ function IdeApp() {
   useEffect(() => {
     if (isExamMode) {
       setPracticeOpen(false);
+      setProjectSearchOpen(false);
       setPendingParsonsHandoff(null);
       setResetDraftConfirmOpen(false);
     }
@@ -1129,6 +1148,8 @@ function IdeApp() {
         // Account switch or logout: clear private free-workshop drafts (#96)
         // and reset the visible free editor state if currently on a free workshop route.
         clearAllFreeDrafts();
+        resetHistoryState();
+        setProjectSearchOpen(false);
         setPinnedTaskStepId(null);
         if (activeWorkspaceIdRef.current === null && routeRef.current.kind === "workshop") {
           const currentKind = moduleKindRef.current;
@@ -1150,8 +1171,9 @@ function IdeApp() {
         setActiveWorkspace(null);
         setWorkspaceFiles([]);
         setActiveFileId(null);
-        setHistoryModalOpen(false);
-        setHistorySummaries([]);
+        resetHistoryState();
+        setProjectSearchOpen(false);
+        setPinnedTaskStepId(null);
         clearAllFreeDrafts();
         resetGradeState();
         resetUiPreferences();
@@ -1574,19 +1596,10 @@ function IdeApp() {
   const applyLoadedWorkspace = useCallback(
     (ws: WorkspaceDetail, statusMessage?: string, preferredPath?: string) => {
       activeWorkspaceIdRef.current = ws.id;
-      historyRequestSeqRef.current += 1;
-      historyListAbortRef.current?.abort();
-      historyListAbortRef.current = null;
-      historyDetailAbortRef.current?.abort();
-      historyDetailAbortRef.current = null;
+      resetHistoryState();
+      setProjectSearchOpen(false);
       setParsonsReturnContext(null);
       setPinnedTaskStepId(null);
-      setHistoryModalOpen(false);
-      setHistorySummaries([]);
-      setHistoryListState("idle");
-      setHistoryListError(null);
-      setHistoryHasMore(false);
-      setHistoryNextBeforeSeq(null);
       setActiveWorkspace(ws);
       setWorkspaceFiles(ws.files);
       setModuleKind(ws.moduleKind);
@@ -1617,31 +1630,21 @@ function IdeApp() {
         setConsoleOutput(statusMessage);
       }
     },
-    [saveEngine],
+    [resetHistoryState, saveEngine],
   );
 
   const applyFreeWorkshop = useCallback(
     (kind: ModuleKind) => {
       activeWorkspaceIdRef.current = null;
-      historyRequestSeqRef.current += 1;
-      historyListAbortRef.current?.abort();
-      historyListAbortRef.current = null;
-      historyDetailAbortRef.current?.abort();
-      historyDetailAbortRef.current = null;
+      resetHistoryState();
+      setProjectSearchOpen(false);
       saveEngine.resetFiles();
       resetGradeState();
       setPinnedTaskStepId(null);
       setActiveWorkspace(null);
       setWorkspaceFiles([]);
       setActiveFileId(null);
-      setHistoryModalOpen(false);
-      setHistorySummaries([]);
-      setHistoryListState("idle");
-      setHistoryListError(null);
-      setHistoryHasMore(false);
-      setHistoryNextBeforeSeq(null);
       setSaveState("idle");
-      setSnapshotStatus(null);
 
       const savedDraft = freeDraftsRef.current.get(kind);
       if (savedDraft !== undefined) {
@@ -1668,7 +1671,7 @@ function IdeApp() {
         setGuestJavaFiles([{ id: 1, path: spec.filePath, content: spec.source }]);
       }
     },
-    [resetGradeState, saveEngine],
+    [resetGradeState, resetHistoryState, saveEngine],
   );
 
   const handleResetFreeWorkshopDraft = useCallback(
@@ -1761,14 +1764,15 @@ function IdeApp() {
       setRouteStatusNotice(null);
       if (appliedRouteKeyRef.current !== "home") {
         appliedRouteKeyRef.current = "home";
+        resetHistoryState();
+        setProjectSearchOpen(false);
+        setPinnedTaskStepId(null);
         if (activeWorkspaceIdRef.current !== null) {
           void saveEngine.flushAll().catch(() => {});
           activeWorkspaceIdRef.current = null;
           setActiveWorkspace(null);
           setWorkspaceFiles([]);
           setActiveFileId(null);
-          setHistoryModalOpen(false);
-          setHistorySummaries([]);
           resetGradeState();
         }
       }
@@ -1925,6 +1929,7 @@ function IdeApp() {
     coursesLoaded,
     principal,
     resetGradeState,
+    resetHistoryState,
     route,
     saveEngine,
   ]);
@@ -1984,6 +1989,7 @@ function IdeApp() {
       isExamMode,
       navigateToRoute,
       resetGradeState,
+      resetHistoryState,
       saveEngine,
     ],
   );
@@ -2084,6 +2090,7 @@ function IdeApp() {
       const client = collabClientRef.current;
       collabClientRef.current = null;
       collabSessionRef.current = null;
+      collabLocalLocationRef.current = null;
       remoteCursorsMapRef.current.clear();
       collabReceiverRef.current?.setRemoteCursors([]);
 
@@ -3823,7 +3830,9 @@ function IdeApp() {
     activeWorkspaceIdRef.current = null;
     const teardownPromise = teardownCollabSession(null);
     setCollabNotice(null);
-    historyRequestSeqRef.current += 1;
+    resetHistoryState();
+    setProjectSearchOpen(false);
+    setPinnedTaskStepId(null);
     saveEngine.resetFiles();
     appliedRouteKeyRef.current = "home";
     clearAllFreeDrafts();
@@ -3843,8 +3852,6 @@ function IdeApp() {
     setWorkspaceFiles([]);
     setActiveFileId(null);
     setGuestJavaFiles([{ id: 1, path: "Main.java", content: DEFAULT_JAVA_SOURCE }]);
-    setHistoryModalOpen(false);
-    setHistorySummaries([]);
     setModuleKind("java");
     setActiveFilePath("Main.java");
     setSource(DEFAULT_JAVA_SOURCE);
@@ -3876,6 +3883,7 @@ function IdeApp() {
     clearAllFreeDrafts,
     nativeHost,
     resetGradeState,
+    resetHistoryState,
     resetUiPreferences,
     saveEngine,
     teardownCollabSession,
@@ -3901,7 +3909,9 @@ function IdeApp() {
     activeWorkspaceIdRef.current = null;
     const teardownPromise = teardownCollabSession(null);
     setCollabNotice(null);
-    historyRequestSeqRef.current += 1;
+    resetHistoryState();
+    setProjectSearchOpen(false);
+    setPinnedTaskStepId(null);
     saveEngine.resetFiles();
     appliedRouteKeyRef.current = "home";
     clearAllFreeDrafts();
@@ -3911,8 +3921,6 @@ function IdeApp() {
     setWorkspaceFiles([]);
     setActiveFileId(null);
     setGuestJavaFiles([{ id: 1, path: "Main.java", content: DEFAULT_JAVA_SOURCE }]);
-    setHistoryModalOpen(false);
-    setHistorySummaries([]);
     setPrimmPhase("predict");
     setPrimmPrediction("");
     setPrimmSavedPrediction(null);
@@ -3939,6 +3947,7 @@ function IdeApp() {
     clearAllFreeDrafts,
     nativeHost,
     resetGradeState,
+    resetHistoryState,
     resetUiPreferences,
     saveEngine,
     teardownCollabSession,
@@ -4473,12 +4482,13 @@ function IdeApp() {
           setActiveWorkspace(null);
           setWorkspaceFiles([]);
           setActiveFileId(null);
-          setHistoryModalOpen(false);
-          setHistorySummaries([]);
           resetGradeState();
           setSaveState("idle");
         }
 
+        resetHistoryState();
+        setProjectSearchOpen(false);
+        setPinnedTaskStepId(null);
         const nextDraft = prepareParsonsJavaDraft(
           freeDraftsRef.current.get("java"),
           code,
@@ -4509,6 +4519,7 @@ function IdeApp() {
       isExamMode,
       navigateToRoute,
       resetGradeState,
+      resetHistoryState,
       saveEngine,
     ],
   );
@@ -7591,6 +7602,7 @@ function IdeApp() {
       ) : null}
       {projectSearchOpen && ProjectSearchModalComp !== null ? (
         <ProjectSearchModalComp
+          key={`${principal?.userId ?? "guest"}:${workspaceSessionKey}`}
           open={projectSearchOpen}
           files={searchableProjectFiles}
           activeFilePath={effectiveEditorFilePath}
