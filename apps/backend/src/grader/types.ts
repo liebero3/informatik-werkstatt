@@ -1,0 +1,158 @@
+import type { AutomatonDocument, WordTestCase } from "@oide/edu-modules/automata";
+import type { BlockProgramDocument } from "@oide/edu-modules/blocks";
+import type { SqlDatasetSpec } from "@oide/sql-engine/equivalence";
+import type { SqlProfile } from "@oide/sql-engine/profile";
+
+export type GraderEngine = "java" | "python" | "blocks" | "automata" | "sql";
+
+export type NonSqliteGraderEngine = Exclude<GraderEngine, "sql">;
+
+export type UnifiedGraderErrorCode =
+  | "timeout"
+  | "oom"
+  | "output_limit"
+  | "crashed"
+  | "grader_busy"
+  | "invalid_request";
+
+export interface TurtleAssertions {
+  readonly minSegments?: number;
+  readonly maxSegments?: number;
+  readonly exactSegments?: number;
+  readonly closedPolygon?: boolean;
+  readonly minPathLength?: number;
+  readonly minVertices?: number;
+}
+
+export interface JavaGraderSourceFile {
+  readonly path: string;
+  readonly content: string;
+  readonly hidden?: boolean;
+}
+
+export interface JavaGradeRequest {
+  readonly engine: "java";
+  readonly files: readonly JavaGraderSourceFile[];
+  readonly maxSteps?: number;
+  readonly timeoutMs?: number;
+  readonly includeNrwStdlib?: boolean;
+  readonly includeQ2Stdlib?: boolean;
+  readonly includeDatabase?: boolean;
+  readonly includeNetwork?: boolean;
+  readonly includeTurtle?: boolean;
+}
+
+export interface PythonHiddenAssertion {
+  readonly expectedStdout?: string;
+  readonly stdoutContains?: string;
+  readonly turtleAssertions?: TurtleAssertions;
+}
+
+export interface PythonGradeRequest {
+  readonly engine: "python";
+  readonly source: string;
+  readonly maxSteps?: number;
+  readonly timeoutMs?: number;
+  readonly expectedStdout?: string;
+  readonly stdoutContains?: readonly string[];
+  readonly turtleAssertions?: TurtleAssertions;
+  readonly hiddenAssertions?: readonly PythonHiddenAssertion[];
+}
+
+export interface BlocksGradeRequest {
+  readonly engine: "blocks";
+  readonly document: BlockProgramDocument | string;
+  readonly maxSteps?: number;
+  readonly timeoutMs?: number;
+  readonly pressedKeys?: readonly string[];
+  readonly expectedStdout?: string;
+  readonly turtleAssertions?: TurtleAssertions;
+  readonly gridGoalRequired?: boolean;
+  readonly forbidCollisions?: boolean;
+}
+
+export interface AutomataGradeRequest {
+  readonly engine: "automata";
+  readonly studentDoc: AutomatonDocument | string;
+  readonly referenceDoc?: AutomatonDocument | string;
+  readonly wordTests?: readonly WordTestCase[];
+  readonly maxStates?: number;
+  readonly timeoutMs?: number;
+}
+
+export interface SqlGradeRequest {
+  readonly engine: "sql";
+  readonly studentSql: string;
+  readonly referenceSql?: string;
+  readonly datasets?: readonly SqlDatasetSpec[];
+  readonly seedSql?: string;
+  readonly orderSensitive?: boolean;
+  readonly columnAliasInsensitive?: boolean;
+  readonly profile?: SqlProfile;
+  readonly maxRows?: number;
+  readonly timeoutMs?: number;
+  readonly filePath?: string;
+}
+
+export type NonSqliteGradeRequest =
+  | JavaGradeRequest
+  | PythonGradeRequest
+  | BlocksGradeRequest
+  | AutomataGradeRequest;
+
+export type UnifiedGradeRequest = NonSqliteGradeRequest | SqlGradeRequest;
+
+export interface UnifiedGraderDiagnostic {
+  readonly severity: "error" | "warning" | "info";
+  readonly message: string;
+  readonly file?: string;
+  readonly line?: number;
+  readonly column?: number;
+}
+
+export interface UnifiedGraderTestResult {
+  readonly name: string;
+  readonly hidden: boolean;
+  readonly passed: boolean;
+  readonly status?: "passed" | "failed" | "error";
+  readonly message?: string;
+  readonly durationMs?: number;
+}
+
+export interface UnifiedGradeResponse {
+  readonly ok: boolean;
+  readonly engine: GraderEngine;
+  readonly passed: boolean;
+  readonly summary: string;
+  readonly totalTests: number;
+  readonly passedTests: number;
+  readonly failedTests: number;
+  readonly tests: readonly UnifiedGraderTestResult[];
+  readonly diagnostics?: readonly UnifiedGraderDiagnostic[];
+  readonly stdout?: string;
+  readonly counterexample?: string;
+  readonly durationMs: number;
+  readonly errorCode?: UnifiedGraderErrorCode;
+  readonly errorMessage?: string;
+}
+
+/**
+ * Defense-in-depth redaction pass: guarantees that any `hidden: true` test result
+ * NEVER leaks test names, inputs, expected/actual values, or assertion messages.
+ */
+export function redactHiddenTestResults(
+  tests: readonly UnifiedGraderTestResult[],
+): readonly UnifiedGraderTestResult[] {
+  let hiddenCounter = 0;
+  return tests.map((t): UnifiedGraderTestResult => {
+    if (!t.hidden) {
+      return t;
+    }
+    hiddenCounter += 1;
+    return {
+      name: `Versteckter Test #${hiddenCounter}`,
+      hidden: true,
+      passed: Boolean(t.passed),
+    };
+  });
+}

@@ -1,0 +1,725 @@
+/**
+ * Hardened Node 26 non-SQLite grader worker entrypoint.
+ *
+ * Spawned by `UnifiedGraderService` with:
+ * - `--permission` + strict `--allow-fs-read` (ZERO `--allow-fs-write`)
+ * - `--disallow-code-generation-from-strings`
+ * - `--no-experimental-sqlite`
+ * - Sanitized minimal `env` (ZERO inherited backend secrets)
+ * - Parent-side `SIGKILL` wall-clock + `VmRSS` memory + stdout/stderr watchdogs
+ *
+ * Reads a single JSON `NonSqliteGradeRequest` from `stdin` (capped at 2 MiB),
+ * executes the requested engine (`java`, `python`, `blocks`, `automata`),
+ * redacts all `hidden: true` test details, writes one compact JSON response to `stdout`,
+ * and exits cleanly.
+ */
+
+import {
+  checkEquivalence,
+  evaluateWordTests,
+  parseAutomatonDocument,
+  type AutomatonDocument,
+} from "@oide/edu-modules/automata";
+import { runBlocksProgram } from "@oide/edu-modules/blocks";
+import { runPython } from "@oide/edu-modules/python";
+import {
+  extractDeclaredTypeNames,
+  runJUnitTests,
+  type SourceFileInput,
+} from "@oide/java-engine";
+import { HeadlessStage } from "@oide/stage/headless";
+import {
+  redactHiddenTestResults,
+  type AutomataGradeRequest,
+  type BlocksGradeRequest,
+  type JavaGradeRequest,
+  type NonSqliteGradeRequest,
+  type PythonGradeRequest,
+  type TurtleAssertions,
+  type UnifiedGradeResponse,
+  type UnifiedGraderDiagnostic,
+  type UnifiedGraderTestResult,
+} from "./types.js";
+
+const MAX_STDIN_BYTES = 2 * 1024 * 1024; // 2 MiB
+
+/**
+ * Ring-3 defense-in-depth: seal `process.getBuiltinModule` before reading untrusted stdin.
+ */
+function sealBuiltinAccess(): void {
+  try {
+    Object.defineProperty(process, "getBuiltinModule", {
+      value: () => undefined,
+      writable: false,
+      configurable: false,
+    });
+  } catch {
+    // Already sealed or non-configurable
+  }
+}
+
+async function readBoundedStdin(maxBytes: number): Promise<string> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const rawChunk of process.stdin) {
+    const chunk = Buffer.isBuffer(rawChunk)
+      ? rawChunk
+      : Buffer.from(String(rawChunk), "utf8");
+    total += chunk.length;
+    if (total > maxBytes) {
+      throw new Error(`Grader stdin payload exceeded limit of ${maxBytes} bytes.`);
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+function evaluateTurtleAssertions(
+  stage: HeadlessStage,
+  assertions: TurtleAssertions,
+  hidden: boolean,
+): UnifiedGraderTestResult[] {
+  const results: UnifiedGraderTestResult[] = [];
+  const segCount = stage.drawnSegments.length;
+
+  if (assertions.minSegments !== undefined) {
+    const passed = segCount >= assertions.minSegments;
+    results.push({
+      name: "Turtle: Mindestanzahl Segmente",
+      hidden,
+      passed,
+      status: passed ? "passed" : "failed",
+      ...(passed
+        ? {}
+        : {
+            message: `Erwartet mindestens ${assertions.minSegments} Segmente, gezeichnet: ${segCount}.`,
+          }),
+    });
+  }
+
+  if (assertions.maxSegments !== undefined) {
+    const passed = segCount <= assertions.maxSegments;
+    results.push({
+      name: "Turtle: Maximalanzahl Segmente",
+      hidden,
+      passed,
+      status: passed ? "passed" : "failed",
+      ...(passed
+        ? {}
+        : {
+            message: `Erwartet höchstens ${assertions.maxSegments} Segmente, gezeichnet: ${segCount}.`,
+          }),
+    });
+  }
+
+  if (assertions.exactSegments !== undefined) {
+    const passed = segCount === assertions.exactSegments;
+    results.push({
+      name: "Turtle: Exakte Segmentanzahl",
+      hidden,
+      passed,
+      status: passed ? "passed" : "failed",
+      ...(passed
+        ? {}
+        : {
+            message: `Erwartet genau ${assertions.exactSegments} Segmente, gezeichnet: ${segCount}.`,
+          }),
+    });
+  }
+
+  if (assertions.closedPolygon !== undefined) {
+    const isClosed = stage.isClosedPolygon();
+    const passed = isClosed === assertions.closedPolygon;
+    results.push({
+      name: "Turtle: Geschlossenes Polygon",
+      hidden,
+      passed,
+      status: passed ? "passed" : "failed",
+      ...(passed
+        ? {}
+        : {
+            message: assertions.closedPolygon
+              ? "Der gezeichnete Pfad bildet kein geschlossenes Polygon."
+              : "Der gezeichnete Pfad sollte nicht geschlossen sein.",
+          }),
+    });
+  }
+
+  if (assertions.minPathLength !== undefined) {
+    const pathLen = stage.totalPathLength;
+    const passed = pathLen >= assertions.minPathLength;
+    results.push({
+      name: "Turtle: Mindest-Pfadlänge",
+      hidden,
+      passed,
+      status: passed ? "passed" : "failed",
+      ...(passed
+        ? {}
+        : {
+            message: `Erwartet Pfadlänge >= ${assertions.minPathLength}, tatsächlich: ${pathLen.toFixed(1)}.`,
+          }),
+    });
+  }
+
+  if (assertions.minVertices !== undefined) {
+    const vertices = stage.vertexCount;
+    const passed = vertices >= assertions.minVertices;
+    results.push({
+      name: "Turtle: Mindestanzahl Eckpunkte",
+      hidden,
+      passed,
+      status: passed ? "passed" : "failed",
+      ...(passed
+        ? {}
+        : {
+            message: `Erwartet mindestens ${assertions.minVertices} Eckpunkte, gefunden: ${vertices}.`,
+          }),
+    });
+  }
+
+  return results;
+}
+
+function gradeJava(request: JavaGradeRequest, startedAt: number): UnifiedGradeResponse {
+  const hiddenUris = new Set<string>();
+  const hiddenFiles: SourceFileInput[] = [];
+  const allFiles: SourceFileInput[] = [];
+
+  for (const f of request.files) {
+    const uri = f.path.startsWith("ws:///") ? f.path : `ws:///${f.path}`;
+    const src: SourceFileInput = { uri, source: f.content };
+    allFiles.push(src);
+    if (f.hidden === true) {
+      hiddenUris.add(uri);
+      hiddenFiles.push(src);
+    }
+  }
+
+  const hiddenClassNames = extractDeclaredTypeNames(hiddenFiles);
+
+  const report = runJUnitTests(allFiles, {
+    ...(request.maxSteps !== undefined ? { stepBudget: request.maxSteps } : {}),
+    ...(request.includeNrwStdlib !== undefined
+      ? { includeNrwStdlib: request.includeNrwStdlib }
+      : {}),
+    ...(request.includeQ2Stdlib !== undefined
+      ? { includeQ2Stdlib: request.includeQ2Stdlib }
+      : {}),
+    ...(request.includeDatabase !== undefined
+      ? { includeDatabase: request.includeDatabase }
+      : {}),
+    ...(request.includeNetwork !== undefined
+      ? { includeNetwork: request.includeNetwork }
+      : {}),
+    ...(request.includeTurtle !== undefined
+      ? { includeTurtle: request.includeTurtle }
+      : {}),
+  });
+
+  const diagnostics: UnifiedGraderDiagnostic[] = [];
+  for (const d of report.diagnostics) {
+    const uri = d.uri;
+    const severity: UnifiedGraderDiagnostic["severity"] =
+      d.severity === "warning"
+        ? "warning"
+        : d.severity === "info" || d.severity === "hint"
+          ? "info"
+          : "error";
+    if (hiddenUris.has(uri)) {
+      // Never leak hidden test file names, line numbers, or source diagnostics
+      diagnostics.push({
+        severity,
+        message: "Kompilierungsfehler im Zusammenhang mit einem versteckten Test.",
+      });
+    } else {
+      diagnostics.push({
+        severity,
+        message: d.headline,
+        file: uri.replace(/^ws:\/\/\//, ""),
+        line: d.lineCol.start.line,
+        column: d.lineCol.start.column,
+      });
+    }
+  }
+
+  const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
+
+  if (!report.compiled) {
+    return {
+      ok: true,
+      engine: "java",
+      passed: false,
+      summary: "Kompilierung fehlgeschlagen.",
+      totalTests: 0,
+      passedTests: 0,
+      failedTests: 0,
+      tests: [],
+      diagnostics,
+      durationMs,
+    };
+  }
+
+  const rawTests: UnifiedGraderTestResult[] = report.cases.map((tc) => {
+    const isHidden = hiddenClassNames.has(tc.className);
+    if (isHidden) {
+      return {
+        name: "Versteckter Test",
+        hidden: true,
+        passed: tc.status === "passed",
+      };
+    }
+    return {
+      name: `${tc.className}.${tc.methodName}`,
+      hidden: false,
+      passed: tc.status === "passed",
+      status: tc.status,
+      ...(tc.message !== undefined ? { message: tc.message } : {}),
+      durationMs: tc.durationMs,
+    };
+  });
+
+  const tests = redactHiddenTestResults(rawTests);
+  const totalTests = tests.length;
+  const passedTests = tests.filter((t) => t.passed).length;
+  const failedTests = totalTests - passedTests;
+  const passed = totalTests > 0 && failedTests === 0;
+
+  return {
+    ok: true,
+    engine: "java",
+    passed,
+    summary:
+      totalTests === 0
+        ? "Keine JUnit-5-@Test-Methoden gefunden."
+        : `${passedTests} von ${totalTests} Tests bestanden.`,
+    totalTests,
+    passedTests,
+    failedTests,
+    tests,
+    ...(diagnostics.length > 0 ? { diagnostics } : {}),
+    durationMs,
+  };
+}
+
+function gradePython(request: PythonGradeRequest, startedAt: number): UnifiedGradeResponse {
+  const run = runPython(request.source, {
+    trace: false,
+    ...(request.maxSteps !== undefined ? { maxSteps: request.maxSteps } : {}),
+  });
+
+  const stage = new HeadlessStage();
+  for (const pkt of run.stagePackets) {
+    stage.applyBatch(pkt);
+  }
+
+  const diagnostics: UnifiedGraderDiagnostic[] = run.diagnostics.map((d) => ({
+    severity: d.severity === "warning" ? "warning" : "error",
+    message: d.messageDe,
+    line: d.line,
+    column: d.col,
+  }));
+
+  const rawTests: UnifiedGraderTestResult[] = [];
+  const execPassed = run.exitStatus === "ok";
+  rawTests.push({
+    name: "Python-Ausführung ohne Fehler",
+    hidden: false,
+    passed: execPassed,
+    status: execPassed ? "passed" : "error",
+    ...(execPassed
+      ? {}
+      : {
+          message:
+            run.diagnostics[0]?.messageDe ??
+            `Ausführung abgebrochen (${run.exitStatus}).`,
+        }),
+  });
+
+  if (request.expectedStdout !== undefined) {
+    const passed = execPassed && run.stdout.trim() === request.expectedStdout.trim();
+    rawTests.push({
+      name: "Konsolenausgabe (stdout)",
+      hidden: false,
+      passed,
+      status: passed ? "passed" : "failed",
+      ...(passed
+        ? {}
+        : {
+            message: `Erwartete Ausgabe stimmt nicht überein (tatsächlich: ${JSON.stringify(run.stdout.trim())}).`,
+          }),
+    });
+  }
+
+  if (request.stdoutContains !== undefined) {
+    for (const needle of request.stdoutContains) {
+      const passed = execPassed && run.stdout.includes(needle);
+      rawTests.push({
+        name: `Ausgabe enthält "${needle}"`,
+        hidden: false,
+        passed,
+        status: passed ? "passed" : "failed",
+        ...(passed ? {} : { message: `Erwarteter Teilstring "${needle}" nicht gefunden.` }),
+      });
+    }
+  }
+
+  if (request.turtleAssertions !== undefined) {
+    if (execPassed) {
+      rawTests.push(...evaluateTurtleAssertions(stage, request.turtleAssertions, false));
+    } else {
+      rawTests.push({
+        name: "Turtle-Prüfung",
+        hidden: false,
+        passed: false,
+        status: "failed",
+        message: "Programm wurde nicht fehlerfrei beendet.",
+      });
+    }
+  }
+
+  if (request.hiddenAssertions !== undefined) {
+    for (const ha of request.hiddenAssertions) {
+      if (ha.expectedStdout !== undefined) {
+        rawTests.push({
+          name: "Versteckter Test",
+          hidden: true,
+          passed: execPassed && run.stdout.trim() === ha.expectedStdout.trim(),
+        });
+      }
+      if (ha.stdoutContains !== undefined) {
+        rawTests.push({
+          name: "Versteckter Test",
+          hidden: true,
+          passed: execPassed && run.stdout.includes(ha.stdoutContains),
+        });
+      }
+      if (ha.turtleAssertions !== undefined) {
+        const sub = execPassed
+          ? evaluateTurtleAssertions(stage, ha.turtleAssertions, true)
+          : [{ name: "Versteckter Test", hidden: true, passed: false }];
+        rawTests.push({
+          name: "Versteckter Test",
+          hidden: true,
+          passed: sub.every((s) => s.passed),
+        });
+      }
+    }
+  }
+
+  const tests = redactHiddenTestResults(rawTests);
+  const totalTests = tests.length;
+  const passedTests = tests.filter((t) => t.passed).length;
+  const failedTests = totalTests - passedTests;
+  const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
+
+  return {
+    ok: true,
+    engine: "python",
+    passed: totalTests > 0 && failedTests === 0,
+    summary: `${passedTests} von ${totalTests} Prüfungen bestanden.`,
+    totalTests,
+    passedTests,
+    failedTests,
+    tests,
+    ...(diagnostics.length > 0 ? { diagnostics } : {}),
+    stdout: run.stdout,
+    durationMs,
+  };
+}
+
+function gradeBlocks(request: BlocksGradeRequest, startedAt: number): UnifiedGradeResponse {
+  const run = runBlocksProgram(request.document, {
+    ...(request.maxSteps !== undefined ? { maxSteps: request.maxSteps } : {}),
+    ...(request.pressedKeys !== undefined ? { pressedKeys: request.pressedKeys } : {}),
+  });
+
+  const stage = new HeadlessStage();
+  for (const pkt of run.packets) {
+    stage.applyBatch(pkt);
+  }
+
+  const rawTests: UnifiedGraderTestResult[] = [];
+  const execPassed = run.terminatedReason === "completed" && run.error === undefined;
+  rawTests.push({
+    name: "Block-Programm erfolgreich beendet",
+    hidden: false,
+    passed: execPassed,
+    status: execPassed ? "passed" : "error",
+    ...(execPassed
+      ? {}
+      : {
+          message:
+            run.error ??
+            (run.terminatedReason === "max_steps"
+              ? "Maximale Schrittanzahl erreicht (Endlosschleife?)."
+              : "Ausführung fehlgeschlagen."),
+        }),
+  });
+
+  if (request.turtleAssertions !== undefined) {
+    if (execPassed) {
+      rawTests.push(...evaluateTurtleAssertions(stage, request.turtleAssertions, false));
+    } else {
+      rawTests.push({
+        name: "Turtle-Prüfung",
+        hidden: false,
+        passed: false,
+        status: "failed",
+        message: "Block-Programm wurde nicht fehlerfrei beendet.",
+      });
+    }
+  }
+
+  if (request.gridGoalRequired === true) {
+    const onGoal = execPassed && run.gridState?.isOnGoal === true;
+    rawTests.push({
+      name: "Labyrinth: Ziel erreicht",
+      hidden: false,
+      passed: onGoal,
+      status: onGoal ? "passed" : "failed",
+      ...(onGoal ? {} : { message: "Der Roboter hat das Zielfeld noch nicht erreicht." }),
+    });
+  }
+
+  if (request.forbidCollisions === true) {
+    const collisions = run.gridState?.collisions ?? stage.collisions;
+    const passed = execPassed && collisions === 0;
+    rawTests.push({
+      name: "Labyrinth: Keine Wandkollisionen",
+      hidden: false,
+      passed,
+      status: passed ? "passed" : "failed",
+      ...(passed ? {} : { message: `${collisions} Kollision(en) erkannt.` }),
+    });
+  }
+
+  if (request.expectedStdout !== undefined) {
+    const actualOut = run.stdout.join("\n").trim();
+    const passed = execPassed && actualOut === request.expectedStdout.trim();
+    rawTests.push({
+      name: "Ausgabe (Sage-Blöcke)",
+      hidden: false,
+      passed,
+      status: passed ? "passed" : "failed",
+      ...(passed ? {} : { message: `Erwartete Ausgabe stimmt nicht überein.` }),
+    });
+  }
+
+  const tests = redactHiddenTestResults(rawTests);
+  const totalTests = tests.length;
+  const passedTests = tests.filter((t) => t.passed).length;
+  const failedTests = totalTests - passedTests;
+  const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
+
+  return {
+    ok: true,
+    engine: "blocks",
+    passed: totalTests > 0 && failedTests === 0,
+    summary: `${passedTests} von ${totalTests} Prüfungen bestanden.`,
+    totalTests,
+    passedTests,
+    failedTests,
+    tests,
+    stdout: run.stdout.join("\n"),
+    durationMs,
+  };
+}
+
+function resolveAutomatonDoc(
+  input: AutomatonDocument | string,
+): { readonly ok: true; readonly doc: AutomatonDocument } | { readonly ok: false; readonly error: string } {
+  if (typeof input !== "string") {
+    return { ok: true, doc: input };
+  }
+  const parsed = parseAutomatonDocument(input);
+  if (!parsed.ok) {
+    return { ok: false, error: parsed.error };
+  }
+  return { ok: true, doc: parsed.doc };
+}
+
+function gradeAutomata(request: AutomataGradeRequest, startedAt: number): UnifiedGradeResponse {
+  const studentParsed = resolveAutomatonDoc(request.studentDoc);
+  if (!studentParsed.ok) {
+    return {
+      ok: true,
+      engine: "automata",
+      passed: false,
+      summary: "Ungültiges Automaten-Dokument.",
+      totalTests: 1,
+      passedTests: 0,
+      failedTests: 1,
+      tests: [
+        {
+          name: "Automaten-Syntax",
+          hidden: false,
+          passed: false,
+          status: "error",
+          message: studentParsed.error,
+        },
+      ],
+      durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+    };
+  }
+
+  const rawTests: UnifiedGraderTestResult[] = [];
+  let counterexample: string | undefined;
+
+  if (request.referenceDoc !== undefined) {
+    const refParsed = resolveAutomatonDoc(request.referenceDoc);
+    if (!refParsed.ok) {
+      return {
+        ok: false,
+        engine: "automata",
+        passed: false,
+        summary: "Ungültiger Referenz-Automat.",
+        totalTests: 0,
+        passedTests: 0,
+        failedTests: 0,
+        tests: [],
+        errorCode: "invalid_request",
+        errorMessage: refParsed.error,
+        durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+      };
+    }
+
+    const eq = checkEquivalence(
+      studentParsed.doc,
+      refParsed.doc,
+      request.maxStates !== undefined ? { maxStates: request.maxStates } : undefined,
+    );
+
+    if (eq.equivalent) {
+      rawTests.push({
+        name: "Sprachäquivalenz (L(Schüler) = L(Referenz))",
+        hidden: false,
+        passed: true,
+        status: "passed",
+      });
+    } else if ("counterexample" in eq) {
+      counterexample = eq.counterexample;
+      const wordLabel = eq.counterexample === "" ? "ε" : `"${eq.counterexample}"`;
+      rawTests.push({
+        name: "Sprachäquivalenz (L(Schüler) = L(Referenz))",
+        hidden: false,
+        passed: false,
+        status: "failed",
+        message: `Gegenbeispiel ${wordLabel}: Dein Automat ${eq.studentAccepts ? "akzeptiert" : "verwirft"}, Referenz ${eq.referenceAccepts ? "akzeptiert" : "verwirft"}.`,
+      });
+    } else {
+      rawTests.push({
+        name: "Sprachäquivalenz (L(Schüler) = L(Referenz))",
+        hidden: false,
+        passed: false,
+        status: "error",
+        message: eq.messageDe,
+      });
+    }
+  }
+
+  if (request.wordTests !== undefined && request.wordTests.length > 0) {
+    const batch = evaluateWordTests(studentParsed.doc, request.wordTests);
+    for (const r of batch.results) {
+      if (r.hidden) {
+        rawTests.push({
+          name: "Versteckter Test",
+          hidden: true,
+          passed: r.passed,
+        });
+      } else {
+        const wordLabel = r.word === "" ? "ε" : `"${r.word ?? ""}"`;
+        rawTests.push({
+          name: `Worttest ${wordLabel}`,
+          hidden: false,
+          passed: r.passed,
+          status: r.passed ? "passed" : "failed",
+          ...(r.passed ? {} : { message: r.messageDe }),
+        });
+      }
+    }
+  }
+
+  const tests = redactHiddenTestResults(rawTests);
+  const totalTests = tests.length;
+  const passedTests = tests.filter((t) => t.passed).length;
+  const failedTests = totalTests - passedTests;
+  const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
+
+  return {
+    ok: true,
+    engine: "automata",
+    passed: totalTests > 0 && failedTests === 0,
+    summary:
+      totalTests === 0
+        ? "Keine Automaten-Prüfungen konfiguriert."
+        : `${passedTests} von ${totalTests} Prüfungen bestanden.`,
+    totalTests,
+    passedTests,
+    failedTests,
+    tests,
+    ...(counterexample !== undefined ? { counterexample } : {}),
+    durationMs,
+  };
+}
+
+async function main(): Promise<void> {
+  sealBuiltinAccess();
+  const startedAt = performance.now();
+
+  try {
+    const raw = await readBoundedStdin(MAX_STDIN_BYTES);
+    const request = JSON.parse(raw) as NonSqliteGradeRequest;
+
+    let response: UnifiedGradeResponse;
+    switch (request.engine) {
+      case "java":
+        response = gradeJava(request, startedAt);
+        break;
+      case "python":
+        response = gradePython(request, startedAt);
+        break;
+      case "blocks":
+        response = gradeBlocks(request, startedAt);
+        break;
+      case "automata":
+        response = gradeAutomata(request, startedAt);
+        break;
+      default:
+        response = {
+          ok: false,
+          engine: "java",
+          passed: false,
+          summary: "Unbekannte Grader-Engine.",
+          totalTests: 0,
+          passedTests: 0,
+          failedTests: 0,
+          tests: [],
+          durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+          errorCode: "invalid_request",
+          errorMessage: `Unsupported worker engine: ${String((request as { engine?: unknown }).engine)}`,
+        };
+        break;
+    }
+
+    process.stdout.write(`${JSON.stringify(response)}\n`);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const fallback: UnifiedGradeResponse = {
+      ok: false,
+      engine: "java",
+      passed: false,
+      summary: "Interner Fehler im Grader-Worker.",
+      totalTests: 0,
+      passedTests: 0,
+      failedTests: 0,
+      tests: [],
+      durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+      errorCode: "crashed",
+      errorMessage: msg,
+    };
+    process.stdout.write(`${JSON.stringify(fallback)}\n`);
+    process.exitCode = 1;
+  }
+}
+
+void main();

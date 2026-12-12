@@ -26,6 +26,11 @@ import { registerBugReportRoutes } from "./routes/bug-reports.js";
 import { registerCourseRoutes } from "./routes/courses.js";
 import { registerBeamerRoutes } from "./routes/beamer.js";
 import { registerSqlRoutes, type RegisterSqlRoutesOptions } from "./routes/sql.js";
+import {
+  registerGraderRoutes,
+  type RegisterGraderRoutesOptions,
+} from "./routes/grader.js";
+import type { UnifiedGraderService } from "./grader/index.js";
 import { registerExamRoutes } from "./routes/exams.js";
 import { registerHelpQueueRoutes } from "./routes/help-queue.js";
 import { AgentAuthService } from "./agent/agent-auth.js";
@@ -43,6 +48,7 @@ export interface CreateAppOverrides {
   readonly lti13JwksResolver?: Lti13JwksResolver;
   readonly onZoneCookieViolation?: RegisterSecurityOptions["onZoneCookieViolation"];
   readonly sqlRoutes?: RegisterSqlRoutesOptions;
+  readonly graderRoutes?: Omit<RegisterGraderRoutesOptions, "dbManager">;
   readonly registerExtraRoutes?: (app: FastifyInstance) => void;
 }
 
@@ -57,6 +63,7 @@ export interface BackendApp {
   readonly sessionService: SessionService;
   readonly agentAuthService: AgentAuthService;
   readonly oidcAdapter: OidcAdapter | undefined;
+  readonly graderService: UnifiedGraderService;
   readonly shutdownCoordinator: ShutdownCoordinator;
   readonly close: () => Promise<void>;
 }
@@ -214,6 +221,10 @@ export function createApp(
   registerCourseRoutes(app, { dbManager, gitStore });
   registerBeamerRoutes(app, { dbManager, sessionService, broker });
   registerSqlRoutes(app, overrides?.sqlRoutes);
+  const graderService = registerGraderRoutes(app, {
+    dbManager,
+    ...overrides?.graderRoutes,
+  });
   registerExamRoutes(app, { dbManager, casStore, gitStore, broker });
   registerHelpQueueRoutes(app, { dbManager, broker, helpQueueService });
   if (config.enabledDocks.includes("agent")) {
@@ -302,6 +313,7 @@ export function createApp(
     sessionService,
     agentAuthService,
     oidcAdapter,
+    graderService,
     shutdownCoordinator,
     close: async () => {
       await shutdownCoordinator.shutdown();

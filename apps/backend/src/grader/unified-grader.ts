@@ -1,0 +1,610 @@
+import { spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  executeSqlInLockdown,
+  runIsolatedSqlGrader,
+} from "@oide/sql-engine/grader-node";
+import {
+  redactHiddenTestResults,
+  type NonSqliteGradeRequest,
+  type SqlGradeRequest,
+  type UnifiedGradeRequest,
+  type UnifiedGradeResponse,
+  type UnifiedGraderErrorCode,
+  type UnifiedGraderTestResult,
+} from "./types.js";
+
+const DEFAULT_MAX_CONCURRENT = 4;
+const DEFAULT_TIMEOUT_MS = 3_000;
+const DEFAULT_MAX_TIMEOUT_MS = 5_000;
+const MIN_TIMEOUT_MS = 100;
+const DEFAULT_MAX_RSS_BYTES = 256 * 1024 * 1024; // 256 MiB
+const DEFAULT_RSS_POLL_MS = 25;
+const DEFAULT_MAX_STDOUT_BYTES = 512 * 1024; // 512 KiB
+const DEFAULT_MAX_STDERR_BYTES = 64 * 1024; // 64 KiB
+
+const WORKER_WORKSPACE_PACKAGES = [
+  "contracts",
+  "edu-modules",
+  "java-engine",
+  "sql-engine",
+  "stage",
+  "ui",
+] as const;
+
+export interface GraderDistPaths {
+  readonly backendRoot: string;
+  readonly backendDistDir: string;
+  readonly workerEntryPath: string;
+  readonly repoRoot: string;
+  readonly readAllowList: readonly string[];
+}
+
+export interface UnifiedGraderServiceOptions {
+  /** Maximum concurrent grading worker child processes. @default 4 */
+  readonly maxConcurrent?: number;
+  /** Default wall-clock SIGKILL timeout in ms. @default 3000 */
+  readonly defaultTimeoutMs?: number;
+  /** Hard upper bound on wall-clock SIGKILL timeout in ms. @default 5000 */
+  readonly maxTimeoutMs?: number;
+  /** Maximum Linux VmRSS in bytes before SIGKILL. @default 268435456 (256 MiB) */
+  readonly maxRssBytes?: number;
+  /** Polling interval for Linux `/proc/<pid>/status` VmRSS check. @default 25 */
+  readonly rssPollIntervalMs?: number;
+  /** Maximum stdout bytes buffered from worker before SIGKILL. @default 524288 (512 KiB) */
+  readonly maxStdoutBytes?: number;
+  /** Maximum stderr bytes buffered from worker (truncated, no kill). @default 65536 (64 KiB) */
+  readonly maxStderrBytes?: number;
+  /** Optional override for compiled `worker-entry.js` path. */
+  readonly workerEntryPath?: string;
+}
+
+/**
+ * Resolves the compiled `apps/backend/dist/grader/worker-entry.js` path and the
+ * minimal read-only allowlist required by Node 26 `--permission` for ESM resolution
+ * of built workspace `dist/` bundles (ZERO `--allow-fs-write`, ZERO `src/` access).
+ */
+export function resolveGraderDistPaths(workerEntryOverride?: string): GraderDistPaths {
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  // Works identically whether running from `apps/backend/src/grader` (Vitest)
+  // or `apps/backend/dist/grader` (production build).
+  const backendRoot = path.resolve(currentDir, "../..");
+  const backendDistDir = path.join(backendRoot, "dist");
+  const workerEntryPath =
+    workerEntryOverride ?? path.join(backendDistDir, "grader", "worker-entry.js");
+  const repoRoot = path.resolve(backendRoot, "../..");
+
+  const candidates: string[] = [
+    backendDistDir,
+    path.join(backendRoot, "package.json"),
+    path.join(backendRoot, "node_modules"),
+    path.join(repoRoot, "node_modules"),
+  ];
+
+  for (const pkg of WORKER_WORKSPACE_PACKAGES) {
+    const pkgDir = path.join(repoRoot, "packages", pkg);
+    candidates.push(
+      path.join(pkgDir, "dist"),
+      path.join(pkgDir, "package.json"),
+      path.join(pkgDir, "node_modules"),
+    );
+  }
+
+  // Deduplicate while preserving deterministic order; keep existing paths (plus backendDistDir)
+  const seen = new Set<string>();
+  const readAllowList: string[] = [];
+  for (const candidate of candidates) {
+    const normalized = path.resolve(candidate);
+    if (seen.has(normalized)) {
+      continue;
+    }
+    if (normalized === path.resolve(backendDistDir) || existsSync(normalized)) {
+      seen.add(normalized);
+      readAllowList.push(normalized);
+    }
+  }
+
+  return {
+    backendRoot,
+    backendDistDir,
+    workerEntryPath,
+    repoRoot,
+    readAllowList,
+  };
+}
+
+/**
+ * Builds the exact Node 26 3-ring hardened CLI arguments for non-SQLite grader workers:
+ * - `--permission`
+ * - `--allow-fs-read=<path>` (read-only built `dist/` & package metadata; ZERO `--allow-fs-write`)
+ * - `--disallow-code-generation-from-strings` (blocks `eval` & `new Function` at V8 level)
+ * - `--no-experimental-sqlite` (physically removes `node:sqlite`)
+ */
+export function buildHardenedWorkerArgs(
+  paths: Pick<GraderDistPaths, "readAllowList" | "workerEntryPath">,
+  extraArgs: readonly string[] = [],
+): string[] {
+  const args: string[] = ["--permission"];
+  for (const allowPath of paths.readAllowList) {
+    args.push(`--allow-fs-read=${allowPath}`);
+  }
+  args.push(
+    "--disallow-code-generation-from-strings",
+    "--no-experimental-sqlite",
+    ...extraArgs,
+    paths.workerEntryPath,
+  );
+  return args;
+}
+
+/**
+ * Builds a strictly sanitized minimal environment for grader child processes.
+ * Zero secrets or tokens from the parent backend `process.env` are inherited.
+ */
+export function buildSanitizedWorkerEnv(): NodeJS.ProcessEnv {
+  return {
+    NODE_ENV: "production",
+    PATH: "",
+  };
+}
+
+/**
+ * Reads resident memory (`VmRSS`) in bytes for a Linux process via `/proc/<pid>/status`.
+ * Returns `null` on non-Linux hosts or if the process has already exited.
+ */
+export function readLinuxProcessRssBytes(pid: number): number | null {
+  if (process.platform !== "linux") {
+    return null;
+  }
+  try {
+    const status = readFileSync(`/proc/${pid}/status`, "utf8");
+    const match = /^VmRSS:\s+(\d+)\s+kB$/m.exec(status);
+    if (match === null || match[1] === undefined) {
+      return null;
+    }
+    return Number.parseInt(match[1], 10) * 1024;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * O(1) bounded concurrency semaphore that rejects excess grading bursts immediately
+ * with `false` so concurrent student submissions cannot DoS the server.
+ */
+export class GraderConcurrencySemaphore {
+  private activeCount = 0;
+  private readonly maxConcurrent: number;
+
+  constructor(maxConcurrent = DEFAULT_MAX_CONCURRENT) {
+    this.maxConcurrent = Math.max(1, Math.floor(maxConcurrent));
+  }
+
+  get active(): number {
+    return this.activeCount;
+  }
+
+  get max(): number {
+    return this.maxConcurrent;
+  }
+
+  tryAcquire(): boolean {
+    if (this.activeCount >= this.maxConcurrent) {
+      return false;
+    }
+    this.activeCount += 1;
+    return true;
+  }
+
+  release(): void {
+    if (this.activeCount > 0) {
+      this.activeCount -= 1;
+    }
+  }
+}
+
+/**
+ * Unified 3-Ring Hardened Node 26 Grader Service across all 5 engines:
+ * - `java`, `python`, `blocks`, `automata`: isolated Node 26 child process with
+ *   `--permission`, read-only `--allow-fs-read`, `--disallow-code-generation-from-strings`,
+ *   `--no-experimental-sqlite`, sanitized `env`, parent `SIGKILL` timeout + `VmRSS` watchdog.
+ * - `sql`: strictly delegated to `@oide/sql-engine/grader-node` (4-layer primordial lockdown).
+ */
+export class UnifiedGraderService {
+  private readonly semaphore: GraderConcurrencySemaphore;
+  private readonly defaultTimeoutMs: number;
+  private readonly maxTimeoutMs: number;
+  private readonly maxRssBytes: number;
+  private readonly rssPollIntervalMs: number;
+  private readonly maxStdoutBytes: number;
+  private readonly maxStderrBytes: number;
+  private readonly workerEntryOverride: string | undefined;
+
+  constructor(options?: UnifiedGraderServiceOptions) {
+    this.semaphore = new GraderConcurrencySemaphore(
+      options?.maxConcurrent ?? DEFAULT_MAX_CONCURRENT,
+    );
+    this.maxTimeoutMs = Math.max(
+      MIN_TIMEOUT_MS,
+      Math.floor(options?.maxTimeoutMs ?? DEFAULT_MAX_TIMEOUT_MS),
+    );
+    this.defaultTimeoutMs = Math.min(
+      this.maxTimeoutMs,
+      Math.max(MIN_TIMEOUT_MS, Math.floor(options?.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS)),
+    );
+    this.maxRssBytes = Math.max(
+      32 * 1024 * 1024,
+      Math.floor(options?.maxRssBytes ?? DEFAULT_MAX_RSS_BYTES),
+    );
+    this.rssPollIntervalMs = Math.max(
+      10,
+      Math.floor(options?.rssPollIntervalMs ?? DEFAULT_RSS_POLL_MS),
+    );
+    this.maxStdoutBytes = Math.max(
+      4 * 1024,
+      Math.floor(options?.maxStdoutBytes ?? DEFAULT_MAX_STDOUT_BYTES),
+    );
+    this.maxStderrBytes = Math.max(
+      4 * 1024,
+      Math.floor(options?.maxStderrBytes ?? DEFAULT_MAX_STDERR_BYTES),
+    );
+    this.workerEntryOverride = options?.workerEntryPath;
+  }
+
+  get activeWorkers(): number {
+    return this.semaphore.active;
+  }
+
+  get maxConcurrentWorkers(): number {
+    return this.semaphore.max;
+  }
+
+  private clampTimeout(requested?: number): number {
+    if (typeof requested !== "number" || !Number.isFinite(requested)) {
+      return this.defaultTimeoutMs;
+    }
+    return Math.min(this.maxTimeoutMs, Math.max(MIN_TIMEOUT_MS, Math.floor(requested)));
+  }
+
+  async grade(request: UnifiedGradeRequest): Promise<UnifiedGradeResponse> {
+    if (!this.semaphore.tryAcquire()) {
+      return {
+        ok: false,
+        engine: request.engine,
+        passed: false,
+        summary: "Grader ist derzeit ausgelastet. Bitte kurz warten und erneut versuchen.",
+        totalTests: 0,
+        passedTests: 0,
+        failedTests: 0,
+        tests: [],
+        durationMs: 0,
+        errorCode: "grader_busy",
+        errorMessage: "Grader concurrency limit reached.",
+      };
+    }
+
+    try {
+      const response =
+        request.engine === "sql"
+          ? await this.gradeSql(request)
+          : await this.gradeNonSqlite(request);
+
+      // Final defense-in-depth redaction pass on parent side
+      const tests = redactHiddenTestResults(response.tests);
+      return {
+        ...response,
+        tests,
+      };
+    } finally {
+      this.semaphore.release();
+    }
+  }
+
+  private async gradeSql(request: SqlGradeRequest): Promise<UnifiedGradeResponse> {
+    const timeoutMs = this.clampTimeout(request.timeoutMs);
+
+    if (
+      request.referenceSql !== undefined &&
+      request.datasets !== undefined &&
+      request.datasets.length > 0
+    ) {
+      const iso = await runIsolatedSqlGrader(
+        {
+          referenceSql: request.referenceSql,
+          studentSql: request.studentSql,
+          datasets: request.datasets,
+          ...(request.orderSensitive !== undefined
+            ? { orderSensitive: request.orderSensitive }
+            : {}),
+          ...(request.columnAliasInsensitive !== undefined
+            ? { columnAliasInsensitive: request.columnAliasInsensitive }
+            : {}),
+          ...(request.profile !== undefined ? { profile: request.profile } : {}),
+          ...(request.maxRows !== undefined ? { maxRows: request.maxRows } : {}),
+          ...(request.filePath !== undefined ? { filePath: request.filePath } : {}),
+        },
+        {
+          timeoutMs,
+          maxRssBytes: this.maxRssBytes,
+          maxStdoutBytes: this.maxStdoutBytes,
+          maxStderrBytes: this.maxStderrBytes,
+        },
+      );
+
+      if (!iso.ok) {
+        return {
+          ok: false,
+          engine: "sql",
+          passed: false,
+          summary: `SQL-Grader abgebrochen (${iso.errorCode}).`,
+          totalTests: 0,
+          passedTests: 0,
+          failedTests: 0,
+          tests: [],
+          durationMs: Math.round(iso.durationMs),
+          errorCode: iso.errorCode,
+          errorMessage: iso.message,
+        };
+      }
+
+      const rawTests: UnifiedGraderTestResult[] = iso.report.datasets.map((ds) => {
+        if (ds.hidden) {
+          return {
+            name: "Versteckter Test",
+            hidden: true,
+            passed: ds.passed,
+          };
+        }
+        return {
+          name: ds.name,
+          hidden: false,
+          passed: ds.passed,
+          status: ds.passed ? "passed" : "failed",
+          ...(ds.passed ? {} : { message: ds.messageDe }),
+          durationMs: Math.round(ds.durationMs),
+        };
+      });
+
+      const tests = redactHiddenTestResults(rawTests);
+      const totalTests = tests.length;
+      const passedTests = tests.filter((t) => t.passed).length;
+      const failedTests = totalTests - passedTests;
+
+      return {
+        ok: true,
+        engine: "sql",
+        passed: iso.report.passed,
+        summary: `${passedTests} von ${totalTests} SQL-Datensätzen bestanden.`,
+        totalTests,
+        passedTests,
+        failedTests,
+        tests,
+        ...(iso.report.diagnostics.length > 0
+          ? {
+              diagnostics: iso.report.diagnostics.map((d) => ({
+                severity:
+                  d.severity === "error" || d.severity === "warning" ? d.severity : "info",
+                message: d.messageDe,
+              })),
+            }
+          : {}),
+        durationMs: Math.round(iso.durationMs),
+      };
+    }
+
+    // Fallback: isolated SQL execution check when no referenceSql/datasets are supplied
+    const exec = await executeSqlInLockdown(
+      {
+        sql: request.studentSql,
+        seedSql: request.seedSql ?? "",
+        profile: request.profile ?? "abitur-nrw",
+        maxRows: request.maxRows ?? 200,
+        includeSteps: false,
+        includeSchema: false,
+      },
+      {
+        timeoutMs,
+        maxRssBytes: this.maxRssBytes,
+        maxStdoutBytes: this.maxStdoutBytes,
+        maxStderrBytes: this.maxStderrBytes,
+      },
+    );
+
+    if (!exec.ok) {
+      return {
+        ok: false,
+        engine: "sql",
+        passed: false,
+        summary: `SQL-Ausführung abgebrochen (${exec.errorCode}).`,
+        totalTests: 0,
+        passedTests: 0,
+        failedTests: 0,
+        tests: [],
+        durationMs: Math.round(exec.durationMs),
+        errorCode: exec.errorCode,
+        errorMessage: exec.message,
+      };
+    }
+
+    const queryPassed = exec.payload.result.error === undefined;
+    return {
+      ok: true,
+      engine: "sql",
+      passed: queryPassed,
+      summary: queryPassed
+        ? `SQL-Abfrage erfolgreich ausgeführt (${exec.payload.result.rowCount} Zeilen).`
+        : "SQL-Abfrage fehlgeschlagen.",
+      totalTests: 1,
+      passedTests: queryPassed ? 1 : 0,
+      failedTests: queryPassed ? 0 : 1,
+      tests: [
+        {
+          name: "SQL-Ausführung",
+          hidden: false,
+          passed: queryPassed,
+          status: queryPassed ? "passed" : "error",
+          ...(exec.payload.result.error !== undefined
+            ? { message: exec.payload.result.error }
+            : {}),
+        },
+      ],
+      durationMs: Math.round(exec.durationMs),
+    };
+  }
+
+  private gradeNonSqlite(request: NonSqliteGradeRequest): Promise<UnifiedGradeResponse> {
+    const start = performance.now();
+    const timeoutMs = this.clampTimeout(request.timeoutMs);
+    const paths = resolveGraderDistPaths(this.workerEntryOverride);
+    const args = buildHardenedWorkerArgs(paths);
+    const env = buildSanitizedWorkerEnv();
+
+    return new Promise<UnifiedGradeResponse>((resolve) => {
+      let settled = false;
+      let killedReason: "timeout" | "oom" | "output_limit" | null = null;
+      const stdoutChunks: Buffer[] = [];
+      const stderrChunks: Buffer[] = [];
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
+
+      const child = spawn(process.execPath, args, {
+        stdio: ["pipe", "pipe", "pipe"],
+        env,
+      });
+
+      const finish = (response: UnifiedGradeResponse): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timeoutTimer);
+        clearInterval(rssTimer);
+        resolve(response);
+      };
+
+      const makeError = (
+        errorCode: UnifiedGraderErrorCode,
+        message: string,
+      ): UnifiedGradeResponse => ({
+        ok: false,
+        engine: request.engine,
+        passed: false,
+        summary: `Grader-Worker abgebrochen (${errorCode}).`,
+        totalTests: 0,
+        passedTests: 0,
+        failedTests: 0,
+        tests: [],
+        durationMs: Math.max(0, Math.round(performance.now() - start)),
+        errorCode,
+        errorMessage: message,
+      });
+
+      const timeoutTimer = setTimeout(() => {
+        killedReason = "timeout";
+        child.kill("SIGKILL");
+      }, timeoutMs);
+
+      const rssTimer = setInterval(() => {
+        if (child.pid === undefined) {
+          return;
+        }
+        const rssBytes = readLinuxProcessRssBytes(child.pid);
+        if (rssBytes !== null && rssBytes > this.maxRssBytes) {
+          killedReason = "oom";
+          child.kill("SIGKILL");
+        }
+      }, this.rssPollIntervalMs);
+
+      child.stdout.on("data", (chunk: Buffer) => {
+        if (killedReason !== null) {
+          return;
+        }
+        if (stdoutBytes + chunk.length > this.maxStdoutBytes) {
+          killedReason = "output_limit";
+          child.kill("SIGKILL");
+          return;
+        }
+        stdoutBytes += chunk.length;
+        stdoutChunks.push(chunk);
+      });
+
+      child.stderr.on("data", (chunk: Buffer) => {
+        if (stderrBytes >= this.maxStderrBytes) {
+          return;
+        }
+        const remaining = this.maxStderrBytes - stderrBytes;
+        const slice = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
+        stderrBytes += slice.length;
+        stderrChunks.push(slice);
+      });
+
+      child.on("error", (err: Error) => {
+        finish(makeError("crashed", `Failed to spawn hardened grader worker: ${err.message}`));
+      });
+
+      child.on("close", (code, signal) => {
+        const durationMs = Math.max(0, Math.round(performance.now() - start));
+
+        if (killedReason === "timeout") {
+          finish(
+            makeError(
+              "timeout",
+              `Grader worker exceeded timeout (${timeoutMs} ms) and was terminated with SIGKILL.`,
+            ),
+          );
+          return;
+        }
+
+        if (killedReason === "oom") {
+          finish(
+            makeError(
+              "oom",
+              `Grader worker exceeded VmRSS memory limit (${this.maxRssBytes} bytes) and was terminated with SIGKILL.`,
+            ),
+          );
+          return;
+        }
+
+        if (killedReason === "output_limit") {
+          finish(
+            makeError(
+              "output_limit",
+              `Grader worker exceeded stdout limit (${this.maxStdoutBytes} bytes) and was terminated with SIGKILL.`,
+            ),
+          );
+          return;
+        }
+
+        const stdoutText = Buffer.concat(stdoutChunks).toString("utf8").trim();
+        if (stdoutText.length === 0) {
+          const stderrText = Buffer.concat(stderrChunks).toString("utf8").trim();
+          finish(
+            makeError(
+              "crashed",
+              `Grader worker exited without output (code=${String(code)}, signal=${String(signal)})${stderrText.length > 0 ? `: ${stderrText.slice(0, 300)}` : ""}`,
+            ),
+          );
+          return;
+        }
+
+        try {
+          const parsed = JSON.parse(stdoutText) as UnifiedGradeResponse;
+          finish({
+            ...parsed,
+            durationMs,
+          });
+        } catch (parseErr: unknown) {
+          const msg = parseErr instanceof Error ? parseErr.message : String(parseErr);
+          finish(makeError("crashed", `Failed to parse grader worker JSON output: ${msg}`));
+        }
+      });
+
+      child.stdin.on("error", () => {
+        // Ignore EPIPE if child was terminated early
+      });
+      child.stdin.end(JSON.stringify(request));
+    });
+  }
+}

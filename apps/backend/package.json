@@ -44,7 +44,10 @@
   "dependencies": {
     "@fastify/type-provider-typebox": "catalog:",
     "@oide/contracts": "workspace:*",
+    "@oide/edu-modules": "workspace:*",
+    "@oide/java-engine": "workspace:*",
     "@oide/sql-engine": "workspace:*",
+    "@oide/stage": "workspace:*",
     "ajv": "catalog:",
     "ajv-formats": "catalog:",
     "fastify": "catalog:",
