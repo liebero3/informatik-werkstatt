@@ -153,6 +153,37 @@ function defaultFetch(input: string, init?: { readonly method?: string; readonly
   return fetch(input, init);
 }
 
+class InvalidParamsError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InvalidParamsError";
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseStrictAssignmentId(raw: unknown): string {
+  if (typeof raw !== "string" || !/^\d+$/.test(raw)) {
+    throw new InvalidParamsError("Parameter 'assignmentId' must be a positive integer string");
+  }
+  return raw;
+}
+
+function parseStrictPublicId(raw: unknown): string {
+  if (
+    typeof raw !== "string" ||
+    raw.length === 0 ||
+    raw === "." ||
+    raw === ".." ||
+    !/^[A-Za-z0-9._-]+$/.test(raw)
+  ) {
+    throw new InvalidParamsError("Parameter 'publicId' must be a valid bug report identifier");
+  }
+  return raw;
+}
+
 /**
  * Thin stdio JSON-RPC 2.0 MCP adapter (`oide mcp`).
  * Zero HTTP server: discovers granted scopes via `GET /api/v2/agent/me` and
@@ -202,8 +233,28 @@ export class McpStdioServer {
     return [...this.registeredTools.keys()];
   }
 
-  async handleMessage(req: JsonRpcRequest): Promise<JsonRpcResponse | null> {
-    const id = req.id ?? null;
+  async handleMessage(rawReq: unknown): Promise<JsonRpcResponse | null> {
+    if (
+      !isPlainObject(rawReq) ||
+      rawReq["jsonrpc"] !== "2.0" ||
+      typeof rawReq["method"] !== "string" ||
+      rawReq["method"].length === 0
+    ) {
+      const maybeId =
+        isPlainObject(rawReq) &&
+        (typeof rawReq["id"] === "string" || typeof rawReq["id"] === "number")
+          ? rawReq["id"]
+          : null;
+      return {
+        jsonrpc: "2.0",
+        id: maybeId,
+        error: { code: -32600, message: "Invalid Request" },
+      };
+    }
+
+    const req = rawReq as unknown as JsonRpcRequest;
+    const id =
+      typeof req.id === "string" || typeof req.id === "number" ? req.id : null;
 
     if (req.method === "notifications/initialized") {
       return null;
@@ -291,6 +342,16 @@ export class McpStdioServer {
           },
         };
       } catch (err: unknown) {
+        if (err instanceof InvalidParamsError) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: err.message,
+            },
+          };
+        }
         return {
           jsonrpc: "2.0",
           id,
@@ -326,9 +387,9 @@ export class McpStdioServer {
         continue;
       }
 
-      let parsed: JsonRpcRequest;
+      let parsed: unknown;
       try {
-        parsed = JSON.parse(line) as JsonRpcRequest;
+        parsed = JSON.parse(line) as unknown;
       } catch {
         const errResp: JsonRpcResponse = {
           jsonrpc: "2.0",
@@ -355,7 +416,7 @@ export class McpStdioServer {
         return this.apiRequest("GET", "/api/v2/agent/me");
 
       case "oide_list_submissions": {
-        const assignmentId = encodeURIComponent(String(args["assignmentId"] ?? ""));
+        const assignmentId = parseStrictAssignmentId(args["assignmentId"]);
         const purpose =
           typeof args["purpose"] === "string"
             ? `?purpose=${encodeURIComponent(args["purpose"])}`
@@ -367,7 +428,7 @@ export class McpStdioServer {
       }
 
       case "oide_create_hint_drafts": {
-        const assignmentId = encodeURIComponent(String(args["assignmentId"] ?? ""));
+        const assignmentId = parseStrictAssignmentId(args["assignmentId"]);
         return this.apiRequest(
           "POST",
           `/api/v2/agent/assignments/${assignmentId}/hints`,
@@ -376,7 +437,7 @@ export class McpStdioServer {
       }
 
       case "oide_save_plenum_briefing": {
-        const assignmentId = encodeURIComponent(String(args["assignmentId"] ?? ""));
+        const assignmentId = parseStrictAssignmentId(args["assignmentId"]);
         const { assignmentId: _ignored, ...payload } = args;
         return this.apiRequest(
           "POST",
@@ -395,12 +456,12 @@ export class McpStdioServer {
       }
 
       case "oide_get_bug_report": {
-        const publicId = encodeURIComponent(String(args["publicId"] ?? ""));
+        const publicId = parseStrictPublicId(args["publicId"]);
         return this.apiRequest("GET", `/api/v2/agent/bug-reports/${publicId}`);
       }
 
       case "oide_triage_bug_report": {
-        const publicId = encodeURIComponent(String(args["publicId"] ?? ""));
+        const publicId = parseStrictPublicId(args["publicId"]);
         const { publicId: _ignored, ...payload } = args;
         return this.apiRequest(
           "PATCH",

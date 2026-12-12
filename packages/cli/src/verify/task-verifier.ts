@@ -1,4 +1,10 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import {
+  existsSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import path from "node:path";
 import { Value } from "@oide/contracts";
 import {
@@ -42,6 +48,73 @@ export interface CourseVerifyResult {
 
 export type PathVerifyResult = TaskVerifyResult | CourseVerifyResult;
 
+type ContainedPathResult =
+  | { readonly ok: true; readonly absPath: string }
+  | { readonly ok: false; readonly reason: string };
+
+function isWithinBase(baseDir: string, targetPath: string): boolean {
+  const rel = path.relative(baseDir, targetPath);
+  return (
+    rel !== ".." &&
+    !rel.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(rel)
+  );
+}
+
+/**
+ * Strictly resolves a manifest-referenced path inside `baseAbsDir`, rejecting
+ * absolute paths, `..` traversal, and symlinks escaping `baseAbsDir`.
+ */
+export function resolveContainedPath(
+  baseAbsDir: string,
+  rawRelPath: string,
+): ContainedPathResult {
+  if (
+    rawRelPath.length === 0 ||
+    rawRelPath.includes("\0") ||
+    path.isAbsolute(rawRelPath) ||
+    /^[A-Za-z]:/.test(rawRelPath) ||
+    rawRelPath.startsWith("\\")
+  ) {
+    return {
+      ok: false,
+      reason: `Path '${rawRelPath}' must be a relative path within '${baseAbsDir}'.`,
+    };
+  }
+
+  const candidate = path.resolve(baseAbsDir, rawRelPath);
+  if (!isWithinBase(baseAbsDir, candidate)) {
+    return {
+      ok: false,
+      reason: `Path '${rawRelPath}' escapes base directory '${baseAbsDir}'.`,
+    };
+  }
+
+  if (existsSync(baseAbsDir)) {
+    const realBase = realpathSync(baseAbsDir);
+    // Walk up until an existing path is found so symlinked parents cannot escape either.
+    let probe = candidate;
+    while (!existsSync(probe)) {
+      const parent = path.dirname(probe);
+      if (parent === probe) {
+        break;
+      }
+      probe = parent;
+    }
+    if (existsSync(probe)) {
+      const realProbe = realpathSync(probe);
+      if (!isWithinBase(realBase, realProbe)) {
+        return {
+          ok: false,
+          reason: `Path '${rawRelPath}' resolves outside base directory via symlink.`,
+        };
+      }
+    }
+  }
+
+  return { ok: true, absPath: candidate };
+}
+
 function findManifestFile(
   dirPath: string,
   candidates: readonly string[],
@@ -55,7 +128,12 @@ function findManifestFile(
   return null;
 }
 
-function collectFilesRecursive(dirPath: string, out: string[] = []): string[] {
+function collectFilesRecursive(
+  dirPath: string,
+  realBase: string,
+  diagnostics: VerifyDiagnostic[],
+  out: string[] = [],
+): string[] {
   if (!existsSync(dirPath)) {
     return out;
   }
@@ -65,8 +143,32 @@ function collectFilesRecursive(dirPath: string, out: string[] = []): string[] {
       continue;
     }
     const full = path.join(dirPath, entry.name);
+    if (entry.isSymbolicLink()) {
+      let realTarget: string;
+      try {
+        realTarget = realpathSync(full);
+      } catch {
+        continue;
+      }
+      if (!isWithinBase(realBase, realTarget)) {
+        diagnostics.push({
+          severity: "error",
+          code: "PATH_TRAVERSAL_FORBIDDEN",
+          message: `Symlink '${path.relative(realBase, full)}' escapes task directory.`,
+          filePath: path.relative(realBase, full),
+        });
+        continue;
+      }
+      const st = statSync(realTarget);
+      if (st.isDirectory()) {
+        collectFilesRecursive(realTarget, realBase, diagnostics, out);
+      } else if (st.isFile()) {
+        out.push(realTarget);
+      }
+      continue;
+    }
     if (entry.isDirectory()) {
-      collectFilesRecursive(full, out);
+      collectFilesRecursive(full, realBase, diagnostics, out);
     } else if (entry.isFile()) {
       out.push(full);
     }
@@ -132,14 +234,14 @@ function checkLockMarkers(filePath: string, content: string): VerifyDiagnostic[]
 
 function scanDirectoryHygiene(dirPath: string): VerifyDiagnostic[] {
   const diagnostics: VerifyDiagnostic[] = [];
-  const files = collectFilesRecursive(dirPath);
+  const realBase = existsSync(dirPath) ? realpathSync(dirPath) : dirPath;
+  const files = collectFilesRecursive(dirPath, realBase, diagnostics);
 
   for (const fullPath of files) {
-    const relPath = path.relative(dirPath, fullPath);
+    const relPath = path.relative(realBase, fullPath);
     let content: string;
     try {
       const buf = readFileSync(fullPath);
-      // Skip binary files containing NUL bytes.
       if (buf.includes(0)) {
         continue;
       }
@@ -164,8 +266,9 @@ function scanDirectoryHygiene(dirPath: string): VerifyDiagnostic[] {
   return diagnostics;
 }
 
-function findFirstSqlFile(dirPath: string): string | null {
-  const files = collectFilesRecursive(dirPath).filter((f) =>
+function findFirstSqlFile(dirPath: string, realBase: string): string | null {
+  const dummyDiags: VerifyDiagnostic[] = [];
+  const files = collectFilesRecursive(dirPath, realBase, dummyDiags).filter((f) =>
     f.toLowerCase().endsWith(".sql"),
   );
   files.sort();
@@ -180,24 +283,27 @@ function runInProcessSqlVerification(
     return [];
   }
 
-  const solutionAbs = path.resolve(dirPath, manifest.files.solutionDir);
-  if (!existsSync(solutionAbs)) {
+  const solutionCheck = resolveContainedPath(dirPath, manifest.files.solutionDir);
+  if (!solutionCheck.ok || !existsSync(solutionCheck.absPath)) {
     return [];
   }
 
-  const solutionSqlPath = findFirstSqlFile(solutionAbs);
+  const realBase = realpathSync(dirPath);
+  const solutionSqlPath = findFirstSqlFile(solutionCheck.absPath, realBase);
   if (solutionSqlPath === null) {
     return [];
   }
 
-  // Locate optional seed.sql in task dir or testing tier dirs.
-  const seedCandidates = [
+  const seedCandidates: string[] = [
     path.join(dirPath, "seed.sql"),
     path.join(dirPath, "db", "seed.sql"),
-    ...(manifest.testing?.tiers.map((t) =>
-      path.resolve(dirPath, t.dir, "seed.sql"),
-    ) ?? []),
   ];
+  for (const tier of manifest.testing?.tiers ?? []) {
+    const tierCheck = resolveContainedPath(dirPath, tier.dir);
+    if (tierCheck.ok) {
+      seedCandidates.push(path.join(tierCheck.absPath, "seed.sql"));
+    }
+  }
   const seedPath = seedCandidates.find(
     (p) => existsSync(p) && statSync(p).isFile(),
   );
@@ -208,7 +314,7 @@ function runInProcessSqlVerification(
     referenceSql: solutionSql,
     studentSql: solutionSql,
     datasets: [{ name: "default", seedSql }],
-    filePath: path.relative(dirPath, solutionSqlPath),
+    filePath: path.relative(realBase, solutionSqlPath),
   });
 
   if (!report.passed) {
@@ -221,7 +327,7 @@ function runInProcessSqlVerification(
         severity: "error",
         code: "SQL_SOLUTION_VERIFICATION_FAILED",
         message: `In-process SQL solution verification failed: ${detail}`,
-        filePath: path.relative(dirPath, solutionSqlPath),
+        filePath: path.relative(realBase, solutionSqlPath),
       },
     ];
   }
@@ -231,7 +337,8 @@ function runInProcessSqlVerification(
 
 /**
  * Verifies a single atomic task directory (`oide.yaml`), checking schema,
- * safety invariants, secret hygiene, balanced lock markers, and in-process SQL.
+ * safety invariants, strict path containment, secret hygiene, balanced lock
+ * markers, and in-process SQL.
  */
 export function verifyTaskDir(dirPath: string): TaskVerifyResult {
   const absDir = path.resolve(dirPath);
@@ -289,9 +396,16 @@ export function verifyTaskDir(dirPath: string): TaskVerifyResult {
     });
   }
 
-  // Verify declared starter/solution directories exist.
-  const starterAbs = path.resolve(absDir, manifest.files.starterDir);
-  if (!existsSync(starterAbs)) {
+  // Strict path containment checks on ALL referenced task paths.
+  const starterCheck = resolveContainedPath(absDir, manifest.files.starterDir);
+  if (!starterCheck.ok) {
+    diagnostics.push({
+      severity: "error",
+      code: "PATH_TRAVERSAL_FORBIDDEN",
+      message: starterCheck.reason,
+      filePath: manifest.files.starterDir,
+    });
+  } else if (!existsSync(starterCheck.absPath)) {
     diagnostics.push({
       severity: "error",
       code: "STARTER_DIR_MISSING",
@@ -299,9 +413,17 @@ export function verifyTaskDir(dirPath: string): TaskVerifyResult {
       filePath: manifest.files.starterDir,
     });
   }
+
   if (manifest.files.solutionDir !== undefined) {
-    const solutionAbs = path.resolve(absDir, manifest.files.solutionDir);
-    if (!existsSync(solutionAbs)) {
+    const solCheck = resolveContainedPath(absDir, manifest.files.solutionDir);
+    if (!solCheck.ok) {
+      diagnostics.push({
+        severity: "error",
+        code: "PATH_TRAVERSAL_FORBIDDEN",
+        message: solCheck.reason,
+        filePath: manifest.files.solutionDir,
+      });
+    } else if (!existsSync(solCheck.absPath)) {
       diagnostics.push({
         severity: "error",
         code: "SOLUTION_DIR_MISSING",
@@ -311,7 +433,26 @@ export function verifyTaskDir(dirPath: string): TaskVerifyResult {
     }
   }
 
-  // Hygiene checks: hardcoded secrets & balanced @oide:locked-start / @oide:locked-end markers.
+  const extraOptionalPaths: Array<string | undefined> = [
+    manifest.files.statement,
+    manifest.exam?.variantBDir,
+    ...(manifest.testing?.tiers.map((t) => t.dir) ?? []),
+    ...(manifest.testing?.misconceptionChecks?.map((m) => m.dir) ?? []),
+  ];
+  for (const relPath of extraOptionalPaths) {
+    if (relPath === undefined) continue;
+    const check = resolveContainedPath(absDir, relPath);
+    if (!check.ok) {
+      diagnostics.push({
+        severity: "error",
+        code: "PATH_TRAVERSAL_FORBIDDEN",
+        message: check.reason,
+        filePath: relPath,
+      });
+    }
+  }
+
+  // Hygiene checks: hardcoded secrets, symlink containment & balanced lock markers.
   diagnostics.push(...scanDirectoryHygiene(absDir));
 
   // In-process SQL verification when module === "sql".
@@ -328,8 +469,8 @@ export function verifyTaskDir(dirPath: string): TaskVerifyResult {
 }
 
 /**
- * Verifies a course composition directory (`oide-course.yaml`), including all
- * referenced task directories and `continueFromSlug` DAG cycle checks.
+ * Verifies a course composition directory (`oide-course.yaml`), including strict
+ * path containment, all referenced task directories, and `continueFromSlug` DAG cycles.
  */
 export function verifyCourseDir(dirPath: string): CourseVerifyResult {
   const absDir = path.resolve(dirPath);
@@ -394,12 +535,39 @@ export function verifyCourseDir(dirPath: string): CourseVerifyResult {
   }
 
   const course = parsed;
+
+  // Strict path containment on course database seed paths.
+  for (const dbSpec of course.databases ?? []) {
+    for (const seedRel of [dbSpec.sqlSeed, dbSpec.checkSqlSeed]) {
+      if (seedRel === undefined) continue;
+      const check = resolveContainedPath(absDir, seedRel);
+      if (!check.ok) {
+        diagnostics.push({
+          severity: "error",
+          code: "PATH_TRAVERSAL_FORBIDDEN",
+          message: check.reason,
+          filePath: seedRel,
+        });
+      }
+    }
+  }
+
   const taskSlugByPath = new Map<string, string>();
 
   for (const block of course.blocks) {
     for (const entry of block.tasks) {
-      const taskAbs = path.resolve(absDir, entry.path);
-      const res = verifyTaskDir(taskAbs);
+      const taskCheck = resolveContainedPath(absDir, entry.path);
+      if (!taskCheck.ok) {
+        diagnostics.push({
+          severity: "error",
+          code: "PATH_TRAVERSAL_FORBIDDEN",
+          message: taskCheck.reason,
+          filePath: entry.path,
+        });
+        continue;
+      }
+
+      const res = verifyTaskDir(taskCheck.absPath);
       taskResults.push(res);
       if (res.manifest !== undefined) {
         taskSlugByPath.set(entry.path, res.manifest.slug);
@@ -425,7 +593,6 @@ export function verifyCourseDir(dirPath: string): CourseVerifyResult {
     });
   }
 
-  // Check course manifest itself for secret leaks.
   const manifestContent = readFileSync(manifestPath, "utf8");
   const secretMatch = SECRET_LEAK_RE.exec(manifestContent);
   if (secretMatch !== null) {

@@ -18,6 +18,13 @@ const MS_PER_DAY = 24 * MS_PER_HOUR;
 export const MAX_AGENT_KEY_TTL_DAYS = 90;
 export const DEFAULT_ROTATION_GRACE_HOURS = 24;
 
+export const PROFILE_MAX_TTL_DAYS: Readonly<Record<AgentKeyProfile, number>> = {
+  "interactive-mcp": 30,
+  "gitops-ci": 30,
+  "nightly-daemon": 90,
+  "bug-triage": 90,
+};
+
 export interface AgentKeyContext {
   readonly id: number;
   readonly publicId: string;
@@ -165,13 +172,19 @@ export class AgentAuthService {
   }
 
   createAgentKey(input: CreateAgentKeyInput): CreatedAgentKey {
+    const trimmedName = input.name.trim();
+    if (trimmedName.length === 0) {
+      throw new Error("Agent key name must not be empty or whitespace-only");
+    }
+
+    const maxTtlForProfile = PROFILE_MAX_TTL_DAYS[input.profile];
     if (
       !Number.isSafeInteger(input.expiresInDays) ||
       input.expiresInDays < 1 ||
-      input.expiresInDays > MAX_AGENT_KEY_TTL_DAYS
+      input.expiresInDays > maxTtlForProfile
     ) {
       throw new Error(
-        `expiresInDays must be an integer between 1 and ${MAX_AGENT_KEY_TTL_DAYS}`,
+        `expiresInDays for profile '${input.profile}' must be an integer between 1 and ${maxTtlForProfile}`,
       );
     }
 
@@ -361,7 +374,11 @@ export class AgentAuthService {
       this.revokedPublicIds.add(publicId);
       return null;
     }
-    if (row.owner_is_locked === 1 || row.expires_at <= nowIso) {
+    if (
+      row.owner_is_locked === 1 ||
+      row.owner_school_role === "student" ||
+      row.expires_at <= nowIso
+    ) {
       return null;
     }
 

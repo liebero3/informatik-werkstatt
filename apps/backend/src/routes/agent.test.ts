@@ -187,6 +187,9 @@ describe("Agent-API 2.0 (/api/v2/agent/*) & Security Invariants", () => {
     const tampered =
       subA1.slice(0, -2) + (subA1.endsWith("AA") ? "BB" : "AA");
     expect(decodeSubmissionId(masterKey, salt1, "kidAAAAAAAAA", 10, tampered)).toBeNull();
+    // Non-canonical base64url (trailing junk characters) fails authentication.
+    expect(decodeSubmissionId(masterKey, salt1, "kidAAAAAAAAA", 10, `${subA1}A`)).toBeNull();
+    expect(decodeSubmissionId(masterKey, salt1, "kidAAAAAAAAA", 10, `${subA1}==`)).toBeNull();
 
     // Daily salted IP hash changes across dates and never leaks raw IP.
     const ipHashDay1 = hashClientIp(masterKey, "192.168.10.42", "2026-12-12T10:00:00Z");
@@ -823,6 +826,7 @@ describe("Agent-API 2.0 (/api/v2/agent/*) & Security Invariants", () => {
         status: "confirmed_engine_bug",
         oracleVerdict: "ORACLE_ACCEPTS_ENGINE_REJECTS",
         agentNotes: "Reproduced via javac 25 oracle",
+        linkedPrUrl: "https://github.com/liebero3/informatik-werkstatt/pull/99",
       },
     });
     expect(triageOkRes.statusCode).toBe(200);
@@ -830,5 +834,221 @@ describe("Agent-API 2.0 (/api/v2/agent/*) & Security Invariants", () => {
       status: "confirmed_engine_bug",
       oracleVerdict: "ORACLE_ACCEPTS_ENGINE_REJECTS",
     });
+
+    // Reject non-https linkedPrUrl (400).
+    const badPrUrlRes = await backend.app.inject({
+      method: "PATCH",
+      url: `/api/v2/agent/bug-reports/${normalPublicId}/triage`,
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${key.token}`,
+      },
+      payload: {
+        linkedPrUrl: "javascript:alert(1)",
+      },
+    });
+    expect(badPrUrlRes.statusCode).toBe(400);
+
+    // Reject status: 'fixed_verified' without bugs:verify scope (403).
+    const verifyBlockedRes = await backend.app.inject({
+      method: "PATCH",
+      url: `/api/v2/agent/bug-reports/${normalPublicId}/triage`,
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${key.token}`,
+      },
+      payload: { status: "fixed_verified" },
+    });
+    expect(verifyBlockedRes.statusCode).toBe(403);
+    expect(verifyBlockedRes.json()).toMatchObject({ code: "insufficient_scope" });
+
+    // Key with bugs:verify succeeds on status: 'fixed_verified'.
+    const verifyKey = backend.agentAuthService.createAgentKey({
+      ownerUserId: env.teacherId,
+      schoolId: env.schoolId,
+      name: "bug-verifier",
+      profile: "bug-triage",
+      scopes: ["bugs:triage", "bugs:verify"],
+      expiresInDays: 30,
+    });
+    const verifyOkRes = await backend.app.inject({
+      method: "PATCH",
+      url: `/api/v2/agent/bug-reports/${normalPublicId}/triage`,
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${verifyKey.token}`,
+      },
+      payload: { status: "fixed_verified" },
+    });
+    expect(verifyOkRes.statusCode).toBe(200);
+    expect(verifyOkRes.json()).toMatchObject({ status: "fixed_verified" });
+  });
+
+  it("enforces allowedCourses authorization, whitespace-only name & profile TTL caps, demoted-owner rejection, and all-or-nothing hint batches", async () => {
+    const { backend, dir } = createTestBackend();
+    openApps.push(backend);
+    cleanupDirs.push(dir);
+    await backend.app.ready();
+
+    const env = seedTeacherAndCourse(backend);
+
+    // Create a second course that the teacher does NOT manage.
+    const unmanagedCourseId = backend.dbManager.writeTx((db) => {
+      const res = db
+        .prepare(
+          `INSERT INTO courses (school_id, slug, title, school_year, grade_band)
+           VALUES (?, '2026-27/other-course', 'Other Course', '2026/27', 'sek2')`,
+        )
+        .run(env.schoolId);
+      return Number(res.lastInsertRowid);
+    });
+
+    // 1. Whitespace-only name rejected (400).
+    const wsNameRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/cockpit/agent-keys",
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${env.teacherBearer}`,
+      },
+      payload: {
+        name: "   \t  ",
+        profile: "interactive-mcp",
+        scopes: ["submissions:read"],
+        expiresInDays: 10,
+      },
+    });
+    expect(wsNameRes.statusCode).toBe(400);
+
+    // 2. Profile TTL cap: interactive-mcp > 30 days rejected (400).
+    const overTtlRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/cockpit/agent-keys",
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${env.teacherBearer}`,
+      },
+      payload: {
+        name: "too-long-mcp",
+        profile: "interactive-mcp",
+        scopes: ["submissions:read"],
+        expiresInDays: 31,
+      },
+    });
+    expect(overTtlRes.statusCode).toBe(400);
+
+    // 3. Unauthorized allowedCourses (unmanaged course or non-existent course) rejected (403).
+    const badCourseRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/cockpit/agent-keys",
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${env.teacherBearer}`,
+      },
+      payload: {
+        name: "scoped-key",
+        profile: "interactive-mcp",
+        scopes: ["submissions:read"],
+        expiresInDays: 15,
+        allowedCourses: [String(env.courseId), String(unmanagedCourseId)],
+      },
+    });
+    expect(badCourseRes.statusCode).toBe(403);
+    expect(badCourseRes.json()).toMatchObject({ code: "course_not_allowed" });
+
+    // Managed course succeeds (201).
+    const goodCourseRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/cockpit/agent-keys",
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${env.teacherBearer}`,
+      },
+      payload: {
+        name: "scoped-ok-key",
+        profile: "interactive-mcp",
+        scopes: ["submissions:read", "hints:draft"],
+        expiresInDays: 30,
+        allowedCourses: [String(env.courseId)],
+      },
+    });
+    expect(goodCourseRes.statusCode).toBe(201);
+    const createdKey = goodCourseRes.json() as { publicId: string; token: string };
+
+    // 4. All-or-nothing atomic hint batch: 1 valid + 1 non-existent workspace -> 404 & 0 rows inserted!
+    const student = seedStudentSubmission(backend, {
+      schoolId: env.schoolId,
+      courseId: env.courseId,
+      assignmentId: env.assignmentId,
+      username: "anna.atomic",
+      displayName: "Anna Atomic",
+      email: "anna@schule.de",
+      code: "class Main {}",
+    });
+    const keyRow = backend.dbManager.read((db) =>
+      db
+        .prepare("SELECT key_salt_hex FROM agent_keys WHERE public_id = ?")
+        .get(createdKey.publicId),
+    ) as { key_salt_hex: string };
+    const validSubId = encodeSubmissionId(
+      backend.config.agentTokenMasterKey,
+      keyRow.key_salt_hex,
+      createdKey.publicId,
+      env.assignmentId,
+      student.workspaceId,
+    );
+    const missingSubId = encodeSubmissionId(
+      backend.config.agentTokenMasterKey,
+      keyRow.key_salt_hex,
+      createdKey.publicId,
+      env.assignmentId,
+      999_999,
+    );
+
+    const atomicBatchRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/agent/assignments/${env.assignmentId}/hints`,
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${createdKey.token}`,
+      },
+      payload: {
+        hints: [
+          {
+            submissionId: validSubId,
+            targetRef: { kind: "workspace_root" },
+            body: "First valid hint should NOT commit if second fails",
+          },
+          {
+            submissionId: missingSubId,
+            targetRef: { kind: "workspace_root" },
+            body: "Missing workspace",
+          },
+        ],
+      },
+    });
+    expect(atomicBatchRes.statusCode).toBe(404);
+    const issueCount = backend.dbManager.read((db) =>
+      db
+        .prepare("SELECT COUNT(*) AS cnt FROM workspace_issues WHERE workspace_id = ?")
+        .get(student.workspaceId),
+    ) as { cnt: number };
+    expect(issueCount.cnt).toBe(0);
+
+    // 5. Demoted owner (school_role = 'student') immediately invalidates key (401).
+    backend.dbManager.writeTx((db) => {
+      db.prepare("UPDATE users SET school_role = 'student' WHERE id = ?").run(
+        env.teacherId,
+      );
+    });
+    const demotedRes = await backend.app.inject({
+      method: "GET",
+      url: "/api/v2/agent/me",
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${createdKey.token}`,
+      },
+    });
+    expect(demotedRes.statusCode).toBe(401);
   });
 });

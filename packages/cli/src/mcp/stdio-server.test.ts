@@ -256,4 +256,83 @@ describe("@oide/cli thin stdio MCP adapter (oide mcp)", () => {
     expect(calls[2]!.method).toBe("POST");
     expect(calls[2]!.url).toBe("https://ide.school.local/api/v2/agent/assignments/7/hints");
   });
+
+  it("returns -32600 for non-object JSON-RPC requests and -32602 for invalid assignmentId / publicId params", async () => {
+    const { fetchFn, calls } = createMockFetch({
+      "GET /api/v2/agent/me": () => ({
+        status: 200,
+        body: {
+          keyId: "kid123456789",
+          name: "full-agent",
+          profile: "interactive-mcp",
+          scopes: ["submissions:read", "bugs:read"],
+          schoolId: "1",
+          expiresAt: "2027-01-01T00:00:00.000Z",
+          protocolVersion: 1,
+        },
+      }),
+    });
+
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let outText = "";
+    output.on("data", (chunk: Buffer) => {
+      outText += chunk.toString("utf8");
+    });
+
+    const server = new McpStdioServer({
+      apiUrl: "https://ide.school.local",
+      agentToken: "oidea2_kid123456789_secret",
+      fetchFn,
+      input,
+      output,
+    });
+
+    const runPromise = server.runStdio();
+    // Non-object JSON payloads must return -32600 without crashing.
+    input.write("null\n");
+    input.write("[]\n");
+    input.write("123\n");
+    input.write('{"jsonrpc":"1.0","id":1,"method":"ping"}\n');
+    // Invalid path params must return -32602 without calling fetchFn.
+    input.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "oide_list_submissions",
+          arguments: { assignmentId: "../admin" },
+        },
+      })}\n`,
+    );
+    input.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "oide_get_bug_report",
+          arguments: { publicId: ".." },
+        },
+      })}\n`,
+    );
+    input.end();
+    await runPromise;
+
+    const responses = outText
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as JsonRpcResponse);
+    expect(responses).toHaveLength(6);
+    expect(responses[0]!.error?.code).toBe(-32600);
+    expect(responses[1]!.error?.code).toBe(-32600);
+    expect(responses[2]!.error?.code).toBe(-32600);
+    expect(responses[3]!.error?.code).toBe(-32600);
+    expect(responses[4]!.error?.code).toBe(-32602);
+    expect(responses[5]!.error?.code).toBe(-32602);
+
+    // Only the initial /api/v2/agent/me call should have hit fetchFn.
+    expect(calls).toHaveLength(1);
+  });
 });

@@ -23,6 +23,7 @@ import type { CasBlobStore } from "../storage/cas-blob-store.js";
 import {
   DEFAULT_ROTATION_GRACE_HOURS,
   MAX_AGENT_KEY_TTL_DAYS,
+  PROFILE_MAX_TTL_DAYS,
   type AgentAuthService,
   type AgentKeyContext,
 } from "../agent/agent-auth.js";
@@ -139,7 +140,9 @@ const AgentTriageBugReportBodySchema = Type.Object(
     status: Type.Optional(BugClusterStatusSchema),
     oracleVerdict: Type.Optional(OracleVerdictSchema),
     agentNotes: Type.Optional(Type.String({ maxLength: 4000 })),
-    linkedPrUrl: Type.Optional(Type.String({ minLength: 1, maxLength: 500 })),
+    linkedPrUrl: Type.Optional(
+      Type.String({ minLength: 9, maxLength: 500, pattern: "^https://" }),
+    ),
   },
   { additionalProperties: false },
 );
@@ -432,10 +435,93 @@ export function registerAgentRoutes(
       const principal = request.authContext!.principal;
       const body = request.body as CreateAgentKeyBody;
 
+      const trimmedName = body.name.trim();
+      if (trimmedName.length === 0) {
+        return reply.code(400).send({
+          code: "validation_error",
+          message: "Agent key name must not be whitespace-only",
+        });
+      }
+
+      const maxTtlDays = PROFILE_MAX_TTL_DAYS[body.profile as AgentKeyProfile];
+      if (body.expiresInDays > maxTtlDays) {
+        return reply.code(400).send({
+          code: "validation_error",
+          message: `expiresInDays for profile '${body.profile}' must not exceed ${maxTtlDays} days`,
+        });
+      }
+
+      const ownerUserId = Number.parseInt(principal.userId, 10);
+      const principalSchoolId = Number.parseInt(principal.schoolId, 10);
+
+      // Authorize every requested allowedCourses entry against caller's managed courses.
+      if (Array.isArray(body.allowedCourses) && body.allowedCourses.length > 0) {
+        const unauthorizedCourse = dbManager.read((db) => {
+          for (const entry of body.allowedCourses!) {
+            const trimmedEntry = entry.trim();
+            if (trimmedEntry.length === 0) {
+              return entry;
+            }
+            const parsedId = parsePositiveIntId(trimmedEntry);
+            const courseRow = (
+              parsedId !== null
+                ? db
+                    .prepare("SELECT id, school_id FROM courses WHERE id = ?")
+                    .get(parsedId)
+                : db
+                    .prepare(
+                      "SELECT id, school_id FROM courses WHERE slug = ? AND (? = 1 OR school_id = ?)",
+                    )
+                    .get(
+                      trimmedEntry,
+                      principal.schoolRole === "system_admin" ? 1 : 0,
+                      principalSchoolId,
+                    )
+            ) as { id: number; school_id: number } | undefined;
+
+            if (courseRow === undefined) {
+              return entry;
+            }
+
+            if (principal.schoolRole === "system_admin") {
+              continue;
+            }
+            if (courseRow.school_id !== principalSchoolId) {
+              return entry;
+            }
+            if (principal.schoolRole === "school_admin") {
+              continue;
+            }
+
+            const mem = db
+              .prepare(
+                "SELECT role FROM course_memberships WHERE course_id = ? AND user_id = ?",
+              )
+              .get(courseRow.id, ownerUserId) as { role: string } | undefined;
+            if (
+              mem === undefined ||
+              (mem.role !== "teacher" &&
+                mem.role !== "co_teacher" &&
+                mem.role !== "substitute")
+            ) {
+              return entry;
+            }
+          }
+          return null;
+        });
+
+        if (unauthorizedCourse !== null) {
+          return reply.code(403).send({
+            code: "course_not_allowed",
+            message: `Caller is not authorized to scope an agent key to course '${unauthorizedCourse}'`,
+          });
+        }
+      }
+
       const created = agentAuthService.createAgentKey({
-        ownerUserId: Number.parseInt(principal.userId, 10),
-        schoolId: Number.parseInt(principal.schoolId, 10),
-        name: body.name,
+        ownerUserId,
+        schoolId: principalSchoolId,
+        name: trimmedName,
         profile: body.profile as AgentKeyProfile,
         scopes: body.scopes as AgentScope[],
         expiresInDays: body.expiresInDays,
@@ -795,6 +881,38 @@ export function registerAgentRoutes(
       }
 
       const result = dbManager.writeTx((db) => {
+        // Pass 1 (read-only): atomically validate EVERY workspace before any mutation.
+        const wsStmt = db.prepare(
+          `SELECT w.id, w.assignment_id, w.is_folder, w.exam_attempt_id,
+                  ex.state AS exam_state
+             FROM workspaces w
+             LEFT JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
+             LEFT JOIN exams ex ON ex.id = ea.exam_id
+            WHERE w.id = ?`,
+        );
+
+        for (const { workspaceId } of decodedPairs) {
+          const ws = wsStmt.get(workspaceId) as
+            | {
+                id: number;
+                assignment_id: number | null;
+                is_folder: number;
+                exam_attempt_id: number | null;
+                exam_state: string | null;
+              }
+            | undefined;
+
+          if (
+            ws === undefined ||
+            ws.is_folder !== 0 ||
+            ws.assignment_id !== assignment.id ||
+            (ws.exam_attempt_id !== null && ws.exam_state !== "archived")
+          ) {
+            return { ok: false as const, code: "not_found" as const };
+          }
+        }
+
+        // Pass 2 (mutations): all workspaces validated; insert all hints atomically.
         const created: Array<{
           issueId: string;
           number: number;
@@ -803,32 +921,9 @@ export function registerAgentRoutes(
         }> = [];
 
         for (const { workspaceId, hint } of decodedPairs) {
-          const ws = db
-            .prepare(
-              `SELECT w.id, w.assignment_id, w.next_issue_number, w.exam_attempt_id,
-                      ex.state AS exam_state
-                 FROM workspaces w
-                 LEFT JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
-                 LEFT JOIN exams ex ON ex.id = ea.exam_id
-                WHERE w.id = ?`,
-            )
-            .get(workspaceId) as
-            | {
-                id: number;
-                assignment_id: number | null;
-                next_issue_number: number;
-                exam_attempt_id: number | null;
-                exam_state: string | null;
-              }
-            | undefined;
-
-          if (
-            ws === undefined ||
-            ws.assignment_id !== assignment.id ||
-            (ws.exam_attempt_id !== null && ws.exam_state !== "archived")
-          ) {
-            return { ok: false as const, code: "not_found" as const };
-          }
+          const numRow = db
+            .prepare("SELECT next_issue_number FROM workspaces WHERE id = ?")
+            .get(workspaceId) as { next_issue_number: number };
 
           const targetPath = getTargetRefFilePath(hint.targetRef);
           const fileRow =
@@ -840,7 +935,7 @@ export function registerAgentRoutes(
                   .get(workspaceId, targetPath) as { id: number } | undefined)
               : undefined;
 
-          const issueNumber = ws.next_issue_number;
+          const issueNumber = numRow.next_issue_number;
           db.prepare(
             "UPDATE workspaces SET next_issue_number = next_issue_number + 1 WHERE id = ?",
           ).run(workspaceId);
@@ -1373,8 +1468,24 @@ export function registerAgentRoutes(
       },
     },
     async (request, reply) => {
+      const ctx = request.agentContext!;
       const params = request.params as { publicId: string };
       const body = request.body as AgentTriageBugReportBody;
+
+      if (
+        body.status === "fixed_verified" &&
+        !ctx.scopes.includes("bugs:verify")
+      ) {
+        setAuditMeta(request, { errorCode: "insufficient_scope" });
+        return reply.code(403).send({
+          code: "insufficient_scope",
+          message:
+            "Setting bug cluster status to 'fixed_verified' requires the 'bugs:verify' scope",
+        });
+      }
+      if (body.status === "fixed_verified") {
+        setAuditMeta(request, { scopeUsed: "bugs:triage,bugs:verify" });
+      }
 
       const updated = dbManager.writeTx((db) => {
         const target = db

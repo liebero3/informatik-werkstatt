@@ -1,12 +1,70 @@
 /**
  * Zero-dependency YAML 1.2 subset parser tailored for `oide.yaml` and
  * `oide-course.yaml` manifests (also accepts strict JSON).
+ *
+ * Security invariants:
+ * - Rejects prototype-polluting keys (`__proto__`, `constructor`, `prototype`).
+ * - Constructs mapping objects with `Object.create(null)`.
+ * - Enforces a strict recursion depth cap (`MAX_DEPTH = 64`).
  */
+
+const FORBIDDEN_KEYS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+const MAX_DEPTH = 64;
 
 interface RawLine {
   readonly lineNo: number;
   readonly indent: number;
   readonly text: string;
+}
+
+function assertSafeKey(key: string): string {
+  if (FORBIDDEN_KEYS.has(key)) {
+    throw new Error(`Forbidden mapping key '${key}' is not allowed`);
+  }
+  return key;
+}
+
+function assertDepth(depth: number): void {
+  if (depth > MAX_DEPTH) {
+    throw new Error(`Maximum YAML nesting depth (${MAX_DEPTH}) exceeded`);
+  }
+}
+
+function createSafeMap(): Record<string, unknown> {
+  return Object.create(null) as Record<string, unknown>;
+}
+
+function sanitizeJsonValue(value: unknown, depth: number): unknown {
+  assertDepth(depth);
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeJsonValue(item, depth + 1));
+  }
+  if (value !== null && typeof value === "object") {
+    const out = createSafeMap();
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+      assertSafeKey(key);
+      out[key] = sanitizeJsonValue(
+        (value as Record<string, unknown>)[key],
+        depth + 1,
+      );
+    }
+    return out;
+  }
+  return value;
+}
+
+function parseJsonSafe(source: string): unknown {
+  const parsed: unknown = JSON.parse(source, (key, value: unknown) => {
+    if (key.length > 0 && FORBIDDEN_KEYS.has(key)) {
+      throw new Error(`Forbidden mapping key '${key}' is not allowed`);
+    }
+    return value;
+  });
+  return sanitizeJsonValue(parsed, 0);
 }
 
 function stripInlineComment(raw: string): string {
@@ -86,16 +144,23 @@ function findMappingColon(text: string): number {
 
 function unquoteKey(raw: string): string {
   const trimmed = raw.trim();
+  let key: string;
   if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
-    return JSON.parse(trimmed) as string;
+    key = JSON.parse(trimmed) as string;
+  } else if (
+    trimmed.startsWith("'") &&
+    trimmed.endsWith("'") &&
+    trimmed.length >= 2
+  ) {
+    key = trimmed.slice(1, -1).replace(/''/g, "'");
+  } else {
+    key = trimmed;
   }
-  if (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) {
-    return trimmed.slice(1, -1).replace(/''/g, "'");
-  }
-  return trimmed;
+  return assertSafeKey(key);
 }
 
-function parseScalar(raw: string): unknown {
+function parseScalar(raw: string, depth: number): unknown {
+  assertDepth(depth);
   const trimmed = raw.trim();
   if (trimmed.length === 0 || trimmed === "null" || trimmed === "~") {
     return null;
@@ -113,20 +178,22 @@ function parseScalar(raw: string): unknown {
   if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
     const inner = trimmed.slice(1, -1).trim();
     if (inner.length === 0) return [];
-    return splitTopLevel(inner, ",").map((item) => parseScalar(item));
+    return splitTopLevel(inner, ",").map((item) =>
+      parseScalar(item, depth + 1),
+    );
   }
 
   if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
     const inner = trimmed.slice(1, -1).trim();
-    if (inner.length === 0) return {};
-    const obj: Record<string, unknown> = {};
+    if (inner.length === 0) return createSafeMap();
+    const obj = createSafeMap();
     for (const entry of splitTopLevel(inner, ",")) {
       const colonIdx = findMappingColon(entry);
       if (colonIdx < 0) {
         throw new Error(`Invalid inline mapping entry: '${entry.trim()}'`);
       }
       const k = unquoteKey(entry.slice(0, colonIdx));
-      const v = parseScalar(entry.slice(colonIdx + 1));
+      const v = parseScalar(entry.slice(colonIdx + 1), depth + 1);
       obj[k] = v;
     }
     return obj;
@@ -149,7 +216,7 @@ export function parseYamlSubset(source: string): unknown {
     return null;
   }
   if (trimmedSource.startsWith("{") || trimmedSource.startsWith("[")) {
-    return JSON.parse(trimmedSource) as unknown;
+    return parseJsonSafe(trimmedSource);
   }
 
   const rawLines = source.replace(/\r\n/g, "\n").split("\n");
@@ -157,7 +224,11 @@ export function parseYamlSubset(source: string): unknown {
   for (let i = 0; i < rawLines.length; i += 1) {
     const line = rawLines[i]!;
     const stripped = stripInlineComment(line);
-    if (stripped.trim().length === 0 || stripped.trim() === "---" || stripped.trim() === "...") {
+    if (
+      stripped.trim().length === 0 ||
+      stripped.trim() === "---" ||
+      stripped.trim() === "..."
+    ) {
       continue;
     }
     let indent = 0;
@@ -180,19 +251,20 @@ export function parseYamlSubset(source: string): unknown {
 
   let cursor = 0;
 
-  function parseBlock(minIndent: number): unknown {
+  function parseBlock(minIndent: number, depth: number): unknown {
+    assertDepth(depth);
     const first = lines[cursor];
     if (first === undefined || first.indent < minIndent) {
       return null;
     }
     if (first.text === "-" || first.text.startsWith("- ")) {
-      return parseSequence(first.indent);
+      return parseSequence(first.indent, depth);
     }
     if (findMappingColon(first.text) >= 0) {
-      return parseMapping(first.indent);
+      return parseMapping(first.indent, depth);
     }
     cursor += 1;
-    return parseScalar(first.text);
+    return parseScalar(first.text, depth);
   }
 
   function parseBlockScalar(parentIndent: number, folded: boolean): string {
@@ -213,7 +285,8 @@ export function parseYamlSubset(source: string): unknown {
     return folded ? parts.join(" ") : parts.join("\n");
   }
 
-  function parseSequence(seqIndent: number): unknown[] {
+  function parseSequence(seqIndent: number, depth: number): unknown[] {
+    assertDepth(depth);
     const arr: unknown[] = [];
     while (cursor < lines.length) {
       const line = lines[cursor]!;
@@ -221,7 +294,9 @@ export function parseYamlSubset(source: string): unknown {
         break;
       }
       if (line.indent > seqIndent) {
-        throw new Error(`Unexpected indentation in sequence at line ${line.lineNo}`);
+        throw new Error(
+          `Unexpected indentation in sequence at line ${line.lineNo}`,
+        );
       }
       if (line.text !== "-" && !line.text.startsWith("- ")) {
         break;
@@ -231,13 +306,13 @@ export function parseYamlSubset(source: string): unknown {
       cursor += 1;
 
       if (rest.length === 0) {
-        arr.push(parseBlock(seqIndent + 1));
+        arr.push(parseBlock(seqIndent + 1, depth + 1));
         continue;
       }
 
       const colonIdx = findMappingColon(rest);
       if (colonIdx >= 0) {
-        const itemObj: Record<string, unknown> = {};
+        const itemObj = createSafeMap();
         const key = unquoteKey(rest.slice(0, colonIdx));
         const valRaw = rest.slice(colonIdx + 1).trim();
         const itemIndent = seqIndent + 2;
@@ -245,9 +320,9 @@ export function parseYamlSubset(source: string): unknown {
         if (valRaw === "|" || valRaw === ">") {
           itemObj[key] = parseBlockScalar(itemIndent, valRaw === ">");
         } else if (valRaw.length === 0) {
-          itemObj[key] = parseBlock(itemIndent + 1);
+          itemObj[key] = parseBlock(itemIndent + 1, depth + 1);
         } else {
-          itemObj[key] = parseScalar(valRaw);
+          itemObj[key] = parseScalar(valRaw, depth + 1);
         }
 
         // Parse sibling mapping keys belonging to this sequence object item.
@@ -264,9 +339,9 @@ export function parseYamlSubset(source: string): unknown {
             if (vRaw === "|" || vRaw === ">") {
               itemObj[k] = parseBlockScalar(next.indent, vRaw === ">");
             } else if (vRaw.length === 0) {
-              itemObj[k] = parseBlock(next.indent + 1);
+              itemObj[k] = parseBlock(next.indent + 1, depth + 1);
             } else {
-              itemObj[k] = parseScalar(vRaw);
+              itemObj[k] = parseScalar(vRaw, depth + 1);
             }
           } else {
             break;
@@ -274,21 +349,27 @@ export function parseYamlSubset(source: string): unknown {
         }
         arr.push(itemObj);
       } else {
-        arr.push(parseScalar(rest));
+        arr.push(parseScalar(rest, depth + 1));
       }
     }
     return arr;
   }
 
-  function parseMapping(mapIndent: number): Record<string, unknown> {
-    const obj: Record<string, unknown> = {};
+  function parseMapping(
+    mapIndent: number,
+    depth: number,
+  ): Record<string, unknown> {
+    assertDepth(depth);
+    const obj = createSafeMap();
     while (cursor < lines.length) {
       const line = lines[cursor]!;
       if (line.indent < mapIndent) {
         break;
       }
       if (line.indent > mapIndent) {
-        throw new Error(`Unexpected indentation in mapping at line ${line.lineNo}`);
+        throw new Error(
+          `Unexpected indentation in mapping at line ${line.lineNo}`,
+        );
       }
       const colonIdx = findMappingColon(line.text);
       if (colonIdx < 0) {
@@ -308,19 +389,18 @@ export function parseYamlSubset(source: string): unknown {
           next.indent === mapIndent &&
           (next.text === "-" || next.text.startsWith("- "))
         ) {
-          // YAML allows sequence items at the same indent as the parent mapping key.
-          obj[key] = parseSequence(mapIndent);
+          obj[key] = parseSequence(mapIndent, depth + 1);
         } else if (next.indent > mapIndent) {
-          obj[key] = parseBlock(next.indent);
+          obj[key] = parseBlock(next.indent, depth + 1);
         } else {
           obj[key] = null;
         }
       } else {
-        obj[key] = parseScalar(valRaw);
+        obj[key] = parseScalar(valRaw, depth + 1);
       }
     }
     return obj;
   }
 
-  return parseBlock(lines[0]!.indent);
+  return parseBlock(lines[0]!.indent, 0);
 }

@@ -12,6 +12,7 @@ const IV_LEN = 12;
 const TAG_LEN = 16;
 const PAYLOAD_LEN = 8;
 const TOTAL_TOKEN_BYTES = IV_LEN + TAG_LEN + PAYLOAD_LEN;
+const CANONICAL_B64URL_LEN = 48; // ceil(36 * 4 / 3) === 48, no padding
 
 function deriveSubmissionSubkeys(
   masterKey: string,
@@ -24,15 +25,28 @@ function deriveSubmissionSubkeys(
     : Buffer.from(keySaltHex, "utf8");
   const ikm = Buffer.concat([Buffer.from(masterKey, "utf8"), saltBytes]);
   const hkdfSalt = Buffer.from(`oide-v2:${keyPublicId}`, "utf8");
-  const hkdfInfo = Buffer.from(`submission-token:a=${String(assignmentId)}`, "utf8");
 
-  const derived = Buffer.from(
-    hkdfSync("sha256", ikm, hkdfSalt, hkdfInfo, KEY_LEN * 2),
+  // Explicit HKDF domain separation with two distinct `info` labels.
+  const encKey = Buffer.from(
+    hkdfSync(
+      "sha256",
+      ikm,
+      hkdfSalt,
+      Buffer.from(`submission-token:enc:a=${String(assignmentId)}`, "utf8"),
+      KEY_LEN,
+    ),
   );
-  return {
-    encKey: derived.subarray(0, KEY_LEN),
-    ivKey: derived.subarray(KEY_LEN, KEY_LEN * 2),
-  };
+  const ivKey = Buffer.from(
+    hkdfSync(
+      "sha256",
+      ikm,
+      hkdfSalt,
+      Buffer.from(`submission-token:iv:a=${String(assignmentId)}`, "utf8"),
+      KEY_LEN,
+    ),
+  );
+
+  return { encKey, ivKey };
 }
 
 function buildAad(keyPublicId: string, assignmentId: number | string): Buffer {
@@ -54,7 +68,8 @@ function computeDeterministicIv(ivKey: Buffer, aad: Buffer, plaintext: Buffer): 
  * Properties:
  * - Deterministic within the same `(keyPublicId, assignmentId)` pair (supports diffs/ack).
  * - Cryptographically uncorrelatable across different keys or assignments.
- * - Authenticated with AAD bound to `(keyPublicId, assignmentId)` + SIV IV check.
+ * - Authenticated with explicit 16-byte GCM tag, AAD bound to `(keyPublicId, assignmentId)`,
+ *   and deterministic SIV IV verification.
  * - Requires ZERO mapping table in SQLite.
  */
 export function encodeSubmissionId(
@@ -79,7 +94,9 @@ export function encodeSubmissionId(
   plaintext.writeBigUInt64BE(BigInt(workspaceId), 0);
 
   const iv = computeDeterministicIv(ivKey, aad, plaintext);
-  const cipher = createCipheriv("aes-256-gcm", encKey, iv);
+  const cipher = createCipheriv("aes-256-gcm", encKey, iv, {
+    authTagLength: TAG_LEN,
+  });
   cipher.setAAD(aad);
   const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
   const tag = cipher.getAuthTag();
@@ -90,8 +107,8 @@ export function encodeSubmissionId(
 
 /**
  * Authenticates and decodes a `sub_...` submission identifier back to its
- * numeric `workspaceId`, returning `null` on any tampering, wrong key, or
- * cross-assignment replay.
+ * numeric `workspaceId`, returning `null` on any tampering, non-canonical
+ * encoding, wrong key, or cross-assignment replay.
  */
 export function decodeSubmissionId(
   masterKey: string,
@@ -104,12 +121,18 @@ export function decodeSubmissionId(
     return null;
   }
   const encoded = submissionId.slice(SUBMISSION_ID_PREFIX.length);
-  if (encoded.length === 0 || !/^[A-Za-z0-9_-]+$/.test(encoded)) {
+  if (
+    encoded.length !== CANONICAL_B64URL_LEN ||
+    !/^[A-Za-z0-9_-]+$/.test(encoded)
+  ) {
     return null;
   }
 
   const packed = Buffer.from(encoded, "base64url");
-  if (packed.byteLength !== TOTAL_TOKEN_BYTES) {
+  if (
+    packed.byteLength !== TOTAL_TOKEN_BYTES ||
+    packed.toString("base64url") !== encoded
+  ) {
     return null;
   }
 
@@ -126,7 +149,9 @@ export function decodeSubmissionId(
   const aad = buildAad(keyPublicId, assignmentId);
 
   try {
-    const decipher = createDecipheriv("aes-256-gcm", encKey, iv);
+    const decipher = createDecipheriv("aes-256-gcm", encKey, iv, {
+      authTagLength: TAG_LEN,
+    });
     decipher.setAAD(aad);
     decipher.setAuthTag(tag);
     const plaintext = Buffer.concat([

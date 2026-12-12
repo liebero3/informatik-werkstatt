@@ -1,8 +1,9 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { verifyCourseDir, verifyTaskDir } from "./task-verifier.js";
+import { parseYamlSubset } from "./yaml-parser.js";
 
 function makeTempDir(prefix: string): string {
   return mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -225,5 +226,69 @@ blocks:
     const res = verifyCourseDir(courseDir);
     expect(res.ok).toBe(false);
     expect(res.diagnostics.map((d) => d.code)).toContain("CONTINUE_FROM_CYCLE");
+  });
+
+  it("blocks prototype-polluting keys and excessive nesting depth in parseYamlSubset", () => {
+    expect(() => parseYamlSubset("__proto__:\n  polluted: true\n")).toThrow(
+      /Forbidden mapping key/,
+    );
+    expect(() => parseYamlSubset("constructor:\n  x: 1\n")).toThrow(
+      /Forbidden mapping key/,
+    );
+    expect(() => parseYamlSubset("a: { prototype: 1 }\n")).toThrow(
+      /Forbidden mapping key/,
+    );
+    expect(() => parseYamlSubset("- __proto__: evil\n")).toThrow(
+      /Forbidden mapping key/,
+    );
+    expect(() =>
+      parseYamlSubset('{"__proto__": {"polluted": true}}'),
+    ).toThrow(/Forbidden mapping key/);
+
+    // Verify Object.prototype was not polluted and maps have null prototype.
+    expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined();
+    const safeObj = parseYamlSubset("a: 1\n") as Record<string, unknown>;
+    expect(Object.getPrototypeOf(safeObj)).toBeNull();
+
+    // Nesting depth > 64 throws cleanly.
+    const deepYaml = Array.from(
+      { length: 70 },
+      (_, i) => `${"  ".repeat(i)}k${i}:`,
+    ).join("\n");
+    expect(() => parseYamlSubset(deepYaml)).toThrow(/Maximum YAML nesting depth/);
+  });
+
+  it("enforces strict path containment against .. traversal, absolute paths, and symlink escapes", () => {
+    const outsideDir = makeTempDir("oide-outside-");
+    const taskDir = makeTempDir("oide-verify-escape-");
+    dirs.push(outsideDir, taskDir);
+    writeFileSync(path.join(outsideDir, "secret.txt"), "top-secret", "utf8");
+
+    // 1. '..' traversal in starterDir & absolute path in solutionDir.
+    const traversalYaml = VALID_JAVA_TASK_YAML
+      .replace("starterDir: ./starter", "starterDir: ../outside")
+      .replace("solutionDir: ./solution", `solutionDir: ${outsideDir}`);
+    writeTaskFixture(taskDir, traversalYaml);
+
+    const traversalRes = verifyTaskDir(taskDir);
+    expect(traversalRes.ok).toBe(false);
+    expect(
+      traversalRes.diagnostics.filter((d) => d.code === "PATH_TRAVERSAL_FORBIDDEN")
+        .length,
+    ).toBeGreaterThanOrEqual(2);
+
+    // 2. Symlink escaping task directory.
+    const symlinkTaskDir = makeTempDir("oide-verify-symlink-");
+    dirs.push(symlinkTaskDir);
+    writeTaskFixture(symlinkTaskDir, VALID_JAVA_TASK_YAML, {
+      "solution/Main.java": "public class Main {}\n",
+    });
+    symlinkSync(outsideDir, path.join(symlinkTaskDir, "starter"));
+
+    const symlinkRes = verifyTaskDir(symlinkTaskDir);
+    expect(symlinkRes.ok).toBe(false);
+    expect(symlinkRes.diagnostics.map((d) => d.code)).toContain(
+      "PATH_TRAVERSAL_FORBIDDEN",
+    );
   });
 });
