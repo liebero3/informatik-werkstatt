@@ -28,7 +28,10 @@ describe("Backend static 4-zone web serving", () => {
     mkdirSync(dataDir, { recursive: true });
     mkdirSync(assetsDir, { recursive: true });
 
-    writeFileSync(path.join(staticDir, "ide.html"), "<!doctype html><title>IDE</title>");
+    writeFileSync(
+      path.join(staticDir, "ide.html"),
+      '<!doctype html><title>IDE</title><script type="module" src="/assets/ide-abc123.js"></script>',
+    );
     writeFileSync(path.join(staticDir, "control.html"), "<!doctype html><title>CONTROL</title>");
     writeFileSync(path.join(staticDir, "embed.html"), "<!doctype html><title>EMBED</title>");
     writeFileSync(path.join(staticDir, "sandbox.html"), "<!doctype html><title>SANDBOX</title>");
@@ -59,7 +62,7 @@ describe("Backend static 4-zone web serving", () => {
     const { backend } = setupAppWithStaticFixtures();
     await backend.app.ready();
 
-    for (const url of ["/", "/app", "/app/course/1"]) {
+    for (const url of ["/", "/app", "/app/course/1", "/app/dock-handoff"]) {
       const res = await backend.app.inject({
         method: "GET",
         url,
@@ -67,6 +70,8 @@ describe("Backend static 4-zone web serving", () => {
       });
       expect(res.statusCode).toBe(200);
       expect(res.body).toContain("<title>IDE</title>");
+      expect(res.body).toContain('src="/assets/ide-abc123.js"');
+      expect(res.body).not.toContain('src="./assets/');
       expect(res.headers["cache-control"]).toBe("no-cache");
       expect(res.headers["content-type"]).toContain("text/html");
       const csp = String(res.headers["content-security-policy"] ?? "");

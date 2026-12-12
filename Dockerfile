@@ -49,6 +49,6 @@ USER node
 EXPOSE 5500
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:5500/health/live').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+  CMD node -e "import('node:http').then(({default:http})=>{const req=http.get({host:'127.0.0.1',port:Number(process.env.OIDE_PORT||5500),path:'/health/live',headers:{Host:process.env.OIDE_IDE_HOST||'localhost'}},(res)=>{process.exit(res.statusCode===200?0:1)});req.on('error',()=>process.exit(1));})"
 
 CMD ["node", "apps/backend/dist/server.js"]

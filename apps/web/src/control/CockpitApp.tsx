@@ -3,17 +3,19 @@ import {
   OIDE_API_PREFIX,
   type AssignmentSummary,
   type BeamerSessionCreateResponse,
-  type BeamerWorkspaceView,
   type BugClusterStatus,
   type BugClusterSummary,
   type CourseSummary,
   type ModuleKind,
   type PedagogicalPreset,
   type Principal,
-  type WorkspaceSummary,
 } from "@oide/contracts";
 import { AuthClient } from "@oide/client-core";
 import { buildBeamerUrl } from "./beamer-hash.js";
+import {
+  buildAssignmentCanonicalSlug,
+  buildCourseCanonicalSlug,
+} from "./slug-helpers.js";
 
 type CockpitTab = "courses" | "beamer" | "bugs";
 
@@ -46,21 +48,19 @@ const BUG_STATUSES: readonly BugClusterStatus[] = [
   "fixed_verified",
 ];
 
-function slugify(value: string): string {
-  const cleaned = value
-    .toLowerCase()
-    .replace(/ä/g, "ae")
-    .replace(/ö/g, "oe")
-    .replace(/ü/g, "ue")
-    .replace(/ß/g, "ss")
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-  return cleaned.length > 0 ? cleaned.slice(0, 64) : "neu";
+interface BeamerCandidate {
+  readonly workspaceId: string;
+  readonly slotId: string;
+  readonly anonymousLabel: string;
+  readonly moduleKind: ModuleKind;
+  readonly fileCount: number;
+  readonly updatedAt: string;
 }
 
-interface BeamerStageRow {
-  readonly view: BeamerWorkspaceView;
-  readonly workspaceId: string | null;
+interface ActiveBeamerSession {
+  readonly session: BeamerSessionCreateResponse;
+  readonly courseId: string;
+  readonly assignmentId: string;
 }
 
 export function CockpitApp() {
@@ -83,9 +83,9 @@ export function CockpitApp() {
   const [newAssignPreset, setNewAssignPreset] = useState<PedagogicalPreset>("practice");
 
   // Beamer state
-  const [beamerSession, setBeamerSession] = useState<BeamerSessionCreateResponse | null>(null);
+  const [activeBeamer, setActiveBeamer] = useState<ActiveBeamerSession | null>(null);
   const [beamerAssignmentId, setBeamerAssignmentId] = useState<string>("");
-  const [beamerRows, setBeamerRows] = useState<readonly BeamerStageRow[]>([]);
+  const [beamerCandidates, setBeamerCandidates] = useState<readonly BeamerCandidate[]>([]);
 
   // Bug Triage state
   const [bugClusters, setBugClusters] = useState<readonly BugClusterSummary[]>([]);
@@ -156,42 +156,19 @@ export function CockpitApp() {
     setBugClusters((await res.json()) as BugClusterSummary[]);
   }, [apiFetch]);
 
-  const loadBeamerWorkspaces = useCallback(
-    async (session: BeamerSessionCreateResponse, courseId: string, assignmentId: string) => {
-      const [beamerRes, courseWsRes] = await Promise.all([
-        fetch(`${OIDE_API_PREFIX}/beamer/workspaces`, {
-          method: "GET",
-          headers: {
-            Authorization: `Bearer ${session.token}`,
-            Accept: "application/json",
-          },
-          credentials: "omit",
-        }),
-        apiFetch(`${OIDE_API_PREFIX}/workspaces?courseId=${encodeURIComponent(courseId)}`),
-      ]);
-
-      if (!beamerRes.ok) {
-        throw new Error(`Beamer-Workspaces konnten nicht geladen werden (HTTP ${beamerRes.status})`);
+  const loadBeamerCandidates = useCallback(
+    async (courseId: string, assignmentId: string) => {
+      const qs =
+        assignmentId.length > 0
+          ? `?assignmentId=${encodeURIComponent(assignmentId)}`
+          : "";
+      const res = await apiFetch(
+        `${OIDE_API_PREFIX}/courses/${encodeURIComponent(courseId)}/beamer-candidates${qs}`,
+      );
+      if (!res.ok) {
+        throw new Error(`Beamer-Kandidaten konnten nicht geladen werden (HTTP ${res.status})`);
       }
-
-      const views = (await beamerRes.json()) as BeamerWorkspaceView[];
-      let matchingWorkspaces: WorkspaceSummary[] = [];
-      if (courseWsRes.ok) {
-        const allWs = (await courseWsRes.json()) as WorkspaceSummary[];
-        matchingWorkspaces = allWs
-          .filter(
-            (ws) =>
-              !ws.showcaseOptOut &&
-              (assignmentId.length === 0 || ws.assignmentId === assignmentId),
-          )
-          .sort((a, b) => Number(a.id) - Number(b.id));
-      }
-
-      const rows: BeamerStageRow[] = views.map((view, idx) => ({
-        view,
-        workspaceId: matchingWorkspaces[idx]?.id ?? null,
-      }));
-      setBeamerRows(rows);
+      setBeamerCandidates((await res.json()) as BeamerCandidate[]);
     },
     [apiFetch],
   );
@@ -263,7 +240,8 @@ export function CockpitApp() {
     setErrorMsg(null);
     setNotice(null);
     const title = newCourseTitle.trim();
-    const slug = (newCourseSlug.trim() || slugify(title)).toLowerCase();
+    const schoolYear = newCourseYear.trim() || "2026/27";
+    const slug = buildCourseCanonicalSlug(schoolYear, title, newCourseSlug);
     if (title.length === 0) {
       setErrorMsg("Bitte einen Kurstitel eingeben.");
       return;
@@ -273,7 +251,7 @@ export function CockpitApp() {
       body: JSON.stringify({
         slug,
         title,
-        schoolYear: newCourseYear.trim() || "2026/27",
+        schoolYear,
       }),
     });
     if (!res.ok) {
@@ -298,7 +276,12 @@ export function CockpitApp() {
       return;
     }
     const title = newAssignTitle.trim();
-    const slug = (newAssignSlug.trim() || slugify(title)).toLowerCase();
+    const selectedCourse = courses.find((c) => c.id === selectedCourseId);
+    const slug = buildAssignmentCanonicalSlug(
+      selectedCourse?.slug ?? "kurs",
+      title,
+      newAssignSlug,
+    );
     if (title.length === 0) {
       setErrorMsg("Bitte einen Aufgabentitel eingeben.");
       return;
@@ -349,24 +332,30 @@ export function CockpitApp() {
       return;
     }
     const created = (await res.json()) as BeamerSessionCreateResponse;
-    setBeamerSession(created);
-    await loadBeamerWorkspaces(created, selectedCourseId, beamerAssignmentId);
+    const boundCourseId = selectedCourseId;
+    const boundAssignmentId = beamerAssignmentId;
+    setActiveBeamer({
+      session: created,
+      courseId: boundCourseId,
+      assignmentId: boundAssignmentId,
+    });
+    await loadBeamerCandidates(boundCourseId, boundAssignmentId);
     setNotice("Beamer-Sitzung gestartet (Token nur im Fragment, gültig 4 h).");
   };
 
-  const handleStageWorkspace = async (row: BeamerStageRow) => {
-    if (beamerSession === null || row.workspaceId === null) {
-      setErrorMsg("Workspace-ID für diesen Slot konnte nicht aufgelöst werden.");
+  const handleStageWorkspace = async (candidate: BeamerCandidate) => {
+    if (activeBeamer === null) {
+      setErrorMsg("Bitte zuerst eine Beamer-Sitzung starten.");
       return;
     }
     setErrorMsg(null);
     const res = await apiFetch(`${OIDE_API_PREFIX}/beamer/stage`, {
       method: "POST",
       body: JSON.stringify({
-        beamerToken: beamerSession.token,
-        workspaceId: row.workspaceId,
-        slotId: row.view.slotId,
-        anonymousLabel: row.view.anonymousLabel,
+        beamerToken: activeBeamer.session.token,
+        workspaceId: candidate.workspaceId,
+        slotId: candidate.slotId,
+        anonymousLabel: candidate.anonymousLabel,
       }),
     });
     if (!res.ok) {
@@ -374,7 +363,7 @@ export function CockpitApp() {
       setErrorMsg(errBody.message ?? `Projektion fehlgeschlagen (HTTP ${res.status})`);
       return;
     }
-    setNotice(`${row.view.anonymousLabel} wird auf dem Beamer projiziert.`);
+    setNotice(`${candidate.anonymousLabel} wird auf dem Beamer projiziert.`);
   };
 
   const handleTriageUpdate = async (
@@ -428,8 +417,8 @@ export function CockpitApp() {
   };
 
   const beamerOpenUrl =
-    beamerSession !== null
-      ? buildBeamerUrl(beamerSession.token, beamerSession.streamTopic)
+    activeBeamer !== null
+      ? buildBeamerUrl(activeBeamer.session.token, activeBeamer.session.streamTopic)
       : null;
 
   return (
@@ -558,7 +547,7 @@ export function CockpitApp() {
                     <div style={{ display: "flex", gap: "8px" }}>
                       <input
                         type="text"
-                        placeholder="Slug (optional, z. B. ef-inf-1)"
+                        placeholder="Slug (optional, z. B. 2026-27/ef-inf-1)"
                         value={newCourseSlug}
                         onInput={(e) => setNewCourseSlug(e.currentTarget.value)}
                         style={{ flex: 1 }}
@@ -610,7 +599,7 @@ export function CockpitApp() {
                     />
                     <input
                       type="text"
-                      placeholder="Slug (optional, z. B. vorzeichen-pruefen)"
+                      placeholder="Slug (optional, z. B. ef-inf-1/vorzeichen-pruefen)"
                       value={newAssignSlug}
                       onInput={(e) => setNewAssignSlug(e.currentTarget.value)}
                     />
@@ -725,15 +714,14 @@ export function CockpitApp() {
                       /beamer in neuem Fenster öffnen
                     </a>
                   ) : null}
-                  {beamerSession !== null ? (
+                  {activeBeamer !== null ? (
                     <button
                       type="button"
                       class="oide-btn"
                       onClick={() =>
-                        void loadBeamerWorkspaces(
-                          beamerSession,
-                          selectedCourseId,
-                          beamerAssignmentId,
+                        void loadBeamerCandidates(
+                          activeBeamer.courseId,
+                          activeBeamer.assignmentId,
                         )
                       }
                     >
@@ -742,18 +730,18 @@ export function CockpitApp() {
                   ) : null}
                 </div>
 
-                {beamerSession !== null ? (
+                {activeBeamer !== null ? (
                   <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
                     <p style={{ margin: 0, fontSize: "0.9rem" }}>
-                      Aktives Topic: <code>{beamerSession.streamTopic}</code> · Gültig bis:{" "}
-                      {beamerSession.expiresAt}
+                      Aktives Topic: <code>{activeBeamer.session.streamTopic}</code> · Gültig bis:{" "}
+                      {activeBeamer.session.expiresAt}
                     </p>
-                    {beamerRows.length === 0 ? (
+                    {beamerCandidates.length === 0 ? (
                       <p>Keine freigegebenen Schüler-Workspaces (Opt-Out wird automatisch gefiltert).</p>
                     ) : (
-                      beamerRows.map((row) => (
+                      beamerCandidates.map((candidate) => (
                         <div
-                          key={row.view.slotId}
+                          key={candidate.workspaceId}
                           style={{
                             padding: "12px",
                             border: "1px solid var(--oide-border)",
@@ -764,17 +752,15 @@ export function CockpitApp() {
                           }}
                         >
                           <div>
-                            <strong>{row.view.anonymousLabel}</strong> ({row.view.moduleKind})
+                            <strong>{candidate.anonymousLabel}</strong> ({candidate.moduleKind})
                             <div style={{ fontSize: "0.85rem", opacity: 0.8 }}>
-                              Slot: {row.view.slotId} · Dateien:{" "}
-                              {row.view.files.map((f) => f.path).join(", ") || "—"}
+                              Slot: {candidate.slotId} · {candidate.fileCount} Datei(en)
                             </div>
                           </div>
                           <button
                             type="button"
                             class="oide-btn oide-btn--primary"
-                            disabled={row.workspaceId === null}
-                            onClick={() => void handleStageWorkspace(row)}
+                            onClick={() => void handleStageWorkspace(candidate)}
                           >
                             Auf Beamer projizieren
                           </button>

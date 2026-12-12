@@ -90,4 +90,45 @@ describe("struktogramm-doc", () => {
     const wrongShape = parseStruktogrammDocument(JSON.stringify({ foo: "bar" }));
     expect(wrongShape.ok).toBe(false);
   });
+
+  it("rejects malformed AST child fields and SwitchNode cases without throwing", () => {
+    const badCases = parseStruktogrammDocument(
+      JSON.stringify({ version: 2, model: { type: "SwitchNode", cases: "boom" } }),
+    );
+    expect(badCases.ok).toBe(false);
+    if (!badCases.ok) {
+      expect(badCases.error).toContain("cases");
+      expect(badCases.fallback.model).not.toBeNull();
+    }
+
+    const badFollow = parseStruktogrammDocument(
+      JSON.stringify({ version: 2, model: { type: "TaskNode", followElement: "bad" } }),
+    );
+    expect(badFollow.ok).toBe(false);
+    if (!badFollow.ok) {
+      expect(badFollow.error).toContain("followElement");
+      expect(badFollow.fallback.model).not.toBeNull();
+    }
+
+    const badCaseChild = parseStruktogrammDocument(
+      JSON.stringify({
+        version: 2,
+        model: { type: "SwitchNode", cases: [{ header: "1", child: 42 }] },
+      }),
+    );
+    expect(badCaseChild.ok).toBe(false);
+  });
+
+  it("rejects deeply nested AST trees (> 128 levels) fail-closed", () => {
+    let node: Record<string, unknown> = { type: "TaskNode", text: "leaf" };
+    for (let i = 0; i < 135; i += 1) {
+      node = { type: "TaskNode", text: `n${i}`, followElement: node };
+    }
+    const res = parseStruktogrammDocument(JSON.stringify({ version: 2, model: node }));
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error).toContain("depth");
+      expect(res.fallback.model).not.toBeNull();
+    }
+  });
 });

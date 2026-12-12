@@ -143,6 +143,9 @@ function IdeApp() {
   const [snapshotStatus, setSnapshotStatus] = useState<string | null>(null);
 
   const editorApiRef = useRef<CodeEditorApi | null>(null);
+  const activeWorkspaceIdRef = useRef<string | null>(null);
+  activeWorkspaceIdRef.current = activeWorkspace?.id ?? null;
+
   const authClient = useMemo(() => new AuthClient(), []);
   const reproService = useMemo(
     () => new ReproCaptureService({ authClient }),
@@ -176,16 +179,28 @@ function IdeApp() {
         dirtyJournal,
         keepaliveScheduler,
         onSaved: (evt) => {
+          if (evt.workspaceId !== activeWorkspaceIdRef.current) {
+            return;
+          }
           setSaveState("saved");
           setBeamerOptOut(evt.showcaseOptOut);
         },
-        onConflict: () => {
+        onConflict: (evt) => {
+          if (evt.workspaceId !== activeWorkspaceIdRef.current) {
+            return;
+          }
           setSaveState("conflict");
         },
-        onExamLateSave: () => {
+        onExamLateSave: (evt) => {
+          if (evt.workspaceId !== activeWorkspaceIdRef.current) {
+            return;
+          }
           setSaveState("exam_frozen");
         },
-        onError: () => {
+        onError: (evt) => {
+          if (evt.workspaceId !== activeWorkspaceIdRef.current) {
+            return;
+          }
           setSaveState("error");
         },
       }),
@@ -338,6 +353,11 @@ function IdeApp() {
   const handleOpenAssignment = useCallback(
     async (assignment: AssignmentSummary) => {
       setSnapshotStatus(null);
+      try {
+        await saveEngine.flushAll();
+      } catch {
+        // Best-effort flush before switching workspace.
+      }
       const res = await apiFetch(
         `${OIDE_API_PREFIX}/assignments/${encodeURIComponent(assignment.id)}/open`,
         { method: "POST" },
@@ -347,6 +367,7 @@ function IdeApp() {
         return;
       }
       const ws = (await res.json()) as WorkspaceDetail;
+      activeWorkspaceIdRef.current = ws.id;
       setActiveWorkspace(ws);
       setModuleKind(ws.moduleKind);
       setBeamerOptOut(ws.showcaseOptOut);
@@ -389,31 +410,30 @@ function IdeApp() {
   );
 
   const handleToggleBeamerOptOut = useCallback(() => {
-    setBeamerOptOut((prev) => {
-      const next = !prev;
-      setSource((current) => {
-        const updated =
-          moduleKind === "struktogramm"
-            ? setStruktogrammOptOut(current, next)
-            : toggleBeamerOptOutComment(current, next);
-        if (activeWorkspace !== null && activeFile !== null) {
-          saveEngine.markDirty(activeWorkspace.id, activeFile.id, updated);
-        }
-        return updated;
-      });
+    const next = !beamerOptOut;
+    const updated =
+      moduleKind === "struktogramm"
+        ? setStruktogrammOptOut(source, next)
+        : toggleBeamerOptOutComment(source, next);
 
-      if (activeWorkspace !== null) {
-        void apiFetch(
-          `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(activeWorkspace.id)}/showcase-opt-out`,
-          {
-            method: "PATCH",
-            body: JSON.stringify({ showcaseOptOut: next }),
-          },
-        ).catch(() => {});
-      }
-      return next;
-    });
-  }, [activeFile, activeWorkspace, apiFetch, moduleKind, saveEngine]);
+    setBeamerOptOut(next);
+    setSource(updated);
+
+    if (activeWorkspace !== null && activeFile !== null) {
+      setSaveState("saving");
+      saveEngine.markDirty(activeWorkspace.id, activeFile.id, updated);
+    }
+
+    if (activeWorkspace !== null) {
+      void apiFetch(
+        `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(activeWorkspace.id)}/showcase-opt-out`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ showcaseOptOut: next }),
+        },
+      ).catch(() => {});
+    }
+  }, [activeFile, activeWorkspace, apiFetch, beamerOptOut, moduleKind, saveEngine, source]);
 
   const handleCreateSnapshot = useCallback(async () => {
     if (activeWorkspace === null) {
