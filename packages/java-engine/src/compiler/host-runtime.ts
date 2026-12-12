@@ -392,10 +392,16 @@ export function createJavaHostRuntime(
   const gridPort: StageGridPort = options.gridPort ?? fallbackGrid;
 
   // Default fallback no-op pixel state if no StagePixelPort is injected
+  const MAX_FALLBACK_CANVASES = 64;
   let fallbackPixelNextId = 0;
   const fallbackPixelDims = new Map<number, readonly [number, number]>();
   const fallbackPixel: StagePixelPort = {
     create(width: number, height: number): number {
+      if (fallbackPixelDims.size >= MAX_FALLBACK_CANVASES) {
+        throw new RangeError(
+          `Maximum fallback PixelCanvas count (${MAX_FALLBACK_CANVASES}) exceeded`,
+        );
+      }
       const id = fallbackPixelNextId++;
       fallbackPixelDims.set(id, [width, height]);
       return id;
@@ -523,13 +529,35 @@ export function createJavaHostRuntime(
     return stringTable[idx] ?? "";
   }
 
-  function readDoubleArrayOrNull(objId: ObjId, heap: HostCallContext["heap"]): number[] | null {
-    if (objId === NULL_OBJ_ID) return null;
+  const MAX_PLOT_POINTS = 16_384;
+
+  function readBoundedDoubleArray(
+    objId: ObjId,
+    heap: HostCallContext["heap"],
+  ):
+    | { readonly ok: true; readonly data: number[] | null }
+    | { readonly ok: false; readonly length: number } {
+    if (objId === NULL_OBJ_ID) return { ok: true, data: null };
     const rec = heap.get(objId);
     if (rec === null || rec.kind !== HeapRecordKind.DOUBLE_ARRAY) {
-      return null;
+      return { ok: true, data: null };
     }
-    return Array.from(rec.data);
+    if (rec.data.length > MAX_PLOT_POINTS) {
+      return { ok: false, length: rec.data.length };
+    }
+    return { ok: true, data: Array.from(rec.data) };
+  }
+
+  function guardPortCall(fn: () => HostCallReturn): HostCallReturn {
+    try {
+      return fn();
+    } catch (err: unknown) {
+      return {
+        kind: "trap",
+        trapKind: VmTrapKind.IllegalArgumentException,
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   function refToDisplayString(objId: ObjId, heap: HostCallContext["heap"]): string {
@@ -1224,73 +1252,77 @@ export function createJavaHostRuntime(
 
   // --- StageGridPort (OideGrid.*) ---
 
-  hostFunctions[HostId.GRID_MOVE] = () => {
-    gridPort.move();
-    return { kind: "void" };
-  };
-  hostFunctions[HostId.GRID_TURN_LEFT] = () => {
-    gridPort.turnLeft();
-    return { kind: "void" };
-  };
-  hostFunctions[HostId.GRID_TURN_RIGHT] = () => {
-    gridPort.turnRight();
-    return { kind: "void" };
-  };
-  hostFunctions[HostId.GRID_PICK_UP] = () => {
-    gridPort.pickUp();
-    return { kind: "void" };
-  };
-  hostFunctions[HostId.GRID_PUT_DOWN] = () => {
-    gridPort.putDown();
-    return { kind: "void" };
-  };
-  hostFunctions[HostId.GRID_SET_MARKER] = () => {
-    gridPort.setMarker();
-    return { kind: "void" };
-  };
-  hostFunctions[HostId.GRID_CLEAR_MARKER] = () => {
-    gridPort.clearMarker();
-    return { kind: "void" };
-  };
-  hostFunctions[HostId.GRID_IS_FRONT_CLEAR] = () => {
-    return { kind: "int", value: gridPort.isFrontClear() ? 1 : 0 };
-  };
-  hostFunctions[HostId.GRID_IS_LEFT_CLEAR] = () => {
-    return { kind: "int", value: gridPort.isLeftClear() ? 1 : 0 };
-  };
-  hostFunctions[HostId.GRID_IS_RIGHT_CLEAR] = () => {
-    return { kind: "int", value: gridPort.isRightClear() ? 1 : 0 };
-  };
-  hostFunctions[HostId.GRID_IS_ON_ITEM] = () => {
-    return { kind: "int", value: gridPort.isOnItem() ? 1 : 0 };
-  };
-  hostFunctions[HostId.GRID_IS_ON_GOAL] = () => {
-    return { kind: "int", value: gridPort.isOnGoal() ? 1 : 0 };
-  };
-  hostFunctions[HostId.GRID_GET_X] = () => {
-    return { kind: "int", value: gridPort.getX() | 0 };
-  };
-  hostFunctions[HostId.GRID_GET_Y] = () => {
-    return { kind: "int", value: gridPort.getY() | 0 };
-  };
-  hostFunctions[HostId.GRID_GET_HEADING] = () => {
-    return { kind: "int", value: gridPort.getHeading() | 0 };
-  };
+  hostFunctions[HostId.GRID_MOVE] = () =>
+    guardPortCall(() => {
+      gridPort.move();
+      return { kind: "void" };
+    });
+  hostFunctions[HostId.GRID_TURN_LEFT] = () =>
+    guardPortCall(() => {
+      gridPort.turnLeft();
+      return { kind: "void" };
+    });
+  hostFunctions[HostId.GRID_TURN_RIGHT] = () =>
+    guardPortCall(() => {
+      gridPort.turnRight();
+      return { kind: "void" };
+    });
+  hostFunctions[HostId.GRID_PICK_UP] = () =>
+    guardPortCall(() => {
+      gridPort.pickUp();
+      return { kind: "void" };
+    });
+  hostFunctions[HostId.GRID_PUT_DOWN] = () =>
+    guardPortCall(() => {
+      gridPort.putDown();
+      return { kind: "void" };
+    });
+  hostFunctions[HostId.GRID_SET_MARKER] = () =>
+    guardPortCall(() => {
+      gridPort.setMarker();
+      return { kind: "void" };
+    });
+  hostFunctions[HostId.GRID_CLEAR_MARKER] = () =>
+    guardPortCall(() => {
+      gridPort.clearMarker();
+      return { kind: "void" };
+    });
+  hostFunctions[HostId.GRID_IS_FRONT_CLEAR] = () =>
+    guardPortCall(() => ({ kind: "int", value: gridPort.isFrontClear() ? 1 : 0 }));
+  hostFunctions[HostId.GRID_IS_LEFT_CLEAR] = () =>
+    guardPortCall(() => ({ kind: "int", value: gridPort.isLeftClear() ? 1 : 0 }));
+  hostFunctions[HostId.GRID_IS_RIGHT_CLEAR] = () =>
+    guardPortCall(() => ({ kind: "int", value: gridPort.isRightClear() ? 1 : 0 }));
+  hostFunctions[HostId.GRID_IS_ON_ITEM] = () =>
+    guardPortCall(() => ({ kind: "int", value: gridPort.isOnItem() ? 1 : 0 }));
+  hostFunctions[HostId.GRID_IS_ON_GOAL] = () =>
+    guardPortCall(() => ({ kind: "int", value: gridPort.isOnGoal() ? 1 : 0 }));
+  hostFunctions[HostId.GRID_GET_X] = () =>
+    guardPortCall(() => ({ kind: "int", value: gridPort.getX() | 0 }));
+  hostFunctions[HostId.GRID_GET_Y] = () =>
+    guardPortCall(() => ({ kind: "int", value: gridPort.getY() | 0 }));
+  hostFunctions[HostId.GRID_GET_HEADING] = () =>
+    guardPortCall(() => ({ kind: "int", value: gridPort.getHeading() | 0 }));
   hostFunctions[HostId.GRID_SET_TILE] = (ctx) => {
     const x = ctx.readIntArg(0);
     const y = ctx.readIntArg(1);
     const kind = readStringOrNull(ctx.readRefArg(2), ctx.heap);
-    if (kind !== null && kind.length > 0) {
-      gridPort.setTile(x, y, kind);
+    if (kind === null || kind.length === 0) {
+      return { kind: "void" };
     }
-    return { kind: "void" };
+    return guardPortCall(() => {
+      gridPort.setTile(x, y, kind);
+      return { kind: "void" };
+    });
   };
   hostFunctions[HostId.GRID_SET_LABEL] = (ctx) => {
     const x = ctx.readIntArg(0);
     const y = ctx.readIntArg(1);
     const label = readStringOrNull(ctx.readRefArg(2), ctx.heap) ?? "";
-    gridPort.setLabel(x, y, label);
-    return { kind: "void" };
+    return guardPortCall(() => {
+      gridPort.setLabel(x, y, label);
+      return { kind: "void" };
+    });
   };
 
   // --- StagePixelPort (OidePixel.*) ---
@@ -1305,91 +1337,85 @@ export function createJavaHostRuntime(
         message: `Invalid PixelCanvas dimensions ${width}x${height}: must be in 1..1024`,
       };
     }
-    try {
+    return guardPortCall(() => {
       const id = pixelPort.create(width, height);
       return { kind: "int", value: id | 0 };
-    } catch (err: unknown) {
-      return {
-        kind: "trap",
-        trapKind: VmTrapKind.IllegalArgumentException,
-        message: err instanceof Error ? err.message : String(err),
-      };
-    }
+    });
   };
-  hostFunctions[HostId.PIXEL_GET_WIDTH] = (ctx) => {
-    return { kind: "int", value: pixelPort.getWidth(ctx.readIntArg(0)) | 0 };
-  };
-  hostFunctions[HostId.PIXEL_GET_HEIGHT] = (ctx) => {
-    return { kind: "int", value: pixelPort.getHeight(ctx.readIntArg(0)) | 0 };
-  };
-  hostFunctions[HostId.PIXEL_GET_RED] = (ctx) => {
-    return {
+  hostFunctions[HostId.PIXEL_GET_WIDTH] = (ctx) =>
+    guardPortCall(() => ({ kind: "int", value: pixelPort.getWidth(ctx.readIntArg(0)) | 0 }));
+  hostFunctions[HostId.PIXEL_GET_HEIGHT] = (ctx) =>
+    guardPortCall(() => ({ kind: "int", value: pixelPort.getHeight(ctx.readIntArg(0)) | 0 }));
+  hostFunctions[HostId.PIXEL_GET_RED] = (ctx) =>
+    guardPortCall(() => ({
       kind: "int",
       value: pixelPort.getRed(ctx.readIntArg(0), ctx.readIntArg(1), ctx.readIntArg(2)) | 0,
-    };
-  };
-  hostFunctions[HostId.PIXEL_GET_GREEN] = (ctx) => {
-    return {
+    }));
+  hostFunctions[HostId.PIXEL_GET_GREEN] = (ctx) =>
+    guardPortCall(() => ({
       kind: "int",
       value: pixelPort.getGreen(ctx.readIntArg(0), ctx.readIntArg(1), ctx.readIntArg(2)) | 0,
-    };
-  };
-  hostFunctions[HostId.PIXEL_GET_BLUE] = (ctx) => {
-    return {
+    }));
+  hostFunctions[HostId.PIXEL_GET_BLUE] = (ctx) =>
+    guardPortCall(() => ({
       kind: "int",
       value: pixelPort.getBlue(ctx.readIntArg(0), ctx.readIntArg(1), ctx.readIntArg(2)) | 0,
-    };
-  };
-  hostFunctions[HostId.PIXEL_SET_PIXEL] = (ctx) => {
-    pixelPort.setPixel(
-      ctx.readIntArg(0),
-      ctx.readIntArg(1),
-      ctx.readIntArg(2),
-      ctx.readIntArg(3),
-      ctx.readIntArg(4),
-      ctx.readIntArg(5),
-    );
-    return { kind: "void" };
-  };
-  hostFunctions[HostId.PIXEL_FILL] = (ctx) => {
-    pixelPort.fill(
-      ctx.readIntArg(0),
-      ctx.readIntArg(1),
-      ctx.readIntArg(2),
-      ctx.readIntArg(3),
-    );
-    return { kind: "void" };
-  };
-  hostFunctions[HostId.PIXEL_FILL_RECT] = (ctx) => {
-    pixelPort.fillRect(
-      ctx.readIntArg(0),
-      ctx.readIntArg(1),
-      ctx.readIntArg(2),
-      ctx.readIntArg(3),
-      ctx.readIntArg(4),
-      ctx.readIntArg(5),
-      ctx.readIntArg(6),
-      ctx.readIntArg(7),
-    );
-    return { kind: "void" };
-  };
-  hostFunctions[HostId.PIXEL_DRAW_LINE] = (ctx) => {
-    pixelPort.drawLine(
-      ctx.readIntArg(0),
-      ctx.readIntArg(1),
-      ctx.readIntArg(2),
-      ctx.readIntArg(3),
-      ctx.readIntArg(4),
-      ctx.readIntArg(5),
-      ctx.readIntArg(6),
-      ctx.readIntArg(7),
-    );
-    return { kind: "void" };
-  };
-  hostFunctions[HostId.PIXEL_FLUSH] = (ctx) => {
-    pixelPort.flush(ctx.readIntArg(0));
-    return { kind: "void" };
-  };
+    }));
+  hostFunctions[HostId.PIXEL_SET_PIXEL] = (ctx) =>
+    guardPortCall(() => {
+      pixelPort.setPixel(
+        ctx.readIntArg(0),
+        ctx.readIntArg(1),
+        ctx.readIntArg(2),
+        ctx.readIntArg(3),
+        ctx.readIntArg(4),
+        ctx.readIntArg(5),
+      );
+      return { kind: "void" };
+    });
+  hostFunctions[HostId.PIXEL_FILL] = (ctx) =>
+    guardPortCall(() => {
+      pixelPort.fill(
+        ctx.readIntArg(0),
+        ctx.readIntArg(1),
+        ctx.readIntArg(2),
+        ctx.readIntArg(3),
+      );
+      return { kind: "void" };
+    });
+  hostFunctions[HostId.PIXEL_FILL_RECT] = (ctx) =>
+    guardPortCall(() => {
+      pixelPort.fillRect(
+        ctx.readIntArg(0),
+        ctx.readIntArg(1),
+        ctx.readIntArg(2),
+        ctx.readIntArg(3),
+        ctx.readIntArg(4),
+        ctx.readIntArg(5),
+        ctx.readIntArg(6),
+        ctx.readIntArg(7),
+      );
+      return { kind: "void" };
+    });
+  hostFunctions[HostId.PIXEL_DRAW_LINE] = (ctx) =>
+    guardPortCall(() => {
+      pixelPort.drawLine(
+        ctx.readIntArg(0),
+        ctx.readIntArg(1),
+        ctx.readIntArg(2),
+        ctx.readIntArg(3),
+        ctx.readIntArg(4),
+        ctx.readIntArg(5),
+        ctx.readIntArg(6),
+        ctx.readIntArg(7),
+      );
+      return { kind: "void" };
+    });
+  hostFunctions[HostId.PIXEL_FLUSH] = (ctx) =>
+    guardPortCall(() => {
+      pixelPort.flush(ctx.readIntArg(0));
+      return { kind: "void" };
+    });
 
   // --- StagePlotPort (OidePlot.*) ---
 
@@ -1397,49 +1423,61 @@ export function createJavaHostRuntime(
     const title = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "";
     const xLabel = readStringOrNull(ctx.readRefArg(1), ctx.heap) ?? "x";
     const yLabel = readStringOrNull(ctx.readRefArg(2), ctx.heap) ?? "y";
-    const id = plotPort.create(title, xLabel, yLabel);
-    return { kind: "int", value: id | 0 };
+    return guardPortCall(() => {
+      const id = plotPort.create(title, xLabel, yLabel);
+      return { kind: "int", value: id | 0 };
+    });
   };
-  hostFunctions[HostId.PLOT_ADD_LINE] = (ctx) => {
+
+  function handlePlotSeries(
+    ctx: HostCallContext,
+    addFn: (
+      id: number,
+      xs: readonly number[],
+      ys: readonly number[],
+      label: string,
+      color?: string,
+    ) => unknown,
+  ): HostCallReturn {
     const id = ctx.readIntArg(0);
-    const xs = readDoubleArrayOrNull(ctx.readRefArg(1), ctx.heap);
-    const ys = readDoubleArrayOrNull(ctx.readRefArg(2), ctx.heap);
-    if (xs === null || ys === null) {
+    const xsRes = readBoundedDoubleArray(ctx.readRefArg(1), ctx.heap);
+    if (!xsRes.ok) {
+      return {
+        kind: "trap",
+        trapKind: VmTrapKind.IllegalArgumentException,
+        message: `Plot series x-array length ${xsRes.length} exceeds maximum ${MAX_PLOT_POINTS} points`,
+      };
+    }
+    const ysRes = readBoundedDoubleArray(ctx.readRefArg(2), ctx.heap);
+    if (!ysRes.ok) {
+      return {
+        kind: "trap",
+        trapKind: VmTrapKind.IllegalArgumentException,
+        message: `Plot series y-array length ${ysRes.length} exceeds maximum ${MAX_PLOT_POINTS} points`,
+      };
+    }
+    if (xsRes.data === null || ysRes.data === null) {
       return { kind: "void" };
     }
     const label = readStringOrNull(ctx.readRefArg(3), ctx.heap) ?? "";
     const color = readStringOrNull(ctx.readRefArg(4), ctx.heap) ?? undefined;
-    plotPort.addLine(id, xs, ys, label, color);
-    return { kind: "void" };
-  };
-  hostFunctions[HostId.PLOT_ADD_SCATTER] = (ctx) => {
-    const id = ctx.readIntArg(0);
-    const xs = readDoubleArrayOrNull(ctx.readRefArg(1), ctx.heap);
-    const ys = readDoubleArrayOrNull(ctx.readRefArg(2), ctx.heap);
-    if (xs === null || ys === null) {
+    return guardPortCall(() => {
+      addFn(id, xsRes.data!, ysRes.data!, label, color);
       return { kind: "void" };
-    }
-    const label = readStringOrNull(ctx.readRefArg(3), ctx.heap) ?? "";
-    const color = readStringOrNull(ctx.readRefArg(4), ctx.heap) ?? undefined;
-    plotPort.addScatter(id, xs, ys, label, color);
-    return { kind: "void" };
-  };
-  hostFunctions[HostId.PLOT_ADD_BAR] = (ctx) => {
-    const id = ctx.readIntArg(0);
-    const xs = readDoubleArrayOrNull(ctx.readRefArg(1), ctx.heap);
-    const ys = readDoubleArrayOrNull(ctx.readRefArg(2), ctx.heap);
-    if (xs === null || ys === null) {
+    });
+  }
+
+  hostFunctions[HostId.PLOT_ADD_LINE] = (ctx) =>
+    handlePlotSeries(ctx, (id, xs, ys, label, color) => plotPort.addLine(id, xs, ys, label, color));
+  hostFunctions[HostId.PLOT_ADD_SCATTER] = (ctx) =>
+    handlePlotSeries(ctx, (id, xs, ys, label, color) => plotPort.addScatter(id, xs, ys, label, color));
+  hostFunctions[HostId.PLOT_ADD_BAR] = (ctx) =>
+    handlePlotSeries(ctx, (id, xs, ys, label, color) => plotPort.addBar(id, xs, ys, label, color));
+  hostFunctions[HostId.PLOT_SHOW] = (ctx) =>
+    guardPortCall(() => {
+      plotPort.show(ctx.readIntArg(0));
       return { kind: "void" };
-    }
-    const label = readStringOrNull(ctx.readRefArg(3), ctx.heap) ?? "";
-    const color = readStringOrNull(ctx.readRefArg(4), ctx.heap) ?? undefined;
-    plotPort.addBar(id, xs, ys, label, color);
-    return { kind: "void" };
-  };
-  hostFunctions[HostId.PLOT_SHOW] = (ctx) => {
-    plotPort.show(ctx.readIntArg(0));
-    return { kind: "void" };
-  };
+    });
 
   return {
     hostFunctions,

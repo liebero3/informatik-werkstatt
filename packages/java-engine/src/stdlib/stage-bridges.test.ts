@@ -561,5 +561,169 @@ describe("Java-to-@oide/stage Bridges: GridWorld, PixelCanvas & Plot (@oide/java
       const showItem = items.find((i) => i.label === "show");
       expect(showItem?.documentationDe).toContain("Diagramm");
     });
+
+    it("does NOT suggest internal OideGrid, OidePixel, or OidePlot host bridge classes", () => {
+      const code = `public class Main {
+  public static void main(String[] args) {
+    Oide
+  }
+}`;
+      const offset = code.indexOf("Oide") + 4;
+      const items = ls.getCompletions("ws:///Main.java", code, offset);
+      const labels = items.map((i) => i.label);
+      expect(labels).not.toContain("OideGrid");
+      expect(labels).not.toContain("OidePixel");
+      expect(labels).not.toContain("OidePlot");
+      expect(labels).not.toContain("OideTurtle");
+      expect(labels).not.toContain("OideDb");
+    });
+  });
+
+  describe("DoS bounds & throwing port safety", () => {
+    it("traps cleanly with IllegalArgumentException when Plot series exceeds 16_384 points (with and without plotPort)", () => {
+      const bigPlotSource = `
+        public class Main {
+          public static void main(String[] args) {
+            double[] xs = new double[20000];
+            double[] ys = new double[20000];
+            Plot p = new Plot("TooBig");
+            p.line(xs, ys, "big");
+          }
+        }
+      `;
+
+      let portAddCalled = false;
+      const withPort = compileAndRunJavaWithStdlib(bigPlotSource, {
+        plotPort: {
+          create: () => 1,
+          addLine() {
+            portAddCalled = true;
+          },
+          addScatter() {},
+          addBar() {},
+          show() {},
+        },
+      });
+      expect(withPort.compiled).toBe(true);
+      expect(withPort.exitStatus).toBe("trap");
+      expect(withPort.trap?.kind).toBe(VmTrapKind.IllegalArgumentException);
+      expect(withPort.trap?.message).toContain("16384");
+      expect(portAddCalled).toBe(false);
+
+      const withoutPort = compileAndRunJavaWithStdlib(bigPlotSource);
+      expect(withoutPort.compiled).toBe(true);
+      expect(withoutPort.exitStatus).toBe("trap");
+      expect(withoutPort.trap?.kind).toBe(VmTrapKind.IllegalArgumentException);
+    });
+
+    it("caps fallback PixelCanvas allocations at 64 when running without pixelPort", () => {
+      const res = compileAndRunJavaWithStdlib(`
+        public class Main {
+          public static void main(String[] args) {
+            for (int i = 0; i < 65; i++) {
+              PixelCanvas img = new PixelCanvas(16, 16);
+            }
+          }
+        }
+      `);
+      expect(res.compiled).toBe(true);
+      expect(res.exitStatus).toBe("trap");
+      expect(res.trap?.kind).toBe(VmTrapKind.IllegalArgumentException);
+      expect(res.trap?.message).toContain("64");
+    });
+
+    it("converts throwing gridPort, pixelPort, and plotPort callbacks into clean VM traps", () => {
+      const gridTrap = compileAndRunJavaWithStdlib(
+        `
+          public class Main {
+            public static void main(String[] args) {
+              GridWorld.robot().move();
+            }
+          }
+        `,
+        {
+          gridPort: {
+            move() {
+              throw new Error("grid exploded");
+            },
+            turnLeft() {},
+            turnRight() {},
+            pickUp() {},
+            putDown() {},
+            setMarker() {},
+            clearMarker() {},
+            isFrontClear: () => false,
+            isLeftClear: () => false,
+            isRightClear: () => false,
+            isOnItem: () => false,
+            isOnGoal: () => false,
+            getX: () => 0,
+            getY: () => 0,
+            getHeading: () => 0,
+            setTile() {},
+            setLabel() {},
+          },
+        },
+      );
+      expect(gridTrap.exitStatus).toBe("trap");
+      expect(gridTrap.trap?.kind).toBe(VmTrapKind.IllegalArgumentException);
+      expect(gridTrap.trap?.message).toContain("grid exploded");
+
+      const pixelTrap = compileAndRunJavaWithStdlib(
+        `
+          public class Main {
+            public static void main(String[] args) {
+              PixelCanvas c = new PixelCanvas(4, 4);
+              c.flush();
+            }
+          }
+        `,
+        {
+          pixelPort: {
+            create: () => 1,
+            getWidth: () => 4,
+            getHeight: () => 4,
+            getRed: () => 0,
+            getGreen: () => 0,
+            getBlue: () => 0,
+            setPixel() {},
+            fill() {},
+            fillRect() {},
+            drawLine() {},
+            flush() {
+              throw new Error("pixel flush failed");
+            },
+          },
+        },
+      );
+      expect(pixelTrap.exitStatus).toBe("trap");
+      expect(pixelTrap.trap?.kind).toBe(VmTrapKind.IllegalArgumentException);
+      expect(pixelTrap.trap?.message).toContain("pixel flush failed");
+
+      const plotTrap = compileAndRunJavaWithStdlib(
+        `
+          public class Main {
+            public static void main(String[] args) {
+              Plot p = new Plot("Err");
+              p.show();
+            }
+          }
+        `,
+        {
+          plotPort: {
+            create: () => 1,
+            addLine() {},
+            addScatter() {},
+            addBar() {},
+            show() {
+              throw new Error("plot show failed");
+            },
+          },
+        },
+      );
+      expect(plotTrap.exitStatus).toBe("trap");
+      expect(plotTrap.trap?.kind).toBe(VmTrapKind.IllegalArgumentException);
+      expect(plotTrap.trap?.message).toContain("plot show failed");
+    });
   });
 });
