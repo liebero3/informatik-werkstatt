@@ -1,0 +1,387 @@
+import { describe, expect, it } from "vitest";
+import { StageMode, StageOpCode } from "@oide/contracts/stage-protocol";
+import { decodeCommandBatch } from "@oide/stage/core";
+import { HeadlessStage } from "@oide/stage/headless";
+import {
+  PYTHON_STARTER_EXAMPLES,
+  hasPythonOptOut,
+  setPythonOptOut,
+} from "./examples.js";
+import { runPython } from "./vm.js";
+
+describe("Clean-Room Python 3 Engine (lexer + parser + VM)", () => {
+  it("evaluates arithmetic, operator precedence, and Python floor division accurately", () => {
+    const res = runPython(`
+a = 2 ** 3 ** 2
+b = 7 // 2
+c = -7 // 2
+d = -7 % 2
+e = -2 ** 2
+f = 2 ** -1
+g = 1 + 2 * 3 - 4 / 2
+print(a, b, c, d, e, f, g)
+`);
+    expect(res.exitStatus).toBe("ok");
+    expect(res.stdout.trim()).toBe("512 3 -4 1 -4 0.5 5.0");
+  });
+
+  it("supports strings, triple quotes, f-strings, lists, dicts, tuples, and slicing", () => {
+    const res = runPython(`
+x = 42
+pi = 3.14159
+msg = f"x={x}, pi={pi:.2f}, esc={{ok}}"
+xs = [10, 20, 30, 40, 50]
+sub = xs[1:4]
+rev = xs[::-1]
+d = {"a": 1, "b": 2}
+d["c"] = d.get("a") + d["b"]
+squares = [n * n for n in range(5) if n % 2 == 1]
+print(msg)
+print(sub, rev, d["c"], squares)
+`);
+    expect(res.exitStatus).toBe("ok");
+    expect(res.stdout).toContain("x=42, pi=3.14, esc={ok}");
+    expect(res.stdout).toContain("[20, 30, 40] [50, 40, 30, 20, 10] 3 [1, 9]");
+  });
+
+  it("supports functions with default args, recursion (factorial & fibonacci), and lambdas", () => {
+    const res = runPython(`
+def fact(n):
+    if n <= 1:
+        return 1
+    return n * fact(n - 1)
+
+def fib(n):
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+def greet(name, prefix="Hallo"):
+    return f"{prefix}, {name}!"
+
+sq = lambda v: v * v
+print(fact(6), fib(8), greet("Ada"), sq(7))
+`);
+    expect(res.exitStatus).toBe("ok");
+    expect(res.stdout.trim()).toBe("720 21 Hallo, Ada! 49");
+  });
+
+  it("supports classes with __init__, self attributes, methods, and for/enumerate/zip unpacking", () => {
+    const res = runPython(`
+class Point:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+
+    def move(self, dx, dy):
+        self.x += dx
+        self.y += dy
+        return (self.x, self.y)
+
+p = Point(2, 3)
+p.move(5, -1)
+
+pairs = []
+for i, val in enumerate(["a", "b", "c"]):
+    pairs.append(f"{i}:{val}")
+
+zipped = [k + v for k, v in zip([1, 2, 3], [10, 20, 30])]
+print(p.x, p.y, ",".join(pairs), zipped)
+`);
+    expect(res.exitStatus).toBe("ok");
+    expect(res.stdout.trim()).toBe("7 2 0:a,1:b,2:c [11, 22, 33]");
+  });
+
+  it("bridges werkstatt.Turtle (and oide.turtle alias) to HeadlessStage with closed hexagon & source anchors", () => {
+    const res = runPython(`
+from werkstatt import Turtle, Color
+
+t = Turtle()
+t.set_color(Color.BLUE)
+for _ in range(6):
+    t.forward(80)
+    t.left(60)
+print(round(t.x), round(t.y), round(t.heading), t.is_pen_down)
+`);
+    expect(res.exitStatus).toBe("ok");
+    expect(res.stdout.trim()).toBe("0 0 0 True");
+    expect(res.stagePackets.length).toBeGreaterThan(0);
+
+    const stage = new HeadlessStage();
+    for (const pkt of res.stagePackets) {
+      stage.applyBatch(pkt);
+    }
+    expect(stage.mode).toBe(StageMode.Turtle);
+    expect(stage.drawnSegments).toHaveLength(6);
+    expect(stage.isClosedPolygon(1e-2)).toBe(true);
+    expect(stage.drawnSegments[0]?.anchor?.file).toBe("main.py");
+    expect(stage.drawnSegments[0]?.anchor?.line).toBe(7);
+
+    // Compatibility alias `from oide.turtle import Turtle`
+    const aliasRes = runPython(`
+from oide.turtle import Turtle
+t = Turtle()
+t.forward(50)
+print(t.get_x(), t.get_y(), t.get_heading())
+`);
+    expect(aliasRes.exitStatus).toBe("ok");
+    expect(aliasRes.stdout.trim()).toBe("50.0 0.0 0.0");
+  });
+
+  it("bridges werkstatt.PixelCanvas with img[x, y] = (r, g, b), grayscale loop, and PixelBlitRect batch", () => {
+    const res = runPython(`
+from werkstatt import PixelCanvas
+
+img = PixelCanvas(4, 2)
+img[0, 0] = (100, 150, 200)
+img[1, 0] = (200, 100, 50)
+for y in range(img.height):
+    for x in range(img.width):
+        r, g, b, a = img[x, y]
+        lum = int(0.299 * r + 0.587 * g + 0.114 * b)
+        img[x, y] = (lum, lum, lum)
+img.flush()
+print(img[0, 0], img[1, 0])
+`);
+    expect(res.exitStatus).toBe("ok");
+    // 0.299*100 + 0.587*150 + 0.114*200 = 29.9 + 88.05 + 22.8 = 140.75 -> 140
+    // 0.299*200 + 0.587*100 + 0.114*50 = 59.8 + 58.7 + 5.7 = 124.2 -> 124
+    expect(res.stdout.trim()).toBe("(140, 140, 140, 255) (124, 124, 124, 255)");
+    expect(res.stagePackets.length).toBeGreaterThan(0);
+
+    const decoded = res.stagePackets.flatMap((pkt) => Array.from(decodeCommandBatch(pkt)));
+    const blitCmd = decoded.find((cmd) => cmd.op === StageOpCode.PixelBlitRect);
+    expect(blitCmd).toBeDefined();
+    const packetWithRaster = res.stagePackets.find(
+      (pkt) => pkt.rasters !== undefined && pkt.rasters.length > 0,
+    );
+    expect(packetWithRaster).toBeDefined();
+    const rgba = new Uint8ClampedArray(packetWithRaster!.rasters![0]!);
+    expect(rgba[0]).toBe(140);
+    expect(rgba[1]).toBe(140);
+    expect(rgba[2]).toBe(140);
+    expect(rgba[3]).toBe(255);
+    expect(rgba[4]).toBe(124);
+  });
+
+  it("bridges werkstatt.Plot (and Plotter alias) with lambda function plotting, PlotCommit, and XML-safe SVG", () => {
+    const res = runPython(`
+from werkstatt import Plot
+
+p = Plot(title="Parabel <x^2>", x_label="x", y_label="y")
+p.function(lambda x: x * x, -3, 3, samples=60, label="f(x)=x^2")
+svg = p.show()
+print(len(svg) > 100)
+`);
+    expect(res.exitStatus).toBe("ok");
+    expect(res.stdout.trim()).toBe("True");
+    expect(res.plotSvg).not.toBeNull();
+    expect(res.plotSvg!).toContain("<svg");
+    expect(res.plotSvg!).toContain("&lt;x^2&gt;");
+
+    const stage = new HeadlessStage();
+    for (const pkt of res.stagePackets) {
+      stage.applyBatch(pkt);
+    }
+    expect(stage.mode).toBe(StageMode.Plot);
+    expect(stage.lastPlotScene).not.toBeNull();
+    expect(stage.lastPlotScene!.series).toHaveLength(1);
+    expect(stage.lastPlotScene!.series[0]!.points).toHaveLength(60);
+  });
+
+  it("bridges werkstatt.GridWorld robot movement and sensors", () => {
+    const res = runPython(`
+from werkstatt import GridWorld
+
+w = GridWorld(4, 3)
+bot = w.robot()
+steps = 0
+while bot.is_front_clear():
+    bot.move()
+    steps += 1
+bot.turn_right()
+while bot.is_front_clear():
+    bot.move()
+    steps += 1
+print(steps, bot.x, bot.y, bot.is_on_goal())
+`);
+    expect(res.exitStatus).toBe("ok");
+    expect(res.stdout.trim()).toBe("5 3 2 True");
+    expect(res.stagePackets.length).toBeGreaterThan(0);
+  });
+
+  it("captures Time-Travel trace frames with line numbers, locals, stdoutLen, and stageSeq", () => {
+    const res = runPython(
+      `from werkstatt import Turtle
+t = Turtle()
+total = 0
+for i in range(3):
+    total += i + 1
+    t.forward(20)
+    print(total)
+`,
+      { trace: true },
+    );
+    expect(res.exitStatus).toBe("ok");
+    expect(res.trace.length).toBeGreaterThan(5);
+    const last = res.trace[res.trace.length - 1]!;
+    expect(last.line).toBeGreaterThanOrEqual(4);
+    expect(last.locals["total"]).toBe("6");
+    expect(last.stdoutLen).toBeGreaterThan(0);
+    expect(typeof last.stageSeq).toBe("number");
+  });
+
+  it("runs all 3 Diffkurs starter examples cleanly to ok in BOTH normal and Debug-Trace mode", () => {
+    for (const ex of PYTHON_STARTER_EXAMPLES) {
+      const fastRes = runPython(ex.source, { trace: false });
+      expect(fastRes.exitStatus, `Fast '${ex.id}' failed: ${fastRes.diagnostics[0]?.messageDe ?? ""}`).toBe("ok");
+      expect(fastRes.diagnostics).toHaveLength(0);
+      expect(fastRes.stagePackets.length).toBeGreaterThan(0);
+      expect(fastRes.stdout.length).toBeGreaterThan(0);
+
+      const traceRes = runPython(ex.source, { trace: true });
+      expect(traceRes.exitStatus, `Trace '${ex.id}' failed: ${traceRes.diagnostics[0]?.messageDe ?? ""}`).toBe("ok");
+      expect(traceRes.diagnostics).toHaveLength(0);
+      expect(traceRes.trace.length).toBeGreaterThan(0);
+      expect(traceRes.stagePackets.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("detects and toggles # nicht zeigen Beamer-Opt-Out in lines 1–3", () => {
+    expect(hasPythonOptOut("x = 1\n# nicht zeigen\ny = 2")).toBe(true);
+    expect(hasPythonOptOut("a = 1\nb = 2\nc = 3\n# nicht zeigen\n")).toBe(false);
+    const added = setPythonOptOut("print(1)", true);
+    expect(hasPythonOptOut(added)).toBe(true);
+    const removed = setPythonOptOut(added, false);
+    expect(hasPythonOptOut(removed)).toBe(false);
+  });
+});
+
+describe("Adversarial DoS & Prototype-Safety Defenses", () => {
+  it("terminates infinite while True loop cleanly with exitStatus === 'step_limit'", () => {
+    const res = runPython(`
+while True:
+    pass
+`);
+    expect(res.exitStatus).toBe("step_limit");
+    expect(res.diagnostics.length).toBe(1);
+    expect(res.diagnostics[0]!.messageDe).toContain("Schrittzahl");
+  });
+
+  it("terminates infinite recursion cleanly with exitStatus === 'call_depth_exceeded'", () => {
+    const res = runPython(`
+def boom(n):
+    return boom(n + 1)
+
+boom(0)
+`);
+    expect(res.exitStatus).toBe("call_depth_exceeded");
+    expect(res.diagnostics.length).toBe(1);
+  });
+
+  it("caps string doubling cleanly at MAX_STRING_LENGTH without OOM", () => {
+    const res = runPython(`
+s = "A"
+for _ in range(30):
+    s = s + s
+`);
+    expect(res.exitStatus).toBe("memory_limit");
+    expect(res.diagnostics[0]!.messageDe).toContain("Zeichenkettenlimit");
+  });
+
+  it("rejects huge list(range(10**9)) and [0] * 10**9 cleanly without OOM", () => {
+    const r1 = runPython(`xs = list(range(10 ** 9))`);
+    expect(r1.exitStatus).toBe("memory_limit");
+
+    const r2 = runPython(`ys = [0] * (10 ** 9)`);
+    expect(r2.exitStatus).toBe("memory_limit");
+  });
+
+  it("prevents prototype pollution via __proto__, constructor, and toString keys", () => {
+    const res = runPython(`
+d = {}
+d["__proto__"] = {"polluted": True}
+d["constructor"] = "evil"
+d["toString"] = "override"
+__proto__ = 123
+print(d["constructor"], d["toString"], __proto__)
+`);
+    expect(res.exitStatus).toBe("ok");
+    expect(res.stdout.trim()).toBe("evil override 123");
+    expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined();
+  });
+
+  it("blocks pre-check OOM amplification in formatPyValue/snapshotEnv, str.replace, and str.join", () => {
+    const snapRes = runPython(
+      `
+a = ["x" * 100] * 24
+b = [a] * 24
+c = [b] * 24
+d = [c] * 24
+`,
+      { trace: true },
+    );
+    expect(snapRes.exitStatus).toBe("ok");
+    expect((snapRes.finalLocals["d"] ?? "").length).toBeLessThanOrEqual(260);
+
+    const repRes = runPython(`s = ("a" * 10000).replace("a", "b" * 10000)`);
+    expect(repRes.exitStatus).toBe("memory_limit");
+
+    const joinRes = runPython(`s = ("x" * 1000).join(["y" * 1000] * 100)`);
+    expect(joinRes.exitStatus).toBe("memory_limit");
+  });
+
+  it("rejects recursive parser depth bombs cleanly with syntax_error instead of RangeError", () => {
+    const bombs = [
+      `for ${"(".repeat(9000)}x${")".repeat(9000)} in []: pass`,
+      `${"not ".repeat(500)}True`,
+      `${"-".repeat(500)}1`,
+      `${"2**".repeat(500)}1`,
+    ];
+    for (const src of bombs) {
+      const res = runPython(src);
+      expect(res.exitStatus).toBe("syntax_error");
+      expect(res.diagnostics.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("guards cycles and deep nesting in pyEquals, pyCompareOrder, dictKeyString, and formatPyValue", () => {
+    const eqCycle = runPython(`
+a = []
+a.append(a)
+b = []
+b.append(b)
+x = (a == b)
+`);
+    expect(eqCycle.exitStatus).toBe("runtime_error");
+    expect(eqCycle.diagnostics[0]?.messageDe).toContain("Verschachtelungstiefe");
+
+    const cmpCycle = runPython(`
+a = []
+a.append(a)
+b = []
+b.append(b)
+x = (a < b)
+`);
+    expect(cmpCycle.exitStatus).toBe("runtime_error");
+    expect(cmpCycle.diagnostics[0]?.messageDe).toContain("Verschachtelungstiefe");
+
+    const deepKey = runPython(`
+k = (1,)
+for _ in range(40):
+    k = (k,)
+d = {}
+d[k] = 1
+`);
+    expect(deepKey.exitStatus).toBe("runtime_error");
+    expect(deepKey.diagnostics[0]?.messageDe).toContain("Verschachtelungstiefe");
+
+    const fmtCycle = runPython(`
+a = []
+a.append(a)
+print(a)
+`);
+    expect(fmtCycle.exitStatus).toBe("ok");
+    expect(fmtCycle.stdout.trim()).toBe("[[...]]");
+  });
+});

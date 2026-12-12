@@ -65,6 +65,12 @@ import {
   hasWebOptOut,
   setWebOptOut,
 } from "@oide/edu-modules/web";
+import {
+  PythonWorkspaceView,
+  createDefaultPythonSource,
+  hasPythonOptOut,
+  setPythonOptOut,
+} from "@oide/edu-modules/python";
 import { StageViewport } from "@oide/edu-modules/stage";
 import "@oide/ui/styles/tokens.css";
 import "@oide/ui/styles/workbench.css";
@@ -98,6 +104,7 @@ const DEFAULT_AUTOMATA_SOURCE = serializeAutomatonDocument(
 
 const DEFAULT_BLOCKS_SOURCE = createDefaultBlocksSource();
 const DEFAULT_WEB_SOURCE = createDefaultWebSource();
+const DEFAULT_PYTHON_SOURCE = createDefaultPythonSource();
 
 const DEFAULT_TASK_MARKDOWN = `# Informatik-Werkstatt
 
@@ -446,7 +453,9 @@ function IdeApp() {
               ? hasBlocksOptOut(nextValue)
               : moduleKind === "web"
                 ? hasWebOptOut(nextValue)
-                : nextValue.split("\n")[0]?.trim() === BEAMER_OPT_OUT_MARKER;
+                : moduleKind === "python"
+                  ? hasPythonOptOut(nextValue)
+                  : nextValue.split("\n")[0]?.trim() === BEAMER_OPT_OUT_MARKER;
       setBeamerOptOut(optOutDetected);
 
       if (activeWorkspace !== null && activeFile !== null) {
@@ -468,7 +477,9 @@ function IdeApp() {
             ? setBlocksOptOut(source, next)
             : moduleKind === "web"
               ? setWebOptOut(source, next)
-              : toggleBeamerOptOutComment(source, next);
+              : moduleKind === "python"
+                ? setPythonOptOut(source, next)
+                : toggleBeamerOptOutComment(source, next);
 
     setBeamerOptOut(next);
     setSource(updated);
@@ -742,6 +753,62 @@ function IdeApp() {
           />
         ),
         InspectorTabs: [
+          {
+            id: "task",
+            labelDe: "Aufgabe",
+            render: () => (
+              <div style={{ padding: "12px" }}>
+                <SafeMarkdown markdown={DEFAULT_TASK_MARKDOWN} />
+              </div>
+            ),
+          },
+          {
+            id: "console",
+            labelDe: "Konsole",
+            render: () => (
+              <pre
+                class="oide-code"
+                style={{ margin: 0, padding: "12px", whiteSpace: "pre-wrap" }}
+              >
+                {consoleOutput}
+              </pre>
+            ),
+          },
+        ],
+      };
+    }
+
+    if (moduleKind === "python") {
+      return {
+        id: "workbench-python",
+        kind: "python",
+        title: activeWorkspace?.title ?? "Python-Werkstatt (Diffkurs 9/10)",
+        toolbarActions,
+        PrimaryView: () => (
+          <PythonWorkspaceView
+            value={source}
+            theme={theme}
+            readOnly={activeWorkspace?.frozen === true}
+            onChange={handleContentChange}
+            onEditorReady={(api) => {
+              editorApiRef.current = api;
+            }}
+          />
+        ),
+        InspectorTabs: [
+          {
+            id: "stage",
+            labelDe: "Bühnen-Demos (A–D)",
+            render: () => (
+              <StageViewport
+                onSelectSourceAnchor={(anchor) => {
+                  setConsoleOutput(
+                    `Bühnen-Element ausgewählt: ${anchor.file}, Zeile ${anchor.line}`,
+                  );
+                }}
+              />
+            ),
+          },
           {
             id: "task",
             labelDe: "Aufgabe",
@@ -1055,6 +1122,20 @@ function IdeApp() {
             }}
           >
             Blöcke (Kl. 6)
+          </button>
+          <button
+            type="button"
+            class={`oide-btn oide-btn--compact${moduleKind === "python" && activeWorkspace === null ? " oide-btn--primary" : ""}`}
+            onClick={() => {
+              setActiveWorkspace(null);
+              setActiveFile(null);
+              setProfile("workshop");
+              setModuleKind("python");
+              setActiveFilePath("main.py");
+              setSource(DEFAULT_PYTHON_SOURCE);
+            }}
+          >
+            Python (Diffkurs)
           </button>
           <button
             type="button"
