@@ -77,10 +77,64 @@ export const HostId = {
   OBJ_EQUALS: 49,
   OBJ_TO_STRING: 50,
   TRAP_CLASS_CAST: 51,
-  HOST_COUNT: 52,
+  TRAP_ASSERTION_FAILED: 52,
+  TURTLE_FORWARD: 53,
+  TURTLE_BACKWARD: 54,
+  TURTLE_LEFT: 55,
+  TURTLE_RIGHT: 56,
+  TURTLE_TURN_TO: 57,
+  TURTLE_MOVE_TO: 58,
+  TURTLE_JUMP_TO: 59,
+  TURTLE_HOME: 60,
+  TURTLE_PEN_UP: 61,
+  TURTLE_PEN_DOWN: 62,
+  TURTLE_SET_COLOR: 63,
+  TURTLE_SET_WIDTH: 64,
+  TURTLE_BEGIN_FILL: 65,
+  TURTLE_END_FILL: 66,
+  TURTLE_DOT: 67,
+  TURTLE_CIRCLE: 68,
+  TURTLE_WRITE: 69,
+  TURTLE_GET_X: 70,
+  TURTLE_GET_Y: 71,
+  TURTLE_GET_HEADING: 72,
+  TURTLE_IS_PEN_DOWN: 73,
+  HOST_COUNT: 74,
 } as const;
 
 export type HostIdValue = (typeof HostId)[keyof typeof HostId];
+
+/**
+ * Pure 0-DOM port interface satisfied directly by `@oide/stage`'s `TurtleEngine`.
+ * Keeps `@oide/java-engine` 100% dependency-free.
+ */
+export interface StageTurtlePort {
+  readonly x: number;
+  readonly y: number;
+  readonly heading: number;
+  readonly isPenDown: boolean;
+  forward(dist: number): unknown;
+  backward(dist: number): unknown;
+  left(deg: number): unknown;
+  right(deg: number): unknown;
+  turnTo(deg: number): unknown;
+  moveTo(x: number, y: number): unknown;
+  jumpTo(x: number, y: number): unknown;
+  home(): unknown;
+  penUp(): unknown;
+  penDown(): unknown;
+  setColor(color: string): unknown;
+  setWidth(px: number): unknown;
+  beginFill(): unknown;
+  endFill(): unknown;
+  dot(radius?: number): unknown;
+  circle(radius: number): unknown;
+  write(text: string): unknown;
+}
+
+export interface JavaHostRuntimeOptions {
+  readonly turtlePort?: StageTurtlePort;
+}
 
 export interface JavaHostRuntime {
   readonly hostFunctions: readonly HostFunction[];
@@ -118,12 +172,39 @@ export function formatJavaDouble(value: number): string {
 export function createJavaHostRuntime(
   initialStringLiterals: readonly string[],
   classNamesById: readonly string[],
+  options: JavaHostRuntimeOptions = {},
 ): JavaHostRuntime {
   const stringTable: string[] = [...initialStringLiterals];
   const literalObjCache: ObjId[] = new Array<ObjId>(initialStringLiterals.length).fill(NULL_OBJ_ID);
   const stdoutChunks: string[] = [];
   const stderrChunks: string[] = [];
   let staticsObjId: ObjId = NULL_OBJ_ID;
+
+  // Default fallback no-op turtle state if no StageTurtlePort is injected
+  const fallbackTurtle: StageTurtlePort = {
+    x: 0,
+    y: 0,
+    heading: 0,
+    isPenDown: true,
+    forward() {},
+    backward() {},
+    left() {},
+    right() {},
+    turnTo() {},
+    moveTo() {},
+    jumpTo() {},
+    home() {},
+    penUp() {},
+    penDown() {},
+    setColor() {},
+    setWidth() {},
+    beginFill() {},
+    endFill() {},
+    dot() {},
+    circle() {},
+    write() {},
+  };
+  const turtlePort: StageTurtlePort = options.turtlePort ?? fallbackTurtle;
 
   const stringClassDesc: ClassDescriptor = {
     id: STRING_CLASS_ID,
@@ -600,6 +681,94 @@ export function createJavaHostRuntime(
 
   hostFunctions[HostId.TRAP_CLASS_CAST] = () => {
     return { kind: "trap", trapKind: VmTrapKind.ClassCastException, message: "ClassCastException" };
+  };
+
+  hostFunctions[HostId.TRAP_ASSERTION_FAILED] = (ctx) => {
+    const msg = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "Assertion failed";
+    return { kind: "trap", trapKind: VmTrapKind.AssertionFailedError, message: msg };
+  };
+
+  hostFunctions[HostId.TURTLE_FORWARD] = (ctx) => {
+    turtlePort.forward(ctx.readDoubleArg(0));
+    return { kind: "void" };
+  };
+  hostFunctions[HostId.TURTLE_BACKWARD] = (ctx) => {
+    turtlePort.backward(ctx.readDoubleArg(0));
+    return { kind: "void" };
+  };
+  hostFunctions[HostId.TURTLE_LEFT] = (ctx) => {
+    turtlePort.left(ctx.readDoubleArg(0));
+    return { kind: "void" };
+  };
+  hostFunctions[HostId.TURTLE_RIGHT] = (ctx) => {
+    turtlePort.right(ctx.readDoubleArg(0));
+    return { kind: "void" };
+  };
+  hostFunctions[HostId.TURTLE_TURN_TO] = (ctx) => {
+    turtlePort.turnTo(ctx.readDoubleArg(0));
+    return { kind: "void" };
+  };
+  hostFunctions[HostId.TURTLE_MOVE_TO] = (ctx) => {
+    turtlePort.moveTo(ctx.readDoubleArg(0), ctx.readDoubleArg(1));
+    return { kind: "void" };
+  };
+  hostFunctions[HostId.TURTLE_JUMP_TO] = (ctx) => {
+    turtlePort.jumpTo(ctx.readDoubleArg(0), ctx.readDoubleArg(1));
+    return { kind: "void" };
+  };
+  hostFunctions[HostId.TURTLE_HOME] = () => {
+    turtlePort.home();
+    return { kind: "void" };
+  };
+  hostFunctions[HostId.TURTLE_PEN_UP] = () => {
+    turtlePort.penUp();
+    return { kind: "void" };
+  };
+  hostFunctions[HostId.TURTLE_PEN_DOWN] = () => {
+    turtlePort.penDown();
+    return { kind: "void" };
+  };
+  hostFunctions[HostId.TURTLE_SET_COLOR] = (ctx) => {
+    const color = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "#0072B2";
+    turtlePort.setColor(color);
+    return { kind: "void" };
+  };
+  hostFunctions[HostId.TURTLE_SET_WIDTH] = (ctx) => {
+    turtlePort.setWidth(ctx.readDoubleArg(0));
+    return { kind: "void" };
+  };
+  hostFunctions[HostId.TURTLE_BEGIN_FILL] = () => {
+    turtlePort.beginFill();
+    return { kind: "void" };
+  };
+  hostFunctions[HostId.TURTLE_END_FILL] = () => {
+    turtlePort.endFill();
+    return { kind: "void" };
+  };
+  hostFunctions[HostId.TURTLE_DOT] = (ctx) => {
+    turtlePort.dot(ctx.readDoubleArg(0));
+    return { kind: "void" };
+  };
+  hostFunctions[HostId.TURTLE_CIRCLE] = (ctx) => {
+    turtlePort.circle(ctx.readDoubleArg(0));
+    return { kind: "void" };
+  };
+  hostFunctions[HostId.TURTLE_WRITE] = (ctx) => {
+    const text = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "";
+    turtlePort.write(text);
+    return { kind: "void" };
+  };
+  hostFunctions[HostId.TURTLE_GET_X] = () => {
+    return { kind: "double", value: turtlePort.x };
+  };
+  hostFunctions[HostId.TURTLE_GET_Y] = () => {
+    return { kind: "double", value: turtlePort.y };
+  };
+  hostFunctions[HostId.TURTLE_GET_HEADING] = () => {
+    return { kind: "double", value: turtlePort.heading };
+  };
+  hostFunctions[HostId.TURTLE_IS_PEN_DOWN] = () => {
+    return { kind: "int", value: turtlePort.isPenDown ? 1 : 0 };
   };
 
   return {

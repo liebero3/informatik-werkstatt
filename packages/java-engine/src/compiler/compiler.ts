@@ -334,6 +334,10 @@ class JavaBytecodeCompiler {
     readonly methodSym: MethodSymbol;
     readonly fb: FunctionBuilder;
   }[] = [];
+  private readonly pendingObjectVdispatch: {
+    readonly kind: "equals" | "toString";
+    readonly fb: FunctionBuilder;
+  }[] = [];
 
   private readonly intConstCache = new Map<number, number>();
   private readonly longConstCache = new Map<bigint, number>();
@@ -461,6 +465,10 @@ class JavaBytecodeCompiler {
     while (this.pendingVdispatch.length > 0) {
       const job = this.pendingVdispatch.shift()!;
       this.compileVirtualDispatchStub(job.fb, job.baseClass, job.methodSym);
+    }
+    while (this.pendingObjectVdispatch.length > 0) {
+      const job = this.pendingObjectVdispatch.shift()!;
+      this.compileObjectVirtualDispatchStub(job.fb, job.kind);
     }
 
     const program = this.pb.build();
@@ -818,9 +826,12 @@ class JavaBytecodeCompiler {
     const sig = `${methodSym.name}(${methodSym.params.map((p) => typeToString(p.type)).join(",")})`;
     const out: { readonly classId: number; readonly method: MethodSymbol }[] = [];
     for (const [clsName, layout] of this.classLayouts.entries()) {
+      if (layout.classSym.isInterface) continue;
       if (!this.model.isSubtype(clsName, baseClass)) continue;
-      const resolved = this.resolveMethodInHierarchy(clsName, sig);
-      if (resolved) {
+      const resolved =
+        this.resolveMethodInHierarchy(clsName, sig) ??
+        this.resolveBridgeMethodInHierarchy(clsName, methodSym);
+      if (resolved && resolved.bodyNode !== null) {
         out.push({ classId: layout.classId, method: resolved });
       }
     }
@@ -837,6 +848,89 @@ class JavaBytecodeCompiler {
       cur = cur.superClassName ? this.model.classes.get(cur.superClassName) : undefined;
     }
     return null;
+  }
+
+  private resolveBridgeMethodInHierarchy(
+    className: string,
+    baseMethod: MethodSymbol,
+  ): MethodSymbol | null {
+    const isSub = (a: string, b: string): boolean => this.model.isSubtype(a, b);
+    let cur = this.model.classes.get(className);
+    while (cur !== undefined) {
+      for (const m of cur.methods) {
+        if (m.isStatic || m.name !== baseMethod.name || m.params.length !== baseMethod.params.length) {
+          continue;
+        }
+        let allCompatible = true;
+        for (let i = 0; i < m.params.length; i++) {
+          if (!isAssignable(baseMethod.params[i]!.type, m.params[i]!.type, isSub)) {
+            allCompatible = false;
+            break;
+          }
+        }
+        if (allCompatible) return m;
+      }
+      cur = cur.superClassName ? this.model.classes.get(cur.superClassName) : undefined;
+    }
+    return null;
+  }
+
+  private getOrCreateObjectVirtualDispatch(kind: "equals" | "toString"): number {
+    const key = `$Object::${kind}`;
+    const existing = this.vdispatchFnIds.get(key);
+    if (existing !== undefined) return existing;
+    const paramCount = kind === "equals" ? 2 : 1;
+    const fb = this.pb.addFunction(`$vdisp_${key}`, paramCount, paramCount + 4);
+    const fnId =
+      1 + this.ctorFnIds.size + this.methodFnIds.size + this.vdispatchFnIds.size;
+    this.vdispatchFnIds.set(key, fnId);
+    this.pendingObjectVdispatch.push({ kind, fb });
+    return fnId;
+  }
+
+  private compileObjectVirtualDispatchStub(
+    fb: FunctionBuilder,
+    kind: "equals" | "toString",
+  ): void {
+    const paramCount = kind === "equals" ? 2 : 1;
+    const sig = kind === "equals" ? "equals(Object)" : "toString()";
+    const regs = new RegAllocator(fb, paramCount);
+    const cidReg = regs.allocTemp();
+    const expectedReg = regs.allocTemp();
+    const diffReg = regs.allocTemp();
+    const callWin = regs.allocWindow(paramCount);
+
+    fb.emitABC(OpCode.GET_CLASS_ID, cidReg, 0, 0);
+
+    for (const [clsName, layout] of this.classLayouts.entries()) {
+      if (layout.classSym.isInterface) continue;
+      const resolved = this.resolveMethodInHierarchy(clsName, sig);
+      if (resolved === null || resolved.isStatic || resolved.bodyNode === null) continue;
+      const nextLabel = fb.createLabel();
+      this.emitLoadInt(fb, expectedReg, layout.classId);
+      fb.emitABC(OpCode.ISUB, diffReg, cidReg, expectedReg);
+      fb.emitJmpIfNz(diffReg, nextLabel);
+
+      for (let i = 0; i < paramCount; i++) {
+        fb.emitABC(OpCode.MOV, callWin + i, i, 0);
+      }
+      fb.emitABx(OpCode.CALL, callWin, this.methodFnIds.get(resolved.id)!);
+      fb.emitABC(OpCode.RET, callWin, 0, 0);
+
+      fb.bindLabel(nextLabel);
+    }
+
+    // Fallback to leaf host intrinsic (exact String equality or reference identity for equals; Class@id for toString)
+    for (let i = 0; i < paramCount; i++) {
+      fb.emitABC(OpCode.MOV, callWin + i, i, 0);
+    }
+    fb.emitABC(
+      OpCode.CALL_HOST,
+      callWin,
+      paramCount,
+      kind === "equals" ? HostId.OBJ_EQUALS : HostId.OBJ_TO_STRING,
+    );
+    fb.emitABC(OpCode.RET, callWin, 0, 0);
   }
 
   private compileVirtualDispatchStub(
@@ -1700,23 +1794,82 @@ class JavaBytecodeCompiler {
       return;
     }
 
-    // Object.equals / Object.toString (null-checked on receiver!)
+    // Object.equals / Object.toString (null-checked & virtually dispatched to user overrides!)
     if (sym.builtin === "Object.equals" || sym.builtin === "Object.toString") {
       const recvNode = callee.children()[0]!;
       const recvReg = regs.allocTemp();
       this.compileExpression(fb, regs, recvNode, recvReg);
       if (sym.builtin === "Object.toString") {
+        const fnId = this.getOrCreateObjectVirtualDispatch("toString");
         const win = regs.allocWindow(1);
         fb.emitABC(OpCode.MOV, win, recvReg, 0);
-        fb.emitABC(OpCode.CALL_HOST, win, 1, HostId.OBJ_TO_STRING);
+        fb.emitABx(OpCode.CALL, win, fnId);
         fb.emitABC(OpCode.MOV, dst, win, 0);
       } else {
         const otherReg = regs.allocTemp();
         this.compileExpression(fb, regs, argNodes[0]!, otherReg);
+        const fnId = this.getOrCreateObjectVirtualDispatch("equals");
         const win = regs.allocWindow(2);
         fb.emitABC(OpCode.MOV, win, recvReg, 0);
         fb.emitABC(OpCode.MOV, win + 1, otherReg, 0);
-        fb.emitABC(OpCode.CALL_HOST, win, 2, HostId.OBJ_EQUALS);
+        fb.emitABx(OpCode.CALL, win, fnId);
+        fb.emitABC(OpCode.MOV, dst, win, 0);
+      }
+      regs.restoreTop(saved);
+      return;
+    }
+
+    // OideInternal.failAssertion(String msg)
+    if (sym.builtin === "OideInternal.failAssertion") {
+      const msgReg = regs.allocTemp();
+      this.compileExpression(fb, regs, argNodes[0]!, msgReg);
+      const win = regs.allocWindow(1);
+      fb.emitABC(OpCode.MOV, win, msgReg, 0);
+      fb.emitABC(OpCode.CALL_HOST, win, 1, HostId.TRAP_ASSERTION_FAILED);
+      regs.restoreTop(saved);
+      return;
+    }
+
+    // OideTurtle.* leaf host intrinsics
+    if (sym.builtin.startsWith("OideTurtle.")) {
+      const argTemps: number[] = [];
+      for (let i = 0; i < argNodes.length; i++) {
+        const t = regs.allocTemp();
+        const at = this.compileExpression(fb, regs, argNodes[i]!, t);
+        const pt = sym.argTypes[i] ?? at;
+        this.emitConvert(fb, regs, t, t, at, pt);
+        argTemps.push(t);
+      }
+      const win = regs.allocWindow(Math.max(1, argTemps.length));
+      for (let i = 0; i < argTemps.length; i++) {
+        fb.emitABC(OpCode.MOV, win + i, argTemps[i]!, 0);
+      }
+      const turtleHostMap: Record<string, HostIdValue> = {
+        "OideTurtle.forward": HostId.TURTLE_FORWARD,
+        "OideTurtle.backward": HostId.TURTLE_BACKWARD,
+        "OideTurtle.left": HostId.TURTLE_LEFT,
+        "OideTurtle.right": HostId.TURTLE_RIGHT,
+        "OideTurtle.turnTo": HostId.TURTLE_TURN_TO,
+        "OideTurtle.moveTo": HostId.TURTLE_MOVE_TO,
+        "OideTurtle.jumpTo": HostId.TURTLE_JUMP_TO,
+        "OideTurtle.home": HostId.TURTLE_HOME,
+        "OideTurtle.penUp": HostId.TURTLE_PEN_UP,
+        "OideTurtle.penDown": HostId.TURTLE_PEN_DOWN,
+        "OideTurtle.setColor": HostId.TURTLE_SET_COLOR,
+        "OideTurtle.setWidth": HostId.TURTLE_SET_WIDTH,
+        "OideTurtle.beginFill": HostId.TURTLE_BEGIN_FILL,
+        "OideTurtle.endFill": HostId.TURTLE_END_FILL,
+        "OideTurtle.dot": HostId.TURTLE_DOT,
+        "OideTurtle.circle": HostId.TURTLE_CIRCLE,
+        "OideTurtle.write": HostId.TURTLE_WRITE,
+        "OideTurtle.getX": HostId.TURTLE_GET_X,
+        "OideTurtle.getY": HostId.TURTLE_GET_Y,
+        "OideTurtle.getHeading": HostId.TURTLE_GET_HEADING,
+        "OideTurtle.isPenDown": HostId.TURTLE_IS_PEN_DOWN,
+      };
+      const hostId = turtleHostMap[sym.builtin]!;
+      fb.emitABC(OpCode.CALL_HOST, win, argTemps.length, hostId);
+      if (!isVoidType(sym.returnType)) {
         fb.emitABC(OpCode.MOV, dst, win, 0);
       }
       regs.restoreTop(saved);

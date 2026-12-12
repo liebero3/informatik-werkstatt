@@ -11,7 +11,12 @@ export type JavaType =
   | { readonly kind: "primitive"; readonly name: PrimitiveName }
   | { readonly kind: "void" }
   | { readonly kind: "null" }
-  | { readonly kind: "class"; readonly name: string }
+  | {
+      readonly kind: "class";
+      readonly name: string;
+      readonly typeArgs?: readonly JavaType[];
+      readonly typeParam?: string;
+    }
   | { readonly kind: "array"; readonly element: JavaType }
   | { readonly kind: "error" };
 
@@ -26,10 +31,55 @@ export const TYPE_ERROR: JavaType = { kind: "error" };
 export const TYPE_STRING: JavaType = { kind: "class", name: "String" };
 export const TYPE_OBJECT: JavaType = { kind: "class", name: "Object" };
 
-export function makeClassType(name: string): JavaType {
-  if (name === "String" || name === "java.lang.String") return TYPE_STRING;
-  if (name === "Object" || name === "java.lang.Object") return TYPE_OBJECT;
-  return { kind: "class", name };
+export function makeClassType(
+  name: string,
+  typeArgs?: readonly JavaType[],
+  typeParam?: string,
+): JavaType {
+  if ((typeArgs === undefined || typeArgs.length === 0) && typeParam === undefined) {
+    if (name === "String" || name === "java.lang.String") return TYPE_STRING;
+    if (name === "Object" || name === "java.lang.Object") return TYPE_OBJECT;
+  }
+  return {
+    kind: "class",
+    name:
+      name === "java.lang.String"
+        ? "String"
+        : name === "java.lang.Object"
+          ? "Object"
+          : name,
+    ...(typeArgs !== undefined && typeArgs.length > 0 ? { typeArgs } : {}),
+    ...(typeParam !== undefined ? { typeParam } : {}),
+  };
+}
+
+export function substituteTypeParams(
+  type: JavaType,
+  subst: ReadonlyMap<string, JavaType>,
+): JavaType {
+  if (subst.size === 0) return type;
+  if (type.kind === "array") {
+    const nextElem = substituteTypeParams(type.element, subst);
+    return nextElem === type.element ? type : makeArrayType(nextElem);
+  }
+  if (type.kind === "class") {
+    if (type.typeParam !== undefined) {
+      const mapped = subst.get(type.typeParam);
+      if (mapped !== undefined) return mapped;
+    }
+    if (type.typeArgs !== undefined && type.typeArgs.length > 0) {
+      let changed = false;
+      const nextArgs = type.typeArgs.map((arg) => {
+        const sub = substituteTypeParams(arg, subst);
+        if (sub !== arg) changed = true;
+        return sub;
+      });
+      if (changed) {
+        return makeClassType(type.name, nextArgs, type.typeParam);
+      }
+    }
+  }
+  return type;
 }
 
 export function makeArrayType(element: JavaType): JavaType {

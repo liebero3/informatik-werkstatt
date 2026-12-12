@@ -1,0 +1,235 @@
+import { describe, expect, it } from "vitest";
+import { runJUnitTests } from "./junit5.js";
+
+describe("Silent-Pass-Immune JUnit 5 Runner (@oide/java-engine/stdlib)", () => {
+  it("runs @Test, @BeforeEach, @AfterEach and supports org.junit.jupiter.api imports", () => {
+    const source = `
+      import org.junit.jupiter.api.Assertions;
+      import org.junit.jupiter.api.BeforeEach;
+      import org.junit.jupiter.api.AfterEach;
+      import org.junit.jupiter.api.Test;
+      import static org.junit.jupiter.api.Assertions.*;
+
+      public class CalculatorTest {
+        int base;
+        int cleaned;
+
+        @BeforeEach
+        void setUp() {
+          this.base = 10;
+          this.cleaned = 0;
+        }
+
+        @AfterEach
+        void tearDown() {
+          this.cleaned = 1;
+        }
+
+        @Test
+        void testPrimitivesAndStrings() {
+          assertEquals(15, base + 5);
+          assertEquals(10000000000L, 5000000000L * 2L);
+          assertEquals(3.14, 3.14159, 0.01);
+          assertEquals(true, base > 0);
+          assertEquals("Hallo", "Hal" + "lo");
+          assertNotEquals(99, base);
+          assertTrue(base == 10);
+          assertFalse(base == 20);
+          assertNull(null);
+          assertNotNull("ok");
+        }
+
+        @Test
+        void testNrwListInsideJUnit() {
+          List<String> list = new List<>();
+          list.append("A");
+          list.append("B");
+          list.toFirst();
+          Assertions.assertEquals("A", list.getContent());
+          list.next();
+          Assertions.assertEquals("B", list.getContent());
+        }
+      }
+    `;
+
+    const report = runJUnitTests(source);
+    expect(report.compiled, JSON.stringify(report.diagnostics)).toBe(true);
+    expect(report.total).toBe(2);
+    expect(report.passed).toBe(2);
+    expect(report.failed).toBe(0);
+    expect(report.cases.map((c) => c.status)).toEqual(["passed", "passed"]);
+  });
+
+  it("enforces strict PER_METHOD isolation (field mutations in testA do NOT leak into testB)", () => {
+    const source = `
+      import org.junit.jupiter.api.Test;
+      import static org.junit.jupiter.api.Assertions.*;
+
+      public class IsolationTest {
+        int counter = 0;
+        static int staticCounter = 0;
+
+        @Test
+        void testA() {
+          counter += 42;
+          staticCounter += 99;
+          assertEquals(42, counter);
+          assertEquals(99, staticCounter);
+        }
+
+        @Test
+        void testB() {
+          assertEquals(0, counter);
+          assertEquals(0, staticCounter);
+        }
+      }
+    `;
+
+    const report = runJUnitTests(source);
+    expect(report.compiled, JSON.stringify(report.diagnostics)).toBe(true);
+    expect(report.total).toBe(2);
+    expect(report.passed).toBe(2);
+    expect(report.failed).toBe(0);
+  });
+
+  it("ANTI-SILENT-PASS: two distinct objects with identical toString() but no equals() override MUST FAIL assertEquals", () => {
+    const source = `
+      import org.junit.jupiter.api.Test;
+      import static org.junit.jupiter.api.Assertions.*;
+
+      class NoEqualsBox {
+        int val;
+        NoEqualsBox(int val) { this.val = val; }
+        public String toString() { return "Box(" + val + ")"; }
+      }
+
+      class ValuePoint {
+        int x;
+        int y;
+        ValuePoint(int x, int y) { this.x = x; this.y = y; }
+        public boolean equals(Object other) {
+          if (this == other) return true;
+          if (!(other instanceof ValuePoint)) return false;
+          ValuePoint p = (ValuePoint) other;
+          return this.x == p.x && this.y == p.y;
+        }
+      }
+
+      public class EqualityTest {
+        @Test
+        void distinctObjectsSameToStringMustFail() {
+          NoEqualsBox a = new NoEqualsBox(42);
+          NoEqualsBox b = new NoEqualsBox(42);
+          assertEquals(a.toString(), b.toString());
+          assertEquals(a, b);
+        }
+
+        @Test
+        void overriddenEqualsMustPass() {
+          ValuePoint p1 = new ValuePoint(3, 4);
+          ValuePoint p2 = new ValuePoint(3, 4);
+          assertEquals(p1, p2);
+        }
+
+        @Test
+        void overriddenEqualsDifferentValuesMustFail() {
+          ValuePoint p1 = new ValuePoint(3, 4);
+          ValuePoint p2 = new ValuePoint(3, 5);
+          assertEquals(p1, p2);
+        }
+      }
+    `;
+
+    const report = runJUnitTests(source);
+    expect(report.compiled, JSON.stringify(report.diagnostics)).toBe(true);
+    expect(report.total).toBe(3);
+    expect(report.passed).toBe(1);
+    expect(report.failed).toBe(2);
+
+    const byName = new Map(report.cases.map((c) => [c.methodName, c]));
+    expect(byName.get("distinctObjectsSameToStringMustFail")?.status).toBe("failed");
+    expect(byName.get("overriddenEqualsMustPass")?.status).toBe("passed");
+    expect(byName.get("overriddenEqualsDifferentValuesMustFail")?.status).toBe("failed");
+  });
+
+  it("ANTI-SILENT-PASS: assertEquals(1, 2) fails, fail() fails, and assertEquals('42', 42) does not silently pass", () => {
+    const mismatchTypeReport = runJUnitTests(`
+      import org.junit.jupiter.api.Test;
+      import static org.junit.jupiter.api.Assertions.*;
+
+      public class BadTypeTest {
+        @Test
+        void stringVsIntMustNotPass() {
+          assertEquals("42", 42);
+        }
+      }
+    `);
+    expect(mismatchTypeReport.compiled).toBe(false);
+    expect(mismatchTypeReport.passed).toBe(0);
+
+    const valueFailReport = runJUnitTests(`
+      import org.junit.jupiter.api.Test;
+      import static org.junit.jupiter.api.Assertions.*;
+
+      public class FailTest {
+        @Test
+        void oneVsTwoMustFail() {
+          assertEquals(1, 2);
+        }
+
+        @Test
+        void explicitFailMustFail() {
+          fail("boom");
+        }
+      }
+    `);
+    expect(valueFailReport.compiled).toBe(true);
+    expect(valueFailReport.total).toBe(2);
+    expect(valueFailReport.passed).toBe(0);
+    expect(valueFailReport.failed).toBe(2);
+    expect(valueFailReport.cases[0]?.status).toBe("failed");
+    expect(valueFailReport.cases[0]?.message).toContain("expected: <1> but was: <2>");
+    expect(valueFailReport.cases[1]?.status).toBe("failed");
+    expect(valueFailReport.cases[1]?.message).toContain("boom");
+  });
+
+  it("ANTI-SILENT-PASS: uncaught NullPointerException & ArithmeticException report status 'error'", () => {
+    const source = `
+      import org.junit.jupiter.api.Test;
+      import static org.junit.jupiter.api.Assertions.*;
+
+      public class CrashTest {
+        @Test
+        void npeMustError() {
+          String s = null;
+          int len = s.length();
+          assertEquals(0, len);
+        }
+
+        @Test
+        void divByZeroMustError() {
+          int x = 10 / 0;
+          assertEquals(0, x);
+        }
+
+        @Test
+        void healthyTestStillPasses() {
+          assertTrue(true);
+        }
+      }
+    `;
+
+    const report = runJUnitTests(source);
+    expect(report.compiled, JSON.stringify(report.diagnostics)).toBe(true);
+    expect(report.total).toBe(3);
+    expect(report.passed).toBe(1);
+    expect(report.failed).toBe(2);
+
+    const byName = new Map(report.cases.map((c) => [c.methodName, c]));
+    expect(byName.get("npeMustError")?.status).toBe("error");
+    expect(byName.get("npeMustError")?.message).toContain("NullPointerException");
+    expect(byName.get("divByZeroMustError")?.status).toBe("error");
+    expect(byName.get("divByZeroMustError")?.message).toContain("ArithmeticException");
+    expect(byName.get("healthyTestStillPasses")?.status).toBe("passed");
+  });
+});

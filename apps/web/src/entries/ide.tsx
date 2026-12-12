@@ -45,6 +45,7 @@ import {
   SqlWorkspaceView,
   type SqlExecuteResponse,
 } from "@oide/edu-modules/sql";
+import { JavaWorkspaceView } from "@oide/edu-modules/java";
 import { StageViewport } from "@oide/edu-modules/stage";
 import "@oide/ui/styles/tokens.css";
 import "@oide/ui/styles/workbench.css";
@@ -608,8 +609,51 @@ function IdeApp() {
       };
     }
 
+    if (moduleKind === "java") {
+      return {
+        id: "workbench-java",
+        kind: "java",
+        title: activeWorkspace?.title ?? "Java-21-Werkstatt (NRW-Abitur)",
+        toolbarActions,
+        PrimaryView: () => (
+          <JavaWorkspaceView
+            value={source}
+            theme={theme}
+            readOnly={activeWorkspace?.frozen === true}
+            onChange={handleContentChange}
+            onEditorReady={(api) => {
+              editorApiRef.current = api;
+            }}
+          />
+        ),
+        InspectorTabs: [
+          {
+            id: "task",
+            labelDe: "Aufgabe",
+            render: () => (
+              <div style={{ padding: "12px" }}>
+                <SafeMarkdown markdown={DEFAULT_TASK_MARKDOWN} />
+              </div>
+            ),
+          },
+          {
+            id: "console",
+            labelDe: "Konsole",
+            render: () => (
+              <pre
+                class="oide-code"
+                style={{ margin: 0, padding: "12px", whiteSpace: "pre-wrap" }}
+              >
+                {consoleOutput}
+              </pre>
+            ),
+          },
+        ],
+      };
+    }
+
     const showStageTab =
-      moduleKind === "java" || moduleKind === "python" || moduleKind === "blocks";
+      moduleKind === "python" || moduleKind === "blocks";
 
     return {
       id: `workbench-${moduleKind}`,

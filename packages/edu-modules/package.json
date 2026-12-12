@@ -16,6 +16,10 @@
     "./stage": {
       "types": "./dist/stage/index.d.ts",
       "import": "./dist/stage/index.js"
+    },
+    "./java": {
+      "types": "./dist/java/index.d.ts",
+      "import": "./dist/java/index.js"
     }
   },
   "scripts": {
@@ -24,6 +28,7 @@
   },
   "dependencies": {
     "@oide/contracts": "workspace:*",
+    "@oide/java-engine": "workspace:*",
     "@oide/sql-engine": "workspace:*",
     "@oide/stage": "workspace:*",
     "@oide/ui": "workspace:*",

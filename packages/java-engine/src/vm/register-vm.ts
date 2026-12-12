@@ -141,6 +141,7 @@ export const VmTrapKind = {
   OutOfMemoryError: "OutOfMemoryError",
   InvalidFieldAccess: "InvalidFieldAccess",
   HostCallError: "HostCallError",
+  AssertionFailedError: "AssertionFailedError",
 } as const;
 
 export type VmTrapKindValue = (typeof VmTrapKind)[keyof typeof VmTrapKind];

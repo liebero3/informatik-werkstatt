@@ -25,6 +25,10 @@
       "types": "./dist/compiler/index.d.ts",
       "import": "./dist/compiler/index.js"
     },
+    "./stdlib": {
+      "types": "./dist/stdlib/index.d.ts",
+      "import": "./dist/stdlib/index.js"
+    },
     "./bytecode": {
       "types": "./dist/bytecode/index.d.ts",
       "import": "./dist/bytecode/index.js"
@@ -43,6 +47,7 @@
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
+    "@oide/stage": "workspace:*",
     "@types/node": "catalog:"
   }
 }
