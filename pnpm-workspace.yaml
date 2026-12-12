@@ -5,6 +5,7 @@ packages:
 catalog:
   typescript: 7.0.2
   vitest: 5.1.2
+  "@playwright/test": 1.66.0
   "@types/node": 26.6.12
   typebox: 1.4.9
   fastify: 5.12.9
