@@ -33,6 +33,16 @@ describe("deploy/ hardened production templates", () => {
     expect(CADDY_TEXT).toContain("nosniff");
     expect(CADDY_TEXT).toMatch(/path\s+\*\.map/);
     expect(CADDY_TEXT).toMatch(/respond\s+@sourcemaps\s+404/);
+
+    // Compression must be enabled on all 3 non-SSE zone handle blocks (ide, embed, sandbox)
+    // and strictly omitted from the @sse handle block (which uses flush_interval -1).
+    const encodeMatches = CADDY_TEXT.match(/^\s*encode\s+zstd\s+gzip\s*$/gm) ?? [];
+    expect(encodeMatches.length).toBe(3);
+
+    const sseBlockMatch = CADDY_TEXT.match(/handle\s+@sse\s*\{[\s\S]*?\n\t\}/);
+    expect(sseBlockMatch).not.toBeNull();
+    expect(sseBlockMatch?.[0]).toMatch(/flush_interval\s+-1/);
+    expect(sseBlockMatch?.[0]).not.toMatch(/\bencode\b/);
   });
 
   it("documents generic env vars in env.example with dev auth & LTI 1.1 disabled", () => {
