@@ -740,6 +740,10 @@ export class CollabAuthority {
     const participants = this.serializeParticipants(session);
 
     if (session.participants.size === 0) {
+      // Clear ephemeral RAM state synchronously BEFORE awaiting async flush
+      // so a participant rejoining mid-flush never sees stale note or handover state.
+      session.sessionNote = "";
+      session.pendingHandover = null;
       await this.flushWorkspace(workspaceId);
       if (session.participants.size === 0) {
         if (session.flushTimer !== null) {
@@ -839,6 +843,15 @@ export class CollabAuthority {
           WHERE workspace_id = ? AND user_id = ? AND left_at IS NULL`,
       ).run(params.role, params.workspaceId, params.targetUserId);
     }, "collab:role");
+
+    if (session.pendingHandover?.requesterUserId === params.targetUserId) {
+      session.pendingHandover = null;
+      this.broker.publish(`workspace:${params.workspaceId}`, {
+        type: "collab.handover",
+        workspaceId: String(params.workspaceId),
+        status: "cancelled",
+      });
+    }
 
     this.broadcastParticipants(session);
 
@@ -1145,6 +1158,13 @@ export class CollabAuthority {
       actor?.role === "teacher_guest";
 
     if (params.accept) {
+      if (params.actorUserId === pending.requesterUserId) {
+        throw new CollabError(
+          "collab_handover_self_accept_forbidden",
+          403,
+          "A collaborator cannot accept their own keyboard handover request",
+        );
+      }
       if (!canConfirmHandover) {
         throw new CollabError(
           "collab_handover_respond_forbidden",
@@ -1156,18 +1176,28 @@ export class CollabAuthority {
       const requester = session.participants.get(pending.requesterUserId);
       if (requester === undefined) {
         session.pendingHandover = null;
+        this.broker.publish(`workspace:${params.workspaceId}`, {
+          type: "collab.handover",
+          workspaceId: String(params.workspaceId),
+          status: "cancelled",
+        });
         throw new CollabError(
           "collab_participant_not_found",
           404,
           "Requesting collaborator is no longer in the session",
         );
       }
-      if (requester.role === "teacher_guest") {
+      if (requester.role !== "navigator") {
         session.pendingHandover = null;
+        this.broker.publish(`workspace:${params.workspaceId}`, {
+          type: "collab.handover",
+          workspaceId: String(params.workspaceId),
+          status: "cancelled",
+        });
         throw new CollabError(
-          "collab_cannot_change_teacher_role",
-          400,
-          "Cannot change role of a teacher_guest collaborator",
+          "collab_handover_stale",
+          409,
+          "Requesting collaborator is no longer a navigator",
         );
       }
 

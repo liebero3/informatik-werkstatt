@@ -25,6 +25,7 @@ import {
 } from "@oide/client-core";
 
 export const MIN_PRESENCE_THROTTLE_MS = 250 as const;
+const MAX_BUFFERED_LOCAL_UPDATES_PER_FILE = 64;
 
 export type ApiFetchLike = (
   path: string,
@@ -542,6 +543,28 @@ export class CollabClient {
     }
   }
 
+  private bufferLocalUpdates(
+    fileId: string,
+    updates: readonly CollabSerializedUpdate[],
+  ): void {
+    const existing = this.bufferedLocalUpdates.get(fileId) ?? [];
+    const seen = new Set<string>(existing.map((u) => JSON.stringify(u)));
+    const next = [...existing];
+    for (const update of updates) {
+      const key = JSON.stringify(update);
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      next.push(update);
+    }
+    const bounded =
+      next.length > MAX_BUFFERED_LOCAL_UPDATES_PER_FILE
+        ? next.slice(next.length - MAX_BUFFERED_LOCAL_UPDATES_PER_FILE)
+        : next;
+    this.bufferedLocalUpdates.set(fileId, bounded);
+  }
+
   private setSyncStatus(next: CollabSyncStatus): void {
     if (this.syncStatus === next) {
       return;
@@ -799,9 +822,8 @@ export class CollabClient {
         },
       );
     } catch (err: unknown) {
-      // Protect own unsent edits in RAM across transient disconnects.
-      const existing = this.bufferedLocalUpdates.get(fileId) ?? [];
-      this.bufferedLocalUpdates.set(fileId, [...existing, ...updates]);
+      // Protect own unsent edits in RAM across transient disconnects (deduplicated & bounded).
+      this.bufferLocalUpdates(fileId, updates);
       if (this.joined && !this.disposed) {
         this.setSyncStatus("reconnecting");
       }
@@ -824,8 +846,7 @@ export class CollabClient {
 
     if (!res.ok) {
       if (res.status >= 500) {
-        const existing = this.bufferedLocalUpdates.get(fileId) ?? [];
-        this.bufferedLocalUpdates.set(fileId, [...existing, ...updates]);
+        this.bufferLocalUpdates(fileId, updates);
       }
       throw await parseErrorResponse(res);
     }

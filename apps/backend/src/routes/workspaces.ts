@@ -2635,7 +2635,7 @@ export function registerWorkspaceRoutes(
                           reason, message, changed_files, changes_json, created_at
                      FROM snapshots
                     WHERE workspace_id = ?
-                    ORDER BY created_at DESC, id DESC
+                    ORDER BY id DESC
                     LIMIT ? OFFSET ?`,
                 )
                 .all(wsId, limit + 1, offset) as unknown as SnapshotRow[]);
@@ -2931,7 +2931,16 @@ export function registerWorkspaceRoutes(
               ORDER BY path ASC`,
           )
           .all(wsId) as Array<{ path: string; content_text: string }>;
-        return { status: "ok" as const, ws, snap, currentFiles };
+        const hiddenPaths = (
+          db
+            .prepare(
+              `SELECT path
+                 FROM workspace_files
+                WHERE workspace_id = ? AND is_folder = 0 AND is_hidden_test = 1`,
+            )
+            .all(wsId) as Array<{ path: string }>
+        ).map((r) => r.path);
+        return { status: "ok" as const, ws, snap, currentFiles, hiddenPaths };
       });
 
       if (preflight.status === "ws_not_found") {
@@ -2969,11 +2978,15 @@ export function registerWorkspaceRoutes(
       }
 
       const allowHidden = canAccessHiddenFiles(dbManager, preflight.ws, principal);
+      const hiddenPathSet = allowHidden
+        ? new Set<string>()
+        : new Set<string>(preflight.hiddenPaths);
 
       if (
         validatedFilePath !== null &&
         !allowHidden &&
-        isHiddenTestConventionPath(validatedFilePath.path)
+        (hiddenPathSet.has(validatedFilePath.path) ||
+          isHiddenTestConventionPath(validatedFilePath.path))
       ) {
         return reply.code(404).send({
           code: "snapshot_file_not_found",
@@ -2983,7 +2996,8 @@ export function registerWorkspaceRoutes(
       if (
         validatedTargetPath !== null &&
         !allowHidden &&
-        isHiddenTestConventionPath(validatedTargetPath.path)
+        (hiddenPathSet.has(validatedTargetPath.path) ||
+          isHiddenTestConventionPath(validatedTargetPath.path))
       ) {
         return reply.code(403).send({
           code: "forbidden_file_path",
