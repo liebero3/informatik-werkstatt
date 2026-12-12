@@ -1,9 +1,15 @@
 import type { ModuleKind } from "@oide/contracts";
 
+export type CollabQueryHint = "help" | "join";
+
 export type IdeRoute =
   | { readonly kind: "home" }
   | { readonly kind: "workshop"; readonly moduleKind: ModuleKind }
-  | { readonly kind: "workspace"; readonly workspaceId: string }
+  | {
+      readonly kind: "workspace";
+      readonly workspaceId: string;
+      readonly collab?: CollabQueryHint;
+    }
   | {
       readonly kind: "assignment";
       readonly courseSlug: string;
@@ -78,6 +84,22 @@ export function isValidRouteSlug(slug: string): boolean {
  */
 export function isValidWorkspaceId(value: string): boolean {
   return WORKSPACE_ID_RE.test(value);
+}
+
+/**
+ * Extracts a validated realtime collaboration deep-link hint (`?collab=help` or
+ * `?collab=join`) from a URL search string. Rejects any unknown value.
+ */
+export function parseCollabQueryHint(search: string): CollabQueryHint | null {
+  if (search.length === 0) {
+    return null;
+  }
+  const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
+  const raw = params.get("collab")?.trim().toLowerCase();
+  if (raw === "help" || raw === "join") {
+    return raw;
+  }
+  return null;
 }
 
 function safeDecodeSegment(raw: string): string | null {
@@ -194,6 +216,7 @@ export function sanitizeAppReturnPath(raw: string | null | undefined): string {
  */
 export function parseIdeRoute(pathname: string, search = ""): IdeRoute {
   const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
+  const collabHint = parseCollabQueryHint(search);
 
   const normalizedPath =
     pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname;
@@ -204,9 +227,13 @@ export function parseIdeRoute(pathname: string, search = ""): IdeRoute {
     normalizedPath === "/app/dock-handoff";
 
   if (isBaseAppPath) {
-    const queryWorkspaceId = params.get("workspaceId")?.trim() ?? "";
+    const queryWorkspaceId = (params.get("workspaceId") ?? params.get("workspace"))?.trim() ?? "";
     if (queryWorkspaceId.length > 0 && isValidWorkspaceId(queryWorkspaceId)) {
-      return { kind: "workspace", workspaceId: queryWorkspaceId };
+      return {
+        kind: "workspace",
+        workspaceId: queryWorkspaceId,
+        ...(collabHint !== null ? { collab: collabHint } : {}),
+      };
     }
     const queryCourse = params.get("course")?.trim() ?? "";
     const queryTask = params.get("task")?.trim() ?? "";
@@ -260,7 +287,11 @@ export function parseIdeRoute(pathname: string, search = ""): IdeRoute {
   if (head === "workspace" && decodedSegments.length === 2) {
     const wsId = decodedSegments[1]!;
     if (isValidWorkspaceId(wsId)) {
-      return { kind: "workspace", workspaceId: wsId };
+      return {
+        kind: "workspace",
+        workspaceId: wsId,
+        ...(collabHint !== null ? { collab: collabHint } : {}),
+      };
     }
     return { kind: "home" };
   }
@@ -299,8 +330,10 @@ export function formatIdeRoute(route: IdeRoute): string {
       return "/app";
     case "workshop":
       return `/app/werkstatt/${route.moduleKind}`;
-    case "workspace":
-      return `/app/workspace/${encodeURIComponent(route.workspaceId)}`;
+    case "workspace": {
+      const base = `/app/workspace/${encodeURIComponent(route.workspaceId)}`;
+      return route.collab !== undefined ? `${base}?collab=${route.collab}` : base;
+    }
     case "assignment":
       return `/app/kurs/${encodeURIComponent(route.courseSlug)}/${encodeURIComponent(route.assignmentSlug)}`;
   }
@@ -319,7 +352,11 @@ export function ideRoutesEqual(a: IdeRoute, b: IdeRoute): boolean {
     case "workshop":
       return b.kind === "workshop" && a.moduleKind === b.moduleKind;
     case "workspace":
-      return b.kind === "workspace" && a.workspaceId === b.workspaceId;
+      return (
+        b.kind === "workspace" &&
+        a.workspaceId === b.workspaceId &&
+        a.collab === b.collab
+      );
     case "assignment":
       return (
         b.kind === "assignment" &&

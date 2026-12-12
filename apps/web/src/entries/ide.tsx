@@ -3,6 +3,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import {
   OIDE_API_PREFIX,
   type AssignmentSummary,
+  type CollabParticipant,
+  type CollabRole,
+  type CollabSerializedUpdate,
   type CourseSummary,
   type EnvSummary,
   type ModuleKind,
@@ -58,10 +61,13 @@ import {
   resolveShellMotionMode,
   useVisualViewport,
   type CodeEditorApi,
+  type CollabEditorReceiver,
   type CommandPaletteItem,
+  type EditorCollabConfig,
   type EditorTabSize,
   type ParsonsBlock,
   type PrimmPhase,
+  type RemoteCollaboratorCursor,
   type SnapshotHistoryEntry,
   type SnapshotRefKind,
   type TieredHintItem,
@@ -100,6 +106,7 @@ import {
   workshopRegistry,
   type LoadedWorkshopExports,
 } from "./module-loader.js";
+import type { CollabClient } from "./collab-client.js";
 import "@oide/ui/styles/tokens.css";
 import "@oide/ui/styles/workbench.css";
 
@@ -112,6 +119,56 @@ const WORKSHOP_TITLES_DE: Readonly<Record<ModuleKind, string>> = {
   automata: "Automaten & Grammatiken",
   struktogramm: "Struktogramm (Nassi-Shneiderman)",
 };
+
+const COLLAB_SUPPORTED_MODULES: ReadonlySet<ModuleKind> = new Set([
+  "java",
+  "python",
+  "sql",
+  "web",
+]);
+
+/** Okabe-Ito colorblind-safe 8-slot stroke palette for collaborator dots (keeps collab-extension lazy). */
+const COLLAB_DOT_COLORS: readonly string[] = [
+  "#0072B2",
+  "#D55E00",
+  "#009E73",
+  "#CC79A7",
+  "#E69F00",
+  "#56B4E9",
+  "#F0E442",
+  "#332288",
+] as const;
+
+function getCollabDotColor(colorSlot: number): string {
+  const idx =
+    ((Math.floor(colorSlot) % COLLAB_DOT_COLORS.length) +
+      COLLAB_DOT_COLORS.length) %
+    COLLAB_DOT_COLORS.length;
+  return COLLAB_DOT_COLORS[idx]!;
+}
+
+function collabRoleLabelDe(role: CollabRole): string {
+  switch (role) {
+    case "driver":
+      return "Schreibt";
+    case "navigator":
+      return "Schaut zu";
+    case "teacher_guest":
+      return "Lehrkraft";
+  }
+}
+
+interface ActiveCollabSession {
+  readonly workspaceId: string;
+  readonly fileId: string;
+  readonly clientId: string;
+  readonly startVersion: number;
+  readonly latestVersion: number;
+  readonly resyncNonce: number;
+  readonly role: CollabRole;
+  readonly participants: readonly CollabParticipant[];
+  readonly hasTeacherGuest: boolean;
+}
 
 function createDefaultJavaClassContent(filePath: string): string {
   const baseName = filePath.replace(/\.java$/i, "").replace(/[^A-Za-z0-9_]/g, "");
@@ -428,6 +485,22 @@ function IdeApp() {
   const [practiceOpen, setPracticeOpen] = useState<boolean>(false);
   const [primmPhase, setPrimmPhase] = useState<PrimmPhase>("predict");
   const [primmPrediction, setPrimmPrediction] = useState<string>("");
+
+  // Realtime Pair Programming state (strictly ephemeral in RAM, 0 bytes local browser storage)
+  const [collabSession, setCollabSession] = useState<ActiveCollabSession | null>(null);
+  const [collabBusy, setCollabBusy] = useState<boolean>(false);
+  const [collabNotice, setCollabNotice] = useState<string | null>(null);
+  const [collabLinkCopied, setCollabLinkCopied] = useState<boolean>(false);
+  const collabClientRef = useRef<CollabClient | null>(null);
+  const collabReceiverRef = useRef<CollabEditorReceiver | null>(null);
+  const collabSessionRef = useRef<ActiveCollabSession | null>(null);
+  collabSessionRef.current = collabSession;
+  const remoteCursorsMapRef = useRef<Map<string, RemoteCollaboratorCursor>>(new Map());
+  const collabOpSeqRef = useRef<number>(0);
+  const autoJoinedCollabKeyRef = useRef<string | null>(null);
+  const collabCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sourceRef = useRef<string>(source);
+  sourceRef.current = source;
 
   const editorApiRef = useRef<CodeEditorApi | null>(null);
   const activeWorkspaceIdRef = useRef<string | null>(null);
@@ -1232,8 +1305,15 @@ function IdeApp() {
         setWorkspaceFiles((prev) =>
           prev.map((f) => (f.id === activeFile.id ? { ...f, content: nextValue } : f)),
         );
-        setSaveState("saving");
-        saveEngine.markDirty(activeWorkspace.id, activeFile.id, nextValue);
+        const activeCollab = collabSessionRef.current;
+        const isCollabActiveForFile =
+          activeCollab !== null &&
+          activeCollab.workspaceId === activeWorkspace.id &&
+          activeCollab.fileId === activeFile.id;
+        if (!isCollabActiveForFile) {
+          setSaveState("saving");
+          saveEngine.markDirty(activeWorkspace.id, activeFile.id, nextValue);
+        }
       } else if (moduleKind === "java") {
         setGuestJavaFiles((prev) =>
           prev.map((f) => (f.path === activeFilePath ? { ...f, content: nextValue } : f)),
@@ -1254,8 +1334,15 @@ function IdeApp() {
       setWorkspaceFiles((prev) =>
         prev.map((f) => (f.id === activeFile.id ? { ...f, content: updated } : f)),
       );
-      setSaveState("saving");
-      saveEngine.markDirty(activeWorkspace.id, activeFile.id, updated);
+      const activeCollab = collabSessionRef.current;
+      const isCollabActiveForFile =
+        activeCollab !== null &&
+        activeCollab.workspaceId === activeWorkspace.id &&
+        activeCollab.fileId === activeFile.id;
+      if (!isCollabActiveForFile) {
+        setSaveState("saving");
+        saveEngine.markDirty(activeWorkspace.id, activeFile.id, updated);
+      }
     } else if (moduleKind === "java") {
       setGuestJavaFiles((prev) =>
         prev.map((f) => (f.path === activeFilePath ? { ...f, content: updated } : f)),
@@ -1272,6 +1359,550 @@ function IdeApp() {
       ).catch(() => {});
     }
   }, [activeFile, activeFilePath, activeWorkspace, apiFetch, beamerOptOut, moduleKind, saveEngine, source]);
+
+  // Realtime Pair Programming eligibility & lifecycle (#75)
+  const canUseCollab =
+    principal !== null &&
+    activeWorkspace !== null &&
+    activeFile !== null &&
+    !hasActiveExamSession &&
+    !isExamMode &&
+    !activeWorkspace.frozen &&
+    COLLAB_SUPPORTED_MODULES.has(moduleKind);
+
+  const teardownCollabSession = useCallback(
+    (notice: string | null = null) => {
+      collabOpSeqRef.current += 1;
+      if (collabCopyTimerRef.current !== null) {
+        clearTimeout(collabCopyTimerRef.current);
+        collabCopyTimerRef.current = null;
+      }
+      const prevSession = collabSessionRef.current;
+      const client = collabClientRef.current;
+      collabClientRef.current = null;
+      collabSessionRef.current = null;
+      remoteCursorsMapRef.current.clear();
+      collabReceiverRef.current?.setRemoteCursors([]);
+
+      if (prevSession !== null) {
+        // Re-baseline SaveEngine with the latest authoritative collab version
+        // so subsequent solo edits never hit an OCC 409 conflict.
+        saveEngine.registerFile({
+          workspaceId: prevSession.workspaceId,
+          fileId: prevSession.fileId,
+          content: sourceRef.current,
+          version: prevSession.latestVersion,
+          priority: "practice_code",
+        });
+      }
+
+      setCollabSession(null);
+      setCollabBusy(false);
+      setCollabLinkCopied(false);
+      if (notice !== null) {
+        setCollabNotice(notice);
+      }
+
+      if (client !== null) {
+        void client.destroy().catch(() => {});
+      }
+    },
+    [saveEngine],
+  );
+
+  const handleJoinCollab = useCallback(async () => {
+    if (
+      !canUseCollab ||
+      principal === null ||
+      activeWorkspace === null ||
+      activeFile === null ||
+      collabClientRef.current !== null
+    ) {
+      return;
+    }
+
+    const targetWsId = activeWorkspace.id;
+    const targetFileId = activeFile.id;
+    const seq = ++collabOpSeqRef.current;
+    setCollabBusy(true);
+    setCollabNotice(null);
+
+    try {
+      // Flush any pending solo SaveEngine edits before handing authority to CollabAuthority.
+      await saveEngine.flushAll().catch(() => {});
+      if (
+        collabOpSeqRef.current !== seq ||
+        activeWorkspaceIdRef.current !== targetWsId
+      ) {
+        return;
+      }
+
+      // Lazy-load CollabClient + FetchSSEClient only when collaboration is activated.
+      const { CollabClient } = await import("./collab-client.js");
+      if (
+        collabOpSeqRef.current !== seq ||
+        activeWorkspaceIdRef.current !== targetWsId
+      ) {
+        return;
+      }
+
+      const client = new CollabClient({
+        workspaceId: targetWsId,
+        selfUserId: principal.userId,
+        apiFetch,
+        authClient,
+        onParticipantsChange: (participants, hasTeacherGuest) => {
+          if (collabClientRef.current !== client) {
+            return;
+          }
+          const participantIds = new Set(participants.map((p) => p.userId));
+          let cursorsChanged = false;
+          for (const uid of Array.from(remoteCursorsMapRef.current.keys())) {
+            if (!participantIds.has(uid)) {
+              remoteCursorsMapRef.current.delete(uid);
+              cursorsChanged = true;
+            }
+          }
+          if (cursorsChanged) {
+            collabReceiverRef.current?.setRemoteCursors(
+              Array.from(remoteCursorsMapRef.current.values()),
+            );
+          }
+          const selfEntry = participants.find(
+            (p) => p.userId === principal.userId,
+          );
+          setCollabSession((prev) =>
+            prev !== null && prev.workspaceId === targetWsId
+              ? {
+                  ...prev,
+                  role: selfEntry?.role ?? prev.role,
+                  participants,
+                  hasTeacherGuest,
+                }
+              : prev,
+          );
+        },
+        onRemoteUpdates: (evt) => {
+          if (collabClientRef.current !== client) {
+            return;
+          }
+          const current = collabSessionRef.current;
+          if (current === null || current.fileId !== evt.fileId) {
+            return;
+          }
+          const applied =
+            collabReceiverRef.current?.applyRemoteUpdates(evt.updates) ?? false;
+          if (!applied) {
+            void client
+              .fetchFileState(evt.fileId)
+              .then((state) => {
+                if (collabClientRef.current !== client) {
+                  return;
+                }
+                setSource(state.content);
+                setWorkspaceFiles((prev) =>
+                  prev.map((f) =>
+                    f.id === state.fileId
+                      ? { ...f, content: state.content, version: state.version }
+                      : f,
+                  ),
+                );
+                setCollabSession((prev) =>
+                  prev !== null && prev.fileId === state.fileId
+                    ? {
+                        ...prev,
+                        startVersion: state.version,
+                        latestVersion: state.version,
+                        resyncNonce: prev.resyncNonce + 1,
+                        participants: state.participants,
+                        hasTeacherGuest: state.participants.some(
+                          (p) => p.role === "teacher_guest",
+                        ),
+                      }
+                    : prev,
+                );
+              })
+              .catch(() => {});
+            return;
+          }
+          setCollabSession((prev) =>
+            prev !== null && prev.fileId === evt.fileId
+              ? {
+                  ...prev,
+                  latestVersion: Math.max(prev.latestVersion, evt.version),
+                }
+              : prev,
+          );
+        },
+        onPresence: (evt) => {
+          if (collabClientRef.current !== client) {
+            return;
+          }
+          if (evt.userId === principal.userId) {
+            return;
+          }
+          const current = collabSessionRef.current;
+          if (current === null || current.fileId !== evt.fileId) {
+            return;
+          }
+          remoteCursorsMapRef.current.set(evt.userId, {
+            userId: evt.userId,
+            displayName: evt.displayName,
+            role: evt.role,
+            colorSlot: evt.colorSlot,
+            anchor: evt.anchor,
+            head: evt.head,
+          });
+          collabReceiverRef.current?.setRemoteCursors(
+            Array.from(remoteCursorsMapRef.current.values()),
+          );
+        },
+        onResync: (state) => {
+          if (collabClientRef.current !== client) {
+            return;
+          }
+          setSource(state.content);
+          setWorkspaceFiles((prev) =>
+            prev.map((f) =>
+              f.id === state.fileId
+                ? { ...f, content: state.content, version: state.version }
+                : f,
+            ),
+          );
+          setCollabSession((prev) =>
+            prev !== null && prev.workspaceId === state.workspaceId
+              ? {
+                  ...prev,
+                  fileId: state.fileId,
+                  startVersion: state.version,
+                  latestVersion: state.version,
+                  resyncNonce: prev.resyncNonce + 1,
+                  participants: state.participants,
+                  hasTeacherGuest: state.participants.some(
+                    (p) => p.role === "teacher_guest",
+                  ),
+                }
+              : prev,
+          );
+        },
+        onEvicted: () => {
+          if (collabClientRef.current !== client) {
+            return;
+          }
+          teardownCollabSession(
+            "Partnerarbeit wurde beendet (Verbindung getrennt).",
+          );
+        },
+      });
+
+      collabClientRef.current = client;
+      const joined = await client.join();
+      if (
+        collabOpSeqRef.current !== seq ||
+        collabClientRef.current !== client
+      ) {
+        void client.destroy().catch(() => {});
+        return;
+      }
+
+      const fileState = await client.fetchFileState(targetFileId);
+      if (
+        collabOpSeqRef.current !== seq ||
+        collabClientRef.current !== client
+      ) {
+        void client.destroy().catch(() => {});
+        return;
+      }
+
+      setSource(fileState.content);
+      setWorkspaceFiles((prev) =>
+        prev.map((f) =>
+          f.id === targetFileId
+            ? { ...f, content: fileState.content, version: fileState.version }
+            : f,
+        ),
+      );
+      setSaveState("saved");
+
+      const clientId = `${principal.userId}-${saveEngine.clientSessionId.slice(0, 8)}`;
+      const nextSession: ActiveCollabSession = {
+        workspaceId: targetWsId,
+        fileId: targetFileId,
+        clientId,
+        startVersion: fileState.version,
+        latestVersion: fileState.version,
+        resyncNonce: 0,
+        role: joined.role,
+        participants: fileState.participants,
+        hasTeacherGuest:
+          joined.hasTeacherGuest ||
+          fileState.participants.some((p) => p.role === "teacher_guest"),
+      };
+      collabSessionRef.current = nextSession;
+      setCollabSession(nextSession);
+    } catch (err: unknown) {
+      if (collabOpSeqRef.current === seq) {
+        const failedClient = collabClientRef.current;
+        collabClientRef.current = null;
+        if (failedClient !== null) {
+          void failedClient.destroy().catch(() => {});
+        }
+        const message =
+          err instanceof Error && err.message.length > 0
+            ? err.message
+            : "Partnerarbeit konnte nicht gestartet werden.";
+        setCollabNotice(`Partnerarbeit nicht verfügbar: ${message}`);
+      }
+    } finally {
+      if (collabOpSeqRef.current === seq) {
+        setCollabBusy(false);
+      }
+    }
+  }, [
+    activeFile,
+    activeWorkspace,
+    apiFetch,
+    authClient,
+    canUseCollab,
+    principal,
+    saveEngine,
+    teardownCollabSession,
+  ]);
+
+  const handleLeaveCollab = useCallback(() => {
+    setCollabNotice(null);
+    teardownCollabSession(null);
+  }, [teardownCollabSession]);
+
+  const handleSwitchCollabRole = useCallback(
+    async (targetUserId: string, nextRole: "driver" | "navigator") => {
+      const client = collabClientRef.current;
+      if (client === null) {
+        return;
+      }
+      try {
+        setCollabNotice(null);
+        await client.setRole(targetUserId, nextRole);
+      } catch {
+        setCollabNotice(
+          "Rollenwechsel nur für Arbeitsbereich-Eigentümer oder Kurs-Lehrkraft möglich.",
+        );
+      }
+    },
+    [],
+  );
+
+  const handleCopyCollabLink = useCallback(() => {
+    const current = collabSessionRef.current;
+    if (current === null) {
+      return;
+    }
+    const url = `${window.location.origin}/app/workspace/${encodeURIComponent(current.workspaceId)}?collab=join`;
+    if (typeof navigator !== "undefined" && navigator.clipboard !== undefined) {
+      void navigator.clipboard
+        .writeText(url)
+        .then(() => {
+          setCollabLinkCopied(true);
+          if (collabCopyTimerRef.current !== null) {
+            clearTimeout(collabCopyTimerRef.current);
+          }
+          collabCopyTimerRef.current = setTimeout(() => {
+            collabCopyTimerRef.current = null;
+            setCollabLinkCopied(false);
+          }, 2_000);
+        })
+        .catch(() => {
+          setCollabNotice(`Einladungslink: ${url}`);
+        });
+    } else {
+      setCollabNotice(`Einladungslink: ${url}`);
+    }
+  }, []);
+
+  // Automatically tear down collab on exam freeze, workspace switch, logout, or unsupported module.
+  useEffect(() => {
+    if (collabSession === null) {
+      return;
+    }
+    if (
+      hasActiveExamSession ||
+      isExamMode ||
+      principal === null ||
+      activeWorkspace === null ||
+      activeWorkspace.frozen ||
+      activeWorkspace.id !== collabSession.workspaceId ||
+      !COLLAB_SUPPORTED_MODULES.has(moduleKind)
+    ) {
+      teardownCollabSession(
+        hasActiveExamSession || isExamMode
+          ? "Partnerarbeit wurde wegen des Klausurmodus beendet."
+          : null,
+      );
+    }
+  }, [
+    activeWorkspace,
+    collabSession,
+    hasActiveExamSession,
+    isExamMode,
+    moduleKind,
+    principal,
+    teardownCollabSession,
+  ]);
+
+  // Tear down any active collab session on unmount.
+  useEffect(() => {
+    return () => {
+      teardownCollabSession(null);
+    };
+  }, [teardownCollabSession]);
+
+  // Auto-join collab when arriving via ?collab=help (teacher from HelpQueuePanel) or ?collab=join.
+  useEffect(() => {
+    if (route.kind !== "workspace" || route.collab === undefined) {
+      autoJoinedCollabKeyRef.current = null;
+      return;
+    }
+    if (
+      !canUseCollab ||
+      activeWorkspace === null ||
+      activeWorkspace.id !== route.workspaceId ||
+      activeFile === null ||
+      collabSession !== null ||
+      collabBusy
+    ) {
+      return;
+    }
+    const autoKey = `${route.workspaceId}:${route.collab}`;
+    if (autoJoinedCollabKeyRef.current === autoKey) {
+      return;
+    }
+    autoJoinedCollabKeyRef.current = autoKey;
+    void handleJoinCollab();
+  }, [
+    activeFile,
+    activeWorkspace,
+    canUseCollab,
+    collabBusy,
+    collabSession,
+    handleJoinCollab,
+    route,
+  ]);
+
+  // Sync collab state when switching active files inside a multi-file workspace (e.g. Java tabs).
+  useEffect(() => {
+    const client = collabClientRef.current;
+    if (
+      client === null ||
+      collabSession === null ||
+      activeWorkspace === null ||
+      activeFile === null ||
+      activeWorkspace.id !== collabSession.workspaceId ||
+      activeFile.id === collabSession.fileId
+    ) {
+      return;
+    }
+    const nextFileId = activeFile.id;
+    let cancelled = false;
+    remoteCursorsMapRef.current.clear();
+    collabReceiverRef.current?.setRemoteCursors([]);
+    void client
+      .fetchFileState(nextFileId)
+      .then((state) => {
+        if (cancelled || collabClientRef.current !== client) {
+          return;
+        }
+        setSource(state.content);
+        setWorkspaceFiles((prev) =>
+          prev.map((f) =>
+            f.id === nextFileId
+              ? { ...f, content: state.content, version: state.version }
+              : f,
+          ),
+        );
+        setCollabSession((prev) =>
+          prev !== null && prev.workspaceId === state.workspaceId
+            ? {
+                ...prev,
+                fileId: nextFileId,
+                startVersion: state.version,
+                latestVersion: state.version,
+                resyncNonce: prev.resyncNonce + 1,
+                participants: state.participants,
+                hasTeacherGuest: state.participants.some(
+                  (p) => p.role === "teacher_guest",
+                ),
+              }
+            : prev,
+        );
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeFile, activeWorkspace, collabSession]);
+
+  const editorCollabConfig: EditorCollabConfig | undefined = useMemo(() => {
+    if (
+      collabSession === null ||
+      activeWorkspace === null ||
+      activeFile === null ||
+      collabSession.workspaceId !== activeWorkspace.id ||
+      collabSession.fileId !== activeFile.id
+    ) {
+      return undefined;
+    }
+    const targetFileId = collabSession.fileId;
+    return {
+      enabled: true,
+      sessionKey: `${collabSession.workspaceId}:${targetFileId}:${collabSession.resyncNonce}`,
+      startVersion: collabSession.startVersion,
+      clientId: collabSession.clientId,
+      role: collabSession.role,
+      presenceThrottleMs: 250,
+      onPushUpdates: async (payload: {
+        readonly version: number;
+        readonly updates: readonly CollabSerializedUpdate[];
+      }) => {
+        const client = collabClientRef.current;
+        if (client === null) {
+          return;
+        }
+        const result = await client.pushUpdates(
+          targetFileId,
+          payload.version,
+          payload.updates,
+        );
+        if (result.ok) {
+          setCollabSession((prev) =>
+            prev !== null && prev.fileId === targetFileId
+              ? {
+                  ...prev,
+                  latestVersion: Math.max(
+                    prev.latestVersion,
+                    result.response.version,
+                  ),
+                }
+              : prev,
+          );
+        }
+      },
+      onPresenceChange: (selection) => {
+        collabClientRef.current?.sendPresence(
+          targetFileId,
+          selection.anchor,
+          selection.head,
+        );
+      },
+      onRegisterReceiver: (receiver) => {
+        collabReceiverRef.current = receiver;
+        if (receiver !== null && remoteCursorsMapRef.current.size > 0) {
+          receiver.setRemoteCursors(
+            Array.from(remoteCursorsMapRef.current.values()),
+          );
+        }
+      },
+    };
+  }, [activeFile, activeWorkspace, collabSession]);
 
   // Multi-file Java workspace wiring (#69)
   const javaProjectFiles: readonly JavaProjectFile[] = useMemo(() => {
@@ -1778,6 +2409,8 @@ function IdeApp() {
   }, [apiFetch, principal, selectedCourseId]);
 
   const handleSharedWipe = useCallback(() => {
+    teardownCollabSession(null);
+    setCollabNotice(null);
     activeWorkspaceIdRef.current = null;
     historyRequestSeqRef.current += 1;
     saveEngine.resetFiles();
@@ -1809,9 +2442,11 @@ function IdeApp() {
     window.history.replaceState(null, "", "/app");
     routeRef.current = { kind: "home" };
     setRoute({ kind: "home" });
-  }, [authClient, nativeHost, resetGradeState, resetUiPreferences, saveEngine]);
+  }, [authClient, nativeHost, resetGradeState, resetUiPreferences, saveEngine, teardownCollabSession]);
 
   const handleLogout = useCallback(() => {
+    teardownCollabSession(null);
+    setCollabNotice(null);
     activeWorkspaceIdRef.current = null;
     historyRequestSeqRef.current += 1;
     saveEngine.resetFiles();
@@ -1828,7 +2463,7 @@ function IdeApp() {
     window.history.replaceState(null, "", "/app");
     routeRef.current = { kind: "home" };
     setRoute({ kind: "home" });
-  }, [authClient, resetGradeState, resetUiPreferences, saveEngine]);
+  }, [authClient, resetGradeState, resetUiPreferences, saveEngine, teardownCollabSession]);
 
   const usesSelfContainedView =
     moduleKind === "java" ||
@@ -1899,6 +2534,28 @@ function IdeApp() {
         pressed: glossaryOpen,
         onClick: () => setGlossaryOpen((prev) => !prev),
       },
+      ...(!isExamMode
+        ? [
+            {
+              id: "pair-programming",
+              labelDe:
+                collabSession !== null
+                  ? "Partnerarbeit verlassen"
+                  : collabBusy
+                    ? "Partnerarbeit startet…"
+                    : "Partnerarbeit starten / beitreten",
+              priority: "overflow" as const,
+              disabled: collabBusy || (collabSession === null && !canUseCollab),
+              onClick: () => {
+                if (collabSession !== null) {
+                  handleLeaveCollab();
+                } else {
+                  void handleJoinCollab();
+                }
+              },
+            },
+          ]
+        : []),
       {
         id: "history",
         labelDe: "Verlauf / Snapshots",
@@ -1920,9 +2577,14 @@ function IdeApp() {
       activeWorkspace,
       beamerOptOut,
       canServerGrade,
+      canUseCollab,
+      collabBusy,
+      collabSession,
       glossaryOpen,
       gradeBusy,
       handleCreateSnapshot,
+      handleJoinCollab,
+      handleLeaveCollab,
       handleOpenHistory,
       handleRun,
       handleServerGrade,
@@ -2227,6 +2889,7 @@ function IdeApp() {
             fontSizePx={editorFontSizePx}
             wordWrap={editorWordWrap}
             tabSize={editorTabSize}
+            {...(editorCollabConfig !== undefined ? { collab: editorCollabConfig } : {})}
             onChange={handleContentChange}
             onExecute={handleExecuteSql}
             onEditorReady={(api) => {
@@ -2297,6 +2960,7 @@ function IdeApp() {
             fontSizePx={editorFontSizePx}
             wordWrap={editorWordWrap}
             tabSize={editorTabSize}
+            {...(editorCollabConfig !== undefined ? { collab: editorCollabConfig } : {})}
             onChange={handleContentChange}
             {...(ctx.registerSecondarySlot !== undefined
               ? { onSecondarySlotChange: ctx.registerSecondarySlot }
@@ -2323,6 +2987,7 @@ function IdeApp() {
             fontSizePx={editorFontSizePx}
             wordWrap={editorWordWrap}
             tabSize={editorTabSize}
+            {...(editorCollabConfig !== undefined ? { collab: editorCollabConfig } : {})}
             onChange={handleContentChange}
             onEditorReady={(api) => {
               editorApiRef.current = api;
@@ -2352,6 +3017,7 @@ function IdeApp() {
           fontSizePx={editorFontSizePx}
           wordWrap={editorWordWrap}
           tabSize={editorTabSize}
+          {...(editorCollabConfig !== undefined ? { collab: editorCollabConfig } : {})}
           onChange={handleContentChange}
           onEditorReady={(api) => {
             editorApiRef.current = api;
@@ -2376,6 +3042,7 @@ function IdeApp() {
     activeWorkspace?.title,
     config.showVmMetrics,
     consoleOutput,
+    editorCollabConfig,
     editorFontSizePx,
     editorTabSize,
     editorWordWrap,
@@ -2790,6 +3457,24 @@ function IdeApp() {
         onSelect: () => navigateToRoute({ kind: "home" }, "push"),
       },
       {
+        id: "toggle-pair-programming",
+        labelDe:
+          collabSession !== null
+            ? "Partnerarbeit verlassen"
+            : "Partnerarbeit starten / beitreten",
+        group: "action",
+        keywords: ["partnerarbeit", "collab", "pair", "live", "zusammen", "editor"],
+        hideInExam: true,
+        disabled: collabBusy || (collabSession === null && !canUseCollab),
+        onSelect: () => {
+          if (collabSession !== null) {
+            handleLeaveCollab();
+          } else {
+            void handleJoinCollab();
+          }
+        },
+      },
+      {
         id: "open-history",
         labelDe: "Verlauf / Snapshots öffnen",
         group: "action",
@@ -2849,9 +3534,14 @@ function IdeApp() {
   }, [
     activeWorkspace,
     beamerOptOut,
+    canUseCollab,
+    collabBusy,
+    collabSession,
     editorWordWrap,
     glossaryOpen,
     handleCreateSnapshot,
+    handleJoinCollab,
+    handleLeaveCollab,
     handleOpenHistory,
     handleToggleBeamerOptOut,
     isExamMode,
@@ -2989,6 +3679,184 @@ function IdeApp() {
         drawerContent={drawerContent}
         topBanner={
           <>
+            {collabSession !== null &&
+            (collabSession.hasTeacherGuest ||
+              collabSession.participants.some(
+                (p) => p.role === "teacher_guest",
+              )) ? (
+              <div
+                role="status"
+                aria-label="Lehrkraft-Anwesenheit"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "8px",
+                  padding: "6px 12px",
+                  borderBottom: "1px solid var(--oide-border)",
+                  borderLeft: "3px solid var(--oide-accent)",
+                  background: "var(--oide-accent-soft, var(--oide-surface-subtle))",
+                  color: "var(--oide-fg)",
+                  fontSize: "13px",
+                  fontWeight: 600,
+                }}
+              >
+                <span>
+                  Lehrkraft schreibt mit
+                  {(() => {
+                    const teachers = collabSession.participants
+                      .filter((p) => p.role === "teacher_guest")
+                      .map((p) => p.displayName);
+                    return teachers.length > 0 ? ` · ${teachers.join(", ")}` : "";
+                  })()}
+                </span>
+              </div>
+            ) : null}
+            {collabSession !== null ? (
+              <div
+                role="region"
+                aria-label="Partnerarbeit"
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "8px",
+                  padding: "6px 12px",
+                  borderBottom: "1px solid var(--oide-border)",
+                  background: "var(--oide-surface-raised)",
+                  color: "var(--oide-fg)",
+                  fontSize: "12.5px",
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    gap: "6px",
+                  }}
+                >
+                  <strong style={{ fontSize: "12.5px", marginRight: "2px" }}>
+                    Partnerarbeit
+                  </strong>
+                  {collabSession.participants.map((p) => {
+                    const dotColor = getCollabDotColor(p.colorSlot);
+                    const canSwitchThisRole =
+                      p.role !== "teacher_guest" &&
+                      principal !== null &&
+                      (principal.schoolRole !== "student" ||
+                        collabSession.role === "driver" ||
+                        collabSession.participants[0]?.userId ===
+                          principal.userId);
+                    const nextRole: "driver" | "navigator" =
+                      p.role === "driver" ? "navigator" : "driver";
+                    return (
+                      <span
+                        key={p.userId}
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: "5px",
+                          padding: "2px 8px",
+                          borderRadius: "999px",
+                          border: "1px solid var(--oide-border)",
+                          background: "var(--oide-surface)",
+                          fontSize: "12px",
+                        }}
+                      >
+                        <span
+                          aria-hidden="true"
+                          style={{
+                            width: "8px",
+                            height: "8px",
+                            borderRadius: "999px",
+                            background: dotColor,
+                            flexShrink: 0,
+                          }}
+                        />
+                        <span>{p.displayName}</span>
+                        <span
+                          style={{
+                            color: "var(--oide-fg-muted)",
+                            fontWeight: 500,
+                          }}
+                        >
+                          · {collabRoleLabelDe(p.role)}
+                        </span>
+                        {canSwitchThisRole ? (
+                          <button
+                            type="button"
+                            class="oide-btn oide-btn--ghost oide-btn--compact"
+                            style={{
+                              padding: "0 5px",
+                              minHeight: "20px",
+                              fontSize: "11px",
+                            }}
+                            aria-label={`${p.displayName} wechseln zu ${collabRoleLabelDe(nextRole)}`}
+                            onClick={() =>
+                              void handleSwitchCollabRole(p.userId, nextRole)
+                            }
+                          >
+                            {nextRole === "driver" ? "→ Schreibt" : "→ Schaut zu"}
+                          </button>
+                        ) : null}
+                      </span>
+                    );
+                  })}
+                </div>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "6px",
+                    flexShrink: 0,
+                  }}
+                >
+                  <button
+                    type="button"
+                    class="oide-btn oide-btn--compact"
+                    onClick={handleCopyCollabLink}
+                  >
+                    {collabLinkCopied ? "Link kopiert" : "Link kopieren"}
+                  </button>
+                  <button
+                    type="button"
+                    class="oide-btn oide-btn--compact"
+                    onClick={handleLeaveCollab}
+                  >
+                    Beenden
+                  </button>
+                </div>
+              </div>
+            ) : null}
+            {collabNotice !== null ? (
+              <div
+                role="status"
+                aria-label="Partnerarbeit-Hinweis"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "8px",
+                  padding: "6px 12px",
+                  borderBottom: "1px solid var(--oide-border)",
+                  background: "var(--oide-warning-soft)",
+                  color: "var(--oide-fg)",
+                  fontSize: "12.5px",
+                }}
+              >
+                <span>{collabNotice}</span>
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon"
+                  aria-label="Partnerarbeit-Hinweis schließen"
+                  onClick={() => setCollabNotice(null)}
+                >
+                  <CloseIcon size={14} />
+                </button>
+              </div>
+            ) : null}
             {routeStatusNotice !== null ? (
               <div
                 role="status"
