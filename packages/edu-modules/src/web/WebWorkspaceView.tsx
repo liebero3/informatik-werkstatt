@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ThemeId } from "@oide/contracts";
+import { CloseIcon, PlayIcon } from "@oide/ui";
 import {
   MAX_WEB_FILES,
   createSandboxHandshakeConfig,
@@ -238,9 +239,10 @@ export function WebWorkspaceView({
     <div
       style={{
         display: "grid",
-        gridTemplateColumns: "minmax(300px, 1fr) minmax(300px, 1fr)",
+        gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 300px), 1fr))",
         height: "100%",
-        minHeight: "420px",
+        minHeight: "360px",
+        overflow: "auto",
         background: "var(--oide-surface)",
         color: "var(--oide-fg)",
       }}
@@ -251,44 +253,46 @@ export function WebWorkspaceView({
           display: "flex",
           flexDirection: "column",
           borderRight: "1px solid var(--oide-border)",
+          borderBottom: "1px solid var(--oide-border)",
+          minHeight: "260px",
           overflow: "hidden",
         }}
       >
-        {/* Preset & File Controls */}
+        {/* Preset & File Controls — Compact Single Row */}
         <div
           style={{
             display: "flex",
-            flexWrap: "wrap",
+            flexWrap: "nowrap",
             alignItems: "center",
             gap: "6px",
-            padding: "8px 10px",
+            padding: "6px 10px",
             borderBottom: "1px solid var(--oide-border)",
             background: "var(--oide-surface-raised)",
+            overflowX: "auto",
           }}
         >
-          <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "0.85rem" }}>
-            <span>Vorlage:</span>
-            <select
-              aria-label="Web-Vorlage auswählen"
-              disabled={readOnly}
-              value={WEB_PRESETS.find((p) => p.document.meta?.title === doc.meta?.title)?.id ?? ""}
-              onChange={(e) => {
-                if (e.currentTarget.value.length > 0) {
-                  handleLoadPreset(e.currentTarget.value as WebPresetId);
-                }
-              }}
-            >
-              <option value="">Benutzerdefiniert</option>
-              {WEB_PRESETS.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.labelDe}
-                </option>
-              ))}
-            </select>
-          </label>
+          <select
+            aria-label="Web-Vorlage auswählen"
+            class="oide-select"
+            disabled={readOnly}
+            style={{ height: "28px", fontSize: "12px", maxWidth: "170px" }}
+            value={WEB_PRESETS.find((p) => p.document.meta?.title === doc.meta?.title)?.id ?? ""}
+            onChange={(e) => {
+              if (e.currentTarget.value.length > 0) {
+                handleLoadPreset(e.currentTarget.value as WebPresetId);
+              }
+            }}
+          >
+            <option value="">Vorlage laden…</option>
+            {WEB_PRESETS.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.labelDe}
+              </option>
+            ))}
+          </select>
 
           {!readOnly ? (
-            <div style={{ display: "inline-flex", gap: "4px", marginLeft: "auto" }}>
+            <div style={{ display: "inline-flex", gap: "4px", marginLeft: "auto", flexShrink: 0 }}>
               <input
                 type="text"
                 aria-label="Neuer Dateiname"
@@ -302,13 +306,14 @@ export function WebWorkspaceView({
                   }
                 }}
                 style={{
-                  width: "120px",
-                  padding: "4px 6px",
-                  borderRadius: "4px",
+                  width: "110px",
+                  height: "28px",
+                  padding: "0 8px",
+                  borderRadius: "7px",
                   border: "1px solid var(--oide-border)",
                   background: "var(--oide-surface)",
                   color: "var(--oide-fg)",
-                  fontSize: "0.82rem",
+                  fontSize: "12px",
                 }}
               />
               <button
@@ -327,9 +332,9 @@ export function WebWorkspaceView({
             role="alert"
             style={{
               padding: "6px 10px",
-              background: "#fef2f2",
-              color: "#991b1b",
-              fontSize: "0.82rem",
+              background: "var(--oide-danger-soft)",
+              color: "var(--oide-danger)",
+              fontSize: "12.5px",
               borderBottom: "1px solid var(--oide-border)",
             }}
           >
@@ -337,48 +342,53 @@ export function WebWorkspaceView({
           </div>
         ) : null}
 
-        {/* File Tabs */}
+        {/* File Tabs — Clean Horizontal-Scrolling Bar */}
         <div
-          role="tablist"
-          aria-label="Projektdateien"
           style={{
-            display: "flex",
-            flexWrap: "wrap",
-            gap: "4px",
-            padding: "6px 8px",
+            padding: "6px 10px",
             borderBottom: "1px solid var(--oide-border)",
-            background: "var(--oide-surface)",
+            background: "var(--oide-surface-raised)",
+            overflowX: "auto",
+            minWidth: 0,
           }}
         >
-          {doc.files.map((file) => {
-            const isActive = file.path === effectiveActiveFile.path;
-            return (
-              <div
-                key={file.path}
-                style={{ display: "inline-flex", alignItems: "center", gap: "2px" }}
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={isActive}
-                  class={`oide-btn oide-btn--compact${isActive ? " oide-btn--primary" : ""}`}
-                  onClick={() => setActivePath(file.path)}
+          <div
+            role="tablist"
+            aria-label="Projektdateien"
+            class="oide-tabs"
+            style={{ width: "max-content", minWidth: "100%" }}
+          >
+            {doc.files.map((file) => {
+              const isActive = file.path === effectiveActiveFile.path;
+              return (
+                <div
+                  key={file.path}
+                  style={{ display: "inline-flex", alignItems: "center", gap: "2px", flexShrink: 0 }}
                 >
-                  {file.path}
-                </button>
-                {!readOnly && file.path !== doc.entryHtml ? (
                   <button
                     type="button"
-                    class="oide-btn oide-btn--compact"
-                    aria-label={`${file.path} löschen`}
-                    onClick={() => handleDeleteFile(file.path)}
+                    role="tab"
+                    aria-selected={isActive}
+                    class="oide-tab"
+                    onClick={() => setActivePath(file.path)}
                   >
-                    ✕
+                    {file.path}
                   </button>
-                ) : null}
-              </div>
-            );
-          })}
+                  {!readOnly && file.path !== doc.entryHtml ? (
+                    <button
+                      type="button"
+                      class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon"
+                      style={{ width: "22px", minWidth: "22px", height: "22px", minHeight: "22px" }}
+                      aria-label={`${file.path} löschen`}
+                      onClick={() => handleDeleteFile(file.path)}
+                    >
+                      <CloseIcon size={11} />
+                    </button>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
         </div>
 
         {/* Source Editor */}
@@ -395,9 +405,9 @@ export function WebWorkspaceView({
             resize: "none",
             border: 0,
             padding: "12px",
-            background: "var(--oide-surface)",
+            background: "var(--oide-editor-bg)",
             color: "var(--oide-fg)",
-            fontSize: "0.9rem",
+            fontSize: "13px",
             lineHeight: 1.5,
             outline: "none",
             boxSizing: "border-box",
@@ -406,18 +416,19 @@ export function WebWorkspaceView({
       </div>
 
       {/* Right Pane: Zone-4 Opaque-Origin Sandbox Preview */}
-      <div style={{ display: "flex", flexDirection: "column", overflow: "hidden" }}>
+      <div style={{ display: "flex", flexDirection: "column", minHeight: "260px", overflow: "hidden" }}>
         <div
           role="toolbar"
           aria-label="Vorschau-Steuerung"
           style={{
             display: "flex",
-            flexWrap: "wrap",
+            flexWrap: "nowrap",
             alignItems: "center",
-            gap: "6px",
-            padding: "8px 10px",
+            gap: "8px",
+            padding: "6px 10px",
             borderBottom: "1px solid var(--oide-border)",
             background: "var(--oide-surface-raised)",
+            overflowX: "auto",
           }}
         >
           <button
@@ -425,10 +436,16 @@ export function WebWorkspaceView({
             class="oide-btn oide-btn--compact oide-btn--primary"
             onClick={() => sendRenderToSandbox(doc)}
           >
-            ▶ Ausführen / Neu laden
+            <PlayIcon size={13} />
+            <span>Ausführen</span>
           </button>
 
-          <div style={{ display: "inline-flex", gap: "4px" }} role="group" aria-label="Gerätegröße">
+          <div
+            class="oide-segmented"
+            role="group"
+            aria-label="Gerätegröße"
+            style={{ width: "auto", flexShrink: 0 }}
+          >
             {(
               [
                 ["desktop", "Desktop"],
@@ -439,8 +456,10 @@ export function WebWorkspaceView({
               <button
                 key={id}
                 type="button"
-                class={`oide-btn oide-btn--compact${viewportPreset === id ? " oide-btn--primary" : ""}`}
+                class="oide-tab"
+                aria-selected={viewportPreset === id}
                 aria-pressed={viewportPreset === id}
+                style={{ minHeight: "26px", padding: "0 8px", fontSize: "12px" }}
                 onClick={() => setViewportPreset(id)}
               >
                 {label}
@@ -448,8 +467,16 @@ export function WebWorkspaceView({
             ))}
           </div>
 
-          <span style={{ marginLeft: "auto", fontSize: "0.8rem", opacity: 0.78 }}>
-            {sandboxStatus === "ready" ? "Zone-4 Sandbox bereit" : "Verbinde Sandbox…"}
+          <span
+            style={{
+              marginLeft: "auto",
+              fontSize: "12px",
+              color: "var(--oide-fg-muted)",
+              whiteSpace: "nowrap",
+              flexShrink: 0,
+            }}
+          >
+            {sandboxStatus === "ready" ? "Sandbox bereit" : "Verbinde…"}
           </span>
         </div>
 
@@ -460,7 +487,7 @@ export function WebWorkspaceView({
             justifyContent: "center",
             alignItems: "stretch",
             padding: viewportPreset === "desktop" ? "0" : "12px",
-            background: "#e2e8f0",
+            background: "var(--oide-surface-sunken)",
             overflow: "auto",
           }}
         >
@@ -475,8 +502,8 @@ export function WebWorkspaceView({
               width: VIEWPORT_WIDTHS[viewportPreset],
               maxWidth: "100%",
               height: "100%",
-              minHeight: "320px",
-              border: viewportPreset === "desktop" ? "0" : "1px solid #94a3b8",
+              minHeight: "260px",
+              border: viewportPreset === "desktop" ? "0" : "1px solid var(--oide-border-strong)",
               borderRadius: viewportPreset === "desktop" ? "0" : "10px",
               background: "#ffffff",
             }}

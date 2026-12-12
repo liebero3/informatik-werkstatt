@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ThemeId } from "@oide/contracts";
-import { DiagramViewport } from "@oide/ui";
+import {
+  CheckIcon,
+  CloseIcon,
+  DiagramViewport,
+  StepBackIcon,
+  StepForwardIcon,
+} from "@oide/ui";
 import {
   EPSILON,
   checkEquivalence,
@@ -570,57 +576,78 @@ export function AutomataWorkspaceView({
         overflow: "hidden",
       }}
     >
-      {/* Top control bar */}
+      {/* Top control bar — Compact Single Row */}
       <div
         role="toolbar"
         aria-label="Automaten-Steuerung"
         style={{
           display: "flex",
-          flexWrap: "wrap",
+          flexWrap: "nowrap",
           alignItems: "center",
           gap: "6px",
           padding: "6px 8px",
           background: "var(--oide-surface-raised)",
           border: "1px solid var(--oide-border)",
-          borderRadius: "var(--oide-radius-sm)",
+          borderRadius: "8px",
+          overflowX: "auto",
+          minWidth: 0,
         }}
       >
-        <label style={{ display: "inline-flex", alignItems: "center", gap: "4px", fontSize: "0.85rem" }}>
-          <span>Vorlage:</span>
-          <select
-            aria-label="Beispiel-Automat laden"
-            value={selectedPresetId}
-            disabled={readOnly}
-            onChange={(e) => handleSelectPreset(e.currentTarget.value as AutomataPresetId)}
-          >
-            {AUTOMATA_PRESETS.map((preset) => (
-              <option key={preset.id} value={preset.id}>
-                {preset.titleDe}
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <div role="group" aria-label="Automatentyp" style={{ display: "inline-flex", gap: "4px" }}>
+        <div
+          class="oide-segmented"
+          role="group"
+          aria-label="Automatentyp"
+          style={{ width: "auto", flexShrink: 0 }}
+        >
           <button
             type="button"
-            class={`oide-btn oide-btn--compact${doc.kind === "dfa" ? " oide-btn--primary" : ""}`}
+            class="oide-tab"
+            aria-selected={doc.kind === "dfa"}
+            aria-pressed={doc.kind === "dfa"}
             disabled={readOnly}
+            style={{ minHeight: "26px", padding: "0 10px", fontSize: "12px" }}
             onClick={() => handleKindChange("dfa")}
           >
             DEA
           </button>
           <button
             type="button"
-            class={`oide-btn oide-btn--compact${doc.kind === "nfa" ? " oide-btn--primary" : ""}`}
+            class="oide-tab"
+            aria-selected={doc.kind === "nfa"}
+            aria-pressed={doc.kind === "nfa"}
             disabled={readOnly}
+            style={{ minHeight: "26px", padding: "0 10px", fontSize: "12px" }}
             onClick={() => handleKindChange("nfa")}
           >
-            NEA / ε-NEA
+            NEA
           </button>
         </div>
 
-        <label style={{ display: "inline-flex", alignItems: "center", gap: "4px", fontSize: "0.85rem" }}>
+        <select
+          aria-label="Beispiel-Automat laden"
+          class="oide-select"
+          value={selectedPresetId}
+          disabled={readOnly}
+          style={{ height: "28px", fontSize: "12px", maxWidth: "170px" }}
+          onChange={(e) => handleSelectPreset(e.currentTarget.value as AutomataPresetId)}
+        >
+          {AUTOMATA_PRESETS.map((preset) => (
+            <option key={preset.id} value={preset.id}>
+              {preset.titleDe}
+            </option>
+          ))}
+        </select>
+
+        <label
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: "4px",
+            fontSize: "12px",
+            color: "var(--oide-fg-muted)",
+            flexShrink: 0,
+          }}
+        >
           <span>Σ:</span>
           <input
             type="text"
@@ -629,7 +656,16 @@ export function AutomataWorkspaceView({
             disabled={readOnly}
             onInput={(e) => setAlphabetInput(e.currentTarget.value)}
             onBlur={handleApplyAlphabet}
-            style={{ width: "86px", padding: "2px 6px" }}
+            style={{
+              width: "76px",
+              height: "28px",
+              padding: "0 6px",
+              borderRadius: "7px",
+              border: "1px solid var(--oide-border)",
+              background: "var(--oide-surface)",
+              color: "var(--oide-fg)",
+              fontSize: "12px",
+            }}
           />
         </label>
 
@@ -650,9 +686,10 @@ export function AutomataWorkspaceView({
               gap: "4px",
               paddingLeft: "6px",
               borderLeft: "1px solid var(--oide-border)",
+              flexShrink: 0,
             }}
           >
-            <strong style={{ fontSize: "0.85rem" }}>{selectedState.label}:</strong>
+            <strong style={{ fontSize: "12.5px" }}>{selectedState.label}:</strong>
             <button
               type="button"
               class={`oide-btn oide-btn--compact${selectedState.isStart ? " oide-btn--primary" : ""}`}
@@ -688,10 +725,11 @@ export function AutomataWorkspaceView({
               gap: "4px",
               paddingLeft: "6px",
               borderLeft: "1px solid var(--oide-border)",
-              fontSize: "0.82rem",
+              fontSize: "12px",
+              flexShrink: 0,
             }}
           >
-            <span>
+            <span style={{ whiteSpace: "nowrap" }}>
               Kante {stateById.get(selectedEdge.from)?.label ?? selectedEdge.from} →{" "}
               {stateById.get(selectedEdge.to)?.label ?? selectedEdge.to}:
             </span>
@@ -704,7 +742,8 @@ export function AutomataWorkspaceView({
                 title="Übergang löschen"
                 onClick={() => handleDeleteTransition(t.id)}
               >
-                × {formatTransitionSymbol(t.symbol)}
+                <CloseIcon size={11} />
+                <span>{formatTransitionSymbol(t.symbol)}</span>
               </button>
             ))}
           </div>
@@ -715,10 +754,11 @@ export function AutomataWorkspaceView({
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: "minmax(0, 1.35fr) minmax(300px, 1fr)",
+          gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 300px), 1fr))",
           gap: "8px",
           flex: 1,
           minHeight: 0,
+          overflow: "auto",
         }}
       >
         {/* Left: Interactive SVG Automaton Canvas */}
@@ -1007,7 +1047,7 @@ export function AutomataWorkspaceView({
                     color: d.severity === "error" ? "var(--oide-danger)" : "var(--oide-warning)",
                   }}
                 >
-                  {d.severity === "error" ? "✖" : "⚠"} {d.messageDe}
+                  [{d.severity === "error" ? "Fehler" : "Hinweis"}] {d.messageDe}
                 </div>
               ))}
             </div>
@@ -1027,44 +1067,49 @@ export function AutomataWorkspaceView({
           }}
         >
           <div
-            role="tablist"
-            aria-label="Automaten-Inspektor"
             style={{
-              display: "flex",
-              flexWrap: "wrap",
-              gap: "4px",
-              padding: "6px",
+              padding: "6px 8px",
               background: "var(--oide-surface-raised)",
               borderBottom: "1px solid var(--oide-border)",
+              overflowX: "auto",
+              minWidth: 0,
             }}
           >
-            {(
-              [
-                { id: "simulator", label: "Wort-Simulator" },
-                { id: "table", label: "Übergangstabelle (δ)" },
-                { id: "transform", label: "Umwandlung & Beweis" },
-                { id: "grammar", label: "Reguläre Grammatik (Typ 3)" },
-              ] as const
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={activeTab === tab.id}
-                class={`oide-btn oide-btn--compact${activeTab === tab.id ? " oide-btn--primary" : ""}`}
-                onClick={() => setActiveTab(tab.id)}
-              >
-                {tab.label}
-              </button>
-            ))}
+            <div
+              role="tablist"
+              aria-label="Automaten-Inspektor"
+              class="oide-segmented"
+              style={{ width: "max-content", minWidth: "100%" }}
+            >
+              {(
+                [
+                  { id: "simulator", label: "Simulator" },
+                  { id: "table", label: "Tabelle δ" },
+                  { id: "transform", label: "Umwandlung" },
+                  { id: "grammar", label: "Grammatik" },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === tab.id}
+                  class="oide-tab"
+                  style={{ flex: "1 0 auto" }}
+                  onClick={() => setActiveTab(tab.id)}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
           </div>
 
-          <div style={{ flex: 1, overflowY: "auto", padding: "10px", display: "flex", flexDirection: "column", gap: "10px" }}>
+          <div style={{ flex: 1, overflowY: "auto", padding: "12px", display: "flex", flexDirection: "column", gap: "10px" }}>
             {/* TAB 1: Word Simulator */}
             {activeTab === "simulator" ? (
               <>
                 <div style={{ display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" }}>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", flex: 1 }}>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", flex: 1, fontSize: "13px" }}>
                     <span>Wort w:</span>
                     <input
                       type="text"
@@ -1076,37 +1121,57 @@ export function AutomataWorkspaceView({
                         setStepIndex(0);
                       }}
                       class="oide-code"
-                      style={{ flex: 1, minWidth: "120px", padding: "4px 8px" }}
+                      style={{
+                        flex: 1,
+                        minWidth: "110px",
+                        height: "30px",
+                        padding: "0 8px",
+                        borderRadius: "7px",
+                        border: "1px solid var(--oide-border)",
+                        background: "var(--oide-surface)",
+                        color: "var(--oide-fg)",
+                      }}
                     />
                   </label>
                   <span
                     role="status"
                     style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: "4px",
                       padding: "3px 8px",
-                      borderRadius: "var(--oide-radius-sm)",
-                      fontWeight: 700,
-                      fontSize: "0.84rem",
+                      borderRadius: "999px",
+                      fontWeight: 600,
+                      fontSize: "12px",
                       background: trace.accepted ? "var(--oide-success-soft)" : "var(--oide-danger-soft)",
                       color: trace.accepted ? "var(--oide-success)" : "var(--oide-danger)",
                     }}
                   >
-                    {trace.error
-                      ? `Fehler: ${trace.error}`
-                      : trace.accepted
-                        ? "✓ Akzeptiert"
-                        : "✖ Abgelehnt"}
+                    {trace.error ? (
+                      `Fehler: ${trace.error}`
+                    ) : trace.accepted ? (
+                      <>
+                        <CheckIcon size={12} />
+                        <span>Akzeptiert</span>
+                      </>
+                    ) : (
+                      <>
+                        <CloseIcon size={12} />
+                        <span>Abgelehnt</span>
+                      </>
+                    )}
                   </span>
                 </div>
 
                 {/* Step controls */}
-                <div style={{ display: "flex", gap: "4px", flexWrap: "wrap", alignItems: "center" }}>
+                <div style={{ display: "flex", gap: "4px", flexWrap: "nowrap", alignItems: "center", overflowX: "auto" }}>
                   <button
                     type="button"
-                    class="oide-btn oide-btn--compact"
+                    class="oide-btn oide-btn--compact oide-btn--icon"
                     aria-label="Zum Anfang"
                     onClick={() => setStepIndex(0)}
                   >
-                    ⏮
+                    <StepBackIcon size={13} />
                   </button>
                   <button
                     type="button"
@@ -1114,7 +1179,8 @@ export function AutomataWorkspaceView({
                     aria-label="Schritt zurück"
                     onClick={() => setStepIndex((prev) => Math.max(0, prev - 1))}
                   >
-                    ◀
+                    <StepBackIcon size={12} />
+                    <span>−1</span>
                   </button>
                   <button
                     type="button"
@@ -1124,18 +1190,19 @@ export function AutomataWorkspaceView({
                       setStepIndex((prev) => Math.min(Math.max(0, trace.steps.length - 1), prev + 1))
                     }
                   >
-                    ▶
+                    <span>+1</span>
+                    <StepForwardIcon size={12} />
                   </button>
                   <button
                     type="button"
-                    class="oide-btn oide-btn--compact"
+                    class="oide-btn oide-btn--compact oide-btn--icon"
                     aria-label="Zum Ende"
                     onClick={() => setStepIndex(Math.max(0, trace.steps.length - 1))}
                   >
-                    ⏭
+                    <StepForwardIcon size={13} />
                   </button>
-                  <span style={{ fontSize: "0.84rem", color: "var(--oide-fg-muted)", marginLeft: "4px" }}>
-                    Schritt {clampedStepIndex} / {Math.max(0, trace.steps.length - 1)}
+                  <span style={{ fontSize: "12px", color: "var(--oide-fg-muted)", marginLeft: "4px", whiteSpace: "nowrap" }}>
+                    {clampedStepIndex} / {Math.max(0, trace.steps.length - 1)}
                   </span>
                   <button
                     type="button"
@@ -1226,11 +1293,15 @@ export function AutomataWorkspaceView({
                       <div
                         key={r.index}
                         style={{
-                          fontSize: "0.82rem",
+                          display: "flex",
+                          alignItems: "center",
+                          gap: "6px",
+                          fontSize: "12.5px",
                           color: r.passed ? "var(--oide-success)" : "var(--oide-danger)",
                         }}
                       >
-                        {r.passed ? "✓" : "✖"} {r.messageDe}
+                        {r.passed ? <CheckIcon size={12} /> : <CloseIcon size={12} />}
+                        <span>{r.messageDe}</span>
                       </div>
                     ))}
                   </div>
@@ -1387,14 +1458,18 @@ export function AutomataWorkspaceView({
                   <div
                     role="status"
                     style={{
-                      padding: "8px",
-                      borderRadius: "var(--oide-radius-sm)",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "6px",
+                      padding: "8px 10px",
+                      borderRadius: "8px",
                       background: "var(--oide-success-soft)",
                       color: "var(--oide-success)",
-                      fontSize: "0.85rem",
+                      fontSize: "12.5px",
                     }}
                   >
-                    ✓ {transformMessage}
+                    <CheckIcon size={13} />
+                    <span>{transformMessage}</span>
                   </div>
                 ) : null}
 
@@ -1402,14 +1477,18 @@ export function AutomataWorkspaceView({
                   <div
                     role="alert"
                     style={{
-                      padding: "8px",
-                      borderRadius: "var(--oide-radius-sm)",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "6px",
+                      padding: "8px 10px",
+                      borderRadius: "8px",
                       background: "var(--oide-danger-soft)",
                       color: "var(--oide-danger)",
-                      fontSize: "0.85rem",
+                      fontSize: "12.5px",
                     }}
                   >
-                    ✖ {transformError}
+                    <CloseIcon size={13} />
+                    <span>{transformError}</span>
                   </div>
                 ) : null}
 
@@ -1443,17 +1522,26 @@ export function AutomataWorkspaceView({
                   >
                     {equivResult.equivalent ? (
                       <>
-                        <strong>✓ Äquivalenz bewiesen: L(A) = L(B)</strong>
+                        <strong style={{ display: "inline-flex", alignItems: "center", gap: "5px" }}>
+                          <CheckIcon size={13} />
+                          <span>Äquivalenz bewiesen: L(A) = L(B)</span>
+                        </strong>
                         <div>
                           Produktautomat vollständig geprüft ({equivResult.checkedPairs} Zustandspaare, Σ ={" "}
                           &#123;{equivResult.unifiedAlphabet.join(", ")}&#125;).
                         </div>
                       </>
                     ) : "error" in equivResult ? (
-                      <>✖ {equivResult.messageDe}</>
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: "5px" }}>
+                        <CloseIcon size={13} />
+                        <span>{equivResult.messageDe}</span>
+                      </span>
                     ) : (
                       <>
-                        <strong>✖ Nicht äquivalent!</strong>
+                        <strong style={{ display: "inline-flex", alignItems: "center", gap: "5px" }}>
+                          <CloseIcon size={13} />
+                          <span>Nicht äquivalent</span>
+                        </strong>
                         <div>
                           Kürzestes Gegenbeispiel:{" "}
                           <code class="oide-code">
@@ -1521,18 +1609,34 @@ export function AutomataWorkspaceView({
                   <div
                     role="status"
                     style={{
-                      fontSize: "0.83rem",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "6px",
+                      fontSize: "12.5px",
                       color: "var(--oide-success)",
                     }}
                   >
-                    ✓ Gültige rechtslineare Grammatik (Startsymbol: {parsedGrammar.startSymbol}, Σ = &#123;
-                    {parsedGrammar.terminals.join(", ")}&#125;, {parsedGrammar.productions.length} Regeln).
+                    <CheckIcon size={13} />
+                    <span>
+                      Gültige rechtslineare Grammatik (Startsymbol: {parsedGrammar.startSymbol}, Σ = &#123;
+                      {parsedGrammar.terminals.join(", ")}&#125;, {parsedGrammar.productions.length} Regeln).
+                    </span>
                   </div>
                 ) : (
                   <div role="alert" style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
                     {parsedGrammar.diagnostics.map((d) => (
-                      <div key={d.id} style={{ fontSize: "0.82rem", color: "var(--oide-danger)" }}>
-                        ✖ {d.messageDe}
+                      <div
+                        key={d.id}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: "6px",
+                          fontSize: "12.5px",
+                          color: "var(--oide-danger)",
+                        }}
+                      >
+                        <CloseIcon size={12} />
+                        <span>{d.messageDe}</span>
                       </div>
                     ))}
                   </div>

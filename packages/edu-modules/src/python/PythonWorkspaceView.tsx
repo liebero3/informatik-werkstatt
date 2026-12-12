@@ -1,7 +1,17 @@
 import { useCallback, useMemo, useState } from "preact/hooks";
 import type { ThemeId } from "@oide/contracts";
 import type { CommandBatchPacket, SourceAnchor } from "@oide/contracts/stage-protocol";
-import { CodeEditorCm6, type CodeEditorApi } from "@oide/ui";
+import {
+  CodeEditorCm6,
+  EyeOffIcon,
+  HistoryIcon,
+  PlayIcon,
+  StageIcon,
+  StepBackIcon,
+  StepForwardIcon,
+  TerminalIcon,
+  type CodeEditorApi,
+} from "@oide/ui";
 import { StageViewport } from "../stage/StageViewport.js";
 import {
   PYTHON_STARTER_EXAMPLES,
@@ -15,7 +25,7 @@ import {
   type PythonTraceFrame,
 } from "./vm.js";
 
-export type PythonPanelTab = "stage" | "console" | "variables";
+export type PythonPanelTab = "stage" | "console" | "variables" | "timetravel";
 
 export interface PythonWorkspaceViewProps {
   readonly value: string;
@@ -59,7 +69,7 @@ export function PythonWorkspaceView({
   const [activeTab, setActiveTab] = useState<PythonPanelTab>("stage");
   const [selectedExample, setSelectedExample] = useState<string>("");
   const [stdout, setStdout] = useState<string>(
-    "Bereit. Klicke auf „▶ Ausführen“ oder „🐞 Debug-Trace“.",
+    "Bereit. Klicke auf „Ausführen“ oder „Debug“.",
   );
   const [diagnostics, setDiagnostics] = useState<readonly PythonDiagnostic[]>([]);
   const [exitStatus, setExitStatus] = useState<PythonExitStatus | "idle">("idle");
@@ -121,18 +131,20 @@ export function PythonWorkspaceView({
         color: "var(--oide-fg)",
       }}
     >
-      {/* Top Action Bar */}
+      {/* Top Action Bar — Compact Single Row */}
       <div
         role="toolbar"
         aria-label="Python-Werkzeugleiste"
         style={{
           display: "flex",
-          flexWrap: "wrap",
+          flexWrap: "nowrap",
           alignItems: "center",
-          gap: "8px",
-          padding: "8px 10px",
+          gap: "6px",
+          padding: "6px 10px",
           borderBottom: "1px solid var(--oide-border)",
           background: "var(--oide-surface-raised)",
+          overflowX: "auto",
+          minWidth: 0,
         }}
       >
         <button
@@ -140,57 +152,74 @@ export function PythonWorkspaceView({
           class="oide-btn oide-btn--compact oide-btn--primary"
           onClick={() => executePython(value, false)}
         >
-          ▶ Ausführen
+          <PlayIcon size={13} />
+          <span>Ausführen</span>
         </button>
         <button
           type="button"
           class="oide-btn oide-btn--compact"
           onClick={() => executePython(value, true)}
         >
-          🐞 Debug-Trace
+          <HistoryIcon size={13} />
+          <span>Debug</span>
         </button>
 
-        <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "0.84rem" }}>
-          <span>Beispiel:</span>
-          <select
-            aria-label="Python-Beispiel laden"
-            value={selectedExample}
-            disabled={readOnly}
-            onChange={(e) => {
-              const id = e.currentTarget.value as PythonStarterExampleId;
-              setSelectedExample(id);
-              const found = PYTHON_STARTER_EXAMPLES.find((ex) => ex.id === id);
-              if (found && onChange) {
-                onChange(found.source);
-              }
-            }}
-          >
-            <option value="">— Vorlage wählen —</option>
-            {PYTHON_STARTER_EXAMPLES.map((ex) => (
-              <option key={ex.id} value={ex.id}>
-                {ex.labelDe}
-              </option>
-            ))}
-          </select>
-        </label>
+        <select
+          aria-label="Python-Beispiel laden"
+          class="oide-select"
+          value={selectedExample}
+          disabled={readOnly}
+          style={{
+            height: "28px",
+            fontSize: "12px",
+            maxWidth: "180px",
+          }}
+          onChange={(e) => {
+            const id = e.currentTarget.value as PythonStarterExampleId;
+            setSelectedExample(id);
+            const found = PYTHON_STARTER_EXAMPLES.find((ex) => ex.id === id);
+            if (found && onChange) {
+              onChange(found.source);
+            }
+          }}
+        >
+          <option value="">Beispiel laden…</option>
+          {PYTHON_STARTER_EXAMPLES.map((ex) => (
+            <option key={ex.id} value={ex.id}>
+              {ex.labelDe}
+            </option>
+          ))}
+        </select>
 
         {optOutActive ? (
           <span
             style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "4px",
               padding: "2px 8px",
               borderRadius: "999px",
-              fontSize: "0.78rem",
+              fontSize: "11.5px",
               background: "var(--oide-accent-soft)",
+              color: "var(--oide-accent)",
               fontWeight: 600,
+              whiteSpace: "nowrap",
+              flexShrink: 0,
             }}
           >
-            🙈 Beamer-Opt-Out (# nicht zeigen)
+            <EyeOffIcon size={12} />
+            <span>Beamer-Schutz</span>
           </span>
         ) : null}
 
         <span
-          class="oide-code"
-          style={{ marginLeft: "auto", fontSize: "0.8rem", opacity: 0.85 }}
+          style={{
+            marginLeft: "auto",
+            fontSize: "12px",
+            color: "var(--oide-fg-muted)",
+            whiteSpace: "nowrap",
+            flexShrink: 0,
+          }}
         >
           {exitStatusLabelDe(exitStatus)}
           {stepsExecuted > 0 ? ` · ${stepsExecuted} Schritte` : ""}
@@ -204,9 +233,9 @@ export function PythonWorkspaceView({
           style={{
             padding: "8px 12px",
             borderBottom: "1px solid var(--oide-border)",
-            background: "rgba(185, 28, 28, 0.12)",
-            color: "#b91c1c",
-            fontSize: "0.85rem",
+            background: "var(--oide-danger-soft)",
+            color: "var(--oide-danger)",
+            fontSize: "13px",
           }}
         >
           <strong>{exitStatusLabelDe(exitStatus)}:</strong>{" "}
@@ -225,23 +254,24 @@ export function PythonWorkspaceView({
           aria-label="Python Zeitreise-Steuerung"
           style={{
             display: "flex",
-            flexWrap: "wrap",
+            flexWrap: "nowrap",
             alignItems: "center",
             gap: "6px",
             padding: "6px 10px",
             borderBottom: "1px solid var(--oide-border)",
             background: "var(--oide-surface-raised)",
-            fontSize: "0.82rem",
+            fontSize: "12px",
+            overflowX: "auto",
           }}
         >
           <button
             type="button"
-            class="oide-btn oide-btn--compact"
+            class="oide-btn oide-btn--compact oide-btn--icon"
             aria-label="Zum ersten Schritt"
             disabled={traceIndex <= 0}
             onClick={() => setTraceIndex(0)}
           >
-            ⏮
+            <StepBackIcon size={13} />
           </button>
           <button
             type="button"
@@ -250,7 +280,8 @@ export function PythonWorkspaceView({
             disabled={traceIndex <= 0}
             onClick={() => setTraceIndex((prev) => Math.max(0, prev - 1))}
           >
-            ◀
+            <StepBackIcon size={12} />
+            <span>−1</span>
           </button>
           <button
             type="button"
@@ -259,16 +290,17 @@ export function PythonWorkspaceView({
             disabled={traceIndex >= traceFrames.length - 1}
             onClick={() => setTraceIndex((prev) => Math.min(traceFrames.length - 1, prev + 1))}
           >
-            ▶
+            <span>+1</span>
+            <StepForwardIcon size={12} />
           </button>
           <button
             type="button"
-            class="oide-btn oide-btn--compact"
+            class="oide-btn oide-btn--compact oide-btn--icon"
             aria-label="Zum letzten Schritt"
             disabled={traceIndex >= traceFrames.length - 1}
             onClick={() => setTraceIndex(traceFrames.length - 1)}
           >
-            ⏭
+            <StepForwardIcon size={13} />
           </button>
           <input
             type="range"
@@ -277,30 +309,31 @@ export function PythonWorkspaceView({
             max={traceFrames.length - 1}
             value={Math.max(0, traceIndex)}
             onInput={(e) => setTraceIndex(Number(e.currentTarget.value))}
-            style={{ flex: "1 1 120px" }}
+            style={{ flex: "1 1 100px", minWidth: "80px" }}
           />
-          <span class="oide-code" style={{ whiteSpace: "nowrap" }}>
-            Schritt {traceIndex + 1}/{traceFrames.length}
-            {activeFrame !== null ? ` · Zeile ${activeFrame.line}` : ""}
+          <span class="oide-code" style={{ whiteSpace: "nowrap", color: "var(--oide-fg-muted)" }}>
+            {traceIndex + 1}/{traceFrames.length}
+            {activeFrame !== null ? ` · Z.${activeFrame.line}` : ""}
           </span>
         </div>
       ) : null}
 
-      {/* Main Split: Code Editor + Live Stage / Console / Variables */}
+      {/* Main Split: Code Editor + Live Stage / Console / Variables / Time-Travel */}
       <div
         style={{
           flex: "1 1 auto",
           display: "grid",
-          gridTemplateColumns: "minmax(260px, 1fr) minmax(260px, 1fr)",
+          gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 300px), 1fr))",
           minHeight: 0,
-          overflow: "hidden",
+          overflow: "auto",
         }}
       >
         {/* Left: Code Editor */}
         <div
           style={{
             borderRight: "1px solid var(--oide-border)",
-            minHeight: 0,
+            borderBottom: "1px solid var(--oide-border)",
+            minHeight: "200px",
             overflow: "hidden",
             display: "flex",
             flexDirection: "column",
@@ -315,66 +348,90 @@ export function PythonWorkspaceView({
           />
         </div>
 
-        {/* Right: Stage / Console / Variables Inspector */}
+        {/* Right: Stage / Console / Variables / Time-Travel Inspector */}
         <div
           style={{
             display: "flex",
             flexDirection: "column",
-            minHeight: 0,
+            minHeight: "220px",
             overflow: "hidden",
           }}
         >
           <div
-            role="tablist"
-            aria-label="Python Ausgabe-Ansichten"
             style={{
-              display: "flex",
-              gap: "4px",
-              padding: "6px 8px",
+              padding: "6px 10px",
               borderBottom: "1px solid var(--oide-border)",
               background: "var(--oide-surface-raised)",
+              overflowX: "auto",
+              minWidth: 0,
             }}
           >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "stage"}
-              class={`oide-btn oide-btn--compact${activeTab === "stage" ? " oide-btn--primary" : ""}`}
-              onClick={() => setActiveTab("stage")}
+            <div
+              role="tablist"
+              aria-label="Python Ausgabe-Ansichten"
+              class="oide-segmented"
+              style={{ width: "max-content", minWidth: "100%" }}
             >
-              Bühne
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "console"}
-              class={`oide-btn oide-btn--compact${activeTab === "console" ? " oide-btn--primary" : ""}`}
-              onClick={() => setActiveTab("console")}
-            >
-              Konsole
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "variables"}
-              class={`oide-btn oide-btn--compact${activeTab === "variables" ? " oide-btn--primary" : ""}`}
-              onClick={() => setActiveTab("variables")}
-            >
-              Variablen ({localEntries.length})
-            </button>
-            {selectedAnchor !== null ? (
-              <span
-                class="oide-code"
-                style={{
-                  marginLeft: "auto",
-                  fontSize: "0.78rem",
-                  alignSelf: "center",
-                }}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "stage"}
+                class="oide-tab"
+                style={{ flex: "1 0 auto" }}
+                onClick={() => setActiveTab("stage")}
               >
-                Markiert: Zeile {selectedAnchor.line}
-              </span>
-            ) : null}
+                <StageIcon size={13} />
+                <span>Bühne</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "console"}
+                class="oide-tab"
+                style={{ flex: "1 0 auto" }}
+                onClick={() => setActiveTab("console")}
+              >
+                <TerminalIcon size={13} />
+                <span>Konsole</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "variables"}
+                class="oide-tab"
+                style={{ flex: "1 0 auto" }}
+                onClick={() => setActiveTab("variables")}
+              >
+                <span>Variablen ({localEntries.length})</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "timetravel"}
+                class="oide-tab"
+                style={{ flex: "1 0 auto" }}
+                onClick={() => setActiveTab("timetravel")}
+              >
+                <HistoryIcon size={13} />
+                <span>Time-Travel</span>
+              </button>
+            </div>
           </div>
+
+          {selectedAnchor !== null ? (
+            <div
+              class="oide-code"
+              style={{
+                padding: "4px 10px",
+                fontSize: "12px",
+                color: "var(--oide-fg-muted)",
+                borderBottom: "1px solid var(--oide-border)",
+                background: "var(--oide-surface-raised)",
+              }}
+            >
+              Markiert: Zeile {selectedAnchor.line}
+            </div>
+          ) : null}
 
           <div style={{ flex: "1 1 auto", minHeight: 0, overflow: "auto" }}>
             {activeTab === "stage" ? (
@@ -388,56 +445,136 @@ export function PythonWorkspaceView({
             ) : null}
 
             {activeTab === "console" ? (
-              <pre
-                class="oide-code"
-                style={{
-                  margin: 0,
-                  padding: "12px",
-                  whiteSpace: "pre-wrap",
-                  fontSize: "0.86rem",
-                }}
-              >
-                {displayedStdout.length > 0 ? displayedStdout : "(Keine Konsolenausgabe)"}
-              </pre>
+              <div style={{ padding: "12px" }}>
+                <pre
+                  class="oide-code"
+                  style={{
+                    margin: 0,
+                    padding: "10px 12px",
+                    borderRadius: "8px",
+                    border: "1px solid var(--oide-border)",
+                    background: "var(--oide-surface-raised)",
+                    whiteSpace: "pre-wrap",
+                    fontSize: "13px",
+                    lineHeight: 1.5,
+                  }}
+                >
+                  {displayedStdout.length > 0 ? displayedStdout : "(Keine Konsolenausgabe)"}
+                </pre>
+              </div>
             ) : null}
 
             {activeTab === "variables" ? (
-              <div style={{ padding: "10px" }}>
+              <div style={{ padding: "12px" }}>
                 {localEntries.length === 0 ? (
-                  <p style={{ margin: 0, fontSize: "0.85rem", opacity: 0.75 }}>
-                    Noch keine Variablen erfasst. Starte das Programm oder den Debug-Trace.
+                  <p style={{ margin: 0, fontSize: "13px", color: "var(--oide-fg-muted)" }}>
+                    Noch keine Variablen erfasst. Starte das Programm oder den Debug-Modus.
                   </p>
                 ) : (
-                  <table
+                  <div
                     style={{
-                      width: "100%",
-                      borderCollapse: "collapse",
-                      fontSize: "0.84rem",
+                      overflowX: "auto",
+                      border: "1px solid var(--oide-border)",
+                      borderRadius: "8px",
                     }}
                   >
-                    <thead>
-                      <tr>
-                        <th style={{ textAlign: "left", padding: "4px 6px", borderBottom: "1px solid var(--oide-border)" }}>
-                          Variable
-                        </th>
-                        <th style={{ textAlign: "left", padding: "4px 6px", borderBottom: "1px solid var(--oide-border)" }}>
-                          Wert
-                        </th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {localEntries.map(([name, repr]) => (
-                        <tr key={name}>
-                          <td class="oide-code" style={{ padding: "4px 6px", borderBottom: "1px solid var(--oide-border)" }}>
-                            {name}
-                          </td>
-                          <td class="oide-code" style={{ padding: "4px 6px", borderBottom: "1px solid var(--oide-border)" }}>
-                            {repr}
-                          </td>
+                    <table
+                      style={{
+                        width: "100%",
+                        borderCollapse: "collapse",
+                        fontSize: "12.5px",
+                      }}
+                    >
+                      <thead>
+                        <tr>
+                          <th
+                            style={{
+                              textAlign: "left",
+                              padding: "6px 10px",
+                              borderBottom: "1px solid var(--oide-border)",
+                              background: "var(--oide-surface-raised)",
+                              color: "var(--oide-fg-muted)",
+                            }}
+                          >
+                            Variable
+                          </th>
+                          <th
+                            style={{
+                              textAlign: "left",
+                              padding: "6px 10px",
+                              borderBottom: "1px solid var(--oide-border)",
+                              background: "var(--oide-surface-raised)",
+                              color: "var(--oide-fg-muted)",
+                            }}
+                          >
+                            Wert
+                          </th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody>
+                        {localEntries.map(([name, repr]) => (
+                          <tr key={name}>
+                            <td
+                              class="oide-code"
+                              style={{
+                                padding: "6px 10px",
+                                borderBottom: "1px solid var(--oide-border)",
+                              }}
+                            >
+                              {name}
+                            </td>
+                            <td
+                              class="oide-code"
+                              style={{
+                                padding: "6px 10px",
+                                borderBottom: "1px solid var(--oide-border)",
+                              }}
+                            >
+                              {repr}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            ) : null}
+
+            {activeTab === "timetravel" ? (
+              <div style={{ padding: "12px", display: "flex", flexDirection: "column", gap: "10px" }}>
+                {traceFrames.length === 0 ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: "8px", alignItems: "flex-start" }}>
+                    <p style={{ margin: 0, fontSize: "13px", color: "var(--oide-fg-muted)" }}>
+                      Starte den <strong>Debug</strong>-Modus, um jeden Ausführungsschritt rückwärts und vorwärts zu inspizieren.
+                    </p>
+                    <button
+                      type="button"
+                      class="oide-btn oide-btn--compact oide-btn--primary"
+                      onClick={() => executePython(value, true)}
+                    >
+                      <HistoryIcon size={13} />
+                      <span>Debug-Trace starten</span>
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <div style={{ fontSize: "13px", color: "var(--oide-fg-muted)" }}>
+                      Aktueller Schritt:{" "}
+                      <strong style={{ color: "var(--oide-fg)" }}>
+                        {traceIndex + 1} / {traceFrames.length}
+                      </strong>
+                      {activeFrame !== null ? (
+                        <>
+                          {" "}
+                          · Zeile <strong style={{ color: "var(--oide-fg)" }}>{activeFrame.line}</strong>
+                        </>
+                      ) : null}
+                    </div>
+                    <div style={{ fontSize: "12.5px", color: "var(--oide-fg-muted)" }}>
+                      Nutze die Zeitreise-Leiste oben, um Bühne, Konsole und Variablen synchron vor- und zurückzuspulen.
+                    </div>
+                  </>
                 )}
               </div>
             ) : null}

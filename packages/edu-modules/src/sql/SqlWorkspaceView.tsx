@@ -3,7 +3,7 @@ import type { DiagnosticItem, ThemeId } from "@oide/contracts";
 import { checkSqlProfile, type SqlProfile } from "@oide/sql-engine/profile";
 import type { ErSchemaModel, SqlRow } from "@oide/sql-engine/schema";
 import type { QueryStepSnapshot } from "@oide/sql-engine/stepper";
-import { CodeEditorCm6, type CodeEditorApi } from "@oide/ui";
+import { CodeEditorCm6, PlayIcon, type CodeEditorApi } from "@oide/ui";
 import { ErDiagram } from "./ErDiagram.js";
 import { QueryStepperPanel } from "./QueryStepperPanel.js";
 
@@ -130,18 +130,20 @@ export function SqlWorkspaceView({
         color: "var(--oide-fg)",
       }}
     >
-      {/* SQL Control Bar */}
+      {/* SQL Control Bar — Compact Single Row */}
       <div
         role="toolbar"
         aria-label="SQL-Steuerung"
         style={{
           display: "flex",
-          flexWrap: "wrap",
+          flexWrap: "nowrap",
           alignItems: "center",
-          gap: "8px",
-          padding: "8px 10px",
+          gap: "6px",
+          padding: "6px 10px",
           borderBottom: "1px solid var(--oide-border)",
           background: "var(--oide-surface-raised)",
+          overflowX: "auto",
+          minWidth: 0,
         }}
       >
         <button
@@ -150,23 +152,30 @@ export function SqlWorkspaceView({
           disabled={running}
           onClick={() => void runQuery(value)}
         >
-          {running ? "Läuft…" : "▶ Ausführen"}
+          <PlayIcon size={13} />
+          <span>{running ? "Läuft…" : "Ausführen"}</span>
         </button>
 
-        <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "0.85rem" }}>
-          <span>SQL-Profil:</span>
-          <select
-            aria-label="SQL-Profil"
-            value={profile}
-            onChange={(e) => setProfile(e.currentTarget.value as SqlProfile)}
-          >
-            <option value="abitur-nrw">NRW-Abitur SQL</option>
-            <option value="sqlite-standard">SQLite Standard</option>
-          </select>
-        </label>
+        <select
+          aria-label="SQL-Profil"
+          class="oide-select"
+          value={profile}
+          onChange={(e) => setProfile(e.currentTarget.value as SqlProfile)}
+          style={{ height: "28px", fontSize: "12px" }}
+        >
+          <option value="abitur-nrw">NRW-Abitur SQL</option>
+          <option value="sqlite-standard">SQLite Standard</option>
+        </select>
 
         {response?.durationMs !== undefined ? (
-          <span style={{ marginLeft: "auto", fontSize: "0.8rem", color: "var(--oide-fg-muted)" }}>
+          <span
+            style={{
+              marginLeft: "auto",
+              fontSize: "12px",
+              color: "var(--oide-fg-muted)",
+              whiteSpace: "nowrap",
+            }}
+          >
             {response.durationMs} ms · {schema.tables.length} Tabellen
           </span>
         ) : null}
@@ -225,37 +234,42 @@ export function SqlWorkspaceView({
         </div>
       ) : null}
 
-      {/* Output Tabs */}
+      {/* Output Tabs — Single-Row Horizontal-Scrolling Apple-Style Segmented Control */}
       <div
-        role="tablist"
-        aria-label="SQL-Ansichten"
         style={{
-          display: "flex",
-          gap: "4px",
-          padding: "6px 10px 0 10px",
+          padding: "6px 10px",
           borderBottom: "1px solid var(--oide-border)",
           background: "var(--oide-surface-raised)",
+          overflowX: "auto",
+          minWidth: 0,
         }}
       >
-        {(
-          [
-            { id: "result", label: "Ergebnis" },
-            { id: "er", label: `ER-Diagramm (${schema.tables.length})` },
-            { id: "stepper", label: `Query-Stepper (${steps.length})` },
-          ] as const
-        ).map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            role="tab"
-            aria-selected={activeTab === tab.id}
-            class={`oide-btn oide-btn--compact${activeTab === tab.id ? " oide-btn--primary" : ""}`}
-            style={{ borderBottomLeftRadius: 0, borderBottomRightRadius: 0 }}
-            onClick={() => setActiveTab(tab.id)}
-          >
-            {tab.label}
-          </button>
-        ))}
+        <div
+          role="tablist"
+          aria-label="SQL-Ansichten"
+          class="oide-segmented"
+          style={{ width: "max-content", minWidth: "100%" }}
+        >
+          {(
+            [
+              { id: "result", label: "Ergebnis" },
+              { id: "er", label: `ER-Diagramm (${schema.tables.length})` },
+              { id: "stepper", label: `Query-Stepper (${steps.length})` },
+            ] as const
+          ).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === tab.id}
+              class="oide-tab"
+              style={{ flex: "1 0 auto" }}
+              onClick={() => setActiveTab(tab.id)}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
       </div>
 
       {/* Tab Content */}
@@ -296,22 +310,28 @@ export function SqlWorkspaceView({
             ) : null}
 
             {response === null ? (
-              <p style={{ margin: 0, color: "var(--oide-fg-muted)", fontSize: "0.9rem" }}>
-                Klicke auf „▶ Ausführen“, um deine SQL-Abfrage isoliert gegen die Schuldatenbank (Instahub) auszuführen.
+              <p style={{ margin: 0, color: "var(--oide-fg-muted)", fontSize: "13px" }}>
+                Klicke auf „Ausführen“, um deine SQL-Abfrage isoliert gegen die Schuldatenbank (Instahub) auszuführen.
               </p>
             ) : response.result.columns.length > 0 ? (
               <>
-                <div style={{ fontSize: "0.8rem", color: "var(--oide-fg-muted)", marginBottom: "8px" }}>
+                <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)", marginBottom: "8px" }}>
                   {response.result.rowCount} {response.result.rowCount === 1 ? "Zeile" : "Zeilen"}
                   {response.result.truncated ? " (Ausgabe gekürzt)" : ""}
                 </div>
-                <div style={{ overflow: "auto" }}>
+                <div
+                  style={{
+                    overflowX: "auto",
+                    border: "1px solid var(--oide-border)",
+                    borderRadius: "8px",
+                  }}
+                >
                   <table
                     aria-label="SQL-Ergebnistabelle"
                     style={{
                       width: "100%",
                       borderCollapse: "collapse",
-                      fontSize: "0.85rem",
+                      fontSize: "12.5px",
                       fontFamily: "var(--oide-font-mono, monospace)",
                     }}
                   >
@@ -323,9 +343,11 @@ export function SqlWorkspaceView({
                             scope="col"
                             style={{
                               textAlign: "left",
-                              padding: "6px 8px",
-                              borderBottom: "2px solid var(--oide-border-strong)",
+                              padding: "7px 10px",
+                              borderBottom: "1px solid var(--oide-border)",
                               background: "var(--oide-surface-raised)",
+                              color: "var(--oide-fg-muted)",
+                              fontWeight: 600,
                               whiteSpace: "nowrap",
                             }}
                           >
@@ -344,10 +366,11 @@ export function SqlWorkspaceView({
                               <td
                                 key={col}
                                 style={{
-                                  padding: "5px 8px",
+                                  padding: "6px 10px",
                                   borderBottom: "1px solid var(--oide-border)",
                                   color: isNull ? "var(--oide-fg-muted)" : "var(--oide-fg)",
                                   fontStyle: isNull ? "italic" : "normal",
+                                  whiteSpace: "nowrap",
                                 }}
                               >
                                 {formatSqlCell(val)}

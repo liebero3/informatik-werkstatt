@@ -24,12 +24,20 @@ import {
   type KnownPiiIdentifiers,
 } from "@oide/client-core";
 import {
+  BookIcon,
   BugReportModal,
+  CheckIcon,
+  CloseIcon,
   CodeEditorCm6,
   CodeSymbolBar,
+  EyeIcon,
+  EyeOffIcon,
   GlossaryDrawer,
+  HandIcon,
+  HistoryIcon,
   IceBanner,
   ParsonsWidget,
+  PlayIcon,
   PrimmPhaseStepper,
   SafeMarkdown,
   TieredHintsPanel,
@@ -90,15 +98,11 @@ import {
 import "@oide/ui/styles/tokens.css";
 import "@oide/ui/styles/workbench.css";
 
-const DEFAULT_SOURCE = `// @oide:locked-start
-public class Main {
+const DEFAULT_SOURCE = `public class Main {
   public static void main(String[] args) {
-// @oide:locked-end
     System.out.println("Hallo Informatik-Werkstatt!");
-// @oide:locked-start
   }
 }
-// @oide:locked-end
 `;
 
 const BEAMER_OPT_OUT_MARKER = "// nicht zeigen";
@@ -356,6 +360,7 @@ function IdeApp() {
 
   // Offline DaZ Glossary & PRIMM/Parsons ephemeral practice state
   const [glossaryOpen, setGlossaryOpen] = useState<boolean>(false);
+  const [practiceOpen, setPracticeOpen] = useState<boolean>(false);
   const [primmPhase, setPrimmPhase] = useState<PrimmPhase>("predict");
   const [primmPrediction, setPrimmPrediction] = useState<string>("");
 
@@ -465,6 +470,21 @@ function IdeApp() {
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
+
+  useEffect(() => {
+    if (!practiceOpen || typeof document === "undefined") {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setPracticeOpen(false);
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [practiceOpen]);
 
   // Handle OIDC one-time handoff fragment (`#code=...`) if present, then scrub URL.
   useEffect(() => {
@@ -856,25 +876,42 @@ function IdeApp() {
     setHelpNote("");
     setHelpStatus(null);
     setGlossaryOpen(false);
+    setPracticeOpen(false);
     setPrimmPhase("predict");
     setPrimmPrediction("");
     setConsoleOutput("Gerätesitzung geleert (0 Bytes lokal gespeichert).");
   }, [authClient, nativeHost, resetGradeState]);
 
+  const usesSelfContainedView =
+    moduleKind === "java" ||
+    moduleKind === "sql" ||
+    moduleKind === "python" ||
+    moduleKind === "blocks" ||
+    moduleKind === "web" ||
+    moduleKind === "automata";
+
   const toolbarActions: readonly WorkbenchToolbarAction[] = useMemo(
     () => [
-      {
-        id: "run",
-        labelDe: "▶ Start",
-        variant: "primary",
-        onClick: handleRun,
-      },
+      ...(!usesSelfContainedView
+        ? [
+            {
+              id: "run",
+              labelDe: "Ausführen",
+              icon: <PlayIcon size={14} />,
+              variant: "primary" as const,
+              priority: "primary" as const,
+              onClick: handleRun,
+            },
+          ]
+        : []),
       ...(canServerGrade
         ? [
             {
               id: "server-grade",
-              labelDe: gradeBusy ? "⏳ Prüft…" : "✓ Prüfen",
+              labelDe: gradeBusy ? "Prüft…" : "Prüfen",
+              icon: <CheckIcon size={14} />,
               variant: "primary" as const,
+              priority: "primary" as const,
               disabled: gradeBusy,
               onClick: () => void handleServerGrade(),
             },
@@ -882,25 +919,33 @@ function IdeApp() {
         : []),
       {
         id: "beamer-opt-out",
-        labelDe: beamerOptOut ? "🙈 Nicht zeigen" : "👁 Beamer erlaubt",
+        labelDe: beamerOptOut ? "Beamer-Schutz aktiv" : "Beamer-Schutz",
+        icon: beamerOptOut ? <EyeOffIcon size={15} /> : <EyeIcon size={15} />,
+        priority: "secondary",
         pressed: beamerOptOut,
         onClick: handleToggleBeamerOptOut,
       },
       {
         id: "help-hand",
-        labelDe: helpRaised ? "✋ Hand gehoben" : "✋ Hand heben",
+        labelDe: helpRaised ? "Hand gehoben" : "Hand heben",
+        icon: <HandIcon size={15} />,
+        priority: "secondary",
         pressed: helpRaised,
         onClick: () => setHelpPanelOpen((prev) => !prev),
       },
       {
         id: "glossary",
-        labelDe: "📖 Glossar (DaZ)",
+        labelDe: "Glossar (DaZ)",
+        icon: <BookIcon size={15} />,
+        priority: "secondary",
         pressed: glossaryOpen,
         onClick: () => setGlossaryOpen((prev) => !prev),
       },
       {
         id: "snapshot",
-        labelDe: "📌 Snapshot",
+        labelDe: "Snapshot",
+        icon: <HistoryIcon size={15} />,
+        priority: "secondary",
         disabled: activeWorkspace === null,
         onClick: () => void handleCreateSnapshot(),
       },
@@ -916,6 +961,7 @@ function IdeApp() {
       handleServerGrade,
       handleToggleBeamerOptOut,
       helpRaised,
+      usesSelfContainedView,
     ],
   );
 
@@ -988,6 +1034,7 @@ function IdeApp() {
               handleContentChange(
                 `public class QueueZaehler {\n${code}\n}\n`,
               );
+              setPracticeOpen(false);
               setConsoleOutput(
                 "[Parsons] Gelöste Methode in den Java-Editor übernommen.",
               );
@@ -1032,7 +1079,6 @@ function IdeApp() {
         theme,
         onChange: handleContentChange,
         readOnly: activeWorkspace?.frozen === true,
-        toolbarActions,
         extraInspectorTabs: [
           {
             id: "console",
@@ -1056,7 +1102,6 @@ function IdeApp() {
         id: "workbench-sql",
         kind: "sql",
         title: activeWorkspace?.title ?? "SQL-Werkstatt (Instahub)",
-        toolbarActions,
         PrimaryView: () => (
           <SqlWorkspaceView
             value={source}
@@ -1100,8 +1145,7 @@ function IdeApp() {
       return {
         id: "workbench-automata",
         kind: "automata",
-        title: activeWorkspace?.title ?? "Automaten & Reguläre Grammatiken (Q1/Q2)",
-        toolbarActions,
+        title: activeWorkspace?.title ?? "Automaten & Grammatiken",
         PrimaryView: () => (
           <AutomataWorkspaceView
             source={source}
@@ -1141,7 +1185,6 @@ function IdeApp() {
         id: "workbench-blocks",
         kind: "blocks",
         title: activeWorkspace?.title ?? "Blöcke & Bühne (Kl. 6)",
-        toolbarActions,
         PrimaryView: () => (
           <BlocksWorkspaceView
             source={source}
@@ -1180,8 +1223,7 @@ function IdeApp() {
       return {
         id: "workbench-web",
         kind: "web",
-        title: activeWorkspace?.title ?? "Web-Werkstatt (HTML/CSS/JS)",
-        toolbarActions,
+        title: activeWorkspace?.title ?? "Web-Werkstatt",
         PrimaryView: () => (
           <WebWorkspaceView
             source={source}
@@ -1220,8 +1262,7 @@ function IdeApp() {
       return {
         id: "workbench-python",
         kind: "python",
-        title: activeWorkspace?.title ?? "Python-Werkstatt (Diffkurs 9/10)",
-        toolbarActions,
+        title: activeWorkspace?.title ?? "Python-Werkstatt",
         PrimaryView: () => (
           <PythonWorkspaceView
             value={source}
@@ -1276,8 +1317,7 @@ function IdeApp() {
       return {
         id: "workbench-java",
         kind: "java",
-        title: activeWorkspace?.title ?? "Java-21-Werkstatt (NRW-Abitur)",
-        toolbarActions,
+        title: activeWorkspace?.title ?? "Java-21-Werkstatt",
         PrimaryView: () => (
           <JavaWorkspaceView
             value={source}
@@ -1323,7 +1363,6 @@ function IdeApp() {
       id: `workbench-${moduleKind}`,
       kind: moduleKind,
       title: activeWorkspace?.title ?? "Informatik-Werkstatt",
-      toolbarActions,
       PrimaryView: () => (
         <CodeEditorCm6
           value={source}
@@ -1386,7 +1425,6 @@ function IdeApp() {
     practiceInspectorTab,
     source,
     theme,
-    toolbarActions,
   ]);
 
   const envSummary: EnvSummary = useMemo(
@@ -1414,31 +1452,46 @@ function IdeApp() {
     };
   }, [principal]);
 
+  const drawerSectionHeadingStyle = {
+    margin: "0 0 8px 0",
+    fontSize: "11px",
+    fontWeight: 600,
+    letterSpacing: "0.05em",
+    textTransform: "uppercase" as const,
+    color: "var(--oide-fg-muted)",
+  };
+
   const drawerContent = (
-    <div style={{ padding: "12px", display: "flex", flexDirection: "column", gap: "12px" }}>
+    <div style={{ padding: "14px 12px", display: "flex", flexDirection: "column", gap: "14px" }}>
       <section aria-label="Anmeldung">
-        <h3 style={{ margin: "0 0 8px 0" }}>Konto</h3>
+        <h3 style={drawerSectionHeadingStyle}>Konto</h3>
         {authError !== null ? (
-          <p role="alert" style={{ color: "#b91c1c", margin: "0 0 8px 0", fontSize: "0.85rem" }}>
+          <p
+            role="alert"
+            style={{ color: "var(--oide-danger)", margin: "0 0 8px 0", fontSize: "0.85rem" }}
+          >
             {authError}
           </p>
         ) : null}
 
         {principal !== null ? (
-          <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
-            <div>
-              <strong>{principal.displayName}</strong> ({principal.schoolRole})
-              {sharedDevice ? " · Gemeinsames Gerät" : ""}
+          <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+            <div style={{ fontSize: "13px" }}>
+              <strong>{principal.displayName}</strong>{" "}
+              <span style={{ color: "var(--oide-fg-muted)" }}>({principal.schoolRole})</span>
+              {sharedDevice ? (
+                <span style={{ color: "var(--oide-fg-muted)" }}> · Gemeinsames Gerät</span>
+              ) : null}
             </div>
             <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
               {principal.schoolRole !== "student" ? (
-                <a href="/cockpit" class="oide-btn oide-btn--primary">
+                <a href="/cockpit" class="oide-btn oide-btn--primary oide-btn--compact">
                   Lehrer-Cockpit
                 </a>
               ) : null}
               <button
                 type="button"
-                class="oide-btn"
+                class="oide-btn oide-btn--compact"
                 onClick={() => {
                   activeWorkspaceIdRef.current = null;
                   resetGradeState();
@@ -1459,7 +1512,15 @@ function IdeApp() {
             >
               Schul-Login (OIDC)
             </a>
-            <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "0.85rem" }}>
+            <label
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "6px",
+                fontSize: "12.5px",
+                color: "var(--oide-fg-muted)",
+              }}
+            >
               <input
                 type="checkbox"
                 checked={devSharedDeviceChecked}
@@ -1470,14 +1531,16 @@ function IdeApp() {
             <div style={{ display: "flex", gap: "6px" }}>
               <button
                 type="button"
-                class="oide-btn"
+                class="oide-btn oide-btn--compact"
+                style={{ flex: 1 }}
                 onClick={() => void handleDevLogin("student")}
               >
                 Dev: Schüler
               </button>
               <button
                 type="button"
-                class="oide-btn"
+                class="oide-btn oide-btn--compact"
+                style={{ flex: 1 }}
                 onClick={() => void handleDevLogin("teacher")}
               >
                 Dev: Lehrkraft
@@ -1488,12 +1551,16 @@ function IdeApp() {
       </section>
 
       {principal !== null ? (
-        <section aria-label="Kurse und Aufgaben">
-          <h3 style={{ margin: "0 0 8px 0" }}>Kurse &amp; Aufgaben</h3>
+        <section
+          aria-label="Kurse und Aufgaben"
+          style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "12px" }}
+        >
+          <h3 style={drawerSectionHeadingStyle}>Kurse &amp; Aufgaben</h3>
           {courses.length > 0 ? (
             <>
               <select
                 aria-label="Kurs auswählen"
+                class="oide-select"
                 value={selectedCourseId}
                 onChange={(e) => setSelectedCourseId(e.currentTarget.value)}
                 style={{ width: "100%", marginBottom: "8px" }}
@@ -1504,35 +1571,63 @@ function IdeApp() {
                   </option>
                 ))}
               </select>
-              <ul style={{ listStyle: "none", padding: 0, margin: 0, display: "flex", flexDirection: "column", gap: "6px" }}>
+              <ul
+                style={{
+                  listStyle: "none",
+                  padding: 0,
+                  margin: 0,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "4px",
+                }}
+              >
                 {assignments.map((a) => (
                   <li key={a.id}>
                     <button
                       type="button"
-                      class={`oide-btn${activeWorkspace?.assignmentId === a.id ? " oide-btn--primary" : ""}`}
-                      style={{ width: "100%", textAlign: "left" }}
+                      class={`oide-btn oide-btn--compact${activeWorkspace?.assignmentId === a.id ? " oide-btn--primary" : ""}`}
+                      style={{ width: "100%", justifyContent: "flex-start" }}
                       onClick={() => void handleOpenAssignment(a)}
                     >
-                      {a.title} ({a.moduleKind})
+                      <span
+                        style={{
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {a.title} ({a.moduleKind})
+                      </span>
                     </button>
                   </li>
                 ))}
                 {assignments.length === 0 ? (
-                  <li style={{ fontSize: "0.85rem", opacity: 0.75 }}>Keine Aufgaben im Kurs.</li>
+                  <li style={{ fontSize: "12.5px", color: "var(--oide-fg-muted)" }}>
+                    Keine Aufgaben im Kurs.
+                  </li>
                 ) : null}
               </ul>
             </>
           ) : (
-            <p style={{ fontSize: "0.85rem", margin: 0 }}>
+            <p style={{ fontSize: "12.5px", color: "var(--oide-fg-muted)", margin: 0 }}>
               Noch in keinem Kurs eingeschrieben.
             </p>
           )}
         </section>
       ) : null}
 
-      <section aria-label="Schnellstart-Module">
-        <h3 style={{ margin: "0 0 8px 0" }}>Schnellstart</h3>
-        <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+      <section
+        aria-label="Schnellstart-Module"
+        style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "12px" }}
+      >
+        <h3 style={drawerSectionHeadingStyle}>Schnellstart</h3>
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+            gap: "6px",
+          }}
+        >
           <button
             type="button"
             class={`oide-btn oide-btn--compact${moduleKind === "java" && activeWorkspace === null ? " oide-btn--primary" : ""}`}
@@ -1546,7 +1641,7 @@ function IdeApp() {
               setSource(DEFAULT_SOURCE);
             }}
           >
-            Java &amp; Bühne
+            Java 21
           </button>
           <button
             type="button"
@@ -1561,7 +1656,7 @@ function IdeApp() {
               setSource(DEFAULT_SQL_SOURCE);
             }}
           >
-            SQL (Instahub)
+            SQL
           </button>
           <button
             type="button"
@@ -1593,7 +1688,7 @@ function IdeApp() {
               setSource(DEFAULT_PYTHON_SOURCE);
             }}
           >
-            Python (Diffkurs)
+            Python
           </button>
           <button
             type="button"
@@ -1609,7 +1704,7 @@ function IdeApp() {
               setSource(DEFAULT_WEB_SOURCE);
             }}
           >
-            Web (HTML/CSS/JS)
+            Web
           </button>
           <button
             type="button"
@@ -1624,22 +1719,104 @@ function IdeApp() {
               setSource(DEFAULT_AUTOMATA_SOURCE);
             }}
           >
-            Automaten (Q1/Q2)
+            Automaten
           </button>
         </div>
       </section>
 
-      <SafeMarkdown markdown={DEFAULT_TASK_MARKDOWN} />
+      <section
+        aria-label="Übungseinheiten"
+        style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "12px" }}
+      >
+        <h3 style={drawerSectionHeadingStyle}>Übung</h3>
+        <button
+          type="button"
+          class={`oide-btn oide-btn--compact${practiceOpen ? " oide-btn--primary" : ""}`}
+          style={{ width: "100%", justifyContent: "flex-start" }}
+          aria-pressed={practiceOpen}
+          onClick={() => setPracticeOpen((prev) => !prev)}
+        >
+          <BookIcon size={14} />
+          <span>Üben (PRIMM &amp; Parsons)</span>
+        </button>
+      </section>
+
+      <div style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "10px" }}>
+        <SafeMarkdown markdown={DEFAULT_TASK_MARKDOWN} />
+      </div>
     </div>
+  );
+
+  const overflowMenuFooter = (
+    <>
+      <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+        <span
+          style={{
+            fontSize: "11px",
+            fontWeight: 600,
+            letterSpacing: "0.04em",
+            textTransform: "uppercase",
+            color: "var(--oide-fg-muted)",
+          }}
+        >
+          Altersprofil
+        </span>
+        <select
+          aria-label="Altersprofil"
+          class="oide-select"
+          style={{ width: "100%" }}
+          value={profile}
+          onChange={(event) =>
+            setProfile(event.currentTarget.value as UiProfileId)
+          }
+        >
+          {PROFILES.map((item) => (
+            <option key={item.id} value={item.id}>
+              {item.label}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+        <span
+          style={{
+            fontSize: "11px",
+            fontWeight: 600,
+            letterSpacing: "0.04em",
+            textTransform: "uppercase",
+            color: "var(--oide-fg-muted)",
+          }}
+        >
+          Farbschema
+        </span>
+        <select
+          aria-label="Farbschema"
+          class="oide-select"
+          style={{ width: "100%" }}
+          value={theme}
+          onChange={(event) => setTheme(event.currentTarget.value as ThemeId)}
+        >
+          {THEMES.map((item) => (
+            <option key={item.id} value={item.id}>
+              {item.label}
+            </option>
+          ))}
+        </select>
+      </label>
+    </>
   );
 
   return (
     <>
       <WorkbenchShell
+        key={usesSelfContainedView ? "self-contained" : "shell-tabs"}
         config={config}
         theme={theme}
         module={activeModule}
         activeFilePath={activeFilePath}
+        topBarActions={toolbarActions}
+        overflowMenuFooter={overflowMenuFooter}
+        hideCompactTabs={usesSelfContainedView}
         drawerContent={drawerContent}
         topBanner={
           <>
@@ -1660,17 +1837,29 @@ function IdeApp() {
                   gap: "8px",
                   padding: "8px 12px",
                   borderBottom: "1px solid var(--oide-border)",
-                  background: helpRaised ? "#FFF4E5" : "var(--oide-surface, #f8fafc)",
+                  background: helpRaised
+                    ? "var(--oide-warning-soft)"
+                    : "var(--oide-surface-raised)",
                 }}
               >
-                <strong style={{ fontSize: "0.9rem" }}>✋ Ruhige Live-Hilfe:</strong>
+                <strong
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "6px",
+                    fontSize: "13px",
+                  }}
+                >
+                  <HandIcon size={15} />
+                  <span>Ruhige Live-Hilfe</span>
+                </strong>
                 <label style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
                   <span class="oide-sr-only">Thema der Frage</span>
                   <select
                     aria-label="Thema der Frage"
+                    class="oide-select"
                     value={helpTopic}
                     onChange={(e) => setHelpTopic(e.currentTarget.value as HelpTopicTag)}
-                    style={{ minHeight: "36px", padding: "0 8px" }}
                   >
                     {HELP_TOPICS.map((t) => (
                       <option key={t.id} value={t.id}>
@@ -1686,35 +1875,45 @@ function IdeApp() {
                   placeholder="Optional: kurze Stichworte (max. 200 Zeichen)"
                   value={helpNote}
                   onInput={(e) => setHelpNote(e.currentTarget.value)}
-                  style={{ flex: "1 1 200px", minHeight: "36px", padding: "0 8px" }}
+                  style={{
+                    flex: "1 1 180px",
+                    height: "32px",
+                    padding: "0 10px",
+                    borderRadius: "8px",
+                    border: "1px solid var(--oide-border)",
+                    background: "var(--oide-surface)",
+                    color: "var(--oide-fg)",
+                    fontSize: "13px",
+                  }}
                 />
                 <button
                   type="button"
-                  class="oide-btn oide-btn--primary"
+                  class="oide-btn oide-btn--primary oide-btn--compact"
                   disabled={helpBusy}
                   onClick={() => void handleRaiseHand()}
                 >
-                  {helpRaised ? "Anfrage aktualisieren" : "Hand heben"}
+                  {helpRaised ? "Aktualisieren" : "Hand heben"}
                 </button>
                 {helpRaised ? (
                   <button
                     type="button"
-                    class="oide-btn"
+                    class="oide-btn oide-btn--compact"
                     disabled={helpBusy}
                     onClick={() => void handleLowerHand()}
                   >
-                    Hat sich erledigt
+                    Erledigt
                   </button>
                 ) : null}
                 <button
                   type="button"
-                  class="oide-btn"
+                  class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon"
+                  aria-label="Hilfeleiste schließen"
                   onClick={() => setHelpPanelOpen(false)}
                 >
-                  Schließen
+                  <CloseIcon size={14} />
                 </button>
                 {helpStatus !== null ? (
-                  <span role="status" style={{ fontSize: "0.85rem", fontWeight: 600 }}>
+                  <span role="status" style={{ fontSize: "12.5px", fontWeight: 500 }}>
                     {helpStatus}
                   </span>
                 ) : null}
@@ -1730,14 +1929,14 @@ function IdeApp() {
                   gap: "8px",
                   padding: "10px 12px",
                   borderBottom: "1px solid var(--oide-border)",
-                  borderLeft: `4px solid ${
+                  borderLeft: `3px solid ${
                     gradeBusy
-                      ? "var(--oide-border)"
+                      ? "var(--oide-border-strong)"
                       : gradeOutcome !== null && gradeOutcome.ok && gradeOutcome.passed
-                        ? "#15803d"
-                        : "#b91c1c"
+                        ? "var(--oide-success)"
+                        : "var(--oide-danger)"
                   }`,
-                  background: "var(--oide-surface, #f8fafc)",
+                  background: "var(--oide-surface-raised)",
                   color: "var(--oide-fg)",
                 }}
               >
@@ -1755,53 +1954,67 @@ function IdeApp() {
                       style={{
                         display: "inline-flex",
                         alignItems: "center",
+                        gap: "4px",
                         padding: "2px 8px",
                         borderRadius: "999px",
-                        fontSize: "0.8rem",
-                        fontWeight: 700,
+                        fontSize: "12px",
+                        fontWeight: 600,
                         background: gradeBusy
-                          ? "var(--oide-surface-raised, #e2e8f0)"
+                          ? "var(--oide-surface-subtle)"
                           : gradeOutcome !== null && gradeOutcome.ok && gradeOutcome.passed
-                            ? "#15803d"
-                            : "#b91c1c",
-                        color: gradeBusy ? "var(--oide-fg)" : "#ffffff",
+                            ? "var(--oide-success-soft)"
+                            : "var(--oide-danger-soft)",
+                        color: gradeBusy
+                          ? "var(--oide-fg)"
+                          : gradeOutcome !== null && gradeOutcome.ok && gradeOutcome.passed
+                            ? "var(--oide-success)"
+                            : "var(--oide-danger)",
                       }}
                     >
-                      {gradeBusy
-                        ? "Prüfung läuft…"
-                        : gradeOutcome !== null && gradeOutcome.ok && gradeOutcome.passed
-                          ? "✓ Bestanden"
-                          : gradeOutcome !== null && gradeOutcome.ok
-                            ? "✗ Nicht bestanden"
-                            : "Hinweis"}
+                      {gradeBusy ? (
+                        "Prüfung läuft…"
+                      ) : gradeOutcome !== null && gradeOutcome.ok && gradeOutcome.passed ? (
+                        <>
+                          <CheckIcon size={12} />
+                          <span>Bestanden</span>
+                        </>
+                      ) : gradeOutcome !== null && gradeOutcome.ok ? (
+                        <>
+                          <CloseIcon size={12} />
+                          <span>Nicht bestanden</span>
+                        </>
+                      ) : (
+                        "Hinweis"
+                      )}
                     </span>
                     <strong
                       role={gradeOutcome !== null && !gradeOutcome.ok ? "alert" : "status"}
-                      style={{ fontSize: "0.9rem" }}
+                      style={{ fontSize: "13px" }}
                     >
                       {gradeBusy
                         ? "Lösung wird auf dem Server geprüft…"
                         : gradeOutcome?.statusBannerDe}
                     </strong>
                     {gradeOutcome !== null && gradeOutcome.ok ? (
-                      <span style={{ fontSize: "0.8rem", opacity: 0.75 }}>
+                      <span style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
                         ({gradeOutcome.durationMs} ms)
                       </span>
                     ) : null}
                   </div>
                   <button
                     type="button"
-                    class="oide-btn oide-btn--compact"
+                    class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon"
+                    aria-label="Prüfergebnis schließen"
                     onClick={() => setGradePanelOpen(false)}
                   >
-                    Schließen
+                    <CloseIcon size={14} />
                   </button>
                 </div>
 
                 {gradeOutcome !== null &&
                 !gradeOutcome.ok &&
                 gradeOutcome.detail !== undefined ? (
-                  <div class="oide-code" style={{ fontSize: "0.82rem", opacity: 0.9 }}>
+                  <div class="oide-code" style={{ fontSize: "12.5px", color: "var(--oide-fg-muted)" }}>
                     {gradeOutcome.detail}
                   </div>
                 ) : null}
@@ -1833,31 +2046,37 @@ function IdeApp() {
                               alignItems: "baseline",
                               gap: "8px",
                               flexWrap: "wrap",
-                              fontSize: "0.85rem",
+                              fontSize: "13px",
                             }}
                           >
                             <span
                               style={{
                                 display: "inline-flex",
                                 alignItems: "center",
+                                gap: "3px",
                                 padding: "1px 7px",
                                 borderRadius: "999px",
-                                fontSize: "0.75rem",
-                                fontWeight: 700,
-                                background: test.passed ? "#dcfce7" : "#fee2e2",
-                                color: test.passed ? "#166534" : "#991b1b",
+                                fontSize: "11.5px",
+                                fontWeight: 600,
+                                background: test.passed
+                                  ? "var(--oide-success-soft)"
+                                  : "var(--oide-danger-soft)",
+                                color: test.passed
+                                  ? "var(--oide-success)"
+                                  : "var(--oide-danger)",
                               }}
                             >
-                              {test.passed ? "✓ OK" : "✗ Fehler"}
+                              {test.passed ? <CheckIcon size={11} /> : <CloseIcon size={11} />}
+                              <span>{test.passed ? "OK" : "Fehler"}</span>
                             </span>
                             <span>{label}</span>
                             {!test.hidden && test.durationMs !== undefined ? (
-                              <span style={{ fontSize: "0.75rem", opacity: 0.7 }}>
+                              <span style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
                                 ({Math.round(test.durationMs)} ms)
                               </span>
                             ) : null}
                             {!test.hidden && test.message !== undefined ? (
-                              <span class="oide-code" style={{ fontSize: "0.8rem", opacity: 0.9 }}>
+                              <span class="oide-code" style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
                                 — {test.message}
                               </span>
                             ) : null}
@@ -1880,7 +2099,7 @@ function IdeApp() {
                       display: "flex",
                       flexDirection: "column",
                       gap: "2px",
-                      fontSize: "0.82rem",
+                      fontSize: "12.5px",
                     }}
                   >
                     {gradeOutcome.diagnostics.map((diag, idx) => (
@@ -1896,7 +2115,7 @@ function IdeApp() {
                 {gradeOutcome !== null &&
                 gradeOutcome.ok &&
                 gradeOutcome.counterexample !== undefined ? (
-                  <div class="oide-code" style={{ fontSize: "0.82rem" }}>
+                  <div class="oide-code" style={{ fontSize: "12.5px" }}>
                     Gegenbeispiel: {gradeOutcome.counterexample}
                   </div>
                 ) : null}
@@ -1905,54 +2124,75 @@ function IdeApp() {
           </>
         }
         bottomLeft={
-          <>
-            <span>
-              {principal !== null
-                ? `${principal.displayName} (${principal.schoolRole})`
-                : "Gastmodus"}
-            </span>
-            <label style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}>
-              <span class="oide-sr-only">Altersprofil</span>
-              <select
-                aria-label="Altersprofil"
-                value={profile}
-                onChange={(event) =>
-                  setProfile(event.currentTarget.value as UiProfileId)
-                }
-              >
-                {PROFILES.map((item) => (
-                  <option key={item.id} value={item.id}>
-                    {item.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}>
-              <span class="oide-sr-only">Farbschema</span>
-              <select
-                aria-label="Farbschema"
-                value={theme}
-                onChange={(event) => setTheme(event.currentTarget.value as ThemeId)}
-              >
-                {THEMES.map((item) => (
-                  <option key={item.id} value={item.id}>
-                    {item.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </>
+          <span
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              padding: "2px 8px",
+              borderRadius: "999px",
+              background: "var(--oide-surface-subtle)",
+              color: "var(--oide-fg)",
+              fontWeight: 500,
+              fontSize: "11.5px",
+            }}
+          >
+            {principal !== null
+              ? `${principal.displayName} (${principal.schoolRole})`
+              : "Gastmodus"}
+          </span>
         }
         bottomRight={
           <>
             <span>{saveIndicatorLabel(saveState)}</span>
-            {snapshotStatus !== null ? <span> · {snapshotStatus}</span> : null}
-            {beamerOptOut ? <span> · Beamer-Opt-Out aktiv</span> : null}
+            {snapshotStatus !== null ? (
+              <span class="oide-statusbar-secondary">· {snapshotStatus}</span>
+            ) : null}
+            {beamerOptOut ? (
+              <span class="oide-statusbar-secondary">· Beamer-Schutz</span>
+            ) : null}
           </>
         }
         onBugReportClick={() => setBugModalOpen(true)}
         onSharedWipeClick={handleSharedWipe}
       />
+
+      {practiceOpen ? (
+        <div
+          class="oide-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Üben (PRIMM & Parsons)"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setPracticeOpen(false);
+            }
+          }}
+        >
+          <div class="oide-modal" style={{ width: "min(720px, 100%)" }}>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: "8px",
+                paddingBottom: "8px",
+                borderBottom: "1px solid var(--oide-border)",
+              }}
+            >
+              <strong style={{ fontSize: "15px" }}>Üben (PRIMM &amp; Parsons)</strong>
+              <button
+                type="button"
+                class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon"
+                aria-label="Übungsfenster schließen"
+                onClick={() => setPracticeOpen(false)}
+              >
+                <CloseIcon size={16} />
+              </button>
+            </div>
+            {practiceInspectorTab.render()}
+          </div>
+        </div>
+      ) : null}
 
       <CodeSymbolBar
         keyboardInsetPx={viewport.keyboardInsetPx}

@@ -18,6 +18,13 @@ import {
   clampDpr,
   type CanvasLike,
 } from "@oide/stage/renderer";
+import {
+  DownloadIcon,
+  PlayIcon,
+  StepBackIcon,
+  StepForwardIcon,
+  StopIcon,
+} from "@oide/ui";
 import { BUILTIN_STAGE_DEMOS, type StageDemoId } from "./demos.js";
 import { PixelSpriteEditor } from "../stage-tools/PixelSpriteEditor.js";
 import { GridLevelEditor } from "../stage-tools/GridLevelEditor.js";
@@ -440,42 +447,43 @@ export function StageViewport({
         color: "var(--oide-fg)",
       }}
     >
-      {/* Stage Toolbar */}
+      {/* Stage Toolbar — Clean Horizontal-Scrollable Single Row */}
       <div
         role="toolbar"
         aria-label="Bühnen-Werkzeugleiste"
         style={{
           display: "flex",
-          flexWrap: "wrap",
+          flexWrap: "nowrap",
           alignItems: "center",
           gap: "6px",
-          padding: "8px 10px",
+          padding: "6px 10px",
           borderBottom: "1px solid var(--oide-border)",
           background: "var(--oide-surface-raised)",
+          overflowX: "auto",
+          minWidth: 0,
         }}
       >
         {useDemoMode ? (
           <>
-            <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "0.85rem" }}>
-              <span>Demo:</span>
-              <select
-                aria-label="Bühnen-Demo auswählen"
-                value={demoId}
-                onChange={(e) => {
-                  setCustomGridPackets(null);
-                  setActiveToolView("stage");
-                  setDemoId(e.currentTarget.value as ExtendedStageDemoId);
-                }}
-              >
-                {BUILTIN_STAGE_DEMOS.map((demo) => (
-                  <option key={demo.id} value={demo.id}>
-                    {demo.labelDe}
-                  </option>
-                ))}
-                <option value="sprite-2d">SpriteWorld: 2D-Orbit &amp; Kollision (Layer C)</option>
-                <option value="plot-demo">Plot: Okabe-Ito Multi-Series (Layer D)</option>
-              </select>
-            </label>
+            <select
+              aria-label="Bühnen-Demo auswählen"
+              class="oide-select"
+              style={{ height: "28px", fontSize: "12px", maxWidth: "180px" }}
+              value={demoId}
+              onChange={(e) => {
+                setCustomGridPackets(null);
+                setActiveToolView("stage");
+                setDemoId(e.currentTarget.value as ExtendedStageDemoId);
+              }}
+            >
+              {BUILTIN_STAGE_DEMOS.map((demo) => (
+                <option key={demo.id} value={demo.id}>
+                  {demo.labelDe}
+                </option>
+              ))}
+              <option value="sprite-2d">SpriteWorld: 2D-Orbit &amp; Kollision (Layer C)</option>
+              <option value="plot-demo">Plot: Okabe-Ito Multi-Series (Layer D)</option>
+            </select>
             <button
               type="button"
               class={`oide-btn oide-btn--compact${activeToolView === "stage" && customGridPackets === null && demoId === "sprite-2d" ? " oide-btn--primary" : ""}`}
@@ -529,7 +537,7 @@ export function StageViewport({
               aria-pressed={showGrid}
               onClick={() => setShowGrid((prev) => !prev)}
             >
-              Koordinatengitter
+              Gitter
             </button>
             <button
               type="button"
@@ -568,7 +576,8 @@ export function StageViewport({
             onClick={handleExportSvg}
             style={{ marginLeft: "auto" }}
           >
-            ⬇ SVG-Export
+            <DownloadIcon size={13} />
+            <span>SVG</span>
           </button>
         ) : null}
       </div>
@@ -621,13 +630,14 @@ export function StageViewport({
         aria-label="Zeitachsen-Steuerung"
         style={{
           display: activeToolView === "stage" ? "flex" : "none",
-          flexWrap: "wrap",
+          flexWrap: "nowrap",
           alignItems: "center",
-          gap: "8px",
-          padding: "8px 10px",
+          gap: "6px",
+          padding: "6px 10px",
           borderTop: "1px solid var(--oide-border)",
           background: "var(--oide-surface-raised)",
-          fontSize: "0.82rem",
+          fontSize: "12px",
+          overflowX: "auto",
         }}
       >
         <button
@@ -636,11 +646,12 @@ export function StageViewport({
           disabled={maxSeq === 0}
           onClick={handleTogglePlay}
         >
-          {isPlaying ? "⏸ Pause" : "▶ Abspielen"}
+          {isPlaying ? <StopIcon size={12} /> : <PlayIcon size={12} />}
+          <span>{isPlaying ? "Pause" : "Abspielen"}</span>
         </button>
         <button
           type="button"
-          class="oide-btn oide-btn--compact"
+          class="oide-btn oide-btn--compact oide-btn--icon"
           aria-label="Ein Schritt zurück"
           disabled={currentSeq <= 0}
           onClick={() => {
@@ -648,11 +659,11 @@ export function StageViewport({
             seekTo(currentSeq - 1);
           }}
         >
-          ◀
+          <StepBackIcon size={13} />
         </button>
         <button
           type="button"
-          class="oide-btn oide-btn--compact"
+          class="oide-btn oide-btn--compact oide-btn--icon"
           aria-label="Ein Schritt vor"
           disabled={currentSeq >= maxSeq}
           onClick={() => {
@@ -660,7 +671,7 @@ export function StageViewport({
             seekTo(currentSeq + 1);
           }}
         >
-          ▶
+          <StepForwardIcon size={13} />
         </button>
 
         <input
@@ -674,10 +685,10 @@ export function StageViewport({
             setIsPlaying(false);
             seekTo(Number(e.currentTarget.value));
           }}
-          style={{ flex: "1 1 140px" }}
+          style={{ flex: "1 1 100px", minWidth: "80px" }}
         />
 
-        <span class="oide-code" style={{ whiteSpace: "nowrap" }}>
+        <span class="oide-code" style={{ whiteSpace: "nowrap", color: "var(--oide-fg-muted)" }}>
           {currentSeq} / {maxSeq}
         </span>
 
@@ -687,12 +698,12 @@ export function StageViewport({
               padding: "2px 8px",
               borderRadius: "999px",
               background: "var(--oide-accent-soft)",
-              color: "var(--oide-fg)",
+              color: "var(--oide-accent)",
               fontWeight: 600,
               whiteSpace: "nowrap",
             }}
           >
-            Quellcode: {selectedAnchor.file}:{selectedAnchor.line}
+            {selectedAnchor.file}:{selectedAnchor.line}
           </span>
         ) : null}
       </div>
