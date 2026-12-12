@@ -1,0 +1,478 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { DatabaseManager, type SlowTxInfo } from "./database-manager.js";
+
+const SHA64_A = "a".repeat(64);
+const SHA64_B = "b".repeat(64);
+
+const EXPECTED_38_TABLES = [
+  // A. Infrastructure (3)
+  "server_secrets",
+  "blobs",
+  "attested_devices",
+  // B. Identity, Courses & Docks (8)
+  "schools",
+  "users",
+  "external_identities",
+  "courses",
+  "course_memberships",
+  "student_allowances",
+  "dock_platforms",
+  "dock_bindings",
+  // C. Sessions & Ephemera (2)
+  "sessions",
+  "ephemeral_tokens",
+  // D. Catalog, Assignments, Workspaces, DBs & Feedback (12)
+  "templates",
+  "template_revisions",
+  "assignments",
+  "assignment_briefings",
+  "workspaces",
+  "workspace_files",
+  "workspace_artifacts",
+  "shared_databases",
+  "database_statements",
+  "workspace_issues",
+  "workspace_issue_comments",
+  "workspace_assessments",
+  // E. Unified Exam Engine & Outbox (5)
+  "exams",
+  "exam_attempts",
+  "exam_exports",
+  "exam_events",
+  "lms_grade_outbox",
+  // F. Grader, Snapshots, Bug-Loop & Agent-API 2.0 (8)
+  "grader_jobs",
+  "verification_runs",
+  "snapshots",
+  "bug_clusters",
+  "bug_reports",
+  "agent_keys",
+  "agent_acks",
+  "agent_audit_log",
+].sort();
+
+const EXPECTED_8_TRIGGERS = [
+  "trg_wf_after_insert",
+  "trg_wf_after_update",
+  "trg_wf_after_delete",
+  "trg_ws_after_delete",
+  "trg_exams_protect_klausur_delete",
+  "trg_exam_attempts_protect_klausur_delete",
+  "trg_workspaces_protect_klausur_delete",
+  "trg_block_quarantine_agent_approval",
+].sort();
+
+describe("DatabaseManager & 001_init.sql", () => {
+  const tempDirs: string[] = [];
+  const managers: DatabaseManager[] = [];
+
+  function createDb(
+    extra?: Partial<{
+      slowTxThresholdMs: number;
+      onSlowTx: (info: SlowTxInfo) => void;
+    }>,
+  ): DatabaseManager {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "oide-db-test-"));
+    tempDirs.push(dir);
+    const dbManager = new DatabaseManager({
+      dbPath: path.join(dir, "onlineide.db"),
+      ...extra,
+    });
+    managers.push(dbManager);
+    return dbManager;
+  }
+
+  afterEach(() => {
+    while (managers.length > 0) {
+      managers.pop()?.close();
+    }
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir !== undefined) {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("applies 001_init.sql idempotently with exactly 38 application tables, 8 triggers, and clean FK check", () => {
+    const dbm = createDb();
+    const first = dbm.migrate();
+    expect(first.applied).toEqual(["001_init.sql"]);
+    expect(first.alreadyApplied).toEqual([]);
+
+    const second = dbm.migrate();
+    expect(second.applied).toEqual([]);
+    expect(second.alreadyApplied).toEqual(["001_init.sql"]);
+
+    const tables = dbm.read((db) => {
+      return db
+        .prepare(
+          `SELECT name FROM sqlite_master
+            WHERE type = 'table'
+              AND name NOT LIKE 'sqlite_%'
+            ORDER BY name ASC`,
+        )
+        .all() as Array<{ name: string }>;
+    });
+
+    const tableNames = tables.map((t) => t.name);
+    expect(tableNames).toContain("schema_migrations");
+    const appTables = tableNames.filter((n) => n !== "schema_migrations");
+    expect(appTables).toHaveLength(38);
+    expect(appTables).toEqual(EXPECTED_38_TABLES);
+
+    const triggers = dbm.read((db) => {
+      return db
+        .prepare(
+          `SELECT name FROM sqlite_master
+            WHERE type = 'trigger'
+            ORDER BY name ASC`,
+        )
+        .all() as Array<{ name: string }>;
+    });
+    expect(triggers.map((t) => t.name)).toEqual(EXPECTED_8_TRIGGERS);
+
+    const fkViolations = dbm.read((db) =>
+      db.prepare("PRAGMA foreign_key_check").all(),
+    );
+    expect(fkViolations).toEqual([]);
+  });
+
+  it("enforces STRICT types, JSON CHECK constraints, and readDb query_only", () => {
+    const dbm = createDb();
+    dbm.migrate();
+
+    // STRICT rejects non-integer value for INTEGER column.
+    expect(() =>
+      dbm.writeTx((db) => {
+        db.prepare(
+          `INSERT INTO attested_devices (key_id, school_id, public_key_pem, aaguid)
+           VALUES ('key-1', 'not-an-int', 'pem', 'aaguid')`,
+        ).run();
+      }),
+    ).toThrow();
+
+    // CHECK(json_valid(...)) rejects invalid JSON.
+    expect(() =>
+      dbm.writeTx((db) => {
+        db.prepare(
+          `INSERT INTO schools (slug, name, settings_json)
+           VALUES ('s1', 'School 1', '{invalid-json')`,
+        ).run();
+      }),
+    ).toThrow();
+
+    // readDb rejects writes because of readOnly + PRAGMA query_only = ON.
+    expect(() =>
+      dbm.read((db) => {
+        db.prepare("INSERT INTO schools (slug, name) VALUES ('ro', 'RO')").run();
+      }),
+    ).toThrow();
+  });
+
+  it("supports writeTx rollback on throw, read-your-own-writes inside writeTx, and slowTx hook", () => {
+    const slowEvents: SlowTxInfo[] = [];
+    const dbm = createDb({
+      slowTxThresholdMs: 0,
+      onSlowTx: (info) => slowEvents.push(info),
+    });
+    dbm.migrate();
+
+    // Read-your-own-writes inside writeTx.
+    dbm.writeTx((db) => {
+      db.prepare("INSERT INTO schools (slug, name) VALUES ('ryow', 'RYOW')").run();
+      const row = dbm.read((rdb) =>
+        rdb.prepare("SELECT slug FROM schools WHERE slug = 'ryow'").get(),
+      ) as { slug: string } | undefined;
+      expect(row?.slug).toBe("ryow");
+    }, "test:ryow");
+
+    expect(slowEvents.some((e) => e.label === "test:ryow")).toBe(true);
+
+    // Rollback on throw.
+    expect(() =>
+      dbm.writeTx((db) => {
+        db.prepare(
+          "INSERT INTO schools (slug, name) VALUES ('rollback-me', 'RB')",
+        ).run();
+        throw new Error("boom");
+      }, "test:rollback"),
+    ).toThrow("boom");
+
+    const afterRollback = dbm.read((db) =>
+      db.prepare("SELECT slug FROM schools WHERE slug = 'rollback-me'").get(),
+    );
+    expect(afterRollback).toBeUndefined();
+  });
+
+  it("maintains workspace bytes_cached, dirty_seq, dirty_since and git_trash via triggers", () => {
+    const dbm = createDb();
+    dbm.migrate();
+
+    const wsId = dbm.writeTx((db) => {
+      const schoolId = Number(
+        db
+          .prepare("INSERT INTO schools (slug, name) VALUES ('s1', 'School')")
+          .run().lastInsertRowid,
+      );
+      const userId = Number(
+        db
+          .prepare(
+            "INSERT INTO users (school_id, username) VALUES (?, 'alice')",
+          )
+          .run(schoolId).lastInsertRowid,
+      );
+      return Number(
+        db
+          .prepare(
+            "INSERT INTO workspaces (owner_id, kind, name) VALUES (?, 'java', 'WS')",
+          )
+          .run(userId).lastInsertRowid,
+      );
+    });
+
+    const fileId = dbm.writeTx((db) => {
+      return Number(
+        db
+          .prepare(
+            `INSERT INTO workspace_files
+               (workspace_id, path, name, content_text, content_sha256, size_bytes)
+             VALUES (?, 'Main.java', 'Main.java', 'class Main {}', ?, 13)`,
+          )
+          .run(wsId, SHA64_A).lastInsertRowid,
+      );
+    });
+
+    let ws = dbm.read((db) =>
+      db
+        .prepare(
+          "SELECT bytes_cached, dirty_seq, dirty_since FROM workspaces WHERE id = ?",
+        )
+        .get(wsId),
+    ) as { bytes_cached: number; dirty_seq: number; dirty_since: string | null };
+
+    expect(ws.bytes_cached).toBe(13);
+    expect(ws.dirty_seq).toBe(1);
+    expect(ws.dirty_since).not.toBeNull();
+
+    // Update file size and content_sha256.
+    dbm.writeTx((db) => {
+      db.prepare(
+        `UPDATE workspace_files
+            SET content_text = 'class Main { int x; }',
+                content_sha256 = ?,
+                size_bytes = 21
+          WHERE id = ?`,
+      ).run(SHA64_B, fileId);
+    });
+
+    ws = dbm.read((db) =>
+      db
+        .prepare("SELECT bytes_cached, dirty_seq FROM workspaces WHERE id = ?")
+        .get(wsId),
+    ) as { bytes_cached: number; dirty_seq: number; dirty_since: string | null };
+    expect(ws.bytes_cached).toBe(21);
+    expect(ws.dirty_seq).toBe(2);
+
+    // Delete file -> bytes_cached returns to 0, dirty_seq increments.
+    dbm.writeTx((db) => {
+      db.prepare("DELETE FROM workspace_files WHERE id = ?").run(fileId);
+    });
+
+    ws = dbm.read((db) =>
+      db
+        .prepare("SELECT bytes_cached, dirty_seq FROM workspaces WHERE id = ?")
+        .get(wsId),
+    ) as { bytes_cached: number; dirty_seq: number; dirty_since: string | null };
+    expect(ws.bytes_cached).toBe(0);
+    expect(ws.dirty_seq).toBe(3);
+
+    // Delete workspace -> creates git_trash token in ephemeral_tokens.
+    dbm.writeTx((db) => {
+      db.prepare("DELETE FROM workspaces WHERE id = ?").run(wsId);
+    });
+
+    const trashToken = dbm.read((db) =>
+      db
+        .prepare(
+          "SELECT token_key, purpose, payload_json FROM ephemeral_tokens WHERE token_key = ?",
+        )
+        .get(`git_trash:${wsId}`),
+    ) as { token_key: string; purpose: string; payload_json: string } | undefined;
+
+    expect(trashToken).toBeDefined();
+    expect(trashToken?.purpose).toBe("git_trash");
+    expect(JSON.parse(trashToken?.payload_json ?? "{}")).toEqual({
+      workspaceId: wsId,
+    });
+  });
+
+  it("enforces all 3 hard Klausur delete guards until confirmed archive_zip export exists", () => {
+    const dbm = createDb();
+    dbm.migrate();
+
+    const ids = dbm.writeTx((db) => {
+      const schoolId = Number(
+        db
+          .prepare("INSERT INTO schools (slug, name) VALUES ('s-k', 'Gymnasium')")
+          .run().lastInsertRowid,
+      );
+      const userId = Number(
+        db
+          .prepare("INSERT INTO users (school_id, username) VALUES (?, 's1')")
+          .run(schoolId).lastInsertRowid,
+      );
+      const courseId = Number(
+        db
+          .prepare(
+            "INSERT INTO courses (school_id, slug, title, school_year) VALUES (?, 'q1', 'Q1', '2026/27')",
+          )
+          .run(schoolId).lastInsertRowid,
+      );
+      const examId = Number(
+        db
+          .prepare(
+            `INSERT INTO exams (school_id, course_id, title, kind, exam_mode, duration_minutes)
+             VALUES (?, ?, 'Klausur 1', 'java', 'klausur', 90)`,
+          )
+          .run(schoolId, courseId).lastInsertRowid,
+      );
+      const attemptId = Number(
+        db
+          .prepare(
+            `INSERT INTO exam_attempts (exam_id, user_id, state)
+             VALUES (?, ?, 'writing')`,
+          )
+          .run(examId, userId).lastInsertRowid,
+      );
+      const wsId = Number(
+        db
+          .prepare(
+            `INSERT INTO workspaces (owner_id, course_id, exam_attempt_id, kind, name, origin_source)
+             VALUES (?, ?, ?, 'java', 'Exam WS', 'exam')`,
+          )
+          .run(userId, courseId, attemptId).lastInsertRowid,
+      );
+      db.prepare("UPDATE exam_attempts SET workspace_id = ? WHERE id = ?").run(
+        wsId,
+        attemptId,
+      );
+      db.prepare(
+        `INSERT INTO blobs (sha256, size_bytes, uncompressed_bytes, mime_type)
+         VALUES (?, 100, 100, 'application/zip')`,
+      ).run(SHA64_A);
+      // Unconfirmed archive_zip MUST NOT unlock deletion!
+      const exportId = Number(
+        db
+          .prepare(
+            `INSERT INTO exam_exports
+               (exam_id, export_kind, blob_sha256, manifest_sha256, signature_ed25519, attempt_count, confirmed_at)
+             VALUES (?, 'archive_zip', ?, ?, 'sig', 1, NULL)`,
+          )
+          .run(examId, SHA64_A, SHA64_B).lastInsertRowid,
+      );
+      return { examId, attemptId, wsId, exportId };
+    });
+
+    // 1. Deleting Klausur exam is blocked.
+    expect(() =>
+      dbm.writeTx((db) => {
+        db.prepare("DELETE FROM exams WHERE id = ?").run(ids.examId);
+      }),
+    ).toThrow("KLAUSUR_DELETE_BLOCKED_WITHOUT_CONFIRMED_ARCHIVE_EXPORT");
+
+    // 2. Deleting non-waiting Klausur attempt is blocked.
+    expect(() =>
+      dbm.writeTx((db) => {
+        db.prepare("DELETE FROM exam_attempts WHERE id = ?").run(ids.attemptId);
+      }),
+    ).toThrow("KLAUSUR_ATTEMPT_DELETE_BLOCKED_WITHOUT_CONFIRMED_ARCHIVE_EXPORT");
+
+    // 3. Deleting Klausur workspace is blocked.
+    expect(() =>
+      dbm.writeTx((db) => {
+        db.prepare("DELETE FROM workspaces WHERE id = ?").run(ids.wsId);
+      }),
+    ).toThrow("KLAUSUR_WORKSPACE_DELETE_BLOCKED_WITHOUT_CONFIRMED_ARCHIVE_EXPORT");
+
+    // Confirm the archive_zip export -> all 3 deletions now succeed!
+    dbm.writeTx((db) => {
+      db.prepare(
+        "UPDATE exam_exports SET confirmed_at = '2026-12-12T10:00:00.000Z' WHERE id = ?",
+      ).run(ids.exportId);
+    });
+
+    dbm.writeTx((db) => {
+      db.prepare("DELETE FROM workspaces WHERE id = ?").run(ids.wsId);
+      db.prepare("DELETE FROM exam_attempts WHERE id = ?").run(ids.attemptId);
+      db.prepare("DELETE FROM exams WHERE id = ?").run(ids.examId);
+    });
+
+    const remaining = dbm.read((db) =>
+      db.prepare("SELECT id FROM exams WHERE id = ?").get(ids.examId),
+    );
+    expect(remaining).toBeUndefined();
+  });
+
+  it("enforces hard exam-quarantine guard on bug_clusters.agent_approved", () => {
+    const dbm = createDb();
+    dbm.migrate();
+
+    const { clusterId, reportId } = dbm.writeTx((db) => {
+      db.prepare(
+        `INSERT INTO blobs (sha256, size_bytes, uncompressed_bytes, mime_type)
+         VALUES (?, 42, 42, 'application/json')`,
+      ).run(SHA64_A);
+      const cid = Number(
+        db
+          .prepare(
+            `INSERT INTO bug_clusters
+               (fingerprint_hash, fingerprint_kind, module_kind, title, first_seen_build_sha, last_seen_build_sha)
+             VALUES (?, 'ice', 'java', 'ICE in parser', 'deadbeef', 'deadbeef')`,
+          )
+          .run(SHA64_B).lastInsertRowid,
+      );
+      const rid = Number(
+        db
+          .prepare(
+            `INSERT INTO bug_reports
+               (public_id, cluster_id, category, module_kind, quarantine_state, app_build_sha,
+                env_summary_json, bundle_blob_sha256, bundle_uncompressed_bytes, code_attached)
+             VALUES ('BR-2026-0001', ?, 'auto_ice', 'java', 'exam_quarantine', 'deadbeef',
+                     '{}', ?, 42, 1)`,
+          )
+          .run(cid, SHA64_A).lastInsertRowid,
+      );
+      return { clusterId: cid, reportId: rid };
+    });
+
+    // Approving cluster while any report is in exam_quarantine MUST abort.
+    expect(() =>
+      dbm.writeTx((db) => {
+        db.prepare(
+          "UPDATE bug_clusters SET agent_approved = 1 WHERE id = ?",
+        ).run(clusterId);
+      }),
+    ).toThrow("CANNOT_APPROVE_CLUSTER_WITH_EXAM_QUARANTINE_REPORTS");
+
+    // Release report from quarantine -> approval now succeeds.
+    dbm.writeTx((db) => {
+      db.prepare(
+        "UPDATE bug_reports SET quarantine_state = 'released' WHERE id = ?",
+      ).run(reportId);
+      db.prepare(
+        "UPDATE bug_clusters SET agent_approved = 1 WHERE id = ?",
+      ).run(clusterId);
+    });
+
+    const approved = dbm.read((db) =>
+      db
+        .prepare("SELECT agent_approved FROM bug_clusters WHERE id = ?")
+        .get(clusterId),
+    ) as { agent_approved: number };
+    expect(approved.agent_approved).toBe(1);
+  });
+});
