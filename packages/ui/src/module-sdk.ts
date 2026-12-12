@@ -1,10 +1,14 @@
 import type { ComponentChildren } from "preact";
 import type { ModuleKind, TargetRefV1 } from "@oide/contracts";
 
+export type WorkbenchToolbarPriority = "primary" | "secondary" | "overflow";
+
 export interface WorkbenchToolbarAction {
   readonly id: string;
   readonly labelDe: string;
   readonly ariaLabel?: string;
+  readonly icon?: ComponentChildren;
+  readonly priority?: WorkbenchToolbarPriority;
   readonly variant?: "default" | "primary" | "danger";
   readonly disabled?: boolean;
   readonly pressed?: boolean;

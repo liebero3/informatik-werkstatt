@@ -4,6 +4,7 @@ export * from "./module-sdk.js";
 export * from "./editor/locked-regions.js";
 export * from "./editor/smart-quotes.js";
 export * from "./editor/CodeEditorCm6.js";
+export * from "./components/Icons.js";
 export * from "./components/SafeMarkdown.js";
 export * from "./components/SplitHandle.js";
 export * from "./components/DiagramViewport.js";

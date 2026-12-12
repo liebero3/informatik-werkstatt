@@ -1,12 +1,113 @@
 import type { ComponentChildren } from "preact";
-import { useCallback, useState } from "preact/hooks";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import type { ThemeId } from "@oide/contracts";
 import type { WorkbenchModule, WorkbenchToolbarAction } from "../module-sdk.js";
 import type { EffectiveUiConfig } from "../profiles.js";
+import {
+  BugIcon,
+  CheckIcon,
+  CloseIcon,
+  CompressIcon,
+  ExpandIcon,
+  MenuIcon,
+  MoreHorizontalIcon,
+  PlayIcon,
+  TrashIcon,
+} from "./Icons.js";
 import { SplitHandle } from "./SplitHandle.js";
 
 export type FullscreenSlot = "none" | "primary" | "stage";
 export type CompactActiveTab = "primary" | "stage";
+
+export interface PartitionedTopBarActions {
+  readonly inline: readonly WorkbenchToolbarAction[];
+  readonly overflow: readonly WorkbenchToolbarAction[];
+}
+
+/**
+ * Pure helper that partitions TopBar actions into inline buttons and `⋯` overflow menu items.
+ *
+ * - On compact viewports (`< 840px`): keeps at most 1 primary action (`variant === "primary"`)
+ *   plus the `shared-wipe` danger button inline, moving all other actions into `overflow`.
+ * - On wide viewports (`>= 840px`): keeps up to `maxInline` non-overflow actions inline
+ *   (prioritizing primary actions and `shared-wipe`), moving explicit `priority === "overflow"`
+ *   and excess actions into `overflow`.
+ */
+export function partitionTopBarActions(
+  actions: readonly WorkbenchToolbarAction[],
+  isCompact: boolean,
+  maxInline: number,
+): PartitionedTopBarActions {
+  const limit = Math.max(0, Math.floor(maxInline));
+  const inline: WorkbenchToolbarAction[] = [];
+  const overflow: WorkbenchToolbarAction[] = [];
+
+  if (isCompact) {
+    let primaryPicked = false;
+    for (const action of actions) {
+      if (action.priority === "overflow") {
+        overflow.push(action);
+        continue;
+      }
+      if (action.id === "shared-wipe") {
+        inline.push(action);
+        continue;
+      }
+      if (!primaryPicked && action.variant === "primary" && limit > 0) {
+        inline.push(action);
+        primaryPicked = true;
+        continue;
+      }
+      overflow.push(action);
+    }
+    return { inline, overflow };
+  }
+
+  const candidates: WorkbenchToolbarAction[] = [];
+  const forcedOverflow: WorkbenchToolbarAction[] = [];
+  for (const action of actions) {
+    if (action.priority === "overflow") {
+      forcedOverflow.push(action);
+    } else {
+      candidates.push(action);
+    }
+  }
+
+  if (candidates.length <= limit) {
+    return { inline: candidates, overflow: forcedOverflow };
+  }
+
+  // Pick high-priority actions first without exceeding `limit`, preserving original order.
+  const selectedIndices = new Set<number>();
+  for (let i = 0; i < candidates.length && selectedIndices.size < limit; i++) {
+    const action = candidates[i]!;
+    if (
+      action.variant === "primary" ||
+      action.priority === "primary" ||
+      action.id === "shared-wipe"
+    ) {
+      selectedIndices.add(i);
+    }
+  }
+  for (let i = 0; i < candidates.length && selectedIndices.size < limit; i++) {
+    if (!selectedIndices.has(i)) {
+      selectedIndices.add(i);
+    }
+  }
+
+  for (let i = 0; i < candidates.length; i++) {
+    if (selectedIndices.has(i)) {
+      inline.push(candidates[i]!);
+    } else {
+      overflow.push(candidates[i]!);
+    }
+  }
+  for (const action of forcedOverflow) {
+    overflow.push(action);
+  }
+
+  return { inline, overflow };
+}
 
 export interface WorkbenchShellProps {
   readonly config: EffectiveUiConfig;
@@ -14,6 +115,8 @@ export interface WorkbenchShellProps {
   readonly module: WorkbenchModule;
   readonly activeFilePath?: string;
   readonly topBarActions?: readonly WorkbenchToolbarAction[];
+  readonly overflowMenuFooter?: ComponentChildren;
+  readonly hideCompactTabs?: boolean;
   readonly drawerContent?: ComponentChildren;
   readonly bottomLeft?: ComponentChildren;
   readonly bottomRight?: ComponentChildren;
@@ -22,13 +125,39 @@ export interface WorkbenchShellProps {
   readonly onSharedWipeClick?: () => void;
 }
 
+function useCompactViewport(): boolean {
+  const [isCompact, setIsCompact] = useState<boolean>(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return false;
+    }
+    return window.matchMedia("(max-width: 839px)").matches;
+  });
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mq = window.matchMedia("(max-width: 839px)");
+    const handleChange = (event: MediaQueryListEvent) => {
+      setIsCompact(event.matches);
+    };
+    setIsCompact(mq.matches);
+    mq.addEventListener("change", handleChange);
+    return () => {
+      mq.removeEventListener("change", handleChange);
+    };
+  }, []);
+
+  return isCompact;
+}
+
 /**
  * Unified 5-Zone Workbench Shell (Zone A TopBar, Zone B Left Rail/Drawer,
  * Zone C PrimaryWorkspace, Zone D Stage & Inspector, Zone E BottomTray).
  *
  * Guarantees:
  * - Zero DOM reparenting on fullscreen (`data-fullscreen="stage" | "primary"` via CSS `position: fixed`).
- * - Strict TopBar item budget enforcement per `EffectiveUiConfig.topBarMaxItems`.
+ * - Strict TopBar item budget enforcement per `EffectiveUiConfig.topBarMaxItems` with responsive `⋯` OverflowMenu.
  * - Compact `< 840px` tab switching via CSS `visibility: hidden; pointer-events: none` (never `display: none`).
  * - Pointer-capture `<SplitHandle>` with `data-dragging="true"` iframe shield.
  */
@@ -38,6 +167,8 @@ export function WorkbenchShell({
   module,
   activeFilePath = "Main.java",
   topBarActions,
+  overflowMenuFooter,
+  hideCompactTabs = false,
   drawerContent,
   bottomLeft,
   bottomRight,
@@ -51,47 +182,73 @@ export function WorkbenchShell({
   const [draggingSplit, setDraggingSplit] = useState(false);
   const [fullscreen, setFullscreen] = useState<FullscreenSlot>("none");
   const [compactTab, setCompactTab] = useState<CompactActiveTab>("primary");
+  const [overflowOpen, setOverflowOpen] = useState(false);
   const [activeInspectorId, setActiveInspectorId] = useState<string>(
     module.InspectorTabs[0]?.id ?? "",
   );
+  const menuAnchorRef = useRef<HTMLDivElement | null>(null);
+  const isCompact = useCompactViewport();
 
   const toggleFullscreen = useCallback((slot: "primary" | "stage") => {
     setFullscreen((prev) => (prev === slot ? "none" : slot));
   }, []);
 
-  // Assemble TopBar actions and enforce the profile's hard TopBar item budget.
-  const combinedActions: WorkbenchToolbarAction[] = [];
-  if (drawerContent !== undefined) {
-    combinedActions.push({
-      id: "toggle-drawer",
-      labelDe: drawerOpen ? "☰ Schließen" : "☰ Aufgabe",
-      ariaLabel: "Seitenleiste umschalten",
-      pressed: drawerOpen,
-      onClick: () => setDrawerOpen((prev) => !prev),
-    });
-  }
+  // Close overflow menu on Escape or outside pointerdown.
+  useEffect(() => {
+    if (!overflowOpen || typeof document === "undefined") {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setOverflowOpen(false);
+      }
+    };
+    const handlePointerDown = (event: PointerEvent) => {
+      const anchor = menuAnchorRef.current;
+      if (anchor !== null && event.target instanceof Node && !anchor.contains(event.target)) {
+        setOverflowOpen(false);
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    document.addEventListener("pointerdown", handlePointerDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+      document.removeEventListener("pointerdown", handlePointerDown);
+    };
+  }, [overflowOpen]);
+
+  // Assemble right-side TopBar actions (drawer toggle lives cleanly in the left group).
+  const rightActions: WorkbenchToolbarAction[] = [];
   if (module.toolbarActions !== undefined) {
     for (const action of module.toolbarActions) {
-      combinedActions.push(action);
+      rightActions.push(action);
     }
   }
   if (topBarActions !== undefined) {
     for (const action of topBarActions) {
-      combinedActions.push(action);
+      rightActions.push(action);
     }
   }
   if (config.showSharedWipeButton && onSharedWipeClick !== undefined) {
-    combinedActions.push({
+    rightActions.push({
       id: "shared-wipe",
       labelDe: "iPad leeren",
+      icon: <TrashIcon size={15} />,
       variant: "danger",
+      priority: "primary",
       onClick: onSharedWipeClick,
     });
   }
 
-  // Reserve 1 slot for the title/module identity, enforce topBarMaxItems ceiling.
-  const maxActionButtons = Math.max(1, config.topBarMaxItems - 1);
-  const budgetedActions = combinedActions.slice(0, maxActionButtons);
+  // Reserve 1 slot for the title/drawer identity, enforce topBarMaxItems ceiling.
+  const maxInlineButtons = Math.max(1, config.topBarMaxItems - 1);
+  const { inline: inlineActions, overflow: overflowActions } = partitionTopBarActions(
+    rightActions,
+    isCompact,
+    maxInlineButtons,
+  );
+  const hasOverflowFooter = overflowMenuFooter !== undefined && overflowMenuFooter !== null;
+  const showOverflowTrigger = overflowActions.length > 0 || hasOverflowFooter;
 
   const activeInspector =
     module.InspectorTabs.find((tab) => tab.id === activeInspectorId) ??
@@ -115,31 +272,116 @@ export function WorkbenchShell({
     >
       {/* ZONE A: TopBar */}
       <header class="oide-zone-a" aria-label="Werkzeugleiste">
-        <div class="oide-topbar-group">
-          <span class="oide-topbar-title">{module.title}</span>
-        </div>
-        <div class="oide-topbar-group" role="toolbar" aria-label="Hauptaktionen">
-          {budgetedActions.map((action) => {
-            const variantClass =
-              action.variant === "primary"
-                ? " oide-btn--primary"
-                : action.variant === "danger"
-                  ? " oide-btn--danger"
-                  : "";
-            return (
+        <div class="oide-topbar-inner">
+          <div class="oide-topbar-group oide-topbar-left">
+            {drawerContent !== undefined && (
               <button
-                key={action.id}
                 type="button"
-                class={`oide-btn${variantClass}`}
-                aria-label={action.ariaLabel ?? action.labelDe}
-                aria-pressed={action.pressed}
-                disabled={action.disabled}
-                onClick={action.onClick}
+                class="oide-btn oide-btn--ghost"
+                aria-label="Seitenleiste umschalten"
+                aria-pressed={drawerOpen}
+                onClick={() => setDrawerOpen((prev) => !prev)}
               >
-                {action.labelDe}
+                {drawerOpen ? <CloseIcon size={16} /> : <MenuIcon size={16} />}
+                <span class="oide-topbar-drawer-label">
+                  {drawerOpen ? "Schließen" : "Aufgabe"}
+                </span>
               </button>
-            );
-          })}
+            )}
+            <span class="oide-topbar-title">{module.title}</span>
+          </div>
+
+          <div
+            class="oide-topbar-group oide-topbar-right"
+            role="toolbar"
+            aria-label="Hauptaktionen"
+          >
+            {inlineActions.map((action) => {
+              const variantClass =
+                action.variant === "primary"
+                  ? " oide-btn--primary"
+                  : action.variant === "danger"
+                    ? " oide-btn--danger"
+                    : "";
+              const renderedIcon =
+                action.icon !== undefined
+                  ? action.icon
+                  : action.variant === "primary"
+                    ? <PlayIcon size={14} />
+                    : null;
+              return (
+                <button
+                  key={action.id}
+                  type="button"
+                  class={`oide-btn${variantClass}`}
+                  aria-label={action.ariaLabel ?? action.labelDe}
+                  aria-pressed={action.pressed}
+                  disabled={action.disabled}
+                  onClick={action.onClick}
+                >
+                  {renderedIcon}
+                  <span>{action.labelDe}</span>
+                </button>
+              );
+            })}
+
+            {showOverflowTrigger && (
+              <div class="oide-menu-anchor" ref={menuAnchorRef}>
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--ghost oide-btn--icon"
+                  aria-label="Weitere Aktionen"
+                  aria-haspopup="menu"
+                  aria-expanded={overflowOpen}
+                  onClick={() => setOverflowOpen((prev) => !prev)}
+                >
+                  <MoreHorizontalIcon size={16} />
+                </button>
+
+                {overflowOpen && (
+                  <div class="oide-menu-popover" role="menu" aria-label="Weitere Aktionen">
+                    {overflowActions.map((action) => {
+                      const dangerClass =
+                        action.variant === "danger" ? " oide-menu-item--danger" : "";
+                      return (
+                        <button
+                          key={action.id}
+                          type="button"
+                          role="menuitem"
+                          class={`oide-menu-item${dangerClass}`}
+                          aria-label={action.ariaLabel ?? action.labelDe}
+                          aria-pressed={action.pressed}
+                          disabled={action.disabled}
+                          onClick={() => {
+                            setOverflowOpen(false);
+                            action.onClick();
+                          }}
+                        >
+                          {action.icon !== undefined && (
+                            <span class="oide-menu-item-icon">{action.icon}</span>
+                          )}
+                          <span class="oide-menu-item-label">{action.labelDe}</span>
+                          {action.pressed === true && (
+                            <span class="oide-menu-item-check">
+                              <CheckIcon size={14} />
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+
+                    {overflowActions.length > 0 && hasOverflowFooter && (
+                      <div class="oide-menu-divider" role="separator" />
+                    )}
+
+                    {hasOverflowFooter && (
+                      <div class="oide-menu-footer">{overflowMenuFooter}</div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </header>
 
@@ -148,27 +390,31 @@ export function WorkbenchShell({
         <div class="oide-top-banner">{topBanner}</div>
       )}
 
-      {/* Compact (< 840px) Tab Switcher */}
-      <div class="oide-compact-tabs" role="tablist" aria-label="Ansicht wechseln">
-        <button
-          type="button"
-          role="tab"
-          class="oide-tab"
-          aria-selected={compactTab === "primary"}
-          onClick={() => setCompactTab("primary")}
-        >
-          Editor
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="oide-tab"
-          aria-selected={compactTab === "stage"}
-          onClick={() => setCompactTab("stage")}
-        >
-          Bühne &amp; Ausgabe
-        </button>
-      </div>
+      {/* Compact (< 840px) Apple-Style Segmented Tab Switcher */}
+      {!hideCompactTabs && (
+        <div class="oide-compact-tabs">
+          <div class="oide-segmented" role="tablist" aria-label="Ansicht wechseln">
+            <button
+              type="button"
+              role="tab"
+              class="oide-tab"
+              aria-selected={compactTab === "primary"}
+              onClick={() => setCompactTab("primary")}
+            >
+              Editor
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="oide-tab"
+              aria-selected={compactTab === "stage"}
+              onClick={() => setCompactTab("stage")}
+            >
+              Bühne &amp; Ausgabe
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Main Body: Zone B + Zone C + SplitHandle + Zone D */}
       <div class="oide-shell-body">
@@ -179,7 +425,7 @@ export function WorkbenchShell({
           data-open={drawerOpen ? "true" : "false"}
         >
           <div class="oide-pane-header">
-            <strong>Aufgabe &amp; Dateien</strong>
+            <span class="oide-pane-title">Aufgabe &amp; Dateien</span>
             <div class="oide-topbar-group">
               {config.pinnableDrawer && (
                 <button
@@ -193,11 +439,11 @@ export function WorkbenchShell({
               )}
               <button
                 type="button"
-                class="oide-btn oide-btn--compact"
+                class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon"
                 aria-label="Leiste schließen"
                 onClick={() => setDrawerOpen(false)}
               >
-                ✕
+                <CloseIcon size={15} />
               </button>
             </div>
           </div>
@@ -209,10 +455,12 @@ export function WorkbenchShell({
           {/* ZONE C: PrimaryWorkspace */}
           <section class="oide-zone-c" aria-label="Arbeitsbereich">
             <div class="oide-pane-header">
-              <span>{config.showFileTabs ? activeFilePath : module.title}</span>
+              <span class="oide-pane-title">
+                {config.showFileTabs ? activeFilePath : module.title}
+              </span>
               <button
                 type="button"
-                class="oide-btn oide-btn--compact"
+                class="oide-btn oide-btn--ghost oide-btn--compact"
                 aria-label={
                   fullscreen === "primary"
                     ? "Vollbild beenden"
@@ -221,7 +469,14 @@ export function WorkbenchShell({
                 aria-pressed={fullscreen === "primary"}
                 onClick={() => toggleFullscreen("primary")}
               >
-                {fullscreen === "primary" ? "⤢ Verkleinern" : "⤢ Vollbild"}
+                {fullscreen === "primary" ? (
+                  <CompressIcon size={14} />
+                ) : (
+                  <ExpandIcon size={14} />
+                )}
+                <span class="oide-fullscreen-label">
+                  {fullscreen === "primary" ? "Beenden" : "Vollbild"}
+                </span>
               </button>
             </div>
             <div class="oide-pane-content">{module.PrimaryView(primaryViewProps)}</div>
@@ -255,7 +510,7 @@ export function WorkbenchShell({
               </div>
               <button
                 type="button"
-                class="oide-btn oide-btn--compact"
+                class="oide-btn oide-btn--ghost oide-btn--compact"
                 aria-label={
                   fullscreen === "stage"
                     ? "Vollbild beenden"
@@ -264,7 +519,14 @@ export function WorkbenchShell({
                 aria-pressed={fullscreen === "stage"}
                 onClick={() => toggleFullscreen("stage")}
               >
-                {fullscreen === "stage" ? "⤢ Verkleinern" : "⤢ Vollbild"}
+                {fullscreen === "stage" ? (
+                  <CompressIcon size={14} />
+                ) : (
+                  <ExpandIcon size={14} />
+                )}
+                <span class="oide-fullscreen-label">
+                  {fullscreen === "stage" ? "Beenden" : "Vollbild"}
+                </span>
               </button>
             </div>
             <div class="oide-pane-content" role="tabpanel">
@@ -276,16 +538,18 @@ export function WorkbenchShell({
 
       {/* ZONE E: BottomTray & StatusStrip */}
       <footer class="oide-zone-e" aria-label="Statusleiste">
-        <div class="oide-topbar-group">{bottomLeft}</div>
-        <div class="oide-topbar-group">
+        <div class="oide-statusbar-left">{bottomLeft}</div>
+        <div class="oide-statusbar-right">
           {bottomRight}
           {config.showBugButton && onBugReportClick !== undefined && (
             <button
               type="button"
-              class="oide-btn oide-btn--compact"
+              class="oide-btn oide-btn--ghost oide-btn--compact"
+              aria-label="Problem melden"
               onClick={onBugReportClick}
             >
-              Problem melden
+              <BugIcon size={14} />
+              <span class="oide-bug-label">Problem melden</span>
             </button>
           )}
         </div>
