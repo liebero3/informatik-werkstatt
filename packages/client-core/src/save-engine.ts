@@ -384,6 +384,33 @@ export class SaveEngine {
   }
 
   /**
+   * Returns `true` if any tracked file (optionally scoped to `workspaceId`) has
+   * retryable unconfirmed edits (excluding files already halted on `conflict` or `frozen`).
+   */
+  hasRetryableDirtyChanges(workspaceId?: string): boolean {
+    for (const state of this.files.values()) {
+      if (workspaceId !== undefined && state.workspaceId !== workspaceId) {
+        continue;
+      }
+      if (
+        state.lastFailureKind === "conflict" ||
+        state.lastFailureKind === "frozen"
+      ) {
+        continue;
+      }
+      if (
+        state.dirty ||
+        state.inFlight ||
+        state.pendingFlush ||
+        state.lastFailureKind === "error"
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
    * Records a local edit, increments the monotonic per-file `clientSeq`, persists to the
    * policy-driven `DirtyJournal`, and schedules (or coalesces) a debounced autosave.
    */
@@ -508,10 +535,20 @@ export class SaveEngine {
    * authoritative structured summary indicating whether every tracked file is confirmed
    * saved on the server.
    */
-  async flushAll(workspaceId?: string): Promise<FlushAllResult> {
+  async flushAll(
+    workspaceId?: string,
+    options?: { readonly skipConflictAndFrozen?: boolean },
+  ): Promise<FlushAllResult> {
+    const skipHalted = options?.skipConflictAndFrozen === true;
     const flushPromises: Array<Promise<FileSaveResponse | null>> = [];
     for (const [key, state] of this.files.entries()) {
       if (workspaceId !== undefined && state.workspaceId !== workspaceId) {
+        continue;
+      }
+      if (
+        skipHalted &&
+        (state.lastFailureKind === "conflict" || state.lastFailureKind === "frozen")
+      ) {
         continue;
       }
       if (state.dirty) {
@@ -621,11 +658,17 @@ export class SaveEngine {
   /**
    * Synchronously collects dirty file snapshots for the native iPadOS bridge
    * (`window.oideNative.registerDirtyCollector`).
+   * Skips files already halted on `conflict` or `frozen` until a newer local edit
+   * or explicit conflict resolution resets `lastFailureKind`.
    */
   collectDirtySnapshots(): readonly NativeDirtyFileSnapshot[] {
     const snapshots: NativeDirtyFileSnapshot[] = [];
     for (const state of this.files.values()) {
-      if (!state.dirty) {
+      if (
+        !state.dirty ||
+        state.lastFailureKind === "conflict" ||
+        state.lastFailureKind === "frozen"
+      ) {
         continue;
       }
       state.lastCollectedNativeSeq = state.clientSeq;
@@ -643,30 +686,43 @@ export class SaveEngine {
 
   /**
    * Applies an acknowledgement received from the native iPadOS background save manager.
-   * Only clears dirty state, debounce timer, and journal entry if no newer local edit
-   * arrived since the snapshot was collected (`clientSeq === lastCollectedNativeSeq`).
+   * - Rejects acknowledgements after `dispose()` or from a different `clientSessionId`.
+   * - Only clears dirty state, debounce timer, and journal entry if no newer local edit
+   *   arrived since the snapshot was collected (`ackSeq === state.clientSeq`).
+   * - Propagates `saved`, `conflict`, `exam_late_save`, and `stale_client_seq` outcomes
+   *   to the registered callbacks so the web UI stays truthful after returning from background.
    */
   async applyNativeSaveAck(ack: NativeSaveAckEvent): Promise<void> {
+    if (this.disposed) {
+      return;
+    }
+    if (
+      ack.clientSessionId !== undefined &&
+      ack.clientSessionId !== this.clientSessionId
+    ) {
+      return;
+    }
+
     const state = this.files.get(makeFileKey(ack.workspaceId, ack.fileId));
     if (state === undefined) {
       return;
     }
 
+    const ackSeq = ack.clientSeq ?? state.lastCollectedNativeSeq;
+    const isStaleAck = ackSeq !== null && ackSeq < state.clientSeq;
+    const matchesLatestLocalEdit = ackSeq !== null && ackSeq === state.clientSeq;
+
     if (isSuccessOutcome(ack.outcome)) {
       if (ack.version > state.expectedVersion) {
         state.expectedVersion = ack.version;
       }
-      if (
-        state.lastCollectedNativeSeq !== null &&
-        state.clientSeq === state.lastCollectedNativeSeq &&
-        !state.inFlight &&
-        !state.pendingFlush
-      ) {
+      if (matchesLatestLocalEdit && !state.inFlight && !state.pendingFlush) {
         if (state.debounceTimer !== null) {
           clearTimeout(state.debounceTimer);
           state.debounceTimer = null;
         }
         state.dirty = false;
+        state.staleSeqRetries = 0;
         state.lastFailureKind = null;
         state.lastCollectedNativeSeq = null;
         try {
@@ -678,7 +734,69 @@ export class SaveEngine {
             error,
           });
         }
+        this.onSaved?.({
+          workspaceId: ack.workspaceId,
+          fileId: ack.fileId,
+          outcome: ack.outcome,
+          version: ack.version,
+          contentSha256: ack.contentSha256 ?? "",
+          showcaseOptOut: ack.showcaseOptOut ?? false,
+        });
       }
+      return;
+    }
+
+    if (ack.outcome === "conflict") {
+      if (isStaleAck) {
+        return;
+      }
+      if (state.debounceTimer !== null) {
+        clearTimeout(state.debounceTimer);
+        state.debounceTimer = null;
+      }
+      state.lastFailureKind = "conflict";
+      this.onConflict?.({
+        workspaceId: ack.workspaceId,
+        fileId: ack.fileId,
+        localContent: state.content,
+        serverContent: ack.serverContent,
+        serverVersion: ack.serverVersion ?? ack.version,
+        conflictBackupArtifactId: ack.conflictBackupArtifactId,
+      });
+      return;
+    }
+
+    if (ack.outcome === "exam_late_save") {
+      if (state.debounceTimer !== null) {
+        clearTimeout(state.debounceTimer);
+        state.debounceTimer = null;
+      }
+      state.lastFailureKind = "frozen";
+      this.onExamLateSave?.({
+        workspaceId: ack.workspaceId,
+        fileId: ack.fileId,
+        localContent: state.content,
+        serverVersion: ack.version,
+        contentSha256: ack.contentSha256 ?? "",
+      });
+      return;
+    }
+
+    if (ack.outcome === "stale_client_seq") {
+      state.expectedVersion = Math.max(state.expectedVersion, ack.version);
+      if (isStaleAck) {
+        return;
+      }
+      const reportedSeq = ackSeq ?? state.clientSeq;
+      if (state.clientSeq <= reportedSeq) {
+        state.clientSeq = reportedSeq + 1;
+      }
+      this.onStaleSeq?.({
+        workspaceId: ack.workspaceId,
+        fileId: ack.fileId,
+        sentSeq: reportedSeq,
+        serverVersion: ack.version,
+      });
     }
   }
 

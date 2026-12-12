@@ -9,6 +9,8 @@ import {
   type CourseSummary,
   type EnvSummary,
   type ModuleKind,
+  type NativeCommandEvent,
+  type NativeEditorContext,
   type Principal,
   type SchoolRole,
   type ThemeId,
@@ -272,6 +274,129 @@ export function prepareParsonsJavaDraft(
     activeFilePath: targetFilePath,
     dirty: true,
   };
+}
+
+const TEXT_CODE_MODULES: ReadonlySet<ModuleKind> = new Set([
+  "java",
+  "python",
+  "sql",
+  "web",
+]);
+
+/**
+ * Extracts the active web tab filename (e.g. `index.html`, `style.css`, `app.js`)
+ * from CodeMirror's `aria-label="Quelltext von <path>"` attribute.
+ */
+export function extractWebActiveFilePathFromAriaLabel(
+  ariaLabel: string | null | undefined,
+): string | null {
+  if (!ariaLabel) {
+    return null;
+  }
+  const prefix = "Quelltext von ";
+  if (!ariaLabel.startsWith(prefix)) {
+    return null;
+  }
+  const filePath = ariaLabel.slice(prefix.length).trim();
+  return filePath.length > 0 ? filePath : null;
+}
+
+/**
+ * Returns `true` when DOM focus is inside a non-editor form control (stdin, rename input,
+ * search field, select) or modal dialog so symbol bars and native keys never inject into
+ * the source editor while typing elsewhere (#103, #111).
+ */
+export function isForeignInputElement(
+  element: Pick<Element, "tagName" | "closest"> | null | undefined,
+): boolean {
+  if (element === null || element === undefined) {
+    return false;
+  }
+  const tag = element.tagName.toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+    return true;
+  }
+  if (typeof element.closest === "function") {
+    if (element.closest('[role="dialog"], [role="alertdialog"]') !== null) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface EditorBarVisibilityParams {
+  readonly showCodeSymbolBar: boolean;
+  readonly hasNativeAccessoryBar: boolean;
+  readonly isWorkbenchVisible: boolean;
+  readonly moduleKind: ModuleKind;
+  readonly readOnly: boolean;
+  readonly hasOpenModal: boolean;
+  readonly hasForeignFocus: boolean;
+}
+
+/**
+ * Determines whether the web `<CodeSymbolBar>` should be enabled (#103, #111).
+ */
+export function shouldEnableCodeSymbolBar(params: EditorBarVisibilityParams): boolean {
+  if (!params.showCodeSymbolBar || params.hasNativeAccessoryBar) {
+    return false;
+  }
+  if (!params.isWorkbenchVisible || !TEXT_CODE_MODULES.has(params.moduleKind)) {
+    return false;
+  }
+  if (params.readOnly || params.hasOpenModal || params.hasForeignFocus) {
+    return false;
+  }
+  return true;
+}
+
+export interface BuildNativeEditorContextParams {
+  readonly isWorkbenchVisible: boolean;
+  readonly moduleKind: ModuleKind;
+  readonly readOnly: boolean;
+  readonly inExam: boolean;
+  readonly filePath: string;
+  readonly canRunTests: boolean;
+  readonly tabSize: number;
+  readonly hasOpenModal: boolean;
+  readonly hasForeignFocus: boolean;
+}
+
+/**
+ * Builds the `NativeEditorContext` sent to `OideWebView` / `CodeAccessoryBar` (#111).
+ * Marks `readOnly: true` whenever the Startseite, a modal dialog, a visual module, or a
+ * foreign input (stdin, filename, search) has focus so native bars and Tab stay out of the way.
+ */
+export function buildNativeEditorContext(
+  params: BuildNativeEditorContextParams,
+): NativeEditorContext {
+  const effectiveReadOnly =
+    !params.isWorkbenchVisible ||
+    params.readOnly ||
+    params.hasOpenModal ||
+    params.hasForeignFocus ||
+    !TEXT_CODE_MODULES.has(params.moduleKind);
+
+  return {
+    moduleKind: params.moduleKind,
+    readOnly: effectiveReadOnly,
+    inExam: params.inExam,
+    ...(params.filePath.length > 0 ? { filePath: params.filePath } : {}),
+    canRunTests: params.isWorkbenchVisible && params.canRunTests,
+    tabSize: Math.max(1, Math.min(8, Math.round(params.tabSize))),
+  };
+}
+
+function scrollActiveEditorLineIntoView(): void {
+  if (typeof document === "undefined") {
+    return;
+  }
+  const target =
+    document.querySelector(".cm-editor .cm-activeLine") ??
+    document.querySelector(".cm-editor .cm-cursor");
+  if (target !== null && typeof target.scrollIntoView === "function") {
+    target.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
 }
 
 const DEFAULT_TASK_MARKDOWN = `# Informatik-Werkstatt
@@ -620,6 +745,9 @@ function IdeApp() {
   workspaceFilesRef.current = workspaceFiles;
 
   const editorApiRef = useRef<CodeEditorApi | null>(null);
+  const saveEngineRef = useRef<SaveEngine | null>(null);
+  const [hasForeignFocus, setHasForeignFocus] = useState(false);
+  const [webActiveFilePath, setWebActiveFilePath] = useState<string>("index.html");
   const activeWorkspaceIdRef = useRef<string | null>(null);
   activeWorkspaceIdRef.current = activeWorkspace?.id ?? null;
   const activeFileIdRef = useRef<string | null>(null);
@@ -774,8 +902,11 @@ function IdeApp() {
           if (evt.workspaceId !== activeWorkspaceIdRef.current) {
             return;
           }
-          setSaveState("saved");
           setBeamerOptOut(evt.showcaseOptOut);
+          if (saveEngineRef.current?.hasPendingOrFailedChanges(evt.workspaceId) === true) {
+            return;
+          }
+          setSaveState("saved");
         },
         onConflict: (evt) => {
           if (evt.workspaceId !== activeWorkspaceIdRef.current) {
@@ -798,17 +929,60 @@ function IdeApp() {
       }),
     [authClient, dirtyJournal, keepaliveScheduler, sharedDevice],
   );
+  saveEngineRef.current = saveEngine;
 
+  // Sync in-RAM Bearer token to native iPadOS host for authorized background PUTs (#110).
+  useEffect(() => nativeHost.bindAuthClient(authClient), [authClient, nativeHost]);
+
+  // Bind SaveEngine to NativeHostAdapter, flush on background/pagehide, and reconcile on foreground (#110).
   useEffect(() => {
+    const unbindNative = nativeHost.bindSaveEngine(saveEngine);
+
     const onPageHide = () => {
-      void saveEngine.flushPagehide();
+      void saveEngine.flushPagehide().catch(() => {});
     };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        void saveEngine.flushPagehide().catch(() => {});
+        return;
+      }
+      if (document.visibilityState === "visible") {
+        void (async () => {
+          if (nativeHost.isAvailable()) {
+            await nativeHost.flushPendingOfflineSaves().catch(() => null);
+          }
+          const wsId = activeWorkspaceIdRef.current;
+          if (wsId !== null && saveEngine.hasRetryableDirtyChanges(wsId)) {
+            const result = await saveEngine.flushAll(wsId, {
+              skipConflictAndFrozen: true,
+            });
+            if (activeWorkspaceIdRef.current !== wsId) {
+              return;
+            }
+            if (result.conflictFileIds.length > 0) {
+              setSaveState("conflict");
+            } else if (result.frozenFileIds.length > 0) {
+              setSaveState("exam_frozen");
+            } else if (!result.ok) {
+              setSaveState("error");
+            } else {
+              setSaveState("saved");
+            }
+          }
+        })();
+      }
+    };
+
     window.addEventListener("pagehide", onPageHide);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       window.removeEventListener("pagehide", onPageHide);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      unbindNative();
       saveEngine.dispose();
     };
-  }, [saveEngine]);
+  }, [nativeHost, saveEngine]);
 
   const hostKind = nativeHost.isAvailable()
     ? "ipad-app"
@@ -2922,6 +3096,7 @@ function IdeApp() {
     ]).finally(() => {
       void authClient.logout();
     });
+    nativeHost.setAuthToken(null);
     void nativeHost.wipeSharedDevice();
     setActiveWorkspace(null);
     setWorkspaceFiles([]);
@@ -2986,12 +3161,14 @@ function IdeApp() {
     ]).finally(() => {
       void authClient.logout();
     });
+    nativeHost.setAuthToken(null);
     window.history.replaceState(null, "", "/app");
     routeRef.current = { kind: "home" };
     setRoute({ kind: "home" });
   }, [
     authClient,
     clearAllFreeDrafts,
+    nativeHost,
     resetGradeState,
     resetUiPreferences,
     saveEngine,
@@ -3005,6 +3182,303 @@ function IdeApp() {
     moduleKind === "blocks" ||
     moduleKind === "web" ||
     moduleKind === "automata";
+
+  const showHomeStartView =
+    !isExamMode &&
+    (route.kind === "home" ||
+      ((route.kind === "assignment" || route.kind === "workspace") &&
+        (principal === null ||
+          (routeStatusNotice !== null && activeWorkspace === null))));
+  const isWorkbenchVisible = !showHomeStartView;
+
+  const isActiveEditorReadOnly =
+    activeWorkspace?.frozen === true ||
+    activeFile?.readOnly === true ||
+    editorCollabConfig?.role === "navigator";
+  const hasOpenModal =
+    bugModalOpen ||
+    historyModalOpen ||
+    practiceOpen ||
+    resetDraftConfirmOpen ||
+    pendingParsonsHandoff !== null;
+  const effectiveEditorFilePath =
+    moduleKind === "web" ? webActiveFilePath : activeFilePath;
+
+  const handleManualSave = useCallback(async () => {
+    if (activeWorkspace === null || activeWorkspace.frozen) {
+      return;
+    }
+    setSaveState("saving");
+    const result = await saveEngine.flushAll(activeWorkspace.id);
+    if (activeWorkspaceIdRef.current !== activeWorkspace.id) {
+      return;
+    }
+    if (result.conflictFileIds.length > 0) {
+      setSaveState("conflict");
+    } else if (result.frozenFileIds.length > 0) {
+      setSaveState("exam_frozen");
+    } else if (!result.ok) {
+      setSaveState("error");
+    } else {
+      setSaveState("saved");
+    }
+  }, [activeWorkspace, saveEngine]);
+
+  // Clear stale editorApiRef when leaving a text code workbench (#103, #111).
+  useEffect(() => {
+    if (!isWorkbenchVisible || !TEXT_CODE_MODULES.has(moduleKind)) {
+      editorApiRef.current = null;
+    }
+  }, [isWorkbenchVisible, moduleKind]);
+
+  // Track foreign focus (stdin, filename input, modals) so symbol bars never inject into code (#103, #111).
+  useEffect(() => {
+    if (typeof document === "undefined") {
+      return;
+    }
+    const updateFocusState = () => {
+      const active = document.activeElement;
+      setHasForeignFocus(isForeignInputElement(active));
+      if (moduleKind === "web" && active instanceof Element) {
+        const cmContent = active.closest(".cm-content");
+        const detected = extractWebActiveFilePathFromAriaLabel(
+          cmContent?.getAttribute("aria-label"),
+        );
+        if (detected !== null) {
+          setWebActiveFilePath(detected);
+        }
+      }
+    };
+    document.addEventListener("focusin", updateFocusState);
+    document.addEventListener("focusout", updateFocusState);
+    return () => {
+      document.removeEventListener("focusin", updateFocusState);
+      document.removeEventListener("focusout", updateFocusState);
+    };
+  }, [moduleKind]);
+
+  // Keep cursor line visible above the virtual keyboard / symbol bar when software keyboard opens (#103).
+  useEffect(() => {
+    if (!viewport.isKeyboardOpen || !isWorkbenchVisible) {
+      return;
+    }
+    const rafId = requestAnimationFrame(() => {
+      scrollActiveEditorLineIntoView();
+    });
+    return () => {
+      cancelAnimationFrame(rafId);
+    };
+  }, [isWorkbenchVisible, viewport.isKeyboardOpen, viewport.keyboardInsetPx]);
+
+  const handleInsertEditorSymbol = useCallback(
+    (text: string) => {
+      if (
+        !isWorkbenchVisible ||
+        !TEXT_CODE_MODULES.has(moduleKind) ||
+        isActiveEditorReadOnly ||
+        hasOpenModal ||
+        isForeignInputElement(typeof document !== "undefined" ? document.activeElement : null)
+      ) {
+        return;
+      }
+      const api = editorApiRef.current;
+      if (api === null) {
+        return;
+      }
+      api.insertText(text);
+      api.focus();
+      requestAnimationFrame(() => {
+        scrollActiveEditorLineIntoView();
+      });
+    },
+    [hasOpenModal, isActiveEditorReadOnly, isWorkbenchVisible, moduleKind],
+  );
+
+  // Report active editor context to native iPadOS CodeAccessoryBar & OideWebView (#111).
+  useEffect(() => {
+    if (!nativeHost.isAvailable()) {
+      return;
+    }
+    nativeHost.setEditorContext(
+      buildNativeEditorContext({
+        isWorkbenchVisible,
+        moduleKind,
+        readOnly: isActiveEditorReadOnly,
+        inExam: isExamMode,
+        filePath: effectiveEditorFilePath,
+        canRunTests: canServerGrade,
+        tabSize: editorTabSize,
+        hasOpenModal,
+        hasForeignFocus,
+      }),
+    );
+  }, [
+    canServerGrade,
+    editorTabSize,
+    effectiveEditorFilePath,
+    hasForeignFocus,
+    hasOpenModal,
+    isActiveEditorReadOnly,
+    isExamMode,
+    isWorkbenchVisible,
+    moduleKind,
+    nativeHost,
+  ]);
+
+  // Receive native CodeAccessoryBar insertions and UIKeyCommand shortcuts (#111).
+  useEffect(() => {
+    if (!nativeHost.isAvailable()) {
+      return;
+    }
+    const unsubInsert = nativeHost.onInsertText((text) => {
+      handleInsertEditorSymbol(text);
+    });
+
+    const dispatchEditorKey = (init: KeyboardEventInit) => {
+      if (typeof document === "undefined") {
+        return;
+      }
+      const cmContent = document.querySelector<HTMLElement>(".cm-editor .cm-content");
+      if (cmContent === null) {
+        return;
+      }
+      cmContent.focus();
+      cmContent.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          bubbles: true,
+          cancelable: true,
+          ...init,
+        }),
+      );
+    };
+
+    const unsubCommand = nativeHost.onCommand((event: NativeCommandEvent) => {
+      const cmd = event.command;
+      const canEdit =
+        isWorkbenchVisible &&
+        TEXT_CODE_MODULES.has(moduleKind) &&
+        !isActiveEditorReadOnly &&
+        !hasOpenModal &&
+        !isForeignInputElement(typeof document !== "undefined" ? document.activeElement : null);
+
+      switch (cmd) {
+        case "save":
+          void handleManualSave();
+          break;
+        case "run":
+          if (!isWorkbenchVisible) {
+            break;
+          }
+          if (!usesSelfContainedView) {
+            handleRun();
+          } else if (typeof document !== "undefined") {
+            const pane = document.querySelector<HTMLElement>(".oide-workspace-pane");
+            pane?.dispatchEvent(
+              new KeyboardEvent("keydown", {
+                key: "Enter",
+                metaKey: true,
+                bubbles: true,
+                cancelable: true,
+              }),
+            );
+          }
+          break;
+        case "runTests":
+          if (isWorkbenchVisible && canServerGrade && !gradeBusy) {
+            void handleServerGrade();
+          }
+          break;
+        case "stop":
+          if (isWorkbenchVisible && typeof document !== "undefined") {
+            const buttons = document.querySelectorAll<HTMLButtonElement>(
+              ".oide-workspace-pane button:not(:disabled)",
+            );
+            for (const btn of buttons) {
+              const label = `${btn.getAttribute("aria-label") ?? ""} ${btn.textContent ?? ""}`;
+              if (/\bStopp\b/i.test(label)) {
+                btn.click();
+                break;
+              }
+            }
+          }
+          break;
+        case "commandPalette":
+          if (isWorkbenchVisible && typeof document !== "undefined") {
+            document.dispatchEvent(
+              new KeyboardEvent("keydown", {
+                key: "k",
+                metaKey: true,
+                bubbles: true,
+                cancelable: true,
+              }),
+            );
+          }
+          break;
+        case "reportBug":
+          if (isWorkbenchVisible) {
+            setBugModalOpen(true);
+          }
+          break;
+        case "find":
+          if (isWorkbenchVisible && TEXT_CODE_MODULES.has(moduleKind)) {
+            dispatchEditorKey({ key: "f", metaKey: true });
+          }
+          break;
+        case "toggleComment":
+          if (canEdit) {
+            dispatchEditorKey({ key: "/", metaKey: true });
+          }
+          break;
+        case "indent":
+          if (canEdit) {
+            // Delegate Tab to CodeMirror's indentWithTab so multi-line selections indent
+            // without deleting selected text and respect the configured tabSizeCompartment.
+            dispatchEditorKey({ key: "Tab" });
+          }
+          break;
+        case "outdent":
+          if (canEdit) {
+            dispatchEditorKey({ key: "Tab", shiftKey: true });
+          }
+          break;
+        case "undo":
+          if (canEdit) {
+            dispatchEditorKey({ key: "z", metaKey: true });
+          }
+          break;
+        case "redo":
+          if (canEdit) {
+            dispatchEditorKey({ key: "z", metaKey: true, shiftKey: true });
+          }
+          break;
+        case "dismissKeyboard":
+          if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+            document.activeElement.blur();
+          }
+          break;
+        default:
+          break;
+      }
+    });
+
+    return () => {
+      unsubInsert();
+      unsubCommand();
+    };
+  }, [
+    canServerGrade,
+    gradeBusy,
+    handleInsertEditorSymbol,
+    handleManualSave,
+    handleRun,
+    handleServerGrade,
+    hasOpenModal,
+    isActiveEditorReadOnly,
+    isWorkbenchVisible,
+    moduleKind,
+    nativeHost,
+    usesSelfContainedView,
+  ]);
 
   const toolbarActions: readonly WorkbenchToolbarAction[] = useMemo(
     () => [
@@ -3352,13 +3826,6 @@ function IdeApp() {
     [apiFetch],
   );
 
-  const showHomeStartView =
-    !isExamMode &&
-    (route.kind === "home" ||
-      ((route.kind === "assignment" || route.kind === "workspace") &&
-        (principal === null ||
-          (routeStatusNotice !== null && activeWorkspace === null))));
-
   // Load active workshop chunk lazily with shared monotonic sequence guard (#57).
   useEffect(() => {
     if (showHomeStartView) {
@@ -3606,6 +4073,20 @@ function IdeApp() {
             wordWrap={editorWordWrap}
             tabSize={editorTabSize}
             onChange={handleContentChange}
+            onEditorReady={(api) => {
+              editorApiRef.current = api;
+              if (typeof document !== "undefined") {
+                requestAnimationFrame(() => {
+                  const cmContent = document.querySelector(".cm-editor .cm-content");
+                  const detected = extractWebActiveFilePathFromAriaLabel(
+                    cmContent?.getAttribute("aria-label"),
+                  );
+                  if (detected !== null) {
+                    setWebActiveFilePath(detected);
+                  }
+                });
+              }
+            }}
             {...(ctx.registerSecondarySlot !== undefined
               ? { onSecondarySlotChange: ctx.registerSecondarySlot }
               : {})}
@@ -5194,7 +5675,19 @@ function IdeApp() {
                 Nur in dieser Sitzung
               </span>
             ) : (
-              <span>{saveIndicatorLabel(saveState)}</span>
+              <>
+                <span>{saveIndicatorLabel(saveState)}</span>
+                {saveState === "error" ? (
+                  <button
+                    type="button"
+                    class="oide-btn oide-btn--ghost oide-btn--compact"
+                    style={{ padding: "0 6px", minHeight: "20px", fontSize: "11.5px" }}
+                    onClick={() => void handleManualSave()}
+                  >
+                    Erneut speichern
+                  </button>
+                ) : null}
+              </>
             )}
             {snapshotStatus !== null ? (
               <span class="oide-statusbar-secondary">· {snapshotStatus}</span>
@@ -5264,13 +5757,17 @@ function IdeApp() {
       <CodeSymbolBar
         keyboardInsetPx={viewport.keyboardInsetPx}
         hasNativeAccessoryBar={nativeHost.isAvailable()}
-        enabled={
-          config.showCodeSymbolBar &&
-          moduleKind !== "struktogramm" &&
-          moduleKind !== "automata" &&
-          moduleKind !== "blocks"
-        }
-        onInsertSymbol={(text) => editorApiRef.current?.insertText(text)}
+        tabSize={editorTabSize}
+        enabled={shouldEnableCodeSymbolBar({
+          showCodeSymbolBar: config.showCodeSymbolBar,
+          hasNativeAccessoryBar: nativeHost.isAvailable(),
+          isWorkbenchVisible,
+          moduleKind,
+          readOnly: isActiveEditorReadOnly,
+          hasOpenModal,
+          hasForeignFocus,
+        })}
+        onInsertSymbol={handleInsertEditorSymbol}
       />
 
       <GlossaryDrawer

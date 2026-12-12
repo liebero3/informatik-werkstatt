@@ -10,12 +10,15 @@ public final class CodeAccessoryBar: UIView {
 
     /// Callback invoked whenever a student taps a symbol key.
     public var onInsertText: ((String) -> Void)?
+    /// Callback invoked whenever a student taps an editor action key
+    /// (`indent`, `outdent`, `undo`, `redo`, `dismissKeyboard`).
+    public var onCommand: ((String) -> Void)?
 
     private let scrollView = UIScrollView()
     private let stackView = UIStackView()
     private var currentContext = NativeEditorContext(
         moduleKind: .java,
-        readOnly: false,
+        readOnly: true,
         inExam: false
     )
     private var currentKeyboardHeight: CGFloat = 0
@@ -23,13 +26,27 @@ public final class CodeAccessoryBar: UIView {
     public override init(frame: CGRect) {
         super.init(frame: frame)
         configureView()
-        rebuildKeys(for: currentContext.moduleKind)
+        rebuildKeys(for: currentContext)
         updateVisibility()
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
+    }
+
+    /// Returns the deterministic key row for a given workbench module and active file path,
+    /// or `nil` when the bar should stay hidden (`blocks`, `automata`).
+    public static func keys(for moduleKind: ModuleKind, filePath: String? = nil) -> [String]? {
+        if moduleKind == .web, let normalized = filePath?.lowercased() {
+            if normalized.hasSuffix(".css") {
+                return ["{", "}", ":", ";", "(", ")", "#", ".", "-", "\""]
+            }
+            if normalized.hasSuffix(".js") || normalized.hasSuffix(".mjs") {
+                return ["{", "}", "(", ")", "[", "]", ";", "=", "=>", "\"", "'"]
+            }
+        }
+        return keys(for: moduleKind)
     }
 
     /// Returns the deterministic key row for a given workbench module, or `nil` when
@@ -69,10 +86,11 @@ public final class CodeAccessoryBar: UIView {
 
     /// Updates the active editor context reported via `window.oideNative.setEditorContext`.
     public func updateEditorContext(_ context: NativeEditorContext) {
-        let moduleChanged = context.moduleKind != currentContext.moduleKind
+        let keysChanged = context.moduleKind != currentContext.moduleKind
+            || context.filePath != currentContext.filePath
         currentContext = context
-        if moduleChanged {
-            rebuildKeys(for: context.moduleKind)
+        if keysChanged {
+            rebuildKeys(for: context)
         }
         updateVisibility()
     }
@@ -129,20 +147,68 @@ public final class CodeAccessoryBar: UIView {
         ])
     }
 
-    private func rebuildKeys(for moduleKind: ModuleKind) {
+    private func rebuildKeys(for context: NativeEditorContext) {
         for subview in stackView.arrangedSubviews {
             stackView.removeArrangedSubview(subview)
             subview.removeFromSuperview()
         }
 
-        guard let symbols = Self.keys(for: moduleKind) else {
+        guard let symbols = Self.keys(for: context.moduleKind, filePath: context.filePath) else {
             return
+        }
+
+        let leadingActions: [(title: String, command: String, accessibilityLabel: String)] = [
+            ("⇥", "indent", "Einrücken"),
+            ("⇤", "outdent", "Ausrücken"),
+            ("↶", "undo", "Rückgängig"),
+            ("↷", "redo", "Wiederholen"),
+        ]
+        for action in leadingActions {
+            stackView.addArrangedSubview(
+                makeActionButton(
+                    title: action.title,
+                    command: action.command,
+                    accessibilityLabel: action.accessibilityLabel
+                )
+            )
         }
 
         for symbol in symbols {
             let button = makeKeyButton(for: symbol)
             stackView.addArrangedSubview(button)
         }
+
+        stackView.addArrangedSubview(
+            makeActionButton(
+                title: "⌨︎↓",
+                command: "dismissKeyboard",
+                accessibilityLabel: "Tastatur ausblenden"
+            )
+        )
+    }
+
+    private func makeActionButton(
+        title: String,
+        command: String,
+        accessibilityLabel: String
+    ) -> UIButton {
+        var config = UIButton.Configuration.filled()
+        config.title = title
+        config.baseBackgroundColor = .systemFill
+        config.baseForegroundColor = .label
+        config.cornerStyle = .medium
+        config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 9, bottom: 4, trailing: 9)
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var outgoing = incoming
+            outgoing.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
+            return outgoing
+        }
+
+        let button = UIButton(configuration: config, primaryAction: UIAction { [weak self] _ in
+            self?.onCommand?(command)
+        })
+        button.accessibilityLabel = accessibilityLabel
+        return button
     }
 
     private func makeKeyButton(for symbol: String) -> UIButton {
@@ -168,7 +234,7 @@ public final class CodeAccessoryBar: UIView {
     }
 
     private func updateVisibility() {
-        let hasKeys = Self.keys(for: currentContext.moduleKind) != nil
+        let hasKeys = Self.keys(for: currentContext.moduleKind, filePath: currentContext.filePath) != nil
         let shouldShow = hasKeys
             && !currentContext.readOnly
             && currentKeyboardHeight >= Self.hardwareKeyboardHeightThreshold

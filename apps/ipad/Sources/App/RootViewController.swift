@@ -76,6 +76,32 @@ public final class RootViewController: UIViewController {
         privacyShieldView.isHidden = !visible
     }
 
+    /// Invoked by `SceneDelegate.sceneDidEnterBackground` to shield shared devices and
+    /// flush all unsaved editor changes via `BackgroundSaveManager`.
+    public func handleSceneDidEnterBackground() {
+        setPrivacyShieldVisible(true)
+        backgroundSaveManager.triggerBackgroundFlush()
+    }
+
+    /// Invoked by `SceneDelegate.sceneWillEnterForeground` to deliver any save
+    /// acknowledgements received in the background and retry remaining offline saves.
+    public func handleSceneWillEnterForeground() {
+        backgroundSaveManager.drainPendingAcksForWeb()
+        if backgroundSaveManager.pendingOfflineSaveCount > 0 {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                _ = await self.backgroundSaveManager.flushNow()
+                self.backgroundSaveManager.drainPendingAcksForWeb()
+            }
+        }
+    }
+
+    /// Invoked by `SceneDelegate.sceneDidBecomeActive` to ensure any queued
+    /// background save acknowledgements are delivered once the WebView is active.
+    public func handleSceneDidBecomeActive() {
+        backgroundSaveManager.drainPendingAcksForWeb()
+    }
+
     private func configureLayout() {
         webContainer.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(webContainer)
@@ -105,6 +131,17 @@ public final class RootViewController: UIViewController {
     private func configureAccessoryBar() {
         accessoryBar.onInsertText = { [weak self] text in
             self?.webView?.dispatchHostEvent(.insertText(text: text))
+        }
+        accessoryBar.onCommand = { [weak self] command in
+            guard let self else { return }
+            if command == "dismissKeyboard" {
+                self.webView?.endEditing(true)
+            }
+            let event = NativeCommandEvent(
+                command: command,
+                timestamp: ISO8601DateFormatter().string(from: Date())
+            )
+            self.webView?.dispatchHostEvent(.command(event: event))
         }
     }
 
@@ -297,6 +334,14 @@ extension RootViewController: OideWebViewBridgeDelegate {
 
         case .setEditorContext(let context):
             accessoryBar.updateEditorContext(context)
+            webView.updateEditorContext(context)
+
+        case .setAuthToken(let token):
+            let trimmed = token?.trimmingCharacters(in: .whitespacesAndNewlines)
+            inMemoryBearerToken = (trimmed?.isEmpty == false) ? trimmed : nil
+            if inMemoryBearerToken == nil {
+                backgroundSaveManager.cancelAllAndPurgeQueue()
+            }
 
         case .dirtySnapshotResponse(let requestId, let snapshots):
             if let continuation = pendingDirtySnapshotContinuations.removeValue(forKey: requestId) {

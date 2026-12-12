@@ -511,9 +511,14 @@ describe("@oide/contracts native-bridge, embed-protocol, and agent", () => {
       outcome: "saved",
       version: 3,
       savedAt: VALID_TS,
+      clientSessionId: "sess_1",
+      clientSeq: 4,
+      contentSha256: VALID_SHA256,
+      showcaseOptOut: false,
     };
     const bridgeVersionCheck: OideNativeBridgeV1["protocolVersion"] = 1;
     expect(ack.outcome).toBe("saved");
+    expect(ack.clientSeq).toBe(4);
     expect(bridgeVersionCheck).toBe(1);
   });
 

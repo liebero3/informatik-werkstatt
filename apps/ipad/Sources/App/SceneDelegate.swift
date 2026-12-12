@@ -23,7 +23,16 @@ public final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         rootViewController?.setPrivacyShieldVisible(true)
     }
 
+    public func sceneDidEnterBackground(_ scene: UIScene) {
+        rootViewController?.handleSceneDidEnterBackground()
+    }
+
+    public func sceneWillEnterForeground(_ scene: UIScene) {
+        rootViewController?.handleSceneWillEnterForeground()
+    }
+
     public func sceneDidBecomeActive(_ scene: UIScene) {
         rootViewController?.setPrivacyShieldVisible(false)
+        rootViewController?.handleSceneDidBecomeActive()
     }
 }
