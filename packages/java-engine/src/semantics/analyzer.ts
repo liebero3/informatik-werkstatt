@@ -301,7 +301,14 @@ export type BuiltinCallKind =
   | "OidePlot.addLine"
   | "OidePlot.addScatter"
   | "OidePlot.addBar"
-  | "OidePlot.show";
+  | "OidePlot.show"
+  | "OideInput.readChunk"
+  | "OideInput.isValidInt"
+  | "OideInput.isValidDouble"
+  | "OideInput.throwNoSuchElement"
+  | "OideInput.throwInputMismatch"
+  | "OideInput.throwIllegalState"
+  | "OideInput.throwNullPointer";
 
 export type ResolvedSymbol =
   | { readonly kind: "local"; readonly symbol: LocalVarSymbol }
@@ -314,6 +321,7 @@ export type ResolvedSymbol =
   | { readonly kind: "ctor_chain"; readonly kindName: "this" | "super"; readonly symbol: ConstructorSymbol | null }
   | { readonly kind: "class_ref"; readonly className: string }
   | { readonly kind: "system_out" }
+  | { readonly kind: "system_in" }
   | {
       readonly kind: "builtin_class";
       readonly className:
@@ -330,7 +338,8 @@ export type ResolvedSymbol =
         | "OideDb"
         | "OideGrid"
         | "OidePixel"
-        | "OidePlot";
+        | "OidePlot"
+        | "OideInput";
     };
 
 export interface SemanticModel {
@@ -587,6 +596,16 @@ const OIDE_PLOT_METHODS: Readonly<Record<string, readonly BuiltinMethodSpec[]>> 
   show: [{ builtin: "OidePlot.show", params: [TYPE_INT], returnType: TYPE_VOID }],
 };
 
+const OIDE_INPUT_METHODS: Readonly<Record<string, readonly BuiltinMethodSpec[]>> = {
+  readChunk: [{ builtin: "OideInput.readChunk", params: [], returnType: TYPE_STRING }],
+  isValidInt: [{ builtin: "OideInput.isValidInt", params: [TYPE_STRING], returnType: TYPE_BOOLEAN }],
+  isValidDouble: [{ builtin: "OideInput.isValidDouble", params: [TYPE_STRING], returnType: TYPE_BOOLEAN }],
+  throwNoSuchElement: [{ builtin: "OideInput.throwNoSuchElement", params: [TYPE_STRING], returnType: TYPE_VOID }],
+  throwInputMismatch: [{ builtin: "OideInput.throwInputMismatch", params: [TYPE_STRING], returnType: TYPE_VOID }],
+  throwIllegalState: [{ builtin: "OideInput.throwIllegalState", params: [TYPE_STRING], returnType: TYPE_VOID }],
+  throwNullPointer: [{ builtin: "OideInput.throwNullPointer", params: [TYPE_STRING], returnType: TYPE_VOID }],
+};
+
 const BUILTIN_CLASS_NAMES = new Set<string>([
   "Object",
   "String",
@@ -602,6 +621,7 @@ const BUILTIN_CLASS_NAMES = new Set<string>([
   "OideGrid",
   "OidePixel",
   "OidePlot",
+  "OideInput",
 ]);
 
 // ---------------------------------------------------------------------------
@@ -2615,7 +2635,8 @@ class SemanticAnalyzer {
       name === "OideDb" ||
       name === "OideGrid" ||
       name === "OidePixel" ||
-      name === "OidePlot"
+      name === "OidePlot" ||
+      name === "OideInput"
     ) {
       this.setResolvedSymbol(node.id, { kind: "builtin_class", className: name });
       return makeClassType(name);
@@ -2649,11 +2670,15 @@ class SemanticAnalyzer {
     const targetType = this.checkExpression(targetNode, scope);
     const targetSym = this.resolvedSymbols.get(makeNodeKey(this.currentUri, targetNode.id));
 
-    // Built-in static fields / `System.out`
+    // Built-in static fields / `System.out` & `System.in`
     if (targetSym?.kind === "builtin_class") {
       if (targetSym.className === "System" && memberName === "out") {
         this.setResolvedSymbol(node.id, { kind: "system_out" });
         return makeClassType("PrintStream");
+      }
+      if (targetSym.className === "System" && memberName === "in") {
+        this.setResolvedSymbol(node.id, { kind: "system_in" });
+        return makeClassType("InputStream");
       }
       if (targetSym.className === "Math") {
         if (memberName === "PI") {
@@ -3082,6 +3107,23 @@ class SemanticAnalyzer {
           const specs = OIDE_PLOT_METHODS[methodName];
           if (specs) {
             const matched = this.resolveOverload(specs, argTypes, (s) => s.params, memberTok.span, `OidePlot.${methodName}`, node.id);
+            if (matched) {
+              this.setResolvedSymbol(node.id, {
+                kind: "builtin_call",
+                builtin: matched.builtin,
+                argTypes: matched.params,
+                returnType: matched.returnType,
+              });
+              return matched.returnType;
+            }
+            return TYPE_ERROR;
+          }
+        }
+
+        if (recvSym.className === "OideInput") {
+          const specs = OIDE_INPUT_METHODS[methodName];
+          if (specs) {
+            const matched = this.resolveOverload(specs, argTypes, (s) => s.params, memberTok.span, `OideInput.${methodName}`, node.id);
             if (matched) {
               this.setResolvedSymbol(node.id, {
                 kind: "builtin_call",

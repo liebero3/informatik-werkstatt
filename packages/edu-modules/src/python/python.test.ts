@@ -384,4 +384,100 @@ print(a)
     expect(fmtCycle.exitStatus).toBe("ok");
     expect(fmtCycle.stdout.trim()).toBe("[[...]]");
   });
+
+  describe("input() builtin & zero-SAB stdin modes", () => {
+    it("reads lines via stdinLines for input(), input(prompt), and int(input())", () => {
+      const res = runPython(
+        `
+name = input("Name: ")
+a = int(input())
+b = float(input("Faktor: "))
+print(f"Hallo {name}: {a * b}")
+`,
+        { stdinLines: ["Ada", "10", "2.5"] },
+      );
+      expect(res.exitStatus).toBe("ok");
+      expect(res.stdout).toBe("Name: Faktor: Hallo Ada: 25.0\n");
+    });
+
+    it("strips trailing \\n and \\r\\n from raw stdin matching CPython 3", () => {
+      const res = runPython(
+        `
+l1 = input()
+l2 = input()
+l3 = input()
+print(len(l1), l1, "|", len(l2), l2, "|", len(l3), l3)
+`,
+        { stdin: "alpha\r\nbeta\ngamma" },
+      );
+      expect(res.exitStatus).toBe("ok");
+      expect(res.stdout).toBe("5 alpha | 4 beta | 5 gamma\n");
+    });
+
+    it("raises EOFError when stdin is exhausted in batch/grader mode", () => {
+      const empty = runPython(`x = input("Eingabe: ")`);
+      expect(empty.exitStatus).toBe("runtime_error");
+      expect(empty.stdout).toBe("Eingabe: ");
+      expect(empty.diagnostics[0]?.messageDe).toContain("EOFError");
+
+      const exhausted = runPython(
+        `
+a = input()
+b = input()
+`,
+        { stdin: "only-one\n" },
+      );
+      expect(exhausted.exitStatus).toBe("runtime_error");
+      expect(exhausted.diagnostics[0]?.messageDe).toContain("EOFError");
+    });
+
+    it("returns awaiting_input with inputPrompt when interactiveInput is true", () => {
+      const source = `
+name = input("Name: ")
+age = int(input("Alter: "))
+print(name, age + 1)
+`;
+      const step1 = runPython(source, { interactiveInput: true });
+      expect(step1.terminatedReason).toBe("awaiting_input");
+      expect(step1.inputPrompt).toBe("Name: ");
+      expect(step1.stdout).toBe("Name: ");
+
+      const step2 = runPython(source, {
+        interactiveInput: true,
+        stdinLines: ["Grace"],
+      });
+      expect(step2.terminatedReason).toBe("awaiting_input");
+      expect(step2.inputPrompt).toBe("Alter: ");
+      expect(step2.stdout).toBe("Name: Alter: ");
+
+      const step3 = runPython(source, {
+        interactiveInput: true,
+        stdinLines: ["Grace", "41"],
+      });
+      expect(step3.exitStatus).toBe("ok");
+      expect(step3.stdout).toBe("Name: Alter: Grace 42\n");
+    });
+
+    it("supports synchronous onReadLine callback and EOF on null", () => {
+      const prompts: string[] = [];
+      const answers: (string | null)[] = ["42", null];
+      const res = runPython(
+        `
+x = int(input("Zahl: "))
+print("ok", x)
+y = input("Mehr: ")
+`,
+        {
+          onReadLine: (prompt) => {
+            prompts.push(prompt);
+            return answers.shift() ?? null;
+          },
+        },
+      );
+      expect(prompts).toEqual(["Zahl: ", "Mehr: "]);
+      expect(res.exitStatus).toBe("runtime_error");
+      expect(res.stdout).toBe("Zahl: ok 42\nMehr: ");
+      expect(res.diagnostics[0]?.messageDe).toContain("EOFError");
+    });
+  });
 });

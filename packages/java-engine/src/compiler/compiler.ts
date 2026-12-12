@@ -2150,6 +2150,15 @@ class JavaBytecodeCompiler {
       return;
     }
 
+    if (sym.kind === "system_in") {
+      const saved = regs.currentTop;
+      const win = regs.allocWindow(1);
+      fb.emitABC(OpCode.CALL_HOST, win, 0, HostId.GET_SYSTEM_IN);
+      fb.emitABC(OpCode.MOV, dst, win, 0);
+      regs.restoreTop(saved);
+      return;
+    }
+
     if (sym.kind === "array_length") {
       const saved = regs.currentTop;
       const arrReg = regs.allocTemp();
@@ -2494,11 +2503,12 @@ class JavaBytecodeCompiler {
       return;
     }
 
-    // OideGrid.*, OidePixel.*, OidePlot.* leaf host intrinsics
+    // OideGrid.*, OidePixel.*, OidePlot.*, OideInput.* leaf host intrinsics
     if (
       sym.builtin.startsWith("OideGrid.") ||
       sym.builtin.startsWith("OidePixel.") ||
-      sym.builtin.startsWith("OidePlot.")
+      sym.builtin.startsWith("OidePlot.") ||
+      sym.builtin.startsWith("OideInput.")
     ) {
       const argTemps: number[] = [];
       for (let i = 0; i < argNodes.length; i++) {
@@ -2546,6 +2556,13 @@ class JavaBytecodeCompiler {
         "OidePlot.addScatter": HostId.PLOT_ADD_SCATTER,
         "OidePlot.addBar": HostId.PLOT_ADD_BAR,
         "OidePlot.show": HostId.PLOT_SHOW,
+        "OideInput.readChunk": HostId.STDIN_READ_CHUNK,
+        "OideInput.isValidInt": HostId.STDIN_IS_VALID_INT,
+        "OideInput.isValidDouble": HostId.STDIN_IS_VALID_DOUBLE,
+        "OideInput.throwNoSuchElement": HostId.TRAP_NO_SUCH_ELEMENT,
+        "OideInput.throwInputMismatch": HostId.TRAP_INPUT_MISMATCH,
+        "OideInput.throwIllegalState": HostId.TRAP_ILLEGAL_STATE,
+        "OideInput.throwNullPointer": HostId.TRAP_NULL_POINTER,
       };
       const hostId = stageHostMap[sym.builtin]!;
       fb.emitABC(OpCode.CALL_HOST, win, argTemps.length, hostId);

@@ -17,6 +17,7 @@ import { compileToBytecode, type CompiledJavaArtifact } from "./compiler.js";
 import {
   createJavaHostRuntime,
   type JavaDatabasePort,
+  type JavaHostRuntime,
   type StageGridPort,
   type StagePixelPort,
   type StagePlotPort,
@@ -45,9 +46,22 @@ export interface CompileAndRunOptions {
   readonly pixelPort?: StagePixelPort;
   /** Optional StagePlotPort for Java `Plot`. */
   readonly plotPort?: StagePlotPort;
+  /** Pre-buffered raw stdin text for `System.in` / `Scanner`. */
+  readonly stdin?: string;
+  /** Pre-buffered stdin lines for `System.in` / `Scanner`. */
+  readonly stdinLines?: readonly string[];
+  /** When `true`, exhausting stdin suspends with `exitStatus: "awaiting_input"`. */
+  readonly interactiveInput?: boolean;
+  /** Optional synchronous callback invoked when stdin is exhausted; return `null` for EOF. */
+  readonly onReadLine?: (prompt: string) => string | null;
 }
 
-export type JavaExecutionExitStatus = "ok" | "compile_error" | "trap" | "step_limit";
+export type JavaExecutionExitStatus =
+  | "ok"
+  | "compile_error"
+  | "trap"
+  | "step_limit"
+  | "awaiting_input";
 
 export interface JavaExecutionResult {
   readonly compiled: boolean;
@@ -56,8 +70,10 @@ export interface JavaExecutionResult {
   readonly stderr: string;
   readonly exitStatus: JavaExecutionExitStatus;
   readonly trap?: VmTrap;
+  readonly inputPrompt?: string;
   readonly stepsExecuted: number;
   readonly vm?: RegisterVm;
+  readonly runtime?: JavaHostRuntime;
   readonly artifact?: CompiledJavaArtifact;
   readonly readString?: (objId: number) => string | null;
 }
@@ -113,6 +129,10 @@ export function compileAndRunJava(
       ...(options.gridPort !== undefined ? { gridPort: options.gridPort } : {}),
       ...(options.pixelPort !== undefined ? { pixelPort: options.pixelPort } : {}),
       ...(options.plotPort !== undefined ? { plotPort: options.plotPort } : {}),
+      ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
+      ...(options.stdinLines !== undefined ? { stdinLines: options.stdinLines } : {}),
+      ...(options.interactiveInput !== undefined ? { interactiveInput: options.interactiveInput } : {}),
+      ...(options.onReadLine !== undefined ? { onReadLine: options.onReadLine } : {}),
     },
   );
   const vm = new RegisterVm(artifact.program, {
@@ -129,6 +149,22 @@ export function compileAndRunJava(
 
   const readString = (objId: number): string | null => runtime.readString(objId, vm.heap);
 
+  if (runResult.yield === VmYield.WaitingForInput) {
+    return {
+      compiled: true,
+      diagnostics: model.diagnostics,
+      stdout: runtime.getStdout(),
+      stderr: runtime.getStderr(),
+      exitStatus: "awaiting_input",
+      inputPrompt: runResult.inputPrompt ?? "",
+      stepsExecuted: runResult.stepsExecuted,
+      vm,
+      runtime,
+      artifact,
+      readString,
+    };
+  }
+
   if (runResult.yield === VmYield.Trapped) {
     return {
       compiled: true,
@@ -139,6 +175,7 @@ export function compileAndRunJava(
       ...(runResult.trap !== undefined ? { trap: runResult.trap } : {}),
       stepsExecuted: runResult.stepsExecuted,
       vm,
+      runtime,
       artifact,
       readString,
     };
@@ -153,6 +190,7 @@ export function compileAndRunJava(
       exitStatus: "step_limit",
       stepsExecuted: runResult.stepsExecuted,
       vm,
+      runtime,
       artifact,
       readString,
     };
@@ -166,6 +204,7 @@ export function compileAndRunJava(
     exitStatus: "ok",
     stepsExecuted: runResult.stepsExecuted,
     vm,
+    runtime,
     artifact,
     readString,
   };
