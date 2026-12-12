@@ -612,4 +612,131 @@ describe("generateClientSessionUuid", () => {
 
     engine.dispose();
   });
+
+  it("flushAll returns structured ok/failed/conflict/frozen result and tracks hasPendingOrFailedChanges (#97)", async () => {
+    const fetchMock = vi.fn(async (url: string | URL | Request) => {
+      const target = String(url);
+      if (target.endsWith("/f_ok")) {
+        return jsonResponse({
+          outcome: "saved",
+          version: 2,
+          contentSha256: SHA,
+          showcaseOptOut: false,
+        });
+      }
+      if (target.endsWith("/f_503")) {
+        return new Response("Service Unavailable", { status: 503 });
+      }
+      if (target.endsWith("/f_conflict")) {
+        return jsonResponse(
+          {
+            outcome: "conflict",
+            version: 5,
+            serverVersion: 5,
+            serverContent: "server",
+            contentSha256: SHA,
+            showcaseOptOut: false,
+          },
+          409,
+        );
+      }
+      return jsonResponse(
+        {
+          outcome: "exam_late_save",
+          version: 3,
+          contentSha256: SHA,
+          showcaseOptOut: false,
+        },
+        423,
+      );
+    });
+
+    const engine = new SaveEngine({
+      sharedDevice: true,
+      authClient: new AuthClient({ initialAccessToken: "oides_flush_verify_1234" }),
+      dirtyJournal: new MemoryOnlyDirtyJournal(),
+      keepaliveScheduler: new KeepaliveBudgetScheduler({ sendKeepalive: vi.fn() }),
+      fetch: fetchMock,
+    });
+
+    engine.registerFile({ workspaceId: "ws_grade", fileId: "f_ok", content: "v1", version: 1 });
+    engine.registerFile({ workspaceId: "ws_grade", fileId: "f_503", content: "v1", version: 1 });
+    engine.registerFile({ workspaceId: "ws_grade", fileId: "f_conflict", content: "v1", version: 1 });
+    engine.registerFile({ workspaceId: "ws_grade", fileId: "f_frozen", content: "v1", version: 1 });
+    engine.registerFile({ workspaceId: "ws_other", fileId: "f_other", content: "v1", version: 1 });
+
+    expect(engine.hasPendingOrFailedChanges("ws_grade")).toBe(false);
+
+    engine.markDirty("ws_grade", "f_ok", "v2");
+    engine.markDirty("ws_grade", "f_503", "v2");
+    engine.markDirty("ws_grade", "f_conflict", "v2");
+    engine.markDirty("ws_grade", "f_frozen", "v2");
+    expect(engine.hasPendingOrFailedChanges("ws_grade")).toBe(true);
+    expect(engine.hasPendingOrFailedChanges("ws_other")).toBe(false);
+
+    const res = await engine.flushAll("ws_grade");
+    expect(res.ok).toBe(false);
+    expect(res.failedFileIds).toEqual(["f_503"]);
+    expect(res.conflictFileIds).toEqual(["f_conflict"]);
+    expect(res.frozenFileIds).toEqual(["f_frozen"]);
+    expect(engine.hasPendingOrFailedChanges("ws_grade")).toBe(true);
+    expect(engine.getFileState("ws_grade", "f_ok")?.dirty).toBe(false);
+    expect(engine.getFileState("ws_grade", "f_503")?.lastFailureKind).toBe("error");
+    expect(engine.getFileState("ws_grade", "f_conflict")?.lastFailureKind).toBe("conflict");
+    expect(engine.getFileState("ws_grade", "f_frozen")?.lastFailureKind).toBe("frozen");
+
+    // Clean workspace flushes with ok === true.
+    const otherRes = await engine.flushAll("ws_other");
+    expect(otherRes).toEqual({
+      ok: true,
+      failedFileIds: [],
+      conflictFileIds: [],
+      frozenFileIds: [],
+    });
+
+    engine.dispose();
+  });
+
+  it("flushAll recovers to ok === true once a previously 503-failed file succeeds on retry (#97)", async () => {
+    let attempts = 0;
+    const fetchMock = vi.fn(async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        return new Response("Temporarily unavailable", { status: 503 });
+      }
+      return jsonResponse({
+        outcome: "saved",
+        version: 2,
+        contentSha256: SHA,
+        showcaseOptOut: false,
+      });
+    });
+
+    const engine = new SaveEngine({
+      sharedDevice: true,
+      authClient: new AuthClient({ initialAccessToken: "oides_retry_verify_1234" }),
+      dirtyJournal: new MemoryOnlyDirtyJournal(),
+      keepaliveScheduler: new KeepaliveBudgetScheduler({ sendKeepalive: vi.fn() }),
+      fetch: fetchMock,
+    });
+
+    engine.registerFile({ workspaceId: "ws_1", fileId: "f_1", content: "v1", version: 1 });
+    engine.markDirty("ws_1", "f_1", "v2");
+
+    const first = await engine.flushAll("ws_1");
+    expect(first.ok).toBe(false);
+    expect(first.failedFileIds).toEqual(["f_1"]);
+    expect(engine.hasPendingOrFailedChanges("ws_1")).toBe(true);
+
+    const second = await engine.flushAll("ws_1");
+    expect(second).toEqual({
+      ok: true,
+      failedFileIds: [],
+      conflictFileIds: [],
+      frozenFileIds: [],
+    });
+    expect(engine.hasPendingOrFailedChanges("ws_1")).toBe(false);
+
+    engine.dispose();
+  });
 });
