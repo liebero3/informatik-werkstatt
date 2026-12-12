@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import path from "node:path";
 import Fastify, { type FastifyInstance } from "fastify";
 import type { TypeBoxTypeProvider } from "@fastify/type-provider-typebox";
@@ -16,6 +17,7 @@ import {
   registerSecurityLayer,
   type RegisterSecurityOptions,
 } from "./http/security.js";
+import { registerStaticZoneRoutes } from "./http/static-zones.js";
 import { registerAuthRoutes } from "./routes/auth.js";
 import { registerRealtimeRoutes } from "./routes/realtime.js";
 import { registerWorkspaceRoutes } from "./routes/workspaces.js";
@@ -161,6 +163,10 @@ export function createApp(
   registerBugReportRoutes(app, { config, dbManager, casStore, broker });
   registerCourseRoutes(app, { dbManager, gitStore });
   registerBeamerRoutes(app, { dbManager, sessionService, broker });
+
+  if (config.staticWebDir !== undefined && existsSync(config.staticWebDir)) {
+    registerStaticZoneRoutes(app, config.staticWebDir);
+  }
 
   if (overrides?.registerExtraRoutes !== undefined) {
     overrides.registerExtraRoutes(app);

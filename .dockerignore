@@ -1,0 +1,14 @@
+.git
+.github
+_planung
+_planung/**
+node_modules
+**/node_modules
+**/dist
+data
+coverage
+.env
+.env.*
+*.log
+*.tsbuildinfo
+.DS_Store

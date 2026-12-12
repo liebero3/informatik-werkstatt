@@ -4,6 +4,8 @@ import {
   ApiErrorSchema,
   BeamerSessionCreateResponseSchema,
   BeamerWorkspaceViewSchema,
+  IsoUtcTimestampSchema,
+  ModuleKindSchema,
   OIDE_API_PREFIX,
   type BeamerWorkspaceView,
   type ModuleKind,
@@ -20,6 +22,23 @@ const CreateBeamerSessionBodySchema = Type.Object(
   { additionalProperties: false },
 );
 type CreateBeamerSessionBody = Static<typeof CreateBeamerSessionBodySchema>;
+
+const BeamerCandidateSchema = Type.Object(
+  {
+    workspaceId: Type.String({ minLength: 1 }),
+    slotId: Type.String({ minLength: 1 }),
+    anonymousLabel: Type.String({ minLength: 1 }),
+    moduleKind: ModuleKindSchema,
+    fileCount: Type.Integer({ minimum: 0 }),
+    updatedAt: IsoUtcTimestampSchema,
+  },
+  { additionalProperties: false },
+);
+
+const BeamerCandidatesQuerySchema = Type.Object({
+  assignmentId: Type.Optional(Type.String({ minLength: 1 })),
+});
+type BeamerCandidatesQuery = Static<typeof BeamerCandidatesQuerySchema>;
 
 const StageBeamerWorkspaceBodySchema = Type.Object(
   {
@@ -189,6 +208,120 @@ export function registerBeamerRoutes(
 
       broker.registerBeamerTopicForCourse(created.streamTopic, courseId);
       return reply.code(201).send(created);
+    },
+  );
+
+  // GET /api/v2/courses/:courseId/beamer-candidates — Atomic teacher-only list of non-opt-out workspaces (0 PII)
+  app.get(
+    `${OIDE_API_PREFIX}/courses/:courseId/beamer-candidates`,
+    {
+      config: {
+        policy: {
+          zones: ["ide", "control"],
+          auth: "user",
+          roles: ["teacher", "school_admin", "system_admin"],
+        },
+      },
+      schema: {
+        querystring: BeamerCandidatesQuerySchema,
+        response: {
+          200: Type.Array(BeamerCandidateSchema),
+          400: ApiErrorSchema,
+          403: ApiErrorSchema,
+          404: ApiErrorSchema,
+        },
+      },
+    },
+    async (request, reply) => {
+      const params = request.params as { courseId: string };
+      const courseId = parsePositiveIntId(params.courseId);
+      if (courseId === null) {
+        return reply.code(400).send({
+          code: "invalid_course_id",
+          message: "Invalid courseId",
+        });
+      }
+
+      const query = (request.query ?? {}) as BeamerCandidatesQuery;
+      const assignmentId =
+        query.assignmentId !== undefined
+          ? parsePositiveIntId(query.assignmentId)
+          : null;
+      if (query.assignmentId !== undefined && assignmentId === null) {
+        return reply.code(400).send({
+          code: "invalid_assignment_id",
+          message: "Invalid assignmentId",
+        });
+      }
+
+      const course = dbManager.read((db) => {
+        return db
+          .prepare("SELECT id, school_id FROM courses WHERE id = ?")
+          .get(courseId) as { id: number; school_id: number } | undefined;
+      });
+      if (course === undefined) {
+        return reply.code(404).send({
+          code: "course_not_found",
+          message: "Course not found",
+        });
+      }
+
+      const principal = request.authContext!.principal;
+      if (!canManageCourse(dbManager, principal, course.id, course.school_id)) {
+        return reply.code(403).send({
+          code: "forbidden",
+          message: "Not authorized to inspect beamer candidates for this course",
+        });
+      }
+
+      const candidates = dbManager.read((db) => {
+        const rows = (
+          assignmentId !== null
+            ? db
+                .prepare(
+                  `SELECT w.id, w.kind, w.updated_at,
+                          (SELECT COUNT(*) FROM workspace_files f
+                            WHERE f.workspace_id = w.id
+                              AND f.is_folder = 0
+                              AND f.is_hidden_test = 0) AS file_count
+                     FROM workspaces w
+                    WHERE w.course_id = ?
+                      AND w.assignment_id = ?
+                      AND w.showcase_opt_out = 0
+                    ORDER BY w.id ASC`,
+                )
+                .all(courseId, assignmentId)
+            : db
+                .prepare(
+                  `SELECT w.id, w.kind, w.updated_at,
+                          (SELECT COUNT(*) FROM workspace_files f
+                            WHERE f.workspace_id = w.id
+                              AND f.is_folder = 0
+                              AND f.is_hidden_test = 0) AS file_count
+                     FROM workspaces w
+                    WHERE w.course_id = ?
+                      AND w.showcase_opt_out = 0
+                    ORDER BY w.id ASC`,
+                )
+                .all(courseId)
+        ) as Array<{
+          id: number;
+          kind: ModuleKind;
+          updated_at: string;
+          file_count: number;
+        }>;
+
+        return rows.map((row, idx) => ({
+          workspaceId: String(row.id),
+          slotId: `slot-${idx + 1}`,
+          anonymousLabel: `Lösung ${indexToAnonymousLetter(idx)}`,
+          moduleKind: row.kind,
+          fileCount: Number(row.file_count),
+          updatedAt: row.updated_at,
+        }));
+      });
+
+      return reply.code(200).send(candidates);
     },
   );
 

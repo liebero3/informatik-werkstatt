@@ -33,6 +33,7 @@ export interface BackendConfig {
   readonly appBuildSha: string;
   readonly pseudonymSecret: string;
   readonly oidcConfig?: OidcConfig;
+  readonly staticWebDir?: string;
   readonly devAuthEnabled: boolean;
   readonly sseHeartbeatIntervalMs: number;
   readonly logLevel: "fatal" | "error" | "warn" | "info" | "debug" | "trace" | "silent";
@@ -185,6 +186,11 @@ export function loadConfigFromEnv(
   }
 
   const oidcConfig = loadOidcConfigFromEnv(env);
+  const rawStaticWebDir = env["OIDE_STATIC_WEB_DIR"]?.trim();
+  const staticWebDir =
+    rawStaticWebDir !== undefined && rawStaticWebDir.length > 0
+      ? path.resolve(rawStaticWebDir)
+      : undefined;
 
   return {
     dataDir,
@@ -200,6 +206,7 @@ export function loadConfigFromEnv(
     appBuildSha,
     pseudonymSecret,
     ...(oidcConfig !== undefined ? { oidcConfig } : {}),
+    ...(staticWebDir !== undefined ? { staticWebDir } : {}),
     devAuthEnabled,
     sseHeartbeatIntervalMs,
     logLevel: parseLogLevel(env["OIDE_LOG_LEVEL"]),

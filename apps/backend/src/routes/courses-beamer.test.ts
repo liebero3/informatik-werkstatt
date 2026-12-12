@@ -235,6 +235,43 @@ describe("Courses, Assignments, Baseline Git Ref & Anonymous /beamer API", () =>
     expect(serialized).not.toContain("Lukas Privatname");
     expect(serialized).not.toContain("private");
 
+    // Atomic teacher-only GET /api/v2/courses/:courseId/beamer-candidates returns exact workspaceId <-> anonymousLabel mapping, excluding opt-outs and 0 PII.
+    const candidatesRes = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/courses/${course.id}/beamer-candidates?assignmentId=${assignment.id}`,
+      headers: {
+        host: "localhost",
+        authorization: `Bearer ${teacherToken}`,
+      },
+    });
+    expect(candidatesRes.statusCode).toBe(200);
+    const candidates = candidatesRes.json() as Array<{
+      workspaceId: string;
+      slotId: string;
+      anonymousLabel: string;
+      moduleKind: string;
+      fileCount: number;
+      updatedAt: string;
+    }>;
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]!.workspaceId).toBe(wsA.id);
+    expect(candidates[0]!.slotId).toBe("slot-1");
+    expect(candidates[0]!.anonymousLabel).toBe("Lösung A");
+    expect(candidates[0]!.fileCount).toBe(1);
+    expect(JSON.stringify(candidates)).not.toContain("clara.schueler");
+    expect(JSON.stringify(candidates)).not.toContain("Clara Geheimname");
+
+    // Students are refused access to beamer-candidates (403).
+    const studentCandidatesRes = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/courses/${course.id}/beamer-candidates`,
+      headers: {
+        host: "localhost",
+        authorization: `Bearer ${studentA.accessToken}`,
+      },
+    });
+    expect(studentCandidatesRes.statusCode).toBe(403);
+
     // Teacher staging Student B's opted-out workspace is refused with 403 opt_out_enforced!
     const stageBlocked = await backend.app.inject({
       method: "POST",
@@ -353,6 +390,13 @@ describe("Courses, Assignments, Baseline Git Ref & Anonymous /beamer API", () =>
         payload: {},
       });
       expect(beamerRes.statusCode).toBe(403);
+
+      const candidatesRes = await backend.app.inject({
+        method: "GET",
+        url: `/api/v2/courses/${courseA.id}/beamer-candidates`,
+        headers: { host: "localhost", authorization: `Bearer ${token}` },
+      });
+      expect(candidatesRes.statusCode).toBe(403);
     }
 
     // Teacher A creates a valid beamer session for Course A; Teacher A2 & School Admin B CANNOT stage to it (403)!
