@@ -359,6 +359,50 @@ function useVirtualKeyboardDetected(): boolean {
 }
 
 /**
+ * Structural equality check for `WorkbenchSecondarySlotPayload` so identical
+ * registrations bail out without scheduling redundant Preact re-renders.
+ */
+export function areSecondarySlotPayloadsEqual(
+  a: WorkbenchSecondarySlotPayload | null,
+  b: WorkbenchSecondarySlotPayload | null,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a === null || b === null) {
+    return false;
+  }
+  if (a.defaultTabId !== b.defaultTabId) {
+    return false;
+  }
+  if (
+    a.focusTab?.tabId !== b.focusTab?.tabId ||
+    a.focusTab?.seq !== b.focusTab?.seq ||
+    a.focusTab?.revealOnCompact !== b.focusTab?.revealOnCompact
+  ) {
+    return false;
+  }
+  if (a.tabs.length !== b.tabs.length) {
+    return false;
+  }
+  for (let i = 0; i < a.tabs.length; i++) {
+    const tabA = a.tabs[i]!;
+    const tabB = b.tabs[i]!;
+    if (
+      tabA.id !== tabB.id ||
+      tabA.labelDe !== tabB.labelDe ||
+      tabA.shortLabelDe !== tabB.shortLabelDe ||
+      tabA.badgeCount !== tabB.badgeCount ||
+      tabA.keepMounted !== tabB.keepMounted ||
+      tabA.render !== tabB.render
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Merges secondary tabs projected by a split-slot workspace module with the
  * shell-level inspector tabs (e.g. `Aufgabe`, `Üben`), deduplicating by `id`
  * so module-provided tabs always take precedence and appear first.
@@ -499,9 +543,19 @@ export function WorkbenchShell({
 
   const registerSecondarySlot = useCallback(
     (payload: WorkbenchSecondarySlotPayload | null) => {
-      setSecondarySlotState(
-        payload === null ? null : { moduleId: module.id, payload },
-      );
+      setSecondarySlotState((prev) => {
+        if (payload === null) {
+          return prev === null ? prev : null;
+        }
+        if (
+          prev !== null &&
+          prev.moduleId === module.id &&
+          areSecondarySlotPayloadsEqual(prev.payload, payload)
+        ) {
+          return prev;
+        }
+        return { moduleId: module.id, payload };
+      });
     },
     [module.id],
   );
@@ -982,8 +1036,13 @@ export function WorkbenchShell({
                     <div
                       key={tab.id}
                       class="oide-keep-mounted-panel"
-                      hidden={!isActive}
+                      data-inactive={isActive ? "false" : "true"}
                       aria-hidden={!isActive}
+                      ref={(el) => {
+                        if (el !== null) {
+                          el.inert = !isActive;
+                        }
+                      }}
                     >
                       {tab.render()}
                     </div>

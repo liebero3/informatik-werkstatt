@@ -950,49 +950,52 @@ export function BlocksWorkspaceView({
   const palette = useMemo(() => getPaletteForMode(doc.mode), [doc.mode]);
   const xrayLines = useMemo(() => xrayEmission.code.trimEnd().split("\n"), [xrayEmission.code]);
 
-  const timeTravelFooter = (
-    <div
-      role="toolbar"
-      aria-label="Zeitreise-Steuerung für Blöcke"
-      class="oide-toolbar oide-toolbar--footer"
-      style={{ fontSize: "12px" }}
-    >
-      <button
-        type="button"
-        class="oide-btn oide-btn--compact"
-        aria-label="Einen Block-Schritt zurück"
-        disabled={activeStepIndex <= 0}
-        onClick={() => setScrubStep(Math.max(0, activeStepIndex - 1))}
+  const timeTravelFooter = useMemo(
+    () => (
+      <div
+        role="toolbar"
+        aria-label="Zeitreise-Steuerung für Blöcke"
+        class="oide-toolbar oide-toolbar--footer"
+        style={{ fontSize: "12px" }}
       >
-        <StepBackIcon size={13} />
-        <span>Zurück</span>
-      </button>
-      <button
-        type="button"
-        class="oide-btn oide-btn--compact"
-        aria-label="Einen Block-Schritt vor"
-        disabled={activeStepIndex >= fullRun.trace.length - 1}
-        onClick={() =>
-          setScrubStep(Math.min(fullRun.trace.length - 1, activeStepIndex + 1))
-        }
-      >
-        <span>Vor</span>
-        <StepForwardIcon size={13} />
-      </button>
-      <input
-        type="range"
-        aria-label="Block-Zeitreise"
-        min={0}
-        max={Math.max(0, fullRun.trace.length - 1)}
-        value={Math.max(0, activeStepIndex)}
-        disabled={fullRun.trace.length === 0}
-        onInput={(e) => setScrubStep(Number(e.currentTarget.value))}
-        style={{ flex: "1 1 100px", minWidth: "80px" }}
-      />
-      <span class="oide-code" style={{ whiteSpace: "nowrap", color: "var(--oide-fg-muted)" }}>
-        {fullRun.trace.length === 0 ? 0 : activeStepIndex + 1} / {fullRun.trace.length}
-      </span>
-    </div>
+        <button
+          type="button"
+          class="oide-btn oide-btn--compact"
+          aria-label="Einen Block-Schritt zurück"
+          disabled={activeStepIndex <= 0}
+          onClick={() => setScrubStep(Math.max(0, activeStepIndex - 1))}
+        >
+          <StepBackIcon size={13} />
+          <span>Zurück</span>
+        </button>
+        <button
+          type="button"
+          class="oide-btn oide-btn--compact"
+          aria-label="Einen Block-Schritt vor"
+          disabled={activeStepIndex >= fullRun.trace.length - 1}
+          onClick={() =>
+            setScrubStep(Math.min(fullRun.trace.length - 1, activeStepIndex + 1))
+          }
+        >
+          <span>Vor</span>
+          <StepForwardIcon size={13} />
+        </button>
+        <input
+          type="range"
+          aria-label="Block-Zeitreise"
+          min={0}
+          max={Math.max(0, fullRun.trace.length - 1)}
+          value={Math.max(0, activeStepIndex)}
+          disabled={fullRun.trace.length === 0}
+          onInput={(e) => setScrubStep(Number(e.currentTarget.value))}
+          style={{ flex: "1 1 100px", minWidth: "80px" }}
+        />
+        <span class="oide-code" style={{ whiteSpace: "nowrap", color: "var(--oide-fg-muted)" }}>
+          {fullRun.trace.length === 0 ? 0 : activeStepIndex + 1} / {fullRun.trace.length}
+        </span>
+      </div>
+    ),
+    [activeStepIndex, fullRun.trace.length],
   );
 
   const renderStageTab = useCallback(

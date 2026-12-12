@@ -99,6 +99,9 @@ export function resolveSqlResultNotice(input: {
   return null;
 }
 
+const EMPTY_SCHEMA: ErSchemaModel = { tables: [] };
+const EMPTY_STEPS: readonly QueryStepSnapshot[] = [];
+
 function formatSqlCell(value: unknown): string {
   if (value === null || value === undefined) {
     return "NULL";
@@ -200,8 +203,8 @@ export function SqlWorkspaceView({
     void runQuery(value);
   }, [autoLoadSchema]);
 
-  const schema: ErSchemaModel = response?.schema ?? { tables: [] };
-  const steps: readonly QueryStepSnapshot[] = response?.steps ?? [];
+  const schema: ErSchemaModel = response?.schema ?? EMPTY_SCHEMA;
+  const steps: readonly QueryStepSnapshot[] = response?.steps ?? EMPTY_STEPS;
   const runTooltip = useMemo(() => formatRunTooltipDe("Ausführen"), []);
   const handleRunQuery = useCallback(() => {
     if (!running) {

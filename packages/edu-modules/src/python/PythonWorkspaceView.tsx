@@ -365,7 +365,7 @@ export function PythonWorkspaceView({
   const displayedLocals = activeFrame !== null ? activeFrame.locals : finalLocals;
   const displayedStdout =
     activeFrame !== null ? stdout.slice(0, activeFrame.stdoutLen) : stdout;
-  const localEntries = Object.entries(displayedLocals);
+  const localEntries = useMemo(() => Object.entries(displayedLocals), [displayedLocals]);
 
   const hasAlert =
     exitStatus !== "idle" && exitStatus !== "ok" && exitStatus !== "cancelled";

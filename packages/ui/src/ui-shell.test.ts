@@ -28,6 +28,7 @@ import {
   TerminalIcon,
   TrashIcon,
   UI_PROFILE_MANIFESTS,
+  areSecondarySlotPayloadsEqual,
   createInitialDrawerState,
   deriveMobileNavItems,
   isVirtualKeyboardHeightDrop,
@@ -36,6 +37,7 @@ import {
   reduceDrawerState,
   type IconProps,
   type WorkbenchInspectorTab,
+  type WorkbenchSecondarySlotPayload,
   type WorkbenchToolbarAction,
 } from "./index.js";
 
@@ -519,5 +521,72 @@ describe("2-pane split-slot integration and container queries (#49, #61)", () =>
     ]) {
       expect(workbenchCss, `workbench.css must define ${className}`).toContain(className);
     }
+  });
+
+  it("stabilizes registerSecondarySlot payloads via areSecondarySlotPayloadsEqual to prevent render loops (#49)", () => {
+    const renderPreview = () => null;
+    const renderConsole = () => null;
+    const payloadA: WorkbenchSecondarySlotPayload = {
+      tabs: [
+        { id: "preview", labelDe: "Vorschau", keepMounted: true, render: renderPreview },
+        { id: "console", labelDe: "Konsole", badgeCount: 0, render: renderConsole },
+      ],
+      defaultTabId: "preview",
+      focusTab: { tabId: "preview", seq: 1, revealOnCompact: true },
+    };
+    const payloadSameShape: WorkbenchSecondarySlotPayload = {
+      tabs: [
+        { id: "preview", labelDe: "Vorschau", keepMounted: true, render: renderPreview },
+        { id: "console", labelDe: "Konsole", badgeCount: 0, render: renderConsole },
+      ],
+      defaultTabId: "preview",
+      focusTab: { tabId: "preview", seq: 1, revealOnCompact: true },
+    };
+
+    expect(areSecondarySlotPayloadsEqual(null, null)).toBe(true);
+    expect(areSecondarySlotPayloadsEqual(payloadA, null)).toBe(false);
+    expect(areSecondarySlotPayloadsEqual(payloadA, payloadSameShape)).toBe(true);
+
+    // Must detect actual state changes (badgeCount, focusTab.seq, or updated render closure)
+    expect(
+      areSecondarySlotPayloadsEqual(payloadA, {
+        ...payloadSameShape,
+        tabs: [
+          payloadSameShape.tabs[0]!,
+          { ...payloadSameShape.tabs[1]!, badgeCount: 2 },
+        ],
+      }),
+    ).toBe(false);
+    expect(
+      areSecondarySlotPayloadsEqual(payloadA, {
+        ...payloadSameShape,
+        focusTab: { tabId: "console", seq: 2, revealOnCompact: true },
+      }),
+    ).toBe(false);
+    expect(
+      areSecondarySlotPayloadsEqual(payloadA, {
+        ...payloadSameShape,
+        tabs: [
+          payloadSameShape.tabs[0]!,
+          { ...payloadSameShape.tabs[1]!, render: () => null },
+        ],
+      }),
+    ).toBe(false);
+  });
+
+  it("hides inactive keepMounted panels with visibility: hidden instead of display: none (#49)", () => {
+    const css = readFileSync(new URL("./styles/workbench.css", import.meta.url), "utf8");
+    const inactiveMatch = css.match(
+      /\.oide-keep-mounted-panel\[data-inactive="true"\]\s*\{([^}]*)\}/,
+    );
+    expect(inactiveMatch).not.toBeNull();
+    const block = inactiveMatch![1]!;
+    expect(block).toContain("position: absolute;");
+    expect(block).toContain("inset: 0;");
+    expect(block).toContain("visibility: hidden;");
+    expect(block).toContain("pointer-events: none;");
+    expect(block).toContain("z-index: 0;");
+    expect(block).not.toContain("display: none");
+    expect(css).not.toContain(".oide-keep-mounted-panel[hidden]");
   });
 });

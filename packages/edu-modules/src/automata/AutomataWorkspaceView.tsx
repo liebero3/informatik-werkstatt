@@ -579,7 +579,7 @@ export function AutomataWorkspaceView({
     return base;
   }, [doc.alphabet, doc.kind]);
 
-  const wordChars = [...inputWord];
+  const wordChars = useMemo(() => [...inputWord], [inputWord]);
 
   const renderSimulatorTab = useCallback(
     () => (
