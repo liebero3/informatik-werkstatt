@@ -93,12 +93,12 @@ print(f"Plot gerendert! SVG-Größe: {len(svg)} Zeichen")
   {
     id: "pixel-filter",
     labelDe: "Bildfilter (werkstatt.PixelCanvas)",
-    descriptionDe: "Erzeugt einen 48×48-RGB-Farbverlauf und wandelt die rechte Hälfte in Graustufen um.",
-    source: `# Diffkurs Python: 48x48 RGB-Farbverlauf + Graustufen-Filter
+    descriptionDe: "Erzeugt einen 16×16-RGB-Farbverlauf und wandelt die rechte Hälfte in Graustufen um.",
+    source: `# Diffkurs Python: 16x16 RGB-Farbverlauf + Graustufen-Filter
 from werkstatt import PixelCanvas
 
-W = 48
-H = 48
+W = 16
+H = 16
 img = PixelCanvas(W, H)
 
 # 1. RGB-Farbverlauf erzeugen und rechte Hälfte in Graustufen umwandeln

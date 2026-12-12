@@ -231,12 +231,19 @@ for i in range(3):
     expect(typeof last.stageSeq).toBe("number");
   });
 
-  it("runs all 3 Diffkurs starter examples cleanly to ok with stage output", () => {
+  it("runs all 3 Diffkurs starter examples cleanly to ok in BOTH normal and Debug-Trace mode", () => {
     for (const ex of PYTHON_STARTER_EXAMPLES) {
-      const res = runPython(ex.source);
-      expect(res.exitStatus, `Example '${ex.id}' failed: ${res.diagnostics[0]?.messageDe ?? ""}`).toBe("ok");
-      expect(res.stagePackets.length).toBeGreaterThan(0);
-      expect(res.stdout.length).toBeGreaterThan(0);
+      const fastRes = runPython(ex.source, { trace: false });
+      expect(fastRes.exitStatus, `Fast '${ex.id}' failed: ${fastRes.diagnostics[0]?.messageDe ?? ""}`).toBe("ok");
+      expect(fastRes.diagnostics).toHaveLength(0);
+      expect(fastRes.stagePackets.length).toBeGreaterThan(0);
+      expect(fastRes.stdout.length).toBeGreaterThan(0);
+
+      const traceRes = runPython(ex.source, { trace: true });
+      expect(traceRes.exitStatus, `Trace '${ex.id}' failed: ${traceRes.diagnostics[0]?.messageDe ?? ""}`).toBe("ok");
+      expect(traceRes.diagnostics).toHaveLength(0);
+      expect(traceRes.trace.length).toBeGreaterThan(0);
+      expect(traceRes.stagePackets.length).toBeGreaterThan(0);
     }
   });
 
@@ -302,5 +309,79 @@ print(d["constructor"], d["toString"], __proto__)
     expect(res.exitStatus).toBe("ok");
     expect(res.stdout.trim()).toBe("evil override 123");
     expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined();
+  });
+
+  it("blocks pre-check OOM amplification in formatPyValue/snapshotEnv, str.replace, and str.join", () => {
+    const snapRes = runPython(
+      `
+a = ["x" * 100] * 24
+b = [a] * 24
+c = [b] * 24
+d = [c] * 24
+`,
+      { trace: true },
+    );
+    expect(snapRes.exitStatus).toBe("ok");
+    expect((snapRes.finalLocals["d"] ?? "").length).toBeLessThanOrEqual(260);
+
+    const repRes = runPython(`s = ("a" * 10000).replace("a", "b" * 10000)`);
+    expect(repRes.exitStatus).toBe("memory_limit");
+
+    const joinRes = runPython(`s = ("x" * 1000).join(["y" * 1000] * 100)`);
+    expect(joinRes.exitStatus).toBe("memory_limit");
+  });
+
+  it("rejects recursive parser depth bombs cleanly with syntax_error instead of RangeError", () => {
+    const bombs = [
+      `for ${"(".repeat(9000)}x${")".repeat(9000)} in []: pass`,
+      `${"not ".repeat(500)}True`,
+      `${"-".repeat(500)}1`,
+      `${"2**".repeat(500)}1`,
+    ];
+    for (const src of bombs) {
+      const res = runPython(src);
+      expect(res.exitStatus).toBe("syntax_error");
+      expect(res.diagnostics.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("guards cycles and deep nesting in pyEquals, pyCompareOrder, dictKeyString, and formatPyValue", () => {
+    const eqCycle = runPython(`
+a = []
+a.append(a)
+b = []
+b.append(b)
+x = (a == b)
+`);
+    expect(eqCycle.exitStatus).toBe("runtime_error");
+    expect(eqCycle.diagnostics[0]?.messageDe).toContain("Verschachtelungstiefe");
+
+    const cmpCycle = runPython(`
+a = []
+a.append(a)
+b = []
+b.append(b)
+x = (a < b)
+`);
+    expect(cmpCycle.exitStatus).toBe("runtime_error");
+    expect(cmpCycle.diagnostics[0]?.messageDe).toContain("Verschachtelungstiefe");
+
+    const deepKey = runPython(`
+k = (1,)
+for _ in range(40):
+    k = (k,)
+d = {}
+d[k] = 1
+`);
+    expect(deepKey.exitStatus).toBe("runtime_error");
+    expect(deepKey.diagnostics[0]?.messageDe).toContain("Verschachtelungstiefe");
+
+    const fmtCycle = runPython(`
+a = []
+a.append(a)
+print(a)
+`);
+    expect(fmtCycle.exitStatus).toBe("ok");
+    expect(fmtCycle.stdout.trim()).toBe("[[...]]");
   });
 });

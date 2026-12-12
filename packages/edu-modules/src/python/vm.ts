@@ -30,6 +30,7 @@ export const MAX_CALL_DEPTH = 64;
 export const MAX_STRING_LENGTH = 16_384;
 export const MAX_COLLECTION_SIZE = 10_000;
 export const MAX_STDOUT_BYTES = 65_536;
+export const MAX_STRUCT_DEPTH = 32;
 
 export type PythonExitStatus =
   | "ok"
@@ -272,58 +273,174 @@ function isTruthy(v: PyValue): boolean {
   }
 }
 
-function formatPyValue(v: PyValue, reprMode = false, depth = 0): string {
-  if (depth > 4) return "...";
-  switch (v.kind) {
-    case "none":
-      return "None";
-    case "bool":
-      return v.value ? "True" : "False";
-    case "int":
-      return String(v.value);
-    case "float": {
-      if (Number.isInteger(v.value)) return `${v.value}.0`;
-      return String(v.value);
-    }
-    case "str":
-      return reprMode ? `'${v.value.replaceAll("\\", "\\\\").replaceAll("'", "\\'")}'` : v.value;
-    case "list":
-      return `[${v.items.slice(0, 24).map((x) => formatPyValue(x, true, depth + 1)).join(", ")}${v.items.length > 24 ? ", ..." : ""}]`;
-    case "tuple": {
-      const inner = v.items.slice(0, 24).map((x) => formatPyValue(x, true, depth + 1)).join(", ");
-      return v.items.length === 1 ? `(${inner},)` : `(${inner}${v.items.length > 24 ? ", ..." : ""})`;
-    }
-    case "dict": {
-      const parts: string[] = [];
-      let count = 0;
-      for (const entry of v.entries.values()) {
-        if (count >= 16) {
-          parts.push("...");
-          break;
-        }
-        parts.push(`${formatPyValue(entry.key, true, depth + 1)}: ${formatPyValue(entry.value, true, depth + 1)}`);
-        count += 1;
+function formatPyValue(v: PyValue, reprMode = false, maxChars = MAX_STRING_LENGTH): string {
+  const chunks: string[] = [];
+  const budget = { remaining: Math.max(0, maxChars), truncated: false };
+  const seen = new Set<object>();
+
+  const append = (text: string): void => {
+    if (budget.truncated || text.length === 0) return;
+    if (text.length > budget.remaining) {
+      if (budget.remaining > 0) {
+        chunks.push(text.slice(0, budget.remaining));
       }
-      return `{${parts.join(", ")}}`;
+      chunks.push("...");
+      budget.remaining = 0;
+      budget.truncated = true;
+      return;
     }
-    case "function":
-      return `<function ${v.name}>`;
-    case "bound_method":
-      return `<bound method ${v.fn.name}>`;
-    case "class":
-      return `<class '${v.name}'>`;
-    case "instance":
-      return `<${v.cls.name} object>`;
-    case "module":
-      return `<module '${v.name}'>`;
-    case "builtin":
-      return `<built-in function ${v.name}>`;
-    case "native":
-      return v.repr ? v.repr() : `<${v.typeName}>`;
-  }
+    chunks.push(text);
+    budget.remaining -= text.length;
+  };
+
+  const visit = (val: PyValue, isRepr: boolean, depth: number): void => {
+    if (budget.truncated) return;
+    if (depth > 4) {
+      append("...");
+      return;
+    }
+    switch (val.kind) {
+      case "none":
+        append("None");
+        return;
+      case "bool":
+        append(val.value ? "True" : "False");
+        return;
+      case "int":
+        append(String(val.value));
+        return;
+      case "float":
+        append(Number.isInteger(val.value) ? `${val.value}.0` : String(val.value));
+        return;
+      case "str": {
+        if (!isRepr) {
+          append(val.value);
+          return;
+        }
+        append("'");
+        const sliceLen = Math.min(val.value.length, budget.remaining + 1);
+        const escaped = val.value
+          .slice(0, sliceLen)
+          .replaceAll("\\", "\\\\")
+          .replaceAll("'", "\\'");
+        append(escaped);
+        if (!budget.truncated) {
+          append("'");
+        }
+        return;
+      }
+      case "list": {
+        if (seen.has(val)) {
+          append("[...]");
+          return;
+        }
+        seen.add(val);
+        try {
+          append("[");
+          const limit = Math.min(val.items.length, 24);
+          for (let i = 0; i < limit && !budget.truncated; i++) {
+            if (i > 0) append(", ");
+            visit(val.items[i]!, true, depth + 1);
+          }
+          if (!budget.truncated && val.items.length > 24) {
+            append(", ...");
+          }
+          if (!budget.truncated) append("]");
+        } finally {
+          seen.delete(val);
+        }
+        return;
+      }
+      case "tuple": {
+        if (seen.has(val)) {
+          append("(...)");
+          return;
+        }
+        seen.add(val);
+        try {
+          append("(");
+          const limit = Math.min(val.items.length, 24);
+          for (let i = 0; i < limit && !budget.truncated; i++) {
+            if (i > 0) append(", ");
+            visit(val.items[i]!, true, depth + 1);
+          }
+          if (!budget.truncated) {
+            if (val.items.length === 1) append(",");
+            else if (val.items.length > 24) append(", ...");
+            append(")");
+          }
+        } finally {
+          seen.delete(val);
+        }
+        return;
+      }
+      case "dict": {
+        if (seen.has(val)) {
+          append("{...}");
+          return;
+        }
+        seen.add(val);
+        try {
+          append("{");
+          let count = 0;
+          for (const entry of val.entries.values()) {
+            if (budget.truncated) break;
+            if (count > 0) append(", ");
+            if (count >= 16) {
+              append("...");
+              break;
+            }
+            visit(entry.key, true, depth + 1);
+            append(": ");
+            visit(entry.value, true, depth + 1);
+            count += 1;
+          }
+          if (!budget.truncated) append("}");
+        } finally {
+          seen.delete(val);
+        }
+        return;
+      }
+      case "function":
+        append(`<function ${val.name}>`);
+        return;
+      case "bound_method":
+        append(`<bound method ${val.fn.name}>`);
+        return;
+      case "class":
+        append(`<class '${val.name}'>`);
+        return;
+      case "instance":
+        append(`<${val.cls.name} object>`);
+        return;
+      case "module":
+        append(`<module '${val.name}'>`);
+        return;
+      case "builtin":
+        append(`<built-in function ${val.name}>`);
+        return;
+      case "native":
+        append(val.repr ? val.repr() : `<${val.typeName}>`);
+        return;
+    }
+  };
+
+  visit(v, reprMode, 0);
+  return chunks.join("");
 }
 
-function dictKeyString(key: PyValue, line: number): string {
+function dictKeyString(
+  key: PyValue,
+  line: number,
+  depth = 0,
+  seen: Set<object> = new Set(),
+): string {
+  if (depth > MAX_STRUCT_DEPTH) {
+    throw new PyRuntimeError(
+      "Maximale Verschachtelungstiefe beim Vergleichen überschritten.",
+      line,
+    );
+  }
   switch (key.kind) {
     case "str":
       return `s:${key.value}`;
@@ -334,8 +451,34 @@ function dictKeyString(key: PyValue, line: number): string {
       return `n:${key.value ? 1 : 0}`;
     case "none":
       return "none";
-    case "tuple":
-      return `t:(${key.items.map((k) => dictKeyString(k, line)).join(",")})`;
+    case "tuple": {
+      if (seen.has(key)) {
+        throw new PyRuntimeError(
+          "Maximale Verschachtelungstiefe beim Vergleichen überschritten.",
+          line,
+        );
+      }
+      seen.add(key);
+      try {
+        const parts: string[] = [];
+        let totalLen = 4;
+        for (let i = 0; i < key.items.length; i++) {
+          const part = dictKeyString(key.items[i]!, line, depth + 1, seen);
+          totalLen += part.length + 1;
+          if (totalLen > MAX_STRING_LENGTH) {
+            throw new PyRuntimeLimitError(
+              "memory_limit",
+              `Schlüsselgröße überschreitet das Limit (${MAX_STRING_LENGTH} Zeichen).`,
+              line,
+            );
+          }
+          parts.push(part);
+        }
+        return `t:(${parts.join(",")})`;
+      } finally {
+        seen.delete(key);
+      }
+    }
     default:
       throw new PyRuntimeError(
         `Typ '${pyTypeName(key)}' kann nicht als Schlüssel in einem Wörterbuch verwendet werden.`,
@@ -344,8 +487,21 @@ function dictKeyString(key: PyValue, line: number): string {
   }
 }
 
-function pyEquals(a: PyValue, b: PyValue): boolean {
+function pyEquals(
+  a: PyValue,
+  b: PyValue,
+  line: number,
+  depth = 0,
+  activeA: Set<object> = new Set(),
+  activeB: Set<object> = new Set(),
+): boolean {
   if (a === b) return true;
+  if (depth > MAX_STRUCT_DEPTH) {
+    throw new PyRuntimeError(
+      "Maximale Verschachtelungstiefe beim Vergleichen überschritten.",
+      line,
+    );
+  }
   if (isNumeric(a) && isNumeric(b)) {
     const na = a.kind === "bool" ? (a.value ? 1 : 0) : a.value;
     const nb = b.kind === "bool" ? (b.value ? 1 : 0) : b.value;
@@ -359,28 +515,69 @@ function pyEquals(a: PyValue, b: PyValue): boolean {
       return a.value === (b as { value: string }).value;
     case "list":
     case "tuple": {
+      if (activeA.has(a) || activeB.has(b)) {
+        throw new PyRuntimeError(
+          "Maximale Verschachtelungstiefe beim Vergleichen überschritten.",
+          line,
+        );
+      }
       const bItems = (b as { items: readonly PyValue[] }).items;
       if (a.items.length !== bItems.length) return false;
-      for (let i = 0; i < a.items.length; i++) {
-        if (!pyEquals(a.items[i]!, bItems[i]!)) return false;
+      activeA.add(a);
+      activeB.add(b);
+      try {
+        for (let i = 0; i < a.items.length; i++) {
+          if (!pyEquals(a.items[i]!, bItems[i]!, line, depth + 1, activeA, activeB)) return false;
+        }
+        return true;
+      } finally {
+        activeA.delete(a);
+        activeB.delete(b);
       }
-      return true;
     }
     case "dict": {
+      if (activeA.has(a) || activeB.has(b)) {
+        throw new PyRuntimeError(
+          "Maximale Verschachtelungstiefe beim Vergleichen überschritten.",
+          line,
+        );
+      }
       const bEntries = (b as { entries: Map<string, { key: PyValue; value: PyValue }> }).entries;
       if (a.entries.size !== bEntries.size) return false;
-      for (const [k, entry] of a.entries) {
-        const other = bEntries.get(k);
-        if (other === undefined || !pyEquals(entry.value, other.value)) return false;
+      activeA.add(a);
+      activeB.add(b);
+      try {
+        for (const [k, entry] of a.entries) {
+          const other = bEntries.get(k);
+          if (other === undefined || !pyEquals(entry.value, other.value, line, depth + 1, activeA, activeB)) {
+            return false;
+          }
+        }
+        return true;
+      } finally {
+        activeA.delete(a);
+        activeB.delete(b);
       }
-      return true;
     }
     default:
       return false;
   }
 }
 
-function pyCompareOrder(a: PyValue, b: PyValue, line: number): number {
+function pyCompareOrder(
+  a: PyValue,
+  b: PyValue,
+  line: number,
+  depth = 0,
+  activeA: Set<object> = new Set(),
+  activeB: Set<object> = new Set(),
+): number {
+  if (depth > MAX_STRUCT_DEPTH) {
+    throw new PyRuntimeError(
+      "Maximale Verschachtelungstiefe beim Vergleichen überschritten.",
+      line,
+    );
+  }
   if (isNumeric(a) && isNumeric(b)) {
     const na = a.kind === "bool" ? (a.value ? 1 : 0) : a.value;
     const nb = b.kind === "bool" ? (b.value ? 1 : 0) : b.value;
@@ -390,12 +587,25 @@ function pyCompareOrder(a: PyValue, b: PyValue, line: number): number {
     return a.value < b.value ? -1 : a.value > b.value ? 1 : 0;
   }
   if ((a.kind === "list" && b.kind === "list") || (a.kind === "tuple" && b.kind === "tuple")) {
-    const len = Math.min(a.items.length, b.items.length);
-    for (let i = 0; i < len; i++) {
-      const cmp = pyCompareOrder(a.items[i]!, b.items[i]!, line);
-      if (cmp !== 0) return cmp;
+    if (activeA.has(a) || activeB.has(b)) {
+      throw new PyRuntimeError(
+        "Maximale Verschachtelungstiefe beim Vergleichen überschritten.",
+        line,
+      );
     }
-    return a.items.length < b.items.length ? -1 : a.items.length > b.items.length ? 1 : 0;
+    activeA.add(a);
+    activeB.add(b);
+    try {
+      const len = Math.min(a.items.length, b.items.length);
+      for (let i = 0; i < len; i++) {
+        const cmp = pyCompareOrder(a.items[i]!, b.items[i]!, line, depth + 1, activeA, activeB);
+        if (cmp !== 0) return cmp;
+      }
+      return a.items.length < b.items.length ? -1 : a.items.length > b.items.length ? 1 : 0;
+    } finally {
+      activeA.delete(a);
+      activeB.delete(b);
+    }
   }
   throw new PyRuntimeError(
     `Vergleich zwischen '${pyTypeName(a)}' und '${pyTypeName(b)}' nicht möglich.`,
@@ -610,7 +820,7 @@ class PythonVm {
       if (v.kind === "module" || v.kind === "builtin" || v.kind === "function" || v.kind === "class") {
         continue;
       }
-      out[k] = formatPyValue(v, true);
+      out[k] = formatPyValue(v, true, 256);
       count += 1;
     }
     return out;
@@ -967,10 +1177,10 @@ class PythonVm {
           let ok = false;
           switch (op) {
             case "==":
-              ok = pyEquals(left, right);
+              ok = pyEquals(left, right, expr.line);
               break;
             case "!=":
-              ok = !pyEquals(left, right);
+              ok = !pyEquals(left, right, expr.line);
               break;
             case "<":
               ok = pyCompareOrder(left, right, expr.line) < 0;
@@ -1061,7 +1271,7 @@ class PythonVm {
       return container.value.includes(item.value);
     }
     if (container.kind === "list" || container.kind === "tuple") {
-      return container.items.some((x) => pyEquals(x, item));
+      return container.items.some((x) => pyEquals(x, item, line));
     }
     if (container.kind === "dict") {
       return container.entries.has(dictKeyString(item, line));
@@ -1495,12 +1705,30 @@ class PythonVm {
           name: "str.join",
           call: (args, _k, _v, l) => {
             const items = materializeIterable(args[0] ?? PY_NONE, l);
-            const strs = items.map((x) => {
+            const strs: string[] = [];
+            let totalLen = items.length > 1 ? (items.length - 1) * str.length : 0;
+            if (totalLen > MAX_STRING_LENGTH) {
+              throw new PyRuntimeLimitError(
+                "memory_limit",
+                `Zeichenkettenlimit (${MAX_STRING_LENGTH} Zeichen) überschritten.`,
+                l,
+              );
+            }
+            for (let i = 0; i < items.length; i++) {
+              const x = items[i]!;
               if (x.kind !== "str") {
                 throw new PyRuntimeError("join() erwartet eine Sequenz aus Zeichenketten.", l);
               }
-              return x.value;
-            });
+              totalLen += x.value.length;
+              if (totalLen > MAX_STRING_LENGTH) {
+                throw new PyRuntimeLimitError(
+                  "memory_limit",
+                  `Zeichenkettenlimit (${MAX_STRING_LENGTH} Zeichen) überschritten.`,
+                  l,
+                );
+              }
+              strs.push(x.value);
+            }
             return pyStr(strs.join(str), l);
           },
         };
@@ -1512,7 +1740,54 @@ class PythonVm {
             if (args.length < 2 || args[0]!.kind !== "str" || args[1]!.kind !== "str") {
               throw new PyRuntimeError("replace(alt, neu) erwartet zwei Zeichenketten.", l);
             }
-            return pyStr(str.replaceAll(args[0]!.value, args[1]!.value), l);
+            const oldStr = args[0]!.value;
+            const newStr = args[1]!.value;
+            if (oldStr.length === 0) {
+              const projected = str.length + (str.length + 1) * newStr.length;
+              if (projected > MAX_STRING_LENGTH) {
+                throw new PyRuntimeLimitError(
+                  "memory_limit",
+                  `Zeichenkettenlimit (${MAX_STRING_LENGTH} Zeichen) überschritten.`,
+                  l,
+                );
+              }
+              let out = newStr;
+              for (let i = 0; i < str.length; i++) {
+                out += str[i]! + newStr;
+              }
+              return pyStr(out, l);
+            }
+            const parts: string[] = [];
+            let resultLen = 0;
+            let pos = 0;
+            while (true) {
+              const idx = str.indexOf(oldStr, pos);
+              if (idx === -1) {
+                const tail = str.slice(pos);
+                resultLen += tail.length;
+                if (resultLen > MAX_STRING_LENGTH) {
+                  throw new PyRuntimeLimitError(
+                    "memory_limit",
+                    `Zeichenkettenlimit (${MAX_STRING_LENGTH} Zeichen) überschritten.`,
+                    l,
+                  );
+                }
+                parts.push(tail);
+                break;
+              }
+              const chunk = str.slice(pos, idx);
+              resultLen += chunk.length + newStr.length;
+              if (resultLen > MAX_STRING_LENGTH) {
+                throw new PyRuntimeLimitError(
+                  "memory_limit",
+                  `Zeichenkettenlimit (${MAX_STRING_LENGTH} Zeichen) überschritten.`,
+                  l,
+                );
+              }
+              parts.push(chunk, newStr);
+              pos = idx + oldStr.length;
+            }
+            return pyStr(parts.join(""), l);
           },
         };
       case "startswith":

@@ -277,7 +277,7 @@ export function StageViewport({
     const clamped = Math.max(0, Math.min(renderer.history.maxSeq, Math.floor(seekSeq)));
     renderer.seekToSeq(clamped);
     setCurrentSeq(clamped);
-  }, [seekSeq]);
+  }, [activePackets, seekSeq]);
 
   // Sync overlay flags
   useEffect(() => {

@@ -167,6 +167,15 @@ class PythonParser {
     this.depth -= 1;
   }
 
+  private withDepth<T>(tok: PythonToken, fn: () => T): T {
+    this.enterDepth(tok);
+    try {
+      return fn();
+    } finally {
+      this.leaveDepth();
+    }
+  }
+
   private peek(offset = 0): PythonToken {
     const idx = Math.min(this.pos + offset, this.tokens.length - 1);
     return this.tokens[idx]!;
@@ -453,23 +462,28 @@ class PythonParser {
   }
 
   private parseForTarget(): PyAssignTarget {
-    const first = this.parseSingleForTarget();
-    if (this.peek().kind !== ",") {
-      return first;
-    }
-    const elements: PyAssignTarget[] = [first];
-    while (this.match(",")) {
-      if (this.peek().kind === "in") break;
-      elements.push(this.parseSingleForTarget());
-    }
-    return { kind: "TupleTarget", elements, line: first.line, col: first.col };
+    return this.withDepth(this.peek(), () => {
+      const first = this.parseSingleForTarget();
+      if (this.peek().kind !== ",") {
+        return first;
+      }
+      const elements: PyAssignTarget[] = [first];
+      while (this.match(",")) {
+        if (this.peek().kind === "in") break;
+        elements.push(this.parseSingleForTarget());
+      }
+      return { kind: "TupleTarget", elements, line: first.line, col: first.col };
+    });
   }
 
   private parseSingleForTarget(): PyAssignTarget {
+    const tok = this.peek();
     if (this.match("(")) {
-      const inner = this.parseForTarget();
-      this.expect(")", "')'");
-      return inner;
+      return this.withDepth(tok, () => {
+        const inner = this.parseForTarget();
+        this.expect(")", "')'");
+        return inner;
+      });
     }
     const nameTok = this.expect("IDENT", "Schleifenvariable");
     return { kind: "NameTarget", name: nameTok.value, line: nameTok.line, col: nameTok.col };
@@ -638,8 +652,10 @@ class PythonParser {
     if (this.peek().kind === "not") {
       const tok = this.advance();
       this.bumpNode(tok);
-      const operand = this.parseNot();
-      return { kind: "UnaryExpr", op: "not", operand, line: tok.line, col: tok.col };
+      return this.withDepth(tok, () => {
+        const operand = this.parseNot();
+        return { kind: "UnaryExpr", op: "not", operand, line: tok.line, col: tok.col };
+      });
     }
     return this.parseComparison();
   }
@@ -723,14 +739,16 @@ class PythonParser {
     if (this.peek().kind === "-" || this.peek().kind === "+") {
       const opTok = this.advance();
       this.bumpNode(opTok);
-      const operand = this.parseUnary();
-      return {
-        kind: "UnaryExpr",
-        op: opTok.kind as "-" | "+",
-        operand,
-        line: opTok.line,
-        col: opTok.col,
-      };
+      return this.withDepth(opTok, () => {
+        const operand = this.parseUnary();
+        return {
+          kind: "UnaryExpr",
+          op: opTok.kind as "-" | "+",
+          operand,
+          line: opTok.line,
+          col: opTok.col,
+        };
+      });
     }
     return this.parsePower();
   }
@@ -741,15 +759,17 @@ class PythonParser {
       const opTok = this.advance();
       this.bumpNode(opTok);
       // Right-associative & binds tighter than unary on the right (2 ** -1, 2 ** 3 ** 2)
-      const exponent = this.parseUnary();
-      return {
-        kind: "BinaryExpr",
-        op: "**",
-        left: base,
-        right: exponent,
-        line: opTok.line,
-        col: opTok.col,
-      };
+      return this.withDepth(opTok, () => {
+        const exponent = this.parseUnary();
+        return {
+          kind: "BinaryExpr",
+          op: "**",
+          left: base,
+          right: exponent,
+          line: opTok.line,
+          col: opTok.col,
+        };
+      });
     }
     return base;
   }
@@ -852,7 +872,8 @@ class PythonParser {
 
   private parsePrimary(): PyExpr {
     const tok = this.peek();
-    this.bumpNode(tok);
+    return this.withDepth(tok, () => {
+      this.bumpNode(tok);
 
     if (tok.kind === "NUMBER") {
       this.advance();
@@ -966,6 +987,7 @@ class PythonParser {
       tok.line,
       tok.col,
     );
+    });
   }
 }
 
