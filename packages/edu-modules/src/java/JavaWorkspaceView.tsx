@@ -365,9 +365,30 @@ export function JavaWorkspaceView({
     activeRunTokenRef.current += 1;
     execClientRef.current?.cancel();
     setIsRunning(false);
+    setShowRunningUi(false);
+    setElapsedMs(0);
     setExitStatus("cancelled");
     setActiveTab("console");
   }, []);
+
+  // Listen for Escape on `window` ONLY while a run is active so blurred/disabled
+  // buttons never swallow Escape, while leaving CodeMirror Esc->Tab untouched when idle.
+  useEffect(() => {
+    if (!isRunning || typeof window === "undefined") {
+      return;
+    }
+    const handleWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.key !== "Escape") {
+        return;
+      }
+      e.preventDefault();
+      handleStopRun();
+    };
+    window.addEventListener("keydown", handleWindowKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleWindowKeyDown);
+    };
+  }, [handleStopRun, isRunning]);
 
   const runJava = useCallback(
     (sourceToRun: string, mode: "fast" | "debug") => {
@@ -446,8 +467,10 @@ export function JavaWorkspaceView({
           }
           setIsRunning(false);
 
-          if (outcome.status === "cancelled") {
-            setExitStatus("cancelled");
+          if (outcome.status === "cancelled" || latestValueRef.current !== sourceToRun) {
+            if (outcome.status === "cancelled") {
+              setExitStatus("cancelled");
+            }
             return;
           }
           if (outcome.status === "error") {
@@ -508,8 +531,10 @@ export function JavaWorkspaceView({
           return;
         }
         setIsRunning(false);
-        if (outcome.status === "cancelled") {
-          setExitStatus("cancelled");
+        if (outcome.status === "cancelled" || latestValueRef.current !== sourceToRun) {
+          if (outcome.status === "cancelled") {
+            setExitStatus("cancelled");
+          }
           return;
         }
         if (outcome.status === "error") {
@@ -589,6 +614,12 @@ export function JavaWorkspaceView({
       setSelectedExample(exampleId);
       const ex = JAVA_STARTER_EXAMPLES.find((e) => e.id === (exampleId as JavaStarterExampleId));
       if (!ex) return;
+      // Cancel any in-flight worker run before replacing the editor source.
+      activeRunTokenRef.current += 1;
+      execClientRef.current?.cancel();
+      setIsRunning(false);
+      setShowRunningUi(false);
+      setElapsedMs(0);
       immediateNextLspRef.current = true;
       onChange?.(ex.source);
     },
@@ -687,11 +718,6 @@ export function JavaWorkspaceView({
   return (
     <div
       onKeyDown={(e) => {
-        if (e.key === "Escape" && isRunning) {
-          e.preventDefault();
-          handleStopRun();
-          return;
-        }
         if (isRunShortcutEvent(e)) {
           e.preventDefault();
           if (e.repeat) return;

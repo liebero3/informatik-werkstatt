@@ -145,6 +145,7 @@ export function PythonWorkspaceView({
   const [selectedExample, setSelectedExample] = useState<string>("");
   const [stdout, setStdout] = useState<string>("");
   const [diagnostics, setDiagnostics] = useState<readonly PythonDiagnostic[]>([]);
+  const [diagnosticsSource, setDiagnosticsSource] = useState<string | null>(null);
   const [exitStatus, setExitStatus] = useState<PythonExitStatus | "idle" | "cancelled">("idle");
   const [stepsExecuted, setStepsExecuted] = useState<number>(0);
   const [stagePackets, setStagePackets] = useState<readonly CommandBatchPacket[]>([]);
@@ -159,6 +160,8 @@ export function PythonWorkspaceView({
 
   const execClientRef = useRef<PythonExecWorkerClient | null>(null);
   const activeRunTokenRef = useRef<number>(0);
+  const latestValueRef = useRef<string>(value);
+  latestValueRef.current = value;
   if (execClientRef.current === null) {
     execClientRef.current = new PythonExecWorkerClient();
   }
@@ -199,6 +202,13 @@ export function PythonWorkspaceView({
       activeRunTokenRef.current += 1;
       execClientRef.current?.cancel();
       setIsRunning(false);
+      setShowRunningUi(false);
+      setElapsedMs(0);
+      setDiagnostics([]);
+      setDiagnosticsSource(null);
+      setStdout("");
+      setTraceFrames([]);
+      setTraceIndex(-1);
       setExitStatus("cancelled");
     }
   }, [isRunning, readOnly]);
@@ -211,16 +221,21 @@ export function PythonWorkspaceView({
     [onEditorReady],
   );
 
+  const activeDiagnostics = useMemo(
+    () => (diagnosticsSource === value ? diagnostics : []),
+    [diagnostics, diagnosticsSource, value],
+  );
+
   const editorDiagnostics = useMemo<readonly EditorDiagnostic[]>(
     () =>
-      diagnostics.map((d, idx) => ({
+      activeDiagnostics.map((d, idx) => ({
         id: `py-${d.line}-${d.col}-${idx}`,
         severity: d.severity,
         message: d.messageDe,
         line: d.line,
         column: d.col,
       })),
-    [diagnostics],
+    [activeDiagnostics],
   );
 
   const optOutActive = useMemo(() => hasPythonOptOut(value), [value]);
@@ -229,9 +244,35 @@ export function PythonWorkspaceView({
     activeRunTokenRef.current += 1;
     execClientRef.current?.cancel();
     setIsRunning(false);
+    setShowRunningUi(false);
+    setElapsedMs(0);
+    setDiagnostics([]);
+    setDiagnosticsSource(null);
+    setStdout("");
+    setTraceFrames([]);
+    setTraceIndex(-1);
     setExitStatus("cancelled");
     setActiveTab("console");
   }, []);
+
+  // Listen for Escape on `window` ONLY while a run is active so blurred/disabled
+  // buttons never swallow Escape, while leaving CodeMirror Esc->Tab untouched when idle.
+  useEffect(() => {
+    if (!isRunning || typeof window === "undefined") {
+      return;
+    }
+    const handleWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.key !== "Escape") {
+        return;
+      }
+      e.preventDefault();
+      handleStopRun();
+    };
+    window.addEventListener("keydown", handleWindowKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleWindowKeyDown);
+    };
+  }, [handleStopRun, isRunning]);
 
   const executePython = useCallback((sourceToRun: string, traceMode: boolean) => {
     const client = execClientRef.current;
@@ -248,8 +289,15 @@ export function PythonWorkspaceView({
         }
         setIsRunning(false);
 
-        if (outcome.status === "cancelled") {
-          setExitStatus("cancelled");
+        if (outcome.status === "cancelled" || latestValueRef.current !== sourceToRun) {
+          if (outcome.status === "cancelled") {
+            setDiagnostics([]);
+            setDiagnosticsSource(null);
+            setStdout("");
+            setTraceFrames([]);
+            setTraceIndex(-1);
+            setExitStatus("cancelled");
+          }
           return;
         }
         if (outcome.status === "error") {
@@ -262,6 +310,7 @@ export function PythonWorkspaceView({
               messageDe: outcome.message,
             },
           ]);
+          setDiagnosticsSource(sourceToRun);
           setActiveTab("console");
           return;
         }
@@ -270,6 +319,7 @@ export function PythonWorkspaceView({
         setExitStatus(res.exitStatus);
         setStdout(res.stdout);
         setDiagnostics(res.diagnostics);
+        setDiagnosticsSource(sourceToRun);
         setStepsExecuted(res.stepsExecuted);
         setStagePackets(res.stagePackets);
         setFinalLocals(res.finalLocals);
@@ -321,22 +371,17 @@ export function PythonWorkspaceView({
       resolvePythonConsoleNotice({
         exitStatus,
         displayedStdout,
-        hasDiagnostics: diagnostics.length > 0,
+        hasDiagnostics: activeDiagnostics.length > 0,
         hasStageOutput: stagePackets.length > 0,
         inTimeTravelFrame: activeFrame !== null,
         examMode,
       }),
-    [activeFrame, diagnostics.length, displayedStdout, examMode, exitStatus, stagePackets.length],
+    [activeDiagnostics.length, activeFrame, displayedStdout, examMode, exitStatus, stagePackets.length],
   );
 
   return (
     <div
       onKeyDown={(e) => {
-        if (e.key === "Escape" && isRunning) {
-          e.preventDefault();
-          handleStopRun();
-          return;
-        }
         if (isRunShortcutEvent(e)) {
           e.preventDefault();
           if (e.repeat) return;
@@ -420,6 +465,12 @@ export function PythonWorkspaceView({
             setSelectedExample(id);
             const found = PYTHON_STARTER_EXAMPLES.find((ex) => ex.id === id);
             if (found && onChange) {
+              // Cancel any in-flight worker run before replacing the editor source.
+              activeRunTokenRef.current += 1;
+              execClientRef.current?.cancel();
+              setIsRunning(false);
+              setShowRunningUi(false);
+              setElapsedMs(0);
               onChange(found.source);
             }
           }}
@@ -491,7 +542,7 @@ export function PythonWorkspaceView({
       </div>
 
       {/* Diagnostics Alert Banner */}
-      {hasAlert || diagnostics.length > 0 ? (
+      {exitStatus !== "cancelled" && (hasAlert || activeDiagnostics.length > 0) ? (
         <div
           role="alert"
           style={{
@@ -506,7 +557,7 @@ export function PythonWorkspaceView({
           }}
         >
           <strong>{exitStatusLabelDe(exitStatus)}:</strong>{" "}
-          {diagnostics.length > 0 ? (
+          {activeDiagnostics.length > 0 ? (
             <ul
               style={{
                 listStyle: "none",
@@ -517,7 +568,7 @@ export function PythonWorkspaceView({
                 gap: "4px",
               }}
             >
-              {diagnostics.map((d, idx) => (
+              {activeDiagnostics.map((d, idx) => (
                 <li key={`py-diag-${d.line}-${d.col}-${idx}`}>
                   <button
                     type="button"
@@ -764,7 +815,24 @@ export function PythonWorkspaceView({
 
             {activeTab === "console" ? (
               <div style={{ padding: "12px", minWidth: 0, maxWidth: "100%" }}>
-                {displayedStdout.length > 0 ? (
+                {consoleNotice !== null && consoleNotice.kind === "cancelled" ? (
+                  <div
+                    role="status"
+                    style={{
+                      padding: "10px 12px",
+                      borderRadius: "8px",
+                      border: "1px solid var(--oide-border)",
+                      background: "var(--oide-surface-raised)",
+                      color: "var(--oide-fg-muted)",
+                      fontSize: "13px",
+                      lineHeight: 1.5,
+                      minWidth: 0,
+                      maxWidth: "100%",
+                    }}
+                  >
+                    <div>{consoleNotice.message}</div>
+                  </div>
+                ) : displayedStdout.length > 0 ? (
                   <pre
                     class="oide-code"
                     style={{
