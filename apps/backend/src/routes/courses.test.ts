@@ -316,4 +316,144 @@ describe("SpeedGrader 2.0 Course Submissions & Feedback Routes", () => {
     expect(freeSubmission!.assignmentTitle).toBe("Freie Abgabe");
     expect(JSON.stringify(blindAllList)).not.toContain("Max Mustermann");
   });
+
+  it("persists and returns instructionsMarkdown on assignment summary and workspace detail endpoints (#42)", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const teacherLogin = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/auth/dev-login",
+      headers: { host: "localhost" },
+      payload: {
+        username: "lehrer.task",
+        displayName: "Lehrkraft Aufgabe",
+        role: "teacher",
+      },
+    });
+    expect(teacherLogin.statusCode).toBe(200);
+    const teacher = teacherLogin.json() as { accessToken: string };
+    const teacherHeaders = {
+      host: "localhost",
+      authorization: `Bearer ${teacher.accessToken}`,
+    };
+
+    const studentLogin = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/auth/dev-login",
+      headers: { host: "localhost" },
+      payload: {
+        username: "schueler.task",
+        displayName: "Schüler Aufgabe",
+        role: "student",
+      },
+    });
+    expect(studentLogin.statusCode).toBe(200);
+    const student = studentLogin.json() as {
+      accessToken: string;
+      principal: { userId: string };
+    };
+    const studentHeaders = {
+      host: "localhost",
+      authorization: `Bearer ${student.accessToken}`,
+    };
+
+    const courseRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/courses",
+      headers: teacherHeaders,
+      payload: {
+        slug: "2026-27/q1-inf-tasks",
+        title: "Q1 Aufgabenstellungen",
+        schoolYear: "2026/27",
+      },
+    });
+    expect(courseRes.statusCode).toBe(201);
+    const course = courseRes.json() as { id: string };
+
+    backend.dbManager.writeTx((db) => {
+      db.prepare(
+        "INSERT INTO course_memberships (course_id, user_id, role, source) VALUES (?, ?, 'student', 'manual')",
+      ).run(Number(course.id), Number(student.principal.userId));
+    });
+
+    const instructionsMd =
+      "# Warteschlange (NRW Queue)\n\nImplementiere die Methode `druckeAlle(Queue<String> q)`.\n";
+
+    // 1. Assignment WITH instructionsMarkdown
+    const withTaskRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/courses/${course.id}/assignments`,
+      headers: teacherHeaders,
+      payload: {
+        slug: "q1-tasks/queue-with-md",
+        title: "Warteschlange mit Anleitung",
+        moduleKind: "java",
+        instructionsMarkdown: instructionsMd,
+      },
+    });
+    expect(withTaskRes.statusCode).toBe(201);
+    const withTask = withTaskRes.json() as { id: string; instructionsMarkdown?: string };
+    expect(withTask.instructionsMarkdown).toBe(instructionsMd);
+
+    // 2. Assignment with whitespace-only instructionsMarkdown -> omitted
+    const emptyTaskRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/courses/${course.id}/assignments`,
+      headers: teacherHeaders,
+      payload: {
+        slug: "q1-tasks/queue-empty-md",
+        title: "Warteschlange ohne Anleitung",
+        moduleKind: "java",
+        instructionsMarkdown: "   \n\t  ",
+      },
+    });
+    expect(emptyTaskRes.statusCode).toBe(201);
+    const emptyTask = emptyTaskRes.json() as { id: string; instructionsMarkdown?: string };
+    expect(emptyTask.instructionsMarkdown).toBeUndefined();
+
+    // 3. GET /courses/:courseId/assignments returns instructionsMarkdown only when non-empty
+    const listRes = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/courses/${course.id}/assignments`,
+      headers: studentHeaders,
+    });
+    expect(listRes.statusCode).toBe(200);
+    const list = listRes.json() as Array<{ id: string; instructionsMarkdown?: string }>;
+    expect(list.find((a) => a.id === withTask.id)?.instructionsMarkdown).toBe(instructionsMd);
+    expect(list.find((a) => a.id === emptyTask.id)?.instructionsMarkdown).toBeUndefined();
+
+    // 4. POST /assignments/:id/open and GET /workspaces/:wsId return instructionsMarkdown
+    const openWithRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/assignments/${withTask.id}/open`,
+      headers: studentHeaders,
+    });
+    expect(openWithRes.statusCode).toBe(201);
+    const openedWs = openWithRes.json() as { id: string; instructionsMarkdown?: string };
+    expect(openedWs.instructionsMarkdown).toBe(instructionsMd);
+
+    const getWsRes = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/workspaces/${openedWs.id}`,
+      headers: studentHeaders,
+    });
+    expect(getWsRes.statusCode).toBe(200);
+    expect((getWsRes.json() as { instructionsMarkdown?: string }).instructionsMarkdown).toBe(
+      instructionsMd,
+    );
+
+    // 5. Opening assignment with empty instructions omits instructionsMarkdown
+    const openEmptyRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/assignments/${emptyTask.id}/open`,
+      headers: studentHeaders,
+    });
+    expect(openEmptyRes.statusCode).toBe(201);
+    expect(
+      (openEmptyRes.json() as { instructionsMarkdown?: string }).instructionsMarkdown,
+    ).toBeUndefined();
+  });
 });

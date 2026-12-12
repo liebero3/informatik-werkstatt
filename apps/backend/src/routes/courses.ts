@@ -35,6 +35,7 @@ const CreateCourseAssignmentBodySchema = Type.Object(
     templateSlug: Type.Optional(CanonicalSlugSchema),
     continueFromSlug: Type.Optional(CanonicalSlugSchema),
     dueAt: Type.Optional(IsoUtcTimestampSchema),
+    instructionsMarkdown: Type.Optional(Type.String({ maxLength: 100_000 })),
     starterFiles: Type.Optional(
       Type.Array(
         Type.Object(
@@ -108,6 +109,7 @@ interface AssignmentRow {
   template_slug_ref: string | null;
   continue_from_slug: string | null;
   due_at: string | null;
+  instructions_md: string;
   config_json: string;
 }
 
@@ -190,6 +192,9 @@ function mapAssignmentSummary(row: AssignmentRow): AssignmentSummary {
       ? { continueFromSlug: row.continue_from_slug }
       : {}),
     ...(row.due_at !== null ? { dueAt: row.due_at } : {}),
+    ...(row.instructions_md.trim().length > 0
+      ? { instructionsMarkdown: row.instructions_md }
+      : {}),
   };
 }
 
@@ -428,7 +433,7 @@ export function registerCourseRoutes(
         return db
           .prepare(
             `SELECT id, school_id, course_id, block_slug, slug, title, kind, preset,
-                    template_slug_ref, continue_from_slug, due_at, config_json
+                    template_slug_ref, continue_from_slug, due_at, instructions_md, config_json
                FROM assignments
               WHERE course_id = ?
               ORDER BY position ASC, id ASC`,
@@ -507,8 +512,8 @@ export function registerCourseRoutes(
               `INSERT INTO assignments (
                  school_id, course_id, block_slug, slug, title, kind,
                  preset, template_slug_ref, continue_from_slug, due_at,
-                 config_json, created_by
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                 instructions_md, config_json, created_by
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             )
             .run(
               course.school_id,
@@ -521,6 +526,7 @@ export function registerCourseRoutes(
               body.templateSlug ?? null,
               body.continueFromSlug ?? null,
               body.dueAt ?? null,
+              body.instructionsMarkdown ?? "",
               configJson,
               userId,
             );
@@ -528,7 +534,7 @@ export function registerCourseRoutes(
           return db
             .prepare(
               `SELECT id, school_id, course_id, block_slug, slug, title, kind, preset,
-                      template_slug_ref, continue_from_slug, due_at, config_json
+                      template_slug_ref, continue_from_slug, due_at, instructions_md, config_json
                  FROM assignments WHERE id = ?`,
             )
             .get(assignmentId) as unknown as AssignmentRow;
@@ -585,7 +591,7 @@ export function registerCourseRoutes(
         return db
           .prepare(
             `SELECT id, school_id, course_id, block_slug, slug, title, kind, preset,
-                    template_slug_ref, continue_from_slug, due_at, config_json
+                    template_slug_ref, continue_from_slug, due_at, instructions_md, config_json
                FROM assignments WHERE id = ?`,
           )
           .get(assignmentId) as unknown as AssignmentRow | undefined;

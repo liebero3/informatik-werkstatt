@@ -27,7 +27,9 @@ import {
   StopIcon,
   TerminalIcon,
   TrashIcon,
+  createInitialDrawerState,
   partitionTopBarActions,
+  reduceDrawerState,
   type IconProps,
   type WorkbenchToolbarAction,
 } from "./index.js";
@@ -222,5 +224,63 @@ describe("workbench.css mobile viewport containment", () => {
     const directChildBlock = directChildMatch![1]!;
     expect(directChildBlock).toContain("min-width: 0;");
     expect(directChildBlock).toContain("max-width: 100%;");
+  });
+
+  it("gates pinned wide-desktop drawer visibility on data-open=\"true\" so close always works", () => {
+    const css = readFileSync(new URL("./styles/workbench.css", import.meta.url), "utf8");
+    expect(css).toContain(
+      '.oide-shell[data-drawer-pinned="true"] .oide-zone-b[data-open="true"]',
+    );
+    expect(css).not.toMatch(
+      /\.oide-shell\[data-drawer-pinned="true"\]\s+\.oide-zone-b\s*\{/,
+    );
+  });
+});
+
+describe("WorkbenchShell drawer state transitions (#41)", () => {
+  it("starts open and pinned on wide desktop when drawer is pinnable, and closed otherwise", () => {
+    expect(createInitialDrawerState(true, true, true)).toEqual({
+      open: true,
+      pinned: true,
+    });
+    expect(createInitialDrawerState(true, true, false)).toEqual({
+      open: false,
+      pinned: true,
+    });
+    expect(createInitialDrawerState(true, false, true)).toEqual({
+      open: false,
+      pinned: false,
+    });
+    expect(createInitialDrawerState(false, true, true)).toEqual({
+      open: false,
+      pinned: true,
+    });
+  });
+
+  it("closes a pinned drawer via both close (×) and toggle (TopBar) actions", () => {
+    const initial = createInitialDrawerState(true, true, true);
+    const closedByX = reduceDrawerState(initial, { type: "close" }, true);
+    expect(closedByX).toEqual({ open: false, pinned: true });
+
+    const closedByToggle = reduceDrawerState(initial, { type: "toggle" }, true);
+    expect(closedByToggle).toEqual({ open: false, pinned: true });
+
+    const reopenedByToggle = reduceDrawerState(closedByToggle, { type: "toggle" }, true);
+    expect(reopenedByToggle).toEqual({ open: true, pinned: true });
+  });
+
+  it("toggles between pinned docked mode and floating overlay mode without trapping", () => {
+    const pinnedOpen = { open: true, pinned: true };
+    const overlayOpen = reduceDrawerState(pinnedOpen, { type: "toggle_pin" }, true);
+    expect(overlayOpen).toEqual({ open: true, pinned: false });
+
+    const overlayClosed = reduceDrawerState(overlayOpen, { type: "close" }, true);
+    expect(overlayClosed).toEqual({ open: false, pinned: false });
+
+    const repinned = reduceDrawerState(overlayClosed, { type: "toggle_pin" }, true);
+    expect(repinned).toEqual({ open: true, pinned: true });
+
+    const cannotPin = reduceDrawerState({ open: true, pinned: true }, { type: "toggle_pin" }, false);
+    expect(cannotPin).toEqual({ open: true, pinned: false });
   });
 });

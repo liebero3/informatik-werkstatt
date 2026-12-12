@@ -373,6 +373,7 @@ describe("@oide/contracts workspace, courses, and beamer", () => {
         updatedAt: VALID_TS,
         uiProfile: "sek2",
         preset: "practice",
+        instructionsMarkdown: "# Aufgabe\n\nImplementiere die Warteschlange.",
         files: [file],
       }),
     ).toBe(true);
@@ -452,6 +453,7 @@ describe("@oide/contracts workspace, courses, and beamer", () => {
         moduleKind: "java",
         preset: "practice",
         continueFromSlug: "q1-lds/b2-queue/einstieg",
+        instructionsMarkdown: "## Auftrag\n\nNutze `Queue<String>`.",
       }),
     ).toBe(true);
 
@@ -469,6 +471,7 @@ describe("@oide/contracts workspace, courses, and beamer", () => {
         slug: "q1-lds/b2-queue/warteschlange-drucker",
         title: "Drucker-Warteschlange",
         moduleKind: "java",
+        instructionsMarkdown: "## Auftrag\n\nNutze `Queue<String>`.",
       }),
     ).toBe(true);
   });
