@@ -785,6 +785,14 @@ export function updateSpriteFps(doc: SpriteDocument, fps: number): SpriteDocumen
  * Immutably sets the sprite hitbox (clamped to sprite bounds).
  */
 export function updateSpriteHitbox(doc: SpriteDocument, hitbox: SpriteHitbox): SpriteDocument {
+  if (
+    !Number.isFinite(hitbox.x) ||
+    !Number.isFinite(hitbox.y) ||
+    !Number.isFinite(hitbox.width) ||
+    !Number.isFinite(hitbox.height)
+  ) {
+    return doc;
+  }
   const x = Math.max(0, Math.min(doc.size, Math.floor(hitbox.x)));
   const y = Math.max(0, Math.min(doc.size, Math.floor(hitbox.y)));
   const width = Math.max(0, Math.min(doc.size - x, Math.floor(hitbox.width)));

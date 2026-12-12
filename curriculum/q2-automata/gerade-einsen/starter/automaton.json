@@ -1,0 +1,15 @@
+{
+  "schema": "oide.automata.v1",
+  "kind": "dfa",
+  "alphabet": ["0", "1"],
+  "states": [
+    { "id": "q0", "label": "q0", "x": 180, "y": 180, "isStart": true, "isAccepting": true },
+    { "id": "q1", "label": "q1", "x": 420, "y": 180, "isStart": false, "isAccepting": false }
+  ],
+  "transitions": [
+    { "id": "t0", "from": "q0", "to": "q0", "symbol": "0" }
+  ],
+  "meta": {
+    "title": "Gerade Anzahl Einsen (Starter)"
+  }
+}

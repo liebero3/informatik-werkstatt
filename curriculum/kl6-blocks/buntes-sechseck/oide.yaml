@@ -1,0 +1,34 @@
+apiVersion: oide.dev/v1
+kind: Task
+slug: kl6-blocks/buntes-sechseck
+title: "Buntes Sechseck mit der Turtle"
+module: blocks
+visibility: embed_public
+materialScope: oer
+license: MIT
+pedagogy:
+  layer: intro
+  estimatedMinutes: 15
+  preset: practice
+  competencies:
+    - "Zählschleifen in einer visuellen Block-Sprache einsetzen"
+    - "Regelmäßige Vielecke über Außenwinkel (360° / n) konstruieren"
+  plenumGuideQuestion: "Warum dreht sich die Turtle bei einem Sechseck um 60° und nicht um 120°?"
+runtime:
+  blocks:
+    toolboxProfile: turtle-basic
+    maxBlocks: 12
+files:
+  starterDir: ./starter
+  solutionDir: ./solution
+hints:
+  - level: 1
+    unlockAfterFailedRuns: 1
+    title: "Wie viele Seiten hat ein Sechseck?"
+    body: "Passe die Wiederholungszahl in der repeat-Schleife an die Anzahl der Seiten an."
+  - level: 2
+    unlockAfterFailedRuns: 2
+    title: "Außenwinkel berechnen"
+    body: "Eine volle Drehung beträgt 360°. Teile 360° durch 6, um den Drehwinkel pro Ecke zu erhalten."
+embed:
+  publish: true

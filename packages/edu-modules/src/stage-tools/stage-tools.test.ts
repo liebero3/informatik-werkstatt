@@ -17,6 +17,7 @@ import {
   resizeSprite,
   serializeSpriteDocument,
   spriteFrameToRgba,
+  updateSpriteHitbox,
   type SpriteDocument,
 } from "./sprite-doc.js";
 import {
@@ -195,6 +196,17 @@ describe("sprite-doc (oide.sprite.v1)", () => {
     expect(resized.frames[0]![1 * 32 + 1]).toBe(3);
     expect(resized.hitbox).toEqual({ x: 1, y: 1, width: 1, height: 1 });
   });
+
+  it("rejects non-finite coordinates in updateSpriteHitbox cleanly", () => {
+    const doc = createStarterRobotSprite();
+    expect(updateSpriteHitbox(doc, { x: Number.NaN, y: 0, width: 4, height: 4 })).toBe(doc);
+    expect(updateSpriteHitbox(doc, { x: 0, y: Number.POSITIVE_INFINITY, width: 4, height: 4 })).toBe(doc);
+    expect(updateSpriteHitbox(doc, { x: 0, y: 0, width: Number.NEGATIVE_INFINITY, height: 4 })).toBe(doc);
+    expect(updateSpriteHitbox(doc, { x: 0, y: 0, width: 4, height: Number.NaN })).toBe(doc);
+
+    const validUpdate = updateSpriteHitbox(doc, { x: 2, y: 3, width: 8, height: 6 });
+    expect(validUpdate.hitbox).toEqual({ x: 2, y: 3, width: 8, height: 6 });
+  });
 });
 
 describe("grid-editor-doc (oide.gridworld.v1)", () => {
@@ -283,5 +295,28 @@ describe("grid-editor-doc (oide.gridworld.v1)", () => {
     const noGoalRes = validateGridLevel(noGoal);
     expect(noGoalRes.totalGoals).toBe(0);
     expect(noGoalRes.issues.some((i) => i.code === "missing-goal")).toBe(true);
+  });
+
+  it("rejects non-integer start coordinates and out-of-bounds secondary actors in validateGridLevel", () => {
+    const base = createEmptyGridLevel(5, 4);
+
+    const fractionalStart = {
+      ...base,
+      actors: [{ ...base.actors[0]!, x: 1.5, y: 0 }],
+    };
+    const fracRes = validateGridLevel(fractionalStart);
+    expect(fracRes.valid).toBe(false);
+    expect(fracRes.issues.some((i) => i.code === "start-out-of-bounds")).toBe(true);
+
+    const outOfBoundsSecondary = {
+      ...base,
+      actors: [
+        base.actors[0]!,
+        { id: "bot-2", x: 9, y: 1, dir: "west" as const, skin: "robot" as const },
+      ],
+    };
+    const secondaryRes = validateGridLevel(outOfBoundsSecondary);
+    expect(secondaryRes.valid).toBe(false);
+    expect(secondaryRes.issues.some((i) => i.code === "start-out-of-bounds")).toBe(true);
   });
 });

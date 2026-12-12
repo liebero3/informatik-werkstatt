@@ -1,0 +1,19 @@
+{
+  "schema": "oide.automata.v1",
+  "kind": "dfa",
+  "alphabet": ["0", "1"],
+  "states": [
+    { "id": "q0", "label": "q0", "x": 180, "y": 180, "isStart": true, "isAccepting": true },
+    { "id": "q1", "label": "q1", "x": 420, "y": 180, "isStart": false, "isAccepting": false }
+  ],
+  "transitions": [
+    { "id": "t0", "from": "q0", "to": "q0", "symbol": "0" },
+    { "id": "t1", "from": "q0", "to": "q1", "symbol": "1" },
+    { "id": "t2", "from": "q1", "to": "q1", "symbol": "0" },
+    { "id": "t3", "from": "q1", "to": "q0", "symbol": "1" }
+  ],
+  "grammarText": "S -> 0 S | 1 Q1 | ε\nQ1 -> 0 Q1 | 1 S\n",
+  "meta": {
+    "title": "Gerade Anzahl Einsen (Musterlösung)"
+  }
+}

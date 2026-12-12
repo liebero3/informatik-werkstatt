@@ -1,0 +1,35 @@
+apiVersion: oide.dev/v1
+kind: Task
+slug: diff9-python/turtle-bluete
+title: "Geometrische Turtle-Blüte mit Funktionen"
+module: python
+visibility: embed_public
+materialScope: oer
+license: MIT
+pedagogy:
+  layer: core
+  estimatedMinutes: 25
+  preset: practice
+  competencies:
+    - "Funktionen mit Parametern in Python definieren und aufrufen"
+    - "Verschachtelte for-Schleifen für geometrische Muster nutzen"
+  plenumGuideQuestion: "Wie verändert sich der Drehwinkel zwischen zwei Blütenblättern bei 8 bzw. 12 Blättern?"
+runtime:
+  python:
+    entryFile: main.py
+files:
+  starterDir: ./starter
+  solutionDir: ./solution
+  lockedRegions:
+    mode: markers
+hints:
+  - level: 1
+    unlockAfterFailedRuns: 1
+    title: "Ein einzelnes Blütenblatt als Quadrat"
+    body: "Zeichne zuerst eine Hilfsfunktion zeichne_quadrat(t, laenge), die viermal vorwärts geht und sich um 90° dreht."
+  - level: 2
+    unlockAfterFailedRuns: 2
+    title: "Blütenblätter im Kreis anordnen"
+    body: "Drehe die Turtle nach jedem Blütenblatt um 360 / anzahl Grad weiter."
+embed:
+  publish: true

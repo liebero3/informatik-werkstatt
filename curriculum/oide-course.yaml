@@ -1,0 +1,45 @@
+apiVersion: oide.dev/v1
+kind: Course
+namespace: informatik-werkstatt
+slug: informatik-werkstatt/starter-pack
+title: "Informatik-Werkstatt — Beispiel-Curriculum (Kl. 6–Q2)"
+schoolYear: "2026/27"
+gradeBand: sek2
+databases:
+  - slug: instahub
+    sqlSeed: ./q1-sql/instahub-top-user/seed.sql
+    embedPublic: true
+blocks:
+  - slug: kl6-einstieg
+    title: "Kl. 6 — Algorithmisches Denken mit Blöcken"
+    goals: "Wiederholungen und Turtle-Geometrie visuell erkunden."
+    tasks:
+      - path: ./kl6-blocks/buntes-sechseck
+  - slug: diff9-python
+    title: "Diffkurs 9/10 — Python & Turtle-Grafik"
+    goals: "Schleifen und parametrisierte Funktionen in Python anwenden."
+    tasks:
+      - path: ./diff9-python/turtle-bluete
+        continueFromSlug: kl6-blocks/buntes-sechseck
+  - slug: q1-datenstrukturen
+    title: "Q1 — Lineare Datenstrukturen (NRW Java)"
+    goals: "Die NRW-Standardklasse Queue<T> sicher einsetzen und mit JUnit 5 testen."
+    tasks:
+      - path: ./q1-java/b2-queue-drucker
+  - slug: q1-datenbanken
+    title: "Q1 — Relationale Datenbanken & SQL"
+    goals: "JOIN-, GROUP-BY- und ORDER-BY-Abfragen auf dem InstaHub-Schema formulieren."
+    tasks:
+      - path: ./q1-sql/instahub-top-user
+  - slug: q2-automaten
+    title: "Q2 — Formale Sprachen & Endliche Automaten"
+    goals: "Deterministische endliche Automaten (DEA) entwerfen und formal testen."
+    tasks:
+      - path: ./q2-automata/gerade-einsen
+        continueFromSlug: q1-java/b2-queue-drucker
+docks:
+  standalone:
+    mode: full
+  moodle:
+    ltiVersion: "1.3"
+    openExamsInNewWindow: true
