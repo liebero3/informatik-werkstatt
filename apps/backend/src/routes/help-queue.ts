@@ -243,6 +243,38 @@ export function registerHelpQueueRoutes(
 
       const body = request.body as RaiseHandBody;
 
+      let validatedWorkspaceId: string | undefined;
+      if (body.workspaceId !== undefined) {
+        const parsedWorkspaceId = parsePositiveIntId(body.workspaceId);
+        if (parsedWorkspaceId === null) {
+          return reply.code(400).send({
+            code: "invalid_workspace_id",
+            message: "Invalid workspaceId",
+          });
+        }
+        const userId = Number.parseInt(principal.userId, 10);
+        const ws = dbManager.read((db) => {
+          return db
+            .prepare(
+              "SELECT id, owner_id, course_id FROM workspaces WHERE id = ?",
+            )
+            .get(parsedWorkspaceId) as
+            | { id: number; owner_id: number; course_id: number | null }
+            | undefined;
+        });
+        if (
+          ws === undefined ||
+          ws.owner_id !== userId ||
+          ws.course_id !== course.id
+        ) {
+          return reply.code(403).send({
+            code: "forbidden",
+            message: "Workspace does not belong to this student in this course",
+          });
+        }
+        validatedWorkspaceId = String(ws.id);
+      }
+
       try {
         const result = helpQueueService.raiseHand({
           courseId: String(course.id),
@@ -250,8 +282,8 @@ export function registerHelpQueueRoutes(
           studentDisplayName: principal.displayName,
           topicTag: body.topicTag,
           ...(body.note !== undefined ? { note: body.note } : {}),
-          ...(body.workspaceId !== undefined
-            ? { workspaceId: body.workspaceId }
+          ...(validatedWorkspaceId !== undefined
+            ? { workspaceId: validatedWorkspaceId }
             : {}),
         });
 

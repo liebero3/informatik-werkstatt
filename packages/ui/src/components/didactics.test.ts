@@ -7,6 +7,7 @@ import {
 import {
   PRIMM_PHASES,
   canTransitionPrimmPhase,
+  clampRevealedCount,
   revealNextHintTier,
 } from "./TieredHintsPanel.js";
 
@@ -89,11 +90,75 @@ describe("Didactic Widgets (Parsons 2D & Tiered Hints / PRIMM)", () => {
       expect(result.solved).toBe(false);
       expect(result.submittedCount).toBe(0);
       expect(result.missingCount).toBe(5);
+      expect(result.duplicateCount).toBe(0);
       expect(result.lineFeedback).toHaveLength(0);
+    });
+
+    it("rejects duplicate blockIds without shifting subsequent expected indices", () => {
+      const result = evaluateParsonsSubmission(SAMPLE_BLOCKS, [
+        { blockId: "b1", indent: 0 },
+        { blockId: "b1", indent: 0 }, // duplicate!
+        { blockId: "b2", indent: 1 },
+        { blockId: "b3", indent: 1 },
+        { blockId: "b4", indent: 1 },
+        { blockId: "b5", indent: 0 },
+      ]);
+
+      expect(result.solved).toBe(false);
+      expect(result.duplicateCount).toBe(1);
+      expect(result.correctCount).toBe(5);
+      expect(result.lineFeedback[0]!.status).toBe("correct");
+      expect(result.lineFeedback[1]!.status).toBe("duplicate");
+      expect(result.lineFeedback[2]!.status).toBe("correct");
+      expect(result.summaryDe).toContain("doppelte");
+    });
+
+    it("rejects non-integer, negative, and non-finite indents and never throws in formatParsonsSubmissionCode", () => {
+      const evalInvalid = evaluateParsonsSubmission(
+        SAMPLE_BLOCKS,
+        [
+          { blockId: "b1", indent: Number.POSITIVE_INFINITY },
+          { blockId: "b2", indent: 1.5 },
+          { blockId: "b3", indent: -1 },
+          { blockId: "b4", indent: Number.NaN },
+          { blockId: "b5", indent: 99 },
+        ],
+        4,
+      );
+
+      expect(evalInvalid.solved).toBe(false);
+      expect(evalInvalid.correctCount).toBe(0);
+      expect(evalInvalid.lineFeedback.every((f) => f.status === "wrong_indent")).toBe(true);
+
+      // formatParsonsSubmissionCode must clamp safely and never throw RangeError
+      const formatted = formatParsonsSubmissionCode(
+        SAMPLE_BLOCKS,
+        [
+          { blockId: "b1", indent: Number.POSITIVE_INFINITY },
+          { blockId: "b2", indent: Number.NEGATIVE_INFINITY },
+          { blockId: "b3", indent: Number.NaN },
+          { blockId: "b4", indent: -3 },
+          { blockId: "b5", indent: 1.9 },
+        ],
+        4,
+        4,
+      );
+      expect(formatted).toContain("while (!q.isEmpty()) {");
+      expect(formatted).toContain("    }");
     });
   });
 
   describe("Tiered Hints & PRIMM state transitions", () => {
+    it("clamps revealed hint count safely for NaN, Infinity, negatives, floats, and shrinking hint lists", () => {
+      expect(clampRevealedCount(Number.NaN, 4)).toBe(0);
+      expect(clampRevealedCount(Number.POSITIVE_INFINITY, 4)).toBe(0);
+      expect(clampRevealedCount(Number.NEGATIVE_INFINITY, 4)).toBe(0);
+      expect(clampRevealedCount(-3, 4)).toBe(0);
+      expect(clampRevealedCount(2.9, 4)).toBe(2);
+      expect(clampRevealedCount(4, 2)).toBe(2); // shrinking hints list from 4 -> 2
+      expect(clampRevealedCount(3, 0)).toBe(0);
+      expect(clampRevealedCount(1, Number.NaN)).toBe(0);
+    });
     it("reveals hints strictly one tier at a time and clamps at bounds", () => {
       expect(revealNextHintTier(0, 4)).toBe(1);
       expect(revealNextHintTier(1, 4)).toBe(2);

@@ -19,14 +19,31 @@ export const DEFAULT_HINT_TIER_TITLES_DE: Readonly<
 };
 
 /**
+ * Pure clamping helper for revealed hint counts.
+ * Returns `0` for non-finite values (`NaN`, `±Infinity`) and clamps `Math.trunc(raw)`
+ * into `[0, Math.max(0, totalHints)]`.
+ */
+export function clampRevealedCount(raw: number, totalHints: number): number {
+  const safeTotal = Number.isFinite(totalHints)
+    ? Math.max(0, Math.trunc(totalHints))
+    : 0;
+  if (!Number.isFinite(raw)) {
+    return 0;
+  }
+  return Math.max(0, Math.min(safeTotal, Math.trunc(raw)));
+}
+
+/**
  * Pure transition helper for progressive one-at-a-time hint disclosure.
  */
 export function revealNextHintTier(
   currentRevealed: number,
   totalHints: number,
 ): number {
-  const safeTotal = Math.max(0, totalHints);
-  const safeCurrent = Math.max(0, Math.min(currentRevealed, safeTotal));
+  const safeTotal = Number.isFinite(totalHints)
+    ? Math.max(0, Math.trunc(totalHints))
+    : 0;
+  const safeCurrent = clampRevealedCount(currentRevealed, safeTotal);
   return Math.min(safeTotal, safeCurrent + 1);
 }
 
@@ -90,16 +107,20 @@ export function TieredHintsPanel({
   onHintReveal,
 }: TieredHintsPanelProps) {
   const sortedHints = [...hints].sort((a, b) => a.tier - b.tier);
-  const [revealedCount, setRevealedCount] = useState<number>(
-    Math.max(0, Math.min(initialRevealedCount, sortedHints.length)),
+  const [revealedCount, setRevealedCount] = useState<number>(() =>
+    clampRevealedCount(initialRevealedCount, sortedHints.length),
   );
 
-  const visibleHints = sortedHints.slice(0, revealedCount);
-  const hasMore = revealedCount < sortedHints.length;
-  const nextHint = hasMore ? sortedHints[revealedCount] : undefined;
+  const effectiveRevealed = clampRevealedCount(
+    revealedCount,
+    sortedHints.length,
+  );
+  const visibleHints = sortedHints.slice(0, effectiveRevealed);
+  const hasMore = effectiveRevealed < sortedHints.length;
+  const nextHint = hasMore ? sortedHints[effectiveRevealed] : undefined;
 
   const handleRevealNext = () => {
-    const next = revealNextHintTier(revealedCount, sortedHints.length);
+    const next = revealNextHintTier(effectiveRevealed, sortedHints.length);
     setRevealedCount(next);
     onHintReveal?.(next);
   };
@@ -131,7 +152,7 @@ export function TieredHintsPanel({
         }}
       >
         <strong style={{ fontSize: "0.95rem" }}>
-          {headingDe} ({revealedCount}/{sortedHints.length})
+          {headingDe} ({effectiveRevealed}/{sortedHints.length})
         </strong>
         <div style={{ display: "flex", gap: "8px" }}>
           {hasMore && nextHint !== undefined ? (
@@ -144,7 +165,7 @@ export function TieredHintsPanel({
               {nextHint.titleDe ?? DEFAULT_HINT_TIER_TITLES_DE[nextHint.tier]} zeigen
             </button>
           ) : null}
-          {revealedCount > 0 ? (
+          {effectiveRevealed > 0 ? (
             <button
               type="button"
               class="oide-btn"

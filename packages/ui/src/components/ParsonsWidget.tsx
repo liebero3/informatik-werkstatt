@@ -16,7 +16,8 @@ export type ParsonsLineStatus =
   | "correct"
   | "wrong_indent"
   | "wrong_position"
-  | "distractor";
+  | "distractor"
+  | "duplicate";
 
 export interface ParsonsLineFeedback {
   readonly blockId: string;
@@ -32,6 +33,7 @@ export interface ParsonsEvaluationResult {
   readonly correctCount: number;
   readonly missingCount: number;
   readonly distractorCount: number;
+  readonly duplicateCount: number;
   readonly lineFeedback: readonly ParsonsLineFeedback[];
   readonly summaryDe: string;
 }
@@ -41,15 +43,23 @@ export interface ParsonsEvaluationResult {
  *
  * The canonical solution is defined by the non-distractor blocks in `blocks`
  * in their declared order, each with its `expectedIndent`.
- * Gives line-level feedback without spoiling the full solution.
+ * Rejects duplicate blockIds and out-of-range/non-integer indents without spoiling the solution.
  */
 export function evaluateParsonsSubmission(
   blocks: readonly ParsonsBlock[],
   submission: readonly ParsonsSubmissionItem[],
+  maxIndent = 16,
 ): ParsonsEvaluationResult {
+  const safeMaxIndent =
+    Number.isFinite(maxIndent) && maxIndent >= 0 ? Math.trunc(maxIndent) : 16;
+
+  // Defensively deduplicate blocks by ID (first occurrence wins).
   const blockById = new Map<string, ParsonsBlock>();
   const expectedBlocks: ParsonsBlock[] = [];
   for (const block of blocks) {
+    if (blockById.has(block.id)) {
+      continue;
+    }
     blockById.set(block.id, block);
     if (block.isDistractor !== true) {
       expectedBlocks.push(block);
@@ -67,6 +77,7 @@ export function evaluateParsonsSubmission(
       correctCount: 0,
       missingCount: expectedCount,
       distractorCount: 0,
+      duplicateCount: 0,
       lineFeedback: [],
       summaryDe:
         expectedCount === 0
@@ -75,16 +86,30 @@ export function evaluateParsonsSubmission(
     };
   }
 
+  const seenSubmissionIds = new Set<string>();
   const submittedNonDistractorIds = new Set<string>();
   const lineFeedback: ParsonsLineFeedback[] = [];
   let correctCount = 0;
   let distractorCount = 0;
+  let duplicateCount = 0;
 
-  // Track position among non-distractor items so a distractor at the top doesn't confuse distractor detection.
+  // Track position among unique non-distractor items.
   let nonDistractorIdx = 0;
 
   for (let index = 0; index < submission.length; index++) {
     const item = submission[index]!;
+    if (seenSubmissionIds.has(item.blockId)) {
+      duplicateCount++;
+      lineFeedback.push({
+        blockId: item.blockId,
+        index,
+        status: "duplicate",
+        messageDe: "Doppelte Zeile: Dieser Baustein wurde bereits verwendet.",
+      });
+      continue;
+    }
+    seenSubmissionIds.add(item.blockId);
+
     const block = blockById.get(item.blockId);
 
     if (block === undefined || block.isDistractor === true) {
@@ -102,8 +127,13 @@ export function evaluateParsonsSubmission(
     const expectedAtPos = expectedBlocks[nonDistractorIdx];
     nonDistractorIdx++;
 
+    const isValidIndent =
+      Number.isInteger(item.indent) &&
+      item.indent >= 0 &&
+      item.indent <= safeMaxIndent;
+
     if (expectedAtPos !== undefined && expectedAtPos.id === block.id) {
-      if (item.indent === block.expectedIndent) {
+      if (isValidIndent && item.indent === block.expectedIndent) {
         correctCount++;
         lineFeedback.push({
           blockId: block.id,
@@ -137,6 +167,7 @@ export function evaluateParsonsSubmission(
   }
 
   const solved =
+    duplicateCount === 0 &&
     distractorCount === 0 &&
     missingCount === 0 &&
     correctCount === expectedCount &&
@@ -145,6 +176,8 @@ export function evaluateParsonsSubmission(
   let summaryDe: string;
   if (solved) {
     summaryDe = `Gelöst! Alle ${expectedCount} Zeilen sind korrekt geordnet und eingerückt.`;
+  } else if (duplicateCount > 0) {
+    summaryDe = `${correctCount} von ${expectedCount} Zeilen korrekt · ${duplicateCount} doppelte Zeile(n) entfernen.`;
   } else if (distractorCount > 0) {
     summaryDe = `${correctCount} von ${expectedCount} Zeilen korrekt · ${distractorCount} Ablenker-Zeile(n) entfernen.`;
   } else if (missingCount > 0) {
@@ -160,6 +193,7 @@ export function evaluateParsonsSubmission(
     correctCount,
     missingCount,
     distractorCount,
+    duplicateCount,
     lineFeedback,
     summaryDe,
   };
@@ -167,21 +201,38 @@ export function evaluateParsonsSubmission(
 
 /**
  * Formats a solved or in-progress Parsons submission into indented source code.
+ * Clamps indentation to finite integer bounds `[0, maxIndent]` so `repeat()` never throws.
  */
 export function formatParsonsSubmissionCode(
   blocks: readonly ParsonsBlock[],
   submission: readonly ParsonsSubmissionItem[],
   spacesPerIndent = 4,
+  maxIndent = 16,
 ): string {
-  const byId = new Map(blocks.map((b) => [b.id, b] as const));
-  const unit = " ".repeat(Math.max(1, spacesPerIndent));
+  const byId = new Map<string, ParsonsBlock>();
+  for (const b of blocks) {
+    if (!byId.has(b.id)) {
+      byId.set(b.id, b);
+    }
+  }
+  const safeSpaces = Number.isFinite(spacesPerIndent)
+    ? Math.max(1, Math.min(8, Math.trunc(spacesPerIndent)))
+    : 4;
+  const safeMaxIndent = Number.isFinite(maxIndent)
+    ? Math.max(0, Math.min(32, Math.trunc(maxIndent)))
+    : 16;
+  const unit = " ".repeat(safeSpaces);
+
   return submission
     .map((item) => {
       const block = byId.get(item.blockId);
       if (block === undefined) {
         return "";
       }
-      return `${unit.repeat(Math.max(0, item.indent))}${block.code}`;
+      const safeIndent = Number.isFinite(item.indent)
+        ? Math.max(0, Math.min(safeMaxIndent, Math.trunc(item.indent)))
+        : 0;
+      return `${unit.repeat(safeIndent)}${block.code}`;
     })
     .filter((line) => line.length > 0)
     .join("\n");
@@ -226,6 +277,12 @@ const FEEDBACK_STYLES: Readonly<
     badge: "#D55E00",
     icon: "✕",
   },
+  duplicate: {
+    border: "#D55E00",
+    bg: "#FEF2F2",
+    badge: "#D55E00",
+    icon: "!",
+  },
 };
 
 export function ParsonsWidget({
@@ -236,31 +293,49 @@ export function ParsonsWidget({
   onSolved,
   onOpenInEditor,
 }: ParsonsWidgetProps) {
+  const uniqueBlocks = useMemo(() => {
+    const seen = new Set<string>();
+    const out: ParsonsBlock[] = [];
+    for (const b of blocks) {
+      if (!seen.has(b.id)) {
+        seen.add(b.id);
+        out.push(b);
+      }
+    }
+    return out;
+  }, [blocks]);
+
   const blockById = useMemo(
-    () => new Map(blocks.map((b) => [b.id, b] as const)),
-    [blocks],
+    () => new Map(uniqueBlocks.map((b) => [b.id, b] as const)),
+    [uniqueBlocks],
   );
 
   const initialSubmission = useMemo<ParsonsSubmissionItem[]>(() => {
     if (initialOrder !== undefined && initialOrder.length > 0) {
-      return initialOrder
-        .filter((id) => blockById.has(id))
-        .map((blockId) => ({ blockId, indent: 0 }));
+      const seen = new Set<string>();
+      const out: ParsonsSubmissionItem[] = [];
+      for (const id of initialOrder) {
+        if (!seen.has(id) && blockById.has(id)) {
+          seen.add(id);
+          out.push({ blockId: id, indent: 0 });
+        }
+      }
+      return out;
     }
-    return blocks.map((b) => ({ blockId: b.id, indent: 0 }));
-  }, [blockById, blocks, initialOrder]);
+    return uniqueBlocks.map((b) => ({ blockId: b.id, indent: 0 }));
+  }, [blockById, uniqueBlocks, initialOrder]);
 
   const [submission, setSubmission] =
     useState<readonly ParsonsSubmissionItem[]>(initialSubmission);
   const [excludedIds, setExcludedIds] = useState<readonly string[]>(() => {
     const active = new Set(initialSubmission.map((item) => item.blockId));
-    return blocks.filter((b) => !active.has(b.id)).map((b) => b.id);
+    return uniqueBlocks.filter((b) => !active.has(b.id)).map((b) => b.id);
   });
   const [checked, setChecked] = useState<boolean>(false);
 
   const evaluation = useMemo(
-    () => evaluateParsonsSubmission(blocks, submission),
-    [blocks, submission],
+    () => evaluateParsonsSubmission(uniqueBlocks, submission, maxIndent),
+    [uniqueBlocks, submission, maxIndent],
   );
 
   const moveItem = (index: number, delta: -1 | 1) => {
@@ -311,14 +386,14 @@ export function ParsonsWidget({
   const handleCheck = () => {
     setChecked(true);
     if (evaluation.solved && onSolved !== undefined) {
-      onSolved(formatParsonsSubmissionCode(blocks, submission));
+      onSolved(formatParsonsSubmissionCode(uniqueBlocks, submission, 4, maxIndent));
     }
   };
 
   const handleReset = () => {
     setSubmission(initialSubmission);
     const active = new Set(initialSubmission.map((item) => item.blockId));
-    setExcludedIds(blocks.filter((b) => !active.has(b.id)).map((b) => b.id));
+    setExcludedIds(uniqueBlocks.filter((b) => !active.has(b.id)).map((b) => b.id));
     setChecked(false);
   };
 
@@ -367,7 +442,9 @@ export function ParsonsWidget({
               class="oide-btn oide-btn--primary"
               style={{ minHeight: "44px" }}
               onClick={() =>
-                onOpenInEditor(formatParsonsSubmissionCode(blocks, submission))
+                onOpenInEditor(
+                  formatParsonsSubmissionCode(uniqueBlocks, submission, 4, maxIndent),
+                )
               }
             >
               In Editor übernehmen

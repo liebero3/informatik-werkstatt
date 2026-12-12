@@ -489,6 +489,112 @@ describe("Quiet Live-Help Queue & Sammel-Hinweis-Alarm", () => {
     expect(crossCoursePatch.statusCode).toBe(404);
   });
 
+  it("prevents workspaceId IDOR across students and courses while allowing own same-course workspaceId", async () => {
+    const { config, dir } = makeTempConfig();
+    cleanupDirs.push(dir);
+    const backend = createApp(config);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const teacher = await devLogin(backend, "lehrer-idor", "teacher");
+    const studentA = await devLogin(backend, "alice-idor", "student");
+    const studentB = await devLogin(backend, "bob-idor", "student");
+
+    const course1Res = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/courses",
+      headers: { host: "ide.test.local", authorization: `Bearer ${teacher.token}` },
+      payload: { slug: "2026-27/idor-c1", title: "IDOR Kurs 1", schoolYear: "2026/27" },
+    });
+    expect(course1Res.statusCode).toBe(201);
+    const course1Id = Number.parseInt(course1Res.json<{ id: string }>().id, 10);
+
+    const course2Res = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/courses",
+      headers: { host: "ide.test.local", authorization: `Bearer ${teacher.token}` },
+      payload: { slug: "2026-27/idor-c2", title: "IDOR Kurs 2", schoolYear: "2026/27" },
+    });
+    expect(course2Res.statusCode).toBe(201);
+    const course2Id = Number.parseInt(course2Res.json<{ id: string }>().id, 10);
+
+    let wsACourse1Id = 0;
+    let wsACourse2Id = 0;
+    let wsBCourse1Id = 0;
+    backend.dbManager.writeTx((db) => {
+      db.prepare(
+        `INSERT INTO course_memberships (course_id, user_id, role, source)
+         VALUES (?, ?, 'student', 'manual'),
+                (?, ?, 'student', 'manual'),
+                (?, ?, 'student', 'manual')`,
+      ).run(course1Id, studentA.userId, course2Id, studentA.userId, course1Id, studentB.userId);
+
+      wsACourse1Id = Number(
+        db
+          .prepare(
+            `INSERT INTO workspaces (owner_id, course_id, kind, name)
+             VALUES (?, ?, 'java', 'Alice C1')`,
+          )
+          .run(studentA.userId, course1Id).lastInsertRowid,
+      );
+      wsACourse2Id = Number(
+        db
+          .prepare(
+            `INSERT INTO workspaces (owner_id, course_id, kind, name)
+             VALUES (?, ?, 'java', 'Alice C2')`,
+          )
+          .run(studentA.userId, course2Id).lastInsertRowid,
+      );
+      wsBCourse1Id = Number(
+        db
+          .prepare(
+            `INSERT INTO workspaces (owner_id, course_id, kind, name)
+             VALUES (?, ?, 'java', 'Bob C1')`,
+          )
+          .run(studentB.userId, course1Id).lastInsertRowid,
+      );
+    }, "test:idor-workspaces");
+
+    // 1. Malformed workspaceId -> 400
+    const badFormat = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/courses/${course1Id}/help-requests`,
+      headers: { host: "ide.test.local", authorization: `Bearer ${studentA.token}` },
+      payload: { topicTag: "syntax", workspaceId: "not-a-number" },
+    });
+    expect(badFormat.statusCode).toBe(400);
+
+    // 2. Another student's workspaceId in same course -> 403
+    const otherStudentWs = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/courses/${course1Id}/help-requests`,
+      headers: { host: "ide.test.local", authorization: `Bearer ${studentA.token}` },
+      payload: { topicTag: "syntax", workspaceId: String(wsBCourse1Id) },
+    });
+    expect(otherStudentWs.statusCode).toBe(403);
+
+    // 3. Own workspaceId from a different course -> 403
+    const foreignCourseWs = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/courses/${course1Id}/help-requests`,
+      headers: { host: "ide.test.local", authorization: `Bearer ${studentA.token}` },
+      payload: { topicTag: "syntax", workspaceId: String(wsACourse2Id) },
+    });
+    expect(foreignCourseWs.statusCode).toBe(403);
+
+    // 4. Own workspaceId in the same course -> 201
+    const ownSameCourseWs = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/courses/${course1Id}/help-requests`,
+      headers: { host: "ide.test.local", authorization: `Bearer ${studentA.token}` },
+      payload: { topicTag: "syntax", workspaceId: String(wsACourse1Id) },
+    });
+    expect(ownSameCourseWs.statusCode).toBe(201);
+    expect(ownSameCourseWs.json<{ workspaceId?: string }>().workspaceId).toBe(
+      String(wsACourse1Id),
+    );
+  });
+
   it("prunes expired requests after 2-hour TTL and enforces MAX_OPEN_PER_COURSE cap", () => {
     let nowMs = 1_700_000_000_000;
     const service = new HelpQueueService({

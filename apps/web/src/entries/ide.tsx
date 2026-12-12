@@ -569,7 +569,10 @@ function IdeApp() {
             body: JSON.stringify({
               topicTag: helpTopic,
               ...(trimmedNote.length > 0 ? { note: trimmedNote } : {}),
-              ...(activeWorkspace !== null ? { workspaceId: activeWorkspace.id } : {}),
+              ...(activeWorkspace !== null &&
+              activeWorkspace.courseId === selectedCourseId
+                ? { workspaceId: activeWorkspace.id }
+                : {}),
             }),
           },
         );
