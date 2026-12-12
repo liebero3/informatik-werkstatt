@@ -28,11 +28,17 @@
     "./lifecycle": {
       "types": "./dist/lifecycle/shutdown-coordinator.d.ts",
       "import": "./dist/lifecycle/shutdown-coordinator.js"
+    },
+    "./dev": {
+      "types": "./dist/dev/index.d.ts",
+      "import": "./dist/dev/index.js"
     }
   },
   "scripts": {
     "build": "tsc -b tsconfig.build.json && node -e \"import('node:fs').then((fs) => { fs.mkdirSync('dist/db/migrations', { recursive: true }); fs.cpSync('src/db/migrations', 'dist/db/migrations', { recursive: true }); })\"",
     "start": "node dist/server.js",
+    "preview": "node dist/dev/preview-server.js",
+    "dev:preview": "node dist/dev/preview-server.js",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
