@@ -167,6 +167,114 @@ function computeEdgeGeometry(
   };
 }
 
+export interface AutomatonViewBox {
+  readonly minX: number;
+  readonly minY: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+/**
+ * Computes a tight padded SVG viewBox covering all states, start arrows,
+ * self-loop arcs, curved bidirectional edges, and edge labels so the entire
+ * automaton fits cleanly inside any viewport size or aspect ratio (Issue #105).
+ */
+export function computeAutomatonViewBox(
+  states: readonly AutomatonState[],
+  transitions: readonly AutomatonTransition[],
+  padding = 24,
+): AutomatonViewBox {
+  if (states.length === 0) {
+    return { minX: 0, minY: 0, width: 320, height: 200 };
+  }
+
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+
+  const includePoint = (x: number, y: number) => {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      return;
+    }
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+  };
+
+  const stateMap = new Map<string, AutomatonState>();
+  for (const s of states) {
+    stateMap.set(s.id, s);
+    const leftExtra = s.isStart ? NODE_RADIUS + 42 : NODE_RADIUS + 6;
+    includePoint(s.x - leftExtra, s.y - NODE_RADIUS - 6);
+    includePoint(s.x + NODE_RADIUS + 6, s.y + NODE_RADIUS + 6);
+  }
+
+  const grouped = groupTransitions(transitions);
+  for (const edge of grouped) {
+    const fromState = stateMap.get(edge.from);
+    const toState = stateMap.get(edge.to);
+    if (fromState === undefined || toState === undefined) {
+      continue;
+    }
+    const geom = computeEdgeGeometry(fromState, toState, edge.hasReverse);
+    const labelHalfW = Math.max(16, edge.label.length * 4.5);
+    includePoint(geom.labelX - labelHalfW, geom.labelY - 14);
+    includePoint(geom.labelX + labelHalfW, geom.labelY + 14);
+
+    if (fromState.id === toState.id) {
+      // Self-loop cubic Bezier control envelope above the node
+      includePoint(fromState.x - 38, fromState.y - NODE_RADIUS - 58);
+      includePoint(fromState.x + 38, fromState.y - NODE_RADIUS);
+    } else if (edge.hasReverse) {
+      const dx = toState.x - fromState.x;
+      const dy = toState.y - fromState.y;
+      const dist = Math.hypot(dx, dy) || 1;
+      const nx = -dy / dist;
+      const ny = dx / dist;
+      const midX = (fromState.x + toState.x) / 2 + nx * 28;
+      const midY = (fromState.y + toState.y) / 2 + ny * 28;
+      includePoint(midX, midY);
+    }
+  }
+
+  if (
+    !Number.isFinite(minX) ||
+    !Number.isFinite(minY) ||
+    !Number.isFinite(maxX) ||
+    !Number.isFinite(maxY)
+  ) {
+    return { minX: 0, minY: 0, width: 320, height: 200 };
+  }
+
+  minX -= padding;
+  minY -= padding;
+  maxX += padding;
+  maxY += padding;
+
+  const rawWidth = maxX - minX;
+  const rawHeight = maxY - minY;
+  const targetWidth = Math.max(200, rawWidth);
+  const targetHeight = Math.max(140, rawHeight);
+
+  if (targetWidth > rawWidth) {
+    const extra = (targetWidth - rawWidth) / 2;
+    minX -= extra;
+  }
+  if (targetHeight > rawHeight) {
+    const extra = (targetHeight - rawHeight) / 2;
+    minY -= extra;
+  }
+
+  return {
+    minX: Math.floor(minX),
+    minY: Math.floor(minY),
+    width: Math.ceil(targetWidth),
+    height: Math.ceil(targetHeight),
+  };
+}
+
 /**
  * Interactive Q1/Q2 Automata & Regular Grammar Workbench (`@oide/edu-modules/automata`).
  * Zero `innerHTML`, zero external CDNs, zero local browser storage.
@@ -204,6 +312,33 @@ export function AutomataWorkspaceView({
   const [newTo, setNewTo] = useState<string>("");
   const [newSymbol, setNewSymbol] = useState<string>("");
   const [alphabetInput, setAlphabetInput] = useState<string>(doc.alphabet.join(", "));
+  const [transitionFormOpen, setTransitionFormOpen] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.innerHeight > 460 : true,
+  );
+  const wasCompactLandscapeRef = useRef<boolean>(
+    typeof window !== "undefined" ? window.innerHeight <= 460 : false,
+  );
+
+  // Auto-collapse transition creator when rotating into very short landscape height (#105)
+  // while keeping it 1-tap reachable and respecting manual toggle.
+  useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+    const handleResize = () => {
+      const compactNow = window.innerHeight <= 460;
+      if (compactNow !== wasCompactLandscapeRef.current) {
+        wasCompactLandscapeRef.current = compactNow;
+        if (compactNow) {
+          setTransitionFormOpen(false);
+        }
+      }
+    };
+    window.addEventListener("resize", handleResize, { passive: true });
+    return () => {
+      window.removeEventListener("resize", handleResize);
+    };
+  }, []);
 
   // Transformation & proof feedback
   const [transformMessage, setTransformMessage] = useState<string | null>(null);
@@ -281,15 +416,10 @@ export function AutomataWorkspaceView({
   );
   const effectiveReference = referenceDocument ?? activePreset.referenceDocument;
 
-  const svgBounds = useMemo(() => {
-    let maxX = 640;
-    let maxY = 380;
-    for (const s of doc.states) {
-      if (s.x + 100 > maxX) maxX = s.x + 100;
-      if (s.y + 100 > maxY) maxY = s.y + 100;
-    }
-    return { width: Math.ceil(maxX), height: Math.ceil(maxY) };
-  }, [doc.states]);
+  const svgViewBox = useMemo(
+    () => computeAutomatonViewBox(doc.states, doc.transitions),
+    [doc.states, doc.transitions],
+  );
 
   // Graph editing actions
   const handleSelectPreset = useCallback(
@@ -1122,24 +1252,27 @@ export function AutomataWorkspaceView({
       class="oide-workspace-editor-slot"
       style={
         isSplitSlot
-          ? undefined
+          ? { minHeight: 0, overflowY: "auto" }
           : {
               border: "1px solid var(--oide-border)",
               borderRadius: "var(--oide-radius-sm)",
               background: "var(--oide-surface)",
+              minHeight: 0,
+              overflowY: "auto",
             }
       }
     >
-      <div style={{ flex: 1, minHeight: "220px", position: "relative" }}>
+      <div style={{ flex: "1 1 auto", minHeight: "110px", position: "relative" }}>
         <DiagramViewport ariaLabel="Interaktiver Automaten-Graph">
           <svg
             ref={svgRef}
-            width={svgBounds.width}
-            height={svgBounds.height}
-            viewBox={`0 0 ${svgBounds.width} ${svgBounds.height}`}
+            width="100%"
+            height="100%"
+            viewBox={`${svgViewBox.minX} ${svgViewBox.minY} ${svgViewBox.width} ${svgViewBox.height}`}
+            preserveAspectRatio="xMidYMid meet"
             role="img"
             aria-label={`Automat (${doc.kind.toUpperCase()}) mit ${doc.states.length} Zuständen`}
-            style={{ display: "block", userSelect: "none" }}
+            style={{ display: "block", width: "100%", height: "100%", userSelect: "none" }}
             onClick={() => {
               setSelectedStateId(null);
               setSelectedEdgeKey(null);
@@ -1261,6 +1394,10 @@ export function AutomataWorkspaceView({
                 return (
                   <g
                     key={state.id}
+                    role="button"
+                    tabIndex={0}
+                    aria-label={`Zustand ${state.label}${state.isStart ? ", Startzustand" : ""}${state.isAccepting ? ", akzeptierend" : ""}${isSelected ? ", ausgewählt" : ""}`}
+                    aria-pressed={isSelected}
                     style={{ cursor: readOnly ? "pointer" : "grab" }}
                     onPointerDown={(e) => handleNodePointerDown(state.id, e)}
                     onPointerMove={handleNodePointerMove}
@@ -1268,6 +1405,14 @@ export function AutomataWorkspaceView({
                     onPointerCancel={handleNodePointerUp}
                     onLostPointerCapture={() => {
                       dragStateRef.current = null;
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setSelectedStateId(state.id);
+                        setSelectedEdgeKey(null);
+                      }
                     }}
                     onClick={(e) => {
                       e.stopPropagation();
@@ -1284,6 +1429,18 @@ export function AutomataWorkspaceView({
                         stroke="var(--oide-accent, #2563eb)"
                         stroke-width="2.5"
                         marker-end="url(#oide-aut-arrow-start)"
+                      />
+                    ) : null}
+
+                    {isSelected ? (
+                      <circle
+                        cx={state.x}
+                        cy={state.y}
+                        r={NODE_RADIUS + 5}
+                        fill="none"
+                        stroke={stroke}
+                        stroke-width="1.8"
+                        stroke-dasharray="4 3"
                       />
                     ) : null}
 
@@ -1326,52 +1483,71 @@ export function AutomataWorkspaceView({
         </DiagramViewport>
       </div>
 
-      {/* Inline quick transition creator */}
+      {/* Inline quick transition creator — collapsible & always reachable in landscape (#105) */}
       {!readOnly ? (
-        <div class="oide-toolbar oide-toolbar--footer" style={{ fontSize: "0.84rem" }}>
-          <span>Übergang:</span>
-          <select
-            aria-label="Von Zustand"
-            class="oide-select oide-toolbar-select"
-            value={newFrom}
-            onChange={(e) => setNewFrom(e.currentTarget.value)}
-          >
-            {doc.states.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.label}
-              </option>
-            ))}
-          </select>
-          <span>—</span>
-          <input
-            type="text"
-            aria-label="Übergangssymbol (leer oder ε für Epsilon)"
-            placeholder={doc.kind === "nfa" ? "a oder ε" : "a"}
-            class="oide-toolbar-input"
-            value={newSymbol}
-            onInput={(e) => setNewSymbol(e.currentTarget.value)}
-            style={{ width: "74px" }}
-          />
-          <span>→</span>
-          <select
-            aria-label="Nach Zustand"
-            class="oide-select oide-toolbar-select"
-            value={newTo}
-            onChange={(e) => setNewTo(e.currentTarget.value)}
-          >
-            {doc.states.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.label}
-              </option>
-            ))}
-          </select>
+        <div
+          class="oide-toolbar oide-toolbar--footer"
+          style={{ fontSize: "0.84rem", flexShrink: 0 }}
+        >
           <button
             type="button"
             class="oide-btn oide-btn--compact"
-            onClick={handleAddTransition}
+            aria-expanded={transitionFormOpen}
+            aria-controls="oide-automata-transition-form"
+            onClick={() => setTransitionFormOpen((prev) => !prev)}
           >
-            + Hinzufügen
+            {transitionFormOpen ? "Übergang ausblenden" : "+ Übergang anlegen"}
           </button>
+          {transitionFormOpen ? (
+            <div
+              id="oide-automata-transition-form"
+              style={{ display: "inline-flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}
+            >
+              <span>Übergang:</span>
+              <select
+                aria-label="Von Zustand"
+                class="oide-select oide-toolbar-select"
+                value={newFrom}
+                onChange={(e) => setNewFrom(e.currentTarget.value)}
+              >
+                {doc.states.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.label}
+                  </option>
+                ))}
+              </select>
+              <span>—</span>
+              <input
+                type="text"
+                aria-label="Übergangssymbol (leer oder ε für Epsilon)"
+                placeholder={doc.kind === "nfa" ? "a oder ε" : "a"}
+                class="oide-toolbar-input"
+                value={newSymbol}
+                onInput={(e) => setNewSymbol(e.currentTarget.value)}
+                style={{ width: "74px" }}
+              />
+              <span>→</span>
+              <select
+                aria-label="Nach Zustand"
+                class="oide-select oide-toolbar-select"
+                value={newTo}
+                onChange={(e) => setNewTo(e.currentTarget.value)}
+              >
+                {doc.states.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.label}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                class="oide-btn oide-btn--compact"
+                onClick={handleAddTransition}
+              >
+                + Hinzufügen
+              </button>
+            </div>
+          ) : null}
         </div>
       ) : null}
 

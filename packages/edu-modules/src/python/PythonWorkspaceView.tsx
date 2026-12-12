@@ -53,6 +53,82 @@ function parsePythonStdinPrefillLines(rawText: string): readonly string[] {
   return rawText.replace(/\r\n/g, "\n").split("\n");
 }
 
+interface PythonInputCheckpoint {
+  readonly stdoutOffset: number;
+  readonly text: string;
+}
+
+type PythonConsoleTranscriptEntry =
+  | { readonly kind: "output"; readonly text: string }
+  | { readonly kind: "input"; readonly text: string; readonly isEmpty: boolean }
+  | { readonly kind: "eof" };
+
+export function hasLocalPythonEdits(
+  currentSource: string,
+  baselineSource: string,
+  knownStarterSources: readonly string[],
+): boolean {
+  if (currentSource.trim().length === 0) {
+    return false;
+  }
+  if (currentSource === baselineSource) {
+    return false;
+  }
+  if (knownStarterSources.includes(currentSource)) {
+    return false;
+  }
+  return true;
+}
+
+export function buildPythonConsoleTranscript(input: {
+  readonly stdout: string;
+  readonly checkpoints: readonly PythonInputCheckpoint[];
+  readonly eofSent?: boolean;
+}): readonly PythonConsoleTranscriptEntry[] {
+  const entries: PythonConsoleTranscriptEntry[] = [];
+  let cursor = 0;
+  const totalLen = input.stdout.length;
+
+  for (const cp of input.checkpoints) {
+    const offset = Math.max(cursor, Math.min(totalLen, cp.stdoutOffset));
+    if (offset > cursor) {
+      entries.push({ kind: "output", text: input.stdout.slice(cursor, offset) });
+      cursor = offset;
+    }
+    entries.push({
+      kind: "input",
+      text: cp.text,
+      isEmpty: cp.text.length === 0,
+    });
+  }
+
+  if (cursor < totalLen) {
+    entries.push({ kind: "output", text: input.stdout.slice(cursor) });
+  }
+
+  if (input.eofSent === true) {
+    entries.push({ kind: "eof" });
+  }
+
+  return entries;
+}
+
+function resolvePythonVisiblePrompt(stdout: string, inputPrompt: string): string | null {
+  const trimmedPrompt = inputPrompt.trim();
+  if (trimmedPrompt.length === 0) {
+    return stdout.trim().length === 0 ? "Eingabe erwartet:" : null;
+  }
+  if (stdout.endsWith(inputPrompt) || stdout.trimEnd().endsWith(trimmedPrompt)) {
+    return null;
+  }
+  return inputPrompt;
+}
+
+const PYTHON_KNOWN_STARTER_SOURCES: readonly string[] = [
+  PYTHON_INPUT_DEMO_SOURCE,
+  ...PYTHON_STARTER_EXAMPLES.map((e) => e.source),
+];
+
 export interface PythonWorkspaceViewProps {
   readonly value: string;
   readonly theme: ThemeId;
@@ -199,21 +275,63 @@ export function PythonWorkspaceView({
   const [showRunningUi, setShowRunningUi] = useState<boolean>(false);
   const [elapsedMs, setElapsedMs] = useState<number>(0);
 
-  // Interactive zero-SAB stdin state (Issue #60) — strictly RAM-only (0 localStorage).
+  // Interactive zero-SAB stdin state (Issue #60, #114) — strictly RAM-only (0 localStorage).
   const [stdinHistoryLines, setStdinHistoryLines] = useState<readonly string[]>([]);
+  const [stdinPrefillCount, setStdinPrefillCount] = useState<number>(0);
+  const [stdinCheckpoints, setStdinCheckpoints] = useState<readonly PythonInputCheckpoint[]>([]);
+  const [stdinEofSent, setStdinEofSent] = useState<boolean>(false);
   const [awaitingInput, setAwaitingInput] = useState<boolean>(false);
   const [inputPrompt, setInputPrompt] = useState<string>("");
+  const [inputPromptSeq, setInputPromptSeq] = useState<number>(0);
   const [pendingInputLine, setPendingInputLine] = useState<string>("");
   const [stdinPrefillOpen, setStdinPrefillOpen] = useState<boolean>(false);
   const [stdinPrefillText, setStdinPrefillText] = useState<string>("");
   const lastTraceModeRef = useRef<boolean>(false);
   const stdinInputRef = useRef<HTMLInputElement | null>(null);
+  const lastFocusedPromptSeqRef = useRef<number>(0);
 
+  // Confirm-before-overwrite state for starter examples (Issue #100).
+  const [pendingExampleConfirm, setPendingExampleConfirm] = useState<{
+    readonly id: string;
+    readonly label: string;
+    readonly source: string;
+  } | null>(null);
+  const baselineSourceRef = useRef<string>(value);
+
+  // Reliably auto-focus inline stdin input when a new prompt awaits input (#114),
+  // using double-rAF so compact tab/drawer transitions finish mounting first, while
+  // respecting manually moved focus between renders.
   useEffect(() => {
-    if (awaitingInput) {
-      stdinInputRef.current?.focus();
+    if (!awaitingInput || inputPromptSeq === 0) {
+      return;
     }
-  }, [awaitingInput]);
+    if (lastFocusedPromptSeqRef.current === inputPromptSeq) {
+      return;
+    }
+    let raf1 = 0;
+    let raf2 = 0;
+    const focusInput = () => {
+      const el = stdinInputRef.current;
+      if (el !== null && !el.disabled) {
+        lastFocusedPromptSeqRef.current = inputPromptSeq;
+        el.focus({ preventScroll: false });
+        if (typeof el.scrollIntoView === "function") {
+          el.scrollIntoView({ block: "nearest" });
+        }
+      }
+    };
+    if (typeof requestAnimationFrame === "function") {
+      raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(focusInput);
+      });
+      return () => {
+        cancelAnimationFrame(raf1);
+        cancelAnimationFrame(raf2);
+      };
+    }
+    focusInput();
+    return;
+  }, [awaitingInput, inputPromptSeq]);
 
   // Clear stale interactive stdin state whenever the Python source is edited.
   const prevValueForStdinRef = useRef<string>(value);
@@ -226,8 +344,17 @@ export function PythonWorkspaceView({
     setInputPrompt("");
     setPendingInputLine("");
     setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
+    setStdinPrefillCount((c) => (c === 0 ? c : 0));
+    setStdinCheckpoints((cps) => (cps.length === 0 ? cps : []));
+    setStdinEofSent((sent) => (sent ? false : sent));
     setExitStatus((status) => (status === "awaiting_input" ? "idle" : status));
   }, [value]);
+
+  useEffect(() => {
+    if (readOnly) {
+      setPendingExampleConfirm(null);
+    }
+  }, [readOnly]);
 
   const execClientRef = useRef<PythonExecWorkerClient | null>(null);
   const activeRunTokenRef = useRef<number>(0);
@@ -375,6 +502,9 @@ export function PythonWorkspaceView({
 
       if (stdinOptions === undefined) {
         setStdinHistoryLines(effectiveStdinLines);
+        setStdinPrefillCount(effectiveStdinLines.length);
+        setStdinCheckpoints([]);
+        setStdinEofSent(false);
         setPendingInputLine("");
         setExitStatus((status) => (status === "awaiting_input" ? "idle" : status));
       }
@@ -434,6 +564,9 @@ export function PythonWorkspaceView({
           setExitStatus(isAwaiting ? "awaiting_input" : res.exitStatus);
           setAwaitingInput(isAwaiting);
           setInputPrompt(isAwaiting ? (res.inputPrompt ?? "") : "");
+          if (isAwaiting) {
+            setInputPromptSeq((seq) => seq + 1);
+          }
           setStdout(res.stdout);
           setDiagnostics(res.diagnostics);
           setDiagnosticsSource(sourceToRun);
@@ -464,25 +597,83 @@ export function PythonWorkspaceView({
 
   const handleSubmitStdinLine = useCallback(() => {
     if (!awaitingInput || isRunning) return;
-    const nextLines = [...stdinHistoryLines, pendingInputLine];
+    const submitted = pendingInputLine;
+    const nextLines = [...stdinHistoryLines, submitted];
     setStdinHistoryLines(nextLines);
+    setStdinCheckpoints((prev) => [...prev, { stdoutOffset: stdout.length, text: submitted }]);
     setPendingInputLine("");
     executePython(latestValueRef.current, lastTraceModeRef.current, {
       stdinLines: nextLines,
       interactiveInput: true,
     });
-  }, [awaitingInput, executePython, isRunning, pendingInputLine, stdinHistoryLines]);
+  }, [awaitingInput, executePython, isRunning, pendingInputLine, stdinHistoryLines, stdout.length]);
 
   const handleSendStdinEof = useCallback(() => {
     if (!awaitingInput || isRunning) return;
     setAwaitingInput(false);
     setInputPrompt("");
     setPendingInputLine("");
+    setStdinEofSent(true);
     executePython(latestValueRef.current, lastTraceModeRef.current, {
       stdinLines: stdinHistoryLines,
       interactiveInput: false,
     });
   }, [awaitingInput, executePython, isRunning, stdinHistoryLines]);
+
+  const applySelectedExample = useCallback(
+    (id: string, nextSource: string) => {
+      setSelectedExample(id);
+      setPendingExampleConfirm(null);
+      activeRunTokenRef.current += 1;
+      execClientRef.current?.cancel();
+      setIsRunning(false);
+      setShowRunningUi(false);
+      setElapsedMs(0);
+      setAwaitingInput(false);
+      setInputPrompt("");
+      setPendingInputLine("");
+      setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
+      setStdinPrefillCount(0);
+      setStdinCheckpoints([]);
+      setStdinEofSent(false);
+      setExitStatus((status) => (status === "awaiting_input" ? "idle" : status));
+      baselineSourceRef.current = nextSource;
+      onChange?.(nextSource);
+    },
+    [onChange],
+  );
+
+  const handleSelectExample = useCallback(
+    (id: string) => {
+      if (readOnly || id.length === 0 || !onChange) {
+        return;
+      }
+      const nextExample =
+        id === PYTHON_INPUT_DEMO_ID
+          ? { id: PYTHON_INPUT_DEMO_ID, label: PYTHON_INPUT_DEMO_LABEL_DE, source: PYTHON_INPUT_DEMO_SOURCE }
+          : (() => {
+              const found = PYTHON_STARTER_EXAMPLES.find(
+                (ex) => ex.id === (id as PythonStarterExampleId),
+              );
+              return found ? { id: found.id, label: found.labelDe, source: found.source } : null;
+            })();
+      if (nextExample === null) {
+        return;
+      }
+      if (
+        hasLocalPythonEdits(
+          latestValueRef.current,
+          baselineSourceRef.current,
+          PYTHON_KNOWN_STARTER_SOURCES,
+        )
+      ) {
+        setPendingExampleConfirm(nextExample);
+        return;
+      }
+      applySelectedExample(nextExample.id, nextExample.source);
+    },
+    [applySelectedExample, onChange, readOnly],
+  );
 
   const activeFrame: PythonTraceFrame | null =
     traceIndex >= 0 && traceIndex < traceFrames.length ? traceFrames[traceIndex]! : null;
@@ -548,11 +739,33 @@ export function PythonWorkspaceView({
     [activeFrame, selectedAnchor, stagePackets],
   );
 
+  const consoleTranscript = useMemo(
+    () =>
+      buildPythonConsoleTranscript({
+        stdout: displayedStdout,
+        checkpoints: activeFrame !== null ? [] : stdinCheckpoints,
+        eofSent: activeFrame !== null ? false : stdinEofSent,
+      }),
+    [activeFrame, displayedStdout, stdinCheckpoints, stdinEofSent],
+  );
+
+  const visibleInputPrompt = useMemo(
+    () => resolvePythonVisiblePrompt(displayedStdout, inputPrompt),
+    [displayedStdout, inputPrompt],
+  );
+
+  const prefilledStdinLines = useMemo(
+    () => stdinHistoryLines.slice(0, stdinPrefillCount),
+    [stdinHistoryLines, stdinPrefillCount],
+  );
+
   const renderConsoleTab = useCallback(
     () => (
       <div class="oide-stack">
         <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
           <span
+            role={awaitingInput ? "status" : undefined}
+            aria-live={awaitingInput ? "polite" : undefined}
             class={`oide-status-pill ${
               exitStatus === "ok"
                 ? "oide-status-pill--ok"
@@ -564,6 +777,7 @@ export function PythonWorkspaceView({
             }`}
           >
             {exitStatusLabelDe(exitStatus)}
+            {awaitingInput && inputPrompt.trim().length > 0 ? `: ${inputPrompt.trim()}` : ""}
           </span>
           <button
             type="button"
@@ -572,7 +786,7 @@ export function PythonWorkspaceView({
             aria-expanded={stdinPrefillOpen}
             onClick={() => setStdinPrefillOpen((prev) => !prev)}
           >
-            {stdinPrefillOpen ? "Eingaben (stdin) ausblenden" : "Eingaben (stdin)"}
+            {stdinPrefillOpen ? "Testeingaben ausblenden" : "Testeingaben (Vorab)"}
           </button>
         </div>
 
@@ -581,7 +795,7 @@ export function PythonWorkspaceView({
             <label
               style={{ fontSize: "12px", fontWeight: 500, color: "var(--oide-fg-muted)" }}
             >
-              Vorab-Eingaben für <code>input()</code> (eine Zeile pro Eingabe, nur im RAM):
+              Vorbelegte Testeingaben für <code>input()</code> (eine Zeile pro Eingabe, nur im RAM):
               <textarea
                 aria-label="Vorab-Eingaben (stdin)"
                 class="oide-code"
@@ -605,12 +819,85 @@ export function PythonWorkspaceView({
           </div>
         ) : null}
 
+        {prefilledStdinLines.length > 0 ? (
+          <div
+            aria-label="Vorbelegte Testeingaben"
+            class="oide-card"
+            style={{
+              padding: "6px 10px",
+              fontSize: "12px",
+              color: "var(--oide-fg-muted)",
+              background: "var(--oide-surface-sunken)",
+            }}
+          >
+            <strong>Vorbelegte Testeingaben:</strong>{" "}
+            <span class="oide-code">
+              {prefilledStdinLines.map((line) => (line.length === 0 ? "↵" : line)).join(" · ")}
+            </span>
+          </div>
+        ) : null}
+
         {consoleNotice !== null && consoleNotice.kind === "cancelled" ? (
           <div role="status" class="oide-card">
             <div>{consoleNotice.message}</div>
           </div>
-        ) : displayedStdout.length > 0 ? (
-          <pre class="oide-code oide-console-pre">{displayedStdout}</pre>
+        ) : consoleTranscript.length > 0 ? (
+          <div
+            role="log"
+            aria-label="Konsolenverlauf"
+            class="oide-code oide-console-pre"
+            style={{ display: "flex", flexDirection: "column", gap: "4px" }}
+          >
+            {consoleTranscript.map((entry, idx) => {
+              if (entry.kind === "output") {
+                return (
+                  <div key={`out-${idx}`} style={{ whiteSpace: "pre-wrap" }}>
+                    {entry.text}
+                  </div>
+                );
+              }
+              if (entry.kind === "input") {
+                return (
+                  <div
+                    key={`in-${idx}`}
+                    aria-label={entry.isEmpty ? "Gesendete leere Zeile" : `Eingabe: ${entry.text}`}
+                    style={{
+                      display: "flex",
+                      alignItems: "baseline",
+                      gap: "6px",
+                      padding: "2px 8px",
+                      borderRadius: "4px",
+                      borderLeft: "3px solid var(--oide-accent)",
+                      background: "var(--oide-accent-soft)",
+                      color: "var(--oide-fg)",
+                      fontWeight: 500,
+                      whiteSpace: "pre-wrap",
+                    }}
+                  >
+                    <span aria-hidden="true" style={{ color: "var(--oide-accent)", fontWeight: 700 }}>
+                      ›
+                    </span>
+                    <span style={entry.isEmpty ? { fontStyle: "italic", opacity: 0.75 } : undefined}>
+                      {entry.isEmpty ? "(leere Zeile)" : entry.text}
+                    </span>
+                  </div>
+                );
+              }
+              return (
+                <div
+                  key={`eof-${idx}`}
+                  style={{
+                    fontSize: "11.5px",
+                    color: "var(--oide-fg-muted)",
+                    fontStyle: "italic",
+                    paddingTop: "2px",
+                  }}
+                >
+                  — Ende der Eingabe (EOF) —
+                </div>
+              );
+            })}
+          </div>
         ) : consoleNotice !== null ? (
           <div
             role="status"
@@ -638,21 +925,6 @@ export function PythonWorkspaceView({
           </div>
         ) : null}
 
-        {stdinHistoryLines.length > 0 ? (
-          <div
-            aria-label="Gesendete Konsoleneingaben"
-            class="oide-card"
-            style={{ padding: "6px 10px", fontSize: "12.5px" }}
-          >
-            <div style={{ fontSize: "11px", color: "var(--oide-fg-muted)", marginBottom: "2px" }}>
-              Eingaben (stdin):
-            </div>
-            <pre class="oide-code" style={{ margin: 0, whiteSpace: "pre-wrap" }}>
-              {stdinHistoryLines.map((line) => `› ${line}`).join("\n")}
-            </pre>
-          </div>
-        ) : null}
-
         {awaitingInput ? (
           <form
             aria-label="Interaktive Konsoleneingabe"
@@ -662,23 +934,33 @@ export function PythonWorkspaceView({
               flexDirection: "column",
               gap: "8px",
               borderColor: "var(--oide-accent)",
+              position: "sticky",
+              bottom: 0,
+              background: "var(--oide-surface)",
             }}
             onSubmit={(e) => {
               e.preventDefault();
               handleSubmitStdinLine();
             }}
           >
-            <div style={{ fontSize: "12.5px", fontWeight: 500 }}>
-              {inputPrompt.length > 0 ? inputPrompt : "Eingabe erwartet:"}
-            </div>
+            {visibleInputPrompt !== null ? (
+              <div style={{ fontSize: "12.5px", fontWeight: 500 }}>{visibleInputPrompt}</div>
+            ) : null}
             <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center" }}>
+              <span
+                aria-hidden="true"
+                class="oide-code"
+                style={{ color: "var(--oide-accent)", fontWeight: 700, fontSize: "14px" }}
+              >
+                ›
+              </span>
               <input
                 ref={stdinInputRef}
                 type="text"
-                aria-label={inputPrompt.length > 0 ? inputPrompt : "Konsoleneingabe"}
+                aria-label={inputPrompt.trim().length > 0 ? inputPrompt.trim() : "Konsoleneingabe"}
                 class="oide-code"
                 value={pendingInputLine}
-                placeholder="Eingabe tippen und Enter drücken…"
+                placeholder="Antwort eingeben und Enter drücken…"
                 disabled={isRunning || readOnly}
                 onInput={(e) => setPendingInputLine(e.currentTarget.value)}
                 style={{
@@ -701,10 +983,11 @@ export function PythonWorkspaceView({
               <button
                 type="button"
                 class="oide-btn oide-btn--compact"
+                title="Sendet Dateiende (EOF), sodass keine weitere Eingabe mehr erwartet wird"
                 disabled={isRunning}
                 onClick={handleSendStdinEof}
               >
-                EOF / Beenden
+                Eingabe beenden (EOF)
               </button>
             </div>
           </form>
@@ -714,17 +997,18 @@ export function PythonWorkspaceView({
     [
       awaitingInput,
       consoleNotice,
-      displayedStdout,
+      consoleTranscript,
       exitStatus,
       handleSendStdinEof,
       handleSubmitStdinLine,
       inputPrompt,
       isRunning,
       pendingInputLine,
+      prefilledStdinLines,
       readOnly,
-      stdinHistoryLines,
       stdinPrefillOpen,
       stdinPrefillText,
+      visibleInputPrompt,
     ],
   );
 
@@ -930,29 +1214,7 @@ export function PythonWorkspaceView({
           class="oide-select oide-toolbar-select"
           value={selectedExample}
           disabled={readOnly}
-          onChange={(e) => {
-            const id = e.currentTarget.value;
-            setSelectedExample(id);
-            const nextSource =
-              id === PYTHON_INPUT_DEMO_ID
-                ? PYTHON_INPUT_DEMO_SOURCE
-                : PYTHON_STARTER_EXAMPLES.find((ex) => ex.id === (id as PythonStarterExampleId))
-                    ?.source;
-            if (nextSource !== undefined && onChange) {
-              // Cancel any in-flight worker run before replacing the editor source.
-              activeRunTokenRef.current += 1;
-              execClientRef.current?.cancel();
-              setIsRunning(false);
-              setShowRunningUi(false);
-              setElapsedMs(0);
-              setAwaitingInput(false);
-              setInputPrompt("");
-              setPendingInputLine("");
-              setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
-              setExitStatus((status) => (status === "awaiting_input" ? "idle" : status));
-              onChange(nextSource);
-            }
-          }}
+          onChange={(e) => handleSelectExample(e.currentTarget.value)}
         >
           <option value="">Beispiel laden…</option>
           <option value={PYTHON_INPUT_DEMO_ID}>{PYTHON_INPUT_DEMO_LABEL_DE}</option>
@@ -988,6 +1250,47 @@ export function PythonWorkspaceView({
           )}
         </span>
       </div>
+
+      {/* Inline confirmation bar before overwriting local edits with a starter example (#100) */}
+      {pendingExampleConfirm !== null ? (
+        <div
+          role="region"
+          aria-label="Vorlagenwechsel bestätigen"
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: "8px",
+            padding: "8px 12px",
+            borderBottom: "1px solid var(--oide-border)",
+            background: "var(--oide-warning-soft)",
+            fontSize: "12.5px",
+          }}
+        >
+          <span style={{ flex: "1 1 200px" }}>
+            <strong>Änderungen verwerfen?</strong> Der aktuelle Python-Code wird durch das Beispiel
+            „{pendingExampleConfirm.label}“ ersetzt.
+          </span>
+          <div style={{ display: "inline-flex", gap: "6px", flexShrink: 0 }}>
+            <button
+              type="button"
+              class="oide-btn oide-btn--compact"
+              onClick={() => setPendingExampleConfirm(null)}
+            >
+              Abbrechen
+            </button>
+            <button
+              type="button"
+              class="oide-btn oide-btn--compact oide-btn--primary"
+              onClick={() =>
+                applySelectedExample(pendingExampleConfirm.id, pendingExampleConfirm.source)
+              }
+            >
+              Bestätigen
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       {/* Diagnostics Alert Banner */}
       {exitStatus !== "cancelled" && (hasAlert || activeDiagnostics.length > 0) ? (

@@ -52,13 +52,83 @@ export interface SqlWorkspaceViewProps {
   readonly defaultTab?: "result" | "er" | "stepper";
   readonly autoLoadSchema?: boolean;
   readonly onChange?: (nextSql: string) => void;
-  readonly onExecute: (req: {
+  readonly onExecute?: (req: {
     readonly sql: string;
     readonly profile: SqlProfile;
   }) => Promise<SqlExecuteResponse>;
+  /** Indicates unauthenticated guest mode where SQL execution requires a school login (#107). */
+  readonly isGuest?: boolean;
+  /** Direct callback to open the login flow from SQL guest/expired-session notices (#107). */
+  readonly onRequestLogin?: () => void;
   readonly onEditorReady?: (api: CodeEditorApi) => void;
   /** Optional WorkbenchShell split-slot callback to project Result/Schema/Stepper into Zone D. */
   readonly onSecondarySlotChange?: (payload: WorkbenchSecondarySlotPayload | null) => void;
+}
+
+export interface SqlExecutionErrorInfo {
+  readonly kind: "auth_required" | "session_expired" | "network" | "unknown";
+  readonly titleDe: string;
+  readonly messageDe: string;
+}
+
+/**
+ * Classifies SQL execution failures into distinct didactic categories (missing login,
+ * expired session, network failure, or server error) so the UI never shows misleading
+ * generic messages or contradictory empty states (Issue #107).
+ */
+export function classifySqlExecutionError(error: unknown): SqlExecutionErrorInfo {
+  const raw = error instanceof Error ? error.message : String(error);
+  const lower = raw.toLowerCase();
+
+  if (
+    lower.includes("abgelaufen") ||
+    lower.includes("expired") ||
+    lower.includes("sitzung")
+  ) {
+    return {
+      kind: "session_expired",
+      titleDe: "Sitzung abgelaufen",
+      messageDe:
+        "Deine Schulsitzung ist abgelaufen. Melde dich erneut an, um SQL-Abfragen wieder auszuführen. Dein getippter Text bleibt im Editor erhalten.",
+    };
+  }
+
+  if (
+    lower.includes("401") ||
+    lower.includes("anmeld") ||
+    lower.includes("konto") ||
+    lower.includes("unauthorized") ||
+    lower.includes("unauthenticated")
+  ) {
+    return {
+      kind: "auth_required",
+      titleDe: "Anmeldung erforderlich",
+      messageDe:
+        "SQL-Abfragen werden in einer angemeldeten Schulsitzung gegen die Schuldatenbank ausgeführt. Du kannst deinen Code hier weiter bearbeiten und dich zum Ausführen direkt anmelden.",
+    };
+  }
+
+  if (
+    lower.includes("failed to fetch") ||
+    lower.includes("networkerror") ||
+    lower.includes("network") ||
+    lower.includes("offline") ||
+    lower.includes("timeout") ||
+    lower.includes("econnrefused")
+  ) {
+    return {
+      kind: "network",
+      titleDe: "Netzwerkfehler",
+      messageDe:
+        "Der Datenbankserver ist gerade nicht erreichbar. Prüfe deine Verbindung und versuche es erneut.",
+    };
+  }
+
+  return {
+    kind: "unknown",
+    titleDe: "Ausführung fehlgeschlagen",
+    messageDe: raw.length > 0 ? raw : "Unbekannter Fehler beim Ausführen der SQL-Abfrage.",
+  };
 }
 
 export interface SqlResultNotice {
@@ -132,11 +202,14 @@ export function SqlWorkspaceView({
   initialProfile = "abitur-nrw",
   defaultTab = "result",
   autoLoadSchema = false,
+  isGuest = false,
   onChange,
   onExecute,
+  onRequestLogin,
   onEditorReady,
   onSecondarySlotChange,
 }: SqlWorkspaceViewProps) {
+  const effectiveIsGuest = isGuest || onExecute === undefined;
   const [profile, setProfile] = useState<SqlProfile>(initialProfile);
   const [activeTab, setActiveTab] = useState<"result" | "er" | "stepper">(defaultTab);
   const focusSeqRef = useRef<number>(0);
@@ -151,7 +224,7 @@ export function SqlWorkspaceView({
     [],
   );
   const [running, setRunning] = useState<boolean>(false);
-  const [networkError, setNetworkError] = useState<string | null>(null);
+  const [executionError, setExecutionError] = useState<SqlExecutionErrorInfo | null>(null);
   const [response, setResponse] = useState<SqlExecuteResponse | null>(null);
 
   const requestSeqRef = useRef<number>(0);
@@ -176,9 +249,12 @@ export function SqlWorkspaceView({
 
   const runQuery = useCallback(
     async (sqlToRun: string) => {
+      if (effectiveIsGuest || onExecute === undefined) {
+        return;
+      }
       const reqId = ++requestSeqRef.current;
       setRunning(true);
-      setNetworkError(null);
+      setExecutionError(null);
       try {
         const res = await onExecute({ sql: sqlToRun, profile });
         if (!mountedRef.current || reqId !== requestSeqRef.current) {
@@ -189,33 +265,42 @@ export function SqlWorkspaceView({
         if (!mountedRef.current || reqId !== requestSeqRef.current) {
           return;
         }
-        const msg = err instanceof Error ? err.message : String(err);
-        setNetworkError(`Ausführung fehlgeschlagen: ${msg}`);
+        setExecutionError(classifySqlExecutionError(err));
       } finally {
         if (mountedRef.current && reqId === requestSeqRef.current) {
           setRunning(false);
         }
       }
     },
-    [onExecute, profile],
+    [effectiveIsGuest, onExecute, profile],
   );
 
   useEffect(() => {
-    if (!autoLoadSchema || response !== null) {
+    if (!autoLoadSchema || effectiveIsGuest || response !== null) {
       return;
     }
     void runQuery(value);
-  }, [autoLoadSchema]);
+  }, [autoLoadSchema, effectiveIsGuest]);
 
   const schema: ErSchemaModel = response?.schema ?? EMPTY_SCHEMA;
   const steps: readonly QueryStepSnapshot[] = response?.steps ?? EMPTY_STEPS;
-  const runTooltip = useMemo(() => formatRunTooltipDe("Ausführen"), []);
+  const runTooltip = useMemo(
+    () =>
+      effectiveIsGuest
+        ? "Zum Ausführen von SQL-Abfragen bitte anmelden"
+        : formatRunTooltipDe("Ausführen"),
+    [effectiveIsGuest],
+  );
   const handleRunQuery = useCallback(() => {
+    if (effectiveIsGuest) {
+      requestPanelTab("result");
+      return;
+    }
     if (!running) {
       requestPanelTab("result");
       void runQuery(value);
     }
-  }, [requestPanelTab, runQuery, running, value]);
+  }, [effectiveIsGuest, requestPanelTab, runQuery, running, value]);
 
   const sqlNotice = useMemo(
     () =>
@@ -234,9 +319,56 @@ export function SqlWorkspaceView({
   const renderResultTab = useCallback(
     () => (
       <div class="oide-stack">
-        {networkError !== null ? (
-          <div role="alert" class="oide-card oide-card--error">
-            {networkError}
+        {effectiveIsGuest && response === null && executionError === null ? (
+          <div role="status" class="oide-card" style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+            <div style={{ fontWeight: 600 }}>Anmeldung für SQL-Ausführung erforderlich</div>
+            <div style={{ fontSize: "13px", color: "var(--oide-fg-muted)" }}>
+              Du kannst SQL-Abfragen hier jederzeit lesen und bearbeiten. Um Abfragen gegen die
+              Schuldatenbank (Instahub) auszuführen, melde dich bitte in deiner Schulsitzung an.
+            </div>
+            <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
+              Hinweis: Bereits getippter Text bleibt im Editor erhalten, solange diese Seite geöffnet
+              bleibt (keine lokale Browser-Speicherung auf geteilten Geräten).
+            </div>
+            {onRequestLogin !== undefined ? (
+              <div>
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--primary oide-btn--compact"
+                  onClick={onRequestLogin}
+                >
+                  Anmelden
+                </button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {executionError !== null ? (
+          <div
+            role="alert"
+            class={`oide-card ${
+              executionError.kind === "auth_required" || executionError.kind === "session_expired"
+                ? "oide-card--warning"
+                : "oide-card--error"
+            }`}
+            style={{ display: "flex", flexDirection: "column", gap: "8px" }}
+          >
+            <div style={{ fontWeight: 600 }}>{executionError.titleDe}</div>
+            <div style={{ fontSize: "13px" }}>{executionError.messageDe}</div>
+            {(executionError.kind === "auth_required" ||
+              executionError.kind === "session_expired") &&
+            onRequestLogin !== undefined ? (
+              <div>
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--primary oide-btn--compact"
+                  onClick={onRequestLogin}
+                >
+                  Anmelden
+                </button>
+              </div>
+            ) : null}
           </div>
         ) : null}
 
@@ -246,11 +378,11 @@ export function SqlWorkspaceView({
           </div>
         ) : null}
 
-        {response === null ? (
+        {response === null && !effectiveIsGuest && executionError === null ? (
           <p class="oide-empty-state" style={{ margin: 0, padding: 0 }}>
             Klicke auf „Ausführen“, um deine SQL-Abfrage isoliert gegen die Schuldatenbank (Instahub) auszuführen.
           </p>
-        ) : response.result.columns.length > 0 ? (
+        ) : response !== null && response.result.columns.length > 0 ? (
           <>
             <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
               {response.result.rowCount} {response.result.rowCount === 1 ? "Zeile" : "Zeilen"}
@@ -324,7 +456,7 @@ export function SqlWorkspaceView({
         ) : null}
       </div>
     ),
-    [networkError, response, sqlNotice],
+    [effectiveIsGuest, executionError, onRequestLogin, response, sqlNotice],
   );
 
   const renderErTab = useCallback(() => <ErDiagram schema={schema} />, [schema]);
@@ -407,7 +539,7 @@ export function SqlWorkspaceView({
         <button
           type="button"
           class="oide-btn oide-btn--primary oide-btn--compact"
-          disabled={running}
+          disabled={running || effectiveIsGuest}
           title={runTooltip}
           aria-keyshortcuts={RUN_SHORTCUT_ARIA}
           onClick={handleRunQuery}
@@ -432,6 +564,39 @@ export function SqlWorkspaceView({
           </span>
         ) : null}
       </div>
+
+      {/* Calm pre-run guest notice banner so guests immediately see edit vs. run semantics (#107) */}
+      {effectiveIsGuest ? (
+        <div
+          role="status"
+          aria-label="Hinweis zum Gastmodus in SQL"
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: "8px",
+            padding: "6px 12px",
+            borderBottom: "1px solid var(--oide-border)",
+            background: "var(--oide-surface-sunken)",
+            fontSize: "12.5px",
+            color: "var(--oide-fg-muted)",
+          }}
+        >
+          <span style={{ flex: "1 1 200px" }}>
+            <strong style={{ color: "var(--oide-fg)" }}>Gastmodus:</strong> Du kannst SQL-Abfragen
+            hier lesen und bearbeiten. Zum Ausführen auf der Schuldatenbank ist eine Anmeldung nötig.
+          </span>
+          {onRequestLogin !== undefined ? (
+            <button
+              type="button"
+              class="oide-btn oide-btn--compact oide-btn--primary"
+              onClick={onRequestLogin}
+            >
+              Anmelden
+            </button>
+          ) : null}
+        </div>
+      ) : null}
 
       {/* Editor area — full height in split-slot mode, 42% in standalone embed mode */}
       <div

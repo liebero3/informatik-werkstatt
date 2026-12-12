@@ -195,6 +195,96 @@ export function parseStdinPrefillLines(rawText: string): readonly string[] {
 }
 
 /**
+ * Determines whether replacing the active editor source with a starter example
+ * would overwrite local edits (Issue #100). Unmodified starter examples remain
+ * fast to switch between without confirmation.
+ */
+export function hasLocalCodeEdits(
+  currentSource: string,
+  baselineSource: string,
+  knownStarterSources: readonly string[],
+): boolean {
+  if (currentSource.trim().length === 0) {
+    return false;
+  }
+  if (currentSource === baselineSource) {
+    return false;
+  }
+  if (knownStarterSources.includes(currentSource)) {
+    return false;
+  }
+  return true;
+}
+
+export interface ConsoleInputCheckpoint {
+  readonly stdoutOffset: number;
+  readonly text: string;
+}
+
+export type ConsoleTranscriptEntry =
+  | { readonly kind: "output"; readonly text: string }
+  | { readonly kind: "input"; readonly text: string; readonly isEmpty: boolean }
+  | { readonly kind: "eof" };
+
+/**
+ * Interleaves program stdout with interactive student input checkpoints into
+ * a single chronological conversational transcript (Issue #114).
+ */
+export function buildConsoleTranscript(input: {
+  readonly stdout: string;
+  readonly checkpoints: readonly ConsoleInputCheckpoint[];
+  readonly eofSent?: boolean;
+}): readonly ConsoleTranscriptEntry[] {
+  const entries: ConsoleTranscriptEntry[] = [];
+  let cursor = 0;
+  const totalLen = input.stdout.length;
+
+  for (const cp of input.checkpoints) {
+    const offset = Math.max(cursor, Math.min(totalLen, cp.stdoutOffset));
+    if (offset > cursor) {
+      entries.push({ kind: "output", text: input.stdout.slice(cursor, offset) });
+      cursor = offset;
+    }
+    entries.push({
+      kind: "input",
+      text: cp.text,
+      isEmpty: cp.text.length === 0,
+    });
+  }
+
+  if (cursor < totalLen) {
+    entries.push({ kind: "output", text: input.stdout.slice(cursor) });
+  }
+
+  if (input.eofSent === true) {
+    entries.push({ kind: "eof" });
+  }
+
+  return entries;
+}
+
+/**
+ * Resolves whether an extra visible prompt heading is needed above the stdin input.
+ * Returns `null` when the prompt is already printed at the end of stdout so prompts
+ * like `"Wie heißt du? "` are never shown twice (Issue #114).
+ */
+export function resolveVisibleInputPrompt(stdout: string, inputPrompt: string): string | null {
+  const trimmedPrompt = inputPrompt.trim();
+  if (trimmedPrompt.length === 0) {
+    return stdout.trim().length === 0 ? "Eingabe erwartet:" : null;
+  }
+  if (stdout.endsWith(inputPrompt) || stdout.trimEnd().endsWith(trimmedPrompt)) {
+    return null;
+  }
+  return inputPrompt;
+}
+
+const JAVA_KNOWN_STARTER_SOURCES: readonly string[] = [
+  JAVA_SCANNER_DEMO_SOURCE,
+  ...JAVA_STARTER_EXAMPLES.map((e) => e.source),
+];
+
+/**
  * Filters diagnostics to only those belonging to `activeFileUri` (plus `examMode` visibility)
  * so cross-file errors never paint squiggles into the wrong editor tab.
  */
@@ -359,14 +449,28 @@ export function JavaWorkspaceView({
   const [showRunningUi, setShowRunningUi] = useState<boolean>(false);
   const [elapsedMs, setElapsedMs] = useState<number>(0);
 
-  // Interactive zero-SAB stdin state (Issue #60) — strictly RAM-only (0 localStorage).
+  // Interactive zero-SAB stdin state (Issue #60, #114) — strictly RAM-only (0 localStorage).
   const [stdinHistoryLines, setStdinHistoryLines] = useState<readonly string[]>([]);
+  const [stdinPrefillCount, setStdinPrefillCount] = useState<number>(0);
+  const [stdinCheckpoints, setStdinCheckpoints] = useState<readonly ConsoleInputCheckpoint[]>([]);
+  const [stdinEofSent, setStdinEofSent] = useState<boolean>(false);
   const [awaitingInput, setAwaitingInput] = useState<boolean>(false);
   const [inputPrompt, setInputPrompt] = useState<string>("");
+  const [inputPromptSeq, setInputPromptSeq] = useState<number>(0);
   const [pendingInputLine, setPendingInputLine] = useState<string>("");
   const [stdinPrefillOpen, setStdinPrefillOpen] = useState<boolean>(false);
   const [stdinPrefillText, setStdinPrefillText] = useState<string>("");
   const stdinInputRef = useRef<HTMLInputElement | null>(null);
+  const lastFocusedPromptSeqRef = useRef<number>(0);
+
+  // Confirm-before-overwrite / confirm-before-delete state (Issue #100).
+  const [pendingExampleConfirm, setPendingExampleConfirm] = useState<{
+    readonly id: string;
+    readonly label: string;
+    readonly source: string;
+  } | null>(null);
+  const [pendingDeletePath, setPendingDeletePath] = useState<string | null>(null);
+  const baselineSourceByUriRef = useRef<Map<string, string>>(new Map());
 
   // Multi-file project tab strip state (Refs #69).
   const [creatingFile, setCreatingFile] = useState<boolean>(false);
@@ -426,12 +530,45 @@ export function JavaWorkspaceView({
     [lspEnabled],
   );
 
-  // Auto-focus inline stdin input when program pauses waiting for input.
+  // Record initial baseline source per active file URI for local-edit detection (#100).
+  if (!baselineSourceByUriRef.current.has(activeFileUri)) {
+    baselineSourceByUriRef.current.set(activeFileUri, value);
+  }
+
+  // Reliably auto-focus inline stdin input when a new prompt awaits input (#114),
+  // using double-rAF so compact tab/drawer transitions finish mounting first, while
+  // respecting manually moved focus between renders.
   useEffect(() => {
-    if (awaitingInput) {
-      stdinInputRef.current?.focus();
+    if (!awaitingInput || inputPromptSeq === 0) {
+      return;
     }
-  }, [awaitingInput]);
+    if (lastFocusedPromptSeqRef.current === inputPromptSeq) {
+      return;
+    }
+    let raf1 = 0;
+    let raf2 = 0;
+    const focusInput = () => {
+      const el = stdinInputRef.current;
+      if (el !== null && !el.disabled) {
+        lastFocusedPromptSeqRef.current = inputPromptSeq;
+        el.focus({ preventScroll: false });
+        if (typeof el.scrollIntoView === "function") {
+          el.scrollIntoView({ block: "nearest" });
+        }
+      }
+    };
+    if (typeof requestAnimationFrame === "function") {
+      raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(focusInput);
+      });
+      return () => {
+        cancelAnimationFrame(raf1);
+        cancelAnimationFrame(raf2);
+      };
+    }
+    focusInput();
+    return;
+  }, [awaitingInput, inputPromptSeq]);
 
   // Clear stale interactive stdin state whenever the source or active file changes.
   const prevStdinContextRef = useRef<{ readonly value: string; readonly uri: string }>({
@@ -448,14 +585,20 @@ export function JavaWorkspaceView({
     setInputPrompt("");
     setPendingInputLine("");
     setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
+    setStdinPrefillCount((c) => (c === 0 ? c : 0));
+    setStdinCheckpoints((cps) => (cps.length === 0 ? cps : []));
+    setStdinEofSent((sent) => (sent ? false : sent));
     setExitStatus((status) => (status === "awaiting_input" ? "idle" : status));
+    setPendingExampleConfirm((cur) => (cur !== null && prev.uri !== activeFileUri ? null : cur));
   }, [activeFileUri, value]);
 
-  // Close inline file creation/rename forms immediately if readOnly or examMode activates.
+  // Close inline file creation/rename/delete/example forms immediately if readOnly or examMode activates.
   useEffect(() => {
     if (readOnly || examMode) {
       setCreatingFile(false);
       setRenamingPath(null);
+      setPendingDeletePath(null);
+      setPendingExampleConfirm(null);
       setFileActionError(null);
     }
   }, [examMode, readOnly]);
@@ -758,6 +901,9 @@ export function JavaWorkspaceView({
 
       if (stdinOptions === undefined) {
         setStdinHistoryLines(effectiveStdinLines);
+        setStdinPrefillCount(effectiveStdinLines.length);
+        setStdinCheckpoints([]);
+        setStdinEofSent(false);
         setPendingInputLine("");
       }
       setAwaitingInput(false);
@@ -809,6 +955,9 @@ export function JavaWorkspaceView({
           setExitStatus(isAwaiting ? "awaiting_input" : res.exitStatus);
           setAwaitingInput(isAwaiting);
           setInputPrompt(isAwaiting ? (res.inputPrompt ?? "") : "");
+          if (isAwaiting) {
+            setInputPromptSeq((seq) => seq + 1);
+          }
           setLastSteps(res.stepsExecuted);
 
           if (res.hasStageOutput) {
@@ -842,20 +991,23 @@ export function JavaWorkspaceView({
 
   const handleSubmitStdinLine = useCallback(() => {
     if (!awaitingInput || isRunning) return;
-    const nextLines = [...stdinHistoryLines, pendingInputLine];
+    const submitted = pendingInputLine;
+    const nextLines = [...stdinHistoryLines, submitted];
     setStdinHistoryLines(nextLines);
+    setStdinCheckpoints((prev) => [...prev, { stdoutOffset: stdout.length, text: submitted }]);
     setPendingInputLine("");
     runJava(latestValueRef.current, "fast", {
       stdinLines: nextLines,
       interactiveInput: true,
     });
-  }, [awaitingInput, isRunning, pendingInputLine, runJava, stdinHistoryLines]);
+  }, [awaitingInput, isRunning, pendingInputLine, runJava, stdinHistoryLines, stdout.length]);
 
   const handleSendStdinEof = useCallback(() => {
     if (!awaitingInput || isRunning) return;
     setAwaitingInput(false);
     setInputPrompt("");
     setPendingInputLine("");
+    setStdinEofSent(true);
     runJava(latestValueRef.current, "fast", {
       stdinLines: stdinHistoryLines,
       interactiveInput: false,
@@ -975,14 +1127,10 @@ export function JavaWorkspaceView({
     [effectiveReadOnly, examMode, onChange, value],
   );
 
-  const handleSelectExample = useCallback(
-    (exampleId: string) => {
+  const applySelectedExample = useCallback(
+    (exampleId: string, nextSource: string) => {
       setSelectedExample(exampleId);
-      const nextSource =
-        exampleId === JAVA_SCANNER_DEMO_ID
-          ? JAVA_SCANNER_DEMO_SOURCE
-          : JAVA_STARTER_EXAMPLES.find((e) => e.id === (exampleId as JavaStarterExampleId))?.source;
-      if (nextSource === undefined) return;
+      setPendingExampleConfirm(null);
       // Cancel any in-flight worker run before replacing the editor source.
       activeRunTokenRef.current += 1;
       execClientRef.current?.cancel();
@@ -993,11 +1141,48 @@ export function JavaWorkspaceView({
       setInputPrompt("");
       setPendingInputLine("");
       setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
+      setStdinPrefillCount(0);
+      setStdinCheckpoints([]);
+      setStdinEofSent(false);
       setExitStatus((status) => (status === "awaiting_input" ? "idle" : status));
+      baselineSourceByUriRef.current.set(activeFileUriRef.current, nextSource);
       immediateNextLspRef.current = true;
       onChange?.(nextSource);
     },
     [onChange],
+  );
+
+  const handleSelectExample = useCallback(
+    (exampleId: string) => {
+      if (effectiveReadOnly || exampleId.length === 0) {
+        return;
+      }
+      const nextExample =
+        exampleId === JAVA_SCANNER_DEMO_ID
+          ? { id: JAVA_SCANNER_DEMO_ID, label: JAVA_SCANNER_DEMO_LABEL_DE, source: JAVA_SCANNER_DEMO_SOURCE }
+          : (() => {
+              const found = JAVA_STARTER_EXAMPLES.find((e) => e.id === (exampleId as JavaStarterExampleId));
+              return found ? { id: found.id, label: found.labelDe, source: found.source } : null;
+            })();
+      if (nextExample === null) return;
+
+      const baseline = baselineSourceByUriRef.current.get(activeFileUriRef.current) ?? "";
+      const isNonMainFile =
+        effectiveActivePath !== undefined &&
+        effectiveActivePath.toLowerCase() !== "main.java";
+      const localEdits = hasLocalCodeEdits(
+        latestValueRef.current,
+        baseline,
+        JAVA_KNOWN_STARTER_SOURCES,
+      );
+
+      if (localEdits || isNonMainFile) {
+        setPendingExampleConfirm(nextExample);
+        return;
+      }
+      applySelectedExample(nextExample.id, nextExample.source);
+    },
+    [applySelectedExample, effectiveActivePath, effectiveReadOnly],
   );
 
   const handleCommitCreateFile = useCallback(() => {
@@ -1044,7 +1229,7 @@ export function JavaWorkspaceView({
     });
   }, [examMode, onRenameFile, projectFiles, readOnly, renameValue, renamingPath]);
 
-  const handleDeleteProjectFile = useCallback(
+  const handleRequestDeleteProjectFile = useCallback(
     (path: string) => {
       if (
         !onDeleteFile ||
@@ -1059,13 +1244,38 @@ export function JavaWorkspaceView({
       if (targetFile === undefined || targetFile.isLocked === true) {
         return;
       }
+      setCreatingFile(false);
+      setRenamingPath(null);
       setFileActionError(null);
-      void Promise.resolve(onDeleteFile(path)).catch((err: unknown) => {
-        setFileActionError(err instanceof Error ? err.message : String(err));
-      });
+      setPendingDeletePath(path);
     },
     [examMode, onDeleteFile, projectFiles, readOnly],
   );
+
+  const handleConfirmDeleteProjectFile = useCallback(() => {
+    const path = pendingDeletePath;
+    if (
+      path === null ||
+      !onDeleteFile ||
+      readOnly ||
+      examMode ||
+      projectFiles === undefined ||
+      projectFiles.length <= 1
+    ) {
+      setPendingDeletePath(null);
+      return;
+    }
+    const targetFile = projectFiles.find((f) => f.path === path);
+    if (targetFile === undefined || targetFile.isLocked === true) {
+      setPendingDeletePath(null);
+      return;
+    }
+    setPendingDeletePath(null);
+    setFileActionError(null);
+    void Promise.resolve(onDeleteFile(path)).catch((err: unknown) => {
+      setFileActionError(err instanceof Error ? err.message : String(err));
+    });
+  }, [examMode, onDeleteFile, pendingDeletePath, projectFiles, readOnly]);
 
   const userDiagnostics = useMemo(() => {
     if (diagnosticsSource === value) {
@@ -1158,11 +1368,33 @@ export function JavaWorkspaceView({
     [compilationMode, examMode, exitStatus, hasStageOutput, stderr, stdout, trap, userDiagnostics.length],
   );
 
+  const consoleTranscript = useMemo(
+    () =>
+      buildConsoleTranscript({
+        stdout,
+        checkpoints: stdinCheckpoints,
+        eofSent: stdinEofSent,
+      }),
+    [stdinCheckpoints, stdinEofSent, stdout],
+  );
+
+  const visibleInputPrompt = useMemo(
+    () => resolveVisibleInputPrompt(stdout, inputPrompt),
+    [inputPrompt, stdout],
+  );
+
+  const prefilledStdinLines = useMemo(
+    () => stdinHistoryLines.slice(0, stdinPrefillCount),
+    [stdinHistoryLines, stdinPrefillCount],
+  );
+
   const renderConsoleTab = useCallback(
     () => (
       <div class="oide-stack">
         <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
           <span
+            role={awaitingInput ? "status" : undefined}
+            aria-live={awaitingInput ? "polite" : undefined}
             class={`oide-status-pill ${
               exitStatus === "ok"
                 ? "oide-status-pill--ok"
@@ -1174,6 +1406,7 @@ export function JavaWorkspaceView({
             }`}
           >
             {javaStatusLabelDe(exitStatus)}
+            {awaitingInput && inputPrompt.trim().length > 0 ? `: ${inputPrompt.trim()}` : ""}
           </span>
           {showVmMetrics && lastSteps > 0 ? (
             <span style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
@@ -1187,7 +1420,7 @@ export function JavaWorkspaceView({
             aria-expanded={stdinPrefillOpen}
             onClick={() => setStdinPrefillOpen((prev) => !prev)}
           >
-            {stdinPrefillOpen ? "Eingaben (stdin) ausblenden" : "Eingaben (stdin)"}
+            {stdinPrefillOpen ? "Testeingaben ausblenden" : "Testeingaben (Vorab)"}
           </button>
         </div>
 
@@ -1196,7 +1429,7 @@ export function JavaWorkspaceView({
             <label
               style={{ fontSize: "12px", fontWeight: 500, color: "var(--oide-fg-muted)" }}
             >
-              Vorab-Eingaben für <code>Scanner(System.in)</code> (eine Zeile pro Eingabe, nur im RAM):
+              Vorbelegte Testeingaben für <code>Scanner(System.in)</code> (eine Zeile pro Eingabe, nur im RAM):
               <textarea
                 aria-label="Vorab-Eingaben (stdin)"
                 class="oide-code"
@@ -1220,6 +1453,24 @@ export function JavaWorkspaceView({
           </div>
         ) : null}
 
+        {prefilledStdinLines.length > 0 ? (
+          <div
+            aria-label="Vorbelegte Testeingaben"
+            class="oide-card"
+            style={{
+              padding: "6px 10px",
+              fontSize: "12px",
+              color: "var(--oide-fg-muted)",
+              background: "var(--oide-surface-sunken)",
+            }}
+          >
+            <strong>Vorbelegte Testeingaben:</strong>{" "}
+            <span class="oide-code">
+              {prefilledStdinLines.map((line) => (line.length === 0 ? "↵" : line)).join(" · ")}
+            </span>
+          </div>
+        ) : null}
+
         {consoleNotice !== null ? (
           <div
             role="status"
@@ -1240,22 +1491,62 @@ export function JavaWorkspaceView({
           </div>
         ) : null}
 
-        {stdout.length > 0 ? (
-          <pre class="oide-code oide-console-pre">{stdout}</pre>
-        ) : null}
-
-        {stdinHistoryLines.length > 0 ? (
+        {consoleTranscript.length > 0 ? (
           <div
-            aria-label="Gesendete Konsoleneingaben"
-            class="oide-card"
-            style={{ padding: "6px 10px", fontSize: "12.5px" }}
+            role="log"
+            aria-label="Konsolenverlauf"
+            class="oide-code oide-console-pre"
+            style={{ display: "flex", flexDirection: "column", gap: "4px" }}
           >
-            <div style={{ fontSize: "11px", color: "var(--oide-fg-muted)", marginBottom: "2px" }}>
-              Eingaben (stdin):
-            </div>
-            <pre class="oide-code" style={{ margin: 0, whiteSpace: "pre-wrap" }}>
-              {stdinHistoryLines.map((line) => `› ${line}`).join("\n")}
-            </pre>
+            {consoleTranscript.map((entry, idx) => {
+              if (entry.kind === "output") {
+                return (
+                  <div key={`out-${idx}`} style={{ whiteSpace: "pre-wrap" }}>
+                    {entry.text}
+                  </div>
+                );
+              }
+              if (entry.kind === "input") {
+                return (
+                  <div
+                    key={`in-${idx}`}
+                    aria-label={entry.isEmpty ? "Gesendete leere Zeile" : `Eingabe: ${entry.text}`}
+                    style={{
+                      display: "flex",
+                      alignItems: "baseline",
+                      gap: "6px",
+                      padding: "2px 8px",
+                      borderRadius: "4px",
+                      borderLeft: "3px solid var(--oide-accent)",
+                      background: "var(--oide-accent-soft)",
+                      color: "var(--oide-fg)",
+                      fontWeight: 500,
+                      whiteSpace: "pre-wrap",
+                    }}
+                  >
+                    <span aria-hidden="true" style={{ color: "var(--oide-accent)", fontWeight: 700 }}>
+                      ›
+                    </span>
+                    <span style={entry.isEmpty ? { fontStyle: "italic", opacity: 0.75 } : undefined}>
+                      {entry.isEmpty ? "(leere Zeile)" : entry.text}
+                    </span>
+                  </div>
+                );
+              }
+              return (
+                <div
+                  key={`eof-${idx}`}
+                  style={{
+                    fontSize: "11.5px",
+                    color: "var(--oide-fg-muted)",
+                    fontStyle: "italic",
+                    paddingTop: "2px",
+                  }}
+                >
+                  — Ende der Eingabe (EOF) —
+                </div>
+              );
+            })}
           </div>
         ) : null}
 
@@ -1268,23 +1559,33 @@ export function JavaWorkspaceView({
               flexDirection: "column",
               gap: "8px",
               borderColor: "var(--oide-accent)",
+              position: "sticky",
+              bottom: 0,
+              background: "var(--oide-surface)",
             }}
             onSubmit={(e) => {
               e.preventDefault();
               handleSubmitStdinLine();
             }}
           >
-            <div style={{ fontSize: "12.5px", fontWeight: 500 }}>
-              {inputPrompt.length > 0 ? inputPrompt : "Eingabe erwartet:"}
-            </div>
+            {visibleInputPrompt !== null ? (
+              <div style={{ fontSize: "12.5px", fontWeight: 500 }}>{visibleInputPrompt}</div>
+            ) : null}
             <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center" }}>
+              <span
+                aria-hidden="true"
+                class="oide-code"
+                style={{ color: "var(--oide-accent)", fontWeight: 700, fontSize: "14px" }}
+              >
+                ›
+              </span>
               <input
                 ref={stdinInputRef}
                 type="text"
-                aria-label={inputPrompt.length > 0 ? inputPrompt : "Konsoleneingabe"}
+                aria-label={inputPrompt.trim().length > 0 ? inputPrompt.trim() : "Konsoleneingabe"}
                 class="oide-code"
                 value={pendingInputLine}
-                placeholder="Eingabe tippen und Enter drücken…"
+                placeholder="Antwort eingeben und Enter drücken…"
                 disabled={isRunning || readOnly}
                 onInput={(e) => setPendingInputLine(e.currentTarget.value)}
                 style={{
@@ -1307,10 +1608,11 @@ export function JavaWorkspaceView({
               <button
                 type="button"
                 class="oide-btn oide-btn--compact"
+                title="Sendet Dateiende (EOF), sodass keine weitere Eingabe mehr erwartet wird"
                 disabled={isRunning}
                 onClick={handleSendStdinEof}
               >
-                EOF / Beenden
+                Eingabe beenden (EOF)
               </button>
             </div>
           </form>
@@ -1395,6 +1697,7 @@ export function JavaWorkspaceView({
     [
       awaitingInput,
       consoleNotice,
+      consoleTranscript,
       effectiveReadOnly,
       exitStatus,
       handleApplyQuickFix,
@@ -1406,16 +1709,16 @@ export function JavaWorkspaceView({
       liveLspInfo.inlayHintsCount,
       onChange,
       pendingInputLine,
+      prefilledStdinLines,
       quickFixes,
       readOnly,
       showVmMetrics,
       stderr,
-      stdinHistoryLines,
       stdinPrefillOpen,
       stdinPrefillText,
-      stdout,
       trap,
       userDiagnostics,
+      visibleInputPrompt,
     ],
   );
 
@@ -1747,6 +2050,47 @@ export function JavaWorkspaceView({
         </select>
       </div>
 
+      {/* Inline confirmation bar before overwriting local edits with a starter example (#100) */}
+      {pendingExampleConfirm !== null ? (
+        <div
+          role="region"
+          aria-label="Vorlagenwechsel bestätigen"
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: "8px",
+            padding: "8px 12px",
+            borderBottom: "1px solid var(--oide-border)",
+            background: "var(--oide-warning-soft)",
+            fontSize: "12.5px",
+          }}
+        >
+          <span style={{ flex: "1 1 200px" }}>
+            <strong>Änderungen verwerfen?</strong> „{effectiveActivePath ?? "Main.java"}“ wird durch
+            das Beispiel „{pendingExampleConfirm.label}“ ersetzt.
+          </span>
+          <div style={{ display: "inline-flex", gap: "6px", flexShrink: 0 }}>
+            <button
+              type="button"
+              class="oide-btn oide-btn--compact"
+              onClick={() => setPendingExampleConfirm(null)}
+            >
+              Abbrechen
+            </button>
+            <button
+              type="button"
+              class="oide-btn oide-btn--compact oide-btn--primary"
+              onClick={() =>
+                applySelectedExample(pendingExampleConfirm.id, pendingExampleConfirm.source)
+              }
+            >
+              Bestätigen
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       {/* Multi-File Java Project Tab Strip (Refs #69 — only shown when projectFiles/onCreateFile provided) */}
       {showFileTabs ? (
         <div
@@ -1904,7 +2248,7 @@ export function JavaWorkspaceView({
                       title="Datei löschen"
                       aria-label={`${file.path} löschen`}
                       style={{ minHeight: "24px", padding: "0 4px" }}
-                      onClick={() => handleDeleteProjectFile(file.path)}
+                      onClick={() => handleRequestDeleteProjectFile(file.path)}
                     >
                       <TrashIcon size={12} />
                     </button>
@@ -1977,6 +2321,43 @@ export function JavaWorkspaceView({
               </button>
             ) : null}
           </div>
+
+          {pendingDeletePath !== null ? (
+            <div
+              role="region"
+              aria-label="Datei löschen bestätigen"
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                gap: "8px",
+                padding: "6px 10px",
+                fontSize: "12.5px",
+                background: "var(--oide-warning-soft)",
+                borderTop: "1px solid var(--oide-border)",
+              }}
+            >
+              <span style={{ flex: "1 1 180px" }}>
+                Datei <strong>„{pendingDeletePath}“</strong> wirklich löschen?
+              </span>
+              <div style={{ display: "inline-flex", gap: "6px", flexShrink: 0 }}>
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--compact"
+                  onClick={() => setPendingDeletePath(null)}
+                >
+                  Abbrechen
+                </button>
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--compact oide-btn--danger"
+                  onClick={handleConfirmDeleteProjectFile}
+                >
+                  Bestätigen
+                </button>
+              </div>
+            </div>
+          ) : null}
 
           {fileActionError !== null ? (
             <div
