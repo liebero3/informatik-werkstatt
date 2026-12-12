@@ -1,0 +1,32 @@
+{
+  "name": "@oide/java-engine",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./bytecode": {
+      "types": "./dist/bytecode/index.d.ts",
+      "import": "./dist/bytecode/index.js"
+    },
+    "./vm": {
+      "types": "./dist/vm/index.d.ts",
+      "import": "./dist/vm/index.js"
+    },
+    "./benchmarks": {
+      "types": "./dist/benchmarks/index.d.ts",
+      "import": "./dist/benchmarks/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b tsconfig.build.json",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:"
+  }
+}
