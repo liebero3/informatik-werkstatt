@@ -103,6 +103,16 @@ import {
   parseGradeHttpResponse,
   type ParsedGradeOutcome,
 } from "./grade-helpers.js";
+import { HomeStartView } from "./HomeStartView.js";
+import {
+  formatIdeRoute,
+  hasAuthHandoffQuery,
+  ideRoutesEqual,
+  parseIdeRoute,
+  preserveAuthHandoffQuery,
+  sanitizeAppReturnPath,
+  type IdeRoute,
+} from "./ide-router.js";
 import "@oide/ui/styles/tokens.css";
 import "@oide/ui/styles/workbench.css";
 
@@ -132,6 +142,29 @@ const DEFAULT_AUTOMATA_SOURCE = serializeAutomatonDocument(
 const DEFAULT_BLOCKS_SOURCE = createDefaultBlocksSource();
 const DEFAULT_WEB_SOURCE = createDefaultWebSource();
 const DEFAULT_PYTHON_SOURCE = createDefaultPythonSource();
+const DEFAULT_STRUKTOGRAMM_SOURCE = "{}";
+
+function getDefaultWorkshopSpec(kind: ModuleKind): {
+  readonly filePath: string;
+  readonly source: string;
+} {
+  switch (kind) {
+    case "java":
+      return { filePath: "Main.java", source: DEFAULT_SOURCE };
+    case "sql":
+      return { filePath: "query.sql", source: DEFAULT_SQL_SOURCE };
+    case "blocks":
+      return { filePath: "program.blocks.json", source: DEFAULT_BLOCKS_SOURCE };
+    case "python":
+      return { filePath: "main.py", source: DEFAULT_PYTHON_SOURCE };
+    case "web":
+      return { filePath: "project.web.json", source: DEFAULT_WEB_SOURCE };
+    case "automata":
+      return { filePath: "automaton.json", source: DEFAULT_AUTOMATA_SOURCE };
+    case "struktogramm":
+      return { filePath: "struktogramm.json", source: DEFAULT_STRUKTOGRAMM_SOURCE };
+  }
+}
 
 const DEFAULT_TASK_MARKDOWN = `# Informatik-Werkstatt
 
@@ -342,6 +375,16 @@ function toggleBeamerOptOutComment(source: string, optOut: boolean): string {
 }
 
 function IdeApp() {
+  const initialRoute = useMemo(
+    () => parseIdeRoute(window.location.pathname, window.location.search),
+    [],
+  );
+  const initialWorkshopKind: ModuleKind =
+    initialRoute.kind === "workshop" ? initialRoute.moduleKind : "java";
+  const initialWorkshopSpec = getDefaultWorkshopSpec(initialWorkshopKind);
+
+  const [route, setRoute] = useState<IdeRoute>(initialRoute);
+  const [routeStatusNotice, setRouteStatusNotice] = useState<string | null>(null);
   const [theme, setTheme] = useState<ThemeId>("light");
   const [profile, setProfile] = useState<UiProfileId>("sek2");
   const [editorFontSizePx, setEditorFontSizePx] = useState<number>(
@@ -353,9 +396,11 @@ function IdeApp() {
   const [editorTabSize, setEditorTabSize] = useState<EditorTabSize>(
     DEFAULT_EDITOR_TAB_SIZE,
   );
-  const [moduleKind, setModuleKind] = useState<ModuleKind>("java");
-  const [activeFilePath, setActiveFilePath] = useState<string>("Main.java");
-  const [source, setSource] = useState<string>(DEFAULT_SOURCE);
+  const [moduleKind, setModuleKind] = useState<ModuleKind>(initialWorkshopKind);
+  const [activeFilePath, setActiveFilePath] = useState<string>(
+    initialWorkshopSpec.filePath,
+  );
+  const [source, setSource] = useState<string>(initialWorkshopSpec.source);
   const [consoleOutput, setConsoleOutput] = useState<string>(
     "Bereit. Wähle eine Aufgabe aus oder starte eine lokale Prüfung.",
   );
@@ -369,6 +414,7 @@ function IdeApp() {
 
   // Backend Course / Assignment / Workspace state
   const [courses, setCourses] = useState<readonly CourseSummary[]>([]);
+  const [coursesLoaded, setCoursesLoaded] = useState<boolean>(false);
   const [selectedCourseId, setSelectedCourseId] = useState<string>("");
   const [assignments, setAssignments] = useState<readonly AssignmentSummary[]>([]);
   const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceDetail | null>(null);
@@ -398,6 +444,16 @@ function IdeApp() {
   const editorApiRef = useRef<CodeEditorApi | null>(null);
   const activeWorkspaceIdRef = useRef<string | null>(null);
   activeWorkspaceIdRef.current = activeWorkspace?.id ?? null;
+  const routeRef = useRef<IdeRoute>(route);
+  routeRef.current = route;
+  const navSeqRef = useRef<number>(0);
+  const appliedRouteKeyRef = useRef<string>(
+    initialRoute.kind === "workshop"
+      ? `workshop:${initialRoute.moduleKind}`
+      : initialRoute.kind === "home"
+        ? "home"
+        : "",
+  );
   const gradeRequestSeqRef = useRef<number>(0);
   const gradeInFlightRef = useRef<boolean>(false);
   const hydratedUserIdRef = useRef<string | null>(null);
@@ -585,7 +641,16 @@ function IdeApp() {
       const params = new URLSearchParams(hash.slice(1));
       const code = params.get("code");
       if (code !== null && code.length > 0) {
-        window.history.replaceState(null, "", "/app");
+        const nextTarget = sanitizeAppReturnPath(params.get("next"));
+        const parsedTarget = new URL(nextTarget, window.location.origin);
+        window.history.replaceState(
+          null,
+          "",
+          `${parsedTarget.pathname}${parsedTarget.search}`,
+        );
+        const nextRoute = parseIdeRoute(parsedTarget.pathname, parsedTarget.search);
+        routeRef.current = nextRoute;
+        setRoute(nextRoute);
         void authClient.exchangeOneTimeCode(code).catch(() => {
           setAuthError("Einmal-Anmeldecode ungültig oder abgelaufen.");
         });
@@ -742,9 +807,21 @@ function IdeApp() {
     if (principal === null) {
       setCourses([]);
       setAssignments([]);
+      setCoursesLoaded(false);
       return;
     }
-    void loadCourses().catch(() => {});
+    setCoursesLoaded(false);
+    let cancelled = false;
+    void loadCourses()
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) {
+          setCoursesLoaded(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [loadCourses, principal]);
 
   useEffect(() => {
@@ -793,24 +870,8 @@ function IdeApp() {
     [authClient, devSharedDeviceChecked],
   );
 
-  const handleOpenAssignment = useCallback(
-    async (assignment: AssignmentSummary) => {
-      setSnapshotStatus(null);
-      resetGradeState();
-      try {
-        await saveEngine.flushAll();
-      } catch {
-        // Best-effort flush before switching workspace.
-      }
-      const res = await apiFetch(
-        `${OIDE_API_PREFIX}/assignments/${encodeURIComponent(assignment.id)}/open`,
-        { method: "POST" },
-      );
-      if (!res.ok) {
-        setConsoleOutput(`Aufgabe konnte nicht geöffnet werden (HTTP ${res.status}).`);
-        return;
-      }
-      const ws = (await res.json()) as WorkspaceDetail;
+  const applyLoadedWorkspace = useCallback(
+    (ws: WorkspaceDetail, statusMessage?: string) => {
       activeWorkspaceIdRef.current = ws.id;
       setActiveWorkspace(ws);
       setModuleKind(ws.moduleKind);
@@ -831,9 +892,315 @@ function IdeApp() {
       setActiveFile(firstFile);
       setActiveFilePath(firstFile?.path ?? "Main.java");
       setSource(firstFile?.content ?? "");
-      setConsoleOutput(`Aufgabe „${assignment.title}“ geladen (${ws.moduleKind}).`);
+      if (statusMessage !== undefined) {
+        setConsoleOutput(statusMessage);
+      }
     },
-    [apiFetch, resetGradeState, saveEngine],
+    [saveEngine],
+  );
+
+  const applyFreeWorkshop = useCallback(
+    (kind: ModuleKind) => {
+      activeWorkspaceIdRef.current = null;
+      resetGradeState();
+      setActiveWorkspace(null);
+      setActiveFile(null);
+      setBeamerOptOut(false);
+      setSaveState("idle");
+      setSnapshotStatus(null);
+      const spec = getDefaultWorkshopSpec(kind);
+      setModuleKind(kind);
+      setActiveFilePath(spec.filePath);
+      setSource(spec.source);
+    },
+    [resetGradeState],
+  );
+
+  const navigateToRoute = useCallback(
+    (nextRoute: IdeRoute, mode: "push" | "replace" = "push") => {
+      if (isExamMode && !ideRoutesEqual(routeRef.current, nextRoute)) {
+        return;
+      }
+      if (activeWorkspaceIdRef.current !== null && !ideRoutesEqual(routeRef.current, nextRoute)) {
+        void saveEngine.flushAll().catch(() => {
+          // Best-effort flush before navigating away.
+        });
+      }
+      const targetPath = formatIdeRoute(nextRoute);
+      const nextUrl = hasAuthHandoffQuery(window.location.search)
+        ? preserveAuthHandoffQuery(targetPath, window.location.search)
+        : targetPath;
+      if (mode === "push") {
+        if (
+          !ideRoutesEqual(routeRef.current, nextRoute) ||
+          window.location.pathname !== targetPath
+        ) {
+          window.history.pushState({ oideRoute: nextRoute }, "", nextUrl);
+        }
+      } else if (
+        window.location.pathname !== targetPath ||
+        window.location.search !== ""
+      ) {
+        window.history.replaceState({ oideRoute: nextRoute }, "", nextUrl);
+      }
+      routeRef.current = nextRoute;
+      setRoute(nextRoute);
+    },
+    [isExamMode, saveEngine],
+  );
+
+  // Sync browser Back/Forward navigation cleanly via popstate.
+  useEffect(() => {
+    const handlePopState = () => {
+      if (isExamMode) {
+        window.history.pushState(null, "", formatIdeRoute(routeRef.current));
+        return;
+      }
+      if (activeWorkspaceIdRef.current !== null) {
+        void saveEngine.flushAll().catch(() => {
+          // Best-effort flush before navigating away.
+        });
+      }
+      const parsed = parseIdeRoute(window.location.pathname, window.location.search);
+      routeRef.current = parsed;
+      setRoute(parsed);
+    };
+    window.addEventListener("popstate", handlePopState);
+    return () => {
+      window.removeEventListener("popstate", handlePopState);
+    };
+  }, [isExamMode, saveEngine]);
+
+  // Reconcile active workshop / workspace / assignment whenever route or auth changes.
+  useEffect(() => {
+    const seq = ++navSeqRef.current;
+
+    if (route.kind === "home") {
+      setRouteStatusNotice(null);
+      if (appliedRouteKeyRef.current !== "home") {
+        appliedRouteKeyRef.current = "home";
+        if (activeWorkspaceIdRef.current !== null) {
+          void saveEngine.flushAll().catch(() => {});
+          activeWorkspaceIdRef.current = null;
+          setActiveWorkspace(null);
+          setActiveFile(null);
+          resetGradeState();
+        }
+      }
+      return;
+    }
+
+    if (route.kind === "workshop") {
+      setRouteStatusNotice(null);
+      const key = `workshop:${route.moduleKind}`;
+      if (appliedRouteKeyRef.current !== key) {
+        appliedRouteKeyRef.current = key;
+        applyFreeWorkshop(route.moduleKind);
+      }
+      return;
+    }
+
+    if (principal === null) {
+      setRouteStatusNotice(
+        route.kind === "workspace"
+          ? "Bitte melde dich an, um den gewählten Arbeitsbereich zu öffnen."
+          : "Bitte melde dich an, um die gewählte Aufgabe zu öffnen.",
+      );
+      return;
+    }
+
+    if (route.kind === "workspace") {
+      const key = `workspace:${route.workspaceId}`;
+      if (
+        appliedRouteKeyRef.current === key &&
+        activeWorkspaceIdRef.current === route.workspaceId
+      ) {
+        setRouteStatusNotice(null);
+        return;
+      }
+      void (async () => {
+        try {
+          if (activeWorkspaceIdRef.current !== null) {
+            await saveEngine.flushAll().catch(() => {});
+          }
+          const res = await apiFetch(
+            `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(route.workspaceId)}`,
+          );
+          if (navSeqRef.current !== seq) {
+            return;
+          }
+          if (!res.ok) {
+            setRouteStatusNotice(
+              `Arbeitsbereich konnte nicht geladen werden (HTTP ${res.status}).`,
+            );
+            return;
+          }
+          const ws = (await res.json()) as WorkspaceDetail;
+          if (navSeqRef.current !== seq) {
+            return;
+          }
+          appliedRouteKeyRef.current = key;
+          setRouteStatusNotice(null);
+          resetGradeState();
+          applyLoadedWorkspace(ws, `Arbeitsbereich „${ws.title}“ geladen.`);
+        } catch {
+          if (navSeqRef.current === seq) {
+            setRouteStatusNotice("Arbeitsbereich konnte nicht geladen werden.");
+          }
+        }
+      })();
+      return;
+    }
+
+    // route.kind === "assignment" (canonical courseSlug + assignmentSlug)
+    const key = `assignment:${route.courseSlug}:${route.assignmentSlug}`;
+    if (appliedRouteKeyRef.current === key && activeWorkspaceIdRef.current !== null) {
+      setRouteStatusNotice(null);
+      return;
+    }
+    if (!coursesLoaded) {
+      return;
+    }
+    const matchedCourse = courses.find(
+      (course) => course.slug === route.courseSlug,
+    );
+    if (matchedCourse === undefined) {
+      setRouteStatusNotice(
+        `Kurs „${route.courseSlug}“ wurde nicht gefunden oder du bist nicht eingeschrieben.`,
+      );
+      return;
+    }
+    void (async () => {
+      try {
+        setSelectedCourseId(matchedCourse.id);
+        const assignRes = await apiFetch(
+          `${OIDE_API_PREFIX}/courses/${encodeURIComponent(matchedCourse.id)}/assignments`,
+        );
+        if (navSeqRef.current !== seq) {
+          return;
+        }
+        if (!assignRes.ok) {
+          setRouteStatusNotice(
+            `Aufgaben des Kurses konnten nicht geladen werden (HTTP ${assignRes.status}).`,
+          );
+          return;
+        }
+        const courseAssignments = (await assignRes.json()) as AssignmentSummary[];
+        if (navSeqRef.current !== seq) {
+          return;
+        }
+        setAssignments(courseAssignments);
+        const matchedAssignment = courseAssignments.find(
+          (item) => item.slug === route.assignmentSlug,
+        );
+        if (matchedAssignment === undefined) {
+          setRouteStatusNotice(
+            `Aufgabe „${route.assignmentSlug}“ wurde im Kurs nicht gefunden.`,
+          );
+          return;
+        }
+        if (activeWorkspaceIdRef.current !== null) {
+          await saveEngine.flushAll().catch(() => {});
+        }
+        const openRes = await apiFetch(
+          `${OIDE_API_PREFIX}/assignments/${encodeURIComponent(matchedAssignment.id)}/open`,
+          { method: "POST" },
+        );
+        if (navSeqRef.current !== seq) {
+          return;
+        }
+        if (!openRes.ok) {
+          setRouteStatusNotice(
+            `Aufgabe konnte nicht geöffnet werden (HTTP ${openRes.status}).`,
+          );
+          return;
+        }
+        const ws = (await openRes.json()) as WorkspaceDetail;
+        if (navSeqRef.current !== seq) {
+          return;
+        }
+        appliedRouteKeyRef.current = key;
+        setRouteStatusNotice(null);
+        resetGradeState();
+        applyLoadedWorkspace(
+          ws,
+          `Aufgabe „${matchedAssignment.title}“ geladen (${ws.moduleKind}).`,
+        );
+      } catch {
+        if (navSeqRef.current === seq) {
+          setRouteStatusNotice("Aufgabe konnte nicht geladen werden.");
+        }
+      }
+    })();
+  }, [
+    apiFetch,
+    applyFreeWorkshop,
+    applyLoadedWorkspace,
+    courses,
+    coursesLoaded,
+    principal,
+    resetGradeState,
+    route,
+    saveEngine,
+  ]);
+
+  const handleOpenAssignment = useCallback(
+    async (assignment: AssignmentSummary, courseOverride?: CourseSummary) => {
+      if (isExamMode) {
+        return;
+      }
+      setSnapshotStatus(null);
+      resetGradeState();
+      try {
+        await saveEngine.flushAll();
+      } catch {
+        // Best-effort flush before switching workspace.
+      }
+      const res = await apiFetch(
+        `${OIDE_API_PREFIX}/assignments/${encodeURIComponent(assignment.id)}/open`,
+        { method: "POST" },
+      );
+      if (!res.ok) {
+        setConsoleOutput(`Aufgabe konnte nicht geöffnet werden (HTTP ${res.status}).`);
+        return;
+      }
+      const ws = (await res.json()) as WorkspaceDetail;
+      const targetCourse =
+        courseOverride ?? courses.find((c) => c.id === assignment.courseId);
+      if (targetCourse !== undefined) {
+        const nextRoute: IdeRoute = {
+          kind: "assignment",
+          courseSlug: targetCourse.slug,
+          assignmentSlug: assignment.slug,
+        };
+        appliedRouteKeyRef.current = `assignment:${targetCourse.slug}:${assignment.slug}`;
+        applyLoadedWorkspace(
+          ws,
+          `Aufgabe „${assignment.title}“ geladen (${ws.moduleKind}).`,
+        );
+        navigateToRoute(nextRoute, "push");
+      } else {
+        const nextRoute: IdeRoute = {
+          kind: "workspace",
+          workspaceId: ws.id,
+        };
+        appliedRouteKeyRef.current = `workspace:${ws.id}`;
+        applyLoadedWorkspace(
+          ws,
+          `Aufgabe „${assignment.title}“ geladen (${ws.moduleKind}).`,
+        );
+        navigateToRoute(nextRoute, "push");
+      }
+    },
+    [
+      apiFetch,
+      applyLoadedWorkspace,
+      courses,
+      isExamMode,
+      navigateToRoute,
+      resetGradeState,
+      saveEngine,
+    ],
   );
 
   const handleContentChange = useCallback(
@@ -1052,6 +1419,7 @@ function IdeApp() {
 
   const handleSharedWipe = useCallback(() => {
     activeWorkspaceIdRef.current = null;
+    appliedRouteKeyRef.current = "home";
     resetGradeState();
     resetUiPreferences();
     void authClient.logout();
@@ -1070,8 +1438,26 @@ function IdeApp() {
     setPracticeOpen(false);
     setPrimmPhase("predict");
     setPrimmPrediction("");
+    setRouteStatusNotice(null);
     setConsoleOutput("Gerätesitzung geleert (0 Bytes lokal gespeichert).");
+    window.history.replaceState(null, "", "/app");
+    routeRef.current = { kind: "home" };
+    setRoute({ kind: "home" });
   }, [authClient, nativeHost, resetGradeState, resetUiPreferences]);
+
+  const handleLogout = useCallback(() => {
+    activeWorkspaceIdRef.current = null;
+    appliedRouteKeyRef.current = "home";
+    resetGradeState();
+    resetUiPreferences();
+    setActiveWorkspace(null);
+    setActiveFile(null);
+    setRouteStatusNotice(null);
+    void authClient.logout();
+    window.history.replaceState(null, "", "/app");
+    routeRef.current = { kind: "home" };
+    setRoute({ kind: "home" });
+  }, [authClient, resetGradeState, resetUiPreferences]);
 
   const usesSelfContainedView =
     moduleKind === "java" ||
@@ -1083,6 +1469,16 @@ function IdeApp() {
 
   const toolbarActions: readonly WorkbenchToolbarAction[] = useMemo(
     () => [
+      ...(!isExamMode
+        ? [
+            {
+              id: "home",
+              labelDe: "Startseite",
+              priority: "secondary" as const,
+              onClick: () => navigateToRoute({ kind: "home" }, "push"),
+            },
+          ]
+        : []),
       ...(!usesSelfContainedView
         ? [
             {
@@ -1152,6 +1548,8 @@ function IdeApp() {
       handleServerGrade,
       handleToggleBeamerOptOut,
       helpRaised,
+      isExamMode,
+      navigateToRoute,
       usesSelfContainedView,
     ],
   );
@@ -1209,12 +1607,14 @@ function IdeApp() {
               );
             }}
             onOpenInEditor={(code) => {
+              appliedRouteKeyRef.current = "workshop:java";
               setModuleKind("java");
               setActiveFilePath("QueueZaehler.java");
               handleContentChange(
                 `public class QueueZaehler {\n${code}\n}\n`,
               );
               setPracticeOpen(false);
+              navigateToRoute({ kind: "workshop", moduleKind: "java" }, "push");
               setConsoleOutput(
                 "[Parsons] Gelöste Methode in den Java-Editor übernommen.",
               );
@@ -1228,7 +1628,7 @@ function IdeApp() {
         </div>
       ),
     }),
-    [handleContentChange, primmPhase, primmPrediction],
+    [handleContentChange, navigateToRoute, primmPhase, primmPrediction],
   );
 
   const taskMarkdown = useMemo(
@@ -1542,6 +1942,19 @@ function IdeApp() {
 
   const drawerContent = (
     <div class="oide-stack" style={{ gap: "14px" }}>
+      {!isExamMode ? (
+        <section aria-label="Navigation">
+          <button
+            type="button"
+            class="oide-btn oide-btn--compact"
+            style={{ width: "100%", justifyContent: "flex-start" }}
+            onClick={() => navigateToRoute({ kind: "home" }, "push")}
+          >
+            ← Zur Startseite
+          </button>
+        </section>
+      ) : null}
+
       <section aria-label="Anmeldung">
         <h3 class="oide-section-heading">Konto</h3>
         {authError !== null ? (
@@ -1571,14 +1984,7 @@ function IdeApp() {
               <button
                 type="button"
                 class="oide-btn oide-btn--compact"
-                onClick={() => {
-                  activeWorkspaceIdRef.current = null;
-                  resetGradeState();
-                  resetUiPreferences();
-                  setActiveWorkspace(null);
-                  setActiveFile(null);
-                  void authClient.logout();
-                }}
+                onClick={handleLogout}
               >
                 Abmelden
               </button>
@@ -1587,7 +1993,7 @@ function IdeApp() {
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
             <a
-              href={`${OIDE_API_PREFIX}/auth/oidc/login?redirectTo=${encodeURIComponent("/app")}`}
+              href={`${OIDE_API_PREFIX}/auth/oidc/login?redirectTo=${encodeURIComponent(formatIdeRoute(route))}`}
               class="oide-btn oide-btn--primary"
             >
               Schul-Login (OIDC)
@@ -1622,7 +2028,7 @@ function IdeApp() {
         )}
       </section>
 
-      {principal !== null ? (
+      {!isExamMode && principal !== null ? (
         <section
           aria-label="Kurse und Aufgaben"
           style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "12px" }}
@@ -1688,127 +2094,63 @@ function IdeApp() {
         </section>
       ) : null}
 
-      <section
-        aria-label="Schnellstart-Module"
-        style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "12px" }}
-      >
-        <h3 class="oide-section-heading">Schnellstart</h3>
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
-            gap: "6px",
-          }}
+      {!isExamMode ? (
+        <section
+          aria-label="Schnellstart-Module"
+          style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "12px" }}
         >
-          <button
-            type="button"
-            class={`oide-btn oide-btn--compact${moduleKind === "java" && activeWorkspace === null ? " oide-btn--primary" : ""}`}
-            onClick={() => {
-              activeWorkspaceIdRef.current = null;
-              resetGradeState();
-              setActiveWorkspace(null);
-              setActiveFile(null);
-              setModuleKind("java");
-              setActiveFilePath("Main.java");
-              setSource(DEFAULT_SOURCE);
+          <h3 class="oide-section-heading">Schnellstart</h3>
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+              gap: "6px",
             }}
           >
-            Java 21
-          </button>
-          <button
-            type="button"
-            class={`oide-btn oide-btn--compact${moduleKind === "sql" && activeWorkspace === null ? " oide-btn--primary" : ""}`}
-            onClick={() => {
-              activeWorkspaceIdRef.current = null;
-              resetGradeState();
-              setActiveWorkspace(null);
-              setActiveFile(null);
-              setModuleKind("sql");
-              setActiveFilePath("query.sql");
-              setSource(DEFAULT_SQL_SOURCE);
-            }}
-          >
-            SQL
-          </button>
-          <button
-            type="button"
-            class={`oide-btn oide-btn--compact${moduleKind === "blocks" && activeWorkspace === null ? " oide-btn--primary" : ""}`}
-            onClick={() => {
-              activeWorkspaceIdRef.current = null;
-              resetGradeState();
-              setActiveWorkspace(null);
-              setActiveFile(null);
-              setModuleKind("blocks");
-              setActiveFilePath("program.blocks.json");
-              setSource(DEFAULT_BLOCKS_SOURCE);
-            }}
-          >
-            Blöcke (Kl. 6)
-          </button>
-          <button
-            type="button"
-            class={`oide-btn oide-btn--compact${moduleKind === "python" && activeWorkspace === null ? " oide-btn--primary" : ""}`}
-            onClick={() => {
-              activeWorkspaceIdRef.current = null;
-              resetGradeState();
-              setActiveWorkspace(null);
-              setActiveFile(null);
-              setModuleKind("python");
-              setActiveFilePath("main.py");
-              setSource(DEFAULT_PYTHON_SOURCE);
-            }}
-          >
-            Python
-          </button>
-          <button
-            type="button"
-            class={`oide-btn oide-btn--compact${moduleKind === "web" && activeWorkspace === null ? " oide-btn--primary" : ""}`}
-            onClick={() => {
-              activeWorkspaceIdRef.current = null;
-              resetGradeState();
-              setActiveWorkspace(null);
-              setActiveFile(null);
-              setModuleKind("web");
-              setActiveFilePath("project.web.json");
-              setSource(DEFAULT_WEB_SOURCE);
-            }}
-          >
-            Web
-          </button>
-          <button
-            type="button"
-            class={`oide-btn oide-btn--compact${moduleKind === "automata" && activeWorkspace === null ? " oide-btn--primary" : ""}`}
-            onClick={() => {
-              activeWorkspaceIdRef.current = null;
-              resetGradeState();
-              setActiveWorkspace(null);
-              setActiveFile(null);
-              setModuleKind("automata");
-              setActiveFilePath("automaton.json");
-              setSource(DEFAULT_AUTOMATA_SOURCE);
-            }}
-          >
-            Automaten
-          </button>
-        </div>
-      </section>
+            {(
+              [
+                { kind: "java", label: "Java 21" },
+                { kind: "sql", label: "SQL" },
+                { kind: "blocks", label: "Blöcke (Kl. 6)" },
+                { kind: "python", label: "Python" },
+                { kind: "web", label: "Web" },
+                { kind: "automata", label: "Automaten" },
+                { kind: "struktogramm", label: "Struktogramm" },
+              ] as const
+            ).map((item) => (
+              <button
+                key={item.kind}
+                type="button"
+                class={`oide-btn oide-btn--compact${moduleKind === item.kind && activeWorkspace === null ? " oide-btn--primary" : ""}`}
+                onClick={() =>
+                  navigateToRoute({ kind: "workshop", moduleKind: item.kind }, "push")
+                }
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        </section>
+      ) : null}
 
-      <section
-        aria-label="Übungseinheiten"
-        style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "12px" }}
-      >
-        <h3 class="oide-section-heading">Übung</h3>
-        <button
-          type="button"
-          class={`oide-btn oide-btn--compact${practiceOpen ? " oide-btn--primary" : ""}`}
-          style={{ width: "100%", justifyContent: "flex-start" }}
-          aria-pressed={practiceOpen}
-          onClick={() => setPracticeOpen((prev) => !prev)}
+      {!isExamMode ? (
+        <section
+          aria-label="Übungseinheiten"
+          style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "12px" }}
         >
-          <BookIcon size={14} />
-          <span>Üben (PRIMM &amp; Parsons)</span>
-        </button>
-      </section>
+          <h3 class="oide-section-heading">Übung</h3>
+          <button
+            type="button"
+            class={`oide-btn oide-btn--compact${practiceOpen ? " oide-btn--primary" : ""}`}
+            style={{ width: "100%", justifyContent: "flex-start" }}
+            aria-pressed={practiceOpen}
+            onClick={() => setPracticeOpen((prev) => !prev)}
+          >
+            <BookIcon size={14} />
+            <span>Üben (PRIMM &amp; Parsons)</span>
+          </button>
+        </section>
+      ) : null}
 
       {activeWorkspace !== null ? (
         <section
@@ -1905,6 +2247,92 @@ function IdeApp() {
     </>
   );
 
+  const showHomeStartView =
+    !isExamMode &&
+    (route.kind === "home" ||
+      ((route.kind === "assignment" || route.kind === "workspace") &&
+        (principal === null ||
+          (routeStatusNotice !== null && activeWorkspace === null))));
+
+  const practiceModal = practiceOpen ? (
+    <div
+      class="oide-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Üben (PRIMM & Parsons)"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          setPracticeOpen(false);
+        }
+      }}
+    >
+      <div class="oide-modal" style={{ width: "min(720px, 100%)" }}>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "8px",
+            paddingBottom: "8px",
+            borderBottom: "1px solid var(--oide-border)",
+          }}
+        >
+          <strong style={{ fontSize: "15px" }}>Üben (PRIMM &amp; Parsons)</strong>
+          <button
+            type="button"
+            class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon"
+            aria-label="Übungsfenster schließen"
+            onClick={() => setPracticeOpen(false)}
+          >
+            <CloseIcon size={16} />
+          </button>
+        </div>
+        {practiceInspectorTab.render()}
+      </div>
+    </div>
+  ) : null;
+
+  if (showHomeStartView) {
+    return (
+      <>
+        <HomeStartView
+          principal={principal}
+          sharedDevice={sharedDevice}
+          devSharedDeviceChecked={devSharedDeviceChecked}
+          authError={authError}
+          oidcRedirectTo={formatIdeRoute(route)}
+          pendingRouteNotice={routeStatusNotice}
+          courses={courses}
+          selectedCourseId={selectedCourseId}
+          assignments={assignments}
+          theme={theme}
+          profile={profile}
+          onSelectCourse={setSelectedCourseId}
+          onOpenAssignment={(course, assignment) =>
+            void handleOpenAssignment(assignment, course)
+          }
+          onOpenWorkshop={(kind) =>
+            navigateToRoute({ kind: "workshop", moduleKind: kind }, "push")
+          }
+          onOpenPractice={() => setPracticeOpen(true)}
+          onDevSharedDeviceChange={setDevSharedDeviceChecked}
+          onDevLogin={(role) => void handleDevLogin(role)}
+          onLogout={handleLogout}
+          onSharedWipe={handleSharedWipe}
+          onThemeChange={(nextTheme) => {
+            setTheme(nextTheme);
+            schedulePreferencesSave({ theme: nextTheme });
+          }}
+          onProfileChange={(nextProfile) => {
+            setProfile(nextProfile);
+            schedulePreferencesSave({ profile: nextProfile });
+          }}
+        />
+        {practiceModal}
+      </>
+    );
+  }
+
   return (
     <>
       <WorkbenchShell
@@ -1918,6 +2346,33 @@ function IdeApp() {
         drawerContent={drawerContent}
         topBanner={
           <>
+            {routeStatusNotice !== null ? (
+              <div
+                role="status"
+                aria-label="Navigationshinweis"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "8px",
+                  padding: "8px 12px",
+                  borderBottom: "1px solid var(--oide-border)",
+                  background: "var(--oide-warning-soft)",
+                  color: "var(--oide-fg)",
+                  fontSize: "13px",
+                }}
+              >
+                <span>{routeStatusNotice}</span>
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon"
+                  aria-label="Navigationshinweis schließen"
+                  onClick={() => setRouteStatusNotice(null)}
+                >
+                  <CloseIcon size={14} />
+                </button>
+              </div>
+            ) : null}
             <IceBanner
               fingerprint={iceFingerprint}
               reproService={reproService}
@@ -2254,43 +2709,7 @@ function IdeApp() {
         onSharedWipeClick={handleSharedWipe}
       />
 
-      {practiceOpen ? (
-        <div
-          class="oide-modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Üben (PRIMM & Parsons)"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) {
-              setPracticeOpen(false);
-            }
-          }}
-        >
-          <div class="oide-modal" style={{ width: "min(720px, 100%)" }}>
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: "8px",
-                paddingBottom: "8px",
-                borderBottom: "1px solid var(--oide-border)",
-              }}
-            >
-              <strong style={{ fontSize: "15px" }}>Üben (PRIMM &amp; Parsons)</strong>
-              <button
-                type="button"
-                class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon"
-                aria-label="Übungsfenster schließen"
-                onClick={() => setPracticeOpen(false)}
-              >
-                <CloseIcon size={16} />
-              </button>
-            </div>
-            {practiceInspectorTab.render()}
-          </div>
-        </div>
-      ) : null}
+      {practiceModal}
 
       <CodeSymbolBar
         keyboardInsetPx={viewport.keyboardInsetPx}

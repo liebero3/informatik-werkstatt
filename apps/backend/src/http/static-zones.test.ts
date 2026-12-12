@@ -103,7 +103,16 @@ describe("Backend static 4-zone web serving", () => {
     const { backend } = setupAppWithStaticFixtures();
     await backend.app.ready();
 
-    for (const url of ["/", "/app", "/app/course/1", "/app/dock-handoff"]) {
+    for (const url of [
+      "/",
+      "/app",
+      "/app/",
+      "/app/werkstatt/java",
+      "/app/werkstatt/web",
+      "/app/kurs/2026-27/q1-q2-informatik/aufgabe/q1-lds/b2-queue",
+      "/app/workspace/42",
+      "/app/dock-handoff",
+    ]) {
       const res = await backend.app.inject({
         method: "GET",
         url,
@@ -120,6 +129,36 @@ describe("Backend static 4-zone web serving", () => {
       expect(csp).not.toContain("unsafe-eval");
       expect(res.headers["cross-origin-opener-policy"]).toBeUndefined();
       expect(res.headers["cross-origin-embedder-policy"]).toBeUndefined();
+    }
+
+    // Unsafe /app/* subpaths (traversal, hidden sourcemaps, precompressed artifacts, control chars) must return 404.
+    for (const unsafeUrl of [
+      "/app/../secret",
+      "/app/%2e%2e/secret",
+      "/app/foo.map",
+      "/app/foo.map.br",
+      "/app/foo.gz",
+      "/app/foo%00bar",
+      "/app/foo%0d%0abar",
+      "/app/foo%1fbar",
+      "/app/foo%5cbar",
+    ]) {
+      const res = await backend.app.inject({
+        method: "GET",
+        url: unsafeUrl,
+        headers: { host: "ide.localhost" },
+      });
+      expect(res.statusCode, `GET ${unsafeUrl} must be 404`).toBe(404);
+    }
+
+    // /app/* is Zone 1 only (must be 404 on embed and sandbox hosts).
+    for (const host of ["embed.localhost", "sandbox.localhost"]) {
+      const res = await backend.app.inject({
+        method: "GET",
+        url: "/app/werkstatt/java",
+        headers: { host },
+      });
+      expect(res.statusCode, `GET /app/werkstatt/java on ${host} must be 404`).toBe(404);
     }
   });
 
