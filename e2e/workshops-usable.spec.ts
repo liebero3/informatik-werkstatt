@@ -386,6 +386,7 @@ test.describe("All 7 workshops — usable surfaces & real actions (Touch + Deskt
       await expect(symbolInput).toBeVisible();
       await symbolInput.fill("b");
       await page.getByRole("button", { name: "+ Hinzufügen" }).click();
+      await expect(svgCanvas.locator('g[aria-label="Übergänge"]')).toContainText("b");
 
       await assertNoHorizontalOverflow(page, "Automata on 844x390");
 
@@ -429,6 +430,14 @@ test.describe("All 7 workshops — usable surfaces & real actions (Touch + Deskt
       minWidth: 260,
       label: "Java inspector pane (1366x768)",
     });
+
+    const editorContent = editor.locator(".cm-content");
+    await editorContent.click();
+    await page.keyboard.press("End");
+    await page.keyboard.press("Enter");
+    const marker = "// e2e-java-desktop";
+    await page.keyboard.type(marker, { delay: 0 });
+    await expect(editorContent).toContainText(marker);
 
     const runBtn = page
       .locator('[aria-label="Java-Steuerung"]')

@@ -410,13 +410,30 @@ export function AdaptiveTabBar({
       return;
     }
 
+    let rafId: number | null = null;
     const observer = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        updateWidth(entry.contentRect.width);
+      const lastEntry = entries[entries.length - 1];
+      if (lastEntry === undefined) {
+        return;
+      }
+      const nextWidth = lastEntry.contentRect.width;
+      if (typeof requestAnimationFrame === "function") {
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+        }
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          updateWidth(nextWidth);
+        });
+      } else {
+        updateWidth(nextWidth);
       }
     });
     observer.observe(el);
     return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId);
+      }
       observer.disconnect();
     };
   }, []);

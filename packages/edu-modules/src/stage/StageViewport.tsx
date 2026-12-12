@@ -268,6 +268,9 @@ export function StageViewport({
     });
     rendererRef.current = renderer;
 
+    let canvasRafId: number | null = null;
+    let rootRafId: number | null = null;
+
     const canvasResizeObserver =
       typeof ResizeObserver !== "undefined"
         ? new ResizeObserver((entries) => {
@@ -280,8 +283,21 @@ export function StageViewport({
             }
             const nextW = Math.max(120, Math.floor(entry.contentRect.width));
             const nextH = Math.max(100, Math.floor(entry.contentRect.height));
-            const nextDpr = clampDpr(typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1);
-            renderer.resize(nextW, nextH, nextDpr);
+            const applyResize = () => {
+              canvasRafId = null;
+              const nextDpr = clampDpr(
+                typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1,
+              );
+              renderer.resize(nextW, nextH, nextDpr);
+            };
+            if (typeof requestAnimationFrame === "function") {
+              if (canvasRafId !== null) {
+                cancelAnimationFrame(canvasRafId);
+              }
+              canvasRafId = requestAnimationFrame(applyResize);
+            } else {
+              applyResize();
+            }
           })
         : null;
 
@@ -293,7 +309,18 @@ export function StageViewport({
               return;
             }
             const nextNarrow = isCompactStageWidth(entry.contentRect.width);
-            setIsNarrowContainer((prev) => (prev === nextNarrow ? prev : nextNarrow));
+            const applyNarrow = () => {
+              rootRafId = null;
+              setIsNarrowContainer((prev) => (prev === nextNarrow ? prev : nextNarrow));
+            };
+            if (typeof requestAnimationFrame === "function") {
+              if (rootRafId !== null) {
+                cancelAnimationFrame(rootRafId);
+              }
+              rootRafId = requestAnimationFrame(applyNarrow);
+            } else {
+              applyNarrow();
+            }
           })
         : null;
 
@@ -303,6 +330,12 @@ export function StageViewport({
     }
 
     return () => {
+      if (canvasRafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(canvasRafId);
+      }
+      if (rootRafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rootRafId);
+      }
       canvasResizeObserver?.disconnect();
       rootResizeObserver?.disconnect();
       rendererRef.current = null;
