@@ -853,8 +853,9 @@
     position: fixed;
     top: auto;
     right: auto;
-    min-width: 200px;
+    min-width: 180px;
     max-width: min(280px, calc(100vw - 16px));
+    overflow-y: auto;
     z-index: var(--oide-z-menu, 70);
   }
 

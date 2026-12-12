@@ -1,5 +1,12 @@
 import type { ComponentChildren } from "preact";
-import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "preact/hooks";
 import { CheckIcon, MoreHorizontalIcon } from "./Icons.js";
 
 export type AdaptiveTabCompactMode = "icon-active-label" | "overflow-only";
@@ -223,6 +230,126 @@ export function partitionAdaptiveTabs(
   };
 }
 
+export interface PopoverRectLike {
+  readonly top: number;
+  readonly bottom: number;
+  readonly right: number;
+}
+
+export interface AdaptivePopoverLayout {
+  readonly top?: number;
+  readonly bottom?: number;
+  readonly right: number;
+  readonly maxHeight: number;
+  readonly placement: "below" | "above";
+}
+
+const POPOVER_VIEWPORT_MARGIN_PX = 8;
+const POPOVER_TRIGGER_GAP_PX = 6;
+const POPOVER_FLIP_THRESHOLD_PX = 200;
+
+/**
+ * Pure viewport-aware popover positioning for `<AdaptiveTabBar>`:
+ * - Anchors `right` cleanly within the viewport (clamped so 320/390px screens never clip).
+ * - Flips above the trigger when space below is smaller than space above and below 200px.
+ * - Caps `maxHeight` to the available vertical space so the menu scrolls cleanly.
+ */
+export function computeAdaptivePopoverLayout(
+  triggerRect: PopoverRectLike,
+  viewportWidth: number,
+  viewportHeight: number,
+): AdaptivePopoverLayout {
+  const margin = POPOVER_VIEWPORT_MARGIN_PX;
+  const gap = POPOVER_TRIGGER_GAP_PX;
+  const spaceBelow = Math.max(0, viewportHeight - triggerRect.bottom - margin - gap);
+  const spaceAbove = Math.max(0, triggerRect.top - margin - gap);
+  const placeAbove = spaceBelow < spaceAbove && spaceBelow < POPOVER_FLIP_THRESHOLD_PX;
+
+  const minReadableWidth = Math.min(200, Math.max(0, viewportWidth - margin * 2));
+  const maxRightOffset = Math.max(margin, viewportWidth - minReadableWidth - margin);
+  const rawRight = Math.round(viewportWidth - triggerRect.right);
+  const right = Math.max(margin, Math.min(rawRight, maxRightOffset));
+
+  if (placeAbove) {
+    return {
+      bottom: Math.max(margin, Math.round(viewportHeight - triggerRect.top + gap)),
+      right,
+      maxHeight: Math.max(80, Math.floor(spaceAbove)),
+      placement: "above",
+    };
+  }
+
+  return {
+    top: Math.max(margin, Math.round(triggerRect.bottom + gap)),
+    right,
+    maxHeight: Math.max(80, Math.floor(spaceBelow)),
+    placement: "below",
+  };
+}
+
+/**
+ * Finds the next enabled item index for keyboard navigation (`Arrow*`, `Home`, `End`),
+ * skipping `disabled` items. Returns `-1` if all items are disabled or list is empty.
+ */
+export function findNextEnabledIndex(
+  items: readonly Pick<AdaptiveTabItem, "disabled">[],
+  currentIndex: number,
+  direction: "next" | "prev" | "first" | "last",
+): number {
+  const count = items.length;
+  if (count === 0) {
+    return -1;
+  }
+  if (direction === "first") {
+    for (let i = 0; i < count; i++) {
+      if (!items[i]!.disabled) {
+        return i;
+      }
+    }
+    return -1;
+  }
+  if (direction === "last") {
+    for (let i = count - 1; i >= 0; i--) {
+      if (!items[i]!.disabled) {
+        return i;
+      }
+    }
+    return -1;
+  }
+  const step = direction === "next" ? 1 : -1;
+  for (let offset = 1; offset <= count; offset++) {
+    const candidate = (currentIndex + step * offset + count) % count;
+    if (!items[candidate]!.disabled) {
+      return candidate;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Computes the roving `tabIndex` (0 or -1) for a visible tab item.
+ * When the active tab is in overflow (or disabled), the first enabled visible tab
+ * receives `tabIndex={0}` so the tablist remains keyboard-reachable via `Tab`.
+ */
+export function getVisibleTabTabIndex(
+  visibleItems: readonly AdaptiveTabItem[],
+  activeId: string,
+  index: number,
+): 0 | -1 {
+  const item = visibleItems[index];
+  if (item === undefined || item.disabled) {
+    return -1;
+  }
+  const activeVisibleIndex = visibleItems.findIndex(
+    (candidate) => candidate.id === activeId && !candidate.disabled,
+  );
+  if (activeVisibleIndex !== -1) {
+    return index === activeVisibleIndex ? 0 : -1;
+  }
+  const firstEnabledIndex = findNextEnabledIndex(visibleItems, 0, "first");
+  return index === firstEnabledIndex ? 0 : -1;
+}
+
 export interface AdaptiveTabBarProps {
   readonly items: readonly AdaptiveTabItem[];
   readonly activeId: string;
@@ -232,11 +359,6 @@ export interface AdaptiveTabBarProps {
   readonly variant?: "tabs" | "segmented";
   readonly class?: string;
   readonly moreLabelDe?: string;
-}
-
-interface PopoverCoords {
-  readonly top: number;
-  readonly left: number;
 }
 
 /**
@@ -258,9 +380,10 @@ export function AdaptiveTabBar({
   const moreBtnRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const menuItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [containerWidthPx, setContainerWidthPx] = useState<number>(0);
   const [overflowOpen, setOverflowOpen] = useState<boolean>(false);
-  const [popoverCoords, setPopoverCoords] = useState<PopoverCoords | null>(null);
+  const [popoverLayout, setPopoverLayout] = useState<AdaptivePopoverLayout | null>(null);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -305,27 +428,35 @@ export function AdaptiveTabBar({
     }
   }, [partitioned.overflow.length, overflowOpen]);
 
-  const computePopoverCoords = useCallback((): PopoverCoords | null => {
+  const computeCurrentLayout = useCallback((): AdaptivePopoverLayout | null => {
     const btn = moreBtnRef.current;
     if (btn === null || typeof window === "undefined") {
       return null;
     }
-    const rect = btn.getBoundingClientRect();
-    const estimatedWidth = 220;
-    const left = Math.max(
-      8,
-      Math.min(rect.right - estimatedWidth, window.innerWidth - estimatedWidth - 8),
+    return computeAdaptivePopoverLayout(
+      btn.getBoundingClientRect(),
+      window.innerWidth,
+      window.innerHeight,
     );
-    const top = Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 120));
-    return { top: Math.round(top), left: Math.round(left) };
   }, []);
 
-  // Close overflow popover on Escape (restoring focus) or outside pointerdown.
+  // Synchronously position the popover before paint (zero 1-frame jump) and focus first enabled menu item.
+  useLayoutEffect(() => {
+    if (!overflowOpen) {
+      return;
+    }
+    setPopoverLayout(computeCurrentLayout());
+    const firstEnabled = findNextEnabledIndex(partitioned.overflow, 0, "first");
+    if (firstEnabled !== -1) {
+      menuItemRefs.current[firstEnabled]?.focus();
+    }
+  }, [computeCurrentLayout, overflowOpen, partitioned.overflow]);
+
+  // Close overflow popover on Escape (restoring focus) or outside pointerdown, and reposition on resize/scroll.
   useEffect(() => {
     if (!overflowOpen || typeof document === "undefined") {
       return;
     }
-    setPopoverCoords(computePopoverCoords());
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
@@ -348,7 +479,7 @@ export function AdaptiveTabBar({
       }
     };
     const handleReposition = () => {
-      setPopoverCoords(computePopoverCoords());
+      setPopoverLayout(computeCurrentLayout());
     };
 
     document.addEventListener("keydown", handleKeyDown);
@@ -359,34 +490,58 @@ export function AdaptiveTabBar({
       document.removeEventListener("pointerdown", handlePointerDown);
       window.removeEventListener("resize", handleReposition);
     };
-  }, [computePopoverCoords, overflowOpen]);
+  }, [computeCurrentLayout, overflowOpen]);
 
   const handleTabKeyDown = useCallback(
     (event: KeyboardEvent, index: number) => {
-      const count = partitioned.visible.length;
-      if (count <= 1) {
+      let direction: "next" | "prev" | "first" | "last" | null = null;
+      if (event.key === "ArrowRight") {
+        direction = "next";
+      } else if (event.key === "ArrowLeft") {
+        direction = "prev";
+      } else if (event.key === "Home") {
+        direction = "first";
+      } else if (event.key === "End") {
+        direction = "last";
+      }
+      if (direction === null) {
         return;
       }
-      let nextIndex: number | null = null;
-      if (event.key === "ArrowRight") {
-        nextIndex = (index + 1) % count;
-      } else if (event.key === "ArrowLeft") {
-        nextIndex = (index - 1 + count) % count;
-      } else if (event.key === "Home") {
-        nextIndex = 0;
-      } else if (event.key === "End") {
-        nextIndex = count - 1;
-      }
-      if (nextIndex !== null) {
+      const nextIndex = findNextEnabledIndex(partitioned.visible, index, direction);
+      if (nextIndex !== -1) {
         event.preventDefault();
         const targetItem = partitioned.visible[nextIndex];
-        if (targetItem !== undefined && !targetItem.disabled) {
+        if (targetItem !== undefined) {
           onSelect(targetItem.id);
         }
         tabRefs.current[nextIndex]?.focus();
       }
     },
     [onSelect, partitioned.visible],
+  );
+
+  const handleMenuItemKeyDown = useCallback(
+    (event: KeyboardEvent, index: number) => {
+      let direction: "next" | "prev" | "first" | "last" | null = null;
+      if (event.key === "ArrowDown") {
+        direction = "next";
+      } else if (event.key === "ArrowUp") {
+        direction = "prev";
+      } else if (event.key === "Home") {
+        direction = "first";
+      } else if (event.key === "End") {
+        direction = "last";
+      }
+      if (direction === null) {
+        return;
+      }
+      const nextIndex = findNextEnabledIndex(partitioned.overflow, index, direction);
+      if (nextIndex !== -1) {
+        event.preventDefault();
+        menuItemRefs.current[nextIndex]?.focus();
+      }
+    },
+    [partitioned.overflow],
   );
 
   const overflowBadgeTotal = partitioned.overflow.reduce(
@@ -426,7 +581,7 @@ export function AdaptiveTabBar({
             aria-selected={isActive}
             aria-label={fullTitle}
             title={fullTitle}
-            tabIndex={isActive ? 0 : -1}
+            tabIndex={getVisibleTabTabIndex(partitioned.visible, activeId, idx)}
             disabled={item.disabled}
             onClick={() => onSelect(item.id)}
             onKeyDown={(event) => handleTabKeyDown(event, idx)}
@@ -467,17 +622,30 @@ export function AdaptiveTabBar({
               class="oide-menu-popover oide-adaptive-tab-popover"
               role="menu"
               aria-label={moreLabelDe}
+              data-placement={popoverLayout?.placement ?? "below"}
               style={
-                popoverCoords !== null
-                  ? { top: `${popoverCoords.top}px`, left: `${popoverCoords.left}px` }
+                popoverLayout !== null
+                  ? {
+                      ...(popoverLayout.top !== undefined
+                        ? { top: `${popoverLayout.top}px`, bottom: "auto" }
+                        : { top: "auto", bottom: `${popoverLayout.bottom}px` }),
+                      left: "auto",
+                      right: `${popoverLayout.right}px`,
+                      maxWidth: "min(280px, calc(100vw - 16px))",
+                      maxHeight: `${popoverLayout.maxHeight}px`,
+                      overflowY: "auto",
+                    }
                   : undefined
               }
             >
-              {partitioned.overflow.map((item) => {
+              {partitioned.overflow.map((item, idx) => {
                 const isActive = item.id === activeId;
                 return (
                   <button
                     key={item.id}
+                    ref={(el) => {
+                      menuItemRefs.current[idx] = el;
+                    }}
                     type="button"
                     role="menuitemradio"
                     class="oide-menu-item"
@@ -488,6 +656,7 @@ export function AdaptiveTabBar({
                       setOverflowOpen(false);
                       onSelect(item.id);
                     }}
+                    onKeyDown={(event) => handleMenuItemKeyDown(event, idx)}
                   >
                     {item.icon !== undefined ? (
                       <span class="oide-menu-item-icon">{item.icon}</span>

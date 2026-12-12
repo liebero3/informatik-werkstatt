@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  computeAdaptivePopoverLayout,
   estimateTabWidthPx,
+  findNextEnabledIndex,
+  getVisibleTabTabIndex,
   partitionAdaptiveTabs,
   type AdaptiveTabItem,
 } from "./AdaptiveTabBar.js";
@@ -104,5 +107,73 @@ describe("partitionAdaptiveTabs (#64)", () => {
       { useShortLabel: false, iconOnly: true, minTabWidthPx: 36 },
     );
     expect(badged).toBeGreaterThan(plain);
+  });
+});
+
+describe("AdaptiveTabBar popover layout & keyboard a11y", () => {
+  it("anchors right cleanly inside 320px/390px viewports and places below when space suffices", () => {
+    const layout = computeAdaptivePopoverLayout(
+      { top: 96, bottom: 132, right: 312 },
+      320,
+      640,
+    );
+    expect(layout.placement).toBe("below");
+    expect(layout.top).toBe(138);
+    expect(layout.right).toBe(8);
+    expect(layout.maxHeight).toBe(494);
+  });
+
+  it("clamps right offset on narrow 320px viewport when trigger is near the left edge", () => {
+    const layout = computeAdaptivePopoverLayout(
+      { top: 100, bottom: 136, right: 80 },
+      320,
+      640,
+    );
+    // Available width is 304px; minReadableWidth=200 => maxRightOffset=112 so popover stays on-screen
+    expect(layout.right).toBeLessThanOrEqual(112);
+    expect(layout.right).toBeGreaterThanOrEqual(8);
+  });
+
+  it("flips above trigger and caps maxHeight when space below is tight", () => {
+    const layout = computeAdaptivePopoverLayout(
+      { top: 520, bottom: 560, right: 380 },
+      390,
+      640,
+    );
+    expect(layout.placement).toBe("above");
+    expect(layout.bottom).toBe(126);
+    expect(layout.top).toBeUndefined();
+    expect(layout.maxHeight).toBe(506);
+  });
+
+  it("skips disabled items during Arrow/Home/End keyboard navigation", () => {
+    const items: readonly AdaptiveTabItem[] = [
+      { id: "a", label: "A", disabled: true },
+      { id: "b", label: "B" },
+      { id: "c", label: "C", disabled: true },
+      { id: "d", label: "D" },
+    ];
+    expect(findNextEnabledIndex(items, 0, "first")).toBe(1);
+    expect(findNextEnabledIndex(items, 0, "last")).toBe(3);
+    expect(findNextEnabledIndex(items, 1, "next")).toBe(3);
+    expect(findNextEnabledIndex(items, 3, "next")).toBe(1);
+    expect(findNextEnabledIndex(items, 3, "prev")).toBe(1);
+    expect(findNextEnabledIndex([{ disabled: true }], 0, "first")).toBe(-1);
+  });
+
+  it("keeps tablist keyboard-reachable via first enabled visible tab when active tab is in overflow", () => {
+    const visible: readonly AdaptiveTabItem[] = [
+      { id: "disabled-first", label: "Disabled", disabled: true },
+      { id: "task", label: "Aufgabe" },
+      { id: "console", label: "Konsole" },
+    ];
+    // Active tab "practice" is in overflow -> index 1 ("task") gets tabIndex 0
+    expect(getVisibleTabTabIndex(visible, "practice", 0)).toBe(-1);
+    expect(getVisibleTabTabIndex(visible, "practice", 1)).toBe(0);
+    expect(getVisibleTabTabIndex(visible, "practice", 2)).toBe(-1);
+
+    // Active tab "console" is visible -> index 2 gets tabIndex 0
+    expect(getVisibleTabTabIndex(visible, "console", 1)).toBe(-1);
+    expect(getVisibleTabTabIndex(visible, "console", 2)).toBe(0);
   });
 });

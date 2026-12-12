@@ -310,6 +310,22 @@ function useWideDesktopViewport(): boolean {
 }
 
 const VIRTUAL_KEYBOARD_DROP_PX = 150;
+const PINCH_ZOOM_SCALE_THRESHOLD = 1.05;
+
+/**
+ * Pure helper detecting an open virtual keyboard from `visualViewport` metrics.
+ * Guards against iOS pinch-zoom (`scale > 1.05`) so zooming never falsely hides `.oide-mobile-nav`.
+ */
+export function isVirtualKeyboardHeightDrop(
+  innerHeight: number,
+  viewportHeight: number,
+  scale = 1,
+): boolean {
+  if (typeof scale === "number" && scale > PINCH_ZOOM_SCALE_THRESHOLD) {
+    return false;
+  }
+  return innerHeight - viewportHeight > VIRTUAL_KEYBOARD_DROP_PX;
+}
 
 /**
  * Detects an open virtual keyboard via `visualViewport` height drop (> 150px)
@@ -324,8 +340,7 @@ function useVirtualKeyboardDetected(): boolean {
     }
     const vv = window.visualViewport;
     const check = () => {
-      const drop = window.innerHeight - vv.height;
-      setOpen(drop > VIRTUAL_KEYBOARD_DROP_PX);
+      setOpen(isVirtualKeyboardHeightDrop(window.innerHeight, vv.height, vv.scale));
     };
     check();
     vv.addEventListener("resize", check, { passive: true });
@@ -566,18 +581,19 @@ export function WorkbenchShell({
       : { activeFilePath };
 
   return (
-    <div
-      class="oide-shell"
-      data-theme={theme}
-      data-profile={config.id}
-      data-fullscreen={fullscreen}
-      data-dragging={draggingSplit ? "true" : "false"}
-      data-compact-tab={compactTab}
-      data-has-mobile-nav={!hideCompactTabs ? "true" : "false"}
-      data-keyboard-open={keyboardOpen ? "true" : "false"}
-      data-drawer-pinned={effectiveDrawerPinned ? "true" : "false"}
-      style={{ "--oide-split-primary": `${splitPercent}%` }}
-    >
+    <>
+      <div
+        class="oide-shell"
+        data-theme={theme}
+        data-profile={config.id}
+        data-fullscreen={fullscreen}
+        data-dragging={draggingSplit ? "true" : "false"}
+        data-compact-tab={compactTab}
+        data-has-mobile-nav={!hideCompactTabs ? "true" : "false"}
+        data-keyboard-open={keyboardOpen ? "true" : "false"}
+        data-drawer-pinned={effectiveDrawerPinned ? "true" : "false"}
+        style={{ "--oide-split-primary": `${splitPercent}%` }}
+      >
       {/* ZONE A: TopBar */}
       <header
         class="oide-zone-a"
@@ -906,11 +922,16 @@ export function WorkbenchShell({
           )}
         </div>
       </footer>
+      </div>
 
-      {/* Accessible German Confirmation Modal for Shared-Device Wipe (#51) */}
+      {/* Accessible German Confirmation Modal for Shared-Device Wipe (#51) — rendered as sibling
+          outside .oide-shell so .oide-shell's transform stacking context never places CodeSymbolBar above it */}
       {wipeConfirmOpen && onSharedWipeClick !== undefined && (
         <div
           class="oide-modal-backdrop"
+          data-theme={theme}
+          data-profile={config.id}
+          style={{ zIndex: 95 }}
           onClick={(event) => {
             if (event.target === event.currentTarget) {
               setWipeConfirmOpen(false);
@@ -962,6 +983,6 @@ export function WorkbenchShell({
           </div>
         </div>
       )}
-    </div>
+    </>
   );
 }
