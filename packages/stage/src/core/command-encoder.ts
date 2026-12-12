@@ -79,6 +79,201 @@ export const GridSensorKindCode = {
 export type GridSensorKindCodeValue =
   (typeof GridSensorKindCode)[keyof typeof GridSensorKindCode];
 
+/**
+ * Packed float stride (11 floats = 44 bytes) per sprite in `StageOpCode.SpriteFrameBatch`.
+ * Layout: `[id, assetIdx, frame, x, y, rot, sx, sy, alpha, z, flags]`.
+ */
+export const SPRITE_FRAME_STRIDE = 11;
+export const SPRITE_FRAME_BYTES = SPRITE_FRAME_STRIDE * 4;
+
+/** Hard DoS cap on particles per single `ParticleBurst` command. */
+export const MAX_PARTICLES_PER_BURST = 512;
+
+/** Hard DoS caps for `PlotCommit` scene validation. */
+export const MAX_PLOT_SERIES = 64;
+export const MAX_PLOT_POINTS_PER_SERIES = 16_384;
+export const MAX_PLOT_TICKS = 256;
+
+const FORBIDDEN_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const VALID_PLOT_KINDS = new Set(["line", "scatter", "bar", "function"]);
+
+function isFiniteNumber(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+function validatePlotAxisObject(axis: unknown, name: string): void {
+  if (axis === null || typeof axis !== "object" || Array.isArray(axis)) {
+    throw new Error(`Invalid PlotCommit: ${name} must be an object.`);
+  }
+  const a = axis as Record<string, unknown>;
+  if (!isFiniteNumber(a["min"]) || !isFiniteNumber(a["max"]) || !isFiniteNumber(a["step"])) {
+    throw new Error(`Invalid PlotCommit: ${name} bounds/step must be finite numbers.`);
+  }
+  const ticks = a["ticks"];
+  if (!Array.isArray(ticks) || ticks.length > MAX_PLOT_TICKS) {
+    throw new Error(`Invalid PlotCommit: ${name}.ticks must be an array of at most ${MAX_PLOT_TICKS} items.`);
+  }
+  for (let i = 0; i < ticks.length; i++) {
+    if (!isFiniteNumber(ticks[i])) {
+      throw new Error(`Invalid PlotCommit: ${name}.ticks[${i}] must be a finite number.`);
+    }
+  }
+}
+
+/**
+ * Parses and deeply validates a `PlotCommit` JSON payload, rejecting prototype-pollution keys
+ * (`__proto__`, `constructor`, `prototype`), malformed subfields, non-finite numbers, and DoS sizes.
+ */
+export function parseValidatedPlotSceneJson(json: string): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(json, (key, value: unknown) => {
+      if (FORBIDDEN_JSON_KEYS.has(key)) {
+        throw new Error(`Forbidden JSON key '${key}' in PlotCommit payload.`);
+      }
+      return value;
+    });
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith("Forbidden JSON key")) {
+      throw err;
+    }
+    throw new Error("Invalid JSON in PlotCommit payload.");
+  }
+
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Invalid PlotCommit: payload must be a JSON object.");
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  if (obj["schema"] !== "oide.plot-scene.v1") {
+    throw new Error("Invalid PlotCommit: schema must be 'oide.plot-scene.v1'.");
+  }
+  if (!isFiniteNumber(obj["width"]) || obj["width"] <= 0 || !isFiniteNumber(obj["height"]) || obj["height"] <= 0) {
+    throw new Error("Invalid PlotCommit: width and height must be positive finite numbers.");
+  }
+  if (
+    typeof obj["title"] !== "string" ||
+    typeof obj["xLabel"] !== "string" ||
+    typeof obj["yLabel"] !== "string"
+  ) {
+    throw new Error("Invalid PlotCommit: title, xLabel, and yLabel must be strings.");
+  }
+  if (typeof obj["grid"] !== "boolean" || typeof obj["legend"] !== "boolean") {
+    throw new Error("Invalid PlotCommit: grid and legend must be booleans.");
+  }
+
+  validatePlotAxisObject(obj["xAxis"], "xAxis");
+  validatePlotAxisObject(obj["yAxis"], "yAxis");
+
+  const series = obj["series"];
+  if (!Array.isArray(series) || series.length > MAX_PLOT_SERIES) {
+    throw new Error(`Invalid PlotCommit: series must be an array of at most ${MAX_PLOT_SERIES} entries.`);
+  }
+
+  for (let i = 0; i < series.length; i++) {
+    const s = series[i];
+    if (s === null || typeof s !== "object" || Array.isArray(s)) {
+      throw new Error(`Invalid PlotCommit: series[${i}] must be an object.`);
+    }
+    const so = s as Record<string, unknown>;
+    if (typeof so["kind"] !== "string" || !VALID_PLOT_KINDS.has(so["kind"])) {
+      throw new Error(`Invalid PlotCommit: series[${i}].kind is invalid.`);
+    }
+    if (typeof so["label"] !== "string" || typeof so["color"] !== "string") {
+      throw new Error(`Invalid PlotCommit: series[${i}].label and color must be strings.`);
+    }
+    if (!isFiniteNumber(so["lineWidth"]) || !isFiniteNumber(so["pointRadius"])) {
+      throw new Error(`Invalid PlotCommit: series[${i}] lineWidth/pointRadius must be finite numbers.`);
+    }
+    const points = so["points"];
+    if (!Array.isArray(points) || points.length > MAX_PLOT_POINTS_PER_SERIES) {
+      throw new Error(
+        `Invalid PlotCommit: series[${i}].points must be an array of at most ${MAX_PLOT_POINTS_PER_SERIES} items.`,
+      );
+    }
+    for (let j = 0; j < points.length; j++) {
+      const pt = points[j];
+      if (pt === null || typeof pt !== "object" || Array.isArray(pt)) {
+        throw new Error(`Invalid PlotCommit: series[${i}].points[${j}] must be an object.`);
+      }
+      const pto = pt as Record<string, unknown>;
+      if (!isFiniteNumber(pto["x"])) {
+        throw new Error(`Invalid PlotCommit: series[${i}].points[${j}].x must be a finite number.`);
+      }
+      const y = pto["y"];
+      if (y !== null && !isFiniteNumber(y)) {
+        throw new Error(`Invalid PlotCommit: series[${i}].points[${j}].y must be a finite number or null.`);
+      }
+    }
+  }
+
+  return obj;
+}
+
+/**
+ * Packed float stride (7 floats = 28 bytes) per hitbox in `StageOpCode.SpriteHitboxDbg`.
+ * Layout: `[id, shapeKind, x, y, w, h, rot]`.
+ */
+export const SPRITE_HITBOX_STRIDE = 7;
+
+/**
+ * Hitbox shape codes for `StageOpCode.SpriteHitboxDbg`.
+ */
+export const SpriteHitboxShapeCode = {
+  Aabb: 0,
+  Obb: 1,
+  Circle: 2,
+} as const;
+export type SpriteHitboxShapeCodeValue =
+  (typeof SpriteHitboxShapeCode)[keyof typeof SpriteHitboxShapeCode];
+
+/**
+ * HUD element kind codes for `StageOpCode.HudUpdate`.
+ */
+export const HudKindCode = {
+  Text: 0,
+  Bar: 1,
+  Remove: 2,
+} as const;
+export type HudKindCodeValue = (typeof HudKindCode)[keyof typeof HudKindCode];
+
+/**
+ * Waveform kind codes for `StageOpCode.PlaySound`.
+ */
+export const SoundWaveKindCode = {
+  Sine: 0,
+  Square: 1,
+  Triangle: 2,
+  Sawtooth: 3,
+  Noise: 4,
+} as const;
+export type SoundWaveKindCodeValue =
+  (typeof SoundWaveKindCode)[keyof typeof SoundWaveKindCode];
+
+export interface SpriteFrameRecord {
+  readonly id: number;
+  readonly assetIdx: number;
+  readonly frame: number;
+  readonly x: number;
+  readonly y: number;
+  readonly rot: number;
+  readonly sx: number;
+  readonly sy: number;
+  readonly alpha: number;
+  readonly z: number;
+  readonly flags: number;
+}
+
+export interface SpriteHitboxRecord {
+  readonly id: number;
+  readonly shapeKind: SpriteHitboxShapeCodeValue;
+  readonly x: number;
+  readonly y: number;
+  readonly w: number;
+  readonly h: number;
+  readonly rot: number;
+}
+
 export interface CommandBatchEncoderOptions {
   readonly runId?: number;
   readonly mode: StageModeValue;
@@ -249,6 +444,55 @@ export type DecodedStageCommand =
       readonly targetX: number;
       readonly targetY: number;
       readonly reason: string;
+    })
+  | (DecodedCommandBase & {
+      readonly op: typeof StageOpCode.SpriteFrameBatch;
+      readonly count: number;
+      readonly sprites: readonly SpriteFrameRecord[];
+    })
+  | (DecodedCommandBase & {
+      readonly op: typeof StageOpCode.SpriteHitboxDbg;
+      readonly count: number;
+      readonly hitboxes: readonly SpriteHitboxRecord[];
+    })
+  | (DecodedCommandBase & {
+      readonly op: typeof StageOpCode.SpriteSpeech;
+      readonly spriteId: number;
+      readonly text: string;
+      readonly ttlSec: number;
+    })
+  | (DecodedCommandBase & {
+      readonly op: typeof StageOpCode.ParticleBurst;
+      readonly x: number;
+      readonly y: number;
+      readonly presetId: number;
+      readonly rgba: number;
+      readonly count: number;
+      readonly seed: number;
+    })
+  | (DecodedCommandBase & {
+      readonly op: typeof StageOpCode.HudUpdate;
+      readonly hudId: number;
+      readonly kind: HudKindCodeValue;
+      readonly x: number;
+      readonly y: number;
+      readonly value: number;
+      readonly max: number;
+      readonly rgba: number;
+      readonly text: string;
+    })
+  | (DecodedCommandBase & {
+      readonly op: typeof StageOpCode.PixelBlitRect;
+      readonly x: number;
+      readonly y: number;
+      readonly w: number;
+      readonly h: number;
+      readonly rasterIndex: number;
+      readonly rgba: Uint8ClampedArray;
+    })
+  | (DecodedCommandBase & {
+      readonly op: typeof StageOpCode.PlotCommit;
+      readonly json: string;
     });
 
 const DEFAULT_MAX_BATCH_COMMANDS = 2048;
@@ -271,6 +515,7 @@ export class CommandBatchEncoder {
   private stringIndexMap = new Map<string, number>();
   private anchorsPool: SourceAnchor[] = [];
   private anchorIndexMap = new Map<string, number>();
+  private rastersPool: ArrayBuffer[] = [];
 
   private currentSourceId = -1;
   private nextSourceId = 1;
@@ -632,6 +877,102 @@ export class CommandBatchEncoder {
     );
   }
 
+  // --- Layer C: SpriteStage ---
+
+  emitSpriteFrameBatch(sprites: readonly SpriteFrameRecord[]): number {
+    const floatArgs = new Array<number>(sprites.length * SPRITE_FRAME_STRIDE);
+    let offset = 0;
+    for (let i = 0; i < sprites.length; i++) {
+      const s = sprites[i]!;
+      floatArgs[offset++] = s.id;
+      floatArgs[offset++] = s.assetIdx;
+      floatArgs[offset++] = s.frame;
+      floatArgs[offset++] = s.x;
+      floatArgs[offset++] = s.y;
+      floatArgs[offset++] = s.rot;
+      floatArgs[offset++] = s.sx;
+      floatArgs[offset++] = s.sy;
+      floatArgs[offset++] = s.alpha;
+      floatArgs[offset++] = s.z;
+      floatArgs[offset++] = s.flags;
+    }
+    return this.pushOp(StageOpCode.SpriteFrameBatch, [sprites.length], floatArgs);
+  }
+
+  emitSpriteHitboxDbg(hitboxes: readonly SpriteHitboxRecord[]): number {
+    const floatArgs = new Array<number>(hitboxes.length * SPRITE_HITBOX_STRIDE);
+    let offset = 0;
+    for (let i = 0; i < hitboxes.length; i++) {
+      const h = hitboxes[i]!;
+      floatArgs[offset++] = h.id;
+      floatArgs[offset++] = h.shapeKind;
+      floatArgs[offset++] = h.x;
+      floatArgs[offset++] = h.y;
+      floatArgs[offset++] = h.w;
+      floatArgs[offset++] = h.h;
+      floatArgs[offset++] = h.rot;
+    }
+    return this.pushOp(StageOpCode.SpriteHitboxDbg, [hitboxes.length], floatArgs);
+  }
+
+  emitSpriteSpeech(spriteId: number, text: string, ttlSec: number): number {
+    const textStrIdx = this.internString(text);
+    return this.pushOp(StageOpCode.SpriteSpeech, [spriteId, textStrIdx], [ttlSec]);
+  }
+
+  emitParticleBurst(
+    x: number,
+    y: number,
+    presetId: number,
+    rgba: number,
+    count: number,
+    seed: number,
+  ): number {
+    const safeCount = Math.max(0, Math.floor(count));
+    return this.pushOp(
+      StageOpCode.ParticleBurst,
+      [presetId, rgba | 0, safeCount, seed | 0],
+      [x, y],
+    );
+  }
+
+  emitHudUpdate(
+    hudId: number,
+    kind: HudKindCodeValue,
+    x: number,
+    y: number,
+    value: number,
+    max: number,
+    rgba: number,
+    text = "",
+  ): number {
+    const textStrIdx = text.length > 0 ? this.internString(text) : -1;
+    return this.pushOp(
+      StageOpCode.HudUpdate,
+      [hudId, kind, rgba | 0, textStrIdx],
+      [x, y, value, max],
+    );
+  }
+
+  // --- Layer D: PixelCanvas & Plot ---
+
+  emitPixelBlitRect(
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    rgbaBuffer: ArrayBuffer,
+  ): number {
+    const rasterIndex = this.rastersPool.length;
+    this.rastersPool.push(rgbaBuffer);
+    return this.pushOp(StageOpCode.PixelBlitRect, [x, y, w, h, rasterIndex], []);
+  }
+
+  emitPlotCommit(sceneJson: string): number {
+    const jsonStrIdx = this.internString(sceneJson);
+    return this.pushOp(StageOpCode.PlotCommit, [jsonStrIdx], []);
+  }
+
   /**
    * Flushes all buffered commands into an immutable `CommandBatchPacket` and resets batch buffers.
    * Returns `null` if no commands are buffered.
@@ -651,6 +992,7 @@ export class CommandBatchEncoder {
       floats: Float32Array.from(this.floatsBuf),
       strings: this.stringsPool.slice(),
       anchors: this.anchorsPool.slice(),
+      ...(this.rastersPool.length > 0 ? { rasters: this.rastersPool.slice() } : {}),
       usedInputsMask: this.usedInputsMask,
     };
 
@@ -658,6 +1000,7 @@ export class CommandBatchEncoder {
     this.floatsBuf.length = 0;
     this.stringsPool.length = 0;
     this.stringIndexMap.clear();
+    this.rastersPool.length = 0;
     // Keep anchor lookup reset per batch so every flushed packet is self-contained.
     // Re-register active anchor on next command if needed.
     const activeAnchor =
@@ -666,6 +1009,7 @@ export class CommandBatchEncoder {
         : undefined;
     this.anchorsPool.length = 0;
     this.anchorIndexMap.clear();
+    this.rastersPool.length = 0;
     if (activeAnchor !== undefined) {
       const key = `${activeAnchor.file}|${activeAnchor.line}|${activeAnchor.col ?? ""}|${activeAnchor.blockId ?? ""}`;
       this.anchorsPool.push(activeAnchor);
@@ -687,6 +1031,7 @@ export class CommandBatchEncoder {
     this.stringIndexMap.clear();
     this.anchorsPool.length = 0;
     this.anchorIndexMap.clear();
+    this.rastersPool.length = 0;
     this.currentSourceId = -1;
     this.nextSourceId = 1;
     this.nextSeq = 1;
@@ -750,6 +1095,16 @@ export function* decodeCommandBatch(
     }
   };
 
+  const readFiniteFloat = (opCode: number, seq: number): number => {
+    const v = floats[floatIdx++]!;
+    if (!Number.isFinite(v)) {
+      throw new Error(
+        `Malformed CommandBatchPacket: op 0x${opCode.toString(16)} (seq=${seq}) contains non-finite float (${v}).`,
+      );
+    }
+    return v;
+  };
+
   while (opIdx + 4 <= ops.length) {
     const opCode = ops[opIdx++]! as StageOpCodeValue;
     const seq = ops[opIdx++]!;
@@ -774,8 +1129,8 @@ export function* decodeCommandBatch(
         const mode = ops[argStart]! as StageModeValue;
         const originKind = ops[argStart + 1]! as StageOriginKindValue;
         const bgRgba = ops[argStart + 2]! >>> 0;
-        const width = floats[floatIdx++]!;
-        const height = floats[floatIdx++]!;
+        const width = readFiniteFloat(opCode, seq);
+        const height = readFiniteFloat(opCode, seq);
         yield { ...base, op: StageOpCode.InitStage, mode, width, height, originKind, bgRgba };
         break;
       }
@@ -787,11 +1142,11 @@ export function* decodeCommandBatch(
       }
       case StageOpCode.SetCamera: {
         requireFloats(5, opCode, seq);
-        const x = floats[floatIdx++]!;
-        const y = floats[floatIdx++]!;
-        const zoom = floats[floatIdx++]!;
-        const shakeAmp = floats[floatIdx++]!;
-        const shakeSec = floats[floatIdx++]!;
+        const x = readFiniteFloat(opCode, seq);
+        const y = readFiniteFloat(opCode, seq);
+        const zoom = readFiniteFloat(opCode, seq);
+        const shakeAmp = readFiniteFloat(opCode, seq);
+        const shakeSec = readFiniteFloat(opCode, seq);
         yield { ...base, op: StageOpCode.SetCamera, x, y, zoom, shakeAmp, shakeSec };
         break;
       }
@@ -800,9 +1155,9 @@ export function* decodeCommandBatch(
         requireFloats(3, opCode, seq);
         const presetId = ops[argStart]!;
         const waveKind = ops[argStart + 1]!;
-        const freqHz = floats[floatIdx++]!;
-        const durationMs = floats[floatIdx++]!;
-        const volume = floats[floatIdx++]!;
+        const freqHz = readFiniteFloat(opCode, seq);
+        const durationMs = readFiniteFloat(opCode, seq);
+        const volume = readFiniteFloat(opCode, seq);
         yield { ...base, op: StageOpCode.PlaySound, presetId, waveKind, freqHz, durationMs, volume };
         break;
       }
@@ -1031,6 +1386,160 @@ export function* decodeCommandBatch(
         const reasonStrIdx = ops[argStart + 3]!;
         const reason = reasonStrIdx >= 0 ? (strings[reasonStrIdx] ?? "wall") : "wall";
         yield { ...base, op: StageOpCode.GridCollision, actorId, targetX, targetY, reason };
+        break;
+      }
+      case StageOpCode.SpriteFrameBatch: {
+        requireIntArgs(argLen, 1, opCode, seq);
+        const count = ops[argStart]!;
+        const remainingFloats = floats.length - floatIdx;
+        if (count < 0 || count > Math.floor(remainingFloats / SPRITE_FRAME_STRIDE)) {
+          throw new Error(
+            `Malformed CommandBatchPacket: SpriteFrameBatch (seq=${seq}) count=${count} exceeds remaining floats (${remainingFloats}).`,
+          );
+        }
+        const sprites: SpriteFrameRecord[] = new Array<SpriteFrameRecord>(count);
+        for (let i = 0; i < count; i++) {
+          sprites[i] = {
+            id: readFiniteFloat(opCode, seq),
+            assetIdx: readFiniteFloat(opCode, seq),
+            frame: readFiniteFloat(opCode, seq),
+            x: readFiniteFloat(opCode, seq),
+            y: readFiniteFloat(opCode, seq),
+            rot: readFiniteFloat(opCode, seq),
+            sx: readFiniteFloat(opCode, seq),
+            sy: readFiniteFloat(opCode, seq),
+            alpha: readFiniteFloat(opCode, seq),
+            z: readFiniteFloat(opCode, seq),
+            flags: readFiniteFloat(opCode, seq),
+          };
+        }
+        yield { ...base, op: StageOpCode.SpriteFrameBatch, count, sprites };
+        break;
+      }
+      case StageOpCode.SpriteHitboxDbg: {
+        requireIntArgs(argLen, 1, opCode, seq);
+        const count = ops[argStart]!;
+        const remainingFloats = floats.length - floatIdx;
+        if (count < 0 || count > Math.floor(remainingFloats / SPRITE_HITBOX_STRIDE)) {
+          throw new Error(
+            `Malformed CommandBatchPacket: SpriteHitboxDbg (seq=${seq}) count=${count} exceeds remaining floats (${remainingFloats}).`,
+          );
+        }
+        const hitboxes: SpriteHitboxRecord[] = new Array<SpriteHitboxRecord>(count);
+        for (let i = 0; i < count; i++) {
+          hitboxes[i] = {
+            id: readFiniteFloat(opCode, seq),
+            shapeKind: readFiniteFloat(opCode, seq) as SpriteHitboxShapeCodeValue,
+            x: readFiniteFloat(opCode, seq),
+            y: readFiniteFloat(opCode, seq),
+            w: readFiniteFloat(opCode, seq),
+            h: readFiniteFloat(opCode, seq),
+            rot: readFiniteFloat(opCode, seq),
+          };
+        }
+        yield { ...base, op: StageOpCode.SpriteHitboxDbg, count, hitboxes };
+        break;
+      }
+      case StageOpCode.SpriteSpeech: {
+        requireIntArgs(argLen, 2, opCode, seq);
+        requireFloats(1, opCode, seq);
+        const spriteId = ops[argStart]!;
+        const textStrIdx = ops[argStart + 1]!;
+        const ttlSec = readFiniteFloat(opCode, seq);
+        if (textStrIdx < -1 || textStrIdx >= strings.length) {
+          throw new Error(
+            `Malformed CommandBatchPacket: SpriteSpeech (seq=${seq}) textStrIdx=${textStrIdx} out of bounds (strings=${strings.length}).`,
+          );
+        }
+        const text = textStrIdx >= 0 ? strings[textStrIdx]! : "";
+        yield { ...base, op: StageOpCode.SpriteSpeech, spriteId, text, ttlSec };
+        break;
+      }
+      case StageOpCode.ParticleBurst: {
+        requireIntArgs(argLen, 4, opCode, seq);
+        requireFloats(2, opCode, seq);
+        const presetId = ops[argStart]!;
+        const rgba = ops[argStart + 1]! >>> 0;
+        const count = ops[argStart + 2]!;
+        const seed = ops[argStart + 3]! >>> 0;
+        const x = readFiniteFloat(opCode, seq);
+        const y = readFiniteFloat(opCode, seq);
+        if (count < 0 || count > MAX_PARTICLES_PER_BURST) {
+          throw new Error(
+            `Malformed CommandBatchPacket: ParticleBurst (seq=${seq}) count=${count} out of bounds [0..${MAX_PARTICLES_PER_BURST}].`,
+          );
+        }
+        yield { ...base, op: StageOpCode.ParticleBurst, x, y, presetId, rgba, count, seed };
+        break;
+      }
+      case StageOpCode.HudUpdate: {
+        requireIntArgs(argLen, 4, opCode, seq);
+        requireFloats(4, opCode, seq);
+        const hudId = ops[argStart]!;
+        const kind = ops[argStart + 1]! as HudKindCodeValue;
+        const rgba = ops[argStart + 2]! >>> 0;
+        const textStrIdx = ops[argStart + 3]!;
+        const x = readFiniteFloat(opCode, seq);
+        const y = readFiniteFloat(opCode, seq);
+        const value = readFiniteFloat(opCode, seq);
+        const max = readFiniteFloat(opCode, seq);
+        if (textStrIdx < -1 || textStrIdx >= strings.length) {
+          throw new Error(
+            `Malformed CommandBatchPacket: HudUpdate (seq=${seq}) textStrIdx=${textStrIdx} out of bounds (strings=${strings.length}).`,
+          );
+        }
+        const text = textStrIdx >= 0 ? strings[textStrIdx]! : "";
+        yield { ...base, op: StageOpCode.HudUpdate, hudId, kind, x, y, value, max, rgba, text };
+        break;
+      }
+      case StageOpCode.PixelBlitRect: {
+        requireIntArgs(argLen, 5, opCode, seq);
+        const x = ops[argStart]!;
+        const y = ops[argStart + 1]!;
+        const w = ops[argStart + 2]!;
+        const h = ops[argStart + 3]!;
+        const rasterIndex = ops[argStart + 4]!;
+        const rasters = packet.rasters;
+        if (rasters === undefined || rasterIndex < 0 || rasterIndex >= rasters.length) {
+          throw new Error(
+            `Malformed CommandBatchPacket: PixelBlitRect (seq=${seq}) rasterIndex=${rasterIndex} out of bounds (rasters=${rasters?.length ?? 0}).`,
+          );
+        }
+        const raster = rasters[rasterIndex]!;
+        if (w <= 0 || h <= 0 || w > Math.floor(raster.byteLength / 4 / h)) {
+          throw new Error(
+            `Malformed CommandBatchPacket: PixelBlitRect (seq=${seq}) dimensions ${w}x${h} exceed raster byteLength (${raster.byteLength}).`,
+          );
+        }
+        const expectedBytes = w * h * 4;
+        yield {
+          ...base,
+          op: StageOpCode.PixelBlitRect,
+          x,
+          y,
+          w,
+          h,
+          rasterIndex,
+          rgba: new Uint8ClampedArray(raster, 0, expectedBytes),
+        };
+        break;
+      }
+      case StageOpCode.PlotCommit: {
+        requireIntArgs(argLen, 1, opCode, seq);
+        const jsonStrIdx = ops[argStart]!;
+        if (jsonStrIdx < 0 || jsonStrIdx >= strings.length) {
+          throw new Error(
+            `Malformed CommandBatchPacket: PlotCommit (seq=${seq}) jsonStrIdx=${jsonStrIdx} out of bounds (strings=${strings.length}).`,
+          );
+        }
+        const json = strings[jsonStrIdx]!;
+        try {
+          parseValidatedPlotSceneJson(json);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          throw new Error(`Malformed CommandBatchPacket: PlotCommit (seq=${seq}): ${msg}`);
+        }
+        yield { ...base, op: StageOpCode.PlotCommit, json };
         break;
       }
       default:
