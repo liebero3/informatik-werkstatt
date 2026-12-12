@@ -8,6 +8,11 @@
 import type { CommandBatchPacket } from "@oide/contracts/stage-protocol";
 import type { CompilationUnitMode, Diagnostic, QuickFix } from "@oide/java-engine/contracts";
 import type { JavaExecutionExitStatus } from "@oide/java-engine/compiler";
+import type {
+  CompletionItem,
+  HoverResult,
+  SignatureHelpResult,
+} from "@oide/java-engine/lsp";
 import type { JUnitRunReport } from "@oide/java-engine/stdlib";
 import type { VmTrap } from "@oide/java-engine/vm";
 import type { PythonRunResult } from "../python/vm.js";
@@ -114,9 +119,33 @@ export interface JavaLspValidateQuickFixRequest extends WorkerMessageBase {
   readonly examMode?: boolean;
 }
 
+export interface JavaLspCompleteRequest extends WorkerMessageBase {
+  readonly kind: "java-lsp:complete";
+  readonly uri: string;
+  readonly source: string;
+  readonly offset: number;
+}
+
+export interface JavaLspHoverRequest extends WorkerMessageBase {
+  readonly kind: "java-lsp:hover";
+  readonly uri: string;
+  readonly source: string;
+  readonly offset: number;
+}
+
+export interface JavaLspSignatureHelpRequest extends WorkerMessageBase {
+  readonly kind: "java-lsp:signature-help";
+  readonly uri: string;
+  readonly source: string;
+  readonly offset: number;
+}
+
 export type JavaLspRequest =
   | JavaLspAnalyzeRequest
-  | JavaLspValidateQuickFixRequest;
+  | JavaLspValidateQuickFixRequest
+  | JavaLspCompleteRequest
+  | JavaLspHoverRequest
+  | JavaLspSignatureHelpRequest;
 
 export interface JavaLspAnalyzePayload {
   readonly uri: string;
@@ -136,9 +165,27 @@ export interface JavaLspValidateQuickFixResponse extends WorkerMessageBase {
   readonly fix: QuickFix | null;
 }
 
+export interface JavaLspCompleteResponse extends WorkerMessageBase {
+  readonly kind: "java-lsp:complete:result";
+  readonly items: readonly CompletionItem[];
+}
+
+export interface JavaLspHoverResponse extends WorkerMessageBase {
+  readonly kind: "java-lsp:hover:result";
+  readonly hover: HoverResult | null;
+}
+
+export interface JavaLspSignatureHelpResponse extends WorkerMessageBase {
+  readonly kind: "java-lsp:signature-help:result";
+  readonly signatureHelp: SignatureHelpResult | null;
+}
+
 export type JavaLspResponse =
   | JavaLspAnalyzeResponse
   | JavaLspValidateQuickFixResponse
+  | JavaLspCompleteResponse
+  | JavaLspHoverResponse
+  | JavaLspSignatureHelpResponse
   | WorkerErrorResponse;
 
 // --- Client Call Outcome ---
