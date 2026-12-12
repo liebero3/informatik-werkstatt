@@ -27,12 +27,20 @@ import {
   BugReportModal,
   CodeEditorCm6,
   CodeSymbolBar,
+  GlossaryDrawer,
   IceBanner,
+  ParsonsWidget,
+  PrimmPhaseStepper,
   SafeMarkdown,
+  TieredHintsPanel,
   WorkbenchShell,
   resolveEffectiveUiConfig,
   useVisualViewport,
   type CodeEditorApi,
+  type ParsonsBlock,
+  type PrimmPhase,
+  type TieredHintItem,
+  type WorkbenchInspectorTab,
   type WorkbenchModule,
   type WorkbenchToolbarAction,
 } from "@oide/ui";
@@ -114,6 +122,124 @@ Wähle links im Aufgaben-Bereich einen Kurs und eine Aufgabe aus oder teste die 
 - **Beamer-Schutz** (\`// nicht zeigen\`) blendet deine Lösung sofort aus
 - **1-Klick-Fehlermeldung** mit 5-Sekunden-Undo
 `;
+
+const QUEUE_PARSONS_BLOCKS: readonly ParsonsBlock[] = [
+  {
+    id: "q-sig",
+    code: "public int anzahlElemente(Queue<String> q) {",
+    expectedIndent: 0,
+  },
+  {
+    id: "q-init-help",
+    code: "Queue<String> hilfe = new Queue<String>();",
+    expectedIndent: 1,
+  },
+  {
+    id: "q-init-count",
+    code: "int anzahl = 0;",
+    expectedIndent: 1,
+  },
+  {
+    id: "q-while-count",
+    code: "while (!q.isEmpty()) {",
+    expectedIndent: 1,
+  },
+  {
+    id: "q-distractor-early-deq",
+    code: "q.dequeue(); // vor front()!",
+    expectedIndent: 2,
+    isDistractor: true,
+  },
+  {
+    id: "q-enqueue-help",
+    code: "hilfe.enqueue(q.front());",
+    expectedIndent: 2,
+  },
+  {
+    id: "q-dequeue",
+    code: "q.dequeue();",
+    expectedIndent: 2,
+  },
+  {
+    id: "q-inc",
+    code: "anzahl++;",
+    expectedIndent: 2,
+  },
+  {
+    id: "q-end-while-1",
+    code: "}",
+    expectedIndent: 1,
+  },
+  {
+    id: "q-while-restore",
+    code: "while (!hilfe.isEmpty()) {",
+    expectedIndent: 1,
+  },
+  {
+    id: "q-restore-enq",
+    code: "q.enqueue(hilfe.front());",
+    expectedIndent: 2,
+  },
+  {
+    id: "q-restore-deq",
+    code: "hilfe.dequeue();",
+    expectedIndent: 2,
+  },
+  {
+    id: "q-end-while-2",
+    code: "}",
+    expectedIndent: 1,
+  },
+  {
+    id: "q-return",
+    code: "return anzahl;",
+    expectedIndent: 1,
+  },
+  {
+    id: "q-close",
+    code: "}",
+    expectedIndent: 0,
+  },
+];
+
+const QUEUE_PARSONS_INITIAL_ORDER: readonly string[] = [
+  "q-sig",
+  "q-init-count",
+  "q-init-help",
+  "q-while-count",
+  "q-distractor-early-deq",
+  "q-dequeue",
+  "q-enqueue-help",
+  "q-inc",
+  "q-end-while-1",
+  "q-while-restore",
+  "q-restore-enq",
+  "q-restore-deq",
+  "q-end-while-2",
+  "q-return",
+  "q-close",
+];
+
+const QUEUE_TIERED_HINTS: readonly TieredHintItem[] = [
+  {
+    tier: 1,
+    titleDe: "Stufe 1 · Denkanstoß (FIFO-Erhalt)",
+    markdown:
+      "Eine NRW-`Queue` hat keine `size()`-Methode. Wenn du Elemente zum Zählen entnimmst, gehen sie verloren — außer du parkst sie zwischen.",
+  },
+  {
+    tier: 2,
+    titleDe: "Stufe 2 · Struktur-Hinweis",
+    markdown:
+      "Nutze eine zweite Schlange `hilfe`: In der ersten `while`-Schleife schiebst du jedes Element von `q` nach `hilfe` und erhöhst `anzahl`. Vergiss das Zurückschütten in einer zweiten Schleife nicht!",
+  },
+  {
+    tier: 3,
+    titleDe: "Stufe 3 · Konkretes Muster",
+    markdown:
+      "Lies immer **zuerst** `q.front()` und rufe erst **danach** `q.dequeue()` auf. Eine Zeile in den Bausteinen ist ein Ablenker und gehört aussortiert.",
+  },
+];
 
 const THEMES: readonly { readonly id: ThemeId; readonly label: string }[] = [
   { id: "light", label: "Hell" },
@@ -215,6 +341,11 @@ function IdeApp() {
   const [helpNote, setHelpNote] = useState<string>("");
   const [helpBusy, setHelpBusy] = useState<boolean>(false);
   const [helpStatus, setHelpStatus] = useState<string | null>(null);
+
+  // Offline DaZ Glossary & PRIMM/Parsons ephemeral practice state
+  const [glossaryOpen, setGlossaryOpen] = useState<boolean>(false);
+  const [primmPhase, setPrimmPhase] = useState<PrimmPhase>("predict");
+  const [primmPrediction, setPrimmPrediction] = useState<string>("");
 
   const editorApiRef = useRef<CodeEditorApi | null>(null);
   const activeWorkspaceIdRef = useRef<string | null>(null);
@@ -624,6 +755,9 @@ function IdeApp() {
     setHelpPanelOpen(false);
     setHelpNote("");
     setHelpStatus(null);
+    setGlossaryOpen(false);
+    setPrimmPhase("predict");
+    setPrimmPrediction("");
     setConsoleOutput("Gerätesitzung geleert (0 Bytes lokal gespeichert).");
   }, [authClient, nativeHost]);
 
@@ -648,13 +782,104 @@ function IdeApp() {
         onClick: () => setHelpPanelOpen((prev) => !prev),
       },
       {
+        id: "glossary",
+        labelDe: "📖 Glossar (DaZ)",
+        pressed: glossaryOpen,
+        onClick: () => setGlossaryOpen((prev) => !prev),
+      },
+      {
         id: "snapshot",
         labelDe: "📌 Snapshot",
         disabled: activeWorkspace === null,
         onClick: () => void handleCreateSnapshot(),
       },
     ],
-    [activeWorkspace, beamerOptOut, handleCreateSnapshot, handleRun, handleToggleBeamerOptOut, helpRaised],
+    [activeWorkspace, beamerOptOut, glossaryOpen, handleCreateSnapshot, handleRun, handleToggleBeamerOptOut, helpRaised],
+  );
+
+  const practiceInspectorTab: WorkbenchInspectorTab = useMemo(
+    () => ({
+      id: "practice",
+      labelDe: "Üben (PRIMM & Parsons)",
+      render: () => (
+        <div
+          style={{
+            padding: "12px",
+            display: "flex",
+            flexDirection: "column",
+            gap: "14px",
+          }}
+        >
+          <section
+            aria-label="PRIMM-Übung"
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: "8px",
+              padding: "12px",
+              border: "1px solid var(--oide-border, #cbd5e1)",
+              borderRadius: "8px",
+            }}
+          >
+            <h3 style={{ margin: 0, fontSize: "1rem" }}>
+              PRIMM-Ablauf · NRW-Queue zählen
+            </h3>
+            <PrimmPhaseStepper
+              phase={primmPhase}
+              predictBeforeRun={true}
+              hasPrediction={primmPrediction.trim().length > 0}
+              onPhaseChange={setPrimmPhase}
+            />
+            <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+              <span style={{ fontSize: "0.85rem", fontWeight: 600 }}>
+                Vorhersage (Predict): Was passiert mit einer NRW-Queue, wenn du ihre Elemente nur mit{" "}
+                <code>dequeue()</code> zählst?
+              </span>
+              <input
+                type="text"
+                placeholder="Kurze Prognose eingeben, um die nächsten Phasen freizuschalten…"
+                value={primmPrediction}
+                onInput={(e) => setPrimmPrediction(e.currentTarget.value)}
+                style={{
+                  minHeight: "38px",
+                  padding: "0 10px",
+                  borderRadius: "6px",
+                  border: "1px solid var(--oide-border, #cbd5e1)",
+                }}
+              />
+            </label>
+          </section>
+
+          <ParsonsWidget
+            titleDe="2D-Parsons · Elemente einer NRW-Queue zerstörungsfrei zählen"
+            blocks={QUEUE_PARSONS_BLOCKS}
+            initialOrder={QUEUE_PARSONS_INITIAL_ORDER}
+            maxIndent={3}
+            onSolved={() => {
+              setConsoleOutput(
+                "[Parsons] Gelöst! Alle Zeilen der NRW-Queue-Methode sind korrekt geordnet.",
+              );
+            }}
+            onOpenInEditor={(code) => {
+              setModuleKind("java");
+              setActiveFilePath("QueueZaehler.java");
+              handleContentChange(
+                `public class QueueZaehler {\n${code}\n}\n`,
+              );
+              setConsoleOutput(
+                "[Parsons] Gelöste Methode in den Java-Editor übernommen.",
+              );
+            }}
+          />
+
+          <TieredHintsPanel
+            headingDe="Gestufte Hilfen (NRW-Queue)"
+            hints={QUEUE_TIERED_HINTS}
+          />
+        </div>
+      ),
+    }),
+    [handleContentChange, primmPhase, primmPrediction],
   );
 
   const handleExecuteSql = useCallback(
@@ -699,6 +924,7 @@ function IdeApp() {
               </pre>
             ),
           },
+          practiceInspectorTab,
         ],
       });
     }
@@ -743,6 +969,7 @@ function IdeApp() {
               </pre>
             ),
           },
+          practiceInspectorTab,
         ],
       };
     }
@@ -962,6 +1189,7 @@ function IdeApp() {
               </pre>
             ),
           },
+          practiceInspectorTab,
         ],
       };
     }
@@ -1033,6 +1261,7 @@ function IdeApp() {
     handleContentChange,
     handleExecuteSql,
     moduleKind,
+    practiceInspectorTab,
     source,
     theme,
     toolbarActions,
@@ -1409,6 +1638,11 @@ function IdeApp() {
           moduleKind !== "blocks"
         }
         onInsertSymbol={(text) => editorApiRef.current?.insertText(text)}
+      />
+
+      <GlossaryDrawer
+        open={glossaryOpen}
+        onClose={() => setGlossaryOpen(false)}
       />
 
       <BugReportModal

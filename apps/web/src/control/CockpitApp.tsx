@@ -19,8 +19,16 @@ import {
 import { SpeedGraderPanel } from "./SpeedGraderPanel.js";
 import { ExamControlPanel } from "./ExamControlPanel.js";
 import { HelpQueuePanel } from "./HelpQueuePanel.js";
+import { OralExamPanel } from "./OralExamPanel.js";
 
-type CockpitTab = "courses" | "help" | "speedgrader" | "exams" | "beamer" | "bugs";
+type CockpitTab =
+  | "courses"
+  | "help"
+  | "speedgrader"
+  | "oral"
+  | "exams"
+  | "beamer"
+  | "bugs";
 
 const MODULE_KINDS: readonly { readonly id: ModuleKind; readonly label: string }[] = [
   { id: "struktogramm", label: "Struktogramm" },
@@ -533,6 +541,13 @@ export function CockpitApp() {
               </button>
               <button
                 type="button"
+                class={`oide-btn${tab === "oral" ? " oide-btn--primary" : ""}`}
+                onClick={() => setTab("oral")}
+              >
+                Kurzgespräch (5 Min.)
+              </button>
+              <button
+                type="button"
                 class={`oide-btn${tab === "exams" ? " oide-btn--primary" : ""}`}
                 onClick={() => setTab("exams")}
               >
@@ -706,6 +721,18 @@ export function CockpitApp() {
 
             {tab === "speedgrader" ? (
               <SpeedGraderPanel
+                courses={courses}
+                selectedCourseId={selectedCourseId}
+                onSelectCourse={setSelectedCourseId}
+                assignments={assignments}
+                apiFetch={apiFetch}
+                onNotice={setNotice}
+                onError={setErrorMsg}
+              />
+            ) : null}
+
+            {tab === "oral" ? (
+              <OralExamPanel
                 courses={courses}
                 selectedCourseId={selectedCourseId}
                 onSelectCourse={setSelectedCourseId}

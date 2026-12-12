@@ -15,3 +15,5 @@ export * from "./components/BugReportModal.js";
 export * from "./components/IceBanner.js";
 export * from "./components/ParsonsWidget.js";
 export * from "./components/TieredHintsPanel.js";
+export * from "./components/glossary-data.js";
+export * from "./components/GlossaryDrawer.js";
