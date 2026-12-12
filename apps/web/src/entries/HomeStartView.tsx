@@ -1,4 +1,5 @@
 import type { ComponentChildren } from "preact";
+import { useEffect, useRef, useState } from "preact/hooks";
 import {
   OIDE_API_PREFIX,
   type AssignmentSummary,
@@ -28,6 +29,7 @@ export interface HomeStartViewProps {
   readonly authError: string | null;
   readonly oidcRedirectTo: string;
   readonly pendingRouteNotice: string | null;
+  readonly hasPendingDrafts?: boolean;
   readonly courses: readonly CourseSummary[];
   readonly selectedCourseId: string;
   readonly assignments: readonly AssignmentSummary[];
@@ -184,6 +186,7 @@ export function HomeStartView({
   authError,
   oidcRedirectTo,
   pendingRouteNotice,
+  hasPendingDrafts = false,
   courses,
   selectedCourseId,
   assignments,
@@ -203,6 +206,34 @@ export function HomeStartView({
 }: HomeStartViewProps) {
   const selectedCourse =
     courses.find((course) => course.id === selectedCourseId) ?? courses[0] ?? null;
+
+  const [wipeConfirmOpen, setWipeConfirmOpen] = useState(false);
+  const wipeCancelRef = useRef<HTMLButtonElement | null>(null);
+  const wipeTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!sharedDevice || principal === null) {
+      setWipeConfirmOpen(false);
+    }
+  }, [principal, sharedDevice]);
+
+  useEffect(() => {
+    if (!wipeConfirmOpen) {
+      return;
+    }
+    wipeCancelRef.current?.focus();
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setWipeConfirmOpen(false);
+        wipeTriggerRef.current?.focus();
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [wipeConfirmOpen]);
 
   return (
     <div
@@ -370,9 +401,10 @@ export function HomeStartView({
 
                 {sharedDevice ? (
                   <button
+                    ref={wipeTriggerRef}
                     type="button"
                     class="oide-btn oide-btn--compact"
-                    onClick={onSharedWipe}
+                    onClick={() => setWipeConfirmOpen(true)}
                   >
                     <TrashIcon size={14} />
                     <span>iPad leeren</span>
@@ -965,6 +997,88 @@ export function HomeStartView({
           </button>
         </section>
       </main>
+
+      {wipeConfirmOpen && sharedDevice && principal !== null ? (
+        <div
+          class="oide-modal-backdrop"
+          data-theme={theme}
+          data-profile={profile}
+          style={{ zIndex: 95 }}
+          onClick={(event) => {
+            if (event.target === event.currentTarget) {
+              setWipeConfirmOpen(false);
+              wipeTriggerRef.current?.focus();
+            }
+          }}
+        >
+          <div
+            class="oide-modal"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="oide-home-wipe-confirm-title"
+            aria-describedby="oide-home-wipe-confirm-desc"
+          >
+            <h2
+              id="oide-home-wipe-confirm-title"
+              style={{ margin: 0, fontSize: "1.05rem" }}
+            >
+              iPad-Sitzung wirklich leeren?
+            </h2>
+            <p
+              id="oide-home-wipe-confirm-desc"
+              style={{
+                margin: 0,
+                fontSize: "0.92rem",
+                color: "var(--oide-fg-muted)",
+              }}
+            >
+              Alle offenen Entwürfe auf diesem Gerät werden verworfen und deine
+              Anmeldung wird beendet (0 Bytes bleiben lokal gespeichert). Bereits
+              auf dem Server bestätigte Kursstände bleiben erhalten.
+            </p>
+            {hasPendingDrafts ? (
+              <p
+                role="status"
+                style={{
+                  margin: 0,
+                  padding: "8px 10px",
+                  borderRadius: "var(--oide-radius-sm)",
+                  background: "var(--oide-warning-soft)",
+                  color: "var(--oide-fg)",
+                  fontSize: "0.86rem",
+                  fontWeight: 500,
+                }}
+              >
+                Hinweis: Es gibt noch ungesicherte Entwürfe aus freien
+                Werkstätten in dieser Sitzung, die dabei gelöscht werden.
+              </p>
+            ) : null}
+            <div class="oide-modal-actions">
+              <button
+                ref={wipeCancelRef}
+                type="button"
+                class="oide-btn"
+                onClick={() => {
+                  setWipeConfirmOpen(false);
+                  wipeTriggerRef.current?.focus();
+                }}
+              >
+                Abbrechen
+              </button>
+              <button
+                type="button"
+                class="oide-btn oide-btn--danger"
+                onClick={() => {
+                  setWipeConfirmOpen(false);
+                  onSharedWipe();
+                }}
+              >
+                Ja, iPad leeren
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

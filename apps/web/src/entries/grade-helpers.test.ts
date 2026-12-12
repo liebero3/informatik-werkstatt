@@ -5,7 +5,11 @@ import {
 } from "./embed-helpers.js";
 import {
   GRADABLE_ENGINES,
+  buildGradeNextStepDe,
   buildWorkspaceGradeRequest,
+  classifyGradeErrorDe,
+  computeWorkspaceFilesFingerprint,
+  createSavePendingGradeError,
   formatGradeErrorBannerDe,
   formatGradeSuccessBannerDe,
   formatGradeTestLabelDe,
@@ -294,5 +298,124 @@ describe("embed-helpers: /e/stage ?demo= allowlist validation", () => {
     expect(resolveEmbedStageDemo("unknown")).toBe("koch");
     expect(resolveEmbedStageDemo("../etc/passwd")).toBe("koch");
     expect(resolveEmbedStageDemo("<script>alert(1)</script>")).toBe("koch");
+  });
+});
+
+describe("grade-helpers: technical error separation & next-step guidance (#97, #115)", () => {
+  it("separates infrastructure, limit, policy, and save_pending errors cleanly", () => {
+    const busy = parseGradeHttpResponse(503, { code: "grader_busy" }, "java");
+    expect(busy.ok).toBe(false);
+    if (!busy.ok) {
+      expect(busy.category).toBe("infrastructure");
+      expect(busy.badgeDe).toBe("Technikfehler");
+      expect(busy.retryable).toBe(true);
+      expect(busy.nextStepDe).toContain("kein Fehler in deinem Code");
+    }
+
+    const frozen = parseGradeHttpResponse(423, { error: "exam_workspace_frozen" }, "sql");
+    expect(frozen.ok).toBe(false);
+    if (!frozen.ok) {
+      expect(frozen.category).toBe("policy");
+      expect(frozen.badgeDe).toBe("Eingefroren");
+      expect(frozen.retryable).toBe(false);
+    }
+
+    const tooLarge = parseGradeHttpResponse(413, { error: "grade_payload_too_large" }, "java");
+    expect(tooLarge.ok).toBe(false);
+    if (!tooLarge.ok) {
+      expect(tooLarge.category).toBe("limit");
+      expect(tooLarge.badgeDe).toBe("Abgabe zu groß");
+      expect(tooLarge.retryable).toBe(false);
+    }
+
+    const saveFailed = createSavePendingGradeError({});
+    expect(saveFailed.ok).toBe(false);
+    expect(saveFailed.errorCode).toBe("save_failed");
+    expect(saveFailed.category).toBe("save_pending");
+    expect(saveFailed.retryable).toBe(true);
+    expect(saveFailed.statusBannerDe).toContain("Änderung noch nicht gespeichert");
+
+    const saveConflict = createSavePendingGradeError({ conflict: true });
+    expect(saveConflict.errorCode).toBe("save_conflict");
+    expect(saveConflict.category).toBe("save_pending");
+
+    const saveFrozen = createSavePendingGradeError({ frozen: true });
+    expect(saveFrozen.errorCode).toBe("exam_workspace_frozen");
+    expect(saveFrozen.category).toBe("policy");
+
+    expect(classifyGradeErrorDe("timeout").category).toBe("limit");
+    expect(classifyGradeErrorDe("network_error").category).toBe("infrastructure");
+  });
+
+  it("produces actionable German next-step guidance for diagnostics, failed tests, counterexamples, and exam mode", () => {
+    expect(
+      buildGradeNextStepDe({
+        passed: false,
+        tests: [],
+        diagnostics: [{ severity: "error", file: "Main.java", line: 12, message: "missing ;" }],
+      }),
+    ).toContain("Main.java (Zeile 12)");
+
+    expect(
+      buildGradeNextStepDe({
+        passed: false,
+        tests: [{ name: "testQueueSize", hidden: false, passed: false, message: "Expected 3" }],
+        diagnostics: [],
+      }),
+    ).toContain("testQueueSize");
+
+    expect(
+      buildGradeNextStepDe({
+        passed: false,
+        tests: [{ name: "Versteckter Test #1", hidden: true, passed: false }],
+        diagnostics: [],
+      }),
+    ).toContain("Live-Hilfe");
+
+    // Exam mode must NOT mention Live-Hilfe or leak hidden test names.
+    const examHiddenHint = buildGradeNextStepDe(
+      {
+        passed: false,
+        tests: [{ name: "Versteckter Test #1", hidden: true, passed: false }],
+        diagnostics: [],
+      },
+      { examMode: true },
+    );
+    expect(examHiddenHint).not.toContain("Live-Hilfe");
+    expect(examHiddenHint).toContain("Aufgabenstellung");
+
+    expect(
+      buildGradeNextStepDe({
+        passed: false,
+        tests: [],
+        diagnostics: [],
+        counterexample: "abba",
+      }),
+    ).toContain("abba");
+
+    expect(
+      buildGradeNextStepDe({
+        passed: true,
+        tests: [],
+        diagnostics: [],
+      }),
+    ).toContain("Alle Tests sind erfüllt");
+  });
+
+  it("computes deterministic order-independent workspace file fingerprints (#97)", () => {
+    const a = computeWorkspaceFilesFingerprint([
+      { path: "Main.java", content: "class Main {}" },
+      { path: "Helper.java", content: "class Helper {}" },
+    ]);
+    const b = computeWorkspaceFilesFingerprint([
+      { path: "Helper.java", content: "class Helper {}" },
+      { path: "Main.java", content: "class Main {}" },
+    ]);
+    const c = computeWorkspaceFilesFingerprint([
+      { path: "Main.java", content: "class Main { int x = 1; }" },
+      { path: "Helper.java", content: "class Helper {}" },
+    ]);
+    expect(a).toBe(b);
+    expect(a).not.toBe(c);
   });
 });

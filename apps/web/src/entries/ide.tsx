@@ -84,7 +84,10 @@ import {
 import type { SqlExecuteResponse } from "@oide/edu-modules/sql";
 import type { JavaProjectFile } from "@oide/edu-modules/java";
 import {
+  buildGradeNextStepDe,
   buildWorkspaceGradeRequest,
+  computeWorkspaceFilesFingerprint,
+  createSavePendingGradeError,
   formatGradeTestLabelDe,
   isGradableModuleKind,
   parseGradeHttpResponse,
@@ -199,11 +202,83 @@ function formatWorkspaceCrudErrorDe(actionDe: string, status: number): string {
   }
 }
 
+export interface FreeWorkshopDraft {
+  readonly source: string;
+  readonly files: readonly JavaProjectFile[];
+  readonly activeFilePath: string;
+  readonly dirty: boolean;
+}
+
+export function isFreeWorkshopDraftDirty(
+  kind: ModuleKind,
+  source: string,
+  files: readonly JavaProjectFile[],
+  activeFilePath: string,
+): boolean {
+  const spec = getDefaultWorkshopSpec(kind);
+  if (kind === "java") {
+    if (files.length !== 1) {
+      return true;
+    }
+    const only = files[0];
+    if (only === undefined) {
+      return source !== spec.source;
+    }
+    return only.path !== spec.filePath || only.content !== spec.source;
+  }
+  return source !== spec.source || activeFilePath !== spec.filePath;
+}
+
+export function resolveNonCollidingJavaFileName(
+  existingPaths: ReadonlySet<string>,
+  baseName: string,
+): string {
+  if (!existingPaths.has(baseName)) {
+    return baseName;
+  }
+  const stem = baseName.replace(/\.java$/i, "");
+  let suffix = 2;
+  while (existingPaths.has(`${stem}${suffix}.java`)) {
+    suffix += 1;
+  }
+  return `${stem}${suffix}.java`;
+}
+
+export function prepareParsonsJavaDraft(
+  existingDraft: FreeWorkshopDraft | undefined,
+  parsonsCode: string,
+  mode: "add_file" | "replace",
+): FreeWorkshopDraft {
+  const existingFiles =
+    mode === "add_file" && existingDraft !== undefined && existingDraft.files.length > 0
+      ? existingDraft.files
+      : [];
+  const existingPaths = new Set(existingFiles.map((f) => f.path));
+  const targetFilePath =
+    mode === "add_file"
+      ? resolveNonCollidingJavaFileName(existingPaths, "QueueZaehler.java")
+      : "QueueZaehler.java";
+  const className = targetFilePath.replace(/\.java$/i, "");
+  const wrappedCode = `public class ${className} {\n${parsonsCode}\n}\n`;
+  const nextId =
+    existingFiles.reduce((max, item) => Math.max(max, item.id), 0) + 1;
+  const nextFiles: readonly JavaProjectFile[] = [
+    ...existingFiles,
+    { id: nextId, path: targetFilePath, content: wrappedCode },
+  ];
+  return {
+    source: wrappedCode,
+    files: nextFiles,
+    activeFilePath: targetFilePath,
+    dirty: true,
+  };
+}
+
 const DEFAULT_TASK_MARKDOWN = `# Informatik-Werkstatt
 
-Wähle links im Aufgaben-Bereich einen Kurs und eine Aufgabe aus oder teste die Workbench direkt im Gastmodus.
+Wähle links im Aufgaben-Bereich einen Kurs und eine Aufgabe aus oder arbeite direkt in einer freien Werkstatt.
 
-- **Automatisches Speichern** mit Konfliktschutz (OCC)
+- **Freie Werkstatt:** Änderungen bleiben **nur in dieser Sitzung** im Arbeitsspeicher erhalten (kein automatisches Server-Speichern ohne Kursaufgabe)
 - **Beamer-Schutz** (\`// nicht zeigen\`) blendet deine Lösung sofort aus
 - **1-Klick-Fehlermeldung** mit 5-Sekunden-Undo
 `;
@@ -481,6 +556,28 @@ function IdeApp() {
   const [gradeBusy, setGradeBusy] = useState<boolean>(false);
   const [gradeOutcome, setGradeOutcome] = useState<ParsedGradeOutcome | null>(null);
   const [gradePanelOpen, setGradePanelOpen] = useState<boolean>(false);
+  const [gradeDetailsExpanded, setGradeDetailsExpanded] = useState<boolean>(true);
+  const [gradeSnapshotHash, setGradeSnapshotHash] = useState<string | null>(null);
+
+  // Pure in-memory RAM drafts for free workshops (#96, 0 bytes browser storage)
+  const freeDraftsRef = useRef<Map<ModuleKind, FreeWorkshopDraft>>(new Map());
+  const [freeDraftRevision, setFreeDraftRevision] = useState<number>(0);
+  const [resetDraftConfirmOpen, setResetDraftConfirmOpen] = useState<boolean>(false);
+  const resetDraftCancelRef = useRef<HTMLButtonElement | null>(null);
+
+  // Safe Parsons-to-editor handoff state (#98, strictly ephemeral in RAM)
+  const [parsonsReturnContext, setParsonsReturnContext] = useState<{
+    readonly route: IdeRoute;
+    readonly title: string;
+  } | null>(null);
+  const [pendingParsonsHandoff, setPendingParsonsHandoff] = useState<{
+    readonly code: string;
+    readonly hasCollision: boolean;
+  } | null>(null);
+  const parsonsCancelRef = useRef<HTMLButtonElement | null>(null);
+
+  // Collapsible Partnerarbeit details for small viewports (#116)
+  const [collabDetailsExpanded, setCollabDetailsExpanded] = useState<boolean>(true);
 
   // Offline DaZ Glossary & PRIMM/Parsons ephemeral practice state
   const [glossaryOpen, setGlossaryOpen] = useState<boolean>(false);
@@ -505,6 +602,13 @@ function IdeApp() {
   const collabCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sourceRef = useRef<string>(source);
   sourceRef.current = source;
+  const moduleKindRef = useRef<ModuleKind>(moduleKind);
+  moduleKindRef.current = moduleKind;
+  const activeFilePathRef = useRef<string>(activeFilePath);
+  activeFilePathRef.current = activeFilePath;
+  const guestJavaFilesRef = useRef<readonly JavaProjectFile[]>(guestJavaFiles);
+  guestJavaFilesRef.current = guestJavaFiles;
+  const lastPrincipalUserIdRef = useRef<string | null>(null);
   const workspaceFilesRef = useRef<readonly WorkspaceFile[]>(workspaceFiles);
   workspaceFilesRef.current = workspaceFiles;
 
@@ -581,6 +685,50 @@ function IdeApp() {
     setGradeBusy(false);
     setGradeOutcome(null);
     setGradePanelOpen(false);
+    setGradeDetailsExpanded(true);
+    setGradeSnapshotHash(null);
+  }, []);
+
+  const saveFreeDraft = useCallback(
+    (
+      kind: ModuleKind,
+      nextSource: string,
+      nextFiles: readonly JavaProjectFile[],
+      nextActivePath: string,
+    ) => {
+      const normalizedFiles: readonly JavaProjectFile[] =
+        kind === "java"
+          ? nextFiles.map((f) =>
+              f.path === nextActivePath ? { ...f, content: nextSource } : f,
+            )
+          : [];
+      const dirty = isFreeWorkshopDraftDirty(
+        kind,
+        nextSource,
+        normalizedFiles,
+        nextActivePath,
+      );
+      if (dirty) {
+        freeDraftsRef.current.set(kind, {
+          source: nextSource,
+          files: normalizedFiles,
+          activeFilePath: nextActivePath,
+          dirty: true,
+        });
+      } else {
+        freeDraftsRef.current.delete(kind);
+      }
+      setFreeDraftRevision((rev) => rev + 1);
+    },
+    [],
+  );
+
+  const clearAllFreeDrafts = useCallback(() => {
+    freeDraftsRef.current.clear();
+    setFreeDraftRevision((rev) => rev + 1);
+    setResetDraftConfirmOpen(false);
+    setPendingParsonsHandoff(null);
+    setParsonsReturnContext(null);
   }, []);
 
   const authClient = useMemo(() => new AuthClient(), []);
@@ -683,6 +831,48 @@ function IdeApp() {
   }, [theme]);
 
   useEffect(() => {
+    if (isExamMode) {
+      setPracticeOpen(false);
+      setPendingParsonsHandoff(null);
+      setResetDraftConfirmOpen(false);
+    }
+  }, [isExamMode]);
+
+  useEffect(() => {
+    if (!resetDraftConfirmOpen || typeof document === "undefined") {
+      return;
+    }
+    resetDraftCancelRef.current?.focus();
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setResetDraftConfirmOpen(false);
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [resetDraftConfirmOpen]);
+
+  useEffect(() => {
+    if (pendingParsonsHandoff === null || typeof document === "undefined") {
+      return;
+    }
+    parsonsCancelRef.current?.focus();
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setPendingParsonsHandoff(null);
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [pendingParsonsHandoff]);
+
+  useEffect(() => {
     if (!practiceOpen || typeof document === "undefined") {
       return;
     }
@@ -700,6 +890,14 @@ function IdeApp() {
   // Handle OIDC one-time handoff fragment (`#code=...`) if present, then scrub URL.
   useEffect(() => {
     const unsubscribe = authClient.onAuthChange((state) => {
+      const nextUserId = state.principal?.userId ?? null;
+      const prevUserId = lastPrincipalUserIdRef.current;
+      if (prevUserId !== null && prevUserId !== nextUserId) {
+        // Account switch or logout: clear private free-workshop drafts (#96).
+        clearAllFreeDrafts();
+      }
+      lastPrincipalUserIdRef.current = nextUserId;
+
       setSharedDevice(state.sharedDevice);
       setPrincipal(state.principal);
       if (state.principal === null) {
@@ -709,6 +907,7 @@ function IdeApp() {
         setActiveFileId(null);
         setHistoryModalOpen(false);
         setHistoryEntries([]);
+        clearAllFreeDrafts();
         resetGradeState();
         resetUiPreferences();
       }
@@ -748,7 +947,13 @@ function IdeApp() {
         // Offline / unauthenticated standalone mode remains usable.
       });
     return unsubscribe;
-  }, [applyHydratedPreferences, authClient, resetGradeState, resetUiPreferences]);
+  }, [
+    applyHydratedPreferences,
+    authClient,
+    clearAllFreeDrafts,
+    resetGradeState,
+    resetUiPreferences,
+  ]);
 
   const apiFetch = useCallback(
     async (path: string, init: RequestInit = {}): Promise<Response> => {
@@ -998,10 +1203,27 @@ function IdeApp() {
       setActiveFileId(null);
       setHistoryModalOpen(false);
       setHistoryEntries([]);
-      setBeamerOptOut(false);
       setSaveState("idle");
       setSnapshotStatus(null);
+
+      const savedDraft = freeDraftsRef.current.get(kind);
+      if (savedDraft !== undefined) {
+        setModuleKind(kind);
+        setActiveFilePath(savedDraft.activeFilePath);
+        setSource(savedDraft.source);
+        setBeamerOptOut(hasModuleOptOut(kind, savedDraft.source));
+        if (kind === "java") {
+          const filesToRestore =
+            savedDraft.files.length > 0
+              ? savedDraft.files
+              : [{ id: 1, path: savedDraft.activeFilePath, content: savedDraft.source }];
+          setGuestJavaFiles(filesToRestore);
+        }
+        return;
+      }
+
       const spec = getDefaultWorkshopSpec(kind);
+      setBeamerOptOut(false);
       setModuleKind(kind);
       setActiveFilePath(spec.filePath);
       setSource(spec.source);
@@ -1010,6 +1232,33 @@ function IdeApp() {
       }
     },
     [resetGradeState, saveEngine],
+  );
+
+  const handleResetFreeWorkshopDraft = useCallback(
+    (force = false) => {
+      if (activeWorkspace !== null) {
+        return;
+      }
+      const existing = freeDraftsRef.current.get(moduleKind);
+      if (!force && existing?.dirty === true) {
+        setResetDraftConfirmOpen(true);
+        return;
+      }
+      freeDraftsRef.current.delete(moduleKind);
+      setFreeDraftRevision((rev) => rev + 1);
+      setResetDraftConfirmOpen(false);
+      const spec = getDefaultWorkshopSpec(moduleKind);
+      setActiveFilePath(spec.filePath);
+      setSource(spec.source);
+      setBeamerOptOut(false);
+      if (moduleKind === "java") {
+        setGuestJavaFiles([{ id: 1, path: spec.filePath, content: spec.source }]);
+      }
+      setConsoleOutput(
+        `Freie Werkstatt „${WORKSHOP_TITLES_DE[moduleKind]}“ auf Vorlage zurückgesetzt.`,
+      );
+    },
+    [activeWorkspace, moduleKind],
   );
 
   const navigateToRoute = useCallback(
@@ -1322,12 +1571,16 @@ function IdeApp() {
           saveEngine.markDirty(activeWorkspace.id, activeFile.id, nextValue);
         }
       } else if (moduleKind === "java") {
-        setGuestJavaFiles((prev) =>
-          prev.map((f) => (f.path === activeFilePath ? { ...f, content: nextValue } : f)),
+        const nextFiles = guestJavaFilesRef.current.map((f) =>
+          f.path === activeFilePath ? { ...f, content: nextValue } : f,
         );
+        setGuestJavaFiles(nextFiles);
+        saveFreeDraft("java", nextValue, nextFiles, activeFilePath);
+      } else {
+        saveFreeDraft(moduleKind, nextValue, [], activeFilePath);
       }
     },
-    [activeFile, activeFilePath, activeWorkspace, moduleKind, saveEngine],
+    [activeFile, activeFilePath, activeWorkspace, moduleKind, saveEngine, saveFreeDraft],
   );
 
   const handleToggleBeamerOptOut = useCallback(() => {
@@ -1352,9 +1605,13 @@ function IdeApp() {
         saveEngine.markDirty(activeWorkspace.id, activeFile.id, updated);
       }
     } else if (moduleKind === "java") {
-      setGuestJavaFiles((prev) =>
-        prev.map((f) => (f.path === activeFilePath ? { ...f, content: updated } : f)),
+      const nextFiles = guestJavaFilesRef.current.map((f) =>
+        f.path === activeFilePath ? { ...f, content: updated } : f,
       );
+      setGuestJavaFiles(nextFiles);
+      saveFreeDraft("java", updated, nextFiles, activeFilePath);
+    } else {
+      saveFreeDraft(moduleKind, updated, [], activeFilePath);
     }
 
     if (activeWorkspace !== null) {
@@ -1366,7 +1623,7 @@ function IdeApp() {
         },
       ).catch(() => {});
     }
-  }, [activeFile, activeFilePath, activeWorkspace, apiFetch, beamerOptOut, moduleKind, saveEngine, source]);
+  }, [activeFile, activeFilePath, activeWorkspace, apiFetch, beamerOptOut, moduleKind, saveEngine, saveFreeDraft, source]);
 
   // Realtime Pair Programming eligibility & lifecycle (#75)
   const canUseCollab =
@@ -2067,8 +2324,9 @@ function IdeApp() {
       setActiveFilePath(guestTarget.path);
       setSource(guestTarget.content);
       setBeamerOptOut(hasModuleOptOut(moduleKind, guestTarget.content));
+      saveFreeDraft("java", guestTarget.content, guestJavaFiles, guestTarget.path);
     },
-    [activeFilePath, activeWorkspace, guestJavaFiles, moduleKind, saveEngine, workspaceFiles],
+    [activeFilePath, activeWorkspace, guestJavaFiles, moduleKind, saveEngine, saveFreeDraft, workspaceFiles],
   );
 
   const handleCreateJavaFile = useCallback(
@@ -2123,17 +2381,21 @@ function IdeApp() {
         return;
       }
 
-      setGuestJavaFiles((prev) => {
-        if (prev.some((f) => f.path === newPath)) {
-          return prev;
-        }
-        const nextId = prev.reduce((max, item) => Math.max(max, item.id), 0) + 1;
-        return [...prev, { id: nextId, path: newPath, content: initialContent }];
-      });
+      const prevFiles = guestJavaFilesRef.current;
+      if (prevFiles.some((f) => f.path === newPath)) {
+        return;
+      }
+      const nextId = prevFiles.reduce((max, item) => Math.max(max, item.id), 0) + 1;
+      const nextFiles: readonly JavaProjectFile[] = [
+        ...prevFiles,
+        { id: nextId, path: newPath, content: initialContent },
+      ];
+      setGuestJavaFiles(nextFiles);
       setActiveFilePath(newPath);
       setSource(initialContent);
+      saveFreeDraft("java", initialContent, nextFiles, newPath);
     },
-    [activeWorkspace, apiFetch, saveEngine],
+    [activeWorkspace, apiFetch, saveEngine, saveFreeDraft],
   );
 
   const handleRenameJavaFile = useCallback(
@@ -2190,14 +2452,17 @@ function IdeApp() {
         return;
       }
 
-      setGuestJavaFiles((prev) =>
-        prev.map((f) => (f.path === oldPath ? { ...f, path: newPath } : f)),
+      const nextFiles = guestJavaFilesRef.current.map((f) =>
+        f.path === oldPath ? { ...f, path: newPath } : f,
       );
+      setGuestJavaFiles(nextFiles);
+      const nextActivePath = activeFilePath === oldPath ? newPath : activeFilePath;
       if (activeFilePath === oldPath) {
         setActiveFilePath(newPath);
       }
+      saveFreeDraft("java", sourceRef.current, nextFiles, nextActivePath);
     },
-    [activeFilePath, activeWorkspace, apiFetch, saveEngine, workspaceFiles],
+    [activeFilePath, activeWorkspace, apiFetch, saveEngine, saveFreeDraft, workspaceFiles],
   );
 
   const handleDeleteJavaFile = useCallback(
@@ -2247,18 +2512,24 @@ function IdeApp() {
       if (guestJavaFiles.length <= 1) {
         return;
       }
-      let nextGuestFallback: JavaProjectFile | undefined;
-      setGuestJavaFiles((prev) => {
-        const remaining = prev.filter((f) => f.path !== targetPath);
-        nextGuestFallback = remaining[0];
-        return remaining;
-      });
+      const remaining = guestJavaFilesRef.current.filter((f) => f.path !== targetPath);
+      const nextGuestFallback = remaining[0];
+      setGuestJavaFiles(remaining);
+      const nextActivePath =
+        activeFilePath === targetPath && nextGuestFallback !== undefined
+          ? nextGuestFallback.path
+          : activeFilePath;
+      const nextSource =
+        activeFilePath === targetPath && nextGuestFallback !== undefined
+          ? nextGuestFallback.content
+          : sourceRef.current;
       if (activeFilePath === targetPath && nextGuestFallback !== undefined) {
         setActiveFilePath(nextGuestFallback.path);
         setSource(nextGuestFallback.content);
       }
+      saveFreeDraft("java", nextSource, remaining, nextActivePath);
     },
-    [activeFilePath, activeWorkspace, apiFetch, guestJavaFiles, saveEngine, workspaceFiles],
+    [activeFilePath, activeWorkspace, apiFetch, guestJavaFiles, saveEngine, saveFreeDraft, workspaceFiles],
   );
 
   // Snapshot History & Diff wiring (#70)
@@ -2401,10 +2672,39 @@ function IdeApp() {
 
   const handleRun = useCallback(() => {
     const lineCount = source.split("\n").length;
+    if (moduleKind === "struktogramm") {
+      const nonEmptyLines = source
+        .split("\n")
+        .filter((line) => line.trim().length > 0).length;
+      setConsoleOutput(
+        nonEmptyLines === 0
+          ? "Struktogramm ist leer (0 Zeilen mit Anweisungen) — füge zuerst Pseudocode ein."
+          : `Struktogramm-Struktur aktualisiert (${lineCount} Zeilen) — zum Bewerten „Prüfen“ verwenden.`,
+      );
+      return;
+    }
     setConsoleOutput(
-      `[OK] ${activeFilePath} geprüft (${lineCount} Zeilen, Modul: ${moduleKind}).`,
+      `${activeFilePath} aktualisiert (${lineCount} Zeilen, Modul: ${moduleKind}).`,
     );
   }, [activeFilePath, moduleKind, source]);
+
+  const currentWorkspaceFingerprint = useMemo(() => {
+    if (activeWorkspace === null) {
+      return null;
+    }
+    const files = workspaceFiles.map((f) => ({
+      path: f.path,
+      content: f.id === activeFile?.id ? source : f.content,
+    }));
+    return computeWorkspaceFilesFingerprint(files);
+  }, [activeFile?.id, activeWorkspace, source, workspaceFiles]);
+
+  const gradeResultStale =
+    gradeOutcome !== null &&
+    gradeOutcome.ok &&
+    gradeSnapshotHash !== null &&
+    currentWorkspaceFingerprint !== null &&
+    gradeSnapshotHash !== currentWorkspaceFingerprint;
 
   const canServerGrade =
     principal !== null &&
@@ -2429,15 +2729,42 @@ function IdeApp() {
     gradeInFlightRef.current = true;
     setGradeBusy(true);
     setGradePanelOpen(true);
+    setGradeDetailsExpanded(true);
     try {
+      // Authoritative save verification before grading (#97):
+      // NEVER send POST /grade against stale server code if any file failed, conflicted, or is frozen.
+      let flushResult: Awaited<ReturnType<SaveEngine["flushAll"]>>;
       try {
-        await saveEngine.flushAll();
+        flushResult = await saveEngine.flushAll(targetWsId);
       } catch {
-        // Best-effort flush so server grading sees the latest saved edits.
+        flushResult = {
+          ok: false,
+          failedFileIds: [activeFileIdRef.current ?? "unknown"],
+          conflictFileIds: [],
+          frozenFileIds: [],
+        };
       }
       if (gradeRequestSeqRef.current !== reqSeq || activeWorkspaceIdRef.current !== targetWsId) {
         return;
       }
+
+      if (!flushResult.ok || saveEngine.hasPendingOrFailedChanges(targetWsId)) {
+        const saveBlockedOutcome = createSavePendingGradeError({
+          conflict: flushResult.conflictFileIds.length > 0,
+          frozen: flushResult.frozenFileIds.length > 0,
+        });
+        setGradeOutcome(saveBlockedOutcome);
+        setGradeSnapshotHash(null);
+        setConsoleOutput(`[Prüfung] ${saveBlockedOutcome.statusBannerDe}`);
+        return;
+      }
+
+      const gradedFingerprint = computeWorkspaceFilesFingerprint(
+        workspaceFilesRef.current.map((f) => ({
+          path: f.path,
+          content: f.id === activeFileIdRef.current ? sourceRef.current : f.content,
+        })),
+      );
 
       const res = await apiFetch(gradeReq.endpoint, {
         method: "POST",
@@ -2459,6 +2786,7 @@ function IdeApp() {
 
       const outcome = parseGradeHttpResponse(res.status, payload, gradeReq.engine);
       setGradeOutcome(outcome);
+      setGradeSnapshotHash(outcome.ok ? gradedFingerprint : null);
       setConsoleOutput(`[Prüfung] ${outcome.statusBannerDe}`);
     } catch {
       if (gradeRequestSeqRef.current !== reqSeq || activeWorkspaceIdRef.current !== targetWsId) {
@@ -2466,6 +2794,7 @@ function IdeApp() {
       }
       const outcome = parseGradeHttpResponse(0, null, gradeReq.engine);
       setGradeOutcome(outcome);
+      setGradeSnapshotHash(null);
       setConsoleOutput(`[Prüfung] ${outcome.statusBannerDe}`);
     } finally {
       if (gradeRequestSeqRef.current === reqSeq) {
@@ -2538,6 +2867,7 @@ function IdeApp() {
     historyRequestSeqRef.current += 1;
     saveEngine.resetFiles();
     appliedRouteKeyRef.current = "home";
+    clearAllFreeDrafts();
     resetGradeState();
     resetUiPreferences();
     void Promise.race([
@@ -2567,12 +2897,22 @@ function IdeApp() {
     setPracticeOpen(false);
     setPrimmPhase("predict");
     setPrimmPrediction("");
-    setRouteStatusNotice(null);
+    setRouteStatusNotice(
+      "Gerätesitzung geleert — 0 Bytes lokal gespeichert. Das Gerät ist bereit für die nächste Person.",
+    );
     setConsoleOutput("Gerätesitzung geleert (0 Bytes lokal gespeichert).");
     window.history.replaceState(null, "", "/app");
     routeRef.current = { kind: "home" };
     setRoute({ kind: "home" });
-  }, [authClient, nativeHost, resetGradeState, resetUiPreferences, saveEngine, teardownCollabSession]);
+  }, [
+    authClient,
+    clearAllFreeDrafts,
+    nativeHost,
+    resetGradeState,
+    resetUiPreferences,
+    saveEngine,
+    teardownCollabSession,
+  ]);
 
   const handleLogout = useCallback(() => {
     // Clear activeWorkspaceIdRef first so teardown skips SaveEngine re-baseline,
@@ -2583,11 +2923,13 @@ function IdeApp() {
     historyRequestSeqRef.current += 1;
     saveEngine.resetFiles();
     appliedRouteKeyRef.current = "home";
+    clearAllFreeDrafts();
     resetGradeState();
     resetUiPreferences();
     setActiveWorkspace(null);
     setWorkspaceFiles([]);
     setActiveFileId(null);
+    setGuestJavaFiles([{ id: 1, path: "Main.java", content: DEFAULT_JAVA_SOURCE }]);
     setHistoryModalOpen(false);
     setHistoryEntries([]);
     setRouteStatusNotice(null);
@@ -2602,7 +2944,14 @@ function IdeApp() {
     window.history.replaceState(null, "", "/app");
     routeRef.current = { kind: "home" };
     setRoute({ kind: "home" });
-  }, [authClient, resetGradeState, resetUiPreferences, saveEngine, teardownCollabSession]);
+  }, [
+    authClient,
+    clearAllFreeDrafts,
+    resetGradeState,
+    resetUiPreferences,
+    saveEngine,
+    teardownCollabSession,
+  ]);
 
   const usesSelfContainedView =
     moduleKind === "java" ||
@@ -2628,7 +2977,10 @@ function IdeApp() {
         ? [
             {
               id: "run",
-              labelDe: "Ausführen",
+              labelDe:
+                moduleKind === "struktogramm"
+                  ? "Struktur aktualisieren"
+                  : "Ausführen",
               icon: <PlayIcon size={14} />,
               variant: "primary" as const,
               priority: "primary" as const,
@@ -2695,6 +3047,16 @@ function IdeApp() {
             },
           ]
         : []),
+      ...(activeWorkspace === null && !isExamMode
+        ? [
+            {
+              id: "reset-free-draft",
+              labelDe: "Auf Vorlage zurücksetzen",
+              priority: "overflow" as const,
+              onClick: () => handleResetFreeWorkshopDraft(false),
+            },
+          ]
+        : []),
       {
         id: "history",
         labelDe: "Verlauf / Snapshots",
@@ -2725,13 +3087,72 @@ function IdeApp() {
       handleJoinCollab,
       handleLeaveCollab,
       handleOpenHistory,
+      handleResetFreeWorkshopDraft,
       handleRun,
       handleServerGrade,
       handleToggleBeamerOptOut,
       helpRaised,
       isExamMode,
+      moduleKind,
       navigateToRoute,
       usesSelfContainedView,
+    ],
+  );
+
+  const executeParsonsHandoff = useCallback(
+    (code: string, mode: "add_file" | "replace") => {
+      if (hasActiveExamSession || isExamMode) {
+        return;
+      }
+
+      // Preserve current course workspace completely untouched (#98):
+      // flush any pending edits and remember a 1-click return route, NEVER call handleContentChange.
+      if (activeWorkspace !== null) {
+        const wsIdToFlush = activeWorkspace.id;
+        setParsonsReturnContext({
+          route: routeRef.current,
+          title: activeWorkspace.title,
+        });
+        void saveEngine.flushAll(wsIdToFlush).catch(() => {});
+        activeWorkspaceIdRef.current = null;
+        saveEngine.resetFiles();
+        setActiveWorkspace(null);
+        setWorkspaceFiles([]);
+        setActiveFileId(null);
+        setHistoryModalOpen(false);
+        setHistoryEntries([]);
+        resetGradeState();
+        setSaveState("idle");
+      }
+
+      const nextDraft = prepareParsonsJavaDraft(
+        freeDraftsRef.current.get("java"),
+        code,
+        mode,
+      );
+      freeDraftsRef.current.set("java", nextDraft);
+      setFreeDraftRevision((rev) => rev + 1);
+      setPendingParsonsHandoff(null);
+
+      appliedRouteKeyRef.current = "workshop:java";
+      setModuleKind("java");
+      setGuestJavaFiles(nextDraft.files);
+      setActiveFilePath(nextDraft.activeFilePath);
+      setSource(nextDraft.source);
+      setBeamerOptOut(false);
+      setPracticeOpen(false);
+      navigateToRoute({ kind: "workshop", moduleKind: "java" }, "push");
+      setConsoleOutput(
+        `[Parsons] Gelöste Methode als freie Datei „${nextDraft.activeFilePath}“ geöffnet (Kursdatei bleibt unverändert).`,
+      );
+    },
+    [
+      activeWorkspace,
+      hasActiveExamSession,
+      isExamMode,
+      navigateToRoute,
+      resetGradeState,
+      saveEngine,
     ],
   );
 
@@ -2788,17 +3209,18 @@ function IdeApp() {
               );
             }}
             onOpenInEditor={(code) => {
-              appliedRouteKeyRef.current = "workshop:java";
-              setModuleKind("java");
-              setActiveFilePath("QueueZaehler.java");
-              handleContentChange(
-                `public class QueueZaehler {\n${code}\n}\n`,
-              );
-              setPracticeOpen(false);
-              navigateToRoute({ kind: "workshop", moduleKind: "java" }, "push");
-              setConsoleOutput(
-                "[Parsons] Gelöste Methode in den Java-Editor übernommen.",
-              );
+              if (hasActiveExamSession || isExamMode) {
+                return;
+              }
+              const existingJavaDraft = freeDraftsRef.current.get("java");
+              if (existingJavaDraft?.dirty === true) {
+                const hasCollision = existingJavaDraft.files.some(
+                  (f) => f.path === "QueueZaehler.java",
+                );
+                setPendingParsonsHandoff({ code, hasCollision });
+                return;
+              }
+              executeParsonsHandoff(code, "replace");
             }}
           />
 
@@ -2809,7 +3231,7 @@ function IdeApp() {
         </div>
       ),
     }),
-    [handleContentChange, navigateToRoute, primmPhase, primmPrediction],
+    [executeParsonsHandoff, hasActiveExamSession, isExamMode, primmPhase, primmPrediction],
   );
 
   const taskMarkdown = useMemo(
@@ -2916,6 +3338,11 @@ function IdeApp() {
       });
   }, [moduleKind]);
 
+  const moduleInspectorTabs: readonly WorkbenchInspectorTab[] = useMemo(
+    () => (isExamMode ? [taskInspectorTab] : [taskInspectorTab, practiceInspectorTab]),
+    [isExamMode, practiceInspectorTab, taskInspectorTab],
+  );
+
   const activeModule: WorkbenchModule = useMemo(() => {
     const title = activeWorkspace?.title ?? WORKSHOP_TITLES_DE[moduleKind];
     const readyExports =
@@ -2984,7 +3411,7 @@ function IdeApp() {
               showSecondaryPane={moduleKind !== "struktogramm"}
             />
           ),
-        InspectorTabs: [taskInspectorTab, practiceInspectorTab],
+        InspectorTabs: moduleInspectorTabs,
       };
     }
 
@@ -3008,7 +3435,7 @@ function IdeApp() {
               </pre>
             ),
           },
-          practiceInspectorTab,
+          ...(!isExamMode ? [practiceInspectorTab] : []),
         ],
       });
     }
@@ -3039,7 +3466,7 @@ function IdeApp() {
               : {})}
           />
         ),
-        InspectorTabs: [taskInspectorTab, practiceInspectorTab],
+        InspectorTabs: moduleInspectorTabs,
       };
     }
 
@@ -3060,7 +3487,7 @@ function IdeApp() {
               : {})}
           />
         ),
-        InspectorTabs: [taskInspectorTab, practiceInspectorTab],
+        InspectorTabs: moduleInspectorTabs,
       };
     }
 
@@ -3081,7 +3508,7 @@ function IdeApp() {
               : {})}
           />
         ),
-        InspectorTabs: [taskInspectorTab, practiceInspectorTab],
+        InspectorTabs: moduleInspectorTabs,
       };
     }
 
@@ -3105,7 +3532,7 @@ function IdeApp() {
               : {})}
           />
         ),
-        InspectorTabs: [taskInspectorTab, practiceInspectorTab],
+        InspectorTabs: moduleInspectorTabs,
       };
     }
 
@@ -3135,7 +3562,7 @@ function IdeApp() {
               : {})}
           />
         ),
-        InspectorTabs: [taskInspectorTab, practiceInspectorTab],
+        InspectorTabs: moduleInspectorTabs,
       };
     }
 
@@ -3171,7 +3598,7 @@ function IdeApp() {
             : {})}
         />
       ),
-      InspectorTabs: [taskInspectorTab, practiceInspectorTab],
+      InspectorTabs: moduleInspectorTabs,
     };
   }, [
     activeFile?.readOnly,
@@ -3194,6 +3621,7 @@ function IdeApp() {
     isExamMode,
     javaProjectFiles,
     loadedWorkshop,
+    moduleInspectorTabs,
     moduleKind,
     practiceInspectorTab,
     profile,
@@ -3613,6 +4041,15 @@ function IdeApp() {
         },
       },
       {
+        id: "reset-free-draft",
+        labelDe: "Freie Werkstatt auf Vorlage zurücksetzen",
+        group: "action",
+        keywords: ["zuruecksetzen", "vorlage", "reset", "entwurf", "neu"],
+        hideInExam: true,
+        disabled: activeWorkspace !== null,
+        onSelect: () => handleResetFreeWorkshopDraft(false),
+      },
+      {
         id: "open-history",
         labelDe: "Verlauf / Snapshots öffnen",
         group: "action",
@@ -3681,6 +4118,7 @@ function IdeApp() {
     handleJoinCollab,
     handleLeaveCollab,
     handleOpenHistory,
+    handleResetFreeWorkshopDraft,
     handleToggleBeamerOptOut,
     isExamMode,
     navigateToRoute,
@@ -3723,7 +4161,22 @@ function IdeApp() {
     return [{ path: activeFilePath, content: source, isActive: true }];
   }, [activeFile?.id, activeFilePath, guestJavaFiles, moduleKind, source, workspaceFiles]);
 
-  const practiceModal = practiceOpen ? (
+  const hasAnyPendingFreeDraft = useMemo(() => {
+    void freeDraftRevision;
+    for (const draft of freeDraftsRef.current.values()) {
+      if (draft.dirty) {
+        return true;
+      }
+    }
+    return false;
+  }, [freeDraftRevision]);
+
+  const currentFreeDraftDirty = useMemo(() => {
+    void freeDraftRevision;
+    return activeWorkspace === null && freeDraftsRef.current.get(moduleKind)?.dirty === true;
+  }, [activeWorkspace, freeDraftRevision, moduleKind]);
+
+  const practiceModal = practiceOpen && !isExamMode ? (
     <div
       class="oide-modal-backdrop"
       role="dialog"
@@ -3771,6 +4224,7 @@ function IdeApp() {
           authError={authError}
           oidcRedirectTo={formatIdeRoute(route)}
           pendingRouteNotice={routeStatusNotice}
+          hasPendingDrafts={hasAnyPendingFreeDraft}
           courses={courses}
           selectedCourseId={selectedCourseId}
           assignments={assignments}
@@ -3784,7 +4238,11 @@ function IdeApp() {
             navigateToRoute({ kind: "workshop", moduleKind: kind }, "push")
           }
           onPrefetchWorkshop={prefetchModule}
-          onOpenPractice={() => setPracticeOpen(true)}
+          onOpenPractice={() => {
+            if (!isExamMode) {
+              setPracticeOpen(true);
+            }
+          }}
           onDevSharedDeviceChange={setDevSharedDeviceChecked}
           onDevLogin={(role) => void handleDevLogin(role)}
           onLogout={handleLogout}
@@ -3799,9 +4257,105 @@ function IdeApp() {
           }}
         />
         {practiceModal}
+        {pendingParsonsHandoff !== null && !isExamMode ? (
+          <div
+            class="oide-modal-backdrop"
+            data-theme={theme}
+            data-profile={config.id}
+            style={{ zIndex: 95 }}
+            onClick={(event) => {
+              if (event.target === event.currentTarget) {
+                setPendingParsonsHandoff(null);
+              }
+            }}
+          >
+            <div
+              class="oide-modal"
+              role="alertdialog"
+              aria-modal="true"
+              aria-labelledby="oide-parsons-handoff-title"
+              aria-describedby="oide-parsons-handoff-desc"
+            >
+              <h2 id="oide-parsons-handoff-title" style={{ margin: 0, fontSize: "1.05rem" }}>
+                Parsons-Lösung in freie Java-Werkstatt übernehmen?
+              </h2>
+              <p
+                id="oide-parsons-handoff-desc"
+                style={{ margin: 0, fontSize: "0.92rem", color: "var(--oide-fg-muted)" }}
+              >
+                In deiner freien Java-Werkstatt liegt bereits ein eigener Entwurf
+                {pendingParsonsHandoff.hasCollision
+                  ? " (inklusive einer Datei „QueueZaehler.java“)"
+                  : ""}
+                . Deine geöffnete Kursaufgabe bleibt in jedem Fall unverändert.
+              </p>
+              <div class="oide-modal-actions">
+                <button
+                  ref={parsonsCancelRef}
+                  type="button"
+                  class="oide-btn"
+                  onClick={() => setPendingParsonsHandoff(null)}
+                >
+                  Abbrechen
+                </button>
+                <button
+                  type="button"
+                  class="oide-btn"
+                  onClick={() =>
+                    executeParsonsHandoff(pendingParsonsHandoff.code, "add_file")
+                  }
+                >
+                  Als neue Datei hinzufügen
+                </button>
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--primary"
+                  onClick={() =>
+                    executeParsonsHandoff(pendingParsonsHandoff.code, "replace")
+                  }
+                >
+                  Freien Entwurf ersetzen
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : null}
       </>
     );
   }
+
+  const hasTopBannerContent =
+    isExamMode ||
+    (parsonsReturnContext !== null && activeWorkspace === null) ||
+    collabSession !== null ||
+    collabNotice !== null ||
+    routeStatusNotice !== null ||
+    iceFingerprint !== null ||
+    helpPanelOpen ||
+    (gradePanelOpen && (gradeBusy || gradeOutcome !== null));
+
+  const gradeHasExpandableDetails =
+    gradeOutcome !== null &&
+    ((gradeOutcome.ok &&
+      (gradeOutcome.tests.length > 0 ||
+        gradeOutcome.diagnostics.length > 0 ||
+        gradeOutcome.counterexample !== undefined)) ||
+      (!gradeOutcome.ok && gradeOutcome.detail !== undefined));
+
+  const handleJumpToGradeDiagnostic = useCallback(
+    (file: string | undefined, line: number | undefined, column: number | undefined) => {
+      if (file !== undefined && moduleKind === "java" && file !== activeFilePath) {
+        const match = workspaceFiles.find((f) => f.path === file || f.path.endsWith(`/${file}`));
+        if (match !== undefined) {
+          handleSelectJavaFile(match.path);
+        }
+      }
+      if (line !== undefined) {
+        editorApiRef.current?.jumpToPosition(line, column ?? 1, { focus: true });
+      }
+    },
+    [activeFilePath, handleSelectJavaFile, moduleKind, workspaceFiles],
+  );
 
   return (
     <>
@@ -3816,158 +4370,256 @@ function IdeApp() {
         isKeyboardOpen={viewport.isKeyboardOpen}
         drawerContent={drawerContent}
         topBanner={
-          <>
-            {collabSession !== null &&
-            (collabSession.hasTeacherGuest ||
-              collabSession.participants.some(
-                (p) => p.role === "teacher_guest",
-              )) ? (
-              <div
-                role="status"
-                aria-label="Lehrkraft-Anwesenheit"
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: "8px",
-                  padding: "6px 12px",
-                  borderBottom: "1px solid var(--oide-border)",
-                  borderLeft: "3px solid var(--oide-accent)",
-                  background: "var(--oide-accent-soft, var(--oide-surface-subtle))",
-                  color: "var(--oide-fg)",
-                  fontSize: "13px",
-                  fontWeight: 600,
-                }}
-              >
-                <span>
-                  Lehrkraft schreibt mit
-                  {(() => {
-                    const teachers = collabSession.participants
-                      .filter((p) => p.role === "teacher_guest")
-                      .map((p) => p.displayName);
-                    return teachers.length > 0 ? ` · ${teachers.join(", ")}` : "";
-                  })()}
-                </span>
-              </div>
-            ) : null}
-            {collabSession !== null ? (
-              <div
-                role="region"
-                aria-label="Partnerarbeit"
-                style={{
-                  display: "flex",
-                  flexWrap: "wrap",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: "8px",
-                  padding: "6px 12px",
-                  borderBottom: "1px solid var(--oide-border)",
-                  background: "var(--oide-surface-raised)",
-                  color: "var(--oide-fg)",
-                  fontSize: "12.5px",
-                }}
-              >
+          hasTopBannerContent ? (
+            <div
+              data-testid="oide-top-banner-stack"
+              style={{
+                maxHeight: "30vh",
+                overflowY: "auto",
+                flexShrink: 0,
+                display: "flex",
+                flexDirection: "column",
+              }}
+            >
+              {isExamMode ? (
                 <div
+                  role="status"
+                  aria-label="Prüfungsmodus"
                   style={{
                     display: "flex",
                     flexWrap: "wrap",
                     alignItems: "center",
-                    gap: "6px",
+                    justifyContent: "space-between",
+                    gap: "6px 12px",
+                    padding: "6px 12px",
+                    borderBottom: "1px solid var(--oide-border)",
+                    borderLeft: `3px solid ${activeWorkspace?.frozen ? "var(--oide-danger)" : "var(--oide-accent)"}`,
+                    background: "var(--oide-surface-raised)",
+                    color: "var(--oide-fg)",
+                    fontSize: "12.5px",
                   }}
                 >
-                  <strong style={{ fontSize: "12.5px", marginRight: "2px" }}>
-                    Partnerarbeit
+                  <strong>
+                    {activeWorkspace?.frozen
+                      ? "Klausur eingefroren — schreibgeschützt"
+                      : "Prüfungsmodus aktiv"}
                   </strong>
-                  {collabSession.participants.map((p) => {
-                    const dotColor = getCollabDotColor(p.colorSlot);
-                    const canSwitchThisRole =
-                      p.role !== "teacher_guest" &&
-                      principal !== null &&
-                      (principal.schoolRole !== "student" ||
-                        collabSession.role === "driver" ||
-                        collabSession.participants[0]?.userId ===
-                          principal.userId);
-                    const nextRole: "driver" | "navigator" =
-                      p.role === "driver" ? "navigator" : "driver";
-                    return (
-                      <span
-                        key={p.userId}
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: "5px",
-                          padding: "2px 8px",
-                          borderRadius: "999px",
-                          border: "1px solid var(--oide-border)",
-                          background: "var(--oide-surface)",
-                          fontSize: "12px",
-                        }}
-                      >
-                        <span
-                          aria-hidden="true"
-                          style={{
-                            width: "8px",
-                            height: "8px",
-                            borderRadius: "999px",
-                            background: dotColor,
-                            flexShrink: 0,
-                          }}
-                        />
-                        <span>{p.displayName}</span>
-                        <span
-                          style={{
-                            color: "var(--oide-fg-muted)",
-                            fontWeight: 500,
-                          }}
-                        >
-                          · {collabRoleLabelDe(p.role)}
-                        </span>
-                        {canSwitchThisRole ? (
-                          <button
-                            type="button"
-                            class="oide-btn oide-btn--ghost oide-btn--compact"
-                            style={{
-                              padding: "0 5px",
-                              minHeight: "20px",
-                              fontSize: "11px",
-                            }}
-                            aria-label={`${p.displayName} wechseln zu ${collabRoleLabelDe(nextRole)}`}
-                            onClick={() =>
-                              void handleSwitchCollabRole(p.userId, nextRole)
-                            }
-                          >
-                            {nextRole === "driver" ? "→ Schreibt" : "→ Schaut zu"}
-                          </button>
-                        ) : null}
-                      </span>
-                    );
-                  })}
+                  <span style={{ color: "var(--oide-fg-muted)" }}>
+                    Zugelassen: Editor, Aufgabe, Glossar (DaZ), ruhige Live-Hilfe · Gesperrt: Üben/Parsons, Partnerarbeit, Startseite
+                  </span>
                 </div>
+              ) : null}
+              {parsonsReturnContext !== null &&
+              activeWorkspace === null &&
+              !isExamMode ? (
                 <div
+                  role="status"
+                  aria-label="Parsons-Rückkehr"
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "8px",
+                    padding: "6px 12px",
+                    borderBottom: "1px solid var(--oide-border)",
+                    borderLeft: "3px solid var(--oide-accent)",
+                    background: "var(--oide-accent-soft)",
+                    color: "var(--oide-fg)",
+                    fontSize: "12.5px",
+                  }}
+                >
+                  <span>
+                    Parsons-Lösung im freien Entwurf geöffnet — deine Kursaufgabe „{parsonsReturnContext.title}“ bleibt unverändert.
+                  </span>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                    <button
+                      type="button"
+                      class="oide-btn oide-btn--primary oide-btn--compact"
+                      onClick={() => {
+                        const target = parsonsReturnContext.route;
+                        setParsonsReturnContext(null);
+                        navigateToRoute(target, "push");
+                      }}
+                    >
+                      Zurück zur Aufgabe
+                    </button>
+                    <button
+                      type="button"
+                      class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon"
+                      aria-label="Rückkehr-Hinweis schließen"
+                      onClick={() => setParsonsReturnContext(null)}
+                    >
+                      <CloseIcon size={14} />
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+              {collabSession !== null &&
+              (collabSession.hasTeacherGuest ||
+                collabSession.participants.some(
+                  (p) => p.role === "teacher_guest",
+                )) ? (
+                <div
+                  role="status"
+                  aria-label="Lehrkraft-Anwesenheit"
                   style={{
                     display: "flex",
                     alignItems: "center",
-                    gap: "6px",
-                    flexShrink: 0,
+                    justifyContent: "space-between",
+                    gap: "8px",
+                    padding: "6px 12px",
+                    borderBottom: "1px solid var(--oide-border)",
+                    borderLeft: "3px solid var(--oide-accent)",
+                    background: "var(--oide-accent-soft, var(--oide-surface-subtle))",
+                    color: "var(--oide-fg)",
+                    fontSize: "13px",
+                    fontWeight: 600,
                   }}
                 >
-                  <button
-                    type="button"
-                    class="oide-btn oide-btn--compact"
-                    onClick={handleCopyCollabLink}
-                  >
-                    {collabLinkCopied ? "Link kopiert" : "Link kopieren"}
-                  </button>
-                  <button
-                    type="button"
-                    class="oide-btn oide-btn--compact"
-                    onClick={handleLeaveCollab}
-                  >
-                    Beenden
-                  </button>
+                  <span>
+                    Lehrkraft schreibt mit
+                    {(() => {
+                      const teachers = collabSession.participants
+                        .filter((p) => p.role === "teacher_guest")
+                        .map((p) => p.displayName);
+                      return teachers.length > 0 ? ` · ${teachers.join(", ")}` : "";
+                    })()}
+                  </span>
                 </div>
-              </div>
-            ) : null}
+              ) : null}
+              {collabSession !== null ? (
+                <div
+                  role="region"
+                  aria-label="Partnerarbeit"
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "8px",
+                    padding: "6px 12px",
+                    borderBottom: "1px solid var(--oide-border)",
+                    background: "var(--oide-surface-raised)",
+                    color: "var(--oide-fg)",
+                    fontSize: "12.5px",
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      gap: "6px",
+                    }}
+                  >
+                    <strong style={{ fontSize: "12.5px", marginRight: "2px" }}>
+                      Partnerarbeit
+                    </strong>
+                    <span style={{ color: "var(--oide-fg-muted)", fontSize: "12px" }}>
+                      ({collabRoleLabelDe(collabSession.role)} · {collabSession.participants.length})
+                    </span>
+                    <button
+                      type="button"
+                      class="oide-btn oide-btn--ghost oide-btn--compact"
+                      aria-expanded={collabDetailsExpanded}
+                      onClick={() => setCollabDetailsExpanded((prev) => !prev)}
+                    >
+                      {collabDetailsExpanded ? "Weniger" : "Details"}
+                    </button>
+                    {collabDetailsExpanded
+                      ? collabSession.participants.map((p) => {
+                          const dotColor = getCollabDotColor(p.colorSlot);
+                          const canSwitchThisRole =
+                            p.role !== "teacher_guest" &&
+                            principal !== null &&
+                            (principal.schoolRole !== "student" ||
+                              collabSession.role === "driver" ||
+                              collabSession.participants[0]?.userId ===
+                                principal.userId);
+                          const nextRole: "driver" | "navigator" =
+                            p.role === "driver" ? "navigator" : "driver";
+                          return (
+                            <span
+                              key={p.userId}
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: "6px",
+                                padding: "2px 8px",
+                                borderRadius: "999px",
+                                border: "1px solid var(--oide-border)",
+                                background: "var(--oide-surface)",
+                                fontSize: "12px",
+                              }}
+                            >
+                              <span
+                                aria-hidden="true"
+                                style={{
+                                  width: "8px",
+                                  height: "8px",
+                                  borderRadius: "999px",
+                                  background: dotColor,
+                                  flexShrink: 0,
+                                }}
+                              />
+                              <span>{p.displayName}</span>
+                              <span
+                                style={{
+                                  color: "var(--oide-fg-muted)",
+                                  fontWeight: 500,
+                                }}
+                              >
+                                · {collabRoleLabelDe(p.role)}
+                              </span>
+                              {canSwitchThisRole ? (
+                                <button
+                                  type="button"
+                                  class="oide-btn oide-btn--ghost oide-btn--compact"
+                                  style={{
+                                    padding: "2px 8px",
+                                    minHeight: "28px",
+                                    marginLeft: "4px",
+                                    fontSize: "11.5px",
+                                  }}
+                                  aria-label={`${p.displayName} wechseln zu ${collabRoleLabelDe(nextRole)}`}
+                                  onClick={() =>
+                                    void handleSwitchCollabRole(p.userId, nextRole)
+                                  }
+                                >
+                                  {nextRole === "driver" ? "→ Schreibt" : "→ Schaut zu"}
+                                </button>
+                              ) : null}
+                            </span>
+                          );
+                        })
+                      : null}
+                  </div>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "6px",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <button
+                      type="button"
+                      class="oide-btn oide-btn--compact"
+                      onClick={handleCopyCollabLink}
+                    >
+                      {collabLinkCopied ? "Link kopiert" : "Link kopieren"}
+                    </button>
+                    <button
+                      type="button"
+                      class="oide-btn oide-btn--compact"
+                      onClick={handleLeaveCollab}
+                    >
+                      Beenden
+                    </button>
+                  </div>
+                </div>
+              ) : null}
             {collabNotice !== null ? (
               <div
                 role="status"
@@ -4128,15 +4780,17 @@ function IdeApp() {
                 style={{
                   display: "flex",
                   flexDirection: "column",
-                  gap: "8px",
-                  padding: "10px 12px",
+                  gap: "6px",
+                  padding: "8px 12px",
                   borderBottom: "1px solid var(--oide-border)",
                   borderLeft: `3px solid ${
                     gradeBusy
                       ? "var(--oide-border-strong)"
                       : gradeOutcome !== null && gradeOutcome.ok && gradeOutcome.passed
                         ? "var(--oide-success)"
-                        : "var(--oide-danger)"
+                        : gradeOutcome !== null && !gradeOutcome.ok
+                          ? "var(--oide-warning, var(--oide-border-strong))"
+                          : "var(--oide-danger)"
                   }`,
                   background: "var(--oide-surface-raised)",
                   color: "var(--oide-fg)",
@@ -4165,12 +4819,16 @@ function IdeApp() {
                           ? "var(--oide-surface-subtle)"
                           : gradeOutcome !== null && gradeOutcome.ok && gradeOutcome.passed
                             ? "var(--oide-success-soft)"
-                            : "var(--oide-danger-soft)",
+                            : gradeOutcome !== null && !gradeOutcome.ok
+                              ? "var(--oide-warning-soft)"
+                              : "var(--oide-danger-soft)",
                         color: gradeBusy
                           ? "var(--oide-fg)"
                           : gradeOutcome !== null && gradeOutcome.ok && gradeOutcome.passed
                             ? "var(--oide-success)"
-                            : "var(--oide-danger)",
+                            : gradeOutcome !== null && !gradeOutcome.ok
+                              ? "var(--oide-fg)"
+                              : "var(--oide-danger)",
                       }}
                     >
                       {gradeBusy ? (
@@ -4186,7 +4844,7 @@ function IdeApp() {
                           <span>Nicht bestanden</span>
                         </>
                       ) : (
-                        "Hinweis"
+                        gradeOutcome?.badgeDe ?? "Hinweis"
                       )}
                     </span>
                     <strong
@@ -4197,23 +4855,83 @@ function IdeApp() {
                         ? "Lösung wird auf dem Server geprüft…"
                         : gradeOutcome?.statusBannerDe}
                     </strong>
-                    {gradeOutcome !== null && gradeOutcome.ok ? (
-                      <span style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
-                        ({gradeOutcome.durationMs} ms)
+                    {gradeResultStale ? (
+                      <span
+                        role="status"
+                        style={{
+                          padding: "2px 8px",
+                          borderRadius: "999px",
+                          background: "var(--oide-warning-soft)",
+                          color: "var(--oide-fg)",
+                          fontSize: "11.5px",
+                          fontWeight: 600,
+                        }}
+                      >
+                        Stand vor letzter Änderung
                       </span>
                     ) : null}
                   </div>
-                  <button
-                    type="button"
-                    class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon"
-                    aria-label="Prüfergebnis schließen"
-                    onClick={() => setGradePanelOpen(false)}
-                  >
-                    <CloseIcon size={14} />
-                  </button>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                    {!gradeBusy &&
+                    gradeOutcome !== null &&
+                    !gradeOutcome.ok &&
+                    gradeOutcome.retryable ? (
+                      <button
+                        type="button"
+                        class="oide-btn oide-btn--primary oide-btn--compact"
+                        onClick={() => void handleServerGrade()}
+                      >
+                        {gradeOutcome.category === "save_pending"
+                          ? "Speichern & erneut prüfen"
+                          : "Erneut prüfen"}
+                      </button>
+                    ) : null}
+                    {!gradeBusy && gradeResultStale ? (
+                      <button
+                        type="button"
+                        class="oide-btn oide-btn--primary oide-btn--compact"
+                        onClick={() => void handleServerGrade()}
+                      >
+                        Erneut prüfen
+                      </button>
+                    ) : null}
+                    {!gradeBusy && gradeHasExpandableDetails ? (
+                      <button
+                        type="button"
+                        class="oide-btn oide-btn--ghost oide-btn--compact"
+                        aria-expanded={gradeDetailsExpanded}
+                        onClick={() => setGradeDetailsExpanded((prev) => !prev)}
+                      >
+                        {gradeDetailsExpanded ? "Details ausblenden" : "Details anzeigen"}
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon"
+                      aria-label="Prüfergebnis schließen"
+                      onClick={() => setGradePanelOpen(false)}
+                    >
+                      <CloseIcon size={14} />
+                    </button>
+                  </div>
                 </div>
 
-                {gradeOutcome !== null &&
+                {!gradeBusy && gradeOutcome !== null ? (
+                  <p
+                    style={{
+                      margin: 0,
+                      fontSize: "12.5px",
+                      color: "var(--oide-fg-muted)",
+                    }}
+                  >
+                    {gradeOutcome.ok
+                      ? buildGradeNextStepDe(gradeOutcome, { examMode: isExamMode })
+                      : gradeOutcome.nextStepDe}
+                  </p>
+                ) : null}
+
+                {gradeDetailsExpanded &&
+                gradeOutcome !== null &&
                 !gradeOutcome.ok &&
                 gradeOutcome.detail !== undefined ? (
                   <div class="oide-code" style={{ fontSize: "12.5px", color: "var(--oide-fg-muted)" }}>
@@ -4221,7 +4939,10 @@ function IdeApp() {
                   </div>
                 ) : null}
 
-                {gradeOutcome !== null && gradeOutcome.ok && gradeOutcome.tests.length > 0 ? (
+                {gradeDetailsExpanded &&
+                gradeOutcome !== null &&
+                gradeOutcome.ok &&
+                gradeOutcome.tests.length > 0 ? (
                   <ul
                     aria-label="Einzelne Testergebnisse"
                     style={{
@@ -4289,7 +5010,8 @@ function IdeApp() {
                   </ul>
                 ) : null}
 
-                {gradeOutcome !== null &&
+                {gradeDetailsExpanded &&
+                gradeOutcome !== null &&
                 gradeOutcome.ok &&
                 gradeOutcome.diagnostics.length > 0 ? (
                   <ul
@@ -4300,21 +5022,39 @@ function IdeApp() {
                       padding: 0,
                       display: "flex",
                       flexDirection: "column",
-                      gap: "2px",
+                      gap: "4px",
                       fontSize: "12.5px",
                     }}
                   >
                     {gradeOutcome.diagnostics.map((diag, idx) => (
-                      <li key={idx} class="oide-code">
-                        [{diag.severity}]
-                        {diag.file !== undefined ? ` ${diag.file}` : ""}
-                        {diag.line !== undefined ? `:${diag.line}` : ""}: {diag.message}
+                      <li
+                        key={idx}
+                        class="oide-code"
+                        style={{ display: "flex", alignItems: "baseline", gap: "6px", flexWrap: "wrap" }}
+                      >
+                        {diag.line !== undefined ? (
+                          <button
+                            type="button"
+                            class="oide-btn oide-btn--ghost oide-btn--compact"
+                            style={{ padding: "0 6px", minHeight: "22px", fontSize: "12px" }}
+                            onClick={() =>
+                              handleJumpToGradeDiagnostic(diag.file, diag.line, diag.column)
+                            }
+                          >
+                            {diag.file !== undefined ? `${diag.file}:${diag.line}` : `Zeile ${diag.line}`}
+                          </button>
+                        ) : null}
+                        <span>
+                          [{diag.severity}]
+                          {diag.line === undefined && diag.file !== undefined ? ` ${diag.file}` : ""}: {diag.message}
+                        </span>
                       </li>
                     ))}
                   </ul>
                 ) : null}
 
-                {gradeOutcome !== null &&
+                {gradeDetailsExpanded &&
+                gradeOutcome !== null &&
                 gradeOutcome.ok &&
                 gradeOutcome.counterexample !== undefined ? (
                   <div class="oide-code" style={{ fontSize: "12.5px" }}>
@@ -4323,7 +5063,8 @@ function IdeApp() {
                 ) : null}
               </section>
             ) : null}
-          </>
+            </div>
+          ) : null
         }
         bottomLeft={
           <span
@@ -4345,7 +5086,26 @@ function IdeApp() {
         }
         bottomRight={
           <>
-            <span>{saveIndicatorLabel(saveState)}</span>
+            {activeWorkspace === null ? (
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  padding: "1px 8px",
+                  borderRadius: "999px",
+                  background: currentFreeDraftDirty
+                    ? "var(--oide-warning-soft)"
+                    : "var(--oide-surface-subtle)",
+                  color: "var(--oide-fg)",
+                  fontSize: "11.5px",
+                  fontWeight: 500,
+                }}
+              >
+                Nur in dieser Sitzung
+              </span>
+            ) : (
+              <span>{saveIndicatorLabel(saveState)}</span>
+            )}
             {snapshotStatus !== null ? (
               <span class="oide-statusbar-secondary">· {snapshotStatus}</span>
             ) : null}
@@ -4359,6 +5119,119 @@ function IdeApp() {
       />
 
       {practiceModal}
+
+      {resetDraftConfirmOpen ? (
+        <div
+          class="oide-modal-backdrop"
+          data-theme={theme}
+          data-profile={config.id}
+          style={{ zIndex: 95 }}
+          onClick={(event) => {
+            if (event.target === event.currentTarget) {
+              setResetDraftConfirmOpen(false);
+            }
+          }}
+        >
+          <div
+            class="oide-modal"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="oide-reset-draft-title"
+            aria-describedby="oide-reset-draft-desc"
+          >
+            <h2 id="oide-reset-draft-title" style={{ margin: 0, fontSize: "1.05rem" }}>
+              Freien Entwurf auf Vorlage zurücksetzen?
+            </h2>
+            <p
+              id="oide-reset-draft-desc"
+              style={{ margin: 0, fontSize: "0.92rem", color: "var(--oide-fg-muted)" }}
+            >
+              Alle eigenen Änderungen in der freien Werkstatt „{WORKSHOP_TITLES_DE[moduleKind]}“ werden verworfen und die Startvorlage wird neu geladen.
+            </p>
+            <div class="oide-modal-actions">
+              <button
+                ref={resetDraftCancelRef}
+                type="button"
+                class="oide-btn"
+                onClick={() => setResetDraftConfirmOpen(false)}
+              >
+                Abbrechen
+              </button>
+              <button
+                type="button"
+                class="oide-btn oide-btn--danger"
+                onClick={() => handleResetFreeWorkshopDraft(true)}
+              >
+                Auf Vorlage zurücksetzen
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {pendingParsonsHandoff !== null && !isExamMode ? (
+        <div
+          class="oide-modal-backdrop"
+          data-theme={theme}
+          data-profile={config.id}
+          style={{ zIndex: 95 }}
+          onClick={(event) => {
+            if (event.target === event.currentTarget) {
+              setPendingParsonsHandoff(null);
+            }
+          }}
+        >
+          <div
+            class="oide-modal"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="oide-parsons-handoff-title"
+            aria-describedby="oide-parsons-handoff-desc"
+          >
+            <h2 id="oide-parsons-handoff-title" style={{ margin: 0, fontSize: "1.05rem" }}>
+              Parsons-Lösung in freie Java-Werkstatt übernehmen?
+            </h2>
+            <p
+              id="oide-parsons-handoff-desc"
+              style={{ margin: 0, fontSize: "0.92rem", color: "var(--oide-fg-muted)" }}
+            >
+              In deiner freien Java-Werkstatt liegt bereits ein eigener Entwurf
+              {pendingParsonsHandoff.hasCollision
+                ? " (inklusive einer Datei „QueueZaehler.java“)"
+                : ""}
+              . Deine geöffnete Kursaufgabe bleibt in jedem Fall unverändert.
+            </p>
+            <div class="oide-modal-actions">
+              <button
+                ref={parsonsCancelRef}
+                type="button"
+                class="oide-btn"
+                onClick={() => setPendingParsonsHandoff(null)}
+              >
+                Abbrechen
+              </button>
+              <button
+                type="button"
+                class="oide-btn"
+                onClick={() =>
+                  executeParsonsHandoff(pendingParsonsHandoff.code, "add_file")
+                }
+              >
+                Als neue Datei hinzufügen
+              </button>
+              <button
+                type="button"
+                class="oide-btn oide-btn--primary"
+                onClick={() =>
+                  executeParsonsHandoff(pendingParsonsHandoff.code, "replace")
+                }
+              >
+                Freien Entwurf ersetzen
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       <CodeSymbolBar
         keyboardInsetPx={viewport.keyboardInsetPx}
@@ -4406,7 +5279,9 @@ function IdeApp() {
   );
 }
 
-const root = document.getElementById("app");
-if (root !== null) {
-  render(<IdeApp />, root);
+if (typeof document !== "undefined") {
+  const root = document.getElementById("app");
+  if (root !== null) {
+    render(<IdeApp />, root);
+  }
 }

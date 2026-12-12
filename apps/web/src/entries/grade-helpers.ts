@@ -102,6 +102,8 @@ export interface GradeDiagnosticItem {
 }
 
 export type GradeErrorCode =
+  | "save_failed"
+  | "save_conflict"
   | "exam_workspace_frozen"
   | "exam_check_disallowed"
   | "grader_busy"
@@ -118,6 +120,12 @@ export type GradeErrorCode =
   | "network_error"
   | "unknown_error";
 
+export type GradeErrorCategory =
+  | "save_pending"
+  | "infrastructure"
+  | "limit"
+  | "policy";
+
 export interface ParsedGradeSuccess {
   readonly ok: true;
   readonly engine: GradableEngine;
@@ -132,17 +140,264 @@ export interface ParsedGradeSuccess {
   readonly counterexample?: string;
   readonly durationMs: number;
   readonly statusBannerDe: string;
+  readonly nextStepDe: string;
 }
 
 export interface ParsedGradeError {
   readonly ok: false;
   readonly httpStatus: number;
   readonly errorCode: GradeErrorCode;
+  readonly category: GradeErrorCategory;
+  readonly retryable: boolean;
+  readonly badgeDe: string;
   readonly statusBannerDe: string;
+  readonly nextStepDe: string;
   readonly detail?: string;
 }
 
 export type ParsedGradeOutcome = ParsedGradeSuccess | ParsedGradeError;
+
+/**
+ * Computes a deterministic, synchronous fingerprint of all workspace files so the IDE
+ * can bind a grade result to the exact code revision that was graded (#97).
+ */
+export function computeWorkspaceFilesFingerprint(
+  files: ReadonlyArray<{ readonly path: string; readonly content: string }>,
+): string {
+  const sorted = [...files].sort((a, b) =>
+    a.path < b.path ? -1 : a.path > b.path ? 1 : 0,
+  );
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (const file of sorted) {
+    const chunk = `${file.path}\u0000${file.content}\u0001`;
+    for (let i = 0; i < chunk.length; i += 1) {
+      const code = chunk.charCodeAt(i);
+      h1 ^= code;
+      h1 = Math.imul(h1, 0x01000193);
+      h2 ^= code + ((i + 1) & 0xff);
+      h2 = Math.imul(h2, 0x85ebca6b);
+    }
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+/**
+ * Classifies a `GradeErrorCode` into a clear category, badge label, retryability flag,
+ * and concrete German next-step guidance (#115).
+ */
+export function classifyGradeErrorDe(errorCode: GradeErrorCode): {
+  readonly category: GradeErrorCategory;
+  readonly retryable: boolean;
+  readonly badgeDe: string;
+  readonly nextStepDe: string;
+} {
+  switch (errorCode) {
+    case "save_failed":
+      return {
+        category: "save_pending",
+        retryable: true,
+        badgeDe: "Nicht gespeichert",
+        nextStepDe:
+          "Klicke auf „Speichern & erneut prüfen“, sobald die Verbindung steht. Dein Entwurf bleibt im Editor erhalten.",
+      };
+    case "save_conflict":
+      return {
+        category: "save_pending",
+        retryable: true,
+        badgeDe: "Speicherkonflikt",
+        nextStepDe:
+          "Es liegt ein Versionskonflikt vor. Prüfe deinen Stand und speichere erneut, bevor du bewertest.",
+      };
+    case "grader_busy":
+    case "network_error":
+    case "crashed":
+    case "unknown_error":
+      return {
+        category: "infrastructure",
+        retryable: true,
+        badgeDe: "Technikfehler",
+        nextStepDe:
+          "Das ist kein Fehler in deinem Code. Warte einen Moment und klicke dann auf „Erneut prüfen“.",
+      };
+    case "timeout":
+      return {
+        category: "limit",
+        retryable: true,
+        badgeDe: "Zeitlimit",
+        nextStepDe:
+          "Prüfe Schleifen und Rekursion auf fehlende Abbruchbedingungen und starte die Prüfung danach erneut.",
+      };
+    case "oom":
+      return {
+        category: "limit",
+        retryable: true,
+        badgeDe: "Speicherlimit",
+        nextStepDe:
+          "Reduziere sehr große Arrays, Listen oder tiefe Rekursion und prüfe erneut.",
+      };
+    case "output_limit":
+      return {
+        category: "limit",
+        retryable: true,
+        badgeDe: "Ausgabelimit",
+        nextStepDe:
+          "Entferne übermäßige Konsolenausgaben (z. B. in Schleifen) und prüfe erneut.",
+      };
+    case "grade_payload_too_large":
+      return {
+        category: "limit",
+        retryable: false,
+        badgeDe: "Abgabe zu groß",
+        nextStepDe:
+          "Entferne nicht benötigte große Dateien oder Datenblöcke aus dem Arbeitsbereich.",
+      };
+    case "rate_limited":
+      return {
+        category: "limit",
+        retryable: true,
+        badgeDe: "Kurz warten",
+        nextStepDe:
+          "Warte einige Sekunden und klicke dann erneut auf „Prüfen“.",
+      };
+    case "exam_workspace_frozen":
+      return {
+        category: "policy",
+        retryable: false,
+        badgeDe: "Eingefroren",
+        nextStepDe:
+          "Dieser Klausurstand ist bereits abgeschlossen und kann nicht mehr geändert oder geprüft werden.",
+      };
+    case "exam_check_disallowed":
+      return {
+        category: "policy",
+        retryable: false,
+        badgeDe: "Deaktiviert",
+        nextStepDe:
+          "Teste dein Programm stattdessen direkt mit „Ausführen“ und eigenen Eingaben.",
+      };
+    case "unauthorized":
+      return {
+        category: "policy",
+        retryable: false,
+        badgeDe: "Anmeldung nötig",
+        nextStepDe:
+          "Melde dich zuerst mit deinem Schulkonto an, um Lösungen automatisch zu prüfen.",
+      };
+    case "unsupported_engine":
+      return {
+        category: "policy",
+        retryable: false,
+        badgeDe: "Nicht verfügbar",
+        nextStepDe:
+          "Nutze die direkte Vorschau bzw. Ausführung in dieser Werkstatt.",
+      };
+    case "validation_error":
+    case "invalid_request":
+      return {
+        category: "policy",
+        retryable: false,
+        badgeDe: "Hinweis",
+        nextStepDe:
+          "Prüfe, ob die erwartete Hauptdatei vorhanden und nicht leer ist.",
+      };
+  }
+}
+
+/**
+ * Creates a structured `ParsedGradeError` when pre-grade authoritative save fails (#97).
+ */
+export function createSavePendingGradeError(options: {
+  readonly conflict?: boolean;
+  readonly frozen?: boolean;
+  readonly detail?: string;
+}): ParsedGradeError {
+  if (options.frozen === true) {
+    const meta = classifyGradeErrorDe("exam_workspace_frozen");
+    return {
+      ok: false,
+      httpStatus: 423,
+      errorCode: "exam_workspace_frozen",
+      ...meta,
+      statusBannerDe:
+        "Änderung noch nicht gespeichert — der Klausur-Arbeitsbereich ist eingefroren.",
+      ...(options.detail !== undefined ? { detail: options.detail } : {}),
+    };
+  }
+  if (options.conflict === true) {
+    const meta = classifyGradeErrorDe("save_conflict");
+    return {
+      ok: false,
+      httpStatus: 409,
+      errorCode: "save_conflict",
+      ...meta,
+      statusBannerDe:
+        "Änderung noch nicht gespeichert (Versionskonflikt) — Prüfung wurde nicht gestartet.",
+      ...(options.detail !== undefined ? { detail: options.detail } : {}),
+    };
+  }
+  const meta = classifyGradeErrorDe("save_failed");
+  return {
+    ok: false,
+    httpStatus: 0,
+    errorCode: "save_failed",
+    ...meta,
+    statusBannerDe:
+      "Änderung noch nicht gespeichert — Prüfung wurde nicht gegen einen alten Stand gestartet.",
+    ...(options.detail !== undefined ? { detail: options.detail } : {}),
+  };
+}
+
+/**
+ * Builds a concise, actionable German next-learning-step hint for a valid grade result (#115).
+ * Strictly avoids leaking hidden test names or offering disallowed aids during exams.
+ */
+export function buildGradeNextStepDe(
+  result: Pick<
+    ParsedGradeSuccess,
+    "passed" | "tests" | "diagnostics" | "counterexample"
+  >,
+  options: { readonly examMode?: boolean } = {},
+): string {
+  const examMode = options.examMode === true;
+  if (result.passed) {
+    return examMode
+      ? "Alle freigegebenen Prüfungen sind erfüllt. Prüfe deine Lösung abschließend anhand der Aufgabenstellung."
+      : "Alle Tests sind erfüllt — du kannst deine Lösung weiter verfeinern oder die nächste Aufgabe öffnen.";
+  }
+
+  const firstErrorDiag =
+    result.diagnostics.find((d) => d.severity === "error") ??
+    result.diagnostics[0];
+  if (firstErrorDiag !== undefined) {
+    const location =
+      firstErrorDiag.file !== undefined && firstErrorDiag.line !== undefined
+        ? `${firstErrorDiag.file} (Zeile ${firstErrorDiag.line})`
+        : firstErrorDiag.line !== undefined
+          ? `Zeile ${firstErrorDiag.line}`
+          : firstErrorDiag.file !== undefined
+            ? firstErrorDiag.file
+            : null;
+    return location !== null
+      ? `Nächster Schritt: Behebe zuerst den Fehler in ${location} und prüfe erneut.`
+      : "Nächster Schritt: Behebe zuerst die angezeigte Fehlermeldung im Programm und prüfe erneut.";
+  }
+
+  const firstFailedPublicTest = result.tests.find(
+    (t) => !t.hidden && !t.passed,
+  );
+  if (firstFailedPublicTest !== undefined) {
+    return `Nächster Schritt: Prüfe den fehlgeschlagenen Test „${firstFailedPublicTest.name}“ und vergleiche Ausgabe und Erwartung.`;
+  }
+
+  if (result.counterexample !== undefined) {
+    return `Nächster Schritt: Teste dein Programm mit dem Gegenbeispiel „${result.counterexample}“.`;
+  }
+
+  return examMode
+    ? "Nächster Schritt: Mindestens eine Anforderung ist noch nicht erfüllt. Prüfe Randfälle anhand der Aufgabenstellung."
+    : "Nächster Schritt: Prüfe Randfälle anhand der Aufgabenstellung oder nutze die ruhige Live-Hilfe.";
+}
 
 /**
  * Formats a single test row label in German.
@@ -459,10 +714,12 @@ export function parseGradeHttpResponse(
         ? obj["message"]
         : undefined;
     const formatted = formatGradeErrorBannerDe(httpStatus, rawCode);
+    const meta = classifyGradeErrorDe(formatted.errorCode);
     return {
       ok: false,
       httpStatus,
       errorCode: formatted.errorCode,
+      ...meta,
       statusBannerDe: formatted.statusBannerDe,
       ...(detail !== undefined ? { detail } : {}),
     };
@@ -470,10 +727,12 @@ export function parseGradeHttpResponse(
 
   if (obj === null) {
     const formatted = formatGradeErrorBannerDe(500);
+    const meta = classifyGradeErrorDe(formatted.errorCode);
     return {
       ok: false,
       httpStatus: 500,
       errorCode: formatted.errorCode,
+      ...meta,
       statusBannerDe: "Ungültige Antwort vom Prüfserver erhalten.",
     };
   }
@@ -494,10 +753,12 @@ export function parseGradeHttpResponse(
           ? obj["summary"]
           : undefined;
     const formatted = formatWorkerAbortBannerDe(rawWorkerCode);
+    const meta = classifyGradeErrorDe(formatted.errorCode);
     return {
       ok: false,
       httpStatus,
       errorCode: formatted.errorCode,
+      ...meta,
       statusBannerDe: formatted.statusBannerDe,
       ...(detail !== undefined ? { detail } : {}),
     };
@@ -546,6 +807,13 @@ export function parseGradeHttpResponse(
       ? obj["counterexample"]
       : undefined;
 
+  const nextStepDe = buildGradeNextStepDe({
+    passed,
+    tests,
+    diagnostics,
+    ...(counterexample !== undefined ? { counterexample } : {}),
+  });
+
   return {
     ok: true,
     engine,
@@ -565,5 +833,6 @@ export function parseGradeHttpResponse(
       totalTests,
       durationMs,
     ),
+    nextStepDe,
   };
 }
