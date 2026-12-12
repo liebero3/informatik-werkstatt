@@ -295,7 +295,7 @@ export function registerPreviewStaticRoutes(
       {
         config: {
           policy: {
-            zones: ["ide", "embed"],
+            zones: ["embed"],
             auth: "public",
           },
         },
@@ -309,7 +309,7 @@ export function registerPreviewStaticRoutes(
     {
       config: {
         policy: {
-          zones: ["ide", "embed"],
+          zones: ["embed"],
           auth: "public",
         },
       },
@@ -338,7 +338,7 @@ export function registerPreviewStaticRoutes(
       {
         config: {
           policy: {
-            zones: ["ide", "sandbox"],
+            zones: ["sandbox"],
             auth: "public",
           },
         },

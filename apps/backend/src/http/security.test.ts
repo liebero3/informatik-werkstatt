@@ -1,9 +1,10 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createApp, type BackendApp } from "../app.js";
 import { loadConfigFromEnv, type BackendConfig } from "../config.js";
+import { registerPreviewStaticRoutes } from "../dev/preview-server.js";
 import { RoutePolicyBootError } from "./security.js";
 
 function makeTempConfig(
@@ -228,4 +229,237 @@ describe("ZoneFirewall, RoutePolicy Boot-Assertion & Security Headers", () => {
     expect(readyDuringDrain.json()).toEqual({ status: "draining" });
     await shutdownPromise;
   });
+
+  it("preserves strict hostname isolation in production (devAuthEnabled: false) for /api/v2/embed/sql/execute and embed/sandbox routes", async () => {
+    const { config, dir } = makeTempConfig({ devAuthEnabled: false });
+    cleanupDirs.push(dir);
+
+    const staticDir = path.join(dir, "web-dist");
+    mkdirSync(staticDir, { recursive: true });
+    writeFileSync(path.join(staticDir, "ide.html"), "<!doctype html><title>IDE</title>");
+    writeFileSync(path.join(staticDir, "control.html"), "<!doctype html><title>CONTROL</title>");
+    writeFileSync(path.join(staticDir, "embed.html"), "<!doctype html><title>EMBED</title>");
+    writeFileSync(path.join(staticDir, "sandbox.html"), "<!doctype html><title>SANDBOX</title>");
+    writeFileSync(path.join(staticDir, "loader.js"), "console.log('loader');");
+
+    const backend = createApp(config, {
+      registerExtraRoutes: (app) => {
+        registerPreviewStaticRoutes(app, staticDir);
+      },
+    });
+    openApps.push(backend);
+    await backend.app.ready();
+
+    // Production: POST /api/v2/embed/sql/execute on ideHost MUST return 404.
+    const embedSqlOnIde = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/embed/sql/execute",
+      headers: { host: "ide.test.local" },
+      payload: { sql: "SELECT 1 AS answer" },
+    });
+    expect(embedSqlOnIde.statusCode).toBe(404);
+
+    // Production: Zone 3/4 static routes on ideHost MUST return 404.
+    for (const url of ["/e/sql", "/loader.js", "/sandbox.html"]) {
+      const res = await backend.app.inject({
+        method: "GET",
+        url,
+        headers: { host: "ide.test.local" },
+      });
+      expect(res.statusCode, `GET ${url} on ideHost must be 404 in prod`).toBe(404);
+    }
+
+    // Production: Zone 3 embedHost still serves /api/v2/embed/sql/execute with 0 Set-Cookie.
+    const embedSqlOnEmbed = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/embed/sql/execute",
+      headers: { host: "embed.test.local" },
+      payload: { sql: "SELECT 1 AS answer" },
+    });
+    expect(embedSqlOnEmbed.statusCode).toBe(200);
+    expect(embedSqlOnEmbed.headers["set-cookie"]).toBeUndefined();
+  });
+
+  it.each([
+    {
+      label: "distinct embed/sandbox hostnames",
+      embedHost: "embed.local",
+      sandboxHost: "sandbox.local",
+    },
+    {
+      label: "all hostnames equal to Tailscale IP (collision guard)",
+      embedHost: "100.64.0.10",
+      sandboxHost: "100.64.0.10",
+    },
+  ])(
+    "routes all 4 zones cleanly on single-host Dev Preview ($label) with zero Set-Cookie on Z3/Z4",
+    async ({ embedHost, sandboxHost }) => {
+      const origin = "http://100.64.0.10:5580";
+      const { config, dir } = makeTempConfig({
+        devAuthEnabled: true,
+        ideHost: "100.64.0.10",
+        embedHost,
+        sandboxHost,
+        ideOrigin: origin,
+        embedOrigin: origin,
+        lmsOrigins: [origin],
+        embedAncestors: ["'self'", origin],
+      });
+      cleanupDirs.push(dir);
+
+      const staticDir = path.join(dir, "web-dist");
+      mkdirSync(staticDir, { recursive: true });
+      writeFileSync(path.join(staticDir, "ide.html"), "<!doctype html><title>IDE</title>");
+      writeFileSync(path.join(staticDir, "control.html"), "<!doctype html><title>CONTROL</title>");
+      writeFileSync(path.join(staticDir, "embed.html"), "<!doctype html><title>EMBED</title>");
+      writeFileSync(path.join(staticDir, "sandbox.html"), "<!doctype html><title>SANDBOX</title>");
+      writeFileSync(path.join(staticDir, "loader.js"), "console.log('loader');");
+
+      const violations: Array<{ zone: string; url: string }> = [];
+      const backend = createApp(config, {
+        onZoneCookieViolation: (info) => {
+          violations.push(info);
+        },
+        registerExtraRoutes: (app) => {
+          registerPreviewStaticRoutes(app, staticDir);
+          app.get(
+            "/e/cookie-probe",
+            {
+              config: {
+                policy: {
+                  zones: ["embed"],
+                  auth: "public",
+                },
+              },
+            },
+            async (_req, reply) => {
+              reply.header("Set-Cookie", "leak=1; Path=/");
+              return { ok: true };
+            },
+          );
+          app.get(
+            "/sandbox-cookie-probe",
+            {
+              config: {
+                policy: {
+                  zones: ["sandbox"],
+                  auth: "public",
+                },
+              },
+            },
+            async (_req, reply) => {
+              reply.header("Set-Cookie", "leak=2; Path=/");
+              return { ok: true };
+            },
+          );
+        },
+      });
+      openApps.push(backend);
+      await backend.app.ready();
+
+      const hostHeaders = { host: "100.64.0.10:5580" };
+
+      // Zone 1 (ide): GET /app
+      const appRes = await backend.app.inject({
+        method: "GET",
+        url: "/app",
+        headers: hostHeaders,
+      });
+      expect(appRes.statusCode).toBe(200);
+      expect(appRes.body).toContain("<title>IDE</title>");
+      const appCsp = String(appRes.headers["content-security-policy"] ?? "");
+      expect(appCsp).not.toContain("unsafe-eval");
+      expect(appCsp).toContain(`frame-ancestors 'self' ${origin}`);
+      expect(appRes.headers["cross-origin-opener-policy"]).toBeUndefined();
+      expect(appRes.headers["cross-origin-embedder-policy"]).toBeUndefined();
+
+      // Zone 2 (control): GET /cockpit
+      const cockpitRes = await backend.app.inject({
+        method: "GET",
+        url: "/cockpit",
+        headers: hostHeaders,
+      });
+      expect(cockpitRes.statusCode).toBe(200);
+      expect(cockpitRes.body).toContain("<title>CONTROL</title>");
+      const cockpitCsp = String(cockpitRes.headers["content-security-policy"] ?? "");
+      expect(cockpitCsp).toContain("frame-ancestors 'none'");
+      expect(cockpitCsp).not.toContain("unsafe-eval");
+
+      // Zone 3 (embed): GET /e/sql
+      const embedPageRes = await backend.app.inject({
+        method: "GET",
+        url: "/e/sql",
+        headers: hostHeaders,
+      });
+      expect(embedPageRes.statusCode).toBe(200);
+      expect(embedPageRes.body).toContain("<title>EMBED</title>");
+      expect(embedPageRes.headers["set-cookie"]).toBeUndefined();
+      const embedPageCsp = String(embedPageRes.headers["content-security-policy"] ?? "");
+      expect(embedPageCsp).toContain(`frame-ancestors 'self' ${origin}`);
+      expect(embedPageCsp).not.toContain("unsafe-eval");
+      expect(embedPageRes.headers["cross-origin-opener-policy"]).toBeUndefined();
+      expect(embedPageRes.headers["cross-origin-embedder-policy"]).toBeUndefined();
+
+      // Zone 3 (embed): POST /api/v2/embed/sql/execute
+      const embedSqlRes = await backend.app.inject({
+        method: "POST",
+        url: "/api/v2/embed/sql/execute",
+        headers: hostHeaders,
+        payload: { sql: "SELECT 1 AS answer" },
+      });
+      expect(embedSqlRes.statusCode).toBe(200);
+      expect(embedSqlRes.headers["set-cookie"]).toBeUndefined();
+      const embedSqlCsp = String(embedSqlRes.headers["content-security-policy"] ?? "");
+      expect(embedSqlCsp).toContain(`frame-ancestors 'self' ${origin}`);
+
+      // Zone 3 (embed): GET /loader.js
+      const loaderRes = await backend.app.inject({
+        method: "GET",
+        url: "/loader.js",
+        headers: hostHeaders,
+      });
+      expect(loaderRes.statusCode).toBe(200);
+      expect(loaderRes.headers["set-cookie"]).toBeUndefined();
+      expect(loaderRes.headers["content-type"]).toContain("application/javascript");
+      const loaderCsp = String(loaderRes.headers["content-security-policy"] ?? "");
+      expect(loaderCsp).toContain(`frame-ancestors 'self' ${origin}`);
+
+      // Zone 4 (sandbox): GET /sandbox.html
+      const sandboxRes = await backend.app.inject({
+        method: "GET",
+        url: "/sandbox.html",
+        headers: hostHeaders,
+      });
+      expect(sandboxRes.statusCode).toBe(200);
+      expect(sandboxRes.body).toContain("<title>SANDBOX</title>");
+      expect(sandboxRes.headers["set-cookie"]).toBeUndefined();
+      const sandboxCsp = String(sandboxRes.headers["content-security-policy"] ?? "");
+      expect(sandboxCsp).toContain(`frame-ancestors 'self' ${origin}`);
+      expect(sandboxCsp).not.toContain("unsafe-eval");
+      expect(sandboxRes.headers["cross-origin-opener-policy"]).toBeUndefined();
+      expect(sandboxRes.headers["cross-origin-embedder-policy"]).toBeUndefined();
+
+      // Verify Zone 3/4 hard cookie ban still strips Set-Cookie on single-host dev preview.
+      const embedCookieRes = await backend.app.inject({
+        method: "GET",
+        url: "/e/cookie-probe",
+        headers: hostHeaders,
+      });
+      expect(embedCookieRes.statusCode).toBe(200);
+      expect(embedCookieRes.headers["set-cookie"]).toBeUndefined();
+
+      const sandboxCookieRes = await backend.app.inject({
+        method: "GET",
+        url: "/sandbox-cookie-probe",
+        headers: hostHeaders,
+      });
+      expect(sandboxCookieRes.statusCode).toBe(200);
+      expect(sandboxCookieRes.headers["set-cookie"]).toBeUndefined();
+
+      expect(violations).toEqual([
+        { zone: "embed", url: "/e/cookie-probe" },
+        { zone: "sandbox", url: "/sandbox-cookie-probe" },
+      ]);
+    },
+  );
 });

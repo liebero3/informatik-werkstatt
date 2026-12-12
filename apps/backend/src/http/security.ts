@@ -184,6 +184,22 @@ function isControlPath(urlPath: string): boolean {
   );
 }
 
+function isEmbedPath(urlPath: string): boolean {
+  const pathOnly = urlPath.split("?")[0] ?? urlPath;
+  return (
+    pathOnly === "/e" ||
+    pathOnly.startsWith("/e/") ||
+    pathOnly === "/loader.js" ||
+    pathOnly === "/api/v2/embed" ||
+    pathOnly.startsWith("/api/v2/embed/")
+  );
+}
+
+function isSandboxPath(urlPath: string): boolean {
+  const pathOnly = urlPath.split("?")[0] ?? urlPath;
+  return pathOnly === "/sandbox" || pathOnly === "/sandbox.html";
+}
+
 export function resolveRequestZone(
   request: FastifyRequest,
   config: BackendConfig,
@@ -202,10 +218,19 @@ export function resolveRequestZone(
     }
   }
 
-  if (hostname === config.embedHost) {
+  // In production (devAuthEnabled === false), enforce 100% strict hostname isolation.
+  // In single-host dev mode, guard against embedHost/sandboxHost colliding with ideHost
+  // so /app and other IDE routes are not swallowed into Zone 3/4.
+  if (
+    hostname === config.embedHost &&
+    (!config.devAuthEnabled || config.embedHost !== config.ideHost)
+  ) {
     return "embed";
   }
-  if (hostname === config.sandboxHost) {
+  if (
+    hostname === config.sandboxHost &&
+    (!config.devAuthEnabled || config.sandboxHost !== config.ideHost)
+  ) {
     return "sandbox";
   }
 
@@ -215,6 +240,30 @@ export function resolveRequestZone(
     (isLocalhost(config.ideHost) && isLocalhost(hostname));
 
   if (matchesIdeHost) {
+    // Dev-only single-host path/policy fallback for Zone 3 (embed) and Zone 4 (sandbox).
+    // Preserves strict cookieless enforcement and zone-specific CSP on Z3/Z4.
+    if (config.devAuthEnabled) {
+      const policyEmbedOnly =
+        policy !== undefined &&
+        policy.zones.includes("embed") &&
+        !policy.zones.includes("ide") &&
+        !policy.zones.includes("control") &&
+        !policy.zones.includes("sandbox");
+      if (policyEmbedOnly || isEmbedPath(request.url)) {
+        return "embed";
+      }
+
+      const policySandboxOnly =
+        policy !== undefined &&
+        policy.zones.includes("sandbox") &&
+        !policy.zones.includes("ide") &&
+        !policy.zones.includes("control") &&
+        !policy.zones.includes("embed");
+      if (policySandboxOnly || isSandboxPath(request.url)) {
+        return "sandbox";
+      }
+    }
+
     const policyControlOnly =
       policy !== undefined &&
       policy.zones.includes("control") &&
@@ -243,11 +292,27 @@ export function buildCspHeader(zone: ZoneId, config: BackendConfig): string {
     }
     case "embed": {
       const ancestors = config.embedAncestors.filter((o) => o.length > 0);
-      frameAncestors = ancestors.length > 0 ? ancestors.join(" ") : "'self'";
+      if (config.devAuthEnabled) {
+        const devAncestors = Array.from(new Set(["'self'", ...ancestors]));
+        frameAncestors = devAncestors.join(" ");
+      } else {
+        frameAncestors = ancestors.length > 0 ? ancestors.join(" ") : "'self'";
+      }
       break;
     }
     case "sandbox": {
-      frameAncestors = `${config.ideOrigin} ${config.embedOrigin}`;
+      if (config.devAuthEnabled) {
+        const devAncestors = Array.from(
+          new Set(
+            ["'self'", config.ideOrigin, config.embedOrigin].filter(
+              (o) => o.length > 0,
+            ),
+          ),
+        );
+        frameAncestors = devAncestors.join(" ");
+      } else {
+        frameAncestors = `${config.ideOrigin} ${config.embedOrigin}`;
+      }
       break;
     }
   }
