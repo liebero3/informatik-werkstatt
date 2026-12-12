@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ThemeId } from "@oide/contracts";
-import { CloseIcon, PlayIcon } from "@oide/ui";
+import {
+  CloseIcon,
+  CodeEditorCm6,
+  formatRunTooltipDe,
+  isRunShortcutEvent,
+  PlayIcon,
+  resolveEditorLanguage,
+  RUN_SHORTCUT_ARIA,
+  type CodeEditorApi,
+} from "@oide/ui";
 import {
   MAX_WEB_FILES,
   createSandboxHandshakeConfig,
@@ -19,7 +28,10 @@ export interface WebWorkspaceViewProps {
   /** Optional Zone-4 sandbox bootstrap URL or relative path. @default "/sandbox.html" */
   readonly sandboxUrl?: string;
   readonly onChange?: (nextSource: string) => void;
+  readonly onEditorReady?: (api: CodeEditorApi) => void;
 }
+
+const SANDBOX_HANDSHAKE_TIMEOUT_MS = 4000;
 
 type ViewportPreset = "desktop" | "ipad" | "mobile";
 
@@ -36,9 +48,11 @@ const VIEWPORT_WIDTHS: Readonly<Record<ViewportPreset, string>> = {
  */
 export function WebWorkspaceView({
   source,
+  theme = "light",
   readOnly = false,
   sandboxUrl = "/sandbox.html",
   onChange,
+  onEditorReady,
 }: WebWorkspaceViewProps) {
   const parsed = useMemo(() => {
     try {
@@ -59,7 +73,9 @@ export function WebWorkspaceView({
   const [newFileName, setNewFileName] = useState<string>("");
   const [fileError, setFileError] = useState<string | null>(null);
   const [viewportPreset, setViewportPreset] = useState<ViewportPreset>("desktop");
-  const [sandboxStatus, setSandboxStatus] = useState<"connecting" | "ready">("connecting");
+  const [sandboxStatus, setSandboxStatus] = useState<"connecting" | "ready" | "timeout">(
+    "connecting",
+  );
   const [reloadCounter, setReloadCounter] = useState<number>(0);
 
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
@@ -86,12 +102,21 @@ export function WebWorkspaceView({
   useEffect(() => {
     setSandboxStatus("connecting");
     lastRenderedDocRef.current = null;
+    let settled = false;
+
+    const timeoutHandle = setTimeout(() => {
+      if (!settled) {
+        setSandboxStatus("timeout");
+      }
+    }, SANDBOX_HANDSHAKE_TIMEOUT_MS);
 
     const onMessage = (event: MessageEvent<unknown>): void => {
       const iframeWin = iframeRef.current?.contentWindow ?? null;
       if (!handshake.acceptReadyEvent(event, iframeWin)) {
         return;
       }
+      settled = true;
+      clearTimeout(timeoutHandle);
       // One-shot teardown matching `sandbox.ts`: remove window listener immediately after valid ready
       window.removeEventListener("message", onMessage);
 
@@ -113,6 +138,8 @@ export function WebWorkspaceView({
 
     window.addEventListener("message", onMessage);
     return () => {
+      settled = true;
+      clearTimeout(timeoutHandle);
       window.removeEventListener("message", onMessage);
       if (portRef.current !== null) {
         portRef.current.close();
@@ -235,8 +262,24 @@ export function WebWorkspaceView({
     [commitDoc],
   );
 
+  const runTooltip = useMemo(() => formatRunTooltipDe("Ausführen"), []);
+  const handleRunPreview = useCallback(() => {
+    sendRenderToSandbox(docRef.current);
+  }, [sendRenderToSandbox]);
+
+  const activeLanguage = useMemo(
+    () => resolveEditorLanguage({ filePath: effectiveActiveFile.path }),
+    [effectiveActiveFile.path],
+  );
+
   return (
     <div
+      onKeyDown={(e) => {
+        if (isRunShortcutEvent(e)) {
+          e.preventDefault();
+          handleRunPreview();
+        }
+      }}
       style={{
         display: "grid",
         gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 300px), 1fr))",
@@ -402,28 +445,31 @@ export function WebWorkspaceView({
           </div>
         </div>
 
-        {/* Source Editor */}
-        <textarea
-          aria-label={`Quelltext von ${effectiveActiveFile.path}`}
-          class="oide-code"
-          spellcheck={false}
-          readOnly={readOnly}
-          value={effectiveActiveFile.content}
-          onInput={(e) => handleEditContent(e.currentTarget.value)}
+        {/* Source Editor (CodeMirror 6 with dynamic HTML / CSS / JS syntax highlighting) */}
+        <div
           style={{
             flex: "1 1 auto",
-            width: "100%",
-            resize: "none",
-            border: 0,
-            padding: "12px",
-            background: "var(--oide-editor-bg)",
-            color: "var(--oide-fg)",
-            fontSize: "13px",
-            lineHeight: 1.5,
-            outline: "none",
-            boxSizing: "border-box",
+            minHeight: 0,
+            minWidth: 0,
+            maxWidth: "100%",
+            overflow: "hidden",
+            display: "flex",
+            flexDirection: "column",
           }}
-        />
+        >
+          <CodeEditorCm6
+            key={effectiveActiveFile.path}
+            value={effectiveActiveFile.content}
+            theme={theme}
+            language={activeLanguage}
+            filePath={effectiveActiveFile.path}
+            readOnly={readOnly}
+            ariaLabel={`Quelltext von ${effectiveActiveFile.path}`}
+            onChange={handleEditContent}
+            onRunShortcut={handleRunPreview}
+            {...(onEditorReady !== undefined ? { onEditorReady } : {})}
+          />
+        </div>
       </div>
 
       {/* Right Pane: Zone-4 Opaque-Origin Sandbox Preview */}
@@ -456,7 +502,9 @@ export function WebWorkspaceView({
           <button
             type="button"
             class="oide-btn oide-btn--compact oide-btn--primary"
-            onClick={() => sendRenderToSandbox(doc)}
+            title={runTooltip}
+            aria-keyshortcuts={RUN_SHORTCUT_ARIA}
+            onClick={handleRunPreview}
           >
             <PlayIcon size={13} />
             <span>Ausführen</span>
@@ -493,12 +541,30 @@ export function WebWorkspaceView({
             style={{
               marginLeft: "auto",
               fontSize: "12px",
-              color: "var(--oide-fg-muted)",
+              color: sandboxStatus === "timeout" ? "var(--oide-warning)" : "var(--oide-fg-muted)",
               whiteSpace: "nowrap",
               flexShrink: 0,
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "6px",
             }}
           >
-            {sandboxStatus === "ready" ? "Sandbox bereit" : "Verbinde…"}
+            {sandboxStatus === "ready" ? (
+              "Sandbox bereit"
+            ) : sandboxStatus === "timeout" ? (
+              <>
+                <span>Sandbox antwortet nicht</span>
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--compact"
+                  onClick={() => setReloadCounter((c) => c + 1)}
+                >
+                  Erneut verbinden
+                </button>
+              </>
+            ) : (
+              "Verbinde…"
+            )}
           </span>
         </div>
 

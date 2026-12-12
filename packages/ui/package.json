@@ -37,8 +37,18 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@codemirror/autocomplete": "catalog:",
+    "@codemirror/commands": "catalog:",
+    "@codemirror/lang-css": "catalog:",
+    "@codemirror/lang-html": "catalog:",
+    "@codemirror/lang-java": "catalog:",
+    "@codemirror/lang-javascript": "catalog:",
+    "@codemirror/lang-python": "catalog:",
+    "@codemirror/lang-sql": "catalog:",
+    "@codemirror/language": "catalog:",
     "@codemirror/state": "catalog:",
     "@codemirror/view": "catalog:",
+    "@lezer/highlight": "catalog:",
     "@oide/client-core": "workspace:*",
     "@oide/contracts": "workspace:*",
     "@preact/signals": "catalog:",

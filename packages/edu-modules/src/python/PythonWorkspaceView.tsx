@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "preact/hooks";
+import { useCallback, useMemo, useRef, useState } from "preact/hooks";
 import type { ThemeId } from "@oide/contracts";
 import type { CommandBatchPacket, SourceAnchor } from "@oide/contracts/stage-protocol";
 import {
@@ -14,6 +14,7 @@ import {
   StepForwardIcon,
   TerminalIcon,
   type CodeEditorApi,
+  type EditorDiagnostic,
 } from "@oide/ui";
 import { StageViewport } from "../stage/StageViewport.js";
 import {
@@ -135,6 +136,26 @@ export function PythonWorkspaceView({
   const [traceIndex, setTraceIndex] = useState<number>(-1);
   const [finalLocals, setFinalLocals] = useState<Readonly<Record<string, string>>>({});
   const [selectedAnchor, setSelectedAnchor] = useState<SourceAnchor | null>(null);
+  const editorApiRef = useRef<CodeEditorApi | null>(null);
+  const handleEditorReady = useCallback(
+    (api: CodeEditorApi) => {
+      editorApiRef.current = api;
+      onEditorReady?.(api);
+    },
+    [onEditorReady],
+  );
+
+  const editorDiagnostics = useMemo<readonly EditorDiagnostic[]>(
+    () =>
+      diagnostics.map((d, idx) => ({
+        id: `py-${d.line}-${d.col}-${idx}`,
+        severity: d.severity,
+        message: d.messageDe,
+        line: d.line,
+        column: d.col,
+      })),
+    [diagnostics],
+  );
 
   const optOutActive = useMemo(() => hasPythonOptOut(value), [value]);
 
@@ -327,11 +348,44 @@ export function PythonWorkspaceView({
           }}
         >
           <strong>{exitStatusLabelDe(exitStatus)}:</strong>{" "}
-          {diagnostics.length > 0
-            ? diagnostics
-                .map((d) => `Zeile ${d.line}, Spalte ${d.col}: ${d.messageDe}`)
-                .join(" | ")
-            : "Ausführung wurde abgebrochen."}
+          {diagnostics.length > 0 ? (
+            <ul
+              style={{
+                listStyle: "none",
+                margin: "4px 0 0",
+                padding: 0,
+                display: "flex",
+                flexDirection: "column",
+                gap: "4px",
+              }}
+            >
+              {diagnostics.map((d, idx) => (
+                <li key={`py-diag-${d.line}-${d.col}-${idx}`}>
+                  <button
+                    type="button"
+                    onClick={() => editorApiRef.current?.jumpToPosition(d.line, d.col)}
+                    style={{
+                      display: "block",
+                      width: "100%",
+                      textAlign: "left",
+                      padding: "2px 4px",
+                      border: "none",
+                      borderRadius: "4px",
+                      background: "transparent",
+                      color: "inherit",
+                      cursor: "pointer",
+                      textDecoration: "underline",
+                      textUnderlineOffset: "2px",
+                    }}
+                  >
+                    Zeile {d.line}, Spalte {d.col}: {d.messageDe}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            "Ausführung wurde abgebrochen."
+          )}
         </div>
       ) : null}
 
@@ -436,10 +490,12 @@ export function PythonWorkspaceView({
           <CodeEditorCm6
             value={value}
             theme={theme}
+            language="python"
             readOnly={readOnly}
+            diagnostics={editorDiagnostics}
             onRunShortcut={handleRunFast}
             onChange={(next) => onChange?.(next)}
-            {...(onEditorReady !== undefined ? { onEditorReady } : {})}
+            onEditorReady={handleEditorReady}
           />
         </div>
 
@@ -537,7 +593,10 @@ export function PythonWorkspaceView({
                 packets={stagePackets}
                 showDemoPicker={false}
                 {...(activeFrame !== null ? { seekSeq: activeFrame.stageSeq } : {})}
-                onSelectSourceAnchor={(anchor) => setSelectedAnchor(anchor)}
+                onSelectSourceAnchor={(anchor) => {
+                  setSelectedAnchor(anchor);
+                  editorApiRef.current?.jumpToPosition(anchor.line, 1);
+                }}
                 ariaLabel="Python werkstatt-Bühne"
               />
             ) : null}

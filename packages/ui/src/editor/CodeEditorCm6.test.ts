@@ -1,11 +1,41 @@
 import { describe, expect, it } from "vitest";
-import { EditorState } from "@codemirror/state";
+import { EditorState, Transaction } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
+import { history, indentLess, indentMore, redo, undo } from "@codemirror/commands";
+import { bracketMatching, matchBrackets } from "@codemirror/language";
 import {
+  buildFontSizeExtension,
+  buildTabSizeExtension,
   darkThemeCompartment,
+  externalSyncAnnotation,
+  fontSizeCompartment,
   isDarkTheme,
+  languageCompartment,
+  lockedRegionsField,
+  lockedRegionsGuard,
   oideEditorTheme,
+  readOnlyCompartment,
+  setTabEscapeArmed,
+  smartQuotesFilter,
+  tabEscapeArmedField,
+  tabSizeCompartment,
+  wordWrapCompartment,
 } from "./CodeEditorCm6.js";
+import { getLanguageExtension } from "./language-extensions.js";
+
+function runCommandOnState(
+  state: EditorState,
+  command: (target: { state: EditorState; dispatch: (tr: Transaction) => void }) => boolean,
+): { state: EditorState; handled: boolean } {
+  let nextState = state;
+  const handled = command({
+    state,
+    dispatch(tr) {
+      nextState = tr.state;
+    },
+  });
+  return { state: nextState, handled };
+}
 
 describe("CodeEditorCm6 theme & dark-mode gutter (Issue #43)", () => {
   it("maps all 4 ThemeId values accurately in isDarkTheme", () => {
@@ -62,7 +92,195 @@ describe("CodeEditorCm6 theme & dark-mode gutter (Issue #43)", () => {
     expect(css).toContain("var(--oide-fg)");
     expect(css).toContain("var(--oide-accent-soft)");
     expect(css).toContain(".cm-gutters");
+    expect(css).toContain(".cm-activeLine");
     expect(css).toContain(".cm-activeLineGutter");
+    expect(css).toContain(".cm-focused .cm-matchingBracket");
+    expect(css).toContain(".cm-editor.cm-focused .cm-matchingBracket");
+    expect(css).toContain(".cm-focused .cm-nonmatchingBracket");
+    expect(css).toContain(".cm-editor.cm-focused .cm-nonmatchingBracket");
     expect(css).toContain(".cm-cursor");
+  });
+});
+
+describe("CodeEditorCm6 editing ergonomics & compartments (Issues #45, #46)", () => {
+  it("supports undo and redo while excluding externalSyncAnnotation transactions from history", () => {
+    let state = EditorState.create({
+      doc: "int a = 1;",
+      extensions: [history(), lockedRegionsField, lockedRegionsGuard],
+    });
+
+    // External sync should NOT enter undo history
+    state = state.update({
+      changes: { from: 0, to: state.doc.length, insert: "int a = 2;" },
+      annotations: [
+        externalSyncAnnotation.of(true),
+        Transaction.addToHistory.of(false),
+      ],
+    }).state;
+    expect(state.doc.toString()).toBe("int a = 2;");
+
+    const undoExternal = runCommandOnState(state, undo);
+    expect(undoExternal.handled).toBe(false);
+    expect(undoExternal.state.doc.toString()).toBe("int a = 2;");
+
+    // User edit enters history and can be undone and redone
+    state = state.update({
+      changes: { from: 8, to: 9, insert: "3" },
+      userEvent: "input",
+    }).state;
+    expect(state.doc.toString()).toBe("int a = 3;");
+
+    const undone = runCommandOnState(state, undo);
+    expect(undone.handled).toBe(true);
+    expect(undone.state.doc.toString()).toBe("int a = 2;");
+
+    const redone = runCommandOnState(undone.state, redo);
+    expect(redone.handled).toBe(true);
+    expect(redone.state.doc.toString()).toBe("int a = 3;");
+  });
+
+  it("indents and outdents lines with indentMore / indentLess respecting tabSize", () => {
+    let state = EditorState.create({
+      doc: "x = 1\ny = 2",
+      selection: { anchor: 0, head: 11 },
+      extensions: [tabSizeCompartment.of(buildTabSizeExtension(4))],
+    });
+
+    const indented = runCommandOnState(state, indentMore);
+    expect(indented.handled).toBe(true);
+    expect(indented.state.doc.toString()).toBe("    x = 1\n    y = 2");
+
+    const outdented = runCommandOnState(indented.state, indentLess);
+    expect(outdented.handled).toBe(true);
+    expect(outdented.state.doc.toString()).toBe("x = 1\ny = 2");
+  });
+
+  it("blocks edits and indentation inside locked regions while allowing editable lines", () => {
+    const doc = [
+      "// @oide:locked-start",
+      "public class Main {",
+      "// @oide:locked-end",
+      "int x = 1;",
+    ].join("\n");
+
+    const state = EditorState.create({
+      doc,
+      extensions: [
+        lockedRegionsField,
+        lockedRegionsGuard,
+        tabSizeCompartment.of(buildTabSizeExtension(4)),
+      ],
+    });
+
+    // Attempting to edit line 2 (inside locked region) is blocked
+    const line2 = state.doc.line(2);
+    const blockedState = state.update({
+      changes: { from: line2.from, to: line2.from, insert: "X" },
+      userEvent: "input",
+    }).state;
+    expect(blockedState.doc.toString()).toBe(doc);
+
+    // Editing line 4 (outside locked region) succeeds
+    const line4 = state.doc.line(4);
+    const allowedState = state.update({
+      changes: { from: line4.from, to: line4.from, insert: "    " },
+      userEvent: "input",
+    }).state;
+    expect(allowedState.doc.line(4).text).toBe("    int x = 1;");
+  });
+
+  it("normalizes German smart quotes while preserving userEvent for history", () => {
+    let state = EditorState.create({
+      doc: "",
+      extensions: [history(), smartQuotesFilter],
+    });
+
+    state = state.update({
+      changes: { from: 0, to: 0, insert: "„Hallo“" },
+      userEvent: "input",
+    }).state;
+    expect(state.doc.toString()).toBe('"Hallo"');
+
+    const undone = runCommandOnState(state, undo);
+    expect(undone.handled).toBe(true);
+    expect(undone.state.doc.toString()).toBe("");
+  });
+
+  it("matches bracket pairs in Java code", () => {
+    const state = EditorState.create({
+      doc: "void run() { int a = (1 + 2); }",
+      extensions: [getLanguageExtension("java"), bracketMatching()],
+    });
+    const match = matchBrackets(state, 11, 1);
+    expect(match?.matched).toBe(true);
+    expect(match?.start.from).toBe(11);
+    expect(match?.end?.from).toBe(30);
+  });
+
+  it("tracks WCAG 2.1.2 tab-escape arming and resets on edit or selection change", () => {
+    let state = EditorState.create({
+      doc: "hello",
+      extensions: [tabEscapeArmedField],
+    });
+    expect(state.field(tabEscapeArmedField)).toBe(false);
+
+    state = state.update({ effects: setTabEscapeArmed.of(true) }).state;
+    expect(state.field(tabEscapeArmedField)).toBe(true);
+
+    // Selection change disarms tab-escape
+    state = state.update({ selection: { anchor: 2 } }).state;
+    expect(state.field(tabEscapeArmedField)).toBe(false);
+  });
+
+  it("reconfigures language, readOnly, fontSize, wordWrap, and tabSize via Compartments", () => {
+    let state = EditorState.create({
+      doc: "SELECT 1;",
+      extensions: [
+        languageCompartment.of(getLanguageExtension("sql")),
+        readOnlyCompartment.of(EditorState.readOnly.of(false)),
+        fontSizeCompartment.of(buildFontSizeExtension(undefined)),
+        wordWrapCompartment.of([]),
+        tabSizeCompartment.of(buildTabSizeExtension(2)),
+      ],
+    });
+
+    expect(state.readOnly).toBe(false);
+    expect(state.tabSize).toBe(2);
+
+    const initialStyleModulesCount = state.facet(EditorView.styleModule).length;
+
+    state = state.update({
+      effects: [
+        languageCompartment.reconfigure(getLanguageExtension("python")),
+        readOnlyCompartment.reconfigure(EditorState.readOnly.of(true)),
+        fontSizeCompartment.reconfigure(buildFontSizeExtension(16)),
+        wordWrapCompartment.reconfigure(EditorView.lineWrapping),
+        tabSizeCompartment.reconfigure(buildTabSizeExtension(4)),
+      ],
+    }).state;
+
+    expect(state.readOnly).toBe(true);
+    expect(state.tabSize).toBe(4);
+
+    // fontSizePx overrides --oide-code-size via editorAttributes with zero new StyleModules
+    const editorAttrs = state.facet(EditorView.editorAttributes);
+    const styles = editorAttrs
+      .map((a) => (typeof a === "function" ? undefined : a.style))
+      .filter((s): s is string => typeof s === "string");
+    expect(styles).toContain("--oide-code-size: 16px");
+
+    const afterFirstFontChange = state.facet(EditorView.styleModule).length;
+    state = state.update({
+      effects: fontSizeCompartment.reconfigure(buildFontSizeExtension(20)),
+    }).state;
+    expect(state.facet(EditorView.styleModule).length).toBe(afterFirstFontChange);
+    expect(state.facet(EditorView.styleModule).length).toBeGreaterThanOrEqual(
+      initialStyleModulesCount,
+    );
+    const updatedStyles = state
+      .facet(EditorView.editorAttributes)
+      .map((a) => (typeof a === "function" ? undefined : a.style))
+      .filter((s): s is string => typeof s === "string");
+    expect(updatedStyles).toContain("--oide-code-size: 20px");
   });
 });

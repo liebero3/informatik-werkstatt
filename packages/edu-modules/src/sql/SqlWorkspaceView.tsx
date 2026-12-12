@@ -124,6 +124,14 @@ export function SqlWorkspaceView({
 
   const requestSeqRef = useRef<number>(0);
   const mountedRef = useRef<boolean>(true);
+  const editorApiRef = useRef<CodeEditorApi | null>(null);
+  const handleEditorReady = useCallback(
+    (api: CodeEditorApi) => {
+      editorApiRef.current = api;
+      onEditorReady?.(api);
+    },
+    [onEditorReady],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -279,12 +287,13 @@ export function SqlWorkspaceView({
         <CodeEditorCm6
           value={value}
           theme={theme}
+          language="sql"
           readOnly={readOnly}
           diagnostics={liveDiagnostics}
           ariaLabel="SQL-Editor"
           onRunShortcut={handleRunQuery}
           {...(onChange !== undefined ? { onChange } : {})}
-          {...(onEditorReady !== undefined ? { onEditorReady } : {})}
+          onEditorReady={handleEditorReady}
         />
       </div>
 
@@ -308,17 +317,58 @@ export function SqlWorkspaceView({
             fontSize: "0.82rem",
           }}
         >
-          {liveDiagnostics.map((diag) => (
-            <div key={diag.id}>
-              <strong>
-                [{diag.code}] {diag.severity === "error" ? "Fehler" : "Hinweis"}:
-              </strong>{" "}
-              {diag.messageDe}
-              {diag.hintDe !== undefined ? (
-                <span style={{ color: "var(--oide-fg-muted)" }}> — {diag.hintDe}</span>
-              ) : null}
-            </div>
-          ))}
+          {liveDiagnostics.map((diag) => {
+            const textRange = diag.targetRef.kind === "text_range" ? diag.targetRef : null;
+            if (textRange !== null) {
+              return (
+                <button
+                  key={diag.id}
+                  type="button"
+                  onClick={() =>
+                    editorApiRef.current?.jumpToPosition(
+                      textRange.startLine,
+                      textRange.startCol,
+                      {
+                        endLine: textRange.endLine,
+                        endColumn: textRange.endCol,
+                      },
+                    )
+                  }
+                  style={{
+                    display: "block",
+                    width: "100%",
+                    textAlign: "left",
+                    padding: "2px 4px",
+                    border: "none",
+                    borderRadius: "4px",
+                    background: "transparent",
+                    color: "inherit",
+                    cursor: "pointer",
+                  }}
+                >
+                  <strong>
+                    [{diag.code}] {diag.severity === "error" ? "Fehler" : "Hinweis"} (Zeile{" "}
+                    {textRange.startLine}):
+                  </strong>{" "}
+                  {diag.messageDe}
+                  {diag.hintDe !== undefined ? (
+                    <span style={{ color: "var(--oide-fg-muted)" }}> — {diag.hintDe}</span>
+                  ) : null}
+                </button>
+              );
+            }
+            return (
+              <div key={diag.id}>
+                <strong>
+                  [{diag.code}] {diag.severity === "error" ? "Fehler" : "Hinweis"}:
+                </strong>{" "}
+                {diag.messageDe}
+                {diag.hintDe !== undefined ? (
+                  <span style={{ color: "var(--oide-fg-muted)" }}> — {diag.hintDe}</span>
+                ) : null}
+              </div>
+            );
+          })}
         </div>
       ) : null}
 
