@@ -4,8 +4,11 @@ import { ChangeSet, EditorState } from "@codemirror/state";
 import { ViewPlugin, type EditorView } from "@codemirror/view";
 import {
   buildCollabExtension,
+  collabCompartment,
   lockedRegionsField,
   lockedRegionsGuard,
+  syncAndReconfigureCollab,
+  type CollabSyncViewLike,
 } from "./CodeEditorCm6.js";
 import {
   applySerializedRemoteUpdates,
@@ -368,5 +371,61 @@ describe("CM6 Collab Extension & Remote Cursors", () => {
     expect(onPushUpdates).toHaveBeenCalledTimes(2);
     expect(pushedCounts).toEqual([1, 2]);
     instance.destroy();
+  });
+
+  it("replaces stale doc BEFORE mounting collabCompartment so sendableUpdates is [] on join and resync", () => {
+    let state = EditorState.create({
+      doc: "stale local draft",
+      extensions: [collabCompartment.of([])],
+    });
+    const pendingEmits = ["stale local draft"];
+
+    const fakeView: CollabSyncViewLike = {
+      get state() {
+        return state;
+      },
+      dispatch(spec) {
+        const tr = state.update(spec as Parameters<EditorState["update"]>[0]);
+        state = tr.state;
+      },
+    };
+
+    const onPushUpdates = vi.fn();
+
+    // 1. Join collab with authoritative server content at startVersion 7
+    syncAndReconfigureCollab(fakeView, "authoritative v7", pendingEmits, {
+      enabled: true,
+      sessionKey: "ws1:f1:0",
+      startVersion: 7,
+      clientId: "clientA",
+      role: "driver",
+      onPushUpdates,
+    });
+
+    expect(state.doc.toString()).toBe("authoritative v7");
+    expect(getSyncedVersion(state)).toBe(7);
+    expect(sendableUpdates(state)).toEqual([]);
+    expect(pendingEmits).toEqual([]);
+    expect(onPushUpdates).not.toHaveBeenCalled();
+
+    // 2. Simulate an unconfirmed local edit, then 409/SSE resync to v12 with new content
+    state = state.update({
+      changes: { from: state.doc.length, to: state.doc.length, insert: " local" },
+    }).state;
+    expect(sendableUpdates(state)).toHaveLength(1);
+
+    syncAndReconfigureCollab(fakeView, "authoritative v12", pendingEmits, {
+      enabled: true,
+      sessionKey: "ws1:f1:1",
+      startVersion: 12,
+      clientId: "clientA",
+      role: "driver",
+      onPushUpdates,
+    });
+
+    expect(state.doc.toString()).toBe("authoritative v12");
+    expect(getSyncedVersion(state)).toBe(12);
+    expect(sendableUpdates(state)).toEqual([]);
+    expect(onPushUpdates).not.toHaveBeenCalled();
   });
 });

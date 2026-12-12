@@ -12,6 +12,7 @@ import {
   RUN_SHORTCUT_ARIA,
   type AdaptiveTabItem,
   type CodeEditorApi,
+  type EditorCollabConfig,
   type WorkbenchInspectorTab,
   type WorkbenchSecondarySlotPayload,
   type WorkbenchSecondaryTabFocusRequest,
@@ -45,6 +46,8 @@ export interface SqlWorkspaceViewProps {
   readonly fontSizePx?: number;
   readonly wordWrap?: boolean;
   readonly tabSize?: number;
+  /** Optional realtime pair-programming collaboration config forwarded to CodeEditorCm6. */
+  readonly collab?: EditorCollabConfig;
   readonly initialProfile?: SqlProfile;
   readonly defaultTab?: "result" | "er" | "stepper";
   readonly autoLoadSchema?: boolean;
@@ -125,6 +128,7 @@ export function SqlWorkspaceView({
   fontSizePx,
   wordWrap,
   tabSize,
+  collab,
   initialProfile = "abitur-nrw",
   defaultTab = "result",
   autoLoadSchema = false,
@@ -449,6 +453,7 @@ export function SqlWorkspaceView({
           readOnly={readOnly}
           diagnostics={liveDiagnostics}
           ariaLabel="SQL-Editor"
+          {...(collab !== undefined ? { collab } : {})}
           {...(fontSizePx !== undefined ? { fontSizePx } : {})}
           {...(wordWrap !== undefined ? { wordWrap } : {})}
           {...(tabSize !== undefined ? { tabSize } : {})}

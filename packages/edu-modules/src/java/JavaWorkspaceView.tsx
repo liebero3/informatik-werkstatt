@@ -39,6 +39,7 @@ import {
   TrashIcon,
   type AdaptiveTabItem,
   type CodeEditorApi,
+  type EditorCollabConfig,
   type EditorDiagnostic,
   type WorkbenchInspectorTab,
   type WorkbenchSecondarySlotPayload,
@@ -94,6 +95,8 @@ export interface JavaWorkspaceViewProps {
   readonly fontSizePx?: number;
   readonly wordWrap?: boolean;
   readonly tabSize?: number;
+  /** Optional realtime pair-programming collaboration config forwarded to CodeEditorCm6. */
+  readonly collab?: EditorCollabConfig;
   readonly onChange?: (nextJava: string) => void;
   readonly onEditorReady?: (api: CodeEditorApi) => void;
   /** Optional WorkbenchShell split-slot callback to project Console/Stage/Tests/Debugger into Zone D. */
@@ -319,6 +322,7 @@ export function JavaWorkspaceView({
   fontSizePx,
   wordWrap,
   tabSize,
+  collab,
   onChange,
   onEditorReady,
   onSecondarySlotChange,
@@ -2000,6 +2004,7 @@ export function JavaWorkspaceView({
             readOnly={effectiveReadOnly}
             diagnostics={editorDiagnostics}
             lspProvider={javaLspProvider}
+            {...(collab !== undefined ? { collab } : {})}
             {...(fontSizePx !== undefined ? { fontSizePx } : {})}
             {...(wordWrap !== undefined ? { wordWrap } : {})}
             {...(tabSize !== undefined ? { tabSize } : {})}
@@ -2030,6 +2035,7 @@ export function JavaWorkspaceView({
               readOnly={effectiveReadOnly}
               diagnostics={editorDiagnostics}
               lspProvider={javaLspProvider}
+              {...(collab !== undefined ? { collab } : {})}
               {...(fontSizePx !== undefined ? { fontSizePx } : {})}
               {...(wordWrap !== undefined ? { wordWrap } : {})}
               {...(tabSize !== undefined ? { tabSize } : {})}

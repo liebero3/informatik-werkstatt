@@ -17,6 +17,7 @@ import {
   TerminalIcon,
   type AdaptiveTabItem,
   type CodeEditorApi,
+  type EditorCollabConfig,
   type EditorDiagnostic,
   type WorkbenchInspectorTab,
   type WorkbenchSecondarySlotPayload,
@@ -61,6 +62,8 @@ export interface PythonWorkspaceViewProps {
   readonly fontSizePx?: number;
   readonly wordWrap?: boolean;
   readonly tabSize?: number;
+  /** Optional realtime pair-programming collaboration config forwarded to CodeEditorCm6. */
+  readonly collab?: EditorCollabConfig;
   readonly onChange?: (nextPython: string) => void;
   readonly onEditorReady?: (api: CodeEditorApi) => void;
   /** Optional WorkbenchShell split-slot callback to project Stage/Console/Vars/Time-Travel into Zone D. */
@@ -164,6 +167,7 @@ export function PythonWorkspaceView({
   fontSizePx,
   wordWrap,
   tabSize,
+  collab,
   onChange,
   onEditorReady,
   onSecondarySlotChange,
@@ -1098,6 +1102,7 @@ export function PythonWorkspaceView({
             language="python"
             readOnly={readOnly}
             diagnostics={editorDiagnostics}
+            {...(collab !== undefined ? { collab } : {})}
             {...(fontSizePx !== undefined ? { fontSizePx } : {})}
             {...(wordWrap !== undefined ? { wordWrap } : {})}
             {...(tabSize !== undefined ? { tabSize } : {})}
@@ -1123,6 +1128,7 @@ export function PythonWorkspaceView({
               language="python"
               readOnly={readOnly}
               diagnostics={editorDiagnostics}
+              {...(collab !== undefined ? { collab } : {})}
               {...(fontSizePx !== undefined ? { fontSizePx } : {})}
               {...(wordWrap !== undefined ? { wordWrap } : {})}
               {...(tabSize !== undefined ? { tabSize } : {})}
