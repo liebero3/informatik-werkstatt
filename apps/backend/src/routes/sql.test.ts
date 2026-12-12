@@ -1,0 +1,374 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { createApp, type BackendApp, type CreateAppOverrides } from "../app.js";
+import { loadConfigFromEnv } from "../config.js";
+import { SlidingWindowRateLimiter } from "./sql.js";
+
+function createTestBackend(
+  overrides?: CreateAppOverrides,
+): { readonly backend: BackendApp; readonly dir: string } {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "oide-sql-route-test-"));
+  const config = loadConfigFromEnv({
+    OIDE_DATA_DIR: dir,
+    OIDE_IDE_HOST: "ide.school.test",
+    OIDE_CONTROL_HOST: "control.school.test",
+    OIDE_EMBED_HOST: "embed.school.test",
+    OIDE_SANDBOX_HOST: "sandbox.school.test",
+    OIDE_DEV_AUTH_ENABLED: "true",
+    OIDE_LOG_LEVEL: "silent",
+  });
+  return { backend: createApp(config, overrides), dir };
+}
+
+describe("Isolated SQL Execution Routes (/api/v2/sql/execute & /api/v2/embed/sql/execute)", () => {
+  const cleanupDirs: string[] = [];
+  const openApps: BackendApp[] = [];
+
+  afterEach(async () => {
+    while (openApps.length > 0) {
+      await openApps.pop()!.close();
+    }
+    while (cleanupDirs.length > 0) {
+      rmSync(cleanupDirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  async function loginStudent(backend: BackendApp): Promise<string> {
+    const res = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/auth/dev-login",
+      headers: { host: "ide.school.test" },
+      payload: { username: "q1-student", role: "student" },
+    });
+    expect(res.statusCode).toBe(200);
+    return (res.json() as { accessToken: string }).accessToken;
+  }
+
+  it("executes a Q1 instahub JOIN query in the isolated lockdown worker and returns schema, steps, and result", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const token = await loginStudent(backend);
+    const res = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/sql/execute",
+      headers: {
+        host: "ide.school.test",
+        authorization: `Bearer ${token}`,
+      },
+      payload: {
+        sql: `
+          SELECT u.username, COUNT(l.post_id) AS like_count
+          FROM users u
+          JOIN posts p ON p.user_id = u.id
+          LEFT JOIN likes l ON l.post_id = p.id
+          WHERE u.grade_level = 'Q1'
+          GROUP BY u.username
+          ORDER BY like_count DESC
+        `,
+        profile: "abitur-nrw",
+        dataset: "instahub",
+      },
+    });
+
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      ok: boolean;
+      profileDiagnostics: unknown[];
+      schema: { tables: Array<{ name: string; foreignKeys: unknown[] }> };
+      steps: Array<{ stage: string; rowCount: number }>;
+      result: {
+        columns: string[];
+        rows: Array<Record<string, unknown>>;
+        rowCount: number;
+        truncated: boolean;
+        error?: string;
+      };
+    };
+
+    expect(body.ok).toBe(true);
+    expect(body.profileDiagnostics).toHaveLength(0);
+    expect(body.result.error).toBeUndefined();
+    expect(body.result.columns).toEqual(["username", "like_count"]);
+    expect(body.result.rowCount).toBe(3);
+    expect(body.result.rows[0]?.["username"]).toBe("ada_l");
+    expect(body.result.rows[0]?.["like_count"]).toBe(4);
+
+    // Schema contains all 4 instahub tables with FKs
+    const tableNames = body.schema.tables.map((t) => t.name).sort();
+    expect(tableNames).toEqual(["follows", "likes", "posts", "users"]);
+    const postsTable = body.schema.tables.find((t) => t.name === "posts");
+    expect(postsTable?.foreignKeys.length).toBeGreaterThanOrEqual(1);
+
+    // QueryStepper captured intermediate stages
+    const stages = body.steps.map((s) => s.stage);
+    expect(stages).toEqual(["from_join", "where", "group_by", "select", "order_limit"]);
+  });
+
+  it("blocks hostile SQL (ATTACH DATABASE, VACUUM INTO) and kills infinite recursive CTE without crashing Fastify", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const token = await loginStudent(backend);
+    const headers = {
+      host: "ide.school.test",
+      authorization: `Bearer ${token}`,
+    };
+
+    // 1. ATTACH DATABASE
+    const attachRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/sql/execute",
+      headers,
+      payload: {
+        sql: "ATTACH DATABASE '/tmp/pwn.db' AS pwn;",
+        profile: "abitur-nrw",
+      },
+    });
+    expect(attachRes.statusCode).toBe(200);
+    const attachBody = attachRes.json() as {
+      ok: boolean;
+      profileDiagnostics: Array<{ code: string }>;
+      result: { error?: string };
+    };
+    expect(attachBody.profileDiagnostics.some((d) => d.code === "S005")).toBe(true);
+    expect(attachBody.result.error).toBeTruthy();
+
+    // 2. VACUUM INTO
+    const vacuumRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/sql/execute",
+      headers,
+      payload: {
+        sql: "VACUUM INTO '/tmp/pwn-vacuum.db';",
+        profile: "sqlite-standard",
+      },
+    });
+    expect(vacuumRes.statusCode).toBe(200);
+    const vacuumBody = vacuumRes.json() as {
+      result: { error?: string };
+    };
+    expect(vacuumBody.result.error).toBeTruthy();
+
+    // 3. Infinite recursive CTE -> killed by Parent SIGKILL watchdog
+    const cteRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/sql/execute",
+      headers,
+      payload: {
+        sql: "WITH RECURSIVE inf(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM inf) SELECT COUNT(*) FROM inf;",
+        profile: "sqlite-standard",
+      },
+    });
+    expect(cteRes.statusCode).toBe(200);
+    const cteBody = cteRes.json() as {
+      ok: boolean;
+      errorCode?: string;
+      result: { error?: string };
+    };
+    expect(cteBody.ok).toBe(false);
+    expect(cteBody.errorCode).toBe("timeout");
+    expect(cteBody.result.error).toContain("SIGKILL");
+
+    // 4. Main Fastify server remains completely healthy after hostile queries
+    const healthRes = await backend.app.inject({
+      method: "GET",
+      url: "/health/ready",
+      headers: { host: "ide.school.test" },
+    });
+    expect(healthRes.statusCode).toBe(200);
+
+    const followUp = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/sql/execute",
+      headers,
+      payload: { sql: "SELECT COUNT(*) AS n FROM users;" },
+    });
+    expect(followUp.statusCode).toBe(200);
+    expect((followUp.json() as { result: { rows: Array<{ n: number }> } }).result.rows[0]?.n).toBe(5);
+  }, 15_000);
+
+  it("enforces Zone 1 auth (401 unauthenticated, 404 on embedHost) and Zone 3 cookieless execution (0 Set-Cookie)", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    // Zone 1 requires authentication -> 401 when unauthenticated
+    const unauthRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/sql/execute",
+      headers: { host: "ide.school.test" },
+      payload: { sql: "SELECT 1;" },
+    });
+    expect(unauthRes.statusCode).toBe(401);
+
+    // Zone 1 endpoint is blocked (404) on Zone 3 embedHost
+    const crossZoneRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/sql/execute",
+      headers: { host: "embed.school.test" },
+      payload: { sql: "SELECT 1;" },
+    });
+    expect(crossZoneRes.statusCode).toBe(404);
+
+    // Zone 3 cookieless endpoint works with 0 cookies and NEVER emits Set-Cookie
+    const embedRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/embed/sql/execute",
+      headers: { host: "embed.school.test" },
+      payload: {
+        sql: "SELECT username FROM users ORDER BY id ASC LIMIT 2;",
+        profile: "abitur-nrw",
+      },
+    });
+    expect(embedRes.statusCode).toBe(200);
+    expect(embedRes.headers["set-cookie"]).toBeUndefined();
+    const embedBody = embedRes.json() as {
+      ok: boolean;
+      result: { rows: Array<{ username: string }> };
+      schema: { tables: unknown[] };
+    };
+    expect(embedBody.ok).toBe(true);
+    expect(embedBody.result.rows.map((r) => r.username)).toEqual(["ada_l", "alan_t"]);
+    expect(embedBody.schema.tables).toHaveLength(4);
+  });
+
+  it("supports custom bounded seedSql and rejects oversized seedSql (> 64 KiB)", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const okCustom = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/embed/sql/execute",
+      headers: { host: "embed.school.test" },
+      payload: {
+        seedSql: "CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT NOT NULL); INSERT INTO items VALUES (1, 'Buch');",
+        sql: "SELECT title FROM items;",
+      },
+    });
+    expect(okCustom.statusCode).toBe(200);
+    expect((okCustom.json() as { result: { rows: Array<{ title: string }> } }).result.rows[0]?.title).toBe("Buch");
+
+    const tooLarge = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/embed/sql/execute",
+      headers: { host: "embed.school.test" },
+      payload: {
+        seedSql: "A".repeat(65_537),
+        sql: "SELECT 1;",
+      },
+    });
+    expect(tooLarge.statusCode).toBe(400);
+  });
+
+  it("enforces SlidingWindowRateLimiter hit limits and hard maxEntries cap under > maxEntries distinct keys", () => {
+    const limiter = new SlidingWindowRateLimiter(2, 10_000, 16);
+    const t0 = 1_000_000;
+
+    // Hit limit per key
+    expect(limiter.allow("ip-hot", t0)).toBe(true);
+    expect(limiter.allow("ip-hot", t0 + 100)).toBe(true);
+    expect(limiter.allow("ip-hot", t0 + 200)).toBe(false);
+    // Allowed again once window slides past
+    expect(limiter.allow("ip-hot", t0 + 10_500)).toBe(true);
+
+    // Flood with 100 distinct keys (> maxEntries = 16): size must NEVER exceed 16
+    for (let i = 0; i < 100; i += 1) {
+      expect(limiter.allow(`ip-flood-${i}`, t0 + 20_000 + i)).toBe(true);
+      expect(limiter.size).toBeLessThanOrEqual(16);
+    }
+    expect(limiter.size).toBe(16);
+  });
+
+  it("enforces Zone 3 embed HTTP 429 rate limiting", async () => {
+    const { backend, dir } = createTestBackend({
+      sqlRoutes: {
+        embedRateLimitMax: 2,
+        embedRateLimitWindowMs: 60_000,
+      },
+    });
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const r1 = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/embed/sql/execute",
+      headers: { host: "embed.school.test" },
+      payload: { sql: "SELECT 1;" },
+    });
+    const r2 = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/embed/sql/execute",
+      headers: { host: "embed.school.test" },
+      payload: { sql: "SELECT 2;" },
+    });
+    const r3 = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/embed/sql/execute",
+      headers: { host: "embed.school.test" },
+      payload: { sql: "SELECT 3;" },
+    });
+
+    expect(r1.statusCode).toBe(200);
+    expect(r2.statusCode).toBe(200);
+    expect(r3.statusCode).toBe(429);
+    expect((r3.json() as { code: string }).code).toBe("rate_limited");
+  });
+
+  it("rejects parallel bursts beyond maxConcurrentSqlWorkers with 503 + Retry-After and releases slots afterward", async () => {
+    const { backend, dir } = createTestBackend({
+      sqlRoutes: {
+        maxConcurrentSqlWorkers: 1,
+        embedTimeoutMs: 400,
+      },
+    });
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    // Fire two parallel requests: first occupies the single worker slot while second hits the guard immediately
+    const slowReq = backend.app.inject({
+      method: "POST",
+      url: "/api/v2/embed/sql/execute",
+      headers: { host: "embed.school.test" },
+      payload: {
+        sql: "WITH RECURSIVE inf(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM inf) SELECT COUNT(*) FROM inf;",
+        profile: "sqlite-standard",
+      },
+    });
+    const burstReq = backend.app.inject({
+      method: "POST",
+      url: "/api/v2/embed/sql/execute",
+      headers: { host: "embed.school.test" },
+      payload: { sql: "SELECT 1;" },
+    });
+
+    const [resA, resB] = await Promise.all([slowReq, burstReq]);
+    const statusCodes = [resA.statusCode, resB.statusCode].sort();
+    expect(statusCodes).toEqual([200, 503]);
+
+    const rejected = resA.statusCode === 503 ? resA : resB;
+    expect(rejected.headers["retry-after"]).toBe("1");
+    expect((rejected.json() as { code: string }).code).toBe("sql_worker_busy");
+
+    // After the in-flight worker finishes/is killed, the slot MUST be released cleanly
+    const afterRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/embed/sql/execute",
+      headers: { host: "embed.school.test" },
+      payload: { sql: "SELECT 42 AS answer;" },
+    });
+    expect(afterRes.statusCode).toBe(200);
+    expect((afterRes.json() as { result: { rows: Array<{ answer: number }> } }).result.rows[0]?.answer).toBe(42);
+  }, 10_000);
+});

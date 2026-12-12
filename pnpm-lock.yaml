@@ -74,6 +74,9 @@ importers:
       '@oide/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@oide/sql-engine':
+        specifier: workspace:*
+        version: link:../../packages/sql-engine
       ajv:
         specifier: 'catalog:'
         version: 8.20.0
@@ -136,6 +139,12 @@ importers:
       '@oide/contracts':
         specifier: workspace:*
         version: link:../contracts
+      '@oide/sql-engine':
+        specifier: workspace:*
+        version: link:../sql-engine
+      '@oide/stage':
+        specifier: workspace:*
+        version: link:../stage
       '@oide/ui':
         specifier: workspace:*
         version: link:../ui

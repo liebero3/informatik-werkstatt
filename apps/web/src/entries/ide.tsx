@@ -41,6 +41,11 @@ import {
   hasStruktogrammOptOut,
   setStruktogrammOptOut,
 } from "@oide/edu-modules/struktogramm";
+import {
+  SqlWorkspaceView,
+  type SqlExecuteResponse,
+} from "@oide/edu-modules/sql";
+import { StageViewport } from "@oide/edu-modules/stage";
 import "@oide/ui/styles/tokens.css";
 import "@oide/ui/styles/workbench.css";
 
@@ -56,6 +61,16 @@ public class Main {
 `;
 
 const BEAMER_OPT_OUT_MARKER = "// nicht zeigen";
+
+const DEFAULT_SQL_SOURCE = `-- Beispielabfrage auf der Q1-Schuldatenbank „Instahub“
+SELECT u.username, COUNT(l.post_id) AS likes
+FROM users u
+JOIN posts p ON p.user_id = u.id
+LEFT JOIN likes l ON l.post_id = p.id
+WHERE u.grade_level = 'Q1'
+GROUP BY u.username
+ORDER BY likes DESC;
+`;
 
 const DEFAULT_TASK_MARKDOWN = `# Informatik-Werkstatt
 
@@ -503,6 +518,27 @@ function IdeApp() {
     [activeWorkspace, beamerOptOut, handleCreateSnapshot, handleRun, handleToggleBeamerOptOut],
   );
 
+  const handleExecuteSql = useCallback(
+    async ({ sql, profile: sqlProfile }: { readonly sql: string; readonly profile: "abitur-nrw" | "sqlite-standard" }): Promise<SqlExecuteResponse> => {
+      const res = await apiFetch(`${OIDE_API_PREFIX}/sql/execute`, {
+        method: "POST",
+        body: JSON.stringify({
+          sql,
+          profile: sqlProfile,
+          dataset: "instahub",
+        }),
+      });
+      if (res.status === 401) {
+        throw new Error("Bitte melde dich links im Konto-Bereich an, um SQL-Abfragen auszuführen.");
+      }
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      return (await res.json()) as SqlExecuteResponse;
+    },
+    [apiFetch],
+  );
+
   const activeModule: WorkbenchModule = useMemo(() => {
     if (moduleKind === "struktogramm") {
       return createStruktogrammModule({
@@ -528,6 +564,53 @@ function IdeApp() {
       });
     }
 
+    if (moduleKind === "sql") {
+      return {
+        id: "workbench-sql",
+        kind: "sql",
+        title: activeWorkspace?.title ?? "SQL-Werkstatt (Instahub)",
+        toolbarActions,
+        PrimaryView: () => (
+          <SqlWorkspaceView
+            value={source}
+            theme={theme}
+            readOnly={activeWorkspace?.frozen === true}
+            onChange={handleContentChange}
+            onExecute={handleExecuteSql}
+            onEditorReady={(api) => {
+              editorApiRef.current = api;
+            }}
+          />
+        ),
+        InspectorTabs: [
+          {
+            id: "task",
+            labelDe: "Aufgabe",
+            render: () => (
+              <div style={{ padding: "12px" }}>
+                <SafeMarkdown markdown={DEFAULT_TASK_MARKDOWN} />
+              </div>
+            ),
+          },
+          {
+            id: "console",
+            labelDe: "Konsole",
+            render: () => (
+              <pre
+                class="oide-code"
+                style={{ margin: 0, padding: "12px", whiteSpace: "pre-wrap" }}
+              >
+                {consoleOutput}
+              </pre>
+            ),
+          },
+        ],
+      };
+    }
+
+    const showStageTab =
+      moduleKind === "java" || moduleKind === "python" || moduleKind === "blocks";
+
     return {
       id: `workbench-${moduleKind}`,
       kind: moduleKind,
@@ -545,6 +628,23 @@ function IdeApp() {
         />
       ),
       InspectorTabs: [
+        ...(showStageTab
+          ? [
+              {
+                id: "stage",
+                labelDe: "Bühne (Turtle/GridWorld)",
+                render: () => (
+                  <StageViewport
+                    onSelectSourceAnchor={(anchor) => {
+                      setConsoleOutput(
+                        `Bühnen-Element ausgewählt: ${anchor.file}, Zeile ${anchor.line}`,
+                      );
+                    }}
+                  />
+                ),
+              },
+            ]
+          : []),
         {
           id: "console",
           labelDe: "Konsole",
@@ -573,6 +673,7 @@ function IdeApp() {
     activeWorkspace?.title,
     consoleOutput,
     handleContentChange,
+    handleExecuteSql,
     moduleKind,
     source,
     theme,
@@ -709,6 +810,38 @@ function IdeApp() {
           )}
         </section>
       ) : null}
+
+      <section aria-label="Schnellstart-Module">
+        <h3 style={{ margin: "0 0 8px 0" }}>Schnellstart</h3>
+        <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+          <button
+            type="button"
+            class={`oide-btn oide-btn--compact${moduleKind === "java" && activeWorkspace === null ? " oide-btn--primary" : ""}`}
+            onClick={() => {
+              setActiveWorkspace(null);
+              setActiveFile(null);
+              setModuleKind("java");
+              setActiveFilePath("Main.java");
+              setSource(DEFAULT_SOURCE);
+            }}
+          >
+            Java &amp; Bühne
+          </button>
+          <button
+            type="button"
+            class={`oide-btn oide-btn--compact${moduleKind === "sql" && activeWorkspace === null ? " oide-btn--primary" : ""}`}
+            onClick={() => {
+              setActiveWorkspace(null);
+              setActiveFile(null);
+              setModuleKind("sql");
+              setActiveFilePath("query.sql");
+              setSource(DEFAULT_SQL_SOURCE);
+            }}
+          >
+            SQL (Instahub)
+          </button>
+        </div>
+      </section>
 
       <SafeMarkdown markdown={DEFAULT_TASK_MARKDOWN} />
     </div>

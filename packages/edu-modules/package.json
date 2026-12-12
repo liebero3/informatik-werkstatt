@@ -8,6 +8,14 @@
     "./struktogramm": {
       "types": "./dist/struktogramm/index.d.ts",
       "import": "./dist/struktogramm/index.js"
+    },
+    "./sql": {
+      "types": "./dist/sql/index.d.ts",
+      "import": "./dist/sql/index.js"
+    },
+    "./stage": {
+      "types": "./dist/stage/index.d.ts",
+      "import": "./dist/stage/index.js"
     }
   },
   "scripts": {
@@ -16,6 +24,8 @@
   },
   "dependencies": {
     "@oide/contracts": "workspace:*",
+    "@oide/sql-engine": "workspace:*",
+    "@oide/stage": "workspace:*",
     "@oide/ui": "workspace:*",
     "preact": "catalog:",
     "struktolab": "catalog:"
