@@ -1034,7 +1034,7 @@ export class CollabAuthority {
                   size_bytes = ?,
                   version = MAX(version, ?),
                   updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-            WHERE id = ? AND workspace_id = ?`,
+            WHERE id = ? AND workspace_id = ? AND is_locked = 0 AND is_hidden_test = 0`,
         );
         for (const item of persistedBlobs) {
           updateFile.run(

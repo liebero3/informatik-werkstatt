@@ -264,12 +264,46 @@ describe("CM6 Collab Extension & Remote Cursors", () => {
       dispatch: vi.fn(),
     } as unknown as EditorView;
 
-    // Document length is 5, but ChangeSet claims length 99 -> must return false, not throw!
+    // Malformed ChangeSet JSON -> ChangeSet.fromJSON throws, helper returns false safely!
     const ok = applySerializedRemoteUpdates(fakeView, [
-      { clientId: "clientB", changes: [99] },
+      { clientId: "clientB", changes: ["bad" as unknown as number] },
     ]);
     expect(ok).toBe(false);
     expect(fakeView.dispatch).not.toHaveBeenCalled();
+  });
+
+  it("rebases and merges a concurrent remote update while an unconfirmed local edit is in flight", () => {
+    // Synced base doc is "hello" (length 5) at version 1.
+    let currentState = EditorState.create({
+      doc: "hello",
+      extensions: [collab({ startVersion: 1, clientID: "clientA" })],
+    });
+
+    // Client A makes an unconfirmed local edit at the end -> "hello!" (length 6).
+    currentState = currentState.update({
+      changes: { from: 5, to: 5, insert: "!" },
+    }).state;
+    expect(currentState.doc.toString()).toBe("hello!");
+
+    const fakeView = {
+      get state() {
+        return currentState;
+      },
+      dispatch(tr: { state: EditorState }) {
+        currentState = tr.state;
+      },
+    } as unknown as EditorView;
+
+    // Server broadcasts Client B's concurrent update based on synced doc "hello" (length 5):
+    // prepend "Hi " at position 0.
+    const ok = applySerializedRemoteUpdates(fakeView, [
+      { clientId: "clientB", changes: [[0, "Hi "], 5] },
+    ]);
+    expect(ok).toBe(true);
+    expect(currentState.doc.toString()).toBe("Hi hello!");
+    expect(getSyncedVersion(currentState)).toBe(2);
+    // Client A's unconfirmed local edit is preserved and rebased onto the new synced doc!
+    expect(sendableUpdates(currentState)).toHaveLength(1);
   });
 
   it("flushes trailing keystrokes that arrive while an onPushUpdates call is in-flight", async () => {

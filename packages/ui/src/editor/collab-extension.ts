@@ -332,21 +332,10 @@ export function applySerializedRemoteUpdates(
     return false;
   }
   try {
-    const cmUpdates: Update[] = [];
-    for (const u of updates) {
-      const changes = ChangeSet.fromJSON(u.changes);
-      cmUpdates.push({
-        clientID: u.clientId,
-        changes,
-      });
-    }
-    let expectedLen = view.state.doc.length;
-    for (const u of cmUpdates) {
-      if (u.changes.length !== expectedLen) {
-        return false;
-      }
-      expectedLen = u.changes.newLength;
-    }
+    const cmUpdates: Update[] = updates.map((u) => ({
+      clientID: u.clientId,
+      changes: ChangeSet.fromJSON(u.changes),
+    }));
     const tr = receiveUpdates(view.state, cmUpdates);
     view.dispatch(tr);
     return true;
