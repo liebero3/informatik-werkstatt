@@ -74,4 +74,12 @@ describe("PlotEngine & exportPlotSvg (Layer D)", () => {
     expect(svg).toContain("x &lt; 10 &amp; &quot;t&quot;");
     expect(svg).toContain("A &amp; &lt;B&gt; &quot;C&quot;");
   });
+
+  it("handles samples: NaN gracefully in plotFunction without throwing RangeError", () => {
+    const plot = new PlotEngine({ title: "Safe Samples" });
+    plot.plotFunction((x) => x * x, -2, 2, { samples: Number.NaN, label: "x^2" });
+    const scene = plot.buildScene();
+    expect(scene.series).toHaveLength(1);
+    expect(scene.series[0]!.points).toHaveLength(200);
+  });
 });

@@ -240,7 +240,8 @@ export class PixelCanvasEngine implements PixelBufferLike {
   }
 
   /**
-   * Draws an integer Bresenham line from `(x0, y0)` to `(x1, y1)`.
+   * Draws an integer Bresenham line from `(x0, y0)` to `(x1, y1)`, clipped via Liang-Barsky
+   * to `[0, width - 1] x [0, height - 1]` so giant or non-finite coordinates never stall.
    */
   drawLine(
     x0: number,
@@ -252,10 +253,31 @@ export class PixelCanvasEngine implements PixelBufferLike {
     b: number,
     a = 255,
   ): void {
-    let cx = Math.floor(x0);
-    let cy = Math.floor(y0);
-    const tx = Math.floor(x1);
-    const ty = Math.floor(y1);
+    if (
+      !Number.isFinite(x0) ||
+      !Number.isFinite(y0) ||
+      !Number.isFinite(x1) ||
+      !Number.isFinite(y1)
+    ) {
+      return;
+    }
+
+    const clipped = clipLineLiangBarsky(
+      x0,
+      y0,
+      x1,
+      y1,
+      0,
+      0,
+      this.width - 1,
+      this.height - 1,
+    );
+    if (clipped === null) return;
+
+    let cx = Math.round(clipped[0]);
+    let cy = Math.round(clipped[1]);
+    const tx = Math.round(clipped[2]);
+    const ty = Math.round(clipped[3]);
 
     const dx = Math.abs(tx - cx);
     const dy = -Math.abs(ty - cy);
@@ -280,8 +302,10 @@ export class PixelCanvasEngine implements PixelBufferLike {
 
   /**
    * Copies pixels from `src` onto this canvas at destination top-left `(dx, dy)` with bounds clipping.
+   * Safe for self-overlapping blits (`canvas.blit(canvas, +1, 0)`).
    */
   blit(src: PixelBufferLike, dx: number, dy: number): void {
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
     const destX0 = Math.floor(dx);
     const destY0 = Math.floor(dy);
 
@@ -292,7 +316,10 @@ export class PixelCanvasEngine implements PixelBufferLike {
     if (startX > endX || startY > endY) return;
 
     const dst = this.data;
-    const sdata = src.data;
+    const sdata =
+      src === this || src.data.buffer === dst.buffer
+        ? new Uint8ClampedArray(src.data)
+        : src.data;
     for (let y = startY; y <= endY; y++) {
       const sy = y - destY0;
       for (let x = startX; x <= endX; x++) {
@@ -352,6 +379,50 @@ export class PixelCanvasEngine implements PixelBufferLike {
   }
 }
 
+function clipLineLiangBarsky(
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number,
+): readonly [number, number, number, number] | null {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  let t0 = 0;
+  let t1 = 1;
+
+  const p = [-dx, dx, -dy, dy];
+  const q = [x0 - minX, maxX - x0, y0 - minY, maxY - y0];
+
+  for (let i = 0; i < 4; i++) {
+    const pi = p[i]!;
+    const qi = q[i]!;
+    if (pi === 0) {
+      if (qi < 0) return null;
+    } else {
+      const r = qi / pi;
+      if (pi < 0) {
+        if (r > t1) return null;
+        if (r > t0) t0 = r;
+      } else {
+        if (r < t0) return null;
+        if (r < t1) t1 = r;
+      }
+    }
+  }
+
+  return [x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy];
+}
+
+function isPixelBufferLike(
+  input: PixelBufferLike | Uint8ClampedArray,
+): input is PixelBufferLike {
+  return !(input instanceof Uint8ClampedArray);
+}
+
 function extractRgbaData(input: PixelBufferLike | Uint8ClampedArray): Uint8ClampedArray {
   return input instanceof Uint8ClampedArray ? input : input.data;
 }
@@ -365,6 +436,14 @@ export function computePixelDiff(
   b: PixelBufferLike | Uint8ClampedArray,
   tolerance = 0,
 ): PixelDiffResult {
+  if (isPixelBufferLike(a) && isPixelBufferLike(b)) {
+    if (a.width !== b.width || a.height !== b.height) {
+      throw new Error(
+        `Pixel diff dimension mismatch: got ${a.width}x${a.height} vs ${b.width}x${b.height}.`,
+      );
+    }
+  }
+
   const bufA = extractRgbaData(a);
   const bufB = extractRgbaData(b);
 

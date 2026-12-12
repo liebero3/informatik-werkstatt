@@ -86,6 +86,130 @@ export type GridSensorKindCodeValue =
 export const SPRITE_FRAME_STRIDE = 11;
 export const SPRITE_FRAME_BYTES = SPRITE_FRAME_STRIDE * 4;
 
+/** Hard DoS cap on particles per single `ParticleBurst` command. */
+export const MAX_PARTICLES_PER_BURST = 512;
+
+/** Hard DoS caps for `PlotCommit` scene validation. */
+export const MAX_PLOT_SERIES = 64;
+export const MAX_PLOT_POINTS_PER_SERIES = 16_384;
+export const MAX_PLOT_TICKS = 256;
+
+const FORBIDDEN_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const VALID_PLOT_KINDS = new Set(["line", "scatter", "bar", "function"]);
+
+function isFiniteNumber(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+function validatePlotAxisObject(axis: unknown, name: string): void {
+  if (axis === null || typeof axis !== "object" || Array.isArray(axis)) {
+    throw new Error(`Invalid PlotCommit: ${name} must be an object.`);
+  }
+  const a = axis as Record<string, unknown>;
+  if (!isFiniteNumber(a["min"]) || !isFiniteNumber(a["max"]) || !isFiniteNumber(a["step"])) {
+    throw new Error(`Invalid PlotCommit: ${name} bounds/step must be finite numbers.`);
+  }
+  const ticks = a["ticks"];
+  if (!Array.isArray(ticks) || ticks.length > MAX_PLOT_TICKS) {
+    throw new Error(`Invalid PlotCommit: ${name}.ticks must be an array of at most ${MAX_PLOT_TICKS} items.`);
+  }
+  for (let i = 0; i < ticks.length; i++) {
+    if (!isFiniteNumber(ticks[i])) {
+      throw new Error(`Invalid PlotCommit: ${name}.ticks[${i}] must be a finite number.`);
+    }
+  }
+}
+
+/**
+ * Parses and deeply validates a `PlotCommit` JSON payload, rejecting prototype-pollution keys
+ * (`__proto__`, `constructor`, `prototype`), malformed subfields, non-finite numbers, and DoS sizes.
+ */
+export function parseValidatedPlotSceneJson(json: string): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(json, (key, value: unknown) => {
+      if (FORBIDDEN_JSON_KEYS.has(key)) {
+        throw new Error(`Forbidden JSON key '${key}' in PlotCommit payload.`);
+      }
+      return value;
+    });
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith("Forbidden JSON key")) {
+      throw err;
+    }
+    throw new Error("Invalid JSON in PlotCommit payload.");
+  }
+
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Invalid PlotCommit: payload must be a JSON object.");
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  if (obj["schema"] !== "oide.plot-scene.v1") {
+    throw new Error("Invalid PlotCommit: schema must be 'oide.plot-scene.v1'.");
+  }
+  if (!isFiniteNumber(obj["width"]) || obj["width"] <= 0 || !isFiniteNumber(obj["height"]) || obj["height"] <= 0) {
+    throw new Error("Invalid PlotCommit: width and height must be positive finite numbers.");
+  }
+  if (
+    typeof obj["title"] !== "string" ||
+    typeof obj["xLabel"] !== "string" ||
+    typeof obj["yLabel"] !== "string"
+  ) {
+    throw new Error("Invalid PlotCommit: title, xLabel, and yLabel must be strings.");
+  }
+  if (typeof obj["grid"] !== "boolean" || typeof obj["legend"] !== "boolean") {
+    throw new Error("Invalid PlotCommit: grid and legend must be booleans.");
+  }
+
+  validatePlotAxisObject(obj["xAxis"], "xAxis");
+  validatePlotAxisObject(obj["yAxis"], "yAxis");
+
+  const series = obj["series"];
+  if (!Array.isArray(series) || series.length > MAX_PLOT_SERIES) {
+    throw new Error(`Invalid PlotCommit: series must be an array of at most ${MAX_PLOT_SERIES} entries.`);
+  }
+
+  for (let i = 0; i < series.length; i++) {
+    const s = series[i];
+    if (s === null || typeof s !== "object" || Array.isArray(s)) {
+      throw new Error(`Invalid PlotCommit: series[${i}] must be an object.`);
+    }
+    const so = s as Record<string, unknown>;
+    if (typeof so["kind"] !== "string" || !VALID_PLOT_KINDS.has(so["kind"])) {
+      throw new Error(`Invalid PlotCommit: series[${i}].kind is invalid.`);
+    }
+    if (typeof so["label"] !== "string" || typeof so["color"] !== "string") {
+      throw new Error(`Invalid PlotCommit: series[${i}].label and color must be strings.`);
+    }
+    if (!isFiniteNumber(so["lineWidth"]) || !isFiniteNumber(so["pointRadius"])) {
+      throw new Error(`Invalid PlotCommit: series[${i}] lineWidth/pointRadius must be finite numbers.`);
+    }
+    const points = so["points"];
+    if (!Array.isArray(points) || points.length > MAX_PLOT_POINTS_PER_SERIES) {
+      throw new Error(
+        `Invalid PlotCommit: series[${i}].points must be an array of at most ${MAX_PLOT_POINTS_PER_SERIES} items.`,
+      );
+    }
+    for (let j = 0; j < points.length; j++) {
+      const pt = points[j];
+      if (pt === null || typeof pt !== "object" || Array.isArray(pt)) {
+        throw new Error(`Invalid PlotCommit: series[${i}].points[${j}] must be an object.`);
+      }
+      const pto = pt as Record<string, unknown>;
+      if (!isFiniteNumber(pto["x"])) {
+        throw new Error(`Invalid PlotCommit: series[${i}].points[${j}].x must be a finite number.`);
+      }
+      const y = pto["y"];
+      if (y !== null && !isFiniteNumber(y)) {
+        throw new Error(`Invalid PlotCommit: series[${i}].points[${j}].y must be a finite number or null.`);
+      }
+    }
+  }
+
+  return obj;
+}
+
 /**
  * Packed float stride (7 floats = 28 bytes) per hitbox in `StageOpCode.SpriteHitboxDbg`.
  * Layout: `[id, shapeKind, x, y, w, h, rot]`.
@@ -971,6 +1095,16 @@ export function* decodeCommandBatch(
     }
   };
 
+  const readFiniteFloat = (opCode: number, seq: number): number => {
+    const v = floats[floatIdx++]!;
+    if (!Number.isFinite(v)) {
+      throw new Error(
+        `Malformed CommandBatchPacket: op 0x${opCode.toString(16)} (seq=${seq}) contains non-finite float (${v}).`,
+      );
+    }
+    return v;
+  };
+
   while (opIdx + 4 <= ops.length) {
     const opCode = ops[opIdx++]! as StageOpCodeValue;
     const seq = ops[opIdx++]!;
@@ -995,8 +1129,8 @@ export function* decodeCommandBatch(
         const mode = ops[argStart]! as StageModeValue;
         const originKind = ops[argStart + 1]! as StageOriginKindValue;
         const bgRgba = ops[argStart + 2]! >>> 0;
-        const width = floats[floatIdx++]!;
-        const height = floats[floatIdx++]!;
+        const width = readFiniteFloat(opCode, seq);
+        const height = readFiniteFloat(opCode, seq);
         yield { ...base, op: StageOpCode.InitStage, mode, width, height, originKind, bgRgba };
         break;
       }
@@ -1008,11 +1142,11 @@ export function* decodeCommandBatch(
       }
       case StageOpCode.SetCamera: {
         requireFloats(5, opCode, seq);
-        const x = floats[floatIdx++]!;
-        const y = floats[floatIdx++]!;
-        const zoom = floats[floatIdx++]!;
-        const shakeAmp = floats[floatIdx++]!;
-        const shakeSec = floats[floatIdx++]!;
+        const x = readFiniteFloat(opCode, seq);
+        const y = readFiniteFloat(opCode, seq);
+        const zoom = readFiniteFloat(opCode, seq);
+        const shakeAmp = readFiniteFloat(opCode, seq);
+        const shakeSec = readFiniteFloat(opCode, seq);
         yield { ...base, op: StageOpCode.SetCamera, x, y, zoom, shakeAmp, shakeSec };
         break;
       }
@@ -1021,9 +1155,9 @@ export function* decodeCommandBatch(
         requireFloats(3, opCode, seq);
         const presetId = ops[argStart]!;
         const waveKind = ops[argStart + 1]!;
-        const freqHz = floats[floatIdx++]!;
-        const durationMs = floats[floatIdx++]!;
-        const volume = floats[floatIdx++]!;
+        const freqHz = readFiniteFloat(opCode, seq);
+        const durationMs = readFiniteFloat(opCode, seq);
+        const volume = readFiniteFloat(opCode, seq);
         yield { ...base, op: StageOpCode.PlaySound, presetId, waveKind, freqHz, durationMs, volume };
         break;
       }
@@ -1266,17 +1400,17 @@ export function* decodeCommandBatch(
         const sprites: SpriteFrameRecord[] = new Array<SpriteFrameRecord>(count);
         for (let i = 0; i < count; i++) {
           sprites[i] = {
-            id: floats[floatIdx++]!,
-            assetIdx: floats[floatIdx++]!,
-            frame: floats[floatIdx++]!,
-            x: floats[floatIdx++]!,
-            y: floats[floatIdx++]!,
-            rot: floats[floatIdx++]!,
-            sx: floats[floatIdx++]!,
-            sy: floats[floatIdx++]!,
-            alpha: floats[floatIdx++]!,
-            z: floats[floatIdx++]!,
-            flags: floats[floatIdx++]!,
+            id: readFiniteFloat(opCode, seq),
+            assetIdx: readFiniteFloat(opCode, seq),
+            frame: readFiniteFloat(opCode, seq),
+            x: readFiniteFloat(opCode, seq),
+            y: readFiniteFloat(opCode, seq),
+            rot: readFiniteFloat(opCode, seq),
+            sx: readFiniteFloat(opCode, seq),
+            sy: readFiniteFloat(opCode, seq),
+            alpha: readFiniteFloat(opCode, seq),
+            z: readFiniteFloat(opCode, seq),
+            flags: readFiniteFloat(opCode, seq),
           };
         }
         yield { ...base, op: StageOpCode.SpriteFrameBatch, count, sprites };
@@ -1294,13 +1428,13 @@ export function* decodeCommandBatch(
         const hitboxes: SpriteHitboxRecord[] = new Array<SpriteHitboxRecord>(count);
         for (let i = 0; i < count; i++) {
           hitboxes[i] = {
-            id: floats[floatIdx++]!,
-            shapeKind: floats[floatIdx++]! as SpriteHitboxShapeCodeValue,
-            x: floats[floatIdx++]!,
-            y: floats[floatIdx++]!,
-            w: floats[floatIdx++]!,
-            h: floats[floatIdx++]!,
-            rot: floats[floatIdx++]!,
+            id: readFiniteFloat(opCode, seq),
+            shapeKind: readFiniteFloat(opCode, seq) as SpriteHitboxShapeCodeValue,
+            x: readFiniteFloat(opCode, seq),
+            y: readFiniteFloat(opCode, seq),
+            w: readFiniteFloat(opCode, seq),
+            h: readFiniteFloat(opCode, seq),
+            rot: readFiniteFloat(opCode, seq),
           };
         }
         yield { ...base, op: StageOpCode.SpriteHitboxDbg, count, hitboxes };
@@ -1311,7 +1445,7 @@ export function* decodeCommandBatch(
         requireFloats(1, opCode, seq);
         const spriteId = ops[argStart]!;
         const textStrIdx = ops[argStart + 1]!;
-        const ttlSec = floats[floatIdx++]!;
+        const ttlSec = readFiniteFloat(opCode, seq);
         if (textStrIdx < -1 || textStrIdx >= strings.length) {
           throw new Error(
             `Malformed CommandBatchPacket: SpriteSpeech (seq=${seq}) textStrIdx=${textStrIdx} out of bounds (strings=${strings.length}).`,
@@ -1328,11 +1462,11 @@ export function* decodeCommandBatch(
         const rgba = ops[argStart + 1]! >>> 0;
         const count = ops[argStart + 2]!;
         const seed = ops[argStart + 3]! >>> 0;
-        const x = floats[floatIdx++]!;
-        const y = floats[floatIdx++]!;
-        if (count < 0) {
+        const x = readFiniteFloat(opCode, seq);
+        const y = readFiniteFloat(opCode, seq);
+        if (count < 0 || count > MAX_PARTICLES_PER_BURST) {
           throw new Error(
-            `Malformed CommandBatchPacket: ParticleBurst (seq=${seq}) has negative count=${count}.`,
+            `Malformed CommandBatchPacket: ParticleBurst (seq=${seq}) count=${count} out of bounds [0..${MAX_PARTICLES_PER_BURST}].`,
           );
         }
         yield { ...base, op: StageOpCode.ParticleBurst, x, y, presetId, rgba, count, seed };
@@ -1345,10 +1479,10 @@ export function* decodeCommandBatch(
         const kind = ops[argStart + 1]! as HudKindCodeValue;
         const rgba = ops[argStart + 2]! >>> 0;
         const textStrIdx = ops[argStart + 3]!;
-        const x = floats[floatIdx++]!;
-        const y = floats[floatIdx++]!;
-        const value = floats[floatIdx++]!;
-        const max = floats[floatIdx++]!;
+        const x = readFiniteFloat(opCode, seq);
+        const y = readFiniteFloat(opCode, seq);
+        const value = readFiniteFloat(opCode, seq);
+        const max = readFiniteFloat(opCode, seq);
         if (textStrIdx < -1 || textStrIdx >= strings.length) {
           throw new Error(
             `Malformed CommandBatchPacket: HudUpdate (seq=${seq}) textStrIdx=${textStrIdx} out of bounds (strings=${strings.length}).`,
@@ -1399,18 +1533,11 @@ export function* decodeCommandBatch(
           );
         }
         const json = strings[jsonStrIdx]!;
-        let parsed: unknown;
         try {
-          parsed = JSON.parse(json);
-        } catch {
-          throw new Error(
-            `Malformed CommandBatchPacket: PlotCommit (seq=${seq}) contains invalid JSON.`,
-          );
-        }
-        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-          throw new Error(
-            `Malformed CommandBatchPacket: PlotCommit (seq=${seq}) payload must be a JSON object.`,
-          );
+          parseValidatedPlotSceneJson(json);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          throw new Error(`Malformed CommandBatchPacket: PlotCommit (seq=${seq}): ${msg}`);
         }
         yield { ...base, op: StageOpCode.PlotCommit, json };
         break;

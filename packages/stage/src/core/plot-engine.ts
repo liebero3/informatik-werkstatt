@@ -4,7 +4,11 @@ import {
   type SourceAnchor,
 } from "@oide/contracts/stage-protocol";
 import { OKABE_ITO_PALETTE, OKABE_ITO_SERIES, parseColor, rgbaToHex } from "./color.js";
-import { CommandBatchEncoder, StageOriginKind } from "./command-encoder.js";
+import {
+  CommandBatchEncoder,
+  StageOriginKind,
+  parseValidatedPlotSceneJson,
+} from "./command-encoder.js";
 
 export type PlotSeriesKind = "line" | "scatter" | "bar" | "function";
 
@@ -284,7 +288,11 @@ export class PlotEngine {
     }
     const lo = Math.min(xMin, xMax);
     const hi = Math.max(xMin, xMax);
-    const samples = Math.max(2, Math.min(4096, Math.floor(options.samples ?? 200)));
+    const rawSamples = options.samples;
+    const samples =
+      rawSamples !== undefined && Number.isFinite(rawSamples)
+        ? Math.max(2, Math.min(4096, Math.floor(rawSamples)))
+        : 200;
     const step = (hi - lo) / (samples - 1);
 
     const points: PlotPoint[] = new Array<PlotPoint>(samples);
@@ -411,20 +419,7 @@ export class PlotEngine {
  */
 export function parsePlotSceneJson(json: string): PlotScene | null {
   try {
-    const raw = JSON.parse(json) as Partial<PlotScene> | null;
-    if (
-      raw === null ||
-      typeof raw !== "object" ||
-      raw.schema !== "oide.plot-scene.v1" ||
-      !Array.isArray(raw.series) ||
-      typeof raw.xAxis !== "object" ||
-      raw.xAxis === null ||
-      typeof raw.yAxis !== "object" ||
-      raw.yAxis === null
-    ) {
-      return null;
-    }
-    return raw as PlotScene;
+    return parseValidatedPlotSceneJson(json) as unknown as PlotScene;
   } catch {
     return null;
   }

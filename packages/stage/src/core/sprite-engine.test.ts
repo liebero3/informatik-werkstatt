@@ -261,4 +261,95 @@ describe("SpriteWorldEngine (Layer C)", () => {
     );
     expect(elapsedMs).toBeLessThan(100);
   });
+
+  it("supports rewinding to every single tick in the 600-tick window (51..60 after 650 ticks), restores every() timers, and clears future queues", () => {
+    const world = new SpriteWorldEngine({ seed: 2026 });
+    const hero = world.spawnSprite({ tag: "hero", x: 10, y: 20 });
+    const hashes = new Map<number, number>();
+    const timerFires: number[] = [];
+
+    // 1.0s timer = 60 ticks
+    world.every(1.0, (t) => {
+      timerFires.push(t);
+    });
+
+    for (let t = 1; t <= 650; t++) {
+      world.stepTick(() => {
+        hero.x += 1;
+        if (t > 600) {
+          world.particles.burst(hero.x, hero.y, "spark", "orange", 4);
+          world.sound.play("beep");
+          world.hud.text(99, 10, 10, `future-${t}`);
+        }
+      });
+      hashes.set(t, world.computeStateHash());
+    }
+
+    // Rewind to ticks 60 down to 51 (the earliest non-keyframe ticks after eviction)
+    // Test descending since rewindToTick truncates future history
+    for (const target of [60, 58, 55, 52, 51]) {
+      expect(world.rewindToTick(target)).toBe(true);
+      expect(world.tick).toBe(target);
+      expect(world.computeStateHash()).toBe(hashes.get(target));
+    }
+
+    // Verify no post-rewind particles/sounds/HUD updates leaked into flush
+    const postRewindPacket = world.flush()!;
+    const decoded = Array.from(decodeCommandBatch(postRewindPacket));
+    expect(decoded.some((c) => c.op === StageOpCode.ParticleBurst)).toBe(false);
+    expect(decoded.some((c) => c.op === StageOpCode.PlaySound)).toBe(false);
+    expect(decoded.some((c) => c.op === StageOpCode.HudUpdate)).toBe(false);
+
+    // Timer rewind regression: run a fresh world to tick 70, rewind to tick 50, step 10 ticks -> fires at tick 60!
+    const timerWorld = new SpriteWorldEngine({ seed: 55 });
+    const fires: number[] = [];
+    timerWorld.every(1.0, (t) => fires.push(t));
+    for (let t = 1; t <= 70; t++) {
+      timerWorld.stepTick();
+    }
+    expect(fires).toEqual([60]);
+
+    expect(timerWorld.rewindToTick(50)).toBe(true);
+    for (let i = 0; i < 10; i++) {
+      timerWorld.stepTick();
+    }
+    expect(timerWorld.tick).toBe(60);
+    expect(fires).toEqual([60, 60]);
+  });
+
+  it("handles wrapAroundStage with +/-Infinity/huge coordinates in O(1) and reflects both vx & vy on inside-corner moveAndBounce", () => {
+    const world = new SpriteWorldEngine({ width: 400, height: 300, originKind: "bottom-left" });
+    const s = world.spawnSprite({ tag: "ship", x: 1e12 + 25, y: -1e12 - 10 });
+    world.wrapAroundStage(s.id);
+    expect(s.x).toBeGreaterThanOrEqual(0);
+    expect(s.x).toBeLessThan(400);
+    expect(s.y).toBeGreaterThanOrEqual(0);
+    expect(s.y).toBeLessThan(300);
+
+    s.x = Number.POSITIVE_INFINITY;
+    s.y = Number.NEGATIVE_INFINITY;
+    world.wrapAroundStage(s.id);
+    expect(s.x).toBe(0);
+    expect(s.y).toBe(0);
+
+    // Inside corner formed by a vertical wall on the right (x=200) and a horizontal wall on top (y=200)
+    world.spawnSprite({ tag: "wall-right", x: 200, y: 150, width: 20, height: 120, solid: true });
+    world.spawnSprite({ tag: "wall-top", x: 150, y: 200, width: 120, height: 20, solid: true });
+    const ball = world.spawnSprite({
+      tag: "ball",
+      x: 175,
+      y: 175,
+      vx: 60,
+      vy: 80,
+      width: 20,
+      height: 20,
+    });
+
+    const bounce = world.moveAndBounce(ball.id, 20, 20, 1);
+    expect(bounce.collided).toBe(true);
+    expect(bounce.collidedX).toBe(true);
+    expect(bounce.collidedY).toBe(true);
+    expect(ball.vx).toBeCloseTo(-60, 5);
+    expect(ball.vy).toBeCloseTo(-80, 5);
+  });
 });

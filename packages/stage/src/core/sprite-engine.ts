@@ -141,6 +141,8 @@ export interface MoveResult {
   readonly x: number;
   readonly y: number;
   readonly collided: boolean;
+  readonly collidedX: boolean;
+  readonly collidedY: boolean;
   readonly collidedIds: readonly number[];
   readonly normalX: number;
   readonly normalY: number;
@@ -196,6 +198,13 @@ interface RecurringTimer {
   readonly callback: (tick: number) => void;
 }
 
+interface TimerSnapshot {
+  readonly id: number;
+  readonly intervalTicks: number;
+  readonly elapsedTicks: number;
+  readonly active: boolean;
+}
+
 interface QueuedParticleBurst {
   readonly x: number;
   readonly y: number;
@@ -227,12 +236,14 @@ interface QueuedHudUpdate {
 interface WorldFullSnapshot {
   readonly tick: number;
   readonly nextSpriteId: number;
+  readonly nextTimerId: number;
   readonly prngState: number;
   readonly score: number;
   readonly usedInputsMask: number;
   readonly camera: CameraSnapshot;
   readonly sprites: readonly SpriteState[];
   readonly hud: readonly HudItemState[];
+  readonly timers: readonly TimerSnapshot[];
 }
 
 interface TickHistoryEntry {
@@ -242,11 +253,13 @@ interface TickHistoryEntry {
   readonly spriteDiff: readonly SpriteState[] | null;
   readonly removedSpriteIds: readonly number[];
   readonly hudSnapshot: readonly HudItemState[];
+  readonly timersSnapshot: readonly TimerSnapshot[];
   readonly camera: CameraSnapshot;
   readonly prngState: number;
   readonly score: number;
   readonly usedInputsMask: number;
   readonly nextSpriteId: number;
+  readonly nextTimerId: number;
 }
 
 const DPAD_KEYS = new Set([
@@ -345,6 +358,7 @@ export class SpriteWorldEngine {
   private readonly assetIdxToKey: string[] = [];
   private readonly hudItems = new Map<number, HudItemState>();
   private readonly timers: RecurringTimer[] = [];
+  private readonly timerRegistry = new Map<number, RecurringTimer>();
 
   private nextSpriteId = 1;
   private nextTimerId = 1;
@@ -725,10 +739,38 @@ export class SpriteWorldEngine {
    * via separating-axis resolution (X then Y, allowing smooth sliding along walls).
    */
   moveAndSlide(spriteId: number, dx: number, dy: number): MoveResult {
+    return this.moveAndSlideInternal(spriteId, dx, dy).result;
+  }
+
+  private moveAndSlideInternal(
+    spriteId: number,
+    dx: number,
+    dy: number,
+  ): {
+    readonly result: MoveResult;
+    readonly normalXPass: readonly [number, number] | null;
+    readonly normalYPass: readonly [number, number] | null;
+  } {
     const sprite = this.sprites.get(spriteId);
     if (sprite === undefined) {
-      return { x: 0, y: 0, collided: false, collidedIds: [], normalX: 0, normalY: 0 };
+      return {
+        result: {
+          x: 0,
+          y: 0,
+          collided: false,
+          collidedX: false,
+          collidedY: false,
+          collidedIds: [],
+          normalX: 0,
+          normalY: 0,
+        },
+        normalXPass: null,
+        normalYPass: null,
+      };
     }
+
+    const safeDx = Number.isFinite(dx) ? dx : 0;
+    const safeDy = Number.isFinite(dy) ? dy : 0;
 
     const solids: SpriteState[] = [];
     for (const other of this.sprites.values()) {
@@ -739,11 +781,15 @@ export class SpriteWorldEngine {
     solids.sort((a, b) => a.id - b.id);
 
     const collidedSet = new Set<number>();
+    let collidedX = false;
+    let collidedY = false;
+    let normalXPass: readonly [number, number] | null = null;
+    let normalYPass: readonly [number, number] | null = null;
     let lastNx = 0;
     let lastNy = 0;
 
     // Resolve X axis first
-    sprite.x += dx;
+    sprite.x += safeDx;
     for (let i = 0; i < solids.length; i++) {
       const other = solids[i]!;
       const info = testShapes(
@@ -754,13 +800,15 @@ export class SpriteWorldEngine {
         sprite.x += info.normalX * info.depth;
         sprite.y += info.normalY * info.depth;
         collidedSet.add(other.id);
+        collidedX = true;
+        normalXPass = [info.normalX, info.normalY];
         lastNx = info.normalX;
         lastNy = info.normalY;
       }
     }
 
     // Resolve Y axis second
-    sprite.y += dy;
+    sprite.y += safeDy;
     for (let i = 0; i < solids.length; i++) {
       const other = solids[i]!;
       const info = testShapes(
@@ -771,24 +819,33 @@ export class SpriteWorldEngine {
         sprite.x += info.normalX * info.depth;
         sprite.y += info.normalY * info.depth;
         collidedSet.add(other.id);
+        collidedY = true;
+        normalYPass = [info.normalX, info.normalY];
         lastNx = info.normalX;
         lastNy = info.normalY;
       }
     }
 
     return {
-      x: sprite.x,
-      y: sprite.y,
-      collided: collidedSet.size > 0,
-      collidedIds: Array.from(collidedSet).sort((a, b) => a - b),
-      normalX: lastNx,
-      normalY: lastNy,
+      result: {
+        x: sprite.x,
+        y: sprite.y,
+        collided: collidedSet.size > 0,
+        collidedX,
+        collidedY,
+        collidedIds: Array.from(collidedSet).sort((a, b) => a - b),
+        normalX: lastNx,
+        normalY: lastNy,
+      },
+      normalXPass,
+      normalYPass,
     };
   }
 
   /**
    * Moves a sprite by `(dx, dy)`, resolves collisions against `solid` sprites,
-   * and reflects `(vx, vy)` across the collision normal scaled by `restitution` (default `1`).
+   * and reflects `(vx, vy)` across each axis collision normal independently (handling inside corners)
+   * scaled by `restitution` (default `1`).
    */
   moveAndBounce(
     spriteId: number,
@@ -796,19 +853,27 @@ export class SpriteWorldEngine {
     dy: number,
     restitution = 1,
   ): MoveResult {
-    const res = this.moveAndSlide(spriteId, dx, dy);
-    if (res.collided) {
+    const { result, normalXPass, normalYPass } = this.moveAndSlideInternal(spriteId, dx, dy);
+    if (result.collided) {
       const sprite = this.sprites.get(spriteId);
       if (sprite !== undefined) {
-        const dot = sprite.vx * res.normalX + sprite.vy * res.normalY;
-        if (dot < 0) {
-          const factor = 1 + Math.max(0, restitution);
-          sprite.vx -= factor * dot * res.normalX;
-          sprite.vy -= factor * dot * res.normalY;
+        const factor = 1 + Math.max(0, Number.isFinite(restitution) ? restitution : 1);
+        const reflect = (nx: number, ny: number): void => {
+          const dot = sprite.vx * nx + sprite.vy * ny;
+          if (dot < 0) {
+            sprite.vx -= factor * dot * nx;
+            sprite.vy -= factor * dot * ny;
+          }
+        };
+        if (normalXPass !== null) {
+          reflect(normalXPass[0], normalXPass[1]);
+        }
+        if (normalYPass !== null) {
+          reflect(normalYPass[0], normalYPass[1]);
         }
       }
     }
-    return res;
+    return result;
   }
 
   /**
@@ -825,6 +890,9 @@ export class SpriteWorldEngine {
     const minY = bounds.minY + hh;
     const maxY = bounds.maxY - hh;
 
+    if (!Number.isFinite(sprite.x)) sprite.x = minX;
+    if (!Number.isFinite(sprite.y)) sprite.y = minY;
+
     if (minX <= maxX) {
       if (sprite.x < minX) sprite.x = minX;
       else if (sprite.x > maxX) sprite.x = maxX;
@@ -836,7 +904,8 @@ export class SpriteWorldEngine {
   }
 
   /**
-   * Wraps the sprite seamlessly across opposite stage edges (Asteroids-style).
+   * Wraps the sprite seamlessly across opposite stage edges (Asteroids-style) in O(1) time.
+   * Non-finite coordinates are safely reset to the stage minimum bound.
    */
   wrapAroundStage(spriteId: number): void {
     const sprite = this.sprites.get(spriteId);
@@ -845,10 +914,17 @@ export class SpriteWorldEngine {
     const spanX = bounds.maxX - bounds.minX;
     const spanY = bounds.maxY - bounds.minY;
 
-    while (sprite.x < bounds.minX) sprite.x += spanX;
-    while (sprite.x > bounds.maxX) sprite.x -= spanX;
-    while (sprite.y < bounds.minY) sprite.y += spanY;
-    while (sprite.y > bounds.maxY) sprite.y -= spanY;
+    if (!Number.isFinite(sprite.x) || spanX <= 0) {
+      sprite.x = bounds.minX;
+    } else {
+      sprite.x = ((((sprite.x - bounds.minX) % spanX) + spanX) % spanX) + bounds.minX;
+    }
+
+    if (!Number.isFinite(sprite.y) || spanY <= 0) {
+      sprite.y = bounds.minY;
+    } else {
+      sprite.y = ((((sprite.y - bounds.minY) % spanY) + spanY) % spanY) + bounds.minY;
+    }
   }
 
   // --- Input State & Automatic `usedInputsMask` Tracking ---
@@ -1002,7 +1078,9 @@ export class SpriteWorldEngine {
     }
     const intervalTicks = Math.max(1, Math.round(intervalSec / FIXED_DT));
     const id = this.nextTimerId++;
-    this.timers.push({ id, intervalTicks, elapsedTicks: 0, callback });
+    const timer: RecurringTimer = { id, intervalTicks, elapsedTicks: 0, callback };
+    this.timers.push(timer);
+    this.timerRegistry.set(id, timer);
     return id;
   }
 
@@ -1241,6 +1319,15 @@ export class SpriteWorldEngine {
 
   // --- 600-Tick Game Time-Travel Ring Buffer ---
 
+  private snapshotTimers(): TimerSnapshot[] {
+    return this.timers.map((t) => ({
+      id: t.id,
+      intervalTicks: t.intervalTicks,
+      elapsedTicks: t.elapsedTicks,
+      active: true,
+    }));
+  }
+
   private captureFullSnapshot(): WorldFullSnapshot {
     const sprites: SpriteState[] = [];
     for (const s of this.sprites.values()) {
@@ -1251,12 +1338,14 @@ export class SpriteWorldEngine {
     return {
       tick: this._tick,
       nextSpriteId: this.nextSpriteId,
+      nextTimerId: this.nextTimerId,
       prngState: this.prng.getState(),
       score: this._score,
       usedInputsMask: this._usedInputsMask,
       camera: this.camera.getState(),
       sprites,
       hud: this.hud.getAll().map((h) => ({ ...h })),
+      timers: this.snapshotTimers(),
     };
   }
 
@@ -1264,6 +1353,7 @@ export class SpriteWorldEngine {
     const isKeyframe = forceKeyframe || this.history.length === 0;
     const camera = this.camera.getState();
     const hudSnapshot = this.hud.getAll().map((h) => ({ ...h }));
+    const timersSnapshot = this.snapshotTimers();
 
     let entry: TickHistoryEntry;
     if (isKeyframe) {
@@ -1274,11 +1364,13 @@ export class SpriteWorldEngine {
         spriteDiff: null,
         removedSpriteIds: [],
         hudSnapshot,
+        timersSnapshot,
         camera,
         prngState: this.prng.getState(),
         score: this._score,
         usedInputsMask: this._usedInputsMask,
         nextSpriteId: this.nextSpriteId,
+        nextTimerId: this.nextTimerId,
       };
     } else {
       const changed: SpriteState[] = [];
@@ -1301,11 +1393,13 @@ export class SpriteWorldEngine {
         spriteDiff: changed,
         removedSpriteIds: removed,
         hudSnapshot,
+        timersSnapshot,
         camera,
         prngState: this.prng.getState(),
         score: this._score,
         usedInputsMask: this._usedInputsMask,
         nextSpriteId: this.nextSpriteId,
+        nextTimerId: this.nextTimerId,
       };
     }
 
@@ -1317,19 +1411,20 @@ export class SpriteWorldEngine {
 
     this.history.push(entry);
     if (this.history.length > TIME_TRAVEL_CAPACITY) {
-      this.history.shift();
-      // Ensure oldest remaining entry in ring buffer is always a self-contained keyframe
-      if (this.history.length > 0 && this.history[0]!.snapshot === null) {
-        const reconstructed = this.reconstructAtHistoryIndex(0);
-        if (reconstructed !== null) {
-          this.history[0] = {
-            ...this.history[0]!,
-            snapshot: reconstructed,
+      // Materialize history[1] as a full keyframe BEFORE evicting history[0]
+      // so the oldest remaining tick in the 600-tick window is always self-contained!
+      if (this.history.length > 1 && this.history[1]!.snapshot === null) {
+        const promoted = this.reconstructAtHistoryIndex(1);
+        if (promoted !== null) {
+          this.history[1] = {
+            ...this.history[1]!,
+            snapshot: promoted,
             spriteDiff: null,
             removedSpriteIds: [],
           };
         }
       }
+      this.history.shift();
     }
   }
 
@@ -1376,17 +1471,19 @@ export class SpriteWorldEngine {
     return {
       tick: lastEntry.tick,
       nextSpriteId: lastEntry.nextSpriteId,
+      nextTimerId: lastEntry.nextTimerId,
       prngState: lastEntry.prngState,
       score: lastEntry.score,
       usedInputsMask: lastEntry.usedInputsMask,
       camera: lastEntry.camera,
       sprites,
       hud: lastEntry.hudSnapshot.map((h) => ({ ...h })),
+      timers: lastEntry.timersSnapshot.map((t) => ({ ...t })),
     };
   }
 
   /**
-   * Deterministically restores sprites, camera, HUD, PRNG state, and score to `targetTick`
+   * Deterministically restores sprites, camera, HUD, timers, PRNG state, and score to `targetTick`
    * from the 600-tick ring buffer in `< 2 ms`. Returns `true` if `targetTick` was found.
    */
   rewindToTick(targetTick: number): boolean {
@@ -1412,6 +1509,7 @@ export class SpriteWorldEngine {
 
     this._tick = restored.tick;
     this.nextSpriteId = restored.nextSpriteId;
+    this.nextTimerId = restored.nextTimerId;
     this.prng.setState(restored.prngState);
     this._score = restored.score;
     this._usedInputsMask = restored.usedInputsMask;
@@ -1441,6 +1539,25 @@ export class SpriteWorldEngine {
       const h = restored.hud[i]!;
       this.hudItems.set(h.id, { ...h });
     }
+
+    // Restore recurring timers & elapsed counters cleanly
+    this.timers.length = 0;
+    for (let i = 0; i < restored.timers.length; i++) {
+      const ts = restored.timers[i]!;
+      if (!ts.active) continue;
+      const registered = this.timerRegistry.get(ts.id);
+      if (registered !== undefined) {
+        registered.elapsedTicks = ts.elapsedTicks;
+        this.timers.push(registered);
+      }
+    }
+
+    // Clear any post-rewind transient queues and timestep accumulator
+    this.queuedParticles.length = 0;
+    this.queuedSounds.length = 0;
+    this.queuedHudUpdates.length = 0;
+    this.accumulatorSec = 0;
+    this.lastCollisions = [];
 
     // Truncate future history entries after rewind point
     this.history.length = foundIdx + 1;

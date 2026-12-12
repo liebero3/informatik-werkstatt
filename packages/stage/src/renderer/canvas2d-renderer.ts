@@ -12,6 +12,7 @@ import {
   GridItemActionCode,
   GridTileCode,
   HudKindCode,
+  MAX_PARTICLES_PER_BURST,
   SpriteHitboxShapeCode,
   StageOriginKind,
   TurtleHeadingModeCode,
@@ -1352,11 +1353,12 @@ export class StageCanvas2DRenderer implements StagePort {
     // 2. Deterministic ParticleBursts
     for (let i = 0; i < this.renderState.particleBursts.length; i++) {
       const burst = this.renderState.particleBursts[i]!;
+      const safeCount = Math.min(MAX_PARTICLES_PER_BURST, Math.max(0, Math.floor(burst.count)));
       const prng = new StagePrng(burst.seed);
       const origin = this.worldToCameraScreen(burst.x, burst.y, vp);
       ctx.save();
       ctx.fillStyle = rgbaToCss(burst.rgba);
-      for (let j = 0; j < burst.count; j++) {
+      for (let j = 0; j < safeCount; j++) {
         const angle = prng.nextFloat() * Math.PI * 2;
         const dist = prng.nextRange(4, 28) * scale;
         const rad = Math.max(1.5, prng.nextRange(1.5, 4) * scale);

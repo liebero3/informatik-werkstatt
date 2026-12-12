@@ -54,6 +54,20 @@ export interface ObbShape {
 
 export type CollisionShape = AabbShape | CircleShape | ObbShape;
 
+/** Hard cap on spatial-hash cells touched per insert/query to prevent OOM on giant AABBs. */
+export const MAX_CELLS_PER_BODY = 1024;
+
+function isFiniteAabb(aabb: Aabb): boolean {
+  return (
+    Number.isFinite(aabb.minX) &&
+    Number.isFinite(aabb.minY) &&
+    Number.isFinite(aabb.maxX) &&
+    Number.isFinite(aabb.maxY) &&
+    aabb.minX <= aabb.maxX &&
+    aabb.minY <= aabb.maxY
+  );
+}
+
 function clamp(v: number, lo: number, hi: number): number {
   if (v < lo) return lo;
   if (v > hi) return hi;
@@ -115,6 +129,22 @@ export function computeShapeBroadPhaseAabb(shape: CollisionShape): Aabb {
  * Narrow-phase AABB vs AABB test.
  */
 export function testAabbVsAabb(a: AabbShape, b: AabbShape): CollisionInfo {
+  if (
+    !Number.isFinite(a.cx) ||
+    !Number.isFinite(a.cy) ||
+    !Number.isFinite(a.halfW) ||
+    !Number.isFinite(a.halfH) ||
+    !Number.isFinite(b.cx) ||
+    !Number.isFinite(b.cy) ||
+    !Number.isFinite(b.halfW) ||
+    !Number.isFinite(b.halfH) ||
+    a.halfW < 0 ||
+    a.halfH < 0 ||
+    b.halfW < 0 ||
+    b.halfH < 0
+  ) {
+    return NO_COLLISION;
+  }
   const dx = a.cx - b.cx;
   const dy = a.cy - b.cy;
   const overlapX = a.halfW + b.halfW - Math.abs(dx);
@@ -142,6 +172,18 @@ export function testAabbVsAabb(a: AabbShape, b: AabbShape): CollisionInfo {
  * Narrow-phase Circle vs Circle test.
  */
 export function testCircleVsCircle(a: CircleShape, b: CircleShape): CollisionInfo {
+  if (
+    !Number.isFinite(a.cx) ||
+    !Number.isFinite(a.cy) ||
+    !Number.isFinite(a.radius) ||
+    !Number.isFinite(b.cx) ||
+    !Number.isFinite(b.cy) ||
+    !Number.isFinite(b.radius) ||
+    a.radius < 0 ||
+    b.radius < 0
+  ) {
+    return NO_COLLISION;
+  }
   const dx = a.cx - b.cx;
   const dy = a.cy - b.cy;
   const rSum = a.radius + b.radius;
@@ -164,6 +206,20 @@ export function testCircleVsCircle(a: CircleShape, b: CircleShape): CollisionInf
  * Narrow-phase Circle vs AABB test. Normal points from AABB toward Circle.
  */
 export function testCircleVsAabb(circle: CircleShape, box: AabbShape): CollisionInfo {
+  if (
+    !Number.isFinite(circle.cx) ||
+    !Number.isFinite(circle.cy) ||
+    !Number.isFinite(circle.radius) ||
+    !Number.isFinite(box.cx) ||
+    !Number.isFinite(box.cy) ||
+    !Number.isFinite(box.halfW) ||
+    !Number.isFinite(box.halfH) ||
+    circle.radius < 0 ||
+    box.halfW < 0 ||
+    box.halfH < 0
+  ) {
+    return NO_COLLISION;
+  }
   const dx = circle.cx - box.cx;
   const dy = circle.cy - box.cy;
   const clampedX = clamp(dx, -box.halfW, box.halfW);
@@ -206,6 +262,21 @@ export function testCircleVsAabb(circle: CircleShape, box: AabbShape): Collision
  * Narrow-phase Circle vs rotated OBB test by transforming the circle into OBB-local space.
  */
 export function testCircleVsObb(circle: CircleShape, obb: ObbShape): CollisionInfo {
+  if (
+    !Number.isFinite(circle.cx) ||
+    !Number.isFinite(circle.cy) ||
+    !Number.isFinite(circle.radius) ||
+    !Number.isFinite(obb.cx) ||
+    !Number.isFinite(obb.cy) ||
+    !Number.isFinite(obb.halfW) ||
+    !Number.isFinite(obb.halfH) ||
+    !Number.isFinite(obb.rotRad) ||
+    circle.radius < 0 ||
+    obb.halfW < 0 ||
+    obb.halfH < 0
+  ) {
+    return NO_COLLISION;
+  }
   const cos = Math.cos(obb.rotRad);
   const sin = Math.sin(obb.rotRad);
   const relX = circle.cx - obb.cx;
@@ -236,6 +307,24 @@ export function testCircleVsObb(circle: CircleShape, obb: ObbShape): CollisionIn
  * Narrow-phase OBB vs OBB test using the Separating Axis Theorem (SAT) across all 4 face normals.
  */
 export function testObbVsObb(a: ObbShape, b: ObbShape): CollisionInfo {
+  if (
+    !Number.isFinite(a.cx) ||
+    !Number.isFinite(a.cy) ||
+    !Number.isFinite(a.halfW) ||
+    !Number.isFinite(a.halfH) ||
+    !Number.isFinite(a.rotRad) ||
+    !Number.isFinite(b.cx) ||
+    !Number.isFinite(b.cy) ||
+    !Number.isFinite(b.halfW) ||
+    !Number.isFinite(b.halfH) ||
+    !Number.isFinite(b.rotRad) ||
+    a.halfW < 0 ||
+    a.halfH < 0 ||
+    b.halfW < 0 ||
+    b.halfH < 0
+  ) {
+    return NO_COLLISION;
+  }
   const cosA = Math.cos(a.rotRad);
   const sinA = Math.sin(a.rotRad);
   const cosB = Math.cos(b.rotRad);
@@ -348,21 +437,43 @@ export class SpatialHash {
   readonly cellSize: number;
   private readonly invCellSize: number;
   private readonly buckets = new Map<string, number[]>();
+  private readonly oversized = new Set<number>();
+  private readonly allIds = new Set<number>();
 
   constructor(cellSize = 64) {
-    this.cellSize = Math.max(1, cellSize);
+    this.cellSize = Number.isFinite(cellSize) && cellSize >= 1 ? cellSize : 64;
     this.invCellSize = 1 / this.cellSize;
   }
 
   clear(): void {
     this.buckets.clear();
+    this.oversized.clear();
+    this.allIds.clear();
   }
 
   insert(id: number, aabb: Aabb): void {
+    if (!isFiniteAabb(aabb)) return;
     const minCx = Math.floor(aabb.minX * this.invCellSize);
     const maxCx = Math.floor(aabb.maxX * this.invCellSize);
     const minCy = Math.floor(aabb.minY * this.invCellSize);
     const maxCy = Math.floor(aabb.maxY * this.invCellSize);
+
+    const spanX = maxCx - minCx + 1;
+    const spanY = maxCy - minCy + 1;
+    this.allIds.add(id);
+
+    if (
+      !Number.isFinite(spanX) ||
+      !Number.isFinite(spanY) ||
+      spanX <= 0 ||
+      spanY <= 0 ||
+      spanX > MAX_CELLS_PER_BODY ||
+      spanY > MAX_CELLS_PER_BODY ||
+      spanX * spanY > MAX_CELLS_PER_BODY
+    ) {
+      this.oversized.add(id);
+      return;
+    }
 
     for (let cy = minCy; cy <= maxCy; cy++) {
       for (let cx = minCx; cx <= maxCx; cx++) {
@@ -381,12 +492,27 @@ export class SpatialHash {
    * Returns all unique IDs occupying any cell overlapped by `aabb`, sorted ascending.
    */
   queryAabb(aabb: Aabb): number[] {
+    if (!isFiniteAabb(aabb)) return [];
     const minCx = Math.floor(aabb.minX * this.invCellSize);
     const maxCx = Math.floor(aabb.maxX * this.invCellSize);
     const minCy = Math.floor(aabb.minY * this.invCellSize);
     const maxCy = Math.floor(aabb.maxY * this.invCellSize);
 
-    const found = new Set<number>();
+    const spanX = maxCx - minCx + 1;
+    const spanY = maxCy - minCy + 1;
+    if (
+      !Number.isFinite(spanX) ||
+      !Number.isFinite(spanY) ||
+      spanX <= 0 ||
+      spanY <= 0 ||
+      spanX > MAX_CELLS_PER_BODY ||
+      spanY > MAX_CELLS_PER_BODY ||
+      spanX * spanY > MAX_CELLS_PER_BODY
+    ) {
+      return Array.from(this.allIds).sort((a, b) => a - b);
+    }
+
+    const found = new Set<number>(this.oversized);
     for (let cy = minCy; cy <= maxCy; cy++) {
       for (let cx = minCx; cx <= maxCx; cx++) {
         const bucket = this.buckets.get(`${cx},${cy}`);
@@ -406,21 +532,32 @@ export class SpatialHash {
     const seen = new Set<string>();
     const pairs: Array<readonly [number, number]> = [];
 
+    const addPair = (idA: number, idB: number): void => {
+      if (idA === idB) return;
+      const lo = idA < idB ? idA : idB;
+      const hi = idA < idB ? idB : idA;
+      const pairKey = `${lo}:${hi}`;
+      if (!seen.has(pairKey)) {
+        seen.add(pairKey);
+        pairs.push([lo, hi]);
+      }
+    };
+
     for (const bucket of this.buckets.values()) {
       const len = bucket.length;
       if (len < 2) continue;
       for (let i = 0; i < len; i++) {
         const idA = bucket[i]!;
         for (let j = i + 1; j < len; j++) {
-          const idB = bucket[j]!;
-          if (idA === idB) continue;
-          const lo = idA < idB ? idA : idB;
-          const hi = idA < idB ? idB : idA;
-          const pairKey = `${lo}:${hi}`;
-          if (!seen.has(pairKey)) {
-            seen.add(pairKey);
-            pairs.push([lo, hi]);
-          }
+          addPair(idA, bucket[j]!);
+        }
+      }
+    }
+
+    if (this.oversized.size > 0) {
+      for (const bigId of this.oversized) {
+        for (const otherId of this.allIds) {
+          addPair(bigId, otherId);
         }
       }
     }

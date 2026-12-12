@@ -191,4 +191,30 @@ describe("SpatialHash broad-phase equivalence", () => {
     expect(brutePairs.length).toBeGreaterThan(20);
     expect(hashPairs).toEqual(brutePairs);
   });
+
+  it("handles NaN/Infinity coordinates and giant AABBs safely without hanging or OOM", () => {
+    const hash = new SpatialHash(64);
+    // Non-finite AABBs must be ignored safely
+    hash.insert(1, { minX: Number.NaN, minY: 0, maxX: 10, maxY: 10 });
+    hash.insert(2, { minX: Number.NEGATIVE_INFINITY, minY: 0, maxX: Number.POSITIVE_INFINITY, maxY: 10 });
+    expect(hash.queryAabb({ minX: Number.NaN, minY: 0, maxX: 10, maxY: 10 })).toEqual([]);
+    expect(hash.queryPairs()).toEqual([]);
+
+    // Giant AABB exceeding MAX_CELLS_PER_BODY falls back to oversized set without OOM
+    hash.insert(10, { minX: 0, minY: 0, maxX: 10, maxY: 10 });
+    hash.insert(20, { minX: -1e9, minY: -1e9, maxX: 1e9, maxY: 1e9 });
+    expect(hash.queryAabb({ minX: 0, minY: 0, maxX: 5, maxY: 5 })).toEqual([10, 20]);
+    expect(hash.queryPairs()).toEqual([[10, 20]]);
+
+    // All narrow-phase tests return NO_COLLISION on NaN or Infinity inputs
+    const validBox = { kind: "aabb" as const, cx: 0, cy: 0, halfW: 10, halfH: 10 };
+    const validCircle = { kind: "circle" as const, cx: 0, cy: 0, radius: 10 };
+    const validObb = { kind: "obb" as const, cx: 0, cy: 0, halfW: 10, halfH: 10, rotRad: 0.5 };
+
+    expect(testAabbVsAabb({ ...validBox, cx: Number.NaN }, validBox).collided).toBe(false);
+    expect(testCircleVsCircle({ ...validCircle, radius: Number.POSITIVE_INFINITY }, validCircle).collided).toBe(false);
+    expect(testCircleVsAabb({ ...validCircle, cy: Number.NaN }, validBox).collided).toBe(false);
+    expect(testCircleVsObb(validCircle, { ...validObb, rotRad: Number.NaN }).collided).toBe(false);
+    expect(testObbVsObb({ ...validObb, halfW: Number.POSITIVE_INFINITY }, validObb).collided).toBe(false);
+  });
 });

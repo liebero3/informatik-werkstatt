@@ -273,7 +273,19 @@ describe("CommandBatchEncoder & decodeCommandBatch", () => {
     new Uint8ClampedArray(raster).set([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255]);
     encoder.emitPixelBlitRect(4, 8, 2, 2, raster);
 
-    const plotJson = JSON.stringify({ schema: "oide.plot-scene.v1", title: "Test", series: [] });
+    const plotJson = JSON.stringify({
+      schema: "oide.plot-scene.v1",
+      width: 800,
+      height: 600,
+      title: "Test",
+      xLabel: "x",
+      yLabel: "y",
+      grid: true,
+      legend: false,
+      xAxis: { min: 0, max: 10, step: 2, ticks: [0, 2, 4, 6, 8, 10] },
+      yAxis: { min: 0, max: 10, step: 2, ticks: [0, 2, 4, 6, 8, 10] },
+      series: [],
+    });
     encoder.emitPlotCommit(plotJson);
 
     const packet = encoder.flush()!;
@@ -396,7 +408,38 @@ describe("CommandBatchEncoder & decodeCommandBatch", () => {
           floats: new Float32Array([10, 20]),
         }),
       ),
-    ).toThrow(/negative count/);
+    ).toThrow(/out of bounds/);
+
+    // DoS ParticleBurst count = 0x7fffffff
+    expect(() =>
+      Array.from(
+        decodeCommandBatch({
+          ...basePacket,
+          ops: new Int32Array([StageOpCode.ParticleBurst, 1, -1, 4, 0, 0, 0x7fffffff, 1]),
+          floats: new Float32Array([10, 20]),
+        }),
+      ),
+    ).toThrow(/out of bounds/);
+
+    // Non-finite float (NaN / Infinity) in SetCamera and SpriteFrameBatch
+    expect(() =>
+      Array.from(
+        decodeCommandBatch({
+          ...basePacket,
+          ops: new Int32Array([StageOpCode.SetCamera, 1, -1, 0]),
+          floats: new Float32Array([Number.NaN, 0, 1, 0, 0]),
+        }),
+      ),
+    ).toThrow(/non-finite float/);
+    expect(() =>
+      Array.from(
+        decodeCommandBatch({
+          ...basePacket,
+          ops: new Int32Array([StageOpCode.SpriteFrameBatch, 1, -1, 1, 1]),
+          floats: new Float32Array([1, 0, 0, Number.POSITIVE_INFINITY, 0, 0, 1, 1, 1, 0, 0]),
+        }),
+      ),
+    ).toThrow(/non-finite float/);
 
     // PixelBlitRect missing/out-of-bounds rasterIndex
     expect(() =>
@@ -431,6 +474,44 @@ describe("CommandBatchEncoder & decodeCommandBatch", () => {
           floats: new Float32Array([]),
         }),
       ),
-    ).toThrow(/invalid JSON/);
+    ).toThrow(/Invalid JSON/);
+
+    // PlotCommit forbidden __proto__ key
+    expect(() =>
+      Array.from(
+        decodeCommandBatch({
+          ...basePacket,
+          strings: [`{"schema":"oide.plot-scene.v1","__proto__":{"polluted":true}}`],
+          ops: new Int32Array([StageOpCode.PlotCommit, 1, -1, 1, 0]),
+          floats: new Float32Array([]),
+        }),
+      ),
+    ).toThrow(/Forbidden JSON key/);
+
+    // PlotCommit malformed subfields (non-array ticks / bad series point)
+    expect(() =>
+      Array.from(
+        decodeCommandBatch({
+          ...basePacket,
+          strings: [
+            JSON.stringify({
+              schema: "oide.plot-scene.v1",
+              width: 800,
+              height: 600,
+              title: "Bad",
+              xLabel: "x",
+              yLabel: "y",
+              grid: true,
+              legend: false,
+              xAxis: { min: 0, max: 1, step: 1, ticks: "not-an-array" },
+              yAxis: { min: 0, max: 1, step: 1, ticks: [0, 1] },
+              series: [],
+            }),
+          ],
+          ops: new Int32Array([StageOpCode.PlotCommit, 1, -1, 1, 0]),
+          floats: new Float32Array([]),
+        }),
+      ),
+    ).toThrow(/xAxis\.ticks/);
   });
 });

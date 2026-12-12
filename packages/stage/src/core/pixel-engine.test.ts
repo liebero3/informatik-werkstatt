@@ -118,4 +118,31 @@ describe("PixelCanvasEngine & computePixelDiff (Layer D)", () => {
     expect(failCheck.passed).toBe(false);
     expect(failCheck.reason).toContain("match ratio");
   });
+
+  it("clips giant/non-finite drawLine, preserves self-overlapping blit, and rejects mismatched dimensions in computePixelDiff", () => {
+    const canvas = new PixelCanvasEngine(16, 16);
+    // Non-finite drawLine is safely ignored
+    canvas.drawLine(Number.NaN, 0, 10, 10, 255, 0, 0);
+    canvas.drawLine(0, Number.POSITIVE_INFINITY, 10, 10, 255, 0, 0);
+    // Giant coordinates clipped via Liang-Barsky in O(width) instead of looping 1e12 times
+    const t0 = performance.now();
+    canvas.drawLine(-1e9, -1e9, 1e9, 1e9, 255, 0, 0);
+    expect(performance.now() - t0).toBeLessThan(20);
+    expect(canvas.getPixel(0, 0)).toEqual({ r: 255, g: 0, b: 0, a: 255 });
+    expect(canvas.getPixel(15, 15)).toEqual({ r: 255, g: 0, b: 0, a: 255 });
+
+    // Self-overlapping blit (+1, 0) must shift cleanly without smearing
+    const shift = new PixelCanvasEngine(4, 2);
+    shift.setPixel(0, 0, 255, 0, 0, 255);
+    shift.setPixel(1, 0, 0, 255, 0, 255);
+    shift.blit(shift, 1, 0);
+    expect(shift.getPixel(1, 0)).toEqual({ r: 255, g: 0, b: 0, a: 255 });
+    expect(shift.getPixel(2, 0)).toEqual({ r: 0, g: 255, b: 0, a: 255 });
+    expect(shift.getPixel(3, 0)).toEqual({ r: 0, g: 0, b: 0, a: 255 });
+
+    // Dimension mismatch (8x2 vs 4x4 have identical byte length = 64 bytes, must throw!)
+    const wide = new PixelCanvasEngine(8, 2);
+    const square = new PixelCanvasEngine(4, 4);
+    expect(() => computePixelDiff(wide, square)).toThrow(/dimension mismatch/);
+  });
 });
