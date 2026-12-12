@@ -32,6 +32,10 @@
     "./web": {
       "types": "./dist/web/index.d.ts",
       "import": "./dist/web/index.js"
+    },
+    "./python": {
+      "types": "./dist/python/index.d.ts",
+      "import": "./dist/python/index.js"
     }
   },
   "scripts": {
