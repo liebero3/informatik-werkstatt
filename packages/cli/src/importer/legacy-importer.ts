@@ -1,10 +1,13 @@
 import { createHash, randomBytes } from "node:crypto";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
@@ -15,6 +18,10 @@ import * as zlib from "node:zlib";
 export const EXIT_CODE_OK = 0;
 export const EXIT_CODE_ERROR = 1;
 export const EXIT_CODE_ACTIVE_EXAM = 2;
+
+const MAX_DB_DUMP_BYTES = 64 * 1024 * 1024; // 64 MiB cap against zlib bombs & oversized dumps
+const MAX_SPRITESHEET_BYTES = 32 * 1024 * 1024; // 32 MiB cap for spritesheet ZIPs
+const SQLITE_MAGIC_HEADER = "SQLite format 3\0";
 
 export interface ImportLegacyDbOptions {
   readonly sourcePath: string;
@@ -164,21 +171,19 @@ function getTableNames(db: DatabaseSync): Set<string> {
   return new Set(rows.map((r) => r.name));
 }
 
+function quoteIdent(name: string): string {
+  return `"${name.replace(/"/g, '""')}"`;
+}
+
 function getColumnNames(db: DatabaseSync, tableName: string): Set<string> {
-  if (!/^[a-zA-Z0-9_]+$/.test(tableName)) {
-    return new Set();
-  }
   const rows = db
-    .prepare(`PRAGMA table_info("${tableName}")`)
+    .prepare(`PRAGMA table_info(${quoteIdent(tableName)})`)
     .all() as Array<{ name: string }>;
   return new Set(rows.map((r) => r.name));
 }
 
 function readAllRows(db: DatabaseSync, tableName: string): SqlRow[] {
-  if (!/^[a-zA-Z0-9_]+$/.test(tableName)) {
-    return [];
-  }
-  return db.prepare(`SELECT * FROM "${tableName}"`).all() as SqlRow[];
+  return db.prepare(`SELECT * FROM ${quoteIdent(tableName)}`).all() as SqlRow[];
 }
 
 function asString(val: unknown, fallback = ""): string {
@@ -299,13 +304,14 @@ export function resolveSafeSpritesheetPath(
   }
   const normalizedRel = relativePath.replace(/\\/g, "/");
   const segments = normalizedRel.split("/");
-  if (segments.some((s) => s === ".." || s.length === 0)) {
-    return { ok: false, reason: "Path traversal segment ('..') detected in spritesheet path" };
+  if (segments.some((s) => s === "." || s === ".." || s.length === 0)) {
+    return { ok: false, reason: "Invalid or traversal segment ('.' or '..') in spritesheet path" };
   }
 
   const spritesRoot = path.resolve(dataDir, "sprites");
   const resolved = path.resolve(spritesRoot, normalizedRel);
-  if (resolved !== spritesRoot && !resolved.startsWith(spritesRoot + path.sep)) {
+  const rel = path.relative(spritesRoot, resolved);
+  if (rel.length === 0 || rel.startsWith("..") || path.isAbsolute(rel)) {
     return { ok: false, reason: "Resolved spritesheet path escapes sprites directory" };
   }
 
@@ -489,6 +495,19 @@ function checkDualActiveExamGate(
   return violations;
 }
 
+function isSuspectLtiTaRole(ltiRole: string): boolean {
+  const tokens = ltiRole
+    .toLowerCase()
+    .split(/[/#,:\s;]+/)
+    .filter((t) => t.length > 0);
+  return tokens.some(
+    (t) =>
+      t === "teachingassistant" ||
+      t === "contentdeveloper" ||
+      t === "ta",
+  );
+}
+
 function detectSuspectTaEscalations(
   sourceDb: DatabaseSync,
   tables: ReadonlySet<string>,
@@ -534,12 +553,7 @@ function detectSuspectTaEscalations(
     const rawRole = asString(u["school_role"] ?? u["role"] ?? "").toLowerCase();
 
     let reason: string | null = null;
-    if (
-      isTeacher &&
-      (ltiRole.includes("teachingassistant") ||
-        ltiRole.includes("contentdeveloper") ||
-        ltiRole.includes("ta"))
-    ) {
+    if (isTeacher && isSuspectLtiTaRole(ltiRole)) {
       reason = `LTI TA/ContentDeveloper role ('${ltiRole}') has global is_teacher=1`;
     } else if (isTeacher && isLti && rawRole === "student") {
       reason = "Mismatched flags: is_teacher=1 with LTI student role";
@@ -562,6 +576,14 @@ function detectSuspectTaEscalations(
   return { escalations, suspectUserIds };
 }
 
+function hasSqliteMagicHeader(buf: Buffer): boolean {
+  return (
+    buf.byteLength >= SQLITE_MAGIC_HEADER.length &&
+    buf.subarray(0, SQLITE_MAGIC_HEADER.length).toString("ascii") ===
+      SQLITE_MAGIC_HEADER
+  );
+}
+
 function decodeDatabaseDump(
   rawDump: Uint8Array,
 ): { readonly ok: true; readonly payload: Buffer } | { readonly ok: false; readonly reason: string } {
@@ -570,27 +592,40 @@ function decodeDatabaseDump(
     return { ok: false, reason: "Empty database dump" };
   }
   // Check raw SQLite header "SQLite format 3\0"
-  if (
-    buf.byteLength >= 16 &&
-    buf.subarray(0, 16).toString("ascii") === "SQLite format 3\0"
-  ) {
-    return { ok: true, payload: buf };
-  }
-  // Try zlib inflate / unzip
-  try {
-    const inflated = zlib.inflateSync(buf);
-    return { ok: true, payload: Buffer.from(inflated) };
-  } catch {
-    try {
-      const unzipped = zlib.unzipSync(buf);
-      return { ok: true, payload: Buffer.from(unzipped) };
-    } catch (err: unknown) {
+  if (hasSqliteMagicHeader(buf)) {
+    if (buf.byteLength > MAX_DB_DUMP_BYTES) {
       return {
         ok: false,
-        reason: `Failed to decompress database dump: ${err instanceof Error ? err.message : String(err)}`,
+        reason: `Raw database dump exceeds ${MAX_DB_DUMP_BYTES} byte limit`,
+      };
+    }
+    return { ok: true, payload: buf };
+  }
+  // Try zlib inflate / unzip with strict 64 MiB output cap against decompression bombs
+  let decoded: Buffer;
+  try {
+    decoded = Buffer.from(
+      zlib.inflateSync(buf, { maxOutputLength: MAX_DB_DUMP_BYTES }),
+    );
+  } catch (inflateErr: unknown) {
+    try {
+      decoded = Buffer.from(
+        zlib.unzipSync(buf, { maxOutputLength: MAX_DB_DUMP_BYTES }),
+      );
+    } catch {
+      return {
+        ok: false,
+        reason: `Failed to decompress database dump (or exceeded ${MAX_DB_DUMP_BYTES} byte limit): ${inflateErr instanceof Error ? inflateErr.message : String(inflateErr)}`,
       };
     }
   }
+  if (!hasSqliteMagicHeader(decoded)) {
+    return {
+      ok: false,
+      reason: "Decompressed database dump does not start with SQLite format 3 header",
+    };
+  }
+  return { ok: true, payload: decoded };
 }
 
 interface PreparedCasBlob {
@@ -665,42 +700,48 @@ function verifyCasBlobSync(blob: PreparedCasBlob): boolean {
 }
 
 class LegacyIdMapper {
-  private readonly stateDb: DatabaseSync | null;
+  private readonly stateDbPath: string | null;
   private readonly memoryMap = new Map<string, number>();
   private readonly nextIdByTable = new Map<string, number>();
+  private readonly pendingWrites: Array<{
+    readonly legacyTable: string;
+    readonly legacyId: string;
+    readonly targetTable: string;
+    readonly targetId: number;
+  }> = [];
 
   constructor(stateDbPath: string | null) {
-    if (stateDbPath !== null) {
-      mkdirSync(path.dirname(stateDbPath), { recursive: true });
-      this.stateDb = new DatabaseSync(stateDbPath);
-      this.stateDb.exec(`
-        CREATE TABLE IF NOT EXISTS legacy_import_map (
-          legacy_table TEXT NOT NULL,
-          legacy_id    TEXT NOT NULL,
-          target_table TEXT NOT NULL,
-          target_id    INTEGER NOT NULL,
-          PRIMARY KEY (legacy_table, legacy_id)
-        ) WITHOUT ROWID, STRICT;
-      `);
-      const rows = this.stateDb
-        .prepare(
-          "SELECT legacy_table, legacy_id, target_table, target_id FROM legacy_import_map",
-        )
-        .all() as Array<{
-        legacy_table: string;
-        legacy_id: string;
-        target_table: string;
-        target_id: number;
-      }>;
-      for (const r of rows) {
-        this.memoryMap.set(`${r.legacy_table}:${r.legacy_id}`, r.target_id);
-        const cur = this.nextIdByTable.get(r.target_table) ?? 1;
-        if (r.target_id >= cur) {
-          this.nextIdByTable.set(r.target_table, r.target_id + 1);
+    this.stateDbPath = stateDbPath;
+    if (stateDbPath !== null && existsSync(stateDbPath)) {
+      const stateDb = new DatabaseSync(stateDbPath, { readOnly: true });
+      try {
+        const hasTable = stateDb
+          .prepare(
+            "SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='legacy_import_map'",
+          )
+          .get() as { ok: number } | undefined;
+        if (hasTable !== undefined) {
+          const rows = stateDb
+            .prepare(
+              "SELECT legacy_table, legacy_id, target_table, target_id FROM legacy_import_map",
+            )
+            .all() as Array<{
+            legacy_table: string;
+            legacy_id: string;
+            target_table: string;
+            target_id: number;
+          }>;
+          for (const r of rows) {
+            this.memoryMap.set(`${r.legacy_table}:${r.legacy_id}`, r.target_id);
+            const cur = this.nextIdByTable.get(r.target_table) ?? 1;
+            if (r.target_id >= cur) {
+              this.nextIdByTable.set(r.target_table, r.target_id + 1);
+            }
+          }
         }
+      } finally {
+        stateDb.close();
       }
-    } else {
-      this.stateDb = null;
     }
   }
 
@@ -721,19 +762,55 @@ class LegacyIdMapper {
     const nextId = this.nextIdByTable.get(targetTable) ?? 1;
     this.nextIdByTable.set(targetTable, nextId + 1);
     this.memoryMap.set(key, nextId);
-    if (this.stateDb !== null) {
-      this.stateDb
-        .prepare(
-          `INSERT OR IGNORE INTO legacy_import_map (legacy_table, legacy_id, target_table, target_id)
-           VALUES (?, ?, ?, ?)`,
-        )
-        .run(legacyTable, legacyId, targetTable, nextId);
-    }
+    this.pendingWrites.push({ legacyTable, legacyId, targetTable, targetId: nextId });
     return nextId;
   }
 
+  /**
+   * Persists newly allocated ID mappings ONLY after Phase 3 COMMIT succeeds.
+   */
+  commit(): void {
+    if (this.stateDbPath === null || this.pendingWrites.length === 0) {
+      return;
+    }
+    mkdirSync(path.dirname(this.stateDbPath), { recursive: true });
+    const stateDb = new DatabaseSync(this.stateDbPath);
+    try {
+      stateDb.exec(`
+        CREATE TABLE IF NOT EXISTS legacy_import_map (
+          legacy_table TEXT NOT NULL,
+          legacy_id    TEXT NOT NULL,
+          target_table TEXT NOT NULL,
+          target_id    INTEGER NOT NULL,
+          PRIMARY KEY (legacy_table, legacy_id)
+        ) WITHOUT ROWID, STRICT;
+      `);
+      stateDb.exec("BEGIN IMMEDIATE;");
+      try {
+        const stmt = stateDb.prepare(
+          `INSERT OR IGNORE INTO legacy_import_map (legacy_table, legacy_id, target_table, target_id)
+           VALUES (?, ?, ?, ?)`,
+        );
+        for (const w of this.pendingWrites) {
+          stmt.run(w.legacyTable, w.legacyId, w.targetTable, w.targetId);
+        }
+        stateDb.exec("COMMIT;");
+      } catch (err: unknown) {
+        try {
+          stateDb.exec("ROLLBACK;");
+        } catch {
+          // ignore rollback errors
+        }
+        throw err;
+      }
+      this.pendingWrites.length = 0;
+    } finally {
+      stateDb.close();
+    }
+  }
+
   close(): void {
-    this.stateDb?.close();
+    // No long-lived handle; state DB is opened only on read & post-commit flush.
   }
 }
 
@@ -786,6 +863,26 @@ function remapAgentKeyRestrictions(
     return JSON.stringify(remapped);
   } catch {
     return null;
+  }
+}
+
+function sanitizeAgentScopesJson(raw: unknown): string {
+  const fallback = '["submissions:read","hints:draft"]';
+  const str = asNullableString(raw);
+  if (str === null || str.trim().length === 0) {
+    return fallback;
+  }
+  try {
+    const parsed = JSON.parse(str) as unknown;
+    if (!Array.isArray(parsed)) {
+      return fallback;
+    }
+    const valid = parsed.filter(
+      (item): item is string => typeof item === "string" && item.trim().length > 0,
+    );
+    return JSON.stringify(valid);
+  } catch {
+    return fallback;
   }
 }
 
@@ -859,7 +956,7 @@ export function importLegacyDatabase(
 
     for (const table of detectedLegacyTables) {
       const cntRow = sourceDb
-        .prepare(`SELECT COUNT(*) AS c FROM "${table}"`)
+        .prepare(`SELECT COUNT(*) AS c FROM ${quoteIdent(table)}`)
         .get() as { c: number };
       sourceRowCounts[table] = cntRow.c;
       if (TRANSIENT_TABLES.has(table)) {
@@ -1202,7 +1299,142 @@ export function importLegacyDatabase(
         continue;
       }
 
-      const zipBytes = readFileSync(safe.absolutePath);
+      // Symlink escape, regular-file & size cap validation BEFORE readFileSync!
+      const spritesRoot = path.resolve(dataDir, "sprites");
+      let realSpritesRoot: string;
+      let realTarget: string;
+      let fileSize: number;
+      try {
+        const lstat = lstatSync(safe.absolutePath);
+        realSpritesRoot = realpathSync(spritesRoot);
+        realTarget = realpathSync(safe.absolutePath);
+        const relAfterRealpath = path.relative(realSpritesRoot, realTarget);
+        if (
+          relAfterRealpath.length === 0 ||
+          relAfterRealpath.startsWith("..") ||
+          path.isAbsolute(relAfterRealpath)
+        ) {
+          spritesheetInventory.push({
+            legacyId,
+            relativePath: relPath,
+            status: "path_traversal_rejected",
+          });
+          return {
+            ok: false,
+            exitCode: EXIT_CODE_ERROR,
+            errorCode: "path_traversal_rejected",
+            errorMessage: `Spritesheet #${legacyId} rejected: symlink escapes sprites directory`,
+            dryRun,
+            sourcePath,
+            targetPath,
+            detectedLegacyTables,
+            sourceRowCounts,
+            importedRowCounts: {},
+            skippedTransientTables,
+            activeExamViolations,
+            suspectTaEscalations,
+            danglingRefsNormalized,
+            corruptDatabaseDumps,
+            spritesheetInventory,
+            commitPseudonymPresent: sourceCommitPseudonym !== null,
+            examOrphanWorkspaceCount,
+            snapshotDirtyCount,
+            agentKeysRemapped: 0,
+          };
+        }
+        const st = lstat.isSymbolicLink() ? statSync(realTarget) : lstat;
+        if (!st.isFile()) {
+          spritesheetInventory.push({
+            legacyId,
+            relativePath: relPath,
+            status: "path_traversal_rejected",
+          });
+          return {
+            ok: false,
+            exitCode: EXIT_CODE_ERROR,
+            errorCode: "path_traversal_rejected",
+            errorMessage: `Spritesheet #${legacyId} rejected: target is not a regular file`,
+            dryRun,
+            sourcePath,
+            targetPath,
+            detectedLegacyTables,
+            sourceRowCounts,
+            importedRowCounts: {},
+            skippedTransientTables,
+            activeExamViolations,
+            suspectTaEscalations,
+            danglingRefsNormalized,
+            corruptDatabaseDumps,
+            spritesheetInventory,
+            commitPseudonymPresent: sourceCommitPseudonym !== null,
+            examOrphanWorkspaceCount,
+            snapshotDirtyCount,
+            agentKeysRemapped: 0,
+          };
+        }
+        fileSize = st.size;
+      } catch {
+        spritesheetInventory.push({
+          legacyId,
+          relativePath: relPath,
+          status: "path_traversal_rejected",
+        });
+        return {
+          ok: false,
+          exitCode: EXIT_CODE_ERROR,
+          errorCode: "path_traversal_rejected",
+          errorMessage: `Spritesheet #${legacyId} rejected: broken symlink or inaccessible target`,
+          dryRun,
+          sourcePath,
+          targetPath,
+          detectedLegacyTables,
+          sourceRowCounts,
+          importedRowCounts: {},
+          skippedTransientTables,
+          activeExamViolations,
+          suspectTaEscalations,
+          danglingRefsNormalized,
+          corruptDatabaseDumps,
+          spritesheetInventory,
+          commitPseudonymPresent: sourceCommitPseudonym !== null,
+          examOrphanWorkspaceCount,
+          snapshotDirtyCount,
+          agentKeysRemapped: 0,
+        };
+      }
+
+      if (fileSize > MAX_SPRITESHEET_BYTES) {
+        spritesheetInventory.push({
+          legacyId,
+          relativePath: relPath,
+          status: "path_traversal_rejected",
+          sizeBytes: fileSize,
+        });
+        return {
+          ok: false,
+          exitCode: EXIT_CODE_ERROR,
+          errorCode: "spritesheet_too_large",
+          errorMessage: `Spritesheet #${legacyId} exceeds ${MAX_SPRITESHEET_BYTES} byte limit (${fileSize} bytes)`,
+          dryRun,
+          sourcePath,
+          targetPath,
+          detectedLegacyTables,
+          sourceRowCounts,
+          importedRowCounts: {},
+          skippedTransientTables,
+          activeExamViolations,
+          suspectTaEscalations,
+          danglingRefsNormalized,
+          corruptDatabaseDumps,
+          spritesheetInventory,
+          commitPseudonymPresent: sourceCommitPseudonym !== null,
+          examOrphanWorkspaceCount,
+          snapshotDirtyCount,
+          agentKeysRemapped: 0,
+        };
+      }
+
+      const zipBytes = readFileSync(realTarget);
       const digest = sha256Hex(zipBytes);
       spritesheetInventory.push({
         legacyId,
@@ -1274,9 +1506,11 @@ export function importLegacyDatabase(
     };
 
     let agentKeysRemapped = 0;
+    let inTransaction = false;
 
-    targetDb.exec("BEGIN IMMEDIATE;");
     try {
+      targetDb.exec("BEGIN IMMEDIATE;");
+      inTransaction = true;
       targetDb.exec("PRAGMA defer_foreign_keys = ON;");
 
       // 1. server_secrets (bit-exact preservation!)
@@ -1701,8 +1935,8 @@ export function importLegacyDatabase(
       );
       const pendingWsParentUpdates: Array<{
         readonly wsId: number;
-        readonly parentId: number | null;
-        readonly continueFromId: number | null;
+        readonly parentLegacy: string | null;
+        readonly continueLegacy: string | null;
       }> = [];
       const pendingSpritesheetLinks: Array<{
         readonly wsId: number;
@@ -1761,14 +1995,8 @@ export function importLegacyDatabase(
         if (parentLegacy !== null || continueLegacy !== null) {
           pendingWsParentUpdates.push({
             wsId: targetId,
-            parentId:
-              parentLegacy !== null
-                ? (mapper.get("workspaces", parentLegacy) ?? null)
-                : null,
-            continueFromId:
-              continueLegacy !== null
-                ? (mapper.get("workspaces", continueLegacy) ?? null)
-                : null,
+            parentLegacy,
+            continueLegacy,
           });
         }
 
@@ -1778,15 +2006,27 @@ export function importLegacyDatabase(
         }
       }
 
-      // Pass 2 for workspace self-FKs
+      // Pass 2 for workspace self-FKs (resolved AFTER all workspaces have been mapped so forward refs work!)
       const updateWsSelfFks = targetDb.prepare(
         `UPDATE workspaces
             SET parent_folder_id = ?, continue_from_workspace_id = ?
           WHERE id = ?`,
       );
       for (const upd of pendingWsParentUpdates) {
-        if (upd.parentId !== upd.wsId && upd.continueFromId !== upd.wsId) {
-          updateWsSelfFks.run(upd.parentId, upd.continueFromId, upd.wsId);
+        const resolvedParentId =
+          upd.parentLegacy !== null
+            ? (mapper.get("workspaces", upd.parentLegacy) ?? null)
+            : null;
+        const resolvedContinueId =
+          upd.continueLegacy !== null
+            ? (mapper.get("workspaces", upd.continueLegacy) ?? null)
+            : null;
+        const safeParentId =
+          resolvedParentId !== upd.wsId ? resolvedParentId : null;
+        const safeContinueId =
+          resolvedContinueId !== upd.wsId ? resolvedContinueId : null;
+        if (safeParentId !== null || safeContinueId !== null) {
+          updateWsSelfFks.run(safeParentId, safeContinueId, upd.wsId);
         }
       }
 
@@ -1933,6 +2173,17 @@ export function importLegacyDatabase(
           normalizeIsoTimestamp(iss["updated_at"], nowIso),
         );
         incImported("workspace_issues");
+      }
+
+      // Sync workspaces.next_issue_number so post-migration SpeedGrader feedback inserts never hit UNIQUE(workspace_id, number)
+      if (srcIssues.length > 0) {
+        targetDb.exec(`
+          UPDATE workspaces
+             SET next_issue_number = MAX(
+               next_issue_number,
+               COALESCE((SELECT MAX(number) + 1 FROM workspace_issues WHERE workspace_id = workspaces.id), 1)
+             );
+        `);
       }
 
       const upsertIssueComment = targetDb.prepare(
@@ -2129,7 +2380,7 @@ export function importLegacyDatabase(
             ? rawProfile
             : "interactive-mcp";
 
-        const scopesJson = asNullableString(ak["scopes_json"]) ?? '["submissions:read","hints:draft"]';
+        const scopesJson = sanitizeAgentScopesJson(ak["scopes_json"]);
 
         upsertAgentKey.run(
           targetId,
@@ -2152,9 +2403,39 @@ export function importLegacyDatabase(
       }
 
       targetDb.exec("COMMIT;");
+      inTransaction = false;
+      // Persist LegacyIdMapper sidecar ONLY after target DB transaction committed cleanly!
+      mapper.commit();
     } catch (err: unknown) {
-      targetDb.exec("ROLLBACK;");
-      throw err;
+      if (inTransaction) {
+        try {
+          targetDb.exec("ROLLBACK;");
+        } catch {
+          // ignore rollback errors if SQLite already rolled back
+        }
+      }
+      return {
+        ok: false,
+        exitCode: EXIT_CODE_ERROR,
+        errorCode: "import_transaction_failed",
+        errorMessage: `Atomic import transaction failed and was rolled back: ${err instanceof Error ? err.message : String(err)}`,
+        dryRun: false,
+        sourcePath,
+        targetPath,
+        detectedLegacyTables,
+        sourceRowCounts,
+        importedRowCounts: {},
+        skippedTransientTables,
+        activeExamViolations,
+        suspectTaEscalations,
+        danglingRefsNormalized,
+        corruptDatabaseDumps,
+        spritesheetInventory,
+        commitPseudonymPresent: sourceCommitPseudonym !== null,
+        examOrphanWorkspaceCount,
+        snapshotDirtyCount,
+        agentKeysRemapped: 0,
+      };
     }
 
     // =========================================================================

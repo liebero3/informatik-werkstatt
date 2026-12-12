@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -485,5 +486,178 @@ describe("Deterministic 1-Shot Legacy DB Importer", () => {
     expect(report.exitCode).toBe(EXIT_CODE_ERROR);
     expect(report.errorCode).toBe("path_traversal_rejected");
     expect(existsSync(fx.targetDbPath)).toBe(false);
+  });
+
+  it("rejects zlib decompression bombs (>64 MiB) and non-SQLite deflated payloads cleanly without OOM", () => {
+    const fx = createSyntheticLegacyFixture();
+    cleanupDirs.push(fx.rootDir);
+
+    // 65 MiB of zeros compresses to ~65 KiB with zlib
+    const bombDeflated = zlib.deflateSync(Buffer.alloc(65 * 1024 * 1024, 0));
+    const nonSqliteDeflated = zlib.deflateSync(Buffer.from("NOT_A_SQLITE_FILE_HEADER"));
+
+    const db = new DatabaseSync(fx.sourceDbPath);
+    db.prepare(
+      "INSERT INTO database_templates (id, owner_id, name, embed_public, embed_token, published_to, compacted, dump) VALUES (602, 100, 'Zlib Bomb DB', 0, NULL, 0, 1, ?)",
+    ).run(bombDeflated);
+    db.prepare(
+      "INSERT INTO database_templates (id, owner_id, name, embed_public, embed_token, published_to, compacted, dump) VALUES (603, 100, 'Garbage DB', 0, NULL, 0, 1, ?)",
+    ).run(nonSqliteDeflated);
+    db.close();
+
+    const report = importLegacyDatabase({
+      sourcePath: fx.sourceDbPath,
+      targetPath: fx.targetDbPath,
+      dataDir: fx.legacyDataDir,
+      targetDataDir: fx.targetDataDir,
+    });
+
+    expect(report.ok).toBe(true);
+    // 3 corrupt dumps: Broken DB (compacted=-1), Zlib Bomb DB (>64 MiB), Garbage DB (no SQLite magic)
+    expect(report.corruptDatabaseDumps.map((d) => d.name).sort()).toEqual([
+      "Broken DB",
+      "Garbage DB",
+      "Zlib Bomb DB",
+    ]);
+  });
+
+  it("rejects spritesheet symlink escapes outside --data-dir and '.' / directory paths", () => {
+    // 1. '.' segment rejected by path validator
+    expect(resolveSafeSpritesheetPath("/tmp/data", ".").ok).toBe(false);
+    expect(resolveSafeSpritesheetPath("/tmp/data", "./07/7.zip").ok).toBe(false);
+
+    // 2. Symlink pointing outside --data-dir rejected
+    const fx = createSyntheticLegacyFixture();
+    cleanupDirs.push(fx.rootDir);
+    const outsideSecret = path.join(fx.rootDir, "outside-secret.txt");
+    writeFileSync(outsideSecret, "TOP_SECRET_OUTSIDE_DATA_DIR");
+    const spriteZip = path.join(fx.legacyDataDir, "sprites", "07", "7.zip");
+    rmSync(spriteZip, { force: true });
+    symlinkSync(outsideSecret, spriteZip);
+
+    const symlinkReport = importLegacyDatabase({
+      sourcePath: fx.sourceDbPath,
+      targetPath: fx.targetDbPath,
+      dataDir: fx.legacyDataDir,
+      targetDataDir: fx.targetDataDir,
+    });
+    expect(symlinkReport.ok).toBe(false);
+    expect(symlinkReport.errorCode).toBe("path_traversal_rejected");
+
+    // 3. Directory at spritesheet target path rejected
+    rmSync(spriteZip, { force: true });
+    mkdirSync(spriteZip, { recursive: true });
+
+    const dirReport = importLegacyDatabase({
+      sourcePath: fx.sourceDbPath,
+      targetPath: fx.targetDbPath,
+      dataDir: fx.legacyDataDir,
+      targetDataDir: fx.targetDataDir,
+    });
+    expect(dirReport.ok).toBe(false);
+    expect(dirReport.errorCode).toBe("path_traversal_rejected");
+  });
+
+  it("preserves workspace forward refs, syncs next_issue_number, handles quoted table names, sanitizes scopes_json, and avoids TA false positives on staff", () => {
+    const fx = createSyntheticLegacyFixture();
+    cleanupDirs.push(fx.rootDir);
+
+    const db = new DatabaseSync(fx.sourceDbPath);
+    // Table name with embedded double quote (regression for identifier quoting)
+    db.exec('CREATE TABLE "quoted""table" (id INTEGER PRIMARY KEY);');
+    db.exec('INSERT INTO "quoted""table" VALUES (1);');
+
+    // Add LTI staff user ("urn:lti:role:ims/lis/staff") -> MUST NOT trigger SUSPECT_TA_ESCALATION!
+    db.prepare(
+      "INSERT INTO users (id, school_id, username, display_name, is_teacher, is_lti, lti_role) VALUES (103, 10, 'staff.member', 'Staff Member', 1, 1, 'urn:lti:role:ims/lis/staff')",
+    ).run();
+
+    // Add forward-referenced workspaces (405 & 406 appear AFTER 400!)
+    db.exec("ALTER TABLE workspaces ADD COLUMN continue_from_workspace_id INTEGER;");
+    db.prepare(
+      "UPDATE workspaces SET parent_folder_id = 405, continue_from_workspace_id = 406 WHERE id = 400",
+    ).run();
+    db.prepare(
+      "INSERT INTO workspaces (id, owner_id, course_id, assignment_id, kind, name) VALUES (405, 101, 200, 300, 'java', 'Parent Folder')",
+    ).run();
+    db.prepare(
+      "INSERT INTO workspaces (id, owner_id, course_id, assignment_id, kind, name) VALUES (406, 101, 200, 300, 'java', 'Predecessor WS')",
+    ).run();
+
+    // Add workspace_issues with numbers 1 and 5 -> next_issue_number must become 6!
+    db.exec(`
+      CREATE TABLE workspace_issues (
+        id INTEGER PRIMARY KEY,
+        workspace_id INTEGER,
+        number INTEGER,
+        category TEXT,
+        body TEXT,
+        author_kind TEXT,
+        author_name TEXT,
+        status TEXT
+      );
+    `);
+    db.prepare(
+      "INSERT INTO workspace_issues VALUES (1, 400, 1, 'fehler', 'First issue', 'teacher', 'Grace', 'open')",
+    ).run();
+    db.prepare(
+      "INSERT INTO workspace_issues VALUES (2, 400, 5, 'tipp', 'Fifth issue', 'teacher', 'Grace', 'resolved')",
+    ).run();
+
+    // Add malformed scopes_json on agent_keys
+    db.exec("ALTER TABLE agent_keys ADD COLUMN scopes_json TEXT;");
+    db.prepare("UPDATE agent_keys SET scopes_json = '{not-valid-json' WHERE id = 900").run();
+    db.close();
+
+    const report = importLegacyDatabase({
+      sourcePath: fx.sourceDbPath,
+      targetPath: fx.targetDbPath,
+      dataDir: fx.legacyDataDir,
+      targetDataDir: fx.targetDataDir,
+    });
+
+    expect(report.ok).toBe(true);
+    expect(report.sourceRowCounts['quoted"table']).toBe(1);
+
+    // Only ta.suspect flagged; staff.member MUST NOT be flagged!
+    expect(report.suspectTaEscalations.map((e) => e.username)).toEqual(["ta.suspect"]);
+
+    const targetDb = new DatabaseSync(fx.targetDbPath, { readOnly: true });
+    try {
+      // staff.member retained teacher role
+      const staffUser = targetDb
+        .prepare("SELECT school_role FROM users WHERE username = 'staff.member'")
+        .get() as { school_role: string };
+      expect(staffUser.school_role).toBe("teacher");
+
+      // Forward references resolved cleanly in Pass 2!
+      const ws400 = targetDb
+        .prepare("SELECT parent_folder_id, continue_from_workspace_id, next_issue_number FROM workspaces WHERE name = 'Leon Queue'")
+        .get() as {
+        parent_folder_id: number | null;
+        continue_from_workspace_id: number | null;
+        next_issue_number: number;
+      };
+      const ws405 = targetDb
+        .prepare("SELECT id FROM workspaces WHERE name = 'Parent Folder'")
+        .get() as { id: number };
+      const ws406 = targetDb
+        .prepare("SELECT id FROM workspaces WHERE name = 'Predecessor WS'")
+        .get() as { id: number };
+
+      expect(ws400.parent_folder_id).toBe(ws405.id);
+      expect(ws400.continue_from_workspace_id).toBe(ws406.id);
+
+      // next_issue_number synced to max(number) + 1 = 6!
+      expect(ws400.next_issue_number).toBe(6);
+
+      // Malformed scopes_json sanitized to valid JSON array
+      const ak = targetDb
+        .prepare("SELECT scopes_json FROM agent_keys WHERE public_id = 'agentkey0001'")
+        .get() as { scopes_json: string };
+      expect(JSON.parse(ak.scopes_json)).toEqual(["submissions:read", "hints:draft"]);
+    } finally {
+      targetDb.close();
+    }
   });
 });

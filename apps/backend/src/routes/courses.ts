@@ -938,7 +938,9 @@ export function registerCourseRoutes(
             ...(row.assignment_id !== null
               ? { assignmentId: String(row.assignment_id) }
               : {}),
-            assignmentTitle: row.assignment_title ?? row.workspace_name,
+            assignmentTitle:
+              row.assignment_title ??
+              (blind ? "Freie Abgabe" : row.workspace_name),
             moduleKind: row.kind,
             updatedAt: row.updated_at,
             showcaseOptOut: row.showcase_opt_out === 1,

@@ -292,5 +292,28 @@ describe("SpeedGrader 2.0 Course Submissions & Feedback Routes", () => {
       payload: { comment: "Cross-tenant attempt" },
     });
     expect(crossSchoolPost.statusCode).toBe(403);
+
+    // 7. Regression: workspace with assignment_id = NULL and PII in workspace_name MUST NOT leak student name under ?blind=1!
+    backend.dbManager.writeTx((db) => {
+      db.prepare(
+        `INSERT INTO workspaces (owner_id, course_id, assignment_id, kind, name, origin_source)
+         VALUES (?, ?, NULL, 'java', 'Max Mustermanns Lösung', 'manual')`,
+      ).run(Number(student.principal.userId), Number(course.id));
+    });
+
+    const blindAllRes = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/courses/${course.id}/submissions?blind=1`,
+      headers: teacherAuthHeaders,
+    });
+    expect(blindAllRes.statusCode).toBe(200);
+    const blindAllList = blindAllRes.json() as Array<{
+      assignmentId?: string;
+      assignmentTitle: string;
+    }>;
+    const freeSubmission = blindAllList.find((s) => s.assignmentId === undefined);
+    expect(freeSubmission).toBeDefined();
+    expect(freeSubmission!.assignmentTitle).toBe("Freie Abgabe");
+    expect(JSON.stringify(blindAllList)).not.toContain("Max Mustermann");
   });
 });
