@@ -6,6 +6,7 @@ import {
   type OracleSourceFile,
 } from "../../../../tools/java-oracle/oracle-client.js";
 import { compileAndRunJava } from "../compiler/index.js";
+import { compileAndRunJavaWithStdlib, detectJavaCompilationMode } from "./index.js";
 import { getNrwStdlibSources, NRW_STDLIB_MODULES } from "./nrw-sources.js";
 
 interface NrwOracleCase {
@@ -316,6 +317,62 @@ const NRW_CASES: readonly NrwOracleCase[] = [
       }
     `,
   },
+  {
+    name: "Generic interface bridge dispatch: Tricky implements ComparableContent<Tricky> with isLess(String) before isLess(Tricky)",
+    mainSource: `
+      class Tricky implements ComparableContent<Tricky> {
+        int score;
+        Tricky(int score) { this.score = score; }
+
+        public boolean isLess(String wrongOverload) { return true; }
+        public boolean isGreater(String wrongOverload) { return true; }
+        public boolean isEqual(String wrongOverload) { return true; }
+
+        public boolean isLess(Tricky other) { return this.score < other.score; }
+        public boolean isGreater(Tricky other) { return this.score > other.score; }
+        public boolean isEqual(Tricky other) { return this.score == other.score; }
+      }
+
+      public class Main {
+        static String inorder(BinarySearchTree<Tricky> t) {
+          if (t == null || t.isEmpty()) return "";
+          return inorder(t.getLeftTree()) + t.getContent().score + " " + inorder(t.getRightTree());
+        }
+
+        public static void main(String[] args) {
+          BinarySearchTree<Tricky> bst = new BinarySearchTree<>();
+          bst.insert(new Tricky(30));
+          bst.insert(new Tricky(10));
+          bst.insert(new Tricky(20));
+          bst.insert(new Tricky(40));
+          System.out.println(inorder(bst).trim());
+        }
+      }
+    `,
+  },
+  {
+    name: "Cross-interface cast (JLS §5.5.1): (Scored) namedRef compiles and dispatches cleanly",
+    mainSource: `
+      interface Named { String getName(); }
+      interface Scored { int getScore(); }
+
+      class Player implements Named, Scored {
+        String name;
+        int score;
+        Player(String name, int score) { this.name = name; this.score = score; }
+        public String getName() { return this.name; }
+        public int getScore() { return this.score; }
+      }
+
+      public class Main {
+        public static void main(String[] args) {
+          Named namedRef = new Player("Ada", 99);
+          Scored scoredRef = (Scored) namedRef;
+          System.out.println(namedRef.getName() + ":" + scoredRef.getScore());
+        }
+      }
+    `,
+  },
 ];
 
 describe("NRW Abitur Stdlib (All 9 Pure-Java Classes) + OpenJDK 25 Differential Oracle", () => {
@@ -373,4 +430,43 @@ describe("NRW Abitur Stdlib (All 9 Pure-Java Classes) + OpenJDK 25 Differential 
       }
     });
   }
+
+  it("rejects mismatched generic method argument (List<String>.append(new Vertex('V'))) at compile time", () => {
+    const res = compileAndRunJavaWithStdlib(`
+      public class Main {
+        public static void main(String[] args) {
+          List<String> list = new List<>();
+          list.append(new Vertex("V"));
+        }
+      }
+    `);
+    expect(res.compiled).toBe(false);
+    expect(res.diagnostics.some((d) => d.severity === "error")).toBe(true);
+  });
+
+  it("lexer-backed type scan ignores comments and string literals mentioning stdlib classes", () => {
+    const source = `
+      // Uses class List and interface ComparableContent
+      public class Main {
+        public static void main(String[] args) {
+          String hint = "class Turtle and class Assertions";
+          List<String> list = new List<>();
+          list.append(hint);
+          list.toFirst();
+          Turtle t = new Turtle();
+          t.forward(10.0);
+          System.out.println(list.getContent());
+        }
+      }
+    `;
+    const res = compileAndRunJavaWithStdlib(source);
+    expect(res.compiled, JSON.stringify(res.diagnostics)).toBe(true);
+    expect(res.exitStatus, res.trap?.message).toBe("ok");
+    expect(res.stdout).toBe("class Turtle and class Assertions\n");
+
+    expect(
+      detectJavaCompilationMode(`// class Fake\nvoid main() { IO.println("class AlsoFake"); }`),
+    ).toBe("compact_source");
+    expect(detectJavaCompilationMode(`public class RealMain {}`)).toBe("standard");
+  });
 });

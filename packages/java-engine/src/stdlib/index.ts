@@ -11,11 +11,13 @@ import {
 import type { SourceFileInput } from "../semantics/index.js";
 import { JUNIT_ASSERTIONS_SOURCE } from "./junit5.js";
 import { getNrwStdlibSources } from "./nrw-sources.js";
+import { extractDeclaredTypeNames } from "./source-scan.js";
 import { getTurtleStdlibSource } from "./turtle-bridge.js";
 
 export * from "./nrw-sources.js";
 export * from "./junit5.js";
 export * from "./turtle-bridge.js";
+export * from "./source-scan.js";
 
 export interface CompileAndRunStdlibOptions extends CompileAndRunOptions {
   /** Include all 9 NRW Abitur data structures automatically (default: `true`). */
@@ -24,11 +26,6 @@ export interface CompileAndRunStdlibOptions extends CompileAndRunOptions {
   readonly includeTurtle?: boolean;
   /** Include JUnit `Assertions` class automatically (default: `true`). */
   readonly includeAssertions?: boolean;
-}
-
-function hasDeclaredType(files: readonly SourceFileInput[], name: string): boolean {
-  const re = new RegExp(`\\b(?:class|interface)\\s+${name}\\b`);
-  return files.some((f) => re.test(f.source));
 }
 
 /**
@@ -42,14 +39,15 @@ export function compileAndRunJavaWithStdlib(
   const userFiles: readonly SourceFileInput[] =
     typeof files === "string" ? [{ uri: "ws:///Main.java", source: files }] : files;
 
+  const declaredTypes = extractDeclaredTypeNames(userFiles);
   const stdlibFiles: SourceFileInput[] = [];
   if (options.includeNrwStdlib !== false) {
     stdlibFiles.push(...getNrwStdlibSources(userFiles));
   }
-  if (options.includeTurtle !== false && !hasDeclaredType(userFiles, "Turtle")) {
+  if (options.includeTurtle !== false && !declaredTypes.has("Turtle")) {
     stdlibFiles.push(getTurtleStdlibSource());
   }
-  if (options.includeAssertions !== false && !hasDeclaredType(userFiles, "Assertions")) {
+  if (options.includeAssertions !== false && !declaredTypes.has("Assertions")) {
     stdlibFiles.push({ uri: "stdlib:///junit/Assertions.java", source: JUNIT_ASSERTIONS_SOURCE });
   }
 

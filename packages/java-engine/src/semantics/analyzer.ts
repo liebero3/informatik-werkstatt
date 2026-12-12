@@ -140,8 +140,10 @@ export interface MethodSymbol {
 export interface ClassSymbol {
   readonly name: string;
   readonly isInterface: boolean;
+  readonly isFinal: boolean;
   readonly superClassName: string | null;
   readonly interfaceNames: readonly string[];
+  readonly superTypeArgs: ReadonlyMap<string, readonly JavaType[]>;
   readonly typeParams: readonly TypeParamSymbol[];
   readonly isCompactImplicit: boolean;
   readonly uri: FileUri;
@@ -556,8 +558,10 @@ class SemanticAnalyzer {
       compactClass = {
         name: clsName,
         isInterface: false,
+        isFinal: false,
         superClassName: null,
         interfaceNames: [],
+        superTypeArgs: new Map(),
         typeParams: [],
         isCompactImplicit: true,
         uri,
@@ -658,6 +662,7 @@ class SemanticAnalyzer {
     // Extract superclass name after `extends` and interfaces after `implements` (or `extends` for interfaces)
     let superClassName: string | null = null;
     const interfaceNames: string[] = [];
+    const superTypeArgs = new Map<string, readonly JavaType[]>();
     const elems = node.allElements();
     let clause: "none" | "extends" | "implements" = "none";
     for (let i = 0; i < elems.length; i++) {
@@ -677,6 +682,10 @@ class SemanticAnalyzer {
       } else if (el instanceof SyntaxNode && el.kind === SyntaxKind.TypeReference) {
         const refName = this.extractTypeReferenceName(el);
         if (refName.length > 0) {
+          const resolvedRef = this.resolveTypeNode(el, uri, lineIndex, false);
+          if (resolvedRef.kind === "class" && resolvedRef.typeArgs !== undefined && resolvedRef.typeArgs.length > 0) {
+            superTypeArgs.set(refName, resolvedRef.typeArgs);
+          }
           if (clause === "extends") {
             if (isInterface) {
               interfaceNames.push(refName);
@@ -693,8 +702,10 @@ class SemanticAnalyzer {
     const cls: ClassSymbol = {
       name: className,
       isInterface,
+      isFinal: !isInterface && hasModifier(node, TokenKind.FinalKeyword),
       superClassName,
       interfaceNames,
+      superTypeArgs,
       typeParams,
       isCompactImplicit: false,
       uri,
@@ -1999,6 +2010,28 @@ class SemanticAnalyzer {
           return TYPE_LONG;
         }
       }
+      if (targetSym.className === "Double") {
+        if (memberName === "NaN") {
+          this.setResolvedSymbol(node.id, { kind: "static_const", name: "Double.NaN", type: TYPE_DOUBLE, value: Number.NaN });
+          return TYPE_DOUBLE;
+        }
+        if (memberName === "POSITIVE_INFINITY") {
+          this.setResolvedSymbol(node.id, { kind: "static_const", name: "Double.POSITIVE_INFINITY", type: TYPE_DOUBLE, value: Number.POSITIVE_INFINITY });
+          return TYPE_DOUBLE;
+        }
+        if (memberName === "NEGATIVE_INFINITY") {
+          this.setResolvedSymbol(node.id, { kind: "static_const", name: "Double.NEGATIVE_INFINITY", type: TYPE_DOUBLE, value: Number.NEGATIVE_INFINITY });
+          return TYPE_DOUBLE;
+        }
+        if (memberName === "MAX_VALUE") {
+          this.setResolvedSymbol(node.id, { kind: "static_const", name: "Double.MAX_VALUE", type: TYPE_DOUBLE, value: Number.MAX_VALUE });
+          return TYPE_DOUBLE;
+        }
+        if (memberName === "MIN_VALUE") {
+          this.setResolvedSymbol(node.id, { kind: "static_const", name: "Double.MIN_VALUE", type: TYPE_DOUBLE, value: Number.MIN_VALUE });
+          return TYPE_DOUBLE;
+        }
+      }
     }
 
     if (isErrorType(targetType)) return TYPE_ERROR;
@@ -2335,7 +2368,7 @@ class SemanticAnalyzer {
           const resolved = this.resolveOverload(
             candidates,
             argTypes,
-            (m) => m.params.map((p) => p.type),
+            (m) => m.params.map((p) => this.substituteReceiverTypeArgs(recvType, p.type)),
             memberTok.span,
             `${recvType.name}.${methodName}`,
             node.id,
@@ -2915,7 +2948,15 @@ class SemanticAnalyzer {
     const targetType = this.resolveTypeNode(typeNode, this.currentUri, this.currentLineIndex, true);
     const sourceType = this.checkExpression(exprNode, scope);
 
-    if (!canCast(targetType, sourceType, (a, b) => this.isSubtype(a, b))) {
+    if (
+      !canCast(
+        targetType,
+        sourceType,
+        (a, b) => this.isSubtype(a, b),
+        (c) => this.classes.get(c)?.isInterface === true,
+        (c) => this.classes.get(c)?.isFinal === true,
+      )
+    ) {
       this.diagnostics.push(
         diagTypeMismatch(
           this.currentUri,

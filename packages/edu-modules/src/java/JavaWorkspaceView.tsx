@@ -1,9 +1,10 @@
-import { useCallback, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ThemeId } from "@oide/contracts";
 import type { CommandBatchPacket } from "@oide/contracts/stage-protocol";
-import type { CompilationUnitMode, Diagnostic } from "@oide/java-engine/contracts";
+import type { Diagnostic } from "@oide/java-engine/contracts";
 import {
   compileAndRunJavaWithStdlib,
+  detectJavaCompilationMode,
   runJUnitTests,
   type JUnitRunReport,
 } from "@oide/java-engine/stdlib";
@@ -31,11 +32,6 @@ interface DebugSnapshot {
   readonly halted: boolean;
   readonly trap: VmTrap | null;
   readonly heapStats: HeapStats;
-}
-
-function detectCompilationMode(source: string): CompilationUnitMode {
-  const hasTypeDecl = /\b(?:class|interface|enum|record)\s+[A-Za-z_]/.test(source);
-  return hasTypeDecl ? "standard" : "compact_source";
 }
 
 function snapshotVm(vm: RegisterVm, functionNames: readonly string[]): DebugSnapshot {
@@ -78,9 +74,16 @@ export function JavaWorkspaceView({
   const debugFnNamesRef = useRef<readonly string[]>([]);
   const [debugSnap, setDebugSnap] = useState<DebugSnapshot | null>(null);
 
+  useEffect(() => {
+    return () => {
+      debugVmRef.current = null;
+      debugFnNamesRef.current = [];
+    };
+  }, []);
+
   const runJava = useCallback(
     (sourceToRun: string, mode: "fast" | "debug") => {
-      const compilationMode = detectCompilationMode(sourceToRun);
+      const compilationMode = detectJavaCompilationMode(sourceToRun);
       const turtleEngine = new TurtleEngine();
 
       const res = compileAndRunJavaWithStdlib(sourceToRun, {
@@ -131,7 +134,7 @@ export function JavaWorkspaceView({
   );
 
   const runTests = useCallback((sourceToRun: string) => {
-    const compilationMode = detectCompilationMode(sourceToRun);
+    const compilationMode = detectJavaCompilationMode(sourceToRun);
     const report = runJUnitTests(sourceToRun, { compilationMode });
     setJunitReport(report);
     setDiagnostics(report.diagnostics);
@@ -364,6 +367,21 @@ export function JavaWorkspaceView({
                     }}
                   >
                     <strong>Laufzeitfehler ({trap.kind}):</strong> {trap.message}
+                  </div>
+                ) : null}
+
+                {exitStatus === "step_limit" ? (
+                  <div
+                    role="alert"
+                    style={{
+                      padding: "10px",
+                      borderRadius: "6px",
+                      border: "1px solid #b45309",
+                      background: "rgba(180, 83, 9, 0.1)",
+                    }}
+                  >
+                    <strong>Schrittlimit erreicht:</strong> Die Ausführung wurde nach{" "}
+                    {lastSteps.toLocaleString("de-DE")} VM-Schritten gestoppt (mögliche Endlosschleife).
                   </div>
                 ) : null}
 

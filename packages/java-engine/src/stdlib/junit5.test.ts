@@ -232,4 +232,111 @@ describe("Silent-Pass-Immune JUnit 5 Runner (@oide/java-engine/stdlib)", () => {
     expect(byName.get("divByZeroMustError")?.message).toContain("ArithmeticException");
     expect(byName.get("healthyTestStillPasses")?.status).toBe("passed");
   });
+
+  it("handles Object.equals / Object.toString on arrays without NPE (GET_HEAP_TAG dispatch)", () => {
+    const source = `
+      import org.junit.jupiter.api.Test;
+      import static org.junit.jupiter.api.Assertions.*;
+
+      public class ArrayObjectTest {
+        @Test
+        void arrayEqualsAndToStringWork() {
+          int[] arr1 = {1, 2, 3};
+          int[] arr2 = {1, 2, 3};
+          Object obj1 = arr1;
+          Object obj2 = arr2;
+          assertTrue(obj1.toString().length() > 0);
+          assertTrue(obj1.equals(arr1));
+          assertFalse(obj1.equals(arr2));
+          assertEquals(obj1, (Object) arr1);
+          assertNotEquals(obj1, obj2);
+        }
+
+        @Test
+        void distinctArraysFailAssertEquals() {
+          int[] arr1 = {1};
+          int[] arr2 = {1};
+          assertEquals((Object) arr1, (Object) arr2);
+        }
+      }
+    `;
+
+    const report = runJUnitTests(source);
+    expect(report.compiled, JSON.stringify(report.diagnostics)).toBe(true);
+    expect(report.total).toBe(2);
+    expect(report.passed).toBe(1);
+    expect(report.failed).toBe(1);
+
+    const byName = new Map(report.cases.map((c) => [c.methodName, c]));
+    expect(byName.get("arrayEqualsAndToStringWork")?.status).toBe("passed");
+    expect(byName.get("distinctArraysFailAssertEquals")?.status).toBe("failed");
+  });
+
+  it("enforces negative/NaN delta rejection before NaN==NaN check and supports Double.* constants", () => {
+    const source = `
+      import org.junit.jupiter.api.Test;
+      import static org.junit.jupiter.api.Assertions.*;
+
+      public class DoubleDeltaTest {
+        @Test
+        void nanEqualsNanWithZeroDeltaPasses() {
+          assertEquals(Double.NaN, Double.NaN, 0.0);
+          assertTrue(Double.isInfinite(Double.POSITIVE_INFINITY));
+          assertTrue(Double.isInfinite(Double.NEGATIVE_INFINITY));
+          assertTrue(Double.MAX_VALUE > Double.MIN_VALUE);
+        }
+
+        @Test
+        void nanEqualsNanWithNegativeDeltaMustFail() {
+          assertEquals(Double.NaN, Double.NaN, -1.0);
+        }
+
+        @Test
+        void nanEqualsNanWithNanDeltaMustFail() {
+          assertEquals(Double.NaN, Double.NaN, Double.NaN);
+        }
+      }
+    `;
+
+    const report = runJUnitTests(source);
+    expect(report.compiled, JSON.stringify(report.diagnostics)).toBe(true);
+    expect(report.total).toBe(3);
+    expect(report.passed).toBe(1);
+    expect(report.failed).toBe(2);
+
+    const byName = new Map(report.cases.map((c) => [c.methodName, c]));
+    expect(byName.get("nanEqualsNanWithZeroDeltaPasses")?.status).toBe("passed");
+    expect(byName.get("nanEqualsNanWithNegativeDeltaMustFail")?.status).toBe("failed");
+    expect(byName.get("nanEqualsNanWithNanDeltaMustFail")?.status).toBe("failed");
+  });
+
+  it("reports an error case (never silent skip) when a @Test method declares parameters", () => {
+    const source = `
+      import org.junit.jupiter.api.Test;
+      import static org.junit.jupiter.api.Assertions.*;
+
+      public class ParamTest {
+        @Test
+        void badParameterizedTest(int x) {
+          assertEquals(1, x);
+        }
+
+        @Test
+        void validTest() {
+          assertTrue(true);
+        }
+      }
+    `;
+
+    const report = runJUnitTests(source);
+    expect(report.compiled, JSON.stringify(report.diagnostics)).toBe(true);
+    expect(report.total).toBe(2);
+    expect(report.passed).toBe(1);
+    expect(report.failed).toBe(1);
+
+    const byName = new Map(report.cases.map((c) => [c.methodName, c]));
+    expect(byName.get("badParameterizedTest")?.status).toBe("error");
+    expect(byName.get("badParameterizedTest")?.message).toContain("must not declare parameters");
+    expect(byName.get("validTest")?.status).toBe("passed");
+  });
 });

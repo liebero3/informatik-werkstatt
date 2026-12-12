@@ -28,6 +28,7 @@ export {
   isVoidType,
   makeArrayType,
   makeClassType,
+  substituteTypeParams,
   typeToString,
   typesEqual,
   unaryNumericPromotion,
@@ -65,4 +66,5 @@ export {
   type ResolvedSymbol,
   type SemanticModel,
   type SourceFileInput,
+  type TypeParamSymbol,
 } from "./analyzer.js";

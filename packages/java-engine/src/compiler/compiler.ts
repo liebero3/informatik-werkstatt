@@ -25,6 +25,7 @@ import {
   isStringType,
   isVoidType,
   makeNodeKey,
+  substituteTypeParams,
   TYPE_BOOLEAN,
   TYPE_CHAR,
   TYPE_DOUBLE,
@@ -830,7 +831,7 @@ class JavaBytecodeCompiler {
       if (!this.model.isSubtype(clsName, baseClass)) continue;
       const resolved =
         this.resolveMethodInHierarchy(clsName, sig) ??
-        this.resolveBridgeMethodInHierarchy(clsName, methodSym);
+        this.resolveBridgeMethodInHierarchy(clsName, baseClass, methodSym);
       if (resolved && resolved.bodyNode !== null) {
         out.push({ classId: layout.classId, method: resolved });
       }
@@ -850,10 +851,45 @@ class JavaBytecodeCompiler {
     return null;
   }
 
+  private findSuperTypeArgs(subClassName: string, targetBaseName: string): readonly JavaType[] | null {
+    const visited = new Set<string>();
+    const queue: string[] = [subClassName];
+    while (queue.length > 0) {
+      const curName = queue.shift()!;
+      if (visited.has(curName)) continue;
+      visited.add(curName);
+      const cur = this.model.classes.get(curName);
+      if (!cur) continue;
+      const direct = cur.superTypeArgs.get(targetBaseName);
+      if (direct !== undefined && direct.length > 0) {
+        return direct;
+      }
+      if (cur.superClassName !== null) queue.push(cur.superClassName);
+      for (const iface of cur.interfaceNames) queue.push(iface);
+    }
+    return null;
+  }
+
   private resolveBridgeMethodInHierarchy(
     className: string,
+    baseClass: string,
     baseMethod: MethodSymbol,
   ): MethodSymbol | null {
+    const baseCls = this.model.classes.get(baseClass);
+    const typeArgs = this.findSuperTypeArgs(className, baseClass);
+    if (baseCls && baseCls.typeParams.length > 0 && typeArgs !== null && typeArgs.length > 0) {
+      const subst = new Map<string, JavaType>();
+      const count = Math.min(baseCls.typeParams.length, typeArgs.length);
+      for (let i = 0; i < count; i++) {
+        subst.set(baseCls.typeParams[i]!.name, typeArgs[i]!);
+      }
+      const substitutedSig = `${baseMethod.name}(${baseMethod.params
+        .map((p) => typeToString(substituteTypeParams(p.type, subst)))
+        .join(",")})`;
+      return this.resolveMethodInHierarchy(className, substitutedSig);
+    }
+
+    // Raw unparameterized implements/extends fallback
     const isSub = (a: string, b: string): boolean => this.model.isSubtype(a, b);
     let cur = this.model.classes.get(className);
     while (cur !== undefined) {
@@ -895,20 +931,22 @@ class JavaBytecodeCompiler {
     const paramCount = kind === "equals" ? 2 : 1;
     const sig = kind === "equals" ? "equals(Object)" : "toString()";
     const regs = new RegAllocator(fb, paramCount);
-    const cidReg = regs.allocTemp();
+    const tagReg = regs.allocTemp();
     const expectedReg = regs.allocTemp();
     const diffReg = regs.allocTemp();
     const callWin = regs.allocWindow(paramCount);
 
-    fb.emitABC(OpCode.GET_CLASS_ID, cidReg, 0, 0);
+    // Use GET_HEAP_TAG (0 = null, 1..4 = arrays, 1000 + classId = objects) so arrays
+    // and null fall through cleanly to HostId.OBJ_EQUALS / HostId.OBJ_TO_STRING.
+    fb.emitABC(OpCode.GET_HEAP_TAG, tagReg, 0, 0);
 
     for (const [clsName, layout] of this.classLayouts.entries()) {
       if (layout.classSym.isInterface) continue;
       const resolved = this.resolveMethodInHierarchy(clsName, sig);
       if (resolved === null || resolved.isStatic || resolved.bodyNode === null) continue;
       const nextLabel = fb.createLabel();
-      this.emitLoadInt(fb, expectedReg, layout.classId);
-      fb.emitABC(OpCode.ISUB, diffReg, cidReg, expectedReg);
+      this.emitLoadInt(fb, expectedReg, 1000 + layout.classId);
+      fb.emitABC(OpCode.ISUB, diffReg, tagReg, expectedReg);
       fb.emitJmpIfNz(diffReg, nextLabel);
 
       for (let i = 0; i < paramCount; i++) {
@@ -920,7 +958,7 @@ class JavaBytecodeCompiler {
       fb.bindLabel(nextLabel);
     }
 
-    // Fallback to leaf host intrinsic (exact String equality or reference identity for equals; Class@id for toString)
+    // Fallback to leaf host intrinsic (null -> NPE; arrays & non-overridden objects -> ref equality / display string)
     for (let i = 0; i < paramCount; i++) {
       fb.emitABC(OpCode.MOV, callWin + i, i, 0);
     }

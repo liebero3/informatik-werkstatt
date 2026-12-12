@@ -217,6 +217,8 @@ export function canCast(
   target: JavaType,
   source: JavaType,
   isSubtype: SubtypePredicate,
+  isInterface?: (className: string) => boolean,
+  isFinalClass?: (className: string) => boolean,
 ): boolean {
   if (target.kind === "error" || source.kind === "error") {
     return true;
@@ -229,6 +231,17 @@ export function canCast(
   }
   if (isAssignable(target, source, isSubtype) || isAssignable(source, target, isSubtype)) {
     return true;
+  }
+  // JLS §5.5.1: Narrowing reference conversion between interfaces and non-final classes
+  if (target.kind === "class" && source.kind === "class" && isInterface !== undefined) {
+    const targetIsIface = isInterface(target.name);
+    const sourceIsIface = isInterface(source.name);
+    if (targetIsIface && !(isFinalClass?.(source.name) ?? false)) {
+      return true;
+    }
+    if (sourceIsIface && !(isFinalClass?.(target.name) ?? false)) {
+      return true;
+    }
   }
   return false;
 }

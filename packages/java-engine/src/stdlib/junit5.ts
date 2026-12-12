@@ -16,6 +16,7 @@ import { compileAndRunJava, type CompileAndRunOptions } from "../compiler/index.
 import { analyzeProgram, type SourceFileInput } from "../semantics/index.js";
 import { VmTrapKind } from "../vm/index.js";
 import { getNrwStdlibSources } from "./nrw-sources.js";
+import { extractDeclaredTypeNames } from "./source-scan.js";
 import { getTurtleStdlibSource } from "./turtle-bridge.js";
 
 export const JUNIT_ASSERTIONS_SOURCE = `public class Assertions {
@@ -118,11 +119,11 @@ export const JUNIT_ASSERTIONS_SOURCE = `public class Assertions {
   }
 
   public static void assertEquals(double expected, double actual, double delta, String message) {
-    if (Double.isNaN(expected) && Double.isNaN(actual)) {
-      return;
-    }
     if (delta < 0.0 || Double.isNaN(delta)) {
       OideInternal.failAssertion(fmt(message, "invalid negative or NaN delta: <" + delta + ">"));
+    }
+    if (Double.isNaN(expected) && Double.isNaN(actual)) {
+      return;
     }
     if (expected == actual) {
       return;
@@ -265,11 +266,6 @@ function normalizeInputs(files: string | readonly SourceFileInput[]): readonly S
   return typeof files === "string" ? [{ uri: "ws:///Tests.java", source: files }] : files;
 }
 
-function hasDeclaredClass(files: readonly SourceFileInput[], className: string): boolean {
-  const re = new RegExp(`\\b(?:class|interface)\\s+${className}\\b`);
-  return files.some((f) => re.test(f.source));
-}
-
 /**
  * Discover and execute all JUnit 5 `@Test` methods across `files` with strict `PER_METHOD`
  * isolation (`@BeforeEach` / `@AfterEach` lifecycle, fresh VM & instance per test).
@@ -280,15 +276,16 @@ export function runJUnitTests(
 ): JUnitRunReport {
   const totalStart = Date.now();
   const userFiles = normalizeInputs(files);
+  const declaredTypes = extractDeclaredTypeNames(userFiles);
   const stdlibFiles: SourceFileInput[] = [];
 
   if (options.includeNrwStdlib !== false) {
     stdlibFiles.push(...getNrwStdlibSources(userFiles));
   }
-  if (options.includeTurtle !== false && !hasDeclaredClass(userFiles, "Turtle")) {
+  if (options.includeTurtle !== false && !declaredTypes.has("Turtle")) {
     stdlibFiles.push(getTurtleStdlibSource());
   }
-  if (!hasDeclaredClass(userFiles, "Assertions")) {
+  if (!declaredTypes.has("Assertions")) {
     stdlibFiles.push({ uri: "stdlib:///junit/Assertions.java", source: JUNIT_ASSERTIONS_SOURCE });
   }
 
@@ -315,6 +312,7 @@ export function runJUnitTests(
     readonly className: string;
     readonly methodName: string;
     readonly isStatic: boolean;
+    readonly paramCount: number;
     readonly beforeEach: readonly { readonly name: string; readonly isStatic: boolean }[];
     readonly afterEach: readonly { readonly name: string; readonly isStatic: boolean }[];
   }
@@ -330,11 +328,12 @@ export function runJUnitTests(
       .map((m) => ({ name: m.name, isStatic: m.isStatic }));
 
     for (const m of cls.methods) {
-      if (m.annotations.includes("Test") && m.params.length === 0) {
+      if (m.annotations.includes("Test")) {
         discovered.push({
           className: cls.name,
           methodName: m.name,
           isStatic: m.isStatic,
+          paramCount: m.params.length,
           beforeEach,
           afterEach,
         });
@@ -348,6 +347,17 @@ export function runJUnitTests(
 
   for (const tc of discovered) {
     const caseStart = Date.now();
+    if (tc.paramCount > 0) {
+      failed++;
+      cases.push({
+        className: tc.className,
+        methodName: tc.methodName,
+        status: "error",
+        message: `@Test method '${tc.methodName}' must not declare parameters (found ${tc.paramCount})`,
+        durationMs: Date.now() - caseStart,
+      });
+      continue;
+    }
     const lines: string[] = [];
     lines.push("public class $OideJUnitRunner {");
     lines.push("  public static void main(String[] args) {");

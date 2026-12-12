@@ -17,6 +17,7 @@
  */
 
 import type { SourceFileInput } from "../semantics/index.js";
+import { extractDeclaredTypeNames } from "./source-scan.js";
 
 export const NRW_LIST_SOURCE = `public class List<ContentType> {
   private static class ListNode<T> {
@@ -752,13 +753,7 @@ export const NRW_STDLIB_MODULES: readonly NrwStdlibModule[] = [
 export function getNrwStdlibSources(
   userFiles: readonly SourceFileInput[] = [],
 ): readonly SourceFileInput[] {
-  const userDeclaredNames = new Set<string>();
-  for (const f of userFiles) {
-    const matches = f.source.matchAll(/\b(?:class|interface)\s+([A-Za-z_][A-Za-z0-9_]*)/g);
-    for (const m of matches) {
-      if (m[1]) userDeclaredNames.add(m[1]);
-    }
-  }
+  const userDeclaredNames = extractDeclaredTypeNames(userFiles);
   return NRW_STDLIB_MODULES.filter((mod) => !userDeclaredNames.has(mod.className)).map((mod) => ({
     uri: `stdlib:///nrw/${mod.fileName}`,
     source: mod.source,
