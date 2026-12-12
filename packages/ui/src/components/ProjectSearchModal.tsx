@@ -9,13 +9,15 @@ import {
 import { useDialogFocusTrap } from "./focus-trap.js";
 import {
   applyProjectReplace,
+  applyProjectReplaceUndo,
   getAdjacentMatchIndex,
   previewProjectReplace,
   searchProjectFiles,
-  undoProjectReplace,
   type ProjectReplaceExecution,
+  type ProjectReplacePreview,
   type ProjectReplaceUndoEntry,
   type ProjectSearchMatch,
+  type ProjectSearchResult,
   type ProjectSearchScope,
   type SearchableProjectFile,
 } from "./project-search.js";
@@ -94,27 +96,41 @@ export function ProjectSearchModal({
   const effectiveScope: ProjectSearchScope =
     scope === "current-file" && activeFilePath === undefined ? "project" : scope;
 
-  const searchResult = useMemo(
-    () =>
-      searchProjectFiles(files, query, {
-        scope: effectiveScope,
-        ...(activeFilePath !== undefined ? { activeFilePath } : {}),
-        caseSensitive,
-        wholeWord,
-      }),
-    [activeFilePath, caseSensitive, effectiveScope, files, query, wholeWord],
-  );
+  const searchResult = useMemo<ProjectSearchResult>(() => {
+    if (!open || query.length === 0) {
+      return {
+        query: "",
+        matches: [],
+        matchedFileCount: 0,
+        truncated: false,
+      };
+    }
+    return searchProjectFiles(files, query, {
+      scope: effectiveScope,
+      ...(activeFilePath !== undefined ? { activeFilePath } : {}),
+      caseSensitive,
+      wholeWord,
+    });
+  }, [activeFilePath, caseSensitive, effectiveScope, files, open, query, wholeWord]);
 
-  const replacePreview = useMemo(
-    () =>
-      previewProjectReplace(files, query, {
-        scope: effectiveScope,
-        ...(activeFilePath !== undefined ? { activeFilePath } : {}),
-        caseSensitive,
-        wholeWord,
-      }),
-    [activeFilePath, caseSensitive, effectiveScope, files, query, wholeWord],
-  );
+  const replacePreview = useMemo<ProjectReplacePreview>(() => {
+    if (!open || !canReplace || query.length === 0) {
+      return {
+        totalMatches: 0,
+        replaceableMatches: 0,
+        skippedMatches: 0,
+        affectedFiles: [],
+        skippedFiles: [],
+        truncated: false,
+      };
+    }
+    return previewProjectReplace(files, query, {
+      scope: effectiveScope,
+      ...(activeFilePath !== undefined ? { activeFilePath } : {}),
+      caseSensitive,
+      wholeWord,
+    });
+  }, [activeFilePath, canReplace, caseSensitive, effectiveScope, files, open, query, wholeWord]);
 
   useEffect(() => {
     if (searchResult.matches.length === 0) {
@@ -173,14 +189,27 @@ export function ProjectSearchModal({
   };
 
   const handleUndoReplace = () => {
-    if (lastUndoSnapshot.length === 0 || onApplyFiles === undefined) {
+    if (!canReplace || lastUndoSnapshot.length === 0 || onApplyFiles === undefined) {
       return;
     }
-    const restored = undoProjectReplace(files, lastUndoSnapshot);
-    const count = lastUndoSnapshot.length;
+    const undoResult = applyProjectReplaceUndo(files, lastUndoSnapshot, { canReplace });
     setLastUndoSnapshot([]);
-    setStatusMessage(`Ersetzen in ${count} Datei(en) rückgängig gemacht.`);
-    onApplyFiles(restored, { kind: "undo" });
+    if (undoResult.restoredCount === 0 && undoResult.skippedFiles.length > 0) {
+      setStatusMessage(
+        `Rückgängig übersprungen: ${undoResult.skippedFiles.map((f) => `${f.path} (${f.reasonDe})`).join(", ")}.`,
+      );
+      return;
+    }
+    const skippedNote =
+      undoResult.skippedFiles.length > 0
+        ? ` · Übersprungen: ${undoResult.skippedFiles.map((f) => `${f.path} (${f.reasonDe})`).join(", ")}`
+        : "";
+    setStatusMessage(
+      `Ersetzen in ${undoResult.restoredCount} Datei(en) rückgängig gemacht${skippedNote}.`,
+    );
+    if (undoResult.restoredCount > 0) {
+      onApplyFiles(undoResult.updatedFiles, { kind: "undo" });
+    }
   };
 
   return (
@@ -377,7 +406,7 @@ export function ProjectSearchModal({
           {statusMessage !== null && (
             <div class="oide-search-status-bar" role="status">
               <span>{statusMessage}</span>
-              {lastUndoSnapshot.length > 0 && onApplyFiles !== undefined && (
+              {canReplace && lastUndoSnapshot.length > 0 && onApplyFiles !== undefined && (
                 <button
                   type="button"
                   class="oide-btn oide-btn--compact"

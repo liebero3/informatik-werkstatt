@@ -55,6 +55,13 @@ export interface ProjectReplacePreview {
   readonly skippedMatches: number;
   readonly affectedFiles: readonly ProjectReplaceAffectedFile[];
   readonly skippedFiles: readonly ProjectReplaceSkippedFile[];
+  readonly truncated: boolean;
+}
+
+export interface ProjectReplaceUndoResult {
+  readonly updatedFiles: readonly SearchableProjectFile[];
+  readonly restoredCount: number;
+  readonly skippedFiles: readonly ProjectReplaceSkippedFile[];
 }
 
 export interface ProjectReplaceUndoEntry {
@@ -73,6 +80,7 @@ export interface ProjectReplaceExecution {
 }
 
 const DEFAULT_MAX_MATCHES = 500;
+const DEFAULT_MAX_REPLACE_PREVIEW_MATCHES = 5000;
 const PREVIEW_BEFORE_CHARS = 36;
 const PREVIEW_AFTER_CHARS = 56;
 
@@ -294,12 +302,14 @@ export function previewProjectReplace(
       skippedMatches: 0,
       affectedFiles: [],
       skippedFiles: [],
+      truncated: false,
     };
   }
 
+  const maxMatches = Math.max(1, options.maxMatches ?? DEFAULT_MAX_REPLACE_PREVIEW_MATCHES);
   const searchResult = searchProjectFiles(files, query, {
     ...options,
-    maxMatches: Number.MAX_SAFE_INTEGER,
+    maxMatches,
   });
 
   const fileMap = new Map<string, SearchableProjectFile>();
@@ -341,6 +351,7 @@ export function previewProjectReplace(
     skippedMatches,
     affectedFiles,
     skippedFiles,
+    truncated: searchResult.truncated,
   };
 }
 
@@ -438,26 +449,65 @@ export function applyProjectReplace(
 }
 
 /**
- * Restores files from an `undoSnapshot` produced by `applyProjectReplace` (#120).
+ * Restores files from an `undoSnapshot` produced by `applyProjectReplace` (#120),
+ * strictly guarding against `canReplace === false` and skipping files that became
+ * locked or read-only in the meantime.
+ */
+export function applyProjectReplaceUndo(
+  files: readonly SearchableProjectFile[],
+  undoSnapshot: readonly ProjectReplaceUndoEntry[],
+  options: { readonly canReplace?: boolean } = {},
+): ProjectReplaceUndoResult {
+  if (options.canReplace === false || undoSnapshot.length === 0) {
+    return {
+      updatedFiles: files,
+      restoredCount: 0,
+      skippedFiles: [],
+    };
+  }
+  const entryByPath = new Map<string, ProjectReplaceUndoEntry>();
+  for (const entry of undoSnapshot) {
+    entryByPath.set(entry.path, entry);
+  }
+  const updatedFiles: SearchableProjectFile[] = [];
+  const skippedFiles: ProjectReplaceSkippedFile[] = [];
+  let restoredCount = 0;
+
+  for (const file of files) {
+    const entry = entryByPath.get(file.path);
+    if (entry === undefined) {
+      updatedFiles.push(file);
+      continue;
+    }
+    if (file.isLocked === true || file.readOnly === true) {
+      skippedFiles.push({
+        path: file.path,
+        matchCount: entry.replacements,
+        reasonDe: getSkipReasonDe(file),
+      });
+      updatedFiles.push(file);
+      continue;
+    }
+    restoredCount += 1;
+    updatedFiles.push({ ...file, content: entry.previousContent });
+  }
+
+  return {
+    updatedFiles,
+    restoredCount,
+    skippedFiles,
+  };
+}
+
+/**
+ * Convenience wrapper around `applyProjectReplaceUndo` returning the updated files array (#120).
  */
 export function undoProjectReplace(
   files: readonly SearchableProjectFile[],
   undoSnapshot: readonly ProjectReplaceUndoEntry[],
+  options: { readonly canReplace?: boolean } = {},
 ): readonly SearchableProjectFile[] {
-  if (undoSnapshot.length === 0) {
-    return files;
-  }
-  const previousByPath = new Map<string, string>();
-  for (const entry of undoSnapshot) {
-    previousByPath.set(entry.path, entry.previousContent);
-  }
-  return files.map((file) => {
-    const prev = previousByPath.get(file.path);
-    if (prev === undefined) {
-      return file;
-    }
-    return { ...file, content: prev };
-  });
+  return applyProjectReplaceUndo(files, undoSnapshot, options).updatedFiles;
 }
 
 /**

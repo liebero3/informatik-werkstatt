@@ -100,7 +100,7 @@ export function partitionAdaptiveTabs(
 
   const compactMode = options.compactMode ?? "icon-active-label";
   const minTabWidthPx = options.minTabWidthPx ?? 36;
-  const moreButtonWidthPx = options.moreButtonWidthPx ?? 48;
+  const moreButtonWidthPx = options.moreButtonWidthPx ?? 96;
   const gapPx = options.gapPx ?? 2;
   const paddingPx = options.paddingPx ?? 8;
   const budget = Math.max(0, availableWidthPx - paddingPx);

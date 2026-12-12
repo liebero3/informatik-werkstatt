@@ -501,6 +501,8 @@
     }
 
     .oide-shell[data-collapsed-pane="primary"] .oide-zone-c .oide-pane-title,
+    .oide-shell[data-collapsed-pane="primary"] .oide-zone-c .oide-layout-presets,
+    .oide-shell[data-collapsed-pane="primary"] .oide-zone-c .oide-task-pin-bar,
     .oide-shell[data-collapsed-pane="stage"] .oide-zone-d .oide-adaptive-tabs,
     .oide-shell[data-collapsed-pane="primary"] .oide-zone-c .oide-fullscreen-btn,
     .oide-shell[data-collapsed-pane="stage"] .oide-zone-d .oide-fullscreen-btn {

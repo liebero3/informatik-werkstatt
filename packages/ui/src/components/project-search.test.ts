@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   applyProjectReplace,
+  applyProjectReplaceUndo,
   getAdjacentMatchIndex,
   previewProjectReplace,
   searchProjectFiles,
@@ -145,5 +146,47 @@ describe("project-search engine (#120)", () => {
     expect(getAdjacentMatchIndex(3, 0, "prev")).toBe(2);
     expect(getAdjacentMatchIndex(3, -1, "next")).toBe(0);
     expect(getAdjacentMatchIndex(3, -1, "prev")).toBe(2);
+  });
+
+  it("guards undo against canReplace=false and skips files that became locked/readOnly (#120)", () => {
+    const applied = applyProjectReplace(SAMPLE_PROJECT, "summe", "gesamt", {
+      scope: "project",
+      wholeWord: true,
+      canReplace: true,
+    });
+
+    // Blocked when canReplace is false (e.g. exam freeze or switched to navigator role)
+    const blockedUndo = applyProjectReplaceUndo(applied.updatedFiles, applied.undoSnapshot, {
+      canReplace: false,
+    });
+    expect(blockedUndo.restoredCount).toBe(0);
+    expect(blockedUndo.updatedFiles).toBe(applied.updatedFiles);
+
+    // If Main.java became readOnly before undo, Helper.java is restored while Main.java is skipped honestly
+    const filesWithNowReadOnly = applied.updatedFiles.map((f) =>
+      f.path === "Main.java" ? { ...f, readOnly: true } : f,
+    );
+    const partialUndo = applyProjectReplaceUndo(filesWithNowReadOnly, applied.undoSnapshot, {
+      canReplace: true,
+    });
+    expect(partialUndo.restoredCount).toBe(1);
+    expect(partialUndo.skippedFiles).toEqual([
+      { path: "Main.java", matchCount: 2, reasonDe: "Schreibgeschützt" },
+    ]);
+    expect(partialUndo.updatedFiles.find((f) => f.path === "Main.java")?.content).toContain(
+      "int gesamt = 0;",
+    );
+    expect(partialUndo.updatedFiles.find((f) => f.path === "Helper.java")?.content).toContain(
+      "return summe + 1;",
+    );
+  });
+
+  it("caps previewProjectReplace matches cleanly via maxMatches (#120)", () => {
+    const capped = previewProjectReplace(SAMPLE_PROJECT, "summe", {
+      scope: "project",
+      maxMatches: 2,
+    });
+    expect(capped.totalMatches).toBe(2);
+    expect(capped.truncated).toBe(true);
   });
 });

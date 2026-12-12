@@ -1686,7 +1686,10 @@ export function WorkbenchShell({
                   )}
               </div>
               <div class="oide-pane-header-actions">
-                {showLayoutPresets && !isCompact && fullscreen === "none" && (
+                {showLayoutPresets &&
+                  !isCompact &&
+                  fullscreen === "none" &&
+                  effectiveCollapsedPane !== "primary" && (
                   <div
                     class="oide-layout-presets"
                     role="group"
@@ -1754,7 +1757,10 @@ export function WorkbenchShell({
                 </button>
               </div>
             </div>
-            {pinnedTaskBar !== undefined && pinnedTaskBar !== null && pinnedTaskBar}
+            {pinnedTaskBar !== undefined &&
+              pinnedTaskBar !== null &&
+              effectiveCollapsedPane !== "primary" &&
+              pinnedTaskBar}
             <div class="oide-pane-content">{module.PrimaryView(primaryViewProps)}</div>
           </section>
 

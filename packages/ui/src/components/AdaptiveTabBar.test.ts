@@ -137,6 +137,16 @@ describe("partitionAdaptiveTabs (#64)", () => {
     });
     expect(width).toBeGreaterThan(normalWidth);
   });
+
+  it("reserves realistic width for the labeled Mehr overflow trigger to avoid clipping (#129)", () => {
+    // At 180px with overflow-only: 96px reserved for Mehr leaves ~74px budget,
+    // so only 1 tab (or 0 if wider than 74px) stays visible and nothing clips behind overflow: hidden.
+    const result = partitionAdaptiveTabs(FIVE_INSPECTOR_TABS, "console", 180, {
+      compactMode: "overflow-only",
+    });
+    expect(result.overflow.length).toBeGreaterThanOrEqual(4);
+    expect(result.visible.length).toBeLessThanOrEqual(1);
+  });
 });
 
 describe("AdaptiveTabBar popover layout & keyboard a11y", () => {

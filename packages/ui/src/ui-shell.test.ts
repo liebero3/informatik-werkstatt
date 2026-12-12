@@ -922,6 +922,8 @@ describe("Compact status summary, mobile output memory, keyboard/short-height CS
     expect(css).toContain("@media (min-width: 1366px)");
     expect(css).toContain('.oide-shell[data-three-pane="true"] .oide-zone-b[data-open="true"]');
     expect(css).toContain('.oide-shell[data-keyboard-open="true"] .oide-task-pin-bar');
+    expect(css).toContain('.oide-shell[data-collapsed-pane="primary"] .oide-zone-c .oide-layout-presets');
+    expect(css).toContain('.oide-shell[data-collapsed-pane="primary"] .oide-zone-c .oide-task-pin-bar');
 
     const shortHeightIdx = css.indexOf("@media (max-height: 500px)");
     const coarseIdx = css.lastIndexOf("@media (pointer: coarse)");
