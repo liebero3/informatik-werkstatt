@@ -6,17 +6,19 @@ import {
   createDebugExtension,
   debugBreakpointsField,
   debugEditorTheme,
+  DebugGutterMarker,
   debugGutterMarkersField,
   debugLineDecorationsField,
   setActiveDebugLine,
   setDebugBreakpoints,
+  toggleBreakpointAtCursor,
 } from "./debug-extension.js";
 
 describe("CodeEditorCm6 debug-extension (Issue #121)", () => {
   it("tracks normalized breakpoints and active debug line via StateEffects", () => {
     let state = EditorState.create({
       doc: "int a = 1;\nint b = 2;\nint c = a + b;\nSystem.out.println(c);",
-      extensions: [createDebugExtension()],
+      extensions: [createDebugExtension({ interactive: true })],
     });
 
     expect(state.field(debugBreakpointsField)).toEqual([]);
@@ -87,5 +89,32 @@ describe("CodeEditorCm6 debug-extension (Issue #121)", () => {
     expect(css).toContain(".oide-cm6-debug-gutter");
     expect(css).toContain("var(--oide-accent-soft)");
     expect(css).toContain("var(--oide-accent)");
+  });
+
+  it("toggles breakpoint on the active cursor line via keyboard helper and respects interactive flag", () => {
+    const toggled: number[] = [];
+    const state = EditorState.create({
+      doc: "line 1\nline 2\nline 3",
+      selection: { anchor: 9 }, // inside line 2
+      extensions: [
+        createDebugExtension({
+          interactive: true,
+          getOnToggleBreakpoint: () => (line) => toggled.push(line),
+        }),
+      ],
+    });
+
+    expect(toggleBreakpointAtCursor(state, (line) => toggled.push(line))).toBe(true);
+    expect(toggled).toEqual([2]);
+
+    // When no toggle handler is provided, toggleBreakpointAtCursor returns false
+    expect(toggleBreakpointAtCursor(state, undefined)).toBe(false);
+
+    // Non-interactive marker must not expose button role/tabindex
+    const readOnlyMarker = new DebugGutterMarker(2, false, true, false);
+    expect(readOnlyMarker.interactive).toBe(false);
+
+    const interactiveMarker = new DebugGutterMarker(2, false, false, true);
+    expect(interactiveMarker.interactive).toBe(true);
   });
 });

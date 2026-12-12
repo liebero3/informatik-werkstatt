@@ -10,6 +10,7 @@ import {
   EditorView,
   GutterMarker,
   gutter,
+  keymap,
   type DecorationSet,
 } from "@codemirror/view";
 
@@ -120,7 +121,7 @@ function buildDebugLineDecorations(state: import("@codemirror/state").EditorStat
   return builder.finish();
 }
 
-class DebugGutterMarker extends GutterMarker {
+export class DebugGutterMarker extends GutterMarker {
   readonly lineNumber: number;
   readonly hasBreakpoint: boolean;
   readonly isActiveLine: boolean;
@@ -189,22 +190,26 @@ class DebugGutterMarker extends GutterMarker {
   }
 }
 
-export const debugGutterMarkersField = StateField.define<RangeSet<GutterMarker>>({
-  create(state) {
-    return buildDebugGutterMarkers(state, true);
-  },
-  update(markers, tr) {
-    if (
-      tr.docChanged ||
-      tr.effects.some(
-        (e) => e.is(setActiveDebugLine) || e.is(setDebugBreakpoints),
-      )
-    ) {
-      return buildDebugGutterMarkers(tr.state, true);
-    }
-    return markers;
-  },
-});
+function createDebugGutterMarkersField(interactive: boolean): StateField<RangeSet<GutterMarker>> {
+  return StateField.define<RangeSet<GutterMarker>>({
+    create(state) {
+      return buildDebugGutterMarkers(state, interactive);
+    },
+    update(markers, tr) {
+      if (
+        tr.docChanged ||
+        tr.effects.some(
+          (e) => e.is(setActiveDebugLine) || e.is(setDebugBreakpoints),
+        )
+      ) {
+        return buildDebugGutterMarkers(tr.state, interactive);
+      }
+      return markers;
+    },
+  });
+}
+
+export const debugGutterMarkersField = createDebugGutterMarkersField(true);
 
 function buildDebugGutterMarkers(
   state: import("@codemirror/state").EditorState,
@@ -296,19 +301,50 @@ export const debugEditorTheme: Extension = EditorView.theme({
 });
 
 export interface DebugExtensionOptions {
+  readonly interactive?: boolean;
   readonly getOnToggleBreakpoint?: () => ((lineNumber: number) => void) | undefined;
 }
 
 /**
+ * Toggles a breakpoint on the editor's current primary cursor line.
+ * Returns `true` if a toggle handler was invoked.
+ */
+export function toggleBreakpointAtCursor(
+  state: import("@codemirror/state").EditorState,
+  onToggleBreakpoint: ((lineNumber: number) => void) | undefined,
+): boolean {
+  if (onToggleBreakpoint === undefined) {
+    return false;
+  }
+  const lineNo = state.doc.lineAt(state.selection.main.head).number;
+  onToggleBreakpoint(lineNo);
+  return true;
+}
+
+/**
  * Clean-room CodeMirror 6 debugger extension providing:
- * - Touchable/clickable breakpoint gutter with ARIA semantics
+ * - Touchable, keyboard- and ARIA-accessible breakpoint gutter (`F9` / `Mod-Shift-B` + gutter click/keys)
  * - Active debug source line highlight (color-independent: `▶` arrow + left border + tint)
+ * - Strictly non-interactive markers when no `onToggleBreakpoint` handler is supplied
  * - Zero `innerHTML`, zero external CSS edits
  */
 export function createDebugExtension(options: DebugExtensionOptions = {}): Extension {
+  const interactive =
+    options.interactive ?? (options.getOnToggleBreakpoint !== undefined);
+  const markersField = interactive
+    ? debugGutterMarkersField
+    : createDebugGutterMarkersField(false);
+
   const debugGutter = gutter({
     class: "oide-cm6-debug-gutter",
-    markers: (view) => view.state.field(debugGutterMarkersField),
+    markers: (view) => view.state.field(markersField),
+    lineMarker(view, line, otherMarkers) {
+      if (!interactive || otherMarkers.length > 0) {
+        return null;
+      }
+      const lineNo = view.state.doc.lineAt(line.from).number;
+      return new DebugGutterMarker(lineNo, false, false, true);
+    },
     initialSpacer: () => emptyDebugGutterMarker,
     domEventHandlers: {
       click(view, line) {
@@ -337,12 +373,28 @@ export function createDebugExtension(options: DebugExtensionOptions = {}): Exten
     },
   });
 
+  const debugKeymap = keymap.of([
+    {
+      key: "F9",
+      run(view) {
+        return toggleBreakpointAtCursor(view.state, options.getOnToggleBreakpoint?.());
+      },
+    },
+    {
+      key: "Mod-Shift-b",
+      run(view) {
+        return toggleBreakpointAtCursor(view.state, options.getOnToggleBreakpoint?.());
+      },
+    },
+  ]);
+
   return [
     debugBreakpointsField,
     activeDebugLineField,
     debugLineDecorationsField,
-    debugGutterMarkersField,
+    markersField,
     debugGutter,
+    debugKeymap,
     debugEditorTheme,
   ];
 }

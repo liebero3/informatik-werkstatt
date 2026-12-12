@@ -8,6 +8,7 @@
  */
 
 import type { CommandBatchPacket } from "@oide/contracts/stage-protocol";
+import { decodeCommandBatch, type DecodedStageCommand } from "@oide/stage/core";
 
 export const MAX_PINNED_RUN_SNAPSHOTS = 4;
 export const MAX_COMPARE_OUTPUT_CHARS = 32_768;
@@ -83,7 +84,15 @@ function clampString(
 function countStageCommands(packets: readonly CommandBatchPacket[]): number {
   let total = 0;
   for (const packet of packets) {
-    total += Math.max(packet.ops.length, packet.endSeq - packet.startSeq);
+    let decodedCount = 0;
+    try {
+      for (const _cmd of decodeCommandBatch(packet)) {
+        decodedCount += 1;
+      }
+    } catch {
+      decodedCount = Math.max(0, packet.endSeq - packet.startSeq);
+    }
+    total += decodedCount;
   }
   return total;
 }
@@ -182,6 +191,48 @@ export function removePinnedRunSnapshot(
 
 export function clearPinnedRunSnapshots(): readonly PinnedRunSnapshot[] {
   return [];
+}
+
+/**
+ * Determines whether a workspace's ephemeral RAM-only debug/comparison state
+ * must be cleared due to a session/task/workspace switch of the same language.
+ * Triggers when `sessionKey` changes OR when a multi-file workspace replaces
+ * its entire set of file IDs (zero overlap with the previous non-empty set).
+ */
+export function shouldResetWorkspaceSession(input: {
+  readonly prevSessionKey: string | undefined;
+  readonly nextSessionKey: string | undefined;
+  readonly prevProjectFileIds?: readonly number[];
+  readonly nextProjectFileIds?: readonly number[];
+}): boolean {
+  if (
+    input.prevSessionKey !== undefined &&
+    input.nextSessionKey !== undefined &&
+    input.prevSessionKey !== input.nextSessionKey
+  ) {
+    return true;
+  }
+  if (
+    (input.prevSessionKey === undefined) !== (input.nextSessionKey === undefined) &&
+    (input.prevSessionKey !== undefined || input.nextSessionKey !== undefined)
+  ) {
+    return true;
+  }
+  const prevIds = input.prevProjectFileIds;
+  const nextIds = input.nextProjectFileIds;
+  if (
+    prevIds !== undefined &&
+    nextIds !== undefined &&
+    prevIds.length > 0 &&
+    nextIds.length > 0
+  ) {
+    const prevSet = new Set(prevIds);
+    const hasOverlap = nextIds.some((id) => prevSet.has(id));
+    if (!hasOverlap) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -593,21 +644,44 @@ export interface StageComparisonResult {
   readonly summaryDe: string;
 }
 
+function normalizeDecodedStageValue(value: unknown): unknown {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? Math.round(value * 1000) / 1000 : String(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map(normalizeDecodedStageValue);
+  }
+  if (ArrayBuffer.isView(value)) {
+    return Array.from(value as unknown as ArrayLike<number>).map((n) =>
+      Math.round(Number(n) * 1000) / 1000,
+    );
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (k === "seq" || k === "anchor") {
+        continue;
+      }
+      out[k] = normalizeDecodedStageValue(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function serializeDecodedStageCommand(mode: number, cmd: DecodedStageCommand): string {
+  return `${mode}:${JSON.stringify(normalizeDecodedStageValue(cmd))}`;
+}
+
 function flattenStageCommandSignatures(packets: readonly CommandBatchPacket[]): readonly string[] {
   const sigs: string[] = [];
   for (const packet of packets) {
-    const opCount = packet.ops.length;
-    const floatsPerOp = opCount > 0 ? Math.floor(packet.floats.length / opCount) : 0;
-    for (let i = 0; i < opCount; i += 1) {
-      const op = packet.ops[i] ?? 0;
-      const fSlice =
-        floatsPerOp > 0
-          ? Array.from(packet.floats.slice(i * floatsPerOp, (i + 1) * floatsPerOp))
-              .map((n) => Math.round(n * 1000) / 1000)
-              .join(",")
-          : "";
-      const str = packet.strings[i] ?? "";
-      sigs.push(`${packet.mode}:${op}:${fSlice}:${str}`);
+    try {
+      for (const cmd of decodeCommandBatch(packet)) {
+        sigs.push(serializeDecodedStageCommand(packet.mode, cmd));
+      }
+    } catch {
+      sigs.push(`raw:${packet.mode}:${packet.ops.length}:${packet.floats.length}`);
     }
   }
   return sigs;

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { StageMode, type CommandBatchPacket } from "@oide/contracts/stage-protocol";
+import { TurtleEngine } from "@oide/stage/core";
 import {
   clearPinnedRunSnapshots,
   compareRunOutputs,
@@ -11,6 +11,7 @@ import {
   MAX_PINNED_RUN_SNAPSHOTS,
   pinRunSnapshot,
   removePinnedRunSnapshot,
+  shouldResetWorkspaceSession,
 } from "./run-compare.js";
 
 describe("run-compare shared comparison engine (Issue #122)", () => {
@@ -99,40 +100,32 @@ describe("run-compare shared comparison engine (Issue #122)", () => {
     expect(diffs[0]?.lines.some((l) => l.kind === "added" && l.text.includes("range(1, 10)"))).toBe(true);
   });
 
-  it("compares Turtle/Stage command batches and reports the first differing drawing command", () => {
-    const p1: CommandBatchPacket = {
-      kind: "stage:batch",
-      runId: 1,
-      mode: StageMode.Turtle,
-      startSeq: 0,
-      endSeq: 2,
-      ops: new Int32Array([1, 2]),
-      floats: new Float32Array([50, 90]),
-      strings: [],
-      anchors: [],
-      usedInputsMask: 0,
-    };
-    const p2: CommandBatchPacket = {
-      kind: "stage:batch",
-      runId: 2,
-      mode: StageMode.Turtle,
-      startSeq: 0,
-      endSeq: 2,
-      ops: new Int32Array([1, 2]),
-      floats: new Float32Array([50, 120]),
-      strings: [],
-      anchors: [],
-      usedInputsMask: 0,
-    };
+  it("compares real TurtleEngine command batches with equal command counts and finds the first differing drawing command", () => {
+    const t1 = new TurtleEngine();
+    t1.forward(50);
+    t1.right(90);
+    t1.forward(50);
+    const packets1 = t1.getPackets();
 
-    const same = compareStageRuns([p1], [p1]);
+    const t2 = new TurtleEngine();
+    t2.forward(50);
+    t2.right(120);
+    t2.forward(50);
+    const packets2 = t2.getPackets();
+
+    const same = compareStageRuns(packets1, packets1);
+    expect(same.comparable).toBe(true);
     expect(same.identical).toBe(true);
     expect(same.firstDiffCommandIndex).toBeNull();
+    expect(same.baselineCommandCount).toBeGreaterThanOrEqual(3);
 
-    const diff = compareStageRuns([p1], [p2]);
+    const diff = compareStageRuns(packets1, packets2);
+    expect(diff.comparable).toBe(true);
     expect(diff.identical).toBe(false);
-    expect(diff.firstDiffCommandIndex).toBe(2);
-    expect(diff.summaryDe).toContain("#2");
+    expect(diff.baselineCommandCount).toBe(diff.currentCommandCount);
+    expect(diff.firstDiffCommandIndex).not.toBeNull();
+    expect(diff.firstDiffCommandIndex).toBeGreaterThanOrEqual(2);
+    expect(diff.summaryDe).toContain(`#${diff.firstDiffCommandIndex}`);
   });
 
   it("compares SQL results with column mapping, key-based matching, and added/removed/changed rows", () => {
@@ -169,5 +162,41 @@ describe("run-compare shared comparison engine (Issue #122)", () => {
     );
     expect(incompatible.comparable).toBe(false);
     expect(incompatible.warningDe).toContain("Spaltenstruktur");
+  });
+
+  it("triggers workspace session reset on sessionKey change or disjoint projectFiles replacement", () => {
+    expect(
+      shouldResetWorkspaceSession({
+        prevSessionKey: "ws-1",
+        nextSessionKey: "ws-1",
+      }),
+    ).toBe(false);
+
+    expect(
+      shouldResetWorkspaceSession({
+        prevSessionKey: "ws-1",
+        nextSessionKey: "ws-2",
+      }),
+    ).toBe(true);
+
+    // Adding/removing a file in the same workspace keeps overlapping IDs -> no reset
+    expect(
+      shouldResetWorkspaceSession({
+        prevSessionKey: undefined,
+        nextSessionKey: undefined,
+        prevProjectFileIds: [10, 11],
+        nextProjectFileIds: [10, 11, 12],
+      }),
+    ).toBe(false);
+
+    // Switching to another task replaces all projectFile IDs -> triggers reset
+    expect(
+      shouldResetWorkspaceSession({
+        prevSessionKey: undefined,
+        nextSessionKey: undefined,
+        prevProjectFileIds: [10, 11],
+        nextProjectFileIds: [20, 21],
+      }),
+    ).toBe(true);
   });
 });

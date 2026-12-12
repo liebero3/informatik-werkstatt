@@ -53,6 +53,7 @@ import {
   createPinnedRunSnapshot,
   pinRunSnapshot,
   removePinnedRunSnapshot,
+  shouldResetWorkspaceSession,
   type PinnedRunSnapshot,
   type StageCompareViewMode,
 } from "../run-compare.js";
@@ -108,6 +109,8 @@ export interface JavaWorkspaceViewProps {
   readonly readOnly?: boolean;
   readonly showVmMetrics?: boolean;
   readonly examMode?: boolean;
+  /** Optional session/task/workspace identity key; changing it clears RAM-only debug & compare state. */
+  readonly sessionKey?: string;
   readonly fontSizePx?: number;
   readonly wordWrap?: boolean;
   readonly tabSize?: number;
@@ -403,6 +406,7 @@ export function JavaWorkspaceView({
   readOnly = false,
   showVmMetrics = false,
   examMode = false,
+  sessionKey,
   fontSizePx,
   wordWrap,
   tabSize,
@@ -615,7 +619,11 @@ export function JavaWorkspaceView({
   const [showCompareSourceDiff, setShowCompareSourceDiff] = useState<boolean>(false);
   const [stageCompareMode, setStageCompareMode] = useState<StageCompareViewMode>("current");
   const [stageOverlayOpacity, setStageOverlayOpacity] = useState<number>(50);
-  const lastRunStdinRef = useRef<readonly string[]>([]);
+  const [lastRunStdin, setLastRunStdin] = useState<string>("");
+  const lastRunStdinLines = useMemo(
+    () => parseStdinPrefillLines(lastRunStdin),
+    [lastRunStdin],
+  );
 
   const handleToggleBreakpoint = useCallback((lineNumber: number) => {
     setBreakpoints((prev) => {
@@ -750,6 +758,40 @@ export function JavaWorkspaceView({
     setDebugStepRev((r) => r + 1);
   }, []);
 
+  // Automatically clear RAM-only debug & run-comparison state on session/task/workspace switch (#122).
+  const projectFileIds = useMemo(
+    () => (projectFiles !== undefined ? projectFiles.map((f) => f.id) : undefined),
+    [projectFiles],
+  );
+  const prevSessionIdentityRef = useRef<{
+    readonly sessionKey: string | undefined;
+    readonly projectFileIds: readonly number[] | undefined;
+  }>({
+    sessionKey,
+    projectFileIds,
+  });
+  useEffect(() => {
+    const prev = prevSessionIdentityRef.current;
+    const reset = shouldResetWorkspaceSession({
+      prevSessionKey: prev.sessionKey,
+      nextSessionKey: sessionKey,
+      ...(prev.projectFileIds !== undefined ? { prevProjectFileIds: prev.projectFileIds } : {}),
+      ...(projectFileIds !== undefined ? { nextProjectFileIds: projectFileIds } : {}),
+    });
+    prevSessionIdentityRef.current = { sessionKey, projectFileIds };
+    if (!reset) {
+      return;
+    }
+    clearDebugSession();
+    setBreakpoints((cur) => (cur.size === 0 ? cur : new Set()));
+    setWatchedVar("");
+    setPinnedRuns(clearPinnedRunSnapshots());
+    setSelectedPinnedRunId(null);
+    setShowCompareSourceDiff(false);
+    setStageCompareMode("current");
+    setLastRunStdin("");
+  }, [clearDebugSession, projectFileIds, sessionKey]);
+
   useEffect(() => {
     return () => {
       activeRunTokenRef.current += 1;
@@ -817,7 +859,7 @@ export function JavaWorkspaceView({
         setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
 
         const prefillLines = parseStdinPrefillLines(stdinPrefillText);
-        lastRunStdinRef.current = prefillLines;
+        setLastRunStdin(prefillLines.join("\n"));
         const started = startJavaDebugSession({
           source: sourceToRun,
           uri: currentUri,
@@ -864,7 +906,7 @@ export function JavaWorkspaceView({
           : parseStdinPrefillLines(stdinPrefillText);
       const effectiveInteractive =
         stdinOptions !== undefined ? stdinOptions.interactiveInput : true;
-      lastRunStdinRef.current = effectiveStdinLines;
+      setLastRunStdin(effectiveStdinLines.join("\n"));
 
       if (stdinOptions === undefined) {
         setStdinHistoryLines(effectiveStdinLines);
@@ -1089,7 +1131,7 @@ export function JavaWorkspaceView({
       label: `Lauf #${pinnedRuns.length + 1} (${javaStatusLabelDe(exitStatus)})`,
       exitStatus,
       files,
-      stdinLines: lastRunStdinRef.current,
+      stdinLines: lastRunStdinLines,
       stdout,
       stderr,
       ...(hasStageOutput ? { stagePackets } : {}),
@@ -1097,7 +1139,7 @@ export function JavaWorkspaceView({
     setPinnedRuns((prev) => pinRunSnapshot(prev, snap));
     setSelectedPinnedRunId(snap.id);
     setShowCompareSourceDiff(false);
-  }, [effectiveActivePath, exitStatus, hasStageOutput, pinnedRuns.length, projectFiles, stagePackets, stderr, stdout]);
+  }, [effectiveActivePath, exitStatus, hasStageOutput, lastRunStdinLines, pinnedRuns.length, projectFiles, stagePackets, stderr, stdout]);
 
   const handleRerunWithPinnedInputs = useCallback(
     (snapshot: PinnedRunSnapshot) => {
@@ -1478,11 +1520,11 @@ export function JavaWorkspaceView({
     }
     return compareRunOutputs(selectedPinnedRun, {
       exitStatus,
-      stdinLines: lastRunStdinRef.current,
+      stdinLines: lastRunStdinLines,
       stdout,
       stderr,
     });
-  }, [exitStatus, selectedPinnedRun, stderr, stdout]);
+  }, [exitStatus, lastRunStdinLines, selectedPinnedRun, stderr, stdout]);
 
   const stageComparison = useMemo(() => {
     if (selectedPinnedRun === null) {

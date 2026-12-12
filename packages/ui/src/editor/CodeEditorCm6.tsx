@@ -487,8 +487,11 @@ export function CodeEditorCm6({
   breakpointsRef.current = breakpoints;
   const activeDebugLineRef = useRef(activeDebugLine);
   activeDebugLineRef.current = activeDebugLine;
+  const hasBreakpointToggle = onToggleBreakpoint !== undefined;
+  const hasBreakpointToggleRef = useRef(hasBreakpointToggle);
+  hasBreakpointToggleRef.current = hasBreakpointToggle;
   const debugEnabled =
-    onToggleBreakpoint !== undefined ||
+    hasBreakpointToggle ||
     (breakpoints !== undefined && breakpoints.size > 0) ||
     activeDebugLine !== null;
   const debugEnabledRef = useRef(debugEnabled);
@@ -577,6 +580,7 @@ export function CodeEditorCm6({
         debugCompartment.of(
           debugEnabledRef.current
             ? createDebugExtension({
+                interactive: hasBreakpointToggleRef.current,
                 getOnToggleBreakpoint: () => onToggleBreakpointRef.current,
               })
             : [],
@@ -810,6 +814,7 @@ export function CodeEditorCm6({
       effects: debugCompartment.reconfigure(
         debugEnabled
           ? createDebugExtension({
+              interactive: hasBreakpointToggle,
               getOnToggleBreakpoint: () => onToggleBreakpointRef.current,
             })
           : [],
@@ -824,7 +829,7 @@ export function CodeEditorCm6({
         ],
       });
     }
-  }, [debugEnabled]);
+  }, [debugEnabled, hasBreakpointToggle]);
 
   // Synchronize debugger breakpoints without recreating the EditorView
   const breakpointsKey = useMemo(() => {

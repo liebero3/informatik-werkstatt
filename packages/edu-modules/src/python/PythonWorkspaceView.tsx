@@ -32,6 +32,7 @@ import {
   createPinnedRunSnapshot,
   pinRunSnapshot,
   removePinnedRunSnapshot,
+  shouldResetWorkspaceSession,
   type PinnedRunSnapshot,
   type StageCompareViewMode,
 } from "../run-compare.js";
@@ -152,6 +153,8 @@ export interface PythonWorkspaceViewProps {
   readonly readOnly?: boolean;
   readonly showVmMetrics?: boolean;
   readonly examMode?: boolean;
+  /** Optional session/task/workspace identity key; changing it clears RAM-only debug & compare state. */
+  readonly sessionKey?: string;
   readonly fontSizePx?: number;
   readonly wordWrap?: boolean;
   readonly tabSize?: number;
@@ -257,6 +260,7 @@ export function PythonWorkspaceView({
   readOnly = false,
   showVmMetrics = false,
   examMode = false,
+  sessionKey,
   fontSizePx,
   wordWrap,
   tabSize,
@@ -299,7 +303,35 @@ export function PythonWorkspaceView({
   const [showCompareSourceDiff, setShowCompareSourceDiff] = useState<boolean>(false);
   const [stageCompareMode, setStageCompareMode] = useState<StageCompareViewMode>("current");
   const [stageOverlayOpacity, setStageOverlayOpacity] = useState<number>(50);
-  const lastRunStdinRef = useRef<readonly string[]>([]);
+  const [lastRunStdin, setLastRunStdin] = useState<string>("");
+  const lastRunStdinLines = useMemo(
+    () => parsePythonStdinPrefillLines(lastRunStdin),
+    [lastRunStdin],
+  );
+
+  // Automatically clear RAM-only debug & run-comparison state on session/task/workspace switch (#122).
+  const prevSessionKeyRef = useRef<string | undefined>(sessionKey);
+  useEffect(() => {
+    const prevKey = prevSessionKeyRef.current;
+    prevSessionKeyRef.current = sessionKey;
+    if (
+      !shouldResetWorkspaceSession({
+        prevSessionKey: prevKey,
+        nextSessionKey: sessionKey,
+      })
+    ) {
+      return;
+    }
+    setTraceFrames([]);
+    setTraceIndex(-1);
+    setBreakpoints((cur) => (cur.size === 0 ? cur : new Set()));
+    setWatchedVar("");
+    setPinnedRuns(clearPinnedRunSnapshots());
+    setSelectedPinnedRunId(null);
+    setShowCompareSourceDiff(false);
+    setStageCompareMode("current");
+    setLastRunStdin("");
+  }, [sessionKey]);
 
   const handleToggleBreakpoint = useCallback((lineNumber: number) => {
     setBreakpoints((prev) => {
@@ -541,7 +573,7 @@ export function PythonWorkspaceView({
           : parsePythonStdinPrefillLines(stdinPrefillText);
       const effectiveInteractive =
         stdinOptions !== undefined ? stdinOptions.interactiveInput : true;
-      lastRunStdinRef.current = effectiveStdinLines;
+      setLastRunStdin(effectiveStdinLines.join("\n"));
 
       if (stdinOptions === undefined) {
         setStdinHistoryLines(effectiveStdinLines);
@@ -778,10 +810,10 @@ export function PythonWorkspaceView({
     }
     return compareRunOutputs(selectedPinnedRun, {
       exitStatus,
-      stdinLines: lastRunStdinRef.current,
+      stdinLines: lastRunStdinLines,
       stdout,
     });
-  }, [exitStatus, selectedPinnedRun, stdout]);
+  }, [exitStatus, lastRunStdinLines, selectedPinnedRun, stdout]);
 
   const stageComparison = useMemo(() => {
     if (selectedPinnedRun === null) {
@@ -804,14 +836,14 @@ export function PythonWorkspaceView({
       label: `Lauf #${pinnedRuns.length + 1} (${exitStatusLabelDe(exitStatus)})`,
       exitStatus,
       files: [{ path: "main.py", content: latestValueRef.current }],
-      stdinLines: lastRunStdinRef.current,
+      stdinLines: lastRunStdinLines,
       stdout,
       ...(stagePackets.length > 0 ? { stagePackets } : {}),
     });
     setPinnedRuns((prev) => pinRunSnapshot(prev, snap));
     setSelectedPinnedRunId(snap.id);
     setShowCompareSourceDiff(false);
-  }, [exitStatus, pinnedRuns.length, stagePackets, stdout]);
+  }, [exitStatus, lastRunStdinLines, pinnedRuns.length, stagePackets, stdout]);
 
   const handleRerunWithPinnedInputs = useCallback(
     (snapshot: PinnedRunSnapshot) => {
