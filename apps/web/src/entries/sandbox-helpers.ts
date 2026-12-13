@@ -16,7 +16,6 @@ export interface SandboxRenderMessage {
 }
 
 const isStr = (v: unknown): v is string => typeof v === "string";
-const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object";
 
 export function normalizeSandboxPath(rawPath: string): string {
   return rawPath.replace(/^\.?\//, "");
@@ -74,11 +73,12 @@ export function buildSandboxSrcdoc(
     const p = normalizeSandboxPath(f.path);
     if (p === entryHtml) continue;
     const c = f.content;
+    const sp = p.replace(/["<>]/g, "");
     const q = `["'](?:\\./)?${p.replace(/\W/g, "\\$&")}["']`;
 
     if (/\.css$/i.test(p)) {
       html = html.replace(re(`<link[^>]+href=${q}[^>]*>`), (t) =>
-        /stylesheet/i.test(t) ? `<style data-oide-file="${p}">${escTag(c)}</style>` : t,
+        /stylesheet/i.test(t) ? `<style data-oide-file="${sp}">${escTag(c)}</style>` : t,
       );
     } else {
       const isJs = /\.m?js$/i.test(p);
@@ -88,8 +88,8 @@ export function buildSandboxSrcdoc(
         hasImp = 1;
         imp[`./${p}`] = u;
         html = html.replace(
-          re(`<script([^>]*)src=${q}([^>]*)>[^<]*<\\/script>`),
-          (_, a: string, b: string) => `<script${a}${b}>${escTag(c)}\n//# sourceURL=${p}</script>`,
+          re(`<script([^>]*\\s)src=${q}([^>]*)>[^<]*<\\/script>`),
+          (_, a: string, b: string) => `<script${a}${b}>${escTag(c)}\n//# sourceURL=${sp}</script>`,
         );
       } else {
         html = html.replace(re(`((src|href)=)${q}`), (_, a: string) => `${a}"${u}"`);
@@ -100,7 +100,7 @@ export function buildSandboxSrcdoc(
   const inj =
     (hasImp ? `<script type="importmap">${serializeJsonForScript({ imports: imp })}</script>` : "") +
     bridge;
-  const next = html.replace(re("<head[^>]*>"), (m) => m + inj);
+  const next = html.replace(/<head(\s[^>]*)?>/i, (m) => m + inj);
   return { html: next === html ? inj + html : next, entryHtml, urlMap };
 }
 
@@ -111,27 +111,27 @@ export function isValidSandboxInitEvent(
   allowedOrigin: string | null,
   nonce: string,
 ): boolean {
-  const d = e.data;
+  const d = e.data as Record<string, unknown> | null;
   return (
     !!nonce &&
     !!allowedOrigin &&
     parentWin !== curWin &&
     e.source === parentWin &&
     e.origin === allowedOrigin &&
-    isObj(d) &&
-    d["type"] === "oide:sandbox:init" &&
-    d["nonce"] === nonce
+    d?.["type"] === "oide:sandbox:init" &&
+    d?.["nonce"] === nonce
   );
 }
 
 export function isValidSandboxRenderMessage(data: unknown): data is SandboxRenderMessage {
+  const o = data as Record<string, unknown> | null;
   return (
-    isObj(data) &&
-    data["type"] === "render" &&
-    Array.isArray(data["files"]) &&
-    (data["entryHtml"] == null || isStr(data["entryHtml"])) &&
-    data["files"].every(
-      (f) => isObj(f) && !!f["path"] && [f["path"], f["mimeType"], f["content"]].every(isStr),
+    o?.["type"] === "render" &&
+    Array.isArray(o["files"]) &&
+    (o["entryHtml"] == null || isStr(o["entryHtml"])) &&
+    o["files"].every(
+      (f: Record<string, unknown> | null) =>
+        !!f?.["path"] && [f["path"], f["mimeType"], f["content"]].every(isStr),
     )
   );
 }

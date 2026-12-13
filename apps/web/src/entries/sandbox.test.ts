@@ -74,4 +74,32 @@ describe("Zone-4 sandbox console & error bridge (#123)", () => {
     // Console bridge injected into <head>
     expect(html).toContain(bridge);
   });
+
+  it("injects importmap and console bridge strictly once into <head> and never into <header>", () => {
+    const bridge = buildSandboxConsoleBridgeScript(2);
+    const { html } = buildSandboxSrcdoc(
+      {
+        type: "render",
+        entryHtml: "index.html",
+        files: [
+          {
+            path: "index.html",
+            mimeType: "text/html;charset=utf-8",
+            content: `<!doctype html><html><head><title>T</title></head><body><header><h1>Titel</h1></header><script type="module" src="app.js"></script></body></html>`,
+          },
+          {
+            path: "app.js",
+            mimeType: "text/javascript;charset=utf-8",
+            content: `console.log("<head>");`,
+          },
+        ],
+      },
+      bridge,
+    );
+
+    expect(html.split(bridge)).toHaveLength(2);
+    expect(html.split('<script type="importmap">')).toHaveLength(2);
+    expect(html).toContain("<header><h1>Titel</h1></header>");
+    expect(html.indexOf(bridge)).toBeLessThan(html.indexOf("</head>"));
+  });
 });
