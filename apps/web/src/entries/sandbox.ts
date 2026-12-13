@@ -5,110 +5,70 @@
  * - Fails closed if `nonce` is empty or `allowedParentOrigin` cannot be resolved (`http:`/`https:`).
  * - Sends `{ type: "oide:sandbox:ready", nonce }` strictly to `allowedParentOrigin` (never `"*"`).
  * - Requires `event.source === window.parent && event.origin === allowedParentOrigin && data.nonce === nonce`.
- * - Revokes `blob:` URLs on both `pagehide` (Safari/iPadOS) and `unload`.
+ * - Inlines CSS/JS and uses `data:` URIs for ES-module importmaps and assets (zero `blob:null` errors).
+ * - Cleans up on `pagehide` (no deprecated `unload` listener).
  * - Renders into an inner `<iframe srcdoc="...">` WITHOUT a nested `sandbox` attribute.
  * - Forwards bounded console/error events from the inner srcdoc over the MessagePort.
  */
 
 import {
+  buildSandboxSrcdoc,
   isValidSandboxInitEvent,
   isValidSandboxRenderMessage,
-  normalizeSandboxPath,
   resolveSandboxParentOrigin,
-  serializeJsonForScript,
   type SandboxRenderMessage,
 } from "./sandbox-helpers.js";
 
 export function buildSandboxConsoleBridgeScript(runId: number): string {
-  return `<script>(()=>{let n=0,s=(l,m,f,a,b)=>{++n>100||parent.postMessage({_:1,r:${runId},l,m:(""+m).slice(0,1e3),f,a,b},"*")},v=x=>{try{return typeof x=="string"?x:x instanceof Error?x.stack||x.message:JSON.stringify(x)}catch{return""+x}};for(let l of["log","info","warn","error"]){let o=console[l];console[l]=(...a)=>{s(l,a.map(v).join(" "));o?.(...a)}}onerror=(m,f,a,b,e)=>s("error",e?.stack||m,f,a,b);onunhandledrejection=e=>s("error","Unhandled: "+(e.reason?.message||v(e.reason)))})()</script>`;
+  return `<script>(()=>{let n=0,s=(level,m,file,line,col)=>++n>100||parent.postMessage({type:"console",runId:${runId},r:${runId},level,message:(""+m).slice(0,1e3),file,line,col},"*"),v=x=>{try{return x+""===x?x:x?.stack||JSON.stringify(x)}catch{return""+x}};["log","info","warn","error"].map(l=>{let c=console,o=c[l];c[l]=(...a)=>(s(l,a.map(v).join(" ")),o?.(...a))});onerror=(m,f,a,b,e)=>s("error",e?.stack||m,f,a,b);onunhandledrejection=e=>s("error",v(e.reason))})()</script>`;
 }
 
-let urlMap: Record<string, string> = {};
-let innerFrame: HTMLIFrameElement | null = null;
-let port: MessagePort | null = null;
+let innerFrame: HTMLIFrameElement | undefined;
+let port: MessagePort | undefined;
 let runId = 0;
 
-function revokeBlobs(): void {
-  for (const u in urlMap) URL.revokeObjectURL(u);
-  urlMap = {};
-}
-
 function renderFiles(msg: SandboxRenderMessage): void {
-  revokeBlobs();
-  runId += 1;
-  const importMap: Record<string, string> = {};
-  let html = "<!doctype html><html><body></body></html>";
-  const entry = normalizeSandboxPath(msg.entryHtml ?? "index.html");
+  const { html, entryHtml, urlMap } = buildSandboxSrcdoc(
+    msg,
+    buildSandboxConsoleBridgeScript(++runId),
+  );
 
-  for (const file of msg.files) {
-    const p = normalizeSandboxPath(file.path);
-    if (p === entry && typeof file.content === "string") {
-      html = file.content;
-      continue;
-    }
-    const url = URL.createObjectURL(
-      new Blob([file.content], { type: file.mimeType || "text/plain" }),
-    );
-    urlMap[url] = p;
-    if (p.endsWith(".js") || p.endsWith(".mjs")) importMap[`./${p}`] = url;
-  }
-
-  port?.postMessage({ type: "console-clear", runId, entryHtml: entry, urlMap });
-
-  for (const u in urlMap) {
-    const esc = urlMap[u]!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    html = html.replace(new RegExp(`((?:src|href)=["'])(?:\\./)?${esc}(["'])`, "g"), `$1${u}$2`);
-  }
-
-  const inject =
-    (Object.keys(importMap).length
-      ? `<script type="importmap">${serializeJsonForScript({ imports: importMap })}</script>`
-      : "") + buildSandboxConsoleBridgeScript(runId);
-
-  html = html.includes("<head>") ? html.replace("<head>", `<head>${inject}`) : `${inject}${html}`;
+  port?.postMessage({ type: "console-clear", runId, entryHtml, urlMap });
 
   if (!innerFrame) {
     innerFrame = document.createElement("iframe");
     // K-14: Never set a nested `sandbox` attribute on the inner srcdoc iframe.
-    innerFrame.setAttribute("title", "Vorschau");
-    document.body.replaceChildren(innerFrame);
+    innerFrame.title = "Vorschau";
+    document.body.append(innerFrame);
   }
   innerFrame.srcdoc = html;
 }
 
 if (typeof window !== "undefined") {
-  const nonce = (new URLSearchParams(location.search).get("nonce") ?? "").trim();
-  const allowedOrigin = resolveSandboxParentOrigin(location.search, document.referrer);
+  const search = location.search;
+  const nonce = (new URLSearchParams(search).get("nonce") || "").trim();
+  const allowedOrigin = resolveSandboxParentOrigin(search, document.referrer);
 
   // Fail-closed: require both a non-empty nonce and a validated http(s) parent origin.
   if (nonce && allowedOrigin && parent !== window) {
-    addEventListener("message", (e: MessageEvent<unknown>) => {
+    onmessage = (e: MessageEvent<unknown>) => {
       if (!port) {
-        if (!isValidSandboxInitEvent(e, parent, window, allowedOrigin, nonce)) return;
         const p = e.ports[0];
-        if (!p) return;
-        port = p;
-        port.onmessage = (pe: MessageEvent<unknown>) => {
-          if (isValidSandboxRenderMessage(pe.data)) renderFiles(pe.data);
-        };
-        port.start();
+        if (p && isValidSandboxInitEvent(e, parent, window, allowedOrigin, nonce)) {
+          (port = p).onmessage = (pe: MessageEvent<unknown>) => {
+            if (isValidSandboxRenderMessage(pe.data)) renderFiles(pe.data);
+          };
+          p.start();
+        }
         return;
       }
       const d = e.data as Record<string, unknown> | null;
-      if (e.source !== innerFrame?.contentWindow || d?.["_"] !== 1 || d["r"] !== runId) return;
-      port.postMessage({
-        type: "console",
-        runId,
-        level: d["l"],
-        message: d["m"],
-        file: d["f"],
-        line: d["a"],
-        col: d["b"],
-      });
-    });
+      if (e.source === innerFrame?.contentWindow && d?.["type"] === "console" && d["r"] === runId) {
+        port.postMessage(d);
+      }
+    };
 
-    addEventListener("pagehide", revokeBlobs);
-    addEventListener("unload", revokeBlobs);
+    onpagehide = () => port?.close();
     parent.postMessage({ type: "oide:sandbox:ready", nonce }, allowedOrigin);
   }
 }
