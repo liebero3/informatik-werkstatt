@@ -6,6 +6,8 @@ import { bracketMatching, matchBrackets } from "@codemirror/language";
 import {
   buildFontSizeExtension,
   buildTabSizeExtension,
+  computeEditorTooltipSpace,
+  createEditorTooltipsExtension,
   darkThemeCompartment,
   debugCompartment,
   externalSyncAnnotation,
@@ -308,5 +310,68 @@ describe("CodeEditorCm6 editing ergonomics & compartments (Issues #45, #46)", ()
 
     expect(state.field(debugBreakpointsField)).toEqual([2]);
     expect(state.field(activeDebugLineField)).toBe(3);
+  });
+});
+
+describe("CodeEditorCm6 tooltip space & portal extension", () => {
+  it("clamps a normal editor rect to the visible viewport with 8px margin", () => {
+    const space = computeEditorTooltipSpace(
+      { top: 96, left: 0, right: 720, bottom: 860 },
+      1440,
+      900,
+    );
+    expect(space).toEqual({ top: 96, left: 8, right: 720, bottom: 860 });
+  });
+
+  it("clamps all four edges when the editor rect extends past the viewport", () => {
+    const space = computeEditorTooltipSpace(
+      { top: -20, left: -12, right: 1500, bottom: 960 },
+      1440,
+      900,
+    );
+    expect(space).toEqual({ top: 8, left: 8, right: 1432, bottom: 892 });
+  });
+
+  it("falls back to safe viewport bounds when the editor rect is too small or invalid", () => {
+    const narrow = computeEditorTooltipSpace(
+      { top: 100, left: 10, right: 150, bottom: 500 },
+      390,
+      844,
+    );
+    expect(narrow).toEqual({ top: 8, left: 8, right: 382, bottom: 836 });
+
+    const short = computeEditorTooltipSpace(
+      { top: 100, left: 10, right: 380, bottom: 190 },
+      390,
+      844,
+    );
+    expect(short).toEqual({ top: 8, left: 8, right: 382, bottom: 836 });
+
+    const invalid = computeEditorTooltipSpace(
+      { top: Number.NaN, left: 0, right: 500, bottom: 500 },
+      1440,
+      900,
+    );
+    expect(invalid).toEqual({ top: 8, left: 8, right: 1432, bottom: 892 });
+
+    const tinyViewport = computeEditorTooltipSpace(
+      { top: 0, left: 0, right: 10, bottom: 10 },
+      12,
+      12,
+    );
+    expect(tinyViewport).toEqual({ top: 8, left: 8, right: 16, bottom: 16 });
+  });
+
+  it("mounts createEditorTooltipsExtension cleanly into an EditorState", () => {
+    const state = EditorState.create({
+      doc: 'System.out.println("Hi");',
+      extensions: [createEditorTooltipsExtension(), oideEditorTheme],
+    });
+    expect(state.doc.toString()).toContain("System.out.println");
+    const css = state
+      .facet(EditorView.styleModule)
+      .map((m) => m.getRules())
+      .join("\n");
+    expect(css).toContain("outline: none");
   });
 });

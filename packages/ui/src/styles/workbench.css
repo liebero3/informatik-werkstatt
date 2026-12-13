@@ -1184,12 +1184,36 @@
 
   /* CodeMirror 6 Host — clean horizontal scroll without viewport overflow */
   .oide-cm6-host {
+    position: relative;
+    isolation: isolate;
     height: 100%;
     width: 100%;
     max-width: 100%;
     min-width: 0;
     overflow: hidden;
     background: var(--oide-editor-bg);
+  }
+
+  /* Unbroken 4-sided focus ring above sticky .cm-gutters (z-index: 200), isolated inside .oide-cm6-host */
+  .oide-cm6-host::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 210;
+    box-shadow: none;
+  }
+
+  .oide-cm6-host:focus-within::after {
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--oide-focus-ring) 45%, transparent);
+  }
+
+  .oide-cm6-host:has(.cm-content:focus-visible)::after,
+  .oide-cm6-host[data-theme="hc-light"]:focus-within::after,
+  .oide-cm6-host[data-theme="hc-dark"]:focus-within::after,
+  [data-theme="hc-light"] .oide-cm6-host:focus-within::after,
+  [data-theme="hc-dark"] .oide-cm6-host:focus-within::after {
+    box-shadow: inset 0 0 0 2px var(--oide-focus-ring);
   }
 
   .oide-cm6-host .cm-editor {

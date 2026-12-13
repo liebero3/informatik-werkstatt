@@ -29,7 +29,9 @@ import {
   highlightActiveLineGutter,
   keymap,
   lineNumbers,
+  tooltips,
   type DecorationSet,
+  type Rect,
 } from "@codemirror/view";
 import type { ThemeId } from "@oide/contracts";
 import {
@@ -233,6 +235,87 @@ export function syncAndReconfigureCollab(
   }
 }
 
+export interface EditorTooltipRect {
+  readonly top: number;
+  readonly left: number;
+  readonly right: number;
+  readonly bottom: number;
+}
+
+const TOOLTIP_VIEWPORT_MARGIN_PX = 8;
+const TOOLTIP_MIN_EDITOR_WIDTH_PX = 180;
+const TOOLTIP_MIN_EDITOR_HEIGHT_PX = 120;
+
+/**
+ * Computes the clamped bounding rectangle inside the visible editor area for
+ * CodeMirror 6 tooltips so popovers (signature help, hover, autocomplete,
+ * diagnostics) flip below top lines instead of clipping under the file tab bar
+ * and never squish against the right edge. Falls back to safe viewport bounds
+ * when the editor rect is invalid or too small (e.g. tiny mobile viewports).
+ */
+export function computeEditorTooltipSpace(
+  editorRect: EditorTooltipRect,
+  viewportWidth: number,
+  viewportHeight: number,
+): Rect {
+  const safeViewportWidth = Number.isFinite(viewportWidth) ? viewportWidth : 0;
+  const safeViewportHeight = Number.isFinite(viewportHeight) ? viewportHeight : 0;
+  const fallback: Rect = {
+    top: TOOLTIP_VIEWPORT_MARGIN_PX,
+    left: TOOLTIP_VIEWPORT_MARGIN_PX,
+    right: Math.max(
+      TOOLTIP_VIEWPORT_MARGIN_PX * 2,
+      safeViewportWidth - TOOLTIP_VIEWPORT_MARGIN_PX,
+    ),
+    bottom: Math.max(
+      TOOLTIP_VIEWPORT_MARGIN_PX * 2,
+      safeViewportHeight - TOOLTIP_VIEWPORT_MARGIN_PX,
+    ),
+  };
+
+  if (
+    !Number.isFinite(editorRect.top) ||
+    !Number.isFinite(editorRect.left) ||
+    !Number.isFinite(editorRect.right) ||
+    !Number.isFinite(editorRect.bottom)
+  ) {
+    return fallback;
+  }
+
+  const top = Math.max(TOOLTIP_VIEWPORT_MARGIN_PX, editorRect.top);
+  const left = Math.max(TOOLTIP_VIEWPORT_MARGIN_PX, editorRect.left);
+  const right = Math.min(safeViewportWidth - TOOLTIP_VIEWPORT_MARGIN_PX, editorRect.right);
+  const bottom = Math.min(safeViewportHeight - TOOLTIP_VIEWPORT_MARGIN_PX, editorRect.bottom);
+
+  if (
+    right - left < TOOLTIP_MIN_EDITOR_WIDTH_PX ||
+    bottom - top < TOOLTIP_MIN_EDITOR_HEIGHT_PX
+  ) {
+    return fallback;
+  }
+
+  return { top, left, right, bottom };
+}
+
+/**
+ * Mounts CM6 tooltips directly under `document.body` (outside `.oide-shell`'s
+ * transform and `.oide-workspace-editor-slot`'s `overflow: hidden`) while
+ * constraining placement to the visible editor rectangle.
+ */
+export function createEditorTooltipsExtension(): Extension {
+  return tooltips({
+    ...(typeof document !== "undefined" && document.body !== null
+      ? { parent: document.body }
+      : {}),
+    tooltipSpace: (view) =>
+      computeEditorTooltipSpace(
+        view.dom.getBoundingClientRect(),
+        typeof window !== "undefined" ? window.innerWidth : 0,
+        typeof window !== "undefined" ? window.innerHeight : 0,
+      ),
+  });
+}
+
 export function isDarkTheme(theme: ThemeId): boolean {
   return theme === "dark" || theme === "hc-dark";
 }
@@ -334,8 +417,7 @@ export const oideEditorTheme: Extension = EditorView.theme({
     color: "var(--oide-fg)",
   },
   "&.cm-focused": {
-    outline: "2px solid var(--oide-focus-ring)",
-    outlineOffset: "-2px",
+    outline: "none",
   },
   ".cm-scroller": {
     fontFamily: "var(--oide-font-mono)",
@@ -592,6 +674,7 @@ export function CodeEditorCm6({
         indentOnInput(),
         bracketMatching(),
         closeBrackets(),
+        createEditorTooltipsExtension(),
         createDiagnosticsExtension({
           getOnApplyQuickFix: () => onApplyQuickFixRef.current,
         }),
