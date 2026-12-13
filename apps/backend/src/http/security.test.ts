@@ -157,7 +157,7 @@ describe("ZoneFirewall, RoutePolicy Boot-Assertion & Security Headers", () => {
     expect(ideRes.statusCode).toBe(200);
     const ideCsp = String(ideRes.headers["content-security-policy"] ?? "");
     expect(ideCsp).not.toContain("unsafe-eval");
-    expect(ideCsp).toContain("script-src 'self'");
+    expect(ideCsp).toContain("script-src 'self';");
     expect(ideCsp).toContain("worker-src 'self'");
     expect(ideCsp).toContain("frame-ancestors 'self' https://lms.test.local");
     expect(ideRes.headers["cross-origin-opener-policy"]).toBeUndefined();
@@ -177,6 +177,7 @@ describe("ZoneFirewall, RoutePolicy Boot-Assertion & Security Headers", () => {
     const controlCsp = String(
       controlRes.headers["content-security-policy"] ?? "",
     );
+    expect(controlCsp).toContain("script-src 'self';");
     expect(controlCsp).toContain("frame-ancestors 'none'");
     expect(controlCsp).toContain("worker-src 'none'");
     expect(controlCsp).not.toContain("unsafe-eval");
@@ -190,8 +191,10 @@ describe("ZoneFirewall, RoutePolicy Boot-Assertion & Security Headers", () => {
       headers: { host: "embed.test.local" },
     });
     const embedCsp = String(embedRes.headers["content-security-policy"] ?? "");
+    expect(embedCsp).toContain("script-src 'self';");
     expect(embedCsp).toContain("frame-ancestors https://docs.test.local");
     expect(embedCsp).toContain("worker-src 'none'");
+    expect(embedCsp).not.toContain("unsafe-eval");
     expect(embedRes.headers["cross-origin-opener-policy"]).toBeUndefined();
     expect(embedRes.headers["cross-origin-embedder-policy"]).toBeUndefined();
 
@@ -204,10 +207,21 @@ describe("ZoneFirewall, RoutePolicy Boot-Assertion & Security Headers", () => {
     const sandboxCsp = String(
       sandboxRes.headers["content-security-policy"] ?? "",
     );
+    expect(sandboxCsp).not.toContain("unsafe-eval");
+    expect(sandboxCsp).toContain("default-src 'none'");
+    expect(sandboxCsp).toContain("script-src 'self' 'unsafe-inline' data:");
+    expect(sandboxCsp).toContain("style-src 'self' 'unsafe-inline' data:");
+    expect(sandboxCsp).toContain("img-src 'self' data: blob:");
+    expect(sandboxCsp).toContain("font-src 'self' data:");
+    expect(sandboxCsp).toContain("media-src data: blob:");
+    expect(sandboxCsp).toContain("connect-src 'none'");
+    expect(sandboxCsp).toContain("worker-src 'none'");
+    expect(sandboxCsp).toContain("object-src 'none'");
+    expect(sandboxCsp).toContain("form-action 'none'");
+    expect(sandboxCsp).toContain("base-uri 'none'");
     expect(sandboxCsp).toContain(
       `frame-ancestors ${config.ideOrigin} ${config.embedOrigin}`,
     );
-    expect(sandboxCsp).toContain("worker-src 'none'");
     expect(sandboxRes.headers["cross-origin-opener-policy"]).toBeUndefined();
     expect(sandboxRes.headers["cross-origin-embedder-policy"]).toBeUndefined();
   });

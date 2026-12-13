@@ -313,12 +313,29 @@ export function buildCspHeader(zone: ZoneId, config: BackendConfig): string {
       } else {
         frameAncestors = `${config.ideOrigin} ${config.embedOrigin}`;
       }
-      break;
+      // Zone 4 runs inside an opaque-origin `<iframe sandbox="allow-scripts">`
+      // (no `allow-same-origin`, 0 cookies, 0 API access). It permits student inline
+      // scripts, importmaps, the console bridge, and `data:` ES modules while
+      // strictly forbidding `'unsafe-eval'`, network exfiltration, and workers.
+      return [
+        "default-src 'none'",
+        "script-src 'self' 'unsafe-inline' data:",
+        "style-src 'self' 'unsafe-inline' data:",
+        "img-src 'self' data: blob:",
+        "font-src 'self' data:",
+        "media-src data: blob:",
+        "connect-src 'none'",
+        "worker-src 'none'",
+        "object-src 'none'",
+        "form-action 'none'",
+        "base-uri 'none'",
+        `frame-ancestors ${frameAncestors}`,
+      ].join("; ");
     }
   }
 
   // Only Zone 1 (IDE) may spawn same-origin module Web Workers.
-  // Zone 2 (Control), Zone 3 (Embed), and Zone 4 (Sandbox) strictly forbid workers.
+  // Zone 2 (Control) and Zone 3 (Embed) strictly forbid workers.
   const workerSrc = zone === "ide" ? "'self'" : "'none'";
 
   // Strictly ZERO 'unsafe-eval' and ZERO COOP/COEP.

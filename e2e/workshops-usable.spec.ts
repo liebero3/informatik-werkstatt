@@ -120,6 +120,15 @@ test.describe("All 7 workshops — usable surfaces & real actions (Touch + Deskt
       page,
     }) => {
       const pageErrors = trackPageErrors(page);
+      const consoleIssues: string[] = [];
+      page.on("console", (msg) => {
+        const text = msg.text();
+        if (
+          /Content Security Policy|blob:null|Permissions policy violation.*unload/i.test(text)
+        ) {
+          consoleIssues.push(`[${msg.type()}] ${text}`);
+        }
+      });
       await installVirtualKeyboardMock(page);
       await page.setViewportSize({
         width: VIEWPORTS.phonePortrait.width,
@@ -151,17 +160,38 @@ test.describe("All 7 workshops — usable surfaces & real actions (Touch + Deskt
       await braceBtn.click();
 
       await expect(editorContent).toContainText("<!-- e2e-sym:{");
+      // Close the HTML comment so the rest of index.html (#toggle-btn) stays intact in preview
+      await page.keyboard.insertText(" -->");
       await setVirtualKeyboardInset(page, 0);
 
       // Open preview tab on mobile and verify sandbox iframe has usable height
       await clickMobileNavTab(page, /^(Ausgabe|Vorschau|Bühne)$/i);
-      const previewFrame = page.locator('iframe[title="Web-Vorschau (Zone-4 Sandbox)"]');
+      const previewFrame = page.locator('iframe[title^="Web-Vorschau"]');
       await assertUsableBox(page, previewFrame, {
         minHeight: 140,
         minWidth: 240,
         label: "Web sandbox preview iframe (390x844)",
       });
       await expect(page.getByText("Sandbox bereit")).toBeVisible({ timeout: 10_000 });
+
+      // Verify CSS & JS actually execute inside nested Zone-4 sandbox -> inner srcdoc iframe
+      const innerPreview = page
+        .frameLocator('iframe[title^="Web-Vorschau"]')
+        .frameLocator('iframe[title="Vorschau"]');
+      const card = innerPreview.locator(".card");
+      await expect(card).toBeVisible({ timeout: 10_000 });
+      const cardStyles = await card.evaluate((el) => {
+        const cs = getComputedStyle(el);
+        return { borderRadius: cs.borderRadius, backgroundColor: cs.backgroundColor };
+      });
+      expect(cardStyles.borderRadius).toBe("16px");
+      expect(cardStyles.backgroundColor).toBe("rgb(255, 255, 255)");
+
+      const toggleBtn = innerPreview.locator("#toggle-btn");
+      await expect(toggleBtn).toBeVisible();
+      await toggleBtn.click();
+      await expect(card).toHaveClass(/\baccent\b/);
+      await expect(innerPreview.locator("#status")).toContainText("Farbwechsel: 1× geklickt");
 
       // Return to Editor
       await clickMobileNavTab(page, /^Editor$/i);
@@ -173,6 +203,7 @@ test.describe("All 7 workshops — usable surfaces & real actions (Touch + Deskt
       await expect(editorContent).toContainText("<!-- e2e-sym:{");
 
       await assertNoHorizontalOverflow(page, "Web on 390x844");
+      expect(consoleIssues).toEqual([]);
       expect(pageErrors).toEqual([]);
     });
 
@@ -446,6 +477,65 @@ test.describe("All 7 workshops — usable surfaces & real actions (Touch + Deskt
     await expect(inspector).toContainText(/ms|Ausführung|Hallo|Erfolgreich/i, { timeout: 10_000 });
 
     await assertNoHorizontalOverflow(page, "Java on 1366x768");
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("Web on 1366x768 (Laptop Desktop): CSS, JS click & console bridge work with zero CSP/blob:null/unload errors", async ({
+    page,
+  }) => {
+    const pageErrors = trackPageErrors(page);
+    const consoleIssues: string[] = [];
+    page.on("console", (msg) => {
+      const text = msg.text();
+      if (
+        /Content Security Policy|blob:null|Permissions policy violation.*unload/i.test(text)
+      ) {
+        consoleIssues.push(`[${msg.type()}] ${text}`);
+      }
+    });
+
+    await page.setViewportSize({
+      width: VIEWPORTS.laptop.width,
+      height: VIEWPORTS.laptop.height,
+    });
+
+    await page.goto("/app/werkstatt/web", { waitUntil: "domcontentloaded" });
+    await expect(page.locator('header[aria-label="Werkzeugleiste"]')).toBeVisible();
+    await expect(page.getByText("Sandbox bereit")).toBeVisible({ timeout: 10_000 });
+
+    const innerPreview = page
+      .frameLocator('iframe[title^="Web-Vorschau"]')
+      .frameLocator('iframe[title="Vorschau"]');
+
+    // 1. CSS really applies (.card has 16px border-radius and white background)
+    const card = innerPreview.locator(".card");
+    await expect(card).toBeVisible({ timeout: 10_000 });
+    const cardStyles = await card.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return { borderRadius: cs.borderRadius, backgroundColor: cs.backgroundColor };
+    });
+    expect(cardStyles.borderRadius).toBe("16px");
+    expect(cardStyles.backgroundColor).toBe("rgb(255, 255, 255)");
+
+    // 2. JS really executes (clicking #toggle-btn toggles .accent and updates #status)
+    await innerPreview.locator("#toggle-btn").click();
+    await expect(card).toHaveClass(/\baccent\b/);
+    await expect(innerPreview.locator("#status")).toContainText("Farbwechsel: 1× geklickt");
+
+    // 3. Console bridge receives student console.log output
+    await page.getByRole("tab", { name: "app.js" }).click();
+    const editorContent = page.locator(".cm-editor .cm-content").first();
+    await editorContent.click();
+    await page.keyboard.press("ControlOrMeta+End");
+    await page.keyboard.press("Enter");
+    await page.keyboard.insertText('console.log("E2E_WEB_LOG_OK");');
+
+    const inspector = page.locator('section[aria-label="Bühne und Inspektor"]');
+    await inspector.getByRole("tab", { name: /Konsole/i }).click();
+    await expect(inspector).toContainText("E2E_WEB_LOG_OK", { timeout: 10_000 });
+
+    await assertNoHorizontalOverflow(page, "Web on 1366x768");
+    expect(consoleIssues).toEqual([]);
     expect(pageErrors).toEqual([]);
   });
 });

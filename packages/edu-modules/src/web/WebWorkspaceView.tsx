@@ -165,6 +165,12 @@ export function mapSandboxConsoleSource(
       file = path;
     }
   }
+  if (!file && rawFile && rawFile !== "about:srcdoc") {
+    const normalized = rawFile.replace(/^\.?\//, "");
+    if (!/^[a-z][a-z0-9+.-]*:/i.test(normalized)) {
+      file = normalized;
+    }
+  }
   if (!file && line > 0 && (!rawFile || rawFile === "about:srcdoc")) {
     file = entryHtml;
   }
