@@ -578,7 +578,8 @@ export const diagnosticsTheme: Extension = EditorView.theme({
     color: "var(--oide-fg)",
     borderRadius: "var(--oide-radius-sm, 8px)",
     boxShadow: "var(--oide-shadow-md)",
-    maxWidth: "360px",
+    zIndex: "var(--oide-z-popover, 60)",
+    maxWidth: "min(360px, calc(100vw - 24px))",
   },
   ".oide-cm6-diag-tooltip": {
     padding: "8px 10px",

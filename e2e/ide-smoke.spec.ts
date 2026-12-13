@@ -55,6 +55,50 @@ test.describe("IDE core regressions, URL router & teacher cockpit smoke", () => 
     expect(pageErrors).toEqual([]);
   });
 
+  test("CM6 signature-help tooltip on line 3 is never clipped at top or squished at right", async ({
+    page,
+  }) => {
+    const pageErrors = trackPageErrors(page);
+    const viewportWidth = 1440;
+    const viewportHeight = 900;
+    await page.setViewportSize({ width: viewportWidth, height: viewportHeight });
+
+    await page.goto("/app/werkstatt/java", { waitUntil: "domcontentloaded" });
+    const editor = page.locator(".cm-editor").first();
+    await expect(editor).toBeVisible();
+
+    const line3 = editor.locator(".cm-line").nth(2);
+    await expect(line3).toContainText("System.out.println");
+
+    // Click inside the println("...") call on line 3 to trigger LSP signature help
+    const line3Box = await line3.boundingBox();
+    expect(line3Box).not.toBeNull();
+    await page.mouse.click(
+      line3Box!.x + Math.min(line3Box!.width * 0.55, 240),
+      line3Box!.y + line3Box!.height / 2,
+    );
+
+    const tooltip = page.locator(".cm-tooltip").first();
+    await expect(tooltip).toBeVisible({ timeout: 10_000 });
+
+    const editorBox = await editor.boundingBox();
+    const sigBox = await tooltip.boundingBox();
+    expect(editorBox).not.toBeNull();
+    expect(sigBox).not.toBeNull();
+
+    // Must not be clipped above the editor top (under the file tab bar)
+    expect(sigBox!.y).toBeGreaterThanOrEqual(editorBox!.y - 2);
+    // Must fit completely within the viewport vertically
+    expect(sigBox!.y + sigBox!.height).toBeLessThanOrEqual(viewportHeight);
+    // Must not be squished to ~80px near the right edge
+    expect(sigBox!.width).toBeGreaterThanOrEqual(160);
+    // Must fit horizontally inside the 1440px viewport
+    expect(sigBox!.x).toBeGreaterThanOrEqual(0);
+    expect(sigBox!.x + sigBox!.width).toBeLessThanOrEqual(viewportWidth);
+
+    expect(pageErrors).toEqual([]);
+  });
+
   test("Home Start Page -> Web-Werkstatt sandbox handshake (#44) and Back/Forward URL routing (#71)", async ({
     page,
   }) => {

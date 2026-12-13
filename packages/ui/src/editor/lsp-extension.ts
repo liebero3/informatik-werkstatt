@@ -348,6 +348,10 @@ export const signatureHelpField = StateField.define<SignatureHelpTooltipState | 
  * editor's extension array (respecting CM6's reverse `StyleModule` mount order).
  */
 export const lspTooltipTheme: Extension = EditorView.theme({
+  ".cm-tooltip": {
+    zIndex: "var(--oide-z-popover, 60)",
+    maxWidth: "min(360px, calc(100vw - 24px))",
+  },
   ".cm-tooltip.cm-tooltip-autocomplete": {
     border: "1px solid var(--oide-border-strong)",
     backgroundColor: "var(--oide-surface)",
@@ -395,7 +399,7 @@ export const lspTooltipTheme: Extension = EditorView.theme({
     borderRadius: "var(--oide-radius-sm, 8px)",
     boxShadow: "var(--oide-shadow-md)",
     padding: "8px 10px",
-    maxWidth: "340px",
+    maxWidth: "min(340px, calc(100vw - 24px))",
   },
   ".oide-cm6-lsp-completion-info": {
     display: "flex",
@@ -426,7 +430,7 @@ export const lspTooltipTheme: Extension = EditorView.theme({
     fontFamily: "var(--oide-font-sans)",
     fontSize: "12.5px",
     lineHeight: "1.45",
-    maxWidth: "360px",
+    maxWidth: "min(360px, calc(100vw - 24px))",
   },
   ".oide-cm6-lsp-hover-sig": {
     fontFamily: "var(--oide-font-mono)",
@@ -450,7 +454,7 @@ export const lspTooltipTheme: Extension = EditorView.theme({
     fontFamily: "var(--oide-font-sans)",
     fontSize: "12.5px",
     lineHeight: "1.4",
-    maxWidth: "400px",
+    maxWidth: "min(360px, calc(100vw - 24px))",
   },
   ".oide-cm6-lsp-sig-label": {
     fontFamily: "var(--oide-font-mono)",
