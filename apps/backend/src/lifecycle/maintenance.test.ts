@@ -1,10 +1,11 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DatabaseManager } from "../db/database-manager.js";
 import { CasBlobStore } from "../storage/cas-blob-store.js";
+import { GitObjectStore } from "../storage/git-object-store.js";
 import { purgeExpiredAuth, runMaintenance, startMaintenance } from "./maintenance.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -14,6 +15,7 @@ describe("nightly maintenance", () => {
   let backupDir: string;
   let dbManager: DatabaseManager;
   let casStore: CasBlobStore;
+  let gitStore: GitObjectStore;
   const log = { info: vi.fn(), error: vi.fn() };
 
   beforeEach(() => {
@@ -22,6 +24,7 @@ describe("nightly maintenance", () => {
     dbManager = new DatabaseManager({ dbPath: path.join(dataDir, "onlineide.db") });
     dbManager.migrate();
     casStore = new CasBlobStore({ dataDir, dbManager });
+    gitStore = new GitObjectStore({ dataDir, pseudonymSecret: "test" });
     log.info.mockClear();
     log.error.mockClear();
     dbManager.writeTx((db) => {
@@ -65,7 +68,7 @@ describe("nightly maintenance", () => {
       now: new Date("2026-12-21T02:59:00Z"),
       toFake: ["setTimeout", "clearTimeout", "Date"],
     });
-    const maintenance = startMaintenance({ dbManager, casStore, backupDir, log });
+    const maintenance = startMaintenance({ dbManager, casStore, gitStore, backupDir, log });
     const backupPath = path.join(backupDir, "onlineide.db");
 
     vi.advanceTimersByTime(30_000);
@@ -116,21 +119,105 @@ describe("nightly maintenance", () => {
 
   it("only sweeps unreferenced blobs after the grace period", async () => {
     const blob = await casStore.put(Buffer.from("orphan"), { mimeType: "text/plain" });
-    await runMaintenance({ dbManager, casStore, backupDir, log });
+    await runMaintenance({ dbManager, casStore, gitStore, backupDir, log });
     expect(casStore.has(blob.sha256)).toBe(true);
 
     dbManager.writeTx((db) => {
       db.prepare("UPDATE blobs SET gc_eligible_at = ?").run(new Date(0).toISOString());
     });
-    await runMaintenance({ dbManager, casStore, backupDir, log });
+    await runMaintenance({ dbManager, casStore, gitStore, backupDir, log });
     expect(casStore.has(blob.sha256)).toBe(false);
+  });
+
+  function saveSnapshot(ref: "refs/oide/baseline" | "refs/oide/auto", source: string) {
+    return gitStore.commitSnapshot({
+      workspaceId: 1,
+      ref,
+      files: { "src/Main.java": source },
+      message: "snapshot",
+      author: { kind: "student", userId: 1 },
+    });
+  }
+
+  it("restores database, blobs and Git snapshots from the backup alone", async () => {
+    const maintenance = { dbManager, casStore, gitStore, backupDir, log };
+    const small = await casStore.put(Buffer.from("small"), { mimeType: "text/plain" });
+    await saveSnapshot("refs/oide/baseline", "class Main {}");
+    await runMaintenance(maintenance);
+
+    // The second night must pick up what changed since the first one.
+    const large = await casStore.put(Buffer.alloc(20_000, "x"), { mimeType: "text/plain" });
+    const latest = await saveSnapshot("refs/oide/auto", "class Main { int a; }");
+    await runMaintenance(maintenance);
+    expect(log.error).not.toHaveBeenCalled();
+
+    const restoredDir = path.join(dataDir, "restored");
+    cpSync(backupDir, restoredDir, { recursive: true });
+    const restoredDb = new DatabaseManager({ dbPath: path.join(restoredDir, "onlineide.db") });
+    try {
+      const restoredCas = new CasBlobStore({ dataDir: restoredDir, dbManager: restoredDb });
+      expect((await restoredCas.get(small.sha256)).data.toString()).toBe("small");
+      expect((await restoredCas.get(large.sha256)).data.byteLength).toBe(20_000);
+
+      const restoredGit = new GitObjectStore({ dataDir: restoredDir, pseudonymSecret: "test" });
+      const oid = await restoredGit.readRef(1, "refs/oide/auto");
+      expect(oid).toBe(latest.oid);
+      expect(await restoredGit.readCommitFiles(1, latest.oid)).toEqual(
+        await gitStore.readCommitFiles(1, latest.oid),
+      );
+      const baseline = await restoredGit.readRef(1, "refs/oide/baseline");
+      expect(baseline).not.toBeNull();
+      expect(await restoredGit.readCommitFiles(1, baseline!)).toBeDefined();
+    } finally {
+      restoredDb.close();
+    }
+  });
+
+  it("removes a swept blob from the backup one night later", async () => {
+    const maintenance = { dbManager, casStore, gitStore, backupDir, log };
+    const blob = await casStore.put(Buffer.from("orphan"), { mimeType: "text/plain" });
+    const inBackup = path.join(backupDir, path.relative(dataDir, casStore.getBlobPath(blob.sha256)));
+    dbManager.writeTx((db) => {
+      db.prepare("UPDATE blobs SET gc_eligible_at = ?").run(new Date(0).toISOString());
+    });
+
+    await runMaintenance(maintenance);
+    expect(existsSync(casStore.getBlobPath(blob.sha256))).toBe(false);
+    expect(existsSync(inBackup), "still listed in this night's database copy").toBe(true);
+
+    await runMaintenance(maintenance);
+    expect(existsSync(inBackup)).toBe(false);
+  });
+
+  it("reports a corrupted live blob and keeps the good backup copy", async () => {
+    const maintenance = { dbManager, casStore, gitStore, backupDir, log };
+    const blob = await casStore.put(Buffer.from("precious"), { mimeType: "text/plain" });
+    const inBackup = path.join(backupDir, path.relative(dataDir, casStore.getBlobPath(blob.sha256)));
+    writeFileSync(casStore.getBlobPath(blob.sha256), "broken!!");
+    await runMaintenance(maintenance);
+    expect(existsSync(inBackup)).toBe(false);
+    expect(log.error.mock.calls[0]?.[0]).toMatchObject({ count: 1, examples: [blob.sha256] });
+
+    writeFileSync(casStore.getBlobPath(blob.sha256), "precious");
+    await runMaintenance(maintenance);
+    writeFileSync(casStore.getBlobPath(blob.sha256), "x");
+    await runMaintenance(maintenance);
+    expect(readFileSync(inBackup, "utf8")).toBe("precious");
+  });
+
+  it("interrupts the file backup on shutdown and deletes nothing", async () => {
+    addSession("s-old", new Date(0));
+    await casStore.put(Buffer.from("blob"), { mimeType: "text/plain" });
+    await runMaintenance({ dbManager, casStore, gitStore, backupDir, log }, AbortSignal.abort());
+    expect(log.error.mock.calls[0]?.[0]).toMatchObject({ step: "backup" });
+    expect(column("SELECT id FROM sessions")).toEqual(["s-old"]);
   });
 
   it("logs a failed backup and deletes nothing that night", async () => {
     addSession("s-old", new Date(0));
     writeFileSync(backupDir, "not a directory");
 
-    await runMaintenance({ dbManager, casStore, backupDir, log });
+    await runMaintenance({ dbManager, casStore, gitStore, backupDir, log });
 
     expect(log.error).toHaveBeenCalledTimes(1);
     expect(log.error.mock.calls[0]?.[0]).toMatchObject({ step: "backup" });

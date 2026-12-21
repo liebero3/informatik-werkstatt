@@ -1,6 +1,7 @@
-import path from "node:path";
 import type { DatabaseManager } from "../db/database-manager.js";
 import type { CasBlobStore } from "../storage/cas-blob-store.js";
+import { backupBlobs, backupGitRepos } from "../storage/file-backup.js";
+import type { GitObjectStore } from "../storage/git-object-store.js";
 import { runVacuumBackup, scheduleDaily } from "../storage/vacuum-backup.js";
 
 /** Keeps expired auth rows for a while so support can still trace a recent login problem. */
@@ -29,22 +30,20 @@ export interface MaintenanceLogger {
 export interface MaintenanceOptions {
   readonly dbManager: DatabaseManager;
   readonly casStore: CasBlobStore;
+  readonly gitStore: GitObjectStore;
+  /** Receives `onlineide.db`, `blobs/` and `git/` in the same layout as the data directory. */
   readonly backupDir: string;
   readonly log: MaintenanceLogger;
 }
 
 export interface MaintenanceHandle {
-  /** Cancels the next run and waits for a run that is already in progress. */
+  /** Cancels the next run and interrupts a file backup that is already in progress. */
   stop(): Promise<void>;
 }
 
 export interface PurgeExpiredAuthResult {
   readonly sessions: number;
   readonly tokens: number;
-}
-
-export function resolveBackupDir(dataDir: string, configured?: string): string {
-  return configured ?? path.join(dataDir, "backup");
 }
 
 export function purgeExpiredAuth(
@@ -70,11 +69,14 @@ export function purgeExpiredAuth(
 }
 
 /**
- * One maintenance pass. The backup runs first so cleanup never precedes it, and each
- * step is isolated: a failing step is logged and does not prevent the others.
+ * One maintenance pass. Cleanup only runs after the backup succeeded, so nothing is
+ * deleted on a night without a complete, fresh backup.
  */
-export async function runMaintenance(options: MaintenanceOptions): Promise<void> {
-  const { dbManager, casStore, backupDir, log } = options;
+export async function runMaintenance(
+  options: MaintenanceOptions,
+  signal: AbortSignal = new AbortController().signal,
+): Promise<void> {
+  const { dbManager, casStore, gitStore, backupDir, log } = options;
 
   const step = async (name: string, fn: () => Promise<object> | object): Promise<boolean> => {
     try {
@@ -86,9 +88,25 @@ export async function runMaintenance(options: MaintenanceOptions): Promise<void>
     }
   };
 
-  const backupOk = await step("backup", () => runVacuumBackup({ dbManager, backupDir }));
+  const backupOk = await step("backup", async () => {
+    // The database goes first: its copy decides which blobs belong to this backup.
+    const database = await runVacuumBackup({ dbManager, backupDir });
+    const { unreadableBlobs, ...blobs } = await backupBlobs({
+      casStore,
+      databaseBackupPath: database.backupPath,
+      backupDir,
+      signal,
+    });
+    if (unreadableBlobs.length > 0) {
+      log.error(
+        { count: unreadableBlobs.length, examples: unreadableBlobs.slice(0, 20) },
+        "Blobs are missing or corrupted in the live store and could not be backed up",
+      );
+    }
+    const git = await backupGitRepos({ gitStore, backupDir, signal });
+    return { ...database, ...blobs, ...git };
+  });
   if (!backupOk) {
-    // Never delete anything on a night without a fresh, verified backup.
     return;
   }
   await step("purge-expired-auth", () => purgeExpiredAuth(dbManager));
@@ -101,14 +119,16 @@ export async function runMaintenance(options: MaintenanceOptions): Promise<void>
 
 /** Schedules `runMaintenance` daily at 03:00 UTC. */
 export function startMaintenance(options: MaintenanceOptions): MaintenanceHandle {
+  const abort = new AbortController();
   let running: Promise<void> = Promise.resolve();
   const schedule = scheduleDaily(() => {
-    running = runMaintenance(options);
+    running = runMaintenance(options, abort.signal);
     return running;
   });
   return {
     stop: async () => {
       schedule.stop();
+      abort.abort();
       await running;
     },
   };

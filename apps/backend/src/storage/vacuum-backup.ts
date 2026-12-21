@@ -17,13 +17,6 @@ export interface VacuumBackupResult {
   readonly verified: true;
 }
 
-export interface DailyScheduleOptions {
-  /** @default 3 */
-  readonly hourUtc?: number;
-  /** @default 0 */
-  readonly minuteUtc?: number;
-}
-
 export interface DailyScheduleHandle {
   stop(): void;
 }
@@ -115,22 +108,11 @@ export async function runVacuumBackup(
   };
 }
 
-function msUntilNextUtcTime(
-  now: Date,
-  hourUtc: number,
-  minuteUtc: number,
-): number {
-  const next = new Date(
-    Date.UTC(
-      now.getUTCFullYear(),
-      now.getUTCMonth(),
-      now.getUTCDate(),
-      hourUtc,
-      minuteUtc,
-      0,
-      0,
-    ),
-  );
+const DAILY_RUN_HOUR_UTC = 3;
+
+function msUntilNextDailyRun(now: Date): number {
+  const next = new Date(now);
+  next.setUTCHours(DAILY_RUN_HOUR_UTC, 0, 0, 0);
   if (next.getTime() <= now.getTime()) {
     next.setUTCDate(next.getUTCDate() + 1);
   }
@@ -138,16 +120,10 @@ function msUntilNextUtcTime(
 }
 
 /**
- * Runs `task` once per day (default 03:00 UTC). `task` handles its own errors; a
- * rejection never stops the schedule.
+ * Runs `task` once per day at 03:00 UTC. `task` handles its own errors; a rejection never
+ * stops the schedule.
  */
-export function scheduleDaily(
-  task: () => Promise<void>,
-  options?: DailyScheduleOptions,
-): DailyScheduleHandle {
-  const hourUtc = options?.hourUtc ?? 3;
-  const minuteUtc = options?.minuteUtc ?? 0;
-
+export function scheduleDaily(task: () => Promise<void>): DailyScheduleHandle {
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
@@ -160,7 +136,7 @@ export function scheduleDaily(
       void task()
         .catch(() => {})
         .finally(scheduleNext);
-    }, msUntilNextUtcTime(new Date(), hourUtc, minuteUtc));
+    }, msUntilNextDailyRun(new Date()));
     timer.unref?.();
   };
 

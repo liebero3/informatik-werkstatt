@@ -33,7 +33,7 @@ const VALID_DOCK_SET: ReadonlySet<string> = new Set(ALL_DOCK_IDS);
 
 export interface BackendConfig {
   readonly dataDir: string;
-  /** Target of the nightly verified database backup. Defaults to `<dataDir>/backup`. */
+  /** Target of the nightly backup (database, blobs, Git snapshots). Defaults to `<dataDir>/backup`. */
   readonly backupDir?: string;
   readonly port: number;
   readonly host: string;
