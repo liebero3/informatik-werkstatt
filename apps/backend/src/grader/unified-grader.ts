@@ -20,7 +20,8 @@ import { WorkerSlotQueue } from "./worker-slot-queue.js";
 
 const DEFAULT_MAX_CONCURRENT = 4;
 const DEFAULT_MAX_QUEUED = 64;
-const DEFAULT_MAX_QUEUE_WAIT_MS = 20_000;
+/** Enough for a class of 30 whose programs all run into the 5 s hard limit. */
+const DEFAULT_MAX_QUEUE_WAIT_MS = 40_000;
 const DEFAULT_TIMEOUT_MS = 3_000;
 const DEFAULT_MAX_TIMEOUT_MS = 5_000;
 const MIN_TIMEOUT_MS = 100;
@@ -51,7 +52,7 @@ export interface UnifiedGraderServiceOptions {
   readonly maxConcurrent?: number;
   /** Maximum grading requests waiting for a worker slot. @default 64 */
   readonly maxQueued?: number;
-  /** Longest wait for a worker slot in ms before `grader_busy`. @default 20000 */
+  /** Longest wait for a worker slot in ms before `grader_busy`. @default 40000 */
   readonly maxQueueWaitMs?: number;
   /** Default wall-clock SIGKILL timeout in ms. @default 3000 */
   readonly defaultTimeoutMs?: number;

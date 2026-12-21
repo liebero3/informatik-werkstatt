@@ -3,9 +3,10 @@ import { request as httpRequest } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApp, type BackendApp, type CreateAppOverrides } from "../app.js";
 import { loadConfigFromEnv } from "../config.js";
+import { WorkerSlotQueue } from "../grader/worker-slot-queue.js";
 import { SlidingWindowRateLimiter } from "./sql.js";
 
 function createTestBackend(
@@ -29,6 +30,7 @@ describe("Isolated SQL Execution Routes (/api/v2/sql/execute & /api/v2/embed/sql
   const openApps: BackendApp[] = [];
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     while (openApps.length > 0) {
       await openApps.pop()!.close();
     }
@@ -398,6 +400,7 @@ describe("Isolated SQL Execution Routes (/api/v2/sql/execute & /api/v2/embed/sql
   }, 10_000);
 
   it("frees the queue place of a client that disconnects while waiting", async () => {
+    const acquire = vi.spyOn(WorkerSlotQueue.prototype, "acquire");
     const { backend, dir } = createTestBackend({
       sqlRoutes: { maxConcurrentSqlWorkers: 1, maxQueuedSqlRequests: 1, embedTimeoutMs: 2_000 },
     });
@@ -423,19 +426,18 @@ describe("Isolated SQL Execution Routes (/api/v2/sql/execute & /api/v2/embed/sql
       req.end(JSON.stringify({ sql, profile: "sqlite-standard" }));
       return { status, disconnect: () => req.destroy() };
     };
-    const pause = () => new Promise((resolve) => setTimeout(resolve, 150));
 
     const running = send(
       "WITH RECURSIVE inf(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM inf) SELECT COUNT(*) FROM inf;",
     );
-    await pause();
+    await vi.waitFor(() => expect(acquire).toHaveBeenCalledTimes(1));
     const waiting = send("SELECT 1;");
-    await pause();
+    await vi.waitFor(() => expect(acquire).toHaveBeenCalledTimes(2));
     expect(await send("SELECT 2;").status, "queue must be full").toBe(503);
 
     waiting.disconnect();
     expect(await waiting.status).toBe("aborted");
-    await pause();
+    expect(await acquire.mock.results[1]?.value, "waiter must leave the queue").toBe(false);
     expect(await send("SELECT 3;").status).toBe(200);
     expect(await running.status).toBe(200);
   }, 10_000);

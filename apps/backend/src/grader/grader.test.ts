@@ -4,7 +4,7 @@ import { request as httpRequest } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { getAutomataPreset } from "@oide/edu-modules/automata";
 import { getBlocksPreset } from "@oide/edu-modules/blocks";
 import { createApp, type BackendApp, type CreateAppOverrides } from "../app.js";
@@ -14,6 +14,7 @@ import {
   buildSanitizedWorkerEnv,
   resolveGraderDistPaths,
   UnifiedGraderService,
+  WorkerSlotQueue,
 } from "./index.js";
 
 function createTestBackend(
@@ -394,6 +395,7 @@ describe("3. HTTP Grading Route (POST /api/v2/workspaces/:wsId/grade)", () => {
   const openApps: BackendApp[] = [];
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     while (openApps.length > 0) {
       await openApps.pop()!.close();
     }
@@ -700,7 +702,7 @@ describe("3. HTTP Grading Route (POST /api/v2/workspaces/:wsId/grade)", () => {
     const student = await devLogin(backend, "leaving-student", "student");
     const wsId = await createJavaWorkspaceWithHiddenTest(backend, student.accessToken);
     const quick = { engine: "python", source: "print('hi')", expectedStdout: "hi\n" } as const;
-    const pause = () => new Promise((resolve) => setTimeout(resolve, 150));
+    const acquire = vi.spyOn(WorkerSlotQueue.prototype, "acquire");
 
     const running = backend.graderService.grade({
       engine: "python",
@@ -719,13 +721,13 @@ describe("3. HTTP Grading Route (POST /api/v2/workspaces/:wsId/grade)", () => {
     });
     leaving.on("error", () => {});
     leaving.end("{}");
-    await pause();
+    await vi.waitFor(() => expect(acquire).toHaveBeenCalledTimes(2));
     expect((await backend.graderService.grade(quick)).errorCode, "queue must be full").toBe(
       "grader_busy",
     );
 
     leaving.destroy();
-    await pause();
+    expect(await acquire.mock.results[1]?.value, "waiter must leave the queue").toBe(false);
     expect((await backend.graderService.grade(quick)).passed).toBe(true);
     await running;
   }, 15_000);
