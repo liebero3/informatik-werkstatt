@@ -17,14 +17,14 @@ export interface VacuumBackupResult {
   readonly verified: true;
 }
 
-export interface DailyBackupSchedulerOptions extends VacuumBackupOptions {
+export interface DailyScheduleOptions {
+  /** @default 3 */
   readonly hourUtc?: number;
+  /** @default 0 */
   readonly minuteUtc?: number;
-  readonly onBackup?: (result: VacuumBackupResult) => void;
-  readonly onError?: (error: unknown) => void;
 }
 
-export interface DailyBackupSchedulerHandle {
+export interface DailyScheduleHandle {
   stop(): void;
 }
 
@@ -138,14 +138,15 @@ function msUntilNextUtcTime(
 }
 
 /**
- * Lightweight daily `VACUUM INTO` scheduler (default 03:00 UTC) with clean
- * `stop()` for graceful shutdown.
+ * Runs `task` once per day (default 03:00 UTC). `task` handles its own errors; a
+ * rejection never stops the schedule.
  */
-export function scheduleDailyBackup(
-  options: DailyBackupSchedulerOptions,
-): DailyBackupSchedulerHandle {
-  const hourUtc = options.hourUtc ?? 3;
-  const minuteUtc = options.minuteUtc ?? 0;
+export function scheduleDaily(
+  task: () => Promise<void>,
+  options?: DailyScheduleOptions,
+): DailyScheduleHandle {
+  const hourUtc = options?.hourUtc ?? 3;
+  const minuteUtc = options?.minuteUtc ?? 0;
 
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -154,23 +155,12 @@ export function scheduleDailyBackup(
     if (stopped) {
       return;
     }
-    const delayMs = msUntilNextUtcTime(new Date(), hourUtc, minuteUtc);
     timer = setTimeout(() => {
       timer = null;
-      if (stopped) {
-        return;
-      }
-      void runVacuumBackup(options)
-        .then((result) => {
-          options.onBackup?.(result);
-        })
-        .catch((err: unknown) => {
-          options.onError?.(err);
-        })
-        .finally(() => {
-          scheduleNext();
-        });
-    }, delayMs);
+      void task()
+        .catch(() => {})
+        .finally(scheduleNext);
+    }, msUntilNextUtcTime(new Date(), hourUtc, minuteUtc));
     timer.unref?.();
   };
 

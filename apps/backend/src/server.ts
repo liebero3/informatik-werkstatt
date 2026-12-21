@@ -1,14 +1,21 @@
 import { pathToFileURL } from "node:url";
 import { loadConfigFromEnv } from "./config.js";
 import { createApp } from "./app.js";
+import { resolveBackupDir, startMaintenance } from "./lifecycle/maintenance.js";
 
 export async function startServer(): Promise<void> {
   const config = loadConfigFromEnv(process.env);
   const backend = createApp(config);
+  const maintenance = startMaintenance({
+    dbManager: backend.dbManager,
+    casStore: backend.casStore,
+    backupDir: resolveBackupDir(config.dataDir, config.backupDir),
+    log: backend.app.log,
+  });
 
   const handleSignal = (signal: NodeJS.Signals) => {
     backend.app.log.info({ signal }, "Received shutdown signal; draining...");
-    void backend.close().then(
+    void maintenance.stop().then(() => backend.close()).then(
       () => {
         process.exit(0);
       },
