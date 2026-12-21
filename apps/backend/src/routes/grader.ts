@@ -14,6 +14,7 @@ import {
   type UnifiedGradeRequest,
   type UnifiedGraderServiceOptions,
 } from "../grader/index.js";
+import { abortOnDisconnect } from "../grader/worker-slot-queue.js";
 import { SlidingWindowRateLimiter } from "./sql.js";
 
 const TurtleAssertionsSchema = Type.Object(
@@ -578,6 +579,9 @@ export function registerGraderRoutes(
   const { dbManager } = options;
   const graderService =
     options.graderService ?? new UnifiedGraderService(options.graderOptions);
+  app.addHook("preClose", async () => {
+    graderService.close();
+  });
   const userLimiter = new SlidingWindowRateLimiter(
     options.rateLimitMax ?? 20,
     options.rateLimitWindowMs ?? 60_000,
@@ -710,7 +714,10 @@ export function registerGraderRoutes(
         });
       }
 
-      const result = await graderService.grade(built.request);
+      const result = await graderService.grade(
+        built.request,
+        abortOnDisconnect(reply.raw),
+      );
 
       if (result.errorCode === "grader_busy") {
         return reply

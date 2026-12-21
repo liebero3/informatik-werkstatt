@@ -101,7 +101,7 @@ export interface SqlWorkspaceViewProps {
 }
 
 export interface SqlExecutionErrorInfo {
-  readonly kind: "auth_required" | "session_expired" | "network" | "unknown";
+  readonly kind: "auth_required" | "session_expired" | "busy" | "network" | "unknown";
   readonly titleDe: string;
   readonly messageDe: string;
 }
@@ -140,6 +140,15 @@ export function classifySqlExecutionError(error: unknown): SqlExecutionErrorInfo
       titleDe: "Anmeldung erforderlich",
       messageDe:
         "SQL-Abfragen werden in einer angemeldeten Schulsitzung gegen die Schuldatenbank ausgeführt. Du kannst deinen Code hier weiter bearbeiten und dich zum Ausführen direkt anmelden.",
+    };
+  }
+
+  if (/\bhttp (?:429|503)\b/.test(lower)) {
+    return {
+      kind: "busy",
+      titleDe: "Gerade viel los",
+      messageDe:
+        "Es laufen gerade sehr viele Abfragen gleichzeitig. Warte ein paar Sekunden und führe deine Abfrage dann erneut aus.",
     };
   }
 

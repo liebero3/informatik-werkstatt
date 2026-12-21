@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
+import { request as httpRequest } from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -614,11 +616,12 @@ describe("3. HTTP Grading Route (POST /api/v2/workspaces/:wsId/grade)", () => {
     expect(validCsrf.statusCode).toBe(200);
   });
 
-  it("returns 503 with Retry-After: 1 when concurrency semaphore is saturated", async () => {
+  it("returns 503 with Retry-After: 1 when all worker slots and the queue are full", async () => {
     const { backend, dir } = createTestBackend({
       graderRoutes: {
         graderOptions: {
           maxConcurrent: 1,
+          maxQueued: 0,
           defaultTimeoutMs: 3000,
         },
       },
@@ -655,6 +658,77 @@ describe("3. HTTP Grading Route (POST /api/v2/workspaces/:wsId/grade)", () => {
       expect((busy.json() as { code: string }).code).toBe("grader_busy");
     }
   });
+
+  it("serves a whole class of 30 students pressing Prüfen at the same moment", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const student = await devLogin(backend, "class-student", "student");
+    const wsId = await createJavaWorkspaceWithHiddenTest(backend, student.accessToken);
+    // The per-user limit is not under test here, so grade through the shared service.
+    const request = {
+      engine: "python",
+      source: "print('hi')",
+      expectedStdout: "hi\n",
+    } as const;
+    const viaRoute = backend.app.inject({
+      method: "POST",
+      url: `/api/v2/workspaces/${wsId}/grade`,
+      headers: { host: "ide.school.test", authorization: `Bearer ${student.accessToken}` },
+      payload: {},
+    });
+    const results = await Promise.all(
+      Array.from({ length: 29 }, () => backend.graderService.grade(request)),
+    );
+
+    expect((await viaRoute).statusCode).toBe(200);
+    expect(results.map((r) => r.errorCode ?? "none")).toEqual(Array(29).fill("none"));
+    expect(results.every((r) => r.passed)).toBe(true);
+    expect(backend.graderService.activeWorkers).toBe(0);
+  }, 30_000);
+
+  it("frees the queue place of a client that disconnects while waiting", async () => {
+    const { backend, dir } = createTestBackend({
+      graderRoutes: { graderOptions: { maxConcurrent: 1, maxQueued: 1 } },
+    });
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.listen({ host: "127.0.0.1", port: 0 });
+    const { port } = backend.app.server.address() as AddressInfo;
+    const student = await devLogin(backend, "leaving-student", "student");
+    const wsId = await createJavaWorkspaceWithHiddenTest(backend, student.accessToken);
+    const quick = { engine: "python", source: "print('hi')", expectedStdout: "hi\n" } as const;
+    const pause = () => new Promise((resolve) => setTimeout(resolve, 150));
+
+    const running = backend.graderService.grade({
+      engine: "python",
+      source: "while True:\n    pass",
+      timeoutMs: 2_000,
+    });
+    const leaving = httpRequest({
+      port,
+      method: "POST",
+      path: `/api/v2/workspaces/${wsId}/grade`,
+      headers: {
+        host: "ide.school.test",
+        authorization: `Bearer ${student.accessToken}`,
+        "content-type": "application/json",
+      },
+    });
+    leaving.on("error", () => {});
+    leaving.end("{}");
+    await pause();
+    expect((await backend.graderService.grade(quick)).errorCode, "queue must be full").toBe(
+      "grader_busy",
+    );
+
+    leaving.destroy();
+    await pause();
+    expect((await backend.graderService.grade(quick)).passed).toBe(true);
+    await running;
+  }, 15_000);
 });
 
 describe("4. Red-Team Audit Regression Tests (Exploit Prevention)", () => {
