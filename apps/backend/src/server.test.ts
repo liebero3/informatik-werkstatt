@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -25,6 +25,26 @@ describe("production server startup", () => {
       }
     }
     rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it("refuses to start when the backup would overwrite the live data directory", async () => {
+    const link = `${dataDir}-link`;
+    symlinkSync(dataDir, link);
+    try {
+      for (const backupDir of [dataDir, `${dataDir}/`, link]) {
+        const config = loadConfigFromEnv({
+          OIDE_DATA_DIR: dataDir,
+          OIDE_BACKUP_DIR: backupDir,
+          OIDE_LOG_LEVEL: "silent",
+        });
+        await expect(startServer({ ...config, port: 0 }), backupDir).rejects.toThrow(
+          /OIDE_BACKUP_DIR/,
+        );
+      }
+      expect(existsSync(path.join(dataDir, "onlineide.db"))).toBe(false);
+    } finally {
+      rmSync(link);
+    }
   });
 
   it.each([

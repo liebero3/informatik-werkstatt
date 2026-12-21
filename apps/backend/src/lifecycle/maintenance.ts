@@ -1,3 +1,5 @@
+import { existsSync, realpathSync } from "node:fs";
+import path from "node:path";
 import type { DatabaseManager } from "../db/database-manager.js";
 import type { CasBlobStore } from "../storage/cas-blob-store.js";
 import { backupBlobs, backupGitRepos, pruneBackupBlobs } from "../storage/file-backup.js";
@@ -127,6 +129,20 @@ export async function runMaintenance(
     const swept = await casStore.sweepEligibleBlobs();
     return { marked: marked.markedCount, swept: swept.sweptCount };
   });
+}
+
+/**
+ * Backing up into the data directory itself would replace the open database with its own copy,
+ * so the server refuses to start with such a configuration, symlinks included.
+ */
+export function assertSeparateBackupDir(dirs: {
+  readonly dataDir: string;
+  readonly backupDir: string;
+}): void {
+  const resolve = (dir: string): string => (existsSync(dir) ? realpathSync(dir) : path.resolve(dir));
+  if (resolve(dirs.backupDir) === resolve(dirs.dataDir)) {
+    throw new Error("OIDE_BACKUP_DIR must not be the same directory as OIDE_DATA_DIR.");
+  }
 }
 
 /** Schedules `runMaintenance` daily at 03:00 UTC. */

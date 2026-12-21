@@ -1,10 +1,11 @@
 import { pathToFileURL } from "node:url";
 import { loadConfigFromEnv, type BackendConfig } from "./config.js";
 import { createApp } from "./app.js";
-import { startMaintenance } from "./lifecycle/maintenance.js";
+import { assertSeparateBackupDir, startMaintenance } from "./lifecycle/maintenance.js";
 
 /** Starts the production server; the returned function shuts it down gracefully. */
 export async function startServer(config: BackendConfig): Promise<() => Promise<void>> {
+  assertSeparateBackupDir(config);
   const backend = createApp(config);
   const maintenance = startMaintenance({
     dbManager: backend.dbManager,
