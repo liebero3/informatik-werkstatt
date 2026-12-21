@@ -407,34 +407,70 @@ describe("Isolated SQL Execution Routes (/api/v2/sql/execute & /api/v2/embed/sql
   });
 
   it("lets a class of 30 behind one school IP run several embed queries per minute", async () => {
-    const { backend, dir } = createTestBackend({ sqlRoutes: { maxConcurrentSqlWorkers: 8 } });
+    const { backend, dir } = createTestBackend();
     cleanupDirs.push(dir);
     openApps.push(backend);
     await backend.app.ready();
 
-    const statusCodes: number[] = [];
-    let remaining = 60;
-    await Promise.all(
-      Array.from({ length: 6 }, async () => {
-        while (remaining > 0) {
-          remaining -= 1;
-          const res = await backend.app.inject({
-            method: "POST",
-            url: "/api/v2/embed/sql/execute",
-            headers: { host: "embed.school.test" },
-            payload: { sql: "SELECT 1;" },
-          });
-          statusCodes.push(res.statusCode);
-        }
-      }),
+    const responses = await Promise.all(
+      Array.from({ length: 60 }, () =>
+        backend.app.inject({
+          method: "POST",
+          url: "/api/v2/embed/sql/execute",
+          headers: { host: "embed.school.test" },
+          payload: { sql: "SELECT 1;" },
+        }),
+      ),
     );
-    expect(statusCodes).toEqual(Array(60).fill(200));
+    expect(responses.map((r) => r.statusCode)).toEqual(Array(60).fill(200));
   }, 30_000);
 
-  it("rejects parallel bursts beyond maxConcurrentSqlWorkers with 503 + Retry-After and releases slots afterward", async () => {
+  it("keeps serving signed-in users while anonymous embeds occupy every embed slot and queue place", async () => {
     const { backend, dir } = createTestBackend({
       sqlRoutes: {
         maxConcurrentSqlWorkers: 1,
+        maxConcurrentEmbedSqlWorkers: 1,
+        maxQueuedSqlRequests: 1,
+        embedTimeoutMs: 1_500,
+      },
+    });
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+    const token = await loginStudent(backend);
+
+    let embedsFinished = 0;
+    const embeds = Array.from({ length: 3 }, async () => {
+      const res = await backend.app.inject({
+        method: "POST",
+        url: "/api/v2/embed/sql/execute",
+        headers: { host: "embed.school.test" },
+        payload: {
+          sql: "WITH RECURSIVE inf(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM inf) SELECT COUNT(*) FROM inf;",
+          profile: "sqlite-standard",
+        },
+      });
+      if (res.statusCode === 200) {
+        embedsFinished += 1;
+      }
+      return res.statusCode;
+    });
+
+    const ide = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/sql/execute",
+      headers: { host: "ide.school.test", authorization: `Bearer ${token}` },
+      payload: { sql: "SELECT 1;" },
+    });
+    expect(ide.statusCode).toBe(200);
+    expect(embedsFinished, "embed slots must still be busy").toBe(0);
+    expect((await Promise.all(embeds)).sort()).toEqual([200, 200, 503]);
+  }, 10_000);
+
+  it("rejects parallel bursts beyond maxConcurrentEmbedSqlWorkers with 503 + Retry-After and releases slots afterward", async () => {
+    const { backend, dir } = createTestBackend({
+      sqlRoutes: {
+        maxConcurrentEmbedSqlWorkers: 1,
         maxQueuedSqlRequests: 0,
         embedTimeoutMs: 400,
       },
@@ -481,7 +517,11 @@ describe("Isolated SQL Execution Routes (/api/v2/sql/execute & /api/v2/embed/sql
 
   it("frees the queue place of a client that disconnects while waiting", async () => {
     const { backend, dir } = createTestBackend({
-      sqlRoutes: { maxConcurrentSqlWorkers: 1, maxQueuedSqlRequests: 1, embedTimeoutMs: 2_000 },
+      sqlRoutes: {
+        maxConcurrentEmbedSqlWorkers: 1,
+        maxQueuedSqlRequests: 1,
+        embedTimeoutMs: 2_000,
+      },
     });
     cleanupDirs.push(dir);
     openApps.push(backend);

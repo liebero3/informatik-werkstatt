@@ -115,9 +115,14 @@ export interface RegisterSqlRoutesOptions {
   readonly embedRateLimitWindowMs?: number;
   /** Hard cap on tracked IP entries in the sliding-window rate limiter. @default 2048 */
   readonly embedRateLimitMaxEntries?: number;
-  /** Maximum concurrent isolated SQL worker child processes across SQL routes. @default 6 */
+  /** Maximum concurrent SQL worker child processes for signed-in IDE users. @default 4 */
   readonly maxConcurrentSqlWorkers?: number;
-  /** Maximum SQL requests waiting for a worker slot. @default 64 */
+  /**
+   * Separate worker slots for the public embed endpoint, so anonymous traffic can never take
+   * the slots of signed-in users. @default 2
+   */
+  readonly maxConcurrentEmbedSqlWorkers?: number;
+  /** Maximum SQL requests waiting for a worker slot, per endpoint. @default 64 */
   readonly maxQueuedSqlRequests?: number;
   /** Longest wait for a worker slot in ms before `sql_worker_busy`. @default 10000 */
   readonly maxSqlQueueWaitMs?: number;
@@ -264,7 +269,7 @@ async function handleSqlExecution(
  *
  * Untrusted SQL NEVER executes inside the main Fastify process; every request spawns
  * `@oide/sql-engine/grader-node`'s hardened Node 26 lockdown worker with Parent `SIGKILL` timeout
- * and a bounded worker queue.
+ * and a bounded worker queue per endpoint.
  */
 export function registerSqlRoutes(
   app: FastifyInstance,
@@ -277,13 +282,21 @@ export function registerSqlRoutes(
     options?.embedRateLimitWindowMs ?? 60_000,
     options?.embedRateLimitMaxEntries ?? 2048,
   );
-  const workerSlots = new WorkerSlotQueue({
-    maxConcurrent: options?.maxConcurrentSqlWorkers ?? 6,
+  const queueLimits = {
     maxQueued: options?.maxQueuedSqlRequests ?? 64,
     maxWaitMs: options?.maxSqlQueueWaitMs ?? 10_000,
+  };
+  const ideWorkerSlots = new WorkerSlotQueue({
+    maxConcurrent: options?.maxConcurrentSqlWorkers ?? 4,
+    ...queueLimits,
+  });
+  const embedWorkerSlots = new WorkerSlotQueue({
+    maxConcurrent: options?.maxConcurrentEmbedSqlWorkers ?? 2,
+    ...queueLimits,
   });
   app.addHook("preClose", async () => {
-    workerSlots.close();
+    ideWorkerSlots.close();
+    embedWorkerSlots.close();
   });
 
   app.post<{ Body: SqlExecuteBody }>(
@@ -308,7 +321,7 @@ export function registerSqlRoutes(
           maxRowsCap: 500,
           timeoutMs: ideTimeoutMs,
         },
-        workerSlots,
+        ideWorkerSlots,
       ),
   );
 
@@ -341,7 +354,7 @@ export function registerSqlRoutes(
           maxRowsCap: 200,
           timeoutMs: embedTimeoutMs,
         },
-        workerSlots,
+        embedWorkerSlots,
       );
     },
   );
