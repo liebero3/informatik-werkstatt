@@ -97,7 +97,7 @@ describe("Edu-modules R2-4 UX polish helpers (#100, #104, #105, #107, #114)", ()
   });
 
   describe("#107: SQL guest-mode & error classification", () => {
-    it("separates auth_required, session_expired, network, and generic errors", () => {
+    it("separates auth_required, session_expired, busy, network, and generic errors", () => {
       expect(
         classifySqlExecutionError(
           new Error("Bitte melde dich links im Konto-Bereich an, um SQL-Abfragen auszuführen."),
@@ -108,6 +108,8 @@ describe("Edu-modules R2-4 UX polish helpers (#100, #104, #105, #107, #114)", ()
         classifySqlExecutionError(new Error("Deine Sitzung ist abgelaufen.")).kind,
       ).toBe("session_expired");
       expect(classifySqlExecutionError(new TypeError("Failed to fetch")).kind).toBe("network");
+      expect(classifySqlExecutionError(new Error("HTTP 503")).kind).toBe("busy");
+      expect(classifySqlExecutionError(new Error("HTTP 429")).kind).toBe("busy");
       expect(classifySqlExecutionError(new Error("HTTP 500")).kind).toBe("unknown");
     });
   });

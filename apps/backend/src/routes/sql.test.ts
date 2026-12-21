@@ -1,9 +1,12 @@
 import { mkdtempSync, rmSync } from "node:fs";
+import { request as httpRequest } from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApp, type BackendApp, type CreateAppOverrides } from "../app.js";
 import { loadConfigFromEnv } from "../config.js";
+import { WorkerSlotQueue } from "../grader/worker-slot-queue.js";
 import { SlidingWindowRateLimiter } from "./sql.js";
 
 function createTestBackend(
@@ -27,6 +30,7 @@ describe("Isolated SQL Execution Routes (/api/v2/sql/execute & /api/v2/embed/sql
   const openApps: BackendApp[] = [];
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     while (openApps.length > 0) {
       await openApps.pop()!.close();
     }
@@ -240,6 +244,28 @@ describe("Isolated SQL Execution Routes (/api/v2/sql/execute & /api/v2/embed/sql
     expect(embedBody.schema.tables).toHaveLength(4);
   });
 
+  it("serves 30 simultaneous IDE queries from one class without a single 503", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+    const token = await loginStudent(backend);
+
+    const responses = await Promise.all(
+      Array.from({ length: 30 }, () =>
+        backend.app.inject({
+          method: "POST",
+          url: "/api/v2/sql/execute",
+          headers: { host: "ide.school.test", authorization: `Bearer ${token}` },
+          payload: { sql: "SELECT COUNT(*) AS n FROM users;" },
+        }),
+      ),
+    );
+
+    expect(responses.map((r) => r.statusCode)).toEqual(Array(30).fill(200));
+    expect(responses.every((r) => (r.json() as { ok: boolean }).ok)).toBe(true);
+  }, 30_000);
+
   it("supports custom bounded seedSql and rejects oversized seedSql (> 64 KiB)", async () => {
     const { backend, dir } = createTestBackend();
     cleanupDirs.push(dir);
@@ -329,6 +355,7 @@ describe("Isolated SQL Execution Routes (/api/v2/sql/execute & /api/v2/embed/sql
     const { backend, dir } = createTestBackend({
       sqlRoutes: {
         maxConcurrentSqlWorkers: 1,
+        maxQueuedSqlRequests: 0,
         embedTimeoutMs: 400,
       },
     });
@@ -370,5 +397,48 @@ describe("Isolated SQL Execution Routes (/api/v2/sql/execute & /api/v2/embed/sql
     });
     expect(afterRes.statusCode).toBe(200);
     expect((afterRes.json() as { result: { rows: Array<{ answer: number }> } }).result.rows[0]?.answer).toBe(42);
+  }, 10_000);
+
+  it("frees the queue place of a client that disconnects while waiting", async () => {
+    const acquire = vi.spyOn(WorkerSlotQueue.prototype, "acquire");
+    const { backend, dir } = createTestBackend({
+      sqlRoutes: { maxConcurrentSqlWorkers: 1, maxQueuedSqlRequests: 1, embedTimeoutMs: 2_000 },
+    });
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.listen({ host: "127.0.0.1", port: 0 });
+    const { port } = backend.app.server.address() as AddressInfo;
+
+    const send = (sql: string) => {
+      const req = httpRequest({
+        port,
+        method: "POST",
+        path: "/api/v2/embed/sql/execute",
+        headers: { host: "embed.school.test", "content-type": "application/json" },
+      });
+      const status = new Promise<number | "aborted">((resolve) => {
+        req.on("response", (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        });
+        req.on("error", () => resolve("aborted"));
+      });
+      req.end(JSON.stringify({ sql, profile: "sqlite-standard" }));
+      return { status, disconnect: () => req.destroy() };
+    };
+
+    const running = send(
+      "WITH RECURSIVE inf(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM inf) SELECT COUNT(*) FROM inf;",
+    );
+    await vi.waitFor(() => expect(acquire).toHaveBeenCalledTimes(1));
+    const waiting = send("SELECT 1;");
+    await vi.waitFor(() => expect(acquire).toHaveBeenCalledTimes(2));
+    expect(await send("SELECT 2;").status, "queue must be full").toBe(503);
+
+    waiting.disconnect();
+    expect(await waiting.status).toBe("aborted");
+    expect(await acquire.mock.results[1]?.value, "waiter must leave the queue").toBe(false);
+    expect(await send("SELECT 3;").status).toBe(200);
+    expect(await running.status).toBe(200);
   }, 10_000);
 });

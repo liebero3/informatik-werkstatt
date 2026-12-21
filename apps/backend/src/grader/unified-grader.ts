@@ -16,8 +16,12 @@ import {
   type UnifiedGraderErrorCode,
   type UnifiedGraderTestResult,
 } from "./types.js";
+import { WorkerSlotQueue } from "./worker-slot-queue.js";
 
 const DEFAULT_MAX_CONCURRENT = 4;
+const DEFAULT_MAX_QUEUED = 64;
+/** Enough for a class of 30 whose programs all run into the 5 s hard limit. */
+const DEFAULT_MAX_QUEUE_WAIT_MS = 40_000;
 const DEFAULT_TIMEOUT_MS = 3_000;
 const DEFAULT_MAX_TIMEOUT_MS = 5_000;
 const MIN_TIMEOUT_MS = 100;
@@ -46,6 +50,10 @@ export interface GraderDistPaths {
 export interface UnifiedGraderServiceOptions {
   /** Maximum concurrent grading worker child processes. @default 4 */
   readonly maxConcurrent?: number;
+  /** Maximum grading requests waiting for a worker slot. @default 64 */
+  readonly maxQueued?: number;
+  /** Longest wait for a worker slot in ms before `grader_busy`. @default 40000 */
+  readonly maxQueueWaitMs?: number;
   /** Default wall-clock SIGKILL timeout in ms. @default 3000 */
   readonly defaultTimeoutMs?: number;
   /** Hard upper bound on wall-clock SIGKILL timeout in ms. @default 5000 */
@@ -172,41 +180,6 @@ export function readLinuxProcessRssBytes(pid: number): number | null {
 }
 
 /**
- * O(1) bounded concurrency semaphore that rejects excess grading bursts immediately
- * with `false` so concurrent student submissions cannot DoS the server.
- */
-export class GraderConcurrencySemaphore {
-  private activeCount = 0;
-  private readonly maxConcurrent: number;
-
-  constructor(maxConcurrent = DEFAULT_MAX_CONCURRENT) {
-    this.maxConcurrent = Math.max(1, Math.floor(maxConcurrent));
-  }
-
-  get active(): number {
-    return this.activeCount;
-  }
-
-  get max(): number {
-    return this.maxConcurrent;
-  }
-
-  tryAcquire(): boolean {
-    if (this.activeCount >= this.maxConcurrent) {
-      return false;
-    }
-    this.activeCount += 1;
-    return true;
-  }
-
-  release(): void {
-    if (this.activeCount > 0) {
-      this.activeCount -= 1;
-    }
-  }
-}
-
-/**
  * Unified 3-Ring Hardened Node 26 Grader Service across all 5 engines:
  * - `java`, `python`, `blocks`, `automata`: isolated Node 26 child process with
  *   `--permission`, read-only `--allow-fs-read`, `--disallow-code-generation-from-strings`,
@@ -214,7 +187,7 @@ export class GraderConcurrencySemaphore {
  * - `sql`: strictly delegated to `@oide/sql-engine/grader-node` (4-layer primordial lockdown).
  */
 export class UnifiedGraderService {
-  private readonly semaphore: GraderConcurrencySemaphore;
+  private readonly slots: WorkerSlotQueue;
   private readonly defaultTimeoutMs: number;
   private readonly maxTimeoutMs: number;
   private readonly maxRssBytes: number;
@@ -224,9 +197,11 @@ export class UnifiedGraderService {
   private readonly workerEntryOverride: string | undefined;
 
   constructor(options?: UnifiedGraderServiceOptions) {
-    this.semaphore = new GraderConcurrencySemaphore(
-      options?.maxConcurrent ?? DEFAULT_MAX_CONCURRENT,
-    );
+    this.slots = new WorkerSlotQueue({
+      maxConcurrent: options?.maxConcurrent ?? DEFAULT_MAX_CONCURRENT,
+      maxQueued: options?.maxQueued ?? DEFAULT_MAX_QUEUED,
+      maxWaitMs: options?.maxQueueWaitMs ?? DEFAULT_MAX_QUEUE_WAIT_MS,
+    });
     this.maxTimeoutMs = Math.max(
       MIN_TIMEOUT_MS,
       Math.floor(options?.maxTimeoutMs ?? DEFAULT_MAX_TIMEOUT_MS),
@@ -255,11 +230,16 @@ export class UnifiedGraderService {
   }
 
   get activeWorkers(): number {
-    return this.semaphore.active;
+    return this.slots.active;
   }
 
   get maxConcurrentWorkers(): number {
-    return this.semaphore.max;
+    return this.slots.max;
+  }
+
+  /** Rejects waiting requests with `grader_busy`; running workers finish normally. */
+  close(): void {
+    this.slots.close();
   }
 
   private clampTimeout(requested?: number): number {
@@ -269,7 +249,11 @@ export class UnifiedGraderService {
     return Math.min(this.maxTimeoutMs, Math.max(MIN_TIMEOUT_MS, Math.floor(requested)));
   }
 
-  async grade(request: UnifiedGradeRequest): Promise<UnifiedGradeResponse> {
+  /** `signal` gives up a waiting request; a worker that already runs is not interrupted. */
+  async grade(
+    request: UnifiedGradeRequest,
+    signal?: AbortSignal,
+  ): Promise<UnifiedGradeResponse> {
     // Hard pre-spawn payload size cap (defense-in-depth for all engines including SQL)
     const payloadBytes = Buffer.byteLength(JSON.stringify(request), "utf8");
     if (payloadBytes > MAX_GRADE_PAYLOAD_BYTES) {
@@ -288,7 +272,7 @@ export class UnifiedGraderService {
       };
     }
 
-    if (!this.semaphore.tryAcquire()) {
+    if (!(await this.slots.acquire(signal))) {
       return {
         ok: false,
         engine: request.engine,
@@ -300,7 +284,7 @@ export class UnifiedGraderService {
         tests: [],
         durationMs: 0,
         errorCode: "grader_busy",
-        errorMessage: "Grader concurrency limit reached.",
+        errorMessage: "No grader worker slot became available.",
       };
     }
 
@@ -317,7 +301,7 @@ export class UnifiedGraderService {
         tests,
       };
     } finally {
-      this.semaphore.release();
+      this.slots.release();
     }
   }
 
