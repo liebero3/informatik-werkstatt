@@ -61,6 +61,13 @@ export default defineConfig({
               priority: 20,
             },
             {
+              // Shared by the bug-report schema in every zone. Without its own group it is
+              // merged into `stage-core`, which ide.html and control.html then load eagerly.
+              name: "stage-protocol",
+              test: /\/packages\/contracts\/dist\/stage-protocol\.js$/,
+              priority: 16,
+            },
+            {
               name: "stage-core",
               test: /\/packages\/stage\/dist\//,
               priority: 15,
