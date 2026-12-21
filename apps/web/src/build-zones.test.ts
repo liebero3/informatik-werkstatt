@@ -16,12 +16,14 @@ interface ZoneBundleBudget {
 /**
  * Deterministic bundle-budget ratchet ceilings (raw + gzip) for all 4 zones.
  *
- * Post-#57 lazy-loading measurements (with ~15-20% ratchet headroom):
- * - ide.html     + refs: 431,789 B raw | 125,401 B gz (down from 2,541,904 B / 779,716 B gz, -83.9%)
- * - control.html + refs: 328,135 B raw |  90,958 B gz (down from 1,703,446 B / 561,849 B gz, -83.8%)
- * - embed.html   + refs: 111,081 B raw |  31,192 B gz (down from 1,028,769 B / 339,603 B gz, -90.8%)
- * - sandbox.html + refs:   3,514 B raw |   1,896 B gz -> hard Zone-4 ceiling: <= 4 KiB (4,096 B) raw
- * - loader.js          :   4,574 B raw |   1,867 B gz -> keep embed loader ultra-lightweight (<= 5 KiB raw)
+ * Measurements after #166 (stage engines no longer eager in ide.html and control.html):
+ * - ide.html     + refs: 414,927 B raw | 113,942 B gz
+ * - control.html + refs: 279,758 B raw |  72,489 B gz
+ * - embed.html   + refs: 128,875 B raw |  34,847 B gz
+ * - sandbox.html + refs:   3,951 B raw |   2,195 B gz -> hard Zone-4 ceiling: <= 4 KiB (4,096 B) raw
+ * - loader.js          :   5,042 B raw |   2,035 B gz -> keep embed loader ultra-lightweight (<= 5 KiB raw)
+ *
+ * The freed ~100 KB raw / ~30 KB gz are the headroom reserved for the blocks roadmap (#165).
  */
 const ZONE_BUNDLE_BUDGETS: readonly ZoneBundleBudget[] = [
   {
@@ -252,6 +254,7 @@ describe("apps/web 4-zone Vite 8 build output", () => {
       "assets/codemirror-",
       "assets/stdlib-",
       "assets/StageViewport-",
+      "assets/stage-core-",
     ];
     for (const ref of ideRefs) {
       for (const prefix of forbiddenIdeEagerPrefixes) {
@@ -269,6 +272,10 @@ describe("apps/web 4-zone Vite 8 build output", () => {
       expect(ref.startsWith("assets/struktogramm-")).toBe(false);
       expect(ref.startsWith("assets/StruktogrammRenderer-")).toBe(false);
       expect(ref.startsWith("assets/codemirror-")).toBe(false);
+      expect(
+        ref.startsWith("assets/stage-core-"),
+        `control.html must not eagerly preload ${ref} (#166)`,
+      ).toBe(false);
     }
 
     // Verify control.html transitive graph NEVER pulls the 775 KB struktolab/editor!
