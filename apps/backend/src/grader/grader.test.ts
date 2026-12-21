@@ -614,11 +614,12 @@ describe("3. HTTP Grading Route (POST /api/v2/workspaces/:wsId/grade)", () => {
     expect(validCsrf.statusCode).toBe(200);
   });
 
-  it("returns 503 with Retry-After: 1 when concurrency semaphore is saturated", async () => {
+  it("returns 503 with Retry-After: 1 when all worker slots and the queue are full", async () => {
     const { backend, dir } = createTestBackend({
       graderRoutes: {
         graderOptions: {
           maxConcurrent: 1,
+          maxQueued: 0,
           defaultTimeoutMs: 3000,
         },
       },
@@ -655,6 +656,36 @@ describe("3. HTTP Grading Route (POST /api/v2/workspaces/:wsId/grade)", () => {
       expect((busy.json() as { code: string }).code).toBe("grader_busy");
     }
   });
+
+  it("serves a whole class of 30 students pressing Prüfen at the same moment", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const student = await devLogin(backend, "class-student", "student");
+    const wsId = await createJavaWorkspaceWithHiddenTest(backend, student.accessToken);
+    // The per-user limit is not under test here, so grade through the shared service.
+    const request = {
+      engine: "python",
+      source: "print('hi')",
+      expectedStdout: "hi\n",
+    } as const;
+    const viaRoute = backend.app.inject({
+      method: "POST",
+      url: `/api/v2/workspaces/${wsId}/grade`,
+      headers: { host: "ide.school.test", authorization: `Bearer ${student.accessToken}` },
+      payload: {},
+    });
+    const results = await Promise.all(
+      Array.from({ length: 29 }, () => backend.graderService.grade(request)),
+    );
+
+    expect((await viaRoute).statusCode).toBe(200);
+    expect(results.map((r) => r.errorCode ?? "none")).toEqual(Array(29).fill("none"));
+    expect(results.every((r) => r.passed)).toBe(true);
+    expect(backend.graderService.activeWorkers).toBe(0);
+  }, 30_000);
 });
 
 describe("4. Red-Team Audit Regression Tests (Exploit Prevention)", () => {

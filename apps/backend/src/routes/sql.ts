@@ -3,6 +3,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { OIDE_API_PREFIX } from "@oide/contracts";
 import { checkSqlProfile, type SqlProfile } from "@oide/sql-engine/profile";
 import { executeSqlInLockdown } from "@oide/sql-engine/grader-node";
+import { WorkerSlotQueue } from "../grader/worker-slot-queue.js";
 
 export const MAX_SEED_SQL_BYTES = 64 * 1024; // 64 KiB
 export const MAX_IDE_SQL_BYTES = 32 * 1024; // 32 KiB
@@ -112,6 +113,10 @@ export interface RegisterSqlRoutesOptions {
   readonly embedRateLimitMaxEntries?: number;
   /** Maximum concurrent isolated SQL worker child processes across SQL routes. @default 6 */
   readonly maxConcurrentSqlWorkers?: number;
+  /** Maximum SQL requests waiting for a worker slot. @default 64 */
+  readonly maxQueuedSqlRequests?: number;
+  /** Longest wait for a worker slot in ms before `sql_worker_busy`. @default 10000 */
+  readonly maxSqlQueueWaitMs?: number;
 }
 
 export class SlidingWindowRateLimiter {
@@ -158,33 +163,6 @@ export class SlidingWindowRateLimiter {
   }
 }
 
-export class SqlConcurrencyGuard {
-  private activeCount = 0;
-  private readonly maxConcurrent: number;
-
-  constructor(maxConcurrent = 6) {
-    this.maxConcurrent = Math.max(1, Math.floor(maxConcurrent));
-  }
-
-  get active(): number {
-    return this.activeCount;
-  }
-
-  tryAcquire(): boolean {
-    if (this.activeCount >= this.maxConcurrent) {
-      return false;
-    }
-    this.activeCount += 1;
-    return true;
-  }
-
-  release(): void {
-    if (this.activeCount > 0) {
-      this.activeCount -= 1;
-    }
-  }
-}
-
 async function handleSqlExecution(
   request: FastifyRequest<{ Body: SqlExecuteBody }>,
   reply: FastifyReply,
@@ -193,7 +171,7 @@ async function handleSqlExecution(
     readonly maxRowsCap: number;
     readonly timeoutMs: number;
   },
-  concurrencyGuard: SqlConcurrencyGuard,
+  workerSlots: WorkerSlotQueue,
 ): Promise<FastifyReply> {
   const { sql, seedSql, includeSteps, includeSchema } = request.body;
   const profile: SqlProfile = request.body.profile ?? "abitur-nrw";
@@ -213,7 +191,7 @@ async function handleSqlExecution(
     });
   }
 
-  if (!concurrencyGuard.tryAcquire()) {
+  if (!(await workerSlots.acquire())) {
     return reply
       .code(503)
       .header("Retry-After", "1")
@@ -271,7 +249,7 @@ async function handleSqlExecution(
       },
     });
   } finally {
-    concurrencyGuard.release();
+    workerSlots.release();
   }
 }
 
@@ -282,7 +260,7 @@ async function handleSqlExecution(
  *
  * Untrusted SQL NEVER executes inside the main Fastify process; every request spawns
  * `@oide/sql-engine/grader-node`'s hardened Node 26 lockdown worker with Parent `SIGKILL` timeout
- * and a bounded concurrency semaphore.
+ * and a bounded worker queue.
  */
 export function registerSqlRoutes(
   app: FastifyInstance,
@@ -295,9 +273,14 @@ export function registerSqlRoutes(
     options?.embedRateLimitWindowMs ?? 60_000,
     options?.embedRateLimitMaxEntries ?? 2048,
   );
-  const concurrencyGuard = new SqlConcurrencyGuard(
-    options?.maxConcurrentSqlWorkers ?? 6,
-  );
+  const workerSlots = new WorkerSlotQueue({
+    maxConcurrent: options?.maxConcurrentSqlWorkers ?? 6,
+    maxQueued: options?.maxQueuedSqlRequests ?? 64,
+    maxWaitMs: options?.maxSqlQueueWaitMs ?? 10_000,
+  });
+  app.addHook("preClose", async () => {
+    workerSlots.close();
+  });
 
   app.post<{ Body: SqlExecuteBody }>(
     `${OIDE_API_PREFIX}/sql/execute`,
@@ -321,7 +304,7 @@ export function registerSqlRoutes(
           maxRowsCap: 500,
           timeoutMs: ideTimeoutMs,
         },
-        concurrencyGuard,
+        workerSlots,
       ),
   );
 
@@ -354,7 +337,7 @@ export function registerSqlRoutes(
           maxRowsCap: 200,
           timeoutMs: embedTimeoutMs,
         },
-        concurrencyGuard,
+        workerSlots,
       );
     },
   );

@@ -578,6 +578,9 @@ export function registerGraderRoutes(
   const { dbManager } = options;
   const graderService =
     options.graderService ?? new UnifiedGraderService(options.graderOptions);
+  app.addHook("preClose", async () => {
+    graderService.close();
+  });
   const userLimiter = new SlidingWindowRateLimiter(
     options.rateLimitMax ?? 20,
     options.rateLimitWindowMs ?? 60_000,

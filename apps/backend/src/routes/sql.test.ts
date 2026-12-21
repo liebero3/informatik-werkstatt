@@ -240,6 +240,28 @@ describe("Isolated SQL Execution Routes (/api/v2/sql/execute & /api/v2/embed/sql
     expect(embedBody.schema.tables).toHaveLength(4);
   });
 
+  it("serves 30 simultaneous IDE queries from one class without a single 503", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+    const token = await loginStudent(backend);
+
+    const responses = await Promise.all(
+      Array.from({ length: 30 }, () =>
+        backend.app.inject({
+          method: "POST",
+          url: "/api/v2/sql/execute",
+          headers: { host: "ide.school.test", authorization: `Bearer ${token}` },
+          payload: { sql: "SELECT COUNT(*) AS n FROM users;" },
+        }),
+      ),
+    );
+
+    expect(responses.map((r) => r.statusCode)).toEqual(Array(30).fill(200));
+    expect(responses.every((r) => (r.json() as { ok: boolean }).ok)).toBe(true);
+  }, 30_000);
+
   it("supports custom bounded seedSql and rejects oversized seedSql (> 64 KiB)", async () => {
     const { backend, dir } = createTestBackend();
     cleanupDirs.push(dir);
@@ -329,6 +351,7 @@ describe("Isolated SQL Execution Routes (/api/v2/sql/execute & /api/v2/embed/sql
     const { backend, dir } = createTestBackend({
       sqlRoutes: {
         maxConcurrentSqlWorkers: 1,
+        maxQueuedSqlRequests: 0,
         embedTimeoutMs: 400,
       },
     });
