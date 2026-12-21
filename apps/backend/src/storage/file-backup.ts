@@ -8,7 +8,6 @@ import type { GitObjectStore } from "./git-object-store.js";
 
 export interface BlobBackupResult {
   readonly copiedBlobs: number;
-  readonly removedBlobs: number;
   /** Blobs listed in the database whose live file is missing or corrupted. */
   readonly unreadableBlobs: readonly string[];
 }
@@ -61,34 +60,37 @@ function copyAtomically(source: string, target: string): Promise<void> {
   );
 }
 
-/**
- * Brings `<backupDir>/blobs` in line with the database copy at `databaseBackupPath`: new blobs
- * are integrity-checked and copied, files unknown to that copy are removed.
- */
-export async function backupBlobs(options: {
-  readonly casStore: CasBlobStore;
-  readonly databaseBackupPath: string;
-  readonly backupDir: string;
-  readonly signal: AbortSignal;
-}): Promise<BlobBackupResult> {
-  const { casStore, signal } = options;
-  const backupRoot = path.join(options.backupDir, "blobs", "sha256");
+function backupBlobRoot(backupDir: string): string {
+  return path.join(backupDir, "blobs", "sha256");
+}
 
-  const db = new DatabaseSync(options.databaseBackupPath, { readOnly: true });
-  let expected: Map<string, number>;
+/** Maps every blob listed in the database copy to its file size. */
+function readListedBlobs(databaseCopyPath: string): Map<string, number> {
+  const db = new DatabaseSync(databaseCopyPath, { readOnly: true });
   try {
     const rows = db.prepare("SELECT sha256, size_bytes FROM blobs").all() as Array<{
       sha256: string;
       size_bytes: number;
     }>;
-    expected = new Map(rows.map((row) => [row.sha256, row.size_bytes]));
+    return new Map(rows.map((row) => [row.sha256, row.size_bytes]));
   } finally {
     db.close();
   }
+}
+
+/** Copies the integrity-checked blobs listed in the database copy that the backup lacks. */
+export async function backupBlobs(options: {
+  readonly casStore: CasBlobStore;
+  readonly databaseCopyPath: string;
+  readonly backupDir: string;
+  readonly signal: AbortSignal;
+}): Promise<BlobBackupResult> {
+  const { casStore, signal } = options;
+  const backupRoot = backupBlobRoot(options.backupDir);
 
   let copiedBlobs = 0;
   const unreadableBlobs: string[] = [];
-  for (const [sha256, sizeBytes] of expected) {
+  for (const [sha256, sizeBytes] of readListedBlobs(options.databaseCopyPath)) {
     signal.throwIfAborted();
     const target = path.join(backupRoot, sha256.slice(0, 2), sha256.slice(2, 4), sha256);
     const existing = await stat(target).catch(() => null);
@@ -104,21 +106,31 @@ export async function backupBlobs(options: {
     await copyAtomically(casStore.getBlobPath(sha256), target);
     copiedBlobs += 1;
   }
+  return { copiedBlobs, unreadableBlobs };
+}
+
+/** Removes backup files that the published database copy no longer lists. */
+export async function pruneBackupBlobs(options: {
+  readonly databaseCopyPath: string;
+  readonly backupDir: string;
+  readonly signal: AbortSignal;
+}): Promise<{ readonly removedBlobs: number }> {
+  const backupRoot = backupBlobRoot(options.backupDir);
+  const listed = readListedBlobs(options.databaseCopyPath);
 
   let removedBlobs = 0;
   for (const aa of await readDirIfExists(backupRoot)) {
     for (const bb of await readDirIfExists(path.join(backupRoot, aa))) {
       for (const name of await readDirIfExists(path.join(backupRoot, aa, bb))) {
-        signal.throwIfAborted();
-        if (!expected.has(name)) {
+        options.signal.throwIfAborted();
+        if (!listed.has(name)) {
           await rm(path.join(backupRoot, aa, bb, name), { force: true });
           removedBlobs += 1;
         }
       }
     }
   }
-
-  return { copiedBlobs, removedBlobs, unreadableBlobs };
+  return { removedBlobs };
 }
 
 /**

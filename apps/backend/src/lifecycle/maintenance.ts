@@ -1,6 +1,6 @@
 import type { DatabaseManager } from "../db/database-manager.js";
 import type { CasBlobStore } from "../storage/cas-blob-store.js";
-import { backupBlobs, backupGitRepos } from "../storage/file-backup.js";
+import { backupBlobs, backupGitRepos, pruneBackupBlobs } from "../storage/file-backup.js";
 import type { GitObjectStore } from "../storage/git-object-store.js";
 import { runVacuumBackup, scheduleDaily } from "../storage/vacuum-backup.js";
 
@@ -89,22 +89,34 @@ export async function runMaintenance(
   };
 
   const backupOk = await step("backup", async () => {
-    // The database goes first: its copy decides which blobs belong to this backup.
-    const database = await runVacuumBackup({ dbManager, backupDir });
-    const { unreadableBlobs, ...blobs } = await backupBlobs({
-      casStore,
-      databaseBackupPath: database.backupPath,
+    // Files are only added before the new database copy replaces the old one and only removed
+    // afterwards, so an interrupted run always leaves a complete backup behind.
+    let files = {};
+    const database = await runVacuumBackup({
+      dbManager,
+      backupDir,
+      beforePublish: async (databaseCopyPath) => {
+        const { unreadableBlobs, ...blobs } = await backupBlobs({
+          casStore,
+          databaseCopyPath,
+          backupDir,
+          signal,
+        });
+        if (unreadableBlobs.length > 0) {
+          log.error(
+            { count: unreadableBlobs.length, examples: unreadableBlobs.slice(0, 20) },
+            "Blobs are missing or corrupted in the live store and could not be backed up",
+          );
+        }
+        files = { ...blobs, ...(await backupGitRepos({ gitStore, backupDir, signal })) };
+      },
+    });
+    const pruned = await pruneBackupBlobs({
+      databaseCopyPath: database.backupPath,
       backupDir,
       signal,
     });
-    if (unreadableBlobs.length > 0) {
-      log.error(
-        { count: unreadableBlobs.length, examples: unreadableBlobs.slice(0, 20) },
-        "Blobs are missing or corrupted in the live store and could not be backed up",
-      );
-    }
-    const git = await backupGitRepos({ gitStore, backupDir, signal });
-    return { ...database, ...blobs, ...git };
+    return { ...database, ...files, ...pruned };
   });
   if (!backupOk) {
     return;

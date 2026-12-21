@@ -205,12 +205,29 @@ describe("nightly maintenance", () => {
     expect(readFileSync(inBackup, "utf8")).toBe("precious");
   });
 
-  it("interrupts the file backup on shutdown and deletes nothing", async () => {
+  it("keeps the previous complete backup when a run is interrupted", async () => {
+    const maintenance = { dbManager, casStore, gitStore, backupDir, log };
+    await casStore.put(Buffer.from("first night"), { mimeType: "text/plain" });
+    await runMaintenance(maintenance);
+
     addSession("s-old", new Date(0));
-    await casStore.put(Buffer.from("blob"), { mimeType: "text/plain" });
-    await runMaintenance({ dbManager, casStore, gitStore, backupDir, log }, AbortSignal.abort());
+    await casStore.put(Buffer.from("second night"), { mimeType: "text/plain" });
+    await runMaintenance(maintenance, AbortSignal.abort());
+
     expect(log.error.mock.calls[0]?.[0]).toMatchObject({ step: "backup" });
     expect(column("SELECT id FROM sessions")).toEqual(["s-old"]);
+    const copy = new DatabaseSync(path.join(backupDir, "onlineide.db"), { readOnly: true });
+    try {
+      const listed = copy.prepare("SELECT sha256 FROM blobs").all() as { sha256: string }[];
+      expect(listed).toHaveLength(1);
+      for (const { sha256 } of listed) {
+        const file = path.join(backupDir, path.relative(dataDir, casStore.getBlobPath(sha256)));
+        expect(existsSync(file)).toBe(true);
+      }
+    } finally {
+      copy.close();
+    }
+    expect(existsSync(path.join(backupDir, "onlineide.db.tmp"))).toBe(false);
   });
 
   it("logs a failed backup and deletes nothing that night", async () => {

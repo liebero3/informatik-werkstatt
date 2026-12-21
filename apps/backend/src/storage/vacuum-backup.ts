@@ -8,6 +8,11 @@ export interface VacuumBackupOptions {
   readonly dbManager: DatabaseManager;
   readonly backupDir: string;
   readonly filename?: string;
+  /**
+   * Runs with the path of the verified copy before it replaces the previous backup. If it
+   * throws, the previous backup stays in place.
+   */
+  readonly beforePublish?: (verifiedCopyPath: string) => Promise<void>;
 }
 
 export interface VacuumBackupResult {
@@ -89,6 +94,7 @@ export async function runVacuumBackup(
       await fh.close();
     }
 
+    await options.beforePublish?.(tmpPath);
     await rename(tmpPath, targetPath);
   } catch (err: unknown) {
     await rm(tmpPath, { force: true }).catch(() => {});

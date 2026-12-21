@@ -1,4 +1,3 @@
-import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { loadConfigFromEnv, type BackendConfig } from "./config.js";
 import { createApp } from "./app.js";
@@ -11,7 +10,7 @@ export async function startServer(config: BackendConfig): Promise<() => Promise<
     dbManager: backend.dbManager,
     casStore: backend.casStore,
     gitStore: backend.gitStore,
-    backupDir: config.backupDir ?? path.join(config.dataDir, "backup"),
+    backupDir: config.backupDir,
     log: backend.app.log,
   });
 
