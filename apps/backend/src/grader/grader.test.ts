@@ -707,6 +707,7 @@ describe("3. HTTP Grading Route (POST /api/v2/workspaces/:wsId/grade)", () => {
     const running = backend.graderService.grade({
       engine: "python",
       source: "while True:\n    pass",
+      maxSteps: Number.MAX_SAFE_INTEGER,
       timeoutMs: 2_000,
     });
     const leaving = httpRequest({
@@ -729,7 +730,7 @@ describe("3. HTTP Grading Route (POST /api/v2/workspaces/:wsId/grade)", () => {
     leaving.destroy();
     expect(await acquire.mock.results[1]?.value, "waiter must leave the queue").toBe(false);
     expect((await backend.graderService.grade(quick)).passed).toBe(true);
-    await running;
+    expect((await running).errorCode, "slot must have been held until the kill").toBe("timeout");
   }, 15_000);
 });
 
