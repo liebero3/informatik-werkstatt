@@ -8,6 +8,11 @@ export interface VacuumBackupOptions {
   readonly dbManager: DatabaseManager;
   readonly backupDir: string;
   readonly filename?: string;
+  /**
+   * Runs with the path of the verified copy before it replaces the previous backup. If it
+   * throws, the previous backup stays in place.
+   */
+  readonly beforePublish?: (verifiedCopyPath: string) => Promise<void>;
 }
 
 export interface VacuumBackupResult {
@@ -17,14 +22,7 @@ export interface VacuumBackupResult {
   readonly verified: true;
 }
 
-export interface DailyBackupSchedulerOptions extends VacuumBackupOptions {
-  readonly hourUtc?: number;
-  readonly minuteUtc?: number;
-  readonly onBackup?: (result: VacuumBackupResult) => void;
-  readonly onError?: (error: unknown) => void;
-}
-
-export interface DailyBackupSchedulerHandle {
+export interface DailyScheduleHandle {
   stop(): void;
 }
 
@@ -96,6 +94,7 @@ export async function runVacuumBackup(
       await fh.close();
     }
 
+    await options.beforePublish?.(tmpPath);
     await rename(tmpPath, targetPath);
   } catch (err: unknown) {
     await rm(tmpPath, { force: true }).catch(() => {});
@@ -115,22 +114,11 @@ export async function runVacuumBackup(
   };
 }
 
-function msUntilNextUtcTime(
-  now: Date,
-  hourUtc: number,
-  minuteUtc: number,
-): number {
-  const next = new Date(
-    Date.UTC(
-      now.getUTCFullYear(),
-      now.getUTCMonth(),
-      now.getUTCDate(),
-      hourUtc,
-      minuteUtc,
-      0,
-      0,
-    ),
-  );
+const DAILY_RUN_HOUR_UTC = 3;
+
+function msUntilNextDailyRun(now: Date): number {
+  const next = new Date(now);
+  next.setUTCHours(DAILY_RUN_HOUR_UTC, 0, 0, 0);
   if (next.getTime() <= now.getTime()) {
     next.setUTCDate(next.getUTCDate() + 1);
   }
@@ -138,15 +126,10 @@ function msUntilNextUtcTime(
 }
 
 /**
- * Lightweight daily `VACUUM INTO` scheduler (default 03:00 UTC) with clean
- * `stop()` for graceful shutdown.
+ * Runs `task` once per day at 03:00 UTC. `task` handles its own errors; a rejection never
+ * stops the schedule.
  */
-export function scheduleDailyBackup(
-  options: DailyBackupSchedulerOptions,
-): DailyBackupSchedulerHandle {
-  const hourUtc = options.hourUtc ?? 3;
-  const minuteUtc = options.minuteUtc ?? 0;
-
+export function scheduleDaily(task: () => Promise<void>): DailyScheduleHandle {
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
@@ -154,23 +137,12 @@ export function scheduleDailyBackup(
     if (stopped) {
       return;
     }
-    const delayMs = msUntilNextUtcTime(new Date(), hourUtc, minuteUtc);
     timer = setTimeout(() => {
       timer = null;
-      if (stopped) {
-        return;
-      }
-      void runVacuumBackup(options)
-        .then((result) => {
-          options.onBackup?.(result);
-        })
-        .catch((err: unknown) => {
-          options.onError?.(err);
-        })
-        .finally(() => {
-          scheduleNext();
-        });
-    }, delayMs);
+      void task()
+        .catch(() => {})
+        .finally(scheduleNext);
+    }, msUntilNextDailyRun(new Date()));
     timer.unref?.();
   };
 

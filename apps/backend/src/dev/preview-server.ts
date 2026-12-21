@@ -125,6 +125,7 @@ export function buildDevPreviewConfig(
 
   const config: BackendConfig = {
     dataDir,
+    backupDir: path.join(dataDir, "backup"),
     port,
     host,
     ideHost,

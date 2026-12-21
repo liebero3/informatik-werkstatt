@@ -34,6 +34,8 @@ const VALID_DOCK_SET: ReadonlySet<string> = new Set(ALL_DOCK_IDS);
 
 export interface BackendConfig {
   readonly dataDir: string;
+  /** Target of the nightly backup (database, blobs, Git snapshots). */
+  readonly backupDir: string;
   readonly port: number;
   readonly host: string;
   readonly ideHost: string;
@@ -199,6 +201,8 @@ export function loadConfigFromEnv(
   const host = env["OIDE_HOST"]?.trim() || "127.0.0.1";
   const dataDir = path.resolve(env["OIDE_DATA_DIR"]?.trim() || "./data");
 
+  const backupDir = path.resolve(env["OIDE_BACKUP_DIR"]?.trim() || path.join(dataDir, "backup"));
+
   const ideHost = normalizeHostname(env["OIDE_IDE_HOST"] || "localhost");
   const embedHost = normalizeHostname(env["OIDE_EMBED_HOST"] || "embed.localhost");
   const sandboxHost = normalizeHostname(env["OIDE_SANDBOX_HOST"] || "sandbox.localhost");
@@ -267,6 +271,7 @@ export function loadConfigFromEnv(
 
   return {
     dataDir,
+    backupDir,
     port,
     host,
     ideHost,

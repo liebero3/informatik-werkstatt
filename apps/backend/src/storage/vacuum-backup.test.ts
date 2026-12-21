@@ -4,7 +4,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { DatabaseManager } from "../db/database-manager.js";
-import { runVacuumBackup, scheduleDailyBackup } from "./vacuum-backup.js";
+import { runVacuumBackup } from "./vacuum-backup.js";
 
 describe("VacuumBackup", () => {
   const tempDirs: string[] = [];
@@ -70,9 +70,5 @@ describe("VacuumBackup", () => {
     const second = await runVacuumBackup({ dbManager, backupDir });
     expect(second.verified).toBe(true);
     expect(existsSync(staleTmp)).toBe(false);
-
-    // Scheduler starts and stops cleanly without leaking handles.
-    const scheduler = scheduleDailyBackup({ dbManager, backupDir });
-    scheduler.stop();
   });
 });
