@@ -124,7 +124,7 @@ export interface RegisterSqlRoutesOptions {
   readonly maxConcurrentEmbedSqlWorkers?: number;
   /** Maximum SQL requests waiting for a worker slot, per endpoint. @default 64 */
   readonly maxQueuedSqlRequests?: number;
-  /** Longest wait for a worker slot in ms before `sql_worker_busy`. @default 10000 */
+  /** Longest wait for a worker slot in ms before `sql_worker_busy`. @default 20000 */
   readonly maxSqlQueueWaitMs?: number;
 }
 
@@ -284,7 +284,7 @@ export function registerSqlRoutes(
   );
   const queueLimits = {
     maxQueued: options?.maxQueuedSqlRequests ?? 64,
-    maxWaitMs: options?.maxSqlQueueWaitMs ?? 10_000,
+    maxWaitMs: options?.maxSqlQueueWaitMs ?? 20_000,
   };
   const ideWorkerSlots = new WorkerSlotQueue({
     maxConcurrent: options?.maxConcurrentSqlWorkers ?? 4,
