@@ -21,6 +21,9 @@ describe("deploy/ hardened production templates", () => {
     expect(COMPOSE_TEXT).toContain("||'localhost'");
     expect(COMPOSE_TEXT).toMatch(/OIDE_DEV_AUTH:\s*["']0["']/);
     expect(COMPOSE_TEXT).toMatch(/OIDE_DEV_AUTH_ENABLED:\s*["']0["']/);
+    expect(COMPOSE_TEXT).toContain('OIDE_TRUST_PROXY: "${OIDE_TRUST_PROXY-loopback,uniquelocal}"');
+    // Trusting the private range is only safe while the port is not published to the network.
+    expect(COMPOSE_TEXT).toMatch(/ports:\s*\n\s*-\s*["']127\.0\.0\.1:5500:5500["']\s*\n(?!\s*-)/);
   });
 
   it("configures 4-zone Caddyfile with SSE flush_interval -1, HSTS, nosniff, and .map block", () => {
@@ -50,6 +53,7 @@ describe("deploy/ hardened production templates", () => {
     expect(ENV_TEXT).toContain("OIDE_EMBED_HOST=embed.example.org");
     expect(ENV_TEXT).toContain("OIDE_SANDBOX_HOST=sandbox.example.org");
     expect(ENV_TEXT).toContain("OIDE_DATA_DIR=/data");
+    expect(ENV_TEXT).toMatch(/^OIDE_TRUST_PROXY=loopback,uniquelocal$/m);
     expect(ENV_TEXT).toContain("OIDE_OIDC_ISSUER=https://sso.example.org");
     expect(ENV_TEXT).toContain("OIDE_OIDC_CLIENT_ID=");
     expect(ENV_TEXT).toContain("OIDE_DOCK_LTI11=0");

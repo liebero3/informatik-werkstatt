@@ -11,6 +11,7 @@ import { SlidingWindowRateLimiter } from "./sql.js";
 
 function createTestBackend(
   overrides?: CreateAppOverrides,
+  env?: Readonly<Record<string, string>>,
 ): { readonly backend: BackendApp; readonly dir: string } {
   const dir = mkdtempSync(path.join(os.tmpdir(), "oide-sql-route-test-"));
   const config = loadConfigFromEnv({
@@ -21,6 +22,7 @@ function createTestBackend(
     OIDE_SANDBOX_HOST: "sandbox.school.test",
     OIDE_DEV_AUTH_ENABLED: "true",
     OIDE_LOG_LEVEL: "silent",
+    ...env,
   });
   return { backend: createApp(config, overrides), dir };
 }
@@ -351,10 +353,129 @@ describe("Isolated SQL Execution Routes (/api/v2/sql/execute & /api/v2/embed/sql
     expect((r3.json() as { code: string }).code).toBe("rate_limited");
   });
 
-  it("rejects parallel bursts beyond maxConcurrentSqlWorkers with 503 + Retry-After and releases slots afterward", async () => {
+  describe("embed rate limit behind a reverse proxy", () => {
+    async function runEmbedQuery(
+      backend: BackendApp,
+      remoteAddress: string,
+      forwardedFor: string,
+    ): Promise<number> {
+      const res = await backend.app.inject({
+        method: "POST",
+        url: "/api/v2/embed/sql/execute",
+        remoteAddress,
+        headers: { host: "embed.school.test", "x-forwarded-for": forwardedFor },
+        payload: { sql: "SELECT 1;" },
+      });
+      return res.statusCode;
+    }
+
+    async function start(env?: Readonly<Record<string, string>>): Promise<BackendApp> {
+      const { backend, dir } = createTestBackend({ sqlRoutes: { embedRateLimitMax: 1 } }, env);
+      cleanupDirs.push(dir);
+      openApps.push(backend);
+      await backend.app.ready();
+      return backend;
+    }
+
+    it("counts each client separately when the proxy is trusted", async () => {
+      const backend = await start({ OIDE_TRUST_PROXY: "loopback,uniquelocal" });
+      expect(await runEmbedQuery(backend, "172.18.0.1", "203.0.113.1")).toBe(200);
+      expect(await runEmbedQuery(backend, "172.18.0.1", "203.0.113.2")).toBe(200);
+      expect(await runEmbedQuery(backend, "172.18.0.1", "203.0.113.1")).toBe(429);
+      // A client-supplied prefix must not buy a fresh quota.
+      expect(await runEmbedQuery(backend, "172.18.0.1", "198.51.100.9, 203.0.113.1")).toBe(429);
+    });
+
+    it("ignores forged headers from untrusted peers and without configuration", async () => {
+      const trusted = await start({ OIDE_TRUST_PROXY: "loopback,uniquelocal" });
+      expect(await runEmbedQuery(trusted, "203.0.113.7", "198.51.100.1")).toBe(200);
+      expect(await runEmbedQuery(trusted, "203.0.113.7", "198.51.100.2")).toBe(429);
+
+      const unconfigured = await start();
+      expect(await runEmbedQuery(unconfigured, "127.0.0.1", "198.51.100.1")).toBe(200);
+      expect(await runEmbedQuery(unconfigured, "127.0.0.1", "198.51.100.2")).toBe(429);
+    });
+
+    it("refuses blanket or malformed trust settings", () => {
+      for (const value of ["true", "*", "1", "0.0.0.0/0", "::/0", "10.0.0.0/33", "10.0.0.1/8/8"]) {
+        expect(() => loadConfigFromEnv({ OIDE_TRUST_PROXY: value }), value).toThrow(
+          /OIDE_TRUST_PROXY/,
+        );
+      }
+      expect(
+        loadConfigFromEnv({ OIDE_TRUST_PROXY: "loopback, 10.0.0.0/8 fd00::/8" }).trustedProxies,
+      ).toEqual(["loopback", "10.0.0.0/8", "fd00::/8"]);
+    });
+  });
+
+  it("lets a class of 30 behind one school IP run several embed queries per minute", async () => {
+    const { backend, dir } = createTestBackend({
+      // The rate limit is under test here, not the throughput of a slow CI machine.
+      sqlRoutes: { maxSqlQueueWaitMs: 60_000 },
+    });
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const responses = await Promise.all(
+      Array.from({ length: 60 }, () =>
+        backend.app.inject({
+          method: "POST",
+          url: "/api/v2/embed/sql/execute",
+          headers: { host: "embed.school.test" },
+          payload: { sql: "SELECT 1;" },
+        }),
+      ),
+    );
+    expect(responses.map((r) => r.statusCode)).toEqual(Array(60).fill(200));
+  }, 30_000);
+
+  it("keeps serving signed-in users while anonymous embeds occupy every embed slot and queue place", async () => {
     const { backend, dir } = createTestBackend({
       sqlRoutes: {
         maxConcurrentSqlWorkers: 1,
+        maxConcurrentEmbedSqlWorkers: 1,
+        maxQueuedSqlRequests: 1,
+        embedTimeoutMs: 1_500,
+      },
+    });
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+    const token = await loginStudent(backend);
+
+    let embedsFinished = 0;
+    const embeds = Array.from({ length: 3 }, async () => {
+      const res = await backend.app.inject({
+        method: "POST",
+        url: "/api/v2/embed/sql/execute",
+        headers: { host: "embed.school.test" },
+        payload: {
+          sql: "WITH RECURSIVE inf(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM inf) SELECT COUNT(*) FROM inf;",
+          profile: "sqlite-standard",
+        },
+      });
+      if (res.statusCode === 200) {
+        embedsFinished += 1;
+      }
+      return res.statusCode;
+    });
+
+    const ide = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/sql/execute",
+      headers: { host: "ide.school.test", authorization: `Bearer ${token}` },
+      payload: { sql: "SELECT 1;" },
+    });
+    expect(ide.statusCode).toBe(200);
+    expect(embedsFinished, "embed slots must still be busy").toBe(0);
+    expect((await Promise.all(embeds)).sort()).toEqual([200, 200, 503]);
+  }, 10_000);
+
+  it("rejects parallel bursts beyond maxConcurrentEmbedSqlWorkers with 503 + Retry-After and releases slots afterward", async () => {
+    const { backend, dir } = createTestBackend({
+      sqlRoutes: {
+        maxConcurrentEmbedSqlWorkers: 1,
         maxQueuedSqlRequests: 0,
         embedTimeoutMs: 400,
       },
@@ -402,7 +523,11 @@ describe("Isolated SQL Execution Routes (/api/v2/sql/execute & /api/v2/embed/sql
   it("frees the queue place of a client that disconnects while waiting", async () => {
     const acquire = vi.spyOn(WorkerSlotQueue.prototype, "acquire");
     const { backend, dir } = createTestBackend({
-      sqlRoutes: { maxConcurrentSqlWorkers: 1, maxQueuedSqlRequests: 1, embedTimeoutMs: 2_000 },
+      sqlRoutes: {
+        maxConcurrentEmbedSqlWorkers: 1,
+        maxQueuedSqlRequests: 1,
+        embedTimeoutMs: 2_000,
+      },
     });
     cleanupDirs.push(dir);
     openApps.push(backend);
