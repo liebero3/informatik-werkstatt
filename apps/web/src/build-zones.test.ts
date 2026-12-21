@@ -263,7 +263,6 @@ describe("apps/web 4-zone Vite 8 build output", () => {
       "assets/codemirror-",
       "assets/stdlib-",
       "assets/StageViewport-",
-      "assets/stage-core-",
     ];
     for (const ref of ideRefs) {
       for (const prefix of forbiddenIdeEagerPrefixes) {
@@ -281,10 +280,6 @@ describe("apps/web 4-zone Vite 8 build output", () => {
       expect(ref.startsWith("assets/struktogramm-")).toBe(false);
       expect(ref.startsWith("assets/StruktogrammRenderer-")).toBe(false);
       expect(ref.startsWith("assets/codemirror-")).toBe(false);
-      expect(
-        ref.startsWith("assets/stage-core-"),
-        `control.html must not eagerly preload ${ref} (#166)`,
-      ).toBe(false);
     }
 
     // Name-independent check for #166: the engine code itself must stay out of eager chunks
