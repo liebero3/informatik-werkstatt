@@ -16,6 +16,8 @@ function makePrng(seed: number): () => number {
 }
 
 const MAX_ATTEMPTS = 5;
+const BOMB_LIMIT_MS = 60;
+const CASE_LIMIT_MS = 20;
 
 /**
  * Parses `source` and returns the result with its parse time. A slow run is repeated and the
@@ -39,7 +41,7 @@ function timedParse(
 }
 
 describe("Java 21 Parser Torture Fuzzer & Backtracking-Bomb Gate", () => {
-  it("survives pathological backtracking & nesting bombs in < 60 ms each with lossless round-trip", () => {
+  it(`survives pathological backtracking & nesting bombs in < ${BOMB_LIMIT_MS} ms each with lossless round-trip`, () => {
     const bombs: readonly { name: string; source: string }[] = [
       {
         name: "200-deep generic angle-bracket bomb",
@@ -64,12 +66,12 @@ describe("Java 21 Parser Torture Fuzzer & Backtracking-Bomb Gate", () => {
     ];
 
     for (const bomb of bombs) {
-      const { res, ms: elapsed } = timedParse(bomb.source, 60, {
+      const { res, ms: elapsed } = timedParse(bomb.source, BOMB_LIMIT_MS, {
         uri: `ws:///${bomb.name}.java`,
       });
 
       expect(reconstructText(res.root)).toBe(bomb.source);
-      expect(elapsed, `${bomb.name} took ${elapsed.toFixed(2)} ms`).toBeLessThan(60);
+      expect(elapsed, `${bomb.name} took ${elapsed.toFixed(2)} ms`).toBeLessThan(BOMB_LIMIT_MS);
     }
 
     // Verify MAX_NESTING constant is strictly 128 and triggers J120 on 200-deep braces
@@ -145,9 +147,9 @@ public class Main {
     for (const prog of corpus) {
       for (let cut = 0; cut <= prog.length; cut++) {
         const prefix = prog.slice(0, cut);
-        const { res, ms: dt } = timedParse(prefix, 20);
+        const { res, ms: dt } = timedParse(prefix, CASE_LIMIT_MS);
         expect(reconstructText(res.root)).toBe(prefix);
-        expect(dt, `prefix cut=${cut} took ${dt.toFixed(2)} ms`).toBeLessThan(20);
+        expect(dt, `prefix cut=${cut} took ${dt.toFixed(2)} ms`).toBeLessThan(CASE_LIMIT_MS);
         cases++;
       }
     }
@@ -172,9 +174,9 @@ public class Main {
         }
       }
 
-      const { res, ms: dt } = timedParse(mutated, 20);
+      const { res, ms: dt } = timedParse(mutated, CASE_LIMIT_MS);
       expect(reconstructText(res.root)).toBe(mutated);
-      expect(dt, `chaos case #${i} took ${dt.toFixed(2)} ms`).toBeLessThan(20);
+      expect(dt, `chaos case #${i} took ${dt.toFixed(2)} ms`).toBeLessThan(CASE_LIMIT_MS);
       cases++;
     }
 
