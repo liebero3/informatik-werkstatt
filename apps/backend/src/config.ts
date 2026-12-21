@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import path from "node:path";
 
 export interface OidcGroupMapping {
@@ -51,6 +52,11 @@ export interface BackendConfig {
   readonly agentTokenMasterKey: string;
   readonly oidcConfig?: OidcConfig;
   readonly staticWebDir?: string;
+  /**
+   * Reverse-proxy addresses whose `X-Forwarded-For` is trusted when resolving the client IP.
+   * Unset means the socket address is used and forwarded headers are ignored.
+   */
+  readonly trustedProxies?: readonly string[];
   readonly devAuthEnabled: boolean;
   readonly sseHeartbeatIntervalMs: number;
   readonly logLevel: "fatal" | "error" | "warn" | "info" | "debug" | "trace" | "silent";
@@ -163,6 +169,27 @@ function loadOidcConfigFromEnv(
   };
 }
 
+const PROXY_RANGE_NAMES: ReadonlySet<string> = new Set(["loopback", "linklocal", "uniquelocal"]);
+
+/**
+ * Accepts only explicit addresses, CIDR ranges and named private ranges. Blanket values such
+ * as `true` or `*` are rejected: they would let any client forge its IP.
+ */
+function parseTrustedProxies(raw: string | undefined): string[] {
+  return parseOriginList(raw).map((entry) => {
+    const [address = "", prefix, ...rest] = entry.split("/");
+    const family = isIP(address);
+    const maxPrefix = family === 6 ? 128 : 32;
+    const validPrefix =
+      prefix === undefined ||
+      (/^\d{1,3}$/.test(prefix) && Number(prefix) >= 1 && Number(prefix) <= maxPrefix);
+    if (!PROXY_RANGE_NAMES.has(entry) && (family === 0 || !validPrefix || rest.length > 0)) {
+      throw new Error(`Invalid entry in OIDE_TRUST_PROXY: '${entry}'`);
+    }
+    return entry;
+  });
+}
+
 /**
  * Loads and validates backend configuration from environment variables.
  * `devAuthEnabled` strictly defaults to `false`.
@@ -235,6 +262,7 @@ export function loadConfigFromEnv(
   }
 
   const oidcConfig = loadOidcConfigFromEnv(env);
+  const trustedProxies = parseTrustedProxies(env["OIDE_TRUST_PROXY"]);
   const rawStaticWebDir = env["OIDE_STATIC_WEB_DIR"]?.trim();
   const staticWebDir =
     rawStaticWebDir !== undefined && rawStaticWebDir.length > 0
@@ -260,6 +288,7 @@ export function loadConfigFromEnv(
     agentTokenMasterKey,
     ...(oidcConfig !== undefined ? { oidcConfig } : {}),
     ...(staticWebDir !== undefined ? { staticWebDir } : {}),
+    ...(trustedProxies.length > 0 ? { trustedProxies } : {}),
     devAuthEnabled,
     sseHeartbeatIntervalMs,
     logLevel: parseLogLevel(env["OIDE_LOG_LEVEL"]),

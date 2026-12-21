@@ -27,6 +27,9 @@ services:
       OIDE_PORT: "5500"
       OIDE_DATA_DIR: "/data"
       OIDE_STATIC_WEB_DIR: "/app/apps/web/dist"
+      # Trust X-Forwarded-For from the local Caddy, also when an older .env lacks this setting.
+      # An explicitly empty value in .env turns it off.
+      OIDE_TRUST_PROXY: "${OIDE_TRUST_PROXY-loopback,uniquelocal}"
       # Strictly disable dev authentication in production.
       OIDE_DEV_AUTH: "0"
       OIDE_DEV_AUTH_ENABLED: "0"
