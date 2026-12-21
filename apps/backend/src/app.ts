@@ -119,6 +119,9 @@ export function createApp(
       : undefined;
 
   const app = Fastify({
+    ...(config.trustedProxies !== undefined
+      ? { trustProxy: [...config.trustedProxies] }
+      : {}),
     logger:
       config.logLevel === "silent"
         ? false

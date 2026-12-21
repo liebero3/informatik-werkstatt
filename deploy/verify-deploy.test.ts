@@ -50,6 +50,7 @@ describe("deploy/ hardened production templates", () => {
     expect(ENV_TEXT).toContain("OIDE_EMBED_HOST=embed.example.org");
     expect(ENV_TEXT).toContain("OIDE_SANDBOX_HOST=sandbox.example.org");
     expect(ENV_TEXT).toContain("OIDE_DATA_DIR=/data");
+    expect(ENV_TEXT).toMatch(/^OIDE_TRUST_PROXY=loopback,uniquelocal$/m);
     expect(ENV_TEXT).toContain("OIDE_OIDC_ISSUER=https://sso.example.org");
     expect(ENV_TEXT).toContain("OIDE_OIDC_CLIENT_ID=");
     expect(ENV_TEXT).toContain("OIDE_DOCK_LTI11=0");

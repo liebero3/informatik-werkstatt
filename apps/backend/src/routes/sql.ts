@@ -104,7 +104,11 @@ export interface RegisterSqlRoutesOptions {
   readonly ideTimeoutMs?: number;
   /** Timeout in ms for Zone 3 Embed SQL execution worker. @default 1000 */
   readonly embedTimeoutMs?: number;
-  /** Max requests per window per IP on Zone 3 Embed SQL endpoint. @default 30 */
+  /**
+   * Max requests per window per IP on Zone 3 Embed SQL endpoint. A school usually reaches the
+   * server through one public IP, so this covers a class of 30 at 10 runs per minute each.
+   * @default 300
+   */
   readonly embedRateLimitMax?: number;
   /** Sliding window duration in ms for Zone 3 Embed SQL rate limit. @default 60000 */
   readonly embedRateLimitWindowMs?: number;
@@ -291,7 +295,7 @@ export function registerSqlRoutes(
   const ideTimeoutMs = options?.ideTimeoutMs ?? 1500;
   const embedTimeoutMs = options?.embedTimeoutMs ?? 1000;
   const embedLimiter = new SlidingWindowRateLimiter(
-    options?.embedRateLimitMax ?? 30,
+    options?.embedRateLimitMax ?? 300,
     options?.embedRateLimitWindowMs ?? 60_000,
     options?.embedRateLimitMaxEntries ?? 2048,
   );
