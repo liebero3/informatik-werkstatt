@@ -248,7 +248,11 @@ export class UnifiedGraderService {
     return Math.min(this.maxTimeoutMs, Math.max(MIN_TIMEOUT_MS, Math.floor(requested)));
   }
 
-  async grade(request: UnifiedGradeRequest): Promise<UnifiedGradeResponse> {
+  /** `signal` gives up a waiting request; a worker that already runs is not interrupted. */
+  async grade(
+    request: UnifiedGradeRequest,
+    signal?: AbortSignal,
+  ): Promise<UnifiedGradeResponse> {
     // Hard pre-spawn payload size cap (defense-in-depth for all engines including SQL)
     const payloadBytes = Buffer.byteLength(JSON.stringify(request), "utf8");
     if (payloadBytes > MAX_GRADE_PAYLOAD_BYTES) {
@@ -267,7 +271,7 @@ export class UnifiedGraderService {
       };
     }
 
-    if (!(await this.slots.acquire())) {
+    if (!(await this.slots.acquire(signal))) {
       return {
         ok: false,
         engine: request.engine,

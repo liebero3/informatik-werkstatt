@@ -3,7 +3,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { OIDE_API_PREFIX } from "@oide/contracts";
 import { checkSqlProfile, type SqlProfile } from "@oide/sql-engine/profile";
 import { executeSqlInLockdown } from "@oide/sql-engine/grader-node";
-import { WorkerSlotQueue } from "../grader/worker-slot-queue.js";
+import { abortOnDisconnect, WorkerSlotQueue } from "../grader/worker-slot-queue.js";
 
 export const MAX_SEED_SQL_BYTES = 64 * 1024; // 64 KiB
 export const MAX_IDE_SQL_BYTES = 32 * 1024; // 32 KiB
@@ -191,7 +191,7 @@ async function handleSqlExecution(
     });
   }
 
-  if (!(await workerSlots.acquire())) {
+  if (!(await workerSlots.acquire(abortOnDisconnect(reply.raw)))) {
     return reply
       .code(503)
       .header("Retry-After", "1")

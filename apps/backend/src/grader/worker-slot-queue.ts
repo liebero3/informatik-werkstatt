@@ -1,3 +1,5 @@
+import type { ServerResponse } from "node:http";
+
 export interface WorkerSlotQueueOptions {
   /** Workers allowed to run at the same time. */
   readonly maxConcurrent: number;
@@ -9,6 +11,16 @@ export interface WorkerSlotQueueOptions {
 
 interface Waiter {
   readonly settle: (acquired: boolean) => void;
+}
+
+/**
+ * Aborts when the client disconnects, so its request can leave the queue. Fastify's
+ * `request.signal` does not fit here: it already aborts once the request body has been read.
+ */
+export function abortOnDisconnect(response: ServerResponse): AbortSignal {
+  const controller = new AbortController();
+  response.once("close", () => controller.abort());
+  return controller.signal;
 }
 
 /**
@@ -43,9 +55,12 @@ export class WorkerSlotQueue {
     return this.maxConcurrent;
   }
 
-  /** Resolves `true` once a slot is held (pair with `release()`), `false` when rejected. */
-  acquire(): Promise<boolean> {
-    if (this.closed) {
+  /**
+   * Resolves `true` once a slot is held (pair with `release()`), `false` when rejected or
+   * when `signal` aborts while waiting.
+   */
+  acquire(signal?: AbortSignal): Promise<boolean> {
+    if (this.closed || signal?.aborted === true) {
       return Promise.resolve(false);
     }
     if (this.activeCount < this.maxConcurrent) {
@@ -59,10 +74,13 @@ export class WorkerSlotQueue {
       const waiter: Waiter = {
         settle: (acquired) => {
           clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
           this.waiters.delete(waiter);
           resolve(acquired);
         },
       };
+      const onAbort = (): void => waiter.settle(false);
+      signal?.addEventListener("abort", onAbort);
       const timer = setTimeout(() => waiter.settle(false), this.maxWaitMs);
       this.waiters.add(waiter);
     });

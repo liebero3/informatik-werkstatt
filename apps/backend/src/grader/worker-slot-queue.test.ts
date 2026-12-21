@@ -47,6 +47,24 @@ describe("WorkerSlotQueue", () => {
     expect(await queue.acquire()).toBe(true);
   });
 
+  it("drops an aborted waiter without affecting the slot or the next waiter", async () => {
+    const queue = new WorkerSlotQueue({ maxConcurrent: 1, maxQueued: 5, maxWaitMs: 60_000 });
+    await queue.acquire();
+    const gone = new AbortController();
+    const waiting = queue.acquire(gone.signal);
+    const next = queue.acquire(new AbortController().signal);
+    gone.abort();
+    expect(await waiting).toBe(false);
+    expect(queue.queued).toBe(1);
+    expect(await queue.acquire(gone.signal)).toBe(false);
+
+    queue.release();
+    expect(await next).toBe(true);
+    expect(queue.active).toBe(1);
+    queue.release();
+    expect(queue.active).toBe(0);
+  });
+
   it("rejects waiting and new callers on close", async () => {
     const queue = new WorkerSlotQueue({ maxConcurrent: 1, maxQueued: 5, maxWaitMs: 60_000 });
     await queue.acquire();
