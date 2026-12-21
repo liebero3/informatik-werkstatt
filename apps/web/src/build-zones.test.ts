@@ -59,6 +59,15 @@ const LOADER_BUDGET = {
 
 const WORKSHOP_CHUNK_MAX_GZIP_BYTES = 250 * 1024;
 
+/**
+ * Error messages from two `@oide/stage` engines. They survive minification, so they reveal
+ * eagerly loaded engine code no matter which chunk name it ends up in.
+ */
+const STAGE_ENGINE_MARKERS = [
+  "Failed to acquire 2D rendering context from canvas.",
+  "GridWorld has no actors defined.",
+] as const;
+
 function extractReferencedAssetPaths(html: string): string[] {
   const matches = [...html.matchAll(/(?:src|href)="\.?\/(assets\/[^"]+)"/g)];
   return [...new Set(matches.map((m) => m[1] ?? "").filter((p) => p.length > 0))];
@@ -276,6 +285,23 @@ describe("apps/web 4-zone Vite 8 build output", () => {
         ref.startsWith("assets/stage-core-"),
         `control.html must not eagerly preload ${ref} (#166)`,
       ).toBe(false);
+    }
+
+    // Name-independent check for #166: the engine code itself must stay out of eager chunks
+    const allJs = readdirSync(ASSETS_DIR)
+      .filter((f) => f.endsWith(".js"))
+      .map((f) => readFileSync(join(ASSETS_DIR, f), "utf8"));
+    for (const marker of STAGE_ENGINE_MARKERS) {
+      expect(
+        allJs.some((content) => content.includes(marker)),
+        `stage engine marker "${marker}" no longer exists in the build; pick a new one`,
+      ).toBe(true);
+      for (const ref of [...ideRefs, ...controlRefs]) {
+        expect(
+          readFileSync(join(DIST_DIR, ref), "utf8").includes(marker),
+          `${ref} is loaded eagerly but contains stage engine code (#166)`,
+        ).toBe(false);
+      }
     }
 
     // Verify control.html transitive graph NEVER pulls the 775 KB struktolab/editor!
