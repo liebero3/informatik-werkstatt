@@ -18,6 +18,7 @@ import {
   WorkspaceSnapshotRestoreRequestSchema,
   WorkspaceSnapshotRestoreResponseSchema,
   WorkspaceSummarySchema,
+  isHiddenTestConventionPath,
   type CreateWorkspaceFileRequest,
   type CreateWorkspaceSnapshotRequest,
   type FileSaveRequest,
@@ -169,17 +170,6 @@ export function validateWorkspaceFilePath(
     path: rawPath,
     name: segments[segments.length - 1]!,
   };
-}
-
-function isHiddenTestConventionPath(filePath: string): boolean {
-  const segments = filePath.toLowerCase().split("/");
-  return segments.some(
-    (s) =>
-      s === "hidden_tests" ||
-      s === "hidden-tests" ||
-      s === ".hidden-tests" ||
-      s === "__hidden_tests__",
-  );
 }
 
 function hasPathHierarchyConflict(

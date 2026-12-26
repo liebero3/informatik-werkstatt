@@ -1,9 +1,10 @@
 import { Type, type Static } from "typebox";
 import type { FastifyInstance } from "fastify";
-import { OIDE_API_PREFIX, type ModuleKind, type Principal } from "@oide/contracts";
+import { OIDE_API_PREFIX, isPythonDataFile, type ModuleKind, type Principal } from "@oide/contracts";
 import type { AutomatonDocument, WordTestCase } from "@oide/edu-modules/automata";
 import type { SqlDatasetSpec } from "@oide/sql-engine/equivalence";
 import type { SqlProfile } from "@oide/sql-engine/profile";
+import { parseGridWorldV1 } from "@oide/stage/core";
 import type { DatabaseManager } from "../db/database-manager.js";
 import {
   MAX_GRADE_PAYLOAD_BYTES,
@@ -279,6 +280,19 @@ function parseHiddenSqlDatasets(raw: unknown): readonly SqlDatasetSpec[] | undef
   return datasets.length > 0 ? datasets : undefined;
 }
 
+/**
+ * Programs can only load grid levels. Other files keep their name, so that `GridWorld.load` can say
+ * what is wrong, but not their content, which could exceed `MAX_GRADE_PAYLOAD_BYTES`.
+ */
+function levelContent(content: string): string {
+  try {
+    parseGridWorldV1(content);
+    return content;
+  } catch {
+    return "";
+  }
+}
+
 function parseHiddenWordTests(raw: unknown): readonly WordTestCase[] | undefined {
   if (!Array.isArray(raw)) {
     return undefined;
@@ -343,6 +357,12 @@ function buildGradeRequest(
       if (studentFile === undefined) {
         return { ok: false, message: "Workspace contains no Python source file to grade." };
       }
+      // SECURITY INVARIANT: only visible files. A program must not be able to open a hidden test.
+      const dataFiles = visibleFiles.filter((f) => isPythonDataFile(f.path));
+      const filesField =
+        dataFiles.length > 0
+          ? { files: Object.fromEntries(dataFiles.map((f) => [f.path, levelContent(f.content_text)])) }
+          : {};
       if (hasServerHiddenSpec) {
         const hiddenAssertions = Array.isArray(hiddenSpec["hiddenAssertions"])
           ? (hiddenSpec["hiddenAssertions"] as PythonHiddenAssertion[])
@@ -370,6 +390,7 @@ function buildGradeRequest(
           request: {
             engine: "python",
             source: studentFile.content_text,
+            ...filesField,
             ...(body.maxSteps !== undefined ? { maxSteps: body.maxSteps } : {}),
             ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
             ...(combinedHidden.length > 0 ? { hiddenAssertions: combinedHidden } : {}),
@@ -381,6 +402,7 @@ function buildGradeRequest(
         request: {
           engine: "python",
           source: studentFile.content_text,
+          ...filesField,
           ...(body.maxSteps !== undefined ? { maxSteps: body.maxSteps } : {}),
           ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
           ...(body.expectedStdout !== undefined

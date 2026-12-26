@@ -876,6 +876,81 @@ describe("4. Red-Team Audit Regression Tests (Exploit Prevention)", () => {
     expect(serialized).not.toContain("ATTACKER_PROBE_DATASET");
   });
 
+  it("lets a Python solution load its visible level file, but never a hidden one", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+    const student = await devLogin(backend, "grid-student", "student");
+    const headers = { host: "ide.school.test", authorization: `Bearer ${student.accessToken}` };
+    const level = JSON.stringify({
+      schema: "oide.gridworld.v1",
+      cols: 2,
+      rows: 1,
+      cells: ["SG"],
+      actors: [{ id: "bot", x: 0, y: 0, dir: "east" }],
+    });
+
+    const gradeProgram = async (levelName: string, dataFiles: Readonly<Record<string, string>> = {}) => {
+      const created = await backend.app.inject({
+        method: "POST",
+        url: "/api/v2/workspaces",
+        headers,
+        payload: {
+          title: "Roboter",
+          moduleKind: "python",
+          files: [
+            {
+              path: "main.py",
+              content: `from werkstatt import GridWorld\nbot = GridWorld.load("${levelName}").robot()\nbot.move()\nprint(bot.is_on_goal())`,
+            },
+            { path: "level.grid.json", content: level },
+          ],
+        },
+      });
+      expect(created.statusCode).toBe(201);
+      const wsId = (created.json() as { id: string }).id;
+      const insertFile = backend.dbManager.getWriteDb().prepare(
+        `INSERT INTO workspace_files (
+           workspace_id, path, name, content_text, content_sha256,
+           size_bytes, is_locked, is_hidden_test, version, sorting_order
+         ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, 1, 99)`,
+      );
+      // The second one lies in a folder for hidden tests, but nobody marked it as hidden.
+      const files = { "geheim.grid.json": level, "hidden_tests/welt.json": level, ...dataFiles };
+      for (const [path, content] of Object.entries(files)) {
+        const isHidden = path === "geheim.grid.json" ? 1 : 0;
+        insertFile.run(Number(wsId), path, path, content, "2".repeat(64), Buffer.byteLength(content, "utf8"), isHidden);
+      }
+      const res = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/workspaces/${wsId}/grade`,
+        headers,
+        payload: {},
+      });
+      expect(res.statusCode).toBe(200);
+      return res.json() as { passed: boolean; stdout?: string; diagnostics?: { message: string }[] };
+    };
+
+    expect(await gradeProgram("level.grid.json")).toMatchObject({ passed: true, stdout: "True\n" });
+    for (const path of ["geheim.grid.json", "hidden_tests/welt.json"]) {
+      const hidden = await gradeProgram(path);
+      expect(hidden.passed).toBe(false);
+      expect(hidden.diagnostics?.[0]?.message).toBe(
+        `Die Datei „${path}“ wurde nicht gefunden. Vorhanden: level.grid.json.`,
+      );
+    }
+
+    // Data files that are no level do not count towards the size limit of a check.
+    const bigFiles = Object.fromEntries(
+      Array.from({ length: 5 }, (_, i) => [`messwerte${i}.json`, JSON.stringify("x".repeat(250_000))]),
+    );
+    expect(await gradeProgram("level.grid.json", bigFiles)).toMatchObject({ passed: true, stdout: "True\n" });
+    expect((await gradeProgram("messwerte0.json", bigFiles)).diagnostics?.[0]?.message).toBe(
+      "Die Datei „messwerte0.json“ enthält keine gültige Gitterwelt. Prüfe Größe, Felder und Startposition des Roboters.",
+    );
+  }, 30_000);
+
   it("[CRITICAL #2] blocks Java Assertions-shadowing bypass against failing hidden tests", async () => {
     const grader = new UnifiedGraderService({ maxConcurrent: 4, defaultTimeoutMs: 4000 });
 

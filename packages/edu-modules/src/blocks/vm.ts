@@ -33,6 +33,9 @@ class BlocksRuntimeLimitError extends Error {
   }
 }
 
+/** Stage and pen a block program starts with. Generated code sets the same values explicitly. */
+export const BLOCKS_TURTLE_START = { width: 600, height: 460, penWidth: 3 } as const;
+
 export type BlockValue = number | string | boolean;
 
 export interface BlocksTraceFrame {
@@ -107,7 +110,8 @@ interface ActiveFiber {
   readonly stack: FiberFrame[];
 }
 
-const DEFAULT_GRID_MAP: GridWorldDocument = {
+/** Level used by grid programs that do not bring their own `gridMap`. */
+export const DEFAULT_GRID_MAP: GridWorldDocument = {
   schema: "oide.gridworld.v1",
   title: "Standard-Gitter",
   cols: 6,
@@ -189,11 +193,11 @@ export class BlocksVm {
 
     if (doc.mode === "turtle") {
       turtle = new TurtleEngine({
-        width: 600,
-        height: 460,
+        width: BLOCKS_TURTLE_START.width,
+        height: BLOCKS_TURTLE_START.height,
         background: OKABE_ITO_PALETTE.WHITE,
         initialColor: OKABE_ITO_PALETTE.BLUE,
-        initialWidth: 3,
+        initialWidth: BLOCKS_TURTLE_START.penWidth,
         onBatch: (pkt) => packets.push(pkt),
       });
       stageSeq = 2; // InitStage + TurtleSpawn

@@ -144,6 +144,7 @@ import type {
 } from "./collab-client.js";
 import {
   applyUpdatedWebProjectFiles,
+  buildPythonDataFiles,
   buildSearchableProjectFiles,
   classifySnapshotListHttpError,
   collabSyncStatusLabelDe,
@@ -3039,6 +3040,14 @@ function IdeApp() {
     );
   }, [activeFile?.id, activeFilePath, activeWorkspace, guestJavaFiles, moduleKind, source, workspaceFiles]);
 
+  const pythonDataFiles: Readonly<Record<string, string>> = useMemo(
+    () =>
+      moduleKind === "python" && activeWorkspace !== null
+        ? buildPythonDataFiles(workspaceFiles)
+        : {},
+    [activeWorkspace, moduleKind, workspaceFiles],
+  );
+
   const handleSelectJavaFile = useCallback(
     (targetPath: string) => {
       if (targetPath === activeFilePath) {
@@ -5293,6 +5302,7 @@ function IdeApp() {
             wordWrap={editorWordWrap}
             tabSize={editorTabSize}
             {...(editorCollabConfig !== undefined ? { collab: editorCollabConfig } : {})}
+            dataFiles={pythonDataFiles}
             onChange={handleContentChange}
             onEditorReady={handleEditorReady}
             {...(ctx.registerSecondarySlot !== undefined
@@ -5367,6 +5377,7 @@ function IdeApp() {
     practiceInspectorTab,
     profile,
     programKey,
+    pythonDataFiles,
     saveEngine,
     source,
     taskInspectorTab,

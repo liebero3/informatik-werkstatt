@@ -11,3 +11,5 @@ export * from "./oide-yaml.js";
 export * from "./native-bridge.js";
 export * from "./embed-protocol.js";
 export * from "./agent.js";
+export * from "./hidden-tests.js";
+export * from "./python-data-files.js";
