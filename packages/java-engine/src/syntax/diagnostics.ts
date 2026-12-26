@@ -87,6 +87,12 @@ export function diagMissingSemicolon(
   });
 }
 
+/** Where and with which whitespace a missing delimiter is inserted by the `J002` quick fix. */
+export interface DelimiterInsertion {
+  readonly offset: number;
+  readonly text: string;
+}
+
 /** `J002`: Missing or unmatched delimiter (`{`, `}`, `(`, `)`, `[`, `]`). */
 export function diagUnmatchedDelimiter(
   uri: FileUri,
@@ -94,19 +100,26 @@ export function diagUnmatchedDelimiter(
   lineIndex: LineIndex,
   expectedDelimiter: string,
   foundText?: string,
+  insertion?: DelimiterInsertion,
 ): Diagnostic {
-  const foundSuffix = foundText ? ` stattdessen wurde \`${foundText}\` gefunden` : "";
+  const foundSuffix = foundText ? `, stattdessen wurde \`${foundText}\` gefunden` : "";
   const quickFixes: QuickFix[] =
-    expectedDelimiter === "}" || expectedDelimiter === ")" || expectedDelimiter === "]"
+    insertion !== undefined
       ? [
           {
-            id: `fix_j002_${span.from}_${expectedDelimiter}`,
+            id: `fix_j002_${insertion.offset}_${expectedDelimiter}`,
             title: `Fehlendes \`${expectedDelimiter}\` einfügen`,
             kind: "quickfix",
             isPreferred: true,
             examAllowed: true,
-            edits: [{ uri, span: { from: span.from, to: span.from }, newText: expectedDelimiter }],
-            cursorAfterOffset: span.from + expectedDelimiter.length,
+            edits: [
+              {
+                uri,
+                span: { from: insertion.offset, to: insertion.offset },
+                newText: insertion.text,
+              },
+            ],
+            cursorAfterOffset: insertion.offset + insertion.text.length,
           },
         ]
       : [];
@@ -118,7 +131,7 @@ export function diagUnmatchedDelimiter(
     span,
     lineIndex,
     headline: `Erwartetes Zeichen \`${expectedDelimiter}\` fehlt.`,
-    message: `Hier wird ein schließendes oder passendes \`${expectedDelimiter}\` erwartet${foundSuffix}.`,
+    message: `Hier wird ein \`${expectedDelimiter}\` erwartet${foundSuffix}.`,
     explanationMarkdown:
       "Öffnende und schließende Klammern (`()`, `{}`, `[]`) müssen in Java immer paarweise und korrekt verschachtelt auftreten.",
     jlsRef: "JLS §3.11",
@@ -251,8 +264,105 @@ export function diagExpectedSyntax(
     uri,
     span,
     lineIndex,
-    headline: `Syntaxfehler: ${expectedDescription} erwartet.`,
-    message: `An dieser Stelle wird ${expectedDescription} erwartet${foundClause}.`,
+    headline: `Syntaxfehler: Java erwartet hier ${expectedDescription}.`,
+    message: `An dieser Stelle erwartet Java ${expectedDescription}${foundClause}.`,
+  });
+}
+
+/** `J110`: An expression like `x + 1;` or `x;` stands where a statement is required. */
+export function diagNotAStatement(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+): Diagnostic {
+  return createSyntaxDiagnostic({
+    code: "J110",
+    phase: "parse",
+    uri,
+    span,
+    lineIndex,
+    headline: "Das ist keine Anweisung.",
+    message:
+      "Hier steht nur ein Ausdruck, mit dessen Wert nichts passiert. Eine Anweisung ist zum Beispiel eine Zuweisung `x = 1;`, ein Methodenaufruf `zeige();` oder `x++;`.",
+    jlsRef: "JLS §14.8",
+  });
+}
+
+/** `J110`: `else (condition) { ... }` without `if`. */
+export function diagElseCondition(
+  uri: FileUri,
+  elseSpan: TextSpan,
+  condition: TextSpan,
+  lineIndex: LineIndex,
+  isParenthesized: boolean,
+): Diagnostic {
+  return createSyntaxDiagnostic({
+    code: "J110",
+    phase: "parse",
+    uri,
+    span: { from: elseSpan.from, to: condition.to },
+    lineIndex,
+    headline: "Nach `else` fehlt `if` vor der Bedingung.",
+    message:
+      "`else` allein hat keine Bedingung, es gilt für alle übrigen Fälle. Schreibe `else if (Bedingung)`, wenn du eine weitere Bedingung prüfen möchtest.",
+    jlsRef: "JLS §14.9",
+    quickFixes: [
+      {
+        id: `fix_j110_else_if_${elseSpan.to}`,
+        title: "Zu `else if` ergänzen",
+        kind: "quickfix",
+        isPreferred: true,
+        examAllowed: true,
+        edits: [
+          { uri, span: { from: elseSpan.to, to: elseSpan.to }, newText: " if" },
+          ...(isParenthesized
+            ? []
+            : [
+                { uri, span: { from: condition.from, to: condition.from }, newText: "(" },
+                { uri, span: { from: condition.to, to: condition.to }, newText: ")" },
+              ]),
+        ],
+        cursorAfterOffset: elseSpan.to + 3,
+      },
+    ],
+  });
+}
+
+/** `J110`: A method or a `public`/`private`/`static` declaration inside a method body. */
+export function diagMisplacedMember(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+): Diagnostic {
+  return createSyntaxDiagnostic({
+    code: "J110",
+    phase: "parse",
+    uri,
+    span,
+    lineIndex,
+    headline: "Diese Deklaration darf nicht innerhalb einer Methode stehen.",
+    message:
+      "Methoden und alles mit `public`, `private` oder `static` gehören direkt in die Klasse. Prüfe, ob die Methode davor mit `}` geschlossen ist.",
+    jlsRef: "JLS §14.4",
+  });
+}
+
+/** `J110`: A closing `)` or `]` without a matching opening bracket. */
+export function diagSurplusBracket(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  bracket: string,
+): Diagnostic {
+  return createSyntaxDiagnostic({
+    code: "J110",
+    phase: "parse",
+    uri,
+    span,
+    lineIndex,
+    headline: `Zu dieser Klammer \`${bracket}\` gibt es keine öffnende Klammer.`,
+    message: `Entferne \`${bracket}\` oder ergänze davor die passende öffnende Klammer.`,
+    jlsRef: "JLS §3.11",
   });
 }
 

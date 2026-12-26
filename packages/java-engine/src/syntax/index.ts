@@ -50,16 +50,21 @@ export {
 
 export {
   createSyntaxDiagnostic,
+  diagElseCondition,
   diagExpectedSyntax,
   diagMaxNestingExceeded,
+  diagMisplacedMember,
   diagMissingSemicolon,
+  diagNotAStatement,
   diagParserStepLimit,
   diagSmartQuote,
+  diagSurplusBracket,
   diagUnexpectedChar,
   diagUnmatchedDelimiter,
   diagUnterminatedChar,
   diagUnterminatedComment,
   diagUnterminatedString,
+  type DelimiterInsertion,
   type SyntaxDiagnosticInput,
 } from "./diagnostics.js";
 

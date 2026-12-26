@@ -402,3 +402,225 @@ describe("PR #11 Reviewer Regression Suite (JLS edge cases)", () => {
     expect(lambdaCount).toBe(3);
   });
 });
+
+describe("Error recovery: one correct message instead of a chain of wrong fixes", () => {
+  function inMethod(...lines: string[]): string {
+    return ["class A {", "    void f(int x, int[] a) {", ...lines.map((l) => `        ${l}`), "    }", "}", ""].join("\n");
+  }
+
+  function parse(src: string) {
+    const res = parseJava(src);
+    expect(reconstructText(res.root)).toBe(src);
+    return res;
+  }
+
+  function codesAndLines(src: string): string[] {
+    return parse(src).diagnostics.map((d) => `${d.code}:${d.lineCol.start.line}`);
+  }
+
+  /**
+   * Applies the only offered fix again and again until no fix is left. The IDE shows a fix
+   * only at a diagnostic it touches, so every fix has to touch its own one.
+   */
+  function applyFixes(src: string): string {
+    let current = src;
+    for (let i = 0; i < 10; i++) {
+      const { diagnostics } = parse(current);
+      for (const d of diagnostics) {
+        for (const fix of d.quickFixes) {
+          expect(fix.edits.some((e) => e.span.from <= d.span.to && e.span.to >= d.span.from)).toBe(true);
+        }
+      }
+      const fixes = diagnostics.flatMap((d) => d.quickFixes);
+      if (fixes.length === 0) return current;
+      expect(fixes).toHaveLength(1);
+      for (const edit of [...fixes[0]!.edits].sort((a, b) => b.span.from - a.span.from)) {
+        current = current.slice(0, edit.span.from) + edit.newText + current.slice(edit.span.to);
+      }
+    }
+    throw new Error(`Fixes do not come to an end:\n${current}`);
+  }
+
+  it("reports only the open quote, not what the literal has swallowed", () => {
+    expect(codesAndLines(inMethod('String s = "Hallo;', "x = 2;"))).toEqual(["J102:3"]);
+    expect(codesAndLines(inMethod('System.out.println("Hallo);', "x = 2;"))).toEqual(["J102:3"]);
+    expect(codesAndLines(inMethod("char c = 'a;", "x = 2;"))).toEqual(["J103:3"]);
+    // Swallowed braces make the structure of the rest unknown
+    expect(codesAndLines(inMethod('if (s.equals("a)) {', "x = 2;", "}", "x = 3;"))).toEqual(["J102:3"]);
+    expect(codesAndLines('class A {\n  void f() { g("a); }\n  void h() { }\n}\n')).toEqual(["J102:2"]);
+    expect(codesAndLines("class A {\n  void f() {\n    g(); /* offen\n  }\n}\n")).toEqual(["J101:3"]);
+    // Typographic quotes only offer their own replacement
+    expect(codesAndLines(inMethod("System.out.println(„Hallo, wie geht es?“);", "x = 2;"))).toEqual(["J019:3", "J019:3"]);
+  });
+
+  it("still reports independent errors on other lines", () => {
+    expect(codesAndLines(inMethod('String s = "Hallo;', "x = 2", "x = 3;"))).toEqual(["J102:3", "J001:4"]);
+  });
+
+  it("reports only the missing } in front of the next method and inserts it on its own line", () => {
+    const src = `public class Main {
+    static void a() {
+        int x = 1; // eins
+{{}}
+    /** Zwei. */
+    static void b() {
+        int y = 2;
+    }
+
+    public static void main(String[] args) {
+        a();
+    }
+}
+`;
+    const broken = src.replace("{{}}", "");
+    const [diag, ...rest] = parse(broken).diagnostics;
+    expect(rest).toEqual([]);
+    expect(diag!.code).toBe("J002");
+    expect(diag!.lineCol.start.line).toBe(3);
+    expect(diag!.message).toBe("Hier wird ein `}` erwartet, stattdessen wurde `static` gefunden.");
+    expect(applyFixes(broken)).toBe(src.replace("{{}}", "    }\n"));
+    const classBody = parse(broken).root.children()[0]!.children().at(-1)!;
+    expect(classBody.children().map((c) => c.kind)).toEqual([
+      SyntaxKind.MethodDecl,
+      SyntaxKind.MethodDecl,
+      SyntaxKind.MethodDecl,
+    ]);
+  });
+
+  it("recognizes methods without modifiers and closes nested blocks one by one", () => {
+    const src = "class A {\n    void a() {\n        if (true) {\n            g();\n\n    int b(int z) {\n        return z;\n    }\n}\n";
+    expect(codesAndLines(src)).toEqual(["J002:4"]);
+    expect(applyFixes(src)).toBe(
+      "class A {\n    void a() {\n        if (true) {\n            g();\n        }\n    }\n\n    int b(int z) {\n        return z;\n    }\n}\n",
+    );
+  });
+
+  it("accepts local records and does not end a method in front of them (JLS 14.3)", () => {
+    for (const mode of ["standard", "compact_source"] as const) {
+      const src = inMethod("record P(int a, int b) {}", "record Q<T>(T a) { int g() { return 1; } }", "x = 1;");
+      expect(parseJava(src, { compilationMode: mode }).diagnostics).toEqual([]);
+    }
+    const src = "class A {\n    void a() {\n        g();\n        record P(int a, int b) {}\n        g();\n\n    void b() {\n    }\n}\n";
+    expect(codesAndLines(src)).toEqual(["J002:5"]);
+    expect(applyFixes(src)).toBe(src.replace("g();\n\n", "g();\n    }\n\n"));
+    // A modifier that is only allowed in a class still makes it a misplaced member
+    expect(codesAndLines(inMethod("private record P(int a) {}", "x = 1;"))).toEqual(["J110:3"]);
+  });
+
+  it("closes a method in front of an abstract method or a constructor without modifiers", () => {
+    for (const member of ["abstract int f();", "A(int y) {\n    }", "A() {\n    }", "A(int y) throws E {\n    }"]) {
+      const src = `abstract class A {\n    void a() {\n        int x = 3;\n\n    ${member}\n}\n`;
+      expect(codesAndLines(src), member).toEqual(["J002:3"]);
+      expect(applyFixes(src), member).toBe(src.replace("3;\n", "3;\n    }\n"));
+    }
+    expect(codesAndLines(inMethod("A(int y) {", "}", "x = 1;"))).toEqual(["J110:3"]);
+    expect(codesAndLines(inMethod("abstract int g();", "x = 1;"))).toEqual(["J110:3"]);
+  });
+
+  it("does not mistake calls for member declarations", () => {
+    expect(codesAndLines(inMethod("x = switch (x) { default: yield g(); };"))).toEqual([]);
+    for (const line of ["retrun g();", "While (x < 3) {", "A(x) {"]) {
+      // At least one `}` is missing, but not in front of the line
+      const src = `class A {\n    void f(int x) {\n        ${line}\n        x = 1;\n    }\n`;
+      const headlines = parse(src).diagnostics.map((d) => d.headline);
+      expect(headlines, line).not.toContain("Diese Deklaration darf nicht innerhalb einer Methode stehen.");
+      expect(codesAndLines(src), line).not.toContain("J002:2");
+    }
+  });
+
+  it("closes the block of an if in front of its else", () => {
+    const lines = ["if (x > 1) {", "    x = 2;", "else if (x < 1) {", "    x = 3;", "} else {", "    x = 4;", "}"];
+    const src = inMethod(...lines);
+    expect(codesAndLines(src)).toEqual(["J002:4"]);
+    expect(applyFixes(src)).toBe(inMethod(...lines.slice(0, 2), "}", ...lines.slice(2)));
+
+    expect(applyFixes(inMethod("if (x > 1) { x = 2; else { x = 3; }"))).toBe(
+      inMethod("if (x > 1) { x = 2; } else { x = 3; }"),
+    );
+    // The inner `else` belongs to the inner `if`
+    expect(applyFixes(inMethod("if (x > 1) {", "    if (x > 2) x = 2; else x = 3;", "else {", "    x = 4;", "}"))).toBe(
+      inMethod("if (x > 1) {", "    if (x > 2) x = 2; else x = 3;", "}", "else {", "    x = 4;", "}"),
+    );
+  });
+
+  it("closes open bodies at the end of the file on their own, indented lines", () => {
+    expect(applyFixes("class A {\n\tvoid f() {\n\t\tg();\n")).toBe("class A {\n\tvoid f() {\n\t\tg();\n\t}\n}\n");
+    expect(applyFixes("class A {\n    void f() {\n    }")).toBe("class A {\n    void f() {\n    }\n}");
+  });
+
+  it("explains a method inside a method when no } is missing", () => {
+    const src = inMethod("static int g(int a) {", "    return a;", "}", "x = g(1);");
+    const { diagnostics } = parse(src);
+    expect(diagnostics.map((d) => d.headline)).toEqual([
+      "Diese Deklaration darf nicht innerhalb einer Methode stehen.",
+    ]);
+    expect(diagnostics[0]!.quickFixes).toEqual([]);
+    expect(codesAndLines(inMethod("private int y = 1;", "y = 2;"))).toEqual(["J110:3"]);
+  });
+
+  it("reports a missing { or a surplus } once", () => {
+    expect(codesAndLines("class A {\n  void a()\n    int x = 1;\n    x = 2;\n  }\n  void b() {\n  }\n}\n")).toEqual(["J002:2"]);
+    expect(codesAndLines("class A\n  void a() {\n  }\n  void b() {\n  }\n}\n")).toEqual(["J002:1"]);
+    expect(codesAndLines("class A {\n  void a() {\n  }\n  }\n  void b() {\n    g();\n  }\n}\n")).toEqual(["J110:5"]);
+  });
+
+  it("offers `else if` for a condition behind else", () => {
+    const src = inMethod("if (x > 1) { x = 2; } else (x < 1) { x = 3; } else { x = 4; }");
+    const { diagnostics } = parse(src);
+    expect(diagnostics.map((d) => d.headline)).toEqual(["Nach `else` fehlt `if` vor der Bedingung."]);
+    expect(applyFixes(src)).toBe(src.replace("else (", "else if ("));
+    expect(applyFixes(inMethod("if (x > 1) x = 2; else x < 1 { x = 3; }"))).toBe(
+      inMethod("if (x > 1) x = 2; else if (x < 1) { x = 3; }"),
+    );
+    expect(applyFixes(inMethod("if (x > 1) x = 2;", "else (x < 1)", "    x = 3;"))).toBe(
+      inMethod("if (x > 1) x = 2;", "else if (x < 1)", "    x = 3;"),
+    );
+  });
+
+  it("rejects expressions that are no statements (JLS 14.8)", () => {
+    for (const stmt of ["x + 1;", "x;", "(x < 2);", "3;", "a[0 = 1];", "System.out.println;", 'System.out.println "a");']) {
+      const { diagnostics } = parse(inMethod(stmt, "x = 2;"));
+      expect(diagnostics.map((d) => d.headline), stmt).toEqual(["Das ist keine Anweisung."]);
+      expect(diagnostics[0]!.quickFixes, stmt).toEqual([]);
+    }
+    expect(
+      codesAndLines(inMethod("x++; --x; x += 1; f(1, a); new A(); o.new B(); super.g(); a[x = 1] = 2; a[a[0]]++;")),
+    ).toEqual([]);
+  });
+
+  it("inserts missing ) and ] at the end of the line they belong to", () => {
+    const call = inMethod("System.out.println(x // Ausgabe", "x = 4;");
+    const [diag, ...rest] = parse(call).diagnostics;
+    expect(rest).toEqual([]);
+    expect(diag!.lineCol.start).toMatchObject({ line: 3, column: 29 });
+    expect(diag!.message).toBe("Hier wird ein `)` erwartet.");
+    expect(applyFixes(call)).toBe(inMethod("System.out.println(x); // Ausgabe", "x = 4;"));
+
+    expect(applyFixes(inMethod("while (x > 2 {", "    x--;", "}"))).toBe(
+      inMethod("while (x > 2) {", "    x--;", "}"),
+    );
+    expect(applyFixes(inMethod("while (x > 2", "{", "    x--;", "}"))).toBe(
+      inMethod("while (x > 2)", "{", "    x--;", "}"),
+    );
+    expect(applyFixes(inMethod("int y = a[0", "x = 4;"))).toBe(inMethod("int y = a[0];", "x = 4;"));
+    expect(applyFixes(inMethod("a[0 = 1;"))).toBe(inMethod("a[0] = 1;"));
+    expect(applyFixes(inMethod("g(;"))).toBe(inMethod("g();"));
+    expect(applyFixes("class A {\n    void f( {\n    }\n}\n")).toBe("class A {\n    void f() {\n    }\n}\n");
+  });
+
+  it("does not offer a semicolon in front of a surplus )", () => {
+    const { diagnostics } = parse(inMethod('System.out.println("a"));', "x = 2;"));
+    expect(diagnostics.map((d) => d.headline)).toEqual([
+      "Zu dieser Klammer `)` gibt es keine öffnende Klammer.",
+    ]);
+  });
+
+  it("words the messages in correct German", () => {
+    expect(parse(inMethod("for(int i=0;i<3;i++{ }")).diagnostics.map((d) => d.message)).toEqual([
+      "Hier wird ein `)` erwartet, stattdessen wurde `{` gefunden.",
+    ]);
+    expect(parse(inMethod("x = ;")).diagnostics.map((d) => d.message)).toEqual([
+      "An dieser Stelle erwartet Java einen Ausdruck, gefunden wurde jedoch `;`.",
+    ]);
+  });
+});
