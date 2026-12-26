@@ -171,6 +171,8 @@ describe("Hexagonal LMS Docks (LTI 1.3 Advantage & Isolated LTI 1.1 Compat)", ()
     const courseId = Number.parseInt(fragment.get("course")!, 10);
     const assignmentId = Number.parseInt(fragment.get("assignment")!, 10);
     expect(fragment.get("slug")).toBe("q1-db/instahub-u1");
+    // The web shell only follows `next`; without it every launch ends on the start page.
+    expect(fragment.get("next")).toBe("/app/kurs/lti%2Fif-q1-gk1/q1-db%2Finstahub-u1");
 
     const exchangeRes = await backend.app.inject({
       method: "POST",
@@ -258,7 +260,7 @@ describe("Hexagonal LMS Docks (LTI 1.3 Advantage & Isolated LTI 1.1 Compat)", ()
       lis_person_name_full: "Clara ContentDev",
       roles: "ContentDeveloper,TeachingAssistant",
       context_id: "legacy-ctx-1",
-      context_label: "IF-Q2",
+      context_label: "Aufgabe",
       context_title: "Informatik Q2",
       resource_link_id: "legacy-rl-42",
       resource_link_title: "Automaten Aufgabe 1",
@@ -326,6 +328,8 @@ describe("Hexagonal LMS Docks (LTI 1.3 Advantage & Isolated LTI 1.1 Compat)", ()
 
     // 4. Verify strict role separation: ContentDeveloper/TeachingAssistant -> global 'student', course-local 'tutor'!
     const fragment = new URLSearchParams(location.split("#")[1]!);
+    // The course slug contains "aufgabe", which must not be mistaken for a path separator.
+    expect(fragment.get("next")).toBe("/app/kurs/lti%2Faufgabe/q2-automata%2Fdea-u1");
     const exchangeRes = await backend.app.inject({
       method: "POST",
       url: "/api/v2/auth/exchange",
@@ -538,6 +542,9 @@ describe("Hexagonal LMS Docks (LTI 1.3 Advantage & Isolated LTI 1.1 Compat)", ()
       payload: new URLSearchParams({ id_token: trustedToken, state: sTrusted.state }).toString(),
     });
     expect(trustedLaunch.statusCode).toBe(303);
+    // A launch without an assignment has no target page.
+    const trustedFragment = new URLSearchParams(String(trustedLaunch.headers.location).split("#")[1]!);
+    expect(trustedFragment.get("next")).toBeNull();
 
     const userIds = backend.dbManager.read((db) => {
       return db

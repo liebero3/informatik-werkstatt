@@ -58,6 +58,13 @@ describe("ide-router — pure zero-dep URL parser & formatter", () => {
     );
     expect(parseIdeRoute(formatted)).toEqual(route);
 
+    // Used by LTI launches: a course slug may itself contain the segment "aufgabe".
+    expect(parseIdeRoute("/app/kurs/lti%2Faufgabe/q2-automata%2Fdea-u1")).toEqual({
+      kind: "assignment",
+      courseSlug: "lti/aufgabe",
+      assignmentSlug: "q2-automata/dea-u1",
+    });
+
     // Also supports explicit /aufgabe/ separator and ?course=...&task=... cockpit links
     expect(
       parseIdeRoute("/app/kurs/2026-27/q1-q2-informatik/aufgabe/q1-lds/b2-queue"),
