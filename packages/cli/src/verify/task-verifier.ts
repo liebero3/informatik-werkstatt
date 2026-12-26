@@ -15,7 +15,14 @@ import {
   type OideCourseYamlV1,
   type OideTaskYamlV1,
 } from "@oide/contracts/oide-yaml";
-import { gradeSqlEquivalence } from "@oide/sql-engine";
+import type { SqlDatasetSpec } from "@oide/sql-engine";
+import {
+  checkSqlSeed,
+  checkTaskContents,
+  type TaskMisconception,
+  type TaskSourceFile,
+  type TaskTestTier,
+} from "./solution-checks.js";
 import { parseYamlSubset } from "./yaml-parser.js";
 
 const SECRET_LEAK_RE = /\b(?:oidea2|oides|oideb)_[A-Za-z0-9_-]{8,}\b/;
@@ -45,6 +52,9 @@ export interface CourseVerifyResult {
   readonly taskResults: readonly TaskVerifyResult[];
   readonly diagnostics: readonly VerifyDiagnostic[];
 }
+
+/** Existing seed files of the databases declared in `oide-course.yaml`, keyed by database slug. */
+type CourseDatabases = ReadonlyMap<string, readonly string[]>;
 
 export type PathVerifyResult = TaskVerifyResult | CourseVerifyResult;
 
@@ -266,81 +276,96 @@ function scanDirectoryHygiene(dirPath: string): VerifyDiagnostic[] {
   return diagnostics;
 }
 
-function findFirstSqlFile(dirPath: string, realBase: string): string | null {
-  const dummyDiags: VerifyDiagnostic[] = [];
-  const files = collectFilesRecursive(dirPath, realBase, dummyDiags).filter((f) =>
-    f.toLowerCase().endsWith(".sql"),
-  );
-  files.sort();
-  return files[0] ?? null;
+/**
+ * Checks containment, existence and type of a path declared in a manifest. Returns the absolute
+ * path only when it is usable.
+ */
+function checkDeclaredPath(
+  baseAbsDir: string,
+  relPath: string,
+  field: string,
+  expected: "file" | "directory",
+  diagnostics: VerifyDiagnostic[],
+  missingCode = "DECLARED_PATH_MISSING",
+): string | undefined {
+  const check = resolveContainedPath(baseAbsDir, relPath);
+  if (!check.ok) {
+    diagnostics.push({
+      severity: "error",
+      code: "PATH_TRAVERSAL_FORBIDDEN",
+      message: check.reason,
+      filePath: relPath,
+    });
+    return undefined;
+  }
+  const stats = statSync(check.absPath, { throwIfNoEntry: false });
+  if (expected === "file" ? stats?.isFile() : stats?.isDirectory()) {
+    return check.absPath;
+  }
+  diagnostics.push({
+    severity: "error",
+    code: missingCode,
+    message:
+      stats === undefined
+        ? `Declared ${field} '${relPath}' does not exist.`
+        : `Declared ${field} '${relPath}' is not a ${expected}.`,
+    filePath: relPath,
+  });
+  return undefined;
 }
 
-function runInProcessSqlVerification(
-  dirPath: string,
+/** Reads all text files below `dir`; escaping symlinks are reported by the hygiene scan. */
+function readSourceFiles(taskDir: string, dir: string): TaskSourceFile[] {
+  const realBase = realpathSync(taskDir);
+  const realDir = realpathSync(dir);
+  const toPosix = (from: string, to: string): string =>
+    path.relative(from, to).split(path.sep).join("/");
+  return collectFilesRecursive(realDir, realBase, [])
+    .sort()
+    .map((file) => ({
+      path: toPosix(realBase, file),
+      name: toPosix(realDir, file),
+      content: readFileSync(file, "utf8"),
+    }));
+}
+
+/** Seeds a task is graded against: the course database (or the task's own seed) plus tier seeds. */
+function collectSqlDatasets(
+  taskDir: string,
   manifest: OideTaskYamlV1,
-): VerifyDiagnostic[] {
-  if (manifest.module !== "sql" || manifest.files.solutionDir === undefined) {
-    return [];
-  }
-
-  const solutionCheck = resolveContainedPath(dirPath, manifest.files.solutionDir);
-  if (!solutionCheck.ok || !existsSync(solutionCheck.absPath)) {
-    return [];
-  }
-
-  const realBase = realpathSync(dirPath);
-  const solutionSqlPath = findFirstSqlFile(solutionCheck.absPath, realBase);
-  if (solutionSqlPath === null) {
-    return [];
-  }
-
-  const seedCandidates: string[] = [
-    path.join(dirPath, "seed.sql"),
-    path.join(dirPath, "db", "seed.sql"),
-  ];
-  for (const tier of manifest.testing?.tiers ?? []) {
-    const tierCheck = resolveContainedPath(dirPath, tier.dir);
-    if (tierCheck.ok) {
-      seedCandidates.push(path.join(tierCheck.absPath, "seed.sql"));
-    }
-  }
-  const seedPath = seedCandidates.find(
-    (p) => existsSync(p) && statSync(p).isFile(),
+  tierDirs: readonly string[],
+  courseDatabases: CourseDatabases | undefined,
+): readonly SqlDatasetSpec[] | undefined {
+  const databaseSlug = manifest.runtime?.sql?.databaseSlug;
+  const isFile = (p: string): boolean => statSync(p, { throwIfNoEntry: false })?.isFile() === true;
+  const courseSeeds =
+    databaseSlug !== undefined ? (courseDatabases?.get(databaseSlug) ?? []) : [];
+  const ownSeed = [path.join(taskDir, "seed.sql"), path.join(taskDir, "db", "seed.sql")].find(isFile);
+  const seedPaths = new Set(
+    [
+      ...(courseSeeds.length > 0 ? courseSeeds : ownSeed !== undefined ? [ownSeed] : []),
+      ...tierDirs.map((dir) => path.join(dir, "seed.sql")).filter(isFile),
+    ].map((p) => realpathSync(p)),
   );
-  const seedSql = seedPath !== undefined ? readFileSync(seedPath, "utf8") : "";
-  const solutionSql = readFileSync(solutionSqlPath, "utf8");
-
-  const report = gradeSqlEquivalence({
-    referenceSql: solutionSql,
-    studentSql: solutionSql,
-    datasets: [{ name: "default", seedSql }],
-    filePath: path.relative(realBase, solutionSqlPath),
-  });
-
-  if (!report.passed) {
-    const detail =
-      report.datasets[0]?.messageDe ??
-      report.diagnostics[0]?.messageDe ??
-      "SQL verification failed";
-    return [
-      {
-        severity: "error",
-        code: "SQL_SOLUTION_VERIFICATION_FAILED",
-        message: `In-process SQL solution verification failed: ${detail}`,
-        filePath: path.relative(realBase, solutionSqlPath),
-      },
-    ];
+  if (seedPaths.size === 0) {
+    // Without a declared database the solution has to bring its own tables.
+    return databaseSlug === undefined ? [{ name: "default", seedSql: "" }] : undefined;
   }
-
-  return [];
+  return [...seedPaths].map((p) => ({
+    name: path.relative(realpathSync(taskDir), p),
+    seedSql: readFileSync(p, "utf8"),
+  }));
 }
 
 /**
  * Verifies a single atomic task directory (`oide.yaml`), checking schema,
- * safety invariants, strict path containment, secret hygiene, balanced lock
- * markers, and in-process SQL.
+ * safety invariants, existence and containment of all declared paths, secret hygiene,
+ * balanced lock markers, and by opening and running the solution.
  */
-export function verifyTaskDir(dirPath: string): TaskVerifyResult {
+export function verifyTaskDir(
+  dirPath: string,
+  courseDatabases?: CourseDatabases,
+): TaskVerifyResult {
   const absDir = path.resolve(dirPath);
   const diagnostics: VerifyDiagnostic[] = [];
 
@@ -396,67 +421,131 @@ export function verifyTaskDir(dirPath: string): TaskVerifyResult {
     });
   }
 
-  // Strict path containment checks on ALL referenced task paths.
-  const starterCheck = resolveContainedPath(absDir, manifest.files.starterDir);
-  if (!starterCheck.ok) {
-    diagnostics.push({
-      severity: "error",
-      code: "PATH_TRAVERSAL_FORBIDDEN",
-      message: starterCheck.reason,
-      filePath: manifest.files.starterDir,
-    });
-  } else if (!existsSync(starterCheck.absPath)) {
-    diagnostics.push({
-      severity: "error",
-      code: "STARTER_DIR_MISSING",
-      message: `Declared starterDir '${manifest.files.starterDir}' does not exist.`,
-      filePath: manifest.files.starterDir,
-    });
+  // Every path the manifest declares must exist inside the task directory.
+  const { files, testing, exam } = manifest;
+  const starterAbs = checkDeclaredPath(
+    absDir,
+    files.starterDir,
+    "starterDir",
+    "directory",
+    diagnostics,
+    "STARTER_DIR_MISSING",
+  );
+  const solutionAbs =
+    files.solutionDir !== undefined
+      ? checkDeclaredPath(
+          absDir,
+          files.solutionDir,
+          "solutionDir",
+          "directory",
+          diagnostics,
+          "SOLUTION_DIR_MISSING",
+        )
+      : undefined;
+  if (files.statement !== undefined) {
+    checkDeclaredPath(absDir, files.statement, "statement", "file", diagnostics);
   }
-
-  if (manifest.files.solutionDir !== undefined) {
-    const solCheck = resolveContainedPath(absDir, manifest.files.solutionDir);
-    if (!solCheck.ok) {
+  const variantBAbs =
+    exam?.variantBDir !== undefined
+      ? checkDeclaredPath(absDir, exam.variantBDir, "variantBDir", "directory", diagnostics)
+      : undefined;
+  const tiers: (Omit<TaskTestTier, "files"> & { readonly absDir: string })[] = [];
+  for (const tier of testing?.tiers ?? []) {
+    const field = `directory of test tier '${tier.name}'`;
+    const tierAbs = checkDeclaredPath(absDir, tier.dir, field, "directory", diagnostics);
+    if (tierAbs !== undefined) {
+      const { name, dir, visibleToStudents } = tier;
+      tiers.push({ name, dir, visibleToStudents, absDir: tierAbs });
+    }
+  }
+  const misconceptions: (TaskMisconception & { readonly absDir: string })[] = [];
+  for (const check of testing?.misconceptionChecks ?? []) {
+    const checkAbs = checkDeclaredPath(
+      absDir,
+      check.dir,
+      "misconceptionChecks dir",
+      "directory",
+      diagnostics,
+    );
+    if (checkAbs !== undefined) {
+      misconceptions.push({ ...check, absDir: checkAbs, files: readSourceFiles(absDir, checkAbs) });
+    }
+    if (!testing?.tiers.some((t) => t.name === check.mustFailTier)) {
       diagnostics.push({
         severity: "error",
-        code: "PATH_TRAVERSAL_FORBIDDEN",
-        message: solCheck.reason,
-        filePath: manifest.files.solutionDir,
-      });
-    } else if (!existsSync(solCheck.absPath)) {
-      diagnostics.push({
-        severity: "error",
-        code: "SOLUTION_DIR_MISSING",
-        message: `Declared solutionDir '${manifest.files.solutionDir}' does not exist.`,
-        filePath: manifest.files.solutionDir,
+        code: "UNKNOWN_TEST_TIER",
+        message: `mustFailTier '${check.mustFailTier}' is not a declared test tier.`,
+        filePath: path.basename(manifestPath),
       });
     }
   }
-
-  const extraOptionalPaths: Array<string | undefined> = [
-    manifest.files.statement,
-    manifest.exam?.variantBDir,
-    ...(manifest.testing?.tiers.map((t) => t.dir) ?? []),
-    ...(manifest.testing?.misconceptionChecks?.map((m) => m.dir) ?? []),
-  ];
-  for (const relPath of extraOptionalPaths) {
-    if (relPath === undefined) continue;
-    const check = resolveContainedPath(absDir, relPath);
-    if (!check.ok) {
-      diagnostics.push({
-        severity: "error",
-        code: "PATH_TRAVERSAL_FORBIDDEN",
-        message: check.reason,
-        filePath: relPath,
-      });
-    }
+  const databaseSlug = manifest.runtime?.sql?.databaseSlug;
+  // Slugs with a namespace point to databases outside the course.
+  if (
+    courseDatabases !== undefined &&
+    databaseSlug !== undefined &&
+    !databaseSlug.includes("/") &&
+    !courseDatabases.has(databaseSlug)
+  ) {
+    diagnostics.push({
+      severity: "error",
+      code: "UNKNOWN_DATABASE",
+      message: `databaseSlug '${databaseSlug}' is not declared in the course databases.`,
+      filePath: path.basename(manifestPath),
+    });
   }
 
   // Hygiene checks: hardcoded secrets, symlink containment & balanced lock markers.
   diagnostics.push(...scanDirectoryHygiene(absDir));
 
-  // In-process SQL verification when module === "sql".
-  diagnostics.push(...runInProcessSqlVerification(absDir, manifest));
+  // Open the starter and solution documents and run the solution.
+  // Wrong solutions may live in a subdirectory of the correct one without being part of it.
+  const readWork = (dir: string): TaskSourceFile[] => {
+    const nested = new Set(
+      misconceptions
+        .filter((m) => m.absDir !== dir && isWithinBase(dir, m.absDir))
+        .flatMap((m) => m.files.map((f) => f.path)),
+    );
+    return readSourceFiles(absDir, dir).filter((f) => !nested.has(f.path));
+  };
+  const starter = starterAbs !== undefined ? readWork(starterAbs) : undefined;
+  const solution = solutionAbs !== undefined ? readWork(solutionAbs) : undefined;
+  const variantB = variantBAbs !== undefined ? readSourceFiles(absDir, variantBAbs) : [];
+  const workPaths = new Set(
+    [
+      ...(starter ?? []),
+      ...(solution ?? []),
+      ...variantB,
+      ...misconceptions.flatMap((m) => m.files),
+    ].map((f) => f.path),
+  );
+  try {
+    diagnostics.push(
+      ...checkTaskContents({
+        manifest,
+        starter,
+        solution,
+        tiers: tiers.map((tier) => ({
+          ...tier,
+          // A tier may be the task directory itself.
+          files: readSourceFiles(absDir, tier.absDir).filter((f) => !workPaths.has(f.path)),
+        })),
+        misconceptions,
+        sqlDatasets: collectSqlDatasets(
+          absDir,
+          manifest,
+          tiers.map((tier) => tier.absDir),
+          courseDatabases,
+        ),
+      }),
+    );
+  } catch (err: unknown) {
+    diagnostics.push({
+      severity: "error",
+      code: "SOLUTION_CHECK_CRASHED",
+      message: `Solution check aborted: ${err instanceof Error ? err.message : String(err)}`,
+    });
+  }
 
   const hasError = diagnostics.some((d) => d.severity === "error");
   return {
@@ -536,20 +625,33 @@ export function verifyCourseDir(dirPath: string): CourseVerifyResult {
 
   const course = parsed;
 
-  // Strict path containment on course database seed paths.
+  const courseDatabases = new Map<string, readonly string[]>();
   for (const dbSpec of course.databases ?? []) {
-    for (const seedRel of [dbSpec.sqlSeed, dbSpec.checkSqlSeed]) {
+    const seeds: string[] = [];
+    for (const field of ["sqlSeed", "checkSqlSeed"] as const) {
+      const seedRel = dbSpec[field];
       if (seedRel === undefined) continue;
-      const check = resolveContainedPath(absDir, seedRel);
-      if (!check.ok) {
+      const seedAbs = checkDeclaredPath(
+        absDir,
+        seedRel,
+        `${field} of database '${dbSpec.slug}'`,
+        "file",
+        diagnostics,
+      );
+      if (seedAbs === undefined) continue;
+      const problem = checkSqlSeed(readFileSync(seedAbs, "utf8"));
+      if (problem !== undefined) {
         diagnostics.push({
           severity: "error",
-          code: "PATH_TRAVERSAL_FORBIDDEN",
-          message: check.reason,
+          code: "SQL_SEED_INVALID",
+          message: problem,
           filePath: seedRel,
         });
+        continue;
       }
+      seeds.push(seedAbs);
     }
+    courseDatabases.set(dbSpec.slug, seeds);
   }
 
   const taskSlugByPath = new Map<string, string>();
@@ -567,7 +669,7 @@ export function verifyCourseDir(dirPath: string): CourseVerifyResult {
         continue;
       }
 
-      const res = verifyTaskDir(taskCheck.absPath);
+      const res = verifyTaskDir(taskCheck.absPath, courseDatabases);
       taskResults.push(res);
       if (res.manifest !== undefined) {
         taskSlugByPath.set(entry.path, res.manifest.slug);
@@ -581,6 +683,20 @@ export function verifyCourseDir(dirPath: string): CourseVerifyResult {
               : entry.path,
         });
       }
+    }
+  }
+
+  // Slugs of unreadable tasks are unknown, so references can only be judged once all tasks loaded.
+  const courseSlugs = new Set(taskSlugByPath.values());
+  const allTasksLoaded = taskResults.every((r) => r.manifest !== undefined);
+  for (const { continueFromSlug } of course.blocks.flatMap((b) => b.tasks)) {
+    if (continueFromSlug !== undefined && allTasksLoaded && !courseSlugs.has(continueFromSlug)) {
+      diagnostics.push({
+        severity: "error",
+        code: "CONTINUE_FROM_UNKNOWN",
+        message: `continueFromSlug '${continueFromSlug}' does not match any task of this course.`,
+        filePath: path.basename(manifestPath),
+      });
     }
   }
 

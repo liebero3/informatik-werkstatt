@@ -144,20 +144,16 @@ export async function runCli(
   if (command === "verify") {
     const target = rest[0] ?? ".";
     const result = verifyPath(target);
-    if (result.ok) {
-      process.stdout.write(
-        `[oide verify] PASSED (${result.kind}): ${result.dirPath}\n`,
-      );
-      return 0;
-    }
-    process.stderr.write(
-      `[oide verify] FAILED (${result.kind}): ${result.dirPath}\n`,
+    const out = result.ok ? process.stdout : process.stderr;
+    out.write(
+      `[oide verify] ${result.ok ? "PASSED" : "FAILED"} (${result.kind}): ${result.dirPath}\n`,
     );
     for (const d of result.diagnostics) {
       const loc = d.filePath !== undefined ? ` (${d.filePath})` : "";
-      process.stderr.write(`  - [${d.code}]${loc}: ${d.message}\n`);
+      const label = d.severity === "warning" ? "warning: " : "";
+      out.write(`  - ${label}[${d.code}]${loc}: ${d.message}\n`);
     }
-    return 1;
+    return result.ok ? 0 : 1;
   }
 
   if (command === "sync") {

@@ -1,0 +1,423 @@
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { gradeSqlEquivalence } from "@oide/sql-engine";
+import { verifyCourseDir, verifyTaskDir, type VerifyDiagnostic } from "./task-verifier.js";
+
+const CURRICULUM_DIR = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "../../../../curriculum",
+);
+
+const BLOCKS = "kl6-blocks/buntes-sechseck";
+const PYTHON = "diff9-python/turtle-bluete";
+const JAVA = "q1-java/b2-queue-drucker";
+const SQL = "q1-sql/instahub-top-user";
+const AUTOMATA = "q2-automata/gerade-einsen";
+
+function codes(diagnostics: readonly VerifyDiagnostic[], severity = "error"): string[] {
+  return diagnostics.filter((d) => d.severity === severity).map((d) => d.code);
+}
+
+// Compiling the Java task takes a while on a busy machine.
+const SLOW = { timeout: 30_000 };
+
+describe("oide verify on damaged copies of the sample curriculum", SLOW, () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(path.join(os.tmpdir(), "oide-verify-damaged-"));
+    cpSync(CURRICULUM_DIR, dir, { recursive: true });
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  function write(relPath: string, content: string): void {
+    const full = path.join(dir, relPath);
+    mkdirSync(path.dirname(full), { recursive: true });
+    writeFileSync(full, content, "utf8");
+  }
+  function edit(relPath: string, from: string, to: string): void {
+    const source = readFileSync(path.join(dir, relPath), "utf8");
+    expect(source).toContain(from);
+    write(relPath, source.replace(from, to));
+  }
+  function remove(relPath: string): void {
+    rmSync(path.join(dir, relPath), { recursive: true });
+  }
+  function withoutJavaTests(): void {
+    edit(`${JAVA}/oide.yaml`, "testing:", "x-testing:");
+    edit(`${JAVA}/oide.yaml`, "    mainClass: DruckerWarteschlange\n", "");
+  }
+  const verifyTask = (task: string) => verifyTaskDir(path.join(dir, task));
+
+  it("accepts the untouched copy and only says that the automaton was not run", () => {
+    const result = verifyCourseDir(dir);
+    expect(result.ok).toBe(true);
+    expect(result.diagnostics).toMatchObject([
+      {
+        severity: "warning",
+        code: "SOLUTION_NOT_EXECUTED",
+        filePath: `${AUTOMATA}/solution/automaton.json`,
+      },
+    ]);
+  });
+
+  it("reports missing statement, test directory and course seed", () => {
+    remove(`${BLOCKS}/aufgabe.md`);
+    remove(`${JAVA}/tests`);
+    edit("oide-course.yaml", "seed.sql", "sed.sql");
+    const missing = verifyCourseDir(dir).diagnostics.filter(
+      (d) => d.code === "DECLARED_PATH_MISSING",
+    );
+    expect(missing.map((d) => d.filePath)).toEqual([
+      "./q1-sql/instahub-top-user/sed.sql",
+      `${BLOCKS}/aufgabe.md`,
+      `${JAVA}/tests`,
+    ]);
+  });
+
+  it("rejects a file where a directory is expected and vice versa", () => {
+    edit(`${JAVA}/oide.yaml`, "./aufgabe.md", "./tests");
+    edit(`${JAVA}/oide.yaml`, "starterDir: ./starter", "starterDir: ./aufgabe.md");
+    expect(codes(verifyTask(JAVA).diagnostics)).toEqual([
+      "STARTER_DIR_MISSING",
+      "DECLARED_PATH_MISSING",
+    ]);
+  });
+
+  it("reports unknown continueFromSlug, database and test tier references", () => {
+    edit("oide-course.yaml", "continueFromSlug: kl6-blocks/", "continueFromSlug: kl6-block/");
+    edit(`${SQL}/oide.yaml`, "databaseSlug: instahub", "databaseSlug: instahubb");
+    edit(
+      `${JAVA}/oide.yaml`,
+      "hints:",
+      "  misconceptionChecks:\n    - dir: ./starter\n      mustFailTier: publik\nhints:",
+    );
+    expect(codes(verifyCourseDir(dir).diagnostics)).toEqual([
+      "UNKNOWN_TEST_TIER",
+      "UNKNOWN_DATABASE",
+      "CONTINUE_FROM_UNKNOWN",
+    ]);
+  });
+
+  it("reports a course seed that cannot be loaded", () => {
+    write("broken.sql", "CREATE TABEL users (id INTEGER);");
+    edit("oide-course.yaml", "./q1-sql/instahub-top-user/seed.sql", "./broken.sql");
+    expect(codes(verifyCourseDir(dir).diagnostics)).toContain("SQL_SEED_INVALID");
+  });
+
+  it("reports unreadable blocks programs with file and position", () => {
+    write(`${BLOCKS}/starter/program.blocks.json`, "{kaputt");
+    edit(`${BLOCKS}/solution/program.blocks.json`, "turtle_forward", "turtle_forwrd");
+    const { ok, diagnostics } = verifyTask(BLOCKS);
+    expect(ok).toBe(false);
+    expect(diagnostics).toMatchObject([
+      { code: "STARTER_DOCUMENT_INVALID", filePath: "starter/program.blocks.json" },
+      {
+        code: "SOLUTION_DOCUMENT_INVALID",
+        filePath: "solution/program.blocks.json",
+        message: expect.stringContaining("$.fibers[0].blocks[2].body[0].kind"),
+      },
+    ]);
+  });
+
+  it("requires the blocks solution to finish and to respect maxBlocks", () => {
+    edit(`${BLOCKS}/oide.yaml`, "maxBlocks: 12", "maxBlocks: 5");
+    edit(`${BLOCKS}/solution/program.blocks.json`, '"value": 6 }', '"value": 100000 }');
+    const { diagnostics } = verifyTask(BLOCKS);
+    expect(codes(diagnostics)).toEqual(["MAX_BLOCKS_EXCEEDED", "SOLUTION_RUN_FAILED"]);
+    expect(diagnostics[0]?.message).toContain("6 blocks");
+  });
+
+  it("runs the JUnit tests against the Java solution", () => {
+    const solution = `${JAVA}/solution/DruckerWarteschlange.java`;
+    edit(solution, "this.auftraege.dequeue();", "");
+    expect(codes(verifyTask(JAVA).diagnostics)).toContain("SOLUTION_TESTS_FAILED");
+
+    edit(solution, "return dokument;", "return 7;");
+    expect(verifyTask(JAVA).diagnostics).toMatchObject([
+      { code: "SOLUTION_COMPILE_ERROR", filePath: "solution/DruckerWarteschlange.java" },
+    ]);
+  });
+
+  it("reports a test tier without tests", () => {
+    write(`${JAVA}/tests/DruckerWarteschlangeTest.java`, "public class LeererTest {}\n");
+    expect(codes(verifyTask(JAVA).diagnostics)).toEqual(["TESTS_MISSING"]);
+  });
+
+  it("completes a partial Java solution with the untouched starter classes", () => {
+    write(`${JAVA}/starter/Helfer.java`, "public class Helfer { static int eins() { return 1; } }\n");
+    edit(
+      `${JAVA}/solution/DruckerWarteschlange.java`,
+      "this.anzahl + 1;",
+      "this.anzahl + Helfer.eins();",
+    );
+    expect(verifyTask(JAVA).diagnostics).toEqual([]);
+  });
+
+  it("replaces starter files by solution files of the same name", () => {
+    withoutJavaTests();
+    remove(`${JAVA}/starter`);
+    remove(`${JAVA}/solution`);
+    const compact = (body: string) => `void main() {\n  ${body}\n}\n`;
+    const classSource = 'public class Main { void main() { System.out.println("hi"); } }\n';
+
+    write(`${JAVA}/starter/Main.java`, compact("// TODO"));
+    write(`${JAVA}/solution/Main.java`, compact('System.out.println("hi");'));
+    expect(verifyTask(JAVA).diagnostics).toEqual([]);
+
+    // The implicitly declared class is named after its file.
+    edit(`${JAVA}/oide.yaml`, "libraries:", "mainClass: Main\n    libraries:");
+    expect(verifyTask(JAVA).diagnostics).toEqual([]);
+    edit(`${JAVA}/oide.yaml`, "mainClass: Main", "mainClass: Haupt");
+    expect(codes(verifyTask(JAVA).diagnostics)).toEqual(["ENTRY_FILE_MISSING"]);
+    edit(`${JAVA}/oide.yaml`, "    mainClass: Haupt\n", "");
+
+    write(`${JAVA}/solution/Main.java`, classSource);
+    expect(verifyTask(JAVA).diagnostics).toEqual([]);
+
+    // A compact starter declares no type, so a solution under another name cannot depend on it.
+    remove(`${JAVA}/solution/Main.java`);
+    write(`${JAVA}/solution/Loesung.java`, compact('System.out.println("hi");'));
+    expect(verifyTask(JAVA).diagnostics).toEqual([]);
+
+    write(`${JAVA}/solution/Loesung.java`, compact("int[] a = new int[1]; a[2] = 1;"));
+    expect(codes(verifyTask(JAVA).diagnostics)).toEqual(["SOLUTION_RUN_FAILED"]);
+  });
+
+  it("requires misconception solutions to fail their test tier", () => {
+    const source = readFileSync(path.join(dir, JAVA, "solution/DruckerWarteschlange.java"), "utf8");
+    const wrong = `${JAVA}/falsch/DruckerWarteschlange.java`;
+    edit(
+      `${JAVA}/oide.yaml`,
+      "hints:",
+      "  misconceptionChecks:\n    - dir: ./falsch\n      mustFailTier: public\nhints:",
+    );
+
+    write(wrong, source.replace("this.auftraege.dequeue();", ""));
+    expect(verifyTask(JAVA).diagnostics).toEqual([]);
+
+    // A tier that covers the whole task directory must not pick up the wrong solution.
+    edit(`${JAVA}/oide.yaml`, "dir: ./tests", "dir: .");
+    expect(verifyTask(JAVA).diagnostics).toEqual([]);
+
+    write(wrong, source);
+    expect(verifyTask(JAVA).diagnostics).toMatchObject([
+      { severity: "error", code: "MISCONCEPTION_NOT_DETECTED", filePath: "./falsch" },
+    ]);
+
+    write(wrong, "public class DruckerWarteschlange {");
+    const broken = verifyTask(JAVA);
+    expect(broken.ok).toBe(true);
+    expect(codes(broken.diagnostics, "warning")).toEqual(["TESTS_NOT_EXECUTED"]);
+  });
+
+  it("accepts a copy of visible tests in the project, but not of hidden ones", () => {
+    const test = readFileSync(path.join(dir, JAVA, "tests/DruckerWarteschlangeTest.java"), "utf8");
+    const copy = `${JAVA}/starter/DruckerWarteschlangeTest.java`;
+    write(copy, test);
+    write(`${JAVA}/solution/DruckerWarteschlangeTest.java`, test);
+    expect(verifyTask(JAVA).diagnostics).toEqual([]);
+
+    // The copied tests must not count for another tier.
+    remove(`${JAVA}/solution/DruckerWarteschlangeTest.java`);
+    write(`${JAVA}/geheim/LeererTest.java`, "public class LeererTest {}\n");
+    const hiddenTier =
+      "    - name: hidden\n      dir: ./geheim\n      visibleToStudents: false\n      weight: 0\n";
+    edit(`${JAVA}/oide.yaml`, "hints:", `${hiddenTier}hints:`);
+    expect(codes(verifyTask(JAVA).diagnostics)).toEqual(["TESTS_MISSING"]);
+    edit(`${JAVA}/oide.yaml`, hiddenTier, "");
+
+    write(copy, test.replace("Drei Auftraege", "3 Auftraege"));
+    expect(verifyTask(JAVA).diagnostics).toMatchObject([
+      { code: "TEST_CLASS_CONFLICT", filePath: "starter/DruckerWarteschlangeTest.java" },
+    ]);
+
+    write(copy, test);
+    edit(`${JAVA}/oide.yaml`, "visibleToStudents: true", "visibleToStudents: false");
+    expect(verifyTask(JAVA).diagnostics).toMatchObject([
+      { code: "TEST_CLASS_CONFLICT", message: expect.stringContaining("Hidden tests") },
+    ]);
+  });
+
+  it("allows misconception solutions inside the solution directory", () => {
+    const source = readFileSync(path.join(dir, JAVA, "solution/DruckerWarteschlange.java"), "utf8");
+    edit(
+      `${JAVA}/oide.yaml`,
+      "hints:",
+      "  misconceptionChecks:\n    - dir: ./solution/falsch\n      mustFailTier: public\nhints:",
+    );
+    write(
+      `${JAVA}/solution/falsch/DruckerWarteschlange.java`,
+      source.replace("this.auftraege.dequeue();", ""),
+    );
+    expect(verifyTask(JAVA).diagnostics).toEqual([]);
+  });
+
+  it("names the missing database when JUnit tests need one", () => {
+    edit(
+      `${JAVA}/solution/DruckerWarteschlange.java`,
+      "this.anzahl + 1;",
+      'this.anzahl + new DatabaseConnector("", 0, "", "", "").getErrorMessage().length();',
+    );
+    const [first] = verifyTask(JAVA).diagnostics;
+    expect(first).toMatchObject({
+      code: "SOLUTION_TESTS_FAILED",
+      message: expect.stringContaining("without a database connection"),
+    });
+  });
+
+  it("keeps the exam variant B out of the test tiers", () => {
+    const source = readFileSync(path.join(dir, JAVA, "solution/DruckerWarteschlange.java"), "utf8");
+    write(`${JAVA}/variante-b/DruckerWarteschlange.java`, source);
+    edit(`${JAVA}/oide.yaml`, "dir: ./tests", "dir: .");
+    edit(`${JAVA}/oide.yaml`, "embed:\n  publish: true\n", "");
+    edit(`${JAVA}/oide.yaml`, "visibility: embed_public", "visibility: department");
+    edit(
+      `${JAVA}/oide.yaml`,
+      "hints:",
+      "exam:\n  mode: test\n  durationMinutes: 45\n  variantBDir: ./variante-b\nhints:",
+    );
+    expect(verifyTask(JAVA).diagnostics).toEqual([]);
+  });
+
+  it("runs a Java main program when there are no tests", () => {
+    withoutJavaTests();
+    const main = `${JAVA}/solution/Main.java`;
+    const program = (body: string) =>
+      `public class Main { public static void main(String[] args) { ${body} } }\n`;
+
+    expect(codes(verifyTask(JAVA).diagnostics, "warning")).toEqual(["SOLUTION_NOT_EXECUTED"]);
+
+    write(main, program("GridRobot r = new GridRobot(); while (r.isFrontClear()) { r.move(); }"));
+    expect(verifyTask(JAVA).diagnostics).toEqual([]);
+
+    write(main, program("int[] a = new int[1]; a[2] = 1;"));
+    expect(codes(verifyTask(JAVA).diagnostics)).toEqual(["SOLUTION_RUN_FAILED"]);
+
+    write(main, program("Scanner s = new Scanner(System.in); System.out.println(s.nextLine());"));
+    const waiting = verifyTask(JAVA);
+    expect(waiting.ok).toBe(true);
+    expect(codes(waiting.diagnostics, "warning")).toEqual(["SOLUTION_NOT_EXECUTED"]);
+  });
+
+  it("parses and runs the Python solution", () => {
+    const solution = `${PYTHON}/solution/main.py`;
+    write(solution, "def (\n");
+    expect(codes(verifyTask(PYTHON).diagnostics)).toEqual(["SOLUTION_COMPILE_ERROR"]);
+
+    write(solution, "print(1)\nprint(1 // 0)\n");
+    expect(verifyTask(PYTHON).diagnostics).toMatchObject([
+      { code: "SOLUTION_RUN_FAILED", message: expect.stringContaining("Line 2") },
+    ]);
+
+    write(solution, 'name = input("Name? ")\nprint(name)\n');
+    const waiting = verifyTask(PYTHON);
+    expect(waiting.ok).toBe(true);
+    expect(codes(waiting.diagnostics, "warning")).toEqual(["SOLUTION_NOT_EXECUTED"]);
+
+    remove(solution);
+    write(`${PYTHON}/solution/loesung.py`, "print(1)\n");
+    expect(codes(verifyTask(PYTHON).diagnostics)).toEqual(["ENTRY_FILE_MISSING"]);
+  });
+
+  it("reports unreadable and formally invalid automata", () => {
+    const solution = `${AUTOMATA}/solution/automaton.json`;
+    edit(solution, '"to": "q1"', '"to": "q9"');
+    expect(codes(verifyTask(AUTOMATA).diagnostics)).toEqual(["SOLUTION_DOCUMENT_INVALID"]);
+    write(solution, "{");
+    expect(codes(verifyTask(AUTOMATA).diagnostics)).toEqual(["SOLUTION_DOCUMENT_INVALID"]);
+  });
+
+  it("does not pass an incomplete automaton without a hint", () => {
+    cpSync(
+      path.join(dir, AUTOMATA, "starter/automaton.json"),
+      path.join(dir, AUTOMATA, "solution/automaton.json"),
+    );
+    const { diagnostics } = verifyTask(AUTOMATA);
+    expect(codes(diagnostics, "warning")).toEqual([
+      "SOLUTION_DOCUMENT_WARNING",
+      "SOLUTION_DOCUMENT_WARNING",
+      "SOLUTION_DOCUMENT_WARNING",
+      "SOLUTION_NOT_EXECUTED",
+    ]);
+    expect(diagnostics[0]?.message).toContain("q0");
+  });
+
+  it("checks every SQL solution file and uses the course database", () => {
+    // The task has no seed of its own, so only the course knows the database.
+    cpSync(path.join(dir, SQL, "seed.sql"), path.join(dir, "seed.sql"));
+    remove(`${SQL}/seed.sql`);
+    const sqlDiagnostics = () =>
+      verifyCourseDir(dir).diagnostics.filter((d) => d.filePath?.startsWith(SQL));
+    edit("oide-course.yaml", "./q1-sql/instahub-top-user/seed.sql", "./seed.sql");
+    expect(sqlDiagnostics()).toEqual([]);
+    expect(codes(verifyTask(SQL).diagnostics, "warning")).toEqual(["SOLUTION_NOT_EXECUTED"]);
+
+    write(`${SQL}/solution/z-variante.sql`, "SELECT nope FROM users;\n");
+    write(`${SQL}/solution/z-leer.sql`, "-- TODO\n");
+    expect(
+      verifyCourseDir(dir)
+        .diagnostics.filter((d) => d.code === "SQL_SOLUTION_VERIFICATION_FAILED")
+        .map((d) => path.basename(d.filePath ?? "")),
+    ).toEqual(["z-leer.sql", "z-variante.sql"]);
+
+    // Files are alternatives, not parts of one script; the message has to say so.
+    remove(`${SQL}/solution/z-leer.sql`);
+    write(`${SQL}/solution/z-variante.sql`, "SELECT * FROM other_file;\n");
+    expect(sqlDiagnostics()).toMatchObject([
+      { message: expect.stringContaining("complete solution on its own") },
+    ]);
+  });
+
+  it("reports a solution directory without matching files", () => {
+    remove(`${BLOCKS}/solution/program.blocks.json`);
+    write(`${BLOCKS}/solution/loesung.txt`, "siehe Tafel\n");
+    expect(codes(verifyTask(BLOCKS).diagnostics)).toEqual(["SOLUTION_FILES_MISSING"]);
+  });
+});
+
+describe("sample curriculum content", SLOW, () => {
+  const read = (relPath: string) => readFileSync(path.join(CURRICULUM_DIR, relPath), "utf8");
+
+  it("has a statement for every task and does not give the solution away", () => {
+    const { taskResults } = verifyCourseDir(CURRICULUM_DIR);
+    expect(taskResults.map((r) => r.manifest?.files.statement)).toEqual(
+      Array.from({ length: 5 }, () => "./aufgabe.md"),
+    );
+    expect(read(`${BLOCKS}/starter/program.blocks.json`)).not.toMatch(/"value": 60\b/);
+    expect(read(`${AUTOMATA}/starter/automaton.json`)).not.toMatch(/"isAccepting": true/);
+  });
+
+  it("uses SQL data on which sorting by the wrong column or direction is noticed", () => {
+    // `ORDER BY post_count DESC` alone still passes: SQLite reads `users` through the unique
+    // username index, so ties happen to come out alphabetically.
+    // Only an order-sensitive comparison notices any of this. The grader compares without order by
+    // default, and `oide.yaml` has no field to request it, so the task itself is not that strict yet.
+    const solution = read(`${SQL}/solution/query.sql`);
+    const passes = (orderBy: string): boolean =>
+      gradeSqlEquivalence({
+        referenceSql: solution,
+        studentSql: solution.replace(/ORDER BY[^;]*/, orderBy),
+        datasets: [{ name: "seed", seedSql: read(`${SQL}/seed.sql`) }],
+        orderSensitive: true,
+      }).passed;
+
+    expect(passes("ORDER BY post_count DESC, u.username ASC")).toBe(true);
+    for (const wrong of [
+      "",
+      "ORDER BY post_count DESC, u.username DESC",
+      "ORDER BY post_count ASC, u.username ASC",
+      "ORDER BY u.id",
+      "ORDER BY u.id DESC",
+      "ORDER BY u.username",
+      "ORDER BY u.username DESC",
+    ]) {
+      expect(passes(wrong), wrong).toBe(false);
+    }
+  });
+});
