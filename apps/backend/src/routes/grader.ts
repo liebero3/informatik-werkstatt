@@ -4,6 +4,16 @@ import { OIDE_API_PREFIX, type ModuleKind, type Principal } from "@oide/contract
 import type { AutomatonDocument, WordTestCase } from "@oide/edu-modules/automata";
 import type { SqlDatasetSpec } from "@oide/sql-engine/equivalence";
 import type { SqlProfile } from "@oide/sql-engine/profile";
+import {
+  fileModeOf,
+  keepsStoredProtectedFiles,
+  pathsCollide,
+  readFileOwner,
+  readStarterFiles,
+  storedPathOf,
+  type WorkspaceSyncState,
+} from "../courses/assignment-files.js";
+import { getAssignment } from "../courses/assignment-store.js";
 import type { DatabaseManager } from "../db/database-manager.js";
 import {
   MAX_GRADE_PAYLOAD_BYTES,
@@ -121,14 +131,13 @@ const GradeWorkspaceBodySchema = Type.Object(
 );
 type GradeWorkspaceBody = Static<typeof GradeWorkspaceBodySchema>;
 
-interface WorkspaceGradeAuthRow {
+interface WorkspaceGradeAuthRow extends WorkspaceSyncState {
   id: number;
   owner_id: number;
   owner_school_id: number;
   course_id: number | null;
   kind: ModuleKind;
-  is_readonly: number;
-  exam_attempt_id: number | null;
+  assignment_id: number | null;
   exam_attempt_state: string | null;
   exam_state: string | null;
   exam_check_allowed: number | null;
@@ -137,6 +146,7 @@ interface WorkspaceGradeAuthRow {
 interface WorkspaceGradeFileRow {
   path: string;
   content_text: string;
+  is_locked: number;
   is_hidden_test: number;
 }
 
@@ -216,91 +226,157 @@ function resolveGradeAccess(
   return { allowed: false, isStaff: false };
 }
 
+/**
+ * Files "Prüfen" works with. Protected files come from the assignment, not from the workspace; own
+ * files that pose as one of them are left out. Exams and submitted work are graded with the
+ * files they were written with.
+ */
+function loadGradeFiles(
+  dbManager: DatabaseManager,
+  ws: WorkspaceGradeAuthRow,
+): readonly WorkspaceGradeFileRow[] {
+  return dbManager.read((db) => {
+    const rows = db
+      .prepare(
+        `SELECT path, content_text, is_locked, is_hidden_test
+           FROM workspace_files
+          WHERE workspace_id = ?
+          ORDER BY sorting_order ASC, id ASC`,
+      )
+      .all(ws.id) as unknown as WorkspaceGradeFileRow[];
+    const assignment =
+      ws.assignment_id !== null ? getAssignment(db, ws.assignment_id) : undefined;
+    if (
+      assignment === undefined ||
+      keepsStoredProtectedFiles(readFileOwner(assignment), ws)
+    ) {
+      return rows;
+    }
+    const protectedFiles = readStarterFiles(assignment)
+      .filter((file) => fileModeOf(file) !== "editable")
+      .map((file) => ({
+        path: storedPathOf(file),
+        content_text: file.content,
+        is_locked: 1,
+        is_hidden_test: fileModeOf(file) === "hidden" ? 1 : 0,
+      }));
+    if (protectedFiles.length === 0) {
+      return rows;
+    }
+    return [
+      ...rows.filter(
+        (row) =>
+          row.is_locked === 0 &&
+          row.is_hidden_test === 0 &&
+          !protectedFiles.some((file) => pathsCollide(file.path, row.path)),
+      ),
+      ...protectedFiles,
+    ];
+  });
+}
+
+/** The program to grade. Read-only files are material, unless there is nothing else. */
 function pickStudentFile(
   visibleFiles: readonly WorkspaceGradeFileRow[],
   preferredPath: string | undefined,
   extensions: readonly string[],
 ): WorkspaceGradeFileRow | undefined {
+  const ownFiles = visibleFiles.filter((f) => f.is_locked === 0);
+  const candidates = ownFiles.length > 0 ? ownFiles : visibleFiles;
   if (preferredPath !== undefined) {
-    const exact = visibleFiles.find((f) => f.path === preferredPath);
+    const exact = candidates.find((f) => f.path === preferredPath);
     if (exact !== undefined) {
       return exact;
     }
   }
   for (const ext of extensions) {
-    const match = visibleFiles.find((f) => f.path.toLowerCase().endsWith(ext));
+    const match = candidates.find((f) => f.path.toLowerCase().endsWith(ext));
     if (match !== undefined) {
       return match;
     }
   }
-  return visibleFiles[0];
+  return candidates[0];
 }
 
-function tryParseHiddenJson(
-  hiddenFiles: readonly WorkspaceGradeFileRow[],
-): Record<string, unknown> | null {
-  for (const f of hiddenFiles) {
-    if (!f.path.toLowerCase().endsWith(".json")) {
-      continue;
-    }
-    try {
-      const parsed: unknown = JSON.parse(f.content_text);
-      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
+/** Settings from all hidden `.json` tests of an assignment. */
+class HiddenSpec {
+  private readonly parts: readonly Record<string, unknown>[];
+
+  constructor(hiddenFiles: readonly WorkspaceGradeFileRow[]) {
+    this.parts = hiddenFiles.flatMap((f) => {
+      if (!f.path.toLowerCase().endsWith(".json")) {
+        return [];
       }
-    } catch {
-      // Ignore non-JSON hidden files
-    }
+      try {
+        const parsed: unknown = JSON.parse(f.content_text);
+        return isRecord(parsed) ? [parsed] : [];
+      } catch {
+        return [];
+      }
+    });
   }
-  return null;
+
+  /** First value of this type; a second file cannot contradict it. */
+  find<T>(key: string, isType: (value: unknown) => value is T): T | undefined {
+    return this.parts.map((part) => part[key]).find(isType);
+  }
+
+  /** Every value of this type, one per file. */
+  findAll<T>(key: string, isType: (value: unknown) => value is T): readonly T[] {
+    return this.parts.map((part) => part[key]).filter(isType);
+  }
+
+  /** List entries of all files. */
+  list(key: string): readonly Record<string, unknown>[] {
+    return this.parts.flatMap((part) => {
+      const value = part[key];
+      return Array.isArray(value) ? value.filter(isRecord) : [];
+    });
+  }
+
+  /** A file that is itself a document of this schema. */
+  document(schema: string): Record<string, unknown> | undefined {
+    return this.parts.find((part) => part["schema"] === schema);
+  }
 }
 
-function parseHiddenSqlDatasets(raw: unknown): readonly SqlDatasetSpec[] | undefined {
-  if (!Array.isArray(raw)) {
-    return undefined;
-  }
-  const datasets: SqlDatasetSpec[] = [];
-  for (const item of raw) {
-    if (
-      item !== null &&
-      typeof item === "object" &&
-      typeof (item as { name?: unknown }).name === "string" &&
-      typeof (item as { seedSql?: unknown }).seedSql === "string"
-    ) {
-      // SECURITY INVARIANT: EVERY dataset from an `is_hidden_test = 1` file
-      // is forcibly marked `hidden: true` so table/column/row names can NEVER leak.
-      datasets.push({
-        name: (item as { name: string }).name,
-        seedSql: (item as { seedSql: string }).seedSql,
-        hidden: true,
-      });
-    }
-  }
-  return datasets.length > 0 ? datasets : undefined;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function parseHiddenWordTests(raw: unknown): readonly WordTestCase[] | undefined {
-  if (!Array.isArray(raw)) {
-    return undefined;
+function isString(value: unknown): value is string {
+  return typeof value === "string";
+}
+
+function isBoolean(value: unknown): value is boolean {
+  return typeof value === "boolean";
+}
+
+/** Replaces the map in the program, which learners could have made easier. */
+function withGridMap(documentJson: string, gridMap: Record<string, unknown>): string {
+  try {
+    const parsed: unknown = JSON.parse(documentJson);
+    return isRecord(parsed) ? JSON.stringify({ ...parsed, gridMap }) : documentJson;
+  } catch {
+    return documentJson;
   }
-  const tests: WordTestCase[] = [];
-  for (const item of raw) {
-    if (
-      item !== null &&
-      typeof item === "object" &&
-      typeof (item as { word?: unknown }).word === "string" &&
-      typeof (item as { expected?: unknown }).expected === "boolean"
-    ) {
-      // SECURITY INVARIANT: EVERY word test from an `is_hidden_test = 1` file
-      // is forcibly marked `hidden: true`.
-      tests.push({
-        word: (item as { word: string }).word,
-        expected: (item as { expected: boolean }).expected,
-        hidden: true,
-      });
-    }
-  }
-  return tests.length > 0 ? tests : undefined;
+}
+
+/**
+ * SECURITY INVARIANT: EVERY dataset from an `is_hidden_test = 1` file is forcibly marked
+ * `hidden: true` so table/column/row names can NEVER leak.
+ */
+function readHiddenSqlDatasets(spec: HiddenSpec): readonly SqlDatasetSpec[] {
+  return spec.list("datasets").flatMap(({ name, seedSql }) =>
+    isString(name) && isString(seedSql) ? [{ name, seedSql, hidden: true }] : [],
+  );
+}
+
+/** SECURITY INVARIANT: EVERY word test from a hidden file is forcibly marked `hidden: true`. */
+function readHiddenWordTests(spec: HiddenSpec): readonly WordTestCase[] {
+  return spec.list("wordTests").flatMap(({ word, expected }) =>
+    isString(word) && isBoolean(expected) ? [{ word, expected, hidden: true }] : [],
+  );
 }
 
 function buildGradeRequest(
@@ -310,10 +386,10 @@ function buildGradeRequest(
 ): { readonly ok: true; readonly request: UnifiedGradeRequest } | { readonly ok: false; readonly message: string } {
   const visibleFiles = files.filter((f) => f.is_hidden_test === 0);
   const hiddenFiles = files.filter((f) => f.is_hidden_test === 1);
-  const hiddenSpec = tryParseHiddenJson(hiddenFiles);
-  // When a server-side hidden spec exists, client grading spec overrides are strictly ignored
+  const hiddenSpec = new HiddenSpec(hiddenFiles);
+  // When server-side hidden tests exist, client grading spec overrides are strictly ignored
   // so students can NEVER substitute or probe hidden reference solutions / datasets.
-  const hasServerHiddenSpec = hiddenSpec !== null;
+  const hasServerHiddenSpec = hiddenFiles.length > 0;
 
   switch (engine) {
     case "java": {
@@ -323,6 +399,7 @@ function buildGradeRequest(
           path: f.path,
           content: f.content_text,
           hidden: f.is_hidden_test === 1,
+          locked: f.is_locked === 1,
         }));
       if (javaFiles.length === 0) {
         return { ok: false, message: "Workspace contains no .java files to grade." };
@@ -344,26 +421,16 @@ function buildGradeRequest(
         return { ok: false, message: "Workspace contains no Python source file to grade." };
       }
       if (hasServerHiddenSpec) {
-        const hiddenAssertions = Array.isArray(hiddenSpec["hiddenAssertions"])
-          ? (hiddenSpec["hiddenAssertions"] as PythonHiddenAssertion[])
-          : undefined;
-        const serverExpectedStdout =
-          typeof hiddenSpec["expectedStdout"] === "string"
-            ? hiddenSpec["expectedStdout"]
-            : undefined;
-        const serverTurtleAssertions =
-          hiddenSpec["turtleAssertions"] !== null &&
-          typeof hiddenSpec["turtleAssertions"] === "object"
-            ? (hiddenSpec["turtleAssertions"] as TurtleAssertions)
-            : undefined;
         const combinedHidden: PythonHiddenAssertion[] = [
-          ...(hiddenAssertions ?? []),
-          ...(serverExpectedStdout !== undefined
-            ? [{ expectedStdout: serverExpectedStdout }]
-            : []),
-          ...(serverTurtleAssertions !== undefined
-            ? [{ turtleAssertions: serverTurtleAssertions }]
-            : []),
+          ...(hiddenSpec.list("hiddenAssertions") as readonly PythonHiddenAssertion[]),
+          ...hiddenSpec
+            .findAll("expectedStdout", isString)
+            .map((expectedStdout) => ({ expectedStdout })),
+          ...hiddenSpec
+            .findAll("turtleAssertions", isRecord)
+            .map((turtleAssertions) => ({
+              turtleAssertions: turtleAssertions as TurtleAssertions,
+            })),
         ];
         return {
           ok: true,
@@ -405,28 +472,22 @@ function buildGradeRequest(
         return { ok: false, message: "Workspace contains no Blocks JSON file to grade." };
       }
       if (hasServerHiddenSpec) {
-        const serverExpectedStdout =
-          typeof hiddenSpec["expectedStdout"] === "string"
-            ? hiddenSpec["expectedStdout"]
-            : undefined;
-        const serverTurtle =
-          hiddenSpec["turtleAssertions"] !== null &&
-          typeof hiddenSpec["turtleAssertions"] === "object"
-            ? (hiddenSpec["turtleAssertions"] as TurtleAssertions)
-            : undefined;
-        const serverGridGoal =
-          typeof hiddenSpec["gridGoalRequired"] === "boolean"
-            ? hiddenSpec["gridGoalRequired"]
-            : undefined;
-        const serverForbidCollisions =
-          typeof hiddenSpec["forbidCollisions"] === "boolean"
-            ? hiddenSpec["forbidCollisions"]
-            : undefined;
+        const serverExpectedStdout = hiddenSpec.find("expectedStdout", isString);
+        const serverTurtle = hiddenSpec.find("turtleAssertions", isRecord) as
+          | TurtleAssertions
+          | undefined;
+        const serverGridGoal = hiddenSpec.find("gridGoalRequired", isBoolean);
+        const serverForbidCollisions = hiddenSpec.find("forbidCollisions", isBoolean);
+        const serverGridMap = hiddenSpec.find("gridMap", isRecord);
         return {
           ok: true,
           request: {
             engine: "blocks",
-            document: studentFile.content_text,
+            hiddenExpectations: true,
+            document:
+              serverGridMap !== undefined
+                ? withGridMap(studentFile.content_text, serverGridMap)
+                : studentFile.content_text,
             ...(body.maxSteps !== undefined ? { maxSteps: body.maxSteps } : {}),
             ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
             ...(serverExpectedStdout !== undefined
@@ -473,18 +534,19 @@ function buildGradeRequest(
       }
       if (hasServerHiddenSpec) {
         // Server-side hidden spec takes strict precedence; client overrides ignored!
-        const serverRefDoc =
-          hiddenSpec["schema"] === "oide.automata.v1"
-            ? (hiddenSpec as unknown as AutomatonDocument)
-            : (hiddenSpec["referenceDoc"] as AutomatonDocument | string | undefined);
-        const serverWordTests = parseHiddenWordTests(hiddenSpec["wordTests"]);
+        const serverRefDoc = (hiddenSpec.document("oide.automata.v1") ??
+          hiddenSpec.find("referenceDoc", isRecord) ??
+          hiddenSpec.find("referenceDoc", isString)) as AutomatonDocument | string | undefined;
+        const serverWordTests = readHiddenWordTests(hiddenSpec);
         return {
           ok: true,
           request: {
             engine: "automata",
             studentDoc: studentFile.content_text,
-            ...(serverRefDoc !== undefined ? { referenceDoc: serverRefDoc } : {}),
-            ...(serverWordTests !== undefined ? { wordTests: serverWordTests } : {}),
+            ...(serverRefDoc !== undefined
+              ? { referenceDoc: serverRefDoc, hiddenReference: true }
+              : {}),
+            ...(serverWordTests.length > 0 ? { wordTests: serverWordTests } : {}),
             ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
           },
         };
@@ -513,22 +575,19 @@ function buildGradeRequest(
       if (hasServerHiddenSpec) {
         // Server-side hidden spec takes strict precedence; client NEVER overrides
         // referenceSql/datasets/seedSql or mixes client datasets with server referenceSql!
-        const serverRefSql =
-          typeof hiddenSpec["referenceSql"] === "string"
-            ? hiddenSpec["referenceSql"]
-            : undefined;
-        const serverDatasets = parseHiddenSqlDatasets(hiddenSpec["datasets"]);
-        const serverSeedSql =
-          typeof hiddenSpec["seedSql"] === "string" ? hiddenSpec["seedSql"] : undefined;
-        const serverOrderSensitive =
-          typeof hiddenSpec["orderSensitive"] === "boolean"
-            ? hiddenSpec["orderSensitive"]
-            : undefined;
-        const serverProfile: SqlProfile | undefined =
-          hiddenSpec["profile"] === "abitur-nrw" ||
-          hiddenSpec["profile"] === "sqlite-standard"
-            ? hiddenSpec["profile"]
-            : undefined;
+        const serverRefSql = hiddenSpec.find("referenceSql", isString);
+        const serverSeedSql = hiddenSpec.find("seedSql", isString);
+        const listedDatasets = readHiddenSqlDatasets(hiddenSpec);
+        const serverDatasets: readonly SqlDatasetSpec[] =
+          listedDatasets.length === 0 && serverSeedSql !== undefined
+            ? [{ name: "seedSql", seedSql: serverSeedSql, hidden: true }]
+            : listedDatasets;
+        const serverOrderSensitive = hiddenSpec.find("orderSensitive", isBoolean);
+        const serverProfile = hiddenSpec.find(
+          "profile",
+          (value): value is SqlProfile =>
+            value === "abitur-nrw" || value === "sqlite-standard",
+        );
 
         return {
           ok: true,
@@ -536,8 +595,10 @@ function buildGradeRequest(
             engine: "sql",
             studentSql: studentFile.content_text,
             ...(serverRefSql !== undefined ? { referenceSql: serverRefSql } : {}),
-            ...(serverDatasets !== undefined ? { datasets: serverDatasets } : {}),
-            ...(serverSeedSql !== undefined ? { seedSql: serverSeedSql } : {}),
+            ...(serverDatasets.length > 0 ? { datasets: serverDatasets } : {}),
+            ...(serverSeedSql !== undefined
+              ? { seedSql: serverSeedSql, hiddenSeed: true }
+              : {}),
             ...(serverOrderSensitive !== undefined
               ? { orderSensitive: serverOrderSensitive }
               : {}),
@@ -616,12 +677,15 @@ export function registerGraderRoutes(
         return db
           .prepare(
             `SELECT w.id, w.owner_id, u.school_id AS owner_school_id, w.course_id, w.kind,
-                    w.is_readonly, w.exam_attempt_id,
+                    w.is_readonly, w.exam_attempt_id, w.assignment_id, w.created_at,
+                    COALESCE(cm.role, u.school_role) = 'student' AS is_learner,
                     ea.state AS exam_attempt_state,
                     e.state AS exam_state,
                     e.check_allowed AS exam_check_allowed
                FROM workspaces w
                JOIN users u ON u.id = w.owner_id
+               LEFT JOIN course_memberships cm
+                      ON cm.course_id = w.course_id AND cm.user_id = w.owner_id
                LEFT JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
                LEFT JOIN exams e ON e.id = ea.exam_id
               WHERE w.id = ?`,
@@ -682,18 +746,9 @@ export function registerGraderRoutes(
         });
       }
 
-      // Load ALL workspace files server-side, INCLUDING `is_hidden_test = 1` files!
+      // ALL files server-side, INCLUDING hidden tests!
       // Hidden test contents & details NEVER leave the server unredacted.
-      const files = dbManager.read((db) => {
-        return db
-          .prepare(
-            `SELECT path, content_text, is_hidden_test
-               FROM workspace_files
-              WHERE workspace_id = ?
-              ORDER BY sorting_order ASC, id ASC`,
-          )
-          .all(wsId) as unknown as WorkspaceGradeFileRow[];
-      });
+      const files = loadGradeFiles(dbManager, ws);
 
       const body = request.body ?? {};
       const built = buildGradeRequest(ws.kind as GraderEngine, files, body);
@@ -710,7 +765,7 @@ export function registerGraderRoutes(
         return reply.code(413).send({
           error: "grade_payload_too_large",
           code: "grade_payload_too_large",
-          message: `Grading payload (${payloadBytes} bytes) exceeds the ${MAX_GRADE_PAYLOAD_BYTES} byte limit.`,
+          message: `Grading payload exceeds the ${MAX_GRADE_PAYLOAD_BYTES} byte limit.`,
         });
       }
 

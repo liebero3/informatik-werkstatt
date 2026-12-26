@@ -31,6 +31,8 @@ export interface JavaGraderSourceFile {
   readonly path: string;
   readonly content: string;
   readonly hidden?: boolean;
+  /** Read-only file of the assignment; learners must not declare its classes again. */
+  readonly locked?: boolean;
 }
 
 export interface JavaGradeRequest {
@@ -72,6 +74,8 @@ export interface BlocksGradeRequest {
   readonly turtleAssertions?: TurtleAssertions;
   readonly gridGoalRequired?: boolean;
   readonly forbidCollisions?: boolean;
+  /** Expectations come from a hidden test: only report whether they are met. */
+  readonly hiddenExpectations?: boolean;
 }
 
 export interface AutomataGradeRequest {
@@ -81,6 +85,8 @@ export interface AutomataGradeRequest {
   readonly wordTests?: readonly WordTestCase[];
   readonly maxStates?: number;
   readonly timeoutMs?: number;
+  /** The reference comes from a hidden test: no counterexample. */
+  readonly hiddenReference?: boolean;
 }
 
 export interface SqlGradeRequest {
@@ -89,6 +95,8 @@ export interface SqlGradeRequest {
   readonly referenceSql?: string;
   readonly datasets?: readonly SqlDatasetSpec[];
   readonly seedSql?: string;
+  /** `seedSql` comes from a hidden test: database errors may quote it. */
+  readonly hiddenSeed?: boolean;
   readonly orderSensitive?: boolean;
   readonly columnAliasInsensitive?: boolean;
   readonly profile?: SqlProfile;
@@ -137,6 +145,28 @@ export interface UnifiedGradeResponse {
   readonly durationMs: number;
   readonly errorCode?: UnifiedGraderErrorCode;
   readonly errorMessage?: string;
+}
+
+/** Whether a request carries hidden tests, so internal error texts might quote them. */
+export function usesHiddenTests(request: UnifiedGradeRequest): boolean {
+  switch (request.engine) {
+    case "java":
+      return request.files.some((file) => file.hidden === true);
+    case "python":
+      return (request.hiddenAssertions?.length ?? 0) > 0;
+    case "blocks":
+      return request.hiddenExpectations === true;
+    case "automata":
+      return (
+        request.hiddenReference === true ||
+        (request.wordTests?.some((test) => test.hidden === true) ?? false)
+      );
+    case "sql":
+      return (
+        request.hiddenSeed === true ||
+        (request.datasets?.some((dataset) => dataset.hidden === true) ?? false)
+      );
+  }
 }
 
 /**

@@ -1,5 +1,6 @@
 import type {
   AssignmentDetail,
+  AssignmentFileMode,
   AssignmentStarterFile,
   AssignmentSummary,
   CourseRole,
@@ -71,6 +72,62 @@ export function createAssignmentForm(detail: AssignmentDetail): AssignmentForm {
   };
 }
 
+export const FILE_MODE_OPTIONS: readonly {
+  readonly id: AssignmentFileMode;
+  readonly label: string;
+}[] = [
+  { id: "editable", label: "Bearbeitbar" },
+  { id: "readonly", label: "Schreibgeschützt" },
+  { id: "hidden", label: "Versteckter Test" },
+];
+
+/** What a hidden test has to look like, so that „Prüfen“ can use it. */
+const HIDDEN_TEST_FORMATS: Readonly<Record<ModuleKind, string>> = {
+  java: "Schreibe ihn als JUnit-Klasse in eine .java-Datei.",
+  python: 'Schreibe ihn als .json-Datei, z. B. {"expectedStdout": "Hallo"}.',
+  blocks: 'Schreibe ihn als .json-Datei, z. B. {"expectedStdout": "Fertig"}.',
+  automata:
+    'Schreibe ihn als .json-Datei, z. B. {"wordTests": [{"word": "ab", "expected": true}]}.',
+  sql: 'Schreibe ihn als .json-Datei, z. B. {"referenceSql": "SELECT …", "seedSql": "CREATE TABLE …"}.',
+  web: "Für dieses Modul gibt es noch kein „Prüfen“, der Test bleibt also ohne Wirkung.",
+  struktogramm:
+    "Für dieses Modul gibt es noch kein „Prüfen“, der Test bleibt also ohne Wirkung.",
+};
+
+export function describeFileMode(mode: AssignmentFileMode, moduleKind: ModuleKind): string {
+  switch (mode) {
+    case "editable":
+      return "Lernende arbeiten in dieser Datei.";
+    case "readonly":
+      return "Lernende können die Datei lesen, aber nicht ändern oder löschen.";
+    case "hidden":
+      return `Lernende sehen nur, ob sie den Test bestehen, nicht Namen oder Inhalt. ${HIDDEN_TEST_FORMATS[moduleKind]}`;
+  }
+}
+
+/** Who receives the starter files, and what happens to workspaces that already exist. */
+export function describeStarterFiles(
+  detail: Pick<AssignmentDetail, "workspaceCount" | "preset">,
+  files: readonly AssignmentStarterFile[],
+): string {
+  if (detail.workspaceCount > 0) {
+    return detail.preset === "exam"
+      ? "Geänderte Dateien bekommt nur, wer neu anfängt. Schon geschriebene Klausuren bleiben, wie sie sind."
+      : "Wer die Aufgabe schon geöffnet hat, behält die eigenen Dateien; geänderte bearbeitbare Dateien bekommt nur, wer neu anfängt. Schreibgeschützte Dateien und versteckte Tests werden dagegen bei allen aktualisiert.";
+  }
+  if (files.length === 0) {
+    return "Ohne eigene Dateien beginnen die Lernenden mit der Standardvorlage des Moduls.";
+  }
+  return files.some((file) => (file.mode ?? "editable") === "editable")
+    ? "Diese Dateien bekommen die Lernenden beim ersten Öffnen."
+    : "Weil keine Datei bearbeitbar ist, bekommen die Lernenden zusätzlich die Standardvorlage des Moduls.";
+}
+
+/** „Bearbeitbar“ is the default and not stored, so equal files always compare equal. */
+function normalizeFile({ path, content, mode }: AssignmentStarterFile): AssignmentStarterFile {
+  return mode === undefined || mode === "editable" ? { path, content } : { path, content, mode };
+}
+
 export type AssignmentChanges = Omit<UpdateAssignmentRequest, "expectedUpdatedAt">;
 
 /** Only what the teacher really changed; an empty object means there is nothing to save. */
@@ -82,7 +139,7 @@ export function buildAssignmentChanges(
   const title = form.title.trim();
   // A row that was added but never filled in is not a file.
   const files = form.files
-    .map((f) => ({ path: f.path.trim(), content: f.content }))
+    .map((f) => normalizeFile({ ...f, path: f.path.trim() }))
     .filter((f) => f.path.length > 0 || f.content.length > 0);
   return {
     ...(title !== saved.title ? { title } : {}),
@@ -94,8 +151,7 @@ export function buildAssignmentChanges(
     ...(form.dueLocal !== saved.dueLocal
       ? { dueAt: fromLocalInputValue(form.dueLocal) }
       : {}),
-    ...(JSON.stringify(files) !==
-    JSON.stringify(saved.files.map((f) => ({ path: f.path, content: f.content })))
+    ...(JSON.stringify(files) !== JSON.stringify(saved.files.map(normalizeFile))
       ? { starterFiles: files }
       : {}),
   };
@@ -140,7 +196,15 @@ const CONFLICT_FIELDS: readonly {
   { label: "Modul", read: (f) => getModuleKindLabelDe(f.moduleKind) },
   {
     label: "Startdateien",
-    read: (f) => f.files.map((file) => `${file.path}\n${file.content}`).join("\n\n"),
+    read: (f) =>
+      f.files
+        .map((file) => {
+          const mode = FILE_MODE_OPTIONS.find((option) => option.id === file.mode);
+          const suffix =
+            mode === undefined || mode.id === "editable" ? "" : ` (${mode.label})`;
+          return `${file.path}${suffix}\n${file.content}`;
+        })
+        .join("\n\n"),
   },
 ];
 

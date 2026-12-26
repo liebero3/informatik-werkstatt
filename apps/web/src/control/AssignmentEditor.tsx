@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import {
   OIDE_API_PREFIX,
   type AssignmentDetail,
+  type AssignmentFileMode,
   type AssignmentStarterFile,
   type ModuleKind,
   type PedagogicalPreset,
@@ -12,8 +13,11 @@ import {
   describeConflict,
   describeDeletion,
   describeExamEnd,
+  describeFileMode,
   describeRequestProblem,
+  describeStarterFiles,
   DISCARD_CHANGES_QUESTION,
+  FILE_MODE_OPTIONS,
   rebaseAssignmentForm,
   validateAssignmentChanges,
   type AssignmentForm,
@@ -58,7 +62,7 @@ const NETWORK_PROBLEM: Problem = {
 
 /**
  * Edits one assignment: title, instructions, starter files, due date, plus archive and delete.
- * Workspaces that learners already opened are never changed from here.
+ * What learners wrote is never changed from here; read-only files and hidden tests are.
  */
 export function AssignmentEditor({
   assignmentId,
@@ -372,11 +376,7 @@ export function AssignmentEditor({
         <fieldset class="oide-ctrl-editor-files">
           <legend class="oide-ctrl-field-label">Startdateien</legend>
           <p class="oide-ctrl-subtitle">
-            {hasWork
-              ? "Wer die Aufgabe schon geöffnet hat, behält die eigenen Dateien. Geänderte Startdateien bekommt nur, wer neu anfängt."
-              : form.files.length === 0
-                ? "Ohne eigene Dateien beginnen die Lernenden mit der Standardvorlage des Moduls."
-                : "Diese Dateien bekommen die Lernenden beim ersten Öffnen."}
+            {describeStarterFiles(detail, form.files)}
           </p>
           {form.files.map((file, index) => (
             <div key={index} class="oide-ctrl-editor-file">
@@ -403,6 +403,26 @@ export function AssignmentEditor({
                 >
                   Entfernen
                 </button>
+              </div>
+              <div class="oide-ctrl-editor-mode">
+                <select
+                  class="oide-select oide-ctrl-select"
+                  aria-label={`Zugriff auf Startdatei ${index + 1}`}
+                  aria-describedby={`oide-file-mode-${index}`}
+                  value={file.mode ?? "editable"}
+                  onChange={(e) =>
+                    updateFile(index, { mode: e.currentTarget.value as AssignmentFileMode })
+                  }
+                >
+                  {FILE_MODE_OPTIONS.map((option) => (
+                    <option key={option.id} value={option.id}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+                <span id={`oide-file-mode-${index}`} class="oide-ctrl-subtitle">
+                  {describeFileMode(file.mode ?? "editable", form.moduleKind)}
+                </span>
               </div>
               <textarea
                 class="oide-ctrl-textarea oide-ctrl-editor-code"

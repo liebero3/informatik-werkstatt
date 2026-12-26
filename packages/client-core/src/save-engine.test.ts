@@ -454,6 +454,27 @@ describe("SaveEngine", () => {
 
     engine.dispose();
   });
+
+  it("tells the caller which HTTP status refused a save", async () => {
+    const statuses: (number | undefined)[] = [];
+    const engine = new SaveEngine({
+      sharedDevice: true,
+      authClient: new AuthClient({ initialAccessToken: "oides_tok_1234567890" }),
+      dirtyJournal: new MemoryOnlyDirtyJournal(),
+      keepaliveScheduler: new KeepaliveBudgetScheduler({ sendKeepalive: vi.fn() }),
+      fetch: vi
+        .fn()
+        .mockResolvedValueOnce(new Response("{}", { status: 403 }))
+        .mockRejectedValueOnce(new Error("offline")),
+      onError: (ev) => statuses.push(ev.httpStatus),
+    });
+    engine.registerFile({ workspaceId: "ws", fileId: "f", content: "a", version: 1 });
+    engine.markDirty("ws", "f", "b");
+    await engine.flushFile("ws", "f");
+    await engine.flushFile("ws", "f");
+    expect(statuses).toEqual([403, undefined]);
+    engine.dispose();
+  });
 });
 
 describe("generateClientSessionUuid", () => {

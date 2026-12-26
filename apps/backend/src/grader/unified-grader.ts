@@ -9,6 +9,7 @@ import {
 import {
   MAX_GRADE_PAYLOAD_BYTES,
   redactHiddenTestResults,
+  usesHiddenTests,
   type NonSqliteGradeRequest,
   type SqlGradeRequest,
   type UnifiedGradeRequest,
@@ -268,7 +269,7 @@ export class UnifiedGraderService {
         tests: [],
         durationMs: 0,
         errorCode: "payload_too_large",
-        errorMessage: `Grade payload (${payloadBytes} bytes) exceeds limit of ${MAX_GRADE_PAYLOAD_BYTES} bytes.`,
+        errorMessage: `Grade payload exceeds limit of ${MAX_GRADE_PAYLOAD_BYTES} bytes.`,
       };
     }
 
@@ -299,6 +300,9 @@ export class UnifiedGraderService {
       return {
         ...response,
         tests,
+        ...(response.errorMessage !== undefined && usesHiddenTests(request)
+          ? { errorMessage: response.summary }
+          : {}),
       };
     } finally {
       this.slots.release();
@@ -445,7 +449,7 @@ export class UnifiedGraderService {
       tests: [
         {
           name: "SQL-Ausführung",
-          hidden: false,
+          hidden: request.hiddenSeed === true,
           passed: queryPassed,
           status: queryPassed ? "passed" : "error",
           ...(exec.payload.result.error !== undefined

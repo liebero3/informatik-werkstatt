@@ -9,6 +9,18 @@ import {
   hasPathHierarchyConflict,
   validateWorkspaceFilePath,
 } from "../routes/workspaces.js";
+import {
+  fileModeOf,
+  isHiddenTestConventionPath,
+  parseAssignmentConfig,
+  pathsCollide,
+  readFileOwner,
+  readStarterFiles,
+  storedPathOf,
+  syncProtectedFiles,
+  type ProtectedFileSyncInput,
+  type WorkspaceFileChange,
+} from "./assignment-files.js";
 
 /**
  * Creating, changing and deleting course assignments.
@@ -134,24 +146,13 @@ export function countAssignmentBriefings(
   return row.n;
 }
 
-function parseConfig(configJson: string): Record<string, unknown> {
-  const parsed: unknown = JSON.parse(configJson);
-  return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
-    ? (parsed as Record<string, unknown>)
-    : {};
-}
-
-/** Starter files set by the teacher; empty when the module defaults apply. */
-export function readStarterFiles(
-  row: Pick<AssignmentRow, "config_json">,
+/** Fixed key order and no explicit `editable`, so equal files always compare equal. */
+function normalizeStarterFiles(
+  files: readonly AssignmentStarterFile[],
 ): readonly AssignmentStarterFile[] {
-  const files = parseConfig(row.config_json)["starterFiles"];
-  return Array.isArray(files) ? (files as AssignmentStarterFile[]) : [];
-}
-
-/** Fixed key order, so equal files always compare equal. */
-function serializeStarterFiles(files: readonly AssignmentStarterFile[]): string {
-  return JSON.stringify(files.map(({ path, content }) => ({ path, content })));
+  return files.map(({ path, content, mode }) =>
+    mode === undefined || mode === "editable" ? { path, content } : { path, content, mode },
+  );
 }
 
 /**
@@ -162,32 +163,71 @@ function withStarterFiles(
   configJson: string,
   files: readonly AssignmentStarterFile[],
 ): string {
-  if (
-    serializeStarterFiles(files) ===
-    serializeStarterFiles(readStarterFiles({ config_json: configJson }))
-  ) {
+  const starterFiles = normalizeStarterFiles(files);
+  const previous = normalizeStarterFiles(readStarterFiles({ config_json: configJson }));
+  if (JSON.stringify(starterFiles) === JSON.stringify(previous)) {
     return configJson;
   }
-  const { starterFiles: _previous, ...rest } = parseConfig(configJson);
-  return JSON.stringify(files.length > 0 ? { ...rest, starterFiles: files } : rest);
+  const { starterFiles: _previous, ...rest } = parseAssignmentConfig(configJson);
+  return JSON.stringify(starterFiles.length > 0 ? { ...rest, starterFiles } : rest);
 }
 
 function assertValidStarterFiles(files: readonly AssignmentStarterFile[]): void {
   const seen: string[] = [];
+  const accepted: { readonly path: string; readonly isProtected: boolean }[] = [];
   for (const file of files) {
-    if (!validateWorkspaceFilePath(file.path).ok) {
+    const mode = fileModeOf(file);
+    const storedPath = storedPathOf(file);
+    if (
+      !validateWorkspaceFilePath(file.path).ok ||
+      !validateWorkspaceFilePath(storedPath).ok
+    ) {
       throw new AssignmentWriteError(
         "invalid_starter_files",
         `Der Dateiname „${file.path}“ ist nicht erlaubt. Verwende Namen wie „Main.java“ oder „daten/werte.csv“.`,
       );
     }
-    if (hasPathHierarchyConflict(file.path, seen)) {
+    if (mode !== "hidden" && isHiddenTestConventionPath(file.path)) {
+      throw new AssignmentWriteError(
+        "invalid_starter_files",
+        `Der Ordner in „${file.path}“ ist für versteckte Tests reserviert. Wähle einen anderen Ordner oder stelle die Datei auf „Versteckter Test“.`,
+      );
+    }
+    const isProtected = mode !== "editable";
+    if (
+      hasPathHierarchyConflict(file.path, seen) ||
+      accepted.some(
+        (other) =>
+          (isProtected || other.isProtected) && pathsCollide(other.path, storedPath),
+      )
+    ) {
       throw new AssignmentWriteError(
         "invalid_starter_files",
         `Der Dateiname „${file.path}“ kommt doppelt vor oder ist zugleich ein Ordner.`,
       );
     }
+    if (
+      mode === "hidden" &&
+      file.path.toLowerCase().endsWith(".json") &&
+      !isJsonObject(file.content)
+    ) {
+      // A broken test would silently check nothing.
+      throw new AssignmentWriteError(
+        "invalid_starter_files",
+        `Der versteckte Test „${file.path}“ ist kein gültiges JSON-Objekt. Prüfe Klammern, Kommas und Anführungszeichen.`,
+      );
+    }
     seen.push(file.path);
+    accepted.push({ path: storedPath, isProtected });
+  }
+}
+
+function isJsonObject(text: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed);
+  } catch {
+    return false;
   }
 }
 
@@ -319,15 +359,23 @@ export function createAssignment(
   return getAssignment(db, Number(res.lastInsertRowid))!;
 }
 
+export interface AssignmentUpdateOptions
+  extends Pick<ProtectedFileSyncInput, "readLiveContent"> {
+  readonly expectedUpdatedAt?: string | undefined;
+}
+
 export interface AssignmentUpdateResult {
   readonly assignment: AssignmentRow;
   readonly changed: boolean;
+  /** Workspaces with new protected files; pass them to `announceWorkspaceFileChanges`. */
+  readonly fileChanges: readonly WorkspaceFileChange[];
 }
 
 /**
- * Applies `patch` to an assignment. Files in already opened workspaces are never touched: starter
- * files are only copied when somebody opens the assignment for the first time. Instructions are
- * read from the assignment on every load, so everybody sees the new text at once.
+ * Applies `patch` to an assignment. Read-only files and hidden tests are updated in all existing
+ * workspaces (`syncProtectedFiles`). Editable files are never touched there: they are only copied
+ * when somebody opens the assignment for the first time. Instructions are read from the
+ * assignment on every load, so everybody sees the new text at once.
  *
  * A patch that changes nothing succeeds even with an outdated token: the reply to the first save
  * may have got lost. The locks look at the stored state, so one request cannot end a 'Klausur'
@@ -337,7 +385,7 @@ export function updateAssignment(
   db: DatabaseSync,
   current: AssignmentRow,
   patch: AssignmentPatch,
-  options: { readonly expectedUpdatedAt?: string } = {},
+  options: AssignmentUpdateOptions = {},
 ): AssignmentUpdateResult {
   if (patch.starterFiles !== undefined) {
     assertValidStarterFiles(patch.starterFiles);
@@ -360,6 +408,12 @@ export function updateAssignment(
         ? withStarterFiles(current.config_json, patch.starterFiles)
         : current.config_json,
   };
+  if (current.preset === "exam" && next.preset !== "exam") {
+    next.config_json = JSON.stringify({
+      ...parseAssignmentConfig(next.config_json),
+      examEndedAt: new Date().toISOString(),
+    });
+  }
 
   const differs = (keys: readonly (keyof AssignmentRow)[]) =>
     keys.some((key) => next[key] !== current[key]);
@@ -374,7 +428,7 @@ export function updateAssignment(
     "config_json",
   ]);
   if (!contentChanged && !differs(["block_slug", "due_at", "visibility"])) {
-    return { assignment: current, changed: false };
+    return { assignment: current, changed: false, fileChanges: [] };
   }
 
   assertNoRunningExam(db, current.id);
@@ -425,12 +479,19 @@ export function updateAssignment(
         WHERE assignment_id = ? AND name = ? AND exam_attempt_id IS NULL`,
     ).run(next.title, current.id, current.title);
   }
-  return { assignment: getAssignment(db, current.id)!, changed: true };
+  const fileChanges = syncProtectedFiles(db, {
+    assignment: readFileOwner(next),
+    previousFiles: readStarterFiles(current),
+    nextFiles: readStarterFiles(next),
+    readLiveContent: options.readLiveContent,
+  });
+  return { assignment: getAssignment(db, current.id)!, changed: true, fileChanges };
 }
 
 export interface AssignmentUpsertResult {
   readonly assignment: AssignmentRow;
   readonly outcome: "created" | "updated" | "unchanged";
+  readonly fileChanges: readonly WorkspaceFileChange[];
 }
 
 /** Creates or updates the assignment identified by course and slug; repeating it is a no-op. */
@@ -438,13 +499,18 @@ export function upsertAssignment(
   db: DatabaseSync,
   ctx: AssignmentCourseContext,
   input: AssignmentInput,
+  options: Omit<AssignmentUpdateOptions, "expectedUpdatedAt"> = {},
 ): AssignmentUpsertResult {
   const current = findAssignmentBySlug(db, ctx.courseId, input.slug);
   if (current === undefined) {
-    return { assignment: createAssignment(db, ctx, input), outcome: "created" };
+    return {
+      assignment: createAssignment(db, ctx, input),
+      outcome: "created",
+      fileChanges: [],
+    };
   }
-  const { assignment, changed } = updateAssignment(db, current, input);
-  return { assignment, outcome: changed ? "updated" : "unchanged" };
+  const { assignment, changed, fileChanges } = updateAssignment(db, current, input, options);
+  return { assignment, outcome: changed ? "updated" : "unchanged", fileChanges };
 }
 
 /**
@@ -455,7 +521,7 @@ export function upsertAssignment(
 export function deleteAssignment(
   db: DatabaseSync,
   current: AssignmentRow,
-  options: { readonly expectedUpdatedAt?: string } = {},
+  options: Pick<AssignmentUpdateOptions, "expectedUpdatedAt"> = {},
 ): void {
   assertUnchangedSince(current, options.expectedUpdatedAt);
   assertNoRunningExam(db, current.id);

@@ -1,0 +1,270 @@
+import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
+import {
+  assertNoHorizontalOverflow,
+  assertZeroBrowserStorage,
+  trackPageErrors,
+  VIEWPORTS,
+} from "./helpers.js";
+
+const SHARED_COURSE_SLUG = "2026-27/q1-q2-informatik";
+const OWN = "public class Main {\n  int doppelt(int n) { return n; }\n}\n";
+const GIVEN = "public class Zahl {\n  int wert = 21;\n}\n";
+const HIDDEN = `class GeheimTest {
+  @Test void verborgeneProbe() { Assertions.assertEquals(42, new Main().doppelt(new Zahl().wert)); }
+}
+`;
+
+type Headers = Readonly<Record<string, string>>;
+interface StarterFile {
+  readonly path: string;
+  readonly content: string;
+  readonly mode?: "editable" | "readonly" | "hidden";
+}
+
+async function signIn(request: APIRequestContext, role: "teacher" | "student"): Promise<Headers> {
+  const res = await request.post("/api/v2/auth/dev-login", { data: { role, mode: "bearer" } });
+  const { accessToken } = (await res.json()) as { accessToken: string };
+  return { authorization: `Bearer ${accessToken}` };
+}
+
+function uniqueName(prefix: string): string {
+  return `${prefix}-${Date.now()}-${test.info().workerIndex}`;
+}
+
+/** Creates an assignment in the course that both dev accounts belong to. */
+async function createAssignment(
+  request: APIRequestContext,
+  starterFiles: readonly StarterFile[],
+  moduleKind = "java",
+) {
+  const headers = await signIn(request, "teacher");
+  const courses = (await (await request.get("/api/v2/courses", { headers })).json()) as {
+    id: string;
+    slug: string;
+  }[];
+  const slug = `e2e/${uniqueName("dateien")}`;
+  const course = courses.find((c) => c.slug === SHARED_COURSE_SLUG)!;
+  const created = await request.post(`/api/v2/courses/${course.id}/assignments`, {
+    headers,
+    data: { slug, title: uniqueName("Geschützt"), moduleKind, starterFiles },
+  });
+  expect(created.status()).toBe(201);
+  const url = `/api/v2/assignments/${((await created.json()) as { id: string }).id}`;
+  const change = async (files: readonly StarterFile[]) => {
+    const { updatedAt } = (await (await request.get(url, { headers })).json()) as {
+      updatedAt: string;
+    };
+    const res = await request.patch(url, {
+      headers,
+      data: { expectedUpdatedAt: updatedAt, starterFiles: files },
+    });
+    expect(res.status()).toBe(200);
+  };
+  return { slug, change };
+}
+
+async function openAsStudent(page: Page, slug: string): Promise<void> {
+  await page.goto(
+    `/app/kurs/${encodeURIComponent(SHARED_COURSE_SLUG)}/${encodeURIComponent(slug)}`,
+  );
+  await page.getByRole("button", { name: "Dev: Schüler", exact: true }).click();
+}
+
+const editorText = (page: Page) => page.locator(".cm-content").first();
+
+/** Types into the editor and checks whether the text took it. */
+async function expectReadOnly(page: Page, readOnly: boolean): Promise<void> {
+  const marked = page.locator('.cm-content[aria-readonly="true"]');
+  await expect(marked).toHaveCount(readOnly ? 1 : 0);
+  await editorText(page).press("ControlOrMeta+End");
+  await page.keyboard.type("zzz");
+  const typed = expect(editorText(page));
+  await (readOnly ? typed.not : typed).toContainText("zzz");
+}
+
+test.describe("Read-only files and hidden tests (#186)", () => {
+  test("teacher chooses per file what learners may do", async ({ page }) => {
+    const pageErrors = trackPageErrors(page);
+    await page.setViewportSize(VIEWPORTS.tabletPortrait);
+    await page.goto("/cockpit", { waitUntil: "domcontentloaded" });
+    await page.getByRole("button", { name: /Dev-Login/i }).first().click();
+    await page.getByRole("button", { name: "Kurs / Aufgabe anlegen" }).click();
+    const courseTitle = uniqueName("Kurs Dateien");
+    await page.getByPlaceholder(/^Kurstitel/).fill(courseTitle);
+    await page.getByRole("button", { name: "Kurs anlegen", exact: true }).click();
+    await expect(page.getByRole("heading", { level: 1, name: courseTitle })).toBeVisible();
+    await page.getByRole("button", { name: "Kurs / Aufgabe anlegen" }).click();
+    await page.getByPlaceholder(/^Aufgabentitel/).fill("Doppelt");
+    await page.getByRole("button", { name: "Aufgabe erstellen" }).click();
+
+    const editor = page.getByRole("region", { name: "Aufgabe bearbeiten" });
+    const rows = [
+      { path: "Main.java", content: OWN, mode: null },
+      { path: "Zahl.java", content: GIVEN, mode: "Schreibgeschützt" },
+      { path: "GeheimTest.java", content: HIDDEN, mode: "Versteckter Test" },
+    ];
+    for (const [index, row] of rows.entries()) {
+      await editor.getByRole("button", { name: "Datei hinzufügen" }).click();
+      await editor.getByLabel(`Name der Startdatei ${index + 1}`).fill(row.path);
+      await editor.getByLabel(`Inhalt der Startdatei ${index + 1}`).fill(row.content);
+      const access = editor.getByLabel(`Zugriff auf Startdatei ${index + 1}`);
+      await expect(access).toHaveValue("editable");
+      if (row.mode !== null) {
+        await access.selectOption({ label: row.mode });
+      }
+    }
+    await expect(editor.getByText(/Lernende sehen nur, ob sie den Test bestehen/)).toBeVisible();
+    await assertNoHorizontalOverflow(page, "file access in the assignment editor");
+    await editor.getByRole("button", { name: "Speichern" }).click();
+    await expect(editor).toHaveCount(0);
+
+    await page.getByRole("button", { name: "Doppelt bearbeiten" }).click();
+    await expect(editor.getByLabel("Zugriff auf Startdatei 1")).toHaveValue("editable");
+    await expect(editor.getByLabel("Zugriff auf Startdatei 2")).toHaveValue("readonly");
+    await expect(editor.getByLabel("Zugriff auf Startdatei 3")).toHaveValue("hidden");
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("learner reads the given class, never sees the hidden test, and is checked by it", async ({
+    page,
+    request,
+  }) => {
+    const pageErrors = trackPageErrors(page);
+    await page.setViewportSize(VIEWPORTS.tabletPortrait);
+    const { slug } = await createAssignment(request, [
+      { path: "Zahl.java", content: GIVEN, mode: "readonly" },
+      { path: "Main.java", content: OWN },
+      { path: "GeheimTest.java", content: HIDDEN, mode: "hidden" },
+    ]);
+    const bodies: Promise<string>[] = [];
+    page.on("response", (res) => {
+      if (res.url().includes("/api/v2/")) {
+        bodies.push(res.text().catch(() => ""));
+      }
+    });
+    await openAsStudent(page, slug);
+
+    // The first editable file is open, although a read-only one comes first.
+    const tabs = page.getByRole("tablist", { name: "Java-Projektdateien" });
+    await expect(tabs.getByRole("tab")).toHaveCount(2);
+    await expect(tabs.getByRole("tab", { name: "Main.java" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await expect(page.getByRole("button", { name: /umbenennen/i })).toBeVisible();
+
+    await tabs.getByRole("tab", { name: "Zahl.java schreibgeschützt" }).click();
+    const notice = page.getByRole("note", { name: "Schreibgeschützte Datei" });
+    await expect(notice).toContainText("Du kannst die Datei lesen, aber nicht ändern.");
+    await expect(editorText(page)).toContainText("int wert = 21");
+    await expectReadOnly(page, true);
+    await expect(page.getByRole("button", { name: /umbenennen/i })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /löschen/i })).toHaveCount(0);
+    await assertNoHorizontalOverflow(page, "read-only Java file");
+
+    await notice.getByRole("button", { name: "Zu meiner Datei" }).click();
+    await expect(notice).toHaveCount(0);
+    await expectReadOnly(page, false);
+
+    await editorText(page).fill(OWN);
+    const check = page.getByRole("button", { name: /^Prüfen/ }).first();
+    await check.click();
+    await expect(page.getByText(/Versteckter Test #1/)).toBeVisible({ timeout: 20_000 });
+    await editorText(page).fill(OWN.replace("return n;", "return 2 * n;"));
+    const [graded] = await Promise.all([
+      page.waitForResponse((res) => res.url().endsWith("/grade")),
+      check.click(),
+    ]);
+    expect(((await graded.json()) as { passed: boolean }).passed).toBe(true);
+
+    expect(await page.content()).not.toMatch(/GeheimTest|verborgeneProbe/);
+    expect((await Promise.all(bodies)).join("\n")).not.toMatch(/GeheimTest|verborgeneProbe/);
+    await assertZeroBrowserStorage(page);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("a changed read-only file reaches partners while they work together", async ({
+    page,
+    request,
+  }) => {
+    const own = { path: "Main.java", content: OWN };
+    const { slug, change } = await createAssignment(request, [
+      own,
+      { path: "Zahl.java", content: GIVEN, mode: "readonly" },
+    ]);
+    await openAsStudent(page, slug);
+    await expect(editorText(page)).toContainText("doppelt");
+    await page.getByRole("button", { name: "Weitere Aktionen" }).click();
+    const joined = page.waitForResponse((res) => /\/files\/\d+\/state$/.test(res.url()));
+    await page.getByText("Partnerarbeit starten / beitreten").click();
+    await joined;
+    await expect(page.getByText("Synchron", { exact: true }).first()).toBeVisible();
+    await editorText(page).fill(OWN.replace("doppelt", "gemeinsam"));
+
+    // Nothing is clicked: the server tells the open page.
+    await change([own, { path: "Zahl.java", content: "class Zahl { int neu; }", mode: "readonly" }]);
+    await expect(page.getByRole("status", { name: "Hinweis zu Aufgabendateien" })).toContainText(
+      "geändert: „Zahl.java“",
+    );
+    await expect(editorText(page)).toContainText("gemeinsam");
+    await page.getByRole("tab", { name: /Zahl\.java/ }).click();
+    await expect(editorText(page)).toContainText("int neu");
+
+    await change([own, { path: "Zahl.java", content: "class Zahl { int nochmal; }", mode: "readonly" }]);
+    await expect(editorText(page)).toContainText("int nochmal");
+    await expectReadOnly(page, true);
+  });
+
+  test("text survives when the teacher locks the file while a learner is typing", async ({
+    page,
+    request,
+  }) => {
+    const { slug, change } = await createAssignment(
+      request,
+      [{ path: "main.py", content: "print('Vorlage')\n" }],
+      "python",
+    );
+    await openAsStudent(page, slug);
+    await expect(editorText(page)).toContainText("Vorlage");
+
+    // Not saved yet: the lock reaches the server first.
+    const hold = Promise.withResolvers<void>();
+    await page.route(
+      /\/files\/\d+$/,
+      async (route) => {
+        await hold.promise;
+        await route.continue();
+      },
+      { times: 1 },
+    );
+    const saving = page.waitForRequest((req) => req.method() === "PUT");
+    await editorText(page).fill("print('mein Text')\n");
+    await saving;
+    await change([
+      { path: "main.py", content: "print('fertig')\n", mode: "readonly" },
+      { path: "loesung.py", content: "" },
+    ]);
+    hold.resolve();
+
+    await expect(page.getByRole("status", { name: "Hinweis zu Aufgabendateien" })).toContainText(
+      "Dein Text aus „main.py“ liegt jetzt in „main.py.eigene-fassung.txt“.",
+    );
+    await expect(editorText(page)).toContainText("fertig");
+    await expectReadOnly(page, true);
+    await expect(page.getByText("Erneut speichern")).toHaveCount(0);
+
+    // A read-only program can still be run.
+    await page.getByRole("button", { name: "Ausführen", exact: true }).first().click();
+    await expect(page.getByLabel(/Konsole|Ausgabe/).getByText("fertig").first()).toBeVisible();
+
+    await page
+      .getByRole("note", { name: "Schreibgeschützte Datei" })
+      .getByRole("button", { name: "Zu meiner Datei" })
+      .click();
+    await expect(editorText(page)).toContainText("mein Text");
+
+    // Opening the task again leads to the learner's own text.
+    await openAsStudent(page, slug);
+    await expect(editorText(page)).toContainText("mein Text");
+  });
+});

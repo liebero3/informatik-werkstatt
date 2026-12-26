@@ -18,6 +18,7 @@ import {
   FlaskIcon,
   formatRunTooltipDe,
   HistoryIcon,
+  LockIcon,
   isEditIntersectingLockedRegions,
   isRunShortcutEvent,
   PlayIcon,
@@ -120,6 +121,8 @@ export interface JavaProjectFile {
   readonly path: string;
   readonly content: string;
   readonly isLocked?: boolean;
+  /** Only course staff ever receive hidden tests. */
+  readonly isHiddenTest?: boolean;
 }
 
 export interface JavaWorkspaceViewProps {
@@ -192,6 +195,13 @@ export function validateJavaFileName(
     return { ok: false, errorDe: `Datei „${normalized}“ existiert bereits.` };
   }
   return { ok: true, normalized };
+}
+
+function describeFileAccessDe(file: JavaProjectFile): string | null {
+  if (file.isHiddenTest === true) {
+    return "versteckter Test";
+  }
+  return file.isLocked === true ? "schreibgeschützt" : null;
 }
 
 /** Normalizes an active file path into a `ws:///` URI for Java compiler & LSP. */
@@ -516,6 +526,9 @@ export function JavaWorkspaceView({
     return projectFiles.some((f) => f.path === effectiveActivePath && f.isLocked === true);
   }, [effectiveActivePath, projectFiles]);
   const effectiveReadOnly = readOnly || activeFileLocked;
+  // Text files (e.g. a kept "….eigene-fassung.txt") can be read and edited, but not run.
+  const isJavaSource =
+    effectiveActivePath === undefined || effectiveActivePath.toLowerCase().endsWith(".java");
   const showFileTabs =
     (projectFiles !== undefined && projectFiles.length > 0) || onCreateFile !== undefined;
   const fileBarActions = useMemo(
@@ -558,7 +571,8 @@ export function JavaWorkspaceView({
   }
 
   // Memoized CM6 LSP provider (Issue #68): disabled in examMode, explorer profile, or readOnly.
-  const lspEnabled = !examMode && profile !== "explorer" && !effectiveReadOnly;
+  const lspEnabled =
+    !examMode && profile !== "explorer" && !effectiveReadOnly && isJavaSource;
   const javaLspProvider = useMemo(
     () =>
       createJavaLspEditorProvider(lspClientRef.current!, {
@@ -705,7 +719,7 @@ export function JavaWorkspaceView({
   useEffect(() => {
     let cancelled = false;
     const lspClient = lspClientRef.current;
-    if (!lspClient) {
+    if (!lspClient || !isJavaSource) {
       return;
     }
     const capturedUri = activeFileUri;
@@ -754,7 +768,7 @@ export function JavaWorkspaceView({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [activeFileUri, examMode, extraFiles, value]);
+  }, [activeFileUri, examMode, extraFiles, isJavaSource, value]);
 
   // Delayed non-flicker running indicator (150ms threshold + 100ms elapsed ticker).
   useEffect(() => {
@@ -1475,10 +1489,18 @@ export function JavaWorkspaceView({
     [handleApplyQuickFix, quickFixes],
   );
 
-  const runTooltip = useMemo(() => formatRunTooltipDe("Ausführen"), []);
+  const runTooltip = useMemo(
+    () =>
+      isJavaSource
+        ? formatRunTooltipDe("Ausführen")
+        : "Das ist eine Textdatei. Öffne zum Ausführen eine Java-Datei.",
+    [isJavaSource],
+  );
   const handleRunFast = useCallback(() => {
-    runJava(value, "fast");
-  }, [runJava, value]);
+    if (isJavaSource) {
+      runJava(value, "fast");
+    }
+  }, [isJavaSource, runJava, value]);
   const handleRunOrStop = useCallback(() => {
     if (isRunning) {
       handleStopRun();
@@ -2335,7 +2357,7 @@ export function JavaWorkspaceView({
               type="button"
               class="oide-btn oide-btn--compact oide-btn--primary"
               style={JAVA_TOUCH_CONTROL_STYLE}
-              disabled={isRunning}
+              disabled={isRunning || !isJavaSource}
               onClick={() => runJava(value, "debug")}
             >
               <HistoryIcon size={13} />
@@ -2836,7 +2858,7 @@ export function JavaWorkspaceView({
             style={JAVA_TOUCH_CONTROL_STYLE}
             title={runTooltip}
             aria-keyshortcuts={RUN_SHORTCUT_ARIA}
-            disabled={isRunning}
+            disabled={isRunning || !isJavaSource}
             onClick={handleRunFast}
           >
             <PlayIcon size={13} />
@@ -2848,7 +2870,7 @@ export function JavaWorkspaceView({
           type="button"
           class="oide-btn oide-btn--compact"
           style={JAVA_TOUCH_CONTROL_STYLE}
-          disabled={isRunning}
+          disabled={isRunning || !isJavaSource}
           onClick={() => runTests(value)}
         >
           <FlaskIcon size={13} />
@@ -2859,7 +2881,7 @@ export function JavaWorkspaceView({
           type="button"
           class="oide-btn oide-btn--compact"
           style={JAVA_TOUCH_CONTROL_STYLE}
-          disabled={isRunning}
+          disabled={isRunning || !isJavaSource}
           onClick={() => runJava(value, "debug")}
         >
           <HistoryIcon size={13} />
@@ -2971,12 +2993,14 @@ export function JavaWorkspaceView({
                   fontSize: "12.5px",
                 }}
               >
-                {(projectFiles ?? []).map((file) => (
-                  <option key={file.id} value={file.path}>
-                    {file.path}
-                    {file.isLocked ? " (schreibgeschützt)" : ""}
-                  </option>
-                ))}
+                {(projectFiles ?? []).map((file) => {
+                  const access = describeFileAccessDe(file);
+                  return (
+                    <option key={file.id} value={file.path}>
+                      {access === null ? file.path : `${file.path} (${access})`}
+                    </option>
+                  );
+                })}
               </select>
             ) : null}
 
@@ -2988,12 +3012,13 @@ export function JavaWorkspaceView({
                 alignItems: "center",
                 gap: "var(--oide-control-gap, 8px)",
                 overflowX: "auto",
-                flex: "1 1 160px",
+                flex: "1 1 240px",
                 minWidth: 0,
               }}
             >
               {(projectFiles ?? []).map((file) => {
                 const isActive = file.path === effectiveActivePath;
+                const access = describeFileAccessDe(file);
                 return (
                   <button
                     key={file.id}
@@ -3001,7 +3026,7 @@ export function JavaWorkspaceView({
                     role="tab"
                     aria-selected={isActive}
                     class="oide-tab oide-code"
-                    title={file.isLocked ? `${file.path} (schreibgeschützt)` : file.path}
+                    title={access === null ? file.path : `${file.path} (${access})`}
                     style={{
                       minHeight: "var(--oide-touch-min, 44px)",
                       minWidth: "var(--oide-touch-min, 44px)",
@@ -3024,13 +3049,20 @@ export function JavaWorkspaceView({
                     }}
                   >
                     <span>{file.path}</span>
-                    {file.isLocked ? (
+                    {access !== null ? (
                       <span
-                        aria-label="Schreibgeschützt"
-                        title="Von Lehrkraft gesperrt"
-                        style={{ marginLeft: "4px", fontSize: "11px", opacity: 0.85 }}
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: "3px",
+                          marginLeft: "6px",
+                          fontFamily: "var(--oide-font-sans)",
+                          fontSize: "11.5px",
+                          color: "var(--oide-fg-muted)",
+                        }}
                       >
-                        🔒
+                        <LockIcon size={12} />
+                        <span>{access}</span>
                       </span>
                     ) : null}
                   </button>

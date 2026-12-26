@@ -40,6 +40,7 @@ import {
   BugReportModal,
   CheckIcon,
   CloseIcon,
+  LockIcon,
   CodeSymbolBar,
   DEFAULT_EDITOR_FONT_SIZE_PX,
   DEFAULT_EDITOR_TAB_SIZE,
@@ -164,6 +165,12 @@ import {
   offsetToLineColumn,
   resolveActiveDriverName,
 } from "./ide-integration-helpers.js";
+import {
+  describeTaskFileChanges,
+  ownCopyPath,
+  pickInitialFile,
+  planTaskFileRefresh,
+} from "./task-file-refresh.js";
 import "@oide/ui/styles/tokens.css";
 import "@oide/ui/styles/workbench.css";
 
@@ -798,6 +805,7 @@ function IdeApp() {
   const [collabBusy, setCollabBusy] = useState<boolean>(false);
   const [collabHandoverBusy, setCollabHandoverBusy] = useState<boolean>(false);
   const [collabNotice, setCollabNotice] = useState<string | null>(null);
+  const [taskFileNotice, setTaskFileNotice] = useState<string | null>(null);
   const [collabLinkCopied, setCollabLinkCopied] = useState<boolean>(false);
   const [collabSessionNoteDraft, setCollabSessionNoteDraft] = useState<string>("");
   const [collabPartnerLocations, setCollabPartnerLocations] = useState<
@@ -837,6 +845,7 @@ function IdeApp() {
 
   const editorApiRef = useRef<CodeEditorApi | null>(null);
   const saveEngineRef = useRef<SaveEngine | null>(null);
+  const refreshTaskFilesRef = useRef<() => Promise<void>>(async () => {});
   const [hasForeignFocus, setHasForeignFocus] = useState(false);
   const [webActiveFilePath, setWebActiveFilePath] = useState<string>("index.html");
   const activeWorkspaceIdRef = useRef<string | null>(null);
@@ -1034,6 +1043,10 @@ function IdeApp() {
             return;
           }
           setSaveState("error");
+          if (evt.httpStatus === 403 || evt.httpStatus === 404) {
+            // The teacher may have locked or removed this file in the meantime (#186).
+            void refreshTaskFilesRef.current();
+          }
         },
       }),
     [authClient, dirtyJournal, keepaliveScheduler, sharedDevice],
@@ -1079,6 +1092,7 @@ function IdeApp() {
               setSaveState("saved");
             }
           }
+          await refreshTaskFilesRef.current();
         })();
       }
     };
@@ -1679,6 +1693,7 @@ function IdeApp() {
       setProjectSearchOpen(false);
       setParsonsReturnContext(null);
       setPinnedTaskStepId(null);
+      setTaskFileNotice(null);
       setActiveWorkspace(ws);
       setWorkspaceFiles(ws.files);
       setModuleKind(ws.moduleKind);
@@ -1699,9 +1714,7 @@ function IdeApp() {
       const selectedFile =
         (preferredPath !== undefined
           ? ws.files.find((f) => f.path === preferredPath)
-          : undefined) ??
-        ws.files[0] ??
-        null;
+          : undefined) ?? pickInitialFile(ws.files);
       setActiveFileId(selectedFile?.id ?? null);
       setActiveFilePath(selectedFile?.path ?? getDefaultWorkshopSpec(ws.moduleKind).filePath);
       setSource(selectedFile?.content ?? "");
@@ -1711,6 +1724,132 @@ function IdeApp() {
     },
     [resetHistoryState, saveEngine],
   );
+
+  // Fetches read-only files the teacher changed while this workspace was open (#186).
+  const refreshTaskFiles = useCallback(async (): Promise<void> => {
+    const wsId = activeWorkspaceIdRef.current;
+    if (wsId === null || activeWorkspace?.assignmentId === undefined || hasActiveExamSession) {
+      return;
+    }
+    const filesUrl = `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(wsId)}`;
+    const requestedIds = new Set(workspaceFilesRef.current.map((f) => f.id));
+    const res = await apiFetch(filesUrl);
+    if (!res.ok) {
+      return;
+    }
+    const detail = (await res.json()) as WorkspaceDetail;
+    if (detail.frozen || activeWorkspaceIdRef.current !== wsId) {
+      return;
+    }
+    const server = [...detail.files];
+    const movedAside: { from: string; to: string }[] = [];
+
+    const plan = () =>
+      planTaskFileRefresh({
+        local: workspaceFilesRef.current,
+        server,
+        requestedIds,
+        readUnsavedText: (fileId) => {
+          const state = saveEngine.getFileState(wsId, fileId);
+          return state?.dirty === true ? state.content : undefined;
+        },
+      });
+    const apply = (next: ReturnType<typeof plan>) => {
+      const activeId = activeFileIdRef.current;
+      const active = next.files.find((f) => f.id === activeId) ?? pickInitialFile(next.files);
+      const isAdopted = next.adopted.some((f) => f.id === active?.id);
+      workspaceFilesRef.current = next.files;
+      setWorkspaceFiles(next.files);
+      if (active !== null) {
+        setActiveFileId(active.id);
+        setActiveFilePath(active.path);
+        if (active.id !== activeId || isAdopted) {
+          sourceRef.current = active.content;
+          setSource(active.content);
+        }
+      }
+      const sharedFile = next.adopted.find((f) => f.id === collabSessionRef.current?.fileId);
+      if (sharedFile !== undefined) {
+        setCollabSession((prev) =>
+          prev !== null && prev.fileId === sharedFile.id
+            ? {
+                ...prev,
+                startVersion: sharedFile.version,
+                latestVersion: sharedFile.version,
+                resyncNonce: prev.resyncNonce + 1,
+              }
+            : prev,
+        );
+      }
+    };
+
+    // Lock first, so nobody goes on typing into a file that cannot be saved any more.
+    const first = plan();
+    if (first.rescue.length > 0) {
+      apply(first);
+    }
+    for (const item of first.rescue) {
+      for (let attempt = 1; attempt <= 20; attempt += 1) {
+        const copy = await apiFetch(`${filesUrl}/files`, {
+          method: "POST",
+          body: JSON.stringify({ path: ownCopyPath(item.path, attempt), content: item.content }),
+        }).catch(() => null);
+        if (activeWorkspaceIdRef.current !== wsId) {
+          return;
+        }
+        if (copy?.ok === true) {
+          const created = ((await copy.json()) as WorkspaceFileMutationResponse).file;
+          if (created !== undefined) {
+            server.push(created);
+            movedAside.push({ from: item.path, to: created.path });
+          }
+          saveEngine.unregisterFile(wsId, item.fileId);
+          break;
+        }
+        if (copy?.status !== 409) {
+          break;
+        }
+      }
+    }
+
+    const final = first.rescue.length > 0 ? plan() : first;
+    for (const id of final.removedIds) {
+      saveEngine.unregisterFile(wsId, id);
+    }
+    for (const file of final.adopted) {
+      saveEngine.registerFile({
+        workspaceId: wsId,
+        fileId: file.id,
+        content: file.content,
+        version: file.version,
+        priority: "practice_code",
+      });
+    }
+    apply(final);
+    const notice = describeTaskFileChanges({
+      changedPaths: [...first.changedPaths, ...final.changedPaths].filter(
+        (path, index, all) => all.indexOf(path) === index,
+      ),
+      movedAside: [...final.movedAside, ...movedAside],
+      unrescuedPaths: final.rescue.map((item) => item.path),
+    });
+    if (notice !== null) {
+      setTaskFileNotice(notice);
+    }
+    if (!saveEngine.hasPendingOrFailedChanges(wsId)) {
+      setSaveState((state) => (state === "error" ? "saved" : state));
+    }
+  }, [activeWorkspace?.assignmentId, apiFetch, hasActiveExamSession, saveEngine]);
+  const refreshTaskFilesLatestRef = useRef(refreshTaskFiles);
+  refreshTaskFilesLatestRef.current = refreshTaskFiles;
+  const refreshTaskFilesQueueRef = useRef<Promise<void>>(Promise.resolve());
+  refreshTaskFilesRef.current = () => {
+    // One at a time; offline is fine, the next occasion tries again.
+    refreshTaskFilesQueueRef.current = refreshTaskFilesQueueRef.current
+      .then(() => refreshTaskFilesLatestRef.current())
+      .catch(() => {});
+    return refreshTaskFilesQueueRef.current;
+  };
 
   const applyFreeWorkshop = useCallback(
     (kind: ModuleKind) => {
@@ -2152,6 +2291,9 @@ function IdeApp() {
 
   const handleContentChange = useCallback(
     (nextValue: string) => {
+      if (activeWorkspace !== null && activeFile?.readOnly === true) {
+        return;
+      }
       setSource(nextValue);
       setBeamerOptOut(hasModuleOptOut(moduleKind, nextValue));
 
@@ -2184,7 +2326,11 @@ function IdeApp() {
 
   const handleToggleBeamerOptOut = useCallback(() => {
     const next = !beamerOptOut;
-    const updated = setModuleOptOut(moduleKind, source, next);
+    // A read-only file keeps its text; the setting below covers the whole workspace.
+    const updated =
+      activeWorkspace !== null && activeFile?.readOnly === true
+        ? source
+        : setModuleOptOut(moduleKind, source, next);
 
     setBeamerOptOut(next);
     setSource(updated);
@@ -2199,7 +2345,7 @@ function IdeApp() {
         activeCollab.workspaceId === activeWorkspace.id &&
         (activeCollab.fileId === activeFile.id ||
           collabTransitioningFileIdRef.current === activeFile.id);
-      if (!isCollabActiveForFile) {
+      if (!isCollabActiveForFile && updated !== source) {
         setSaveState("saving");
         saveEngine.markDirty(activeWorkspace.id, activeFile.id, updated);
       }
@@ -2594,6 +2740,11 @@ function IdeApp() {
                 }
               : prev,
           );
+        },
+        onFilesChanged: () => {
+          if (collabLifecycleGenRef.current === gen) {
+            void refreshTaskFilesRef.current();
+          }
         },
         onEvicted: () => {
           if (
@@ -3188,6 +3339,7 @@ function IdeApp() {
         path: f.path,
         content: f.id === activeFile?.id ? source : f.content,
         ...(f.readOnly === true ? { isLocked: true } : {}),
+        ...(f.hiddenFromStudents === true ? { isHiddenTest: true } : {}),
       }));
     }
     return guestJavaFiles.map((f) =>
@@ -3391,7 +3543,7 @@ function IdeApp() {
         let nextFallback: WorkspaceFile | null = null;
         setWorkspaceFiles((prev) => {
           const remaining = prev.filter((f) => f.id !== target.id);
-          nextFallback = remaining[0] ?? null;
+          nextFallback = pickInitialFile(remaining);
           return remaining;
         });
         if (activeFileIdRef.current === target.id) {
@@ -3683,10 +3835,15 @@ function IdeApp() {
           if (res.status === 423) {
             setSaveState("exam_frozen");
           }
+          const isLocked = workspaceFilesRef.current.some(
+            (f) => f.path === filePath && f.readOnly === true,
+          );
           setSnapshotStatus(
             mode === "copy"
               ? `Kopie konnte nicht erstellt werden (HTTP ${res.status}).`
-              : `Datei konnte nicht wiederhergestellt werden (HTTP ${res.status}).`,
+              : isLocked
+                ? `„${filePath}“ ist schreibgeschützt und bleibt, wie sie ist.`
+                : `Datei konnte nicht wiederhergestellt werden (HTTP ${res.status}).`,
           );
           return;
         }
@@ -3851,6 +4008,11 @@ function IdeApp() {
           conflictFileIds: [],
           frozenFileIds: [],
         };
+      }
+      // The check uses the current files of the assignment, so show those as well.
+      await refreshTaskFilesRef.current();
+      if (flushResult.failedFileIds.length > 0) {
+        flushResult = await saveEngine.flushAll(targetWsId);
       }
       if (gradeRequestSeqRef.current !== reqSeq || activeWorkspaceIdRef.current !== targetWsId) {
         return;
@@ -5359,7 +5521,7 @@ function IdeApp() {
         value: source,
         theme,
         onChange: handleContentChange,
-        readOnly: activeWorkspace?.frozen === true,
+        readOnly: activeWorkspace?.frozen === true || activeFile?.readOnly === true,
         extraInspectorTabs: [
           taskInspectorTab,
           {
@@ -5390,7 +5552,7 @@ function IdeApp() {
             value={source}
             theme={theme}
             sessionKey={workspaceSessionKey}
-            readOnly={activeWorkspace?.frozen === true}
+            readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
             examMode={isExamMode}
             isGuest={isGuestUser}
             onRequestLogin={handleRequestLogin}
@@ -5420,7 +5582,7 @@ function IdeApp() {
           <AutomataView
             source={source}
             theme={theme}
-            readOnly={activeWorkspace?.frozen === true}
+            readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
             onChange={handleContentChange}
             {...(ctx.registerSecondarySlot !== undefined
               ? { onSecondarySlotChange: ctx.registerSecondarySlot }
@@ -5441,7 +5603,7 @@ function IdeApp() {
           <BlocksView
             source={source}
             theme={theme}
-            readOnly={activeWorkspace?.frozen === true}
+            readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
             onChange={handleContentChange}
             {...(ctx.registerSecondarySlot !== undefined
               ? { onSecondarySlotChange: ctx.registerSecondarySlot }
@@ -5462,7 +5624,7 @@ function IdeApp() {
           <WebView
             source={source}
             theme={theme}
-            readOnly={activeWorkspace?.frozen === true}
+            readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
             fontSizePx={editorFontSizePx}
             wordWrap={editorWordWrap}
             tabSize={editorTabSize}
@@ -5489,6 +5651,7 @@ function IdeApp() {
             theme={theme}
             sessionKey={workspaceSessionKey}
             readOnly={activeWorkspace?.frozen === true}
+            fileLocked={activeFile?.readOnly === true}
             showVmMetrics={config.showVmMetrics}
             examMode={isExamMode}
             fontSizePx={editorFontSizePx}
@@ -5517,7 +5680,7 @@ function IdeApp() {
           theme={theme}
           profile={profile}
           sessionKey={workspaceSessionKey}
-          readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
+          readOnly={activeWorkspace?.frozen === true}
           showVmMetrics={config.showVmMetrics}
           examMode={isExamMode}
           fontSizePx={editorFontSizePx}
@@ -6055,7 +6218,13 @@ function IdeApp() {
                           {file.path}
                         </span>
                         {file.isLocked === true ? (
-                          <span class="oide-status-pill oide-status-pill--idle">Gesperrt</span>
+                          <span
+                            class="oide-status-pill oide-status-pill--idle"
+                            style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}
+                          >
+                            <LockIcon size={12} />
+                            Schreibgeschützt
+                          </span>
                         ) : null}
                       </button>
                     </li>
@@ -6170,7 +6339,7 @@ function IdeApp() {
         file.path === effectiveEditorFilePath
           ? "Aktive Datei"
           : file.isLocked === true
-            ? "Gesperrte Projektdatei"
+            ? "Schreibgeschützte Projektdatei"
             : `Projektdatei (${WORKSHOP_TITLES_DE[moduleKind]})`,
       keywords: [file.path, "datei", "file", moduleKind],
       onSelect: () => handleSelectProjectFile(file.path),
@@ -6386,6 +6555,7 @@ function IdeApp() {
         path: f.path,
         content: f.id === activeFile?.id ? source : f.content,
         isActive: f.id === activeFile?.id,
+        ...(f.hiddenFromStudents === true ? { isHiddenTest: true } : {}),
       }));
     }
     if (moduleKind === "java") {
@@ -6451,11 +6621,18 @@ function IdeApp() {
     </div>
   ) : null;
 
+  const isTaskFileReadOnly =
+    activeWorkspace !== null && !activeWorkspace.frozen && activeFile?.readOnly === true;
+  const firstOwnFile = workspaceFiles.find(
+    (f) => f.readOnly !== true && f.hiddenFromStudents !== true,
+  );
   const hasTopBannerContent =
     isExamMode ||
     (parsonsReturnContext !== null && activeWorkspace === null) ||
     collabSession !== null ||
     collabNotice !== null ||
+    taskFileNotice !== null ||
+    isTaskFileReadOnly ||
     routeStatusNotice !== null ||
     iceFingerprint !== null ||
     helpPanelOpen ||
@@ -7157,6 +7334,68 @@ function IdeApp() {
                 >
                   <CloseIcon size={14} />
                 </button>
+              </div>
+            ) : null}
+            {taskFileNotice !== null ? (
+              <div
+                role="status"
+                aria-label="Hinweis zu Aufgabendateien"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "8px",
+                  padding: "6px 12px",
+                  borderBottom: "1px solid var(--oide-border)",
+                  background: "var(--oide-warning-soft)",
+                  color: "var(--oide-fg)",
+                  fontSize: "12.5px",
+                }}
+              >
+                <span style={{ overflowWrap: "anywhere" }}>{taskFileNotice}</span>
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon"
+                  aria-label="Hinweis zu Aufgabendateien schließen"
+                  onClick={() => setTaskFileNotice(null)}
+                >
+                  <CloseIcon size={14} />
+                </button>
+              </div>
+            ) : null}
+            {isTaskFileReadOnly ? (
+              <div
+                role="note"
+                aria-label="Schreibgeschützte Datei"
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  gap: "6px 10px",
+                  padding: "6px 12px",
+                  borderBottom: "1px solid var(--oide-border)",
+                  background: "var(--oide-surface-raised)",
+                  color: "var(--oide-fg)",
+                  fontSize: "12.5px",
+                }}
+              >
+                <LockIcon size={14} />
+                <span style={{ flex: "1 1 220px", overflowWrap: "anywhere" }}>
+                  <strong>Schreibgeschützt:</strong>{" "}
+                  {activeFile?.hiddenFromStudents === true
+                    ? `„${activeFilePath}“ ist ein versteckter Test. Lernende sehen diese Datei nicht.`
+                    : `„${activeFilePath}“ gehört zur Aufgabe. Du kannst die Datei lesen, aber nicht ändern.`}
+                </span>
+                {firstOwnFile !== undefined ? (
+                  <button
+                    type="button"
+                    class="oide-btn oide-btn--compact"
+                    style={{ minHeight: "var(--oide-touch-min, 44px)" }}
+                    onClick={() => handleSelectJavaFile(firstOwnFile.path)}
+                  >
+                    Zu meiner Datei
+                  </button>
+                ) : null}
               </div>
             ) : null}
             {routeStatusNotice !== null ? (

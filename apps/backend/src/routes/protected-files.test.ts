@@ -1,0 +1,964 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type {
+  AssignmentDetail,
+  AssignmentStarterFile,
+  AssignmentSummary,
+  WorkspaceDetail,
+} from "@oide/contracts";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createApp, type BackendApp } from "../app.js";
+import { loadConfigFromEnv } from "../config.js";
+
+interface Account {
+  readonly userId: number;
+  readonly headers: Record<string, string>;
+}
+
+const QUEUE: AssignmentStarterFile = {
+  path: "Queue.java",
+  content: "public class Queue { int size() { return 0; } }",
+};
+const QUEUE_TEST: AssignmentStarterFile = {
+  path: "QueueTest.java",
+  content:
+    "class QueueTest { @Test void leer() { Assertions.assertEquals(0, new Queue().size()); } }",
+  mode: "readonly",
+};
+/** Unique in name, class, method, message and numbers, so any trace of it can be found. */
+const HIDDEN_TEST: AssignmentStarterFile = {
+  path: "Zebrafink.java",
+  content:
+    'class Zebrafink { @Test void nebelkraehe() { Assertions.assertEquals(777123, new Queue().size(), "Wiedehopf"); } }',
+  mode: "hidden",
+};
+const HIDDEN_MARKERS = ["zebrafink", "nebelkraehe", "777123", "wiedehopf", "hidden-tests"];
+
+describe("Read-only files and hidden tests of assignments (#186)", () => {
+  let dir: string;
+  let backend: BackendApp;
+  let teacher: Account;
+  let student: Account;
+  let courseId: number;
+
+  const login = async (username: string, role: "teacher" | "student"): Promise<Account> => {
+    const res = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/auth/dev-login",
+      headers: { host: "localhost" },
+      payload: { username, displayName: username, role },
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { accessToken: string; principal: { userId: string } };
+    return {
+      userId: Number(body.principal.userId),
+      headers: { host: "localhost", authorization: `Bearer ${body.accessToken}` },
+    };
+  };
+
+  const enroll = (account: Account, role = "student") => {
+    backend.dbManager.writeTx((db) => {
+      db.prepare(
+        "INSERT INTO course_memberships (course_id, user_id, role) VALUES (?, ?, ?)",
+      ).run(courseId, account.userId, role);
+    });
+  };
+
+  const call = (
+    account: Account,
+    method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
+    url: string,
+    payload?: Record<string, unknown>,
+  ) =>
+    backend.app.inject({
+      method,
+      url: `/api/v2${url}`,
+      headers: account.headers,
+      ...(payload !== undefined ? { payload } : {}),
+    });
+
+  const read = async (id: string): Promise<AssignmentDetail> =>
+    (await call(teacher, "GET", `/assignments/${id}`)).json() as AssignmentDetail;
+
+  const create = async (
+    starterFiles: readonly AssignmentStarterFile[],
+    extra: Record<string, unknown> = {},
+  ): Promise<string> => {
+    const res = await call(teacher, "POST", `/courses/${courseId}/assignments`, {
+      slug: "q1-lds/schlange",
+      title: "Warteschlange",
+      moduleKind: "java",
+      starterFiles,
+      ...extra,
+    });
+    expect(res.statusCode, res.body).toBe(201);
+    return (res.json() as AssignmentSummary).id;
+  };
+
+  const patch = async (id: string, changes: Record<string, unknown>) =>
+    call(teacher, "PATCH", `/assignments/${id}`, {
+      expectedUpdatedAt: (await read(id)).updatedAt,
+      ...changes,
+    });
+
+  const change = async (id: string, starterFiles: readonly AssignmentStarterFile[]) => {
+    const res = await patch(id, { starterFiles });
+    expect(res.statusCode, res.body).toBe(200);
+  };
+
+  const open = async (account: Account, id: string): Promise<WorkspaceDetail> => {
+    const res = await call(account, "POST", `/assignments/${id}/open`);
+    expect([200, 201]).toContain(res.statusCode);
+    return res.json() as WorkspaceDetail;
+  };
+
+  const save = (
+    account: Account,
+    ws: WorkspaceDetail,
+    filePath: string,
+    content: string,
+    clientSeq = 1,
+  ) => {
+    const file = fileOf(ws, filePath);
+    return call(account, "PUT", `/workspaces/${ws.id}/files/${file.id}`, {
+      content,
+      expectedVersion: file.version,
+      clientSessionId: "tab-1",
+      clientSeq,
+    });
+  };
+
+  const fileOf = (ws: WorkspaceDetail, filePath: string) => {
+    const file = ws.files.find((f) => f.path === filePath);
+    expect(file, `${filePath} in ${ws.files.map((f) => f.path).join(", ")}`).toBeDefined();
+    return file!;
+  };
+
+  const contents = (ws: WorkspaceDetail) =>
+    Object.fromEntries(ws.files.map((f) => [f.path, f.content]));
+
+  const rows = (wsId: string) =>
+    backend.dbManager.read(
+      (db) =>
+        db
+          .prepare(
+            "SELECT id, path, content_text, is_locked, is_hidden_test, version FROM workspace_files WHERE workspace_id = ? ORDER BY id",
+          )
+          .all(Number(wsId)) as Array<{
+          id: number;
+          path: string;
+          content_text: string;
+          is_locked: number;
+          is_hidden_test: number;
+          version: number;
+        }>,
+    );
+
+  const hiddenRows = (wsId: string) => rows(wsId).filter((row) => row.is_hidden_test === 1);
+
+  const grade = async (account: Account, wsId: string, payload: Record<string, unknown> = {}) => {
+    const res = await call(account, "POST", `/workspaces/${wsId}/grade`, payload);
+    expect(res.statusCode, res.body).toBe(200);
+    return res.json() as {
+      passed: boolean;
+      summary: string;
+      tests: Array<{ name: string; hidden: boolean; passed: boolean; message?: string }>;
+      diagnostics?: Array<{ message: string }>;
+    };
+  };
+
+  beforeEach(async () => {
+    dir = mkdtempSync(path.join(os.tmpdir(), "oide-protected-files-"));
+    backend = createApp(
+      loadConfigFromEnv({
+        OIDE_DATA_DIR: dir,
+        OIDE_IDE_HOST: "localhost",
+        OIDE_DEV_AUTH_ENABLED: "true",
+        OIDE_LOG_LEVEL: "silent",
+      }),
+    );
+    await backend.app.ready();
+    teacher = await login("lehrkraft", "teacher");
+    student = await login("lernende", "student");
+    const course = await call(teacher, "POST", "/courses", {
+      slug: "2026-27/q1-schutz",
+      title: "Q1",
+      schoolYear: "2026/27",
+    });
+    courseId = Number((course.json() as { id: string }).id);
+    enroll(student);
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await backend.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  describe("opening", () => {
+    it("marks read-only files, keeps hidden tests on the server and shows them to staff", async () => {
+      const id = await create([HIDDEN_TEST, QUEUE, QUEUE_TEST]);
+      expect((await read(id)).starterFiles).toEqual([HIDDEN_TEST, QUEUE, QUEUE_TEST]);
+
+      const ws = await open(student, id);
+      expect(ws.files.map((f) => [f.path, f.readOnly === true])).toEqual([
+        ["Queue.java", false],
+        ["QueueTest.java", true],
+      ]);
+      expect(hiddenRows(ws.id)).toHaveLength(1);
+
+      const trial = await open(teacher, id);
+      expect(trial.files.filter((f) => f.hiddenFromStudents === true)).toHaveLength(1);
+    });
+
+    it("leaves hidden tests out of the Git baseline and its file count", async () => {
+      const ws = await open(student, await create([QUEUE, HIDDEN_TEST]));
+      const oid = await backend.gitStore.readRef(Number(ws.id), "refs/oide/baseline");
+      const files = await backend.gitStore.readCommitFiles(Number(ws.id), oid!);
+      expect([...files.keys()]).toEqual(["Queue.java"]);
+      const history = (await call(student, "GET", `/workspaces/${ws.id}/snapshots`)).json() as {
+        snapshots: Array<{ fileCount: number }>;
+      };
+      expect(history.snapshots.map((s) => s.fileCount)).toEqual([1]);
+    });
+
+    it("adds the default files of the module when only protected files are defined", async () => {
+      const ws = await open(student, await create([HIDDEN_TEST, QUEUE_TEST]));
+      expect(ws.files.map((f) => f.path)).toEqual(["Main.java", "QueueTest.java"]);
+    });
+
+    it("stores nothing new for editable files", async () => {
+      const id = await create([{ ...QUEUE, mode: "editable" }]);
+      expect((await read(id)).starterFiles).toEqual([QUEUE]);
+    });
+
+    it("treats a teacher account enrolled as a learner like a learner", async () => {
+      const colleague = await login("hospitant", "teacher");
+      enroll(colleague);
+      const id = await create([QUEUE, HIDDEN_TEST]);
+      expect((await open(colleague, id)).files.map((f) => f.path)).toEqual(["Queue.java"]);
+      const again = await open(colleague, id);
+      expect(again.files.map((f) => f.path)).toEqual(["Queue.java"]);
+      const loaded = await call(colleague, "GET", `/workspaces/${again.id}`);
+      expect((loaded.json() as WorkspaceDetail).files).toHaveLength(1);
+    });
+
+    it("rejects files that would clash with a protected one or check nothing", async () => {
+      const attempt = async (starterFiles: readonly AssignmentStarterFile[]) =>
+        (
+          await call(teacher, "POST", `/courses/${courseId}/assignments`, {
+            slug: "q1-lds/fehler",
+            title: "Fehler",
+            moduleKind: "java",
+            starterFiles,
+          })
+        ).statusCode;
+      expect(await attempt([QUEUE_TEST, { path: "queuetest.java", content: "" }])).toBe(400);
+      expect(await attempt([QUEUE_TEST, { path: "QueueTest.java/x.txt", content: "" }])).toBe(400);
+      expect(await attempt([{ path: "hidden_tests/A.java", content: "" }])).toBe(400);
+      expect(await attempt([{ path: "spec.json", content: "{ kaputt", mode: "hidden" }])).toBe(400);
+      expect(await attempt([{ path: "hidden_tests/A.java", content: "", mode: "hidden" }])).toBe(
+        201,
+      );
+    });
+  });
+
+  describe("read-only files", () => {
+    let ws: WorkspaceDetail;
+    const lockedContent = () =>
+      rows(ws.id).filter((row) => row.is_locked === 1 && row.is_hidden_test === 0);
+
+    beforeEach(async () => {
+      ws = await open(student, await create([QUEUE, QUEUE_TEST]));
+    });
+
+    afterEach(() => {
+      expect(lockedContent().map((row) => [row.path, row.content_text])).toEqual([
+        [QUEUE_TEST.path, QUEUE_TEST.content],
+      ]);
+    });
+
+    it("cannot be saved, renamed or deleted", async () => {
+      const file = fileOf(ws, "QueueTest.java");
+      expect((await save(student, ws, "QueueTest.java", "leer")).json()).toMatchObject({
+        code: "file_locked",
+      });
+      const url = `/workspaces/${ws.id}/files/${file.id}`;
+      expect((await call(student, "PATCH", url, { path: "Weg.java" })).statusCode).toBe(403);
+      expect((await call(student, "DELETE", url)).statusCode).toBe(400);
+    });
+
+    it("cannot be replaced by a new, renamed or restored file under a similar name", async () => {
+      for (const similar of [
+        "QueueTest.java",
+        "queuetest.JAVA",
+        "QueueTest.java/Main.java",
+        "queuetest.java/Main.java",
+      ]) {
+        const created = await call(student, "POST", `/workspaces/${ws.id}/files`, {
+          path: similar,
+          content: "class QueueTest {}",
+        });
+        expect(created.statusCode, similar).toBe(409);
+        const renamed = await call(
+          student,
+          "PATCH",
+          `/workspaces/${ws.id}/files/${fileOf(ws, "Queue.java").id}`,
+          { path: similar },
+        );
+        expect(renamed.statusCode, similar).toBe(409);
+      }
+
+      const history = (await call(student, "GET", `/workspaces/${ws.id}/snapshots`)).json() as {
+        snapshots: Array<{ id: string }>;
+      };
+      const restore = (payload: Record<string, unknown>) =>
+        call(
+          student,
+          "POST",
+          `/workspaces/${ws.id}/snapshots/${history.snapshots[0]!.id}/restore`,
+          payload,
+        );
+      expect((await restore({ filePath: "QueueTest.java" })).statusCode).toBe(403);
+      expect(
+        (await restore({ filePath: "Queue.java", mode: "copy", targetPath: "queueTEST.java" }))
+          .statusCode,
+      ).toBe(409);
+      expect((await restore({})).statusCode).toBe(200);
+    });
+
+    it("cannot be changed while working together", async () => {
+      const partner = await login("partner", "student");
+      enroll(partner);
+      const base = `/workspaces/${ws.id}/collab`;
+      await call(student, "POST", `${base}/join`, {});
+      await call(partner, "POST", `${base}/join`, {});
+      const push = await call(
+        student,
+        "POST",
+        `${base}/files/${fileOf(ws, "QueueTest.java").id}/updates`,
+        { version: 1, updates: [{ clientId: "c1", changes: [QUEUE_TEST.content.length, [0, "x"]] }] },
+      );
+      expect(push.json()).toMatchObject({ code: "file_locked" });
+      expect((await save(partner, ws, "QueueTest.java", "x")).statusCode).toBe(403);
+    });
+
+    it("are inserted from the assignment when a workspace is created directly", async () => {
+      const second = await call(student, "POST", "/workspaces", {
+        title: "Umweg",
+        moduleKind: "java",
+        assignmentId: ws.assignmentId,
+        files: [
+          { path: "queueTest.java", content: "class QueueTest {}" },
+          { path: "Queue.java", content: "class Queue {}" },
+        ],
+      });
+      expect(second.statusCode).toBe(201);
+      expect((second.json() as WorkspaceDetail).files.map((f) => [f.path, f.readOnly])).toEqual([
+        ["Queue.java", undefined],
+        ["QueueTest.java", true],
+      ]);
+    });
+  });
+
+  it("never lets any trace of a hidden test reach a learner", async () => {
+    const id = await create([QUEUE, QUEUE_TEST, HIDDEN_TEST]);
+    const published: unknown[] = [];
+    const publish = backend.broker.publish.bind(backend.broker);
+    vi.spyOn(backend.broker, "publish").mockImplementation((topic, event) => {
+      published.push(event);
+      return publish(topic, event);
+    });
+
+    const answers: string[] = [];
+    const ask = async (
+      method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
+      url: string,
+      payload?: Record<string, unknown>,
+    ) => {
+      const res = await call(student, method, url, payload);
+      answers.push(`${method} ${url} ${res.statusCode} ${JSON.stringify(res.headers)} ${res.body}`);
+      return res;
+    };
+
+    const ws = (await ask("POST", `/assignments/${id}/open`)).json() as WorkspaceDetail;
+    const base = `/workspaces/${ws.id}`;
+    const hiddenId = hiddenRows(ws.id)[0]!.id;
+    const missingId = 9_999_999;
+
+    // Everything a learner can read.
+    for (const url of [
+      "/workspaces",
+      base,
+      `${base}/snapshots`,
+      `/courses/${courseId}/assignments`,
+      "/courses",
+      "/courses/home-summary",
+      `/courses/${courseId}/submissions`,
+      `/courses/${courseId}/exams`,
+      `/courses/${courseId}/beamer-candidates`,
+      `/courses/${courseId}/help-requests`,
+      `/courses/${courseId}/help-requests/mine`,
+      `/assignments/${id}`,
+      "/beamer/workspaces",
+      `/agent/assignments/${id}/submissions`,
+      `/agent/assignments/${id}/hints`,
+      "/auth/me",
+    ]) {
+      await ask("GET", url);
+    }
+
+    // Working with files, versions and a partner.
+    await ask("PUT", `${base}/files/${fileOf(ws, "Queue.java").id}`, {
+      content: "public class Queue { int size() { return 1; } }",
+      expectedVersion: 1,
+      clientSessionId: "tab-1",
+      clientSeq: 1,
+    });
+    await ask("POST", `${base}/snapshots`, { label: "Stand" });
+    const history = (await ask("GET", `${base}/snapshots`)).json() as {
+      snapshots: Array<{ id: string }>;
+    };
+    for (const snapshot of history.snapshots) {
+      await ask("GET", `${base}/snapshots/${snapshot.id}`);
+      await ask("POST", `${base}/snapshots/${snapshot.id}/restore`, {
+        filePath: "Queue.java",
+        mode: "copy",
+      });
+      await ask("POST", `${base}/snapshots/${snapshot.id}/restore`, {});
+    }
+    await ask("POST", `${base}/collab/join`, {});
+    await ask("GET", `${base}/collab/files/${fileOf(ws, "Queue.java").id}/state`);
+    await ask("POST", `/courses/${courseId}/help-requests`, { workspaceId: ws.id });
+
+    // Grading: passing, failing, not compiling, and code that tries to use the test.
+    for (const source of [
+      "public class Queue { int size() { return 0; } }",
+      "public class Queue { }",
+      "public class Queue { int size() { return new ",
+      "public class Queue { int size() { throw new RuntimeException(\"x\"); } }",
+    ]) {
+      const current = (await call(student, "GET", base)).json() as WorkspaceDetail;
+      await save(student, current, "Queue.java", source, 50 + answers.length);
+      await ask("POST", `${base}/grade`, {});
+      await ask("POST", `${base}/grade`, { entryFile: ".hidden-tests/Zebrafink.java" });
+    }
+
+    // A teacher saves the hidden test in the learner's workspace.
+    await call(teacher, "PUT", `${base}/files/${hiddenId}`, {
+      content: HIDDEN_TEST.content,
+      expectedVersion: 1,
+      clientSessionId: "lehrkraft",
+      clientSeq: 1,
+    });
+
+    const leaked = [...answers, ...published.map((event) => JSON.stringify(event))].filter((text) =>
+      HIDDEN_MARKERS.some((marker) => text.toLowerCase().includes(marker)),
+    );
+    // The learner's own request for the hidden entry file is not an answer.
+    expect(leaked).toEqual([]);
+    expect(published.filter((event) => JSON.stringify(event).includes(`"${hiddenId}"`))).toEqual([]);
+
+    // Asking for the hidden file looks exactly like asking for a file that does not exist.
+    const probe = async (fileId: number) => {
+      const results = [
+        await call(student, "PUT", `${base}/files/${fileId}`, {
+          content: "",
+          expectedVersion: 1,
+          clientSessionId: "tab-1",
+          clientSeq: 99,
+        }),
+        await call(student, "PATCH", `${base}/files/${fileId}`, { path: "Neu.java" }),
+        await call(student, "DELETE", `${base}/files/${fileId}`),
+        await call(student, "GET", `${base}/collab/files/${fileId}/state`),
+        await call(student, "POST", `${base}/collab/files/${fileId}/updates`, {
+          version: 1,
+          updates: [{ clientId: "c", changes: [[0, "x"]] }],
+        }),
+        await call(student, "POST", `${base}/collab/presence`, {
+          fileId: String(fileId),
+          anchor: 0,
+          head: 0,
+        }),
+      ];
+      return results.map((res) => [res.statusCode, res.body]);
+    };
+    expect(await probe(hiddenId)).toEqual(await probe(missingId));
+
+    // Neither names nor the number of free places give a hidden test away.
+    const createFile = async (filePath: string) =>
+      (await call(student, "POST", `${base}/files`, { path: filePath })).statusCode;
+    expect(await createFile("Zebrafink.java")).toBe(201);
+    expect(await createFile(".hidden-tests/Zebrafink.java")).toBe(400);
+    expect(await createFile(".hidden-tests/Anders.java")).toBe(400);
+    let visible = ((await call(student, "GET", base)).json() as WorkspaceDetail).files.length;
+    while (visible < 32) {
+      expect(await createFile(`Datei${visible}.txt`)).toBe(201);
+      visible += 1;
+    }
+    expect(await createFile("Zuviel.txt")).toBe(400);
+  }, 60_000);
+
+  describe("Prüfen", () => {
+    it("reports only how many hidden tests passed", async () => {
+      const ws = await open(student, await create([QUEUE, QUEUE_TEST, HIDDEN_TEST]));
+      const result = await grade(student, ws.id);
+      expect(result.summary).toBe("1 von 2 Tests bestanden.");
+      expect(result.tests).toEqual([
+        expect.objectContaining({ name: "QueueTest.leer", passed: true }),
+        { name: "Versteckter Test #1", hidden: true, passed: false },
+      ]);
+    });
+
+    it("uses the files of the assignment, whatever the workspace contains", async () => {
+      const ws = await open(student, await create([QUEUE, QUEUE_TEST, HIDDEN_TEST]));
+      backend.dbManager.writeTx((db) => {
+        db.prepare(
+          "UPDATE workspace_files SET content_text = 'class QueueTest { @Test void immer() {} }' WHERE workspace_id = ? AND is_locked = 1 AND is_hidden_test = 0",
+        ).run(Number(ws.id));
+        db.prepare("DELETE FROM workspace_files WHERE workspace_id = ? AND is_hidden_test = 1").run(
+          Number(ws.id),
+        );
+      });
+      expect((await grade(student, ws.id)).tests.map((t) => t.name)).toEqual([
+        "QueueTest.leer",
+        "Versteckter Test #1",
+      ]);
+    });
+
+    it("names a second declaration of a read-only test class instead of running it", async () => {
+      const ws = await open(student, await create([QUEUE, QUEUE_TEST]));
+      await call(student, "POST", `/workspaces/${ws.id}/files`, {
+        path: "Anders.java",
+        content: "class QueueTest { @Test void immer() { } }",
+      });
+      const result = await grade(student, ws.id);
+      expect(result.passed).toBe(false);
+      expect(result.tests[0]!.message).toContain("„QueueTest.java“");
+    });
+
+    it("explains a missing method without quoting the hidden test", async () => {
+      const ws = await open(student, await create([QUEUE, HIDDEN_TEST]));
+      await save(student, ws, "Queue.java", "public class Queue { int laenge() { return 0; } }");
+      const result = await grade(student, ws.id);
+      expect(result.tests).toEqual([
+        { name: "Versteckter Test #1", hidden: true, passed: false },
+      ]);
+      expect(result.diagnostics?.[0]?.message).toContain("passen nicht zu deinem Programm");
+    });
+
+    it.each([
+      {
+        kind: "python",
+        own: { path: "main.py", content: "print('falsch')" },
+        solution: "print('Seeadler')",
+        specs: [{ expectedStdout: "Seeadler" }, { hiddenAssertions: [{ stdoutContains: "See" }] }],
+        forged: { expectedStdout: "falsch" },
+        results: 2,
+      },
+      {
+        kind: "sql",
+        own: { path: "query.sql", content: "SELECT 1 AS n;" },
+        solution: "SELECT art FROM seeadler;",
+        specs: [
+          {
+            referenceSql: "SELECT art FROM seeadler;",
+            seedSql: "CREATE TABLE seeadler (art TEXT); INSERT INTO seeadler VALUES ('Greif');",
+          },
+        ],
+        forged: { referenceSql: "SELECT 1 AS n;", seedSql: "" },
+        results: 1,
+      },
+      {
+        kind: "automata",
+        own: { path: "automaton.json", content: automaton(false) },
+        solution: automaton(true),
+        specs: [{ referenceDoc: JSON.parse(automaton(true)) as unknown }],
+        forged: { referenceAutomaton: automaton(false) },
+        results: 1,
+      },
+      {
+        kind: "blocks",
+        own: { path: "program.blocks.json", content: blocks("falsch") },
+        solution: blocks("Seeadler"),
+        specs: [{ expectedStdout: "Seeadler" }],
+        forged: { expectedStdout: "falsch" },
+        results: 1,
+      },
+    ])(
+      "checks $kind against the hidden test and ignores expectations from the browser",
+      async ({ kind, own, solution, specs, forged, results }) => {
+        const ws = await open(
+          student,
+          await create(
+            [
+              own,
+              { ...own, path: `vorlage/${own.path}`, content: solution, mode: "readonly" },
+              ...specs.map((spec, i) => ({
+                path: `pruefung${i}.json`,
+                content: JSON.stringify(spec),
+                mode: "hidden" as const,
+              })),
+            ],
+            { moduleKind: kind },
+          ),
+        );
+        // The read-only solution must not be graded in place of the learner's work.
+        const wrong = await grade(student, ws.id, {
+          ...forged,
+          entryFile: `vorlage/${own.path}`,
+        });
+        const hidden = wrong.tests.filter((t) => t.hidden);
+        expect(hidden).toHaveLength(results);
+        expect(hidden.some((t) => t.passed)).toBe(false);
+        expect(JSON.stringify(wrong)).not.toMatch(/seeadler|greif/i);
+
+        expect((await save(student, ws, own.path, solution)).statusCode).toBe(200);
+        expect((await grade(student, ws.id, forged)).passed).toBe(true);
+      },
+    );
+
+    it("uses the maze of the hidden test, not the one in the learner's program", async () => {
+      const maze = (goalCol: number) => ({
+        schema: "oide.gridworld.v1",
+        title: "Labyrinth",
+        cols: 3,
+        rows: 1,
+        cells: [goalCol === 1 ? "SG." : "S.G"],
+        actors: [{ id: "bot", x: 0, y: 0, dir: "east", skin: "robot" }],
+      });
+      const program = (goalCol: number, steps: number) =>
+        JSON.stringify({
+          schema: "oide.blocks.v1",
+          mode: "grid",
+          gridMap: maze(goalCol),
+          fibers: [
+            {
+              id: "f1",
+              trigger: "on_start",
+              blocks: Array.from({ length: steps }, (_, i) => ({ id: `b${i}`, kind: "grid_move" })),
+            },
+          ],
+        });
+      const ws = await open(
+        student,
+        await create(
+          [
+            { path: "program.blocks.json", content: program(1, 0) },
+            {
+              path: "labyrinth.json",
+              content: JSON.stringify({ gridMap: maze(2), gridGoalRequired: true }),
+              mode: "hidden",
+            },
+          ],
+          { moduleKind: "blocks" },
+        ),
+      );
+      await save(student, ws, "program.blocks.json", program(1, 1));
+      expect((await grade(student, ws.id)).passed).toBe(false);
+      await save(student, ws, "program.blocks.json", program(1, 2), 2);
+      expect((await grade(student, ws.id)).passed).toBe(true);
+    });
+
+    it.each(["web", "struktogramm"])("answers %s without mentioning hidden tests", async (kind) => {
+      const ws = await open(student, await create([HIDDEN_TEST], { moduleKind: kind }));
+      const res = await call(student, "POST", `/workspaces/${ws.id}/grade`, {});
+      expect(res.statusCode).toBe(400);
+      expect(HIDDEN_MARKERS.filter((m) => res.body.toLowerCase().includes(m))).toEqual([]);
+    });
+  });
+
+  describe("changing the assignment later", () => {
+    it("updates, adds and removes protected files everywhere and leaves own work alone", async () => {
+      const id = await create([
+        QUEUE,
+        QUEUE_TEST,
+        { path: "Alt.java", content: "class Alt {}", mode: "readonly" },
+        HIDDEN_TEST,
+      ]);
+      const before = await open(student, id);
+      await save(student, before, "Queue.java", "class Queue { /* eigene Arbeit */ }");
+      const saved = await open(student, id);
+
+      await change(id, [
+        { ...QUEUE, content: "class Queue { /* neue Vorlage */ }" },
+        { ...QUEUE_TEST, content: "class QueueTest { /* korrigiert */ }" },
+        { path: "Knoten.java", content: "class Knoten {}", mode: "readonly" },
+        { path: "Weiterer.java", content: "class Weiterer {}", mode: "hidden" },
+        { path: "Extra.java", content: "class Extra {}" },
+      ]);
+
+      const after = await open(student, id);
+      expect(contents(after)).toEqual({
+        "Queue.java": "class Queue { /* eigene Arbeit */ }",
+        "QueueTest.java": "class QueueTest { /* korrigiert */ }",
+        "Knoten.java": "class Knoten {}",
+      });
+      expect(fileOf(after, "Queue.java")).toEqual(fileOf(saved, "Queue.java"));
+      expect(fileOf(after, "QueueTest.java").id).toBe(fileOf(before, "QueueTest.java").id);
+      expect(fileOf(after, "QueueTest.java").version).toBe(2);
+      expect(after.updatedAt).toBe(saved.updatedAt);
+      expect(hiddenRows(after.id).map((row) => row.content_text)).toEqual(["class Weiterer {}"]);
+    });
+
+    it("keeps a learner's own file when its name becomes protected", async () => {
+      const id = await create([QUEUE]);
+      const ws = await open(student, id);
+      await call(student, "POST", `/workspaces/${ws.id}/files`, {
+        path: "queuetest.java",
+        content: "class QueueTest { /* selbst geschrieben */ }",
+      });
+      const own = fileOf(await open(student, id), "queuetest.java");
+
+      await change(id, [QUEUE, QUEUE_TEST]);
+      const after = await open(student, id);
+      expect(fileOf(after, "QueueTest.java")).toMatchObject({
+        content: QUEUE_TEST.content,
+        readOnly: true,
+      });
+      // Same id and version: an open editor goes on saving into the renamed file.
+      const backup = fileOf(after, "queuetest.java.eigene-fassung.txt");
+      expect(backup).toMatchObject({ id: own.id, version: own.version, content: own.content });
+      const late = await call(student, "PUT", `/workspaces/${ws.id}/files/${own.id}`, {
+        content: "class QueueTest { /* weiter getippt */ }",
+        expectedVersion: own.version,
+        clientSessionId: "tab-1",
+        clientSeq: 7,
+      });
+      expect(late.statusCode).toBe(200);
+      expect(contents(await open(student, id))["QueueTest.java"]).toBe(QUEUE_TEST.content);
+    });
+
+    it("moves files through all modes", async () => {
+      const untouched = student;
+      const worked = await login("fleissig", "student");
+      enroll(worked);
+      const id = await create([QUEUE, { path: "Knoten.java", content: "class Knoten {}" }]);
+      await open(untouched, id);
+      await save(worked, await open(worked, id), "Knoten.java", "class Knoten { int wert; }");
+      const withMode = (mode: AssignmentStarterFile["mode"], content = "class Knoten {}") =>
+        change(id, [QUEUE, { path: "Knoten.java", content, ...(mode ? { mode } : {}) }]);
+
+      // editable -> read-only
+      await withMode("readonly");
+      expect(contents(await open(untouched, id))).toEqual({
+        "Queue.java": QUEUE.content,
+        "Knoten.java": "class Knoten {}",
+      });
+      expect(contents(await open(worked, id))).toEqual({
+        "Queue.java": QUEUE.content,
+        "Knoten.java": "class Knoten {}",
+        "Knoten.java.eigene-fassung.txt": "class Knoten { int wert; }",
+      });
+
+      // read-only -> editable, with new content
+      await withMode("editable", "class Knoten { Knoten next; }");
+      const unlocked = await open(worked, id);
+      expect(fileOf(unlocked, "Knoten.java")).toMatchObject({
+        content: "class Knoten { Knoten next; }",
+      });
+      expect(fileOf(unlocked, "Knoten.java").readOnly).toBeUndefined();
+      const own = "class Knoten { Knoten next; int wert; }";
+      expect((await save(worked, unlocked, "Knoten.java", own)).statusCode).toBe(200);
+
+      // editable -> hidden: an untouched copy disappears, own work stays readable
+      await withMode("hidden", "class Knoten { Knoten next; }");
+      expect(Object.keys(contents(await open(untouched, id)))).toEqual(["Queue.java"]);
+      expect(contents(await open(worked, id))).toEqual({
+        "Queue.java": QUEUE.content,
+        "Knoten.java.eigene-fassung.txt": "class Knoten { int wert; }",
+        "Knoten.java.eigene-fassung-2.txt": own,
+      });
+
+      // hidden -> read-only
+      await withMode("readonly");
+      expect(fileOf(await open(untouched, id), "Knoten.java").readOnly).toBe(true);
+      expect(hiddenRows((await open(untouched, id)).id)).toEqual([]);
+    });
+
+    it("respects text that partners typed but the server has not stored yet", async () => {
+      const id = await create([QUEUE, { path: "Knoten.java", content: "abc" }]);
+      const ws = await open(student, id);
+      const file = fileOf(ws, "Knoten.java");
+      const base = `/workspaces/${ws.id}/collab`;
+      await call(student, "POST", `${base}/join`, {});
+      const push = (version: number, changes: unknown[]) =>
+        call(student, "POST", `${base}/files/${file.id}/updates`, {
+          version,
+          updates: [{ clientId: "c1", changes }],
+        });
+      expect((await push(1, [3, [0, "def"]])).statusCode).toBe(200);
+      const publish = vi.spyOn(backend.broker, "publish");
+
+      await change(id, [QUEUE, { path: "Knoten.java", content: "neu", mode: "readonly" }]);
+      expect(publish).toHaveBeenCalledWith(`workspace:${ws.id}`, {
+        type: "workspace.files_changed",
+        workspaceId: ws.id,
+      });
+      expect((await push(2, [6, [0, "ghi"]])).statusCode).toBe(200);
+      await backend.collabAuthority.flushWorkspace(Number(ws.id));
+      expect(contents(await open(student, id))).toEqual({
+        "Queue.java": QUEUE.content,
+        "Knoten.java": "neu",
+        "Knoten.java.eigene-fassung.txt": "abcdefghi",
+      });
+
+      // The open read-only file is reloaded, not served from memory.
+      const locked = fileOf(await open(student, id), "Knoten.java");
+      await call(student, "GET", `${base}/files/${locked.id}/state`);
+      await change(id, [QUEUE, { path: "Knoten.java", content: "noch neuer", mode: "readonly" }]);
+      const state = await call(student, "GET", `${base}/files/${locked.id}/state`);
+      expect(state.json()).toMatchObject({ content: "noch neuer", version: 2 });
+    });
+
+    it("says nothing to learners when only hidden tests change", async () => {
+      const id = await create([QUEUE, HIDDEN_TEST]);
+      const before = await open(student, id);
+      const publish = vi.spyOn(backend.broker, "publish");
+      await change(id, [QUEUE, { ...HIDDEN_TEST, content: "class Zebrafink {}" }]);
+      expect(publish).not.toHaveBeenCalled();
+      expect(await open(student, id)).toEqual(before);
+      expect(hiddenRows(before.id)[0]!.content_text).toBe("class Zebrafink {}");
+    });
+
+    it("keeps snapshots, and restoring one does not bring back old protected files", async () => {
+      const id = await create([QUEUE, QUEUE_TEST]);
+      const ws = await open(student, id);
+      await change(id, [QUEUE, { ...QUEUE_TEST, content: "class QueueTest { }" }]);
+      const { snapshots } = (
+        await call(student, "GET", `/workspaces/${ws.id}/snapshots`)
+      ).json() as { snapshots: Array<{ id: string }> };
+      const url = `/workspaces/${ws.id}/snapshots/${snapshots[0]!.id}`;
+      const old = (await call(student, "GET", url)).json() as {
+        files: Array<{ path: string; content: string }>;
+      };
+      expect(old.files.find((f) => f.path === "QueueTest.java")?.content).toBe(QUEUE_TEST.content);
+      expect((await call(student, "POST", `${url}/restore`, {})).statusCode).toBe(200);
+      expect((await call(teacher, "POST", `${url}/restore`, {})).statusCode).toBe(200);
+      expect(contents(await open(student, id))["QueueTest.java"]).toBe("class QueueTest { }");
+    });
+
+    it("does not touch submitted work and grades it with its own tests", async () => {
+      const id = await create([QUEUE, QUEUE_TEST]);
+      const ws = await open(student, id);
+      backend.dbManager.writeTx((db) => {
+        db.prepare("UPDATE workspaces SET is_readonly = 1 WHERE id = ?").run(Number(ws.id));
+      });
+      await change(id, [QUEUE, { ...QUEUE_TEST, content: "class QueueTest { }" }]);
+      expect((await open(student, id)).files).toEqual(ws.files);
+      expect((await grade(teacher, ws.id)).tests.map((t) => t.name)).toEqual(["QueueTest.leer"]);
+    });
+
+    it("leaves workspaces of a finished exam alone, also after it became an exercise", async () => {
+      const id = await create([QUEUE, QUEUE_TEST], {
+        preset: "exam",
+        dueAt: new Date(Date.now() - 60_000).toISOString(),
+      });
+      const paper = await open(student, id);
+      const trial = await open(teacher, id);
+      const corrected = { ...QUEUE_TEST, content: "class QueueTest { @Test void neu() { } }" };
+      const res = await patch(id, { starterFiles: [QUEUE, corrected] });
+      expect(res.statusCode, res.body).toBe(200);
+      expect((await open(student, id)).files).toEqual(paper.files);
+      expect(contents(await open(teacher, id))["QueueTest.java"]).toBe(corrected.content);
+
+      expect((await patch(id, { preset: "practice" })).statusCode).toBe(200);
+      await change(id, [QUEUE, { ...corrected, content: "class QueueTest { }" }]);
+      expect((await open(student, id)).files).toEqual(paper.files);
+      expect(contents(await open(teacher, id))["QueueTest.java"]).toBe("class QueueTest { }");
+      expect((await grade(student, paper.id)).tests.map((t) => t.name)).toEqual([
+        "QueueTest.leer",
+      ]);
+      expect(trial.id).not.toBe(paper.id);
+    });
+
+    it("carries read-only files, but no hidden tests, into an exam based on the workspace", async () => {
+      const ws = await open(student, await create([QUEUE, QUEUE_TEST, HIDDEN_TEST]));
+      const exam = await call(teacher, "POST", `/courses/${courseId}/exams`, {
+        title: "Änderungsaufgabe",
+        moduleKind: "java",
+        durationMinutes: 10,
+        startCode: "1234",
+        sourceMode: "student_workspace",
+        sourceAssignmentSlug: "q1-lds/schlange",
+      });
+      const examId = (exam.json() as { id: string }).id;
+      await call(teacher, "POST", `/exams/${examId}/state`, { state: "running" });
+      const entered = await call(student, "POST", `/exams/${examId}/enter`, { startCode: "1234" });
+      expect(entered.statusCode, entered.body).toBe(200);
+      const examWs = (entered.json() as { workspaceId: string }).workspaceId;
+      expect(examWs).not.toBe(ws.id);
+      expect(rows(examWs).map((row) => [row.path, row.is_locked, row.is_hidden_test])).toEqual([
+        ["Queue.java", 0, 0],
+        ["QueueTest.java", 1, 0],
+      ]);
+    });
+
+    it("updates a whole year group in one quick transaction", async () => {
+      const id = await create([QUEUE, QUEUE_TEST, HIDDEN_TEST]);
+      const first = await open(student, id);
+      backend.dbManager.writeTx((db) => {
+        const user = db.prepare(
+          "INSERT INTO users (school_id, username, display_name, school_role) SELECT school_id, ?, ?, 'student' FROM users WHERE id = ?",
+        );
+        const workspace = db.prepare(
+          "INSERT INTO workspaces (owner_id, course_id, assignment_id, kind, name) VALUES (?, ?, ?, 'java', 'Kopie')",
+        );
+        const files = db.prepare(
+          `INSERT INTO workspace_files (workspace_id, path, name, sorting_order, content_text, content_sha256, size_bytes, is_locked, is_hidden_test)
+           SELECT ?, path, name, sorting_order, content_text, content_sha256, size_bytes, is_locked, is_hidden_test
+             FROM workspace_files WHERE workspace_id = ?`,
+        );
+        for (let i = 0; i < 150; i += 1) {
+          const owner = user.run(`kopie${i}`, `Kopie ${i}`, student.userId).lastInsertRowid;
+          const ws = workspace.run(owner, courseId, Number(id)).lastInsertRowid;
+          files.run(ws, Number(first.id));
+        }
+      });
+      const started = performance.now();
+      await change(id, [
+        QUEUE,
+        { ...QUEUE_TEST, content: "class QueueTest { }" },
+        { ...HIDDEN_TEST, content: "class Zebrafink { }" },
+        { path: "Neu.java", content: "class Neu {}", mode: "readonly" },
+      ]);
+      expect(performance.now() - started).toBeLessThan(5_000);
+      const updated = backend.dbManager.read(
+        (db) =>
+          db
+            .prepare(
+              `SELECT COUNT(*) AS n FROM workspace_files
+                WHERE content_text IN ('class QueueTest { }', 'class Zebrafink { }', 'class Neu {}')`,
+            )
+            .get() as { n: number },
+      );
+      expect(updated.n).toBe(151 * 3);
+    });
+  });
+});
+
+/** Accepts every word over {a}, or none. */
+function automaton(accepting: boolean): string {
+  return JSON.stringify({
+    schema: "oide.automata.v1",
+    kind: "dfa",
+    alphabet: ["a"],
+    states: [{ id: "q0", label: "q0", x: 0, y: 0, isStart: true, isAccepting: accepting }],
+    transitions: [{ id: "t0", from: "q0", to: "q0", symbol: "a" }],
+  });
+}
+
+function blocks(text: string): string {
+  return JSON.stringify({
+    schema: "oide.blocks.v1",
+    mode: "turtle",
+    fibers: [
+      {
+        id: "f1",
+        trigger: "on_start",
+        blocks: [{ id: "b1", kind: "say", text: { kind: "string", value: text } }],
+      },
+    ],
+  });
+}

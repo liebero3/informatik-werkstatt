@@ -7,7 +7,9 @@ import {
   describeConflict,
   describeDeletion,
   describeExamEnd,
+  describeFileMode,
   describeRequestProblem,
+  describeStarterFiles,
   getAssignmentOptionLabel,
   rebaseAssignmentForm,
   sortArchivedLast,
@@ -74,6 +76,39 @@ describe("Assignment editor helpers (#181)", () => {
     expect(validateAssignmentChanges(unnamed)).toMatch(/Namen/);
     expect(validateAssignmentChanges({ title: "" })).toMatch(/Titel/);
     expect(validateAssignmentChanges({ starterFiles: [] })).toBeNull();
+  });
+
+  it("sends how learners may use a file, and „Bearbeitbar“ counts as unchanged (#186)", () => {
+    const form = createAssignmentForm(DETAIL);
+    const [file] = form.files;
+    expect(
+      buildAssignmentChanges(DETAIL, { ...form, files: [{ ...file!, mode: "editable" }] }),
+    ).toEqual({});
+    const locked = { ...file!, mode: "readonly" as const };
+    expect(buildAssignmentChanges(DETAIL, { ...form, files: [locked] })).toEqual({
+      starterFiles: [locked],
+    });
+    expect(
+      describeConflict(DETAIL, { ...DETAIL, starterFiles: [locked] }, form),
+    ).toMatchObject([
+      {
+        label: "Startdateien",
+        current: expect.stringContaining("Main.java (Schreibgeschützt)") as string,
+      },
+    ]);
+  });
+
+  it("explains who gets changed files (#186)", () => {
+    const own = { path: "Main.java", content: "" };
+    const locked = { ...own, mode: "readonly" as const };
+    expect(describeStarterFiles(DETAIL, [])).toContain("Standardvorlage");
+    expect(describeStarterFiles(DETAIL, [own, locked])).toContain("beim ersten Öffnen");
+    expect(describeStarterFiles(DETAIL, [locked])).toContain("zusätzlich die Standardvorlage");
+    const used = { ...DETAIL, workspaceCount: 3 };
+    expect(describeStarterFiles(used, [own])).toContain("bei allen aktualisiert");
+    expect(describeStarterFiles({ ...used, preset: "exam" }, [own])).toContain("Klausuren bleiben");
+    expect(describeFileMode("hidden", "java")).toContain("JUnit");
+    expect(describeFileMode("hidden", "web")).toContain("ohne Wirkung");
   });
 
   it("keeps archived assignments selectable but last and labelled", () => {

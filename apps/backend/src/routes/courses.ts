@@ -25,6 +25,8 @@ import {
   type UpdateAssignmentRequest,
 } from "@oide/contracts";
 import type { DatabaseManager } from "../db/database-manager.js";
+import type { RealtimeBroker } from "../realtime/broker.js";
+import type { CollabAuthority } from "../realtime/collab-authority.js";
 import type { GitObjectStore } from "../storage/git-object-store.js";
 import { sha256Hex } from "../auth/session-service.js";
 import {
@@ -32,6 +34,12 @@ import {
   isLearnerInCourse,
   readCourseRole,
 } from "../courses/assignment-access.js";
+import {
+  announceWorkspaceFileChanges,
+  initialWorkspaceFiles,
+  insertWorkspaceFiles,
+  readStarterFiles,
+} from "../courses/assignment-files.js";
 import {
   ASSIGNMENT_COLUMNS,
   AssignmentWriteError,
@@ -41,11 +49,10 @@ import {
   deleteAssignment,
   getAssignment,
   isExamLocked,
-  readStarterFiles,
   updateAssignment,
   type AssignmentRow,
 } from "../courses/assignment-store.js";
-import { loadWorkspaceDetail } from "./workspaces.js";
+import { canAccessHiddenFiles, loadWorkspaceDetail } from "./workspaces.js";
 
 const CreateCourseAssignmentBodySchema = Type.Object(
   {
@@ -223,48 +230,18 @@ function sendAssignmentWriteError(reply: FastifyReply, err: unknown): FastifyRep
 const NOT_ALLOWED_TO_EDIT_DE =
   "Du darfst die Aufgaben dieses Kurses nicht bearbeiten.";
 
-function defaultStarterFiles(
-  kind: ModuleKind,
-): Array<{ readonly path: string; readonly content: string }> {
-  switch (kind) {
-    case "java":
-      return [
-        {
-          path: "Main.java",
-          content:
-            "public class Main {\n    public static void main(String[] args) {\n        \n    }\n}\n",
-        },
-      ];
-    case "python":
-      return [{ path: "main.py", content: "# Python starter\n" }];
-    case "sql":
-      return [{ path: "query.sql", content: "-- SQL starter\nSELECT 1;\n" }];
-    case "web":
-      return [
-        {
-          path: "index.html",
-          content: "<!DOCTYPE html>\n<html>\n<body>\n</body>\n</html>\n",
-        },
-      ];
-    case "struktogramm":
-      return [{ path: "diagram.json", content: "{}\n" }];
-    case "automata":
-      return [{ path: "automaton.json", content: "{}\n" }];
-    case "blocks":
-      return [{ path: "blocks.json", content: "{}\n" }];
-  }
-}
-
 export interface RegisterCourseRoutesOptions {
   readonly dbManager: DatabaseManager;
   readonly gitStore: GitObjectStore;
+  readonly broker: RealtimeBroker;
+  readonly collabAuthority: CollabAuthority;
 }
 
 export function registerCourseRoutes(
   app: FastifyInstance,
   options: RegisterCourseRoutesOptions,
 ): void {
-  const { dbManager, gitStore } = options;
+  const { dbManager, gitStore, broker, collabAuthority } = options;
 
   // GET /api/v2/courses
   app.get(
@@ -998,7 +975,7 @@ export function registerCourseRoutes(
       const { expectedUpdatedAt, slug, ...patch } =
         request.body as UpdateAssignmentRequest;
       try {
-        const detail = dbManager.writeTx((db) => {
+        const { detail, fileChanges } = dbManager.writeTx((db) => {
           const { assignment } = managed;
           if (slug !== undefined && slug !== assignment.slug) {
             throw new AssignmentWriteError(
@@ -1008,9 +985,15 @@ export function registerCourseRoutes(
           }
           const updated = updateAssignment(db, assignment, patch, {
             expectedUpdatedAt,
+            readLiveContent: (workspaceId, fileId) =>
+              collabAuthority.readUnsavedContent(workspaceId, fileId),
           });
-          return readAssignmentDetail(db, updated.assignment);
+          return {
+            detail: readAssignmentDetail(db, updated.assignment),
+            fileChanges: updated.fileChanges,
+          };
         }, "assignments:update");
+        announceWorkspaceFileChanges(fileChanges, { collabAuthority, broker });
         return reply.code(200).send(detail);
       } catch (err: unknown) {
         return sendAssignmentWriteError(reply, err);
@@ -1119,6 +1102,16 @@ export function registerCourseRoutes(
         });
       }
 
+      const includeHidden = canAccessHiddenFiles(
+        dbManager,
+        {
+          owner_id: userId,
+          owner_school_id: principalSchoolId,
+          course_id: assignment.course_id,
+        },
+        principal,
+      );
+
       // Return existing workspace if already opened by this user.
       const existingWs = dbManager.read((db) => {
         return db
@@ -1131,11 +1124,7 @@ export function registerCourseRoutes(
       });
 
       if (existingWs !== undefined) {
-        const detail = loadWorkspaceDetail(
-          dbManager,
-          existingWs.id,
-          principal.schoolRole !== "student",
-        )!;
+        const detail = loadWorkspaceDetail(dbManager, existingWs.id, includeHidden)!;
         return reply.code(200).send(detail);
       }
 
@@ -1146,22 +1135,7 @@ export function registerCourseRoutes(
         return reply.code(403).send(assignmentNotAvailableError(assignment.visibility));
       }
 
-      // Extract starter files from assignment config_json or fallback defaults.
-      const ownStarterFiles = readStarterFiles(assignment);
-      const starterFiles =
-        ownStarterFiles.length > 0
-          ? ownStarterFiles
-          : defaultStarterFiles(assignment.kind);
-
-      const preparedFiles = starterFiles.map((f) => ({
-        path: f.path,
-        name: f.path.split("/").pop() || f.path,
-        content: f.content,
-        sha256: sha256Hex(f.content),
-        sizeBytes: Buffer.byteLength(f.content, "utf8"),
-      }));
-
-      const newWsId = dbManager.writeTx((db) => {
+      const { wsId: newWsId, visibleFiles } = dbManager.writeTx((db) => {
         const res = db
           .prepare(
             `INSERT INTO workspaces (
@@ -1177,33 +1151,18 @@ export function registerCourseRoutes(
           );
         const wsId = Number(res.lastInsertRowid);
 
-        const insertFile = db.prepare(
-          `INSERT INTO workspace_files (
-             workspace_id, path, name, sorting_order, content_text, content_sha256, size_bytes
-           ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        );
-
-        let order = 0;
-        for (const f of preparedFiles) {
-          insertFile.run(
+        return {
+          wsId,
+          visibleFiles: insertWorkspaceFiles(
+            db,
             wsId,
-            f.path,
-            f.name,
-            order++,
-            f.content,
-            f.sha256,
-            f.sizeBytes,
-          );
-        }
-
-        return wsId;
+            initialWorkspaceFiles(assignment.kind, readStarterFiles(assignment)),
+          ),
+        };
       }, "assignments:open-workspace");
 
       // Initialize immutable refs/oide/baseline in bare Git store OUTSIDE writeTx!
-      const fileMap = new Map<string, string>();
-      for (const f of preparedFiles) {
-        fileMap.set(f.path, f.content);
-      }
+      const fileMap = new Map(visibleFiles.map((f) => [f.path, f.content]));
       const baselineCommit = await gitStore.commitSnapshot({
         workspaceId: newWsId,
         ref: "refs/oide/baseline",
@@ -1224,16 +1183,12 @@ export function registerCourseRoutes(
           baselineCommit.oid,
           baselineCommit.treeOid,
           `Baseline for assignment ${assignment.slug}`,
-          preparedFiles.length,
+          visibleFiles.length,
           nowIso,
         );
       }, "assignments:record-baseline");
 
-      const detail = loadWorkspaceDetail(
-        dbManager,
-        newWsId,
-        principal.schoolRole !== "student",
-      )!;
+      const detail = loadWorkspaceDetail(dbManager, newWsId, includeHidden)!;
       return reply.code(201).send(detail);
     },
   );
