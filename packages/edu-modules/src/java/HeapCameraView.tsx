@@ -12,7 +12,7 @@ import {
   StopIcon,
 } from "@oide/ui";
 import { computeHeapLayout, isAdtContainer } from "./heap-layout.js";
-import type { HeapObjectDiff } from "./java-debugger.js";
+import { formatJavaFileName, type HeapObjectDiff } from "./java-debugger.js";
 
 export interface HeapCameraViewProps {
   readonly snapshot: HeapSnapshot | null;
@@ -231,7 +231,14 @@ export function HeapCameraView({
                   <div style={{ fontWeight: 600, fontSize: "13px", color: accent }}>
                     [{badgeText}] {inc.titleDe}
                   </div>
-                  <div style={{ fontSize: "12.5px", marginTop: "2px" }}>{inc.messageDe}</div>
+                  <div style={{ fontSize: "12.5px", marginTop: "2px" }}>
+                    {inc.line !== undefined ? (
+                      <strong>
+                        {inc.uri !== undefined ? `${formatJavaFileName(inc.uri)}, ` : ""}Zeile {inc.line}:{" "}
+                      </strong>
+                    ) : null}
+                    {inc.messageDe}
+                  </div>
                   <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)", marginTop: "2px" }}>
                     Tipp: {inc.suggestionDe}
                   </div>

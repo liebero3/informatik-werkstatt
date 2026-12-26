@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ThemeId, UiProfileId } from "@oide/contracts";
 import type { CommandBatchPacket } from "@oide/contracts/stage-protocol";
+import type { SourceLocation } from "@oide/java-engine/bytecode";
 import type { Diagnostic, QuickFix } from "@oide/java-engine/contracts";
 import type { PointerIncident } from "@oide/java-engine/inspector";
 import { applyQuickFixToSource } from "@oide/java-engine/lsp";
@@ -63,17 +64,20 @@ import {
   buildJavaWatchTimeline,
   continueJavaDebugSession,
   extractSourcePreviewLines,
+  formatJavaFileName,
   startJavaDebugSession,
   stepJavaDebugBack,
   stepJavaDebugForward,
   type DebugStepRecord,
   type HeapObjectDiff,
+  type JavaBreakpoints,
   type JavaDebugSession,
 } from "./java-debugger.js";
 import { resolveJavaFileBarActions } from "./java-file-controls.js";
 
 const EMPTY_POINTER_INCIDENTS: readonly PointerIncident[] = [];
 const EMPTY_HEAP_DIFFS: readonly HeapObjectDiff[] = [];
+const NO_BREAKPOINTS: ReadonlySet<number> = new Set();
 
 const JAVA_TOUCH_CONTROL_STYLE = {
   minHeight: "var(--oide-touch-min, 44px)",
@@ -202,6 +206,24 @@ export function resolveJavaActiveFileUri(activeFilePath?: string): string {
   return `ws:///${activeFilePath.replace(/^\/+/, "")}`;
 }
 
+/** Returns `breakpoints` with those of `fromUri` moved to `toUri`, or removed if `toUri` is `null`. */
+export function moveJavaBreakpoints(
+  breakpoints: JavaBreakpoints,
+  fromUri: string,
+  toUri: string | null,
+): JavaBreakpoints {
+  const lines = breakpoints.get(fromUri);
+  if (lines === undefined) {
+    return breakpoints;
+  }
+  const next = new Map(breakpoints);
+  next.delete(fromUri);
+  if (toUri !== null) {
+    next.set(toUri, lines);
+  }
+  return next;
+}
+
 /** Builds `WorkerSourceFile[]` for all non-active `.java` files in a multi-file project. */
 export function buildJavaExtraFiles(
   projectFiles: readonly JavaProjectFile[] | undefined,
@@ -223,6 +245,12 @@ export function buildJavaExtraFiles(
     extras.push({ uri, source: file.content });
   }
   return extras;
+}
+
+function resolveStepLocation(rec: DebugStepRecord | undefined): SourceLocation | null {
+  return rec !== undefined && rec.uri !== null && rec.line !== null
+    ? { uri: rec.uri, line: rec.line }
+    : null;
 }
 
 /** Splits optional pre-filled stdin text into lines (empty string -> empty list). */
@@ -456,6 +484,7 @@ export function JavaWorkspaceView({
   const [diagnostics, setDiagnostics] = useState<readonly Diagnostic[]>([]);
   const [diagnosticsSource, setDiagnosticsSource] = useState<string | null>(null);
   const [trap, setTrap] = useState<VmTrap | null>(null);
+  const [trapLocation, setTrapLocation] = useState<SourceLocation | null>(null);
   const [exitStatus, setExitStatus] = useState<string>("idle");
   const [lastSteps, setLastSteps] = useState<number>(0);
 
@@ -646,9 +675,10 @@ export function JavaWorkspaceView({
   const debugSessionRef = useRef<JavaDebugSession | null>(null);
   const [debugStep, setDebugStep] = useState<DebugStepRecord | null>(null);
   const [debugStepRev, setDebugStepRev] = useState<number>(0);
-  const [breakpoints, setBreakpoints] = useState<ReadonlySet<number>>(() => new Set());
-  const breakpointsRef = useRef<ReadonlySet<number>>(breakpoints);
+  const [breakpoints, setBreakpoints] = useState<JavaBreakpoints>(() => new Map());
+  const breakpointsRef = useRef<JavaBreakpoints>(breakpoints);
   breakpointsRef.current = breakpoints;
+  const activeFileBreakpoints = breakpoints.get(activeFileUri) ?? NO_BREAKPOINTS;
   const [showVmDetails, setShowVmDetails] = useState<boolean>(false);
   const showVmDetailsRef = useRef<boolean>(showVmDetails);
   showVmDetailsRef.current = showVmDetails;
@@ -667,14 +697,15 @@ export function JavaWorkspaceView({
   );
 
   const handleToggleBreakpoint = useCallback((lineNumber: number) => {
+    const uri = activeFileUriRef.current;
     setBreakpoints((prev) => {
-      const next = new Set(prev);
-      if (next.has(lineNumber)) {
-        next.delete(lineNumber);
+      const lines = new Set(prev.get(uri));
+      if (lines.has(lineNumber)) {
+        lines.delete(lineNumber);
       } else {
-        next.add(lineNumber);
+        lines.add(lineNumber);
       }
-      return next;
+      return new Map(prev).set(uri, lines);
     });
   }, []);
 
@@ -824,7 +855,7 @@ export function JavaWorkspaceView({
       return;
     }
     clearDebugSession();
-    setBreakpoints((cur) => (cur.size === 0 ? cur : new Set()));
+    setBreakpoints((cur) => (cur.size === 0 ? cur : new Map()));
     setWatchedVar("");
     setPinnedRuns(clearPinnedRunSnapshots());
     setSelectedPinnedRunId(null);
@@ -875,6 +906,20 @@ export function JavaWorkspaceView({
     };
   }, [handleStopRun, isRunning]);
 
+  // Bring the file with the current debug line into the editor (#183).
+  const showDebugFile = useCallback(
+    (rec: DebugStepRecord | null) => {
+      if (rec === null || rec.uri === null || rec.uri === activeFileUriRef.current) {
+        return;
+      }
+      const file = projectFiles?.find((f) => resolveJavaActiveFileUri(f.path) === rec.uri);
+      if (file !== undefined) {
+        onSelectFile?.(file.path);
+      }
+    },
+    [onSelectFile, projectFiles],
+  );
+
   const runJava = useCallback(
     (
       sourceToRun: string,
@@ -915,6 +960,7 @@ export function JavaWorkspaceView({
         setStdout(started.stdout);
         setStderr(started.stderr);
         setTrap(started.trap);
+        setTrapLocation(resolveStepLocation(started.session?.steps[0]));
         setExitStatus(started.exitStatus);
         setLastSteps(started.session?.steps[0]?.vmStepIndex ?? 0);
 
@@ -930,6 +976,7 @@ export function JavaWorkspaceView({
           const initialStep = started.session.steps[0] ?? null;
           setDebugStep(initialStep);
           setDebugStepRev((r) => r + 1);
+          showDebugFile(initialStep);
           requestPanelTab("timetravel");
         } else {
           clearDebugSession();
@@ -1002,6 +1049,7 @@ export function JavaWorkspaceView({
           setStdout(res.stdout);
           setStderr(res.stderr);
           setTrap(res.trap ?? null);
+          setTrapLocation(res.trapLocation ?? null);
           setExitStatus(isAwaiting ? "awaiting_input" : res.exitStatus);
           setAwaitingInput(isAwaiting);
           setInputPrompt(isAwaiting ? (res.inputPrompt ?? "") : "");
@@ -1028,7 +1076,7 @@ export function JavaWorkspaceView({
           }
         });
     },
-    [clearDebugSession, requestPanelTab, stdinPrefillText],
+    [clearDebugSession, requestPanelTab, showDebugFile, stdinPrefillText],
   );
 
   const handleSubmitStdinLine = useCallback(() => {
@@ -1108,6 +1156,8 @@ export function JavaWorkspaceView({
     setDebugStepRev((r) => r + 1);
     setStdout(rec.stdout);
     setTrap(rec.trap);
+    setTrapLocation(resolveStepLocation(rec));
+    showDebugFile(rec);
     setLastSteps(rec.vmStepIndex);
     setExitStatus(rec.trap !== null ? "trap" : "ok");
     const drewAnything =
@@ -1119,7 +1169,7 @@ export function JavaWorkspaceView({
       setStagePackets(session.turtleEngine.getPackets());
       setHasStageOutput(true);
     }
-  }, []);
+  }, [showDebugFile]);
 
   const handleStepBack = useCallback(() => {
     const session = debugSessionRef.current;
@@ -1133,10 +1183,7 @@ export function JavaWorkspaceView({
   const handleStepForward = useCallback(() => {
     const session = debugSessionRef.current;
     if (!session) return;
-    const next = stepJavaDebugForward(session, {
-      showVmDetails: showVmDetailsRef.current,
-      breakpoints: breakpointsRef.current,
-    });
+    const next = stepJavaDebugForward(session, { showVmDetails: showVmDetailsRef.current });
     syncAfterDebugStep(session, next);
   }, [syncAfterDebugStep]);
 
@@ -1275,7 +1322,7 @@ export function JavaWorkspaceView({
       setStdinEofSent(false);
       setExitStatus((status) => (status === "awaiting_input" ? "idle" : status));
       clearDebugSession();
-      setBreakpoints(new Set());
+      setBreakpoints((cur) => moveJavaBreakpoints(cur, activeFileUriRef.current, null));
       setPinnedRuns(clearPinnedRunSnapshots());
       setSelectedPinnedRunId(null);
       setShowCompareSourceDiff(false);
@@ -1359,9 +1406,15 @@ export function JavaWorkspaceView({
     if (validation.normalized === oldPath) {
       return;
     }
-    void Promise.resolve(onRenameFile(oldPath, validation.normalized)).catch((err: unknown) => {
-      setFileActionError(err instanceof Error ? err.message : String(err));
-    });
+    void Promise.resolve(onRenameFile(oldPath, validation.normalized)).then(
+      () => {
+        const newUri = resolveJavaActiveFileUri(validation.normalized);
+        setBreakpoints((cur) => moveJavaBreakpoints(cur, resolveJavaActiveFileUri(oldPath), newUri));
+      },
+      (err: unknown) => {
+        setFileActionError(err instanceof Error ? err.message : String(err));
+      },
+    );
   }, [examMode, onRenameFile, projectFiles, readOnly, renameValue, renamingPath]);
 
   const handleRequestDeleteProjectFile = useCallback(
@@ -1407,9 +1460,12 @@ export function JavaWorkspaceView({
     }
     setPendingDeletePath(null);
     setFileActionError(null);
-    void Promise.resolve(onDeleteFile(path)).catch((err: unknown) => {
-      setFileActionError(err instanceof Error ? err.message : String(err));
-    });
+    void Promise.resolve(onDeleteFile(path)).then(
+      () => setBreakpoints((cur) => moveJavaBreakpoints(cur, resolveJavaActiveFileUri(path), null)),
+      (err: unknown) => {
+        setFileActionError(err instanceof Error ? err.message : String(err));
+      },
+    );
   }, [examMode, onDeleteFile, pendingDeletePath, projectFiles, readOnly]);
 
   const userDiagnostics = useMemo(() => {
@@ -1523,7 +1579,13 @@ export function JavaWorkspaceView({
     [stdinHistoryLines, stdinPrefillCount],
   );
 
-  const activeDebugLine = debugStep !== null ? debugStep.line : null;
+  const activeDebugLine =
+    debugStep !== null && debugStep.uri === activeFileUri ? debugStep.line : null;
+  const isMultiFileDebug = (debugSessionRef.current?.sources.size ?? 0) > 1;
+  const debugPositionDe =
+    debugStep === null || debugStep.uri === null || debugStep.line === null
+      ? null
+      : `${isMultiFileDebug ? `${formatJavaFileName(debugStep.uri)}, ` : ""}Zeile ${debugStep.line}`;
   const heapSnap = debugStep !== null ? debugStep.heapSnapshot : null;
   const pointerIncidents: readonly PointerIncident[] =
     debugStep !== null ? debugStep.pointerIncidents : EMPTY_POINTER_INCIDENTS;
@@ -1535,8 +1597,18 @@ export function JavaWorkspaceView({
     debugStep !== null && !debugStep.halted && debugStep.trap === null;
 
   const sourcePreviewLines = useMemo(
-    () => extractSourcePreviewLines(value, activeDebugLine, breakpoints, 1),
-    [activeDebugLine, breakpoints, value],
+    () => {
+      if (debugStep === null || debugStep.uri === null) {
+        return [];
+      }
+      return extractSourcePreviewLines(
+        debugSessionRef.current?.sources.get(debugStep.uri)?.join("\n") ?? "",
+        debugStep.line,
+        breakpoints.get(debugStep.uri) ?? NO_BREAKPOINTS,
+        1,
+      );
+    },
+    [breakpoints, debugStep],
   );
 
   const watchTimeline = useMemo(() => {
@@ -1834,7 +1906,14 @@ export function JavaWorkspaceView({
 
         {trap !== null ? (
           <div role="alert" class="oide-card oide-card--error">
-            <strong>Laufzeitfehler ({trap.kind}):</strong> {trap.message}
+            <strong>
+              Laufzeitfehler
+              {trapLocation !== null
+                ? ` in ${formatJavaFileName(trapLocation.uri)}, Zeile ${trapLocation.line}`
+                : ""}{" "}
+              ({trap.kind}):
+            </strong>{" "}
+            {trap.message}
           </div>
         ) : null}
 
@@ -2175,6 +2254,7 @@ export function JavaWorkspaceView({
       stdinPrefillOpen,
       stdinPrefillText,
       trap,
+      trapLocation,
       userDiagnostics,
       visibleInputPrompt,
     ],
@@ -2386,10 +2466,10 @@ export function JavaWorkspaceView({
               </button>
               <span style={{ fontSize: "12.5px", color: "var(--oide-fg-muted)", marginLeft: "auto" }}>
                 Schritt <strong style={{ color: "var(--oide-fg)" }}>{debugStep.sourceStepIndex}</strong>
-                {debugStep.line !== null ? (
+                {debugPositionDe !== null ? (
                   <>
                     {" "}
-                    · Zeile <strong style={{ color: "var(--oide-fg)" }}>{debugStep.line}</strong>
+                    · <strong style={{ color: "var(--oide-fg)" }}>{debugPositionDe}</strong>
                   </>
                 ) : null}{" "}
                 · <code>{debugStep.displayMethodName}</code>
@@ -2426,6 +2506,12 @@ export function JavaWorkspaceView({
                     <span>{pl.text}</span>
                   </div>
                 ))}
+              </div>
+            ) : null}
+
+            {debugStep.returnedFrom !== null ? (
+              <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
+                Zurück aus <code>{debugStep.returnedFrom}</code>. Der Rest dieser Zeile läuft im nächsten Schritt.
               </div>
             ) : null}
 
@@ -2654,6 +2740,7 @@ export function JavaWorkspaceView({
       canStepBack,
       canStepForward,
       debugHeapDiffs,
+      debugPositionDe,
       debugStep,
       handleContinueDebug,
       handleStepBack,
@@ -2680,7 +2767,7 @@ export function JavaWorkspaceView({
           {...(debugStep !== null
             ? {
                 stepLabelDe: `Schritt ${debugStep.sourceStepIndex}${
-                  debugStep.line !== null ? ` · Zeile ${debugStep.line}` : ""
+                  debugPositionDe !== null ? ` · ${debugPositionDe}` : ""
                 } · ${debugStep.displayMethodName}`,
               }
             : {})}
@@ -2699,6 +2786,7 @@ export function JavaWorkspaceView({
       canStepBack,
       canStepForward,
       debugHeapDiffs,
+      debugPositionDe,
       debugStep,
       handleContinueDebug,
       handleResetDebug,
@@ -3282,7 +3370,7 @@ export function JavaWorkspaceView({
             readOnly={effectiveReadOnly}
             diagnostics={editorDiagnostics}
             lspProvider={javaLspProvider}
-            breakpoints={breakpoints}
+            breakpoints={activeFileBreakpoints}
             onToggleBreakpoint={handleToggleBreakpoint}
             activeDebugLine={activeDebugLine}
             {...(collab !== undefined ? { collab } : {})}
@@ -3316,7 +3404,7 @@ export function JavaWorkspaceView({
               readOnly={effectiveReadOnly}
               diagnostics={editorDiagnostics}
               lspProvider={javaLspProvider}
-              breakpoints={breakpoints}
+              breakpoints={activeFileBreakpoints}
               onToggleBreakpoint={handleToggleBreakpoint}
               activeDebugLine={activeDebugLine}
               {...(collab !== undefined ? { collab } : {})}

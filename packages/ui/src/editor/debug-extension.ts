@@ -264,7 +264,6 @@ export const debugEditorTheme: Extension = EditorView.theme({
     alignItems: "center",
     justifyContent: "center",
     padding: "0 2px",
-    minHeight: "100%",
   },
   ".cm-gutter.oide-cm6-debug-gutter .cm-gutterElement:hover": {
     backgroundColor: "var(--oide-accent-soft)",
@@ -298,6 +297,29 @@ export const debugEditorTheme: Extension = EditorView.theme({
     borderLeft: "3px solid var(--oide-accent)",
     fontWeight: "500",
   },
+});
+
+/**
+ * Centers the active debug line by scrolling the editor only. CodeMirror's default would go on
+ * to center the line in every surrounding container as well, which shifts the whole page when
+ * the line is near the end of the file.
+ */
+const debugLineScrollHandler: Extension = EditorView.scrollHandler.of((view, range, { y }) => {
+  const activeLine = view.state.field(activeDebugLineField);
+  if (y !== "center" || activeLine === null || activeLine > view.state.doc.lines) {
+    return false;
+  }
+  if (range.head !== view.state.doc.line(activeLine).from) {
+    return false;
+  }
+  // `coordsAtPos` is not allowed here; CodeMirror has already rendered the line, so measure it.
+  const line = view.contentDOM.querySelector(".oide-cm6-debug-line")?.getBoundingClientRect();
+  if (line !== undefined) {
+    const box = view.scrollDOM.getBoundingClientRect();
+    view.scrollDOM.scrollTop += (line.top + line.bottom - box.top - box.bottom) / 2;
+    view.scrollDOM.scrollLeft = 0;
+  }
+  return true;
 });
 
 export interface DebugExtensionOptions {
@@ -395,6 +417,7 @@ export function createDebugExtension(options: DebugExtensionOptions = {}): Exten
     markersField,
     debugGutter,
     debugKeymap,
+    debugLineScrollHandler,
     debugEditorTheme,
   ];
 }

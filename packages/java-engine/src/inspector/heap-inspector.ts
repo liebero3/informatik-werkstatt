@@ -125,6 +125,8 @@ export interface PointerIncident {
   readonly affectedEdges?: readonly PointerIncidentEdge[];
   readonly aliasLabels?: readonly string[];
   readonly line?: number;
+  /** Source file of `line`, if the caller knows it. */
+  readonly uri?: string;
   readonly canStepBack?: boolean;
 }
 
@@ -590,10 +592,12 @@ export function captureHeapSnapshot(
     const locals: HeapStackSlot[] = [];
 
     if (localSlots && localSlots.length > 0) {
-      // Deduplicate by reg (keep last bound name for a slot if shadowed)
+      // Deduplicate by reg (keep last bound name for a slot if shadowed); out-of-scope slots hold
+      // temporaries or values of other variables
       const byReg = new Map<number, string>();
       for (const slot of localSlots) {
-        if (slot.reg >= 0 && slot.reg < regVals.length) {
+        const inScope = frame.pc >= slot.fromPc && frame.pc < slot.toPc;
+        if (inScope && slot.reg >= 0 && slot.reg < regVals.length) {
           byReg.set(slot.reg, slot.name);
         }
       }

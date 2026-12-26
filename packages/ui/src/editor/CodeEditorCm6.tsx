@@ -973,6 +973,13 @@ export function CodeEditorCm6({
           Transaction.addToHistory.of(false),
         ],
       });
+      // The debugger may have switched files: the scroll above still used the old document.
+      const debugLine = activeDebugLineRef.current;
+      if (debugLine !== null && debugLine >= 1 && debugLine <= view.state.doc.lines) {
+        view.dispatch({
+          effects: EditorView.scrollIntoView(view.state.doc.line(debugLine).from, { y: "center" }),
+        });
+      }
     }
   }, [value]);
 

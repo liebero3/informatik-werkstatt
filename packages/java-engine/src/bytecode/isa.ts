@@ -6,6 +6,8 @@
  * zero `node:*` imports.
  */
 
+import { LineTableBuilder, type FunctionLineTable } from "./line-table.js";
+
 export const ValueTag = {
   UNINIT: 0,
   INT: 1,
@@ -241,6 +243,7 @@ export class FunctionBuilder {
   private readonly code: number[] = [];
   private readonly labels: (number | undefined)[] = [];
   private readonly fixups: PendingFixup[] = [];
+  private readonly lineTable = new LineTableBuilder();
   private readonly id: number;
   private readonly name: string;
   private readonly paramCount: number;
@@ -255,6 +258,24 @@ export class FunctionBuilder {
 
   get currentPc(): number {
     return this.code.length;
+  }
+
+  /** Source line of the instructions emitted next (`0` = none). */
+  get sourceLine(): number {
+    return this.lineTable.line;
+  }
+
+  setSourceLine(file: number, line: number): void {
+    this.lineTable.setLine(this.code.length, file, line);
+  }
+
+  /** Marks the next instruction as a place where the debugger can stop; see `SourceStepPoint`. */
+  markStep(file: number, line: number, repeats = false): void {
+    this.lineTable.addStep(this.code.length, file, line, repeats);
+  }
+
+  buildLineTable(): FunctionLineTable {
+    return this.lineTable.build();
   }
 
   ensureRegs(count: number): void {
@@ -433,6 +454,11 @@ export class ProgramBuilder {
   setHostFunctionCount(count: number): this {
     this.hostFunctionCount = count;
     return this;
+  }
+
+  /** Line tables of all functions, indexed by function id. */
+  buildLineTables(): readonly FunctionLineTable[] {
+    return this.functions.map((f) => f.buildLineTable());
   }
 
   build(): CompiledProgram {

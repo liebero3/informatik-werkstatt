@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  buildJavaSourceIndex,
   buildJavaWatchTimeline,
   continueJavaDebugSession,
   extractSourcePreviewLines,
@@ -115,10 +114,6 @@ describe("Java source-line debugger & change highlights (Issue #121)", () => {
 }
 `;
 
-    const index = buildJavaSourceIndex(source);
-    expect(index.methodsByQualified.has("Main.doppelt")).toBe(true);
-    expect(index.methodsByQualified.has("Main.main")).toBe(true);
-
     const started = startJavaDebugSession({
       source,
       uri: "ws:///Main.java",
@@ -129,7 +124,7 @@ describe("Java source-line debugger & change highlights (Issue #121)", () => {
 
     // Continue with breakpoint on line 3 (`int ergebnis = x * 2;`)
     const paused = continueJavaDebugSession(session, {
-      breakpoints: new Set([3]),
+      breakpoints: new Map([["ws:///Main.java", new Set([3])]]),
     });
     expect(paused.displayMethodName).toContain("doppelt");
     expect(paused.line).toBe(3);
