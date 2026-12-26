@@ -46,10 +46,18 @@ import {
   getModuleKindLabelDe,
   getMoreMenuSummary,
   getPresetLabelDe,
+  MODULE_KIND_OPTIONS,
   partitionCockpitNavItems,
+  PRESET_OPTIONS,
   resolveAssignmentSelectionState,
   type CockpitTab,
 } from "./cockpit-nav-helpers.js";
+import {
+  canEditAssignments,
+  getAssignmentOptionLabel,
+  sortArchivedLast,
+} from "./assignment-editor-helpers.js";
+import { AssignmentEditor } from "./AssignmentEditor.js";
 import {
   buildAssignmentCanonicalSlug,
   buildCourseCanonicalSlug,
@@ -59,28 +67,6 @@ import { ExamControlPanel } from "./ExamControlPanel.js";
 import { HelpQueuePanel } from "./HelpQueuePanel.js";
 import { OralExamPanel } from "./OralExamPanel.js";
 import "./control.css";
-
-const MODULE_KINDS: readonly {
-  readonly id: ModuleKind;
-  readonly label: string;
-}[] = [
-  { id: "struktogramm", label: "Struktogramm" },
-  { id: "java", label: "Java 21" },
-  { id: "sql", label: "SQL (SQLite)" },
-  { id: "python", label: "Python" },
-  { id: "web", label: "Web (HTML/CSS/JS)" },
-  { id: "blocks", label: "Blöcke (Kl. 6)" },
-  { id: "automata", label: "Automaten" },
-];
-
-const PRESETS: readonly {
-  readonly id: PedagogicalPreset;
-  readonly label: string;
-}[] = [
-  { id: "practice", label: "Übung" },
-  { id: "abitur_training", label: "Abitur-Training" },
-  { id: "exam", label: "Klausur" },
-];
 
 const BUG_STATUSES: readonly BugClusterStatus[] = [
   "new",
@@ -162,6 +148,11 @@ export function CockpitApp() {
   const [assignmentsLoading, setAssignmentsLoading] = useState<boolean>(false);
   const [selectedAssignmentId, setSelectedAssignmentId] = useState<string>("");
   const [openHelpCount, setOpenHelpCount] = useState<number>(0);
+  // The open editor survives switching tabs or courses, so nothing typed gets lost.
+  const [editing, setEditing] = useState<{
+    readonly assignmentId: string;
+    readonly courseId: string;
+  } | null>(null);
 
   // Collapsible Course & Assignment creation drawer (behind explicit action)
   const [showCreateForms, setShowCreateForms] = useState<boolean>(false);
@@ -337,7 +328,7 @@ export function CockpitApp() {
           );
         }
         const list = (await res.json()) as AssignmentSummary[];
-        setAssignments(list);
+        setAssignments(sortArchivedLast(list));
       } finally {
         setAssignmentsLoading(false);
       }
@@ -564,6 +555,7 @@ export function CockpitApp() {
       setSelectedCourseId("");
       setAssignments([]);
       setSelectedAssignmentId("");
+      setEditing(null);
       setBugClusters([]);
       setOpenHelpCount(0);
       resetBeamerState();
@@ -620,6 +612,13 @@ export function CockpitApp() {
     assignmentSelection.status === "missing"
       ? ""
       : (effectiveAssignment?.id ?? "");
+
+  const canEdit = canEditAssignments(selectedCourse?.role);
+  const isEditorVisible =
+    editing !== null && tab === "lesson" && editing.courseId === selectedCourseId;
+  const archivedCount = assignments.filter(
+    (a) => a.visibility === "archived",
+  ).length;
 
   const handleSelectCourse = useCallback((courseId: string) => {
     setSelectedCourseId(courseId);
@@ -752,8 +751,74 @@ export function CockpitApp() {
     await loadAssignments(selectedCourseId);
     setSelectedAssignmentId(created.id);
     setShowCreateForms(false);
+    setEditing({ assignmentId: created.id, courseId: created.courseId });
     setNotice(
-      `Aufgabe „${created.title}“ (${getModuleKindLabelDe(created.moduleKind)}) erstellt.`,
+      `Aufgabe „${created.title}“ (${getModuleKindLabelDe(created.moduleKind)}) erstellt. Ergänze jetzt Auftrag und Startdateien.`,
+    );
+  };
+
+  const handleAssignmentChanged = (message: string) => {
+    setErrorMsg(null);
+    setNotice(message);
+    void loadAssignments(selectedCourseId).catch((err: unknown) => {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Fehler beim Laden der Aufgaben",
+      );
+    });
+  };
+
+  const renderAssignmentRow = (assign: AssignmentSummary) => {
+    const isSelected = assign.id === activeAssignmentId;
+    return (
+      <li
+        key={assign.id}
+        class={`oide-ctrl-list-item${isSelected ? " oide-ctrl-list-item--accent" : ""}`}
+      >
+        <button
+          type="button"
+          class="oide-ctrl-assignment-pick"
+          aria-pressed={isSelected}
+          onClick={() => setSelectedAssignmentId(assign.id)}
+        >
+          <span class="oide-ctrl-full-title">{assign.title}</span>
+          <span class="oide-ctrl-row" style={{ marginTop: "4px" }}>
+            <span class="oide-ctrl-badge">
+              {getModuleKindLabelDe(assign.moduleKind)}
+            </span>
+            <span class="oide-ctrl-badge">{getPresetLabelDe(assign.preset)}</span>
+            {isSelected ? (
+              <span class="oide-ctrl-badge oide-ctrl-badge--accent">
+                Ausgewählt
+              </span>
+            ) : null}
+          </span>
+        </button>
+        <span class="oide-ctrl-row">
+          {canEdit ? (
+            <button
+              type="button"
+              class="oide-btn oide-ctrl-touch-btn"
+              aria-label={`${assign.title} bearbeiten`}
+              onClick={() => {
+                setNotice(null);
+                setEditing({
+                  assignmentId: assign.id,
+                  courseId: assign.courseId,
+                });
+              }}
+            >
+              Bearbeiten
+            </button>
+          ) : null}
+          <a
+            href="/app"
+            class="oide-btn oide-ctrl-touch-btn oide-ctrl-link-btn"
+          >
+            <ExpandIcon size={14} />
+            <span>IDE</span>
+          </a>
+        </span>
+      </li>
     );
   };
 
@@ -1361,7 +1426,7 @@ export function CockpitApp() {
                             ) : null}
                             {assignments.map((a) => (
                               <option key={a.id} value={a.id}>
-                                {a.title}
+                                {getAssignmentOptionLabel(a)}
                               </option>
                             ))}
                           </select>
@@ -1517,7 +1582,7 @@ export function CockpitApp() {
                               }
                               style={{ flex: "1 1 auto" }}
                             >
-                              {MODULE_KINDS.map((k) => (
+                              {MODULE_KIND_OPTIONS.map((k) => (
                                 <option key={k.id} value={k.id}>
                                   {k.label}
                                 </option>
@@ -1533,7 +1598,7 @@ export function CockpitApp() {
                                 )
                               }
                             >
-                              {PRESETS.map((p) => (
+                              {PRESET_OPTIONS.map((p) => (
                                 <option key={p.id} value={p.id}>
                                   {p.label}
                                 </option>
@@ -1562,69 +1627,49 @@ export function CockpitApp() {
                   ) : null}
 
                   {/* Existing assignments list FIRST (readable full titles, zero hover dependency) */}
-                  <section class="oide-ctrl-card">
-                    <div class="oide-ctrl-row" style={{ justifyContent: "space-between" }}>
+                  {!isEditorVisible ? (
+                    <section class="oide-ctrl-card">
                       <div>
                         <h2 class="oide-ctrl-heading">Aufgaben im Kurs</h2>
                         <p class="oide-ctrl-subtitle">
-                          {assignments.length} Aufgabe(n) verfügbar · Tippen zum
-                          Auswählen für Hilfe, Beamer und Bewertung.
+                          {assignments.length - archivedCount} Aufgabe(n)
+                          verfügbar · Tippen zum Auswählen für Hilfe, Beamer und
+                          Bewertung.
                         </p>
                       </div>
-                    </div>
 
-                    <ul class="oide-ctrl-list">
-                      {assignments.map((assign) => {
-                        const isSelected = assign.id === activeAssignmentId;
-                        return (
-                          <li
-                            key={assign.id}
-                            class={`oide-ctrl-list-item${isSelected ? " oide-ctrl-list-item--accent" : ""}`}
-                          >
-                            <button
-                              type="button"
-                              class="oide-ctrl-assignment-pick"
-                              aria-pressed={isSelected}
-                              onClick={() => setSelectedAssignmentId(assign.id)}
-                            >
-                              <span class="oide-ctrl-full-title">
-                                {assign.title}
-                              </span>
-                              <span class="oide-ctrl-row" style={{ marginTop: "4px" }}>
-                                <span class="oide-ctrl-badge">
-                                  {getModuleKindLabelDe(assign.moduleKind)}
-                                </span>
-                                <span class="oide-ctrl-badge">
-                                  {getPresetLabelDe(assign.preset)}
-                                </span>
-                                {isSelected ? (
-                                  <span class="oide-ctrl-badge oide-ctrl-badge--accent">
-                                    Ausgewählt
-                                  </span>
-                                ) : null}
-                              </span>
-                            </button>
-                            <a
-                              href="/app"
-                              class="oide-btn oide-ctrl-touch-btn oide-ctrl-link-btn"
-                            >
-                              <ExpandIcon size={14} />
-                              <span>IDE</span>
-                            </a>
+                      <ul class="oide-ctrl-list">
+                        {assignments
+                          .filter((a) => a.visibility !== "archived")
+                          .map(renderAssignmentRow)}
+                        {assignments.length === archivedCount ? (
+                          <li class="oide-ctrl-empty">
+                            Keine Aufgaben in diesem Kurs. Nutze „Kurs / Aufgabe
+                            anlegen“, um eine erste Aufgabe zu erstellen.
                           </li>
-                        );
-                      })}
-                      {assignments.length === 0 ? (
-                        <li class="oide-ctrl-empty">
-                          Keine Aufgaben in diesem Kurs. Nutze „Kurs / Aufgabe
-                          anlegen“, um eine erste Aufgabe zu erstellen.
-                        </li>
+                        ) : null}
+                      </ul>
+
+                      {archivedCount > 0 ? (
+                        <details class="oide-ctrl-details">
+                          <summary class="oide-ctrl-details-summary">
+                            Archivierte Aufgaben ({archivedCount})
+                          </summary>
+                          <ul
+                            class="oide-ctrl-list"
+                            style={{ marginTop: "10px" }}
+                          >
+                            {assignments
+                              .filter((a) => a.visibility === "archived")
+                              .map(renderAssignmentRow)}
+                          </ul>
+                        </details>
                       ) : null}
-                    </ul>
-                  </section>
+                    </section>
+                  ) : null}
 
                   {/* Technical metadata tucked inside collapsible <details> */}
-                  <details class="oide-ctrl-details">
+                  <details class="oide-ctrl-details" hidden={isEditorVisible}>
                     <summary class="oide-ctrl-details-summary">
                       Technische Details (Slugs &amp; Sicherheitsstatus)
                     </summary>
@@ -1650,6 +1695,18 @@ export function CockpitApp() {
                     </div>
                   </details>
                 </section>
+              ) : null}
+
+              {editing !== null ? (
+                <div hidden={!isEditorVisible}>
+                  <AssignmentEditor
+                    key={editing.assignmentId}
+                    assignmentId={editing.assignmentId}
+                    apiFetch={apiFetch}
+                    onChanged={handleAssignmentChanged}
+                    onClose={() => setEditing(null)}
+                  />
+                </div>
               ) : null}
 
               {tab === "help" ? (
@@ -1747,7 +1804,7 @@ export function CockpitApp() {
                         <option value="">Alle Aufgaben im Kurs</option>
                         {assignments.map((a) => (
                           <option key={a.id} value={a.id}>
-                            {a.title}
+                            {getAssignmentOptionLabel(a)}
                           </option>
                         ))}
                       </select>

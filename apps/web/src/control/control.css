@@ -1190,6 +1190,56 @@
     overflow-wrap: anywhere;
   }
 
+  /* Assignment editor (#181) */
+  .oide-ctrl-editor,
+  .oide-ctrl-editor-files {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    min-width: 0;
+  }
+
+  .oide-ctrl-editor-files {
+    margin: 0;
+    padding: 0;
+    border: none;
+    gap: 10px;
+  }
+
+  .oide-ctrl-editor-files > legend {
+    padding: 0;
+  }
+
+  .oide-ctrl-editor-heading {
+    outline: none;
+    scroll-margin-top: 72px;
+  }
+
+  .oide-ctrl-editor-file {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    border: 1px solid var(--oide-border);
+    border-radius: 10px;
+    background: var(--oide-surface-raised);
+  }
+
+  .oide-ctrl-editor-code {
+    font-family: var(--oide-font-mono);
+    tab-size: 4;
+    white-space: pre;
+    overflow-x: auto;
+  }
+
+  .oide-ctrl-editor .oide-ctrl-banner {
+    flex-wrap: wrap;
+  }
+
+  .oide-ctrl-editor-spacer {
+    flex: 1 1 auto;
+  }
+
   .oide-ctrl-excerpt-grid {
     display: grid;
     grid-template-columns: minmax(0, 140px) minmax(0, 140px) minmax(0, 1fr);

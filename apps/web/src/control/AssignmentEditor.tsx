@@ -1,0 +1,431 @@
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import {
+  OIDE_API_PREFIX,
+  type AssignmentDetail,
+  type AssignmentStarterFile,
+  type ModuleKind,
+  type PedagogicalPreset,
+} from "@oide/contracts";
+import {
+  buildAssignmentChanges,
+  createAssignmentForm,
+  validateAssignmentChanges,
+  type AssignmentForm,
+} from "./assignment-editor-helpers.js";
+import { MODULE_KIND_OPTIONS, PRESET_OPTIONS } from "./cockpit-nav-helpers.js";
+
+export interface AssignmentEditorProps {
+  readonly assignmentId: string;
+  readonly apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
+  /** The course list has to be reloaded; `message` tells the teacher what happened. */
+  readonly onChanged: (message: string) => void;
+  readonly onClose: () => void;
+}
+
+interface Problem {
+  readonly message: string;
+  readonly offer?: "archive" | "reload";
+}
+
+async function readProblem(res: Response): Promise<Problem> {
+  const body = (await res.json().catch(() => ({}))) as {
+    code?: string;
+    message?: string;
+  };
+  return {
+    message: body.message ?? `Das hat nicht geklappt (HTTP ${res.status}).`,
+    ...(body.code === "assignment_changed" ? { offer: "reload" as const } : {}),
+    ...(body.code === "assignment_has_work" ? { offer: "archive" as const } : {}),
+  };
+}
+
+const NETWORK_PROBLEM: Problem = {
+  message: "Der Server ist gerade nicht erreichbar. Deine Eingaben stehen noch hier.",
+};
+
+/**
+ * Edits one assignment: title, instructions, starter files, due date, plus archive and delete.
+ * Workspaces that learners already opened are never changed from here.
+ */
+export function AssignmentEditor({
+  assignmentId,
+  apiFetch,
+  onChanged,
+  onClose,
+}: AssignmentEditorProps) {
+  const [detail, setDetail] = useState<AssignmentDetail | null>(null);
+  const [form, setForm] = useState<AssignmentForm | null>(null);
+  const [problem, setProblem] = useState<Problem | null>(null);
+  const [busy, setBusy] = useState<boolean>(false);
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
+
+  const url = `${OIDE_API_PREFIX}/assignments/${encodeURIComponent(assignmentId)}`;
+
+  const load = useCallback(async () => {
+    setProblem(null);
+    try {
+      const res = await apiFetch(url);
+      if (!res.ok) {
+        setProblem(await readProblem(res));
+        return;
+      }
+      const loaded = (await res.json()) as AssignmentDetail;
+      setDetail(loaded);
+      setForm(createAssignmentForm(loaded));
+    } catch {
+      setProblem({
+        message: "Die Aufgabe konnte nicht geladen werden.",
+        offer: "reload",
+      });
+    }
+  }, [apiFetch, url]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  // The editor replaces the list, so keyboard and screen reader users have to land in it.
+  const isLoaded = detail !== null;
+  useEffect(() => {
+    if (isLoaded) {
+      headingRef.current?.focus();
+    }
+  }, [isLoaded]);
+
+  const update = (changes: Partial<AssignmentForm>) =>
+    setForm((prev) => (prev === null ? prev : { ...prev, ...changes }));
+
+  const updateFile = (index: number, changes: Partial<AssignmentStarterFile>) =>
+    setForm((prev) =>
+      prev === null
+        ? prev
+        : {
+            ...prev,
+            files: prev.files.map((f, i) => (i === index ? { ...f, ...changes } : f)),
+          },
+    );
+
+  /** Runs one request; returns the response only when the server accepted it. */
+  const send = async (path: string, init: RequestInit): Promise<Response | null> => {
+    setBusy(true);
+    setProblem(null);
+    try {
+      const res = await apiFetch(path, init);
+      if (!res.ok) {
+        setProblem(await readProblem(res));
+        return null;
+      }
+      return res;
+    } catch {
+      setProblem(NETWORK_PROBLEM);
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (detail === null || form === null) {
+    return (
+      <section class="oide-ctrl-card" aria-label="Aufgabe bearbeiten">
+        {problem === null ? (
+          <p class="oide-ctrl-subtitle">Aufgabe wird geladen…</p>
+        ) : (
+          <div role="alert" class="oide-ctrl-banner oide-ctrl-banner--error">
+            {problem.message}
+          </div>
+        )}
+        <div class="oide-ctrl-row">
+          {problem?.offer === "reload" ? (
+            <button
+              type="button"
+              class="oide-btn oide-ctrl-touch-btn"
+              onClick={() => void load()}
+            >
+              Erneut versuchen
+            </button>
+          ) : null}
+          <button type="button" class="oide-btn oide-ctrl-touch-btn" onClick={onClose}>
+            Zurück zur Liste
+          </button>
+        </div>
+      </section>
+    );
+  }
+
+  const changes = buildAssignmentChanges(detail, form);
+  const isDirty = Object.keys(changes).length > 0;
+  const isArchived = detail.visibility === "archived";
+  const hasWork = detail.workspaceCount > 0;
+
+  const handleSave = async (event: Event) => {
+    event.preventDefault();
+    if (!isDirty) {
+      onClose();
+      return;
+    }
+    const invalid = validateAssignmentChanges(changes);
+    if (invalid !== null) {
+      setProblem({ message: invalid });
+      return;
+    }
+    const res = await send(url, {
+      method: "PATCH",
+      body: JSON.stringify({ expectedUpdatedAt: detail.updatedAt, ...changes }),
+    });
+    if (res !== null) {
+      onChanged(`Aufgabe „${((await res.json()) as AssignmentDetail).title}“ gespeichert.`);
+      onClose();
+    }
+  };
+
+  const handleArchive = async (archive: boolean) => {
+    const res = await send(url, {
+      method: "PATCH",
+      body: JSON.stringify({
+        expectedUpdatedAt: detail.updatedAt,
+        visibility: archive ? "archived" : "visible",
+      }),
+    });
+    if (res !== null) {
+      // The editor stays open and keeps everything typed so far.
+      setDetail((await res.json()) as AssignmentDetail);
+      onChanged(
+        archive
+          ? `Aufgabe „${detail.title}“ archiviert. Neue Starts sind nicht mehr möglich, alle Arbeitsstände bleiben erhalten.`
+          : `Aufgabe „${detail.title}“ ist wieder für alle im Kurs sichtbar.`,
+      );
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!hasWork && !window.confirm(`Aufgabe „${detail.title}“ endgültig löschen?`)) {
+      return;
+    }
+    // With existing work the server refuses and explains why; the reply offers archiving.
+    const res = await send(
+      `${url}?expectedUpdatedAt=${encodeURIComponent(detail.updatedAt)}`,
+      { method: "DELETE" },
+    );
+    if (res !== null) {
+      onChanged(`Aufgabe „${detail.title}“ gelöscht.`);
+      onClose();
+    }
+  };
+
+  const handleCancel = () => {
+    if (!isDirty || window.confirm("Deine Änderungen verwerfen?")) {
+      onClose();
+    }
+  };
+
+  return (
+    <section class="oide-ctrl-card" aria-label="Aufgabe bearbeiten">
+      <div class="oide-ctrl-row" style={{ justifyContent: "space-between" }}>
+        <h2
+          ref={headingRef}
+          tabIndex={-1}
+          class="oide-ctrl-heading oide-ctrl-editor-heading"
+        >
+          Aufgabe bearbeiten
+        </h2>
+        {isArchived ? <span class="oide-ctrl-badge">Archiviert</span> : null}
+      </div>
+
+      <form class="oide-ctrl-editor" onSubmit={(e) => void handleSave(e)}>
+        <label class="oide-ctrl-field">
+          <span class="oide-ctrl-field-label">Titel</span>
+          <input
+            type="text"
+            class="oide-ctrl-input"
+            maxLength={200}
+            value={form.title}
+            onInput={(e) => update({ title: e.currentTarget.value })}
+          />
+        </label>
+
+        <label class="oide-ctrl-field">
+          <span class="oide-ctrl-field-label">Auftrag</span>
+          <textarea
+            class="oide-ctrl-textarea"
+            rows={8}
+            maxLength={100_000}
+            placeholder="Was sollen die Lernenden tun? Überschriften mit ##, Listen mit -"
+            value={form.instructions}
+            onInput={(e) => update({ instructions: e.currentTarget.value })}
+          />
+        </label>
+
+        <div class="oide-ctrl-form-grid">
+          <label class="oide-ctrl-field oide-ctrl-form-full">
+            <span class="oide-ctrl-field-label">Abgabe bis (leer: kein Termin)</span>
+            <input
+              type="datetime-local"
+              class="oide-ctrl-input"
+              value={form.dueLocal}
+              onInput={(e) => update({ dueLocal: e.currentTarget.value })}
+            />
+          </label>
+          <label class="oide-ctrl-field">
+            <span class="oide-ctrl-field-label">Modus</span>
+            <select
+              class="oide-select oide-ctrl-select"
+              value={form.preset}
+              onChange={(e) =>
+                update({ preset: e.currentTarget.value as PedagogicalPreset })
+              }
+            >
+              {PRESET_OPTIONS.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label class="oide-ctrl-field">
+            <span class="oide-ctrl-field-label">
+              {hasWork ? "Modul (fest, weil schon geöffnet)" : "Modul"}
+            </span>
+            <select
+              class="oide-select oide-ctrl-select"
+              value={form.moduleKind}
+              disabled={hasWork}
+              onChange={(e) =>
+                update({ moduleKind: e.currentTarget.value as ModuleKind })
+              }
+            >
+              {MODULE_KIND_OPTIONS.map((k) => (
+                <option key={k.id} value={k.id}>
+                  {k.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+
+        <fieldset class="oide-ctrl-editor-files">
+          <legend class="oide-ctrl-field-label">Startdateien</legend>
+          <p class="oide-ctrl-subtitle">
+            {hasWork
+              ? "Wer die Aufgabe schon geöffnet hat, behält die eigenen Dateien. Geänderte Startdateien bekommt nur, wer neu anfängt."
+              : form.files.length === 0
+                ? "Ohne eigene Dateien beginnen die Lernenden mit der Standardvorlage des Moduls."
+                : "Diese Dateien bekommen die Lernenden beim ersten Öffnen."}
+          </p>
+          {form.files.map((file, index) => (
+            <div key={index} class="oide-ctrl-editor-file">
+              <div class="oide-ctrl-row-nowrap">
+                <input
+                  type="text"
+                  class="oide-ctrl-input"
+                  aria-label={`Name der Startdatei ${index + 1}`}
+                  placeholder="Dateiname, z. B. Main.java"
+                  autocapitalize="off"
+                  autocorrect="off"
+                  spellcheck={false}
+                  maxLength={120}
+                  value={file.path}
+                  onInput={(e) => updateFile(index, { path: e.currentTarget.value })}
+                />
+                <button
+                  type="button"
+                  class="oide-btn oide-ctrl-touch-btn"
+                  aria-label={`Startdatei ${file.path || index + 1} entfernen`}
+                  onClick={() =>
+                    update({ files: form.files.filter((_, i) => i !== index) })
+                  }
+                >
+                  Entfernen
+                </button>
+              </div>
+              <textarea
+                class="oide-ctrl-textarea oide-ctrl-editor-code"
+                rows={8}
+                aria-label={`Inhalt der Startdatei ${index + 1}`}
+                autocapitalize="off"
+                autocorrect="off"
+                spellcheck={false}
+                value={file.content}
+                onInput={(e) => updateFile(index, { content: e.currentTarget.value })}
+              />
+            </div>
+          ))}
+          <div>
+            <button
+              type="button"
+              class="oide-btn oide-ctrl-touch-btn"
+              disabled={form.files.length >= 30}
+              onClick={() => update({ files: [...form.files, { path: "", content: "" }] })}
+            >
+              Datei hinzufügen
+            </button>
+          </div>
+        </fieldset>
+
+        {problem !== null ? (
+          <div role="alert" class="oide-ctrl-banner oide-ctrl-banner--error">
+            <span>{problem.message}</span>
+            {problem.offer === "reload" ? (
+              <div>
+                <button
+                  type="button"
+                  class="oide-btn oide-ctrl-touch-btn"
+                  disabled={busy}
+                  onClick={() => void load()}
+                >
+                  Eingaben verwerfen und aktuellen Stand laden
+                </button>
+              </div>
+            ) : null}
+            {problem.offer === "archive" && !isArchived ? (
+              <div>
+                <button
+                  type="button"
+                  class="oide-btn oide-ctrl-touch-btn"
+                  disabled={busy}
+                  onClick={() => void handleArchive(true)}
+                >
+                  Stattdessen archivieren
+                </button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        <div class="oide-ctrl-action-row">
+          <button
+            type="submit"
+            class="oide-btn oide-btn--primary oide-ctrl-touch-btn"
+            disabled={busy}
+          >
+            Speichern
+          </button>
+          <button
+            type="button"
+            class="oide-btn oide-ctrl-touch-btn"
+            disabled={busy}
+            onClick={handleCancel}
+          >
+            Abbrechen
+          </button>
+          <span class="oide-ctrl-editor-spacer" />
+          <button
+            type="button"
+            class="oide-btn oide-btn--ghost oide-ctrl-touch-btn"
+            disabled={busy}
+            onClick={() => void handleArchive(!isArchived)}
+          >
+            {isArchived ? "Wieder sichtbar machen" : "Archivieren"}
+          </button>
+          <button
+            type="button"
+            class="oide-btn oide-btn--ghost oide-ctrl-touch-btn"
+            disabled={busy}
+            onClick={() => void handleDelete()}
+          >
+            Löschen
+          </button>
+        </div>
+      </form>
+    </section>
+  );
+}

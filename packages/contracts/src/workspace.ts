@@ -132,6 +132,18 @@ export const CourseBlockSchema = Type.Object({
 export type CourseBlock = Static<typeof CourseBlockSchema>;
 
 /**
+ * Lifecycle of an assignment. Learners can only start `visible` assignments; `archived` ones
+ * keep all existing work.
+ */
+export const AssignmentVisibilitySchema = Type.Union([
+  Type.Literal("draft"),
+  Type.Literal("visible"),
+  Type.Literal("locked"),
+  Type.Literal("archived"),
+]);
+export type AssignmentVisibility = Static<typeof AssignmentVisibilitySchema>;
+
+/**
  * Summary representation of an assignment within a course.
  */
 export const AssignmentSummarySchema = Type.Object({
@@ -146,8 +158,69 @@ export const AssignmentSummarySchema = Type.Object({
   continueFromSlug: Type.Optional(CanonicalSlugSchema),
   dueAt: Type.Optional(IsoUtcTimestampSchema),
   instructionsMarkdown: Type.Optional(Type.String()),
+  visibility: Type.Optional(AssignmentVisibilitySchema),
+  /** `false`: archived before the signed-in learner ever opened it; opening it is refused. */
+  startable: Type.Optional(Type.Boolean()),
 });
 export type AssignmentSummary = Static<typeof AssignmentSummarySchema>;
+
+/**
+ * File a learner receives when opening an assignment for the first time.
+ */
+export const AssignmentStarterFileSchema = Type.Object(
+  {
+    path: Type.String({ minLength: 1, maxLength: 256 }),
+    content: Type.String(),
+  },
+  { additionalProperties: false },
+);
+export type AssignmentStarterFile = Static<typeof AssignmentStarterFileSchema>;
+
+export const AssignmentStarterFilesSchema = Type.Array(AssignmentStarterFileSchema, {
+  maxItems: 30,
+});
+
+/**
+ * Editable view of an assignment for course staff
+ * (`GET` / `PATCH /api/v2/assignments/:assignmentId`).
+ */
+export const AssignmentDetailSchema = Type.Object({
+  ...AssignmentSummarySchema.properties,
+  visibility: AssignmentVisibilitySchema,
+  /** Empty when learners receive the default files of the module. */
+  starterFiles: AssignmentStarterFilesSchema,
+  /** Number of workspaces that were already opened for this assignment. */
+  workspaceCount: Type.Integer({ minimum: 0 }),
+  /** Opaque concurrency token, sent back as `expectedUpdatedAt`. */
+  updatedAt: Type.String({ minLength: 1, maxLength: 64 }),
+});
+export type AssignmentDetail = Static<typeof AssignmentDetailSchema>;
+
+/**
+ * Request body for `PATCH /api/v2/assignments/:assignmentId`.
+ * Omitted fields stay unchanged; `null` clears an optional field.
+ */
+export const UpdateAssignmentRequestSchema = Type.Object(
+  {
+    expectedUpdatedAt: Type.String({ minLength: 1, maxLength: 64 }),
+    /** Immutable identity: accepted only when equal to the current slug. */
+    slug: Type.Optional(CanonicalSlugSchema),
+    title: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
+    moduleKind: Type.Optional(ModuleKindSchema),
+    preset: Type.Optional(PedagogicalPresetSchema),
+    blockId: Type.Optional(Type.Union([Type.String({ minLength: 1 }), Type.Null()])),
+    templateSlug: Type.Optional(Type.Union([CanonicalSlugSchema, Type.Null()])),
+    continueFromSlug: Type.Optional(Type.Union([CanonicalSlugSchema, Type.Null()])),
+    dueAt: Type.Optional(Type.Union([IsoUtcTimestampSchema, Type.Null()])),
+    instructionsMarkdown: Type.Optional(Type.String({ maxLength: 100_000 })),
+    starterFiles: Type.Optional(AssignmentStarterFilesSchema),
+    visibility: Type.Optional(
+      Type.Union([Type.Literal("visible"), Type.Literal("archived")]),
+    ),
+  },
+  { additionalProperties: false },
+);
+export type UpdateAssignmentRequest = Static<typeof UpdateAssignmentRequestSchema>;
 
 /**
  * Request payload for creating a new course.

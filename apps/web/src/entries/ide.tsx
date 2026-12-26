@@ -222,6 +222,17 @@ function createDefaultJavaClassContent(filePath: string): string {
   return `public class ${className} {\n\n}\n`;
 }
 
+/** Why an assignment could not be opened, in words for learners. */
+async function describeOpenFailure(res: Response): Promise<string> {
+  const body = (await res.json().catch(() => ({}))) as {
+    code?: string;
+    message?: string;
+  };
+  return body.code === "assignment_not_available" && body.message !== undefined
+    ? body.message
+    : `Aufgabe konnte nicht geöffnet werden (HTTP ${res.status}).`;
+}
+
 function formatWorkspaceCrudErrorDe(actionDe: string, status: number): string {
   switch (status) {
     case 423:
@@ -537,6 +548,10 @@ function IdeApp() {
   const [coursesError, setCoursesError] = useState<string | null>(null);
   const [selectedCourseId, setSelectedCourseId] = useState<string>("");
   const [assignments, setAssignments] = useState<readonly AssignmentSummary[]>([]);
+  const activeAssignments = useMemo(
+    () => assignments.filter((a) => a.visibility !== "archived"),
+    [assignments],
+  );
   const [assignmentsLoading, setAssignmentsLoading] = useState<boolean>(false);
   const [assignmentsError, setAssignmentsError] = useState<string | null>(null);
   const [homeSummary, setHomeSummary] = useState<HomeSummaryResponse | null>(null);
@@ -1899,9 +1914,10 @@ function IdeApp() {
           return;
         }
         if (!openRes.ok) {
-          setRouteStatusNotice(
-            `Aufgabe konnte nicht geöffnet werden (HTTP ${openRes.status}).`,
-          );
+          const message = await describeOpenFailure(openRes);
+          if (navSeqRef.current === seq) {
+            setRouteStatusNotice(message);
+          }
           return;
         }
         const ws = (await openRes.json()) as WorkspaceDetail;
@@ -1951,7 +1967,7 @@ function IdeApp() {
         { method: "POST" },
       );
       if (!res.ok) {
-        setConsoleOutput(`Aufgabe konnte nicht geöffnet werden (HTTP ${res.status}).`);
+        setConsoleOutput(await describeOpenFailure(res));
         return;
       }
       const ws = (await res.json()) as WorkspaceDetail;
@@ -5677,7 +5693,7 @@ function IdeApp() {
                   gap: "4px",
                 }}
               >
-                {assignments.map((a) => (
+                {activeAssignments.map((a) => (
                   <li key={a.id}>
                     <button
                       type="button"
@@ -5700,7 +5716,7 @@ function IdeApp() {
                     </button>
                   </li>
                 ))}
-                {assignments.length === 0 ? (
+                {activeAssignments.length === 0 ? (
                   <li style={{ fontSize: "12.5px", color: "var(--oide-fg-muted)" }}>
                     Keine Aufgaben im Kurs.
                   </li>
@@ -5972,7 +5988,7 @@ function IdeApp() {
 
     const taskItems: CommandPaletteItem[] =
       !isExamMode && principal !== null
-        ? assignments.map((a) => ({
+        ? activeAssignments.map((a) => ({
             id: `open-assignment-${a.id}`,
             labelDe: a.title,
             group: "task" as const,
@@ -6130,8 +6146,8 @@ function IdeApp() {
       ...profileItems,
     ];
   }, [
+    activeAssignments,
     activeWorkspace,
-    assignments,
     beamerOptOut,
     canUseCollab,
     collabBusy,
