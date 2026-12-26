@@ -273,7 +273,7 @@ const SYMBOL_DOCS_DE: Readonly<Record<string, string>> = {
   "Math.min": "Liefert den kleineren von zwei Werten.",
   "Math.max": "Liefert den größeren von zwei Werten.",
   "Math.sqrt": "Berechnet die Quadratwurzel.",
-  "Math.pow": "Berechnet die Potenz `a^b`.",
+  "Math.pow": "Berechnet die Potenz `base` hoch `exponent`.",
   "Math.round": "Rundet eine Gleitkommazahl auf die nächste ganze Zahl.",
   "Math.random": "Liefert eine Zufallszahl von 0.0 bis unter 1.0. Bei jedem Programmstart kommt dieselbe Folge von Zahlen, damit sich Läufe wiederholen lassen.",
 };
@@ -295,9 +295,11 @@ const STRING_MEMBERS: readonly BuiltinMemberSpec[] = [
   { name: "indexOf", kind: "method", returnType: "int", params: [{ name: "str", type: "String" }], docKey: "String.indexOf" },
   { name: "indexOf", kind: "method", returnType: "int", params: [{ name: "str", type: "String" }, { name: "fromIndex", type: "int" }], docKey: "String.indexOf" },
   { name: "indexOf", kind: "method", returnType: "int", params: [{ name: "ch", type: "char" }], docKey: "String.indexOf" },
+  { name: "indexOf", kind: "method", returnType: "int", params: [{ name: "ch", type: "char" }, { name: "fromIndex", type: "int" }], docKey: "String.indexOf" },
   { name: "lastIndexOf", kind: "method", returnType: "int", params: [{ name: "str", type: "String" }], docKey: "String.lastIndexOf" },
   { name: "lastIndexOf", kind: "method", returnType: "int", params: [{ name: "str", type: "String" }, { name: "fromIndex", type: "int" }], docKey: "String.lastIndexOf" },
   { name: "lastIndexOf", kind: "method", returnType: "int", params: [{ name: "ch", type: "char" }], docKey: "String.lastIndexOf" },
+  { name: "lastIndexOf", kind: "method", returnType: "int", params: [{ name: "ch", type: "char" }, { name: "fromIndex", type: "int" }], docKey: "String.lastIndexOf" },
   { name: "toUpperCase", kind: "method", returnType: "String", params: [], docKey: "String.toUpperCase" },
   { name: "toLowerCase", kind: "method", returnType: "String", params: [], docKey: "String.toLowerCase" },
   { name: "trim", kind: "method", returnType: "String", params: [], docKey: "String.trim" },
@@ -307,6 +309,7 @@ const STRING_MEMBERS: readonly BuiltinMemberSpec[] = [
   { name: "isEmpty", kind: "method", returnType: "boolean", params: [], docKey: "String.isEmpty" },
   { name: "compareTo", kind: "method", returnType: "int", params: [{ name: "other", type: "String" }], docKey: "String.compareTo" },
   { name: "replace", kind: "method", returnType: "String", params: [{ name: "target", type: "String" }, { name: "replacement", type: "String" }], docKey: "String.replace" },
+  { name: "replace", kind: "method", returnType: "String", params: [{ name: "oldChar", type: "char" }, { name: "newChar", type: "char" }], docKey: "String.replace" },
   { name: "concat", kind: "method", returnType: "String", params: [{ name: "str", type: "String" }], docKey: "String.concat" },
   { name: "equalsIgnoreCase", kind: "method", returnType: "boolean", params: [{ name: "other", type: "String" }], docKey: "String.equalsIgnoreCase" },
   { name: "compareToIgnoreCase", kind: "method", returnType: "int", params: [{ name: "other", type: "String" }], docKey: "String.compareToIgnoreCase" },
@@ -315,6 +318,7 @@ const STRING_MEMBERS: readonly BuiltinMemberSpec[] = [
   { name: "toCharArray", kind: "method", returnType: "char[]", params: [], docKey: "String.toCharArray" },
   { name: "repeat", kind: "method", returnType: "String", params: [{ name: "count", type: "int" }], docKey: "String.repeat" },
   { name: "isBlank", kind: "method", returnType: "boolean", params: [], docKey: "String.isBlank" },
+  { name: "toString", kind: "method", returnType: "String", params: [] },
 ];
 
 const STATIC_STRING_MEMBERS: readonly BuiltinMemberSpec[] = [
@@ -350,6 +354,7 @@ const SYSTEM_OUT_MEMBERS: readonly BuiltinMemberSpec[] = [
   { name: "println", kind: "method", returnType: "void", params: [], docKey: "System.out.println" },
   { name: "print", kind: "method", returnType: "void", params: [{ name: "x", type: "Object" }], docKey: "System.out.print" },
   { name: "printf", kind: "method", returnType: "void", params: [{ name: "format", type: "String" }, { name: "args", type: "Object..." }], docKey: "System.out.printf" },
+  { name: "format", kind: "method", returnType: "void", params: [{ name: "format", type: "String" }, { name: "args", type: "Object..." }], docKey: "System.out.printf" },
 ];
 
 const SYSTEM_MEMBERS: readonly BuiltinMemberSpec[] = [
@@ -359,6 +364,7 @@ const SYSTEM_MEMBERS: readonly BuiltinMemberSpec[] = [
 
 const IO_MEMBERS: readonly BuiltinMemberSpec[] = [
   { name: "println", kind: "method", returnType: "void", params: [{ name: "x", type: "Object" }], docKey: "IO.println" },
+  { name: "println", kind: "method", returnType: "void", params: [], docKey: "IO.println" },
   { name: "print", kind: "method", returnType: "void", params: [{ name: "x", type: "Object" }], docKey: "IO.print" },
 ];
 
@@ -367,7 +373,7 @@ const MATH_MEMBERS: readonly BuiltinMemberSpec[] = [
   { name: "min", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }, { name: "b", type: "double" }], docKey: "Math.min" },
   { name: "max", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }, { name: "b", type: "double" }], docKey: "Math.max" },
   { name: "sqrt", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }], docKey: "Math.sqrt" },
-  { name: "pow", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }, { name: "b", type: "double" }], docKey: "Math.pow" },
+  { name: "pow", kind: "method", returnType: "double", params: [{ name: "base", type: "double" }, { name: "exponent", type: "double" }], docKey: "Math.pow" },
   { name: "floor", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }] },
   { name: "ceil", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }] },
   { name: "round", kind: "method", returnType: "long", params: [{ name: "a", type: "double" }], docKey: "Math.round" },
@@ -381,6 +387,7 @@ const MATH_MEMBERS: readonly BuiltinMemberSpec[] = [
 const INTEGER_MEMBERS: readonly BuiltinMemberSpec[] = [
   { name: "parseInt", kind: "method", returnType: "int", params: [{ name: "s", type: "String" }] },
   { name: "toString", kind: "method", returnType: "String", params: [{ name: "i", type: "int" }] },
+  { name: "valueOf", kind: "method", returnType: "Integer", params: [{ name: "i", type: "int" }] },
   { name: "MAX_VALUE", kind: "field", returnType: "int", params: [] },
   { name: "MIN_VALUE", kind: "field", returnType: "int", params: [] },
 ];
@@ -394,7 +401,30 @@ const DOUBLE_MEMBERS: readonly BuiltinMemberSpec[] = [
 const OBJECT_MEMBERS: readonly BuiltinMemberSpec[] = [
   { name: "equals", kind: "method", returnType: "boolean", params: [{ name: "other", type: "Object" }] },
   { name: "toString", kind: "method", returnType: "String", params: [] },
+  { name: "hashCode", kind: "method", returnType: "int", params: [] },
 ];
+
+const INTEGER_OBJECT_MEMBERS: readonly BuiltinMemberSpec[] = [
+  { name: "intValue", kind: "method", returnType: "int", params: [] },
+  ...OBJECT_MEMBERS,
+];
+
+/** Members called on a built-in class itself, e.g. `Math.abs(x)`. */
+const STATIC_MEMBERS_BY_CLASS: ReadonlyMap<string, readonly BuiltinMemberSpec[]> = new Map([
+  ["System", SYSTEM_MEMBERS],
+  ["IO", IO_MEMBERS],
+  ["Math", MATH_MEMBERS],
+  ["Integer", INTEGER_MEMBERS],
+  ["Double", DOUBLE_MEMBERS],
+  ["String", STATIC_STRING_MEMBERS],
+  ["Character", CHARACTER_MEMBERS],
+]);
+
+/** Members of a value whose class is not written in Java here; every object has `equals` etc. */
+function objectMembers(className: string): readonly BuiltinMemberSpec[] {
+  if (className === "String") return STRING_MEMBERS;
+  return className === "Integer" ? INTEGER_OBJECT_MEMBERS : OBJECT_MEMBERS;
+}
 
 const JAVA_KEYWORDS: readonly string[] = [
   "public",
@@ -909,31 +939,7 @@ export class JavaLanguageService {
       return sortCompletions(rawItems);
     }
     if (recvSym?.kind === "builtin_class") {
-      switch (recvSym.className) {
-        case "System":
-          addBuiltinSpecs(SYSTEM_MEMBERS);
-          break;
-        case "IO":
-          addBuiltinSpecs(IO_MEMBERS);
-          break;
-        case "Math":
-          addBuiltinSpecs(MATH_MEMBERS);
-          break;
-        case "Integer":
-          addBuiltinSpecs(INTEGER_MEMBERS);
-          break;
-        case "Double":
-          addBuiltinSpecs(DOUBLE_MEMBERS);
-          break;
-        case "String":
-          addBuiltinSpecs(STATIC_STRING_MEMBERS);
-          break;
-        case "Character":
-          addBuiltinSpecs(CHARACTER_MEMBERS);
-          break;
-        default:
-          break;
-      }
+      addBuiltinSpecs(STATIC_MEMBERS_BY_CLASS.get(recvSym.className) ?? []);
       return sortCompletions(rawItems);
     }
 
@@ -954,21 +960,12 @@ export class JavaLanguageService {
 
     // Instance member access on a class type
     if (recvType?.kind === "class") {
-      if (recvType.name === "String") {
-        addBuiltinSpecs(STRING_MEMBERS);
-        return sortCompletions(rawItems);
-      }
-      if (recvType.name === "Object") {
-        addBuiltinSpecs(OBJECT_MEMBERS);
-        return sortCompletions(rawItems);
-      }
       const cls = model.classes.get(recvType.name);
       if (cls) {
         const subst = buildSubstMap(cls, recvType.typeArgs);
         this.collectClassMembers(model, cls, subst, false, addItem);
       }
-      // Always include Object methods as fallback
-      addBuiltinSpecs(OBJECT_MEMBERS);
+      addBuiltinSpecs(objectMembers(recvType.name));
     }
 
     return sortCompletions(rawItems);
@@ -1781,33 +1778,24 @@ export class JavaLanguageService {
           if (recvSym?.kind === "system_out") {
             this.pushBuiltinSignatures(SYSTEM_OUT_MEMBERS, methodName, signatures);
           } else if (recvSym?.kind === "builtin_class") {
-            if (recvSym.className === "Math") {
-              this.pushBuiltinSignatures(MATH_MEMBERS, methodName, signatures);
-            } else if (recvSym.className === "IO") {
-              this.pushBuiltinSignatures(IO_MEMBERS, methodName, signatures);
-            } else if (recvSym.className === "Integer") {
-              this.pushBuiltinSignatures(INTEGER_MEMBERS, methodName, signatures);
-            } else if (recvSym.className === "Double") {
-              this.pushBuiltinSignatures(DOUBLE_MEMBERS, methodName, signatures);
-            } else if (recvSym.className === "Character") {
-              this.pushBuiltinSignatures(CHARACTER_MEMBERS, methodName, signatures);
-            } else if (recvSym.className === "String") {
-              this.pushBuiltinSignatures(STATIC_STRING_MEMBERS, methodName, signatures);
-            }
+            this.pushBuiltinSignatures(
+              STATIC_MEMBERS_BY_CLASS.get(recvSym.className) ?? [],
+              methodName,
+              signatures,
+            );
           } else if (recvSym?.kind === "class_ref") {
             const cls = model.classes.get(recvSym.className);
             if (cls) {
               this.pushClassMethodSignatures(model, cls, methodName, undefined, true, signatures);
             }
           } else if (recvType?.kind === "class") {
-            if (recvType.name === "String") {
-              this.pushBuiltinSignatures(STRING_MEMBERS, methodName, signatures);
-            } else {
-              const cls = model.classes.get(recvType.name);
-              if (cls) {
-                const subst = buildSubstMap(cls, recvType.typeArgs);
-                this.pushClassMethodSignatures(model, cls, methodName, subst, false, signatures);
-              }
+            const cls = model.classes.get(recvType.name);
+            if (cls) {
+              const subst = buildSubstMap(cls, recvType.typeArgs);
+              this.pushClassMethodSignatures(model, cls, methodName, subst, false, signatures);
+            }
+            if (signatures.length === 0) {
+              this.pushBuiltinSignatures(objectMembers(recvType.name), methodName, signatures);
             }
           }
         }
@@ -2174,6 +2162,8 @@ function getBuiltinParamNames(builtin: string, argc: number): readonly string[] 
       return ["regex", "limit"];
     case "String.replace":
       return ["target", "replacement"];
+    case "String.replaceChar":
+      return ["oldChar", "newChar"];
     case "Math.min":
     case "Math.max":
       return ["a", "b"];

@@ -53,7 +53,20 @@ export interface JavaRegex {
   /** Set when the pattern contains no operators at all; allows a plain text search. */
   readonly literal: string | null;
   readonly program: readonly Instruction[];
+  /**
+   * Whether a search only starts at whole characters. Java does so for patterns that name
+   * characters outside the Basic Multilingual Plane, such as `[^a]`, `\W` or an emoji. Other
+   * patterns, such as the empty one, also match between the two halves of such a character.
+   */
+  readonly startsAtWholeCharacters: boolean;
 }
+
+/** Whether `pos` lies between the two halves of a character that spans two positions. */
+function isInsideCharacter(text: string, pos: number): boolean {
+  return pos > 0 && text.codePointAt(pos - 1)! > 0xffff;
+}
+
+const isSurrogate = (cp: number): boolean => cp >= 0xd800 && cp <= 0xdfff;
 
 // ---------------------------------------------------------------------------
 // Character classes
@@ -111,8 +124,8 @@ const isUppercaseLetter = unicode(/\p{Lu}/u);
 const isLowercaseLetter = unicode(/\p{Ll}/u);
 const isDecimalNumber = unicode(/\p{Nd}/u);
 
-/** `\p{...}`: the POSIX classes of the API documentation plus the common Unicode ones. */
-const PROPERTY_CLASSES: ReadonlyMap<string, CodePointTest> = new Map([
+/** `\p{...}`: the POSIX classes of the API documentation, all within ASCII. */
+const POSIX_CLASSES: ReadonlyMap<string, CodePointTest> = new Map([
   ["Lower", isLower],
   ["Upper", isUpper],
   ["ASCII", (cp: number) => cp <= 0x7f],
@@ -126,6 +139,9 @@ const PROPERTY_CLASSES: ReadonlyMap<string, CodePointTest> = new Map([
   ["Cntrl", (cp: number) => cp <= 0x1f || cp === 0x7f],
   ["XDigit", (cp: number) => isDigit(cp) || inRange(cp, 0x41, 0x46) || inRange(cp, 0x61, 0x66)],
   ["Space", isSpace],
+]);
+
+const UNICODE_CLASSES: ReadonlyMap<string, CodePointTest> = new Map([
   ["L", isLetter],
   ["IsL", isLetter],
   ["Lu", isUppercaseLetter],
@@ -157,6 +173,8 @@ class PatternParser {
   private readonly pattern: string;
   private pos = 0;
   private nesting = 0;
+  /** Set when the pattern names a character or class beyond the Basic Multilingual Plane. */
+  namesWideCharacters = false;
 
   constructor(pattern: string) {
     this.pattern = pattern;
@@ -196,6 +214,11 @@ class PatternParser {
   private nextCodePoint(): number {
     const cp = this.pattern.codePointAt(this.pos)!;
     this.pos += cp > 0xffff ? 2 : 1;
+    return this.noteCodePoint(cp);
+  }
+
+  private noteCodePoint(cp: number): number {
+    if (cp > 0xffff || isSurrogate(cp)) this.namesWideCharacters = true;
     return cp;
   }
 
@@ -225,7 +248,7 @@ class PatternParser {
     const end = this.pattern.indexOf("\\E", this.pos + 2);
     const text = this.pattern.slice(this.pos + 2, end < 0 ? undefined : end);
     this.pos = end < 0 ? this.pattern.length : end + 2;
-    const items = Array.from(text, (ch) => charNode(ch.codePointAt(0)!));
+    const items = Array.from(text, (ch) => charNode(this.noteCodePoint(ch.codePointAt(0)!)));
     const last = items.pop();
     return last === undefined ? items : [...items, this.parseQuantifiers(last)];
   }
@@ -368,6 +391,7 @@ class PatternParser {
     const predefined = PREDEFINED_CLASSES.get(ch) ?? CONTROL_ESCAPES.get(ch);
     if (predefined !== undefined) {
       this.pos += 1;
+      if (/[DWSHV]/.test(ch)) this.namesWideCharacters = true;
       return predefined;
     }
     if (ch === "p" || ch === "P") {
@@ -383,7 +407,16 @@ class PatternParser {
         throw this.syntaxError(`Nach '\\${ch}' werden ${digits} Hexadezimalziffern erwartet.`);
       }
       this.pos += 1 + digits;
-      return Number.parseInt(hex, 16);
+      const unit = Number.parseInt(hex, 16);
+      // Two escapes may stand for the halves of one character.
+      const low = /^\\u([Dd][C-Fc-f][0-9A-Fa-f]{2})/.exec(this.pattern.slice(this.pos, this.pos + 6));
+      if (ch === "u" && unit >= 0xd800 && unit <= 0xdbff && low !== null) {
+        this.pos += low[0].length;
+        return this.noteCodePoint(
+          String.fromCharCode(unit, Number.parseInt(low[1]!, 16)).codePointAt(0)!,
+        );
+      }
+      return this.noteCodePoint(unit);
     }
     if (ch === "0" || ch === "c" || ch === "N") {
       throw this.unsupported(`\\${ch}`);
@@ -404,11 +437,13 @@ class PatternParser {
     if (match === null || name === undefined) {
       throw this.syntaxError("Nach '\\p' fehlt der Name einer Zeichengruppe in {}.");
     }
-    const test = PROPERTY_CLASSES.get(name);
+    const posixTest = POSIX_CLASSES.get(name);
+    const test = posixTest ?? UNICODE_CLASSES.get(name);
     if (test === undefined) {
       throw this.unsupported(`die Zeichengruppe \\p{${name}}`);
     }
     this.pos += match[0].length;
+    if (negate || posixTest === undefined) this.namesWideCharacters = true;
     return negate ? not(test) : test;
   }
 
@@ -421,6 +456,7 @@ class PatternParser {
     const negate = this.peek() === "^";
     if (negate) {
       this.pos += 1;
+      this.namesWideCharacters = true;
     }
     /** Operands of `&&`, each a union of tests. */
     const operands: CodePointTest[][] = [[]];
@@ -480,6 +516,7 @@ class PatternParser {
     if (typeof to !== "number" || to < from) {
       throw this.syntaxError("Ein Bereich in eckigen Klammern läuft rückwärts, richtig ist z. B. [a-z].");
     }
+    if (to >= 0xd800) this.namesWideCharacters = true;
     return (cp) => inRange(cp, from, to);
   }
 }
@@ -599,14 +636,19 @@ class ProgramBuilder {
 
 /** Compiles a Java pattern; throws `JavaRegexError` for invalid or unsupported ones. */
 export function compileJavaRegex(pattern: string): JavaRegex {
-  if (pattern.length > 0 && !/[\\[\](){}.*+?^$|]/.test(pattern)) {
-    return { literal: pattern, program: [] };
+  if (pattern.length > 0 && !/[\\[\](){}.*+?^$|\uD800-\uDFFF]/.test(pattern)) {
+    return { literal: pattern, program: [], startsAtWholeCharacters: false };
   }
-  const node = new PatternParser(pattern).parse();
+  const parser = new PatternParser(pattern);
+  const node = parser.parse();
   const builder = new ProgramBuilder(pattern);
   builder.emit(node);
   builder.program.push({ op: "match" });
-  return { literal: null, program: builder.program };
+  return {
+    literal: null,
+    program: builder.program,
+    startsAtWholeCharacters: parser.namesWideCharacters,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -643,6 +685,7 @@ interface ThreadList {
 
 class Matcher {
   private readonly program: readonly Instruction[];
+  private readonly startsAtWholeCharacters: boolean;
   private readonly text: string;
   private readonly pattern: string;
   private readonly visitedAt: Int32Array;
@@ -652,6 +695,7 @@ class Matcher {
 
   constructor(regex: JavaRegex, pattern: string, text: string) {
     this.program = regex.program;
+    this.startsAtWholeCharacters = regex.startsAtWholeCharacters;
     this.pattern = pattern;
     this.text = text;
     this.visitedAt = new Int32Array(regex.program.length);
@@ -708,7 +752,10 @@ class Matcher {
       for (let i = 0; i < current.pcs.length; i++) {
         this.addThread(here, current.pcs[i]!, current.starts[i]!, pos);
       }
-      if (match === null) {
+      // The search itself may begin inside a character, after an empty match just before.
+      const canStart =
+        pos === from || !this.startsAtWholeCharacters || !isInsideCharacter(text, pos);
+      if (match === null && canStart) {
         this.addThread(here, 0, pos, pos);
       }
       current = next;

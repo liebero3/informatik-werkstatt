@@ -42,12 +42,14 @@ import {
   diagRenamedNrwMethod,
   diagUnsupportedJavaMethod,
   diagUnsupportedJavaOverload,
+  diagWrongValueCount,
 } from "./diagnostics.js";
 import {
   isJavaApiClass,
   isJavaApiMethod,
   nrwNameForJavaMethod,
   primitiveTypeForWrapper,
+  simpleNameOfJavaClass,
 } from "./java-api.js";
 import {
   binaryNumericPromotion,
@@ -522,6 +524,7 @@ function findBuiltinSpecs(
 }
 
 const TYPE_CHAR_ARRAY = makeArrayType(TYPE_CHAR);
+const TYPE_INT_ARRAY = makeArrayType(TYPE_INT);
 const TYPE_STRING_ARRAY = makeArrayType(TYPE_STRING);
 
 const STRING_METHODS: Readonly<Record<string, readonly BuiltinMethodSpec[]>> = {
@@ -595,6 +598,18 @@ const MATH_METHODS: Readonly<Record<string, readonly BuiltinMethodSpec[]>> = {
   random: [{ builtin: "Math.random", params: [], returnType: TYPE_DOUBLE }],
 };
 
+/** Methods of an `Integer` object, e.g. `x.intValue()`. */
+const INTEGER_OBJECT_METHODS: Readonly<Record<string, readonly BuiltinMethodSpec[]>> = {
+  intValue: [{ builtin: "Integer.intValue", params: [], returnType: TYPE_INT }],
+};
+
+/** Methods every object has unless its class declares them itself. */
+const OBJECT_METHODS: Readonly<Record<string, readonly BuiltinMethodSpec[]>> = {
+  equals: [{ builtin: "Object.equals", params: [TYPE_OBJECT], returnType: TYPE_BOOLEAN }],
+  toString: [{ builtin: "Object.toString" as const, params: [], returnType: TYPE_STRING }],
+  hashCode: [{ builtin: "Object.hashCode", params: [], returnType: TYPE_INT }],
+};
+
 const INTEGER_METHODS: Readonly<Record<string, readonly BuiltinMethodSpec[]>> = {
   parseInt: [{ builtin: "Integer.parseInt", params: [TYPE_STRING], returnType: TYPE_INT }],
   toString: [{ builtin: "Integer.toString" as const, params: [TYPE_INT], returnType: TYPE_STRING }],
@@ -637,7 +652,35 @@ const STATIC_METHOD_TABLES: Readonly<
   Character: CHARACTER_METHODS,
 };
 
-const STATIC_STRING_METHODS: ReadonlySet<string> = new Set(["valueOf", "join", "format"]);
+type ValueMethod =
+  | "System.out.println"
+  | "System.out.print"
+  | "IO.println"
+  | "IO.print"
+  | "String.valueOf";
+
+/** Methods that take one value of any type; `println` also works without one. */
+const VALUE_METHODS: Readonly<
+  Record<ValueMethod, { readonly isOptional: boolean; readonly returnType: JavaType }>
+> = {
+  "System.out.println": { isOptional: true, returnType: TYPE_VOID },
+  "System.out.print": { isOptional: false, returnType: TYPE_VOID },
+  "IO.println": { isOptional: true, returnType: TYPE_VOID },
+  "IO.print": { isOptional: false, returnType: TYPE_VOID },
+  "String.valueOf": { isOptional: false, returnType: TYPE_STRING },
+};
+
+function isValueMethod(name: string): name is ValueMethod {
+  return Object.hasOwn(VALUE_METHODS, name);
+}
+
+/** Methods that take a `String` and then any number of values. */
+const VARARGS_METHODS: ReadonlySet<string> = new Set([
+  "String.join",
+  "String.format",
+  "System.out.printf",
+  "System.out.format",
+]);
 
 /** Parameter lists Java accepts for methods the workshop implements only in other variants. */
 const JAVA_ONLY_OVERLOADS: ReadonlyMap<string, readonly (readonly JavaType[])[]> = new Map<string, JavaType[][]>([
@@ -646,11 +689,68 @@ const JAVA_ONLY_OVERLOADS: ReadonlyMap<string, readonly (readonly JavaType[])[]>
   ["Integer.parseInt", [[TYPE_STRING, TYPE_INT]]],
   ["Integer.toString", [[TYPE_INT, TYPE_INT]]],
   ["Integer.valueOf", [[TYPE_STRING], [TYPE_STRING, TYPE_INT]]],
+  ["String.valueOf", [[TYPE_CHAR_ARRAY, TYPE_INT, TYPE_INT]]],
+  // `int[]` stands for `byte[]`, too.
+  [
+    "new String",
+    [
+      [TYPE_CHAR_ARRAY, TYPE_INT, TYPE_INT],
+      [TYPE_INT_ARRAY],
+      [TYPE_INT_ARRAY, TYPE_STRING],
+      [TYPE_INT_ARRAY, TYPE_INT, TYPE_INT],
+    ],
+  ],
 ]);
+
+/** The implemented Java methods per receiver, for tests that compare them with other tables. */
+export interface ImplementedJavaMethod {
+  /** `"String"` for the class itself, `"String object"` for a value of that type. */
+  readonly receiver: string;
+  readonly name: string;
+  /** One entry per overload; `null` when the method takes values of any type. */
+  readonly overloads: readonly (readonly string[])[] | null;
+  readonly minArgs: number;
+  readonly maxArgs: number;
+}
+
+export function listImplementedJavaMethods(): readonly ImplementedJavaMethod[] {
+  const fromTable = (
+    receiver: string,
+    table: Readonly<Record<string, readonly BuiltinMethodSpec[]>>,
+  ): ImplementedJavaMethod[] =>
+    Object.entries(table).map(([name, specs]) => ({
+      receiver,
+      name,
+      overloads: specs.map((spec) => spec.params.map(typeToString)),
+      minArgs: Math.min(...specs.map((spec) => spec.params.length)),
+      maxArgs: Math.max(...specs.map((spec) => spec.params.length)),
+    }));
+  const anyValues = (fullName: string, minArgs: number, maxArgs: number): ImplementedJavaMethod => {
+    const dot = fullName.lastIndexOf(".");
+    return {
+      receiver: fullName.slice(0, dot),
+      name: fullName.slice(dot + 1),
+      overloads: null,
+      minArgs,
+      maxArgs,
+    };
+  };
+  return [
+    ...fromTable("String object", STRING_METHODS),
+    ...fromTable("Integer object", INTEGER_OBJECT_METHODS),
+    ...fromTable("Object object", OBJECT_METHODS),
+    ...Object.entries(STATIC_METHOD_TABLES).flatMap(([name, table]) => fromTable(name, table)),
+    ...Object.entries(VALUE_METHODS).map(([name, { isOptional }]) =>
+      anyValues(name, isOptional ? 0 : 1, 1),
+    ),
+    ...Array.from(VARARGS_METHODS, (name) => anyValues(name, 1, Infinity)),
+  ];
+}
 
 /** Whether the workshop implements `className.methodName` for at least some arguments. */
 function isImplementedBuiltin(className: string, methodName: string): boolean {
-  if (className === "String" && STATIC_STRING_METHODS.has(methodName)) return true;
+  const fullName = `${className}.${methodName}`;
+  if (isValueMethod(fullName) || VARARGS_METHODS.has(fullName)) return true;
   const table = className === "String" ? STRING_METHODS : STATIC_METHOD_TABLES[className];
   return table !== undefined && findBuiltinSpecs(table, methodName) !== undefined;
 }
@@ -1784,10 +1884,11 @@ class SemanticAnalyzer {
         parts.push(tok.text);
       }
     }
-    const full = parts.join(".");
-    if (full === "java.lang.String") return "String";
-    if (full === "java.lang.Object") return "Object";
-    return full;
+    const name = parts.join(".");
+    const simpleName = simpleNameOfJavaClass(name);
+    // The learner's own class of the same name is a different one.
+    const own = this.classes.get(simpleName);
+    return own === undefined || own.uri.startsWith("stdlib:") ? simpleName : name;
   }
 
   private resolveTypeNode(
@@ -1868,7 +1969,7 @@ class SemanticAnalyzer {
         name !== "ArrayIndexOutOfBoundsException"
       ) {
         this.diagnostics.push(
-          isJavaApiClass(name)
+          isJavaApiClass(simpleNameOfJavaClass(name))
             ? diagUnsupportedJavaClass(uri, node.span, lineIndex, name, primitiveTypeForWrapper(name), node.id)
             : diagUnresolvedSymbol(uri, node.span, lineIndex, "Typ", name, node.id),
         );
@@ -3042,35 +3143,9 @@ class SemanticAnalyzer {
 
       // `System.out.println(...)` / `System.out.print(...)`
       if (recvSym?.kind === "system_out") {
-        if (methodName === "println" && argTypes.length <= 1) {
-          if (argTypes.length === 1 && isVoidType(argTypes[0]!)) {
-            this.diagnostics.push(
-              diagTypeMismatch(this.currentUri, argNodes[0]!.span, this.currentLineIndex, "einen Wert", "void", argNodes[0]!.id),
-            );
-            return TYPE_ERROR;
-          }
-          this.setResolvedSymbol(node.id, {
-            kind: "builtin_call",
-            builtin: "System.out.println",
-            argTypes,
-            returnType: TYPE_VOID,
-          });
-          return TYPE_VOID;
-        }
-        if (methodName === "print" && argTypes.length === 1) {
-          if (isVoidType(argTypes[0]!)) {
-            this.diagnostics.push(
-              diagTypeMismatch(this.currentUri, argNodes[0]!.span, this.currentLineIndex, "einen Wert", "void", argNodes[0]!.id),
-            );
-            return TYPE_ERROR;
-          }
-          this.setResolvedSymbol(node.id, {
-            kind: "builtin_call",
-            builtin: "System.out.print",
-            argTypes,
-            returnType: TYPE_VOID,
-          });
-          return TYPE_VOID;
+        const fullName = `System.out.${methodName}`;
+        if (isValueMethod(fullName)) {
+          return this.checkValueCall(node, fullName, argNodes, argTypes, memberTok.span);
         }
         if (methodName === "printf" || methodName === "format") {
           return this.checkFormatCall(node, "System.out.printf", TYPE_VOID, argNodes, argTypes, memberTok.span);
@@ -3079,43 +3154,15 @@ class SemanticAnalyzer {
 
       // Built-in static classes: `IO`, `Math`, `Integer`, `Double`, `String`
       if (recvSym?.kind === "builtin_class") {
-        if (recvSym.className === "IO") {
-          if (methodName === "println" && argTypes.length <= 1) {
-            if (argTypes.length === 1 && isVoidType(argTypes[0]!)) {
-              this.diagnostics.push(
-                diagTypeMismatch(this.currentUri, argNodes[0]!.span, this.currentLineIndex, "einen Wert", "void", argNodes[0]!.id),
-              );
-              return TYPE_ERROR;
-            }
-            this.setResolvedSymbol(node.id, {
-              kind: "builtin_call",
-              builtin: "IO.println",
-              argTypes,
-              returnType: TYPE_VOID,
-            });
-            return TYPE_VOID;
-          }
-          if (methodName === "print" && argTypes.length === 1) {
-            if (isVoidType(argTypes[0]!)) {
-              this.diagnostics.push(
-                diagTypeMismatch(this.currentUri, argNodes[0]!.span, this.currentLineIndex, "einen Wert", "void", argNodes[0]!.id),
-              );
-              return TYPE_ERROR;
-            }
-            this.setResolvedSymbol(node.id, {
-              kind: "builtin_call",
-              builtin: "IO.print",
-              argTypes,
-              returnType: TYPE_VOID,
-            });
-            return TYPE_VOID;
-          }
+        const fullName = `${recvSym.className}.${methodName}`;
+        if (isValueMethod(fullName)) {
+          return this.checkValueCall(node, fullName, argNodes, argTypes, memberTok.span);
         }
 
         const staticTable = STATIC_METHOD_TABLES[recvSym.className];
         const staticSpecs = staticTable && findBuiltinSpecs(staticTable, methodName);
         if (staticSpecs) {
-          return this.checkBuiltinOverloads(node, `${recvSym.className}.${methodName}`, staticSpecs, argTypes, memberTok.span);
+          return this.checkBuiltinOverloads(node, fullName, staticSpecs, argTypes, memberTok.span);
         }
 
         if (recvSym.className === "String" && methodName === "join") {
@@ -3124,22 +3171,6 @@ class SemanticAnalyzer {
         if (recvSym.className === "String" && methodName === "format") {
           return this.checkFormatCall(node, "String.format", TYPE_STRING, argNodes, argTypes, memberTok.span);
         }
-        if (recvSym.className === "String" && methodName === "valueOf" && argTypes.length === 1) {
-          if (isVoidType(argTypes[0]!)) {
-            this.diagnostics.push(
-              diagTypeMismatch(this.currentUri, argNodes[0]!.span, this.currentLineIndex, "einen Wert", "void", argNodes[0]!.id),
-            );
-            return TYPE_ERROR;
-          }
-          this.setResolvedSymbol(node.id, { kind: "builtin_call", builtin: "String.valueOf", argTypes, returnType: TYPE_STRING });
-          return TYPE_STRING;
-        }
-
-        if (recvSym.className === "String" && methodName === "valueOf" && argTypes.length > 1) {
-          this.reportUnsupportedOverload(node, "String.valueOf", argTypes, memberTok.span);
-          return TYPE_ERROR;
-        }
-
         if (recvSym.className === "OideInternal") {
           if (methodName === "failAssertion" && argTypes.length === 1 && isAssignable(TYPE_STRING, argTypes[0]!, (a, b) => this.isSubtype(a, b))) {
             this.setResolvedSymbol(node.id, { kind: "builtin_call", builtin: "OideInternal.failAssertion", argTypes: [TYPE_STRING], returnType: TYPE_VOID });
@@ -3260,11 +3291,11 @@ class SemanticAnalyzer {
 
       if (isErrorType(recvType)) return TYPE_ERROR;
 
-      // `Integer` instance method `intValue()`
+      // `Integer` instance methods
       if (isIntegerType(recvType) && recvSym?.kind !== "builtin_class") {
-        if (methodName === "intValue" && argTypes.length === 0) {
-          this.setResolvedSymbol(node.id, { kind: "builtin_call", builtin: "Integer.intValue", argTypes: [], returnType: TYPE_INT });
-          return TYPE_INT;
+        const specs = findBuiltinSpecs(INTEGER_OBJECT_METHODS, methodName);
+        if (specs) {
+          return this.checkBuiltinOverloads(node, `Integer.${methodName}`, specs, argTypes, memberTok.span);
         }
       }
 
@@ -3312,24 +3343,16 @@ class SemanticAnalyzer {
           return TYPE_ERROR;
         }
 
-        // Fallback Object methods (`equals`, `toString`)
-        if (methodName === "equals" && argTypes.length === 1) {
-          if (isVoidType(argTypes[0]!) || !isAssignable(TYPE_OBJECT, argTypes[0]!, (a, b) => this.isSubtype(a, b))) {
+        const specs = findBuiltinSpecs(OBJECT_METHODS, methodName);
+        if (specs && recvSym?.kind !== "builtin_class") {
+          const name = `${typeToString(recvType)}.${methodName}`;
+          if (recvSym?.kind === "class_ref") {
             this.diagnostics.push(
-              diagTypeMismatch(this.currentUri, argNodes[0]!.span, this.currentLineIndex, "Object", typeToString(argTypes[0]!), argNodes[0]!.id),
+              diagUnresolvedSymbol(this.currentUri, memberTok.span, this.currentLineIndex, "Statische Methode", name, node.id),
             );
             return TYPE_ERROR;
           }
-          this.setResolvedSymbol(node.id, { kind: "builtin_call", builtin: "Object.equals", argTypes: [TYPE_OBJECT], returnType: TYPE_BOOLEAN });
-          return TYPE_BOOLEAN;
-        }
-        if (methodName === "toString" && argTypes.length === 0) {
-          this.setResolvedSymbol(node.id, { kind: "builtin_call", builtin: "Object.toString", argTypes: [], returnType: TYPE_STRING });
-          return TYPE_STRING;
-        }
-        if (methodName === "hashCode" && argTypes.length === 0) {
-          this.setResolvedSymbol(node.id, { kind: "builtin_call", builtin: "Object.hashCode", argTypes: [], returnType: TYPE_INT });
-          return TYPE_INT;
+          return this.checkBuiltinOverloads(node, name, specs, argTypes, memberTok.span);
         }
       }
 
@@ -3338,6 +3361,65 @@ class SemanticAnalyzer {
     }
 
     return TYPE_ERROR;
+  }
+
+  /** `println(x)`, `String.valueOf(x)` and the like: one value of any type except `void`. */
+  private checkValueCall(
+    node: SyntaxNode,
+    name: ValueMethod,
+    argNodes: readonly SyntaxNode[],
+    argTypes: readonly JavaType[],
+    span: TextSpan,
+  ): JavaType {
+    const { isOptional, returnType } = VALUE_METHODS[name];
+    if (argTypes.length > 1 || (argTypes.length === 0 && !isOptional)) {
+      if (this.isJavaOnlyOverload(name, argTypes)) {
+        this.reportUnsupportedOverload(node, name, argTypes, span);
+        return TYPE_ERROR;
+      }
+      this.diagnostics.push(
+        diagWrongValueCount(this.currentUri, span, this.currentLineIndex, name, isOptional, argTypes.length, node.id),
+      );
+      return TYPE_ERROR;
+    }
+    if (argTypes.length === 1 && isVoidType(argTypes[0]!)) {
+      this.diagnostics.push(
+        diagTypeMismatch(this.currentUri, argNodes[0]!.span, this.currentLineIndex, "einen Wert", "void", argNodes[0]!.id),
+      );
+      return TYPE_ERROR;
+    }
+    // `print` has variants for `char[]` and `String`, and `null` fits both.
+    if (name.startsWith("System.out.") && argTypes[0]?.kind === "null") {
+      return this.reportAmbiguousNull(node, name, argTypes, span);
+    }
+    this.setResolvedSymbol(node.id, { kind: "builtin_call", builtin: name, argTypes, returnType });
+    return returnType;
+  }
+
+  private reportAmbiguousNull(
+    node: SyntaxNode,
+    name: string,
+    argTypes: readonly JavaType[],
+    span: TextSpan,
+  ): JavaType {
+    this.diagnostics.push(
+      diagOverloadAmbiguous(
+        this.currentUri,
+        span,
+        this.currentLineIndex,
+        name,
+        argTypes.map(typeToString).join(", "),
+        node.id,
+      ),
+    );
+    return TYPE_ERROR;
+  }
+
+  private isJavaOnlyOverload(name: string, argTypes: readonly JavaType[]): boolean {
+    const overloads = JAVA_ONLY_OVERLOADS.get(name) ?? [];
+    return overloads.some((params) =>
+      isParamsApplicable(params, argTypes, (a, b) => this.isSubtype(a, b)),
+    );
   }
 
   /** Resolves a call to one of the workshop's built-in Java methods and records the result. */
@@ -3352,7 +3434,7 @@ class SemanticAnalyzer {
       isParamsApplicable(params, argTypes, (a, b) => this.isSubtype(a, b));
     if (
       !specs.some((spec) => isApplicable(spec.params)) &&
-      JAVA_ONLY_OVERLOADS.get(name)?.some(isApplicable)
+      this.isJavaOnlyOverload(name, argTypes)
     ) {
       this.reportUnsupportedOverload(node, name, argTypes, span);
       return TYPE_ERROR;
@@ -3423,6 +3505,9 @@ class SemanticAnalyzer {
     const only = elements.length === 1 ? elements[0]! : null;
     const isStringArray = only?.kind === "array" && isStringType(only.element);
     const areStrings = elements.every((type) => this.isStringArgument(type));
+    if (delimiter !== undefined && this.isStringArgument(delimiter) && only?.kind === "null") {
+      return this.reportAmbiguousNull(node, "String.join", argTypes, span);
+    }
     if (
       delimiter === undefined ||
       !this.isStringArgument(delimiter) ||
@@ -3497,7 +3582,7 @@ class SemanticAnalyzer {
         argNode.span,
         this.currentLineIndex,
         name,
-        source.startsWith("'")
+        argNode.kind === SyntaxKind.LiteralExpr
           ? `Schreibe hier einen Text in doppelten Anführungszeichen: ${charLiteralAsText(source, name === "String.split")}`
           : `Wandle das Zeichen in einen Text um: String.valueOf(${source})`,
         argNode.id,
@@ -3689,9 +3774,15 @@ class SemanticAnalyzer {
         textType === undefined ||
         (furtherTypes.length === 0 &&
           (this.isStringArgument(textType) || isCharArrayType(textType) || typeToString(textType) === "StringBuilder"));
+      if (furtherTypes.length === 0 && textType?.kind === "null") {
+        return this.reportAmbiguousNull(node, "new String", argTypes, typeNode.span);
+      }
       if (!isSupported) {
-        this.reportUnsupportedOverload(node, "new String", argTypes, typeNode.span);
-        return TYPE_ERROR;
+        if (this.isJavaOnlyOverload("new String", argTypes)) {
+          this.reportUnsupportedOverload(node, "new String", argTypes, typeNode.span);
+          return TYPE_ERROR;
+        }
+        return this.reportArgumentMismatch(node, "(String)", argTypes, typeNode.span);
       }
       return TYPE_STRING;
     }
@@ -3699,7 +3790,7 @@ class SemanticAnalyzer {
     const cls = this.classes.get(className);
     if (!cls) {
       this.diagnostics.push(
-        isJavaApiClass(className)
+        isJavaApiClass(simpleNameOfJavaClass(className))
           ? diagUnsupportedJavaClass(this.currentUri, typeNode.span, this.currentLineIndex, className, null, node.id)
           : diagUnresolvedSymbol(this.currentUri, typeNode.span, this.currentLineIndex, "Klasse", className, node.id),
       );

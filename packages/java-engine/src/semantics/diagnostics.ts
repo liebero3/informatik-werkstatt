@@ -84,6 +84,31 @@ export function diagTypeMismatch(
   });
 }
 
+export function diagWrongValueCount(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  name: string,
+  isOptional: boolean,
+  count: number,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J201",
+    category: "TYPE_MISMATCH",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `'${name}' nimmt ${isOptional ? "höchstens" : "genau"} einen Wert, hier ${count === 0 ? "steht keiner" : `stehen ${count}`}.`,
+    message:
+      count === 0
+        ? "Schreibe in die Klammern den Wert, der verwendet werden soll."
+        : `Verbinde mehrere Werte mit + zu einem Text, zum Beispiel ${name}("x = " + x).`,
+    jlsRef: "JLS §15.12.2",
+  });
+}
+
 export function diagUnresolvedSymbol(
   uri: FileUri,
   span: TextSpan,
@@ -273,7 +298,11 @@ export function diagOverloadAmbiguous(
     lineIndex,
     nodeId,
     headline: `Mehrdeutiger Methodenaufruf: '${name}(${argTypes})'.`,
-    message: `Mehrere überladene Varianten von '${name}' passen gleich gut auf die Argumente (${argTypes}).`,
+    message: `Mehrere überladene Varianten von '${name}' passen gleich gut auf die Argumente (${argTypes}).${
+      /\bnull\b/.test(argTypes)
+        ? " Ein einfaches null passt zu mehreren Typen. Schreibe den gemeinten Typ davor, zum Beispiel (String) null."
+        : ""
+    }`,
     jlsRef: "JLS §15.12.2",
   });
 }

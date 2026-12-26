@@ -213,6 +213,11 @@ export function nrwNameForJavaMethod(className: string, methodName: string): str
   return NRW_METHOD_NAMES.get(className)?.get(methodName) ?? null;
 }
 
+/** `java.util.Random` becomes `Random`; other names stay as they are. */
+export function simpleNameOfJavaClass(name: string): string {
+  return /^java(?:\.[a-z]\w*)+\.([A-Z]\w*)$/.exec(name)?.[1] ?? name;
+}
+
 export function isJavaApiClass(className: string): boolean {
   return JAVA_CLASSES.has(className);
 }
