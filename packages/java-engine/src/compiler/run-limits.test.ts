@@ -210,6 +210,47 @@ describe("run with a time limit (browser)", () => {
   });
 });
 
+describe("split together with the limits of a run", () => {
+  it.each([
+    ["without a time limit", {}],
+    ["with a time limit", TIMED],
+  ])("ends a single search that takes too long with its own message, %s", (_name, options) => {
+    const res = run(`while (true) { "x".repeat(200000).split(".*?y|x"); }`, options);
+    expect(res.exitStatus).toBe("trap");
+    expect(res.trap?.kind).toBe(VmTrapKind.UnsupportedOperationException);
+    expect(res.trap?.message).toContain("dauert zu lange");
+  });
+
+  it("ends many searches that are each allowed when the time is up", () => {
+    const res = run(`String s = "x".repeat(2000); while (true) { s.split(".*?y|x"); }`, {
+      ...TIMED,
+      timeLimitMs: 100,
+    });
+    expect(res.trap).toBeUndefined();
+    expect(res.exitStatus).toBe("time_limit");
+  });
+
+  it.each([
+    ["one result", `"a,".repeat(6000).split(",");`],
+    ["many kept results", `String[][] a = new String[100][]; for (int i = 0; i < 100; i++) { a[i] = "a,".repeat(500).split(","); }`],
+  ])("reports a full memory when split creates too many parts: %s", (_name, body) => {
+    for (const options of [{}, TIMED]) {
+      const res = run(body, { ...options, heap: { maxHeapObjects: 5_000 } });
+      expect(res.trap?.kind).toBe(VmTrapKind.OutOfMemoryError);
+      expect(res.trap?.message).toMatch(/^Der Speicher ist voll\./);
+    }
+  });
+
+  it("frees the parts that are no longer used", () => {
+    const res = run(
+      `int n = 0; for (int i = 0; i < 100; i++) { n += "a,".repeat(1000).split(",").length; } System.out.println(n);`,
+      { ...TIMED, heap: { maxHeapObjects: 5_000 } },
+    );
+    expect(res.trap).toBeUndefined();
+    expect(res.stdout).toBe("100000\n");
+  });
+});
+
 describe("full object memory", () => {
   it.each([
     ["objects", "Punkt last = null; while (true) { Punkt p = new Punkt(); p.next = last; last = p; }"],
