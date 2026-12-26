@@ -194,6 +194,32 @@ function currentSchoolYear(): string {
   return `${startYear}/${endShort}`;
 }
 
+/** Matches the title limit of `POST /courses/:courseId/assignments`. */
+const MAX_SUGGESTED_TITLE_LENGTH = 200;
+
+/** Fragment parameters that prefill the web shell's form for creating a missing assignment. */
+function createFormSuggestions(
+  input: LtiLaunchResolutionInput,
+  resolved: {
+    readonly templateSlug: string | null;
+    readonly continueFromSlug: string | null;
+  },
+): string[] {
+  const suggestions: Array<readonly [string, string | null | undefined]> = [
+    // `toWellFormed`: cutting may split a surrogate pair, which `encodeURIComponent` rejects.
+    [
+      "title",
+      input.resourceLinkTitle?.trim().slice(0, MAX_SUGGESTED_TITLE_LENGTH).toWellFormed(),
+    ],
+    ["kind", input.moduleKind === undefined ? null : normalizeModuleKind(input.moduleKind)],
+    ["template", resolved.templateSlug],
+    ["continueFrom", resolved.continueFromSlug],
+  ];
+  return suggestions
+    .filter(([, value]) => value !== null && value !== undefined && value.length > 0)
+    .map(([key, value]) => `${key}=${encodeURIComponent(value!)}`);
+}
+
 /**
  * Resolves user identity (takeover-safe, NEVER promoting `users.school_role`),
  * course & assignment via `dock_bindings` + canonical slugs (0 LMS columns in core tables),
@@ -414,9 +440,11 @@ export function resolveLtiLaunchIdentityAndBindings(
     const canonicalContinueFromSlug = normalizeCanonicalSlug(
       input.continueFromSlug,
     );
-    const canonicalTitleSlug = normalizeCanonicalSlug(input.resourceLinkTitle);
+    // Only custom parameters name an assignment on purpose. Every LMS link has a title, so a title
+    // may find an existing assignment but never counts as a reference to a missing one.
+    const explicitSlug = canonicalAssignmentSlug ?? canonicalTemplateSlug;
     const preferredSlug =
-      canonicalAssignmentSlug ?? canonicalTemplateSlug ?? canonicalTitleSlug;
+      explicitSlug ?? normalizeCanonicalSlug(input.resourceLinkTitle);
 
     let assignmentId: number | null = null;
 
@@ -426,11 +454,14 @@ export function resolveLtiLaunchIdentityAndBindings(
     ) {
       const assignBinding = db
         .prepare(
-          `SELECT target_id FROM dock_bindings
-            WHERE school_id = ? AND dock_kind = ? AND platform_id = ?
-              AND target_type = 'assignment' AND external_context = ? AND external_resource = ?`,
+          `SELECT b.target_id
+             FROM dock_bindings b
+             JOIN assignments a ON a.id = b.target_id AND a.course_id = ?
+            WHERE b.school_id = ? AND b.dock_kind = ? AND b.platform_id = ?
+              AND b.target_type = 'assignment' AND b.external_context = ? AND b.external_resource = ?`,
         )
         .get(
+          courseId,
           schoolId,
           input.dockKind,
           input.platform.id,
@@ -444,50 +475,22 @@ export function resolveLtiLaunchIdentityAndBindings(
 
     // Self-healing slug resolution (resilient to LMS backup/restore ID drift!).
     if (assignmentId === null && preferredSlug !== null) {
-      const slugCandidates = [
-        canonicalAssignmentSlug,
-        canonicalTemplateSlug,
-        canonicalTitleSlug,
-      ].filter((s): s is string => s !== null);
-
-      for (const candidate of slugCandidates) {
-        const found = db
-          .prepare(
-            `SELECT id FROM assignments
-              WHERE course_id = ? AND (slug = ? OR template_slug_ref = ?)
-              LIMIT 1`,
-          )
-          .get(courseId, candidate, candidate) as { id: number } | undefined;
-        if (found !== undefined) {
-          assignmentId = found.id;
-          break;
-        }
-      }
-
-      if (assignmentId === null) {
-        const title =
-          input.resourceLinkTitle?.trim() || preferredSlug.split("/").pop() || preferredSlug;
-        const kind = normalizeModuleKind(input.moduleKind);
-        const assignRes = db
-          .prepare(
-            `INSERT INTO assignments (
-               school_id, course_id, slug, title, kind,
-               template_slug_ref, continue_from_slug
-             ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          )
-          .run(
-            schoolId,
-            courseId,
-            preferredSlug,
-            title,
-            kind,
-            canonicalTemplateSlug,
-            canonicalContinueFromSlug,
-          );
-        assignmentId = Number(assignRes.lastInsertRowid);
-      }
+      const found = db
+        .prepare(
+          `SELECT id FROM assignments
+            WHERE course_id = ? AND (slug = ? OR template_slug_ref = ?)
+            ORDER BY (slug = ?) DESC, id ASC
+            LIMIT 1`,
+        )
+        .get(courseId, preferredSlug, preferredSlug, preferredSlug) as
+        | { id: number }
+        | undefined;
+      // A launch never creates assignments (#182): learners would get an empty one, and the slug
+      // would be taken. A teacher creates it on purpose from the web shell instead.
+      assignmentId = found?.id ?? null;
 
       if (
+        assignmentId !== null &&
         input.resourceLinkId !== undefined &&
         input.resourceLinkId.trim().length > 0
       ) {
@@ -518,21 +521,30 @@ export function resolveLtiLaunchIdentityAndBindings(
       input.platform.id,
     );
 
-    // Address of the assignment in the web app; the web shell opens it after the code exchange.
-    const target =
+    const { slug: courseSlug } = db
+      .prepare("SELECT slug FROM courses WHERE id = ?")
+      .get(courseId) as { slug: string };
+    // Address in the web app, opened after the code exchange. For a missing assignment the web
+    // shell shows a notice there and lets teachers create it.
+    const targetSlug =
       assignmentId === null
-        ? undefined
-        : (db
-            .prepare(
-              `SELECT c.slug AS course_slug, a.slug AS assignment_slug
-                 FROM assignments a JOIN courses c ON c.id = a.course_id
-                WHERE a.id = ?`,
-            )
-            .get(assignmentId) as
-            | { course_slug: string; assignment_slug: string }
-            | undefined);
+        ? explicitSlug
+        : (
+            db.prepare("SELECT slug FROM assignments WHERE id = ?").get(assignmentId) as {
+              slug: string;
+            }
+          ).slug;
 
-    return { userId, courseId, assignmentId, preferredSlug, target };
+    return {
+      userId,
+      courseId,
+      courseSlug,
+      assignmentId,
+      preferredSlug,
+      targetSlug,
+      templateSlug: canonicalTemplateSlug,
+      continueFromSlug: canonicalContinueFromSlug,
+    };
   }, "lti:resolve-launch");
 
   // 5. Mint 30-second one-time handoff code (Safari-ITP safe: zero third-party cookies!).
@@ -556,11 +568,15 @@ export function resolveLtiLaunchIdentityAndBindings(
     fragmentParts.push(`slug=${encodeURIComponent(resolved.preferredSlug)}`);
   }
 
-  if (resolved.target !== undefined) {
+  if (resolved.targetSlug !== null) {
     // Same shape as `formatIdeRoute` in the web shell: one encoded segment per slug. The variant
     // with an `/aufgabe/` separator is ambiguous for course slugs such as `lti/aufgabe`.
-    const next = `/app/kurs/${encodeURIComponent(resolved.target.course_slug)}/${encodeURIComponent(resolved.target.assignment_slug)}`;
+    const next = `/app/kurs/${encodeURIComponent(resolved.courseSlug)}/${encodeURIComponent(resolved.targetSlug)}`;
     fragmentParts.push(`next=${encodeURIComponent(next)}`);
+
+    if (resolved.assignmentId === null && courseRole === "teacher") {
+      fragmentParts.push(...createFormSuggestions(input, resolved));
+    }
   }
 
   return {
