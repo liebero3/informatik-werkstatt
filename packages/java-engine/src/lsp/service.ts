@@ -319,6 +319,7 @@ const STRING_MEMBERS: readonly BuiltinMemberSpec[] = [
   { name: "repeat", kind: "method", returnType: "String", params: [{ name: "count", type: "int" }], docKey: "String.repeat" },
   { name: "isBlank", kind: "method", returnType: "boolean", params: [], docKey: "String.isBlank" },
   { name: "toString", kind: "method", returnType: "String", params: [] },
+  { name: "hashCode", kind: "method", returnType: "int", params: [] },
 ];
 
 const STATIC_STRING_MEMBERS: readonly BuiltinMemberSpec[] = [

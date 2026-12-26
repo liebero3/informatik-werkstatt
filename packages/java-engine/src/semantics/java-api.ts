@@ -300,7 +300,7 @@ export function isJavaApiMethod(
   methodName: string,
   kind: keyof JavaMethodNames,
 ): boolean {
-  return JAVA_METHODS.get(className)?.[kind].has(methodName) ?? false;
+  return JAVA_METHODS.get(simpleNameOfJavaClass(className))?.[kind].has(methodName) ?? false;
 }
 
 /** Name of the same method in the NRW exam class `className`, if it is called differently. */

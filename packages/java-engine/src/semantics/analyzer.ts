@@ -683,8 +683,9 @@ const VARARGS_METHODS: ReadonlySet<string> = new Set([
   "System.out.format",
 ]);
 
-/** `String` or `StringBuilder`; only for the parameter lists below. */
-const TYPE_CHAR_SEQUENCE = makeClassType("CharSequence");
+/** `String` or `StringBuilder`; only for the parameter lists below, so no own class has this name. */
+const CHAR_SEQUENCE = "java.lang.CharSequence";
+const TYPE_CHAR_SEQUENCE = makeClassType(CHAR_SEQUENCE);
 
 /**
  * Parameter lists Java accepts for methods the workshop implements only in other variants.
@@ -2999,7 +3000,8 @@ class SemanticAnalyzer {
     if (targetSym?.kind === "builtin_class") {
       if (targetSym.className === "System" && memberName === "out") {
         this.setResolvedSymbol(node.id, { kind: "system_out" });
-        return makeClassType("PrintStream");
+        // The learner's own `PrintStream` is a different class.
+        return makeClassType(this.ownClassNames.has("PrintStream") ? "java.io.PrintStream" : "PrintStream");
       }
       if (targetSym.className === "System" && memberName === "in") {
         this.setResolvedSymbol(node.id, { kind: "system_in" });
@@ -3568,7 +3570,9 @@ class SemanticAnalyzer {
 
   private isJavaOnlyOverload(name: string, argTypes: readonly JavaType[]): boolean {
     const isSubtype = (a: string, b: string): boolean =>
-      b === "CharSequence" ? a === "String" || a === "StringBuilder" : this.isSubtype(a, b);
+      b === CHAR_SEQUENCE
+        ? a === "String" || (a === "StringBuilder" && this.isLibraryClass(a))
+        : this.isSubtype(a, b);
     return (JAVA_ONLY_OVERLOADS.get(name) ?? []).some(
       (params) =>
         params.length === argTypes.length &&
@@ -3696,7 +3700,7 @@ class SemanticAnalyzer {
     const isList = isStringArray || (only !== null && this.isStringList(only));
     if (delimiter === undefined || !this.isStringArgument(delimiter) || !(areStrings || isList)) {
       const isText = (type: JavaType): boolean =>
-        this.isStringArgument(type) || typeToString(type) === "StringBuilder";
+        this.isStringArgument(type) || this.isStringBuilder(type);
       if (delimiter !== undefined && isText(delimiter) && (elements.every(isText) || isList)) {
         this.reportUnsupportedOverload(node, "String.join", argTypes, span);
         return TYPE_ERROR;
@@ -3716,14 +3720,20 @@ class SemanticAnalyzer {
     return isStringType(type) || type.kind === "null" || isErrorType(type);
   }
 
+  /** Whether `name` means the workshop's class and not one the learner wrote. */
+  private isLibraryClass(name: string): boolean {
+    return this.classes.get(name)?.uri.startsWith("stdlib:") ?? false;
+  }
+
+  private isStringBuilder(type: JavaType): boolean {
+    return type.kind === "class" && type.name === "StringBuilder" && this.isLibraryClass(type.name);
+  }
+
   /** The workshop's own `ArrayList`, holding strings. */
   private isStringList(type: JavaType): boolean {
     if (type.kind !== "class" || type.name !== "ArrayList") return false;
     const elementType = type.typeArgs?.[0];
-    return (
-      (this.classes.get("ArrayList")?.uri.startsWith("stdlib:") ?? false) &&
-      (elementType === undefined || isStringType(elementType))
-    );
+    return this.isLibraryClass(type.name) && (elementType === undefined || isStringType(elementType));
   }
 
   private reportArgumentMismatch(
@@ -4010,7 +4020,7 @@ class SemanticAnalyzer {
       const isSupported =
         textType === undefined ||
         (furtherTypes.length === 0 &&
-          (this.isStringArgument(textType) || isCharArrayType(textType) || typeToString(textType) === "StringBuilder"));
+          (this.isStringArgument(textType) || isCharArrayType(textType) || this.isStringBuilder(textType)));
       if (furtherTypes.length === 0 && textType?.kind === "null") {
         return this.reportAmbiguousNull(node, "new String", argTypes, typeNode.span);
       }

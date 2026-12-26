@@ -268,6 +268,34 @@ describe("full Java names next to an own class of the same name", () => {
   });
 });
 
+describe("own classes named like a library class", () => {
+  const reports = (ownClass: string, body: string) =>
+    compileAndRunJavaWithStdlib(
+      `${ownClass} public class Main { public static void main(String[] args) { ${body} } }`,
+    ).diagnostics.map((d) => d.code);
+
+  it.each([
+    [`String t = new String(new $T());`],
+    [`String t = String.join(",", new $T());`],
+    [`String t = String.join(new $T(), "a");`],
+    [`boolean b = "a".contains(new $T());`],
+    [`String t = "a".replace("a", new $T());`],
+    [`int n = Integer.parseInt(new $T(), 0, 1, 10);`],
+  ])("are no texts: %s", (body) => {
+    for (const name of ["StringBuilder", "CharSequence", "ArrayList"]) {
+      expect(reports(`class ${name} { }`, body.replace("$T", name)), name).toEqual(["J201"]);
+    }
+  });
+
+  it("are not the class of System.out", () => {
+    const own = "class PrintStream { void malen() { } void println(int n) { } }";
+    expect(reports(own, "System.out.malen();")).toEqual(["J202"]);
+    expect(reports(own, "PrintStream p = System.out;")).toEqual(["J201"]);
+    expect(reports(own, "System.out.flush();")).toEqual(["J205"]);
+    expect(reports(own, `System.out.println("a"); new PrintStream().println(5);`)).toEqual([]);
+  });
+});
+
 describe("methods called without an object", () => {
   const diagnosticsInClass = (method: string, superClass = "") =>
     compileAndRunJavaWithStdlib(
