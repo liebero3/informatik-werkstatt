@@ -1,13 +1,15 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type {
-  AssignmentDetail,
-  AssignmentSummary,
-  TaskHint,
-  WorkspaceDetail,
-  WorkspaceHints,
+import {
+  canCheckSolution,
+  type AssignmentDetail,
+  type AssignmentSummary,
+  type TaskHint,
+  type WorkspaceDetail,
+  type WorkspaceHints,
 } from "@oide/contracts";
+import { runJUnitTests } from "@oide/java-engine";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp, type BackendApp } from "../app.js";
 import { loadConfigFromEnv } from "../config.js";
@@ -342,6 +344,28 @@ describe("Tiered hints of assignments (#188)", () => {
       expect(titles(web.hints)).toEqual(HINTS.map((h) => h.title));
     });
 
+    it("agrees with the engine on what a JUnit test is", () => {
+      const inClass = (member: string) => `class MainTest { ${member}\n }`;
+      for (const content of [
+        inClass("@Test void a() {}"),
+        inClass("@org.junit.jupiter.api.Test void a() {}"),
+        inClass("@ org . junit . jupiter . api . Test void a() {}"),
+        inClass("@/* Pflicht */Test void a() {}"),
+        inClass('String s = """\n \\""" """; @Test void a() {}'),
+        inClass("// TODO: @Test"),
+        inClass("/* @Test void a() {} */"),
+        inClass('String s = "@Test";'),
+        inClass('String s = """\n \\""" @Test\n """;'),
+      ]) {
+        const report = runJUnitTests([{ uri: "ws:///MainTest.java", source: content }]);
+        expect(report.compiled, content).toBe(true);
+        expect(
+          canCheckSolution("java", [{ path: "MainTest.java", content, mode: "readonly" }]),
+          content,
+        ).toBe(report.total > 0);
+      }
+    });
+
     it("waits for failed checks of a readable JUnit class, with the real grader", async () => {
       vi.mocked(backend.graderService.grade).mockRestore();
       const ws = await open(
@@ -353,7 +377,7 @@ describe("Tiered hints of assignments (#188)", () => {
             {
               path: "MainTest.java",
               content:
-                "class MainTest { @Test void a() { Assertions.assertEquals(1, new Main().a()); } }",
+                "class MainTest { @org.junit.jupiter.api.Test void a() { Assertions.assertEquals(1, new Main().a()); } }",
               mode: "readonly",
             },
           ],
@@ -527,7 +551,9 @@ describe("Tiered hints of assignments (#188)", () => {
         expect(ws).toMatchObject({ helpDisabled: true });
         expect(ws).not.toHaveProperty("hints");
       }
-      expect(await check(student, practice.id)).not.toHaveProperty("hints");
+      const checked = await check(student, practice.id);
+      expect(checked).toMatchObject({ passed: false, helpDisabled: true });
+      expect(checked).not.toHaveProperty("hints");
       expect(settingsOf(practice.id).settings_json).toBe("{}");
       expect((await read(id)).hints).toEqual(HINTS);
 

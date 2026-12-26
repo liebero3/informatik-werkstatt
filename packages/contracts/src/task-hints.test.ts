@@ -58,4 +58,34 @@ describe("canCheckSolution", () => {
     expect(canCheckSolution("java", [{ path: "A.java", content: "class A {}" }])).toBe(false);
     expect(canCheckSolution("python", [junit])).toBe(false);
   });
+
+  it("recognises every spelling of @Test, but not in comments and texts", () => {
+    const check = (content: string) =>
+      canCheckSolution("java", [{ path: "ATest.java", content, mode: "readonly" }]);
+    for (const annotation of [
+      "@org.junit.jupiter.api.Test",
+      "@ org . junit . jupiter . api . Test",
+      "@/* Pflicht */Test",
+      "@Test()",
+    ]) {
+      expect(check(`class ATest { ${annotation} void a() {} }`), annotation).toBe(true);
+    }
+    for (const nothing of [
+      "// @Test kommt noch",
+      "/* @Test\n void a() {} */",
+      'String s = "\\"@Test";',
+      'String s = """\n \\""" @Test\n """;',
+      "@TestFactory void a() {}",
+    ]) {
+      expect(check(`class ATest { ${nothing}\n }`), nothing).toBe(false);
+    }
+    expect(check('class ATest { String s = """\n \\""" """; @Test void a() {} }')).toBe(true);
+  });
+
+  it("keeps hints locked when a hidden test is of no use", () => {
+    // „Prüfen“ then reports the test as invalid; that must not open everything.
+    for (const kind of ["java", "python", "blocks", "automata", "sql"] as const) {
+      expect(canCheckSolution(kind, [{ path: "x", content: "", mode: "hidden" }])).toBe(true);
+    }
+  });
 });

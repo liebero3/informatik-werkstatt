@@ -1,3 +1,4 @@
+import { hasJUnitTest } from "@oide/contracts";
 import {
   evaluateWordTests,
   checkEquivalence,
@@ -382,13 +383,6 @@ const READERS: {
   readonly [K in JsonTestEngine]: (all: ValuesOf) => HiddenTestsByEngine[K] | undefined;
 } = { python: readPython, blocks: readBlocks, automata: readAutomata, sql: readSql };
 
-const JAVA_TEXT_AND_COMMENTS =
-  /"""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\/\/.*|\/\*[\s\S]*?\*\//g;
-
-function hasJUnitTest({ content }: HiddenTestFile): boolean {
-  return /@\s*(?:[\w.]+\.)?Test\b/.test(content.replace(JAVA_TEXT_AND_COMMENTS, " "));
-}
-
 function assertJavaTests(files: readonly HiddenTestFile[]): void {
   const other = files.find((file) => !file.path.toLowerCase().endsWith(".java"));
   if (other !== undefined) {
@@ -396,7 +390,7 @@ function assertJavaTests(files: readonly HiddenTestFile[]): void {
       `Der versteckte Test „${other.path}“ kann nicht geprüft werden. Für Java sind versteckte Tests JUnit-Klassen in .java-Dateien.`,
     );
   }
-  if (!files.some(hasJUnitTest)) {
+  if (!files.some((file) => hasJUnitTest(file.content))) {
     throw new HiddenTestProblem(
       `Der versteckte Test „${files[0]!.path}“ prüft nichts. Schreibe vor jede Testmethode „@Test“.`,
     );

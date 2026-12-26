@@ -3,7 +3,12 @@ import { TieredHintsPanel } from "@oide/ui";
 
 export type WorkspaceHelp = Pick<WorkspaceDetail, "hints" | "helpDisabled">;
 
-export function pickWorkspaceHelp({ hints, helpDisabled }: WorkspaceDetail): WorkspaceHelp {
+/**
+ * Reads the help from an answer about the workspace. The answer always holds the whole state, so
+ * what is missing in it is gone.
+ */
+export function pickWorkspaceHelp(answer: unknown): WorkspaceHelp {
+  const { hints, helpDisabled } = (answer ?? {}) as WorkspaceHelp;
   return {
     ...(hints !== undefined ? { hints } : {}),
     ...(helpDisabled !== undefined ? { helpDisabled } : {}),

@@ -42,11 +42,20 @@ export function hasEditableProgram(
   );
 }
 
+const JAVA_TEXT_AND_COMMENTS =
+  /"""(?:\\[\s\S]|[^\\])*?"""|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\/\/.*|\/\*[\s\S]*?\*\//g;
+
+/** Whether Java source contains `@Test`, with or without its package, outside comments and texts. */
+export function hasJUnitTest(source: string): boolean {
+  return /@\s*(?:[\w$]+\s*\.\s*)*Test\b/.test(source.replace(JAVA_TEXT_AND_COMMENTS, " "));
+}
+
 const MODULES_WITHOUT_CHECK: ReadonlySet<ModuleKind> = new Set(["web", "struktogramm"]);
 
 /**
- * Whether „Prüfen“ can recognise a wrong solution: the module has automatic checks and the
- * assignment brings a test.
+ * Whether „Prüfen“ can tell a wrong solution from a right one: the module has automatic checks and
+ * the assignment brings a test. Without one, Java and automata never pass, and the other modules
+ * accept whatever runs. A hidden test counts even if it turns out to be invalid.
  */
 export function canCheckSolution(
   kind: ModuleKind,
@@ -57,7 +66,7 @@ export function canCheckSolution(
     files.some(
       ({ path, content, mode }) =>
         mode === "hidden" ||
-        (kind === "java" && isProgramFile(kind, path) && /@Test\b/.test(content)),
+        (kind === "java" && isProgramFile(kind, path) && hasJUnitTest(content)),
     )
   );
 }

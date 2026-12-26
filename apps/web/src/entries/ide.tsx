@@ -21,7 +21,6 @@ import {
   type WorkspaceDetail,
   type WorkspaceFile,
   type WorkspaceFileMutationResponse,
-  type WorkspaceHints,
   type WorkspaceSnapshotDetailResponse,
   type WorkspaceSnapshotListResponse,
   type WorkspaceSnapshotRestoreResponse,
@@ -1769,10 +1768,13 @@ function IdeApp() {
       return;
     }
     const detail = (await res.json()) as WorkspaceDetail;
-    if (detail.frozen || activeWorkspaceIdRef.current !== wsId) {
+    if (activeWorkspaceIdRef.current !== wsId) {
       return;
     }
     setWorkspaceHelp(pickWorkspaceHelp(detail));
+    if (detail.frozen) {
+      return;
+    }
     const server = [...detail.files];
     const movedAside: { from: string; to: string }[] = [];
 
@@ -4128,9 +4130,8 @@ function IdeApp() {
         return;
       }
 
-      const newHints = (payload as { readonly hints?: WorkspaceHints } | null)?.hints;
-      if (newHints !== undefined) {
-        setWorkspaceHelp({ hints: newHints });
+      if (res.ok) {
+        setWorkspaceHelp(pickWorkspaceHelp(payload));
       }
       const outcome = parseGradeHttpResponse(res.status, payload, gradeReq.engine);
       setGradeOutcome(outcome);

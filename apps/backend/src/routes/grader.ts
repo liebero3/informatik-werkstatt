@@ -705,8 +705,8 @@ export function registerGraderRoutes(
       if (isFailedCheck(result)) {
         dbManager.writeTx((db) => countFailedCheck(db, wsId, principal), "grade:failed-check");
       }
-      const { hints } = dbManager.read((db) => readWorkspaceHelp(db, wsId, principal));
-      return reply.code(200).send({ ...result, ...(hints !== undefined ? { hints } : {}) });
+      const help = dbManager.read((db) => readWorkspaceHelp(db, wsId, principal));
+      return reply.code(200).send({ ...result, ...help });
     },
   );
 

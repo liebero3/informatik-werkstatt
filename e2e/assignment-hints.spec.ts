@@ -143,6 +143,62 @@ test.describe("Tiered hints of course assignments (#188)", () => {
     expect(pageErrors).toEqual([]);
   });
 
+  test.describe("an open editor", () => {
+    const WORKSPACE_URL = /\/api\/v2\/workspaces\/\d+$/;
+    const hints = (page: Page) => page.getByRole("region", { name: "Hilfen zu dieser Aufgabe" });
+    const practiceTab = (page: Page) =>
+      page.locator('nav[aria-label="Ansicht wechseln"]').getByRole("tab", { name: "Üben" });
+    const check = (page: Page) => page.getByRole("button", { name: /^Prüfen/ }).first().click();
+
+    test.beforeEach(async ({ page, request }) => {
+      await page.setViewportSize(VIEWPORTS.phonePortrait);
+      await openAsStudent(page, await createAssignment(request, { hints: HINTS }));
+      await clickMobileNavTab(page, "Üben");
+      await expect(hints(page)).toBeVisible();
+    });
+
+    test("drops hints that are missing in the answer of a check", async ({ page }) => {
+      // Reloading the workspace fails, so only the answer of „Prüfen“ can tell.
+      await page.route(WORKSPACE_URL, (route) => route.abort());
+      for (const help of [{}, { helpDisabled: true }]) {
+        await page.route(/\/grade$/, (route) =>
+          route.fulfill({
+            json: {
+              ok: true,
+              engine: "python",
+              passed: false,
+              summary: "0 von 1 Prüfungen bestanden.",
+              totalTests: 1,
+              passedTests: 0,
+              failedTests: 1,
+              tests: [{ name: "Versteckter Test #1", hidden: true, passed: false }],
+              durationMs: 1,
+              ...help,
+            },
+          }),
+        );
+        await check(page);
+        await expect(hints(page)).toHaveCount(0);
+        await expect(practiceTab(page)).toHaveCount("helpDisabled" in help ? 0 : 1);
+      }
+    });
+
+    test("hides help once the workspace is frozen", async ({ page }) => {
+      await page.route(WORKSPACE_URL, async (route) => {
+        const { hints: _hints, ...ws } = (await (await route.fetch()).json()) as Record<
+          string,
+          unknown
+        >;
+        await route.fulfill({ json: { ...ws, frozen: true, helpDisabled: true } });
+      });
+      await page.route(/\/grade$/, (route) =>
+        route.fulfill({ status: 423, json: { code: "exam_workspace_frozen" } }),
+      );
+      await check(page);
+      await expect(practiceTab(page)).toHaveCount(0);
+    });
+  });
+
   test("without hints the area is missing, and free practice keeps its catalogue", async ({
     page,
     request,

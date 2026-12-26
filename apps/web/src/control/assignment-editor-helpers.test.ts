@@ -172,6 +172,21 @@ describe("Assignment editor helpers (#181)", () => {
     ]);
   });
 
+  it("shows own hints in a conflict as they would be saved (#188)", () => {
+    const latest = { ...DETAIL, hints: [{ level: 1, title: "Neu", body: "n" }] };
+    const form = createAssignmentForm(DETAIL);
+    // Two hints removed, one added: the levels in the form are out of date.
+    const reordered = [
+      { level: 3, title: "C", body: "c" },
+      { level: 2, title: "D", body: "d" },
+    ];
+    expect(describeConflict(DETAIL, latest, { ...form, hints: reordered })[0]!.own).toBe(
+      "1. C (Sofort verfügbar)\nc\n\n2. D (Sofort verfügbar)\nd",
+    );
+    const blank = { level: 1, title: "", body: " " };
+    expect(describeConflict(DETAIL, latest, { ...form, hints: [blank] })[0]!.own).toBeNull();
+  });
+
   it("tells teachers when hints open, and when their choice has no effect (#188)", () => {
     const form = createAssignmentForm(DETAIL);
     const hints = [{ level: 1, title: "Tipp", body: "x", unlockAfterFailedRuns: 1 }];
@@ -184,6 +199,13 @@ describe("Assignment editor helpers (#181)", () => {
     expect(describeHints({ ...form, hints, files: [test] })).toContain("werden frei");
     expect(describeHints({ ...form, hints, files: [test], moduleKind: "web" })).toContain("Ohne Test");
     expect(describeHints({ ...form, hints, files: [test], preset: "exam" })).toContain("In Klausuren");
+    // Judged by what is saved: blank rows are dropped, names trimmed.
+    const blankTest = { path: " ", content: "", mode: "hidden" as const };
+    const readable = { path: "MainTest.java ", content: "class T { @Test void a() {} }" };
+    expect(describeHints({ ...form, hints, files: [blankTest] })).toContain("Ohne Test");
+    expect(describeHints({ ...form, hints, files: [readable] })).toContain("werden frei");
+    const blankHint = { level: 1, title: " ", body: "", unlockAfterFailedRuns: 1 };
+    expect(describeHints({ ...form, hints: [blankHint] })).toContain("fällt der Bereich");
     expect(listUnlockOptions(7).map((option) => option.value)).toEqual([0, 1, 2, 3, 4, 5, 7, 10]);
   });
 

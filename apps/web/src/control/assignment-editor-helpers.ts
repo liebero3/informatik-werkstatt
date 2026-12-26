@@ -155,14 +155,15 @@ export function describeHints(
   if (form.preset === "exam") {
     return "In Klausuren sehen Lernende keine Hilfen. Eingetragene Hilfen bleiben gespeichert.";
   }
-  if (form.hints.length === 0) {
+  const hints = filledHints(form.hints);
+  if (hints.length === 0) {
     return "Ohne eigene Hilfen fällt der Bereich bei den Lernenden weg.";
   }
   const inOrder = "Lernende öffnen eine Hilfe nach der anderen.";
-  if (!form.hints.some((hint) => (hint.unlockAfterFailedRuns ?? 0) > 0)) {
+  if (!hints.some((hint) => (hint.unlockAfterFailedRuns ?? 0) > 0)) {
     return inOrder;
   }
-  return canCheckSolution(form.moduleKind, form.files)
+  return canCheckSolution(form.moduleKind, filledFiles(form.files))
     ? `${inOrder} Gesperrte Hilfen werden frei, sobald „Prüfen“ oft genug ohne Erfolg war.`
     : `${inOrder} Ohne Test kann „Prüfen“ falsche Lösungen nicht erkennen. Deshalb sind alle Hilfen sofort verfügbar, egal was du hier einstellst.`;
 }
@@ -272,7 +273,7 @@ const CONFLICT_FIELDS: readonly {
   {
     label: "Hilfen",
     read: (f) =>
-      normalizeTaskHints(f.hints)
+      filledHints(f.hints)
         .map(
           ({ level, title, body, unlockAfterFailedRuns = 0 }) =>
             `${level}. ${title} (${listUnlockOptions(unlockAfterFailedRuns).find((option) => option.value === unlockAfterFailedRuns)!.label})\n${body}`,
