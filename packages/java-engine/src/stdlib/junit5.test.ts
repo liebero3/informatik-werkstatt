@@ -377,4 +377,18 @@ describe("Silent-Pass-Immune JUnit 5 Runner (@oide/java-engine/stdlib)", () => {
     expect(report.compiled, JSON.stringify(report.diagnostics)).toBe(true);
     expect(report.passed).toBe(1);
   });
+
+  it("feeds the given stdin to Scanner inside a test, fresh for every test", () => {
+    const source = `
+      public class InputTest {
+        @Test void readsLine() { Assertions.assertEquals("Ask", new Scanner(System.in).nextLine()); }
+        @Test void readsLineAgain() { Assertions.assertEquals("Ask", new Scanner(System.in).nextLine()); }
+      }
+    `;
+    for (const options of [{ stdin: "Ask\n" }, { stdinLines: ["Ask"] }, { onReadLine: () => "Ask" }]) {
+      const report = runJUnitTests(source, options);
+      expect(report.cases.map((c) => c.status), JSON.stringify(report.cases)).toEqual(["passed", "passed"]);
+    }
+    expect(runJUnitTests(source).cases.map((c) => c.status)).toEqual(["error", "error"]);
+  });
 });

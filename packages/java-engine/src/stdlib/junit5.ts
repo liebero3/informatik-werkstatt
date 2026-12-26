@@ -19,232 +19,9 @@ import {
 } from "../compiler/index.js";
 import { analyzeProgram, type SourceFileInput } from "../semantics/index.js";
 import { VmTrapKind } from "../vm/index.js";
-import { getDatabaseStdlibSources } from "./db-bridge.js";
-import { getGridStdlibSources } from "./grid-bridge.js";
-import { getNetStdlibSources } from "./net-bridge.js";
-import { getNrwStdlibSources } from "./nrw-sources.js";
-import { getPixelStdlibSource } from "./pixel-bridge.js";
-import { getPlotStdlibSource } from "./plot-bridge.js";
-import { getQ2StdlibSources } from "./q2-sources.js";
-import { getScannerStdlibSources } from "./scanner-bridge.js";
-import { extractDeclaredTypeNames } from "./source-scan.js";
-import { getTurtleStdlibSource } from "./turtle-bridge.js";
+import { getStdlibSources, type StdlibInclusionOptions } from "./stdlib-sources.js";
 
-export const JUNIT_ASSERTIONS_SOURCE = `public class Assertions {
-  private static String fmt(String msg, String detail) {
-    if (msg != null && msg.length() > 0) {
-      return msg + " ==> " + detail;
-    }
-    return detail;
-  }
-
-  public static void fail() {
-    OideInternal.failAssertion("Assertion failed");
-  }
-
-  public static void fail(String message) {
-    OideInternal.failAssertion(message != null ? message : "Assertion failed");
-  }
-
-  public static void assertTrue(boolean condition) {
-    assertTrue(condition, null);
-  }
-
-  public static void assertTrue(boolean condition, String message) {
-    if (!condition) {
-      OideInternal.failAssertion(fmt(message, "expected: <true> but was: <false>"));
-    }
-  }
-
-  public static void assertFalse(boolean condition) {
-    assertFalse(condition, null);
-  }
-
-  public static void assertFalse(boolean condition, String message) {
-    if (condition) {
-      OideInternal.failAssertion(fmt(message, "expected: <false> but was: <true>"));
-    }
-  }
-
-  public static void assertNull(Object actual) {
-    assertNull(actual, null);
-  }
-
-  public static void assertNull(Object actual, String message) {
-    if (actual != null) {
-      OideInternal.failAssertion(fmt(message, "expected: <null> but was: <" + actual + ">"));
-    }
-  }
-
-  public static void assertNotNull(Object actual) {
-    assertNotNull(actual, null);
-  }
-
-  public static void assertNotNull(Object actual, String message) {
-    if (actual == null) {
-      OideInternal.failAssertion(fmt(message, "expected: not <null>"));
-    }
-  }
-
-  public static void assertEquals(int expected, int actual) {
-    assertEquals(expected, actual, null);
-  }
-
-  public static void assertEquals(int expected, int actual, String message) {
-    if (expected != actual) {
-      OideInternal.failAssertion(
-        fmt(message, "expected: <" + expected + "> but was: <" + actual + ">")
-      );
-    }
-  }
-
-  public static void assertEquals(long expected, long actual) {
-    assertEquals(expected, actual, null);
-  }
-
-  public static void assertEquals(long expected, long actual, String message) {
-    if (expected != actual) {
-      OideInternal.failAssertion(
-        fmt(message, "expected: <" + expected + "> but was: <" + actual + ">")
-      );
-    }
-  }
-
-  public static void assertEquals(double expected, double actual) {
-    assertEquals(expected, actual, null);
-  }
-
-  public static void assertEquals(double expected, double actual, String message) {
-    if (Double.isNaN(expected) && Double.isNaN(actual)) {
-      return;
-    }
-    if (expected != actual) {
-      OideInternal.failAssertion(
-        fmt(message, "expected: <" + expected + "> but was: <" + actual + ">")
-      );
-    }
-  }
-
-  public static void assertEquals(double expected, double actual, double delta) {
-    assertEquals(expected, actual, delta, null);
-  }
-
-  public static void assertEquals(double expected, double actual, double delta, String message) {
-    if (delta < 0.0 || Double.isNaN(delta)) {
-      OideInternal.failAssertion(fmt(message, "invalid negative or NaN delta: <" + delta + ">"));
-    }
-    if (Double.isNaN(expected) && Double.isNaN(actual)) {
-      return;
-    }
-    if (expected == actual) {
-      return;
-    }
-    if (Math.abs(expected - actual) > delta || Double.isNaN(expected) || Double.isNaN(actual)) {
-      OideInternal.failAssertion(
-        fmt(message, "expected: <" + expected + "> but was: <" + actual + "> (delta=" + delta + ")")
-      );
-    }
-  }
-
-  public static void assertEquals(boolean expected, boolean actual) {
-    assertEquals(expected, actual, null);
-  }
-
-  public static void assertEquals(boolean expected, boolean actual, String message) {
-    if (expected != actual) {
-      OideInternal.failAssertion(
-        fmt(message, "expected: <" + expected + "> but was: <" + actual + ">")
-      );
-    }
-  }
-
-  public static void assertEquals(char expected, char actual) {
-    assertEquals(expected, actual, null);
-  }
-
-  public static void assertEquals(char expected, char actual, String message) {
-    if (expected != actual) {
-      OideInternal.failAssertion(
-        fmt(message, "expected: <" + expected + "> but was: <" + actual + ">")
-      );
-    }
-  }
-
-  public static void assertEquals(String expected, String actual) {
-    assertEquals(expected, actual, null);
-  }
-
-  public static void assertEquals(String expected, String actual, String message) {
-    if (expected == null && actual == null) {
-      return;
-    }
-    if (expected != null && actual != null && expected.equals(actual)) {
-      return;
-    }
-    OideInternal.failAssertion(
-      fmt(message, "expected: <" + expected + "> but was: <" + actual + ">")
-    );
-  }
-
-  public static void assertEquals(Object expected, Object actual) {
-    assertEquals(expected, actual, null);
-  }
-
-  public static void assertEquals(Object expected, Object actual, String message) {
-    if (expected == actual) {
-      return;
-    }
-    if (expected != null && actual != null && expected.equals(actual)) {
-      return;
-    }
-    OideInternal.failAssertion(
-      fmt(message, "expected: <" + expected + "> but was: <" + actual + ">")
-    );
-  }
-
-  public static void assertNotEquals(int unexpected, int actual) {
-    assertNotEquals(unexpected, actual, null);
-  }
-
-  public static void assertNotEquals(int unexpected, int actual, String message) {
-    if (unexpected == actual) {
-      OideInternal.failAssertion(fmt(message, "expected: not equal but was: <" + actual + ">"));
-    }
-  }
-
-  public static void assertNotEquals(long unexpected, long actual) {
-    assertNotEquals(unexpected, actual, null);
-  }
-
-  public static void assertNotEquals(long unexpected, long actual, String message) {
-    if (unexpected == actual) {
-      OideInternal.failAssertion(fmt(message, "expected: not equal but was: <" + actual + ">"));
-    }
-  }
-
-  public static void assertNotEquals(boolean unexpected, boolean actual) {
-    assertNotEquals(unexpected, actual, null);
-  }
-
-  public static void assertNotEquals(boolean unexpected, boolean actual, String message) {
-    if (unexpected == actual) {
-      OideInternal.failAssertion(fmt(message, "expected: not equal but was: <" + actual + ">"));
-    }
-  }
-
-  public static void assertNotEquals(Object unexpected, Object actual) {
-    assertNotEquals(unexpected, actual, null);
-  }
-
-  public static void assertNotEquals(Object unexpected, Object actual, String message) {
-    boolean eq = (unexpected == actual)
-      || (unexpected != null && actual != null && unexpected.equals(actual));
-    if (eq) {
-      OideInternal.failAssertion(fmt(message, "expected: not equal but was: <" + actual + ">"));
-    }
-  }
-}
-`;
+export { JUNIT_ASSERTIONS_SOURCE } from "./junit5-assertions.js";
 
 export type JUnitCaseStatus = "passed" | "failed" | "error";
 
@@ -266,26 +43,13 @@ export interface JUnitRunReport {
   readonly cases: readonly JUnitTestCaseResult[];
 }
 
-export interface RunJUnitOptions extends Omit<CompileAndRunOptions, "debug"> {
-  /** Include NRW Abitur stdlib classes automatically (default: `true`). */
-  readonly includeNrwStdlib?: boolean;
-  /** Include Q2 collections & `StringBuilder` automatically (default: `true`). */
-  readonly includeQ2Stdlib?: boolean;
-  /** Include NRW Q2 `DatabaseConnector` & `QueryResult` automatically (default: `true`). */
-  readonly includeDatabase?: boolean;
-  /** Include NRW Q2 `Client` & `Server` automatically (default: `true`). */
-  readonly includeNetwork?: boolean;
-  /** Include `Turtle` class automatically (default: `true`). */
-  readonly includeTurtle?: boolean;
-  /** Include `GridWorld` & `GridRobot` classes automatically (default: `true`). */
-  readonly includeGrid?: boolean;
-  /** Include `PixelCanvas` class automatically (default: `true`). */
-  readonly includePixel?: boolean;
-  /** Include `Plot` class automatically (default: `true`). */
-  readonly includePlot?: boolean;
-  /** Include `Scanner` (default: true). */
-  readonly includeScanner?: boolean;
-}
+/**
+ * Tests run to completion without a user at the console, so stdin can be pre-buffered or supplied
+ * by `onReadLine`, but a run never suspends for interactive input.
+ */
+export interface RunJUnitOptions
+  extends Omit<CompileAndRunOptions, "debug" | "interactiveInput" | "deltaRingCapacity">,
+    Omit<StdlibInclusionOptions, "includeAssertions"> {}
 
 function normalizeInputs(files: string | readonly SourceFileInput[]): readonly SourceFileInput[] {
   return typeof files === "string" ? [{ uri: "ws:///Tests.java", source: files }] : files;
@@ -301,40 +65,7 @@ export function runJUnitTests(
 ): JUnitRunReport {
   const totalStart = Date.now();
   const userFiles = normalizeInputs(files);
-  const declaredTypes = extractDeclaredTypeNames(userFiles);
-  const stdlibFiles: SourceFileInput[] = [];
-
-  if (options.includeNrwStdlib !== false) {
-    stdlibFiles.push(...getNrwStdlibSources(userFiles));
-  }
-  if (options.includeQ2Stdlib !== false) {
-    stdlibFiles.push(...getQ2StdlibSources(userFiles));
-  }
-  if (options.includeDatabase !== false) {
-    stdlibFiles.push(...getDatabaseStdlibSources(userFiles));
-  }
-  if (options.includeNetwork !== false) {
-    stdlibFiles.push(...getNetStdlibSources(userFiles));
-  }
-  if (options.includeTurtle !== false && !declaredTypes.has("Turtle")) {
-    stdlibFiles.push(getTurtleStdlibSource());
-  }
-  if (options.includeGrid !== false) {
-    stdlibFiles.push(...getGridStdlibSources(userFiles));
-  }
-  if (options.includePixel !== false && !declaredTypes.has("PixelCanvas")) {
-    stdlibFiles.push(getPixelStdlibSource());
-  }
-  if (options.includePlot !== false && !declaredTypes.has("Plot")) {
-    stdlibFiles.push(getPlotStdlibSource());
-  }
-  if (options.includeScanner !== false) {
-    stdlibFiles.push(...getScannerStdlibSources(userFiles));
-  }
-  if (!declaredTypes.has("Assertions")) {
-    stdlibFiles.push({ uri: "stdlib:///junit/Assertions.java", source: JUNIT_ASSERTIONS_SOURCE });
-  }
-
+  const stdlibFiles = getStdlibSources(userFiles, { ...options, includeAssertions: true });
   const combinedFiles: readonly SourceFileInput[] = [...stdlibFiles, ...userFiles];
 
   const model = analyzeProgram(
@@ -433,6 +164,9 @@ export function runJUnitTests(
       ...(options.gridPort !== undefined ? { gridPort: options.gridPort } : {}),
       ...(options.pixelPort !== undefined ? { pixelPort: options.pixelPort } : {}),
       ...(options.plotPort !== undefined ? { plotPort: options.plotPort } : {}),
+      ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
+      ...(options.stdinLines !== undefined ? { stdinLines: options.stdinLines } : {}),
+      ...(options.onReadLine !== undefined ? { onReadLine: options.onReadLine } : {}),
     });
 
     const durationMs = Date.now() - caseStart;
