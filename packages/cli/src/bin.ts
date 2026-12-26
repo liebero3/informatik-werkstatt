@@ -2,7 +2,7 @@
 import { pathToFileURL } from "node:url";
 import { verifyPath } from "./verify/task-verifier.js";
 import { McpStdioServer } from "./mcp/stdio-server.js";
-import { importLegacyDatabase } from "./importer/legacy-importer.js";
+import { describeImportWarnings, importLegacyDatabase } from "./importer/legacy-importer.js";
 import { executeCoursePull, executeCourseSync } from "./sync/course-sync.js";
 
 function printUsage(): void {
@@ -257,6 +257,9 @@ export async function runCli(
       process.stdout.write(
         `[oide import-legacy-db] ${report.dryRun ? "DRY-RUN OK" : "IMPORT OK"}: ${report.detectedLegacyTables.length} legacy table(s) inspected.\n`,
       );
+      for (const warning of describeImportWarnings(report)) {
+        process.stderr.write(`  - ${warning}\n`);
+      }
     } else {
       process.stderr.write(
         `[oide import-legacy-db] FAILED (${report.errorCode ?? "error"}): ${report.errorMessage ?? "Unknown error"}\n`,

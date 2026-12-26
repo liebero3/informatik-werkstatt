@@ -3,6 +3,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -11,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import * as zlib from "node:zlib";
 
@@ -22,6 +23,9 @@ export const EXIT_CODE_ACTIVE_EXAM = 2;
 const MAX_DB_DUMP_BYTES = 64 * 1024 * 1024; // 64 MiB cap against zlib bombs & oversized dumps
 const MAX_SPRITESHEET_BYTES = 32 * 1024 * 1024; // 32 MiB cap for spritesheet ZIPs
 const SQLITE_MAGIC_HEADER = "SQLite format 3\0";
+// Same limits as validateWorkspaceFilePath in apps/backend/src/routes/workspaces.ts
+const MAX_FILE_PATH_LENGTH = 120;
+const MAX_FILE_PATH_DEPTH = 6;
 
 export interface ImportLegacyDbOptions {
   readonly sourcePath: string;
@@ -29,7 +33,7 @@ export interface ImportLegacyDbOptions {
   readonly dataDir?: string;
   readonly targetDataDir?: string;
   readonly dryRun?: boolean;
-  readonly schemaSqlPath?: string;
+  readonly migrationsDir?: string;
 }
 
 export interface ActiveExamViolation {
@@ -69,6 +73,47 @@ export interface VerificationGatesResult {
   readonly commitPseudonymExactMatch: boolean;
 }
 
+export interface SkippedLegacyRow {
+  readonly table: string;
+  readonly legacyId: string;
+  readonly reason:
+    | "dangling_reference"
+    | "removed_in_target"
+    | "corrupt_dump"
+    | "exam_orphan_workspace"
+    | "target_value_kept"
+    | "folder_in_path"
+    | "empty_folder";
+}
+
+/** An imported row that differs from its source in more than its id. */
+export interface AdjustedLegacyRow {
+  readonly table: string;
+  readonly legacyId: string;
+  readonly change: "renamed" | "attempt_archived" | "reference_dropped";
+  /** "old -> new" for renamed rows, the column name for dropped references. */
+  readonly detail: string;
+}
+
+/** Accounts for every source row: imported, already there, or skipped with a reason. */
+export interface ImportTransferReport {
+  readonly alreadyImportedRowCounts: Readonly<Record<string, number>>;
+  readonly updatedFileCount: number;
+  readonly skippedRows: readonly SkippedLegacyRow[];
+  readonly adjustedRows: readonly AdjustedLegacyRow[];
+  /** Files changed on both sides since the last import; the target version was kept. */
+  readonly keptChangedFiles: ReadonlyArray<{
+    readonly legacyFileId: string;
+    readonly workspaceId: number;
+    readonly path: string;
+  }>;
+  readonly renamedFiles: ReadonlyArray<{
+    readonly legacyFileId: string;
+    readonly legacyPath: string;
+    readonly path: string;
+  }>;
+}
+
 export interface ImportLegacyDbReport {
   readonly ok: boolean;
   readonly exitCode: number;
@@ -90,6 +135,9 @@ export interface ImportLegacyDbReport {
   readonly examOrphanWorkspaceCount: number;
   readonly snapshotDirtyCount: number;
   readonly agentKeysRemapped: number;
+  /** Non-empty source tables the importer has no target for. */
+  readonly notImportedTables?: Readonly<Record<string, number>>;
+  readonly transfer?: ImportTransferReport;
   readonly verification?: VerificationGatesResult;
 }
 
@@ -106,6 +154,11 @@ const TRANSIENT_TABLES = new Set([
   "exam_orphan_workspaces",
   "pruefung_student_states",
 ]);
+
+/** Tables of different legacy versions with the same content; preferred one first. */
+const COURSE_TABLES = ["courses", "classes"] as const;
+const FILE_TABLES = ["workspace_files", "files"] as const;
+const SOURCE_TABLE_ALTERNATIVES = [COURSE_TABLES, FILE_TABLES];
 
 const VALID_MODULE_KINDS = new Set([
   "java",
@@ -154,12 +207,41 @@ function sha256Hex(data: Uint8Array | string): string {
   return createHash("sha256").update(data).digest("hex");
 }
 
-function defaultSchemaSqlPath(): string {
+function defaultMigrationsDir(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
-  return path.resolve(
-    here,
-    "../../../../apps/backend/src/db/migrations/001_init.sql",
-  );
+  return path.resolve(here, "../../../../apps/backend/src/db/migrations");
+}
+
+/**
+ * Applies pending backend migrations and records them exactly like the server
+ * does, so that the server neither repeats nor misses one on its next start.
+ */
+function applyMigrations(db: DatabaseSync, migrationsDir: string): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version    TEXT PRIMARY KEY,
+      applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+    ) WITHOUT ROWID, STRICT;
+  `);
+  const isApplied = db.prepare("SELECT 1 FROM schema_migrations WHERE version = ?");
+  const markApplied = db.prepare("INSERT INTO schema_migrations (version) VALUES (?)");
+  const files = readdirSync(migrationsDir)
+    .filter((name) => name.endsWith(".sql"))
+    .sort((a, b) => a.localeCompare(b));
+  for (const file of files) {
+    if (isApplied.get(file) !== undefined) {
+      continue;
+    }
+    db.exec("BEGIN IMMEDIATE;");
+    try {
+      db.exec(readFileSync(path.join(migrationsDir, file), "utf8"));
+      markApplied.run(file);
+      db.exec("COMMIT;");
+    } catch (err: unknown) {
+      db.exec("ROLLBACK;");
+      throw err;
+    }
+  }
 }
 
 function getTableNames(db: DatabaseSync): Set<string> {
@@ -628,12 +710,19 @@ function decodeDatabaseDump(
   return { ok: true, payload: decoded };
 }
 
+type CasCompression = "none" | "gzip" | "zstd";
+
+interface RegisteredBlob {
+  readonly compression: CasCompression;
+  readonly sizeBytes: number;
+}
+
 interface PreparedCasBlob {
   readonly sha256: string;
   readonly uncompressedBytes: number;
   readonly sizeBytes: number;
   readonly mimeType: string;
-  readonly compression: "none" | "gzip" | "zstd";
+  readonly compression: CasCompression;
   readonly diskPath: string;
 }
 
@@ -642,6 +731,8 @@ function writeCasBlobSync(
   payload: Buffer,
   mimeType: string,
   preferZstd: boolean,
+  registered: ReadonlyMap<string, RegisteredBlob>,
+  dryRun: boolean,
 ): PreparedCasBlob {
   const sha256 = sha256Hex(payload);
   const uncompressedBytes = payload.byteLength;
@@ -650,26 +741,37 @@ function writeCasBlobSync(
   const bb = sha256.slice(2, 4);
   const diskPath = path.join(blobsRoot, aa, bb, sha256);
 
-  let compression: "none" | "gzip" | "zstd" = "none";
-  let encoded: Buffer = payload;
-  if (preferZstd) {
-    if (hasZstdSupport()) {
-      compression = "zstd";
-      encoded = Buffer.from(zlib.zstdCompressSync(payload));
-    } else {
-      compression = "gzip";
-      encoded = Buffer.from(zlib.gzipSync(payload));
+  // The target may already store these bytes with another compression.
+  const known = registered.get(sha256);
+  if (known !== undefined) {
+    const stored: PreparedCasBlob = { sha256, uncompressedBytes, mimeType, diskPath, ...known };
+    if (verifyCasBlobSync(stored)) {
+      return stored;
     }
   }
 
-  mkdirSync(path.dirname(diskPath), { recursive: true });
-  const tmpPath = `${diskPath}.tmp.${randomBytes(6).toString("hex")}`;
-  try {
-    writeFileSync(tmpPath, encoded, { mode: 0o600 });
-    renameSync(tmpPath, diskPath);
-  } catch (err: unknown) {
-    rmSync(tmpPath, { force: true });
-    throw err;
+  let compression: CasCompression = "none";
+  let encoded: Buffer = payload;
+  const wanted =
+    known?.compression ?? (!preferZstd ? "none" : hasZstdSupport() ? "zstd" : "gzip");
+  if (wanted === "zstd") {
+    compression = "zstd";
+    encoded = Buffer.from(zlib.zstdCompressSync(payload));
+  } else if (wanted === "gzip") {
+    compression = "gzip";
+    encoded = Buffer.from(zlib.gzipSync(payload));
+  }
+
+  if (!dryRun) {
+    mkdirSync(path.dirname(diskPath), { recursive: true });
+    const tmpPath = `${diskPath}.tmp.${randomBytes(6).toString("hex")}`;
+    try {
+      writeFileSync(tmpPath, encoded, { mode: 0o600 });
+      renameSync(tmpPath, diskPath);
+    } catch (err: unknown) {
+      rmSync(tmpPath, { force: true });
+      throw err;
+    }
   }
 
   return {
@@ -699,118 +801,434 @@ function verifyCasBlobSync(blob: PreparedCasBlob): boolean {
   }
 }
 
-class LegacyIdMapper {
-  private readonly stateDbPath: string | null;
-  private readonly memoryMap = new Map<string, number>();
-  private readonly nextIdByTable = new Map<string, number>();
-  private readonly pendingWrites: Array<{
-    readonly legacyTable: string;
-    readonly legacyId: string;
-    readonly targetTable: string;
-    readonly targetId: number;
-  }> = [];
+const COURSE_ROLES_ASCENDING = [
+  "student",
+  "tutor",
+  "substitute",
+  "co_teacher",
+  "teacher",
+] as const;
+type CourseRole = (typeof COURSE_ROLES_ASCENDING)[number];
 
-  constructor(stateDbPath: string | null) {
-    this.stateDbPath = stateDbPath;
-    if (stateDbPath !== null && existsSync(stateDbPath)) {
-      const stateDb = new DatabaseSync(stateDbPath, { readOnly: true });
-      try {
-        const hasTable = stateDb
-          .prepare(
-            "SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='legacy_import_map'",
-          )
-          .get() as { ok: number } | undefined;
-        if (hasTable !== undefined) {
-          const rows = stateDb
-            .prepare(
-              "SELECT legacy_table, legacy_id, target_table, target_id FROM legacy_import_map",
-            )
-            .all() as Array<{
-            legacy_table: string;
-            legacy_id: string;
-            target_table: string;
-            target_id: number;
-          }>;
-          for (const r of rows) {
-            this.memoryMap.set(`${r.legacy_table}:${r.legacy_id}`, r.target_id);
-            const cur = this.nextIdByTable.get(r.target_table) ?? 1;
-            if (r.target_id >= cur) {
-              this.nextIdByTable.set(r.target_table, r.target_id + 1);
-            }
-          }
+/** Aborts the import with a dedicated error code; the transaction is rolled back. */
+class ImportAbortError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+const IMPORT_MAP_TABLE = "legacy_import_map";
+
+const IMPORT_TARGET_TABLES = [
+  "server_secrets",
+  "blobs",
+  "schools",
+  "users",
+  "courses",
+  "course_memberships",
+  "templates",
+  "template_revisions",
+  "assignments",
+  "workspaces",
+  "workspace_files",
+  "workspace_artifacts",
+  "workspace_issues",
+  "workspace_issue_comments",
+  "exams",
+  "exam_attempts",
+  "agent_keys",
+];
+
+/** Any row in these tables means that the target is already in use. */
+const TARGET_CONTENT_TABLES = [
+  "users",
+  "courses",
+  "assignments",
+  "templates",
+  "workspaces",
+  "exams",
+  "agent_keys",
+];
+
+/**
+ * Throws unless the target is unused or was filled by an earlier import of the
+ * same legacy database. Read-only, so it can run before anything is written.
+ */
+function assertTargetAcceptsImport(
+  targetDb: DatabaseSync,
+  srcUsers: readonly SqlRow[],
+  sourceCommitPseudonym: string | null,
+): void {
+  const tables = getTableNames(targetDb);
+  if (tables.size === 0) {
+    return;
+  }
+  if (!tables.has("schema_migrations")) {
+    throw new ImportAbortError(
+      "target_not_workshop_db",
+      "Target database was not created by the server or by this importer. Import into a new file instead.",
+    );
+  }
+
+  const hasImport =
+    tables.has(IMPORT_MAP_TABLE) &&
+    targetDb.prepare(`SELECT 1 FROM ${IMPORT_MAP_TABLE} LIMIT 1`).get() !== undefined;
+  if (!hasImport) {
+    const used = TARGET_CONTENT_TABLES.filter(
+      (t) =>
+        tables.has(t) && targetDb.prepare(`SELECT 1 FROM ${t} LIMIT 1`).get() !== undefined,
+    );
+    if (used.length > 0) {
+      throw new ImportAbortError(
+        "target_not_empty",
+        `Target database already contains data that no import created (${used.join(", ")}). Import into a new or unused database instead.`,
+      );
+    }
+    return;
+  }
+
+  const sourceMismatch = (detail: string): ImportAbortError =>
+    new ImportAbortError(
+      "source_mismatch",
+      `Target database was filled from a different legacy database (${detail}).`,
+    );
+  const secret = targetDb
+    .prepare("SELECT value_enc FROM server_secrets WHERE name = 'commit-pseudonym'")
+    .get() as { value_enc: string } | undefined;
+  if (secret !== undefined) {
+    if (secret.value_enc !== sourceCommitPseudonym) {
+      throw sourceMismatch("commit-pseudonym differs");
+    }
+    return;
+  }
+  // Without the secret, the accounts have to prove that both belong together.
+  const importedUser = targetDb.prepare(
+    `SELECT content_sha256 FROM ${IMPORT_MAP_TABLE} WHERE legacy_table = 'users' AND legacy_id = ?`,
+  );
+  let sharesAccount = false;
+  for (const u of srcUsers) {
+    const legacyId = asString(u["id"]);
+    const row = importedUser.get(legacyId) as { content_sha256: string | null } | undefined;
+    if (row === undefined) {
+      continue;
+    }
+    if (row.content_sha256 !== legacyUsernameSha(u)) {
+      throw sourceMismatch(
+        `legacy user #${legacyId} has another username than in the first import; if the account was only renamed, restore its old name in a copy of the legacy database`,
+      );
+    }
+    sharesAccount = true;
+  }
+  if (!sharesAccount) {
+    throw sourceMismatch("no account in common with the first import");
+  }
+}
+
+function legacyUsername(user: SqlRow): string {
+  return asString(user["username"], `user_${asString(user["id"])}`).trim();
+}
+
+/** Identifies a legacy account in the import log, whatever it is called in the target. */
+function legacyUsernameSha(user: SqlRow): string {
+  return sha256Hex(legacyUsername(user).toLowerCase());
+}
+
+/** The name itself, or the first free variant with the legacy id as suffix. */
+function findFreeName(
+  wanted: string,
+  legacyId: string,
+  separator: string,
+  isTaken: (name: string) => boolean,
+): string {
+  let candidate = wanted;
+  for (let n = 1; isTaken(candidate); n += 1) {
+    candidate = [wanted, legacyId, ...(n > 1 ? [n] : [])].join(separator);
+  }
+  return candidate;
+}
+
+/** In-memory copy of the target, so that a dry run can perform the whole import. */
+function openDryRunTarget(targetPath: string): DatabaseSync {
+  const db = new DatabaseSync(":memory:");
+  if (!existsSync(targetPath)) {
+    return db;
+  }
+  const target = new DatabaseSync(targetPath, { readOnly: true });
+  try {
+    const image = target.serialize();
+    if (image.byteLength > 0) {
+      // Header bytes 18/19 demand WAL, which an in-memory database cannot use.
+      image[18] = 1;
+      image[19] = 1;
+      db.deserialize(image);
+    }
+  } finally {
+    target.close();
+  }
+  return db;
+}
+
+/**
+ * Import log: which legacy row became which target row. It lives in the target
+ * database, so it commits atomically with the data and can never describe a
+ * different database than the one it is stored in.
+ */
+class LegacyIdMapper {
+  private readonly targetIds = new Map<string, number>();
+  private readonly contentShas = new Map<string, string>();
+  private readonly removed = new Set<string>();
+  private readonly addedInThisRun = new Set<string>();
+  private readonly insert: StatementSync;
+  private readonly updateSha: StatementSync;
+
+  constructor(targetDb: DatabaseSync) {
+    targetDb.exec(`
+      CREATE TABLE IF NOT EXISTS ${IMPORT_MAP_TABLE} (
+        legacy_table   TEXT NOT NULL,
+        legacy_id      TEXT NOT NULL,
+        target_table   TEXT NOT NULL,
+        target_id      INTEGER NOT NULL,
+        content_sha256 TEXT,
+        PRIMARY KEY (legacy_table, legacy_id)
+      ) WITHOUT ROWID, STRICT;
+    `);
+    this.insert = targetDb.prepare(
+      `INSERT INTO ${IMPORT_MAP_TABLE} (legacy_table, legacy_id, target_table, target_id, content_sha256)
+       VALUES (?, ?, ?, ?, ?)`,
+    );
+    this.updateSha = targetDb.prepare(
+      `UPDATE ${IMPORT_MAP_TABLE} SET content_sha256 = ? WHERE legacy_table = ? AND legacy_id = ?`,
+    );
+
+    const targetTables = targetDb
+      .prepare(`SELECT DISTINCT target_table AS name FROM ${IMPORT_MAP_TABLE}`)
+      .all() as Array<{ name: string }>;
+    for (const { name } of targetTables) {
+      // Memberships have no id of their own; their target_id is the user.
+      const existsIn = name === "course_memberships" ? "users" : name;
+      const rows = targetDb
+        .prepare(
+          `SELECT m.legacy_table, m.legacy_id, m.target_id, m.content_sha256,
+                  t.id IS NOT NULL AS present
+             FROM ${IMPORT_MAP_TABLE} m
+             LEFT JOIN ${quoteIdent(existsIn)} t ON t.id = m.target_id
+            WHERE m.target_table = ?`,
+        )
+        .all(name) as Array<{
+        legacy_table: string;
+        legacy_id: string;
+        target_id: number;
+        content_sha256: string | null;
+        present: number;
+      }>;
+      for (const r of rows) {
+        const key = `${r.legacy_table}:${r.legacy_id}`;
+        if (r.present === 0) {
+          this.removed.add(key);
+          continue;
         }
-      } finally {
-        stateDb.close();
+        this.targetIds.set(key, r.target_id);
+        if (r.content_sha256 !== null) {
+          this.contentShas.set(key, r.content_sha256);
+        }
       }
     }
   }
 
-  get(legacyTable: string, legacyId: string): number | undefined {
-    return this.memoryMap.get(`${legacyTable}:${legacyId}`);
+  isEmpty(): boolean {
+    return this.targetIds.size === 0 && this.removed.size === 0;
   }
 
-  getOrAllocate(
+  /** Target id, or undefined if the row was never imported or is gone by now. */
+  get(legacyTable: string, legacyId: string): number | undefined {
+    return this.targetIds.get(`${legacyTable}:${legacyId}`);
+  }
+
+  contentSha(legacyTable: string, legacyId: string): string | undefined {
+    return this.contentShas.get(`${legacyTable}:${legacyId}`);
+  }
+
+  stateOf(legacyTable: string, legacyId: string): "new" | "imported" | "removed" {
+    const key = `${legacyTable}:${legacyId}`;
+    if (this.addedInThisRun.has(key)) {
+      throw new Error(`Duplicate id '${legacyId}' in legacy table ${legacyTable}`);
+    }
+    return this.targetIds.has(key) ? "imported" : this.removed.has(key) ? "removed" : "new";
+  }
+
+  /** Why a row that points to this legacy id cannot be imported. */
+  missingReason(
+    legacyTable: string,
+    legacyId: string,
+  ): "removed_in_target" | "dangling_reference" {
+    return this.removed.has(`${legacyTable}:${legacyId}`)
+      ? "removed_in_target"
+      : "dangling_reference";
+  }
+
+  add(
     legacyTable: string,
     legacyId: string,
     targetTable: string,
+    targetId: number | bigint,
+    contentSha256: string | null = null,
   ): number {
+    const id = Number(targetId);
     const key = `${legacyTable}:${legacyId}`;
-    const existing = this.memoryMap.get(key);
-    if (existing !== undefined) {
-      return existing;
-    }
-    const nextId = this.nextIdByTable.get(targetTable) ?? 1;
-    this.nextIdByTable.set(targetTable, nextId + 1);
-    this.memoryMap.set(key, nextId);
-    this.pendingWrites.push({ legacyTable, legacyId, targetTable, targetId: nextId });
-    return nextId;
+    this.insert.run(legacyTable, legacyId, targetTable, id, contentSha256);
+    this.targetIds.set(key, id);
+    this.addedInThisRun.add(key);
+    return id;
   }
 
-  /**
-   * Persists newly allocated ID mappings ONLY after Phase 3 COMMIT succeeds.
-   */
-  commit(): void {
-    if (this.stateDbPath === null || this.pendingWrites.length === 0) {
-      return;
+  setContentSha(legacyTable: string, legacyId: string, sha: string): void {
+    this.updateSha.run(sha, legacyTable, legacyId);
+  }
+}
+
+interface LegacyFileLayout {
+  /** Path segments per file id; folders only exist as part of these paths. */
+  readonly segmentsByFileId: ReadonlyMap<string, readonly string[]>;
+  readonly folderIds: ReadonlySet<string>;
+  readonly usedFolderIds: ReadonlySet<string>;
+}
+
+function legacyFileContent(row: SqlRow): string {
+  const raw = row["content_text"] ?? row["text"] ?? row["content"] ?? "";
+  // SQLite is loosely typed: the text may have been stored as a BLOB.
+  return raw instanceof Uint8Array ? Buffer.from(raw).toString("utf8") : asString(raw);
+}
+
+/**
+ * Resolves the parent_folder_id chain into file paths. The workshop has no
+ * folder entries of its own: a folder is the common prefix of its files.
+ */
+function resolveLegacyFileLayout(files: readonly SqlRow[]): LegacyFileLayout {
+  const byId = new Map(files.map((f) => [asString(f["id"]), f]));
+  const parentOf = (row: SqlRow): SqlRow | undefined => {
+    const parent = byId.get(asString(row["parent_folder_id"]));
+    return parent !== undefined &&
+      asString(parent["workspace_id"]) === asString(row["workspace_id"])
+      ? parent
+      : undefined;
+  };
+  // An entry with text always stays a file, whatever its folder flag says.
+  const parents = new Set(files.map(parentOf));
+  const folderIds = new Set<string>();
+  for (const f of files) {
+    if ((asBoolInt(f["is_folder"]) === 1 || parents.has(f)) && legacyFileContent(f) === "") {
+      folderIds.add(asString(f["id"]));
     }
-    mkdirSync(path.dirname(this.stateDbPath), { recursive: true });
-    const stateDb = new DatabaseSync(this.stateDbPath);
-    try {
-      stateDb.exec(`
-        CREATE TABLE IF NOT EXISTS legacy_import_map (
-          legacy_table TEXT NOT NULL,
-          legacy_id    TEXT NOT NULL,
-          target_table TEXT NOT NULL,
-          target_id    INTEGER NOT NULL,
-          PRIMARY KEY (legacy_table, legacy_id)
-        ) WITHOUT ROWID, STRICT;
-      `);
-      stateDb.exec("BEGIN IMMEDIATE;");
-      try {
-        const stmt = stateDb.prepare(
-          `INSERT OR IGNORE INTO legacy_import_map (legacy_table, legacy_id, target_table, target_id)
-           VALUES (?, ?, ?, ?)`,
-        );
-        for (const w of this.pendingWrites) {
-          stmt.run(w.legacyTable, w.legacyId, w.targetTable, w.targetId);
-        }
-        stateDb.exec("COMMIT;");
-      } catch (err: unknown) {
-        try {
-          stateDb.exec("ROLLBACK;");
-        } catch {
-          // ignore rollback errors
-        }
-        throw err;
+  }
+
+  const segmentsByFileId = new Map<string, readonly string[]>();
+  const usedFolderIds = new Set<string>();
+  const split = (raw: string): string[] => raw.split(/[\\/]/).filter((s) => s.length > 0);
+  for (const f of files) {
+    const legacyId = asString(f["id"]);
+    if (folderIds.has(legacyId)) {
+      continue;
+    }
+    const chain: SqlRow[] = [f];
+    const seen = new Set<SqlRow>(chain);
+    for (let p = parentOf(f); p !== undefined && !seen.has(p); p = parentOf(p)) {
+      seen.add(p);
+      chain.unshift(p);
+      usedFolderIds.add(asString(p["id"]));
+    }
+    let segments: string[] = [];
+    for (const row of chain) {
+      const explicit = split(asString(row["path"]));
+      // A stored path with several segments is already complete.
+      segments =
+        explicit.length > 1
+          ? explicit
+          : [...segments, ...(explicit.length === 1 ? explicit : split(asString(row["name"])))];
+    }
+    segmentsByFileId.set(legacyId, segments.length > 0 ? segments : [`file_${legacyId}.txt`]);
+  }
+  return { segmentsByFileId, folderIds, usedFolderIds };
+}
+
+/** Maps a legacy name to a path segment the workshop accepts when saving. */
+function sanitizePathSegment(raw: string): string {
+  const cleaned = raw.replace(/[\x00-\x1f\x7f]/g, "_").trim();
+  return cleaned === "" || cleaned === "." || cleaned === ".." || cleaned.toLowerCase() === ".git"
+    ? `_${cleaned}`
+    : cleaned;
+}
+
+/** Cuts a name without splitting a surrogate pair. */
+function truncateName(name: string, maxLength: number): string {
+  return name.length <= maxLength
+    ? name
+    : name.slice(0, maxLength).replace(/[\ud800-\udbff]$/, "").trimEnd();
+}
+
+/**
+ * Turns legacy segments into a path that the workshop accepts and that no other
+ * file or folder blocks. Folders below the depth limit are merged into one
+ * segment; names are only cut as far as the length limit demands.
+ */
+function findFreeFilePath(
+  legacySegments: readonly string[],
+  legacyId: string,
+  taken: ReadonlySet<string>,
+): string {
+  const segments = legacySegments.map(sanitizePathSegment);
+  const file = path.posix.parse(segments.pop()!);
+  const extension = file.ext.length <= 12 ? file.ext : "";
+  const stem = extension === "" ? file.base : file.name;
+  if (segments.length > MAX_FILE_PATH_DEPTH - 1) {
+    segments.push(segments.splice(MAX_FILE_PATH_DEPTH - 2).join("_"));
+  }
+  const fileTag = /^\w{1,12}$/.test(legacyId) ? legacyId : sha256Hex(legacyId).slice(0, 12);
+  // How often each segment had to give way; the resulting suffix is never cut.
+  const folderClashes = segments.map(() => 0);
+  let fileClashes = 0;
+  const suffix = (tag: string, clashes: number): string =>
+    clashes === 0 ? "" : `_${tag}${clashes > 1 ? `_${clashes}` : ""}`;
+
+  const buildPath = (): string => {
+    for (let maxLength = MAX_FILE_PATH_LENGTH; ; maxLength -= 1) {
+      const candidate = [
+        ...segments.map((s, i) => truncateName(s, maxLength) + suffix("", folderClashes[i]!)),
+        truncateName(stem, maxLength) + suffix(fileTag, fileClashes) + extension,
+      ]
+        .map(sanitizePathSegment)
+        .join("/");
+      if (candidate.length <= MAX_FILE_PATH_LENGTH) {
+        return candidate;
       }
-      this.pendingWrites.length = 0;
-    } finally {
-      stateDb.close();
     }
-  }
+  };
 
-  close(): void {
-    // No long-lived handle; state DB is opened only on read & post-commit flush.
+  for (;;) {
+    const candidate = buildPath();
+    let blocker: string | undefined;
+    for (const other of taken) {
+      if (
+        other === candidate ||
+        other.startsWith(`${candidate}/`) ||
+        candidate.startsWith(`${other}/`)
+      ) {
+        blocker = other;
+        break;
+      }
+    }
+    if (blocker === undefined) {
+      return candidate;
+    }
+    if (candidate.startsWith(`${blocker}/`)) {
+      // A file stands where this path needs a folder: rename the folder.
+      const depth = blocker.split("/").length - 1;
+      folderClashes[depth] = folderClashes[depth]! + 1;
+    } else {
+      fileClashes += 1;
+    }
   }
 }
 
@@ -819,6 +1237,7 @@ function remapAgentKeyRestrictions(
   courseMapper: (legacyCourseId: string) => number | undefined,
   assignmentMapper: (legacyAssignmentId: string) => number | undefined,
   kind: "courses" | "tasks",
+  onDropped: () => void,
 ): string | null {
   if (rawJson === null || rawJson === undefined) {
     return null;
@@ -856,6 +1275,11 @@ function remapAgentKeyRestrictions(
           remapped.push(String(mapped));
           continue;
         }
+      }
+      if (/^\d+$/.test(raw)) {
+        // An unresolved legacy id could be the id of an unrelated target row.
+        onDropped();
+        continue;
       }
       // Keep original canonical string if already a slug/namespace
       remapped.push(raw);
@@ -896,9 +1320,56 @@ function fileHasShowcaseOptOut(content: string): boolean {
   return false;
 }
 
+/** One line per kind of row that did not arrive unchanged in the target. */
+export function describeImportWarnings(report: ImportLegacyDbReport): string[] {
+  const warnings: string[] = [];
+  for (const [table, count] of Object.entries(report.notImportedTables ?? {})) {
+    warnings.push(`table ${table} is not imported (${count} row(s))`);
+  }
+  const idsByMessage = new Map<string, string[]>();
+  const group = (message: string, legacyId: string): void => {
+    idsByMessage.set(message, [...(idsByMessage.get(message) ?? []), `#${legacyId}`]);
+  };
+  for (const row of report.transfer?.skippedRows ?? []) {
+    if (row.reason !== "folder_in_path") {
+      group(`${row.table}: skipped, ${row.reason}`, row.legacyId);
+    }
+  }
+  for (const row of report.transfer?.adjustedRows ?? []) {
+    if (row.change === "reference_dropped") {
+      group(`${row.table}.${row.detail}: reference to a missing row dropped`, row.legacyId);
+    } else if (row.change === "attempt_archived") {
+      group(
+        `${row.table}: stored as archived, the same person has another attempt in this exam`,
+        row.legacyId,
+      );
+    } else {
+      warnings.push(`${row.table} #${row.legacyId} renamed: ${row.detail}`);
+    }
+  }
+  for (const [message, ids] of idsByMessage) {
+    const shown = ids.slice(0, 5).join(", ") + (ids.length > 5 ? ", ..." : "");
+    warnings.push(`${message} (${ids.length} row(s): ${shown})`);
+  }
+  const missingSheets = report.spritesheetInventory.filter((s) => s.status === "missing");
+  if (missingSheets.length > 0) {
+    warnings.push(`spritesheets: file missing (${missingSheets.length} row(s))`);
+  }
+  for (const f of report.transfer?.keptChangedFiles ?? []) {
+    warnings.push(
+      `file ${f.path} in workspace ${f.workspaceId} changed on both sides, target version kept`,
+    );
+  }
+  for (const f of report.transfer?.renamedFiles ?? []) {
+    warnings.push(`file ${f.legacyPath} (legacy #${f.legacyFileId}) stored as ${f.path}`);
+  }
+  return warnings;
+}
+
 /**
  * Deterministic 4-Phase 1-Shot Legacy DB Importer.
- * Strictly read-only on `--source`, idempotent across re-runs, and enforces
+ * Strictly read-only on `--source`, idempotent across re-runs (which add new
+ * rows and only touch files that nobody changed since the last run), and enforces
  * the Dual Active-Exam Hard Gate (exit code 2) and all 4 post-import gates.
  */
 export function importLegacyDatabase(
@@ -941,7 +1412,6 @@ export function importLegacyDatabase(
 
   // Strictly read-only open of legacy source database!
   const sourceDb = new DatabaseSync(sourcePath, { readOnly: true });
-  let mapper: LegacyIdMapper | null = null;
   let targetDb: DatabaseSync | null = null;
 
   try {
@@ -994,6 +1464,39 @@ export function importLegacyDatabase(
       };
     }
 
+    // Two filled tables of the same kind: importing only one would lose the other.
+    const ambiguousTables = SOURCE_TABLE_ALTERNATIVES.filter((alternatives) =>
+      alternatives.every((table) => (sourceRowCounts[table] ?? 0) > 0),
+    );
+    if (ambiguousTables.length > 0) {
+      return {
+        ok: false,
+        exitCode: EXIT_CODE_ERROR,
+        errorCode: "ambiguous_source_tables",
+        errorMessage: `Legacy database has rows in both ${ambiguousTables.map((t) => t.join(" and ")).join(", and in both ")}, but only one of them can be imported. Empty the outdated table in a copy of the legacy database and import that copy.`,
+        dryRun,
+        sourcePath,
+        targetPath,
+        detectedLegacyTables,
+        sourceRowCounts,
+        importedRowCounts: {},
+        skippedTransientTables,
+        activeExamViolations,
+        suspectTaEscalations: [],
+        danglingRefsNormalized: {},
+        corruptDatabaseDumps: [],
+        spritesheetInventory: [],
+        commitPseudonymPresent: false,
+        examOrphanWorkspaceCount,
+        snapshotDirtyCount,
+        agentKeysRemapped: 0,
+      };
+    }
+    const chooseTable = (alternatives: readonly string[]): string | null =>
+      alternatives.find((table) => (sourceRowCounts[table] ?? 0) > 0) ??
+      alternatives.find((table) => tables.has(table)) ??
+      null;
+
     // TA Role Escalation Audit
     const { escalations: suspectTaEscalations, suspectUserIds } =
       detectSuspectTaEscalations(sourceDb, tables);
@@ -1014,11 +1517,7 @@ export function importLegacyDatabase(
     // Load source tables into memory for deterministic preflight & FK checking
     const srcSchools = tables.has("schools") ? readAllRows(sourceDb, "schools") : [];
     const srcUsers = tables.has("users") ? readAllRows(sourceDb, "users") : [];
-    const srcCoursesTable = tables.has("courses")
-      ? "courses"
-      : tables.has("classes")
-        ? "classes"
-        : null;
+    const srcCoursesTable = chooseTable(COURSE_TABLES);
     const srcCourses =
       srcCoursesTable !== null ? readAllRows(sourceDb, srcCoursesTable) : [];
     const srcMemberships = tables.has("course_memberships")
@@ -1030,11 +1529,7 @@ export function importLegacyDatabase(
     const srcWorkspaces = tables.has("workspaces")
       ? readAllRows(sourceDb, "workspaces")
       : [];
-    const srcFilesTable = tables.has("workspace_files")
-      ? "workspace_files"
-      : tables.has("files")
-        ? "files"
-        : null;
+    const srcFilesTable = chooseTable(FILE_TABLES);
     const srcFiles =
       srcFilesTable !== null ? readAllRows(sourceDb, srcFilesTable) : [];
     const srcDbTemplates = tables.has("database_templates")
@@ -1049,25 +1544,53 @@ export function importLegacyDatabase(
     const srcIssueComments = tables.has("workspace_issue_comments")
       ? readAllRows(sourceDb, "workspace_issue_comments")
       : [];
-    const srcExamsTable = tables.has("exams")
-      ? "exams"
-      : tables.has("pruefungen")
-        ? "pruefungen"
-        : null;
-    const srcExams =
-      srcExamsTable !== null ? readAllRows(sourceDb, srcExamsTable) : [];
-    const srcExamAttemptsTable = tables.has("exam_attempts")
-      ? "exam_attempts"
-      : tables.has("pruefung_attempts")
-        ? "pruefung_attempts"
-        : null;
-    const srcExamAttempts =
-      srcExamAttemptsTable !== null
-        ? readAllRows(sourceDb, srcExamAttemptsTable)
-        : [];
+    // Both exam generations can coexist in one legacy database.
+    const examGenerations = (["exams", "pruefungen"] as const)
+      .filter((table) => tables.has(table))
+      .map((table) => ({ table, rows: readAllRows(sourceDb, table) }));
+    const examAttemptGenerations = (
+      [
+        ["exam_attempts", "exam_id", "exams"],
+        ["pruefung_attempts", "pruefung_id", "pruefungen"],
+      ] as const
+    )
+      .filter(([table]) => tables.has(table))
+      .map(([table, examIdColumn, examTable]) => ({
+        table,
+        rows: readAllRows(sourceDb, table),
+        examIdColumn,
+        examTable: tables.has(examTable) ? examTable : examGenerations[0]?.table,
+      }));
     const srcAgentKeys = tables.has("agent_keys")
       ? readAllRows(sourceDb, "agent_keys")
       : [];
+
+    const importedSourceTables = [
+      "server_secrets",
+      "schools",
+      "users",
+      "course_memberships",
+      "assignments",
+      "workspaces",
+      "database_templates",
+      "workspace_issues",
+      "workspace_issue_comments",
+      "agent_keys",
+      ...[srcCoursesTable, srcFilesTable].filter((t) => t !== null),
+      ...examGenerations.map((g) => g.table),
+      ...examAttemptGenerations.map((g) => g.table),
+    ];
+    const notImportedTables: Record<string, number> = {};
+    for (const [table, count] of Object.entries(sourceRowCounts)) {
+      if (
+        count > 0 &&
+        table !== "spritesheets" && // reported in spritesheetInventory
+        !TRANSIENT_TABLES.has(table) &&
+        !importedSourceTables.includes(table)
+      ) {
+        notImportedTables[table] = count;
+      }
+    }
 
     // Collect valid source ID sets for dangling-ref normalization
     const validSchoolIds = new Set(srcSchools.map((r) => asString(r["id"])));
@@ -1092,6 +1615,8 @@ export function importLegacyDatabase(
     }
 
     const danglingRefsNormalized: Record<string, number> = {};
+    const skippedRows: SkippedLegacyRow[] = [];
+    const adjustedRows: AdjustedLegacyRow[] = [];
     const recordDangling = (col: string): void => {
       danglingRefsNormalized[col] = (danglingRefsNormalized[col] ?? 0) + 1;
     };
@@ -1150,6 +1675,51 @@ export function importLegacyDatabase(
       }
     }
 
+    // Refuse a target with foreign data before anything (even a CAS blob) is written.
+    const registeredBlobs = new Map<string, RegisteredBlob>();
+    if (existsSync(targetPath)) {
+      const existingTarget = new DatabaseSync(targetPath, { readOnly: true });
+      try {
+        assertTargetAcceptsImport(existingTarget, srcUsers, sourceCommitPseudonym);
+        if (getTableNames(existingTarget).has("blobs")) {
+          const rows = existingTarget
+            .prepare("SELECT sha256, compression, size_bytes FROM blobs")
+            .all() as Array<{ sha256: string; compression: CasCompression; size_bytes: number }>;
+          for (const b of rows) {
+            registeredBlobs.set(b.sha256, {
+              compression: b.compression,
+              sizeBytes: b.size_bytes,
+            });
+          }
+        }
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          exitCode: EXIT_CODE_ERROR,
+          errorCode: err instanceof ImportAbortError ? err.code : "target_unreadable",
+          errorMessage: err instanceof Error ? err.message : String(err),
+          dryRun,
+          sourcePath,
+          targetPath,
+          detectedLegacyTables,
+          sourceRowCounts,
+          importedRowCounts: {},
+          skippedTransientTables,
+          activeExamViolations,
+          suspectTaEscalations,
+          danglingRefsNormalized,
+          corruptDatabaseDumps: [],
+          spritesheetInventory: [],
+          commitPseudonymPresent: sourceCommitPseudonym !== null,
+          examOrphanWorkspaceCount,
+          snapshotDirtyCount,
+          agentKeysRemapped: 0,
+        };
+      } finally {
+        existingTarget.close();
+      }
+    }
+
     // =========================================================================
     // PHASE 2: External Artifacts & CAS BLOB Migration (outside SQLite tx!)
     // =========================================================================
@@ -1192,19 +1762,19 @@ export function importLegacyDatabase(
         continue;
       }
 
-      if (!dryRun) {
-        const blob = writeCasBlobSync(
-          targetDataDir,
-          decoded.payload,
-          "application/x-sqlite3",
-          true,
-        );
-        if (!seenBlobSha.has(blob.sha256)) {
-          seenBlobSha.add(blob.sha256);
-          writtenBlobs.push(blob);
-        }
-        preparedDbTemplates.push({ row: tpl, blob });
+      const blob = writeCasBlobSync(
+        targetDataDir,
+        decoded.payload,
+        "application/x-sqlite3",
+        true,
+        registeredBlobs,
+        dryRun,
+      );
+      if (!seenBlobSha.has(blob.sha256)) {
+        seenBlobSha.add(blob.sha256);
+        writtenBlobs.push(blob);
       }
+      preparedDbTemplates.push({ row: tpl, blob });
     }
 
     // Spritesheets inventory & path traversal check
@@ -1444,60 +2014,33 @@ export function importLegacyDatabase(
         sizeBytes: zipBytes.byteLength,
       });
 
-      if (!dryRun) {
-        const blob = writeCasBlobSync(
-          targetDataDir,
-          zipBytes,
-          "application/zip",
-          false,
-        );
-        if (!seenBlobSha.has(blob.sha256)) {
-          seenBlobSha.add(blob.sha256);
-          writtenBlobs.push(blob);
-        }
-        preparedSpritesheets.set(legacyId, blob);
+      const blob = writeCasBlobSync(
+        targetDataDir,
+        zipBytes,
+        "application/zip",
+        false,
+        registeredBlobs,
+        dryRun,
+      );
+      if (!seenBlobSha.has(blob.sha256)) {
+        seenBlobSha.add(blob.sha256);
+        writtenBlobs.push(blob);
       }
-    }
-
-    // If --dry-run, stop here without creating or modifying target DB / CAS!
-    if (dryRun) {
-      return {
-        ok: true,
-        exitCode: EXIT_CODE_OK,
-        dryRun: true,
-        sourcePath,
-        targetPath,
-        detectedLegacyTables,
-        sourceRowCounts,
-        importedRowCounts: {},
-        skippedTransientTables,
-        activeExamViolations,
-        suspectTaEscalations,
-        danglingRefsNormalized,
-        corruptDatabaseDumps,
-        spritesheetInventory,
-        commitPseudonymPresent: sourceCommitPseudonym !== null,
-        examOrphanWorkspaceCount,
-        snapshotDirtyCount,
-        agentKeysRemapped: srcAgentKeys.length,
-      };
+      preparedSpritesheets.set(legacyId, blob);
     }
 
     // =========================================================================
     // PHASE 3: Single Atomic Target Transaction (BEGIN IMMEDIATE ... COMMIT)
     // =========================================================================
-    mkdirSync(path.dirname(targetPath), { recursive: true });
-    mapper = new LegacyIdMapper(`${targetPath}.import-state.db`);
-    targetDb = new DatabaseSync(targetPath);
-    targetDb.exec("PRAGMA journal_mode = WAL;");
-    targetDb.exec("PRAGMA foreign_keys = ON;");
-
-    const existingTargetTables = getTableNames(targetDb);
-    if (!existingTargetTables.has("schools")) {
-      const schemaPath = options.schemaSqlPath ?? defaultSchemaSqlPath();
-      const schemaSql = readFileSync(schemaPath, "utf8");
-      targetDb.exec(schemaSql);
+    // A dry run does the same work on a copy in memory and leaves the target alone.
+    if (dryRun) {
+      targetDb = openDryRunTarget(targetPath);
+    } else {
+      mkdirSync(path.dirname(targetPath), { recursive: true });
+      targetDb = new DatabaseSync(targetPath);
+      targetDb.exec("PRAGMA journal_mode = WAL;");
     }
+    targetDb.exec("PRAGMA foreign_keys = ON;");
 
     const nowIso = new Date().toISOString();
     const importedRowCounts: Record<string, number> = {};
@@ -1505,45 +2048,111 @@ export function importLegacyDatabase(
       importedRowCounts[table] = (importedRowCounts[table] ?? 0) + delta;
     };
 
+    // Every source row ends up in exactly one of: added, already imported, skipped.
+    const addedRowCounts: Record<string, number> = {};
+    const alreadyImportedRowCounts: Record<string, number> = {};
+    const markAdded = (table: string): void => {
+      addedRowCounts[table] = (addedRowCounts[table] ?? 0) + 1;
+    };
+    const markAlreadyImported = (table: string): void => {
+      alreadyImportedRowCounts[table] = (alreadyImportedRowCounts[table] ?? 0) + 1;
+    };
+    const skipRow = (
+      table: string,
+      row: SqlRow,
+      reason: SkippedLegacyRow["reason"],
+    ): void => {
+      skippedRows.push({ table, legacyId: asString(row["id"] ?? row["name"]), reason });
+    };
+    const adjustRow = (
+      table: string,
+      row: SqlRow,
+      change: AdjustedLegacyRow["change"],
+      detail = "",
+    ): void => {
+      adjustedRows.push({ table, legacyId: asString(row["id"]), change, detail });
+    };
+    const keptChangedFiles: Array<ImportTransferReport["keptChangedFiles"][number]> = [];
+    const renamedFiles: Array<ImportTransferReport["renamedFiles"][number]> = [];
+    let updatedFileCount = 0;
+
     let agentKeysRemapped = 0;
     let inTransaction = false;
 
     try {
+      applyMigrations(targetDb, options.migrationsDir ?? defaultMigrationsDir());
+
       targetDb.exec("BEGIN IMMEDIATE;");
       inTransaction = true;
       targetDb.exec("PRAGMA defer_foreign_keys = ON;");
+      // Checked again under the write lock in case a server wrote in the meantime.
+      assertTargetAcceptsImport(targetDb, srcUsers, sourceCommitPseudonym);
+
+      const mapper = new LegacyIdMapper(targetDb);
+      const targetIsUnused = mapper.isEmpty();
+      const countTargetRows = (table: string): number =>
+        (
+          targetDb!.prepare(`SELECT COUNT(*) AS c FROM ${quoteIdent(table)}`).get() as {
+            c: number;
+          }
+        ).c;
+      const targetRowsBefore = new Map(
+        IMPORT_TARGET_TABLES.map((table) => [table, countTargetRows(table)]),
+      );
+      /** True if the row still has to be added; otherwise it is accounted for here. */
+      const needsImport = (table: string, row: SqlRow, legacyKey = table): boolean => {
+        const state = mapper.stateOf(legacyKey, asString(row["id"]));
+        if (state === "imported") {
+          markAlreadyImported(table);
+        } else if (state === "removed") {
+          skipRow(table, row, "removed_in_target");
+        }
+        return state === "new";
+      };
 
       // 1. server_secrets (bit-exact preservation!)
-      const upsertSecret = targetDb.prepare(
+      const insertSecret = targetDb.prepare(
         `INSERT INTO server_secrets (name, value_enc, created_at, rotated_at)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(name) DO UPDATE SET value_enc = excluded.value_enc`,
+         VALUES (?, ?, ?, ?)`,
+      );
+      const selectSecret = targetDb.prepare(
+        "SELECT value_enc FROM server_secrets WHERE name = ?",
       );
       for (const s of sourceSecrets) {
         const name = asString(s["name"]);
         const valueEnc = asString(
           s["value_enc"] ?? s["value"] ?? s["secret"] ?? "",
         );
-        if (name.length === 0) {
+        // Never replace a secret the server already works with (e.g. its LTI key).
+        const current = selectSecret.get(name) as { value_enc: string } | undefined;
+        if (current !== undefined) {
+          if (current.value_enc === valueEnc) {
+            markAlreadyImported("server_secrets");
+          } else {
+            skipRow("server_secrets", s, "target_value_kept");
+          }
           continue;
         }
-        upsertSecret.run(
+        insertSecret.run(
           name,
           valueEnc,
           normalizeIsoTimestamp(s["created_at"], nowIso),
           asNullableString(s["rotated_at"]),
         );
         incImported("server_secrets");
+        markAdded("server_secrets");
       }
 
       // 2. blobs (CAS metadata)
-      const upsertBlob = targetDb.prepare(
-        `INSERT INTO blobs (sha256, size_bytes, uncompressed_bytes, mime_type, compression, last_verified_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(sha256) DO UPDATE SET last_verified_at = excluded.last_verified_at`,
+      const insertBlob = targetDb.prepare(
+        `INSERT OR IGNORE INTO blobs (sha256, size_bytes, uncompressed_bytes, mime_type, compression, last_verified_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+      const refreshBlob = targetDb.prepare(
+        "UPDATE blobs SET size_bytes = ?, last_verified_at = ?, gc_eligible_at = NULL WHERE sha256 = ?",
       );
       for (const b of writtenBlobs) {
-        upsertBlob.run(
+        const res = insertBlob.run(
           b.sha256,
           b.sizeBytes,
           b.uncompressedBytes,
@@ -1551,81 +2160,148 @@ export function importLegacyDatabase(
           b.compression,
           nowIso,
         );
-        incImported("blobs");
+        if (Number(res.changes) > 0) {
+          incImported("blobs");
+        } else {
+          refreshBlob.run(b.sizeBytes, nowIso, b.sha256);
+        }
       }
 
       // 3. schools
-      const upsertSchool = targetDb.prepare(
-        `INSERT INTO schools (id, slug, name, short_code, settings_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at`,
+      const insertSchool = targetDb.prepare(
+        `INSERT INTO schools (slug, name, short_code, settings_json, created_at, updated_at)
+         VALUES (?, ?, ?, '{}', ?, ?)`,
       );
-      let defaultSchoolId: number;
-      if (srcSchools.length === 0) {
-        defaultSchoolId = mapper.getOrAllocate("schools", "default", "schools");
-        upsertSchool.run(
-          defaultSchoolId,
-          "default-school",
-          "Default School",
-          "DEF",
-          "{}",
-          nowIso,
-          nowIso,
+      const isSchoolSlugTaken = targetDb.prepare("SELECT 1 FROM schools WHERE slug = ?");
+      const schoolSlug = (sch: SqlRow): string => {
+        const legacyId = asString(sch["id"]);
+        return slugify(
+          asString(sch["slug"], `${asString(sch["name"], `School ${legacyId}`)}-${legacyId}`),
+          `school-${legacyId}`,
         );
-        incImported("schools");
-      } else {
-        defaultSchoolId = -1;
-        for (const sch of srcSchools) {
-          const legacyId = asString(sch["id"]);
-          const targetId = mapper.getOrAllocate("schools", legacyId, "schools");
-          if (defaultSchoolId === -1) {
-            defaultSchoolId = targetId;
-          }
-          const name = asString(sch["name"], `School ${legacyId}`);
-          const slug = slugify(
-            asString(sch["slug"], `${name}-${legacyId}`),
-            `school-${legacyId}`,
-          );
-          upsertSchool.run(
-            targetId,
-            slug,
-            name,
-            asString(sch["short_code"] ?? sch["kuerzel"] ?? ""),
-            "{}",
-            normalizeIsoTimestamp(sch["created_at"], nowIso),
-            normalizeIsoTimestamp(sch["updated_at"], nowIso),
-          );
+      };
+      // One legacy school becomes the server's default school (slug 'default'): the
+      // one that already has this slug, otherwise the first. Logins look for accounts
+      // there; in any other school they would not be found.
+      const legacyDefaultSchool =
+        srcSchools.find((sch) => schoolSlug(sch) === "default") ?? srcSchools[0];
+      const adoptDefaultSchool = (
+        legacyId: string,
+        name: string,
+        shortCode: string,
+        createdAt: string,
+        updatedAt: string,
+      ): number => {
+        const existing = targetDb!
+          .prepare("SELECT id FROM schools WHERE slug = 'default'")
+          .get() as { id: number } | undefined;
+        if (existing === undefined) {
+          const res = insertSchool.run("default", name, shortCode, createdAt, updatedAt);
           incImported("schools");
+          return mapper.add("schools", legacyId, "schools", res.lastInsertRowid);
+        }
+        targetDb!
+          .prepare(
+            "UPDATE schools SET name = ?, short_code = ?, updated_at = ? WHERE id = ? AND name = 'Default School'",
+          )
+          .run(name, shortCode, nowIso, existing.id);
+        return mapper.add("schools", legacyId, "schools", existing.id);
+      };
+
+      if (srcSchools.length === 0 && targetIsUnused) {
+        adoptDefaultSchool("default", "Default School", "DEF", nowIso, nowIso);
+      }
+      for (const sch of srcSchools) {
+        const legacyId = asString(sch["id"]);
+        if (needsImport("schools", sch)) {
+          const name = asString(sch["name"], `School ${legacyId}`);
+          const shortCode = asString(sch["short_code"] ?? sch["kuerzel"] ?? "");
+          const createdAt = normalizeIsoTimestamp(sch["created_at"], nowIso);
+          const updatedAt = normalizeIsoTimestamp(sch["updated_at"], nowIso);
+          if (sch === legacyDefaultSchool && targetIsUnused) {
+            adoptDefaultSchool(legacyId, name, shortCode, createdAt, updatedAt);
+          } else {
+            const wantedSlug = schoolSlug(sch);
+            const slug = findFreeName(
+              wantedSlug,
+              legacyId,
+              "-",
+              (s) => s === "default" || isSchoolSlugTaken.get(s) !== undefined,
+            );
+            if (slug !== wantedSlug) {
+              adjustRow("schools", sch, "renamed", `${wantedSlug} -> ${slug}`);
+            }
+            const res = insertSchool.run(slug, name, shortCode, createdAt, updatedAt);
+            mapper.add("schools", legacyId, "schools", res.lastInsertRowid);
+            incImported("schools");
+          }
+          markAdded("schools");
         }
       }
+      const defaultSchool = targetDb
+        .prepare("SELECT id FROM schools WHERE slug = 'default'")
+        .get() as { id: number } | undefined;
+      if (defaultSchool === undefined) {
+        throw new Error("The default school no longer exists in the target database");
+      }
+      const defaultSchoolId = defaultSchool.id;
+      const schoolIdOf = (row: SqlRow): number =>
+        mapper.get("schools", asString(row["school_id"])) ?? defaultSchoolId;
+      const hasUnknownSchool = (row: SqlRow): boolean =>
+        srcSchools.length > 0 &&
+        asNullableString(row["school_id"]) !== null &&
+        mapper.get("schools", asString(row["school_id"])) === undefined;
 
       // 4. users (Pass 1)
-      const upsertUser = targetDb.prepare(
+      const insertUser = targetDb.prepare(
         `INSERT INTO users (
-           id, school_id, username, display_name, first_name, last_name, email,
+           school_id, username, display_name, first_name, last_name, email,
            school_role, password_hash, is_ephemeral, is_locked, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           display_name = excluded.display_name,
-           school_role = excluded.school_role,
-           updated_at = excluded.updated_at`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
-      const seenUsernamesBySchool = new Set<string>();
+      const usernameKey = (schoolId: number, username: string): string =>
+        `${schoolId}:${username.toLowerCase()}`;
+      // Generated names must not take away a name that another legacy account has.
+      const legacyUsernames = new Set(
+        srcUsers.map((u) => usernameKey(schoolIdOf(u), legacyUsername(u))),
+      );
+      const importedUserIds = new Set(
+        srcUsers.map((u) => mapper.get("users", asString(u["id"]))),
+      );
+      const targetUsernames = new Map(
+        (
+          targetDb.prepare("SELECT id, school_id, username FROM users").all() as Array<{
+            id: number;
+            school_id: number;
+            username: string;
+          }>
+        ).map((r) => [usernameKey(r.school_id, r.username), r.id]),
+      );
+      const foreignUsernames: string[] = [];
       for (const u of srcUsers) {
         const legacyId = asString(u["id"]);
-        const targetId = mapper.getOrAllocate("users", legacyId, "users");
-        const legacySchoolId = asNullableString(u["school_id"]);
-        const schoolId =
-          legacySchoolId !== null
-            ? (mapper.get("schools", legacySchoolId) ?? defaultSchoolId)
-            : defaultSchoolId;
-
-        let username = asString(u["username"], `user_${legacyId}`).trim();
-        const dedupKey = `${schoolId}:${username.toLowerCase()}`;
-        if (seenUsernamesBySchool.has(dedupKey)) {
-          username = `${username}_${legacyId}`;
+        if (!needsImport("users", u)) {
+          continue;
         }
-        seenUsernamesBySchool.add(`${schoolId}:${username.toLowerCase()}`);
+        const schoolId = schoolIdOf(u);
+        const wantedUsername = legacyUsername(u);
+        let username = wantedUsername;
+        const holder = targetUsernames.get(usernameKey(schoolId, username));
+        if (holder !== undefined) {
+          if (!importedUserIds.has(holder)) {
+            // Same person or not? Neither merging nor renaming would be safe.
+            foreignUsernames.push(`${username} (legacy user #${legacyId})`);
+            continue;
+          }
+          username = findFreeName(wantedUsername, legacyId, "_", (name) => {
+            const key = usernameKey(schoolId, name);
+            return legacyUsernames.has(key) || targetUsernames.has(key);
+          });
+          adjustRow("users", u, "renamed", `${wantedUsername} -> ${username}`);
+        }
+        if (hasUnknownSchool(u)) {
+          adjustRow("users", u, "reference_dropped", "school_id");
+        }
 
         const firstName = asString(u["first_name"] ?? u["rufname"] ?? "");
         const lastName = asString(u["last_name"] ?? u["familienname"] ?? "");
@@ -1654,8 +2330,7 @@ export function importLegacyDatabase(
           }
         }
 
-        upsertUser.run(
-          targetId,
+        const res = insertUser.run(
           schoolId,
           username,
           displayName,
@@ -1669,36 +2344,59 @@ export function importLegacyDatabase(
           normalizeIsoTimestamp(u["created_at"], nowIso),
           normalizeIsoTimestamp(u["updated_at"], nowIso),
         );
+        const userId = mapper.add(
+          "users",
+          legacyId,
+          "users",
+          res.lastInsertRowid,
+          legacyUsernameSha(u),
+        );
+        importedUserIds.add(userId);
+        targetUsernames.set(usernameKey(schoolId, username), userId);
         incImported("users");
+        markAdded("users");
+      }
+      if (foreignUsernames.length > 0) {
+        throw new ImportAbortError(
+          "username_taken",
+          `The target already has accounts that no import created with these usernames: ${foreignUsernames.join(", ")}. Rename one account of each pair, then run the import again.`,
+        );
       }
 
       // 5. courses (from courses or classes)
-      const upsertCourse = targetDb.prepare(
+      const insertCourse = targetDb.prepare(
         `INSERT INTO courses (
-           id, school_id, slug, title, school_year, grade_band,
+           school_id, slug, title, school_year, grade_band,
            standalone_mode, archived_at, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, 'full', ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET title = excluded.title, updated_at = excluded.updated_at`,
+         ) VALUES (?, ?, ?, ?, ?, 'full', ?, ?, ?)`,
       );
-      const seenCourseSlugs = new Set<string>();
+      const isCourseSlugTaken = targetDb.prepare(
+        "SELECT 1 FROM courses WHERE school_id = ? AND slug = ?",
+      );
       for (const c of srcCourses) {
         const legacyId = asString(c["id"]);
-        const targetId = mapper.getOrAllocate("courses", legacyId, "courses");
-        const legacySchoolId = asNullableString(c["school_id"]);
-        const schoolId =
-          legacySchoolId !== null
-            ? (mapper.get("schools", legacySchoolId) ?? defaultSchoolId)
-            : defaultSchoolId;
+        if (!needsImport(srcCoursesTable!, c, "courses")) {
+          continue;
+        }
+        const schoolId = schoolIdOf(c);
+        if (hasUnknownSchool(c)) {
+          adjustRow(srcCoursesTable!, c, "reference_dropped", "school_id");
+        }
         const title = asString(c["title"] ?? c["name"], `Course ${legacyId}`);
         const schoolYear = asString(c["school_year"] ?? "2026/27");
-        let slug = slugify(
+        const wantedSlug = slugify(
           asString(c["slug"], `${schoolYear.replace("/", "-")}/${title}`),
           `course-${legacyId}`,
         );
-        if (seenCourseSlugs.has(`${schoolId}:${slug}`)) {
-          slug = `${slug}-${legacyId}`;
+        const slug = findFreeName(
+          wantedSlug,
+          legacyId,
+          "-",
+          (s) => isCourseSlugTaken.get(schoolId, s) !== undefined,
+        );
+        if (slug !== wantedSlug) {
+          adjustRow(srcCoursesTable!, c, "renamed", `${wantedSlug} -> ${slug}`);
         }
-        seenCourseSlugs.add(`${schoolId}:${slug}`);
 
         const rawGradeBand = asString(c["grade_band"] ?? "sek2");
         const gradeBand =
@@ -1710,8 +2408,7 @@ export function importLegacyDatabase(
             ? rawGradeBand
             : "sek2";
 
-        upsertCourse.run(
-          targetId,
+        const res = insertCourse.run(
           schoolId,
           slug,
           title,
@@ -1721,123 +2418,142 @@ export function importLegacyDatabase(
           normalizeIsoTimestamp(c["created_at"], nowIso),
           normalizeIsoTimestamp(c["updated_at"], nowIso),
         );
+        mapper.add("courses", legacyId, "courses", res.lastInsertRowid);
         incImported("courses");
+        markAdded(srcCoursesTable!);
       }
 
       // 6. course_memberships (explicit + derived from legacy classes.lehrkraft_id & users.klasse_id)
-      const upsertMembership = targetDb.prepare(
-        `INSERT INTO course_memberships (course_id, user_id, role, source, created_at, updated_at)
-         VALUES (?, ?, ?, 'manual', ?, ?)
-         ON CONFLICT(course_id, user_id) DO UPDATE SET role = excluded.role, updated_at = excluded.updated_at`,
-      );
-      for (const m of srcMemberships) {
-        const courseId = mapper.get("courses", asString(m["course_id"]));
-        const userId = mapper.get("users", asString(m["user_id"]));
+      // The same person can be listed several times; the highest course role wins.
+      const memberships = new Map<
+        string,
+        { readonly courseId: number; readonly userId: number; readonly role: CourseRole }
+      >();
+      const addMembership = (
+        courseLegacyId: string,
+        userLegacyId: string,
+        wantedRole: CourseRole,
+      ): boolean => {
+        const courseId = mapper.get("courses", courseLegacyId);
+        const userId = mapper.get("users", userLegacyId);
         if (courseId === undefined || userId === undefined) {
-          recordDangling("course_memberships.ref");
-          continue;
+          return false;
         }
+        const role = suspectUserIds.has(userLegacyId) ? "tutor" : wantedRole;
+        const key = `${courseLegacyId}:${userLegacyId}`;
+        const known = memberships.get(key);
+        if (
+          known === undefined ||
+          COURSE_ROLES_ASCENDING.indexOf(role) > COURSE_ROLES_ASCENDING.indexOf(known.role)
+        ) {
+          memberships.set(key, { courseId, userId, role });
+        }
+        return true;
+      };
+      for (const m of srcMemberships) {
+        const courseLegacyId = asString(m["course_id"]);
+        const userLegacyId = asString(m["user_id"]);
         const rawRole = asString(m["role"], "student");
-        const role = suspectUserIds.has(asString(m["user_id"]))
-          ? "tutor"
-          : rawRole === "student" ||
-              rawRole === "tutor" ||
-              rawRole === "co_teacher" ||
-              rawRole === "teacher" ||
-              rawRole === "substitute"
-            ? rawRole
-            : "student";
-        upsertMembership.run(courseId, userId, role, nowIso, nowIso);
-        incImported("course_memberships");
-      }
-      for (const c of srcCourses) {
-        const courseId = mapper.get("courses", asString(c["id"]));
-        if (courseId === undefined) {
-          continue;
+        const role = COURSE_ROLES_ASCENDING.find((r) => r === rawRole) ?? "student";
+        if (addMembership(courseLegacyId, userLegacyId, role)) {
+          markAdded("course_memberships");
+        } else {
+          recordDangling("course_memberships.ref");
+          skippedRows.push({
+            table: "course_memberships",
+            legacyId: `${courseLegacyId}:${userLegacyId}`,
+            reason:
+              mapper.get("courses", courseLegacyId) === undefined
+                ? mapper.missingReason("courses", courseLegacyId)
+                : mapper.missingReason("users", userLegacyId),
+          });
         }
+      }
+      // Rows removed in the target on purpose are not worth a warning on every run.
+      const reportLostMembership = (
+        row: SqlRow,
+        column: string,
+        refTable: "users" | "courses",
+        refId: string,
+      ): void => {
+        if (
+          mapper.get(refTable, refId) === undefined &&
+          mapper.missingReason(refTable, refId) === "dangling_reference"
+        ) {
+          adjustRow(refTable === "users" ? srcCoursesTable! : "users", row, "reference_dropped", column);
+        }
+      };
+      for (const c of srcCourses) {
+        const courseLegacyId = asString(c["id"]);
         const teacherId = asNullableString(c["lehrkraft_id"]);
-        if (teacherId !== null) {
-          const mapped = mapper.get("users", teacherId);
-          if (mapped !== undefined) {
-            upsertMembership.run(
-              courseId,
-              mapped,
-              suspectUserIds.has(teacherId) ? "tutor" : "teacher",
-              nowIso,
-              nowIso,
-            );
-            incImported("course_memberships");
-          }
+        if (teacherId !== null && !addMembership(courseLegacyId, teacherId, "teacher")) {
+          reportLostMembership(c, "lehrkraft_id", "users", teacherId);
         }
         const coTeacherId = asNullableString(c["zweitlehrkraft_id"]);
-        if (coTeacherId !== null) {
-          const mapped = mapper.get("users", coTeacherId);
-          if (mapped !== undefined) {
-            upsertMembership.run(
-              courseId,
-              mapped,
-              suspectUserIds.has(coTeacherId) ? "tutor" : "co_teacher",
-              nowIso,
-              nowIso,
-            );
-            incImported("course_memberships");
-          }
+        if (coTeacherId !== null && !addMembership(courseLegacyId, coTeacherId, "co_teacher")) {
+          reportLostMembership(c, "zweitlehrkraft_id", "users", coTeacherId);
         }
       }
       for (const u of srcUsers) {
         const klasseId = asNullableString(u["klasse_id"]);
-        if (klasseId !== null) {
-          const courseId = mapper.get("courses", klasseId);
-          const userId = mapper.get("users", asString(u["id"]));
-          if (courseId !== undefined && userId !== undefined) {
-            upsertMembership.run(
-              courseId,
-              userId,
-              suspectUserIds.has(asString(u["id"])) ? "tutor" : "student",
-              nowIso,
-              nowIso,
-            );
-            incImported("course_memberships");
-          }
+        if (klasseId !== null && !addMembership(klasseId, asString(u["id"]), "student")) {
+          reportLostMembership(u, "klasse_id", "courses", klasseId);
         }
+      }
+      const insertMembership = targetDb.prepare(
+        `INSERT INTO course_memberships (course_id, user_id, role, source, created_at, updated_at)
+         VALUES (?, ?, ?, 'manual', ?, ?)
+         ON CONFLICT(course_id, user_id) DO NOTHING`,
+      );
+      for (const [key, m] of memberships) {
+        // Imported once already: a later change or removal in the target stands.
+        if (mapper.stateOf("course_memberships", key) !== "new") {
+          continue;
+        }
+        const res = insertMembership.run(m.courseId, m.userId, m.role, nowIso, nowIso);
+        mapper.add("course_memberships", key, "course_memberships", m.userId);
+        incImported("course_memberships", Number(res.changes));
       }
 
       // 7. database_templates -> templates(kind='database') + template_revisions (preserving embed_token 1:1!)
-      const upsertTemplate = targetDb.prepare(
+      const insertTemplate = targetDb.prepare(
         `INSERT INTO templates (
-           id, school_id, owner_id, slug, title, description, kind,
+           school_id, owner_id, slug, title, description, kind,
            visibility, embed_token, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, 'database', ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           title = excluded.title,
-           embed_token = excluded.embed_token,
-           updated_at = excluded.updated_at`,
+         ) VALUES (?, ?, ?, ?, ?, 'database', ?, ?, ?, ?)`,
       );
-      const upsertTemplateRev = targetDb.prepare(
+      const insertTemplateRev = targetDb.prepare(
         `INSERT INTO template_revisions (
            template_id, revision_no, source, content_sha256, manifest_json,
            bundle_blob_sha256, qa_status, created_at
-         ) VALUES (?, 1, 'import', ?, ?, ?, 'verified', ?)
-         ON CONFLICT(template_id, revision_no) DO UPDATE SET
-           content_sha256 = excluded.content_sha256,
-           bundle_blob_sha256 = excluded.bundle_blob_sha256`,
+         ) VALUES (?, 1, 'import', ?, ?, ?, 'verified', ?)`,
+      );
+      const isTemplateSlugTaken = targetDb.prepare(
+        "SELECT 1 FROM templates WHERE school_id = ? AND kind = 'database' AND slug = ?",
       );
       for (const item of preparedDbTemplates) {
         const tpl = item.row;
         const legacyId = asString(tpl["id"]);
-        const targetId = mapper.getOrAllocate(
-          "database_templates",
-          legacyId,
-          "templates",
-        );
+        if (!needsImport("database_templates", tpl)) {
+          continue;
+        }
         const ownerLegacyId = asNullableString(tpl["owner_id"]);
         const ownerId =
           ownerLegacyId !== null ? (mapper.get("users", ownerLegacyId) ?? null) : null;
         const title = asString(tpl["name"] ?? tpl["title"], `Database ${legacyId}`);
-        const slug = slugify(
+        const wantedSlug = slugify(
           asString(tpl["slug"], `legacy-db/${title}-${legacyId}`),
           `legacy-db/${legacyId}`,
         );
+        const slug = findFreeName(
+          wantedSlug,
+          legacyId,
+          "-",
+          (s) => isTemplateSlugTaken.get(defaultSchoolId, s) !== undefined,
+        );
+        if (slug !== wantedSlug) {
+          adjustRow("database_templates", tpl, "renamed", `${wantedSlug} -> ${slug}`);
+        }
         const embedToken = asNullableString(tpl["embed_token"]);
         const embedPublic = asBoolInt(tpl["embed_public"]) === 1;
         const publishedTo = asNumber(tpl["published_to"], 0);
@@ -1849,8 +2565,7 @@ export function importLegacyDatabase(
               ? "school"
               : "private";
 
-        upsertTemplate.run(
-          targetId,
+        const res = insertTemplate.run(
           defaultSchoolId,
           ownerId,
           slug,
@@ -1861,7 +2576,13 @@ export function importLegacyDatabase(
           normalizeIsoTimestamp(tpl["created_at"], nowIso),
           normalizeIsoTimestamp(tpl["updated_at"], nowIso),
         );
-        upsertTemplateRev.run(
+        const targetId = mapper.add(
+          "database_templates",
+          legacyId,
+          "templates",
+          res.lastInsertRowid,
+        );
+        insertTemplateRev.run(
           targetId,
           item.blob.sha256,
           JSON.stringify({ legacyDatabaseTemplateId: legacyId }),
@@ -1870,35 +2591,53 @@ export function importLegacyDatabase(
         );
         incImported("templates");
         incImported("template_revisions");
+        markAdded("database_templates");
+      }
+      for (const dump of corruptDatabaseDumps) {
+        skippedRows.push({
+          table: "database_templates",
+          legacyId: dump.legacyTemplateId,
+          reason: "corrupt_dump",
+        });
       }
 
       // 8. assignments
-      const upsertAssignment = targetDb.prepare(
+      const insertAssignment = targetDb.prepare(
         `INSERT INTO assignments (
-           id, school_id, course_id, slug, title, kind, preset,
+           school_id, course_id, slug, title, kind, preset,
            due_at, config_json, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, 'practice', ?, '{}', ?, ?)
-         ON CONFLICT(id) DO UPDATE SET title = excluded.title, updated_at = excluded.updated_at`,
+         ) VALUES (?, ?, ?, ?, ?, 'practice', ?, '{}', ?, ?)`,
+      );
+      const isAssignmentSlugTaken = targetDb.prepare(
+        "SELECT 1 FROM assignments WHERE course_id = ? AND slug = ?",
       );
       for (const a of srcAssignments) {
         const legacyId = asString(a["id"]);
-        const courseId = mapper.get("courses", asString(a["course_id"]));
-        if (courseId === undefined) {
-          recordDangling("assignments.course_id");
+        if (!needsImport("assignments", a)) {
           continue;
         }
-        const targetId = mapper.getOrAllocate(
-          "assignments",
-          legacyId,
-          "assignments",
-        );
+        const courseLegacyId = asString(a["course_id"]);
+        const courseId = mapper.get("courses", courseLegacyId);
+        if (courseId === undefined) {
+          recordDangling("assignments.course_id");
+          skipRow("assignments", a, mapper.missingReason("courses", courseLegacyId));
+          continue;
+        }
         const title = asString(a["title"] ?? a["name"], `Assignment ${legacyId}`);
-        const slug = slugify(
+        const wantedSlug = slugify(
           asString(a["slug"], `${title}-${legacyId}`),
           `assignment-${legacyId}`,
         );
-        upsertAssignment.run(
-          targetId,
+        const slug = findFreeName(
+          wantedSlug,
+          legacyId,
+          "-",
+          (s) => isAssignmentSlugTaken.get(courseId, s) !== undefined,
+        );
+        if (slug !== wantedSlug) {
+          adjustRow("assignments", a, "renamed", `${wantedSlug} -> ${slug}`);
+        }
+        const res = insertAssignment.run(
           defaultSchoolId,
           courseId,
           slug,
@@ -1908,30 +2647,27 @@ export function importLegacyDatabase(
           normalizeIsoTimestamp(a["created_at"], nowIso),
           normalizeIsoTimestamp(a["updated_at"], nowIso),
         );
+        mapper.add("assignments", legacyId, "assignments", res.lastInsertRowid);
         incImported("assignments");
+        markAdded("assignments");
       }
 
       // Pre-compute showcase_opt_out by scanning files per workspace
       const optOutWorkspaces = new Set<string>();
       for (const f of srcFiles) {
         const wsId = asString(f["workspace_id"]);
-        const content = asString(f["content_text"] ?? f["text"] ?? f["content"] ?? "");
-        if (fileHasShowcaseOptOut(content)) {
+        if (fileHasShowcaseOptOut(legacyFileContent(f))) {
           optOutWorkspaces.add(wsId);
         }
       }
 
       // 9. workspaces (2-Pass for parent_folder_id / continue_from_workspace_id self-FK cycles)
-      const upsertWorkspace = targetDb.prepare(
+      const insertWorkspace = targetDb.prepare(
         `INSERT INTO workspaces (
-           id, owner_id, course_id, assignment_id, kind, name, is_folder,
+           owner_id, course_id, assignment_id, kind, name, is_folder,
            parent_folder_id, sorting_order, origin_source, is_readonly,
            showcase_opt_out, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, 'import', ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           name = excluded.name,
-           showcase_opt_out = excluded.showcase_opt_out,
-           updated_at = excluded.updated_at`,
+         ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 'import', ?, ?, ?, ?)`,
       );
       const pendingWsParentUpdates: Array<{
         readonly wsId: number;
@@ -1940,25 +2676,37 @@ export function importLegacyDatabase(
       }> = [];
       const pendingSpritesheetLinks: Array<{
         readonly wsId: number;
+        readonly wsLegacyId: string;
         readonly spriteId: string;
       }> = [];
 
       for (const ws of srcWorkspaces) {
         const legacyId = asString(ws["id"]);
+        const spriteId = asNullableString(ws["spritesheet_id"]);
+        const linkSpritesheet = (wsId: number): void => {
+          if (spriteId !== null && preparedSpritesheets.has(spriteId)) {
+            pendingSpritesheetLinks.push({ wsId, wsLegacyId: legacyId, spriteId });
+          }
+        };
+        if (!needsImport("workspaces", ws)) {
+          // An earlier run may have missed the file, e.g. for lack of --data-dir.
+          const knownId = mapper.get("workspaces", legacyId);
+          if (knownId !== undefined) {
+            linkSpritesheet(knownId);
+          }
+          continue;
+        }
         if (orphanWorkspaceIds.has(legacyId)) {
+          skipRow("workspaces", ws, "exam_orphan_workspace");
           continue;
         }
         const ownerLegacyId = asString(ws["owner_id"] ?? ws["user_id"]);
         const ownerId = mapper.get("users", ownerLegacyId);
         if (ownerId === undefined) {
           recordDangling("workspaces.owner_id");
+          skipRow("workspaces", ws, mapper.missingReason("users", ownerLegacyId));
           continue;
         }
-        const targetId = mapper.getOrAllocate(
-          "workspaces",
-          legacyId,
-          "workspaces",
-        );
         const courseLegacyId = asNullableString(ws["course_id"] ?? ws["klasse_id"]);
         const courseId =
           courseLegacyId !== null ? (mapper.get("courses", courseLegacyId) ?? null) : null;
@@ -1967,13 +2715,18 @@ export function importLegacyDatabase(
           assignLegacyId !== null
             ? (mapper.get("assignments", assignLegacyId) ?? null)
             : null;
+        if (courseLegacyId !== null && courseId === null) {
+          adjustRow("workspaces", ws, "reference_dropped", "course_id");
+        }
+        if (assignLegacyId !== null && assignmentId === null) {
+          adjustRow("workspaces", ws, "reference_dropped", "assignment_id");
+        }
         const showcaseOptOut =
           asBoolInt(ws["showcase_opt_out"]) === 1 || optOutWorkspaces.has(legacyId)
             ? 1
             : 0;
 
-        upsertWorkspace.run(
-          targetId,
+        const res = insertWorkspace.run(
           ownerId,
           courseId,
           assignmentId,
@@ -1986,7 +2739,14 @@ export function importLegacyDatabase(
           normalizeIsoTimestamp(ws["created_at"], nowIso),
           normalizeIsoTimestamp(ws["updated_at"], nowIso),
         );
+        const targetId = mapper.add(
+          "workspaces",
+          legacyId,
+          "workspaces",
+          res.lastInsertRowid,
+        );
         incImported("workspaces");
+        markAdded("workspaces");
 
         const parentLegacy = asNullableString(ws["parent_folder_id"]);
         const continueLegacy = asNullableString(
@@ -2000,10 +2760,7 @@ export function importLegacyDatabase(
           });
         }
 
-        const spriteId = asNullableString(ws["spritesheet_id"]);
-        if (spriteId !== null && preparedSpritesheets.has(spriteId)) {
-          pendingSpritesheetLinks.push({ wsId: targetId, spriteId });
-        }
+        linkSpritesheet(targetId);
       }
 
       // Pass 2 for workspace self-FKs (resolved AFTER all workspaces have been mapped so forward refs work!)
@@ -2030,46 +2787,115 @@ export function importLegacyDatabase(
         }
       }
 
-      // 10. workspace_files (2-Pass for parent_folder_id self-FK)
-      const upsertFile = targetDb.prepare(
+      // 10. workspace_files (legacy folders become part of the file paths)
+      const insertFile = targetDb.prepare(
         `INSERT INTO workspace_files (
-           id, workspace_id, path, name, is_folder, parent_folder_id,
-           sorting_order, content_text, content_sha256, size_bytes,
-           created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           content_text = excluded.content_text,
-           content_sha256 = excluded.content_sha256,
-           size_bytes = excluded.size_bytes,
-           updated_at = excluded.updated_at`,
+           workspace_id, path, name, sorting_order, content_text,
+           content_sha256, size_bytes, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
-      const pendingFileParents: Array<{
-        readonly fileId: number;
-        readonly parentLegacy: string;
-      }> = [];
+      const selectFileText = targetDb.prepare(
+        "SELECT workspace_id, path, content_text FROM workspace_files WHERE id = ?",
+      );
+      const updateFile = targetDb.prepare(
+        `UPDATE workspace_files
+            SET content_text = ?, content_sha256 = ?, size_bytes = ?,
+                version = version + 1, last_save_session_id = NULL,
+                last_save_client_seq = 0, last_save_hash = ?, updated_at = ?
+          WHERE id = ?`,
+      );
+      const setShowcaseOptOut = targetDb.prepare(
+        "UPDATE workspaces SET showcase_opt_out = 1 WHERE id = ? AND showcase_opt_out = 0",
+      );
+      const selectPaths = targetDb.prepare(
+        "SELECT path FROM workspace_files WHERE workspace_id = ?",
+      );
+      const pathsByWorkspace = new Map<number, Set<string>>();
+      const layout = resolveLegacyFileLayout(srcFiles);
       for (const f of srcFiles) {
         const legacyId = asString(f["id"]);
-        const wsId = mapper.get("workspaces", asString(f["workspace_id"]));
-        if (wsId === undefined) {
+        if (layout.folderIds.has(legacyId)) {
+          skipRow(
+            srcFilesTable!,
+            f,
+            layout.usedFolderIds.has(legacyId) ? "folder_in_path" : "empty_folder",
+          );
           continue;
         }
-        const targetId = mapper.getOrAllocate(
-          "files",
-          legacyId,
-          "workspace_files",
-        );
-        const name = asString(f["name"], `file_${legacyId}.txt`);
-        const filePath = asString(f["path"], name);
-        const content = asString(f["content_text"] ?? f["text"] ?? f["content"] ?? "");
+        const content = legacyFileContent(f);
         const contentSha = sha256Hex(content);
         const sizeBytes = Buffer.byteLength(content, "utf8");
 
-        upsertFile.run(
-          targetId,
+        if (!needsImport(srcFilesTable!, f, "files")) {
+          const targetId = mapper.get("files", legacyId);
+          const importedSha = mapper.contentSha("files", legacyId);
+          if (targetId === undefined || contentSha === importedSha) {
+            continue;
+          }
+          // The legacy text changed since the last run: only follow if nobody
+          // has worked on the file in the target in the meantime.
+          const current = selectFileText.get(targetId) as {
+            workspace_id: number;
+            path: string;
+            content_text: string;
+          };
+          const currentSha = sha256Hex(current.content_text);
+          if (currentSha === importedSha) {
+            updateFile.run(
+              content,
+              contentSha,
+              sizeBytes,
+              contentSha,
+              normalizeIsoTimestamp(f["updated_at"], nowIso),
+              targetId,
+            );
+            mapper.setContentSha("files", legacyId, contentSha);
+            updatedFileCount += 1;
+            if (fileHasShowcaseOptOut(content)) {
+              setShowcaseOptOut.run(current.workspace_id);
+            }
+          } else if (currentSha !== contentSha) {
+            keptChangedFiles.push({
+              legacyFileId: legacyId,
+              workspaceId: current.workspace_id,
+              path: current.path,
+            });
+          }
+          continue;
+        }
+
+        const wsLegacyId = asString(f["workspace_id"]);
+        const wsId = mapper.get("workspaces", wsLegacyId);
+        if (wsId === undefined) {
+          skipRow(
+            srcFilesTable!,
+            f,
+            orphanWorkspaceIds.has(wsLegacyId)
+              ? "exam_orphan_workspace"
+              : mapper.missingReason("workspaces", wsLegacyId),
+          );
+          continue;
+        }
+
+        let takenPaths = pathsByWorkspace.get(wsId);
+        if (takenPaths === undefined) {
+          takenPaths = new Set(
+            (selectPaths.all(wsId) as Array<{ path: string }>).map((r) => r.path),
+          );
+          pathsByWorkspace.set(wsId, takenPaths);
+        }
+        const segments = layout.segmentsByFileId.get(legacyId)!;
+        const legacyPath = segments.join("/");
+        const filePath = findFreeFilePath(segments, legacyId, takenPaths);
+        takenPaths.add(filePath);
+        if (filePath !== legacyPath) {
+          renamedFiles.push({ legacyFileId: legacyId, legacyPath, path: filePath });
+        }
+
+        const res = insertFile.run(
           wsId,
           filePath,
-          name,
-          asBoolInt(f["is_folder"]),
+          path.posix.basename(filePath),
           asNumber(f["sorting_order"], 0),
           content,
           contentSha,
@@ -2077,38 +2903,31 @@ export function importLegacyDatabase(
           normalizeIsoTimestamp(f["created_at"], nowIso),
           normalizeIsoTimestamp(f["updated_at"], nowIso),
         );
+        mapper.add("files", legacyId, "workspace_files", res.lastInsertRowid, contentSha);
         incImported("workspace_files");
-
-        const parentLegacy = asNullableString(f["parent_folder_id"]);
-        if (parentLegacy !== null) {
-          pendingFileParents.push({ fileId: targetId, parentLegacy });
-        }
-      }
-      const updateFileParent = targetDb.prepare(
-        "UPDATE workspace_files SET parent_folder_id = ? WHERE id = ?",
-      );
-      for (const p of pendingFileParents) {
-        const parentId = mapper.get("files", p.parentLegacy);
-        if (parentId !== undefined && parentId !== p.fileId) {
-          updateFileParent.run(parentId, p.fileId);
+        markAdded(srcFilesTable!);
+        if (fileHasShowcaseOptOut(content)) {
+          setShowcaseOptOut.run(wsId);
         }
       }
 
       // 11. workspace_artifacts for migrated spritesheets
-      const upsertArtifact = targetDb.prepare(
+      const insertArtifact = targetDb.prepare(
         `INSERT INTO workspace_artifacts (
            workspace_id, role, path, blob_sha256, mime_type, size_bytes, meta_json, created_at
          ) VALUES (?, 'spritesheet', ?, ?, 'application/zip', ?, ?, ?)
-         ON CONFLICT(workspace_id, role, path) DO UPDATE SET
-           blob_sha256 = excluded.blob_sha256,
-           size_bytes = excluded.size_bytes`,
+         ON CONFLICT(workspace_id, role, path) DO NOTHING`,
       );
       for (const link of pendingSpritesheetLinks) {
         const blob = preparedSpritesheets.get(link.spriteId);
-        if (blob === undefined) {
+        // Linked once already: a sheet removed or replaced in the target stays that way.
+        if (
+          blob === undefined ||
+          mapper.stateOf("workspace_spritesheets", link.wsLegacyId) !== "new"
+        ) {
           continue;
         }
-        upsertArtifact.run(
+        const res = insertArtifact.run(
           link.wsId,
           `sprites/${link.spriteId}.zip`,
           blob.sha256,
@@ -2116,30 +2935,41 @@ export function importLegacyDatabase(
           JSON.stringify({ legacySpritesheetId: link.spriteId }),
           nowIso,
         );
-        incImported("workspace_artifacts");
+        mapper.add("workspace_spritesheets", link.wsLegacyId, "workspaces", link.wsId);
+        incImported("workspace_artifacts", Number(res.changes));
       }
 
       // 12. workspace_issues & workspace_issue_comments
-      const upsertIssue = targetDb.prepare(
+      const isIssueNumberTaken = targetDb.prepare(
+        "SELECT 1 FROM workspace_issues WHERE workspace_id = ? AND number = ?",
+      );
+      const selectNextIssueNumber = targetDb.prepare(
+        "SELECT COALESCE(MAX(number), 0) + 1 AS n FROM workspace_issues WHERE workspace_id = ?",
+      );
+      const insertIssue = targetDb.prepare(
         `INSERT INTO workspace_issues (
-           id, workspace_id, number, target_ref_json, orig_target_ref_json,
+           workspace_id, number, target_ref_json, orig_target_ref_json,
            category, visibility, title, body, author_kind, author_user_id,
            author_name, status, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, 'student_visible', ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET body = excluded.body, status = excluded.status`,
+         ) VALUES (?, ?, ?, ?, ?, 'student_visible', ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       for (const iss of srcIssues) {
         const legacyId = asString(iss["id"]);
-        const wsId = mapper.get("workspaces", asString(iss["workspace_id"]));
-        if (wsId === undefined) {
-          recordDangling("workspace_issues.workspace_id");
+        if (!needsImport("workspace_issues", iss)) {
           continue;
         }
-        const targetId = mapper.getOrAllocate(
-          "workspace_issues",
-          legacyId,
-          "workspace_issues",
-        );
+        const wsLegacyId = asString(iss["workspace_id"]);
+        const wsId = mapper.get("workspaces", wsLegacyId);
+        if (wsId === undefined) {
+          recordDangling("workspace_issues.workspace_id");
+          skipRow("workspace_issues", iss, mapper.missingReason("workspaces", wsLegacyId));
+          continue;
+        }
+        // The number may be missing or taken by feedback written since the last run.
+        let issueNumber = asNumber(iss["number"], 0);
+        if (issueNumber < 1 || isIssueNumberTaken.get(wsId, issueNumber) !== undefined) {
+          issueNumber = (selectNextIssueNumber.get(wsId) as { n: number }).n;
+        }
         const rawCat = asString(iss["category"], "hint").toLowerCase();
         const category = ISSUE_CATEGORY_MAP[rawCat] ?? "hint";
         const targetRefJson = JSON.stringify({ v: 1, kind: "workspace" });
@@ -2156,10 +2986,9 @@ export function importLegacyDatabase(
         const status =
           asString(iss["status"], "open") === "resolved" ? "resolved" : "open";
 
-        upsertIssue.run(
-          targetId,
+        const res = insertIssue.run(
           wsId,
-          Math.max(1, asNumber(iss["number"], targetId)),
+          issueNumber,
           targetRefJson,
           targetRefJson,
           category,
@@ -2172,7 +3001,9 @@ export function importLegacyDatabase(
           normalizeIsoTimestamp(iss["created_at"], nowIso),
           normalizeIsoTimestamp(iss["updated_at"], nowIso),
         );
+        mapper.add("workspace_issues", legacyId, "workspace_issues", res.lastInsertRowid);
         incImported("workspace_issues");
+        markAdded("workspace_issues");
       }
 
       // Sync workspaces.next_issue_number so post-migration SpeedGrader feedback inserts never hit UNIQUE(workspace_id, number)
@@ -2186,24 +3017,27 @@ export function importLegacyDatabase(
         `);
       }
 
-      const upsertIssueComment = targetDb.prepare(
+      const insertIssueComment = targetDb.prepare(
         `INSERT INTO workspace_issue_comments (
-           id, issue_id, author_kind, author_user_id, author_name, body, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET body = excluded.body`,
+           issue_id, author_kind, author_user_id, author_name, body, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?)`,
       );
       for (const cm of srcIssueComments) {
         const legacyId = asString(cm["id"]);
-        const issueId = mapper.get("workspace_issues", asString(cm["issue_id"]));
-        if (issueId === undefined) {
-          recordDangling("workspace_issue_comments.issue_id");
+        if (!needsImport("workspace_issue_comments", cm)) {
           continue;
         }
-        const targetId = mapper.getOrAllocate(
-          "workspace_issue_comments",
-          legacyId,
-          "workspace_issue_comments",
-        );
+        const issueLegacyId = asString(cm["issue_id"]);
+        const issueId = mapper.get("workspace_issues", issueLegacyId);
+        if (issueId === undefined) {
+          recordDangling("workspace_issue_comments.issue_id");
+          skipRow(
+            "workspace_issue_comments",
+            cm,
+            mapper.missingReason("workspace_issues", issueLegacyId),
+          );
+          continue;
+        }
         const rawAuthorKind = asString(cm["author_kind"], "teacher");
         const authorKind =
           rawAuthorKind === "teacher" ||
@@ -2216,8 +3050,7 @@ export function importLegacyDatabase(
         const authorUserId =
           authorLegacy !== null ? (mapper.get("users", authorLegacy) ?? null) : null;
 
-        upsertIssueComment.run(
-          targetId,
+        const res = insertIssueComment.run(
           issueId,
           authorKind,
           authorUserId,
@@ -2225,113 +3058,155 @@ export function importLegacyDatabase(
           asString(cm["body"] ?? cm["text"] ?? ""),
           normalizeIsoTimestamp(cm["created_at"], nowIso),
         );
+        mapper.add(
+          "workspace_issue_comments",
+          legacyId,
+          "workspace_issue_comments",
+          res.lastInsertRowid,
+        );
         incImported("workspace_issue_comments");
+        markAdded("workspace_issue_comments");
       }
 
       // 13. exams & exam_attempts (already passed active-exam gate, so only closed/archived/preparing)
-      const upsertExam = targetDb.prepare(
+      const insertExam = targetDb.prepare(
         `INSERT INTO exams (
-           id, school_id, course_id, title, kind, exam_mode, state,
+           school_id, course_id, title, kind, exam_mode, state,
            duration_minutes, start_code, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
-      const firstCourseId =
-        srcCourses.length > 0
-          ? mapper.get("courses", asString(srcCourses[0]!["id"]))
-          : undefined;
+      for (const { table, rows } of examGenerations) {
+        for (const ex of rows) {
+          const legacyId = asString(ex["id"]);
+          if (!needsImport(table, ex)) {
+            continue;
+          }
+          const courseLegacy = asNullableString(ex["course_id"] ?? ex["klasse_id"]);
+          const courseId =
+            courseLegacy !== null ? mapper.get("courses", courseLegacy) : undefined;
+          // Never fall back to another course: its teachers would see the results.
+          if (courseId === undefined) {
+            recordDangling(`${table}.course_id`);
+            skipRow(table, ex, mapper.missingReason("courses", courseLegacy ?? ""));
+            continue;
+          }
+          const rawState = asString(ex["state"] ?? ex["status"] ?? "closed").toLowerCase();
+          const state = VALID_EXAM_STATES.has(rawState) ? rawState : "closed";
+          const examMode =
+            asString(ex["exam_mode"]) === "klausur" ? "klausur" : "test";
+          const duration = Math.min(
+            360,
+            Math.max(1, asNumber(ex["duration_minutes"], 45)),
+          );
 
-      for (const ex of srcExams) {
-        const legacyId = asString(ex["id"]);
-        const courseLegacy = asNullableString(ex["course_id"] ?? ex["klasse_id"]);
-        const courseId =
-          courseLegacy !== null
-            ? (mapper.get("courses", courseLegacy) ?? firstCourseId)
-            : firstCourseId;
-        if (courseId === undefined) {
-          recordDangling("exams.course_id");
-          continue;
+          const res = insertExam.run(
+            defaultSchoolId,
+            courseId,
+            asString(ex["title"] ?? ex["name"], `Exam ${legacyId}`),
+            normalizeModuleKind(ex["kind"] ?? ex["module_kind"]),
+            examMode,
+            state,
+            duration,
+            asNullableString(ex["start_code"]),
+            normalizeIsoTimestamp(ex["created_at"], nowIso),
+            normalizeIsoTimestamp(ex["updated_at"], nowIso),
+          );
+          mapper.add(table, legacyId, "exams", res.lastInsertRowid);
+          incImported("exams");
+          markAdded(table);
         }
-        const targetId = mapper.getOrAllocate("exams", legacyId, "exams");
-        const rawState = asString(ex["state"] ?? ex["status"] ?? "closed").toLowerCase();
-        const state = VALID_EXAM_STATES.has(rawState) ? rawState : "closed";
-        const examMode =
-          asString(ex["exam_mode"]) === "klausur" ? "klausur" : "test";
-        const duration = Math.min(
-          360,
-          Math.max(1, asNumber(ex["duration_minutes"], 45)),
-        );
-
-        upsertExam.run(
-          targetId,
-          defaultSchoolId,
-          courseId,
-          asString(ex["title"] ?? ex["name"], `Exam ${legacyId}`),
-          normalizeModuleKind(ex["kind"] ?? ex["module_kind"]),
-          examMode,
-          state,
-          duration,
-          asNullableString(ex["start_code"]),
-          normalizeIsoTimestamp(ex["created_at"], nowIso),
-          normalizeIsoTimestamp(ex["updated_at"], nowIso),
-        );
-        incImported("exams");
       }
 
-      const upsertAttempt = targetDb.prepare(
+      const insertAttempt = targetDb.prepare(
         `INSERT INTO exam_attempts (
-           id, exam_id, user_id, state, variant, workspace_id,
+           exam_id, user_id, state, variant, workspace_id,
            frozen_at, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       );
-      for (const att of srcExamAttempts) {
-        const legacyId = asString(att["id"]);
-        const examId = mapper.get(
-          "exams",
-          asString(att["exam_id"] ?? att["pruefung_id"]),
-        );
-        const userId = mapper.get("users", asString(att["user_id"]));
-        if (examId === undefined || userId === undefined) {
-          recordDangling("exam_attempts.ref");
-          continue;
+      const hasActiveAttempt = targetDb.prepare(
+        "SELECT 1 FROM exam_attempts WHERE exam_id = ? AND user_id = ? AND state != 'archived'",
+      );
+      for (const { table, rows, examIdColumn, examTable } of examAttemptGenerations) {
+        const examLegacyIdOf = (att: SqlRow): string =>
+          asString(att[examIdColumn] ?? att["exam_id"] ?? att["pruefung_id"]);
+        const stateOf = (att: SqlRow): string => {
+          const raw = asString(att["state"] ?? att["status"] ?? "frozen").toLowerCase();
+          return VALID_ATTEMPT_STATES.has(raw) ? raw : "frozen";
+        };
+        // The workshop keeps one attempt per person and exam; older ones are archived.
+        const latestAttempts = new Map<string, SqlRow>();
+        for (const att of rows) {
+          const key = JSON.stringify([examLegacyIdOf(att), asString(att["user_id"])]);
+          const known = latestAttempts.get(key);
+          if (
+            stateOf(att) !== "archived" &&
+            (known === undefined ||
+              asNumber(att["attempt_no"]) >= asNumber(known["attempt_no"]))
+          ) {
+            latestAttempts.set(key, att);
+          }
         }
-        const targetId = mapper.getOrAllocate(
-          "exam_attempts",
-          legacyId,
-          "exam_attempts",
-        );
-        const rawState = asString(att["state"] ?? att["status"] ?? "frozen").toLowerCase();
-        const state = VALID_ATTEMPT_STATES.has(rawState) ? rawState : "frozen";
-        const variant = asString(att["variant"]).toUpperCase() === "B" ? "B" : "A";
-        const wsLegacy = asNullableString(att["workspace_id"]);
-        const wsId =
-          wsLegacy !== null ? (mapper.get("workspaces", wsLegacy) ?? null) : null;
+        for (const att of rows) {
+          const legacyId = asString(att["id"]);
+          if (!needsImport(table, att)) {
+            continue;
+          }
+          const examLegacyId = examLegacyIdOf(att);
+          const examId =
+            examTable !== undefined ? mapper.get(examTable, examLegacyId) : undefined;
+          const userLegacyId = asString(att["user_id"]);
+          const userId = mapper.get("users", userLegacyId);
+          if (examId === undefined || userId === undefined) {
+            recordDangling(`${table}.ref`);
+            skipRow(
+              table,
+              att,
+              examId === undefined
+                ? mapper.missingReason(examTable ?? "exams", examLegacyId)
+                : mapper.missingReason("users", userLegacyId),
+            );
+            continue;
+          }
+          let state = stateOf(att);
+          if (
+            state !== "archived" &&
+            (latestAttempts.get(JSON.stringify([examLegacyId, userLegacyId])) !== att ||
+              hasActiveAttempt.get(examId, userId) !== undefined)
+          ) {
+            state = "archived";
+            adjustRow(table, att, "attempt_archived");
+          }
+          const variant = asString(att["variant"]).toUpperCase() === "B" ? "B" : "A";
+          const wsLegacy = asNullableString(att["workspace_id"]);
+          const wsId =
+            wsLegacy !== null ? (mapper.get("workspaces", wsLegacy) ?? null) : null;
+          if (wsLegacy !== null && wsId === null) {
+            adjustRow(table, att, "reference_dropped", "workspace_id");
+          }
 
-        upsertAttempt.run(
-          targetId,
-          examId,
-          userId,
-          state,
-          variant,
-          wsId,
-          asNullableString(att["frozen_at"]),
-          normalizeIsoTimestamp(att["created_at"], nowIso),
-          normalizeIsoTimestamp(att["updated_at"], nowIso),
-        );
-        incImported("exam_attempts");
+          const res = insertAttempt.run(
+            examId,
+            userId,
+            state,
+            variant,
+            wsId,
+            asNullableString(att["frozen_at"]),
+            normalizeIsoTimestamp(att["created_at"], nowIso),
+            normalizeIsoTimestamp(att["updated_at"], nowIso),
+          );
+          mapper.add(table, legacyId, "exam_attempts", res.lastInsertRowid);
+          incImported("exam_attempts");
+          markAdded(table);
+        }
       }
 
       // 14. agent_keys (with explicit remapping of restrict_classes & restrict_tasks!)
-      const upsertAgentKey = targetDb.prepare(
+      const insertAgentKey = targetDb.prepare(
         `INSERT INTO agent_keys (
-           id, public_id, owner_user_id, school_id, name, profile,
+           public_id, owner_user_id, school_id, name, profile,
            scopes_json, allowed_courses_json, allowed_namespaces_json,
            secret_hash, key_salt_hex, expires_at, revoked_at, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           allowed_courses_json = excluded.allowed_courses_json,
-           allowed_namespaces_json = excluded.allowed_namespaces_json`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       const defaultExpires = new Date(
         Date.now() + 90 * 24 * 60 * 60 * 1000,
@@ -2339,13 +3214,16 @@ export function importLegacyDatabase(
 
       for (const ak of srcAgentKeys) {
         const legacyId = asString(ak["id"]);
+        if (!needsImport("agent_keys", ak)) {
+          continue;
+        }
         const ownerLegacy = asString(ak["owner_user_id"] ?? ak["user_id"]);
         const ownerUserId = mapper.get("users", ownerLegacy);
         if (ownerUserId === undefined) {
           recordDangling("agent_keys.owner_user_id");
+          skipRow("agent_keys", ak, mapper.missingReason("users", ownerLegacy));
           continue;
         }
-        const targetId = mapper.getOrAllocate("agent_keys", legacyId, "agent_keys");
         const publicId = asString(ak["public_id"], `leg_${legacyId.padStart(8, "0")}`);
         const rawSecretHash = asString(ak["secret_hash"]);
         const secretHash =
@@ -2360,15 +3238,17 @@ export function importLegacyDatabase(
 
         const remappedCourses = remapAgentKeyRestrictions(
           ak["allowed_courses_json"] ?? ak["restrict_classes"],
-          (id) => mapper!.get("courses", id),
-          (id) => mapper!.get("assignments", id),
+          (id) => mapper.get("courses", id),
+          (id) => mapper.get("assignments", id),
           "courses",
+          () => adjustRow("agent_keys", ak, "reference_dropped", "allowed_courses"),
         );
         const remappedTasks = remapAgentKeyRestrictions(
           ak["allowed_namespaces_json"] ?? ak["restrict_tasks"],
-          (id) => mapper!.get("courses", id),
-          (id) => mapper!.get("assignments", id),
+          (id) => mapper.get("courses", id),
+          (id) => mapper.get("assignments", id),
           "tasks",
+          () => adjustRow("agent_keys", ak, "reference_dropped", "allowed_namespaces"),
         );
 
         const rawProfile = asString(ak["profile"], "interactive-mcp");
@@ -2382,8 +3262,7 @@ export function importLegacyDatabase(
 
         const scopesJson = sanitizeAgentScopesJson(ak["scopes_json"]);
 
-        upsertAgentKey.run(
-          targetId,
+        const res = insertAgentKey.run(
           publicId,
           ownerUserId,
           defaultSchoolId,
@@ -2398,14 +3277,41 @@ export function importLegacyDatabase(
           asNullableString(ak["revoked_at"]),
           normalizeIsoTimestamp(ak["created_at"], nowIso),
         );
+        mapper.add("agent_keys", legacyId, "agent_keys", res.lastInsertRowid);
         incImported("agent_keys");
+        markAdded("agent_keys");
         agentKeysRemapped += 1;
+      }
+
+      // 15. Every source row and every new target row must be accounted for.
+      const mismatches: string[] = [];
+      for (const table of importedSourceTables) {
+        const added = addedRowCounts[table] ?? 0;
+        const known = alreadyImportedRowCounts[table] ?? 0;
+        const skipped = skippedRows.filter((r) => r.table === table).length;
+        const inSource = sourceRowCounts[table] ?? 0;
+        if (added + known + skipped !== inSource) {
+          mismatches.push(
+            `${table}: ${inSource} in source, ${added} added, ${known} already imported, ${skipped} skipped`,
+          );
+        }
+      }
+      for (const [table, before] of targetRowsBefore) {
+        const grownBy = countTargetRows(table) - before;
+        const expected = importedRowCounts[table] ?? 0;
+        if (grownBy !== expected) {
+          mismatches.push(`${table}: ${expected} rows expected in target, found ${grownBy}`);
+        }
+      }
+      if (mismatches.length > 0) {
+        throw new ImportAbortError(
+          "row_count_mismatch",
+          `Row counts do not match: ${mismatches.join("; ")}`,
+        );
       }
 
       targetDb.exec("COMMIT;");
       inTransaction = false;
-      // Persist LegacyIdMapper sidecar ONLY after target DB transaction committed cleanly!
-      mapper.commit();
     } catch (err: unknown) {
       if (inTransaction) {
         try {
@@ -2417,9 +3323,9 @@ export function importLegacyDatabase(
       return {
         ok: false,
         exitCode: EXIT_CODE_ERROR,
-        errorCode: "import_transaction_failed",
-        errorMessage: `Atomic import transaction failed and was rolled back: ${err instanceof Error ? err.message : String(err)}`,
-        dryRun: false,
+        errorCode: err instanceof ImportAbortError ? err.code : "import_transaction_failed",
+        errorMessage: `${dryRun ? "The import would fail" : "Atomic import transaction failed and was rolled back"}: ${err instanceof Error ? err.message : String(err)}`,
+        dryRun,
         sourcePath,
         targetPath,
         detectedLegacyTables,
@@ -2435,6 +3341,39 @@ export function importLegacyDatabase(
         examOrphanWorkspaceCount,
         snapshotDirtyCount,
         agentKeysRemapped: 0,
+      };
+    }
+
+    const transfer: ImportTransferReport = {
+      alreadyImportedRowCounts,
+      updatedFileCount,
+      skippedRows,
+      adjustedRows,
+      keptChangedFiles,
+      renamedFiles,
+    };
+    if (dryRun) {
+      return {
+        ok: true,
+        exitCode: EXIT_CODE_OK,
+        dryRun: true,
+        sourcePath,
+        targetPath,
+        detectedLegacyTables,
+        sourceRowCounts,
+        importedRowCounts: {},
+        skippedTransientTables,
+        activeExamViolations,
+        suspectTaEscalations,
+        danglingRefsNormalized,
+        corruptDatabaseDumps,
+        spritesheetInventory,
+        commitPseudonymPresent: sourceCommitPseudonym !== null,
+        examOrphanWorkspaceCount,
+        snapshotDirtyCount,
+        agentKeysRemapped: srcAgentKeys.length,
+        notImportedTables,
+        transfer,
       };
     }
 
@@ -2504,6 +3443,8 @@ export function importLegacyDatabase(
       examOrphanWorkspaceCount,
       snapshotDirtyCount,
       agentKeysRemapped,
+      notImportedTables,
+      transfer,
       verification: {
         integrityCheckOk,
         foreignKeyViolations,
@@ -2515,6 +3456,5 @@ export function importLegacyDatabase(
   } finally {
     sourceDb.close();
     targetDb?.close();
-    mapper?.close();
   }
 }

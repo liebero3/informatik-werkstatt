@@ -17,6 +17,7 @@ import {
   EXIT_CODE_ACTIVE_EXAM,
   EXIT_CODE_ERROR,
   EXIT_CODE_OK,
+  describeImportWarnings,
   importLegacyDatabase,
   resolveSafeSpritesheetPath,
 } from "./legacy-importer.js";
@@ -659,5 +660,774 @@ describe("Deterministic 1-Shot Legacy DB Importer", () => {
     } finally {
       targetDb.close();
     }
+  });
+
+  describe("used targets, re-runs and completeness", () => {
+    type Row = Record<string, string | number | null>;
+
+    function setup(schema: string, rows: Record<string, Row[]> = {}) {
+      const rootDir = mkdtempSync(path.join(os.tmpdir(), "oide-legacy-imp-"));
+      cleanupDirs.push(rootDir);
+      const sourcePath = path.join(rootDir, "legacy.db");
+      const targetPath = path.join(rootDir, "data", "onlineide.db");
+      const db = new DatabaseSync(sourcePath);
+      db.exec(schema);
+      db.close();
+      const change = (file: string, fn: (db: DatabaseSync) => void): void => {
+        const handle = new DatabaseSync(file);
+        try {
+          fn(handle);
+        } finally {
+          handle.close();
+        }
+      };
+      const insert = (table: string, row: Row): void =>
+        change(sourcePath, (d) => {
+          const cols = Object.keys(row);
+          d.prepare(
+            `INSERT INTO ${table} (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`,
+          ).run(...Object.values(row));
+        });
+      for (const [table, list] of Object.entries(rows)) {
+        for (const row of list) {
+          insert(table, row);
+        }
+      }
+      return {
+        rootDir,
+        sourcePath,
+        targetPath,
+        insert,
+        editSource: (sql: string) => change(sourcePath, (d) => d.exec(sql)),
+        editTarget: (sql: string) => change(targetPath, (d) => d.exec(sql)),
+        run: (dryRun = false) => importLegacyDatabase({ sourcePath, targetPath, dryRun }),
+        query: (sql: string): Row[] => {
+          const d = new DatabaseSync(targetPath, { readOnly: true });
+          try {
+            return (d.prepare(sql).all() as Row[]).map((r) => ({ ...r }));
+          } finally {
+            d.close();
+          }
+        },
+      };
+    }
+
+    const SCHEMA = `
+      CREATE TABLE server_secrets (name TEXT PRIMARY KEY, value_enc TEXT);
+      CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT, is_teacher INTEGER, klasse_id INTEGER);
+      CREATE TABLE classes (id INTEGER PRIMARY KEY, name TEXT, lehrkraft_id INTEGER);
+      CREATE TABLE workspaces (id INTEGER PRIMARY KEY, owner_id INTEGER, name TEXT, kind TEXT);
+      CREATE TABLE files (id INTEGER PRIMARY KEY, workspace_id INTEGER, name TEXT, text TEXT,
+                          is_folder INTEGER, parent_folder_id INTEGER);
+    `;
+    const LEON: Record<string, Row[]> = {
+      users: [{ id: 1, username: "leon", is_teacher: 0, klasse_id: null }],
+      workspaces: [{ id: 1, owner_id: 1, name: "Leons Projekt", kind: "java" }],
+      files: [{ id: 1, workspace_id: 1, name: "Main.java", text: "// alt von Leon" }],
+    };
+
+    async function openWithServer(targetPath: string) {
+      // Computed specifier: the backend is no dependency of this package.
+      const specifier = new URL(
+        "../../../../apps/backend/src/db/database-manager.ts",
+        import.meta.url,
+      ).href;
+      const { DatabaseManager } = (await import(specifier)) as {
+        DatabaseManager: new (o: { dbPath: string }) => {
+          migrate(): { applied: string[] };
+          getWriteDb(): DatabaseSync;
+          close(): void;
+        };
+      };
+      return new DatabaseManager({ dbPath: targetPath });
+    }
+
+    it("refuses a target that already contains foreign accounts and leaves it untouched", async () => {
+      const fx = setup(SCHEMA, LEON);
+      const server = await openWithServer(fx.targetPath);
+      server.migrate();
+      server.getWriteDb().exec(`
+        INSERT INTO schools (slug, name) VALUES ('default', 'Default School');
+        INSERT INTO users (school_id, username) VALUES (1, 'mia');
+        INSERT INTO workspaces (owner_id, kind, name) VALUES (1, 'java', 'Mias Projekt');
+        INSERT INTO workspace_files (workspace_id, path, name, content_text, content_sha256)
+        VALUES (1, 'Main.java', 'Main.java', '// Mias neue Arbeit', '${"0".repeat(64)}');
+      `);
+      server.close();
+
+      for (const dryRun of [true, false]) {
+        const report = importLegacyDatabase({
+          sourcePath: fx.sourcePath,
+          targetPath: fx.targetPath,
+          dryRun,
+        });
+        expect(report.ok).toBe(false);
+        expect(report.errorCode).toBe("target_not_empty");
+      }
+      expect(fx.query("SELECT username, school_role FROM users")).toEqual([
+        { username: "mia", school_role: "student" },
+      ]);
+      expect(fx.query("SELECT name FROM workspaces")).toEqual([{ name: "Mias Projekt" }]);
+      expect(fx.query("SELECT content_text FROM workspace_files")).toEqual([
+        { content_text: "// Mias neue Arbeit" },
+      ]);
+    });
+
+    it("refuses a target that is not a workshop database, including the source itself", () => {
+      const fx = setup(SCHEMA, LEON);
+      const before = readFileSync(fx.sourcePath);
+      const report = importLegacyDatabase({
+        sourcePath: fx.sourcePath,
+        targetPath: fx.sourcePath,
+      });
+      expect(report.errorCode).toBe("target_not_workshop_db");
+      expect(readFileSync(fx.sourcePath).equals(before)).toBe(true);
+    });
+
+    it("refuses a second import from a different legacy database", () => {
+      const fx = setup(SCHEMA, LEON);
+      expect(fx.run().ok).toBe(true);
+      fx.editSource("UPDATE users SET username = 'andere' WHERE id = 1");
+      expect(fx.run().errorCode).toBe("source_mismatch");
+
+      const withSecret = setup(SCHEMA, {
+        ...LEON,
+        server_secrets: [{ name: "commit-pseudonym", value_enc: "a" }],
+      });
+      expect(withSecret.run().ok).toBe(true);
+      withSecret.editSource("UPDATE server_secrets SET value_enc = 'b'");
+      expect(withSecret.run().errorCode).toBe("source_mismatch");
+    });
+
+    it("refuses a second legacy database that has no account in common with the first", () => {
+      const fx = setup(SCHEMA, LEON);
+      expect(fx.run().ok).toBe(true);
+      fx.editSource(`
+        DELETE FROM users; DELETE FROM files;
+        INSERT INTO users (id, username) VALUES (50, 'mia');
+        UPDATE workspaces SET owner_id = 50;
+        INSERT INTO files (id, workspace_id, name, text) VALUES (9, 1, 'Geheim.java', '// Mia');
+      `);
+      for (const dryRun of [true, false]) {
+        expect(fx.run(dryRun).errorCode).toBe("source_mismatch");
+      }
+      expect(fx.query("SELECT username FROM users")).toEqual([{ username: "leon" }]);
+      expect(fx.query("SELECT path FROM workspace_files")).toEqual([{ path: "Main.java" }]);
+    });
+
+    it("drops and reports agent key courses and exam workspaces that do not exist", () => {
+      const fx = setup(
+        `${SCHEMA}
+         CREATE TABLE agent_keys (id INTEGER PRIMARY KEY, owner_user_id INTEGER, restrict_classes TEXT);
+         CREATE TABLE exams (id INTEGER PRIMARY KEY, course_id INTEGER, title TEXT, state TEXT);
+         CREATE TABLE exam_attempts (id INTEGER PRIMARY KEY, exam_id INTEGER, user_id INTEGER,
+                                     workspace_id INTEGER, state TEXT);`,
+        {
+          ...LEON,
+          classes: [
+            { id: 1, name: "Fuenf" },
+            { id: 3, name: "Sechs" },
+          ],
+          agent_keys: [
+            { id: 1, owner_user_id: 1, restrict_classes: "[2]" },
+            { id: 2, owner_user_id: 1, restrict_classes: "[2, 3]" },
+          ],
+          exams: [{ id: 1, course_id: 1, title: "Klausur", state: "closed" }],
+          exam_attempts: [
+            { id: 1, exam_id: 1, user_id: 1, workspace_id: 99, state: "frozen" },
+          ],
+        },
+      );
+      const report = fx.run();
+      expect(report.errorMessage).toBeUndefined();
+      // Target id 2 belongs to "Sechs", which the first key must not reach.
+      expect(fx.query("SELECT title FROM courses WHERE id = 2")).toEqual([{ title: "Sechs" }]);
+      expect(fx.query("SELECT allowed_courses_json AS c FROM agent_keys ORDER BY id")).toEqual([
+        { c: "[]" },
+        { c: '["2"]' },
+      ]);
+      expect(describeImportWarnings(report)).toEqual([
+        "exam_attempts.workspace_id: reference to a missing row dropped (1 row(s): #1)",
+        "agent_keys.allowed_courses: reference to a missing row dropped (2 row(s): #1, #2)",
+      ]);
+    });
+
+    it("re-run keeps work done in the target and only follows unchanged files", () => {
+      const fx = setup(SCHEMA, LEON);
+      fx.insert("files", { id: 2, workspace_id: 1, name: "B.java", text: "// b alt" });
+      fx.insert("files", { id: 3, workspace_id: 1, name: "C.java", text: "// c alt" });
+      fx.insert("files", { id: 4, workspace_id: 1, name: "D.java", text: "// d alt" });
+      expect(fx.run().ok).toBe(true);
+
+      // Work in the target: edit Main and C, delete D, rename the project, add an account.
+      fx.editTarget(`
+        UPDATE workspace_files SET content_text = '// neu', version = 2 WHERE path = 'Main.java';
+        UPDATE workspace_files SET content_text = '// c neu', version = 2 WHERE path = 'C.java';
+        DELETE FROM workspace_files WHERE path = 'D.java';
+        UPDATE workspaces SET name = 'Umbenannt';
+        UPDATE users SET school_role = 'teacher';
+        INSERT INTO users (school_id, username) SELECT id, 'mia' FROM schools;
+        INSERT INTO workspaces (owner_id, kind, name)
+          SELECT id, 'java', 'Mias Projekt' FROM users WHERE username = 'mia';
+        INSERT INTO workspace_files (workspace_id, path, name, content_text, content_sha256)
+          VALUES (1, 'E.java', 'E.java', '// e im Ziel', '${"0".repeat(64)}');
+      `);
+      // Meanwhile in the legacy system: edit B and C, add E, an account and its project.
+      fx.editSource(`
+        UPDATE files SET text = '// b neu' WHERE id = 2;
+        UPDATE files SET text = '// c alt 2' WHERE id = 3;
+        INSERT INTO users (id, username) VALUES (2, 'nina');
+        INSERT INTO workspaces (id, owner_id, name, kind) VALUES (2, 2, 'Ninas Projekt', 'java');
+        INSERT INTO files (id, workspace_id, name, text) VALUES (5, 1, 'E.java', '// e alt');
+      `);
+
+      const report = fx.run();
+      expect(report.errorMessage).toBeUndefined();
+      expect(report.transfer?.updatedFileCount).toBe(1);
+      expect(report.transfer?.keptChangedFiles.map((f) => f.path)).toEqual(["C.java"]);
+      expect(report.transfer?.skippedRows).toEqual([
+        { table: "files", legacyId: "4", reason: "removed_in_target" },
+      ]);
+      expect(
+        fx.query("SELECT path, content_text, version FROM workspace_files ORDER BY path"),
+      ).toEqual([
+        { path: "B.java", content_text: "// b neu", version: 2 },
+        { path: "C.java", content_text: "// c neu", version: 2 },
+        { path: "E.java", content_text: "// e im Ziel", version: 1 },
+        { path: "E_5.java", content_text: "// e alt", version: 1 },
+        { path: "Main.java", content_text: "// neu", version: 2 },
+      ]);
+      expect(
+        fx.query(
+          "SELECT w.name, u.username, u.school_role FROM workspaces w JOIN users u ON u.id = w.owner_id ORDER BY w.name",
+        ),
+      ).toEqual([
+        { name: "Mias Projekt", username: "mia", school_role: "student" },
+        { name: "Ninas Projekt", username: "nina", school_role: "student" },
+        { name: "Umbenannt", username: "leon", school_role: "teacher" },
+      ]);
+
+      // Nothing left to do: the next run changes nothing.
+      const again = fx.run();
+      expect(again.ok).toBe(true);
+      expect(again.transfer?.updatedFileCount).toBe(0);
+      expect(Object.values(again.importedRowCounts).every((n) => n === 0)).toBe(true);
+    });
+
+    it("does not bring back accounts, projects or memberships removed in the target", () => {
+      const fx = setup(SCHEMA, {
+        ...LEON,
+        classes: [{ id: 1, name: "Q1" }],
+      });
+      fx.insert("users", { id: 2, username: "nina", klasse_id: 1 });
+      expect(fx.run().ok).toBe(true);
+      fx.editTarget(
+        "PRAGMA foreign_keys = ON; DELETE FROM users WHERE username = 'leon'; DELETE FROM course_memberships;",
+      );
+      fx.insert("files", { id: 9, workspace_id: 1, name: "Neu.java", text: "" });
+      const report = fx.run();
+      expect(report.errorMessage).toBeUndefined();
+      expect(fx.query("SELECT username FROM users")).toEqual([{ username: "nina" }]);
+      expect(fx.query("SELECT * FROM course_memberships")).toEqual([]);
+      expect(report.transfer?.skippedRows.map((r) => r.reason)).toEqual(
+        Array(4).fill("removed_in_target"),
+      );
+    });
+
+    it("creates a database the server can open, with the accounts in its default school", async () => {
+      const fx = setup(`${SCHEMA} CREATE TABLE schools (id INTEGER PRIMARY KEY, slug TEXT, name TEXT);`, {
+        ...LEON,
+        schools: [{ id: 7, slug: "luisen-gym", name: "Luisen-Gymnasium" }],
+      });
+      expect(fx.run().ok).toBe(true);
+
+      const server = await openWithServer(fx.targetPath);
+      try {
+        expect(server.migrate().applied).toEqual([]);
+      } finally {
+        server.close();
+      }
+      expect(
+        fx.query(
+          "SELECT s.slug, s.name, u.username FROM users u JOIN schools s ON s.id = u.school_id",
+        ),
+      ).toEqual([{ slug: "default", name: "Luisen-Gymnasium", username: "leon" }]);
+    });
+
+    it("imports into an unused database of the server and keeps its secrets", async () => {
+      const fx = setup(SCHEMA, {
+        ...LEON,
+        server_secrets: [{ name: "lti13-key", value_enc: "alt" }],
+      });
+      const server = await openWithServer(fx.targetPath);
+      server.migrate();
+      server.getWriteDb().exec(`
+        INSERT INTO schools (slug, name) VALUES ('default', 'Default School');
+        INSERT INTO server_secrets (name, value_enc) VALUES ('lti13-key', 'neu');
+      `);
+      server.close();
+
+      const report = fx.run();
+      expect(report.ok).toBe(true);
+      expect(report.transfer?.skippedRows).toEqual([
+        { table: "server_secrets", legacyId: "lti13-key", reason: "target_value_kept" },
+      ]);
+      expect(fx.query("SELECT value_enc FROM server_secrets")).toEqual([{ value_enc: "neu" }]);
+      expect(fx.query("SELECT slug FROM schools")).toEqual([{ slug: "default" }]);
+    });
+
+    it("imports both exam generations even if their ids overlap", () => {
+      const fx = setup(
+        `${SCHEMA}
+         CREATE TABLE pruefungen (id INTEGER PRIMARY KEY, klasse_id INTEGER, title TEXT, status TEXT);
+         CREATE TABLE pruefung_attempts (id INTEGER PRIMARY KEY, pruefung_id INTEGER, user_id INTEGER, status TEXT);
+         CREATE TABLE exams (id INTEGER PRIMARY KEY, course_id INTEGER, title TEXT, state TEXT);
+         CREATE TABLE exam_attempts (id INTEGER PRIMARY KEY, exam_id INTEGER, user_id INTEGER, state TEXT);`,
+        {
+          ...LEON,
+          classes: [{ id: 1, name: "Q1" }],
+          pruefungen: [
+            { id: 1, klasse_id: 1, title: "Alte Klausur 1", status: "closed" },
+            { id: 2, klasse_id: 1, title: "Alte Klausur 2", status: "closed" },
+          ],
+          pruefung_attempts: [{ id: 1, pruefung_id: 2, user_id: 1, status: "frozen" }],
+          exams: [{ id: 1, course_id: 1, title: "Neue Klausur", state: "closed" }],
+          exam_attempts: [{ id: 1, exam_id: 1, user_id: 1, state: "frozen" }],
+        },
+      );
+      for (let i = 0; i < 2; i += 1) {
+        expect(fx.run().errorMessage).toBeUndefined();
+        expect(fx.query("SELECT title FROM exams ORDER BY title")).toEqual([
+          { title: "Alte Klausur 1" },
+          { title: "Alte Klausur 2" },
+          { title: "Neue Klausur" },
+        ]);
+        expect(
+          fx.query(
+            "SELECT e.title FROM exam_attempts a JOIN exams e ON e.id = a.exam_id ORDER BY e.title",
+          ),
+        ).toEqual([{ title: "Alte Klausur 2" }, { title: "Neue Klausur" }]);
+      }
+    });
+
+    it("keeps the highest course role if a teacher is also listed as a class member", () => {
+      const fx = setup(SCHEMA, {
+        users: [
+          { id: 1, username: "frau.hopper", is_teacher: 1, klasse_id: 1 },
+          { id: 2, username: "leon", is_teacher: 0, klasse_id: 1 },
+        ],
+        classes: [{ id: 1, name: "Q1", lehrkraft_id: 1 }],
+      });
+      expect(fx.run().ok).toBe(true);
+      expect(
+        fx.query(
+          "SELECT u.username, m.role FROM course_memberships m JOIN users u ON u.id = m.user_id ORDER BY u.id",
+        ),
+      ).toEqual([
+        { username: "frau.hopper", role: "teacher" },
+        { username: "leon", role: "student" },
+      ]);
+    });
+
+    it("builds file paths from the folder chain and resolves remaining name clashes", () => {
+      const fx = setup(SCHEMA, {
+        ...LEON,
+        files: [
+          // Children come before their folders, and folder 12/13 form a cycle.
+          { id: 1, workspace_id: 1, name: "Knoten.java", text: "a", parent_folder_id: 11 },
+          { id: 2, workspace_id: 1, name: "Knoten.java", text: "b", parent_folder_id: 10 },
+          { id: 3, workspace_id: 1, name: "Knoten.java", text: "c", parent_folder_id: 10 },
+          { id: 4, workspace_id: 1, name: "Kreis.java", text: "d", parent_folder_id: 12 },
+          { id: 5, workspace_id: 1, name: "..", text: "e", parent_folder_id: null },
+          { id: 10, workspace_id: 1, name: "liste", is_folder: 1, parent_folder_id: null },
+          { id: 11, workspace_id: 1, name: "baum", is_folder: 1, parent_folder_id: 10 },
+          { id: 12, workspace_id: 1, name: "x", is_folder: 1, parent_folder_id: 13 },
+          { id: 13, workspace_id: 1, name: "y", is_folder: 1, parent_folder_id: 12 },
+          { id: 14, workspace_id: 1, name: "leer", is_folder: 1, parent_folder_id: null },
+          { id: 15, workspace_id: 1, name: "liste", text: "Datei", parent_folder_id: null },
+          { id: 16, workspace_id: 1, name: "block", text: "Datei", parent_folder_id: null },
+          { id: 17, workspace_id: 1, name: "block", is_folder: 1, parent_folder_id: null },
+          { id: 18, workspace_id: 1, name: "F.java", text: "f", parent_folder_id: 17 },
+        ],
+      });
+      const report = fx.run();
+      expect(report.errorMessage).toBeUndefined();
+      expect(fx.query("SELECT path, name, content_text FROM workspace_files ORDER BY id")).toEqual([
+        { path: "liste/baum/Knoten.java", name: "Knoten.java", content_text: "a" },
+        { path: "liste/Knoten.java", name: "Knoten.java", content_text: "b" },
+        { path: "liste/Knoten_3.java", name: "Knoten_3.java", content_text: "c" },
+        { path: "y/x/Kreis.java", name: "Kreis.java", content_text: "d" },
+        { path: "_..", name: "_..", content_text: "e" },
+        { path: "liste_15", name: "liste_15", content_text: "Datei" },
+        { path: "block", name: "block", content_text: "Datei" },
+        { path: "block_/F.java", name: "F.java", content_text: "f" },
+      ]);
+      expect(report.transfer?.renamedFiles.map((f) => f.legacyFileId)).toEqual([
+        "3",
+        "5",
+        "15",
+        "18",
+      ]);
+      expect(
+        report.transfer?.skippedRows.filter((r) => r.reason === "empty_folder"),
+      ).toEqual([{ table: "files", legacyId: "14", reason: "empty_folder" }]);
+    });
+
+    it("shortens paths until the workshop accepts them, even after a name clash", async () => {
+      // Computed specifier: the backend is no dependency of this package.
+      const specifier = new URL("../../../../apps/backend/src/routes/workspaces.ts", import.meta.url)
+        .href;
+      const { validateWorkspaceFilePath } = (await import(specifier)) as {
+        validateWorkspaceFilePath(p: string): { ok: boolean };
+      };
+      const folder = (id: number, name: string, parent: number | null): Row => ({
+        id,
+        workspace_id: 1,
+        name,
+        is_folder: 1,
+        parent_folder_id: parent,
+      });
+      const file = (id: number, name: string, parent: number | null): Row => ({
+        id,
+        workspace_id: 1,
+        name,
+        text: `// ${id}`,
+        parent_folder_id: parent,
+      });
+      const long = "x".repeat(130);
+      const fx = setup(SCHEMA, {
+        ...LEON,
+        files: [
+          ...Array.from({ length: 8 }, (_, i) => folder(10 + i, `f${i}`, i === 0 ? null : 9 + i)),
+          ...Array.from({ length: 8 }, (_, i) =>
+            folder(20 + i, `${i}${"ordner".repeat(6)}`, i === 0 ? null : 19 + i),
+          ),
+          file(1, "Main.java", null),
+          file(2, "T.java", 17),
+          file(3, "T.java", 17),
+          file(4, `${long}.java`, null),
+          file(5, `${long}y.java`, null),
+          file(6, "Tief.java", 27),
+          file(7, "Tief.java", 27),
+          file(8, "\u{1F600}".repeat(70), null),
+          file(9, `.git${" ".repeat(130)}x`, null),
+          file(30, `${"a/".repeat(9)}B.java`, null),
+          // The path in this folder is exactly 120 long before the folder gives way.
+          file(31, "z".repeat(112), null),
+          folder(32, "z".repeat(112), null),
+          file(33, "In.java", 32),
+        ],
+      });
+      const report = fx.run();
+      expect(report.errorMessage).toBeUndefined();
+
+      const files = fx.query("SELECT path, name, content_text FROM workspace_files ORDER BY id");
+      expect(files.map((f) => f["content_text"])).toEqual(
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 30, 31, 33].map((id) => `// ${id}`),
+      );
+      for (const f of files) {
+        expect([f["path"], validateWorkspaceFilePath(String(f["path"])).ok]).toEqual([
+          f["path"],
+          true,
+        ]);
+        expect(String(f["path"]).endsWith(String(f["name"]))).toBe(true);
+      }
+      const paths = files.map((f) => String(f["path"]));
+      expect(paths.slice(0, 5)).toEqual([
+        "Main.java",
+        "f0/f1/f2/f3/f4_f5_f6_f7/T.java",
+        "f0/f1/f2/f3/f4_f5_f6_f7/T_3.java",
+        `${"x".repeat(115)}.java`,
+        `${"x".repeat(113)}_5.java`,
+      ]);
+      expect(paths[5]).toMatch(/\/Tief\.java$/);
+      expect(paths[6]).toMatch(/\/Tief_7\.java$/);
+      expect(paths[9]).toBe("a/a/a/a/a_a_a_a_a/B.java");
+      expect(paths[11]).toMatch(/^z{111}_\/In\.java$/);
+      expect(report.transfer?.renamedFiles.map((f) => f.legacyFileId)).toEqual(
+        ["2", "3", "4", "5", "6", "7", "8", "9", "30", "33"],
+      );
+    });
+
+    it("uses the legacy school with the slug 'default' as default school", () => {
+      const fx = setup(
+        `${SCHEMA} CREATE TABLE schools (id INTEGER PRIMARY KEY, slug TEXT, name TEXT);
+         ALTER TABLE users ADD COLUMN school_id INTEGER;`,
+        {
+          users: [
+            { id: 1, username: "leon", school_id: 1 },
+            { id: 2, username: "nina", school_id: 2 },
+            { id: 3, username: "ohne", school_id: null },
+            { id: 4, username: "fremd", school_id: 99 },
+          ],
+          schools: [
+            { id: 1, slug: "luisen", name: "Luisen" },
+            { id: 2, slug: "default", name: "Haupt" },
+            { id: 3, slug: "Default", name: "Dritte" },
+          ],
+        },
+      );
+      const report = fx.run();
+      expect(report.errorMessage).toBeUndefined();
+      expect(fx.query("SELECT slug, name FROM schools ORDER BY id")).toEqual([
+        { slug: "luisen", name: "Luisen" },
+        { slug: "default", name: "Haupt" },
+        { slug: "default-3", name: "Dritte" },
+      ]);
+      expect(
+        fx.query(
+          "SELECT u.username, s.slug FROM users u JOIN schools s ON s.id = u.school_id ORDER BY u.id",
+        ),
+      ).toEqual([
+        { username: "leon", slug: "luisen" },
+        { username: "nina", slug: "default" },
+        { username: "ohne", slug: "default" },
+        { username: "fremd", slug: "default" },
+      ]);
+      expect(report.transfer?.adjustedRows).toEqual([
+        { table: "schools", legacyId: "3", change: "renamed", detail: "default -> default-3" },
+        { table: "users", legacyId: "4", change: "reference_dropped", detail: "school_id" },
+      ]);
+
+      fx.insert("schools", { id: 4, slug: "default", name: "Vierte" });
+      expect(fx.run().errorMessage).toBeUndefined();
+      expect(fx.query("SELECT name FROM schools WHERE slug = 'default-4'")).toEqual([
+        { name: "Vierte" },
+      ]);
+    });
+
+    it("names accounts that exist on both sides and gives taken course slugs a suffix", () => {
+      const fx = setup(SCHEMA, LEON);
+      expect(fx.run().ok).toBe(true);
+      fx.editTarget(`
+        INSERT INTO users (school_id, username) VALUES (1, 'Mia');
+        INSERT INTO courses (school_id, slug, title, school_year) VALUES (1, '2026-27/q2', 'Q2', '2026/27');
+        UPDATE users SET username = 'leon.neu' WHERE username = 'leon';
+      `);
+      fx.insert("users", { id: 2, username: "mia" });
+      fx.insert("classes", { id: 2, name: "Q2" });
+      for (const dryRun of [true, false]) {
+        const report = fx.run(dryRun);
+        expect(report.errorCode).toBe("username_taken");
+        expect(report.errorMessage).toContain("mia (legacy user #2)");
+      }
+      expect(fx.query("SELECT username FROM users")).toHaveLength(2);
+
+      fx.editTarget("UPDATE users SET username = 'mia.neu' WHERE username = 'Mia'");
+      const report = fx.run();
+      expect(report.errorMessage).toBeUndefined();
+      expect(fx.query("SELECT username FROM users ORDER BY id")).toEqual([
+        { username: "leon.neu" },
+        { username: "mia.neu" },
+        { username: "mia" },
+      ]);
+      expect(fx.query("SELECT slug FROM courses ORDER BY id")).toEqual([
+        { slug: "2026-27/q2" },
+        { slug: "2026-27/q2-2" },
+      ]);
+      expect(describeImportWarnings(report)).toEqual([
+        "classes #2 renamed: 2026-27/q2 -> 2026-27/q2-2",
+      ]);
+    });
+
+    it("finds a free username for duplicates without taking one from another account", () => {
+      const fx = setup(SCHEMA, {
+        users: [
+          { id: 1, username: "leon" },
+          { id: 2, username: "leon_3" },
+          { id: 3, username: "Leon" },
+          { id: 4, username: "LEON" },
+          { id: 5, username: "leon_4" },
+        ],
+      });
+      const report = fx.run();
+      expect(report.errorMessage).toBeUndefined();
+      expect(fx.query("SELECT username FROM users ORDER BY id").map((u) => u["username"])).toEqual([
+        "leon",
+        "leon_3",
+        "Leon_3_2",
+        "LEON_4_2",
+        "leon_4",
+      ]);
+      expect(describeImportWarnings(report)).toContain("users #3 renamed: Leon -> Leon_3_2");
+      expect(fx.run().errorMessage).toBeUndefined();
+    });
+
+    it("archives older attempts of the same person and leaves out exams without a course", () => {
+      const fx = setup(
+        `${SCHEMA}
+         CREATE TABLE pruefungen (id INTEGER PRIMARY KEY, klasse_id INTEGER, title TEXT, status TEXT);
+         CREATE TABLE pruefung_attempts (id INTEGER PRIMARY KEY, pruefung_id INTEGER, user_id INTEGER, status TEXT);`,
+        {
+          ...LEON,
+          classes: [{ id: 1, name: "Fremder Kurs" }],
+          pruefungen: [
+            { id: 1, klasse_id: 1, title: "Klausur", status: "closed" },
+            { id: 2, klasse_id: 99, title: "Ohne Kurs", status: "closed" },
+          ],
+          pruefung_attempts: [
+            { id: 1, pruefung_id: 1, user_id: 1, status: "frozen" },
+            { id: 2, pruefung_id: 1, user_id: 1, status: "checked" },
+            { id: 3, pruefung_id: 1, user_id: 1, status: "archived" },
+            { id: 4, pruefung_id: 2, user_id: 1, status: "frozen" },
+          ],
+        },
+      );
+      const report = fx.run();
+      expect(report.errorMessage).toBeUndefined();
+      expect(fx.query("SELECT title FROM exams")).toEqual([{ title: "Klausur" }]);
+      expect(fx.query("SELECT state FROM exam_attempts ORDER BY id")).toEqual([
+        { state: "archived" },
+        { state: "checked" },
+        { state: "archived" },
+      ]);
+      expect(describeImportWarnings(report)).toEqual([
+        "pruefungen: skipped, dangling_reference (1 row(s): #2)",
+        "pruefung_attempts: skipped, dangling_reference (1 row(s): #4)",
+        "pruefung_attempts: stored as archived, the same person has another attempt in this exam (1 row(s): #1)",
+      ]);
+
+      // A later run never touches the attempt that the target already works with.
+      fx.insert("pruefung_attempts", { id: 5, pruefung_id: 1, user_id: 1, status: "frozen" });
+      expect(fx.run().errorMessage).toBeUndefined();
+      expect(fx.query("SELECT state FROM exam_attempts WHERE state != 'archived'")).toEqual([
+        { state: "checked" },
+      ]);
+    });
+
+    it("stops if two tables of the same kind are filled and ignores an empty one", () => {
+      const fx = setup(
+        `${SCHEMA}
+         CREATE TABLE courses (id INTEGER PRIMARY KEY, title TEXT);
+         CREATE TABLE workspace_files (id INTEGER PRIMARY KEY, workspace_id INTEGER, path TEXT, content_text TEXT);`,
+        { ...LEON, classes: [{ id: 1, name: "Q1", lehrkraft_id: 1 }] },
+      );
+      expect(fx.run(true).ok).toBe(true);
+      fx.insert("courses", { id: 7, title: "Neu" });
+      fx.insert("workspace_files", { id: 1, workspace_id: 1, path: "Neu.java", content_text: "" });
+      const failed = fx.run();
+      expect(failed.exitCode).toBe(EXIT_CODE_ERROR);
+      expect(failed.errorCode).toBe("ambiguous_source_tables");
+      expect(failed.errorMessage).toContain("courses and classes");
+      expect(failed.errorMessage).toContain("workspace_files and files");
+      expect(existsSync(fx.targetPath)).toBe(false);
+
+      fx.editSource("DELETE FROM courses; DELETE FROM workspace_files;");
+      expect(fx.run().ok).toBe(true);
+      expect(fx.query("SELECT role FROM course_memberships")).toEqual([{ role: "teacher" }]);
+      expect(fx.query("SELECT path FROM workspace_files")).toEqual([{ path: "Main.java" }]);
+    });
+
+    it("shows in a dry run what the import would skip or change, without touching the target", () => {
+      const fx = setup(
+        `${SCHEMA} ALTER TABLE workspaces ADD COLUMN course_id INTEGER;
+         ALTER TABLE workspaces ADD COLUMN assignment_id INTEGER;`,
+        {
+          ...LEON,
+          users: [{ id: 1, username: "leon", klasse_id: 98 }],
+          classes: [{ id: 1, name: "Q1", lehrkraft_id: 97 }],
+        },
+      );
+      fx.insert("workspaces", { id: 2, owner_id: 1, name: "P", course_id: 98, assignment_id: 96 });
+      fx.insert("files", { id: 8, workspace_id: 77, name: "Waise.java", text: "x" });
+      fx.insert("files", { id: 9, workspace_id: 1, name: "Main.java", text: "x" });
+
+      const expected = [
+        "classes.lehrkraft_id: reference to a missing row dropped (1 row(s): #1)",
+        "file Main.java (legacy #9) stored as Main_9.java",
+        "files: skipped, dangling_reference (1 row(s): #8)",
+        "users.klasse_id: reference to a missing row dropped (1 row(s): #1)",
+        "workspaces.assignment_id: reference to a missing row dropped (1 row(s): #2)",
+        "workspaces.course_id: reference to a missing row dropped (1 row(s): #2)",
+      ];
+      const dry = fx.run(true);
+      expect(dry.errorMessage).toBeUndefined();
+      expect(describeImportWarnings(dry).sort()).toEqual(expected);
+      expect(existsSync(path.dirname(fx.targetPath))).toBe(false);
+
+      const real = fx.run();
+      expect(describeImportWarnings(real).sort()).toEqual(expected);
+      expect(real.transfer).toEqual(dry.transfer);
+
+      // The rehearsal also works on top of an existing target, which stays as it is.
+      fx.insert("files", { id: 10, workspace_id: 1, name: "Main.java", text: "y" });
+      const before = fx.query("SELECT * FROM workspace_files");
+      const again = fx.run(true);
+      expect(again.transfer?.renamedFiles.map((f) => f.path)).toEqual(["Main_10.java"]);
+      expect(fx.query("SELECT * FROM workspace_files")).toEqual(before);
+    });
+
+    it("never drops text stored in a folder entry or as a BLOB", () => {
+      const fx = setup(SCHEMA, {
+        ...LEON,
+        files: [
+          { id: 1, workspace_id: 1, name: "a", text: "Text", is_folder: 1, parent_folder_id: null },
+        ],
+      });
+      fx.editSource(
+        "INSERT INTO files (id, workspace_id, name, text) VALUES (2, 1, 'b', CAST('Grüße' AS BLOB))",
+      );
+      expect(fx.run().ok).toBe(true);
+      expect(fx.query("SELECT path, content_text FROM workspace_files ORDER BY id")).toEqual([
+        { path: "a", content_text: "Text" },
+        { path: "b", content_text: "Grüße" },
+      ]);
+    });
+
+    it("rolls back if target rows are missing at the end and reports what was left out", () => {
+      const fx = setup(`${SCHEMA} CREATE TABLE noten (id INTEGER PRIMARY KEY); INSERT INTO noten VALUES (1);`, LEON);
+      fx.insert("files", { id: 8, workspace_id: 77, name: "Waise.java", text: "x" });
+      const report = fx.run();
+      expect(report.ok).toBe(true);
+      expect(report.notImportedTables).toEqual({ noten: 1 });
+      expect(report.transfer?.skippedRows).toEqual([
+        { table: "files", legacyId: "8", reason: "dangling_reference" },
+      ]);
+
+      // A trigger that swallows rows stands in for any silent loss.
+      fx.editTarget(
+        "CREATE TRIGGER lose AFTER INSERT ON workspaces BEGIN DELETE FROM workspaces WHERE id = NEW.id; END;",
+      );
+      fx.insert("workspaces", { id: 2, owner_id: 1, name: "Verschluckt", kind: "java" });
+      const failed = fx.run();
+      expect(failed.ok).toBe(false);
+      expect(failed.exitCode).toBe(EXIT_CODE_ERROR);
+      expect(failed.errorCode).toBe("row_count_mismatch");
+      expect(fx.query("SELECT name FROM workspaces")).toEqual([{ name: "Leons Projekt" }]);
+    });
+
+    it("reuses a CAS blob that the target already stores with another compression", () => {
+      const fx = createSyntheticLegacyFixture();
+      cleanupDirs.push(fx.rootDir);
+      const run = () =>
+        importLegacyDatabase({
+          sourcePath: fx.sourceDbPath,
+          targetPath: fx.targetDbPath,
+          dataDir: fx.legacyDataDir,
+          targetDataDir: fx.targetDataDir,
+        });
+      expect(run().ok).toBe(true);
+
+      const target = new DatabaseSync(fx.targetDbPath);
+      const blob = target
+        .prepare("SELECT sha256 FROM blobs WHERE mime_type = 'application/zip'")
+        .get() as { sha256: string };
+      const file = path.join(
+        fx.targetDataDir,
+        "blobs/sha256",
+        blob.sha256.slice(0, 2),
+        blob.sha256.slice(2, 4),
+        blob.sha256,
+      );
+      const gzipped = zlib.gzipSync(readFileSync(file));
+      writeFileSync(file, gzipped);
+      target
+        .prepare("UPDATE blobs SET compression = 'gzip', size_bytes = ? WHERE sha256 = ?")
+        .run(gzipped.byteLength, blob.sha256);
+      target.close();
+
+      expect(run().ok).toBe(true);
+      expect(readFileSync(file).equals(gzipped)).toBe(true);
+    });
   });
 });
