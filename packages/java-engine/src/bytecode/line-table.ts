@@ -12,6 +12,11 @@ export interface SourceStepPoint {
   readonly line: number;
   /** `true` if every arrival is a new execution of this line, e.g. the next pass of a loop. */
   readonly repeats: boolean;
+  /**
+   * Set for steps inside an expression, e.g. a branch of `?:`: from this instruction on the
+   * code belongs to the surrounding statement again.
+   */
+  readonly endPc?: number;
 }
 
 /** Maps the bytecode of one function to source lines. */
@@ -82,6 +87,13 @@ export class LineTableBuilder {
     this.steps.push({ pc, file, line, repeats });
   }
 
+  /** The part of an expression that started at `fromPc` ends in front of `pc`, and its steps with it. */
+  endSteps(fromPc: number, pc: number): void {
+    for (let i = this.steps.length - 1; i >= 0 && this.steps[i]!.pc >= fromPc; i--) {
+      this.steps[i] = { endPc: pc, ...this.steps[i]! };
+    }
+  }
+
   addDroppedResult(pc: number): void {
     this.droppedResults.push(pc);
   }
@@ -96,6 +108,11 @@ export class LineTableBuilder {
       droppedResults: this.droppedResults,
     };
   }
+}
+
+/** Line of the step that the instruction at `pc` is part of, or `null` in front of the first one. */
+export function findStepLine(table: FunctionLineTable, pc: number): number | null {
+  return table.steps.findLast((s) => s.pc <= pc && pc < (s.endPc ?? Infinity))?.line ?? null;
 }
 
 /** Source location of the instruction at `pc`, or `null` for code without a source line. */

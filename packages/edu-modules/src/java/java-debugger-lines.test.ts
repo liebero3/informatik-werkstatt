@@ -683,6 +683,61 @@ describe("breakpoints on lines without a statement", () => {
     expect(resolved).toEqual([6, 9, 13, 15]);
   });
 
+  it.each([
+    ["?:", "switch (x) {\ncase (A > 0 ? 1 : 2):\nx = 10;\nbreak;\ndefault:\nx = 30;\n}\nx = 0;", "3 4 9 11 12"],
+    ["&& and ||", "switch (x) {\ncase (A > 0 && A < 5 || A > 9 ? 3 : 4):\nx = 20;\ndefault:\nx = 30;\n}\nx = 0;", "3 4 8 10 11"],
+    ["?: across lines", "switch (x) {\ncase (A > 0\n? 1\n: 2):\nx = 10;\nbreak;\ndefault:\nx = 30;\n}\nx = 0;", "3 4 11 13 14"],
+    ["an arrow", "switch (x) {\ncase (A > 0 ? 1 : 2) -> x = 10;\ndefault -> x = 30;\n}\nx = 0;", "3 4 6 8 9"],
+    ["a switch expression", "x = switch (x) {\ncase (A > 0 ? 1 : 2) -> 10;\ndefault -> 30;\n};\nx = 0;", "3 4 6 8 9"],
+  ])("on a case label that does not match are not hit, label with %s", (_name, body, visited) => {
+    const source = `public class Main {\n  public static void main(String[] args) {\nint x = 99;\n${body}\n  }\n  static final int A = 1;\n}\n`;
+    expect(runToEnd(start(source)).join(" ").replaceAll("Main:", "")).toBe(visited);
+    const atLabel = continueJavaDebugSession(start(source), { breakpoints: at(5) }).step;
+    expect(atLabel.halted).toBe(true);
+  });
+
+  // Marked lines: `// <line where the breakpoint takes effect> <number of hits>`
+  it.each([
+    ["?:", "int x = (a > 0\n? 10\n: 20)\n+ b; // 5 2"],
+    ["?: across more lines", "int x = (a > 0\n? 10\n+ a // 6 1\n: 20\n+ a) // 8 1\n+ b; // 5 2"],
+    ["nested ?:", "int x = (a > 0\n? a > 5\n? 1\n: 2\n: 3)\n+ b; // 5 2"],
+    ["?: as the left side of ?:", "int x = (a > 0\n? 10\n: 20)\n+ b // 5 2\n> 5\n? 1\n: 2;"],
+    ["&&", "String t = (a > 0\n&& b > 0)\n+ text(); // 5 2"],
+    ["||", "String t = (a > 0\n|| b > 0)\n+ text(); // 5 2"],
+    ["&& as an argument", "nimm(a > 0\n&& b > 0,\nb); // 5 2"],
+    ["&& in a condition", "if ((a > 0\n&& b > 0)\n== true) // 5 2\nb++;"],
+    ["a switch expression", "int x = switch (a) {\ncase 1 -> 10;\ndefault -> 20;\n}\n+ b; // 5 2"],
+    ["a switch expression with blocks", "int x = switch (a) {\ncase 1 -> 10;\ndefault -> {\nb++;\nyield b\n+ 1; // 9 1\n}\n}\n+ b; // 5 2"],
+    ["?: in a return", "return (a > 0\n? 10\n: 20)\n+ b; // 5 2"],
+  ])("behind %s in the same statement belong to the whole statement", (_name, body) => {
+    const code = body.includes("return") ? body : `${body}\nreturn 0;`;
+    const source = `public class Main {
+  static String text() { return ""; }
+  static void nimm(boolean x, int y) { }
+  static int f(int a, int b) {
+${code}
+  }
+  public static void main(String[] args) {
+    f(0, 1);
+    f(1, 1);
+  }
+}
+`;
+    const wanted: number[][] = [];
+    const found: number[][] = [];
+    source.split("\n").forEach((text, i) => {
+      const mark = / \/\/ (\d+) (\d+)$/.exec(text);
+      if (mark === null) return;
+      wanted.push([i + 1, Number(mark[1]), Number(mark[2])]);
+      const session = start(source);
+      const moved = [...resolveJavaBreakpoints(session, at(i + 1)).breakpoints.get(MAIN)!];
+      let hits = 0;
+      while (!continueJavaDebugSession(session, { breakpoints: at(i + 1) }).step.halted) hits += 1;
+      found.push([i + 1, moved[0]!, hits]);
+    });
+    expect(found).toEqual(wanted);
+  });
+
   it("are hit once for several statements on one line", () => {
     const session = start(
       "public class Main {\n  static void f() {\n  }\n  public static void main(String[] args) {\n    int a = 1;\n    f(); f(); a = 2;\n    a = 3;\n  }\n}\n",

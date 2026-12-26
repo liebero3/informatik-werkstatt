@@ -729,6 +729,7 @@ class JavaBytecodeCompiler {
 
   /** Starts a new step on `line`; the instructions emitted next belong to it. */
   private beginStep(fb: FunctionBuilder, line: number, repeats = false): void {
+    if (this.inCaseLabel) return;
     fb.setSourceLine(this.currentFile, line);
     fb.markStep(this.currentFile, line, repeats);
   }
@@ -2279,6 +2280,7 @@ class JavaBytecodeCompiler {
         regs.restoreTop(saved);
 
         regs.endScopeInBranch(this.patternVarNamesOutOfScope(children[0]!, true));
+        const branchesPc = fb.currentPc;
         this.beginStep(fb, this.lineAt(children[1]!.span.from));
         const t1 = this.compileExpression(fb, regs, children[1]!, dst);
         this.emitConvert(fb, regs, dst, dst, t1, exprType);
@@ -2290,6 +2292,7 @@ class JavaBytecodeCompiler {
         const t2 = this.compileExpression(fb, regs, children[2]!, dst);
         this.emitConvert(fb, regs, dst, dst, t2, exprType);
         fb.bindLabel(endLabel);
+        fb.endStepsSince(branchesPc);
         if (unbound.length > 0) {
           regs.popScope();
         }
@@ -3443,9 +3446,11 @@ class JavaBytecodeCompiler {
       this.compileExpression(fb, regs, lhsNode, dst);
       fb.emitJmpIfZero(dst, endLabel);
       regs.endScopeInBranch(this.patternVarNamesOutOfScope(lhsNode, true));
+      const rhsPc = fb.currentPc;
       this.beginStep(fb, this.lineAt(rhsNode.span.from));
       this.compileExpression(fb, regs, rhsNode, dst);
       fb.bindLabel(endLabel);
+      fb.endStepsSince(rhsPc);
       if (unbound.length > 0) {
         regs.popScope();
       }
@@ -3464,9 +3469,11 @@ class JavaBytecodeCompiler {
       this.compileExpression(fb, regs, lhsNode, dst);
       fb.emitJmpIfNz(dst, endLabel);
       regs.endScopeInBranch(this.patternVarNamesOutOfScope(lhsNode, false));
+      const rhsPc = fb.currentPc;
       this.beginStep(fb, this.lineAt(rhsNode.span.from));
       this.compileExpression(fb, regs, rhsNode, dst);
       fb.bindLabel(endLabel);
+      fb.endStepsSince(rhsPc);
       if (unbound.length > 0) {
         regs.popScope();
       }
@@ -4068,6 +4075,7 @@ class JavaBytecodeCompiler {
     }
     fb.emitJmp(defaultLabel);
 
+    const rulesPc = fb.currentPc;
     this.yieldTargets.push({ dst, exprType, endLabel });
     for (let i = 0; i < rules.length; i++) {
       const rule = rules[i]!;
@@ -4086,6 +4094,7 @@ class JavaBytecodeCompiler {
     }
     this.yieldTargets.pop();
     fb.bindLabel(endLabel);
+    fb.endStepsSince(rulesPc);
     regs.restoreTop(saved);
   }
 
