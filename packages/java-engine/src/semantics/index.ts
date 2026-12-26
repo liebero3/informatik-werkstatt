@@ -55,6 +55,8 @@ export {
   diagTypeMismatch,
   diagUnresolvedSymbol,
   diagUnsupportedJavaClass,
+  diagCharInsteadOfString,
+  diagRenamedNrwMethod,
   diagUnsupportedJavaMethod,
   diagUnsupportedJavaOverload,
   type SemanticDiagnosticInput,
