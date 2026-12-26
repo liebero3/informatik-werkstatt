@@ -10,7 +10,7 @@ import {
   type WorkbenchSecondarySlotPayload,
   type WorkbenchSecondaryTabFocusRequest,
 } from "@oide/ui";
-import { BlockActionBar } from "./BlockActionBar.js";
+import { BlockActionBar, HistoryButtons } from "./BlockActionBar.js";
 import { BlockPalette, PaletteButton } from "./BlockPalette.js";
 import { describeInsertionPointDe, getBlockTextDe } from "./block-registry.js";
 import {
@@ -19,10 +19,12 @@ import {
   VariablesPanel,
   XRayPanel,
 } from "./BlocksInspectorPanels.js";
-import { BlockTreeView, type MarkVisibility } from "./BlockTreeView.js";
+import { BlockPicture, BlockTreeView, type MarkVisibility } from "./BlockTreeView.js";
 import { BLOCKS_PRESETS } from "./examples.js";
+import { getPaletteItems } from "./palette-items.js";
 import { ReplaceProgramDialog } from "./ReplaceProgramDialog.js";
-import { useBlockEditor } from "./use-block-editor.js";
+import { useBlockDrag } from "./use-block-drag.js";
+import { useBlockEditor, type WrapperKind } from "./use-block-editor.js";
 import { runBlocksProgram } from "./vm.js";
 import { emitBlocksToJava, emitBlocksToPython } from "./xray.js";
 
@@ -80,9 +82,49 @@ function UnreadableProgramNotice({ detail }: { readonly detail: string }) {
   );
 }
 
+/** Asks what goes into the new bracket and which one it is. */
+function WrapCard({
+  count,
+  onWrap,
+  onCancel,
+}: {
+  readonly count: number;
+  readonly onWrap: (kind: WrapperKind) => void;
+  readonly onCancel: () => void;
+}) {
+  return (
+    <div
+      class="oide-blk-card"
+      role="group"
+      aria-label="Blöcke umschließen"
+      onKeyDown={(e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          onCancel();
+        }
+      }}
+    >
+      <span>
+        <strong>{count === 1 ? "1 Block markiert." : `${count} Blöcke markiert.`}</strong> Tippe auf
+        weitere, die mit hinein sollen.
+      </span>
+      <button type="button" class="oide-btn" onClick={() => onWrap("repeat")}>
+        In „Wiederhole“
+      </button>
+      <button type="button" class="oide-btn" onClick={() => onWrap("if_else")}>
+        In „Wenn“
+      </button>
+      <button type="button" class="oide-btn" onClick={onCancel}>
+        Abbrechen
+      </button>
+    </div>
+  );
+}
+
 /**
- * Kl. 6 touch-friendly blocks workspace: tap an insertion mark, tap a building block. This shell
- * only connects editing (`use-block-editor.ts`), tree, palette and the views next to them.
+ * Kl. 6 touch-friendly blocks workspace: tap an insertion mark, tap a building block; or drag
+ * blocks by their grip, or use the keyboard. This shell only connects editing
+ * (`use-block-editor.ts`), dragging, tree, palette and the views next to them.
  */
 export function BlocksWorkspaceView({
   source,
@@ -99,8 +141,23 @@ export function BlocksWorkspaceView({
     null,
   );
   const leaveTimeTravel = useCallback(() => setScrubStep(null), []);
-  const editor = useBlockEditor({ source, readOnly, onChange, onInteract: leaveTimeTravel });
+  const openPalette = useCallback(() => setPaletteOpen(true), [setPaletteOpen]);
+  const editor = useBlockEditor({
+    source,
+    readOnly,
+    onChange,
+    onInteract: leaveTimeTravel,
+    onOpenPalette: openPalette,
+  });
   const { opened, doc, canEdit, selectedBlock, revealBlock } = editor;
+  const { drag, pictureRef, startDrag } = useBlockDrag({
+    paneRef: editor.paneRef,
+    source,
+    isEnabled: canEdit,
+    onDrop: editor.dropBlock,
+  });
+  const isOverBin = drag === null ? null : drag.target?.kind === "bin";
+  const paletteItems = useMemo(() => getPaletteItems(doc.mode), [doc.mode]);
 
   const fullRun = useMemo(() => runBlocksProgram(doc), [doc]);
   const stepCount = fullRun.trace.length;
@@ -188,11 +245,18 @@ export function BlocksWorkspaceView({
   }, [focusTabRequest, onSecondarySlotChange, secondaryTabs]);
   useEffect(() => () => onSecondarySlotChange?.(null), [onSecondarySlotChange]);
 
+  const paletteToggleDe = paletteOpen ? "Bausteine ausblenden" : "+ Bausteine einfügen";
   const markPlaceDe = describeInsertionPointDe(doc, editor.insertionPoint);
   const presetId = BLOCKS_PRESETS.find((p) => p.document.meta?.title === doc.meta?.title)?.id ?? "";
   const isSplitSlot = onSecondarySlotChange !== undefined;
   const editorPane = (
-    <div ref={editor.paneRef} class="oide-workspace-pane oide-blk-editor" data-standalone={!isSplitSlot}>
+    <div
+      ref={editor.paneRef}
+      class="oide-workspace-pane oide-blk-editor"
+      data-standalone={!isSplitSlot}
+      data-dragging={drag !== null}
+      onFocusOut={editor.endTyping}
+    >
       <div role="toolbar" aria-label="Blöcke-Steuerung" class="oide-toolbar oide-toolbar--bar">
         <button
           type="button"
@@ -231,42 +295,51 @@ export function BlocksWorkspaceView({
             </option>
           ))}
         </select>
+        {canEdit ? (
+          <HistoryButtons
+            canUndo={editor.canUndo}
+            canRedo={editor.canRedo}
+            onTravel={(direction) => editor.travelHistory(direction, false)}
+          />
+        ) : null}
         <span class="oide-toolbar-meta">
           {doc.mode === "turtle" ? "Turtle" : "GridWorld"} · {fullRun.stepsExecuted} Schritte
         </span>
       </div>
 
       {canEdit ? (
-        <>
-          <div class="oide-blk-toolrow">
-            <button
-              type="button"
-              class="oide-btn"
-              aria-expanded={paletteOpen}
-              aria-controls={PALETTE_ID}
-              onClick={() => setPaletteOpen((prev) => !prev)}
-            >
-              {paletteOpen ? "Bausteine ausblenden" : "+ Bausteine einfügen"}
-            </button>
-            <BlockActionBar
-              selectedTextDe={selectedBlock === null ? null : getBlockTextDe(selectedBlock)}
-              isEnabled={editor.canApplyAction}
-              onAction={(action) =>
-                selectedBlock !== null && editor.applyAction(action, selectedBlock.id)
-              }
-            />
-            {!paletteOpen && editor.recentItems.length > 0 ? (
-              <div class="oide-blk-recent" role="group" aria-label="Zuletzt benutzte Bausteine">
-                {editor.recentItems.map((item) => (
-                  <PaletteButton key={item.labelDe} item={item} onInsert={editor.insertItem} />
-                ))}
-              </div>
-            ) : null}
-          </div>
-          {paletteOpen ? (
-            <BlockPalette id={PALETTE_ID} mode={doc.mode} onInsert={editor.insertItem} />
+        <div class="oide-blk-toolrow">
+          <button
+            type="button"
+            class="oide-btn"
+            aria-expanded={paletteOpen}
+            aria-controls={PALETTE_ID}
+            aria-label={paletteToggleDe}
+            onClick={() => setPaletteOpen((prev) => !prev)}
+          >
+            <span class="oide-blk-plus" aria-hidden="true" />
+            <span class="oide-blk-toggle-text">{paletteToggleDe}</span>
+          </button>
+          <BlockActionBar
+            selectedTextDe={selectedBlock === null ? null : getBlockTextDe(selectedBlock)}
+            isEnabled={editor.canApplyAction}
+            pressedActions={[
+              ...(selectedBlock?.disabled === true ? (["pause"] as const) : []),
+              ...(editor.wrapIds.length > 0 ? (["wrap"] as const) : []),
+            ]}
+            isOverBin={isOverBin}
+            onAction={(action) =>
+              selectedBlock !== null && editor.applyAction(action, selectedBlock.id)
+            }
+          />
+          {!paletteOpen && editor.recentItems.length > 0 ? (
+            <div class="oide-blk-recent" role="group" aria-label="Zuletzt benutzte Bausteine">
+              {editor.recentItems.map((item) => (
+                <PaletteButton key={item.labelDe} item={item} onInsert={editor.insertItem} />
+              ))}
+            </div>
           ) : null}
-        </>
+        </div>
       ) : null}
       {editor.notice !== null ? (
         <p role="alert" class="oide-blk-notice oide-card oide-card--warning">
@@ -280,36 +353,85 @@ export function BlocksWorkspaceView({
       {opened.status === "unreadable" ? (
         <UnreadableProgramNotice detail={opened.detail} />
       ) : (
-        <div class="oide-blk-viewport">
-          <BlockTreeView
-            doc={doc}
-            readOnly={!canEdit}
-            selectedBlockId={selectedBlock?.id ?? null}
-            activeBlockId={activeBlockId}
-            insertionPoint={editor.insertionPoint}
-            onSelectBlock={editor.selectBlock}
-            onSelectInsertionPoint={editor.selectInsertionPoint}
-            onMarkVisibilityChange={setMarkVisibility}
-            onUpdateBlock={editor.replaceBlock}
-            {...(canEdit ? { onBlockKeyDown: editor.handleBlockKeyDown } : {})}
-          />
-          {canEdit && markVisibility !== "visible" ? (
-            <button
-              type="button"
-              class="oide-btn oide-blk-mark-hint"
-              data-side={markVisibility}
-              aria-label={`Einfügestelle zeigen: ${markPlaceDe}`}
-              onClick={editor.revealInsertionPoint}
-            >
-              <span class="oide-blk-plus" aria-hidden="true" />
-              <span>
-                {markVisibility === "above" ? "↑ " : markVisibility === "below" ? "↓ " : ""}
-                Einfügen {markPlaceDe}
-              </span>
-            </button>
+        <div class="oide-blk-body">
+          {canEdit && paletteOpen ? (
+            <BlockPalette
+              id={PALETTE_ID}
+              items={paletteItems}
+              onInsert={editor.insertItem}
+              onLeave={editor.leavePalette}
+              isOverBin={isOverBin}
+            />
           ) : null}
+          <div class="oide-blk-viewport">
+            <BlockTreeView
+              doc={doc}
+              readOnly={!canEdit}
+              selectedBlockId={selectedBlock?.id ?? null}
+              activeBlockId={activeBlockId}
+              insertionPoint={editor.insertionPoint}
+              markedBlockIds={editor.wrapIds}
+              onSelectBlock={editor.selectBlock}
+              onSelectInsertionPoint={editor.selectInsertionPoint}
+              onMarkVisibilityChange={setMarkVisibility}
+              onUpdateBlock={editor.replaceBlock}
+              {...(canEdit
+                ? {
+                    onBlockKeyDown: editor.handleBlockKeyDown,
+                    onInsertionKeyDown: editor.handleInsertionKeyDown,
+                    onGripPointerDown: startDrag,
+                  }
+                : {})}
+              {...(drag !== null
+                ? {
+                    draggedBlockId: drag.blockId,
+                    dropPoint: drag.target?.kind === "place" ? drag.target.point : null,
+                  }
+                : {})}
+            />
+            {editor.wrapIds.length > 0 ? (
+              <WrapCard
+                count={editor.wrapIds.length}
+                onWrap={editor.wrapBlocks}
+                onCancel={editor.cancelWrap}
+              />
+            ) : editor.deletedTextDe !== null && editor.canUndo ? (
+              <div class="oide-blk-card">
+                <span>{editor.deletedTextDe}</span>
+                <button
+                  type="button"
+                  class="oide-btn"
+                  onClick={() => editor.travelHistory("undo", true)}
+                >
+                  Rückgängig
+                </button>
+              </div>
+            ) : null}
+            {canEdit && drag === null && markVisibility !== "visible" ? (
+              <button
+                type="button"
+                class="oide-btn oide-blk-mark-hint"
+                data-side={markVisibility}
+                aria-label={`Einfügestelle zeigen: ${markPlaceDe}`}
+                onClick={editor.revealInsertionPoint}
+              >
+                <span class="oide-blk-plus" aria-hidden="true" />
+                <span>
+                  {markVisibility === "above" ? "↑ " : markVisibility === "below" ? "↓ " : ""}
+                  Einfügen {markPlaceDe}
+                </span>
+              </button>
+            ) : null}
+          </div>
         </div>
       )}
+      {drag !== null ? (
+        <div class="oide-blk-drag-layer" aria-hidden="true">
+          <div ref={pictureRef}>
+            <BlockPicture doc={doc} blockId={drag.blockId} />
+          </div>
+        </div>
+      ) : null}
       {editor.pendingTemplate !== null ? (
         <ReplaceProgramDialog
           templateLabelDe={editor.pendingTemplate.labelDe}

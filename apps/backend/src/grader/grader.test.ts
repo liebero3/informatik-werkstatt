@@ -294,6 +294,28 @@ print("HEXAGON_OK")
     expect(res.failedTests).toBe(0);
   });
 
+  it("Blocks AST-VM: skips paused blocks, so a paused solution does not count", async () => {
+    const { document } = getBlocksPreset("hexagon");
+    const paused = {
+      ...document,
+      fibers: document.fibers.map((fiber) => ({
+        ...fiber,
+        blocks: fiber.blocks.map((block) =>
+          block.kind === "repeat" ? { ...block, disabled: true } : block,
+        ),
+      })),
+    };
+    const res = await grader.grade({
+      engine: "blocks",
+      document: JSON.stringify(paused),
+      turtleAssertions: { exactSegments: 6 },
+      expectedStdout: "Sechseck fertig!",
+    });
+    expect(res.ok).toBe(true);
+    expect(res.passed).toBe(false);
+    expect(res.failedTests).toBe(1);
+  });
+
   it("Automata: passes equivalent DFA, returns shortest counterexample for wrong DFA, and redacts hidden word tests", async () => {
     const preset = getAutomataPreset("even-ones-dfa");
 

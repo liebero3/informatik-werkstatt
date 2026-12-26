@@ -6,12 +6,14 @@ import type {
   ExprNode,
   SensorKind,
 } from "./ast.js";
+import { getBlockTextDe } from "./block-registry.js";
 import {
   analyzePythonScope,
   assignedVariables,
   isForeignBlock,
   type PythonScope,
 } from "./python-scope.js";
+import { getBlockBranches } from "./selection.js";
 import { BLOCKS_TURTLE_START, DEFAULT_GRID_MAP } from "./vm.js";
 
 /**
@@ -175,6 +177,24 @@ function sanitizeSingleLineComment(raw: string): string {
   return raw.replace(/[\r\n\u2028\u2029\u0000-\u001f\u007f]+/g, " ").trim();
 }
 
+/** A paused block and everything inside it, one comment text per line. */
+function describeDisabledBlock(
+  block: BlockNode,
+  indent = "",
+): readonly { readonly comment: string; readonly blockId: string }[] {
+  // Doubled, because Java reads `\u000a` as a line break even in a comment.
+  const text = sanitizeSingleLineComment(getBlockTextDe(block)).replaceAll("\\", "\\\\");
+  return [
+    { comment: indent === "" ? `(deaktiviert) ${text}` : `${indent}${text}`, blockId: block.id },
+    ...getBlockBranches(block).flatMap(({ branch, blocks }) => [
+      ...(branch === "elseBody" && blocks.length > 0
+        ? [{ comment: `${indent}Sonst`, blockId: block.id }]
+        : []),
+      ...blocks.flatMap((child) => describeDisabledBlock(child, `${indent}    `)),
+    ]),
+  ];
+}
+
 function escapeQuotedString(raw: string): string {
   return raw
     .replaceAll("\\", "\\\\")
@@ -250,6 +270,7 @@ const PYTHON_RESERVED_NAMES: Readonly<Record<BlockProgramDocument["mode"], reado
 /** True if the program picks a pen width itself before anything could be drawn. */
 function startsWithPenWidth(fibers: readonly BlockFiber[]): boolean {
   for (const block of fibers[0]?.blocks ?? []) {
+    if (block.disabled === true) continue;
     if (block.kind === "turtle_width") return block.width.kind === "number" && block.width.value > 0;
     if (block.kind !== "turtle_color" && block.kind !== "turtle_pen") return false;
   }
@@ -276,6 +297,7 @@ function startsWithPenWidth(fibers: readonly BlockFiber[]): boolean {
  * - A broadcast calls the functions of all receivers in order; without receivers it does nothing.
  *   Functions declare the variables they change as `global`.
  * - Blocks that belong to the other stage do nothing.
+ * - Paused blocks (`disabled`) become comments, together with everything inside them.
  *
  * Deliberately different, because matching them would need code no teacher would write:
  * - Number format: Blocks prints `2` and `3.333`, Python `2.0` and `3.3333333333333335`.
@@ -407,11 +429,13 @@ export function emitBlocksToPython(doc: BlockProgramDocument): XRayEmissionResul
 
   const emitBlocks = (blocks: readonly BlockNode[], indent: number): void => {
     const pad = "    ".repeat(indent);
-    if (blocks.length === 0) {
-      pushLine(`${pad}pass`);
-      return;
-    }
     for (const block of blocks) {
+      if (block.disabled === true) {
+        for (const { comment, blockId } of describeDisabledBlock(block)) {
+          pushLine(`${pad}# ${comment}`, blockId);
+        }
+        continue;
+      }
       if (isForeignBlock(block, doc.mode)) {
         const note =
           doc.mode === "turtle"
@@ -509,6 +533,9 @@ export function emitBlocksToPython(doc: BlockProgramDocument): XRayEmissionResul
           pushLine(`${pad}bot.mark()`, block.id);
           break;
       }
+    }
+    if (blocks.every((block) => block.disabled === true)) {
+      pushLine(`${pad}pass`);
     }
   };
 
@@ -655,6 +682,12 @@ export function emitBlocksToJava(doc: BlockProgramDocument): XRayEmissionResult 
   ): void => {
     const pad = "    ".repeat(indent);
     for (const block of blocks) {
+      if (block.disabled === true) {
+        for (const { comment, blockId } of describeDisabledBlock(block)) {
+          pushLine(`${pad}// ${comment}`, blockId);
+        }
+        continue;
+      }
       switch (block.kind) {
         case "repeat": {
           loopCounter += 1;

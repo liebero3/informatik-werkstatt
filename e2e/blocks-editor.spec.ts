@@ -8,34 +8,20 @@ import {
   trackPageErrors,
   waitForLayoutSettle,
 } from "./helpers.js";
+import {
+  blockButton,
+  loadTemplate,
+  openBlocks,
+  openCourseBlocksTask,
+  paletteButton,
+  program,
+  readStructure,
+  replaceBlocksFile,
+  replaceDialog,
+  seamAfter,
+  templateSelect,
+} from "./blocks-helpers.js";
 import { createDefaultBlocksSource } from "../packages/edu-modules/src/blocks/examples.js";
-
-async function openBlocks(page: Page, viewport: { width: number; height: number }): Promise<void> {
-  await page.setViewportSize({ width: viewport.width, height: viewport.height });
-  await page.goto("/app/werkstatt/blocks", { waitUntil: "domcontentloaded" });
-  await expect(program(page)).toBeVisible();
-}
-
-const program = (page: Page): Locator => page.getByRole("group", { name: "Blockprogramm" });
-
-const blockButton = (page: Page, name: string): Locator =>
-  program(page).getByRole("button", { name, exact: true });
-
-const seamAfter = (page: Page, name: string): Locator =>
-  program(page).getByRole("button", { name: `Hier einfügen: nach „${name}“`, exact: true });
-
-const paletteButton = (page: Page, name: string): Locator =>
-  page.locator("#oide-blocks-palette-drawer").getByRole("button", { name, exact: true });
-
-const templateSelect = (page: Page): Locator => page.getByLabel("Block-Vorlage auswählen");
-
-const replaceDialog = (page: Page): Locator =>
-  page.getByRole("alertdialog", { name: "Dein Programm durch die Vorlage ersetzen?" });
-
-async function loadTemplate(page: Page, id: string): Promise<void> {
-  await templateSelect(page).selectOption(id);
-  await replaceDialog(page).getByRole("button", { name: "Programm ersetzen" }).click();
-}
 
 const activeMark = (page: Page): Locator => program(page).locator(".oide-blk-seam[data-active=true]");
 
@@ -77,64 +63,6 @@ const TWO_SCRIPTS = JSON.stringify({
     },
   ],
 });
-
-/** Serves `content` as the pupil's file of the course task and records every attempt to save. */
-async function replaceBlocksFile(
-  page: Page,
-  content: string,
-  { frozen }: { readonly frozen?: boolean } = {},
-): Promise<{ readonly writes: readonly string[]; readonly replacements: number }> {
-  const file = { writes: [] as string[], replacements: 0 };
-  await page.route("**/api/v2/**", async (route) => {
-    const request = route.request();
-    if (request.method() === "PUT" && request.url().includes("/files/")) {
-      file.writes.push(request.url());
-    }
-    const response = await route.fetch();
-    const body = await response.text();
-    if (!body.includes('"blocks.json"')) {
-      await route.fulfill({ response, body });
-      return;
-    }
-    const json = JSON.parse(body, (key, value: unknown) => {
-      if (key === "frozen" && frozen !== undefined) {
-        return frozen;
-      }
-      if (typeof value === "object" && value !== null && "content" in value && "path" in value) {
-        file.replacements += 1;
-        return { ...value, content };
-      }
-      return value;
-    }) as unknown;
-    await route.fulfill({ response, json });
-  });
-  return file;
-}
-
-async function openCourseBlocksTask(page: Page): Promise<void> {
-  const courses = page.locator('section[aria-label="Meine Kurse und Aufgaben"]');
-  await courses.getByRole("button", { name: /Kl\. 6/ }).first().click();
-  await courses
-    .getByRole("button", { name: /^(Öffnen|Weiterarbeiten)$/i })
-    .first()
-    .click();
-}
-
-/** Reads the nesting from the page: `Wiederhole 4 mal(…)`, both parts of a condition with `|`. */
-function readStructure(page: Page): Promise<string> {
-  return program(page).evaluate((root) => {
-    const read = (list: Element): string =>
-      [...list.children]
-        .filter((child) => child.matches("[data-block-id]"))
-        .map((block) => {
-          const name = block.querySelector(".oide-blk-name")?.getAttribute("aria-label") ?? "?";
-          const bodies = [...block.children].filter((c) => c.matches(".oide-blk-mouth"));
-          return bodies.length === 0 ? name : `${name}(${bodies.map(read).join(" | ")})`;
-        })
-        .join(", ");
-    return [...root.querySelectorAll("section")].map(read).join(" / ");
-  });
-}
 
 test.describe("Blocks puzzle editor (#148)", () => {
   test.describe("by tapping", () => {

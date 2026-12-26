@@ -3,7 +3,9 @@ import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BlockProgramDocument } from "./ast.js";
 import { BlockTreeView, type BlockTreeViewProps } from "./BlockTreeView.js";
+import { BlockPalette } from "./BlockPalette.js";
 import { getBlocksPreset } from "./examples.js";
+import { getPaletteItems } from "./palette-items.js";
 
 /** The few DOM parts Preact needs to draw and update a tree; there is no DOM library in this repo. */
 class FakeNode {
@@ -95,6 +97,29 @@ describe("BlockTreeView", () => {
     expect(folds).toHaveLength(2);
   });
 
+  it("shows a paused block as paused, for eyes and screen readers", () => {
+    const [loop, ...others] = maze.fibers[0]!.blocks;
+    const doc = {
+      ...maze,
+      fibers: [{ ...maze.fibers[0]!, blocks: [{ ...loop!, disabled: true }, ...others] }],
+    };
+    const nodes = draw({ doc, onSelectBlock: () => {} });
+    expect(nodes.filter((node) => node.data === "Pausiert")).toHaveLength(1);
+    const labels = nodes.flatMap((node) => node.attributes.get("aria-label") ?? []);
+    expect(labels.filter((label) => label.endsWith(", pausiert"))).toEqual([
+      "Solange nicht am Ziel?, pausiert",
+    ]);
+  });
+
+  it("has grips only where blocks can be dragged", () => {
+    const grips = (props: Partial<BlockTreeViewProps>) =>
+      draw({ doc: maze, onSelectBlock: () => {}, ...props }).filter(
+        (node) => node.attributes.get("class") === "oide-blk-grip",
+      ).length;
+    expect(grips({})).toBe(0);
+    expect(grips({ onGripPointerDown: () => {} })).toBe(9);
+  });
+
   it("watches the insertion mark as soon as a frozen program is unlocked, and no longer after", async () => {
     const observed: unknown[] = [];
     let running = 0;
@@ -132,5 +157,27 @@ describe("BlockTreeView", () => {
     expect(observed).toEqual([root.querySelector()]);
     await show(true);
     expect(running).toBe(0);
+  });
+});
+
+describe("BlockPalette", () => {
+  beforeEach(() => {
+    vi.stubGlobal("document", {
+      createElementNS: (_namespace: string, name: string) => new FakeNode(name),
+      createTextNode: (data: string) => new FakeNode("#text", data),
+    });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("sorts blocks into categories only if there are more than eight", () => {
+    const buttonsFor = (count: number) => {
+      const root = new FakeNode("root");
+      const items = getPaletteItems("turtle").slice(0, count);
+      const props = { id: "p", items, onInsert: () => {}, onLeave: () => {}, isOverBin: null };
+      render(h(BlockPalette, props) as ComponentChild, root as unknown as Element);
+      return root.descendants.filter((node) => node.localName === "button").length;
+    };
+    expect(buttonsFor(8)).toBe(8);
+    expect(buttonsFor(9)).toBe(9 + 5);
   });
 });

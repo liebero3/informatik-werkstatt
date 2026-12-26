@@ -261,6 +261,34 @@ export function getMoveTarget(
     : getNextInsertionPoint(doc, edge, direction === "up" ? "previous" : "next");
 }
 
+/**
+ * Neighbouring blocks from one block to another, in screen order. If they are not in the same
+ * list, the range covers the brackets around them that are. Empty if the scripts differ.
+ */
+export function getBlockRange(
+  doc: BlockProgramDocument,
+  fromId: string,
+  toId: string,
+): readonly string[] {
+  const listsAround = (blockId: string): readonly InsertionPoint[] =>
+    [...(findBlockPath(doc, blockId)?.ancestors ?? []), { blockId }].flatMap(
+      (step) => getPointBefore(doc, step.blockId) ?? [],
+    );
+  const to = listsAround(toId);
+  const shared = listsAround(fromId)
+    .map((from, depth) => ({ from, to: to[depth] }))
+    .findLast(
+      (step): step is { from: InsertionPoint; to: InsertionPoint } =>
+        step.to !== undefined &&
+        isSameInsertionPoint({ ...step.from, index: 0 }, { ...step.to, index: 0 }),
+    );
+  if (shared === undefined) {
+    return [];
+  }
+  const [first, last] = [shared.from.index, shared.to.index].sort((a, b) => a - b);
+  return (getBlocksAt(doc, shared.from) ?? []).slice(first, last! + 1).map(({ id }) => id);
+}
+
 /** All block ids from top to bottom as seen on screen. */
 export function flattenBlockIds(doc: BlockProgramDocument): readonly string[] {
   const ids: string[] = [];

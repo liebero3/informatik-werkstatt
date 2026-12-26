@@ -1,13 +1,31 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { BlockNode, BlockProgramDocument, BlockProgramMode } from "./ast.js";
 import type { BlockAction } from "./BlockActionBar.js";
 import { describeInsertionPointDe, getBlockTextDe } from "./block-registry.js";
-import { duplicateBlock, insertAt, moveBlock, removeById, updateBlock } from "./operations.js";
-import type { PaletteItem } from "./palette-items.js";
+import type { DropTarget } from "./drag-controller.js";
+import {
+  countSteps,
+  EMPTY_HISTORY,
+  endStep,
+  recordStep,
+  travel,
+  type HistoryDirection,
+} from "./history.js";
+import {
+  duplicateBlock,
+  insertAt,
+  moveBlock,
+  removeById,
+  toggleDisabled,
+  updateBlock,
+  wrapRange,
+} from "./operations.js";
+import { getPaletteItems, type PaletteItem } from "./palette-items.js";
 import { openBlockProgram, prepareBlockEdit } from "./program-source.js";
 import {
   findBlockPath,
   flattenBlockIds,
+  getBlockRange,
   getBlocksAt,
   getFiberEndPoint,
   getMoveTarget,
@@ -19,6 +37,11 @@ import {
 } from "./selection.js";
 
 const ACTIVE_SEAM = ".oide-blk-seam[data-active=true]";
+const FIRST_PALETTE_ITEM = ".oide-blk-palette .oide-blocks-palette-btn";
+const FIRST_WRAP_BUTTON = ".oide-blk-card button";
+
+/** Brackets that can be put around existing blocks. */
+export type WrapperKind = "repeat" | "if_else";
 
 export interface BlockTemplate {
   readonly labelDe: string;
@@ -28,6 +51,32 @@ export interface BlockTemplate {
 function rowSelector(blockId: string): string {
   return `[data-block-id="${CSS.escape(blockId)}"] > .oide-blk-row`;
 }
+
+function nameSelector(blockId: string): string {
+  return `${rowSelector(blockId)} .oide-blk-name`;
+}
+
+function getHistoryShortcut(event: KeyboardEvent): HistoryDirection | null {
+  if (event.defaultPrevented || event.altKey || !(event.ctrlKey || event.metaKey)) {
+    return null;
+  }
+  switch (event.key.toLowerCase()) {
+    case "z":
+      return event.shiftKey ? "redo" : "undo";
+    case "y":
+      return event.ctrlKey ? "redo" : null;
+    default:
+      return null;
+  }
+}
+
+/** Blocks being chosen for a new bracket: everything from the first to the last tapped one. */
+interface WrapChoice {
+  readonly fromId: string;
+  readonly toId: string;
+}
+
+const countBlocksDe = (count: number): string => `${count} ${count === 1 ? "Block" : "Blöcke"}`;
 
 /** Turtle and GridWorld have different blocks, so the list only counts in the mode it is from. */
 interface RecentItems {
@@ -41,21 +90,35 @@ export interface UseBlockEditorOptions {
   readonly onChange: ((nextSource: string) => void) | undefined;
   /** Called whenever the user turns to the program itself (edit or selection). */
   readonly onInteract: () => void;
+  /** The keyboard asks for the palette, which may be closed. */
+  readonly onOpenPalette: () => void;
 }
 
 /**
  * Editing state of the workspace: selected block, insertion mark and every change to the file.
  * The document itself stays in `source`; all edits go through `commit`.
  */
-export function useBlockEditor({ source, readOnly, onChange, onInteract }: UseBlockEditorOptions) {
+export function useBlockEditor({
+  source,
+  readOnly,
+  onChange,
+  onInteract,
+  onOpenPalette,
+}: UseBlockEditorOptions) {
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
   const [mark, setMark] = useState<InsertionPoint | null>(null);
   const [recent, setRecent] = useState<RecentItems>({ mode: "turtle", items: [] });
   const [notice, setNotice] = useState<string | null>(null);
   const [pendingTemplate, setPendingTemplate] = useState<BlockTemplate | null>(null);
   const [announcement, setAnnouncement] = useState("");
+  const [history, setHistory] = useState(EMPTY_HISTORY);
+  const [wrapChoice, setWrapChoice] = useState<WrapChoice | null>(null);
+  /** Names what was just deleted, as long as nothing else has happened since. */
+  const [deletedTextDe, setDeletedTextDe] = useState<string | null>(null);
   const paneRef = useRef<HTMLDivElement | null>(null);
   const pendingFocusRef = useRef<string | null>(null);
+  /** The keyboard went from the program to the palette and wants to go back after inserting. */
+  const returnsToProgramRef = useRef(false);
 
   const opened = useMemo(() => openBlockProgram(source), [source]);
   const { doc } = opened;
@@ -67,6 +130,12 @@ export function useBlockEditor({ source, readOnly, onChange, onInteract }: UseBl
       mark !== null && isValidInsertionPoint(doc, mark) ? mark : getFiberEndPoint(doc.fibers[0]!),
     [doc, mark],
   );
+  const wrapIds = useMemo(
+    () =>
+      wrapChoice === null || readOnly ? [] : getBlockRange(doc, wrapChoice.fromId, wrapChoice.toId),
+    [doc, readOnly, wrapChoice],
+  );
+  const isWrapping = wrapIds.length > 0;
 
   /** Scrolls once the pending render is on screen; the last selector matters most. */
   const scrollIntoView = useCallback((...selectors: readonly string[]) => {
@@ -99,9 +168,20 @@ export function useBlockEditor({ source, readOnly, onChange, onInteract }: UseBl
     [applyPendingFocus],
   );
 
-  /** The only way to change the file. Returns false when nothing was saved. */
+  /** Hints about the previous step end with the next one. */
+  const clearHints = useCallback(() => {
+    setWrapChoice(null);
+    setDeletedTextDe(null);
+  }, []);
+
+  const startInteraction = useCallback(() => {
+    onInteract();
+    clearHints();
+  }, [clearHints, onInteract]);
+
+  /** The only way to change the file, apart from undo. Returns false when nothing was saved. */
   const commit = useCallback(
-    (nextDoc: BlockProgramDocument): boolean => {
+    (nextDoc: BlockProgramDocument, mergeKey: string | null = null): boolean => {
       if (readOnly) {
         return false;
       }
@@ -110,35 +190,60 @@ export function useBlockEditor({ source, readOnly, onChange, onInteract }: UseBl
       if (result.status !== "saved") {
         return false;
       }
-      onInteract();
+      startInteraction();
+      setHistory(recordStep(history, source, result.source, mergeKey));
       onChange?.(result.source);
       return true;
     },
-    [onChange, onInteract, opened, readOnly],
+    [history, onChange, opened, readOnly, source, startInteraction],
   );
 
   const selectIn = useCallback(
     (targetDoc: BlockProgramDocument, blockId: string, point?: InsertionPoint) => {
-      onInteract();
+      startInteraction();
       setSelectedBlockId(blockId);
       setMark(point ?? getPointBelow(targetDoc, blockId));
     },
-    [onInteract],
+    [startInteraction],
+  );
+
+  /** Extends the blocks for a new bracket up to `toId`. */
+  const extendWrap = useCallback(
+    (fromId: string, toId: string) => {
+      const count = getBlockRange(doc, fromId, toId).length;
+      if (count === 0) {
+        setAnnouncement("Nur Blöcke aus demselben Skript lassen sich zusammen umschließen.");
+        return;
+      }
+      setDeletedTextDe(null);
+      setSelectedBlockId(fromId);
+      setWrapChoice({ fromId, toId });
+      setAnnouncement(`${countBlocksDe(count)} zum Umschließen markiert.`);
+      scrollIntoView(rowSelector(toId));
+    },
+    [doc, scrollIntoView],
   );
 
   const selectBlock = useCallback(
-    (blockId: string, below?: InsertionPoint) => selectIn(doc, blockId, below),
-    [doc, selectIn],
+    (blockId: string, below?: InsertionPoint) => {
+      if (isWrapping && wrapChoice !== null) {
+        extendWrap(wrapChoice.fromId, blockId);
+      } else {
+        selectIn(doc, blockId, below);
+      }
+    },
+    [doc, extendWrap, isWrapping, selectIn, wrapChoice],
   );
 
   /** Placing the mark ends the selection: the bin must never hit a block out of sight. */
   const selectInsertionPoint = useCallback(
     (point: InsertionPoint) => {
+      clearHints();
       setSelectedBlockId(null);
       setMark(point);
       requestFocus(`${ACTIVE_SEAM} button`); // "+ Sonst" disappears when it is used
     },
-    [requestFocus],
+    [clearHints, requestFocus],
   );
 
   const revealInsertionPoint = useCallback(() => {
@@ -170,16 +275,37 @@ export function useBlockEditor({ source, readOnly, onChange, onInteract }: UseBl
       }
       setAnnouncement(`${item.labelDe} eingefügt ${describeInsertionPointDe(doc, insertionPoint)}.`);
       scrollIntoView(ACTIVE_SEAM, rowSelector(inserted.id));
+      if (returnsToProgramRef.current) {
+        returnsToProgramRef.current = false;
+        requestFocus(nameSelector(inserted.id));
+      }
     },
-    [commit, doc, insertionPoint, recentItems, scrollIntoView, selectIn],
+    [commit, doc, insertionPoint, recentItems, requestFocus, scrollIntoView, selectIn],
   );
+
+  const openPalette = useCallback(() => {
+    returnsToProgramRef.current = true;
+    onOpenPalette();
+    requestFocus(FIRST_PALETTE_ITEM);
+  }, [onOpenPalette, requestFocus]);
+
+  const leavePalette = useCallback(() => {
+    returnsToProgramRef.current = false;
+    requestFocus(
+      selectedBlockId === null ? `${ACTIVE_SEAM} button` : nameSelector(selectedBlockId),
+    );
+  }, [requestFocus, selectedBlockId]);
 
   const replaceBlock = useCallback(
     (block: BlockNode) => {
-      commit(updateBlock(doc, block.id, () => block));
+      const isTyping = document.activeElement?.matches("input") === true;
+      commit(updateBlock(doc, block.id, () => block), isTyping ? block.id : null);
     },
     [commit, doc],
   );
+
+  /** Called when the focus moves: leaving a field completes the step typed there. */
+  const endTyping = useCallback(() => setHistory(endStep), []);
 
   const replaceProgram = useCallback(
     (template: BlockTemplate) => {
@@ -208,12 +334,17 @@ export function useBlockEditor({ source, readOnly, onChange, onInteract }: UseBl
 
   const deleteBlock = useCallback(
     (block: BlockNode) => {
-      if (commit(removeById(doc, block.id))) {
+      const nextDoc = removeById(doc, block.id);
+      if (commit(nextDoc)) {
         // Nothing stays selected, so a second tap on the bin cannot delete the next block too.
         setSelectedBlockId(null);
         setMark(getPointBefore(doc, block.id));
         requestFocus(`${ACTIVE_SEAM} button`);
-        setAnnouncement(`${getBlockTextDe(block)} gelöscht.`);
+        const inside = flattenBlockIds(doc).length - flattenBlockIds(nextDoc).length - 1;
+        const contentDe = inside > 0 ? ` samt Inhalt (${countBlocksDe(inside)})` : "";
+        const textDe = `„${getBlockTextDe(block)}“${contentDe} gelöscht.`;
+        setDeletedTextDe(textDe);
+        setAnnouncement(textDe);
         scrollIntoView(ACTIVE_SEAM);
       }
     },
@@ -234,17 +365,13 @@ export function useBlockEditor({ source, readOnly, onChange, onInteract }: UseBl
     [commit, doc, scrollIntoView, selectIn],
   );
 
-  const stepBlock = useCallback(
-    (block: BlockNode, direction: "up" | "down", keepFocusOnBlock: boolean) => {
-      const target = getMoveTarget(doc, block.id, direction);
-      if (target === null) {
-        return;
-      }
+  const moveTo = useCallback(
+    (block: BlockNode, target: InsertionPoint, keepFocusOnBlock: boolean) => {
       const nextDoc = moveBlock(doc, block.id, target);
       if (commit(nextDoc)) {
         selectIn(nextDoc, block.id);
         if (keepFocusOnBlock) {
-          requestFocus(`${rowSelector(block.id)} .oide-blk-name`);
+          requestFocus(nameSelector(block.id));
         }
         setAnnouncement(
           `${getBlockTextDe(block)} verschoben ${describeInsertionPointDe(doc, target)}.`,
@@ -255,6 +382,143 @@ export function useBlockEditor({ source, readOnly, onChange, onInteract }: UseBl
     [commit, doc, requestFocus, scrollIntoView, selectIn],
   );
 
+  const dropBlock = useCallback(
+    (blockId: string, target: DropTarget) => {
+      const block = findBlockPath(doc, blockId)?.block;
+      if (block === undefined) {
+        return;
+      }
+      if (target.kind === "bin") {
+        deleteBlock(block);
+      } else {
+        moveTo(block, target.point, true);
+      }
+    },
+    [deleteBlock, doc, moveTo],
+  );
+
+  const pauseBlock = useCallback(
+    (block: BlockNode) => {
+      if (commit(toggleDisabled(doc, block.id))) {
+        setAnnouncement(
+          block.disabled === true
+            ? `${getBlockTextDe(block)} läuft wieder mit.`
+            : `${getBlockTextDe(block)} pausiert. Das Programm überspringt den Block.`,
+        );
+      }
+    },
+    [commit, doc],
+  );
+
+  /** Leaves the choice of blocks without a new bracket. */
+  const cancelWrap = useCallback(() => {
+    setWrapChoice(null);
+    if (wrapChoice !== null) {
+      requestFocus(nameSelector(wrapChoice.fromId));
+    }
+  }, [requestFocus, wrapChoice]);
+
+  const wrapBlocks = useCallback(
+    (kind: WrapperKind) => {
+      const wrapper = getPaletteItems(doc.mode).find((item) => item.block.kind === kind)?.block;
+      const point = wrapIds[0] === undefined ? null : getPointBefore(doc, wrapIds[0]);
+      if (wrapper === undefined || point === null) {
+        return;
+      }
+      const nextDoc = wrapRange(doc, wrapIds, wrapper);
+      const bracket = getBlocksAt(nextDoc, point)?.[point.index];
+      if (bracket !== undefined && commit(nextDoc)) {
+        selectIn(nextDoc, bracket.id);
+        requestFocus(nameSelector(bracket.id));
+        setAnnouncement(`${countBlocksDe(wrapIds.length)} umschlossen mit ${getBlockTextDe(bracket)}.`);
+        scrollIntoView(rowSelector(bracket.id));
+      }
+    },
+    [commit, doc, requestFocus, scrollIntoView, selectIn, wrapIds],
+  );
+
+  /**
+   * Goes one step back or forward and shows blocks that come back. With `focusProgram` the focus
+   * follows into the program, because the button that was used disappears.
+   */
+  const travelHistory = useCallback(
+    (direction: HistoryDirection, focusProgram: boolean) => {
+      const next = readOnly ? null : travel(history, source, direction);
+      if (next === null) {
+        return;
+      }
+      const pane = paneRef.current;
+      const focused = document.activeElement;
+      if (focused instanceof HTMLInputElement && pane?.contains(focused) === true) {
+        focused.blur(); // iPads keep the cursor in a field that would go on showing the old text
+      }
+      startInteraction();
+      setNotice(null);
+      setHistory(next);
+      onChange?.(next.present);
+
+      const nextDoc = openBlockProgram(next.present).doc;
+      const known = new Set(flattenBlockIds(doc));
+      const nextIds = flattenBlockIds(nextDoc);
+      const returned = nextIds.find((id) => !known.has(id));
+      if (returned !== undefined) {
+        selectIn(nextDoc, returned);
+        scrollIntoView(rowSelector(returned));
+      } else if (selectedBlockId !== null && !nextIds.includes(selectedBlockId)) {
+        setSelectedBlockId(null);
+        setMark(getPointBefore(doc, selectedBlockId));
+      }
+      if (focusProgram) {
+        const target =
+          returned ?? focused?.closest("[data-block-id]")?.getAttribute("data-block-id");
+        requestFocus(
+          target != null && nextIds.includes(target)
+            ? nameSelector(target)
+            : `${ACTIVE_SEAM} button`,
+        );
+      }
+      const stepsLeft = countSteps(next, next.present, direction);
+      setAnnouncement(
+        `${direction === "undo" ? "Rückgängig gemacht" : "Wiederholt"}, ${stepsLeft} weitere Schritte möglich.`,
+      );
+    },
+    [
+      doc,
+      history,
+      onChange,
+      readOnly,
+      requestFocus,
+      scrollIntoView,
+      selectIn,
+      selectedBlockId,
+      source,
+      startInteraction,
+    ],
+  );
+
+  // On the document, because the focus is nowhere after some taps and clicks.
+  const isDialogOpen = pendingTemplate !== null;
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const direction = getHistoryShortcut(event);
+      const target = event.target as Element;
+      const pane = paneRef.current;
+      if (
+        direction === null ||
+        isDialogOpen ||
+        (target !== document.body && pane?.contains(target) !== true) ||
+        target.matches("input") // fields undo what was typed in them
+      ) {
+        return;
+      }
+      event.preventDefault();
+      const isInProgram = target.closest(".oide-blk-tree, .oide-blk-card") !== null;
+      travelHistory(direction, isInProgram);
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [isDialogOpen, travelHistory]);
+
   const applyAction = useCallback(
     (action: BlockAction, blockId: string, keepFocusOnBlock = false) => {
       const block = findBlockPath(doc, blockId)?.block;
@@ -263,15 +527,21 @@ export function useBlockEditor({ source, readOnly, onChange, onInteract }: UseBl
       }
       switch (action) {
         case "up":
-        case "down":
-          return stepBlock(block, action, keepFocusOnBlock);
+        case "down": {
+          const target = getMoveTarget(doc, block.id, action);
+          return target === null ? undefined : moveTo(block, target, keepFocusOnBlock);
+        }
         case "duplicate":
           return copyBlock(block);
+        case "pause":
+          return pauseBlock(block);
+        case "wrap":
+          return isWrapping ? cancelWrap() : extendWrap(block.id, block.id);
         case "delete":
           return deleteBlock(block);
       }
     },
-    [copyBlock, deleteBlock, doc, stepBlock],
+    [cancelWrap, copyBlock, deleteBlock, doc, extendWrap, isWrapping, moveTo, pauseBlock],
   );
 
   const canApplyAction = (action: BlockAction): boolean =>
@@ -279,22 +549,71 @@ export function useBlockEditor({ source, readOnly, onChange, onInteract }: UseBl
     ((action !== "up" && action !== "down") ||
       getMoveTarget(doc, selectedBlock.id, action) !== null);
 
+  /** Editing keys on a block. Moving the focus with arrow keys works in `BlockTreeView`. */
   const handleBlockKeyDown = useCallback(
     (blockId: string, event: KeyboardEvent) => {
-      const action: BlockAction | null =
-        event.key === "Delete" || event.key === "Backspace"
-          ? "delete"
-          : event.altKey && event.key === "ArrowUp"
-            ? "up"
-            : event.altKey && event.key === "ArrowDown"
-              ? "down"
-              : null;
-      if (action !== null) {
+      const run = (effect: () => void) => {
         event.preventDefault();
-        applyAction(action, blockId, true);
+        effect();
+      };
+      const isArrow = event.key === "ArrowUp" || event.key === "ArrowDown";
+      const direction = event.key === "ArrowUp" ? "up" : "down";
+      if (event.ctrlKey || event.metaKey) {
+        return;
+      }
+      if (event.key === "Delete" || event.key === "Backspace") {
+        run(() => applyAction("delete", blockId, true));
+      } else if (event.altKey && isArrow) {
+        run(() => applyAction(direction, blockId, true));
+      } else if (event.shiftKey && isArrow) {
+        const { fromId, toId } =
+          isWrapping && wrapChoice !== null ? wrapChoice : { fromId: blockId, toId: blockId };
+        const point = getPointBefore(doc, toId);
+        const next =
+          point === null
+            ? undefined
+            : getBlocksAt(doc, point)?.[point.index + (direction === "up" ? -1 : 1)];
+        run(() => extendWrap(fromId, next?.id ?? toId));
+      } else if (event.key === "Escape" && isWrapping) {
+        run(cancelWrap);
+      } else if (event.key === "Enter" && isWrapping) {
+        run(() => requestFocus(FIRST_WRAP_BUTTON));
+      } else if (event.key === "+" || (event.key === "Enter" && blockId === selectedBlockId)) {
+        run(() => {
+          if (event.repeat) {
+            return; // a key held too long must not insert anything
+          }
+          if (blockId !== selectedBlockId) {
+            selectIn(doc, blockId);
+          }
+          openPalette();
+        });
       }
     },
-    [applyAction],
+    [
+      applyAction,
+      cancelWrap,
+      doc,
+      extendWrap,
+      isWrapping,
+      openPalette,
+      requestFocus,
+      selectIn,
+      selectedBlockId,
+      wrapChoice,
+    ],
+  );
+
+  /** Enter on an insertion point goes on to the palette; the space bar only places the mark. */
+  const handleInsertionKeyDown = useCallback(
+    (point: InsertionPoint, event: KeyboardEvent) => {
+      if (event.key === "Enter" || event.key === "+") {
+        event.preventDefault();
+        selectInsertionPoint(point);
+        openPalette();
+      }
+    },
+    [openPalette, selectInsertionPoint],
   );
 
   return {
@@ -320,5 +639,16 @@ export function useBlockEditor({ source, readOnly, onChange, onInteract }: UseBl
     applyAction,
     canApplyAction,
     handleBlockKeyDown,
+    handleInsertionKeyDown,
+    dropBlock,
+    leavePalette,
+    endTyping,
+    travelHistory,
+    canUndo: !readOnly && countSteps(history, source, "undo") > 0,
+    canRedo: !readOnly && countSteps(history, source, "redo") > 0,
+    deletedTextDe,
+    wrapIds,
+    wrapBlocks,
+    cancelWrap,
   };
 }

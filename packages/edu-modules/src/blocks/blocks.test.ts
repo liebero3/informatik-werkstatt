@@ -406,3 +406,66 @@ describe("Kl. 6 Blocks Multi-Fiber AST VM & X-Ray Emitter", () => {
     expect(sanitizeJavaIdentifier("!")).toBe("var_");
   });
 });
+
+describe("paused blocks (`disabled`)", () => {
+  const run = (blocks: readonly object[]) =>
+    runBlocksProgram(
+      parseBlockProgram({
+        schema: BLOCKS_SCHEMA_VERSION,
+        mode: "turtle",
+        fibers: [{ id: "main", trigger: "on_start", blocks }],
+      }),
+    );
+  const forward = (id: string, more: object = {}) => ({
+    id,
+    kind: "turtle_forward",
+    steps: { kind: "number", value: 10 },
+    ...more,
+  });
+  const loop = (body: readonly object[], more: object = {}) => ({
+    id: "loop",
+    kind: "while_do",
+    cond: { kind: "boolean", value: true },
+    body,
+    ...more,
+  });
+
+  it("are skipped with everything inside, exactly as if they were not there", () => {
+    const paused = { disabled: true };
+    const result = run([forward("a"), loop([forward("b")], paused), forward("c", paused), forward("d")]);
+    expect(result.trace.map((frame) => frame.blockId)).toEqual(["a", "d"]);
+    expect(result).toEqual(run([forward("a"), forward("d")]));
+    expect(run([forward("a", { disabled: false })]).stepsExecuted).toBe(1);
+  });
+
+  it("have to be marked with a truth value", () => {
+    const file = (disabled: unknown) => ({
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "turtle",
+      fibers: [{ id: "main", trigger: "on_start", blocks: [forward("a", { disabled })] }],
+    });
+    expect(validateBlockProgram(file(true)).valid).toBe(true);
+    expect(validateBlockProgram(file("ja")).issues).toEqual([
+      { path: "$.fibers[0].blocks[0].disabled", message: "'disabled' must be a boolean." },
+    ]);
+  });
+
+  it("become comments in Java that cannot turn into code", () => {
+    const say = { id: "s", kind: "say", text: { kind: "string", value: "a\\u000aint x;\nint y;" } };
+    const { code, lineToBlockId } = emitBlocksToJava(
+      parseBlockProgram({
+        schema: BLOCKS_SCHEMA_VERSION,
+        mode: "turtle",
+        fibers: [{ id: "main", trigger: "on_start", blocks: [loop([say], { disabled: true }), forward("d")] }],
+      }),
+    );
+    const lines = code.split("\n");
+    const first = lines.indexOf("        // (deaktiviert) Solange wahr");
+    expect(lines.slice(first, first + 3)).toEqual([
+      "        // (deaktiviert) Solange wahr",
+      "        //     Sage a\\\\u000aint x; int y;",
+      "        t.forward(10);",
+    ]);
+    expect([1, 2, 3].map((n) => lineToBlockId[first + n])).toEqual(["loop", "s", "d"]);
+  });
+});

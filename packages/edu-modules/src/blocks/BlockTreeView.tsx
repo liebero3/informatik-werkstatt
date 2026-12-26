@@ -13,12 +13,14 @@ import {
   type BlockPart,
 } from "./block-registry.js";
 import {
+  findBlockPath,
   getBlockBranches,
   getPointAfter,
   isSameInsertionPoint,
   type InsertionBranch,
   type InsertionPoint,
 } from "./selection.js";
+import { findNextStop } from "./tree-navigation.js";
 
 type SlotPart = Extract<BlockPart, { readonly type: "slot" }>;
 
@@ -44,6 +46,14 @@ export interface BlockTreeViewProps {
   readonly onMarkVisibilityChange?: (visibility: MarkVisibility) => void;
   readonly onUpdateBlock?: (block: BlockNode) => void;
   readonly onBlockKeyDown?: (blockId: string, event: KeyboardEvent) => void;
+  readonly onInsertionKeyDown?: (point: InsertionPoint, event: KeyboardEvent) => void;
+  /** Turns the pictograms into grips. The drag itself belongs to the caller. */
+  readonly onGripPointerDown?: (blockId: string, event: PointerEvent) => void;
+  readonly draggedBlockId?: string | null;
+  /** While a block is dragged: where it would land. Replaces the insertion mark. */
+  readonly dropPoint?: InsertionPoint | null;
+  /** Blocks marked together, e.g. to put them into a new bracket. */
+  readonly markedBlockIds?: readonly string[];
 }
 
 /**
@@ -198,11 +208,12 @@ function BlockRow({
   readonly block: BlockNode;
   readonly tree: TreeProps;
 }) {
-  const { onSelectBlock, onBlockKeyDown } = tree;
+  const { onSelectBlock, onBlockKeyDown, onGripPointerDown } = tree;
   const [first, ...rest] = describeBlock(block).parts;
+  const isPaused = block.disabled === true;
   const name = (
     <>
-      <BlockIcon kind={block.kind} />
+      {onGripPointerDown === undefined ? <BlockIcon kind={block.kind} /> : null}
       <span>{first?.type === "text" ? first.text : ""}</span>
     </>
   );
@@ -215,12 +226,23 @@ function BlockRow({
         }
       }}
     >
+      {onGripPointerDown !== undefined ? (
+        // Pointers only: the keyboard moves blocks with Alt and the arrow keys.
+        <span
+          class="oide-blk-grip"
+          aria-hidden="true"
+          onPointerDown={(e) => onGripPointerDown(block.id, e)}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          <BlockIcon kind={block.kind} />
+        </span>
+      ) : null}
       {onSelectBlock !== undefined ? (
         // The click bubbles to the row, so keyboard, screen reader and touch share one path.
         <button
           type="button"
           class="oide-blk-name"
-          aria-label={getBlockTextDe(block)}
+          aria-label={`${getBlockTextDe(block)}${isPaused ? ", pausiert" : ""}`}
           aria-pressed={tree.selectedBlockId === block.id}
           onKeyDown={(e) => onBlockKeyDown?.(block.id, e)}
         >
@@ -232,6 +254,7 @@ function BlockRow({
       {rest.map((part, index) => (
         <PartView key={index} part={part} tree={tree} />
       ))}
+      {isPaused ? <span class="oide-blk-badge">Pausiert</span> : null}
     </div>
   );
 }
@@ -258,10 +281,14 @@ function InsertionSlot({
   if (tree.readOnly === true || onSelectInsertionPoint === undefined) {
     return isEmptyList ? <p class="oide-blk-empty">noch leer</p> : null;
   }
-  const isActive = isSameInsertionPoint(tree.insertionPoint, point);
+  const isActive = isSameInsertionPoint(
+    tree.dropPoint !== undefined ? tree.dropPoint : tree.insertionPoint,
+    point,
+  );
   return (
     <div
       class="oide-blk-seam"
+      data-drop-point={JSON.stringify(point)}
       data-open={isOpen}
       data-active={isActive}
     >
@@ -271,6 +298,7 @@ function InsertionSlot({
         aria-pressed={isActive}
         aria-label={`Hier einfügen: ${placeDe}`}
         onClick={() => onSelectInsertionPoint(point)}
+        onKeyDown={(e) => tree.onInsertionKeyDown?.(point, e)}
       >
         <span class="oide-blk-plus" aria-hidden="true" />
         {isOpen ? <span>Hier einfügen</span> : null}
@@ -360,6 +388,9 @@ function BlockView({
       data-level={depth % 2 === 0 ? "even" : "odd"}
       data-selected={tree.selectedBlockId === block.id}
       data-active={tree.activeBlockId === block.id}
+      data-paused={block.disabled === true}
+      data-marked={tree.markedBlockIds?.includes(block.id) === true}
+      data-dragged={tree.draggedBlockId === block.id}
       onClick={(e) => {
         // The coloured spine belongs to this block, everything else has its own handler.
         if (e.target === e.currentTarget) {
@@ -403,6 +434,8 @@ function BlockView({
               type="button"
               class="oide-blk-add-else"
               aria-label={`+ Sonst-Teil öffnen bei „${getBlockTextDe(block)}“`}
+              data-drop-point={JSON.stringify(elseStart)}
+              data-drop-active={isSameInsertionPoint(tree.dropPoint ?? null, elseStart)}
               onClick={(e) => {
                 e.stopPropagation();
                 onSelectInsertionPoint(elseStart);
@@ -430,9 +463,15 @@ function FiberView({
   readonly tree: TreeProps;
 }) {
   const label = getFiberTextDe(fiber);
+  const start: InsertionPoint = { fiberId: fiber.id, branch: "blocks", index: 0 };
   return (
     <section class="oide-blk-script" aria-label={label}>
-      <div class="oide-blk-hat">
+      <div
+        class="oide-blk-hat"
+        // A folded script has no seams, but still takes blocks.
+        {...(isFolded ? { "data-drop-point": JSON.stringify(start) } : {})}
+        data-drop-active={isFolded && isSameInsertionPoint(tree.dropPoint ?? null, start)}
+      >
         {fiber.trigger === "on_start" ? <PlayIcon size={18} /> : null}
         <span>{label}</span>
         {onToggle !== undefined ? (
@@ -451,6 +490,28 @@ function FiberView({
         <BlockList blocks={fiber.blocks} fiber={fiber} branch="blocks" depth={0} tree={tree} />
       )}
     </section>
+  );
+}
+
+/** One block with its content as a plain picture, e.g. under the finger while it is dragged. */
+export function BlockPicture({
+  doc,
+  blockId,
+}: {
+  readonly doc: BlockProgramDocument;
+  readonly blockId: string;
+}) {
+  const path = findBlockPath(doc, blockId);
+  const fiber = doc.fibers.find(({ id }) => id === path?.fiberId);
+  return path === null || fiber === undefined ? null : (
+    <div class="oide-blk-tree oide-blk-picture">
+      <BlockView
+        block={path.block}
+        fiber={fiber}
+        depth={path.ancestors.length}
+        tree={{ doc, openElseIds: [] }}
+      />
+    </div>
   );
 }
 
@@ -516,6 +577,14 @@ export function BlockTreeView(props: BlockTreeViewProps) {
       role="group"
       aria-label="Blockprogramm"
       data-editable={isEditable}
+      onKeyDown={(e) => {
+        const next = findNextStop(e);
+        if (next !== null) {
+          e.preventDefault();
+          next.focus({ preventScroll: true });
+          next.scrollIntoView({ block: "nearest" });
+        }
+      }}
     >
       {doc.fibers.map((fiber) => (
         <FiberView
