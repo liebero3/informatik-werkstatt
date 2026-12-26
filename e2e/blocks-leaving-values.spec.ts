@@ -209,6 +209,115 @@ test.describe("Leaving a value of a block (#149, #150)", () => {
     }
   });
 
+  test.describe("input that a block rounds, limits or does not take", () => {
+    const FIELDS = [
+      // Whole numbers from 0: a comma or a minus does not even appear
+      { name: "Wiederholungen", start: "6", results: { "6": "6", "06": "6", " 6 ": "6", "6.0": "6", "6,5": "6", "007": "7", "0": "0" } },
+      { name: "Stiftdicke", start: "3", results: { "03": "3", "3,0": "3", "3.": "3", "0,4": "1", "2,50": "2,5" } },
+      { name: "Grad links", start: "60", results: { "060": "60", "60,0": "60", "360": "360", "−90": "−90", "-0": "0" } },
+    ] as const;
+
+    for (const { name, start, results } of FIELDS) {
+      test(`${name}: pasted text changes the program or nothing at all`, async ({ page }) => {
+        const readVersions = await recordVersions(page);
+        await openBlocks(page, VIEWPORTS.laptop);
+        const value = field(page, name);
+        const color = program(page).getByLabel("Stiftfarbe wählen");
+        const redo = page.getByRole("button", { name: "Wiederholen", exact: true }).first();
+        // One step to undo and one to redo: losing either of them would show
+        const before = await color.inputValue();
+        await color.selectOption({ label: "Grün" });
+        const green = await color.inputValue();
+        await color.selectOption({ label: "Orange" });
+        await undoButton(page).click();
+        await readVersions();
+
+        for (const [typed, result] of Object.entries(results).sort(
+          ([, a], [, b]) => Number(b === start) - Number(a === start),
+        )) {
+          await value.click();
+          await page.keyboard.press("Control+a");
+          await page.keyboard.insertText(typed); // arrives at once, like pasted text
+          // What the program does not use is not left standing in the field
+          await page.keyboard.press("Escape");
+          await expect(value, typed).toHaveValue(result);
+          const isChanged = result !== start;
+          expect(await readVersions(), `${typed}: written`).toHaveLength(isChanged ? 1 : 0);
+          await expect(redo, typed).toHaveAttribute("aria-disabled", String(isChanged));
+          if (isChanged) {
+            await undoButton(page).click();
+            await expect(value, typed).toHaveValue(start);
+          }
+        }
+        await expect(color).toHaveValue(green);
+        await undoButton(page).click();
+        await expect(color).toHaveValue(before);
+        await expect(undoButton(page)).toHaveAttribute("aria-disabled", "true");
+      });
+    }
+
+    test("a whole number shows what the program uses, however the text gets in", async ({
+      page,
+      browserName,
+    }) => {
+      await openBlocks(page, VIEWPORTS.laptop);
+      const loops = field(page, "Wiederholungen");
+      await loops.click();
+      await page.keyboard.press("End");
+      for (const key of [",", ".", "-", "5"]) await page.keyboard.press(key);
+      await expect(loops).toHaveValue("65");
+      await expect(blockButton(page, "Wiederhole 65 mal")).toBeVisible();
+      await page.keyboard.press("Control+z");
+      await expect(loops).toHaveValue("6");
+
+      // Real clipboard: the text is refused as a whole, not turned into 75
+      if (browserName === "chromium") {
+        await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+        for (const [text, result] of [["7,5", "6"], ["-7", "6"], ["7 mal", "6"], ["7", "7"]] as const) {
+          await page.evaluate((value) => navigator.clipboard.writeText(value), text);
+          await loops.press("Control+a");
+          await loops.press("Control+v");
+          await expect(loops, text).toHaveValue(result);
+        }
+      }
+      await loops.press("Control+a");
+      await page.keyboard.press("8");
+      await expect(blockButton(page, "Wiederhole 8 mal")).toBeVisible();
+
+      // Some screen keyboards cannot be stopped. Then it counts as unfinished, never as 9
+      await loops.evaluate((input: HTMLInputElement) => {
+        input.value = "9,5";
+        input.dispatchEvent(new InputEvent("input", { bubbles: true }));
+      });
+      await expect(blockButton(page, "Wiederhole 8 mal")).toBeVisible();
+      await page.keyboard.press("Tab");
+      await expect(loops).toHaveValue("8");
+      expect(await undoAll(page, () => loops.inputValue())).toEqual(["6"]);
+    });
+
+    test("a drag back to the start is no step", async ({ page }) => {
+      await openBlocks(page, VIEWPORTS.laptop);
+      const redo = page.getByRole("button", { name: "Wiederholen", exact: true }).first();
+      await program(page).getByLabel("Stiftfarbe wählen").selectOption({ label: "Grün" });
+      await undoButton(page).click();
+      const readRedo = () => redo.getAttribute("aria-disabled");
+      expect(await readRedo()).toBe("false");
+
+      // Dragged over another place and back again
+      const grip = (await program(page).locator(".oide-blk-grip").nth(1).boundingBox())!;
+      await page.mouse.move(grip.x + 24, grip.y + 24);
+      await page.mouse.down();
+      await page.mouse.move(grip.x + 30, grip.y + 160, { steps: 6 });
+      await expect(page.locator(".oide-blk-drag-layer")).toHaveCount(1);
+      await page.mouse.move(grip.x + 26, grip.y + 26, { steps: 6 });
+      await page.mouse.up();
+      await expect(page.locator(".oide-blk-drag-layer")).toHaveCount(0);
+      await expect(blockButton(page, "Stiftdicke 3")).toBeVisible();
+      expect(await readRedo()).toBe("false");
+      await expect(undoButton(page)).toHaveAttribute("aria-disabled", "true");
+    });
+  });
+
   const UNDO_WAYS: typeof WAYS = {
     "undo button": tapUndo,
     "Strg+Z": (page) => page.keyboard.press("Control+z"),
@@ -313,6 +422,12 @@ test.describe("Leaving a value of a block (#149, #150)", () => {
         await fold.click();
         await expect(width).toHaveValue("1");
         expect(await undoAll(page, () => width.inputValue())).toEqual(["3"]);
+        // Folding belongs to the view: it neither makes a step nor takes one away
+        await fold.press("Enter");
+        await fold.press("Enter");
+        await expect(undoButton(page)).toHaveAttribute("aria-disabled", "true");
+        await page.keyboard.press("Control+Shift+z");
+        await expect(width).toHaveValue("1");
       } else {
         await page.getByRole("button", { name: "Startseite", exact: true }).first().click();
         await expect(program(page)).toHaveCount(0);

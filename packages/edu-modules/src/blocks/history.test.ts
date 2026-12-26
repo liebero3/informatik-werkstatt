@@ -83,4 +83,15 @@ describe("block history", () => {
     const similar = recordStep(shorter, '{"a":"x"}', '{"a":"xy"}', "say");
     expect(countSteps(similar, similar.present!, "undo")).toBe(1); // spaces inside a text count
   });
+
+  it("keeps what can be redone if typing ends where it began", () => {
+    const undone = travel(write("a", "b", "c"), "c", "undo")!;
+    const typed = recordStep(recordStep(undone, "b", "b1", "field"), "b1", "b12", "field");
+    expect(countSteps(typed, "b12", "redo")).toBe(0);
+    const back = recordStep(typed, "b12", "b", "field");
+    expect(travel(back, "b", "redo")!.present).toBe("c");
+    // Another way to the same program: those steps belong to a program nobody sees any more
+    const foreign = recordStep(recordStep(undone, "x", "x1", "field"), "x1", "x", "field");
+    expect(countSteps(foreign, "x", "redo")).toBe(0);
+  });
 });

@@ -83,15 +83,17 @@ function colorChoice(
   apply: (color: string) => BlockNode,
 ): BlockPart {
   const known = COLOR_SWATCHES.find((s) => s.value.toLowerCase() === value.toLowerCase());
+  const shown = known?.value ?? value;
   return {
     type: "choice",
     labelDe,
-    value: known?.value ?? value,
+    value: shown,
     options:
       known !== undefined
         ? COLOR_SWATCHES
         : [{ value, labelDe: `Eigene Farbe (${value})` }, ...COLOR_SWATCHES],
-    apply,
+    // "#0072b2" and "#0072B2" are the same colour: choosing it again changes nothing.
+    apply: (color) => apply(color === shown ? value : color),
   };
 }
 

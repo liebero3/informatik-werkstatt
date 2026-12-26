@@ -118,17 +118,23 @@ const isNumberLiteral = (expr: ExprNode): boolean => expr.kind === "number";
 function NumberSlot({ slot, hintId, revision, onChange, onLeft }: EditableSlotProps) {
   const { expr, labelDe } = slot;
   const { min, whole = false, turn } = slot.number ?? {};
+  const canBeNegative = min === undefined || min < 0;
   const helpId = useId();
   const inputRef = useRef<HTMLInputElement | null>(null);
   const value = expr.kind === "number" ? expr.value : null;
+  /** "6,5" times is no number here. Saving 6 would show one number and use another. */
+  const parse = (text: string): number | null => {
+    const typed = parseNumberDe(text);
+    return typed !== null && whole && !Number.isInteger(typed) ? null : typed;
+  };
   const visit = useSlotVisit({
     expr,
     revision,
     isRightKind: hintId === undefined,
     isSimple: isNumberLiteral,
-    isSaved: (text) => value !== null && parseNumberDe(text) === value,
+    isSaved: (text) => value !== null && parse(text) === value,
     complete: (text) => {
-      const typed = parseNumberDe(text);
+      const typed = parse(text);
       return typed !== null && min !== undefined && typed < min && min !== value
         ? { kind: "number", value: min }
         : null;
@@ -146,7 +152,7 @@ function NumberSlot({ slot, hintId, revision, onChange, onLeft }: EditableSlotPr
   };
   const typeDraft = (raw: string) => {
     visit.setDraft(raw);
-    const typed = parseNumberDe(raw);
+    const typed = parse(raw);
     if (typed !== null && (min === undefined || typed >= min)) {
       change(typed);
     }
@@ -156,7 +162,7 @@ function NumberSlot({ slot, hintId, revision, onChange, onLeft }: EditableSlotPr
     change(next);
   };
   const step = (delta: 1 | -1) => {
-    const current = (draft === null ? null : parseNumberDe(draft)) ?? value ?? 0;
+    const current = (draft === null ? null : parse(draft)) ?? value ?? 0;
     const next = stepNumber(current, delta);
     setNumber(min === undefined ? next : Math.max(min, next));
   };
@@ -182,8 +188,10 @@ function NumberSlot({ slot, hintId, revision, onChange, onLeft }: EditableSlotPr
           {...(value !== null ? { "aria-valuenow": value } : {})}
           {...(min !== undefined ? { "aria-valuemin": min } : {})}
           value={shown}
+          // The same characters as on the number pad, for keys and for pasted text.
           onBeforeInput={(e) => {
-            if (/[^\d\s.,−-]/.test(e.data ?? "")) {
+            const usable = `\\d\\s${whole ? "" : ".,"}${canBeNegative ? "−-" : ""}`;
+            if (new RegExp(`[^${usable}]`).test(e.data ?? "")) {
               e.preventDefault();
             }
           }}
@@ -240,7 +248,7 @@ function NumberSlot({ slot, hintId, revision, onChange, onLeft }: EditableSlotPr
                   <AngleDial value={value ?? 0} turn={turn} labelDe={labelDe} onChange={setNumber} />
                 ) : null}
                 <NumberPad
-                  canBeNegative={min === undefined || min < 0}
+                  canBeNegative={canBeNegative}
                   canHaveComma={!whole}
                   onKey={(key) => {
                     if (inputRef.current !== null) {

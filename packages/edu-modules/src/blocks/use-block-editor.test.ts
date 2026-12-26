@@ -1,7 +1,14 @@
 import { h, render, type ComponentChild } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { serializeBlockProgram, type BlockNode, type BlockProgramDocument } from "./ast.js";
+import {
+  parseBlockProgram,
+  serializeBlockProgram,
+  type BlockNode,
+  type BlockProgramDocument,
+  type ExprNode,
+} from "./ast.js";
+import { describeBlock, parseNumberDe } from "./block-registry.js";
 import { useBlockDrag } from "./use-block-drag.js";
 import { useBlockEditor } from "./use-block-editor.js";
 
@@ -56,11 +63,13 @@ const pane = {
 function open(source: string) {
   const root = { childNodes: [], firstChild: null };
   let props = { source, readOnly: false };
+  let writes = 0;
   const now = {} as { editor: Editor; drag: Drag };
   const View = () => {
     now.editor = useBlockEditor({
       ...props,
       onChange: (next) => {
+        writes += 1;
         props = { ...props, source: next };
       },
       onInteract: () => {},
@@ -85,6 +94,10 @@ function open(source: string) {
     },
     get source() {
       return props.source;
+    },
+    /** How often the file was written, whatever was in it. */
+    get writes() {
+      return writes;
     },
     startDrag: (blockId: string, event: PointerEvent) => now.drag.startDrag(blockId, event),
     /** Runs one user action, then everything that waits for the next frame. */
@@ -479,5 +492,162 @@ describe("a running drag", () => {
     await release();
     await view.outside({});
     expect(idsOf(view.editor)).toEqual(["a", "b"]);
+  });
+});
+
+describe("an edit that leaves the program as it is", () => {
+  const number: ExprNode = { kind: "number", value: 6 };
+  const yes: ExprNode = { kind: "boolean", value: true };
+  /** One block of every kind; a new kind does not compile until it is listed here. */
+  const EVERY_KIND: { readonly [K in BlockNode["kind"]]: Omit<Extract<BlockNode, { kind: K }>, "id" | "kind"> } = {
+    repeat: { times: number, body: [] },
+    if_else: { cond: yes, thenBody: [], elseBody: [] },
+    while_do: { cond: yes, body: [] },
+    set_var: { name: "x", value: number },
+    change_var: { name: "x", delta: number },
+    say: { text: { kind: "string", value: "Hallo" } },
+    broadcast: { eventName: "los" },
+    turtle_forward: { steps: number },
+    turtle_backward: { steps: number },
+    turtle_turn_right: { deg: number },
+    turtle_turn_left: { deg: number },
+    turtle_pen: { down: true },
+    turtle_color: { color: "#0072b2" }, // written in another way than in the list of colours
+    turtle_width: { width: number },
+    turtle_fill: { color: "#123456", body: [] },
+    grid_move: {},
+    grid_turn_left: {},
+    grid_turn_right: {},
+    grid_pick_up: {},
+    grid_put_down: {},
+    grid_mark: {},
+    grid_unmark: {},
+  };
+  const TYPED = [
+    "6", "06", " 6 ", "6.0", "6,", "6,5", "6,999", "5,5", "−6", "-3", "0", "−0", "00", "0,4", "1", "360",
+    "−90", "390", "99999999999999999999", "1" + "0".repeat(30),
+  ];
+  const VALUES: readonly ExprNode[] = [
+    ...TYPED.map((typed): ExprNode => ({ kind: "number", value: parseNumberDe(typed)! })),
+    yes,
+    { kind: "boolean", value: false },
+    { kind: "unary", op: "not", arg: yes },
+    { kind: "sensor", sensor: "grid_on_goal" },
+    { kind: "var", name: "x" },
+    { kind: "string", value: "Hallo" },
+    { kind: "string", value: "Hallo " },
+    { kind: "string", value: "" },
+  ];
+
+  /** Starts with one step to undo and one to redo, so that losing either of them shows. */
+  async function openWithSteps(block: BlockNode) {
+    const view = await openWith(block, go("next"));
+    await view.do((editor) => editor.applyAction("duplicate", "next"));
+    await view.do((editor) => editor.applyAction("duplicate", "next"));
+    await view.do((editor) => editor.travelHistory("undo", false));
+    return view;
+  }
+
+  /** Either nothing happens at all, or it is a real change that can be taken back. */
+  async function expectHonest(
+    block: BlockNode,
+    label: string,
+    act: (editor: Editor) => void,
+    expected?: "changed" | "unchanged",
+  ): Promise<boolean> {
+    const view = await openWithSteps(block);
+    const before = { source: view.source, writes: view.writes };
+    await view.do(act);
+    await view.do((editor) => editor.endTyping());
+    const isChanged =
+      JSON.stringify(parseBlockProgram(view.source)) !== JSON.stringify(parseBlockProgram(before.source));
+    if (expected !== undefined) expect(isChanged, label).toBe(expected === "changed");
+    expect(view.writes - before.writes, `${label}: writes`).toBe(isChanged ? 1 : 0);
+    expect(view.editor.canRedo, `${label}: redo`).toBe(!isChanged);
+    if (isChanged) {
+      await view.do((editor) => editor.travelHistory("undo", false));
+      expect(view.source, `${label}: undo`).toBe(before.source);
+    }
+    // The step from the beginning is the next one, not an empty one
+    expect(view.source).toBe(before.source);
+    await view.do((editor) => editor.travelHistory("undo", false));
+    expect(view.source, `${label}: step before`).not.toBe(before.source);
+    expect(view.editor.canUndo, label).toBe(false);
+    return isChanged;
+  }
+
+  for (const [kind, fields] of Object.entries(EVERY_KIND)) {
+    const block = { id: "a", kind, ...fields } as BlockNode;
+
+    it(`${kind}: every value is a real change or nothing at all`, async () => {
+      for (const part of describeBlock(block).parts) {
+        const tried =
+          part.type === "slot"
+            ? [part.expr, ...VALUES].map((value) => [JSON.stringify(value), part.apply(value)] as const)
+            : part.type === "choice"
+              ? [part.value, ...part.options.map(({ value }) => value)].map(
+                  (value) => [value, part.apply(value)] as const,
+                )
+              : [];
+        for (const [index, [label, next]] of tried.entries()) {
+          for (const isValue of [true, false]) {
+            await expectHonest(
+              block,
+              `${kind} ${label}`,
+              (editor) => editor.replaceBlock(next, isValue),
+              index === 0 ? "unchanged" : undefined, // the value it already has
+            );
+          }
+        }
+      }
+    });
+
+    it(`${kind}: putting it back in its place is nothing, pausing is a step`, async () => {
+      for (const index of [0, 1]) {
+        const target = { kind: "place", point: { ...at(index), branch: "blocks" } } as const;
+        await expectHonest(block, `place ${index}`, (e) => e.dropBlock("a", target), "unchanged");
+      }
+      await expectHonest(block, "up", (editor) => editor.applyAction("up", "a"), "unchanged");
+      await expectHonest(block, "pause", (editor) => editor.applyAction("pause", "a"), "changed");
+    });
+  }
+
+  it("counts pausing and going on as two steps, because both could be seen", async () => {
+    const view = await openWith(go("a"));
+    const before = view.source;
+    await view.do((editor) => editor.applyAction("pause", "a"));
+    const paused = view.source;
+    await view.do((editor) => editor.applyAction("pause", "a"));
+    expect(view.source).toBe(before);
+    await view.do((editor) => editor.travelHistory("undo", false));
+    expect(view.source).toBe(paused);
+    await view.do((editor) => editor.travelHistory("undo", false));
+    expect(view.source).toBe(before);
+    expect(view.editor.canUndo).toBe(false);
+  });
+
+  it("includes loading the template that is already there", async () => {
+    await expectHonest(
+      go("a"),
+      "template",
+      // Same content, but new objects with their fields in another order
+      (editor) => {
+        const { schema, ...rest } = parseBlockProgram(serializeBlockProgram(editor.doc));
+        editor.replaceProgram({ labelDe: "x", document: { ...rest, schema } });
+      },
+      "unchanged",
+    );
+  });
+
+  it("keeps the layout of a file that was written elsewhere", async () => {
+    const view = open(JSON.stringify(parseBlockProgram(programOf(loop("a", [])))));
+    await view.outside({});
+    const before = view.source;
+    const [slot] = describeBlock(view.editor.doc.fibers[0]!.blocks[0]!).parts.filter(
+      (part) => part.type === "slot",
+    );
+    await view.do((editor) => editor.replaceBlock(slot!.apply({ kind: "number", value: 2.5 }), true));
+    expect(view.source).toBe(before);
+    expect(view.writes).toBe(0);
   });
 });

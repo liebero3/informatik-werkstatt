@@ -13,6 +13,8 @@ export interface BlockHistory {
   readonly future: readonly string[];
   /** Steps in a row with the same key count as one, so typing "120" is undone at once. */
   readonly mergeKey: string | null;
+  /** What could be redone before these steps in a row; it comes back if they come to nothing. */
+  readonly setAside: readonly string[];
 }
 
 export const EMPTY_HISTORY: BlockHistory = {
@@ -20,6 +22,7 @@ export const EMPTY_HISTORY: BlockHistory = {
   present: null,
   future: [],
   mergeKey: null,
+  setAside: [],
 };
 
 /** Spaces outside of texts: a file made elsewhere can hold the same program in another layout. */
@@ -36,15 +39,21 @@ export function recordStep(
   after: string,
   mergeKey: string | null = null,
 ): BlockHistory {
-  const past = history.present === before ? history.past : [];
+  const { past, future } = history.present === before ? history : EMPTY_HISTORY;
   const start = past.at(-1);
   if (mergeKey !== null && mergeKey === history.mergeKey && start !== undefined) {
     // Typing back to the start leaves nothing to undo.
     return withoutLayout(start) === withoutLayout(after)
-      ? { past: past.slice(0, -1), present: after, future: [], mergeKey: null }
-      : { past, present: after, future: [], mergeKey };
+      ? { ...EMPTY_HISTORY, past: past.slice(0, -1), present: after, future: history.setAside }
+      : { ...history, present: after };
   }
-  return { past: [...past, before].slice(-MAX_UNDO_STEPS), present: after, future: [], mergeKey };
+  return {
+    past: [...past, before].slice(-MAX_UNDO_STEPS),
+    present: after,
+    future: [],
+    mergeKey,
+    setAside: future,
+  };
 }
 
 /** The next edit starts a step of its own, whatever its key is. */
@@ -76,6 +85,16 @@ export function travel(
   }
   const { past, future } = history;
   return direction === "undo"
-    ? { past: past.slice(0, -1), present: past.at(-1)!, future: [source, ...future], mergeKey: null }
-    : { past: [...past, source], present: future[0]!, future: future.slice(1), mergeKey: null };
+    ? {
+        ...EMPTY_HISTORY,
+        past: past.slice(0, -1),
+        present: past.at(-1)!,
+        future: [source, ...future],
+      }
+    : {
+        ...EMPTY_HISTORY,
+        past: [...past, source],
+        present: future[0]!,
+        future: future.slice(1),
+      };
 }
