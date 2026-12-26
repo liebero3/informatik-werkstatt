@@ -21,12 +21,27 @@ const VALUES: Readonly<Record<string, string>> = {
   Object: `"a"`,
 };
 
+/** Every object has the methods of `Object`, whatever its class. */
+const OBJECTS: Readonly<Record<string, string>> = {
+  ...RECEIVERS,
+  "StringBuilder object": "puffer",
+  "ArrayList object": "liste",
+  "enum constant": "Farbe.ROT",
+};
+const METHODS = listImplementedJavaMethods().flatMap((method) =>
+  method.receiver === "Object object"
+    ? Object.keys(OBJECTS).map((receiver) => ({ ...method, receiver }))
+    : [method],
+);
+
 const program = (statement: string): string => `public class Main {
   public static void main(String[] args) {
     String s = "Baum"; Integer zahl = 5;
+    StringBuilder puffer = new StringBuilder(); ArrayList<String> liste = new ArrayList<>();
     ${statement}
   }
-}`;
+}
+enum Farbe { ROT }`;
 
 /** The editor shows one of several variants that differ only in the kind of number. */
 const simplify = (type: string): string =>
@@ -34,9 +49,9 @@ const simplify = (type: string): string =>
 
 describe("editor help for the implemented Java methods", () => {
   it.each(
-    listImplementedJavaMethods().map((method) => [method.receiver, method.name, method] as const),
+    METHODS.map((method) => [method.receiver, method.name, method] as const),
   )("%s: %s", (receiver, name, { overloads, minArgs, maxArgs }) => {
-    const target = RECEIVERS[receiver] ?? receiver;
+    const target = OBJECTS[receiver] ?? receiver;
 
     const unfinished = program(`${target}.`);
     const completions = lsp.getCompletions(URI, unfinished, unfinished.indexOf(`${target}.`) + target.length + 1);
