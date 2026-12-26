@@ -1,10 +1,11 @@
 import { h, render, type ComponentChild } from "preact";
+import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BlockProgramDocument } from "./ast.js";
 import { BlockTreeView, type BlockTreeViewProps } from "./BlockTreeView.js";
 import { getBlocksPreset } from "./examples.js";
 
-/** The few DOM parts Preact needs to draw a tree once; there is no DOM library in this repo. */
+/** The few DOM parts Preact needs to draw and update a tree; there is no DOM library in this repo. */
 class FakeNode {
   readonly childNodes: FakeNode[] = [];
   readonly attributes = new Map<string, string>();
@@ -32,6 +33,9 @@ class FakeNode {
     this.childNodes.splice(this.childNodes.indexOf(node), 1);
     node.parentNode = null;
   }
+  remove(): void {
+    this.parentNode?.removeChild(this);
+  }
   setAttribute(name: string, value: unknown): void {
     this.attributes.set(name, String(value));
   }
@@ -40,8 +44,9 @@ class FakeNode {
   }
   addEventListener(): void {}
   removeEventListener(): void {}
-  querySelector(): null {
-    return null;
+  /** Knows only the one selector the tree uses: the active insertion mark. */
+  querySelector(): FakeNode | null {
+    return this.descendants.find((node) => node.attributes.get("data-active") === "true") ?? null;
   }
   get descendants(): readonly FakeNode[] {
     return this.childNodes.flatMap((node) => [node, ...node.descendants]);
@@ -88,5 +93,44 @@ describe("BlockTreeView", () => {
     const nodes = draw({ doc: twoScripts, onSelectBlock: () => {} });
     const folds = nodes.filter((node) => node.attributes.has("aria-expanded"));
     expect(folds).toHaveLength(2);
+  });
+
+  it("watches the insertion mark as soon as a frozen program is unlocked, and no longer after", async () => {
+    const observed: unknown[] = [];
+    let running = 0;
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        observe(node: unknown): void {
+          observed.push(node);
+          running += 1;
+        }
+        disconnect(): void {
+          running -= 1;
+        }
+      },
+    );
+    const root = new FakeNode("root");
+    const props: BlockTreeViewProps = {
+      doc: maze,
+      insertionPoint: { fiberId: maze.fibers[0]!.id, branch: "blocks", index: 0 },
+      onSelectInsertionPoint: () => {},
+      onMarkVisibilityChange: () => {},
+    };
+    const show = (readOnly: boolean) =>
+      act(() => {
+        render(
+          h(BlockTreeView, { ...props, readOnly }) as ComponentChild,
+          root as unknown as Element,
+        );
+      });
+
+    await show(true);
+    expect(running).toBe(0);
+    await show(false);
+    expect(running).toBe(1);
+    expect(observed).toEqual([root.querySelector()]);
+    await show(true);
+    expect(running).toBe(0);
   });
 });

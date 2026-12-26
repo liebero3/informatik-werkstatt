@@ -470,6 +470,7 @@ export function BlockTreeView(props: BlockTreeViewProps) {
   const [foldedIds, setFoldedIds] = useState<readonly string[]>([]);
   const [openElseIds, setOpenElseIds] = useState<readonly string[]>([]);
   const treeRef = useRef<HTMLDivElement | null>(null);
+  const isEditable = props.readOnly !== true && onSelectInsertionPoint !== undefined;
   // A picture of a program (no callbacks) always shows everything.
   const canFold =
     doc.fibers.length > 1 && (onSelectBlock !== undefined || onSelectInsertionPoint !== undefined);
@@ -504,7 +505,8 @@ export function BlockTreeView(props: BlockTreeViewProps) {
     );
     observer.observe(seam);
     return () => observer.disconnect();
-  }, [doc, foldedIds, insertionPoint, onMarkVisibilityChange]);
+    // `isEditable` decides whether the mark is drawn at all.
+  }, [doc, foldedIds, insertionPoint, isEditable, onMarkVisibilityChange]);
 
   const tree: TreeProps = { ...props, openElseIds };
   return (
@@ -513,7 +515,7 @@ export function BlockTreeView(props: BlockTreeViewProps) {
       class="oide-blk-tree"
       role="group"
       aria-label="Blockprogramm"
-      data-editable={props.readOnly !== true && onSelectInsertionPoint !== undefined}
+      data-editable={isEditable}
     >
       {doc.fibers.map((fiber) => (
         <FiberView
