@@ -10,6 +10,7 @@ import {
   type OracleSourceFile,
 } from "../../../../tools/java-oracle/oracle-client.js";
 import { HeapRecordKind } from "../vm/index.js";
+import { compileAndRunJavaWithStdlib } from "../stdlib/index.js";
 import { compileAndRunJava } from "./run.js";
 
 // The first program waits for the JVM, which takes long on a busy machine.
@@ -22,6 +23,8 @@ interface DifferentialCase {
   readonly compactSource?: boolean;
   readonly expectCompileError?: boolean;
   readonly expectException?: string;
+  /** Compiles the program together with the library of the workshop (lists, maps). */
+  readonly withLibrary?: boolean;
 }
 
 const DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
@@ -1818,7 +1821,988 @@ const TEXT_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
   })),
 ];
 
-const ALL_DIFFERENTIAL_CASES = [...DIFFERENTIAL_CASES, ...TEXT_DIFFERENTIAL_CASES];
+/**
+ * Syntax whose parts were once skipped or computed wrongly. Every source has a class `Main`; the
+ * cases also use lists and maps, so they run together with the library of the workshop.
+ */
+const LANGUAGE_CASES: readonly (Pick<DifferentialCase, "name" | "expectException"> & {
+  readonly source: string;
+})[] = [
+  {
+    name: "default methods: inherited, overridden, diamond and Interface.super",
+    source: `
+      interface Named {
+        String name();
+        default String hello() { return "Hallo " + name(); }
+        default int rank() { return 1; }
+      }
+      interface Loud extends Named {
+        default String hello() { return Named.super.hello().toUpperCase() + "!"; }
+      }
+      interface Tagged extends Named { default String tag() { return "#" + name() + rank(); } }
+      class Plain implements Named { public String name() { return "Plain"; } }
+      class Both implements Tagged, Loud {
+        public String name() { return "Both"; }
+        public int rank() { return Loud.super.rank() + 10; }
+      }
+      class Child extends Both {
+        public String name() { return "Child"; }
+        public String hello() { return super.hello() + "?"; }
+      }
+      interface Left { default String who() { return "left"; } }
+      interface Right { default String who() { return "right"; } }
+      class Middle implements Left, Right {
+        public String who() { return Left.super.who() + "+" + Right.super.who(); }
+      }
+      abstract class Base implements Named { public int rank() { return 5; } }
+      class FromBase extends Base { public String name() { return "FromBase"; } }
+      class Hidden { public String who() { return "class"; } }
+      class ClassWins extends Hidden implements Left { }
+      enum Color implements Named { RED, BLUE }
+      record Point(int x, int y) implements Named {
+        public String name() { return "P" + x + y; }
+      }
+      public class Main {
+        static void show(Named n) { System.out.println(n.hello() + " " + n.rank()); }
+        public static void main(String[] args) {
+          show(new Plain());
+          show(new Both());
+          show(new Child());
+          show(new FromBase());
+          show(Color.BLUE);
+          show(new Point(1, 2));
+          System.out.println(new Both().tag() + " " + new Child().tag());
+          Left middle = new Middle();
+          Left classWins = new ClassWins();
+          System.out.println(middle.who() + " " + classWins.who() + " " + new ClassWins().who());
+        }
+      }
+    `,
+  },
+  {
+    name: "generic interfaces and classes: default methods and overrides with the actual type",
+    source: `
+      interface Box<T> {
+        T get();
+        void put(T t);
+        default String text() { return "[" + get() + "]"; }
+        default boolean holds(T t) { return get().equals(t); }
+      }
+      class WordBox implements Box<String> {
+        private String s = "";
+        public String get() { return s; }
+        public void put(String t) { s = s + t; }
+      }
+      abstract class Animal<K> {
+        abstract String sound(K k);
+        String twice(K k) { return sound(k) + sound(k); }
+      }
+      class Dog extends Animal<Integer> { String sound(Integer n) { return "wau" + n; } }
+      class LoudDog extends Dog {
+        String sound(Integer n) { return super.sound(n).toUpperCase(); }
+      }
+      public class Main {
+        public static void main(String[] args) {
+          Box<String> b = new WordBox();
+          b.put("a");
+          b.put("b");
+          System.out.println(b.text() + b.holds("ab") + b.holds("x"));
+          Animal<Integer> a = new LoudDog();
+          System.out.println(a.twice(3) + new Dog().twice(4));
+        }
+      }
+    `,
+  },
+  {
+    name: "private and static methods are not overridden",
+    source: `
+      class A {
+        private String f() { return "A.f"; }
+        String g() { return f(); }
+        static String s() { return "A.s"; }
+        String t() { return s(); }
+      }
+      class B extends A {
+        String f() { return "B.f"; }
+        static String s() { return "B.s"; }
+        String u() { return s() + super.g(); }
+      }
+      class C extends B { String f() { return "C.f" + super.f(); } }
+      interface I {
+        private int p() { return 7; }
+        default int q() { return p() * 2; }
+        static int r() { return 9; }
+      }
+      class J implements I { int p() { return 1; } }
+      public class Main {
+        public static void main(String[] args) {
+          System.out.println(new B().g() + new C().g() + new C().f() + new B().t() + new B().u());
+          System.out.println(new J().q() + " " + I.r() + " " + new J().p());
+        }
+      }
+    `,
+  },
+  {
+    name: "super calls never reach the own override",
+    source: `
+      class A {
+        String n = "a";
+        public String toString() { return "A(" + n + ")"; }
+        String f() { return "A.f"; }
+        String g() { return "A.g" + f(); }
+      }
+      class B extends A {
+        public String toString() { return "B<" + super.toString() + ">"; }
+        String f() { return "B.f" + super.f(); }
+      }
+      class M extends B { }
+      class C extends M {
+        public String toString() { return "C<" + super.toString() + ">"; }
+        String f() { return "C.f" + super.f(); }
+        String g() { return "C.g" + super.g(); }
+      }
+      class P {
+        int v;
+        P(int v) { this.v = v; }
+        public boolean equals(Object o) { return super.equals(o) || o instanceof P && ((P) o).v == v; }
+        public int hashCode() { return super.hashCode() == super.hashCode() ? v : -1; }
+      }
+      class Q extends P {
+        int w;
+        Q(int v, int w) { super(v); this.w = w; }
+        public boolean equals(Object o) { return super.equals(o) && o instanceof Q && ((Q) o).w == w; }
+        public int hashCode() { return 31 * super.hashCode() + w; }
+      }
+      enum E {
+        X, Y;
+        public String toString() { return "E." + super.toString().toLowerCase(); }
+      }
+      class Plain {
+        public String toString() { return super.toString().substring(0, 6); }
+      }
+      public class Main {
+        public static void main(String[] args) {
+          A c = new C();
+          System.out.println(c + " " + c.f() + " " + c.g());
+          System.out.println(new B() + " " + new M());
+          System.out.println(new P(1).equals(new P(1)) + " " + new P(1).equals(new Q(1, 5)));
+          System.out.println(new Q(1, 2).equals(new Q(1, 2)) + " " + new Q(1, 2).equals(new Q(1, 3)));
+          System.out.println(new Q(1, 2).equals(new P(1)) + " " + new Q(1, 2).equals(null));
+          System.out.println(new P(4).hashCode() + " " + new Q(2, 3).hashCode());
+          System.out.println(E.X + " " + E.Y.name() + " " + new Plain());
+        }
+      }
+    `,
+  },
+  {
+    name: "break and continue with labels",
+    source: `
+      public class Main {
+        static int grid(int max) {
+          int sum = 0;
+          outer:
+          for (int i = 0; i < 5; i++) {
+            for (int j = 0; j < 5; j++) {
+              if (j == 3) continue outer;
+              if (i * j > max) break outer;
+              sum += i * 10 + j;
+            }
+            sum += 1000;
+          }
+          return sum;
+        }
+        public static void main(String[] args) {
+          System.out.println(grid(3) + " " + grid(100));
+          a: {
+            System.out.println("im Block");
+            if (args.length == 0) break a;
+            System.out.println("nie");
+          }
+          int n = 0;
+          w: while (true) {
+            do {
+              n++;
+              if (n % 2 == 0) continue w;
+              if (n > 6) break w;
+            } while (n < 100);
+          }
+          System.out.println(n);
+          int hits = 0;
+          d: do {
+            hits++;
+            for (;;) {
+              if (hits < 4) continue d;
+              break d;
+            }
+          } while (hits < 10);
+          System.out.println(hits);
+          x: y: for (int i = 0; i < 3; i++) {
+            for (int j = 0; ; j++) {
+              if (j == 2) continue y;
+              if (i == 2) break x;
+              System.out.print(i + "" + j + " ");
+            }
+          }
+          System.out.println();
+          c: if (n > 3) {
+            if (n == 7) break c;
+            System.out.println("nie");
+          }
+        }
+      }
+    `,
+  },
+  {
+    name: "labels across switch",
+    source: `
+      public class Main {
+        public static void main(String[] args) {
+          int n = 7;
+          s: switch (n) {
+            case 7:
+              for (int i = 0; i < 9; i++) {
+                if (i == 2) break s;
+                System.out.print("s" + i);
+              }
+            default:
+              System.out.print("nie");
+          }
+          System.out.println();
+          int[] values = {1, 2, 3, 4, 5};
+          e: for (int v : values) {
+            switch (v) {
+              case 1: continue e;
+              case 2: break;
+              case 4: break e;
+              default: System.out.print("d");
+            }
+            System.out.print("v" + v);
+          }
+          System.out.println();
+          for (int v : values) {
+            switch (v) {
+              case 1, 3 -> { continue; }
+              case 2 -> { if (v == 2) break; System.out.print("nie"); }
+              default -> System.out.print("d");
+            }
+            System.out.print("v" + v);
+          }
+          System.out.println();
+        }
+      }
+    `,
+  },
+  {
+    name: "yield in nested switch expressions with both kinds of case",
+    source: `
+      public class Main {
+        enum Day { MO, SA, SO }
+        static int points(Day d, int x) {
+          return switch (d) {
+            case MO:
+              int y = x * 2;
+              yield y + 1;
+            case SA:
+            case SO:
+              if (x > 3) { yield 100; }
+              for (int i = 0; ; i++) {
+                if (i * i > x) yield i;
+              }
+          };
+        }
+        static String nested(int a, int b) {
+          return switch (a) {
+            case 1 -> {
+              String s = switch (b) {
+                case 1 -> "eins";
+                case 2 -> { yield "zwei"; }
+                default -> "d" + b;
+              };
+              yield s + "!";
+            }
+            default -> "a" + a;
+          };
+        }
+        static int statement(int a) {
+          switch (a) {
+            case 1 -> {
+              return switch (a + 1) {
+                case 2 -> {
+                  try { yield 5; } finally { System.out.print("finally "); }
+                }
+                default -> 0;
+              };
+            }
+            case 2, 3 -> a += 10;
+            default -> { break; }
+          }
+          return a;
+        }
+        public static void main(String[] args) {
+          int x = 2;
+          int r = switch (x) {
+            case 2: yield 20;
+            default: yield 0;
+          };
+          System.out.println(r);
+          System.out.println(points(Day.MO, 4) + " " + points(Day.SA, 5) + " " + points(Day.SO, 3));
+          System.out.println(nested(1, 1) + nested(1, 2) + nested(1, 3) + nested(2, 0));
+          System.out.println(statement(1) + " " + statement(3) + " " + statement(9));
+          System.out.println(1 + switch (x) { case 1 -> 5; default -> { int t = x * 3; yield t; } } * 2);
+        }
+      }
+    `,
+  },
+  {
+    name: "switch on text, characters and boxed numbers, fall through and result types",
+    source: `
+      public class Main {
+        static String kind(String s) {
+          switch (s) {
+            case "a": case "b": return "früh";
+            case "z": return "spät";
+            default: return "mitte";
+          }
+        }
+        static int fall(int n) {
+          int r = 0;
+          switch (n) {
+            case 1: r += 1;
+            case 2: r += 10; break;
+            default: r += 100;
+            case 3: r += 1000;
+          }
+          return r;
+        }
+        static char grade(int p) {
+          return switch (p / 10) { case 9, 10 -> 'A'; case 8 -> 'B'; default -> 'F'; };
+        }
+        public static void main(String[] args) {
+          System.out.println(kind("a") + kind("b") + kind("z") + kind("m"));
+          System.out.println(fall(1) + " " + fall(2) + " " + fall(3) + " " + fall(4));
+          System.out.println(grade(95));
+          System.out.println(grade(3) + 1);
+          Integer boxed = 7;
+          switch (boxed) { case 7 -> System.out.println("sieben"); default -> System.out.println("?"); }
+          char c = 'x';
+          switch (c) { case 'x': System.out.println("X"); break; case 'y': System.out.println("Y"); }
+          System.out.println(switch (c) { case 'x' -> 1; default -> 2.5; });
+          System.out.println(switch (c) { case 'x' -> 'a'; default -> 'b'; });
+          System.out.println(1 + switch (c) { case 'x' -> 'a'; default -> 'b'; });
+          Object o = switch (c) { case 'x' -> 5; default -> "t"; };
+          System.out.println(o);
+          final int K = 3;
+          switch (3) { case K: System.out.println("K"); }
+        }
+      }
+    `,
+  },
+  {
+    name: "a switch on null",
+    source: `
+      public class Main {
+        public static void main(String[] args) {
+          String s = null;
+          switch (s) { case "a": System.out.println("a"); break; default: System.out.println("nie"); }
+        }
+      }
+    `,
+    expectException: "NullPointerException",
+  },
+  {
+    name: "finally with return, break and continue",
+    source: `
+      public class Main {
+        static int log(String s) { System.out.print(s + " "); return s.length(); }
+        static int simple() { try { return 1; } finally { log("finally"); } }
+        static int value() { int x = 1; try { return x; } finally { x = 9; log("x" + x); } }
+        static int replaced() { try { return 1; } finally { return 2; } }
+        static int nested() {
+          try {
+            try { return log("innen"); } finally { log("f1"); }
+          } finally {
+            log("f2");
+          }
+        }
+        static int loops() {
+          int sum = 0;
+          for (int i = 0; i < 5; i++) {
+            try {
+              if (i == 1) continue;
+              if (i == 3) break;
+              sum += i;
+            } finally {
+              sum += 100;
+              log("i" + i);
+            }
+          }
+          return sum;
+        }
+        static int cancelledByContinue() {
+          for (int i = 0; ; i++) {
+            try { return i; } finally { if (i < 3) continue; log("c" + i); }
+          }
+        }
+        static int cancelledByBreak() {
+          while (true) {
+            try { return 7; } finally { break; }
+          }
+          return 8;
+        }
+        static int doUntilReturn() {
+          int i = 0;
+          do { try { if (i > 2) return i; } finally { i++; log("d" + i); } } while (true);
+        }
+        static String labels() {
+          String s = "";
+          outer:
+          for (int i = 0; i < 3; i++) {
+            try {
+              for (int j = 0; j < 3; j++) {
+                try {
+                  if (j == 1) continue outer;
+                  if (i == 2) break outer;
+                  s += i + "" + j;
+                } finally {
+                  s += "a";
+                }
+              }
+            } finally {
+              s += "b";
+            }
+          }
+          return s;
+        }
+        static void withoutValue() { try { return; } finally { log("leer"); } }
+        static int tryInFinally() {
+          try { log("t"); } finally { try { log("u"); } finally { log("v"); } }
+          return 3;
+        }
+        static int withCatch() {
+          try { return log("ok"); } catch (RuntimeException e) { return -1; } finally { log("danach"); }
+        }
+        static int locals() {
+          int r = 0;
+          int a = 3;
+          try {
+            int b = 4;
+            try { r = a + b; return r; } finally { int c = 5; r += c; log("r" + r); }
+          } finally {
+            int d = 6;
+            r += d;
+            log("r" + r);
+          }
+        }
+        static int inSwitch(int n) {
+          switch (n) {
+            case 1: try { break; } finally { log("s1"); }
+            case 2: return 2;
+          }
+          return 9;
+        }
+        public static void main(String[] args) {
+          System.out.println(simple());
+          System.out.println(value());
+          System.out.println(replaced());
+          System.out.println(nested());
+          System.out.println(loops());
+          System.out.println(cancelledByContinue());
+          System.out.println(cancelledByBreak());
+          System.out.println(doUntilReturn());
+          System.out.println(labels());
+          withoutValue();
+          System.out.println(tryInFinally());
+          System.out.println(withCatch());
+          System.out.println(locals());
+          System.out.println(inSwitch(1) + " " + inSwitch(2));
+        }
+      }
+    `,
+  },
+  {
+    name: "static fields and blocks run in written order when the class is first used",
+    source: `
+      class Counter {
+        static int a = 3;
+        static { a = a * 2; b = 7; }
+        static int b = a + 1;
+        static int c;
+        static { c = a + b; if (c > 5) { int t = c; c = t * 10; } }
+      }
+      class Lazy {
+        static { System.out.println("Lazy"); }
+        static final int CONSTANT = 5;
+        static int value = load();
+        static int load() { System.out.println("load"); return 8; }
+      }
+      class Parent {
+        static int p = show("Parent.p");
+        static { show("Parent-Block"); }
+        static int show(String s) { System.out.println(s); return s.length(); }
+      }
+      class Kid extends Parent {
+        static int k = show("Kid.k");
+        static { show("Kid-Block"); }
+        Kid() { show("Kid()"); }
+        static void hello() { show("hello"); }
+      }
+      class Never {
+        static { System.out.println("nie"); }
+        static final String S = "x" + 1;
+      }
+      enum Color {
+        RED(1), BLUE(2);
+        static int sum;
+        static { for (Color c : values()) sum += c.w; }
+        final int w;
+        Color(int w) { this.w = w; System.out.println("Color " + w); }
+      }
+      class Ping { static int x = Pong.y + 1; static int z = 4; }
+      class Pong { static int y = Ping.x + 10; static { y += Ping.z; } }
+      public class Main {
+        static int start = 5;
+        static { start += 1; System.out.println("Main-Block " + start); }
+        public static void main(String[] args) {
+          System.out.println("main " + Counter.a + " " + Counter.b + " " + Counter.c);
+          System.out.println(Lazy.CONSTANT);
+          System.out.println("vor Lazy");
+          System.out.println(Lazy.value);
+          System.out.println(Never.S);
+          Kid k = null;
+          System.out.println("vor Kid");
+          Kid.hello();
+          new Kid();
+          System.out.println(Color.sum + " " + Color.BLUE);
+          System.out.println(Ping.x + " " + Pong.y);
+        }
+      }
+    `,
+  },
+  {
+    name: "static blocks run before the arguments of new and after those of a static method",
+    source: `
+      class T {
+        static { System.out.println("T init"); }
+        T(int x) { System.out.println("T(" + x + ")"); }
+      }
+      class U {
+        static { System.out.println("U init"); }
+        static void m(int x) { System.out.println("U.m" + x); }
+      }
+      class V {
+        static { System.out.println("V init"); }
+        static int f;
+      }
+      class W {
+        static { System.out.println("W init"); }
+        static int[] a = new int[2];
+      }
+      public class Main {
+        static int arg(int x) { System.out.println("arg" + x); return x; }
+        public static void main(String[] args) {
+          new T(arg(1));
+          U.m(arg(2));
+          V.f = arg(3);
+          W.a[arg(1)] += arg(4);
+          V.f++;
+          System.out.println(V.f + " " + W.a[1]);
+        }
+      }
+    `,
+  },
+  {
+    name: "instance blocks and fields run after super and only once with this()",
+    source: `
+      class A {
+        static int nr = 0;
+        int id = log("A.id");
+        { log("A-Block"); }
+        A() { log("A()"); show(); }
+        static int log(String s) { nr++; System.out.println(nr + s); return nr; }
+        void show() { log("A.show"); }
+      }
+      class B extends A {
+        int x = 7;
+        final int k = 3;
+        final String t;
+        int y;
+        { y = x * 2; log("B-Block " + y); }
+        int z = y + 1;
+        { t = "t" + z; int half = z; z += half; }
+        B() { this(5); log("B() " + z); }
+        B(int a) { super(); log("B(int) " + a + " " + z + t); }
+        void show() { log("B.show " + x + y + z + k + t); }
+      }
+      class C { int x; { x = 7; } }
+      public class Main {
+        public static void main(String[] args) {
+          new B();
+          new B(1);
+          System.out.println(new C().x);
+        }
+      }
+    `,
+  },
+  {
+    name: "HashMap finds keys with their own equals and hashCode",
+    source: `
+      import java.util.HashMap;
+      class Key {
+        int id;
+        String t;
+        Key(int id, String t) { this.id = id; this.t = t; }
+        public boolean equals(Object o) {
+          if (!(o instanceof Key)) return false;
+          Key k = (Key) o;
+          return k.id == id && k.t.equals(t);
+        }
+        public int hashCode() { return id % 3; }
+      }
+      record Pos(int x, int y) { }
+      class Same { int v; Same(int v) { this.v = v; } }
+      public class Main {
+        public static void main(String[] args) {
+          HashMap<Key, Integer> m = new HashMap<>();
+          for (int i = 0; i < 20; i++) m.put(new Key(i, "k"), i);
+          System.out.println(m.put(new Key(4, "k"), 5) + " " + m.get(new Key(4, "k")) + " " + m.get(new Key(4, "x")));
+          System.out.println(m.containsKey(new Key(19, "k")) + " " + m.containsKey(new Key(20, "k")));
+          System.out.println(m.remove(new Key(7, "k")) + " " + m.remove(new Key(7, "k")) + " " + m.size());
+          HashMap<Pos, String> p = new HashMap<>();
+          p.put(new Pos(1, 2), "a");
+          p.put(new Pos(1, 2), "b");
+          p.put(new Pos(2, 1), "c");
+          System.out.println(p.get(new Pos(1, 2)) + p.size() + p.getOrDefault(new Pos(9, 9), "-"));
+          HashMap<Same, Integer> s = new HashMap<>();
+          Same one = new Same(1);
+          s.put(one, 1);
+          s.put(new Same(1), 2);
+          System.out.println(s.size() + " " + s.get(one) + " " + s.get(new Same(1)));
+          HashMap<String, Integer> w = new HashMap<>();
+          for (String x : "der die das der die der".split(" ")) w.put(x, w.getOrDefault(x, 0) + 1);
+          System.out.println(w);
+          w.put(null, 7);
+          System.out.println(w.get(null) + " " + w.containsKey(null) + " " + w.size());
+          HashMap<Integer, String> n = new HashMap<>();
+          for (int i = 40; i > 0; i -= 7) n.put(i, "" + i);
+          System.out.println(n);
+        }
+      }
+    `,
+  },
+  {
+    name: "lists look for equal objects with the equals method of the wanted object",
+    source: `
+      import java.util.ArrayList;
+      class Item {
+        int id;
+        Item(int id) { this.id = id; }
+        public boolean equals(Object o) {
+          System.out.print(id + "? ");
+          return o instanceof Item && ((Item) o).id == id;
+        }
+        public int hashCode() { return id; }
+      }
+      public class Main {
+        public static void main(String[] args) {
+          ArrayList<Item> list = new ArrayList<>();
+          for (int i = 1; i < 5; i++) list.add(new Item(i));
+          System.out.println(list.contains(new Item(3)));
+          System.out.println(list.indexOf(new Item(2)) + " " + list.indexOf(new Item(9)));
+          System.out.println(list.contains(null));
+          list.add(null);
+          System.out.println(list.indexOf(null) + " " + list.indexOf(new Item(9)));
+          ArrayList<String> a = new ArrayList<>();
+          a.add("x");
+          a.add("y");
+          ArrayList<String> b = new ArrayList<>();
+          b.add("x");
+          System.out.println(a.equals(b));
+          b.add("y");
+          System.out.println(a.equals(b) + " " + (a.hashCode() == b.hashCode()));
+        }
+      }
+    `,
+  },
+  {
+    name: "order of evaluation with side effects",
+    source: `
+      class Box {
+        int v;
+        static int made = 0;
+        static int st = 1;
+        Box(int v) { this.v = v; made++; }
+        Box self() { System.out.print("s" + v + " "); return this; }
+        static int twice(int x) { return x * 2; }
+      }
+      public class Main {
+        static int t(int x) { System.out.print("t" + x + " "); return x; }
+        static Box b(int x) { System.out.print("b" + x + " "); return new Box(x); }
+        static int[] arr(int[] a) { System.out.print("arr "); return a; }
+        public static void main(String[] args) {
+          int[] a = {0, 0, 0, 0};
+          arr(a)[t(1)] = t(2);
+          arr(a)[t(2)] += t(3);
+          arr(a)[t(3)]++;
+          System.out.println(a[1] + "" + a[2] + "" + a[3]);
+          b(1).v = t(4);
+          b(2).self().v += t(5);
+          System.out.println();
+          System.out.println(t(1) + t(2) * t(3) - t(4));
+          System.out.println((t(0) == 1 && t(9) == 9) + " " + (t(1) == 1 || t(9) == 9));
+          System.out.println((t(0) == 1 & t(9) == 9) + " " + (t(1) == 1 | t(9) == 9));
+          int i = 1;
+          i = i++ + ++i;
+          System.out.println(i);
+          int j = 5;
+          j += j++ * 2 + j;
+          System.out.println(j);
+          int k = 0;
+          a[k++] = k;
+          System.out.println(a[0] + " " + k);
+          b(7).st = 3;
+          System.out.println(Box.st + " " + b(8).twice(t(4)) + " " + Box.made);
+          int q;
+          int r = q = t(6);
+          System.out.println(q + r);
+          System.out.println(t(1) > 0 ? t(2) : t(3));
+          String s = "a";
+          s += 1 + 2;
+          s += 'c' + 1;
+          s = 1 + 2 + s + 1 + 2;
+          System.out.println(s);
+          int big = 10;
+          big *= 1.5;
+          big -= 0.5;
+          System.out.println(big);
+          char c = 'a';
+          c += 1;
+          c++;
+          System.out.println(c);
+          int m = -7;
+          m >>>= 28;
+          System.out.println(m);
+        }
+      }
+    `,
+  },
+  {
+    name: "arrays know the type of their elements",
+    source: `
+      interface I { }
+      class A implements I { }
+      class B extends A { }
+      public class Main {
+        static void show(Object o) {
+          String s = "";
+          if (o instanceof int[]) s += "int[] ";
+          if (o instanceof char[]) s += "char[] ";
+          if (o instanceof boolean[]) s += "boolean[] ";
+          if (o instanceof String[]) s += "String[] ";
+          if (o instanceof A[]) s += "A[] ";
+          if (o instanceof I[]) s += "I[] ";
+          if (o instanceof int[][]) s += "int[][] ";
+          if (o instanceof Object[]) s += "Object[] ";
+          System.out.println(s);
+        }
+        public static void main(String[] args) {
+          show(new boolean[2]);
+          show(new char[2]);
+          show(new int[] {1});
+          show(new String[1]);
+          show(new A[1]);
+          show(new B[1]);
+          show(new I[0]);
+          show(new int[2][2]);
+          show(new int[2][]);
+          show(new int[2][2][2]);
+          show(new Object[0]);
+          show(null);
+          show("ab".toCharArray());
+          show("a b".split(" "));
+          Object b = new B[2];
+          A[] as = (A[]) b;
+          System.out.println(as.length);
+          Object grid = new boolean[][] {{true}};
+          System.out.println(grid instanceof boolean[][] g && g[0][0]);
+        }
+      }
+    `,
+  },
+  {
+    name: "a cast to an array with another element type",
+    source: `
+      public class Main {
+        public static void main(String[] args) {
+          Object o = new boolean[2];
+          char[] c = (char[]) o;
+          System.out.println(c.length);
+        }
+      }
+    `,
+    expectException: "ClassCastException",
+  },
+  {
+    name: "synchronized runs its block, assert does nothing",
+    source: `
+      public class Main {
+        static int f(Object lock) {
+          synchronized (lock) {
+            int x = 4;
+            for (int i = 0; i < 3; i++) {
+              if (i == 2) return x + i;
+            }
+          }
+          return 0;
+        }
+        synchronized int g() { return 3; }
+        static Object make() { System.out.println("make"); return "lock"; }
+        public static void main(String[] args) {
+          synchronized (make()) { System.out.println("im Block"); }
+          System.out.println(f("a") + " " + new Main().g());
+          a: synchronized (args) {
+            if (args.length == 0) break a;
+            System.out.println("nie");
+          }
+          assert args.length > 100 : make();
+          System.out.println("Ende");
+        }
+      }
+    `,
+  },
+  {
+    name: "synchronized with null",
+    source: `
+      public class Main {
+        public static void main(String[] args) {
+          Object o = null;
+          synchronized (o) { System.out.println("nie"); }
+        }
+      }
+    `,
+    expectException: "NullPointerException",
+  },
+  {
+    name: "a nested class uses the static fields of the outer class",
+    source: `
+      public class Main {
+        static int s = 5;
+        static class Nested {
+          int next = Main.s + 1;
+          static int t = Main.s * 2;
+          int all() { return Main.s + next + t; }
+        }
+        public static void main(String[] args) {
+          System.out.println(new Nested().all());
+        }
+      }
+    `,
+  },
+  {
+    name: "enums and records with static members and their own constructors",
+    source: `
+      enum Op {
+        PLUS("+"), TIMES("*");
+        private final String sign;
+        private static int calls;
+        Op(String sign) { this.sign = sign; }
+        int run(int a, int b) {
+          calls++;
+          return switch (this) { case PLUS -> a + b; case TIMES -> a * b; };
+        }
+        static int calls() { return calls; }
+        static Op of(String s) {
+          for (Op o : values()) if (o.sign.equals(s)) return o;
+          return null;
+        }
+      }
+      record Fraction(int z, int n) {
+        static int count = 0;
+        static final Fraction ONE = new Fraction(1, 1);
+        Fraction {
+          if (n < 0) { z = -z; n = -n; }
+          count++;
+        }
+        Fraction(int z) { this(z, 1); }
+        Fraction times(Fraction o) { return new Fraction(z * o.z, n * o.n()); }
+      }
+      public class Main {
+        static final Op START = Op.of("*");
+        static final int N = Op.values().length;
+        public static void main(String[] args) {
+          System.out.println(START + " " + N + " " + START.run(3, 4) + " " + Op.PLUS.run(3, 4) + " " + Op.calls());
+          System.out.println(Op.valueOf("PLUS").ordinal() + " " + (Op.of("-") == null));
+          Fraction f = new Fraction(1, -2);
+          System.out.println(f + " " + f.times(new Fraction(3)));
+          System.out.println(Fraction.ONE.equals(new Fraction(1)) + " " + Fraction.count);
+          System.out.println(f.hashCode() == new Fraction(-1, 2).hashCode());
+        }
+      }
+    `,
+  },
+  {
+    name: "a toString method that returns null and a record with null",
+    source: `
+      class N { public String toString() { return null; } }
+      record E(String s, Object o) { }
+      public class Main {
+        public static void main(String[] args) {
+          System.out.println("" + new N());
+          System.out.println(new N());
+          E e = new E(null, null);
+          System.out.println(e + " " + e.hashCode() + " " + e.equals(new E(null, null)));
+        }
+      }
+    `,
+  },
+];
+
+/** Java refuses to compile each of these programs, and so does the workshop. */
+const LANGUAGE_COMPILE_ERROR_CASES: readonly (readonly [name: string, declarations: string, statements: string])[] = [
+  ["an unknown label", "", "for (;;) { break aussen; }"],
+  ["continue with the label of a block", "", "a: { while (true) { continue a; } }"],
+  ["a label outside of its statement", "", "a: { } while (true) { break a; }"],
+  ["return out of a switch expression", "", "int x = switch (args.length) { case 0: return; default: yield 1; };"],
+  ["break out of a switch expression", "", "while (true) { int x = switch (args.length) { case 0: break; default: yield 1; }; }"],
+  ["yield outside of a switch expression", "", "yield 5;"],
+  ["a switch expression without default", "", "int x = switch (args.length) { case 0 -> 1; };"],
+  ["a switch expression with a case without value", "", "int x = switch (args.length) { case 0 -> { } default -> 1; };"],
+  ["a class without a method of its interface", "interface I { int f(); } class A implements I { }", ""],
+  ["a class without an abstract method of its superclass", "abstract class A { abstract int f(); } class B extends A { }", ""],
+  ["two default methods without an own one", "interface I { default int f() { return 1; } } interface J { default int f() { return 2; } } class A implements I, J { }", ""],
+  ["a method without body", "class A { int f(); }", ""],
+  ["new with an abstract class", "abstract class A { }", "new A();"],
+  ["new with an interface", "interface I { }", "new I();"],
+  ["Interface.super for an interface that is not implemented directly", "interface I { default int f() { return 1; } } class A implements I { } class B extends A { int g() { return I.super.f(); } }", ""],
+  ["Interface.super for a method without body", "interface I { int f(); } class A implements I { public int f() { return I.super.f(); } }", ""],
+  ["an unknown type of a field", "class A { Gibtsnicht g; }", ""],
+  ["an unknown type of a parameter", "class A { void f(Gibtsnicht g) { } }", ""],
+  ["an unknown return type", "class A { Gibtsnicht f() { return null; } }", ""],
+  ["an endless loop left without a value", "class A { int f() { for (;;) { break; } } }", ""],
+];
+
+const LANGUAGE_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
+  ...LANGUAGE_CASES.map(({ source, ...rest }) => ({
+    ...rest,
+    files: [{ name: "Main.java", source }],
+    withLibrary: true,
+  })),
+  ...LANGUAGE_COMPILE_ERROR_CASES.map(([name, declarations, statements]) => ({
+    name: `${name} does not compile`,
+    files: [
+      {
+        name: "Main.java",
+        source: `${declarations} public class Main { public static void main(String[] args) { ${statements} } }`,
+      },
+    ],
+    expectCompileError: true,
+  })),
+];
+
+const ALL_DIFFERENTIAL_CASES = [
+  ...DIFFERENTIAL_CASES,
+  ...TEXT_DIFFERENTIAL_CASES,
+  ...LANGUAGE_DIFFERENTIAL_CASES,
+];
 
 /**
  * What real Java prints for each case that runs to the end. Machines without a JDK (such as the
@@ -1898,7 +2882,8 @@ describe("End-to-End Java-to-Bytecode Execution & OpenJDK 25 Differential Oracle
       }
 
       const inputs = tc.files.map((f) => ({ uri: `ws:///${f.name}`, source: f.source }));
-      const engineRes = compileAndRunJava(inputs, {
+      const run = tc.withLibrary ? compileAndRunJavaWithStdlib : compileAndRunJava;
+      const engineRes = run(inputs, {
         compilationMode: tc.compactSource ? "compact_source" : "standard",
       });
 

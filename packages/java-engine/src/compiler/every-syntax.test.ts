@@ -1,0 +1,305 @@
+import { describe, expect, it } from "vitest";
+import { compileAndRunJavaWithStdlib } from "../stdlib/index.js";
+import { parseJava, SyntaxKind, type SyntaxNode } from "../syntax/index.js";
+
+/**
+ * No syntax may be skipped silently: a program with it either prints what Java prints, or it is
+ * rejected with a message at the line marked with `// !`.
+ */
+type Program = {
+  readonly statements?: string;
+  readonly declarations?: string;
+} & ({ readonly prints: string } | { readonly rejected: string });
+
+function sourceOf({ statements = "", declarations = "" }: Program): string {
+  return `${declarations}\npublic class Main {\n  public static void main(String[] args) {\n${statements}\n  }\n}\n`;
+}
+
+function expectOutcome(program: Program): void {
+  const source = sourceOf(program);
+  const res = compileAndRunJavaWithStdlib(source);
+  if ("prints" in program) {
+    expect(res.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    expect(res.trap ?? null).toBeNull();
+    expect(res.stdout.trimEnd().replaceAll("\n", " ")).toBe(program.prints);
+    return;
+  }
+  const markedLine = source.split("\n").findIndex((l) => l.includes("// !")) + 1;
+  expect(markedLine).toBeGreaterThan(0);
+  expect(res.compiled).toBe(false);
+  const messages = res.diagnostics.map((d) => `${d.lineCol.start.line}: ${d.headline}`);
+  expect(messages).toContain(`${markedLine}: ${program.rejected}`);
+}
+
+const BOX = "class Box<T> { T v; Box(T v) { this.v = v; } T get() { return v; } }";
+const notSupported = (feature: string): string => `Die Werkstatt unterstützt ${feature} nicht.`;
+
+/** One program for each kind of node the parser can create. */
+const PROGRAMS: Record<keyof typeof SyntaxKind, Program> = {
+  CompilationUnit: { statements: "System.out.println(1);", prints: "1" },
+  PackageDecl: { declarations: "package schule;", statements: "System.out.println(1);", prints: "1" },
+  ImportDecl: {
+    declarations: "import java.util.ArrayList;",
+    statements: "ArrayList<String> l = new ArrayList<>(); l.add(\"a\"); System.out.println(l.size());",
+    prints: "1",
+  },
+  QualifiedName: { declarations: "import java.util.*;", statements: "System.out.println(1);", prints: "1" },
+  ClassDecl: { declarations: "class A { int f() { return 3; } }", statements: "System.out.println(new A().f());", prints: "3" },
+  InterfaceDecl: {
+    declarations: "interface I { default int f() { return 4; } }\nclass A implements I { }",
+    statements: "I i = new A(); System.out.println(i.f());",
+    prints: "4",
+  },
+  EnumDecl: { declarations: "enum E { X, Y }", statements: "System.out.println(E.Y.ordinal());", prints: "1" },
+  RecordDecl: { declarations: "record P(int x) { }", statements: "System.out.println(new P(2));", prints: "P[x=2]" },
+  RecordHeader: { declarations: "record P(int x, int y) { }", statements: "System.out.println(new P(2, 3).y());", prints: "3" },
+  RecordComponent: { declarations: "record P(String s) { }", statements: "System.out.println(new P(\"a\").s());", prints: "a" },
+  EnumBody: { declarations: "enum E { X; int f() { return 5; } }", statements: "System.out.println(E.X.f());", prints: "5" },
+  EnumConstant: {
+    declarations: "enum E { X(7); int w; E(int w) { this.w = w; } }",
+    statements: "System.out.println(E.X.w);",
+    prints: "7",
+  },
+  ClassBody: { declarations: "class A { int a = 1; int b = a + 1; }", statements: "System.out.println(new A().b);", prints: "2" },
+  FieldDecl: {
+    declarations: "class A { static int a = 1, b = 2; }",
+    statements: "System.out.println(A.a + A.b);",
+    prints: "3",
+  },
+  VariableDeclarator: { statements: "int a = 1, b[] = {5, 6}; System.out.println(a + b[1]);", prints: "7" },
+  MethodDecl: { declarations: "class A { static int f(int x) { return x * 2; } }", statements: "System.out.println(A.f(4));", prints: "8" },
+  ConstructorDecl: {
+    declarations: "class A { int a; A() { this(6); } A(int a) { this.a = a; } }",
+    statements: "System.out.println(new A().a);",
+    prints: "6",
+  },
+  InitializerBlock: {
+    declarations: "class A { static int s; int a; static { s = 5; } { a = s + 2; } }",
+    statements: "System.out.println(A.s + \" \" + new A().a);",
+    prints: "5 7",
+  },
+  ParameterList: { declarations: "class A { static int f(int a, int b) { return a - b; } }", statements: "System.out.println(A.f(5, 3));", prints: "2" },
+  Parameter: { declarations: "class A { static int f(final int a[]) { return a[0]; } }", statements: "System.out.println(A.f(new int[] {9}));", prints: "9" },
+  ThrowsClause: { declarations: "class A { static int f() throws RuntimeException { return 1; } }", statements: "System.out.println(A.f());", prints: "1" },
+  ModifierList: {
+    declarations: "abstract class A { protected static final int N = 4; }",
+    statements: "A.N = 5; // !",
+    rejected: "Konstante 'N' (final) darf nicht neu zugewiesen werden.",
+  },
+  Annotation: {
+    declarations: "class A {\n@Override public String tostring() { return \"\"; } // !\n}",
+    rejected: "Die Methode 'tostring()' überschreibt keine andere Methode.",
+  },
+  AnnotationArgumentList: {
+    declarations: "class A { @SuppressWarnings(\"unused\") int f() { return 2; } }",
+    statements: "System.out.println(new A().f());",
+    prints: "2",
+  },
+  TypeParameterList: { declarations: BOX, statements: "Box<Integer> b = new Box<>(5); System.out.println(b.get() + 1);", prints: "6" },
+  TypeParameter: {
+    declarations: "class A { int f() { return 3; } }\nclass Box<T extends A> { T v; int g() { return v.f(); } }",
+    statements: "Box<A> b = new Box<>(); b.v = new A(); System.out.println(b.g());",
+    prints: "3",
+  },
+  TypeArgumentList: { declarations: BOX, statements: "Box<String> b = new Box<String>(\"x\"); System.out.println(b.get().length());", prints: "1" },
+  TypeReference: { declarations: "class A {\nGibtsnicht g; // !\n}", rejected: "Unbekanntes Symbol: Typ 'Gibtsnicht' wurde nicht gefunden." },
+  WildcardType: { declarations: BOX, statements: "Box<?> b = new Box<String>(\"x\"); System.out.println(b.get());", prints: "x" },
+  ArrayType: { statements: "int[][] a = {{1}, {2, 3}}; System.out.println(a[1][1]);", prints: "3" },
+  PrimitiveType: { statements: "long l = 1L << 40; char c = 'a'; double d = 1; boolean b = true; System.out.println(l + \" \" + c + d + b);", prints: "1099511627776 a1.0true" },
+  Block: { statements: "{ int x = 1; System.out.println(x); } { int x = 2; System.out.println(x); }", prints: "1 2" },
+  LocalVarDeclStmt: { statements: "var x = 5; final int y = x + 1; System.out.println(y);", prints: "6" },
+  IfStmt: { statements: "if (args.length > 0) System.out.println(1); else System.out.println(2);", prints: "2" },
+  WhileStmt: { statements: "int i = 0; while (i < 3) i++; System.out.println(i);", prints: "3" },
+  DoWhileStmt: { statements: "int i = 9; do i++; while (i < 3); System.out.println(i);", prints: "10" },
+  ForStmt: { statements: "int s = 0; for (int i = 0, j = 5; i < j; i++, j--) s += j; System.out.println(s);", prints: "12" },
+  EnhancedForStmt: { statements: "int s = 0; for (int v : new int[] {1, 2}) s += v; System.out.println(s);", prints: "3" },
+  SwitchStmt: { statements: "switch (2) { case 1: System.out.println(1); case 2: System.out.println(2); case 3: System.out.println(3); }", prints: "2 3" },
+  SwitchBlock: { statements: "int x = 1; switch (x) { } System.out.println(x);", prints: "1" },
+  SwitchRule: { statements: "switch (2) { case 2 -> System.out.println(2); default -> System.out.println(9); }", prints: "2" },
+  SwitchLabel: { statements: "switch (3) { case 1, 3: System.out.println(\"a\"); break; default: System.out.println(\"b\"); }", prints: "a" },
+  TryStmt: { statements: "try { System.out.println(1); } finally { System.out.println(2); }", prints: "1 2" },
+  ResourceList: { statements: "try (Object o = null) { } // !", rejected: notSupported("'try' mit runden Klammern") },
+  Resource: { statements: "try (var o = \"a\"; var p = \"b\") { } // !", rejected: notSupported("'try' mit runden Klammern") },
+  CatchClause: { statements: "try { System.out.println(1); } catch (RuntimeException e) { System.out.println(2); }", prints: "1" },
+  FinallyClause: {
+    declarations: "class A { static int f() { try { return 1; } finally { System.out.println(\"finally\"); } } }",
+    statements: "System.out.println(A.f());",
+    prints: "finally 1",
+  },
+  ReturnStmt: { statements: "System.out.println(1); if (args.length == 0) return; System.out.println(2);", prints: "1" },
+  ThrowStmt: { statements: "throw new RuntimeException(\"x\"); // !", rejected: notSupported("'throw'") },
+  BreakStmt: { statements: "int n = 0; a: for (;;) { for (;;) { n++; break a; } } System.out.println(n);", prints: "1" },
+  ContinueStmt: {
+    statements: "int n = 0; a: for (int i = 0; i < 3; i++) { for (;;) { n++; continue a; } } System.out.println(n);",
+    prints: "3",
+  },
+  AssertStmt: { statements: "assert args.length > 5; System.out.println(1);", prints: "1" },
+  SynchronizedStmt: { statements: "synchronized (args) { System.out.println(1); }", prints: "1" },
+  LabeledStmt: { statements: "a: { System.out.println(1); if (args.length == 0) break a; System.out.println(2); }", prints: "1" },
+  ExprStmt: { statements: "int i = 0; i++; i += 2; System.out.println(i);", prints: "3" },
+  EmptyStmt: { statements: ";; System.out.println(1);", prints: "1" },
+  YieldStmt: { statements: "int x = 2; System.out.println(switch (x) { case 2: yield 20; default: yield 0; });", prints: "20" },
+  BinaryExpr: { statements: "System.out.println((7 / 2 + 7 % 2) + \" \" + (5 & 3 | 8 ^ 2) + \" \" + (-17 >>> 28));", prints: "4 11 15" },
+  AssignmentExpr: { statements: "int a; int b = a = 3; boolean c = false; c |= b > 2; System.out.println(a + b + \" \" + c);", prints: "6 true" },
+  TernaryExpr: { statements: "System.out.println(args.length == 0 ? 1 : 2);", prints: "1" },
+  UnaryExpr: { statements: "int i = 1; System.out.println(-i + \" \" + ~i + \" \" + ++i + \" \" + !true);", prints: "-1 -2 2 false" },
+  PostfixExpr: { statements: "int i = 1; System.out.println(i++ + i-- + i);", prints: "4" },
+  CastExpr: { statements: "System.out.println((int) 3.9 + (char) 98);", prints: "101" },
+  InstanceofExpr: { statements: "Object o = new boolean[1]; System.out.println((o instanceof boolean[]) + \" \" + (o instanceof char[]));", prints: "true false" },
+  TypePattern: { statements: "Object o = \"abc\"; if (o instanceof String s) System.out.println(s.length());", prints: "3" },
+  ParenthesizedExpr: { statements: "System.out.println((1 + 2) * 3);", prints: "9" },
+  CallExpr: { statements: "System.out.println(Math.max(3, 4));", prints: "4" },
+  ArgumentList: { statements: "System.out.println(\"abcd\".substring(1, 3));", prints: "bc" },
+  MemberAccessExpr: { declarations: "class A { A next; int v = 2; }", statements: "A a = new A(); a.next = new A(); a.next.v = 5; System.out.println(a.next.v);", prints: "5" },
+  ArrayAccessExpr: { statements: "int[] a = {1, 2}; a[0] += a[1]; System.out.println(a[0]);", prints: "3" },
+  NewExpr: { declarations: "class A { public String toString() { return \"A\"; } }", statements: "System.out.println(new A());", prints: "A" },
+  ArrayCreationExpr: { statements: "int[][] a = new int[2][3]; System.out.println(a[1].length + a[1][2]);", prints: "3" },
+  ArrayInitializer: { statements: "String[] a = {\"a\", \"b\"}; System.out.println(a[1]);", prints: "b" },
+  LambdaExpr: { statements: "Runnable r = () -> { }; // !", rejected: notSupported("Lambda-Ausdrücke (->)") },
+  MethodRefExpr: { statements: "Runnable r = Main::new; // !", rejected: notSupported("Methodenverweise (::)") },
+  SwitchExpr: { statements: "String s = switch (3) { case 1, 2 -> \"a\"; default -> { yield \"b\"; } }; System.out.println(s);", prints: "b" },
+  LiteralExpr: { statements: "System.out.println(0x1F + 0b11 + 1_000 + \" \" + 2L + 1.5 + 'c' + true + null);", prints: "1034 21.5ctruenull" },
+  IdentifierExpr: { statements: "int größe = 3; System.out.println(größe);", prints: "3" },
+  ThisExpr: { declarations: "class A { int v = 1; int f(int v) { return this.v + v; } }", statements: "System.out.println(new A().f(4));", prints: "5" },
+  SuperExpr: {
+    declarations: "class A { public String toString() { return \"A\"; } }\nclass B extends A { public String toString() { return \"B\" + super.toString(); } }",
+    statements: "System.out.println(new B());",
+    prints: "BA",
+  },
+  ClassLiteralExpr: { statements: "System.out.println(String.class); // !", rejected: notSupported("'.class'") },
+  ErrorNode: { statements: "int x = ; // !", rejected: "Syntaxfehler: einen Ausdruck erwartet." },
+};
+
+/** Forms the workshop cannot run although other programs with the same kind of node work. */
+const REJECTED_FORMS: Record<string, Program> = {
+  "byte": { statements: "byte b = 1; // !", rejected: notSupported("den Typ 'byte'") },
+  "short": { statements: "short s = 1; // !", rejected: notSupported("den Typ 'short'") },
+  "float": { statements: "float f = 1; // !", rejected: notSupported("den Typ 'float'") },
+  "a float literal": { statements: "double d = 1.5f; // !", rejected: notSupported("Zahlen vom Typ 'float'") },
+  "a class in a method": {
+    statements: "class A { } // !",
+    rejected: notSupported("Klassen, Interfaces, Records und Enums innerhalb einer Methode"),
+  },
+  "a record in a method": {
+    statements: "record A(int x) { } // !",
+    rejected: notSupported("Klassen, Interfaces, Records und Enums innerhalb einer Methode"),
+  },
+  "a class without a name": {
+    declarations: "class A { }",
+    statements: "A a = new A() { }; // !",
+    rejected: notSupported("Klassen ohne Namen (new ... { ... })"),
+  },
+  "an enum constant with a body": {
+    declarations: "enum E { X { } } // !",
+    rejected: notSupported("eigene Methoden für einzelne Enum-Konstanten"),
+  },
+  "a method with a type parameter": {
+    declarations: "class A {\n<T> T f(T t) { return t; } // !\n}",
+    rejected: notSupported("Methoden mit eigenem Typparameter (<T>)"),
+  },
+  "a method with any number of arguments": {
+    declarations: "class A {\nint f(int... v) { return v.length; } // !\n}",
+    rejected: notSupported("Parameter mit beliebig vielen Werten (...)"),
+  },
+  "a record with any number of values": {
+    declarations: "record A(int... v) { } // !",
+    rejected: notSupported("Parameter mit beliebig vielen Werten (...)"),
+  },
+  "an own annotation": { declarations: "@interface A { } // !", rejected: notSupported("eigene Annotationen (@interface)") },
+  "new after an object": {
+    declarations: "class A { class B { } }",
+    statements: "A a = new A(); Object b = a.new B(); // !",
+    rejected: notSupported("'new' hinter einem Objekt (objekt.new Klasse())"),
+  },
+  "a cast to several types": {
+    declarations: "interface I { }\ninterface J { }",
+    statements: "Object o = null; Object p = (I & J) o; // !",
+    rejected: notSupported("die Umwandlung in mehrere Typen zugleich (&)"),
+  },
+  "a type after case": {
+    statements: "Object o = 1;\nswitch (o) {\ncase String s -> { } // !\ndefault -> { }\n}",
+    rejected: notSupported("Typen hinter 'case'"),
+  },
+  "case null": {
+    statements: "String s = null;\nswitch (s) {\ncase null -> { } // !\ndefault -> { }\n}",
+    rejected: notSupported("'case null'"),
+  },
+  "a class with the name of a built-in class": {
+    declarations: "class Integer { int v; } // !",
+    rejected: notSupported("eine eigene Klasse mit dem Namen 'Integer'"),
+  },
+  "a block in an interface": {
+    declarations: "interface I {\n{ } // !\n}",
+    rejected: "Ein Block in geschweiften Klammern darf nicht direkt im Interface stehen.",
+  },
+  "the object of an outer class": {
+    declarations: "class A { int v; class B {\nint f() { return A.this.v; } // !\n} }",
+    rejected: notSupported("'A.this' an dieser Stelle"),
+  },
+};
+
+/** Programs Java rejects as well, because a part is missing or in the wrong place. */
+const INCOMPLETE_PROGRAMS: Record<string, Program> = {
+  "an unknown label": { statements: "while (true) { break aussen; } // !", rejected: "Die Sprungmarke 'aussen' gibt es hier nicht." },
+  "yield outside of a switch": { statements: "yield 5; // !", rejected: "'yield' ist nur in einem 'switch' erlaubt, der einen Wert liefert." },
+  "return inside a switch expression": {
+    statements: "int x = switch (1) {\ncase 1: return; // !\ndefault: yield 1; };",
+    rejected: "'return' darf nicht aus einem 'switch' herausspringen, der einen Wert liefert.",
+  },
+  "a switch expression without default": { statements: "int x = switch (1) { case 1 -> 2; }; // !", rejected: "Dieser 'switch' liefert nicht für jeden Fall einen Wert." },
+  "a switch expression with a case without value": {
+    statements: "int x = switch (1) {\ncase 1 -> { } // !\ndefault -> 2; };",
+    rejected: "In diesem Fall liefert der 'switch' keinen Wert.",
+  },
+  "a missing method of an interface": {
+    declarations: "interface I { int f(int x); }\nclass A implements I { } // !",
+    rejected: "In der Klasse 'A' fehlt die Methode 'f(int)' aus 'I'.",
+  },
+  "two default methods with the same head": {
+    declarations:
+      "interface I { default int f() { return 1; } }\ninterface J { default int f() { return 2; } }\nclass A implements I, J { } // !",
+    rejected: "'A' erbt die Methode 'f()' aus mehreren Interfaces und muss sie selbst festlegen.",
+  },
+  "a method without body": { declarations: "class A {\nint f(); // !\n}", rejected: "Die Methode 'f' hat keinen Inhalt." },
+  "new with an abstract class": { declarations: "abstract class A { }", statements: "new A(); // !", rejected: "Von 'A' kann kein Objekt mit 'new' erzeugt werden." },
+  "super for a method without body": {
+    declarations: "abstract class A { abstract int f(); }\nclass B extends A {\nint f() { return super.f(); } // !\n}",
+    rejected: "Die Methode 'f()' hat in 'A' keinen Inhalt.",
+  },
+};
+
+function kindsIn(node: SyntaxNode, found = new Set<SyntaxKind>()): Set<SyntaxKind> {
+  found.add(node.kind);
+  for (const child of node.children()) kindsIn(child, found);
+  return found;
+}
+
+describe("every kind of syntax runs like Java or is rejected", () => {
+  it("has a program for each kind the parser knows", () => {
+    expect(Object.keys(PROGRAMS).sort()).toEqual(Object.keys(SyntaxKind).sort());
+  });
+
+  for (const [name, program] of Object.entries(PROGRAMS)) {
+    it(name, () => {
+      const { root } = parseJava(sourceOf(program), { uri: "ws:///Main.java", compilationMode: "standard" });
+      expect(kindsIn(root)).toContain(SyntaxKind[name as keyof typeof SyntaxKind]);
+      expectOutcome(program);
+    });
+  }
+
+  for (const [name, program] of Object.entries(REJECTED_FORMS)) {
+    it(`rejects ${name}`, () => expectOutcome(program));
+  }
+
+  for (const [name, program] of Object.entries(INCOMPLETE_PROGRAMS)) {
+    it(`rejects ${name}`, () => expectOutcome(program));
+  }
+
+  it("points out that assert is not checked", () => {
+    const res = compileAndRunJavaWithStdlib(sourceOf({ statements: "assert 1 > 2;", prints: "" }));
+    expect(res.exitStatus).toBe("ok");
+    expect(res.diagnostics.map((d) => `${d.severity} ${d.lineCol.start.line}: ${d.headline}`)).toEqual([
+      "warning 4: 'assert' wird beim Ausführen übersprungen.",
+    ]);
+  });
+});

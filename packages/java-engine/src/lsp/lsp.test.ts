@@ -31,6 +31,18 @@ describe("@oide/java-engine/lsp — JavaLanguageService", () => {
       expect(enqueueItem?.detail).toContain("enqueue(String");
     });
 
+    it("completes the variables of a static block", () => {
+      const source = `public class Main {
+  static int[] squares = new int[5];
+  static {
+    int half = 2;
+    ha
+  }
+}`;
+      const items = lsp.getCompletions(URI, source, source.indexOf("ha\n") + 2);
+      expect(items.find((i) => i.label === "half")?.detail).toBe("int half");
+    });
+
     it("ranks partial prefix completions on `q.en`", () => {
       const source = `public class Main {
   public static void main(String[] args) {

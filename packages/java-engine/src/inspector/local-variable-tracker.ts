@@ -39,7 +39,9 @@ export class LocalVariableTracker {
   }
 
   hasValue(depth: number, slot: LocalSlotDebugInfo): boolean {
-    return this.frames[depth]?.live.has(slot) === true;
+    const frame = this.frames[depth];
+    if (frame === undefined || !frame.live.has(slot)) return false;
+    return slot.hidden?.some((r) => r.fromPc <= frame.pc && frame.pc < r.toPc) !== true;
   }
 
   private enterFrame(): void {

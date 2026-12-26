@@ -124,7 +124,7 @@ export const Q2_ARRAY_LIST_SOURCE = `public class ArrayList<E> {
       }
     } else {
       for (int i = 0; i < this.size; i++) {
-        if (this.elements[i] != null && o.equals(this.elements[i])) {
+        if (o.equals(this.elements[i])) {
           return i;
         }
       }
@@ -137,6 +137,36 @@ export const Q2_ARRAY_LIST_SOURCE = `public class ArrayList<E> {
       this.elements[i] = null;
     }
     this.size = 0;
+  }
+
+  public boolean equals(Object o) {
+    if (o == this) {
+      return true;
+    }
+    if (!(o instanceof ArrayList)) {
+      return false;
+    }
+    ArrayList other = (ArrayList) o;
+    if (other.size != this.size) {
+      return false;
+    }
+    for (int i = 0; i < this.size; i++) {
+      Object a = this.elements[i];
+      Object b = other.elements[i];
+      if (a == null ? b != null : !a.equals(b)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  public int hashCode() {
+    int h = 1;
+    for (int i = 0; i < this.size; i++) {
+      Object elem = this.elements[i];
+      h = 31 * h + (elem == null ? 0 : elem.hashCode());
+    }
+    return h;
   }
 
   // Used by String.join(delimiter, list).
@@ -194,10 +224,11 @@ export const Q2_HASH_MAP_SOURCE = `public class HashMap<K, V> {
     if (key == null) {
       return 0;
     }
-    int h = OideInternal.hashCode(key);
+    int h = key.hashCode();
     return h ^ (h >>> 16);
   }
 
+  // Asks the given key, not the stored one, as in Java.
   private boolean keysEqual(Object a, Object b) {
     if (a == b) {
       return true;
@@ -205,20 +236,26 @@ export const Q2_HASH_MAP_SOURCE = `public class HashMap<K, V> {
     if (a == null || b == null) {
       return false;
     }
-    return a.equals(b);
+    return b.equals(a);
   }
 
   private void resize() {
     int newCap = this.buckets.length * 2;
     Object[] newBuckets = new Object[newCap];
+    Object[] tails = new Object[newCap];
     int mask = newCap - 1;
     for (int i = 0; i < this.buckets.length; i++) {
       MapEntry<K, V> cur = (MapEntry<K, V>) this.buckets[i];
       while (cur != null) {
         MapEntry<K, V> next = cur.next;
         int idx = cur.hash & mask;
-        cur.next = (MapEntry<K, V>) newBuckets[idx];
-        newBuckets[idx] = cur;
+        cur.next = null;
+        if (tails[idx] == null) {
+          newBuckets[idx] = cur;
+        } else {
+          ((MapEntry<K, V>) tails[idx]).next = cur;
+        }
+        tails[idx] = cur;
         cur = next;
       }
     }
@@ -229,18 +266,23 @@ export const Q2_HASH_MAP_SOURCE = `public class HashMap<K, V> {
   public V put(K key, V value) {
     int h = this.computeHash(key);
     int idx = h & (this.buckets.length - 1);
-    MapEntry<K, V> head = (MapEntry<K, V>) this.buckets[idx];
-    MapEntry<K, V> cur = head;
+    MapEntry<K, V> last = null;
+    MapEntry<K, V> cur = (MapEntry<K, V>) this.buckets[idx];
     while (cur != null) {
       if (cur.hash == h && this.keysEqual(cur.key, key)) {
         V old = cur.value;
         cur.value = value;
         return old;
       }
+      last = cur;
       cur = cur.next;
     }
-    MapEntry<K, V> entry = new MapEntry<K, V>(key, value, h, head);
-    this.buckets[idx] = entry;
+    MapEntry<K, V> entry = new MapEntry<K, V>(key, value, h, null);
+    if (last == null) {
+      this.buckets[idx] = entry;
+    } else {
+      last.next = entry;
+    }
     this.size = this.size + 1;
     if (this.size > this.threshold) {
       this.resize();
@@ -333,6 +375,43 @@ export const Q2_HASH_MAP_SOURCE = `public class HashMap<K, V> {
       }
     }
     return result;
+  }
+
+  public boolean equals(Object o) {
+    if (o == this) {
+      return true;
+    }
+    if (!(o instanceof HashMap)) {
+      return false;
+    }
+    HashMap other = (HashMap) o;
+    if (other.size != this.size) {
+      return false;
+    }
+    for (int i = 0; i < this.buckets.length; i++) {
+      MapEntry<K, V> cur = (MapEntry<K, V>) this.buckets[i];
+      while (cur != null) {
+        Object value = other.get(cur.key);
+        if (cur.value == null ? value != null || !other.containsKey(cur.key) : !cur.value.equals(value)) {
+          return false;
+        }
+        cur = cur.next;
+      }
+    }
+    return true;
+  }
+
+  public int hashCode() {
+    int h = 0;
+    for (int i = 0; i < this.buckets.length; i++) {
+      MapEntry<K, V> cur = (MapEntry<K, V>) this.buckets[i];
+      while (cur != null) {
+        int keyHash = cur.key == null ? 0 : cur.key.hashCode();
+        h = h + (keyHash ^ (cur.value == null ? 0 : cur.value.hashCode()));
+        cur = cur.next;
+      }
+    }
+    return h;
   }
 
   public String toString() {

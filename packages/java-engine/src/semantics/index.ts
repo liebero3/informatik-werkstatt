@@ -62,6 +62,8 @@ export {
   type SemanticDiagnosticInput,
 } from "./diagnostics.js";
 
+export { hasBody, MethodResolver } from "./method-resolution.js";
+
 export {
   analyzeProgram,
   makeNodeKey,
@@ -71,6 +73,7 @@ export {
   type ConstructorSymbol,
   type EnumConstantSymbol,
   type FieldSymbol,
+  type InitializerSymbol,
   type LocalVarSymbol,
   type MethodSymbol,
   type ParameterSymbol,

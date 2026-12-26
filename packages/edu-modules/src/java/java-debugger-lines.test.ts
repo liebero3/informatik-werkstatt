@@ -1040,9 +1040,7 @@ describe("variable values", () => {
       "15: c=42 after=43",
       "20:",
       "10:",
-      "13:",
-      "14: c=42",
-      "15: c=42 after=43",
+      "11: c=Objekt",
       "21:",
     ]);
   });
@@ -1462,5 +1460,192 @@ describe("around the debugger", () => {
     );
     expect(moveJavaBreakpoints(all, "ws:///A.java", null)).toEqual(new Map([[MAIN, new Set([3])]]));
     expect(moveJavaBreakpoints(all, "ws:///C.java", null)).toBe(all);
+  });
+});
+
+/** Lines and variables were compared with the debugger of Java 25. */
+describe("Java debugger follows jumps, finally and initializers (#221)", () => {
+  /** `Main.f 3: a=1` per step; steps in the middle of a line after a call are left out. */
+  function trace(session: JavaDebugSession): string[] {
+    const out: string[] = [];
+    for (let rec = session.steps[0]!; !rec.halted; rec = stepJavaDebugForward(session)) {
+      if (rec.returnedFrom !== null) continue;
+      const vars = Object.entries(variables(rec)).map(([name, v]) => `${name}=${v.replace(/ #\d+/, "")}`);
+      out.push(`${rec.displayMethodName} ${rec.line}: ${vars.join(" ")}`.trimEnd());
+    }
+    return out;
+  }
+
+  it("runs a finally block before the jump that leaves it, without the variables of the try block", () => {
+    const session = start(`public class Main {
+  static int s = 1;
+  static int jumps(int x) {
+    for (int i = 0; i < 2; i++) {
+      try {
+        int a = x;
+        if (i == 0)
+          continue;
+        s += a;
+        break;
+      } finally {
+        s += 1;
+      }
+    }
+    int y = switch (x) {
+      case 1: {
+        try {
+          int b = 5;
+          yield b;
+        } finally {
+          s += 2;
+        }
+      }
+      default:
+        yield 0;
+    };
+    outer:
+    for (int k = 0; k < 3; k++) {
+      for (int m : new int[] {7, 8}) {
+        if (k == 0) continue outer;
+        break outer;
+      }
+    }
+    try {
+      int c = y;
+      return c + s;
+    } finally {
+      s = 0;
+    }
+  }
+  public static void main(String[] args) {
+    System.out.println(jumps(1));
+  }
+}
+`);
+    expect(trace(session).filter((l) => l.startsWith("Main.jumps"))).toEqual([
+      "Main.jumps 4: x=1",
+      "Main.jumps 6: x=1 i=0",
+      "Main.jumps 7: x=1 i=0 a=1",
+      "Main.jumps 12: x=1 i=0",
+      "Main.jumps 8: x=1 i=0 a=1",
+      "Main.jumps 4: x=1 i=0",
+      "Main.jumps 6: x=1 i=1",
+      "Main.jumps 7: x=1 i=1 a=1",
+      "Main.jumps 9: x=1 i=1 a=1",
+      "Main.jumps 12: x=1 i=1",
+      "Main.jumps 10: x=1 i=1 a=1",
+      "Main.jumps 15: x=1",
+      "Main.jumps 18: x=1",
+      "Main.jumps 19: x=1 b=5",
+      "Main.jumps 21: x=1",
+      "Main.jumps 28: x=1 y=5",
+      "Main.jumps 29: x=1 y=5 k=0",
+      "Main.jumps 30: x=1 y=5 k=0 m=7",
+      "Main.jumps 28: x=1 y=5 k=0",
+      "Main.jumps 29: x=1 y=5 k=1",
+      "Main.jumps 30: x=1 y=5 k=1 m=7",
+      "Main.jumps 31: x=1 y=5 k=1 m=7",
+      "Main.jumps 35: x=1 y=5",
+      "Main.jumps 36: x=1 y=5 c=5",
+      "Main.jumps 38: x=1 y=5",
+      "Main.jumps 36: x=1 y=5 c=5",
+    ]);
+  });
+
+  it("stops in initializer blocks, field values, default methods and synchronized blocks", () => {
+    const session = start(`interface Shape {
+  int sides();
+  default int twice() {
+    int n = sides();
+    return n * 2;
+  }
+}
+class Figure {
+  int a = 1;
+  {
+    int h = a + 1;
+    a = h * 2;
+  }
+  Figure(int p) {
+    a += p;
+  }
+}
+class Square extends Figure implements Shape {
+  int b = a * 10;
+  Square() {
+    super(3);
+    b++;
+  }
+  public int sides() {
+    synchronized (this) {
+      return 4;
+    }
+  }
+}
+public class Main {
+  public static void main(String[] args) {
+    Square q = new Square();
+    System.out.println(q.b + q.twice());
+    assert q.b > 0;
+    System.out.println("Ende");
+  }
+}
+`);
+    expect(trace(session)).toEqual([
+      "Main.main 32:",
+      "Square (Konstruktor) 21: this=Objekt",
+      "Figure (Konstruktor) 9: this=Objekt p=3",
+      "Figure (Konstruktor) 11: this=Objekt p=3",
+      "Figure (Konstruktor) 12: this=Objekt p=3 h=2",
+      "Figure (Konstruktor) 15: this=Objekt p=3",
+      "Figure (Konstruktor) 16: this=Objekt p=3",
+      "Square (Konstruktor) 19: this=Objekt",
+      "Square (Konstruktor) 22: this=Objekt",
+      "Square (Konstruktor) 23: this=Objekt",
+      "Main.main 33: q=Objekt",
+      "Shape.twice 4: this=Objekt",
+      "Square.sides 25: this=Objekt",
+      "Square.sides 26: this=Objekt",
+      "Shape.twice 5: this=Objekt n=4",
+      "Main.main 34: q=Objekt",
+      "Main.main 35: q=Objekt",
+      "Main.main 36: q=Objekt",
+    ]);
+  });
+
+  it("stops in static blocks with their variables, but not on start values", () => {
+    const session = start(`class Counter {
+  static int first = 5;
+  static {
+    int half = first / 2;
+    first = half;
+  }
+  static int next() {
+    return ++first;
+  }
+}
+public class Main {
+  public static void main(String[] args) {
+    int a = Counter.next();
+    System.out.println(a);
+  }
+}
+`);
+    expect(trace(session)).toEqual([
+      "Main.main 13:",
+      "Counter (static-Block) 4:",
+      "Counter (static-Block) 5: half=2",
+      "Counter (static-Block) 6: half=2",
+      "Counter.next 8:",
+      "Main.main 14: a=3",
+      "Main.main 15: a=3",
+    ]);
+    const { breakpoints } = resolveJavaBreakpoints(session, new Map([[MAIN, new Set([5])]]));
+    expect([...breakpoints.get(MAIN)!]).toEqual([5]);
+
+    let back = session.steps[session.currentIndex]!;
+    while (back.line !== 5) back = stepJavaDebugBack(session)!;
+    expect(variables(back)).toEqual({ half: "2" });
+    expect(variables(stepJavaDebugBack(session)!)).toEqual({});
   });
 });

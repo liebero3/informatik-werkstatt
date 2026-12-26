@@ -1079,11 +1079,14 @@ export class JavaLanguageService {
       });
     };
 
-    // 1. Collect local variables & parameters in enclosing method/constructor before offset
+    // 1. Collect local variables & parameters in enclosing method/constructor/initializer before offset
     const enclosingMethod = findEnclosingNode(
       root,
       offset,
-      (n) => n.kind === SyntaxKind.MethodDecl || n.kind === SyntaxKind.ConstructorDecl,
+      (n) =>
+        n.kind === SyntaxKind.MethodDecl ||
+        n.kind === SyntaxKind.ConstructorDecl ||
+        n.kind === SyntaxKind.InitializerBlock,
     );
     if (enclosingMethod !== null) {
       // Parameters

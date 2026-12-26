@@ -293,6 +293,57 @@ describe("Q2 Collections & StringBuilder — OpenJDK 25.0.5 Differential Oracle"
     });
   }
 
+  /** A map whose keys run code of the learner. */
+  const ownKeys = (hashCode: string, equals: string, statements = ""): string => `
+    import java.util.HashMap;
+    class Key {
+      static int asked = 0;
+      int id;
+      Key(int id) { this.id = id; }
+      public int hashCode() { ${hashCode} }
+      public boolean equals(Object o) { asked++; ${equals} }
+    }
+    public class Main {
+      public static void main(String[] args) {
+        HashMap<Key, Integer> m = new HashMap<>();
+        for (int i = 0; i < 20; i++) m.put(new Key(i), i);
+        ${statements}
+        System.out.println(m.get(new Key(7)) + " " + m.size());
+      }
+    }
+  `;
+  const SAME_ID = "return o instanceof Key && ((Key) o).id == id;";
+
+  it("ends at the step limit when hashCode or equals of a key never ends", () => {
+    for (const source of [
+      ownKeys("while (true) { }", SAME_ID),
+      ownKeys("return 1;", "while (asked > 0) { } return false;"),
+    ]) {
+      expect(compileAndRunJavaWithStdlib(source, { stepBudget: 50_000 }).exitStatus).toBe("step_limit");
+    }
+  });
+
+  it("reports a runtime error in hashCode or equals of a key at its line", () => {
+    const divide = compileAndRunJavaWithStdlib(ownKeys("return 10 / (id - 3);", SAME_ID));
+    expect(divide.exitStatus).toBe("trap");
+    expect(divide.trap?.kind).toBe(VmTrapKind.ArithmeticException);
+    const endless = compileAndRunJavaWithStdlib(ownKeys("return hashCode();", SAME_ID));
+    expect(endless.trap?.kind).toBe(VmTrapKind.StackOverflowError);
+  });
+
+  it("steps back through hashCode and equals of a key", () => {
+    const res = compileAndRunJavaWithStdlib(ownKeys("return id % 4;", SAME_ID), {
+      debug: true,
+      deltaRingCapacity: 100_000,
+    });
+    expect(res.stdout).toBe("7 20\n");
+    const vm = res.vm!;
+    while (vm.stepBack());
+    expect(vm.executedSteps).toBe(0);
+    expect(vm.runDebug().trap ?? null).toBeNull();
+    expect(res.runtime!.getStdout()).toBe("7 20\n7 20\n");
+  });
+
   it("HashMap.keys() returns all keys as ArrayList<K>", () => {
     const res = compileAndRunJavaWithStdlib(`
       public class Main {

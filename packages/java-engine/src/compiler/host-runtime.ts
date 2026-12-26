@@ -1271,7 +1271,7 @@ export function createJavaHostRuntime(
   hostFunctions[HostId.OBJ_HASH_CODE] = (ctx) => {
     const ref = ctx.readRefArg(0);
     if (ref === NULL_OBJ_ID) {
-      return { kind: "int", value: 0 };
+      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "Cannot invoke Object.hashCode() on null" };
     }
     const rec = ctx.heap.get(ref);
     if (rec === null) {

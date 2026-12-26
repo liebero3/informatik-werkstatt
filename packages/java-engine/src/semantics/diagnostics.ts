@@ -472,3 +472,274 @@ export function diagStringEqualityWarning(
     examVisible: false,
   });
 }
+
+/** Valid Java the workshop cannot run. `feature` completes "Die Werkstatt unterstützt … nicht." */
+export function diagUnsupportedSyntax(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  feature: string,
+  advice: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J205",
+    category: "UNSUPPORTED_FEATURE",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Die Werkstatt unterstützt ${feature} nicht.`,
+    message: advice,
+    explanationMarkdown:
+      "Die Werkstatt führt Java im Browser aus und kennt nur einen Teil der Sprache. In anderen Java-Umgebungen kann diese Stelle funktionieren.",
+  });
+}
+
+/** Without `-ea`, Java skips `assert`; the learner should know that nothing is checked here. */
+export function diagAssertIgnoredWarning(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J006",
+    category: "DIDACTIC_HINT",
+    severity: "warning",
+    phase: "didactic",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: "'assert' wird beim Ausführen übersprungen.",
+    message:
+      "Java prüft die Bedingung hinter 'assert' nur, wenn das Programm mit der Option -ea gestartet wird. Die Werkstatt startet wie üblich ohne diese Option. Prüfe die Bedingung mit 'if', wenn sie immer gelten soll.",
+    jlsRef: "JLS §14.10",
+  });
+}
+
+export function diagUnknownLabel(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  keyword: "break" | "continue",
+  label: string,
+  /** The label exists, but does not belong to a loop. */
+  isNotALoop: boolean,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J404",
+    category: "UNRESOLVED_SYMBOL",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: isNotALoop
+      ? `'continue ${label}' geht nicht, weil '${label}' nicht vor einer Schleife steht.`
+      : `Die Sprungmarke '${label}' gibt es hier nicht.`,
+    message: isNotALoop
+      ? "'continue' beginnt den nächsten Durchlauf einer Schleife. Setze die Sprungmarke direkt vor 'for', 'while' oder 'do'."
+      : `Schreibe '${label}:' vor die Schleife, die '${keyword} ${label}' meint. Die Anweisung muss innerhalb dieser Schleife stehen.`,
+    jlsRef: keyword === "break" ? "JLS §14.15" : "JLS §14.16",
+  });
+}
+
+/** `keyword` stands where Java does not allow it, e.g. `return` in a `static { ... }` block. */
+export function diagMisplacedStatement(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  keyword: "break" | "continue" | "return" | "yield",
+  place: "switchExpression" | "outsideSwitchExpression" | "initializer",
+  nodeId?: number,
+): Diagnostic {
+  const texts = {
+    switchExpression: [
+      `'${keyword}' darf nicht aus einem 'switch' herausspringen, der einen Wert liefert.`,
+      "Dieser 'switch' muss immer einen Wert liefern. Gib ihn mit 'yield' an.",
+    ],
+    outsideSwitchExpression: [
+      "'yield' ist nur in einem 'switch' erlaubt, der einen Wert liefert.",
+      "Mit 'return' gibst du einen Wert aus einer Methode zurück.",
+    ],
+    initializer: [
+      `'${keyword}' ist in einem Initialisierungsblock nicht erlaubt.`,
+      "Der Block gehört zu keiner Methode. Er läuft immer bis zum Ende.",
+    ],
+  } as const;
+  const [headline, message] = texts[place];
+  return createSemanticDiagnostic({
+    code: "J405",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline,
+    message,
+  });
+}
+
+export function diagMisplacedInitializerBlock(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  place: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J406",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Ein Block in geschweiften Klammern darf nicht direkt ${place} stehen.`,
+    message: "Schreibe die Anweisungen in eine Methode.",
+    jlsRef: "JLS §8.6",
+  });
+}
+
+/** `problem`: a `switch` that should give a value, but does not always. */
+export function diagIncompleteSwitch(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  problem: "missingDefault" | "missingYield",
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J407",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline:
+      problem === "missingDefault"
+        ? "Dieser 'switch' liefert nicht für jeden Fall einen Wert."
+        : "In diesem Fall liefert der 'switch' keinen Wert.",
+    message:
+      problem === "missingDefault"
+        ? "Ergänze 'default', damit der 'switch' auch in allen übrigen Fällen einen Wert liefert."
+        : "Gib den Wert am Ende mit 'yield' an, zum Beispiel yield 0;",
+    jlsRef: "JLS §15.28.1",
+  });
+}
+
+export function diagAbstractInstantiation(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  kindLabel: "Die abstrakte Klasse" | "Das Interface" | "Das Enum",
+  name: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J212",
+    category: "OVERRIDE_CONTRACT",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Von '${name}' kann kein Objekt mit 'new' erzeugt werden.`,
+    message:
+      kindLabel === "Das Enum"
+        ? `Das Enum '${name}' hat nur die Konstanten, die in ihm aufgezählt sind. Verwende eine davon.`
+        : `${kindLabel} '${name}' ist unvollständig. Erzeuge ein Objekt einer Klasse, die '${name}' ${kindLabel === "Das Interface" ? "implementiert" : "erweitert"}.`,
+    jlsRef: "JLS §15.9.1",
+  });
+}
+
+export function diagMissingImplementation(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  className: string,
+  method: string,
+  declaredIn: string,
+  /** Two interfaces bring a body for the method, so Java cannot choose. */
+  isConflict: boolean,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J213",
+    category: "OVERRIDE_CONTRACT",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: isConflict
+      ? `'${className}' erbt die Methode '${method}' aus mehreren Interfaces und muss sie selbst festlegen.`
+      : `In der Klasse '${className}' fehlt die Methode '${method}' aus '${declaredIn}'.`,
+    message: isConflict
+      ? `Schreibe die Methode '${method}' in '${className}'. Mit ${declaredIn}.super.${method.replace(/\(.*/, "(...)")} rufst du darin die Fassung aus '${declaredIn}' auf.`
+      : `Schreibe die Methode '${method}' in die Klasse '${className}' oder mache die Klasse 'abstract'.`,
+    jlsRef: "JLS §8.1.1.1",
+  });
+}
+
+export function diagMissingMethodBody(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  methodName: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J214",
+    category: "OVERRIDE_CONTRACT",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Die Methode '${methodName}' hat keinen Inhalt.`,
+    message:
+      "Schreibe die Anweisungen in geschweiften Klammern hinter den Kopf der Methode. Nur Methoden mit 'abstract' und Methoden in Interfaces enden mit einem Semikolon.",
+    jlsRef: "JLS §8.4.7",
+  });
+}
+
+export function diagSuperWithoutBody(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  className: string,
+  method: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J214",
+    category: "OVERRIDE_CONTRACT",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Die Methode '${method}' hat in '${className}' keinen Inhalt.`,
+    message: "Mit 'super' kannst du nur Methoden aufrufen, die dort schon Anweisungen haben. Lass den Aufruf weg.",
+    jlsRef: "JLS §15.12.3",
+  });
+}
+
+export function diagOverridesNothing(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  className: string,
+  method: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J215",
+    category: "OVERRIDE_CONTRACT",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Die Methode '${method}' überschreibt keine andere Methode.`,
+    message: `Keine Oberklasse und kein Interface von '${className}' hat eine Methode '${method}'. Prüfe den Namen und die Parameter oder lass '@Override' weg.`,
+    jlsRef: "JLS §9.6.4.4",
+  });
+}

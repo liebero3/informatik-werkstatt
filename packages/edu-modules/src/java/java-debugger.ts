@@ -502,7 +502,6 @@ function advanceToNextStep(session: JavaDebugSession): {
 } {
   const { vm, artifact, stepPoints } = session;
   const from = session.steps[session.steps.length - 1]!;
-  const entryFunctionId = artifact.program.entryFunctionId;
   let minCallDepth = from.frameDepth;
   let depth = session.vm.currentCallDepth;
   let callLine: number | null = null;
@@ -516,7 +515,7 @@ function advanceToNextStep(session: JavaDebugSession): {
     depth = vm.currentCallDepth;
     const functionId = vm.currentFunctionId;
     minCallDepth = Math.min(minCallDepth, depth);
-    if (functionId === entryFunctionId) {
+    if (artifact.startValueFunctionIds.includes(functionId)) {
       continue;
     }
 
@@ -577,7 +576,7 @@ export function resolveJavaBreakpointLine(
   let statementLine: number | null = null;
   for (const [functionId, table] of functions.entries()) {
     // Initial values of static fields and enum constants: stepping never stops there.
-    if (functionId === artifact.program.entryFunctionId) continue;
+    if (artifact.startValueFunctionIds.includes(functionId)) continue;
     for (const s of table.steps) {
       if (s.file !== file || s.line < line) continue;
       if (s.line === line) return line;
@@ -711,7 +710,7 @@ export function startJavaDebugSession(options: {
     const atFirstStop = (): boolean => {
       const functionId = vm.currentFunctionId;
       const point = stepPoints[functionId]?.get(vm.currentPc);
-      if (point === undefined || functionId === artifact.program.entryFunctionId) return false;
+      if (point === undefined || artifact.startValueFunctionIds.includes(functionId)) return false;
       const uri = artifact.lineTable.files[point.file]!;
       return functionId === mainId || breakpoints.get(uri)?.has(point.line) === true;
     };
