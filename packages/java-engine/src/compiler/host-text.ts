@@ -209,7 +209,8 @@ export function createTextHostFunctions(
     return { type: "object", className, text };
   }
 
-  function readFormatArgs(ctx: HostCallContext, tags: string): JavaFormatArg[] {
+  /** `null` when the program passes `null` instead of an array with the values. */
+  function readFormatArgs(ctx: HostCallContext, tags: string): JavaFormatArg[] | null {
     const args: JavaFormatArg[] = [];
     let slot = 2;
     for (const tag of tags) {
@@ -232,6 +233,7 @@ export function createTextHostFunctions(
           args.push({ type: "boolean", value: ctx.readIntArg(slot) !== 0 });
           break;
         case FormatArgTag.array: {
+          if (ctx.readRefArg(slot) === NULL_OBJ_ID) return null;
           for (const ref of readRefArray(ctx, ctx.readRefArg(slot), "String.format")) {
             const arg = describeRef(ctx, ref, deps.toDisplayString(ref, ctx.heap));
             // Only bytecode can call a `toString()` written in Java.

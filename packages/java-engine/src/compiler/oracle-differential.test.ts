@@ -1,7 +1,7 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   isJavaOracleAvailable,
   resolveLocalJdk,
@@ -10,6 +10,9 @@ import {
 } from "../../../../tools/java-oracle/oracle-client.js";
 import { HeapRecordKind } from "../vm/index.js";
 import { compileAndRunJava } from "./run.js";
+
+// The first program waits for the JVM, which takes long on a busy machine.
+vi.setConfig({ testTimeout: 30_000 });
 
 interface DifferentialCase {
   readonly name: string;
@@ -1498,6 +1501,15 @@ function textMethodSource(statements: string): string {
   `;
 }
 
+/** Prints every character outside ASCII as a number, so that half surrogate pairs show, too. */
+const SHOW_UNITS = `
+      for (String part : parts) {
+        String line = "";
+        for (char c : part.toCharArray()) line += c < 128 ? "" + c : "<" + (int) c + ">";
+        System.out.println("[" + line + "]");
+      }
+`;
+
 const TEXT_METHOD_CASES: readonly { readonly name: string; readonly statements: string }[] = [
   {
     name: "String.replace with an empty search text",
@@ -1571,6 +1583,49 @@ const TEXT_METHOD_CASES: readonly { readonly name: string; readonly statements: 
       show("ab".split("a|b|", -1));
     `,
   },
+  ...(
+    [
+      ["a \\uD801\\uDC00 b", ["\\\\P{L}+", "\\\\p{L}", "\\\\B|\\\\P{L}y"]],
+      [
+        "a\\uD83D\\uDE00b",
+        [
+          "", "x*", "[^\\uD83D\\uDE00]", "[^a]", ".", "\\\\W", "\\\\b", "\\\\B", "[^x]*?", "(\\uD83D\\uDE00)*",
+          "\\uD83D\\uDE00", "\\\\uD83D\\\\uDE00", "\\uDE00", "\\uD83D", "[\\uDE00]", "\\uDE00b", "a\\uD83D", "[^\\uD83D]b",
+          "|\\uDE00", "|[^x]", "\\\\B|xyz", "\\\\B|[^x]yz", "\\\\B|.yz", "\\\\B|\\\\wyz", "\\\\B|\\\\Syz", "\\\\B|[a-\\uFFFF]yz",
+        ],
+      ],
+      ["\\uD83D\\uDE00x", ["\\uD83D\\uDE00y|[^\\uD83D\\uDE00]x"]],
+      ["\\uDE00\\uD83Dx", [".x", "\\uDE00", "\\uD83D", "[^x]"]],
+    ] as const
+  ).flatMap(([text, patterns]) =>
+    patterns.map((pattern) => ({
+      name: `"${text}".split("${pattern}") and characters outside the Basic Multilingual Plane`,
+      statements: `String[] parts = "${text}".split("${pattern}", -1); ${SHOW_UNITS}`,
+    })),
+  ),
+  {
+    name: "String.format with null instead of the values",
+    statements: `
+      String[] none = null;
+      System.out.println(String.format("Hallo", none));
+      System.out.println(String.format("%s %s %d %c %b %.1f%n%%", none));
+      System.out.println(String.format("%3$s %<s|%5s|%-5s|%S|%x|%e", none));
+      System.out.println(String.format("%.2s|%05d|%+d|%,d", none));
+      System.out.println(String.format("%s %s", (Object[]) none));
+      System.out.println(String.format("%s %s", null));
+      System.out.println(String.format("%s", (String) null));
+      System.out.printf("%s-%s%n", none);
+    `,
+  },
+  {
+    name: "null as a text",
+    statements: `
+      String s = null;
+      System.out.println(s);
+      System.out.println(String.valueOf((Object) null) + String.valueOf(s));
+      System.out.println(String.join(", ", s) + String.join(", ", s, s) + String.join(", ", (String) null));
+    `,
+  },
   {
     name: "String comparison without case and lastIndexOf in all variants",
     statements: `
@@ -1640,6 +1695,7 @@ const TEXT_METHOD_CASES: readonly { readonly name: string; readonly statements: 
       System.out.println(String.format("%x %X %o %#x %#o %08x", 255, 255, 8, 255, 8, -255));
       System.out.println(String.format("%x", -1L));
       System.out.println(String.format("%010d|%,012d|%(08d", -42, -1234567, -42));
+      System.out.println(String.format("%,09d %,08d %,010d", 1234, 1234, -1234));
       Integer boxed = 7;
       Object any = 8;
       System.out.println(String.format("%d %s %d", boxed, any, any));
@@ -1651,6 +1707,7 @@ const TEXT_METHOD_CASES: readonly { readonly name: string; readonly statements: 
       System.out.println(String.format("%f %.0f %.1f %.2f %.3f", 3.14159, 2.5, 0.25, 1.005, 2.0 / 3.0));
       System.out.println(String.format("%8.2f|%-8.2f|%08.2f|%+.1f|%,.2f|%(.1f", 3.14159, 3.14159, -3.14159, 2.0, 1234567.891, -2.0));
       System.out.println(String.format("%.1f %.1f %.0f %.0f %.0f %.2f", 0.15, 0.05, 0.5, 1.5, -0.4, 999.995));
+      System.out.println(String.format("%,012.2f %,010.1f", 1234.5, -1234.5));
       System.out.println(String.format("%.20f %.3f", 0.1, 1.0e-10));
       System.out.println(String.format("%e %.2e %E %.0e %e", 12345.678, 0.00012345, 1.0e100, 9.5, 0.0));
       System.out.println(String.format("%g %g %.3g %g", 0.0001, 0.00001, 1234567.0, 0.0));
@@ -1695,6 +1752,13 @@ const TEXT_EXCEPTION_CASES: readonly (readonly [statement: string, exception: st
   [`String s = null; "a".compareToIgnoreCase(s);`, "NullPointerException"],
   [`String s = null; String.join(s, "a", "b");`, "NullPointerException"],
   [`char[] c = null; System.out.println(new String(c));`, "NullPointerException"],
+  [`System.out.println((char[]) null);`, "NullPointerException"],
+  [`String.valueOf(null);`, "NullPointerException"],
+  [`String s = null; System.out.println(new String(s));`, "NullPointerException"],
+  [`System.out.println(new String((String) null));`, "NullPointerException"],
+  [`String[] parts = null; String.join(", ", parts);`, "NullPointerException"],
+  [`String.format("%s %s", (String) null);`, "MissingFormatArgumentException"],
+  [`String[] none = null; String.format("%<s", none);`, "MissingFormatArgumentException"],
   [`"a".repeat(-1);`, "IllegalArgumentException"],
   [`String.format("%d", 1.5);`, "IllegalFormatConversionException"],
   [`String.format("%f", 1);`, "IllegalFormatConversionException"],
@@ -1714,6 +1778,27 @@ const TEXT_EXCEPTION_CASES: readonly (readonly [statement: string, exception: st
   [`String.format("%c", -1);`, "IllegalFormatCodePointException"],
 ];
 
+/** Java refuses to compile each of these statements. */
+const TEXT_COMPILE_ERROR_CASES: readonly string[] = [
+  `String.join(", ", null);`,
+  `String.join(null, null);`,
+  `new String(null);`,
+  `new String(5);`,
+  `new String("a", "b");`,
+  `System.out.println(null);`,
+  `System.out.print(null);`,
+  `System.out.println("x=", 5);`,
+  `System.out.print();`,
+  `System.out.printf();`,
+  `String.valueOf();`,
+  `String.valueOf("a", "b");`,
+  `String.join();`,
+  `new Main().equals();`,
+  `new Main().toString(1);`,
+  `new Main().hashCode(1);`,
+  `Integer x = 5; x.intValue(1);`,
+];
+
 const TEXT_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
   ...TEXT_METHOD_CASES.map(({ name, statements }) => ({
     name,
@@ -1724,7 +1809,28 @@ const TEXT_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
     files: [{ name: "Main.java", source: textMethodSource(statement) }],
     expectException: exception,
   })),
+  ...TEXT_COMPILE_ERROR_CASES.map((statement) => ({
+    name: `${statement} does not compile`,
+    files: [{ name: "Main.java", source: textMethodSource(statement) }],
+    expectCompileError: true,
+  })),
 ];
+
+const ALL_DIFFERENTIAL_CASES = [...DIFFERENTIAL_CASES, ...TEXT_DIFFERENTIAL_CASES];
+
+/**
+ * What real Java prints for each case that runs to the end. Machines without a JDK (such as the
+ * CI) check the engine against this file; with a JDK the file itself is checked, too. To add or
+ * change cases, let Java write it: `OIDE_UPDATE_JAVA_ORACLE=1 pnpm test oracle-differential`.
+ */
+const EXPECTED_OUTPUT_FILE = join(
+  dirname(fileURLToPath(import.meta.url)),
+  "oracle-differential.expected.json",
+);
+const UPDATE_EXPECTED_OUTPUT = process.env.OIDE_UPDATE_JAVA_ORACLE === "1";
+const expectedOutput: Record<string, string> = UPDATE_EXPECTED_OUTPUT
+  ? {}
+  : JSON.parse(readFileSync(EXPECTED_OUTPUT_FILE, "utf8"));
 
 describe("End-to-End Java-to-Bytecode Execution & OpenJDK 25 Differential Oracle", () => {
   const oracleAvailable = isJavaOracleAvailable();
@@ -1734,6 +1840,9 @@ describe("End-to-End Java-to-Bytecode Execution & OpenJDK 25 Differential Oracle
   let oracleCasesRun = 0;
 
   beforeAll(async () => {
+    if (UPDATE_EXPECTED_OUTPUT && (jdkInfo?.majorVersion ?? 0) < 25) {
+      throw new Error("Updating the expected outputs needs a JDK 25 or newer.");
+    }
     if (oracle !== null) {
       await oracle.start();
     }
@@ -1742,6 +1851,9 @@ describe("End-to-End Java-to-Bytecode Execution & OpenJDK 25 Differential Oracle
   afterAll(async () => {
     if (oracle !== null) {
       await oracle.stop();
+      if (UPDATE_EXPECTED_OUTPUT) {
+        writeFileSync(EXPECTED_OUTPUT_FILE, `${JSON.stringify(expectedOutput, null, 2)}\n`);
+      }
       // eslint-disable-next-line no-console
       console.info(
         `[java-oracle] OpenJDK ${jdkInfo?.majorVersion ?? "?"}: ${oracleCasesRun} differential cases verified in ${totalOracleMs.toFixed(1)} ms (${(totalOracleMs / Math.max(1, oracleCasesRun)).toFixed(1)} ms/case)`,
@@ -1749,8 +1861,40 @@ describe("End-to-End Java-to-Bytecode Execution & OpenJDK 25 Differential Oracle
     }
   });
 
-  for (const tc of [...DIFFERENTIAL_CASES, ...TEXT_DIFFERENTIAL_CASES]) {
+  it("has an expected output for exactly the cases that run to the end", () => {
+    const names = ALL_DIFFERENTIAL_CASES.map((tc) => tc.name);
+    expect(new Set(names).size).toBe(names.length);
+    if (UPDATE_EXPECTED_OUTPUT) return;
+    expect(Object.keys(expectedOutput)).toEqual(
+      ALL_DIFFERENTIAL_CASES.filter(
+        (tc) => !tc.expectCompileError && tc.expectException === undefined,
+      ).map((tc) => tc.name),
+    );
+  });
+
+  for (const tc of ALL_DIFFERENTIAL_CASES) {
     it(tc.name, async () => {
+      // First check the expectation against real Java, if there is one on this machine.
+      const release = tc.compactSource ? "25" : "21";
+      if (oracle !== null && (jdkInfo?.majorVersion ?? 0) >= Number(release)) {
+        const oracleRes = await oracle.runCase({
+          files: tc.files,
+          mainClass: tc.mainClass ?? "Main",
+          release,
+        });
+        totalOracleMs += oracleRes.elapsedMs;
+        oracleCasesRun += 1;
+
+        expect(oracleRes.compiled, oracleRes.diagnostics.join("\n")).toBe(!tc.expectCompileError);
+        if (!tc.expectCompileError) {
+          expect(oracleRes.exception).toBe(tc.expectException ?? null);
+          if (tc.expectException === undefined) {
+            if (UPDATE_EXPECTED_OUTPUT) expectedOutput[tc.name] = oracleRes.stdout;
+            expect(expectedOutput[tc.name], "expected output differs from Java").toBe(oracleRes.stdout);
+          }
+        }
+      }
+
       const inputs = tc.files.map((f) => ({ uri: `ws:///${f.name}`, source: f.source }));
       const engineRes = compileAndRunJava(inputs, {
         compilationMode: tc.compactSource ? "compact_source" : "standard",
@@ -1760,36 +1904,14 @@ describe("End-to-End Java-to-Bytecode Execution & OpenJDK 25 Differential Oracle
         expect(engineRes.compiled).toBe(false);
         expect(engineRes.exitStatus).toBe("compile_error");
       } else if (tc.expectException) {
-        expect(engineRes.compiled).toBe(true);
+        expect(engineRes.compiled, JSON.stringify(engineRes.diagnostics)).toBe(true);
         expect(engineRes.exitStatus).toBe("trap");
         expect(engineRes.trap?.kind).toBe(tc.expectException);
       } else {
         expect(engineRes.compiled, JSON.stringify(engineRes.diagnostics)).toBe(true);
+        expect(engineRes.trap ?? null).toBeNull();
         expect(engineRes.exitStatus).toBe("ok");
-      }
-
-      // Live differential comparison against real OpenJDK 25.0.5 when available
-      if (oracle !== null) {
-        const useRelease25 = tc.compactSource === true && (jdkInfo?.majorVersion ?? 0) >= 25;
-        if (tc.compactSource && !useRelease25) {
-          return;
-        }
-        const oracleRes = await oracle.runCase({
-          files: tc.files,
-          mainClass: tc.mainClass ?? "Main",
-          release: useRelease25 ? "25" : "21",
-        });
-        totalOracleMs += oracleRes.elapsedMs;
-        oracleCasesRun += 1;
-
-        expect(engineRes.compiled).toBe(oracleRes.compiled);
-        if (tc.expectException) {
-          expect(oracleRes.exception).toBe(tc.expectException);
-          expect(engineRes.trap?.kind).toBe(oracleRes.exception);
-        } else if (!tc.expectCompileError) {
-          expect(oracleRes.exception).toBeNull();
-          expect(engineRes.stdout).toBe(oracleRes.stdout);
-        }
+        expect(engineRes.stdout).toBe(expectedOutput[tc.name]);
       }
     });
   }

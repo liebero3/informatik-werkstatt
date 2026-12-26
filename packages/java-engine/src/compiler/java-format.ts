@@ -495,9 +495,11 @@ function formatArgument(spec: FormatSpecifier, arg: JavaFormatArg): string {
  * Formats like `String.format`; throws `JavaFormatError` with the Java exception name.
  * `maxLength` bounds the memory a huge width or precision may use.
  */
+const NULL_ARG: JavaFormatArg = { type: "null" };
+
 export function formatJavaString(
   format: string,
-  args: readonly JavaFormatArg[],
+  args: readonly JavaFormatArg[] | null,
   maxLength: number,
 ): string {
   const parts = new FormatParser(format).parse();
@@ -524,7 +526,8 @@ export function formatJavaString(
       if (!part.reusesPrevious) {
         previousArg = part.argIndex === null ? nextArg++ : part.argIndex - 1;
       }
-      const arg = args[previousArg];
+      // Without an array every placeholder shows `null`, but `%<s` still needs a predecessor.
+      const arg = args === null && previousArg >= 0 ? NULL_ARG : args?.[previousArg];
       if (arg === undefined) {
         throw new JavaFormatError(
           "MissingFormatArgumentException",

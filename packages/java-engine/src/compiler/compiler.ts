@@ -25,6 +25,7 @@ import {
   isIntegralType,
   isNumericType,
   isStringType,
+  makeArrayType,
   isVoidType,
   makeNodeKey,
   substituteTypeParams,
@@ -1806,20 +1807,21 @@ class JavaBytecodeCompiler {
     }
   }
 
-  private emitSwitchNullCheck(
+  private emitNullCheck(
     fb: FunctionBuilder,
     regs: RegAllocator,
-    selReg: number,
-    selType: JavaType,
+    reg: number,
+    type: JavaType,
+    message: string,
   ): void {
-    if (selType.kind !== "class" && selType.kind !== "array" && selType.kind !== "null") {
+    if (type.kind !== "class" && type.kind !== "array" && type.kind !== "null") {
       return;
     }
     const notNullLbl = fb.createLabel();
-    fb.emitJmpIfNz(selReg, notNullLbl);
+    fb.emitJmpIfNz(reg, notNullLbl);
     const saved = regs.currentTop;
     const msgReg = regs.allocTemp();
-    this.emitLoadStringLiteral(fb, regs, msgReg, "Cannot switch on null reference");
+    this.emitLoadStringLiteral(fb, regs, msgReg, message);
     const win = regs.allocWindow(1);
     fb.emitABC(OpCode.MOV, win, msgReg, 0);
     fb.emitABC(OpCode.CALL_HOST, win, 1, HostId.TRAP_NULL_POINTER);
@@ -1840,7 +1842,7 @@ class JavaBytecodeCompiler {
       this.emitConvert(fb, regs, selReg, selReg, rawSelType, TYPE_INT);
       selType = TYPE_INT;
     }
-    this.emitSwitchNullCheck(fb, regs, selReg, selType);
+    this.emitNullCheck(fb, regs, selReg, selType, "Cannot switch on null reference");
 
     const rules = switchBlock.children().filter((c) => c.kind === SyntaxKind.SwitchRule);
     const endLabel = fb.createLabel();
@@ -2376,7 +2378,9 @@ class JavaBytecodeCompiler {
     if (sym.builtin === "String.valueOf") {
       const valReg = regs.allocTemp();
       const valType = this.compileExpression(fb, regs, argNodes[0]!, valReg);
-      this.emitTextValue(fb, regs, dst, valReg, valType);
+      // A bare `null` selects Java's variant for `char[]`, which does not accept it.
+      const textType = valType.kind === "null" ? makeArrayType(TYPE_CHAR) : valType;
+      this.emitTextValue(fb, regs, dst, valReg, textType);
       regs.restoreTop(saved);
       return;
     }
@@ -2792,7 +2796,10 @@ class JavaBytecodeCompiler {
       slots.push(reg);
       if (type.kind === "primitive") {
         tags += FormatArgTag[type.name];
-      } else if (values.length === 1 && type.kind === "array" && type.element.kind !== "primitive") {
+      } else if (
+        values.length === 1 &&
+        (type.kind === "null" || (type.kind === "array" && type.element.kind !== "primitive"))
+      ) {
         tags += FormatArgTag.array;
       } else {
         tags += FormatArgTag.ref;
@@ -2873,6 +2880,7 @@ class JavaBytecodeCompiler {
         const saved = regs.currentTop;
         const sReg = regs.allocTemp();
         const t = this.compileExpression(fb, regs, argNodes[0]!, sReg);
+        this.emitNullCheck(fb, regs, sReg, t, "NullPointerException: Der Text für new String(...) ist null");
         // Allocate a fresh String object copy (distinct reference, identical text!)
         const emptyReg = regs.allocTemp();
         this.emitLoadStringLiteral(fb, regs, emptyReg, "");
@@ -3759,7 +3767,7 @@ class JavaBytecodeCompiler {
       this.emitConvert(fb, regs, selReg, selReg, rawSelType, TYPE_INT);
       selType = TYPE_INT;
     }
-    this.emitSwitchNullCheck(fb, regs, selReg, selType);
+    this.emitNullCheck(fb, regs, selReg, selType, "Cannot switch on null reference");
 
     const rules = switchBlock.children().filter((c) => c.kind === SyntaxKind.SwitchRule);
     const endLabel = fb.createLabel();

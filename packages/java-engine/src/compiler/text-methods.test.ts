@@ -78,6 +78,13 @@ public class Main {
     expect(res.stdout).toBe("   K1|K2   |K3\nnull\n");
   });
 
+  it("makes a String from a StringBuilder, but not from null", () => {
+    const run = (value: string) =>
+      compileAndRunJavaWithStdlib(main(`StringBuilder sb = ${value}; System.out.println(new String(sb));`));
+    expect(run(`new StringBuilder("Baum")`).stdout).toBe("Baum\n");
+    expect(run("null").trap?.kind).toBe(VmTrapKind.NullPointerException);
+  });
+
   it("prints the characters of a char[]", () => {
     expect(
       output(`char[] c = "Baum".toCharArray(); c[0] = 'R'; System.out.println(c);
