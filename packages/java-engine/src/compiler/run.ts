@@ -189,10 +189,14 @@ export function compileAndRunJava(
       ...(options.onReadLine !== undefined ? { onReadLine: options.onReadLine } : {}),
       ...(options.randomSeed !== undefined ? { randomSeed: options.randomSeed } : {}),
       ...(timeLimitMs !== undefined ? { maxOutputLength: MAX_TIMED_OUTPUT_LENGTH } : {}),
+      ...(artifact.exceptions !== undefined
+        ? { exceptions: { table: artifact.exceptions, program: artifact.program, lineTable: artifact.lineTable } }
+        : {}),
     },
   );
   const vm = new RegisterVm(artifact.program, {
     hostFunctions: runtime.hostFunctions,
+    ...(runtime.exceptionSupport !== undefined ? { exceptions: runtime.exceptionSupport } : {}),
     ...(options.maxCallDepth !== undefined ? { maxCallDepth: options.maxCallDepth } : {}),
     heap: {
       ...(timeLimitMs !== undefined ? { gcEveryNAllocs: TIMED_RUN_GC_INTERVAL } : {}),

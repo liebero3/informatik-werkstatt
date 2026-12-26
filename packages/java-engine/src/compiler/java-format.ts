@@ -22,11 +22,14 @@ export type JavaFormatErrorKind =
 
 export class JavaFormatError extends Error {
   readonly kind: JavaFormatErrorKind;
+  /** What `getMessage()` gives in Java. */
+  readonly javaMessage: string | undefined;
 
-  constructor(kind: JavaFormatErrorKind, message: string) {
+  constructor(kind: JavaFormatErrorKind, message: string, javaMessage?: string) {
     super(message);
     this.name = "JavaFormatError";
     this.kind = kind;
+    this.javaMessage = javaMessage;
   }
 }
 
@@ -127,6 +130,9 @@ class FormatParser {
       throw new JavaFormatError(
         "IllegalFormatArgumentIndexException",
         `Im Platzhalter ${quote(source)} ist die Nummer des Werts ungültig. Gezählt wird ab 1.`,
+        argIndex === 0
+          ? "Illegal format argument index = 0"
+          : "Format argument index: (not representable as int)",
       );
     }
     const flags = new Set(flagText.replaceAll("<", ""));
@@ -134,6 +140,7 @@ class FormatParser {
       throw new JavaFormatError(
         "DuplicateFormatFlagsException",
         `Im Platzhalter ${quote(source)} steht ein Zeichen doppelt.`,
+        `Flags = '${[...flagText].find((flag, i) => flagText.indexOf(flag) !== i)}'`,
       );
     }
     if (/^[tT]$/.test(conversion) && /^[a-zA-Z]$/.test(this.format[this.pos] ?? "")) {
@@ -168,6 +175,7 @@ class FormatParser {
     return new JavaFormatError(
       "UnknownFormatConversionException",
       `Unbekannter Platzhalter in ${quote(this.format)} bei '${conversion}'. ${hint}`,
+      `Conversion = '${conversion}'`,
     );
   }
 }
@@ -181,21 +189,21 @@ function unsupportedConversion(source: string, what: string): JavaFormatError {
 
 function checkSpecifier(spec: FormatSpecifier): void {
   const { source, flags, width, precision, conversion } = spec;
-  if (width !== null && width > MAX_INT) throw illegalWidth(source);
-  if (precision !== null && precision > MAX_INT) throw illegalPrecision(source);
+  if (width !== null && width > MAX_INT) throw illegalWidth(source, width);
+  if (precision !== null && precision > MAX_INT) throw illegalPrecision(source, precision);
 
   const hasFlag = (candidates: string): string | undefined =>
     [...candidates].find((flag) => flags.has(flag));
 
   if (conversion === "n") {
-    if (precision !== null) throw illegalPrecision(source);
-    if (width !== null) throw illegalWidth(source);
-    if (flags.size > 0 || spec.reusesPrevious) throw illegalFlags(source);
+    if (precision !== null) throw illegalPrecision(source, precision);
+    if (width !== null) throw illegalWidth(source, width);
+    if (flags.size > 0 || spec.reusesPrevious) throw illegalFlags(spec);
     return;
   }
   if (conversion === "%") {
-    if (precision !== null) throw illegalPrecision(source);
-    if (hasFlag("#+ 0,(") !== undefined || spec.reusesPrevious) throw illegalFlags(source);
+    if (precision !== null) throw illegalPrecision(source, precision);
+    if (hasFlag("#+ 0,(") !== undefined || spec.reusesPrevious) throw illegalFlags(spec);
     if (flags.has("-") && width === null) throw missingWidth(source);
     return;
   }
@@ -217,37 +225,45 @@ function checkSpecifier(spec: FormatSpecifier): void {
   if (isNumeric) {
     if (hasFlag("-0") !== undefined && width === null) throw missingWidth(source);
     if ((flags.has("+") && flags.has(" ")) || (flags.has("-") && flags.has("0"))) {
-      throw illegalFlags(source);
+      throw illegalFlags(spec);
     }
-    if (precision !== null && isIntegral) throw illegalPrecision(source);
+    if (precision !== null && isIntegral) throw illegalPrecision(source, precision);
     if (forbidden !== undefined) throw flagMismatch(source, forbidden, conversion);
     return;
   }
-  if (precision !== null && conversion === "c") throw illegalPrecision(source);
+  if (precision !== null && conversion === "c") throw illegalPrecision(source, precision);
   const lacksWidth = flags.has("-") && width === null;
   if (lacksWidth && conversion !== "c" && forbidden !== "#") throw missingWidth(source);
   if (forbidden !== undefined) throw flagMismatch(source, forbidden, conversion);
   if (lacksWidth) throw missingWidth(source);
 }
 
-function illegalWidth(source: string): JavaFormatError {
+/** Java names a number that does not fit into an `int` by the smallest `int`. */
+function numberText(value: number): string {
+  return String(value > MAX_INT ? -MAX_INT - 1 : value);
+}
+
+function illegalWidth(source: string, width: number): JavaFormatError {
   return new JavaFormatError(
     "IllegalFormatWidthException",
     `Im Platzhalter ${quote(source)} ist die Breite nicht erlaubt.`,
+    numberText(width),
   );
 }
 
-function illegalPrecision(source: string): JavaFormatError {
+function illegalPrecision(source: string, precision: number): JavaFormatError {
   return new JavaFormatError(
     "IllegalFormatPrecisionException",
     `Im Platzhalter ${quote(source)} ist die Angabe nach dem Punkt nicht erlaubt.`,
+    numberText(precision),
   );
 }
 
-function illegalFlags(source: string): JavaFormatError {
+function illegalFlags({ source, flags }: FormatSpecifier): JavaFormatError {
   return new JavaFormatError(
     "IllegalFormatFlagsException",
     `Im Platzhalter ${quote(source)} passen die Zeichen nach dem % nicht zusammen.`,
+    `Flags = '${[..."-#+ 0,("].filter((flag) => flags.has(flag)).join("")}'`,
   );
 }
 
@@ -255,6 +271,7 @@ function missingWidth(source: string): JavaFormatError {
   return new JavaFormatError(
     "MissingFormatWidthException",
     `Im Platzhalter ${quote(source)} fehlt die Breite, zum Beispiel %-8d oder %08d.`,
+    source,
   );
 }
 
@@ -262,8 +279,18 @@ function flagMismatch(source: string, flag: string, conversion: string): JavaFor
   return new JavaFormatError(
     "FormatFlagsConversionMismatchException",
     `Im Platzhalter ${quote(source)} passt '${flag}' nicht zu %${conversion}.`,
+    `Conversion = ${conversion}, Flags = ${flag}`,
   );
 }
+
+const JAVA_CLASS_NAMES: Readonly<Record<string, string>> = {
+  int: "java.lang.Integer",
+  long: "java.lang.Long",
+  double: "java.lang.Double",
+  char: "java.lang.Character",
+  boolean: "java.lang.Boolean",
+  String: "java.lang.String",
+};
 
 function conversionMismatch(spec: FormatSpecifier, typeName: string): JavaFormatError {
   const placeholders: Readonly<Record<string, string>> = {
@@ -276,6 +303,7 @@ function conversionMismatch(spec: FormatSpecifier, typeName: string): JavaFormat
   return new JavaFormatError(
     "IllegalFormatConversionException",
     `Der Platzhalter ${quote(spec.source)} passt nicht zu einem Wert vom Typ ${typeName}. Verwende dafür ${placeholders[typeName] ?? "%s"}.`,
+    `${spec.conversion} != ${JAVA_CLASS_NAMES[typeName] ?? typeName}`,
   );
 }
 
@@ -454,6 +482,7 @@ function formatChar(spec: FormatSpecifier, arg: JavaFormatArg): string {
     throw new JavaFormatError(
       "IllegalFormatCodePointException",
       `Zur Zahl ${arg.value} gibt es kein Zeichen (Platzhalter ${quote(spec.source)}).`,
+      `Code point = 0x${(arg.value >>> 0).toString(16)}`,
     );
   }
   return String.fromCodePoint(arg.value);
@@ -532,6 +561,7 @@ export function formatJavaString(
         throw new JavaFormatError(
           "MissingFormatArgumentException",
           `Zum Platzhalter ${quote(part.source)} fehlt der Wert. Übergib für jeden Platzhalter einen Wert.`,
+          `Format specifier '${part.source}'`,
         );
       }
       text = formatArgument(part, arg);

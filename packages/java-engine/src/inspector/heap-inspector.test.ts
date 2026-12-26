@@ -75,6 +75,27 @@ public class Main {
     ]);
   });
 
+  it("shows text and cause of an exception, but not what the library keeps for itself", () => {
+    const res = compileAndRunJavaWithStdlib(
+      `class KontoException extends Exception {
+         int betrag = 3;
+         KontoException(String text, Throwable grund) { super(text, grund); }
+       }
+       public class Main {
+         public static void main(String[] args) {
+           Exception e = new KontoException("leer", new RuntimeException());
+           while (true) { }
+         }
+       }`,
+      { stepBudget: 2_000 },
+    );
+    const snapshot = captureHeapSnapshot(res.vm!, res.artifact!, { readString: res.readString! });
+    const fields = (className: string) =>
+      snapshot.objects.find((o) => o.className === className)?.fields.map((f) => f.name);
+    expect(fields("KontoException")).toEqual(["message", "cause", "betrag"]);
+    expect(fields("RuntimeException")).toEqual(["message", "cause"]);
+  });
+
   it("recognizes NRW Queue<String>, List<String> (with current), and BinarySearchTree summaries", () => {
     const source = `
 class Item implements ComparableContent<Item> {

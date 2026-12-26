@@ -29,6 +29,7 @@ export type {
   InstrFormatValue,
   ConstEntry,
   ClassDescriptor,
+  ExceptionHandler,
   FunctionCode,
   CompiledProgram,
   VerifyErrorDetail,
@@ -37,6 +38,7 @@ export type {
 
 export {
   findInnermostSourceFrame,
+  findTrapLocation,
   findStepLine,
   LineTableBuilder,
   lookupSourceLocation,

@@ -366,18 +366,22 @@ describe("Q2 Collections & StringBuilder — OpenJDK 25.0.5 Differential Oracle"
   });
 
   it("ArrayList and StringBuilder trap IndexOutOfBoundsException on invalid indices", () => {
-    const badCalls = [
-      `ArrayList<String> l = new ArrayList<>(); l.get(0);`,
-      `ArrayList<String> l = new ArrayList<>(); l.add("a"); l.get(-1);`,
-      `ArrayList<String> l = new ArrayList<>(); l.add("a"); l.set(1, "b");`,
-      `ArrayList<String> l = new ArrayList<>(); l.remove(0);`,
-      `ArrayList<String> l = new ArrayList<>(); l.add(1, "x");`,
-      `StringBuilder sb = new StringBuilder("hi"); sb.charAt(2);`,
-      `StringBuilder sb = new StringBuilder("hi"); sb.delete(2, 1);`,
-      `StringBuilder sb = new StringBuilder("hi"); sb.insert(5, "x");`,
-    ];
+    const badCalls: Record<string, readonly string[]> = {
+      IndexOutOfBoundsException: [
+        `ArrayList<String> l = new ArrayList<>(); l.get(0);`,
+        `ArrayList<String> l = new ArrayList<>(); l.add("a"); l.get(-1);`,
+        `ArrayList<String> l = new ArrayList<>(); l.add("a"); l.set(1, "b");`,
+        `ArrayList<String> l = new ArrayList<>(); l.remove(0);`,
+        `ArrayList<String> l = new ArrayList<>(); l.add(1, "x");`,
+      ],
+      StringIndexOutOfBoundsException: [
+        `StringBuilder sb = new StringBuilder("hi"); sb.charAt(2);`,
+        `StringBuilder sb = new StringBuilder("hi"); sb.delete(2, 1);`,
+        `StringBuilder sb = new StringBuilder("hi"); sb.insert(5, "x");`,
+      ],
+    };
 
-    for (const stmt of badCalls) {
+    for (const [kind, stmt] of Object.entries(badCalls).flatMap(([k, calls]) => calls.map((call) => [k, call]))) {
       const res = compileAndRunJavaWithStdlib(`
         public class Main {
           public static void main(String[] args) {
@@ -387,7 +391,7 @@ describe("Q2 Collections & StringBuilder — OpenJDK 25.0.5 Differential Oracle"
       `);
       expect(res.compiled, JSON.stringify(res.diagnostics)).toBe(true);
       expect(res.exitStatus).toBe("trap");
-      expect(res.trap?.kind).toBe(VmTrapKind.IndexOutOfBoundsException);
+      expect(res.trap?.kind).toBe(kind);
     }
   });
 

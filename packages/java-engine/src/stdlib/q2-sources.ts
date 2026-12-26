@@ -24,7 +24,7 @@ export const Q2_ARRAY_LIST_SOURCE = `public class ArrayList<E> {
 
   public ArrayList(int initialCapacity) {
     if (initialCapacity < 0) {
-      OideInternal.throwIndexOutOfBounds("Illegal Capacity: " + initialCapacity);
+      OideInternal.throwIllegalArgument("Illegal Capacity: " + initialCapacity);
     }
     this.elements = new Object[initialCapacity];
     this.size = 0;
@@ -515,7 +515,7 @@ export const Q2_STRING_BUILDER_SOURCE = `public class StringBuilder {
 
   public char charAt(int i) {
     if (i < 0 || i >= this.count) {
-      OideInternal.throwIndexOutOfBounds("Index " + i + " out of bounds for length " + this.count);
+      OideInternal.throwStringIndexOutOfBounds("Index " + i + " out of bounds for length " + this.count);
     }
     return this.buf[i];
   }
@@ -536,7 +536,7 @@ export const Q2_STRING_BUILDER_SOURCE = `public class StringBuilder {
   public StringBuilder delete(int start, int end) {
     int actualEnd = end > this.count ? this.count : end;
     if (start < 0 || start > this.count || start > actualEnd) {
-      OideInternal.throwIndexOutOfBounds(
+      OideInternal.throwStringIndexOutOfBounds(
         "Range [" + start + ", " + actualEnd + ") out of bounds for length " + this.count
       );
     }
@@ -552,7 +552,9 @@ export const Q2_STRING_BUILDER_SOURCE = `public class StringBuilder {
 
   public StringBuilder insert(int offset, String s) {
     if (offset < 0 || offset > this.count) {
-      OideInternal.throwIndexOutOfBounds("offset " + offset + ", length " + this.count);
+      OideInternal.throwStringIndexOutOfBounds(
+        "Range [" + offset + ", " + this.count + ") out of bounds for length " + this.count
+      );
     }
     String text = s == null ? "null" : s;
     int len = text.length();

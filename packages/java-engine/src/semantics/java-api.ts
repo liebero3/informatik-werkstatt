@@ -26,6 +26,16 @@ const JAVA_METHODS: ReadonlyMap<string, JavaMethodNames> = new Map([
     },
   ],
   [
+    "Throwable",
+    {
+      ofObjects: names(`
+        addSuppressed fillInStackTrace getCause getLocalizedMessage getMessage getStackTrace
+        getSuppressed initCause printStackTrace setStackTrace toString
+      `),
+      ofClass: names(""),
+    },
+  ],
+  [
     "String",
     {
       ofObjects: names(`
@@ -283,6 +293,11 @@ const JAVA_CLASSES = names(`
   ResourceBundle Runnable Runtime Scanner SecurityManager Set Short SimpleDateFormat Stack
   Stream StringBuffer StringBuilder StringJoiner Supplier Thread ThreadLocalRandom
   TimeUnit Timer TimerTask TreeMap TreeSet UUID UnaryOperator Vector
+  AWTException ClassNotFoundException DateTimeException
+  DateTimeParseException ExecutionException IllegalAccessException IllegalMonitorStateException
+  InstantiationException NoSuchFieldException NoSuchFileException NoSuchMethodException
+  ParseException ReflectiveOperationException SocketException SQLException StackTraceElement
+  UnknownHostException URISyntaxException UTFDataFormatException
 `);
 
 /** Primitive types to use instead of wrapper classes that cannot be used as a type here. */

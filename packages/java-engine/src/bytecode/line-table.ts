@@ -154,3 +154,16 @@ export function findInnermostSourceFrame<
   }
   return null;
 }
+
+/**
+ * Line of the learner's code that caused a runtime error. For an exception that is where it was
+ * created: on its way it may have run through `finally` blocks or been thrown again.
+ */
+export function findTrapLocation(
+  table: ProgramLineTable,
+  trap: { readonly origin?: readonly { readonly functionId: number; readonly pc: number }[] },
+  callStack: readonly { readonly functionId: number; readonly pc: number }[],
+): SourceLocation | null {
+  const origin = trap.origin !== undefined ? findInnermostSourceFrame(table, trap.origin) : null;
+  return (origin ?? findInnermostSourceFrame(table, callStack))?.location ?? null;
+}

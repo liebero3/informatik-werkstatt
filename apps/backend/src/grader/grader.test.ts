@@ -249,6 +249,42 @@ describe("2. UnifiedGraderService End-to-End Across All 5 Engines", () => {
     expect(loopRes.failedTests === 1 || loopRes.errorCode === "timeout").toBe(true);
   });
 
+  it("Java + JUnit 5: grades exceptions, and a submission cannot catch the step limit", async () => {
+    const grade = (loesung: string) =>
+      grader.grade({
+        engine: "java",
+        maxSteps: 50_000,
+        files: [
+          { path: "Konto.java", content: `public class Konto { void abheben(int betrag) { ${loesung} } }` },
+          {
+            path: "KontoTest.java",
+            content: `
+              import org.junit.jupiter.api.function.Executable;
+              class ZuViel implements Executable {
+                public void execute() { new Konto().abheben(100); }
+              }
+              public class KontoTest {
+                @Test
+                public void lehntAb() {
+                  IllegalArgumentException e = Assertions.assertThrows(IllegalArgumentException.class, new ZuViel());
+                  Assertions.assertEquals("Zu viel", e.getMessage());
+                }
+              }
+            `,
+          },
+        ],
+      });
+
+    const [throwing, silent, stubborn] = await Promise.all([
+      grade('throw new IllegalArgumentException("Zu viel");'),
+      grade(""),
+      grade("while (true) { try { while (true) { } } catch (Throwable t) { } finally { continue; } }"),
+    ]);
+    expect(throwing).toMatchObject({ passed: true, passedTests: 1 });
+    expect(silent).toMatchObject({ passed: false, failedTests: 1 });
+    expect(stubborn).toMatchObject({ passed: false });
+  }, 30_000);
+
   it("Java: keeps the server limit of 5 million steps per test (#185)", async () => {
     // Only the step limit may end these runs, not the 5 s that a request is allowed at most.
     const patientGrader = new UnifiedGraderService({

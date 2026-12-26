@@ -25,6 +25,7 @@ import {
   OpCode,
   findInnermostSourceFrame,
   findStepLine,
+  findTrapLocation,
   lookupSourceLocation,
   type SourceLocation,
   type SourceStepPoint,
@@ -95,6 +96,8 @@ export interface DebugStepRecord {
   readonly isInternalVmFrame: boolean;
   readonly halted: boolean;
   readonly trap: VmTrap | null;
+  /** Line that caused `trap`. */
+  readonly trapLocation: SourceLocation | null;
   readonly heapStats: HeapStats;
   readonly heapSnapshot: HeapSnapshot;
   readonly pointerIncidents: readonly PointerIncident[];
@@ -102,6 +105,8 @@ export interface DebugStepRecord {
   readonly heapDiffs: readonly HeapObjectDiff[];
   /** Length of the program's output so far; see `getJavaDebugStdout`. */
   readonly stdoutLength: number;
+  /** The same for `printStackTrace()`; see `getJavaDebugStderr`. */
+  readonly stderrLength: number;
   /** Number of stage packets so far; see `getJavaDebugStagePackets`. */
   readonly stagePacketCount: number;
   /** `true` once the program has drawn something. */
@@ -341,7 +346,7 @@ export interface JavaDebugSession {
   readonly variables: LocalVariableTracker;
   readonly artifact: CompiledJavaArtifact;
   readonly readString: ((objId: number) => string | null) | undefined;
-  readonly runtime: Pick<JavaHostRuntime, "getStdout" | "getStdoutLength" | "getStderr"> | undefined;
+  readonly runtime: Pick<JavaHostRuntime, "getStdout" | "getStdoutLength" | "getStderr" | "getStderrLength"> | undefined;
   readonly turtleEngine: TurtleEngine;
   /** Source lines of the learner's files as they were compiled, by URI. */
   readonly sources: ReadonlyMap<string, readonly string[]>;
@@ -419,6 +424,8 @@ function recordStep(
     showVmDetails: options.showVmDetails,
   });
 
+  const trapLocation =
+    vm.trap !== null ? findTrapLocation(artifact.lineTable, vm.trap, vm.getCallStackSnapshot()) : null;
   const record: DebugStepRecord = {
     sourceStepIndex: (prev?.sourceStepIndex ?? 0) + 1,
     vmStepIndex: vm.executedSteps,
@@ -441,12 +448,14 @@ function recordStep(
     isInternalVmFrame: lookupSourceLocation(artifact.lineTable, functionId, vm.currentPc) === null,
     halted: vm.isHalted,
     trap: vm.trap,
+    trapLocation,
     heapStats: vm.heap.getStats(),
     heapSnapshot,
-    pointerIncidents: detectIncidentsWithOrigin(prev, heapSnapshot, vm.trap, location),
+    pointerIncidents: detectIncidentsWithOrigin(prev, heapSnapshot, vm.trap, trapLocation),
     variableDiffs,
     heapDiffs,
     stdoutLength: session.runtime?.getStdoutLength() ?? 0,
+    stderrLength: session.runtime?.getStderrLength() ?? 0,
     stagePacketCount: turtleEngine.getPackets().length,
     hasStageOutput:
       turtleEngine.drawnSegments.length > 0 ||
@@ -472,15 +481,15 @@ function detectIncidentsWithOrigin(
   prev: DebugStepRecord | null,
   snapshot: HeapSnapshot,
   trap: VmTrap | null,
-  location: UserFrame | null,
+  trapLocation: SourceLocation | null,
 ): readonly PointerIncident[] {
   const incidents = detectPointerIncidents(prev?.heapSnapshot ?? null, snapshot, {
-    ...(trap !== null ? { runtimeError: `${trap.kind}: ${trap.message}` } : {}),
+    ...(trap !== null ? { runtimeError: [trap.kind, trap.message].filter(Boolean).join(": ") } : {}),
   });
   return incidents.map((incident) => {
     const isRuntimeError = incident.kind === "NULL_DEREF_IMMINENT" || incident.kind === "ARRAY_OOB";
     const origin = isRuntimeError
-      ? location
+      ? trapLocation
       : (prev?.pointerIncidents.find(
           (p) =>
             p.kind === incident.kind &&
@@ -503,16 +512,17 @@ function advanceToNextStep(session: JavaDebugSession): {
   const { vm, artifact, stepPoints } = session;
   const from = session.steps[session.steps.length - 1]!;
   let minCallDepth = from.frameDepth;
-  let depth = session.vm.currentCallDepth;
   let callLine: number | null = null;
 
   for (let guard = 0; guard < MAX_VM_STEPS_PER_SOURCE_STEP; guard += 1) {
+    const opcodeBefore = artifact.program.functions[vm.currentFunctionId]!.code[vm.currentPc]! & 0xff;
     session.variables.step();
     if (vm.isHalted) {
       break;
     }
-    const hasReturned = vm.currentCallDepth < depth;
-    depth = vm.currentCallDepth;
+    // An exception also ends calls, but leaves no work on the line that made them.
+    const hasReturned = opcodeBefore === OpCode.RET || opcodeBefore === OpCode.RET_VOID;
+    const depth = vm.currentCallDepth;
     const functionId = vm.currentFunctionId;
     minCallDepth = Math.min(minCallDepth, depth);
     if (artifact.startValueFunctionIds.includes(functionId)) {
@@ -549,6 +559,11 @@ function advanceToNextStep(session: JavaDebugSession): {
 /** Output of the program up to and including step `rec`. */
 export function getJavaDebugStdout(session: JavaDebugSession, rec: DebugStepRecord): string {
   return session.runtime?.getStdout().slice(0, rec.stdoutLength) ?? "";
+}
+
+/** Traces printed by `printStackTrace()` up to and including step `rec`. */
+export function getJavaDebugStderr(session: JavaDebugSession, rec: DebugStepRecord): string {
+  return session.runtime?.getStderr().slice(0, rec.stderrLength) ?? "";
 }
 
 /** Everything drawn up to and including step `rec`. */

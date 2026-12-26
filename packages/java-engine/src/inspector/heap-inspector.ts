@@ -895,8 +895,11 @@ function serializeHeapRecord(
     const fieldNames = classFieldNames[rec.classId] ?? [];
     const fields: HeapFieldEntry[] = [];
     for (let i = 0; i < rec.fieldsTag.length; i++) {
-      // Enum constants hold their name and position in `$name` and `$ordinal`.
-      const fName = fieldNames[i]?.replace(/^\$(name|ordinal)$/, "$1") ?? `field${i}`;
+      // Bookkeeping of the exceptions library, see `java-throwables.ts`.
+      if (fieldNames[i] === "$trace" || fieldNames[i] === "$hasCause") continue;
+      // Enum constants hold their name and position in `$name` and `$ordinal`, exceptions their
+      // text and cause in `$message` and `$cause`.
+      const fName = fieldNames[i]?.replace(/^\$(name|ordinal|message|cause)$/, "$1") ?? `field${i}`;
       const type = classFieldTypes[rec.classId]?.[i];
       const val = readObjectFieldValue(rec, i, vm, stringLiterals, customReader, type);
       fields.push({ name: fName, value: val });

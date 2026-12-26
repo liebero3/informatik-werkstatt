@@ -127,7 +127,10 @@ const PROGRAMS: Record<keyof typeof SyntaxKind, Program> = {
     prints: "finally 1",
   },
   ReturnStmt: { statements: "System.out.println(1); if (args.length == 0) return; System.out.println(2);", prints: "1" },
-  ThrowStmt: { statements: "throw new RuntimeException(\"x\"); // !", rejected: notSupported("'throw'") },
+  ThrowStmt: {
+    statements: 'try { throw new RuntimeException("x"); } catch (RuntimeException e) { System.out.println(e.getMessage()); }',
+    prints: "x",
+  },
   BreakStmt: { statements: "int n = 0; a: for (;;) { for (;;) { n++; break a; } } System.out.println(n);", prints: "1" },
   ContinueStmt: {
     statements: "int n = 0; a: for (int i = 0; i < 3; i++) { for (;;) { n++; continue a; } } System.out.println(n);",

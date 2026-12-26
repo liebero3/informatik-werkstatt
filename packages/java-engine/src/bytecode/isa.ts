@@ -119,6 +119,8 @@ export const OpCode = {
   RET_VOID: 92,
   CALL_HOST: 93,
   HALT: 94,
+  /** Throws the exception object in `a`; `null` throws a `NullPointerException`. */
+  THROW: 95,
 } as const;
 
 export type OpCodeValue = (typeof OpCode)[keyof typeof OpCode];
@@ -213,12 +215,28 @@ export interface ClassDescriptor {
   readonly fieldKinds: readonly FieldKindValue[];
 }
 
+/**
+ * Code that takes over when an instruction in `fromPc <= pc < toPc` throws. The table is only
+ * searched when something is thrown, so `try` costs nothing while nothing goes wrong.
+ */
+export interface ExceptionHandler {
+  readonly fromPc: number;
+  readonly toPc: number;
+  readonly handlerPc: number;
+  /** Register that receives the exception object. */
+  readonly reg: number;
+  /** Classes the handler catches; `null` catches everything (`finally`). */
+  readonly classIds: ReadonlySet<number> | null;
+}
+
 export interface FunctionCode {
   readonly id: number;
   readonly name: string;
   readonly paramCount: number;
   readonly maxRegs: number;
   readonly code: Uint32Array;
+  /** The first matching entry counts: inner `try` statements come before outer ones. */
+  readonly handlers?: readonly ExceptionHandler[];
 }
 
 export interface CompiledProgram {
@@ -244,7 +262,8 @@ export class FunctionBuilder {
   private readonly labels: (number | undefined)[] = [];
   private readonly fixups: PendingFixup[] = [];
   private readonly lineTable = new LineTableBuilder();
-  private readonly id: number;
+  private readonly handlers: ExceptionHandler[] = [];
+  readonly id: number;
   private readonly name: string;
   private readonly paramCount: number;
   private maxRegs: number;
@@ -388,6 +407,11 @@ export class FunctionBuilder {
     return this;
   }
 
+  /** Handlers added first are asked first. */
+  addHandler(handler: ExceptionHandler): void {
+    if (handler.fromPc < handler.toPc) this.handlers.push(handler);
+  }
+
   build(): FunctionCode {
     const resolved = new Uint32Array(this.code);
     for (const fixup of this.fixups) {
@@ -425,6 +449,7 @@ export class FunctionBuilder {
       paramCount: this.paramCount,
       maxRegs: this.maxRegs,
       code: resolved,
+      ...(this.handlers.length > 0 ? { handlers: this.handlers } : {}),
     };
   }
 }
@@ -661,6 +686,7 @@ export function verifyProgram(program: CompiledProgram): VerificationResult {
         case OpCode.LOAD_NULL:
         case OpCode.RET:
         case OpCode.HALT:
+        case OpCode.THROW:
           checkReg(pc, a, "a");
           break;
 
@@ -853,18 +879,31 @@ export function verifyProgram(program: CompiledProgram): VerificationResult {
       }
     }
 
+    for (const handler of fn.handlers ?? []) {
+      const { fromPc, toPc, handlerPc } = handler;
+      if (fromPc < 0 || fromPc >= toPc || toPc > code.length || handlerPc < 0 || handlerPc >= code.length) {
+        errors.push({
+          functionId: fid,
+          pc: handlerPc,
+          message: `Exception handler [${fromPc}, ${toPc}) -> ${handlerPc} out of bounds [0, ${code.length})`,
+        });
+      }
+      checkReg(handlerPc, handler.reg, "handler");
+    }
+
     const lastPc = code.length - 1;
     const lastOp = decodeOp(code[lastPc]!);
     if (
       lastOp !== OpCode.JMP &&
       lastOp !== OpCode.RET &&
       lastOp !== OpCode.RET_VOID &&
-      lastOp !== OpCode.HALT
+      lastOp !== OpCode.HALT &&
+      lastOp !== OpCode.THROW
     ) {
       errors.push({
         functionId: fid,
         pc: lastPc,
-        message: `Function '${fn.name}' must end with an unconditional terminator (JMP, RET, RET_VOID, or HALT)`,
+        message: `Function '${fn.name}' must end with an unconditional terminator (JMP, RET, RET_VOID, THROW, or HALT)`,
       });
     }
   }

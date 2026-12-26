@@ -22,8 +22,10 @@ import {
   type HostFunction,
   type ObjId,
   type RegisterVm,
+  type VmExceptionSupport,
 } from "../vm/index.js";
-import { createTextHostFunctions, DEFAULT_RANDOM_SEED, MAX_TEXT_LENGTH } from "./host-text.js";
+import { createExceptionHost, type ExceptionHostOptions } from "./host-exceptions.js";
+import { createTextHostFunctions, DEFAULT_RANDOM_SEED, MAX_TEXT_LENGTH, nullArgument } from "./host-text.js";
 import { copyText } from "./java-chars.js";
 
 export const STRING_CLASS_ID = 0;
@@ -185,7 +187,11 @@ export const HostId = {
   CHAR_GET_NUMERIC_VALUE: 151,
   MATH_RANDOM: 152,
   CHAR_TO_STRING: 153,
-  HOST_COUNT: 154,
+  TRAP_STRING_INDEX_OUT_OF_BOUNDS: 154,
+  EXCEPTION_CAPTURE_TRACE: 155,
+  EXCEPTION_CLASS_NAME: 156,
+  EXCEPTION_PRINT_TRACE: 157,
+  HOST_COUNT: 158,
 } as const;
 
 export type HostIdValue = (typeof HostId)[keyof typeof HostId];
@@ -346,14 +352,20 @@ export interface JavaHostRuntimeOptions {
   readonly randomSeed?: number;
   /** Longest output kept; reaching it ends the current `vm.runSlice()`. Default: unlimited. */
   readonly maxOutputLength?: number;
+  /** The program, if it contains the exception classes. */
+  readonly exceptions?: Pick<ExceptionHostOptions, "table" | "program" | "lineTable">;
 }
 
 export interface JavaHostRuntime {
   readonly hostFunctions: readonly HostFunction[];
+  /** Set if the program contains the exception classes. */
+  readonly exceptionSupport?: VmExceptionSupport;
   getStdout(): string;
   /** `getStdout().length` without building the text. */
   getStdoutLength(): number;
   getStderr(): string;
+  /** `getStderr().length` without building the text. */
+  getStderrLength(): number;
   readString(objId: ObjId, heap: HostCallContext["heap"]): string | null;
   /** Enqueue an interactive input line (or `null` for EOF) before resuming a suspended VM. */
   provideInputLine(line: string | null): void;
@@ -607,7 +619,7 @@ export function createJavaHostRuntime(
     return { kind: "ref", value: obj.objId };
   }
 
-  function allocStringObj(ctx: HostCallContext, text: string, literalIdx?: number): HostCallReturn {
+  function allocStringObj(ctx: Pick<HostCallContext, "heap" | "vm">, text: string, literalIdx?: number): HostCallReturn {
     let strIdx: number;
     if (literalIdx !== undefined) {
       strIdx = literalIdx;
@@ -649,8 +661,8 @@ export function createJavaHostRuntime(
     return { kind: "ref", value: obj.objId };
   }
 
-  function writeOutput(ctx: HostCallContext, text: string): HostCallReturn {
-    stdoutChunks.push(text);
+  function writeOutput(ctx: HostCallContext, text: string, chunks = stdoutChunks): HostCallReturn {
+    chunks.push(text);
     outputLength += text.length;
     if (outputLength > maxOutputLength) ctx.vm.requestYield();
     return { kind: "void" };
@@ -700,6 +712,7 @@ export function createJavaHostRuntime(
         kind: "trap",
         trapKind: VmTrapKind.IllegalArgumentException,
         message: err instanceof Error ? err.message : String(err),
+        isFinal: true,
       };
     }
   }
@@ -822,6 +835,7 @@ export function createJavaHostRuntime(
         kind: "trap",
         trapKind: VmTrapKind.StringIndexOutOfBoundsException,
         message: `String index out of range: ${idx}`,
+        javaMessage: `Index ${idx} out of bounds for length ${s.length}`,
       };
     }
     return { kind: "int", value: s.charCodeAt(idx) };
@@ -838,6 +852,7 @@ export function createJavaHostRuntime(
         kind: "trap",
         trapKind: VmTrapKind.StringIndexOutOfBoundsException,
         message: `String index out of range: ${start}`,
+        javaMessage: `Range [${start}, ${s.length}) out of bounds for length ${s.length}`,
       };
     }
     return allocStringObj(ctx, s.slice(start));
@@ -873,7 +888,7 @@ export function createJavaHostRuntime(
     const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
     const sub = readStringOrNull(ctx.readRefArg(1), ctx.heap);
     if (s === null || sub === null) {
-      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in String.indexOf" };
+      return nullArgument("String.indexOf");
     }
     return { kind: "int", value: s.indexOf(sub) };
   };
@@ -882,7 +897,7 @@ export function createJavaHostRuntime(
     const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
     const sub = readStringOrNull(ctx.readRefArg(1), ctx.heap);
     if (s === null || sub === null) {
-      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in String.indexOf" };
+      return nullArgument("String.indexOf", 'Cannot invoke "String.length()" because "tgtStr" is null');
     }
     const from = ctx.readIntArg(2);
     return { kind: "int", value: s.indexOf(sub, Math.max(0, from)) };
@@ -916,7 +931,7 @@ export function createJavaHostRuntime(
     const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
     const sub = readStringOrNull(ctx.readRefArg(1), ctx.heap);
     if (s === null || sub === null) {
-      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in String.contains" };
+      return nullArgument("String.contains");
     }
     return { kind: "int", value: s.includes(sub) ? 1 : 0 };
   };
@@ -925,7 +940,7 @@ export function createJavaHostRuntime(
     const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
     const p = readStringOrNull(ctx.readRefArg(1), ctx.heap);
     if (s === null || p === null) {
-      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in String.startsWith" };
+      return nullArgument("String.startsWith");
     }
     return { kind: "int", value: s.startsWith(p) ? 1 : 0 };
   };
@@ -934,7 +949,7 @@ export function createJavaHostRuntime(
     const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
     const p = readStringOrNull(ctx.readRefArg(1), ctx.heap);
     if (s === null || p === null) {
-      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in String.endsWith" };
+      return nullArgument("String.endsWith");
     }
     return { kind: "int", value: s.endsWith(p) ? 1 : 0 };
   };
@@ -951,7 +966,7 @@ export function createJavaHostRuntime(
     const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
     const o = readStringOrNull(ctx.readRefArg(1), ctx.heap);
     if (s === null || o === null) {
-      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in String.compareTo" };
+      return nullArgument("String.compareTo");
     }
     const len = Math.min(s.length, o.length);
     for (let i = 0; i < len; i++) {
@@ -966,7 +981,8 @@ export function createJavaHostRuntime(
     const target = readStringOrNull(ctx.readRefArg(1), ctx.heap);
     const replacement = readStringOrNull(ctx.readRefArg(2), ctx.heap);
     if (s === null || target === null || replacement === null) {
-      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in String.replace" };
+      const name = target === null ? "target" : "replacement";
+      return nullArgument("String.replace", `Cannot invoke "java.lang.CharSequence.toString()" because "${name}" is null`);
     }
     // An empty search text matches before every character and at the end.
     const parts = target === "" ? ["", ...s.split(""), ""] : s.split(target);
@@ -1080,7 +1096,7 @@ export function createJavaHostRuntime(
   hostFunctions[HostId.DOUBLE_PARSE_DOUBLE] = (ctx) => {
     const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
     if (s === null) {
-      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in Double.parseDouble" };
+      return nullArgument("Double.parseDouble");
     }
     // Java Double.parseDouble trims leading/trailing ASCII control & space chars (<= 0x20)
     let start = 0;
@@ -1136,7 +1152,7 @@ export function createJavaHostRuntime(
     }
     const b = readStringOrNull(ctx.readRefArg(1), ctx.heap);
     if (b === null) {
-      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "Cannot pass null to String.concat()" };
+      return nullArgument("String.concat");
     }
     return allocStringObj(ctx, a + b);
   };
@@ -1171,8 +1187,16 @@ export function createJavaHostRuntime(
     return allocStringObj(ctx, refToDisplayString(recv, ctx.heap));
   };
 
-  hostFunctions[HostId.TRAP_CLASS_CAST] = () => {
-    return { kind: "trap", trapKind: VmTrapKind.ClassCastException, message: "ClassCastException" };
+  hostFunctions[HostId.TRAP_CLASS_CAST] = (ctx) => {
+    const target = readStringOrNull(ctx.readRefArg(1), ctx.heap);
+    return {
+      kind: "trap",
+      trapKind: VmTrapKind.ClassCastException,
+      message: "ClassCastException",
+      ...(exceptionHost !== null && target !== null
+        ? { javaMessage: exceptionHost.describeCast(ctx.readRefArg(0), target, ctx.heap) }
+        : {}),
+    };
   };
 
   hostFunctions[HostId.TRAP_ASSERTION_FAILED] = (ctx) => {
@@ -1266,6 +1290,11 @@ export function createJavaHostRuntime(
   hostFunctions[HostId.TRAP_INDEX_OUT_OF_BOUNDS] = (ctx) => {
     const msg = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "Index out of bounds";
     return { kind: "trap", trapKind: VmTrapKind.IndexOutOfBoundsException, message: msg };
+  };
+
+  hostFunctions[HostId.TRAP_STRING_INDEX_OUT_OF_BOUNDS] = (ctx) => {
+    const msg = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "Index out of bounds";
+    return { kind: "trap", trapKind: VmTrapKind.StringIndexOutOfBoundsException, message: msg };
   };
 
   hostFunctions[HostId.OBJ_HASH_CODE] = (ctx) => {
@@ -1427,7 +1456,8 @@ export function createJavaHostRuntime(
 
   hostFunctions[HostId.TRAP_NULL_POINTER] = (ctx) => {
     const msg = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "NullPointerException";
-    return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: msg };
+    const javaMessage = msg === "source" ? { javaMessage: null } : {};
+    return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: msg, ...javaMessage };
   };
 
   // --- StageGridPort (OideGrid.*) ---
@@ -1626,6 +1656,7 @@ export function createJavaHostRuntime(
         kind: "trap",
         trapKind: VmTrapKind.IllegalArgumentException,
         message: `Plot series x-array length ${xsRes.length} exceeds maximum ${MAX_PLOT_POINTS} points`,
+        isFinal: true,
       };
     }
     const ysRes = readBoundedDoubleArray(ctx.readRefArg(2), ctx.heap);
@@ -1634,6 +1665,7 @@ export function createJavaHostRuntime(
         kind: "trap",
         trapKind: VmTrapKind.IllegalArgumentException,
         message: `Plot series y-array length ${ysRes.length} exceeds maximum ${MAX_PLOT_POINTS} points`,
+        isFinal: true,
       };
     }
     if (xsRes.data === null || ysRes.data === null) {
@@ -1750,12 +1782,15 @@ export function createJavaHostRuntime(
 
   hostFunctions[HostId.TRAP_NO_SUCH_ELEMENT] = (ctx) => {
     const msg = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "NoSuchElementException";
-    return { kind: "trap", trapKind: VmTrapKind.NoSuchElementException, message: msg };
+    const javaMessage = msg === "No more tokens" ? null : msg;
+    return { kind: "trap", trapKind: VmTrapKind.NoSuchElementException, message: msg, javaMessage };
   };
 
   hostFunctions[HostId.TRAP_INPUT_MISMATCH] = (ctx) => {
     const msg = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "InputMismatchException";
-    return { kind: "trap", trapKind: VmTrapKind.InputMismatchException, message: msg };
+    // Java only names a number that is too large.
+    const javaMessage = /"[+-]?\d+"$/.test(msg) ? msg : null;
+    return { kind: "trap", trapKind: VmTrapKind.InputMismatchException, message: msg, javaMessage };
   };
 
   hostFunctions[HostId.TRAP_ILLEGAL_STATE] = (ctx) => {
@@ -1763,8 +1798,26 @@ export function createJavaHostRuntime(
     return { kind: "trap", trapKind: VmTrapKind.IllegalStateException, message: msg };
   };
 
+  const exceptionHost =
+    options.exceptions !== undefined
+      ? createExceptionHost({
+          ...options.exceptions,
+          classNamesById,
+          allocString: allocStringObj,
+          readString: readStringOrNull,
+          writeError: (ctx, text) => writeOutput(ctx, text, stderrChunks),
+        })
+      : null;
+  const needsExceptions: HostFunction = () => {
+    throw new Error("This program has no exception classes");
+  };
+  hostFunctions[HostId.EXCEPTION_CAPTURE_TRACE] = exceptionHost?.captureTrace ?? needsExceptions;
+  hostFunctions[HostId.EXCEPTION_CLASS_NAME] = exceptionHost?.className ?? needsExceptions;
+  hostFunctions[HostId.EXCEPTION_PRINT_TRACE] = exceptionHost?.printTrace ?? needsExceptions;
+
   return {
     hostFunctions,
+    ...(exceptionHost !== null ? { exceptionSupport: exceptionHost.support } : {}),
     getStdout(): string {
       const text = stdoutChunks.join("");
       return text.length > maxOutputLength ? text.slice(0, maxOutputLength) : text;
@@ -1774,6 +1827,9 @@ export function createJavaHostRuntime(
     },
     getStderr(): string {
       return stderrChunks.join("");
+    },
+    getStderrLength(): number {
+      return stderrChunks.reduce((length, chunk) => length + chunk.length, 0);
     },
     readString(objId: ObjId, heap: HostCallContext["heap"]): string | null {
       return readStringOrNull(objId, heap);

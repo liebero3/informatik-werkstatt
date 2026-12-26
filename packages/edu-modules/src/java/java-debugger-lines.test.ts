@@ -4,6 +4,7 @@ import {
   continueJavaDebugSession,
   formatHeapValueDe,
   getJavaDebugStagePackets,
+  getJavaDebugStderr,
   getJavaDebugStdout,
   isJavaDebugSessionCurrent,
   resolveJavaBreakpoints,
@@ -1647,5 +1648,135 @@ public class Main {
     while (back.line !== 5) back = stepJavaDebugBack(session)!;
     expect(variables(back)).toEqual({ half: "2" });
     expect(variables(stepJavaDebugBack(session)!)).toEqual({});
+  });
+});
+
+describe("Java debugger and exceptions (#222)", () => {
+  // The order of the lines was compared with the debugger of OpenJDK 25.
+  it("goes on in the catch and finally blocks that run", () => {
+    const session = start(`public class Main {
+  static int teile(int n) {
+    try {
+      if (n == 5) {
+        throw new IllegalStateException("fünf");
+      }
+      return 10 / n;
+    } catch (ArithmeticException e) {
+      System.out.println("null");
+      return -1;
+    } finally {
+      System.out.println("fertig");
+    }
+  }
+  static int tief(int n) {
+    int r = teile(n) + 1;
+    return r;
+  }
+  public static void main(String[] args) {
+    int a = teile(0);
+    try {
+      a = tief(5);
+    } catch (IllegalStateException e) {
+      a = 3;
+    }
+    a = tief(2);
+  }
+}
+`);
+    expect(runToEnd(session).map((s) => s.replace("Main:", "")).join(" ")).toBe(
+      "20 4 7 8 9 10 12 10 20< 22 16 4 5 12 13 23 24 26 16 4 7 12 7 16< 17 26< 27",
+    );
+  });
+
+  it("shows the caught exception as a variable of the catch block only", () => {
+    const session = start(`public class Main {
+  public static void main(String[] args) {
+    int n = 0;
+    try {
+      n = 1 / n;
+    } catch (ArithmeticException e) {
+      n = 2;
+    }
+    n = 3;
+  }
+}
+`);
+    const seen: string[] = [];
+    for (let rec = session.steps[0]!; !rec.halted; rec = stepJavaDebugForward(session)) {
+      seen.push(`${rec.line} ${Object.keys(variables(rec)).join(",")}`);
+    }
+    expect(seen).toEqual(["3 ", "5 n", "6 n", "7 n,e", "9 n", "10 n"]);
+  });
+
+  it("ends at the line that threw, although a finally block still ran", () => {
+    const source = `public class Main {
+  static void pruefe(int n) {
+    try {
+      if (n > 1) throw new IllegalArgumentException("zu groß");
+    } finally {
+      System.out.println("fertig");
+    }
+  }
+  public static void main(String[] args) {
+    pruefe(2);
+  }
+}
+`;
+    const session = start(source);
+    runToEnd(session);
+    const end = session.steps.at(-1)!;
+    expect(end.trap).toMatchObject({ kind: "IllegalArgumentException", message: "zu groß" });
+    expect(end.trapLocation).toEqual({ uri: MAIN, line: 4 });
+    expect(session.steps[0]!.trapLocation).toBeNull();
+
+    const res = executeJavaRequest({
+      version: WORKER_PROTOCOL_VERSION,
+      requestId: 1,
+      kind: "java:run",
+      source,
+      uri: MAIN,
+      compilationMode: "standard",
+    });
+    expect(res).toMatchObject({
+      result: {
+        trap: { kind: "IllegalArgumentException", message: "zu groß" },
+        trapLocation: { uri: MAIN, line: 4 },
+      },
+    });
+  });
+
+  it("shows a printed stack trace from the step that prints it", () => {
+    const session = start(`public class Main {
+  public static void main(String[] args) {
+    Exception e = new Exception("a");
+    e.printStackTrace();
+    int n = 1;
+  }
+}
+`);
+    runToEnd(session);
+    const printed = session.steps.map((rec) => getJavaDebugStderr(session, rec) !== "");
+    expect(printed).toEqual([false, false, true, true, true]);
+    expect(getJavaDebugStderr(session, session.steps.at(-1)!)).toBe(
+      "java.lang.Exception: a\n\tat Main.main(Main.java:3)\n",
+    );
+  });
+
+  it("steps back over an exception", () => {
+    const session = start(`public class Main {
+  public static void main(String[] args) {
+    int n = 0;
+    try {
+      n = 1 / n;
+    } catch (ArithmeticException e) {
+      n = 2;
+    }
+  }
+}
+`);
+    runToEnd(session);
+    const lines = [];
+    while (session.currentIndex > 0) lines.push(stepJavaDebugBack(session)!.line);
+    expect(lines).toEqual([9, 7, 6, 5, 3]);
   });
 });

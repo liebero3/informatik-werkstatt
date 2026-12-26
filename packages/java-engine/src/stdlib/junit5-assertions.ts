@@ -4,6 +4,41 @@
  * Clean-room MIT implementation. Zero external dependencies.
  */
 
+/**
+ * Added to `Assertions` for programs with `assertThrows`. The analyzer turns the call into these
+ * two methods, because `X.class` is no value here.
+ */
+const ASSERT_THROWS_METHODS = `
+  public static Throwable $thrownBy(Executable code) {
+    try {
+      code.execute();
+    } catch (Throwable thrown) {
+      return thrown;
+    }
+    return null;
+  }
+
+  public static void $failThrows(String expected, Throwable actual, String message) {
+    if (actual == null) {
+      fail(fmt(message, "Expected " + expected + " to be thrown, but nothing was thrown."));
+    }
+    fail(fmt(message, "Unexpected exception type thrown, expected: <" + expected
+      + "> but was: <" + OideInternal.className(actual) + ">"));
+  }
+`;
+
+const EXECUTABLE_SOURCE = `
+public interface Executable {
+  void execute() throws Throwable;
+}
+`;
+
+export function getAssertionsSource({ hasAssertThrows }: { readonly hasAssertThrows: boolean }): string {
+  if (!hasAssertThrows) return JUNIT_ASSERTIONS_SOURCE;
+  const end = JUNIT_ASSERTIONS_SOURCE.lastIndexOf("}");
+  return `${JUNIT_ASSERTIONS_SOURCE.slice(0, end)}${ASSERT_THROWS_METHODS}}\n${EXECUTABLE_SOURCE}`;
+}
+
 export const JUNIT_ASSERTIONS_SOURCE = `public class Assertions {
   private static String fmt(String msg, String detail) {
     if (msg != null && msg.length() > 0) {

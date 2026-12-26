@@ -32,6 +32,8 @@ export type {
   VmYieldKind,
   VmTrapKindValue,
   VmTrap,
+  VmCodePosition,
+  VmExceptionSupport,
   VmValueSnapshot,
   VmRunResult,
   HostCallContext,

@@ -4,6 +4,7 @@ import {
   verifyProgram,
   type ClassDescriptor,
   type CompiledProgram,
+  type ExceptionHandler,
   type FunctionCode,
   type ValueTagValue,
 } from "../bytecode/isa.js";
@@ -110,11 +111,14 @@ const OP_RET = 91;
 const OP_RET_VOID = 92;
 const OP_CALL_HOST = 93;
 const OP_HALT = 94;
+const OP_THROW = 95;
 
 export const OUT_OF_MEMORY_MESSAGE =
   "Der Speicher ist voll. Das Programm legt zu viele oder zu große Objekte, Listen oder Texte an. Vielleicht enthält es eine Endlosschleife.";
 
 const HOST_CALLS_PER_SLICE = 256;
+/** For `getMessage()` of an exception that ends the program. */
+const MAX_MESSAGE_STEPS = 10_000;
 const TAG_UNINIT = ValueTag.UNINIT;
 const TAG_INT = ValueTag.INT;
 const TAG_LONG = ValueTag.LONG;
@@ -171,11 +175,46 @@ export const VmTrapKind = {
 
 export type VmTrapKindValue = (typeof VmTrapKind)[keyof typeof VmTrapKind];
 
+/** Limits of the workshop and faults of the engine: they end the program, no `catch` or `finally` runs. */
+const FINAL_TRAP_KINDS: ReadonlySet<string> = new Set<VmTrapKindValue>([
+  VmTrapKind.OutOfMemoryError,
+  VmTrapKind.HostCallError,
+  VmTrapKind.InvalidFieldAccess,
+]);
+
 export interface VmTrap {
-  readonly kind: VmTrapKindValue;
+  /** Name of the exception class, for the learner's own exceptions theirs. */
+  readonly kind: string;
+  /** Empty if the exception has none. */
   readonly message: string;
   readonly functionId: number;
   readonly pc: number;
+  /**
+   * What `getMessage()` gives in Java, if that differs from `message`; `null` for no message.
+   */
+  readonly javaMessage?: string | null;
+  /** A limit of the workshop that has the name of an exception; no `catch` or `finally` runs. */
+  readonly isFinal?: boolean;
+  /** Calls active when the exception was created, innermost last; missing if they are still active. */
+  readonly origin?: readonly VmCodePosition[];
+}
+
+/** `pc` of a waiting call is the one after its `CALL`, as in `VmCallFrameSnapshot`. */
+export interface VmCodePosition {
+  readonly functionId: number;
+  readonly pc: number;
+}
+
+/** Connects the VM with the exception classes of the running program. */
+export interface VmExceptionSupport {
+  /** Class of the exception object for a runtime error of the VM. */
+  classIdOf(kind: string): number | null;
+  /** Creates that object; `null` if there is no memory left. */
+  create(trap: VmTrap, vm: RegisterVm): ObjId | null;
+  /** What to report when nobody catches `objId`. `message`: result of `getMessage()`, if known. */
+  describeUncaught(objId: ObjId, message: ObjId | null, vm: RegisterVm): Pick<VmTrap, "kind" | "message" | "origin">;
+  /** Function that ends with `HALT` and gives `getMessage()` of its argument. */
+  readonly messageFunctionId: number;
 }
 
 export interface VmValueSnapshot {
@@ -219,7 +258,14 @@ export type HostCallReturn =
   | { readonly kind: "long"; readonly value: bigint }
   | { readonly kind: "double"; readonly value: number }
   | { readonly kind: "ref"; readonly value: ObjId }
-  | { readonly kind: "trap"; readonly trapKind: VmTrapKindValue; readonly message: string }
+  | {
+      readonly kind: "trap";
+      readonly trapKind: VmTrapKindValue;
+      readonly message: string;
+      /** See `VmTrap`. */
+      readonly javaMessage?: string | null;
+      readonly isFinal?: boolean;
+    }
   | { readonly kind: "suspend_input"; readonly prompt?: string };
 
 export type HostFunction = (ctx: HostCallContext) => HostCallReturn;
@@ -242,6 +288,8 @@ export interface RegisterVmOptions {
   readonly heap?: HeapArenaOptions;
   /** Host functions indexed by `CALL_HOST` `c` operand. */
   readonly hostFunctions?: readonly HostFunction[];
+  /** Without it nothing can be caught: every runtime error ends the program. */
+  readonly exceptions?: VmExceptionSupport;
   /** Skip static bytecode verification (default: `false`, fail-closed). */
   readonly skipVerification?: boolean;
 }
@@ -545,6 +593,10 @@ export class RegisterVm {
   /** Host calls until `runSlice` returns; 0 = unlimited (all other run modes). */
   private hostCallsLeft = 0;
 
+  private readonly exceptions: VmExceptionSupport | null;
+  /** Object of the last `THROW`, while it is on its way to a handler. */
+  private thrownObjId: ObjId = NULL_OBJ_ID;
+
   // Time-travel debug delta ringbuffer
   private readonly deltaRing: DeltaRingBuffer;
   private debugStepSeq = 0;
@@ -561,6 +613,7 @@ export class RegisterVm {
     this.functions = program.functions;
     this.classLayouts = buildClassLayouts(program.classes);
     this.hostFunctions = options.hostFunctions ?? [];
+    this.exceptions = options.exceptions ?? null;
     this.heap = new HeapArena(options.heap);
 
     this.registerCapacity = options.registerCapacity ?? 32_768;
@@ -756,11 +809,180 @@ export class RegisterVm {
     }
   }
 
-  private makeTrap(kind: VmTrapKindValue, message: string, fnId: number, pc: number): VmTrap {
-    const trap: VmTrap = { kind, message, functionId: fnId, pc };
+  private makeTrap(
+    kind: VmTrapKindValue,
+    message: string,
+    fnId: number,
+    pc: number,
+    { javaMessage, isFinal }: Pick<VmTrap, "javaMessage" | "isFinal"> = {},
+  ): VmTrap {
+    const trap: VmTrap = {
+      kind,
+      message,
+      functionId: fnId,
+      pc,
+      ...(javaMessage !== undefined ? { javaMessage } : {}),
+      ...(isFinal ? { isFinal } : {}),
+    };
     this.lastTrap = trap;
     this.halted = true;
     return trap;
+  }
+
+  /** Stops at a `THROW`; `settleTrap` looks for the handler. */
+  private makeThrow(objId: ObjId, fnId: number, pc: number): VmTrap {
+    if (objId === NULL_OBJ_ID) {
+      return this.makeTrap(VmTrapKind.NullPointerException, "Cannot throw null", fnId, pc);
+    }
+    this.thrownObjId = objId;
+    return this.makeTrap(VmTrapKind.HostCallError, "Uncaught exception", fnId, pc);
+  }
+
+  /** Active calls from the innermost to the outermost, at most `limit`. */
+  captureCallStack(limit: number): VmCodePosition[] {
+    const positions: VmCodePosition[] = [{ functionId: this.funcId, pc: this.pc }];
+    for (let d = this.callDepth - 1; d >= 0 && positions.length < limit; d--) {
+      positions.push({ functionId: this.frameFuncId[d]!, pc: this.frameReturnPc[d]! });
+    }
+    return positions;
+  }
+
+  /** First argument of the call `depth` calls above the current one (`0` = the current one). */
+  getReceiverOfCall(depth: number): ObjId {
+    const base = depth === 0 ? this.regBase : this.frameRegBase[this.callDepth - depth];
+    return base !== undefined && this.regsTag[base] === TAG_REF ? this.regsNum[base]! | 0 : NULL_OBJ_ID;
+  }
+
+  /**
+   * The program has stopped with a trap. Goes on in the innermost handler that catches it and
+   * returns `true`; otherwise the calls stay as they are and `lastTrap` says what was thrown.
+   * `lowestDepth`: calls below it are not looked at. `deltaStep`: see `invokeHost`.
+   */
+  private settleTrap(deltaStep: number, lowestDepth = 0): boolean {
+    const trap = this.lastTrap!;
+    const exceptions = this.exceptions;
+    if (exceptions === null) return false;
+    let objId = this.thrownObjId;
+    this.thrownObjId = NULL_OBJ_ID;
+    const isThrown = objId !== NULL_OBJ_ID;
+    if (!isThrown && (trap.isFinal || FINAL_TRAP_KINDS.has(trap.kind))) return false;
+
+    const thrown = isThrown ? this.heap.get(objId) : null;
+    const classId = thrown?.kind === REC_OBJECT ? thrown.classId : exceptions.classIdOf(trap.kind);
+    const found = classId === null ? null : this.findHandler(classId, lowestDepth);
+    if (found === null) {
+      if (isThrown) this.reportUncaught(objId, trap, exceptions);
+      return false;
+    }
+    if (!isThrown) {
+      if (this.heap.shouldCollect()) this.collectGarbage();
+      let created = exceptions.create(trap, this);
+      if (created === null) {
+        this.collectGarbage();
+        created = exceptions.create(trap, this);
+      }
+      if (created === null) {
+        this.makeTrap(VmTrapKind.OutOfMemoryError, OUT_OF_MEMORY_MESSAGE, trap.functionId, trap.pc);
+        return false;
+      }
+      objId = created;
+    }
+    this.unwindTo(found.depth, found.handler, objId, deltaStep);
+    return true;
+  }
+
+  private findHandler(
+    classId: number,
+    lowestDepth: number,
+  ): { readonly depth: number; readonly handler: ExceptionHandler } | null {
+    let functionId = this.funcId;
+    let pc = this.pc;
+    for (let depth = this.callDepth; ; ) {
+      for (const handler of this.functions[functionId]!.handlers ?? []) {
+        if (handler.fromPc <= pc && pc < handler.toPc && handler.classIds?.has(classId) !== false) {
+          return { depth, handler };
+        }
+      }
+      depth -= 1;
+      if (depth < lowestDepth) return null;
+      functionId = this.frameFuncId[depth]!;
+      pc = this.frameReturnPc[depth]! - 1;
+    }
+  }
+
+  private unwindTo(depth: number, handler: ExceptionHandler, objId: ObjId, deltaStep: number): void {
+    const record = (abs: number): void => {
+      if (deltaStep > 0) {
+        this.deltaRing.recordReg(deltaStep, abs, this.regsNum[abs]!, this.regsLong[abs]!, this.regsTag[abs]!);
+      }
+    };
+    if (depth < this.callDepth) {
+      // Like a return: the registers of the calls that end here must not keep objects alive.
+      const from = depth + 1 < this.callDepth ? this.frameRegBase[depth + 1]! : this.regBase;
+      const to = this.regBase + this.functions[this.funcId]!.maxRegs;
+      for (let abs = from; abs < to; abs++) {
+        if (this.regsTag[abs] === TAG_UNINIT) continue;
+        record(abs);
+        this.regsTag[abs] = TAG_UNINIT;
+      }
+      this.funcId = this.frameFuncId[depth]!;
+      this.regBase = this.frameRegBase[depth]!;
+      this.callDepth = depth;
+    }
+    const target = this.regBase + handler.reg;
+    record(target);
+    this.regsNum[target] = objId;
+    this.regsTag[target] = TAG_REF;
+    this.pc = handler.handlerPc;
+    this.halted = false;
+    this.lastTrap = null;
+  }
+
+  private reportUncaught(objId: ObjId, trap: VmTrap, exceptions: VmExceptionSupport): void {
+    const message = this.askForMessage(objId, exceptions.messageFunctionId);
+    const { functionId, pc } = trap;
+    this.lastTrap = { ...exceptions.describeUncaught(objId, message, this), functionId, pc };
+    this.halted = true;
+  }
+
+  /**
+   * Runs `getMessage()` of an exception nobody has caught, as Java does to report it. The program
+   * has ended, so a method of the learner that fails or takes long only leaves out the message.
+   */
+  private askForMessage(objId: ObjId, functionId: number): ObjId | null {
+    const { funcId, pc, regBase, callDepth, totalSteps, hostCallsLeft } = this;
+    const depth = callDepth + 1;
+    const base = regBase + this.functions[funcId]!.maxRegs;
+    if (depth >= this.maxCallDepth || base + this.functions[functionId]!.maxRegs > this.registerCapacity) return null;
+
+    // Stepping back needs the entries of the calls that have ended.
+    const frames = [this.frameFuncId, this.frameReturnPc, this.frameRegBase].map((table) => table.slice());
+    this.frameFuncId[callDepth] = funcId;
+    this.frameReturnPc[callDepth] = pc + 1;
+    this.frameRegBase[callDepth] = regBase;
+    this.regsTag.fill(TAG_UNINIT, base);
+    this.regsNum[base] = objId;
+    this.regsTag[base] = TAG_REF;
+    this.funcId = functionId;
+    this.pc = 0;
+    this.regBase = base;
+    this.callDepth = depth;
+    this.halted = false;
+    this.lastTrap = null;
+    this.hostCallsLeft = 0;
+
+    let result = this.runFastLoop(MAX_MESSAGE_STEPS);
+    while (result.yield === VmYield.Trapped && this.settleTrap(0, depth)) {
+      result = this.runFastLoop(MAX_MESSAGE_STEPS - (this.totalSteps - totalSteps));
+    }
+    this.thrownObjId = NULL_OBJ_ID;
+    this.regsTag.fill(TAG_UNINIT, base);
+    this.lastReturnValue = null;
+    this.frameFuncId.set(frames[0]!);
+    this.frameReturnPc.set(frames[1]!);
+    this.frameRegBase.set(frames[2]!);
+    Object.assign(this, { funcId, pc, regBase, callDepth, totalSteps, hostCallsLeft });
+    return result.yield === VmYield.Halted ? result.returnValue!.num | 0 : null;
   }
 
   private invokeHost(
@@ -838,7 +1060,7 @@ export class RegisterVm {
     if (ret.kind === "trap") {
       return {
         kind: "trap",
-        trap: this.makeTrap(ret.trapKind, ret.message, fnId, pc),
+        trap: this.makeTrap(ret.trapKind, ret.message, fnId, pc, ret),
       };
     }
 
@@ -898,6 +1120,23 @@ export class RegisterVm {
 
   runFast(stepBudget = 50_000_000): VmRunResult {
     this.assertNotReentrant();
+    const wasHalted = this.halted;
+    let result = this.runFastLoop(stepBudget);
+    let steps = result.stepsExecuted;
+    while (!wasHalted && result.yield === VmYield.Trapped) {
+      if (!this.settleTrap(0)) {
+        result = { yield: VmYield.Trapped, stepsExecuted: steps, totalSteps: this.totalSteps, trap: this.lastTrap! };
+        break;
+      }
+      // A caught exception counts like a host call, so the caller of `runSlice` still sees the clock.
+      const isSliceOver = this.hostCallsLeft > 0 && --this.hostCallsLeft === 0;
+      result = this.runFastLoop(isSliceOver ? 0 : stepBudget - steps);
+      steps += result.stepsExecuted;
+    }
+    return result.stepsExecuted === steps ? result : { ...result, stepsExecuted: steps };
+  }
+
+  private runFastLoop(stepBudget: number): VmRunResult {
     if (this.halted) {
       if (this.lastTrap !== null) {
         return {
@@ -952,9 +1191,9 @@ export class RegisterVm {
       this.totalSteps += steps;
     };
 
-    const failTrap = (kind: VmTrapKindValue, message: string): VmRunResult => {
+    const failTrap = (kind: VmTrapKindValue, message: string, java?: Pick<VmTrap, "javaMessage">): VmRunResult => {
       syncState();
-      const trap = this.makeTrap(kind, message, funcId, pc);
+      const trap = this.makeTrap(kind, message, funcId, pc, java);
       return {
         yield: VmYield.Trapped,
         stepsExecuted: steps,
@@ -1584,6 +1823,7 @@ export class RegisterVm {
             return failTrap(
               VmTrapKind.NegativeArraySizeException,
               `Negative array length ${len}`,
+              { javaMessage: String(len) },
             );
           }
           if (heap.shouldCollect()) {
@@ -1619,6 +1859,7 @@ export class RegisterVm {
             return failTrap(
               VmTrapKind.NegativeArraySizeException,
               `Negative array length ${len}`,
+              { javaMessage: String(len) },
             );
           }
           if (heap.shouldCollect()) {
@@ -1654,6 +1895,7 @@ export class RegisterVm {
             return failTrap(
               VmTrapKind.NegativeArraySizeException,
               `Negative array length ${len}`,
+              { javaMessage: String(len) },
             );
           }
           if (heap.shouldCollect()) {
@@ -1835,6 +2077,7 @@ export class RegisterVm {
             return failTrap(
               VmTrapKind.NegativeArraySizeException,
               `Negative array length ${len}`,
+              { javaMessage: String(len) },
             );
           }
           if (heap.shouldCollect()) {
@@ -1922,7 +2165,7 @@ export class RegisterVm {
           const calleeRegBase = regBase + argBase;
 
           if (nextDepth >= maxCallDepth || calleeRegBase + callee.maxRegs > regCap) {
-            return failTrap(VmTrapKind.StackOverflowError, "Call stack overflow");
+            return failTrap(VmTrapKind.StackOverflowError, "Call stack overflow", { javaMessage: null });
           }
 
           frameFuncId[callDepth] = funcId;
@@ -2058,6 +2301,12 @@ export class RegisterVm {
           };
         }
 
+        case OP_THROW: {
+          syncState();
+          const trap = this.makeThrow(regsNum[regBase + ((instr >>> 8) & 0xff)]! | 0, funcId, pc);
+          return { yield: VmYield.Trapped, stepsExecuted: steps, totalSteps: this.totalSteps, trap };
+        }
+
         default:
           return failTrap(VmTrapKind.HostCallError, `Unknown opcode ${op}`);
       }
@@ -2081,6 +2330,21 @@ export class RegisterVm {
 
   runDebug(stepBudget = 1_000_000): VmRunResult {
     this.assertNotReentrant();
+    const wasHalted = this.halted;
+    let result = this.runDebugLoop(stepBudget);
+    let steps = result.stepsExecuted;
+    while (!wasHalted && result.yield === VmYield.Trapped) {
+      if (!this.settleTrap(this.debugStepSeq)) {
+        result = { yield: VmYield.Trapped, stepsExecuted: steps, totalSteps: this.totalSteps, trap: this.lastTrap! };
+        break;
+      }
+      result = this.runDebugLoop(stepBudget - steps);
+      steps += result.stepsExecuted;
+    }
+    return result.stepsExecuted === steps ? result : { ...result, stepsExecuted: steps };
+  }
+
+  private runDebugLoop(stepBudget: number): VmRunResult {
     // Ensure GC in debug/time-travel mode never destructively recycles slots
     // still referenced by the delta ringbuffer.
     this.heap.setDebugTombstones(true);
@@ -2124,8 +2388,8 @@ export class RegisterVm {
       delta.recordReg(step, absReg, regsNum[absReg]!, regsLong[absReg]!, regsTag[absReg]!);
     };
 
-    const failTrap = (kind: VmTrapKindValue, message: string): VmRunResult => {
-      const trap = this.makeTrap(kind, message, this.funcId, this.pc);
+    const failTrap = (kind: VmTrapKindValue, message: string, java?: Pick<VmTrap, "javaMessage">): VmRunResult => {
+      const trap = this.makeTrap(kind, message, this.funcId, this.pc, java);
       return {
         yield: VmYield.Trapped,
         stepsExecuted: steps,
@@ -2792,6 +3056,7 @@ export class RegisterVm {
             return failTrap(
               VmTrapKind.NegativeArraySizeException,
               `Negative array length ${len}`,
+              { javaMessage: String(len) },
             );
           }
           if (heap.shouldCollect()) {
@@ -2819,6 +3084,7 @@ export class RegisterVm {
             return failTrap(
               VmTrapKind.NegativeArraySizeException,
               `Negative array length ${len}`,
+              { javaMessage: String(len) },
             );
           }
           if (heap.shouldCollect()) {
@@ -2846,6 +3112,7 @@ export class RegisterVm {
             return failTrap(
               VmTrapKind.NegativeArraySizeException,
               `Negative array length ${len}`,
+              { javaMessage: String(len) },
             );
           }
           if (heap.shouldCollect()) {
@@ -3027,6 +3294,7 @@ export class RegisterVm {
             return failTrap(
               VmTrapKind.NegativeArraySizeException,
               `Negative array length ${len}`,
+              { javaMessage: String(len) },
             );
           }
           if (heap.shouldCollect()) {
@@ -3108,7 +3376,7 @@ export class RegisterVm {
           const calleeRegBase = regBase + argBase;
 
           if (nextDepth >= this.maxCallDepth || calleeRegBase + callee.maxRegs > this.registerCapacity) {
-            return failTrap(VmTrapKind.StackOverflowError, "Call stack overflow");
+            return failTrap(VmTrapKind.StackOverflowError, "Call stack overflow", { javaMessage: null });
           }
 
           delta.recordFrameSlot(
@@ -3251,6 +3519,11 @@ export class RegisterVm {
             totalSteps: this.totalSteps,
             returnValue: snapshot,
           };
+        }
+
+        case OP_THROW: {
+          const trap = this.makeThrow(regsNum[regBase + ((instr >>> 8) & 0xff)]! | 0, this.funcId, this.pc);
+          return { yield: VmYield.Trapped, stepsExecuted: steps, totalSteps: this.totalSteps, trap };
         }
 
         default:

@@ -19,6 +19,8 @@ import type { ProgramLineTable } from "../bytecode/line-table.js";
 import type { Diagnostic, FileUri, LineIndex } from "../contracts/index.js";
 import {
   binaryNumericPromotion,
+  catchTypeNodes,
+  displayThrowableName,
   hasBody,
   isAssignable,
   isAssignableStrict,
@@ -44,6 +46,7 @@ import {
   typesEqual,
   typeToString,
   unaryNumericPromotion,
+  type BuiltinCallKind,
   type ClassSymbol,
   type ConstructorSymbol,
   type FieldSymbol,
@@ -60,6 +63,7 @@ import {
   TokenKind,
 } from "../syntax/index.js";
 import { ArrayElementCode, CODED_ARRAY_TAG_BASE } from "../vm/index.js";
+import type { ExceptionTable } from "./host-exceptions.js";
 import { FormatArgTag, JOIN_ARRAY_COUNT } from "./host-text.js";
 import {
   HostId,
@@ -68,6 +72,8 @@ import {
   STRING_CLASS_ID,
   type HostIdValue,
 } from "./host-runtime.js";
+import { arrayKindText, NullMessages, type NullCheck } from "./null-messages.js";
+import { qualifiedClassNames, runtimeClassName } from "./qualified-names.js";
 import { StartValueRules } from "./start-values.js";
 
 export interface PcRange {
@@ -110,6 +116,8 @@ export interface CompiledJavaArtifact {
   readonly mainMethodId: string;
   /** Functions that only give static fields and enum constants their start values. */
   readonly startValueFunctionIds: readonly number[];
+  /** Set if the program contains the exception classes of Java. */
+  readonly exceptions?: ExceptionTable;
   readonly diagnostics: readonly Diagnostic[];
 }
 
@@ -137,6 +145,18 @@ const RANDOM_DRAW_COUNT_FIELD = "$randomDraws";
 /** Hidden static field that is 1 as soon as the static initializers of the class have started. */
 const INIT_STARTED_PREFIX = "$initStarted:";
 
+/** Hidden static field that is 1 if the static initializers of the class have failed. */
+const INIT_FAILED_PREFIX = "$initFailed:";
+
+/** Function that ends the VM with the result of `getMessage()`, see `VmExceptionSupport`. */
+const EXCEPTION_MESSAGE_ID = "$exceptionMessage";
+
+/** Code in which a `try` catches exceptions. */
+interface ProtectedCode {
+  /** Copies of `finally` blocks for jumps that have left the `try` already. */
+  readonly gaps: PcRange[];
+}
+
 /** Statements around the current one that a jump can refer to or has to pass. */
 type JumpScope =
   | {
@@ -150,7 +170,21 @@ type JumpScope =
   | { readonly kind: "label"; readonly name: string; readonly breakLabel: number }
   | { readonly kind: "switchExpression"; readonly dst: number; readonly exprType: JavaType; readonly endLabel: number }
   /** `try` with `finally`: whoever leaves it runs a copy of `block` first. */
-  | { readonly kind: "finally"; readonly block: SyntaxNode; readonly firstLocal: number };
+  | (ProtectedCode & { readonly kind: "finally"; readonly block: SyntaxNode; readonly firstLocal: number })
+  /** `try` with `catch`. */
+  | (ProtectedCode & { readonly kind: "catch" });
+
+const INTERNAL_HOST_IDS: Partial<Record<BuiltinCallKind, HostIdValue>> = {
+  "OideInternal.failAssertion": HostId.TRAP_ASSERTION_FAILED,
+  "OideInternal.throwIndexOutOfBounds": HostId.TRAP_INDEX_OUT_OF_BOUNDS,
+  "OideInternal.throwStringIndexOutOfBounds": HostId.TRAP_STRING_INDEX_OUT_OF_BOUNDS,
+  "OideInternal.throwIllegalArgument": HostId.TRAP_ILLEGAL_ARGUMENT,
+  "OideInternal.captureTrace": HostId.EXCEPTION_CAPTURE_TRACE,
+  "OideInternal.className": HostId.EXCEPTION_CLASS_NAME,
+  "OideInternal.printTrace": HostId.EXCEPTION_PRINT_TRACE,
+};
+
+const UNBOXING = 'Cannot invoke "java.lang.Integer.intValue()"';
 
 class RegAllocator {
   private top: number;
@@ -298,6 +332,27 @@ class RegAllocator {
   restoreTop(saved: number): void {
     this.top = saved;
   }
+}
+
+/** `GET_HEAP_TAG` gives this plus the class id for objects. */
+const OBJECT_TAG_BASE = 1000;
+
+interface ClassIdRange {
+  readonly first: number;
+  readonly last: number;
+}
+
+/** Joins neighbouring classes that use the same function. `entries` are sorted by class id. */
+function groupByFunction(
+  entries: readonly { readonly classId: number; readonly fnId: number }[],
+): { readonly ids: ClassIdRange; readonly fnId: number }[] {
+  const groups: { ids: ClassIdRange; readonly fnId: number }[] = [];
+  for (const { classId, fnId } of entries) {
+    const last = groups.at(-1);
+    if (last?.fnId === fnId && last.ids.last === classId - 1) last.ids = { first: last.ids.first, last: classId };
+    else groups.push({ ids: { first: classId, last: classId }, fnId });
+  }
+  return groups;
 }
 
 function javaTypeToFieldKind(t: JavaType): FieldKindValue {
@@ -515,6 +570,13 @@ class JavaBytecodeCompiler {
   private currentReturnType: JavaType = TYPE_VOID;
   private jumpScopes: readonly JumpScope[] = [];
 
+  /** Names of the classes in messages; only needed by programs with exceptions. */
+  private readonly qualifiedNames: ReadonlyMap<string, string>;
+  private readonly nullMessages: NullMessages | null;
+  private readonly nullChecks: Record<number, NullCheck[]> = {};
+  /** Expression whose value was last put into a register. */
+  private readonly expressionIn = new Map<number, SyntaxNode>();
+
   private readonly methods: MethodResolver;
   private readonly startValues: StartValueRules;
   /** Classes whose static initializers run when the class is first used, as in Java (JLS §12.4.1). */
@@ -525,6 +587,8 @@ class JavaBytecodeCompiler {
     this.model = model;
     this.methods = new MethodResolver(model.classes, model.isSubtype);
     this.startValues = new StartValueRules(model);
+    this.qualifiedNames = model.hasExceptions ? qualifiedClassNames(model) : new Map();
+    this.nullMessages = model.hasExceptions ? new NullMessages(model, this.qualifiedNames) : null;
   }
 
   compile(): CompiledJavaArtifact {
@@ -560,6 +624,7 @@ class JavaBytecodeCompiler {
       if (!isLazy) continue;
       this.lazyClasses.add(cls.name);
       hiddenStatics.push(`${INIT_STARTED_PREFIX}${cls.name}`);
+      if (this.model.hasExceptions) hiddenStatics.push(`${INIT_FAILED_PREFIX}${cls.name}`);
     }
     const usesRandom = [...this.model.resolvedSymbols.values()].some(
       (sym) => sym.kind === "builtin_call" && sym.builtin === "Math.random",
@@ -672,6 +737,8 @@ class JavaBytecodeCompiler {
         methodBuilders.set(id, fb);
       }
     }
+    const messageFb = this.model.hasExceptions ? this.pb.addFunction(EXCEPTION_MESSAGE_ID, 1, 4) : null;
+    if (messageFb !== null) this.methodFnIds.set(EXCEPTION_MESSAGE_ID, ctorBuilders.size + methodBuilders.size + 1);
 
     // 5. Compile $entry
     this.compileEntry(entryFb, entryMain);
@@ -695,6 +762,8 @@ class JavaBytecodeCompiler {
         }
       }
     }
+
+    if (messageFb !== null) this.compileExceptionMessage(messageFb);
 
     // 7. Compile all generated virtual dispatch stubs
     while (this.pendingVdispatch.length > 0) {
@@ -729,8 +798,53 @@ class JavaBytecodeCompiler {
         program.entryFunctionId,
         ...[...this.lazyClasses].map((name) => this.methodFnIds.get(staticInitializerId(name))!),
       ],
+      ...(this.model.hasExceptions ? { exceptions: this.describeExceptions() } : {}),
       diagnostics: this.model.diagnostics,
     };
+  }
+
+  private describeExceptions(): ExceptionTable {
+    const names = this.qualifiedNames;
+    const { fieldIndices } = this.classLayouts.get(this.model.throwableClassName("Throwable"))!;
+    const traceNames: Record<number, string> = {};
+    const libraryClassIds = new Map<string, number>();
+    for (const cls of this.model.classes.values()) {
+      const name = names.get(cls.name)!;
+      if (cls.uri.startsWith("stdlib:")) {
+        libraryClassIds.set(displayThrowableName(cls.name), this.classLayouts.get(cls.name)!.classId);
+        continue;
+      }
+      for (const { id } of cls.constructors) traceNames[this.ctorFnIds.get(id)!] = `${name}.<init>`;
+      for (const method of cls.methods) traceNames[this.methodFnIds.get(method.id)!] = `${name}.${method.name}`;
+      for (const id of [staticInitializerId(cls.name), ...cls.initializers.map((_, i) => staticBlockId(cls.name, i))]) {
+        const functionId = this.methodFnIds.get(id);
+        if (functionId !== undefined) traceNames[functionId] = `${name}.<clinit>`;
+      }
+    }
+    return {
+      libraryClassIds,
+      qualifiedNames: this.classNamesById.map((name) => names.get(name) ?? name),
+      arrayClassNames: this.arrayElementTypes().map((type) => runtimeClassName(makeArrayType(type), names)),
+      traceNames,
+      nullChecks: this.nullChecks,
+      messageFunctionId: this.methodFnIds.get(EXCEPTION_MESSAGE_ID)!,
+      fields: {
+        message: fieldIndices.get("$message")!,
+        cause: fieldIndices.get("$cause")!,
+        trace: fieldIndices.get("$trace")!,
+      },
+    };
+  }
+
+  private compileExceptionMessage(fb: FunctionBuilder): void {
+    const throwable = this.model.throwableClassName("Throwable");
+    const getMessage = this.throwableMethod("getMessage");
+    fb.emitABx(OpCode.CALL, 0, this.getOrCreateVirtualDispatch(throwable, getMessage).fnId);
+    fb.emitABC(OpCode.HALT, 0, 0, 0);
+  }
+
+  private throwableMethod(name: string): MethodSymbol {
+    return this.model.classes.get(this.model.throwableClassName("Throwable"))!.methods.find((m) => m.name === name)!;
   }
 
   private getNextFnIdFromBuilder(id: number): number {
@@ -752,7 +866,13 @@ class JavaBytecodeCompiler {
     for (const cls of this.model.classes.values()) {
       visit(cls);
     }
-    return result;
+    if (!this.model.hasExceptions) return result;
+    // Exceptions last, those of Java in front of the learner's: their consecutive class ids keep
+    // the code that tells them apart short (see `emitJumpUnlessClass`).
+    const throwable = this.model.throwableClassName("Throwable");
+    const rank = (cls: ClassSymbol): number =>
+      !this.model.isSubtype(cls.name, throwable) ? 0 : cls.uri.startsWith("stdlib:") ? 1 : 2;
+    return result.map((cls) => ({ cls, rank: rank(cls) })).sort((a, b) => a.rank - b.rank).map(({ cls }) => cls);
   }
 
   private findMainMethod(): MethodSymbol {
@@ -1014,9 +1134,11 @@ class JavaBytecodeCompiler {
     const staticsReg = regs.allocWindow(1);
     const startedReg = regs.allocTemp();
     fb.emitABC(OpCode.CALL_HOST, staticsReg, 0, HostId.GET_STATICS_OBJ);
+    if (this.model.hasExceptions) this.emitFailedInitializerCheck(fb, regs, cls, staticsReg);
     this.emitLoadInt(fb, startedReg, 1);
     fb.emitABC(OpCode.SET_FIELD, staticsReg, this.staticFieldIndex.get(`${INIT_STARTED_PREFIX}${cls.name}`)!, startedReg);
     regs.restoreTop(0);
+    const fromPc = fb.currentPc;
     if (cls.superClassName !== null) this.emitInitializerCall(fb, regs, cls.superClassName);
 
     this.compileEnumConstants(fb, regs, cls);
@@ -1032,6 +1154,37 @@ class JavaBytecodeCompiler {
     }
     fb.setSourceLine(this.currentFile, 0);
     fb.emitABC(OpCode.RET_VOID, 0, 0, 0);
+    if (this.model.hasExceptions) this.emitInitializerFailure(fb, regs, cls, fromPc);
+  }
+
+  /** A class whose initializers have failed cannot be used any more (JLS §12.4.2). */
+  private emitFailedInitializerCheck(fb: FunctionBuilder, regs: RegAllocator, cls: ClassSymbol, staticsReg: number): void {
+    const saved = regs.currentTop;
+    const usableLabel = fb.createLabel();
+    const win = regs.allocWindow(1);
+    fb.emitABC(OpCode.GET_FIELD, win, staticsReg, this.staticFieldIndex.get(`${INIT_FAILED_PREFIX}${cls.name}`)!);
+    fb.emitJmpIfZero(win, usableLabel);
+    this.emitLoadStringLiteral(fb, regs, win, this.qualifiedNames.get(cls.name)!);
+    fb.emitABx(OpCode.CALL, win, this.methodFnIds.get(this.throwableMethod("$classNotUsable").id)!);
+    fb.bindLabel(usableLabel);
+    regs.restoreTop(saved);
+  }
+
+  /** Handler for the code from `fromPc` up to here: remembers the failure and passes it on as an `Error`. */
+  private emitInitializerFailure(fb: FunctionBuilder, regs: RegAllocator, cls: ClassSymbol, fromPc: number): void {
+    const handlerPc = fb.currentPc;
+    const thrownReg = regs.allocWindow(1);
+    fb.addHandler({ fromPc, toPc: handlerPc, handlerPc, reg: thrownReg, classIds: null });
+    const staticsReg = regs.allocWindow(1);
+    const flagReg = regs.allocTemp();
+    fb.emitABC(OpCode.CALL_HOST, staticsReg, 0, HostId.GET_STATICS_OBJ);
+    for (const [prefix, value] of [[INIT_STARTED_PREFIX, 0], [INIT_FAILED_PREFIX, 1]] as const) {
+      this.emitLoadInt(fb, flagReg, value);
+      fb.emitABC(OpCode.SET_FIELD, staticsReg, this.staticFieldIndex.get(`${prefix}${cls.name}`)!, flagReg);
+    }
+    regs.restoreTop(thrownReg + 1);
+    fb.emitABx(OpCode.CALL, thrownReg, this.methodFnIds.get(this.throwableMethod("$initializerError").id)!);
+    fb.emitABC(OpCode.THROW, thrownReg, 0, 0);
   }
 
   private compileStaticBlock(fb: FunctionBuilder, cls: ClassSymbol, id: string, blockNode: SyntaxNode): void {
@@ -1509,7 +1662,8 @@ class JavaBytecodeCompiler {
         }
 
         const prefixReg = regs.allocTemp();
-        this.emitLoadStringLiteral(fb, regs, prefixReg, `No enum constant ${cls.name}.`);
+        const enumName = (this.qualifiedNames.get(cls.name) ?? cls.name).replaceAll("$", ".");
+        this.emitLoadStringLiteral(fb, regs, prefixReg, `No enum constant ${enumName}.`);
         const msgWin = regs.allocWindow(2);
         fb.emitABC(OpCode.MOV, msgWin, prefixReg, 0);
         fb.emitABC(OpCode.MOV, msgWin + 1, 0, 0);
@@ -1654,19 +1808,21 @@ class JavaBytecodeCompiler {
     // and null fall through cleanly to HostId.OBJ_EQUALS / HostId.OBJ_TO_STRING / HostId.OBJ_HASH_CODE.
     fb.emitABC(OpCode.GET_HEAP_TAG, tagReg, 0, 0);
 
+    const impls: { readonly classId: number; readonly fnId: number }[] = [];
     for (const [clsName, layout] of this.classLayouts.entries()) {
       if (layout.classSym.isInterface) continue;
       const resolved = this.methods.findBySignature(clsName, sig);
       if (resolved === null || resolved.isStatic || (resolved.bodyNode === null && resolved.syntheticKind === undefined)) continue;
+      impls.push({ classId: layout.classId, fnId: this.methodFnIds.get(resolved.id)! });
+    }
+    for (const { ids, fnId } of groupByFunction(impls)) {
       const nextLabel = fb.createLabel();
-      this.emitLoadInt(fb, expectedReg, 1000 + layout.classId);
-      fb.emitABC(OpCode.ISUB, diffReg, tagReg, expectedReg);
-      fb.emitJmpIfNz(diffReg, nextLabel);
+      this.emitJumpUnlessClass(fb, tagReg, OBJECT_TAG_BASE, ids, { expectedReg, diffReg }, nextLabel);
 
       for (let i = 0; i < paramCount; i++) {
         fb.emitABC(OpCode.MOV, callWin + i, i, 0);
       }
-      fb.emitABx(OpCode.CALL, callWin, this.methodFnIds.get(resolved.id)!);
+      fb.emitABx(OpCode.CALL, callWin, fnId);
       fb.emitABC(OpCode.RET, callWin, 0, 0);
 
       fb.bindLabel(nextLabel);
@@ -1695,6 +1851,26 @@ class JavaBytecodeCompiler {
     fb.emitABC(OpCode.CALL_HOST, win, kind === "equals" ? 2 : 1, hostIds[kind]);
   }
 
+  /** Jumps to `label` unless the class number in `idReg` (plus `offset`) is one of `ids`, which are consecutive. */
+  private emitJumpUnlessClass(
+    fb: FunctionBuilder,
+    idReg: number,
+    offset: number,
+    { first, last }: ClassIdRange,
+    { expectedReg, diffReg }: { readonly expectedReg: number; readonly diffReg: number },
+    label: number,
+  ): void {
+    this.emitLoadInt(fb, expectedReg, offset + first);
+    if (first === last) {
+      fb.emitABC(OpCode.ISUB, diffReg, idReg, expectedReg);
+      fb.emitJmpIfNz(diffReg, label);
+      return;
+    }
+    fb.emitCondJmp(OpCode.JMP_ILT, idReg, expectedReg, label);
+    this.emitLoadInt(fb, expectedReg, offset + last);
+    fb.emitCondJmp(OpCode.JMP_ILT, expectedReg, idReg, label);
+  }
+
   private compileVirtualDispatchStub(
     fb: FunctionBuilder,
     baseClass: string,
@@ -1709,17 +1885,18 @@ class JavaBytecodeCompiler {
 
     fb.emitABC(OpCode.GET_CLASS_ID, cidReg, 0, 0);
 
-    const impls = this.collectConcreteImplementations(baseClass, methodSym);
-    for (const impl of impls) {
+    const impls = this.collectConcreteImplementations(baseClass, methodSym).map(({ classId, method }) => ({
+      classId,
+      fnId: this.methodFnIds.get(method.id)!,
+    }));
+    for (const { ids, fnId } of groupByFunction(impls)) {
       const nextLabel = fb.createLabel();
-      this.emitLoadInt(fb, expectedReg, impl.classId);
-      fb.emitABC(OpCode.ISUB, diffReg, cidReg, expectedReg);
-      fb.emitJmpIfNz(diffReg, nextLabel);
+      this.emitJumpUnlessClass(fb, cidReg, 0, ids, { expectedReg, diffReg }, nextLabel);
 
       for (let i = 0; i < paramCount; i++) {
         fb.emitABC(OpCode.MOV, callWin + i, i, 0);
       }
-      fb.emitABx(OpCode.CALL, callWin, this.methodFnIds.get(impl.method.id)!);
+      fb.emitABx(OpCode.CALL, callWin, fnId);
       if (isVoidType(methodSym.returnType)) {
         fb.emitABC(OpCode.RET_VOID, 0, 0, 0);
       } else {
@@ -2007,6 +2184,7 @@ class JavaBytecodeCompiler {
 
         const lenReg = regs.allocTemp();
         fb.emitABC(OpCode.ARRAY_LEN, lenReg, arrReg, 0);
+        this.noteNullCheck(fb, arrReg, "Cannot read the array length");
         const idxReg = regs.allocTemp();
         this.emitLoadInt(fb, idxReg, 0);
         const elemVarReg = regs.bindLocal(varTok.text);
@@ -2112,19 +2290,18 @@ class JavaBytecodeCompiler {
         return;
       }
 
-      case SyntaxKind.TryStmt: {
-        // A runtime error ends the program, so the code in `catch` never runs.
-        const tryBlock = findDirectChild(stmt, SyntaxKind.Block)!;
-        const finClause = findDirectChild(stmt, SyntaxKind.FinallyClause);
-        const finBlock = finClause && findDirectChild(finClause, SyntaxKind.Block);
-        if (!finBlock) {
-          this.compileBlock(fb, regs, tryBlock);
-          return;
-        }
-        this.inJumpScope({ kind: "finally", block: finBlock, firstLocal: regs.debugLocals.length }, () => {
-          this.compileBlock(fb, regs, tryBlock);
-        });
-        this.compileBlock(fb, regs, finBlock);
+      case SyntaxKind.TryStmt:
+        this.compileTryStmt(fb, regs, stmt);
+        return;
+
+      case SyntaxKind.ThrowStmt: {
+        this.beginStep(fb, line);
+        const saved = regs.currentTop;
+        const thrownReg = regs.allocTemp();
+        this.compileExpression(fb, regs, stmt.children()[0]!, thrownReg);
+        fb.emitABC(OpCode.THROW, thrownReg, 0, 0);
+        this.noteNullCheck(fb, thrownReg, "Cannot throw exception");
+        regs.restoreTop(saved);
         return;
       }
 
@@ -2145,7 +2322,14 @@ class JavaBytecodeCompiler {
         const saved = regs.currentTop;
         const lockReg = regs.allocTemp();
         const lockType = this.compileExpression(fb, regs, lock!, lockReg);
-        this.emitNullCheck(fb, regs, lockReg, lockType, "NullPointerException: synchronized braucht ein Objekt, hier steht null");
+        this.emitNullCheck(
+          fb,
+          regs,
+          lockReg,
+          lockType,
+          "NullPointerException: synchronized braucht ein Objekt, hier steht null",
+          "Cannot enter synchronized block",
+        );
         regs.restoreTop(saved);
         this.compileBlock(fb, regs, block!);
         return;
@@ -2163,6 +2347,90 @@ class JavaBytecodeCompiler {
       default:
         throw this.untranslated(stmt);
     }
+  }
+
+  private compileTryStmt(fb: FunctionBuilder, regs: RegAllocator, stmt: SyntaxNode): void {
+    const finallyClause = findDirectChild(stmt, SyntaxKind.FinallyClause);
+    const block = finallyClause && findDirectChild(finallyClause, SyntaxKind.Block);
+    if (!block) {
+      this.compileTryAndCatch(fb, regs, stmt);
+      return;
+    }
+
+    const scope: JumpScope = { kind: "finally", block, firstLocal: regs.debugLocals.length, gaps: [] };
+    const fromPc = fb.currentPc;
+    this.inJumpScope(scope, () => this.compileTryAndCatch(fb, regs, stmt));
+    const toPc = fb.currentPc;
+    const endLabel = fb.createLabel();
+    this.compileBlock(fb, regs, block);
+    fb.emitJmp(endLabel);
+
+    // Copy for an exception that goes on behind the `finally` block
+    const saved = regs.currentTop;
+    const thrownReg = regs.allocTemp();
+    this.addHandlers(fb, scope, fromPc, toPc, thrownReg, null);
+    this.compileBlock(fb, regs, block);
+    this.beginStep(fb, this.lineAt(block.span.to - 1));
+    fb.emitABC(OpCode.THROW, thrownReg, 0, 0);
+    regs.restoreTop(saved);
+    fb.bindLabel(endLabel);
+  }
+
+  private compileTryAndCatch(fb: FunctionBuilder, regs: RegAllocator, stmt: SyntaxNode): void {
+    const scope: JumpScope = { kind: "catch", gaps: [] };
+    const fromPc = fb.currentPc;
+    this.inJumpScope(scope, () => this.compileBlock(fb, regs, findDirectChild(stmt, SyntaxKind.Block)!));
+    const toPc = fb.currentPc;
+    const clauses = stmt.children().filter((c) => c.kind === SyntaxKind.CatchClause);
+    if (clauses.length === 0) return;
+
+    const endLabel = fb.createLabel();
+    fb.emitJmp(endLabel);
+    for (const clause of clauses) {
+      regs.pushScope();
+      const thrownReg = regs.allocTemp();
+      this.addHandlers(fb, scope, fromPc, toPc, thrownReg, this.classIdsCaughtBy(clause));
+      this.beginStep(fb, this.lineAt(clause.span.from));
+      const name = findDirectToken(clause, TokenKind.Identifier)?.text;
+      const symbol = this.getResolvedSymbol(clause);
+      if (name !== undefined && symbol?.kind === "local") {
+        const reg = regs.bindLocal(name);
+        regs.declareLocal(name, reg, symbol.symbol.type);
+        const storePc = fb.currentPc;
+        fb.emitABC(OpCode.MOV, reg, thrownReg, 0);
+        regs.markStored(reg, storePc);
+      }
+      this.compileBlock(fb, regs, findDirectChild(clause, SyntaxKind.Block)!);
+      regs.popScope();
+      if (clause !== clauses.at(-1)) fb.emitJmp(endLabel);
+    }
+    fb.bindLabel(endLabel);
+  }
+
+  private classIdsCaughtBy(clause: SyntaxNode): ReadonlySet<number> {
+    const types = catchTypeNodes(clause).map((node) => this.getExprType(node));
+    const caught = [...this.classLayouts].filter(([name]) =>
+      types.some((type) => type.kind === "class" && this.model.isSubtype(name, type.name)),
+    );
+    return new Set(caught.map(([, layout]) => layout.classId));
+  }
+
+  /** The code emitted next handles exceptions of the code from `fromPc` to `toPc`. */
+  private addHandlers(
+    fb: FunctionBuilder,
+    { gaps }: ProtectedCode,
+    fromPc: number,
+    toPc: number,
+    reg: number,
+    classIds: ReadonlySet<number> | null,
+  ): void {
+    const handler = { handlerPc: fb.currentPc, reg, classIds };
+    let start = fromPc;
+    for (const gap of gaps) {
+      fb.addHandler({ ...handler, fromPc: start, toPc: gap.fromPc });
+      start = gap.toPc;
+    }
+    fb.addHandler({ ...handler, fromPc: start, toPc });
   }
 
   /** The analyzer has to reject everything the compiler cannot translate. */
@@ -2195,6 +2463,10 @@ class JavaBytecodeCompiler {
       this.jumpScopes = scopes.slice(0, i);
       this.compileBlock(fb, regs, scope.block);
       regs.hideLocals(scope.firstLocal, localCount, startPc);
+      // The jump has left this `try` and all inside: they do not see exceptions of the copy.
+      for (const left of scopes.slice(i)) {
+        if ("gaps" in left) left.gaps.push({ fromPc: startPc, toPc: fb.currentPc });
+      }
     }
     this.jumpScopes = scopes;
     if (hasRun && line !== null) this.beginStep(fb, line);
@@ -2206,6 +2478,8 @@ class JavaBytecodeCompiler {
     reg: number,
     type: JavaType,
     message: string,
+    /** What Java says, see `NullMessages`. */
+    action?: string,
   ): void {
     if (type.kind !== "class" && type.kind !== "array" && type.kind !== "null") {
       return;
@@ -2218,6 +2492,7 @@ class JavaBytecodeCompiler {
     const win = regs.allocWindow(1);
     fb.emitABC(OpCode.MOV, win, msgReg, 0);
     fb.emitABC(OpCode.CALL_HOST, win, 1, HostId.TRAP_NULL_POINTER);
+    if (action !== undefined) this.noteNullCheck(fb, reg, action);
     regs.restoreTop(saved);
     fb.bindLabel(notNullLbl);
   }
@@ -2241,7 +2516,9 @@ class JavaBytecodeCompiler {
       this.emitConvert(fb, regs, selReg, selReg, rawSelType, TYPE_INT);
       selType = TYPE_INT;
     }
-    this.emitNullCheck(fb, regs, selReg, selType, "Cannot switch on null reference");
+    const selClass = selType.kind === "class" ? selType.name : "";
+    const switchMethod = isStringType(selType) ? "String.hashCode" : `${this.qualifiedNames.get(selClass)}.ordinal`;
+    this.emitNullCheck(fb, regs, selReg, selType, "Cannot switch on null reference", `Cannot invoke "${switchMethod}()"`);
 
     const rules = switchBlock.children().filter((c) => c.kind === SyntaxKind.SwitchRule);
     const endLabel = fb.createLabel();
@@ -2385,8 +2662,16 @@ class JavaBytecodeCompiler {
     const outerLine = fb.sourceLine;
     if (!this.inCaseLabel) fb.setSourceLine(this.currentFile, this.lineOfExpression(node));
     const type = this.compileExpressionNode(fb, regs, node, dst);
+    this.expressionIn.set(dst, node);
     fb.setSourceLine(this.currentFile, outerLine);
     return type;
+  }
+
+  /** The instruction emitted last fails if the object in `reg` is `null`. `action`: see `NullMessages`. */
+  private noteNullCheck(fb: FunctionBuilder, reg: number, action: string): void {
+    if (this.nullMessages === null || this.currentLineIndex === null) return;
+    const message = this.nullMessages.message(action, this.currentUri, this.expressionIn.get(reg));
+    (this.nullChecks[fb.id] ??= []).push({ pc: fb.currentPc - 1, reg, message });
   }
 
   /** All labels are compared on the line of the `switch`, before one of its cases runs. */
@@ -2516,8 +2801,15 @@ class JavaBytecodeCompiler {
           fb.emitJmpIfZero(dst, okLabel);
           this.emitTypeMatchJump(fb, regs, dst, exprType, okLabel);
           const trapSaved = regs.currentTop;
-          const trapWin = regs.allocWindow(1);
-          fb.emitABC(OpCode.CALL_HOST, trapWin, 0, HostId.TRAP_CLASS_CAST);
+          const trapWin = regs.allocWindow(2);
+          if (this.model.hasExceptions) {
+            const target = runtimeClassName(exprType, this.qualifiedNames);
+            this.emitLoadStringLiteral(fb, regs, trapWin + 1, target);
+          } else {
+            fb.emitABC(OpCode.LOAD_NULL, trapWin + 1, 0, 0);
+          }
+          fb.emitABC(OpCode.MOV, trapWin, dst, 0);
+          fb.emitABC(OpCode.CALL_HOST, trapWin, 2, HostId.TRAP_CLASS_CAST);
           regs.restoreTop(trapSaved);
           fb.bindLabel(okLabel);
         } else {
@@ -2628,6 +2920,7 @@ class JavaBytecodeCompiler {
       const arrReg = regs.allocTemp();
       this.compileExpression(fb, regs, node.children()[0]!, arrReg);
       fb.emitABC(OpCode.ARRAY_LEN, dst, arrReg, 0);
+      this.noteNullCheck(fb, arrReg, "Cannot read the array length");
       regs.restoreTop(saved);
       return;
     }
@@ -2684,6 +2977,7 @@ class JavaBytecodeCompiler {
       const layout = this.classLayouts.get(field.className)!;
       const idx = layout.fieldIndices.get(field.name)!;
       fb.emitABC(OpCode.GET_FIELD, dst, objReg ?? 0, idx);
+      if (objReg !== null) this.noteNullCheck(fb, objReg, `Cannot read field "${field.name}"`);
     }
   }
 
@@ -2706,6 +3000,7 @@ class JavaBytecodeCompiler {
       const layout = this.classLayouts.get(field.className)!;
       const idx = layout.fieldIndices.get(field.name)!;
       fb.emitABC(OpCode.SET_FIELD, objReg ?? 0, idx, valReg);
+      if (objReg !== null) this.noteNullCheck(fb, objReg, `Cannot assign field "${field.name}"`);
     }
   }
 
@@ -2727,6 +3022,11 @@ class JavaBytecodeCompiler {
       return;
     }
 
+    if (sym.kind === "assert_throws") {
+      this.compileAssertThrows(fb, regs, argNodes, sym, dst);
+      return;
+    }
+
     if (sym.kind === "method") {
       const method = sym.symbol;
       const saved = regs.currentTop;
@@ -2734,12 +3034,16 @@ class JavaBytecodeCompiler {
       // Evaluate receiver (if instance method)
       let recvReg = -1;
       let recvStaticClass = method.className;
+      let recvType = makeClassType(method.className);
       if (!method.isStatic) {
         recvReg = regs.allocTemp();
         if (callee.kind === SyntaxKind.MemberAccessExpr) {
           const recvNode = callee.children()[0]!;
           const rt = this.compileExpression(fb, regs, recvNode, recvReg);
-          if (rt.kind === "class") recvStaticClass = rt.name;
+          if (rt.kind === "class") {
+            recvStaticClass = rt.name;
+            recvType = rt;
+          }
         } else {
           fb.emitABC(OpCode.MOV, recvReg, 0, 0);
           if (this.currentClass) recvStaticClass = this.currentClass.name;
@@ -2780,8 +3084,12 @@ class JavaBytecodeCompiler {
           // Enforce NullPointerException on null receiver even for monomorphic calls
           const cidTmp = regs.allocTemp();
           fb.emitABC(OpCode.GET_CLASS_ID, cidTmp, recvReg, 0);
+        } else {
+          fb.emitABx(OpCode.CALL, win, disp.fnId);
         }
-        fb.emitABx(OpCode.CALL, win, disp.fnId);
+        // Without an object, the dispatch function fails right at its start.
+        if (this.nullMessages !== null) this.noteNullCheck(fb, recvReg, this.nullMessages.invoke(method, recvType));
+        if (disp.isMonomorphic) fb.emitABx(OpCode.CALL, win, disp.fnId);
       }
 
       if (!isVoidType(method.returnType)) {
@@ -2790,6 +3098,45 @@ class JavaBytecodeCompiler {
       regs.restoreTop(saved);
     }
     if (sym.kind !== "method" && sym.kind !== "ctor_chain") throw this.untranslated(node);
+  }
+
+  /** `dst` gets what the code has thrown, unless that is not `sym.expected` and the test fails. */
+  private compileAssertThrows(
+    fb: FunctionBuilder,
+    regs: RegAllocator,
+    argNodes: readonly SyntaxNode[],
+    sym: Extract<ResolvedSymbol, { readonly kind: "assert_throws" }>,
+    dst: number,
+  ): void {
+    const saved = regs.currentTop;
+    const [, code, message] = argNodes;
+    const codeReg = regs.allocTemp();
+    this.compileExpression(fb, regs, code!, codeReg);
+    const messageReg = regs.allocTemp();
+    if (message !== undefined) this.compileExpression(fb, regs, message, messageReg);
+    else fb.emitABC(OpCode.LOAD_NULL, messageReg, 0, 0);
+
+    const thrownReg = regs.allocWindow(1);
+    fb.emitABC(OpCode.MOV, thrownReg, codeReg, 0);
+    fb.emitABx(OpCode.CALL, thrownReg, this.methodFnIds.get(sym.run.id)!);
+    const okLabel = fb.createLabel();
+    if (sym.isExact) {
+      const tagReg = regs.allocTemp();
+      const expectedReg = regs.allocTemp();
+      fb.emitABC(OpCode.GET_HEAP_TAG, tagReg, thrownReg, 0);
+      this.emitLoadInt(fb, expectedReg, OBJECT_TAG_BASE + this.classLayouts.get(sym.expected)!.classId);
+      fb.emitCondJmp(OpCode.JMP_IEQ, tagReg, expectedReg, okLabel);
+    } else {
+      this.emitTypeMatchJump(fb, regs, thrownReg, makeClassType(sym.expected), okLabel);
+    }
+    const win = regs.allocWindow(3);
+    this.emitLoadStringLiteral(fb, regs, win, this.qualifiedNames.get(sym.expected)!);
+    fb.emitABC(OpCode.MOV, win + 1, thrownReg, 0);
+    fb.emitABC(OpCode.MOV, win + 2, messageReg, 0);
+    fb.emitABx(OpCode.CALL, win, this.methodFnIds.get(sym.fail.id)!);
+    fb.bindLabel(okLabel);
+    fb.emitABC(OpCode.MOV, dst, thrownReg, 0);
+    regs.restoreTop(saved);
   }
 
   private compileBuiltinCall(
@@ -2865,11 +3212,12 @@ class JavaBytecodeCompiler {
       sym.builtin === "Object.hashCode"
     ) {
       const recvReg = regs.allocTemp();
+      let recvType = TYPE_OBJECT;
       if (callee.kind === SyntaxKind.IdentifierExpr) {
         // `toString()` alone means `this.toString()`.
         fb.emitABC(OpCode.MOV, recvReg, 0, 0);
       } else {
-        this.compileExpression(fb, regs, callee.children()[0]!, recvReg);
+        recvType = this.compileExpression(fb, regs, callee.children()[0]!, recvReg);
       }
       const kind = sym.builtin === "Object.equals" ? "equals" : sym.builtin === "Object.toString" ? "toString" : "hashCode";
       const recvNode = callee.kind === SyntaxKind.IdentifierExpr ? null : callee.children()[0]!;
@@ -2884,6 +3232,7 @@ class JavaBytecodeCompiler {
         const win = regs.allocWindow(1);
         fb.emitABC(OpCode.MOV, win, recvReg, 0);
         this.emitObjectMethodCall(fb, win, kind, isSuperCall);
+        if (this.nullMessages !== null) this.noteNullCheck(fb, recvReg, this.nullMessages.invokeBuiltin(sym, recvType));
         fb.emitABC(OpCode.MOV, dst, win, 0);
       } else {
         const otherReg = regs.allocTemp();
@@ -2893,30 +3242,24 @@ class JavaBytecodeCompiler {
         fb.emitABC(OpCode.MOV, win, recvReg, 0);
         fb.emitABC(OpCode.MOV, win + 1, otherReg, 0);
         this.emitObjectMethodCall(fb, win, kind, isSuperCall);
+        if (this.nullMessages !== null) this.noteNullCheck(fb, recvReg, this.nullMessages.invokeBuiltin(sym, recvType));
         fb.emitABC(OpCode.MOV, dst, win, 0);
       }
       regs.restoreTop(saved);
       return;
     }
 
-    // OideInternal.failAssertion(String msg)
-    if (sym.builtin === "OideInternal.failAssertion") {
-      const msgReg = regs.allocTemp();
-      this.compileExpression(fb, regs, argNodes[0]!, msgReg);
-      const win = regs.allocWindow(1);
-      fb.emitABC(OpCode.MOV, win, msgReg, 0);
-      fb.emitABC(OpCode.CALL_HOST, win, 1, HostId.TRAP_ASSERTION_FAILED);
-      regs.restoreTop(saved);
-      return;
-    }
-
-    // OideInternal.throwIndexOutOfBounds(String msg)
-    if (sym.builtin === "OideInternal.throwIndexOutOfBounds") {
-      const msgReg = regs.allocTemp();
-      this.compileExpression(fb, regs, argNodes[0]!, msgReg);
-      const win = regs.allocWindow(1);
-      fb.emitABC(OpCode.MOV, win, msgReg, 0);
-      fb.emitABC(OpCode.CALL_HOST, win, 1, HostId.TRAP_INDEX_OUT_OF_BOUNDS);
+    const internalHostId = INTERNAL_HOST_IDS[sym.builtin];
+    if (internalHostId !== undefined) {
+      const argRegs = argNodes.map((node) => {
+        const reg = regs.allocTemp();
+        this.compileExpression(fb, regs, node, reg);
+        return reg;
+      });
+      const win = regs.allocWindow(argRegs.length);
+      argRegs.forEach((reg, i) => fb.emitABC(OpCode.MOV, win + i, reg, 0));
+      fb.emitABC(OpCode.CALL_HOST, win, argRegs.length, internalHostId);
+      if (!isVoidType(sym.returnType)) fb.emitABC(OpCode.MOV, dst, win, 0);
       regs.restoreTop(saved);
       return;
     }
@@ -2929,6 +3272,7 @@ class JavaBytecodeCompiler {
       const win = regs.allocWindow(1);
       fb.emitABC(OpCode.MOV, win, recvReg, 0);
       fb.emitABC(OpCode.CALL_HOST, win, 1, HostId.UNBOX_INT);
+      this.noteNullCheck(fb, recvReg, UNBOXING);
       fb.emitABC(OpCode.MOV, dst, win, 0);
       regs.restoreTop(saved);
       return;
@@ -3132,6 +3476,7 @@ class JavaBytecodeCompiler {
       };
       const hid = hostMap[sym.builtin]!;
       fb.emitABC(OpCode.CALL_HOST, win, 1 + argTemps.length, hid);
+      if (this.nullMessages !== null) this.noteNullCheck(fb, recvReg, this.nullMessages.invokeBuiltin(sym));
       fb.emitABC(OpCode.MOV, dst, win, 0);
       regs.restoreTop(saved);
       return;
@@ -3506,6 +3851,7 @@ class JavaBytecodeCompiler {
     } else {
       fb.emitABC(OpCode.AALOAD, dst, arrReg, idxReg);
     }
+    this.noteNullCheck(fb, arrReg, `Cannot load from ${arrayKindText(elemType)} array`);
   }
 
   private emitArrayStore(
@@ -3524,6 +3870,7 @@ class JavaBytecodeCompiler {
     } else {
       fb.emitABC(OpCode.AASTORE, arrReg, idxReg, valReg);
     }
+    this.noteNullCheck(fb, arrReg, `Cannot store to ${arrayKindText(elemType)} array`);
   }
 
   private compileUnaryExpr(
@@ -3740,14 +4087,23 @@ class JavaBytecodeCompiler {
     const saved = regs.currentTop;
     const lhsReg = regs.allocTemp();
     const rhsReg = regs.allocTemp();
-    const lhsType = this.compileExpression(fb, regs, lhsNode, lhsReg);
-    const rhsType = this.compileExpression(fb, regs, rhsNode, rhsReg);
+    let lhsType = this.compileExpression(fb, regs, lhsNode, lhsReg);
+    const isEqualityTest = opTok.kind === TokenKind.EqEq || opTok.kind === TokenKind.BangEq;
+    const otherType = this.getExprType(rhsNode);
+    const staysObject = isEqualityTest ? otherType.kind !== "primitive" : isStringType(otherType);
+    if (isIntegerType(lhsType) && !staysObject) {
+      // Fails for `null` before the right-hand side runs (JLS §15.7.1).
+      this.emitConvert(fb, regs, lhsReg, lhsReg, lhsType, TYPE_INT);
+      lhsType = TYPE_INT;
+    }
 
     // String concatenation
-    if (opTok.kind === TokenKind.Plus && (isStringType(lhsType) || isStringType(rhsType))) {
+    if (opTok.kind === TokenKind.Plus && (isStringType(lhsType) || isStringType(otherType))) {
       const s1 = regs.allocTemp();
       const s2 = regs.allocTemp();
+      // Each operand becomes text before the next one runs.
       this.emitToString(fb, regs, s1, lhsReg, lhsType);
+      const rhsType = this.compileExpression(fb, regs, rhsNode, rhsReg);
       this.emitToString(fb, regs, s2, rhsReg, rhsType);
       const win = regs.allocWindow(2);
       fb.emitABC(OpCode.MOV, win, s1, 0);
@@ -3757,6 +4113,7 @@ class JavaBytecodeCompiler {
       regs.restoreTop(saved);
       return TYPE_STRING;
     }
+    const rhsType = this.compileExpression(fb, regs, rhsNode, rhsReg);
 
     // Equality & Relational Comparisons
     if (
@@ -4009,6 +4366,10 @@ class JavaBytecodeCompiler {
     const rhsReg = regs.allocTemp();
 
     const computeCompound = (curValReg: number, outReg: number): void => {
+      // Fails for `null` before the right-hand side runs.
+      const curType = isIntegerType(lhsType) ? TYPE_INT : lhsType;
+      this.expressionIn.set(curValReg, lhsNode);
+      this.emitConvert(fb, regs, curValReg, curValReg, lhsType, curType);
       const rhsType = this.compileExpression(fb, regs, rhsNode, rhsReg);
       if (opTok.kind === TokenKind.PlusAssign && isStringType(lhsType)) {
         const s1 = regs.allocTemp();
@@ -4046,7 +4407,7 @@ class JavaBytecodeCompiler {
           : binaryNumericPromotion(lhsType, rhsType);
       const aReg = regs.allocTemp();
       const bReg = regs.allocTemp();
-      this.emitConvert(fb, regs, aReg, curValReg, lhsType, promo);
+      this.emitConvert(fb, regs, aReg, curValReg, curType, promo);
       this.emitConvert(fb, regs, bReg, rhsReg, rhsType, isShift ? TYPE_INT : promo);
       this.emitArithmeticOp(fb, outReg, aReg, bReg, binOp, promo);
       this.emitConvert(fb, regs, outReg, outReg, promo, lhsType);
@@ -4130,20 +4491,26 @@ class JavaBytecodeCompiler {
       if (targetType.name === "Object") {
         fb.emitJmpIfNz(tagReg, trueLabel);
       } else if (targetType.name === "String") {
-        this.emitLoadInt(fb, expReg, 1000 + STRING_CLASS_ID);
+        this.emitLoadInt(fb, expReg, OBJECT_TAG_BASE + STRING_CLASS_ID);
         fb.emitABC(OpCode.ISUB, diffReg, tagReg, expReg);
         fb.emitJmpIfZero(diffReg, trueLabel);
       } else if (targetType.name === "Integer") {
-        this.emitLoadInt(fb, expReg, 1000 + INTEGER_CLASS_ID);
+        this.emitLoadInt(fb, expReg, OBJECT_TAG_BASE + INTEGER_CLASS_ID);
         fb.emitABC(OpCode.ISUB, diffReg, tagReg, expReg);
         fb.emitJmpIfZero(diffReg, trueLabel);
       } else {
-        for (const [clsName, layout] of this.classLayouts.entries()) {
-          if (this.model.isSubtype(clsName, targetType.name)) {
-            this.emitLoadInt(fb, expReg, 1000 + layout.classId);
+        const fitting = [...this.classLayouts].filter(([name]) => this.model.isSubtype(name, targetType.name));
+        for (const { ids } of groupByFunction(fitting.map(([, { classId }]) => ({ classId, fnId: 0 })))) {
+          if (ids.first === ids.last) {
+            this.emitLoadInt(fb, expReg, OBJECT_TAG_BASE + ids.first);
             fb.emitABC(OpCode.ISUB, diffReg, tagReg, expReg);
             fb.emitJmpIfZero(diffReg, trueLabel);
+            continue;
           }
+          const nextLabel = fb.createLabel();
+          this.emitJumpUnlessClass(fb, tagReg, OBJECT_TAG_BASE, ids, { expectedReg: expReg, diffReg }, nextLabel);
+          fb.emitJmp(trueLabel);
+          fb.bindLabel(nextLabel);
         }
       }
     } else if (targetType.kind === "array") {
@@ -4376,6 +4743,7 @@ class JavaBytecodeCompiler {
       const win = regs.allocWindow(1);
       fb.emitABC(OpCode.MOV, win, src, 0);
       fb.emitABC(OpCode.CALL_HOST, win, 1, HostId.UNBOX_INT);
+      this.noteNullCheck(fb, src, UNBOXING);
       fb.emitABC(OpCode.MOV, dst, win, 0);
       if (to.name === "long") {
         fb.emitABC(OpCode.I2L, dst, dst, 0);
@@ -4437,15 +4805,13 @@ class JavaBytecodeCompiler {
         const diffReg = regs.allocTemp();
         fb.emitABC(OpCode.GET_HEAP_TAG, tagReg, src, 0);
 
-        for (const impl of impls) {
+        for (const { ids, fnId } of groupByFunction(impls)) {
           const nextLabel = fb.createLabel();
-          this.emitLoadInt(fb, expReg, 1000 + impl.classId);
-          fb.emitABC(OpCode.ISUB, diffReg, tagReg, expReg);
-          fb.emitJmpIfNz(diffReg, nextLabel);
+          this.emitJumpUnlessClass(fb, tagReg, OBJECT_TAG_BASE, ids, { expectedReg: expReg, diffReg }, nextLabel);
 
           const win = regs.allocWindow(1);
           fb.emitABC(OpCode.MOV, win, src, 0);
-          fb.emitABx(OpCode.CALL, win, impl.fnId);
+          fb.emitABx(OpCode.CALL, win, fnId);
           fb.emitABC(OpCode.MOV, dst, win, 0);
           fb.emitJmp(endLabel);
 

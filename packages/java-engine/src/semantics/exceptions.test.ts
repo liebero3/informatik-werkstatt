@@ -1,0 +1,119 @@
+import { describe, expect, it } from "vitest";
+import { compileAndRunJavaWithStdlib } from "../stdlib/index.js";
+import { isJavaThrowable } from "./java-throwables.js";
+
+// Which programs are rejected is also compared with `javac` in `oracle-differential.test.ts`.
+
+const CLASSES = `class KontoException extends Exception { }
+class LeerException extends KontoException { }
+class Bank { static int hole() throws KontoException { return 1; } }
+`;
+const FIRST_LINE = CLASSES.split("\n").length;
+
+/** Errors as `line: headline message`; lines count from the first line of `code`. */
+function errorsIn(code: string): string[] {
+  const res = compileAndRunJavaWithStdlib([{ uri: "ws:///Main.java", source: CLASSES + code }]);
+  return res.diagnostics
+    .filter((d) => d.severity === "error")
+    .map((d) => `${d.lineCol.start.line - FIRST_LINE + 1}: ${d.code} ${d.headline} ${d.message}`);
+}
+
+const inMain = (statements: string): string =>
+  `public class Main {\n  public static void main(String[] args) {\n${statements}\n  }\n}\n`;
+
+describe("checked exceptions", () => {
+  it("have to be caught or declared, and the message says how", () => {
+    expect(errorsIn(inMain("    int n = 1;\n    n = Bank.hole();"))).toEqual([
+      "4: J501 Die Ausnahme 'KontoException' kann hier auftreten und muss behandelt werden. " +
+        "Fange sie mit 'try' und 'catch' ab oder schreibe 'throws KontoException' in den Kopf der Methode 'main'.",
+    ]);
+    expect(errorsIn(inMain("    try { Bank.hole(); } catch (KontoException e) { }"))).toEqual([]);
+  });
+
+  it("cannot be declared for the initial value of a field", () => {
+    const [error] = errorsIn("public class Main {\n  static int n = Bank.hole();\n  public static void main(String[] args) { }\n}");
+    expect(error).toMatch(/^2: J501 .*Hier hilft 'throws' nicht\./);
+  });
+
+  it("cannot be caught where they never occur", () => {
+    expect(errorsIn(inMain("    try {\n      args = null;\n    } catch (KontoException e) {\n    }"))[0]).toMatch(
+      /^5: J502 Im 'try' kann keine 'KontoException' auftreten\./,
+    );
+  });
+
+  it("may not be added by an overriding method", () => {
+    const code = "class A { void f() { } }\nclass B extends A {\n  void f() throws KontoException { }\n}\n";
+    expect(errorsIn(code + inMain(""))[0]).toMatch(/^3: J509 Die Methode 'f' darf hier keine 'KontoException' ankündigen\./);
+  });
+});
+
+describe("catch clauses", () => {
+  it("behind a clause that already catches everything they catch are reported", () => {
+    const tryBank = (clauses: string): string => inMain(`    try { Bank.hole(); }\n${clauses}`);
+    expect(errorsIn(tryBank("    catch (KontoException e) { }\n    catch (LeerException e) { }"))[0]).toMatch(
+      /^5: J503 Die Ausnahme 'LeerException' wird schon weiter oben gefangen\./,
+    );
+    expect(errorsIn(tryBank("    catch (LeerException | KontoException e) { }"))[0]).toMatch(
+      /^4: J504 'LeerException' und 'KontoException' dürfen nicht zusammen in einem 'catch' stehen\./,
+    );
+    expect(errorsIn(tryBank("    catch (LeerException e) { }\n    catch (KontoException e) { }"))).toEqual([]);
+  });
+
+  it("are missing behind try", () => {
+    expect(errorsIn(inMain("    try { args = null; }"))[0]).toMatch(/^3: J506 Zu diesem 'try' fehlt ein 'catch' oder 'finally'\./);
+  });
+});
+
+describe("throw", () => {
+  it("needs an exception", () => {
+    expect(errorsIn(inMain('    throw "Fehler";'))[0]).toMatch(/^3: J505 'String' ist keine Ausnahme und kann nicht geworfen werden\./);
+  });
+
+  it("makes the code behind it unreachable", () => {
+    expect(errorsIn(inMain("    throw new RuntimeException();\n    args = null;"))[0]).toMatch(
+      /^4: J507 Diese Anweisung wird nie erreicht\./,
+    );
+  });
+
+  it("ends a method that has to return a value", () => {
+    const method = (body: string): string =>
+      `public class Main {\n  static int f(int n) { ${body} }\n  public static void main(String[] args) { }\n}`;
+    expect(errorsIn(method("if (n > 0) { return n; } throw new IllegalArgumentException();"))).toEqual([]);
+    expect(errorsIn(method("if (n > 0) { throw new IllegalArgumentException(); }"))[0]).toMatch(/^2: J401 /);
+  });
+});
+
+describe("what the workshop does not know", () => {
+  it("is reported by name", () => {
+    expect(errorsIn(inMain("    try { args = null; } catch (java.sql.SQLException e) { }"))[0]).toContain(
+      "Die Werkstatt unterstützt die Java-Klasse 'SQLException' nicht.",
+    );
+    expect(errorsIn(inMain("    try { args = null; } catch (FooException e) { }"))[0]).toMatch(/^3: J202 .*'FooException'/);
+    expect(errorsIn(inMain('    try (java.util.Scanner s = new java.util.Scanner("")) { }')).join()).toContain(
+      "Die Werkstatt unterstützt 'try' mit runden Klammern nicht.",
+    );
+  });
+});
+
+describe("exception classes of Java", () => {
+  it("include the usual ones", () => {
+    for (const name of [
+      "RuntimeException", "IllegalArgumentException", "IllegalStateException", "ArithmeticException",
+      "NullPointerException", "ArrayIndexOutOfBoundsException", "IndexOutOfBoundsException",
+      "NumberFormatException", "ClassCastException", "Exception", "Throwable", "Error", "IOException",
+    ]) {
+      expect(isJavaThrowable(name), name).toBe(true);
+    }
+  });
+
+  it("give way to a class of the program with the same name", () => {
+    const res = compileAndRunJavaWithStdlib(`class IllegalStateException extends Exception { int code = 7; }
+public class Main {
+  public static void main(String[] args) {
+    try { throw new IllegalStateException(); } catch (IllegalStateException e) { System.out.println(e.code + " " + e); }
+    try { new java.util.ArrayList<String>().get(0); } catch (RuntimeException e) { System.out.println(e.getMessage()); }
+  }
+}`);
+    expect(res.stdout).toBe("7 IllegalStateException\nIndex 0 out of bounds for length 0\n");
+  });
+});

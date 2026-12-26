@@ -413,3 +413,76 @@ class T { @Test void ok() { Assertions.assertTrue(true); } }`;
     expect(runJUnitTests(source, { timeLimitMs: 1000 }).passed).toBe(1);
   });
 });
+
+describe("exceptions in JUnit tests", () => {
+  const CLASSES = `
+    import org.junit.jupiter.api.Test;
+    import org.junit.jupiter.api.function.Executable;
+    import static org.junit.jupiter.api.Assertions.*;
+
+    class Konto {
+      private int stand = 10;
+      void abheben(int betrag) {
+        if (betrag > stand) throw new IllegalArgumentException("Zu wenig Geld");
+        stand = stand - betrag;
+      }
+    }
+    class Abheben implements Executable {
+      private int betrag;
+      Abheben(int betrag) { this.betrag = betrag; }
+      public void execute() { new Konto().abheben(betrag); }
+    }`;
+
+  function outcomes(tests: string): Record<string, string> {
+    const report = runJUnitTests([{ uri: "ws:///KontoTest.java", source: `${CLASSES}\nclass KontoTest {\n${tests}\n}\n` }]);
+    expect(report.compiled, JSON.stringify(report.diagnostics)).toBe(true);
+    return Object.fromEntries(report.cases.map((c) => [c.methodName, `${c.status}: ${c.message ?? ""}`]));
+  }
+
+  it("assertThrows checks the class and returns the exception", () => {
+    expect(
+      outcomes(`
+      @Test void gefangen() {
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class, new Abheben(11));
+        assertEquals("Zu wenig Geld", e.getMessage());
+      }
+      @Test void oberklasse() { assertThrows(RuntimeException.class, new Abheben(11)); }
+      @Test void nichts() { assertThrows(IllegalArgumentException.class, new Abheben(5)); }
+      @Test void nichtsMitText() { assertThrows(IllegalArgumentException.class, new Abheben(5), "Konto prüfen"); }
+      @Test void andere() { assertThrows(IllegalStateException.class, new Abheben(11)); }
+      @Test void genau() { assertThrowsExactly(RuntimeException.class, new Abheben(11)); }`),
+    ).toEqual({
+      gefangen: "passed: ",
+      oberklasse: "passed: ",
+      nichts: "failed: Expected java.lang.IllegalArgumentException to be thrown, but nothing was thrown.",
+      nichtsMitText: "failed: Konto prüfen ==> Expected java.lang.IllegalArgumentException to be thrown, but nothing was thrown.",
+      andere:
+        "failed: Unexpected exception type thrown, expected: <java.lang.IllegalStateException> but was: <java.lang.IllegalArgumentException>",
+      genau:
+        "failed: Unexpected exception type thrown, expected: <java.lang.RuntimeException> but was: <java.lang.IllegalArgumentException>",
+    });
+  });
+
+  it("a test can catch the exception itself", () => {
+    expect(
+      outcomes(`
+      @Test void faengt() {
+        try { new Konto().abheben(11); fail("Keine Ausnahme"); } catch (IllegalArgumentException e) { assertEquals("Zu wenig Geld", e.getMessage()); }
+      }
+      @Test void fehlt() {
+        try { new Konto().abheben(5); fail("Keine Ausnahme"); } catch (IllegalArgumentException e) { }
+      }
+      @Test void unerwartet() { new Konto().abheben(11); }`),
+    ).toEqual({
+      faengt: "passed: ",
+      fehlt: "failed: Keine Ausnahme",
+      unerwartet: "error: IllegalArgumentException: Zu wenig Geld",
+    });
+  });
+
+  it("a program cannot pass by swallowing an endless loop", () => {
+    const { schleife } = outcomes(`
+      @Test void schleife() { while (true) { try { while (true) { } } catch (Throwable t) { return; } finally { } } }`);
+    expect(schleife).not.toMatch(/^passed/);
+  });
+});

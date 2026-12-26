@@ -51,6 +51,9 @@ export interface RunJUnitOptions
   extends Omit<CompileAndRunOptions, "debug" | "interactiveInput" | "deltaRingCapacity" | "timeLimitMs">,
     Omit<StdlibInclusionOptions, "includeAssertions"> {}
 
+/** Exceptions that mean a wrong result; all others are errors of the program. */
+const FAILURE_KINDS: readonly string[] = [VmTrapKind.AssertionFailedError, "AssertionError"];
+
 function normalizeInputs(files: string | readonly SourceFileInput[]): readonly SourceFileInput[] {
   return typeof files === "string" ? [{ uri: "ws:///Tests.java", source: files }] : files;
 }
@@ -191,7 +194,7 @@ export function runJUnitTests(
       });
     } else if (exec.exitStatus === "trap") {
       failed++;
-      if (exec.trap?.kind === VmTrapKind.AssertionFailedError) {
+      if (exec.trap !== undefined && FAILURE_KINDS.includes(exec.trap.kind)) {
         cases.push({
           className: tc.className,
           methodName: tc.methodName,
@@ -204,7 +207,7 @@ export function runJUnitTests(
           className: tc.className,
           methodName: tc.methodName,
           status: "error",
-          message: exec.trap ? `${exec.trap.kind}: ${exec.trap.message}` : "Runtime trap",
+          message: exec.trap ? [exec.trap.kind, exec.trap.message].filter(Boolean).join(": ") : "Runtime trap",
           durationMs,
         });
       }

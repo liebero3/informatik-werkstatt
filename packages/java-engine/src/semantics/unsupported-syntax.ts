@@ -7,6 +7,7 @@
  */
 
 import { SyntaxKind, TokenKind, type SyntaxNode } from "../syntax/index.js";
+import { isClassLiteralOfAssertThrows } from "./checked-exceptions.js";
 
 export interface UnsupportedSyntax {
   readonly node: SyntaxNode;
@@ -53,13 +54,6 @@ function hasChild(node: SyntaxNode, kind: SyntaxKind): boolean {
 /** `parent` is the node directly around `node`. */
 function checkNode(node: SyntaxNode, parent: SyntaxNode | null, reservedNames: readonly string[]): Finding | null {
   switch (node.kind) {
-    case SyntaxKind.ThrowStmt:
-      return {
-        feature: "'throw'",
-        advice:
-          "Gib stattdessen eine Meldung aus oder liefere einen besonderen Wert zurück, zum Beispiel null oder -1.",
-      };
-
     case SyntaxKind.ResourceList:
       return {
         feature: "'try' mit runden Klammern",
@@ -79,6 +73,7 @@ function checkNode(node: SyntaxNode, parent: SyntaxNode | null, reservedNames: r
       };
 
     case SyntaxKind.ClassLiteralExpr:
+      if (isClassLiteralOfAssertThrows(node)) return null;
       return { feature: "'.class'", advice: "Prüfe die Klasse eines Objekts mit 'instanceof'." };
 
     case SyntaxKind.NewExpr:
