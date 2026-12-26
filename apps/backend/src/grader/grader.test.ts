@@ -250,10 +250,15 @@ describe("2. UnifiedGraderService End-to-End Across All 5 Engines", () => {
   });
 
   it("Java: keeps the server limit of 5 million steps per test (#185)", async () => {
+    // Only the step limit may end these runs, not the 5 s that a request is allowed at most.
+    const patientGrader = new UnifiedGraderService({
+      maxConcurrent: 2,
+      defaultTimeoutMs: 20_000,
+      maxTimeoutMs: 20_000,
+    });
     const countTo = (rounds: number) =>
-      grader.grade({
+      patientGrader.grade({
         engine: "java",
-        timeoutMs: 20_000,
         files: [
           {
             path: "CountTest.java",
