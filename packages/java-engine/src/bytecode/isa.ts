@@ -274,6 +274,11 @@ export class FunctionBuilder {
     this.lineTable.addStep(this.code.length, file, line, repeats);
   }
 
+  /** Ends the steps inside an expression whose conditional code started at `fromPc`. */
+  endStepsSince(fromPc: number): void {
+    this.lineTable.endSteps(fromPc, this.code.length);
+  }
+
   /**
    * Notes that the last instruction only stores the result of a call in `reg`, where nobody
    * reads it. Does nothing if no such instruction was emitted since `fromPc`.

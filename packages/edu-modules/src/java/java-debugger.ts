@@ -24,6 +24,7 @@
 import {
   OpCode,
   findInnermostSourceFrame,
+  findStepLine,
   lookupSourceLocation,
   type SourceLocation,
   type SourceStepPoint,
@@ -582,10 +583,12 @@ export function resolveJavaBreakpointLine(
       if (s.line === line) return line;
       if (next === null || s.line < next) next = s.line;
     }
-    const run = table.lines.findIndex((l, i) => l === line && table.files[i] === file);
-    if (run !== -1) {
-      statementLine ??= table.steps.findLast((s) => s.pc <= table.pcs[run]!)?.line ?? null;
-    }
+    // Of several pieces of code on the line, the statement itself counts, not a branch inside it.
+    table.lines.forEach((l, i) => {
+      if (l !== line || table.files[i] !== file) return;
+      const start = findStepLine(table, table.pcs[i]!);
+      if (start !== null) statementLine = Math.min(start, statementLine ?? start);
+    });
   }
   return statementLine ?? next;
 }
