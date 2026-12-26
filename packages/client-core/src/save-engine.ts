@@ -19,6 +19,18 @@ import type {
 export const SHARED_DEVICE_AUTOSAVE_DEBOUNCE_MS = 1_000 as const;
 export const PERSONAL_DEVICE_AUTOSAVE_DEBOUNCE_MS = 2_500 as const;
 
+/** Automatic retries wait a random time between the minimum and a limit that doubles up to the maximum. */
+export const SAVE_RETRY_MIN_DELAY_MS = 2_000 as const;
+export const SAVE_RETRY_MAX_DELAY_MS = 30_000 as const;
+
+/** A save without an answer is given up after this time, plus upload time for large files. */
+export const SAVE_REQUEST_TIMEOUT_MS = 15_000 as const;
+/** Slowest upload (about 256 kbit/s) that must still succeed. */
+const SLOW_UPLOAD_CHARS_PER_MS = 32;
+
+/** Abort reason for a request that may still wait on the connection from before the outage. */
+const CONNECTION_RESTORED = new Error("Connection restored, sending the file again");
+
 export type FileSavePriority = "exam_code" | "practice_code";
 
 export interface RegisterFileInput {
@@ -70,6 +82,12 @@ export interface SaveErrorEvent {
   readonly httpStatus?: number;
 }
 
+/** The part of `window` the engine listens to. */
+export interface PageEventTarget {
+  addEventListener(type: string, listener: (event: Event) => void): void;
+  removeEventListener(type: string, listener: (event: Event) => void): void;
+}
+
 export interface SaveEngineOptions {
   readonly baseUrl?: string;
   readonly sharedDevice: boolean;
@@ -81,6 +99,9 @@ export interface SaveEngineOptions {
   readonly debounceMs?: number;
   readonly maxStaleSeqRetries?: number;
   readonly now?: () => number;
+  /** Source of `online` and `beforeunload` events; defaults to the browser window. */
+  readonly pageEvents?: PageEventTarget;
+  readonly random?: () => number;
   readonly onSaved?: (event: SaveSuccessEvent) => void;
   readonly onConflict?: (event: SaveConflictEvent) => void;
   readonly onExamLateSave?: (event: ExamLateSaveEvent) => void;
@@ -119,8 +140,13 @@ interface InternalFileState {
   dirty: boolean;
   inFlight: boolean;
   pendingFlush: boolean;
+  /** Aborts the running request; `null` while none is running. */
+  request: AbortController | null;
   priority: FileSavePriority;
-  debounceTimer: ReturnType<typeof setTimeout> | null;
+  /** Next planned save: the autosave after an edit or the retry after a failure. */
+  saveTimer: ReturnType<typeof setTimeout> | null;
+  /** Failed attempts in a row that are being retried; 0 when no retry is due. */
+  retryCount: number;
   staleSeqRetries: number;
   lastFailureKind: FileSaveFailureKind | null;
 }
@@ -136,6 +162,20 @@ function normalizeBaseUrl(baseUrl: string | undefined): string {
     return "";
   }
   return baseUrl.endsWith("/") ? baseUrl.slice(0, -1) : baseUrl;
+}
+
+function browserPageEvents(): PageEventTarget | undefined {
+  const scope = globalThis as unknown as Partial<PageEventTarget>;
+  return typeof scope.addEventListener === "function" ? (scope as PageEventTarget) : undefined;
+}
+
+/** Timeouts, rate limits and server errors pass; other refusals would only repeat. */
+function isTemporaryStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
+function isHalted(state: InternalFileState): boolean {
+  return state.lastFailureKind === "conflict" || state.lastFailureKind === "frozen";
 }
 
 function isSuccessOutcome(
@@ -196,6 +236,7 @@ export function generateClientSessionUuid(
  * - Stable per-tab `clientSessionId` and monotonically increasing per-file `clientSeq`
  * - Policy-driven debounced autosave (`1000 ms` on shared devices, `2500 ms` otherwise)
  * - Coalescing of rapid edits and in-flight serialization without self-conflicts
+ * - Time limit per request and automatic retries after connection problems and server errors
  * - Deterministic handling of all 7 `FileSaveOutcome` results
  * - Integration with `DirtyJournal`, `KeepaliveBudgetScheduler`, and `NativeHostAdapter`
  */
@@ -210,6 +251,8 @@ export class SaveEngine {
   private readonly fetchImpl: FetchLike;
   private readonly maxStaleSeqRetries: number;
   private readonly nowFn: () => number;
+  private readonly pageEvents: PageEventTarget | undefined;
+  private readonly randomFn: () => number;
   private readonly onSaved: ((event: SaveSuccessEvent) => void) | undefined;
   private readonly onConflict: ((event: SaveConflictEvent) => void) | undefined;
   private readonly onExamLateSave: ((event: ExamLateSaveEvent) => void) | undefined;
@@ -234,11 +277,15 @@ export class SaveEngine {
         : PERSONAL_DEVICE_AUTOSAVE_DEBOUNCE_MS);
     this.maxStaleSeqRetries = options.maxStaleSeqRetries ?? 3;
     this.nowFn = options.now ?? (() => Date.now());
+    this.pageEvents = options.pageEvents ?? browserPageEvents();
+    this.randomFn = options.random ?? Math.random;
     this.onSaved = options.onSaved;
     this.onConflict = options.onConflict;
     this.onExamLateSave = options.onExamLateSave;
     this.onStaleSeq = options.onStaleSeq;
     this.onError = options.onError;
+    this.pageEvents?.addEventListener("online", this.handleOnline);
+    this.pageEvents?.addEventListener("beforeunload", this.handleBeforeUnload);
   }
 
   /**
@@ -252,6 +299,7 @@ export class SaveEngine {
       existing.expectedVersion = input.version;
       existing.priority = input.priority ?? existing.priority;
       existing.dirty = false;
+      existing.retryCount = 0;
       existing.lastFailureKind = null;
       return;
     }
@@ -266,8 +314,10 @@ export class SaveEngine {
       dirty: false,
       inFlight: false,
       pendingFlush: false,
+      request: null,
       priority: input.priority ?? "practice_code",
-      debounceTimer: null,
+      saveTimer: null,
+      retryCount: 0,
       staleSeqRetries: 0,
       lastFailureKind: null,
     });
@@ -300,9 +350,9 @@ export class SaveEngine {
       if (state === undefined) {
         continue;
       }
-      if (state.debounceTimer !== null) {
-        clearTimeout(state.debounceTimer);
-        state.debounceTimer = null;
+      if (state.saveTimer !== null) {
+        clearTimeout(state.saveTimer);
+        state.saveTimer = null;
       }
       state.dirty = false;
       state.pendingFlush = false;
@@ -331,9 +381,9 @@ export class SaveEngine {
       if (state === undefined) {
         continue;
       }
-      if (state.debounceTimer !== null) {
-        clearTimeout(state.debounceTimer);
-        state.debounceTimer = null;
+      if (state.saveTimer !== null) {
+        clearTimeout(state.saveTimer);
+        state.saveTimer = null;
       }
       state.dirty = false;
       state.pendingFlush = false;
@@ -434,8 +484,10 @@ export class SaveEngine {
         dirty: false,
         inFlight: false,
         pendingFlush: false,
+        request: null,
         priority: "practice_code",
-        debounceTimer: null,
+        saveTimer: null,
+        retryCount: 0,
         staleSeqRetries: 0,
         lastFailureKind: null,
       };
@@ -467,13 +519,7 @@ export class SaveEngine {
       return;
     }
 
-    if (state.debounceTimer !== null) {
-      clearTimeout(state.debounceTimer);
-    }
-    state.debounceTimer = setTimeout(() => {
-      state.debounceTimer = null;
-      void this.flushFile(workspaceId, fileId);
-    }, this.debounceMs);
+    this.planSave(state, this.debounceMs);
   }
 
   /**
@@ -511,9 +557,9 @@ export class SaveEngine {
       return null;
     }
 
-    if (state.debounceTimer !== null) {
-      clearTimeout(state.debounceTimer);
-      state.debounceTimer = null;
+    if (state.saveTimer !== null) {
+      clearTimeout(state.saveTimer);
+      state.saveTimer = null;
     }
 
     if (state.inFlight) {
@@ -599,20 +645,32 @@ export class SaveEngine {
 
   /**
    * Builds `KeepaliveItem` payloads for all dirty files (with `isKeepalive: true`) and
-   * flushes them through the 56 KiB `KeepaliveBudgetScheduler`.
+   * flushes them through the 56 KiB `KeepaliveBudgetScheduler`. Files that do not fit
+   * are saved with a normal request, which completes if the page is only in the background.
    */
   async flushPagehide(
     extraItems: readonly KeepaliveItem[] = [],
   ): Promise<KeepaliveFlushResult> {
+    for (const state of this.files.values()) {
+      // After a failure the save stays planned, even with newer text: the burst below may fail as well.
+      if (state.dirty && state.saveTimer !== null && state.retryCount === 0) {
+        clearTimeout(state.saveTimer);
+        state.saveTimer = null;
+      }
+    }
+
+    const items = [...this.buildKeepaliveItems(), ...extraItems];
+    const burst = this.keepaliveScheduler.flushPagehide(items);
+    this.saveNormally(this.keepaliveScheduler.planPagehide(items).droppedByBudget);
+    return burst;
+  }
+
+  private buildKeepaliveItems(): KeepaliveItem[] {
     const items: KeepaliveItem[] = [];
 
     for (const state of this.files.values()) {
       if (!state.dirty) {
         continue;
-      }
-      if (state.debounceTimer !== null) {
-        clearTimeout(state.debounceTimer);
-        state.debounceTimer = null;
       }
 
       const requestBody: FileSaveRequest = {
@@ -650,11 +708,24 @@ export class SaveEngine {
       });
     }
 
-    for (const extra of extraItems) {
-      items.push(extra);
-    }
+    return items;
+  }
 
-    return this.keepaliveScheduler.flushPagehide(items);
+  /**
+   * Starts a normal save for files that keepalive cannot carry or is likely to lose.
+   * Returns `false` if there is nothing to save.
+   */
+  private saveNormally(items: readonly KeepaliveItem[]): boolean {
+    let found = false;
+    for (const item of items) {
+      const state = this.files.get(item.id);
+      if (state === undefined || isHalted(state)) {
+        continue;
+      }
+      found = true;
+      void this.flushFile(state.workspaceId, state.fileId);
+    }
+    return found;
   }
 
   /**
@@ -719,12 +790,13 @@ export class SaveEngine {
         state.expectedVersion = ack.version;
       }
       if (matchesLatestLocalEdit && !state.inFlight && !state.pendingFlush) {
-        if (state.debounceTimer !== null) {
-          clearTimeout(state.debounceTimer);
-          state.debounceTimer = null;
+        if (state.saveTimer !== null) {
+          clearTimeout(state.saveTimer);
+          state.saveTimer = null;
         }
         state.dirty = false;
         state.staleSeqRetries = 0;
+        state.retryCount = 0;
         state.lastFailureKind = null;
         state.lastCollectedNativeSeq = null;
         try {
@@ -752,9 +824,9 @@ export class SaveEngine {
       if (isStaleAck) {
         return;
       }
-      if (state.debounceTimer !== null) {
-        clearTimeout(state.debounceTimer);
-        state.debounceTimer = null;
+      if (state.saveTimer !== null) {
+        clearTimeout(state.saveTimer);
+        state.saveTimer = null;
       }
       state.lastFailureKind = "conflict";
       this.onConflict?.({
@@ -769,9 +841,9 @@ export class SaveEngine {
     }
 
     if (ack.outcome === "exam_late_save") {
-      if (state.debounceTimer !== null) {
-        clearTimeout(state.debounceTimer);
-        state.debounceTimer = null;
+      if (state.saveTimer !== null) {
+        clearTimeout(state.saveTimer);
+        state.saveTimer = null;
       }
       state.lastFailureKind = "frozen";
       this.onExamLateSave?.({
@@ -803,16 +875,94 @@ export class SaveEngine {
   }
 
   /**
-   * Cancels all pending autosave debounce timers.
+   * Cancels all planned saves and stops listening to page events.
    */
   dispose(): void {
     this.disposed = true;
+    this.pageEvents?.removeEventListener("online", this.handleOnline);
+    this.pageEvents?.removeEventListener("beforeunload", this.handleBeforeUnload);
     for (const state of this.files.values()) {
-      if (state.debounceTimer !== null) {
-        clearTimeout(state.debounceTimer);
-        state.debounceTimer = null;
+      if (state.saveTimer !== null) {
+        clearTimeout(state.saveTimer);
+        state.saveTimer = null;
       }
     }
+  }
+
+  private readonly handleOnline = (): void => {
+    for (const state of this.files.values()) {
+      if (state.request !== null) {
+        // The same clientSeq makes it harmless if the server already has this save.
+        state.retryCount = 0;
+        state.request.abort(CONNECTION_RESTORED);
+      } else if (state.retryCount > 0 && !isHalted(state)) {
+        state.retryCount = 0;
+        void this.flushFile(state.workspaceId, state.fileId);
+      }
+    }
+  };
+
+  /**
+   * Closing the tab would lose large files and files whose saves are failing,
+   * so the browser asks first while they are being saved.
+   */
+  private readonly handleBeforeUnload = (event: Event): void => {
+    const plan = this.keepaliveScheduler.planPagehide(this.buildKeepaliveItems());
+    const failing = plan.usedNativeBypass
+      ? []
+      : plan.sent.filter((item) => {
+          const state = this.files.get(item.id);
+          return state !== undefined && (state.retryCount > 0 || state.lastFailureKind === "error");
+        });
+    if (this.saveNormally([...plan.droppedByBudget, ...failing])) {
+      event.preventDefault();
+      // Chrome and Edge before version 119 only ask when returnValue is set.
+      (event as BeforeUnloadEvent).returnValue = "unsaved";
+    }
+  };
+
+  private planSave(state: InternalFileState, delayMs: number): void {
+    if (state.saveTimer !== null) {
+      clearTimeout(state.saveTimer);
+    }
+    state.saveTimer = setTimeout(() => {
+      state.saveTimer = null;
+      void this.flushFile(state.workspaceId, state.fileId);
+    }, delayMs);
+  }
+
+  /** The random delay keeps a whole class from saving at the same moment after an outage. */
+  private planRetry(state: InternalFileState): void {
+    if (this.disposed) {
+      return;
+    }
+    state.retryCount += 1;
+    const limitMs = Math.min(
+      SAVE_RETRY_MAX_DELAY_MS,
+      SAVE_RETRY_MIN_DELAY_MS * 2 ** state.retryCount,
+    );
+    this.planSave(
+      state,
+      SAVE_RETRY_MIN_DELAY_MS + this.randomFn() * (limitMs - SAVE_RETRY_MIN_DELAY_MS),
+    );
+  }
+
+  private failSave(
+    state: InternalFileState,
+    failure: { readonly error: unknown; readonly httpStatus?: number },
+    isTemporary: boolean,
+  ): void {
+    if (!state.dirty) {
+      // The file got a new baseline while the request was running, so nothing is unsaved.
+      return;
+    }
+    state.lastFailureKind = "error";
+    if (isTemporary) {
+      this.planRetry(state);
+    } else {
+      state.retryCount = 0;
+    }
+    this.onError?.({ workspaceId: state.workspaceId, fileId: state.fileId, ...failure });
   }
 
   private buildFileUrl(workspaceId: string, fileId: string): string {
@@ -824,6 +974,7 @@ export class SaveEngine {
     state: InternalFileState,
   ): Promise<FileSaveResponse | null> {
     let lastResponse: FileSaveResponse | null = null;
+    let settledEvent: SaveSuccessEvent | null = null;
     state.inFlight = true;
 
     try {
@@ -840,7 +991,15 @@ export class SaveEngine {
           isKeepalive: false,
         };
 
+        const body = JSON.stringify(payload);
+        const abort = new AbortController();
+        state.request = abort;
+        const timeout = setTimeout(
+          () => abort.abort(new Error("File save timed out")),
+          SAVE_REQUEST_TIMEOUT_MS + body.length / SLOW_UPLOAD_CHARS_PER_MS,
+        );
         let response: Response;
+        let parsedBody: unknown;
         try {
           response = await this.fetchImpl(
             this.buildFileUrl(state.workspaceId, state.fileId),
@@ -854,58 +1013,49 @@ export class SaveEngine {
                 },
               }),
               credentials: this.authClient.getCredentialsMode(),
-              body: JSON.stringify(payload),
+              body,
+              signal: abort.signal,
             },
           );
-        } catch (error: unknown) {
-          if (this.files.get(key) !== state) {
-            return lastResponse;
+          // HTTP 200 (normal), 409 (conflict / stale_client_seq), and 423 (exam frozen) can return FileSaveResponse JSON.
+          if (response.ok || response.status === 409 || response.status === 423) {
+            parsedBody = await response.json();
           }
-          state.lastFailureKind = "error";
-          this.onError?.({
-            workspaceId: state.workspaceId,
-            fileId: state.fileId,
-            error,
-          });
+        } catch (error: unknown) {
+          if (abort.signal.reason === CONNECTION_RESTORED) {
+            continue;
+          }
+          if (this.files.get(key) === state) {
+            this.failSave(state, { error }, true);
+          }
           return lastResponse;
+        } finally {
+          clearTimeout(timeout);
+          state.request = null;
         }
 
         if (this.files.get(key) !== state) {
           return lastResponse;
         }
 
-        // HTTP 200 (normal), 409 (conflict / stale_client_seq), and 423 (exam frozen) can return FileSaveResponse JSON.
         if (!response.ok && response.status !== 409 && response.status !== 423) {
-          state.lastFailureKind = "error";
-          this.onError?.({
-            workspaceId: state.workspaceId,
-            fileId: state.fileId,
-            error: new Error(`File save failed with HTTP ${response.status}`),
-            httpStatus: response.status,
-          });
-          return lastResponse;
-        }
-
-        let parsedBody: unknown;
-        try {
-          parsedBody = await response.json();
-        } catch (error: unknown) {
-          state.lastFailureKind = "error";
-          this.onError?.({
-            workspaceId: state.workspaceId,
-            fileId: state.fileId,
-            error,
-          });
+          this.failSave(
+            state,
+            {
+              error: new Error(`File save failed with HTTP ${response.status}`),
+              httpStatus: response.status,
+            },
+            isTemporaryStatus(response.status),
+          );
           return lastResponse;
         }
 
         if (!Value.Check(FileSaveResponseSchema, parsedBody)) {
-          state.lastFailureKind = "error";
-          this.onError?.({
-            workspaceId: state.workspaceId,
-            fileId: state.fileId,
-            error: new Error("Invalid FileSaveResponse payload from server"),
-          });
+          this.failSave(
+            state,
+            { error: new Error("Invalid FileSaveResponse payload from server") },
+            response.ok,
+          );
           return lastResponse;
         }
 
@@ -916,6 +1066,7 @@ export class SaveEngine {
         if (isSuccessOutcome(outcome)) {
           state.expectedVersion = data.version;
           state.staleSeqRetries = 0;
+          state.retryCount = 0;
           state.lastFailureKind = null;
 
           if (state.clientSeq === sentSeq) {
@@ -932,19 +1083,20 @@ export class SaveEngine {
             }
           }
 
-          this.onSaved?.({
+          const event: SaveSuccessEvent = {
             workspaceId: state.workspaceId,
             fileId: state.fileId,
             outcome,
             version: data.version,
             contentSha256: data.contentSha256,
             showcaseOptOut: data.showcaseOptOut,
-          });
-
-          if (state.clientSeq === sentSeq && !state.pendingFlush) {
-            break;
+          };
+          if (state.dirty) {
+            this.onSaved?.(event);
+            continue;
           }
-          continue;
+          settledEvent = event;
+          break;
         }
 
         if (outcome === "stale_client_seq") {
@@ -956,15 +1108,20 @@ export class SaveEngine {
             serverVersion: data.version,
           });
 
-          state.staleSeqRetries += 1;
-          if (state.staleSeqRetries > this.maxStaleSeqRetries) {
-            state.lastFailureKind = "error";
-            break;
-          }
-
           // Ensure the re-sync flush uses a strictly newer monotonic clientSeq.
           if (state.clientSeq <= sentSeq) {
             state.clientSeq = sentSeq + 1;
+          }
+
+          state.staleSeqRetries += 1;
+          if (state.staleSeqRetries > this.maxStaleSeqRetries) {
+            state.staleSeqRetries = 0;
+            this.failSave(
+              state,
+              { error: new Error("Server kept answering stale_client_seq") },
+              true,
+            );
+            break;
           }
           continue;
         }
@@ -1000,8 +1157,13 @@ export class SaveEngine {
       }
     } finally {
       state.inFlight = false;
+      state.pendingFlush = false;
     }
 
+    // Reported only now, so that listeners see a file without pending changes.
+    if (settledEvent !== null) {
+      this.onSaved?.(settledEvent);
+    }
     return lastResponse;
   }
 }
