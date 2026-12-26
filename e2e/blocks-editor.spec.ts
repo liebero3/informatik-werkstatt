@@ -5,6 +5,8 @@ import {
   assertZeroBrowserStorage,
   clickMobileNavTab,
   loginAsDevStudentOnHome,
+  openCourseBlocksTask,
+  replaceBlocksFile,
   trackPageErrors,
   waitForLayoutSettle,
 } from "./helpers.js";
@@ -77,48 +79,6 @@ const TWO_SCRIPTS = JSON.stringify({
     },
   ],
 });
-
-/** Serves `content` as the pupil's file of the course task and records every attempt to save. */
-async function replaceBlocksFile(
-  page: Page,
-  content: string,
-  { frozen }: { readonly frozen?: boolean } = {},
-): Promise<{ readonly writes: readonly string[]; readonly replacements: number }> {
-  const file = { writes: [] as string[], replacements: 0 };
-  await page.route("**/api/v2/**", async (route) => {
-    const request = route.request();
-    if (request.method() === "PUT" && request.url().includes("/files/")) {
-      file.writes.push(request.url());
-    }
-    const response = await route.fetch();
-    const body = await response.text();
-    if (!body.includes('"blocks.json"')) {
-      await route.fulfill({ response, body });
-      return;
-    }
-    const json = JSON.parse(body, (key, value: unknown) => {
-      if (key === "frozen" && frozen !== undefined) {
-        return frozen;
-      }
-      if (typeof value === "object" && value !== null && "content" in value && "path" in value) {
-        file.replacements += 1;
-        return { ...value, content };
-      }
-      return value;
-    }) as unknown;
-    await route.fulfill({ response, json });
-  });
-  return file;
-}
-
-async function openCourseBlocksTask(page: Page): Promise<void> {
-  const courses = page.locator('section[aria-label="Meine Kurse und Aufgaben"]');
-  await courses.getByRole("button", { name: /Kl\. 6/ }).first().click();
-  await courses
-    .getByRole("button", { name: /^(Öffnen|Weiterarbeiten)$/i })
-    .first()
-    .click();
-}
 
 /** Reads the nesting from the page: `Wiederhole 4 mal(…)`, both parts of a condition with `|`. */
 function readStructure(page: Page): Promise<string> {
@@ -269,6 +229,8 @@ test.describe("Blocks puzzle editor (#148)", () => {
         await expect(field).toBeFocused();
         await expect(mark).toHaveAttribute("aria-pressed", "true");
         await expect(program(page).locator("[data-selected=true]")).toHaveCount(0);
+        await page.keyboard.press("Escape"); // the number pad may lie over the next field
+        await expect(field).toBeFocused();
       }
     });
 
@@ -454,7 +416,7 @@ test.describe("Blocks puzzle editor (#148)", () => {
     await expect(blockButton(page, "Gehe 12,5 vor")).toBeVisible();
     await steps.fill("");
     await steps.blur();
-    await expect(steps).toHaveValue("12.5");
+    await expect(steps).toHaveValue("12,5");
 
     // The smallest pen is 1: "0.5" must become 1, not "1" followed by ".5"
     const width = program(page).getByRole("spinbutton", { name: "Stiftdicke" });

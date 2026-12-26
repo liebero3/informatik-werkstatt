@@ -6,6 +6,8 @@ import {
   formatExprDe,
   getBlockTextDe,
   getFiberTextDe,
+  formatNumberDe,
+  parseNumberDe,
 } from "./block-registry.js";
 import { getBlocksPreset } from "./examples.js";
 import { getPaletteItems } from "./palette-items.js";
@@ -92,6 +94,18 @@ describe("block registry", () => {
         right: { kind: "unary", op: "not", arg: { kind: "sensor", sensor: "grid_on_goal" } },
       }),
     ).toBe("(x ≤ −2,5) und nicht am Ziel?");
+  });
+
+  it("reads numbers the way they are typed and shown", () => {
+    for (const value of [0, 7, -5, 12.5, -0.25, 1234.5]) {
+      expect(parseNumberDe(formatNumberDe(value))).toBe(value);
+    }
+    expect(["12,5", "12.5", " 3 ", "-3", "−3", ",5", "7,", "05"].map(parseNumberDe)).toEqual([
+      12.5, 12.5, 3, -3, -3, 0.5, 7, 5,
+    ]);
+    for (const raw of ["", " ", "-", ",", "-,", "1,2,3", "1-", "--1", "laenge", "1e3", "0x10", "9".repeat(400)]) {
+      expect(parseNumberDe(raw), raw).toBeNull();
+    }
   });
 
   it("explains insertion points in words", () => {

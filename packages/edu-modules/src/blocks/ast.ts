@@ -39,6 +39,7 @@ export type SensorKind =
   | "grid_right_clear"
   | "grid_on_item"
   | "grid_on_goal"
+  | "grid_is_marked"
   | "turtle_x"
   | "turtle_y"
   | "turtle_heading";
@@ -148,7 +149,8 @@ export type BlockNode =
   | { readonly id: string; readonly kind: "grid_turn_right" }
   | { readonly id: string; readonly kind: "grid_pick_up" }
   | { readonly id: string; readonly kind: "grid_put_down" }
-  | { readonly id: string; readonly kind: "grid_mark" };
+  | { readonly id: string; readonly kind: "grid_mark" }
+  | { readonly id: string; readonly kind: "grid_unmark" };
 
 export interface BlockFiber {
   readonly id: string;
@@ -231,6 +233,7 @@ const VALID_SENSORS = new Set<string>([
   "grid_right_clear",
   "grid_on_item",
   "grid_on_goal",
+  "grid_is_marked",
   "turtle_x",
   "turtle_y",
   "turtle_heading",
@@ -599,6 +602,8 @@ function parseBlockNode(
       return { id, kind: "grid_put_down" };
     case "grid_mark":
       return { id, kind: "grid_mark" };
+    case "grid_unmark":
+      return { id, kind: "grid_unmark" };
     default:
       state.issues.push({ path: `${path}.kind`, message: `Unknown block kind '${String(kind)}'.` });
       return { id, kind: "grid_mark" };

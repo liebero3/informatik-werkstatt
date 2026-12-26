@@ -89,6 +89,11 @@ const GRID_ITEMS: readonly PaletteItem[] = [
     category: "pen_world",
     block: { id: "grid_mark-1", kind: "grid_mark" },
   },
+  {
+    labelDe: "Markierung entfernen",
+    category: "pen_world",
+    block: { id: "grid_unmark-1", kind: "grid_unmark" },
+  },
 ];
 
 const VARIABLE_ITEMS: readonly PaletteItem[] = [
