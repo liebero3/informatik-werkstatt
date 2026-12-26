@@ -557,8 +557,9 @@ export function resolveLtiLaunchIdentityAndBindings(
   }
 
   if (resolved.target !== undefined) {
-    const encodeSlug = (slug: string) => slug.split("/").map(encodeURIComponent).join("/");
-    const next = `/app/kurs/${encodeSlug(resolved.target.course_slug)}/aufgabe/${encodeSlug(resolved.target.assignment_slug)}`;
+    // Same shape as `formatIdeRoute` in the web shell: one encoded segment per slug. The variant
+    // with an `/aufgabe/` separator is ambiguous for course slugs such as `lti/aufgabe`.
+    const next = `/app/kurs/${encodeURIComponent(resolved.target.course_slug)}/${encodeURIComponent(resolved.target.assignment_slug)}`;
     fragmentParts.push(`next=${encodeURIComponent(next)}`);
   }
 
