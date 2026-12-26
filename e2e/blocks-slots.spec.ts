@@ -52,7 +52,22 @@ const num = (value: number) => ({ kind: "number", value });
 const ref = (name: string) => ({ kind: "var", name });
 const bin = (left: object, op: string, right: object) => ({ kind: "binary", op, left, right });
 
+/** Safari takes the focus away from everything when a button is tapped or clicked. */
+async function imitateSafariFocus(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    window.addEventListener("mousedown", (event) => {
+      if (!event.defaultPrevented && (event.target as Element).closest("button") !== null) {
+        event.preventDefault();
+        (document.activeElement as HTMLElement | null)?.blur();
+      }
+    });
+  });
+}
+
 test.describe("Blocks value slots (#150)", () => {
+  // A save may still be on its way when a test is over.
+  test.afterEach(({ page }) => page.unrouteAll({ behavior: "ignoreErrors" }));
+
   test.describe("by touch", () => {
     test.use({ hasTouch: true });
 
@@ -158,6 +173,18 @@ test.describe("Blocks value slots (#150)", () => {
           const popover = box(page, label);
           await expect(popover).toBeVisible();
           await waitForLayoutSettle(page);
+          // Measured before it is placed, so its size must not depend on the place. Safari starts
+          // at the slot, where less room is left than at the edge of the screen.
+          const widths = await popover.evaluate((element: HTMLElement) => {
+            const { left } = element.style;
+            const measured = ["0px", "120px", "300px"].map((start) => {
+              element.style.left = start;
+              return element.offsetWidth;
+            });
+            element.style.left = left;
+            return measured;
+          });
+          expect(new Set(widths).size, `widths of ${label}: ${widths.join(", ")}`).toBe(1);
           const slot = (await trigger.boundingBox())!;
           const outer = (await popover.boundingBox())!;
           expect(outer.x).toBeGreaterThanOrEqual(8);
@@ -192,6 +219,68 @@ test.describe("Blocks value slots (#150)", () => {
         }
       });
     }
+
+    test("a long expression keeps its box on a narrow screen", async ({ page }) => {
+      const long = bin(bin(bin(ref("laenge"), "+", num(10)), "<", num(100)), "and", bin(ref("punkte"), ">=", num(-2.5)));
+      await openProgram(page, "turtle", [
+        { id: "if", kind: "if_else", cond: long, thenBody: [
+          { id: "go", kind: "turtle_forward", steps: bin(bin(ref("laenge"), "+", ref("abstand")), "*", ref("vergroesserung")) },
+        ], elseBody: [] },
+      ]);
+      await page.setViewportSize(VIEWPORTS.phonePortrait);
+      for (const [label, trigger] of [
+        ["Bedingung", /^Bedingung:/],
+        ["Schritte vorwärts", /^Schritte vorwärts:/],
+      ] as const) {
+        await program(page).getByRole("button", { name: trigger }).tap();
+        const outer = (await box(page, label).boundingBox())!;
+        expect(outer.x, label).toBeGreaterThanOrEqual(8);
+        expect(outer.x + outer.width, label).toBeLessThanOrEqual(VIEWPORTS.phonePortrait.width - 7.5);
+        await page.keyboard.press("Escape");
+      }
+    });
+
+    test("tapping a slot again closes its box, also where tapped buttons take no focus", async ({
+      page,
+    }) => {
+      await imitateSafariFocus(page);
+      await openProgram(page, "grid", [
+        { id: "if", kind: "if_else", cond: { kind: "sensor", sensor: "grid_on_goal" }, thenBody: [], elseBody: [] },
+        { id: "loop", kind: "repeat", times: ref("runden"), body: [] },
+      ]);
+      for (const name of ["Bedingung: am Ziel?", "Wiederholungen: runden"]) {
+        const slot = blockButton(page, name);
+        await slot.tap();
+        await expect(slot).toHaveAttribute("aria-expanded", "true");
+        await slot.tap();
+        await waitForLayoutSettle(page);
+        await expect(slot).toHaveAttribute("aria-expanded", "false");
+        await expect(page.getByRole("dialog")).toHaveCount(0);
+        await expect(slot).toBeFocused();
+      }
+
+      // Everything inside the box works without focus on the tapped button as well.
+      const question = program(page).getByRole("button", { name: /^Bedingung:/ });
+      await question.tap();
+      await box(page, "Bedingung").getByRole("button", { name: "nicht", exact: true }).tap();
+      await expect(question).toHaveAccessibleName("Bedingung: nicht am Ziel?");
+      await box(page, "Bedingung").getByRole("button", { name: "markiert?" }).tap();
+      await expect(question).toHaveAccessibleName("Bedingung: nicht markiert?");
+      await expect(question).toBeFocused();
+
+      await blockButton(page, "Wiederholungen: runden").tap();
+      const pad = box(page, "Wiederholungen");
+      await pad.getByRole("button", { name: "Stattdessen eine Zahl eingeben" }).tap();
+      await expect(field(page, "Wiederholungen")).toBeFocused();
+      for (const digit of ["1", "2"]) await pad.getByRole("button", { name: digit, exact: true }).tap();
+      await expect(field(page, "Wiederholungen")).toBeFocused();
+      await expect(blockButton(page, "Wiederhole 12 mal")).toBeVisible();
+      await question.tap();
+      await expect(pad).toHaveCount(0);
+      await expect(box(page, "Bedingung")).toBeVisible();
+      await page.getByText("Wenn Start geklickt").tap();
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+    });
 
     test("a question is picked from the sensors, with and without nicht", async ({ page }) => {
       await openBlocks(page, VIEWPORTS.tabletPortrait, "maze");
@@ -268,9 +357,27 @@ test.describe("Blocks value slots (#150)", () => {
     await expect(dial).toHaveAttribute("aria-valuenow", "89");
     await page.keyboard.press("PageDown");
     await expect(blockButton(page, "Drehe 60° links")).toBeVisible();
+    // At the last stop nothing happens, and the page does not scroll instead.
+    await page.evaluate(() => {
+      window.addEventListener("keydown", (event) => {
+        document.body.dataset["lastKey"] = `${event.key} ${event.defaultPrevented}`;
+      });
+    });
+    for (let i = 0; i < 3; i += 1) await page.keyboard.press("PageUp");
+    await expect(angle).toHaveValue("180");
+    await expect(page.locator("body")).toHaveAttribute("data-last-key", "PageUp true");
     await page.keyboard.press("Escape");
     await expect(pad).toHaveCount(0);
     await expect(angle).toBeFocused();
+    await page.keyboard.press("Control+a");
+    await page.keyboard.type("1,1");
+    await page.keyboard.press("Enter");
+    await dial.focus();
+    await page.keyboard.press("ArrowDown");
+    await expect(angle).toHaveValue("0,1");
+    await page.keyboard.press("PageDown");
+    await expect(page.locator("body")).toHaveAttribute("data-last-key", "PageDown true");
+    await page.keyboard.press("Escape");
 
     // Leaving with Tab from the last key closes the box as well.
     await page.keyboard.press("Enter");
@@ -369,14 +476,57 @@ test.describe("Blocks value slots (#150)", () => {
     const question = blockButton(page, "Bedingung: 5");
     await expect(question).toHaveAccessibleDescription("Hier brauchst du eine Ja/Nein-Frage.");
     await question.click();
+    const negation = box(page, "Bedingung").getByRole("button", { name: "nicht", exact: true });
+    await expect(negation).toBeDisabled();
     await box(page, "Bedingung").getByRole("button", { name: "vor mir frei?" }).click();
     await expect(questionHint).toHaveCount(0);
+    // What did not fit is not offered again.
+    const restore = page.getByRole("button", { name: /^Wieder „/ });
+    await blockButton(page, "Bedingung: vor mir frei?").click();
+    await expect(negation).toBeEnabled();
+    await expect(restore).toHaveCount(0);
+    await page.keyboard.press("Escape");
 
     await blockButton(page, "Wiederholungen: Gegenstand hier?").click();
     await box(page, "Wiederholungen").getByRole("button", { name: /eine Zahl eingeben/ }).click();
     await page.keyboard.type("3");
     await expect(blockButton(page, "Wiederhole 3 mal")).toBeVisible();
     await expect(numberHint).toHaveCount(0);
+    await expect(box(page, "Wiederholungen")).toBeVisible();
+    await expect(restore).toHaveCount(0);
+  });
+
+  test("restoring an expression drops a number that is still too small", async ({ page }) => {
+    await page.addInitScript(() => {
+      const versions: string[] = [];
+      Object.assign(window, { versions });
+      const stringify = JSON.stringify;
+      JSON.stringify = (...args: Parameters<typeof JSON.stringify>) => {
+        const text = stringify(...args);
+        if ((args[0] as { schema?: unknown } | null)?.schema === "oide.blocks.v1") versions.push(text);
+        return text;
+      };
+    });
+    await openProgram(page, "turtle", [{ id: "w", kind: "turtle_width", width: ref("dicke") }]);
+    await blockButton(page, "Stiftdicke: dicke").click();
+    await page.evaluate(() => {
+      (window as unknown as { versions: string[] }).versions.length = 0;
+    });
+    const pad = box(page, "Stiftdicke");
+    await pad.getByRole("button", { name: "Stattdessen eine Zahl eingeben" }).click();
+    await page.keyboard.type("5");
+    await page.keyboard.press("Backspace");
+    await page.keyboard.type("0");
+    await pad.getByRole("button", { name: "Wieder „dicke“ einsetzen" }).click();
+    await expect(blockButton(page, "Stiftdicke: dicke")).toBeFocused();
+    const widths = await page.evaluate(() =>
+      (window as unknown as { versions: string[] }).versions.map(
+        (text) =>
+          (JSON.parse(text) as { fibers: { blocks: { width: unknown }[] }[] }).fibers[0]!.blocks[0]!
+            .width,
+      ),
+    );
+    expect(widths).toEqual([num(5), ref("dicke")]);
   });
 
   test("a frozen program shows its values and explanations, but nothing to change", async ({

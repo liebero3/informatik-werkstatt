@@ -35,20 +35,26 @@ describe("placePopover", () => {
       { width: 844, height: 390 },
       { width: 390, height: 844 },
     ]) {
-      for (let x = 0; x <= screen.width - 70; x += 20) {
-        for (let y = 0; y <= screen.height - 48; y += 20) {
+      // Also slots that were scrolled out of sight while the box was open.
+      for (let x = -400; x <= screen.width + 400; x += 20) {
+        for (let y = -400; y <= screen.height + 400; y += 20) {
           const slot = slotAt(x, y);
           const place = placePopover(slot, box, screen);
           expect(place.left).toBeGreaterThanOrEqual(8);
           expect(place.top).toBeGreaterThanOrEqual(8);
           expect(place.left + box.width).toBeLessThanOrEqual(screen.width - 8);
           expect(place.top + box.height).toBeLessThanOrEqual(screen.height - 8);
+          const isOnScreen =
+            slot.left >= 0 &&
+            slot.top >= 0 &&
+            slot.right <= screen.width &&
+            slot.bottom <= screen.height;
           const hasRoom =
             screen.width - slot.right >= 316 ||
             slot.left >= 316 ||
             screen.height - slot.bottom >= 336 ||
             slot.top >= 336;
-          if (hasRoom) {
+          if (isOnScreen && hasRoom) {
             expect(covers(slot, place), `${x},${y} on ${screen.width}x${screen.height}`).toBe(false);
           }
         }

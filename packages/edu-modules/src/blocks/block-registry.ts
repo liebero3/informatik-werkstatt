@@ -299,6 +299,12 @@ export function parseNumberDe(raw: string): number | null {
   return Number.isFinite(value) ? value : null;
 }
 
+/** One up or down. Keeps the decimals as they are: 1.1 − 1 is 0.1, not 0.10000000000000009. */
+export function stepNumber(value: number, delta: 1 | -1): number {
+  const decimals = String(value).split(".")[1]?.length ?? 0;
+  return Number((value + delta).toFixed(decimals));
+}
+
 /** Readable German text for any expression, however deeply nested. */
 export function formatExprDe(expr: ExprNode): string {
   const nested = (child: ExprNode): string =>

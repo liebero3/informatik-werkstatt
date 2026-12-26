@@ -1,4 +1,4 @@
-import { formatNumberDe } from "./block-registry.js";
+import { formatNumberDe, stepNumber } from "./block-registry.js";
 
 /** Angles the dial stops at. The number pad and the arrow keys reach everything in between. */
 export const ANGLE_STOPS = [30, 45, 60, 90, 120, 180] as const;
@@ -46,17 +46,25 @@ export function AngleDial({ value, turn, labelDe, onChange }: AngleDialProps) {
     }
   };
 
+  const getKeyTarget = (key: string): number | undefined => {
+    switch (key) {
+      case "ArrowUp":
+      case "ArrowRight":
+        return stepNumber(value, 1);
+      case "ArrowDown":
+      case "ArrowLeft":
+        return stepNumber(value, -1);
+      // Beyond the last stop the value stays, but the key still belongs to the dial.
+      case "PageUp":
+        return ANGLE_STOPS.find((stop) => stop > value) ?? value;
+      case "PageDown":
+        return ANGLE_STOPS.findLast((stop) => stop < value) ?? value;
+      default:
+        return undefined;
+    }
+  };
   const handleKeyDown = (event: KeyboardEvent) => {
-    const next =
-      event.key === "ArrowUp" || event.key === "ArrowRight"
-        ? value + 1
-        : event.key === "ArrowDown" || event.key === "ArrowLeft"
-          ? value - 1
-          : event.key === "PageUp"
-            ? ANGLE_STOPS.find((stop) => stop > value)
-            : event.key === "PageDown"
-              ? ANGLE_STOPS.findLast((stop) => stop < value)
-              : undefined;
+    const next = getKeyTarget(event.key);
     if (next !== undefined) {
       event.preventDefault();
       onChange(next);

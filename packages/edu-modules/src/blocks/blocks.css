@@ -494,7 +494,9 @@
   /* ---------- Box next to a slot ---------- */
 
   .oide-blk-popover {
-    inset: auto;
+    /* Placed by script after measuring, so the size must not depend on the room beside the slot. */
+    inset: 0 auto auto 0;
+    width: max-content;
     max-width: calc(100vw - 16px);
     max-height: calc(100dvh - 16px);
     margin: 0;

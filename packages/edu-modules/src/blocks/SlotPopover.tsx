@@ -11,13 +11,16 @@ export interface PopoverPosition {
 
 /**
  * Puts a box next to a slot without leaving the screen. The first choice is the right side, where
- * the program stays readable. The box only covers the slot if it fits nowhere else.
+ * the program stays readable. The box only covers the slot if it fits nowhere else. It stays on
+ * the screen even if the slot is scrolled away: it repeats the value, and nothing typed gets lost.
  */
 export function placePopover(
   slot: Pick<DOMRect, "left" | "right" | "top" | "bottom">,
   box: { readonly width: number; readonly height: number },
   screen: { readonly width: number; readonly height: number },
 ): PopoverPosition {
+  const fits = (start: number, size: number, available: number) =>
+    start >= GAP && start + size + GAP <= available;
   const keepInside = (start: number, size: number, available: number) =>
     Math.max(GAP, Math.min(start, available - size - GAP));
   const besideTop = keepInside(
@@ -30,16 +33,16 @@ export function placePopover(
   const below = slot.bottom + GAP;
   const above = slot.top - GAP - box.height;
   const left = slot.left - GAP - box.width;
-  if (right + box.width + GAP <= screen.width) {
+  if (fits(right, box.width, screen.width)) {
     return { left: right, top: besideTop };
   }
-  if (below + box.height + GAP <= screen.height) {
+  if (fits(below, box.height, screen.height)) {
     return { left: alignedLeft, top: below };
   }
-  if (above >= GAP) {
+  if (fits(above, box.height, screen.height)) {
     return { left: alignedLeft, top: above };
   }
-  return { left: left >= GAP ? left : alignedLeft, top: besideTop };
+  return { left: fits(left, box.width, screen.width) ? left : alignedLeft, top: besideTop };
 }
 
 /**
@@ -71,15 +74,27 @@ export function useSlotPopover(onLeave?: () => void) {
     slotRef.current?.querySelector<HTMLElement>("[popover]")?.focus({ preventScroll: true });
     wantsFocus.current = true;
   };
-  const close = () => {
+  /** Closes the box without `onLeave`. */
+  const dismiss = () => {
     focusSlot();
-    leave();
+    setOpen(false);
+  };
+  const close = () => {
+    dismiss();
+    onLeave?.();
   };
   const slotProps = {
     ref: slotRef,
     class: "oide-blk-slot",
     // Editing a value neither selects the block nor moves the insertion mark.
     onClick: (event: MouseEvent) => event.stopPropagation(),
+    // Tapping a button leaves the focus where it is, and with it the caret in the field. Safari
+    // would take the focus away from the whole slot, which closes the box before the tap counts.
+    onMouseDown: (event: MouseEvent) => {
+      if (!(event.target as Element).matches("input")) {
+        event.preventDefault();
+      }
+    },
     onFocusOut: (event: FocusEvent) => {
       if (slotRef.current?.contains(event.relatedTarget as Node | null) !== true) {
         leave();
@@ -93,7 +108,7 @@ export function useSlotPopover(onLeave?: () => void) {
       }
     },
   };
-  return { isOpen, open: () => setOpen(true), close, leave, focusSlot, slotRef, slotProps };
+  return { isOpen, open: () => setOpen(true), close, dismiss, leave, focusSlot, slotRef, slotProps };
 }
 
 export interface SlotPopoverProps {
@@ -152,8 +167,6 @@ export function SlotPopover({ labelDe, slotRef, onLeave, children }: SlotPopover
       role="dialog"
       aria-label={labelDe}
       tabIndex={-1}
-      // Tapping a key leaves the focus, and with it the caret, in the field.
-      onMouseDown={(event) => event.preventDefault()}
     >
       {children}
     </div>

@@ -6,6 +6,7 @@ import {
   formatExprDe,
   formatNumberDe,
   parseNumberDe,
+  stepNumber,
   type BlockPart,
 } from "./block-registry.js";
 import { getTypeHintDe, inferExprType } from "./expr-types.js";
@@ -42,10 +43,12 @@ function ExprText({
 
 /**
  * Remembers an expression this editor cannot build (variables, calculations, comparisons) while a
- * simple value takes its place, so that a wrong tap loses nothing.
+ * simple value takes its place, so that a wrong tap loses nothing. A value of the wrong kind is
+ * not offered again.
  */
 function useReplaceableExpr(
   expr: ExprNode,
+  isRightKind: boolean,
   isSimple: (expr: ExprNode) => boolean,
   onChange: (expr: ExprNode) => void,
 ) {
@@ -53,7 +56,7 @@ function useReplaceableExpr(
   return {
     replace: (next: ExprNode) => {
       if (!isSimple(expr) && isSimple(next)) {
-        setReplaced(expr);
+        setReplaced(isRightKind ? expr : null);
       }
       onChange(next);
     },
@@ -139,7 +142,12 @@ function NumberSlot({ slot, hintId, onChange }: EditableSlotProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   /** An empty draft over an expression asks for a number; the expression stays until there is one. */
   const [draft, setDraft] = useState<string | null>(null);
-  const { replace, restorable } = useReplaceableExpr(expr, isNumberLiteral, onChange);
+  const { replace, restorable } = useReplaceableExpr(
+    expr,
+    hintId === undefined,
+    isNumberLiteral,
+    onChange,
+  );
   const value = expr.kind === "number" ? expr.value : null;
 
   const change = (next: number) => {
@@ -168,8 +176,7 @@ function NumberSlot({ slot, hintId, onChange }: EditableSlotProps) {
   };
   const step = (delta: 1 | -1) => {
     const current = (draft === null ? null : parseNumberDe(draft)) ?? value ?? 0;
-    // Without binary leftovers: 1,1 − 1 is 0,1 and not 0,10000000000000009.
-    const next = Number((current + delta).toPrecision(12));
+    const next = stepNumber(current, delta);
     setNumber(min === undefined ? next : Math.max(min, next));
   };
 
@@ -266,7 +273,8 @@ function NumberSlot({ slot, hintId, onChange }: EditableSlotProps) {
               <RestoreButton
                 expr={restorable}
                 onRestore={(previous) => {
-                  popover.close();
+                  setDraft(null);
+                  popover.dismiss();
                   onChange(previous);
                 }}
               />
@@ -344,6 +352,7 @@ function ConditionSlot({
   const current = findCondition(question);
   const { replace, restorable } = useReplaceableExpr(
     expr,
+    hintId === undefined,
     (candidate) => findCondition(splitNegation(candidate).question) >= 0,
     onChange,
   );
@@ -370,6 +379,7 @@ function ConditionSlot({
             type="button"
             class="oide-btn oide-blk-popover-wide"
             aria-pressed={isNegated}
+            disabled={hintId !== undefined}
             onClick={() => onChange(isNegated ? question : negate(expr))}
           >
             nicht

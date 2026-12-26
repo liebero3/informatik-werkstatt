@@ -8,6 +8,7 @@ import {
   getFiberTextDe,
   formatNumberDe,
   parseNumberDe,
+  stepNumber,
 } from "./block-registry.js";
 import { getBlocksPreset } from "./examples.js";
 import { getPaletteItems } from "./palette-items.js";
@@ -106,6 +107,14 @@ describe("block registry", () => {
     for (const raw of ["", " ", "-", ",", "-,", "1,2,3", "1-", "--1", "laenge", "1e3", "0x10", "9".repeat(400)]) {
       expect(parseNumberDe(raw), raw).toBeNull();
     }
+  });
+
+  it("steps numbers without binary leftovers", () => {
+    expect(stepNumber(1.1, -1)).toBe(0.1);
+    expect(stepNumber(1.001, -1)).toBe(0.001);
+    expect(stepNumber(0.7, -1)).toBe(-0.3);
+    expect(stepNumber(-72.5, 1)).toBe(-71.5);
+    expect(stepNumber(1234567890123, 1)).toBe(1234567890124);
   });
 
   it("explains insertion points in words", () => {
