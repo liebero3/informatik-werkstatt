@@ -151,4 +151,42 @@ describe("gradeSqlEquivalence", () => {
     });
     expect(intVsTextReport.passed).toBe(false);
   });
+
+  it("compares columns of the same name by position", () => {
+    const datasets: readonly SqlDatasetSpec[] = [
+      {
+        name: "join",
+        seedSql: `
+          CREATE TABLE a (id INTEGER PRIMARY KEY);
+          CREATE TABLE b (id INTEGER PRIMARY KEY, a_id INTEGER NOT NULL);
+          INSERT INTO a VALUES (1), (2);
+          INSERT INTO b VALUES (10, 1), (20, 2);
+        `,
+      },
+    ];
+    const referenceSql = "SELECT a.id, b.id FROM a JOIN b ON b.a_id = a.id;";
+    const grade = (studentSql: string) =>
+      gradeSqlEquivalence({ referenceSql, studentSql, datasets });
+
+    expect(grade("SELECT x.id, y.id FROM b y, a x WHERE x.id = y.a_id;").passed).toBe(true);
+
+    const wrong = grade("SELECT b.id, b.id FROM a JOIN b ON b.a_id = a.id;");
+    expect(wrong.passed).toBe(false);
+    expect(wrong.datasets[0]!.diff?.sampleMissingRows?.[0]).toEqual({ "a.id": 1, "b.id": 10 });
+    expect(wrong.datasets[0]!.diff?.sampleExtraRows?.[0]).toEqual({
+      "b.id (1)": 10,
+      "b.id (2)": 10,
+    });
+  });
+
+  it("grades integers beyond 2^53 exactly", () => {
+    const grade = (studentSql: string) =>
+      gradeSqlEquivalence({
+        referenceSql: "SELECT 9007199254740993 AS n;",
+        studentSql,
+        datasets: [{ name: "big", seedSql: "" }],
+      });
+    expect(grade("SELECT 9007199254740993 AS n;").passed).toBe(true);
+    expect(grade("SELECT 9007199254740992 AS n;").passed).toBe(false);
+  });
 });

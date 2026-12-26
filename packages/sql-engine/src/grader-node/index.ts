@@ -13,4 +13,5 @@ export type {
   SqlExecutePayload,
   SqlExecuteQueryResult,
   SqlExecuteRequest,
+  SqlResultTable,
 } from "./execute-worker-entry.js";

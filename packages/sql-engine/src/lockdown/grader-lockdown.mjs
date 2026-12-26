@@ -40,6 +40,9 @@ const numberIsFinite = Number.isFinite;
 const mathFloor = Math.floor;
 const mathMin = Math.min;
 const mathMax = Math.max;
+const NumberCtor = Number;
+const MIN_SAFE_INTEGER = Number.MIN_SAFE_INTEGER;
+const MAX_SAFE_INTEGER = Number.MAX_SAFE_INTEGER;
 const ErrorCtor = Error;
 
 const SEALED_MEMORY_DB_SYMBOL = Symbol.for("oide.sealedMemoryDb");
@@ -118,10 +121,29 @@ function clampInt(value, fallback, min, max) {
   return mathMin(max, mathMax(min, mathFloor(value)));
 }
 
+function narrowSafeInteger(value) {
+  return typeof value === "bigint" && value >= MIN_SAFE_INTEGER && value <= MAX_SAFE_INTEGER
+    ? NumberCtor(value)
+    : value;
+}
+
+// Rows are arrays in column order, because a record would drop columns of the same name.
+// Integers beyond the safe number range are returned as bigint. Keep in sync with sealed-memory-db.ts.
 function wrapStatement(stmt) {
+  stmt.setReturnArrays(true);
+  stmt.setReadBigInts(true);
+
   const facade = objectCreate(null);
-  facade.all = (...params) => stmt.all(...params);
-  facade.get = (...params) => stmt.get(...params);
+  facade.all = (...params) => {
+    const rows = [];
+    for (const cells of stmt.iterate(...params)) {
+      for (let i = 0; i < cells.length; i += 1) {
+        cells[i] = narrowSafeInteger(cells[i]);
+      }
+      rows[rows.length] = cells;
+    }
+    return rows;
+  };
   facade.run = (...params) => {
     const res = stmt.run(...params);
     return objectFreeze(

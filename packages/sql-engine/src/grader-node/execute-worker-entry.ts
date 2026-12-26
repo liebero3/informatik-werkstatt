@@ -1,8 +1,24 @@
 import type { DiagnosticItem } from "@oide/contracts";
-import { openSealedMemoryDb, createSealedQueryExecutor } from "../lockdown/sealed-memory-db.js";
+import { toSqlRow } from "../lockdown/result-table.js";
+import {
+  createSealedQueryExecutor,
+  openSealedMemoryDb,
+  readQueryTable,
+} from "../lockdown/sealed-memory-db.js";
 import { checkSqlProfile, type SqlProfile } from "../profile/abitur-nrw.js";
-import { splitSqlStatements, tokenizeSql } from "../profile/sql-splitter.js";
-import { introspectErSchema, type ErSchemaModel, type SqlRow } from "../schema/introspect.js";
+import {
+  offsetToLineCol,
+  splitSqlStatements,
+  tokenizeSql,
+  type SqlStatementSpan,
+  type SqlToken,
+} from "../profile/sql-splitter.js";
+import {
+  introspectErSchema,
+  type ErSchemaModel,
+  type SqlQueryTable,
+  type SqlRow,
+} from "../schema/introspect.js";
 import { stepSelectQuery, type QueryStepSnapshot } from "../stepper/query-stepper.js";
 
 export interface SqlExecuteRequest {
@@ -14,13 +30,31 @@ export interface SqlExecuteRequest {
   readonly includeSchema?: boolean;
 }
 
+export interface SqlResultTable {
+  /** Line of the query in the submitted SQL text (1-based). */
+  readonly line: number;
+  readonly columns: readonly string[];
+  /** Missing if this is the last query and its rows are already in the `rows` of the result. */
+  readonly rows?: readonly SqlRow[];
+  readonly rowCount: number;
+  readonly truncated: boolean;
+}
+
+/** `columns`, `rows`, `rowCount` and `truncated` describe the last query of the script. */
 export interface SqlExecuteQueryResult {
   readonly columns: readonly string[];
   readonly rows: readonly SqlRow[];
   readonly rowCount: number;
   readonly truncated: boolean;
+  /** Rows changed by the whole script, without rolled back changes. */
   readonly changes?: number;
+  /** Whether a statement that can change rows ran. Set together with `changes`. */
+  readonly dml?: boolean;
   readonly error?: string;
+  /** Line of the failed statement (1-based), only set for scripts with several statements. */
+  readonly errorLine?: number;
+  /** Results of all queries in script order, set for several queries or if a later statement failed. */
+  readonly tables?: readonly SqlResultTable[];
 }
 
 export interface SqlExecutePayload {
@@ -57,13 +91,29 @@ function clampRows(value: unknown, fallback: number): number {
   return Math.min(500, Math.max(1, Math.floor(value)));
 }
 
-function getLeadingKeyword(sql: string): string | null {
-  const { tokens } = tokenizeSql(sql);
-  const first = tokens[0];
-  if (first?.kind === "word") {
-    return first.upper;
-  }
-  return null;
+const DML_KEYWORDS: ReadonlySet<string> = new Set(["INSERT", "UPDATE", "DELETE", "REPLACE", "WITH"]);
+
+/** Line of the first token, so comments above a statement do not count. */
+function getStatementLine(span: SqlStatementSpan, tokens: readonly SqlToken[]): number {
+  return span.startLine + offsetToLineCol(span.sql, tokens[0]?.startOffset ?? 0).line - 1;
+}
+
+/**
+ * Splits the row limit between all results of a script. Small results stay complete and leave
+ * their unused share to the larger ones.
+ */
+function shareRowLimit(rowCounts: readonly number[], maxRows: number): number[] {
+  const shares = rowCounts.map(() => 0);
+  let remaining = maxRows;
+  rowCounts
+    .map((count, idx) => ({ count, idx }))
+    .sort((a, b) => a.count - b.count)
+    .forEach(({ count, idx }, position) => {
+      const share = Math.min(count, Math.floor(remaining / (rowCounts.length - position)));
+      shares[idx] = share;
+      remaining -= share;
+    });
+  return shares;
 }
 
 function executeRequest(request: SqlExecuteRequest): SqlExecutePayload {
@@ -120,67 +170,82 @@ function executeRequest(request: SqlExecuteRequest): SqlExecutePayload {
       };
     }
 
-    let lastColumns: string[] = [];
-    let lastRows: SqlRow[] = [];
-    let lastRowCount = 0;
-    let lastTruncated = false;
+    const queries: { line: number; table: SqlQueryTable; rowCount: number }[] = [];
     let totalChanges = 0;
-    let hasDmlChanges = false;
+    let changesAtBegin = 0;
+    let hasNonQuery = false;
+    let hasDml = false;
     let schemaDirty = false;
+    let failure: { readonly error: string; readonly errorLine?: number } | null = null;
 
     for (const stmtPart of statements) {
-      const leading = getLeadingKeyword(stmtPart.sql);
-      if (leading === "VACUUM") {
-        return {
-          profileDiagnostics,
-          schema,
-          steps: [],
-          result: {
-            columns: [],
-            rows: [],
-            rowCount: 0,
-            truncated: false,
-            error: "VACUUM ist in der isolierten Ausführungsumgebung nicht erlaubt.",
-          },
-        };
-      }
+      const { tokens } = tokenizeSql(stmtPart.sql);
+      const leading = tokens[0]?.kind === "word" ? tokens[0].upper : null;
+      const line = getStatementLine(stmtPart, tokens);
 
       try {
+        if (leading === "VACUUM") {
+          throw new Error("VACUUM ist in der isolierten Ausführungsumgebung nicht erlaubt.");
+        }
         const prepared = db.prepare(stmtPart.sql);
-        const colMeta = prepared.columns();
-        if (colMeta.length > 0) {
-          const allRows = prepared.all();
-          lastColumns = colMeta.map((c) => c.name);
-          lastRowCount = allRows.length;
-          lastTruncated = allRows.length > maxRows;
-          lastRows = lastTruncated ? allRows.slice(0, maxRows) : allRows;
+        if (prepared.columns().length > 0) {
+          const table = readQueryTable(prepared);
+          queries.push({
+            line,
+            table: { ...table, rows: table.rows.slice(0, maxRows) },
+            rowCount: table.rows.length,
+          });
         } else {
           const runRes = prepared.run();
-          totalChanges += Number(runRes.changes);
-          hasDmlChanges = true;
-          if (leading === "CREATE" || leading === "ALTER" || leading === "DROP") {
+          hasNonQuery = true;
+          // SQLite keeps the change counter of the last DML statement during all other statements.
+          if (leading !== null && DML_KEYWORDS.has(leading)) {
+            hasDml = true;
+            totalChanges += Number(runRes.changes);
+          } else if (leading === "BEGIN") {
+            changesAtBegin = totalChanges;
+          } else if (leading === "ROLLBACK" && !tokens.some((token) => token.upper === "TO")) {
+            totalChanges = changesAtBegin;
+          } else if (leading === "CREATE" || leading === "ALTER" || leading === "DROP") {
             schemaDirty = true;
           }
         }
       } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err);
-        return {
-          profileDiagnostics,
-          schema,
-          steps: [],
-          result: {
-            columns: [],
-            rows: [],
-            rowCount: 0,
-            truncated: false,
-            error: message,
-          },
+        failure = {
+          error: err instanceof Error ? err.message : String(err),
+          ...(statements.length > 1 ? { errorLine: line } : {}),
         };
+        break;
       }
     }
 
+    const shares = shareRowLimit(queries.map((query) => query.rowCount), maxRows);
+    const tables = queries.map(({ line, table, rowCount }, idx) => ({
+      line,
+      columns: table.columns,
+      rows: table.rows.slice(0, shares[idx]).map((cells) => toSqlRow(table.columns, cells)),
+      rowCount,
+      truncated: rowCount > shares[idx]!,
+    }));
+
     if (schemaDirty && includeSchema) {
       schema = introspectErSchema(executor);
+    }
+
+    if (failure !== null) {
+      return {
+        profileDiagnostics,
+        schema,
+        steps,
+        result: {
+          columns: [],
+          rows: [],
+          rowCount: 0,
+          truncated: false,
+          ...failure,
+          ...(tables.length > 0 ? { tables } : {}),
+        },
+      };
     }
 
     if (includeSteps && statements.length === 1) {
@@ -191,16 +256,24 @@ function executeRequest(request: SqlExecuteRequest): SqlExecutePayload {
       }
     }
 
+    const last = tables.at(-1);
     return {
       profileDiagnostics,
       schema,
       steps,
       result: {
-        columns: lastColumns,
-        rows: lastRows,
-        rowCount: lastRowCount,
-        truncated: lastTruncated,
-        ...(hasDmlChanges ? { changes: totalChanges } : {}),
+        columns: last?.columns ?? [],
+        rows: last?.rows ?? [],
+        rowCount: last?.rowCount ?? 0,
+        truncated: last?.truncated ?? false,
+        ...(hasNonQuery ? { changes: totalChanges, dml: hasDml } : {}),
+        ...(tables.length > 1
+          ? {
+              tables: tables.map(({ rows, ...table }, idx) =>
+                idx < tables.length - 1 ? { ...table, rows } : table,
+              ),
+            }
+          : {}),
       },
     };
   } finally {

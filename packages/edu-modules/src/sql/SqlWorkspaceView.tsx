@@ -45,6 +45,16 @@ import {
   type SqlCellDisplay,
 } from "./sql-result-helpers.js";
 
+export interface SqlResponseTable {
+  /** Line of the query in the executed SQL text (1-based). */
+  readonly line: number;
+  readonly columns: readonly string[];
+  /** Missing if this is the last query and its rows are already in the `rows` of the result. */
+  readonly rows?: readonly SqlRow[];
+  readonly rowCount: number;
+  readonly truncated: boolean;
+}
+
 export interface SqlExecuteResponse {
   readonly ok: boolean;
   readonly errorCode?: string;
@@ -58,7 +68,13 @@ export interface SqlExecuteResponse {
     readonly rowCount: number;
     readonly truncated: boolean;
     readonly changes?: number;
+    /** `false` if only statements without row changes ran, such as `CREATE TABLE`. */
+    readonly dml?: boolean;
     readonly error?: string;
+    /** Line of the failed statement in a script with several statements. */
+    readonly errorLine?: number;
+    /** Results of all queries of a script; missing if there is only the one in `rows`. */
+    readonly tables?: readonly SqlResponseTable[];
   };
 }
 
@@ -185,6 +201,7 @@ export function resolveSqlResultNotice(input: {
   readonly columnsCount: number;
   readonly rowsCount: number;
   readonly changes: number | undefined;
+  readonly dml?: boolean | undefined;
   readonly hasError: boolean;
   readonly examMode: boolean;
 }): SqlResultNotice | null {
@@ -210,7 +227,10 @@ export function resolveSqlResultNotice(input: {
   if (input.columnsCount === 0 && input.changes !== undefined) {
     return {
       kind: "dml_ok",
-      message: `Anweisung erfolgreich ausgeführt (${input.changes} ${input.changes === 1 ? "Zeile" : "Zeilen"} geändert).`,
+      message:
+        input.dml === false
+          ? "Anweisung erfolgreich ausgeführt."
+          : `Anweisung erfolgreich ausgeführt (${input.changes} ${input.changes === 1 ? "Zeile" : "Zeilen"} geändert).`,
     };
   }
   return null;
@@ -1552,6 +1572,7 @@ export function SqlWorkspaceView({
             columnsCount: response.result.columns.length,
             rowsCount: response.result.rows.length,
             changes: response.result.changes,
+            dml: response.result.dml,
             hasError: response.result.error !== undefined,
             examMode,
           })
@@ -1565,6 +1586,8 @@ export function SqlWorkspaceView({
     executionError !== null
       ? executionError.titleDe
       : response?.result.error ?? null;
+
+  const tables = response?.result.tables;
 
   const renderResultTab = useCallback(
     () => (
@@ -1624,6 +1647,9 @@ export function SqlWorkspaceView({
 
         {response?.result.error !== undefined ? (
           <div role="alert" class="oide-card oide-card--error oide-code">
+            {response.result.errorLine !== undefined
+              ? `Anweisung ab Zeile ${response.result.errorLine}: `
+              : ""}
             {response.result.error}
           </div>
         ) : null}
@@ -1632,6 +1658,35 @@ export function SqlWorkspaceView({
           <p class="oide-empty-state" style={{ margin: 0, padding: 0 }}>
             Klicke auf „Ausführen“, um deine SQL-Abfrage isoliert gegen die Schuldatenbank (Instahub) auszuführen.
           </p>
+        ) : tables !== undefined ? (
+          tables.map((table, idx) => {
+            const heading = `Abfrage ${idx + 1} (Zeile ${table.line})`;
+            // Pinning a run compares the last result, so only that one offers the button.
+            const canPin =
+              idx === tables.length - 1 && currentComparableResult !== null && executionError === null;
+            return (
+              <section key={idx} aria-label={heading} class="oide-stack" style={{ padding: 0 }}>
+                <strong style={{ fontSize: "13px" }}>{heading}</strong>
+                <SqlResultView
+                  columns={table.columns}
+                  rows={table.rows ?? response?.result.rows ?? []}
+                  rowCount={table.rowCount}
+                  truncated={table.truncated}
+                  sqlNotice={resolveSqlResultNotice({
+                    columnsCount: table.columns.length,
+                    rowsCount: table.rowCount,
+                    changes: undefined,
+                    hasError: false,
+                    examMode,
+                  })}
+                  stepsCount={0}
+                  {...(canPin
+                    ? { onPinRun: handlePinCurrentRun, pinnedCount: pinnedRuns.length }
+                    : {})}
+                />
+              </section>
+            );
+          })
         ) : response !== null && response.result.columns.length > 0 ? (
           <SqlResultView
             columns={response.result.columns}
@@ -1676,6 +1731,7 @@ export function SqlWorkspaceView({
       currentErrorMessage,
       currentHasError,
       effectiveIsGuest,
+      examMode,
       executionError,
       getCurrentSql,
       handleClearPinnedRuns,
@@ -1689,6 +1745,7 @@ export function SqlWorkspaceView({
       selectedPinnedRun,
       sqlNotice,
       steps.length,
+      tables,
     ],
   );
 
@@ -1817,7 +1874,7 @@ export function SqlWorkspaceView({
             >
               Ergebnis
               {response !== null && response.result.error === undefined
-                ? ` (${response.result.rowCount})`
+                ? ` (${tables?.reduce((sum, table) => sum + table.rowCount, 0) ?? response.result.rowCount})`
                 : response?.result.error !== undefined || executionError !== null
                   ? " (!)"
                   : ""}
