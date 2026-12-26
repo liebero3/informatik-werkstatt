@@ -220,6 +220,17 @@ export function describeDeletion(detail: AssignmentDetail): string {
   return `Aufgabe „${detail.title}“ endgültig löschen?${drafts}`;
 }
 
+/** Request size the backend accepts (Fastify's default `bodyLimit`). */
+const MAX_REQUEST_BYTES = 1_048_576;
+
+/**
+ * Whether the backend would refuse a request because of its size. It hangs up while the upload is
+ * still running, which browsers may report as a network error instead of the status 413.
+ */
+export function isRequestTooLarge(body: string): boolean {
+  return new TextEncoder().encode(body).byteLength > MAX_REQUEST_BYTES;
+}
+
 /**
  * German explanation of a rejected request. Only the assignment rules answer in German; messages
  * of the web server itself (expired session, size limit, validation) are English.

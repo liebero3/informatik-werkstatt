@@ -15,6 +15,7 @@ import {
   describeLoadProblem,
   describeRequestProblem,
   DISCARD_CHANGES_QUESTION,
+  isRequestTooLarge,
   rebaseAssignmentForm,
   validateAssignmentChanges,
   type AssignmentForm,
@@ -148,9 +149,13 @@ export function AssignmentEditor({
 
   /** Runs one request; returns the response only when the server accepted it. */
   const send = async (path: string, init: RequestInit): Promise<Response | null> => {
+    setLatest(null);
+    if (typeof init.body === "string" && isRequestTooLarge(init.body)) {
+      setProblem(toProblem(413, null));
+      return null;
+    }
     setBusy(true);
     setProblem(null);
-    setLatest(null);
     try {
       const res = await apiFetch(path, init);
       if (!res.ok) {

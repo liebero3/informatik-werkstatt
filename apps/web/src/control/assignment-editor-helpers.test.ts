@@ -8,6 +8,7 @@ import {
   describeExamEnd,
   describeLoadProblem,
   describeRequestProblem,
+  isRequestTooLarge,
   getAssignmentOptionLabel,
   rebaseAssignmentForm,
   sortArchivedLast,
@@ -188,6 +189,12 @@ describe("Assignment editor helpers (#181)", () => {
     expect(
       describeRequestProblem(409, { code: "assignment_has_work", message: "Geht nicht." }),
     ).toBe("Geht nicht.");
+  });
+
+  it("measures the size of a request in bytes, as the backend does", () => {
+    expect(isRequestTooLarge("a".repeat(1_048_576))).toBe(false);
+    expect(isRequestTooLarge("a".repeat(1_048_577))).toBe(true);
+    expect(isRequestTooLarge("ä".repeat(524_289))).toBe(true);
   });
 
   it("mentions plenum drafts before deleting", () => {

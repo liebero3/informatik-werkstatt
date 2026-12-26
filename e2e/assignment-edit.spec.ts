@@ -384,8 +384,17 @@ test.describe("Teacher edits course assignments (#181)", () => {
     await editor.getByRole("button", { name: "Datei hinzufügen" }).click();
     await editor.getByLabel("Name der Startdatei 1").fill("werte.csv");
     await editor.getByLabel("Inhalt der Startdatei 1").fill(`${"1;".repeat(5000)}\n`.repeat(110));
+    // The server hangs up while such an upload is still running, so browsers may only report a
+    // network error. It must not be sent in the first place.
+    let sentRequests = 0;
+    page.on("request", (request) => {
+      if (request.method() === "PATCH") {
+        sentRequests += 1;
+      }
+    });
     await editor.getByRole("button", { name: "Speichern" }).click();
     await expect(editor.getByRole("alert")).toContainText("zusammen zu groß");
+    expect(sentRequests).toBe(0);
     await editor.getByRole("button", { name: /Startdatei .* entfernen/ }).click();
 
     await editor.getByLabel("Auftrag").fill("Bleibt stehen");
