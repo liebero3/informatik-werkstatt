@@ -16,6 +16,7 @@ public protocol OideWebViewBridgeDelegate: AnyObject {
 /// - Fail-closed origin check before every `evaluateJavaScript` dispatch
 /// - Deterministic `UIKeyCommand` responder chain (`⌘S`, `⌘Enter`, `⌘/`, `⌘1`, `⌘2`, `Tab`, etc.)
 /// - Structured `URLComponents` `WKNavigationDelegate` allowlist (immune to prefix/userinfo/traversal bypasses)
+/// - JavaScript dialogs, new-window links, downloads (both blocked during exams), and a retry screen
 @MainActor
 public final class OideWebView: WKWebView {
     public static let scriptMessageHandlerName = "oideNativeV1"
@@ -24,12 +25,35 @@ public final class OideWebView: WKWebView {
     private let configStore: ManagedConfigStore
     private let enableNativeBridge: Bool
     private var navigationAllowlistPrefixes: [String] = []
-    private var editorContext = NativeEditorContext(
+    /// Valid until a page reports its own context; pages without an editor never do.
+    private static let initialEditorContext = NativeEditorContext(
         moduleKind: .java,
         readOnly: true,
         inExam: false
     )
+    private var editorContext = OideWebView.initialEditorContext
     private var messageProxy: WeakScriptMessageProxy?
+
+    /// Set by `DualExamContainerVC` for the duration of a native exam.
+    public var isExamActive = false
+    /// `true` while the caret is in the code editor; only then does the app claim Tab.
+    private var isCodeEditorFocused = false
+    /// Answers the visible JavaScript dialog with "cancel" if it goes away without a tap.
+    private var cancelPendingPanel: (() -> Void)?
+    private var loadFailureView: UIView?
+    private var hasCommittedPage = false
+    private var lastMainFrameUrl: URL?
+    private var lastProcessTermination: ContinuousClock.Instant?
+    private var needsReloadAfterTermination = false
+    /// Called once after the next page has replaced the current one.
+    fileprivate var onNextCommit: (() -> Void)?
+    private var activeDownloads: [ObjectIdentifier: (download: WKDownload, file: URL)] = [:]
+    private var unreportedDownloads: [DownloadResult] = []
+
+    /// New windows and downloads are blocked in native exams and in exams of the web workbench.
+    private var isExamRestricted: Bool {
+        isExamActive || editorContext.inExam
+    }
 
     public init(
         configStore: ManagedConfigStore,
@@ -67,8 +91,15 @@ public final class OideWebView: WKWebView {
         }
 
         navigationDelegate = self
+        uiDelegate = self
         allowsBackForwardNavigationGestures = false
         scrollView.contentInsetAdjustmentBehavior = .never
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(reloadTerminatedPageIfVisible),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
     }
 
     @available(*, unavailable)
@@ -85,6 +116,21 @@ public final class OideWebView: WKWebView {
             )
         }
         messageProxy = nil
+        answerPendingPanelWithCancel()
+        for entry in activeDownloads.values {
+            entry.download.cancel(nil)
+        }
+        activeDownloads.removeAll()
+        unreportedDownloads.removeAll()
+        needsReloadAfterTermination = false
+    }
+
+    public override func didMoveToWindow() {
+        super.didMoveToWindow()
+        // A dialog dismissed together with its screen never runs its button handlers, but
+        // WebKit requires an answer for every dialog.
+        answerPendingPanelWithCancel()
+        reloadTerminatedPageIfVisible()
     }
 
     /// Sets an explicit exam URL allowlist (overrides general managed host suffixes while active).
@@ -180,6 +226,9 @@ public final class OideWebView: WKWebView {
         if isEditableCodeEditor {
             definitions.append(("/", .command, "Kommentar umschalten", "toggleComment"))
             definitions.append(("7", [.command, .shift], "Kommentar umschalten (QWERTZ)", "toggleComment"))
+        }
+        // Everywhere else Tab has to stay available for keyboard navigation.
+        if isEditableCodeEditor && isCodeEditorFocused {
             definitions.append(("\t", [], "Einrücken", "indent"))
             definitions.append(("\t", .shift, "Ausrücken", "outdent"))
         }
@@ -235,6 +284,13 @@ public final class OideWebView: WKWebView {
 
         guard let requestUrl = message.frameInfo.request.url,
               configStore.current.isTrustedIdeOrigin(requestUrl) else {
+            return
+        }
+
+        // Shell-internal message of the bootstrap script (not part of the bridge contract).
+        if let body = message.body as? [String: Any],
+           let focused = body["editorFocused"] as? Bool {
+            isCodeEditorFocused = focused
             return
         }
 
@@ -346,6 +402,7 @@ public final class OideWebView: WKWebView {
           var saveAckListeners = [];
           var examEventListeners = [];
           var dirtyCollector = null;
+          var editorContext = null;
 
           function post(payload) {
             window.webkit.messageHandlers[handlerName].postMessage(JSON.stringify(payload));
@@ -412,7 +469,10 @@ public final class OideWebView: WKWebView {
             scanQrLogin: function() { return invoke("scanQrLogin"); },
             wipeSharedDevice: function() { return invoke("wipeSharedDevice"); },
             setAuthToken: function(token) { post(token ? { type: "setAuthToken", token: String(token) } : { type: "setAuthToken" }); },
-            setEditorContext: function(context) { post({ type: "setEditorContext", context: context }); },
+            setEditorContext: function(context) {
+              editorContext = context;
+              post({ type: "setEditorContext", context: context });
+            },
             onCommand: function(handler) { return subscribe(commandListeners, handler); },
             onInsertText: function(handler) { return subscribe(insertTextListeners, handler); },
             registerDirtyCollector: function(collector) { dirtyCollector = collector; },
@@ -430,6 +490,42 @@ public final class OideWebView: WKWebView {
             writable: false,
             configurable: false,
             enumerable: true
+          });
+
+          // Tell the shell whether the caret is in the code editor. The web editor lets Tab
+          // leave the editor for two seconds after Escape, so Tab is released for that time.
+          var reportedFocus = false;
+          var tabReleasedUntil = 0;
+
+          function reportEditorFocus() {
+            var active = document.activeElement;
+            var focused = !!active
+              && active.closest(".cm-content") !== null
+              && Date.now() >= tabReleasedUntil;
+            if (focused === reportedFocus) { return; }
+            reportedFocus = focused;
+            window.webkit.messageHandlers[handlerName].postMessage({ editorFocused: focused });
+          }
+
+          document.addEventListener("focusin", reportEditorFocus, true);
+          document.addEventListener("focusout", reportEditorFocus, true);
+          document.addEventListener("keydown", function(event) {
+            if (event.key === "Escape") {
+              tabReleasedUntil = Date.now() + 2000;
+              setTimeout(reportEditorFocus, 2000);
+            } else if (["Tab", "Shift", "Control", "Alt", "Meta"].indexOf(event.key) < 0) {
+              tabReleasedUntil = 0;
+            }
+            reportEditorFocus();
+          }, true);
+          // The shell forgets both reports when a page appears. A page restored from the page
+          // cache does not run its start code again.
+          window.addEventListener("pageshow", function(event) {
+            if (event.persisted && editorContext) {
+              post({ type: "setEditorContext", context: editorContext });
+            }
+            reportedFocus = false;
+            reportEditorFocus();
           });
         })();
         """
@@ -453,17 +549,556 @@ extension OideWebView: WKNavigationDelegate {
             return
         }
 
-        // During an active exam, enforce the structured URL allowlist.
-        if !navigationAllowlistPrefixes.isEmpty {
-            let allowInsecure = configStore.current.allowInsecureLocalHttp
-            let permitted = navigationAllowlistPrefixes.contains { prefix in
-                Self.isUrl(url, matchingAllowedPrefix: prefix, allowInsecureLocalHttp: allowInsecure)
-            }
-            decisionHandler(permitted ? .allow : .cancel)
+        let isMainFrame = navigationAction.targetFrame?.isMainFrame == true
+
+        // The web preview renders in an inner srcdoc frame, which has no host to check.
+        if navigationAction.targetFrame != nil, !isMainFrame, Self.isSrcdocUrl(url) {
+            decisionHandler(.allow)
             return
         }
 
-        decisionHandler(configStore.current.isAllowedNavigationUrl(url) ? .allow : .cancel)
+        if navigationAction.shouldPerformDownload {
+            decideDownload(of: url, decisionHandler: decisionHandler)
+            return
+        }
+
+        // Links to a new window have no target frame; `createWebViewWith` decides about them.
+        if navigationAction.targetFrame == nil {
+            decisionHandler(isExamRestricted ? .cancel : .allow)
+            if isExamRestricted {
+                showBlockedAddressNotice(for: url)
+            }
+            return
+        }
+
+        let permitted: Bool
+        if navigationAllowlistPrefixes.isEmpty {
+            permitted = configStore.current.isAllowedNavigationUrl(url)
+        } else {
+            // During an active exam, enforce the structured URL allowlist.
+            let allowInsecure = configStore.current.allowInsecureLocalHttp
+            permitted = navigationAllowlistPrefixes.contains { prefix in
+                Self.isUrl(url, matchingAllowedPrefix: prefix, allowInsecureLocalHttp: allowInsecure)
+            }
+        }
+        if permitted && isMainFrame {
+            lastMainFrameUrl = url
+        }
+        decisionHandler(permitted ? .allow : .cancel)
+        if !permitted && isMainFrame {
+            showBlockedAddressNotice(for: url)
+        }
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse,
+        decisionHandler: @escaping @MainActor @Sendable (WKNavigationResponsePolicy) -> Void
+    ) {
+        if navigationResponse.isForMainFrame,
+           let http = navigationResponse.response as? HTTPURLResponse,
+           (502 ... 504).contains(http.statusCode) {
+            // The proxy answers, but the server behind it is down (often with an empty page).
+            decisionHandler(.cancel)
+            reportLoadFailure(
+                "Der Server antwortet gerade nicht (HTTP \(http.statusCode)). Versuche es gleich noch einmal.",
+                pageIsLost: false
+            )
+            return
+        }
+        if navigationResponse.canShowMIMEType {
+            decisionHandler(.allow)
+        } else {
+            let isDownload = navigationResponse.isForMainFrame && !isExamRestricted
+            decisionHandler(isDownload ? .download : .cancel)
+        }
+    }
+
+    public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        hasCommittedPage = true
+        needsReloadAfterTermination = false
+        isCodeEditorFocused = false
+        // Otherwise the exam restriction of the workbench would stick in the cockpit.
+        editorContext = Self.initialEditorContext
+        removeLoadFailureView()
+        let onCommit = onNextCommit
+        onNextCommit = nil
+        onCommit?()
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        didFailProvisionalNavigation navigation: WKNavigation!,
+        withError error: any Error
+    ) {
+        handleLoadError(error, pageIsLost: false)
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        didFail navigation: WKNavigation!,
+        withError error: any Error
+    ) {
+        handleLoadError(error, pageIsLost: true)
+    }
+
+    /// Implementing this method turns off WebKit's own reload, so the page is reloaded here:
+    /// automatically once, and by tapping if the process ends again shortly afterwards.
+    public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        lastMainFrameUrl = url ?? lastMainFrameUrl
+        hasCommittedPage = false
+        isCodeEditorFocused = false
+
+        let now = ContinuousClock.now
+        let isRepeated = lastProcessTermination.map { $0.duration(to: now) < .seconds(60) } ?? false
+        lastProcessTermination = now
+        if isRepeated {
+            reportLoadFailure(
+                "Das iPad hat die Seite mehrmals beendet, vermutlich weil der Speicher knapp ist.",
+                pageIsLost: true,
+                symbol: "exclamationmark.arrow.circlepath"
+            )
+        } else {
+            needsReloadAfterTermination = true
+            reloadTerminatedPageIfVisible()
+        }
+    }
+
+    /// Waits until the page is visible: iOS mostly ends the process while the app is in the
+    /// background, where a reload could not finish.
+    @objc private func reloadTerminatedPageIfVisible() {
+        guard needsReloadAfterTermination,
+              window != nil,
+              UIApplication.shared.applicationState != .background else {
+            return
+        }
+        needsReloadAfterTermination = false
+        if reload() == nil {
+            retryLoad()
+        }
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        navigationAction: WKNavigationAction,
+        didBecome download: WKDownload
+    ) {
+        download.delegate = self
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        navigationResponse: WKNavigationResponse,
+        didBecome download: WKDownload
+    ) {
+        download.delegate = self
+    }
+
+    private static func isSrcdocUrl(_ url: URL) -> Bool {
+        url.absoluteString == "about:srcdoc" || url.absoluteString.hasPrefix("about:srcdoc#")
+    }
+
+    private func showBlockedAddressNotice(for url: URL) {
+        let address = url.host ?? url.scheme ?? ""
+        showNotice(
+            title: "Adresse gesperrt",
+            message: isExamRestricted
+                ? "Diese Adresse ist während der Prüfung gesperrt: \(address)"
+                : "Diese Adresse ist in der App nicht freigegeben: \(address)"
+        )
+    }
+
+    // MARK: - Load Failures
+
+    private func handleLoadError(_ error: any Error, pageIsLost: Bool) {
+        // Cancelled loads (blocked address, download, newer navigation) are not outages.
+        let nsError = error as NSError
+        guard nsError.domain == NSURLErrorDomain, nsError.code != NSURLErrorCancelled else { return }
+        reportLoadFailure(
+            "Prüfe die WLAN-Verbindung und versuche es noch einmal.\n\(nsError.localizedDescription)",
+            pageIsLost: pageIsLost
+        )
+    }
+
+    /// Shows the retry screen when there is no page left to look at. A page that is still
+    /// there may hold unsaved work and stays visible.
+    private func reportLoadFailure(
+        _ message: String,
+        pageIsLost: Bool,
+        symbol: String = "wifi.exclamationmark"
+    ) {
+        let title = "Seite nicht verfügbar"
+        if hasCommittedPage && !pageIsLost {
+            let retry = UIAlertAction(title: "Erneut versuchen", style: .default) { [weak self] _ in
+                self?.retryLoad()
+            }
+            showNotice(title: title, message: message, extraAction: retry)
+            return
+        }
+        hasCommittedPage = false
+        removeLoadFailureView()
+
+        var button = UIButton.Configuration.filled()
+        button.title = "Erneut versuchen"
+        var content = UIContentUnavailableConfiguration.empty()
+        content.image = UIImage(systemName: symbol)
+        content.text = title
+        content.secondaryText = message
+        content.button = button
+        content.buttonProperties.primaryAction = UIAction { [weak self] _ in
+            self?.retryLoad()
+        }
+        let failureView = UIContentUnavailableView(configuration: content)
+        failureView.backgroundColor = .systemBackground
+        failureView.frame = bounds
+        failureView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(failureView)
+        loadFailureView = failureView
+    }
+
+    private func removeLoadFailureView() {
+        loadFailureView?.removeFromSuperview()
+        loadFailureView = nil
+    }
+
+    private func retryLoad() {
+        removeLoadFailureView()
+        load(URLRequest(url: lastMainFrameUrl ?? configStore.current.serverBaseUrl))
+    }
+}
+
+// MARK: - JavaScript Dialogs & New Windows
+
+/// Wraps a WebKit completion handler, which must be called exactly once.
+@MainActor
+private final class OneShotReply<Value> {
+    private var handler: (@MainActor (Value) -> Void)?
+
+    init(_ handler: @escaping @MainActor (Value) -> Void) {
+        self.handler = handler
+    }
+
+    func send(_ value: Value) {
+        let pending = handler
+        handler = nil
+        pending?(value)
+    }
+}
+
+extension OideWebView: WKUIDelegate {
+    public func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor @Sendable () -> Void
+    ) {
+        let reply = OneShotReply<Void> { _ in completionHandler() }
+        let alert = makePanel(message: message, frame: frame)
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in reply.send(()) })
+        presentPanel(alert, reply: reply, cancelValue: ())
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor @Sendable (Bool) -> Void
+    ) {
+        let reply = OneShotReply<Bool>(completionHandler)
+        let alert = makePanel(message: message, frame: frame)
+        alert.addAction(UIAlertAction(title: "Abbrechen", style: .cancel) { _ in reply.send(false) })
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in reply.send(true) })
+        presentPanel(alert, reply: reply, cancelValue: false)
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        runJavaScriptTextInputPanelWithPrompt prompt: String,
+        defaultText: String?,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor @Sendable (String?) -> Void
+    ) {
+        let reply = OneShotReply<String?>(completionHandler)
+        let alert = makePanel(message: prompt, frame: frame)
+        alert.addTextField { field in
+            field.text = defaultText
+        }
+        alert.addAction(UIAlertAction(title: "Abbrechen", style: .cancel) { _ in reply.send(nil) })
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak alert] _ in
+            reply.send(alert?.textFields?.first?.text ?? "")
+        })
+        presentPanel(alert, reply: reply, cancelValue: nil)
+    }
+
+    /// Always returns `nil`: the configuration WebKit passes in shares the bridge handler of
+    /// this WebView, so pages in new windows get their own WebView without the bridge.
+    public func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        guard let url = navigationAction.request.url,
+              let scheme = url.scheme?.lowercased(),
+              scheme != "about" else {
+            return nil
+        }
+        guard !isExamRestricted, scheme == "https" || scheme == "http" else {
+            showBlockedAddressNotice(for: url)
+            return nil
+        }
+        if configStore.current.isAllowedNavigationUrl(url) {
+            let sheet = LinkSheetViewController(
+                configStore: configStore,
+                dataStore: configuration.websiteDataStore,
+                request: navigationAction.request
+            )
+            let navigation = UINavigationController(rootViewController: sheet)
+            navigation.modalPresentationStyle = .fullScreen
+            freePresenter?.present(navigation, animated: true)
+        } else {
+            UIApplication.shared.open(url, options: [:]) { [weak self] opened in
+                if !opened {
+                    self?.showBlockedAddressNotice(for: url)
+                }
+            }
+        }
+        return nil
+    }
+
+    /// The view controller showing this WebView, unless it already presents something.
+    private var freePresenter: UIViewController? {
+        guard window != nil else { return nil }
+        var responder: UIResponder? = next
+        while let current = responder {
+            if let controller = current as? UIViewController {
+                return controller.presentedViewController == nil ? controller : nil
+            }
+            responder = current.next
+        }
+        return nil
+    }
+
+    private func showNotice(title: String, message: String, extraAction: UIAlertAction? = nil) {
+        let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: extraAction == nil ? .default : .cancel))
+        if let extraAction {
+            alert.addAction(extraAction)
+        }
+        freePresenter?.present(alert, animated: true)
+    }
+
+    private func makePanel(message: String, frame: WKFrameInfo) -> UIAlertController {
+        UIAlertController(
+            title: frame.securityOrigin.host,
+            message: message,
+            preferredStyle: .alert
+        )
+    }
+
+    private func presentPanel<Value>(
+        _ alert: UIAlertController,
+        reply: OneShotReply<Value>,
+        cancelValue: Value
+    ) {
+        guard let presenter = freePresenter else {
+            reply.send(cancelValue)
+            return
+        }
+        cancelPendingPanel = { reply.send(cancelValue) }
+        presenter.present(alert, animated: true)
+    }
+
+    private func answerPendingPanelWithCancel() {
+        let cancel = cancelPendingPanel
+        cancelPendingPanel = nil
+        cancel?()
+    }
+}
+
+// MARK: - Downloads
+
+private enum DownloadResult {
+    case finished(URL)
+    case failed
+}
+
+extension OideWebView: WKDownloadDelegate {
+    private func decideDownload(
+        of url: URL,
+        decisionHandler: @MainActor (WKNavigationActionPolicy) -> Void
+    ) {
+        if isExamRestricted {
+            decisionHandler(.cancel)
+            showDownloadBlockedNotice()
+        } else if url.scheme?.lowercased() == "blob" || configStore.current.isAllowedNavigationUrl(url) {
+            // Pages can only link to blob: addresses of their own origin.
+            decisionHandler(.download)
+        } else {
+            decisionHandler(.cancel)
+            showBlockedAddressNotice(for: url)
+        }
+    }
+
+    public func download(
+        _ download: WKDownload,
+        decideDestinationUsing response: URLResponse,
+        suggestedFilename: String,
+        completionHandler: @escaping @MainActor @Sendable (URL?) -> Void
+    ) {
+        // The destination must not exist yet, so every download gets its own folder. The
+        // shared-device wipe purges the temporary directory as well.
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("download-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        } catch {
+            completionHandler(nil)
+            reportDownload(.failed)
+            return
+        }
+        let lastComponent = (suggestedFilename as NSString).lastPathComponent
+        let fileName = ["", ".", "..", "/"].contains(lastComponent) ? "Download" : lastComponent
+        let file = directory.appendingPathComponent(fileName, isDirectory: false)
+        activeDownloads[ObjectIdentifier(download)] = (download: download, file: file)
+        completionHandler(file)
+    }
+
+    public func downloadDidFinish(_ download: WKDownload) {
+        guard let file = activeDownloads.removeValue(forKey: ObjectIdentifier(download))?.file else {
+            return
+        }
+        reportDownload(.finished(file))
+    }
+
+    public func download(
+        _ download: WKDownload,
+        didFailWithError error: any Error,
+        resumeData: Data?
+    ) {
+        // There is no file yet if the download fails before its destination is chosen.
+        if let file = activeDownloads.removeValue(forKey: ObjectIdentifier(download))?.file {
+            Self.removeDownload(file)
+        }
+        reportDownload(.failed)
+    }
+
+    /// Every download ends visibly, because the page itself always reports success.
+    private func reportDownload(_ result: DownloadResult) {
+        unreportedDownloads.append(result)
+        showNextDownloadResult()
+    }
+
+    /// Waits while a dialog, a share sheet, or a link page covers this page.
+    private func showNextDownloadResult() {
+        guard let result = unreportedDownloads.first else { return }
+        guard let presenter = freePresenter else {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(500))
+                self?.showNextDownloadResult()
+            }
+            return
+        }
+        unreportedDownloads.removeFirst()
+        switch result {
+        case .failed:
+            showNotice(
+                title: "Download fehlgeschlagen",
+                message: "Die Datei konnte nicht heruntergeladen werden. Versuche es noch einmal."
+            )
+        case .finished(let file) where isExamRestricted:
+            Self.removeDownload(file)
+            showDownloadBlockedNotice()
+        case .finished(let file):
+            share(file, from: presenter)
+        }
+    }
+
+    private func share(_ file: URL, from presenter: UIViewController) {
+        let share = UIActivityViewController(activityItems: [file], applicationActivities: nil)
+        share.completionWithItemsHandler = { activityType, completed, _, _ in
+            // Cancelling a single activity keeps the share sheet open, which needs the file.
+            if completed || activityType == nil {
+                Self.removeDownload(file)
+            }
+        }
+        // iPad presents the share sheet as a popover and requires an anchor.
+        share.popoverPresentationController?.sourceView = self
+        share.popoverPresentationController?.sourceRect = CGRect(x: bounds.midX, y: bounds.midY, width: 0, height: 0)
+        share.popoverPresentationController?.permittedArrowDirections = []
+        presenter.present(share, animated: true)
+    }
+
+    private func showDownloadBlockedNotice() {
+        showNotice(
+            title: "Download gesperrt",
+            message: "Während der Prüfung sind Downloads gesperrt."
+        )
+    }
+
+    private static func removeDownload(_ file: URL) {
+        try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+    }
+}
+
+/// Full-screen page for links that open a new window (e.g. "Live mitarbeiten" in the cockpit).
+/// "Fertig" returns to the page underneath, which stays loaded.
+@MainActor
+private final class LinkSheetViewController: UIViewController {
+    private let webView: OideWebView
+    private let request: URLRequest
+
+    init(configStore: ManagedConfigStore, dataStore: WKWebsiteDataStore, request: URLRequest) {
+        self.webView = OideWebView(
+            configStore: configStore,
+            dataStore: dataStore,
+            enableNativeBridge: false
+        )
+        self.request = request
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        navigationItem.title = request.url?.host
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            title: "Fertig",
+            style: .plain,
+            target: self,
+            action: #selector(closePage)
+        )
+
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(webView)
+        NSLayoutConstraint.activate([
+            webView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            webView.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
+        ])
+        webView.load(request)
+    }
+
+    /// Leaves the page before closing it: a page that is left saves its last changes, while a
+    /// page that is simply destroyed does not.
+    @objc private func closePage() {
+        navigationItem.rightBarButtonItem?.isEnabled = false
+        webView.onNextCommit = { [weak self] in
+            self?.dismiss(animated: true)
+        }
+        webView.load(URLRequest(url: URL(string: "about:blank")!))
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard let self, self.webView.onNextCommit != nil else { return }
+            self.webView.onNextCommit = nil
+            self.dismiss(animated: true)
+        }
     }
 }
 

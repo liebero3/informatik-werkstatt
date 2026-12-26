@@ -114,6 +114,36 @@ test.describe("Critical learning & regression workflows", () => {
     expect(pageErrors).toEqual([]);
   });
 
+  test("Text typed right before leaving the page is saved (iPad app: \"Fertig\" on a link page)", async ({
+    page,
+  }) => {
+    async function logInAndOpenAssignment() {
+      await loginAsDevStudentOnHome(page);
+      const coursesSection = page.locator('section[aria-label="Meine Kurse und Aufgaben"]');
+      await coursesSection.getByRole("button", { name: /Q1\/Q2/i }).first().click();
+      await coursesSection
+        .getByRole("button", { name: /^(Öffnen|Weiterarbeiten)$/i })
+        .first()
+        .click();
+      const editorContent = page.locator(".cm-editor .cm-content").first();
+      await expect(editorContent).toBeVisible({ timeout: 10_000 });
+      return editorContent;
+    }
+
+    const editorContent = await logInAndOpenAssignment();
+    const marker = `// e2e-leave-${Date.now()}`;
+    await editorContent.click();
+    await page.keyboard.press("End");
+    await page.keyboard.press("Enter");
+    await page.keyboard.insertText(marker);
+    await expect(editorContent).toContainText(marker);
+
+    // The app loads about:blank before it closes the page. Autosave has not run yet.
+    await page.goto("about:blank");
+
+    await expect(await logInAndOpenAssignment()).toContainText(marker);
+  });
+
   test.describe("Mobile & touch workflows", () => {
     test.use({ hasTouch: true });
 
