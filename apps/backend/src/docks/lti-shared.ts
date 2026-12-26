@@ -459,15 +459,15 @@ export function resolveLtiLaunchIdentityAndBindings(
     const canonicalContinueFromSlug = normalizeAssignmentReference(input.continueFromSlug);
 
     // Only custom parameters name an assignment on purpose, and `assignment_slug` outranks the
-    // template. Every LMS link has a title, so a title may find an existing assignment but never
-    // counts as a reference to a missing one.
+    // template. Every LMS link has a title, so without a custom parameter a title may find an
+    // existing assignment, but it never counts as a reference to a missing one.
     const rawAssignmentSlug = input.assignmentSlug?.trim() ?? "";
     const hasAssignmentSlug = rawAssignmentSlug.length > 0;
     const rawReference = hasAssignmentSlug ? rawAssignmentSlug : (input.templateSlug?.trim() ?? "");
     const explicitSlug = hasAssignmentSlug ? canonicalAssignmentSlug : canonicalTemplateSlug;
     const lookupSlug =
       explicitSlug ??
-      (hasAssignmentSlug ? null : normalizeAssignmentReference(input.resourceLinkTitle));
+      (rawReference.length > 0 ? null : normalizeAssignmentReference(input.resourceLinkTitle));
 
     const resourceLinkId = input.resourceLinkId?.trim() ?? "";
     // `bound_slug` is the `assignment_slug` the link had when it was bound.
@@ -526,11 +526,18 @@ export function resolveLtiLaunchIdentityAndBindings(
       binding.target_id !== assignmentId ||
       (hasAssignmentSlug && binding.bound_slug !== canonicalAssignmentSlug);
     if (assignmentId !== null && resourceLinkId.length > 0 && bindingOutdated) {
+      // Never REPLACE: that would delete the row and, by cascade, its waiting grades.
       db.prepare(
-        `INSERT OR REPLACE INTO dock_bindings (
+        `INSERT INTO dock_bindings (
            school_id, platform_id, dock_kind, target_type, target_id,
            external_context, external_resource, metadata_json, updated_at
-         ) VALUES (?, ?, ?, 'assignment', ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, 'assignment', ?, ?, ?, ?, ?)
+         ON CONFLICT(school_id, dock_kind, platform_id, external_context, external_resource)
+         DO UPDATE SET
+           target_type = excluded.target_type,
+           target_id = excluded.target_id,
+           metadata_json = excluded.metadata_json,
+           updated_at = excluded.updated_at`,
       ).run(
         schoolId,
         input.platform.id,

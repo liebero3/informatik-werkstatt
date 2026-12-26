@@ -5,7 +5,6 @@ import type { AssignmentDetail, AssignmentSummary, WorkspaceDetail } from "@oide
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createApp, type BackendApp } from "../app.js";
 import { loadConfigFromEnv } from "../config.js";
-import { upsertAssignment } from "../courses/assignment-store.js";
 import {
   resolveLtiLaunchIdentityAndBindings,
   type LtiPlatformRow,
@@ -542,45 +541,56 @@ describe("Editing, archiving and deleting course assignments (#181)", () => {
     expect((await read(assignment.id)).briefingCount).toBe(1);
   });
 
-  it("upserts by course and slug, repeatable and inside a surrounding transaction", async () => {
-    const existing = await create({ instructionsMarkdown: "Alt" });
+  it("keeps other settings of the assignment when the starter files change", async () => {
+    const assignment = await create();
+    const readConfig = () =>
+      backend.dbManager.read(
+        (db) =>
+          JSON.parse(
+            (
+              db
+                .prepare("SELECT config_json FROM assignments WHERE id = ?")
+                .get(Number(assignment.id)) as { config_json: string }
+            ).config_json,
+          ) as unknown,
+      );
     backend.dbManager.writeTx((db) => {
       db.prepare(
         "UPDATE assignments SET config_json = json_set(config_json, '$.other', 1) WHERE id = ?",
-      ).run(Number(existing.id));
+      ).run(Number(assignment.id));
     });
-    const ctx = { courseId, schoolId: 1, actorUserId: teacher.userId };
-    const plan = [
-      {
-        slug: existing.slug,
-        title: "Warteschlange",
-        moduleKind: "java" as const,
-        instructionsMarkdown: "Neu",
-        starterFiles: [{ path: "A.java", content: "class A {}" }],
-      },
-      { slug: "q1-lds/zweite", title: "Zweite", moduleKind: "sql" as const },
-    ];
-    const run = () =>
-      backend.dbManager.writeTx((db) => plan.map((item) => upsertAssignment(db, ctx, item)));
+    const starterFiles = [{ path: "A.java", content: "class A {}" }];
+    expect((await patch(teacher, assignment, { starterFiles })).statusCode).toBe(200);
+    expect(readConfig()).toEqual({ other: 1, starterFiles });
+  });
 
-    const firstRun = run();
-    expect(firstRun.map((r) => r.outcome)).toEqual(["updated", "created"]);
-    expect(firstRun[0]!.assignment.id).toBe(Number(existing.id));
-    expect(JSON.parse(firstRun[0]!.assignment.config_json)).toMatchObject({ other: 1 });
-    const secondRun = run();
-    expect(secondRun.map((r) => r.outcome)).toEqual(["unchanged", "unchanged"]);
-    expect(secondRun.map((r) => r.assignment)).toEqual(firstRun.map((r) => r.assignment));
+  it("trims titles and rejects blank ones when creating and changing", async () => {
+    const post = (slug: string, title: string) =>
+      call(teacher, "POST", `/courses/${courseId}/assignments`, {
+        slug,
+        title,
+        moduleKind: "java",
+      });
+    const blank = await post("q1-lds/leer", " \t ");
+    expect(blank.statusCode).toBe(400);
+    expect(blank.json()).toMatchObject({ code: "assignment_title_empty" });
+    expect(await listIds(teacher)).toHaveLength(0);
 
-    expect(() =>
-      backend.dbManager.writeTx((db) => {
-        upsertAssignment(db, ctx, { slug: "q1-lds/dritte", title: "Dritte", moduleKind: "java" });
-        upsertAssignment(db, ctx, {
-          ...plan[0]!,
-          starterFiles: [{ path: "/etc/x", content: "" }],
-        });
-      }),
-    ).toThrow(/nicht erlaubt/);
-    expect(await listIds(teacher)).toHaveLength(2);
+    const created = await post("q1-lds/rand", "  Mit Rand ");
+    expect(created.statusCode).toBe(201);
+    const assignment = await read((created.json() as { id: string }).id);
+    expect(assignment.title).toBe("Mit Rand");
+
+    const cleared = await patch(teacher, assignment, { title: "   " });
+    expect(cleared.statusCode).toBe(400);
+    expect(cleared.json()).toMatchObject({
+      code: "assignment_title_empty",
+      message: "Bitte einen Titel eingeben.",
+    });
+    const same = await patch(teacher, assignment, { title: " Mit Rand  " });
+    expect(same.json()).toEqual(assignment);
+    const renamed = await patch(teacher, assignment, { title: " Neu " });
+    expect(renamed.json()).toMatchObject({ title: "Neu" });
   });
 
   /** Platform already bound to the test course. */

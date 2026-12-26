@@ -3,7 +3,6 @@ import type {
   AssignmentFileMode,
   AssignmentStarterFile,
   AssignmentSummary,
-  CourseRole,
   ModuleKind,
   PedagogicalPreset,
   UpdateAssignmentRequest,
@@ -11,11 +10,6 @@ import type {
 import { getModuleKindLabelDe, getPresetLabelDe } from "./cockpit-nav-helpers.js";
 
 export const DISCARD_CHANGES_QUESTION = "Deine Änderungen verwerfen?";
-
-/** Course roles that may change assignments; mirrors `canManageCourse` in the backend. */
-export function canEditAssignments(role: CourseRole | undefined): boolean {
-  return role === "teacher" || role === "co_teacher" || role === "substitute";
-}
 
 /** Archived assignments go last, so they never become the default selection of a course. */
 export function sortArchivedLast(
@@ -142,7 +136,7 @@ export function buildAssignmentChanges(
     .map((f) => normalizeFile({ ...f, path: f.path.trim() }))
     .filter((f) => f.path.length > 0 || f.content.length > 0);
   return {
-    ...(title !== saved.title ? { title } : {}),
+    ...(title !== saved.title.trim() ? { title } : {}),
     ...(form.instructions !== saved.instructions
       ? { instructionsMarkdown: form.instructions }
       : {}),
@@ -290,6 +284,17 @@ export function describeDeletion(detail: AssignmentDetail): string {
   return `Aufgabe „${detail.title}“ endgültig löschen?${drafts}`;
 }
 
+/** Request size the backend accepts (Fastify's default `bodyLimit`). */
+const MAX_REQUEST_BYTES = 1_048_576;
+
+/**
+ * Whether the backend would refuse a request because of its size. It hangs up while the upload is
+ * still running, which browsers may report as a network error instead of the status 413.
+ */
+export function isRequestTooLarge(body: string): boolean {
+  return new TextEncoder().encode(body).byteLength > MAX_REQUEST_BYTES;
+}
+
 /**
  * German explanation of a rejected request. Only the assignment rules answer in German; messages
  * of the web server itself (expired session, size limit, validation) are English.
@@ -320,4 +325,21 @@ export function describeRequestProblem(
         ? "Auf dem Server ist ein Fehler aufgetreten. Deine Eingaben stehen noch hier. Versuche es gleich noch einmal."
         : "Der Server hat die Eingaben nicht angenommen. Prüfe Titel, Abgabetermin und Dateinamen.";
   }
+}
+
+/** Like `describeRequestProblem`, for loading an assignment: nothing was typed or saved yet. */
+export function describeLoadProblem(
+  status: number,
+  body: { readonly code?: string; readonly message?: string } | null,
+): { readonly message: string; readonly canRetry: boolean } {
+  if (status === 401) {
+    return { message: "Deine Anmeldung ist abgelaufen. Melde dich neu an.", canRetry: false };
+  }
+  if (status >= 500) {
+    return {
+      message: "Die Aufgabe konnte nicht geladen werden. Versuche es gleich noch einmal.",
+      canRetry: true,
+    };
+  }
+  return { message: describeRequestProblem(status, body), canRetry: status === 429 };
 }

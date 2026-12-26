@@ -2,14 +2,15 @@ import type { AssignmentDetail } from "@oide/contracts";
 import { describe, expect, it } from "vitest";
 import {
   buildAssignmentChanges,
-  canEditAssignments,
   createAssignmentForm,
   describeConflict,
   describeDeletion,
   describeExamEnd,
   describeFileMode,
+  describeLoadProblem,
   describeRequestProblem,
   describeStarterFiles,
+  isRequestTooLarge,
   getAssignmentOptionLabel,
   rebaseAssignmentForm,
   sortArchivedLast,
@@ -122,9 +123,24 @@ describe("Assignment editor helpers (#181)", () => {
     ]);
   });
 
-  it("offers editing to teaching roles only", () => {
-    expect((["teacher", "co_teacher", "substitute"] as const).every(canEditAssignments)).toBe(true);
-    expect(([undefined, "student", "tutor"] as const).some(canEditAssignments)).toBe(false);
+  it("treats a stored title with surrounding spaces as unchanged", () => {
+    const padded = { ...DETAIL, title: " Warteschlange " };
+    expect(buildAssignmentChanges(padded, createAssignmentForm(padded))).toEqual({});
+  });
+
+  it("explains a failed load without talking about input or saving", () => {
+    for (const status of [401, 429, 500, 503]) {
+      const { message, canRetry } = describeLoadProblem(status, {
+        code: "internal_error",
+        message: "Internal server error",
+      });
+      expect(message).not.toMatch(/Eingaben|gespeichert|Internal/);
+      expect(canRetry).toBe(status !== 401);
+    }
+    expect(describeLoadProblem(404, null)).toEqual({
+      message: "Diese Aufgabe gibt es nicht mehr.",
+      canRetry: false,
+    });
   });
 
   it("shows after a conflict what changed meanwhile, next to the own input", () => {
@@ -208,6 +224,12 @@ describe("Assignment editor helpers (#181)", () => {
     expect(
       describeRequestProblem(409, { code: "assignment_has_work", message: "Geht nicht." }),
     ).toBe("Geht nicht.");
+  });
+
+  it("measures the size of a request in bytes, as the backend does", () => {
+    expect(isRequestTooLarge("a".repeat(1_048_576))).toBe(false);
+    expect(isRequestTooLarge("a".repeat(1_048_577))).toBe(true);
+    expect(isRequestTooLarge("ä".repeat(524_289))).toBe(true);
   });
 
   it("mentions plenum drafts before deleting", () => {

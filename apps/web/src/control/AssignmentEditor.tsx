@@ -14,10 +14,12 @@ import {
   describeDeletion,
   describeExamEnd,
   describeFileMode,
+  describeLoadProblem,
   describeRequestProblem,
   describeStarterFiles,
   DISCARD_CHANGES_QUESTION,
   FILE_MODE_OPTIONS,
+  isRequestTooLarge,
   rebaseAssignmentForm,
   validateAssignmentChanges,
   type AssignmentForm,
@@ -29,6 +31,8 @@ export interface AssignmentEditorProps {
   readonly apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
   /** The course list has to be reloaded; `message` tells the teacher what happened. */
   readonly onChanged: (message: string) => void;
+  /** Called before `onChanged` once the assignment is gone. */
+  readonly onDeleted: () => void;
   readonly onClose: () => void;
   /** Tells whether leaving the editor now would lose input. */
   readonly onDirtyChange: (dirty: boolean) => void;
@@ -68,6 +72,7 @@ export function AssignmentEditor({
   assignmentId,
   apiFetch,
   onChanged,
+  onDeleted,
   onClose,
   onDirtyChange,
 }: AssignmentEditorProps) {
@@ -87,7 +92,11 @@ export function AssignmentEditor({
     try {
       const res = await apiFetch(url);
       if (!res.ok) {
-        setProblem(toProblem(res.status, await readErrorBody(res)));
+        const failure = describeLoadProblem(res.status, await readErrorBody(res));
+        setProblem({
+          message: failure.message,
+          ...(failure.canRetry ? { offer: "reload" as const } : {}),
+        });
         return;
       }
       const loaded = (await res.json()) as AssignmentDetail;
@@ -144,9 +153,13 @@ export function AssignmentEditor({
 
   /** Runs one request; returns the response only when the server accepted it. */
   const send = async (path: string, init: RequestInit): Promise<Response | null> => {
+    setLatest(null);
+    if (typeof init.body === "string" && isRequestTooLarge(init.body)) {
+      setProblem(toProblem(413, null));
+      return null;
+    }
     setBusy(true);
     setProblem(null);
-    setLatest(null);
     try {
       const res = await apiFetch(path, init);
       if (!res.ok) {
@@ -260,6 +273,7 @@ export function AssignmentEditor({
       { method: "DELETE" },
     );
     if (res !== null) {
+      onDeleted();
       onChanged(`Aufgabe „${detail.title}“ gelöscht.`);
       onClose();
     }

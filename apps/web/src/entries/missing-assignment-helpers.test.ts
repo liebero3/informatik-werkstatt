@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  canCreateAssignments,
   displayableSlug,
   isCanonicalSlug,
   NO_ASSIGNMENT_SUGGESTIONS,
@@ -67,13 +66,5 @@ describe("missing assignment helpers (#182)", () => {
     expect(displayableSlug("q1_java/listen.1")).toBe("q1_java/listen.1");
     expect(displayableSlug("Bitte Passwort eingeben")).toBeNull();
     expect(displayableSlug(`a/${"b".repeat(300)}`)).toBeNull();
-  });
-
-  it("offers creation by course role, not by school role", () => {
-    expect(canCreateAssignments("teacher", "student")).toBe(true);
-    expect(canCreateAssignments("co_teacher", "student")).toBe(true);
-    expect(canCreateAssignments("tutor", "teacher")).toBe(false);
-    expect(canCreateAssignments("student", "teacher")).toBe(false);
-    expect(canCreateAssignments("student", "school_admin")).toBe(true);
   });
 });

@@ -155,6 +155,75 @@ test.describe("Teacher edits course assignments (#181)", () => {
     await expect(editor.getByText("Archiviert", { exact: true })).toBeVisible();
   });
 
+  test("selects a remaining assignment after deleting the selected one", async ({ page }) => {
+    page.on("dialog", (dialog) => void dialog.accept());
+    await createCourseWithAssignment(page, "Bleibt");
+    const editor = page.getByRole("region", { name: "Aufgabe bearbeiten" });
+    await expect(editor.getByLabel("Titel")).toHaveValue("Bleibt");
+    await createAssignment(page, "Fliegt raus");
+    await expect(editor.getByLabel("Titel")).toHaveValue("Fliegt raus");
+
+    const selection = page.getByRole("combobox", { name: "Aktuelle Aufgabe" });
+    const warning = page.getByText(/in diesem Kurs nicht verfügbar/);
+    await editor.getByRole("button", { name: "Löschen" }).click();
+    await expect(editor).toHaveCount(0);
+    await expect(selection.locator("option")).toHaveText(["Bleibt"]);
+    await expect(warning).toHaveCount(0);
+
+    await selection.selectOption({ label: "Bleibt" });
+    await page.getByRole("button", { name: "Bleibt bearbeiten" }).click();
+    await editor.getByRole("button", { name: "Löschen" }).click();
+    await expect(page.getByText("Keine Aufgaben in diesem Kurs.")).toBeVisible();
+    await expect(warning).toHaveCount(0);
+  });
+
+  test("offers another try when the assignment cannot be loaded", async ({ page }) => {
+    await createCourseWithAssignment(page, "Ladefehler");
+    const editor = page.getByRole("region", { name: "Aufgabe bearbeiten" });
+    await editor.getByRole("button", { name: "Abbrechen" }).click();
+
+    const detailUrl = /\/api\/v2\/assignments\/\d+$/;
+    await page.route(detailUrl, (route) =>
+      route.fulfill({
+        status: 503,
+        json: { code: "unavailable", message: "Internal server error" },
+      }),
+    );
+    await page.getByRole("button", { name: "Ladefehler bearbeiten" }).click();
+    await expect(editor.getByRole("alert")).toContainText("konnte nicht geladen werden");
+    await expect(editor.getByRole("alert")).not.toContainText("Eingaben");
+    await page.unroute(detailUrl);
+    await editor.getByRole("button", { name: "Erneut versuchen" }).click();
+    await expect(editor.getByLabel("Titel")).toHaveValue("Ladefehler");
+  });
+
+  test("lets a school admin edit in a course they attend as a student", async ({ page }) => {
+    const username = `e2e-admin-${Date.now()}-${test.info().workerIndex}`;
+    await page.route("**/api/v2/auth/dev-login", (route) =>
+      route.continue({
+        postData: JSON.stringify({ username, role: "school_admin", mode: "bearer" }),
+      }),
+    );
+    await page.route(/\/api\/v2\/courses$/, async (route) => {
+      if (route.request().method() !== "GET") {
+        return route.continue();
+      }
+      const response = await route.fetch();
+      const courses = (await response.json()) as object[];
+      return route.fulfill({
+        response,
+        json: courses.map((course) => ({ ...course, role: "student" })),
+      });
+    });
+    await createCourseWithAssignment(page, "Als Admin");
+    const editor = page.getByRole("region", { name: "Aufgabe bearbeiten" });
+    await editor.getByRole("button", { name: "Abbrechen" }).click();
+    await page.getByRole("button", { name: "Als Admin bearbeiten" }).click();
+    await editor.getByLabel("Titel").fill("Vom Admin");
+    await editor.getByRole("button", { name: "Speichern" }).click();
+    await expect(page.getByRole("button", { name: "Vom Admin bearbeiten" })).toBeVisible();
+  });
+
   test("asks before unsaved input gets lost", async ({ page }) => {
     await signInToCockpit(page);
     const otherCourse = await createCourse(page, "Andere");
@@ -315,8 +384,17 @@ test.describe("Teacher edits course assignments (#181)", () => {
     await editor.getByRole("button", { name: "Datei hinzufügen" }).click();
     await editor.getByLabel("Name der Startdatei 1").fill("werte.csv");
     await editor.getByLabel("Inhalt der Startdatei 1").fill(`${"1;".repeat(5000)}\n`.repeat(110));
+    // The server hangs up while such an upload is still running, so browsers may only report a
+    // network error. It must not be sent in the first place.
+    let sentRequests = 0;
+    page.on("request", (request) => {
+      if (request.method() === "PATCH") {
+        sentRequests += 1;
+      }
+    });
     await editor.getByRole("button", { name: "Speichern" }).click();
     await expect(editor.getByRole("alert")).toContainText("zusammen zu groß");
+    expect(sentRequests).toBe(0);
     await editor.getByRole("button", { name: /Startdatei .* entfernen/ }).click();
 
     await editor.getByLabel("Auftrag").fill("Bleibt stehen");
