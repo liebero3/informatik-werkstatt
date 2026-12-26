@@ -2725,7 +2725,7 @@ class JavaBytecodeCompiler {
     else if (sym.builtin === "Character.toUpperCase") hid = HostId.CHAR_TO_UPPER_CASE;
     else if (sym.builtin === "Character.toLowerCase") hid = HostId.CHAR_TO_LOWER_CASE;
     else if (sym.builtin === "Character.getNumericValue") hid = HostId.CHAR_GET_NUMERIC_VALUE;
-    else if (sym.builtin === "Character.toString") hid = HostId.TO_STR_CHAR;
+    else if (sym.builtin === "Character.toString") hid = HostId.CHAR_TO_STRING;
     else hid = HostId.DOUBLE_IS_INFINITE;
 
     fb.emitABC(OpCode.CALL_HOST, win, argTemps.length, hid);
