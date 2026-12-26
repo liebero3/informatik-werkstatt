@@ -421,5 +421,230 @@ describe.each<DockKind>(["lti11", "lti13"])(
       expect(result.fragment.get("continueFrom")).toBe("q1-java/felder");
       expect(result.fragment.get("kind")).toBeNull();
     });
+
+    /** Creates assignments as a course teacher and returns their ids by slug. */
+    async function seedAssignments(
+      { backend, launch }: DockHarness,
+      bodies: ReadonlyArray<{ slug: string; templateSlug?: string }>,
+    ): Promise<Record<string, string>> {
+      const teacher = await launch({ user: "teacher-seed", role: "Instructor" });
+      const ids: Record<string, string> = {};
+      for (const body of bodies) {
+        const res = await createAssignment(backend, teacher, {
+          ...body,
+          title: body.slug,
+          moduleKind: "java",
+        });
+        expect(res.statusCode, res.body).toBe(201);
+        ids[body.slug] = res.json<{ id: string }>().id;
+      }
+      return ids;
+    }
+
+    function boundAssignmentIds(backend: BackendApp): string[] {
+      return backend.dbManager.read((db) =>
+        db
+          .prepare("SELECT target_id FROM dock_bindings WHERE target_type = 'assignment'")
+          .all()
+          .map((row) => String(row["target_id"])),
+      );
+    }
+
+    it("follows a corrected slug to another existing assignment and moves the binding", async () => {
+      const harness = await createHarness();
+      const { backend, launch } = harness;
+      const ids = await seedAssignments(harness, [{ slug: "q1/lisen" }, { slug: "q1/listen" }]);
+      const start = (slug: string, user: string, role: LaunchRole) =>
+        launch({ user, role, resourceLinkId: "rl-1", custom: { assignment_slug: slug } });
+
+      await start("q1/lisen", "s1", "Learner");
+      expect(boundAssignmentIds(backend)).toEqual([ids["q1/lisen"]]);
+
+      // Learner and teacher start the corrected link at the same time.
+      const [student, teacher] = await Promise.all([
+        start("q1/listen", "s1", "Learner"),
+        start("q1/listen", "t1", "Instructor"),
+      ]);
+      for (const result of [student, teacher]) {
+        expect(result.fragment.get("assignment")).toBe(ids["q1/listen"]);
+        expect(result.next).toBe(`${COURSE_PATH}/q1%2Flisten`);
+      }
+      expect(boundAssignmentIds(backend)).toEqual([ids["q1/listen"]]);
+    });
+
+    it("keeps one valid binding when the old and the corrected link start simultaneously", async () => {
+      const harness = await createHarness();
+      const { backend, launch } = harness;
+      const ids = await seedAssignments(harness, [{ slug: "q1/a" }, { slug: "q1/b" }]);
+      const slugs = ["q1/a", "q1/b", "q1/a", "q1/b"];
+      const results = await Promise.all(
+        slugs.map((slug, index) =>
+          launch({
+            user: `s${index}`,
+            role: "Learner",
+            resourceLinkId: "rl-1",
+            custom: { assignment_slug: slug },
+          }),
+        ),
+      );
+      expect(results.map((r) => r.fragment.get("assignment"))).toEqual(slugs.map((s) => ids[s]));
+      const bound = boundAssignmentIds(backend);
+      expect(bound).toHaveLength(1);
+      expect(Object.values(ids)).toContain(bound[0]);
+    });
+
+    it("reports a slug changed to an unknown one and leaves the binding alone until it exists", async () => {
+      const harness = await createHarness();
+      const { backend, launch } = harness;
+      const ids = await seedAssignments(harness, [{ slug: "q1/alt" }]);
+      const start = (slug: string, role: LaunchRole) =>
+        launch({ user: role, role, resourceLinkId: "rl-1", custom: { assignment_slug: slug } });
+      await start("q1/alt", "Learner");
+
+      for (const role of ["Learner", "Instructor"] as const) {
+        const missing = await start("q1/neu", role);
+        expect(missing.fragment.get("assignment")).toBeNull();
+        expect(missing.next).toBe(`${COURSE_PATH}/q1%2Fneu`);
+      }
+      expect(boundAssignmentIds(backend)).toEqual([ids["q1/alt"]]);
+
+      const added = await seedAssignments(harness, [{ slug: "q1/neu" }]);
+      expect((await start("q1/neu", "Learner")).fragment.get("assignment")).toBe(added["q1/neu"]);
+      expect(boundAssignmentIds(backend)).toEqual([added["q1/neu"]]);
+    });
+
+    describe("bindings from before #182", () => {
+      /** Binds `rl-1` the way older versions did, without the slug having to match. */
+      function bindLegacy(
+        backend: BackendApp,
+        assignmentId: string,
+        metadata: Record<string, string | null>,
+      ): void {
+        backend.dbManager.writeTx((db) => {
+          db.prepare(
+            `INSERT INTO dock_bindings (
+               school_id, platform_id, dock_kind, target_type, target_id,
+               external_context, external_resource, metadata_json
+             ) SELECT school_id, id, dock_kind, 'assignment', ?, 'ctx-1', 'rl-1', ?
+                 FROM dock_platforms`,
+          ).run(Number(assignmentId), JSON.stringify(metadata));
+        }, "test:legacy-binding");
+      }
+
+      it.each<{
+        name: string;
+        custom: Record<string, string>;
+        recorded: string | null;
+      }>([
+        { name: "a title only", custom: {}, recorded: null },
+        { name: "an unknown template", custom: { template_slug: "vorlagen/x" }, recorded: null },
+        { name: "a numeric template", custom: { template_slug: "4711" }, recorded: null },
+        { name: "a numeric slug", custom: { assignment_slug: "4711" }, recorded: null },
+        {
+          name: "a slug that was already unknown when it was bound",
+          custom: { assignment_slug: "q1/tippfehler", template_slug: "vorlagen/a" },
+          recorded: "q1/tippfehler",
+        },
+      ])("keeps opening a link with $name", async ({ custom, recorded }) => {
+        const harness = await createHarness();
+        const { backend, launch } = harness;
+        const ids = await seedAssignments(harness, [{ slug: "q1/a" }]);
+        bindLegacy(backend, ids["q1/a"]!, { assignmentSlug: recorded });
+        for (const role of ["Learner", "Instructor"] as const) {
+          const result = await launch({
+            user: role,
+            role,
+            resourceLinkId: "rl-1",
+            title: "Irgendein Titel",
+            custom,
+          });
+          expect(result.fragment.get("assignment")).toBe(ids["q1/a"]);
+          expect(result.fragment.get("badLink")).toBeNull();
+        }
+        expect(boundAssignmentIds(backend)).toEqual([ids["q1/a"]]);
+      });
+
+      it("is not moved by a template that matches another assignment", async () => {
+        const harness = await createHarness();
+        const { backend, launch } = harness;
+        const ids = await seedAssignments(harness, [
+          { slug: "q1/a" },
+          { slug: "q1/b", templateSlug: "vorlagen/b" },
+        ]);
+        bindLegacy(backend, ids["q1/a"]!, { assignmentSlug: null });
+        const result = await launch({
+          user: "s1",
+          role: "Learner",
+          resourceLinkId: "rl-1",
+          custom: { template_slug: "vorlagen/b" },
+        });
+        expect(result.fragment.get("assignment")).toBe(ids["q1/a"]);
+        expect(boundAssignmentIds(backend)).toEqual([ids["q1/a"]]);
+      });
+
+      it("prefers the bound assignment among several with the named template", async () => {
+        const harness = await createHarness();
+        const { backend, launch } = harness;
+        const ids = await seedAssignments(harness, [
+          { slug: "q1/a", templateSlug: "vorlagen/t" },
+          { slug: "q1/b", templateSlug: "vorlagen/t" },
+        ]);
+        bindLegacy(backend, ids["q1/b"]!, { assignmentSlug: null });
+        const result = await launch({
+          user: "s1",
+          role: "Learner",
+          resourceLinkId: "rl-1",
+          custom: { assignment_slug: "vorlagen/t" },
+        });
+        expect(result.fragment.get("assignment")).toBe(ids["q1/b"]);
+      });
+    });
+
+    it.each([
+      { name: "numeric slug", custom: { assignment_slug: "4711" }, shown: "4711" },
+      { name: "slug without letters", custom: { assignment_slug: "???" }, shown: "???" },
+      { name: "numeric template", custom: { template_slug: "4711" }, shown: "4711" },
+      {
+        name: "overlong slug",
+        custom: { assignment_slug: `q1/${"a".repeat(300)}` },
+        shown: `q1/${"a".repeat(57)}…`,
+      },
+      {
+        name: "unusable slug next to a usable template",
+        custom: { assignment_slug: "4711", template_slug: "q1/vorhanden" },
+        shown: "4711",
+      },
+    ])("reports a link with a $name instead of silently opening the start page", async (item) => {
+      const harness = await createHarness();
+      const { backend, launch } = harness;
+      await seedAssignments(harness, [{ slug: "q1/vorhanden" }]);
+      const link = { resourceLinkId: "rl-1", title: "Listen", custom: item.custom };
+
+      const student = await launch({ user: "s1", role: "Learner", ...link });
+      expect(student.next).toBeNull();
+      expect(student.fragment.get("badLink")).toBe("1");
+      expect(student.fragment.get("badSlug")).toBeNull();
+
+      const teacher = await launch({ user: "t1", role: "Instructor", ...link });
+      expect(teacher.next).toBeNull();
+      expect(teacher.fragment.get("badLink")).toBe("1");
+      expect(teacher.fragment.get("badSlug")).toBe(item.shown);
+      expect(countAssignmentBindings(backend)).toBe(0);
+    });
+
+    it("does not guess a workshop for an unknown module kind", async () => {
+      const { launch } = await createHarness();
+      const kindFor = async (moduleKind: string) =>
+        (
+          await launch({
+            user: "t1",
+            role: "Instructor",
+            custom: { assignment_slug: "q1/neu", module_kind: moduleKind },
+          })
+        ).fragment.get("kind");
+      expect(await kindFor("cobol")).toBeNull();
+      expect(await kindFor("py")).toBe("python");
+      expect(await kindFor("Java")).toBe("java");
+    });
   },
 );

@@ -32,7 +32,7 @@ export interface MissingAssignmentPanelProps {
 
 const FIELD_STYLE = {
   width: "100%",
-  minHeight: "40px",
+  minHeight: "48px",
   padding: "8px 10px",
   borderRadius: "var(--oide-radius-sm)",
   border: "1px solid var(--oide-border-strong)",
@@ -70,6 +70,96 @@ function Slug({ children }: { readonly children: ComponentChildren }) {
   );
 }
 
+const LEARNER_TITLE_DE = "Diese Aufgabe steht noch nicht bereit";
+const SLUG_RULE_DE =
+  "Eine gültige Kennung besteht aus Kleinbuchstaben ohne Umlaute, Ziffern und Bindestrichen in mindestens zwei Teilen, getrennt durch einen Schrägstrich, zum Beispiel „q1-java/listen“.";
+
+const PARAGRAPH_STYLE = { margin: 0 } as const;
+const BUTTON_ROW_STYLE = { display: "flex", flexWrap: "wrap", gap: "8px" } as const;
+
+function NoticeCard({
+  title,
+  children,
+}: {
+  readonly title: string;
+  readonly children: ComponentChildren;
+}) {
+  return (
+    <section
+      aria-labelledby="oide-missing-assignment-title"
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: "14px",
+        padding: "18px",
+        borderRadius: "var(--oide-radius-lg)",
+        border: "1px solid var(--oide-border-strong)",
+        background: "var(--oide-surface-raised)",
+        color: "var(--oide-fg)",
+        fontSize: "14.5px",
+        lineHeight: 1.5,
+        minWidth: 0,
+      }}
+    >
+      <h2 id="oide-missing-assignment-title" style={{ margin: 0, fontSize: "18px" }}>
+        {title}
+      </h2>
+      {children}
+    </section>
+  );
+}
+
+export interface UnusableLinkPanelProps {
+  readonly courseTitle: string;
+  readonly canCreate: boolean;
+  /** Shortened value from the link, untrusted. */
+  readonly shownSlug: string | null;
+  readonly onShowCourse: () => void;
+}
+
+/** Shown after an LTI launch whose link names an assignment by something that cannot be a slug. */
+export function UnusableLinkPanel({
+  courseTitle,
+  canCreate,
+  shownSlug,
+  onShowCourse,
+}: UnusableLinkPanelProps) {
+  return (
+    <NoticeCard
+      title={canCreate ? "Der Link nennt keine gültige Aufgabe" : LEARNER_TITLE_DE}
+    >
+      {canCreate ? (
+        <>
+          <p style={PARAGRAPH_STYLE}>
+            Der Link führt in den Kurs „{courseTitle}“, aber zu keiner Aufgabe.
+            {shownSlug !== null ? (
+              <>
+                {" "}
+                Als Kennung (Slug) steht dort: <Slug>{shownSlug}</Slug>
+              </>
+            ) : null}
+          </p>
+          <p style={PARAGRAPH_STYLE}>
+            {SLUG_RULE_DE} Trage die richtige Kennung in den Einstellungen der Moodle-Aktivität beim
+            Parameter <Slug>assignment_slug</Slug> ein und öffne den Link dann neu. Lernende sehen
+            bis dahin nur, dass die Aufgabe noch nicht bereitsteht.
+          </p>
+        </>
+      ) : (
+        <p style={PARAGRAPH_STYLE}>
+          Im Kurs „{courseTitle}“ gibt es diese Aufgabe noch nicht. Sag deiner Lehrkraft Bescheid
+          und öffne den Link danach noch einmal.
+        </p>
+      )}
+      <div style={BUTTON_ROW_STYLE}>
+        <button type="button" class="oide-btn oide-btn--primary" onClick={onShowCourse}>
+          Zum Kurs
+        </button>
+      </div>
+    </NoticeCard>
+  );
+}
+
 /**
  * Shown at an assignment address that has no assignment (yet), typically after an LTI launch.
  * Learners get a plain notice; course teachers see the missing slug and can create the assignment.
@@ -90,45 +180,26 @@ export function MissingAssignmentPanel({
   const showForm = canCreate && slugAllowed;
 
   return (
-    <section
-      aria-labelledby="oide-missing-assignment-title"
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        gap: "14px",
-        padding: "18px",
-        borderRadius: "var(--oide-radius-lg)",
-        border: "1px solid var(--oide-border-strong)",
-        background: "var(--oide-surface-raised)",
-        color: "var(--oide-fg)",
-        fontSize: "14.5px",
-        lineHeight: 1.5,
-        minWidth: 0,
-      }}
-    >
-      <h2 id="oide-missing-assignment-title" style={{ margin: 0, fontSize: "18px" }}>
-        {canCreate ? "Diese Aufgabe gibt es noch nicht" : "Diese Aufgabe steht noch nicht bereit"}
-      </h2>
-
+    <NoticeCard title={canCreate ? "Diese Aufgabe gibt es noch nicht" : LEARNER_TITLE_DE}>
       {canCreate ? (
         <>
-          <p style={{ margin: 0 }}>
+          <p style={PARAGRAPH_STYLE}>
             Im Kurs „{courseTitle}“ fehlt die Aufgabe, auf die der Link verweist.
             {slugLabel !== null ? (
               <>
                 {" "}
-                Ihre Kennung (Slug) lautet <Slug>{slugLabel}</Slug>.
+                Die Kennung (Slug) lautet: <Slug>{slugLabel}</Slug>
               </>
             ) : null}
           </p>
-          <p style={{ margin: 0 }}>
+          <p style={PARAGRAPH_STYLE}>
             {slugAllowed
               ? "Stimmt die Kennung, kannst du die Aufgabe hier anlegen. Ist sie falsch geschrieben, korrigiere sie im Link, zum Beispiel in den Einstellungen der Moodle-Aktivität. Lernende sehen bis dahin nur, dass die Aufgabe noch nicht bereitsteht."
-              : "Mit dieser Kennung lässt sich keine Aufgabe anlegen. Erlaubt sind Kleinbuchstaben ohne Umlaute, Ziffern und Bindestriche in mindestens zwei Teilen, getrennt durch einen Schrägstrich, zum Beispiel „q1-java/listen“. Bitte korrigiere sie im Link, zum Beispiel in den Einstellungen der Moodle-Aktivität."}
+              : `Mit dieser Kennung lässt sich keine Aufgabe anlegen. ${SLUG_RULE_DE} Bitte korrigiere sie im Link, zum Beispiel in den Einstellungen der Moodle-Aktivität.`}
           </p>
         </>
       ) : (
-        <p style={{ margin: 0 }}>
+        <p style={PARAGRAPH_STYLE}>
           Im Kurs „{courseTitle}“ gibt es diese Aufgabe noch nicht. Sag deiner Lehrkraft Bescheid
           und versuche es danach noch einmal.
         </p>
@@ -136,7 +207,7 @@ export function MissingAssignmentPanel({
 
       {showForm ? <CreateAssignmentForm suggestions={suggestions} onCreate={onCreate} /> : null}
 
-      <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
+      <div style={BUTTON_ROW_STYLE}>
         <button
           type="button"
           class={showForm ? "oide-btn" : "oide-btn oide-btn--primary"}
@@ -152,7 +223,7 @@ export function MissingAssignmentPanel({
       <div role="status" style={{ fontSize: "13.5px", color: "var(--oide-fg-muted)" }}>
         {checkMessage}
       </div>
-    </section>
+    </NoticeCard>
   );
 }
 
@@ -240,19 +311,20 @@ function CreateAssignmentForm({
       </span>
       {suggestions.templateSlug !== null || suggestions.continueFromSlug !== null ? (
         <p style={{ ...HINT_STYLE, margin: 0 }}>
-          Aus dem Link übernommen:
+          Der Link nennt außerdem:{" "}
           {suggestions.templateSlug !== null ? (
             <>
-              {" "}
               Vorlage <Slug>{suggestions.templateSlug}</Slug>
             </>
           ) : null}
+          {suggestions.templateSlug !== null && suggestions.continueFromSlug !== null ? ", " : null}
           {suggestions.continueFromSlug !== null ? (
             <>
-              {" "}
               Fortsetzung von <Slug>{suggestions.continueFromSlug}</Slug>
             </>
           ) : null}
+          <br />
+          Das wird bei der Aufgabe nur vermerkt. Inhalte daraus werden nicht übernommen.
         </p>
       ) : null}
       {error !== null ? (

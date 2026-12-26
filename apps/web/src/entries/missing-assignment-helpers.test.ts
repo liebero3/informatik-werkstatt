@@ -5,6 +5,7 @@ import {
   isCanonicalSlug,
   NO_ASSIGNMENT_SUGGESTIONS,
   parseAssignmentSuggestions,
+  parseUnusableLink,
 } from "./missing-assignment-helpers.js";
 
 describe("missing assignment helpers (#182)", () => {
@@ -43,6 +44,20 @@ describe("missing assignment helpers (#182)", () => {
       templateSlug: null,
       continueFromSlug: null,
     });
+  });
+
+  it("reads links with an unusable slug and cleans the shown value", () => {
+    expect(parseUnusableLink(new URLSearchParams({ course: "7" }))).toBeNull();
+    expect(parseUnusableLink(new URLSearchParams({ badLink: "1", course: "x" }))).toBeNull();
+    expect(parseUnusableLink(new URLSearchParams({ badLink: "1", course: "7" }))).toEqual({
+      courseId: "7",
+      shownSlug: null,
+    });
+    const parsed = parseUnusableLink(
+      new URLSearchParams({ badLink: "1", course: "7", badSlug: `47\u202e11${"x".repeat(500)}` }),
+    );
+    expect(parsed?.shownSlug).toMatch(/^47 11x+$/);
+    expect(parsed?.shownSlug).toHaveLength(61);
   });
 
   it("separates creatable, displayable and arbitrary slugs", () => {

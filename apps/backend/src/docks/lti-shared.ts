@@ -103,9 +103,10 @@ export function mapLtiRolesToCourseRole(roles: readonly string[]): CourseRole {
   return "student";
 }
 
-export function normalizeModuleKind(raw: string | undefined | null): ModuleKind {
+/** Maps a module kind or a known alias; returns `null` rather than guessing for unknown values. */
+export function normalizeModuleKind(raw: string | undefined | null): ModuleKind | null {
   if (raw === undefined || raw === null) {
-    return "java";
+    return null;
   }
   const normalized = raw.trim().toLowerCase();
   if (VALID_MODULE_KINDS.has(normalized)) {
@@ -126,7 +127,7 @@ export function normalizeModuleKind(raw: string | undefined | null): ModuleKind 
   if (normalized === "fsm" || normalized === "dea" || normalized === "nea") {
     return "automata";
   }
-  return "java";
+  return null;
 }
 
 export interface LtiPlatformRow {
@@ -194,6 +195,24 @@ function currentSchoolYear(): string {
   return `${startYear}/${endShort}`;
 }
 
+/** Limit of `CanonicalSlugSchema`; longer slugs can neither be created nor addressed. */
+const MAX_SLUG_LENGTH = 255;
+
+function normalizeAssignmentReference(raw: string | undefined): string | null {
+  const slug = normalizeCanonicalSlug(raw);
+  return slug !== null && slug.length <= MAX_SLUG_LENGTH ? slug : null;
+}
+
+const MAX_SHOWN_BAD_SLUG_LENGTH = 60;
+
+/** Shortens an unusable slug for display; the web shell treats it as plain, untrusted text. */
+function shortenForDisplay(raw: string): string {
+  const chars = Array.from(raw.toWellFormed());
+  return chars.length > MAX_SHOWN_BAD_SLUG_LENGTH
+    ? `${chars.slice(0, MAX_SHOWN_BAD_SLUG_LENGTH).join("")}…`
+    : chars.join("");
+}
+
 /** Matches the title limit of `POST /courses/:courseId/assignments`. */
 const MAX_SUGGESTED_TITLE_LENGTH = 200;
 
@@ -211,7 +230,7 @@ function createFormSuggestions(
       "title",
       input.resourceLinkTitle?.trim().slice(0, MAX_SUGGESTED_TITLE_LENGTH).toWellFormed(),
     ],
-    ["kind", input.moduleKind === undefined ? null : normalizeModuleKind(input.moduleKind)],
+    ["kind", normalizeModuleKind(input.moduleKind)],
     ["template", resolved.templateSlug],
     ["continueFrom", resolved.continueFromSlug],
   ];
@@ -435,85 +454,97 @@ export function resolveLtiLaunchIdentityAndBindings(
     ).run(courseId, userId, courseRole, nowIso);
 
     // 4. Resolve assignment strictly via dock_bindings or canonical slugs (NEVER numeric LMS IDs!).
-    const canonicalAssignmentSlug = normalizeCanonicalSlug(input.assignmentSlug);
-    const canonicalTemplateSlug = normalizeCanonicalSlug(input.templateSlug);
-    const canonicalContinueFromSlug = normalizeCanonicalSlug(
-      input.continueFromSlug,
-    );
-    // Only custom parameters name an assignment on purpose. Every LMS link has a title, so a title
-    // may find an existing assignment but never counts as a reference to a missing one.
-    const explicitSlug = canonicalAssignmentSlug ?? canonicalTemplateSlug;
-    const preferredSlug =
-      explicitSlug ?? normalizeCanonicalSlug(input.resourceLinkTitle);
+    const canonicalAssignmentSlug = normalizeAssignmentReference(input.assignmentSlug);
+    const canonicalTemplateSlug = normalizeAssignmentReference(input.templateSlug);
+    const canonicalContinueFromSlug = normalizeAssignmentReference(input.continueFromSlug);
 
-    let assignmentId: number | null = null;
+    // Only custom parameters name an assignment on purpose, and `assignment_slug` outranks the
+    // template. Every LMS link has a title, so a title may find an existing assignment but never
+    // counts as a reference to a missing one.
+    const rawAssignmentSlug = input.assignmentSlug?.trim() ?? "";
+    const hasAssignmentSlug = rawAssignmentSlug.length > 0;
+    const rawReference = hasAssignmentSlug ? rawAssignmentSlug : (input.templateSlug?.trim() ?? "");
+    const explicitSlug = hasAssignmentSlug ? canonicalAssignmentSlug : canonicalTemplateSlug;
+    const lookupSlug =
+      explicitSlug ??
+      (hasAssignmentSlug ? null : normalizeAssignmentReference(input.resourceLinkTitle));
 
-    if (
-      input.resourceLinkId !== undefined &&
-      input.resourceLinkId.trim().length > 0
-    ) {
-      const assignBinding = db
-        .prepare(
-          `SELECT b.target_id
-             FROM dock_bindings b
-             JOIN assignments a ON a.id = b.target_id AND a.course_id = ?
-            WHERE b.school_id = ? AND b.dock_kind = ? AND b.platform_id = ?
-              AND b.target_type = 'assignment' AND b.external_context = ? AND b.external_resource = ?`,
-        )
-        .get(
-          courseId,
-          schoolId,
-          input.dockKind,
-          input.platform.id,
-          input.contextId,
-          input.resourceLinkId.trim(),
-        ) as { target_id: number } | undefined;
-      if (assignBinding !== undefined) {
-        assignmentId = assignBinding.target_id;
-      }
+    const resourceLinkId = input.resourceLinkId?.trim() ?? "";
+    // `bound_slug` is the `assignment_slug` the link had when it was bound.
+    const binding =
+      resourceLinkId.length === 0
+        ? undefined
+        : (db
+            .prepare(
+              `SELECT b.target_id, json_extract(b.metadata_json, '$.assignmentSlug') AS bound_slug
+                 FROM dock_bindings b
+                 JOIN assignments a ON a.id = b.target_id AND a.course_id = ?
+                WHERE b.school_id = ? AND b.dock_kind = ? AND b.platform_id = ?
+                  AND b.target_type = 'assignment' AND b.external_context = ? AND b.external_resource = ?`,
+            )
+            .get(
+              courseId,
+              schoolId,
+              input.dockKind,
+              input.platform.id,
+              input.contextId,
+              resourceLinkId,
+            ) as { target_id: number; bound_slug: string | null } | undefined);
+
+    // Slug resolution is resilient to LMS backup/restore ID drift.
+    const found =
+      lookupSlug === null
+        ? undefined
+        : (db
+            .prepare(
+              `SELECT id, slug = ? AS is_exact FROM assignments
+                WHERE course_id = ? AND (slug = ? OR template_slug_ref = ?)
+                ORDER BY is_exact DESC, (id = ?) DESC, id ASC
+                LIMIT 1`,
+            )
+            .get(lookupSlug, courseId, lookupSlug, lookupSlug, binding?.target_id ?? 0) as
+            | { id: number; is_exact: number }
+            | undefined);
+
+    // A launch never creates assignments (#182): learners would get an empty one, and the slug
+    // would be taken. A teacher creates it on purpose from the web shell instead.
+    let assignmentId: number | null;
+    if (!hasAssignmentSlug) {
+      assignmentId = binding?.target_id ?? found?.id ?? null;
+    } else if (found?.is_exact === 1) {
+      // The link names this assignment, even if it used to be bound to another one.
+      assignmentId = found.id;
+    } else if (binding !== undefined && binding.bound_slug === canonicalAssignmentSlug) {
+      // Unchanged link: older versions bound it although the slug matched nothing.
+      assignmentId = binding.target_id;
+    } else {
+      assignmentId = found?.id ?? null;
     }
 
-    // Self-healing slug resolution (resilient to LMS backup/restore ID drift!).
-    if (assignmentId === null && preferredSlug !== null) {
-      const found = db
-        .prepare(
-          `SELECT id FROM assignments
-            WHERE course_id = ? AND (slug = ? OR template_slug_ref = ?)
-            ORDER BY (slug = ?) DESC, id ASC
-            LIMIT 1`,
-        )
-        .get(courseId, preferredSlug, preferredSlug, preferredSlug) as
-        | { id: number }
-        | undefined;
-      // A launch never creates assignments (#182): learners would get an empty one, and the slug
-      // would be taken. A teacher creates it on purpose from the web shell instead.
-      assignmentId = found?.id ?? null;
-
-      if (
-        assignmentId !== null &&
-        input.resourceLinkId !== undefined &&
-        input.resourceLinkId.trim().length > 0
-      ) {
-        db.prepare(
-          `INSERT OR REPLACE INTO dock_bindings (
-             school_id, platform_id, dock_kind, target_type, target_id,
-             external_context, external_resource, metadata_json, updated_at
-           ) VALUES (?, ?, ?, 'assignment', ?, ?, ?, ?, ?)`,
-        ).run(
-          schoolId,
-          input.platform.id,
-          input.dockKind,
-          assignmentId,
-          input.contextId,
-          input.resourceLinkId.trim(),
-          JSON.stringify({
-            assignmentSlug: canonicalAssignmentSlug,
-            templateSlug: canonicalTemplateSlug,
-            continueFromSlug: canonicalContinueFromSlug,
-          }),
-          nowIso,
-        );
-      }
+    const bindingOutdated =
+      binding === undefined ||
+      binding.target_id !== assignmentId ||
+      (hasAssignmentSlug && binding.bound_slug !== canonicalAssignmentSlug);
+    if (assignmentId !== null && resourceLinkId.length > 0 && bindingOutdated) {
+      db.prepare(
+        `INSERT OR REPLACE INTO dock_bindings (
+           school_id, platform_id, dock_kind, target_type, target_id,
+           external_context, external_resource, metadata_json, updated_at
+         ) VALUES (?, ?, ?, 'assignment', ?, ?, ?, ?, ?)`,
+      ).run(
+        schoolId,
+        input.platform.id,
+        input.dockKind,
+        assignmentId,
+        input.contextId,
+        resourceLinkId,
+        JSON.stringify({
+          assignmentSlug: canonicalAssignmentSlug,
+          templateSlug: canonicalTemplateSlug,
+          continueFromSlug: canonicalContinueFromSlug,
+        }),
+        nowIso,
+      );
     }
 
     db.prepare("UPDATE dock_platforms SET last_used_at = ? WHERE id = ?").run(
@@ -540,8 +571,13 @@ export function resolveLtiLaunchIdentityAndBindings(
       courseId,
       courseSlug,
       assignmentId,
-      preferredSlug,
+      lookupSlug,
       targetSlug,
+      // The link names an assignment, but its value cannot be a slug (e.g. a numeric LMS ID).
+      unusableReference:
+        assignmentId === null && explicitSlug === null && rawReference.length > 0
+          ? rawReference
+          : null,
       templateSlug: canonicalTemplateSlug,
       continueFromSlug: canonicalContinueFromSlug,
     };
@@ -564,8 +600,17 @@ export function resolveLtiLaunchIdentityAndBindings(
       `assignment=${encodeURIComponent(String(resolved.assignmentId))}`,
     );
   }
-  if (resolved.preferredSlug !== null) {
-    fragmentParts.push(`slug=${encodeURIComponent(resolved.preferredSlug)}`);
+  if (resolved.lookupSlug !== null) {
+    fragmentParts.push(`slug=${encodeURIComponent(resolved.lookupSlug)}`);
+  }
+  if (resolved.unusableReference !== null) {
+    // There is no address for such a link, so the web shell explains it on the start page.
+    fragmentParts.push("badLink=1");
+    if (courseRole === "teacher") {
+      fragmentParts.push(
+        `badSlug=${encodeURIComponent(shortenForDisplay(resolved.unusableReference))}`,
+      );
+    }
   }
 
   if (resolved.targetSlug !== null) {
