@@ -130,6 +130,12 @@ export type PyExpr =
 
 const AUG_OPS = new Set<PythonTokenKind>(["+=", "-=", "*=", "/=", "//=", "%="]);
 
+function unexpectedInExpression(tok: PythonToken): string {
+  return tok.kind === "NEWLINE"
+    ? "Unerwartetes Zeilenende im Ausdruck."
+    : `Unerwartetes Token '${tok.value || tok.kind}' im Ausdruck.`;
+}
+
 class PythonParser {
   private readonly tokens: readonly PythonToken[];
   private pos = 0;
@@ -204,7 +210,9 @@ class PythonParser {
     const tok = this.peek();
     if (tok.kind !== kind) {
       throw new PythonSyntaxError(
-        `Erwartet: ${expectedDesc}, gefunden: '${tok.value || tok.kind}'.`,
+        `Erwartet: ${expectedDesc}, gefunden: ${
+          tok.kind === "NEWLINE" ? "Zeilenende" : `'${tok.value || tok.kind}'`
+        }.`,
         tok.line,
         tok.col,
       );
@@ -234,7 +242,7 @@ class PythonParser {
     if (this.peek().kind !== "EOF") {
       const tok = this.peek();
       throw new PythonSyntaxError(
-        `Unerwartetes Token '${tok.value || tok.kind}' im Ausdruck.`,
+        unexpectedInExpression(tok),
         tok.line,
         tok.col,
       );
@@ -1009,7 +1017,7 @@ class PythonParser {
     }
 
     throw new PythonSyntaxError(
-      `Unerwartetes Token '${tok.value || tok.kind}' im Ausdruck.`,
+      unexpectedInExpression(tok),
       tok.line,
       tok.col,
     );

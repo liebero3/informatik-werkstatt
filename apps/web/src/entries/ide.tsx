@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import {
   COLLAB_SESSION_NOTE_MAX_LENGTH,
   OIDE_API_PREFIX,
+  isPythonDataFile,
   type AssignmentSummary,
   type CollabHandoverRequestState,
   type CollabParticipant,
@@ -3046,7 +3047,7 @@ function IdeApp() {
       moduleKind === "python" && activeWorkspace !== null
         ? Object.fromEntries(
             workspaceFiles
-              .filter((f) => f.path.toLowerCase().endsWith(".json"))
+              .filter((f) => isPythonDataFile(f.path))
               .map((f) => [f.path, f.content]),
           )
         : {},

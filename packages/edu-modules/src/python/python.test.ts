@@ -582,9 +582,36 @@ t.forward(10)
     const colors = stage.drawnSegments.map((segment) => (segment.rgba >>> 8).toString(16).padStart(6, "0"));
     expect(colors).toEqual(["56b4e9", "56b4e9", "d55e00", "009e73", "009e73"]);
 
-    expect(runPython("from werkstatt import Turtle\nTurtle().fill(3)").diagnostics[0]?.messageDe).toBe(
-      "fill() erwartet einen Farbnamen oder Hex-Wert.",
+    const colorOf = (call: string) => {
+      const run = runPython(`from werkstatt import Turtle\nt = Turtle()\nwith ${call}:\n    t.forward(10)`);
+      expect(run.diagnostics).toEqual([]);
+      const single = new HeadlessStage();
+      for (const packet of run.stagePackets) single.applyBatch(packet);
+      return single.drawnSegments[0]!.rgba;
+    };
+    expect(colorOf('t.fill(color="#56B4E9")')).toBe(colorOf('t.fill("#56B4E9")'));
+  });
+
+  it("explains a wrong use of t.fill()", () => {
+    const failureOf = (code: string) => {
+      const res = runPython(`from werkstatt import Turtle\nt = Turtle()\n${code}\n`);
+      expect(res.exitStatus, code).toBe("runtime_error");
+      expect(res.diagnostics[0]?.line).toBe(3);
+      return res.diagnostics[0]?.messageDe;
+    };
+    expect(failureOf("t.fill(3)")).toBe("fill() erwartet einen Farbnamen oder Hex-Wert.");
+    expect(failureOf("with t.fill(color=3):\n    pass")).toBe("fill() erwartet einen Farbnamen oder Hex-Wert.");
+    expect(failureOf('with t.fill(farbe="blue"):\n    pass')).toBe(
+      "fill() kennt das Argument 'farbe' nicht. Erlaubt ist nur 'color'.",
     );
+    for (const call of ['t.fill("blue", "red")', 't.fill("blue", color="red")']) {
+      expect(failureOf(`with ${call}:\n    pass`)).toBe("fill() erwartet höchstens eine Farbe.");
+    }
+    for (const call of ['t.fill("blue")', "t.fill()"]) {
+      expect(failureOf(call)).toBe(
+        "fill() füllt nur zusammen mit 'with': with t.fill(\"blue\"): und darunter eingerückt die Fläche zeichnen.",
+      );
+    }
   });
 
   it("lets functions change module variables with global", () => {
@@ -615,12 +642,84 @@ print(punkte, neu, lokal(), aussen(), punkte)
     expect(clash.diagnostics[0]?.messageDe).toBe("'a' kann nicht zugleich Parameter und 'global' sein.");
   });
 
-  it("reads Unicode escapes and computes remainders like CPython", () => {
-    const res = runPython(
-      'print("\\u00e4\\x41\\U0001F422|\\u12|")\nprint(5.5 % 0.1, -7 % 3, 7 % -3, -7.5 % 2)\nprint(1e21)',
-    );
+  it("reads Unicode escapes like CPython", () => {
+    const res = runPython('print("\\u00e4\\x41\\U0001F422|")');
     expect(res.diagnostics).toEqual([]);
-    // CPython 3: 5.5 % 0.1 == 0.0999999999999997
-    expect(res.stdout).toBe("äA🐢|\\u12|\n0.0999999999999997 2 -2 0.5\n1e+21\n");
+    expect(res.stdout).toBe("äA🐢|\n");
+  });
+
+  // CPython reports a syntax error here; the learner sees the typo in the output instead.
+  it("keeps an incomplete Unicode escape as it was typed", () => {
+    expect(runPython('print("\\u12|", f"\\u12|")').stdout).toBe("\\u12| \\u12|\n");
+  });
+
+  it("resolves escapes in f-strings only after finding the {expressions}", () => {
+    const outputOf = (source: string): string => {
+      const res = runPython(source);
+      expect(res.diagnostics, source).toEqual([]);
+      return res.stdout;
+    };
+    // Expected values from CPython 3.14.
+    expect(outputOf(String.raw`print(f'\x7b1+1\x7d')`)).toBe("{1+1}\n");
+    expect(outputOf(String.raw`print(f"\u007b{1+1}\u007d\t{{\x41}}")`)).toBe("{2}\t{A}\n");
+    expect(outputOf(String.raw`print(f"{'\n'.join(['a', 'b'])}\\{1}\"{2}\"")`)).toBe('a\nb\\1"2"\n');
+    expect(outputOf(String.raw`print(rf"\x41{'\x41'}\n", f"{7:\x2e2f}")`)).toBe("\\x41A\\n 7.00\n");
+    expect(outputOf('print(f"""a\\\nb\n{1}\\x41""")\nprint(2)')).toBe("ab\n1A\n2\n");
+    // Not allowed in CPython, but it always worked here.
+    expect(outputOf(String.raw`d = {"k": 3}
+print(f"{d[\"k\"]}")`)).toBe("3\n");
+  });
+
+  it("computes // and % from the same remainder, like CPython", () => {
+    const cases: readonly (readonly [string, string])[] = [
+      ["1 // 0.1", "9.0"],
+      ["1 % 0.1", "0.09999999999999995"],
+      ["5.5 // 0.1", "54.0"],
+      ["5.5 % 0.1", "0.0999999999999997"],
+      ["-1 // 0.1", "-10.0"],
+      ["0.3 // -0.1", "-3.0"],
+      ["-7 // 2", "-4"],
+      ["-7 % 3", "2"],
+      ["7 // -3", "-3"],
+      ["7 % -3", "-2"],
+      ["-7.5 // 2", "-4.0"],
+      ["-7.5 % 2", "0.5"],
+      ["-6 // 3", "-2"],
+      ["-6 % 3", "0"],
+      ["5 // (1e308 * 10)", "0.0"],
+      ["-5 // (1e308 * 10)", "-1.0"],
+      ["0.0 % (1e308 * 10)", "0.0"],
+      ["9007199254740991 // 2", "4503599627370495"],
+      ["1e16 // 3", "3333333333333333.0"],
+      ["-1e16 // 3", "-3333333333333335.0"],
+      // The sign of a zero shows in the direction it points to.
+      ["round(math.atan2(-0.0 // 2, -1), 3)", "-3.142"],
+      ["round(math.atan2(-5.0 // -7, -1), 3)", "3.142"],
+      ["round(math.atan2(6.0 % -3, -1), 3)", "-3.142"],
+      ["round(math.atan2(6 % -3, -1), 3)", "3.142"],
+    ];
+    for (const [expression, expected] of cases) {
+      expect(runPython(`import math\nprint(${expression})`).stdout, expression).toBe(`${expected}\n`);
+    }
+    expect(runPython("x = 1\nx //= 0.1\ny = 5.5\ny %= 0.1\nprint(x, y)").stdout).toBe(
+      "9.0 0.0999999999999997\n",
+    );
+  });
+
+  it("names the end of the line in syntax errors instead of printing a line break", () => {
+    const messageOf = (source: string) => runPython(source).diagnostics[0]?.messageDe;
+    expect(messageOf("def f():\n    global\n    x = 1\n")).toBe(
+      "Erwartet: Variablenname nach 'global', gefunden: Zeilenende.",
+    );
+    expect(messageOf("x =\n")).toBe("Unerwartetes Zeilenende im Ausdruck.");
+    expect(messageOf("x = )\n")).toBe("Unerwartetes Token ')' im Ausdruck.");
+  });
+
+  it("names the class or function when an attribute does not exist", () => {
+    const messageOf = (code: string) =>
+      runPython(`from werkstatt import GridWorld, Turtle\n${code}`).diagnostics[0]?.messageDe;
+    expect(messageOf("GridWorld.lade('x')")).toBe("'GridWorld' hat kein Attribut 'lade'. Vorhanden: load.");
+    expect(messageOf("Turtle.forward(10)")).toBe("'Turtle' hat kein Attribut 'forward'.");
+    expect(messageOf("print.laut")).toBe("'print' hat kein Attribut 'laut'.");
   });
 });

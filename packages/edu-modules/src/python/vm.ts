@@ -168,6 +168,9 @@ function pyBool(v: boolean): PyValue {
   return v ? PY_TRUE : PY_FALSE;
 }
 
+/** Type name of what `t.fill(...)` returns; it only takes effect in a `with` statement. */
+const TURTLE_FILL_CONTEXT = "TurtleFillContext";
+
 function pyInt(n: number): PyValue {
   return { kind: "int", value: Math.trunc(n) };
 }
@@ -180,7 +183,27 @@ function pyNum(n: number, forceFloat = false): PyValue {
   if (forceFloat || !Number.isInteger(n)) {
     return { kind: "float", value: n };
   }
-  return { kind: "int", value: n };
+  return { kind: "int", value: n + 0 }; // + 0: an int has no negative zero
+}
+
+/**
+ * Python's `//` and `%`: the quotient is rounded down, so the remainder has the sign of the divisor
+ * (-7 // 2 == -4, -7 % 2 == 1). The quotient is derived from the exact remainder, because `a / b` is
+ * already rounded: 1 / 0.1 gives 10, although 0.1 as a float fits only 9 times into 1.
+ */
+function floorDivMod(a: number, b: number): { readonly quotient: number; readonly remainder: number } {
+  const rest = a % b;
+  // Without its remainder, `a` is a multiple of `b`, so only a rounding error can follow the point.
+  // Exactly .5 occurs with very large numbers; Python rounds it down.
+  const divided = (a - rest) / b;
+  const below = Math.floor(divided);
+  const quotient = divided - below > 0.5 ? below + 1 : below;
+  if (rest !== 0 && rest < 0 !== b < 0) return { quotient: quotient - 1, remainder: rest + b };
+  // As in Python, a zero keeps the sign of the exact result.
+  return {
+    quotient: quotient === 0 ? 0 * (a / b) : quotient,
+    remainder: rest === 0 ? (b < 0 ? -0 : 0) : rest,
+  };
 }
 
 function pyStr(s: string, line: number): PyValue {
@@ -951,9 +974,16 @@ class PythonVm {
         const val = stmt.value !== null ? this.evalExpr(stmt.value, env) : PY_NONE;
         throw new PyReturnSignal(val);
       }
-      case "ExprStmt":
-        this.evalExpr(stmt.expr, env);
+      case "ExprStmt": {
+        const result = this.evalExpr(stmt.expr, env);
+        if (result.kind === "native" && result.typeName === TURTLE_FILL_CONTEXT) {
+          throw new PyRuntimeError(
+            "fill() füllt nur zusammen mit 'with': with t.fill(\"blue\"): und darunter eingerückt die Fläche zeichnen.",
+            stmt.line,
+          );
+        }
         return;
+      }
       case "AssignStmt": {
         const val = this.evalExpr(stmt.value, env);
         for (const target of stmt.targets) {
@@ -1465,16 +1495,13 @@ class PythonVm {
           if (b === 0) {
             throw new PyRuntimeError("Ganzzahldivision durch Null (ZeroDivisionError).", line);
           }
-          // Python floor division: -7 // 2 == -4
-          return pyNum(Math.floor(a / b), anyFloat);
+          return pyNum(floorDivMod(a, b).quotient, anyFloat);
         }
         case "%": {
           if (b === 0) {
             throw new PyRuntimeError("Modulo durch Null (ZeroDivisionError).", line);
           }
-          // Python modulo: sign follows divisor
-          const rem = a % b;
-          return pyNum(rem !== 0 && rem < 0 !== b < 0 ? rem + b : rem, anyFloat);
+          return pyNum(floorDivMod(a, b).remainder, anyFloat);
         }
         case "**": {
           const res = a ** b;
@@ -1764,6 +1791,15 @@ class PythonVm {
     }
 
     if (optional) return undefined;
+    if (obj.kind === "builtin") {
+      const available = [...(obj.attrs?.keys() ?? [])];
+      throw new PyRuntimeError(
+        `'${obj.name}' hat kein Attribut '${attr}'.${
+          available.length > 0 ? ` Vorhanden: ${available.join(", ")}.` : ""
+        }`,
+        line,
+      );
+    }
     throw new PyRuntimeError(
       `Typ '${pyTypeName(obj)}' hat kein Attribut '${attr}'.`,
       line,
@@ -2663,15 +2699,25 @@ class PythonVm {
             });
           case "fill":
             // `with t.fill("blue"):` draws and fills in that colour, then restores the pen colour.
-            return m("fill", (args, _k, _vm, line) => {
-              const color = args[0];
+            return m("fill", (args, kwargs, _vm, line) => {
+              const unknown = [...kwargs.keys()].find((name) => name !== "color");
+              if (unknown !== undefined) {
+                throw new PyRuntimeError(
+                  `fill() kennt das Argument '${unknown}' nicht. Erlaubt ist nur 'color'.`,
+                  line,
+                );
+              }
+              if (args.length + kwargs.size > 1) {
+                throw new PyRuntimeError("fill() erwartet höchstens eine Farbe.", line);
+              }
+              const color = args[0] ?? kwargs.get("color");
               if (color !== undefined && color.kind !== "str") {
                 throw new PyRuntimeError("fill() erwartet einen Farbnamen oder Hex-Wert.", line);
               }
               let previousColor = engine.penColor;
               return {
                 kind: "native",
-                typeName: "TurtleFillContext",
+                typeName: TURTLE_FILL_CONTEXT,
                 getAttr: (a) => {
                   if (a === "__enter__") {
                     return m("__enter__", (_a2, _k2, _vm2, l2) => {
@@ -3003,7 +3049,7 @@ class PythonVm {
                   line,
                 );
               }
-              return this.wrapGridRobot(bot);
+              return this.wrapGridRobot(bot, engine);
             });
           case "set_tile":
             return m("set_tile", (args, _k, _vm, line) => {
@@ -3043,11 +3089,14 @@ class PythonVm {
     };
   }
 
-  private wrapGridRobot(bot: GridRobot): PyNativeVal {
+  private wrapGridRobot(bot: GridRobot, engine: GridWorldEngine): PyNativeVal {
     const m = (name: string, fn: PyBuiltinHandler): PyValue => ({
       kind: "builtin",
       name: `GridRobot.${name}`,
-      call: fn,
+      call: (args, kwargs, vm, line) => {
+        engine.setSourceAnchor({ file: this.fileName, line });
+        return fn(args, kwargs, vm, line);
+      },
     });
     return {
       kind: "native",

@@ -1,4 +1,5 @@
 import type {
+  BinaryOp,
   BlockFiber,
   BlockNode,
   BlockProgramDocument,
@@ -210,6 +211,39 @@ function emitPythonSensor(sensor: SensorKind, mode: BlockProgramDocument["mode"]
   }
 }
 
+const COMPARISON_PRECEDENCE = 4;
+
+const PYTHON_BINARY_PRECEDENCE: Readonly<Record<BinaryOp, number>> = {
+  or: 1,
+  and: 2,
+  "==": COMPARISON_PRECEDENCE,
+  "!=": COMPARISON_PRECEDENCE,
+  "<": COMPARISON_PRECEDENCE,
+  "<=": COMPARISON_PRECEDENCE,
+  ">": COMPARISON_PRECEDENCE,
+  ">=": COMPARISON_PRECEDENCE,
+  "+": 5,
+  "-": 5,
+  "*": 6,
+  "/": 6,
+  "%": 6,
+};
+
+/** How tightly Python binds an expression; higher binds tighter (Python reference, section 6.17). */
+function pythonPrecedence(expr: ExprNode): number {
+  const sign = 7;
+  switch (expr.kind) {
+    case "binary":
+      return PYTHON_BINARY_PRECEDENCE[expr.op];
+    case "unary":
+      return expr.op === "not" ? 3 : sign;
+    case "number":
+      return expr.value < 0 ? sign : sign + 1;
+    default:
+      return sign + 1;
+  }
+}
+
 /** Names the generated program uses itself; a variable called `t` must not replace the turtle. */
 const PYTHON_RESERVED_NAMES: Readonly<Record<BlockProgramDocument["mode"], readonly string[]>> = {
   turtle: ["Turtle", "t", "_", "print", "range", "int", "str", "round"],
@@ -254,7 +288,9 @@ function startsWithPenWidth(fibers: readonly BlockFiber[]): boolean {
  *   `3 and 5` is `true` in Blocks and `5` in Python. As a condition both mean the same.
  * - Scripts running at the same time: Blocks interleaves several start scripts, and a sender with its
  *   receivers, block by block. Python runs one start script after the other, and a function call
- *   finishes before the sender goes on. The results are the same if a script ends with its broadcast.
+ *   finishes before the sender goes on. The results are the same if a script ends with its broadcast
+ *   and only one script receives it: two receivers of `a1 a2` and `b1 b2` give `a1 b1 a2 b2` in
+ *   Blocks and `a1 a2 b1 b2` in Python.
  * - Key handlers are defined, but nothing calls them, as in a Blocks run without key presses.
  * - Limits: Blocks stops after 2000 steps, Python has its own step, nesting and recursion limits.
  */
@@ -276,7 +312,13 @@ export function emitBlocksToPython(doc: BlockProgramDocument): XRayEmissionResul
     }
   };
 
-  const emitExpr = (expr: ExprNode, parenthesize = false): string => {
+  /** Adds parentheses if `expr` binds less tightly than its place in the expression requires. */
+  const emitExpr = (expr: ExprNode, minPrecedence = 0): string => {
+    const code = emitBareExpr(expr);
+    return pythonPrecedence(expr) < minPrecedence ? `(${code})` : code;
+  };
+
+  const emitBareExpr = (expr: ExprNode): string => {
     switch (expr.kind) {
       case "number":
         return String(expr.value);
@@ -289,22 +331,26 @@ export function emitBlocksToPython(doc: BlockProgramDocument): XRayEmissionResul
       case "sensor":
         return emitPythonSensor(expr.sensor, doc.mode);
       case "unary": {
-        const inner = emitExpr(expr.arg, true);
-        const rendered = expr.op === "not" ? `not ${inner}` : `-${inner}`;
-        return parenthesize ? `(${rendered})` : rendered;
+        const precedence = pythonPrecedence(expr);
+        // `-(-x)` instead of `--x`, which looks like a decrement.
+        return expr.op === "not"
+          ? `not ${emitExpr(expr.arg, precedence)}`
+          : `-${emitExpr(expr.arg, precedence + 1)}`;
       }
       case "binary": {
         const isTextJoin = expr.op === "+" && scope.typeOf(expr) === "text";
-        const emitOperand = (operand: ExprNode, needsParentheses: boolean): string =>
+        const emitOperand = (operand: ExprNode, minPrecedence: number): string =>
           isTextJoin && scope.typeOf(operand) !== "text"
             ? `str(${emitExpr(operand)})`
-            : emitExpr(operand, needsParentheses);
-        // `a + b + c` already groups from the left.
-        const leftIsSum = expr.op === "+" && expr.left.kind === "binary" && expr.left.op === "+";
-        const left = emitOperand(expr.left, !leftIsSum);
-        const right = emitOperand(expr.right, true);
-        const rendered = `${left} ${expr.op} ${right}`;
-        return parenthesize ? `(${rendered})` : rendered;
+            : emitExpr(operand, minPrecedence);
+        const precedence = pythonPrecedence(expr);
+        const isLogic = expr.op === "and" || expr.op === "or";
+        const isComparison = precedence === COMPARISON_PRECEDENCE;
+        // `a - b - c` groups from the left. `a == b == c` would be a chain with another meaning.
+        // For `and` and `or` the grouping makes no difference.
+        const left = emitOperand(expr.left, isComparison ? precedence + 1 : precedence);
+        const right = emitOperand(expr.right, isLogic ? precedence : precedence + 1);
+        return `${left} ${expr.op} ${right}`;
       }
     }
   };

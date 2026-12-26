@@ -40,6 +40,7 @@ import {
   sanitizePythonIdentifier,
   type XRayEmissionResult,
 } from "../blocks/xray.js";
+import { parsePython, type PyExpr } from "../python/parser.js";
 import { runPython, type PythonRunResult } from "../python/vm.js";
 
 const EPSILON = 1e-3;
@@ -855,14 +856,12 @@ function expectEquivalent(doc: BlockProgramDocument, label = "program"): BothRun
     }
   }
 
-  // Every drawn turtle command has to lead back to the block that caused it.
-  if (doc.mode === "turtle") {
-    const pythonBlockIds = decodeAll(python.stagePackets).map((command) =>
-      command.anchor === undefined ? undefined : emission.lineToBlockId[command.anchor.line],
-    );
-    const blockIds = decodeAll(blocks.packets).map((command) => command.anchor?.blockId);
-    expect(pythonBlockIds, context).toEqual(blockIds);
-  }
+  // Every stage command has to lead back to the block that caused it.
+  const pythonBlockIds = decodeAll(python.stagePackets).map((command) =>
+    command.anchor === undefined ? undefined : emission.lineToBlockId[command.anchor.line],
+  );
+  const blockIds = decodeAll(blocks.packets).map((command) => command.anchor?.blockId);
+  expect(pythonBlockIds, context).toEqual(blockIds);
   return runs;
 }
 
@@ -943,7 +942,8 @@ function collectFeatures(node: unknown, found: Set<string>): void {
 /**
  * Generates small, always terminating programs inside the documented contract: numbers, texts and
  * truth values stay in their own variables, divisors are not 0, and a broadcast is the last step of
- * its script. Everything else is free, including blocks that belong to the other stage.
+ * its script and has one receiver, or two with a single step each. Everything else is free,
+ * including blocks that belong to the other stage.
  */
 class ProgramGenerator {
   private readonly rng: StagePrng;
@@ -971,12 +971,19 @@ class ProgramGenerator {
       fibers.push(onBroadcast("Los geht's", [...this.blocks(1), ...(relay ? [broadcast("weiter")] : [])]));
       if (relay) fibers.push(onBroadcast("weiter", this.blocks(1)));
       main.push(broadcast("Los geht's"));
+    } else if (this.rng.nextBool(0.2)) {
+      fibers.push(onBroadcast("beide", [this.data()], "erster"), onBroadcast("beide", [this.data()], "zweiter"));
+      main.push(broadcast("beide"));
     }
     if (this.rng.nextBool(0.2)) {
       fibers.push({ id: "taste", trigger: "on_key_pressed", key: "ArrowUp", blocks: this.blocks(1) });
     }
     fibers.splice(this.rng.nextInt(0, fibers.length), 0, onStart(main));
     return program(this.mode, fibers, this.rng.nextBool(0.8) ? TEST_LEVEL : undefined);
+  }
+
+  expression(): ExprNode {
+    return this.rng.nextBool() ? this.condition(4) : bin(this.number(4), "+", this.label());
   }
 
   private blocks(depth: number): BlockNode[] {
@@ -1128,6 +1135,72 @@ class ProgramGenerator {
   }
 }
 
+/** Operands of a chain like `a and (b and c)`; the grouping does not change its value. */
+function chainOperands(expr: ExprNode, op: BinaryOp): readonly ExprNode[] {
+  return expr.kind === "binary" && expr.op === op
+    ? [...chainOperands(expr.left, op), ...chainOperands(expr.right, op)]
+    : [expr];
+}
+
+/** Writes an expression with every pair of parentheses, for comparing with `describePython`. */
+function describeBlocks(expr: ExprNode): string {
+  switch (expr.kind) {
+    case "unary":
+      return `(${expr.op} ${describeBlocks(expr.arg)})`;
+    case "binary":
+      return expr.op === "and" || expr.op === "or"
+        ? `(${chainOperands(expr, expr.op).map(describeBlocks).join(` ${expr.op} `)})`
+        : `(${describeBlocks(expr.left)} ${expr.op} ${describeBlocks(expr.right)})`;
+    case "number":
+      return expr.value < 0 ? `(- ${-expr.value})` : String(expr.value);
+    case "string":
+      return JSON.stringify(expr.value);
+    default:
+      return "operand";
+  }
+}
+
+/** The same notation for parsed Python. `str(...)` is part of the contract for texts, not of the structure. */
+function describePython(expr: PyExpr): string {
+  switch (expr.kind) {
+    case "UnaryExpr":
+      return `(${expr.op} ${describePython(expr.operand)})`;
+    case "BinaryExpr":
+      return `(${describePython(expr.left)} ${expr.op} ${describePython(expr.right)})`;
+    case "BoolOpExpr":
+      return `(${expr.values.map(describePython).join(` ${expr.op} `)})`;
+    case "CompareExpr":
+      return `(${[expr.left, ...expr.comparators].map(describePython).join(` ${expr.ops.join(",")} `)})`;
+    case "NumberLit":
+      return String(expr.value);
+    case "StringLit":
+      return JSON.stringify(expr.value);
+    case "CallExpr":
+      return expr.callee.kind === "NameExpr" && expr.callee.name === "str"
+        ? describePython(expr.args[0]!.value)
+        : "operand";
+    default:
+      return "operand";
+  }
+}
+
+/** All variants of the code with one pair of grouping parentheses (not of a call) removed. */
+function withoutOnePair(code: string): readonly string[] {
+  const variants: string[] = [];
+  const open: number[] = [];
+  for (const { 0: found, index } of code.matchAll(/"(?:\\.|[^"\\])*"|[()]/g)) {
+    if (found === "(") {
+      open.push(index);
+    } else if (found === ")") {
+      const start = open.pop()!;
+      if (!/\w$/.test(code.slice(0, start))) {
+        variants.push(`${code.slice(0, start)}${code.slice(start + 1, index)}${code.slice(index + 1)}`);
+      }
+    }
+  }
+  return variants;
+}
+
 const NUMBER_VARS = ["länge", "x", "Punkte 1"] as const;
 const COLORS = ["#D55E00", "blue", "gibt es nicht"] as const;
 const TEXTS = ["Hallo", 'mit "Zitat" und \\', "Tab\tund\nZeile", "Größe 5 €", "Trenner\u2028\u0007", ""] as const;
@@ -1222,6 +1295,34 @@ describe("Blocks → Python equivalence", () => {
     );
   });
 
+  it("keeps the structure of 2000 generated expressions, with no parentheses to spare", () => {
+    // Values can agree by chance (1 * 2 + 0), so this compares what the parser reads.
+    const read = (code: string): string => {
+      const stmt = parsePython(code).body[0]!;
+      return stmt.kind === "ExprStmt" ? describePython(stmt.expr) : stmt.kind;
+    };
+    let removable = 0;
+    for (let seed = 1; seed <= 2000; seed += 1) {
+      const value = new ProgramGenerator(seed).expression();
+      const { code } = emitBlocksToPython(program("turtle", [onStart([say(value)])]));
+      const line = code.trimEnd().split("\n").at(-1)!.slice("print(".length, -1);
+      const expected = describeBlocks(value);
+      expect(read(line), line).toBe(expected);
+      for (const without of withoutOnePair(line)) {
+        if (without.includes("--")) continue; // `-(-3)` is easier to read than `--3`.
+        removable += 1;
+        let meaning = "syntax error";
+        try {
+          meaning = read(without);
+        } catch {
+          // Needed: without the pair this is no longer Python.
+        }
+        expect(meaning, `${line}\n${without}`).not.toBe(expected);
+      }
+    }
+    expect(removable).toBeGreaterThan(500);
+  });
+
   describe("contract: made equal by the generated code", () => {
     const codeOf = (doc: BlockProgramDocument): readonly string[] =>
       expectEquivalent(doc).emission.code.trimEnd().split("\n");
@@ -1278,6 +1379,67 @@ describe("Blocks → Python equivalence", () => {
       expect(startsAtZero([set("x", num(1)), change("x", num(5))])).toBe(false);
       expect(startsAtZero([ifElse([set("x", num(1))], [set("x", num(2))]), say(ref("x"))])).toBe(false);
       expect(startsAtZero([repeat(num(2), [set("x", num(1))]), say(ref("x"))])).toBe(false);
+    });
+
+    it("starts a variable at 0 if only one of two broadcasts comes after setting it", () => {
+      const startsAtZero = (first: readonly BlockNode[], second: readonly BlockNode[]): boolean =>
+        codeOf(
+          program("turtle", [
+            onStart([
+              block({
+                kind: "if_else",
+                cond: bool(false),
+                thenBody: [...first, broadcast("zeige")],
+                elseBody: [...second, broadcast("zeige")],
+              }),
+            ]),
+            onBroadcast("zeige", [say(ref("x"))]),
+          ]),
+        ).includes("x = 0");
+      const setX = () => [set("x", num(1))];
+      expect(startsAtZero([], setX())).toBe(true);
+      expect(startsAtZero(setX(), [])).toBe(true);
+      const setY = () => [set("y", num(1))];
+      expect(startsAtZero(setX(), setY())).toBe(true);
+      expect(startsAtZero(setY(), setX())).toBe(true);
+      expect(startsAtZero(setX(), setX())).toBe(false);
+    });
+
+    it("writes only the parentheses that are needed", () => {
+      const codeFor = (value: ExprNode): string =>
+        codeOf(program("turtle", [onStart([set("a", num(7)), say(value)])])).at(-1)!;
+      const a = ref("a");
+      const sum = bin(a, "+", num(1));
+      const isOne = bin(a, "==", num(1));
+      const examples: readonly (readonly [ExprNode, string])[] = [
+        [bin(bin(a, "*", num(2)), "+", num(1)), "a * 2 + 1"],
+        [bin(sum, "*", num(2)), "(a + 1) * 2"],
+        [bin(a, "-", bin(num(5), "-", num(1))), "a - (5 - 1)"],
+        [bin(a, "/", bin(num(4), "*", num(2))), "a / (4 * 2)"],
+        [bin(bin(a, "%", num(2)), "==", num(0)), "a % 2 == 0"],
+        [bin(isOne, "or", bin(sum, "<", num(9))), "a == 1 or a + 1 < 9"],
+        [bin(bin(isOne, "or", isOne), "and", isOne), "(a == 1 or a == 1) and a == 1"],
+        [bin(isOne, "and", bin(isOne, "and", isOne)), "a == 1 and a == 1 and a == 1"],
+        // Without parentheses Python would read a chain: a == 1 and 1 == True.
+        [bin(isOne, "==", bool(true)), "(a == 1) == True"],
+        [bin(bool(true), "!=", isOne), "True != (a == 1)"],
+        [not(isOne), "not a == 1"],
+        [bin(not(isOne), "==", isOne), "(not a == 1) == (a == 1)"],
+        [not(bin(isOne, "and", isOne)), "not (a == 1 and a == 1)"],
+        [bin(not(isOne), "and", isOne), "not a == 1 and a == 1"],
+        [neg(sum), "-(a + 1)"],
+        [neg(neg(num(-3))), "-(-(-3))"],
+        [bin(neg(a), "*", num(-2)), "-a * -2"],
+        [bin(text("a: "), "+", bin(a, "*", num(2))), '"a: " + str(a * 2)'],
+      ];
+      for (const [value, expected] of examples) expect(codeFor(value)).toBe(`print(${expected})`);
+      const even = block({
+        kind: "if_else",
+        cond: bin(bin(a, "%", num(2)), "==", num(0)),
+        thenBody: [],
+        elseBody: [],
+      });
+      expect(codeOf(program("turtle", [onStart([set("a", num(7)), even])]))).toContain("if a % 2 == 0:");
     });
 
     it("restores the pen colour after a filled area", () => {
@@ -1432,6 +1594,16 @@ describe("Blocks → Python equivalence", () => {
       );
       expect(sender.blocks.stdout).toEqual(["Empfänger 1", "Sender 1", "Empfänger 2", "Sender 2"]);
       expect(sender.python.stdout).toBe("Empfänger 1\nEmpfänger 2\nSender 1\nSender 2\n");
+
+      const twoReceivers = runBoth(
+        program("turtle", [
+          onStart([broadcast("los")]),
+          onBroadcast("los", count("a"), "a"),
+          onBroadcast("los", count("b"), "b"),
+        ]),
+      );
+      expect(twoReceivers.blocks.stdout).toEqual(["a1", "b1", "a2", "b2"]);
+      expect(twoReceivers.python.stdout).toBe("a1\na2\nb1\nb2\n");
     });
 
     it("defines key handlers without calling them", () => {
