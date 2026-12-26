@@ -26,6 +26,7 @@ import { getNrwStdlibSources } from "./nrw-sources.js";
 import { getPixelStdlibSource } from "./pixel-bridge.js";
 import { getPlotStdlibSource } from "./plot-bridge.js";
 import { getQ2StdlibSources } from "./q2-sources.js";
+import { getScannerStdlibSources } from "./scanner-bridge.js";
 import { extractDeclaredTypeNames } from "./source-scan.js";
 import { getTurtleStdlibSource } from "./turtle-bridge.js";
 
@@ -282,6 +283,8 @@ export interface RunJUnitOptions extends Omit<CompileAndRunOptions, "debug"> {
   readonly includePixel?: boolean;
   /** Include `Plot` class automatically (default: `true`). */
   readonly includePlot?: boolean;
+  /** Include `Scanner` (default: true). */
+  readonly includeScanner?: boolean;
 }
 
 function normalizeInputs(files: string | readonly SourceFileInput[]): readonly SourceFileInput[] {
@@ -324,6 +327,9 @@ export function runJUnitTests(
   }
   if (options.includePlot !== false && !declaredTypes.has("Plot")) {
     stdlibFiles.push(getPlotStdlibSource());
+  }
+  if (options.includeScanner !== false) {
+    stdlibFiles.push(...getScannerStdlibSources(userFiles));
   }
   if (!declaredTypes.has("Assertions")) {
     stdlibFiles.push({ uri: "stdlib:///junit/Assertions.java", source: JUNIT_ASSERTIONS_SOURCE });
