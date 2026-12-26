@@ -150,7 +150,7 @@ type JumpScope =
   | { readonly kind: "label"; readonly name: string; readonly breakLabel: number }
   | { readonly kind: "switchExpression"; readonly dst: number; readonly exprType: JavaType; readonly endLabel: number }
   /** `try` with `finally`: whoever leaves it runs a copy of `block` first. */
-  | { readonly kind: "finally"; readonly block: SyntaxNode; readonly firstLocal: number };
+  | { readonly kind: "finally"; readonly block: SyntaxNode; readonly firstLocal: number; readonly scopeCount: number };
 
 class RegAllocator {
   private top: number;
@@ -257,6 +257,17 @@ class RegAllocator {
     for (const local of this.debugLocals.slice(first, end)) {
       (local.hidden ??= []).push({ fromPc, toPc: this.fb.currentPc });
     }
+  }
+
+  get scopeCount(): number {
+    return this.scopes.length;
+  }
+
+  /** The code compiled inside only knows the variables of the first `count` scopes. */
+  inOuterScopes(count: number, compileInside: () => void): void {
+    const innerScopes = this.scopes.splice(count);
+    compileInside();
+    this.scopes.push(...innerScopes);
   }
 
   lookupLocal(name: string): number {
@@ -552,11 +563,11 @@ class JavaBytecodeCompiler {
       }
     }
     const hiddenStatics: string[] = [];
-    // A superclass comes before its subclasses, which have to initialize it.
+    // A superclass or interface comes before the classes that have to initialize it.
     const orderedClasses = this.topologicalSortClasses();
     for (const cls of orderedClasses) {
       const isLazy =
-        this.startValues.needInitializer(cls) || (cls.superClassName !== null && this.lazyClasses.has(cls.superClassName));
+        this.startValues.needInitializer(cls) || this.initializedBefore(cls).some((name) => this.lazyClasses.has(name));
       if (!isLazy) continue;
       this.lazyClasses.add(cls.name);
       hiddenStatics.push(`${INIT_STARTED_PREFIX}${cls.name}`);
@@ -743,8 +754,8 @@ class JavaBytecodeCompiler {
     const visit = (cls: ClassSymbol): void => {
       if (visited.has(cls.name)) return;
       visited.add(cls.name);
-      if (cls.superClassName !== null) {
-        const sup = this.model.classes.get(cls.superClassName);
+      for (const name of [cls.superClassName, ...cls.interfaceNames]) {
+        const sup = name !== null ? this.model.classes.get(name) : undefined;
         if (sup) visit(sup);
       }
       result.push(cls);
@@ -753,6 +764,25 @@ class JavaBytecodeCompiler {
       visit(cls);
     }
     return result;
+  }
+
+  /**
+   * What Java initializes before the class: the superclass, then every inherited interface with a
+   * method that is neither `abstract` nor `static` (JLS §12.4.2). Interfaces initialize nothing else.
+   */
+  private initializedBefore(cls: ClassSymbol): readonly string[] {
+    if (cls.isInterface) return [];
+    const names = new Set<string>(cls.superClassName !== null ? [cls.superClassName] : []);
+    const collect = (interfaceNames: readonly string[]): void => {
+      for (const name of interfaceNames) {
+        const iface = this.model.classes.get(name);
+        if (iface === undefined) continue;
+        collect(iface.interfaceNames);
+        if (iface.methods.some((m) => !m.isStatic && hasBody(m))) names.add(name);
+      }
+    };
+    collect(cls.interfaceNames);
+    return [...names];
   }
 
   private findMainMethod(): MethodSymbol {
@@ -1037,7 +1067,7 @@ class JavaBytecodeCompiler {
     this.emitLoadInt(fb, startedReg, 1);
     fb.emitABC(OpCode.SET_FIELD, staticsReg, this.staticFieldIndex.get(`${INIT_STARTED_PREFIX}${cls.name}`)!, startedReg);
     regs.restoreTop(0);
-    if (cls.superClassName !== null) this.emitInitializerCall(fb, regs, cls.superClassName);
+    for (const name of this.initializedBefore(cls)) this.emitInitializerCall(fb, regs, name);
 
     this.compileEnumConstants(fb, regs, cls);
     for (const [i, { isStatic, code }] of cls.initializers.entries()) {
@@ -1096,8 +1126,8 @@ class JavaBytecodeCompiler {
   private emitClassInitialization(fb: FunctionBuilder, regs: RegAllocator, className: string): void {
     if (this.inCaseLabel) return;
     // Code of a class only runs once the class and its superclasses are initialized. The class
-    // with `main` is the first one of all.
-    const started = this.currentClass !== null ? [this.currentClass, this.mainClass!] : [];
+    // with `main` is the first one of all. A superclass may call a method of an interface earlier.
+    const started = this.currentClass !== null ? [this.currentClass, this.mainClass!].filter((c) => !c.isInterface) : [];
     if (started.some((cls) => this.isOrExtends(cls, className))) return;
     this.emitInitializerCall(fb, regs, className);
   }
@@ -2150,7 +2180,8 @@ class JavaBytecodeCompiler {
           this.compileBlock(fb, regs, tryBlock);
           return;
         }
-        this.inJumpScope({ kind: "finally", block: finBlock, firstLocal: regs.debugLocals.length }, () => {
+        const { debugLocals, scopeCount } = regs;
+        this.inJumpScope({ kind: "finally", block: finBlock, firstLocal: debugLocals.length, scopeCount }, () => {
           this.compileBlock(fb, regs, tryBlock);
         });
         this.compileBlock(fb, regs, finBlock);
@@ -2222,7 +2253,7 @@ class JavaBytecodeCompiler {
       hasRun = true;
       const startPc = fb.currentPc;
       this.jumpScopes = scopes.slice(0, i);
-      this.compileBlock(fb, regs, scope.block);
+      regs.inOuterScopes(scope.scopeCount, () => this.compileBlock(fb, regs, scope.block));
       regs.hideLocals(scope.firstLocal, localCount, startPc);
     }
     this.jumpScopes = scopes;
@@ -3502,8 +3533,8 @@ class JavaBytecodeCompiler {
     for (const type of this.model.exprTypes.values()) {
       if (type.kind === "array") add(type.element);
     }
-    for (const field of this.staticFieldsOrdered) {
-      if (this.model.classes.get(field.className)?.isEnum === true) add(field.type);
+    for (const cls of this.model.classes.values()) {
+      if (cls.isEnum === true) add(makeClassType(cls.name));
     }
     this.knownArrayElementTypes = [...found.values()];
     return this.knownArrayElementTypes;

@@ -668,6 +668,24 @@ function findEnclosingNode(
   return best;
 }
 
+function findEnclosingClass(model: SemanticModel, root: SyntaxNode, offset: number): ClassSymbol | undefined {
+  const node = findEnclosingNode(
+    root,
+    offset,
+    (n) =>
+      n.kind === SyntaxKind.ClassDecl ||
+      n.kind === SyntaxKind.InterfaceDecl ||
+      n.kind === SyntaxKind.RecordDecl ||
+      n.kind === SyntaxKind.EnumDecl,
+  );
+  // Code outside of all classes belongs to the class of the file.
+  if (node === null) return [...model.classes.values()].find((c) => c.isCompactImplicit);
+  const idents = node.tokens().filter((t) => t.kind === TokenKind.Identifier);
+  const isRecordWord = node.kind === SyntaxKind.RecordDecl && idents.length >= 2 && idents[0]!.text === "record";
+  const name = idents[isRecordWord ? 1 : 0]?.text;
+  return name !== undefined ? model.classes.get(name) : undefined;
+}
+
 function findDirectToken(node: SyntaxNode, kind: TokenKind): SyntaxToken | null {
   for (const tok of node.tokens()) {
     if (tok.kind === kind) return tok;
@@ -934,6 +952,8 @@ export class JavaLanguageService {
       }
     };
 
+    const enclosingClass = findEnclosingClass(model, root, dotOffset);
+
     // Builtin static/special receivers
     if (recvSym?.kind === "system_out") {
       addBuiltinSpecs(SYSTEM_OUT_MEMBERS);
@@ -948,7 +968,7 @@ export class JavaLanguageService {
     if (recvSym?.kind === "class_ref") {
       const cls = model.classes.get(recvSym.className);
       if (cls) {
-        this.collectClassMembers(model, cls, undefined, true, addItem);
+        this.collectClassMembers(model, cls, enclosingClass, undefined, true, addItem);
       }
       return sortCompletions(rawItems);
     }
@@ -964,7 +984,7 @@ export class JavaLanguageService {
       const cls = model.classes.get(recvType.name);
       if (cls) {
         const subst = buildSubstMap(cls, recvType.typeArgs);
-        this.collectClassMembers(model, cls, subst, false, addItem);
+        this.collectClassMembers(model, cls, enclosingClass, subst, false, addItem);
       }
       addBuiltinSpecs(objectMembers(recvType.name));
     }
@@ -975,6 +995,8 @@ export class JavaLanguageService {
   private collectClassMembers(
     model: SemanticModel,
     cls: ClassSymbol,
+    /** Class the completed code is part of. */
+    from: ClassSymbol | undefined,
     subst: ReadonlyMap<string, JavaType> | undefined,
     staticOnly: boolean,
     addItem: (
@@ -997,9 +1019,11 @@ export class JavaLanguageService {
 
       const isDirect = cur.name === cls.name;
       const boost = isDirect ? 30 : 10;
+      const isHidden = (member: { readonly isPrivate?: boolean }): boolean =>
+        member.isPrivate === true && !(isDirect && from !== undefined && model.canAccessPrivate(from.name, cur.name));
 
       for (const field of cur.fields.values()) {
-        if (staticOnly !== field.isStatic) continue;
+        if (staticOnly !== field.isStatic || isHidden(field)) continue;
         if (field.name.startsWith("$")) continue;
         if (cur.isRecord && !field.isStatic) continue;
         const ft = subst ? substituteTypeParams(field.type, subst) : field.type;
@@ -1014,7 +1038,9 @@ export class JavaLanguageService {
       }
 
       for (const method of cur.methods) {
-        if (staticOnly !== method.isStatic) continue;
+        if (staticOnly !== method.isStatic || isHidden(method)) continue;
+        // Only the interface itself has its `static` methods.
+        if (method.isStatic && cur.isInterface && !isDirect) continue;
         if (method.name.startsWith("$")) continue;
         const sig = formatMethodSignature(method.name, method.returnType, method.params, subst);
         const key = `${method.name}(${method.params.map((p) => formatJavaType(p.type)).join(",")})`;
@@ -1126,26 +1152,10 @@ export class JavaLanguageService {
     }
 
     // 2. Enclosing class / record / enum fields & methods
-    const enclosingClassNode = findEnclosingNode(
-      root,
-      offset,
-      (n) =>
-        n.kind === SyntaxKind.ClassDecl ||
-        n.kind === SyntaxKind.InterfaceDecl ||
-        n.kind === SyntaxKind.RecordDecl ||
-        n.kind === SyntaxKind.EnumDecl,
-    );
-    if (enclosingClassNode !== null) {
-      const idents = enclosingClassNode.tokens().filter((t) => t.kind === TokenKind.Identifier);
-      const classNameTok =
-        enclosingClassNode.kind === SyntaxKind.RecordDecl && idents.length >= 2 && idents[0]!.text === "record"
-          ? idents[1]!
-          : (idents[0] ?? null);
-      const cls = classNameTok ? model.classes.get(classNameTok.text) : undefined;
-      if (cls) {
-        this.collectClassMembers(model, cls, undefined, false, addItem);
-        this.collectClassMembers(model, cls, undefined, true, addItem);
-      }
+    const enclosingClass = findEnclosingClass(model, root, offset);
+    if (enclosingClass) {
+      this.collectClassMembers(model, enclosingClass, enclosingClass, undefined, false, addItem);
+      this.collectClassMembers(model, enclosingClass, enclosingClass, undefined, true, addItem);
     }
 
     // 3. Visible classes (user + NRW stdlib + Turtle + builtins)

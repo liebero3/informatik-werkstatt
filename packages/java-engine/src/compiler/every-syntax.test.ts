@@ -232,6 +232,20 @@ const REJECTED_FORMS: Record<string, Program> = {
     declarations: "interface I {\n{ } // !\n}",
     rejected: "Ein Block in geschweiften Klammern darf nicht direkt im Interface stehen.",
   },
+  "a local variable without a name": { statements: "int _ = args.length; // !", rejected: notSupported("Variablen ohne Namen (_)") },
+  "a second variable without a name": { statements: "int a = 1, _ = 2; // !", rejected: notSupported("Variablen ohne Namen (_)") },
+  "a loop variable without a name": { statements: "for (int _ : new int[] {1, 2}) { } // !", rejected: notSupported("Variablen ohne Namen (_)") },
+  "a counting variable without a name": { statements: "for (int _ = 0; ; ) { break; } // !", rejected: notSupported("Variablen ohne Namen (_)") },
+  "an exception without a name": { statements: "try { }\ncatch (RuntimeException _) { } // !", rejected: notSupported("Variablen ohne Namen (_)") },
+  "a pattern variable without a name": { statements: "Object o = 1; if (o instanceof String _) { } // !", rejected: notSupported("Variablen ohne Namen (_)") },
+  "a statement in front of super": {
+    declarations: "class A { A(int x) { } A() { } }\nclass B extends A {\nB() {\nint y = 4;\nsuper(y); // !\n} }",
+    rejected: notSupported("'super(...)' an dieser Stelle"),
+  },
+  "a statement in front of this": {
+    declarations: "class A { A(int x) { }\nA() {\nint y = 4;\nthis(y); // !\n} }",
+    rejected: notSupported("'this(...)' an dieser Stelle"),
+  },
   "the object of an outer class": {
     declarations: "class A { int v; class B {\nint f() { return A.this.v; } // !\n} }",
     rejected: notSupported("'A.this' an dieser Stelle"),
@@ -260,11 +274,78 @@ const INCOMPLETE_PROGRAMS: Record<string, Program> = {
       "interface I { default int f() { return 1; } }\ninterface J { default int f() { return 2; } }\nclass A implements I, J { } // !",
     rejected: "'A' erbt die Methode 'f()' aus mehreren Interfaces und muss sie selbst festlegen.",
   },
+  "a parameter without a name": {
+    declarations: "class A {\nstatic void f(int _) { } // !\n}",
+    rejected: notSupported("Variablen ohne Namen (_)"),
+  },
+  "a field without a name": { declarations: "class A {\nint _ = 1; // !\n}", rejected: notSupported("Variablen ohne Namen (_)") },
+  "a private field of another class": {
+    declarations: "class A { private int x; }",
+    statements: "System.out.println(new A().x); // !",
+    rejected: "Das Attribut 'x' ist in 'A' 'private'.",
+  },
+  "a private method of another class": {
+    declarations: "class A { private int f() { return 1; } }",
+    statements: "System.out.println(new A().f()); // !",
+    rejected: "Die Methode 'f' ist in 'A' 'private'.",
+  },
+  "a static method of an interface on an object": {
+    declarations: "interface I { static int f() { return 1; } }\nclass A implements I { }",
+    statements: "I i = new A(); i.f(); // !",
+    rejected: "'f' ist eine statische Methode des Interfaces 'I'.",
+  },
+  "a method that does not fit the inherited one": {
+    declarations: "class A { int f() { return 1; } }\nclass B extends A {\ndouble f() { return 2; } // !\n}",
+    rejected: "Die Methode 'f()' in 'B' passt nicht zu der aus 'A'.",
+  },
+  "a constructor without super": {
+    declarations: "class A { A(int x) { } }\nclass B extends A {\nB() { } // !\n}",
+    rejected: "Im Konstruktor von 'B' fehlt der Aufruf 'super(...)'.",
+  },
+  "a constant that exists twice": {
+    declarations: "interface I { int X = 1; }\ninterface J { int X = 2; }\nclass A implements I, J {\nint f() { return X; } // !\n}",
+    rejected: "'X' gibt es sowohl in 'I' als auch in 'J'.",
+  },
+  "a constant without a value": { declarations: "interface I {\nint X; // !\n}", rejected: "Der Konstanten 'X' fehlt ein Wert." },
+  "a class name as a value": { statements: "System.out.println(Character); // !", rejected: "Unbekanntes Symbol: Variable 'Character' wurde nicht gefunden." },
   "a method without body": { declarations: "class A {\nint f(); // !\n}", rejected: "Die Methode 'f' hat keinen Inhalt." },
   "new with an abstract class": { declarations: "abstract class A { }", statements: "new A(); // !", rejected: "Von 'A' kann kein Objekt mit 'new' erzeugt werden." },
   "super for a method without body": {
     declarations: "abstract class A { abstract int f(); }\nclass B extends A {\nint f() { return super.f(); } // !\n}",
     rejected: "Die Methode 'f()' hat in 'A' keinen Inhalt.",
+  },
+};
+
+/** Forms that share their kind of node with another program but once gave a wrong result. */
+const VARIANTS: Record<string, Program> = {
+  "a field of an interface without modifiers": {
+    declarations: "interface I { int X = 5; default int f() { return X; } }\nclass A implements I { int y = 99; }",
+    statements: "System.out.println(new A().f() + I.X + A.X);",
+    prints: "15",
+  },
+  "a start value of an interface with a call": {
+    declarations:
+      "interface I { int X = Main.twice(4); default int f() { return X; } }\nclass A implements I { }",
+    statements: "System.out.println(new A().f());\n}\nstatic int twice(int x) {\nSystem.out.println(x);\nreturn x * 2;",
+    prints: "4 8",
+  },
+  "private and static methods of an interface": {
+    declarations:
+      "interface I { static int s(int x) { return x; } private int p() { return s(2); } default int f() { return p(); } }\nclass A implements I { double s(double x) { return x / 2; } double g() { return s(5); } }",
+    statements: "System.out.println(new A().f() + new A().g());",
+    prints: "4.5",
+  },
+  "toString() declared in an interface": {
+    declarations: "interface I { String toString(); }\nclass A implements I { }",
+    statements: "I i = new A(); System.out.println(i.toString().startsWith(\"A@\"));",
+    prints: "true",
+  },
+  "an enum without constants": { declarations: "enum E { }", statements: "System.out.println(E.values().length);", prints: "0" },
+  "an enum without constants nobody uses": { declarations: "enum E { }", statements: "System.out.println(1);", prints: "1" },
+  "super with a type argument": {
+    declarations: `${BOX}\nclass W extends Box<String> { W() { super("ab"); } int f() { return super.get().length() + v.length(); } }`,
+    statements: "System.out.println(new W().f());",
+    prints: "4",
   },
 };
 
@@ -285,6 +366,10 @@ describe("every kind of syntax runs like Java or is rejected", () => {
       expect(kindsIn(root)).toContain(SyntaxKind[name as keyof typeof SyntaxKind]);
       expectOutcome(program);
     });
+  }
+
+  for (const [name, program] of Object.entries(VARIANTS)) {
+    it(name, () => expectOutcome(program));
   }
 
   for (const [name, program] of Object.entries(REJECTED_FORMS)) {

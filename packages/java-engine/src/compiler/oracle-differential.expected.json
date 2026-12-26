@@ -109,5 +109,13 @@
   "synchronized runs its block, assert does nothing": "make\nim Block\n6 3\nEnde\n",
   "a nested class uses the static fields of the outer class": "21\n",
   "enums and records with static members and their own constructors": "TIMES 2 12 7 2\n0 true\nFraction[z=-1, n=2] Fraction[z=-3, n=2]\ntrue 5\ntrue\n",
-  "a toString method that returns null and a record with null": "null\nnull\nE[s=null, o=null] 0 true\n"
+  "a toString method that returns null and a record with null": "null\nnull\nE[s=null, o=null] 0 true\n",
+  "fields of interfaces are constants of the interface and everything below it": "5 104 6 5 10\n5 5 5 5 5\nGrenze-101010\n9\n2\n3\nmax\n",
+  "a class initializes its interfaces with default methods": "init\nmain\nHallo Welt\nHallo Main\ninit Parent\ninit Base\ninit Second\ninit Impl\n10\ninit OnlyFields\n10\ninit Texts\n5\n",
+  "private methods and static methods of interfaces are not inherited": "Sub:double:5.0\nSub\nBase:int:5\nBase\nA:5.0A6.0hidden1I:2I:7\ndouble 1.0\n2\n9\n",
+  "Object methods redeclared in an interface or next to an overload": "true true false true\ntrue true true true\ntrue true\nBB7SuperA\nCircle\ntrue false false\n",
+  "an enum without constants": "0\ntrue\n",
+  "an enum without constants nobody uses": "ok\n",
+  "type arguments of superclasses and interfaces": "HI22233\n3NEU33\nCELL444strstrstr44str\n2\nVIER454\nstored 3\nrohroh\n",
+  "a division by a binary zero in a class nobody uses": "ok\n"
 }

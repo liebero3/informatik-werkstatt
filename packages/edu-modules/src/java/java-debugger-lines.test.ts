@@ -1640,6 +1640,50 @@ public class Main {
     ]);
   });
 
+  it("keeps the variables of a try block apart from pattern variables with the same name in finally", () => {
+    const session = start(`public class Main {
+  static int text(Object b) {
+    try {
+      int s = 1;
+      return s;
+    } finally {
+      if (b instanceof String s)
+        System.out.println(s);
+    }
+  }
+  static void loop(Object b) {
+    for (int i = 0; i < 2; i++) {
+      try {
+        int s = 4;
+        if (i == 0) continue;
+        System.out.println(s);
+      } finally {
+        System.out.println(b instanceof String s && s.length() > 2 ? s : "-");
+      }
+    }
+  }
+  public static void main(String[] args) {
+    System.out.println(text("world"));
+    loop("abc");
+  }
+}
+`);
+    const steps = trace(session);
+    expect(steps.filter((l) => l.startsWith("Main.text"))).toEqual([
+      'Main.text 4: b="world"',
+      'Main.text 5: b="world" s=1',
+      'Main.text 7: b="world"',
+      'Main.text 8: b="world" s="world"',
+      'Main.text 5: b="world" s=1',
+    ]);
+    expect(steps.filter((l) => l.startsWith("Main.loop 15"))).toEqual([
+      'Main.loop 15: b="abc" i=0 s=4',
+      'Main.loop 15: b="abc" i=0 s=4',
+      'Main.loop 15: b="abc" i=1 s=4',
+    ]);
+    expect(session.steps.at(-1)!.halted).toBe(true);
+  });
+
   it("stops in static blocks with their variables, but not on start values", () => {
     const session = start(`class Counter {
   static int first = 5;

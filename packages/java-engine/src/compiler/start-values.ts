@@ -138,7 +138,7 @@ export class StartValueRules {
   private isNonZero(uri: FileUri, divisor: SyntaxNode): boolean {
     const type = this.model.exprTypes.get(makeNodeKey(uri, divisor.id));
     if (type?.kind === "primitive" && type.name === "double") return true;
-    return divisor.kind === SyntaxKind.LiteralExpr && /[1-9a-f]/i.test(divisor.tokens()[0]!.text.replace(/^0x/i, ""));
+    return divisor.kind === SyntaxKind.LiteralExpr && /[1-9a-f]/i.test(divisor.tokens()[0]!.text.replace(/^0[xb]/i, ""));
   }
 
   /** The value is the same whenever it is computed, and computing it changes nothing else. */
