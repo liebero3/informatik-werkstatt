@@ -171,6 +171,8 @@ describe("Hexagonal LMS Docks (LTI 1.3 Advantage & Isolated LTI 1.1 Compat)", ()
     const courseId = Number.parseInt(fragment.get("course")!, 10);
     const assignmentId = Number.parseInt(fragment.get("assignment")!, 10);
     expect(fragment.get("slug")).toBe("q1-db/instahub-u1");
+    // The web shell only follows `next`; without it every launch ends on the start page.
+    expect(fragment.get("next")).toMatch(/^\/app\/kurs\/.+\/aufgabe\/q1-db\/instahub-u1$/);
 
     const exchangeRes = await backend.app.inject({
       method: "POST",

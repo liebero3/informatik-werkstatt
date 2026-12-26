@@ -518,7 +518,21 @@ export function resolveLtiLaunchIdentityAndBindings(
       input.platform.id,
     );
 
-    return { userId, courseId, assignmentId, preferredSlug };
+    // Address of the assignment in the web app; the web shell opens it after the code exchange.
+    const target =
+      assignmentId === null
+        ? undefined
+        : (db
+            .prepare(
+              `SELECT c.slug AS course_slug, a.slug AS assignment_slug
+                 FROM assignments a JOIN courses c ON c.id = a.course_id
+                WHERE a.id = ?`,
+            )
+            .get(assignmentId) as
+            | { course_slug: string; assignment_slug: string }
+            | undefined);
+
+    return { userId, courseId, assignmentId, preferredSlug, target };
   }, "lti:resolve-launch");
 
   // 5. Mint 30-second one-time handoff code (Safari-ITP safe: zero third-party cookies!).
@@ -540,6 +554,12 @@ export function resolveLtiLaunchIdentityAndBindings(
   }
   if (resolved.preferredSlug !== null) {
     fragmentParts.push(`slug=${encodeURIComponent(resolved.preferredSlug)}`);
+  }
+
+  if (resolved.target !== undefined) {
+    const encodeSlug = (slug: string) => slug.split("/").map(encodeURIComponent).join("/");
+    const next = `/app/kurs/${encodeSlug(resolved.target.course_slug)}/aufgabe/${encodeSlug(resolved.target.assignment_slug)}`;
+    fragmentParts.push(`next=${encodeURIComponent(next)}`);
   }
 
   return {
