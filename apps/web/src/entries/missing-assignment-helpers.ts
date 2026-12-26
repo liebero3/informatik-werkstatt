@@ -1,8 +1,6 @@
 import {
   CANONICAL_SLUG_PATTERN,
-  type CourseRole,
   type ModuleKind,
-  type SchoolRole,
 } from "@oide/contracts";
 import { isWorkshopModuleKind } from "./ide-router.js";
 
@@ -76,15 +74,4 @@ export function parseAssignmentSuggestions(params: URLSearchParams): AssignmentS
     templateSlug: slugParam("template"),
     continueFromSlug: slugParam("continueFrom"),
   };
-}
-
-/** Mirrors the backend's `canManageCourse`, which has the final say. */
-export function canCreateAssignments(courseRole: CourseRole, schoolRole: SchoolRole): boolean {
-  return (
-    schoolRole === "school_admin" ||
-    schoolRole === "system_admin" ||
-    courseRole === "teacher" ||
-    courseRole === "co_teacher" ||
-    courseRole === "substitute"
-  );
 }

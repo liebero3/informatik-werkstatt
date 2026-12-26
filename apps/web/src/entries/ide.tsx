@@ -118,13 +118,13 @@ import {
   type NewAssignmentInput,
 } from "./MissingAssignmentPanel.js";
 import {
-  canCreateAssignments,
   NO_ASSIGNMENT_SUGGESTIONS,
   parseAssignmentSuggestions,
   parseUnusableLink,
   type AssignmentSuggestions,
   type UnusableLink,
 } from "./missing-assignment-helpers.js";
+import { canManageCourse } from "../course-permissions.js";
 import type {
   HomeContinueItem,
   HomeDueItem,
@@ -4136,7 +4136,7 @@ function IdeApp() {
         key={formatIdeRoute(route)}
         courseTitle={missingAssignment.course.title}
         assignmentSlug={missingAssignment.assignmentSlug}
-        canCreate={canCreateAssignments(missingAssignment.course.role, principal.schoolRole)}
+        canCreate={canManageCourse(missingAssignment.course.role, principal.schoolRole)}
         suggestions={missingAssignmentSuggestions}
         checking={routeRetryPending}
         checkMessage={
@@ -4158,7 +4158,7 @@ function IdeApp() {
     principal !== null && unusableLink !== null && unusableLinkCourse !== undefined ? (
       <UnusableLinkPanel
         courseTitle={unusableLinkCourse.title}
-        canCreate={canCreateAssignments(unusableLinkCourse.role, principal.schoolRole)}
+        canCreate={canManageCourse(unusableLinkCourse.role, principal.schoolRole)}
         shownSlug={unusableLink.shownSlug}
         onShowCourse={() => {
           setUnusableLink(null);

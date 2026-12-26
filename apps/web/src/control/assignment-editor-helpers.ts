@@ -2,7 +2,6 @@ import type {
   AssignmentDetail,
   AssignmentStarterFile,
   AssignmentSummary,
-  CourseRole,
   ModuleKind,
   PedagogicalPreset,
   UpdateAssignmentRequest,
@@ -10,11 +9,6 @@ import type {
 import { getModuleKindLabelDe, getPresetLabelDe } from "./cockpit-nav-helpers.js";
 
 export const DISCARD_CHANGES_QUESTION = "Deine Änderungen verwerfen?";
-
-/** Course roles that may change assignments; mirrors `canManageCourse` in the backend. */
-export function canEditAssignments(role: CourseRole | undefined): boolean {
-  return role === "teacher" || role === "co_teacher" || role === "substitute";
-}
 
 /** Archived assignments go last, so they never become the default selection of a course. */
 export function sortArchivedLast(
@@ -85,7 +79,7 @@ export function buildAssignmentChanges(
     .map((f) => ({ path: f.path.trim(), content: f.content }))
     .filter((f) => f.path.length > 0 || f.content.length > 0);
   return {
-    ...(title !== saved.title ? { title } : {}),
+    ...(title !== saved.title.trim() ? { title } : {}),
     ...(form.instructions !== saved.instructions
       ? { instructionsMarkdown: form.instructions }
       : {}),
@@ -256,4 +250,21 @@ export function describeRequestProblem(
         ? "Auf dem Server ist ein Fehler aufgetreten. Deine Eingaben stehen noch hier. Versuche es gleich noch einmal."
         : "Der Server hat die Eingaben nicht angenommen. Prüfe Titel, Abgabetermin und Dateinamen.";
   }
+}
+
+/** Like `describeRequestProblem`, for loading an assignment: nothing was typed or saved yet. */
+export function describeLoadProblem(
+  status: number,
+  body: { readonly code?: string; readonly message?: string } | null,
+): { readonly message: string; readonly canRetry: boolean } {
+  if (status === 401) {
+    return { message: "Deine Anmeldung ist abgelaufen. Melde dich neu an.", canRetry: false };
+  }
+  if (status >= 500) {
+    return {
+      message: "Die Aufgabe konnte nicht geladen werden. Versuche es gleich noch einmal.",
+      canRetry: true,
+    };
+  }
+  return { message: describeRequestProblem(status, body), canRetry: status === 429 };
 }

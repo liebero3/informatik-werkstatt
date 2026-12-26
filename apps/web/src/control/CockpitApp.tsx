@@ -53,12 +53,12 @@ import {
   type CockpitTab,
 } from "./cockpit-nav-helpers.js";
 import {
-  canEditAssignments,
   DISCARD_CHANGES_QUESTION,
   getAssignmentOptionLabel,
   sortArchivedLast,
 } from "./assignment-editor-helpers.js";
 import { AssignmentEditor } from "./AssignmentEditor.js";
+import { canManageCourse } from "../course-permissions.js";
 import {
   buildAssignmentCanonicalSlug,
   buildCourseCanonicalSlug,
@@ -637,7 +637,10 @@ export function CockpitApp() {
       ? ""
       : (effectiveAssignment?.id ?? "");
 
-  const canEdit = canEditAssignments(selectedCourse?.role);
+  const canEdit =
+    selectedCourse !== null &&
+    principal !== null &&
+    canManageCourse(selectedCourse.role, principal.schoolRole);
   const isEditorVisible =
     editing !== null && tab === "lesson" && editing.courseId === selectedCourseId;
   const archivedCount = assignments.filter(
@@ -798,6 +801,12 @@ export function CockpitApp() {
         err instanceof Error ? err.message : "Fehler beim Laden der Aufgaben",
       );
     });
+  };
+
+  /** The next one becomes the default; a deleted selection would warn about a missing assignment. */
+  const handleAssignmentDeleted = (assignmentId: string) => {
+    setAssignments((prev) => prev.filter((a) => a.id !== assignmentId));
+    setSelectedAssignmentId((prev) => (prev === assignmentId ? "" : prev));
   };
 
   const renderAssignmentRow = (assign: AssignmentSummary) => {
@@ -1743,6 +1752,7 @@ export function CockpitApp() {
                     assignmentId={editing.assignmentId}
                     apiFetch={apiFetch}
                     onChanged={handleAssignmentChanged}
+                    onDeleted={() => handleAssignmentDeleted(editing.assignmentId)}
                     onClose={() =>
                       setEditing((open) =>
                         open?.assignmentId === editing.assignmentId ? null : open,

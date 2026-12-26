@@ -12,6 +12,7 @@ import {
   describeConflict,
   describeDeletion,
   describeExamEnd,
+  describeLoadProblem,
   describeRequestProblem,
   DISCARD_CHANGES_QUESTION,
   rebaseAssignmentForm,
@@ -25,6 +26,8 @@ export interface AssignmentEditorProps {
   readonly apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
   /** The course list has to be reloaded; `message` tells the teacher what happened. */
   readonly onChanged: (message: string) => void;
+  /** Called before `onChanged` once the assignment is gone. */
+  readonly onDeleted: () => void;
   readonly onClose: () => void;
   /** Tells whether leaving the editor now would lose input. */
   readonly onDirtyChange: (dirty: boolean) => void;
@@ -64,6 +67,7 @@ export function AssignmentEditor({
   assignmentId,
   apiFetch,
   onChanged,
+  onDeleted,
   onClose,
   onDirtyChange,
 }: AssignmentEditorProps) {
@@ -83,7 +87,11 @@ export function AssignmentEditor({
     try {
       const res = await apiFetch(url);
       if (!res.ok) {
-        setProblem(toProblem(res.status, await readErrorBody(res)));
+        const failure = describeLoadProblem(res.status, await readErrorBody(res));
+        setProblem({
+          message: failure.message,
+          ...(failure.canRetry ? { offer: "reload" as const } : {}),
+        });
         return;
       }
       const loaded = (await res.json()) as AssignmentDetail;
@@ -256,6 +264,7 @@ export function AssignmentEditor({
       { method: "DELETE" },
     );
     if (res !== null) {
+      onDeleted();
       onChanged(`Aufgabe „${detail.title}“ gelöscht.`);
       onClose();
     }

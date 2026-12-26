@@ -72,6 +72,7 @@ export interface AssignmentCourseContext {
 
 export type AssignmentWriteErrorCode =
   | "invalid_starter_files"
+  | "assignment_title_empty"
   | "assignment_slug_exists"
   | "assignment_slug_immutable"
   | "assignment_changed"
@@ -88,7 +89,8 @@ export class AssignmentWriteError extends Error {
     super(message);
     this.name = "AssignmentWriteError";
     this.code = code;
-    this.statusCode = code === "invalid_starter_files" ? 400 : 409;
+    this.statusCode =
+      code === "invalid_starter_files" || code === "assignment_title_empty" ? 400 : 409;
   }
 }
 
@@ -101,7 +103,7 @@ export function getAssignment(
     .get(assignmentId) as unknown as AssignmentRow | undefined;
 }
 
-export function findAssignmentBySlug(
+function findAssignmentBySlug(
   db: DatabaseSync,
   courseId: number,
   slug: string,
@@ -170,6 +172,15 @@ function withStarterFiles(
   }
   const { starterFiles: _previous, ...rest } = parseConfig(configJson);
   return JSON.stringify(files.length > 0 ? { ...rest, starterFiles: files } : rest);
+}
+
+/** Title without surrounding spaces; a blank one would leave an unlabelled row in every list. */
+function normalizeTitle(title: string): string {
+  const trimmed = title.trim();
+  if (trimmed.length === 0) {
+    throw new AssignmentWriteError("assignment_title_empty", "Bitte einen Titel eingeben.");
+  }
+  return trimmed;
 }
 
 function assertValidStarterFiles(files: readonly AssignmentStarterFile[]): void {
@@ -284,6 +295,7 @@ export function createAssignment(
   ctx: AssignmentCourseContext,
   input: AssignmentInput,
 ): AssignmentRow {
+  const title = normalizeTitle(input.title);
   const starterFiles = input.starterFiles ?? [];
   assertValidStarterFiles(starterFiles);
   if (findAssignmentBySlug(db, ctx.courseId, input.slug) !== undefined) {
@@ -305,7 +317,7 @@ export function createAssignment(
       ctx.courseId,
       input.blockId ?? "",
       input.slug,
-      input.title,
+      title,
       input.moduleKind,
       input.preset ?? "practice",
       input.visibility ?? "visible",
@@ -346,7 +358,7 @@ export function updateAssignment(
     value === undefined ? kept : value;
   const next: AssignmentRow = {
     ...current,
-    title: patch.title ?? current.title,
+    title: patch.title !== undefined ? normalizeTitle(patch.title) : current.title,
     kind: patch.moduleKind ?? current.kind,
     preset: patch.preset ?? current.preset,
     visibility: patch.visibility ?? current.visibility,
@@ -426,25 +438,6 @@ export function updateAssignment(
     ).run(next.title, current.id, current.title);
   }
   return { assignment: getAssignment(db, current.id)!, changed: true };
-}
-
-export interface AssignmentUpsertResult {
-  readonly assignment: AssignmentRow;
-  readonly outcome: "created" | "updated" | "unchanged";
-}
-
-/** Creates or updates the assignment identified by course and slug; repeating it is a no-op. */
-export function upsertAssignment(
-  db: DatabaseSync,
-  ctx: AssignmentCourseContext,
-  input: AssignmentInput,
-): AssignmentUpsertResult {
-  const current = findAssignmentBySlug(db, ctx.courseId, input.slug);
-  if (current === undefined) {
-    return { assignment: createAssignment(db, ctx, input), outcome: "created" };
-  }
-  const { assignment, changed } = updateAssignment(db, current, input);
-  return { assignment, outcome: changed ? "updated" : "unchanged" };
 }
 
 /**
