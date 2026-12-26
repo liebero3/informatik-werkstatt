@@ -50,7 +50,7 @@ export function normalizeCanonicalSlug(
   if (segments.length === 1) {
     return `${fallbackNamespace}/${segments[0]!}`;
   }
-  return segments.slice(0, 3).join("/");
+  return segments.join("/");
 }
 
 /**

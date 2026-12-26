@@ -632,6 +632,22 @@ describe.each<DockKind>(["lti11", "lti13"])(
       expect(countAssignmentBindings(backend)).toBe(0);
     });
 
+    it("uses every segment of a slug instead of opening a shorter one", async () => {
+      const harness = await createHarness();
+      const ids = await seedAssignments(harness, [
+        { slug: "q1/java/listen" },
+        { slug: "q1/java/listen/teil-2" },
+      ]);
+      const open = async (slug: string) =>
+        await harness.launch({ user: "s1", role: "Learner", custom: { assignment_slug: slug } });
+
+      const second = await open("q1/java/listen/teil-2");
+      expect(second.fragment.get("assignment")).toBe(ids["q1/java/listen/teil-2"]);
+      const missing = await open("q1/java/listen/teil-3");
+      expect(missing.fragment.get("assignment")).toBeNull();
+      expect(missing.fragment.get("slug")).toBe("q1/java/listen/teil-3");
+    });
+
     it("does not guess a workshop for an unknown module kind", async () => {
       const { launch } = await createHarness();
       const kindFor = async (moduleKind: string) =>
