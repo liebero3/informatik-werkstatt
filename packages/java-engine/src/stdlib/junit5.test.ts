@@ -378,6 +378,20 @@ describe("Silent-Pass-Immune JUnit 5 Runner (@oide/java-engine/stdlib)", () => {
     expect(report.passed).toBe(1);
   });
 
+  it("passes the seed for Math.random on to every test", () => {
+    const source = `
+      public class RandomTest {
+        @Test void drawsFirst() { Assertions.assertEquals("", "" + Math.random()); }
+        @Test void drawsAgain() { Assertions.assertEquals("", "" + Math.random()); }
+      }
+    `;
+    const drawn = (randomSeed: number) => runJUnitTests(source, { randomSeed }).cases.map((c) => c.message);
+    const [first, again] = drawn(1);
+    expect(first).toContain("0.");
+    expect(again).toBe(first);
+    expect(drawn(2)[0]).not.toBe(first);
+  });
+
   it("feeds the given stdin to Scanner inside a test, fresh for every test", () => {
     const source = `
       public class InputTest {
