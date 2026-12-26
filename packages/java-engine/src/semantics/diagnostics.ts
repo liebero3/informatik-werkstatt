@@ -147,6 +147,49 @@ export function diagUnsupportedJavaMethod(
   );
 }
 
+export function diagRenamedNrwMethod(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  className: string,
+  javaName: string,
+  nrwName: string,
+  nodeId?: number,
+): Diagnostic {
+  return diagUnsupportedJavaApi(
+    uri,
+    span,
+    lineIndex,
+    `Die Klasse '${className}' der Werkstatt hat keine Methode '${javaName}'. Sie heißt hier '${nrwName}'.`,
+    `'${className}' ist hier die Klasse aus dem NRW-Abitur, nicht die gleichnamige aus Java. Welche Methoden sie hat, zeigt der Editor nach dem Punkt.`,
+    nodeId,
+  );
+}
+
+/** `advice`: how to write the argument as a text instead. */
+export function diagCharInsteadOfString(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  methodName: string,
+  advice: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J201",
+    category: "TYPE_MISMATCH",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `'${methodName}' braucht hier einen Text, kein einzelnes Zeichen.`,
+    message: `Einfache Anführungszeichen stehen für ein Zeichen (char), doppelte für einen Text (String). ${advice}`,
+    explanationMarkdown:
+      "Ein Zeichen (`char`) und ein Text (`String`) sind in Java verschiedene Typen, auch wenn der Text nur aus einem Zeichen besteht.",
+    jlsRef: "JLS §5.3",
+  });
+}
+
 export function diagUnsupportedJavaOverload(
   uri: FileUri,
   span: TextSpan,

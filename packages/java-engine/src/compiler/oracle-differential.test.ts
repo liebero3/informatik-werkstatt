@@ -1500,6 +1500,17 @@ function textMethodSource(statements: string): string {
 
 const TEXT_METHOD_CASES: readonly { readonly name: string; readonly statements: string }[] = [
   {
+    name: "String.replace with an empty search text",
+    statements: `
+      System.out.println("abc".replace("", "-"));
+      System.out.println("[" + "".replace("", "-") + "]");
+      System.out.println("abc".replace("", ""));
+      System.out.println("a".replace("", "$&"));
+      System.out.println("ab".replace("b", "$1"));
+      System.out.println("x\\uD83D\\uDE00".replace("", "-").length());
+    `,
+  },
+  {
     name: "String.split with plain separators, limit and empty parts",
     statements: `
       show("Anna,Ben,Cem".split(","));

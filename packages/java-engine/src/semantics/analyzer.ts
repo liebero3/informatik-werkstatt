@@ -38,10 +38,17 @@ import {
   diagTypeMismatch,
   diagUnresolvedSymbol,
   diagUnsupportedJavaClass,
+  diagCharInsteadOfString,
+  diagRenamedNrwMethod,
   diagUnsupportedJavaMethod,
   diagUnsupportedJavaOverload,
 } from "./diagnostics.js";
-import { isJavaApiClass, isJavaApiMethod, primitiveTypeForWrapper } from "./java-api.js";
+import {
+  isJavaApiClass,
+  isJavaApiMethod,
+  nrwNameForJavaMethod,
+  primitiveTypeForWrapper,
+} from "./java-api.js";
 import {
   binaryNumericPromotion,
   canCast,
@@ -454,6 +461,15 @@ function isTypeNodeKind(kind: SyntaxKind): boolean {
     kind === SyntaxKind.TypeReference ||
     kind === SyntaxKind.ArrayType
   );
+}
+
+/** `','` becomes `","`; in a search pattern, special characters are escaped. */
+function charLiteralAsText(literal: string, isPattern: boolean): string {
+  const char = literal.slice(1, -1);
+  if (char === '"') return '"\\""';
+  if (char === "\\'") return `"'"`;
+  if (isPattern && char === "\\\\") return `"${char}${char}"`;
+  return isPattern && /^[.$|()[{^?*+]$/.test(char) ? `"\\\\${char}"` : `"${char}"`;
 }
 
 function methodSignatureKey(name: string, params: readonly ParameterSymbol[]): string {
@@ -3341,6 +3357,12 @@ class SemanticAnalyzer {
       this.reportUnsupportedOverload(node, name, argTypes, span);
       return TYPE_ERROR;
     }
+    if (
+      !specs.some((spec) => isApplicable(spec.params)) &&
+      this.reportCharInsteadOfString(node, name, specs, argTypes)
+    ) {
+      return TYPE_ERROR;
+    }
     const matched = this.resolveOverload(specs, argTypes, (s) => s.params, span, name, node.id);
     if (!matched) return TYPE_ERROR;
     this.setResolvedSymbol(node.id, {
@@ -3450,6 +3472,40 @@ class SemanticAnalyzer {
     return TYPE_ERROR;
   }
 
+  /**
+   * A `char` where the method takes a `String` (`split(',')`) is reported as such.
+   * Returns `false` when a text in its place would not help.
+   */
+  private reportCharInsteadOfString(
+    node: SyntaxNode,
+    name: string,
+    specs: readonly BuiltinMethodSpec[],
+    argTypes: readonly JavaType[],
+  ): boolean {
+    const isSubtype = (a: string, b: string): boolean => this.isSubtype(a, b);
+    const index = argTypes.findIndex((argType, i) => {
+      if (argType.kind !== "primitive" || argType.name !== "char") return false;
+      const withText = argTypes.map((type, j) => (j === i ? TYPE_STRING : type));
+      return specs.some((spec) => isParamsApplicable(spec.params, withText, isSubtype));
+    });
+    const argNode = findDirectChild(node, SyntaxKind.ArgumentList)?.children()[index];
+    if (argNode === undefined) return false;
+    const source = argNode.text().trim();
+    this.diagnostics.push(
+      diagCharInsteadOfString(
+        this.currentUri,
+        argNode.span,
+        this.currentLineIndex,
+        name,
+        source.startsWith("'")
+          ? `Schreibe hier einen Text in doppelten Anführungszeichen: ${charLiteralAsText(source, name === "String.split")}`
+          : `Wandle das Zeichen in einen Text um: String.valueOf(${source})`,
+        argNode.id,
+      ),
+    );
+    return true;
+  }
+
   /** Tells a method Java has but the workshop lacks from one that does not exist at all. */
   private reportUnknownMethod(
     node: SyntaxNode,
@@ -3459,35 +3515,44 @@ class SemanticAnalyzer {
     span: TextSpan,
   ): void {
     const typeName = typeToString(recvType);
+    const javaClass =
+      recvType.kind === "class" && !isImplementedBuiltin(typeName, methodName)
+        ? this.findJavaClassWithMethod(typeName, methodName)
+        : null;
+    if (javaClass === null) {
+      this.diagnostics.push(
+        diagUnresolvedSymbol(
+          this.currentUri,
+          span,
+          this.currentLineIndex,
+          "Methode",
+          `${typeName}.${methodName}`,
+          node.id,
+        ),
+      );
+      return;
+    }
+    const nrwName = nrwNameForJavaMethod(javaClass, methodName);
     const displayName = `${recvSym?.kind === "system_out" ? "System.out" : typeName}.${methodName}`;
     this.diagnostics.push(
-      recvType.kind === "class" &&
-        !isImplementedBuiltin(typeName, methodName) &&
-        this.existsInJava(typeName, methodName)
-        ? diagUnsupportedJavaMethod(this.currentUri, span, this.currentLineIndex, displayName, node.id)
-        : diagUnresolvedSymbol(
-            this.currentUri,
-            span,
-            this.currentLineIndex,
-            "Methode",
-            `${typeName}.${methodName}`,
-            node.id,
-          ),
+      nrwName !== null
+        ? diagRenamedNrwMethod(this.currentUri, span, this.currentLineIndex, javaClass, methodName, nrwName, node.id)
+        : diagUnsupportedJavaMethod(this.currentUri, span, this.currentLineIndex, displayName, node.id),
     );
   }
 
   /** Looks through the superclasses, but only at library classes, not at the learner's own. */
-  private existsInJava(className: string, methodName: string): boolean {
+  private findJavaClassWithMethod(className: string, methodName: string): string | null {
     const visited = new Set<string>();
     let current: string | null = className;
     while (current !== null && !visited.has(current)) {
       visited.add(current);
       const cls = this.classes.get(current);
       const isLibraryClass = cls === undefined || cls.uri.startsWith("stdlib:");
-      if (isLibraryClass && isJavaApiMethod(current, methodName)) return true;
+      if (isLibraryClass && isJavaApiMethod(current, methodName)) return current;
       current = cls?.superClassName ?? null;
     }
-    return isJavaApiMethod("Object", methodName);
+    return isJavaApiMethod("Object", methodName) ? "Object" : null;
   }
 
   private substituteReceiverTypeArgs(recvType: JavaType, memberType: JavaType): JavaType {

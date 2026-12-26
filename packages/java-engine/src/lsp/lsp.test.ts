@@ -377,6 +377,16 @@ describe("@oide/java-engine/lsp — JavaLanguageService", () => {
       expect(help?.activeParameter).toBe(signature!.parameters.length - 1);
     });
 
+    it.each([
+      [`System.out.prinf("%d", 1);`, "printf"],
+      [`System.out.prnt("a");`, "print"],
+      [`System.out.printn("a");`, "println"],
+    ])("suggests the closest name for %s", (body, expected) => {
+      const source = inMain(body);
+      const fixes = lsp.getQuickFixes(URI, source, lsp.getDiagnostics(URI, source));
+      expect(fixes.map((fix) => fix.title)).toEqual([`Meintest du '${expected}'?`]);
+    });
+
     it("offers a spelling fix for a typo but none for a method only Java has", () => {
       const typo = inMain(`boolean b = s.equalsIgnorCase("baum");`);
       const typoFixes = lsp.getQuickFixes(URI, typo, lsp.getDiagnostics(URI, typo));

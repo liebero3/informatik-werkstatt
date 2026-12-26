@@ -130,6 +130,34 @@ const JAVA_METHODS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
     `),
   ],
   [
+    "Stack",
+    names(`
+      add addAll addElement addFirst addLast capacity clear clone contains containsAll copyInto
+      elementAt elements empty ensureCapacity firstElement forEach get getFirst getLast indexOf
+      insertElementAt isEmpty iterator lastElement lastIndexOf listIterator parallelStream peek
+      pop push remove removeAll removeAllElements removeElement removeElementAt removeFirst
+      removeIf removeLast replaceAll retainAll reversed search set setElementAt setSize size
+      sort spliterator stream subList toArray trimToSize
+    `),
+  ],
+  [
+    "Queue",
+    names(`
+      add addAll clear contains containsAll element forEach isEmpty iterator offer
+      parallelStream peek poll remove removeAll removeIf retainAll size spliterator stream
+      toArray
+    `),
+  ],
+  [
+    "List",
+    names(`
+      add addAll addFirst addLast clear contains containsAll copyOf forEach get getFirst
+      getLast indexOf isEmpty iterator lastIndexOf listIterator of parallelStream remove
+      removeAll removeFirst removeIf removeLast replaceAll retainAll reversed set size sort
+      spliterator stream subList toArray
+    `),
+  ],
+  [
     "Scanner",
     names(`
       close delimiter findAll findInLine findWithinHorizon forEachRemaining hasNext
@@ -140,6 +168,16 @@ const JAVA_METHODS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
       useDelimiter useLocale useRadix
     `),
   ],
+]);
+
+/**
+ * The exam classes `Stack`, `Queue` and `List` share their names with Java classes but name
+ * some methods differently.
+ */
+const NRW_METHOD_NAMES: ReadonlyMap<string, ReadonlyMap<string, string>> = new Map([
+  ["Stack", new Map([["peek", "top"], ["empty", "isEmpty"], ["add", "push"]])],
+  ["Queue", new Map([["peek", "front"], ["element", "front"], ["add", "enqueue"], ["offer", "enqueue"]])],
+  ["List", new Map([["add", "append"]])],
 ]);
 
 /** Library classes learners meet in textbooks and online examples. */
@@ -168,6 +206,11 @@ const PRIMITIVE_BY_WRAPPER: ReadonlyMap<string, string> = new Map([
 /** Whether Java's class `className` has a public method `methodName` of its own. */
 export function isJavaApiMethod(className: string, methodName: string): boolean {
   return JAVA_METHODS.get(className)?.has(methodName) ?? false;
+}
+
+/** Name of the same method in the NRW exam class `className`, if it is called differently. */
+export function nrwNameForJavaMethod(className: string, methodName: string): string | null {
+  return NRW_METHOD_NAMES.get(className)?.get(methodName) ?? null;
 }
 
 export function isJavaApiClass(className: string): boolean {

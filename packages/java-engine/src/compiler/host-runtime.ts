@@ -916,7 +916,9 @@ export function createJavaHostRuntime(
     if (s === null || target === null || replacement === null) {
       return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in String.replace" };
     }
-    return allocStringObj(ctx, s.split(target).join(replacement));
+    // An empty search text matches before every character and at the end.
+    const parts = target === "" ? ["", ...s.split(""), ""] : s.split(target);
+    return allocStringObj(ctx, parts.join(replacement));
   };
 
   hostFunctions[HostId.MATH_ABS_INT] = (ctx) => {

@@ -487,6 +487,16 @@ export function levenshteinDistance(a: string, b: string): number {
   return prev[n]!;
 }
 
+/** Number of letters both names have in common at the beginning and at the end. */
+function countSharedEnds(a: string, b: string): number {
+  const max = Math.min(a.length, b.length);
+  let prefix = 0;
+  while (prefix < max && a[prefix] === b[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < max - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix++;
+  return prefix + suffix;
+}
+
 function isIdentChar(ch: string): boolean {
   if (ch.length === 0) return false;
   const c = ch.charCodeAt(0);
@@ -2024,6 +2034,7 @@ export class JavaLanguageService {
           const candidates = this.getCompletions(uri, source, diag.span.to, options);
           let bestCandidate: string | null = null;
           let bestDist = Infinity;
+          let bestSharedEnds = 0;
           const maxAllowedDist = unknownName.length <= 4 ? 1 : unknownName.length <= 8 ? 2 : 3;
 
           for (const item of candidates) {
@@ -2032,8 +2043,12 @@ export class JavaLanguageService {
               unknownName.toLowerCase(),
               item.label.toLowerCase(),
             );
-            if (dist > 0 && dist <= maxAllowedDist && dist < bestDist) {
+            if (dist === 0 || dist > maxAllowedDist || dist > bestDist) continue;
+            // Equally close names: "prinf" keeps more of its letters in "printf" than in "print".
+            const sharedEnds = countSharedEnds(unknownName, item.label);
+            if (dist < bestDist || sharedEnds > bestSharedEnds) {
               bestDist = dist;
+              bestSharedEnds = sharedEnds;
               bestCandidate = item.label;
             }
           }
