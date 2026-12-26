@@ -42,6 +42,8 @@ export interface HomeStartViewProps {
   readonly authError: string | null;
   readonly oidcRedirectTo: string;
   readonly pendingRouteNotice: string | null;
+  /** Replaces the plain `pendingRouteNotice` box when the notice offers actions. */
+  readonly pendingRoutePanel?: ComponentChildren;
   readonly hasPendingDrafts?: boolean;
   readonly courses: readonly CourseSummary[];
   readonly coursesLoading?: boolean;
@@ -75,6 +77,9 @@ export interface HomeStartViewProps {
   readonly onThemeChange: (theme: ThemeId) => void;
   readonly onProfileChange: (profile: UiProfileId) => void;
 }
+
+/** Lets the shell scroll to the course list. */
+export const HOME_COURSES_SECTION_ID = "oide-home-courses";
 
 interface WorkshopCardSpec {
   readonly kind: ModuleKind;
@@ -237,6 +242,7 @@ export function HomeStartView({
   authError,
   oidcRedirectTo,
   pendingRouteNotice,
+  pendingRoutePanel = null,
   hasPendingDrafts = false,
   courses,
   coursesLoading = false,
@@ -699,7 +705,9 @@ export function HomeStartView({
           </div>
         ) : null}
 
-        {pendingRouteNotice !== null ? (
+        {pendingRoutePanel !== null ? (
+          pendingRoutePanel
+        ) : pendingRouteNotice !== null ? (
           <div
             role="status"
             style={{
@@ -1169,6 +1177,7 @@ export function HomeStartView({
             ) : null}
 
             <section
+              id={HOME_COURSES_SECTION_ID}
               aria-label="Meine Kurse und Aufgaben"
               style={{
                 display: "flex",

@@ -1,0 +1,317 @@
+import { createHmac, randomUUID } from "node:crypto";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { expect, test, type Page } from "@playwright/test";
+import {
+  VIEWPORTS,
+  assertNoHorizontalOverflow,
+  assertZeroBrowserStorage,
+  clickMobileNavTab,
+  trackPageErrors,
+} from "./helpers.js";
+
+// Same defaults as playwright.config.ts, which starts the preview server on this data directory.
+const E2E_PORT = process.env["OIDE_E2E_PORT"] ?? "15580";
+const BASE_URL = `http://127.0.0.1:${E2E_PORT}`;
+const DB_PATH = path.join(
+  process.env["OIDE_PREVIEW_DATA_DIR"] ??
+    path.join(os.tmpdir(), `oide-playwright-e2e-${E2E_PORT}`),
+  "onlineide.db",
+);
+
+interface TestPlatform {
+  readonly consumerKey: string;
+  readonly secret: string;
+}
+
+/** Registers a platform of its own per test, so parallel tests and repeated runs never collide. */
+function registerPlatform(): TestPlatform {
+  const platform = { consumerKey: `e2e-${randomUUID()}`, secret: randomUUID() };
+  const db = new DatabaseSync(DB_PATH, { timeout: 5_000 });
+  try {
+    db.prepare(
+      `INSERT INTO dock_platforms (
+         school_id, dock_kind, name, issuer, client_id, deployment_id, secret_enc, enabled
+       ) SELECT MIN(id), 'lti11', 'E2E LMS', ?, ?, '', ?, 1 FROM schools`,
+    ).run(`https://${platform.consumerKey}.invalid`, platform.consumerKey, platform.secret);
+  } finally {
+    db.close();
+  }
+  return platform;
+}
+
+function encodeRfc3986(value: string): string {
+  return encodeURIComponent(value).replace(
+    /[!'()*]/g,
+    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+/** Follows the link like an LMS does: a signed cross-site form POST (LTI 1.1, OAuth 1.0a). */
+async function launch(
+  page: Page,
+  platform: TestPlatform,
+  user: string,
+  role: "Learner" | "Instructor",
+  link: Readonly<Record<string, string>>,
+): Promise<void> {
+  const url = `${BASE_URL}/dock/lti11/launch`;
+  const params: Record<string, string> = {
+    lti_message_type: "basic-lti-launch-request",
+    lti_version: "LTI-1p0",
+    oauth_consumer_key: platform.consumerKey,
+    oauth_signature_method: "HMAC-SHA1",
+    oauth_timestamp: String(Math.floor(Date.now() / 1000)),
+    oauth_nonce: randomUUID(),
+    oauth_version: "1.0",
+    user_id: user,
+    lis_person_name_full: user,
+    roles: role,
+    context_id: "ctx-1",
+    context_label: platform.consumerKey,
+    context_title: "Informatik Q1",
+    resource_link_id: "rl-1",
+    ...link,
+  };
+  const normalized = Object.entries(params)
+    .map(([key, value]) => `${encodeRfc3986(key)}=${encodeRfc3986(value)}`)
+    .sort()
+    .join("&");
+  params["oauth_signature"] = createHmac("sha1", `${encodeRfc3986(platform.secret)}&`)
+    .update(["POST", url, normalized].map(encodeRfc3986).join("&"))
+    .digest("base64");
+
+  await page.goto("about:blank");
+  await page.evaluate(
+    ([action, fields]) => {
+      const form = document.createElement("form");
+      form.method = "post";
+      form.action = action;
+      for (const [name, value] of Object.entries(fields)) {
+        const input = document.createElement("input");
+        input.type = "hidden";
+        input.name = name;
+        input.value = value;
+        form.append(input);
+      }
+      document.body.append(form);
+      form.submit();
+    },
+    [url, params] as const,
+  );
+  await page.waitForURL(/\/app(\/|$)/);
+}
+
+test.describe("#182 LTI launch of an assignment that does not exist yet", () => {
+  test("learners see a notice, teachers create the assignment, then the same link opens it", async ({
+    page,
+    browser,
+  }) => {
+    const pageErrors = trackPageErrors(page);
+    await page.setViewportSize(VIEWPORTS.tabletPortrait);
+    const platform = registerPlatform();
+    const link = {
+      resource_link_title: "Listen <b>üben</b>",
+      custom_assignment_slug: "q1-java/listen",
+      custom_module_kind: "java",
+    };
+
+    // Learner: plain notice without technical terms and without a create form.
+    await launch(page, platform, "Lea Lernend", "Learner", link);
+    const notice = page.getByRole("region", { name: "Diese Aufgabe steht noch nicht bereit" });
+    await expect(notice).toBeVisible();
+    await expect(notice).toContainText("Informatik Q1");
+    await expect(notice).not.toContainText(/slug|q1-java|HTTP/i);
+    await expect(page.getByRole("form", { name: "Aufgabe anlegen" })).toHaveCount(0);
+    await assertNoHorizontalOverflow(page, "learner notice");
+    await notice.getByRole("button", { name: "Erneut versuchen" }).click();
+    await expect(notice.getByRole("status")).toContainText("noch nicht da (geprüft um");
+
+    // Teacher: missing slug and prefilled form.
+    const teacherContext = await browser.newContext({ viewport: VIEWPORTS.tabletPortrait });
+    const teacherPage = await teacherContext.newPage();
+    const teacherErrors = trackPageErrors(teacherPage);
+    await launch(teacherPage, platform, "Tom Lehrend", "Instructor", link);
+    const panel = teacherPage.getByRole("region", { name: "Diese Aufgabe gibt es noch nicht" });
+    await expect(panel).toContainText("q1-java/listen");
+    const form = teacherPage.getByRole("form", { name: "Aufgabe anlegen" });
+    await expect(form.getByLabel("Titel")).toHaveValue("Listen <b>üben</b>");
+    await expect(form.getByLabel("Werkstatt")).toHaveValue("java");
+    await assertNoHorizontalOverflow(teacherPage, "teacher panel");
+    await form.getByLabel("Titel").fill("Listen üben");
+    await form.getByLabel("Arbeitsauftrag").fill("Schreibe eine verkettete Liste.");
+    await form.getByRole("button", { name: "Aufgabe anlegen" }).click();
+    await expect(panel).toHaveCount(0);
+    await expect(teacherPage.locator(".cm-editor .cm-content").first()).toBeVisible();
+    expect(teacherErrors).toEqual([]);
+    await teacherContext.close();
+
+    // Learner: retrying opens the assignment, and so does the link itself.
+    await notice.getByRole("button", { name: "Erneut versuchen" }).click();
+    await expect(notice).toHaveCount(0);
+    await expect(page.locator(".cm-editor .cm-content").first()).toBeVisible();
+    await launch(page, platform, "Lea Lernend", "Learner", link);
+    await expect(page).toHaveURL(/\/app\/kurs\/[^/]+\/q1-java%2Flisten$/);
+    await expect(notice).toHaveCount(0);
+    await clickMobileNavTab(page, "Aufgabe");
+    await expect(
+      page.getByRole("paragraph").filter({ hasText: "Schreibe eine verkettete Liste." }),
+    ).toBeVisible();
+    await assertZeroBrowserStorage(page);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("a teacher whose colleague was faster gets into the existing assignment", async ({
+    page,
+    context,
+  }) => {
+    const platform = registerPlatform();
+    const link = { resource_link_title: "Listen", custom_assignment_slug: "q1-java/listen" };
+    const otherPage = await context.newPage();
+    for (const [teacherPage, name] of [
+      [page, "Tom Lehrend"],
+      [otherPage, "Tina Lehrend"],
+    ] as const) {
+      await launch(teacherPage, platform, name, "Instructor", link);
+      await teacherPage
+        .getByRole("combobox", { name: "Werkstatt", exact: true })
+        .selectOption("java");
+    }
+    for (const teacherPage of [otherPage, page]) {
+      await teacherPage.getByRole("button", { name: "Aufgabe anlegen" }).click();
+      await expect(teacherPage.locator("#oide-missing-assignment-title")).toHaveCount(0);
+      await expect(teacherPage.locator(".cm-editor .cm-content").first()).toBeVisible();
+    }
+  });
+
+  test("a slug that cannot be created is explained, and the way to the course works", async ({
+    page,
+  }) => {
+    const platform = registerPlatform();
+    await launch(page, platform, "Tom Lehrend", "Instructor", {
+      resource_link_title: "Listen",
+      custom_assignment_slug: "q1_java/listen",
+    });
+    const panel = page.getByRole("region", { name: "Diese Aufgabe gibt es noch nicht" });
+    await expect(panel).toContainText("q1_java/listen");
+    await expect(panel).toContainText("Eine gültige Kennung besteht aus");
+    await expect(page.getByRole("form", { name: "Aufgabe anlegen" })).toHaveCount(0);
+    await panel.getByRole("button", { name: "Zum Kurs" }).click();
+    await expect(page).toHaveURL(/\/app$/);
+    await expect(panel).toHaveCount(0);
+    await expect(
+      page.getByRole("region", { name: "Meine Kurse und Aufgaben" }),
+    ).toContainText("Informatik Q1");
+  });
+
+  test("a link without an assignment opens the start page", async ({ page }) => {
+    const platform = registerPlatform();
+    await launch(page, platform, "Lea Lernend", "Learner", {
+      resource_link_title: "Zur Informatik-Werkstatt",
+    });
+    await expect(page).toHaveURL(/\/app$/);
+    await expect(
+      page.getByRole("region", { name: "Meine Kurse und Aufgaben" }),
+    ).toContainText("Informatik Q1");
+    await expect(page.getByText("steht noch nicht bereit")).toHaveCount(0);
+  });
+
+  test("a link with an unusable slug is explained to teachers and learners", async ({ page }) => {
+    const platform = registerPlatform();
+    const badSlug = `<img src=x onerror=alert(1)>\u202e${"9".repeat(300)}`;
+    // An earlier course must not be the one that gets preselected.
+    await launch(page, platform, "Lea Lernend", "Learner", {
+      context_id: "ctx-2",
+      context_label: `${platform.consumerKey}-2`,
+      context_title: "Anderer Kurs",
+    });
+    await launch(page, platform, "Lea Lernend", "Learner", { custom_assignment_slug: "4711" });
+    const notice = page.getByRole("region", { name: "Diese Aufgabe steht noch nicht bereit" });
+    await expect(notice).toContainText("Informatik Q1");
+    await expect(notice).not.toContainText(/4711|slug/i);
+    await expect(page.getByRole("button", { name: /^Informatik Q1/ })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await notice.getByRole("button", { name: "Zum Kurs" }).click();
+    await expect(notice).toHaveCount(0);
+
+    await launch(page, platform, "Tom Lehrend", "Instructor", {
+      custom_assignment_slug: "4711",
+      custom_template_slug: badSlug,
+    });
+    const panel = page.getByRole("region", { name: "Der Link nennt keine gültige Aufgabe" });
+    await expect(panel).toContainText("4711");
+    await expect(panel).toContainText("assignment_slug");
+    await expect(page.getByRole("form", { name: "Aufgabe anlegen" })).toHaveCount(0);
+
+    await launch(page, platform, "Tom Lehrend", "Instructor", {
+      custom_assignment_slug: badSlug,
+    });
+    const shown = await panel.locator("code").first().innerText();
+    expect(shown.length).toBeLessThanOrEqual(61);
+    expect(shown).not.toContain("\u202e");
+    await expect(panel.locator("img")).toHaveCount(0);
+  });
+
+  test("teacher form fits touch use, guesses no workshop and promises no template content", async ({
+    page,
+  }) => {
+    await page.setViewportSize(VIEWPORTS.tabletPortrait);
+    await launch(page, registerPlatform(), "Tom Lehrend", "Instructor", {
+      custom_assignment_slug: "q1-java/listen",
+      custom_module_kind: "cobol",
+      custom_template_slug: "vorlagen/listen",
+      custom_continue_from_slug: "q1-java/felder",
+    });
+    const panel = page.getByRole("region", { name: "Diese Aufgabe gibt es noch nicht" });
+    await expect(panel).toContainText("Die Kennung (Slug) lautet: q1-java/listen");
+    await expect(panel).not.toContainText("q1-java/listen.");
+    await expect(panel).not.toContainText("übernommen:");
+    await expect(panel).toContainText("Vorlage vorlagen/listen, Fortsetzung von q1-java/felder");
+    await expect(panel).toContainText("Inhalte daraus werden nicht übernommen");
+
+    const workshop = panel.getByRole("combobox", { name: "Werkstatt", exact: true });
+    await expect(workshop).toHaveValue("");
+    for (const field of [
+      panel.getByRole("textbox", { name: "Titel", exact: true }),
+      workshop,
+      panel.getByRole("textbox", { name: "Arbeitsauftrag", exact: true }),
+    ]) {
+      expect((await field.boundingBox())!.height).toBeGreaterThanOrEqual(48);
+    }
+    // Without a workshop the browser refuses to submit.
+    await panel.getByRole("button", { name: "Aufgabe anlegen" }).click();
+    await expect(panel.locator("select:invalid")).toHaveCount(1);
+  });
+
+  test("after a reload the page asks to open the link in Moodle again", async ({ page }) => {
+    await launch(page, registerPlatform(), "Lea Lernend", "Learner", {
+      custom_assignment_slug: "q1-java/listen",
+    });
+    await expect(
+      page.getByRole("region", { name: "Diese Aufgabe steht noch nicht bereit" }),
+    ).toBeVisible();
+    await page.reload();
+    await expect(page.getByText("Öffne die Aufgabe bitte neu aus Moodle.")).toBeVisible();
+    await assertZeroBrowserStorage(page);
+
+    // Embedded without any launch: only the LMS may frame the page.
+    const assignmentUrl = `${BASE_URL}/app/kurs/a%2Fb/c%2Fd`;
+    await page.route("**/lms-frame", (route) =>
+      route.fulfill({
+        contentType: "text/html",
+        body: `<iframe src="${assignmentUrl}" width="700" height="500"></iframe>`,
+      }),
+    );
+    await page.goto(`${BASE_URL}/lms-frame`);
+    await expect(
+      page.frameLocator("iframe").getByText("Öffne die Aufgabe bitte neu aus Moodle."),
+    ).toBeVisible();
+
+    // Opened directly, the usual sign-in is the right advice.
+    await page.goto(assignmentUrl);
+    await expect(page.getByText("Bitte melde dich an, um die gewählte Aufgabe")).toBeVisible();
+  });
+});

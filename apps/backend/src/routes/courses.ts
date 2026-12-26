@@ -768,7 +768,7 @@ export function registerCourseRoutes(
     },
   );
 
-  // POST /api/v2/courses/:courseId/assignments (teacher / admin)
+  // POST /api/v2/courses/:courseId/assignments (course teacher / admin)
   app.post(
     `${OIDE_API_PREFIX}/courses/:courseId/assignments`,
     {
@@ -776,7 +776,8 @@ export function registerCourseRoutes(
         policy: {
           zones: ["ide", "control"],
           auth: "user",
-          roles: ["teacher", "school_admin", "system_admin"],
+          // No school role required: teachers from an LTI launch only hold the course role, which
+          // `canManageCourse` checks below.
         },
       },
       schema: {
