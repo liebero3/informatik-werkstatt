@@ -936,7 +936,11 @@ function collectFeatures(node: unknown, found: Set<string>): void {
   } else if (typeof node === "object" && node !== null) {
     const record = node as Readonly<Record<string, unknown>>;
     if (typeof record["kind"] === "string") found.add(record["kind"]);
-    if (record["disabled"] === true) found.add("disabled");
+    if (record["disabled"] === true) {
+      const inside = new Set<string>();
+      collectFeatures({ ...record, disabled: false }, inside);
+      for (const feature of inside) found.add(`disabled ${feature}`);
+    }
     if (record["kind"] === "sensor") found.add(`sensor:${String(record["sensor"])}`);
     if (record["kind"] === "binary" || record["kind"] === "unary") found.add(`op:${String(record["op"])}`);
     for (const value of Object.values(record)) collectFeatures(value, found);
@@ -1354,11 +1358,19 @@ describe("Blocks → Python equivalence", () => {
     expect(gridWorld.actorMethods.map((method) => method.blocklyId).sort()).toEqual(
       Object.keys({ ...ALL_BLOCK_KINDS, ...ALL_SENSORS }).filter((name) => name.startsWith("grid_")).sort(),
     );
-    expect([...found].sort()).toEqual(
+    // Everything the editor can build also appears paused somewhere.
+    const paused = [...found].flatMap((name) => /^disabled (\w+|sensor:\w+)$/.exec(name)?.[1] ?? []);
+    expect(paused).toEqual(
+      expect.arrayContaining([
+        ...Object.keys(ALL_BLOCK_KINDS),
+        ...Object.keys(ALL_SENSORS).map((name) => `sensor:${name}`),
+      ]),
+    );
+    expect([...found].filter((name) => !name.startsWith("disabled ")).sort()).toEqual(
       [
         ...Object.keys(ALL_BLOCK_KINDS),
         ...["number", "string", "boolean", "var", "sensor", "unary", "binary"],
-        ...["op:not", "op:-", "disabled"],
+        ...["op:not", "op:-"],
         ...Object.keys(ALL_BINARY_OPS).filter((op) => op !== "-").map((op) => `op:${op}`),
         ...Object.keys(ALL_SENSORS).map((name) => `sensor:${name}`),
       ].sort(),

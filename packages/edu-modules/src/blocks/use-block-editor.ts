@@ -41,6 +41,7 @@ import {
 
 const ACTIVE_SEAM = ".oide-blk-seam[data-active=true]";
 const FIRST_PALETTE_ITEM = ".oide-blk-palette .oide-blocks-palette-btn";
+const SLOT = ".oide-blk-slot";
 const FIRST_WRAP_BUTTON = ".oide-blk-card button";
 
 /** Brackets that can be put around existing blocks. */
@@ -119,6 +120,9 @@ export function useBlockEditor({
   /** Names what was just deleted, as long as nothing else has happened since. */
   const [deletedTextDe, setDeletedTextDe] = useState<string | null>(null);
   const paneRef = useRef<HTMLDivElement | null>(null);
+  /** What the file is now. Handlers of parts that just disappeared may still know older content. */
+  const latestRef = useRef({ source, readOnly });
+  latestRef.current = { source, readOnly };
   const pendingFocusRef = useRef<string | null>(null);
   /** The keyboard went from the program to the palette and wants to go back after inserting. */
   const returnsToProgramRef = useRef(false);
@@ -213,7 +217,7 @@ export function useBlockEditor({
   /** The only way to change the file, apart from undo. Returns false when nothing was saved. */
   const commit = useCallback(
     (nextDoc: BlockProgramDocument, mergeKey: string | null = null): boolean => {
-      if (readOnly) {
+      if (latestRef.current.readOnly || latestRef.current.source !== source) {
         return false;
       }
       const result = prepareBlockEdit(opened, nextDoc);
@@ -226,7 +230,7 @@ export function useBlockEditor({
       onChange?.(result.source);
       return true;
     },
-    [history, onChange, opened, readOnly, source, startInteraction],
+    [history, onChange, opened, source, startInteraction],
   );
 
   const selectIn = useCallback(
@@ -337,14 +341,25 @@ export function useBlockEditor({
 
   const replaceBlock = useCallback(
     (block: BlockNode) => {
-      const isTyping = document.activeElement?.matches("input") === true;
+      // All changes while the focus stays in one field or slot are one step.
+      const isTyping = document.activeElement?.closest(`input, ${SLOT}`) != null;
       commit(updateBlock(doc, block.id, () => block), isTyping ? block.id : null);
     },
     [commit, doc],
   );
 
-  /** Called when the focus moves: leaving a field completes the step typed there. */
+  /** Completes the step typed in a field or chosen in the box of a slot. */
   const endTyping = useCallback(() => setHistory(endStep), []);
+
+  const handleFocusOut = useCallback(
+    (event: FocusEvent) => {
+      const slot = (event.target as Element).closest(SLOT);
+      if (slot?.contains(event.relatedTarget as Node | null) !== true) {
+        endTyping();
+      }
+    },
+    [endTyping],
+  );
 
   const replaceProgram = useCallback(
     (template: BlockTemplate) => {
@@ -488,8 +503,13 @@ export function useBlockEditor({
       }
       const pane = paneRef.current;
       const focused = document.activeElement;
-      if (focused instanceof HTMLInputElement && pane?.contains(focused) === true) {
-        focused.blur(); // iPads keep the cursor in a field that would go on showing the old text
+      const slot = focused?.closest(SLOT) ?? null;
+      if (
+        focused instanceof HTMLElement &&
+        (slot !== null || focused.matches("input")) &&
+        pane?.contains(focused) === true
+      ) {
+        focused.blur(); // closes a box, and the field does not go on showing what was typed
       }
       startInteraction();
       setNotice(null);
@@ -510,9 +530,11 @@ export function useBlockEditor({
         const target =
           returned ?? focused?.closest("[data-block-id]")?.getAttribute("data-block-id");
         requestFocus(
-          target != null && nextIds.includes(target)
-            ? nameSelector(target)
-            : `${ACTIVE_SEAM} button`,
+          target == null || !nextIds.includes(target)
+            ? `${ACTIVE_SEAM} button`
+            : slot !== null && returned === undefined
+              ? `${rowSelector(target)} [data-slot-trigger]`
+              : nameSelector(target),
         );
       }
       const stepsLeft = countSteps(next, next.present, direction);
@@ -547,7 +569,8 @@ export function useBlockEditor({
         direction === null ||
         isDialogOpen ||
         (target !== document.body && pane?.contains(target) !== true) ||
-        target.matches("input") // fields undo what was typed in them
+        // Text fields undo what was typed in them. Numbers also change without typing.
+        target.matches("input:not([data-slot-trigger])")
       ) {
         return;
       }
@@ -678,6 +701,7 @@ export function useBlockEditor({
     dropBlock,
     leavePalette,
     endTyping,
+    handleFocusOut,
     travelHistory,
     canUndo: !readOnly && countSteps(history, source, "undo") > 0,
     canRedo: !readOnly && countSteps(history, source, "redo") > 0,

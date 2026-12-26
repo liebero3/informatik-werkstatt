@@ -50,7 +50,7 @@ function measureZones(pane: Element, block: Element): DropZones | null {
 
 export interface UseBlockDragOptions {
   readonly paneRef: RefObject<HTMLElement | null>;
-  /** Whenever this changes, a running drag is dropped without any effect. */
+  /** Whenever this changes, a visible drag is dropped without any effect. */
   readonly source: string;
   readonly isEnabled: boolean;
   readonly onDrop: (blockId: string, target: DropTarget) => void;
@@ -87,7 +87,14 @@ export function useBlockDrag({ paneRef, source, isEnabled, onDrop }: UseBlockDra
   }, []);
 
   // Also runs when the editor goes away.
-  useLayoutEffect(() => endDrag, [endDrag, isEnabled, source]);
+  useLayoutEffect(() => endDrag, [endDrag, isEnabled]);
+
+  // Touching a grip can complete a number in a field: that alone must not stop the drag.
+  useLayoutEffect(() => {
+    if (sessionRef.current?.hasStarted === true) {
+      endDrag();
+    }
+  }, [endDrag, source]);
 
   const startDrag = useCallback(
     (blockId: string, event: PointerEvent) => {

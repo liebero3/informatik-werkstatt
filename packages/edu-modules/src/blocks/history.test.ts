@@ -72,4 +72,15 @@ describe("block history", () => {
     const more = recordStep(back, "b", "b2", "field");
     expect(travel(more, "b2", "undo")!.present).toBe("b");
   });
+
+  it("leaves no empty step either if the file was written in another layout", () => {
+    const before = '{"steps":80}';
+    const changed = recordStep(EMPTY_HISTORY, before, '{\n  "steps": 5\n}\n', "go");
+    const restored = '{\n  "steps": 80\n}\n';
+    const back = recordStep(changed, changed.present!, restored, "go");
+    expect(countSteps(back, restored, "undo")).toBe(0);
+    const shorter = recordStep(EMPTY_HISTORY, '{"a":"x y"}', '{"a":"x"}', "say");
+    const similar = recordStep(shorter, '{"a":"x"}', '{"a":"xy"}', "say");
+    expect(countSteps(similar, similar.present!, "undo")).toBe(1); // spaces inside a text count
+  });
 });

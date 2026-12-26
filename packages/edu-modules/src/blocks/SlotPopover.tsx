@@ -47,10 +47,12 @@ export function placePopover(
 
 /**
  * Opens and closes the box of a slot and keeps the keyboard focus inside the slot. `onLeave` runs
- * whenever the user is done with the slot, whether the box was open or not.
+ * whenever the user is done with the slot, whether the box was open or not. `onClosed` runs after
+ * the box is gone and everything chosen in it has been passed on.
  */
-export function useSlotPopover(onLeave?: () => void) {
+export function useSlotPopover(onClosed: (() => void) | undefined, onLeave?: () => void) {
   const [isOpen, setOpen] = useState(false);
+  const wasOpen = useRef(false);
   const slotRef = useRef<HTMLSpanElement | null>(null);
   const wantsFocus = useRef(false);
 
@@ -63,6 +65,13 @@ export function useSlotPopover(onLeave?: () => void) {
       });
     }
   });
+
+  useLayoutEffect(() => {
+    if (wasOpen.current && !isOpen) {
+      onClosed?.();
+    }
+    wasOpen.current = isOpen;
+  }, [isOpen]);
 
   const leave = () => {
     setOpen(false);

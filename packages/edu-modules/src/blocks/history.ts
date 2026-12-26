@@ -22,6 +22,10 @@ export const EMPTY_HISTORY: BlockHistory = {
   mergeKey: null,
 };
 
+/** Spaces outside of texts: a file made elsewhere can hold the same program in another layout. */
+const withoutLayout = (json: string): string =>
+  json.replace(/("(?:[^"\\]|\\.)*")|\s+/g, "$1");
+
 /**
  * Adds the step from `before` to `after`. If `before` came from somewhere else (partner, restored
  * version), the older steps are dropped: undoing them would delete that work.
@@ -33,9 +37,10 @@ export function recordStep(
   mergeKey: string | null = null,
 ): BlockHistory {
   const past = history.present === before ? history.past : [];
-  if (mergeKey !== null && mergeKey === history.mergeKey && past.length > 0) {
+  const start = past.at(-1);
+  if (mergeKey !== null && mergeKey === history.mergeKey && start !== undefined) {
     // Typing back to the start leaves nothing to undo.
-    return past.at(-1) === after
+    return withoutLayout(start) === withoutLayout(after)
       ? { past: past.slice(0, -1), present: after, future: [], mergeKey: null }
       : { past, present: after, future: [], mergeKey };
   }

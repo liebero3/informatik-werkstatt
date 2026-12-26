@@ -44,6 +44,8 @@ export interface BlockTreeViewProps {
   /** Reports where the open mark is, so the editor can point to it when it is out of sight. */
   readonly onMarkVisibilityChange?: (visibility: MarkVisibility) => void;
   readonly onUpdateBlock?: (block: BlockNode) => void;
+  /** The box of a value was closed. */
+  readonly onSlotClosed?: () => void;
   readonly onBlockKeyDown?: (blockId: string, event: KeyboardEvent) => void;
   readonly onInsertionKeyDown?: (point: InsertionPoint, event: KeyboardEvent) => void;
   /** Turns the pictograms into grips. The drag itself belongs to the caller. */
@@ -86,6 +88,7 @@ function PartView({
           mode={tree.doc.mode}
           readOnly={readOnly}
           onChange={(expr) => onUpdateBlock?.(part.apply(expr))}
+          onClosed={tree.onSlotClosed}
         />
       );
     case "choice": {
@@ -172,7 +175,8 @@ function BlockRow({
         <span class="oide-blk-name">{name}</span>
       )}
       {rest.map((part, index) => (
-        <PartView key={index} part={part} tree={tree} />
+        // If the block turns into another kind, an open box and typed text do not carry over.
+        <PartView key={`${block.kind} ${index}`} part={part} tree={tree} />
       ))}
       {isPaused ? <span class="oide-blk-badge">Pausiert</span> : null}
     </div>

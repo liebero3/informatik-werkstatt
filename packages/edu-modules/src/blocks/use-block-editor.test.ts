@@ -186,6 +186,26 @@ describe("selection and insertion mark", () => {
   });
 });
 
+describe("a change that arrives late", () => {
+  // Browsers report "focus left" while a field is being removed. Its handler still knows the old
+  // program, and a number that was too small is saved then.
+  it.each([
+    ["its block was deleted by somebody else", { source: programOf(go("b"), go("c")) }],
+    ["the program was frozen", { readOnly: true }],
+  ])("does not overwrite the file when %s", async (_name, change) => {
+    const view = await openWith(go("a"), go("b"));
+    const { replaceBlock, applyAction } = view.editor;
+    await view.outside(change);
+    const before = view.editor.doc;
+    await view.do(() => {
+      replaceBlock({ ...go("a"), kind: "turtle_backward" } as BlockNode);
+      applyAction("duplicate", "b");
+    });
+    expect(view.editor.doc).toEqual(before);
+    expect(view.editor.canUndo).toBe(false);
+  });
+});
+
 describe("choosing blocks to wrap", () => {
   const blocks = [go("a"), loop("loop", [go("b"), go("c")]), go("d")];
   const startAt = async (blockId: string) => {
@@ -309,7 +329,7 @@ describe("a running drag", () => {
       clientY: y,
     });
 
-  async function dragOverSeam() {
+  async function dragOverSeam(changeBeforeMove?: { readonly source: string }) {
     const seam = {
       dataset: { dropPoint: JSON.stringify(at(0)) },
       matches: () => true,
@@ -329,6 +349,11 @@ describe("a running drag", () => {
       const down = pointer("pointerdown", 200);
       Object.defineProperty(down, "currentTarget", { value: grip });
       view.startDrag("b", down as unknown as PointerEvent);
+    });
+    if (changeBeforeMove !== undefined) {
+      await view.outside(changeBeforeMove);
+    }
+    await act(() => {
       window.dispatchEvent(pointer("pointermove", 20));
     });
     expect(view.drag).toEqual({ blockId: "b", target: { kind: "place", point: at(0) } });
@@ -361,6 +386,13 @@ describe("a running drag", () => {
     await release();
     await view.outside({});
     expect(idsOf(view.editor)).toEqual(before);
+  });
+
+  it("still starts if touching the grip completed a number in a field", async () => {
+    const { view, release } = await dragOverSeam({ source: programOf(go("a"), go("b"), go("c")) });
+    await release();
+    await view.outside({});
+    expect(idsOf(view.editor)).toEqual(["b", "a", "c"]);
   });
 
   it("ends when the editor goes away", async () => {

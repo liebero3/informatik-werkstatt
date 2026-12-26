@@ -19,6 +19,7 @@ interface EditableSlotProps {
   /** Set if the value does not fit: id of the text that explains it. */
   readonly hintId: string | undefined;
   readonly onChange: (expr: ExprNode) => void;
+  readonly onClosed: (() => void) | undefined;
 }
 
 /** Hexagon = yes/no question, pill = every other value. */
@@ -135,7 +136,7 @@ const isNumberLiteral = (expr: ExprNode): boolean => expr.kind === "number";
  * Shows exactly what is typed until the slot is left. Saving waits while the text is no number or
  * too small ("0" on the way to "0,5"); the block itself decides how to round the value.
  */
-function NumberSlot({ slot, hintId, onChange }: EditableSlotProps) {
+function NumberSlot({ slot, hintId, onChange, onClosed }: EditableSlotProps) {
   const { expr, labelDe } = slot;
   const { min, whole = false, turn } = slot.number ?? {};
   const helpId = useId();
@@ -155,7 +156,7 @@ function NumberSlot({ slot, hintId, onChange }: EditableSlotProps) {
       replace({ kind: "number", value: next });
     }
   };
-  const popover = useSlotPopover(() => {
+  const popover = useSlotPopover(onClosed, () => {
     setDraft(null);
     const typed = draft === null ? null : parseNumberDe(draft);
     if (typed !== null && min !== undefined && typed < min) {
@@ -342,9 +343,10 @@ function ConditionSlot({
   hintId,
   mode,
   onChange,
+  onClosed,
 }: EditableSlotProps & { readonly mode: BlockProgramMode }) {
   const { expr, labelDe } = slot;
-  const popover = useSlotPopover();
+  const popover = useSlotPopover(onClosed);
   const { isNegated, question } = splitNegation(expr);
   const conditions = getConditions(mode);
   const findCondition = (wanted: ExprNode) =>
@@ -421,20 +423,22 @@ export interface ExprSlotProps {
   readonly mode: BlockProgramMode;
   readonly readOnly: boolean;
   readonly onChange: (expr: ExprNode) => void;
+  /** The box of this slot was closed: whatever comes next is a step of its own. */
+  readonly onClosed?: (() => void) | undefined;
 }
 
 /**
  * A value inside a block. Its shape tells what belongs there, and the box that opens on a tap only
  * offers what fits. Values that do not fit can only come from a file; they get an explanation.
  */
-export function ExprSlot({ slot, mode, readOnly, onChange }: ExprSlotProps) {
+export function ExprSlot({ slot, mode, readOnly, onChange, onClosed }: ExprSlotProps) {
   const { expr, expected, labelDe } = slot;
   const id = useId();
   const hint = getTypeHintDe(expr, expected);
   const hintId = hint === null ? undefined : id;
   const isCondition =
     expected === "boolean" || (expected !== "number" && inferExprType(expr) === "boolean");
-  const editable = { slot, hintId, onChange };
+  const editable = { slot, hintId, onChange, onClosed };
   return (
     <>
       {!readOnly && isCondition ? (
