@@ -5,6 +5,13 @@ import type {
   ExprNode,
   SensorKind,
 } from "./ast.js";
+import {
+  analyzePythonScope,
+  assignedVariables,
+  isForeignBlock,
+  type PythonScope,
+} from "./python-scope.js";
+import { BLOCKS_TURTLE_START, DEFAULT_GRID_MAP } from "./vm.js";
 
 /**
  * 1:1 X-Ray Code Emitters (Blocks AST -> Diffkurs Python & Sek II Java).
@@ -16,6 +23,16 @@ export interface XRayEmissionResult {
   readonly code: string;
   /** 1-based line number -> originating `BlockNode.id`. */
   readonly lineToBlockId: Readonly<Record<number, string>>;
+}
+
+/** File name under which generated programs load their grid level. */
+export const LEVEL_FILE_NAME = "level.grid.json";
+
+/** In-memory files the generated program needs next to it (`PythonRunOptions.files`). */
+export function createLevelFiles(doc: BlockProgramDocument): Readonly<Record<string, string>> {
+  return doc.mode === "grid"
+    ? { [LEVEL_FILE_NAME]: JSON.stringify(doc.gridMap ?? DEFAULT_GRID_MAP) }
+    : {};
 }
 
 const PYTHON_KEYWORDS = new Set<string>([
@@ -169,7 +186,9 @@ function escapeQuotedString(raw: string): string {
     );
 }
 
-function emitPythonSensor(sensor: SensorKind): string {
+function emitPythonSensor(sensor: SensorKind, mode: BlockProgramDocument["mode"]): string {
+  if (sensor.startsWith("grid_") && mode === "turtle") return "False";
+  if (sensor.startsWith("turtle_") && mode === "grid") return "0";
   switch (sensor) {
     case "grid_front_clear":
       return "bot.is_front_clear()";
@@ -181,48 +200,74 @@ function emitPythonSensor(sensor: SensorKind): string {
       return "bot.is_on_item()";
     case "grid_on_goal":
       return "bot.is_on_goal()";
+    // Blocks reads positions to 3 decimals, so that "x = 0" holds after a full round.
     case "turtle_x":
-      return "t.x";
+      return "round(t.x, 3)";
     case "turtle_y":
-      return "t.y";
+      return "round(t.y, 3)";
     case "turtle_heading":
-      return "t.heading";
+      return "round(t.heading, 3)";
   }
 }
 
-function emitPythonExpr(expr: ExprNode, parenthesize = false): string {
-  switch (expr.kind) {
-    case "number":
-      return String(expr.value);
-    case "string":
-      return `"${escapeQuotedString(expr.value)}"`;
-    case "boolean":
-      return expr.value ? "True" : "False";
-    case "var":
-      return sanitizePythonIdentifier(expr.name);
-    case "sensor":
-      return emitPythonSensor(expr.sensor);
-    case "unary": {
-      const inner = emitPythonExpr(expr.arg, true);
-      const rendered = expr.op === "not" ? `not ${inner}` : `-${inner}`;
-      return parenthesize ? `(${rendered})` : rendered;
-    }
-    case "binary": {
-      const left = emitPythonExpr(expr.left, true);
-      const right = emitPythonExpr(expr.right, true);
-      const rendered = `${left} ${expr.op} ${right}`;
-      return parenthesize ? `(${rendered})` : rendered;
-    }
+/** Names the generated program uses itself; a variable called `t` must not replace the turtle. */
+const PYTHON_RESERVED_NAMES: Readonly<Record<BlockProgramDocument["mode"], readonly string[]>> = {
+  turtle: ["Turtle", "t", "_", "print", "range", "int", "str", "round"],
+  grid: ["GridWorld", "world", "bot", "_", "print", "range", "int", "str"],
+};
+
+/** True if the program picks a pen width itself before anything could be drawn. */
+function startsWithPenWidth(fibers: readonly BlockFiber[]): boolean {
+  for (const block of fibers[0]?.blocks ?? []) {
+    if (block.kind === "turtle_width") return block.width.kind === "number" && block.width.value > 0;
+    if (block.kind !== "turtle_color" && block.kind !== "turtle_pen") return false;
   }
+  return false;
 }
 
 /**
  * Emits idiomatic Diffkurs Python (`from werkstatt import Turtle` / `GridWorld`)
  * with 4-space indentation and an accurate 1-based `lineToBlockId` source map.
+ *
+ * Equivalence contract, enforced by `stage/cross-language-stage.conformance.test.ts`: running the
+ * code with `runPython(code, { files: createLevelFiles(doc) })` gives the same stage commands,
+ * output lines and variable values as `runBlocksProgram(doc)`.
+ *
+ * Made equal by the generated code:
+ * - Stage size and pen width are set explicitly, because the Python defaults differ.
+ * - Text + number: the number is wrapped in `str(...)`.
+ * - A variable that may be read before it is set starts at 0.
+ * - `turtle_fill` becomes `with t.fill(color):`, which restores the pen colour afterwards.
+ * - A broadcast calls the functions of all receivers in order; without receivers it does nothing.
+ *   Functions declare the variables they change as `global`.
+ * - Blocks that belong to the other stage do nothing.
+ *
+ * Deliberately different, because matching them would need code no teacher would write:
+ * - Number format: Blocks prints `2` and `3.333`, Python `2.0` and `3.3333333333333335`.
+ *   Truth values print as `true` in Blocks and `True` in Python.
+ * - Division and remainder by 0 give 0 in Blocks; Python stops with an error in that line.
+ * - Remainder of negative numbers: the sign follows the dividend in Blocks, the divisor in Python.
+ * - Calculating with texts, or keeping text and numbers in the same variable: Blocks converts
+ *   silently (`"5" - 1` is 4, `"abc" - 1` is -1, `"0"` counts as false), Python stops with an error
+ *   or compares as text.
+ * - Mixing numbers and truth values: `true = 1` is false in Blocks and true in Python, and
+ *   `3 and 5` is `true` in Blocks and `5` in Python. As a condition both mean the same.
+ * - Scripts running at the same time: Blocks interleaves several start scripts, and a sender with its
+ *   receivers, block by block. Python runs one start script after the other, and a function call
+ *   finishes before the sender goes on. The results are the same if a script ends with its broadcast.
+ * - Key handlers are defined, but nothing calls them, as in a Blocks run without key presses.
+ * - Limits: Blocks stops after 2000 steps, Python has its own step, nesting and recursion limits.
  */
 export function emitBlocksToPython(doc: BlockProgramDocument): XRayEmissionResult {
   const lines: string[] = [];
   const lineToBlockId: Record<number, string> = Object.create(null) as Record<number, string>;
+  const scope: PythonScope = analyzePythonScope(
+    doc,
+    PYTHON_RESERVED_NAMES[doc.mode],
+    sanitizePythonIdentifier,
+  );
+  const startFibers = doc.fibers.filter((fiber) => fiber.trigger === "on_start");
+  const eventFibers = doc.fibers.filter((fiber) => fiber.trigger !== "on_start");
 
   const pushLine = (text: string, blockId?: string): void => {
     lines.push(text);
@@ -231,15 +276,55 @@ export function emitBlocksToPython(doc: BlockProgramDocument): XRayEmissionResul
     }
   };
 
+  const emitExpr = (expr: ExprNode, parenthesize = false): string => {
+    switch (expr.kind) {
+      case "number":
+        return String(expr.value);
+      case "string":
+        return `"${escapeQuotedString(expr.value)}"`;
+      case "boolean":
+        return expr.value ? "True" : "False";
+      case "var":
+        return scope.nameOf(expr.name);
+      case "sensor":
+        return emitPythonSensor(expr.sensor, doc.mode);
+      case "unary": {
+        const inner = emitExpr(expr.arg, true);
+        const rendered = expr.op === "not" ? `not ${inner}` : `-${inner}`;
+        return parenthesize ? `(${rendered})` : rendered;
+      }
+      case "binary": {
+        const isTextJoin = expr.op === "+" && scope.typeOf(expr) === "text";
+        const emitOperand = (operand: ExprNode, needsParentheses: boolean): string =>
+          isTextJoin && scope.typeOf(operand) !== "text"
+            ? `str(${emitExpr(operand)})`
+            : emitExpr(operand, needsParentheses);
+        // `a + b + c` already groups from the left.
+        const leftIsSum = expr.op === "+" && expr.left.kind === "binary" && expr.left.op === "+";
+        const left = emitOperand(expr.left, !leftIsSum);
+        const right = emitOperand(expr.right, true);
+        const rendered = `${left} ${expr.op} ${right}`;
+        return parenthesize ? `(${rendered})` : rendered;
+      }
+    }
+  };
+
   if (doc.mode === "turtle") {
+    const { width, height, penWidth } = BLOCKS_TURTLE_START;
     pushLine("from werkstatt import Turtle");
     pushLine("");
-    pushLine("t = Turtle()");
+    pushLine(`t = Turtle(width=${width}, height=${height})`);
+    if (!startsWithPenWidth(startFibers)) {
+      pushLine(`t.set_width(${penWidth})`);
+    }
   } else {
     pushLine("from werkstatt import GridWorld");
     pushLine("");
-    pushLine('world = GridWorld.load("level.grid.json")');
+    pushLine(`world = GridWorld.load("${LEVEL_FILE_NAME}")`);
     pushLine("bot = world.robot()");
+  }
+  for (const variable of scope.variablesStartingAtZero) {
+    pushLine(`${scope.nameOf(variable)} = 0`);
   }
 
   const emitBlocks = (blocks: readonly BlockNode[], indent: number): void => {
@@ -249,13 +334,24 @@ export function emitBlocksToPython(doc: BlockProgramDocument): XRayEmissionResul
       return;
     }
     for (const block of blocks) {
+      if (isForeignBlock(block, doc.mode)) {
+        const note =
+          doc.mode === "turtle"
+            ? "Roboter-Baustein: wirkt auf der Turtle-Bühne nicht"
+            : "Turtle-Baustein: wirkt in der Gitterwelt nicht";
+        pushLine(`${pad}pass  # ${note}`, block.id);
+        continue;
+      }
       switch (block.kind) {
-        case "repeat":
-          pushLine(`${pad}for _ in range(int(${emitPythonExpr(block.times)})):`, block.id);
+        case "repeat": {
+          const times = emitExpr(block.times);
+          const count = scope.typeOf(block.times) === "int" ? times : `int(${times})`;
+          pushLine(`${pad}for _ in range(${count}):`, block.id);
           emitBlocks(block.body, indent + 1);
           break;
+        }
         case "if_else":
-          pushLine(`${pad}if ${emitPythonExpr(block.cond)}:`, block.id);
+          pushLine(`${pad}if ${emitExpr(block.cond)}:`, block.id);
           emitBlocks(block.thenBody, indent + 1);
           if (block.elseBody.length > 0) {
             pushLine(`${pad}else:`, block.id);
@@ -263,38 +359,40 @@ export function emitBlocksToPython(doc: BlockProgramDocument): XRayEmissionResul
           }
           break;
         case "while_do":
-          pushLine(`${pad}while ${emitPythonExpr(block.cond)}:`, block.id);
+          pushLine(`${pad}while ${emitExpr(block.cond)}:`, block.id);
           emitBlocks(block.body, indent + 1);
           break;
         case "set_var":
-          pushLine(
-            `${pad}${sanitizePythonIdentifier(block.name)} = ${emitPythonExpr(block.value)}`,
-            block.id,
-          );
+          pushLine(`${pad}${scope.nameOf(block.name)} = ${emitExpr(block.value)}`, block.id);
           break;
         case "change_var":
-          pushLine(
-            `${pad}${sanitizePythonIdentifier(block.name)} += ${emitPythonExpr(block.delta)}`,
-            block.id,
-          );
+          pushLine(`${pad}${scope.nameOf(block.name)} += ${emitExpr(block.delta)}`, block.id);
           break;
         case "say":
-          pushLine(`${pad}print(${emitPythonExpr(block.text)})`, block.id);
+          pushLine(`${pad}print(${emitExpr(block.text)})`, block.id);
           break;
-        case "broadcast":
-          pushLine(`${pad}on_event_${sanitizePythonIdentifier(block.eventName)}()`, block.id);
+        case "broadcast": {
+          const receivers = scope.receiversOf(block.eventName);
+          for (const receiver of receivers) {
+            pushLine(`${pad}${scope.functionNameOf(receiver)}()`, block.id);
+          }
+          if (receivers.length === 0) {
+            const eventName = sanitizeSingleLineComment(block.eventName);
+            pushLine(`${pad}pass  # Nachricht „${eventName}“: kein Skript reagiert darauf`, block.id);
+          }
           break;
+        }
         case "turtle_forward":
-          pushLine(`${pad}t.forward(${emitPythonExpr(block.steps)})`, block.id);
+          pushLine(`${pad}t.forward(${emitExpr(block.steps)})`, block.id);
           break;
         case "turtle_backward":
-          pushLine(`${pad}t.backward(${emitPythonExpr(block.steps)})`, block.id);
+          pushLine(`${pad}t.backward(${emitExpr(block.steps)})`, block.id);
           break;
         case "turtle_turn_right":
-          pushLine(`${pad}t.right(${emitPythonExpr(block.deg)})`, block.id);
+          pushLine(`${pad}t.right(${emitExpr(block.deg)})`, block.id);
           break;
         case "turtle_turn_left":
-          pushLine(`${pad}t.left(${emitPythonExpr(block.deg)})`, block.id);
+          pushLine(`${pad}t.left(${emitExpr(block.deg)})`, block.id);
           break;
         case "turtle_pen":
           pushLine(`${pad}${block.down ? "t.pen_down()" : "t.pen_up()"}`, block.id);
@@ -303,11 +401,10 @@ export function emitBlocksToPython(doc: BlockProgramDocument): XRayEmissionResul
           pushLine(`${pad}t.set_color("${escapeQuotedString(block.color)}")`, block.id);
           break;
         case "turtle_width":
-          pushLine(`${pad}t.set_width(${emitPythonExpr(block.width)})`, block.id);
+          pushLine(`${pad}t.set_width(${emitExpr(block.width)})`, block.id);
           break;
         case "turtle_fill":
-          pushLine(`${pad}t.set_color("${escapeQuotedString(block.color)}")`, block.id);
-          pushLine(`${pad}with t.fill():`, block.id);
+          pushLine(`${pad}with t.fill("${escapeQuotedString(block.color)}"):`, block.id);
           emitBlocks(block.body, indent + 1);
           break;
         case "grid_move":
@@ -332,23 +429,13 @@ export function emitBlocksToPython(doc: BlockProgramDocument): XRayEmissionResul
     }
   };
 
-  const eventFibers: BlockFiber[] = [];
-  const startFibers: BlockFiber[] = [];
-  for (const fiber of doc.fibers) {
-    if (fiber.trigger === "on_start") {
-      startFibers.push(fiber);
-    } else {
-      eventFibers.push(fiber);
-    }
-  }
-
   for (const fiber of eventFibers) {
     pushLine("");
-    const fnName =
-      fiber.trigger === "on_broadcast"
-        ? `on_event_${sanitizePythonIdentifier(fiber.eventName ?? fiber.id)}`
-        : `on_key_${sanitizePythonIdentifier(fiber.key ?? fiber.id)}`;
-    pushLine(`def ${fnName}():`);
+    pushLine(`def ${scope.functionNameOf(fiber)}():`);
+    const changed = assignedVariables(fiber.blocks, doc.mode);
+    if (changed.size > 0) {
+      pushLine(`    global ${[...changed].map(scope.nameOf).join(", ")}`);
+    }
     emitBlocks(fiber.blocks, 1);
   }
 

@@ -3039,6 +3039,20 @@ function IdeApp() {
     );
   }, [activeFile?.id, activeFilePath, activeWorkspace, guestJavaFiles, moduleKind, source, workspaceFiles]);
 
+  // Level files a Python program may open with GridWorld.load("level.grid.json"); the grader passes
+  // the same ones.
+  const pythonDataFiles: Readonly<Record<string, string>> = useMemo(
+    () =>
+      moduleKind === "python" && activeWorkspace !== null
+        ? Object.fromEntries(
+            workspaceFiles
+              .filter((f) => f.path.toLowerCase().endsWith(".json"))
+              .map((f) => [f.path, f.content]),
+          )
+        : {},
+    [activeWorkspace, moduleKind, workspaceFiles],
+  );
+
   const handleSelectJavaFile = useCallback(
     (targetPath: string) => {
       if (targetPath === activeFilePath) {
@@ -5289,6 +5303,7 @@ function IdeApp() {
             wordWrap={editorWordWrap}
             tabSize={editorTabSize}
             {...(editorCollabConfig !== undefined ? { collab: editorCollabConfig } : {})}
+            dataFiles={pythonDataFiles}
             onChange={handleContentChange}
             onEditorReady={handleEditorReady}
             {...(ctx.registerSecondarySlot !== undefined
@@ -5362,6 +5377,7 @@ function IdeApp() {
     moduleKind,
     practiceInspectorTab,
     profile,
+    pythonDataFiles,
     saveEngine,
     source,
     taskInspectorTab,

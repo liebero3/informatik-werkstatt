@@ -30,7 +30,8 @@ export type PythonKeyword =
   | "None"
   | "lambda"
   | "is"
-  | "with";
+  | "with"
+  | "global";
 
 export type PythonTokenKind =
   | PythonKeyword
@@ -139,6 +140,7 @@ const KEYWORDS = new Set<string>([
   "lambda",
   "is",
   "with",
+  "global",
 ]);
 
 function isIdentStart(ch: string): boolean {
@@ -168,6 +170,27 @@ function isHexDigit(ch: string): boolean {
     (code >= 65 && code <= 70) ||
     (code >= 97 && code <= 102)
   );
+}
+
+/** Number of hex digits after `\x`, `\u` and `\U` in a string literal. */
+const UNICODE_ESCAPE_DIGITS: ReadonlyMap<string, number> = new Map([
+  ["x", 2],
+  ["u", 4],
+  ["U", 8],
+]);
+
+/** Reads the hex digits of a Unicode escape at `pos`; `null` if it is not a complete escape. */
+function readUnicodeEscape(
+  src: string,
+  pos: number,
+  letter: string,
+): { readonly text: string; readonly length: number } | null {
+  const length = UNICODE_ESCAPE_DIGITS.get(letter);
+  if (length === undefined) return null;
+  const digits = src.slice(pos, pos + length);
+  if (digits.length !== length || ![...digits].every(isHexDigit)) return null;
+  const codePoint = Number.parseInt(digits, 16);
+  return codePoint > 0x10ffff ? null : { text: String.fromCodePoint(codePoint), length };
 }
 
 function parseFStringParts(
@@ -384,9 +407,17 @@ export function tokenizePython(source: string): readonly PythonToken[] {
           case "0":
             out += "\0";
             break;
-          default:
-            out += `\\${next}`;
+          default: {
+            const unicode = readUnicodeEscape(src, pos, next);
+            if (unicode === null) {
+              out += `\\${next}`;
+            } else {
+              out += unicode.text;
+              pos += unicode.length;
+              col += unicode.length;
+            }
             break;
+          }
         }
         continue;
       }

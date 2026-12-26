@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { StageMode, StageOpCode } from "@oide/contracts/stage-protocol";
 import { decodeCommandBatch } from "@oide/stage/core";
 import { HeadlessStage } from "@oide/stage/headless";
+import { STAGE_API_SPEC_V1 } from "@oide/stage/spec";
 import {
   PYTHON_STARTER_EXAMPLES,
   hasPythonOptOut,
@@ -479,5 +480,147 @@ y = input("Mehr: ")
       expect(res.stdout).toBe("Zahl: ok 42\nMehr: ");
       expect(res.diagnostics[0]?.messageDe).toContain("EOFError");
     });
+  });
+
+  describe("GridWorld.load & GridRobot", () => {
+    const level = JSON.stringify({
+      schema: "oide.gridworld.v1",
+      cols: 3,
+      rows: 2,
+      cells: ["S.G", "#*#"],
+      actors: [{ id: "bot", x: 1, y: 0, dir: "east" }],
+    });
+    const load = (files: Readonly<Record<string, string>> | undefined, name = '"level.grid.json"') =>
+      runPython(`from werkstatt import GridWorld\nworld = GridWorld.load(${name})\nprint(world.cols, world.rows)`, {
+        ...(files !== undefined ? { files } : {}),
+      });
+
+    it("loads a level from the in-memory project files", () => {
+      const res = load({ "level.grid.json": level });
+      expect(res.diagnostics).toEqual([]);
+      expect(res.stdout).toBe("3 2\n");
+      expect(res.stagePackets.length).toBeGreaterThan(0);
+    });
+
+    it("explains missing and invalid level files in German", () => {
+      const messageOf = (res: ReturnType<typeof runPython>) => {
+        expect(res.exitStatus).toBe("runtime_error");
+        expect(res.diagnostics[0]?.line).toBe(2);
+        return res.diagnostics[0]?.messageDe;
+      };
+      expect(messageOf(load(undefined))).toBe(
+        "Die Datei „level.grid.json“ wurde nicht gefunden. Zu diesem Programm gehören keine weiteren Dateien.",
+      );
+      expect(messageOf(load({ "welt.grid.json": level }))).toBe(
+        "Die Datei „level.grid.json“ wurde nicht gefunden. Vorhanden: welt.grid.json.",
+      );
+      // Names from Object.prototype are not files, and nothing is read from disk.
+      expect(messageOf(load({}, '"constructor"'))).toContain("wurde nicht gefunden");
+      expect(messageOf(load({}, '"/etc/hostname"'))).toContain("wurde nicht gefunden");
+      for (const broken of ["{", "[]", level.replace("S.G", "S.")]) {
+        expect(messageOf(load({ "level.grid.json": broken }))).toBe(
+          "Die Datei „level.grid.json“ enthält keine gültige Gitterwelt. Prüfe Größe, Felder und Startposition des Roboters.",
+        );
+      }
+      expect(messageOf(load({}, ""))).toContain("erwartet einen Dateinamen");
+    });
+
+    it("explains a level without a robot", () => {
+      const res = runPython(
+        'from werkstatt import GridWorld\nbot = GridWorld.load("a.json").robot()',
+        { files: { "a.json": level.replace(/"actors".*/, '"actors":[]}') } },
+      );
+      expect(res.diagnostics[0]?.messageDe).toBe("In dieser Gitterwelt steht kein Roboter.");
+    });
+
+    it("offers every robot method of the stage API spec with the specified return type", () => {
+      for (const method of STAGE_API_SPEC_V1.layers.gridWorld.actorMethods) {
+        const res = runPython(
+          `from werkstatt import GridWorld\nbot = GridWorld(3, 3).robot()\nprint(bot.${method.pythonName}() in [True, False])`,
+        );
+        expect(res.diagnostics, method.pythonName).toEqual([]);
+        expect(res.stdout, method.pythonName).toBe(method.returns === "boolean" ? "True\n" : "False\n");
+      }
+    });
+
+    it("senses walls on both sides and sets and clears markers", () => {
+      const res = runPython(
+        `
+from werkstatt import GridWorld
+bot = GridWorld.load("level.grid.json").robot()
+print(bot.is_left_clear(), bot.is_right_clear(), bot.is_marked())
+bot.mark()
+print(bot.is_marked())
+bot.unmark()
+print(bot.is_marked())
+`,
+        { files: { "level.grid.json": level } },
+      );
+      expect(res.diagnostics).toEqual([]);
+      expect(res.stdout).toBe("False True False\nTrue\nFalse\n");
+    });
+  });
+
+  it("fills in a given colour and restores the pen colour, also with t.fill() unchanged", () => {
+    const res = runPython(`
+from werkstatt import Turtle
+t = Turtle()
+t.set_color("#D55E00")
+with t.fill("#56B4E9"):
+    t.forward(10)
+    t.left(90)
+    t.forward(10)
+t.forward(10)
+with t.fill():
+    t.set_color("#009E73")
+    t.forward(10)
+t.forward(10)
+`);
+    expect(res.diagnostics).toEqual([]);
+    const stage = new HeadlessStage();
+    for (const packet of res.stagePackets) stage.applyBatch(packet);
+    const colors = stage.drawnSegments.map((segment) => (segment.rgba >>> 8).toString(16).padStart(6, "0"));
+    expect(colors).toEqual(["56b4e9", "56b4e9", "d55e00", "009e73", "009e73"]);
+
+    expect(runPython("from werkstatt import Turtle\nTurtle().fill(3)").diagnostics[0]?.messageDe).toBe(
+      "fill() erwartet einen Farbnamen oder Hex-Wert.",
+    );
+  });
+
+  it("lets functions change module variables with global", () => {
+    const res = runPython(`
+punkte = 1
+def plus():
+    global punkte, neu
+    punkte += 1
+    neu = "da"
+def lokal():
+    punkte = 99
+    return punkte
+def aussen():
+    punkte = 50
+    def innen():
+        global punkte
+        punkte += 1
+    innen()
+    return punkte
+plus()
+print(punkte, neu, lokal(), aussen(), punkte)
+`);
+    expect(res.diagnostics).toEqual([]);
+    expect(res.stdout).toBe("2 da 99 50 3\n");
+
+    const clash = runPython("def f(a):\n    global a\n    a = 1\n");
+    expect(clash.exitStatus).toBe("syntax_error");
+    expect(clash.diagnostics[0]?.messageDe).toBe("'a' kann nicht zugleich Parameter und 'global' sein.");
+  });
+
+  it("reads Unicode escapes and computes remainders like CPython", () => {
+    const res = runPython(
+      'print("\\u00e4\\x41\\U0001F422|\\u12|")\nprint(5.5 % 0.1, -7 % 3, 7 % -3, -7.5 % 2)\nprint(1e21)',
+    );
+    expect(res.diagnostics).toEqual([]);
+    // CPython 3: 5.5 % 0.1 == 0.0999999999999997
+    expect(res.stdout).toBe("äA🐢|\\u12|\n0.0999999999999997 2 -2 0.5\n1e+21\n");
   });
 });

@@ -58,12 +58,13 @@ export type PyStmt =
     }
   | { readonly kind: "WhileStmt"; readonly test: PyExpr; readonly body: readonly PyStmt[]; readonly line: number; readonly col: number }
   | { readonly kind: "ForStmt"; readonly target: PyAssignTarget; readonly iter: PyExpr; readonly body: readonly PyStmt[]; readonly line: number; readonly col: number }
-  | { readonly kind: "DefStmt"; readonly name: string; readonly params: readonly PyParam[]; readonly body: readonly PyStmt[]; readonly line: number; readonly col: number }
+  | { readonly kind: "DefStmt"; readonly name: string; readonly params: readonly PyParam[]; readonly body: readonly PyStmt[]; readonly globalNames: ReadonlySet<string>; readonly line: number; readonly col: number }
   | { readonly kind: "ClassStmt"; readonly name: string; readonly body: readonly PyStmt[]; readonly line: number; readonly col: number }
   | { readonly kind: "ReturnStmt"; readonly value: PyExpr | null; readonly line: number; readonly col: number }
   | { readonly kind: "BreakStmt"; readonly line: number; readonly col: number }
   | { readonly kind: "ContinueStmt"; readonly line: number; readonly col: number }
   | { readonly kind: "PassStmt"; readonly line: number; readonly col: number }
+  | { readonly kind: "GlobalStmt"; readonly names: readonly string[]; readonly line: number; readonly col: number }
   | { readonly kind: "ImportStmt"; readonly names: readonly PyImportAlias[]; readonly line: number; readonly col: number }
   | { readonly kind: "FromImportStmt"; readonly module: string; readonly names: readonly PyImportAlias[]; readonly line: number; readonly col: number }
   | { readonly kind: "WithStmt"; readonly context: PyExpr; readonly alias: string | null; readonly body: readonly PyStmt[]; readonly line: number; readonly col: number };
@@ -134,6 +135,8 @@ class PythonParser {
   private pos = 0;
   private depth = 0;
   private nodeCount: { count: number };
+  /** Names declared `global` in the function currently being parsed (`null` at module level). */
+  private globalNames: Set<string> | null = null;
 
   constructor(tokens: readonly PythonToken[], initialDepth = 0, sharedNodeCount = { count: 0 }) {
     this.tokens = tokens;
@@ -333,6 +336,16 @@ class PythonParser {
       const value = this.parseTupleOrExpr();
       return { kind: "ReturnStmt", value, line: tok.line, col: tok.col };
     }
+    if (tok.kind === "global") {
+      this.advance();
+      const names: string[] = [];
+      do {
+        const name = this.expect("IDENT", "Variablenname nach 'global'").value;
+        names.push(name);
+        this.globalNames?.add(name);
+      } while (this.match(","));
+      return { kind: "GlobalStmt", names, line: tok.line, col: tok.col };
+    }
     if (tok.kind === "import") {
       return this.parseImportStmt();
     }
@@ -496,8 +509,21 @@ class PythonParser {
     this.expect("(", "'('");
     const params = this.parseParamList(")");
     this.expect(")", "')'");
+    // `global` applies to the whole function body, so the names belong to the definition.
+    const enclosingGlobalNames = this.globalNames;
+    const globalNames = new Set<string>();
+    this.globalNames = globalNames;
     const body = this.parseSuite();
-    return { kind: "DefStmt", name, params, body, line: tok.line, col: tok.col };
+    this.globalNames = enclosingGlobalNames;
+    const clash = params.find((p) => globalNames.has(p.name));
+    if (clash !== undefined) {
+      throw new PythonSyntaxError(
+        `'${clash.name}' kann nicht zugleich Parameter und 'global' sein.`,
+        clash.line,
+        clash.col,
+      );
+    }
+    return { kind: "DefStmt", name, params, body, globalNames, line: tok.line, col: tok.col };
   }
 
   private parseClassStmt(): PyStmt {

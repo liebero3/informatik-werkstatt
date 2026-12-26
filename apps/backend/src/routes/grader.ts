@@ -343,6 +343,12 @@ function buildGradeRequest(
       if (studentFile === undefined) {
         return { ok: false, message: "Workspace contains no Python source file to grade." };
       }
+      // SECURITY INVARIANT: only visible files. A program must not be able to open a hidden test.
+      const dataFiles = visibleFiles.filter((f) => f.path.toLowerCase().endsWith(".json"));
+      const filesField =
+        dataFiles.length > 0
+          ? { files: Object.fromEntries(dataFiles.map((f) => [f.path, f.content_text])) }
+          : {};
       if (hasServerHiddenSpec) {
         const hiddenAssertions = Array.isArray(hiddenSpec["hiddenAssertions"])
           ? (hiddenSpec["hiddenAssertions"] as PythonHiddenAssertion[])
@@ -370,6 +376,7 @@ function buildGradeRequest(
           request: {
             engine: "python",
             source: studentFile.content_text,
+            ...filesField,
             ...(body.maxSteps !== undefined ? { maxSteps: body.maxSteps } : {}),
             ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
             ...(combinedHidden.length > 0 ? { hiddenAssertions: combinedHidden } : {}),
@@ -381,6 +388,7 @@ function buildGradeRequest(
         request: {
           engine: "python",
           source: studentFile.content_text,
+          ...filesField,
           ...(body.maxSteps !== undefined ? { maxSteps: body.maxSteps } : {}),
           ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
           ...(body.expectedStdout !== undefined
