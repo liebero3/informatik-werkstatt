@@ -19,6 +19,7 @@ import {
   type HostCallReturn,
   type HostFunction,
   type ObjId,
+  type RegisterVm,
 } from "../vm/index.js";
 import { createTextHostFunctions, DEFAULT_RANDOM_SEED } from "./host-text.js";
 
@@ -339,6 +340,8 @@ export interface JavaHostRuntimeOptions {
   readonly onReadLine?: (prompt: string) => string | null;
   /** Start value of `Math.random()`; equal seeds give equal sequences. */
   readonly randomSeed?: number;
+  /** Longest output kept; reaching it ends the current `vm.runSlice()`. Default: unlimited. */
+  readonly maxOutputLength?: number;
 }
 
 export interface JavaHostRuntime {
@@ -348,7 +351,19 @@ export interface JavaHostRuntime {
   readString(objId: ObjId, heap: HostCallContext["heap"]): string | null;
   /** Enqueue an interactive input line (or `null` for EOF) before resuming a suspended VM. */
   provideInputLine(line: string | null): void;
+  isOutputFull(): boolean;
+  /**
+   * Frees the texts of strings the program no longer uses, once enough have piled up.
+   * Call only between `vm.runSlice()` calls. Returns `false` if the program holds too much text.
+   */
+  releaseUnusedText(vm: RegisterVm): boolean;
 }
+
+/** Text piled up before unused strings are freed (characters and number of strings). */
+const TEXT_RELEASE_CHARS = 8 * 1024 * 1024;
+const TEXT_RELEASE_STRINGS = 100_000;
+/** Most characters a program may hold in strings at the same time. */
+const MAX_LIVE_TEXT_CHARS = 64 * 1024 * 1024;
 
 /**
  * Format a Java `double` matching `java.lang.Double.toString(double)` for
@@ -381,7 +396,11 @@ export function createJavaHostRuntime(
   classNamesById: readonly string[],
   options: JavaHostRuntimeOptions = {},
 ): JavaHostRuntime {
-  const stringTable: string[] = [...initialStringLiterals];
+  let stringTable: string[] = [...initialStringLiterals];
+  let newTextChars = 0;
+  let newStrings = 0;
+  const maxOutputLength = options.maxOutputLength ?? Number.POSITIVE_INFINITY;
+  let outputLength = 0;
   const literalObjCache: ObjId[] = new Array<ObjId>(initialStringLiterals.length).fill(NULL_OBJ_ID);
   const stdoutChunks: string[] = [];
   const stderrChunks: string[] = [];
@@ -590,10 +609,9 @@ export function createJavaHostRuntime(
       }
     } else {
       strIdx = stringTable.length;
-      stringTable.push(text);
     }
 
-    let obj = ctx.heap.allocObject(stringLayout);
+    const obj = ctx.heap.allocObject(stringLayout);
     if (obj === null) {
       return {
         kind: "trap",
@@ -604,8 +622,22 @@ export function createJavaHostRuntime(
     obj.fieldsNum[0] = strIdx;
     if (literalIdx !== undefined) {
       literalObjCache[literalIdx] = obj.objId;
+    } else {
+      stringTable.push(text);
+      newStrings += 1;
+      newTextChars += text.length;
+      if (newTextChars >= TEXT_RELEASE_CHARS || newStrings >= TEXT_RELEASE_STRINGS) {
+        ctx.vm.requestYield();
+      }
     }
     return { kind: "ref", value: obj.objId };
+  }
+
+  function writeOutput(ctx: HostCallContext, text: string): HostCallReturn {
+    stdoutChunks.push(text);
+    outputLength += text.length;
+    if (outputLength > maxOutputLength) ctx.vm.requestYield();
+    return { kind: "void" };
   }
 
   function readStringOrNull(objId: ObjId, heap: HostCallContext["heap"]): string | null {
@@ -742,14 +774,10 @@ export function createJavaHostRuntime(
     const ref = ctx.readRefArg(0);
     const withNewline = ctx.readIntArg(1) !== 0;
     const text = refToDisplayString(ref, ctx.heap);
-    stdoutChunks.push(withNewline ? `${text}\n` : text);
-    return { kind: "void" };
+    return writeOutput(ctx, withNewline ? `${text}\n` : text);
   };
 
-  hostFunctions[HostId.PRINTLN_EMPTY] = () => {
-    stdoutChunks.push("\n");
-    return { kind: "void" };
-  };
+  hostFunctions[HostId.PRINTLN_EMPTY] = (ctx) => writeOutput(ctx, "\n");
 
   hostFunctions[HostId.STR_LENGTH] = (ctx) => {
     const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
@@ -1606,7 +1634,11 @@ export function createJavaHostRuntime(
   hostFunctions[HostId.GET_SYSTEM_IN] = (ctx) => {
     if (systemInObjId !== NULL_OBJ_ID) {
       const existing = ctx.heap.get(systemInObjId);
-      if (existing !== null && existing.kind === HeapRecordKind.OBJECT) {
+      if (
+        existing !== null &&
+        existing.kind === HeapRecordKind.OBJECT &&
+        existing.classId === systemInLayout.classId
+      ) {
         return { kind: "ref", value: systemInObjId };
       }
     }
@@ -1624,9 +1656,13 @@ export function createJavaHostRuntime(
 
   hostFunctions[HostId.STDIN_READ_CHUNK] = (ctx) => {
     if (stdinQueue.length > 0) {
-      const next = stdinQueue.shift()!;
-      markPromptConsumed();
-      return allocStringObj(ctx, next);
+      // Take the line only once its string exists: the VM retries when memory was full.
+      const text = allocStringObj(ctx, stdinQueue[0]!);
+      if (text.kind === "ref") {
+        stdinQueue.shift();
+        markPromptConsumed();
+      }
+      return text;
     }
     if (stdinEof) {
       return { kind: "ref", value: NULL_OBJ_ID };
@@ -1639,7 +1675,10 @@ export function createJavaHostRuntime(
         stdinEof = true;
         return { kind: "ref", value: NULL_OBJ_ID };
       }
-      return allocStringObj(ctx, `${line}\n`);
+      stdinQueue.push(`${line}\n`);
+      const text = allocStringObj(ctx, stdinQueue[0]!);
+      if (text.kind === "ref") stdinQueue.shift();
+      return text;
     }
     if (options.interactiveInput === true) {
       return { kind: "suspend_input", prompt: getCurrentPrompt() };
@@ -1697,7 +1736,8 @@ export function createJavaHostRuntime(
   return {
     hostFunctions,
     getStdout(): string {
-      return stdoutChunks.join("");
+      const text = stdoutChunks.join("");
+      return text.length > maxOutputLength ? text.slice(0, maxOutputLength) : text;
     },
     getStderr(): string {
       return stderrChunks.join("");
@@ -1711,6 +1751,26 @@ export function createJavaHostRuntime(
       } else {
         stdinQueue.push(`${line}\n`);
       }
+    },
+    isOutputFull: () => outputLength > maxOutputLength,
+    releaseUnusedText(vm: RegisterVm): boolean {
+      if (newTextChars < TEXT_RELEASE_CHARS && newStrings < TEXT_RELEASE_STRINGS) return true;
+      vm.collectGarbage();
+      const kept = stringTable.slice(0, initialStringLiterals.length);
+      let liveChars = 0;
+      for (const objId of vm.heap.getLiveObjectIds()) {
+        const rec = vm.heap.get(objId);
+        if (rec?.kind !== HeapRecordKind.OBJECT || rec.classId !== STRING_CLASS_ID) continue;
+        const index = rec.fieldsNum[0]! | 0;
+        if (index < initialStringLiterals.length) continue;
+        const text = stringTable[index]!;
+        liveChars += text.length;
+        rec.fieldsNum[0] = kept.push(text) - 1;
+      }
+      stringTable = kept;
+      newTextChars = 0;
+      newStrings = 0;
+      return liveChars <= MAX_LIVE_TEXT_CHARS;
     },
   };
 }

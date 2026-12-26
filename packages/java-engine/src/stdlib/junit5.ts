@@ -213,7 +213,8 @@ export function runJUnitTests(
         className: tc.className,
         methodName: tc.methodName,
         status: "error",
-        message: "Step limit exceeded (possible infinite loop)",
+        message:
+          "Der Test wurde nach sehr vielen Schritten angehalten. Vielleicht enthält das Programm eine Endlosschleife.",
         durationMs,
       });
     }

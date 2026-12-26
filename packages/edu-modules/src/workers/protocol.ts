@@ -42,13 +42,21 @@ export interface WorkerSourceFile {
 
 // --- Java Execution Worker Protocol ---
 
-export interface JavaExecRunRequest extends WorkerMessageBase {
+/** Limits of a run started with "Ausführen"; the server grader has its own, lower limits. */
+export interface JavaRunLimits {
+  readonly timeLimitMs?: number;
+  /** Most bytecode instructions; default: no limit besides the time. */
+  readonly stepBudget?: number;
+}
+
+export const DEFAULT_JAVA_TIME_LIMIT_MS = 10_000;
+
+export interface JavaExecRunRequest extends WorkerMessageBase, JavaRunLimits {
   readonly kind: "java:run";
   readonly source: string;
   readonly uri?: string;
   readonly extraFiles?: readonly WorkerSourceFile[];
   readonly compilationMode?: CompilationUnitMode;
-  readonly stepBudget?: number;
   readonly stdinLines?: readonly string[];
   readonly interactiveInput?: boolean;
 }

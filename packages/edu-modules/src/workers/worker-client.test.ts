@@ -455,6 +455,50 @@ describe("Zone-1 Web Worker clients & protocol (#56, #59)", () => {
       client.dispose();
     });
 
+    it("lets long Java runs finish and passes limits of an assignment on (#185)", async () => {
+      const client = new JavaExecWorkerClient();
+      const javaMain = (body: string): string =>
+        `public class Main { public static void main(String[] args) { ${body} } }`;
+
+      const long = await client.run({
+        source: javaMain(
+          "int n = 0; for (int i = 0; i < 2000000; i++) { n++; } System.out.println(n);",
+        ),
+      });
+      expect(long).toMatchObject({
+        status: "ok",
+        value: { exitStatus: "ok", stdout: "2000000\n" },
+      });
+
+      const endless = javaMain("while (true) { }");
+      expect(await client.run({ source: endless, limits: { timeLimitMs: 30 } })).toMatchObject({
+        status: "ok",
+        value: { exitStatus: "time_limit" },
+      });
+      expect(await client.run({ source: endless, limits: { stepBudget: 1000 } })).toMatchObject({
+        status: "ok",
+        value: { exitStatus: "step_limit", stepsExecuted: 1000 },
+      });
+      client.dispose();
+    });
+
+    it("stops Java programs that fill the memory with images (#185)", async () => {
+      const client = new JavaExecWorkerClient();
+      const res = await client.run({
+        source: `public class Main {
+          public static void main(String[] args) {
+            while (true) { PixelCanvas c = new PixelCanvas(1000, 1000); }
+          }
+        }`,
+      });
+      expect(res.status).toBe("ok");
+      if (res.status === "ok") {
+        expect(res.value.exitStatus).toBe("trap");
+        expect(res.value.trap?.message).toContain("zu viele Bilder");
+      }
+      client.dispose();
+    });
+
     it("executes Python code & stage output without Worker", async () => {
       expect(typeof Worker).toBe("undefined");
       const client = new PythonExecWorkerClient();

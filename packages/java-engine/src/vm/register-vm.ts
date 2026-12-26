@@ -110,6 +110,7 @@ const OP_RET_VOID = 92;
 const OP_CALL_HOST = 93;
 const OP_HALT = 94;
 
+const HOST_CALLS_PER_SLICE = 256;
 const TAG_UNINIT = ValueTag.UNINIT;
 const TAG_INT = ValueTag.INT;
 const TAG_LONG = ValueTag.LONG;
@@ -537,6 +538,8 @@ export class RegisterVm {
 
   // Re-entrancy guard
   private inHostCall = false;
+  /** Host calls until `runSlice` returns; 0 = unlimited (all other run modes). */
+  private hostCallsLeft = 0;
 
   // Time-travel debug delta ringbuffer
   private readonly deltaRing: DeltaRingBuffer;
@@ -808,6 +811,11 @@ export class RegisterVm {
     this.inHostCall = true;
     try {
       ret = hostFn(ctx);
+      if (ret.kind === "trap" && ret.trapKind === VmTrapKind.OutOfMemoryError) {
+        // Host allocations never collect garbage themselves: free unused objects, then retry.
+        this.collectGarbage();
+        ret = hostFn(ctx);
+      }
     } catch (err: unknown) {
       if (err instanceof VmReentrancyError) {
         throw err;
@@ -859,6 +867,23 @@ export class RegisterVm {
       }
     }
     return { kind: "ok" };
+  }
+
+  /**
+   * Like `runFast`, but also returns (with `VmYield.StepLimit`) after at most
+   * `HOST_CALLS_PER_SLICE` host calls or when a host function calls `requestYield()`.
+   * Lets the caller check clock and memory between slices.
+   */
+  runSlice(stepBudget: number): VmRunResult {
+    this.hostCallsLeft = HOST_CALLS_PER_SLICE;
+    const result = this.runFast(stepBudget);
+    this.hostCallsLeft = 0;
+    return result;
+  }
+
+  /** Ends the current `runSlice` after the running host call; no effect in other run modes. */
+  requestYield(): void {
+    if (this.hostCallsLeft > 0) this.hostCallsLeft = 1;
   }
 
   // -------------------------------------------------------------------------
@@ -2007,6 +2032,7 @@ export class RegisterVm {
               ...(hostResult.prompt !== undefined ? { inputPrompt: hostResult.prompt } : {}),
             };
           }
+          if (this.hostCallsLeft > 0 && --this.hostCallsLeft === 0) stepBudget = steps;
           pc += 1;
           break;
         }

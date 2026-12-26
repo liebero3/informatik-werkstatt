@@ -29,6 +29,7 @@ import {
 } from "@oide/stage/core";
 import {
   collectStagePacketTransferables,
+  DEFAULT_JAVA_TIME_LIMIT_MS,
   isDedicatedWorkerGlobalScope,
   WORKER_PROTOCOL_VERSION,
   type DedicatedWorkerScopeLike,
@@ -37,6 +38,11 @@ import {
   type JavaExecRunPayload,
   type WorkerSourceFile,
 } from "./protocol.js";
+
+const MAX_IMAGE_BYTES = 512 * 1024 * 1024;
+/** Rough fixed cost of one canvas, plot or `show()`. */
+const IMAGE_BASE_BYTES = 8 * 1024;
+const PLOT_POINT_BYTES = 32;
 
 function buildJavaSourceInputs(
   source: string,
@@ -105,6 +111,16 @@ export function executeJavaRequest(req: JavaExecRequest): JavaExecResponse {
     }
 
     const stagePackets: CommandBatchPacket[] = [];
+    let imageBytes = 0;
+    /** Bounds the memory for images and plots; the other stages limit their commands themselves. */
+    const reserveImageMemory = (bytes: number): void => {
+      imageBytes += bytes;
+      if (imageBytes > MAX_IMAGE_BYTES) {
+        throw new RangeError(
+          "Das Programm hat zu viele Bilder oder Diagramme erzeugt. Vielleicht enthält es eine Endlosschleife.",
+        );
+      }
+    };
     const turtleEngine = new TurtleEngine();
 
     let gridEngine: GridWorldEngine | null = null;
@@ -146,6 +162,7 @@ export function executeJavaRequest(req: JavaExecRequest): JavaExecResponse {
             onBatch: (pkt) => stagePackets.push(pkt),
           }),
         );
+        reserveImageMemory(IMAGE_BASE_BYTES + pixelEngines[id]!.data.byteLength);
         return id;
       },
       getWidth: (id) => pixelEngines[id]?.width ?? 0,
@@ -159,13 +176,25 @@ export function executeJavaRequest(req: JavaExecRequest): JavaExecResponse {
         pixelEngines[id]?.fillRect(x, y, w, h, r, g, b),
       drawLine: (id, x0, y0, x1, y1, r, g, b) =>
         pixelEngines[id]?.drawLine(x0, y0, x1, y1, r, g, b),
-      flush: (id) => pixelEngines[id]?.flush(),
+      flush: (id) => {
+        const changed = pixelEngines[id]?.getDirtyRect();
+        reserveImageMemory(changed ? changed.w * changed.h * 4 : 0);
+        return pixelEngines[id]?.flush();
+      },
     };
 
     const plotEngines: PlotEngine[] = [];
+    /** Points per plot; every `show()` copies all of them. */
+    const plotPoints: number[] = [];
+    const addPlotPoints = (id: number, count: number): void => {
+      reserveImageMemory(count * PLOT_POINT_BYTES);
+      if (id in plotPoints) plotPoints[id]! += count;
+    };
     const plotPort: StagePlotPort = {
       create(title, xLabel, yLabel) {
+        reserveImageMemory(IMAGE_BASE_BYTES);
         const id = plotEngines.length;
+        plotPoints.push(0);
         plotEngines.push(
           new PlotEngine({
             title,
@@ -176,28 +205,38 @@ export function executeJavaRequest(req: JavaExecRequest): JavaExecResponse {
         );
         return id;
       },
-      addLine: (id, xs, ys, label, color) =>
-        plotEngines[id]?.line(xs, ys, {
+      addLine: (id, xs, ys, label, color) => {
+        addPlotPoints(id, xs.length);
+        return plotEngines[id]?.line(xs, ys, {
           label,
           ...(color !== undefined ? { color } : {}),
-        }),
-      addScatter: (id, xs, ys, label, color) =>
-        plotEngines[id]?.scatter(xs, ys, {
+        });
+      },
+      addScatter: (id, xs, ys, label, color) => {
+        addPlotPoints(id, xs.length);
+        return plotEngines[id]?.scatter(xs, ys, {
           label,
           ...(color !== undefined ? { color } : {}),
-        }),
-      addBar: (id, xs, ys, label, color) =>
-        plotEngines[id]?.bar(xs, ys, {
+        });
+      },
+      addBar: (id, xs, ys, label, color) => {
+        addPlotPoints(id, xs.length);
+        return plotEngines[id]?.bar(xs, ys, {
           label,
           ...(color !== undefined ? { color } : {}),
-        }),
-      show: (id) => plotEngines[id]?.commit(),
+        });
+      },
+      show: (id) => {
+        reserveImageMemory(IMAGE_BASE_BYTES + (plotPoints[id] ?? 0) * PLOT_POINT_BYTES);
+        return plotEngines[id]?.commit();
+      },
     };
 
     const res = compileAndRunJavaWithStdlib(sourceInputs, {
       compilationMode,
       debug: false,
-      ...(req.stepBudget !== undefined ? { stepBudget: req.stepBudget } : {}),
+      timeLimitMs: req.timeLimitMs ?? DEFAULT_JAVA_TIME_LIMIT_MS,
+      stepBudget: req.stepBudget ?? Number.MAX_SAFE_INTEGER,
       ...(req.stdinLines !== undefined ? { stdinLines: req.stdinLines } : {}),
       ...(req.interactiveInput !== undefined ? { interactiveInput: req.interactiveInput } : {}),
       turtlePort: turtleEngine,

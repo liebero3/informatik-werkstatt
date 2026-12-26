@@ -249,6 +249,33 @@ describe("2. UnifiedGraderService End-to-End Across All 5 Engines", () => {
     expect(loopRes.failedTests === 1 || loopRes.errorCode === "timeout").toBe(true);
   });
 
+  it("Java: keeps the server limit of 5 million steps per test (#185)", async () => {
+    const countTo = (rounds: number) =>
+      grader.grade({
+        engine: "java",
+        files: [
+          {
+            path: "CountTest.java",
+            content: `
+              public class CountTest {
+                @Test
+                public void counts() {
+                  long sum = 0;
+                  for (int i = 0; i < ${rounds}; i++) { sum += i; }
+                  Assertions.assertTrue(sum > 0);
+                }
+              }
+            `,
+          },
+        ],
+      });
+
+    const [below, above] = await Promise.all([countTo(200_000), countTo(400_000)]);
+    expect(below.passed).toBe(true);
+    expect(above.passed).toBe(false);
+    expect(above.tests[0]?.message).toContain("nach sehr vielen Schritten angehalten");
+  });
+
   it("Python werkstatt: verifies hexagon Turtle script as closed polygon via HeadlessStage", async () => {
     const res = await grader.grade({
       engine: "python",

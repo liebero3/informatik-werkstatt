@@ -170,6 +170,8 @@ export function createTextHostFunctions(
     if (lastPattern?.source !== pattern) {
       lastPattern = { source: pattern, regex: compileJavaRegex(pattern) };
     }
+    // A single search can take long: let the caller look at the clock afterwards.
+    ctx.vm.requestYield();
     const parts = splitJavaString(text, pattern, lastPattern.regex, limit);
     const array = ctx.heap.allocRefArray(parts.length);
     if (array === null) throw outOfMemory("Das Ergebnis von split");
