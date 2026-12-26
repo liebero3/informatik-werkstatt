@@ -173,10 +173,16 @@ describe("mapLtiRolesToCourseRole", () => {
   it.each([
     `${MEMBERSHIP}/Instructor#Unknown`,
     `${MEMBERSHIP}#Unknown`,
+    `${MEMBERSHIP}#Instructor#TeachingAssistant`,
+    `${MEMBERSHIP}#Instructor#Lecturer`,
+    `${MEMBERSHIP}#Instructor/Lecturer`,
+    `${MEMBERSHIP}/Instructor`,
+    `${MEMBERSHIP}/Instructor/Lecturer`,
+    `${MEMBERSHIP}/Instructor#Lecturer#Lecturer`,
     "Instructor/Unknown",
     "constructor",
     "Instructor/constructor",
-  ])("ignores %s, which is not in the vocabulary", (role) => {
+  ])("ignores %s, which the vocabulary does not contain", (role) => {
     expect(mapLtiRolesToCourseRole([role])).toBeNull();
   });
 });

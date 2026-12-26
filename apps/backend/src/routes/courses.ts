@@ -121,20 +121,23 @@ function parsePositiveIntId(raw: string): number | null {
   return Number.isSafeInteger(n) && n > 0 ? n : null;
 }
 
-function isSystemAdmin(principal: Principal): boolean {
+/** The part of a principal that decides what someone may do in a course. */
+export type CourseActor = Pick<Principal, "userId" | "schoolId" | "schoolRole">;
+
+function isSystemAdmin(principal: CourseActor): boolean {
   return principal.schoolRole === "system_admin";
 }
 
-function isSchoolAdminInSchool(principal: Principal, schoolId: number): boolean {
+function isSchoolAdminInSchool(principal: CourseActor, schoolId: number): boolean {
   return (
     principal.schoolRole === "school_admin" &&
     Number.parseInt(principal.schoolId, 10) === schoolId
   );
 }
 
-function canManageCourse(
+export function canManageCourse(
   dbManager: DatabaseManager,
-  principal: Principal,
+  principal: CourseActor,
   courseId: number,
   courseSchoolId: number,
 ): boolean {

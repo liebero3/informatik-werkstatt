@@ -1,7 +1,8 @@
 import { randomBytes } from "node:crypto";
-import type { CourseRole, ModuleKind } from "@oide/contracts";
+import type { CourseRole, ModuleKind, SchoolRole } from "@oide/contracts";
 import type { DatabaseManager } from "../db/database-manager.js";
 import type { SessionService } from "../auth/session-service.js";
+import { canManageCourse } from "../routes/courses.js";
 
 const VALID_MODULE_KINDS: ReadonlySet<string> = new Set<ModuleKind>([
   "java",
@@ -138,9 +139,12 @@ const COURSE_ROLE_BY_HANDLE: ReadonlyMap<string, LaunchCourseRole> = new Map(
   ),
 );
 
-/** `…/membership#Instructor`, `…/membership/Instructor#Lecturer` (LTI 1.3) */
-const MEMBERSHIP_URI =
-  /^https?:\/\/purl\.imsglobal\.org\/vocab\/lis\/v2\/membership(?:#|\/(?=[^#]+#))([^#/]+)(?:#([^#/]+))?$/;
+/** `…/membership#Instructor` (LTI 1.3) */
+const MEMBERSHIP_ROLE =
+  /^https?:\/\/purl\.imsglobal\.org\/vocab\/lis\/v2\/membership#([^#/]+)$/;
+/** `…/membership/Instructor#Lecturer` (LTI 1.3) */
+const MEMBERSHIP_SUB_ROLE =
+  /^https?:\/\/purl\.imsglobal\.org\/vocab\/lis\/v2\/membership\/([^#/]+)#([^#/]+)$/;
 /** `Instructor`, `Instructor/Lecturer`, `urn:lti:role:ims/lis/Instructor/Lecturer` (LTI 1.1) */
 const CONTEXT_HANDLE = /^(?:urn:lti:role:ims\/lis\/)?([^:/#]+)(?:\/([^:/#]+))?$/;
 
@@ -159,7 +163,8 @@ export function mapLtiRolesToCourseRole(roles: readonly string[]): LaunchCourseR
   const handles = new Set<string>();
   for (const raw of roles) {
     const role = raw.trim().toLowerCase();
-    const match = MEMBERSHIP_URI.exec(role) ?? CONTEXT_HANDLE.exec(role);
+    const match =
+      MEMBERSHIP_ROLE.exec(role) ?? MEMBERSHIP_SUB_ROLE.exec(role) ?? CONTEXT_HANDLE.exec(role);
     if (match === null) {
       continue;
     }
@@ -674,6 +679,21 @@ export function resolveLtiLaunchIdentityAndBindings(
     };
   }, "lti:resolve-launch");
 
+  // Only people who may repair the link or create the assignment get details about it.
+  const user = dbManager.read((db) =>
+    db.prepare("SELECT school_id, school_role FROM users WHERE id = ?").get(resolved.userId),
+  ) as { school_id: number; school_role: SchoolRole };
+  const managesCourse = canManageCourse(
+    dbManager,
+    {
+      userId: String(resolved.userId),
+      schoolId: String(user.school_id),
+      schoolRole: user.school_role,
+    },
+    resolved.courseId,
+    schoolId,
+  );
+
   // 5. Mint 30-second one-time handoff code (Safari-ITP safe: zero third-party cookies!).
   const { code } = sessionService.createExchangeCode({
     userId: resolved.userId,
@@ -697,7 +717,7 @@ export function resolveLtiLaunchIdentityAndBindings(
   if (resolved.unusableReference !== null) {
     // There is no address for such a link, so the web shell explains it on the start page.
     fragmentParts.push("badLink=1");
-    if (resolved.courseRole === "teacher") {
+    if (managesCourse) {
       fragmentParts.push(
         `badSlug=${encodeURIComponent(shortenForDisplay(resolved.unusableReference))}`,
       );
@@ -710,7 +730,7 @@ export function resolveLtiLaunchIdentityAndBindings(
     const next = `/app/kurs/${encodeURIComponent(resolved.courseSlug)}/${encodeURIComponent(resolved.targetSlug)}`;
     fragmentParts.push(`next=${encodeURIComponent(next)}`);
 
-    if (resolved.assignmentId === null && resolved.courseRole === "teacher") {
+    if (resolved.assignmentId === null && managesCourse) {
       fragmentParts.push(...createFormSuggestions(input, resolved));
     }
   }

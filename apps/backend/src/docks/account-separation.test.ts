@@ -19,6 +19,8 @@ interface Person {
   readonly email?: string;
   /** Roles as the LMS sends them; a learner of the course by default. */
   readonly roles?: readonly string[];
+  /** Slug of the assignment the link names; none by default. */
+  readonly assignment?: string;
 }
 
 interface Account {
@@ -130,6 +132,10 @@ async function makeSchool(defaultVersion: LtiVersion) {
             "http://purl.imsglobal.org/vocab/lis/v2/membership#Learner",
           ],
           [`${CLAIM}/context`]: { id: "course-1" },
+          [`${CLAIM}/custom`]:
+            person.assignment !== undefined
+              ? { assignment_slug: person.assignment, module_kind: "java" }
+              : undefined,
         },
         MOODLE,
         "key",
@@ -149,6 +155,9 @@ async function makeSchool(defaultVersion: LtiVersion) {
       user_id: person.sub,
       roles: (person.roles ?? ["Learner"]).join(","),
       context_id: "course-1",
+      ...(person.assignment !== undefined
+        ? { custom_assignment_slug: person.assignment, custom_module_kind: "java" }
+        : {}),
       ...(person.username !== undefined ? { ext_user_username: person.username } : {}),
       ...(person.email !== undefined ? { lis_person_contact_email_primary: person.email } : {}),
     };
@@ -343,5 +352,41 @@ describe.each(["lti13", "lti11"] as const)("role in the course after a signed la
     // Without a course role from the start: may enter, gets no rights.
     expect(await roleAfter("4", roles.siteAdmin)).toBe("student");
     expect(await roleAfter("5", [])).toBe("student");
+  });
+});
+
+describe.each(["lti13", "lti11"] as const)("help with a broken assignment link (%s)", (version) => {
+  it("goes to everyone who may manage the course, and to nobody else", async () => {
+    const school = await makeSchool(version);
+    const { userId } = await school.launch({ sub: "1", roles: [] });
+    const helpFor = async (courseRole: string, schoolRole: string) => {
+      school.backend.dbManager.writeTx((db) => {
+        db.prepare("UPDATE course_memberships SET role = ? WHERE user_id = ?").run(courseRole, Number(userId));
+        db.prepare("UPDATE users SET school_role = ? WHERE id = ?").run(schoolRole, Number(userId));
+      });
+      const fragment = async (assignment: string) => {
+        // Without a course role in the launch, the role entered in the course stays.
+        const res = await school.sendLaunch({ sub: "1", roles: [], assignment });
+        expect(res.statusCode).toBe(303);
+        return new URLSearchParams(String(res.headers.location).split("#")[1]);
+      };
+      return {
+        shownSlug: (await fragment("4711")).get("badSlug"),
+        suggestedKind: (await fragment("q1-fehlt")).get("kind"),
+      };
+    };
+
+    const help = { shownSlug: "4711", suggestedKind: "java" };
+    const none = { shownSlug: null, suggestedKind: null };
+    for (const role of ["teacher", "co_teacher", "substitute"]) {
+      expect.soft(await helpFor(role, "student"), role).toEqual(help);
+    }
+    for (const role of ["tutor", "student"]) {
+      expect.soft(await helpFor(role, "student"), role).toEqual(none);
+      // A teacher elsewhere in the school does not manage this course, an administrator does.
+      expect.soft(await helpFor(role, "teacher"), `${role}, teacher`).toEqual(none);
+      expect.soft(await helpFor(role, "school_admin"), `${role}, school_admin`).toEqual(help);
+      expect.soft(await helpFor(role, "system_admin"), `${role}, system_admin`).toEqual(help);
+    }
   });
 });
