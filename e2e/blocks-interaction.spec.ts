@@ -5,6 +5,8 @@ import {
   assertZeroBrowserStorage,
   clickMobileNavTab,
   loginAsDevStudentOnHome,
+  openCourseBlocksTask,
+  replaceBlocksFile,
   trackPageErrors,
   waitForLayoutSettle,
 } from "./helpers.js";
@@ -13,11 +15,9 @@ import {
   imitateSafariFocus,
   loadTemplate,
   openBlocks,
-  openCourseBlocksTask,
   paletteButton,
   program,
   readStructure,
-  replaceBlocksFile,
   seamAfter,
 } from "./blocks-helpers.js";
 

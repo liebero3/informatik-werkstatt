@@ -1,17 +1,17 @@
 import { Fragment } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { ChevronDownIcon, PlayIcon } from "@oide/ui";
-import type { BlockFiber, BlockNode, BlockProgramDocument, ExprNode } from "./ast.js";
+import type { BlockFiber, BlockNode, BlockProgramDocument } from "./ast.js";
 import { BlockIcon, LoopBackIcon } from "./block-icons.js";
 import {
   describeBlock,
   describeBranchDe,
   describePlaceDe,
-  formatExprDe,
   getBlockTextDe,
   getFiberTextDe,
   type BlockPart,
 } from "./block-registry.js";
+import { ExprSlot } from "./ExprSlot.js";
 import {
   findBlockPath,
   getBlockBranches,
@@ -22,8 +22,6 @@ import {
 } from "./selection.js";
 import { findNextStop } from "./tree-navigation.js";
 import { preventTextSelection } from "./use-block-drag.js";
-
-type SlotPart = Extract<BlockPart, { readonly type: "slot" }>;
 
 /** `hidden`: not drawn at all, because its script is folded. */
 export type MarkVisibility = "visible" | "above" | "below" | "hidden";
@@ -57,87 +55,6 @@ export interface BlockTreeViewProps {
   readonly markedBlockIds?: readonly string[];
 }
 
-/**
- * Shows exactly what is typed until the field is left. Saving waits while the text is no number
- * or too small ("0" on the way to "0.5"); the block itself decides how to round the value.
- */
-function NumberField({
-  value,
-  labelDe,
-  min,
-  onChange,
-}: {
-  readonly value: number;
-  readonly labelDe: string;
-  readonly min: number | undefined;
-  readonly onChange: (value: number) => void;
-}) {
-  const [draft, setDraft] = useState<string | null>(null);
-  const isNumber = (raw: string) => raw.trim() !== "" && Number.isFinite(Number(raw));
-  return (
-    <input
-      type="number"
-      class="oide-blk-field oide-blk-field--number"
-      aria-label={labelDe}
-      step="any"
-      {...(min !== undefined ? { min } : {})}
-      value={draft ?? String(value)}
-      onInput={(e) => {
-        const raw = e.currentTarget.value;
-        setDraft(raw);
-        if (isNumber(raw) && Number(raw) !== value && (min === undefined || Number(raw) >= min)) {
-          onChange(Number(raw));
-        }
-      }}
-      onBlur={() => {
-        setDraft(null);
-        if (draft !== null && isNumber(draft) && min !== undefined && Number(draft) < min) {
-          onChange(min);
-        }
-      }}
-    />
-  );
-}
-
-function SlotView({
-  slot,
-  readOnly,
-  onChange,
-}: {
-  readonly slot: SlotPart;
-  readonly readOnly: boolean;
-  readonly onChange: (expr: ExprNode) => void;
-}) {
-  const { expr, expected, labelDe, min } = slot;
-  if (!readOnly && expr.kind === "number") {
-    return (
-      <NumberField
-        value={expr.value}
-        labelDe={labelDe}
-        min={min}
-        onChange={(value) => onChange({ kind: "number", value })}
-      />
-    );
-  }
-  if (!readOnly && expr.kind === "string") {
-    return (
-      <input
-        type="text"
-        class="oide-blk-field oide-blk-field--text"
-        aria-label={labelDe}
-        maxLength={512}
-        value={expr.value}
-        onInput={(e) => onChange({ kind: "string", value: e.currentTarget.value })}
-      />
-    );
-  }
-  return (
-    <span class="oide-blk-value" data-shape={expected === "boolean" ? "hexagon" : "pill"}>
-      <span>{formatExprDe(expr)}</span>
-    </span>
-  );
-}
-
 /** What every part of the tree gets to see. */
 interface TreeProps extends BlockTreeViewProps {
   /** Conditions whose empty "Sonst" was opened; it stays open when the mark moves on. */
@@ -164,8 +81,9 @@ function PartView({
       );
     case "slot":
       return (
-        <SlotView
+        <ExprSlot
           slot={part}
+          mode={tree.doc.mode}
           readOnly={readOnly}
           onChange={(expr) => onUpdateBlock?.(part.apply(expr))}
         />
@@ -173,12 +91,12 @@ function PartView({
     case "choice": {
       const current = part.options.find((option) => option.value === part.value);
       return (
-        <>
+        <span class="oide-blk-choice">
           {part.value.startsWith("#") ? (
             <span class="oide-blk-swatch" style={{ background: part.value }} />
           ) : null}
           {readOnly ? (
-            <span class="oide-blk-value" data-shape="pill">
+            <span class="oide-blk-value" data-shape="choice">
               <span>{current?.labelDe ?? part.value}</span>
             </span>
           ) : (
@@ -195,7 +113,7 @@ function PartView({
               ))}
             </select>
           )}
-        </>
+        </span>
       );
     }
   }

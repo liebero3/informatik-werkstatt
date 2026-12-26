@@ -20,6 +20,13 @@ export type BlockCategory = "motion" | "pen_world" | "control" | "vars";
 /** Value a slot expects; decides its shape (hexagon for yes/no, pill for everything else). */
 export type SlotType = "number" | "boolean" | "string" | "any";
 
+export interface NumberSlotOptions {
+  readonly min?: number;
+  readonly whole?: boolean;
+  /** The number is an angle by which the turtle turns to this side. */
+  readonly turn?: "left" | "right";
+}
+
 export type BlockPart =
   | { readonly type: "text"; readonly text: string }
   /** Fixed name inside a block, e.g. a variable or a signal. */
@@ -29,7 +36,7 @@ export type BlockPart =
       readonly labelDe: string;
       readonly expected: SlotType;
       readonly expr: ExprNode;
-      readonly min?: number;
+      readonly number?: NumberSlotOptions;
       /** Returns the block with a new expression in this slot. */
       readonly apply: (expr: ExprNode) => BlockNode;
     }
@@ -65,9 +72,9 @@ function slot(
   expected: SlotType,
   expr: ExprNode,
   apply: (expr: ExprNode) => BlockNode,
-  min?: number,
+  number?: NumberSlotOptions,
 ): BlockPart {
-  return { type: "slot", labelDe, expected, expr, apply, ...(min !== undefined ? { min } : {}) };
+  return { type: "slot", labelDe, expected, expr, apply, ...(number !== undefined ? { number } : {}) };
 }
 
 function colorChoice(
@@ -108,7 +115,7 @@ export function describeBlock(block: BlockNode): BlockDescription {
               ...block,
               times: clampNumber(expr, (v) => Math.max(0, Math.floor(v))),
             }),
-            0,
+            { min: 0, whole: true },
           ),
           text("mal"),
         ],
@@ -186,7 +193,7 @@ export function describeBlock(block: BlockNode): BlockDescription {
         category: "motion",
         parts: [
           text("Drehe"),
-          slot("Grad rechts", "number", block.deg, (deg) => ({ ...block, deg })),
+          slot("Grad rechts", "number", block.deg, (deg) => ({ ...block, deg }), { turn: "right" }),
           text("° rechts"),
         ],
       };
@@ -195,7 +202,7 @@ export function describeBlock(block: BlockNode): BlockDescription {
         category: "motion",
         parts: [
           text("Drehe"),
-          slot("Grad links", "number", block.deg, (deg) => ({ ...block, deg })),
+          slot("Grad links", "number", block.deg, (deg) => ({ ...block, deg }), { turn: "left" }),
           text("° links"),
         ],
       };
@@ -234,7 +241,7 @@ export function describeBlock(block: BlockNode): BlockDescription {
             "number",
             block.width,
             (expr) => ({ ...block, width: clampNumber(expr, (v) => Math.max(1, v)) }),
-            1,
+            { min: 1 },
           ),
         ],
       };
@@ -258,6 +265,8 @@ export function describeBlock(block: BlockNode): BlockDescription {
       return { category: "pen_world", parts: [text("Gegenstand ablegen")] };
     case "grid_mark":
       return { category: "pen_world", parts: [text("Feld markieren")] };
+    case "grid_unmark":
+      return { category: "pen_world", parts: [text("Markierung entfernen")] };
     default:
       return assertNever(block);
   }
@@ -279,8 +288,21 @@ const BINARY_OP_DE: Readonly<Record<BinaryOp, string>> = {
   or: "oder",
 };
 
-function formatNumberDe(value: number): string {
+export function formatNumberDe(value: number): string {
   return String(value).replace("-", "−").replace(".", ",");
+}
+
+/** Reads what a pupil typed, with comma or point; `null` as long as it is no complete number. */
+export function parseNumberDe(raw: string): number | null {
+  const text = raw.trim().replace("−", "-").replace(",", ".");
+  const value = /^-?(\d+\.?\d*|\.\d+)$/.test(text) ? Number(text) : NaN;
+  return Number.isFinite(value) ? value : null;
+}
+
+/** One up or down. Keeps the decimals as they are: 1.1 − 1 is 0.1, not 0.10000000000000009. */
+export function stepNumber(value: number, delta: 1 | -1): number {
+  const decimals = String(value).split(".")[1]?.length ?? 0;
+  return Number((value + delta).toFixed(decimals));
 }
 
 /** Readable German text for any expression, however deeply nested. */
@@ -312,6 +334,8 @@ export function formatExprDe(expr: ExprNode): string {
           return "Gegenstand hier?";
         case "grid_on_goal":
           return "am Ziel?";
+        case "grid_is_marked":
+          return "markiert?";
         case "turtle_x":
           return "x-Position";
         case "turtle_y":

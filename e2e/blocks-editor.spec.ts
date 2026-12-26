@@ -5,6 +5,8 @@ import {
   assertZeroBrowserStorage,
   clickMobileNavTab,
   loginAsDevStudentOnHome,
+  openCourseBlocksTask,
+  replaceBlocksFile,
   trackPageErrors,
   waitForLayoutSettle,
 } from "./helpers.js";
@@ -12,11 +14,9 @@ import {
   blockButton,
   loadTemplate,
   openBlocks,
-  openCourseBlocksTask,
   paletteButton,
   program,
   readStructure,
-  replaceBlocksFile,
   replaceDialog,
   seamAfter,
   templateSelect,
@@ -200,6 +200,8 @@ test.describe("Blocks puzzle editor (#148)", () => {
         await expect(field).toBeFocused();
         await expect(mark).toHaveAttribute("aria-pressed", "true");
         await expect(program(page).locator("[data-selected=true]")).toHaveCount(0);
+        await page.keyboard.press("Escape"); // the number pad may lie over the next field
+        await expect(field).toBeFocused();
       }
     });
 
@@ -385,7 +387,7 @@ test.describe("Blocks puzzle editor (#148)", () => {
     await expect(blockButton(page, "Gehe 12,5 vor")).toBeVisible();
     await steps.fill("");
     await steps.blur();
-    await expect(steps).toHaveValue("12.5");
+    await expect(steps).toHaveValue("12,5");
 
     // The smallest pen is 1: "0.5" must become 1, not "1" followed by ".5"
     const width = program(page).getByRole("spinbutton", { name: "Stiftdicke" });
