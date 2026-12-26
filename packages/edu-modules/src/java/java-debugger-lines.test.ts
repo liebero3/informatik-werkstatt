@@ -697,23 +697,11 @@ describe("breakpoints on lines without a statement", () => {
   });
 
   // Marked lines: `// <line where the breakpoint takes effect> <number of hits>`
-  it.each([
-    ["?:", "int x = (a > 0\n? 10\n: 20)\n+ b; // 5 2"],
-    ["?: across more lines", "int x = (a > 0\n? 10\n+ a // 6 1\n: 20\n+ a) // 8 1\n+ b; // 5 2"],
-    ["nested ?:", "int x = (a > 0\n? a > 5\n? 1\n: 2\n: 3)\n+ b; // 5 2"],
-    ["?: as the left side of ?:", "int x = (a > 0\n? 10\n: 20)\n+ b // 5 2\n> 5\n? 1\n: 2;"],
-    ["&&", "String t = (a > 0\n&& b > 0)\n+ text(); // 5 2"],
-    ["||", "String t = (a > 0\n|| b > 0)\n+ text(); // 5 2"],
-    ["&& as an argument", "nimm(a > 0\n&& b > 0,\nb); // 5 2"],
-    ["&& in a condition", "if ((a > 0\n&& b > 0)\n== true) // 5 2\nb++;"],
-    ["a switch expression", "int x = switch (a) {\ncase 1 -> 10;\ndefault -> 20;\n}\n+ b; // 5 2"],
-    ["a switch expression with blocks", "int x = switch (a) {\ncase 1 -> 10;\ndefault -> {\nb++;\nyield b\n+ 1; // 9 1\n}\n}\n+ b; // 5 2"],
-    ["?: in a return", "return (a > 0\n? 10\n: 20)\n+ b; // 5 2"],
-  ])("behind %s in the same statement belong to the whole statement", (_name, body) => {
+  function expectMarkedLines(body: string): void {
     const code = body.includes("return") ? body : `${body}\nreturn 0;`;
     const source = `public class Main {
   static String text() { return ""; }
-  static void nimm(boolean x, int y) { }
+  static void nimm(boolean x, int y) { } static int one() { return 1; } static int g(boolean x) { return 1; }
   static int f(int a, int b) {
 ${code}
   }
@@ -736,6 +724,45 @@ ${code}
       found.push([i + 1, moved[0]!, hits]);
     });
     expect(found).toEqual(wanted);
+  }
+
+  it.each([
+    ["?:", "int x = (a > 0\n? 10\n: 20)\n+ b; // 5 2"],
+    ["?: across more lines", "int x = (a > 0\n? 10\n+ a // 6 1\n: 20\n+ a) // 8 1\n+ b; // 5 2"],
+    ["nested ?:", "int x = (a > 0\n? a > 5\n? 1\n: 2\n: 3)\n+ b; // 5 2"],
+    ["?: as the left side of ?:", "int x = (a > 0\n? 10\n: 20)\n+ b // 5 2\n> 5\n? 1\n: 2;"],
+    ["&&", "String t = (a > 0\n&& b > 0)\n+ text(); // 5 2"],
+    ["||", "String t = (a > 0\n|| b > 0)\n+ text(); // 5 2"],
+    ["&& as an argument", "nimm(a > 0\n&& b > 0,\nb); // 5 2"],
+    ["&& in a condition", "if ((a > 0\n&& b > 0)\n== true) // 5 2\nb++;"],
+    ["a switch expression", "int x = switch (a) {\ncase 1 -> 10;\ndefault -> 20;\n}\n+ b; // 5 2"],
+    ["a switch expression with blocks", "int x = switch (a) {\ncase 1 -> 10;\ndefault -> {\nb++;\nyield b\n+ 1; // 9 1\n}\n}\n+ b; // 5 2"],
+    ["?: in a return", "return (a > 0\n? 10\n: 20)\n+ b; // 5 2"],
+    // The condition and its branches share a line with code that always runs.
+    ["&& on one line in an argument", "int x = 1\n+ g(a > 0 && b > 0); // 5 2"],
+    ["&& on one line as the argument", "nimm(\na > 0 && b > 0, // 5 2\nb); // 5 2"],
+    ["|| on one line", "String t = \"x=\"\n+ (a > 0 || b > 0); // 5 2"],
+    ["?: on one line after a call", "int x = 1\n+ (one() > 0 ? 10 : 20); // 5 2"],
+    ["?: on one line, other branch", "int x = 1\n+ (one() > 1 ? 10 : 20); // 5 2"],
+    ["a switch expression on one line", "int x = 1\n+ switch (one()) { case 1 -> 10; default -> 20; }; // 5 2"],
+    ["two of them on one line", "int x = 1\n+ (one() > a ? one() : 2) + (a > 0 && one() > 0 ? 3 : 4); // 5 2"],
+    ["nested ones on one line", "int x = 1\n+ (a > 0 ? one() > 0 ? 1 : 2 : 3); // 5 2"],
+    ["?: on one line in a return", "return 1\n+ (one() > a ? 10 : 20); // 5 2"],
+    ["&& on one line in a condition", "if (b > 0\n& (a > 0 && one() > 0)) // 5 2\nb++;"],
+    ["a branch that ends on the line of the next one", "int x = a > 0 ? one()\n+ 1 : one(); // 5 2"],
+    ["the condition in a loop head", "for (int i = 0;\ni\n+ (one() > a ? 1 : 2) < 4; i++) // 6 7\nb++;"],
+  ])("behind %s in the same statement belong to the whole statement", (_name, body) => {
+    expectMarkedLines(body);
+  });
+
+  it.each([
+    ["the end of a statement in front of the next one", "int x = b\n+ one(); x = 2; // 6 2"],
+    ["the end of a statement whose branch starts there", "int x = b\n+ (a > 0 ? one() : 2); x = 2; // 6 2"],
+    ["&& on lines of their own", "boolean x = b > 0\n&& a > 0 // 6 2\n&& one() > 0; // 7 1"],
+    ["the last statement of a nested branch", "if (a > 0) {\nif (b > 0)\nb++; // 7 1\n} else b--;"],
+    ["branches on lines of their own", "int x = a > 0\n? one() // 6 1\n: one(); // 7 1"],
+  ])("stay on the line: %s", (_name, body) => {
+    expectMarkedLines(body);
   });
 
   it("are hit once for several statements on one line", () => {
