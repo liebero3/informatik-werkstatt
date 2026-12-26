@@ -125,9 +125,10 @@ function checkBaseUrl(raw: string, config: BackendConfig): string {
 
 /** Addresses that Moodle uses below its base address. */
 function moodleEndpoints(issuer: string): { authEndpoint: string; jwksUri: string } {
+  const base = normalizeIssuer(issuer);
   return {
-    authEndpoint: `${issuer}/mod/lti/auth.php`,
-    jwksUri: `${issuer}/mod/lti/certs.php`,
+    authEndpoint: `${base}/mod/lti/auth.php`,
+    jwksUri: `${base}/mod/lti/certs.php`,
   };
 }
 
@@ -412,7 +413,8 @@ export class LtiPlatformStore {
         const derived = moodleEndpoints(issuer);
         const previous = moodleEndpoints(current?.issuer ?? issuer);
         for (const key of ["authEndpoint", "jwksUri"] as const) {
-          if (platformConfig[key] === undefined || platformConfig[key] === previous[key]) {
+          const stored = platformConfig[key];
+          if (typeof stored !== "string" || normalizeIssuer(stored) === previous[key]) {
             platformConfig[key] = derived[key];
           }
         }
