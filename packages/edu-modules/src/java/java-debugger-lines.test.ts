@@ -1,3 +1,4 @@
+import type { CompilationUnitMode } from "@oide/java-engine/contracts";
 import { describe, expect, it } from "vitest";
 import {
   continueJavaDebugSession,
@@ -18,9 +19,14 @@ import { WORKER_PROTOCOL_VERSION } from "../workers/protocol.js";
 
 const MAIN = "ws:///Main.java";
 
-function start(source: string, extraFiles: Readonly<Record<string, string>> = {}): JavaDebugSession {
+function start(
+  source: string,
+  extraFiles: Readonly<Record<string, string>> = {},
+  compilationMode?: CompilationUnitMode,
+): JavaDebugSession {
   const started = startJavaDebugSession({
     source,
+    ...(compilationMode !== undefined ? { compilationMode } : {}),
     uri: MAIN,
     extraFiles: Object.entries(extraFiles).map(([name, text]) => ({
       uri: `ws:///${name}`,
@@ -321,7 +327,13 @@ describe("Java debugger follows the executed source lines (#183)", () => {
       ["enhanced for", "for (int x : new int[2]) {\n  leer();\n}", "3 4 R 3 4 R 3 6"],
       ["update of a loop", "for (int i = 0; i < 2; leer()) {\n  i++;\n}", "3 4 3 R 3< 4 3 R 3< 6"],
       ["try and finally", "try {\n  leer();\n} finally {\n  leer();\n}\na = 1;", "4 R 6 R 8 9"],
+      ["unused result", "f();\na = 1;", "3 F 4 5"],
+      ["unused result in if with else", "if (a == 0) {\n  f();\n} else {\n  a = 9;\n}\na = 1;", "3 4 F 8 9"],
+      ["unused result in a switch with arrows", "switch (a) {\n  case 0 -> f();\n  default -> a = 9;\n}\na = 1;", "3 4 F 7 8"],
+      ["unused results in the head of a loop", "for (f();\n    a < 2;\n    f())\n  a++;", "3 F 4 6 5 F 4 6 5 F 4 7"],
+      ["unused result, one more statement on the line", "f(); a = 1;\na = 2;", "3 F 3< 4 5"],
       ["one more statement on the line", "leer(); a = 1;\na = 2;", "3 R 3< 4 5"],
+      ["work left in a declaration", "int x = f();\na = 1;", "3 F 3< 4 5"],
       ["work left in ?:", "a = a == 0 ? f() : 9;\na = 1;", "3 F 3< 4 5"],
       ["work left in a switch expression", "a = switch (a) {\n  case 0 -> f();\n  default -> 9;\n};\na = 1;", "3 4 F 4< 7 8"],
       ["work left in a condition", "if (f() == 1) {\n  a = 2;\n}", "3 F 3< 4 6"],
@@ -338,6 +350,15 @@ describe("Java debugger follows the executed source lines (#183)", () => {
       };
       expect(steps.map((step) => names[step] ?? step).join(" ")).toBe(expected);
     });
+  });
+
+  it("does not stop again after toString(), equals() and hashCode() with an unused result", () => {
+    expect(
+      linesOf(
+        "Object o = new Main();\no.toString();\no.equals(o);\no.hashCode();\nint a = 1;",
+        'public String toString() {\nreturn "M";\n}\npublic boolean equals(Object p) {\nreturn true;\n}\npublic int hashCode() {\nreturn 1;\n}\n',
+      ),
+    ).toBe("3 4 10 5 13 6 16 7 8");
   });
 
   it("steps through toString() called by a string concatenation", () => {
@@ -917,11 +938,9 @@ describe("variable values", () => {
       "26:",
       "3:",
       "4:",
-      "26:",
       "27:",
       "3:",
       '6: t="ab"',
-      "27:",
       "28:",
     ]);
   });
@@ -971,6 +990,30 @@ describe("variable values", () => {
       "15: c=42 after=43",
       "21:",
     ]);
+  });
+
+  it("ends a pattern variable with a loop body that has no braces", () => {
+    const session = start(`public class Main {
+  static void p(Object o) {
+    int i = 0;
+    do if (!(o instanceof String s)) break;
+    while (++i < 2);
+    for (int k = 0; k < 2; k++)
+      if (!(o instanceof String s)) continue;
+    for (Object x : new Object[] {o, o})
+      if (!(x instanceof String s)) continue;
+    int after = 1;
+  }
+  public static void main(String[] args) {
+    p("hi");
+  }
+}
+`);
+    const shown = new Set<string>();
+    for (let rec = session.steps[0]!; !rec.halted; rec = stepJavaDebugForward(session)) {
+      if ("s" in variables(rec)) shown.add(format(rec));
+    }
+    expect([...shown]).toEqual([]);
   });
 
   it("ends a pattern variable with its case, even when falling through", () => {
@@ -1144,6 +1187,187 @@ public class Main {
     expect(summaries).toContain("char[] ['h', 'i']");
     expect(summaries.filter((s) => s === "boolean[] [false, false]")).toHaveLength(2);
     expect(summaries).toContainEqual(expect.stringMatching(/^zeichen='x' voll=true fach=/));
+  });
+});
+
+describe("names of the virtual machine stay hidden", () => {
+  /** Everything a learner can read in any step: frames, variables, objects, changes, incidents. */
+  function shownNames(session: JavaDebugSession): Set<string> {
+    const names = new Set<string>();
+    runToEnd(session);
+    for (const step of session.steps) {
+      const snapshot = step.heapSnapshot;
+      names.add(step.displayMethodName).add(step.lineText).add(snapshot.methodName);
+      for (const frame of snapshot.stackFrames) {
+        names.add(frame.methodName);
+        for (const local of frame.locals) names.add(local.name);
+      }
+      for (const v of step.variableDiffs) names.add(v.name);
+      for (const obj of snapshot.objects) {
+        names.add(obj.className);
+        for (const field of obj.fields) names.add(field.name);
+      }
+      for (const diff of step.heapDiffs) names.add(diff.summaryDe);
+      for (const p of step.pointerIncidents) names.add(p.titleDe).add(p.messageDe);
+    }
+    return names;
+  }
+  const internal = (names: Set<string>) => [...names].filter((n) => /\$|<init>|\br\d+\b/.test(n));
+
+  it("in a static method without parameters and variables", () => {
+    const session = start(`public class Main {
+  static int wert = 5;
+  static void drucke() {
+    wert = wert * 2;
+    System.out.println("Wert=" + wert);
+  }
+  public static void main(String[] args) {
+    drucke();
+  }
+}
+`);
+    expect(internal(shownNames(session))).toEqual([]);
+    const inMethod = session.steps.filter((s) => s.displayMethodName === "Main.drucke");
+    expect(inMethod.map((s) => [s.line, s.variableDiffs])).toEqual([
+      [4, []],
+      [5, []],
+      [6, []],
+    ]);
+  });
+
+  it("in overriding methods, which share no object by accident", () => {
+    const session = start(
+      `public class Main {
+  public static void main(String[] args) {
+    Tier t = new Hund();
+    t.bewege();
+    int weit = t.schritte;
+    String text = "" + t;
+  }
+}
+`,
+      {
+        "Tier.java": "public abstract class Tier {\n  int schritte;\n  abstract void bewege();\n}\n",
+        "Katze.java": "public class Katze extends Tier {\n  void bewege() {\n  }\n}\n",
+        "Hund.java":
+          'public class Hund extends Tier {\n  void bewege() {\n    schritte += 2;\n    schritte += 1;\n  }\n  public String toString() {\n    schritte += 1;\n    return "Hund";\n  }\n}\n',
+      },
+    );
+    expect(internal(shownNames(session))).toEqual([]);
+    const incidents = session.steps.flatMap((s) => s.pointerIncidents.map((p) => p.kind));
+    expect(incidents).not.toContain("ALIASING_MUTATION");
+    const inside = session.steps.find((s) => format(s) === "Hund:4")!;
+    expect(inside.heapSnapshot.stackFrames.map((f) => f.methodName)).toEqual([
+      "Main.main",
+      "Hund.bewege",
+    ]);
+  });
+
+  it("when a call on null fails before it reaches the overriding method", () => {
+    const session = start(
+      "public class Main {\n  static class A {\n    void f() {\n    }\n  }\n  static class B extends A {\n    void f() {\n    }\n  }\n  public static void main(String[] args) {\n    A a = args.length > 5 ? new B() : null;\n    a.f();\n  }\n}\n",
+    );
+    expect(internal(shownNames(session))).toEqual([]);
+    const last = session.steps.at(-1)!;
+    expect(last.trap).not.toBeNull();
+    expect(last.heapSnapshot.methodName).toBe("Main.main");
+  });
+
+  it("in library methods that call back into the program", () => {
+    const session = start(`public class Main {
+  static class Zahl implements ComparableContent<Zahl> {
+    int wert;
+    Zahl(int w) {
+      wert = w;
+    }
+    public boolean isLess(Zahl z) {
+      return wert < z.wert;
+    }
+    public boolean isEqual(Zahl z) {
+      return wert == z.wert;
+    }
+    public boolean isGreater(Zahl z) {
+      return wert > z.wert;
+    }
+  }
+  public static void main(String[] args) {
+    BinarySearchTree<Zahl> baum = new BinarySearchTree<>();
+    baum.insert(new Zahl(5));
+    baum.insert(new Zahl(3));
+  }
+}
+`);
+    expect(internal(shownNames(session))).toEqual([]);
+    const inside = session.steps.find((s) => s.line === 8)!;
+    expect(
+      inside.heapSnapshot.stackFrames.map((f) => [f.methodName, f.locals.map((l) => l.name)]),
+    ).toEqual([
+      ["Main.main", ["args", "baum"]],
+      ["Zahl.isLess", ["this", "z"]],
+    ]);
+  });
+
+  it("in records, enums, constructors and files without a class", () => {
+    const types = `enum Farbe {
+  ROT(1), BLAU(2);
+  final int wert;
+  Farbe(int w) {
+    wert = w;
+  }
+}
+record Paar(Farbe farbe, Wort wort) {}
+class Wort {
+  int n;
+  Wort(int n) {
+    this.n = n;
+  }
+  public String toString() {
+    n++;
+    return "Wort";
+  }
+}
+`;
+    const body = 'Farbe f = Farbe.BLAU;\n    String s = "" + new Paar(f, new Wort(3));\n    int ende = 1;';
+    const inClass = start(
+      `public class Main {\n  public static void main(String[] args) {\n    ${body}\n  }\n}\n${types}`,
+    );
+    const names = shownNames(inClass);
+    expect(internal(names)).toEqual([]);
+    for (const expected of ["name", "ordinal", "wert", "Wort (Konstruktor)", "Wort.toString"]) {
+      expect([...names]).toContain(expected);
+    }
+
+    const session = start(`int summe = 1;\nvoid main() {\n    ${body}\n    summe = f(2);\n}\nint f(int n) {\n  summe++;\n  return n;\n}\n${types}`, {}, "compact_source");
+    const compact = shownNames(session);
+    expect(internal(compact)).toEqual([]);
+    for (const expected of ["main", "f", "summe", "Hauptprogramm"]) {
+      expect([...compact]).toContain(expected);
+    }
+    expect(session.steps.at(-1)).toMatchObject({ halted: true, displayMethodName: "Programm" });
+  });
+
+  it("but objects that only a hidden frame refers to still count as reachable", () => {
+    const session = start(`public class Main {
+  static class Wort {
+    public String toString() {
+      int n = 1;
+      return "w";
+    }
+  }
+  record Paar(Wort links, Wort rechts) {}
+  public static void main(String[] args) {
+    String s = "" + new Paar(new Wort(), new Wort());
+  }
+}
+`);
+    runToEnd(session);
+    const inside = session.steps.find((s) => s.line === 4)!;
+    const objects = inside.heapSnapshot.objects.filter((o) => o.kind !== "array_1d");
+    expect(objects.map((o) => [o.className, o.reachable])).toEqual([
+      ["Paar", true],
+      ["Wort", true],
+      ["Wort", true],
+    ]);
   });
 });
 

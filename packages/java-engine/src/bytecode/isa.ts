@@ -274,6 +274,22 @@ export class FunctionBuilder {
     this.lineTable.addStep(this.code.length, file, line, repeats);
   }
 
+  /**
+   * Notes that the last instruction only stores the result of a call in `reg`, where nobody
+   * reads it. Does nothing if no such instruction was emitted since `fromPc`.
+   */
+  markDroppedResult(fromPc: number, reg: number): void {
+    const pc = this.code.length - 1;
+    const word = this.code[pc] ?? 0;
+    if (pc >= fromPc && (word & 0xff) === OpCode.MOV && ((word >>> 8) & 0xff) === reg) {
+      this.lineTable.addDroppedResult(pc);
+    }
+  }
+
+  markFromSource(): void {
+    this.lineTable.fromSource = true;
+  }
+
   buildLineTable(): FunctionLineTable {
     return this.lineTable.build();
   }

@@ -285,6 +285,66 @@ test.describe("Breakpoints, stage and long runs in the Java debugger (#183)", ()
     expect(pageErrors).toEqual([]);
   });
 
+  test("neither the variables nor the pointer camera show names of the virtual machine", async ({
+    page,
+  }) => {
+    const pageErrors = trackPageErrors(page);
+    await openWorkshop(
+      page,
+      "java",
+      `public class Main {
+  static int summe = 0;
+  static abstract class Tier {
+    int schritte;
+    abstract void bewege();
+  }
+  static class Hund extends Tier {
+    void bewege() {
+      schritte += 2;
+      schritte += 1;
+    }
+  }
+  static class Katze extends Tier {
+    void bewege() {
+    }
+  }
+  static void zaehle() {
+    summe += 1;
+  }
+  public static void main(String[] args) {
+    Tier t = new Hund();
+    t.bewege();
+    zaehle();
+  }
+}
+`,
+    );
+    await startJavaDebugger(page);
+    const internalName = /\br\d+\b|\$vdisp|\$Statics|<init>/;
+    for (const line of ["Tier t = new Hund();", "t.bewege();", "schritte += 2;", "schritte += 1;"]) {
+      await expect(activeLine(page)).toContainText(line);
+      await expect(inspector(page)).not.toContainText(internalName);
+      await openInspectorTab(page, /Zeiger-Kamera/);
+      const graph = page.getByRole("img", { name: "Live-Heap Objekt- und Zeigergraph" });
+      if (line.startsWith("schritte")) {
+        await expect(graph).toContainText("Hund.bewege.this");
+        await expect(graph).toContainText("Main.main.t");
+        await expect(inspector(page)).not.toContainText("Aliasing-Effekt");
+      }
+      await expect(inspector(page)).not.toContainText(internalName);
+      await openInspectorTab(page, /Debug|Time-Travel/);
+      await step(page, "Weiter").click();
+    }
+    await expect(activeLine(page)).toHaveText("    }");
+    for (let i = 0; i < 2; i++) await step(page, "Weiter").click();
+    await expect(activeLine(page)).toHaveText("    summe += 1;");
+    await expect(inspector(page)).toContainText("Main.zaehle");
+    await expect(inspector(page).getByText(/^r\d+$/)).toHaveCount(0);
+    await step(page, "Bis Haltepunkt / Ende").click();
+    await expect(inspector(page)).toContainText("Programm (beendet)");
+    expect(pageErrors).toEqual([]);
+  });
+
   test("a long run explains why it paused and continues on request", async ({ page }) => {
     const pageErrors = trackPageErrors(page);
     await openWorkshop(

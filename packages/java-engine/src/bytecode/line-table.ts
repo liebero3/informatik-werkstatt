@@ -16,6 +16,11 @@ export interface SourceStepPoint {
 
 /** Maps the bytecode of one function to source lines. */
 export interface FunctionLineTable {
+  /**
+   * `true` for methods and constructors of the classes in `ProgramLineTable.files`, `false` for
+   * the standard library and for code the compiler adds on its own.
+   */
+  readonly fromSource: boolean;
   /** First pc of each run in ascending order; a run ends where the next one starts. */
   readonly pcs: Uint32Array;
   /** 1-based source line per run; `0` marks compiler-generated and stdlib code. */
@@ -23,6 +28,8 @@ export interface FunctionLineTable {
   /** Index into `ProgramLineTable.files` per run. */
   readonly files: Uint32Array;
   readonly steps: readonly SourceStepPoint[];
+  /** Instructions that only store the result of a call which the statement does not use. */
+  readonly droppedResults: readonly number[];
 }
 
 export interface ProgramLineTable {
@@ -42,8 +49,10 @@ export interface SourceLocation {
 export class LineTableBuilder {
   private readonly runs: { readonly pc: number; readonly file: number; readonly line: number }[] = [];
   private readonly steps: SourceStepPoint[] = [];
+  private readonly droppedResults: number[] = [];
   private currentFile = 0;
   private currentLine = 0;
+  fromSource = false;
 
   get line(): number {
     return this.currentLine;
@@ -73,12 +82,18 @@ export class LineTableBuilder {
     this.steps.push({ pc, file, line, repeats });
   }
 
+  addDroppedResult(pc: number): void {
+    this.droppedResults.push(pc);
+  }
+
   build(): FunctionLineTable {
     return {
+      fromSource: this.fromSource,
       pcs: Uint32Array.from(this.runs, (r) => r.pc),
       lines: Uint32Array.from(this.runs, (r) => r.line),
       files: Uint32Array.from(this.runs, (r) => r.file),
       steps: this.steps,
+      droppedResults: this.droppedResults,
     };
   }
 }

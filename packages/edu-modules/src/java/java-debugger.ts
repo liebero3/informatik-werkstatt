@@ -36,6 +36,7 @@ import type {
 import {
   captureHeapSnapshot,
   detectPointerIncidents,
+  formatJavaMethodNameDe,
   formatPrimitiveValue,
   LocalVariableTracker,
   type HeapObjectSnapshot,
@@ -134,22 +135,7 @@ export function formatJavaFileName(uri: string): string {
   return uri.replace(/^ws:\/+/, "");
 }
 
-/** Readable name of a compiled function, e.g. `Zaehler.doppelt(int)` -> `Zaehler.doppelt`. */
-export function formatJavaMethodNameDe(functionName: string): string {
-  if (functionName === "$entry") {
-    return "Startwerte";
-  }
-  const withoutSignature = functionName.replace(/\(.*$/, "");
-  const dot = withoutSignature.lastIndexOf(".");
-  const className = withoutSignature.slice(0, dot);
-  const methodName = withoutSignature.slice(dot + 1);
-  // `$CompactMain` holds the methods of a file without a class.
-  const isCompactMain = className.startsWith("$");
-  if (methodName === "<init>") {
-    return isCompactMain ? "Startwerte" : `${className} (Konstruktor)`;
-  }
-  return isCompactMain ? methodName : withoutSignature;
-}
+export { formatJavaMethodNameDe };
 
 export function formatHeapValueDe(value: HeapValue): string {
   switch (value.kind) {
@@ -423,6 +409,7 @@ function recordStep(
   const heapSnapshot = captureHeapSnapshot(vm, artifact, {
     ...(readString !== undefined ? { readString } : {}),
     ...(line !== null ? { line } : {}),
+    hideLibraryFrames: !options.showVmDetails,
     variables: session.variables,
   });
   const { variableDiffs, heapDiffs } = diffJavaSnapshots(prev?.heapSnapshot ?? null, heapSnapshot, {
@@ -437,7 +424,10 @@ function recordStep(
     pc: vm.currentPc,
     functionId,
     functionName,
-    displayMethodName: location !== null ? formatJavaMethodNameDe(location.functionName) : functionName,
+    displayMethodName:
+      location === null && vm.isHalted
+        ? "Programm"
+        : formatJavaMethodNameDe(location?.functionName ?? functionName),
     callDepth: vm.currentCallDepth,
     frameDepth,
     uri: location?.uri ?? null,
@@ -446,7 +436,7 @@ function recordStep(
     lineText:
       location !== null
         ? (session.sources.get(location.uri)?.[location.line - 1] ?? "").trim()
-        : `${functionName} (PC ${vm.currentPc})`,
+        : "",
     isInternalVmFrame: lookupSourceLocation(artifact.lineTable, functionId, vm.currentPc) === null,
     halted: vm.isHalted,
     trap: vm.trap,
@@ -538,9 +528,12 @@ function advanceToNextStep(session: JavaDebugSession): {
       if (point !== undefined) {
         return { minCallDepth, returned: point.line === callLine && !point.repeats };
       }
-      // A jump, e.g. over the `else` branch, only leads to the code that comes next.
-      const opcode = artifact.program.functions[functionId]!.code[vm.currentPc]! & 0xff;
-      if (opcode !== OpCode.JMP && lineAt(vm.currentPc) !== null) {
+      // Neither dropping an unused result nor a jump, e.g. over the `else` branch, is work left
+      // on this line: they only lead to the code that comes next.
+      const pc = vm.currentPc;
+      const opcode = artifact.program.functions[functionId]!.code[pc]! & 0xff;
+      const isDropped = artifact.lineTable.functions[functionId]!.droppedResults.includes(pc);
+      if (opcode !== OpCode.JMP && !isDropped && lineAt(pc) !== null) {
         return { minCallDepth, returned: true };
       }
     } else if (

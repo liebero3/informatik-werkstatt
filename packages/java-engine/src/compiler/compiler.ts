@@ -908,6 +908,7 @@ class JavaBytecodeCompiler {
     ctor: ConstructorSymbol,
   ): void {
     this.enterFile(ctor.uri);
+    if (this.currentLineIndex !== null) fb.markFromSource();
     this.currentClass = cls;
     this.currentReturnType = TYPE_VOID;
     this.loopStack = [];
@@ -1343,6 +1344,7 @@ class JavaBytecodeCompiler {
       this.compileSyntheticMethod(fb, cls, method);
       return;
     }
+    if (this.currentLineIndex !== null) fb.markFromSource();
 
     const paramBase = method.isStatic ? 0 : 1;
     const paramCount = paramBase + method.params.length;
@@ -1628,6 +1630,23 @@ class JavaBytecodeCompiler {
     regs.popScope(isMethodBody);
   }
 
+  /** Branch or loop body. Its variables end with it, even without braces. */
+  private compileBody(fb: FunctionBuilder, regs: RegAllocator, body: SyntaxNode): void {
+    regs.pushScope();
+    this.compileStatement(fb, regs, body);
+    regs.popScope();
+  }
+
+  /** Expression used as a statement: its value goes nowhere. */
+  private compileUnusedExpression(fb: FunctionBuilder, regs: RegAllocator, expr: SyntaxNode): void {
+    const saved = regs.currentTop;
+    const tmp = regs.allocTemp();
+    const from = fb.currentPc;
+    this.compileExpression(fb, regs, expr, tmp);
+    if (expr.kind === SyntaxKind.CallExpr) fb.markDroppedResult(from, tmp);
+    regs.restoreTop(saved);
+  }
+
   private compileStatement(fb: FunctionBuilder, regs: RegAllocator, stmt: SyntaxNode): void {
     const line = this.lineAt(stmt.span.from);
     switch (stmt.kind) {
@@ -1647,10 +1666,7 @@ class JavaBytecodeCompiler {
         const expr = stmt.children()[0];
         if (expr) {
           this.beginStep(fb, line);
-          const saved = regs.currentTop;
-          const tmp = regs.allocTemp();
-          this.compileExpression(fb, regs, expr, tmp);
-          regs.restoreTop(saved);
+          this.compileUnusedExpression(fb, regs, expr);
         }
         return;
       }
@@ -1687,18 +1703,14 @@ class JavaBytecodeCompiler {
         regs.restoreTop(saved);
 
         regs.endScopeInBranch(this.patternVarNamesOutOfScope(cond, true));
-        if (thenBranch.kind !== SyntaxKind.Block) regs.pushScope();
-        this.compileStatement(fb, regs, thenBranch);
-        if (thenBranch.kind !== SyntaxKind.Block) regs.popScope();
+        this.compileBody(fb, regs, thenBranch);
 
         if (elseBranch !== null) {
           const endLabel = fb.createLabel();
           fb.emitJmp(endLabel);
           fb.bindLabel(elseLabel);
           regs.endScopeInBranch(this.patternVarNamesOutOfScope(cond, false));
-          if (elseBranch.kind !== SyntaxKind.Block) regs.pushScope();
-          this.compileStatement(fb, regs, elseBranch);
-          if (elseBranch.kind !== SyntaxKind.Block) regs.popScope();
+          this.compileBody(fb, regs, elseBranch);
           fb.bindLabel(endLabel);
         } else {
           fb.bindLabel(elseLabel);
@@ -1739,9 +1751,7 @@ class JavaBytecodeCompiler {
         regs.endScopeInBranch(this.patternVarNamesOutOfScope(cond, true));
 
         this.loopStack.push({ breakLabel: endLabel, continueLabel: startLabel, headLine: line });
-        if (body.kind !== SyntaxKind.Block) regs.pushScope();
-        this.compileStatement(fb, regs, body);
-        if (body.kind !== SyntaxKind.Block) regs.popScope();
+        this.compileBody(fb, regs, body);
         this.loopStack.pop();
 
         if (patVars.length > 0) {
@@ -1767,7 +1777,7 @@ class JavaBytecodeCompiler {
         const bodyLine = this.firstStepLine(body) ?? condLine;
         if (bodyLine === condLine) this.beginStep(fb, bodyLine, true);
         this.loopStack.push({ breakLabel: endLabel, continueLabel: condLabel, headLine: 0 });
-        this.compileStatement(fb, regs, body);
+        this.compileBody(fb, regs, body);
         this.loopStack.pop();
 
         fb.bindLabel(condLabel);
@@ -1809,10 +1819,7 @@ class JavaBytecodeCompiler {
           if (init.kind === SyntaxKind.LocalVarDeclStmt) {
             this.compileLocalVarDeclStmt(fb, regs, init);
           } else {
-            const s = regs.currentTop;
-            const tmp = regs.allocTemp();
-            this.compileExpression(fb, regs, init, tmp);
-            regs.restoreTop(s);
+            this.compileUnusedExpression(fb, regs, init);
           }
         }
 
@@ -1831,17 +1838,14 @@ class JavaBytecodeCompiler {
         }
 
         this.loopStack.push({ breakLabel: endLabel, continueLabel: updateLabel, headLine: 0 });
-        if (bodyNode) this.compileStatement(fb, regs, bodyNode);
+        if (bodyNode) this.compileBody(fb, regs, bodyNode);
         this.loopStack.pop();
 
         fb.bindLabel(updateLabel);
         const passNode: SyntaxNode = updates[0] ?? condNode ?? stmt;
         this.beginStep(fb, this.lineAt(passNode.span.from), true);
         for (const upd of updates) {
-          const s = regs.currentTop;
-          const tmp = regs.allocTemp();
-          this.compileExpression(fb, regs, upd, tmp);
-          regs.restoreTop(s);
+          this.compileUnusedExpression(fb, regs, upd);
         }
         fb.emitJmp(condLabel);
         fb.bindLabel(endLabel);
@@ -1897,7 +1901,7 @@ class JavaBytecodeCompiler {
         regs.markStored(elemVarReg, loadPc);
 
         this.loopStack.push({ breakLabel: endLabel, continueLabel: stepLabel, headLine: 0 });
-        if (bodyNode) this.compileStatement(fb, regs, bodyNode);
+        if (bodyNode) this.compileBody(fb, regs, bodyNode);
         this.loopStack.pop();
 
         fb.bindLabel(stepLabel);
@@ -2071,10 +2075,7 @@ class JavaBytecodeCompiler {
         if (child.kind === SyntaxKind.SwitchLabel) continue;
         if (isArrow && !isStatementKind(child.kind)) {
           this.beginStep(fb, this.lineAt(child.span.from));
-          const s = regs.currentTop;
-          const tmp = regs.allocTemp();
-          this.compileExpression(fb, regs, child, tmp);
-          regs.restoreTop(s);
+          this.compileUnusedExpression(fb, regs, child);
         } else {
           this.compileStatement(fb, regs, child);
         }
