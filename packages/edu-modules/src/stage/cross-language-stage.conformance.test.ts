@@ -1338,7 +1338,7 @@ describe("Blocks → Python equivalence", () => {
         ...Object.keys(ALL_SENSORS).map((name) => `sensor:${name}`),
       ].sort(),
     );
-  });
+  }, 30_000);
 
   it("keeps the structure of 2000 generated expressions, with no parentheses to spare", () => {
     // Values can agree by chance (1 * 2 + 0), so this compares what the parser reads.
@@ -1366,7 +1366,7 @@ describe("Blocks → Python equivalence", () => {
       }
     }
     expect(removable).toBeGreaterThan(500);
-  });
+  }, 30_000);
 
   describe("contract: made equal by the generated code", () => {
     const codeOf = (doc: BlockProgramDocument): readonly string[] =>

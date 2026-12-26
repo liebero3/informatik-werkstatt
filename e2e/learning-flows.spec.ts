@@ -165,6 +165,8 @@ test.describe("Critical learning & regression workflows", () => {
       .locator('[aria-label="Python-Werkzeugleiste"]')
       .getByRole("button", { name: "Ausführen" })
       .click();
+    // A finished run with stage output switches to the stage, so wait for it before leaving.
+    await expect(page.getByRole("button", { name: "Lauf als Vergleich festhalten" })).toBeVisible();
     await page.getByRole("tab", { name: "Konsole" }).first().click();
     await expect(page.getByText("Ziel: True")).toBeVisible();
     expect(pageErrors).toEqual([]);

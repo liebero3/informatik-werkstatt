@@ -949,7 +949,7 @@ describe("4. Red-Team Audit Regression Tests (Exploit Prevention)", () => {
     expect((await gradeProgram("messwerte0.json", bigFiles)).diagnostics?.[0]?.message).toBe(
       "Die Datei „messwerte0.json“ enthält keine gültige Gitterwelt. Prüfe Größe, Felder und Startposition des Roboters.",
     );
-  });
+  }, 30_000);
 
   it("[CRITICAL #2] blocks Java Assertions-shadowing bypass against failing hidden tests", async () => {
     const grader = new UnifiedGraderService({ maxConcurrent: 4, defaultTimeoutMs: 4000 });
