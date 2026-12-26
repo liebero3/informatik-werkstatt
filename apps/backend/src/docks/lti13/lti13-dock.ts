@@ -139,6 +139,18 @@ function isLocalhostHostname(hostname: string): boolean {
   return lower === "localhost" || lower === "127.0.0.1" || lower === "[::1]";
 }
 
+/**
+ * One spelling for LMS base addresses: host names are case-insensitive, and a default port or a
+ * trailing slash does not make a different LMS.
+ */
+export function normalizeIssuer(raw: string): string {
+  if (!URL.canParse(raw)) {
+    return raw;
+  }
+  const url = new URL(raw);
+  return `${url.origin}${url.pathname.replace(/\/+$/, "")}${url.search}`;
+}
+
 export function isAllowedPlatformUrl(
   rawUrl: string | undefined,
   allowInsecureLocalhost: boolean,
@@ -267,31 +279,20 @@ export function registerLti13Dock(
       };
     }
 
-    const platformLookup = dbManager.read((db) => {
-      if (clientId !== undefined) {
-        const row = db
-          .prepare(
-            `SELECT * FROM dock_platforms
-              WHERE dock_kind = 'lti13' AND enabled = 1 AND issuer = ? AND client_id = ?
-              LIMIT 1`,
-          )
-          .get(iss, clientId) as unknown as LtiPlatformRow | undefined;
-        return { kind: "single" as const, platform: row };
-      }
-      const rows = db
-        .prepare(
-          `SELECT * FROM dock_platforms
-            WHERE dock_kind = 'lti13' AND enabled = 1 AND issuer = ?
-            LIMIT 2`,
-        )
-        .all(iss) as unknown as LtiPlatformRow[];
-      if (rows.length > 1) {
-        return { kind: "ambiguous" as const };
-      }
-      return { kind: "single" as const, platform: rows[0] };
-    });
-
-    if (platformLookup.kind === "ambiguous") {
+    const wantedIssuer = normalizeIssuer(iss);
+    const candidates = dbManager
+      .read(
+        (db) =>
+          db
+            .prepare(
+              `SELECT * FROM dock_platforms
+                WHERE dock_kind = 'lti13' AND enabled = 1 AND (? IS NULL OR client_id = ?)
+                ORDER BY id`,
+            )
+            .all(clientId ?? null, clientId ?? null) as unknown as LtiPlatformRow[],
+      )
+      .filter((row) => normalizeIssuer(row.issuer) === wantedIssuer);
+    if (clientId === undefined && candidates.length > 1) {
       return {
         ok: false,
         status: 400,
@@ -301,7 +302,7 @@ export function registerLti13Dock(
       };
     }
 
-    const platform = platformLookup.platform;
+    const platform = candidates[0];
     if (platform === undefined) {
       return {
         ok: false,
@@ -338,7 +339,8 @@ export function registerLti13Dock(
         tokenKey,
         JSON.stringify({
           platformId: platform.id,
-          issuer: platform.issuer,
+          // As sent, because the id_token has to repeat exactly this spelling.
+          issuer: iss,
           clientId: platform.client_id,
           deploymentId: deploymentId ?? platform.deployment_id,
           nonce,
@@ -506,7 +508,7 @@ export function registerLti13Dock(
       try {
         const jwks = resolveJwks(platform, platformConfig);
         const verified = await jwtVerify(idToken, jwks, {
-          issuer: platform.issuer,
+          issuer: consumed.issuer,
           audience: platform.client_id,
           algorithms: ["RS256"],
           requiredClaims: ["exp", "iat", "sub", "nonce"],

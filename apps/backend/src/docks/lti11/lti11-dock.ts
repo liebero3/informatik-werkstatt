@@ -381,7 +381,11 @@ export function registerLti11Dock(
 
       let consumerSecret: string;
       try {
-        consumerSecret = decryptDockSecret(platform.secret_enc, config.agentTokenMasterKey);
+        consumerSecret = decryptDockSecret(
+          platform.secret_enc,
+          config.agentTokenMasterKey,
+          platform.id,
+        );
       } catch {
         request.log.error(
           { platformId: platform.id },

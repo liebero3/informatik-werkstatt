@@ -2,11 +2,15 @@ import type { DatabaseSync } from "node:sqlite";
 import { SessionService } from "../auth/session-service.js";
 import type { BackendConfig } from "../config.js";
 import type { DatabaseManager } from "../db/database-manager.js";
-import { decryptDockSecret, encryptDockSecret } from "./dock-secret.js";
-import { isAllowedPlatformUrl } from "./lti13/lti13-dock.js";
+import { decryptDockSecret, encryptDockSecret, isEncryptedDockSecret } from "./dock-secret.js";
+import { isAllowedPlatformUrl, normalizeIssuer } from "./lti13/lti13-dock.js";
 
 /** A problem the operator can fix; the German message is printed as is. */
 export class PlatformInputError extends Error {}
+
+/** Appended to every request to edit `.env`; a plain restart keeps the old values in Docker. */
+export const APPLY_ENV_HINT =
+  "Danach übernehmen mit „docker compose up -d“ (ohne Docker: Server neu starten).";
 
 export type LtiVersion = "1.1" | "1.3";
 
@@ -35,8 +39,11 @@ export interface PlatformSummary {
   readonly deploymentId: string;
   readonly authEndpoint: string | undefined;
   readonly jwksUri: string | undefined;
-  /** `unreadable`: stored under a different master key, so launches fail until it is set again. */
-  readonly secretState: "set" | "missing" | "unreadable";
+  /**
+   * `plaintext`: stored before encryption existed, the next update encrypts it.
+   * `unreadable`: stored under a different master key, so launches fail until it is set again.
+   */
+  readonly secretState: "set" | "missing" | "plaintext" | "unreadable";
   readonly linkAccounts: boolean;
   readonly enabled: boolean;
   readonly lastUsedAt: string | null;
@@ -92,16 +99,28 @@ function checkUrl(label: string, raw: string, config: BackendConfig): URL {
   return url;
 }
 
-/** Moodle sends its base address without a trailing slash as issuer, so it is stored that way. */
+/** Pages people copy from the browser instead of the start address of Moodle. */
+const MOODLE_PAGE =
+  /\/(?:(?:my|login|course|user|admin|mod|grade|calendar|message)(?:\/.*)?|[^/]+\.php(?:\/.*)?)$/i;
+
 function checkBaseUrl(raw: string, config: BackendConfig): string {
   const label = "Die Moodle-Adresse (--url)";
   const url = checkUrl(label, raw, config);
-  if (url.search !== "" || /\.php$/i.test(url.pathname)) {
+  const basePath = url.pathname.replace(MOODLE_PAGE, "").replace(/\/+$/, "");
+  if (url.search !== "" || MOODLE_PAGE.test(url.pathname)) {
     throw new PlatformInputError(
-      `${label} muss die Startadresse sein, also ohne Unterseite wie /login/index.php.`,
+      `${label} muss die Startadresse sein, nicht die Adresse einer einzelnen Seite. Gemeint ist vermutlich ${url.origin}${basePath}`,
     );
   }
-  return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+  return normalizeIssuer(url.href);
+}
+
+/** Addresses that Moodle uses below its base address. */
+function moodleEndpoints(issuer: string): { authEndpoint: string; jwksUri: string } {
+  return {
+    authEndpoint: `${issuer}/mod/lti/auth.php`,
+    jwksUri: `${issuer}/mod/lti/certs.php`,
+  };
 }
 
 /** Checks a shared secret without ever repeating it in an error message. */
@@ -125,7 +144,7 @@ function requireMasterKey(config: BackendConfig): string {
   const key = config.agentTokenMasterKey;
   if (key.startsWith("dev-only-insecure") || key.startsWith("CHANGE_ME")) {
     throw new PlatformInputError(
-      "OIDE_AGENT_TOKEN_MASTER_KEY ist nicht gesetzt. Damit wird das Geheimnis verschlüsselt. Bitte in der .env einen eigenen Wert eintragen (openssl rand -hex 32) und den Server neu starten.",
+      `OIDE_AGENT_TOKEN_MASTER_KEY ist nicht gesetzt. Damit wird das Geheimnis verschlüsselt. Bitte in der .env einen eigenen Wert eintragen (openssl rand -hex 32). ${APPLY_ENV_HINT}`,
     );
   }
   return key;
@@ -147,8 +166,8 @@ function toSummary(row: PlatformRow, config: BackendConfig): PlatformSummary {
   let secretState: PlatformSummary["secretState"] = "missing";
   if (row.secret_enc !== null && row.secret_enc.length > 0) {
     try {
-      decryptDockSecret(row.secret_enc, config.agentTokenMasterKey);
-      secretState = "set";
+      decryptDockSecret(row.secret_enc, config.agentTokenMasterKey, row.id);
+      secretState = isEncryptedDockSecret(row.secret_enc) ? "set" : "plaintext";
     } catch {
       secretState = "unreadable";
     }
@@ -196,13 +215,28 @@ function assertUnique(
     .prepare(`${SELECT_LTI} AND dock_kind = ? AND client_id = ?`)
     .all(kind, clientId) as unknown as PlatformRow[];
   const other = rows.find(
-    (row) => row.id !== ownId && (kind === "lti11" || row.issuer === issuer),
+    (row) => row.id !== ownId && (kind === "lti11" || normalizeIssuer(row.issuer) === issuer),
   );
   if (other !== undefined) {
     throw new PlatformInputError(
       `${kind === "lti11" ? "Dieser Anwenderschlüssel" : "Diese Client-ID"} gehört schon zu Plattform ${other.id} („${other.name}“). Zum Ändern: update ${other.id}`,
     );
   }
+}
+
+function findLinks(db: DatabaseSync, row: PlatformRow): Array<{ id: number; user_id: number }> {
+  return db
+    .prepare(
+      `SELECT ei.id, ei.user_id
+         FROM external_identities ei
+         JOIN users u ON u.id = ei.user_id AND u.is_locked = 0
+        WHERE ei.provider = ? AND ei.issuer = ?
+          AND EXISTS (
+                SELECT 1 FROM external_identities oidc
+                 WHERE oidc.user_id = ei.user_id AND oidc.provider = 'oidc'
+              )`,
+    )
+    .all(row.dock_kind, row.issuer) as Array<{ id: number; user_id: number }>;
 }
 
 /** Lists LTI platforms, creates and changes them. Changes apply to the next launch. */
@@ -249,6 +283,42 @@ export class LtiPlatformStore {
     }, "lti-admin:set-platform-enabled");
   }
 
+  /**
+   * School accounts that launches from this platform lead to. Identities belong to the LMS
+   * address, so platforms with the same address and LTI version share them.
+   */
+  countLinkedAccounts(id: number): number {
+    return this.dbManager.read((db) => findLinks(db, requireRow(db, id)).length);
+  }
+
+  /**
+   * Removes these links and ends the sessions they opened. The school accounts keep everything;
+   * the next launch gets an account of its own. Locked accounts stay linked, otherwise a launch
+   * would get around the lock.
+   */
+  unlinkAccounts(id: number): number {
+    return this.dbManager.writeTx((db) => {
+      const row = requireRow(db, id);
+      if (row.trusted_federation === 1) {
+        throw new PlatformInputError(
+          `Das Verknüpfen ist noch eingeschaltet, der nächste Start würde die Konten wieder verbinden. Bitte zuerst: update ${id} --link-accounts off`,
+        );
+      }
+      const links = findLinks(db, row);
+      for (const link of links) {
+        db.prepare("DELETE FROM external_identities WHERE id = ?").run(link.id);
+        db.prepare("DELETE FROM sessions WHERE user_id = ? AND auth_method = ?").run(
+          link.user_id,
+          row.dock_kind,
+        );
+        db.prepare("DELETE FROM ephemeral_tokens WHERE user_id = ? AND purpose = 'lti_launch'").run(
+          link.user_id,
+        );
+      }
+      return links.length;
+    }, "lti-admin:unlink-accounts");
+  }
+
   /** Inserts (`current === null`) or updates one row; values that were not given stay as they are. */
   private save(
     db: DatabaseSync,
@@ -284,7 +354,8 @@ export class LtiPlatformStore {
     );
     let deploymentId = current?.deployment_id ?? "";
     const platformConfig = parseConfigJson(current?.config_json ?? "{}");
-    let secretEnc = current?.secret_enc ?? null;
+    const storedSecret = current?.secret_enc ?? "";
+    let newSecret: string | undefined;
 
     if (kind === "lti13") {
       deploymentId = pick(
@@ -294,8 +365,14 @@ export class LtiPlatformStore {
         (v) => checkText("Der Wert von --deployment-id", v, false),
       );
       if (input.url !== undefined) {
-        platformConfig["authEndpoint"] = `${issuer}/mod/lti/auth.php`;
-        platformConfig["jwksUri"] = `${issuer}/mod/lti/certs.php`;
+        // An address the operator has set stays; only the ones derived from the old address move.
+        const derived = moodleEndpoints(issuer);
+        const previous = moodleEndpoints(current?.issuer ?? issuer);
+        for (const key of ["authEndpoint", "jwksUri"] as const) {
+          if (platformConfig[key] === undefined || platformConfig[key] === previous[key]) {
+            platformConfig[key] = derived[key];
+          }
+        }
       }
       if (input.authEndpoint !== undefined) {
         platformConfig["authEndpoint"] = checkUrl(
@@ -312,11 +389,13 @@ export class LtiPlatformStore {
         ).href;
       }
     } else if (input.secret !== undefined) {
-      secretEnc = encryptDockSecret(checkSharedSecret(input.secret), requireMasterKey(this.config));
-    } else if (secretEnc === null || secretEnc.length === 0) {
+      newSecret = checkSharedSecret(input.secret);
+    } else if (storedSecret.length === 0) {
       throw new PlatformInputError(
         "Für LTI 1.1 fehlt das Geheimnis: --generate-secret erzeugt eines, --secret-file <Datei> liest ein vorhandenes ein.",
       );
+    } else if (!isEncryptedDockSecret(storedSecret)) {
+      newSecret = storedSecret;
     }
     const linkAccounts =
       input.linkAccounts === undefined
@@ -333,7 +412,6 @@ export class LtiPlatformStore {
       clientId,
       deploymentId,
       JSON.stringify(platformConfig),
-      secretEnc,
       linkAccounts,
     ];
     let id: number;
@@ -341,9 +419,9 @@ export class LtiPlatformStore {
       const inserted = db
         .prepare(
           `INSERT INTO dock_platforms (
-             name, issuer, client_id, deployment_id, config_json, secret_enc,
+             name, issuer, client_id, deployment_id, config_json,
              trusted_federation, school_id, dock_kind, enabled
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`,
         )
         .run(...values, schoolId, kind);
       id = Number(inserted.lastInsertRowid);
@@ -352,9 +430,15 @@ export class LtiPlatformStore {
       db.prepare(
         `UPDATE dock_platforms
             SET name = ?, issuer = ?, client_id = ?, deployment_id = ?, config_json = ?,
-                secret_enc = ?, trusted_federation = ?
+                trusted_federation = ?
           WHERE id = ?`,
       ).run(...values, id);
+    }
+    if (newSecret !== undefined) {
+      db.prepare("UPDATE dock_platforms SET secret_enc = ? WHERE id = ?").run(
+        encryptDockSecret(newSecret, requireMasterKey(this.config), id),
+        id,
+      );
     }
     return toSummary(requireRow(db, id), this.config);
   }

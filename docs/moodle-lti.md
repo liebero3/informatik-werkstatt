@@ -95,7 +95,7 @@ In einem Moodle-Kurs eine Aktivität „Externes Tool“ mit der Werkstatt anleg
 
 ## Einrichten mit LTI 1.1
 
-1. In der `.env` des Servers `OIDE_DOCK_LTI11=1` setzen und prüfen, dass `OIDE_AGENT_TOKEN_MASTER_KEY` einen eigenen Wert hat. Dann den Server neu starten, mit Docker durch `docker compose up -d`.
+1. In der `.env` des Servers `OIDE_DOCK_LTI11=1` setzen und prüfen, dass `OIDE_AGENT_TOKEN_MASTER_KEY` einen eigenen Wert hat. Dann die Änderung übernehmen, mit Docker durch `docker compose up -d` (`restart` genügt nicht, es behält die alten Werte).
 2. Plattform eintragen. Den Anwenderschlüssel darf man frei wählen, er ist nicht geheim:
 
    ```bash
@@ -135,6 +135,7 @@ Ohne Docker genügt `--secret-file geheimnis.txt`. Die Datei danach löschen. Al
 In der Datenbank liegt es verschlüsselt, der Schlüssel dazu wird aus `OIDE_AGENT_TOKEN_MASTER_KEY` gebildet. Daraus folgt:
 
 - `lti-admin list` zeigt nur „gesetzt“, nie das Geheimnis selbst.
+- Steht dort „noch unverschlüsselt“, stammt der Eintrag aus der Zeit davor. Das nächste `update` verschlüsselt ihn.
 - Zu einer Sicherung der Datenbank gehört auch die `.env`, getrennt und sicher aufbewahrt.
 - Ändert sich `OIDE_AGENT_TOKEN_MASTER_KEY`, muss das Geheimnis neu gesetzt werden. `list` meldet dann „nicht mehr lesbar“.
 
@@ -150,7 +151,7 @@ lti-admin disable 1
 lti-admin enable 1
 ```
 
-`update` ändert nur, was angegeben ist. Wurde das Tool in Moodle gelöscht und neu angelegt, hat es eine neue Client-ID und Deployment-ID; beide gehören dann mit `update` eingetragen.
+`update` ändert nur, was angegeben ist. Wurde das Tool in Moodle gelöscht und neu angelegt, hat es eine neue Client-ID und Deployment-ID; beide gehören dann mit `update` eingetragen. Adressen, die mit `--auth-url` oder `--jwks-url` selbst gesetzt wurden, bleiben auch bei einer neuen `--url` erhalten.
 
 Vorsicht bei `update` mit `--url`: Die Konten der Lernenden hängen an der Moodle-Adresse. Nach einer Änderung bekommen alle ein neues Konto.
 
@@ -166,9 +167,18 @@ Damit eine Lehrkraft aus Moodle heraus mit ihrem Konto der Schulanmeldung arbeit
 lti-admin update 1 --link-accounts on
 ```
 
-Verknüpft wird beim ersten Start aus Moodle, wenn genau ein Konto der Schulanmeldung dieselbe Adresse hat. Lehrkräfte melden sich deshalb zuerst einmal direkt in der Werkstatt an. Moodle muss die E-Mail-Adresse weitergeben. Wer die Werkstatt schon einmal aus Moodle geöffnet hat, behält das dabei angelegte getrennte Konto; am besten also vor dem ersten Einsatz einschalten.
+Verknüpft wird beim ersten Start aus Moodle, und nur, wenn genau ein Konto der Schulanmeldung diese Adresse hat und kein anderer Moodle-Zugang sie schon benutzt. Im Zweifel entsteht ein eigenes Konto. Lehrkräfte melden sich deshalb zuerst einmal direkt in der Werkstatt an. Moodle muss die E-Mail-Adresse weitergeben. Wer die Werkstatt schon einmal aus Moodle geöffnet hat, behält das dabei angelegte getrennte Konto; am besten also vor dem ersten Einsatz einschalten.
 
-Nur einschalten, wenn in Moodle niemand die eigene E-Mail-Adresse ändern kann. Sonst könnte sich jemand mit der Adresse einer Lehrkraft deren Konto verschaffen.
+**Nur einschalten, wenn weder in Moodle noch in der Schulanmeldung jemand die eigene E-Mail-Adresse ändern kann.** Sonst könnte sich jemand mit der Adresse einer Lehrkraft deren Konto verschaffen.
+
+Ausschalten verhindert nur neue Verknüpfungen, bestehende bleiben. Lösen lassen sie sich danach mit `unlink`:
+
+```bash
+lti-admin update 1 --link-accounts off
+lti-admin unlink 1
+```
+
+`unlink` trennt alle Konten dieser Plattform von der Schulanmeldung und beendet ihre aus Moodle gestarteten Sitzungen, also besser nicht während des Unterrichts. Arbeiten gehen nicht verloren: Sie bleiben im Konto der Schulanmeldung und sind nach einer Anmeldung direkt in der Werkstatt wieder da. Beim nächsten Start aus Moodle entsteht ein eigenes, leeres Konto. Gesperrte Konten bleiben verknüpft, damit niemand eine Sperre umgeht.
 
 ## Werkstatt in die Moodle-Seite einbetten
 
@@ -178,7 +188,7 @@ Der Browser zeigt die Werkstatt nur dann innerhalb einer Moodle-Seite, wenn die 
 OIDE_LMS_ORIGINS=https://moodle.example.org
 ```
 
-Gemeint ist die Adresse ohne Unterordner. Danach den Server neu starten, mit Docker durch `docker compose up -d`. In einem neuen Fenster funktioniert der Start ohne diese Einstellung.
+Gemeint ist die Adresse ohne Unterordner. Danach die Änderung übernehmen, mit Docker durch `docker compose up -d`, sonst durch einen Neustart des Servers. In einem neuen Fenster funktioniert der Start ohne diese Einstellung.
 
 ## Wenn der Start nicht klappt
 
@@ -192,5 +202,6 @@ Statt der Werkstatt erscheint dann eine kurze technische Meldung mit einem `code
 | `invalid_or_replayed_state` | Die Seite wurde neu geladen oder der Start hat länger als zwei Minuten gedauert. Aus Moodle neu öffnen. |
 | `unknown_lti11_consumer` | Der Anwenderschlüssel ist unbekannt oder die Plattform ausgeschaltet. |
 | `invalid_oauth_signature` | Das Geheimnis in Moodle ist ein anderes, die Tool-URL beginnt nicht mit `https://` oder die Uhr eines Servers geht mehr als fünf Minuten falsch. |
+| `replayed_oauth_nonce` | Derselbe Start wurde zweimal gesendet, zum Beispiel durch Neuladen der Seite. Aus Moodle neu öffnen. |
 | `misconfigured_lti_platform` | Eine Angabe fehlt oder ist nicht mehr lesbar. `list` zeigt, welche. |
 | `not_found` | Diese LTI-Version ist auf dem Server ausgeschaltet (`OIDE_DOCKS`, `OIDE_DOCK_LTI11`), oder Moodle ruft eine andere Adresse auf als in `OIDE_IDE_HOST` steht. |

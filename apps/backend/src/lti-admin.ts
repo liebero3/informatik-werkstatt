@@ -2,11 +2,11 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { text } from "node:stream/consumers";
-import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { loadConfigFromEnv, type BackendConfig } from "./config.js";
 import { DatabaseManager } from "./db/database-manager.js";
 import {
+  APPLY_ENV_HINT,
   checkSharedSecret,
   LtiPlatformStore,
   PlatformInputError,
@@ -32,6 +32,7 @@ Aufruf: node apps/backend/dist/lti-admin.js <Befehl>
   update <Nummer>     ändert die angegebenen Werte, alles andere bleibt
   disable <Nummer>    schaltet eine Plattform aus
   enable <Nummer>     schaltet sie wieder ein
+  unlink <Nummer>     löst Verknüpfungen mit Konten der Schulanmeldung, ohne Arbeiten zu löschen
 
 Angaben für add und update:
   --version 1.3|1.1        LTI-Version (nur bei add)
@@ -70,7 +71,7 @@ type OptionName = keyof typeof OPTIONS;
 
 const ONLY_LTI13: readonly OptionName[] = ["client-id", "deployment-id", "auth-url", "jwks-url"];
 const ONLY_LTI11: readonly OptionName[] = ["consumer-key", "generate-secret", "secret-file"];
-const COMMANDS = ["moodle-values", "list", "add", "update", "disable", "enable"];
+const COMMANDS = ["moodle-values", "list", "add", "update", "disable", "enable", "unlink"];
 
 export interface LtiAdminIo {
   readonly env: Readonly<Record<string, string | undefined>>;
@@ -142,7 +143,7 @@ function parseCommand(args: readonly string[]): ParsedCommand | "help" {
   if (!COMMANDS.includes(command)) {
     throw new PlatformInputError(`Unbekannter Befehl. Möglich sind: ${COMMANDS.join(", ")}`);
   }
-  const needsId = command === "update" || command === "enable" || command === "disable";
+  const needsId = ["update", "enable", "disable", "unlink"].includes(command);
   if (rest.length > 0 || (!needsId && rawId !== undefined)) {
     throw new PlatformInputError(
       `Nach „${command}“ steht eine überzählige Angabe. Werte mit Leerzeichen gehören in Anführungszeichen.`,
@@ -264,40 +265,74 @@ function printMoodleValues(
   io.out("  Geheimnis (Shared secret):                   das Geheimnis zu diesem Schlüssel");
 }
 
+/** Matches one `frame-ancestors` source from OIDE_LMS_ORIGINS against the LMS address. */
+function allowsEmbedding(entry: string, lms: URL): boolean {
+  if (/^https?:$/i.test(entry)) {
+    return entry.toLowerCase() === "http:" || entry.toLowerCase() === lms.protocol;
+  }
+  const match = /^(?:(https?:)\/\/)?([^/:]+)(?::(\d+|\*))?\/?$/i.exec(entry);
+  if (match === null) {
+    return false;
+  }
+  const [, scheme = "https:", rawHost = "", port] = match;
+  const host = rawHost.toLowerCase();
+  const defaultPort = lms.protocol === "https:" ? "443" : "80";
+  const lmsPort = lms.port === "" ? defaultPort : lms.port;
+  return (
+    (scheme.toLowerCase() === "http:" || scheme.toLowerCase() === lms.protocol) &&
+    (host === "*" ||
+      host === lms.hostname ||
+      (host.startsWith("*.") && lms.hostname.endsWith(host.slice(1)))) &&
+    (port === "*" || (port ?? defaultPort) === lmsPort)
+  );
+}
+
 /** Server settings that would still stop a launch from this platform. */
 function setupHints(config: BackendConfig, platform: PlatformSummary): string[] {
-  const applyEnv = "in der .env setzen und den Server neu starten.";
   const hints: string[] = [];
   if (platform.version === "1.1" && !config.enabledDocks.includes("lti11")) {
     hints.push(
-      `Achtung: LTI 1.1 ist auf diesem Server ausgeschaltet. OIDE_DOCK_LTI11=1 ${applyEnv}`,
+      `Achtung: LTI 1.1 ist auf diesem Server ausgeschaltet. In der .env OIDE_DOCK_LTI11=1 setzen. ${APPLY_ENV_HINT}`,
     );
   }
   if (platform.version === "1.3" && !config.enabledDocks.includes("lti13")) {
     hints.push(
-      "Achtung: LTI 1.3 ist auf diesem Server ausgeschaltet. In der .env bei OIDE_DOCKS den Eintrag lti13 ergänzen und den Server neu starten.",
+      `Achtung: LTI 1.3 ist auf diesem Server ausgeschaltet. In der .env bei OIDE_DOCKS den Eintrag lti13 ergänzen. ${APPLY_ENV_HINT}`,
     );
   }
   if (isLocalHostname(config.ideHost)) {
     hints.push(
-      `Achtung: Die Werkstatt ist nur auf diesem Rechner erreichbar. OIDE_IDE_HOST und OIDE_IDE_ORIGIN ${applyEnv}`,
+      `Achtung: Die Werkstatt ist nur auf diesem Rechner erreichbar. In der .env OIDE_IDE_HOST und OIDE_IDE_ORIGIN setzen. ${APPLY_ENV_HINT}`,
     );
   }
-  const lmsOrigin = new URL(platform.issuer).origin;
-  const embeddingAllowed = config.lmsOrigins.some(
-    (entry) => entry.includes("*") || entry.replace(/\/$/, "") === lmsOrigin,
-  );
-  if (!embeddingAllowed) {
+  const lms = new URL(platform.issuer);
+  if (!config.lmsOrigins.some((entry) => allowsEmbedding(entry, lms))) {
     hints.push(
-      `Hinweis: Eingebettet in die Moodle-Seite öffnet sich die Werkstatt erst, wenn ${lmsOrigin} bei OIDE_LMS_ORIGINS steht. In einem neuen Fenster geht es auch so.`,
+      `Hinweis: Eingebettet in die Moodle-Seite öffnet sich die Werkstatt erst, wenn in der .env bei OIDE_LMS_ORIGINS ${lms.origin} steht. ${APPLY_ENV_HINT} In einem neuen Fenster geht es auch so.`,
     );
   }
   return hints;
 }
 
+/** Says what switching the linking of accounts on or off does and does not do. */
+function linkingHints(linkAccounts: boolean | undefined, id: number, linked: number): string[] {
+  if (linkAccounts === true) {
+    return [
+      "Achtung: Das Verknüpfen ist nur sicher, wenn in Moodle und in der Schulanmeldung niemand die eigene E-Mail-Adresse ändern kann. Sonst könnte sich jemand mit der Adresse einer Lehrkraft deren Konto verschaffen.",
+    ];
+  }
+  if (linkAccounts === false && linked > 0) {
+    return [
+      `Hinweis: Neue Verknüpfungen entstehen nicht mehr, aber ${linked === 1 ? "1 bestehende Verknüpfung bleibt" : `${linked} bestehende Verknüpfungen bleiben`}. Lösen: unlink ${id}`,
+    ];
+  }
+  return [];
+}
+
 const SECRET_STATE_LABEL: Readonly<Record<PlatformSummary["secretState"], string>> = {
   set: "gesetzt",
   missing: "fehlt",
+  plaintext: "gesetzt, noch unverschlüsselt (das nächste update verschlüsselt es)",
   unreadable:
     "gesetzt, aber nicht mehr lesbar (Schlüssel in der .env geändert). Bitte mit update neu setzen.",
 };
@@ -381,6 +416,16 @@ async function execute(args: readonly string[], io: LtiAdminIo): Promise<void> {
       return;
     }
 
+    if (id !== undefined && command === "unlink") {
+      const count = store.unlinkAccounts(id);
+      io.out(
+        count === 0
+          ? "Es gibt keine Verknüpfungen zu lösen."
+          : `${count === 1 ? "1 Verknüpfung" : `${count} Verknüpfungen`} gelöst. Die Konten der Schulanmeldung behalten alle Arbeiten. Wer das nächste Mal aus Moodle startet, bekommt ein eigenes, leeres Konto.`,
+      );
+      return;
+    }
+
     if (id !== undefined && command !== "update") {
       const platform = store.setEnabled(id, command === "enable");
       io.out(
@@ -441,7 +486,15 @@ async function execute(args: readonly string[], io: LtiAdminIo): Promise<void> {
         `Jetzt in Moodle eintragen. Geht es verloren: update ${platform.id} --generate-secret`,
       );
     }
-    for (const hint of setupHints(config, platform)) {
+    const hints = [
+      ...linkingHints(
+        input.linkAccounts,
+        platform.id,
+        input.linkAccounts === false ? store.countLinkedAccounts(platform.id) : 0,
+      ),
+      ...setupHints(config, platform),
+    ];
+    for (const hint of hints) {
       io.out("");
       io.out(hint);
     }
@@ -467,7 +520,7 @@ export async function runLtiAdmin(args: readonly string[], io: LtiAdminIo): Prom
   }
 }
 
-if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (import.meta.main) {
   // `… list | head` closes the pipe early; that is not an error worth a stack trace.
   process.stdout.on("error", (err: NodeJS.ErrnoException) => {
     process.exit(err.code === "EPIPE" ? 0 : 1);

@@ -1,11 +1,12 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { exportJWK, generateKeyPair, SignJWT } from "jose";
-import { createApp, type BackendApp } from "./app.js";
+import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
+import { createApp, type BackendApp, type CreateAppOverrides } from "./app.js";
 import { loadConfigFromEnv } from "./config.js";
 import { computeOAuth1aSignature } from "./docks/lti11/lti11-dock.js";
 import { runLtiAdmin } from "./lti-admin.js";
@@ -31,7 +32,10 @@ interface CommandResult {
 interface Bench {
   readonly env: Record<string, string>;
   readonly dir: string;
-  readonly start: (envChanges?: Record<string, string>) => Promise<BackendApp>;
+  readonly start: (
+    envChanges?: Record<string, string>,
+    overrides?: CreateAppOverrides,
+  ) => Promise<BackendApp>;
   readonly run: (
     args: readonly string[],
     io?: { terminal?: boolean; stdin?: string; env?: Record<string, string> },
@@ -57,8 +61,8 @@ function makeBench(extraEnv: Record<string, string> = {}): Bench {
   return {
     env,
     dir,
-    start: async (envChanges = {}) => {
-      const backend = createApp(loadConfigFromEnv({ ...env, ...envChanges }));
+    start: async (envChanges = {}, overrides = {}) => {
+      const backend = createApp(loadConfigFromEnv({ ...env, ...envChanges }), overrides);
       cleanups.push(() => backend.close());
       await backend.app.ready();
       return backend;
@@ -85,7 +89,14 @@ function moodleValue(output: string, label: string): URL {
   return new URL(line!.slice(line!.indexOf("https://")).trim());
 }
 
-async function redeem(backend: BackendApp, location: string): Promise<{ schoolId: string; authMethod: string }> {
+interface Redeemed {
+  readonly accessToken: string;
+  readonly userId: string;
+  readonly schoolId: string;
+  readonly authMethod: string;
+}
+
+async function redeem(backend: BackendApp, location: string): Promise<Redeemed> {
   const code = new URLSearchParams(location.split("#")[1]!).get("code")!;
   const res = await backend.app.inject({
     method: "POST",
@@ -94,10 +105,16 @@ async function redeem(backend: BackendApp, location: string): Promise<{ schoolId
     payload: { exchangeToken: code },
   });
   expect(res.statusCode).toBe(200);
-  return res.json<{ principal: { schoolId: string; authMethod: string } }>().principal;
+  const body = res.json<{ accessToken: string; principal: Omit<Redeemed, "accessToken"> }>();
+  return { ...body.principal, accessToken: body.accessToken };
 }
 
-function launchLti11(backend: BackendApp, consumerKey: string, secret: string) {
+function launchLti11(
+  backend: BackendApp,
+  consumerKey: string,
+  secret: string,
+  extra: Record<string, string> = {},
+) {
   const params: Record<string, string> = {
     lti_message_type: "basic-lti-launch-request",
     lti_version: "LTI-1p0",
@@ -110,6 +127,7 @@ function launchLti11(backend: BackendApp, consumerKey: string, secret: string) {
     roles: "Learner",
     context_id: "ctx-1",
     resource_link_id: "rl-1",
+    ...extra,
   };
   const url = `https://${IDE_HOST}/dock/lti11/launch`;
   return backend.app.inject({
@@ -299,7 +317,7 @@ describe("lti-admin: input checks", () => {
       [change(LTI13, "--deployment-id"), "Es fehlt --deployment-id"],
       [change(LTI13, "--url", "http://moodle.example.org"), "muss mit https:// beginnen"],
       [change(LTI13, "--url", "moodle.example.org"), "keine vollständige Adresse"],
-      [change(LTI13, "--url", "https://moodle.example.org/login/index.php"), "ohne Unterseite"],
+      [change(LTI13, "--url", "https://moodle.example.org/login/index.php"), "muss die Startadresse sein"],
       [change(LTI13, "--url", "https://a:b@moodle.example.org"), "weder Zugangsdaten"],
       [change(LTI13, "--client-id", "a b"), "Leerzeichen"],
       [change(LTI13, "--name", "a\u001b[2Jb"), "Steuerzeichen"],
@@ -379,7 +397,8 @@ describe("lti-admin: input checks", () => {
     expect(renamed.out).not.toContain("Konten hängen");
 
     const moved = await bench.run(["update", "1", "--url", "https://neu.example.org/moodle"]);
-    expect(moved.out).toContain("https://neu.example.org/moodle/mod/lti/certs.php");
+    expect(moved.out).toContain("https://neu.example.org/moodle/mod/lti/auth.php");
+    expect(moved.out).toContain("https://keys.example.org/moodle.json");
     expect(moved.out).toContain("Konten hängen an der Moodle-Adresse");
     expect((await bench.run(["update", "1", "--version", "1.1"])).err).toContain("nicht ändern");
     expect((await bench.run(["update", "1"])).err).toContain("nichts zum Ändern");
@@ -390,7 +409,7 @@ describe("lti-admin: input checks", () => {
     await bench.start();
     const lti13 = await bench.run(LTI13);
     expect(lti13.out).toContain("LTI 1.3 ist auf diesem Server ausgeschaltet");
-    expect(lti13.out).toContain("https://moodle.example.org bei OIDE_LMS_ORIGINS");
+    expect(lti13.out).toContain("bei OIDE_LMS_ORIGINS https://moodle.example.org steht");
     const lti11 = await bench.run([...LTI11, "--secret-file", "-"], { stdin: "geheimnis-0123456789" });
     expect(lti11.out).toContain("OIDE_DOCK_LTI11=1");
 
@@ -407,6 +426,212 @@ describe("lti-admin: input checks", () => {
     const result = await bench.run(["list"], { env: { OIDE_DATA_DIR: missing } });
     expect(result.err).toContain("liegt keine Datenbank");
     expect(() => readFileSync(path.join(missing, "onlineide.db"))).toThrow();
+  });
+});
+
+describe("lti-admin: details that decide whether a launch works", () => {
+  const add13 = (url: string, ...more: string[]): string[] => [
+    "add", "--version", "1.3", "--name", "M", "--url", url,
+    "--client-id", "c1", "--deployment-id", "1", ...more,
+  ];
+  const ADD11 = [
+    "add", "--version", "1.1", "--name", "M", "--url", "https://moodle.example.org",
+    "--consumer-key", "k1", "--secret-file", "-",
+  ];
+  const SECRET = "geheimnis-0123456789";
+
+  it("finds the platform whatever way the Moodle address is spelled, and checks the token issuer as sent", async () => {
+    const { publicKey, privateKey } = await generateKeyPair("RS256");
+    const jwk = { ...(await exportJWK(publicKey)), kid: "k", alg: "RS256" };
+    const bench = makeBench();
+    const backend = await bench.start({}, { lti13JwksResolver: () => createLocalJWKSet({ keys: [jwk] }) });
+    // Typed in lower case here, configured with capitals in Moodle, and the other way round.
+    await bench.run(add13("https://Moodle.Example.org/Schule/"));
+    const login = (iss: string) =>
+      backend.app.inject({
+        method: "POST",
+        url: "/dock/lti13/login",
+        headers: FORM,
+        payload: new URLSearchParams({ iss, client_id: "c1", login_hint: "1" }).toString(),
+      });
+    const launch = async (iss: string, tokenIssuer: string) => {
+      const auth = new URL(String((await login(iss)).headers.location));
+      const idToken = await new SignJWT({
+        nonce: auth.searchParams.get("nonce"),
+        [`${CLAIM}/message_type`]: "LtiResourceLinkRequest",
+        [`${CLAIM}/version`]: "1.3.0",
+        [`${CLAIM}/deployment_id`]: "1",
+        [`${CLAIM}/context`]: { id: "c" },
+      })
+        .setProtectedHeader({ alg: "RS256", kid: "k" })
+        .setIssuer(tokenIssuer)
+        .setSubject("17")
+        .setAudience("c1")
+        .setIssuedAt()
+        .setExpirationTime("5m")
+        .sign(privateKey);
+      return backend.app.inject({
+        method: "POST",
+        url: "/dock/lti13/launch",
+        headers: FORM,
+        payload: new URLSearchParams({ id_token: idToken, state: auth.searchParams.get("state")! }).toString(),
+      });
+    };
+    const users = new Set<string>();
+    for (const iss of ["https://moodle.example.org/Schule", "https://MOODLE.example.org/Schule"]) {
+      const res = await launch(iss, iss);
+      expect(res.statusCode, iss).toBe(303);
+      users.add((await redeem(backend, String(res.headers.location))).userId);
+    }
+    expect(users.size).toBe(1);
+    expect((await launch("https://moodle.example.org/Schule", "https://evil.example.org")).statusCode).toBe(401);
+    expect((await login("https://moodle.example.org/schule")).statusCode).toBe(401);
+    expect((await login("https://other.example.org/Schule")).statusCode).toBe(401);
+  });
+
+  it("recognises addresses copied from the browser and suggests the start address", async () => {
+    const bench = makeBench();
+    await bench.start();
+    for (const page of ["/my/", "/my/courses.php", "/course/view.php?id=3", "/login", "/admin/search.php", "/?redirect=0"]) {
+      const result = await bench.run(add13(`https://moodle.example.org/schule${page}`));
+      expect(result.code, page).toBe(1);
+      expect(result.err, page).toMatch(/Gemeint ist vermutlich https:\/\/moodle\.example\.org\/schule$/);
+    }
+    expect((await bench.run(add13("https://moodle.example.org/mycampus"))).code).toBe(0);
+  });
+
+  it("keeps own endpoint addresses when the Moodle address changes", async () => {
+    const bench = makeBench();
+    await bench.start();
+    await bench.run(add13("https://alt.example.org", "--auth-url", "https://login.example.org/auth"));
+    const moved = await bench.run(["update", "1", "--url", "https://neu.example.org"]);
+    expect(moved.out).toContain("https://login.example.org/auth");
+    expect(moved.out).toContain("https://neu.example.org/mod/lti/certs.php");
+  });
+
+  it("checks wildcard entries in OIDE_LMS_ORIGINS against the Moodle address", async () => {
+    const bench = makeBench();
+    await bench.start();
+    await bench.run(add13("https://moodle.example.org"));
+    const hintFor = async (origins: string): Promise<boolean> =>
+      (
+        await bench.run(["update", "1", "--name", "M"], { env: { OIDE_LMS_ORIGINS: origins } })
+      ).out.includes("OIDE_LMS_ORIGINS");
+    for (const origins of ["https://*.example.org", "*", "https:", "moodle.example.org", "https://a.example https://moodle.example.org/"]) {
+      expect(await hintFor(origins), origins).toBe(false);
+    }
+    for (const origins of ["https://*.other.org", "https://*.moodle.example.org", "https://*.le.org", "https://moodle.example.org:8443"]) {
+      expect(await hintFor(origins), origins).toBe(true);
+    }
+  });
+
+  it("names the command that really applies a changed .env", async () => {
+    const bench = makeBench({ OIDE_DOCK_LTI11: "0", OIDE_LMS_ORIGINS: "" });
+    await bench.start();
+    const added = await bench.run(ADD11, { stdin: SECRET });
+    expect(added.out.match(/docker compose up -d/g)).toHaveLength(2);
+    const noKey = await bench.run(["update", "1", "--secret-file", "-"], {
+      stdin: SECRET,
+      env: { OIDE_AGENT_TOKEN_MASTER_KEY: "CHANGE_ME" },
+    });
+    expect(noKey.err).toContain("docker compose up -d");
+  });
+
+  it("encrypts a plain-text secret from before on the next update and shows it until then", async () => {
+    const bench = makeBench();
+    const backend = await bench.start();
+    await bench.run(ADD11, { stdin: SECRET });
+    backend.dbManager.writeTx((db) => db.prepare("UPDATE dock_platforms SET secret_enc = ?").run(SECRET));
+    const before = await bench.run(["list"]);
+    expect(before.out).toContain("noch unverschlüsselt");
+    expect(before.out).not.toContain(SECRET);
+    expect((await bench.run(["update", "1", "--name", "Neu"])).out).toMatch(/Geheimnis:\s+gesetzt$/m);
+    const { secret_enc: stored } = backend.dbManager.read((db) =>
+      db.prepare("SELECT secret_enc FROM dock_platforms").get(),
+    ) as { secret_enc: string };
+    expect(stored).not.toContain(SECRET);
+    expect((await launchLti11(backend, "k1", SECRET)).statusCode).toBe(303);
+  });
+
+  it("binds a stored secret to its platform but survives a change of every editable field", async () => {
+    const bench = makeBench();
+    const backend = await bench.start();
+    await bench.run(ADD11, { stdin: SECRET });
+    await bench.run(["update", "1", "--url", "https://neu.example.org", "--consumer-key", "k2", "--name", "N"]);
+    expect((await launchLti11(backend, "k2", SECRET)).statusCode).toBe(303);
+
+    await bench.run([...ADD11.slice(0, -2), "--secret-file", "-"], { stdin: "anderes-geheimnis-0123" });
+    backend.dbManager.writeTx((db) =>
+      db
+        .prepare("UPDATE dock_platforms SET secret_enc = (SELECT secret_enc FROM dock_platforms WHERE id = 1) WHERE id = 2")
+        .run(),
+    );
+    expect((await launchLti11(backend, "k1", SECRET)).statusCode).toBe(500);
+  });
+
+  it("warns about linking, and unlinks without losing the school account or its work", async () => {
+    const bench = makeBench();
+    const backend = await bench.start();
+    const added = await bench.run([...ADD11, "--link-accounts", "on"], { stdin: SECRET });
+    expect(added.out).toContain("niemand die eigene E-Mail-Adresse ändern kann");
+    expect((await bench.run(["update", "1", "--name", "N"])).out).not.toContain("E-Mail-Adresse ändern");
+
+    const teacherId = backend.sessionService.ensureDemoUser({ username: "teacher", schoolRole: "teacher" });
+    backend.dbManager.writeTx((db) =>
+      db
+        .prepare(
+          `INSERT INTO external_identities (user_id, provider, issuer, external_subject, email, trusted_for_link)
+           VALUES (?, 'oidc', 'https://sso.example.org', 't', 'teacher@example.org', 1)`,
+        )
+        .run(teacherId),
+    );
+    const linked = await launchLti11(backend, "k1", SECRET, { lis_person_contact_email_primary: "teacher@example.org" });
+    const session = await redeem(backend, String(linked.headers.location));
+    expect(session.userId).toBe(String(teacherId));
+    // A user without a school account is not linked and must stay untouched.
+    const own = await redeem(backend, String((await launchLti11(backend, "k1", SECRET, { user_id: "99" })).headers.location));
+
+    expect((await bench.run(["unlink", "1"])).err).toContain("--link-accounts off");
+    const off = await bench.run(["update", "1", "--link-accounts", "off"]);
+    expect(off.out).toContain("1 bestehende Verknüpfung bleibt");
+    expect(off.out).toContain("unlink 1");
+    const again = await redeem(backend, String((await launchLti11(backend, "k1", SECRET)).headers.location));
+    expect(again.userId).toBe(String(teacherId));
+
+    const unlinked = await bench.run(["unlink", "1"]);
+    expect(unlinked.err).toBe("");
+    expect(unlinked.out).toContain("1 Verknüpfung gelöst");
+    const me = await backend.app.inject({
+      url: "/api/v2/auth/me",
+      headers: { host: IDE_HOST, authorization: `Bearer ${session.accessToken}` },
+    });
+    expect(me.statusCode).toBe(401);
+    const fresh = await redeem(backend, String((await launchLti11(backend, "k1", SECRET)).headers.location));
+    expect([String(teacherId), own.userId]).not.toContain(fresh.userId);
+    const teacher = backend.dbManager.read((db) =>
+      db
+        .prepare(
+          `SELECT u.school_role, (SELECT COUNT(*) FROM course_memberships m WHERE m.user_id = u.id) AS courses
+             FROM users u WHERE u.id = ?`,
+        )
+        .get(teacherId),
+    );
+    expect(teacher).toEqual({ school_role: "teacher", courses: 1 });
+    expect((await redeem(backend, String((await launchLti11(backend, "k1", SECRET, { user_id: "99" })).headers.location))).userId).toBe(own.userId);
+    expect((await bench.run(["unlink", "1"])).out).toContain("keine Verknüpfungen");
+  });
+
+  it("runs when started through a symlink or without the file extension", () => {
+    const entry = path.join(import.meta.dirname, "../dist/lti-admin.js");
+    const dir = mkdtempSync(path.join(os.tmpdir(), "oide-lti-link-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const link = path.join(dir, "lti-admin");
+    symlinkSync(entry, link);
+    for (const started of [entry, link, entry.replace(/\.js$/, "")]) {
+      const result = spawnSync(process.execPath, [started, "nonsense"], { encoding: "utf8" });
+      expect(result.stderr, started).toContain("Unbekannter Befehl");
+      expect(result.status, started).toBe(1);
+    }
   });
 });
 
