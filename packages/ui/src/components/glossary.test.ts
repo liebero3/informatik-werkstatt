@@ -51,6 +51,12 @@ describe("Offline DaZ-Informatik-Glossar", () => {
     expect(wrongCategory.length).toBe(0);
   });
 
+  it("defines regular grammars as right-linear, not as a mix of left- and right-linear rules", () => {
+    const entry = INFORMATIK_GLOSSARY_DE.find((e) => e.id === "regulaere-grammatik");
+    // "At most one terminal and one nonterminal" alone would allow S → aA | ε, A → Sb (aⁿbⁿ).
+    expect(entry?.shortDe).toContain("A → aB, A → a oder A → ε");
+  });
+
   it("returns all entries (or category subset) on empty query and is immune to ReDoS on long inputs", () => {
     expect(searchGlossaryEntries("   ").length).toBe(
       INFORMATIK_GLOSSARY_DE.length,

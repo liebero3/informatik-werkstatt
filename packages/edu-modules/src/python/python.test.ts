@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { StageMode, StageOpCode } from "@oide/contracts/stage-protocol";
 import { decodeCommandBatch } from "@oide/stage/core";
 import { HeadlessStage } from "@oide/stage/headless";
+import { DEFAULT_PYTHON_SOURCE } from "../meta/index.js";
 import {
   PYTHON_STARTER_EXAMPLES,
   hasPythonOptOut,
@@ -245,6 +246,14 @@ for i in range(3):
       expect(traceRes.trace.length).toBeGreaterThan(0);
       expect(traceRes.stagePackets.length).toBeGreaterThan(0);
     }
+  });
+
+  it("prints the turtle flower's end position without a negative zero", () => {
+    const rosette = PYTHON_STARTER_EXAMPLES.find((ex) => ex.id === "turtle-rosette");
+    expect(rosette?.source).toBe(DEFAULT_PYTHON_SOURCE);
+    expect(runPython(DEFAULT_PYTHON_SOURCE).stdout.trim()).toBe(
+      "Fertig! Position: (0, 0), Richtung: 0°",
+    );
   });
 
   it("detects and toggles # nicht zeigen Beamer-Opt-Out in lines 1–3", () => {

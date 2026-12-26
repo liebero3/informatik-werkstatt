@@ -146,7 +146,7 @@ const WORKSHOP_CARDS: readonly WorkshopCardSpec[] = [
     shortLabel: "Struktogramm",
     badge: "Algorithmen",
     description:
-      "Nassi-Shneiderman-Diagramme entwerfen, schrittweise nachvollziehen und exportieren.",
+      "Nassi-Shneiderman-Diagramme entwerfen, als Pseudocode lesen und exportieren.",
     icon: <HistoryIcon size={18} />,
   },
 ];
