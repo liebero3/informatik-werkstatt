@@ -116,10 +116,51 @@ public class Main {
     ["Double.hashCode()", "Double.hashCode"],
     ["String.length()", "String.length"],
     [`String.equals("a")`, "String.equals"],
+    ["Math.getClass()", "Math.getClass"],
+    ["Integer.doubleValue()", "Integer.doubleValue"],
+    ["String.strip()", "String.strip"],
+    [`String.contains("a")`, "String.contains"],
+    ["Main.wait()", "Main.wait"],
   ])("tells an instance method called on the class from a missing one: %s", (call, name) => {
     expect(diagnosticsFor(`${call};`)).toMatchObject([
       { code: "J202", headline: expect.stringContaining(`Statische Methode '${name}'`) },
     ]);
+  });
+
+  it("does the same for library classes written in Java", () => {
+    for (const [call, name] of [
+      ["Stack.peek()", "Stack.peek"],
+      ["ArrayList.subList(0, 1)", "ArrayList.subList"],
+      [`HashMap.remove("a", "b")`, "HashMap.remove"],
+    ]) {
+      expect(diagnosticsWithStdlib(`${call};`)).toMatchObject([
+        { code: "J202", headline: expect.stringContaining(`Statische Methode '${name}'`) },
+      ]);
+    }
+  });
+
+  it.each([`zahl.toString("bad")`, "zahl.parseInt(123)", "s.valueOf()", "s.format()", "s.join(1)"])(
+    "reports arguments that fit neither the object's method nor the one of the class: %s",
+    (call) => {
+      expect(diagnosticsFor(`Integer zahl = 5; ${call};`).map((d) => d.code)).toEqual(["J201"]);
+    },
+  );
+
+  it("reports a missing class when the library is not loaded, whatever the arguments", () => {
+    for (const className of ["StringBuilder", "HashMap"]) {
+      for (const args of ["", "16"]) {
+        expect(diagnosticsFor(`Object o = new ${className}(${args});`)).toMatchObject([
+          { code: "J205", headline: `Die Werkstatt unterstützt die Java-Klasse '${className}' nicht.` },
+        ]);
+      }
+    }
+  });
+
+  it("knows what arrays inherit in Java", () => {
+    for (const call of ["zahlen.clone()", "zahlen.toString()", "zahlen.equals(zahlen)"]) {
+      expect(diagnosticsFor(`int[] zahlen = {1}; ${call};`).map((d) => d.code), call).toEqual(["J205"]);
+    }
+    expect(diagnosticsFor(`int[] zahlen = {1}; zahlen.length();`).map((d) => d.code)).toEqual(["J202"]);
   });
 
   it("does not mix up an own class Math with the one from Java", () => {
@@ -223,6 +264,41 @@ describe("full Java names next to an own class of the same name", () => {
           { number: "J205", headline: "Die Werkstatt unterstützt 'java.lang.Character' nicht als Typ." },
         ]);
       }
+    }
+  });
+});
+
+describe("methods called without an object", () => {
+  const diagnosticsInClass = (method: string, superClass = "") =>
+    compileAndRunJavaWithStdlib(
+      `class Baum${superClass} { ${method} } public class Main { public static void main(String[] a) { } }`,
+    ).diagnostics.map((d) => `${d.code} ${d.headline}`);
+
+  it("runs toString, equals and hashCode of the object itself", () => {
+    const res = compileAndRunJavaWithStdlib(`class Baum {
+  String beschreibung() { return toString() + equals(this) + equals(null) + (hashCode() == this.hashCode()); }
+}
+class Eiche extends Baum { public String toString() { return "Eiche "; } }
+public class Main { public static void main(String[] args) { System.out.println(new Eiche().beschreibung()); } }`);
+    expect(res.diagnostics).toEqual([]);
+    expect(res.stdout).toBe("Eiche truefalsetrue\n");
+  });
+
+  it("tells inherited Java methods from typos", () => {
+    expect(diagnosticsInClass("void f() { getClass(); }")).toEqual([
+      "J205 Die Werkstatt unterstützt die Java-Methode 'getClass' nicht.",
+    ]);
+    expect(diagnosticsInClass("void f() { subList(0, 1); }", " extends ArrayList<String>")).toEqual([
+      "J205 Die Werkstatt unterstützt die Java-Methode 'subList' nicht.",
+    ]);
+    expect(diagnosticsInClass("void f() { toString(5); }")).toEqual([expect.stringMatching(/^J201/)]);
+    expect(diagnosticsInClass("void f() { toStrin(); }")).toEqual([
+      "J202 Unbekanntes Symbol: Methode 'toStrin' wurde nicht gefunden.",
+    ]);
+    for (const name of ["toString", "getClass"]) {
+      expect(diagnosticsInClass(`static void f() { ${name}(); }`)).toEqual([
+        `J202 Unbekanntes Symbol: Instanzmethode in static-Kontext '${name}' wurde nicht gefunden.`,
+      ]);
     }
   });
 });

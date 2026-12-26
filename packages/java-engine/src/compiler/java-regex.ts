@@ -22,7 +22,8 @@ export class JavaRegexError extends Error {
 
 const MAX_PROGRAM_SIZE = 4_000;
 const MAX_GROUP_NESTING = 100;
-const MAX_MATCH_WORK = 20_000_000;
+/** Stops after about a fifth of a second; 200 000 characters may still take 40 steps each. */
+const MAX_MATCH_WORK = 8_000_000;
 
 type CodePointTest = (cp: number) => boolean;
 type Anchor = "start" | "end" | "end_before_newline" | "word_boundary" | "no_word_boundary";
@@ -677,10 +678,22 @@ function anchorHolds(anchor: Anchor, text: string, pos: number): boolean {
   }
 }
 
-/** Threads waiting at one text position, highest priority first. */
-interface ThreadList {
-  readonly pcs: number[];
-  readonly starts: number[];
+/** Threads waiting at one text position, highest priority first. Reused for every position. */
+class ThreadList {
+  readonly pcs: Int32Array;
+  readonly starts: Int32Array;
+  count = 0;
+
+  constructor(capacity: number) {
+    this.pcs = new Int32Array(capacity);
+    this.starts = new Int32Array(capacity);
+  }
+
+  push(pc: number, start: number): void {
+    this.pcs[this.count] = pc;
+    this.starts[this.count] = start;
+    this.count += 1;
+  }
 }
 
 class Matcher {
@@ -689,7 +702,9 @@ class Matcher {
   private readonly text: string;
   private readonly pattern: string;
   private readonly visitedAt: Int32Array;
-  private readonly pending: number[] = [];
+  private readonly pending: Int32Array;
+  private readonly here: ThreadList;
+  private readonly laterLists: readonly [ThreadList, ThreadList];
   private generation = 0;
   private work = 0;
 
@@ -698,7 +713,13 @@ class Matcher {
     this.startsAtWholeCharacters = regex.startsAtWholeCharacters;
     this.pattern = pattern;
     this.text = text;
-    this.visitedAt = new Int32Array(regex.program.length);
+    const size = regex.program.length;
+    this.visitedAt = new Int32Array(size);
+    // Every instruction is followed once per position and adds at most two others.
+    this.pending = new Int32Array(2 * size + 1);
+    this.here = new ThreadList(size);
+    // Threads arrive from one and from two positions before.
+    this.laterLists = [new ThreadList(2 * size), new ThreadList(2 * size)];
   }
 
   private spend(): void {
@@ -714,42 +735,44 @@ class Matcher {
   /** Follows jumps, branches and anchors from `pc` and queues the characters reached. */
   private addThread(list: ThreadList, pc: number, start: number, pos: number): void {
     const { program, pending, visitedAt, generation } = this;
-    pending.push(pc);
-    while (pending.length > 0) {
-      const at = pending.pop()!;
+    let waiting = 0;
+    pending[waiting++] = pc;
+    while (waiting > 0) {
+      const at = pending[--waiting]!;
       if (visitedAt[at] === generation) continue;
       visitedAt[at] = generation;
       this.spend();
       const instruction = program[at]!;
       switch (instruction.op) {
         case "jump":
-          pending.push(instruction.target);
+          pending[waiting++] = instruction.target;
           break;
         case "split":
-          pending.push(instruction.second, instruction.first);
+          pending[waiting++] = instruction.second;
+          pending[waiting++] = instruction.first;
           break;
         case "anchor":
-          if (anchorHolds(instruction.anchor, this.text, pos)) pending.push(at + 1);
+          if (anchorHolds(instruction.anchor, this.text, pos)) pending[waiting++] = at + 1;
           break;
         default:
-          list.pcs.push(at);
-          list.starts.push(start);
+          list.push(at, start);
       }
     }
   }
 
   /** Finds the leftmost match starting at or after `from`. */
   find(from: number): { readonly start: number; readonly end: number } | null {
-    const { program, text } = this;
+    const { program, text, here } = this;
     let match: { start: number; end: number } | null = null;
     // A character outside the Basic Multilingual Plane spans two positions, so threads
     // can continue at the next or at the one after next.
-    let current: ThreadList = { pcs: [], starts: [] };
-    let next: ThreadList = { pcs: [], starts: [] };
+    let [current, next] = this.laterLists;
+    current.count = 0;
+    next.count = 0;
     for (let pos = from; pos <= text.length; pos++) {
-      const here: ThreadList = { pcs: [], starts: [] };
+      here.count = 0;
       this.generation += 1;
-      for (let i = 0; i < current.pcs.length; i++) {
+      for (let i = 0; i < current.count; i++) {
         this.addThread(here, current.pcs[i]!, current.starts[i]!, pos);
       }
       // The search itself may begin inside a character, after an empty match just before.
@@ -758,12 +781,12 @@ class Matcher {
       if (match === null && canStart) {
         this.addThread(here, 0, pos, pos);
       }
-      current = next;
-      next = { pcs: [], starts: [] };
+      [current, next] = [next, current];
+      next.count = 0;
 
       const cp = pos < text.length ? text.codePointAt(pos)! : -1;
       const target = cp > 0xffff ? next : current;
-      for (let i = 0; i < here.pcs.length; i++) {
+      for (let i = 0; i < here.count; i++) {
         const start = here.starts[i]!;
         if (match !== null && start > match.start) break;
         const at = here.pcs[i]!;
@@ -773,11 +796,10 @@ class Matcher {
           break;
         }
         if (cp >= 0 && instruction.op === "char" && instruction.test(cp)) {
-          target.pcs.push(at + 1);
-          target.starts.push(start);
+          target.push(at + 1, start);
         }
       }
-      if (match !== null && current.pcs.length === 0 && next.pcs.length === 0) break;
+      if (match !== null && current.count === 0 && next.count === 0) break;
     }
     return match;
   }
