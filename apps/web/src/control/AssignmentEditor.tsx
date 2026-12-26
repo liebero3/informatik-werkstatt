@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import {
+  MAX_TASK_HINTS,
   OIDE_API_PREFIX,
   type AssignmentDetail,
   type AssignmentFileMode,
   type AssignmentStarterFile,
   type ModuleKind,
   type PedagogicalPreset,
+  type TaskHint,
 } from "@oide/contracts";
 import {
   buildAssignmentChanges,
@@ -14,12 +16,14 @@ import {
   describeDeletion,
   describeExamEnd,
   describeFileMode,
+  describeHints,
   describeLoadProblem,
   describeRequestProblem,
   describeStarterFiles,
   DISCARD_CHANGES_QUESTION,
   FILE_MODE_OPTIONS,
   isRequestTooLarge,
+  listUnlockOptions,
   rebaseAssignmentForm,
   validateAssignmentChanges,
   type AssignmentForm,
@@ -65,7 +69,7 @@ const NETWORK_PROBLEM: Problem = {
 };
 
 /**
- * Edits one assignment: title, instructions, starter files, due date, plus archive and delete.
+ * Edits one assignment: title, instructions, starter files, hints, due date, plus archive and delete.
  * What learners wrote is never changed from here; read-only files and hidden tests are.
  */
 export function AssignmentEditor({
@@ -148,6 +152,16 @@ export function AssignmentEditor({
         : {
             ...prev,
             files: prev.files.map((f, i) => (i === index ? { ...f, ...changes } : f)),
+          },
+    );
+
+  const updateHint = (index: number, changes: Partial<TaskHint>) =>
+    setForm((prev) =>
+      prev === null
+        ? prev
+        : {
+            ...prev,
+            hints: prev.hints.map((h, i) => (i === index ? { ...h, ...changes } : h)),
           },
     );
 
@@ -311,8 +325,8 @@ export function AssignmentEditor({
       <form class="oide-ctrl-editor" onSubmit={(e) => void handleSave(e)}>
         {detail.examLocked ? (
           <div role="note" class="oide-ctrl-banner oide-ctrl-banner--warning">
-            Lernende bearbeiten diese Klausur gerade. Titel, Auftrag, Modus und Startdateien
-            lassen sich erst wieder ändern, wenn der Abgabetermin vorbei ist oder du die Aufgabe
+            Lernende bearbeiten diese Klausur gerade. Titel, Auftrag, Hilfen, Modus und
+            Startdateien lassen sich erst wieder ändern, wenn der Abgabetermin vorbei ist oder du die Aufgabe
             archivierst.
           </div>
         ) : null}
@@ -458,6 +472,76 @@ export function AssignmentEditor({
               onClick={() => update({ files: [...form.files, { path: "", content: "" }] })}
             >
               Datei hinzufügen
+            </button>
+          </div>
+        </fieldset>
+
+        <fieldset class="oide-ctrl-editor-files">
+          <legend class="oide-ctrl-field-label">Gestufte Hilfen</legend>
+          <p class="oide-ctrl-subtitle">{describeHints(form)}</p>
+          {form.hints.map((hint, index) => (
+            <div key={index} class="oide-ctrl-editor-file">
+              <div class="oide-ctrl-row-nowrap">
+                <input
+                  type="text"
+                  class="oide-ctrl-input"
+                  aria-label={`Titel der Hilfe ${index + 1}`}
+                  placeholder={`Titel der Hilfe ${index + 1}, z. B. Denkanstoß`}
+                  maxLength={200}
+                  value={hint.title}
+                  onInput={(e) => updateHint(index, { title: e.currentTarget.value })}
+                />
+                <button
+                  type="button"
+                  class="oide-btn oide-ctrl-touch-btn"
+                  aria-label={`Hilfe ${index + 1} entfernen`}
+                  onClick={() =>
+                    update({ hints: form.hints.filter((_, i) => i !== index) })
+                  }
+                >
+                  Entfernen
+                </button>
+              </div>
+              <select
+                class="oide-select oide-ctrl-select"
+                aria-label={`Hilfe ${index + 1} freigeben`}
+                value={hint.unlockAfterFailedRuns ?? 0}
+                onChange={(e) =>
+                  updateHint(index, { unlockAfterFailedRuns: Number(e.currentTarget.value) })
+                }
+              >
+                {listUnlockOptions(hint.unlockAfterFailedRuns ?? 0).map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+              <textarea
+                class="oide-ctrl-textarea"
+                rows={3}
+                maxLength={20_000}
+                aria-label={`Text der Hilfe ${index + 1}`}
+                placeholder="Was hilft an dieser Stelle weiter?"
+                value={hint.body}
+                onInput={(e) => updateHint(index, { body: e.currentTarget.value })}
+              />
+            </div>
+          ))}
+          <div>
+            <button
+              type="button"
+              class="oide-btn oide-ctrl-touch-btn"
+              disabled={form.hints.length >= MAX_TASK_HINTS}
+              onClick={() =>
+                update({
+                  hints: [
+                    ...form.hints,
+                    { level: form.hints.length + 1, title: "", body: "" },
+                  ],
+                })
+              }
+            >
+              Hilfe hinzufügen
             </button>
           </div>
         </fieldset>

@@ -58,6 +58,7 @@ import {
   storedPathOf,
   type AssignmentFilesRow,
 } from "../courses/assignment-files.js";
+import { readWorkspaceHelp } from "../courses/assignment-hints.js";
 import { sha256Hex } from "../auth/session-service.js";
 
 const FROZEN_EXAM_STATES: ReadonlySet<string> = new Set([
@@ -616,6 +617,7 @@ export function loadWorkspaceDetail(
   dbManager: DatabaseManager,
   wsId: number,
   includeHiddenTests: boolean,
+  viewer: Principal,
 ): WorkspaceDetail | null {
   return dbManager.read((db) => {
     const ws = db
@@ -657,6 +659,7 @@ export function loadWorkspaceDetail(
     return {
       ...mapWorkspaceSummary(ws),
       ...(instructionsMarkdown !== undefined ? { instructionsMarkdown } : {}),
+      ...readWorkspaceHelp(db, wsId, viewer),
       files: fileRows.map(mapWorkspaceFile),
     };
   });
@@ -976,7 +979,7 @@ export function registerWorkspaceRoutes(
         { owner_id: userId, owner_school_id: principalSchoolId, course_id: courseId },
         principal,
       );
-      const detail = loadWorkspaceDetail(dbManager, wsId, includeHidden)!;
+      const detail = loadWorkspaceDetail(dbManager, wsId, includeHidden, principal)!;
       return reply.code(201).send(detail);
     },
   );
@@ -1036,7 +1039,7 @@ export function registerWorkspaceRoutes(
       }
 
       const includeHidden = canAccessHiddenFiles(dbManager, wsMeta, principal);
-      const detail = loadWorkspaceDetail(dbManager, wsId, includeHidden)!;
+      const detail = loadWorkspaceDetail(dbManager, wsId, includeHidden, principal)!;
       return reply.code(200).send(detail);
     },
   );
@@ -3576,7 +3579,7 @@ export function registerWorkspaceRoutes(
         broadcastBeamerOptOut(broker, wsId, txResult.courseId, true);
       }
 
-      const workspace = loadWorkspaceDetail(dbManager, wsId, allowHidden)!;
+      const workspace = loadWorkspaceDetail(dbManager, wsId, allowHidden, principal)!;
       return reply.code(200).send({
         workspace,
         restoredSnapshotId: String(snapId),

@@ -42,6 +42,26 @@ export function hasEditableProgram(
   );
 }
 
+const MODULES_WITHOUT_CHECK: ReadonlySet<ModuleKind> = new Set(["web", "struktogramm"]);
+
+/**
+ * Whether „Prüfen“ can recognise a wrong solution: the module has automatic checks and the
+ * assignment brings a test.
+ */
+export function canCheckSolution(
+  kind: ModuleKind,
+  files: readonly AssignmentStarterFile[],
+): boolean {
+  return (
+    !MODULES_WITHOUT_CHECK.has(kind) &&
+    files.some(
+      ({ path, content, mode }) =>
+        mode === "hidden" ||
+        (kind === "java" && isProgramFile(kind, path) && /@Test\b/.test(content)),
+    )
+  );
+}
+
 /**
  * Why learners would have nothing to work in, for teachers; `undefined` if they have. Without an
  * editable program they get the default file of the module, unless its name is taken. Hidden tests

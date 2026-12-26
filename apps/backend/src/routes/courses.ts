@@ -15,6 +15,7 @@ import {
   ModuleKindSchema,
   OIDE_API_PREFIX,
   PedagogicalPresetSchema,
+  TaskHintsSchema,
   UpdateAssignmentRequestSchema,
   WorkspaceDetailSchema,
   type AssignmentDetail,
@@ -44,6 +45,7 @@ import {
   readStarterFiles,
   restoreEditableFiles,
 } from "../courses/assignment-files.js";
+import { readAssignmentHints } from "../courses/assignment-hints.js";
 import {
   ASSIGNMENT_COLUMNS,
   AssignmentWriteError,
@@ -71,6 +73,7 @@ const CreateCourseAssignmentBodySchema = Type.Object(
     dueAt: Type.Optional(IsoUtcTimestampSchema),
     instructionsMarkdown: Type.Optional(Type.String({ maxLength: 100_000 })),
     starterFiles: Type.Optional(AssignmentStarterFilesSchema),
+    hints: Type.Optional(TaskHintsSchema),
   },
   { additionalProperties: false },
 );
@@ -216,6 +219,7 @@ function readAssignmentDetail(db: DatabaseSync, row: AssignmentRow): AssignmentD
     ...mapAssignmentSummary(row),
     visibility: row.visibility,
     starterFiles: [...readStarterFiles(row)],
+    hints: [...readAssignmentHints(row)],
     workspaceCount: countAssignmentWorkspaces(db, row.id),
     briefingCount: countAssignmentBriefings(db, row.id),
     examLocked: isExamLocked(db, row),
@@ -1129,7 +1133,12 @@ export function registerCourseRoutes(
       });
 
       if (existingWs !== undefined) {
-        const detail = loadWorkspaceDetail(dbManager, existingWs.id, includeHidden)!;
+        const detail = loadWorkspaceDetail(
+          dbManager,
+          existingWs.id,
+          includeHidden,
+          principal,
+        )!;
         const own = detail.files.filter((file) => file.readOnly !== true);
         if (own.some((file) => isProgramFile(assignment.kind, file.path))) {
           return reply.code(200).send(detail);
@@ -1140,7 +1149,7 @@ export function registerCourseRoutes(
         );
         return reply
           .code(200)
-          .send(loadWorkspaceDetail(dbManager, existingWs.id, includeHidden)!);
+          .send(loadWorkspaceDetail(dbManager, existingWs.id, includeHidden, principal)!);
       }
 
       if (
@@ -1207,7 +1216,7 @@ export function registerCourseRoutes(
         );
       }, "assignments:record-baseline");
 
-      const detail = loadWorkspaceDetail(dbManager, newWsId, includeHidden)!;
+      const detail = loadWorkspaceDetail(dbManager, newWsId, includeHidden, principal)!;
       return reply.code(201).send(detail);
     },
   );
