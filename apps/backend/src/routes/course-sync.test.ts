@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +7,8 @@ import { fileURLToPath } from "node:url";
 import {
   ALL_AGENT_SCOPES,
   MAX_COURSE_SYNC_BODY_BYTES,
+  MAX_COURSE_SYNC_FILE_BYTES,
+  MAX_COURSE_SYNC_TASK_FILES,
   type ApiError,
   type AssignmentDetail,
   type AssignmentSummary,
@@ -26,7 +28,7 @@ import {
   type LtiPlatformRow,
 } from "../docks/lti-shared.js";
 
-const CLI = fileURLToPath(new URL("../../../../packages/cli/dist/bin.js", import.meta.url));
+const ROOT = fileURLToPath(new URL("../../../../", import.meta.url));
 
 interface Account {
   readonly userId: number;
@@ -39,12 +41,14 @@ const VISIBLE_TEST =
 const HIDDEN_TEST =
   "class Zebrafink { @Test void leer() { Assertions.assertEquals(0, new Schlange().laenge()); } }";
 
+type DirectoryTask = Omit<CourseSyncTask, "position"> & { readonly position?: number };
+
 function syncTask(
   slug: string,
   overrides: Partial<Omit<CourseSyncTask, "manifest">> & {
     readonly manifest?: Partial<CourseSyncTask["manifest"]>;
   } = {},
-): CourseSyncTask {
+): DirectoryTask {
   const { manifest, ...rest } = overrides;
   return {
     blockId: "block-1",
@@ -167,12 +171,12 @@ describe("Filling a course from files (`oide sync`, #181)", () => {
   };
 
   const request = (
-    tasks: readonly CourseSyncTask[],
+    tasks: readonly DirectoryTask[],
     extra: Partial<CourseSyncRequest> = {},
   ): CourseSyncRequest => ({
     courseSlug: "2026-27/q1-inf",
     course: { title: "Q1 Informatik", schoolYear: "2026/27", gradeBand: "sek2" },
-    tasks: [...tasks],
+    tasks: tasks.map((task, index) => ({ position: index + 1, ...task })),
     dryRun: false,
     ...extra,
   });
@@ -318,11 +322,14 @@ ${names.map((name) => `      - path: ${name}\n`).join("")}`,
     };
 
     const cli = (token: string, ...args: readonly string[]) =>
+      run(token, ["sync", "--dir", path.join(dir, "kurs"), ...args]);
+
+    const run = (token: string, args: readonly string[]) =>
       new Promise<{ code: number; output: string }>((resolve) => {
         execFile(
           process.execPath,
-          [CLI, "sync", "--dir", path.join(dir, "kurs"), "--api", url, ...args],
-          { env: { ...process.env, OIDE_AGENT_TOKEN: token } },
+          [path.join(ROOT, "packages/cli/dist/bin.js"), ...args],
+          { cwd: ROOT, env: { ...process.env, OIDE_API_URL: url, OIDE_AGENT_TOKEN: token } },
           (err, stdout, stderr) => {
             const output = `${stdout}${stderr}`;
             expect(output).not.toContain(token);
@@ -452,6 +459,84 @@ ${names.map((name) => `      - path: ${name}\n`).join("")}`,
       expect(forced.output).toContain("ersetzt Änderungen aus dem Cockpit: Titel");
     });
 
+    it("does what the README says", async () => {
+      const readme = readFileSync(path.join(ROOT, "README.md"), "utf8");
+      const section = readme.slice(readme.indexOf("#### Filling a course from files"));
+      const blocks = (language: string) =>
+        [...section.matchAll(new RegExp(`\`\`\`${language}\\n([\\s\\S]*?)\`\`\``, "g"))].map(
+          (match) => match[1]!.replaceAll("<course-slug>", "lti/inf_q1.2"),
+        );
+      const course = addCourse("lti/inf_q1.2");
+      const teacher = addUser("lehrkraft", "teacher");
+      const staff = addUser("lti.lehrkraft", "student");
+      enroll(course, teacher, "teacher");
+      enroll(course, staff, "teacher");
+
+      const [forTeachers, forCourseRole] = blocks("json").map(
+        (json) => JSON.parse(json) as Record<string, unknown>,
+      );
+      const create = async (account: Account, payload: Record<string, unknown>) => {
+        const res = await call(account, "POST", "/cockpit/agent-keys", payload);
+        expect(res.statusCode, res.body).toBe(201);
+        return (res.json() as { token: string }).token;
+      };
+      const token = await create(teacher, forTeachers!);
+      const courseToken = await create(staff, forCourseRole!);
+
+      const commands = blocks("bash")
+        .join("\n")
+        .split("\n")
+        .filter((line) => line.startsWith("node "));
+      expect(commands.length).toBeGreaterThanOrEqual(4);
+      const outputs: string[] = [];
+      for (const command of commands) {
+        const [, script, ...args] = command.split(/\s+/);
+        expect(script).toBe("packages/cli/dist/bin.js");
+        const { code, output } = await run(args.includes("--course") ? courseToken : token, args);
+        expect(code, `${command}\n${output}`).toBe(0);
+        outputs.push(output);
+      }
+      expect(outputs[0]).toContain("Es wurde nichts geändert");
+      expect(outputs[1]).toContain("ist neu angelegt");
+      expect(section).toContain(
+        `${MAX_COURSE_SYNC_BODY_BYTES / 1024 / 1024} MiB per sync, ${MAX_COURSE_SYNC_FILE_BYTES / 1024 / 1024} MiB and UTF-8 text per file, ${MAX_COURSE_SYNC_TASK_FILES} files per task`,
+      );
+    });
+
+    it("leaves out tasks of an exam on request and syncs the rest", async () => {
+      const teacher = addUser("lehrkraft", "teacher");
+      const token = await createKey(teacher);
+      putTask("schlange", "Warteschlange");
+      putTask("stapel", "Stapel");
+      putCourse(["schlange", "stapel"]);
+      expect((await cli(token)).code).toBe(0);
+      const { id } = await detail(teacher, "q1-lds/schlange");
+      backend.dbManager.writeTx((db) => {
+        db.prepare(
+          `INSERT INTO exams (school_id, course_id, assignment_id, title, kind, state, duration_minutes)
+           SELECT school_id, course_id, id, 'Klausur', 'java', 'preparing', 90 FROM assignments WHERE id = ?`,
+        ).run(Number(id));
+      });
+      put("schlange/auftrag.md", "Neu");
+      put("stapel/auftrag.md", "Neu");
+      const before = dump();
+      const refused = await cli(token);
+      expect(refused.code).toBe(1);
+      expect(refused.output).toContain("q1-lds/schlange: Diese Aufgabe gehört zu einer Prüfung.");
+      expect(refused.output).toContain("--skip q1-lds/schlange");
+      expect(dump()).toEqual(before);
+
+      const result = await cli(token, "--skip", "q1-lds/schlange", "--archive-missing");
+      expect(result.code, result.output).toBe(0);
+      expect(result.output).toContain("Ausgelassen: q1-lds/schlange");
+      expect(result.output).toContain("~ q1-lds/stapel „Stapel“: geändert: Auftrag");
+      expect(result.output).not.toContain("Reihenfolge");
+      expect(await detail(teacher, "q1-lds/schlange")).toMatchObject({
+        instructionsMarkdown: "# Warteschlange\n",
+        visibility: "visible",
+      });
+    });
+
     it("explains a wrong token without repeating it", async () => {
       putTask("schlange", "Warteschlange");
       putCourse(["schlange"]);
@@ -537,6 +622,28 @@ ${names.map((name) => `      - path: ${name}\n`).join("")}`,
           expect.objectContaining({ slug: "2026-27/q1-inf", role: "teacher", schoolYear: "2026/27" }),
         ]),
       );
+    });
+
+    it("does not tell a key for some courses which other courses exist", async () => {
+      addCourse("2026-27/kollegin");
+      const own = addCourse("lti/inf");
+      const staff = addUser("lti.lehrkraft", "student");
+      const teacher = addUser("lehrkraft", "teacher");
+      for (const account of [staff, teacher]) {
+        enroll(own, account, "teacher");
+        for (const allowed of ["lti/inf", String(own)]) {
+          const token = await createKey(account, { allowedCourses: [allowed] });
+          for (const extra of [{}, { course: undefined }, { dryRun: true }]) {
+            const answers = [];
+            for (const courseSlug of ["2026-27/kollegin", "2026-27/gibt-es-nicht"]) {
+              const res = await sync(token, request([syncTask("a/b")], { ...extra, courseSlug } as Partial<CourseSyncRequest>));
+              answers.push([res.statusCode, res.body]);
+            }
+            expect(answers[0]![0]).toBe(403);
+            expect(answers[0]).toEqual(answers[1]);
+          }
+        }
+      }
     });
 
     it("never touches foreign courses or other schools", async () => {
@@ -1048,17 +1155,200 @@ ${names.map((name) => `      - path: ${name}\n`).join("")}`,
       expect(dump()).toEqual(before);
     });
 
-    it("write exams the agent key learns nothing about", async () => {
-      const { id } = await detail(teacher, slug);
-      backend.dbManager.writeTx((db) => {
-        db.prepare(
-          `INSERT INTO exams (school_id, course_id, assignment_id, title, kind, state, duration_minutes)
-           SELECT school_id, course_id, id, 'Klausur', 'java', 'preparing', 90 FROM assignments WHERE id = ?`,
-        ).run(Number(id));
+    it("do not hold up a running course assignment that stays the same, or one that is left out", async () => {
+      const exam = syncTask("q1/klausur", {
+        manifest: { pedagogy: { layer: "exam", preset: "exam" } },
       });
-      const result = await synced(token, request([], { archiveMissing: true }));
+      await synced(token, request([exam, syncTask(slug)]));
+      const { id } = await patch(teacher, await detail(teacher, "q1/klausur"), {
+        visibility: "visible",
+      });
+      await open(learner, id);
+      const changed = syncTask(slug, { manifest: { title: "Neu" } });
+      expect((await synced(token, request([exam, changed]))).tasks.map((t) => t.action)).toEqual([
+        "unchanged",
+        "updated",
+      ]);
+      const result = await synced(
+        token,
+        request([syncTask(slug)], { skip: ["q1/klausur"], archiveMissing: true }),
+      );
       expect(result.missing).toEqual([]);
-      expect((await detail(teacher, slug)).visibility).toBe("visible");
+      expect((await detail(teacher, "q1/klausur")).visibility).toBe("visible");
+    });
+  });
+
+  // Exams of the exam panel (table `exams`) do not exist for agent keys until they are archived.
+  describe("assignments of an exam", { timeout: 60_000 }, () => {
+    const STATES = ["none", "preparing", "running", "collecting", "closed", "archived"] as const;
+    const LINKS = ["assignment", "attempt"] as const;
+    const CASES = ["new", "unchanged", "changed", "edited in the cockpit", "missing"] as const;
+    const OPTIONS: ReadonlyArray<Partial<CourseSyncRequest>> = [
+      {},
+      { dryRun: true },
+      { overwrite: true },
+      { archiveMissing: true },
+      { dryRun: true, overwrite: true, archiveMissing: true },
+    ];
+    const slug = "q1/klausur";
+    let teacher: Account;
+    let learner: Account;
+    let token: string;
+
+    beforeEach(async () => {
+      teacher = addUser("lehrkraft", "teacher");
+      learner = addUser("anna", "student");
+      token = await createKey(teacher);
+    });
+
+    const addExam = (
+      assignmentId: number,
+      state: (typeof STATES)[number],
+      link: (typeof LINKS)[number],
+    ) =>
+      backend.dbManager.writeTx((db) => {
+        if (state === "none") {
+          return;
+        }
+        const exam = Number(
+          db
+            .prepare(
+              `INSERT INTO exams (school_id, course_id, assignment_id, title, kind, state, duration_minutes)
+               SELECT school_id, course_id, ?, 'Klausur', 'java', ?, 90 FROM assignments WHERE id = ?`,
+            )
+            .run(link === "assignment" ? assignmentId : null, state, assignmentId).lastInsertRowid,
+        );
+        if (link === "attempt") {
+          const attempt = Number(
+            db
+              .prepare("INSERT INTO exam_attempts (exam_id, user_id, state) VALUES (?, ?, 'writing')")
+              .run(exam, learner.userId).lastInsertRowid,
+          );
+          db.prepare(
+            `INSERT INTO workspaces (owner_id, course_id, assignment_id, exam_attempt_id, kind, name)
+             SELECT ?, course_id, id, ?, 'java', 'Klausur' FROM assignments WHERE id = ?`,
+          ).run(learner.userId, attempt, assignmentId);
+        }
+      });
+
+    const stored = (course: string) =>
+      backend.dbManager.read((db) =>
+        db
+          .prepare(
+            `SELECT a.slug, a.title, a.visibility, a.position, a.config_json, a.updated_at
+               FROM assignments a JOIN courses c ON c.id = a.course_id
+              WHERE c.slug = ? ORDER BY a.id`,
+          )
+          .all(course),
+      );
+
+    it.each(STATES.flatMap((state) => LINKS.map((link) => [state, link] as const)))(
+      "with an exam that is %s, linked by %s",
+      async (state, link) => {
+        const isHidden = state !== "none" && state !== "archived";
+        const refusals = new Set<string>();
+        for (const [c, scenario] of CASES.entries()) {
+          for (const [o, options] of OPTIONS.entries()) {
+            const label = `${scenario} ${JSON.stringify(options)}`;
+            const course = `2026-27/kurs-${c}-${o}`;
+            const extra = { courseSlug: course, ...options };
+            const first = syncTask("q1/erste");
+            const task = syncTask(slug);
+            await synced(token, request([first, task], { courseSlug: course }));
+            const before = await detail(teacher, slug, course);
+            if (scenario === "edited in the cockpit") {
+              await patch(teacher, before, { title: "Geheimer Titel" });
+            }
+            addExam(Number(before.id), state, link);
+            const rows = stored(course);
+
+            // The other task changes as well, which shows whether anything was written.
+            const other = syncTask("q1/erste", { manifest: { title: "Neu" } });
+            const directory = {
+              new: request([other, syncTask("q1/neu")], { ...extra, skip: [slug] }),
+              unchanged: request([other, task], extra),
+              changed: request([other, syncTask(slug, { instructionsMarkdown: "Neu" })], extra),
+              "edited in the cockpit": request([other, task], extra),
+              missing: request([other], extra),
+            }[scenario];
+            const res = await sync(token, directory);
+            const isListed = scenario !== "new" && scenario !== "missing";
+            const isConflict =
+              scenario === "edited in the cockpit" && options.overwrite !== true && !isHidden;
+
+            if (isListed && isHidden) {
+              expect(res.statusCode, label).toBe(409);
+              refusals.add(res.body);
+              expect(stored(course), label).toEqual(rows);
+              continue;
+            }
+            if (isConflict) {
+              expect(res.statusCode, label).toBe(409);
+              expect(problemsOf(res).map((p) => p.code)).toEqual(["assignment_changed_in_cockpit"]);
+              expect(stored(course), label).toEqual(rows);
+              continue;
+            }
+            expect(res.statusCode, `${label}: ${res.body}`).toBe(200);
+            const result = res.json() as CourseSyncResponse;
+            expect(result.tasks.map((t) => t.action), label).toEqual(
+              {
+                new: ["updated", "created"],
+                unchanged: ["updated", "unchanged"],
+                changed: ["updated", "updated"],
+                "edited in the cockpit": ["updated", "updated"],
+                missing: ["updated"],
+              }[scenario],
+            );
+            expect(result.missing.map((m) => [m.slug, m.action]), label).toEqual(
+              scenario === "missing" && !isHidden
+                ? [[slug, options.archiveMissing === true ? "archived" : "kept"]]
+                : [],
+            );
+            if (isHidden) {
+              expect(res.body, label).not.toContain(slug);
+              expect(stored(course)[1], label).toEqual(rows[1]);
+            }
+            if (options.dryRun === true) {
+              expect(stored(course), label).toEqual(rows);
+            }
+          }
+        }
+
+        // One answer for everything, so it tells neither the state nor what was changed.
+        expect([...refusals]).toEqual(
+          isHidden
+            ? [
+                JSON.stringify({
+                  code: "course_sync_rejected",
+                  message: "Der Abgleich wurde abgelehnt. Es wurde nichts geändert.",
+                  details: {
+                    problems: [
+                      {
+                        slug,
+                        code: "assignment_in_exam",
+                        message:
+                          "Diese Aufgabe gehört zu einer Prüfung. Sie lässt sich erst wieder abgleichen, wenn du die Prüfung archiviert hast.",
+                      },
+                    ],
+                  },
+                }),
+              ]
+            : [],
+        );
+      },
+    );
+
+    it("keep their place while they are left out", async () => {
+      const [a, b, c] = ["q1/a", "q1/b", "q1/c"].map((name) => syncTask(name));
+      await synced(token, request([a!, b!, c!]));
+      const id = Number((await detail(teacher, "q1/b")).id);
+      addExam(id, "closed", "assignment");
+      const result = await synced(
+        token,
+        request([a!, { ...c!, position: 3 }], { skip: ["q1/b"] }),
+      );
+      expect(result.orderChanged).toBe(false);
+      expect((await listAssignments(teacher)).map((x) => x.slug)).toEqual(["q1/a", "q1/b", "q1/c"]);
     });
   });
 });

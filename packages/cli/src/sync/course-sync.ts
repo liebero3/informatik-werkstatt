@@ -97,6 +97,8 @@ export interface ExecuteCourseSyncOptions {
   readonly apiUrl?: string;
   readonly agentToken?: string;
   readonly dryRun?: boolean;
+  /** Slugs of tasks that are left out. */
+  readonly skip?: readonly string[];
   readonly overwrite?: boolean;
   readonly archiveMissing?: boolean;
 }
@@ -104,7 +106,9 @@ export interface ExecuteCourseSyncOptions {
 export interface ExecuteCourseSyncResult {
   readonly ok: boolean;
   readonly dryRun: boolean;
+  /** Without the tasks that were left out. */
   readonly plan?: CourseSyncPlan;
+  readonly skipped?: readonly string[];
   readonly remoteStatus?: number;
   readonly syncedTaskCount: number;
   readonly diagnostics: readonly VerifyDiagnostic[];
@@ -673,6 +677,7 @@ export function planCourseSync(courseDir: string): CourseSyncPlanResult {
         ...planned.plan,
       });
       tasks.push({
+        position: tasks.length + 1,
         manifest: toSyncManifest(task),
         blockId: block.slug,
         ...continueFrom,
@@ -759,9 +764,9 @@ export async function executeCourseSync(
   fetchImpl: FetchLike = defaultFetch,
 ): Promise<ExecuteCourseSyncResult> {
   const dryRun = options.dryRun === true;
-  const { plan, tasks, diagnostics } = planCourseSync(options.courseDir);
+  const { plan: fullPlan, tasks: allTasks, diagnostics } = planCourseSync(options.courseDir);
 
-  if (plan === undefined || tasks === undefined) {
+  if (fullPlan === undefined || allTasks === undefined) {
     return {
       ok: false,
       dryRun,
@@ -771,6 +776,13 @@ export async function executeCourseSync(
       errorMessage: diagnostics[0]?.message ?? "Der Kurs lässt sich nicht lesen.",
     };
   }
+
+  const skipped = [...new Set(options.skip ?? [])];
+  const plan: CourseSyncPlan = {
+    ...fullPlan,
+    tasks: fullPlan.tasks.filter(({ taskSlug }) => !skipped.includes(taskSlug)),
+  };
+  const tasks = allTasks.filter(({ manifest }) => !skipped.includes(manifest.slug));
 
   const fail = (
     errorCode: string,
@@ -787,6 +799,15 @@ export async function executeCourseSync(
     ...extra,
   });
 
+  // A misspelled slug would sync the very task that was meant to be left out.
+  const unknown = skipped.filter((slug) => !fullPlan.tasks.some((task) => task.taskSlug === slug));
+  if (unknown.length > 0) {
+    return fail(
+      "UNKNOWN_SKIPPED_TASK",
+      `Im Verzeichnis gibt es keine Aufgabe „${unknown.join("“, „")}“. Prüfe die Angabe bei --skip.`,
+    );
+  }
+
   const courseSlug = options.courseSlug?.trim();
   const request: CourseSyncRequest = {
     courseSlug: courseSlug ?? plan.courseSlug,
@@ -799,7 +820,8 @@ export async function executeCourseSync(
           },
         }
       : {}),
-    tasks: [...tasks],
+    tasks,
+    ...(skipped.length > 0 ? { skip: skipped } : {}),
     dryRun,
     ...(options.overwrite === true ? { overwrite: true } : {}),
     ...(options.archiveMissing === true ? { archiveMissing: true } : {}),
@@ -823,7 +845,7 @@ export async function executeCourseSync(
   const agentToken = options.agentToken?.trim();
   if (!rawApiUrl || !agentToken) {
     return dryRun
-      ? { ok: true, dryRun, plan, syncedTaskCount: plan.tasks.length, diagnostics }
+      ? { ok: true, dryRun, plan, skipped, syncedTaskCount: plan.tasks.length, diagnostics }
       : fail(
           "MISSING_CREDENTIALS",
           "Es fehlt die Adresse der Werkstatt (--api) oder der Zugangsschlüssel (--token oder OIDE_AGENT_TOKEN).",
@@ -870,6 +892,7 @@ export async function executeCourseSync(
       ok: true,
       dryRun,
       plan,
+      skipped,
       remoteStatus: res.status,
       syncedTaskCount: remote.tasks.length,
       diagnostics,

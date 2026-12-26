@@ -41,6 +41,8 @@ export const CourseSyncManifestSchema = Type.Object({
 export type CourseSyncManifest = Static<typeof CourseSyncManifestSchema>;
 
 export const CourseSyncTaskSchema = Type.Object({
+  /** Place in the directory, from 1 on. Tasks that are left out keep theirs. */
+  position: Type.Integer({ minimum: 1, maximum: 10_000 }),
   manifest: CourseSyncManifestSchema,
   blockId: SingleSegmentSlugSchema,
   continueFromSlug: Type.Optional(CanonicalSlugSchema),
@@ -72,6 +74,11 @@ export const CourseSyncRequestSchema = Type.Object({
     }),
   ),
   tasks: Type.Array(CourseSyncTaskSchema, { maxItems: 200 }),
+  /**
+   * Tasks of the directory that are left out: neither changed nor reported as missing, and the
+   * answer does not mention them.
+   */
+  skip: Type.Optional(Type.Array(CanonicalSlugSchema, { maxItems: 200 })),
   /** Required, so a misspelled name can never turn a trial run into a real one. */
   dryRun: Type.Boolean(),
   /** Replace what was changed in the cockpit since the last sync. */
@@ -149,6 +156,9 @@ export const CourseSyncErrorDetailsSchema = Type.Object({
 
 /** `problems[].code` of an assignment that was changed in the cockpit; `overwrite` replaces it. */
 export const COURSE_SYNC_CONFLICT_CODE = "assignment_changed_in_cockpit";
+
+/** `problems[].code` of an assignment with an exam that is not archived; `skip` leaves it out. */
+export const COURSE_SYNC_EXAM_CODE = "assignment_in_exam";
 
 /** Tests and exams are created as a draft, so learners do not see them ahead of time. */
 export function isExamTask(

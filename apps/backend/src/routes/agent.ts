@@ -37,7 +37,7 @@ import {
   decodeSubmissionId,
   encodeSubmissionId,
 } from "../agent/submission-token.js";
-import { isCourseStaffRole } from "../courses/assignment-access.js";
+import { hasUnarchivedExam, isCourseStaffRole } from "../courses/assignment-access.js";
 import { announceWorkspaceFileChanges } from "../courses/assignment-files.js";
 import { CourseSyncError, syncCourse } from "../courses/course-sync.js";
 import type { RealtimeBroker } from "../realtime/broker.js";
@@ -210,11 +210,9 @@ function resolveAccessibleAssignment(
     const row = db
       .prepare(
         `SELECT a.id, a.school_id, a.course_id, a.slug, a.title, a.kind,
-                c.slug AS course_slug,
-                e.id AS exam_id, e.state AS exam_state
+                c.slug AS course_slug
            FROM assignments a
            JOIN courses c ON c.id = a.course_id
-           LEFT JOIN exams e ON e.assignment_id = a.id
           WHERE a.id = ?`,
       )
       .get(assignmentId) as
@@ -226,8 +224,6 @@ function resolveAccessibleAssignment(
           title: string;
           kind: ModuleKind;
           course_slug: string;
-          exam_id: number | null;
-          exam_state: string | null;
         }
       | undefined;
 
@@ -236,23 +232,7 @@ function resolveAccessibleAssignment(
     }
 
     // Hard Exam Firewall: active/unarchived exams NEVER exist for agent scopes.
-    if (row.exam_id !== null && row.exam_state !== "archived") {
-      return { ok: false, status: 404, code: "not_found", message: "Not found" };
-    }
-
-    // Also block if any workspace in this assignment belongs to an unarchived exam.
-    const hasActiveExamWorkspace = db
-      .prepare(
-        `SELECT 1 AS active
-           FROM workspaces w
-           JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
-           JOIN exams ex ON ex.id = ea.exam_id
-          WHERE w.assignment_id = ?
-            AND ex.state != 'archived'
-          LIMIT 1`,
-      )
-      .get(assignmentId) as { active: number } | undefined;
-    if (hasActiveExamWorkspace !== undefined) {
+    if (hasUnarchivedExam(db, row.id)) {
       return { ok: false, status: 404, code: "not_found", message: "Not found" };
     }
 

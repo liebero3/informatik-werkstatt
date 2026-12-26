@@ -578,6 +578,29 @@ describe("@oide/cli Course-as-Code sync", () => {
     expect(formatSyncReport(result)[0]).toContain("Es wurde nichts geändert");
   });
 
+  it("leaves out tasks on request, but not if the slug is misspelled", async () => {
+    const requests: CourseSyncRequest[] = [];
+    const fetchImpl: FetchLike = async (_url, init) => {
+      requests.push(JSON.parse(init!.body!) as CourseSyncRequest);
+      return answer(200, remoteResult());
+    };
+    const courseDir = createValidCourseFixture();
+    const first = "q1-lds/b1-einstieg";
+    const typo = await executeCourseSync({ courseDir, ...REMOTE, skip: [`${first}x`] }, fetchImpl);
+    expect(typo.errorCode).toBe("UNKNOWN_SKIPPED_TASK");
+    expect(requests).toEqual([]);
+
+    const result = await executeCourseSync(
+      { courseDir, ...REMOTE, skip: [first, first] },
+      fetchImpl,
+    );
+    expect(requests[0]!.skip).toEqual([first]);
+    expect(requests[0]!.tasks.map((t) => [t.position, t.manifest.slug])).toEqual([
+      [2, "q1-lds/b1-zaehlen"],
+    ]);
+    expect(formatSyncReport(result)).toContain(`Ausgelassen: ${first}`);
+  });
+
   it("does not take any 200 for success", async () => {
     const courseDir = createValidCourseFixture();
     for (const body of ["<html>Login</html>", { ok: true }, remoteResult()]) {

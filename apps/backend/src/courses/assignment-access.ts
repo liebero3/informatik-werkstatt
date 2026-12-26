@@ -82,17 +82,18 @@ export function assignmentNotAvailableError(visibility: AssignmentVisibility): A
   };
 }
 
-/**
- * True while an exam of this assignment is running or being collected. Only the state of the exam
- * counts: attempts nobody handed in stay 'writing' after the exam is closed.
- */
-export function hasRunningExam(db: DatabaseSync, assignmentId: number): boolean {
+/** An exam belongs to an assignment directly or through the workspace of an attempt. */
+function hasExamWhere(
+  db: DatabaseSync,
+  assignmentId: number,
+  state: "IN ('running', 'collecting')" | "<> 'archived'",
+): boolean {
   return (
     db
       .prepare(
         `SELECT 1 AS ok
            FROM exams e
-          WHERE e.state IN ('running', 'collecting')
+          WHERE e.state ${state}
             AND (e.assignment_id = ?
                  OR e.id IN (SELECT ea.exam_id
                                FROM workspaces w
@@ -102,6 +103,22 @@ export function hasRunningExam(db: DatabaseSync, assignmentId: number): boolean 
       )
       .get(assignmentId, assignmentId) !== undefined
   );
+}
+
+/**
+ * True while an exam of this assignment is running or being collected. Only the state of the exam
+ * counts: attempts nobody handed in stay 'writing' after the exam is closed.
+ */
+export function hasRunningExam(db: DatabaseSync, assignmentId: number): boolean {
+  return hasExamWhere(db, assignmentId, "IN ('running', 'collecting')");
+}
+
+/**
+ * Exam firewall for agent keys: until its exam is archived, an assignment does not exist for them.
+ * Every route that lets a key read or change an assignment has to ask this first.
+ */
+export function hasUnarchivedExam(db: DatabaseSync, assignmentId: number): boolean {
+  return hasExamWhere(db, assignmentId, "<> 'archived'");
 }
 
 /** True while the user is writing an exam that has not been closed yet. */

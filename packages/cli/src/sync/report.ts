@@ -1,5 +1,6 @@
 import {
   COURSE_SYNC_CONFLICT_CODE,
+  COURSE_SYNC_EXAM_CODE,
   COURSE_SYNC_FIELD_LABELS_DE,
   type CourseSyncField,
   type CourseSyncResponse,
@@ -115,6 +116,12 @@ function describePlan(plan: CourseSyncPlan): string[] {
 
 function describeFailure(result: ExecuteCourseSyncResult): string[] {
   const { problems = [], diagnostics } = result;
+  // Exams end at some point; until then the rest of the course can still be synced.
+  const skippable = problems.filter(
+    ({ slug, code }) =>
+      (code === COURSE_SYNC_EXAM_CODE || code === "assignment_exam_running") &&
+      result.plan?.tasks.some((task) => task.taskSlug === slug) === true,
+  );
   return [
     `[oide sync] Fehlgeschlagen: ${result.errorMessage ?? "Unbekannter Fehler"}`,
     ...(result.errorCode === "SYNC_PLAN_FAILED"
@@ -128,17 +135,24 @@ function describeFailure(result: ExecuteCourseSyncResult): string[] {
           "Übernimm die Änderungen aus dem Cockpit in deine Dateien. Oder ersetze sie mit --overwrite durch den Stand der Dateien.",
         ]
       : []),
+    ...(skippable.length > 0
+      ? [
+          `Aufgaben einer Prüfung kannst du auslassen. Sie bleiben, wie sie sind, und alle anderen werden abgeglichen: ${skippable.map(({ slug }) => `--skip ${slug}`).join(" ")}`,
+        ]
+      : []),
   ];
 }
 
 /** The result of `oide sync` for teachers, line by line. */
 export function formatSyncReport(result: ExecuteCourseSyncResult): readonly string[] {
-  const { plan, remote } = result;
+  const { plan, remote, skipped = [] } = result;
+  const left = skipped.length > 0 ? [`Ausgelassen: ${skipped.join(", ")}`] : [];
   const lines = !result.ok || plan === undefined
     ? describeFailure(result)
     : remote === undefined
       ? [
           `[oide sync] Nur auf diesem Rechner geprüft, ohne Fehler: ${plan.courseSlug} (${plan.tasks.length} Aufgaben). Mit --api und --token zeigt der Probelauf auch, was sich im Kurs ändern würde.`,
+          ...left,
           ...describePlan(plan),
         ]
       : [
@@ -146,6 +160,7 @@ export function formatSyncReport(result: ExecuteCourseSyncResult): readonly stri
             ? `[oide sync] Probelauf für ${remote.courseSlug}. Es wurde nichts geändert.`
             : `[oide sync] Abgleich abgeschlossen: ${remote.courseSlug}`,
           ...describeRemote(remote),
+          ...left,
           ...describePlan(plan),
         ];
   // Names and titles come from files and from the server; they must not control the terminal.

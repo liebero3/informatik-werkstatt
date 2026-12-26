@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import {
   CanonicalSlugSchema,
   COURSE_SYNC_CONFLICT_CODE,
+  COURSE_SYNC_EXAM_CODE,
   COURSE_SYNC_FIELD_LABELS_DE,
   isExamTask,
   mapTaskFilesToAssignment,
@@ -16,7 +17,7 @@ import {
 import type { AgentKeyContext } from "../agent/agent-auth.js";
 import { sha256Hex } from "../auth/session-service.js";
 import type { DatabaseManager } from "../db/database-manager.js";
-import { canManageCourse, isCourseStaffRole } from "./assignment-access.js";
+import { canManageCourse, hasUnarchivedExam, isCourseStaffRole } from "./assignment-access.js";
 import {
   parseAssignmentConfig,
   readStarterFiles,
@@ -263,8 +264,9 @@ function syncCourseRow(run: SyncRun): {
       .get(actor.schoolId, slug) as unknown as CourseRow | undefined;
   const existing = find();
 
+  // First, so a key for some courses does not learn which other ones exist.
+  assertCourseAllowed(actor, existing === undefined ? [slug] : [slug, String(existing.id)]);
   if (existing === undefined) {
-    assertCourseAllowed(actor, [slug]);
     const mayCreate = COURSE_CREATOR_ROLES.includes(actor.ownerSchoolRole);
     if (wanted === undefined || !mayCreate) {
       throw new CourseSyncError(
@@ -300,7 +302,6 @@ function syncCourseRow(run: SyncRun): {
       `Du darfst die Aufgaben des Kurses „${slug}“ nicht bearbeiten.`,
     );
   }
-  assertCourseAllowed(actor, [slug, String(existing.id)]);
   if (
     wanted === undefined ||
     (existing.title === wanted.title &&
@@ -390,9 +391,20 @@ function runSync(run: SyncRun): CourseSyncResult {
   const missing: CourseSyncResponse["missing"] = [];
   let orderChanged = false;
 
-  const writeTask = (task: CourseSyncTask, position: number): void => {
+  const writeTask = (task: CourseSyncTask): void => {
     const { slug } = task.manifest;
     const existing = findAssignmentBySlug(db, course.id, slug);
+    // Before anything else is said about the assignment, and the same whatever the exam does.
+    if (existing !== undefined && hasUnarchivedExam(db, existing.id)) {
+      throw new CourseSyncError(409, COURSE_SYNC_EXAM_CODE, "", [
+        {
+          slug,
+          code: COURSE_SYNC_EXAM_CODE,
+          message:
+            "Diese Aufgabe gehört zu einer Prüfung. Sie lässt sich erst wieder abgleichen, wenn du die Prüfung archiviert hast.",
+        },
+      ]);
+    }
     const synced = existing !== undefined ? readSyncedHashes(existing) : undefined;
     const wanted = valuesOfTask(task, synced);
     let row: AssignmentRow;
@@ -433,7 +445,7 @@ function runSync(run: SyncRun): CourseSyncResult {
     rememberSyncedValues(db, row, wanted);
     const moved = db
       .prepare("UPDATE assignments SET position = ? WHERE id = ? AND position <> ?")
-      .run(position, row.id, position);
+      .run(task.position, row.id, task.position);
     orderChanged ||= existing !== undefined && Number(moved.changes) > 0;
     tasks.push({
       slug,
@@ -444,25 +456,26 @@ function runSync(run: SyncRun): CourseSyncResult {
       visibility: row.visibility,
     });
   };
-  request.tasks.forEach((task, index) => {
-    collectProblems(task.manifest.slug, problems, () => writeTask(task, index + 1));
-  });
+  for (const task of request.tasks) {
+    collectProblems(task.manifest.slug, problems, () => writeTask(task));
+  }
 
-  const listed = new Set(request.tasks.map(({ manifest }) => manifest.slug));
+  const listed = new Set([
+    ...request.tasks.map(({ manifest }) => manifest.slug),
+    ...(request.skip ?? []),
+  ]);
   const others = (
     db
       .prepare(
-        // Exams that are not archived do not exist for agent keys, not even their titles.
-        `SELECT ${ASSIGNMENT_COLUMNS} FROM assignments a
+        `SELECT ${ASSIGNMENT_COLUMNS} FROM assignments
           WHERE course_id = ? AND visibility <> 'archived'
-            AND NOT EXISTS (SELECT 1 FROM exams e
-                             WHERE e.assignment_id = a.id AND e.state <> 'archived')
           ORDER BY position ASC, id ASC`,
       )
       .all(course.id) as unknown as AssignmentRow[]
   ).filter(
-    ({ slug }) =>
+    ({ id, slug }) =>
       !listed.has(slug) &&
+      !hasUnarchivedExam(db, id) &&
       (actor.allowedNamespaces === null || actor.allowedNamespaces.includes(namespaceOf(slug))),
   );
   for (const row of others) {
