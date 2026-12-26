@@ -12,7 +12,11 @@
  */
 
 import type { Diagnostic } from "../contracts/index.js";
-import { compileAndRunJava, type CompileAndRunOptions } from "../compiler/index.js";
+import {
+  compileAndRunJava,
+  JUNIT_RUNNER_CLASS_NAME,
+  type CompileAndRunOptions,
+} from "../compiler/index.js";
 import { analyzeProgram, type SourceFileInput } from "../semantics/index.js";
 import { VmTrapKind } from "../vm/index.js";
 import { getDatabaseStdlibSources } from "./db-bridge.js";
@@ -395,7 +399,7 @@ export function runJUnitTests(
       continue;
     }
     const lines: string[] = [];
-    lines.push("public class $OideJUnitRunner {");
+    lines.push(`public class ${JUNIT_RUNNER_CLASS_NAME} {`);
     lines.push("  public static void main(String[] args) {");
     lines.push(`    ${tc.className} $inst = new ${tc.className}();`);
     for (const b of tc.beforeEach) {
@@ -409,7 +413,7 @@ export function runJUnitTests(
     lines.push("}");
 
     const runnerFile: SourceFileInput = {
-      uri: "stdlib:///junit/$OideJUnitRunner.java",
+      uri: `stdlib:///junit/${JUNIT_RUNNER_CLASS_NAME}.java`,
       source: lines.join("\n"),
     };
 
