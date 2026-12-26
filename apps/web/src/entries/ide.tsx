@@ -466,6 +466,9 @@ const HELP_TOPICS: readonly { readonly id: HelpTopicTag; readonly label: string 
   { id: "other", label: "Sonstiges" },
 ];
 
+/** How long leaving a workspace waits for its last changes to be saved before it asks. */
+const LEAVE_SAVE_TIMEOUT_MS = 3_000;
+
 type SaveIndicatorState =
   | "idle"
   | "saving"
@@ -502,6 +505,8 @@ function IdeApp() {
 
   const [route, setRoute] = useState<IdeRoute>(initialRoute);
   const [routeStatusNotice, setRouteStatusNotice] = useState<string | null>(null);
+  /** Until the first answer about the session, a link to a task shows neither login nor editor. */
+  const [authPending, setAuthPending] = useState<boolean>(true);
   const [wipeHandoverNotice, setWipeHandoverNotice] = useState<string | null>(null);
   const [theme, setTheme] = useState<ThemeId>("light");
   const [profile, setProfile] = useState<UiProfileId>("sek2");
@@ -693,6 +698,13 @@ function IdeApp() {
     readonly line: number;
     readonly column: number;
   } | null>(null);
+
+  /** Leaving `workspaceId` waits for a decision because its last changes could not be saved. */
+  const [blockedLeave, setBlockedLeave] = useState<{
+    readonly workspaceId: string;
+    readonly proceed: () => void;
+  } | null>(null);
+  const leaveSeqRef = useRef<number>(0);
 
   // Collapsible Partnerarbeit details for small viewports (#116)
   const [collabDetailsExpanded, setCollabDetailsExpanded] = useState<boolean>(true);
@@ -1035,10 +1047,20 @@ function IdeApp() {
       ? "lti-iframe"
       : "standalone";
 
+  // An assignment in exam mode (#212) restricts the tools, but it is no exam session: nobody hands
+  // it in, so it must stay possible to leave it.
+  const isExamAttempt =
+    activeWorkspace?.preset === "exam" && activeWorkspace.assignmentId === undefined;
   const hasActiveExamSession =
     activeWorkspace?.frozen === true ||
-    activeWorkspace?.preset === "exam" ||
+    isExamAttempt ||
     principal?.sessionScope.kind === "exam_only";
+  /** Only for the person writing the exam and only until it is handed in, never for teachers. */
+  const isNavigationLocked =
+    principal?.sessionScope.kind === "exam_only" ||
+    (isExamAttempt &&
+      !activeWorkspace.frozen &&
+      principal?.examLockAttemptId !== undefined);
 
   const config = useMemo(
     () =>
@@ -1166,6 +1188,7 @@ function IdeApp() {
 
       setSharedDevice(state.sharedDevice);
       setPrincipal(state.principal);
+      setAuthPending(false);
       if (state.principal === null) {
         activeWorkspaceIdRef.current = null;
         setActiveWorkspace(null);
@@ -1195,9 +1218,12 @@ function IdeApp() {
         const nextRoute = parseIdeRoute(parsedTarget.pathname, parsedTarget.search);
         routeRef.current = nextRoute;
         setRoute(nextRoute);
-        void authClient.exchangeOneTimeCode(code).catch(() => {
-          setAuthError("Einmal-Anmeldecode ungültig oder abgelaufen.");
-        });
+        void authClient
+          .exchangeOneTimeCode(code)
+          .catch(() => {
+            setAuthError("Einmal-Anmeldecode ungültig oder abgelaufen.");
+          })
+          .finally(() => setAuthPending(false));
         return unsubscribe;
       }
     }
@@ -1212,7 +1238,8 @@ function IdeApp() {
       })
       .catch(() => {
         // Offline / unauthenticated standalone mode remains usable.
-      });
+      })
+      .finally(() => setAuthPending(false));
     return unsubscribe;
   }, [
     applyHydratedPreferences,
@@ -1244,9 +1271,9 @@ function IdeApp() {
   const prefsAuthRef = useRef({
     principal,
     sharedDevice,
-    isExamMode,
+    hasActiveExamSession,
   });
-  prefsAuthRef.current = { principal, sharedDevice, isExamMode };
+  prefsAuthRef.current = { principal, sharedDevice, hasActiveExamSession };
 
   const prefsValuesRef = useRef<Required<UserUiPreferences>>({
     theme,
@@ -1277,7 +1304,7 @@ function IdeApp() {
       if (
         auth.principal === null ||
         auth.sharedDevice ||
-        auth.isExamMode ||
+        auth.hasActiveExamSession ||
         !prefsHydratedRef.current
       ) {
         return;
@@ -1299,7 +1326,7 @@ function IdeApp() {
         if (
           latestAuth.principal === null ||
           latestAuth.sharedDevice ||
-          latestAuth.isExamMode ||
+          latestAuth.hasActiveExamSession ||
           !prefsHydratedRef.current
         ) {
           return;
@@ -1701,16 +1728,9 @@ function IdeApp() {
     [activeWorkspace, moduleKind],
   );
 
-  const navigateToRoute = useCallback(
-    (nextRoute: IdeRoute, mode: "push" | "replace" = "push") => {
-      if (isExamMode && !ideRoutesEqual(routeRef.current, nextRoute)) {
-        return;
-      }
-      if (activeWorkspaceIdRef.current !== null && !ideRoutesEqual(routeRef.current, nextRoute)) {
-        void saveEngine.flushAll().catch(() => {
-          // Best-effort flush before navigating away.
-        });
-      }
+  /** Switches to the route without looking at unsaved changes; see `navigateToRoute`. */
+  const showRoute = useCallback(
+    (nextRoute: IdeRoute, mode: "push" | "replace") => {
       const targetPath = formatIdeRoute(nextRoute);
       const nextUrl = hasAuthHandoffQuery(window.location.search)
         ? preserveAuthHandoffQuery(targetPath, window.location.search)
@@ -1731,30 +1751,94 @@ function IdeApp() {
       routeRef.current = nextRoute;
       setRoute(nextRoute);
     },
-    [isExamMode, saveEngine],
+    [],
+  );
+
+  /**
+   * Runs `proceed`, which leaves the open workspace, once everything typed there has reached the
+   * server. If that fails or takes too long, a banner offers to retry or to leave anyway.
+   */
+  const leaveWorkspace = useCallback(
+    (proceed: () => void, onBlocked?: () => void) => {
+      const seq = ++leaveSeqRef.current;
+      setBlockedLeave(null);
+      const workspaceId = activeWorkspaceIdRef.current;
+      // The server keeps the text of conflicts and late exam saves itself.
+      if (workspaceId === null || !saveEngine.hasRetryableDirtyChanges(workspaceId)) {
+        proceed();
+        return;
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, LEAVE_SAVE_TIMEOUT_MS);
+      });
+      const saved = saveEngine.flushAll(workspaceId).catch(() => {});
+      void Promise.race([saved, timeout]).then(() => {
+        clearTimeout(timer);
+        if (leaveSeqRef.current !== seq || activeWorkspaceIdRef.current !== workspaceId) {
+          return;
+        }
+        if (saveEngine.hasRetryableDirtyChanges(workspaceId)) {
+          onBlocked?.();
+          setBlockedLeave({ workspaceId, proceed });
+          return;
+        }
+        proceed();
+      });
+    },
+    [saveEngine],
+  );
+
+  const navigateToRoute = useCallback(
+    (nextRoute: IdeRoute, mode: "push" | "replace" = "push") => {
+      if (ideRoutesEqual(routeRef.current, nextRoute)) {
+        showRoute(nextRoute, mode);
+      } else if (!isNavigationLocked) {
+        leaveWorkspace(() => showRoute(nextRoute, mode));
+      }
+    },
+    [isNavigationLocked, leaveWorkspace, showRoute],
   );
 
   // Sync browser Back/Forward navigation cleanly via popstate.
   useEffect(() => {
+    const readLocation = () => parseIdeRoute(window.location.pathname, window.location.search);
+    const stay = () => {
+      window.history.pushState(null, "", formatIdeRoute(routeRef.current));
+    };
     const handlePopState = () => {
-      if (isExamMode) {
-        window.history.pushState(null, "", formatIdeRoute(routeRef.current));
+      if (isNavigationLocked) {
+        stay();
         return;
       }
-      if (activeWorkspaceIdRef.current !== null) {
-        void saveEngine.flushAll().catch(() => {
-          // Best-effort flush before navigating away.
-        });
-      }
-      const parsed = parseIdeRoute(window.location.pathname, window.location.search);
-      routeRef.current = parsed;
-      setRoute(parsed);
+      const parsed = readLocation();
+      leaveWorkspace(() => {
+        if (ideRoutesEqual(readLocation(), parsed)) {
+          routeRef.current = parsed;
+          setRoute(parsed);
+        } else {
+          // Left only after `stay` had put the old address back.
+          showRoute(parsed, "push");
+        }
+      }, stay);
     };
     window.addEventListener("popstate", handlePopState);
     return () => {
       window.removeEventListener("popstate", handlePopState);
     };
-  }, [isExamMode, saveEngine]);
+  }, [isNavigationLocked, leaveWorkspace, showRoute]);
+
+  const closeActiveWorkspace = useCallback(() => {
+    if (activeWorkspaceIdRef.current === null) {
+      return;
+    }
+    void saveEngine.flushAll().catch(() => {});
+    activeWorkspaceIdRef.current = null;
+    setActiveWorkspace(null);
+    setWorkspaceFiles([]);
+    setActiveFileId(null);
+    resetGradeState();
+  }, [resetGradeState, saveEngine]);
 
   // Reconcile active workshop / workspace / assignment whenever route or auth changes.
   useEffect(() => {
@@ -1767,14 +1851,7 @@ function IdeApp() {
         resetHistoryState();
         setProjectSearchOpen(false);
         setPinnedTaskStepId(null);
-        if (activeWorkspaceIdRef.current !== null) {
-          void saveEngine.flushAll().catch(() => {});
-          activeWorkspaceIdRef.current = null;
-          setActiveWorkspace(null);
-          setWorkspaceFiles([]);
-          setActiveFileId(null);
-          resetGradeState();
-        }
+        closeActiveWorkspace();
       }
       return;
     }
@@ -1790,6 +1867,9 @@ function IdeApp() {
     }
 
     if (principal === null) {
+      if (authPending) {
+        return;
+      }
       setRouteStatusNotice(
         route.kind === "workspace"
           ? "Bitte melde dich an, um den gewählten Arbeitsbereich zu öffnen."
@@ -1807,11 +1887,10 @@ function IdeApp() {
         setRouteStatusNotice(null);
         return;
       }
+      // Nobody goes on typing into the previous task while the next one is loading.
+      closeActiveWorkspace();
       void (async () => {
         try {
-          if (activeWorkspaceIdRef.current !== null) {
-            await saveEngine.flushAll().catch(() => {});
-          }
           const res = await apiFetch(
             `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(route.workspaceId)}`,
           );
@@ -1847,6 +1926,7 @@ function IdeApp() {
       setRouteStatusNotice(null);
       return;
     }
+    closeActiveWorkspace();
     if (!coursesLoaded) {
       return;
     }
@@ -1888,9 +1968,6 @@ function IdeApp() {
           );
           return;
         }
-        if (activeWorkspaceIdRef.current !== null) {
-          await saveEngine.flushAll().catch(() => {});
-        }
         const openRes = await apiFetch(
           `${OIDE_API_PREFIX}/assignments/${encodeURIComponent(matchedAssignment.id)}/open`,
           { method: "POST" },
@@ -1925,6 +2002,8 @@ function IdeApp() {
     apiFetch,
     applyFreeWorkshop,
     applyLoadedWorkspace,
+    authPending,
+    closeActiveWorkspace,
     courses,
     coursesLoaded,
     principal,
@@ -1936,16 +2015,11 @@ function IdeApp() {
 
   const handleOpenAssignment = useCallback(
     async (assignment: AssignmentSummary, courseOverride?: CourseSummary) => {
-      if (isExamMode) {
+      if (isNavigationLocked) {
         return;
       }
       setSnapshotStatus(null);
       resetGradeState();
-      try {
-        await saveEngine.flushAll();
-      } catch {
-        // Best-effort flush before switching workspace.
-      }
       const res = await apiFetch(
         `${OIDE_API_PREFIX}/assignments/${encodeURIComponent(assignment.id)}/open`,
         { method: "POST" },
@@ -1955,42 +2029,41 @@ function IdeApp() {
         return;
       }
       const ws = (await res.json()) as WorkspaceDetail;
+      if (ws.id === activeWorkspaceIdRef.current && saveEngine.hasRetryableDirtyChanges(ws.id)) {
+        // Already open, with newer text than the one just loaded.
+        return;
+      }
       const targetCourse =
         courseOverride ?? courses.find((c) => c.id === assignment.courseId);
-      if (targetCourse !== undefined) {
-        const nextRoute: IdeRoute = {
-          kind: "assignment",
-          courseSlug: targetCourse.slug,
-          assignmentSlug: assignment.slug,
-        };
-        appliedRouteKeyRef.current = `assignment:${targetCourse.slug}:${assignment.slug}`;
+      const nextRoute: IdeRoute =
+        targetCourse !== undefined
+          ? {
+              kind: "assignment",
+              courseSlug: targetCourse.slug,
+              assignmentSlug: assignment.slug,
+            }
+          : { kind: "workspace", workspaceId: ws.id };
+      leaveWorkspace(() => {
+        appliedRouteKeyRef.current =
+          targetCourse !== undefined
+            ? `assignment:${targetCourse.slug}:${assignment.slug}`
+            : `workspace:${ws.id}`;
         applyLoadedWorkspace(
           ws,
           `Aufgabe „${assignment.title}“ geladen (${ws.moduleKind}).`,
         );
-        navigateToRoute(nextRoute, "push");
-      } else {
-        const nextRoute: IdeRoute = {
-          kind: "workspace",
-          workspaceId: ws.id,
-        };
-        appliedRouteKeyRef.current = `workspace:${ws.id}`;
-        applyLoadedWorkspace(
-          ws,
-          `Aufgabe „${assignment.title}“ geladen (${ws.moduleKind}).`,
-        );
-        navigateToRoute(nextRoute, "push");
-      }
+        showRoute(nextRoute, "push");
+      });
     },
     [
       apiFetch,
       applyLoadedWorkspace,
       courses,
-      isExamMode,
-      navigateToRoute,
+      isNavigationLocked,
+      leaveWorkspace,
       resetGradeState,
-      resetHistoryState,
       saveEngine,
+      showRoute,
     ],
   );
 
@@ -3961,13 +4034,19 @@ function IdeApp() {
     moduleKind === "web" ||
     moduleKind === "automata";
 
+  /** Keeps the free workshop, which offers more than an exam does, out of sight until then. */
+  const isTaskLoading =
+    (route.kind === "assignment" || route.kind === "workspace") &&
+    activeWorkspace === null &&
+    routeStatusNotice === null;
   const showHomeStartView =
-    !isExamMode &&
+    !isTaskLoading &&
+    !isNavigationLocked &&
     (route.kind === "home" ||
       ((route.kind === "assignment" || route.kind === "workspace") &&
         (principal === null ||
           (routeStatusNotice !== null && activeWorkspace === null))));
-  const isWorkbenchVisible = !showHomeStartView;
+  const isWorkbenchVisible = !showHomeStartView && !isTaskLoading;
 
   const isActiveEditorReadOnly =
     activeWorkspace?.frozen === true ||
@@ -4117,7 +4196,7 @@ function IdeApp() {
         isWorkbenchVisible,
         moduleKind,
         readOnly: isActiveEditorReadOnly,
-        inExam: isExamMode,
+        inExam: hasActiveExamSession,
         filePath: effectiveEditorFilePath,
         canRunTests: canServerGrade,
         tabSize: editorTabSize,
@@ -4129,10 +4208,10 @@ function IdeApp() {
     canServerGrade,
     editorTabSize,
     effectiveEditorFilePath,
+    hasActiveExamSession,
     hasForeignFocus,
     hasOpenModal,
     isActiveEditorReadOnly,
-    isExamMode,
     isWorkbenchVisible,
     moduleKind,
     nativeHost,
@@ -4295,7 +4374,7 @@ function IdeApp() {
 
   const toolbarActions: readonly WorkbenchToolbarAction[] = useMemo(
     () => [
-      ...(!isExamMode
+      ...(!isNavigationLocked
         ? [
             {
               id: "home",
@@ -4425,6 +4504,7 @@ function IdeApp() {
       handleToggleBeamerOptOut,
       helpRaised,
       isExamMode,
+      isNavigationLocked,
       moduleKind,
       navigateToRoute,
       usesSelfContainedView,
@@ -5560,7 +5640,7 @@ function IdeApp() {
 
   const drawerContent = (
     <div class="oide-stack" style={{ gap: "14px" }}>
-      {!isExamMode ? (
+      {!isNavigationLocked ? (
         <section aria-label="Navigation">
           <button
             type="button"
@@ -5646,7 +5726,7 @@ function IdeApp() {
         )}
       </section>
 
-      {!isExamMode && principal !== null ? (
+      {!isNavigationLocked && principal !== null ? (
         <section
           aria-label="Kurse und Aufgaben"
           style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "12px" }}
@@ -5715,7 +5795,7 @@ function IdeApp() {
         </section>
       ) : null}
 
-      {!isExamMode ? (
+      {!isNavigationLocked ? (
         <section
           aria-label="Schnellstart-Module"
           style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "12px" }}
@@ -5971,14 +6051,13 @@ function IdeApp() {
     }));
 
     const taskItems: CommandPaletteItem[] =
-      !isExamMode && principal !== null
+      !isNavigationLocked && principal !== null
         ? assignments.map((a) => ({
             id: `open-assignment-${a.id}`,
             labelDe: a.title,
             group: "task" as const,
             descriptionDe: `Aufgabe (${WORKSHOP_TITLES_DE[a.moduleKind]})`,
             keywords: [a.title, a.slug, a.moduleKind, "aufgabe", "task"],
-            hideInExam: true,
             onSelect: () => void handleOpenAssignment(a),
           }))
         : [];
@@ -5998,7 +6077,7 @@ function IdeApp() {
       labelDe: w.label,
       group: "module" as const,
       keywords: w.keywords,
-      hideInExam: true,
+      hideInExam: isNavigationLocked,
       onSelect: () => navigateToRoute({ kind: "workshop", moduleKind: w.kind }, "push"),
     }));
 
@@ -6042,7 +6121,7 @@ function IdeApp() {
         labelDe: "Zur Startseite wechseln",
         group: "action",
         keywords: ["startseite", "home", "kurse", "uebersicht"],
-        hideInExam: true,
+        hideInExam: isNavigationLocked,
         onSelect: () => navigateToRoute({ kind: "home" }, "push"),
       },
       {
@@ -6149,6 +6228,7 @@ function IdeApp() {
     handleSelectProjectFile,
     handleToggleBeamerOptOut,
     isExamMode,
+    isNavigationLocked,
     moduleKind,
     navigateToRoute,
     principal,
@@ -6245,8 +6325,10 @@ function IdeApp() {
     </div>
   ) : null;
 
+  const isLeaveBlocked = blockedLeave !== null && blockedLeave.workspaceId === activeWorkspace?.id;
   const hasTopBannerContent =
     isExamMode ||
+    isLeaveBlocked ||
     (parsonsReturnContext !== null && activeWorkspace === null) ||
     collabSession !== null ||
     collabNotice !== null ||
@@ -6350,6 +6432,29 @@ function IdeApp() {
         </div>
       </div>
     ) : null;
+
+  if (isTaskLoading) {
+    return (
+      <div
+        class="oide-shell"
+        data-theme={theme}
+        data-profile={config.id}
+      >
+        {!isNavigationLocked ? (
+          <header style={{ padding: "8px 12px" }}>
+            <button
+              type="button"
+              class="oide-btn oide-btn--compact"
+              onClick={() => navigateToRoute({ kind: "home" }, "push")}
+            >
+              ← Zur Startseite
+            </button>
+          </header>
+        ) : null}
+        <WorkshopSkeleton labelDe="Aufgabe wird geladen…" />
+      </div>
+    );
+  }
 
   if (showHomeStartView) {
     return (
@@ -6495,11 +6600,55 @@ function IdeApp() {
                   <strong>
                     {activeWorkspace?.frozen
                       ? "Klausur eingefroren — schreibgeschützt"
-                      : "Prüfungsmodus aktiv"}
+                      : hasActiveExamSession
+                        ? "Prüfungsmodus aktiv"
+                        : "Klausuraufgabe"}
                   </strong>
                   <span style={{ color: "var(--oide-fg-muted)" }}>
-                    Zugelassen: Editor, Aufgabe, Glossar (DaZ), ruhige Live-Hilfe · Gesperrt: Üben/Parsons, Partnerarbeit, Startseite
+                    Zugelassen: Editor, Aufgabe, Glossar (DaZ), ruhige Live-Hilfe · Gesperrt: Üben/Parsons, Partnerarbeit{isNavigationLocked ? ", Startseite" : ""}
                   </span>
+                </div>
+              ) : null}
+              {isLeaveBlocked ? (
+                <div
+                  role="alert"
+                  aria-label="Noch nicht gespeichert"
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "8px",
+                    padding: "6px 12px",
+                    borderBottom: "1px solid var(--oide-border)",
+                    borderLeft: "3px solid var(--oide-danger)",
+                    background: "var(--oide-danger-soft)",
+                    color: "var(--oide-fg)",
+                    fontSize: "13px",
+                  }}
+                >
+                  <span>
+                    Deine letzten Änderungen sind noch nicht gespeichert. Deshalb bleibt die Aufgabe geöffnet.
+                  </span>
+                  <div style={{ display: "inline-flex", flexWrap: "wrap", gap: "6px" }}>
+                    <button
+                      type="button"
+                      class="oide-btn oide-btn--primary oide-btn--compact"
+                      onClick={() => leaveWorkspace(blockedLeave.proceed)}
+                    >
+                      Erneut versuchen
+                    </button>
+                    <button
+                      type="button"
+                      class="oide-btn oide-btn--compact"
+                      onClick={() => {
+                        setBlockedLeave(null);
+                        blockedLeave.proceed();
+                      }}
+                    >
+                      Ohne Speichern verlassen
+                    </button>
+                  </div>
                 </div>
               ) : null}
               {parsonsReturnContext !== null &&
@@ -7519,7 +7668,7 @@ function IdeApp() {
         moduleKind={activeModule.kind}
         files={bugReportFiles}
         diagnostics={[]}
-        examMode={config.examMode}
+        examMode={hasActiveExamSession}
         {...(knownIdentifiers !== undefined ? { knownIdentifiers } : {})}
       />
 

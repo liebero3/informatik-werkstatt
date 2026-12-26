@@ -23,6 +23,7 @@ import {
   type FileSaveRequest,
   type FileSaveResponse,
   type ModuleKind,
+  type PedagogicalPreset,
   type Principal,
   type RenameWorkspaceFileRequest,
   type WorkspaceDetail,
@@ -390,8 +391,20 @@ interface WorkspaceRow {
   updated_at: string;
   template_slug: string | null;
   exam_attempt_state: string | null;
+  assignment_preset: PedagogicalPreset | null;
   instructions_md?: string | null;
 }
+
+/** Everything `mapWorkspaceSummary` needs, shared by all queries that return workspaces. */
+const WORKSPACE_COLUMNS = `w.id, w.owner_id, w.course_id, w.assignment_id, w.exam_attempt_id,
+                w.kind, w.name, w.is_readonly, w.showcase_opt_out, w.updated_at,
+                t.slug AS template_slug,
+                ea.state AS exam_attempt_state,
+                a.preset AS assignment_preset`;
+const WORKSPACE_TABLES = `workspaces w
+           LEFT JOIN templates t ON t.id = w.template_id
+           LEFT JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
+           LEFT JOIN assignments a ON a.id = w.assignment_id`;
 
 interface WorkspaceAuthRow {
   owner_id: number;
@@ -556,6 +569,8 @@ function mapWorkspaceSummary(row: WorkspaceRow): WorkspaceSummary {
     row.is_readonly === 1 ||
     (row.exam_attempt_state !== null &&
       FROZEN_EXAM_STATES.has(row.exam_attempt_state));
+  // The workspace of an exam attempt has no assignment that could carry the mode.
+  const preset = row.exam_attempt_id !== null ? "exam" : row.assignment_preset;
   return {
     id: String(row.id),
     title: row.name,
@@ -568,6 +583,7 @@ function mapWorkspaceSummary(row: WorkspaceRow): WorkspaceSummary {
     showcaseOptOut: row.showcase_opt_out === 1,
     frozen,
     updatedAt: row.updated_at,
+    ...(preset !== null ? { preset } : {}),
   };
 }
 
@@ -592,15 +608,9 @@ export function loadWorkspaceDetail(
   return dbManager.read((db) => {
     const ws = db
       .prepare(
-        `SELECT w.id, w.owner_id, w.course_id, w.assignment_id, w.exam_attempt_id,
-                w.kind, w.name, w.is_readonly, w.showcase_opt_out, w.updated_at,
-                t.slug AS template_slug,
-                ea.state AS exam_attempt_state,
-                a.instructions_md AS instructions_md
-           FROM workspaces w
-           LEFT JOIN templates t ON t.id = w.template_id
-           LEFT JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
-           LEFT JOIN assignments a ON a.id = w.assignment_id
+        `SELECT ${WORKSPACE_COLUMNS},
+                a.instructions_md
+           FROM ${WORKSPACE_TABLES}
           WHERE w.id = ?`,
       )
       .get(wsId) as unknown as WorkspaceRow | undefined;
@@ -740,13 +750,8 @@ export function registerWorkspaceRoutes(
         const rows = dbManager.read((db) => {
           return db
             .prepare(
-              `SELECT w.id, w.owner_id, w.course_id, w.assignment_id, w.exam_attempt_id,
-                      w.kind, w.name, w.is_readonly, w.showcase_opt_out, w.updated_at,
-                      t.slug AS template_slug,
-                      ea.state AS exam_attempt_state
-                 FROM workspaces w
-                 LEFT JOIN templates t ON t.id = w.template_id
-                 LEFT JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
+              `SELECT ${WORKSPACE_COLUMNS}
+                 FROM ${WORKSPACE_TABLES}
                 WHERE w.course_id = ?
                 ORDER BY w.updated_at DESC, w.id DESC`,
             )
@@ -758,13 +763,8 @@ export function registerWorkspaceRoutes(
       const rows = dbManager.read((db) => {
         return db
           .prepare(
-            `SELECT w.id, w.owner_id, w.course_id, w.assignment_id, w.exam_attempt_id,
-                    w.kind, w.name, w.is_readonly, w.showcase_opt_out, w.updated_at,
-                    t.slug AS template_slug,
-                    ea.state AS exam_attempt_state
-               FROM workspaces w
-               LEFT JOIN templates t ON t.id = w.template_id
-               LEFT JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
+            `SELECT ${WORKSPACE_COLUMNS}
+               FROM ${WORKSPACE_TABLES}
               WHERE w.owner_id = ?
               ORDER BY w.updated_at DESC, w.id DESC`,
           )

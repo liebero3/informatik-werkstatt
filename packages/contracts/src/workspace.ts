@@ -38,6 +38,8 @@ export const WorkspaceSummarySchema = Type.Object({
   showcaseOptOut: Type.Boolean(),
   frozen: Type.Boolean(),
   updatedAt: IsoUtcTimestampSchema,
+  /** Mode of the assignment; `exam` for exam attempts, missing in free workspaces. */
+  preset: Type.Optional(PedagogicalPresetSchema),
 });
 export type WorkspaceSummary = Static<typeof WorkspaceSummarySchema>;
 
