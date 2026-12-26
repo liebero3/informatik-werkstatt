@@ -352,7 +352,12 @@ export class JavaExecWorkerClient {
       ...(options.compilationMode !== undefined
         ? { compilationMode: options.compilationMode }
         : {}),
-      ...options.limits,
+      ...(options.limits?.timeLimitMs !== undefined
+        ? { timeLimitMs: options.limits.timeLimitMs }
+        : {}),
+      ...(options.limits?.stepBudget !== undefined
+        ? { stepBudget: options.limits.stepBudget }
+        : {}),
       ...(options.stdinLines !== undefined
         ? { stdinLines: options.stdinLines }
         : {}),

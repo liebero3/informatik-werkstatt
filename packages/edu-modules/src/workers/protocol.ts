@@ -49,7 +49,17 @@ export interface JavaRunLimits {
   readonly stepBudget?: number;
 }
 
-export const DEFAULT_JAVA_TIME_LIMIT_MS = 10_000;
+const DEFAULT_JAVA_TIME_LIMIT_MS = 10_000;
+
+/** The limits of a run, with the defaults for missing and impossible values. */
+export function resolveJavaRunLimits(limits: JavaRunLimits = {}): Required<JavaRunLimits> {
+  const valid = (value: number | undefined, fallback: number): number =>
+    value !== undefined && Number.isFinite(value) && value >= 0 ? value : fallback;
+  return {
+    timeLimitMs: valid(limits.timeLimitMs, DEFAULT_JAVA_TIME_LIMIT_MS),
+    stepBudget: valid(limits.stepBudget, Number.MAX_SAFE_INTEGER),
+  };
+}
 
 export interface JavaExecRunRequest extends WorkerMessageBase, JavaRunLimits {
   readonly kind: "java:run";

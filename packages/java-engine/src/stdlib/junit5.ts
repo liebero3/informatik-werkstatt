@@ -48,7 +48,7 @@ export interface JUnitRunReport {
  * by `onReadLine`, but a run never suspends for interactive input.
  */
 export interface RunJUnitOptions
-  extends Omit<CompileAndRunOptions, "debug" | "interactiveInput" | "deltaRingCapacity">,
+  extends Omit<CompileAndRunOptions, "debug" | "interactiveInput" | "deltaRingCapacity" | "timeLimitMs">,
     Omit<StdlibInclusionOptions, "includeAssertions"> {}
 
 function normalizeInputs(files: string | readonly SourceFileInput[]): readonly SourceFileInput[] {

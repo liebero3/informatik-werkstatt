@@ -4,14 +4,17 @@ import {
   collectStagePacketTransferables,
   formatElapsedDe,
   WORKER_PROTOCOL_VERSION,
+  resolveJavaRunLimits,
   type JavaExecRequest,
   type JavaExecResponse,
+  type JavaExecRunPayload,
   type JavaLspRequest,
   type JavaLspResponse,
   type PythonExecRequest,
   type PythonExecResponse,
   type WorkerLike,
 } from "./protocol.js";
+import { executeJavaRequest } from "./java-exec.worker.js";
 import {
   createJavaLspEditorProvider,
   JavaExecWorkerClient,
@@ -131,6 +134,24 @@ describe("Zone-1 Web Worker clients & protocol (#56, #59)", () => {
         expect(res1.value.stdout).toBe("1\n");
       }
       expect(client.isBusy).toBe(false);
+      client.dispose();
+    });
+
+    it("sends only the known limits of a Java run to the worker (#185)", () => {
+      const worker = new MockWorker();
+      const client = new JavaExecWorkerClient({ workerFactory: () => worker });
+      const limits = { timeLimitMs: 5, stepBudget: 7, kind: "java:junit", source: "x", note: "y" };
+      void client.run({ source: "void main() { }", limits });
+      expect(worker.posted).toEqual([
+        {
+          version: WORKER_PROTOCOL_VERSION,
+          kind: "java:run",
+          requestId: 1,
+          source: "void main() { }",
+          timeLimitMs: 5,
+          stepBudget: 7,
+        },
+      ]);
       client.dispose();
     });
 
@@ -479,25 +500,120 @@ describe("Zone-1 Web Worker clients & protocol (#56, #59)", () => {
         status: "ok",
         value: { exitStatus: "step_limit", stepsExecuted: 1000 },
       });
+      for (const invalid of [Number.NaN, Number.POSITIVE_INFINITY, -1]) {
+        expect(resolveJavaRunLimits({ timeLimitMs: invalid, stepBudget: invalid })).toEqual(
+          resolveJavaRunLimits(),
+        );
+      }
+      expect(
+        await client.run({ source: endless, limits: { timeLimitMs: 30, stepBudget: Number.NaN } }),
+      ).toMatchObject({ status: "ok", value: { exitStatus: "time_limit" } });
+      expect(
+        await client.run({ source: endless, limits: { timeLimitMs: Number.NaN, stepBudget: 1000 } }),
+      ).toMatchObject({ status: "ok", value: { exitStatus: "step_limit" } });
       client.dispose();
     }, 30_000);
 
-    it("stops Java programs that fill the memory with images (#185)", async () => {
-      const client = new JavaExecWorkerClient();
-      const res = await client.run({
-        source: `public class Main {
-          public static void main(String[] args) {
-            while (true) { PixelCanvas c = new PixelCanvas(1000, 1000); }
-          }
-        }`,
+    describe("memory of the Java stages (#185)", { timeout: 60_000 }, () => {
+      const MIB = 1024 * 1024;
+
+      const runMain = (body: string): JavaExecRunPayload => {
+        const response = executeJavaRequest({
+          version: WORKER_PROTOCOL_VERSION,
+          kind: "java:run",
+          requestId: 1,
+          source: `public class Main { public static void main(String[] args) { ${body} } }`,
+          timeLimitMs: 50_000,
+        });
+        if (response.kind !== "java:run:result") throw new Error(JSON.stringify(response));
+        expect(response.result.diagnostics).toEqual([]);
+        return response.result;
+      };
+
+      const imageBytes = (result: JavaExecRunPayload): number =>
+        result.stagePackets
+          .flatMap((packet) => packet.rasters ?? [])
+          .reduce((sum, raster) => sum + raster.byteLength, 0);
+
+      const textLength = (result: JavaExecRunPayload): number =>
+        result.stagePackets
+          .flatMap((packet) => packet.strings)
+          .reduce((sum, text) => sum + text.length, 0);
+
+      const expectTooMuch = (result: JavaExecRunPayload): void => {
+        expect(result.exitStatus).toBe("trap");
+        expect(result.trap?.message).toContain("zu viele Bilder, Diagramme oder Beschriftungen");
+      };
+
+      it("does not copy the images of a program stopped for creating too many", () => {
+        const result = runMain("while (true) { PixelCanvas c = new PixelCanvas(1000, 1000); }");
+        expectTooMuch(result);
+        expect(imageBytes(result)).toBeLessThan(8 * MIB);
       });
-      expect(res.status).toBe("ok");
-      if (res.status === "ok") {
-        expect(res.value.exitStatus).toBe("trap");
-        expect(res.value.trap?.message).toContain("zu viele Bilder");
-      }
-      client.dispose();
-    }, 30_000);
+
+      it("counts the images already shown", () => {
+        const result = runMain(
+          "PixelCanvas c = new PixelCanvas(1000, 1000); while (true) { c.fill(1, 2, 3); c.flush(); }",
+        );
+        expectTooMuch(result);
+        expect(imageBytes(result)).toBeLessThan(512 * MIB);
+      });
+
+      it("shows every image of a program that did not call flush()", () => {
+        const result = runMain(
+          "for (int i = 0; i < 20; i++) { PixelCanvas c = new PixelCanvas(500, 500); }",
+        );
+        expect(result.exitStatus).toBe("ok");
+        expect(imageBytes(result)).toBe(20 * 500 * 500 * 4);
+      });
+
+      it("does not silently leave out images at the end of a run", () => {
+        const result = runMain(
+          "for (int i = 0; i < 100; i++) { PixelCanvas c = new PixelCanvas(1000, 1000); }",
+        );
+        expectTooMuch(result);
+        expect(imageBytes(result)).toBeLessThan(150 * MIB);
+      });
+
+      it.each([
+        [
+          "labels of series without points",
+          `Plot p = new Plot("T", "x", "y"); double[] a = new double[0]; String big = "x".repeat(50000);
+          for (int i = 0; i < 1000; i++) { p.line(a, a, big); }
+          for (int i = 0; i < 6; i++) { p.show(); }`,
+        ],
+        [
+          "titles and axis labels",
+          `String big = "x".repeat(1000000);
+          for (int i = 0; i < 60; i++) { new Plot(big, big, big).show(); }`,
+        ],
+        [
+          "characters that need more room in the scene",
+          `String big = String.valueOf((char) 1).repeat(1000000);
+          for (int i = 0; i < 60; i++) { new Plot(big, "x", "y").show(); }`,
+        ],
+        [
+          "many series without points or label",
+          `Plot p = new Plot("T", "x", "y"); double[] a = new double[0];
+          for (int i = 0; i < 20000; i++) { p.line(a, a, ""); }
+          for (int i = 0; i < 400; i++) { p.show(); }`,
+        ],
+        [
+          "texts of the turtle",
+          `Turtle t = new Turtle(); String big = "x".repeat(2000000);
+          for (int i = 0; i < 150; i++) { t.write(big + i); }`,
+        ],
+        [
+          "labels in the grid world",
+          `String big = "x".repeat(2000000);
+          for (int i = 0; i < 150; i++) { GridWorld.setLabel(1, 1, big + i); }`,
+        ],
+      ])("counts %s", (_name, body) => {
+        const result = runMain(body);
+        expectTooMuch(result);
+        expect(textLength(result)).toBeLessThan(256 * MIB);
+      });
+    });
 
     it("executes Python code & stage output without Worker", async () => {
       expect(typeof Worker).toBe("undefined");

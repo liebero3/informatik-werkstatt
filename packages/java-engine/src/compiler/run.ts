@@ -131,6 +131,15 @@ export function compileAndRunJava(
   files: string | readonly SourceFileInput[],
   options: CompileAndRunOptions = {},
 ): JavaExecutionResult {
+  const { stepBudget = 5_000_000 } = options;
+  const timeLimitMs = options.debug ? undefined : options.timeLimitMs;
+  if (!(stepBudget >= 0)) {
+    throw new RangeError(`stepBudget must not be negative or NaN: ${stepBudget}`);
+  }
+  if (timeLimitMs !== undefined && !(timeLimitMs >= 0 && Number.isFinite(timeLimitMs))) {
+    throw new RangeError(`timeLimitMs must be a finite number of at least 0: ${timeLimitMs}`);
+  }
+
   const inputs: readonly SourceFileInput[] =
     typeof files === "string" ? [{ uri: "ws:///Main.java", source: files }] : files;
 
@@ -165,7 +174,6 @@ export function compileAndRunJava(
     };
   }
 
-  const timeLimitMs = options.debug ? undefined : options.timeLimitMs;
   const runtime = createJavaHostRuntime(
     artifact.stringLiterals,
     artifact.classNamesById,
@@ -195,7 +203,6 @@ export function compileAndRunJava(
       : {}),
   });
 
-  const stepBudget = options.stepBudget ?? 5_000_000;
   const { result: runResult, limit } =
     timeLimitMs !== undefined
       ? runWithTimeLimit(vm, runtime, stepBudget, timeLimitMs)

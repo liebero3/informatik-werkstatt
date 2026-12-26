@@ -112,6 +112,11 @@ describe("run with a time limit (browser)", () => {
     ["split", `text.split("#")[1]`],
     ["trim", `("     ".repeat(40000) + "ein Text mit Inhalt " + i).trim()`],
     ["format", `String.format("%.20s", text)`],
+    ["format with an array", `String.format("%.20s", new String[] { text })`],
+    ["replace", `text.replace("a".repeat(200000), "")`],
+    ["substring in steps", "text; while (kept[i].length() > 50) { kept[i] = kept[i].substring(0, kept[i].length() / 2); }"],
+    ["part inside a new text", `text.substring(5, 25) + "!"`],
+    ["printed part", `""; System.out.print(text.substring(5, 25))`],
   ])("does not keep a whole long text alive for a short part: %s", (_name, part) => {
     freeMemory();
     const before = process.memoryUsage().heapUsed;
@@ -124,11 +129,65 @@ describe("run with a time limit (browser)", () => {
     System.out.println(kept.length);`,
       { ...TIMED, stepBudget: 1_000_000 },
     );
-    expect(res.stdout).toBe("200\n");
+    expect(res.stdout.endsWith("200\n")).toBe(true);
     res.runtime!.releaseUnusedText(res.vm!);
     freeMemory();
     // 200 whole texts would be 40 MB; at most 8 MB of unused text may wait to be freed.
     expect(process.memoryUsage().heapUsed - before).toBeLessThan(20_000_000);
+  });
+
+  it("does not keep a whole long text alive for a short text on the stage", () => {
+    const written: string[] = [];
+    const nothing = (): void => {};
+    freeMemory();
+    const before = process.memoryUsage().heapUsed;
+    const res = compileAndRunJavaWithStdlib(
+      `public class Main {
+  public static void main(String[] args) {
+    Turtle t = new Turtle();
+    for (int i = 0; i < 200; i++) {
+      String text = i + "#ein Abschnitt mit Text#" + "a".repeat(200000);
+      t.write(text.substring(0, 30));
+    }
+  }
+}`,
+      {
+        ...TIMED,
+        turtlePort: {
+          x: 0, y: 0, heading: 0, isPenDown: true,
+          forward: nothing, backward: nothing, left: nothing, right: nothing, turnTo: nothing,
+          moveTo: nothing, jumpTo: nothing, home: nothing, penUp: nothing, penDown: nothing,
+          setColor: nothing, setWidth: nothing, beginFill: nothing, endFill: nothing, dot: nothing,
+          circle: nothing,
+          write: (text) => { written.push(text); },
+        },
+      },
+    );
+    expect(res.exitStatus).toBe("ok");
+    expect(written[199]).toBe("199#ein Abschnitt mit Text#aaa");
+    res.runtime!.releaseUnusedText(res.vm!);
+    freeMemory();
+    expect(process.memoryUsage().heapUsed - before).toBeLessThan(20_000_000);
+  });
+
+  it("does not let a single replace fill the memory", () => {
+    const res = run(
+      `String s = "a".repeat(100000).replace("a", "b".repeat(10000)); System.out.println(s.length());`,
+      TIMED,
+    );
+    expect(res.trap?.kind).toBe(VmTrapKind.OutOfMemoryError);
+  });
+
+  it.each([Number.NaN, Number.POSITIVE_INFINITY, -1])("refuses %s as a time limit", (timeLimitMs) => {
+    expect(() => run("while (true) { }", { timeLimitMs, stepBudget: 1_000_000 })).toThrow(RangeError);
+  });
+
+  it.each([Number.NaN, -1])("refuses %s as a step limit", (stepBudget) => {
+    for (const timeLimitMs of [undefined, 50]) {
+      expect(() =>
+        run("while (true) { }", { stepBudget, ...(timeLimitMs !== undefined ? { timeLimitMs } : {}) }),
+      ).toThrow(RangeError);
+    }
   });
 
   it("looks at the clock after freeing objects, which takes long when memory is nearly full", () => {

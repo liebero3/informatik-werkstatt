@@ -39,7 +39,7 @@ import {
 import { StageViewport } from "../stage/StageViewport.js";
 import {
   createJavaLspEditorProvider,
-  DEFAULT_JAVA_TIME_LIMIT_MS,
+  resolveJavaRunLimits,
   formatElapsedDe,
   JavaExecWorkerClient,
   JavaLspWorkerClient,
@@ -469,7 +469,7 @@ export function JavaWorkspaceView({
   const [lastSteps, setLastSteps] = useState<number>(0);
   const runLimitsRef = useRef(runLimits);
   runLimitsRef.current = runLimits;
-  const timeLimitMs = runLimits?.timeLimitMs ?? DEFAULT_JAVA_TIME_LIMIT_MS;
+  const { timeLimitMs } = resolveJavaRunLimits(runLimits);
 
   const [stagePackets, setStagePackets] = useState<readonly CommandBatchPacket[]>([]);
   const [hasStageOutput, setHasStageOutput] = useState<boolean>(false);
