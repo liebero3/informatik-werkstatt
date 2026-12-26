@@ -157,6 +157,7 @@ export function runJUnitTests(
     const exec = compileAndRunJava([...combinedFiles, runnerFile], {
       ...(options.compilationMode !== undefined ? { compilationMode: options.compilationMode } : {}),
       ...(options.stepBudget !== undefined ? { stepBudget: options.stepBudget } : {}),
+      ...(options.randomSeed !== undefined ? { randomSeed: options.randomSeed } : {}),
       ...(options.maxCallDepth !== undefined ? { maxCallDepth: options.maxCallDepth } : {}),
       ...(options.heap !== undefined ? { heap: options.heap } : {}),
       ...(options.turtlePort !== undefined ? { turtlePort: options.turtlePort } : {}),
