@@ -135,11 +135,14 @@ async function type(page: Page, text: string): Promise<void> {
 }
 
 /**
- * Records everything the page offers for use from its first moment on. The returned function gives
+ * Records everything the page offers for use, by default from its first moment on. The returned function gives
  * what was there before the exam banner.
  */
-async function recordBeforeExam(page: Page): Promise<() => Promise<string[]>> {
-  await page.addInitScript(() => {
+async function recordBeforeExam(
+  page: Page,
+  from: "page start" | "now" = "page start",
+): Promise<() => Promise<string[]>> {
+  const record = () => {
     const seen: string[] = [];
     Object.assign(window, { seenBeforeExam: seen });
     new MutationObserver(() => {
@@ -153,7 +156,8 @@ async function recordBeforeExam(page: Page): Promise<() => Promise<string[]>> {
         }
       }
     }).observe(document, { childList: true, subtree: true });
-  });
+  };
+  await (from === "now" ? page.evaluate(record) : page.addInitScript(record));
   return () => page.evaluate(() => Reflect.get(window, "seenBeforeExam") as string[]);
 }
 
@@ -384,6 +388,88 @@ test.describe("Assignments in exam mode (#212)", () => {
     expect(openedTasks).toBe(0);
   });
 
+  test("coming back to the open task before it was left changes nothing", async ({ page }) => {
+    const task = await createTask(page, "exam");
+    await page.setViewportSize(VIEWPORTS.desktop);
+    await openAndLogIn(page, task.url);
+    await expect(banner(page)).toBeVisible();
+    await goHome(page);
+    await expect(homeView(page)).toBeVisible();
+    await page.goBack();
+    await expect(banner(page)).toBeVisible();
+
+    await page.route(SAVE_URL, (route) => route.fulfill({ status: 503, json: {} }));
+    const release = await hold(page, SAVE_URL);
+    const saving = page.waitForRequest((request) => request.method() === "PUT");
+    await type(page, "# hin und her");
+    await page.goForward();
+    await saving;
+    await page.goBack();
+    release();
+    await expect(page.getByText("Speicherfehler").first()).toBeVisible();
+    await expect(unsaved(page)).toHaveCount(0);
+
+    // Neither does jumping to a place within the page.
+    await page.evaluate(() => {
+      window.location.hash = "abschnitt";
+    });
+    await page.goBack();
+    await expect(page).toHaveURL(task.url);
+    await expect(unsaved(page)).toHaveCount(0);
+    await expect(editor(page)).toContainText("# hin und her");
+
+    await page.unroute(SAVE_URL);
+    await type(page, "# weiter");
+    await goHome(page);
+    await expect(homeView(page)).toBeVisible();
+    await page.goBack();
+    await expect(editor(page)).toContainText("# hin und her");
+    await expect(editor(page)).toContainText("# weiter");
+  });
+
+  test("a discarded text is gone even if the next address shows the same task", async ({
+    page,
+  }) => {
+    const task = await createTask(page, "exam");
+    await openAndLogIn(page, task.url);
+    await expect(banner(page)).toBeVisible();
+    const learner = await logIn(page, "demo-student", "student");
+    const workspaces = await learner.get<{ id: string; title: string }[]>("/workspaces");
+    const { id } = workspaces.find((workspace) => workspace.title === task.title)!;
+    const visit = (url: string) =>
+      page.evaluate((target) => {
+        window.history.pushState(null, "", target);
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      }, url);
+    await visit(`/app/workspace/${id}`);
+    await expect(editor(page)).toBeVisible();
+
+    await page.route(SAVE_URL, (route) => route.fulfill({ status: 503, json: {} }));
+    await type(page, "# verworfen");
+    await visit(`/app/workspace/${id}?collab=join`);
+    await unsaved(page).getByRole("button", { name: "Ohne Speichern verlassen" }).click();
+    await expect(unsaved(page)).toHaveCount(0);
+    await expect(editor(page)).not.toContainText("# verworfen");
+
+    await page.unroute(SAVE_URL);
+    const saved = page.waitForResponse((response) => response.request().method() === "PUT");
+    await type(page, "# danach");
+    expect((await (await saved).json()) as object).toMatchObject({ outcome: "saved" });
+  });
+
+  test("the browser's buttons work with every spelling of an address", async ({ page }) => {
+    await page.setViewportSize(VIEWPORTS.desktop);
+    await page.goto("/app/frei/python");
+    await expect(editor(page)).toBeVisible();
+    await goHome(page);
+    await expect(homeView(page)).toBeVisible();
+    await page.goBack();
+    await expect(editor(page)).toBeVisible();
+    await expect(page).toHaveURL(/\/app\/frei\/python$/);
+    await page.goForward();
+    await expect(homeView(page)).toBeVisible();
+  });
+
   test("logging out saves the last changes first", async ({ page }) => {
     const task = await createTask(page, "exam");
     await page.setViewportSize(VIEWPORTS.desktop);
@@ -527,12 +613,13 @@ test.describe("Assignments in exam mode (#212)", () => {
     await page.goto(task.url);
     await page.getByLabel(/Gemeinsames Gerät/).first().check();
     const release = await hold(page, OPEN_URL);
+    const seenBeforeExam = await recordBeforeExam(page, "now");
     await page.getByRole("button", { name: "Dev: Schüler", exact: true }).click();
     // Signed in on the link: the loading view follows, not the start page with its old notice.
     await expect(loadingView(page)).toBeVisible();
-    await expect(page.getByText(/Bitte melde dich an/)).toHaveCount(0);
     release();
     await expect(banner(page)).toBeVisible();
+    expect(await seenBeforeExam()).toEqual(["← Zur Startseite"]);
     await type(page, "# geteilt");
     await assertZeroBrowserStorage(page);
     expect(await page.evaluate(async () => (await indexedDB.databases()).length)).toBe(0);

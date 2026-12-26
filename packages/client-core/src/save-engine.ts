@@ -465,7 +465,7 @@ export class SaveEngine {
         fileId,
         content,
         expectedVersion: 0,
-        clientSeq: 0,
+        clientSeq: this.droppedSeqs.get(key) ?? 0,
         lastCollectedNativeSeq: null,
         dirty: false,
         inFlight: false,

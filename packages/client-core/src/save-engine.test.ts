@@ -843,7 +843,12 @@ describe("SaveEngine requests without an answer (#212)", () => {
     engine.registerFile({ workspaceId: "ws_1", fileId: "f_1", content: "v1", version: 1 });
     engine.markDirty("ws_1", "f_1", "new");
     void engine.flushAll("ws_1");
-    expect(requests.map((request) => request.body.clientSeq)).toEqual([2, 3]);
+    engine.discardChanges("ws_1");
+
+    // Also for an edit that arrives before the file is registered again.
+    engine.markDirty("ws_1", "f_1", "newer");
+    void engine.flushAll("ws_1");
+    expect(requests.map((request) => request.body.clientSeq)).toEqual([2, 3, 4]);
     engine.dispose();
   });
 });

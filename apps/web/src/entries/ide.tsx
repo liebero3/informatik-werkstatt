@@ -1214,6 +1214,10 @@ function IdeApp() {
       setSharedDevice(state.sharedDevice);
       setPrincipal(state.principal);
       setAuthPending(false);
+      if (nextUserId !== null) {
+        // In the same render, or the start page with its call to sign in would show up once more.
+        setRouteStatusNotice(null);
+      }
       if (state.principal === null) {
         activeWorkspaceIdRef.current = null;
         setActiveWorkspace(null);
@@ -1752,10 +1756,8 @@ function IdeApp() {
         ? preserveAuthHandoffQuery(targetPath, window.location.search)
         : targetPath;
       if (mode === "push") {
-        if (
-          !ideRoutesEqual(routeRef.current, nextRoute) ||
-          window.location.pathname !== targetPath
-        ) {
+        // After Back and Forward the address is already the new one.
+        if (!ideRoutesEqual(readLocationRoute(), nextRoute)) {
           window.history.pushState({ oideRoute: nextRoute }, "", nextUrl);
         }
       } else if (
@@ -1769,6 +1771,13 @@ function IdeApp() {
     },
     [],
   );
+
+  /** The browser's own buttons change the address before anyone can object. */
+  const restoreAddress = useCallback(() => {
+    if (!ideRoutesEqual(readLocationRoute(), routeRef.current)) {
+      window.history.pushState(null, "", formatIdeRoute(routeRef.current));
+    }
+  }, []);
 
   /**
    * Runs `proceed`, which leaves the open workspace, once everything typed there has reached the
@@ -1801,50 +1810,38 @@ function IdeApp() {
           proceed();
           return;
         }
-        if (!ideRoutesEqual(readLocationRoute(), routeRef.current)) {
-          // The browser's own buttons have already changed the address.
-          window.history.pushState(null, "", formatIdeRoute(routeRef.current));
-        }
+        restoreAddress();
         setBlockedLeave({ workspaceId, isConflict: !isUnsaved, proceed });
       });
     },
-    [saveEngine],
+    [restoreAddress, saveEngine],
   );
 
+  /** Decides for every change of route, also by the browser's buttons, whether the task is left. */
   const navigateToRoute = useCallback(
     (nextRoute: IdeRoute, mode: "push" | "replace" = "push") => {
       if (ideRoutesEqual(routeRef.current, nextRoute)) {
+        // Staying also calls off a leave that is still waiting for its save.
+        leaveSeqRef.current += 1;
+        setBlockedLeave(null);
         showRoute(nextRoute, mode);
-      } else if (!isNavigationLocked) {
+      } else if (isNavigationLocked) {
+        restoreAddress();
+      } else {
         leaveWorkspace(() => showRoute(nextRoute, mode));
       }
     },
-    [isNavigationLocked, leaveWorkspace, showRoute],
+    [isNavigationLocked, leaveWorkspace, restoreAddress, showRoute],
   );
 
   // Sync browser Back/Forward navigation cleanly via popstate.
   useEffect(() => {
-    const handlePopState = () => {
-      if (isNavigationLocked) {
-        window.history.pushState(null, "", formatIdeRoute(routeRef.current));
-        return;
-      }
-      const parsed = readLocationRoute();
-      leaveWorkspace(() => {
-        if (ideRoutesEqual(readLocationRoute(), parsed)) {
-          routeRef.current = parsed;
-          setRoute(parsed);
-        } else {
-          // Left only after the banner had put the old address back.
-          showRoute(parsed, "push");
-        }
-      });
-    };
+    const handlePopState = () => navigateToRoute(readLocationRoute());
     window.addEventListener("popstate", handlePopState);
     return () => {
       window.removeEventListener("popstate", handlePopState);
     };
-  }, [isNavigationLocked, leaveWorkspace, showRoute]);
+  }, [navigateToRoute]);
 
   const closeActiveWorkspace = useCallback(() => {
     const workspaceId = activeWorkspaceIdRef.current;
@@ -6647,6 +6644,8 @@ function IdeApp() {
                       onClick={() => {
                         setBlockedLeave(null);
                         saveEngine.discardChanges(blockedLeave.workspaceId);
+                        // Never keep an editor open whose files the engine no longer knows.
+                        closeActiveWorkspace();
                         blockedLeave.proceed();
                       }}
                     >
