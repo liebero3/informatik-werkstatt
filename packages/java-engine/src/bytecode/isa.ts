@@ -274,20 +274,6 @@ export class FunctionBuilder {
     this.lineTable.addStep(this.code.length, file, line, repeats);
   }
 
-  /** Encloses code that only runs under a condition; see `SourceStepPoint.depth`. */
-  beginPart(): void {
-    this.lineTable.beginPart(this.code.length);
-  }
-
-  endPart(): void {
-    this.lineTable.endPart(this.code.length);
-  }
-
-  /** `true` if the surrounding step has already emitted code on `line`. */
-  isLineInUse(file: number, line: number): boolean {
-    return this.lineTable.isLineInUse(this.code.length, file, line);
-  }
-
   /**
    * Notes that the last instruction only stores the result of a call in `reg`, where nobody
    * reads it. Does nothing if no such instruction was emitted since `fromPc`.
@@ -305,7 +291,7 @@ export class FunctionBuilder {
   }
 
   buildLineTable(): FunctionLineTable {
-    return this.lineTable.build(this.code.length);
+    return this.lineTable.build();
   }
 
   ensureRegs(count: number): void {
@@ -367,6 +353,7 @@ export class FunctionBuilder {
   emitJmpIfZero(reg: number, labelId: number): this {
     const pc = this.code.length;
     this.code.push(encodeAsBx(OpCode.JMP_IF_ZERO, reg, 0));
+    this.lineTable.addIdle(pc);
     this.fixups.push({ pc, labelId, kind: "AsBx" });
     return this;
   }
@@ -374,6 +361,7 @@ export class FunctionBuilder {
   emitJmpIfNz(reg: number, labelId: number): this {
     const pc = this.code.length;
     this.code.push(encodeAsBx(OpCode.JMP_IF_NZ, reg, 0));
+    this.lineTable.addIdle(pc);
     this.fixups.push({ pc, labelId, kind: "AsBx" });
     return this;
   }
