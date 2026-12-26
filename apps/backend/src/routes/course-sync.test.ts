@@ -15,6 +15,7 @@ import {
   type CourseSyncResponse,
   type CourseSyncTask,
   type SchoolRole,
+  type TaskHint,
   type WorkspaceDetail,
 } from "@oide/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -375,8 +376,7 @@ ${names.map((name) => `      - path: ${name}\n`).join("")}`,
       const first = await cli(token, "--course", slug);
       expect(first.code, first.output).toBe(0);
       expect(first.output).toContain("Musterlösung: loesung/Schlange.java");
-      expect(first.output).toContain("gestufte Hilfen (hints)");
-      expect(JSON.stringify(dump())).not.toMatch(/MUSTERLOESUNG|FEHLVORSTELLUNG|Zähle mit/);
+      expect(JSON.stringify(dump())).not.toMatch(/MUSTERLOESUNG|FEHLVORSTELLUNG/);
       const course = (await call(teacher, "GET", "/courses")).json() as Array<{ title: string }>;
       expect(course.map((c) => c.title)).toEqual(["Informatik aus dem LMS"]);
 
@@ -389,6 +389,10 @@ ${names.map((name) => `      - path: ${name}\n`).join("")}`,
       expect(contents(ws)).toEqual({
         "Schlange.java": STARTER,
         "SchlangeTest.java": VISIBLE_TEST,
+      });
+      expect(ws.hints).toEqual({
+        unlocked: [{ level: 1, title: "Tipp", body: "Zähle mit." }],
+        lockedCount: 0,
       });
       expect(ws.files.find((f) => f.path === "SchlangeTest.java")!.readOnly).toBe(true);
 
@@ -816,6 +820,156 @@ ${names.map((name) => `      - path: ${name}\n`).join("")}`,
       expect(result.missing).toEqual([
         { slug: "q1/nur-im-kurs", title: "Warteschlange", action: "kept", synced: false },
       ]);
+    });
+  });
+
+  describe("hints", () => {
+    let teacher: Account;
+    let learner: Account;
+    let token: string;
+    const slug = "q1/schlange";
+    const FIRST: TaskHint = { level: 1, title: "Tipp", body: "Zähle mit." };
+    const SECOND: TaskHint = { level: 2, unlockAfterFailedRuns: 2, title: "Zaunkönig", body: "+ 1" };
+    const withHints = (hints?: TaskHint[], extra: Partial<CourseSyncRequest> = {}) =>
+      request([syncTask(slug, hints !== undefined ? { manifest: { hints } } : {})], extra);
+
+    beforeEach(async () => {
+      teacher = addUser("lehrkraft", "teacher");
+      learner = addUser("anna", "student");
+      token = await createKey(teacher);
+    });
+
+    const syncedChanges = async (body: CourseSyncRequest) =>
+      (await synced(token, body)).tasks[0]!.changes;
+    const storedHints = async () => (await detail(teacher, slug)).hints;
+
+    it("are added, changed and removed with the directory, and unchanged ones are no change", async () => {
+      await synced(token, withHints());
+      expect(await storedHints()).toEqual([]);
+
+      expect(await syncedChanges(withHints([SECOND, FIRST]))).toEqual(["hints"]);
+      expect(await storedHints()).toEqual([FIRST, SECOND]);
+      const before = dump();
+      // Order and gaps in the levels mean nothing.
+      expect(await syncedChanges(withHints([FIRST, { ...SECOND, level: 7 }]))).toEqual([]);
+      expect(dump()).toEqual(before);
+
+      const changed = { ...FIRST, body: "Zähle genau mit." };
+      expect(await syncedChanges(withHints([changed]))).toEqual(["hints"]);
+      expect(await storedHints()).toEqual([changed]);
+
+      // `hints` is gone from oide.yaml.
+      expect(await syncedChanges(withHints())).toEqual(["hints"]);
+      expect(await storedHints()).toEqual([]);
+      expect(await syncedChanges(withHints())).toEqual([]);
+    });
+
+    it("written in the cockpit are not lost", async () => {
+      await synced(token, withHints());
+      await patch(teacher, await detail(teacher, slug), { hints: [SECOND] });
+      const own = [{ ...SECOND, level: 1 }];
+      expect(await syncedChanges(withHints())).toEqual([]);
+      expect(await storedHints()).toEqual(own);
+
+      const refused = await sync(token, withHints([FIRST]));
+      expect(refused.statusCode).toBe(409);
+      expect(problemsOf(refused)[0]!.message).toContain("(Hilfen)");
+      expect(await storedHints()).toEqual(own);
+      expect((await synced(token, withHints([FIRST], { overwrite: true }))).tasks[0]!.overwritten)
+        .toEqual(["hints"]);
+
+      // Changed after they came from the directory, then removed there.
+      await patch(teacher, await detail(teacher, slug), { hints: [FIRST, SECOND] });
+      expect((await sync(token, withHints())).statusCode).toBe(409);
+      expect(await storedHints()).toEqual([FIRST, SECOND]);
+    });
+
+    it("without a text are refused before anything is written", async () => {
+      const refused = await sync(token, withHints([{ ...FIRST, body: "  " }]));
+      expect(refused.statusCode).toBe(400);
+      expect(problemsOf(refused)).toEqual([
+        {
+          slug,
+          code: "assignment_hints_incomplete",
+          message: "Bitte jeder Hilfe einen Titel und einen Text geben.",
+        },
+      ]);
+      expect((await call(teacher, "GET", "/courses")).json()).toEqual([]);
+    });
+
+    it("keep the failed checks learners already have", async () => {
+      vi.spyOn(backend.graderService, "grade").mockResolvedValue({
+        ok: true,
+        engine: "java",
+        passed: false,
+        summary: "",
+        totalTests: 1,
+        passedTests: 0,
+        failedTests: 1,
+        tests: [{ name: "Versteckter Test #1", hidden: true, passed: false }],
+        durationMs: 1,
+      });
+      await synced(token, withHints([FIRST, SECOND]));
+      enroll(Number(courseId()), learner, "student");
+      const { id } = await detail(teacher, slug);
+      const ws = await open(learner, id);
+      const locked = await call(learner, "POST", `/workspaces/${ws.id}/grade`, {});
+      expect(locked.body).not.toContain("Zaunkönig");
+      expect((locked.json() as WorkspaceDetail).hints).toMatchObject({
+        lockedCount: 1,
+        failedChecksUntilNext: 1,
+      });
+
+      // One failed check is enough for the new hint; a third one still waits.
+      const third = { ...SECOND, level: 3, unlockAfterFailedRuns: 5, title: "Wiedehopf" };
+      await synced(token, withHints([FIRST, { ...SECOND, unlockAfterFailedRuns: 1 }, third]));
+      const reopened = await open(learner, id);
+      expect(reopened.hints).toMatchObject({ lockedCount: 1, failedChecksUntilNext: 4 });
+      expect(reopened.hints!.unlocked.map((h) => h.title)).toEqual(["Tipp", "Zaunkönig"]);
+
+      // Not even a time without any hints resets them.
+      await synced(token, withHints());
+      expect((await open(learner, id)).hints).toBeUndefined();
+      await synced(token, withHints([FIRST, SECOND]));
+      expect((await open(learner, id)).hints).toMatchObject({ failedChecksUntilNext: 1 });
+    });
+
+    it("stay out of exams, and those of a running exam cannot be changed", async () => {
+      const exam = (hints: TaskHint[]) =>
+        syncTask("q1/klausur", {
+          manifest: {
+            visibility: "exam_vault",
+            pedagogy: { layer: "exam", preset: "exam" },
+            exam: { mode: "exam", durationMinutes: 90 },
+            hints,
+          },
+        });
+      await synced(token, request([syncTask(slug), exam([FIRST])]));
+      enroll(Number(courseId()), learner, "student");
+      const { id } = await patch(teacher, await detail(teacher, "q1/klausur"), {
+        visibility: "visible",
+      });
+      const res = await call(learner, "POST", `/assignments/${id}/open`);
+      expect(res.statusCode, res.body).toBe(201);
+      expect(res.json()).toMatchObject({ helpDisabled: true });
+      expect(res.json()).not.toHaveProperty("hints");
+      expect(res.body).not.toContain(FIRST.body);
+
+      // The other task of the same sync does not change either.
+      const before = dump();
+      const other = syncTask(slug, { manifest: { title: "Neu", hints: [FIRST] } });
+      const refused = await sync(token, request([other, exam([SECOND])]));
+      expect(refused.statusCode).toBe(409);
+      expect(problemsOf(refused)).toEqual([
+        {
+          slug: "q1/klausur",
+          code: "assignment_exam_running",
+          message: expect.stringContaining("Lernende bearbeiten diese Klausur gerade."),
+        },
+      ]);
+      expect(dump()).toEqual(before);
+      // Without a change of the exam the rest goes through.
+      expect(await syncedChanges(request([other, exam([FIRST])]))).toEqual(["title", "hints"]);
     });
   });
 

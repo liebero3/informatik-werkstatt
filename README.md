@@ -114,8 +114,9 @@ node packages/cli/dist/bin.js sync --dir ./curriculum --course <course-slug>
 - **All or nothing:** if one task cannot be taken over, for example because a hidden test cannot be evaluated, nothing is written and every problem is listed.
 - **Learners at work:** protected files and hidden tests are updated everywhere, files learners edit are never touched. Submissions and exams stay as they are.
 - **Changes made in the cockpit** since the last sync are never replaced silently. The sync stops and names them; `--overwrite` replaces them.
+- **Hints** come from `hints` in `oide.yaml`. Removing them there removes them in the course; hints written in the cockpit stay if the file never had any. Failed checks already counted for a learner are kept.
 - **Assignments missing in the directory** stay in the course and are reported. `--archive-missing` archives those that came from an earlier sync.
-- **Stays on your computer:** sample solutions, misconception checks, B variants and files `oide.yaml` does not mention. Not transferred yet: hints, `runtime`, `exam` and `docks` settings, `databases`, block titles and goals, test weights and timeouts.
+- **Stays on your computer:** sample solutions, misconception checks, B variants and files `oide.yaml` does not mention. Not transferred yet: `runtime`, `exam` and `docks` settings, `databases`, block titles and goals, test weights and timeouts.
 - **Exam tasks** are created as drafts that learners cannot see. To release one, choose "Archivieren" and then "Wieder sichtbar machen" in the cockpit.
 - **Limits:** 8 MiB per sync, 1 MiB and UTF-8 text per file, 30 files per task.
 

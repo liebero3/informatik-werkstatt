@@ -34,6 +34,8 @@ export const CourseSyncManifestSchema = Type.Object({
   }),
   files: task.files,
   testing: task.testing,
+  /** An empty list removes them; missing hints see `valuesOfTask` in the backend. */
+  hints: task.hints,
   exam: task.exam,
 });
 export type CourseSyncManifest = Static<typeof CourseSyncManifestSchema>;
@@ -88,6 +90,7 @@ export const COURSE_SYNC_FIELD_LABELS_DE = {
   continueFromSlug: "Vorgängeraufgabe",
   instructionsMarkdown: "Auftrag",
   starterFiles: "Dateien",
+  hints: "Hilfen",
 } as const;
 export type CourseSyncField = keyof typeof COURSE_SYNC_FIELD_LABELS_DE;
 

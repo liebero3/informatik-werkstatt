@@ -5,6 +5,7 @@ import {
   COURSE_SYNC_FIELD_LABELS_DE,
   isExamTask,
   mapTaskFilesToAssignment,
+  mapTaskHintsToAssignment,
   Value,
   type CourseSyncField,
   type CourseSyncProblem,
@@ -22,6 +23,7 @@ import {
   type ProtectedFileSyncInput,
   type WorkspaceFileChange,
 } from "./assignment-files.js";
+import { readAssignmentHints } from "./assignment-hints.js";
 import {
   ASSIGNMENT_COLUMNS,
   AssignmentWriteError,
@@ -89,8 +91,11 @@ function byPath(a: { readonly path: string }, b: { readonly path: string }): num
   return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
 }
 
-/** What the directory says. `undefined`: the directory does not say anything about it. */
-function valuesOfTask(task: CourseSyncTask): SyncedValues {
+/**
+ * What the directory says. `undefined`: the directory does not say anything about it. Hints that
+ * are gone from `oide.yaml` are removed if they came from there; others belong to the cockpit.
+ */
+function valuesOfTask(task: CourseSyncTask, synced: SyncedHashes | undefined): SyncedValues {
   const { manifest, files } = task;
   const mapping = mapTaskFilesToAssignment(manifest, files);
   const refused = [
@@ -114,6 +119,10 @@ function valuesOfTask(task: CourseSyncTask): SyncedValues {
     continueFromSlug: task.continueFromSlug ?? null,
     instructionsMarkdown: task.instructionsMarkdown,
     starterFiles: [...mapping.starterFiles].sort(byPath),
+    hints:
+      manifest.hints !== undefined || synced?.hints !== undefined
+        ? mapTaskHintsToAssignment(manifest)
+        : undefined,
   };
 }
 
@@ -126,6 +135,7 @@ function valuesOfAssignment(row: AssignmentRow): SyncedValues {
     continueFromSlug: row.continue_from_slug,
     instructionsMarkdown: row.instructions_md,
     starterFiles: [...normalizeStarterFiles(readStarterFiles(row))].sort(byPath),
+    hints: [...readAssignmentHints(row)],
   };
 }
 
@@ -134,10 +144,10 @@ function hashOf(value: unknown): string {
 }
 
 function isEmptyValue(value: unknown): boolean {
-  return value === null || value === "" || (Array.isArray(value) && value.length === 0);
+  return value === undefined || value === null || value === "" || (Array.isArray(value) && value.length === 0);
 }
 
-/** Hashes as the last sync left them; `undefined` if the assignment was never part of a sync. */
+/** Hashes of the filled fields as the last sync left them; `undefined` if the assignment was never part of a sync. */
 function readSyncedHashes(row: AssignmentRow): SyncedHashes | undefined {
   const hashes = parseAssignmentConfig(row.config_json)["courseSync"];
   return typeof hashes === "object" && hashes !== null ? (hashes as SyncedHashes) : undefined;
@@ -146,7 +156,7 @@ function readSyncedHashes(row: AssignmentRow): SyncedHashes | undefined {
 /** Not a change of the assignment, so its concurrency token stays valid. */
 function rememberSyncedValues(db: DatabaseSync, row: AssignmentRow, values: SyncedValues): void {
   const courseSync = Object.fromEntries(
-    SYNC_FIELDS.filter((field) => values[field] !== undefined).map((field) => [
+    SYNC_FIELDS.filter((field) => !isEmptyValue(values[field])).map((field) => [
       field,
       hashOf(values[field]),
     ]),
@@ -165,7 +175,7 @@ function editedInCockpit(
 ): readonly CourseSyncField[] {
   return differing.filter((field) => {
     const hash = synced?.[field];
-    // Never synced: filling an empty field, e.g. of an assignment created from the LMS, is fine.
+    // The last sync left it empty, or there was none, e.g. for an assignment created from the LMS.
     return hash === undefined ? !isEmptyValue(current[field]) : hash !== hashOf(current[field]);
   });
 }
@@ -382,8 +392,9 @@ function runSync(run: SyncRun): CourseSyncResult {
 
   const writeTask = (task: CourseSyncTask, position: number): void => {
     const { slug } = task.manifest;
-    const wanted = valuesOfTask(task);
     const existing = findAssignmentBySlug(db, course.id, slug);
+    const synced = existing !== undefined ? readSyncedHashes(existing) : undefined;
+    const wanted = valuesOfTask(task, synced);
     let row: AssignmentRow;
     let changes: readonly CourseSyncField[] = [];
     let edited: readonly CourseSyncField[] = [];
@@ -404,7 +415,6 @@ function runSync(run: SyncRun): CourseSyncResult {
       changes = SYNC_FIELDS.filter(
         (field) => wanted[field] !== undefined && hashOf(wanted[field]) !== hashOf(current[field]),
       );
-      const synced = readSyncedHashes(existing);
       edited = editedInCockpit(synced, current, changes);
       if (edited.length > 0 && request.overwrite !== true) {
         throw new CourseSyncError(409, COURSE_SYNC_CONFLICT_CODE, "", [

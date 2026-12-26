@@ -473,7 +473,8 @@ describe("@oide/cli Course-as-Code sync", () => {
       "tests/extra/MainTest.java",
     ]);
     expect(task!.instructionsMarkdown).toBe("Zähle die Elemente.");
-    expect(JSON.stringify(task)).not.toMatch(/GEHEIM|Denke an null/);
+    expect(JSON.stringify(task)).not.toContain("GEHEIM");
+    expect(task!.manifest.hints).toEqual([{ level: 1, title: "Tipp", body: "Denke an null." }]);
     expect(plan.plan!.tasks[0]!.files.map((f) => f.mode)).toEqual(["editable", "hidden"]);
 
     const text = formatSyncReport(await executeCourseSync({ courseDir: course, dryRun: true })).join(
@@ -481,7 +482,7 @@ describe("@oide/cli Course-as-Code sync", () => {
     );
     expect(text).toContain("Musterlösung: loesung/Main.java");
     expect(text).toContain("Beispiele für Fehlvorstellungen: fehler/Main.java");
-    expect(text).toContain("gestufte Hilfen (hints): überträgt „oide sync“ noch nicht");
+    expect(text).not.toContain("hints");
     expect(text).toContain("Nur auf diesem Rechner geprüft");
   });
 

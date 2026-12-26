@@ -327,8 +327,6 @@ function defaultFetch(
 /** Settings without a place in an assignment. They must not get lost without a word. */
 function listNotTransferred(task: OideTaskYamlV1): readonly string[] {
   return [
-    // Goes away with `mapTaskHintsToAssignment` (#188).
-    ...((task.hints ?? []).length > 0 ? ["gestufte Hilfen (hints)"] : []),
     ...(task.runtime !== undefined ? ["Laufzeit-Einstellungen (runtime)"] : []),
     ...(task.exam !== undefined ? ["Prüfungs-Einstellungen (exam)"] : []),
   ];
@@ -336,7 +334,7 @@ function listNotTransferred(task: OideTaskYamlV1): readonly string[] {
 
 /** Only what the server needs to know; see `CourseSyncManifestSchema`. */
 function toSyncManifest(task: OideTaskYamlV1): CourseSyncManifest {
-  const { slug, title, module, visibility, pedagogy, files, testing, exam } = task;
+  const { slug, title, module, visibility, pedagogy, files, testing, hints, exam } = task;
   return {
     slug,
     title,
@@ -345,6 +343,7 @@ function toSyncManifest(task: OideTaskYamlV1): CourseSyncManifest {
     pedagogy: { layer: pedagogy.layer, preset: pedagogy.preset },
     files,
     ...(testing !== undefined ? { testing } : {}),
+    ...(hints !== undefined ? { hints } : {}),
     ...(exam !== undefined ? { exam } : {}),
   };
 }
