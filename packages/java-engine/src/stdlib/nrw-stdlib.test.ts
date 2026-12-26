@@ -375,7 +375,10 @@ const NRW_CASES: readonly NrwOracleCase[] = [
   },
 ];
 
-describe("NRW Abitur Stdlib (All 9 Pure-Java Classes) + OpenJDK 25 Differential Oracle", () => {
+/** Every case compiles and runs in a real JVM, which takes several seconds on a busy machine. */
+const ORACLE_TIMEOUT_MS = 30_000;
+
+describe("NRW Abitur Stdlib (All 9 Pure-Java Classes) + OpenJDK 25 Differential Oracle", { timeout: ORACLE_TIMEOUT_MS }, () => {
   const oracleAvailable = isJavaOracleAvailable();
   let oracle: WarmJavaOracle | null = null;
 

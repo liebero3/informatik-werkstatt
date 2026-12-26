@@ -464,7 +464,10 @@ const JAVA21_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
   },
 ];
 
-describe("Java 21 Records, Enums & instanceof Pattern Matching — OpenJDK 25.0.5 Differential Oracle", () => {
+/** Every case compiles and runs in a real JVM, which takes several seconds on a busy machine. */
+const ORACLE_TIMEOUT_MS = 30_000;
+
+describe("Java 21 Records, Enums & instanceof Pattern Matching — OpenJDK 25.0.5 Differential Oracle", { timeout: ORACLE_TIMEOUT_MS }, () => {
   let oracle: WarmJavaOracle | null = null;
   let oracleCasesRun = 0;
   let totalOracleMs = 0;

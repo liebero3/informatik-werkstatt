@@ -255,7 +255,10 @@ const Q2_ORACLE_CASES: readonly Q2OracleCase[] = [
   },
 ];
 
-describe("Q2 Collections & StringBuilder — OpenJDK 25.0.5 Differential Oracle", () => {
+/** Every case compiles and runs in a real JVM, which takes several seconds on a busy machine. */
+const ORACLE_TIMEOUT_MS = 30_000;
+
+describe("Q2 Collections & StringBuilder — OpenJDK 25.0.5 Differential Oracle", { timeout: ORACLE_TIMEOUT_MS }, () => {
   const oracleAvailable = isJavaOracleAvailable();
   let oracle: WarmJavaOracle | null = null;
 

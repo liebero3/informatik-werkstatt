@@ -1482,7 +1482,10 @@ const DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
   },
 ];
 
-describe("End-to-End Java-to-Bytecode Execution & OpenJDK 25 Differential Oracle", () => {
+/** Every case compiles and runs in a real JVM, which takes several seconds on a busy machine. */
+const ORACLE_TIMEOUT_MS = 30_000;
+
+describe("End-to-End Java-to-Bytecode Execution & OpenJDK 25 Differential Oracle", { timeout: ORACLE_TIMEOUT_MS }, () => {
   const oracleAvailable = isJavaOracleAvailable();
   const jdkInfo = resolveLocalJdk();
   const oracle = oracleAvailable ? new WarmJavaOracle() : null;
