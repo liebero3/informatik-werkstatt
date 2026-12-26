@@ -289,6 +289,61 @@ export function getBlockRange(
   return (getBlocksAt(doc, shared.from) ?? []).slice(first, last! + 1).map(({ id }) => id);
 }
 
+/**
+ * The next end of a range when it grows or shrinks by one block, or `toId` at the edge of the
+ * list. If `toId` lies inside a bracket of the range, the bracket is the end that moves.
+ */
+export function stepRangeEnd(
+  doc: BlockProgramDocument,
+  fromId: string,
+  toId: string,
+  direction: "up" | "down",
+): string {
+  const range = getBlockRange(doc, fromId, toId);
+  const around = findBlockPath(doc, toId)?.ancestors.map(({ blockId }) => blockId) ?? [];
+  const endId = [...around, toId].find((id) => range.includes(id)) ?? toId;
+  const point = getPointBefore(doc, endId);
+  const next =
+    point === null
+      ? undefined
+      : getBlocksAt(doc, point)?.[point.index + (direction === "up" ? -1 : 1)];
+  return next?.id ?? endId;
+}
+
+export interface EditingPlace {
+  readonly selectedBlockId: string | null;
+  /** `null` stands for the end of the program. */
+  readonly mark: InsertionPoint | null;
+}
+
+/**
+ * Selection and insertion mark after the program changed from `before` to `after` by undo or from
+ * outside. A mark right below or behind the selected block goes with it; if the block is gone, the
+ * mark takes its place. What no longer exists is forgotten and does not come back later.
+ */
+export function followChange(
+  before: BlockProgramDocument,
+  after: BlockProgramDocument,
+  { selectedBlockId, mark }: EditingPlace,
+): EditingPlace {
+  const keepValid = (point: InsertionPoint | null): InsertionPoint | null =>
+    point !== null && isValidInsertionPoint(after, point) ? point : null;
+  if (selectedBlockId === null) {
+    return { selectedBlockId, mark: keepValid(mark) };
+  }
+  if (findBlockPath(after, selectedBlockId) === null) {
+    return { selectedBlockId: null, mark: keepValid(getPointBefore(before, selectedBlockId)) };
+  }
+  const getPoint = [getPointBelow, getPointAfter].find((getCandidate) => {
+    const point = getCandidate(before, selectedBlockId);
+    return point !== null && mark !== null && isSameInsertionPoint(point, mark);
+  });
+  return {
+    selectedBlockId,
+    mark: getPoint === undefined ? keepValid(mark) : getPoint(after, selectedBlockId),
+  };
+}
+
 /** All block ids from top to bottom as seen on screen. */
 export function flattenBlockIds(doc: BlockProgramDocument): readonly string[] {
   const ids: string[] = [];

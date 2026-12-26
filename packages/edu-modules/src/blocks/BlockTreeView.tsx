@@ -533,6 +533,7 @@ export function BlockTreeView(props: BlockTreeViewProps) {
   const [foldedIds, setFoldedIds] = useState<readonly string[]>([]);
   const [openElseIds, setOpenElseIds] = useState<readonly string[]>([]);
   const treeRef = useRef<HTMLDivElement | null>(null);
+  const isDragging = props.dropPoint !== undefined;
   const isEditable = props.readOnly !== true && onSelectInsertionPoint !== undefined;
   // A picture of a program (no callbacks) always shows everything.
   const canFold =
@@ -551,6 +552,9 @@ export function BlockTreeView(props: BlockTreeViewProps) {
   }, [insertionPoint]);
 
   useEffect(() => {
+    if (isDragging) {
+      return; // the drop point is shown instead of the mark
+    }
     const seam = treeRef.current?.querySelector(".oide-blk-seam[data-active=true]");
     if (onMarkVisibilityChange === undefined || seam == null) {
       onMarkVisibilityChange?.("hidden");
@@ -569,7 +573,7 @@ export function BlockTreeView(props: BlockTreeViewProps) {
     observer.observe(seam);
     return () => observer.disconnect();
     // `isEditable` decides whether the mark is drawn at all.
-  }, [doc, foldedIds, insertionPoint, isEditable, onMarkVisibilityChange]);
+  }, [doc, foldedIds, insertionPoint, isDragging, isEditable, onMarkVisibilityChange]);
 
   const tree: TreeProps = { ...props, openElseIds };
   return (

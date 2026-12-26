@@ -161,6 +161,78 @@ describe("BlockTreeView", () => {
     await show(true);
     expect(running).toBe(0);
   });
+
+  describe("reports where the insertion mark is", () => {
+    /** Every mark that is drawn counts as visible. */
+    let reported: string | null = null;
+    beforeEach(() => {
+      reported = null;
+      vi.stubGlobal(
+        "IntersectionObserver",
+        class {
+          constructor(private readonly report: (entries: readonly unknown[]) => void) {}
+          observe(): void {
+            this.report([{ isIntersecting: true, boundingClientRect: { top: 0 }, rootBounds: null }]);
+          }
+          disconnect(): void {}
+        },
+      );
+    });
+    const start = { fiberId: maze.fibers[0]!.id, branch: "blocks", index: 0 } as const;
+    const watch = () => {
+      const root = new FakeNode("root");
+      const fixed = {
+        onSelectInsertionPoint: () => {},
+        onMarkVisibilityChange: (visibility: string) => {
+          reported = visibility;
+        },
+      };
+      return (props: BlockTreeViewProps) =>
+        act(() => {
+          render(h(BlockTreeView, { ...fixed, ...props }) as ComponentChild, root as unknown as Element);
+        });
+    };
+
+    it("again after a drag that ended because the program changed", async () => {
+      const show = watch();
+      await show({ doc: maze, insertionPoint: start });
+      expect(reported).toBe("visible");
+      await show({ doc: maze, insertionPoint: start, dropPoint: null });
+      // The drag only notices the new program after it was drawn once
+      const changed = { ...maze };
+      await show({ doc: changed, insertionPoint: start, dropPoint: null });
+      await show({ doc: changed, insertionPoint: start });
+      expect(reported).toBe("visible");
+    });
+
+    it("also in a Sonst that opens for it", async () => {
+      const condition: BlockProgramDocument = {
+        ...maze,
+        fibers: [
+          {
+            id: "main",
+            trigger: "on_start",
+            blocks: [
+              {
+                id: "if",
+                kind: "if_else",
+                cond: { kind: "boolean", value: true },
+                thenBody: [],
+                elseBody: [],
+              },
+            ],
+          },
+        ],
+      };
+      const show = watch();
+      await show({ doc: condition, insertionPoint: { fiberId: "main", branch: "blocks", index: 0 } });
+      await show({
+        doc: condition,
+        insertionPoint: { fiberId: "main", containerBlockId: "if", branch: "elseBody", index: 0 },
+      });
+      expect(reported).toBe("visible");
+    });
+  });
 });
 
 describe("BlockPalette", () => {

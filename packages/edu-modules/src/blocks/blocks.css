@@ -885,12 +885,11 @@
     flex: none;
   }
 
-  /* Covers the palette while a block is dragged. */
+  /* Covers the palette while a block is dragged. Side by side, it fits a sheet with one row. */
   .oide-blk-bin {
     position: absolute;
     inset: 0;
     display: flex;
-    flex-direction: column;
     align-items: center;
     justify-content: center;
     gap: 8px;
@@ -922,6 +921,10 @@
         border-right: 1px solid var(--oide-border-strong);
         border-radius: 0;
         box-shadow: none;
+      }
+
+      .oide-blk-bin {
+        flex-direction: column;
       }
 
       .oide-blk-palette-items > .oide-blocks-palette-btn {

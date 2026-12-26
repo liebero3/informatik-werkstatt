@@ -25,6 +25,7 @@ import { openBlockProgram, prepareBlockEdit } from "./program-source.js";
 import {
   findBlockPath,
   flattenBlockIds,
+  followChange,
   getBlockRange,
   getBlocksAt,
   getFiberEndPoint,
@@ -33,6 +34,8 @@ import {
   getPointBefore,
   getPointBelow,
   isValidInsertionPoint,
+  stepRangeEnd,
+  type EditingPlace,
   type InsertionPoint,
 } from "./selection.js";
 
@@ -137,6 +140,25 @@ export function useBlockEditor({
   );
   const isWrapping = wrapIds.length > 0;
 
+  const goTo = useCallback((place: EditingPlace) => {
+    setSelectedBlockId(place.selectedBlockId);
+    setMark(place.mark);
+  }, []);
+
+  // The program can change from outside at any time. After own steps this changes nothing.
+  const shownDocRef = useRef(doc);
+  useLayoutEffect(() => {
+    goTo(followChange(shownDocRef.current, doc, { selectedBlockId, mark }));
+    shownDocRef.current = doc;
+  }, [doc]);
+
+  // A choice that ended (block gone, program frozen) must not come back by itself.
+  useLayoutEffect(() => {
+    if (!isWrapping) {
+      setWrapChoice(null);
+    }
+  }, [isWrapping]);
+
   /** Scrolls once the pending render is on screen; the last selector matters most. */
   const scrollIntoView = useCallback((...selectors: readonly string[]) => {
     requestAnimationFrame(() => {
@@ -159,17 +181,26 @@ export function useBlockEditor({
   // Moved, deleted and unfolded parts take the focused button with them: put the focus back.
   useLayoutEffect(applyPendingFocus, [applyPendingFocus, doc, insertionPoint]);
 
-  /** Focuses a part of the pane with the next render, or one later if a script unfolds first. */
+  /**
+   * Focuses a part of the pane with the next render, or one later if a script unfolds first. If
+   * it cannot be seen even then, the request ends: it must not take the focus away later.
+   */
   const requestFocus = useCallback(
     (selector: string) => {
       pendingFocusRef.current = selector;
-      requestAnimationFrame(applyPendingFocus);
+      requestAnimationFrame(() => {
+        applyPendingFocus();
+        if (pendingFocusRef.current === selector) {
+          pendingFocusRef.current = null;
+        }
+      });
     },
     [applyPendingFocus],
   );
 
-  /** Hints about the previous step end with the next one. */
+  /** Hints about the previous step end with the next one, and so does the way back. */
   const clearHints = useCallback(() => {
+    returnsToProgramRef.current = false;
     setWrapChoice(null);
     setDeletedTextDe(null);
   }, []);
@@ -253,6 +284,15 @@ export function useBlockEditor({
     requestFocus(`${ACTIVE_SEAM} button`);
   }, [insertionPoint, requestFocus, scrollIntoView]);
 
+  /** Puts the focus back into the program. A new mark object unfolds the script around it. */
+  const returnToProgram = useCallback(
+    (blockId: string | null) => {
+      setMark({ ...insertionPoint });
+      requestFocus(blockId === null ? `${ACTIVE_SEAM} button` : nameSelector(blockId));
+    },
+    [insertionPoint, requestFocus],
+  );
+
   /** Selects a block from outside the tree (stage, code) and brings it into view. */
   const revealBlock = useCallback(
     (blockId: string) => {
@@ -266,6 +306,7 @@ export function useBlockEditor({
     (item: PaletteItem) => {
       const nextDoc = insertAt(doc, insertionPoint, item.block);
       const inserted = getBlocksAt(nextDoc, insertionPoint)?.[insertionPoint.index];
+      const returnsToProgram = returnsToProgramRef.current;
       if (inserted === undefined || !commit(nextDoc)) {
         return;
       }
@@ -276,8 +317,7 @@ export function useBlockEditor({
       }
       setAnnouncement(`${item.labelDe} eingefügt ${describeInsertionPointDe(doc, insertionPoint)}.`);
       scrollIntoView(ACTIVE_SEAM, rowSelector(inserted.id));
-      if (returnsToProgramRef.current) {
-        returnsToProgramRef.current = false;
+      if (returnsToProgram) {
         requestFocus(nameSelector(inserted.id));
       }
     },
@@ -292,10 +332,8 @@ export function useBlockEditor({
 
   const leavePalette = useCallback(() => {
     returnsToProgramRef.current = false;
-    requestFocus(
-      selectedBlockId === null ? `${ACTIVE_SEAM} button` : nameSelector(selectedBlockId),
-    );
-  }, [requestFocus, selectedBlockId]);
+    returnToProgram(selectedBlock?.id ?? null);
+  }, [returnToProgram, selectedBlock]);
 
   const replaceBlock = useCallback(
     (block: BlockNode) => {
@@ -415,9 +453,9 @@ export function useBlockEditor({
   const cancelWrap = useCallback(() => {
     setWrapChoice(null);
     if (wrapChoice !== null) {
-      requestFocus(nameSelector(wrapChoice.fromId));
+      returnToProgram(wrapChoice.fromId);
     }
-  }, [requestFocus, wrapChoice]);
+  }, [returnToProgram, wrapChoice]);
 
   const wrapBlocks = useCallback(
     (kind: WrapperKind) => {
@@ -465,9 +503,8 @@ export function useBlockEditor({
       if (returned !== undefined) {
         selectIn(nextDoc, returned);
         scrollIntoView(rowSelector(returned));
-      } else if (selectedBlockId !== null && !nextIds.includes(selectedBlockId)) {
-        setSelectedBlockId(null);
-        setMark(getPointBefore(doc, selectedBlockId));
+      } else {
+        goTo(followChange(doc, nextDoc, { selectedBlockId, mark }));
       }
       if (focusProgram) {
         const target =
@@ -485,7 +522,9 @@ export function useBlockEditor({
     },
     [
       doc,
+      goTo,
       history,
+      mark,
       onChange,
       readOnly,
       requestFocus,
@@ -569,12 +608,7 @@ export function useBlockEditor({
       } else if (event.shiftKey && isArrow) {
         const { fromId, toId } =
           isWrapping && wrapChoice !== null ? wrapChoice : { fromId: blockId, toId: blockId };
-        const point = getPointBefore(doc, toId);
-        const next =
-          point === null
-            ? undefined
-            : getBlocksAt(doc, point)?.[point.index + (direction === "up" ? -1 : 1)];
-        run(() => extendWrap(fromId, next?.id ?? toId));
+        run(() => extendWrap(fromId, stepRangeEnd(doc, fromId, toId, direction)));
       } else if (event.key === "Escape" && isWrapping) {
         run(cancelWrap);
       } else if (event.key === "Enter" && isWrapping) {

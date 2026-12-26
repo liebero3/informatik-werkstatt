@@ -291,6 +291,31 @@ test.describe("Blocks: tapping, dragging, keyboard (#149)", () => {
       await expect(page.locator(".oide-blk-card")).toContainText("„Stiftdicke 3“ gelöscht.");
     });
 
+    test("the bin fits into a sheet with a single row of blocks", async ({ page }) => {
+      await openBlocks(page, VIEWPORTS.tabletPortrait);
+      // Tasks with few blocks have no categories and only one row
+      await page.addStyleTag({
+        content: ".oide-blk-categories, .oide-blocks-palette-btn:nth-child(n+4) { display: none !important; }",
+      });
+      const finger = await Finger.on(page);
+      const start = await centerOf(grip(page, "Stiftdicke 3"));
+      const sheet = page.locator("#oide-blocks-palette-drawer");
+      const target = await centerOf(sheet);
+      expect((await sheet.boundingBox())!.height).toBeLessThan(80);
+      await finger.down(start);
+      await finger.move(start, target);
+      const bin = sheet.locator(".oide-blk-bin");
+      await expect(bin).toHaveAttribute("data-over", "true");
+      const outer = (await bin.boundingBox())!;
+      for (const part of [bin.locator("svg"), bin.getByText("Hier loslassen zum Löschen")]) {
+        const inner = (await part.boundingBox())!;
+        expect(inner.y).toBeGreaterThanOrEqual(outer.y + 3);
+        expect(inner.y + inner.height).toBeLessThanOrEqual(outer.y + outer.height - 3);
+      }
+      await finger.up();
+      await expect(blockButton(page, "Stiftdicke 3")).toHaveCount(0);
+    });
+
     test("reaches empty bodies, an unopened Sonst and a folded script", async ({ page }) => {
       await page.setViewportSize({ width: 1300, height: 1200 }); // nothing needs scrolling
       const file = await replaceBlocksFile(page, MIXED);
@@ -537,6 +562,46 @@ test.describe("Blocks: tapping, dragging, keyboard (#149)", () => {
       await expect(paused).toBeVisible();
       await assertZeroBrowserStorage(page);
     });
+  });
+
+  test("cancelling opens the folded script again, and typing elsewhere keeps the focus", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1300, height: 1200 }); // nothing needs scrolling
+    await replaceBlocksFile(page, MIXED);
+    await loginAsDevStudentOnHome(page);
+    await openCourseBlocksTask(page);
+    const block = blockButton(page, "Gehe 3 vor");
+    await block.click();
+    await toolbarButton(page, "Blöcke umschließen").click();
+    await program(page).getByRole("button", { name: /^Bausteine von „Wenn Signal/ }).click();
+    await expect(block).toHaveCount(0);
+    await page.locator(".oide-blk-card").getByRole("button", { name: "Abbrechen" }).click();
+    await expect(block).toBeFocused();
+
+    const field = program(page).getByLabel("Schritte vorwärts").first();
+    await field.click();
+    await field.fill("12");
+    await expect(blockButton(page, "Gehe 12 vor")).toBeVisible();
+    await expect(field).toBeFocused();
+  });
+
+  test("turning the device keeps selection, chosen blocks and the insertion mark", async ({ page }) => {
+    await openBlocks(page, VIEWPORTS.tabletLandscape);
+    const block = blockButton(page, "Stiftdicke 3");
+    await block.click();
+    await toolbarButton(page, "Blöcke umschließen").click();
+    const card = page.locator(".oide-blk-card");
+    for (const viewport of [VIEWPORTS.tabletPortrait, VIEWPORTS.phonePortrait, { width: 844, height: 390 }]) {
+      await page.setViewportSize({ width: viewport.width, height: viewport.height });
+      await expect(card).toContainText("1 Block markiert.");
+      await expect(block).toHaveAttribute("aria-pressed", "true");
+      await expect(seamAfter(page, "Stiftdicke 3")).toHaveAttribute("aria-pressed", "true");
+    }
+    // Too low for the palette: it closed by itself
+    await expect(page.locator("#oide-blocks-palette-drawer")).toHaveCount(0);
+    await card.getByRole("button", { name: "In „Wiederhole“" }).click();
+    await expectStructure(page).toMatch(/^Stiftfarbe Blau, Wiederhole \d+ mal\(Stiftdicke 3\), /);
   });
 
   test.describe("undo", () => {
