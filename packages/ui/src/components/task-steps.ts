@@ -1,3 +1,10 @@
+import {
+  inlineMarkdownToText,
+  isListItemContinuation,
+  isListItemWithFence,
+  matchQuoteLine,
+} from "../markdown.js";
+
 export type TaskStepKind = "heading" | "numbered" | "lettered" | "bullet" | "paragraph";
 
 export interface TaskStep {
@@ -13,35 +20,9 @@ export interface TaskStep {
 const MAX_SUMMARY_CHARS = 140;
 const MAX_FULL_CHARS = 480;
 
-/**
- * Strips common inline Markdown markers (`**`, `*`, `__`, `_`, `` ` ``, `[label](url)`)
- * in linear time without backtracking regexes.
- */
+/** Plain text of a Markdown line: formatting markers disappear, code stays as written. */
 export function stripInlineMarkdown(raw: string): string {
-  let out = "";
-  let i = 0;
-  const len = raw.length;
-  while (i < len) {
-    const ch = raw[i]!;
-    if (ch === "[") {
-      const closeBracket = raw.indexOf("]", i + 1);
-      if (closeBracket !== -1 && raw[closeBracket + 1] === "(") {
-        const closeParen = raw.indexOf(")", closeBracket + 2);
-        if (closeParen !== -1) {
-          out += raw.slice(i + 1, closeBracket);
-          i = closeParen + 1;
-          continue;
-        }
-      }
-    }
-    if (ch === "`" || ch === "*" || ch === "_") {
-      i += 1;
-      continue;
-    }
-    out += ch;
-    i += 1;
-  }
-  return out.replace(/\s+/g, " ").trim();
+  return inlineMarkdownToText(raw).replace(/\s+/g, " ").trim();
 }
 
 function truncateText(text: string, maxChars: number): string {
@@ -90,25 +71,27 @@ export function extractTaskSteps(markdown: string): readonly TaskStep[] {
   }> = [];
 
   let inCodeFence = false;
-  let paragraphLines: string[] = [];
-  let paragraphStartLine = 0;
+  /** List item or paragraph that may still continue on the next line. */
+  let openStep: {
+    readonly label: string;
+    readonly kind: TaskStepKind;
+    readonly lineNumber: number;
+    readonly lines: string[];
+    /** Source line of the list marker, `null` for paragraphs. */
+    readonly markerLine: string | null;
+  } | null = null;
   let topHeadingCandidate: { readonly text: string; readonly lineNumber: number } | null = null;
 
-  const flushParagraph = () => {
-    if (paragraphLines.length === 0) {
+  const flushOpenStep = () => {
+    if (openStep === null) {
       return;
     }
-    const cleaned = stripInlineMarkdown(paragraphLines.join(" "));
-    if (cleaned.length > 0) {
-      rawSteps.push({
-        label: "",
-        text: cleaned,
-        kind: "paragraph",
-        lineNumber: paragraphStartLine,
-      });
+    const { label, kind, lineNumber, lines: stepLines } = openStep;
+    const text = stripInlineMarkdown(stepLines.join(" "));
+    if (text.length > 0) {
+      rawSteps.push({ label, text, kind, lineNumber });
     }
-    paragraphLines = [];
-    paragraphStartLine = 0;
+    openStep = null;
   };
 
   for (let i = 0; i < lines.length; i += 1) {
@@ -117,7 +100,7 @@ export function extractTaskSteps(markdown: string): readonly TaskStep[] {
     const trimmed = rawLine.trim();
 
     if (isCodeFenceLine(trimmed)) {
-      flushParagraph();
+      flushOpenStep();
       inCodeFence = !inCodeFence;
       continue;
     }
@@ -126,14 +109,21 @@ export function extractTaskSteps(markdown: string): readonly TaskStep[] {
     }
 
     if (trimmed.length === 0 || isHorizontalRule(trimmed)) {
-      flushParagraph();
+      flushOpenStep();
+      continue;
+    }
+
+    // The item consists of code only, so it is no step of its own.
+    if (isListItemWithFence(rawLine)) {
+      flushOpenStep();
+      inCodeFence = true;
       continue;
     }
 
     // Markdown headings
     const headingMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
     if (headingMatch !== null) {
-      flushParagraph();
+      flushOpenStep();
       const level = headingMatch[1]!.length;
       const headingText = stripInlineMarkdown(headingMatch[2]!);
       if (headingText.length === 0) {
@@ -155,66 +145,64 @@ export function extractTaskSteps(markdown: string): readonly TaskStep[] {
     // Numbered task items: `1. ...` or `1) ...`
     const numberedMatch = /^(\d+[.)])\s+(.+)$/.exec(trimmed);
     if (numberedMatch !== null) {
-      flushParagraph();
-      const marker = numberedMatch[1]!;
-      const body = stripInlineMarkdown(numberedMatch[2]!);
-      if (body.length > 0) {
-        rawSteps.push({
-          label: marker,
-          text: body,
-          kind: "numbered",
-          lineNumber: lineNum,
-        });
-      }
+      flushOpenStep();
+      openStep = {
+        label: numberedMatch[1]!,
+        kind: "numbered",
+        lineNumber: lineNum,
+        lines: [numberedMatch[2]!],
+        markerLine: rawLine,
+      };
       continue;
     }
 
     // Lettered sub-tasks: `a) ...` or `a. ...`
     const letteredMatch = /^([a-zA-Z][.)])\s+(.+)$/.exec(trimmed);
     if (letteredMatch !== null) {
-      flushParagraph();
-      const marker = letteredMatch[1]!;
-      const body = stripInlineMarkdown(letteredMatch[2]!);
-      if (body.length > 0) {
-        rawSteps.push({
-          label: marker,
-          text: body,
-          kind: "lettered",
-          lineNumber: lineNum,
-        });
-      }
+      flushOpenStep();
+      openStep = {
+        label: letteredMatch[1]!,
+        kind: "lettered",
+        lineNumber: lineNum,
+        lines: [letteredMatch[2]!],
+        markerLine: rawLine,
+      };
       continue;
     }
 
     // Bullet points: `- ...`, `* ...`, `+ ...`
     const bulletMatch = /^[-*+]\s+(.+)$/.exec(trimmed);
     if (bulletMatch !== null) {
-      flushParagraph();
-      const body = stripInlineMarkdown(bulletMatch[1]!);
-      if (body.length > 0) {
-        rawSteps.push({
-          label: "",
-          text: body,
-          kind: "bullet",
-          lineNumber: lineNum,
-        });
-      }
+      flushOpenStep();
+      openStep = {
+        label: "",
+        kind: "bullet",
+        lineNumber: lineNum,
+        lines: [bulletMatch[1]!],
+        markerLine: rawLine,
+      };
       continue;
     }
 
     // Blockquote prefix stripping for paragraph text
-    const unquoted = trimmed.startsWith(">") ? trimmed.replace(/^>+\s?/, "") : trimmed;
+    const unquoted = (matchQuoteLine(trimmed) ?? trimmed).trim();
     if (unquoted.length === 0) {
-      flushParagraph();
+      flushOpenStep();
       continue;
     }
-    if (paragraphLines.length === 0) {
-      paragraphStartLine = lineNum;
+    // Wrapped lines belong to a list item only if they are indented below its marker.
+    if (openStep !== null && openStep.markerLine !== null) {
+      if (!isListItemContinuation(rawLine, openStep.markerLine)) {
+        flushOpenStep();
+      }
     }
-    paragraphLines.push(unquoted);
+    if (openStep === null) {
+      openStep = { label: "", kind: "paragraph", lineNumber: lineNum, lines: [], markerLine: null };
+    }
+    openStep.lines.push(unquoted);
   }
 
-  flushParagraph();
+  flushOpenStep();
 
   if (rawSteps.length === 0 && topHeadingCandidate !== null) {
     rawSteps.push({

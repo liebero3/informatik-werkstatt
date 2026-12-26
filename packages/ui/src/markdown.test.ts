@@ -1,9 +1,17 @@
 import { describe, expect, it } from "vitest";
 import {
+  inlineMarkdownToText,
   parseInlineMarkdown,
   parseSafeMarkdown,
   sanitizeLinkUrl,
+  type MarkdownBlockNode,
 } from "./markdown.js";
+
+const text = (value: string) => ({ type: "text", value });
+
+function parse(...lines: string[]): MarkdownBlockNode[] {
+  return parseSafeMarkdown(lines.join("\n"));
+}
 
 describe("SafeMarkdown parser & XSS protection", () => {
   it("parses headings, paragraphs, inline styles, lists, and fenced code blocks", () => {
@@ -93,5 +101,175 @@ describe("SafeMarkdown parser & XSS protection", () => {
     expect(combinedText).toContain('<script>alert("xss")</script>');
     expect(combinedText).toContain("click");
     expect(combinedText).toContain("data");
+  });
+});
+
+describe("Markdown lists", () => {
+  it("keeps the written numbers across unindented code blocks and paragraphs", () => {
+    const blocks = parse("1. Eins", "```python", "x = 1", "```", "2. Zwei", "", "Hinweis", "", "3. Drei");
+    expect(blocks).toEqual([
+      { type: "list", ordered: true, items: [[text("Eins")]] },
+      { type: "code_block", language: "python", code: "x = 1" },
+      { type: "list", ordered: true, start: 2, items: [[text("Zwei")]] },
+      { type: "paragraph", children: [text("Hinweis")] },
+      { type: "list", ordered: true, start: 3, items: [[text("Drei")]] },
+    ]);
+  });
+
+  it("continues one list over blank lines, wrapped lines, sub-lists and indented code", () => {
+    const blocks = parse(
+      "1. Eins geht",
+      "   hier weiter",
+      "",
+      "2. Zwei",
+      "   - a",
+      "   - b",
+      "",
+      "3. Drei",
+      "",
+      "   ```python",
+      "   for i in range(3):",
+      "",
+      "       print(i)",
+      "   ```",
+      "",
+      "   Danach",
+      "4. Vier",
+    );
+    expect(blocks).toEqual([
+      {
+        type: "list",
+        ordered: true,
+        items: [
+          [text("Eins geht hier weiter")],
+          [text("Zwei"), { type: "list", ordered: false, items: [[text("a")], [text("b")]] }],
+          [
+            text("Drei"),
+            { type: "code_block", language: "python", code: "for i in range(3):\n\n    print(i)" },
+            { type: "paragraph", children: [text("Danach")] },
+          ],
+          [text("Vier")],
+        ],
+      },
+    ]);
+  });
+
+  it("nests numbered sub-lists without counting them in the outer list", () => {
+    expect(parse("1. a", "   1. x", "   2. y", "2. b")).toEqual([
+      {
+        type: "list",
+        ordered: true,
+        items: [
+          [text("a"), { type: "list", ordered: true, items: [[text("x")], [text("y")]] }],
+          [text("b")],
+        ],
+      },
+    ]);
+  });
+
+  it("starts a new list for restarted or skipped numbers, but accepts repeated ones", () => {
+    const starts = (...lines: string[]) =>
+      parse(...lines).map((b) => (b.type === "list" ? [b.start ?? 1, b.items.length] : null));
+    expect(starts("1. a", "2. b", "", "1. c", "2. d")).toEqual([[1, 2], [1, 2]]);
+    expect(starts("1. a", "2. b", "4. d")).toEqual([[1, 2], [4, 1]]);
+    expect(starts("1. a", "", "1. b", "", "1. c")).toEqual([[1, 3]]);
+  });
+
+  it("puts lettered sub-tasks on their own lines", () => {
+    const paragraph = (value: string) => ({ type: "paragraph", children: [text(value)] });
+    expect(parse("2. Zwei", "   a) erster", "   Teil", "   b) zweiter", "3. Drei")).toEqual([
+      {
+        type: "list",
+        ordered: true,
+        start: 2,
+        items: [[text("Zwei"), paragraph("a) erster Teil"), paragraph("b) zweiter")], [text("Drei")]],
+      },
+    ]);
+    expect(parse("Text", "a) eins", "b) zwei")).toEqual(
+      ["Text", "a) eins", "b) zwei"].map(paragraph),
+    );
+  });
+
+  it("leaves unindented text after a list outside of it", () => {
+    expect(parse("- a", "- b", "Text").map((b) => b.type)).toEqual(["list", "paragraph"]);
+  });
+
+  it("keeps code intact when it is indented less than its list item", () => {
+    const [list, ...rest] = parse("1. a", "   ```", "if x:", "    y()", "   ```", "2. b");
+    expect(rest).toEqual([]);
+    expect(list).toMatchObject({
+      items: [[text("a"), { type: "code_block", code: "if x:\n    y()" }], [text("b")]],
+    });
+  });
+});
+
+describe("Markdown quotes", () => {
+  it("parses quotes with nested blocks", () => {
+    expect(parse("Text", "> **Hinweis:** eins", "> zwei", ">", "> - a")).toEqual([
+      { type: "paragraph", children: [text("Text")] },
+      {
+        type: "quote",
+        children: [
+          {
+            type: "paragraph",
+            children: [{ type: "bold", children: [text("Hinweis:")] }, text(" eins zwei")],
+          },
+          { type: "list", ordered: false, items: [[text("a")]] },
+        ],
+      },
+    ]);
+  });
+
+  it("does not swallow comparison operators or Python prompts", () => {
+    expect(parse("Wenn x", ">= 50 ist")).toEqual([
+      { type: "paragraph", children: [text("Wenn x >= 50 ist")] },
+    ]);
+    expect(parse(">>> print(1)")).toEqual([{ type: "paragraph", children: [text(">>> print(1)")] }]);
+  });
+
+  it("survives extreme nesting", () => {
+    expect(() => parse("> ".repeat(50_000))).not.toThrow();
+  });
+});
+
+describe("Markdown emphasis", () => {
+  it.each([
+    "a * b * c",
+    "a*b*c",
+    "2 ** 3 ** 2",
+    "a**2 + b**2",
+    "(x + 1)**2 + (y + 1)**2",
+    "2**n und 2**m",
+    "COUNT(*) und SUM(*)",
+    "Schüler*innen und Lehrer*innen",
+    "__init__ und draw_petal",
+    "liste[i](x)",
+  ])("keeps %s as plain text", (source) => {
+    expect(parseInlineMarkdown(source)).toEqual([text(source)]);
+  });
+
+  it("ignores asterisks inside code spans when looking for the end of emphasis", () => {
+    expect(parseInlineMarkdown("*Nutze `f(*x)` hier* und **`2 ** 3`**")).toEqual([
+      { type: "italic", children: [text("Nutze "), { type: "code", value: "f(*x)" }, text(" hier")] },
+      text(" und "),
+      { type: "bold", children: [{ type: "code", value: "2 ** 3" }] },
+    ]);
+  });
+
+  it("nests bold and italic", () => {
+    expect(inlineMarkdownToText("***a*** *b **c*** **P**redict *R*un")).toBe("a b c Predict Run");
+    expect(inlineMarkdownToText("***a***b **2. Teil** Haus**auf**gabe")).toBe("ab 2. Teil Hausaufgabe");
+  });
+
+  it("separates bold from directly following italic", () => {
+    expect(parseInlineMarkdown("**Achtung:***Text*")).toEqual([
+      { type: "bold", children: [text("Achtung:")] },
+      { type: "italic", children: [text("Text")] },
+    ]);
+  });
+
+  it("stays fast for many unmatched markers", () => {
+    const source = "*a **b ".repeat(15_000);
+    expect(inlineMarkdownToText(source)).toBe(source);
   });
 });

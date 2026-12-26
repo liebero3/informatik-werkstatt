@@ -712,7 +712,7 @@ function buildAutomataEntry(profile: UiProfileId): WorkshopPracticeEntry {
       ? "3. Probiere im Wort-Tester die Eingaben `0`, `1` und `11` aus und beobachte den aktuellen Zustand."
       : profile === "workshop"
         ? "3. Teste `101`, `1011` und das leere Wort und prüfe, welche Eigenschaft alle akzeptierten Wörter teilen."
-        : "3. Formuliere die akzeptierte Sprache $L(A)$ formal und prüfe, ob der DEA vollständig ist.";
+        : "3. Formuliere die akzeptierte Sprache L(A) formal und prüfe, ob der DEA vollständig ist.";
 
   return {
     moduleKind: "automata",

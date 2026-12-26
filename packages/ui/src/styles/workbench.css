@@ -1285,8 +1285,15 @@
   .oide-markdown p,
   .oide-markdown ul,
   .oide-markdown ol,
-  .oide-markdown pre {
+  .oide-markdown pre,
+  .oide-markdown blockquote {
     margin: 0.5em 0;
+  }
+
+  .oide-markdown blockquote {
+    padding-left: 12px;
+    border-left: 3px solid var(--oide-border);
+    color: var(--oide-fg-muted);
   }
 
   .oide-markdown pre {

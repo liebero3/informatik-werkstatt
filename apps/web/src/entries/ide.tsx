@@ -53,6 +53,7 @@ import {
   ParsonsWidget,
   PlayIcon,
   PrimmPhaseStepper,
+  SafeInlineMarkdown,
   SafeMarkdown,
   TaskStepPinBar,
   TieredHintsPanel,
@@ -4652,7 +4653,7 @@ function IdeApp() {
 
               <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
                 <span style={{ fontSize: "0.85rem", fontWeight: 600 }}>
-                  Vorhersage (Predict): {entry.predictQuestionDe}
+                  Vorhersage (Predict): <SafeInlineMarkdown markdown={entry.predictQuestionDe} />
                 </span>
                 <input
                   type="text"
@@ -4772,7 +4773,7 @@ function IdeApp() {
                           color: "var(--oide-fg-muted)",
                         }}
                       >
-                        {entry.expectedResultDe}
+                        <SafeInlineMarkdown markdown={entry.expectedResultDe} />
                       </p>
                     ) : null}
                   </div>
@@ -4840,10 +4841,10 @@ function IdeApp() {
                     }}
                   >
                     <summary style={{ cursor: "pointer", fontWeight: 500 }}>
-                      {item.promptDe}
+                      <SafeInlineMarkdown markdown={item.promptDe} />
                     </summary>
                     <p style={{ margin: "6px 0 0", color: "var(--oide-fg-muted)" }}>
-                      {item.answerDe}
+                      <SafeInlineMarkdown markdown={item.answerDe} />
                     </p>
                   </details>
                 ))}

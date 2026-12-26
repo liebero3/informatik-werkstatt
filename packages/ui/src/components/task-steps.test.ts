@@ -58,6 +58,35 @@ describe("task-steps extraction (#119)", () => {
     );
   });
 
+  it.each([
+    ["Rufe `draw_petal(95)` auf und berechne `a * b`.", "Rufe draw_petal(95) auf und berechne a * b."],
+    ["`__init__(self, *args)`", "__init__(self, *args)"],
+    ["`COUNT(*)` statt **`SELECT * FROM users`**", "COUNT(*) statt SELECT * FROM users"],
+    ["`liste[i](x)` und 2 ** 3", "liste[i](x) und 2 ** 3"],
+    ["draw_petal und a * b ohne Backticks", "draw_petal und a * b ohne Backticks"],
+  ])("keeps code unchanged in %s", (source, expected) => {
+    expect(stripInlineMarkdown(source)).toBe(expected);
+    expect(extractTaskSteps(`1. ${source}`)[0]?.text).toBe(expected);
+  });
+
+  it("joins indented wrapped lines with their list item", () => {
+    const steps = extractTaskSteps("1. Schreibe **eine\n   Methode**.\nHinweis\n- a\n  b\n\n> Zitat\n>= 5");
+    expect(steps.map((s) => [s.kind, s.text, s.lineNumber])).toEqual([
+      ["numbered", "Schreibe eine Methode.", 1],
+      ["paragraph", "Hinweis", 3],
+      ["bullet", "a b", 4],
+      ["paragraph", "Zitat >= 5", 7],
+    ]);
+  });
+
+  it("keeps the steps after a code fence that opens on the marker line", () => {
+    const steps = extractTaskSteps("1. ```python\n   x = 1\n   ```\n2. Zweite\n- ```\n  y\n  ```\n3. Dritte");
+    expect(steps.map((s) => [s.label, s.text])).toEqual([
+      ["2.", "Zweite"],
+      ["3.", "Dritte"],
+    ]);
+  });
+
   it("navigates adjacent steps safely and finds steps by id", () => {
     const steps = extractTaskSteps("1. Erster Schritt\n2. Zweiter Schritt\n3. Dritter Schritt");
     expect(findTaskStepById(steps, "step-2")?.text).toBe("Zweiter Schritt");
