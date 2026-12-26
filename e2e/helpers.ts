@@ -146,16 +146,27 @@ export async function installVirtualKeyboardMock(page: Page): Promise<void> {
   await page.addInitScript(() => {
     const listeners = new Map<string, Set<EventListenerOrEventListenerObject>>();
     let insetPx = 0;
+    let scale = 1;
+    let panPx = 0;
+
+    // Like iOS Safari, where zooming shrinks the inner size but not the layout viewport.
+    for (const key of ["innerWidth", "innerHeight"] as const) {
+      const readUnzoomed = Object.getOwnPropertyDescriptor(window, key)!.get!;
+      Object.defineProperty(window, key, {
+        configurable: true,
+        get: () => readUnzoomed.call(window) / scale,
+      });
+    }
 
     const fakeVv = {
       get width() {
-        return window.innerWidth;
+        return document.documentElement.clientWidth / scale;
       },
       get height() {
-        return Math.max(120, window.innerHeight - insetPx);
+        return Math.max(120, document.documentElement.clientHeight - insetPx) / scale;
       },
       get offsetTop() {
-        return 0;
+        return panPx;
       },
       get offsetLeft() {
         return 0;
@@ -167,7 +178,7 @@ export async function installVirtualKeyboardMock(page: Page): Promise<void> {
         return 0;
       },
       get scale() {
-        return 1;
+        return scale;
       },
       addEventListener(type: string, cb: EventListenerOrEventListenerObject) {
         let set = listeners.get(type);
@@ -187,7 +198,13 @@ export async function installVirtualKeyboardMock(page: Page): Promise<void> {
       get: () => fakeVv,
     });
 
-    (window as unknown as Record<string, unknown>)["__oideSetKeyboardInset"] = (nextInset: number) => {
+    (window as unknown as Record<string, unknown>)["__oideSetKeyboardInset"] = (
+      nextInset: number,
+      nextScale: number,
+      nextPan: number,
+    ) => {
+      scale = nextScale;
+      panPx = nextPan;
       insetPx = Math.max(0, Math.round(nextInset));
       const evt = new Event("resize");
       for (const cb of listeners.get("resize") ?? []) {
@@ -202,13 +219,21 @@ export async function installVirtualKeyboardMock(page: Page): Promise<void> {
   });
 }
 
-export async function setVirtualKeyboardInset(page: Page, insetPx: number): Promise<void> {
-  await page.evaluate((nextInset) => {
+/**
+ * `scale` simulates pinch-zoom or the iOS focus zoom, `panPx` how far the browser moved the visible
+ * area down, both with or without an open keyboard.
+ */
+export async function setVirtualKeyboardInset(
+  page: Page,
+  insetPx: number,
+  { scale = 1, panPx = 0 }: { readonly scale?: number; readonly panPx?: number } = {},
+): Promise<void> {
+  await page.evaluate(([nextInset, nextScale, nextPan]) => {
     const fn = (window as unknown as Record<string, unknown>)["__oideSetKeyboardInset"];
     if (typeof fn === "function") {
-      (fn as (v: number) => void)(nextInset);
+      (fn as (inset: number, scale: number, pan: number) => void)(nextInset, nextScale, nextPan);
     }
-  }, insetPx);
+  }, [insetPx, scale, panPx] as const);
   await waitForLayoutSettle(page);
 }
 

@@ -692,7 +692,10 @@
   }
 
   .oide-shell[data-keyboard-open="true"] .oide-cm6-host .cm-scroller {
-    padding-bottom: 52px;
+    /* Room for .oide-symbol-bar, also when the browser scrolls the active line into view. */
+    --oide-symbolbar-room: calc(52px + var(--oide-kb-overlap, 0px));
+    padding-bottom: var(--oide-symbolbar-room);
+    scroll-padding-bottom: var(--oide-symbolbar-room);
   }
 
   @media (max-width: 839px) {

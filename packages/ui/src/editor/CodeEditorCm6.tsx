@@ -324,6 +324,15 @@ export function createEditorTooltipsExtension(): Extension {
   });
 }
 
+/**
+ * Tells CM6 that `<CodeSymbolBar>` floats over the bottom of the editor while the virtual
+ * keyboard is open, so the line being typed scrolls to a position above the bar.
+ */
+const symbolBarCoverage: Extension = EditorView.coveredMargins.of((view) => {
+  const bar = view.dom.ownerDocument.querySelector(".oide-symbol-bar");
+  return bar === null ? null : { bottom: bar.getBoundingClientRect().top, elt: bar };
+});
+
 export function isDarkTheme(theme: ThemeId): boolean {
   return theme === "dark" || theme === "hc-dark";
 }
@@ -416,8 +425,12 @@ export function createTabEscapeKeymap(): Extension {
  * matches without leaking `<style>` tags on re-renders.
  */
 export const oideEditorTheme: Extension = EditorView.theme({
-  "&": {
+  // Only the editor itself: the tooltip container under `document.body` carries the theme class
+  // too and would add an empty screen below the workbench.
+  "&.cm-editor": {
     height: "100%",
+  },
+  "&": {
     maxWidth: "100%",
     fontSize: "var(--oide-code-size)",
     fontVariantLigatures: "none",
@@ -687,6 +700,7 @@ export function CodeEditorCm6({
         bracketMatching(),
         closeBrackets(),
         createEditorTooltipsExtension(),
+        symbolBarCoverage,
         createDiagnosticsExtension({
           getOnApplyQuickFix: () => onApplyQuickFixRef.current,
         }),
