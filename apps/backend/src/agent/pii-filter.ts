@@ -100,6 +100,10 @@ const LONG_SPELLINGS: Readonly<Record<string, string>> = {
 
 /** The spelling on a keyboard without accents: `Yılmaz` becomes `Yilmaz`, `Müller` `Muller`. */
 function plain(text: string): string {
+  // Nearly every word is; this decides how long a page of submissions blocks the server.
+  if (/^\p{ASCII}*$/u.test(text)) {
+    return text;
+  }
   return text
     .normalize("NFD")
     .replace(/\p{M}/gu, "")

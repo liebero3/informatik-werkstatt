@@ -1,6 +1,12 @@
 import { Type, type Static } from "typebox";
-import { IsoUtcTimestampSchema, OIDE_PROTOCOL_VERSION } from "./common.js";
+import {
+  CanonicalSlugSchema,
+  IsoUtcTimestampSchema,
+  OIDE_PROTOCOL_VERSION,
+  type ModuleKind,
+} from "./common.js";
 import { TargetRefV1Schema } from "./target-ref.js";
+import type { AssignmentVisibility } from "./workspace.js";
 
 /**
  * All twelve canonical Agent-API 2.0 capability scopes.
@@ -69,6 +75,209 @@ export const AgentMeResponseSchema = Type.Object({
   protocolVersion: Type.Literal(OIDE_PROTOCOL_VERSION),
 });
 export type AgentMeResponse = Static<typeof AgentMeResponseSchema>;
+
+/** Query parameters are strings; unknown ones are rejected. */
+const PageLimitSchema = Type.String({ pattern: "^(?:[1-9]\\d?|100)$" });
+
+/**
+ * `:id` in `/api/v2/agent/assignments/:id/...` is the number or the URL-encoded slug of an
+ * assignment. A slug that several readable courses use needs `courseSlug`.
+ */
+export const AgentAssignmentQuerySchema = Type.Object(
+  { courseSlug: Type.Optional(CanonicalSlugSchema) },
+  { additionalProperties: false },
+);
+export type AgentAssignmentQuery = Static<typeof AgentAssignmentQuerySchema>;
+
+/** `GET /api/v2/agent/assignments` */
+export const AgentAssignmentListQuerySchema = Type.Object(
+  {
+    courseSlug: Type.Optional(CanonicalSlugSchema),
+    limit: Type.Optional(PageLimitSchema),
+    cursor: Type.Optional(Type.String({ pattern: "^[1-9]\\d{0,14}$" })),
+  },
+  { additionalProperties: false },
+);
+export type AgentAssignmentListQuery = Static<typeof AgentAssignmentListQuerySchema>;
+
+export interface AgentAssignmentSummary {
+  readonly assignmentId: string;
+  readonly courseSlug: string;
+  readonly slug: string;
+  readonly title: string;
+  readonly moduleKind: ModuleKind;
+  readonly visibility: AssignmentVisibility;
+  readonly dueAt: string | null;
+  /** Without learners who object to AI feedback. */
+  readonly submissionCount: number;
+  /** Those that differ from the starter files. */
+  readonly changedSubmissionCount: number;
+  readonly lastChangedAt: string | null;
+}
+
+export interface AgentAssignmentListResponse {
+  readonly assignments: readonly AgentAssignmentSummary[];
+  /** Send it as `cursor` for the next page; `null` on the last one. */
+  readonly nextCursor: string | null;
+}
+
+/** `GET /api/v2/agent/assignments/:id/context` */
+export interface AgentAssignmentContext {
+  readonly assignmentId: string;
+  readonly courseSlug: string;
+  readonly slug: string;
+  readonly title: string;
+  readonly moduleKind: ModuleKind;
+  readonly visibility: AssignmentVisibility;
+  readonly dueAt: string | null;
+  readonly instructionsMarkdown: string;
+  /** What learners start with, visible tests included. */
+  readonly starterFiles: readonly {
+    readonly path: string;
+    readonly content: string;
+    /** Learners can read the file, but not change it. */
+    readonly readOnly: boolean;
+    readonly sha256: string;
+  }[];
+  /** Nothing else is said about hidden tests. */
+  readonly hasHiddenTests: boolean;
+  /** Changes whenever something else in this answer does. */
+  readonly revision: string;
+}
+
+/** `GET /api/v2/agent/assignments/:id/submissions` */
+export const AgentSubmissionsQuerySchema = Type.Object(
+  {
+    courseSlug: Type.Optional(CanonicalSlugSchema),
+    purpose: Type.Optional(Type.Union([Type.Literal("review"), Type.Literal("plenum")])),
+    /** A page may be shorter if the files are large: only `nextCursor` tells whether it is the last. */
+    limit: Type.Optional(PageLimitSchema),
+    cursor: Type.Optional(Type.String({ minLength: 5 })),
+    /**
+     * Only submissions with this `updatedAt` or a later one. When the teacher changes read-only
+     * files, `contentRevision` changes but `updatedAt` does not: use `pending` to resume a run.
+     */
+    updatedSince: Type.Optional(IsoUtcTimestampSchema),
+    /** Only what this key has not acknowledged in its current state. */
+    pending: Type.Optional(Type.Literal("1")),
+  },
+  { additionalProperties: false },
+);
+export type AgentSubmissionsQuery = Static<typeof AgentSubmissionsQuerySchema>;
+
+/** The latest server-side check. Hidden tests only say whether they passed. */
+export interface AgentLatestCheck {
+  readonly checkedAt: string;
+  /** False if the submission or the tests have changed since. */
+  readonly isCurrent: boolean;
+  readonly passed: boolean;
+  /** 0 if the assignment has no tests or the program does not compile; `details` tells which. */
+  readonly totalTests: number;
+  readonly passedTests: number;
+  readonly failedTests: number;
+  /** For example `timeout`; the program was not checked to the end. */
+  readonly errorCode: string | null;
+  /** Messages quote output and names from the program. */
+  readonly details: {
+    readonly untrusted: {
+      readonly summary: string;
+      readonly tests: readonly {
+        readonly name: string;
+        readonly hidden: boolean;
+        readonly passed: boolean;
+        readonly message?: string;
+      }[];
+      readonly diagnostics: readonly {
+        readonly severity: string;
+        readonly message: string;
+        readonly file?: string;
+        readonly line?: number;
+        readonly column?: number;
+      }[];
+    };
+  };
+}
+
+export interface AgentSubmission {
+  readonly submissionId: string;
+  readonly moduleKind: ModuleKind;
+  /** Changes with every path and content of the files. Differs between keys. */
+  readonly contentRevision: string;
+  /** Changes by the teacher to read-only files do not count. */
+  readonly updatedAt: string;
+  readonly showcaseOptOut: boolean;
+  /**
+   * All files of the learner equal today's starter files: only opened, not worked on. The editor for
+   * structograms saves on opening; a structogram counts as equal if diagram and code are.
+   */
+  readonly unchangedFromStarter: boolean;
+  /** This key has not acknowledged `contentRevision`. */
+  readonly pending: boolean;
+  readonly latestCheck: AgentLatestCheck | null;
+  readonly files: readonly {
+    readonly path: { readonly untrusted: string };
+    readonly content: { readonly untrusted: string };
+    /** Belongs to the assignment. */
+    readonly readOnly: boolean;
+    readonly redacted: boolean;
+    readonly sha256: string;
+    readonly updatedAt: string;
+  }[];
+}
+
+export interface AgentSubmissionsResponse {
+  readonly assignmentId: string;
+  readonly assignmentSlug: string;
+  readonly moduleKind: ModuleKind;
+  readonly purpose: "review" | "plenum";
+  readonly notice: string;
+  /** Both count the whole assignment, not the page. */
+  readonly omittedByOptOut: number;
+  readonly omittedByAiOptOut: number;
+  readonly submissions: readonly AgentSubmission[];
+  /** Send it as `cursor` for the next page; `null` on the last one. */
+  readonly nextCursor: string | null;
+}
+
+/** `POST /api/v2/agent/assignments/:id/acks`: these states are done for the asking key. */
+export const AgentAcksRequestSchema = Type.Object(
+  {
+    acks: Type.Array(
+      Type.Object(
+        {
+          submissionId: Type.String({ minLength: 5 }),
+          /** As listed with the submission when it was read. */
+          contentRevision: Type.String({ pattern: "^[0-9a-f]{64}$" }),
+        },
+        { additionalProperties: false },
+      ),
+      { minItems: 1, maxItems: 100 },
+    ),
+  },
+  { additionalProperties: false },
+);
+export type AgentAcksRequest = Static<typeof AgentAcksRequestSchema>;
+
+export type AgentAckResult =
+  | {
+      readonly index: number;
+      readonly submissionId: string;
+      readonly status: "acknowledged";
+      /** False if the learner has gone on working; the submission is still pending then. */
+      readonly isCurrent: boolean;
+    }
+  | {
+      readonly index: number;
+      readonly submissionId: string;
+      readonly status: "rejected";
+      readonly code: "invalid_submission_id" | "not_found" | "ai_opt_out_enforced";
+      readonly message: string;
+    };
+
+/** One result per entry, in the order of the request. HTTP 422 if all were rejected. */
+export interface AgentAcksResponse {
+  readonly results: readonly AgentAckResult[];
+}
 
 /**
  * Names a hint or plenum draft across repeated requests, for example

@@ -28,6 +28,7 @@ import {
 } from "../grader/index.js";
 import { readHiddenTests } from "../grader/hidden-spec.js";
 import { isGraderEngine } from "../grader/types.js";
+import { readWorkspaceState, recordVerificationRun } from "../grader/verification-runs.js";
 import { abortOnDisconnect } from "../grader/worker-slot-queue.js";
 import { SlidingWindowRateLimiter } from "./sql.js";
 
@@ -642,6 +643,7 @@ export function registerGraderRoutes(
       // ALL files server-side, INCLUDING hidden tests!
       // Hidden test contents & details NEVER leave the server unredacted.
       const files = loadGradeFiles(dbManager, ws);
+      const state = dbManager.read((db) => readWorkspaceState(db, ws.id));
 
       const body = request.body ?? {};
       const built = buildGradeRequest(ws.kind, files, body);
@@ -695,6 +697,25 @@ export function registerGraderRoutes(
           code: "grade_payload_too_large",
           message: result.errorMessage ?? result.summary,
         });
+      }
+
+      // Expectations from the browser say nothing about the assignment; hidden tests replace them.
+      const { timeoutMs: _t, maxSteps: _m, entryFile: _e, profile: _p, ...expectations } = body;
+      if (
+        Object.keys(expectations).length === 0 ||
+        files.some((f) => f.is_hidden_test === 1)
+      ) {
+        try {
+          recordVerificationRun(dbManager, {
+            workspaceId: ws.id,
+            state,
+            userId: Number.parseInt(principal.userId, 10),
+            result,
+          });
+        } catch (err) {
+          // Learners get their result even if it cannot be stored for the agent.
+          request.log.error({ err, workspaceId: ws.id }, "Storing the check result failed");
+        }
       }
 
       return reply.code(200).send(result);

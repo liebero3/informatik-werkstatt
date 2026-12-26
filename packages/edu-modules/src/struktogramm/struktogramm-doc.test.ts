@@ -3,10 +3,68 @@ import {
   createDefaultStruktogrammDocument,
   extractStruktogrammPseudocode,
   hasStruktogrammOptOut,
+  isUntouchedStruktogramm,
   parseStruktogrammDocument,
   serializeStruktogrammDocument,
   setStruktogrammOptOut,
+  type StruktogrammDocument,
 } from "./struktogramm-doc.js";
+
+describe("isUntouchedStruktogramm", () => {
+  /** Like the editor: it numbers all nodes and removes the numbers again when it saves. */
+  const save = (raw: string, change: Partial<StruktogrammDocument> = {}) => {
+    const parsed = parseStruktogrammDocument(raw);
+    const doc = parsed.ok ? parsed.doc : parsed.fallback;
+    return serializeStruktogrammDocument({ ...doc, ...change });
+  };
+  const output = { type: "OutputNode", text: "1", followElement: null };
+  const diagram = {
+    id: "n1",
+    type: "BranchNode",
+    text: "n > 0",
+    trueChild: { id: "n2", type: "TaskNode", text: "x = 1" },
+    falseChild: null,
+  };
+  const settings = createDefaultStruktogrammDocument().settings;
+
+  it.each(["", "{}\n", "{kaputt", JSON.stringify(diagram), JSON.stringify({ model: diagram })])(
+    "sees no work in %j after the editor has saved it",
+    (starter) => {
+      expect(isUntouchedStruktogramm(starter, starter)).toBe(true);
+      expect(save(starter)).not.toBe(starter);
+      expect(isUntouchedStruktogramm(starter, save(starter))).toBe(true);
+      // On a phone the code pane is hidden.
+      const hidden = save(starter, { settings: { ...settings, hideCode: true, colorMode: "bw" } });
+      expect(isUntouchedStruktogramm(starter, hidden)).toBe(true);
+      expect(isUntouchedStruktogramm(starter, save(starter, { model: output }))).toBe(false);
+      expect(isUntouchedStruktogramm(starter, save(starter, { model: null }))).toBe(false);
+      expect(isUntouchedStruktogramm(starter, "{verloren")).toBe(false);
+    },
+  );
+
+  it("counts code only if the diagram does not give it by itself", () => {
+    const starter = JSON.stringify({ model: output });
+    const withCode = (text: string) => save(starter, { code: { lang: "java", text } });
+    expect(isUntouchedStruktogramm(starter, withCode("IO.println(1);"))).toBe(true);
+    const commented = withCode("// Meine Idee\nIO.println(1);\n");
+    expect(isUntouchedStruktogramm(starter, commented)).toBe(false);
+    expect(isUntouchedStruktogramm(commented, save(commented))).toBe(true);
+  });
+
+  it.each(["IO.println(1", "// Erkläre hier\nIO.println(1);"])(
+    "sees work when code of the teacher (%j) becomes what the diagram gives",
+    (text) => {
+      const starter = JSON.stringify({ model: output, code: { lang: "java", text } });
+      const withCode = (lang: string, code: string) => save(starter, { code: { lang, text: code } });
+      expect(isUntouchedStruktogramm(starter, save(starter))).toBe(true);
+      expect(isUntouchedStruktogramm(starter, withCode("java", "IO.println(1);"))).toBe(false);
+      // Opening alone saves no code or exactly the generated text.
+      expect(isUntouchedStruktogramm(starter, JSON.stringify({ model: output }))).toBe(true);
+      expect(isUntouchedStruktogramm(starter, withCode("java", "IO.println(1);\n"))).toBe(true);
+      expect(isUntouchedStruktogramm(starter, withCode("python", "print(1)\n"))).toBe(true);
+    },
+  );
+});
 
 describe("struktogramm-doc", () => {
   it("builds a valid German starter template with pseudocode roundtrip", () => {
