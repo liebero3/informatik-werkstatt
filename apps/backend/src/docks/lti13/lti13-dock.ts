@@ -148,6 +148,10 @@ export function normalizeIssuer(raw: string): string {
     return raw;
   }
   const url = new URL(raw);
+  // Anything else, such as `moodle.example.org:443`, has no origin that tells hosts apart.
+  if (!/^https?:$/.test(url.protocol)) {
+    return raw;
+  }
   return `${url.origin}${url.pathname.replace(/\/+$/, "")}${url.search}`;
 }
 

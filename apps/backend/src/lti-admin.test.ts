@@ -9,6 +9,7 @@ import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { createApp, type BackendApp, type CreateAppOverrides } from "./app.js";
 import { loadConfigFromEnv } from "./config.js";
 import { computeOAuth1aSignature } from "./docks/lti11/lti11-dock.js";
+import { normalizeIssuer } from "./docks/lti13/lti13-dock.js";
 import { runLtiAdmin } from "./lti-admin.js";
 
 const IDE_HOST = "ide.example.org";
@@ -702,6 +703,25 @@ describe("lti-admin: details that decide whether a launch works", () => {
       expect(updated.out, issuer).toContain("Plattform 1: Neu");
       expect(updated.out, issuer).toContain("update 1 --url");
     }
+  });
+
+  it("keeps old entries apart whose stored addresses are not web addresses", async () => {
+    const bench = makeBench();
+    const backend = await bench.start();
+    await bench.run(ADD11, { stdin: SECRET });
+    const second = ADD11.map((arg) => (arg === "k1" ? "k2" : arg === "M" ? "Zweites" : arg));
+    await bench.run([...second, "--link-accounts", "on"], { stdin: SECRET });
+    // Both parse as URLs without a host, whose origin is "null".
+    for (const [id, issuer] of [["1", "moodle-a.example.org:443"], ["2", "moodle-b.example.org:443"]] as const) {
+      backend.dbManager.writeTx((db) =>
+        db.prepare("UPDATE dock_platforms SET issuer = ? WHERE id = ?").run(issuer, id),
+      );
+      expect(normalizeIssuer(issuer)).toBe(issuer);
+    }
+
+    const unlinked = await bench.run(["unlink", "1"]);
+    expect(unlinked.err).toBe("");
+    expect(unlinked.code).toBe(0);
   });
 
   it("does not unlink while another platform for the same Moodle still links accounts", async () => {
