@@ -1,5 +1,5 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import type { BlockNode, BlockProgramDocument } from "./ast.js";
+import type { BlockNode, BlockProgramDocument, BlockProgramMode } from "./ast.js";
 import type { BlockAction } from "./BlockActionBar.js";
 import { describeInsertionPointDe, getBlockTextDe } from "./block-registry.js";
 import { duplicateBlock, insertAt, moveBlock, removeById, updateBlock } from "./operations.js";
@@ -29,6 +29,12 @@ function rowSelector(blockId: string): string {
   return `[data-block-id="${CSS.escape(blockId)}"] > .oide-blk-row`;
 }
 
+/** Turtle and GridWorld have different blocks, so the list only counts in the mode it is from. */
+interface RecentItems {
+  readonly mode: BlockProgramMode;
+  readonly items: readonly PaletteItem[];
+}
+
 export interface UseBlockEditorOptions {
   readonly source: string;
   readonly readOnly: boolean;
@@ -44,7 +50,7 @@ export interface UseBlockEditorOptions {
 export function useBlockEditor({ source, readOnly, onChange, onInteract }: UseBlockEditorOptions) {
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
   const [mark, setMark] = useState<InsertionPoint | null>(null);
-  const [recentItems, setRecentItems] = useState<readonly PaletteItem[]>([]);
+  const [recent, setRecent] = useState<RecentItems>({ mode: "turtle", items: [] });
   const [notice, setNotice] = useState<string | null>(null);
   const [pendingTemplate, setPendingTemplate] = useState<BlockTemplate | null>(null);
   const [announcement, setAnnouncement] = useState("");
@@ -53,6 +59,7 @@ export function useBlockEditor({ source, readOnly, onChange, onInteract }: UseBl
 
   const opened = useMemo(() => openBlockProgram(source), [source]);
   const { doc } = opened;
+  const recentItems = recent.mode === doc.mode ? recent.items : [];
   const selectedBlock =
     selectedBlockId === null ? null : (findBlockPath(doc, selectedBlockId)?.block ?? null);
   const insertionPoint = useMemo(
@@ -70,14 +77,27 @@ export function useBlockEditor({ source, readOnly, onChange, onInteract }: UseBl
     });
   }, []);
 
-  // Moved and deleted blocks take the focused button with them: put the focus back in place.
-  useLayoutEffect(() => {
+  const applyPendingFocus = useCallback(() => {
     const selector = pendingFocusRef.current;
-    pendingFocusRef.current = null;
-    if (selector !== null) {
-      paneRef.current?.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true });
+    const target =
+      selector === null ? null : paneRef.current?.querySelector<HTMLElement>(selector);
+    if (target != null) {
+      pendingFocusRef.current = null;
+      target.focus({ preventScroll: true });
     }
-  }, [doc]);
+  }, []);
+
+  // Moved, deleted and unfolded parts take the focused button with them: put the focus back.
+  useLayoutEffect(applyPendingFocus, [applyPendingFocus, doc, insertionPoint]);
+
+  /** Focuses a part of the pane with the next render, or one later if a script unfolds first. */
+  const requestFocus = useCallback(
+    (selector: string) => {
+      pendingFocusRef.current = selector;
+      requestAnimationFrame(applyPendingFocus);
+    },
+    [applyPendingFocus],
+  );
 
   /** The only way to change the file. Returns false when nothing was saved. */
   const commit = useCallback(
@@ -112,20 +132,20 @@ export function useBlockEditor({ source, readOnly, onChange, onInteract }: UseBl
   );
 
   /** Placing the mark ends the selection: the bin must never hit a block out of sight. */
-  const selectInsertionPoint = useCallback((point: InsertionPoint) => {
-    setSelectedBlockId(null);
-    setMark(point);
-  }, []);
+  const selectInsertionPoint = useCallback(
+    (point: InsertionPoint) => {
+      setSelectedBlockId(null);
+      setMark(point);
+      requestFocus(`${ACTIVE_SEAM} button`); // "+ Sonst" disappears when it is used
+    },
+    [requestFocus],
+  );
 
   const revealInsertionPoint = useCallback(() => {
     setMark({ ...insertionPoint }); // a new object also unfolds the script around it
     scrollIntoView(ACTIVE_SEAM);
-    requestAnimationFrame(() => {
-      paneRef.current
-        ?.querySelector<HTMLElement>(`${ACTIVE_SEAM} button`)
-        ?.focus({ preventScroll: true });
-    });
-  }, [insertionPoint, scrollIntoView]);
+    requestFocus(`${ACTIVE_SEAM} button`);
+  }, [insertionPoint, requestFocus, scrollIntoView]);
 
   /** Selects a block from outside the tree (stage, code) and brings it into view. */
   const revealBlock = useCallback(
@@ -145,13 +165,13 @@ export function useBlockEditor({ source, readOnly, onChange, onInteract }: UseBl
       }
       selectIn(nextDoc, inserted.id);
       // Known items keep their place, so a second tap on the same spot repeats the block.
-      setRecentItems((prev) =>
-        prev.some(({ labelDe }) => labelDe === item.labelDe) ? prev : [item, ...prev].slice(0, 2),
-      );
+      if (!recentItems.some(({ labelDe }) => labelDe === item.labelDe)) {
+        setRecent({ mode: doc.mode, items: [item, ...recentItems].slice(0, 2) });
+      }
       setAnnouncement(`${item.labelDe} eingefügt ${describeInsertionPointDe(doc, insertionPoint)}.`);
       scrollIntoView(ACTIVE_SEAM, rowSelector(inserted.id));
     },
-    [commit, doc, insertionPoint, scrollIntoView, selectIn],
+    [commit, doc, insertionPoint, recentItems, scrollIntoView, selectIn],
   );
 
   const replaceBlock = useCallback(
@@ -192,12 +212,12 @@ export function useBlockEditor({ source, readOnly, onChange, onInteract }: UseBl
         // Nothing stays selected, so a second tap on the bin cannot delete the next block too.
         setSelectedBlockId(null);
         setMark(getPointBefore(doc, block.id));
-        pendingFocusRef.current = `${ACTIVE_SEAM} button`;
+        requestFocus(`${ACTIVE_SEAM} button`);
         setAnnouncement(`${getBlockTextDe(block)} gelöscht.`);
         scrollIntoView(ACTIVE_SEAM);
       }
     },
-    [commit, doc, scrollIntoView],
+    [commit, doc, requestFocus, scrollIntoView],
   );
 
   const copyBlock = useCallback(
@@ -224,7 +244,7 @@ export function useBlockEditor({ source, readOnly, onChange, onInteract }: UseBl
       if (commit(nextDoc)) {
         selectIn(nextDoc, block.id);
         if (keepFocusOnBlock) {
-          pendingFocusRef.current = `${rowSelector(block.id)} .oide-blk-name`;
+          requestFocus(`${rowSelector(block.id)} .oide-blk-name`);
         }
         setAnnouncement(
           `${getBlockTextDe(block)} verschoben ${describeInsertionPointDe(doc, target)}.`,
@@ -232,7 +252,7 @@ export function useBlockEditor({ source, readOnly, onChange, onInteract }: UseBl
         scrollIntoView(rowSelector(block.id));
       }
     },
-    [commit, doc, scrollIntoView, selectIn],
+    [commit, doc, requestFocus, scrollIntoView, selectIn],
   );
 
   const applyAction = useCallback(

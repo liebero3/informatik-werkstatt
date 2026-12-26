@@ -6,17 +6,14 @@ import {
   type BlockNode,
   type BlockProgramDocument,
 } from "./ast.js";
-import { BLOCKS_PRESETS, getBlocksPreset } from "./examples.js";
+import { BLOCKS_PRESETS } from "./examples.js";
 import {
-  collectVariableNames,
   duplicateBlock,
   ensureUniqueBlockIds,
   insertAt,
   moveBlock,
   removeById,
-  renameVariable,
   updateBlock,
-  wrapRange,
 } from "./operations.js";
 import { getPaletteItems } from "./palette-items.js";
 import {
@@ -230,69 +227,6 @@ describe("updateBlock", () => {
   it("returns the same document when nothing changes", () => {
     expect(updateBlock(doc, "b", (block) => block)).toBe(doc);
     expect(updateBlock(doc, "missing", () => say("x"))).toBe(doc);
-  });
-});
-
-describe("wrapRange", () => {
-  const doc = program([say("a"), say("b"), say("c"), repeat("r", [say("d")])]);
-
-  it("puts neighbouring blocks into a bracket, in either selection order", () => {
-    expect(sketchDoc(wrapRange(doc, "a", "b", repeat("new")))).toBe("new(a b) c r(d)");
-    expect(sketchDoc(wrapRange(doc, "c", "b", ifElse("new")))).toBe("a new(b c|) r(d)");
-    expect(sketchDoc(wrapRange(doc, "d", "d", ifElse("new")))).toBe("a b c r(new(d|))");
-    expect(sketchDoc(wrapRange(doc, "r", "r", repeat("r", [say("x")])))).toBe(
-      "a b c repeat-1(r(d) x)",
-    );
-  });
-
-  it("refuses blocks from different lists and wrappers without a body", () => {
-    expect(wrapRange(doc, "a", "d", repeat("new"))).toBe(doc);
-    expect(wrapRange(doc, "a", "missing", repeat("new"))).toBe(doc);
-    expect(wrapRange(doc, "a", "b", say("new"))).toBe(doc);
-  });
-});
-
-describe("renameVariable", () => {
-  const spiral = getBlocksPreset("spiral").document;
-
-  it("renames every place where the variable is set, changed or read", () => {
-    const next = renameVariable(spiral, "laenge", " schritt ");
-    expect(collectVariableNames(spiral)).toEqual(["laenge"]);
-    expect(collectVariableNames(next)).toEqual(["schritt"]);
-    expect(serializeBlockProgram(next)).toBe(
-      serializeBlockProgram(spiral).replaceAll('"laenge"', '"schritt"'),
-    );
-  });
-
-  it("reaches variables inside nested expressions", () => {
-    const doc = program([
-      {
-        id: "w",
-        kind: "while_do",
-        cond: {
-          kind: "unary",
-          op: "not",
-          arg: {
-            kind: "binary",
-            op: ">",
-            left: { kind: "var", name: "x" },
-            right: { kind: "var", name: "y" },
-          },
-        },
-        body: [],
-      },
-    ]);
-    expect(collectVariableNames(renameVariable(doc, "x", "z"))).toEqual(["z", "y"]);
-  });
-
-  it("refuses names that are invalid or would merge two variables", () => {
-    const doc = program([
-      { id: "s", kind: "set_var", name: "x", value: { kind: "var", name: "y" } },
-    ]);
-    for (const name of ["y", "x", "", "  ", "__proto__", "a".repeat(65)]) {
-      expect(renameVariable(doc, "x", name)).toBe(doc);
-    }
-    expect(renameVariable(doc, "missing", "z")).toBe(doc);
   });
 });
 

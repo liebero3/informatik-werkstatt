@@ -771,8 +771,12 @@
     }
 
     .oide-blk-viewport > .oide-blk-tree {
+      padding-inline: 8px;
+    }
+
+    .oide-blk-viewport > .oide-blk-tree[data-editable="true"] {
       --rail: var(--blk-target);
-      padding-inline: 8px 0;
+      padding-right: 0;
     }
 
     .oide-blk-icon {

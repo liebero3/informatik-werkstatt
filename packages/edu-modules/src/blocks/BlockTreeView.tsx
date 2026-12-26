@@ -1,4 +1,4 @@
-import { Fragment, type ComponentChildren } from "preact";
+import { Fragment } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { ChevronDownIcon, PlayIcon } from "@oide/ui";
 import type { BlockFiber, BlockNode, BlockProgramDocument, ExprNode } from "./ast.js";
@@ -22,14 +22,6 @@ import {
 
 type SlotPart = Extract<BlockPart, { readonly type: "slot" }>;
 
-export interface BlockSlotContext {
-  readonly block: BlockNode;
-  readonly slot: SlotPart;
-  readonly readOnly: boolean;
-  /** Saves a new expression for this slot. */
-  readonly onChange: (expr: ExprNode) => void;
-}
-
 /** `hidden`: not drawn at all, because its script is folded. */
 export type MarkVisibility = "visible" | "above" | "below" | "hidden";
 
@@ -40,7 +32,6 @@ export type MarkVisibility = "visible" | "above" | "below" | "hidden";
 export interface BlockTreeViewProps {
   readonly doc: BlockProgramDocument;
   readonly readOnly?: boolean;
-  readonly ariaLabel?: string;
   /** Block chosen by the user. */
   readonly selectedBlockId?: string | null;
   /** Block that belongs to the shown program step. */
@@ -52,15 +43,7 @@ export interface BlockTreeViewProps {
   /** Reports where the open mark is, so the editor can point to it when it is out of sight. */
   readonly onMarkVisibilityChange?: (visibility: MarkVisibility) => void;
   readonly onUpdateBlock?: (block: BlockNode) => void;
-  /** Blocks whose values must not change although the tree is editable (#152). */
-  readonly isBlockReadOnly?: (block: BlockNode) => boolean;
   readonly onBlockKeyDown?: (blockId: string, event: KeyboardEvent) => void;
-  /** Seam for a drag handle at the left edge of a block (#149). */
-  readonly renderGrip?: (block: BlockNode) => ComponentChildren;
-  /** Seam for richer value slots (#150); return `undefined` to keep the default field. */
-  readonly renderSlot?: (context: BlockSlotContext) => ComponentChildren | undefined;
-  /** Seam for live values at the right edge of a block, e.g. "4 / 18" (#151). */
-  readonly renderBadge?: (block: BlockNode) => ComponentChildren;
 }
 
 /**
@@ -105,7 +88,15 @@ function NumberField({
   );
 }
 
-function DefaultSlot({ slot, readOnly, onChange }: BlockSlotContext) {
+function SlotView({
+  slot,
+  readOnly,
+  onChange,
+}: {
+  readonly slot: SlotPart;
+  readonly readOnly: boolean;
+  readonly onChange: (expr: ExprNode) => void;
+}) {
   const { expr, expected, labelDe, min } = slot;
   if (!readOnly && expr.kind === "number") {
     return (
@@ -143,19 +134,14 @@ interface TreeProps extends BlockTreeViewProps {
 }
 
 function PartView({
-  block,
   part,
   tree,
 }: {
-  readonly block: BlockNode;
   readonly part: BlockPart;
   readonly tree: TreeProps;
 }) {
   const { onUpdateBlock } = tree;
-  const readOnly =
-    tree.readOnly === true ||
-    onUpdateBlock === undefined ||
-    tree.isBlockReadOnly?.(block) === true;
+  const readOnly = tree.readOnly === true || onUpdateBlock === undefined;
   switch (part.type) {
     case "text":
       return <span class={part.text.startsWith("°") ? "oide-blk-unit" : ""}>{part.text}</span>;
@@ -165,15 +151,14 @@ function PartView({
           <span>{part.text}</span>
         </span>
       );
-    case "slot": {
-      const context: BlockSlotContext = {
-        block,
-        slot: part,
-        readOnly,
-        onChange: (expr) => onUpdateBlock?.(part.apply(expr)),
-      };
-      return <>{tree.renderSlot?.(context) ?? <DefaultSlot {...context} />}</>;
-    }
+    case "slot":
+      return (
+        <SlotView
+          slot={part}
+          readOnly={readOnly}
+          onChange={(expr) => onUpdateBlock?.(part.apply(expr))}
+        />
+      );
     case "choice": {
       const current = part.options.find((option) => option.value === part.value);
       return (
@@ -205,7 +190,7 @@ function PartView({
   }
 }
 
-/** Head row of a block: pictogram and first words select the block, fields stay separate. */
+/** Head row of a block. Tapping it selects the block, except for its fields: they only edit. */
 function BlockRow({
   block,
   tree,
@@ -222,8 +207,14 @@ function BlockRow({
     </>
   );
   return (
-    <div class="oide-blk-row" onClick={() => onSelectBlock?.(block.id)}>
-      {tree.renderGrip?.(block)}
+    <div
+      class="oide-blk-row"
+      onClick={(e) => {
+        if (!(e.target as Element).matches("input, select")) {
+          onSelectBlock?.(block.id);
+        }
+      }}
+    >
       {onSelectBlock !== undefined ? (
         // The click bubbles to the row, so keyboard, screen reader and touch share one path.
         <button
@@ -239,9 +230,8 @@ function BlockRow({
         <span class="oide-blk-name">{name}</span>
       )}
       {rest.map((part, index) => (
-        <PartView key={index} block={block} part={part} tree={tree} />
+        <PartView key={index} part={part} tree={tree} />
       ))}
-      {tree.renderBadge?.(block)}
     </div>
   );
 }
@@ -274,10 +264,6 @@ function InsertionSlot({
       class="oide-blk-seam"
       data-open={isOpen}
       data-active={isActive}
-      data-fiber-id={point.fiberId}
-      data-container-id={point.containerBlockId}
-      data-branch={point.branch}
-      data-index={point.index}
     >
       <button
         type="button"
@@ -480,7 +466,6 @@ export function BlockTreeView(props: BlockTreeViewProps) {
     onSelectBlock,
     onSelectInsertionPoint,
     onMarkVisibilityChange,
-    ariaLabel = "Blockprogramm",
   } = props;
   const [foldedIds, setFoldedIds] = useState<readonly string[]>([]);
   const [openElseIds, setOpenElseIds] = useState<readonly string[]>([]);
@@ -527,7 +512,7 @@ export function BlockTreeView(props: BlockTreeViewProps) {
       ref={treeRef}
       class="oide-blk-tree"
       role="group"
-      aria-label={ariaLabel}
+      aria-label="Blockprogramm"
       data-editable={props.readOnly !== true && onSelectInsertionPoint !== undefined}
     >
       {doc.fibers.map((fiber) => (

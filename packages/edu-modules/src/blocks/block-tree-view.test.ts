@@ -89,19 +89,4 @@ describe("BlockTreeView", () => {
     const folds = nodes.filter((node) => node.attributes.has("aria-expanded"));
     expect(folds).toHaveLength(2);
   });
-
-  it("can keep single blocks read-only while the rest stays editable", () => {
-    const fields = (isBlockReadOnly?: BlockTreeViewProps["isBlockReadOnly"]) =>
-      draw({
-        doc: twoScripts,
-        onUpdateBlock: () => {},
-        ...(isBlockReadOnly !== undefined ? { isBlockReadOnly } : {}),
-      })
-        .filter((node) => /input|select/.test(node.localName))
-        .map((node) => node.attributes.get("aria-label"));
-    expect(fields()).toContain("Schritte vorwärts");
-    const locked = fields((block) => block.kind === "turtle_forward");
-    expect(locked).not.toContain("Schritte vorwärts");
-    expect(locked).toHaveLength(fields().length - 1);
-  });
 });

@@ -49,9 +49,8 @@ export interface BlockStack {
 }
 
 /**
- * Every stack of a program in screen order. All searching and counting starts here, so stacks
- * stored outside of `fibers` (own blocks, #154) only have to be added in this place and in
- * `mapStacks` of `operations.ts`.
+ * Every stack of a program in screen order; the starting point of all searching and counting.
+ * `mapStacks` in `operations.ts` is its writing counterpart.
  */
 export function getBlockStacks(doc: BlockProgramDocument): readonly BlockStack[] {
   return doc.fibers;

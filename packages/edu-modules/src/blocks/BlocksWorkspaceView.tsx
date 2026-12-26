@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
-import type { ThemeId, UiProfileId } from "@oide/contracts";
+import type { ThemeId } from "@oide/contracts";
 import type { SourceAnchor } from "@oide/contracts/stage-protocol";
 import {
   AdaptiveTabBar,
@@ -26,12 +26,6 @@ import { useBlockEditor } from "./use-block-editor.js";
 import { runBlocksProgram } from "./vm.js";
 import { emitBlocksToJava, emitBlocksToPython } from "./xray.js";
 
-/** Task rules from `runtime.blocks` in `oide.yaml`. Not evaluated yet, reserved for #152. */
-export interface BlocksWorkspacePolicy {
-  readonly toolboxProfile?: string;
-  readonly maxBlocks?: number;
-}
-
 export interface BlocksWorkspaceViewProps {
   readonly source: string;
   readonly theme?: ThemeId;
@@ -39,9 +33,6 @@ export interface BlocksWorkspaceViewProps {
   readonly onChange?: (nextSource: string) => void;
   /** Optional WorkbenchShell split-slot callback to project Stage/X-Ray/Variables into Zone D. */
   readonly onSecondarySlotChange?: (payload: WorkbenchSecondarySlotPayload | null) => void;
-  /** Age profile, reserved for profile-dependent views (#160). */
-  readonly profile?: UiProfileId;
-  readonly policy?: BlocksWorkspacePolicy;
 }
 
 type InspectorTab = "stage" | "xray" | "vars";

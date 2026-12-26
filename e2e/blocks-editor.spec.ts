@@ -60,10 +60,29 @@ async function deleteAllBlocks(page: Page): Promise<void> {
   }
 }
 
+const TWO_SCRIPTS = JSON.stringify({
+  schema: "oide.blocks.v1",
+  mode: "turtle",
+  fibers: [
+    {
+      id: "main",
+      trigger: "on_start",
+      blocks: [{ id: "go", kind: "turtle_forward", steps: { kind: "number", value: 10 } }],
+    },
+    {
+      id: "signal",
+      trigger: "on_broadcast",
+      eventName: "los",
+      blocks: [{ id: "say", kind: "say", text: { kind: "string", value: "Hallo!" } }],
+    },
+  ],
+});
+
 /** Serves `content` as the pupil's file of the course task and records every attempt to save. */
 async function replaceBlocksFile(
   page: Page,
   content: string,
+  { frozen }: { readonly frozen?: boolean } = {},
 ): Promise<{ readonly writes: readonly string[]; readonly replacements: number }> {
   const file = { writes: [] as string[], replacements: 0 };
   await page.route("**/api/v2/**", async (route) => {
@@ -77,7 +96,10 @@ async function replaceBlocksFile(
       await route.fulfill({ response, body });
       return;
     }
-    const json = JSON.parse(body, (_key, value: unknown) => {
+    const json = JSON.parse(body, (key, value: unknown) => {
+      if (key === "frozen" && frozen !== undefined) {
+        return frozen;
+      }
       if (typeof value === "object" && value !== null && "content" in value && "path" in value) {
         file.replacements += 1;
         return { ...value, content };
@@ -232,12 +254,22 @@ test.describe("Blocks puzzle editor (#148)", () => {
       }
     });
 
-    test("tapping into a value field does not move it", async ({ page }) => {
+    test("tapping into a value field moves neither the field nor the insertion mark", async ({
+      page,
+    }) => {
       await openBlocks(page, VIEWPORTS.tabletPortrait);
-      await seamAfter(page, "Stiftfarbe Blau").tap();
-      const field = program(page).getByRole("spinbutton", { name: "Grad links" });
-      expect(await measureShiftOnTap(page, field)).toBeLessThan(1);
-      await expect(field).toBeFocused();
+      const mark = seamAfter(page, "Stiftfarbe Blau");
+      await mark.tap();
+      for (const field of [
+        program(page).getByRole("spinbutton", { name: "Grad links" }),
+        program(page).getByRole("textbox", { name: "Ausgabetext" }),
+        program(page).getByRole("combobox", { name: "Stiftfarbe wählen" }),
+      ]) {
+        expect(await measureShiftOnTap(page, field)).toBeLessThan(1);
+        await expect(field).toBeFocused();
+        await expect(mark).toHaveAttribute("aria-pressed", "true");
+        await expect(program(page).locator("[data-selected=true]")).toHaveCount(0);
+      }
     });
 
     test("the bin only deletes what is selected and shows the place afterwards", async ({
@@ -350,6 +382,67 @@ test.describe("Blocks puzzle editor (#148)", () => {
     const mark = program(page).getByRole("button", { name: "Hier einfügen: am Anfang des Programms" });
     await expect(mark).toBeFocused();
     await expect(mark).toHaveAttribute("aria-pressed", "true");
+  });
+
+  test("keyboard: opening an empty Sonst leads into it", async ({ page }) => {
+    await openBlocks(page, VIEWPORTS.laptop);
+    await paletteButton(page, "Wenn / Sonst").click();
+    await program(page).getByRole("button", { name: /Sonst-Teil öffnen/ }).focus();
+    await page.keyboard.press("Enter");
+    await expect(
+      program(page).getByRole("button", { name: /^Hier einfügen: im Sonst-Teil/ }),
+    ).toBeFocused();
+  });
+
+  test("keyboard: a block that moves into a folded script opens it and keeps the focus", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await replaceBlocksFile(page, TWO_SCRIPTS);
+    await loginAsDevStudentOnHome(page);
+    await openCourseBlocksTask(page);
+    const fold = program(page).getByRole("button", { name: /^Bausteine von „Wenn Signal/ });
+    await fold.click();
+    await expect(fold).toHaveAttribute("aria-expanded", "false");
+
+    const block = blockButton(page, "Gehe 10 vor");
+    await block.focus();
+    await page.keyboard.press("Alt+ArrowDown");
+    await expect(fold).toHaveAttribute("aria-expanded", "true");
+    const signal = program(page).getByRole("region", { name: "Wenn Signal „los“ kommt" });
+    await expect(signal.getByRole("button", { name: "Gehe 10 vor", exact: true })).toBeFocused();
+
+    await page.keyboard.press("Alt+ArrowUp");
+    await expect(signal.locator("[data-block-id]")).toHaveCount(1);
+    await expect(block).toBeFocused();
+  });
+
+  test("recently used blocks belong to the world of the program", async ({ page }) => {
+    await openBlocks(page, VIEWPORTS.laptop);
+    await loadTemplate(page, "maze");
+    await paletteButton(page, "Schritt vor").click();
+    await paletteButton(page, "Solange").click();
+    await page.getByRole("button", { name: "Bausteine ausblenden" }).click();
+    const recent = page.getByRole("group", { name: "Zuletzt benutzte Bausteine" });
+    await expect(recent.getByRole("button")).toHaveText(["Solange", "Schritt vor"]);
+
+    await loadTemplate(page, "hexagon");
+    await expect(blockButton(page, "Gehe 80 vor")).toBeVisible();
+    await expect(recent).toHaveCount(0);
+  });
+
+  test("a frozen program uses the full width on phones", async ({ page }) => {
+    await replaceBlocksFile(page, TWO_SCRIPTS, { frozen: true });
+    await loginAsDevStudentOnHome(page);
+    await openCourseBlocksTask(page);
+    await page.setViewportSize(VIEWPORTS.phonePortrait);
+    await expect(blockButton(page, "Gehe 10 vor")).toBeVisible();
+    await expect(program(page).getByRole("button", { name: /^Hier einfügen/ })).toHaveCount(0);
+    const margin = await program(page).evaluate((tree) => {
+      const block = tree.querySelector("[data-block-id]")!;
+      return tree.getBoundingClientRect().right - block.getBoundingClientRect().right;
+    });
+    expect(margin).toBeLessThanOrEqual(12);
   });
 
   test("typing a value never saves half-finished input", async ({ page }) => {
