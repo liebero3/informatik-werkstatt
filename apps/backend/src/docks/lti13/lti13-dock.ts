@@ -17,6 +17,10 @@ import {
   type LtiPlatformRow,
 } from "../lti-shared.js";
 
+export const LTI13_JWKS_PATH = "/.well-known/jwks.json";
+export const LTI13_LOGIN_PATH = "/dock/lti13/login";
+export const LTI13_LAUNCH_PATH = "/dock/lti13/launch";
+
 const SECRET_NAME_LTI13_JWKS = "lti13_rs256_jwks";
 const LTI_LOGIN_STATE_TTL_MS = 120 * 1000; // 120s TTL per CR2-03
 
@@ -135,7 +139,7 @@ function isLocalhostHostname(hostname: string): boolean {
   return lower === "localhost" || lower === "127.0.0.1" || lower === "[::1]";
 }
 
-function isAllowedPlatformUrl(
+export function isAllowedPlatformUrl(
   rawUrl: string | undefined,
   allowInsecureLocalhost: boolean,
 ): boolean {
@@ -205,7 +209,7 @@ export function registerLti13Dock(
 
   // GET /.well-known/jwks.json — Tool's public RS256 JWK Set (with rotation support).
   app.get(
-    "/.well-known/jwks.json",
+    LTI13_JWKS_PATH,
     {
       config: {
         policy: {
@@ -338,7 +342,7 @@ export function registerLti13Dock(
           clientId: platform.client_id,
           deploymentId: deploymentId ?? platform.deployment_id,
           nonce,
-          targetLinkUri: targetLinkUri ?? `${config.ideOrigin}/dock/lti13/launch`,
+          targetLinkUri: targetLinkUri ?? `${config.ideOrigin}${LTI13_LAUNCH_PATH}`,
         }),
         expiresAt,
       );
@@ -352,7 +356,7 @@ export function registerLti13Dock(
     authUrl.searchParams.set("client_id", platform.client_id);
     authUrl.searchParams.set(
       "redirect_uri",
-      `${config.ideOrigin}/dock/lti13/launch`,
+      `${config.ideOrigin}${LTI13_LAUNCH_PATH}`,
     );
     authUrl.searchParams.set("login_hint", loginHint);
     authUrl.searchParams.set("state", state);
@@ -365,7 +369,7 @@ export function registerLti13Dock(
   };
 
   app.get(
-    "/dock/lti13/login",
+    LTI13_LOGIN_PATH,
     {
       config: {
         policy: {
@@ -388,7 +392,7 @@ export function registerLti13Dock(
   );
 
   app.post(
-    "/dock/lti13/login",
+    LTI13_LOGIN_PATH,
     {
       config: {
         policy: {
@@ -414,7 +418,7 @@ export function registerLti13Dock(
 
   // POST /dock/lti13/launch — Verifies RS256 id_token, consumes single-use state/nonce, 303 to /app/dock-handoff#code=...
   app.post(
-    "/dock/lti13/launch",
+    LTI13_LAUNCH_PATH,
     {
       config: {
         policy: {

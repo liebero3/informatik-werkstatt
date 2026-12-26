@@ -3,11 +3,14 @@ import type { FastifyInstance } from "fastify";
 import type { BackendConfig } from "../../config.js";
 import type { DatabaseManager } from "../../db/database-manager.js";
 import { sha256Hex, type SessionService } from "../../auth/session-service.js";
+import { decryptDockSecret } from "../dock-secret.js";
 import {
   resolveLtiLaunchIdentityAndBindings,
   UserLockedError,
   type LtiPlatformRow,
 } from "../lti-shared.js";
+
+export const LTI11_LAUNCH_PATH = "/dock/lti11/launch";
 
 const OAUTH1A_TIMESTAMP_WINDOW_SECONDS = 300; // 5-minute window
 const OAUTH1A_NONCE_TTL_MS = 10 * 60 * 1000; // 10-minute replay memory
@@ -247,7 +250,7 @@ function buildStrictCandidateLaunchUrls(
     return [];
   }
 
-  const pathOnly = requestUrl.split("?")[0] || "/dock/lti11/launch";
+  const pathOnly = requestUrl.split("?")[0] || LTI11_LAUNCH_PATH;
   const urls = new Set<string>();
   urls.add(normalizeRfc5849BaseUrl(`https://${parsedHost.hostWithPort}${pathOnly}`));
 
@@ -309,7 +312,7 @@ export function registerLti11Dock(
   const { config, dbManager, sessionService } = options;
 
   app.post(
-    "/dock/lti11/launch",
+    LTI11_LAUNCH_PATH,
     {
       config: {
         policy: {
@@ -376,6 +379,20 @@ export function registerLti11Dock(
         });
       }
 
+      let consumerSecret: string;
+      try {
+        consumerSecret = decryptDockSecret(platform.secret_enc, config.agentTokenMasterKey);
+      } catch {
+        request.log.error(
+          { platformId: platform.id },
+          "Stored LTI 1.1 secret cannot be decrypted; the master key has changed since it was set",
+        );
+        return reply.code(500).send({
+          code: "misconfigured_lti_platform",
+          message: "LTI 1.1 platform secret cannot be read; it has to be set again",
+        });
+      }
+
       const candidateBaseUrls = buildStrictCandidateLaunchUrls(
         request.headers.host,
         request.url,
@@ -393,7 +410,7 @@ export function registerLti11Dock(
         method: request.method,
         candidateBaseUrls,
         params: paramPairs,
-        consumerSecret: platform.secret_enc,
+        consumerSecret,
       });
 
       if (!sigResult.valid) {
