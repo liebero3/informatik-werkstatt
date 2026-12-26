@@ -6795,6 +6795,7 @@ function IdeApp() {
     return (
       <>
         <HomeStartView
+          apiFetch={apiFetch}
           principal={principal}
           sharedDevice={sharedDevice}
           devSharedDeviceChecked={devSharedDeviceChecked}

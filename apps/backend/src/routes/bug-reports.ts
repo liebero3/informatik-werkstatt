@@ -21,6 +21,7 @@ import {
   type TriageBugClusterRequest,
 } from "@oide/contracts";
 import type { BackendConfig } from "../config.js";
+import { NameIndex, SubmissionPseudonymizer, readCoursemates } from "../agent/pii-filter.js";
 import type { DatabaseManager } from "../db/database-manager.js";
 import type { CasBlobStore } from "../storage/cas-blob-store.js";
 import type { RealtimeBroker } from "../realtime/broker.js";
@@ -109,6 +110,34 @@ function scrubDeepValue<T>(
     return out as T;
   }
   return value;
+}
+
+/** Replaces the names of coursemates; a report often contains code written with a partner. */
+function redactCoursemates(
+  bundle: ReproBundleV1,
+  pseudonymizer: SubmissionPseudonymizer,
+): ReproBundleV1 {
+  const files = pseudonymizer.redactFiles(bundle.files);
+  const renamed = new Map(files.map((file) => [file.originalPath, file.path]));
+  const redactDeep = (value: unknown): unknown => {
+    if (typeof value === "string") {
+      return renamed.get(value) ?? pseudonymizer.redactText(value);
+    }
+    if (Array.isArray(value)) {
+      return value.map(redactDeep);
+    }
+    if (value !== null && typeof value === "object") {
+      return Object.fromEntries(
+        Object.entries(value).map(([key, entry]) => [key, redactDeep(entry)]),
+      );
+    }
+    return value;
+  };
+  return {
+    ...(redactDeep({ ...bundle, files: [] }) as ReproBundleV1),
+    moduleKind: bundle.moduleKind,
+    files: files.map(({ path, content }) => ({ path, content })),
+  };
 }
 
 function deriveFingerprintKind(
@@ -263,12 +292,15 @@ export function registerBugReportRoutes(
         }
       }
       const userRe = buildUserPiiRegex(extraRedactions);
+      const pseudonymizer = new SubmissionPseudonymizer(
+        new NameIndex(dbManager.read((db) => readCoursemates(db, userId))),
+        userId,
+      );
 
       // Recursively scrub ALL string values inside BOTH reproBundle AND env!
-      const scrubbedBundle: ReproBundleV1 = scrubDeepValue(
-        body.reproBundle,
-        extraRedactions,
-        userRe,
+      const scrubbedBundle: ReproBundleV1 = redactCoursemates(
+        scrubDeepValue(body.reproBundle, extraRedactions, userRe),
+        pseudonymizer,
       );
       const scrubbedEnv: EnvSummary = scrubDeepValue(
         body.env,
@@ -277,7 +309,7 @@ export function registerBugReportRoutes(
       );
       const scrubbedSummary =
         body.summary !== undefined
-          ? scrubPiiText(body.summary, extraRedactions, userRe)
+          ? pseudonymizer.redactText(scrubPiiText(body.summary, extraRedactions, userRe))
           : undefined;
 
       // Determine exam quarantine status from session lock or active writing attempt.

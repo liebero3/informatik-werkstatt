@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import type { ReproBundleV1 } from "@oide/contracts";
 import { createApp, type BackendApp } from "../app.js";
 import { loadConfigFromEnv } from "../config.js";
 
@@ -198,6 +199,75 @@ describe("1-Click Bug Report MVP, PII Scrubbing, 5-s Undo & Exam Quarantine", ()
       };
     });
     expect(remainingClusters.cnt).toBe(0);
+  });
+
+  it("replaces the names of coursemates in code, file names and messages", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+    const login = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/auth/dev-login",
+      headers: { host: "localhost" },
+      payload: { username: "anna.a", displayName: "Anna A.", role: "student" },
+    });
+    const { accessToken } = login.json() as { accessToken: string };
+    const benId = backend.sessionService.ensureDemoUser({
+      username: "ben.b",
+      displayName: "Ben Beispiel",
+      schoolRole: "student",
+    });
+    backend.dbManager.writeTx((db) => {
+      db.exec(`INSERT INTO courses (school_id, slug, title, school_year)
+               SELECT school_id, 'if', 'IF', '2026/27' FROM users WHERE id = ${benId};
+               INSERT INTO course_memberships (course_id, user_id, role)
+               SELECT c.id, u.id, 'student' FROM courses c, users u WHERE u.username IN ('anna.a', 'ben.b')`);
+    });
+
+    const base = makeSampleBugPayload();
+    const res = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/bug-reports",
+      headers: { host: "localhost", authorization: `Bearer ${accessToken}` },
+      payload: {
+        ...base,
+        summary: "Fehler bei Ben Beispiel",
+        reproBundle: {
+          ...base.reproBundle,
+          files: [
+            { path: "Ben.java", content: "// Anna A. und Ben\nclass Ben { int m = Math.max(1, 2); }" },
+          ],
+          diagnostics: [
+            {
+              ...base.reproBundle.diagnostics[0],
+              targetRef: { ...base.reproBundle.diagnostics[0]!.targetRef, filePath: "Ben.java" },
+            },
+          ],
+        },
+      },
+    });
+    expect(res.statusCode).toBe(201);
+
+    const stored = backend.dbManager.read((db) =>
+      db
+        .prepare(
+          "SELECT r.bundle_blob_sha256 AS sha, c.title FROM bug_reports r JOIN bug_clusters c ON c.id = r.cluster_id",
+        )
+        .get(),
+    ) as { sha: string; title: string };
+    expect(stored.title).toBe("Fehler bei Person 2");
+    const bundle = JSON.parse(
+      (await backend.casStore.get(stored.sha)).data.toString("utf8"),
+    ) as ReproBundleV1;
+    expect(bundle.files).toEqual([
+      {
+        path: "Person2.java",
+        content: "// [REDACTED_USER] und Person2\nclass Person2 { int m = Math.max(1, 2); }",
+      },
+    ]);
+    expect(bundle.diagnostics[0]!.targetRef).toMatchObject({ filePath: "Person2.java" });
+    expect(bundle.schemaVersion).toBe(1);
   });
 
   it("quarantines exam bug reports, emits proctor SSE alert, and DB trigger blocks agentApproved=true (409)", async () => {
