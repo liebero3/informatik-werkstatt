@@ -214,6 +214,18 @@ describe("grade-helpers: 423 / 403 / 503 / 413 German error formatting", () => {
       retryable: false,
     });
     expect(invalid.statusBannerDe).toContain("nicht an deinem Programm");
+
+    const incomplete = parseGradeHttpResponse(
+      409,
+      { code: "hidden_tests_missing", message: "x" },
+      "java",
+    );
+    expect(incomplete).toMatchObject({
+      ok: false,
+      errorCode: "hidden_tests_missing",
+      retryable: false,
+    });
+    expect(incomplete.statusBannerDe).toContain("fehlen");
   });
 
   it("handles network error (status 0), rate limit (429), and 400 validation_error detail", () => {

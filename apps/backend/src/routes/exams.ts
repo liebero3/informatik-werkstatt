@@ -1121,18 +1121,12 @@ export function registerExamRoutes(
           });
           starterFiles =
             clonedFiles.length > 0
-              ? initialWorkspaceFiles(
-                  exam.kind,
-                  clonedFiles.map((f) => ({
-                    path: f.path,
-                    content: f.content_text,
-                    mode: f.is_locked === 1 ? ("readonly" as const) : ("editable" as const),
-                  })),
-                )
+              ? clonedFiles.map((f) => ({
+                  path: f.path,
+                  content: f.content_text,
+                  mode: f.is_locked === 1 ? ("readonly" as const) : ("editable" as const),
+                }))
               : defaultExamStarterFiles(exam.kind);
-          if (!hasEditableProgram(exam.kind, starterFiles)) {
-            return reply.code(409).send(NO_EDITABLE_FILE_ERROR);
-          }
           originSource = "predecessor";
           sourceSpec = {
             kind: "student_workspace",
@@ -1149,6 +1143,10 @@ export function registerExamRoutes(
           settings.starterFiles !== undefined && settings.starterFiles.length > 0
             ? settings.starterFiles
             : defaultExamStarterFiles(exam.kind);
+      }
+      const initialFiles = initialWorkspaceFiles(exam.kind, starterFiles);
+      if (!hasEditableProgram(exam.kind, initialFiles)) {
+        return reply.code(409).send(NO_EDITABLE_FILE_ERROR);
       }
 
       const created = dbManager.writeTx((db) => {
@@ -1227,7 +1225,7 @@ export function registerExamRoutes(
           );
         const workspaceId = Number(wsRes.lastInsertRowid);
 
-        insertWorkspaceFiles(db, workspaceId, starterFiles);
+        insertWorkspaceFiles(db, workspaceId, initialFiles);
 
         db.prepare(
           "UPDATE exam_attempts SET workspace_id = ?, updated_at = ? WHERE id = ?",
@@ -1250,7 +1248,7 @@ export function registerExamRoutes(
       await collabAuthority?.evictUserFromAllSessions(userId);
 
       // Commit immutable refs/oide/baseline OUTSIDE writeTx!
-      const fileMap = new Map(starterFiles.map((f) => [f.path, f.content]));
+      const fileMap = new Map(initialFiles.map((f) => [f.path, f.content]));
       const baselineCommit = await gitStore.commitSnapshot({
         workspaceId: created.workspaceId,
         ref: "refs/oide/baseline",
@@ -1273,7 +1271,7 @@ export function registerExamRoutes(
           baselineCommit.oid,
           baselineCommit.treeOid,
           `Exam baseline for exam ${examId}`,
-          starterFiles.length,
+          initialFiles.length,
           nowIso,
         );
       }, "exams:record-baseline");

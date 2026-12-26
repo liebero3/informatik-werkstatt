@@ -639,6 +639,53 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       expect(await attempt("A", "A/B.java")).toEqual([409, "file_path_conflict"]);
     });
 
+    it.each([
+      ["python", "secret.json", JSON.stringify({ expectedStdout: "Seeadler" })],
+      ["python", "geheim/secret.json", JSON.stringify({ expectedStdout: "Seeadler" })],
+      ["java", "geheim/SecretTest.java", "class SecretTest { @Test void t() { Assertions.fail(); } }"],
+      ["blocks", "geheim/secret.json", JSON.stringify({ expectedStdout: "Seeadler" })],
+    ])("keep every hidden %s test, whatever files are sent along (%s)", async (kind, name, content) => {
+      const hidden: AssignmentStarterFile = { path: name, content, mode: "hidden" };
+      const given = { path: "hinweis.txt", content: "", mode: "readonly" as const };
+      const id = await create([given, hidden], {
+        slug: "q1-lds/klausur",
+        moduleKind: kind,
+        preset: "exam",
+      });
+      const folder = name.split("/")[0]!;
+      for (const own of [name, name.toUpperCase(), folder, `${name}/x.txt`, "notiz.txt", "Hinweis.txt"]) {
+        const res = await call(student, "POST", "/workspaces", {
+          title: "Direkt",
+          moduleKind: kind,
+          assignmentId: id,
+          files: [{ path: own, content: "" }],
+        });
+        expect(res.statusCode, `${own}: ${res.body}`).toBe(201);
+        const created = res.json() as WorkspaceDetail;
+        expect(hiddenRows(created.id).map((row) => [row.path, row.content_text])).toEqual([
+          [`.hidden-tests/${name}`, content],
+        ]);
+        expect(fileOf(created, "hinweis.txt").readOnly).toBe(true);
+        // Own names are only refused if they are visibly taken.
+        expect(created.files.some((f) => f.path === own)).toBe(own !== "Hinweis.txt");
+        const graded = await call(student, "POST", `/workspaces/${created.id}/grade`, {
+          timeoutMs: 5_000,
+          expectedStdout: "",
+        });
+        expect((graded.json() as { passed?: boolean }).passed ?? false).toBe(false);
+      }
+    }, 60_000);
+
+    it("start with the files of the assignment if no files are sent", async () => {
+      const id = await create([QUEUE], { slug: "q1-lds/direkt" });
+      const res = await call(student, "POST", "/workspaces", {
+        title: "Direkt",
+        moduleKind: "java",
+        assignmentId: id,
+      });
+      expect(contents(res.json() as WorkspaceDetail)).toEqual({ "Queue.java": QUEUE.content });
+    });
+
     it("do not replace the learner's own program, so the last own file stays", async () => {
       const own = fileOf(ws, "Queue.java");
       const deleted = await call(student, "DELETE", `/workspaces/${ws.id}/files/${own.id}`);
@@ -788,6 +835,53 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
     }
     expect(await createFile("Zuviel.txt")).toBe(400);
   }, 60_000);
+
+  it("treats the name of a hidden test like any free name", async () => {
+    const hidden = { ...HIDDEN_TEST, path: "geheim/Zebrafink.java" };
+    const id = await create([QUEUE, hidden]);
+    const ws = await open(student, id);
+    const base = `/workspaces/${ws.id}`;
+    const { snapshots } = (await call(student, "GET", `${base}/snapshots`)).json() as {
+      snapshots: { id: string }[];
+    };
+    const before = hiddenRows(ws.id);
+    const add = (path: string) => call(student, "POST", `${base}/files`, { path, content: "" });
+    const copy = (path: string) =>
+      call(student, "POST", `${base}/snapshots/${snapshots[0]!.id}/restore`, {
+        filePath: "Queue.java",
+        mode: "copy",
+        targetPath: path,
+      });
+    const rename = async (path: string) => {
+      await add("Umbenannt.java");
+      const row = rows(ws.id).find((candidate) => candidate.path === "Umbenannt.java")!;
+      return call(student, "PATCH", `${base}/files/${row.id}`, { path });
+    };
+    for (const way of [add, copy, rename]) {
+      for (const name of [hidden.path, "GEHEIM/zebrafink.java", "geheim", "Zebrafink.java", "Frei.java"]) {
+        const res = await way(name);
+        expect([200, 201], `${way.name} ${name}: ${res.body}`).toContain(res.statusCode);
+        expect(res.body).not.toContain("hidden");
+        const { files } = (await call(student, "GET", base)).json() as WorkspaceDetail;
+        await call(student, "DELETE", `${base}/files/${files.find((f) => f.path === name)!.id}`);
+      }
+      const reserved = await way(".Hidden-Tests/geheim/Zebrafink.java");
+      const reservedOther = await way(".Hidden-Tests/Frei.java");
+      expect([reserved.statusCode, reserved.body]).toEqual([
+        reservedOther.statusCode,
+        reservedOther.body,
+      ]);
+      expect([400, 403]).toContain(reserved.statusCode);
+    }
+    expect(hiddenRows(ws.id)).toEqual(before);
+
+    // Outside the reserved folder its name would show up as "already taken".
+    const moved = await call(teacher, "PATCH", `${base}/files/${before[0]!.id}`, {
+      path: "Zebrafink.java",
+    });
+    expect(moved.statusCode).toBe(400);
+    expect(hiddenRows(ws.id)).toEqual(before);
+  });
 
   describe("Prüfen", () => {
     it("reports only how many hidden tests passed", async () => {
@@ -1526,6 +1620,34 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       expect((await grade(teacher, ws.id)).tests.map((t) => t.name)).toEqual(["QueueTest.leer"]);
     });
 
+    it("gives no result for submitted work that lacks the hidden tests", async () => {
+      const id = await create([QUEUE, QUEUE_TEST]);
+      const ws = await open(student, id);
+      const later = await login("spaeter", "student");
+      enroll(later);
+      const submit = (wsId: string) =>
+        backend.dbManager.writeTx((db) => {
+          db.prepare("UPDATE workspaces SET is_readonly = 1 WHERE id = ?").run(Number(wsId));
+        });
+      submit(ws.id);
+      expect((await grade(teacher, ws.id)).passed).toBe(true);
+      const before = rows(ws.id);
+
+      await change(id, [QUEUE, QUEUE_TEST, HIDDEN_TEST]);
+      const res = await call(teacher, "POST", `/workspaces/${ws.id}/grade`, {});
+      expect(res.statusCode).toBe(409);
+      expect(res.json()).toMatchObject({ code: "hidden_tests_missing" });
+      expect(res.body).not.toMatch(/zebrafink/i);
+      expect(rows(ws.id)).toEqual(before);
+
+      // Work that was submitted with hidden tests is still graded with exactly those.
+      const complete = await open(later, id);
+      submit(complete.id);
+      const names = (await grade(teacher, complete.id)).tests.map((t) => t.name);
+      await change(id, [QUEUE, QUEUE_TEST, HIDDEN_TEST, { ...HIDDEN_TEST, path: "Neu.java", content: "class Neu { @Test void t() {} }" }]);
+      expect((await grade(teacher, complete.id)).tests.map((t) => t.name)).toEqual(names);
+    }, 30_000);
+
     it("leaves workspaces of a finished exam alone, also after it became an exercise", async () => {
       const id = await create([QUEUE, QUEUE_TEST], {
         preset: "exam",
@@ -1595,6 +1717,22 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
         ["Main.java", 0],
         ["QueueTest.java", 1],
       ]);
+    });
+
+    it("starts an exam with a program even if its own files contain none", async () => {
+      const exam = await call(teacher, "POST", `/courses/${courseId}/exams`, {
+        title: "Klausur",
+        moduleKind: "python",
+        durationMinutes: 10,
+        startCode: "1234",
+        starterFiles: [{ path: "werte.csv", content: "1;2" }],
+      });
+      expect(exam.statusCode, exam.body).toBe(201);
+      const examId = (exam.json() as { id: string }).id;
+      await call(teacher, "POST", `/exams/${examId}/state`, { state: "running" });
+      const entered = await call(student, "POST", `/exams/${examId}/enter`, { startCode: "1234" });
+      const examWs = (entered.json() as { workspaceId: string }).workspaceId;
+      expect(rows(examWs).map((row) => row.path)).toEqual(["main.py", "werte.csv"]);
     });
 
     it("updates a whole year group in one quick transaction", async () => {

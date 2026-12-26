@@ -82,6 +82,42 @@ async function expectReadOnly(page: Page, readOnly: boolean): Promise<void> {
   await (readOnly ? typed.not : typed).toContainText("zzz");
 }
 
+/** Clicks „Prüfen“ and expects a result for a program that prints `output`. */
+async function expectGraded(page: Page, output: string): Promise<void> {
+  const [graded] = await Promise.all([
+    page.waitForResponse((res) => res.url().endsWith("/grade")),
+    page.getByRole("button", { name: /^Prüfen/ }).first().click(),
+  ]);
+  expect(((await graded.json()) as { stdout: string }).stdout).toContain(output);
+}
+
+/** Types a text whose save is held back until the returned function is called. */
+async function typeWithoutSaving(page: Page, text: string): Promise<() => void> {
+  const hold = Promise.withResolvers<void>();
+  await page.route(
+    /\/files\/\d+$/,
+    async (route) => {
+      await hold.promise;
+      await route.continue();
+    },
+    { times: 1 },
+  );
+  const saving = page.waitForRequest((req) => req.method() === "PUT");
+  await editorText(page).fill(text);
+  await saving;
+  return hold.resolve;
+}
+
+/** Types into the open file and waits until the server has stored it. */
+async function typeAndSave(page: Page, text: string): Promise<void> {
+  const saved = page.waitForResponse((res) => res.request().method() === "PUT");
+  await editorText(page).fill(text);
+  expect((await saved).status()).toBe(200);
+  await expect(
+    page.getByRole("contentinfo", { name: "Statusleiste" }).getByText("Gespeichert"),
+  ).toBeVisible();
+}
+
 test.describe("Read-only files and hidden tests (#186)", () => {
   test("teacher chooses per file what learners may do", async ({ page }) => {
     const pageErrors = trackPageErrors(page);
@@ -285,23 +321,12 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await expect(editorText(page)).toContainText("Vorlage");
 
     // Not saved yet: the lock reaches the server first.
-    const hold = Promise.withResolvers<void>();
-    await page.route(
-      /\/files\/\d+$/,
-      async (route) => {
-        await hold.promise;
-        await route.continue();
-      },
-      { times: 1 },
-    );
-    const saving = page.waitForRequest((req) => req.method() === "PUT");
-    await editorText(page).fill("print('mein Text')\n");
-    await saving;
+    const release = await typeWithoutSaving(page, "print('mein Text')\n");
     await change([
       { path: "main.py", content: "print('fertig')\n", mode: "readonly" },
       { path: "loesung.py", content: "# Deine Lösung\n" },
     ]);
-    hold.resolve();
+    release();
 
     await expect(page.getByRole("status", { name: "Hinweis zu Aufgabendateien" })).toContainText(
       "Dein Text aus „main.py“ liegt jetzt in „main.py.eigene-fassung.txt“.",
@@ -320,9 +345,13 @@ test.describe("Read-only files and hidden tests (#186)", () => {
       .click();
     await expect(editorText(page)).toContainText("Deine Lösung");
 
-    // The learner's own text is still there after opening the task again.
+    // The new file arrived together with the rescue and can be used at once.
+    await typeAndSave(page, "print('weiter')\n");
+    await expectGraded(page, "weiter");
+
+    // Everything is still there after opening the task again.
     await openAsStudent(page, slug);
-    await expect(editorText(page)).toContainText("Deine Lösung");
+    await expect(editorText(page)).toContainText("weiter");
     await page.getByRole("tab", { name: "Projektdateien" }).click();
     await page.getByRole("button", { name: "main.py.eigene-fassung.txt" }).click();
     await expect(editorText(page)).toContainText("mein Text");
@@ -347,11 +376,7 @@ test.describe("Read-only files and hidden tests (#186)", () => {
       { path: "loesung.py", content: "print('weiter')\n" },
     ]);
     // Checking works although the open file is no program any more.
-    const [graded] = await Promise.all([
-      page.waitForResponse((res) => res.url().endsWith("/grade")),
-      page.getByRole("button", { name: /^Prüfen/ }).first().click(),
-    ]);
-    expect(((await graded.json()) as { stdout: string }).stdout).toContain("weiter");
+    await expectGraded(page, "weiter");
     await expect(page.getByRole("status", { name: "Hinweis zu Aufgabendateien" })).toContainText(
       "Dein Text aus „main.py“ liegt jetzt in „main.py.eigene-fassung.txt“.",
     );
@@ -363,5 +388,39 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await editorText(page).fill("print('geschafft')\n");
     await page.getByRole("button", { name: "Ausführen", exact: true }).first().click();
     await expect(page.getByLabel(/Konsole|Ausgabe/).getByText("geschafft").first()).toBeVisible();
+  });
+
+  test("a file unlocked in the same change as a rescue can be edited at once", async ({
+    page,
+    request,
+  }) => {
+    const main = { path: "Main.java", content: OWN };
+    const counter = { path: "Zahl.java", content: GIVEN };
+    const { slug, change } = await createAssignment(request, [
+      main,
+      { ...counter, mode: "readonly" },
+      { path: "Alt.java", content: "class Alt {}", mode: "readonly" },
+    ]);
+    await openAsStudent(page, slug);
+    await expect(editorText(page)).toContainText("doppelt");
+    const release = await typeWithoutSaving(page, OWN.replace("doppelt", "meins"));
+    await change([{ ...main, mode: "readonly" }, { ...counter, content: "class Zahl { int frei; }" }]);
+    release();
+
+    await expect(page.getByRole("status", { name: "Hinweis zu Aufgabendateien" })).toContainText(
+      "liegt jetzt in „Main.java.eigene-fassung.txt“",
+    );
+    const tabs = page.getByRole("tablist", { name: "Java-Projektdateien" });
+    await expect(tabs.getByRole("tab", { name: "Alt.java" })).toHaveCount(0);
+    await tabs.getByRole("tab", { name: "Zahl.java" }).click();
+    await expect(editorText(page)).toContainText("int frei");
+    await typeAndSave(page, "class Zahl { int benutzt; }");
+    await tabs.getByRole("tab", { name: "Main.java.eigene-fassung.txt" }).click();
+    await expect(editorText(page)).toContainText("meins");
+    await typeAndSave(page, "nur eine Notiz");
+
+    await openAsStudent(page, slug);
+    await tabs.getByRole("tab", { name: "Zahl.java" }).click();
+    await expect(editorText(page)).toContainText("int benutzt");
   });
 });
