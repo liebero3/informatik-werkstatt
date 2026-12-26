@@ -149,6 +149,19 @@ export const VmTrapKind = {
   InvalidFieldAccess: "InvalidFieldAccess",
   HostCallError: "HostCallError",
   AssertionFailedError: "AssertionFailedError",
+  UnsupportedOperationException: "UnsupportedOperationException",
+  PatternSyntaxException: "PatternSyntaxException",
+  DuplicateFormatFlagsException: "DuplicateFormatFlagsException",
+  FormatFlagsConversionMismatchException: "FormatFlagsConversionMismatchException",
+  IllegalFormatArgumentIndexException: "IllegalFormatArgumentIndexException",
+  IllegalFormatCodePointException: "IllegalFormatCodePointException",
+  IllegalFormatConversionException: "IllegalFormatConversionException",
+  IllegalFormatFlagsException: "IllegalFormatFlagsException",
+  IllegalFormatPrecisionException: "IllegalFormatPrecisionException",
+  IllegalFormatWidthException: "IllegalFormatWidthException",
+  MissingFormatArgumentException: "MissingFormatArgumentException",
+  MissingFormatWidthException: "MissingFormatWidthException",
+  UnknownFormatConversionException: "UnknownFormatConversionException",
 } as const;
 
 export type VmTrapKindValue = (typeof VmTrapKind)[keyof typeof VmTrapKind];

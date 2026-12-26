@@ -243,6 +243,28 @@ const SYMBOL_DOCS_DE: Readonly<Record<string, string>> = {
   "String.compareTo": "Vergleicht zwei Strings lexikografisch (< 0, 0, > 0).",
   "String.replace": "Ersetzt alle Vorkommen einer Teilzeichenkette durch eine andere.",
   "String.concat": "Hängt einen weiteren String an.",
+  "String.lastIndexOf": "Sucht das letzte Vorkommen eines Zeichens oder Teilstrings (oder `-1`).",
+  "String.equalsIgnoreCase": "Vergleicht den Textinhalt und ignoriert dabei Groß- und Kleinschreibung.",
+  "String.compareToIgnoreCase": "Vergleicht zwei Strings alphabetisch ohne Rücksicht auf Groß- und Kleinschreibung (< 0, 0, > 0).",
+  "String.repeat": "Wiederholt den String `count`-mal hintereinander.",
+  "String.isBlank": "Prüft, ob der String leer ist oder nur aus Leerraum besteht.",
+  "String.toCharArray": "Liefert die einzelnen Zeichen als `char[]`.",
+  "String.split": "Zerlegt den String an jeder Stelle, die zum Suchmuster `regex` passt. Zeichen wie `.`, `|`, `*` und `+` haben darin eine besondere Bedeutung; für das Zeichen selbst schreibst du z. B. `\"\\\\.\"`. `limit` begrenzt die Anzahl der Teile.",
+  "String.join": "Verbindet mehrere Strings zu einem, mit `delimiter` dazwischen.",
+  "String.valueOf": "Wandelt einen Wert in einen String um.",
+  "String.format": "Setzt Werte in einen Text ein: `%d` ganze Zahl, `%.2f` Kommazahl mit 2 Nachkommastellen, `%s` Text, `%c` Zeichen, `%b` Wahrheitswert, `%n` neue Zeile, `%%` Prozentzeichen. `%8d` füllt auf 8 Zeichen auf, `%-8s` richtet links aus.",
+  "System.out.printf": "Gibt einen Text mit eingesetzten Werten aus, z. B. `System.out.printf(\"%.2f Euro%n\", preis)`. Die Platzhalter sind dieselben wie bei `String.format`.",
+  Character: "Hilfsmethoden für einzelne Zeichen (`char`).",
+  "Character.isDigit": "Prüft, ob das Zeichen eine Ziffer ist.",
+  "Character.isLetter": "Prüft, ob das Zeichen ein Buchstabe ist.",
+  "Character.isLetterOrDigit": "Prüft, ob das Zeichen ein Buchstabe oder eine Ziffer ist.",
+  "Character.isUpperCase": "Prüft, ob das Zeichen ein Großbuchstabe ist.",
+  "Character.isLowerCase": "Prüft, ob das Zeichen ein Kleinbuchstabe ist.",
+  "Character.isWhitespace": "Prüft, ob das Zeichen Leerraum ist (Leerzeichen, Tabulator, Zeilenumbruch).",
+  "Character.toUpperCase": "Liefert den passenden Großbuchstaben, andere Zeichen unverändert.",
+  "Character.toLowerCase": "Liefert den passenden Kleinbuchstaben, andere Zeichen unverändert.",
+  "Character.getNumericValue": "Liefert den Zahlenwert einer Ziffer (`'7'` wird 7), für a bis z die Werte 10 bis 35, sonst -1.",
+  "Character.toString": "Wandelt das Zeichen in einen String um.",
   "System.out.println": "Gibt einen Wert auf der Konsole aus und beginnt eine neue Zeile.",
   "System.out.print": "Gibt einen Wert auf der Konsole ohne Zeilenumbruch aus.",
   "IO.println": "Kompakte Konsolenausgabe mit Zeilenumbruch (JEP 512 / EF-Starter).",
@@ -253,6 +275,7 @@ const SYMBOL_DOCS_DE: Readonly<Record<string, string>> = {
   "Math.sqrt": "Berechnet die Quadratwurzel.",
   "Math.pow": "Berechnet die Potenz `a^b`.",
   "Math.round": "Rundet eine Gleitkommazahl auf die nächste ganze Zahl.",
+  "Math.random": "Liefert eine Zufallszahl von 0.0 bis unter 1.0. Bei jedem Programmstart kommt dieselbe Folge von Zahlen, damit sich Läufe wiederholen lassen.",
 };
 
 interface BuiltinMemberSpec {
@@ -270,6 +293,11 @@ const STRING_MEMBERS: readonly BuiltinMemberSpec[] = [
   { name: "substring", kind: "method", returnType: "String", params: [{ name: "beginIndex", type: "int" }, { name: "endIndex", type: "int" }], docKey: "String.substring" },
   { name: "equals", kind: "method", returnType: "boolean", params: [{ name: "other", type: "Object" }], docKey: "String.equals" },
   { name: "indexOf", kind: "method", returnType: "int", params: [{ name: "str", type: "String" }], docKey: "String.indexOf" },
+  { name: "indexOf", kind: "method", returnType: "int", params: [{ name: "str", type: "String" }, { name: "fromIndex", type: "int" }], docKey: "String.indexOf" },
+  { name: "indexOf", kind: "method", returnType: "int", params: [{ name: "ch", type: "char" }], docKey: "String.indexOf" },
+  { name: "lastIndexOf", kind: "method", returnType: "int", params: [{ name: "str", type: "String" }], docKey: "String.lastIndexOf" },
+  { name: "lastIndexOf", kind: "method", returnType: "int", params: [{ name: "str", type: "String" }, { name: "fromIndex", type: "int" }], docKey: "String.lastIndexOf" },
+  { name: "lastIndexOf", kind: "method", returnType: "int", params: [{ name: "ch", type: "char" }], docKey: "String.lastIndexOf" },
   { name: "toUpperCase", kind: "method", returnType: "String", params: [], docKey: "String.toUpperCase" },
   { name: "toLowerCase", kind: "method", returnType: "String", params: [], docKey: "String.toLowerCase" },
   { name: "trim", kind: "method", returnType: "String", params: [], docKey: "String.trim" },
@@ -280,12 +308,48 @@ const STRING_MEMBERS: readonly BuiltinMemberSpec[] = [
   { name: "compareTo", kind: "method", returnType: "int", params: [{ name: "other", type: "String" }], docKey: "String.compareTo" },
   { name: "replace", kind: "method", returnType: "String", params: [{ name: "target", type: "String" }, { name: "replacement", type: "String" }], docKey: "String.replace" },
   { name: "concat", kind: "method", returnType: "String", params: [{ name: "str", type: "String" }], docKey: "String.concat" },
+  { name: "equalsIgnoreCase", kind: "method", returnType: "boolean", params: [{ name: "other", type: "String" }], docKey: "String.equalsIgnoreCase" },
+  { name: "compareToIgnoreCase", kind: "method", returnType: "int", params: [{ name: "other", type: "String" }], docKey: "String.compareToIgnoreCase" },
+  { name: "split", kind: "method", returnType: "String[]", params: [{ name: "regex", type: "String" }], docKey: "String.split" },
+  { name: "split", kind: "method", returnType: "String[]", params: [{ name: "regex", type: "String" }, { name: "limit", type: "int" }], docKey: "String.split" },
+  { name: "toCharArray", kind: "method", returnType: "char[]", params: [], docKey: "String.toCharArray" },
+  { name: "repeat", kind: "method", returnType: "String", params: [{ name: "count", type: "int" }], docKey: "String.repeat" },
+  { name: "isBlank", kind: "method", returnType: "boolean", params: [], docKey: "String.isBlank" },
 ];
+
+const STATIC_STRING_MEMBERS: readonly BuiltinMemberSpec[] = [
+  { name: "valueOf", kind: "method", returnType: "String", params: [{ name: "obj", type: "Object" }], docKey: "String.valueOf" },
+  { name: "format", kind: "method", returnType: "String", params: [{ name: "format", type: "String" }, { name: "args", type: "Object..." }], docKey: "String.format" },
+  { name: "join", kind: "method", returnType: "String", params: [{ name: "delimiter", type: "String" }, { name: "elements", type: "String..." }], docKey: "String.join" },
+  { name: "join", kind: "method", returnType: "String", params: [{ name: "delimiter", type: "String" }, { name: "elements", type: "ArrayList<String>" }], docKey: "String.join" },
+];
+
+const CHARACTER_MEMBERS: readonly BuiltinMemberSpec[] = (
+  [
+    ["isDigit", "boolean"],
+    ["isLetter", "boolean"],
+    ["isLetterOrDigit", "boolean"],
+    ["isUpperCase", "boolean"],
+    ["isLowerCase", "boolean"],
+    ["isWhitespace", "boolean"],
+    ["toUpperCase", "char"],
+    ["toLowerCase", "char"],
+    ["getNumericValue", "int"],
+    ["toString", "String"],
+  ] as const
+).map(([name, returnType]) => ({
+  name,
+  kind: "method",
+  returnType,
+  params: [{ name: "ch", type: "char" }],
+  docKey: `Character.${name}`,
+}));
 
 const SYSTEM_OUT_MEMBERS: readonly BuiltinMemberSpec[] = [
   { name: "println", kind: "method", returnType: "void", params: [{ name: "x", type: "Object" }], docKey: "System.out.println" },
   { name: "println", kind: "method", returnType: "void", params: [], docKey: "System.out.println" },
   { name: "print", kind: "method", returnType: "void", params: [{ name: "x", type: "Object" }], docKey: "System.out.print" },
+  { name: "printf", kind: "method", returnType: "void", params: [{ name: "format", type: "String" }, { name: "args", type: "Object..." }], docKey: "System.out.printf" },
 ];
 
 const SYSTEM_MEMBERS: readonly BuiltinMemberSpec[] = [
@@ -309,6 +373,7 @@ const MATH_MEMBERS: readonly BuiltinMemberSpec[] = [
   { name: "round", kind: "method", returnType: "long", params: [{ name: "a", type: "double" }], docKey: "Math.round" },
   { name: "sin", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }] },
   { name: "cos", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }] },
+  { name: "random", kind: "method", returnType: "double", params: [], docKey: "Math.random" },
   { name: "PI", kind: "field", returnType: "double", params: [] },
   { name: "E", kind: "field", returnType: "double", params: [] },
 ];
@@ -851,7 +916,10 @@ export class JavaLanguageService {
           addBuiltinSpecs(DOUBLE_MEMBERS);
           break;
         case "String":
-          addItem("valueOf", "method", "String valueOf(Object obj)", "valueOf(", undefined, 20);
+          addBuiltinSpecs(STATIC_STRING_MEMBERS);
+          break;
+        case "Character":
+          addBuiltinSpecs(CHARACTER_MEMBERS);
           break;
         default:
           break;
@@ -1086,7 +1154,7 @@ export class JavaLanguageService {
       );
     }
 
-    for (const builtinClass of ["String", "System", "Math", "IO", "Integer", "Double", "Object"]) {
+    for (const builtinClass of ["String", "System", "Math", "IO", "Integer", "Double", "Character", "Object"]) {
       addItem(builtinClass, "class", `class ${builtinClass}`, builtinClass, builtinClass, 20);
     }
 
@@ -1158,10 +1226,14 @@ export class JavaLanguageService {
       if (sym?.kind === "builtin_call") {
         const retType = formatJavaType(sym.returnType);
         const argsStr = sym.argTypes.map(formatJavaType).join(", ");
-        const doc = SYMBOL_DOCS_DE[sym.builtin] ?? SYMBOL_DOCS_DE[sym.builtin.replace(/\d+$/, "")];
+        // `String.indexOf2`, `String.indexOfChar`: variants of the same Java method
+        const name = sym.builtin
+          .replace(/\d+$/, "")
+          .replace(/^(String\.(?:indexOf|lastIndexOf|replace))Char$/, "$1");
+        const doc = SYMBOL_DOCS_DE[name];
         return {
           span: token.span,
-          signature: `${retType} ${sym.builtin}(${argsStr})`,
+          signature: `${retType} ${name}(${argsStr})`,
           typeName: retType,
           ...(doc !== undefined ? { documentationDe: doc } : {}),
         };
@@ -1707,6 +1779,10 @@ export class JavaLanguageService {
               this.pushBuiltinSignatures(INTEGER_MEMBERS, methodName, signatures);
             } else if (recvSym.className === "Double") {
               this.pushBuiltinSignatures(DOUBLE_MEMBERS, methodName, signatures);
+            } else if (recvSym.className === "Character") {
+              this.pushBuiltinSignatures(CHARACTER_MEMBERS, methodName, signatures);
+            } else if (recvSym.className === "String") {
+              this.pushBuiltinSignatures(STATIC_STRING_MEMBERS, methodName, signatures);
             }
           } else if (recvSym?.kind === "class_ref") {
             const cls = model.classes.get(recvSym.className);
@@ -1760,10 +1836,15 @@ export class JavaLanguageService {
       }
     }
 
+    // `Object... args` stays active for every further argument.
+    const activeParams = signatures[activeSignature]!.parameters;
+    const takesMore = activeParams[activeParams.length - 1]?.typeName.endsWith("...") ?? false;
     return {
       signatures,
       activeSignature,
-      activeParameter,
+      activeParameter: takesMore
+        ? Math.min(activeParameter, activeParams.length - 1)
+        : activeParameter,
     };
   }
 
@@ -2069,7 +2150,13 @@ function getBuiltinParamNames(builtin: string, argc: number): readonly string[] 
     case "String.substring2":
       return ["beginIndex", "endIndex"];
     case "String.indexOf2":
+    case "String.lastIndexOf":
       return ["str", "fromIndex"];
+    case "String.indexOfChar":
+    case "String.lastIndexOfChar":
+      return ["ch", "fromIndex"];
+    case "String.split":
+      return ["regex", "limit"];
     case "String.replace":
       return ["target", "replacement"];
     case "Math.min":

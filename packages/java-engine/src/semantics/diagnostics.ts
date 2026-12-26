@@ -107,6 +107,92 @@ export function diagUnresolvedSymbol(
   });
 }
 
+/** A method or class that Java has but the workshop does not; the learner did not misspell it. */
+function diagUnsupportedJavaApi(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  headline: string,
+  message: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J205",
+    category: "UNSUPPORTED_FEATURE",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline,
+    message,
+    explanationMarkdown:
+      "Die Werkstatt führt Java im Browser aus und enthält nur einen Teil der Java-Bibliothek. Der Name ist richtig geschrieben, die Funktion fehlt hier aber.",
+  });
+}
+
+export function diagUnsupportedJavaMethod(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  name: string,
+  nodeId?: number,
+): Diagnostic {
+  return diagUnsupportedJavaApi(
+    uri,
+    span,
+    lineIndex,
+    `Die Werkstatt unterstützt die Java-Methode '${name}' nicht.`,
+    `In Java gibt es '${name}', in der Werkstatt aber nicht. Löse die Stelle mit anderen Methoden. Welche es gibt, zeigt der Editor nach dem Punkt.`,
+    nodeId,
+  );
+}
+
+export function diagUnsupportedJavaOverload(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  name: string,
+  argTypes: string,
+  nodeId?: number,
+): Diagnostic {
+  return diagUnsupportedJavaApi(
+    uri,
+    span,
+    lineIndex,
+    `Die Werkstatt unterstützt '${name}' nicht mit diesen Angaben (${argTypes}).`,
+    `Die Werkstatt kennt '${name}', aber nicht mit den Angaben (${argTypes}). Welche Angaben möglich sind, zeigt der Editor nach der öffnenden Klammer.`,
+    nodeId,
+  );
+}
+
+/** `primitive`: simple type to use instead when `name` is a wrapper class. */
+export function diagUnsupportedJavaClass(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  name: string,
+  primitive: string | null,
+  nodeId?: number,
+): Diagnostic {
+  return primitive !== null
+    ? diagUnsupportedJavaApi(
+        uri,
+        span,
+        lineIndex,
+        `Die Werkstatt unterstützt '${name}' nicht als Typ.`,
+        `Verwende für Variablen und Parameter den einfachen Typ '${primitive}'. In Listen kannst du die Werte als String speichern.`,
+        nodeId,
+      )
+    : diagUnsupportedJavaApi(
+        uri,
+        span,
+        lineIndex,
+        `Die Werkstatt unterstützt die Java-Klasse '${name}' nicht.`,
+        `In Java gibt es die Klasse '${name}', in der Werkstatt aber nicht. Löse die Stelle ohne sie oder schreibe eine eigene Klasse.`,
+        nodeId,
+      );
+}
+
 export function diagDuplicateDeclaration(
   uri: FileUri,
   span: TextSpan,

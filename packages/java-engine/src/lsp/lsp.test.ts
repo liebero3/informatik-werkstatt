@@ -337,6 +337,59 @@ describe("@oide/java-engine/lsp — JavaLanguageService", () => {
     });
   });
 
+  describe("Text methods, Character and Math.random", () => {
+    const inMain = (body: string): string => `public class Main {
+  public static void main(String[] args) {
+    String s = "Baum";
+    ${body}
+  }
+}`;
+    const after = (source: string, marker: string): number =>
+      source.indexOf(marker) + marker.length;
+
+    it.each([
+      ["s.", ["split", "equalsIgnoreCase", "lastIndexOf", "toCharArray", "repeat", "isBlank"]],
+      ["Character.", ["isDigit", "isLetter", "toUpperCase", "getNumericValue"]],
+      ["String.", ["format", "join", "valueOf"]],
+      ["Math.", ["random"]],
+      ["System.out.", ["printf"]],
+    ])("completes `%s`", (receiver, expected) => {
+      const source = inMain(receiver);
+      const items = lsp.getCompletions(URI, source, after(source, `    ${receiver}`));
+      expect(items.map((item) => item.label)).toEqual(expect.arrayContaining(expected));
+      for (const name of expected) {
+        expect(items.find((item) => item.label === name)?.documentationDe).toBeTruthy();
+      }
+    });
+
+    it("explains a method on hover with its Java signature", () => {
+      const source = inMain(`String[] t = s.split(",");`);
+      const hover = lsp.getHover(URI, source, source.indexOf("split") + 1);
+      expect(hover?.signature).toContain("String[] String.split(String");
+      expect(hover?.documentationDe).toBeTruthy();
+    });
+
+    it("keeps the last parameter active for a variable number of values", () => {
+      const source = inMain(`String t = String.format("%d %d %d", 1, 2, 3);`);
+      const help = lsp.getSignatureHelp(URI, source, source.indexOf(", 3") + 2);
+      const signature = help?.signatures[help.activeSignature];
+      expect(signature?.label).toContain("format(");
+      expect(help?.activeParameter).toBe(signature!.parameters.length - 1);
+    });
+
+    it("offers a spelling fix for a typo but none for a method only Java has", () => {
+      const typo = inMain(`boolean b = s.equalsIgnorCase("baum");`);
+      const typoFixes = lsp.getQuickFixes(URI, typo, lsp.getDiagnostics(URI, typo));
+      expect(typoFixes.map((fix) => fix.title)).toContain("Meintest du 'equalsIgnoreCase'?");
+
+      const missing = inMain(`boolean b = s.matches("a");`);
+      const diagnostics = lsp.getDiagnostics(URI, missing);
+      expect(diagnostics.map((diagnostic) => diagnostic.code)).toContain("J205");
+      const fixes = lsp.getQuickFixes(URI, missing, diagnostics);
+      expect(fixes.filter((fix) => fix.title.startsWith("Meintest du"))).toEqual([]);
+    });
+  });
+
   describe("Inlay Hints", () => {
     it("emits inferred type hints for `var` and parameter-name hints for multi-arg calls", () => {
       const source = `public class Main {

@@ -20,6 +20,7 @@ export {
   isAssignable,
   isAssignableStrict,
   isBooleanType,
+  isCharArrayType,
   isErrorType,
   isIntegerType,
   isIntegralType,
@@ -53,6 +54,9 @@ export {
   diagStringEqualityWarning,
   diagTypeMismatch,
   diagUnresolvedSymbol,
+  diagUnsupportedJavaClass,
+  diagUnsupportedJavaMethod,
+  diagUnsupportedJavaOverload,
   type SemanticDiagnosticInput,
 } from "./diagnostics.js";
 

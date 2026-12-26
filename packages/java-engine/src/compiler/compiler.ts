@@ -20,6 +20,7 @@ import {
   binaryNumericPromotion,
   isAssignable,
   isBooleanType,
+  isCharArrayType,
   isIntegerType,
   isIntegralType,
   isNumericType,
@@ -51,6 +52,7 @@ import {
   SyntaxToken,
   TokenKind,
 } from "../syntax/index.js";
+import { FormatArgTag, JOIN_ARRAY_COUNT } from "./host-text.js";
 import {
   HostId,
   INTEGER_CLASS_ID,
@@ -84,6 +86,9 @@ interface ClassLayoutInfo {
   readonly fieldIndices: Map<string, number>;
   readonly fieldKinds: FieldKindValue[];
 }
+
+/** Hidden static field counting the `Math.random()` calls, so stepping back rewinds them. */
+const RANDOM_DRAW_COUNT_FIELD = "$randomDraws";
 
 interface LoopTarget {
   readonly breakLabel: number;
@@ -403,14 +408,22 @@ class JavaBytecodeCompiler {
         }
       }
     }
+    const usesRandom = [...this.model.resolvedSymbols.values()].some(
+      (sym) => sym.kind === "builtin_call" && sym.builtin === "Math.random",
+    );
+    if (usesRandom) {
+      this.staticFieldIndex.set(RANDOM_DRAW_COUNT_FIELD, staticFieldKinds.length);
+      staticFieldKinds.push(FieldKind.INT);
+    }
     const staticsId = this.pb.addClass("$Statics", staticFieldKinds);
     if (staticsId !== STATICS_CLASS_ID) {
       throw new Error("Expected Statics classId 1");
     }
     this.classNamesById.push("$Statics");
-    this.classFieldNamesById.push(
-      this.staticFieldsOrdered.map((f) => `${f.className}.${f.name}`),
-    );
+    this.classFieldNamesById.push([
+      ...this.staticFieldsOrdered.map((f) => `${f.className}.${f.name}`),
+      ...(usesRandom ? [RANDOM_DRAW_COUNT_FIELD] : []),
+    ]);
 
     const intId = this.pb.addClass("Integer", [FieldKind.INT]);
     if (intId !== INTEGER_CLASS_ID) {
@@ -2331,12 +2344,31 @@ class JavaBytecodeCompiler {
       const valReg = regs.allocTemp();
       const valType = this.compileExpression(fb, regs, argNodes[0]!, valReg);
       const strReg = regs.allocTemp();
-      this.emitToString(fb, regs, strReg, valReg, valType);
-      const win = regs.allocWindow(2);
-      fb.emitABC(OpCode.MOV, win, strReg, 0);
-      this.emitLoadInt(fb, win + 1, withNewline ? 1 : 0);
-      fb.emitABC(OpCode.CALL_HOST, win, 2, HostId.PRINT_STR);
+      this.emitTextValue(fb, regs, strReg, valReg, valType);
+      this.emitPrint(fb, regs, strReg, withNewline);
       regs.restoreTop(saved);
+      return;
+    }
+
+    if (sym.builtin === "String.format" || sym.builtin === "System.out.printf") {
+      const textReg = regs.allocTemp();
+      this.compileFormatCall(fb, regs, argNodes, textReg);
+      if (sym.builtin === "String.format") {
+        fb.emitABC(OpCode.MOV, dst, textReg, 0);
+      } else {
+        this.emitPrint(fb, regs, textReg, false);
+      }
+      regs.restoreTop(saved);
+      return;
+    }
+
+    if (sym.builtin === "String.join") {
+      this.compileJoinCall(fb, regs, argNodes, dst);
+      return;
+    }
+
+    if (sym.builtin === "Math.random") {
+      this.compileRandomCall(fb, regs, dst);
       return;
     }
 
@@ -2344,7 +2376,7 @@ class JavaBytecodeCompiler {
     if (sym.builtin === "String.valueOf") {
       const valReg = regs.allocTemp();
       const valType = this.compileExpression(fb, regs, argNodes[0]!, valReg);
-      this.emitToString(fb, regs, dst, valReg, valType);
+      this.emitTextValue(fb, regs, dst, valReg, valType);
       regs.restoreTop(saved);
       return;
     }
@@ -2614,6 +2646,16 @@ class JavaBytecodeCompiler {
         "String.compareTo": HostId.STR_COMPARE_TO,
         "String.replace": HostId.STR_REPLACE,
         "String.concat": HostId.STR_CONCAT_STRICT,
+        "String.indexOfChar": HostId.STR_INDEX_OF_CHAR,
+        "String.lastIndexOf": HostId.STR_LAST_INDEX_OF,
+        "String.lastIndexOfChar": HostId.STR_LAST_INDEX_OF_CHAR,
+        "String.replaceChar": HostId.STR_REPLACE_CHAR,
+        "String.equalsIgnoreCase": HostId.STR_EQUALS_IGNORE_CASE,
+        "String.compareToIgnoreCase": HostId.STR_COMPARE_TO_IGNORE_CASE,
+        "String.repeat": HostId.STR_REPEAT,
+        "String.isBlank": HostId.STR_IS_BLANK,
+        "String.toCharArray": HostId.STR_TO_CHAR_ARRAY,
+        "String.split": HostId.STR_SPLIT,
       };
       const hid = hostMap[sym.builtin]!;
       fb.emitABC(OpCode.CALL_HOST, win, 1 + argTemps.length, hid);
@@ -2622,7 +2664,7 @@ class JavaBytecodeCompiler {
       return;
     }
 
-    // Math / Integer / Double static methods
+    // Math / Integer / Double / Character static methods
     const argTemps: number[] = [];
     for (let i = 0; i < argNodes.length; i++) {
       const t = regs.allocTemp();
@@ -2670,10 +2712,145 @@ class JavaBytecodeCompiler {
     else if (sym.builtin === "Integer.valueOf") hid = HostId.BOX_INT;
     else if (sym.builtin === "Double.parseDouble") hid = HostId.DOUBLE_PARSE_DOUBLE;
     else if (sym.builtin === "Double.isNaN") hid = HostId.DOUBLE_IS_NAN;
+    else if (sym.builtin === "Character.isDigit") hid = HostId.CHAR_IS_DIGIT;
+    else if (sym.builtin === "Character.isLetter") hid = HostId.CHAR_IS_LETTER;
+    else if (sym.builtin === "Character.isLetterOrDigit") hid = HostId.CHAR_IS_LETTER_OR_DIGIT;
+    else if (sym.builtin === "Character.isUpperCase") hid = HostId.CHAR_IS_UPPER_CASE;
+    else if (sym.builtin === "Character.isLowerCase") hid = HostId.CHAR_IS_LOWER_CASE;
+    else if (sym.builtin === "Character.isWhitespace") hid = HostId.CHAR_IS_WHITESPACE;
+    else if (sym.builtin === "Character.toUpperCase") hid = HostId.CHAR_TO_UPPER_CASE;
+    else if (sym.builtin === "Character.toLowerCase") hid = HostId.CHAR_TO_LOWER_CASE;
+    else if (sym.builtin === "Character.getNumericValue") hid = HostId.CHAR_GET_NUMERIC_VALUE;
+    else if (sym.builtin === "Character.toString") hid = HostId.TO_STR_CHAR;
     else hid = HostId.DOUBLE_IS_INFINITE;
 
     fb.emitABC(OpCode.CALL_HOST, win, argTemps.length, hid);
     fb.emitABC(OpCode.MOV, dst, win, 0);
+    regs.restoreTop(saved);
+  }
+
+  private emitPrint(fb: FunctionBuilder, regs: RegAllocator, strReg: number, withNewline: boolean): void {
+    const saved = regs.currentTop;
+    const win = regs.allocWindow(2);
+    fb.emitABC(OpCode.MOV, win, strReg, 0);
+    this.emitLoadInt(fb, win + 1, withNewline ? 1 : 0);
+    fb.emitABC(OpCode.CALL_HOST, win, 2, HostId.PRINT_STR);
+    regs.restoreTop(saved);
+  }
+
+  /** Like `emitToString`, but a `char[]` becomes its characters (`print`, `valueOf`, `new String`). */
+  private emitTextValue(
+    fb: FunctionBuilder,
+    regs: RegAllocator,
+    dst: number,
+    src: number,
+    type: JavaType,
+  ): void {
+    if (!isCharArrayType(type)) {
+      this.emitToString(fb, regs, dst, src, type);
+      return;
+    }
+    const saved = regs.currentTop;
+    const win = regs.allocWindow(1);
+    fb.emitABC(OpCode.MOV, win, src, 0);
+    fb.emitABC(OpCode.CALL_HOST, win, 1, HostId.STR_FROM_CHAR_ARRAY);
+    fb.emitABC(OpCode.MOV, dst, win, 0);
+    regs.restoreTop(saved);
+  }
+
+  /** Copies `slots` into a fresh argument window and stores the host function's result in `dst`. */
+  private emitHostCall(
+    fb: FunctionBuilder,
+    regs: RegAllocator,
+    hostId: HostIdValue,
+    slots: readonly number[],
+    dst: number,
+  ): void {
+    const win = regs.allocWindow(slots.length);
+    slots.forEach((slot, i) => fb.emitABC(OpCode.MOV, win + i, slot, 0));
+    fb.emitABC(OpCode.CALL_HOST, win, slots.length, hostId);
+    fb.emitABC(OpCode.MOV, dst, win, 0);
+  }
+
+  private compileFormatCall(
+    fb: FunctionBuilder,
+    regs: RegAllocator,
+    argNodes: readonly SyntaxNode[],
+    dst: number,
+  ): void {
+    const saved = regs.currentTop;
+    const formatReg = regs.allocTemp();
+    this.compileExpression(fb, regs, argNodes[0]!, formatReg);
+    // All values first, then `toString()`: the order Java uses, too.
+    const values = argNodes.slice(1).map((argNode) => {
+      const reg = regs.allocTemp();
+      return { reg, type: this.compileExpression(fb, regs, argNode, reg) };
+    });
+    let tags = "";
+    const slots: number[] = [];
+    for (const { reg, type } of values) {
+      slots.push(reg);
+      if (type.kind === "primitive") {
+        tags += FormatArgTag[type.name];
+      } else if (values.length === 1 && type.kind === "array" && type.element.kind !== "primitive") {
+        tags += FormatArgTag.array;
+      } else {
+        tags += FormatArgTag.ref;
+        const textReg = regs.allocTemp();
+        this.emitToString(fb, regs, textReg, reg, type);
+        slots.push(textReg);
+      }
+    }
+    const tagsReg = regs.allocTemp();
+    this.emitLoadStringLiteral(fb, regs, tagsReg, tags);
+    this.emitHostCall(fb, regs, HostId.STR_FORMAT, [formatReg, tagsReg, ...slots], dst);
+    regs.restoreTop(saved);
+  }
+
+  private compileJoinCall(
+    fb: FunctionBuilder,
+    regs: RegAllocator,
+    argNodes: readonly SyntaxNode[],
+    dst: number,
+  ): void {
+    const saved = regs.currentTop;
+    const delimiterReg = regs.allocTemp();
+    this.compileExpression(fb, regs, argNodes[0]!, delimiterReg);
+    const countReg = regs.allocTemp();
+    const elements = argNodes.slice(1).map((argNode) => {
+      const reg = regs.allocTemp();
+      return { reg, type: this.compileExpression(fb, regs, argNode, reg) };
+    });
+    let count = elements.length;
+    const only = elements.length === 1 ? elements[0]! : null;
+    if (only !== null && (only.type.kind === "array" || !isStringType(only.type))) {
+      count = JOIN_ARRAY_COUNT;
+      if (only.type.kind === "class") {
+        const toArray = this.model.classes
+          .get(only.type.name)!
+          .methods.find((method) => method.name === "$toStringArray")!;
+        const win = regs.allocWindow(1);
+        fb.emitABC(OpCode.MOV, win, only.reg, 0);
+        fb.emitABx(OpCode.CALL, win, this.methodFnIds.get(toArray.id)!);
+        fb.emitABC(OpCode.MOV, only.reg, win, 0);
+      }
+    }
+    this.emitLoadInt(fb, countReg, count);
+    const slots = [delimiterReg, countReg, ...elements.map((element) => element.reg)];
+    this.emitHostCall(fb, regs, HostId.STR_JOIN, slots, dst);
+    regs.restoreTop(saved);
+  }
+
+  private compileRandomCall(fb: FunctionBuilder, regs: RegAllocator, dst: number): void {
+    const saved = regs.currentTop;
+    const field = this.staticFieldIndex.get(RANDOM_DRAW_COUNT_FIELD)!;
+    const staticsReg = regs.allocWindow(1);
+    fb.emitABC(OpCode.CALL_HOST, staticsReg, 0, HostId.GET_STATICS_OBJ);
+    const countReg = regs.allocTemp();
+    fb.emitABC(OpCode.GET_FIELD, countReg, staticsReg, field);
+    this.emitHostCall(fb, regs, HostId.MATH_RANDOM, [countReg], dst);
+    fb.emitAsBx(OpCode.IADD_IMM, countReg, 1);
+    fb.emitABC(OpCode.SET_FIELD, staticsReg, field, countReg);
     regs.restoreTop(saved);
   }
 
@@ -2700,7 +2877,7 @@ class JavaBytecodeCompiler {
         const emptyReg = regs.allocTemp();
         this.emitLoadStringLiteral(fb, regs, emptyReg, "");
         const strReg = regs.allocTemp();
-        this.emitToString(fb, regs, strReg, sReg, t);
+        this.emitTextValue(fb, regs, strReg, sReg, t);
         const win = regs.allocWindow(2);
         fb.emitABC(OpCode.MOV, win, strReg, 0);
         fb.emitABC(OpCode.MOV, win + 1, emptyReg, 0);

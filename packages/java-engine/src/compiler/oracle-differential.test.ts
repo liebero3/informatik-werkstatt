@@ -1482,6 +1482,239 @@ const DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
   },
 ];
 
+/** Wraps statements in a `Main` class with a helper that prints arrays unambiguously. */
+function textMethodSource(statements: string): string {
+  return `
+    public class Main {
+      static void show(String[] parts) {
+        String line = parts.length + ":";
+        for (String part : parts) line += " [" + part + "]";
+        System.out.println(line);
+      }
+      public static void main(String[] args) {
+        ${statements}
+      }
+    }
+  `;
+}
+
+const TEXT_METHOD_CASES: readonly { readonly name: string; readonly statements: string }[] = [
+  {
+    name: "String.split with plain separators, limit and empty parts",
+    statements: `
+      show("Anna,Ben,Cem".split(","));
+      show("a,b,,c,,".split(","));
+      show("a,b,,c,,".split(",", -1));
+      show("a,b,,c,,".split(",", 0));
+      show("a,b,,c,,".split(",", 1));
+      show("a,b,,c,,".split(",", 2));
+      show("a,b,,c,,".split(",", 4));
+      show("a,b,,c,,".split(",", 99));
+      show("".split(","));
+      show("".split(""));
+      show(",".split(","));
+      show(",".split(",", -1));
+      show(",a".split(","));
+      show("kein Treffer".split(";"));
+      show("a--b--c".split("--"));
+    `,
+  },
+  {
+    name: "String.split treats the separator as a regular expression",
+    statements: `
+      show("a.b.c".split("."));
+      show("a.b.c".split("\\\\."));
+      show("a|b".split("|"));
+      show("a|b".split("\\\\|"));
+      show("1 + 2 - 3".split("\\\\s*[+-]\\\\s*"));
+      show(" viele   Leerzeichen hier ".split("\\\\s+"));
+      show(" viele   Leerzeichen hier ".trim().split(" +"));
+      show("a1b22c333".split("[0-9]+"));
+      show("a1b22c333".split("\\\\d"));
+      show("Hallo, Welt! Wie geht's?".split("[^A-Za-z]+"));
+      show("x=1;y=2,z=3".split("[;,=]"));
+      show("10:30:59".split("(:)"));
+      show("einsUNDzweiODERdrei".split("UND|ODER"));
+      show("aXbxc".split("[xX]"));
+      show("a\\tb\\nc".split("[\\t\\n]"));
+      show("boo:and:foo".split("o"));
+      show("boo:and:foo".split("o", -1));
+      show("Grüße aus Köln".split("\\\\W+"));
+      show("Grüße aus Köln".split("\\\\P{L}+"));
+      show("aaabbb".split("a{2}"));
+      show("aaabbb".split("a+?"));
+    `,
+  },
+  {
+    name: "String.split with matches of width zero",
+    statements: `
+      show("Baum".split(""));
+      show("Baum".split("", -1));
+      show("Baum".split("", 3));
+      show("abc".split("b*"));
+      show("abc".split("b*", -1));
+      show("abc".split("x*", 2));
+      show("ab cd".split("\\\\b"));
+      show("ab\\ncd\\n".split("$"));
+      show("ab".split("^"));
+      show("ab".split("a|b|", -1));
+    `,
+  },
+  {
+    name: "String comparison without case and lastIndexOf in all variants",
+    statements: `
+      System.out.println("Baum".equalsIgnoreCase("bAUM"));
+      System.out.println("Baum".equalsIgnoreCase("Baume"));
+      System.out.println("Baum".equalsIgnoreCase(null));
+      System.out.println("ÄÖÜ".equalsIgnoreCase("äöü"));
+      System.out.println("Straße".equalsIgnoreCase("STRASSE"));
+      System.out.println("apfel".compareToIgnoreCase("Birne"));
+      System.out.println("Apfel".compareToIgnoreCase("apfel"));
+      System.out.println("Apfelbaum".compareToIgnoreCase("APFEL"));
+      System.out.println("a_".compareToIgnoreCase("AB"));
+      String s = "Ananas";
+      System.out.println(s.lastIndexOf("na") + " " + s.lastIndexOf("na", 2) + " " + s.lastIndexOf("na", 0) + " " + s.lastIndexOf("na", -1) + " " + s.lastIndexOf("na", 99));
+      System.out.println(s.lastIndexOf('a') + " " + s.lastIndexOf('a', 3) + " " + s.lastIndexOf('a', -5) + " " + s.lastIndexOf('x') + " " + s.lastIndexOf(97));
+      System.out.println(s.lastIndexOf("") + " " + s.lastIndexOf("", 2) + " " + "".lastIndexOf(""));
+      System.out.println(s.indexOf('n') + " " + s.indexOf('n', 2) + " " + s.indexOf('n', -3) + " " + s.indexOf('q') + " " + s.indexOf(-1));
+      System.out.println(s.replace('a', 'o') + " " + s.replace("na", "NA"));
+    `,
+  },
+  {
+    name: "char[], repeat, isBlank and join",
+    statements: `
+      char[] letters = "Lager".toCharArray();
+      System.out.println(letters.length + " " + letters[0]);
+      for (int i = 0, j = letters.length - 1; i < j; i++, j--) {
+        char tmp = letters[i];
+        letters[i] = letters[j];
+        letters[j] = tmp;
+      }
+      System.out.println(letters);
+      System.out.print(letters);
+      System.out.println();
+      System.out.println(new String(letters) + String.valueOf(letters));
+      System.out.println("".toCharArray().length);
+      System.out.println("ab".repeat(3) + "|" + "ab".repeat(0) + "|" + "".repeat(5));
+      System.out.println("".isBlank() + " " + " \\t\\n".isBlank() + " " + " x ".isBlank() + " " + "\\u00a0".isBlank());
+      System.out.println(String.join(", ", "a", "b", "c"));
+      System.out.println(String.join(", ", "a") + String.join("-"));
+      String[] names = {"Anna", null, "Cem"};
+      System.out.println(String.join("; ", names));
+      System.out.println(String.join("", new String[0]) + "|");
+    `,
+  },
+  {
+    name: "Character tests and conversions",
+    statements: `
+      String text = "aZ7 ß\\tÄé_-9\\n²";
+      for (int i = 0; i < text.length(); i++) {
+        char c = text.charAt(i);
+        System.out.println((int) c + " " + Character.isDigit(c) + Character.isLetter(c) + Character.isLetterOrDigit(c)
+          + Character.isUpperCase(c) + Character.isLowerCase(c) + Character.isWhitespace(c)
+          + " " + (int) Character.toUpperCase(c) + " " + (int) Character.toLowerCase(c));
+      }
+      System.out.println(Character.getNumericValue('7') + Character.getNumericValue('0'));
+      System.out.println(Character.getNumericValue('a') + " " + Character.getNumericValue('Z') + " " + Character.getNumericValue('-'));
+      System.out.println(Character.toUpperCase(97) + " " + Character.isDigit(50) + " " + Character.isLetter(-1));
+      System.out.println(Character.toString('x') + Character.toUpperCase('y'));
+      System.out.println(Character.isWhitespace('\\u00a0') + " " + Character.isWhitespace('\\u2003'));
+    `,
+  },
+  {
+    name: "String.format with integers",
+    statements: `
+      System.out.println(String.format("%d|%5d|%-5d|%05d|%+d|% d|%,d|%(d", 42, 42, 42, 42, 42, 42, 1234567, -5));
+      System.out.println(String.format("%d %d", 2147483647, -9223372036854775807L));
+      System.out.println(String.format("%x %X %o %#x %#o %08x", 255, 255, 8, 255, 8, -255));
+      System.out.println(String.format("%x", -1L));
+      System.out.println(String.format("%010d|%,012d|%(08d", -42, -1234567, -42));
+      Integer boxed = 7;
+      Object any = 8;
+      System.out.println(String.format("%d %s %d", boxed, any, any));
+    `,
+  },
+  {
+    name: "String.format with decimal numbers rounds like Java",
+    statements: `
+      System.out.println(String.format("%f %.0f %.1f %.2f %.3f", 3.14159, 2.5, 0.25, 1.005, 2.0 / 3.0));
+      System.out.println(String.format("%8.2f|%-8.2f|%08.2f|%+.1f|%,.2f|%(.1f", 3.14159, 3.14159, -3.14159, 2.0, 1234567.891, -2.0));
+      System.out.println(String.format("%.1f %.1f %.0f %.0f %.0f %.2f", 0.15, 0.05, 0.5, 1.5, -0.4, 999.995));
+      System.out.println(String.format("%.20f %.3f", 0.1, 1.0e-10));
+      System.out.println(String.format("%e %.2e %E %.0e %e", 12345.678, 0.00012345, 1.0e100, 9.5, 0.0));
+      System.out.println(String.format("%g %g %.3g %g", 0.0001, 0.00001, 1234567.0, 0.0));
+      System.out.println(String.format("%f %.1f %8.1f %+f", 0.0 / 0.0, 1.0 / 0.0, -1.0 / 0.0, 1.0 / 0.0));
+      System.out.println(String.format("%s %s %s", 1.0, 1.0e10, 0.1 + 0.2));
+    `,
+  },
+  {
+    name: "String.format with text, characters, booleans, order and escapes",
+    statements: `
+      System.out.println(String.format("[%s] [%10s] [%-10s] [%.2s] [%6.3s] [%S]", "Hallo", "Hallo", "Hallo", "Hallo", "Hallo", "Straße"));
+      System.out.println(String.format("%c%c%C|%3c|%-3c|", 'a', 98, 'c', 'x', 'y'));
+      System.out.println(String.format("%b %B %b %b %6b", true, false, null, "x", 1 > 2));
+      System.out.println(String.format("%s %d %.1f %c", null, null, null, null));
+      System.out.println(String.format("%2$s %1$s %2$s", "Welt", "Hallo"));
+      System.out.println(String.format("%s %<s %s", "a", "b"));
+      System.out.println(String.format("100%% %5%|%-5%|"));
+      System.out.println(String.format("Zeile%nEnde"));
+      System.out.println(String.format("ohne Platzhalter", 1, 2));
+      String[] row = {"x", "y"};
+      System.out.println(String.format("%s-%s", row));
+      System.out.printf("%-10s%5d%n", "Anna", 12);
+      System.out.printf("%.2f Euro%n", 12.5);
+      System.out.format("%s%n", "Ende");
+      System.out.printf("fertig");
+    `,
+  },
+];
+
+/** Each statement ends with the given Java exception. */
+const TEXT_EXCEPTION_CASES: readonly (readonly [statement: string, exception: string])[] = [
+  [`"a".split("*");`, "PatternSyntaxException"],
+  [`"a".split("(a");`, "PatternSyntaxException"],
+  [`"a".split("a)");`, "PatternSyntaxException"],
+  [`"a".split("[a");`, "PatternSyntaxException"],
+  [`"a".split("a{2");`, "PatternSyntaxException"],
+  [`"a".split("\\\\y");`, "PatternSyntaxException"],
+  [`"a".split("[z-a]");`, "PatternSyntaxException"],
+  [`String s = null; "a".split(s);`, "NullPointerException"],
+  [`String s = null; s.split(",");`, "NullPointerException"],
+  [`String s = null; s.equalsIgnoreCase("a");`, "NullPointerException"],
+  [`String s = null; "a".compareToIgnoreCase(s);`, "NullPointerException"],
+  [`String s = null; String.join(s, "a", "b");`, "NullPointerException"],
+  [`char[] c = null; System.out.println(new String(c));`, "NullPointerException"],
+  [`"a".repeat(-1);`, "IllegalArgumentException"],
+  [`String.format("%d", 1.5);`, "IllegalFormatConversionException"],
+  [`String.format("%f", 1);`, "IllegalFormatConversionException"],
+  [`String.format("%d", "7");`, "IllegalFormatConversionException"],
+  [`String.format("%d", 'c');`, "IllegalFormatConversionException"],
+  [`String.format("%c", "c");`, "IllegalFormatConversionException"],
+  [`String.format("%d %d", 1);`, "MissingFormatArgumentException"],
+  [`String.format("%3$s", 1);`, "MissingFormatArgumentException"],
+  [`String.format("100%");`, "UnknownFormatConversionException"],
+  [`String.format("%i", 1);`, "UnknownFormatConversionException"],
+  [`String.format("%-d", 1);`, "MissingFormatWidthException"],
+  [`String.format("%-05d", 1);`, "IllegalFormatFlagsException"],
+  [`String.format("%.2d", 1);`, "IllegalFormatPrecisionException"],
+  [`String.format("%--5d", 1);`, "DuplicateFormatFlagsException"],
+  [`String.format("%+s", "a");`, "FormatFlagsConversionMismatchException"],
+  [`String.format("%5n");`, "IllegalFormatWidthException"],
+  [`String.format("%c", -1);`, "IllegalFormatCodePointException"],
+];
+
+const TEXT_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
+  ...TEXT_METHOD_CASES.map(({ name, statements }) => ({
+    name,
+    files: [{ name: "Main.java", source: textMethodSource(statements) }],
+  })),
+  ...TEXT_EXCEPTION_CASES.map(([statement, exception]) => ({
+    name: `${statement} throws ${exception}`,
+    files: [{ name: "Main.java", source: textMethodSource(statement) }],
+    expectException: exception,
+  })),
+];
+
 describe("End-to-End Java-to-Bytecode Execution & OpenJDK 25 Differential Oracle", () => {
   const oracleAvailable = isJavaOracleAvailable();
   const jdkInfo = resolveLocalJdk();
@@ -1505,7 +1738,7 @@ describe("End-to-End Java-to-Bytecode Execution & OpenJDK 25 Differential Oracle
     }
   });
 
-  for (const tc of DIFFERENTIAL_CASES) {
+  for (const tc of [...DIFFERENTIAL_CASES, ...TEXT_DIFFERENTIAL_CASES]) {
     it(tc.name, async () => {
       const inputs = tc.files.map((f) => ({ uri: `ws:///${f.name}`, source: f.source }));
       const engineRes = compileAndRunJava(inputs, {
