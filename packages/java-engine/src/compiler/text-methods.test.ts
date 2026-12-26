@@ -45,6 +45,19 @@ describe("Math.random", () => {
   });
 });
 
+describe("Character.toString", () => {
+  it("takes a character or its number", () => {
+    expect(
+      output(`System.out.println(Character.toString('a') + Character.toString('a' + 1) + Character.toString(0x1F600));`),
+    ).toBe("ab😀\n");
+  });
+
+  it.each(["-1", "0x110000"])("stops for a number without a character: %s", (number) => {
+    const res = compileAndRunJava(main(`System.out.println(Character.toString(${number}));`));
+    expect(res.trap?.kind).toBe(VmTrapKind.IllegalArgumentException);
+  });
+});
+
 describe("text methods with library and own classes", () => {
   it("joins an ArrayList<String>", () => {
     const res = compileAndRunJavaWithStdlib(`import java.util.ArrayList;

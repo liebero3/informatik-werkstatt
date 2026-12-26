@@ -107,10 +107,123 @@ public class Main {
     expect(model.diagnostics).toEqual([]);
   });
 
-  it("tells an instance method called on the class from a missing one", () => {
-    expect(diagnosticsFor(`String t = Main.toString();`)).toMatchObject([
-      { code: "J202", headline: expect.stringContaining("Statische Methode") },
+  it.each([
+    ["Main.toString()", "Main.toString"],
+    ["Integer.intValue()", "Integer.intValue"],
+    ["Math.toString()", "Math.toString"],
+    [`Math.equals("a")`, "Math.equals"],
+    ["System.toString()", "System.toString"],
+    ["Double.hashCode()", "Double.hashCode"],
+    ["String.length()", "String.length"],
+    [`String.equals("a")`, "String.equals"],
+  ])("tells an instance method called on the class from a missing one: %s", (call, name) => {
+    expect(diagnosticsFor(`${call};`)).toMatchObject([
+      { code: "J202", headline: expect.stringContaining(`Statische Methode '${name}'`) },
     ]);
+  });
+
+  it("does not mix up an own class Math with the one from Java", () => {
+    const { diagnostics } = analyzeProgram([
+      {
+        uri: "ws:///Main.java",
+        source: `class Math { }
+public class Main { public static void main(String[] args) { Math.abs(5); new Math().abs(5); } }`,
+      },
+    ]);
+    expect(diagnostics.map((d) => d.headline)).toEqual(
+      Array.from({ length: 2 }, () => "Unbekanntes Symbol: Methode 'Math.abs' wurde nicht gefunden."),
+    );
+  });
+
+  it.each([
+    [`int n = text.parseInt("5");`, "Integer", "parseInt"],
+    [`String t = s.format("a");`, "String", "format"],
+    [`String t = s.valueOf(5);`, "String", "valueOf"],
+  ])("tells a method of the class called on an object from a typo: %s", (body, className, method) => {
+    expect(diagnosticsFor(`Integer text = 5; ${body}`)).toMatchObject([
+      { code: "J205", headline: `Rufe '${method}' hier über die Klasse auf: ${className}.${method}(...)` },
+    ]);
+  });
+});
+
+describe("full Java names next to an own class of the same name", () => {
+  const inMain = (body: string): string =>
+    `public class Main { public static void main(String[] args) { Object o = null; ${body} } }`;
+  /** Every place a type can stand in; `$T` is the type. */
+  const PLACES: Readonly<Record<string, string>> = {
+    "field": `class U { $T r; }`,
+    "static field": `class U { static $T r; }`,
+    "array field": `class U { $T[] r; }`,
+    "parameter": `class U { void f($T r) { } }`,
+    "constructor parameter": `class U { U($T r) { } }`,
+    "return type": `class U { $T f() { return null; } }`,
+    "return type in an interface": `interface U { $T f(); }`,
+    "record component": `record U($T r) { }`,
+    "enum constructor": `enum U { A(null); U($T r) { } }`,
+    "nested class": `class U { class V { $T r; } }`,
+    "bound of a type parameter": `class U<X extends $T> { }`,
+    "type argument of a field": `class U { Box<$T> r; }`,
+    "type argument of a local variable": inMain(`Box<$T> r = null;`),
+    "type argument of new": inMain(`Object r = new Box<$T>();`),
+    "type argument of extends": `class U extends Box<$T> { }`,
+    "local variable": inMain(`$T r = null;`),
+    "for loop": inMain(`for ($T r = null; ; ) { break; }`),
+    "new": inMain(`Object r = new $T();`),
+    "new array": inMain(`Object r = new $T[2];`),
+    "instanceof": inMain(`boolean b = o instanceof $T;`),
+    "cast": inMain(`Object r = ($T) o;`),
+    "extends": `class U extends $T { }`,
+  };
+  const INTERFACE_PLACES: Readonly<Record<string, string>> = {
+    "implements": `class U implements $T { }`,
+    "extends of an interface": `interface U extends $T { }`,
+    "implements of a record": `record U(int a) implements $T { }`,
+    "implements of an enum": `enum U implements $T { A }`,
+  };
+  const cases = [
+    ...Object.entries(PLACES).map(([place, code]) => [place, code, "Random", "class Random { }", "java.util.Random"] as const),
+    ...Object.entries(INTERFACE_PLACES).map(
+      ([place, code]) => [place, code, "Runnable", "interface Runnable { }", "java.lang.Runnable"] as const,
+    ),
+  ];
+
+  /** The own class before and after the code that uses the type, in one file and in two. */
+  function diagnosticsInEveryOrder(code: string, ownClass: string) {
+    const box = "class Box<T> { }";
+    return [[`${ownClass} ${code}`], [`${code} ${ownClass}`], [ownClass, code], [code, ownClass]].map((sources) =>
+      analyzeProgram(
+        [...sources, box].map((source, index) => ({ uri: `ws:///File${index}.java`, source })),
+      ).diagnostics.map(({ code: number, headline }) => ({ number, headline })),
+    );
+  }
+
+  it.each(cases)("%s", (_place, code, simpleName, ownClass, fullName) => {
+    const missing = [
+      { number: "J205", headline: `Die Werkstatt unterstützt die Java-Klasse '${fullName}' nicht.` },
+    ];
+    expect(diagnosticsInEveryOrder(code.replaceAll("$T", fullName), ownClass)).toEqual([
+      missing, missing, missing, missing,
+    ]);
+    // The short name always means the own class.
+    expect(diagnosticsInEveryOrder(code.replaceAll("$T", simpleName), ownClass)).toEqual([[], [], [], []]);
+  });
+
+  it("does not take a java.util.Random for an own Random", () => {
+    const code = `public class Main { static void f(java.util.Random r) { }
+  public static void main(String[] args) { f(new Random()); } }`;
+    for (const found of diagnosticsInEveryOrder(code, "class Random { }")) {
+      expect(found.map((d) => d.number)).toEqual(["J205"]);
+    }
+  });
+
+  it("still names the simple type for java.lang.Character", () => {
+    for (const code of [inMain(`java.lang.Character r = null;`), `class U { java.lang.Character r; }`]) {
+      for (const found of diagnosticsInEveryOrder(code, "class Character { }")) {
+        expect(found).toEqual([
+          { number: "J205", headline: "Die Werkstatt unterstützt 'java.lang.Character' nicht als Typ." },
+        ]);
+      }
+    }
   });
 });
 
@@ -164,6 +277,49 @@ describe("wrong number of arguments for a method the workshop has", () => {
     );
     expect(diagnosticsFor(`char[] c = s.toCharArray(); String t = String.valueOf(c, 0, 1);`)[0]?.code).toBe("J205");
     expect(diagnosticsFor(`char[] c = s.toCharArray(); String t = new String(c, 0, 1);`)[0]?.code).toBe("J205");
+  });
+});
+
+describe("variants of a method that only Java has", () => {
+  it.each([
+    [`b.append(new char[2]);`, "StringBuilder.append", "char[]"],
+    [`b.insert(0, 5);`, "StringBuilder.insert", "int, int"],
+    [`b.insert(0, 'x');`, "StringBuilder.insert", "int, char"],
+    [`new StringBuilder(16);`, "new StringBuilder", "int"],
+    [`boolean c = "Baum".contains(b);`, "String.contains", "StringBuilder"],
+    [`String t = String.join(b, "a", "b");`, "String.join", "StringBuilder, String, String"],
+    [`Object o = new Object();`, "new Object", ""],
+    [`String t = Double.toString(1.5);`, "Double.toString", "double"],
+  ])("%s", (call, name, args) => {
+    expect(diagnosticsWithStdlib(`StringBuilder b = new StringBuilder(); ${call}`)).toMatchObject([
+      { code: "J205", headline: `Die Werkstatt unterstützt '${name}' nicht mit diesen Angaben (${args}).` },
+    ]);
+  });
+
+  it("still reports arguments that Java does not accept either", () => {
+    for (const call of [`b.insert("a", 5);`, `b.append();`, `b.insert(0, b.setzen());`, `b.reverse(1);`]) {
+      const codes = diagnosticsWithStdlib(`StringBuilder b = new StringBuilder(); ${call}`).map((d) => d.code);
+      expect(codes, call).toEqual([call.includes("setzen") ? "J202" : "J201"]);
+    }
+  });
+
+  it("reports the unknown type of an argument once", () => {
+    expect(diagnosticsWithStdlib(`Scanner k = new Scanner((File) null, "a");`)).toMatchObject([
+      { code: "J205", headline: "Die Werkstatt unterstützt die Java-Klasse 'File' nicht." },
+    ]);
+  });
+
+  it("knows them for an own class that extends the library class, but not for an own class of that name", () => {
+    const program = (superClass: string, own: string) =>
+      compileAndRunJavaWithStdlib(
+        `${own} class Liste${superClass} { Liste() { super(4, 0.5); } }
+public class Main { public static void main(String[] args) { new Liste().remove("a", "b"); } }`,
+      ).diagnostics.map((d) => d.code);
+    expect(program(" extends HashMap<String, String>", "")).toEqual(["J205", "J205"]);
+    expect(program(" extends HashMap", "class HashMap { HashMap() { } void remove(String s) { } }")).toEqual([
+      "J201",
+      "J201",
+    ]);
   });
 });
 

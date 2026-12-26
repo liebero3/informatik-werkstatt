@@ -86,6 +86,7 @@ export type TextHostFunctionName =
   | "charIsUpperCase"
   | "charIsLowerCase"
   | "charIsWhitespace"
+  | "charToString"
   | "charToUpperCase"
   | "charToLowerCase"
   | "charGetNumericValue"
@@ -348,6 +349,16 @@ export function createTextHostFunctions(
     charIsUpperCase: charTest(isJavaUpperCase),
     charIsLowerCase: charTest(isJavaLowerCase),
     charIsWhitespace: charTest(isJavaWhitespace),
+    charToString: guarded((ctx) => {
+      const codePoint = ctx.readIntArg(0);
+      if (codePoint < 0 || codePoint > 0x10ffff) {
+        throw new HostTrap(
+          VmTrapKind.IllegalArgumentException,
+          `Zu der Zahl ${codePoint} gibt es kein Unicode-Zeichen.`,
+        );
+      }
+      return deps.allocString(ctx, String.fromCodePoint(codePoint));
+    }),
     charToUpperCase: charMap(toJavaUpperCase),
     charToLowerCase: charMap(toJavaLowerCase),
     charGetNumericValue: charMap(getJavaNumericValue),

@@ -98,6 +98,12 @@ const JAVA_METHODS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
     `),
   ],
   [
+    "IO",
+    names(`
+      print println readln
+    `),
+  ],
+  [
     "PrintStream",
     names(`
       append charset checkError close flush format nullOutputStream print printf println
@@ -125,8 +131,10 @@ const JAVA_METHODS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   [
     "StringBuilder",
     names(`
-      append appendCodePoint compareTo delete deleteCharAt indexOf insert isEmpty
-      lastIndexOf repeat replace reverse toString
+      append appendCodePoint capacity charAt chars codePointAt codePointBefore
+      codePointCount codePoints compareTo delete deleteCharAt ensureCapacity getChars
+      indexOf insert isEmpty lastIndexOf length offsetByCodePoints repeat replace reverse
+      setCharAt setLength subSequence substring toString trimToSize
     `),
   ],
   [
@@ -182,16 +190,18 @@ const NRW_METHOD_NAMES: ReadonlyMap<string, ReadonlyMap<string, string>> = new M
 
 /** Library classes learners meet in textbooks and online examples. */
 const JAVA_CLASSES = names(`
-  AbstractList AbstractMap ArrayDeque ArrayList Arrays AtomicInteger AtomicLong BigDecimal
-  BigInteger Boolean BufferedReader BufferedWriter Byte CharSequence Character Class
-  Collection Collections Collectors Comparable Comparator Date DateTimeFormatter
-  DecimalFormat Deque Double Duration EnumMap File FileReader FileWriter Files Float
-  HashMap HashSet Hashtable InputStreamReader Instant IntStream Integer Iterable Iterator
-  LinkedHashMap LinkedHashSet LinkedList List ListIterator LocalDate LocalDateTime LocalTime
-  Locale Long Map Matcher Math NumberFormat Number Objects Optional Path Paths Pattern
-  PrintStream PrintWriter PriorityQueue Queue Random Runnable Runtime Scanner Set Short
-  SimpleDateFormat Stack Stream StringBuffer StringBuilder StringJoiner Thread ThreadLocalRandom
-  TimeUnit Timer TimerTask TreeMap TreeSet UUID Vector
+  AbstractList AbstractMap ArrayDeque ArrayList Arrays AtomicInteger AtomicLong BiConsumer
+  BiFunction BigDecimal BigInteger Boolean BufferedReader BufferedWriter Byte CharSequence
+  Character Charset Class Collection Collections Collectors Comparable Comparator Consumer
+  Date DateTimeFormatter DecimalFormat Deque Double Duration EnumMap File FileReader
+  FileWriter Files Float Function HashMap HashSet Hashtable InputStreamReader Instant
+  IntFunction IntStream Integer Iterable Iterator LinkedHashMap LinkedHashSet LinkedList
+  List ListIterator LocalDate LocalDateTime LocalTime Locale Long Map Matcher Math Number
+  NumberFormat Objects Optional OutputStream Path Paths Pattern Predicate PrintStream
+  PrintWriter PriorityQueue Properties Queue Random Readable ReadableByteChannel
+  ResourceBundle Runnable Runtime Scanner SecurityManager Set Short SimpleDateFormat Stack
+  Stream StringBuffer StringBuilder StringJoiner Supplier Thread ThreadLocalRandom
+  TimeUnit Timer TimerTask TreeMap TreeSet UUID UnaryOperator Vector
 `);
 
 /** Primitive types to use instead of wrapper classes that cannot be used as a type here. */
@@ -218,10 +228,11 @@ export function simpleNameOfJavaClass(name: string): string {
   return /^java(?:\.[a-z]\w*)+\.([A-Z]\w*)$/.exec(name)?.[1] ?? name;
 }
 
+/** `className` may be the simple or the full name. */
 export function isJavaApiClass(className: string): boolean {
-  return JAVA_CLASSES.has(className);
+  return JAVA_CLASSES.has(simpleNameOfJavaClass(className));
 }
 
 export function primitiveTypeForWrapper(className: string): string | null {
-  return PRIMITIVE_BY_WRAPPER.get(className) ?? null;
+  return PRIMITIVE_BY_WRAPPER.get(simpleNameOfJavaClass(className)) ?? null;
 }

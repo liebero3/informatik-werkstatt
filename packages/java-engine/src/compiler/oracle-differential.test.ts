@@ -1684,6 +1684,7 @@ const TEXT_METHOD_CASES: readonly { readonly name: string; readonly statements: 
       System.out.println(Character.getNumericValue('a') + " " + Character.getNumericValue('Z') + " " + Character.getNumericValue('-'));
       System.out.println(Character.toUpperCase(97) + " " + Character.isDigit(50) + " " + Character.isLetter(-1));
       System.out.println(Character.toString('x') + Character.toUpperCase('y'));
+      System.out.println(Character.toString('a' + 1) + Character.toString(65) + Character.toString(0x1F600) + Character.toString(0x10FFFF).length());
       System.out.println(Character.isWhitespace('\\u00a0') + " " + Character.isWhitespace('\\u2003'));
     `,
   },
