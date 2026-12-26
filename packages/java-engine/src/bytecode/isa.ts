@@ -6,6 +6,8 @@
  * zero `node:*` imports.
  */
 
+import { LineTableBuilder, type FunctionLineTable } from "./line-table.js";
+
 export const ValueTag = {
   UNINIT: 0,
   INT: 1,
@@ -241,6 +243,7 @@ export class FunctionBuilder {
   private readonly code: number[] = [];
   private readonly labels: (number | undefined)[] = [];
   private readonly fixups: PendingFixup[] = [];
+  private readonly lineTable = new LineTableBuilder();
   private readonly id: number;
   private readonly name: string;
   private readonly paramCount: number;
@@ -255,6 +258,40 @@ export class FunctionBuilder {
 
   get currentPc(): number {
     return this.code.length;
+  }
+
+  /** Source line of the instructions emitted next (`0` = none). */
+  get sourceLine(): number {
+    return this.lineTable.line;
+  }
+
+  setSourceLine(file: number, line: number): void {
+    this.lineTable.setLine(this.code.length, file, line);
+  }
+
+  /** Marks the next instruction as a place where the debugger can stop; see `SourceStepPoint`. */
+  markStep(file: number, line: number, repeats = false): void {
+    this.lineTable.addStep(this.code.length, file, line, repeats);
+  }
+
+  /**
+   * Notes that the last instruction only stores the result of a call in `reg`, where nobody
+   * reads it. Does nothing if no such instruction was emitted since `fromPc`.
+   */
+  markDroppedResult(fromPc: number, reg: number): void {
+    const pc = this.code.length - 1;
+    const word = this.code[pc] ?? 0;
+    if (pc >= fromPc && (word & 0xff) === OpCode.MOV && ((word >>> 8) & 0xff) === reg) {
+      this.lineTable.addDroppedResult(pc);
+    }
+  }
+
+  markFromSource(): void {
+    this.lineTable.fromSource = true;
+  }
+
+  buildLineTable(): FunctionLineTable {
+    return this.lineTable.build();
   }
 
   ensureRegs(count: number): void {
@@ -433,6 +470,11 @@ export class ProgramBuilder {
   setHostFunctionCount(count: number): this {
     this.hostFunctionCount = count;
     return this;
+  }
+
+  /** Line tables of all functions, indexed by function id. */
+  buildLineTables(): readonly FunctionLineTable[] {
+    return this.functions.map((f) => f.buildLineTable());
   }
 
   build(): CompiledProgram {

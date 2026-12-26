@@ -34,3 +34,13 @@ export type {
   VerifyErrorDetail,
   VerificationResult,
 } from "./isa.js";
+
+export {
+  findInnermostSourceFrame,
+  LineTableBuilder,
+  lookupSourceLocation,
+  type FunctionLineTable,
+  type ProgramLineTable,
+  type SourceLocation,
+  type SourceStepPoint,
+} from "./line-table.js";
