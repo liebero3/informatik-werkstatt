@@ -24,6 +24,7 @@ import { runBlocksProgram } from "@oide/edu-modules/blocks";
 import { runPython } from "@oide/edu-modules/python";
 import {
   extractDeclaredTypeNames,
+  JUNIT_RUNNER_CLASS_NAME,
   runJUnitTests,
   type SourceFileInput,
 } from "@oide/java-engine";
@@ -47,7 +48,7 @@ const MAX_STDIN_BYTES = 2 * 1024 * 1024; // 2 MiB
 const RESERVED_JAVA_HARNESS_TYPES: ReadonlySet<string> = new Set([
   "Assertions",
   "OideInternal",
-  "$OideJUnitRunner",
+  JUNIT_RUNNER_CLASS_NAME,
 ]);
 
 function escapeRegExp(literal: string): string {

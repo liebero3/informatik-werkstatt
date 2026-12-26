@@ -342,4 +342,53 @@ describe("Silent-Pass-Immune JUnit 5 Runner (@oide/java-engine/stdlib)", () => {
     expect(byName.get("badParameterizedTest")?.message).toContain("must not declare parameters");
     expect(byName.get("validTest")?.status).toBe("passed");
   });
+
+  it("runs the test and not the learner's own main method", () => {
+    const answer = { uri: "ws:///Answer.java", source: `public class Answer { static int value() { return 2; } }` };
+    const main = {
+      uri: "ws:///Main.java",
+      source: `public class Main { public static void main(String[] args) { System.out.println("demo"); } }`,
+    };
+    const test = {
+      uri: "ws:///AnswerTest.java",
+      source: `public class AnswerTest { @Test void isOne() { Assertions.assertEquals(1, Answer.value()); } }`,
+    };
+
+    for (const files of [[answer, main, test], [answer, test, main]]) {
+      const report = runJUnitTests(files);
+      expect(report.compiled, JSON.stringify(report.diagnostics)).toBe(true);
+      expect(report.passed).toBe(0);
+      expect(report.cases.map((c) => c.status)).toEqual(["failed"]);
+    }
+  });
+
+  it("compiles projects whose main program reads input with Scanner", () => {
+    const report = runJUnitTests([
+      {
+        uri: "ws:///Main.java",
+        source: `public class Main { public static void main(String[] args) { Scanner sc = new Scanner(System.in); System.out.println(sc.nextLine()); } }`,
+      },
+      { uri: "ws:///Answer.java", source: `public class Answer { static int value() { return 1; } }` },
+      {
+        uri: "ws:///AnswerTest.java",
+        source: `public class AnswerTest { @Test void isOne() { Assertions.assertEquals(1, Answer.value()); } }`,
+      },
+    ]);
+    expect(report.compiled, JSON.stringify(report.diagnostics)).toBe(true);
+    expect(report.passed).toBe(1);
+  });
+
+  it("feeds the given stdin to Scanner inside a test, fresh for every test", () => {
+    const source = `
+      public class InputTest {
+        @Test void readsLine() { Assertions.assertEquals("Ask", new Scanner(System.in).nextLine()); }
+        @Test void readsLineAgain() { Assertions.assertEquals("Ask", new Scanner(System.in).nextLine()); }
+      }
+    `;
+    for (const options of [{ stdin: "Ask\n" }, { stdinLines: ["Ask"] }, { onReadLine: () => "Ask" }]) {
+      const report = runJUnitTests(source, options);
+      expect(report.cases.map((c) => c.status), JSON.stringify(report.cases)).toEqual(["passed", "passed"]);
+    }
+    expect(runJUnitTests(source).cases.map((c) => c.status)).toEqual(["error", "error"]);
+  });
 });
