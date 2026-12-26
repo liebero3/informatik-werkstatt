@@ -1,5 +1,6 @@
-import type { CommandBatchPacket } from "@oide/contracts/stage-protocol";
+import { StageMode, type CommandBatchPacket } from "@oide/contracts/stage-protocol";
 import {
+  CommandBatchEncoder,
   GridWorldEngine,
   OKABE_ITO_PALETTE,
   PixelCanvasEngine,
@@ -772,7 +773,16 @@ class PythonVm {
   readonly trace: PythonTraceFrame[] = [];
   readonly stagePackets: CommandBatchPacket[] = [];
   private latestStageSeq = 0;
-  private readonly flushHooks: (() => void)[] = [];
+  private readonly flushHooks = new Set<() => void>();
+  private readonly turtleEncoder = new CommandBatchEncoder({
+    mode: StageMode.Turtle,
+    onFlush: (packet) => this.recordStagePacket(packet),
+  });
+  private readonly flushTurtles = (): void => {
+    const packet = this.turtleEncoder.flush();
+    if (packet !== null) this.recordStagePacket(packet);
+  };
+  private turtleCount = 0;
 
   readonly globalEnv: PyEnv;
   private readonly builtinMap: Map<string, PyValue>;
@@ -831,8 +841,22 @@ class PythonVm {
     }
   }
 
+  /** Registering a hook again moves it to the end, so the stage created last is flushed last. */
   registerFlushHook(fn: () => void): void {
-    this.flushHooks.push(fn);
+    this.flushHooks.delete(fn);
+    this.flushHooks.add(fn);
+  }
+
+  /** All turtles share one encoder, so their commands stay in program order with rising numbers. */
+  createTurtle(width: number, height: number): PyNativeVal {
+    const engine = new TurtleEngine({
+      turtleId: this.turtleCount++,
+      width,
+      height,
+      encoder: this.turtleEncoder,
+    });
+    this.registerFlushHook(this.flushTurtles);
+    return this.wrapTurtle(engine);
   }
 
   flushAllStages(): void {
@@ -2380,15 +2404,7 @@ class PythonVm {
       call: (_args, kwargs, vm) => {
         const width = kwargs.has("width") ? toNumber(kwargs.get("width")!, vm.currentLine) : 800;
         const height = kwargs.has("height") ? toNumber(kwargs.get("height")!, vm.currentLine) : 600;
-        const engine = new TurtleEngine({
-          width,
-          height,
-          onBatch: (pkt) => vm.recordStagePacket(pkt),
-        });
-        vm.registerFlushHook(() => {
-          engine.flush();
-        });
-        return vm.wrapTurtle(engine);
+        return vm.createTurtle(width, height);
       },
     };
     members.set("Turtle", turtleCtor);
@@ -2465,7 +2481,8 @@ class PythonVm {
 
   private wrapTurtle(engine: TurtleEngine): PyNativeVal {
     const anchor = (line: number) => {
-      engine.setSourceAnchor({ file: this.fileName, line });
+      // The line as id keeps anchors distinct between turtles, which share one encoder
+      engine.setSourceAnchor({ file: this.fileName, line, sourceId: line });
     };
     const selfObj: PyNativeVal = {
       kind: "native",
@@ -2652,7 +2669,7 @@ class PythonVm {
             return m("get_heading", () => pyFloat(engine.heading));
           case "flush":
             return m("flush", () => {
-              engine.flush();
+              this.flushTurtles();
               return PY_NONE;
             });
           default:
