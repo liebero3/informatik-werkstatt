@@ -13,23 +13,55 @@ export const DEFAULT_FILE_PATHS: Readonly<Record<ModuleKind, string>> = {
   blocks: "blocks.json",
 };
 
+/** Files learners can write, run or check a solution in. The first one is named in messages. */
+const PROGRAM_EXTENSIONS: Readonly<Record<ModuleKind, readonly string[]>> = {
+  java: [".java"],
+  python: [".py"],
+  sql: [".sql"],
+  web: [".html", ".htm", ".css", ".js", ".mjs", ".json"],
+  struktogramm: [".json"],
+  automata: [".json"],
+  blocks: [".json"],
+};
+
 /**
- * Why learners would have nothing to edit, for teachers; `undefined` if they have. Without an
- * editable file they get the default file of the module, unless a read-only file takes its place.
- * Hidden tests are stored in a folder of their own and never do.
+ * Whether learners can work on the task in this file. Data, notes and kept copies
+ * (`….eigene-fassung.txt`) do not count: the module neither runs nor checks them.
+ */
+export function isProgramFile(kind: ModuleKind, path: string): boolean {
+  const lower = path.toLowerCase();
+  return PROGRAM_EXTENSIONS[kind].some((extension) => lower.endsWith(extension));
+}
+
+export function hasEditableProgram(
+  kind: ModuleKind,
+  files: readonly Pick<AssignmentStarterFile, "path" | "mode">[],
+): boolean {
+  return files.some(
+    ({ path, mode }) => (mode ?? "editable") === "editable" && isProgramFile(kind, path),
+  );
+}
+
+/**
+ * Why learners would have nothing to work in, for teachers; `undefined` if they have. Without an
+ * editable program they get the default file of the module, unless its name is taken. Hidden tests
+ * are stored in a folder of their own and never take it.
  */
 export function describeMissingEditableFile(
   kind: ModuleKind,
   files: readonly AssignmentStarterFile[],
 ): string | undefined {
-  if (files.some(({ mode }) => mode === undefined || mode === "editable")) {
+  if (hasEditableProgram(kind, files)) {
     return undefined;
   }
   const defaultPath = DEFAULT_FILE_PATHS[kind];
   const blocking = files.find(
-    ({ path, mode }) => mode === "readonly" && pathsCollide(path, defaultPath),
+    ({ path, mode }) => mode !== "hidden" && pathsCollide(path, defaultPath),
   );
-  return blocking === undefined
-    ? undefined
-    : `Lernende hätten keine Datei zum Bearbeiten: „${blocking.path}“ ist schreibgeschützt und belegt den Namen der Vorlage „${defaultPath}“. Stelle eine Datei auf „Bearbeitbar“ oder füge eine bearbeitbare Datei hinzu.`;
+  if (blocking === undefined) {
+    return undefined;
+  }
+  const extension = PROGRAM_EXTENSIONS[kind][0]!;
+  const locked = blocking.mode === "readonly" ? "ist schreibgeschützt und " : "";
+  return `Lernende hätten keine ${extension}-Datei zum Bearbeiten: „${blocking.path}“ ${locked}belegt den Namen der Vorlage „${defaultPath}“. Stelle eine ${extension}-Datei auf „Bearbeitbar“ oder füge eine bearbeitbare hinzu.`;
 }

@@ -123,6 +123,10 @@ describe("Assignment editor helpers (#181)", () => {
       const hint = describeStarterFiles({ ...DETAIL, workspaceCount }, "python", [locked]);
       expect(hint).toContain("„main.PY“");
       expect(hint).toContain("„Bearbeitbar“");
+      // A text file does not help; the hint names the kind of file that does.
+      const text = { path: "notiz.txt", content: "" };
+      const withText = describeStarterFiles({ ...DETAIL, workspaceCount }, "python", [locked, text]);
+      expect(withText).toContain(".py-Datei");
     }
     expect(describeStarterFiles(DETAIL, "java", [locked])).toContain("zusätzlich");
   });

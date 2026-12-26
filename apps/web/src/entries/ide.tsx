@@ -168,6 +168,7 @@ import {
 import {
   describeTaskFileChanges,
   ownCopyPath,
+  findOwnFile,
   pickInitialFile,
   planTaskFileRefresh,
 } from "./task-file-refresh.js";
@@ -1730,7 +1731,7 @@ function IdeApp() {
       const selectedFile =
         (preferredPath !== undefined
           ? ws.files.find((f) => f.path === preferredPath)
-          : undefined) ?? pickInitialFile(ws.files);
+          : undefined) ?? pickInitialFile(ws.files, ws.moduleKind);
       setActiveFileId(selectedFile?.id ?? null);
       setActiveFilePath(selectedFile?.path ?? getDefaultWorkshopSpec(ws.moduleKind).filePath);
       setSource(selectedFile?.content ?? "");
@@ -1772,7 +1773,7 @@ function IdeApp() {
       });
     const apply = (next: ReturnType<typeof plan>) => {
       const activeId = activeFileIdRef.current;
-      const active = next.files.find((f) => f.id === activeId) ?? pickInitialFile(next.files);
+      const active = next.files.find((f) => f.id === activeId) ?? pickInitialFile(next.files, detail.moduleKind);
       const isAdopted = next.adopted.some((f) => f.id === active?.id);
       workspaceFilesRef.current = next.files;
       setWorkspaceFiles(next.files);
@@ -3601,7 +3602,7 @@ function IdeApp() {
         let nextFallback: WorkspaceFile | null = null;
         setWorkspaceFiles((prev) => {
           const remaining = prev.filter((f) => f.id !== target.id);
-          nextFallback = pickInitialFile(remaining);
+          nextFallback = pickInitialFile(remaining, "java");
           return remaining;
         });
         if (activeFileIdRef.current === target.id) {
@@ -6681,9 +6682,7 @@ function IdeApp() {
 
   const isTaskFileReadOnly =
     activeWorkspace !== null && !activeWorkspace.frozen && activeFile?.readOnly === true;
-  const firstOwnFile = workspaceFiles.find(
-    (f) => f.readOnly !== true && f.hiddenFromStudents !== true,
-  );
+  const firstOwnFile = findOwnFile(workspaceFiles, moduleKind);
   const hasTopBannerContent =
     isExamMode ||
     (parsonsReturnContext !== null && activeWorkspace === null) ||

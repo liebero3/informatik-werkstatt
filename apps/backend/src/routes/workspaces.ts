@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { Type, type Static } from "typebox";
 import type { FastifyInstance } from "fastify";
 import {
+  hasEditableProgram,
   ApiErrorSchema,
   CreateWorkspaceFileRequestSchema,
   CreateWorkspaceSnapshotRequestSchema,
@@ -48,9 +49,9 @@ import {
 } from "../courses/assignment-access.js";
 import {
   fileModeOf,
-  hasEditableFile,
   initialWorkspaceFiles,
   NO_EDITABLE_FILE_ERROR,
+  restoreEditableFiles,
   insertWorkspaceFiles,
   isHiddenTestConventionPath,
   readStarterFiles,
@@ -944,10 +945,15 @@ export function registerWorkspaceRoutes(
         (file) => !protectedFiles.some((own) => pathsCollide(storedPathOf(own), file.path)),
       );
       const initialFiles =
-        protectedFiles.length > 0 && keptFiles.length === 0
-          ? initialWorkspaceFiles(body.moduleKind, starterFiles)
+        protectedFiles.length > 0 && !hasEditableProgram(body.moduleKind, keptFiles)
+          ? [
+              ...initialWorkspaceFiles(body.moduleKind, starterFiles).filter(
+                (file) => !keptFiles.some((own) => pathsCollide(own.path, file.path)),
+              ),
+              ...keptFiles,
+            ]
           : [...keptFiles, ...protectedFiles];
-      if (protectedFiles.length > 0 && !hasEditableFile(initialFiles)) {
+      if (protectedFiles.length > 0 && !hasEditableProgram(body.moduleKind, initialFiles)) {
         return reply.code(409).send(NO_EDITABLE_FILE_ERROR);
       }
       const anyOptOut = ownFiles.some((file) => checkBeamerOptOut(file.content)) ? 1 : 0;
@@ -3485,6 +3491,9 @@ export function registerWorkspaceRoutes(
               WHERE id = ?`,
           ).run(wsId);
         }
+
+        // The old state may only have had a program that is read-only by now.
+        restoreEditableFiles(db, wsId);
 
         return {
           kind: "restored",

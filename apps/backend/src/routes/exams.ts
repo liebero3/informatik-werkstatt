@@ -2,6 +2,7 @@ import { randomInt, timingSafeEqual } from "node:crypto";
 import { Type, type Static } from "typebox";
 import type { FastifyInstance } from "fastify";
 import {
+  hasEditableProgram,
   CanonicalSlugSchema,
   ExamLifecycleStateSchema,
   ModuleKindSchema,
@@ -20,7 +21,6 @@ import {
 import type { RealtimeBroker } from "../realtime/broker.js";
 import type { CollabAuthority } from "../realtime/collab-authority.js";
 import {
-  hasEditableFile,
   initialWorkspaceFiles,
   insertWorkspaceFiles,
   NO_EDITABLE_FILE_ERROR,
@@ -1130,7 +1130,7 @@ export function registerExamRoutes(
                   })),
                 )
               : defaultExamStarterFiles(exam.kind);
-          if (!hasEditableFile(starterFiles)) {
+          if (!hasEditableProgram(exam.kind, starterFiles)) {
             return reply.code(409).send(NO_EDITABLE_FILE_ERROR);
           }
           originSource = "predecessor";

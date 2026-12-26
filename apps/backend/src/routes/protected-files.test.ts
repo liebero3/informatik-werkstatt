@@ -408,14 +408,14 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
     });
 
     it.each([
-      ["python", "MAIN.PY"],
-      ["java", "Main.java/daten.txt"],
-      ["sql", "query.sql"],
-      ["web", "Index.html"],
-      ["struktogramm", "diagram.json"],
-      ["automata", "automaton.json"],
-      ["blocks", "blocks.json"],
-    ])("refuses %s assignments that leave learners nothing to edit (%s)", async (kind, name) => {
+      ["python", "MAIN.PY", "eigenes.py"],
+      ["java", "Main.java/daten.txt", "Eigenes.java"],
+      ["sql", "query.sql", "eigenes.sql"],
+      ["web", "Index.html", "eigenes.css"],
+      ["struktogramm", "diagram.json", "eigenes.json"],
+      ["automata", "automaton.json", "eigenes.json"],
+      ["blocks", "blocks.json", "eigenes.json"],
+    ])("refuses %s assignments that leave learners nothing to edit (%s)", async (kind, name, program) => {
       const locked = { path: name, content: "", mode: "readonly" as const };
       const res = await call(teacher, "POST", `/courses/${courseId}/assignments`, {
         slug: "q1-lds/gesperrt",
@@ -429,14 +429,42 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       expect(message).toContain(`„${name}“`);
       expect(message).toContain("„Bearbeitbar“");
 
-      const own = { path: "eigenes.txt", content: "" };
+      const own = { path: program, content: "" };
+      const text = { path: "notiz.txt", content: "" };
       const id = await create([own], { moduleKind: kind });
       const ws = await open(student, id);
       expect((await patch(id, { starterFiles: [locked] })).statusCode).toBe(400);
-      expect(contents(await open(student, id))).toEqual({ "eigenes.txt": "" });
+      // A text file is no program.
+      expect((await patch(id, { starterFiles: [locked, text] })).statusCode).toBe(400);
+      expect(contents(await open(student, id))).toEqual({ [program]: "" });
       expect(ws.files).toHaveLength(1);
       // With a file to work in, the same name is fine.
       expect((await patch(id, { starterFiles: [own, locked] })).statusCode).toBe(200);
+    });
+
+    it("adds the template to an assignment whose only editable file is a text", async () => {
+      const data = { path: "werte.csv", content: "1;2" };
+      const given = { path: "hilfe.py", content: "", mode: "readonly" as const };
+      const id = await create([data, given], { moduleKind: "python" });
+      const direct = await call(student, "POST", "/workspaces", {
+        title: "Direkt",
+        moduleKind: "python",
+        assignmentId: id,
+        files: [{ path: "notiz.txt", content: "" }],
+      });
+      expect(Object.keys(contents(direct.json() as WorkspaceDetail)).sort()).toEqual([
+        "hilfe.py",
+        "main.py",
+        "notiz.txt",
+        "werte.csv",
+      ]);
+      const other = await login("zweite", "student");
+      enroll(other);
+      expect(Object.keys(contents(await open(other, id))).sort()).toEqual([
+        "hilfe.py",
+        "main.py",
+        "werte.csv",
+      ]);
     });
 
     it("also checks for something to edit when only the module changes", async () => {
@@ -881,14 +909,14 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
     );
 
     it.each([
-      ["java", "Loesung.java", "class Loesung { @Test void ok() {} }"],
-      ["python", "loesung.py", "print('Seeadler')"],
-      ["sql", "loesung.sql", "SELECT 1 AS n;"],
-      ["automata", "loesung.json", automaton(true)],
-      ["blocks", "loesung.blocks.json", blocks("Seeadler")],
-    ])("never grades a read-only %s file in place of missing own work", async (kind, name, text) => {
+      ["java", "Loesung.java", "class Loesung { @Test void ok() {} }", "Eigenes.java"],
+      ["python", "loesung.py", "print('Seeadler')", "eigenes.py"],
+      ["sql", "loesung.sql", "SELECT 1 AS n;", "eigenes.sql"],
+      ["automata", "loesung.json", automaton(true), "eigenes.json"],
+      ["blocks", "loesung.blocks.json", blocks("Seeadler"), "eigenes.json"],
+    ])("never grades a read-only %s file in place of missing own work", async (kind, name, text, program) => {
       const given = { path: name, content: text, mode: "readonly" as const };
-      const id = await create([{ path: "eigenes.txt", content: "" }, given], { moduleKind: kind });
+      const id = await create([{ path: program, content: "" }, given], { moduleKind: kind });
 
       const direct = await call(student, "POST", "/workspaces", {
         title: "Direkt",
@@ -898,10 +926,10 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       });
       expect(direct.statusCode).toBe(201);
       const created = direct.json() as WorkspaceDetail;
-      expect(created.files.map((f) => f.path)).toEqual(["eigenes.txt", name]);
+      expect(created.files.map((f) => f.path)).toEqual([program, name]);
 
       const opened = await open(student, id);
-      const own = fileOf(opened, "eigenes.txt");
+      const own = fileOf(opened, program);
       const deleted = await call(student, "DELETE", `/workspaces/${opened.id}/files/${own.id}`);
       expect(deleted.json()).toMatchObject({ code: "cannot_delete_last_file" });
 
@@ -1241,24 +1269,90 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       expect(rows(ws.id).filter((row) => row.is_locked === 0)).toHaveLength(1);
     });
 
-    it("gives learners the new files if their only one is taken over by the assignment", async () => {
-      const template = { path: "main.py", content: "print('Vorlage')" };
-      const solution = { path: "loesung.py", content: "# hier" };
-      const worked = await login("fleissig", "student");
-      enroll(worked);
-      const id = await create([template], { moduleKind: "python" });
-      await open(student, id);
-      await save(worked, await open(worked, id), "main.py", "print('meins')");
-      await change(id, [{ ...template, content: "print('fest')", mode: "readonly" }, solution]);
-      expect(contents(await open(student, id))).toEqual({
-        "main.py": "print('fest')",
-        "loesung.py": "# hier",
-      });
-      // Own work is still editable, so nothing is added.
-      expect(contents(await open(worked, id))).toEqual({
-        "main.py": "print('fest')",
-        "main.py.eigene-fassung.txt": "print('meins')",
-      });
+    it.each([
+      ["python", "main.py", "loesung.py", "print('ok')", "print('fest')"],
+      ["sql", "query.sql", "loesung.sql", "SELECT 1 AS n;", "SELECT 2 AS n;"],
+      ["blocks", "blocks.json", "loesung.json", blocks("ok"), blocks("fest")],
+    ])(
+      "gives learners the new %s files if %s is taken over by the assignment",
+      async (kind, given, fresh, solution, fixed) => {
+        const template = { path: given, content: fixed };
+        const added = { path: fresh, content: solution };
+        const rescued = `${given}.eigene-fassung.txt`;
+        const worked = await login("fleissig", "student");
+        enroll(worked);
+        const id = await create([template], { moduleKind: kind });
+        await open(student, id);
+        const ws = await open(worked, id);
+        await save(worked, ws, given, "kaputt (");
+        await change(id, [{ ...template, mode: "readonly" }, added]);
+        expect(contents(await open(student, id))).toEqual({ [given]: fixed, [fresh]: solution });
+        // Nobody can run or check a text file, so own work kept there is not enough.
+        const expected = { [given]: fixed, [rescued]: "kaputt (", [fresh]: solution };
+        const read = async () =>
+          contents((await call(worked, "GET", `/workspaces/${ws.id}`)).json() as WorkspaceDetail);
+        expect(await read()).toEqual(expected);
+        // The new file is graded, even if the kept text is open in the editor.
+        expect((await grade(worked, ws.id, { entryFile: rescued })).passed).toBe(true);
+
+        const removeFresh = () =>
+          backend.dbManager.writeTx((db) => {
+            db.prepare("DELETE FROM workspace_files WHERE workspace_id = ? AND path = ?").run(
+              Number(ws.id),
+              fresh,
+            );
+          });
+        removeFresh();
+        for (const payload of [{}, { entryFile: rescued }]) {
+          const res = await call(worked, "POST", `/workspaces/${ws.id}/grade`, payload);
+          expect(res.json()).toMatchObject({ code: "no_own_program" });
+        }
+        // Opening the assignment again repairs it.
+        expect(contents(await open(worked, id))).toEqual(expected);
+        expect((await grade(worked, ws.id)).passed).toBe(true);
+
+        // So does any later change of the files.
+        removeFresh();
+        const changed = { ...added, content: `${solution} ` };
+        await change(id, [{ ...template, mode: "readonly" }, changed]);
+        expect(await read()).toEqual({ ...expected, [fresh]: changed.content });
+      },
+    );
+
+    it("adds nothing for learners who still have a program of their own", async () => {
+      const main = { path: "main.py", content: "" };
+      const helper = { path: "hilfe.py", content: "" };
+      const id = await create([main, helper], { moduleKind: "python" });
+      const ws = await open(student, id);
+      await save(student, ws, "main.py", "print('meins')");
+      await change(id, [{ ...main, mode: "readonly" }, helper, { path: "neu.py", content: "" }]);
+      expect(Object.keys(contents(await open(student, id))).sort()).toEqual([
+        "hilfe.py",
+        "main.py",
+        "main.py.eigene-fassung.txt",
+      ]);
+    });
+
+    it("leaves something to work in when an old state is restored", async () => {
+      const main = { path: "main.py", content: "" };
+      const id = await create([main, { path: "notiz.txt", content: "" }], { moduleKind: "python" });
+      const ws = await open(student, id);
+      const { snapshots } = (
+        await call(student, "GET", `/workspaces/${ws.id}/snapshots`)
+      ).json() as { snapshots: { id: string }[] };
+      await change(id, [{ ...main, mode: "readonly" }, { path: "loesung.py", content: "" }]);
+      const res = await call(
+        student,
+        "POST",
+        `/workspaces/${ws.id}/snapshots/${snapshots[0]!.id}/restore`,
+        {},
+      );
+      expect(res.statusCode, res.body).toBe(200);
+      expect(rows(ws.id).map((row) => row.path).sort()).toEqual([
+        "loesung.py",
+        "main.py",
+        "notiz.txt",
+      ]);
     });
 
     it("repairs a workspace without an editable file when it is opened again", async () => {

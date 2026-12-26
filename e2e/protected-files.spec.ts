@@ -124,7 +124,7 @@ test.describe("Read-only files and hidden tests (#186)", () => {
         patches.push(req.url());
       }
     });
-    const nothingToEdit = editor.getByText(/keine Datei zum Bearbeiten: „Main\.java“/);
+    const nothingToEdit = editor.getByText(/keine \.java-Datei zum Bearbeiten: „Main\.java“/);
     const ownAccess = editor.getByLabel("Zugriff auf Startdatei 1");
     await ownAccess.selectOption({ label: "Schreibgeschützt" });
     await expect(nothingToEdit).toHaveCount(1);
@@ -326,5 +326,42 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await page.getByRole("tab", { name: "Projektdateien" }).click();
     await page.getByRole("button", { name: "main.py.eigene-fassung.txt" }).click();
     await expect(editorText(page)).toContainText("mein Text");
+  });
+
+  test("learners whose program was taken over can go on in the new file", async ({
+    page,
+    request,
+  }) => {
+    const { slug, change } = await createAssignment(
+      request,
+      [{ path: "main.py", content: "print('Vorlage')\n" }],
+      "python",
+    );
+    await openAsStudent(page, slug);
+    await expect(editorText(page)).toContainText("Vorlage");
+    const saved = page.waitForResponse((res) => res.request().method() === "PUT" && res.ok());
+    await editorText(page).fill("print('mein Text')\n");
+    await saved;
+    await change([
+      { path: "main.py", content: "print('fertig')\n", mode: "readonly" },
+      { path: "loesung.py", content: "print('weiter')\n" },
+    ]);
+    // Checking works although the open file is no program any more.
+    const [graded] = await Promise.all([
+      page.waitForResponse((res) => res.url().endsWith("/grade")),
+      page.getByRole("button", { name: /^Prüfen/ }).first().click(),
+    ]);
+    expect(((await graded.json()) as { stdout: string }).stdout).toContain("weiter");
+    await expect(page.getByRole("status", { name: "Hinweis zu Aufgabendateien" })).toContainText(
+      "Dein Text aus „main.py“ liegt jetzt in „main.py.eigene-fassung.txt“.",
+    );
+    await expect(editorText(page)).toContainText("mein Text");
+
+    await openAsStudent(page, slug);
+    await expect(editorText(page)).toContainText("weiter");
+    await expectReadOnly(page, false);
+    await editorText(page).fill("print('geschafft')\n");
+    await page.getByRole("button", { name: "Ausführen", exact: true }).first().click();
+    await expect(page.getByLabel(/Konsole|Ausgabe/).getByText("geschafft").first()).toBeVisible();
   });
 });

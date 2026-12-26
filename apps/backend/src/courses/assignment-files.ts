@@ -1,6 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
 import {
   DEFAULT_FILE_PATHS,
+  hasEditableProgram,
+  isProgramFile,
   pathsCollide,
   type AssignmentFileMode,
   type AssignmentStarterFile,
@@ -85,25 +87,21 @@ const DEFAULT_FILE_CONTENTS: Readonly<Record<ModuleKind, string>> = {
 };
 
 /**
- * Files of a new workspace. An assignment that only defines protected files still gives learners
- * the default file of the module, so they have something to work in. No name is made up if a
- * read-only file takes that place (`describeMissingEditableFile`).
+ * Files of a new workspace. An assignment without an editable program still gives learners the
+ * default file of the module, so they have something to work in. No other name is made up if that one
+ * is taken (`describeMissingEditableFile`).
  */
 export function initialWorkspaceFiles(
   kind: ModuleKind,
   starterFiles: readonly AssignmentStarterFile[],
 ): readonly AssignmentStarterFile[] {
-  if (hasEditableFile(starterFiles)) {
+  if (hasEditableProgram(kind, starterFiles)) {
     return starterFiles;
   }
   const path = DEFAULT_FILE_PATHS[kind];
   return starterFiles.some((file) => pathsCollide(storedPathOf(file), path))
     ? starterFiles
     : [{ path, content: DEFAULT_FILE_CONTENTS[kind] }, ...starterFiles];
-}
-
-export function hasEditableFile(files: readonly AssignmentStarterFile[]): boolean {
-  return files.some((file) => fileModeOf(file) === "editable");
 }
 
 /** Saving such an assignment is refused, so only data from elsewhere can cause this. */
@@ -238,13 +236,13 @@ function isOwnFile(row: { readonly is_locked: number; readonly is_hidden_test: n
   return row.is_locked === 0 && row.is_hidden_test === 0;
 }
 
-/** What a learner without any editable file gets. Never takes the place of an existing file. */
+/** What a learner without a program of their own gets. Never takes the place of an existing file. */
 function missingEditableFiles(
   kind: ModuleKind,
   starterFiles: readonly AssignmentStarterFile[],
   rows: readonly Pick<SyncFileRow, "path" | "is_locked" | "is_hidden_test">[],
 ): readonly AssignmentStarterFile[] {
-  return rows.some(isOwnFile)
+  return rows.some((row) => isOwnFile(row) && isProgramFile(kind, row.path))
     ? []
     : initialWorkspaceFiles(kind, starterFiles).filter(
         (file) =>
@@ -261,14 +259,21 @@ const SYNC_WORKSPACE_SQL = `SELECT w.id, w.updated_at, w.created_at, w.is_readon
          ON cm.course_id = w.course_id AND cm.user_id = w.owner_id`;
 
 /**
- * Gives an existing workspace something to edit when it is opened again and has nothing. Like
+ * Gives an existing workspace of an assignment a program to work in if it has none. Like
  * `syncProtectedFiles` it leaves submitted work, exams and `workspaces.updated_at` alone.
  */
-export function restoreEditableFiles(
-  db: DatabaseSync,
-  row: AssignmentFilesRow,
-  workspaceId: number,
-): void {
+export function restoreEditableFiles(db: DatabaseSync, workspaceId: number): void {
+  const row = db
+    .prepare(
+      `SELECT a.id, a.kind, a.preset, a.config_json
+         FROM workspaces w
+         JOIN assignments a ON a.id = w.assignment_id
+        WHERE w.id = ?`,
+    )
+    .get(workspaceId) as unknown as AssignmentFilesRow | undefined;
+  if (row === undefined) {
+    return;
+  }
   const rows = db
     .prepare(
       `SELECT path, sorting_order, is_locked, is_hidden_test
@@ -316,7 +321,7 @@ function backupPathFor(originalPath: string, isTaken: (path: string) => boolean)
  *   anything else, including names that differ only in upper/lower case, is renamed
  *   (`….eigene-fassung.txt`). It keeps its id, so an open editor goes on saving into it.
  * - A read-only file that becomes editable is unlocked in place.
- * - Learners who are left without an editable file get those of the assignment.
+ * - Learners who have no program of their own (any more) get the editable files of the assignment.
  * - Snapshots stay as they are. `workspaces.updated_at` too: it shows when learners last worked.
  */
 export function syncProtectedFiles(
@@ -327,9 +332,7 @@ export function syncProtectedFiles(
   const { kind } = assignment;
   const isProtected = (file: AssignmentStarterFile) => fileModeOf(file) !== "editable";
   const serialize = (files: readonly AssignmentStarterFile[]) =>
-    JSON.stringify(
-      files.filter(isProtected).map((file) => [fileModeOf(file), file.path, file.content]),
-    );
+    JSON.stringify(files.map((file) => [fileModeOf(file), file.path, file.content]));
   if (serialize(previousFiles) === serialize(nextFiles)) {
     return [];
   }

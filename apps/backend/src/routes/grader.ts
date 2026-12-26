@@ -1,6 +1,7 @@
 import { Type, type Static } from "typebox";
 import type { FastifyInstance } from "fastify";
 import {
+  isProgramFile,
   OIDE_API_PREFIX,
   pathsCollide,
   type ModuleKind,
@@ -277,25 +278,17 @@ function loadGradeFiles(
   });
 }
 
-/** The program to grade; `ownFiles` must not contain files of the assignment. */
+/** The program to grade; `ownPrograms` must not contain files of the assignment. */
 function pickStudentFile(
-  ownFiles: readonly WorkspaceGradeFileRow[],
+  ownPrograms: readonly WorkspaceGradeFileRow[],
   preferredPath: string | undefined,
-  extensions: readonly string[],
+  preferredExtension = "",
 ): WorkspaceGradeFileRow | undefined {
-  if (preferredPath !== undefined) {
-    const exact = ownFiles.find((f) => f.path === preferredPath);
-    if (exact !== undefined) {
-      return exact;
-    }
-  }
-  for (const ext of extensions) {
-    const match = ownFiles.find((f) => f.path.toLowerCase().endsWith(ext));
-    if (match !== undefined) {
-      return match;
-    }
-  }
-  return ownFiles[0];
+  return (
+    ownPrograms.find((f) => f.path === preferredPath) ??
+    ownPrograms.find((f) => f.path.toLowerCase().endsWith(preferredExtension)) ??
+    ownPrograms[0]
+  );
 }
 
 /** Replaces the map in the program, which learners could have made easier. */
@@ -322,7 +315,9 @@ function buildGradeRequest(
   files: readonly WorkspaceGradeFileRow[],
   body: GradeWorkspaceBody,
 ): BuiltGradeRequest {
-  const ownFiles = files.filter((f) => f.is_locked === 0 && f.is_hidden_test === 0);
+  const ownPrograms = files.filter(
+    (f) => f.is_locked === 0 && f.is_hidden_test === 0 && isProgramFile(engine, f.path),
+  );
   const hiddenFiles = files
     .filter((f) => f.is_hidden_test === 1)
     .map((f) => ({ path: f.path, content: f.content_text }));
@@ -335,16 +330,15 @@ function buildGradeRequest(
 
   switch (engine) {
     case "java": {
-      const isJava = (f: WorkspaceGradeFileRow) => f.path.toLowerCase().endsWith(".java");
       const javaFiles = files
-        .filter(isJava)
+        .filter((f) => isProgramFile(engine, f.path))
         .map((f) => ({
           path: f.path,
           content: f.content_text,
           hidden: f.is_hidden_test === 1,
           locked: f.is_locked === 1,
         }));
-      if (!ownFiles.some(isJava)) {
+      if (ownPrograms.length === 0) {
         return NO_OWN_PROGRAM;
       }
       if (readHidden("java")?.ok === false) {
@@ -362,7 +356,7 @@ function buildGradeRequest(
     }
 
     case "python": {
-      const studentFile = pickStudentFile(ownFiles, body.entryFile, [".py"]);
+      const studentFile = pickStudentFile(ownPrograms, body.entryFile);
       if (studentFile === undefined) {
         return NO_OWN_PROGRAM;
       }
@@ -403,10 +397,7 @@ function buildGradeRequest(
     }
 
     case "blocks": {
-      const studentFile = pickStudentFile(ownFiles, body.entryFile, [
-        ".blocks.json",
-        ".json",
-      ]);
+      const studentFile = pickStudentFile(ownPrograms, body.entryFile, ".blocks.json");
       if (studentFile === undefined) {
         return NO_OWN_PROGRAM;
       }
@@ -454,10 +445,7 @@ function buildGradeRequest(
     }
 
     case "automata": {
-      const studentFile = pickStudentFile(ownFiles, body.entryFile, [
-        ".automata.json",
-        ".json",
-      ]);
+      const studentFile = pickStudentFile(ownPrograms, body.entryFile, ".automata.json");
       if (studentFile === undefined) {
         return NO_OWN_PROGRAM;
       }
@@ -493,7 +481,7 @@ function buildGradeRequest(
     }
 
     case "sql": {
-      const studentFile = pickStudentFile(ownFiles, body.entryFile, [".sql"]);
+      const studentFile = pickStudentFile(ownPrograms, body.entryFile);
       if (studentFile === undefined) {
         return NO_OWN_PROGRAM;
       }

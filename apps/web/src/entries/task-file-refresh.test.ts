@@ -127,9 +127,13 @@ describe("pickInitialFile", () => {
     const locked = file("1", "Queue.java", "", { readOnly: true });
     const hidden = file("2", ".hidden-tests/T.java", "", { readOnly: true, hiddenFromStudents: true });
     const own = file("3", "Main.java", "");
-    expect(pickInitialFile([locked, hidden, own])?.id).toBe("3");
-    expect(pickInitialFile([hidden, locked])?.id).toBe("1");
-    expect(pickInitialFile([])).toBeNull();
+    expect(pickInitialFile([locked, hidden, own], "java")?.id).toBe("3");
+    expect(pickInitialFile([hidden, locked], "java")?.id).toBe("1");
+    expect(pickInitialFile([], "java")).toBeNull();
+    // A kept text is not what learners go on working in.
+    const kept = file("4", "Queue.java.eigene-fassung.txt", "");
+    expect(pickInitialFile([kept, locked, own], "java")?.id).toBe("3");
+    expect(pickInitialFile([locked, kept], "java")?.id).toBe("4");
   });
 });
 

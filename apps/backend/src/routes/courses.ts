@@ -2,6 +2,8 @@ import { Type, type Static } from "typebox";
 import type { DatabaseSync } from "node:sqlite";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import {
+  hasEditableProgram,
+  isProgramFile,
   ApiErrorSchema,
   AssignmentDetailSchema,
   AssignmentStarterFilesSchema,
@@ -36,7 +38,6 @@ import {
 } from "../courses/assignment-access.js";
 import {
   announceWorkspaceFileChanges,
-  hasEditableFile,
   initialWorkspaceFiles,
   insertWorkspaceFiles,
   NO_EDITABLE_FILE_ERROR,
@@ -1129,11 +1130,12 @@ export function registerCourseRoutes(
 
       if (existingWs !== undefined) {
         const detail = loadWorkspaceDetail(dbManager, existingWs.id, includeHidden)!;
-        if (detail.files.some((file) => file.readOnly !== true)) {
+        const own = detail.files.filter((file) => file.readOnly !== true);
+        if (own.some((file) => isProgramFile(assignment.kind, file.path))) {
           return reply.code(200).send(detail);
         }
         dbManager.writeTx(
-          (db) => restoreEditableFiles(db, assignment, existingWs.id),
+          (db) => restoreEditableFiles(db, existingWs.id),
           "assignments:restore-editable-files",
         );
         return reply
@@ -1152,7 +1154,7 @@ export function registerCourseRoutes(
         assignment.kind,
         readStarterFiles(assignment),
       );
-      if (!hasEditableFile(initialFiles)) {
+      if (!hasEditableProgram(assignment.kind, initialFiles)) {
         return reply.code(409).send(NO_EDITABLE_FILE_ERROR);
       }
 

@@ -1,4 +1,4 @@
-import type { WorkspaceFile } from "@oide/contracts";
+import { isProgramFile, type ModuleKind, type WorkspaceFile } from "@oide/contracts";
 
 /**
  * Brings the open files in line with the server after the teacher changed read-only files of the
@@ -105,10 +105,28 @@ export function planTaskFileRefresh(input: TaskFileRefreshInput): TaskFileRefres
   return { files, adopted, removedIds, rescue, changedPaths, movedAside };
 }
 
+/** The file learners work in; rather a program than notes or a kept `….eigene-fassung.txt`. */
+export function findOwnFile(
+  files: readonly WorkspaceFile[],
+  moduleKind: ModuleKind,
+): WorkspaceFile | undefined {
+  const own = files.filter(
+    (file) => file.readOnly !== true && file.hiddenFromStudents !== true,
+  );
+  return own.find((file) => isProgramFile(moduleKind, file.path)) ?? own[0];
+}
+
 /** The file learners start in: read-only files are for reference. */
-export function pickInitialFile(files: readonly WorkspaceFile[]): WorkspaceFile | null {
-  const visible = files.filter((file) => file.hiddenFromStudents !== true);
-  return visible.find((file) => file.readOnly !== true) ?? visible[0] ?? files[0] ?? null;
+export function pickInitialFile(
+  files: readonly WorkspaceFile[],
+  moduleKind: ModuleKind,
+): WorkspaceFile | null {
+  return (
+    findOwnFile(files, moduleKind) ??
+    files.find((file) => file.hiddenFromStudents !== true) ??
+    files[0] ??
+    null
+  );
 }
 
 function quoteList(paths: readonly string[]): string {

@@ -1,5 +1,6 @@
 import {
   describeMissingEditableFile,
+  hasEditableProgram,
   type AssignmentDetail,
   type AssignmentFileMode,
   type AssignmentStarterFile,
@@ -125,9 +126,9 @@ export function describeStarterFiles(
   if (files.length === 0) {
     return "Ohne eigene Dateien beginnen die Lernenden mit der Standardvorlage des Moduls.";
   }
-  return files.some((file) => (file.mode ?? "editable") === "editable")
+  return hasEditableProgram(moduleKind, files)
     ? "Diese Dateien bekommen die Lernenden beim ersten Öffnen."
-    : "Weil keine Datei bearbeitbar ist, bekommen die Lernenden zusätzlich die Standardvorlage des Moduls.";
+    : "Weil keine Programmdatei bearbeitbar ist, bekommen die Lernenden zusätzlich die Standardvorlage des Moduls.";
 }
 
 /** „Bearbeitbar“ is the default and not stored, so equal files always compare equal. */
