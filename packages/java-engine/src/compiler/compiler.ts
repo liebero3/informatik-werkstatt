@@ -2625,9 +2625,13 @@ class JavaBytecodeCompiler {
       sym.builtin === "Object.toString" ||
       sym.builtin === "Object.hashCode"
     ) {
-      const recvNode = callee.children()[0]!;
       const recvReg = regs.allocTemp();
-      this.compileExpression(fb, regs, recvNode, recvReg);
+      if (callee.kind === SyntaxKind.IdentifierExpr) {
+        // `toString()` alone means `this.toString()`.
+        fb.emitABC(OpCode.MOV, recvReg, 0, 0);
+      } else {
+        this.compileExpression(fb, regs, callee.children()[0]!, recvReg);
+      }
       if (sym.builtin === "Object.toString" || sym.builtin === "Object.hashCode") {
         const fnId = this.getOrCreateObjectVirtualDispatch(
           sym.builtin === "Object.toString" ? "toString" : "hashCode",

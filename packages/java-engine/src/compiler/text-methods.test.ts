@@ -121,6 +121,15 @@ describe("regular expressions in split", () => {
     expect(() => split("x".repeat(200_000), ".*?y|x")).toThrow(JavaRegexError);
   });
 
+  it.each([
+    ["words", "Baum ist gruen, ".repeat(12_500), "[ ,]+", 37_500],
+    ["alternatives", "Eiche und Ahorn; ".repeat(12_000), "\\s*(,|;|und|oder|\\.|!)\\s*", 24_000],
+    ["mail addresses", "anna.b@schule.de; ".repeat(11_000), "\\s*[;,]\\s*|@[a-z]+\\.(de|com|org)", 21_999],
+    ["counted repetition", "abcdefghij".repeat(20_000), "[a-e]{1,50}", 20_001],
+  ])("still splits a text of 200 000 characters: %s", (_name, text, pattern, count) => {
+    expect(split(text, pattern)).toHaveLength(count);
+  });
+
   it("refuses patterns that would grow without bound", () => {
     expect(() => compileJavaRegex("((a{1000}){1000}){1000}")).toThrow(JavaRegexError);
   });

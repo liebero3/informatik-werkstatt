@@ -5,176 +5,257 @@
  * tell a method that exists in Java but not here from a misspelled one.
  */
 
-const names = (list: string): ReadonlySet<string> => new Set(list.trim().split(/\s+/));
+const names = (list: string): ReadonlySet<string> => new Set(list.split(/\s+/).filter(Boolean));
 
-/** Public methods per class, inherited `Object` methods listed only under `Object`. */
-const JAVA_METHODS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+interface JavaMethodNames {
+  /** Called on an object: `text.strip()`. */
+  readonly ofObjects: ReadonlySet<string>;
+  /** `static`, called on the class: `Math.cbrt(x)`. */
+  readonly ofClass: ReadonlySet<string>;
+}
+
+/** Public methods per class, those inherited from `Object` only under `Object`. */
+const JAVA_METHODS: ReadonlyMap<string, JavaMethodNames> = new Map([
   [
     "Object",
-    names(`
-      equals getClass hashCode notify notifyAll toString wait
-    `),
+    {
+      ofObjects: names(`
+        equals getClass hashCode notify notifyAll toString wait
+      `),
+      ofClass: names(""),
+    },
   ],
   [
     "String",
-    names(`
-      charAt chars codePointAt codePointBefore codePointCount codePoints compareTo
-      compareToIgnoreCase concat contains contentEquals copyValueOf describeConstable
-      endsWith equals equalsIgnoreCase format formatted getBytes getChars hashCode indent
-      indexOf intern isBlank isEmpty join lastIndexOf length lines matches
-      offsetByCodePoints regionMatches repeat replace replaceAll replaceFirst
-      resolveConstantDesc split splitWithDelimiters startsWith strip stripIndent
-      stripLeading stripTrailing subSequence substring toCharArray toLowerCase toString
-      toUpperCase transform translateEscapes trim valueOf
-    `),
+    {
+      ofObjects: names(`
+        charAt chars codePointAt codePointBefore codePointCount codePoints compareTo
+        compareToIgnoreCase concat contains contentEquals describeConstable endsWith
+        equalsIgnoreCase formatted getBytes getChars indent indexOf intern isBlank
+        isEmpty lastIndexOf length lines matches offsetByCodePoints regionMatches repeat
+        replace replaceAll replaceFirst resolveConstantDesc split splitWithDelimiters
+        startsWith strip stripIndent stripLeading stripTrailing subSequence substring
+        toCharArray toLowerCase toUpperCase transform translateEscapes trim
+      `),
+      ofClass: names(`
+        copyValueOf format join valueOf
+      `),
+    },
   ],
   [
     "Character",
-    names(`
-      charCount charValue codePointAt codePointBefore codePointCount codePointOf compare
-      compareTo describeConstable digit equals forDigit getDirectionality getName
-      getNumericValue getType hashCode highSurrogate isAlphabetic isBmpCodePoint isDefined
-      isDigit isEmoji isEmojiComponent isEmojiModifier isEmojiModifierBase
-      isEmojiPresentation isExtendedPictographic isHighSurrogate isISOControl
-      isIdentifierIgnorable isIdeographic isJavaIdentifierPart isJavaIdentifierStart
-      isJavaLetter isJavaLetterOrDigit isLetter isLetterOrDigit isLowSurrogate isLowerCase
-      isMirrored isSpace isSpaceChar isSupplementaryCodePoint isSurrogate isSurrogatePair
-      isTitleCase isUnicodeIdentifierPart isUnicodeIdentifierStart isUpperCase
-      isValidCodePoint isWhitespace lowSurrogate offsetByCodePoints reverseBytes toChars
-      toCodePoint toLowerCase toString toTitleCase toUpperCase valueOf
-    `),
+    {
+      ofObjects: names(`
+        charValue compareTo describeConstable
+      `),
+      ofClass: names(`
+        charCount codePointAt codePointBefore codePointCount codePointOf compare digit
+        forDigit getDirectionality getName getNumericValue getType hashCode
+        highSurrogate isAlphabetic isBmpCodePoint isDefined isDigit isEmoji
+        isEmojiComponent isEmojiModifier isEmojiModifierBase isEmojiPresentation
+        isExtendedPictographic isHighSurrogate isISOControl isIdentifierIgnorable
+        isIdeographic isJavaIdentifierPart isJavaIdentifierStart isJavaLetter
+        isJavaLetterOrDigit isLetter isLetterOrDigit isLowSurrogate isLowerCase
+        isMirrored isSpace isSpaceChar isSupplementaryCodePoint isSurrogate
+        isSurrogatePair isTitleCase isUnicodeIdentifierPart isUnicodeIdentifierStart
+        isUpperCase isValidCodePoint isWhitespace lowSurrogate offsetByCodePoints
+        reverseBytes toChars toCodePoint toLowerCase toString toTitleCase toUpperCase
+        valueOf
+      `),
+    },
   ],
   [
     "Integer",
-    names(`
-      bitCount byteValue compare compareTo compareUnsigned compress decode
-      describeConstable divideUnsigned doubleValue equals expand floatValue getInteger
-      hashCode highestOneBit intValue longValue lowestOneBit max min numberOfLeadingZeros
-      numberOfTrailingZeros parseInt parseUnsignedInt remainderUnsigned
-      resolveConstantDesc reverse reverseBytes rotateLeft rotateRight shortValue signum
-      sum toBinaryString toHexString toOctalString toString toUnsignedLong
-      toUnsignedString valueOf
-    `),
+    {
+      ofObjects: names(`
+        byteValue compareTo describeConstable doubleValue floatValue intValue longValue
+        resolveConstantDesc shortValue
+      `),
+      ofClass: names(`
+        bitCount compare compareUnsigned compress decode divideUnsigned expand
+        getInteger hashCode highestOneBit lowestOneBit max min numberOfLeadingZeros
+        numberOfTrailingZeros parseInt parseUnsignedInt remainderUnsigned reverse
+        reverseBytes rotateLeft rotateRight signum sum toBinaryString toHexString
+        toOctalString toString toUnsignedLong toUnsignedString valueOf
+      `),
+    },
   ],
   [
     "Long",
-    names(`
-      bitCount byteValue compare compareTo compareUnsigned compress decode
-      describeConstable divideUnsigned doubleValue equals expand floatValue getLong
-      hashCode highestOneBit intValue longValue lowestOneBit max min numberOfLeadingZeros
-      numberOfTrailingZeros parseLong parseUnsignedLong remainderUnsigned
-      resolveConstantDesc reverse reverseBytes rotateLeft rotateRight shortValue signum
-      sum toBinaryString toHexString toOctalString toString toUnsignedString valueOf
-    `),
+    {
+      ofObjects: names(`
+        byteValue compareTo describeConstable doubleValue floatValue intValue longValue
+        resolveConstantDesc shortValue
+      `),
+      ofClass: names(`
+        bitCount compare compareUnsigned compress decode divideUnsigned expand getLong
+        hashCode highestOneBit lowestOneBit max min numberOfLeadingZeros
+        numberOfTrailingZeros parseLong parseUnsignedLong remainderUnsigned reverse
+        reverseBytes rotateLeft rotateRight signum sum toBinaryString toHexString
+        toOctalString toString toUnsignedString valueOf
+      `),
+    },
   ],
   [
     "Double",
-    names(`
-      byteValue compare compareTo describeConstable doubleToLongBits doubleToRawLongBits
-      doubleValue equals floatValue hashCode intValue isFinite isInfinite isNaN
-      longBitsToDouble longValue max min parseDouble resolveConstantDesc shortValue sum
-      toHexString toString valueOf
-    `),
+    {
+      ofObjects: names(`
+        byteValue compareTo describeConstable doubleValue floatValue intValue isInfinite
+        isNaN longValue resolveConstantDesc shortValue
+      `),
+      ofClass: names(`
+        compare doubleToLongBits doubleToRawLongBits hashCode isFinite isInfinite isNaN
+        longBitsToDouble max min parseDouble sum toHexString toString valueOf
+      `),
+    },
   ],
   [
     "Math",
-    names(`
-      IEEEremainder abs absExact acos addExact asin atan atan2 cbrt ceil ceilDiv
-      ceilDivExact ceilMod clamp copySign cos cosh decrementExact divideExact exp expm1
-      floor floorDiv floorDivExact floorMod fma getExponent hypot incrementExact log log10
-      log1p max min multiplyExact multiplyFull multiplyHigh negateExact nextAfter nextDown
-      nextUp pow powExact random rint round scalb signum sin sinh sqrt subtractExact tan
-      tanh toDegrees toIntExact toRadians ulp unsignedMultiplyExact unsignedMultiplyHigh
-      unsignedPowExact
-    `),
+    {
+      ofObjects: names(""),
+      ofClass: names(`
+        IEEEremainder abs absExact acos addExact asin atan atan2 cbrt ceil ceilDiv
+        ceilDivExact ceilMod clamp copySign cos cosh decrementExact divideExact exp
+        expm1 floor floorDiv floorDivExact floorMod fma getExponent hypot incrementExact
+        log log10 log1p max min multiplyExact multiplyFull multiplyHigh negateExact
+        nextAfter nextDown nextUp pow powExact random rint round scalb signum sin sinh
+        sqrt subtractExact tan tanh toDegrees toIntExact toRadians ulp
+        unsignedMultiplyExact unsignedMultiplyHigh unsignedPowExact
+      `),
+    },
   ],
   [
     "System",
-    names(`
-      arraycopy clearProperty console currentTimeMillis exit gc getLogger getProperties
-      getProperty getSecurityManager getenv identityHashCode inheritedChannel
-      lineSeparator load loadLibrary mapLibraryName nanoTime runFinalization setErr setIn
-      setOut setProperties setProperty setSecurityManager
-    `),
+    {
+      ofObjects: names(""),
+      ofClass: names(`
+        arraycopy clearProperty console currentTimeMillis exit gc getLogger
+        getProperties getProperty getSecurityManager getenv identityHashCode
+        inheritedChannel lineSeparator load loadLibrary mapLibraryName nanoTime
+        runFinalization setErr setIn setOut setProperties setProperty setSecurityManager
+      `),
+    },
   ],
   [
     "IO",
-    names(`
-      print println readln
-    `),
+    {
+      ofObjects: names(""),
+      ofClass: names(`
+        print println readln
+      `),
+    },
   ],
   [
     "PrintStream",
-    names(`
-      append charset checkError close flush format nullOutputStream print printf println
-      write writeBytes
-    `),
+    {
+      ofObjects: names(`
+        append charset checkError close flush format print printf println write
+        writeBytes
+      `),
+      ofClass: names(""),
+    },
   ],
   [
     "ArrayList",
-    names(`
-      add addAll addFirst addLast clear clone contains containsAll ensureCapacity equals
-      forEach get getFirst getLast hashCode indexOf isEmpty iterator lastIndexOf
-      listIterator parallelStream remove removeAll removeFirst removeIf removeLast
-      replaceAll retainAll reversed set size sort spliterator stream subList toArray
-      toString trimToSize
-    `),
+    {
+      ofObjects: names(`
+        add addAll addFirst addLast clear clone contains containsAll ensureCapacity
+        forEach get getFirst getLast indexOf isEmpty iterator lastIndexOf listIterator
+        parallelStream remove removeAll removeFirst removeIf removeLast replaceAll
+        retainAll reversed set size sort spliterator stream subList toArray trimToSize
+      `),
+      ofClass: names(""),
+    },
   ],
   [
     "HashMap",
-    names(`
-      clear clone compute computeIfAbsent computeIfPresent containsKey containsValue
-      entrySet equals forEach get getOrDefault hashCode isEmpty keySet merge newHashMap
-      put putAll putIfAbsent remove replace replaceAll size toString values
-    `),
+    {
+      ofObjects: names(`
+        clear clone compute computeIfAbsent computeIfPresent containsKey containsValue
+        entrySet forEach get getOrDefault isEmpty keySet merge put putAll putIfAbsent
+        remove replace replaceAll size values
+      `),
+      ofClass: names(`
+        newHashMap
+      `),
+    },
   ],
   [
     "StringBuilder",
-    names(`
-      append appendCodePoint capacity charAt chars codePointAt codePointBefore
-      codePointCount codePoints compareTo delete deleteCharAt ensureCapacity getChars
-      indexOf insert isEmpty lastIndexOf length offsetByCodePoints repeat replace reverse
-      setCharAt setLength subSequence substring toString trimToSize
-    `),
+    {
+      ofObjects: names(`
+        append appendCodePoint capacity charAt chars codePointAt codePointBefore
+        codePointCount codePoints compareTo delete deleteCharAt ensureCapacity getChars
+        indexOf insert lastIndexOf length offsetByCodePoints repeat replace reverse
+        setCharAt setLength subSequence substring trimToSize
+      `),
+      ofClass: names(""),
+    },
   ],
   [
     "Stack",
-    names(`
-      add addAll addElement addFirst addLast capacity clear clone contains containsAll copyInto
-      elementAt elements empty ensureCapacity firstElement forEach get getFirst getLast indexOf
-      insertElementAt isEmpty iterator lastElement lastIndexOf listIterator parallelStream peek
-      pop push remove removeAll removeAllElements removeElement removeElementAt removeFirst
-      removeIf removeLast replaceAll retainAll reversed search set setElementAt setSize size
-      sort spliterator stream subList toArray trimToSize
-    `),
+    {
+      ofObjects: names(`
+        add addAll addElement addFirst addLast capacity clear clone contains containsAll
+        copyInto elementAt elements empty ensureCapacity firstElement forEach get
+        getFirst getLast indexOf insertElementAt isEmpty iterator lastElement
+        lastIndexOf listIterator parallelStream peek pop push remove removeAll
+        removeAllElements removeElement removeElementAt removeFirst removeIf removeLast
+        replaceAll retainAll reversed search set setElementAt setSize size sort
+        spliterator stream subList toArray trimToSize
+      `),
+      ofClass: names(""),
+    },
   ],
   [
     "Queue",
-    names(`
-      add addAll clear contains containsAll element forEach isEmpty iterator offer
-      parallelStream peek poll remove removeAll removeIf retainAll size spliterator stream
-      toArray
-    `),
+    {
+      ofObjects: names(`
+        add addAll clear contains containsAll element forEach isEmpty iterator offer
+        parallelStream peek poll remove removeAll removeIf retainAll size spliterator
+        stream toArray
+      `),
+      ofClass: names(""),
+    },
   ],
   [
     "List",
-    names(`
-      add addAll addFirst addLast clear contains containsAll copyOf forEach get getFirst
-      getLast indexOf isEmpty iterator lastIndexOf listIterator of parallelStream remove
-      removeAll removeFirst removeIf removeLast replaceAll retainAll reversed set size sort
-      spliterator stream subList toArray
-    `),
+    {
+      ofObjects: names(`
+        add addAll addFirst addLast clear contains containsAll forEach get getFirst
+        getLast indexOf isEmpty iterator lastIndexOf listIterator parallelStream remove
+        removeAll removeFirst removeIf removeLast replaceAll retainAll reversed set size
+        sort spliterator stream subList toArray
+      `),
+      ofClass: names(`
+        copyOf of
+      `),
+    },
   ],
   [
     "Scanner",
-    names(`
-      close delimiter findAll findInLine findWithinHorizon forEachRemaining hasNext
-      hasNextBigDecimal hasNextBigInteger hasNextBoolean hasNextByte hasNextDouble
-      hasNextFloat hasNextInt hasNextLine hasNextLong hasNextShort ioException locale
-      match next nextBigDecimal nextBigInteger nextBoolean nextByte nextDouble nextFloat
-      nextInt nextLine nextLong nextShort radix remove reset skip toString tokens
-      useDelimiter useLocale useRadix
-    `),
+    {
+      ofObjects: names(`
+        close delimiter findAll findInLine findWithinHorizon hasNext hasNextBigDecimal
+        hasNextBigInteger hasNextBoolean hasNextByte hasNextDouble hasNextFloat
+        hasNextInt hasNextLine hasNextLong hasNextShort ioException locale match next
+        nextBigDecimal nextBigInteger nextBoolean nextByte nextDouble nextFloat nextInt
+        nextLine nextLong nextShort radix remove reset skip tokens useDelimiter
+        useLocale useRadix
+      `),
+      ofClass: names(""),
+    },
+  ],
+  [
+    "Enum",
+    {
+      ofObjects: names(`
+        compareTo describeConstable getDeclaringClass name ordinal
+      `),
+      ofClass: names(`
+        valueOf
+      `),
+    },
   ],
 ]);
 
@@ -214,8 +295,12 @@ const PRIMITIVE_BY_WRAPPER: ReadonlyMap<string, string> = new Map([
 ]);
 
 /** Whether Java's class `className` has a public method `methodName` of its own. */
-export function isJavaApiMethod(className: string, methodName: string): boolean {
-  return JAVA_METHODS.get(className)?.has(methodName) ?? false;
+export function isJavaApiMethod(
+  className: string,
+  methodName: string,
+  kind: keyof JavaMethodNames,
+): boolean {
+  return JAVA_METHODS.get(className)?.[kind].has(methodName) ?? false;
 }
 
 /** Name of the same method in the NRW exam class `className`, if it is called differently. */
