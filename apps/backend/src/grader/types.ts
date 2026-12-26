@@ -14,7 +14,9 @@ export type UnifiedGraderErrorCode =
   | "payload_too_large"
   | "crashed"
   | "grader_busy"
-  | "invalid_request";
+  | "invalid_request"
+  /** The hidden tests of the assignment check nothing. */
+  | "hidden_tests_invalid";
 
 export const MAX_GRADE_PAYLOAD_BYTES = 1 * 1024 * 1024; // 1 MiB
 

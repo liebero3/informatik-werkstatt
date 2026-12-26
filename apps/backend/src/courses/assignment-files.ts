@@ -1,9 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
-import type {
-  AssignmentFileMode,
-  AssignmentStarterFile,
-  ModuleKind,
-  PedagogicalPreset,
+import {
+  pathsCollide,
+  type AssignmentFileMode,
+  type AssignmentStarterFile,
+  type ModuleKind,
+  type PedagogicalPreset,
 } from "@oide/contracts";
 import { sha256Hex } from "../auth/session-service.js";
 import type { RealtimeBroker } from "../realtime/broker.js";
@@ -38,22 +39,13 @@ export function isHiddenTestConventionPath(filePath: string): boolean {
     .some((segment) => RESERVED_DIR_NAMES.has(segment));
 }
 
-/**
- * Same file, or one path is a folder of the other. Ignores upper/lower case and Unicode spelling,
- * so `queuetest.java` cannot pose as the protected `QueueTest.java`.
- */
-export function pathsCollide(a: string, b: string): boolean {
-  const [x, y] = [a, b].map((path) => path.normalize("NFC").toLowerCase()) as [string, string];
-  return x === y || x.startsWith(`${y}/`) || y.startsWith(`${x}/`);
-}
-
 export function fileModeOf(file: AssignmentStarterFile): AssignmentFileMode {
   return file.mode ?? "editable";
 }
 
-/** Path in `workspace_files`. */
+/** Path in `workspace_files`. The whole path of a hidden test is below the reserved folder. */
 export function storedPathOf(file: AssignmentStarterFile): string {
-  return fileModeOf(file) === "hidden" && !isHiddenTestConventionPath(file.path)
+  return fileModeOf(file) === "hidden" && !file.path.startsWith(`${HIDDEN_TEST_DIR}/`)
     ? `${HIDDEN_TEST_DIR}/${file.path}`
     : file.path;
 }
@@ -272,9 +264,10 @@ function backupPathFor(originalPath: string, isTaken: (path: string) => boolean)
  * - Read-only files and hidden tests are added, replaced and removed.
  * - Editable files of learners are never overwritten or deleted. If one is in the way of a file
  *   that is now protected, an untouched copy of the starter file becomes the protected file;
- *   anything else is renamed (`….eigene-fassung.txt`). It keeps its id, so an open editor goes on
- *   saving into it.
+ *   anything else, including names that differ only in upper/lower case, is renamed
+ *   (`….eigene-fassung.txt`). It keeps its id, so an open editor goes on saving into it.
  * - A read-only file that becomes editable is unlocked in place.
+ * - Learners who are left without an editable file get those of the assignment.
  * - Snapshots stay as they are. `workspaces.updated_at` too: it shows when learners last worked.
  */
 export function syncProtectedFiles(
@@ -439,34 +432,35 @@ export function syncProtectedFiles(
         isOwn &&
         entry.isHidden === 0 &&
         [entry.sha256, starterSha.get(entry.path)].includes(currentSha(existing));
-      if (existing !== undefined && (!isOwn || untouched)) {
-        if (isOwn || existing.content_sha256 !== entry.sha256) {
-          replaceFile.run(
-            entry.file.content,
-            entry.sha256,
-            entry.sizeBytes,
-            1,
-            entry.isHidden,
-            existing.id,
-          );
-          rows = rows.map((row) => (row === existing ? { ...existing, is_locked: 1 } : row));
-          replacedFileIds.push(existing.id);
-          changed = true;
-          visible ||= entry.isHidden === 0;
-        }
-        continue;
+      const keepsRow = existing !== undefined && (!isOwn || untouched);
+      if (keepsRow && (isOwn || existing.content_sha256 !== entry.sha256)) {
+        replaceFile.run(
+          entry.file.content,
+          entry.sha256,
+          entry.sizeBytes,
+          1,
+          entry.isHidden,
+          existing.id,
+        );
+        rows = rows.map((row) => (row === existing ? { ...existing, is_locked: 1 } : row));
+        replacedFileIds.push(existing.id);
+        changed = true;
+        visible ||= entry.isHidden === 0;
       }
       for (const row of rows.filter(
         (candidate) => isOwnFile(candidate) && pathsCollide(candidate.path, entry.path),
       )) {
         moveAside(row);
       }
-      insert(entry.file);
+      if (!keepsRow) {
+        insert(entry.file);
+      }
     }
 
-    if (!rows.some((row) => row.is_hidden_test === 0)) {
+    if (!rows.some(isOwnFile)) {
       initialWorkspaceFiles(kind, nextFiles)
         .filter((file) => !isProtected(file))
+        .filter((file) => !rows.some((row) => pathsCollide(row.path, file.path)))
         .forEach(insert);
     }
     if (changed) {

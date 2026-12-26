@@ -71,7 +71,7 @@ import {
   type HeapObjectDiff,
   type JavaDebugSession,
 } from "./java-debugger.js";
-import { resolveJavaFileBarActions } from "./java-file-controls.js";
+import { hasOtherEditableFile, resolveJavaFileBarActions } from "./java-file-controls.js";
 
 const EMPTY_POINTER_INCIDENTS: readonly PointerIncident[] = [];
 const EMPTY_HEAP_DIFFS: readonly HeapObjectDiff[] = [];
@@ -1385,7 +1385,7 @@ export function JavaWorkspaceView({
         readOnly ||
         examMode ||
         projectFiles === undefined ||
-        projectFiles.length <= 1
+        !hasOtherEditableFile(projectFiles, path)
       ) {
         return;
       }
@@ -1409,7 +1409,7 @@ export function JavaWorkspaceView({
       readOnly ||
       examMode ||
       projectFiles === undefined ||
-      projectFiles.length <= 1
+      !hasOtherEditableFile(projectFiles, path)
     ) {
       setPendingDeletePath(null);
       return;

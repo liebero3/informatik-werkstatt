@@ -1,10 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
-import type {
-  AssignmentStarterFile,
-  AssignmentVisibility,
-  ModuleKind,
-  PedagogicalPreset,
+import {
+  pathsCollide,
+  type AssignmentStarterFile,
+  type AssignmentVisibility,
+  type ModuleKind,
+  type PedagogicalPreset,
 } from "@oide/contracts";
+import { findHiddenTestProblem } from "../grader/hidden-spec.js";
 import {
   hasPathHierarchyConflict,
   validateWorkspaceFilePath,
@@ -13,7 +15,6 @@ import {
   fileModeOf,
   isHiddenTestConventionPath,
   parseAssignmentConfig,
-  pathsCollide,
   readFileOwner,
   readStarterFiles,
   storedPathOf,
@@ -172,7 +173,10 @@ function withStarterFiles(
   return JSON.stringify(starterFiles.length > 0 ? { ...rest, starterFiles } : rest);
 }
 
-function assertValidStarterFiles(files: readonly AssignmentStarterFile[]): void {
+function assertValidStarterFiles(
+  kind: ModuleKind,
+  files: readonly AssignmentStarterFile[],
+): void {
   const seen: string[] = [];
   const accepted: { readonly path: string; readonly isProtected: boolean }[] = [];
   for (const file of files) {
@@ -206,28 +210,16 @@ function assertValidStarterFiles(files: readonly AssignmentStarterFile[]): void 
         `Der Dateiname „${file.path}“ kommt doppelt vor oder ist zugleich ein Ordner.`,
       );
     }
-    if (
-      mode === "hidden" &&
-      file.path.toLowerCase().endsWith(".json") &&
-      !isJsonObject(file.content)
-    ) {
-      // A broken test would silently check nothing.
-      throw new AssignmentWriteError(
-        "invalid_starter_files",
-        `Der versteckte Test „${file.path}“ ist kein gültiges JSON-Objekt. Prüfe Klammern, Kommas und Anführungszeichen.`,
-      );
-    }
     seen.push(file.path);
     accepted.push({ path: storedPath, isProtected });
   }
-}
-
-function isJsonObject(text: string): boolean {
-  try {
-    const parsed: unknown = JSON.parse(text);
-    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed);
-  } catch {
-    return false;
+  const problem = findHiddenTestProblem(
+    kind,
+    files.filter((file) => fileModeOf(file) === "hidden"),
+    { strict: true },
+  );
+  if (problem !== undefined) {
+    throw new AssignmentWriteError("invalid_starter_files", problem);
   }
 }
 
@@ -325,7 +317,7 @@ export function createAssignment(
   input: AssignmentInput,
 ): AssignmentRow {
   const starterFiles = input.starterFiles ?? [];
-  assertValidStarterFiles(starterFiles);
+  assertValidStarterFiles(input.moduleKind, starterFiles);
   if (findAssignmentBySlug(db, ctx.courseId, input.slug) !== undefined) {
     throw new AssignmentWriteError(
       "assignment_slug_exists",
@@ -387,8 +379,12 @@ export function updateAssignment(
   patch: AssignmentPatch,
   options: AssignmentUpdateOptions = {},
 ): AssignmentUpdateResult {
-  if (patch.starterFiles !== undefined) {
-    assertValidStarterFiles(patch.starterFiles);
+  const changesKind = patch.moduleKind !== undefined && patch.moduleKind !== current.kind;
+  if (patch.starterFiles !== undefined || changesKind) {
+    assertValidStarterFiles(
+      patch.moduleKind ?? current.kind,
+      patch.starterFiles ?? readStarterFiles(current),
+    );
   }
   const optional = (value: string | null | undefined, kept: string | null) =>
     value === undefined ? kept : value;

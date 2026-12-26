@@ -198,6 +198,24 @@ describe("grade-helpers: 423 / 403 / 503 / 413 German error formatting", () => {
     expect(res.statusBannerDe).toContain("zu groß");
   });
 
+  it("explains a missing own program (400) and an invalid hidden test (422)", () => {
+    const missing = parseGradeHttpResponse(400, { code: "no_own_program", message: "x" }, "java");
+    expect(missing).toMatchObject({ ok: false, errorCode: "no_own_program", retryable: false });
+    expect(missing.statusBannerDe).toContain("kein eigenes Programm");
+
+    const invalid = parseGradeHttpResponse(
+      422,
+      { code: "hidden_tests_invalid", message: "x" },
+      "java",
+    );
+    expect(invalid).toMatchObject({
+      ok: false,
+      errorCode: "hidden_tests_invalid",
+      retryable: false,
+    });
+    expect(invalid.statusBannerDe).toContain("nicht an deinem Programm");
+  });
+
   it("handles network error (status 0), rate limit (429), and 400 validation_error detail", () => {
     expect(formatGradeErrorBannerDe(0).errorCode).toBe("network_error");
     expect(formatGradeErrorBannerDe(429, "rate_limited").errorCode).toBe("rate_limited");

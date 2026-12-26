@@ -112,6 +112,8 @@ export type GradeErrorCode =
   | "unauthorized"
   | "unsupported_engine"
   | "validation_error"
+  | "no_own_program"
+  | "hidden_tests_invalid"
   | "timeout"
   | "oom"
   | "output_limit"
@@ -291,6 +293,21 @@ export function classifyGradeErrorDe(errorCode: GradeErrorCode): {
         badgeDe: "Nicht verfügbar",
         nextStepDe:
           "Nutze die direkte Vorschau bzw. Ausführung in dieser Werkstatt.",
+      };
+    case "no_own_program":
+      return {
+        category: "policy",
+        retryable: false,
+        badgeDe: "Nichts zu prüfen",
+        nextStepDe:
+          "Lege eine eigene Datei an und schreibe dein Programm dort hinein. Schreibgeschützte Dateien zählen nicht.",
+      };
+    case "hidden_tests_invalid":
+      return {
+        category: "policy",
+        retryable: false,
+        badgeDe: "Test ungültig",
+        nextStepDe: "Sag deiner Lehrkraft Bescheid, damit sie den Test korrigiert.",
       };
     case "validation_error":
     case "invalid_request":
@@ -508,6 +525,21 @@ export function formatGradeErrorBannerDe(
       errorCode: "unsupported_engine",
       statusBannerDe:
         "Dieses Modul unterstützt derzeit keine automatische Server-Prüfung.",
+    };
+  }
+
+  if (normalizedCode === "no_own_program") {
+    return {
+      errorCode: "no_own_program",
+      statusBannerDe: "In diesem Arbeitsbereich gibt es noch kein eigenes Programm.",
+    };
+  }
+
+  if (normalizedCode === "hidden_tests_invalid") {
+    return {
+      errorCode: "hidden_tests_invalid",
+      statusBannerDe:
+        "Der versteckte Test dieser Aufgabe ist ungültig. Das liegt nicht an deinem Programm.",
     };
   }
 

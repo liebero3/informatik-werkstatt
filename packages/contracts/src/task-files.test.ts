@@ -104,6 +104,73 @@ describe("mapTaskFilesToAssignment", () => {
     ]);
   });
 
+  it("withholds every manifest name and paths that lead out of the task", () => {
+    const mapping = mapTaskFilesToAssignment({ files: { starterDir: "." } }, [
+      file("Main.java"),
+      file("oide.json"),
+      file("OIDE.YML"),
+      file("../secret.txt"),
+      file("sub/../../secret.txt"),
+      file("sub\\..\\Other.java"),
+      file("/etc/x"),
+    ]);
+    expect(mapping.starterFiles.map(({ path }) => path)).toEqual(["Main.java"]);
+    expect(mapping.withheld.map(({ path, reason }) => [path, reason])).toEqual([
+      ["oide.json", "manifest"],
+      ["OIDE.YML", "manifest"],
+      ["../secret.txt", "outside"],
+      ["sub/../../secret.txt", "outside"],
+      ["sub\\..\\Other.java", "outside"],
+      ["/etc/x", "outside"],
+    ]);
+  });
+
+  it("ignores directories that lead out of the task and withholds all if that hides a solution", () => {
+    const files = [file("starter/Main.java"), file("tests/ATest.java")];
+    const outsideTier = mapTaskFilesToAssignment(
+      {
+        files: { starterDir: "starter" },
+        testing: { runner: "junit5", tiers: [tier("../tests", true)] },
+      },
+      files,
+    );
+    expect(outsideTier.starterFiles.map(({ path }) => path)).toEqual(["Main.java"]);
+    const outsideSolution = mapTaskFilesToAssignment(
+      { files: { starterDir: "starter", solutionDir: "../task/starter" } },
+      files,
+    );
+    expect(outsideSolution.starterFiles).toEqual([]);
+  });
+
+  it("detects conflicts regardless of upper and lower case, and solutions as well", () => {
+    const mapping = mapTaskFilesToAssignment(
+      {
+        files: { starterDir: "starter", solutionDir: "Starter/Loesung" },
+        testing: { runner: "junit5", tiers: [tier("open", true), tier("secret", false)] },
+      },
+      [
+        file("starter/QueueTest.java"),
+        file("starter/data/a.txt"),
+        file("starter/loesung/Queue.java"),
+        file("open/queuetest.java"),
+        file("open/data"),
+        file("secret/QUEUETEST.java"),
+      ],
+    );
+    expect(mapping.starterFiles.map(({ path, mode }) => [path, mode])).toEqual([
+      ["data", "readonly"],
+      ["QUEUETEST.java", "hidden"],
+    ]);
+    expect(mapping.conflicts.map((c) => [c.keptSource, c.droppedSource])).toEqual([
+      ["open/queuetest.java", "starter/QueueTest.java"],
+      ["open/data", "starter/data/a.txt"],
+      ["secret/QUEUETEST.java", "open/queuetest.java"],
+    ]);
+    expect(mapping.withheld).toEqual([
+      { path: "starter/loesung/Queue.java", reason: "solution" },
+    ]);
+  });
+
   it("lets the stricter mode win for one directory in two tiers and for equal target paths", () => {
     const mapping = mapTaskFilesToAssignment(
       {

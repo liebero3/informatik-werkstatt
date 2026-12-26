@@ -1837,7 +1837,8 @@ function IdeApp() {
       setTaskFileNotice(notice);
     }
     if (!saveEngine.hasPendingOrFailedChanges(wsId)) {
-      setSaveState((state) => (state === "error" ? "saved" : state));
+      // No save is left that could report back.
+      setSaveState((state) => (state === "error" || state === "saving" ? "saved" : state));
     }
   }, [activeWorkspace?.assignmentId, apiFetch, hasActiveExamSession, saveEngine]);
   const refreshTaskFilesLatestRef = useRef(refreshTaskFiles);
@@ -3517,7 +3518,10 @@ function IdeApp() {
       if (activeWorkspace !== null) {
         const targetWsId = activeWorkspace.id;
         const target = workspaceFiles.find((f) => f.path === targetPath);
-        if (target === undefined || workspaceFiles.length <= 1) {
+        if (
+          target === undefined ||
+          !workspaceFiles.some((f) => f.id !== target.id && f.readOnly !== true)
+        ) {
           return;
         }
         await saveEngine.flushAll().catch(() => {});

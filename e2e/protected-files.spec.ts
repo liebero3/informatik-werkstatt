@@ -95,6 +95,7 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await expect(page.getByRole("heading", { level: 1, name: courseTitle })).toBeVisible();
     await page.getByRole("button", { name: "Kurs / Aufgabe anlegen" }).click();
     await page.getByPlaceholder(/^Aufgabentitel/).fill("Doppelt");
+    await page.getByLabel("Modultyp").selectOption("java");
     await page.getByRole("button", { name: "Aufgabe erstellen" }).click();
 
     const editor = page.getByRole("region", { name: "Aufgabe bearbeiten" });
@@ -115,6 +116,13 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     }
     await expect(editor.getByText(/Lernende sehen nur, ob sie den Test bestehen/)).toBeVisible();
     await assertNoHorizontalOverflow(page, "file access in the assignment editor");
+
+    // A test that checks nothing would always count as passed.
+    const hiddenContent = editor.getByLabel("Inhalt der Startdatei 3");
+    await hiddenContent.fill("class GeheimTest {}");
+    await editor.getByRole("button", { name: "Speichern" }).click();
+    await expect(editor.getByText(/„GeheimTest\.java“ prüft nichts/)).toBeVisible();
+    await hiddenContent.fill(HIDDEN);
     await editor.getByRole("button", { name: "Speichern" }).click();
     await expect(editor).toHaveCount(0);
 
@@ -215,6 +223,38 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await expectReadOnly(page, true);
   });
 
+  test("the save status settles when a file is locked before its text was saved", async ({
+    page,
+    request,
+  }) => {
+    const main = { path: "Main.java", content: OWN };
+    const counter = { path: "Zahl.java", content: GIVEN };
+    const { slug, change } = await createAssignment(request, [main, counter]);
+    await openAsStudent(page, slug);
+    await expect(editorText(page)).toContainText("doppelt");
+    await page.getByRole("button", { name: "Weitere Aktionen" }).click();
+    const joined = page.waitForResponse((res) => /\/files\/\d+\/state$/.test(res.url()));
+    await page.getByText("Partnerarbeit starten / beitreten").click();
+    await joined;
+    await expect(page.getByText("Synchron", { exact: true }).first()).toBeVisible();
+
+    const statusBar = page.getByRole("contentinfo", { name: "Statusleiste" });
+
+    // Changes a file that is not open; it is saved a few seconds later.
+    await editorText(page).press("ControlOrMeta+Shift+f");
+    await page.getByRole("button", { name: /^Ganzes Projekt/ }).click();
+    await page.getByLabel("Suchbegriff").fill("wert");
+    await page.getByLabel("Ersetzen durch").fill("inhalt");
+    await page.getByRole("button", { name: /^Alle ersetzen/ }).click();
+    await expect(statusBar.getByText("Speichert…")).toBeVisible();
+    await change([main, { ...counter, mode: "readonly" }]);
+
+    await expect(page.getByRole("status", { name: "Hinweis zu Aufgabendateien" })).toContainText(
+      "Dein Text aus „Zahl.java“ liegt jetzt in „Zahl.java.eigene-fassung.txt“.",
+    );
+    await expect(statusBar.getByText("Gespeichert")).toBeVisible();
+  });
+
   test("text survives when the teacher locks the file while a learner is typing", async ({
     page,
     request,
@@ -240,10 +280,7 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     const saving = page.waitForRequest((req) => req.method() === "PUT");
     await editorText(page).fill("print('mein Text')\n");
     await saving;
-    await change([
-      { path: "main.py", content: "print('fertig')\n", mode: "readonly" },
-      { path: "loesung.py", content: "" },
-    ]);
+    await change([{ path: "main.py", content: "print('fertig')\n", mode: "readonly" }]);
     hold.resolve();
 
     await expect(page.getByRole("status", { name: "Hinweis zu Aufgabendateien" })).toContainText(

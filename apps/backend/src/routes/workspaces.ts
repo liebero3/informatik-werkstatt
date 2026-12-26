@@ -18,6 +18,7 @@ import {
   WorkspaceSnapshotRestoreRequestSchema,
   WorkspaceSnapshotRestoreResponseSchema,
   WorkspaceSummarySchema,
+  pathsCollide,
   type AssignmentStarterFile,
   type AssignmentVisibility,
   type CreateWorkspaceFileRequest,
@@ -47,9 +48,9 @@ import {
 } from "../courses/assignment-access.js";
 import {
   fileModeOf,
+  initialWorkspaceFiles,
   insertWorkspaceFiles,
   isHiddenTestConventionPath,
-  pathsCollide,
   readStarterFiles,
   storedPathOf,
   type AssignmentFilesRow,
@@ -815,6 +816,7 @@ export function registerWorkspaceRoutes(
           400: ApiErrorSchema,
           403: ApiErrorSchema,
           404: ApiErrorSchema,
+          409: ApiErrorSchema,
         },
       },
     },
@@ -844,7 +846,7 @@ export function registerWorkspaceRoutes(
         });
       }
 
-      let protectedFiles: readonly AssignmentStarterFile[] = [];
+      let starterFiles: readonly AssignmentStarterFile[] = [];
       // Enforce multi-tenant school_id, (courseId, assignmentId) consistency & course enrollment.
       if (assignmentId !== null) {
         const assignment = dbManager.read((db) => {
@@ -869,14 +871,18 @@ export function registerWorkspaceRoutes(
           });
         }
         courseId = assignment.course_id;
-        protectedFiles = readStarterFiles(assignment).filter(
-          (file) => fileModeOf(file) !== "editable",
-        );
+        starterFiles = readStarterFiles(assignment);
         if (
           assignment.visibility !== "visible" &&
           isLearnerInCourse(principal, readCourseRole(dbManager, courseId, userId))
         ) {
           return reply.code(403).send(assignmentNotAvailableError(assignment.visibility));
+        }
+        if (assignment.kind !== body.moduleKind) {
+          return reply.code(400).send({
+            code: "assignment_module_mismatch",
+            message: "moduleKind differs from the module of the assignment",
+          });
         }
       }
 
@@ -913,16 +919,32 @@ export function registerWorkspaceRoutes(
       }
 
       const ownFiles = body.files ?? [];
-      if (ownFiles.some((file) => isHiddenTestConventionPath(file.path))) {
-        return reply.code(400).send(RESERVED_FILE_PATH_ERROR);
+      const acceptedPaths: string[] = [];
+      for (const { path } of ownFiles) {
+        const validated = validateWorkspaceFilePath(path);
+        if (!validated.ok) {
+          return reply.code(400).send({ code: "invalid_file_path", message: validated.message });
+        }
+        if (isHiddenTestConventionPath(path)) {
+          return reply.code(400).send(RESERVED_FILE_PATH_ERROR);
+        }
+        if (hasPathHierarchyConflict(path, acceptedPaths)) {
+          return reply.code(409).send({
+            code: "file_path_conflict",
+            message: `File path '${path}' is used twice or is also a folder`,
+          });
+        }
+        acceptedPaths.push(path);
       }
       // Protected files come from the assignment, whatever the client sends under their name.
-      const initialFiles = [
-        ...ownFiles.filter(
-          (file) => !protectedFiles.some((own) => pathsCollide(storedPathOf(own), file.path)),
-        ),
-        ...protectedFiles,
-      ];
+      const protectedFiles = starterFiles.filter((file) => fileModeOf(file) !== "editable");
+      const keptFiles = ownFiles.filter(
+        (file) => !protectedFiles.some((own) => pathsCollide(storedPathOf(own), file.path)),
+      );
+      const initialFiles =
+        protectedFiles.length > 0 && keptFiles.length === 0
+          ? initialWorkspaceFiles(body.moduleKind, starterFiles)
+          : [...keptFiles, ...protectedFiles];
       const anyOptOut = ownFiles.some((file) => checkBeamerOptOut(file.content)) ? 1 : 0;
 
       const wsId = dbManager.writeTx((db) => {
@@ -2462,15 +2484,17 @@ export function registerWorkspaceRoutes(
           return { kind: "locked" };
         }
 
+        // Files of the assignment do not count: learners need one of their own to work in.
         const countRow = db
           .prepare(
-            `SELECT COUNT(*) AS cnt
+            `SELECT COUNT(*) AS cnt,
+                    SUM(is_locked = 0 AND is_hidden_test = 0 AND id <> ?) AS other_own
                FROM workspace_files
               WHERE workspace_id = ? AND is_folder = 0
                 ${allowHidden ? "" : "AND is_hidden_test = 0"}`,
           )
-          .get(wsId) as { cnt: number };
-        if (countRow.cnt <= 1) {
+          .get(fileId, wsId) as { cnt: number; other_own: number };
+        if (countRow.other_own < 1) {
           return { kind: "last_file" };
         }
 
@@ -3385,7 +3409,7 @@ export function registerWorkspaceRoutes(
           candidateEntries.push(entry);
         }
 
-        if (preservedVisibleCount + candidateEntries.length < 1) {
+        if (candidateEntries.length < 1) {
           return { kind: "empty_restore" };
         }
         if (preservedVisibleCount + candidateEntries.length > MAX_WORKSPACE_FILES) {
@@ -3524,7 +3548,7 @@ export function registerWorkspaceRoutes(
         return reply.code(400).send({
           code: "empty_restore",
           message:
-            "Cannot restore a snapshot that leaves the workspace without visible files",
+            "Cannot restore a snapshot that leaves the workspace without files of its own",
         });
       }
       if (txResult.kind === "max_files") {

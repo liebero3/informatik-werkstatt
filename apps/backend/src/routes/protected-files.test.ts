@@ -155,10 +155,22 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
         }>,
     );
 
+  /** As if stored by an earlier version. */
+  const storeWithoutChecks = (id: string, starterFiles: readonly AssignmentStarterFile[]) => {
+    backend.dbManager.writeTx((db) => {
+      db.prepare("UPDATE assignments SET config_json = ? WHERE id = ?").run(
+        JSON.stringify({ starterFiles }),
+        Number(id),
+      );
+    });
+  };
+
   const hiddenRows = (wsId: string) => rows(wsId).filter((row) => row.is_hidden_test === 1);
 
   const grade = async (account: Account, wsId: string, payload: Record<string, unknown> = {}) => {
-    const res = await call(account, "POST", `/workspaces/${wsId}/grade`, payload);
+    // The longest limit: the test machine may be busy.
+    const body = { timeoutMs: 5_000, ...payload };
+    const res = await call(account, "POST", `/workspaces/${wsId}/grade`, body);
     expect(res.statusCode, res.body).toBe(200);
     return res.json() as {
       passed: boolean;
@@ -258,9 +270,74 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       expect(await attempt([QUEUE_TEST, { path: "QueueTest.java/x.txt", content: "" }])).toBe(400);
       expect(await attempt([{ path: "hidden_tests/A.java", content: "" }])).toBe(400);
       expect(await attempt([{ path: "spec.json", content: "{ kaputt", mode: "hidden" }])).toBe(400);
-      expect(await attempt([{ path: "hidden_tests/A.java", content: "", mode: "hidden" }])).toBe(
-        201,
+      expect(await attempt([{ ...HIDDEN_TEST, path: "hidden_tests/A.java" }])).toBe(201);
+    });
+
+    it.each<[string, string, string, string]>([
+      ["java", "Leer.java", "", "@Test"],
+      ["java", "Leer.java", "class Leer { /* @Test */ void a() {} }", "@Test"],
+      ["java", "test.json", '{"expectedStdout": "x"}', ".java"],
+      ["python", "test_x.py", "assert False", ".json"],
+      ["python", "x.json", "{}", "expectedStdout"],
+      ["python", "x.json", '{"expectedStdOut": "x"}', "expectedStdOut"],
+      ["python", "x.json", '{"expectedStdout": 5}', "expectedStdout"],
+      ["python", "x.json", '{"stdoutContains": []}', "stdoutContains"],
+      ["python", "x.json", '{"hiddenAssertions": [{"stdout": "x"}]}', "hiddenAssertions"],
+      ["python", "x.json", '{"turtleAssertions": {"segments": 4}}', "turtleAssertions"],
+      ["blocks", "x.json", "{}", "expectedStdout"],
+      ["blocks", "x.json", '{"gridGoalRequired": false}', "expectedStdout"],
+      ["automata", "x.json", '{"wordTests": [{"word": "a", "expected": "ja"}]}', "wordTests"],
+      ["automata", "x.json", '{"referenceDoc": {"kind": "dfa"}}', "referenceDoc"],
+      ["sql", "loesung.sql", "SELECT 1;", ".json"],
+      ["sql", "x.json", '{"referenceSql": "SELECT 1;"}', "seedSql"],
+      ["sql", "x.json", '{"seedSql": "CREATE TABLE t (a);"}', "referenceSql"],
+    ])("refuses a hidden %s test in %s that checks nothing: %s", async (kind, name, content, hint) => {
+      const res = await call(teacher, "POST", `/courses/${courseId}/assignments`, {
+        slug: "q1-lds/wirkungslos",
+        title: "Wirkungslos",
+        moduleKind: kind,
+        starterFiles: [{ path: name, content, mode: "hidden" }],
+      });
+      expect(res.statusCode).toBe(400);
+      const { code, message } = res.json() as { code: string; message: string };
+      expect(code).toBe("invalid_starter_files");
+      expect(message).toContain(name);
+      expect(message).toContain(hint);
+    });
+
+    it("checks hidden tests again when the module changes, but not for other edits", async () => {
+      const id = await create([QUEUE, HIDDEN_TEST]);
+      const res = await patch(id, { moduleKind: "python" });
+      expect(res.statusCode).toBe(400);
+      expect(res.json()).toMatchObject({ code: "invalid_starter_files" });
+      storeWithoutChecks(id, [QUEUE, { ...HIDDEN_TEST, content: "" }]);
+      expect((await patch(id, { title: "Nur der Titel" })).statusCode).toBe(200);
+    });
+
+    it("spreads the settings of a hidden test over several files", async () => {
+      const hidden = (name: string, spec: unknown) => ({
+        path: name,
+        content: JSON.stringify(spec),
+        mode: "hidden" as const,
+      });
+      const id = await create(
+        [hidden("a.json", { referenceSql: "SELECT 1 AS n;" }), hidden("b.json", { seedSql: "" })],
+        { moduleKind: "sql" },
       );
+      expect((await read(id)).starterFiles).toHaveLength(2);
+    });
+
+    it("hides the folders of a hidden test as well", async () => {
+      const id = await create([QUEUE, { ...HIDDEN_TEST, path: "geheim/hidden_tests/A.java" }]);
+      const ws = await open(student, id);
+      expect(hiddenRows(ws.id).map((row) => row.path)).toEqual([
+        ".hidden-tests/geheim/hidden_tests/A.java",
+      ]);
+      const res = await call(student, "POST", `/workspaces/${ws.id}/files`, {
+        path: "geheim",
+        content: "",
+      });
+      expect(res.statusCode).toBe(201);
     });
   });
 
@@ -359,6 +436,41 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
         ["Queue.java", undefined],
         ["QueueTest.java", true],
       ]);
+    });
+
+    it("cannot be sidestepped with unusual names when a workspace is created directly", async () => {
+      const attempt = async (...paths: string[]) => {
+        const res = await call(student, "POST", "/workspaces", {
+          title: "Umweg",
+          moduleKind: "java",
+          assignmentId: ws.assignmentId,
+          files: paths.map((name) => ({ path: name, content: "class QueueTest {}" })),
+        });
+        return [res.statusCode, (res.json() as { code?: string }).code];
+      };
+      for (const name of [
+        "./QueueTest.java",
+        "QueueTest.java ",
+        "x/../QueueTest.java",
+        "/QueueTest.java",
+        "hidden_tests\\Secret.java",
+        "hidden_tests/Secret.java",
+      ]) {
+        expect(await attempt(name), name).toEqual([400, "invalid_file_path"]);
+      }
+      expect(await attempt("A.java", "A.java")).toEqual([409, "file_path_conflict"]);
+      expect(await attempt("A", "A/B.java")).toEqual([409, "file_path_conflict"]);
+    });
+
+    it("do not replace the learner's own program, so the last own file stays", async () => {
+      const own = fileOf(ws, "Queue.java");
+      const deleted = await call(student, "DELETE", `/workspaces/${ws.id}/files/${own.id}`);
+      expect(deleted.statusCode).toBe(400);
+      expect(deleted.json()).toMatchObject({ code: "cannot_delete_last_file" });
+      await call(student, "POST", `/workspaces/${ws.id}/files`, { path: "B.java", content: "" });
+      expect(
+        (await call(student, "DELETE", `/workspaces/${ws.id}/files/${own.id}`)).statusCode,
+      ).toBe(200);
     });
   });
 
@@ -619,6 +731,99 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       },
     );
 
+    it.each([
+      ["java", "Loesung.java", "class Loesung { @Test void ok() {} }"],
+      ["python", "loesung.py", "print('Seeadler')"],
+      ["sql", "loesung.sql", "SELECT 1 AS n;"],
+      ["automata", "loesung.json", automaton(true)],
+      ["blocks", "loesung.blocks.json", blocks("Seeadler")],
+    ])("never grades a read-only %s file in place of missing own work", async (kind, name, text) => {
+      const given = { path: name, content: text, mode: "readonly" as const };
+      const id = await create([{ path: "eigenes.txt", content: "" }, given], { moduleKind: kind });
+
+      const direct = await call(student, "POST", "/workspaces", {
+        title: "Direkt",
+        moduleKind: kind,
+        assignmentId: id,
+        files: [],
+      });
+      expect(direct.statusCode).toBe(201);
+      const created = direct.json() as WorkspaceDetail;
+      expect(created.files.map((f) => f.path)).toEqual(["eigenes.txt", name]);
+
+      const opened = await open(student, id);
+      const own = fileOf(opened, "eigenes.txt");
+      const deleted = await call(student, "DELETE", `/workspaces/${opened.id}/files/${own.id}`);
+      expect(deleted.json()).toMatchObject({ code: "cannot_delete_last_file" });
+
+      // Workspaces that already lost their last own file.
+      backend.dbManager.writeTx((db) => {
+        db.prepare("DELETE FROM workspace_files WHERE workspace_id = ? AND is_locked = 0").run(
+          Number(opened.id),
+        );
+      });
+      for (const payload of [{}, { entryFile: name }]) {
+        const res = await call(student, "POST", `/workspaces/${opened.id}/grade`, payload);
+        expect(res.statusCode, res.body).toBe(400);
+        expect(res.json()).toMatchObject({ code: "no_own_program" });
+      }
+    });
+
+    it("grades with the module of the assignment only", async () => {
+      const id = await create([QUEUE, HIDDEN_TEST]);
+      const res = await call(student, "POST", "/workspaces", {
+        title: "Anderes Modul",
+        moduleKind: "python",
+        assignmentId: id,
+        files: [{ path: "main.py", content: "print(1)" }],
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.json()).toMatchObject({ code: "assignment_module_mismatch" });
+    });
+
+    it.each<[string, string, AssignmentStarterFile, string]>([
+      ["java", "Queue.java", { path: "Zebrafink.java", content: "class Zebrafink {}" }, QUEUE.content],
+      [
+        "java",
+        "Queue.java",
+        { path: "Zebrafink.java", content: "interface Zebrafink { @Test void a(); }" },
+        QUEUE.content,
+      ],
+      ["java", "Queue.java", { path: "zebrafink.json", content: "{}" }, QUEUE.content],
+      ["python", "main.py", { path: "zebrafink.py", content: "assert False" }, "print(1)"],
+      ["python", "main.py", { path: "x.json", content: "{ kaputt" }, "print(1)"],
+      ["python", "main.py", { path: "x.json", content: '{"zebrafink": 1}' }, "print(1)"],
+      ["python", "main.py", { path: "x.json", content: '{"hiddenAssertions": [{}]}' }, "print(1)"],
+      ["sql", "query.sql", { path: "zebrafink.sql", content: "SELECT 2;" }, "SELECT 1;"],
+      ["sql", "query.sql", { path: "x.json", content: '{"referenceSql": "SELECT 2;"}' }, "SELECT 1;"],
+      ["blocks", "p.blocks.json", { path: "x.json", content: "{}" }, blocks("x")],
+      ["automata", "a.json", { path: "x.json", content: "{}" }, automaton(true)],
+    ])("reports a stored hidden %s test that checks nothing as invalid (%s, %o)", async (kind, name, hidden, own) => {
+      const id = await create([{ path: name, content: own }], { moduleKind: kind });
+      storeWithoutChecks(id, [
+        { path: name, content: own },
+        { ...hidden, mode: "hidden" },
+      ]);
+      const ws = await open(student, id);
+      const res = await call(student, "POST", `/workspaces/${ws.id}/grade`, { timeoutMs: 5_000 });
+      expect(res.statusCode, res.body).toBe(422);
+      expect(res.json()).toMatchObject({ code: "hidden_tests_invalid" });
+      expect(HIDDEN_MARKERS.filter((m) => res.body.toLowerCase().includes(m))).toEqual([]);
+    });
+
+    it("understands stdoutContains in a hidden Python test", async () => {
+      const id = await create(
+        [
+          { path: "main.py", content: "print('Seeadler')" },
+          { path: "x.json", content: '{"stdoutContains": ["See", "Uhu"]}', mode: "hidden" },
+        ],
+        { moduleKind: "python" },
+      );
+      const result = await grade(student, (await open(student, id)).id);
+      expect(result.tests.filter((t) => t.hidden).map((t) => t.passed)).toEqual([true, false]);
+      expect(result.passed).toBe(false);
+    });
+
     it("uses the maze of the hidden test, not the one in the learner's program", async () => {
       const maze = (goalCol: number) => ({
         schema: "oide.gridworld.v1",
@@ -685,7 +890,7 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
         { ...QUEUE, content: "class Queue { /* neue Vorlage */ }" },
         { ...QUEUE_TEST, content: "class QueueTest { /* korrigiert */ }" },
         { path: "Knoten.java", content: "class Knoten {}", mode: "readonly" },
-        { path: "Weiterer.java", content: "class Weiterer {}", mode: "hidden" },
+        { path: "Weiterer.java", content: "class Weiterer { @Test void t() {} }", mode: "hidden" },
         { path: "Extra.java", content: "class Extra {}" },
       ]);
 
@@ -699,7 +904,9 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       expect(fileOf(after, "QueueTest.java").id).toBe(fileOf(before, "QueueTest.java").id);
       expect(fileOf(after, "QueueTest.java").version).toBe(2);
       expect(after.updatedAt).toBe(saved.updatedAt);
-      expect(hiddenRows(after.id).map((row) => row.content_text)).toEqual(["class Weiterer {}"]);
+      expect(hiddenRows(after.id).map((row) => row.content_text)).toEqual([
+        "class Weiterer { @Test void t() {} }",
+      ]);
     });
 
     it("keeps a learner's own file when its name becomes protected", async () => {
@@ -728,6 +935,34 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       });
       expect(late.statusCode).toBe(200);
       expect(contents(await open(student, id))["QueueTest.java"]).toBe(QUEUE_TEST.content);
+    });
+
+    it("also moves an own file aside that differs only in upper and lower case", async () => {
+      const helper = { path: "Helper.java", content: "class Helper {}" };
+      const id = await create([QUEUE, helper]);
+      const ws = await open(student, id);
+      const created = await call(student, "POST", `/workspaces/${ws.id}/files`, {
+        path: "helper.java",
+        content: "class Helper { int meins; }",
+      });
+      expect(created.statusCode).toBe(201);
+      await change(id, [QUEUE, { ...helper, mode: "readonly" }]);
+      expect(contents(await open(student, id))).toEqual({
+        "Queue.java": QUEUE.content,
+        "Helper.java": "class Helper {}",
+        "helper.java.eigene-fassung.txt": "class Helper { int meins; }",
+      });
+    });
+
+    it("gives learners an editable file when their only one became read-only", async () => {
+      const id = await create([QUEUE]);
+      const ws = await open(student, id);
+      await change(id, [{ ...QUEUE, mode: "readonly" }, { path: "Main.java", content: "class Main {}" }]);
+      expect(contents(await open(student, id))).toEqual({
+        "Queue.java": QUEUE.content,
+        "Main.java": "class Main {}",
+      });
+      expect(rows(ws.id).filter((row) => row.is_locked === 0)).toHaveLength(1);
     });
 
     it("moves files through all modes", async () => {
@@ -763,7 +998,7 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       expect((await save(worked, unlocked, "Knoten.java", own)).statusCode).toBe(200);
 
       // editable -> hidden: an untouched copy disappears, own work stays readable
-      await withMode("hidden", "class Knoten { Knoten next; }");
+      await withMode("hidden", "class Knoten { @Test void t() {} }");
       expect(Object.keys(contents(await open(untouched, id)))).toEqual(["Queue.java"]);
       expect(contents(await open(worked, id))).toEqual({
         "Queue.java": QUEUE.content,
@@ -816,10 +1051,12 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       const id = await create([QUEUE, HIDDEN_TEST]);
       const before = await open(student, id);
       const publish = vi.spyOn(backend.broker, "publish");
-      await change(id, [QUEUE, { ...HIDDEN_TEST, content: "class Zebrafink {}" }]);
+      await change(id, [QUEUE, { ...HIDDEN_TEST, content: "class Zebrafink { @Test void t() {} }" }]);
       expect(publish).not.toHaveBeenCalled();
       expect(await open(student, id)).toEqual(before);
-      expect(hiddenRows(before.id)[0]!.content_text).toBe("class Zebrafink {}");
+      expect(hiddenRows(before.id)[0]!.content_text).toBe(
+        "class Zebrafink { @Test void t() {} }",
+      );
     });
 
     it("keeps snapshots, and restoring one does not bring back old protected files", async () => {
@@ -837,6 +1074,28 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       expect((await call(student, "POST", `${url}/restore`, {})).statusCode).toBe(200);
       expect((await call(teacher, "POST", `${url}/restore`, {})).statusCode).toBe(200);
       expect(contents(await open(student, id))["QueueTest.java"]).toBe("class QueueTest { }");
+    });
+
+    it("does not restore a snapshot that leaves learners without a file of their own", async () => {
+      const id = await create([QUEUE, QUEUE_TEST]);
+      const ws = await open(student, id);
+      await change(id, [
+        { ...QUEUE, mode: "readonly" },
+        QUEUE_TEST,
+        { path: "Main.java", content: "class Main {}" },
+      ]);
+      const { snapshots } = (
+        await call(student, "GET", `/workspaces/${ws.id}/snapshots`)
+      ).json() as { snapshots: Array<{ id: string }> };
+      const restored = await call(
+        student,
+        "POST",
+        `/workspaces/${ws.id}/snapshots/${snapshots.at(-1)!.id}/restore`,
+        {},
+      );
+      expect(restored.statusCode).toBe(400);
+      expect(restored.json()).toMatchObject({ code: "empty_restore" });
+      expect(contents(await open(student, id))["Main.java"]).toBe("class Main {}");
     });
 
     it("does not touch submitted work and grades it with its own tests", async () => {
@@ -920,7 +1179,7 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       await change(id, [
         QUEUE,
         { ...QUEUE_TEST, content: "class QueueTest { }" },
-        { ...HIDDEN_TEST, content: "class Zebrafink { }" },
+        { ...HIDDEN_TEST, content: "class Zebrafink { @Test void t() {} }" },
         { path: "Neu.java", content: "class Neu {}", mode: "readonly" },
       ]);
       expect(performance.now() - started).toBeLessThan(5_000);
@@ -929,7 +1188,7 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
           db
             .prepare(
               `SELECT COUNT(*) AS n FROM workspace_files
-                WHERE content_text IN ('class QueueTest { }', 'class Zebrafink { }', 'class Neu {}')`,
+                WHERE content_text IN ('class QueueTest { }', 'class Zebrafink { @Test void t() {} }', 'class Neu {}')`,
             )
             .get() as { n: number },
       );

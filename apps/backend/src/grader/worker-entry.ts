@@ -330,6 +330,20 @@ function gradeJava(request: JavaGradeRequest, startedAt: number): UnifiedGradeRe
       ...options,
       testFileUris: new Set(hiddenFiles.map((f) => f.uri)),
     });
+    if (hiddenReport.compiled && hiddenReport.cases.length === 0) {
+      return {
+        ok: false,
+        engine: "java",
+        passed: false,
+        summary: "Ungültiger versteckter Test.",
+        totalTests: 0,
+        passedTests: 0,
+        failedTests: 0,
+        tests: [],
+        errorCode: "hidden_tests_invalid",
+        durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+      };
+    }
     if (hiddenReport.compiled) {
       for (const tc of hiddenReport.cases) {
         rawTests.push({
@@ -469,7 +483,7 @@ function gradePython(request: PythonGradeRequest, startedAt: number): UnifiedGra
         rawTests.push({
           name: "Versteckter Test",
           hidden: true,
-          passed: sub.every((s) => s.passed),
+          passed: sub.length > 0 && sub.every((s) => s.passed),
         });
       }
     }
