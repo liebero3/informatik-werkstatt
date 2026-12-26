@@ -382,8 +382,9 @@ const READERS: {
   readonly [K in JsonTestEngine]: (all: ValuesOf) => HiddenTestsByEngine[K] | undefined;
 } = { python: readPython, blocks: readBlocks, automata: readAutomata, sql: readSql };
 
+/** The closing sign is optional: searching for a missing one again and again takes minutes. */
 const JAVA_TEXT_AND_COMMENTS =
-  /"""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\/\/.*|\/\*[\s\S]*?\*\//g;
+  /"""[\s\S]*?(?:"""|$)|"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?|\/\/.*|\/\*[\s\S]*?(?:\*\/|$)/g;
 
 function hasJUnitTest({ content }: HiddenTestFile): boolean {
   return /@\s*(?:[\w.]+\.)?Test\b/.test(content.replace(JAVA_TEXT_AND_COMMENTS, " "));

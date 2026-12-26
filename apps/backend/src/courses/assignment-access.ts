@@ -21,6 +21,43 @@ export function readCourseRole(
   });
 }
 
+/** Who asks: a signed-in user or the owner of an agent key. */
+export type CourseActor = Pick<Principal, "userId" | "schoolId" | "schoolRole">;
+
+export function isSystemAdmin(principal: CourseActor): boolean {
+  return principal.schoolRole === "system_admin";
+}
+
+export function isSchoolAdminInSchool(principal: CourseActor, schoolId: number): boolean {
+  return (
+    principal.schoolRole === "school_admin" &&
+    Number.parseInt(principal.schoolId, 10) === schoolId
+  );
+}
+
+/** Course roles that may edit a course; teachers from an LTI launch have nothing else. */
+export function isCourseStaffRole(role: string | undefined): boolean {
+  return role === "teacher" || role === "co_teacher" || role === "substitute";
+}
+
+export function canManageCourse(
+  dbManager: DatabaseManager,
+  principal: CourseActor,
+  courseId: number,
+  courseSchoolId: number,
+): boolean {
+  if (isSystemAdmin(principal)) {
+    return true;
+  }
+  if (courseSchoolId !== Number.parseInt(principal.schoolId, 10)) {
+    return false;
+  }
+  return (
+    principal.schoolRole === "school_admin" ||
+    isCourseStaffRole(readCourseRole(dbManager, courseId, Number.parseInt(principal.userId, 10)))
+  );
+}
+
 /** Only learners are bound to `assignments.visibility`; administrators and course staff are not. */
 export function isLearnerInCourse(
   principal: Principal,

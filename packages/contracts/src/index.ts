@@ -10,6 +10,7 @@ export * from "./runtime-ports.js";
 export * from "./oide-yaml.js";
 export * from "./task-files.js";
 export * from "./starter-files.js";
+export * from "./course-sync.js";
 export * from "./native-bridge.js";
 export * from "./embed-protocol.js";
 export * from "./agent.js";

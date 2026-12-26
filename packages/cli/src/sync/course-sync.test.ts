@@ -1,7 +1,8 @@
 import {
-  existsSync,
+  appendFileSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -9,14 +10,20 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import {
+  MAX_COURSE_SYNC_TASK_FILES,
+  type CourseSyncRequest,
+  type CourseSyncResponse,
+} from "@oide/contracts";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { runCli } from "../bin.js";
 import {
   MAX_SYNC_FILES,
   MAX_SYNC_FILE_BYTES,
-  executeCoursePull,
   executeCourseSync,
   planCourseSync,
 } from "./course-sync.js";
+import { formatSyncReport } from "./report.js";
 import type { FetchLike } from "../mcp/stdio-server.js";
 
 const tempDirs: string[] = [];
@@ -132,7 +139,52 @@ function createValidCourseFixture(): string {
   return root;
 }
 
-describe("@oide/cli Course-as-Code sync & pull", () => {
+const TASK_1 = path.join("blocks", "01-queue", "t1-einstieg");
+const TASK_2 = path.join("blocks", "01-queue", "t2-zaehlen");
+
+function put(root: string, relPath: string, content: string | Buffer): void {
+  const full = path.join(root, relPath);
+  mkdirSync(path.dirname(full), { recursive: true });
+  writeFileSync(full, content);
+}
+
+/** Adds lines to the manifest of a task. */
+function extendManifest(root: string, taskDir: string, lines: readonly string[]): void {
+  appendFileSync(path.join(root, taskDir, "oide.yaml"), `${lines.join("\n")}\n`);
+}
+
+function answer(status: number, body: unknown): Awaited<ReturnType<FetchLike>> {
+  return {
+    ok: status < 300,
+    status,
+    json: async () => body,
+    text: async () => JSON.stringify(body),
+  };
+}
+
+const unchangedTask = (slug: string): CourseSyncResponse["tasks"][number] => ({
+  slug,
+  title: slug,
+  action: "unchanged",
+  changes: [],
+  overwritten: [],
+  visibility: "visible",
+});
+
+const remoteResult = (extra: Partial<CourseSyncResponse> = {}): CourseSyncResponse => ({
+  courseSlug: "2026-27/q1-inf-gk1",
+  courseTitle: "Q1 Informatik GK1",
+  dryRun: false,
+  course: "unchanged",
+  orderChanged: false,
+  tasks: [],
+  missing: [],
+  ...extra,
+});
+
+const REMOTE = { apiUrl: "https://ide.example.school", agentToken: "oidea2_validToken123456" };
+
+describe("@oide/cli Course-as-Code sync", () => {
   it("plans deterministic SHA-256 hashes for a valid course with 2 tasks", () => {
     const courseDir = createValidCourseFixture();
     const res1 = planCourseSync(courseDir);
@@ -206,12 +258,7 @@ describe("@oide/cli Course-as-Code sync & pull", () => {
       fetchCalls += 1;
       capturedUrl = url;
       capturedAuth = init?.headers?.["Authorization"];
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({ ok: true }),
-        text: async () => '{"ok":true}',
-      };
+      return answer(200, remoteResult({ tasks: [unchangedTask("q1-lds/b1-einstieg"), unchangedTask("q1-lds/b1-zaehlen")] }));
     };
 
     const dryRes = await executeCourseSync(
@@ -263,132 +310,6 @@ describe("@oide/cli Course-as-Code sync & pull", () => {
     expect(failedRes.errorMessage).toContain("[REDACTED]");
   });
 
-  it("writes valid files on executeCoursePull and atomically rejects hostile ../evil.txt responses", async () => {
-    const outDir = makeTempDir("oide-pull-out-");
-    const goodFetch: FetchLike = async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        courseSlug: "2026-27/q1-inf-gk1",
-        files: [
-          { path: "oide-course.yaml", content: "apiVersion: oide.dev/v1\n" },
-          {
-            path: "blocks/01/starter/Main.java",
-            contentBase64: Buffer.from("class Main {}\n", "utf8").toString("base64"),
-          },
-        ],
-      }),
-      text: async () => "",
-    });
-
-    const pullOk = await executeCoursePull(
-      {
-        courseSlug: "2026-27/q1-inf-gk1",
-        outDir,
-        apiUrl: "https://ide.example.school",
-        agentToken: "oidea2_pullToken123456",
-      },
-      goodFetch,
-    );
-    expect(pullOk.ok).toBe(true);
-    expect(pullOk.writtenFiles).toEqual([
-      "oide-course.yaml",
-      "blocks/01/starter/Main.java",
-    ]);
-    expect(readFileSync(path.join(outDir, "blocks/01/starter/Main.java"), "utf8")).toBe(
-      "class Main {}\n",
-    );
-
-    // Hostile API response with ../evil.txt MUST be rejected BEFORE writing anything
-    const hostileOut = makeTempDir("oide-pull-hostile-");
-    const hostileFetch: FetchLike = async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        courseSlug: "2026-27/q1-inf-gk1",
-        files: [
-          { path: "safe.txt", content: "should not be written" },
-          { path: "../evil.txt", content: "pwned" },
-        ],
-      }),
-      text: async () => "",
-    });
-
-    const pullFail = await executeCoursePull(
-      {
-        courseSlug: "2026-27/q1-inf-gk1",
-        outDir: hostileOut,
-        apiUrl: "https://ide.example.school",
-        agentToken: "oidea2_pullToken123456",
-      },
-      hostileFetch,
-    );
-    expect(pullFail.ok).toBe(false);
-    expect(pullFail.errorCode).toBe("PATH_TRAVERSAL_FORBIDDEN");
-    expect(pullFail.writtenFiles).toEqual([]);
-    expect(existsSync(path.join(hostileOut, "safe.txt"))).toBe(false);
-    expect(existsSync(path.resolve(hostileOut, "../evil.txt"))).toBe(false);
-  });
-
-  it("rejects pre-existing dangling symlinks inside --out without creating outside target files, and rejects duplicate paths", async () => {
-    const outDir = makeTempDir("oide-pull-dangling-");
-    const outsideDir = makeTempDir("oide-pull-outside-");
-    const outsideTarget = path.join(outsideDir, "escaped-create.txt");
-
-    // Pre-existing DANGLING symlink inside outDir pointing to non-existent outsideTarget
-    symlinkSync(outsideTarget, path.join(outDir, "pwn.txt"));
-
-    const danglingFetch: FetchLike = async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        courseSlug: "2026-27/q1-inf-gk1",
-        files: [{ path: "pwn.txt", content: "escaped!" }],
-      }),
-      text: async () => "",
-    });
-
-    const danglingRes = await executeCoursePull(
-      {
-        courseSlug: "2026-27/q1-inf-gk1",
-        outDir,
-        apiUrl: "https://ide.example.school",
-        agentToken: "oidea2_pullToken123456",
-      },
-      danglingFetch,
-    );
-    expect(danglingRes.ok).toBe(false);
-    expect(danglingRes.errorCode).toBe("PATH_TRAVERSAL_FORBIDDEN");
-    expect(existsSync(outsideTarget)).toBe(false);
-
-    // Duplicate normalized destination paths must be rejected atomically
-    const dupOut = makeTempDir("oide-pull-dup-");
-    const dupFetch: FetchLike = async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        courseSlug: "2026-27/q1-inf-gk1",
-        files: [
-          { path: "starter/Main.java", content: "v1" },
-          { path: "starter\\Main.java", content: "v2" },
-        ],
-      }),
-      text: async () => "",
-    });
-    const dupRes = await executeCoursePull(
-      {
-        courseSlug: "2026-27/q1-inf-gk1",
-        outDir: dupOut,
-        apiUrl: "https://ide.example.school",
-        agentToken: "oidea2_pullToken123456",
-      },
-      dupFetch,
-    );
-    expect(dupRes.ok).toBe(false);
-    expect(dupRes.errorCode).toBe("DUPLICATE_PULL_PATH");
-    expect(existsSync(path.join(dupOut, "starter/Main.java"))).toBe(false);
-  });
-
   it("enforces strict --api URL validation and redacts tokens BEFORE slicing at 200 chars", async () => {
     const courseDir = createValidCourseFixture();
     let fetchCalls = 0;
@@ -414,18 +335,6 @@ describe("@oide/cli Course-as-Code sync & pull", () => {
       );
       expect(syncBad.ok).toBe(false);
       expect(syncBad.errorCode).toBe("INVALID_API_URL");
-
-      const pullBad = await executeCoursePull(
-        {
-          courseSlug: "2026-27/q1-inf-gk1",
-          outDir: makeTempDir("oide-bad-url-"),
-          apiUrl: badUrl,
-          agentToken: "oidea2_validToken123456",
-        },
-        neverCalledFetch,
-      );
-      expect(pullBad.ok).toBe(false);
-      expect(pullBad.errorCode).toBe("INVALID_API_URL");
     }
     expect(fetchCalls).toBe(0);
 
@@ -453,7 +362,7 @@ describe("@oide/cli Course-as-Code sync & pull", () => {
     expect(syncErr.errorMessage).toContain("[REDACTED]");
   });
 
-  it("enforces file-count and single-file-byte limits in both planCourseSync and executeCoursePull", async () => {
+  it("enforces file-count and single-file-byte limits", async () => {
     // 1. Oversized single file in planCourseSync
     const bigCourse = createValidCourseFixture();
     writeFileSync(
@@ -466,57 +375,20 @@ describe("@oide/cli Course-as-Code sync & pull", () => {
       bigPlan.diagnostics.some((d) => d.code === "FILE_SIZE_LIMIT_EXCEEDED"),
     ).toBe(true);
 
-    // 2. Oversized file count in executeCoursePull
-    const tooManyFilesFetch: FetchLike = async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        courseSlug: "2026-27/q1-inf-gk1",
-        files: Array.from({ length: MAX_SYNC_FILES + 1 }, (_, i) => ({
-          path: `f_${i}.txt`,
-          content: "ok",
-        })),
-      }),
-      text: async () => "",
-    });
-    const pullCountFail = await executeCoursePull(
-      {
-        courseSlug: "2026-27/q1-inf-gk1",
-        outDir: makeTempDir("oide-pull-many-"),
-        apiUrl: "https://ide.example.school",
-        agentToken: "oidea2_pullToken123456",
-      },
-      tooManyFilesFetch,
-    );
-    expect(pullCountFail.ok).toBe(false);
-    expect(pullCountFail.errorCode).toBe("FILE_COUNT_LIMIT_EXCEEDED");
-
-    // 3. Oversized single file in executeCoursePull
-    const bigPullFetch: FetchLike = async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        courseSlug: "2026-27/q1-inf-gk1",
-        files: [
-          {
-            path: "big.txt",
-            content: "A".repeat(MAX_SYNC_FILE_BYTES + 10),
-          },
-        ],
-      }),
-      text: async () => "",
-    });
-    const pullBigFail = await executeCoursePull(
-      {
-        courseSlug: "2026-27/q1-inf-gk1",
-        outDir: makeTempDir("oide-pull-big-"),
-        apiUrl: "https://ide.example.school",
-        agentToken: "oidea2_pullToken123456",
-      },
-      bigPullFetch,
-    );
-    expect(pullBigFail.ok).toBe(false);
-    expect(pullBigFail.errorCode).toBe("FILE_SIZE_LIMIT_EXCEEDED");
+    // 2. Too many files for one assignment, and too many files in the directory
+    for (const [count, expected] of [
+      [MAX_COURSE_SYNC_TASK_FILES + 1, `höchstens ${MAX_COURSE_SYNC_TASK_FILES} Dateien`],
+      [MAX_SYNC_FILES + 1, `mehr als ${MAX_SYNC_FILES} Dateien`],
+    ] as const) {
+      const crowded = createValidCourseFixture();
+      for (let i = 0; i < count; i += 1) {
+        writeFileSync(path.join(crowded, TASK_1, "starter", `F${i}.java`), "");
+      }
+      const plan = planCourseSync(crowded);
+      expect(plan.ok).toBe(false);
+      expect(plan.diagnostics.map((d) => d.code)).toContain("FILE_COUNT_LIMIT_EXCEEDED");
+      expect(plan.diagnostics.map((d) => d.message).join("\n")).toContain(expected);
+    }
   });
 
   it("rejects escaping oide-course.yaml manifest symlinks and internal directory symlink cycles", () => {
@@ -544,5 +416,233 @@ describe("@oide/cli Course-as-Code sync & pull", () => {
     expect(
       cycleRes.diagnostics.some((d) => d.code === "SYMLINK_CYCLE_DETECTED"),
     ).toBe(true);
+  });
+
+  it("neither reads nor sends what learners must not get, and says so", async () => {
+    const course = createValidCourseFixture();
+    // Everything lies inside the starter directory, and the forbidden files are not even text.
+    writeFileSync(
+      path.join(course, TASK_1, "oide.yaml"),
+      [
+        "apiVersion: oide.dev/v1",
+        "kind: Task",
+        "slug: q1-lds/b1-einstieg",
+        'title: "Einstieg Queue"',
+        "module: java",
+        "visibility: department",
+        "materialScope: oer",
+        'license: "CC-BY-SA-4.0"',
+        "pedagogy:",
+        "  layer: intro",
+        "  preset: practice",
+        "  typicalMisconceptions:",
+        '    - "GEHEIM: verwechselt front und dequeue"',
+        "files:",
+        "  statement: auftrag.md",
+        "  starterDir: .",
+        "  solutionDir: loesung",
+        "testing:",
+        "  runner: junit5",
+        "  tiers:",
+        "    - name: extra",
+        "      dir: tests/extra",
+        "      visibleToStudents: false",
+        "      weight: 1",
+        "  misconceptionChecks:",
+        "    - dir: fehler",
+        "      mustFailTier: extra",
+        "hints:",
+        "  - level: 1",
+        '    title: "Tipp"',
+        '    body: "Denke an null."',
+        "",
+      ].join("\n"),
+    );
+    const secret = Buffer.from([0xff, 0x00, 0xfe]);
+    put(course, `${TASK_1}/auftrag.md`, "\uFEFFZähle die Elemente.");
+    put(course, `${TASK_1}/loesung/Main.java`, secret);
+    put(course, `${TASK_1}/fehler/Main.java`, secret);
+    put(course, `${TASK_1}/.DS_Store`, secret);
+    put(course, `${TASK_1}/tests/extra/MainTest.java`, "class MainTest { @Test void t() {} }");
+
+    const plan = planCourseSync(course);
+    expect(plan.diagnostics).toEqual([]);
+    const [task] = plan.tasks!;
+    expect(task!.files.map((f) => f.path)).toEqual([
+      "starter/Main.java",
+      "tests/extra/MainTest.java",
+    ]);
+    expect(task!.instructionsMarkdown).toBe("Zähle die Elemente.");
+    expect(JSON.stringify(task)).not.toMatch(/GEHEIM|Denke an null/);
+    expect(plan.plan!.tasks[0]!.files.map((f) => f.mode)).toEqual(["editable", "hidden"]);
+
+    const text = formatSyncReport(await executeCourseSync({ courseDir: course, dryRun: true })).join(
+      "\n",
+    );
+    expect(text).toContain("Musterlösung: loesung/Main.java");
+    expect(text).toContain("Beispiele für Fehlvorstellungen: fehler/Main.java");
+    expect(text).toContain("gestufte Hilfen (hints): überträgt „oide sync“ noch nicht");
+    expect(text).toContain("Nur auf diesem Rechner geprüft");
+  });
+
+  it("names files that would take each other's place and files the manifest does not mention", async () => {
+    const course = createValidCourseFixture();
+    put(course, `${TASK_2}/starter/QueueZaehlerTest.java`, "// Gerüst");
+    put(course, `${TASK_2}/notizen.txt`, "nur für mich");
+    const result = await executeCourseSync({ courseDir: course, dryRun: true });
+    const text = formatSyncReport(result).join("\n");
+    expect(text).toContain(
+      "Nur tests/basis/QueueZaehlerTest.java wird übertragen",
+    );
+    expect(text).toContain("nicht in oide.yaml aufgeführt: notizen.txt");
+    expect(planCourseSync(course).tasks![1]!.files.map((f) => f.path)).toEqual([
+      "starter/QueueZaehler.java",
+      "tests/basis/QueueZaehlerTest.java",
+    ]);
+  });
+
+  it("refuses directories that would lose tests or hand out a solution", () => {
+    const codes = (course: string) => planCourseSync(course).diagnostics.map((d) => d.code);
+
+    const misspelled = createValidCourseFixture();
+    extendManifest(misspelled, TASK_1, ["testing:", "  runner: junit5", "  tiers:", "    - name: extra", "      dir: tests/extr", "      visibleToStudents: false", "      weight: 1"]);
+    expect(codes(misspelled)).toEqual(["DECLARED_PATH_MISSING"]);
+
+    // A linked solution would lose its protected name.
+    const linked = createValidCourseFixture();
+    put(linked, `${TASK_1}/starter/echt/Main.java`, "class Loesung {}");
+    symlinkSync(path.join(linked, TASK_1, "starter/echt"), path.join(linked, TASK_1, "loesung"));
+    expect(codes(linked)).toEqual(["SYMLINK_NOT_SUPPORTED"]);
+
+    const binary = createValidCourseFixture();
+    put(binary, `${TASK_1}/starter/bild.png`, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00]));
+    expect(codes(binary)).toEqual(["NOT_A_TEXT_FILE"]);
+
+    const twice = createValidCourseFixture();
+    writeFileSync(
+      path.join(twice, TASK_2, "oide.yaml"),
+      readFileSync(path.join(twice, TASK_2, "oide.yaml"), "utf8").replace("b1-zaehlen", "b1-einstieg"),
+    );
+    expect(codes(twice)).toContain("DUPLICATE_TASK_SLUG");
+  });
+
+  it("spells names with umlauts the same on every computer", () => {
+    const [nfc, nfd] = ["NFC", "NFD"].map((form) => {
+      const course = createValidCourseFixture();
+      put(course, `${TASK_1}/starter/${"Größe".normalize(form)}.java`, "class Größe {}");
+      return course;
+    });
+    expect(planCourseSync(nfc!).tasks).toEqual(planCourseSync(nfd!).tasks);
+
+    put(nfc!, `${TASK_1}/starter/${"Größe".normalize("NFD")}.java`, "class Größe {}");
+    // Only file systems that keep both names can get here (not macOS).
+    const names = readdirSync(path.join(nfc!, TASK_1, "starter"));
+    expect(planCourseSync(nfc!).ok).toBe(names.length === 2);
+  });
+
+  it("explains a course that is too large before sending it", async () => {
+    const course = createValidCourseFixture();
+    for (let i = 0; i < 9; i += 1) {
+      put(course, `${TASK_1}/starter/D${i}.csv`, "a".repeat(MAX_SYNC_FILE_BYTES - i));
+    }
+    const result = await executeCourseSync({ courseDir: course, ...REMOTE }, async () => {
+      throw new Error("must not be called");
+    });
+    expect(result.errorCode).toBe("TOTAL_SIZE_LIMIT_EXCEEDED");
+    expect(result.errorMessage).toContain("möglich sind 8,0 MB");
+    expect(result.errorMessage).toContain("starter/D0.csv");
+  });
+
+  it("asks the server for a trial run and passes the options on", async () => {
+    const requests: CourseSyncRequest[] = [];
+    const fetchImpl: FetchLike = async (_url, init) => {
+      requests.push(JSON.parse(init!.body!) as CourseSyncRequest);
+      return answer(200, remoteResult({ dryRun: true, courseSlug: "lti/inf_q1" }));
+    };
+    const courseDir = createValidCourseFixture();
+    const result = await executeCourseSync(
+      { courseDir, ...REMOTE, dryRun: true, courseSlug: "lti/inf_q1", overwrite: true, archiveMissing: true },
+      fetchImpl,
+    );
+    expect(result.ok).toBe(true);
+    expect(requests).toHaveLength(1);
+    // Without `course`, the server neither creates the course nor renames it.
+    expect(requests[0]).toMatchObject({
+      courseSlug: "lti/inf_q1",
+      dryRun: true,
+      overwrite: true,
+      archiveMissing: true,
+    });
+    expect(requests[0]!.course).toBeUndefined();
+    expect(formatSyncReport(result)[0]).toContain("Es wurde nichts geändert");
+  });
+
+  it("does not take any 200 for success", async () => {
+    const courseDir = createValidCourseFixture();
+    for (const body of ["<html>Login</html>", { ok: true }, remoteResult()]) {
+      const result = await executeCourseSync(
+        { courseDir, ...REMOTE, dryRun: true },
+        async () => answer(200, body),
+      );
+      expect(result).toMatchObject({ ok: false, errorCode: "INVALID_RESPONSE" });
+    }
+  });
+
+  it("explains refusals and keeps control characters out of the terminal", async () => {
+    const courseDir = createValidCourseFixture();
+    const result = await executeCourseSync({ courseDir, ...REMOTE }, async () =>
+      answer(409, {
+        code: "course_sync_rejected",
+        message: "Der Abgleich wurde abgelehnt.",
+        details: {
+          problems: [
+            {
+              slug: "q1-lds/b1-zaehlen",
+              code: "assignment_changed_in_cockpit",
+              message: `Geändert (Titel)\u001b[2J ${REMOTE.agentToken}`,
+            },
+          ],
+        },
+      }),
+    );
+    const text = formatSyncReport(result).join("\n");
+    expect(text).toContain("Der Abgleich wurde abgelehnt. (HTTP 409)");
+    expect(text).toContain("q1-lds/b1-zaehlen: Geändert (Titel)");
+    expect(text).toContain("--overwrite");
+    expect(text).not.toContain("\u001b");
+    expect(text).not.toContain(REMOTE.agentToken);
+
+    const missingRoute = await executeCourseSync({ courseDir, ...REMOTE }, async () =>
+      answer(404, { code: "not_found", message: "Not found" }),
+    );
+    expect(missingRoute.errorMessage).toContain("antwortet keine Informatik-Werkstatt");
+    const redirect = await executeCourseSync({ courseDir, ...REMOTE }, async () => answer(301, ""));
+    expect(redirect.errorMessage).toContain("leitet auf eine andere Adresse um");
+  });
+
+  it("treats a misspelled option as an error and never repeats a token", async () => {
+    const written: string[] = [];
+    const spies = [process.stdout, process.stderr].map((stream) =>
+      vi.spyOn(stream, "write").mockImplementation((chunk) => {
+        written.push(String(chunk));
+        return true;
+      }),
+    );
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("must not happen"));
+    try {
+      const dir = createValidCourseFixture();
+      const env = { OIDE_API_URL: REMOTE.apiUrl, OIDE_AGENT_TOKEN: REMOTE.agentToken };
+      expect(await runCli(["sync", "--dir", dir, "--dryrun"], env)).toBe(1);
+      expect(await runCli(["sync", "--dir", dir, REMOTE.agentToken], env)).toBe(1);
+      expect(await runCli(["pull"], env)).toBe(1);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(
+        await runCli(["sync", "--dir", dir, "--api", "https://nutzer:geheim@ kaputt"], env),
+      ).toBe(1);
+      expect(await runCli(["sync", "--dir", dir, "--dry-run", "--json"], {})).toBe(0);
+      expect(written.join("")).not.toMatch(/oidea2_valid|geheim|class Main/);
+    } finally {
+      [...spies, fetchSpy].forEach((spy) => spy.mockRestore());
+    }
   });
 });

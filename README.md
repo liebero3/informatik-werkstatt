@@ -19,7 +19,7 @@ Informatik-Werkstatt unifies seven interactive computer science workbenches, a s
 | `@oide/sql-engine` | `node:sqlite` sandboxed SQL execution & Authorizer lockdown, query stepper, ER-diagram generator, equivalence grader, and live NRW Q2 `DatabaseConnector` ↔ SQLite bridge. |
 | `@oide/edu-modules` | All 7 interactive instructional workbenches plus Touch Pixel/Sprite Editor (`oide.sprite.v1`) and GridWorld Level Editor (`oide.gridworld.v1`). |
 | `@oide/ui` | Preact 11 + `@preact/signals` + CodeMirror 6 workbench shell, accessible UI primitives, SpeedGrader, Beamer showcase, Quiet Live-Help Queue, and didactic widgets. |
-| `@oide/cli` | `oide` CLI: `oide verify` (offline Course-as-Code validator), `oide mcp` (Model Context Protocol stdio server), and `oide import-legacy-db` (read-only legacy database importer). |
+| `@oide/cli` | `oide` CLI: `oide verify` (offline Course-as-Code validator), `oide sync` (fills a course from a directory of task files), `oide mcp` (Model Context Protocol stdio server), and `oide import-legacy-db` (read-only legacy database importer). |
 
 ### Applications (`apps/*`)
 
@@ -93,6 +93,31 @@ node packages/cli/dist/bin.js mcp
 # Show all CLI subcommands and options (including import-legacy-db)
 node packages/cli/dist/bin.js --help
 ```
+
+#### Filling a course from files (`oide sync`)
+
+```bash
+export OIDE_API_URL=https://werkstatt.example
+export OIDE_AGENT_TOKEN=...            # agent key with the scope templates:sync
+
+# Show what would change; nothing is written
+node packages/cli/dist/bin.js sync --dir ./curriculum --dry-run
+
+# Create or update the course; running it again without changes has no effect
+node packages/cli/dist/bin.js sync --dir ./curriculum
+
+# Fill an existing course instead, e.g. one created by an LTI launch
+node packages/cli/dist/bin.js sync --dir ./curriculum --course <course-slug>
+```
+
+- **Key:** `POST /api/v2/cockpit/agent-keys` with `{"name": "…", "profile": "gitops-ci", "scopes": ["templates:sync"], "expiresInDays": 90}`. Teachers who only hold the course role (LTI launch) also name their courses in `allowedCourses`; such a key cannot create new courses.
+- **All or nothing:** if one task cannot be taken over, for example because a hidden test cannot be evaluated, nothing is written and every problem is listed.
+- **Learners at work:** protected files and hidden tests are updated everywhere, files learners edit are never touched. Submissions and exams stay as they are.
+- **Changes made in the cockpit** since the last sync are never replaced silently. The sync stops and names them; `--overwrite` replaces them.
+- **Assignments missing in the directory** stay in the course and are reported. `--archive-missing` archives those that came from an earlier sync.
+- **Stays on your computer:** sample solutions, misconception checks, B variants and files `oide.yaml` does not mention. Not transferred yet: hints, `runtime`, `exam` and `docks` settings, `databases`, block titles and goals, test weights and timeouts.
+- **Exam tasks** are created as drafts that learners cannot see. To release one, choose "Archivieren" and then "Wieder sichtbar machen" in the cockpit.
+- **Limits:** 8 MiB per sync, 1 MiB and UTF-8 text per file, 30 files per task.
 
 ---
 

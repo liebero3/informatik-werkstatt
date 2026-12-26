@@ -25,6 +25,17 @@ export const PROFILE_MAX_TTL_DAYS: Readonly<Record<AgentKeyProfile, number>> = {
   "bug-triage": 90,
 };
 
+/**
+ * Scopes for owners without a teaching account. Teachers from an LTI launch only hold a course
+ * role; `users.school_role` stays "student". The routes behind these scopes check the course role
+ * on every request, so such a key reaches nothing its owner cannot change in the cockpit.
+ */
+const COURSE_ROLE_SCOPES: ReadonlySet<string> = new Set<AgentScope>(["templates:sync"]);
+
+export function needsOnlyCourseRole(scopes: readonly AgentScope[]): boolean {
+  return scopes.length > 0 && scopes.every((scope) => COURSE_ROLE_SCOPES.has(scope));
+}
+
 export interface AgentKeyContext {
   readonly id: number;
   readonly publicId: string;
@@ -374,9 +385,10 @@ export class AgentAuthService {
       this.revokedPublicIds.add(publicId);
       return null;
     }
+    const scopes = parseScopesJson(row.scopes_json);
     if (
       row.owner_is_locked === 1 ||
-      row.owner_school_role === "student" ||
+      (row.owner_school_role === "student" && !needsOnlyCourseRole(scopes)) ||
       row.expires_at <= nowIso
     ) {
       return null;
@@ -418,7 +430,7 @@ export class AgentAuthService {
       schoolId: row.school_id,
       name: row.name,
       profile: row.profile,
-      scopes: parseScopesJson(row.scopes_json),
+      scopes,
       allowedCourses: parseJsonStringArray(row.allowed_courses_json),
       allowedNamespaces: parseJsonStringArray(row.allowed_namespaces_json),
       keySaltHex: row.key_salt_hex,
