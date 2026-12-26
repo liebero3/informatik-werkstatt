@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ThemeId } from "@oide/contracts";
 import {
   CloseIcon,
@@ -44,6 +44,18 @@ export interface WebWorkspaceViewProps {
 }
 
 const SANDBOX_HANDSHAKE_TIMEOUT_MS = 4000;
+const SANDBOX_HEARTBEAT_INTERVAL_MS = 1000;
+/** Unanswered heartbeats before the preview counts as stuck in an endless loop. */
+const SANDBOX_MAX_MISSED_HEARTBEATS = 4;
+/** Shorter limit for a restart while nobody waits for the blocking program any more. */
+const SANDBOX_STALLED_HEARTBEATS = 2;
+/**
+ * Pause without any sandbox iframe before a stuck preview is mounted again. Chromium assigns a
+ * replacement iframe to the same, still blocked process until that process has been discarded
+ * (measured: 400 ms is too short, 700 ms is enough).
+ */
+const SANDBOX_RESTART_DELAY_MS = 1500;
+const STATIC_PREVIEW_DELAY_MS = 300;
 const MAX_WEB_CONSOLE_ENTRIES = 100;
 const LONG_CONSOLE_MESSAGE_CHARS = 160;
 const PREVIEW_STAGE_PADDING_PX = 24;
@@ -144,6 +156,76 @@ export type SandboxConsoleInboundMessage =
       readonly col: number;
     };
 
+/** Dialogs are blocked in the sandbox (no `allow-modals`); the bridge reports the calls instead. */
+const BLOCKED_DIALOG_HINTS_DE: Readonly<Record<string, string>> = {
+  alert:
+    "öffnet in der Vorschau kein Fenster. Nutze console.log(…) oder zeige den Text auf der Seite an.",
+  prompt:
+    "öffnet in der Vorschau kein Fenster und liefert immer null. Nutze ein Eingabefeld (<input>) auf der Seite.",
+  confirm:
+    "öffnet in der Vorschau kein Fenster und liefert immer false. Nutze Schaltflächen (<button>) auf der Seite.",
+};
+
+const ENDLESS_LOOP_MESSAGE_DE =
+  "JavaScript angehalten: Die Vorschau hat nicht mehr geantwortet. Vermutlich läuft eine Endlosschleife. Wird die Bedingung deiner Schleife irgendwann falsch?";
+
+/** Finds script files, `<script>`, `onclick="…"` and other handlers, and `javascript:` links. */
+function projectHasJavaScript(doc: WebProjectDocument): boolean {
+  if (doc.files.some((f) => /\.m?js$/i.test(f.path))) {
+    return true;
+  }
+  const html = doc.files.find((f) => f.path === doc.entryHtml)?.content ?? "";
+  const page = new DOMParser().parseFromString(html, "text/html");
+  return [...page.querySelectorAll("*")].some(
+    (el) =>
+      el.localName === "script" ||
+      [...el.attributes].some((a) => /^on/i.test(a.name) || /^\s*javascript:/i.test(a.value)),
+  );
+}
+
+/**
+ * Returns the project without any JavaScript for the preview shown while typing: scripts are
+ * removed and a CSP blocks what remains (`onclick="…"`, `javascript:` links). The console
+ * bridge still works because `sandbox.ts` inserts it in front of the CSP.
+ */
+function toStaticPreviewDoc(doc: WebProjectDocument): WebProjectDocument {
+  const files = doc.files
+    .filter((f) => !/\.m?js$/i.test(f.path))
+    .map((f) => {
+      if (f.path !== doc.entryHtml) {
+        return f;
+      }
+      const page = new DOMParser().parseFromString(f.content, "text/html");
+      page.querySelectorAll("script").forEach((el) => el.remove());
+      const csp = page.createElement("meta");
+      csp.httpEquiv = "Content-Security-Policy";
+      csp.content = "script-src 'none'";
+      page.head.prepend(csp);
+      const doctype = page.doctype !== null ? "<!doctype html>" : "";
+      return { ...f, content: doctype + page.documentElement.outerHTML };
+    });
+  return { ...doc, files };
+}
+
+function hasSameFiles(a: WebProjectDocument, b: WebProjectDocument): boolean {
+  return (
+    a.entryHtml === b.entryHtml &&
+    a.files.length === b.files.length &&
+    a.files.every((f, i) => f.path === b.files[i]!.path && f.content === b.files[i]!.content)
+  );
+}
+
+interface SandboxRender {
+  readonly doc: WebProjectDocument;
+  readonly withJavaScript: boolean;
+  /** Another project was opened since: ignore the output and restart silently if it blocks. */
+  obsolete: boolean;
+}
+
+function isCurrentProgram(render: SandboxRender | null): render is SandboxRender {
+  return render !== null && render.withJavaScript && !render.obsolete;
+}
+
 /**
  * Maps sandbox `blob:` URLs and `about:srcdoc` locations back to virtual project file paths
  * (`index.html`, `app.js`, etc.) and rewrites blob URLs inside error stack traces.
@@ -212,11 +294,20 @@ export function parseSandboxConsoleMessage(data: unknown): SandboxConsoleInbound
   if (obj["type"] !== "console") {
     return null;
   }
-  const level = obj["level"];
+  const rawLevel = obj["level"];
+  const dialogHint =
+    typeof rawLevel === "string" && Object.hasOwn(BLOCKED_DIALOG_HINTS_DE, rawLevel)
+      ? BLOCKED_DIALOG_HINTS_DE[rawLevel]
+      : undefined;
+  const level = dialogHint !== undefined ? "warn" : rawLevel;
   if (level !== "log" && level !== "info" && level !== "warn" && level !== "error") {
     return null;
   }
-  const message = typeof obj["message"] === "string" ? obj["message"].slice(0, 1000) : "";
+  const rawMessage = typeof obj["message"] === "string" ? obj["message"].slice(0, 1000) : "";
+  const message =
+    dialogHint !== undefined
+      ? `${String(rawLevel)}(${JSON.stringify(rawMessage)}) ${dialogHint}`
+      : rawMessage;
   const file = typeof obj["file"] === "string" ? obj["file"] : "";
   const line =
     typeof obj["line"] === "number" && Number.isFinite(obj["line"]) && obj["line"] >= 0
@@ -310,7 +401,8 @@ type PendingConfirmAction =
 
 /**
  * Diffkurs Web multi-file workspace (`oide.web.v1`) with strict Zone-4
- * opaque-origin `<iframe sandbox="allow-scripts">` + `MessageChannel` preview.
+ * opaque-origin `<iframe sandbox="allow-scripts allow-forms">` + `MessageChannel` preview.
+ * Student JavaScript only starts via „Ausführen“; edits merely refresh HTML and CSS.
  * Zero `innerHTML` in Zone 1; tears down `MessagePort` and window listeners cleanly.
  */
 export function WebWorkspaceView({
@@ -350,9 +442,9 @@ export function WebWorkspaceView({
   const [viewportRotated, setViewportRotated] = useState<boolean>(false);
   const [viewportScaleMode, setViewportScaleMode] = useState<ViewportScaleMode>("fit");
   const [previewContainerWidth, setPreviewContainerWidth] = useState<number>(0);
-  const [sandboxStatus, setSandboxStatus] = useState<"connecting" | "ready" | "timeout">(
-    "connecting",
-  );
+  const [sandboxStatus, setSandboxStatus] = useState<
+    "connecting" | "ready" | "timeout" | "restarting"
+  >("connecting");
   const [reloadCounter, setReloadCounter] = useState<number>(0);
 
   // Real sandbox console state (#123)
@@ -372,6 +464,16 @@ export function WebWorkspaceView({
   const previewStageRef = useRef<HTMLDivElement | null>(null);
   const portRef = useRef<MessagePort | null>(null);
   const lastRenderedDocRef = useRef<WebProjectDocument | null>(null);
+  /** Renders sent to the sandbox that it has not started yet; it answers them in order. */
+  const pendingRendersRef = useRef<SandboxRender[]>([]);
+  /** Last render the sandbox has started, i.e. the program that may be blocking it. */
+  const startedRenderRef = useRef<SandboxRender | null>(null);
+  /** „Ausführen“ was requested, but the sandbox has not confirmed the start yet. */
+  const runRequestedRef = useRef<boolean>(false);
+  const missedHeartbeatsRef = useRef<number>(0);
+  /** Project whose JavaScript the preview currently runs; `null` = HTML/CSS only. */
+  const [runningDoc, setRunningDoc] = useState<WebProjectDocument | null>(null);
+  const [stoppedByLoop, setStoppedByLoop] = useState<boolean>(false);
   const editorApiRef = useRef<CodeEditorApi | null>(null);
   const pendingJumpRef = useRef<{
     readonly path: string;
@@ -434,13 +536,33 @@ export function WebWorkspaceView({
     return createSandboxHandshakeConfig(sandboxUrl, parentOrigin);
   }, [parentOrigin, reloadCounter, sandboxUrl]);
 
+  const clearConsole = useCallback(() => {
+    setConsoleEntries([]);
+    setConsoleTruncated(false);
+    setExpandedEntryIds(new Set());
+  }, []);
+
+  const sendRenderToSandbox = useCallback(
+    (port: MessagePort, nextDoc: WebProjectDocument, withJavaScript: boolean) => {
+      port.postMessage(
+        handshake.createRenderMessage(withJavaScript ? nextDoc : toStaticPreviewDoc(nextDoc)),
+      );
+      lastRenderedDocRef.current = nextDoc;
+      pendingRendersRef.current.push({ doc: nextDoc, withJavaScript, obsolete: false });
+      setRunningDoc(withJavaScript ? nextDoc : null);
+    },
+    [handshake],
+  );
+
   // Establish fail-closed one-shot MessageChannel handshake with Zone-4 sandbox.html
   useEffect(() => {
     setSandboxStatus("connecting");
     lastRenderedDocRef.current = null;
+    pendingRendersRef.current = [];
+    startedRenderRef.current = null;
     activeRunIdRef.current = 0;
-    setConsoleEntries([]);
-    setConsoleTruncated(false);
+    missedHeartbeatsRef.current = 0;
+    setRunningDoc(null);
     let settled = false;
 
     const timeoutHandle = setTimeout(() => {
@@ -466,6 +588,8 @@ export function WebWorkspaceView({
       const channel = new MessageChannel();
       portRef.current = channel.port1;
       channel.port1.onmessage = (portEvent: MessageEvent<unknown>) => {
+        // Any message, including the heartbeat answer, proves that the sandbox is responsive.
+        missedHeartbeatsRef.current = 0;
         const parsedMsg = parseSandboxConsoleMessage(portEvent.data);
         if (parsedMsg === null) {
           return;
@@ -474,12 +598,21 @@ export function WebWorkspaceView({
           activeRunIdRef.current = parsedMsg.runId;
           sandboxUrlMapRef.current = parsedMsg.urlMap ?? {};
           sandboxEntryHtmlRef.current = parsedMsg.entryHtml ?? docRef.current.entryHtml;
-          setConsoleEntries([]);
-          setConsoleTruncated(false);
-          setExpandedEntryIds(new Set());
+          const started = pendingRendersRef.current.shift() ?? null;
+          startedRenderRef.current = started;
+          // Output of the last run stays readable while only HTML/CSS is refreshed.
+          if (started?.withJavaScript === true) {
+            clearConsole();
+            if (!pendingRendersRef.current.some((r) => r.withJavaScript)) {
+              runRequestedRef.current = false;
+            }
+          }
           return;
         }
-        if (parsedMsg.runId < activeRunIdRef.current) {
+        if (
+          parsedMsg.runId < activeRunIdRef.current ||
+          startedRenderRef.current?.obsolete === true
+        ) {
           return;
         }
         activeRunIdRef.current = parsedMsg.runId;
@@ -514,9 +647,7 @@ export function WebWorkspaceView({
 
       const targetOrigin = handshake.getInitTargetOrigin(event.origin);
       iframeWin?.postMessage(handshake.createInitMessage(), targetOrigin, [channel.port2]);
-      const currentDoc = docRef.current;
-      channel.port1.postMessage(handshake.createRenderMessage(currentDoc));
-      lastRenderedDocRef.current = currentDoc;
+      sendRenderToSandbox(channel.port1, docRef.current, runRequestedRef.current);
       setSandboxStatus("ready");
     };
 
@@ -530,32 +661,128 @@ export function WebWorkspaceView({
         portRef.current = null;
       }
     };
-  }, [handshake]);
+  }, [clearConsole, handshake, sendRenderToSandbox]);
 
-  const sendRenderToSandbox = useCallback(
-    (nextDoc: WebProjectDocument) => {
+  // Unmounts the iframe so that the browser can discard a blocked sandbox process
+  const restartSandbox = useCallback(() => {
+    portRef.current?.close();
+    portRef.current = null;
+    setSandboxStatus("restarting");
+  }, []);
+
+  useEffect(() => {
+    if (sandboxStatus !== "restarting") {
+      return;
+    }
+    const restartHandle = setTimeout(
+      () => setReloadCounter((c) => c + 1),
+      SANDBOX_RESTART_DELAY_MS,
+    );
+    return () => clearTimeout(restartHandle);
+  }, [sandboxStatus]);
+
+  // Heartbeat: an endless loop blocks the sandbox, so it stops answering. Counting missed
+  // beats instead of elapsed time avoids false alarms after the device was asleep.
+  useEffect(() => {
+    if (sandboxStatus !== "ready") {
+      return;
+    }
+    const heartbeatHandle = setInterval(() => {
+      const started = startedRenderRef.current;
+      const maxMissed =
+        started?.obsolete === true ? SANDBOX_STALLED_HEARTBEATS : SANDBOX_MAX_MISSED_HEARTBEATS;
+      if (missedHeartbeatsRef.current < maxMissed) {
+        missedHeartbeatsRef.current += 1;
+        portRef.current?.postMessage({ type: "ping" });
+        return;
+      }
+      // A changed program requested while the old one was stuck starts after the restart.
+      if (
+        isCurrentProgram(started) &&
+        (!runRequestedRef.current || hasSameFiles(started.doc, docRef.current))
+      ) {
+        runRequestedRef.current = false;
+        setStoppedByLoop(true);
+        consoleSeqRef.current += 1;
+        const entry = {
+          id: consoleSeqRef.current,
+          runId: activeRunIdRef.current,
+          level: "error" as const,
+          message: ENDLESS_LOOP_MESSAGE_DE,
+          file: "",
+          line: 0,
+          col: 0,
+          count: 1,
+          timestamp: formatConsoleTimestamp(),
+        };
+        setConsoleEntries((prev) => [...prev, entry]);
+      }
+      restartSandbox();
+    }, SANDBOX_HEARTBEAT_INTERVAL_MS);
+    return () => clearInterval(heartbeatHandle);
+  }, [handshake, restartSandbox, sandboxStatus]);
+
+  // Refresh HTML/CSS shortly after typing. A running page stays untouched while only its
+  // JavaScript is edited.
+  useEffect(() => {
+    if (sandboxStatus !== "ready") {
+      return;
+    }
+    const refreshHandle = setTimeout(() => {
       const port = portRef.current;
-      if (port !== null) {
-        port.postMessage(handshake.createRenderMessage(nextDoc));
-        lastRenderedDocRef.current = nextDoc;
+      const rendered = lastRenderedDocRef.current;
+      if (
+        port !== null &&
+        rendered !== null &&
+        rendered !== doc &&
+        !hasSameFiles(toStaticPreviewDoc(rendered), toStaticPreviewDoc(doc))
+      ) {
+        sendRenderToSandbox(port, doc, false);
+      }
+    }, STATIC_PREVIEW_DELAY_MS);
+    return () => clearTimeout(refreshHandle);
+  }, [doc, sandboxStatus, sendRenderToSandbox]);
+
+  /** Replaces the page of another project or version without attributing its output or loop. */
+  const resetPreview = useCallback(
+    (nextDoc: WebProjectDocument) => {
+      runRequestedRef.current = false;
+      clearConsole();
+      setStoppedByLoop(false);
+      for (const render of [startedRenderRef.current, ...pendingRendersRef.current]) {
+        if (render !== null) {
+          render.obsolete = true;
+        }
+      }
+      const port = portRef.current;
+      if (port === null) {
+        return; // The sandbox shows the current project as soon as it is ready.
+      }
+      if (missedHeartbeatsRef.current >= SANDBOX_STALLED_HEARTBEATS) {
+        restartSandbox();
       } else {
-        setReloadCounter((c) => c + 1);
+        sendRenderToSandbox(port, nextDoc, false);
       }
     },
-    [handshake],
+    [clearConsole, restartSandbox, sendRenderToSandbox],
   );
 
-  // Re-render live preview only when document actually changes after initial handshake render
-  useEffect(() => {
-    if (
-      sandboxStatus === "ready" &&
-      portRef.current !== null &&
-      lastRenderedDocRef.current !== doc
-    ) {
-      portRef.current.postMessage(handshake.createRenderMessage(doc));
-      lastRenderedDocRef.current = doc;
+  // A source that was not edited here is another project or version. The layout effect runs
+  // before the next keystroke can replace `ownSourceRef`.
+  const ownSourceRef = useRef<string | null>(null);
+  const previousDocRef = useRef<WebProjectDocument>(doc);
+  useLayoutEffect(() => {
+    const previousDoc = previousDocRef.current;
+    previousDocRef.current = doc;
+    if (source === ownSourceRef.current) {
+      return;
     }
-  }, [doc, handshake, sandboxStatus]);
+    ownSourceRef.current = null;
+    // Equal files mean that only metadata such as the Beamer opt-out was changed.
+    if (!hasSameFiles(previousDoc, doc)) {
+      resetPreview(doc);
+    }
+  }, [doc, resetPreview, source]);
 
   const commitDoc = useCallback(
     (nextDoc: WebProjectDocument) => {
@@ -570,7 +797,9 @@ export function WebWorkspaceView({
               },
             }
           : nextDoc;
-      onChange?.(serializeWebProjectDocument(preserved));
+      const nextSource = serializeWebProjectDocument(preserved);
+      ownSourceRef.current = nextSource;
+      onChange?.(nextSource);
     },
     [doc.meta?.showcaseOptOut, onChange],
   );
@@ -675,9 +904,10 @@ export function WebWorkspaceView({
       setPendingConfirm(null);
       setLastDeletedFile(null);
       setActivePath(preset.document.entryHtml);
+      resetPreview(preset.document);
       commitDoc(preset.document);
     },
-    [commitDoc],
+    [commitDoc, resetPreview],
   );
 
   const handleRequestLoadPreset = useCallback(
@@ -725,10 +955,33 @@ export function WebWorkspaceView({
 
   const runTooltip = useMemo(() => formatRunTooltipDe("Ausführen"), []);
   const handleRunPreview = useCallback(() => {
-    sendRenderToSandbox(docRef.current);
+    runRequestedRef.current = true;
+    setStoppedByLoop(false);
+    const port = portRef.current;
+    const started = startedRenderRef.current;
+    // Clicking again on an unchanged program must not hide that it is an endless loop.
+    const sameProgram = isCurrentProgram(started) && hasSameFiles(started.doc, docRef.current);
+    if (
+      sandboxStatus === "timeout" ||
+      (port !== null &&
+        !sameProgram &&
+        missedHeartbeatsRef.current >= SANDBOX_STALLED_HEARTBEATS)
+    ) {
+      restartSandbox();
+    } else if (port !== null) {
+      sendRenderToSandbox(port, docRef.current, true);
+    }
+    // Otherwise the sandbox is still connecting and runs the project as soon as it is ready.
     focusSeqRef.current += 1;
     setFocusTabRequest({ tabId: "preview", seq: focusSeqRef.current, revealOnCompact: true });
-  }, [sendRenderToSandbox]);
+  }, [restartSandbox, sandboxStatus, sendRenderToSandbox]);
+
+  const hasJavaScript = useMemo(() => projectHasJavaScript(doc), [doc]);
+  const javaScriptHint = stoppedByLoop
+    ? "Angehalten: vermutlich Endlosschleife"
+    : hasJavaScript && (runningDoc === null || !hasSameFiles(runningDoc, doc))
+      ? "JavaScript startet erst mit „Ausführen“"
+      : null;
 
   const activeLanguage = useMemo(
     () => resolveEditorLanguage({ filePath: effectiveActiveFile.path }),
@@ -857,6 +1110,16 @@ export function WebWorkspaceView({
             </button>
           ) : null}
 
+          {javaScriptHint !== null ? (
+            <span
+              role="status"
+              class="oide-toolbar-meta"
+              style={{ color: stoppedByLoop ? "var(--oide-danger)" : "var(--oide-fg-muted)" }}
+            >
+              {javaScriptHint}
+            </span>
+          ) : null}
+
           <span
             class="oide-toolbar-meta"
             style={{
@@ -871,11 +1134,13 @@ export function WebWorkspaceView({
                 <button
                   type="button"
                   class="oide-btn oide-btn--compact"
-                  onClick={() => setReloadCounter((c) => c + 1)}
+                  onClick={restartSandbox}
                 >
                   Erneut verbinden
                 </button>
               </>
+            ) : sandboxStatus === "restarting" ? (
+              "Vorschau startet neu…"
             ) : (
               "Verbinde…"
             )}
@@ -920,37 +1185,39 @@ export function WebWorkspaceView({
                   }
             }
           >
-            {/* Zone-4 Opaque-Origin Sandbox: strictly `sandbox="allow-scripts"` WITHOUT `allow-same-origin`! */}
-            <iframe
-              key={handshake.nonce}
-              ref={iframeRef}
-              title="Web-Vorschau (Zone-4 Sandbox)"
-              src={handshake.iframeUrl}
-              sandbox="allow-scripts"
-              style={
-                viewportPreset === "desktop"
-                  ? {
-                      width: "100%",
-                      height: "100%",
-                      minHeight: "260px",
-                      border: 0,
-                      display: "block",
-                      background: "#ffffff",
-                    }
-                  : {
-                      width: `${viewportLayout.simulatedWidthPx}px`,
-                      height: `${viewportLayout.simulatedHeightPx}px`,
-                      border: 0,
-                      display: "block",
-                      background: "#ffffff",
-                      transform:
-                        viewportLayout.scale < 1
-                          ? `scale(${viewportLayout.scale})`
-                          : undefined,
-                      transformOrigin: "top left",
-                    }
-              }
-            />
+            {/* Zone-4 Opaque-Origin Sandbox: scripts and forms only, strictly WITHOUT `allow-same-origin`! */}
+            {sandboxStatus !== "restarting" ? (
+              <iframe
+                key={handshake.nonce}
+                ref={iframeRef}
+                title="Web-Vorschau (Zone-4 Sandbox)"
+                src={handshake.iframeUrl}
+                sandbox="allow-scripts allow-forms"
+                style={
+                  viewportPreset === "desktop"
+                    ? {
+                        width: "100%",
+                        height: "100%",
+                        minHeight: "260px",
+                        border: 0,
+                        display: "block",
+                        background: "#ffffff",
+                      }
+                    : {
+                        width: `${viewportLayout.simulatedWidthPx}px`,
+                        height: `${viewportLayout.simulatedHeightPx}px`,
+                        border: 0,
+                        display: "block",
+                        background: "#ffffff",
+                        transform:
+                          viewportLayout.scale < 1
+                            ? `scale(${viewportLayout.scale})`
+                            : undefined,
+                        transformOrigin: "top left",
+                      }
+                }
+              />
+            ) : null}
           </div>
         </div>
       </div>
@@ -962,8 +1229,11 @@ export function WebWorkspaceView({
       handshake.iframeUrl,
       handshake.nonce,
       isSplitSlot,
+      javaScriptHint,
+      restartSandbox,
       runTooltip,
       sandboxStatus,
+      stoppedByLoop,
       viewportLayout.labelDe,
       viewportLayout.scale,
       viewportLayout.scaledHeightPx,
@@ -1002,7 +1272,9 @@ export function WebWorkspaceView({
                 ? "Sandbox bereit"
                 : sandboxStatus === "timeout"
                   ? "Zeitüberschreitung"
-                  : "Verbinde…"}
+                  : sandboxStatus === "restarting"
+                    ? "Startet neu…"
+                    : "Verbinde…"}
             </span>
             <span style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
               Startdatei: <code>{doc.entryHtml}</code> · {doc.files.length} Datei(en)
@@ -1013,11 +1285,7 @@ export function WebWorkspaceView({
             type="button"
             class="oide-btn oide-btn--compact"
             disabled={consoleEntries.length === 0}
-            onClick={() => {
-              setConsoleEntries([]);
-              setConsoleTruncated(false);
-              setExpandedEntryIds(new Set());
-            }}
+            onClick={clearConsole}
           >
             Leeren
           </button>
@@ -1026,7 +1294,7 @@ export function WebWorkspaceView({
         {consoleEntries.length === 0 ? (
           <div class="oide-card" style={{ color: "var(--oide-fg-muted)", fontSize: "13px" }}>
             Noch keine Konsolenausgaben oder Fehler. Verwende <code>console.log(...)</code> in
-            deinem JavaScript — Laufzeitfehler erscheinen hier automatisch.
+            deinem JavaScript und klicke auf „Ausführen“ — Laufzeitfehler erscheinen hier automatisch.
           </div>
         ) : (
           <ul
@@ -1176,6 +1444,7 @@ export function WebWorkspaceView({
       </div>
     ),
     [
+      clearConsole,
       consoleEntries,
       consoleTruncated,
       doc.entryHtml,
