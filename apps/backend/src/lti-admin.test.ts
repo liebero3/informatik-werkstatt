@@ -656,6 +656,54 @@ describe("lti-admin: details that decide whether a launch works", () => {
     expect(after.userId).toBe(before.userId);
   });
 
+  it("derives and moves LTI 1.3 endpoints whatever way the stored address is spelled", async () => {
+    const bench = makeBench();
+    const backend = await bench.start();
+    await bench.run(add13("https://moodle.example.org"));
+    const store = (issuer: string, config: object) =>
+      backend.dbManager.writeTx((db) =>
+        db
+          .prepare("UPDATE dock_platforms SET issuer = ?, config_json = ?")
+          .run(issuer, JSON.stringify(config)),
+      );
+    const endpoints = () => {
+      const row = backend.dbManager.read((db) =>
+        db.prepare("SELECT config_json FROM dock_platforms").get(),
+      ) as { config_json: string };
+      return JSON.parse(row.config_json) as unknown;
+    };
+    const endpointsOf = (base: string) => ({
+      authEndpoint: `${base}/mod/lti/auth.php`,
+      jwksUri: `${base}/mod/lti/certs.php`,
+    });
+
+    // Missing endpoints are filled in without a doubled slash.
+    store("https://Moodle.example.org/", {});
+    await bench.run(["update", "1", "--url", "https://moodle.example.org"]);
+    expect(endpoints()).toEqual(endpointsOf("https://moodle.example.org"));
+
+    for (const spelling of ["https://moodle.example.org", "https://Moodle.example.org", "https://moodle.example.org:443"]) {
+      store("https://Moodle.example.org/", endpointsOf(spelling));
+      expect((await bench.run(["update", "1", "--url", "https://neu.example.org"])).code).toBe(0);
+      expect(endpoints(), spelling).toEqual(endpointsOf("https://neu.example.org"));
+    }
+  });
+
+  it("finishes an update when the stored address of an old entry is not a complete URL", async () => {
+    const bench = makeBench();
+    const backend = await bench.start();
+    await bench.run(ADD11, { stdin: SECRET });
+    // The second one parses as a URL whose scheme is the host name.
+    for (const issuer of ["moodle", "moodle.example.org:443"]) {
+      backend.dbManager.writeTx((db) => db.prepare("UPDATE dock_platforms SET issuer = ?").run(issuer));
+      const updated = await bench.run(["update", "1", "--name", "Neu"]);
+      expect(updated.err, issuer).toBe("");
+      expect(updated.code, issuer).toBe(0);
+      expect(updated.out, issuer).toContain("Plattform 1: Neu");
+      expect(updated.out, issuer).toContain("update 1 --url");
+    }
+  });
+
   it("does not unlink while another platform for the same Moodle still links accounts", async () => {
     const bench = makeBench();
     await bench.start();

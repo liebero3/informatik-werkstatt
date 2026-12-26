@@ -307,7 +307,14 @@ function setupHints(config: BackendConfig, platform: PlatformSummary): string[] 
       `Achtung: Die Werkstatt ist nur auf diesem Rechner erreichbar. In der .env OIDE_IDE_HOST und OIDE_IDE_ORIGIN setzen. ${APPLY_ENV_HINT}`,
     );
   }
-  const lms = new URL(platform.issuer);
+  const lms = URL.canParse(platform.issuer) ? new URL(platform.issuer) : null;
+  if (lms === null || !/^https?:$/.test(lms.protocol)) {
+    // Only entries made by hand, before this command existed, can look like this.
+    hints.push(
+      `Hinweis: Die gespeicherte Moodle-Adresse ist unvollständig. Berichtigen: update ${platform.id} --url https://moodle.example.org (mit der eigenen Adresse)`,
+    );
+    return hints;
+  }
   if (!config.lmsOrigins.some((entry) => allowsEmbedding(entry, lms))) {
     hints.push(
       `Hinweis: Eingebettet in die Moodle-Seite öffnet sich die Werkstatt erst, wenn in der .env bei OIDE_LMS_ORIGINS ${lms.origin} steht. ${APPLY_ENV_HINT} In einem neuen Fenster geht es auch so.`,
