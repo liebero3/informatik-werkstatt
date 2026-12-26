@@ -3,6 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  ORACLE_TIMEOUT_MS,
   isJavaOracleAvailable,
   resolveLocalJdk,
   WarmJavaOracle,
@@ -1833,7 +1834,7 @@ const expectedOutput: Record<string, string> = UPDATE_EXPECTED_OUTPUT
   ? {}
   : JSON.parse(readFileSync(EXPECTED_OUTPUT_FILE, "utf8"));
 
-describe("End-to-End Java-to-Bytecode Execution & OpenJDK 25 Differential Oracle", () => {
+describe("End-to-End Java-to-Bytecode Execution & OpenJDK 25 Differential Oracle", { timeout: ORACLE_TIMEOUT_MS }, () => {
   const oracleAvailable = isJavaOracleAvailable();
   const jdkInfo = resolveLocalJdk();
   const oracle = oracleAvailable ? new WarmJavaOracle() : null;
@@ -1847,7 +1848,7 @@ describe("End-to-End Java-to-Bytecode Execution & OpenJDK 25 Differential Oracle
     if (oracle !== null) {
       await oracle.start();
     }
-  }, 30_000);
+  }, ORACLE_TIMEOUT_MS);
 
   afterAll(async () => {
     if (oracle !== null) {
