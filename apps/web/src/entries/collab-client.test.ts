@@ -18,6 +18,7 @@ import {
   resolveFollowTargetOnPresence,
   startFollowing,
   stopFollowing,
+  UNCONFIRMED_PUSH_GRACE_MS,
   type CollabPresenceEvent,
   type CollabRemoteUpdateEvent,
   type CollabSyncStatus,
@@ -928,6 +929,97 @@ describe("CollabClient", () => {
 
     await client.destroy();
     expect(client.getSyncStatus()).toBe("disconnected");
+  });
+
+  it("reports synced only while no pushed edit is waiting for confirmation", async () => {
+    vi.useFakeTimers();
+    const sse = createMockSseStream();
+    const syncStatuses: CollabSyncStatus[] = [];
+    let answerPush: (res: Response) => void = () => {};
+
+    const apiFetch = vi.fn(async (path: string) => {
+      if (path.endsWith("/collab/join")) {
+        return createJsonResponse({
+          workspaceId: "42",
+          role: "driver",
+          colorSlot: 0,
+          participants: [...SAMPLE_PARTICIPANTS],
+          hasTeacherGuest: false,
+        });
+      }
+      if (path.endsWith("/collab/files/7/updates")) {
+        return new Promise<Response>((resolve) => {
+          answerPush = resolve;
+        });
+      }
+      if (path.endsWith("/collab/files/7/state")) {
+        return createJsonResponse({
+          workspaceId: "42",
+          fileId: "7",
+          version: 2,
+          content: "x",
+          participants: [...SAMPLE_PARTICIPANTS],
+        });
+      }
+      return createJsonResponse({ workspaceId: "42", left: true, participants: [] });
+    });
+    const accepted = () =>
+      createJsonResponse({ workspaceId: "42", fileId: "7", version: 2, acceptedCount: 1 });
+
+    const client = new CollabClient({
+      workspaceId: "42",
+      selfUserId: "10",
+      apiFetch,
+      sseFetch: vi.fn(async () => sse.response),
+      visibilitySource: createMockVisibilitySource(false),
+      onSyncStatusChange: (status) => syncStatuses.push(status),
+    });
+    await client.join();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(client.getSyncStatus()).toBe("synced");
+    const update = { clientId: "c1", changes: [[0, "x"]] };
+
+    // Quick confirmations keep the status calm, however long somebody types.
+    syncStatuses.length = 0;
+    for (let i = 0; i < 4; i += 1) {
+      const quick = client.pushUpdates("7", 1, [update]);
+      await vi.advanceTimersByTimeAsync(UNCONFIRMED_PUSH_GRACE_MS - 100);
+      answerPush(accepted());
+      await quick;
+    }
+    expect(syncStatuses).toEqual([]);
+
+    // A slow push leaves "synced" until the server confirms it.
+    const slow = client.pushUpdates("7", 1, [update]);
+    await vi.advanceTimersByTimeAsync(UNCONFIRMED_PUSH_GRACE_MS);
+    expect(client.getSyncStatus()).toBe("connected");
+    answerPush(accepted());
+    await slow;
+    expect(client.getSyncStatus()).toBe("synced");
+
+    // A rejected push never reached the server, so the status must not claim it did.
+    const rejected = client.pushUpdates("7", 2, [update]);
+    answerPush(createJsonResponse({ code: "validation_error", message: "bad" }, 400));
+    await expect(rejected).rejects.toThrow("bad");
+    expect(client.getSyncStatus()).toBe("connected");
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(client.getSyncStatus()).toBe("connected");
+
+    // The next push carries all open edits again.
+    const retry = client.pushUpdates("7", 2, [update, update]);
+    answerPush(accepted());
+    await retry;
+    expect(client.getSyncStatus()).toBe("synced");
+
+    // Loading the server text replaces the rejected edit, so nothing is open anymore.
+    const replaced = client.pushUpdates("7", 2, [update]);
+    answerPush(createJsonResponse({ code: "validation_error", message: "bad" }, 400));
+    await expect(replaced).rejects.toThrow("bad");
+    expect(client.getSyncStatus()).toBe("connected");
+    await client.fetchFileState("7");
+    expect(client.getSyncStatus()).toBe("synced");
+
+    await client.destroy();
   });
 
   it("manages voluntary FollowState without auto-jumping on mere presence (#128)", () => {

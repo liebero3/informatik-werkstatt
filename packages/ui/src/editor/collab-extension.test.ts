@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { collab, getSyncedVersion, receiveUpdates, sendableUpdates } from "@codemirror/collab";
+import { history, undo } from "@codemirror/commands";
 import { ChangeSet, EditorState } from "@codemirror/state";
 import { ViewPlugin, type EditorView } from "@codemirror/view";
 import {
@@ -18,6 +19,8 @@ import {
   getCollabSlotColors,
   remoteCollabAnnotation,
   RemoteCursorWidget,
+  remoteCursorsField,
+  type CollabEditorReceiver,
   type RemoteCollaboratorCursor,
 } from "./collab-extension.js";
 
@@ -373,6 +376,76 @@ describe("CM6 Collab Extension & Remote Cursors", () => {
     instance.destroy();
   });
 
+  it("keeps sending edits when known partner cursors are set as soon as the receiver is registered", async () => {
+    const partner: RemoteCollaboratorCursor = {
+      userId: "u2",
+      displayName: "Bob",
+      role: "teacher_guest",
+      colorSlot: 1,
+      anchor: 1,
+      head: 1,
+    };
+    const onPushUpdates = vi.fn();
+    const registered: Array<CollabEditorReceiver | null> = [];
+    const ext = createCollabExtension({
+      startVersion: 1,
+      clientId: "clientA",
+      role: "driver",
+      onPushUpdates,
+      onRegisterReceiver: (receiver) => {
+        registered.push(receiver);
+        receiver?.setRemoteCursors([partner]);
+      },
+    });
+    const plugin = (ext as readonly unknown[]).find(
+      (item) => item instanceof ViewPlugin,
+    ) as unknown as {
+      create: (v: EditorView) => { update: (u: unknown) => void; destroy: () => void };
+    };
+
+    let state = EditorState.create({ doc: "abc", extensions: [ext] });
+    // Same rule as the real EditorView: no dispatch while plugins are being created.
+    let updating = false;
+    const fakeView = {
+      get state() {
+        return state;
+      },
+      dispatch(spec: Parameters<EditorState["update"]>[0]) {
+        if (updating) {
+          throw new Error(
+            "Calls to EditorView.update are not allowed while an update is in progress",
+          );
+        }
+        state = state.update(spec).state;
+      },
+    } as unknown as EditorView;
+    const mount = () => {
+      updating = true;
+      try {
+        return plugin.create(fakeView);
+      } finally {
+        updating = false;
+      }
+    };
+
+    const instance = mount();
+    await Promise.resolve();
+    expect(registered).toHaveLength(1);
+    expect(state.field(remoteCursorsField)).toEqual([partner]);
+
+    state = state.update({ changes: { from: 3, insert: "d" } }).state;
+    instance.update({ docChanged: true, selectionSet: false, state });
+    expect(onPushUpdates).toHaveBeenCalledTimes(1);
+    instance.destroy();
+    expect(registered.at(-1)).toBeNull();
+
+    // A plugin removed right after mounting must not register its dead receiver.
+    registered.length = 0;
+    mount().destroy();
+    await Promise.resolve();
+    expect(registered).toEqual([null]);
+  });
+
   it("replaces stale doc BEFORE mounting collabCompartment so sendableUpdates is [] on join and resync", () => {
     let state = EditorState.create({
       doc: "stale local draft",
@@ -427,5 +500,69 @@ describe("CM6 Collab Extension & Remote Cursors", () => {
     expect(getSyncedVersion(state)).toBe(12);
     expect(sendableUpdates(state)).toEqual([]);
     expect(onPushUpdates).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["above", "a = 1\nb = 2X\nc = 3", "# neu\na = 1\nb = 2\nc = 3"],
+    ["below", "a = 1\nb = 2X\nc = 3", "a = 1\nb = 2\nc = 34"],
+  ])("keeps the caret in its line when a resync brings a partner edit %s", (_where, own, server) => {
+    // "X" is the own keystroke the server has not accepted; the caret stands behind it.
+    let state = EditorState.create({
+      doc: own,
+      selection: { anchor: own.indexOf("X") + 1 },
+      extensions: [collabCompartment.of([])],
+    });
+    const fakeView: CollabSyncViewLike = {
+      get state() {
+        return state;
+      },
+      dispatch(spec) {
+        state = state.update(spec as Parameters<EditorState["update"]>[0]).state;
+      },
+    };
+
+    syncAndReconfigureCollab(fakeView, server, [], {
+      startVersion: 5,
+      clientId: "clientA",
+      role: "driver",
+    });
+    expect(state.doc.toString()).toBe(server);
+    expect(state.selection.main.head).toBe(server.indexOf("b = 2") + "b = 2".length);
+
+    // Windows line breaks from the server must not add blank lines.
+    syncAndReconfigureCollab(fakeView, server.replaceAll("\n", "\r\n"), [], {
+      startVersion: 6,
+      clientId: "clientA",
+      role: "driver",
+    });
+    expect(state.doc.toString()).toBe(server);
+  });
+
+  it("does not let undo steps of the previous file delete text after a file switch", () => {
+    let state = EditorState.create({
+      doc: "class Queue {}",
+      extensions: [history(), collabCompartment.of([])],
+    });
+    const fakeView: CollabSyncViewLike = {
+      get state() {
+        return state;
+      },
+      dispatch(spec) {
+        state = state.update(spec as Parameters<EditorState["update"]>[0]).state;
+      },
+    };
+    // The typed "public " also starts the next file.
+    fakeView.dispatch({ changes: { from: 0, insert: "public " } });
+
+    // The IDE detaches the session first and mounts the one of the next file later.
+    const nextFile = "public class Helper {}";
+    syncAndReconfigureCollab(fakeView, nextFile, [], undefined);
+    syncAndReconfigureCollab(fakeView, nextFile, [], {
+      startVersion: 1,
+      clientId: "clientA",
+      role: "driver",
+    });
+    undo({ state, dispatch: (tr) => (state = tr.state) });
+    expect(state.doc.toString()).toBe(nextFile);
   });
 });

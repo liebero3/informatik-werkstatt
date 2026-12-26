@@ -25,6 +25,12 @@ import {
 } from "@oide/client-core";
 
 export const MIN_PRESENCE_THROTTLE_MS = 250 as const;
+
+/**
+ * A push may stay unconfirmed this long before the status leaves `synced`.
+ * Without it, the status pill (an `aria-live` region) would change on every key.
+ */
+export const UNCONFIRMED_PUSH_GRACE_MS = 500;
 const MAX_BUFFERED_LOCAL_UPDATES_PER_FILE = 64;
 
 export type ApiFetchLike = (
@@ -441,6 +447,10 @@ export class CollabClient {
     string,
     CollabSerializedUpdate[]
   >();
+  /** Number of the latest push per file that the server has not confirmed yet. */
+  private readonly unconfirmedPushes = new Map<string, number>();
+  private pushCounter = 0;
+  private unconfirmedPushTimer: ReturnType<typeof setTimeout> | null = null;
 
   private lastPresenceSentAtMs = -Infinity;
   private presenceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -573,6 +583,36 @@ export class CollabClient {
     this.onSyncStatusChangeCb?.(next);
   }
 
+  private statusFromOpenEdits(fileId?: string): CollabSyncStatus {
+    const hasUnconfirmedPush =
+      fileId !== undefined
+        ? this.unconfirmedPushes.has(fileId)
+        : this.unconfirmedPushes.size > 0;
+    return hasUnconfirmedPush || this.hasPendingLocalEdits(fileId)
+      ? "connected"
+      : "synced";
+  }
+
+  /** Leaves `synced` while a push is unconfirmed; never hides a connection problem. */
+  private downgradeSyncedIfUnconfirmed(): void {
+    if (this.syncStatus === "synced") {
+      this.setSyncStatus(this.statusFromOpenEdits());
+    }
+  }
+
+  /** Forgets the open push of one file, or of all files without an argument. */
+  private clearUnconfirmedPushes(fileId?: string): void {
+    if (fileId !== undefined) {
+      this.unconfirmedPushes.delete(fileId);
+    } else {
+      this.unconfirmedPushes.clear();
+    }
+    if (this.unconfirmedPushes.size === 0 && this.unconfirmedPushTimer !== null) {
+      clearTimeout(this.unconfirmedPushTimer);
+      this.unconfirmedPushTimer = null;
+    }
+  }
+
   private buildCollabPath(suffix: string): string {
     return `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(this.workspaceId)}/collab${suffix}`;
   }
@@ -639,6 +679,7 @@ export class CollabClient {
     this.clearPresenceTimer();
     this.pendingPresence = null;
     this.bufferedLocalUpdates.clear();
+    this.clearUnconfirmedPushes();
     await this.disconnectSseStream();
 
     this.participants = [];
@@ -780,6 +821,12 @@ export class CollabClient {
       throw await parseErrorResponse(res);
     }
     const state = (await res.json()) as CollabFileStateResponse;
+    // Every caller shows the loaded text next, so an open push of this file no
+    // longer stands for text on the screen.
+    this.clearUnconfirmedPushes(fileId);
+    if (this.syncStatus === "connected") {
+      this.setSyncStatus(this.statusFromOpenEdits());
+    }
     this.pendingHandover = state.pendingHandover ?? null;
     this.sessionNote = state.sessionNote ?? "";
     this.applyParticipantsUpdate(
@@ -812,6 +859,14 @@ export class CollabClient {
     }
 
     this.activeFileId = fileId;
+    const pushNumber = ++this.pushCounter;
+    if (this.joined && !this.disposed) {
+      this.unconfirmedPushes.set(fileId, pushNumber);
+      this.unconfirmedPushTimer ??= setTimeout(() => {
+        this.unconfirmedPushTimer = null;
+        this.downgradeSyncedIfUnconfirmed();
+      }, UNCONFIRMED_PUSH_GRACE_MS);
+    }
     let res: Response;
     try {
       res = await this.apiFetch(
@@ -837,9 +892,7 @@ export class CollabClient {
       const state = await this.fetchFileState(fileId);
       if (!this.disposed && this.joined) {
         this.onResyncCb?.(state);
-        this.setSyncStatus(
-          this.hasPendingLocalEdits(fileId) ? "connected" : "synced",
-        );
+        this.setSyncStatus(this.statusFromOpenEdits(fileId));
       }
       return { ok: false, resynced: true, state };
     }
@@ -848,12 +901,17 @@ export class CollabClient {
       if (res.status >= 500) {
         this.bufferLocalUpdates(fileId, updates);
       }
+      this.downgradeSyncedIfUnconfirmed();
       throw await parseErrorResponse(res);
     }
 
     this.bufferedLocalUpdates.delete(fileId);
+    // A newer push of the same file carries edits this response does not confirm.
+    if (this.unconfirmedPushes.get(fileId) === pushNumber) {
+      this.clearUnconfirmedPushes(fileId);
+    }
     if (this.joined && !this.disposed) {
-      this.setSyncStatus(this.hasPendingLocalEdits() ? "connected" : "synced");
+      this.setSyncStatus(this.statusFromOpenEdits());
     }
     const response = (await res.json()) as CollabPushUpdatesResponse;
     return { ok: true, response };
@@ -1006,11 +1064,7 @@ export class CollabClient {
                   this.activeFileId === targetFileId
                 ) {
                   this.onResyncCb?.(state);
-                  this.setSyncStatus(
-                    this.hasPendingLocalEdits(targetFileId)
-                      ? "connected"
-                      : "synced",
-                  );
+                  this.setSyncStatus(this.statusFromOpenEdits(targetFileId));
                 }
               })
               .catch((err: unknown) => {
@@ -1020,9 +1074,7 @@ export class CollabClient {
                 }
               });
           } else if (this.joined && !this.disposed) {
-            this.setSyncStatus(
-              this.hasPendingLocalEdits() ? "connected" : "synced",
-            );
+            this.setSyncStatus(this.statusFromOpenEdits());
           }
         }
       },
@@ -1157,6 +1209,7 @@ export class CollabClient {
     this.clearPresenceTimer();
     this.pendingPresence = null;
     this.bufferedLocalUpdates.clear();
+    this.clearUnconfirmedPushes();
     this.participants = [];
     this.hasTeacherGuest = false;
     this.pendingHandover = null;
