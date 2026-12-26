@@ -4,7 +4,12 @@ import {
   buildAssignmentChanges,
   canEditAssignments,
   createAssignmentForm,
+  describeConflict,
+  describeDeletion,
+  describeExamEnd,
+  describeRequestProblem,
   getAssignmentOptionLabel,
+  rebaseAssignmentForm,
   sortArchivedLast,
   toLocalInputValue,
   validateAssignmentChanges,
@@ -22,6 +27,8 @@ const DETAIL: AssignmentDetail = {
   visibility: "visible",
   starterFiles: [{ path: "Main.java", content: "class Main {}\r\n" }],
   workspaceCount: 0,
+  briefingCount: 0,
+  examLocked: false,
   updatedAt: "2026-12-26T10:00:00.000Z",
 };
 
@@ -83,5 +90,94 @@ describe("Assignment editor helpers (#181)", () => {
   it("offers editing to teaching roles only", () => {
     expect((["teacher", "co_teacher", "substitute"] as const).every(canEditAssignments)).toBe(true);
     expect(([undefined, "student", "tutor"] as const).some(canEditAssignments)).toBe(false);
+  });
+
+  it("shows after a conflict what changed meanwhile, next to the own input", () => {
+    const latest: AssignmentDetail = {
+      ...DETAIL,
+      title: "Vom Kollegen",
+      visibility: "archived",
+      starterFiles: [],
+      updatedAt: "2026-12-26T11:00:00.000Z",
+    };
+    const form = {
+      ...createAssignmentForm(DETAIL),
+      title: "Von mir",
+      instructions: "Mein Auftrag",
+    };
+    expect(describeConflict(DETAIL, latest, form)).toEqual([
+      { label: "Titel", current: "Vom Kollegen", own: "Von mir" },
+      { label: "Startdateien", current: "", own: null },
+      { label: "Sichtbarkeit", current: "Archiviert", own: null },
+    ]);
+  });
+
+  it("keeps the own input on top of the latest state", () => {
+    const latest: AssignmentDetail = {
+      ...DETAIL,
+      title: "Vom Kollegen",
+      preset: "abitur_training",
+      workspaceCount: 1,
+    };
+    const rebased = rebaseAssignmentForm(DETAIL, latest, {
+      ...createAssignmentForm(DETAIL),
+      instructions: "Mein Auftrag",
+      moduleKind: "python",
+    });
+    // The module is fixed as soon as somebody opened the assignment.
+    expect(buildAssignmentChanges(latest, rebased)).toEqual({
+      instructionsMarkdown: "Mein Auftrag",
+    });
+  });
+
+  it("asks before a change ends a running 'Klausur'", () => {
+    const now = Date.parse("2027-01-31T09:00:00.000Z");
+    const exam: AssignmentDetail = {
+      ...DETAIL,
+      preset: "exam",
+      dueAt: "2027-01-31T10:00:00.000Z",
+      examLocked: true,
+    };
+    expect(describeExamEnd(exam, { visibility: "archived" }, now)).toMatch(/beendet/);
+    expect(describeExamEnd(exam, { dueAt: "2027-01-31T08:59:00.000Z" }, now)).toMatch(
+      /beendet/,
+    );
+    expect(describeExamEnd(exam, { dueAt: "2027-01-31T09:30:00.000Z" }, now)).toMatch(
+      /früher/,
+    );
+    // Nobody had opened it when the editor was loaded; that may have changed since.
+    expect(
+      describeExamEnd({ ...exam, examLocked: false }, { visibility: "archived" }, now),
+    ).toMatch(/beendet/);
+
+    expect(describeExamEnd(exam, { dueAt: "2027-01-31T11:00:00.000Z" }, now)).toBeNull();
+    expect(describeExamEnd(exam, { title: "Neu" }, now)).toBeNull();
+    expect(describeExamEnd(exam, { visibility: "archived" }, now + 7_200_000)).toBeNull();
+    expect(describeExamEnd(DETAIL, { visibility: "archived" }, now)).toBeNull();
+  });
+
+  it("explains rejected requests in German, whatever the server wrote", () => {
+    const english = { code: "x", message: "Request body is too large" };
+    expect(describeRequestProblem(401, { code: "unauthorized", message: "No session" })).toMatch(
+      /Anmeldung ist abgelaufen/,
+    );
+    expect(describeRequestProblem(413, english)).toMatch(/zusammen zu groß/);
+    expect(
+      describeRequestProblem(400, { code: "validation_error", message: "body/title must" }),
+    ).toMatch(/nicht angenommen/);
+    expect(describeRequestProblem(500, english)).toMatch(/Server/);
+    for (const status of [400, 401, 403, 404, 413, 418, 429, 500, 503]) {
+      expect(describeRequestProblem(status, english)).not.toContain(english.message);
+      expect(describeRequestProblem(status, null)).not.toBe("");
+    }
+    expect(
+      describeRequestProblem(409, { code: "assignment_has_work", message: "Geht nicht." }),
+    ).toBe("Geht nicht.");
+  });
+
+  it("mentions plenum drafts before deleting", () => {
+    expect(describeDeletion(DETAIL)).not.toMatch(/Plenum/);
+    expect(describeDeletion({ ...DETAIL, briefingCount: 1 })).toMatch(/ein Plenums-Entwurf/);
+    expect(describeDeletion({ ...DETAIL, briefingCount: 3 })).toMatch(/3 Plenums-Entwürfe/);
   });
 });

@@ -9,6 +9,12 @@ import {
 import {
   buildAssignmentChanges,
   createAssignmentForm,
+  describeConflict,
+  describeDeletion,
+  describeExamEnd,
+  describeRequestProblem,
+  DISCARD_CHANGES_QUESTION,
+  rebaseAssignmentForm,
   validateAssignmentChanges,
   type AssignmentForm,
 } from "./assignment-editor-helpers.js";
@@ -20,6 +26,8 @@ export interface AssignmentEditorProps {
   /** The course list has to be reloaded; `message` tells the teacher what happened. */
   readonly onChanged: (message: string) => void;
   readonly onClose: () => void;
+  /** Tells whether leaving the editor now would lose input. */
+  readonly onDirtyChange: (dirty: boolean) => void;
 }
 
 interface Problem {
@@ -27,15 +35,20 @@ interface Problem {
   readonly offer?: "archive" | "reload";
 }
 
-async function readProblem(res: Response): Promise<Problem> {
-  const body = (await res.json().catch(() => ({}))) as {
-    code?: string;
-    message?: string;
-  };
+interface ErrorBody {
+  readonly code?: string;
+  readonly message?: string;
+}
+
+async function readErrorBody(res: Response): Promise<ErrorBody | null> {
+  return (await res.json().catch(() => null)) as ErrorBody | null;
+}
+
+function toProblem(status: number, body: ErrorBody | null): Problem {
   return {
-    message: body.message ?? `Das hat nicht geklappt (HTTP ${res.status}).`,
-    ...(body.code === "assignment_changed" ? { offer: "reload" as const } : {}),
-    ...(body.code === "assignment_has_work" ? { offer: "archive" as const } : {}),
+    message: describeRequestProblem(status, body),
+    ...(body?.code === "assignment_changed" ? { offer: "reload" as const } : {}),
+    ...(body?.code === "assignment_has_work" ? { offer: "archive" as const } : {}),
   };
 }
 
@@ -52,10 +65,13 @@ export function AssignmentEditor({
   apiFetch,
   onChanged,
   onClose,
+  onDirtyChange,
 }: AssignmentEditorProps) {
   const [detail, setDetail] = useState<AssignmentDetail | null>(null);
   const [form, setForm] = useState<AssignmentForm | null>(null);
   const [problem, setProblem] = useState<Problem | null>(null);
+  /** Latest state on the server after somebody else changed the assignment meanwhile. */
+  const [latest, setLatest] = useState<AssignmentDetail | null>(null);
   const [busy, setBusy] = useState<boolean>(false);
   const headingRef = useRef<HTMLHeadingElement | null>(null);
 
@@ -63,10 +79,11 @@ export function AssignmentEditor({
 
   const load = useCallback(async () => {
     setProblem(null);
+    setLatest(null);
     try {
       const res = await apiFetch(url);
       if (!res.ok) {
-        setProblem(await readProblem(res));
+        setProblem(toProblem(res.status, await readErrorBody(res)));
         return;
       }
       const loaded = (await res.json()) as AssignmentDetail;
@@ -92,6 +109,22 @@ export function AssignmentEditor({
     }
   }, [isLoaded]);
 
+  const changes =
+    detail === null || form === null ? {} : buildAssignmentChanges(detail, form);
+  const isDirty = Object.keys(changes).length > 0;
+  useEffect(() => {
+    if (!isDirty) {
+      return;
+    }
+    onDirtyChange(true);
+    const onBeforeUnload = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      onDirtyChange(false);
+      window.removeEventListener("beforeunload", onBeforeUnload);
+    };
+  }, [isDirty, onDirtyChange]);
+
   const update = (changes: Partial<AssignmentForm>) =>
     setForm((prev) => (prev === null ? prev : { ...prev, ...changes }));
 
@@ -109,10 +142,18 @@ export function AssignmentEditor({
   const send = async (path: string, init: RequestInit): Promise<Response | null> => {
     setBusy(true);
     setProblem(null);
+    setLatest(null);
     try {
       const res = await apiFetch(path, init);
       if (!res.ok) {
-        setProblem(await readProblem(res));
+        const body = await readErrorBody(res);
+        if (body?.code === "assignment_changed") {
+          const latestRes = await apiFetch(url).catch(() => null);
+          if (latestRes?.ok === true) {
+            setLatest((await latestRes.json()) as AssignmentDetail);
+          }
+        }
+        setProblem(toProblem(res.status, body));
         return null;
       }
       return res;
@@ -152,8 +193,6 @@ export function AssignmentEditor({
     );
   }
 
-  const changes = buildAssignmentChanges(detail, form);
-  const isDirty = Object.keys(changes).length > 0;
   const isArchived = detail.visibility === "archived";
   const hasWork = detail.workspaceCount > 0;
 
@@ -168,6 +207,10 @@ export function AssignmentEditor({
       setProblem({ message: invalid });
       return;
     }
+    const examEnd = describeExamEnd(detail, changes, Date.now());
+    if (examEnd !== null && !window.confirm(examEnd)) {
+      return;
+    }
     const res = await send(url, {
       method: "PATCH",
       body: JSON.stringify({ expectedUpdatedAt: detail.updatedAt, ...changes }),
@@ -179,6 +222,12 @@ export function AssignmentEditor({
   };
 
   const handleArchive = async (archive: boolean) => {
+    const examEnd = archive
+      ? describeExamEnd(detail, { visibility: "archived" }, Date.now())
+      : null;
+    if (examEnd !== null && !window.confirm(examEnd)) {
+      return;
+    }
     const res = await send(url, {
       method: "PATCH",
       body: JSON.stringify({
@@ -198,7 +247,7 @@ export function AssignmentEditor({
   };
 
   const handleDelete = async () => {
-    if (!hasWork && !window.confirm(`Aufgabe „${detail.title}“ endgültig löschen?`)) {
+    if (!hasWork && !window.confirm(describeDeletion(detail))) {
       return;
     }
     // With existing work the server refuses and explains why; the reply offers archiving.
@@ -213,9 +262,19 @@ export function AssignmentEditor({
   };
 
   const handleCancel = () => {
-    if (!isDirty || window.confirm("Deine Änderungen verwerfen?")) {
+    if (!isDirty || window.confirm(DISCARD_CHANGES_QUESTION)) {
       onClose();
     }
+  };
+
+  const conflictFields = latest === null ? [] : describeConflict(detail, latest, form);
+
+  /** Continues on the latest state; the next save then replaces only the own changes. */
+  const keepOwnInput = (current: AssignmentDetail) => {
+    setForm(rebaseAssignmentForm(detail, current, form));
+    setDetail(current);
+    setLatest(null);
+    setProblem(null);
   };
 
   return (
@@ -232,6 +291,14 @@ export function AssignmentEditor({
       </div>
 
       <form class="oide-ctrl-editor" onSubmit={(e) => void handleSave(e)}>
+        {detail.examLocked ? (
+          <div role="note" class="oide-ctrl-banner oide-ctrl-banner--warning">
+            Lernende bearbeiten diese Klausur gerade. Titel, Auftrag, Modus und Startdateien
+            lassen sich erst wieder ändern, wenn der Abgabetermin vorbei ist oder du die Aufgabe
+            archivierst.
+          </div>
+        ) : null}
+
         <label class="oide-ctrl-field">
           <span class="oide-ctrl-field-label">Titel</span>
           <input
@@ -364,15 +431,57 @@ export function AssignmentEditor({
         {problem !== null ? (
           <div role="alert" class="oide-ctrl-banner oide-ctrl-banner--error">
             <span>{problem.message}</span>
+            {conflictFields.length > 0 ? (
+              <div class="oide-ctrl-editor-conflict">
+                {conflictFields.map((field) => (
+                  <div key={field.label} class="oide-ctrl-form-grid">
+                    <label class="oide-ctrl-field">
+                      <span class="oide-ctrl-field-label">{field.label} – aktueller Stand</span>
+                      <textarea
+                        class="oide-ctrl-textarea"
+                        readOnly
+                        rows={Math.min(8, field.current.split("\n").length)}
+                        placeholder="(leer)"
+                        value={field.current}
+                      />
+                    </label>
+                    {field.own !== null ? (
+                      <label class="oide-ctrl-field">
+                        <span class="oide-ctrl-field-label">{field.label} – deine Eingabe</span>
+                        <textarea
+                          class="oide-ctrl-textarea"
+                          readOnly
+                          rows={Math.min(8, field.own.split("\n").length)}
+                          placeholder="(leer)"
+                          value={field.own}
+                        />
+                      </label>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            ) : null}
             {problem.offer === "reload" ? (
-              <div>
+              <div class="oide-ctrl-row">
+                {latest !== null && isDirty ? (
+                  <button
+                    type="button"
+                    class="oide-btn oide-ctrl-touch-btn"
+                    disabled={busy}
+                    onClick={() => keepOwnInput(latest)}
+                  >
+                    Mit meinen Eingaben weiterarbeiten
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   class="oide-btn oide-ctrl-touch-btn"
                   disabled={busy}
                   onClick={() => void load()}
                 >
-                  Eingaben verwerfen und aktuellen Stand laden
+                  {isDirty
+                    ? "Eingaben verwerfen und aktuellen Stand laden"
+                    : "Aktuellen Stand laden"}
                 </button>
               </div>
             ) : null}

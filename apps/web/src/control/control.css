@@ -1236,6 +1236,14 @@
     flex-wrap: wrap;
   }
 
+  .oide-ctrl-editor-conflict {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
   .oide-ctrl-editor-spacer {
     flex: 1 1 auto;
   }

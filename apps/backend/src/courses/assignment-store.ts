@@ -123,6 +123,17 @@ export function countAssignmentWorkspaces(
   return row.n;
 }
 
+/** Plenum drafts (`assignment_briefings`), which the schema deletes along with the assignment. */
+export function countAssignmentBriefings(
+  db: DatabaseSync,
+  assignmentId: number,
+): number {
+  const row = db
+    .prepare("SELECT COUNT(*) AS n FROM assignment_briefings WHERE assignment_id = ?")
+    .get(assignmentId) as { n: number };
+  return row.n;
+}
+
 function parseConfig(configJson: string): Record<string, unknown> {
   const parsed: unknown = JSON.parse(configJson);
   return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
@@ -180,29 +191,32 @@ function assertValidStarterFiles(files: readonly AssignmentStarterFile[]): void 
   }
 }
 
-/** True while an exam of this assignment is open or a learner is still writing it. */
+/**
+ * True while an exam of this assignment is running or being collected. Only the state of the exam
+ * counts: attempts nobody handed in stay 'writing' after the exam is closed.
+ */
 function hasRunningExam(db: DatabaseSync, assignmentId: number): boolean {
   return (
     db
       .prepare(
         `SELECT 1 AS ok
            FROM exams e
-          WHERE e.assignment_id = ?
-            AND (e.state IN ('running', 'collecting')
-                 OR EXISTS (SELECT 1 FROM exam_attempts ea
-                             WHERE ea.exam_id = e.id AND ea.state = 'writing'))
-         UNION ALL
-         SELECT 1
-           FROM workspaces w
-           JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
-          WHERE w.assignment_id = ? AND ea.state = 'writing'
-         LIMIT 1`,
+          WHERE e.state IN ('running', 'collecting')
+            AND (e.assignment_id = ?
+                 OR e.id IN (SELECT ea.exam_id
+                               FROM workspaces w
+                               JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
+                              WHERE w.assignment_id = ?))
+          LIMIT 1`,
       )
       .get(assignmentId, assignmentId) !== undefined
   );
 }
 
-/** Writable workspaces of learners; trial runs of course staff do not count. */
+/**
+ * Writable workspaces of learners. Trial runs of course staff do not count, nor do exam attempts,
+ * which `hasRunningExam` covers.
+ */
 function hasOpenLearnerWork(db: DatabaseSync, assignmentId: number): boolean {
   return (
     db
@@ -212,12 +226,27 @@ function hasOpenLearnerWork(db: DatabaseSync, assignmentId: number): boolean {
            JOIN users u ON u.id = w.owner_id
            LEFT JOIN course_memberships cm
                   ON cm.course_id = w.course_id AND cm.user_id = w.owner_id
-          WHERE w.assignment_id = ? AND w.is_readonly = 0
+          WHERE w.assignment_id = ? AND w.is_readonly = 0 AND w.exam_attempt_id IS NULL
             AND COALESCE(cm.role, u.school_role) = 'student'
           LIMIT 1`,
       )
       .get(assignmentId) !== undefined
   );
+}
+
+/**
+ * Learners may be working on the assignment right now: somebody opened it, its due date has not
+ * passed and it is not archived. Nothing ever closes a workspace of a 'Klausur' assignment, so
+ * the due date or archiving has to end it.
+ */
+function isInProgress(db: DatabaseSync, row: AssignmentRow): boolean {
+  const isOver = row.due_at !== null && Date.parse(row.due_at) <= Date.now();
+  return row.visibility !== "archived" && !isOver && hasOpenLearnerWork(db, row.id);
+}
+
+/** True while learners write this 'Klausur', which locks everything they work on. */
+export function isExamLocked(db: DatabaseSync, row: AssignmentRow): boolean {
+  return row.preset === "exam" && isInProgress(db, row);
 }
 
 /** Strictly increasing, so two changes within one millisecond never share a token. */
@@ -236,7 +265,7 @@ function assertUnchangedSince(
   if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== current.updated_at) {
     throw new AssignmentWriteError(
       "assignment_changed",
-      "Diese Aufgabe wurde inzwischen von jemand anderem geändert. Es wurde nichts überschrieben. Lade den aktuellen Stand und übernimm deine Änderung noch einmal.",
+      "Diese Aufgabe wurde inzwischen von jemand anderem geändert. Es wurde nichts überschrieben.",
     );
   }
 }
@@ -299,6 +328,10 @@ export interface AssignmentUpdateResult {
  * Applies `patch` to an assignment. Files in already opened workspaces are never touched: starter
  * files are only copied when somebody opens the assignment for the first time. Instructions are
  * read from the assignment on every load, so everybody sees the new text at once.
+ *
+ * A patch that changes nothing succeeds even with an outdated token: the reply to the first save
+ * may have got lost. The locks look at the stored state, so one request cannot end a 'Klausur'
+ * and change its content.
  */
 export function updateAssignment(
   db: DatabaseSync,
@@ -306,8 +339,6 @@ export function updateAssignment(
   patch: AssignmentPatch,
   options: { readonly expectedUpdatedAt?: string } = {},
 ): AssignmentUpdateResult {
-  assertUnchangedSince(current, options.expectedUpdatedAt);
-
   if (patch.starterFiles !== undefined) {
     assertValidStarterFiles(patch.starterFiles);
   }
@@ -350,15 +381,16 @@ export function updateAssignment(
   if (
     contentChanged &&
     (current.preset === "exam" || next.preset === "exam") &&
-    hasOpenLearnerWork(db, current.id)
+    isInProgress(db, current)
   ) {
     throw new AssignmentWriteError(
       "assignment_exam_running",
       current.preset === "exam"
-        ? "Lernende bearbeiten diese Klausur bereits. Ändern lassen sich nur noch der Abgabetermin und das Archivieren."
-        : "Lernende bearbeiten diese Aufgabe bereits. Sie lässt sich deshalb nicht mehr in eine Klausur umwandeln.",
+        ? "Lernende bearbeiten diese Klausur gerade. Titel, Auftrag, Modus und Startdateien lassen sich erst wieder ändern, wenn der Abgabetermin vorbei ist oder du die Aufgabe archivierst."
+        : "Lernende bearbeiten diese Aufgabe gerade. In eine Klausur lässt sie sich erst umwandeln, wenn der Abgabetermin vorbei ist oder du sie archivierst.",
     );
   }
+  assertUnchangedSince(current, options.expectedUpdatedAt);
   if (next.kind !== current.kind && countAssignmentWorkspaces(db, current.id) > 0) {
     throw new AssignmentWriteError(
       "assignment_kind_locked",

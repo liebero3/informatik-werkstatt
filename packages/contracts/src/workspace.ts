@@ -191,6 +191,13 @@ export const AssignmentDetailSchema = Type.Object({
   starterFiles: AssignmentStarterFilesSchema,
   /** Number of workspaces that were already opened for this assignment. */
   workspaceCount: Type.Integer({ minimum: 0 }),
+  /** Number of plenum drafts that are deleted together with this assignment. */
+  briefingCount: Type.Integer({ minimum: 0 }),
+  /**
+   * Learners are writing this 'Klausur': only due date, block and visibility can be changed until
+   * the due date has passed or the assignment is archived.
+   */
+  examLocked: Type.Boolean(),
   /** Opaque concurrency token, sent back as `expectedUpdatedAt`. */
   updatedAt: Type.String({ minLength: 1, maxLength: 64 }),
 });

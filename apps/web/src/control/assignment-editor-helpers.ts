@@ -7,6 +7,9 @@ import type {
   PedagogicalPreset,
   UpdateAssignmentRequest,
 } from "@oide/contracts";
+import { getModuleKindLabelDe, getPresetLabelDe } from "./cockpit-nav-helpers.js";
+
+export const DISCARD_CHANGES_QUESTION = "Deine Änderungen verwerfen?";
 
 /** Course roles that may change assignments; mirrors `canManageCourse` in the backend. */
 export function canEditAssignments(role: CourseRole | undefined): boolean {
@@ -107,4 +110,150 @@ export function validateAssignmentChanges(changes: AssignmentChanges): string | 
     return "Bitte jeder Startdatei einen Namen geben.";
   }
   return null;
+}
+
+export interface ConflictField {
+  readonly label: string;
+  /** Latest value on the server; empty when the field was cleared. */
+  readonly current: string;
+  /** Own input when the teacher changed the same field, otherwise `null`. */
+  readonly own: string | null;
+}
+
+const CONFLICT_FIELDS: readonly {
+  readonly label: string;
+  readonly read: (form: AssignmentForm) => string;
+}[] = [
+  { label: "Titel", read: (f) => f.title },
+  { label: "Auftrag", read: (f) => f.instructions },
+  {
+    label: "Abgabe bis",
+    read: (f) =>
+      f.dueLocal === ""
+        ? ""
+        : new Date(f.dueLocal).toLocaleString("de-DE", {
+            dateStyle: "medium",
+            timeStyle: "short",
+          }),
+  },
+  { label: "Modus", read: (f) => getPresetLabelDe(f.preset) },
+  { label: "Modul", read: (f) => getModuleKindLabelDe(f.moduleKind) },
+  {
+    label: "Startdateien",
+    read: (f) => f.files.map((file) => `${file.path}\n${file.content}`).join("\n\n"),
+  },
+];
+
+/** What somebody else changed between `base` (loaded into the editor) and `latest`. */
+export function describeConflict(
+  base: AssignmentDetail,
+  latest: AssignmentDetail,
+  form: AssignmentForm,
+): readonly ConflictField[] {
+  const baseForm = createAssignmentForm(base);
+  const latestForm = createAssignmentForm(latest);
+  const fields = CONFLICT_FIELDS.flatMap(({ label, read }) => {
+    const [before, current, own] = [read(baseForm), read(latestForm), read(form)];
+    return current === before ? [] : [{ label, current, own: own === before ? null : own }];
+  });
+  return latest.visibility === base.visibility
+    ? fields
+    : [
+        ...fields,
+        {
+          label: "Sichtbarkeit",
+          current: latest.visibility === "archived" ? "Archiviert" : "Sichtbar",
+          own: null,
+        },
+      ];
+}
+
+/** Puts the teacher's own changes on top of the latest state, so they can be saved again. */
+export function rebaseAssignmentForm(
+  base: AssignmentDetail,
+  latest: AssignmentDetail,
+  form: AssignmentForm,
+): AssignmentForm {
+  const own = buildAssignmentChanges(base, form);
+  return {
+    ...createAssignmentForm(latest),
+    ...(own.title !== undefined ? { title: form.title } : {}),
+    ...(own.instructionsMarkdown !== undefined ? { instructions: form.instructions } : {}),
+    ...(own.moduleKind !== undefined && latest.workspaceCount === 0
+      ? { moduleKind: form.moduleKind }
+      : {}),
+    ...(own.preset !== undefined ? { preset: form.preset } : {}),
+    ...(own.dueAt !== undefined ? { dueLocal: form.dueLocal } : {}),
+    ...(own.starterFiles !== undefined ? { files: form.files } : {}),
+  };
+}
+
+/**
+ * Question to ask before `changes` end a 'Klausur' (or end it earlier), which also unlocks its
+ * content; `null` when they do not. Does not rely on `examLocked` alone, because learners may
+ * have started since the editor was opened.
+ */
+export function describeExamEnd(
+  detail: AssignmentDetail,
+  changes: AssignmentChanges,
+  nowMs: number,
+): string | null {
+  const currentDue = detail.dueAt === undefined ? Infinity : Date.parse(detail.dueAt);
+  if (
+    detail.preset !== "exam" ||
+    detail.visibility === "archived" ||
+    currentDue <= nowMs
+  ) {
+    return null;
+  }
+  const nextDue = typeof changes.dueAt === "string" ? Date.parse(changes.dueAt) : Infinity;
+  if (changes.visibility === "archived" || nextDue <= nowMs) {
+    return `Damit gilt die Klausur „${detail.title}“ sofort als beendet, auch wenn noch jemand daran schreibt. Auftrag, Modus und Startdateien lassen sich danach wieder ändern. Klausur jetzt beenden?`;
+  }
+  if (detail.examLocked && Number.isFinite(currentDue) && nextDue < currentDue) {
+    return `Lernende schreiben die Klausur „${detail.title}“ gerade. Mit dem neuen Abgabetermin endet sie früher als bisher. Termin vorziehen?`;
+  }
+  return null;
+}
+
+export function describeDeletion(detail: AssignmentDetail): string {
+  const drafts =
+    detail.briefingCount === 0
+      ? ""
+      : detail.briefingCount === 1
+        ? " Dabei wird auch ein Plenums-Entwurf zu dieser Aufgabe gelöscht."
+        : ` Dabei werden auch ${detail.briefingCount} Plenums-Entwürfe zu dieser Aufgabe gelöscht.`;
+  return `Aufgabe „${detail.title}“ endgültig löschen?${drafts}`;
+}
+
+/**
+ * German explanation of a rejected request. Only the assignment rules answer in German; messages
+ * of the web server itself (expired session, size limit, validation) are English.
+ */
+export function describeRequestProblem(
+  status: number,
+  body: { readonly code?: string; readonly message?: string } | null,
+): string {
+  if (
+    body?.message !== undefined &&
+    (body.code?.startsWith("assignment_") === true || body.code === "invalid_starter_files")
+  ) {
+    return body.message;
+  }
+  switch (status) {
+    case 401:
+      return "Deine Anmeldung ist abgelaufen. Es wurde nichts gespeichert. Kopiere deine Eingaben und melde dich dann neu an.";
+    case 403:
+      return "Du darfst die Aufgaben dieses Kurses nicht bearbeiten.";
+    case 404:
+      return "Diese Aufgabe gibt es nicht mehr.";
+    case 413:
+      return "Auftrag und Startdateien sind zusammen zu groß (höchstens 1 MB). Es wurde nichts gespeichert. Kürze sie oder entferne eine Datei.";
+    case 429:
+      return "Das waren gerade zu viele Anfragen. Warte einen Moment und versuche es noch einmal.";
+    default:
+      return status >= 500
+        ? "Auf dem Server ist ein Fehler aufgetreten. Deine Eingaben stehen noch hier. Versuche es gleich noch einmal."
+        : "Der Server hat die Eingaben nicht angenommen. Prüfe Titel, Abgabetermin und Dateinamen.";
+  }
 }

@@ -440,29 +440,106 @@ describe("Editing, archiving and deleting course assignments (#181)", () => {
     expect((await patch(teacher, assignment, { title: "Neu" })).statusCode).toBe(200);
   });
 
-  it("freezes a 'Klausur' assignment once learners work on it, but not for a teacher's trial run", async () => {
-    const assignment = await create({ preset: "exam" });
+  it("locks a 'Klausur' for learners' sake until its due date, but not for a teacher's trial run", async () => {
+    const assignment = await create({ preset: "exam", dueAt: "2099-01-31T10:00:00.000Z" });
     await open(teacher, assignment.id);
     const fixed = await patch(teacher, assignment, { instructionsMarkdown: "Tippfehler behoben" });
     expect(fixed.statusCode).toBe(200);
+    expect(fixed.json()).toMatchObject({ examLocked: false });
 
     const ws = await open(student, assignment.id);
-    const current = fixed.json() as AssignmentDetail;
-    for (const change of [{ instructionsMarkdown: "Anders" }, { preset: "practice" }]) {
+    const current = await read(assignment.id);
+    expect(current.examLocked).toBe(true);
+    for (const change of [
+      { instructionsMarkdown: "Anders" },
+      { preset: "practice" },
+      { title: "Anders" },
+      // Moving the due date does not smuggle other changes in.
+      { title: "Anders", dueAt: "2020-01-31T10:00:00.000Z" },
+    ]) {
       const res = await patch(teacher, current, change);
       expect(res.statusCode).toBe(409);
-      expect((res.json() as { code: string }).code).toBe("assignment_exam_running");
+      const body = res.json() as { code: string; message: string };
+      expect(body.code).toBe("assignment_exam_running");
+      expect(body.message).toMatch(/Abgabetermin.*archivier/);
     }
-    const extended = await patch(teacher, current, { dueAt: "2027-01-31T10:00:00.000Z" });
-    expect(extended.statusCode).toBe(200);
 
-    backend.dbManager.writeTx((db) => {
-      db.prepare("UPDATE workspaces SET is_readonly = 1 WHERE id = ?").run(Number(ws.id));
-    });
-    const reopened = await patch(teacher, extended.json() as AssignmentDetail, {
+    const over = await patch(teacher, current, { dueAt: "2020-01-31T10:00:00.000Z" });
+    expect(over.statusCode).toBe(200);
+    expect(over.json()).toMatchObject({ examLocked: false });
+    const reopened = await patch(teacher, over.json() as AssignmentDetail, {
+      title: "Zum Üben",
       preset: "practice",
+      instructionsMarkdown: "Nachbesprechung",
     });
     expect(reopened.statusCode).toBe(200);
+    const after = await open(student, assignment.id);
+    expect(after.files).toEqual(ws.files);
+    expect(after.updatedAt).toBe(ws.updatedAt);
+  });
+
+  it("unlocks a 'Klausur' without due date by archiving it", async () => {
+    const assignment = await create({ preset: "exam" });
+    await open(student, assignment.id);
+    expect((await patch(teacher, assignment, { title: "Neu" })).statusCode).toBe(409);
+
+    const archived = await patch(teacher, assignment, { visibility: "archived" });
+    expect(archived.json()).toMatchObject({ visibility: "archived", examLocked: false });
+    const changed = await patch(teacher, archived.json() as AssignmentDetail, { title: "Neu" });
+    expect(changed.statusCode).toBe(200);
+  });
+
+  it("is not blocked by an attempt nobody handed in once the exam is over", async () => {
+    const assignment = await create({ preset: "exam" });
+    const examId = linkExam(assignment.id, "running");
+    backend.dbManager.writeTx((db) => {
+      const attemptId = Number(
+        db
+          .prepare("INSERT INTO exam_attempts (exam_id, user_id, state) VALUES (?, ?, 'writing')")
+          .run(examId, student.userId).lastInsertRowid,
+      );
+      db.prepare(
+        `INSERT INTO workspaces (owner_id, course_id, assignment_id, exam_attempt_id, kind, name, is_readonly)
+         VALUES (?, ?, ?, ?, 'java', 'Exam', 0)`,
+      ).run(student.userId, courseId, Number(assignment.id), attemptId);
+    });
+    expect((await patch(teacher, assignment, { title: "Neu" })).statusCode).toBe(409);
+
+    let current: AssignmentDetail = assignment;
+    for (const state of ["collecting", "closed", "archived"]) {
+      const moved = await call(teacher, "POST", `/exams/${examId}/state`, { state });
+      expect(moved.statusCode).toBe(200);
+      const res = await patch(teacher, current, { title: `Neu ${state}` });
+      expect(res.statusCode).toBe(state === "collecting" ? 409 : 200);
+      if (res.statusCode === 200) {
+        current = res.json() as AssignmentDetail;
+      }
+    }
+  });
+
+  it("answers a repeated save as unchanged when only the first reply got lost", async () => {
+    const assignment = await create();
+    const change = { title: "Neu", starterFiles: [{ path: "A.java", content: "class A {}" }] };
+    const saved = (await patch(teacher, assignment, change)).json() as AssignmentDetail;
+
+    const repeated = await patch(teacher, assignment, change);
+    expect(repeated.statusCode).toBe(200);
+    expect(repeated.json()).toEqual(saved);
+    // Rights still come first, and a real change still needs the current state.
+    expect((await patch(student, assignment, change)).statusCode).toBe(403);
+    expect((await patch(teacher, assignment, { title: "Anders" })).statusCode).toBe(409);
+  });
+
+  it("names the plenum drafts that would be deleted along with an assignment", async () => {
+    const assignment = await create();
+    expect(assignment.briefingCount).toBe(0);
+    backend.dbManager.writeTx((db) => {
+      db.prepare(
+        `INSERT INTO assignment_briefings (assignment_id, model_label, briefing_json)
+         VALUES (?, 'test', '{}')`,
+      ).run(Number(assignment.id));
+    });
+    expect((await read(assignment.id)).briefingCount).toBe(1);
   });
 
   it("upserts by course and slug, repeatable and inside a surrounding transaction", async () => {

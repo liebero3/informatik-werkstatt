@@ -54,6 +54,7 @@ import {
 } from "./cockpit-nav-helpers.js";
 import {
   canEditAssignments,
+  DISCARD_CHANGES_QUESTION,
   getAssignmentOptionLabel,
   sortArchivedLast,
 } from "./assignment-editor-helpers.js";
@@ -153,6 +154,17 @@ export function CockpitApp() {
     readonly assignmentId: string;
     readonly courseId: string;
   } | null>(null);
+  const editorDirtyRef = useRef<boolean>(false);
+  const handleEditorDirtyChange = useCallback((dirty: boolean) => {
+    editorDirtyRef.current = dirty;
+  }, []);
+  const confirmDiscardEditor = () =>
+    !editorDirtyRef.current || window.confirm(DISCARD_CHANGES_QUESTION);
+
+  // Replies that arrive after another course was selected must not show up there.
+  const selectedCourseIdRef = useRef<string>(selectedCourseId);
+  selectedCourseIdRef.current = selectedCourseId;
+  const assignmentsRequestRef = useRef<number>(0);
 
   // Collapsible Course & Assignment creation drawer (behind explicit action)
   const [showCreateForms, setShowCreateForms] = useState<boolean>(false);
@@ -317,20 +329,32 @@ export function CockpitApp() {
         setAssignments([]);
         return;
       }
+      assignmentsRequestRef.current += 1;
+      const requestNo = assignmentsRequestRef.current;
+      const isOutdated = () =>
+        requestNo !== assignmentsRequestRef.current ||
+        courseId !== selectedCourseIdRef.current;
       setAssignmentsLoading(true);
       try {
         const res = await apiFetch(
           `${OIDE_API_PREFIX}/courses/${encodeURIComponent(courseId)}/assignments`,
         );
+        if (isOutdated()) {
+          return;
+        }
         if (!res.ok) {
           throw new Error(
             `Aufgaben konnten nicht geladen werden (HTTP ${res.status})`,
           );
         }
         const list = (await res.json()) as AssignmentSummary[];
-        setAssignments(sortArchivedLast(list));
+        if (!isOutdated()) {
+          setAssignments(sortArchivedLast(list));
+        }
       } finally {
-        setAssignmentsLoading(false);
+        if (requestNo === assignmentsRequestRef.current) {
+          setAssignmentsLoading(false);
+        }
       }
     },
     [apiFetch],
@@ -723,6 +747,10 @@ export function CockpitApp() {
       setErrorMsg("Bitte einen Aufgabentitel eingeben.");
       return;
     }
+    // The new assignment opens in the editor and replaces the one that is open there.
+    if (!confirmDiscardEditor()) {
+      return;
+    }
     const res = await apiFetch(
       `${OIDE_API_PREFIX}/courses/${encodeURIComponent(selectedCourseId)}/assignments`,
       {
@@ -748,9 +776,13 @@ export function CockpitApp() {
     const created = (await res.json()) as AssignmentSummary;
     setNewAssignTitle("");
     setNewAssignSlug("");
-    await loadAssignments(selectedCourseId);
-    setSelectedAssignmentId(created.id);
     setShowCreateForms(false);
+    if (selectedCourseIdRef.current !== created.courseId) {
+      setNotice(`Aufgabe „${created.title}“ erstellt.`);
+      return;
+    }
+    await loadAssignments(created.courseId);
+    setSelectedAssignmentId(created.id);
     setEditing({ assignmentId: created.id, courseId: created.courseId });
     setNotice(
       `Aufgabe „${created.title}“ (${getModuleKindLabelDe(created.moduleKind)}) erstellt. Ergänze jetzt Auftrag und Startdateien.`,
@@ -760,7 +792,8 @@ export function CockpitApp() {
   const handleAssignmentChanged = (message: string) => {
     setErrorMsg(null);
     setNotice(message);
-    void loadAssignments(selectedCourseId).catch((err: unknown) => {
+    // Not the course of this render: another one may have been selected while saving.
+    void loadAssignments(selectedCourseIdRef.current).catch((err: unknown) => {
       setErrorMsg(
         err instanceof Error ? err.message : "Fehler beim Laden der Aufgaben",
       );
@@ -800,6 +833,9 @@ export function CockpitApp() {
               class="oide-btn oide-ctrl-touch-btn"
               aria-label={`${assign.title} bearbeiten`}
               onClick={() => {
+                if (!confirmDiscardEditor()) {
+                  return;
+                }
                 setNotice(null);
                 setEditing({
                   assignmentId: assign.id,
@@ -1101,6 +1137,9 @@ export function CockpitApp() {
                   type="button"
                   class="oide-btn oide-btn--compact"
                   onClick={() => {
+                    if (!confirmDiscardEditor()) {
+                      return;
+                    }
                     resetBeamerState();
                     void authClient.logout();
                     setNotice("Abgemeldet.");
@@ -1704,7 +1743,12 @@ export function CockpitApp() {
                     assignmentId={editing.assignmentId}
                     apiFetch={apiFetch}
                     onChanged={handleAssignmentChanged}
-                    onClose={() => setEditing(null)}
+                    onClose={() =>
+                      setEditing((open) =>
+                        open?.assignmentId === editing.assignmentId ? null : open,
+                      )
+                    }
+                    onDirtyChange={handleEditorDirtyChange}
                   />
                 </div>
               ) : null}

@@ -1,4 +1,5 @@
 import { Type, type Static } from "typebox";
+import type { DatabaseSync } from "node:sqlite";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import {
   ApiErrorSchema,
@@ -34,10 +35,12 @@ import {
 import {
   ASSIGNMENT_COLUMNS,
   AssignmentWriteError,
+  countAssignmentBriefings,
   countAssignmentWorkspaces,
   createAssignment,
   deleteAssignment,
   getAssignment,
+  isExamLocked,
   readStarterFiles,
   updateAssignment,
   type AssignmentRow,
@@ -197,15 +200,14 @@ function mapAssignmentSummary(row: AssignmentRow): AssignmentSummary {
   };
 }
 
-function mapAssignmentDetail(
-  row: AssignmentRow,
-  workspaceCount: number,
-): AssignmentDetail {
+function readAssignmentDetail(db: DatabaseSync, row: AssignmentRow): AssignmentDetail {
   return {
     ...mapAssignmentSummary(row),
     visibility: row.visibility,
     starterFiles: [...readStarterFiles(row)],
-    workspaceCount,
+    workspaceCount: countAssignmentWorkspaces(db, row.id),
+    briefingCount: countAssignmentBriefings(db, row.id),
+    examLocked: isExamLocked(db, row),
     updatedAt: row.updated_at,
   };
 }
@@ -604,6 +606,7 @@ export function registerCourseRoutes(
                ${visibilityJoin}
               WHERE c.id IN (${placeholders})
                 AND a.due_at IS NOT NULL
+                AND a.visibility != 'archived'
                 ${visibilityFilter}
               ORDER BY a.due_at ASC, a.id ASC
               LIMIT 8`,
@@ -955,10 +958,8 @@ export function registerCourseRoutes(
           .send({ code: managed.code, message: managed.message });
       }
       const { assignment } = managed;
-      const workspaceCount = dbManager.read((db) =>
-        countAssignmentWorkspaces(db, assignment.id),
-      );
-      return reply.code(200).send(mapAssignmentDetail(assignment, workspaceCount));
+      const detail = dbManager.read((db) => readAssignmentDetail(db, assignment));
+      return reply.code(200).send(detail);
     },
   );
 
@@ -1007,10 +1008,7 @@ export function registerCourseRoutes(
           const updated = updateAssignment(db, assignment, patch, {
             expectedUpdatedAt,
           });
-          return mapAssignmentDetail(
-            updated.assignment,
-            countAssignmentWorkspaces(db, assignment.id),
-          );
+          return readAssignmentDetail(db, updated.assignment);
         }, "assignments:update");
         return reply.code(200).send(detail);
       } catch (err: unknown) {
