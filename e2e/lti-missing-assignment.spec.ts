@@ -314,4 +314,125 @@ test.describe("#182 LTI launch of an assignment that does not exist yet", () => 
     await page.goto(assignmentUrl);
     await expect(page.getByText("Bitte melde dich an, um die gewählte Aufgabe")).toBeVisible();
   });
+
+  test("the notice forgets earlier checks and the previous account", async ({ page }) => {
+    await launch(page, registerPlatform(), "Tom Lehrend", "Instructor", {
+      custom_assignment_slug: "q1-java/listen",
+    });
+    const panel = page.getByRole("region", { name: "Diese Aufgabe gibt es noch nicht" });
+    await expect(panel).toBeVisible();
+    const missingUrl = page.url();
+    await panel.getByRole("button", { name: "Erneut versuchen" }).click();
+    await expect(panel.getByRole("status")).toContainText("geprüft um");
+
+    // Coming back later is a first look again.
+    await panel.getByRole("button", { name: "Zum Kurs" }).click();
+    await page.goBack();
+    await expect(page).toHaveURL(missingUrl);
+    await expect(panel).toBeVisible();
+    await expect(panel.getByRole("status")).toBeEmpty();
+
+    // Someone outside the course signs in and goes back to the teacher's address.
+    await panel.getByRole("button", { name: "Zum Kurs" }).click();
+    await page.getByRole("button", { name: "Abmelden" }).click();
+    await page.getByRole("button", { name: "Dev: Schüler", exact: true }).click();
+    await expect(page.getByText(/Schüler:in \(Dev\)/).first()).toBeVisible();
+    await page.goBack();
+    await expect(page).toHaveURL(missingUrl);
+    await expect(page.getByText("wurde nicht gefunden oder du bist nicht")).toBeVisible();
+    await expect(page.locator("#oide-missing-assignment-title")).toHaveCount(0);
+    await expect(page.getByRole("form", { name: "Aufgabe anlegen" })).toHaveCount(0);
+  });
+
+  for (const saveWorks of [true, false]) {
+    test(`going back from an open assignment ${saveWorks ? "saves it and shows the notice" : "keeps it open if saving fails"}`, async ({
+      page,
+    }) => {
+      const platform = registerPlatform();
+      const teacher = "Tom Lehrend";
+      await launch(page, platform, teacher, "Instructor", {
+        resource_link_id: "rl-existing",
+        resource_link_title: "Vorhanden",
+        custom_assignment_slug: "q1-java/vorhanden",
+        custom_module_kind: "java",
+      });
+      await page.getByRole("button", { name: "Aufgabe anlegen" }).click();
+      const editor = page.locator(".cm-editor .cm-content").first();
+      await expect(editor).toBeVisible();
+
+      await launch(page, platform, teacher, "Instructor", {
+        custom_assignment_slug: "q1-java/fehlt",
+      });
+      const panel = page.getByRole("region", { name: "Diese Aufgabe gibt es noch nicht" });
+      await expect(panel).toBeVisible();
+      await page
+        .getByRole("region", { name: "Meine Kurse und Aufgaben" })
+        .getByRole("button", { name: /^(Öffnen|Weiterarbeiten)$/ })
+        .first()
+        .click();
+      await expect(page).toHaveURL(/q1-java%2Fvorhanden$/);
+      await expect(editor).toBeVisible();
+
+      if (!saveWorks) {
+        await page.route("**/api/v2/workspaces/*/files/*", (route) =>
+          route.request().method() === "GET"
+            ? route.continue()
+            : route.fulfill({ status: 503, json: { error: "service_unavailable" } }),
+        );
+      }
+      const marker = "// kurz vor Zurueck";
+      await editor.click();
+      await page.keyboard.press("Control+Home");
+      await page.keyboard.type(`${marker}\n`, { delay: 0 });
+      await page.goBack();
+      await expect(page).toHaveURL(/q1-java%2Ffehlt$/);
+
+      if (saveWorks) {
+        await expect(panel).toBeVisible();
+        await expect(editor).toHaveCount(0);
+        await page.goForward();
+        await expect(editor).toContainText(marker);
+      } else {
+        await expect(page.getByText("Deine letzten Änderungen sind noch nicht")).toBeVisible();
+        await expect(editor).toContainText(marker);
+      }
+    });
+  }
+
+  test("a rejected sign-in code leaves nothing of its link behind", async ({ page, request }) => {
+    const login = await request.post(`${BASE_URL}/api/v2/auth/dev-login`, {
+      data: { username: "demo-teacher", role: "teacher", mode: "bearer" },
+    });
+    const { accessToken } = (await login.json()) as { accessToken: string };
+    const courses = (await (
+      await request.get(`${BASE_URL}/api/v2/courses`, {
+        headers: { authorization: `Bearer ${accessToken}` },
+      })
+    ).json()) as Array<{ id: string; slug: string; role: string }>;
+    const course = courses.find((item) => item.role === "teacher")!;
+    const openAsTeacher = async (fragment: Record<string, string>) => {
+      await page.goto("about:blank");
+      await page.goto(
+        `/app/dock-handoff#${new URLSearchParams({ code: "abgelaufen", course: course.id, ...fragment })}`,
+      );
+      await expect(page.getByText("Einmal-Anmeldecode ungültig")).toBeVisible();
+      await page.getByRole("button", { name: "Dev: Lehrkraft", exact: true }).click();
+      await expect(
+        page
+          .getByRole("region", { name: "Meine Kurse und Aufgaben" })
+          .getByRole("button", { pressed: true }),
+      ).toBeVisible();
+    };
+
+    await openAsTeacher({ badLink: "1", badSlug: "4711" });
+    await expect(page.locator("#oide-missing-assignment-title")).toHaveCount(0);
+
+    await openAsTeacher({
+      next: `/app/kurs/${encodeURIComponent(course.slug)}/${encodeURIComponent("e2e/gibt-es-nicht")}`,
+      title: "Untergeschoben",
+      kind: "java",
+    });
+    const form = page.getByRole("form", { name: "Aufgabe anlegen" });
+    await expect(form.getByRole("textbox", { name: "Titel", exact: true })).toHaveValue("");
+  });
 });
