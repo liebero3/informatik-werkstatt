@@ -472,6 +472,49 @@ describe.each<DockKind>(["lti11", "lti13"])(
       expect(boundAssignmentIds(backend)).toEqual([ids["q1/listen"]]);
     });
 
+    it("keeps the binding's identity and its waiting grades when it is updated or moved", async () => {
+      const harness = await createHarness();
+      const { backend, launch } = harness;
+      const ids = await seedAssignments(harness, [{ slug: "q1/a" }, { slug: "q1/b" }]);
+      const start = (custom: Record<string, string>) =>
+        launch({ user: "s1", role: "Learner", resourceLinkId: "rl-1", title: "A", custom });
+      const readBinding = () =>
+        backend.dbManager.read((db) =>
+          db
+            .prepare(
+              `SELECT b.id, b.created_at, b.sync_mode, b.target_id,
+                      json_extract(b.metadata_json, '$.assignmentSlug') AS slug,
+                      (SELECT count(*) FROM lms_grade_outbox o WHERE o.binding_id = b.id) AS grades
+                 FROM dock_bindings b WHERE b.target_type = 'assignment'`,
+            )
+            .all()
+            .map((row) => ({ ...row })),
+        );
+
+      const { userId } = await start({ template_slug: "q1/a" });
+      backend.dbManager.writeTx((db) => {
+        db.prepare(
+          `UPDATE dock_bindings SET created_at = '2026-01-01T00:00:00.000Z', sync_mode = 'manual'
+            WHERE target_type = 'assignment'`,
+        ).run();
+        db.prepare(
+          `INSERT INTO lms_grade_outbox (binding_id, user_id, idempotency_key, payload_json)
+           SELECT id, ?, 'grade-1', '{}' FROM dock_bindings WHERE target_type = 'assignment'`,
+        ).run(Number(userId));
+      }, "test:waiting-grade");
+      const [before] = readBinding();
+      expect(before).toMatchObject({ target_id: Number(ids["q1/a"]), slug: null, grades: 1 });
+
+      // Same target, only the slug is recorded.
+      await start({ assignment_slug: "q1/a" });
+      expect(readBinding()).toEqual([{ ...before, slug: "q1/a" }]);
+      // Corrected link: the binding moves.
+      await start({ assignment_slug: "q1/b" });
+      expect(readBinding()).toEqual([
+        { ...before, slug: "q1/b", target_id: Number(ids["q1/b"]) },
+      ]);
+    });
+
     it("keeps one valid binding when the old and the corrected link start simultaneously", async () => {
       const harness = await createHarness();
       const { backend, launch } = harness;
@@ -617,13 +660,15 @@ describe.each<DockKind>(["lti11", "lti13"])(
     ])("reports a link with a $name instead of silently opening the start page", async (item) => {
       const harness = await createHarness();
       const { backend, launch } = harness;
-      await seedAssignments(harness, [{ slug: "q1/vorhanden" }]);
+      // The second one matches the activity title, which must not replace the unusable reference.
+      await seedAssignments(harness, [{ slug: "q1/vorhanden" }, { slug: "lti/listen" }]);
       const link = { resourceLinkId: "rl-1", title: "Listen", custom: item.custom };
 
       const student = await launch({ user: "s1", role: "Learner", ...link });
       expect(student.next).toBeNull();
       expect(student.fragment.get("badLink")).toBe("1");
       expect(student.fragment.get("badSlug")).toBeNull();
+      expect(student.fragment.get("slug")).toBeNull();
 
       const teacher = await launch({ user: "t1", role: "Instructor", ...link });
       expect(teacher.next).toBeNull();
