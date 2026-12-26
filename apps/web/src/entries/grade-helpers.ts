@@ -114,6 +114,7 @@ export type GradeErrorCode =
   | "validation_error"
   | "no_own_program"
   | "hidden_tests_invalid"
+  | "hidden_tests_missing"
   | "timeout"
   | "oom"
   | "output_limit"
@@ -308,6 +309,14 @@ export function classifyGradeErrorDe(errorCode: GradeErrorCode): {
         retryable: false,
         badgeDe: "Test ungültig",
         nextStepDe: "Sag deiner Lehrkraft Bescheid, damit sie den Test korrigiert.",
+      };
+    case "hidden_tests_missing":
+      return {
+        category: "policy",
+        retryable: false,
+        badgeDe: "Kein Ergebnis",
+        nextStepDe:
+          "Der Arbeitsstand bleibt unverändert. Die Lehrkraft kann ihn selbst ansehen und bewerten.",
       };
     case "validation_error":
     case "invalid_request":
@@ -540,6 +549,14 @@ export function formatGradeErrorBannerDe(
       errorCode: "hidden_tests_invalid",
       statusBannerDe:
         "Der versteckte Test dieser Aufgabe ist ungültig. Das liegt nicht an deinem Programm.",
+    };
+  }
+
+  if (normalizedCode === "hidden_tests_missing") {
+    return {
+      errorCode: "hidden_tests_missing",
+      statusBannerDe:
+        "In diesem Arbeitsstand fehlen die versteckten Tests der Aufgabe, zum Beispiel weil sie erst später dazukamen. Deshalb gibt es kein automatisches Ergebnis.",
     };
   }
 

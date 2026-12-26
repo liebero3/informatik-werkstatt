@@ -1,10 +1,17 @@
-import { describe, expect, it } from "vitest";
-import type { WorkspaceFile } from "@oide/contracts";
+import { describe, expect, it, vi } from "vitest";
+import {
+  AuthClient,
+  KeepaliveBudgetScheduler,
+  MemoryOnlyDirtyJournal,
+  SaveEngine,
+} from "@oide/client-core";
+import type { FileSaveRequest, WorkspaceFile } from "@oide/contracts";
 import {
   describeTaskFileChanges,
   ownCopyPath,
   pickInitialFile,
   planTaskFileRefresh,
+  refreshTaskFiles,
 } from "./task-file-refresh.js";
 
 function file(id: string, path: string, content: string, extra: Partial<WorkspaceFile> = {}): WorkspaceFile {
@@ -119,6 +126,189 @@ describe("planTaskFileRefresh", () => {
     const result = plan(local, [file("1", "Main.java", "a")], {}, new Set(["1"]));
     expect(result.files.map((f) => f.path)).toEqual(["Main.java", "Fresh.java"]);
     expect(result.removedIds).toEqual([]);
+  });
+});
+
+describe("refreshTaskFiles", () => {
+  /** An open workspace whose text in `unsaved` has not reached the server yet. */
+  function openWorkspace(local: readonly WorkspaceFile[], unsaved: Readonly<Record<string, string>>) {
+    let files = local;
+    const saves: { id: string; content: string; expectedVersion: number }[] = [];
+    const journal = new MemoryOnlyDirtyJournal();
+    const saveEngine = new SaveEngine({
+      sharedDevice: true,
+      authClient: new AuthClient({ initialAccessToken: "oides_tok_1234567890" }),
+      dirtyJournal: journal,
+      keepaliveScheduler: new KeepaliveBudgetScheduler({ sendKeepalive: vi.fn() }),
+      fetch: async (url, init) => {
+        const { content, expectedVersion } = JSON.parse(String(init?.body)) as FileSaveRequest;
+        saves.push({ id: String(url).split("/").at(-1) ?? "", content, expectedVersion });
+        return Response.json({
+          outcome: "saved",
+          version: expectedVersion + 1,
+          contentSha256: "a".repeat(64),
+          showcaseOptOut: false,
+        });
+      },
+    });
+    for (const f of local) {
+      saveEngine.registerFile({
+        workspaceId: "ws",
+        fileId: f.id,
+        content: f.content,
+        version: f.version,
+      });
+    }
+    for (const [id, content] of Object.entries(unsaved)) {
+      saveEngine.markDirty("ws", id, content);
+    }
+    const storeCopy = vi.fn(
+      async (path: string, content: string): Promise<WorkspaceFile | "taken" | "failed"> =>
+        file(`copy-of-${path}`, path, content),
+    );
+    return {
+      saveEngine,
+      journal,
+      storeCopy,
+      files: () => files,
+      type: (id: string, content: string) => {
+        files = files.map((f) => (f.id === id ? { ...f, content } : f));
+      },
+      refresh: (server: readonly WorkspaceFile[], isStillOpen = () => true) =>
+        refreshTaskFiles({
+          workspaceId: "ws",
+          server,
+          requestedIds: new Set(local.map((f) => f.id)),
+          saveEngine,
+          readFiles: () => files,
+          show: (next) => {
+            files = next;
+            // Whatever is shown can be typed into at once.
+            for (const f of next) {
+              expect(saveEngine.getFileState("ws", f.id), f.path).toBeDefined();
+            }
+          },
+          storeCopy,
+          isStillOpen,
+        }),
+      /** Types into every editable file and returns what the server was asked to store. */
+      saveAll: async () => {
+        for (const f of files.filter((candidate) => candidate.readOnly !== true)) {
+          saveEngine.markDirty("ws", f.id, `next ${f.path}`);
+          await saveEngine.flushFile("ws", f.id);
+        }
+        return saves;
+      },
+    };
+  }
+
+  const LOCKED = { readOnly: true } as const;
+
+  it("makes every file of the same change ready for typing while text is rescued", async () => {
+    const ws = openWorkspace(
+      [
+        file("main", "Main.java", "old", { version: 3 }),
+        file("unlocked", "Zahl.java", "given", { ...LOCKED, version: 2 }),
+        file("removed", "Alt.java", "given", LOCKED),
+        file("moved", "Neu.java", "own", { version: 5 }),
+        file("other", "Notiz.txt", "own", { version: 7 }),
+      ],
+      { main: "typed" },
+    );
+    const notice = await ws.refresh([
+      file("main", "Main.java", "task", { ...LOCKED, version: 4 }),
+      file("unlocked", "Zahl.java", "free", { version: 6 }),
+      file("moved", "Neu.java.eigene-fassung.txt", "own", { version: 5 }),
+      file("new-locked", "Neu.java", "task", LOCKED),
+      file("new", "Loesung.java", "start", { version: 1 }),
+      file("other", "Notiz.txt", "own", { version: 7 }),
+    ]);
+
+    expect(ws.files().map((f) => [f.path, f.content, f.readOnly === true])).toEqual([
+      ["Main.java", "task", true],
+      ["Zahl.java", "free", false],
+      ["Neu.java.eigene-fassung.txt", "own", false],
+      ["Neu.java", "task", true],
+      ["Loesung.java", "start", false],
+      ["Notiz.txt", "own", false],
+      ["Main.java.eigene-fassung.txt", "typed", false],
+    ]);
+    expect(notice).toBe(
+      "Deine Lehrkraft hat Dateien dieser Aufgabe geändert: „Zahl.java“, „Neu.java“, „Alt.java“, „Main.java“. Dein Text aus „Neu.java“ liegt jetzt in „Neu.java.eigene-fassung.txt“. Dein Text aus „Main.java“ liegt jetzt in „Main.java.eigene-fassung.txt“.",
+    );
+    // The rescued text is neither sent again nor restored after a reload.
+    expect(ws.saveEngine.hasPendingOrFailedChanges("ws")).toBe(false);
+    expect(await ws.journal.listAll()).toEqual([]);
+    expect(ws.saveEngine.getFileState("ws", "removed")).toBeUndefined();
+    expect(
+      (await ws.saveAll()).map((save) => [save.id, save.content, save.expectedVersion]),
+    ).toEqual([
+      ["unlocked", "next Zahl.java", 6],
+      ["moved", "next Neu.java.eigene-fassung.txt", 5],
+      ["new", "next Loesung.java", 1],
+      ["other", "next Notiz.txt", 7],
+      ["copy-of-Main.java.eigene-fassung.txt", "next Main.java.eigene-fassung.txt", 1],
+    ]);
+  });
+
+  it("removes a file that is gone once its text is stored", async () => {
+    const ws = openWorkspace([file("1", "Main.java", "old"), file("2", "Other.java", "old")], {
+      "2": "typed",
+    });
+    const notice = await ws.refresh([file("1", "Main.java", "old")]);
+    expect(ws.files().map((f) => f.path)).toEqual(["Main.java", "Other.java.eigene-fassung.txt"]);
+    expect(ws.saveEngine.getFileState("ws", "2")).toBeUndefined();
+    expect(notice).toContain("„Other.java.eigene-fassung.txt“");
+  });
+
+  it("keeps what is typed into other files while a copy is stored", async () => {
+    const ws = openWorkspace([file("1", "Main.java", "old"), file("2", "Other.java", "old")], {
+      "1": "typed",
+    });
+    ws.storeCopy.mockImplementationOnce(async () => {
+      ws.type("2", "typed in the meantime");
+      return "taken";
+    });
+    await ws.refresh([file("1", "Main.java", "task", LOCKED), file("2", "Other.java", "old")]);
+    expect(ws.files().map((f) => [f.path, f.content])).toEqual([
+      ["Main.java", "task"],
+      ["Other.java", "typed in the meantime"],
+      ["Main.java.eigene-fassung-2.txt", "typed"],
+    ]);
+  });
+
+  it("keeps the text if no copy can be stored and rescues it at the next occasion", async () => {
+    const ws = openWorkspace([file("1", "Main.java", "old")], { "1": "typed" });
+    ws.storeCopy.mockResolvedValueOnce("failed");
+    const server = [
+      file("1", "Main.java", "task", { ...LOCKED, version: 2 }),
+      file("2", "Loesung.java", "start"),
+    ];
+    expect(await ws.refresh(server)).toContain("noch nicht gespeichert");
+    expect(ws.files()[0]).toMatchObject({ content: "typed", readOnly: true });
+    expect(ws.saveEngine.getFileState("ws", "1")).toMatchObject({ content: "typed", dirty: true });
+
+    // Unlocked again by then: the text of the learner must not be replaced without a copy.
+    const unlocked = [file("1", "Main.java", "free", { version: 3 }), file("2", "Loesung.java", "start")];
+    expect(await ws.refresh(unlocked)).toContain("„Main.java.eigene-fassung.txt“");
+    expect(ws.files().map((f) => [f.path, f.content])).toEqual([
+      ["Main.java", "free"],
+      ["Loesung.java", "start"],
+      ["Main.java.eigene-fassung.txt", "typed"],
+    ]);
+    expect((await ws.saveAll())[0]).toMatchObject({ id: "1", expectedVersion: 3 });
+  });
+
+  it("changes nothing more once another workspace is open", async () => {
+    const ws = openWorkspace([file("1", "Main.java", "old")], { "1": "typed" });
+    let isOpen = true;
+    ws.storeCopy.mockImplementationOnce(async (path, content) => {
+      isOpen = false;
+      return file("copy", path, content);
+    });
+    const notice = await ws.refresh([file("1", "Main.java", "task", LOCKED)], () => isOpen);
+    expect(notice).toBeNull();
+    expect(ws.files().map((f) => f.content)).toEqual(["typed"]);
   });
 });
 

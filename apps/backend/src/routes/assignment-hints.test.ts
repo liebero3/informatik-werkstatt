@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp, type BackendApp } from "../app.js";
 import { loadConfigFromEnv } from "../config.js";
 import { isFailedCheck } from "../courses/assignment-hints.js";
+import { readHiddenTests } from "../grader/hidden-spec.js";
 
 interface Account {
   readonly userId: number;
@@ -306,6 +307,21 @@ describe("Tiered hints of assignments (#188)", () => {
       }
     });
 
+    it("does not count checks without a result because the hidden test came later", async () => {
+      const id = await create({ preset: "exam", starterFiles: [FILES[0]] });
+      const ws = await open(student, id);
+      await patch(id, { visibility: "archived" });
+      await patch(id, { preset: "practice", starterFiles: FILES, visibility: "visible" });
+      const res = await call(student, "POST", `/workspaces/${ws.id}/grade`, {});
+      expect(res.statusCode, res.body).toBe(409);
+      expect(res.json()).toMatchObject({ code: "hidden_tests_missing" });
+      expect(settingsOf(ws.id).settings_json).toBe("{}");
+      expect((await load(student, ws.id)).hints).toMatchObject({
+        lockedCount: 2,
+        failedChecksUntilNext: 1,
+      });
+    });
+
     it("records nothing for assignments without locked hints", async () => {
       const ws = await open(student, await create({ hints: [HINTS[0]] }));
       expect((await check(student, ws.id)).hints).toEqual({
@@ -361,6 +377,10 @@ describe("Tiered hints of assignments (#188)", () => {
         expect(report.compiled, content).toBe(true);
         expect(
           canCheckSolution("java", [{ path: "MainTest.java", content, mode: "readonly" }]),
+          content,
+        ).toBe(report.total > 0);
+        expect(
+          readHiddenTests("java", [{ path: "MainTest.java", content }], { strict: true }).ok,
           content,
         ).toBe(report.total > 0);
       }

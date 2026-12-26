@@ -103,6 +103,8 @@ test.describe("Tiered hints of course assignments (#188)", () => {
   }) => {
     const pageErrors = trackPageErrors(page);
     await page.setViewportSize(VIEWPORTS.phonePortrait);
+    // The check runs in a real grader worker, which takes its time on a busy machine.
+    test.slow();
     const slug = await createAssignment(request, { hints: HINTS });
     const bodies: Promise<string>[] = [];
     page.on("response", (res) => {

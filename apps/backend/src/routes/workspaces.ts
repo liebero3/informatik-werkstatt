@@ -52,8 +52,10 @@ import {
   initialWorkspaceFiles,
   NO_EDITABLE_FILE_ERROR,
   restoreEditableFiles,
+  withoutProtectedPaths,
   insertWorkspaceFiles,
   isHiddenTestConventionPath,
+  isStoredHiddenTestPath,
   readStarterFiles,
   storedPathOf,
   type AssignmentFilesRow,
@@ -943,20 +945,11 @@ export function registerWorkspaceRoutes(
         acceptedPaths.push(path);
       }
       // Protected files come from the assignment, whatever the client sends under their name.
-      const protectedFiles = starterFiles.filter((file) => fileModeOf(file) !== "editable");
-      const keptFiles = ownFiles.filter(
-        (file) => !protectedFiles.some((own) => pathsCollide(storedPathOf(own), file.path)),
-      );
       const initialFiles =
-        protectedFiles.length > 0 && !hasEditableProgram(body.moduleKind, keptFiles)
-          ? [
-              ...initialWorkspaceFiles(body.moduleKind, starterFiles).filter(
-                (file) => !keptFiles.some((own) => pathsCollide(own.path, file.path)),
-              ),
-              ...keptFiles,
-            ]
-          : [...keptFiles, ...protectedFiles];
-      if (protectedFiles.length > 0 && !hasEditableProgram(body.moduleKind, initialFiles)) {
+        assignmentId === null
+          ? ownFiles
+          : initialWorkspaceFiles(body.moduleKind, starterFiles, ownFiles);
+      if (assignmentId !== null && !hasEditableProgram(body.moduleKind, initialFiles)) {
         return reply.code(409).send(NO_EDITABLE_FILE_ERROR);
       }
       const anyOptOut = ownFiles.some((file) => checkBeamerOptOut(file.content)) ? 1 : 0;
@@ -2185,8 +2178,9 @@ export function registerWorkspaceRoutes(
         });
       }
       if (
-        preflight.file.is_hidden_test === 0 &&
-        isHiddenTestConventionPath(validated.path)
+        preflight.file.is_hidden_test === 1
+          ? !isStoredHiddenTestPath(validated.path)
+          : isHiddenTestConventionPath(validated.path)
       ) {
         return reply.code(400).send(RESERVED_FILE_PATH_ERROR);
       }
@@ -3407,15 +3401,11 @@ export function registerWorkspaceRoutes(
         // Validate candidate restored paths against protected paths and workspace bounds BEFORE mutating!
         const candidateEntries: typeof restoredEntries = [];
         const acceptedPaths = new Set<string>(protectedPaths);
-        for (const entry of restoredEntries) {
-          if (
-            protectedPaths.has(entry.path) ||
-            protectedFiles.some(
-              (f) => f.is_hidden_test === 0 && pathsCollide(f.path, entry.path),
-            )
-          ) {
-            continue;
-          }
+        const ownEntries = withoutProtectedPaths(
+          restoredEntries.filter((entry) => !protectedPaths.has(entry.path)),
+          protectedFiles.filter((f) => f.is_hidden_test === 0).map((f) => f.path),
+        );
+        for (const entry of ownEntries) {
           if (hasPathHierarchyConflict(entry.path, acceptedPaths)) {
             return { kind: "path_conflict" };
           }
