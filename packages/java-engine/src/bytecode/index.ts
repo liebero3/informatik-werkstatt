@@ -37,7 +37,8 @@ export type {
 
 export {
   findInnermostSourceFrame,
-  findStepLine,
+  findBreakpointLine,
+  findStep,
   LineTableBuilder,
   lookupSourceLocation,
   type FunctionLineTable,

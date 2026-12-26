@@ -12,9 +12,11 @@ export interface SourceStepPoint {
   readonly line: number;
   /** `true` if every arrival is a new execution of this line, e.g. the next pass of a loop. */
   readonly repeats: boolean;
+  /** Number of conditional parts around it: branches of statements and expressions, loop bodies. */
+  readonly depth: number;
   /**
-   * Set for steps inside an expression, e.g. a branch of `?:`: from this instruction on the
-   * code belongs to the surrounding statement again.
+   * End of the innermost such part: from this instruction on the code belongs to the
+   * surrounding step again. Missing at depth 0.
    */
   readonly endPc?: number;
 }
@@ -33,8 +35,13 @@ export interface FunctionLineTable {
   /** Index into `ProgramLineTable.files` per run. */
   readonly files: Uint32Array;
   readonly steps: readonly SourceStepPoint[];
-  /** Instructions that only store the result of a call which the statement does not use. */
-  readonly droppedResults: readonly number[];
+  /**
+   * Instructions that are no work left on their line: jumps, and storing a call result that
+   * nobody reads.
+   */
+  readonly idlePcs: ReadonlySet<number>;
+  /** Number of instructions. */
+  readonly length: number;
 }
 
 export interface ProgramLineTable {
@@ -53,8 +60,10 @@ export interface SourceLocation {
 /** Collects the line table of one function while its bytecode is emitted. */
 export class LineTableBuilder {
   private readonly runs: { readonly pc: number; readonly file: number; readonly line: number }[] = [];
-  private readonly steps: SourceStepPoint[] = [];
-  private readonly droppedResults: number[] = [];
+  readonly steps: SourceStepPoint[] = [];
+  private readonly idlePcs = new Set<number>();
+  /** First pc of each conditional part that is being compiled, outermost first. */
+  private readonly parts: number[] = [];
   private currentFile = 0;
   private currentLine = 0;
   fromSource = false;
@@ -84,35 +93,103 @@ export class LineTableBuilder {
       this.steps.pop();
       repeats ||= last.repeats && last.line === line;
     }
-    this.steps.push({ pc, file, line, repeats });
+    this.steps.push({ pc, file, line, repeats, depth: this.parts.length });
   }
 
-  /** The part of an expression that started at `fromPc` ends in front of `pc`, and its steps with it. */
-  endSteps(fromPc: number, pc: number): void {
+  /** Starts code that only runs under a condition, e.g. a branch of `?:` or the body of a loop. */
+  beginPart(pc: number): void {
+    this.parts.push(pc);
+  }
+
+  /** The conditional code ends in front of `pc`, and all steps inside it with it. */
+  endPart(pc: number): void {
+    const fromPc = this.parts.pop() ?? pc;
     for (let i = this.steps.length - 1; i >= 0 && this.steps[i]!.pc >= fromPc; i--) {
       this.steps[i] = { endPc: pc, ...this.steps[i]! };
     }
   }
 
-  addDroppedResult(pc: number): void {
-    this.droppedResults.push(pc);
+  /** `true` if the surrounding step has code on `line` in front of `pc` that always runs with it. */
+  isLineInUse(pc: number, file: number, line: number): boolean {
+    const owner = this.steps.findLast((s) => s.endPc === undefined);
+    if (owner === undefined) return false;
+    if (owner.line === line && owner.file === file) return true;
+    let end = pc;
+    for (let i = this.runs.length - 1; i >= 0 && end > owner.pc; i--) {
+      const run = this.runs[i]!;
+      for (let p = Math.max(run.pc, owner.pc); run.line === line && run.file === file && p < end; p++) {
+        if (!this.idlePcs.has(p) && findStep(this, p) === owner) return true;
+      }
+      end = run.pc;
+    }
+    return false;
   }
 
-  build(): FunctionLineTable {
+  addIdle(pc: number): void {
+    this.idlePcs.add(pc);
+  }
+
+  build(length: number): FunctionLineTable {
     return {
       fromSource: this.fromSource,
       pcs: Uint32Array.from(this.runs, (r) => r.pc),
       lines: Uint32Array.from(this.runs, (r) => r.line),
       files: Uint32Array.from(this.runs, (r) => r.file),
       steps: this.steps,
-      droppedResults: this.droppedResults,
+      idlePcs: this.idlePcs,
+      length,
     };
   }
 }
 
-/** Line of the step that the instruction at `pc` is part of, or `null` in front of the first one. */
-export function findStepLine(table: FunctionLineTable, pc: number): number | null {
-  return table.steps.findLast((s) => s.pc <= pc && pc < (s.endPc ?? Infinity))?.line ?? null;
+/** Innermost step that all instructions from `pc` to `lastPc` are part of. */
+export function findStep(
+  table: { readonly steps: readonly SourceStepPoint[] },
+  pc: number,
+  lastPc = pc,
+): SourceStepPoint | undefined {
+  return table.steps.findLast((s) => s.pc <= pc && lastPc < (s.endPc ?? Infinity));
+}
+
+/** Splits the code on a line into the pieces that belong to different steps. */
+function codePieces(
+  table: FunctionLineTable,
+  file: number,
+  line: number,
+): { readonly pc: number; readonly step: SourceStepPoint | undefined }[] {
+  // A statement may start on the line although its first instruction is further down.
+  const starts = new Set(table.steps.filter((s) => s.line === line && s.file === file).map((s) => s.pc));
+  table.lines.forEach((l, i) => {
+    if (l !== line || table.files[i] !== file) return;
+    let step: SourceStepPoint | null | undefined = null;
+    for (let pc = table.pcs[i]!; pc < (table.pcs[i + 1] ?? table.length); pc++) {
+      if (table.idlePcs.has(pc)) continue;
+      const owner = findStep(table, pc);
+      if (owner !== step) starts.add(pc);
+      step = owner;
+    }
+  });
+  return [...starts].sort((a, b) => a - b).map((pc) => ({ pc, step: findStep(table, pc) }));
+}
+
+/**
+ * Line where a breakpoint on `line` has to stop so that it is hit whenever the code on that line
+ * runs: `line` itself if stepping stops there every time, otherwise the line of the step around
+ * all of that code. `null` if the function has no code on `line`.
+ */
+export function findBreakpointLine(
+  table: FunctionLineTable,
+  file: number,
+  line: number,
+): number | null {
+  const pieces = codePieces(table, file, line);
+  if (pieces.length === 0) return null;
+  if (pieces.every((p) => p.step?.line === line)) return line;
+  const around = findStep(table, pieces[0]!.pc, pieces[pieces.length - 1]!.pc);
+  if (around === undefined) return null;
+  // The rest of one statement, then the next one starts: `+ f(); x = 1;`.
+  const next = pieces.some((p) => p.step?.line === line && p.step.depth === around.depth);
+  return next ? line : around.line;
 }
 
 /** Source location of the instruction at `pc`, or `null` for code without a source line. */

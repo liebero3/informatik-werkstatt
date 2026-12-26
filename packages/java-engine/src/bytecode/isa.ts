@@ -274,9 +274,18 @@ export class FunctionBuilder {
     this.lineTable.addStep(this.code.length, file, line, repeats);
   }
 
-  /** Ends the steps inside an expression whose conditional code started at `fromPc`. */
-  endStepsSince(fromPc: number): void {
-    this.lineTable.endSteps(fromPc, this.code.length);
+  /** Encloses code that only runs under a condition; see `SourceStepPoint.depth`. */
+  beginPart(): void {
+    this.lineTable.beginPart(this.code.length);
+  }
+
+  endPart(): void {
+    this.lineTable.endPart(this.code.length);
+  }
+
+  /** `true` if the surrounding step has already emitted code on `line`. */
+  isLineInUse(file: number, line: number): boolean {
+    return this.lineTable.isLineInUse(this.code.length, file, line);
   }
 
   /**
@@ -287,7 +296,7 @@ export class FunctionBuilder {
     const pc = this.code.length - 1;
     const word = this.code[pc] ?? 0;
     if (pc >= fromPc && (word & 0xff) === OpCode.MOV && ((word >>> 8) & 0xff) === reg) {
-      this.lineTable.addDroppedResult(pc);
+      this.lineTable.addIdle(pc);
     }
   }
 
@@ -296,7 +305,7 @@ export class FunctionBuilder {
   }
 
   buildLineTable(): FunctionLineTable {
-    return this.lineTable.build();
+    return this.lineTable.build(this.code.length);
   }
 
   ensureRegs(count: number): void {
@@ -350,6 +359,7 @@ export class FunctionBuilder {
   emitJmp(labelId: number): this {
     const pc = this.code.length;
     this.code.push(encodeSAx(OpCode.JMP, 0));
+    this.lineTable.addIdle(pc);
     this.fixups.push({ pc, labelId, kind: "sAx" });
     return this;
   }

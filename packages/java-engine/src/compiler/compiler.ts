@@ -816,6 +816,26 @@ class JavaBytecodeCompiler {
     fb.markStep(this.currentFile, line, repeats);
   }
 
+  /**
+   * Starts a branch of `?:`, `&&`, `||` or a `switch` expression, which ends with `fb.endPart()`.
+   * It is a step of its own only on a line of its own: next to other code of the statement it
+   * would make the debugger stop there depending on the condition.
+   */
+  private beginBranch(fb: FunctionBuilder, node: SyntaxNode): void {
+    fb.beginPart();
+    const line = this.lineAt(node.span.from);
+    if (!fb.isLineInUse(this.currentFile, line)) this.beginStep(fb, line);
+  }
+
+  /** The jump around a branch belongs to the first operand, which always runs, not to the operator. */
+  private beginJump(fb: FunctionBuilder, condition: SyntaxNode): void {
+    let first = condition;
+    while (first.children().length > 0 && first.kind !== SyntaxKind.SwitchExpr) {
+      first = first.children()[0]!;
+    }
+    if (!this.inCaseLabel) fb.setSourceLine(this.currentFile, this.lineAt(first.span.from));
+  }
+
   /** Line on which `stmt` first stops the debugger, or `null` if it contains nothing to execute. */
   private firstStepLine(stmt: SyntaxNode): number | null {
     if (stmt.kind === SyntaxKind.EmptyStmt) return null;
@@ -1759,10 +1779,18 @@ class JavaBytecodeCompiler {
   }
 
   /** Branch or loop body. Its variables end with it, even without braces. */
-  private compileBody(fb: FunctionBuilder, regs: RegAllocator, body: SyntaxNode): void {
+  private compileBody(
+    fb: FunctionBuilder,
+    regs: RegAllocator,
+    body: SyntaxNode,
+    exitLabel?: number,
+  ): void {
+    fb.beginPart();
     regs.pushScope();
     this.compileStatement(fb, regs, body);
     regs.popScope();
+    if (exitLabel !== undefined) fb.emitJmp(exitLabel);
+    fb.endPart();
   }
 
   /** Expression used as a statement: its value goes nowhere. */
@@ -1831,11 +1859,10 @@ class JavaBytecodeCompiler {
         regs.restoreTop(saved);
 
         regs.endScopeInBranch(this.patternVarNamesOutOfScope(cond, true));
-        this.compileBody(fb, regs, thenBranch);
+        const endLabel = elseBranch !== null ? fb.createLabel() : undefined;
+        this.compileBody(fb, regs, thenBranch, endLabel);
 
-        if (elseBranch !== null) {
-          const endLabel = fb.createLabel();
-          fb.emitJmp(endLabel);
+        if (elseBranch !== null && endLabel !== undefined) {
           fb.bindLabel(elseLabel);
           regs.endScopeInBranch(this.patternVarNamesOutOfScope(cond, false));
           this.compileBody(fb, regs, elseBranch);
@@ -1971,11 +1998,13 @@ class JavaBytecodeCompiler {
 
         fb.bindLabel(updateLabel);
         const passNode: SyntaxNode = updates[0] ?? condNode ?? stmt;
+        fb.beginPart();
         this.beginStep(fb, this.lineAt(passNode.span.from), true);
         for (const upd of updates) {
           this.compileUnusedExpression(fb, regs, upd);
         }
         fb.emitJmp(condLabel);
+        fb.endPart();
         fb.bindLabel(endLabel);
         regs.popScope();
         return;
@@ -2278,7 +2307,6 @@ class JavaBytecodeCompiler {
     fb.emitJmp(defaultLabel);
 
     // Emit rule bodies
-    const rulesPc = fb.currentPc;
     regs.pushScope();
     const scope: JumpScope = result
       ? { kind: "switchExpression", ...result, endLabel }
@@ -2288,6 +2316,7 @@ class JavaBytecodeCompiler {
         const rule = rules[i]!;
         const isArrow = findDirectToken(rule, TokenKind.Arrow) !== null;
         fb.bindLabel(ruleLabels[i]!);
+        fb.beginPart();
         regs.endPatternScopes();
         for (const child of rule.children()) {
           if (child.kind === SyntaxKind.SwitchLabel) continue;
@@ -2295,7 +2324,8 @@ class JavaBytecodeCompiler {
             this.compileStatement(fb, regs, child);
             continue;
           }
-          this.beginStep(fb, this.lineAt(child.span.from));
+          const line = this.lineAt(child.span.from);
+          if (!result || !fb.isLineInUse(this.currentFile, line)) this.beginStep(fb, line);
           if (result) {
             const type = this.compileExpression(fb, regs, child, result.dst);
             this.emitConvert(fb, regs, result.dst, result.dst, type, result.exprType);
@@ -2306,11 +2336,11 @@ class JavaBytecodeCompiler {
         if (isArrow) {
           fb.emitJmp(endLabel);
         }
+        fb.endPart();
       }
     });
     regs.popScope();
     fb.bindLabel(endLabel);
-    if (result) fb.endStepsSince(rulesPc);
     regs.restoreTop(switchSaved);
   }
 
@@ -2481,23 +2511,24 @@ class JavaBytecodeCompiler {
         this.compileExpression(fb, regs, children[0]!, condReg);
         const elseLabel = fb.createLabel();
         const endLabel = fb.createLabel();
+        this.beginJump(fb, children[0]!);
         fb.emitJmpIfZero(condReg, elseLabel);
         regs.restoreTop(saved);
 
         regs.endScopeInBranch(this.patternVarNamesOutOfScope(children[0]!, true));
-        const branchesPc = fb.currentPc;
-        this.beginStep(fb, this.lineAt(children[1]!.span.from));
+        this.beginBranch(fb, children[1]!);
         const t1 = this.compileExpression(fb, regs, children[1]!, dst);
         this.emitConvert(fb, regs, dst, dst, t1, exprType);
         fb.emitJmp(endLabel);
+        fb.endPart();
 
         fb.bindLabel(elseLabel);
         regs.endScopeInBranch(this.patternVarNamesOutOfScope(children[0]!, false));
-        this.beginStep(fb, this.lineAt(children[2]!.span.from));
+        this.beginBranch(fb, children[2]!);
         const t2 = this.compileExpression(fb, regs, children[2]!, dst);
         this.emitConvert(fb, regs, dst, dst, t2, exprType);
         fb.bindLabel(endLabel);
-        fb.endStepsSince(branchesPc);
+        fb.endPart();
         if (unbound.length > 0) {
           regs.popScope();
         }
@@ -3701,13 +3732,13 @@ class JavaBytecodeCompiler {
       }
       const endLabel = fb.createLabel();
       this.compileExpression(fb, regs, lhsNode, dst);
+      this.beginJump(fb, lhsNode);
       fb.emitJmpIfZero(dst, endLabel);
       regs.endScopeInBranch(this.patternVarNamesOutOfScope(lhsNode, true));
-      const rhsPc = fb.currentPc;
-      this.beginStep(fb, this.lineAt(rhsNode.span.from));
+      this.beginBranch(fb, rhsNode);
       this.compileExpression(fb, regs, rhsNode, dst);
       fb.bindLabel(endLabel);
-      fb.endStepsSince(rhsPc);
+      fb.endPart();
       if (unbound.length > 0) {
         regs.popScope();
       }
@@ -3724,13 +3755,13 @@ class JavaBytecodeCompiler {
       }
       const endLabel = fb.createLabel();
       this.compileExpression(fb, regs, lhsNode, dst);
+      this.beginJump(fb, lhsNode);
       fb.emitJmpIfNz(dst, endLabel);
       regs.endScopeInBranch(this.patternVarNamesOutOfScope(lhsNode, false));
-      const rhsPc = fb.currentPc;
-      this.beginStep(fb, this.lineAt(rhsNode.span.from));
+      this.beginBranch(fb, rhsNode);
       this.compileExpression(fb, regs, rhsNode, dst);
       fb.bindLabel(endLabel);
-      fb.endStepsSince(rhsPc);
+      fb.endPart();
       if (unbound.length > 0) {
         regs.popScope();
       }

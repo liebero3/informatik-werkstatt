@@ -22,9 +22,9 @@
  */
 
 import {
-  OpCode,
   findInnermostSourceFrame,
-  findStepLine,
+  findBreakpointLine,
+  findStep,
   lookupSourceLocation,
   type SourceLocation,
   type SourceStepPoint,
@@ -531,9 +531,8 @@ function advanceToNextStep(session: JavaDebugSession): {
       // Neither dropping an unused result nor a jump, e.g. over the `else` branch, is work left
       // on this line: they only lead to the code that comes next.
       const pc = vm.currentPc;
-      const opcode = artifact.program.functions[functionId]!.code[pc]! & 0xff;
-      const isDropped = artifact.lineTable.functions[functionId]!.droppedResults.includes(pc);
-      if (opcode !== OpCode.JMP && !isDropped && lineAt(pc) !== null) {
+      const isIdle = artifact.lineTable.functions[functionId]!.idlePcs.has(pc);
+      if (!isIdle && lineAt(pc) !== null) {
         return { minCallDepth, returned: true };
       }
     } else if (
@@ -561,8 +560,8 @@ export function getJavaDebugStagePackets(
 
 /**
  * Line where a breakpoint on `line` takes effect, or `null` if there is none: `line` itself if
- * stepping can stop there, the first line of a statement that spans several lines, otherwise
- * the next line of the file where stepping can stop.
+ * stepping stops there every time, the first line of a statement that spans several lines,
+ * otherwise the next line of the file where stepping can stop.
  */
 export function resolveJavaBreakpointLine(
   session: JavaDebugSession,
@@ -577,17 +576,12 @@ export function resolveJavaBreakpointLine(
   for (const [functionId, table] of functions.entries()) {
     // Initial values of static fields and enum constants: stepping never stops there.
     if (artifact.startValueFunctionIds.includes(functionId)) continue;
+    const target = file === -1 ? null : findBreakpointLine(table, file, line);
+    if (target === line) return line;
+    if (target !== null) statementLine = Math.min(target, statementLine ?? target);
     for (const s of table.steps) {
-      if (s.file !== file || s.line < line) continue;
-      if (s.line === line) return line;
-      if (next === null || s.line < next) next = s.line;
+      if (s.file === file && s.line > line && (next === null || s.line < next)) next = s.line;
     }
-    // Of several pieces of code on the line, the statement itself counts, not a branch inside it.
-    table.lines.forEach((l, i) => {
-      if (l !== line || table.files[i] !== file) return;
-      const start = findStepLine(table, table.pcs[i]!);
-      if (start !== null) statementLine = Math.min(start, statementLine ?? start);
-    });
   }
   return statementLine ?? next;
 }
@@ -770,6 +764,20 @@ export function stepJavaDebugBack(session: JavaDebugSession): DebugStepRecord | 
   return session.steps[session.currentIndex] ?? null;
 }
 
+/**
+ * `false` if the current step is only a return to a line that has already stopped. It is `true`
+ * for a return to a line further down in the statement, where stepping did not stop before.
+ */
+function isFirstStopOnLine(session: JavaDebugSession): boolean {
+  const { steps, currentIndex } = session;
+  const step = steps[currentIndex]!;
+  if (step.returnedFrom === null) return true;
+  const table = session.artifact.lineTable.functions[step.functionId]!;
+  if (findStep(table, step.pc)?.line === step.line) return false;
+  const before = steps.slice(0, currentIndex).findLast((s) => s.frameDepth <= step.frameDepth);
+  return before !== undefined && (before.line !== step.line || before.uri !== step.uri);
+}
+
 export interface JavaDebugContinueResult {
   readonly step: DebugStepRecord;
   /** `true` if the program is still running and only paused because the run got too long. */
@@ -796,8 +804,8 @@ export function continueJavaDebugSession(
       break;
     }
     step = stepJavaDebugForward(session, options);
-    const { uri, line, returnedFrom } = step;
-    if (uri !== null && line !== null && returnedFrom === null && breakpoints.get(uri)?.has(line)) {
+    const { uri, line } = step;
+    if (uri !== null && line !== null && breakpoints.get(uri)?.has(line) && isFirstStopOnLine(session)) {
       return { step, paused: false };
     }
   }
