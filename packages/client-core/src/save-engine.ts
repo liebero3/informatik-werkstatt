@@ -19,6 +19,9 @@ import type {
 export const SHARED_DEVICE_AUTOSAVE_DEBOUNCE_MS = 1_000 as const;
 export const PERSONAL_DEVICE_AUTOSAVE_DEBOUNCE_MS = 2_500 as const;
 
+/** Abort reason for a request that is sent again right away. */
+const SENDING_AGAIN = new Error("File save is sent again");
+
 export type FileSavePriority = "exam_code" | "practice_code";
 
 export interface RegisterFileInput {
@@ -117,6 +120,8 @@ interface InternalFileState {
   dirty: boolean;
   inFlight: boolean;
   pendingFlush: boolean;
+  /** Aborts the running request; `null` while none is running. */
+  request: AbortController | null;
   priority: FileSavePriority;
   debounceTimer: ReturnType<typeof setTimeout> | null;
   staleSeqRetries: number;
@@ -216,6 +221,8 @@ export class SaveEngine {
 
   private readonly files = new Map<string, InternalFileState>();
   private readonly activeFlushes = new Map<string, Promise<FileSaveResponse | null>>();
+  /** Highest `clientSeq` of dropped files, so that a file registered again counts on from there. */
+  private readonly droppedSeqs = new Map<string, number>();
   private disposed = false;
 
   constructor(options: SaveEngineOptions) {
@@ -259,11 +266,12 @@ export class SaveEngine {
       fileId: input.fileId,
       content: input.content,
       expectedVersion: input.version,
-      clientSeq: 0,
+      clientSeq: this.droppedSeqs.get(key) ?? 0,
       lastCollectedNativeSeq: null,
       dirty: false,
       inFlight: false,
       pendingFlush: false,
+      request: null,
       priority: input.priority ?? "practice_code",
       debounceTimer: null,
       staleSeqRetries: 0,
@@ -304,6 +312,7 @@ export class SaveEngine {
       }
       state.dirty = false;
       state.pendingFlush = false;
+      this.droppedSeqs.set(key, state.clientSeq);
       this.files.delete(key);
       this.activeFlushes.delete(key);
       void this.dirtyJournal.delete(state.workspaceId, state.fileId).catch(() => {});
@@ -335,10 +344,39 @@ export class SaveEngine {
       }
       state.dirty = false;
       state.pendingFlush = false;
+      this.droppedSeqs.set(key, state.clientSeq);
       this.files.delete(key);
       this.activeFlushes.delete(key);
       void this.dirtyJournal.delete(state.workspaceId, state.fileId).catch(() => {});
     }
+  }
+
+  /**
+   * Drops the unsaved changes of a workspace and aborts requests still carrying them. A request
+   * that has already reached the server cannot be taken back.
+   */
+  discardChanges(workspaceId: string): void {
+    const requests = this.runningRequests(workspaceId);
+    this.resetFiles(workspaceId);
+    for (const request of requests) {
+      request.abort();
+    }
+  }
+
+  /**
+   * Replaces running requests, which may never be answered, by new ones with the current text.
+   * The server recognizes a save it already has by its `clientSeq`.
+   */
+  resendRunningSaves(workspaceId: string): void {
+    for (const request of this.runningRequests(workspaceId)) {
+      request.abort(SENDING_AGAIN);
+    }
+  }
+
+  private runningRequests(workspaceId: string): AbortController[] {
+    return [...this.files.values()].flatMap((state) =>
+      state.workspaceId === workspaceId && state.request !== null ? [state.request] : [],
+    );
   }
 
   /**
@@ -432,6 +470,7 @@ export class SaveEngine {
         dirty: false,
         inFlight: false,
         pendingFlush: false,
+        request: null,
         priority: "practice_code",
         debounceTimer: null,
         staleSeqRetries: 0,
@@ -838,7 +877,10 @@ export class SaveEngine {
           isKeepalive: false,
         };
 
+        const request = new AbortController();
+        state.request = request;
         let response: Response;
+        let parsedBody: unknown;
         try {
           response = await this.fetchImpl(
             this.buildFileUrl(state.workspaceId, state.fileId),
@@ -853,9 +895,17 @@ export class SaveEngine {
               }),
               credentials: this.authClient.getCredentialsMode(),
               body: JSON.stringify(payload),
+              signal: request.signal,
             },
           );
+          // HTTP 200 (normal), 409 (conflict / stale_client_seq), and 423 (exam frozen) can return FileSaveResponse JSON.
+          if (response.ok || response.status === 409 || response.status === 423) {
+            parsedBody = await response.json();
+          }
         } catch (error: unknown) {
+          if (request.signal.reason === SENDING_AGAIN) {
+            continue;
+          }
           if (this.files.get(key) !== state) {
             return lastResponse;
           }
@@ -866,32 +916,20 @@ export class SaveEngine {
             error,
           });
           return lastResponse;
+        } finally {
+          state.request = null;
         }
 
         if (this.files.get(key) !== state) {
           return lastResponse;
         }
 
-        // HTTP 200 (normal), 409 (conflict / stale_client_seq), and 423 (exam frozen) can return FileSaveResponse JSON.
         if (!response.ok && response.status !== 409 && response.status !== 423) {
           state.lastFailureKind = "error";
           this.onError?.({
             workspaceId: state.workspaceId,
             fileId: state.fileId,
             error: new Error(`File save failed with HTTP ${response.status}`),
-          });
-          return lastResponse;
-        }
-
-        let parsedBody: unknown;
-        try {
-          parsedBody = await response.json();
-        } catch (error: unknown) {
-          state.lastFailureKind = "error";
-          this.onError?.({
-            workspaceId: state.workspaceId,
-            fileId: state.fileId,
-            error,
           });
           return lastResponse;
         }
@@ -997,6 +1035,7 @@ export class SaveEngine {
       }
     } finally {
       state.inFlight = false;
+      state.pendingFlush = false;
     }
 
     return lastResponse;

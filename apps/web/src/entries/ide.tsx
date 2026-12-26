@@ -494,11 +494,28 @@ function saveIndicatorLabel(state: SaveIndicatorState): string {
   }
 }
 
+function readLocationRoute(): IdeRoute {
+  return parseIdeRoute(window.location.pathname, window.location.search);
+}
+
+/** Reads the one-time code and the target that a login or an LMS start leaves in the fragment. */
+function readAuthHandoff(): { readonly code: string; readonly target: URL } | null {
+  const params = new URLSearchParams(window.location.hash.slice(1));
+  const code = params.get("code");
+  if (code === null || code.length === 0) {
+    return null;
+  }
+  return {
+    code,
+    target: new URL(sanitizeAppReturnPath(params.get("next")), window.location.origin),
+  };
+}
+
 function IdeApp() {
-  const initialRoute = useMemo(
-    () => parseIdeRoute(window.location.pathname, window.location.search),
-    [],
-  );
+  const initialRoute = useMemo(() => {
+    const { pathname, search } = readAuthHandoff()?.target ?? window.location;
+    return parseIdeRoute(pathname, search);
+  }, []);
   const initialWorkshopKind: ModuleKind =
     initialRoute.kind === "workshop" ? initialRoute.moduleKind : "java";
   const initialWorkshopSpec = getDefaultWorkshopSpec(initialWorkshopKind);
@@ -699,9 +716,11 @@ function IdeApp() {
     readonly column: number;
   } | null>(null);
 
-  /** Leaving `workspaceId` waits for a decision because its last changes could not be saved. */
+  /** Leaving `workspaceId` waits for a decision because its last changes are not saved. */
   const [blockedLeave, setBlockedLeave] = useState<{
     readonly workspaceId: string;
+    /** The task was changed elsewhere, so trying again cannot help. */
+    readonly isConflict: boolean;
     readonly proceed: () => void;
   } | null>(null);
   const leaveSeqRef = useRef<number>(0);
@@ -959,6 +978,12 @@ function IdeApp() {
           if (evt.workspaceId !== activeWorkspaceIdRef.current) {
             return;
           }
+          // The engine counts the save as running until this callback has returned.
+          queueMicrotask(() => {
+            if (saveEngineRef.current?.hasPendingOrFailedChanges(evt.workspaceId) === false) {
+              setBlockedLeave(null);
+            }
+          });
           setBeamerOptOut(evt.showcaseOptOut);
           if (saveEngineRef.current?.hasPendingOrFailedChanges(evt.workspaceId) === true) {
             return;
@@ -1203,29 +1228,20 @@ function IdeApp() {
       }
     });
 
-    const hash = window.location.hash;
-    if (hash.startsWith("#")) {
-      const params = new URLSearchParams(hash.slice(1));
-      const code = params.get("code");
-      if (code !== null && code.length > 0) {
-        const nextTarget = sanitizeAppReturnPath(params.get("next"));
-        const parsedTarget = new URL(nextTarget, window.location.origin);
-        window.history.replaceState(
-          null,
-          "",
-          `${parsedTarget.pathname}${parsedTarget.search}`,
-        );
-        const nextRoute = parseIdeRoute(parsedTarget.pathname, parsedTarget.search);
-        routeRef.current = nextRoute;
-        setRoute(nextRoute);
-        void authClient
-          .exchangeOneTimeCode(code)
-          .catch(() => {
-            setAuthError("Einmal-Anmeldecode ungültig oder abgelaufen.");
-          })
-          .finally(() => setAuthPending(false));
-        return unsubscribe;
-      }
+    const handoff = readAuthHandoff();
+    if (handoff !== null) {
+      const { pathname, search } = handoff.target;
+      window.history.replaceState(null, "", `${pathname}${search}`);
+      const nextRoute = parseIdeRoute(pathname, search);
+      routeRef.current = nextRoute;
+      setRoute(nextRoute);
+      void authClient
+        .exchangeOneTimeCode(handoff.code)
+        .catch(() => {
+          setAuthError("Einmal-Anmeldecode ungültig oder abgelaufen.");
+        })
+        .finally(() => setAuthPending(false));
+      return unsubscribe;
     }
 
     void authClient
@@ -1756,34 +1772,40 @@ function IdeApp() {
 
   /**
    * Runs `proceed`, which leaves the open workspace, once everything typed there has reached the
-   * server. If that fails or takes too long, a banner offers to retry or to leave anyway.
+   * server. If that fails or takes too long, a banner asks what to do.
    */
   const leaveWorkspace = useCallback(
-    (proceed: () => void, onBlocked?: () => void) => {
+    (proceed: () => void) => {
       const seq = ++leaveSeqRef.current;
       setBlockedLeave(null);
       const workspaceId = activeWorkspaceIdRef.current;
-      // The server keeps the text of conflicts and late exam saves itself.
-      if (workspaceId === null || !saveEngine.hasRetryableDirtyChanges(workspaceId)) {
+      if (workspaceId === null || !saveEngine.hasPendingOrFailedChanges(workspaceId)) {
         proceed();
         return;
       }
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const timeout = new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, LEAVE_SAVE_TIMEOUT_MS);
+      const timeout = new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), LEAVE_SAVE_TIMEOUT_MS);
       });
-      const saved = saveEngine.flushAll(workspaceId).catch(() => {});
-      void Promise.race([saved, timeout]).then(() => {
+      const saved = saveEngine
+        .flushAll(workspaceId, { skipConflictAndFrozen: true })
+        .catch(() => null);
+      void Promise.race([saved, timeout]).then((result) => {
         clearTimeout(timer);
         if (leaveSeqRef.current !== seq || activeWorkspaceIdRef.current !== workspaceId) {
           return;
         }
-        if (saveEngine.hasRetryableDirtyChanges(workspaceId)) {
-          onBlocked?.();
-          setBlockedLeave({ workspaceId, proceed });
+        const isUnsaved = saveEngine.hasRetryableDirtyChanges(workspaceId);
+        // Text after the end of an exam needs no decision, the server keeps it as handed in late.
+        if (!isUnsaved && (result?.conflictFileIds.length ?? 0) === 0) {
+          proceed();
           return;
         }
-        proceed();
+        if (!ideRoutesEqual(readLocationRoute(), routeRef.current)) {
+          // The browser's own buttons have already changed the address.
+          window.history.pushState(null, "", formatIdeRoute(routeRef.current));
+        }
+        setBlockedLeave({ workspaceId, isConflict: !isUnsaved, proceed });
       });
     },
     [saveEngine],
@@ -1802,25 +1824,21 @@ function IdeApp() {
 
   // Sync browser Back/Forward navigation cleanly via popstate.
   useEffect(() => {
-    const readLocation = () => parseIdeRoute(window.location.pathname, window.location.search);
-    const stay = () => {
-      window.history.pushState(null, "", formatIdeRoute(routeRef.current));
-    };
     const handlePopState = () => {
       if (isNavigationLocked) {
-        stay();
+        window.history.pushState(null, "", formatIdeRoute(routeRef.current));
         return;
       }
-      const parsed = readLocation();
+      const parsed = readLocationRoute();
       leaveWorkspace(() => {
-        if (ideRoutesEqual(readLocation(), parsed)) {
+        if (ideRoutesEqual(readLocationRoute(), parsed)) {
           routeRef.current = parsed;
           setRoute(parsed);
         } else {
-          // Left only after `stay` had put the old address back.
+          // Left only after the banner had put the old address back.
           showRoute(parsed, "push");
         }
-      }, stay);
+      });
     };
     window.addEventListener("popstate", handlePopState);
     return () => {
@@ -1829,10 +1847,19 @@ function IdeApp() {
   }, [isNavigationLocked, leaveWorkspace, showRoute]);
 
   const closeActiveWorkspace = useCallback(() => {
-    if (activeWorkspaceIdRef.current === null) {
+    const workspaceId = activeWorkspaceIdRef.current;
+    if (workspaceId === null) {
       return;
     }
-    void saveEngine.flushAll().catch(() => {});
+    // `leaveWorkspace` has saved everything; this is only for a key pressed since then.
+    void saveEngine
+      .flushAll(workspaceId, { skipConflictAndFrozen: true })
+      .catch(() => {})
+      .finally(() => {
+        if (activeWorkspaceIdRef.current !== workspaceId) {
+          saveEngine.resetFiles(workspaceId);
+        }
+      });
     activeWorkspaceIdRef.current = null;
     setActiveWorkspace(null);
     setWorkspaceFiles([]);
@@ -1889,6 +1916,7 @@ function IdeApp() {
       }
       // Nobody goes on typing into the previous task while the next one is loading.
       closeActiveWorkspace();
+      setRouteStatusNotice(null);
       void (async () => {
         try {
           const res = await apiFetch(
@@ -1927,6 +1955,7 @@ function IdeApp() {
       return;
     }
     closeActiveWorkspace();
+    setRouteStatusNotice(null);
     if (!coursesLoaded) {
       return;
     }
@@ -2014,57 +2043,17 @@ function IdeApp() {
   ]);
 
   const handleOpenAssignment = useCallback(
-    async (assignment: AssignmentSummary, courseOverride?: CourseSummary) => {
-      if (isNavigationLocked) {
-        return;
+    (assignment: AssignmentSummary, courseOverride?: CourseSummary) => {
+      const course = courseOverride ?? courses.find((c) => c.id === assignment.courseId);
+      if (course !== undefined) {
+        navigateToRoute({
+          kind: "assignment",
+          courseSlug: course.slug,
+          assignmentSlug: assignment.slug,
+        });
       }
-      setSnapshotStatus(null);
-      resetGradeState();
-      const res = await apiFetch(
-        `${OIDE_API_PREFIX}/assignments/${encodeURIComponent(assignment.id)}/open`,
-        { method: "POST" },
-      );
-      if (!res.ok) {
-        setConsoleOutput(`Aufgabe konnte nicht geöffnet werden (HTTP ${res.status}).`);
-        return;
-      }
-      const ws = (await res.json()) as WorkspaceDetail;
-      if (ws.id === activeWorkspaceIdRef.current && saveEngine.hasRetryableDirtyChanges(ws.id)) {
-        // Already open, with newer text than the one just loaded.
-        return;
-      }
-      const targetCourse =
-        courseOverride ?? courses.find((c) => c.id === assignment.courseId);
-      const nextRoute: IdeRoute =
-        targetCourse !== undefined
-          ? {
-              kind: "assignment",
-              courseSlug: targetCourse.slug,
-              assignmentSlug: assignment.slug,
-            }
-          : { kind: "workspace", workspaceId: ws.id };
-      leaveWorkspace(() => {
-        appliedRouteKeyRef.current =
-          targetCourse !== undefined
-            ? `assignment:${targetCourse.slug}:${assignment.slug}`
-            : `workspace:${ws.id}`;
-        applyLoadedWorkspace(
-          ws,
-          `Aufgabe „${assignment.title}“ geladen (${ws.moduleKind}).`,
-        );
-        showRoute(nextRoute, "push");
-      });
     },
-    [
-      apiFetch,
-      applyLoadedWorkspace,
-      courses,
-      isNavigationLocked,
-      leaveWorkspace,
-      resetGradeState,
-      saveEngine,
-      showRoute,
-    ],
+    [courses, navigateToRoute],
   );
 
   const handleContentChange = useCallback(
@@ -5682,7 +5671,7 @@ function IdeApp() {
               <button
                 type="button"
                 class="oide-btn oide-btn--compact"
-                onClick={handleLogout}
+                onClick={() => leaveWorkspace(handleLogout)}
               >
                 Abmelden
               </button>
@@ -5766,7 +5755,7 @@ function IdeApp() {
                       onPointerEnter={() => prefetchModule(a.moduleKind)}
                       onFocus={() => prefetchModule(a.moduleKind)}
                       onTouchStart={() => prefetchModule(a.moduleKind)}
-                      onClick={() => void handleOpenAssignment(a)}
+                      onClick={() => handleOpenAssignment(a)}
                     >
                       <span
                         style={{
@@ -6058,7 +6047,7 @@ function IdeApp() {
             group: "task" as const,
             descriptionDe: `Aufgabe (${WORKSHOP_TITLES_DE[a.moduleKind]})`,
             keywords: [a.title, a.slug, a.moduleKind, "aufgabe", "task"],
-            onSelect: () => void handleOpenAssignment(a),
+            onSelect: () => handleOpenAssignment(a),
           }))
         : [];
 
@@ -6481,7 +6470,7 @@ function IdeApp() {
           profile={profile}
           onSelectCourse={setSelectedCourseId}
           onOpenAssignment={(course, assignment) =>
-            void handleOpenAssignment(assignment, course)
+            handleOpenAssignment(assignment, course)
           }
           onContinueItem={(item: HomeContinueItem) =>
             navigateToRoute(
@@ -6628,21 +6617,36 @@ function IdeApp() {
                   }}
                 >
                   <span>
-                    Deine letzten Änderungen sind noch nicht gespeichert. Deshalb bleibt die Aufgabe geöffnet.
+                    {blockedLeave.isConflict
+                      ? "Die Aufgabe wurde an anderer Stelle geändert. Dein Text hier ist nicht gespeichert: Kopiere ihn, bevor du die Aufgabe verlässt."
+                      : "Deine letzten Änderungen sind noch nicht gespeichert. Deshalb bleibt die Aufgabe geöffnet."}
                   </span>
                   <div style={{ display: "inline-flex", flexWrap: "wrap", gap: "6px" }}>
+                    {!blockedLeave.isConflict ? (
+                      <button
+                        type="button"
+                        class="oide-btn oide-btn--primary oide-btn--compact"
+                        onClick={() => {
+                          saveEngine.resendRunningSaves(blockedLeave.workspaceId);
+                          leaveWorkspace(blockedLeave.proceed);
+                        }}
+                      >
+                        Erneut versuchen
+                      </button>
+                    ) : null}
                     <button
                       type="button"
-                      class="oide-btn oide-btn--primary oide-btn--compact"
-                      onClick={() => leaveWorkspace(blockedLeave.proceed)}
+                      class="oide-btn oide-btn--compact"
+                      onClick={() => setBlockedLeave(null)}
                     >
-                      Erneut versuchen
+                      Hier bleiben
                     </button>
                     <button
                       type="button"
                       class="oide-btn oide-btn--compact"
                       onClick={() => {
                         setBlockedLeave(null);
+                        saveEngine.discardChanges(blockedLeave.workspaceId);
                         blockedLeave.proceed();
                       }}
                     >
@@ -7581,7 +7585,7 @@ function IdeApp() {
           </>
         }
         onBugReportClick={() => setBugModalOpen(true)}
-        onSharedWipeClick={handleSharedWipe}
+        onSharedWipeClick={() => leaveWorkspace(handleSharedWipe)}
       />
 
       {practiceModal}

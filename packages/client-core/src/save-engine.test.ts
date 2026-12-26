@@ -740,3 +740,110 @@ describe("generateClientSessionUuid", () => {
     engine.dispose();
   });
 });
+
+describe("SaveEngine requests without an answer (#212)", () => {
+  /** Answers only when the test says so; an aborted request fails like the browser's fetch. */
+  function createHangingEngine() {
+    const requests: {
+      readonly body: FileSaveRequest;
+      readonly signal: AbortSignal;
+      readonly answer: (version: number) => void;
+    }[] = [];
+    const fetchMock = vi.fn(
+      (_url: string | URL | Request, init?: RequestInit) =>
+        new Promise<Response>((resolve, reject) => {
+          const signal = init!.signal!;
+          signal.addEventListener("abort", () => reject(signal.reason));
+          requests.push({
+            body: JSON.parse(String(init!.body)) as FileSaveRequest,
+            signal,
+            answer: (version) =>
+              resolve(
+                jsonResponse({
+                  outcome: "saved",
+                  version,
+                  contentSha256: SHA,
+                  showcaseOptOut: false,
+                }),
+              ),
+          });
+        }),
+    );
+    const sendKeepalive = vi.fn();
+    const events = { onSaved: vi.fn(), onError: vi.fn() };
+    const journal = new MemoryOnlyDirtyJournal();
+    const engine = new SaveEngine({
+      sharedDevice: true,
+      authClient: new AuthClient({ initialAccessToken: "oides_hanging_test_1234" }),
+      dirtyJournal: journal,
+      keepaliveScheduler: new KeepaliveBudgetScheduler({ sendKeepalive }),
+      fetch: fetchMock,
+      ...events,
+    });
+    engine.registerFile({ workspaceId: "ws_1", fileId: "f_1", content: "v1", version: 1 });
+    return { engine, requests, events, journal, sendKeepalive };
+  }
+
+  it("resendRunningSaves replaces the hanging request by one with the latest text", async () => {
+    const { engine, requests, events } = createHangingEngine();
+    engine.markDirty("ws_1", "f_1", "v2");
+    const flushed = engine.flushAll("ws_1");
+    engine.markDirty("ws_1", "f_1", "v3");
+
+    engine.resendRunningSaves("ws_1");
+    await vi.waitFor(() => expect(requests).toHaveLength(2));
+    expect(requests[0]!.signal.aborted).toBe(true);
+    expect(requests[1]!.body).toMatchObject({ content: "v3", expectedVersion: 1, clientSeq: 2 });
+    requests[1]!.answer(2);
+
+    expect((await flushed).ok).toBe(true);
+    expect(engine.hasPendingOrFailedChanges("ws_1")).toBe(false);
+    expect(events.onError).not.toHaveBeenCalled();
+    expect(requests).toHaveLength(2);
+    engine.dispose();
+  });
+
+  it("counts a file as saved after flushAll has joined a running save", async () => {
+    const { engine, requests } = createHangingEngine();
+    engine.markDirty("ws_1", "f_1", "v2");
+    void engine.flushAll("ws_1");
+    const joined = engine.flushAll("ws_1");
+    requests[0]!.answer(2);
+    expect((await joined).ok).toBe(true);
+    expect(engine.hasPendingOrFailedChanges("ws_1")).toBe(false);
+    engine.dispose();
+  });
+
+  it("discardChanges aborts the running request and sends nothing any more", async () => {
+    const { engine, requests, events, journal, sendKeepalive } = createHangingEngine();
+    engine.markDirty("ws_1", "f_1", "v2");
+    const flushed = engine.flushAll("ws_1");
+
+    engine.discardChanges("ws_1");
+    expect(requests[0]!.signal.aborted).toBe(true);
+    await flushed;
+    await engine.flushAll();
+    await engine.flushPagehide();
+    expect(requests).toHaveLength(1);
+    expect(sendKeepalive).not.toHaveBeenCalled();
+    expect(engine.collectDirtySnapshots()).toEqual([]);
+    expect(await journal.listAll()).toEqual([]);
+    expect(events.onSaved).not.toHaveBeenCalled();
+    expect(events.onError).not.toHaveBeenCalled();
+    engine.dispose();
+  });
+
+  it("numbers later edits above a discarded save, so that one arriving late cannot replace them", async () => {
+    const { engine, requests } = createHangingEngine();
+    engine.markDirty("ws_1", "f_1", "v2");
+    engine.markDirty("ws_1", "f_1", "v3");
+    void engine.flushAll("ws_1");
+    engine.discardChanges("ws_1");
+
+    engine.registerFile({ workspaceId: "ws_1", fileId: "f_1", content: "v1", version: 1 });
+    engine.markDirty("ws_1", "f_1", "new");
+    void engine.flushAll("ws_1");
+    expect(requests.map((request) => request.body.clientSeq)).toEqual([2, 3]);
+    engine.dispose();
+  });
+});

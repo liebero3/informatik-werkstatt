@@ -10,28 +10,63 @@ const COURSE_SLUG = "2026-27/q1-q2-informatik";
 const TEACHER = "lehrkraft@preview.local";
 const SAVE_URL = "**/api/v2/workspaces/*/files/*";
 
+type Role = "teacher" | "student";
+
 interface Session {
+  readonly token: string;
   readonly get: <T>(url: string) => Promise<T>;
-  readonly post: <T>(url: string, data?: Record<string, unknown>) => Promise<T>;
+  readonly send: <T>(method: "POST" | "PUT", url: string, data?: object) => Promise<T>;
 }
 
-/** Signs in with a cookie, so that direct links and reloads keep the session. */
-async function logIn(page: Page, username: string, role: "teacher" | "student"): Promise<Session> {
+/** Signs in for requests of the test itself; the page stays signed out. */
+async function logIn(
+  page: Page,
+  username: string,
+  role: Role,
+  mode: "bearer" | "cookie" = "bearer",
+): Promise<Session> {
   const login = await page.request.post("/api/v2/auth/dev-login", {
-    data: { username, role, mode: "cookie" },
+    data: { username, role, mode },
   });
-  const { csrfToken } = (await login.json()) as { csrfToken: string };
+  const { accessToken } = (await login.json()) as { accessToken: string };
+  const headers = { authorization: `Bearer ${accessToken}` };
   return {
-    get: async <T>(url: string) => (await (await page.request.get(`/api/v2${url}`)).json()) as T,
-    post: async <T>(url: string, data: Record<string, unknown> = {}) => {
-      const res = await page.request.post(`/api/v2${url}`, {
-        headers: { "x-csrf-token": csrfToken },
-        data,
-      });
+    token: accessToken,
+    get: async <T>(url: string) =>
+      (await (await page.request.get(`/api/v2${url}`, { headers })).json()) as T,
+    send: async <T>(method: "POST" | "PUT", url: string, data: object = {}) => {
+      const res = await page.request.fetch(`/api/v2${url}`, { method, headers, data });
       expect(res.ok(), `${url}: ${res.status()}`).toBe(true);
       return (await res.json()) as T;
     },
   };
+}
+
+/**
+ * Signs the page in with the cookie, so that links and reloads find the session. WebKit never sends
+ * a `Secure` cookie to http://127.0.0.1; there the page's requests carry the same session as a
+ * bearer token instead, while the app still knows of none.
+ */
+async function logInPage(page: Page, username: string): Promise<Session> {
+  const session = await logIn(page, username, "student", "cookie");
+  await page.goto("/app");
+  const isCookieSent = await page.evaluate(async () => (await fetch("/api/v2/auth/me")).ok);
+  if (!isCookieSent) {
+    await page.route("**/api/v2/**", (route) =>
+      route.fallback({
+        headers: { ...route.request().headers(), authorization: `Bearer ${session.token}` },
+      }),
+    );
+  }
+  return session;
+}
+
+/** Opens a link signed out and signs in there; the session ends with the next page load. */
+async function openAndLogIn(page: Page, url: string, role: Role = "student"): Promise<void> {
+  await page.goto(url);
+  await page
+    .getByRole("button", { name: role === "teacher" ? "Dev: Lehrkraft" : "Dev: Schüler", exact: true })
+    .click();
 }
 
 function uniqueName(prefix: string): string {
@@ -47,7 +82,7 @@ async function findCourseId(session: Session): Promise<string> {
 async function createTask(page: Page, preset: "exam" | "practice") {
   const teacher = await logIn(page, TEACHER, "teacher");
   const name = uniqueName(preset);
-  await teacher.post(`/courses/${await findCourseId(teacher)}/assignments`, {
+  await teacher.send("POST", `/courses/${await findCourseId(teacher)}/assignments`, {
     slug: `e2e/${name}`,
     title: name,
     moduleKind: "python",
@@ -79,6 +114,8 @@ async function goHome(page: Page): Promise<void> {
 
 /** Looks a command up in the palette, where the exam view leaves out what it forbids. */
 async function expectCommand(page: Page, name: string, offered: boolean): Promise<void> {
+  // The loading view has no palette yet.
+  await expect(editor(page)).toBeVisible();
   await page.keyboard.press("ControlOrMeta+k");
   const search = page.getByRole("combobox", { name: "Befehl suchen" });
   await search.fill(name);
@@ -97,48 +134,60 @@ async function type(page: Page, text: string): Promise<void> {
   await expect(editor(page)).toContainText(text);
 }
 
+/**
+ * Records everything the page offers for use from its first moment on. The returned function gives
+ * what was there before the exam banner.
+ */
+async function recordBeforeExam(page: Page): Promise<() => Promise<string[]>> {
+  await page.addInitScript(() => {
+    const seen: string[] = [];
+    Object.assign(window, { seenBeforeExam: seen });
+    new MutationObserver(() => {
+      if (document.querySelector('[aria-label="Prüfungsmodus"]') !== null) {
+        return;
+      }
+      for (const el of document.querySelectorAll("button, a, .cm-editor, [role=tab]")) {
+        const label = el.matches(".cm-editor") ? "editor" : (el.textContent ?? "").trim();
+        if (!seen.includes(label)) {
+          seen.push(label);
+        }
+      }
+    }).observe(document, { childList: true, subtree: true });
+  });
+  return () => page.evaluate(() => Reflect.get(window, "seenBeforeExam") as string[]);
+}
+
+/** Holds matching requests back until the returned function is called. */
+async function hold(page: Page, url: string): Promise<() => void> {
+  const held = Promise.withResolvers<void>();
+  await page.route(url, async (route) => {
+    await held.promise;
+    await route.fallback();
+  });
+  return held.resolve;
+}
+
+const OPEN_URL = "**/api/v2/assignments/*/open";
+const loadingView = (page: Page) => page.getByRole("status", { name: "Aufgabe wird geladen…" });
+
 test.describe("Assignments in exam mode (#212)", () => {
   test("a direct link opens the exam view without showing anything else before", async ({
     page,
   }) => {
     const pageErrors = trackPageErrors(page);
     const task = await createTask(page, "exam");
-    await logIn(page, "demo-student", "student");
+    await logInPage(page, "demo-student");
     await page.setViewportSize(VIEWPORTS.desktop);
-    let release = (): void => {};
-    const held = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    await page.route("**/api/v2/assignments/*/open", async (route) => {
-      await held;
-      await route.continue();
-    });
-    // Records every state of the page that offers something to use before the exam banner is there.
-    await page.addInitScript(() => {
-      const seen: string[] = [];
-      Object.assign(window, { seenBeforeExam: seen });
-      new MutationObserver(() => {
-        if (document.querySelector('[aria-label="Prüfungsmodus"]') !== null) {
-          return;
-        }
-        for (const el of document.querySelectorAll("button, a, .cm-editor, [role=tab]")) {
-          const label = el.matches(".cm-editor") ? "editor" : (el.textContent ?? "").trim();
-          if (!seen.includes(label)) {
-            seen.push(label);
-          }
-        }
-      }).observe(document, { childList: true, subtree: true });
-    });
+    const release = await hold(page, OPEN_URL);
+    const seenBeforeExam = await recordBeforeExam(page);
 
     await page.goto(task.url);
-    await expect(page.getByRole("status", { name: "Aufgabe wird geladen…" })).toBeVisible();
+    await expect(loadingView(page)).toBeVisible();
     release();
     await expect(banner(page)).toContainText("Klausuraufgabe");
     await expect(banner(page)).not.toContainText("Startseite");
     await expect(editor(page)).toBeVisible();
-    expect(await page.evaluate(() => Reflect.get(window, "seenBeforeExam") as string[])).toEqual([
-      "← Zur Startseite",
-    ]);
+    expect(await seenBeforeExam()).toEqual(["← Zur Startseite"]);
 
     await expectCommand(page, PRACTICE, false);
     await expectCommand(page, PAIRING, false);
@@ -155,11 +204,8 @@ test.describe("Assignments in exam mode (#212)", () => {
   }) => {
     const exam = await createTask(page, "exam");
     const practice = await createTask(page, "practice");
-    await logIn(page, "demo-student", "student");
     await page.setViewportSize(VIEWPORTS.desktop);
-    await page.goto("/app");
-    await expect(homeView(page)).toBeVisible();
-    await page.goto(exam.url);
+    await openAndLogIn(page, exam.url);
     await expect(banner(page)).toBeVisible();
 
     await type(page, "# vor der Startseite");
@@ -195,9 +241,8 @@ test.describe("Assignments in exam mode (#212)", () => {
     page,
   }) => {
     const task = await createTask(page, "exam");
-    await logIn(page, "demo-student", "student");
     await page.setViewportSize(VIEWPORTS.phonePortrait);
-    await page.goto(task.url);
+    await openAndLogIn(page, task.url);
     await expect(banner(page)).toBeVisible();
     await goHome(page);
     await expect(homeView(page)).toBeVisible();
@@ -215,27 +260,242 @@ test.describe("Assignments in exam mode (#212)", () => {
     await page.goForward();
     await expect(unsaved(page)).toBeVisible();
     await expect(page).toHaveURL(task.url);
+    await unsaved(page).getByRole("button", { name: "Hier bleiben" }).click();
+    await expect(unsaved(page)).toHaveCount(0);
     await expect(editor(page)).toContainText("# nicht gespeichert");
 
+    // Once the text is saved after all, nothing claims the opposite any more.
+    await goHome(page);
+    await expect(unsaved(page)).toBeVisible();
     await page.unroute(SAVE_URL);
-    await unsaved(page).getByRole("button", { name: "Erneut versuchen" }).click();
+    await type(page, "# doch gespeichert");
+    await expect(unsaved(page)).toHaveCount(0);
+    await expect(banner(page)).toBeVisible();
+
+    await goHome(page);
     await expect(homeView(page)).toBeVisible();
     await expect(page).toHaveURL(/\/app$/);
-    await page.goto(task.url);
+    await page.goBack();
     await expect(editor(page)).toContainText("# nicht gespeichert");
+    await expect(editor(page)).toContainText("# doch gespeichert");
+  });
 
-    // A server that does not answer at all holds nobody back either.
-    await page.route(SAVE_URL, () => {});
-    await type(page, "# verworfen");
+  test("trying again sends a new request when the server never answered the first one", async ({
+    page,
+  }) => {
+    const task = await createTask(page, "exam");
+    await openAndLogIn(page, task.url);
+    await expect(banner(page)).toBeVisible();
+    await page.route(SAVE_URL, () => {}, { times: 1 });
+    await type(page, "# zweiter Versuch");
     await goHome(page);
-    await unsaved(page).getByRole("button", { name: "Ohne Speichern verlassen" }).click();
+    await unsaved(page).getByRole("button", { name: "Erneut versuchen" }).click();
+    await expect(homeView(page)).toBeVisible();
+    await page.goBack();
+    await expect(editor(page)).toContainText("# zweiter Versuch");
+  });
+
+  for (const answer of ["error", "none"] as const) {
+    test(`leaving without saving sends nothing more (${answer === "error" ? "server error" : "no answer"})`, async ({
+      page,
+    }) => {
+      const task = await createTask(page, "exam");
+      await openAndLogIn(page, task.url);
+      await expect(banner(page)).toBeVisible();
+      let isServerUp = false;
+      await page.route(SAVE_URL, async (route) => {
+        if (isServerUp) {
+          await route.fallback();
+        } else if (answer === "error") {
+          await route.fulfill({ status: 503, json: {} });
+        }
+      });
+      await type(page, "# verworfen");
+      await goHome(page);
+      await expect(unsaved(page)).toBeVisible();
+
+      isServerUp = true;
+      const saves: string[] = [];
+      page.on("request", (request) => {
+        if (request.method() === "PUT") {
+          saves.push(request.url());
+        }
+      });
+      await unsaved(page).getByRole("button", { name: "Ohne Speichern verlassen" }).click();
+      await expect(homeView(page)).toBeVisible();
+      await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
+      await page.goBack();
+      await expect(editor(page)).toBeVisible();
+      await expect(editor(page)).not.toContainText("# verworfen");
+      expect(saves).toEqual([]);
+
+      await type(page, "# neu begonnen");
+      await goHome(page);
+      await expect(homeView(page)).toBeVisible();
+      await page.goBack();
+      await expect(editor(page)).toContainText("# neu begonnen");
+      await expect(editor(page)).not.toContainText("# verworfen");
+    });
+  }
+
+  test("every way out of a task keeps text that is not saved", async ({ page }) => {
+    const exam = await createTask(page, "exam");
+    const practice = await createTask(page, "practice");
+    await page.setViewportSize(VIEWPORTS.desktop);
+    await openAndLogIn(page, exam.url);
+    await expect(banner(page)).toBeVisible();
+    await goHome(page);
+    await expect(homeView(page)).toBeVisible();
+    await page.goBack();
+    await expect(banner(page)).toBeVisible();
+
+    await page.route(SAVE_URL, (route) => route.fulfill({ status: 503, json: {} }));
+    let openedTasks = 0;
+    page.on("request", (request) => {
+      openedTasks += request.url().endsWith("/open") ? 1 : 0;
+    });
+    await type(page, "# bleibt da");
+    const drawer = page.getByRole("region", { name: "Kurse und Aufgaben" });
+    const ways: Record<string, () => Promise<unknown>> = {
+      "start page": () => goHome(page),
+      "browser button": () => page.goForward(),
+      "other task": () => drawer.getByRole("button", { name: practice.title }).click(),
+      "free workshop": () =>
+        page
+          .getByRole("region", { name: "Schnellstart-Module" })
+          .getByRole("button", { name: "SQL" })
+          .click(),
+      logout: () => page.getByRole("button", { name: "Abmelden", exact: true }).click(),
+    };
+    for (const [name, leave] of Object.entries(ways)) {
+      await test.step(name, async () => {
+        await leave();
+        await expect(unsaved(page)).toBeVisible();
+        await expect(page).toHaveURL(exam.url);
+        await unsaved(page).getByRole("button", { name: "Hier bleiben" }).click();
+        await expect(unsaved(page)).toHaveCount(0);
+        await expect(editor(page)).toContainText("# bleibt da");
+      });
+    }
+    // The task that is already open is no way out.
+    await drawer.getByRole("button", { name: exam.title }).click();
+    await expect(unsaved(page)).toHaveCount(0);
+    await expect(editor(page)).toContainText("# bleibt da");
+    expect(openedTasks).toBe(0);
+  });
+
+  test("logging out saves the last changes first", async ({ page }) => {
+    const task = await createTask(page, "exam");
+    await page.setViewportSize(VIEWPORTS.desktop);
+    await openAndLogIn(page, task.url);
+    await expect(banner(page)).toBeVisible();
+    await type(page, "# kurz vor dem Abmelden");
+    await page.getByRole("button", { name: "Abmelden", exact: true }).click();
+    await expect(homeView(page)).toBeVisible();
+    await openAndLogIn(page, task.url);
+    await expect(editor(page)).toContainText("# kurz vor dem Abmelden");
+  });
+
+  test("the state of the save decides whether leaving asks", async ({ page, context }) => {
+    const task = await createTask(page, "exam");
+    await openAndLogIn(page, task.url);
+    await expect(banner(page)).toBeVisible();
+    const learner = await logIn(page, "demo-student", "student");
+    const workspaces = await learner.get<{ id: string; title: string }[]>("/workspaces");
+    const { id } = workspaces.find((workspace) => workspace.title === task.title)!;
+
+    await test.step("being saved: waits and leaves", async () => {
+      const release = await hold(page, SAVE_URL);
+      const saving = page.waitForRequest((request) => request.method() === "PUT");
+      await type(page, "# unterwegs");
+      await saving;
+      await goHome(page);
+      await expect(banner(page)).toBeVisible();
+      release();
+      await expect(homeView(page)).toBeVisible();
+      await page.unroute(SAVE_URL);
+      await page.goBack();
+      await expect(editor(page)).toContainText("# unterwegs");
+    });
+
+    await test.step("offline: asks, and works again afterwards", async () => {
+      await type(page, "# ohne Netz");
+      await context.setOffline(true);
+      await goHome(page);
+      await expect(unsaved(page)).toBeVisible();
+      await context.setOffline(false);
+      await unsaved(page).getByRole("button", { name: "Erneut versuchen" }).click();
+      await expect(homeView(page)).toBeVisible();
+      await page.goBack();
+      await expect(editor(page)).toContainText("# ohne Netz");
+    });
+
+    await test.step("changed elsewhere: asks, because the text is in no version of the task", async () => {
+      const [file] = (await learner.get<{ files: { id: string; version: number }[] }>(
+        `/workspaces/${id}`,
+      )).files;
+      await learner.send("PUT", `/workspaces/${id}/files/${file!.id}`, {
+        content: "# anderes Gerät",
+        expectedVersion: file!.version,
+        clientSessionId: "other-device",
+        clientSeq: 1,
+        isKeepalive: false,
+      });
+      await type(page, "# nur hier");
+      await goHome(page);
+      await expect(unsaved(page)).toContainText("an anderer Stelle geändert");
+      await expect(unsaved(page).getByRole("button", { name: "Erneut versuchen" })).toHaveCount(0);
+      await expect(editor(page)).toContainText("# nur hier");
+      await unsaved(page).getByRole("button", { name: "Ohne Speichern verlassen" }).click();
+      await expect(homeView(page)).toBeVisible();
+      await page.goBack();
+      await expect(editor(page)).toContainText("# anderes Gerät");
+    });
+
+    await test.step("handed in meanwhile: the server keeps the late text, nothing to decide", async () => {
+      await page.route(SAVE_URL, (route) =>
+        route.fulfill({
+          status: 423,
+          json: {
+            outcome: "exam_late_save",
+            version: 1,
+            contentSha256: "a".repeat(64),
+            showcaseOptOut: false,
+          },
+        }),
+      );
+      await type(page, "# zu spät");
+      await goHome(page);
+      await expect(homeView(page)).toBeVisible();
+    });
+  });
+
+  test("a task that opens slowly does not replace what was chosen after it", async ({ page }) => {
+    const exam = await createTask(page, "exam");
+    const practice = await createTask(page, "practice");
+    await page.setViewportSize(VIEWPORTS.desktop);
+    await openAndLogIn(page, exam.url);
+    await expect(banner(page)).toBeVisible();
+    const release = await hold(page, OPEN_URL);
+    const opening = page.waitForRequest((request) => request.url().endsWith("/open"));
+    await page
+      .getByRole("region", { name: "Kurse und Aufgaben" })
+      .getByRole("button", { name: practice.title })
+      .click();
+    await opening;
+    await page.getByRole("button", { name: /Startseite$/ }).first().click();
+    await expect(homeView(page)).toBeVisible();
+    const opened = page.waitForResponse((response) => response.url().endsWith("/open"));
+    release();
+    await opened;
+    await expect(page).toHaveURL(/\/app$/);
     await expect(homeView(page)).toBeVisible();
   });
 
   test("teachers see the exam view, can try the task and leave it", async ({ page }) => {
     const task = await createTask(page, "exam");
     await page.setViewportSize(VIEWPORTS.tabletPortrait);
-    await page.goto(task.url);
+    await openAndLogIn(page, task.url, "teacher");
     await expect(banner(page)).toContainText("Klausuraufgabe");
     await type(page, "print(20 + 22)");
     await page.getByRole("button", { name: /^Ausführen/ }).first().click();
@@ -250,30 +510,28 @@ test.describe("Assignments in exam mode (#212)", () => {
       data: { username: "demo-student", role: "student" },
     });
     const session = await learner.json();
-    await page.context().clearCookies();
-    let release = (): void => {};
-    const held = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    await page.route("**/api/v2/auth/exchange", async (route) => {
-      await held;
-      await route.fulfill({ json: session });
-    });
+    await page.route("**/api/v2/auth/exchange", (route) => route.fulfill({ json: session }));
+    const release = await hold(page, "**/api/v2/auth/exchange");
+    const seenBeforeExam = await recordBeforeExam(page);
     await page.goto(`/app/dock-handoff#code=e2e&next=${encodeURIComponent(task.url)}`);
-    await expect(page.getByRole("status", { name: "Aufgabe wird geladen…" })).toBeVisible();
-    await expect(page.getByText(/Bitte melde dich an/)).toHaveCount(0);
+    await expect(loadingView(page)).toBeVisible();
     release();
     await expect(banner(page)).toContainText("Klausuraufgabe");
+    expect(await seenBeforeExam()).toEqual(["← Zur Startseite"]);
     await goHome(page);
     await expect(homeView(page)).toBeVisible();
   });
 
   test("shared devices store nothing in the browser", async ({ page }) => {
     const task = await createTask(page, "exam");
-    await page.context().clearCookies();
     await page.goto(task.url);
     await page.getByLabel(/Gemeinsames Gerät/).first().check();
+    const release = await hold(page, OPEN_URL);
     await page.getByRole("button", { name: "Dev: Schüler", exact: true }).click();
+    // Signed in on the link: the loading view follows, not the start page with its old notice.
+    await expect(loadingView(page)).toBeVisible();
+    await expect(page.getByText(/Bitte melde dich an/)).toHaveCount(0);
+    release();
     await expect(banner(page)).toBeVisible();
     await type(page, "# geteilt");
     await assertZeroBrowserStorage(page);
@@ -284,7 +542,8 @@ test.describe("Assignments in exam mode (#212)", () => {
     page,
   }) => {
     const teacher = await logIn(page, TEACHER, "teacher");
-    const exam = await teacher.post<{ id: string }>(
+    const exam = await teacher.send<{ id: string }>(
+      "POST",
       `/courses/${await findCourseId(teacher)}/exams`,
       {
         title: uniqueName("Klausur"),
@@ -293,9 +552,10 @@ test.describe("Assignments in exam mode (#212)", () => {
         startCode: "4821",
       },
     );
-    await teacher.post(`/exams/${exam.id}/state`, { state: "running" });
-    const learner = await logIn(page, "clara@preview.local", "student");
-    const { workspaceId } = await learner.post<{ workspaceId: string }>(
+    await teacher.send("POST", `/exams/${exam.id}/state`, { state: "running" });
+    const learner = await logInPage(page, "clara@preview.local");
+    const { workspaceId } = await learner.send<{ workspaceId: string }>(
+      "POST",
       `/exams/${exam.id}/enter`,
       { startCode: "4821" },
     );
@@ -315,7 +575,7 @@ test.describe("Assignments in exam mode (#212)", () => {
     await expect(page).toHaveURL(url);
     await expect(banner(page)).toBeVisible();
 
-    await learner.post(`/exams/${exam.id}/submit`);
+    await learner.send("POST", `/exams/${exam.id}/submit`);
     await page.reload();
     await expect(banner(page)).toContainText("Klausur eingefroren");
     await goHome(page);
