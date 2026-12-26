@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  ORACLE_TIMEOUT_MS,
   isJavaOracleAvailable,
   resolveLocalJdk,
   WarmJavaOracle,
@@ -255,9 +256,6 @@ const Q2_ORACLE_CASES: readonly Q2OracleCase[] = [
   },
 ];
 
-/** Every case compiles and runs in a real JVM, which takes several seconds on a busy machine. */
-const ORACLE_TIMEOUT_MS = 30_000;
-
 describe("Q2 Collections & StringBuilder — OpenJDK 25.0.5 Differential Oracle", { timeout: ORACLE_TIMEOUT_MS }, () => {
   const oracleAvailable = isJavaOracleAvailable();
   let oracle: WarmJavaOracle | null = null;
@@ -269,7 +267,7 @@ describe("Q2 Collections & StringBuilder — OpenJDK 25.0.5 Differential Oracle"
       oracle = new WarmJavaOracle();
       await oracle.start();
     }
-  }, 30_000);
+  }, ORACLE_TIMEOUT_MS);
 
   afterAll(async () => {
     if (oracle) {

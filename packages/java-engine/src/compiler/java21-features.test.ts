@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  ORACLE_TIMEOUT_MS,
   isJavaOracleAvailable,
   resolveLocalJdk,
   WarmJavaOracle,
@@ -464,9 +465,6 @@ const JAVA21_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
   },
 ];
 
-/** Every case compiles and runs in a real JVM, which takes several seconds on a busy machine. */
-const ORACLE_TIMEOUT_MS = 30_000;
-
 describe("Java 21 Records, Enums & instanceof Pattern Matching — OpenJDK 25.0.5 Differential Oracle", { timeout: ORACLE_TIMEOUT_MS }, () => {
   let oracle: WarmJavaOracle | null = null;
   let oracleCasesRun = 0;
@@ -480,7 +478,7 @@ describe("Java 21 Records, Enums & instanceof Pattern Matching — OpenJDK 25.0.
         await oracle.start();
       }
     }
-  });
+  }, ORACLE_TIMEOUT_MS);
 
   afterAll(async () => {
     if (oracle !== null) {
