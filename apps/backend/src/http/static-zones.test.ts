@@ -214,6 +214,22 @@ describe("Backend static 4-zone web serving", () => {
     });
     expect(loaderOnIde.statusCode).toBe(404);
 
+    // Embed links lead to the IDE origin, never to a caller-supplied target.
+    for (const [url, target] of [
+      ["/e/werkbank", "https://ide.localhost/app"],
+      ["/e/werkbank/java", "https://ide.localhost/app/werkstatt/java"],
+      ["/e/werkbank/%2F%2Fevil.example", "https://ide.localhost/app"],
+    ] as const) {
+      const res = await backend.app.inject({
+        method: "GET",
+        url,
+        headers: { host: "embed.localhost" },
+      });
+      expect(res.statusCode).toBe(302);
+      expect(res.headers["location"]).toBe(target);
+      expect(res.headers["set-cookie"]).toBeUndefined();
+    }
+
     // Zone 3 must NOT serve Zone 2 /cockpit.
     const forbidden = await backend.app.inject({
       method: "GET",

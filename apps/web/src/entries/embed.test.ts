@@ -7,9 +7,12 @@ import {
   decodeEmbedHashState,
   defaultEmbedFileForModule,
   defaultEmbedFilePathForModule,
+  embedNoticeDe,
+  embedWorkbenchHref,
   isCompactEmbedHeight,
   resolveEmbedModuleKind,
   resolveEmbedStageDemo,
+  resolveEmbedTemplate,
   resolveEmbedViewMode,
   resolveInitialEmbedTheme,
 } from "./embed-helpers.js";
@@ -71,6 +74,28 @@ describe("Zone-3 embed-helpers (#109 honest embed & accurate filenames)", () => 
     expect(resolveEmbedStageDemo("sprite")).toBe("sprite-2d");
     expect(resolveEmbedStageDemo("plot")).toBe("plot-demo");
     expect(resolveEmbedStageDemo("invalid")).toBe("koch");
+  });
+
+  it("explains content the embed cannot show and links to the matching workbench page", () => {
+    expect(resolveEmbedTemplate("?template=%20q1-db/instahub-u1%20")).toBe("q1-db/instahub-u1");
+    expect(resolveEmbedTemplate("?template=%20")).toBeNull();
+    expect(resolveEmbedTemplate("")).toBeNull();
+
+    for (const viewMode of ["code", "sql", "stage"] as const) {
+      expect(embedNoticeDe("q1-db/instahub-u1", viewMode, "python", true)).toContain("q1-db/instahub-u1");
+    }
+    for (const moduleKind of ["blocks", "struktogramm", "automata"] as const) {
+      expect(embedNoticeDe(null, "code", moduleKind, false)).toContain("nicht grafisch anzeigen");
+    }
+    for (const moduleKind of ["java", "python", "web"] as const) {
+      expect(embedNoticeDe(null, "code", moduleKind, true)).toBeNull();
+    }
+    expect(embedNoticeDe(null, "stage", "python", false)).toBeNull();
+    expect(embedNoticeDe(null, "stage", "python", true)).toContain("eigenen Code nicht ausführen");
+    expect(embedNoticeDe(null, "sql", "sql", true)).toBeNull();
+
+    expect(embedWorkbenchHref(null, "java")).toBe("/e/werkbank/java");
+    expect(embedWorkbenchHref("q1-db/instahub-u1", "sql")).toBe("/e/werkbank");
   });
 
   it("constructs honest unsupported run/test protocol messages conforming to EmbedFrameToHostMessage", () => {

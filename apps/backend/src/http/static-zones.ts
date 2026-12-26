@@ -280,10 +280,13 @@ export async function sendPrecompressedFile(
  * Registers Zone-aware static HTML entry points and immutable `/assets/*` serving
  * with strict hidden-sourcemap (`*.map` -> 404), precompression (`.br`/`.gz`),
  * opaque-origin CORS/CORP for public assets, and path-traversal protection.
+ * `ideOrigin` is the target of embed links into the IDE; empty means "same origin"
+ * (single-host Dev-Preview).
  */
 export function registerStaticZoneRoutes(
   app: FastifyInstance,
   staticWebDir: string,
+  ideOrigin = "",
 ): void {
   const rootDir = realpathSync(staticWebDir);
   const assetsDirCandidate = path.join(rootDir, "assets");
@@ -403,6 +406,26 @@ export function registerStaticZoneRoutes(
         },
       },
       async (_request, reply) => sendHtmlEntry(reply, "embed.html"),
+    );
+  }
+
+  // Zone 3 -> Zone 1: embeds live on their own origin and link into the IDE through this redirect.
+  for (const url of ["/e/werkbank", "/e/werkbank/:moduleKind"] as const) {
+    app.get(
+      url,
+      {
+        config: {
+          policy: {
+            zones: ["embed"],
+            auth: "public",
+          },
+        },
+      },
+      async (request, reply) => {
+        const { moduleKind = "" } = request.params as { moduleKind?: string };
+        const subpath = /^[a-z]+$/.test(moduleKind) ? `/werkstatt/${moduleKind}` : "";
+        return reply.redirect(`${ideOrigin}/app${subpath}`, 302);
+      },
     );
   }
 
