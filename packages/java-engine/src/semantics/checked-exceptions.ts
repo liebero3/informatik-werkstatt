@@ -17,7 +17,7 @@ import type {
 } from "./analyzer.js";
 import type { ExceptionProblem } from "./diagnostics.js";
 import { displayThrowableName } from "./java-throwables.js";
-import type { JavaType } from "./types.js";
+import { typeToString, type JavaType } from "./types.js";
 
 /** Where a message points to; every `SyntaxNode` is one. */
 export interface SourcePlace {
@@ -34,10 +34,23 @@ export interface CheckedExceptionContext {
   typeOf(uri: FileUri, place: SourcePlace): JavaType | undefined;
   /** Execution never goes on behind the statement. */
   neverCompletes(stmt: SyntaxNode): boolean;
-  /** Methods of superclasses and interfaces that `method` overrides or implements. */
-  overriddenMethods(cls: ClassSymbol, method: MethodSymbol): readonly MethodSymbol[];
+  overridesOf(cls: ClassSymbol): readonly MethodOverride[];
   report(uri: FileUri, place: SourcePlace, problem: ExceptionProblem): void;
 }
+
+/** `method` takes the place of `overridden` from a superclass or an interface. */
+export interface MethodOverride {
+  readonly method: MethodSymbol;
+  readonly overridden: MethodSymbol;
+}
+
+/** What the methods of `Object` that a class can override announce. */
+const THROWS_OF_OBJECT: Readonly<Record<string, readonly string[]>> = {
+  "toString()": [],
+  "hashCode()": [],
+  "equals(Object)": [],
+  "clone()": ["CloneNotSupportedException"],
+};
 
 /** A checked exception that leaves `node`. */
 interface ThrownException {
@@ -81,12 +94,12 @@ export class CheckedExceptionRules {
     this.uri = cls.uri;
     const constructors = cls.constructors.filter((c) => !c.isSynthetic);
     // Start values run inside the constructors, so all of them have to announce the exception.
-    const sharedThrows = (constructors[0]?.throws ?? []).filter((type) =>
-      constructors.every((c) => this.isCovered(type, c.throws ?? [])),
-    );
+    const isAnnounced = ({ className }: ThrownException): boolean =>
+      constructors.length > 0 && constructors.every((c) => this.isCovered(className, c.throws ?? []));
     for (const { isStatic, code } of cls.initializers) {
       const thrown = this.thrownBy(code.kind === "block" ? code.blockNode : code.valueNode);
-      this.reportUncovered(thrown, isStatic ? [] : sharedThrows, isStatic || constructors.length === 0 ? null : "jedes Konstruktors");
+      const uncovered = isStatic ? thrown : thrown.filter((t) => !isAnnounced(t));
+      this.reportUncovered(uncovered, [], isStatic || constructors.length === 0 ? null : "jedes Konstruktors");
     }
     for (const constant of cls.enumConstants ?? []) {
       const place = { id: constant.nodeId, span: constant.span };
@@ -101,8 +114,8 @@ export class CheckedExceptionRules {
       if (method.bodyNode !== null) {
         this.reportUncovered(this.thrownBy(method.bodyNode), method.throws ?? [], `der Methode '${method.name}'`);
       }
-      this.checkOverriding(cls, method);
     }
+    this.checkOverriding(cls);
   }
 
   private checkConstructor(cls: ClassSymbol, ctor: ConstructorSymbol): void {
@@ -121,19 +134,30 @@ export class CheckedExceptionRules {
     }
   }
 
-  private checkOverriding(cls: ClassSymbol, method: MethodSymbol): void {
-    for (const className of method.throws ?? []) {
-      if (!this.isChecked(className)) continue;
-      const overridden = this.context
-        .overriddenMethods(cls, method)
-        .find((m) => !this.isCovered(className, m.throws ?? []));
-      if (overridden === undefined) continue;
-      this.reportAt(method, {
+  private checkOverriding(cls: ClassSymbol): void {
+    const reported = new Set<MethodSymbol>();
+    const check = (method: MethodSymbol, allowed: readonly string[], superClass: string): void => {
+      const tooBroad = (method.throws ?? []).find((name) => this.isChecked(name) && !this.isCovered(name, allowed));
+      if (tooBroad === undefined || reported.has(method)) return;
+      reported.add(method);
+      const problem = {
         kind: "broaderThrows",
-        exception: displayThrowableName(className),
+        exception: displayThrowableName(tooBroad),
         method: method.name,
-        superClass: overridden.className,
-      });
+        methodClass: method.className,
+        superClass,
+        isOwnSuperClass: this.context.classes.get(superClass)?.uri.startsWith("stdlib:") === false,
+      } as const;
+      if (method.className === cls.name) this.reportAt(method, { ...problem, inheritedBy: null });
+      else this.reportAt(cls, { ...problem, inheritedBy: cls.name });
+    };
+    for (const { method, overridden } of this.context.overridesOf(cls)) {
+      check(method, overridden.throws ?? [], overridden.className);
+    }
+    for (const method of cls.methods) {
+      const signature = `${method.name}(${method.params.map((p) => typeToString(p.type)).join()})`;
+      const allowed = method.isStatic ? undefined : THROWS_OF_OBJECT[signature];
+      if (allowed !== undefined) check(method, allowed.map((name) => this.context.libraryName(name)), "Object");
     }
   }
 
@@ -155,7 +179,7 @@ export class CheckedExceptionRules {
     }
   }
 
-  private reportAt(symbol: MethodSymbol | ConstructorSymbol, problem: ExceptionProblem): void {
+  private reportAt(symbol: MethodSymbol | ConstructorSymbol | ClassSymbol, problem: ExceptionProblem): void {
     this.context.report(this.uri, { span: symbol.span, id: symbol.nodeId }, problem);
   }
 
@@ -238,9 +262,7 @@ export class CheckedExceptionRules {
     if (finallyBlock === null) return leaving;
     const inFinally = this.thrownBy(finallyBlock);
     // A `finally` that never ends normally swallows every exception.
-    const last = finallyBlock.children().at(-1)?.kind;
-    const isLeft = last === SyntaxKind.BreakStmt || last === SyntaxKind.ContinueStmt;
-    return isLeft || this.context.neverCompletes(finallyBlock) ? inFinally : [...leaving, ...inFinally];
+    return this.context.neverCompletes(finallyBlock) ? inFinally : [...leaving, ...inFinally];
   }
 
   private isAssigned(node: SyntaxNode, variable: LocalVarSymbol): boolean {
@@ -262,6 +284,6 @@ export function isClassLiteralOfAssertThrows(literal: SyntaxNode): boolean {
   const args = literal.parent;
   const call = args?.kind === SyntaxKind.ArgumentList ? args.parent : null;
   if (call?.kind !== SyntaxKind.CallExpr || args!.children()[0]?.id !== literal.id) return false;
-  const name = call.children()[0]?.tokens().findLast((t) => t.kind === TokenKind.Identifier)?.text;
-  return name === "assertThrows" || name === "assertThrowsExactly";
+  const callee = call.children()[0]?.text().replace(/\s+/g, "") ?? "";
+  return /^(?:(?:org\.junit\.jupiter\.api\.)?Assertions\.)?assertThrows(?:Exactly)?$/.test(callee);
 }

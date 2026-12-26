@@ -3070,6 +3070,112 @@ const EXCEPTION_CASES: typeof LANGUAGE_CASES = [
     `,
   },
   {
+    name: "exceptions: String methods without a String or with null as argument",
+    source: `
+      public class Main {
+        enum Farbe { ROT }
+        static void fall(int k, String text) {
+          String nichts = null;
+          Integer zahl = null;
+          Farbe farbe = null;
+          try {
+            switch (k) {
+              case 0: System.out.println(text.indexOf("a")); break;
+              case 1: System.out.println(text.indexOf("a", 0)); break;
+              case 2: System.out.println(text.indexOf('a')); break;
+              case 3: System.out.println(text.indexOf('a', 1)); break;
+              case 4: System.out.println(text.contains("a")); break;
+              case 5: System.out.println(text.startsWith("a")); break;
+              case 6: System.out.println(text.endsWith("a")); break;
+              case 7: System.out.println(text.compareTo("a")); break;
+              case 8: System.out.println(text.compareToIgnoreCase("a")); break;
+              case 9: System.out.println(text.replace("a", "b")); break;
+              case 10: System.out.println(text.replace('a', 'b')); break;
+              case 11: System.out.println(text.lastIndexOf("a")); break;
+              case 12: System.out.println(text.lastIndexOf('a')); break;
+              case 13: System.out.println(text.split("a").length); break;
+              case 14: System.out.println(text.split("a", 2).length); break;
+              case 15: System.out.println(text.length()); break;
+              case 16: System.out.println(text.charAt(0)); break;
+              case 17: System.out.println(text.substring(1)); break;
+              case 18: System.out.println(text.substring(1, 2)); break;
+              case 19: System.out.println(text.equals("a")); break;
+              case 20: System.out.println(text.equalsIgnoreCase("a")); break;
+              case 21: System.out.println(text.isEmpty()); break;
+              case 22: System.out.println(text.isBlank()); break;
+              case 23: System.out.println(text.trim()); break;
+              case 24: System.out.println(text.toUpperCase()); break;
+              case 25: System.out.println(text.toLowerCase()); break;
+              case 26: System.out.println(text.toCharArray().length); break;
+              case 27: System.out.println(text.repeat(2)); break;
+              case 28: System.out.println(text.concat("a")); break;
+              case 29: System.out.println(text.hashCode()); break;
+              case 30: System.out.println(text.toString()); break;
+              case 31: System.out.println(text.indexOf(nichts)); break;
+              case 32: System.out.println(text.indexOf(nichts, 0)); break;
+              case 33: System.out.println(text.contains(nichts)); break;
+              case 34: System.out.println(text.startsWith(nichts)); break;
+              case 35: System.out.println(text.endsWith(nichts)); break;
+              case 36: System.out.println(text.compareTo(nichts)); break;
+              case 37: System.out.println(text.compareToIgnoreCase(nichts)); break;
+              case 38: System.out.println(text.replace(nichts, "b")); break;
+              case 39: System.out.println(text.replace("a", nichts)); break;
+              case 40: System.out.println(text.lastIndexOf(nichts)); break;
+              case 41: System.out.println(text.concat(nichts)); break;
+              case 42: System.out.println(text.equals(nichts)); break;
+              case 43: System.out.println(text.equalsIgnoreCase(nichts)); break;
+              case 44: System.out.println(zahl.equals(1)); break;
+              case 45: System.out.println(zahl.hashCode()); break;
+              case 46: System.out.println(zahl.toString()); break;
+              case 47: System.out.println(farbe.equals(Farbe.ROT)); break;
+            }
+          } catch (NullPointerException e) { System.out.println(k + " " + e.getMessage()); }
+        }
+        public static void main(String[] args) {
+          for (int k = 0; k <= 47; k++) { fall(k, null); fall(k, "abc"); }
+        }
+      }
+    `,
+  },
+  {
+    name: "exceptions: checked exceptions of constructors and of a finally that never ends",
+    source: `
+      import java.io.*;
+      public class Main {
+        static class Feld {
+          int n = Main.lies(1);
+          Feld() throws Exception { }
+          Feld(int i) throws IOException { this.n += i; }
+        }
+        static int lies(int k) throws IOException { if (k == 0) throw new IOException("leer"); return k; }
+        static class Basis { public void laufe() { System.out.println("Basis"); } }
+        interface Laeufer { void laufe() throws IOException; }
+        static class Kind extends Basis implements Laeufer { }
+        static void ende(int art) {
+          aussen:
+          for (int i = 0; i < 3; i++) {
+            try {
+              System.out.print(art + ":" + i + " ");
+              lies(0);
+            } finally {
+              if (art == 0) { if (i == 0) continue; else break; }
+              else if (art == 1) { { continue aussen; } }
+              else { switch (i) { case 1: break aussen; default: continue; } }
+            }
+          }
+          System.out.println("weiter");
+        }
+        public static void main(String[] args) throws Exception {
+          System.out.println(new Feld().n + new Feld(2).n);
+          new Kind().laufe();
+          for (int art = 0; art < 3; art++) ende(art);
+          while (true) { if (args.length > 0) throw new IOException(); else break; }
+          System.out.println("ende");
+        }
+      }
+    `,
+  },
+  {
     name: "exceptions: an own exception that nobody catches",
     source: `
       public class Main {
@@ -3133,6 +3239,15 @@ const EXCEPTION_COMPILE_ERROR_CASES: readonly (readonly [string, string, string]
   ["missing return behind catch", "class X { int f() { try { return 1; } catch (R e) { } } }", ""],
   ["throws the overridden method does not have", "class X { void f() { } } class Y extends X { void f() throws A { } }", ""],
   ["throws the interface does not have", "interface X { void f(); } class Y implements X { public void f() throws A { } }", ""],
+  ["throws at toString()", 'class X { public String toString() throws A { return ""; } }', ""],
+  ["throws at equals()", "class X { public boolean equals(Object o) throws A { return true; } }", ""],
+  ["throws at hashCode()", "class X { public int hashCode() throws A { return 1; } }", ""],
+  ["throws at toString() of an interface", "interface X { String toString() throws A; }", ""],
+  ["throws an inherited method has and the interface does not", "interface I { void m(); } class S { public void m() throws A { } } class Y extends S implements I { }", ""],
+  ["throws only some constructors have", "class X { int i = T.a(); X() throws A { } X(int j) { } }", ""],
+  ["throws too narrow in one constructor", "class X { int i = T.a(); X() throws B { } X(int j) throws A { } }", ""],
+  ["a checked exception and a finally that may end", "", "for (;;) { try { T.a(); } finally { if (args == null) break; } }"],
+  ["a statement behind throw and continue", "", "for (;;) { if (args == null) throw new R(); else continue; args = null; }"],
   ["a generic exception class", "class G<E> extends Exception { }", ""],
   ["a static block that always throws", "class X { static { throw new R(); } }", ""],
   ["a catch parameter with a name in use", "", "int e = 1; try { args = null; } catch (R e) { }"],

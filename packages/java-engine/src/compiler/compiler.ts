@@ -839,8 +839,9 @@ class JavaBytecodeCompiler {
   private compileExceptionMessage(fb: FunctionBuilder): void {
     const throwable = this.model.throwableClassName("Throwable");
     const getMessage = this.throwableMethod("getMessage");
-    fb.emitABx(OpCode.CALL, 0, this.getOrCreateVirtualDispatch(throwable, getMessage).fnId);
-    fb.emitABC(OpCode.HALT, 0, 0, 0);
+    fb.emitABC(OpCode.MOV, 1, 0, 0);
+    fb.emitABx(OpCode.CALL, 1, this.getOrCreateVirtualDispatch(throwable, getMessage).fnId);
+    fb.emitABC(OpCode.HALT, 1, 0, 0);
   }
 
   private throwableMethod(name: string): MethodSymbol {

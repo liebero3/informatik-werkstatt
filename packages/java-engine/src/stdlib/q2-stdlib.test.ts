@@ -781,6 +781,30 @@ describe("NRW Q2 Client & Server Deterministic In-Memory Network Simulation", ()
     expect(res.stdout).toBe("srvCount=200 cliReplies=199\n");
   });
 
+  it("goes on after an exception in processMessage() that the program catches", () => {
+    const res = compileAndRunJavaWithStdlib(`
+      class S extends Server {
+        S() { super(80); }
+        public void processNewConnection(String ip, int port) { }
+        public void processMessage(String ip, int port, String m) { send(ip, port, "doppelt: " + 2 * Integer.parseInt(m)); }
+        public void processClosingConnection(String ip, int port) { }
+      }
+      class C extends Client {
+        C() { super("127.0.0.1", 80); }
+        public void processMessage(String m) { System.out.println(m); }
+      }
+      public class Main {
+        public static void main(String[] args) {
+          new S();
+          C c = new C();
+          try { c.send("x"); } catch (NumberFormatException e) { System.out.println("keine Zahl"); }
+          c.send("4");
+        }
+      }
+    `);
+    expect(res.stdout).toBe("keine Zahl\ndoppelt: 8\n");
+  });
+
   it("clears leftover ping-pong events after maxEvents cap and skips delivery after closeConnection", () => {
     const res = compileAndRunJavaWithStdlib(`
       class StormServer extends Server {

@@ -64,7 +64,7 @@ export {
 
 export { catchTypeNodes } from "./checked-exceptions.js";
 
-export { displayThrowableName, usesAssertThrows } from "./java-throwables.js";
+export { displayThrowableName, throwableClassName, usesAssertThrows, usesExceptions } from "./java-throwables.js";
 
 export { hasBody, MethodResolver } from "./method-resolution.js";
 

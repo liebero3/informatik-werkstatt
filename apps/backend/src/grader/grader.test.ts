@@ -250,8 +250,10 @@ describe("2. UnifiedGraderService End-to-End Across All 5 Engines", () => {
   });
 
   it("Java + JUnit 5: grades exceptions, and a submission cannot catch the step limit", async () => {
+    // Only the step limit may end these runs, not the clock on a busy machine.
+    const patientGrader = new UnifiedGraderService({ maxConcurrent: 3, defaultTimeoutMs: 20_000, maxTimeoutMs: 20_000 });
     const grade = (loesung: string) =>
-      grader.grade({
+      patientGrader.grade({
         engine: "java",
         maxSteps: 50_000,
         files: [

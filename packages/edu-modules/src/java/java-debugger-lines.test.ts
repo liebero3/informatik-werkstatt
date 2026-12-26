@@ -1745,6 +1745,28 @@ describe("Java debugger and exceptions (#222)", () => {
     });
   });
 
+  it("shows an own getMessage() that Java calls at the end, step by step", () => {
+    const session = start(`public class Main {
+  static int zahl = 0;
+  static class Fehler extends RuntimeException {
+    public String getMessage() {
+      Main.zahl++;
+      System.out.println("gefragt " + Main.zahl);
+      return "Text " + Main.zahl;
+    }
+  }
+  public static void main(String[] args) {
+    throw new Fehler();
+  }
+}
+`);
+    runToEnd(session);
+    expect(session.steps.map((rec) => rec.line)).toEqual([11, 5, 6, 7, 11]);
+    expect(session.steps.map((rec) => rec.trap?.message)).toEqual([undefined, undefined, undefined, undefined, "Text 1"]);
+    expect(session.steps.map((rec) => getJavaDebugStdout(session, rec))).toEqual(["", "", "", "gefragt 1\n", "gefragt 1\n"]);
+    expect(session.steps.at(-1)!.trapLocation).toEqual({ uri: MAIN, line: 11 });
+  });
+
   it("shows a printed stack trace from the step that prints it", () => {
     const session = start(`public class Main {
   public static void main(String[] args) {

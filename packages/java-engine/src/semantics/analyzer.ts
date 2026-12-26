@@ -70,6 +70,7 @@ import {
   CheckedExceptionRules,
   containsThrow,
   isClassLiteralOfAssertThrows,
+  type MethodOverride,
 } from "./checked-exceptions.js";
 import {
   displayThrowableName,
@@ -1213,7 +1214,7 @@ class SemanticAnalyzer {
       symbolOf: (uri, { id }) => this.resolvedSymbols.get(makeNodeKey(uri, id)),
       typeOf: (uri, { id }) => this.exprTypes.get(makeNodeKey(uri, id)),
       neverCompletes: (stmt) => this.alwaysReturns(stmt),
-      overriddenMethods: (cls, method) => this.overriddenMethods(cls, method),
+      overridesOf: (cls) => this.overridesOf(cls),
       report: (_uri, place, problem) => this.reportException(place, problem),
     });
     for (const cls of this.classes.values()) {
@@ -1224,12 +1225,25 @@ class SemanticAnalyzer {
     }
   }
 
-  private overriddenMethods(cls: ClassSymbol, method: MethodSymbol): readonly MethodSymbol[] {
-    if (method.isStatic || method.isPrivate === true) return [];
+  /**
+   * Which methods of superclasses and interfaces the methods of `cls` override or implement,
+   * among them a method it inherits from its superclass and needs for one of its interfaces.
+   */
+  private overridesOf(cls: ClassSymbol): readonly MethodOverride[] {
     return [...this.classes.values()]
       .filter((c) => c !== cls && this.isSubtype(cls.name, c.name))
       .flatMap((c) => c.methods)
-      .filter((m) => !m.isStatic && m.isPrivate !== true && this.methodResolver.resolve(cls.name, m) === method);
+      .filter((m) => !m.isStatic && m.isPrivate !== true)
+      .flatMap((overridden) => {
+        const method = this.methodResolver.resolve(cls.name, overridden);
+        if (method === null || method.isStatic || method.isPrivate === true) return [];
+        const isOwn = method.className === cls.name;
+        const isInherited =
+          method.bodyNode !== null &&
+          this.classes.get(method.className)?.isInterface === false &&
+          !this.isSubtype(method.className, overridden.className);
+        return isOwn || isInherited ? [{ method, overridden }] : [];
+      });
   }
 
   // -------------------------------------------------------------------------
@@ -4059,7 +4073,12 @@ class SemanticAnalyzer {
     if (!isClassLiteralOfAssertThrows(literal!) || run === undefined || fail === undefined) return null;
     if (this.currentClass !== null && this.collectMethods(this.currentClass.name, name!).length > 0) return null;
 
-    const className = literal!.children()[0]!.tokens().findLast((t) => t.kind === TokenKind.Identifier)?.text ?? "";
+    const typeNode = literal!.children()[0]!;
+    const className = typeNode.tokens().findLast((t) => t.kind === TokenKind.Identifier)?.text ?? "";
+    if (className === "" || BUILTIN_CLASS_NAMES.has(className)) {
+      this.reportException(literal!, { kind: "notThrowable", type: typeNode.text().trim(), place: "catch" });
+      return TYPE_ERROR;
+    }
     if (!this.classes.has(className)) {
       this.diagnostics.push(
         isJavaApiClass(className)
@@ -5368,6 +5387,8 @@ class SemanticAnalyzer {
       case SyntaxKind.ReturnStmt:
       case SyntaxKind.ThrowStmt:
       case SyntaxKind.YieldStmt:
+      case SyntaxKind.BreakStmt:
+      case SyntaxKind.ContinueStmt:
         return true;
 
       case SyntaxKind.SynchronizedStmt:

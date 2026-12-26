@@ -6,19 +6,20 @@
 
 /**
  * Added to `Assertions` for programs with `assertThrows`. The analyzer turns the call into these
- * two methods, because `X.class` is no value here.
+ * two methods, because `X.class` is no value here. As in JUnit, `null` instead of the code counts
+ * as code that throws a `NullPointerException`.
  */
-const ASSERT_THROWS_METHODS = `
-  public static Throwable $thrownBy(Executable code) {
+const assertThrowsMethods = (throwable: string): string => `
+  public static ${throwable} $thrownBy(Executable code) {
     try {
       code.execute();
-    } catch (Throwable thrown) {
+    } catch (${throwable} thrown) {
       return thrown;
     }
     return null;
   }
 
-  public static void $failThrows(String expected, Throwable actual, String message) {
+  public static void $failThrows(String expected, ${throwable} actual, String message) {
     if (actual == null) {
       fail(fmt(message, "Expected " + expected + " to be thrown, but nothing was thrown."));
     }
@@ -27,16 +28,17 @@ const ASSERT_THROWS_METHODS = `
   }
 `;
 
-const EXECUTABLE_SOURCE = `
+const executableSource = (throwable: string): string => `
 public interface Executable {
-  void execute() throws Throwable;
+  void execute() throws ${throwable};
 }
 `;
 
-export function getAssertionsSource({ hasAssertThrows }: { readonly hasAssertThrows: boolean }): string {
-  if (!hasAssertThrows) return JUNIT_ASSERTIONS_SOURCE;
+/** `throwable`: name of the class `Throwable` of Java in a program with `assertThrows`, otherwise `null`. */
+export function getAssertionsSource(throwable: string | null): string {
+  if (throwable === null) return JUNIT_ASSERTIONS_SOURCE;
   const end = JUNIT_ASSERTIONS_SOURCE.lastIndexOf("}");
-  return `${JUNIT_ASSERTIONS_SOURCE.slice(0, end)}${ASSERT_THROWS_METHODS}}\n${EXECUTABLE_SOURCE}`;
+  return `${JUNIT_ASSERTIONS_SOURCE.slice(0, end)}${assertThrowsMethods(throwable)}}\n${executableSource(throwable)}`;
 }
 
 export const JUNIT_ASSERTIONS_SOURCE = `public class Assertions {

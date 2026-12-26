@@ -117,8 +117,6 @@ export const OUT_OF_MEMORY_MESSAGE =
   "Der Speicher ist voll. Das Programm legt zu viele oder zu große Objekte, Listen oder Texte an. Vielleicht enthält es eine Endlosschleife.";
 
 const HOST_CALLS_PER_SLICE = 256;
-/** For `getMessage()` of an exception that ends the program. */
-const MAX_MESSAGE_STEPS = 10_000;
 const TAG_UNINIT = ValueTag.UNINIT;
 const TAG_INT = ValueTag.INT;
 const TAG_LONG = ValueTag.LONG;
@@ -213,7 +211,7 @@ export interface VmExceptionSupport {
   create(trap: VmTrap, vm: RegisterVm): ObjId | null;
   /** What to report when nobody catches `objId`. `message`: result of `getMessage()`, if known. */
   describeUncaught(objId: ObjId, message: ObjId | null, vm: RegisterVm): Pick<VmTrap, "kind" | "message" | "origin">;
-  /** Function that ends with `HALT` and gives `getMessage()` of its argument. */
+  /** Function that ends with `HALT` and gives `getMessage()` of its argument, which stays in its first register. */
   readonly messageFunctionId: number;
 }
 
@@ -854,11 +852,23 @@ export class RegisterVm {
   }
 
   /**
-   * The program has stopped with a trap. Goes on in the innermost handler that catches it and
-   * returns `true`; otherwise the calls stay as they are and `lastTrap` says what was thrown.
-   * `lowestDepth`: calls below it are not looked at. `deltaStep`: see `invokeHost`.
+   * Whether the program goes on although the running loop has ended with `result`: an exception
+   * that is caught, or one that nobody catches and whose `getMessage()` runs now, as an ordinary
+   * call with the same limits and steps as all others. `deltaStep`: see `invokeHost`.
    */
-  private settleTrap(deltaStep: number, lowestDepth = 0): boolean {
+  private goesOnAfter(result: VmRunResult, deltaStep: number): boolean {
+    if (result.yield === VmYield.Trapped) return this.settleTrap(deltaStep);
+    if (result.yield === VmYield.Halted && this.funcId === this.exceptions?.messageFunctionId) {
+      this.endReport(this.callDepth, result.returnValue!.num | 0, this.exceptions, deltaStep);
+    }
+    return false;
+  }
+
+  /**
+   * The program has stopped with a trap. Goes on in the innermost handler that catches it and
+   * returns `true`; if there is none, the calls stay as they are and `lastTrap` says what was thrown.
+   */
+  private settleTrap(deltaStep: number): boolean {
     const trap = this.lastTrap!;
     const exceptions = this.exceptions;
     if (exceptions === null) return false;
@@ -869,10 +879,14 @@ export class RegisterVm {
 
     const thrown = isThrown ? this.heap.get(objId) : null;
     const classId = thrown?.kind === REC_OBJECT ? thrown.classId : exceptions.classIdOf(trap.kind);
-    const found = classId === null ? null : this.findHandler(classId, lowestDepth);
-    if (found === null) {
-      if (isThrown) this.reportUncaught(objId, trap, exceptions);
-      return false;
+    const found = this.findHandler(classId, exceptions.messageFunctionId);
+    if (found.handler === null) {
+      if (found.depth >= 0) {
+        // `getMessage()` of an exception nobody has caught fails itself: only its text is missing.
+        this.endReport(found.depth, null, exceptions, deltaStep);
+        return false;
+      }
+      return isThrown && this.startReport(objId, exceptions, deltaStep);
     }
     if (!isThrown) {
       if (this.heap.shouldCollect()) this.collectGarbage();
@@ -887,102 +901,116 @@ export class RegisterVm {
       }
       objId = created;
     }
-    this.unwindTo(found.depth, found.handler, objId, deltaStep);
+    this.endCallsInside(found.depth, deltaStep);
+    this.setReference(this.regBase + found.handler.reg, objId, deltaStep);
+    this.pc = found.handler.handlerPc;
+    this.halted = false;
+    this.lastTrap = null;
     return true;
   }
 
+  /** Without a handler, `depth` is that of the call to `messageFunctionId`, or -1. */
   private findHandler(
-    classId: number,
-    lowestDepth: number,
-  ): { readonly depth: number; readonly handler: ExceptionHandler } | null {
+    classId: number | null,
+    messageFunctionId: number,
+  ): { readonly depth: number; readonly handler: ExceptionHandler | null } {
     let functionId = this.funcId;
     let pc = this.pc;
     for (let depth = this.callDepth; ; ) {
+      if (functionId === messageFunctionId) return { depth, handler: null };
       for (const handler of this.functions[functionId]!.handlers ?? []) {
-        if (handler.fromPc <= pc && pc < handler.toPc && handler.classIds?.has(classId) !== false) {
-          return { depth, handler };
-        }
+        const isAround = handler.fromPc <= pc && pc < handler.toPc;
+        if (isAround && classId !== null && handler.classIds?.has(classId) !== false) return { depth, handler };
       }
       depth -= 1;
-      if (depth < lowestDepth) return null;
+      if (depth < 0) return { depth, handler: null };
       functionId = this.frameFuncId[depth]!;
       pc = this.frameReturnPc[depth]! - 1;
     }
   }
 
-  private unwindTo(depth: number, handler: ExceptionHandler, objId: ObjId, deltaStep: number): void {
-    const record = (abs: number): void => {
-      if (deltaStep > 0) {
-        this.deltaRing.recordReg(deltaStep, abs, this.regsNum[abs]!, this.regsLong[abs]!, this.regsTag[abs]!);
-      }
-    };
-    if (depth < this.callDepth) {
-      // Like a return: the registers of the calls that end here must not keep objects alive.
-      const from = depth + 1 < this.callDepth ? this.frameRegBase[depth + 1]! : this.regBase;
-      const to = this.regBase + this.functions[this.funcId]!.maxRegs;
-      for (let abs = from; abs < to; abs++) {
-        if (this.regsTag[abs] === TAG_UNINIT) continue;
-        record(abs);
-        this.regsTag[abs] = TAG_UNINIT;
-      }
-      this.funcId = this.frameFuncId[depth]!;
-      this.regBase = this.frameRegBase[depth]!;
-      this.callDepth = depth;
+  private recordRegister(abs: number, deltaStep: number): void {
+    if (deltaStep > 0) {
+      this.deltaRing.recordReg(deltaStep, abs, this.regsNum[abs]!, this.regsLong[abs]!, this.regsTag[abs]!);
     }
-    const target = this.regBase + handler.reg;
-    record(target);
-    this.regsNum[target] = objId;
-    this.regsTag[target] = TAG_REF;
-    this.pc = handler.handlerPc;
-    this.halted = false;
-    this.lastTrap = null;
   }
 
-  private reportUncaught(objId: ObjId, trap: VmTrap, exceptions: VmExceptionSupport): void {
-    const message = this.askForMessage(objId, exceptions.messageFunctionId);
-    const { functionId, pc } = trap;
-    this.lastTrap = { ...exceptions.describeUncaught(objId, message, this), functionId, pc };
-    this.halted = true;
+  private setReference(abs: number, objId: ObjId, deltaStep: number): void {
+    this.recordRegister(abs, deltaStep);
+    this.regsNum[abs] = objId;
+    this.regsTag[abs] = TAG_REF;
+  }
+
+  private clearRegisters(from: number, to: number, deltaStep: number): void {
+    for (let abs = from; abs < to; abs++) {
+      if (this.regsTag[abs] === TAG_UNINIT) continue;
+      this.recordRegister(abs, deltaStep);
+      this.regsTag[abs] = TAG_UNINIT;
+    }
+  }
+
+  /** Ends all calls inside the one at `depth`. Like a return, so their registers keep no objects alive. */
+  private endCallsInside(depth: number, deltaStep: number): void {
+    if (depth === this.callDepth) return;
+    let from = this.regBase;
+    let to = from + this.functions[this.funcId]!.maxRegs;
+    for (let d = this.callDepth - 1; d > depth; d--) {
+      from = this.frameRegBase[d]!;
+      to = Math.max(to, from + this.functions[this.frameFuncId[d]!]!.maxRegs);
+    }
+    this.clearRegisters(from, to, deltaStep);
+    this.funcId = this.frameFuncId[depth]!;
+    this.pc = this.frameReturnPc[depth]! - 1;
+    this.regBase = this.frameRegBase[depth]!;
+    this.callDepth = depth;
   }
 
   /**
-   * Runs `getMessage()` of an exception nobody has caught, as Java does to report it. The program
-   * has ended, so a method of the learner that fails or takes long only leaves out the message.
+   * Calls `getMessage()` of an exception nobody has caught, as Java does to report it. Returns
+   * `false` if there is no room for the call; then the program ends without the text.
    */
-  private askForMessage(objId: ObjId, functionId: number): ObjId | null {
-    const { funcId, pc, regBase, callDepth, totalSteps, hostCallsLeft } = this;
-    const depth = callDepth + 1;
-    const base = regBase + this.functions[funcId]!.maxRegs;
-    if (depth >= this.maxCallDepth || base + this.functions[functionId]!.maxRegs > this.registerCapacity) return null;
-
-    // Stepping back needs the entries of the calls that have ended.
-    const frames = [this.frameFuncId, this.frameReturnPc, this.frameRegBase].map((table) => table.slice());
-    this.frameFuncId[callDepth] = funcId;
-    this.frameReturnPc[callDepth] = pc + 1;
+  private startReport(objId: ObjId, exceptions: VmExceptionSupport, deltaStep: number): boolean {
+    const { callDepth, regBase } = this;
+    const base = regBase + this.functions[this.funcId]!.maxRegs;
+    const end = base + this.functions[exceptions.messageFunctionId]!.maxRegs;
+    if (callDepth + 1 >= this.maxCallDepth || end > this.registerCapacity) {
+      this.reportUncaught(objId, null, exceptions);
+      return false;
+    }
+    if (deltaStep > 0) {
+      this.deltaRing.recordFrameSlot(
+        deltaStep,
+        callDepth,
+        this.frameFuncId[callDepth]!,
+        this.frameReturnPc[callDepth]!,
+        this.frameRegBase[callDepth]!,
+      );
+    }
+    this.frameFuncId[callDepth] = this.funcId;
+    this.frameReturnPc[callDepth] = this.pc + 1;
     this.frameRegBase[callDepth] = regBase;
-    this.regsTag.fill(TAG_UNINIT, base);
-    this.regsNum[base] = objId;
-    this.regsTag[base] = TAG_REF;
-    this.funcId = functionId;
-    this.pc = 0;
+    this.clearRegisters(base, end, deltaStep);
+    this.setReference(base, objId, deltaStep);
+    this.callDepth = callDepth + 1;
+    this.funcId = exceptions.messageFunctionId;
     this.regBase = base;
-    this.callDepth = depth;
+    this.pc = 0;
     this.halted = false;
     this.lastTrap = null;
-    this.hostCallsLeft = 0;
+    return true;
+  }
 
-    let result = this.runFastLoop(MAX_MESSAGE_STEPS);
-    while (result.yield === VmYield.Trapped && this.settleTrap(0, depth)) {
-      result = this.runFastLoop(MAX_MESSAGE_STEPS - (this.totalSteps - totalSteps));
-    }
-    this.thrownObjId = NULL_OBJ_ID;
-    this.regsTag.fill(TAG_UNINIT, base);
+  /** `depth`: call that `startReport` has made. The program ends where the exception was thrown. */
+  private endReport(depth: number, message: ObjId | null, exceptions: VmExceptionSupport, deltaStep: number): void {
+    const objId = this.getReceiverOfCall(this.callDepth - depth);
+    this.endCallsInside(depth - 1, deltaStep);
+    this.reportUncaught(objId, message, exceptions);
+  }
+
+  private reportUncaught(objId: ObjId, message: ObjId | null, exceptions: VmExceptionSupport): void {
+    this.lastTrap = { ...exceptions.describeUncaught(objId, message, this), functionId: this.funcId, pc: this.pc };
     this.lastReturnValue = null;
-    this.frameFuncId.set(frames[0]!);
-    this.frameReturnPc.set(frames[1]!);
-    this.frameRegBase.set(frames[2]!);
-    Object.assign(this, { funcId, pc, regBase, callDepth, totalSteps, hostCallsLeft });
-    return result.yield === VmYield.Halted ? result.returnValue!.num | 0 : null;
+    this.halted = true;
   }
 
   private invokeHost(
@@ -1123,17 +1151,20 @@ export class RegisterVm {
     const wasHalted = this.halted;
     let result = this.runFastLoop(stepBudget);
     let steps = result.stepsExecuted;
-    while (!wasHalted && result.yield === VmYield.Trapped) {
-      if (!this.settleTrap(0)) {
-        result = { yield: VmYield.Trapped, stepsExecuted: steps, totalSteps: this.totalSteps, trap: this.lastTrap! };
-        break;
-      }
+    while (!wasHalted && this.goesOnAfter(result, 0)) {
       // A caught exception counts like a host call, so the caller of `runSlice` still sees the clock.
       const isSliceOver = this.hostCallsLeft > 0 && --this.hostCallsLeft === 0;
       result = this.runFastLoop(isSliceOver ? 0 : stepBudget - steps);
       steps += result.stepsExecuted;
     }
-    return result.stepsExecuted === steps ? result : { ...result, stepsExecuted: steps };
+    return this.endOfRun(result, steps);
+  }
+
+  private endOfRun(result: VmRunResult, stepsExecuted: number): VmRunResult {
+    if (this.lastTrap !== null && result.trap !== this.lastTrap) {
+      return { yield: VmYield.Trapped, stepsExecuted, totalSteps: this.totalSteps, trap: this.lastTrap };
+    }
+    return result.stepsExecuted === stepsExecuted ? result : { ...result, stepsExecuted };
   }
 
   private runFastLoop(stepBudget: number): VmRunResult {
@@ -2333,15 +2364,11 @@ export class RegisterVm {
     const wasHalted = this.halted;
     let result = this.runDebugLoop(stepBudget);
     let steps = result.stepsExecuted;
-    while (!wasHalted && result.yield === VmYield.Trapped) {
-      if (!this.settleTrap(this.debugStepSeq)) {
-        result = { yield: VmYield.Trapped, stepsExecuted: steps, totalSteps: this.totalSteps, trap: this.lastTrap! };
-        break;
-      }
+    while (!wasHalted && this.goesOnAfter(result, this.debugStepSeq)) {
       result = this.runDebugLoop(stepBudget - steps);
       steps += result.stepsExecuted;
     }
-    return result.stepsExecuted === steps ? result : { ...result, stepsExecuted: steps };
+    return this.endOfRun(result, steps);
   }
 
   private runDebugLoop(stepBudget: number): VmRunResult {

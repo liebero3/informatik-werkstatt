@@ -1819,14 +1819,13 @@ export function createJavaHostRuntime(
     hostFunctions,
     ...(exceptionHost !== null ? { exceptionSupport: exceptionHost.support } : {}),
     getStdout(): string {
-      const text = stdoutChunks.join("");
-      return text.length > maxOutputLength ? text.slice(0, maxOutputLength) : text;
+      return stdoutChunks.join("").slice(0, maxOutputLength);
     },
     getStdoutLength(): number {
       return stdoutChunks.reduce((length, chunk) => length + chunk.length, 0);
     },
     getStderr(): string {
-      return stderrChunks.join("");
+      return stderrChunks.join("").slice(0, maxOutputLength);
     },
     getStderrLength(): number {
       return stderrChunks.reduce((length, chunk) => length + chunk.length, 0);

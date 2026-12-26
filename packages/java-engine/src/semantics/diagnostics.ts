@@ -756,7 +756,16 @@ export type ExceptionProblem =
   | { readonly kind: "unreachable" }
   | { readonly kind: "initializerNeverEnds" }
   | { readonly kind: "genericThrowable"; readonly className: string }
-  | { readonly kind: "broaderThrows"; readonly exception: string; readonly method: string; readonly superClass: string };
+  | {
+      readonly kind: "broaderThrows";
+      readonly exception: string;
+      readonly method: string;
+      readonly methodClass: string;
+      readonly superClass: string;
+      readonly isOwnSuperClass: boolean;
+      /** Class that inherits the method and needs it for the interface `superClass`; `null` if it declares it itself. */
+      readonly inheritedBy: string | null;
+    };
 
 type ProblemText = Pick<SemanticDiagnosticInput, "code" | "category" | "headline" | "message" | "jlsRef">;
 
@@ -853,7 +862,10 @@ function describeExceptionProblem(problem: ExceptionProblem): ProblemText {
         code: "J509",
         category: "OVERRIDE_CONTRACT",
         headline: `Die Methode '${problem.method}' darf hier keine '${problem.exception}' ankündigen.`,
-        message: `Sie überschreibt die Methode aus '${problem.superClass}', und die kündigt diese Ausnahme nicht an. Fange die Ausnahme in der Methode ab oder ergänze 'throws' auch in '${problem.superClass}'.`,
+        message:
+          problem.inheritedBy !== null
+            ? `'${problem.inheritedBy}' erbt sie von '${problem.methodClass}' und braucht sie für '${problem.superClass}'. Dort ist diese Ausnahme nicht angekündigt. Überschreibe die Methode in '${problem.inheritedBy}' und fange die Ausnahme dort ab.`
+            : `Sie überschreibt die Methode aus '${problem.superClass}', und die kündigt diese Ausnahme nicht an. Fange die Ausnahme in der Methode ab${problem.isOwnSuperClass ? ` oder ergänze 'throws' auch in '${problem.superClass}'` : ""}.`,
         jlsRef: "JLS §8.4.8.3",
       };
   }

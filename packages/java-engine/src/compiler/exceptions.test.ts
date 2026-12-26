@@ -60,6 +60,7 @@ describe("limits of the workshop cannot be caught", () => {
         { stepBudget: Number.MAX_SAFE_INTEGER, timeLimitMs: 20_000 },
       );
       expect(res.exitStatus, body).toBe("output_limit");
+      expect(Math.max(res.stdout.length, res.stderr.length), body).toBe(2_000_000);
     }
   });
 
@@ -131,12 +132,39 @@ describe("exceptions nobody catches", () => {
        public static void main(String[] args) { throw new E(); } }`;
     expect(errorOf(run(own('return "eigen";')))).toMatchObject({ kind: "E", message: "eigen" });
     expect(errorOf(run(own("throw new RuntimeException();")))).toMatchObject({ kind: "E", message: "" });
-    expect(run(own("while (true) { }"), { stepBudget: 50_000 }).exitStatus).not.toBe("ok");
+    expect(run(own("while (true) { }"), { stepBudget: 50_000 }).exitStatus).toBe("step_limit");
+    const failing = run(own('System.out.println("gefragt"); throw this;'));
+    expect(errorOf(failing)).toMatchObject({ kind: "E", message: "", line: 2 });
+    expect(failing.stdout).toBe("gefragt\n");
   });
 
   it("show the cause when the initial value of a static field fails", () => {
     const res = run('public class Main {\n  static int n = Integer.parseInt("x");\n  public static void main(String[] args) { }\n}');
     expect(errorOf(res)).toMatchObject({ kind: "NumberFormatException", line: 2 });
+  });
+});
+
+describe("calls that an exception ends", () => {
+  it.each(["return;", "throw new RuntimeException();"])("keep no objects alive: %s", (end) => {
+    const res = run(
+      `public class Main {
+  static void innen() { ${end} }
+  static void mitte() {
+    if (new int[1].length == 1) {
+      ${Array.from({ length: 24 }, (_, i) => `int[] a${i} = new int[10000];`).join(" ")}
+    }
+    innen();
+  }
+  public static void main(String[] args) {
+    try { mitte(); } catch (RuntimeException e) { }
+    System.out.println(new int[200000].length);
+    if (args == null) { ${Array.from({ length: 40 }, (_, i) => `int n${i} = ${i};`).join(" ")} }
+  }
+}`,
+      { heap: { maxHeapBytes: 1_000_000 } },
+    );
+    expect(res.trap).toBeUndefined();
+    expect(res.stdout).toBe("200000\n");
   });
 });
 

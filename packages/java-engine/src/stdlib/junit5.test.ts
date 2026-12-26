@@ -463,6 +463,69 @@ describe("exceptions in JUnit tests", () => {
     });
   });
 
+  it("assertThrows treats null as code that fails, like JUnit", () => {
+    // Checked against JUnit 5.5.2.
+    expect(
+      outcomes(`
+      @Test void passt() { assertThrows(NullPointerException.class, null); }
+      @Test void passtNicht() { assertThrows(IllegalStateException.class, null); }`),
+    ).toEqual({
+      passt: "passed: ",
+      passtNicht:
+        "failed: Unexpected exception type thrown, expected: <java.lang.IllegalStateException> but was: <java.lang.NullPointerException>",
+    });
+  });
+
+  it("assertThrows works next to an own class Throwable", () => {
+    expect(
+      outcomes(`
+      class Throwable { int wert = 9; }
+      @Test void eigene() { assertThrows(IllegalArgumentException.class, new Abheben(11)); assertEquals(9, new Throwable().wert); }`),
+    ).toEqual({ eigene: "passed: " });
+  });
+
+  it("assertThrows belongs to Assertions and needs an exception class", () => {
+    const errorsOf = (statement: string): string[] =>
+      runJUnitTests([
+        {
+          uri: "ws:///KontoTest.java",
+          source: `import static org.junit.jupiter.api.Assertions.*;
+            class E implements Executable { public void execute() { throw new IllegalStateException(); } }
+            class KontoTest { @Test void t() { String s = ""; ${statement} } }`,
+        },
+      ]).diagnostics.map((d) => d.headline);
+    for (const receiver of ["", "Assertions.", "org.junit.jupiter.api.Assertions."]) {
+      expect(errorsOf(`${receiver}assertThrows(IllegalStateException.class, new E());`)).toEqual([]);
+    }
+    expect(errorsOf("s.assertThrows(IllegalStateException.class, new E());")).toContain(
+      "Unbekanntes Symbol: Methode 'String.assertThrows' wurde nicht gefunden.",
+    );
+    for (const type of ["int", "void", "String", "Exception[]"]) {
+      expect(errorsOf(`assertThrows(${type}.class, new E());`)).toEqual([
+        `'${type}' ist keine Ausnahme und kann nicht gefangen werden.`,
+      ]);
+    }
+  });
+
+  it("getMessage() of the exception that ends a test counts to its steps and fails only once", () => {
+    const messageOf = (body: string) => {
+      const report = runJUnitTests(
+        [
+          {
+            uri: "ws:///KontoTest.java",
+            source: `class E extends RuntimeException { public String getMessage() { ${body} } }
+              class KontoTest { @Test void t() { throw new E(); } }`,
+          },
+        ],
+        { stepBudget: 50_000 },
+      );
+      return report.cases[0]!.message;
+    };
+    expect(messageOf('return "leer";')).toBe("E: leer");
+    expect(messageOf("throw this;")).toBe("E");
+    expect(messageOf("while (true) { }")).toMatch(/^Der Test wurde nach sehr vielen Schritten angehalten\./);
+  });
+
   it("a test can catch the exception itself", () => {
     expect(
       outcomes(`

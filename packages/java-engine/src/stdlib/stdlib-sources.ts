@@ -5,7 +5,7 @@
  * Clean-room MIT implementation. Zero external dependencies.
  */
 
-import { usesAssertThrows, type SourceFileInput } from "../semantics/index.js";
+import { throwableClassName, usesAssertThrows, type SourceFileInput } from "../semantics/index.js";
 import { getDatabaseStdlibSources } from "./db-bridge.js";
 import { getGridStdlibSources } from "./grid-bridge.js";
 import { getAssertionsSource } from "./junit5-assertions.js";
@@ -80,7 +80,8 @@ export function getStdlibSources(
   }
   if (options.includeAssertions !== false && !declaredTypes.has("Assertions")) {
     const hasAssertThrows = !declaredTypes.has("Executable") && userFiles.some((f) => usesAssertThrows(f.source));
-    stdlibFiles.push({ uri: "stdlib:///junit/Assertions.java", source: getAssertionsSource({ hasAssertThrows }) });
+    const throwable = hasAssertThrows ? throwableClassName("Throwable", declaredTypes) : null;
+    stdlibFiles.push({ uri: "stdlib:///junit/Assertions.java", source: getAssertionsSource(throwable) });
   }
   return stdlibFiles;
 }

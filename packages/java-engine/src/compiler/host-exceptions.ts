@@ -111,14 +111,15 @@ export function createExceptionHost(options: ExceptionHostOptions): ExceptionHos
 
   /** Message of Java for a runtime error; `null` for none. */
   function javaMessageOf(trap: VmTrap, vm: RegisterVm): string | null {
-    if (trap.javaMessage !== undefined) return trap.javaMessage;
-    if (trap.kind !== VmTrapKind.NullPointerException) return trap.message;
+    const known = trap.javaMessage !== undefined ? trap.javaMessage : trap.message;
+    if (trap.kind !== VmTrapKind.NullPointerException) return known;
     // A call on `null` fails in the function that looks for the method of the object.
     const isInDispatch = program.functions[trap.functionId]!.name.startsWith("$vdisp_");
     const { functionId, pc } = currentCalls(vm, isInDispatch ? 1 : 0)[0]!;
     const registers = vm.getLocalRegisterValues(isInDispatch ? vm.getCallStackSnapshot().length - 2 : undefined);
+    // The object of a call comes first: `known` is about an argument.
     const check = table.nullChecks[functionId]?.find((c) => c.pc === pc && registers[c.reg]?.num === NULL_OBJ_ID);
-    return check?.message ?? trap.message;
+    return check?.message ?? known;
   }
 
   function runtimeClassOf(objId: ObjId, heap: HostCallContext["heap"]): string {

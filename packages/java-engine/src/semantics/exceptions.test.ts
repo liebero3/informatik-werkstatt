@@ -45,6 +45,21 @@ describe("checked exceptions", () => {
     const code = "class A { void f() { } }\nclass B extends A {\n  void f() throws KontoException { }\n}\n";
     expect(errorsIn(code + inMain(""))[0]).toMatch(/^3: J509 Die Methode 'f' darf hier keine 'KontoException' ankündigen\./);
   });
+
+  it("may not be added to toString() or by an inherited method", () => {
+    const own = "class A {\n  public String toString() throws KontoException { return null; }\n}\n";
+    expect(errorsIn(own + inMain(""))).toEqual([
+      "2: J509 Die Methode 'toString' darf hier keine 'KontoException' ankündigen. " +
+        "Sie überschreibt die Methode aus 'Object', und die kündigt diese Ausnahme nicht an. Fange die Ausnahme in der Methode ab.",
+    ]);
+    const inherited =
+      "interface I { void f(); }\nclass A { public void f() throws KontoException { } }\nclass B extends A implements I { }\n";
+    expect(errorsIn(inherited + inMain(""))).toEqual([
+      "3: J509 Die Methode 'f' darf hier keine 'KontoException' ankündigen. " +
+        "'B' erbt sie von 'A' und braucht sie für 'I'. Dort ist diese Ausnahme nicht angekündigt. " +
+        "Überschreibe die Methode in 'B' und fange die Ausnahme dort ab.",
+    ]);
+  });
 });
 
 describe("catch clauses", () => {

@@ -7,7 +7,6 @@
 
 import type { FileUri } from "../contracts/index.js";
 import {
-  isStringType,
   typeToString,
   type JavaType,
   type MethodSymbol,
@@ -67,15 +66,19 @@ export class NullMessages {
 
   private builtinText({ builtin, argTypes }: BuiltinCall, receiverType?: JavaType): string {
     const [declaringClass, rawName] = builtin.split(".") as [string, string];
-    // `String` has its own versions of the methods of `Object`.
-    const className = receiverType !== undefined && isStringType(receiverType) ? "String" : declaringClass;
+    const receiverName = receiverType?.kind === "class" ? receiverType.name : "";
+    // These have their own versions of the methods of `Object`.
+    const isOwnVersion =
+      ["String", "Integer"].includes(receiverName) || this.model.classes.get(receiverName)?.isEnum === true;
+    const className = isOwnVersion ? receiverName : declaringClass;
     // The compiler tells overloads apart by a suffix: `substring1`, `indexOfChar`.
     const name = rawName === "toCharArray" ? rawName : rawName.replace(/(?:\d|(?<=indexOf|IndexOf|replace)Char)$/, "");
     const params = argTypes.map((type) => {
       if (TAKES_CHAR_SEQUENCE.has(builtin)) return "java.lang.CharSequence";
       return rawName.endsWith("IndexOfChar") || rawName === "indexOfChar" ? "int" : this.typeText(type);
     });
-    const owner = className === "String" || className === "Object" ? className : `java.lang.${className}`;
+    const isShort = className === "String" || className === "Object";
+    const owner = isShort ? className : (this.classNames.get(className) ?? `java.lang.${className}`);
     return `${owner}.${name}(${params.join(", ")})`;
   }
 
