@@ -303,6 +303,43 @@ describe("Java debugger follows the executed source lines (#183)", () => {
     ).toBe("3 7 3< 7 3< 4 10 5");
   });
 
+  describe("a call at the end of a branch does not stop again when it returns", () => {
+    // R, F and K stand for a step inside `leer`, `f` and the constructor of `K`.
+    const members = "\n".repeat(20) + "static int a;\nstatic int f() {\nreturn 1;\n}\nstatic void leer() {\n}\n";
+    it.each([
+      ["if with else", "if (a == 0) {\n  leer();\n} else {\n  a = 9;\n}\na = 1;", "3 4 R 8 9"],
+      ["if with else, without braces", "if (a == 0)\n  leer();\nelse\n  a = 9;\na = 1;", "3 4 R 7 8"],
+      ["nested if with else", "if (a == 0) {\n  if (a == 0) {\n    leer();\n  } else {\n    a = 9;\n  }\n} else {\n  a = 9;\n}\na = 1;", "3 4 5 R 12 13"],
+      ["last statement of a method", "if (a == 0) {\n  leer();\n} else {\n  a = 9;\n}", "3 4 R 8"],
+      ["constructor", "if (a == 0) {\n  new K();\n} else {\n  a = 9;\n}\na = 1;", "3 4 K 8 9"],
+      ["constructor with a variable", "if (a == 0) {\n  K k = new K();\n} else {\n  a = 9;\n}\na = 1;", "3 4 K 8 9"],
+      ["switch with arrows", "switch (a) {\n  case 0 -> leer();\n  default -> a = 9;\n}\na = 1;", "3 4 R 7 8"],
+      ["switch with arrow and block", "switch (a) {\n  case 0 -> {\n    leer();\n  }\n  default -> a = 9;\n}\na = 1;", "3 5 R 9 10"],
+      ["body of a loop", "for (int i = 0; i < 2; i++) {\n  if (i < 5) {\n    leer();\n  } else {\n    a = 9;\n  }\n}", "3 4 5 R 3 4 5 R 3 10"],
+      ["body of while", "while (a < 2) {\n  a++;\n  leer();\n}", "3 4 5 R 3 4 5 R 3 7"],
+      ["body of do", "do {\n  a++;\n  leer();\n} while (a < 2);", "4 5 R 6 4 5 R 6 7"],
+      ["enhanced for", "for (int x : new int[2]) {\n  leer();\n}", "3 4 R 3 4 R 3 6"],
+      ["update of a loop", "for (int i = 0; i < 2; leer()) {\n  i++;\n}", "3 4 3 R 3< 4 3 R 3< 6"],
+      ["try and finally", "try {\n  leer();\n} finally {\n  leer();\n}\na = 1;", "4 R 6 R 8 9"],
+      ["one more statement on the line", "leer(); a = 1;\na = 2;", "3 R 3< 4 5"],
+      ["work left in ?:", "a = a == 0 ? f() : 9;\na = 1;", "3 F 3< 4 5"],
+      ["work left in a switch expression", "a = switch (a) {\n  case 0 -> f();\n  default -> 9;\n};\na = 1;", "3 4 F 4< 7 8"],
+      ["work left in a condition", "if (f() == 1) {\n  a = 2;\n}", "3 F 3< 4 6"],
+    ])("%s", (_name, body, expected) => {
+      const source = `public class Main {\n  public static void main(String[] args) {\n${body}\n  }\n${members}static class K {\nK() {\n}\n}\n}\n`;
+      const lines = source.split("\n");
+      const lineOf = (text: string, offset: number): string => String(lines.indexOf(text) + 1 + offset);
+      const session = start(source);
+      const steps = runToEnd(session).map((step) => step.replace("Main:", ""));
+      const names: Record<string, string> = {
+        [lineOf("static void leer() {", 1)]: "R",
+        [lineOf("static int f() {", 1)]: "F",
+        [lineOf("K() {", 1)]: "K",
+      };
+      expect(steps.map((step) => names[step] ?? step).join(" ")).toBe(expected);
+    });
+  });
+
   it("steps through toString() called by a string concatenation", () => {
     expect(
       linesOf('Main m = new Main();\nString s = "x" + m;', "public String toString() {\nreturn \"M\";\n}\n"),
@@ -525,6 +562,113 @@ describe("breakpoints on lines without a statement", () => {
     expect(moved(7)).toEqual([7]);
     expect([...resolveJavaBreakpoints(session, at(5, 6)).breakpoints.get(MAIN)!]).toEqual([6]);
     expect(format(continueJavaDebugSession(session, { breakpoints: at(8) }).step)).toBe("Main:9");
+  });
+
+  it("on static fields and enum constants move to the next statement of their own file", () => {
+    const session = start(
+      `public class Main {
+  static int a = 1;
+  static int b = a > 0 ? 2 : 3;
+  static boolean c = a > 0
+    && b > 0;
+  static int d = switch (a) {
+    case 1 -> 5;
+    default -> 6;
+  };
+  public static void main(String[] args) {
+    a = Farbe.ROT.wert + Andere.z;
+  }
+  static int e = a > 0 ? 2 : 3;
+}
+`,
+      {
+        "Farbe.java":
+          "public enum Farbe {\n  ROT(1 > 0 ? 1 : 2),\n  BLAU(3);\n  final int wert;\n  Farbe(int w) {\n    wert = w;\n  }\n}\n",
+        "Andere.java": `public class Andere {${"\n".repeat(20)}static int z = 1 > 0 ? 1 : 2;\n}\n`,
+      },
+    );
+    const resolve = (uri: string, line: number) => {
+      const { breakpoints, unreachable } = resolveJavaBreakpoints(session, new Map([[uri, new Set([line])]]));
+      return unreachable.length > 0 ? null : [...breakpoints.get(uri)!][0];
+    };
+    expect([1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((line) => resolve(MAIN, line))).toEqual(
+      Array.from({ length: 10 }, () => 11),
+    );
+    expect(resolve(MAIN, 13)).toBeNull();
+    expect([1, 2, 3, 4].map((line) => resolve("ws:///Farbe.java", line))).toEqual([6, 6, 6, 6]);
+    expect([2, 21].map((line) => resolve("ws:///Andere.java", line))).toEqual([null, null]);
+  });
+
+  it("are hit in code that runs before main, which otherwise is skipped", () => {
+    const source = `public class Main {
+  enum Farbe {
+    ROT(1), BLAU(2);
+    final int wert;
+    Farbe(int w) {
+      wert = w;
+    }
+  }
+  static int start = berechne(4);
+  static int berechne(int n) {
+    return n * 2;
+  }
+  public static void main(String[] args) {
+    int x = start;
+  }
+}
+`;
+    const stops = (...lines: number[]): string[] => {
+      const breakpoints = at(...lines);
+      const { session } = startJavaDebugSession({ source, uri: MAIN, breakpoints });
+      const out: string[] = [];
+      for (let rec = session!.steps[0]!; !rec.halted; ) {
+        out.push(format(rec));
+        rec = continueJavaDebugSession(session!, { breakpoints }).step;
+      }
+      return out;
+    };
+    expect(stops()).toEqual(["Main:14"]);
+    expect(stops(6)).toEqual(["Main:6", "Main:6"]);
+    expect(stops(2, 11, 14)).toEqual(["Main:6", "Main:6", "Main:11", "Main:14"]);
+    expect(stops(9)).toEqual(["Main:11"]);
+
+    const { session } = startJavaDebugSession({ source, uri: MAIN, breakpoints: at(11) });
+    expect(runToEnd(session!)).toEqual(["Main:11", "Main:14", "Main:15"]);
+  });
+
+  it("on a case label move into that case instead of to the switch", () => {
+    const session = start(`public class Main {
+  public static void main(String[] args) {
+    int a = 1;
+    switch (a) {
+      case -1 + 1:
+        a = 5;
+        break;
+      case 2:
+        a = 6;
+    }
+    a = switch (a) {
+      case 1 -> {
+        yield 3;
+      }
+      default -> 4;
+    };
+  }
+}
+`);
+    const resolved = [5, 8, 12, 15].map(
+      (line) => [...resolveJavaBreakpoints(session, at(line)).breakpoints.get(MAIN)!][0],
+    );
+    expect(resolved).toEqual([6, 9, 13, 15]);
+  });
+
+  it("are hit once for several statements on one line", () => {
+    const session = start(
+      "public class Main {\n  static void f() {\n  }\n  public static void main(String[] args) {\n    int a = 1;\n    f(); f(); a = 2;\n    a = 3;\n  }\n}\n",
+    );
+    const breakpoints = at(6, 7);
+    expect(format(continueJavaDebugSession(session, { breakpoints }).step)).toBe("Main:6");
+    expect(format(continueJavaDebugSession(session, { breakpoints }).step)).toBe("Main:7");
   });
 
   it("stay and are reported if nothing can stop after them", () => {
@@ -779,6 +923,79 @@ describe("variable values", () => {
       '6: t="ab"',
       "27:",
       "28:",
+    ]);
+  });
+
+  it("ends every pattern variable of a condition that uses the name twice", () => {
+    const values = valuesOf(`public class Main {
+  static void f(Object o) {
+    if (o instanceof String c || !(o instanceof boolean[] c)) {
+      int a = 1;
+      return;
+    }
+    int n = c.length;
+  }
+  static void g(Object o) {
+    if (!(o instanceof char[] c) && o instanceof boolean[] c) {
+      return;
+    }
+    int c = 42;
+    int after = c + 1;
+  }
+  public static void main(String[] args) {
+    f("hello");
+    f(new boolean[2]);
+    g(new char[] { 'a' });
+    g(new boolean[2]);
+  }
+}
+`).map((v) => v.replace(/ o=(Objekt )?\S+/, "").replace(/Objekt \S+/, "Objekt"));
+    expect(values).toEqual([
+      "17:",
+      "3:",
+      "4:",
+      "5: a=1",
+      "18:",
+      "3:",
+      "7: c=Objekt",
+      "8: c=Objekt n=2",
+      "19:",
+      "10:",
+      "13:",
+      "14: c=42",
+      "15: c=42 after=43",
+      "20:",
+      "10:",
+      "13:",
+      "14: c=42",
+      "15: c=42 after=43",
+      "21:",
+    ]);
+  });
+
+  it("ends a pattern variable with its case, even when falling through", () => {
+    const values = valuesOf(`public class Main {
+  public static void main(String[] args) {
+    Object o = "abc";
+    switch (args.length) {
+      case 0:
+        int q = 1;
+        if (!(o instanceof String c)) {
+          return;
+        }
+        q = c.length();
+      default:
+        q = 2;
+    }
+  }
+}
+`);
+    expect(values.slice(2)).toEqual([
+      '6: o="abc"',
+      '7: o="abc" q=1',
+      '10: o="abc" q=1 c="abc"',
+      '12: o="abc" q=3',
+      '14: o="abc"',
     ]);
   });
 

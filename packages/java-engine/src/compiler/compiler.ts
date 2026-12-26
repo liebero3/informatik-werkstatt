@@ -173,6 +173,11 @@ class RegAllocator {
 
   /** The variable in `reg` is in scope from here on, but has no value yet (see `markStored`). */
   declareLocal(name: string, reg: number, type: JavaType): void {
+    this.debugLocals.push({ name, reg, ...this.scopeFromHere(type), stores: [] });
+  }
+
+  /** Like `declareLocal`, but the scope can also end within the block (see `endScopeInBranch`). */
+  declarePatternVar(name: string, reg: number, type: JavaType): void {
     this.debugLocals.push({ name, reg, ...this.scopeFromHere(type), stores: [], endPcs: [] });
   }
 
@@ -190,11 +195,21 @@ class RegAllocator {
     local?.stores?.push({ fromPc, toPc: this.fb.currentPc });
   }
 
-  /** The variables called `names` are not in scope in the branch that starts here. */
+  /**
+   * The variables called `names` are not in scope in the branch that starts here. A condition may
+   * declare the same name several times; all of them share one register.
+   */
   endScopeInBranch(names: readonly string[]): void {
-    for (const name of names) {
-      const reg = this.tryLookupLocal(name);
-      this.debugLocals.findLast((l) => l.reg === reg)?.endPcs?.push(this.fb.currentPc);
+    const regs = names.map((name) => this.tryLookupLocal(name));
+    for (const local of this.debugLocals) {
+      if (regs.includes(local.reg)) local.endPcs?.push(this.fb.currentPc);
+    }
+  }
+
+  /** The next group of a `switch` starts here: pattern variables of earlier groups are not in scope. */
+  endPatternScopes(): void {
+    for (const local of this.debugLocals.slice(this.scopeDebugLocals.at(-1))) {
+      local.endPcs?.push(this.fb.currentPc);
     }
   }
 
@@ -416,6 +431,7 @@ class JavaBytecodeCompiler {
   private readonly classNamesById: string[] = [];
   private readonly classFieldNamesById: string[][] = [];
   private readonly classFieldTypesById: string[][] = [];
+  private inCaseLabel = false;
   private readonly functionLocalSlotsById: Record<number, readonly LocalSlotDebugInfo[]> = {};
   private readonly classLayouts = new Map<string, ClassLayoutInfo>();
   private readonly staticFieldIndex = new Map<string, number>();
@@ -2025,7 +2041,7 @@ class JavaBytecodeCompiler {
         if (caseExpr.kind === SyntaxKind.TypePattern) continue;
         const saved = regs.currentTop;
         const caseReg = regs.allocTemp();
-        const caseType = this.compileExpression(fb, regs, caseExpr, caseReg);
+        const caseType = this.compileCaseLabel(fb, regs, caseExpr, caseReg);
         const eqReg = regs.allocTemp();
         if (isStringType(selType)) {
           const win = regs.allocWindow(2);
@@ -2050,6 +2066,7 @@ class JavaBytecodeCompiler {
       const rule = rules[i]!;
       const isArrow = findDirectToken(rule, TokenKind.Arrow) !== null;
       fb.bindLabel(ruleLabels[i]!);
+      regs.endPatternScopes();
       for (const child of rule.children()) {
         if (child.kind === SyntaxKind.SwitchLabel) continue;
         if (isArrow && !isStatementKind(child.kind)) {
@@ -2141,9 +2158,22 @@ class JavaBytecodeCompiler {
     dst: number,
   ): JavaType {
     const outerLine = fb.sourceLine;
-    fb.setSourceLine(this.currentFile, this.lineOfExpression(node));
+    if (!this.inCaseLabel) fb.setSourceLine(this.currentFile, this.lineOfExpression(node));
     const type = this.compileExpressionNode(fb, regs, node, dst);
     fb.setSourceLine(this.currentFile, outerLine);
+    return type;
+  }
+
+  /** All labels are compared on the line of the `switch`, before one of its cases runs. */
+  private compileCaseLabel(
+    fb: FunctionBuilder,
+    regs: RegAllocator,
+    label: SyntaxNode,
+    dst: number,
+  ): JavaType {
+    this.inCaseLabel = true;
+    const type = this.compileExpression(fb, regs, label, dst);
+    this.inCaseLabel = false;
     return type;
   }
 
@@ -3780,7 +3810,7 @@ class JavaBytecodeCompiler {
     if (patTok !== null) {
       const patReg = regs.tryLookupLocal(patTok.text);
       if (patReg !== undefined) {
-        regs.declareLocal(patTok.text, patReg, targetType);
+        regs.declarePatternVar(patTok.text, patReg, targetType);
         fb.emitABC(OpCode.MOV, patReg, objReg, 0);
         regs.markStored(patReg, fb.currentPc - 1);
       }
@@ -3827,7 +3857,7 @@ class JavaBytecodeCompiler {
         if (caseExpr.kind === SyntaxKind.TypePattern) continue;
         const cs = regs.currentTop;
         const caseReg = regs.allocTemp();
-        const caseType = this.compileExpression(fb, regs, caseExpr, caseReg);
+        const caseType = this.compileCaseLabel(fb, regs, caseExpr, caseReg);
         const eqReg = regs.allocTemp();
         if (isStringType(selType)) {
           const win = regs.allocWindow(2);

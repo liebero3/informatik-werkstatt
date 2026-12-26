@@ -195,6 +195,23 @@ test.describe("Breakpoints, stage and long runs in the Java debugger (#183)", ()
     expect(pageErrors).toEqual([]);
   });
 
+  test("a breakpoint in code that runs before main is hit at the start", async ({ page }) => {
+    const pageErrors = trackPageErrors(page);
+    await openWorkshop(
+      page,
+      "java",
+      "public class Main {\n  static int start = doppelt(4);\n  static int g = start > 5 ? 1 : 2;\n  static int doppelt(int n) {\n    return n * 2;\n  }\n  public static void main(String[] args) {\n    int x = start;\n  }\n}\n",
+    );
+    await clickGutter(page, "static int g = ");
+    await startJavaDebugger(page);
+    await expect(breakpointLines(page)).toHaveText("    return n * 2;");
+    await expect(activeLine(page)).toHaveText("    return n * 2;");
+    await expect(inspector(page)).toContainText("Zeile 5");
+    await step(page, "Weiter").click();
+    await expect(activeLine(page)).toHaveText("    int x = start;");
+    expect(pageErrors).toEqual([]);
+  });
+
   test("stepping back also takes back what was drawn", async ({ page }) => {
     const pageErrors = trackPageErrors(page);
     await openWorkshop(

@@ -996,6 +996,7 @@ export function JavaWorkspaceView({
           compilationMode,
           ...(prefillLines.length > 0 ? { stdinLines: prefillLines } : {}),
           showVmDetails: showVmDetailsRef.current,
+          breakpoints: breakpointsRef.current,
         });
 
         setDiagnostics(started.diagnostics);

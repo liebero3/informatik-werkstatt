@@ -252,6 +252,7 @@ function formatCompactValue(
   vm: RegisterVm,
   classNames: readonly string[],
   classFieldNames: readonly (readonly string[])[],
+  classFieldTypes: readonly (readonly string[])[],
   stringLiterals: readonly string[],
   customReader?: (objId: number) => string | null,
 ): string {
@@ -259,7 +260,7 @@ function formatCompactValue(
     case "null":
       return "null";
     case "prim":
-      return String(val.value);
+      return formatPrimitiveValue(val);
     case "string":
       return val.value;
     case "ref": {
@@ -270,19 +271,20 @@ function formatCompactValue(
       }
       const clsName = classNames[rec.classId] ?? `Class#${rec.classId}`;
       const fNames = classFieldNames[rec.classId] ?? [];
+      const fTypes = classFieldTypes[rec.classId] ?? [];
       // Show a compact human-readable label for objects with `id`/`name`/`key`/`value`/`content` fields
       for (const preferred of ["id", "name", "key", "value", "content"]) {
         const idx = fNames.indexOf(preferred);
         if (idx >= 0) {
-          const fv = readObjectFieldValue(rec, idx, vm, stringLiterals, customReader);
+          const fv = readObjectFieldValue(rec, idx, vm, stringLiterals, customReader, fTypes[idx]);
           if (fv.kind === "string") return `${clsName}(${fv.value})`;
-          if (fv.kind === "prim") return `${clsName}(${fv.value})`;
+          if (fv.kind === "prim") return `${clsName}(${formatPrimitiveValue(fv)})`;
         }
       }
       for (let i = 0; i < rec.fieldsTag.length; i++) {
-        const fv = readObjectFieldValue(rec, i, vm, stringLiterals, customReader);
+        const fv = readObjectFieldValue(rec, i, vm, stringLiterals, customReader, fTypes[i]);
         if (fv.kind === "string") return `${clsName}(${fv.value})`;
-        if (fv.kind === "prim") return `${clsName}(${fv.value})`;
+        if (fv.kind === "prim") return `${clsName}(${formatPrimitiveValue(fv)})`;
       }
       return `${clsName}#${val.objId}`;
     }
@@ -352,6 +354,7 @@ function getFieldRefId(
 function getFieldValueByNames(
   rec: HeapObjectRecord,
   fieldNames: readonly string[],
+  fieldTypes: readonly string[] | undefined,
   candidateNames: readonly string[],
   vm: RegisterVm,
   stringLiterals: readonly string[],
@@ -360,7 +363,7 @@ function getFieldValueByNames(
   for (const name of candidateNames) {
     const idx = fieldNames.indexOf(name);
     if (idx >= 0) {
-      return readObjectFieldValue(rec, idx, vm, stringLiterals, customReader);
+      return readObjectFieldValue(rec, idx, vm, stringLiterals, customReader, fieldTypes?.[idx]);
     }
   }
   return null;
@@ -384,6 +387,7 @@ function recognizeObjectAdt(
   vm: RegisterVm,
   classNames: readonly string[],
   classFieldNames: readonly (readonly string[])[],
+  classFieldTypes: readonly (readonly string[])[],
   stringLiterals: readonly string[],
   maxAdtElements: number,
   customReader?: (objId: number) => string | null,
@@ -412,6 +416,7 @@ function recognizeObjectAdt(
       const contentVal = getFieldValueByNames(
         nodeRec,
         nodeFields,
+        classFieldTypes[nodeRec.classId],
         ["content", "value", "data", "item"],
         vm,
         stringLiterals,
@@ -419,7 +424,7 @@ function recognizeObjectAdt(
       );
       elements.push(
         contentVal
-          ? formatCompactValue(contentVal, vm, classNames, classFieldNames, stringLiterals, customReader)
+          ? formatCompactValue(contentVal, vm, classNames, classFieldNames, classFieldTypes, stringLiterals, customReader)
           : `#${curId}`,
       );
       curId = getFieldRefId(nodeRec, nodeFields, ["next", "nextNode"]);
@@ -453,6 +458,7 @@ function recognizeObjectAdt(
       const contentVal = getFieldValueByNames(
         nodeRec,
         nodeFields,
+        classFieldTypes[nodeRec.classId],
         ["content", "value", "data"],
         vm,
         stringLiterals,
@@ -460,7 +466,7 @@ function recognizeObjectAdt(
       );
       elements.push(
         contentVal
-          ? formatCompactValue(contentVal, vm, classNames, classFieldNames, stringLiterals, customReader)
+          ? formatCompactValue(contentVal, vm, classNames, classFieldNames, classFieldTypes, stringLiterals, customReader)
           : `#${curId}`,
       );
       curId = getFieldRefId(nodeRec, nodeFields, ["next", "nextNode"]);
@@ -499,13 +505,14 @@ function recognizeObjectAdt(
       const contentVal = getFieldValueByNames(
         nodeRec,
         nodeFields,
+        classFieldTypes[nodeRec.classId],
         ["content", "value", "data"],
         vm,
         stringLiterals,
         customReader,
       );
       const label = contentVal
-        ? formatCompactValue(contentVal, vm, classNames, classFieldNames, stringLiterals, customReader)
+        ? formatCompactValue(contentVal, vm, classNames, classFieldNames, classFieldTypes, stringLiterals, customReader)
         : `#${curId}`;
       if (curId === currentId) {
         currentIndex = elements.length;
@@ -555,13 +562,14 @@ function recognizeObjectAdt(
         const contentVal = getFieldValueByNames(
           btNode,
           btFields,
+          classFieldTypes[btNode.classId],
           ["content"],
           vm,
           stringLiterals,
           customReader,
         );
         rootLabel = contentVal
-          ? formatCompactValue(contentVal, vm, classNames, classFieldNames, stringLiterals, customReader)
+          ? formatCompactValue(contentVal, vm, classNames, classFieldNames, classFieldTypes, stringLiterals, customReader)
           : `#${btNodeId}`;
       }
 
@@ -873,6 +881,7 @@ function serializeHeapRecord(
       vm,
       classNames,
       classFieldNames,
+      classFieldTypes,
       stringLiterals,
       maxAdtElements,
       customReader,
@@ -934,7 +943,7 @@ function serializeHeapRecord(
       const val = decodeVmValue(ValueTag.REF, refId, 0n, vm, stringLiterals, customReader);
       elements.push(val);
       previewParts.push(
-        formatCompactValue(val, vm, classNames, classFieldNames, stringLiterals, customReader),
+        formatCompactValue(val, vm, classNames, classFieldNames, classFieldTypes, stringLiterals, customReader),
       );
     }
   }

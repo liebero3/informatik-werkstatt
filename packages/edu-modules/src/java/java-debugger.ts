@@ -12,7 +12,7 @@
  *   including the check that ends the loop.
  * - Entering a method, also in another file or recursively, stops at its first line.
  * - After the call it stops once more on the calling line if that line still has work to do
- *   (`returnedFrom` is set), e.g. storing the result.
+ *   (`returnedFrom` is set), e.g. storing the result or running the next statement on it.
  * - Compiler-generated code and the standard library have no lines and are skipped.
  *
  * Every step is recorded as a full snapshot. Going back only moves along that recording; the VM
@@ -22,6 +22,7 @@
  */
 
 import {
+  OpCode,
   findInnermostSourceFrame,
   lookupSourceLocation,
   type SourceLocation,
@@ -512,13 +513,16 @@ function advanceToNextStep(session: JavaDebugSession): {
   const from = session.steps[session.steps.length - 1]!;
   const entryFunctionId = artifact.program.entryFunctionId;
   let minCallDepth = from.frameDepth;
+  let depth = session.vm.currentCallDepth;
+  let callLine: number | null = null;
 
   for (let guard = 0; guard < MAX_VM_STEPS_PER_SOURCE_STEP; guard += 1) {
     session.variables.step();
     if (vm.isHalted) {
       break;
     }
-    const depth = vm.currentCallDepth;
+    const hasReturned = vm.currentCallDepth < depth;
+    depth = vm.currentCallDepth;
     const functionId = vm.currentFunctionId;
     minCallDepth = Math.min(minCallDepth, depth);
     if (functionId === entryFunctionId) {
@@ -528,10 +532,15 @@ function advanceToNextStep(session: JavaDebugSession): {
     const point = stepPoints[functionId]?.get(vm.currentPc);
     if (depth === minCallDepth && depth < from.frameDepth) {
       // Back in a calling method: either in the middle of a line or already at the next one.
+      const lineAt = (pc: number): number | null =>
+        lookupSourceLocation(artifact.lineTable, functionId, pc)?.line ?? null;
+      if (hasReturned) callLine = lineAt(vm.currentPc - 1);
       if (point !== undefined) {
-        return { minCallDepth, returned: false };
+        return { minCallDepth, returned: point.line === callLine && !point.repeats };
       }
-      if (lookupSourceLocation(artifact.lineTable, functionId, vm.currentPc) !== null) {
+      // A jump, e.g. over the `else` branch, only leads to the code that comes next.
+      const opcode = artifact.program.functions[functionId]!.code[vm.currentPc]! & 0xff;
+      if (opcode !== OpCode.JMP && lineAt(vm.currentPc) !== null) {
         return { minCallDepth, returned: true };
       }
     } else if (
@@ -567,11 +576,14 @@ export function resolveJavaBreakpointLine(
   uri: string,
   line: number,
 ): number | null {
-  const { files, functions } = session.artifact.lineTable;
+  const { artifact } = session;
+  const { files, functions } = artifact.lineTable;
   const file = files.indexOf(uri);
   let next: number | null = null;
   let statementLine: number | null = null;
-  for (const table of functions) {
+  for (const [functionId, table] of functions.entries()) {
+    // Initial values of static fields and enum constants: stepping never stops there.
+    if (functionId === artifact.program.entryFunctionId) continue;
     for (const s of table.steps) {
       if (s.file !== file || s.line < line) continue;
       if (s.line === line) return line;
@@ -634,7 +646,8 @@ export function isJavaDebugSessionCurrent(
 
 /**
  * Initializes a Java Time-Travel debug session that stops at the first line of `main`. Initial
- * values of static fields are already set at that point.
+ * values of static fields are already set at that point. If they call constructors or methods
+ * with a breakpoint, the session stops there first.
  */
 export function startJavaDebugSession(options: {
   readonly source: string;
@@ -643,6 +656,7 @@ export function startJavaDebugSession(options: {
   readonly compilationMode?: CompilationUnitMode;
   readonly stdinLines?: readonly string[];
   readonly showVmDetails?: boolean;
+  readonly breakpoints?: JavaBreakpoints;
 }): StartJavaDebugResult {
   const compilationMode =
     options.compilationMode ??
@@ -697,11 +711,17 @@ export function startJavaDebugSession(options: {
   if (!showVmDetails) {
     const { vm, stepPoints } = session;
     const mainId = artifact.program.functions.findIndex((f) => f.name === artifact.mainMethodId);
-    const atFirstLineOfMain = (): boolean =>
-      vm.currentFunctionId === mainId && stepPoints[mainId]?.has(vm.currentPc) === true;
+    const { breakpoints } = resolveJavaBreakpoints(session, options.breakpoints ?? new Map());
+    const atFirstStop = (): boolean => {
+      const functionId = vm.currentFunctionId;
+      const point = stepPoints[functionId]?.get(vm.currentPc);
+      if (point === undefined || functionId === artifact.program.entryFunctionId) return false;
+      const uri = artifact.lineTable.files[point.file]!;
+      return functionId === mainId || breakpoints.get(uri)?.has(point.line) === true;
+    };
     for (
       let guard = 0;
-      guard < MAX_VM_STEPS_PER_SOURCE_STEP && !vm.isHalted && !atFirstLineOfMain();
+      guard < MAX_VM_STEPS_PER_SOURCE_STEP && !vm.isHalted && !atFirstStop();
       guard += 1
     ) {
       session.variables.step();
