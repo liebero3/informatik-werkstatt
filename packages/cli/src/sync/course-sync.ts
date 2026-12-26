@@ -320,7 +320,7 @@ export function validateApiUrl(
   };
 }
 
-function redactToken(text: string, token?: string): string {
+export function redactToken(text: string, token?: string): string {
   let out = text;
   if (token !== undefined && token.length >= 6) {
     out = out.split(token).join("[REDACTED]");

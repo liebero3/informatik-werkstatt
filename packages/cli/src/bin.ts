@@ -1,17 +1,19 @@
 #!/usr/bin/env node
-import { pathToFileURL } from "node:url";
 import { verifyPath } from "./verify/task-verifier.js";
 import { McpStdioServer } from "./mcp/stdio-server.js";
 import { importLegacyDatabase } from "./importer/legacy-importer.js";
-import { executeCoursePull, executeCourseSync } from "./sync/course-sync.js";
+import { executeCoursePull, executeCourseSync, redactToken } from "./sync/course-sync.js";
+import { AI_BATCH_USAGE, runAiBatchCommand } from "./ai-batch/command.js";
+import { UsageError, parseOptions, readKeyFile } from "./options.js";
 
 function printUsage(): void {
   process.stderr.write(
     [
       "Usage:",
       "  oide verify <path>   Validate an oide.yaml task or oide-course.yaml course directory",
-      "  oide sync --dir <courseDir> --api <url> --token <oidea2_...> [--dry-run] [--json]",
-      "  oide pull --course <slug> --out <dir> --api <url> --token <oidea2_...> [--json]",
+      "  oide sync --dir <courseDir> --api <url> (--token-file <file> | --token <oidea2_...>) [--dry-run] [--json]",
+      "  oide pull --course <slug> --out <dir> --api <url> (--token-file <file> | --token <oidea2_...>) [--json]",
+      ...AI_BATCH_USAGE,
       "  oide mcp             Start the thin stdio JSON-RPC 2.0 MCP adapter (requires OIDE_API_URL and OIDE_AGENT_TOKEN)",
       "  oide import-legacy-db --source <legacy.db> --target <target.db> [--data-dir <legacy-data>] [--target-data-dir <new-data>] [--dry-run] [--json]",
       "",
@@ -19,130 +21,85 @@ function printUsage(): void {
   );
 }
 
-function parseSyncArgs(args: readonly string[]): {
-  dir?: string;
-  api?: string;
-  token?: string;
-  dryRun: boolean;
-  json: boolean;
-} {
-  let dir: string | undefined;
-  let api: string | undefined;
-  let token: string | undefined;
-  let dryRun = false;
-  let json = false;
+const CREDENTIAL_OPTIONS = {
+  api: { type: "string" },
+  token: { type: "string" },
+  "token-file": { type: "string" },
+} as const;
 
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i];
-    if (arg === "--dir" && i + 1 < args.length) {
-      dir = args[++i];
-    } else if (arg === "--api" && i + 1 < args.length) {
-      api = args[++i];
-    } else if (arg === "--token" && i + 1 < args.length) {
-      token = args[++i];
-    } else if (arg === "--dry-run") {
-      dryRun = true;
-    } else if (arg === "--json") {
-      json = true;
-    }
-  }
-
-  return {
-    ...(dir !== undefined ? { dir } : {}),
-    ...(api !== undefined ? { api } : {}),
-    ...(token !== undefined ? { token } : {}),
-    dryRun,
-    json,
-  };
+function parseSyncArgs(args: readonly string[]) {
+  return parseOptions(args, {
+    ...CREDENTIAL_OPTIONS,
+    dir: { type: "string", default: "." },
+    "dry-run": { type: "boolean", default: false },
+    json: { type: "boolean", default: false },
+  }).values;
 }
 
-function parsePullArgs(args: readonly string[]): {
-  course?: string;
-  out?: string;
-  api?: string;
-  token?: string;
-  json: boolean;
-} {
-  let course: string | undefined;
-  let out: string | undefined;
-  let api: string | undefined;
-  let token: string | undefined;
-  let json = false;
-
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i];
-    if (arg === "--course" && i + 1 < args.length) {
-      course = args[++i];
-    } else if (arg === "--out" && i + 1 < args.length) {
-      out = args[++i];
-    } else if (arg === "--api" && i + 1 < args.length) {
-      api = args[++i];
-    } else if (arg === "--token" && i + 1 < args.length) {
-      token = args[++i];
-    } else if (arg === "--json") {
-      json = true;
-    }
-  }
-
-  return {
-    ...(course !== undefined ? { course } : {}),
-    ...(out !== undefined ? { out } : {}),
-    ...(api !== undefined ? { api } : {}),
-    ...(token !== undefined ? { token } : {}),
-    json,
-  };
+function parsePullArgs(args: readonly string[]) {
+  return parseOptions(args, {
+    ...CREDENTIAL_OPTIONS,
+    course: { type: "string" },
+    out: { type: "string" },
+    json: { type: "boolean", default: false },
+  }).values;
 }
 
-function parseImportArgs(args: readonly string[]): {
-  source?: string;
-  target?: string;
-  dataDir?: string;
-  targetDataDir?: string;
-  dryRun: boolean;
-  json: boolean;
-} {
-  let source: string | undefined;
-  let target: string | undefined;
-  let dataDir: string | undefined;
-  let targetDataDir: string | undefined;
-  let dryRun = false;
-  let json = false;
-
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i];
-    if (arg === "--source" && i + 1 < args.length) {
-      source = args[++i];
-    } else if (arg === "--target" && i + 1 < args.length) {
-      target = args[++i];
-    } else if (arg === "--data-dir" && i + 1 < args.length) {
-      dataDir = args[++i];
-    } else if (arg === "--target-data-dir" && i + 1 < args.length) {
-      targetDataDir = args[++i];
-    } else if (arg === "--dry-run") {
-      dryRun = true;
-    } else if (arg === "--json") {
-      json = true;
-    }
-  }
-
-  return {
-    ...(source !== undefined ? { source } : {}),
-    ...(target !== undefined ? { target } : {}),
-    ...(dataDir !== undefined ? { dataDir } : {}),
-    ...(targetDataDir !== undefined ? { targetDataDir } : {}),
-    dryRun,
-    json,
-  };
+function parseImportArgs(args: readonly string[]) {
+  return parseOptions(args, {
+    source: { type: "string" },
+    target: { type: "string" },
+    "data-dir": { type: "string" },
+    "target-data-dir": { type: "string" },
+    "dry-run": { type: "boolean", default: false },
+    json: { type: "boolean", default: false },
+  }).values;
 }
 
+function agentTokenOf(
+  options: { readonly token?: string | undefined; readonly "token-file"?: string | undefined },
+  env: Readonly<Record<string, string | undefined>>,
+): string | undefined {
+  const file = options["token-file"];
+  if (file === undefined) {
+    return options.token ?? env["OIDE_AGENT_TOKEN"]?.trim();
+  }
+  if (options.token !== undefined) {
+    throw new UsageError("Use either --token-file or --token");
+  }
+  return readKeyFile("--token-file", file);
+}
+
+/** Exit code 2 stands for a wrong command line: nothing has been done then. */
 export async function runCli(
   argv: readonly string[],
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): Promise<number> {
+  try {
+    return await runCommand(argv, env);
+  } catch (err: unknown) {
+    if (!(err instanceof UsageError)) {
+      throw err;
+    }
+    process.stderr.write(`[oide ${argv[0]}] ${redactToken(err.message)}\n`);
+    printUsage();
+    return 2;
+  }
+}
+
+async function runCommand(
+  argv: readonly string[],
+  env: Readonly<Record<string, string | undefined>>,
+): Promise<number> {
   const [command, ...rest] = argv;
 
+  if (rest.includes("--help") || rest.includes("-h")) {
+    printUsage();
+    return 0;
+  }
+
   if (command === "verify") {
-    const target = rest[0] ?? ".";
+    const target = parseOptions(rest, {}, 1).positionals[0] ?? ".";
     const result = verifyPath(target);
     if (result.ok) {
       process.stdout.write(
@@ -162,15 +119,15 @@ export async function runCli(
 
   if (command === "sync") {
     const parsed = parseSyncArgs(rest);
-    const courseDir = parsed.dir ?? ".";
+    const courseDir = parsed.dir;
     const apiUrl = parsed.api ?? env["OIDE_API_URL"]?.trim();
-    const agentToken = parsed.token ?? env["OIDE_AGENT_TOKEN"]?.trim();
+    const agentToken = agentTokenOf(parsed, env);
 
     const result = await executeCourseSync({
       courseDir,
       ...(apiUrl !== undefined ? { apiUrl } : {}),
       ...(agentToken !== undefined ? { agentToken } : {}),
-      dryRun: parsed.dryRun,
+      dryRun: parsed["dry-run"],
     });
 
     if (parsed.json) {
@@ -190,10 +147,10 @@ export async function runCli(
   if (command === "pull") {
     const parsed = parsePullArgs(rest);
     const apiUrl = parsed.api ?? env["OIDE_API_URL"]?.trim();
-    const agentToken = parsed.token ?? env["OIDE_AGENT_TOKEN"]?.trim();
+    const agentToken = agentTokenOf(parsed, env);
     if (!parsed.course || !parsed.out || !apiUrl || !agentToken) {
       process.stderr.write(
-        "[oide pull] Missing required --course <slug>, --out <dir>, --api <url>, and --token <oidea2_...> arguments.\n",
+        "[oide pull] Missing required --course <slug>, --out <dir>, --api <url>, and --token-file <file> arguments.\n",
       );
       return 1;
     }
@@ -219,7 +176,12 @@ export async function runCli(
     return result.ok ? 0 : 1;
   }
 
+  if (command === "ai-batch") {
+    return runAiBatchCommand(rest, env);
+  }
+
   if (command === "mcp") {
+    parseOptions(rest, {});
     const apiUrl = env["OIDE_API_URL"]?.trim();
     const agentToken = env["OIDE_AGENT_TOKEN"]?.trim();
     if (!apiUrl || !agentToken) {
@@ -244,11 +206,11 @@ export async function runCli(
     const report = importLegacyDatabase({
       sourcePath: parsed.source,
       targetPath: parsed.target,
-      ...(parsed.dataDir !== undefined ? { dataDir: parsed.dataDir } : {}),
-      ...(parsed.targetDataDir !== undefined
-        ? { targetDataDir: parsed.targetDataDir }
+      ...(parsed["data-dir"] !== undefined ? { dataDir: parsed["data-dir"] } : {}),
+      ...(parsed["target-data-dir"] !== undefined
+        ? { targetDataDir: parsed["target-data-dir"] }
         : {}),
-      dryRun: parsed.dryRun,
+      dryRun: parsed["dry-run"],
     });
 
     if (parsed.json) {
@@ -269,10 +231,8 @@ export async function runCli(
   return command === "--help" || command === "-h" ? 0 : 1;
 }
 
-if (
-  process.argv[1] !== undefined &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
-) {
+// Also true if started through a symlink, as package managers create them.
+if (import.meta.main) {
   runCli(process.argv.slice(2))
     .then((code) => {
       process.exitCode = code;

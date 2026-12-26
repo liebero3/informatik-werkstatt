@@ -1,5 +1,6 @@
 import { PassThrough } from "node:stream";
-import { describe, expect, it } from "vitest";
+import { Value } from "@oide/contracts";
+import { describe, expect, it, vi } from "vitest";
 import { McpStdioServer, type FetchLike, type JsonRpcResponse } from "./stdio-server.js";
 
 function createMockFetch(
@@ -456,5 +457,122 @@ describe("@oide/cli thin stdio MCP adapter (oide mcp)", () => {
 
     // Only the initial /api/v2/agent/me call should have hit fetchFn.
     expect(calls).toHaveLength(1);
+  });
+
+  const agent = {
+    keyId: "kid123456789",
+    name: "review",
+    profile: "interactive-mcp",
+    scopes: ["submissions:read", "hints:draft", "plenum:draft"],
+    schoolId: "1",
+    expiresAt: "2026-12-31T23:59:59.000Z",
+    protocolVersion: 1,
+  };
+
+  it("describes hints, cards and clusters completely", async () => {
+    const { fetchFn } = createMockFetch({
+      "GET /api/v2/agent/me": () => ({ status: 200, body: agent }),
+    });
+    const server = new McpStdioServer({ apiUrl: "http://ide.local", agentToken: "t", fetchFn });
+    const res = await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    // As it goes over the wire.
+    const { tools } = JSON.parse(JSON.stringify(res!.result)) as {
+      tools: { name: string; inputSchema: { properties: Record<string, object>; required: string[] } }[];
+    };
+    const schemaOf = (name: string) => tools.find((tool) => tool.name === name)!.inputSchema;
+
+    const { hints } = schemaOf("oide_create_hint_drafts").properties;
+    const valid = {
+      submissionId: "sub_abc",
+      targetRef: {
+        kind: "text_range",
+        filePath: "Main.java",
+        startLine: 1,
+        startCol: 1,
+        endLine: 1,
+        endCol: 5,
+      },
+      baseSha256: "0".repeat(64),
+      body: "Tipp",
+    };
+    expect(Value.Check(hints!, [valid])).toBe(true);
+    // What a model tried without the description.
+    expect(Value.Check(hints!, [{ submissionId: "sub_abc", file: "Main.java", line: 1, message: "Tipp" }])).toBe(false);
+    expect(Value.Check(hints!, [{ ...valid, targetRef: { ...valid.targetRef, kind: "text" } }])).toBe(false);
+
+    const plenum = schemaOf("oide_save_plenum_briefing");
+    expect(plenum.required).toEqual(["assignmentId", "modelLabel", "summaryMd", "selectedSubmissionIds"]);
+    const cluster = { label: "Leerfall", submissionIds: ["sub_abc"] };
+    expect(Value.Check(plenum.properties["clusters"]!, [cluster])).toBe(true);
+    expect(Value.Check(plenum.properties["clusters"]!, [{ label: "Leerfall", count: 3 }])).toBe(false);
+    expect(Value.Check(plenum.properties["cards"]!, [{}])).toBe(false);
+  });
+
+  /** Starts the server on streams, with a Werkstatt that never lists submissions. */
+  const startWithHangingServer = (requestTimeoutMs?: number) => {
+    const aborted: string[] = [];
+    const { fetchFn: answer } = createMockFetch({
+      "GET /api/v2/agent/me": () => ({ status: 200, body: agent }),
+    });
+    const fetchFn: FetchLike = (url, init) =>
+      url.includes("/submissions")
+        ? new Promise((_resolve, reject) => {
+            init!.signal!.addEventListener("abort", () => {
+              aborted.push(url);
+              reject(init!.signal!.reason as Error);
+            });
+          })
+        : answer(url, init);
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const responses: JsonRpcResponse[] = [];
+    output.on("data", (line: Buffer) => {
+      responses.push(JSON.parse(line.toString("utf8")) as JsonRpcResponse);
+    });
+    const server = new McpStdioServer({
+      apiUrl: "http://ide.local",
+      agentToken: "t",
+      fetchFn,
+      input,
+      output,
+      ...(requestTimeoutMs !== undefined ? { requestTimeoutMs } : {}),
+    });
+    const finished = server.runStdio();
+    const send = (message: Record<string, unknown>) =>
+      input.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+    send({
+      id: 1,
+      method: "tools/call",
+      params: { name: "oide_list_submissions", arguments: { assignmentId: "7" } },
+    });
+    return { send, responses, aborted, end: () => (input.end(), finished) };
+  };
+
+  it("answers other requests while one hangs, and stops it on request", async () => {
+    const { send, responses, aborted, end } = startWithHangingServer();
+    send({ id: 2, method: "ping" });
+    await vi.waitFor(() => expect(responses).toEqual([{ jsonrpc: "2.0", id: 2, result: {} }]));
+    send({ method: "notifications/cancelled", params: { requestId: 1 } });
+    await end();
+    expect(aborted).toHaveLength(1);
+    // JSON-RPC allows an answer neither to a notification nor to a cancelled request.
+    expect(responses).toHaveLength(1);
+  });
+
+  it("fails a tool call the server does not answer in time", async () => {
+    const { responses, end } = startWithHangingServer(50);
+    await end();
+    expect(responses).toHaveLength(1);
+    expect(responses[0]!.result).toMatchObject({ isError: true });
+    expect(JSON.stringify(responses[0]!.result)).toContain("did not answer within 0.05 seconds");
+  });
+
+  it("never answers a notification, not even an unknown one", async () => {
+    const { fetchFn, calls } = createMockFetch({});
+    const server = new McpStdioServer({ apiUrl: "http://ide.local", agentToken: "t", fetchFn });
+    for (const method of ["notifications/cancelled", "notifications/unknown", "tools/call"]) {
+      expect(await server.handleMessage({ jsonrpc: "2.0", method })).toBeNull();
+    }
+    expect(calls).toHaveLength(0);
   });
 });
