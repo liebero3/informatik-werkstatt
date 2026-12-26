@@ -554,6 +554,49 @@ describe("@oide/cli Course-as-Code sync", () => {
     expect(result.errorMessage).toContain("starter/D0.csv");
   });
 
+  it("explains a course that is too large because of statements or hints", async () => {
+    const course = createValidCourseFixture();
+    const manifest = readFileSync(path.join(course, TASK_1, "oide.yaml"), "utf8");
+    // Without starter files; the hints of one task alone take up to 200 KB.
+    const hints = Array.from({ length: 10 }, (_, i) => [
+      `  - level: ${i + 1}`,
+      '    title: "Tipp"',
+      `    body: "${"a".repeat(20_000)}"`,
+    ]).flat();
+    const taskDirs = Array.from({ length: 45 }, (_, i) => `t${i}`);
+    for (const [i, taskDir] of taskDirs.entries()) {
+      put(
+        course,
+        `${taskDir}/oide.yaml`,
+        [manifest.replace("q1-lds/b1-einstieg", `q1-lds/t${i}`), "hints:", ...hints].join("\n"),
+      );
+      mkdirSync(path.join(course, taskDir, "starter"));
+    }
+    const courseManifest = readFileSync(path.join(course, "oide-course.yaml"), "utf8");
+    const header = courseManifest.slice(0, courseManifest.indexOf("      - path:"));
+    writeFileSync(
+      path.join(course, "oide-course.yaml"),
+      `${header}${taskDirs.map((taskDir) => `      - path: ${taskDir}\n`).join("")}`,
+    );
+    const tooLarge = async () => {
+      const result = await executeCourseSync({ courseDir: course, ...REMOTE });
+      expect(result.errorCode, result.errorMessage).toBe("TOTAL_SIZE_LIMIT_EXCEEDED");
+      return result.errorMessage;
+    };
+    expect(await tooLarge()).toBe("Der Kurs ist mit 8,6 MB zu groß, möglich sind 8,0 MB.");
+
+    put(course, "t3/auftrag.md", "ä".repeat(90_000));
+    put(
+      course,
+      "t3/oide.yaml",
+      readFileSync(path.join(course, "t3/oide.yaml"), "utf8").replace(
+        "files:\n",
+        "files:\n  statement: auftrag.md\n",
+      ),
+    );
+    expect(await tooLarge()).toContain("Die größte Datei ist „t3/auftrag.md“.");
+  });
+
   it("asks the server for a trial run and passes the options on", async () => {
     const requests: CourseSyncRequest[] = [];
     const fetchImpl: FetchLike = async (_url, init) => {

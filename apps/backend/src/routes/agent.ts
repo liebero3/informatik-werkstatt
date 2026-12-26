@@ -29,7 +29,7 @@ import {
   DEFAULT_ROTATION_GRACE_HOURS,
   MAX_AGENT_KEY_TTL_DAYS,
   PROFILE_MAX_TTL_DAYS,
-  needsOnlyCourseRole,
+  mayHoldAgentKey,
   type AgentAuthService,
   type AgentKeyContext,
 } from "../agent/agent-auth.js";
@@ -449,10 +449,10 @@ export function registerAgentRoutes(
       const principalSchoolId = Number.parseInt(principal.schoolId, 10);
 
       if (
-        principal.schoolRole === "student" &&
-        (!needsOnlyCourseRole(body.scopes as AgentScope[]) ||
-          !Array.isArray(body.allowedCourses) ||
-          body.allowedCourses.length === 0)
+        !mayHoldAgentKey(principal.schoolRole, {
+          scopes: body.scopes as AgentScope[],
+          allowedCourses: body.allowedCourses,
+        })
       ) {
         return reply.code(403).send({
           code: "forbidden",
@@ -607,7 +607,7 @@ export function registerAgentRoutes(
         policy: {
           zones: ["control"],
           auth: "user",
-          // `findManageableKey` limits everybody but administrators to their own keys.
+          // Like above. Revoking always works, even if the key itself no longer does.
         },
       },
     },

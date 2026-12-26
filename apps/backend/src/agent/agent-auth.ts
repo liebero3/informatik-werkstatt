@@ -32,8 +32,23 @@ export const PROFILE_MAX_TTL_DAYS: Readonly<Record<AgentKeyProfile, number>> = {
  */
 const COURSE_ROLE_SCOPES: ReadonlySet<string> = new Set<AgentScope>(["templates:sync"]);
 
-export function needsOnlyCourseRole(scopes: readonly AgentScope[]): boolean {
-  return scopes.length > 0 && scopes.every((scope) => COURSE_ROLE_SCOPES.has(scope));
+/**
+ * Whether somebody with this school role may hold such a key. Asked when a key is created, rotated
+ * and on every use, so a key ends as soon as its owner could no longer create it.
+ */
+export function mayHoldAgentKey(
+  schoolRole: SchoolRole,
+  key: {
+    readonly scopes: readonly AgentScope[];
+    readonly allowedCourses?: readonly string[] | null | undefined;
+  },
+): boolean {
+  return (
+    schoolRole !== "student" ||
+    (key.scopes.length > 0 &&
+      key.scopes.every((scope) => COURSE_ROLE_SCOPES.has(scope)) &&
+      (key.allowedCourses ?? []).length > 0)
+  );
 }
 
 export interface AgentKeyContext {
@@ -127,23 +142,38 @@ function timingSafeHexEqual(a: string, b: string): boolean {
   return timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
 }
 
+/** `null` means "no restriction", so a broken value has to become an empty list instead. */
 function parseJsonStringArray(raw: string | null): readonly string[] | null {
   if (raw === null) {
     return null;
   }
   const parsed: unknown = JSON.parse(raw);
-  if (!Array.isArray(parsed)) {
-    return null;
-  }
-  return parsed.filter((v): v is string => typeof v === "string");
+  return Array.isArray(parsed)
+    ? parsed.filter((v): v is string => typeof v === "string" && v !== "")
+    : [];
 }
 
 function parseScopesJson(raw: string): readonly AgentScope[] {
-  const parsed = parseJsonStringArray(raw);
-  if (parsed === null) {
-    return [];
-  }
-  return parsed.filter((s): s is AgentScope => VALID_SCOPES_SET.has(s));
+  return (parseJsonStringArray(raw) ?? []).filter((s): s is AgentScope => VALID_SCOPES_SET.has(s));
+}
+
+const AGENT_KEY_COLUMNS = `ak.id, ak.public_id, ak.owner_user_id, ak.school_id, ak.name,
+                  ak.profile, ak.scopes_json, ak.allowed_courses_json,
+                  ak.allowed_namespaces_json, ak.secret_hash, ak.prev_secret_hash,
+                  ak.prev_grace_until, ak.key_salt_hex, ak.expires_at, ak.revoked_at,
+                  u.school_role AS owner_school_role, u.is_locked AS owner_is_locked`;
+
+/** Whether the key works at all: decides both its use and its rotation. */
+function isActiveKey(row: AgentKeyDbRow, nowIso: string): boolean {
+  return (
+    row.revoked_at === null &&
+    row.expires_at > nowIso &&
+    row.owner_is_locked !== 1 &&
+    mayHoldAgentKey(row.owner_school_role, {
+      scopes: parseScopesJson(row.scopes_json),
+      allowedCourses: parseJsonStringArray(row.allowed_courses_json),
+    })
+  );
 }
 
 function generateKeyId12(): string {
@@ -287,7 +317,7 @@ export class AgentAuthService {
 
     return this.dbManager.writeTx((db) => {
       const row = this.findManageableKey(db, keyIdentifier, ownerCheck);
-      if (row === null || row.revoked_at !== null || row.expires_at <= nowIso) {
+      if (row === null || !isActiveKey(row, nowIso)) {
         return null;
       }
 
@@ -366,11 +396,7 @@ export class AgentAuthService {
     const row = this.dbManager.read((db) => {
       return db
         .prepare(
-          `SELECT ak.id, ak.public_id, ak.owner_user_id, ak.school_id, ak.name,
-                  ak.profile, ak.scopes_json, ak.allowed_courses_json,
-                  ak.allowed_namespaces_json, ak.secret_hash, ak.prev_secret_hash,
-                  ak.prev_grace_until, ak.key_salt_hex, ak.expires_at, ak.revoked_at,
-                  u.school_role AS owner_school_role, u.is_locked AS owner_is_locked
+          `SELECT ${AGENT_KEY_COLUMNS}
              FROM agent_keys ak
              JOIN users u ON u.id = ak.owner_user_id
             WHERE ak.public_id = ?`,
@@ -385,12 +411,7 @@ export class AgentAuthService {
       this.revokedPublicIds.add(publicId);
       return null;
     }
-    const scopes = parseScopesJson(row.scopes_json);
-    if (
-      row.owner_is_locked === 1 ||
-      (row.owner_school_role === "student" && !needsOnlyCourseRole(scopes)) ||
-      row.expires_at <= nowIso
-    ) {
+    if (!isActiveKey(row, nowIso)) {
       return null;
     }
 
@@ -430,7 +451,7 @@ export class AgentAuthService {
       schoolId: row.school_id,
       name: row.name,
       profile: row.profile,
-      scopes,
+      scopes: parseScopesJson(row.scopes_json),
       allowedCourses: parseJsonStringArray(row.allowed_courses_json),
       allowedNamespaces: parseJsonStringArray(row.allowed_namespaces_json),
       keySaltHex: row.key_salt_hex,
@@ -476,36 +497,17 @@ export class AgentAuthService {
       readonly schoolId: number;
       readonly schoolRole: SchoolRole;
     },
-  ): {
-    id: number;
-    public_id: string;
-    owner_user_id: number;
-    school_id: number;
-    expires_at: string;
-    revoked_at: string | null;
-  } | null {
+  ): AgentKeyDbRow | null {
     const isNumeric = /^\d+$/.test(keyIdentifier);
-    const row = (
-      isNumeric
-        ? db
-            .prepare(
-              "SELECT id, public_id, owner_user_id, school_id, expires_at, revoked_at FROM agent_keys WHERE id = ?",
-            )
-            .get(Number.parseInt(keyIdentifier, 10))
-        : db
-            .prepare(
-              "SELECT id, public_id, owner_user_id, school_id, expires_at, revoked_at FROM agent_keys WHERE public_id = ?",
-            )
-            .get(keyIdentifier)
-    ) as
-      | {
-          id: number;
-          public_id: string;
-          owner_user_id: number;
-          school_id: number;
-          expires_at: string;
-          revoked_at: string | null;
-        }
+    const row = db
+      .prepare(
+        `SELECT ${AGENT_KEY_COLUMNS}
+             FROM agent_keys ak
+             JOIN users u ON u.id = ak.owner_user_id
+            WHERE ${isNumeric ? "ak.id" : "ak.public_id"} = ?`,
+      )
+      .get(isNumeric ? Number.parseInt(keyIdentifier, 10) : keyIdentifier) as
+      | AgentKeyDbRow
       | undefined;
 
     if (row === undefined) {

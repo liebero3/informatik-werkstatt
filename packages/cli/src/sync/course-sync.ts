@@ -829,15 +829,22 @@ export async function executeCourseSync(
   const body = JSON.stringify(request);
   const bodyBytes = Buffer.byteLength(body, "utf8");
   if (bodyBytes > MAX_SYNC_TOTAL_BYTES) {
-    const [largest] = plan.tasks
-      .flatMap((task) =>
-        task.files.map((file) => ({ ...file, filePath: `${task.relativeDir}/${file.relativePath}` })),
+    // Both lists hold the same tasks in the same order. Hints lie in the manifest, not in a file.
+    const [largest] = tasks
+      .flatMap(({ manifest, instructionsMarkdown = "", files }, index) =>
+        [{ path: manifest.files.statement ?? "", content: instructionsMarkdown }, ...files].map(
+          (file) => ({
+            filePath: `${plan.tasks[index]!.relativeDir}/${file.path}`,
+            sizeBytes: Buffer.byteLength(file.content, "utf8"),
+          }),
+        ),
       )
+      .filter(({ sizeBytes }) => sizeBytes > 0)
       .sort((a, b) => b.sizeBytes - a.sizeBytes);
     const megabytes = (bytes: number) => (bytes / 1024 / 1024).toFixed(1).replace(".", ",");
     return fail(
       "TOTAL_SIZE_LIMIT_EXCEEDED",
-      `Der Kurs ist mit ${megabytes(bodyBytes)} MB zu groß, möglich sind ${megabytes(MAX_SYNC_TOTAL_BYTES)} MB. Die größte Datei ist „${largest?.filePath}“.`,
+      `Der Kurs ist mit ${megabytes(bodyBytes)} MB zu groß, möglich sind ${megabytes(MAX_SYNC_TOTAL_BYTES)} MB.${largest !== undefined ? ` Die größte Datei ist „${largest.filePath}“.` : ""}`,
     );
   }
 
