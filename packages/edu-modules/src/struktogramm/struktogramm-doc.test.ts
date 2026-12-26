@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { setModuleOptOut } from "../meta/index.js";
 import {
+  MAX_STRUKTOGRAMM_PATH_LENGTH,
   createDefaultStruktogrammDocument,
   extractStruktogrammPseudocode,
   hasStruktogrammOptOut,
@@ -31,6 +33,31 @@ describe("struktogramm-doc", () => {
         expect(result.doc.showcaseOptOut).toBeUndefined();
       }
     }
+  });
+
+  it("reads a starter that only carries the opt-out flag", () => {
+    const optedOut = setModuleOptOut("struktogramm", "{}", true);
+    for (const [raw, optOut] of [
+      [optedOut, true],
+      ['{"showcaseOptOut": false}', undefined],
+      [`// nicht zeigen\n{}`, true],
+    ] as const) {
+      const result = parseStruktogrammDocument(raw);
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.doc.model).toEqual(createDefaultStruktogrammDocument().model);
+        expect(result.doc.showcaseOptOut).toBe(optOut);
+      }
+    }
+    expect(parseStruktogrammDocument('{"showcaseOptOut": true, "foo": 1}').ok).toBe(false);
+  });
+
+  it("keeps the content of unreadable files when toggling the opt-out", () => {
+    const note = "# Hinweise der Lehrkraft\n";
+    const optedOut = setStruktogrammOptOut(note, true);
+    expect(optedOut).toBe(`// nicht zeigen\n${note}`);
+    expect(hasStruktogrammOptOut(optedOut)).toBe(true);
+    expect(setStruktogrammOptOut(optedOut, false)).toBe(note);
   });
 
   it("upgrades a bare StruktoLab node tree into a normalized v2 document", () => {
@@ -119,10 +146,34 @@ describe("struktogramm-doc", () => {
     expect(badCaseChild.ok).toBe(false);
   });
 
+  it("accepts long sequences up to the path length limit", () => {
+    const sequence = (length: number) => {
+      let node: Record<string, unknown> | null = null;
+      for (let i = length; i > 0; i -= 1) {
+        node = { type: "TaskNode", text: `schritt ${i}`, followElement: node };
+      }
+      return JSON.stringify({ version: 2, model: node });
+    };
+
+    for (const length of [130, MAX_STRUKTOGRAMM_PATH_LENGTH]) {
+      const res = parseStruktogrammDocument(sequence(length));
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(extractStruktogrammPseudocode(res.doc)).toContain(`schritt ${length}`);
+      }
+    }
+
+    const tooLong = parseStruktogrammDocument(sequence(MAX_STRUKTOGRAMM_PATH_LENGTH + 1));
+    expect(tooLong.ok).toBe(false);
+    if (!tooLong.ok) {
+      expect(tooLong.error).toContain("path length");
+    }
+  });
+
   it("rejects deeply nested AST trees (> 128 levels) fail-closed", () => {
     let node: Record<string, unknown> = { type: "TaskNode", text: "leaf" };
     for (let i = 0; i < 135; i += 1) {
-      node = { type: "TaskNode", text: `n${i}`, followElement: node };
+      node = { type: "HeadLoopNode", text: `n${i}`, child: node };
     }
     const res = parseStruktogrammDocument(JSON.stringify({ version: 2, model: node }));
     expect(res.ok).toBe(false);

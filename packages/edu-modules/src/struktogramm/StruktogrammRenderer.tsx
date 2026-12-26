@@ -3,6 +3,7 @@ import type { ThemeId } from "@oide/contracts";
 import { ForeignDomHost } from "@oide/ui";
 import "struktolab/renderer";
 import type { StruktolabRendererElement } from "struktolab/renderer";
+import { UnreadableStruktogramm } from "./UnreadableStruktogramm.js";
 import {
   parseStruktogrammDocument,
   type StruktogrammDocument,
@@ -143,6 +144,15 @@ export function StruktogrammRenderer({
     }
     applyDocToRenderer(el, doc, theme, pseudocodeLock);
   }, [doc, pseudocodeLock, theme]);
+
+  if (!parsed.ok) {
+    return (
+      <UnreadableStruktogramm
+        value={value}
+        {...(className !== undefined ? { className } : {})}
+      />
+    );
+  }
 
   return (
     <ForeignDomHost
