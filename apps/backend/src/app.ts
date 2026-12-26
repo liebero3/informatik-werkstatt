@@ -266,7 +266,7 @@ export function createApp(
   }
 
   if (config.staticWebDir !== undefined && existsSync(config.staticWebDir)) {
-    registerStaticZoneRoutes(app, config.staticWebDir);
+    registerStaticZoneRoutes(app, config.staticWebDir, config.sandboxOrigin);
   }
 
   if (overrides?.registerExtraRoutes !== undefined) {

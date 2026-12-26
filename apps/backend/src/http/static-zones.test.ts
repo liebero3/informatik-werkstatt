@@ -37,7 +37,7 @@ describe("Backend static 4-zone web serving", () => {
 
     writeFileSync(
       path.join(staticDir, "ide.html"),
-      '<!doctype html><title>IDE</title><script type="module" src="/assets/ide-abc123.js"></script>',
+      '<!doctype html><head><title>IDE</title><script type="module" src="/assets/ide-abc123.js"></script></head>',
     );
     writeFileSync(path.join(staticDir, "control.html"), "<!doctype html><title>CONTROL</title>");
     writeFileSync(path.join(staticDir, "embed.html"), "<!doctype html><title>EMBED</title>");
@@ -89,6 +89,7 @@ describe("Backend static 4-zone web serving", () => {
       OIDE_IDE_HOST: "ide.localhost",
       OIDE_EMBED_HOST: "embed.localhost",
       OIDE_SANDBOX_HOST: "sandbox.localhost",
+      OIDE_SANDBOX_ORIGIN: "http://sandbox.localhost:5500",
     });
 
     const backend = createApp(config);
@@ -122,6 +123,9 @@ describe("Backend static 4-zone web serving", () => {
       expect(res.body).toContain("<title>IDE</title>");
       expect(res.body).toContain('src="/assets/ide-abc123.js"');
       expect(res.body).not.toContain('src="./assets/');
+      expect(res.body).toContain(
+        '<meta name="oide-sandbox-origin" content="http://sandbox.localhost:5500" /></head>',
+      );
       expect(res.headers["cache-control"]).toBe("no-cache");
       expect(res.headers["content-type"]).toContain("text/html");
       const csp = String(res.headers["content-security-policy"] ?? "");

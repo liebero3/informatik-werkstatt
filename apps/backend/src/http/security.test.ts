@@ -141,7 +141,7 @@ describe("ZoneFirewall, RoutePolicy Boot-Assertion & Security Headers", () => {
   });
 
   it("enforces zero unsafe-eval, zero COOP/COEP, and zone-specific frame-ancestors", async () => {
-    const { config, dir } = makeTempConfig();
+    const { config, dir } = makeTempConfig({ legacyAliasHosts: ["legacy.test.local"] });
     cleanupDirs.push(dir);
 
     const backend = createApp(config);
@@ -159,6 +159,7 @@ describe("ZoneFirewall, RoutePolicy Boot-Assertion & Security Headers", () => {
     expect(ideCsp).not.toContain("unsafe-eval");
     expect(ideCsp).toContain("script-src 'self';");
     expect(ideCsp).toContain("worker-src 'self'");
+    expect(ideCsp).toContain("frame-src https://sandbox.test.local;");
     expect(ideCsp).toContain("frame-ancestors 'self' https://lms.test.local");
     expect(ideRes.headers["cross-origin-opener-policy"]).toBeUndefined();
     expect(ideRes.headers["cross-origin-embedder-policy"]).toBeUndefined();
@@ -219,8 +220,8 @@ describe("ZoneFirewall, RoutePolicy Boot-Assertion & Security Headers", () => {
     expect(sandboxCsp).toContain("object-src 'none'");
     expect(sandboxCsp).toContain("form-action 'none'");
     expect(sandboxCsp).toContain("base-uri 'none'");
-    expect(sandboxCsp).toContain(
-      `frame-ancestors ${config.ideOrigin} ${config.embedOrigin}`,
+    expect(sandboxCsp).toMatch(
+      /; frame-ancestors https:\/\/ide\.test\.local https:\/\/embed\.test\.local https:\/\/legacy\.test\.local https:\/\/lms\.test\.local$/,
     );
     expect(sandboxRes.headers["cross-origin-opener-policy"]).toBeUndefined();
     expect(sandboxRes.headers["cross-origin-embedder-policy"]).toBeUndefined();

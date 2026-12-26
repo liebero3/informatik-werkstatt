@@ -43,6 +43,11 @@ export interface BackendConfig {
   readonly sandboxHost: string;
   readonly ideOrigin: string;
   readonly embedOrigin: string;
+  /**
+   * Origin of the web preview (`/sandbox.html`) that the IDE loads into an iframe.
+   * Unset means single-host dev mode, where the IDE host serves the sandbox itself.
+   */
+  readonly sandboxOrigin?: string;
   readonly lmsOrigins: readonly string[];
   readonly embedAncestors: readonly string[];
   readonly enabledDocks: readonly DockId[];
@@ -105,6 +110,40 @@ function normalizeHostname(raw: string): string {
   // Strip port if provided (e.g. localhost:5500 -> localhost).
   const colonIdx = trimmed.indexOf(":");
   return colonIdx >= 0 ? trimmed.slice(0, colonIdx) : trimmed;
+}
+
+/** Accepts only a bare http(s) origin, because the value ends up in the CSP and in `ide.html`. */
+function parseSandboxOrigin(raw: string, sandboxHost: string): string {
+  const url = URL.canParse(raw) ? new URL(raw) : undefined;
+  if (
+    url === undefined ||
+    !/^https?:\/\/[\w.:[\]-]+$/.test(url.origin) ||
+    url.href !== `${url.origin}/`
+  ) {
+    throw new Error(`Invalid OIDE_SANDBOX_ORIGIN: '${raw}'`);
+  }
+  if (url.hostname !== sandboxHost) {
+    throw new Error(
+      `OIDE_SANDBOX_ORIGIN ('${raw}') must use the host from OIDE_SANDBOX_HOST ('${sandboxHost}').`,
+    );
+  }
+  return url.origin;
+}
+
+/** The sandbox usually sits behind the same proxy as the IDE, so it shares scheme and port. */
+function deriveSandboxOrigin(ideOrigin: string, sandboxHost: string): string {
+  const { protocol, port } = URL.canParse(ideOrigin)
+    ? new URL(ideOrigin)
+    : { protocol: "https:", port: "" };
+  const origin = `${protocol}//${sandboxHost}${port === "" ? "" : `:${port}`}`;
+  try {
+    return parseSandboxOrigin(origin, sandboxHost);
+  } catch {
+    throw new Error(
+      `Cannot derive the web preview origin '${origin}' from OIDE_SANDBOX_HOST and OIDE_IDE_ORIGIN. ` +
+        "Write non-ASCII host names in Punycode.",
+    );
+  }
 }
 
 function parseLogLevel(
@@ -215,6 +254,14 @@ export function loadConfigFromEnv(
   const embedOrigin =
     env["OIDE_EMBED_ORIGIN"]?.trim() || `${scheme}://${embedHost}${portSuffix}`;
 
+  const devAuthEnabled = parseBoolean(env["OIDE_DEV_AUTH_ENABLED"], false);
+  const rawSandboxOrigin = env["OIDE_SANDBOX_ORIGIN"]?.trim();
+  const sandboxOrigin = rawSandboxOrigin
+    ? parseSandboxOrigin(rawSandboxOrigin, sandboxHost)
+    : devAuthEnabled
+      ? undefined
+      : deriveSandboxOrigin(ideOrigin, sandboxHost);
+
   const lmsOrigins = parseOriginList(env["OIDE_LMS_ORIGINS"]);
   const embedAncestors = parseOriginList(env["OIDE_EMBED_ANCESTORS"]);
 
@@ -251,7 +298,6 @@ export function loadConfigFromEnv(
     env["OIDE_AGENT_TOKEN_MASTER_KEY"]?.trim() ||
     `${pseudonymSecret}:agent-token-master-v2`;
 
-  const devAuthEnabled = parseBoolean(env["OIDE_DEV_AUTH_ENABLED"], false);
   const sseHeartbeatRaw = env["OIDE_SSE_HEARTBEAT_MS"];
   const sseHeartbeatIntervalMs =
     sseHeartbeatRaw !== undefined && sseHeartbeatRaw.trim().length > 0
@@ -279,6 +325,7 @@ export function loadConfigFromEnv(
     sandboxHost,
     ideOrigin,
     embedOrigin,
+    ...(sandboxOrigin !== undefined ? { sandboxOrigin } : {}),
     lmsOrigins,
     embedAncestors,
     enabledDocks,

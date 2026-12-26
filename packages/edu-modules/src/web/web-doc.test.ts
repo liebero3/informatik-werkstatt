@@ -9,6 +9,7 @@ import {
   hasWebOptOut,
   normalizeWebFilePath,
   parseWebProjectDocument,
+  resolveSandboxUrl,
   serializeWebProjectDocument,
   setWebOptOut,
   validateWebProjectDocument,
@@ -99,6 +100,15 @@ describe("Diffkurs Web Document Model & Zone-4 Sandbox Handshake", () => {
 
     expect(() => buildSandboxIframeUrl("/sandbox.html", "", "https://example.org")).toThrow();
     expect(() => buildSandboxIframeUrl("/sandbox.html", "abc", "javascript:alert(1)")).toThrow();
+  });
+
+  it("takes the sandbox address from the server-provided meta tag, else from the own host", () => {
+    const docWith = (meta: object | null) =>
+      ({ querySelector: () => meta }) as unknown as Pick<Document, "querySelector">;
+    expect(resolveSandboxUrl(docWith({ content: "https://sandbox.example.org" }))).toBe(
+      "https://sandbox.example.org/sandbox.html",
+    );
+    expect(resolveSandboxUrl(docWith(null))).toBe("/sandbox.html");
   });
 
   it("enforces strict event.source, origin, and nonce checks on Zone-4 ready handshake", () => {

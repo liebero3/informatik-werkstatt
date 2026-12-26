@@ -301,18 +301,22 @@ export function buildCspHeader(zone: ZoneId, config: BackendConfig): string {
       break;
     }
     case "sandbox": {
-      if (config.devAuthEnabled) {
-        const devAncestors = Array.from(
-          new Set(
-            ["'self'", config.ideOrigin, config.embedOrigin].filter(
-              (o) => o.length > 0,
-            ),
-          ),
-        );
-        frameAncestors = devAncestors.join(" ");
-      } else {
-        frameAncestors = `${config.ideOrigin} ${config.embedOrigin}`;
-      }
+      // Browsers check every ancestor, so an LMS that embeds the IDE must be listed too. LTI 1.1
+      // launches keep the IDE on a legacy alias host.
+      const ancestors = [
+        ...(config.devAuthEnabled ? ["'self'"] : []),
+        config.ideOrigin,
+        config.embedOrigin,
+        ...(config.devAuthEnabled
+          ? []
+          : config.legacyAliasHosts.map((alias) =>
+              config.ideOrigin.replace(config.ideHost, alias),
+            )),
+        ...config.lmsOrigins,
+      ];
+      frameAncestors = Array.from(
+        new Set(ancestors.filter((o) => o.length > 0)),
+      ).join(" ");
       // Zone 4 runs inside an opaque-origin `<iframe sandbox="allow-scripts">`
       // (no `allow-same-origin`, 0 cookies, 0 API access). It permits student inline
       // scripts, importmaps, the console bridge, and `data:` ES modules while
@@ -337,6 +341,8 @@ export function buildCspHeader(zone: ZoneId, config: BackendConfig): string {
   // Only Zone 1 (IDE) may spawn same-origin module Web Workers.
   // Zone 2 (Control) and Zone 3 (Embed) strictly forbid workers.
   const workerSrc = zone === "ide" ? "'self'" : "'none'";
+  // The IDE frames nothing but the web preview, which has its own origin in production.
+  const frameSrc = zone === "ide" ? (config.sandboxOrigin ?? "'self'") : "'self'";
 
   // Strictly ZERO 'unsafe-eval' and ZERO COOP/COEP.
   return [
@@ -347,6 +353,7 @@ export function buildCspHeader(zone: ZoneId, config: BackendConfig): string {
     "img-src 'self' data: blob:",
     "font-src 'self'",
     "connect-src 'self'",
+    `frame-src ${frameSrc}`,
     "object-src 'none'",
     "base-uri 'self'",
     `frame-ancestors ${frameAncestors}`,
