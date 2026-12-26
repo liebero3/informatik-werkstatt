@@ -42,6 +42,36 @@ export function hasEditableProgram(
   );
 }
 
+/** The closing sign is optional: searching for a missing one again and again takes minutes. */
+const JAVA_TEXT_AND_COMMENTS =
+  /"""(?:\\[\s\S]|[^\\])*?(?:"""|\\?$)|"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?|\/\/.*|\/\*[\s\S]*?(?:\*\/|$)/g;
+
+/** Whether Java source contains `@Test`, with or without its package, outside comments and texts. */
+export function hasJUnitTest(source: string): boolean {
+  return /@\s*(?:[\w$]+\s*\.\s*)*Test\b/.test(source.replace(JAVA_TEXT_AND_COMMENTS, " "));
+}
+
+const MODULES_WITHOUT_CHECK: ReadonlySet<ModuleKind> = new Set(["web", "struktogramm"]);
+
+/**
+ * Whether „Prüfen“ can tell a wrong solution from a right one: the module has automatic checks and
+ * the assignment brings a test. Without one, Java and automata never pass, and the other modules
+ * accept whatever runs. A hidden test counts even if it turns out to be invalid.
+ */
+export function canCheckSolution(
+  kind: ModuleKind,
+  files: readonly AssignmentStarterFile[],
+): boolean {
+  return (
+    !MODULES_WITHOUT_CHECK.has(kind) &&
+    files.some(
+      ({ path, content, mode }) =>
+        mode === "hidden" ||
+        (kind === "java" && isProgramFile(kind, path) && hasJUnitTest(content)),
+    )
+  );
+}
+
 /**
  * Why learners would have nothing to work in, for teachers; `undefined` if they have. Without an
  * editable program they get the default file of the module, unless its name is taken. Hidden tests
