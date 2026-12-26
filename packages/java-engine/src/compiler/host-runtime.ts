@@ -184,7 +184,8 @@ export const HostId = {
   CHAR_TO_LOWER_CASE: 150,
   CHAR_GET_NUMERIC_VALUE: 151,
   MATH_RANDOM: 152,
-  HOST_COUNT: 153,
+  CHAR_TO_STRING: 153,
+  HOST_COUNT: 154,
 } as const;
 
 export type HostIdValue = (typeof HostId)[keyof typeof HostId];
@@ -752,6 +753,7 @@ export function createJavaHostRuntime(
   hostFunctions[HostId.CHAR_TO_UPPER_CASE] = textFunctions.charToUpperCase;
   hostFunctions[HostId.CHAR_TO_LOWER_CASE] = textFunctions.charToLowerCase;
   hostFunctions[HostId.CHAR_GET_NUMERIC_VALUE] = textFunctions.charGetNumericValue;
+  hostFunctions[HostId.CHAR_TO_STRING] = textFunctions.charToString;
   hostFunctions[HostId.MATH_RANDOM] = textFunctions.mathRandom;
 
   hostFunctions[HostId.STR_CONST] = (ctx) => {

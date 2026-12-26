@@ -2391,9 +2391,13 @@ class JavaBytecodeCompiler {
       sym.builtin === "Object.toString" ||
       sym.builtin === "Object.hashCode"
     ) {
-      const recvNode = callee.children()[0]!;
       const recvReg = regs.allocTemp();
-      this.compileExpression(fb, regs, recvNode, recvReg);
+      if (callee.kind === SyntaxKind.IdentifierExpr) {
+        // `toString()` alone means `this.toString()`.
+        fb.emitABC(OpCode.MOV, recvReg, 0, 0);
+      } else {
+        this.compileExpression(fb, regs, callee.children()[0]!, recvReg);
+      }
       if (sym.builtin === "Object.toString" || sym.builtin === "Object.hashCode") {
         const fnId = this.getOrCreateObjectVirtualDispatch(
           sym.builtin === "Object.toString" ? "toString" : "hashCode",
@@ -2725,7 +2729,7 @@ class JavaBytecodeCompiler {
     else if (sym.builtin === "Character.toUpperCase") hid = HostId.CHAR_TO_UPPER_CASE;
     else if (sym.builtin === "Character.toLowerCase") hid = HostId.CHAR_TO_LOWER_CASE;
     else if (sym.builtin === "Character.getNumericValue") hid = HostId.CHAR_GET_NUMERIC_VALUE;
-    else if (sym.builtin === "Character.toString") hid = HostId.TO_STR_CHAR;
+    else if (sym.builtin === "Character.toString") hid = HostId.CHAR_TO_STRING;
     else hid = HostId.DOUBLE_IS_INFINITE;
 
     fb.emitABC(OpCode.CALL_HOST, win, argTemps.length, hid);

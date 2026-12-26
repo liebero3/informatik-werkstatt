@@ -41,6 +41,7 @@ import {
   diagCharInsteadOfString,
   diagRenamedNrwMethod,
   diagUnsupportedJavaMethod,
+  diagStaticMethodOnObject,
   diagUnsupportedJavaOverload,
   diagWrongValueCount,
 } from "./diagnostics.js";
@@ -639,7 +640,7 @@ const CHARACTER_METHODS: Readonly<Record<string, readonly BuiltinMethodSpec[]>> 
   toUpperCase: charMethod("Character.toUpperCase"),
   toLowerCase: charMethod("Character.toLowerCase"),
   getNumericValue: charMethod("Character.getNumericValue", TYPE_INT),
-  toString: [{ builtin: "Character.toString" as const, params: [TYPE_CHAR], returnType: TYPE_STRING }],
+  toString: charMethod("Character.toString", TYPE_STRING),
 };
 
 /** Methods called on the class itself, e.g. `Math.abs(x)`. */
@@ -682,24 +683,70 @@ const VARARGS_METHODS: ReadonlySet<string> = new Set([
   "System.out.format",
 ]);
 
-/** Parameter lists Java accepts for methods the workshop implements only in other variants. */
+/** `String` or `StringBuilder`; only for the parameter lists below, so no own class has this name. */
+const CHAR_SEQUENCE = "java.lang.CharSequence";
+const TYPE_CHAR_SEQUENCE = makeClassType(CHAR_SEQUENCE);
+
+/**
+ * Parameter lists Java accepts for methods the workshop implements only in other variants.
+ * `"X object"` stands for a call on an object where the class itself has a method of that name.
+ * `int[]` stands for `byte[]`, too.
+ */
 const JAVA_ONLY_OVERLOADS: ReadonlyMap<string, readonly (readonly JavaType[])[]> = new Map<string, JavaType[][]>([
-  ["String.indexOf", [[TYPE_INT, TYPE_INT, TYPE_INT], [TYPE_STRING, TYPE_INT, TYPE_INT]]],
-  ["String.startsWith", [[TYPE_STRING, TYPE_INT]]],
-  ["Integer.parseInt", [[TYPE_STRING, TYPE_INT]]],
-  ["Integer.toString", [[TYPE_INT, TYPE_INT]]],
-  ["Integer.valueOf", [[TYPE_STRING], [TYPE_STRING, TYPE_INT]]],
-  ["String.valueOf", [[TYPE_CHAR_ARRAY, TYPE_INT, TYPE_INT]]],
-  // `int[]` stands for `byte[]`, too.
+  ["new Object", [[]]],
   [
     "new String",
     [
       [TYPE_CHAR_ARRAY, TYPE_INT, TYPE_INT],
       [TYPE_INT_ARRAY],
+      [TYPE_INT_ARRAY, TYPE_INT],
       [TYPE_INT_ARRAY, TYPE_STRING],
       [TYPE_INT_ARRAY, TYPE_INT, TYPE_INT],
+      [TYPE_INT_ARRAY, TYPE_INT, TYPE_INT, TYPE_INT],
+      [TYPE_INT_ARRAY, TYPE_INT, TYPE_INT, TYPE_STRING],
     ],
   ],
+  ["String.contains", [[TYPE_CHAR_SEQUENCE]]],
+  ["String.indexOf", [[TYPE_INT, TYPE_INT, TYPE_INT], [TYPE_STRING, TYPE_INT, TYPE_INT]]],
+  ["String.replace", [[TYPE_CHAR_SEQUENCE, TYPE_CHAR_SEQUENCE]]],
+  ["String.startsWith", [[TYPE_STRING, TYPE_INT]]],
+  ["String.valueOf", [[TYPE_CHAR_ARRAY, TYPE_INT, TYPE_INT]]],
+  ["Character.hashCode", [[TYPE_CHAR]]],
+  ["Integer.hashCode", [[TYPE_INT]]],
+  ["Integer.parseInt", [[TYPE_STRING, TYPE_INT], [TYPE_CHAR_SEQUENCE, TYPE_INT, TYPE_INT, TYPE_INT]]],
+  ["Integer.toString", [[TYPE_INT, TYPE_INT]]],
+  ["Integer.valueOf", [[TYPE_STRING], [TYPE_STRING, TYPE_INT]]],
+  ["Long.hashCode", [[TYPE_LONG]]],
+  ["Long.toString", [[TYPE_LONG], [TYPE_LONG, TYPE_INT]]],
+  ["Double.hashCode", [[TYPE_DOUBLE]]],
+  ["Double.toString", [[TYPE_DOUBLE]]],
+  ["Double object.isInfinite", [[]]],
+  ["Double object.isNaN", [[]]],
+  ["new StringBuilder", [[TYPE_INT], [TYPE_CHAR_SEQUENCE]]],
+  [
+    "StringBuilder.append",
+    [
+      [TYPE_CHAR_ARRAY],
+      [TYPE_CHAR_ARRAY, TYPE_INT, TYPE_INT],
+      [TYPE_CHAR_SEQUENCE, TYPE_INT, TYPE_INT],
+    ],
+  ],
+  [
+    "StringBuilder.insert",
+    [
+      [TYPE_INT, TYPE_OBJECT],
+      [TYPE_INT, TYPE_CHAR_ARRAY, TYPE_INT, TYPE_INT],
+      [TYPE_INT, TYPE_CHAR_SEQUENCE, TYPE_INT, TYPE_INT],
+    ],
+  ],
+  ["new ArrayList", [[makeClassType("ArrayList")]]],
+  ["new HashMap", [[TYPE_INT], [TYPE_INT, TYPE_DOUBLE], [makeClassType("HashMap")]]],
+  ["HashMap.remove", [[TYPE_OBJECT, TYPE_OBJECT]]],
+  ["new Scanner", [[makeClassType("InputStream"), TYPE_STRING]]],
+  ["Scanner.hasNext", [[TYPE_STRING]]],
+  ["Scanner.hasNextInt", [[TYPE_INT]]],
+  ["Scanner.next", [[TYPE_STRING]]],
+  ["Scanner.nextInt", [[TYPE_INT]]],
 ]);
 
 /** The implemented Java methods per receiver, for tests that compare them with other tables. */
@@ -745,14 +792,6 @@ export function listImplementedJavaMethods(): readonly ImplementedJavaMethod[] {
     ),
     ...Array.from(VARARGS_METHODS, (name) => anyValues(name, 1, Infinity)),
   ];
-}
-
-/** Whether the workshop implements `className.methodName` for at least some arguments. */
-function isImplementedBuiltin(className: string, methodName: string): boolean {
-  const fullName = `${className}.${methodName}`;
-  if (isValueMethod(fullName) || VARARGS_METHODS.has(fullName)) return true;
-  const table = className === "String" ? STRING_METHODS : STATIC_METHOD_TABLES[className];
-  return table !== undefined && findBuiltinSpecs(table, methodName) !== undefined;
 }
 
 const OIDE_TURTLE_METHODS: Readonly<Record<string, readonly BuiltinMethodSpec[]>> = {
@@ -866,10 +905,30 @@ const BUILTIN_CLASS_NAMES = new Set<string>([
 // Analyzer Implementation
 // ---------------------------------------------------------------------------
 
+function isTypeDeclarationKind(kind: SyntaxKind): boolean {
+  return (
+    kind === SyntaxKind.ClassDecl ||
+    kind === SyntaxKind.InterfaceDecl ||
+    kind === SyntaxKind.RecordDecl ||
+    kind === SyntaxKind.EnumDecl
+  );
+}
+
+function findDeclaredTypeName(node: SyntaxNode): SyntaxToken | null {
+  const idents = node.tokens().filter((t) => t.kind === TokenKind.Identifier);
+  // `record` is an ordinary identifier for the lexer.
+  const isRecordWord =
+    node.kind === SyntaxKind.RecordDecl && idents.length >= 2 && idents[0]!.text === "record";
+  return idents[isRecordWord ? 1 : 0] ?? null;
+}
+
 class SemanticAnalyzer {
   private readonly files: ParsedFileUnit[] = [];
   private readonly lineIndices = new Map<FileUri, LineIndex>();
   private readonly classes = new Map<string, ClassSymbol>();
+  /** Names of the classes in all files, known before any type name is resolved. */
+  private readonly ownClassNames = new Set<string>();
+  private readonly libraryClassNames = new Set<string>();
   private readonly exprTypes = new Map<string, JavaType>();
   private readonly resolvedSymbols = new Map<string, ResolvedSymbol>();
   private readonly exprFlow = new Map<string, { readonly whenTrue: readonly LocalVarSymbol[]; readonly whenFalse: readonly LocalVarSymbol[] }>();
@@ -907,6 +966,10 @@ class SemanticAnalyzer {
 
   analyze(): SemanticModel {
     // Phase 1: Declaration Index & Inheritance Validation
+    for (const { uri, parseResult } of this.files) {
+      const isLibrary = uri.startsWith("stdlib:");
+      this.collectClassNames(parseResult.root, isLibrary ? this.libraryClassNames : this.ownClassNames);
+    }
     for (const unit of this.files) {
       this.indexCompilationUnit(unit);
     }
@@ -937,6 +1000,15 @@ class SemanticAnalyzer {
   // -------------------------------------------------------------------------
   // Phase 1: Workspace Declaration Index
   // -------------------------------------------------------------------------
+
+  private collectClassNames(node: SyntaxNode, names: Set<string>): void {
+    for (const child of node.children()) {
+      if (child.kind === SyntaxKind.Block) continue;
+      const nameTok = isTypeDeclarationKind(child.kind) ? findDeclaredTypeName(child) : null;
+      if (nameTok !== null) names.add(nameTok.text);
+      this.collectClassNames(child, names);
+    }
+  }
 
   private indexCompilationUnit(unit: ParsedFileUnit): void {
     const uri = unit.uri;
@@ -1019,7 +1091,11 @@ class SemanticAnalyzer {
     }
   }
 
-  private extractTypeParameters(node: SyntaxNode): TypeParamSymbol[] {
+  private extractTypeParameters(
+    node: SyntaxNode,
+    uri: FileUri,
+    lineIndex: LineIndex,
+  ): TypeParamSymbol[] {
     const tpList = findDirectChild(node, SyntaxKind.TypeParameterList);
     if (!tpList) return [];
     const result: TypeParamSymbol[] = [];
@@ -1032,6 +1108,8 @@ class SemanticAnalyzer {
       if (boundRef) {
         const extracted = this.extractTypeReferenceName(boundRef);
         if (extracted.length > 0) boundName = extracted;
+        // Reports a Java class the workshop lacks.
+        this.resolveTypeNode(boundRef, uri, lineIndex, false);
       }
       result.push({ name: nameTok.text, boundName });
     }
@@ -1055,7 +1133,7 @@ class SemanticAnalyzer {
       return;
     }
 
-    const typeParams = this.extractTypeParameters(node);
+    const typeParams = this.extractTypeParameters(node, uri, lineIndex);
     const savedTypeParams = new Map(this.activeTypeParams);
     for (const tp of typeParams) {
       this.activeTypeParams.set(tp.name, tp.boundName);
@@ -1084,10 +1162,8 @@ class SemanticAnalyzer {
       } else if (el instanceof SyntaxNode && el.kind === SyntaxKind.TypeReference) {
         const refName = this.extractTypeReferenceName(el);
         if (refName.length > 0) {
-          const resolvedRef = this.resolveTypeNode(el, uri, lineIndex, false);
-          if (resolvedRef.kind === "class" && resolvedRef.typeArgs !== undefined && resolvedRef.typeArgs.length > 0) {
-            superTypeArgs.set(refName, resolvedRef.typeArgs);
-          }
+          const typeArgs = this.resolveTypeArguments(el, uri, lineIndex, false);
+          if (typeArgs !== undefined) superTypeArgs.set(refName, typeArgs);
           if (clause === "extends") {
             if (isInterface) {
               interfaceNames.push(refName);
@@ -1152,9 +1228,7 @@ class SemanticAnalyzer {
     uri: FileUri,
     lineIndex: LineIndex,
   ): void {
-    const idents = node.tokens().filter((t) => t.kind === TokenKind.Identifier);
-    const nameTok =
-      idents.length >= 2 && idents[0]!.text === "record" ? idents[1]! : (idents[0] ?? null);
+    const nameTok = findDeclaredTypeName(node);
     if (nameTok === null) return;
     const recordName = nameTok.text;
 
@@ -1165,7 +1239,7 @@ class SemanticAnalyzer {
       return;
     }
 
-    const typeParams = this.extractTypeParameters(node);
+    const typeParams = this.extractTypeParameters(node, uri, lineIndex);
     const savedTypeParams = new Map(this.activeTypeParams);
     for (const tp of typeParams) {
       this.activeTypeParams.set(tp.name, tp.boundName);
@@ -1185,10 +1259,8 @@ class SemanticAnalyzer {
       } else if (inImplements && el.kind === SyntaxKind.TypeReference) {
         const refName = this.extractTypeReferenceName(el);
         if (refName.length > 0) {
-          const resolvedRef = this.resolveTypeNode(el, uri, lineIndex, false);
-          if (resolvedRef.kind === "class" && resolvedRef.typeArgs !== undefined && resolvedRef.typeArgs.length > 0) {
-            superTypeArgs.set(refName, resolvedRef.typeArgs);
-          }
+          const typeArgs = this.resolveTypeArguments(el, uri, lineIndex, false);
+          if (typeArgs !== undefined) superTypeArgs.set(refName, typeArgs);
           interfaceNames.push(refName);
         }
       }
@@ -1393,10 +1465,8 @@ class SemanticAnalyzer {
       } else if (inImplements && el.kind === SyntaxKind.TypeReference) {
         const refName = this.extractTypeReferenceName(el);
         if (refName.length > 0) {
-          const resolvedRef = this.resolveTypeNode(el, uri, lineIndex, false);
-          if (resolvedRef.kind === "class" && resolvedRef.typeArgs !== undefined && resolvedRef.typeArgs.length > 0) {
-            superTypeArgs.set(refName, resolvedRef.typeArgs);
-          }
+          const typeArgs = this.resolveTypeArguments(el, uri, lineIndex, false);
+          if (typeArgs !== undefined) superTypeArgs.set(refName, typeArgs);
           interfaceNames.push(refName);
         }
       }
@@ -1887,10 +1957,31 @@ class SemanticAnalyzer {
     const name = parts.join(".");
     const simpleName = simpleNameOfJavaClass(name);
     // The learner's own class of the same name is a different one.
-    const own = this.classes.get(simpleName);
-    return own === undefined || own.uri.startsWith("stdlib:") ? simpleName : name;
+    return this.ownClassNames.has(simpleName) ? name : simpleName;
   }
 
+  /** The types between `<` and `>`; `undefined` if there are none. */
+  private resolveTypeArguments(
+    node: SyntaxNode,
+    uri: FileUri,
+    lineIndex: LineIndex,
+    validateClassExists: boolean,
+  ): JavaType[] | undefined {
+    const args: JavaType[] = [];
+    for (const child of findDirectChild(node, SyntaxKind.TypeArgumentList)?.children() ?? []) {
+      if (isTypeNodeKind(child.kind)) {
+        args.push(this.resolveTypeNode(child, uri, lineIndex, validateClassExists));
+      } else if (child.kind === SyntaxKind.WildcardType) {
+        args.push(TYPE_OBJECT);
+      }
+    }
+    return args.length > 0 ? args : undefined;
+  }
+
+  /**
+   * Java classes the workshop lacks are always reported, other unknown names only with
+   * `validateClassExists`.
+   */
   private resolveTypeNode(
     node: SyntaxNode,
     uri: FileUri,
@@ -1940,26 +2031,12 @@ class SemanticAnalyzer {
         return makeClassType(activeBound, undefined, name);
       }
 
-      // Resolve optional generic type arguments `<T1, T2>`
-      const typeArgList = findDirectChild(node, SyntaxKind.TypeArgumentList);
-      let resolvedTypeArgs: JavaType[] | undefined;
-      if (typeArgList !== null) {
-        const args: JavaType[] = [];
-        for (const argChild of typeArgList.children()) {
-          if (isTypeNodeKind(argChild.kind)) {
-            args.push(this.resolveTypeNode(argChild, uri, lineIndex, validateClassExists));
-          } else if (argChild.kind === SyntaxKind.WildcardType) {
-            args.push(TYPE_OBJECT);
-          }
-        }
-        if (args.length > 0) {
-          resolvedTypeArgs = args;
-        }
-      }
-
+      const typeArgs = this.resolveTypeArguments(node, uri, lineIndex, validateClassExists);
+      const isJavaClass = isJavaApiClass(name);
       if (
-        validateClassExists &&
-        !this.classes.has(name) &&
+        (validateClassExists || isJavaClass) &&
+        !this.ownClassNames.has(name) &&
+        !this.libraryClassNames.has(name) &&
         !BUILTIN_CLASS_NAMES.has(name) &&
         name !== "Exception" &&
         name !== "RuntimeException" &&
@@ -1969,13 +2046,13 @@ class SemanticAnalyzer {
         name !== "ArrayIndexOutOfBoundsException"
       ) {
         this.diagnostics.push(
-          isJavaApiClass(simpleNameOfJavaClass(name))
+          isJavaClass
             ? diagUnsupportedJavaClass(uri, node.span, lineIndex, name, primitiveTypeForWrapper(name), node.id)
             : diagUnresolvedSymbol(uri, node.span, lineIndex, "Typ", name, node.id),
         );
         return TYPE_ERROR;
       }
-      return makeClassType(name, resolvedTypeArgs);
+      return makeClassType(name, typeArgs);
     }
 
     return TYPE_ERROR;
@@ -2922,7 +2999,8 @@ class SemanticAnalyzer {
     if (targetSym?.kind === "builtin_class") {
       if (targetSym.className === "System" && memberName === "out") {
         this.setResolvedSymbol(node.id, { kind: "system_out" });
-        return makeClassType("PrintStream");
+        // The learner's own `PrintStream` is a different class.
+        return makeClassType(this.ownClassNames.has("PrintStream") ? "java.io.PrintStream" : "PrintStream");
       }
       if (targetSym.className === "System" && memberName === "in") {
         this.setResolvedSymbol(node.id, { kind: "system_in" });
@@ -3045,6 +3123,9 @@ class SemanticAnalyzer {
       }
       const cls = this.classes.get(targetClassName);
       if (!cls) return TYPE_VOID;
+      if (this.reportJavaOnlyOverload(node, `new ${targetClassName}`, cls.constructors, argTypes, callee.span)) {
+        return TYPE_VOID;
+      }
       const resolvedCtor = this.resolveOverload(
         cls.constructors,
         argTypes,
@@ -3070,6 +3151,10 @@ class SemanticAnalyzer {
       if (this.currentClass !== null) {
         const candidates = this.collectMethods(this.currentClass.name, methodName);
         if (candidates.length > 0) {
+          const libraryName = `${candidates[0]!.className}.${methodName}`;
+          if (this.reportJavaOnlyOverload(node, libraryName, candidates, argTypes, nameTok.span)) {
+            return TYPE_ERROR;
+          }
           const resolved = this.resolveOverload(
             candidates,
             argTypes,
@@ -3125,10 +3210,7 @@ class SemanticAnalyzer {
         }
       }
 
-      this.diagnostics.push(
-        diagUnresolvedSymbol(this.currentUri, nameTok.span, this.currentLineIndex, "Methode", methodName, node.id),
-      );
-      return TYPE_ERROR;
+      return this.checkInheritedJavaCall(node, methodName, argTypes, nameTok.span);
     }
 
     // 3. Qualified call: `recv.method(args)`
@@ -3154,23 +3236,8 @@ class SemanticAnalyzer {
 
       // Built-in static classes: `IO`, `Math`, `Integer`, `Double`, `String`
       if (recvSym?.kind === "builtin_class") {
-        const fullName = `${recvSym.className}.${methodName}`;
-        if (isValueMethod(fullName)) {
-          return this.checkValueCall(node, fullName, argNodes, argTypes, memberTok.span);
-        }
-
-        const staticTable = STATIC_METHOD_TABLES[recvSym.className];
-        const staticSpecs = staticTable && findBuiltinSpecs(staticTable, methodName);
-        if (staticSpecs) {
-          return this.checkBuiltinOverloads(node, fullName, staticSpecs, argTypes, memberTok.span);
-        }
-
-        if (recvSym.className === "String" && methodName === "join") {
-          return this.checkJoinCall(node, argTypes, memberTok.span);
-        }
-        if (recvSym.className === "String" && methodName === "format") {
-          return this.checkFormatCall(node, "String.format", TYPE_STRING, argNodes, argTypes, memberTok.span);
-        }
+        const returnType = this.checkStaticBuiltinCall(node, recvSym.className, methodName, argNodes, argTypes, memberTok.span);
+        if (returnType !== null) return returnType;
         if (recvSym.className === "OideInternal") {
           if (methodName === "failAssertion" && argTypes.length === 1 && isAssignable(TYPE_STRING, argTypes[0]!, (a, b) => this.isSubtype(a, b))) {
             this.setResolvedSymbol(node.id, { kind: "builtin_call", builtin: "OideInternal.failAssertion", argTypes: [TYPE_STRING], returnType: TYPE_VOID });
@@ -3311,6 +3378,14 @@ class SemanticAnalyzer {
       if (recvType.kind === "class") {
         const candidates = this.collectMethods(recvType.name, methodName);
         if (candidates.length > 0) {
+          if (recvSym?.kind === "class_ref" && !candidates.some((m) => m.isStatic)) {
+            this.reportMissingStaticMethod(node, `${recvType.name}.${methodName}`, memberTok.span);
+            return TYPE_ERROR;
+          }
+          const name = `${candidates[0]!.className}.${methodName}`;
+          if (this.reportJavaOnlyOverload(node, name, candidates, argTypes, memberTok.span)) {
+            return TYPE_ERROR;
+          }
           const resolved = this.resolveOverload(
             candidates,
             argTypes,
@@ -3344,23 +3419,100 @@ class SemanticAnalyzer {
         }
 
         const specs = findBuiltinSpecs(OBJECT_METHODS, methodName);
-        if (specs && recvSym?.kind !== "builtin_class") {
-          const name = `${typeToString(recvType)}.${methodName}`;
-          if (recvSym?.kind === "class_ref") {
-            this.diagnostics.push(
-              diagUnresolvedSymbol(this.currentUri, memberTok.span, this.currentLineIndex, "Statische Methode", name, node.id),
-            );
+        if (specs && recvSym?.kind !== "builtin_class" && recvSym?.kind !== "class_ref") {
+          // `zahl.toString(5)` means the method of the class `Integer`.
+          const isStaticVariant = findBuiltinSpecs(STATIC_METHOD_TABLES[recvType.name] ?? {}, methodName)?.some(
+            (spec) => isParamsApplicable(spec.params, argTypes, (a, b) => this.isSubtype(a, b)),
+          );
+          if (
+            isStaticVariant &&
+            this.reportStaticCallOnObject(node, recvType.name, methodName, argNodes, argTypes, memberTok.span)
+          ) {
             return TYPE_ERROR;
           }
+          const name = `${typeToString(recvType)}.${methodName}`;
           return this.checkBuiltinOverloads(node, name, specs, argTypes, memberTok.span);
         }
       }
 
-      this.reportUnknownMethod(node, recvType, recvSym, methodName, memberTok.span);
+      this.reportUnknownMethod(node, recvType, recvSym, methodName, argNodes, argTypes, memberTok.span);
       return TYPE_ERROR;
     }
 
     return TYPE_ERROR;
+  }
+
+  /** `toString()` or `getClass()` without a receiver: methods every class inherits in Java. */
+  private checkInheritedJavaCall(
+    node: SyntaxNode,
+    methodName: string,
+    argTypes: readonly JavaType[],
+    span: TextSpan,
+  ): JavaType {
+    const thisType = makeClassType(this.currentClass?.name ?? "Object");
+    const isInherited = this.findJavaClassWithMethod(thisType, methodName, "ofObjects") !== null;
+    const isStaticInJava = this.findJavaClassWithMethod(thisType, methodName, "ofClass") !== null;
+    const specs = findBuiltinSpecs(OBJECT_METHODS, methodName);
+    if (specs && !this.currentIsStatic) {
+      return this.checkBuiltinOverloads(node, methodName, specs, argTypes, span);
+    }
+    this.diagnostics.push(
+      isStaticInJava || (isInherited && !this.currentIsStatic)
+        ? diagUnsupportedJavaMethod(this.currentUri, span, this.currentLineIndex, methodName, node.id)
+        : diagUnresolvedSymbol(
+            this.currentUri,
+            span,
+            this.currentLineIndex,
+            isInherited ? "Instanzmethode in static-Kontext" : "Methode",
+            methodName,
+            node.id,
+          ),
+    );
+    return TYPE_ERROR;
+  }
+
+  /** A static method of a built-in class; `null` if the workshop has none of that name. */
+  private checkStaticBuiltinCall(
+    node: SyntaxNode,
+    className: string,
+    methodName: string,
+    argNodes: readonly SyntaxNode[],
+    argTypes: readonly JavaType[],
+    span: TextSpan,
+  ): JavaType | null {
+    const fullName = `${className}.${methodName}`;
+    if (isValueMethod(fullName)) return this.checkValueCall(node, fullName, argNodes, argTypes, span);
+    if (fullName === "String.join") return this.checkJoinCall(node, argTypes, span);
+    if (fullName === "String.format") {
+      return this.checkFormatCall(node, fullName, TYPE_STRING, argNodes, argTypes, span);
+    }
+    const specs = findBuiltinSpecs(STATIC_METHOD_TABLES[className] ?? {}, methodName);
+    return specs ? this.checkBuiltinOverloads(node, fullName, specs, argTypes, span) : null;
+  }
+
+  /**
+   * Java allows `zahl.parseInt("5")`, the workshop only `Integer.parseInt("5")`. Reports the
+   * call, or its arguments if they fit neither way. Returns `false` if there is no such method.
+   */
+  private reportStaticCallOnObject(
+    node: SyntaxNode,
+    className: string,
+    methodName: string,
+    argNodes: readonly SyntaxNode[],
+    argTypes: readonly JavaType[],
+    span: TextSpan,
+  ): boolean {
+    if (this.ownClassNames.has(className)) return false;
+    const reported = this.diagnostics.length;
+    if (this.checkStaticBuiltinCall(node, className, methodName, argNodes, argTypes, span) === null) {
+      return false;
+    }
+    if (this.diagnostics.length === reported && !argTypes.some(isErrorType)) {
+      this.diagnostics.push(
+        diagStaticMethodOnObject(this.currentUri, span, this.currentLineIndex, className, methodName, node.id),
+      );
+    }
+    return true;
   }
 
   /** `println(x)`, `String.valueOf(x)` and the like: one value of any type except `void`. */
@@ -3416,10 +3568,44 @@ class SemanticAnalyzer {
   }
 
   private isJavaOnlyOverload(name: string, argTypes: readonly JavaType[]): boolean {
-    const overloads = JAVA_ONLY_OVERLOADS.get(name) ?? [];
-    return overloads.some((params) =>
-      isParamsApplicable(params, argTypes, (a, b) => this.isSubtype(a, b)),
+    const isSubtype = (a: string, b: string): boolean =>
+      b === CHAR_SEQUENCE
+        ? a === "String" || (a === "StringBuilder" && this.isLibraryClass(a))
+        : this.isSubtype(a, b);
+    return (JAVA_ONLY_OVERLOADS.get(name) ?? []).some(
+      (params) =>
+        params.length === argTypes.length &&
+        params.every((param, i) => {
+          const argType = argTypes[i]!;
+          // Java turns every simple value into an object, the workshop only `int`.
+          if (typesEqual(param, TYPE_OBJECT)) return !isVoidType(argType);
+          return isAssignable(param, argType, isSubtype);
+        }),
     );
+  }
+
+  /**
+   * Reports a call to a library class written in Java that only the JDK has a variant for.
+   * `candidates` are the workshop's variants.
+   */
+  private reportJavaOnlyOverload(
+    node: SyntaxNode,
+    name: string,
+    candidates: readonly (MethodSymbol | ConstructorSymbol)[],
+    argTypes: readonly JavaType[],
+    span: TextSpan,
+  ): boolean {
+    if (candidates.some(({ uri }) => !uri.startsWith("stdlib:"))) return false;
+    // `append(Object)` would take a `char[]`, too, but print it differently.
+    const isExact = JAVA_ONLY_OVERLOADS.get(name)?.some(
+      (params) => params.length === argTypes.length && params.every((param, i) => typesEqual(param, argTypes[i]!)),
+    );
+    const isImplemented = candidates.some(({ params }) =>
+      isParamsApplicable(params.map((p) => p.type), argTypes, (a, b) => this.isSubtype(a, b)),
+    );
+    if (!isExact && (isImplemented || !this.isJavaOnlyOverload(name, argTypes))) return false;
+    this.reportUnsupportedOverload(node, name, argTypes, span);
+    return true;
   }
 
   /** Resolves a call to one of the workshop's built-in Java methods and records the result. */
@@ -3462,6 +3648,8 @@ class SemanticAnalyzer {
     argTypes: readonly JavaType[],
     span: TextSpan,
   ): void {
+    // An argument of unknown type has its own message.
+    if (argTypes.some(isErrorType)) return;
     this.diagnostics.push(
       diagUnsupportedJavaOverload(
         this.currentUri,
@@ -3508,11 +3696,14 @@ class SemanticAnalyzer {
     if (delimiter !== undefined && this.isStringArgument(delimiter) && only?.kind === "null") {
       return this.reportAmbiguousNull(node, "String.join", argTypes, span);
     }
-    if (
-      delimiter === undefined ||
-      !this.isStringArgument(delimiter) ||
-      !(areStrings || isStringArray || (only !== null && this.isStringList(only)))
-    ) {
+    const isList = isStringArray || (only !== null && this.isStringList(only));
+    if (delimiter === undefined || !this.isStringArgument(delimiter) || !(areStrings || isList)) {
+      const isText = (type: JavaType): boolean =>
+        this.isStringArgument(type) || this.isStringBuilder(type);
+      if (delimiter !== undefined && isText(delimiter) && (elements.every(isText) || isList)) {
+        this.reportUnsupportedOverload(node, "String.join", argTypes, span);
+        return TYPE_ERROR;
+      }
       return this.reportArgumentMismatch(node, "(String, String...)", argTypes, span);
     }
     this.setResolvedSymbol(node.id, {
@@ -3528,14 +3719,20 @@ class SemanticAnalyzer {
     return isStringType(type) || type.kind === "null" || isErrorType(type);
   }
 
+  /** Whether `name` means the workshop's class and not one the learner wrote. */
+  private isLibraryClass(name: string): boolean {
+    return this.classes.get(name)?.uri.startsWith("stdlib:") ?? false;
+  }
+
+  private isStringBuilder(type: JavaType): boolean {
+    return type.kind === "class" && type.name === "StringBuilder" && this.isLibraryClass(type.name);
+  }
+
   /** The workshop's own `ArrayList`, holding strings. */
   private isStringList(type: JavaType): boolean {
     if (type.kind !== "class" || type.name !== "ArrayList") return false;
     const elementType = type.typeArgs?.[0];
-    return (
-      (this.classes.get("ArrayList")?.uri.startsWith("stdlib:") ?? false) &&
-      (elementType === undefined || isStringType(elementType))
-    );
+    return this.isLibraryClass(type.name) && (elementType === undefined || isStringType(elementType));
   }
 
   private reportArgumentMismatch(
@@ -3591,53 +3788,102 @@ class SemanticAnalyzer {
     return true;
   }
 
-  /** Tells a method Java has but the workshop lacks from one that does not exist at all. */
+  private reportMissingStaticMethod(node: SyntaxNode, name: string, span: TextSpan): void {
+    this.diagnostics.push(
+      diagUnresolvedSymbol(this.currentUri, span, this.currentLineIndex, "Statische Methode", name, node.id),
+    );
+  }
+
+  /**
+   * Tells a method Java has but the workshop lacks from one that does not exist at all, and
+   * a method of objects from one of the class.
+   */
   private reportUnknownMethod(
     node: SyntaxNode,
     recvType: JavaType,
     recvSym: ResolvedSymbol | undefined,
     methodName: string,
+    argNodes: readonly SyntaxNode[],
+    argTypes: readonly JavaType[],
     span: TextSpan,
   ): void {
     const typeName = typeToString(recvType);
-    const javaClass =
-      recvType.kind === "class" && !isImplementedBuiltin(typeName, methodName)
-        ? this.findJavaClassWithMethod(typeName, methodName)
-        : null;
-    if (javaClass === null) {
-      this.diagnostics.push(
-        diagUnresolvedSymbol(
-          this.currentUri,
-          span,
-          this.currentLineIndex,
-          "Methode",
-          `${typeName}.${methodName}`,
-          node.id,
-        ),
-      );
+    const name = `${recvSym?.kind === "system_out" ? "System.out" : typeName}.${methodName}`;
+    const isOnClass = recvSym?.kind === "builtin_class" || recvSym?.kind === "class_ref";
+    const objectMethodOf = this.findJavaClassWithMethod(recvType, methodName, "ofObjects");
+    const isStaticInJava = this.findJavaClassWithMethod(recvType, methodName, "ofClass") !== null;
+    const overloadName = isOnClass ? name : `${typeName} object.${methodName}`;
+    if (
+      !this.ownClassNames.has(typeName) &&
+      (!isOnClass || isStaticInJava) &&
+      this.isJavaOnlyOverload(overloadName, argTypes)
+    ) {
+      this.reportUnsupportedOverload(node, name, argTypes, span);
       return;
     }
-    const nrwName = nrwNameForJavaMethod(javaClass, methodName);
-    const displayName = `${recvSym?.kind === "system_out" ? "System.out" : typeName}.${methodName}`;
+    if (isOnClass) {
+      if (isStaticInJava) {
+        const objectSpecs = findBuiltinSpecs(OBJECT_METHODS, methodName);
+        if (objectSpecs?.some((spec) => spec.params.length === argTypes.length)) {
+          this.reportMissingStaticMethod(node, name, span);
+          return;
+        }
+        if (JAVA_ONLY_OVERLOADS.has(name)) {
+          this.reportArgumentMismatch(node, `passende Argumente für ${name}`, argTypes, span);
+          return;
+        }
+        this.diagnostics.push(
+          diagUnsupportedJavaMethod(this.currentUri, span, this.currentLineIndex, name, node.id),
+        );
+        return;
+      }
+      if (objectMethodOf !== null) {
+        this.reportMissingStaticMethod(node, name, span);
+        return;
+      }
+    } else {
+      if (this.reportStaticCallOnObject(node, typeName, methodName, argNodes, argTypes, span)) return;
+      const nrwName = objectMethodOf === null ? null : nrwNameForJavaMethod(objectMethodOf, methodName);
+      if (nrwName !== null) {
+        this.diagnostics.push(
+          diagRenamedNrwMethod(this.currentUri, span, this.currentLineIndex, objectMethodOf!, methodName, nrwName, node.id),
+        );
+        return;
+      }
+      if (objectMethodOf !== null || isStaticInJava) {
+        this.diagnostics.push(
+          diagUnsupportedJavaMethod(this.currentUri, span, this.currentLineIndex, name, node.id),
+        );
+        return;
+      }
+    }
     this.diagnostics.push(
-      nrwName !== null
-        ? diagRenamedNrwMethod(this.currentUri, span, this.currentLineIndex, javaClass, methodName, nrwName, node.id)
-        : diagUnsupportedJavaMethod(this.currentUri, span, this.currentLineIndex, displayName, node.id),
+      diagUnresolvedSymbol(this.currentUri, span, this.currentLineIndex, "Methode", name, node.id),
     );
   }
 
-  /** Looks through the superclasses, but only at library classes, not at the learner's own. */
-  private findJavaClassWithMethod(className: string, methodName: string): string | null {
+  /**
+   * The Java class that has `methodName`: the type itself or a superclass, but only library
+   * classes, not the learner's own.
+   */
+  private findJavaClassWithMethod(
+    type: JavaType,
+    methodName: string,
+    kind: "ofObjects" | "ofClass",
+  ): string | null {
+    if (type.kind !== "class" && type.kind !== "array") return null;
+    if (type.kind === "array" && kind === "ofObjects" && methodName === "clone") return "Object";
     const visited = new Set<string>();
-    let current: string | null = className;
+    let current: string | null = type.kind === "class" ? type.name : null;
     while (current !== null && !visited.has(current)) {
       visited.add(current);
       const cls = this.classes.get(current);
       const isLibraryClass = cls === undefined || cls.uri.startsWith("stdlib:");
-      if (isLibraryClass && isJavaApiMethod(current, methodName)) return current;
+      if (isLibraryClass && isJavaApiMethod(current, methodName, kind)) return current;
+      if (cls?.isEnum && isJavaApiMethod("Enum", methodName, kind)) return "Enum";
       current = cls?.superClassName ?? null;
     }
-    return isJavaApiMethod("Object", methodName) ? "Object" : null;
+    return isJavaApiMethod("Object", methodName, kind) ? "Object" : null;
   }
 
   private substituteReceiverTypeArgs(recvType: JavaType, memberType: JavaType): JavaType {
@@ -3773,7 +4019,7 @@ class SemanticAnalyzer {
       const isSupported =
         textType === undefined ||
         (furtherTypes.length === 0 &&
-          (this.isStringArgument(textType) || isCharArrayType(textType) || typeToString(textType) === "StringBuilder"));
+          (this.isStringArgument(textType) || isCharArrayType(textType) || this.isStringBuilder(textType)));
       if (furtherTypes.length === 0 && textType?.kind === "null") {
         return this.reportAmbiguousNull(node, "new String", argTypes, typeNode.span);
       }
@@ -3788,9 +4034,18 @@ class SemanticAnalyzer {
     }
 
     const cls = this.classes.get(className);
+    if (
+      (cls !== undefined || className === "Object") &&
+      this.reportJavaOnlyOverload(node, `new ${className}`, cls?.constructors ?? [], argTypes, typeNode.span)
+    ) {
+      return TYPE_ERROR;
+    }
+    if (className === "Object" && !cls) {
+      return this.reportArgumentMismatch(node, "()", argTypes, typeNode.span);
+    }
     if (!cls) {
       this.diagnostics.push(
-        isJavaApiClass(simpleNameOfJavaClass(className))
+        isJavaApiClass(className)
           ? diagUnsupportedJavaClass(this.currentUri, typeNode.span, this.currentLineIndex, className, null, node.id)
           : diagUnresolvedSymbol(this.currentUri, typeNode.span, this.currentLineIndex, "Klasse", className, node.id),
       );
@@ -3808,8 +4063,10 @@ class SemanticAnalyzer {
     if (ctor) {
       this.setResolvedSymbol(node.id, { kind: "constructor", symbol: ctor });
     }
-    const resolvedType = this.resolveTypeNode(typeNode, this.currentUri, this.currentLineIndex, false);
-    return resolvedType.kind === "class" ? resolvedType : makeClassType(className);
+    return makeClassType(
+      className,
+      this.resolveTypeArguments(typeNode, this.currentUri, this.currentLineIndex, false),
+    );
   }
 
   private checkArrayCreationExpr(node: SyntaxNode, scope: LexicalScope): JavaType {

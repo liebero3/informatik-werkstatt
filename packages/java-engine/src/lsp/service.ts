@@ -264,7 +264,7 @@ const SYMBOL_DOCS_DE: Readonly<Record<string, string>> = {
   "Character.toUpperCase": "Liefert den passenden Großbuchstaben, andere Zeichen unverändert.",
   "Character.toLowerCase": "Liefert den passenden Kleinbuchstaben, andere Zeichen unverändert.",
   "Character.getNumericValue": "Liefert den Zahlenwert einer Ziffer (`'7'` wird 7), für a bis z die Werte 10 bis 35, sonst -1.",
-  "Character.toString": "Wandelt das Zeichen in einen String um.",
+  "Character.toString": "Wandelt das Zeichen in einen String um. Geht auch mit der Nummer eines Zeichens.",
   "System.out.println": "Gibt einen Wert auf der Konsole aus und beginnt eine neue Zeile.",
   "System.out.print": "Gibt einen Wert auf der Konsole ohne Zeilenumbruch aus.",
   "IO.println": "Kompakte Konsolenausgabe mit Zeilenumbruch (JEP 512 / EF-Starter).",
@@ -319,6 +319,7 @@ const STRING_MEMBERS: readonly BuiltinMemberSpec[] = [
   { name: "repeat", kind: "method", returnType: "String", params: [{ name: "count", type: "int" }], docKey: "String.repeat" },
   { name: "isBlank", kind: "method", returnType: "boolean", params: [], docKey: "String.isBlank" },
   { name: "toString", kind: "method", returnType: "String", params: [] },
+  { name: "hashCode", kind: "method", returnType: "int", params: [] },
 ];
 
 const STATIC_STRING_MEMBERS: readonly BuiltinMemberSpec[] = [

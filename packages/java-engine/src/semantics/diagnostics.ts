@@ -233,6 +233,24 @@ export function diagUnsupportedJavaOverload(
   );
 }
 
+export function diagStaticMethodOnObject(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  className: string,
+  methodName: string,
+  nodeId?: number,
+): Diagnostic {
+  return diagUnsupportedJavaApi(
+    uri,
+    span,
+    lineIndex,
+    `Rufe '${methodName}' hier über die Klasse auf: ${className}.${methodName}(...)`,
+    `'${methodName}' ist eine Methode der Klasse '${className}'. Java erlaubt den Aufruf auch über ein Objekt, die Werkstatt nur über den Klassennamen.`,
+    nodeId,
+  );
+}
+
 /** `primitive`: simple type to use instead when `name` is a wrapper class. */
 export function diagUnsupportedJavaClass(
   uri: FileUri,
