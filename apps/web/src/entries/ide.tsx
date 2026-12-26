@@ -5076,6 +5076,9 @@ function IdeApp() {
     [isExamMode, practiceInspectorTab, taskInspectorTab],
   );
 
+  // Selection, insertion mark and undo steps belong to one file and must not follow into another.
+  const programKey = `${activeWorkspace?.id ?? "free"}:${activeFile?.id ?? activeFilePath}`;
+
   const activeModule: WorkbenchModule = useMemo(() => {
     const title = activeWorkspace?.title ?? WORKSHOP_TITLES_DE[moduleKind];
     const readyExports =
@@ -5233,6 +5236,7 @@ function IdeApp() {
         title,
         PrimaryView: (ctx) => (
           <BlocksView
+            key={programKey}
             source={source}
             theme={theme}
             readOnly={activeWorkspace?.frozen === true}
@@ -5362,6 +5366,7 @@ function IdeApp() {
     moduleKind,
     practiceInspectorTab,
     profile,
+    programKey,
     saveEngine,
     source,
     taskInspectorTab,

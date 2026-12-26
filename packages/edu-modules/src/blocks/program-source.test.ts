@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { setModuleOptOut } from "../meta/index.js";
 import {
   BLOCKS_SCHEMA_VERSION,
   MAX_DEPTH,
@@ -10,9 +11,9 @@ import {
   type BlockProgramDocument,
 } from "./ast.js";
 import { BLOCKS_PRESETS, createDefaultBlocksSource, getBlocksPreset } from "./examples.js";
-import { duplicateBlock, insertAt, removeById } from "./operations.js";
+import { duplicateBlock, insertAt, moveBlock, removeById, updateBlock } from "./operations.js";
 import { openBlockProgram, prepareBlockEdit } from "./program-source.js";
-import { flattenBlockIds, getPointBelow } from "./selection.js";
+import { findBlockPath, flattenBlockIds, getPointBelow } from "./selection.js";
 
 const hexagon = getBlocksPreset("hexagon").document;
 
@@ -38,6 +39,29 @@ describe("openBlockProgram", () => {
       expect(prepareBlockEdit(opened, next).status).toBe("saved");
     },
   );
+
+  it.each([true, false])("opens a new task after the beamer opt-out was set to %s", (optOut) => {
+    const source = setModuleOptOut("blocks", "{}\n", optOut);
+    const opened = openBlockProgram(source);
+    expect(opened.status).toBe("ready");
+    expect(flattenBlockIds(opened.doc)).toEqual([]);
+
+    const next = insertAt(
+      opened.doc,
+      { fiberId: "main", branch: "blocks", index: 0 },
+      { id: "a", kind: "grid_mark" },
+    );
+    const result = prepareBlockEdit(opened, next);
+    const saved = result.status === "saved" ? parseBlockProgram(result.source) : null;
+    expect(saved?.fibers[0]!.blocks).toHaveLength(1);
+    expect(saved?.meta).toEqual(optOut ? { showcaseOptOut: true } : {});
+  });
+
+  it("still refuses objects that hold more than meta, or a broken meta", () => {
+    for (const source of ['{"meta":{},"fibres":[]}', '{"meta":"x"}', '{"meta":{"title":5}}']) {
+      expect(openBlockProgram(source).status, source).toBe("unreadable");
+    }
+  });
 
   it("adds a start script when a program has none, so blocks have a place to go", () => {
     const opened = openBlockProgram(serializeBlockProgram({ ...hexagon, fibers: [] }));
@@ -106,6 +130,53 @@ describe("prepareBlockEdit", () => {
     const result = prepareBlockEdit(opened, next);
     expect(result.status === "saved" && parseBlockProgram(result.source)).toEqual(next);
     expect(prepareBlockEdit(opened, opened.doc)).toEqual({ status: "unchanged" });
+  });
+
+  it("keeps fields it does not know, so files from newer versions survive editing", () => {
+    const source = JSON.stringify({
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "turtle",
+      future: { a: 1 },
+      meta: { title: "T", level: 2 },
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          collapsed: true,
+          blocks: [
+            {
+              id: "loop",
+              kind: "repeat",
+              locked: true,
+              times: { kind: "number", value: 2 },
+              body: [{ id: "mark", kind: "grid_mark", disabled: true, note: ["x"] }],
+            },
+            { id: "last", kind: "grid_move" },
+          ],
+        },
+      ],
+    });
+    const file = openBlockProgram(source);
+    const end = { fiberId: "main", branch: "blocks" as const, index: 2 };
+    let next = updateBlock(file.doc, "loop", (block) => ({
+      ...block,
+      kind: "repeat",
+      times: { kind: "number", value: 5 },
+      body: block.kind === "repeat" ? block.body : [],
+    }));
+    next = duplicateBlock(moveBlock(next, "mark", end), "mark");
+    const result = prepareBlockEdit(file, next);
+    const saved = parseBlockProgram(result.status === "saved" ? result.source : "");
+
+    expect(saved).toMatchObject({
+      future: { a: 1 },
+      meta: { title: "T", level: 2 },
+      fibers: [{ collapsed: true }],
+    });
+    expect(findBlockPath(saved, "loop")?.block).toMatchObject({ locked: true, body: [] });
+    const [, , mark, copy] = saved.fibers[0]!.blocks;
+    expect(mark).toEqual({ id: "mark", kind: "grid_mark", disabled: true, note: ["x"] });
+    expect(copy).toEqual({ ...mark, id: copy!.id });
   });
 
   it("refuses programs that would be too big to open again", () => {

@@ -38,16 +38,21 @@ export function PaletteButton({ item, onInsert }: PaletteButtonProps) {
 export interface BlockPaletteProps {
   readonly id: string;
   readonly mode: BlockProgramMode;
+  /** Offered blocks; all blocks of the mode by default. */
+  readonly items?: readonly PaletteItem[];
   /** Called with the chosen block; the caller decides where it goes (the insertion mark). */
   readonly onInsert: (item: PaletteItem) => void;
 }
 
 /** Building blocks to tap. Contains no knowledge about the program it inserts into. */
-export function BlockPalette({ id, mode, onInsert }: BlockPaletteProps) {
+export function BlockPalette({ id, mode, items, onInsert }: BlockPaletteProps) {
   const [filter, setFilter] = useState<BlockCategory | "all">("all");
-  const items = useMemo(
-    () => getPaletteItems(mode).filter((item) => filter === "all" || item.category === filter),
-    [filter, mode],
+  const visibleItems = useMemo(
+    () =>
+      (items ?? getPaletteItems(mode)).filter(
+        (item) => filter === "all" || item.category === filter,
+      ),
+    [filter, items, mode],
   );
   return (
     <div
@@ -75,7 +80,7 @@ export function BlockPalette({ id, mode, onInsert }: BlockPaletteProps) {
         ))}
       </div>
       <div class="oide-blk-palette-row">
-        {items.map((item) => (
+        {visibleItems.map((item) => (
           <PaletteButton key={item.labelDe} item={item} onInsert={onInsert} />
         ))}
       </div>

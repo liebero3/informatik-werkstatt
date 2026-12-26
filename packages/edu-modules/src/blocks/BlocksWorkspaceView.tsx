@@ -12,15 +12,16 @@ import {
 } from "@oide/ui";
 import { BlockActionBar } from "./BlockActionBar.js";
 import { BlockPalette, PaletteButton } from "./BlockPalette.js";
-import { getBlockTextDe } from "./block-registry.js";
+import { describeInsertionPointDe, getBlockTextDe } from "./block-registry.js";
 import {
   StagePanel,
   TimeTravelBar,
   VariablesPanel,
   XRayPanel,
 } from "./BlocksInspectorPanels.js";
-import { BlockTreeView } from "./BlockTreeView.js";
-import { BLOCKS_PRESETS, getBlocksPreset, type BlocksPresetId } from "./examples.js";
+import { BlockTreeView, type MarkVisibility } from "./BlockTreeView.js";
+import { BLOCKS_PRESETS } from "./examples.js";
+import { ReplaceProgramDialog } from "./ReplaceProgramDialog.js";
 import { useBlockEditor } from "./use-block-editor.js";
 import { runBlocksProgram } from "./vm.js";
 import { emitBlocksToJava, emitBlocksToPython } from "./xray.js";
@@ -101,6 +102,7 @@ export function BlocksWorkspaceView({
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("stage");
   const [xrayLang, setXrayLang] = useState<"python" | "java">("python");
   const [scrubStep, setScrubStep] = useState<number | null>(null);
+  const [markVisibility, setMarkVisibility] = useState<MarkVisibility>("visible");
   const [paletteOpen, setPaletteOpen] = usePaletteOpen();
   const [focusTabRequest, setFocusTabRequest] = useState<WorkbenchSecondaryTabFocusRequest | null>(
     null,
@@ -195,6 +197,8 @@ export function BlocksWorkspaceView({
   }, [focusTabRequest, onSecondarySlotChange, secondaryTabs]);
   useEffect(() => () => onSecondarySlotChange?.(null), [onSecondarySlotChange]);
 
+  const markPlaceDe = describeInsertionPointDe(doc, editor.insertionPoint);
+  const presetId = BLOCKS_PRESETS.find((p) => p.document.meta?.title === doc.meta?.title)?.id ?? "";
   const isSplitSlot = onSecondarySlotChange !== undefined;
   const editorPane = (
     <div ref={editor.paneRef} class="oide-workspace-pane oide-blk-editor" data-standalone={!isSplitSlot}>
@@ -220,11 +224,12 @@ export function BlocksWorkspaceView({
           aria-label="Block-Vorlage auswählen"
           class="oide-select oide-toolbar-select"
           disabled={!canEdit}
-          value={BLOCKS_PRESETS.find((p) => p.document.meta?.title === doc.meta?.title)?.id ?? ""}
+          value={presetId}
           onChange={(e) => {
-            const presetId = e.currentTarget.value;
-            if (presetId !== "") {
-              editor.replaceProgram(getBlocksPreset(presetId as BlocksPresetId).document);
+            const preset = BLOCKS_PRESETS.find(({ id }) => id === e.currentTarget.value);
+            e.currentTarget.value = presetId; // names the loaded template, not the wish
+            if (preset !== undefined) {
+              editor.requestTemplate(preset);
             }
           }}
         >
@@ -284,18 +289,47 @@ export function BlocksWorkspaceView({
       {opened.status === "unreadable" ? (
         <UnreadableProgramNotice detail={opened.detail} />
       ) : (
-        <BlockTreeView
-          doc={doc}
-          readOnly={!canEdit}
-          selectedBlockId={selectedBlock?.id ?? null}
-          activeBlockId={activeBlockId}
-          insertionPoint={editor.insertionPoint}
-          onSelectBlock={editor.selectBlock}
-          onSelectInsertionPoint={editor.setInsertionPoint}
-          onUpdateBlock={editor.replaceBlock}
-          {...(canEdit ? { onBlockKeyDown: editor.handleBlockKeyDown } : {})}
-        />
+        <div class="oide-blk-viewport">
+          <BlockTreeView
+            doc={doc}
+            readOnly={!canEdit}
+            selectedBlockId={selectedBlock?.id ?? null}
+            activeBlockId={activeBlockId}
+            insertionPoint={editor.insertionPoint}
+            onSelectBlock={editor.selectBlock}
+            onSelectInsertionPoint={editor.selectInsertionPoint}
+            onMarkVisibilityChange={setMarkVisibility}
+            onUpdateBlock={editor.replaceBlock}
+            {...(canEdit ? { onBlockKeyDown: editor.handleBlockKeyDown } : {})}
+          />
+          {canEdit && markVisibility !== "visible" ? (
+            <button
+              type="button"
+              class="oide-btn oide-blk-mark-hint"
+              data-side={markVisibility}
+              aria-label={`Einfügestelle zeigen: ${markPlaceDe}`}
+              onClick={editor.revealInsertionPoint}
+            >
+              <span class="oide-blk-plus" aria-hidden="true" />
+              <span>
+                {markVisibility === "above" ? "↑ " : markVisibility === "below" ? "↓ " : ""}
+                Einfügen {markPlaceDe}
+              </span>
+            </button>
+          ) : null}
+        </div>
       )}
+      {editor.pendingTemplate !== null ? (
+        <ReplaceProgramDialog
+          templateLabelDe={editor.pendingTemplate.labelDe}
+          onCancel={editor.cancelTemplate}
+          onConfirm={() => {
+            if (editor.pendingTemplate !== null) {
+              editor.replaceProgram(editor.pendingTemplate);
+            }
+          }}
+        />
+      ) : null}
     </div>
   );
 

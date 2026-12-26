@@ -1,4 +1,4 @@
-import type { BlockFiber, BlockNode, BlockProgramDocument } from "./ast.js";
+import type { BlockNode, BlockProgramDocument } from "./ast.js";
 
 /**
  * Read-only structure helpers for `oide.blocks.v1`: which lists a block contains, where blocks
@@ -40,6 +40,21 @@ export interface BlockPath {
   readonly ancestors: readonly BlockPathStep[];
   readonly index: number;
   readonly block: BlockNode;
+}
+
+/** Top-level stack of blocks with its own hat. */
+export interface BlockStack {
+  readonly id: string;
+  readonly blocks: readonly BlockNode[];
+}
+
+/**
+ * Every stack of a program in screen order. All searching and counting starts here, so stacks
+ * stored outside of `fibers` (own blocks, #154) only have to be added in this place and in
+ * `mapStacks` of `operations.ts`.
+ */
+export function getBlockStacks(doc: BlockProgramDocument): readonly BlockStack[] {
+  return doc.fibers;
 }
 
 /** Fails to compile when a union member is not handled; throws if it still happens at runtime. */
@@ -118,8 +133,8 @@ export function findBlockPath(doc: BlockProgramDocument, blockId: string): Block
     return null;
   };
 
-  for (const fiber of doc.fibers) {
-    const found = search(fiber.id, fiber.blocks, []);
+  for (const stack of getBlockStacks(doc)) {
+    const found = search(stack.id, stack.blocks, []);
     if (found !== null) {
       return found;
     }
@@ -134,7 +149,7 @@ export function getBlocksAt(
 ): readonly BlockNode[] | null {
   if (point.branch === "blocks") {
     return point.containerBlockId === undefined
-      ? (doc.fibers.find((fiber) => fiber.id === point.fiberId)?.blocks ?? null)
+      ? (getBlockStacks(doc).find((stack) => stack.id === point.fiberId)?.blocks ?? null)
       : null;
   }
   if (point.containerBlockId === undefined) {
@@ -196,8 +211,8 @@ export function getPointBelow(doc: BlockProgramDocument, blockId: string): Inser
 }
 
 /** The position behind the last block of a script. */
-export function getFiberEndPoint(fiber: BlockFiber): InsertionPoint {
-  return { fiberId: fiber.id, branch: "blocks", index: fiber.blocks.length };
+export function getFiberEndPoint(stack: BlockStack): InsertionPoint {
+  return { fiberId: stack.id, branch: "blocks", index: stack.blocks.length };
 }
 
 /** Lists every position where a block can be inserted, from top to bottom as seen on screen. */
@@ -212,8 +227,8 @@ export function listInsertionPoints(doc: BlockProgramDocument): readonly Inserti
       points.push({ ...list, index: index + 1 });
     }
   };
-  for (const fiber of doc.fibers) {
-    visit({ fiberId: fiber.id, branch: "blocks" }, fiber.blocks);
+  for (const stack of getBlockStacks(doc)) {
+    visit({ fiberId: stack.id, branch: "blocks" }, stack.blocks);
   }
   return points;
 }
@@ -258,8 +273,8 @@ export function flattenBlockIds(doc: BlockProgramDocument): readonly string[] {
       }
     }
   };
-  for (const fiber of doc.fibers) {
-    visit(fiber.blocks);
+  for (const stack of getBlockStacks(doc)) {
+    visit(stack.blocks);
   }
   return ids;
 }

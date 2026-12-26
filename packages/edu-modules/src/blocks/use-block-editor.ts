@@ -7,6 +7,7 @@ import type { PaletteItem } from "./palette-items.js";
 import { openBlockProgram, prepareBlockEdit } from "./program-source.js";
 import {
   findBlockPath,
+  flattenBlockIds,
   getBlocksAt,
   getFiberEndPoint,
   getMoveTarget,
@@ -18,6 +19,11 @@ import {
 } from "./selection.js";
 
 const ACTIVE_SEAM = ".oide-blk-seam[data-active=true]";
+
+export interface BlockTemplate {
+  readonly labelDe: string;
+  readonly document: BlockProgramDocument;
+}
 
 function rowSelector(blockId: string): string {
   return `[data-block-id="${CSS.escape(blockId)}"] > .oide-blk-row`;
@@ -40,6 +46,7 @@ export function useBlockEditor({ source, readOnly, onChange, onInteract }: UseBl
   const [mark, setMark] = useState<InsertionPoint | null>(null);
   const [recentItems, setRecentItems] = useState<readonly PaletteItem[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
+  const [pendingTemplate, setPendingTemplate] = useState<BlockTemplate | null>(null);
   const [announcement, setAnnouncement] = useState("");
   const paneRef = useRef<HTMLDivElement | null>(null);
   const pendingFocusRef = useRef<string | null>(null);
@@ -54,10 +61,12 @@ export function useBlockEditor({ source, readOnly, onChange, onInteract }: UseBl
     [doc, mark],
   );
 
-  /** Scrolls once the pending render is on screen. */
-  const scrollIntoView = useCallback((selector: string) => {
+  /** Scrolls once the pending render is on screen; the last selector matters most. */
+  const scrollIntoView = useCallback((...selectors: readonly string[]) => {
     requestAnimationFrame(() => {
-      paneRef.current?.querySelector(selector)?.scrollIntoView({ block: "nearest" });
+      for (const selector of selectors) {
+        paneRef.current?.querySelector(selector)?.scrollIntoView({ block: "nearest" });
+      }
     });
   }, []);
 
@@ -89,15 +98,34 @@ export function useBlockEditor({ source, readOnly, onChange, onInteract }: UseBl
   );
 
   const selectIn = useCallback(
-    (targetDoc: BlockProgramDocument, blockId: string) => {
+    (targetDoc: BlockProgramDocument, blockId: string, point?: InsertionPoint) => {
       onInteract();
       setSelectedBlockId(blockId);
-      setMark(getPointBelow(targetDoc, blockId));
+      setMark(point ?? getPointBelow(targetDoc, blockId));
     },
     [onInteract],
   );
 
-  const selectBlock = useCallback((blockId: string) => selectIn(doc, blockId), [doc, selectIn]);
+  const selectBlock = useCallback(
+    (blockId: string, below?: InsertionPoint) => selectIn(doc, blockId, below),
+    [doc, selectIn],
+  );
+
+  /** Placing the mark ends the selection: the bin must never hit a block out of sight. */
+  const selectInsertionPoint = useCallback((point: InsertionPoint) => {
+    setSelectedBlockId(null);
+    setMark(point);
+  }, []);
+
+  const revealInsertionPoint = useCallback(() => {
+    setMark({ ...insertionPoint }); // a new object also unfolds the script around it
+    scrollIntoView(ACTIVE_SEAM);
+    requestAnimationFrame(() => {
+      paneRef.current
+        ?.querySelector<HTMLElement>(`${ACTIVE_SEAM} button`)
+        ?.focus({ preventScroll: true });
+    });
+  }, [insertionPoint, scrollIntoView]);
 
   /** Selects a block from outside the tree (stage, code) and brings it into view. */
   const revealBlock = useCallback(
@@ -116,11 +144,12 @@ export function useBlockEditor({ source, readOnly, onChange, onInteract }: UseBl
         return;
       }
       selectIn(nextDoc, inserted.id);
+      // Known items keep their place, so a second tap on the same spot repeats the block.
       setRecentItems((prev) =>
-        [item, ...prev.filter(({ labelDe }) => labelDe !== item.labelDe)].slice(0, 2),
+        prev.some(({ labelDe }) => labelDe === item.labelDe) ? prev : [item, ...prev].slice(0, 2),
       );
       setAnnouncement(`${item.labelDe} eingefügt ${describeInsertionPointDe(doc, insertionPoint)}.`);
-      scrollIntoView(ACTIVE_SEAM);
+      scrollIntoView(ACTIVE_SEAM, rowSelector(inserted.id));
     },
     [commit, doc, insertionPoint, scrollIntoView, selectIn],
   );
@@ -132,15 +161,29 @@ export function useBlockEditor({ source, readOnly, onChange, onInteract }: UseBl
     [commit, doc],
   );
 
-  /** Replaces the whole program, e.g. with a template. */
   const replaceProgram = useCallback(
-    (nextDoc: BlockProgramDocument) => {
-      if (commit(nextDoc)) {
+    (template: BlockTemplate) => {
+      setPendingTemplate(null);
+      if (commit(template.document)) {
         setSelectedBlockId(null);
         setMark(null);
       }
     },
     [commit],
+  );
+
+  const cancelTemplate = useCallback(() => setPendingTemplate(null), []);
+
+  /** Loads a template; asks first when that would delete blocks. */
+  const requestTemplate = useCallback(
+    (template: BlockTemplate) => {
+      if (flattenBlockIds(doc).length === 0) {
+        replaceProgram(template);
+      } else {
+        setPendingTemplate(template);
+      }
+    },
+    [doc, replaceProgram],
   );
 
   const deleteBlock = useCallback(
@@ -151,9 +194,10 @@ export function useBlockEditor({ source, readOnly, onChange, onInteract }: UseBl
         setMark(getPointBefore(doc, block.id));
         pendingFocusRef.current = `${ACTIVE_SEAM} button`;
         setAnnouncement(`${getBlockTextDe(block)} gelöscht.`);
+        scrollIntoView(ACTIVE_SEAM);
       }
     },
-    [commit, doc],
+    [commit, doc, scrollIntoView],
   );
 
   const copyBlock = useCallback(
@@ -245,10 +289,14 @@ export function useBlockEditor({ source, readOnly, onChange, onInteract }: UseBl
     announcement,
     selectBlock,
     revealBlock,
-    setInsertionPoint: setMark,
+    selectInsertionPoint,
+    revealInsertionPoint,
     insertItem,
     replaceBlock,
+    pendingTemplate,
+    requestTemplate,
     replaceProgram,
+    cancelTemplate,
     applyAction,
     canApplyAction,
     handleBlockKeyDown,

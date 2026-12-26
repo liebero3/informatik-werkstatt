@@ -1,5 +1,5 @@
 import { Fragment, type ComponentChildren } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { ChevronDownIcon, PlayIcon } from "@oide/ui";
 import type { BlockFiber, BlockNode, BlockProgramDocument, ExprNode } from "./ast.js";
 import { BlockIcon, LoopBackIcon } from "./block-icons.js";
@@ -30,6 +30,9 @@ export interface BlockSlotContext {
   readonly onChange: (expr: ExprNode) => void;
 }
 
+/** `hidden`: not drawn at all, because its script is folded. */
+export type MarkVisibility = "visible" | "above" | "below" | "hidden";
+
 /**
  * Only `doc` is required. Without callbacks the tree is a plain picture of the program: no
  * buttons, no fields, no insertion marks. It neither runs nor changes programs itself.
@@ -43,9 +46,14 @@ export interface BlockTreeViewProps {
   /** Block that belongs to the shown program step. */
   readonly activeBlockId?: string | null;
   readonly insertionPoint?: InsertionPoint | null;
-  readonly onSelectBlock?: (blockId: string) => void;
+  /** `below` is the position under the tapped row, when that is not the head of the block. */
+  readonly onSelectBlock?: (blockId: string, below?: InsertionPoint) => void;
   readonly onSelectInsertionPoint?: (point: InsertionPoint) => void;
+  /** Reports where the open mark is, so the editor can point to it when it is out of sight. */
+  readonly onMarkVisibilityChange?: (visibility: MarkVisibility) => void;
   readonly onUpdateBlock?: (block: BlockNode) => void;
+  /** Blocks whose values must not change although the tree is editable (#152). */
+  readonly isBlockReadOnly?: (block: BlockNode) => boolean;
   readonly onBlockKeyDown?: (blockId: string, event: KeyboardEvent) => void;
   /** Seam for a drag handle at the left edge of a block (#149). */
   readonly renderGrip?: (block: BlockNode) => ComponentChildren;
@@ -55,28 +63,57 @@ export interface BlockTreeViewProps {
   readonly renderBadge?: (block: BlockNode) => ComponentChildren;
 }
 
+/**
+ * Shows exactly what is typed until the field is left. Saving waits while the text is no number
+ * or too small ("0" on the way to "0.5"); the block itself decides how to round the value.
+ */
+function NumberField({
+  value,
+  labelDe,
+  min,
+  onChange,
+}: {
+  readonly value: number;
+  readonly labelDe: string;
+  readonly min: number | undefined;
+  readonly onChange: (value: number) => void;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const isNumber = (raw: string) => raw.trim() !== "" && Number.isFinite(Number(raw));
+  return (
+    <input
+      type="number"
+      class="oide-blk-field oide-blk-field--number"
+      aria-label={labelDe}
+      step="any"
+      {...(min !== undefined ? { min } : {})}
+      value={draft ?? String(value)}
+      onInput={(e) => {
+        const raw = e.currentTarget.value;
+        setDraft(raw);
+        if (isNumber(raw) && Number(raw) !== value && (min === undefined || Number(raw) >= min)) {
+          onChange(Number(raw));
+        }
+      }}
+      onBlur={() => {
+        setDraft(null);
+        if (draft !== null && isNumber(draft) && min !== undefined && Number(draft) < min) {
+          onChange(min);
+        }
+      }}
+    />
+  );
+}
+
 function DefaultSlot({ slot, readOnly, onChange }: BlockSlotContext) {
   const { expr, expected, labelDe, min } = slot;
   if (!readOnly && expr.kind === "number") {
     return (
-      <input
-        type="number"
-        class="oide-blk-field oide-blk-field--number"
-        aria-label={labelDe}
-        step="any"
-        {...(min !== undefined ? { min } : {})}
-        value={String(expr.value)}
-        onInput={(e) => {
-          // While typing, the field may be empty or incomplete ("-"): keep the last valid value.
-          const raw = e.currentTarget.value;
-          const value = Number(raw);
-          if (raw.trim() !== "" && Number.isFinite(value) && value !== expr.value) {
-            onChange({ kind: "number", value });
-          }
-        }}
-        onBlur={(e) => {
-          e.currentTarget.value = String(expr.value);
-        }}
+      <NumberField
+        value={expr.value}
+        labelDe={labelDe}
+        min={min}
+        onChange={(value) => onChange({ kind: "number", value })}
       />
     );
   }
@@ -99,6 +136,12 @@ function DefaultSlot({ slot, readOnly, onChange }: BlockSlotContext) {
   );
 }
 
+/** What every part of the tree gets to see. */
+interface TreeProps extends BlockTreeViewProps {
+  /** Conditions whose empty "Sonst" was opened; it stays open when the mark moves on. */
+  readonly openElseIds: readonly string[];
+}
+
 function PartView({
   block,
   part,
@@ -106,10 +149,13 @@ function PartView({
 }: {
   readonly block: BlockNode;
   readonly part: BlockPart;
-  readonly tree: BlockTreeViewProps;
+  readonly tree: TreeProps;
 }) {
   const { onUpdateBlock } = tree;
-  const readOnly = tree.readOnly === true || onUpdateBlock === undefined;
+  const readOnly =
+    tree.readOnly === true ||
+    onUpdateBlock === undefined ||
+    tree.isBlockReadOnly?.(block) === true;
   switch (part.type) {
     case "text":
       return <span class={part.text.startsWith("°") ? "oide-blk-unit" : ""}>{part.text}</span>;
@@ -165,7 +211,7 @@ function BlockRow({
   tree,
 }: {
   readonly block: BlockNode;
-  readonly tree: BlockTreeViewProps;
+  readonly tree: TreeProps;
 }) {
   const { onSelectBlock, onBlockKeyDown } = tree;
   const [first, ...rest] = describeBlock(block).parts;
@@ -200,17 +246,23 @@ function BlockRow({
   );
 }
 
-/** One place where a block can be inserted: a "+" on the seam, an empty body or the open mark. */
+/**
+ * One place where a block can be inserted: a "+" on the seam, or an open field in empty bodies
+ * and at the end of a script. The active mark only changes colour. It never changes the height,
+ * so nothing moves away under the finger.
+ */
 function InsertionSlot({
   point,
   placeDe,
   isEmptyList,
+  isOpen,
   tree,
 }: {
   readonly point: InsertionPoint;
   readonly placeDe: string;
   readonly isEmptyList: boolean;
-  readonly tree: BlockTreeViewProps;
+  readonly isOpen: boolean;
+  readonly tree: TreeProps;
 }) {
   const { onSelectInsertionPoint } = tree;
   if (tree.readOnly === true || onSelectInsertionPoint === undefined) {
@@ -218,7 +270,15 @@ function InsertionSlot({
   }
   const isActive = isSameInsertionPoint(tree.insertionPoint, point);
   return (
-    <div class="oide-blk-seam" data-open={isActive || isEmptyList} data-active={isActive}>
+    <div
+      class="oide-blk-seam"
+      data-open={isOpen}
+      data-active={isActive}
+      data-fiber-id={point.fiberId}
+      data-container-id={point.containerBlockId}
+      data-branch={point.branch}
+      data-index={point.index}
+    >
       <button
         type="button"
         class="oide-blk-insert"
@@ -227,7 +287,7 @@ function InsertionSlot({
         onClick={() => onSelectInsertionPoint(point)}
       >
         <span class="oide-blk-plus" aria-hidden="true" />
-        {isActive || isEmptyList ? <span>Hier einfügen</span> : null}
+        {isOpen ? <span>Hier einfügen</span> : null}
       </button>
     </div>
   );
@@ -246,7 +306,7 @@ function BlockList({
   readonly container?: BlockNode;
   readonly branch: InsertionBranch;
   readonly depth: number;
-  readonly tree: BlockTreeViewProps;
+  readonly tree: TreeProps;
 }) {
   const renderSlot = (index: number) => (
     <InsertionSlot
@@ -258,6 +318,7 @@ function BlockList({
       }}
       placeDe={describePlaceDe({ fiber, previous: blocks[index - 1], container, branch })}
       isEmptyList={blocks.length === 0}
+      isOpen={blocks.length === 0 || (container === undefined && index === blocks.length)}
       tree={tree}
     />
   );
@@ -284,10 +345,10 @@ function BlockView({
   readonly fiber: BlockFiber;
   /** Number of enclosing brackets. */
   readonly depth: number;
-  readonly tree: BlockTreeViewProps;
+  readonly tree: TreeProps;
 }) {
   const branches = getBlockBranches(block);
-  const { insertionPoint, onSelectInsertionPoint } = tree;
+  const { insertionPoint, onSelectBlock, onSelectInsertionPoint } = tree;
   const canInsert = tree.readOnly !== true && onSelectInsertionPoint !== undefined;
   const elseStart: InsertionPoint = {
     fiberId: fiber.id,
@@ -295,11 +356,14 @@ function BlockView({
     branch: "elseBody",
     index: 0,
   };
-  // An unused "Sonst" stays folded until the insertion mark is placed there.
+  // An unused "Sonst" stays folded until the insertion mark is placed there for the first time.
   const isElseFolded =
     block.kind === "if_else" &&
     block.elseBody.length === 0 &&
-    !(canInsert && isSameInsertionPoint(insertionPoint, elseStart));
+    !(
+      canInsert &&
+      (tree.openElseIds.includes(block.id) || isSameInsertionPoint(insertionPoint, elseStart))
+    );
 
   return (
     <div
@@ -310,13 +374,26 @@ function BlockView({
       data-level={depth % 2 === 0 ? "even" : "odd"}
       data-selected={tree.selectedBlockId === block.id}
       data-active={tree.activeBlockId === block.id}
+      onClick={(e) => {
+        // The coloured spine belongs to this block, everything else has its own handler.
+        if (e.target === e.currentTarget) {
+          onSelectBlock?.(block.id);
+        }
+      }}
     >
       <BlockRow block={block} tree={tree} />
       {branches
         .filter(({ branch }) => branch !== "elseBody" || !isElseFolded)
         .map(({ branch, blocks }) => (
           <Fragment key={branch}>
-            {branch === "elseBody" ? <div class="oide-blk-row oide-blk-else">Sonst</div> : null}
+            {branch === "elseBody" ? (
+              <div
+                class="oide-blk-row oide-blk-else"
+                onClick={() => onSelectBlock?.(block.id, elseStart)}
+              >
+                Sonst
+              </div>
+            ) : null}
             <div class="oide-blk-mouth" role="group" aria-label={describeBranchDe(block, branch)}>
               <BlockList
                 blocks={blocks}
@@ -332,12 +409,7 @@ function BlockView({
       {branches.length > 0 ? (
         <div
           class="oide-blk-foot"
-          onClick={() => {
-            const after = getPointAfter(tree.doc, block.id);
-            if (canInsert && after !== null) {
-              onSelectInsertionPoint(after);
-            }
-          }}
+          onClick={() => onSelectBlock?.(block.id, getPointAfter(tree.doc, block.id) ?? undefined)}
         >
           {block.kind === "repeat" || block.kind === "while_do" ? <LoopBackIcon /> : null}
           {isElseFolded && canInsert ? (
@@ -369,7 +441,7 @@ function FiberView({
   readonly isFolded: boolean;
   /** Missing when the program has only one script; folding it would hide everything. */
   readonly onToggle: (() => void) | undefined;
-  readonly tree: BlockTreeViewProps;
+  readonly tree: TreeProps;
 }) {
   const label = getFiberTextDe(fiber);
   return (
@@ -402,25 +474,61 @@ function FiberView({
  * follow the font size, so the beamer can scale the whole tree (`blocks.css`).
  */
 export function BlockTreeView(props: BlockTreeViewProps) {
-  const { doc, insertionPoint, ariaLabel = "Blockprogramm" } = props;
+  const {
+    doc,
+    insertionPoint,
+    onSelectBlock,
+    onSelectInsertionPoint,
+    onMarkVisibilityChange,
+    ariaLabel = "Blockprogramm",
+  } = props;
   const [foldedIds, setFoldedIds] = useState<readonly string[]>([]);
-  const canFold = doc.fibers.length > 1;
+  const [openElseIds, setOpenElseIds] = useState<readonly string[]>([]);
+  const treeRef = useRef<HTMLDivElement | null>(null);
+  // A picture of a program (no callbacks) always shows everything.
+  const canFold =
+    doc.fibers.length > 1 && (onSelectBlock !== undefined || onSelectInsertionPoint !== undefined);
+
   // A new mark opens its script again, so inserted blocks never land out of sight.
-  useEffect(() => {
-    if (insertionPoint != null) {
-      setFoldedIds((ids) =>
-        ids.includes(insertionPoint.fiberId)
-          ? ids.filter((id) => id !== insertionPoint.fiberId)
-          : ids,
-      );
+  useLayoutEffect(() => {
+    if (insertionPoint == null) {
+      return;
+    }
+    const { fiberId, containerBlockId, branch } = insertionPoint;
+    setFoldedIds((ids) => (ids.includes(fiberId) ? ids.filter((id) => id !== fiberId) : ids));
+    if (branch === "elseBody" && containerBlockId !== undefined) {
+      setOpenElseIds((ids) => (ids.includes(containerBlockId) ? ids : [...ids, containerBlockId]));
     }
   }, [insertionPoint]);
+
+  useEffect(() => {
+    const seam = treeRef.current?.querySelector(".oide-blk-seam[data-active=true]");
+    if (onMarkVisibilityChange === undefined || seam == null) {
+      onMarkVisibilityChange?.("hidden");
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries.at(-1);
+        if (entry !== undefined) {
+          const isAbove = entry.boundingClientRect.top < (entry.rootBounds?.top ?? 0);
+          onMarkVisibilityChange(entry.isIntersecting ? "visible" : isAbove ? "above" : "below");
+        }
+      },
+      { root: treeRef.current },
+    );
+    observer.observe(seam);
+    return () => observer.disconnect();
+  }, [doc, foldedIds, insertionPoint, onMarkVisibilityChange]);
+
+  const tree: TreeProps = { ...props, openElseIds };
   return (
     <div
+      ref={treeRef}
       class="oide-blk-tree"
       role="group"
       aria-label={ariaLabel}
-      data-editable={props.readOnly !== true && props.onSelectInsertionPoint !== undefined}
+      data-editable={props.readOnly !== true && onSelectInsertionPoint !== undefined}
     >
       {doc.fibers.map((fiber) => (
         <FiberView
@@ -437,7 +545,7 @@ export function BlockTreeView(props: BlockTreeViewProps) {
                   )
               : undefined
           }
-          tree={props}
+          tree={tree}
         />
       ))}
     </div>

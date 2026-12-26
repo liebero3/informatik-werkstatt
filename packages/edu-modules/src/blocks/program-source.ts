@@ -33,17 +33,31 @@ export type OpenedBlockProgram =
       readonly detail: string;
     };
 
-/** New block tasks start with an empty file or `{}`; there is nothing to lose in those. */
-function isBlankSource(source: string): boolean {
-  return /^\s*(?:\{\s*\}\s*)?$/.test(source);
+/**
+ * New block tasks start with an empty file or `{}`, and the beamer opt-out adds `meta` to that
+ * before there is any program. All of these hold no blocks: they open as an empty program that
+ * keeps its `meta`.
+ */
+function completeBlankSource(source: string): unknown {
+  if (source.trim() === "") {
+    return EMPTY_PROGRAM;
+  }
+  try {
+    const raw = JSON.parse(source) as unknown;
+    const isBlank =
+      typeof raw === "object" &&
+      raw !== null &&
+      !Array.isArray(raw) &&
+      Object.keys(raw).every((key) => key === "meta");
+    return isBlank ? { ...EMPTY_PROGRAM, ...raw } : source;
+  } catch {
+    return source;
+  }
 }
 
 export function openBlockProgram(source: string): OpenedBlockProgram {
-  if (isBlankSource(source)) {
-    return { status: "ready", doc: EMPTY_PROGRAM };
-  }
   try {
-    const doc = ensureUniqueBlockIds(parseBlockProgram(source));
+    const doc = ensureUniqueBlockIds(parseBlockProgram(completeBlankSource(source)));
     return {
       status: "ready",
       doc: doc.fibers.length > 0 ? doc : { ...doc, fibers: EMPTY_PROGRAM.fibers },

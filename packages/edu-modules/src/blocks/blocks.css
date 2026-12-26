@@ -131,7 +131,15 @@
     --rail: calc(var(--blk-target) + 4px);
   }
 
-  .oide-blk-editor > .oide-blk-tree {
+  .oide-blk-viewport {
+    position: relative;
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .oide-blk-viewport > .oide-blk-tree {
     flex: 1 1 auto;
     min-height: 0;
     overflow: auto;
@@ -202,7 +210,14 @@
 
   .oide-blk-tree[data-editable="true"] .oide-blk-row {
     min-height: calc(var(--blk-target) + 4px);
+  }
+
+  .oide-blk-tree[data-editable="true"] .oide-blk {
     cursor: pointer;
+  }
+
+  .oide-blk-tree[data-editable="true"] .oide-blk-mouth {
+    cursor: auto;
   }
 
   /* Puzzle nub: reaches into the next piece and shows that both belong together. */
@@ -296,7 +311,6 @@
 
   .oide-blk-tree[data-editable="true"] .oide-blk-foot {
     min-height: var(--blk-target);
-    cursor: pointer;
   }
 
   /* Arrow back to the top: a loop starts over here. */
@@ -417,6 +431,23 @@
   .oide-blk-seam {
     position: relative;
     height: 0;
+    scroll-margin-block: calc(var(--blk-target) / 2);
+  }
+
+  /* Open mark between two blocks: a line on top of the seam that takes up no space. */
+  .oide-blk-seam[data-open="false"][data-active="true"]::before {
+    content: "";
+    position: absolute;
+    z-index: 2;
+    top: 1px;
+    left: 0;
+    right: calc(var(--blk-target) / 2 - var(--rail));
+    height: 6px;
+    border-radius: 3px;
+    background: var(--oide-accent);
+    box-shadow: 0 0 0 2px var(--oide-surface);
+    transform: translateY(-50%);
+    pointer-events: none;
   }
 
   .oide-blk-insert {
@@ -481,12 +512,50 @@
   }
 
   .oide-blk-seam[data-active="true"] > .oide-blk-insert {
-    border: 3px solid var(--oide-accent);
+    color: var(--oide-accent);
+  }
+
+  .oide-blk-seam[data-open="true"][data-active="true"] > .oide-blk-insert {
+    border: 2px solid var(--oide-accent);
+    box-shadow: inset 0 0 0 1px var(--oide-accent);
     background: var(--oide-accent-soft);
     color: var(--oide-fg);
   }
 
   .oide-blk-seam[data-active="true"] .oide-blk-plus {
+    border-color: var(--oide-accent);
+    background: var(--oide-accent);
+    color: var(--oide-fg-inverse);
+  }
+
+  /* Names the place where the next block lands while the mark itself is out of sight. */
+  .oide-blk-mark-hint {
+    position: absolute;
+    z-index: 3;
+    left: 8px;
+    max-width: calc(100% - var(--blk-target) - 24px);
+    min-height: var(--blk-target);
+    border: 2px solid var(--oide-accent);
+    box-shadow: var(--oide-shadow-lg);
+    color: var(--oide-fg);
+    font-weight: 700;
+  }
+
+  .oide-blk-mark-hint[data-side="above"] {
+    top: 8px;
+  }
+
+  .oide-blk-mark-hint:not([data-side="above"]) {
+    bottom: 8px;
+  }
+
+  .oide-blk-mark-hint > span:last-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .oide-blk-mark-hint > .oide-blk-plus {
     border-color: var(--oide-accent);
     background: var(--oide-accent);
     color: var(--oide-fg-inverse);
@@ -639,7 +708,7 @@
   }
 
   .oide-blocks-palette-btn:active {
-    transform: scale(0.97);
+    filter: brightness(0.88);
   }
 
   .oide-blk-notice {
@@ -668,6 +737,30 @@
     overflow-wrap: anywhere;
   }
 
+  .oide-blk-dialog {
+    margin: auto;
+    color: var(--oide-fg);
+  }
+
+  .oide-blk-dialog::backdrop {
+    background: rgba(15, 23, 42, 0.45);
+  }
+
+  .oide-blk-dialog > h2 {
+    margin: 0;
+    font-size: 1.05rem;
+  }
+
+  .oide-blk-dialog > p {
+    margin: 0;
+    color: var(--oide-fg-muted);
+    font-size: 0.92rem;
+  }
+
+  .oide-blk-dialog .oide-btn {
+    min-height: var(--blk-target);
+  }
+
   /* ---------- Narrow panes ---------- */
 
   @container (max-width: 420px) {
@@ -677,7 +770,7 @@
       overflow-x: auto;
     }
 
-    .oide-blk-editor > .oide-blk-tree {
+    .oide-blk-viewport > .oide-blk-tree {
       --rail: var(--blk-target);
       padding-inline: 8px 0;
     }

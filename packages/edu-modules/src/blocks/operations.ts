@@ -9,6 +9,7 @@ import {
   findBlockPath,
   flattenBlockIds,
   getBlockBranches,
+  getBlockStacks,
   getPointAfter,
   getPointBefore,
   isValidInsertionPoint,
@@ -77,7 +78,8 @@ function mapStable<T>(items: readonly T[], edit: (item: T) => T): readonly T[] {
   return changed ? next : items;
 }
 
-function mapFibers(
+/** Writing counterpart of `getBlockStacks`. */
+function mapStacks(
   doc: BlockProgramDocument,
   edit: (blocks: readonly BlockNode[], fiberId: string) => readonly BlockNode[],
 ): BlockProgramDocument {
@@ -102,7 +104,7 @@ function editListAt(
           : visit(nested),
       ),
     );
-  return mapFibers(doc, (blocks, fiberId) => {
+  return mapStacks(doc, (blocks, fiberId) => {
     if (fiberId !== point.fiberId) {
       return blocks;
     }
@@ -141,7 +143,7 @@ function claimIds(
 export function ensureUniqueBlockIds(doc: BlockProgramDocument): BlockProgramDocument {
   const reserved = new Set(flattenBlockIds(doc));
   const used = new Set<string>();
-  return mapFibers(doc, (blocks) => mapStable(blocks, (block) => claimIds(block, used, reserved)));
+  return mapStacks(doc, (blocks) => mapStable(blocks, (block) => claimIds(block, used, reserved)));
 }
 
 /** Inserts a block (with everything inside it). Ids that are already taken get replaced. */
@@ -366,8 +368,8 @@ export function collectVariableNames(doc: BlockProgramDocument): readonly string
       }
     }
   };
-  for (const fiber of doc.fibers) {
-    visit(fiber.blocks);
+  for (const stack of getBlockStacks(doc)) {
+    visit(stack.blocks);
   }
   return [...names];
 }
@@ -396,5 +398,5 @@ export function renameVariable(
         visit,
       );
     });
-  return mapFibers(doc, visit);
+  return mapStacks(doc, visit);
 }

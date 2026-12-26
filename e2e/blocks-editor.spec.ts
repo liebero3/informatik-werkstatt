@@ -8,6 +8,7 @@ import {
   trackPageErrors,
   waitForLayoutSettle,
 } from "./helpers.js";
+import { createDefaultBlocksSource } from "../packages/edu-modules/src/blocks/examples.js";
 
 async function openBlocks(page: Page, viewport: { width: number; height: number }): Promise<void> {
   await page.setViewportSize({ width: viewport.width, height: viewport.height });
@@ -20,8 +21,34 @@ const program = (page: Page): Locator => page.getByRole("group", { name: "Blockp
 const blockButton = (page: Page, name: string): Locator =>
   program(page).getByRole("button", { name, exact: true });
 
+const seamAfter = (page: Page, name: string): Locator =>
+  program(page).getByRole("button", { name: `Hier einfügen: nach „${name}“`, exact: true });
+
 const paletteButton = (page: Page, name: string): Locator =>
   page.locator("#oide-blocks-palette-drawer").getByRole("button", { name, exact: true });
+
+const templateSelect = (page: Page): Locator => page.getByLabel("Block-Vorlage auswählen");
+
+const replaceDialog = (page: Page): Locator =>
+  page.getByRole("alertdialog", { name: "Dein Programm durch die Vorlage ersetzen?" });
+
+async function loadTemplate(page: Page, id: string): Promise<void> {
+  await templateSelect(page).selectOption(id);
+  await replaceDialog(page).getByRole("button", { name: "Programm ersetzen" }).click();
+}
+
+const activeMark = (page: Page): Locator => program(page).locator(".oide-blk-seam[data-active=true]");
+
+/** Taps an element that is already on screen and returns how far it moved because of the tap. */
+async function measureShiftOnTap(page: Page, target: Locator): Promise<number> {
+  await target.scrollIntoViewIfNeeded();
+  await waitForLayoutSettle(page);
+  const readTop = () => target.evaluate((element) => element.getBoundingClientRect().top);
+  const before = await readTop();
+  await target.tap();
+  await waitForLayoutSettle(page);
+  return Math.abs((await readTop()) - before);
+}
 
 async function deleteAllBlocks(page: Page): Promise<void> {
   const rows = program(page).locator("[data-block-id] .oide-blk-name");
@@ -31,6 +58,44 @@ async function deleteAllBlocks(page: Page): Promise<void> {
     await page.getByRole("button", { name: "Block löschen" }).click();
     await expect.poll(() => rows.count()).toBeLessThan(before);
   }
+}
+
+/** Serves `content` as the pupil's file of the course task and records every attempt to save. */
+async function replaceBlocksFile(
+  page: Page,
+  content: string,
+): Promise<{ readonly writes: readonly string[]; readonly replacements: number }> {
+  const file = { writes: [] as string[], replacements: 0 };
+  await page.route("**/api/v2/**", async (route) => {
+    const request = route.request();
+    if (request.method() === "PUT" && request.url().includes("/files/")) {
+      file.writes.push(request.url());
+    }
+    const response = await route.fetch();
+    const body = await response.text();
+    if (!body.includes('"blocks.json"')) {
+      await route.fulfill({ response, body });
+      return;
+    }
+    const json = JSON.parse(body, (_key, value: unknown) => {
+      if (typeof value === "object" && value !== null && "content" in value && "path" in value) {
+        file.replacements += 1;
+        return { ...value, content };
+      }
+      return value;
+    }) as unknown;
+    await route.fulfill({ response, json });
+  });
+  return file;
+}
+
+async function openCourseBlocksTask(page: Page): Promise<void> {
+  const courses = page.locator('section[aria-label="Meine Kurse und Aufgaben"]');
+  await courses.getByRole("button", { name: /Kl\. 6/ }).first().click();
+  await courses
+    .getByRole("button", { name: /^(Öffnen|Weiterarbeiten)$/i })
+    .first()
+    .click();
 }
 
 /** Reads the nesting from the page: `Wiederhole 4 mal(…)`, both parts of a condition with `|`. */
@@ -58,7 +123,7 @@ test.describe("Blocks puzzle editor (#148)", () => {
     }) => {
       const pageErrors = trackPageErrors(page);
       await openBlocks(page, VIEWPORTS.tabletPortrait);
-      await page.getByLabel("Block-Vorlage auswählen").selectOption("maze");
+      await loadTemplate(page, "maze");
       await expect(blockButton(page, "Solange nicht am Ziel?")).toBeVisible();
       await deleteAllBlocks(page);
       await expect(program(page).getByRole("button", { name: /^Hier einfügen/ })).toHaveCount(1);
@@ -141,6 +206,125 @@ test.describe("Blocks puzzle editor (#148)", () => {
     }
   });
 
+  test.describe("steady under the finger", () => {
+    test.use({ hasTouch: true });
+
+    test("moving the insertion mark never moves the tapped element", async ({ page }) => {
+      await openBlocks(page, VIEWPORTS.tabletPortrait);
+      await loadTemplate(page, "maze");
+      const seams = program(page).getByRole("button", { name: /^Hier einfügen/ });
+      const count = await seams.count();
+      expect(count).toBeGreaterThan(8);
+      for (let index = 0; index < count; index += 1) {
+        const seam = seams.nth(index);
+        expect(await measureShiftOnTap(page, seam), `insertion point ${index}`).toBeLessThan(1);
+        await expect(seam).toHaveAttribute("aria-pressed", "true");
+      }
+
+      // An opened "Sonst" stays open when the mark leaves it for a place further down.
+      await program(page).getByRole("button", { name: /Sonst-Teil öffnen/ }).first().tap();
+      const last = seams.last();
+      expect(await measureShiftOnTap(page, last)).toBeLessThan(1);
+
+      const rows = program(page).locator(".oide-blk-name");
+      for (let index = 0; index < (await rows.count()); index += 2) {
+        expect(await measureShiftOnTap(page, rows.nth(index)), `block ${index}`).toBeLessThan(1);
+      }
+    });
+
+    test("tapping into a value field does not move it", async ({ page }) => {
+      await openBlocks(page, VIEWPORTS.tabletPortrait);
+      await seamAfter(page, "Stiftfarbe Blau").tap();
+      const field = program(page).getByRole("spinbutton", { name: "Grad links" });
+      expect(await measureShiftOnTap(page, field)).toBeLessThan(1);
+      await expect(field).toBeFocused();
+    });
+
+    test("the bin only deletes what is selected and shows the place afterwards", async ({
+      page,
+    }) => {
+      await openBlocks(page, VIEWPORTS.tabletPortrait);
+      await blockButton(page, "Gehe 80 vor").tap();
+      const bin = page.getByRole("button", { name: "Block löschen" });
+      await expect(bin).toHaveAttribute("aria-disabled", "false");
+
+      // The mark moves elsewhere: nothing is selected any more
+      await seamAfter(page, "Sage Sechseck fertig!").tap();
+      await expect(program(page).locator("[data-selected=true]")).toHaveCount(0);
+      await expect(bin).toHaveAttribute("aria-disabled", "true");
+      await bin.tap({ force: true });
+      await expect(blockButton(page, "Gehe 80 vor")).toBeVisible();
+
+      // A selected block that was scrolled away: the view follows to where it was
+      for (let index = 0; index < 6; index += 1) {
+        await paletteButton(page, "Gehe 60 vor").tap();
+      }
+      await blockButton(page, "Stiftfarbe Blau").tap();
+      await program(page).evaluate((tree) => {
+        tree.scrollTop = tree.scrollHeight;
+      });
+      await expect(blockButton(page, "Stiftfarbe Blau")).not.toBeInViewport();
+      await bin.tap();
+      await expect(blockButton(page, "Stiftfarbe Blau")).toHaveCount(0);
+      await expect(activeMark(page).getByRole("button")).toBeInViewport({ ratio: 0.9 });
+    });
+
+    test("names the insertion point while it is out of sight and leads back to it", async ({
+      page,
+    }) => {
+      await openBlocks(page, VIEWPORTS.tabletPortrait);
+      const hint = page.getByRole("button", { name: /^Einfügestelle zeigen/ });
+      for (let index = 0; index < 6; index += 1) {
+        await paletteButton(page, "Gehe 60 vor").tap();
+      }
+      await seamAfter(page, "Stiftfarbe Blau").tap();
+      await expect(hint).toHaveCount(0);
+      await program(page).evaluate((tree) => {
+        tree.scrollTop = tree.scrollHeight;
+      });
+      await expect(hint).toHaveAccessibleName("Einfügestelle zeigen: nach „Stiftfarbe Blau“");
+      await hint.tap();
+      await expect(activeMark(page).getByRole("button")).toBeInViewport({ ratio: 0.9 });
+      await expect(activeMark(page).getByRole("button")).toBeFocused();
+      await expect(hint).toHaveCount(0);
+    });
+
+    test("tapping the spine or the foot of a bracket selects the bracket", async ({ page }) => {
+      await openBlocks(page, VIEWPORTS.tabletPortrait);
+      const loop = program(page).locator("[data-bracket=true]");
+      const loopName = blockButton(page, "Wiederhole 6 mal");
+      for (const part of ["spine", "foot"]) {
+        await blockButton(page, "Stiftfarbe Blau").tap();
+        await expect(loopName).toHaveAttribute("aria-pressed", "false");
+        const box = (await loop.boundingBox())!;
+        await loop.tap({
+          position: part === "spine" ? { x: 8, y: box.height / 2 } : { x: 120, y: box.height - 24 },
+        });
+        await expect(loopName, part).toHaveAttribute("aria-pressed", "true");
+      }
+    });
+  });
+
+  test("loading a template asks before it deletes blocks", async ({ page }) => {
+    await openBlocks(page, VIEWPORTS.laptop);
+    await templateSelect(page).selectOption("maze");
+    await expect(replaceDialog(page).getByRole("button", { name: "Abbrechen" })).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(replaceDialog(page)).toHaveCount(0);
+    await expect(blockButton(page, "Gehe 80 vor")).toBeVisible();
+    await expect(templateSelect(page)).toHaveValue("hexagon");
+
+    await loadTemplate(page, "maze");
+    await expect(blockButton(page, "Solange nicht am Ziel?")).toBeVisible();
+    await expect(templateSelect(page)).toHaveValue("maze");
+
+    // Nothing to lose, nothing to ask
+    await deleteAllBlocks(page);
+    await templateSelect(page).selectOption("hexagon");
+    await expect(blockButton(page, "Gehe 80 vor")).toBeVisible();
+    await expect(replaceDialog(page)).toHaveCount(0);
+  });
+
   test("keyboard: select, move into and out of a loop, delete, focus stays in place", async ({
     page,
   }) => {
@@ -178,6 +362,37 @@ test.describe("Blocks puzzle editor (#148)", () => {
     await steps.fill("");
     await steps.blur();
     await expect(steps).toHaveValue("12.5");
+
+    // The smallest pen is 1: "0.5" must become 1, not "1" followed by ".5"
+    const width = program(page).getByRole("spinbutton", { name: "Stiftdicke" });
+    await width.fill("");
+    await width.pressSequentially("0.5");
+    await expect(width).toHaveValue("0.5");
+    await width.blur();
+    await expect(width).toHaveValue("1");
+    await expect(blockButton(page, "Stiftdicke 1")).toBeVisible();
+  });
+
+  test("selection and insertion mark do not follow into another program", async ({ page }) => {
+    await page.setViewportSize({ width: 1024, height: 768 });
+    // The course task holds the same template, so all block ids exist in both programs.
+    const file = await replaceBlocksFile(page, createDefaultBlocksSource());
+    await loginAsDevStudentOnHome(page);
+    await page
+      .getByRole("navigation", { name: "Schnellauswahl Werkstätten" })
+      .getByRole("button", { name: "Blöcke" })
+      .click();
+    await seamAfter(page, "Stiftfarbe Blau").click();
+
+    // Straight from one program into the other, without the start page in between
+    await page.getByRole("button", { name: "Seitenleiste öffnen" }).click();
+    const tasks = page.locator('section[aria-label="Kurse und Aufgaben"]');
+    const course = tasks.getByLabel("Kurs auswählen");
+    await course.selectOption({ label: await course.locator("option", { hasText: "Kl. 6" }).first().innerText() });
+    await tasks.getByRole("button", { name: /\(blocks\)/ }).first().click();
+    await expect.poll(() => file.replacements).toBeGreaterThan(0);
+    await expect(seamAfter(page, "Sage Sechseck fertig!")).toHaveAttribute("aria-pressed", "true");
+    await expect(seamAfter(page, "Stiftfarbe Blau")).toHaveAttribute("aria-pressed", "false");
   });
 
   test("a program that cannot be read is shown read-only and never overwritten", async ({
@@ -186,42 +401,18 @@ test.describe("Blocks puzzle editor (#148)", () => {
     const pageErrors = trackPageErrors(page);
     await page.setViewportSize({ width: 1024, height: 768 });
 
-    const writes: string[] = [];
-    let brokenFiles = 0;
-    await page.route("**/api/v2/**", async (route) => {
-      const request = route.request();
-      if (request.method() === "PUT" && request.url().includes("/files/")) {
-        writes.push(request.url());
-      }
-      const response = await route.fetch();
-      const body = await response.text();
-      if (!body.includes('"blocks.json"')) {
-        await route.fulfill({ response, body });
-        return;
-      }
-      // Cut the pupil's program in half, as after an interrupted write.
-      const json = JSON.parse(body, (_key, value: unknown) => {
-        if (typeof value === "object" && value !== null && "content" in value && "path" in value) {
-          brokenFiles += 1;
-          return { ...value, content: '{"schema":"oide.blocks.v1","mode":"turtle","fibers":[{"id":' };
-        }
-        return value;
-      }) as unknown;
-      await route.fulfill({ response, json });
-    });
-
+    // Cut the pupil's program in half, as after an interrupted write.
+    const file = await replaceBlocksFile(
+      page,
+      '{"schema":"oide.blocks.v1","mode":"turtle","fibers":[{"id":',
+    );
     await loginAsDevStudentOnHome(page);
-    const courses = page.locator('section[aria-label="Meine Kurse und Aufgaben"]');
-    await courses.getByRole("button", { name: /Kl\. 6/ }).first().click();
-    await courses
-      .getByRole("button", { name: /^(Öffnen|Weiterarbeiten)$/i })
-      .first()
-      .click();
+    await openCourseBlocksTask(page);
 
     await expect(
       page.getByText("Programm konnte nicht gelesen werden — bitte Seite neu laden."),
     ).toBeVisible();
-    expect(brokenFiles).toBeGreaterThan(0);
+    expect(file.replacements).toBeGreaterThan(0);
 
     // No stand-in program, nothing to insert, no template that would replace the file
     await expect(program(page)).toHaveCount(0);
@@ -232,7 +423,7 @@ test.describe("Blocks puzzle editor (#148)", () => {
     // Leaving the page flushes pending saves; there must be none.
     await page.getByRole("button", { name: "Startseite", exact: true }).click();
     await expect(page.locator('header[aria-label="Startseite"]')).toBeVisible();
-    expect(writes).toEqual([]);
+    expect(file.writes).toEqual([]);
     expect(pageErrors).toEqual([]);
   });
 });
