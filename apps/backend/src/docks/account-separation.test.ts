@@ -107,6 +107,54 @@ async function makeSchool(defaultVersion: LtiVersion) {
     return res.json<{ principal: Account }>().principal;
   };
 
+  const sendLaunch = async (person: Person, ltiVersion = defaultVersion) => {
+    if (ltiVersion === "lti13") {
+      const login = await post("/dock/lti13/login", {
+        iss: MOODLE,
+        client_id: "key",
+        login_hint: "h",
+      });
+      const auth = new URL(String(login.headers.location));
+      const idToken = await sign(
+        {
+          sub: person.sub,
+          nonce: auth.searchParams.get("nonce"),
+          preferred_username: person.username,
+          email: person.email,
+          [`${CLAIM}/message_type`]: "LtiResourceLinkRequest",
+          [`${CLAIM}/version`]: "1.3.0",
+          [`${CLAIM}/deployment_id`]: "1",
+          [`${CLAIM}/roles`]: ["http://purl.imsglobal.org/vocab/lis/v2/membership#Learner"],
+          [`${CLAIM}/context`]: { id: "course-1" },
+        },
+        MOODLE,
+        "key",
+      );
+      return post("/dock/lti13/launch", {
+        id_token: idToken,
+        state: auth.searchParams.get("state")!,
+      });
+    }
+    const params: Record<string, string> = {
+      lti_message_type: "basic-lti-launch-request",
+      lti_version: "LTI-1p0",
+      oauth_consumer_key: "key",
+      oauth_signature_method: "HMAC-SHA1",
+      oauth_timestamp: String(Math.floor(Date.now() / 1000)),
+      oauth_nonce: crypto.randomUUID(),
+      user_id: person.sub,
+      roles: "Learner",
+      context_id: "course-1",
+      ...(person.username !== undefined ? { ext_user_username: person.username } : {}),
+      ...(person.email !== undefined ? { lis_person_contact_email_primary: person.email } : {}),
+    };
+    const url = `https://${HOST}/dock/lti11/launch`;
+    return post("/dock/lti11/launch", {
+      ...params,
+      oauth_signature: computeOAuth1aSignature("POST", url, params, "secret"),
+    });
+  };
+
   return {
     backend,
     schoolId,
@@ -130,54 +178,9 @@ async function makeSchool(defaultVersion: LtiVersion) {
       expect(callback.statusCode).toBe(303);
       return redeem(callback.headers.location);
     },
-    launch: async (person: Person, ltiVersion = defaultVersion): Promise<Account> => {
-      if (ltiVersion === "lti13") {
-        const login = await post("/dock/lti13/login", {
-          iss: MOODLE,
-          client_id: "key",
-          login_hint: "h",
-        });
-        const auth = new URL(String(login.headers.location));
-        const idToken = await sign(
-          {
-            sub: person.sub,
-            nonce: auth.searchParams.get("nonce"),
-            preferred_username: person.username,
-            email: person.email,
-            [`${CLAIM}/message_type`]: "LtiResourceLinkRequest",
-            [`${CLAIM}/version`]: "1.3.0",
-            [`${CLAIM}/deployment_id`]: "1",
-            [`${CLAIM}/roles`]: ["http://purl.imsglobal.org/vocab/lis/v2/membership#Learner"],
-            [`${CLAIM}/context`]: { id: "course-1" },
-          },
-          MOODLE,
-          "key",
-        );
-        const res = await post("/dock/lti13/launch", {
-          id_token: idToken,
-          state: auth.searchParams.get("state")!,
-        });
-        expect(res.statusCode).toBe(303);
-        return redeem(res.headers.location);
-      }
-      const params: Record<string, string> = {
-        lti_message_type: "basic-lti-launch-request",
-        lti_version: "LTI-1p0",
-        oauth_consumer_key: "key",
-        oauth_signature_method: "HMAC-SHA1",
-        oauth_timestamp: String(Math.floor(Date.now() / 1000)),
-        oauth_nonce: crypto.randomUUID(),
-        user_id: person.sub,
-        roles: "Learner",
-        context_id: "course-1",
-        ...(person.username !== undefined ? { ext_user_username: person.username } : {}),
-        ...(person.email !== undefined ? { lis_person_contact_email_primary: person.email } : {}),
-      };
-      const url = `https://${HOST}/dock/lti11/launch`;
-      const res = await post("/dock/lti11/launch", {
-        ...params,
-        oauth_signature: computeOAuth1aSignature("POST", url, params, "secret"),
-      });
+    sendLaunch,
+    launch: async (person: Person, ltiVersion?: LtiVersion): Promise<Account> => {
+      const res = await sendLaunch(person, ltiVersion);
       expect(res.statusCode).toBe(303);
       return redeem(res.headers.location);
     },
@@ -219,6 +222,23 @@ describe.each(["lti13", "lti11"] as const)("accounts from Moodle and school sign
     expect((await school.launch(person)).userId).toBe(teacher.userId);
     const otherVersion = version === "lti13" ? "lti11" : "lti13";
     expect((await school.launch(person, otherVersion)).userId).toBe(teacher.userId);
+  });
+
+  it("rejects the launch while the matching school account is locked, and links it afterwards", async () => {
+    const school = await makeSchool(version);
+    const teacher = await school.signOn({ sub: "t", username: "teacher", email: TEACHER_EMAIL }, "teacher");
+    const setLocked = (locked: 0 | 1) =>
+      school.backend.dbManager.writeTx((db) =>
+        db.prepare("UPDATE users SET is_locked = ? WHERE id = ?").run(locked, Number(teacher.userId)),
+      );
+    const person = { sub: "10", email: TEACHER_EMAIL };
+    setLocked(1);
+    const rejected = await school.sendLaunch(person);
+    expect(rejected.statusCode).toBe(403);
+    expect(rejected.json<{ code: string }>().code).toBe("account_locked");
+    // Nothing is left behind that would keep the person apart from the school account.
+    setLocked(0);
+    expect((await school.launch(person)).userId).toBe(teacher.userId);
   });
 
   it("does not link when several school accounts share the email", async () => {

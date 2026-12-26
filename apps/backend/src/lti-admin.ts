@@ -39,6 +39,7 @@ Angaben für add und update:
   --name <Name>            frei wählbarer Name für die Liste
   --url <Adresse>          Startadresse von Moodle, z. B. https://moodle.example.org
   --link-accounts on|off   Konten über die E-Mail-Adresse mit der Schulanmeldung verknüpfen (sonst off)
+  --confirm-new-accounts   nur bei update --url: hinnehmen, dass alle ein neues Konto bekommen
 
 Nur LTI 1.3 (Werte zeigt Moodle nach dem Anlegen des Tools an):
   --client-id <ID>         Client-ID
@@ -65,6 +66,7 @@ const OPTIONS = {
   "generate-secret": { type: "boolean" },
   "secret-file": { type: "string" },
   "link-accounts": { type: "string" },
+  "confirm-new-accounts": { type: "boolean" },
 } as const;
 
 type OptionName = keyof typeof OPTIONS;
@@ -417,12 +419,22 @@ async function execute(args: readonly string[], io: LtiAdminIo): Promise<void> {
     }
 
     if (id !== undefined && command === "unlink") {
-      const count = store.unlinkAccounts(id);
+      const { links: count, activeAgentKeys } = store.unlinkAccounts(id);
       io.out(
         count === 0
           ? "Es gibt keine Verknüpfungen zu lösen."
           : `${count === 1 ? "1 Verknüpfung" : `${count} Verknüpfungen`} gelöst. Die Konten der Schulanmeldung behalten alle Arbeiten. Wer das nächste Mal aus Moodle startet, bekommt ein eigenes, leeres Konto.`,
       );
+      if (activeAgentKeys.length > 0) {
+        const total = activeAgentKeys.length;
+        io.out("");
+        io.out(
+          `Achtung: Zu diesen Konten ${total === 1 ? "gehört 1 aktiver Agent-Schlüssel, der" : `gehören ${total} aktive Agent-Schlüssel, die`} weiter gültig ${total === 1 ? "bleibt" : "bleiben"}. Bitte mit den Lehrkräften prüfen, ob sie alle bekannt sind, und unbekannte widerrufen:`,
+        );
+        for (const key of activeAgentKeys) {
+          io.out(`  ${key.publicId}  ${key.name.replace(/\p{C}/gu, "")}`);
+        }
+      }
       return;
     }
 
@@ -450,6 +462,9 @@ async function execute(args: readonly string[], io: LtiAdminIo): Promise<void> {
       throw new PlatformInputError("Es ist nichts zum Ändern angegeben. Hilfe: --help");
     }
     rejectForeignOptions(options, version);
+    if (options.has("confirm-new-accounts") && (before === undefined || !options.has("url"))) {
+      throw new PlatformInputError("--confirm-new-accounts gibt es nur bei update mit --url.");
+    }
     if (before === undefined) {
       requireIdeOrigin(config);
     }
@@ -463,17 +478,13 @@ async function execute(args: readonly string[], io: LtiAdminIo): Promise<void> {
       authEndpoint: options.get("auth-url"),
       jwksUri: options.get("jwks-url"),
       secret,
+      confirmNewAccounts: options.has("confirm-new-accounts"),
       linkAccounts: parseLinkAccounts(options.get("link-accounts")),
     };
     const platform = id === undefined ? store.add(version, input) : store.update(id, input);
 
     io.out(id === undefined ? "Eingetragen und eingeschaltet:" : "Geändert:");
     printPlatform(platform, io);
-    if (before !== undefined && before.issuer !== platform.issuer) {
-      io.out(
-        "Achtung: Konten hängen an der Moodle-Adresse. Wer sich ab jetzt über die neue Adresse anmeldet, bekommt ein neues Konto ohne die bisherigen Arbeiten.",
-      );
-    }
     if (id === undefined) {
       io.out("");
       printMoodleValues(config, version, io, platform);

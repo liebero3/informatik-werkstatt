@@ -28,6 +28,14 @@ export interface PlatformInput {
   /** LTI 1.1 shared secret in plain text. */
   readonly secret?: string | undefined;
   readonly linkAccounts?: boolean | undefined;
+  /** The operator accepts that a new LMS address gives everyone a new account. */
+  readonly confirmNewAccounts?: boolean | undefined;
+}
+
+export interface UnlinkResult {
+  readonly links: number;
+  /** Agent keys of the unlinked accounts that still work; the operator decides about them. */
+  readonly activeAgentKeys: ReadonlyArray<{ readonly publicId: string; readonly name: string }>;
 }
 
 export interface PlatformSummary {
@@ -215,7 +223,7 @@ function assertUnique(
     .prepare(`${SELECT_LTI} AND dock_kind = ? AND client_id = ?`)
     .all(kind, clientId) as unknown as PlatformRow[];
   const other = rows.find(
-    (row) => row.id !== ownId && (kind === "lti11" || normalizeIssuer(row.issuer) === issuer),
+    (row) => row.id !== ownId && (kind === "lti11" || normalizeIssuer(row.issuer) === normalizeIssuer(issuer)),
   );
   if (other !== undefined) {
     throw new PlatformInputError(
@@ -296,15 +304,33 @@ export class LtiPlatformStore {
    * the next launch gets an account of its own. Locked accounts stay linked, otherwise a launch
    * would get around the lock.
    */
-  unlinkAccounts(id: number): number {
+  unlinkAccounts(id: number): UnlinkResult {
     return this.dbManager.writeTx((db) => {
       const row = requireRow(db, id);
-      if (row.trusted_federation === 1) {
+      const stillLinking = (
+        db
+          .prepare(`${SELECT_LTI} AND dock_kind = ? AND trusted_federation = 1 ORDER BY id`)
+          .all(row.dock_kind) as unknown as PlatformRow[]
+      ).filter((other) => normalizeIssuer(other.issuer) === normalizeIssuer(row.issuer));
+      if (stillLinking.length > 0) {
+        const names = stillLinking.map((other) => `Plattform ${other.id} („${other.name}“)`);
+        const commands = stillLinking.map((other) => `update ${other.id} --link-accounts off`);
         throw new PlatformInputError(
-          `Das Verknüpfen ist noch eingeschaltet, der nächste Start würde die Konten wieder verbinden. Bitte zuerst: update ${id} --link-accounts off`,
+          `Das Verknüpfen ist für diese Moodle-Adresse noch eingeschaltet: ${names.join(", ")}. Der nächste Start würde die Konten wieder verbinden. Bitte zuerst: ${commands.join(" und ")}`,
         );
       }
       const links = findLinks(db, row);
+      const activeAgentKeys: Array<{ publicId: string; name: string }> = [];
+      const selectKeys = db.prepare(
+        `SELECT public_id AS publicId, name FROM agent_keys
+          WHERE owner_user_id = ? AND revoked_at IS NULL AND expires_at > ? ORDER BY id`,
+      );
+      const nowIso = new Date().toISOString();
+      for (const userId of new Set(links.map((link) => link.user_id))) {
+        activeAgentKeys.push(
+          ...(selectKeys.all(userId, nowIso) as Array<{ publicId: string; name: string }>),
+        );
+      }
       for (const link of links) {
         db.prepare("DELETE FROM external_identities WHERE id = ?").run(link.id);
         db.prepare("DELETE FROM sessions WHERE user_id = ? AND auth_method = ?").run(
@@ -315,7 +341,7 @@ export class LtiPlatformStore {
           link.user_id,
         );
       }
-      return links.length;
+      return { links: links.length, activeAgentKeys };
     }, "lti-admin:unlink-accounts");
   }
 
@@ -345,9 +371,26 @@ export class LtiPlatformStore {
     const name = pick(input.name, current?.name, "Es fehlt --name.", (v) =>
       checkText("Der Name (--name)", v, true),
     );
-    const issuer = pick(input.url, current?.issuer, "Es fehlt --url (Adresse von Moodle).", (v) =>
-      checkBaseUrl(v, this.config),
-    );
+    const issuer = pick(input.url, current?.issuer, "Es fehlt --url (Adresse von Moodle).", (v) => {
+      const entered = checkBaseUrl(v, this.config);
+      // Accounts hang on the stored spelling, so the same address must not replace it.
+      return current !== null && normalizeIssuer(current.issuer) === entered
+        ? current.issuer
+        : entered;
+    });
+    if (current !== null && issuer !== current.issuer && input.confirmNewAccounts !== true) {
+      const { accounts } = db
+        .prepare(
+          `SELECT COUNT(DISTINCT user_id) AS accounts FROM external_identities
+            WHERE provider = ? AND issuer = ?`,
+        )
+        .get(kind, current.issuer) as { accounts: number };
+      if (accounts > 0) {
+        throw new PlatformInputError(
+          `Es wurde nichts geändert. An der bisherigen Moodle-Adresse ${accounts === 1 ? "hängt 1 Konto" : `hängen ${accounts} Konten`}. Mit der neuen Adresse bekommen alle ein neues Konto und sehen ihre bisherigen Arbeiten nicht mehr. Wenn das so sein soll, denselben Befehl mit --confirm-new-accounts wiederholen.`,
+        );
+      }
+    }
     const clientOption = kind === "lti11" ? "--consumer-key" : "--client-id";
     const clientId = pick(input.clientId, current?.client_id, `Es fehlt ${clientOption}.`, (v) =>
       checkText(`Der Wert von ${clientOption}`, v, false),

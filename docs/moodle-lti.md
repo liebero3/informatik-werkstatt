@@ -153,7 +153,7 @@ lti-admin enable 1
 
 `update` ändert nur, was angegeben ist. Wurde das Tool in Moodle gelöscht und neu angelegt, hat es eine neue Client-ID und Deployment-ID; beide gehören dann mit `update` eingetragen. Adressen, die mit `--auth-url` oder `--jwks-url` selbst gesetzt wurden, bleiben auch bei einer neuen `--url` erhalten.
 
-Vorsicht bei `update` mit `--url`: Die Konten der Lernenden hängen an der Moodle-Adresse. Nach einer Änderung bekommen alle ein neues Konto.
+Vorsicht bei `update` mit `--url`: Die Konten der Lernenden hängen an der Moodle-Adresse. Gibt es schon welche, ändert der Befehl zunächst nichts und nennt ihre Zahl. Erst mit `--confirm-new-accounts` gilt die neue Adresse, und alle bekommen ein neues Konto.
 
 `disable` lehnt neue Starts ab. Wer schon angemeldet ist, bleibt es bis zum Ende der Sitzung. Löschen kann der Befehl nicht, weil daran die Zuordnung der Kurse und Aufgaben hängt.
 
@@ -178,7 +178,9 @@ lti-admin update 1 --link-accounts off
 lti-admin unlink 1
 ```
 
-`unlink` trennt alle Konten dieser Plattform von der Schulanmeldung und beendet ihre aus Moodle gestarteten Sitzungen, also besser nicht während des Unterrichts. Arbeiten gehen nicht verloren: Sie bleiben im Konto der Schulanmeldung und sind nach einer Anmeldung direkt in der Werkstatt wieder da. Beim nächsten Start aus Moodle entsteht ein eigenes, leeres Konto. Gesperrte Konten bleiben verknüpft, damit niemand eine Sperre umgeht.
+`unlink` trennt alle Konten dieser Plattform von der Schulanmeldung und beendet ihre aus Moodle gestarteten Sitzungen, also besser nicht während des Unterrichts. Arbeiten gehen nicht verloren: Sie bleiben im Konto der Schulanmeldung und sind nach einer Anmeldung direkt in der Werkstatt wieder da. Beim nächsten Start aus Moodle entsteht ein eigenes, leeres Konto. Gesperrte Konten bleiben verknüpft, damit niemand eine Sperre umgeht. Gibt es für dieselbe Moodle-Adresse weitere Plattformen mit eingeschaltetem Verknüpfen, nennt der Befehl sie; dort muss es zuerst ebenfalls aus sein.
+
+Agent-Schlüssel, die mit einem der Konten angelegt wurden, gelten nach `unlink` weiter. Der Befehl zählt die aktiven auf. Bitte mit den Lehrkräften prüfen, ob alle bekannt sind, und unbekannte widerrufen.
 
 ## Werkstatt in die Moodle-Seite einbetten
 
@@ -200,6 +202,7 @@ Statt der Werkstatt erscheint dann eine kurze technische Meldung mit einem `code
 | `invalid_deployment_id` | Die Deployment-ID ist eine andere als in Moodle. Mit `update` berichtigen. |
 | `invalid_id_token` | Die Werkstatt kann die Schlüsseladresse von Moodle nicht abrufen oder die Uhr eines Servers geht falsch. |
 | `invalid_or_replayed_state` | Die Seite wurde neu geladen oder der Start hat länger als zwei Minuten gedauert. Aus Moodle neu öffnen. |
+| `account_locked` | Das Konto in der Werkstatt ist gesperrt. Nach dem Entsperren klappt der Start wieder mit demselben Konto. |
 | `unknown_lti11_consumer` | Der Anwenderschlüssel ist unbekannt oder die Plattform ausgeschaltet. |
 | `invalid_oauth_signature` | Das Geheimnis in Moodle ist ein anderes, die Tool-URL beginnt nicht mit `https://` oder die Uhr eines Servers geht mehr als fünf Minuten falsch. |
 | `replayed_oauth_nonce` | Derselbe Start wurde zweimal gesendet, zum Beispiel durch Neuladen der Seite. Aus Moodle neu öffnen. |

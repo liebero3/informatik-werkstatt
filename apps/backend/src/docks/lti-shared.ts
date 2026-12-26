@@ -271,12 +271,11 @@ export function resolveLtiLaunchIdentityAndBindings(
                 AND (user_id = ? OR email = ? COLLATE NOCASE)`,
           )
           .get(input.platform.issuer, input.externalSubject, match.id, email) !== undefined;
-      if (
-        match !== undefined &&
-        match.is_ephemeral === 0 &&
-        match.is_locked === 0 &&
-        !claimedByOther
-      ) {
+      if (match !== undefined && match.is_ephemeral === 0 && !claimedByOther) {
+        if (match.is_locked === 1) {
+          // A separate account would get around the lock and stay separate after it is lifted.
+          throw new UserLockedError(match.id);
+        }
         userId = match.id;
         db.prepare(
           `INSERT INTO external_identities (

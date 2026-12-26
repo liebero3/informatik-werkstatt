@@ -394,12 +394,12 @@ describe("lti-admin: input checks", () => {
     expect(renamed.out).toContain("Plattform 1: Neu");
     expect(renamed.out).toContain("https://keys.example.org/moodle.json");
     expect(renamed.out).toContain("ja, über die E-Mail-Adresse");
-    expect(renamed.out).not.toContain("Konten hängen");
 
+    // Nobody has launched yet, so there are no accounts to lose.
     const moved = await bench.run(["update", "1", "--url", "https://neu.example.org/moodle"]);
+    expect(moved.err).toBe("");
     expect(moved.out).toContain("https://neu.example.org/moodle/mod/lti/auth.php");
     expect(moved.out).toContain("https://keys.example.org/moodle.json");
-    expect(moved.out).toContain("Konten hängen an der Moodle-Adresse");
     expect((await bench.run(["update", "1", "--version", "1.1"])).err).toContain("nicht ändern");
     expect((await bench.run(["update", "1"])).err).toContain("nichts zum Ändern");
   });
@@ -619,6 +619,98 @@ describe("lti-admin: details that decide whether a launch works", () => {
     expect(teacher).toEqual({ school_role: "teacher", courses: 1 });
     expect((await redeem(backend, String((await launchLti11(backend, "k1", SECRET, { user_id: "99" })).headers.location))).userId).toBe(own.userId);
     expect((await bench.run(["unlink", "1"])).out).toContain("keine Verknüpfungen");
+  });
+
+  it("asks before a new Moodle address separates people from their accounts", async () => {
+    const bench = makeBench();
+    const backend = await bench.start();
+    await bench.run(ADD11, { stdin: SECRET });
+    const before = await redeem(backend, String((await launchLti11(backend, "k1", SECRET)).headers.location));
+    const move = ["update", "1", "--url", "https://neu.example.org"];
+    const asked = await bench.run(move);
+    expect(asked.code).toBe(1);
+    expect(asked.err).toContain("1 Konto");
+    expect(asked.err).toContain("--confirm-new-accounts");
+    expect((await bench.run(["list"])).out).toContain("https://moodle.example.org");
+    expect((await bench.run(["update", "1", "--name", "N", "--confirm-new-accounts"])).err).toContain(
+      "nur bei update mit --url",
+    );
+
+    expect((await bench.run([...move, "--confirm-new-accounts"])).code).toBe(0);
+    const after = await redeem(backend, String((await launchLti11(backend, "k1", SECRET)).headers.location));
+    expect(after.userId).not.toBe(before.userId);
+  });
+
+  it("keeps the stored spelling when the same Moodle address is entered again", async () => {
+    const bench = makeBench();
+    const backend = await bench.start();
+    await bench.run(ADD11, { stdin: SECRET });
+    backend.dbManager.writeTx((db) =>
+      db.prepare("UPDATE dock_platforms SET issuer = 'https://Moodle.example.org/'").run(),
+    );
+    const before = await redeem(backend, String((await launchLti11(backend, "k1", SECRET)).headers.location));
+    const updated = await bench.run(["update", "1", "--url", "https://moodle.example.org"]);
+    expect(updated.err).toBe("");
+    expect(updated.out).toContain("https://Moodle.example.org/");
+    const after = await redeem(backend, String((await launchLti11(backend, "k1", SECRET)).headers.location));
+    expect(after.userId).toBe(before.userId);
+  });
+
+  it("does not unlink while another platform for the same Moodle still links accounts", async () => {
+    const bench = makeBench();
+    await bench.start();
+    await bench.run(ADD11, { stdin: SECRET });
+    const second = ADD11.map((arg) => (arg === "k1" ? "k2" : arg === "M" ? "Zweites" : arg));
+    await bench.run([...second, "--link-accounts", "on"], { stdin: SECRET });
+    // Other LTI version, other address: neither can restore these links.
+    await bench.run(add13("https://moodle.example.org", "--link-accounts", "on"));
+    const elsewhere = ADD11.map((arg) => (arg === "k1" ? "k4" : arg.replace("moodle.", "other.")));
+    await bench.run([...elsewhere, "--link-accounts", "on"], { stdin: SECRET });
+
+    const refused = await bench.run(["unlink", "1"]);
+    expect(refused.code).toBe(1);
+    expect(refused.err).toContain("Plattform 2 („Zweites“)");
+    expect(refused.err).not.toMatch(/Plattform [134]/);
+    await bench.run(["update", "2", "--link-accounts", "off"]);
+    expect((await bench.run(["unlink", "1"])).code).toBe(0);
+  });
+
+  it("names active agent keys of unlinked accounts and leaves them alone", async () => {
+    const bench = makeBench();
+    const backend = await bench.start();
+    await bench.run(ADD11, { stdin: SECRET });
+    const schoolId = backend.sessionService.ensureDefaultSchool();
+    const makeUser = (username: string) =>
+      backend.sessionService.ensureDemoUser({ username, schoolRole: "teacher" });
+    const [linked, other] = [makeUser("linked"), makeUser("other")];
+    backend.dbManager.writeTx((db) => {
+      const add = db.prepare(
+        "INSERT INTO external_identities (user_id, provider, issuer, external_subject) VALUES (?, ?, ?, ?)",
+      );
+      add.run(linked, "oidc", "https://sso.example.org", "t");
+      add.run(linked, "lti11", "https://moodle.example.org", "17");
+    });
+    const key = (ownerUserId: number, nowMs?: number) =>
+      backend.agentAuthService.createAgentKey({
+        ownerUserId, schoolId, name: "Skript", profile: "gitops-ci", scopes: ["submissions:read"],
+        expiresInDays: 1, ...(nowMs !== undefined ? { nowMs } : {}),
+      });
+    const active = key(linked);
+    const revoked = key(linked);
+    backend.agentAuthService.revokeAgentKey(revoked.publicId, {
+      ownerUserId: linked, schoolId, schoolRole: "teacher",
+    });
+    const expired = key(linked, Date.now() - 5 * 24 * 60 * 60 * 1000);
+    const foreign = key(other);
+
+    const result = await bench.run(["unlink", "1"]);
+    expect(result.out).toContain("1 aktiver Agent-Schlüssel");
+    expect(result.out).toContain(active.publicId);
+    for (const { publicId } of [revoked, expired, foreign]) {
+      expect(result.out).not.toContain(publicId);
+    }
+    expect(result.out).not.toContain(active.token);
+    expect(backend.agentAuthService.authenticateAgentBearer(active.token)).not.toBeNull();
   });
 
   it("runs when started through a symlink or without the file extension", () => {
