@@ -1,0 +1,445 @@
+import { Fragment, type ComponentChildren } from "preact";
+import { useEffect, useState } from "preact/hooks";
+import { ChevronDownIcon, PlayIcon } from "@oide/ui";
+import type { BlockFiber, BlockNode, BlockProgramDocument, ExprNode } from "./ast.js";
+import { BlockIcon, LoopBackIcon } from "./block-icons.js";
+import {
+  describeBlock,
+  describeBranchDe,
+  describePlaceDe,
+  formatExprDe,
+  getBlockTextDe,
+  getFiberTextDe,
+  type BlockPart,
+} from "./block-registry.js";
+import {
+  getBlockBranches,
+  getPointAfter,
+  isSameInsertionPoint,
+  type InsertionBranch,
+  type InsertionPoint,
+} from "./selection.js";
+
+type SlotPart = Extract<BlockPart, { readonly type: "slot" }>;
+
+export interface BlockSlotContext {
+  readonly block: BlockNode;
+  readonly slot: SlotPart;
+  readonly readOnly: boolean;
+  /** Saves a new expression for this slot. */
+  readonly onChange: (expr: ExprNode) => void;
+}
+
+/**
+ * Only `doc` is required. Without callbacks the tree is a plain picture of the program: no
+ * buttons, no fields, no insertion marks. It neither runs nor changes programs itself.
+ */
+export interface BlockTreeViewProps {
+  readonly doc: BlockProgramDocument;
+  readonly readOnly?: boolean;
+  readonly ariaLabel?: string;
+  /** Block chosen by the user. */
+  readonly selectedBlockId?: string | null;
+  /** Block that belongs to the shown program step. */
+  readonly activeBlockId?: string | null;
+  readonly insertionPoint?: InsertionPoint | null;
+  readonly onSelectBlock?: (blockId: string) => void;
+  readonly onSelectInsertionPoint?: (point: InsertionPoint) => void;
+  readonly onUpdateBlock?: (block: BlockNode) => void;
+  readonly onBlockKeyDown?: (blockId: string, event: KeyboardEvent) => void;
+  /** Seam for a drag handle at the left edge of a block (#149). */
+  readonly renderGrip?: (block: BlockNode) => ComponentChildren;
+  /** Seam for richer value slots (#150); return `undefined` to keep the default field. */
+  readonly renderSlot?: (context: BlockSlotContext) => ComponentChildren | undefined;
+  /** Seam for live values at the right edge of a block, e.g. "4 / 18" (#151). */
+  readonly renderBadge?: (block: BlockNode) => ComponentChildren;
+}
+
+function DefaultSlot({ slot, readOnly, onChange }: BlockSlotContext) {
+  const { expr, expected, labelDe, min } = slot;
+  if (!readOnly && expr.kind === "number") {
+    return (
+      <input
+        type="number"
+        class="oide-blk-field oide-blk-field--number"
+        aria-label={labelDe}
+        step="any"
+        {...(min !== undefined ? { min } : {})}
+        value={String(expr.value)}
+        onInput={(e) => {
+          // While typing, the field may be empty or incomplete ("-"): keep the last valid value.
+          const raw = e.currentTarget.value;
+          const value = Number(raw);
+          if (raw.trim() !== "" && Number.isFinite(value) && value !== expr.value) {
+            onChange({ kind: "number", value });
+          }
+        }}
+        onBlur={(e) => {
+          e.currentTarget.value = String(expr.value);
+        }}
+      />
+    );
+  }
+  if (!readOnly && expr.kind === "string") {
+    return (
+      <input
+        type="text"
+        class="oide-blk-field oide-blk-field--text"
+        aria-label={labelDe}
+        maxLength={512}
+        value={expr.value}
+        onInput={(e) => onChange({ kind: "string", value: e.currentTarget.value })}
+      />
+    );
+  }
+  return (
+    <span class="oide-blk-value" data-shape={expected === "boolean" ? "hexagon" : "pill"}>
+      <span>{formatExprDe(expr)}</span>
+    </span>
+  );
+}
+
+function PartView({
+  block,
+  part,
+  tree,
+}: {
+  readonly block: BlockNode;
+  readonly part: BlockPart;
+  readonly tree: BlockTreeViewProps;
+}) {
+  const { onUpdateBlock } = tree;
+  const readOnly = tree.readOnly === true || onUpdateBlock === undefined;
+  switch (part.type) {
+    case "text":
+      return <span class={part.text.startsWith("°") ? "oide-blk-unit" : ""}>{part.text}</span>;
+    case "name":
+      return (
+        <span class="oide-blk-value" data-shape="pill">
+          <span>{part.text}</span>
+        </span>
+      );
+    case "slot": {
+      const context: BlockSlotContext = {
+        block,
+        slot: part,
+        readOnly,
+        onChange: (expr) => onUpdateBlock?.(part.apply(expr)),
+      };
+      return <>{tree.renderSlot?.(context) ?? <DefaultSlot {...context} />}</>;
+    }
+    case "choice": {
+      const current = part.options.find((option) => option.value === part.value);
+      return (
+        <>
+          {part.value.startsWith("#") ? (
+            <span class="oide-blk-swatch" style={{ background: part.value }} />
+          ) : null}
+          {readOnly ? (
+            <span class="oide-blk-value" data-shape="pill">
+              <span>{current?.labelDe ?? part.value}</span>
+            </span>
+          ) : (
+            <select
+              class="oide-blk-field"
+              aria-label={part.labelDe}
+              value={part.value}
+              onChange={(e) => onUpdateBlock(part.apply(e.currentTarget.value))}
+            >
+              {part.options.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.labelDe}
+                </option>
+              ))}
+            </select>
+          )}
+        </>
+      );
+    }
+  }
+}
+
+/** Head row of a block: pictogram and first words select the block, fields stay separate. */
+function BlockRow({
+  block,
+  tree,
+}: {
+  readonly block: BlockNode;
+  readonly tree: BlockTreeViewProps;
+}) {
+  const { onSelectBlock, onBlockKeyDown } = tree;
+  const [first, ...rest] = describeBlock(block).parts;
+  const name = (
+    <>
+      <BlockIcon kind={block.kind} />
+      <span>{first?.type === "text" ? first.text : ""}</span>
+    </>
+  );
+  return (
+    <div class="oide-blk-row" onClick={() => onSelectBlock?.(block.id)}>
+      {tree.renderGrip?.(block)}
+      {onSelectBlock !== undefined ? (
+        // The click bubbles to the row, so keyboard, screen reader and touch share one path.
+        <button
+          type="button"
+          class="oide-blk-name"
+          aria-label={getBlockTextDe(block)}
+          aria-pressed={tree.selectedBlockId === block.id}
+          onKeyDown={(e) => onBlockKeyDown?.(block.id, e)}
+        >
+          {name}
+        </button>
+      ) : (
+        <span class="oide-blk-name">{name}</span>
+      )}
+      {rest.map((part, index) => (
+        <PartView key={index} block={block} part={part} tree={tree} />
+      ))}
+      {tree.renderBadge?.(block)}
+    </div>
+  );
+}
+
+/** One place where a block can be inserted: a "+" on the seam, an empty body or the open mark. */
+function InsertionSlot({
+  point,
+  placeDe,
+  isEmptyList,
+  tree,
+}: {
+  readonly point: InsertionPoint;
+  readonly placeDe: string;
+  readonly isEmptyList: boolean;
+  readonly tree: BlockTreeViewProps;
+}) {
+  const { onSelectInsertionPoint } = tree;
+  if (tree.readOnly === true || onSelectInsertionPoint === undefined) {
+    return isEmptyList ? <p class="oide-blk-empty">noch leer</p> : null;
+  }
+  const isActive = isSameInsertionPoint(tree.insertionPoint, point);
+  return (
+    <div class="oide-blk-seam" data-open={isActive || isEmptyList} data-active={isActive}>
+      <button
+        type="button"
+        class="oide-blk-insert"
+        aria-pressed={isActive}
+        aria-label={`Hier einfügen: ${placeDe}`}
+        onClick={() => onSelectInsertionPoint(point)}
+      >
+        <span class="oide-blk-plus" aria-hidden="true" />
+        {isActive || isEmptyList ? <span>Hier einfügen</span> : null}
+      </button>
+    </div>
+  );
+}
+
+function BlockList({
+  blocks,
+  fiber,
+  container,
+  branch,
+  depth,
+  tree,
+}: {
+  readonly blocks: readonly BlockNode[];
+  readonly fiber: BlockFiber;
+  readonly container?: BlockNode;
+  readonly branch: InsertionBranch;
+  readonly depth: number;
+  readonly tree: BlockTreeViewProps;
+}) {
+  const renderSlot = (index: number) => (
+    <InsertionSlot
+      point={{
+        fiberId: fiber.id,
+        ...(container !== undefined ? { containerBlockId: container.id } : {}),
+        branch,
+        index,
+      }}
+      placeDe={describePlaceDe({ fiber, previous: blocks[index - 1], container, branch })}
+      isEmptyList={blocks.length === 0}
+      tree={tree}
+    />
+  );
+  return (
+    <>
+      {renderSlot(0)}
+      {blocks.map((block, index) => (
+        <Fragment key={block.id}>
+          <BlockView block={block} fiber={fiber} depth={depth} tree={tree} />
+          {renderSlot(index + 1)}
+        </Fragment>
+      ))}
+    </>
+  );
+}
+
+function BlockView({
+  block,
+  fiber,
+  depth,
+  tree,
+}: {
+  readonly block: BlockNode;
+  readonly fiber: BlockFiber;
+  /** Number of enclosing brackets. */
+  readonly depth: number;
+  readonly tree: BlockTreeViewProps;
+}) {
+  const branches = getBlockBranches(block);
+  const { insertionPoint, onSelectInsertionPoint } = tree;
+  const canInsert = tree.readOnly !== true && onSelectInsertionPoint !== undefined;
+  const elseStart: InsertionPoint = {
+    fiberId: fiber.id,
+    containerBlockId: block.id,
+    branch: "elseBody",
+    index: 0,
+  };
+  // An unused "Sonst" stays folded until the insertion mark is placed there.
+  const isElseFolded =
+    block.kind === "if_else" &&
+    block.elseBody.length === 0 &&
+    !(canInsert && isSameInsertionPoint(insertionPoint, elseStart));
+
+  return (
+    <div
+      class="oide-blk"
+      data-block-id={block.id}
+      data-category={describeBlock(block).category}
+      data-bracket={branches.length > 0}
+      data-level={depth % 2 === 0 ? "even" : "odd"}
+      data-selected={tree.selectedBlockId === block.id}
+      data-active={tree.activeBlockId === block.id}
+    >
+      <BlockRow block={block} tree={tree} />
+      {branches
+        .filter(({ branch }) => branch !== "elseBody" || !isElseFolded)
+        .map(({ branch, blocks }) => (
+          <Fragment key={branch}>
+            {branch === "elseBody" ? <div class="oide-blk-row oide-blk-else">Sonst</div> : null}
+            <div class="oide-blk-mouth" role="group" aria-label={describeBranchDe(block, branch)}>
+              <BlockList
+                blocks={blocks}
+                fiber={fiber}
+                container={block}
+                branch={branch}
+                depth={depth + 1}
+                tree={tree}
+              />
+            </div>
+          </Fragment>
+        ))}
+      {branches.length > 0 ? (
+        <div
+          class="oide-blk-foot"
+          onClick={() => {
+            const after = getPointAfter(tree.doc, block.id);
+            if (canInsert && after !== null) {
+              onSelectInsertionPoint(after);
+            }
+          }}
+        >
+          {block.kind === "repeat" || block.kind === "while_do" ? <LoopBackIcon /> : null}
+          {isElseFolded && canInsert ? (
+            <button
+              type="button"
+              class="oide-blk-add-else"
+              aria-label={`+ Sonst-Teil öffnen bei „${getBlockTextDe(block)}“`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectInsertionPoint(elseStart);
+              }}
+            >
+              <span>+ Sonst</span>
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function FiberView({
+  fiber,
+  isFolded,
+  onToggle,
+  tree,
+}: {
+  readonly fiber: BlockFiber;
+  readonly isFolded: boolean;
+  /** Missing when the program has only one script; folding it would hide everything. */
+  readonly onToggle: (() => void) | undefined;
+  readonly tree: BlockTreeViewProps;
+}) {
+  const label = getFiberTextDe(fiber);
+  return (
+    <section class="oide-blk-script" aria-label={label}>
+      <div class="oide-blk-hat">
+        {fiber.trigger === "on_start" ? <PlayIcon size={18} /> : null}
+        <span>{label}</span>
+        {onToggle !== undefined ? (
+          <button
+            type="button"
+            class="oide-blk-fold"
+            aria-expanded={!isFolded}
+            aria-label={`Bausteine von „${label}“ ${isFolded ? "zeigen" : "einklappen"}`}
+            onClick={onToggle}
+          >
+            <ChevronDownIcon size={20} />
+          </button>
+        ) : null}
+      </div>
+      {isFolded ? null : (
+        <BlockList blocks={fiber.blocks} fiber={fiber} branch="blocks" depth={0} tree={tree} />
+      )}
+    </section>
+  );
+}
+
+/**
+ * Draws a block program as nested puzzle pieces: loops and conditions are real C and E brackets
+ * whose coloured spine runs along everything they contain. Layout is plain DOM flow; all sizes
+ * follow the font size, so the beamer can scale the whole tree (`blocks.css`).
+ */
+export function BlockTreeView(props: BlockTreeViewProps) {
+  const { doc, insertionPoint, ariaLabel = "Blockprogramm" } = props;
+  const [foldedIds, setFoldedIds] = useState<readonly string[]>([]);
+  const canFold = doc.fibers.length > 1;
+  // A new mark opens its script again, so inserted blocks never land out of sight.
+  useEffect(() => {
+    if (insertionPoint != null) {
+      setFoldedIds((ids) =>
+        ids.includes(insertionPoint.fiberId)
+          ? ids.filter((id) => id !== insertionPoint.fiberId)
+          : ids,
+      );
+    }
+  }, [insertionPoint]);
+  return (
+    <div
+      class="oide-blk-tree"
+      role="group"
+      aria-label={ariaLabel}
+      data-editable={props.readOnly !== true && props.onSelectInsertionPoint !== undefined}
+    >
+      {doc.fibers.map((fiber) => (
+        <FiberView
+          key={fiber.id}
+          fiber={fiber}
+          isFolded={canFold && foldedIds.includes(fiber.id)}
+          onToggle={
+            canFold
+              ? () =>
+                  setFoldedIds((ids) =>
+                    ids.includes(fiber.id)
+                      ? ids.filter((id) => id !== fiber.id)
+                      : [...ids, fiber.id],
+                  )
+              : undefined
+          }
+          tree={props}
+        />
+      ))}
+    </div>
+  );
+}

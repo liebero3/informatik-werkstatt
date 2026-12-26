@@ -1,5 +1,5 @@
 import type { AutomatonDocument, WordTestCase } from "@oide/edu-modules/automata";
-import type { BlockProgramDocument } from "@oide/edu-modules/blocks";
+import type { BlockProgramDocument } from "@oide/edu-modules/blocks/core";
 import type { SqlDatasetSpec } from "@oide/sql-engine/equivalence";
 import type { SqlProfile } from "@oide/sql-engine/profile";
 
