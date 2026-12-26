@@ -53,54 +53,129 @@ export function normalizeCanonicalSlug(
   return segments.slice(0, 3).join("/");
 }
 
-/**
- * Maps LTI 1.3 URI roles or LTI 1.1 short/URN roles strictly to a course-local
- * `course_memberships.role`.
- *
- * HARD INVARIANT:
- * - `users.school_role` is NEVER promoted to `teacher` from an LTI launch.
- * - `TeachingAssistant` and `ContentDeveloper` ALWAYS map to course-local `tutor`,
- *   NEVER to `teacher`.
- */
-export function mapLtiRolesToCourseRole(roles: readonly string[]): CourseRole {
-  let hasInstructor = false;
-  let hasTutor = false;
+type LaunchCourseRole = Extract<CourseRole, "teacher" | "tutor" | "student">;
 
-  for (const rawRole of roles) {
-    const trimmed = rawRole.trim();
-    if (trimmed.length === 0) {
+/**
+ * Context roles of LTI 1.3 (appendix A.2.3) and LTI 1.1 (appendix A.2.3), written as LTI 1.1
+ * handles `<principal role>[/<sub-role>]`. Technical staff and observers of a course get no
+ * teaching rights.
+ */
+const CONTEXT_ROLES: Readonly<Record<LaunchCourseRole, readonly string[]>> = {
+  teacher: [
+    "Administrator",
+    "Administrator/Administrator",
+    "Instructor",
+    "Instructor/ExternalInstructor",
+    "Instructor/GuestInstructor",
+    "Instructor/Lecturer",
+    "Instructor/PrimaryInstructor",
+    "Instructor/SecondaryInstructor",
+  ],
+  tutor: [
+    "ContentDeveloper",
+    "ContentDeveloper/ContentDeveloper",
+    "ContentDeveloper/ContentExpert",
+    "ContentDeveloper/ExternalContentExpert",
+    "ContentDeveloper/Librarian",
+    "Mentor",
+    "Mentor/ExternalLearningFacilitator",
+    "Mentor/ExternalMentor",
+    "Mentor/ExternalTutor",
+    "Mentor/LearningFacilitator",
+    "Mentor/Mentor",
+    "Mentor/Tutor",
+    "TeachingAssistant",
+    // A sub-role of TeachingAssistant in LTI 1.1 and of Instructor in LTI 1.3.
+    ...["TeachingAssistant", "Instructor"].flatMap((principal) => [
+      `${principal}/Grader`,
+      `${principal}/TeachingAssistant`,
+      `${principal}/TeachingAssistantGroup`,
+      `${principal}/TeachingAssistantOffering`,
+      `${principal}/TeachingAssistantSection`,
+      `${principal}/TeachingAssistantSectionAssociation`,
+      `${principal}/TeachingAssistantTemplate`,
+    ]),
+  ],
+  student: [
+    "Administrator/Developer",
+    "Administrator/ExternalDeveloper",
+    "Administrator/ExternalSupport",
+    "Administrator/ExternalSystemAdministrator",
+    "Administrator/Support",
+    "Administrator/SystemAdministrator",
+    "Learner",
+    "Learner/ExternalLearner",
+    "Learner/GuestLearner",
+    "Learner/Instructor",
+    "Learner/Learner",
+    "Learner/NonCreditLearner",
+    "Manager",
+    "Manager/AreaManager",
+    "Manager/CourseCoordinator",
+    "Manager/ExternalObserver",
+    "Manager/Manager",
+    "Manager/Observer",
+    "Member",
+    "Member/Member",
+    "Mentor/Advisor",
+    "Mentor/Auditor",
+    "Mentor/ExternalAdvisor",
+    "Mentor/ExternalAuditor",
+    "Mentor/ExternalReviewer",
+    "Mentor/Reviewer",
+    "Officer",
+    "Officer/Chair",
+    "Officer/Communications",
+    "Officer/Secretary",
+    "Officer/Treasurer",
+    "Officer/Vice-Chair",
+  ],
+};
+
+const COURSE_ROLE_BY_HANDLE: ReadonlyMap<string, LaunchCourseRole> = new Map(
+  (["teacher", "tutor", "student"] as const).flatMap((role) =>
+    CONTEXT_ROLES[role].map((handle) => [handle.toLowerCase(), role] as const),
+  ),
+);
+
+/** `…/membership#Instructor`, `…/membership/Instructor#Lecturer` (LTI 1.3) */
+const MEMBERSHIP_URI =
+  /^https?:\/\/purl\.imsglobal\.org\/vocab\/lis\/v2\/membership(?:#|\/(?=[^#]+#))([^#/]+)(?:#([^#/]+))?$/;
+/** `Instructor`, `Instructor/Lecturer`, `urn:lti:role:ims/lis/Instructor/Lecturer` (LTI 1.1) */
+const CONTEXT_HANDLE = /^(?:urn:lti:role:ims\/lis\/)?([^:/#]+)(?:\/([^:/#]+))?$/;
+
+/**
+ * Maps the roles of a launch to the course-local `course_memberships.role`, or `null` if none of
+ * them says anything about the course.
+ *
+ * Only context roles count. Roles in the institution or the whole LMS (`institution/person`,
+ * `system/person`, `urn:lti:instrole`, `urn:lti:sysrole`) describe the person, not the course.
+ * A sub-role replaces its principal role, which platforms should send along with it. Otherwise
+ * the strongest role counts.
+ *
+ * HARD INVARIANT: `users.school_role` is NEVER promoted from an LTI launch.
+ */
+export function mapLtiRolesToCourseRole(roles: readonly string[]): LaunchCourseRole | null {
+  const handles = new Set<string>();
+  for (const raw of roles) {
+    const role = raw.trim().toLowerCase();
+    const match = MEMBERSHIP_URI.exec(role) ?? CONTEXT_HANDLE.exec(role);
+    if (match === null) {
       continue;
     }
-    // Extract trailing token after '#' or ':' or '/' (e.g. ".../membership#TeachingAssistant").
-    const hashIdx = trimmed.lastIndexOf("#");
-    const slashIdx = trimmed.lastIndexOf("/");
-    const colonIdx = trimmed.lastIndexOf(":");
-    const splitIdx = Math.max(hashIdx, slashIdx, colonIdx);
-    const token = (splitIdx >= 0 ? trimmed.slice(splitIdx + 1) : trimmed)
-      .trim()
-      .toLowerCase();
-
-    if (token === "instructor" || token === "administrator") {
-      hasInstructor = true;
-    } else if (
-      token === "teachingassistant" ||
-      token === "teaching_assistant" ||
-      token === "contentdeveloper" ||
-      token === "content_developer" ||
-      token === "mentor" ||
-      token === "ta"
-    ) {
-      hasTutor = true;
+    const handle = match[2] === undefined ? match[1]! : `${match[1]!}/${match[2]}`;
+    if (COURSE_ROLE_BY_HANDLE.has(handle)) {
+      handles.add(handle);
     }
   }
-
-  if (hasInstructor) {
-    return "teacher";
+  for (const handle of [...handles]) {
+    const [principal, subRole] = handle.split("/");
+    if (subRole !== undefined) {
+      handles.delete(principal!);
+    }
   }
-  if (hasTutor) {
-    return "tutor";
-  }
-  return "student";
+  const granted = new Set([...handles].map((handle) => COURSE_ROLE_BY_HANDLE.get(handle)));
+  return (["teacher", "tutor", "student"] as const).find((role) => granted.has(role)) ?? null;
 }
 
 export function normalizeModuleKind(raw: string | undefined | null): ModuleKind {
@@ -204,7 +279,7 @@ export function resolveLtiLaunchIdentityAndBindings(
   sessionService: SessionService,
   input: LtiLaunchResolutionInput,
 ): LtiLaunchResolutionResult {
-  const courseRole = mapLtiRolesToCourseRole(input.rawRoles);
+  const statedRole = mapLtiRolesToCourseRole(input.rawRoles);
   const schoolId = input.platform.school_id;
   const nowIso = new Date().toISOString();
 
@@ -407,15 +482,21 @@ export function resolveLtiLaunchIdentityAndBindings(
       );
     }
 
-    // 3. Upsert course-local membership (strictly course-local role).
+    // 3. Upsert course-local membership (strictly course-local role). A launch without a course
+    // role, e.g. by a site administrator who is not enrolled, may enter with the fewest rights
+    // but neither grants nor takes away a role the person already has here.
     db.prepare(
       `INSERT INTO course_memberships (course_id, user_id, role, source, updated_at)
        VALUES (?, ?, ?, 'lti_launch', ?)
        ON CONFLICT(course_id, user_id) DO UPDATE SET
          role = excluded.role,
          source = 'lti_launch',
-         updated_at = excluded.updated_at`,
-    ).run(courseId, userId, courseRole, nowIso);
+         updated_at = excluded.updated_at
+       WHERE ? = 1`,
+    ).run(courseId, userId, statedRole ?? "student", nowIso, statedRole === null ? 0 : 1);
+    const { role: courseRole } = db
+      .prepare("SELECT role FROM course_memberships WHERE course_id = ? AND user_id = ?")
+      .get(courseId, userId) as { role: CourseRole };
 
     // 4. Resolve assignment strictly via dock_bindings or canonical slugs (NEVER numeric LMS IDs!).
     const canonicalAssignmentSlug = normalizeCanonicalSlug(input.assignmentSlug);
@@ -541,7 +622,7 @@ export function resolveLtiLaunchIdentityAndBindings(
             | { course_slug: string; assignment_slug: string }
             | undefined);
 
-    return { userId, courseId, assignmentId, preferredSlug, target };
+    return { userId, courseId, courseRole, assignmentId, preferredSlug, target };
   }, "lti:resolve-launch");
 
   // 5. Mint 30-second one-time handoff code (Safari-ITP safe: zero third-party cookies!).
@@ -576,7 +657,7 @@ export function resolveLtiLaunchIdentityAndBindings(
     userId: resolved.userId,
     courseId: resolved.courseId,
     assignmentId: resolved.assignmentId,
-    courseRole,
+    courseRole: resolved.courseRole,
     exchangeCode: code,
     handoffUrl: `/app/dock-handoff#${fragmentParts.join("&")}`,
   };

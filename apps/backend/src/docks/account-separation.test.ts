@@ -17,6 +17,8 @@ interface Person {
   readonly sub: string;
   readonly username?: string;
   readonly email?: string;
+  /** Roles as the LMS sends them; a learner of the course by default. */
+  readonly roles?: readonly string[];
 }
 
 interface Account {
@@ -124,7 +126,9 @@ async function makeSchool(defaultVersion: LtiVersion) {
           [`${CLAIM}/message_type`]: "LtiResourceLinkRequest",
           [`${CLAIM}/version`]: "1.3.0",
           [`${CLAIM}/deployment_id`]: "1",
-          [`${CLAIM}/roles`]: ["http://purl.imsglobal.org/vocab/lis/v2/membership#Learner"],
+          [`${CLAIM}/roles`]: person.roles ?? [
+            "http://purl.imsglobal.org/vocab/lis/v2/membership#Learner",
+          ],
           [`${CLAIM}/context`]: { id: "course-1" },
         },
         MOODLE,
@@ -143,7 +147,7 @@ async function makeSchool(defaultVersion: LtiVersion) {
       oauth_timestamp: String(Math.floor(Date.now() / 1000)),
       oauth_nonce: crypto.randomUUID(),
       user_id: person.sub,
-      roles: "Learner",
+      roles: (person.roles ?? ["Learner"]).join(","),
       context_id: "course-1",
       ...(person.username !== undefined ? { ext_user_username: person.username } : {}),
       ...(person.email !== undefined ? { lis_person_contact_email_primary: person.email } : {}),
@@ -290,5 +294,54 @@ describe.each(["lti13", "lti11"] as const)("accounts from Moodle and school sign
     expect(teacher.userId).toBe(String(importedId));
     // A linked school account survives a change of the sign-on identity as before.
     expect((await school.signOn({ sub: "t2", username: "teacher" }, "teacher")).userId).toBe(teacher.userId);
+  });
+});
+
+const ROLES = {
+  lti13: {
+    learner: "http://purl.imsglobal.org/vocab/lis/v2/membership#Learner",
+    instructor: "http://purl.imsglobal.org/vocab/lis/v2/membership#Instructor",
+    assistant: "http://purl.imsglobal.org/vocab/lis/v2/membership/Instructor#TeachingAssistant",
+    schoolInstructor: "http://purl.imsglobal.org/vocab/lis/v2/institution/person#Instructor",
+    siteAdmin: [
+      "http://purl.imsglobal.org/vocab/lis/v2/institution/person#Administrator",
+      "http://purl.imsglobal.org/vocab/lis/v2/system/person#Administrator",
+    ],
+  },
+  lti11: {
+    learner: "Learner",
+    instructor: "urn:lti:role:ims/lis/Instructor",
+    assistant: "urn:lti:role:ims/lis/TeachingAssistant",
+    schoolInstructor: "urn:lti:instrole:ims/lis/Instructor",
+    siteAdmin: ["urn:lti:sysrole:ims/lis/Administrator", "urn:lti:instrole:ims/lis/Administrator"],
+  },
+} as const;
+
+describe.each(["lti13", "lti11"] as const)("role in the course after a signed launch (%s)", (version) => {
+  it("follows the course role only and never changes on a launch without one", async () => {
+    const school = await makeSchool(version);
+    const roles = ROLES[version];
+    const roleAfter = async (sub: string, sent: readonly string[]): Promise<string> => {
+      const account = await school.launch({ sub, roles: sent });
+      expect(account.schoolRole).toBe("student");
+      const row = school.backend.dbManager.read((db) =>
+        db
+          .prepare("SELECT role FROM course_memberships WHERE user_id = ?")
+          .get(Number(account.userId)),
+      ) as { role: string };
+      return row.role;
+    };
+
+    expect(await roleAfter("1", [roles.learner, roles.schoolInstructor])).toBe("student");
+    expect(await roleAfter("2", [roles.assistant])).toBe("tutor");
+    // Site administrator with a course role, then without one.
+    expect(await roleAfter("3", [roles.instructor, ...roles.siteAdmin])).toBe("teacher");
+    expect(await roleAfter("3", roles.siteAdmin)).toBe("teacher");
+    expect(await roleAfter("3", [])).toBe("teacher");
+    // A stated course role still takes rights away.
+    expect(await roleAfter("3", [roles.learner, ...roles.siteAdmin])).toBe("student");
+    // Without a course role from the start: may enter, gets no rights.
+    expect(await roleAfter("4", roles.siteAdmin)).toBe("student");
+    expect(await roleAfter("5", [])).toBe("student");
   });
 });
