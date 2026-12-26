@@ -171,6 +171,35 @@ describe("mapTaskFilesToAssignment", () => {
     ]);
   });
 
+  it("treats two Unicode spellings of a directory as the same directory", () => {
+    const mapping = mapTaskFilesToAssignment(
+      {
+        files: { starterDir: "u\u0308" },
+        testing: { runner: "junit5", tiers: [tier("\u00fc", false)] },
+      },
+      [file("\u00fc/SecretTest.java")],
+    );
+    expect(mapping.starterFiles.map(({ path, mode }) => [path, mode])).toEqual([
+      ["SecretTest.java", "hidden"],
+    ]);
+  });
+
+  it("withholds entries that name no file", () => {
+    const mapping = mapTaskFilesToAssignment({ files: { starterDir: "." } }, [
+      file("Main.java"),
+      file("."),
+      file(""),
+      file(".//"),
+    ]);
+    expect(Value.Check(AssignmentStarterFilesSchema, mapping.starterFiles)).toBe(true);
+    expect(mapping.starterFiles.map(({ path }) => path)).toEqual(["Main.java"]);
+    expect(mapping.withheld.map(({ path, reason }) => [path, reason])).toEqual([
+      [".", "unlisted"],
+      ["", "unlisted"],
+      [".//", "unlisted"],
+    ]);
+  });
+
   it("lets the stricter mode win for one directory in two tiers and for equal target paths", () => {
     const mapping = mapTaskFilesToAssignment(
       {

@@ -3,7 +3,14 @@ import type { BlockProgramDocument } from "@oide/edu-modules/blocks";
 import type { SqlDatasetSpec } from "@oide/sql-engine/equivalence";
 import type { SqlProfile } from "@oide/sql-engine/profile";
 
-export type GraderEngine = "java" | "python" | "blocks" | "automata" | "sql";
+const GRADER_ENGINES = ["java", "python", "blocks", "automata", "sql"] as const;
+
+export type GraderEngine = (typeof GRADER_ENGINES)[number];
+
+/** Web pages and structograms are not graded automatically. */
+export function isGraderEngine(kind: string): kind is GraderEngine {
+  return (GRADER_ENGINES as readonly string[]).includes(kind);
+}
 
 export type NonSqliteGraderEngine = Exclude<GraderEngine, "sql">;
 
@@ -97,8 +104,6 @@ export interface SqlGradeRequest {
   readonly referenceSql?: string;
   readonly datasets?: readonly SqlDatasetSpec[];
   readonly seedSql?: string;
-  /** `seedSql` comes from a hidden test: database errors may quote it. */
-  readonly hiddenSeed?: boolean;
   readonly orderSensitive?: boolean;
   readonly columnAliasInsensitive?: boolean;
   readonly profile?: SqlProfile;
@@ -164,10 +169,7 @@ export function usesHiddenTests(request: UnifiedGradeRequest): boolean {
         (request.wordTests?.some((test) => test.hidden === true) ?? false)
       );
     case "sql":
-      return (
-        request.hiddenSeed === true ||
-        (request.datasets?.some((dataset) => dataset.hidden === true) ?? false)
-      );
+      return request.datasets?.some((dataset) => dataset.hidden === true) ?? false;
   }
 }
 

@@ -1,12 +1,14 @@
 import type { DatabaseSync } from "node:sqlite";
 import {
+  describeMissingEditableFile,
   pathsCollide,
   type AssignmentStarterFile,
   type AssignmentVisibility,
   type ModuleKind,
   type PedagogicalPreset,
 } from "@oide/contracts";
-import { findHiddenTestProblem } from "../grader/hidden-spec.js";
+import { readHiddenTests } from "../grader/hidden-spec.js";
+import { isGraderEngine } from "../grader/types.js";
 import {
   hasPathHierarchyConflict,
   validateWorkspaceFilePath,
@@ -224,13 +226,16 @@ function assertValidStarterFiles(
     seen.push(file.path);
     accepted.push({ path: storedPath, isProtected });
   }
-  const problem = findHiddenTestProblem(
-    kind,
-    files.filter((file) => fileModeOf(file) === "hidden"),
-    { strict: true },
-  );
-  if (problem !== undefined) {
-    throw new AssignmentWriteError("invalid_starter_files", problem);
+  const nothingToEdit = describeMissingEditableFile(kind, files);
+  if (nothingToEdit !== undefined) {
+    throw new AssignmentWriteError("invalid_starter_files", nothingToEdit);
+  }
+  const hiddenFiles = files.filter((file) => fileModeOf(file) === "hidden");
+  if (hiddenFiles.length > 0 && isGraderEngine(kind)) {
+    const hidden = readHiddenTests(kind, hiddenFiles, { strict: true });
+    if (!hidden.ok) {
+      throw new AssignmentWriteError("invalid_starter_files", hidden.problemDe);
+    }
   }
 }
 

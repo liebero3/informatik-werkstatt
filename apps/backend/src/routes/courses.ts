@@ -36,9 +36,12 @@ import {
 } from "../courses/assignment-access.js";
 import {
   announceWorkspaceFileChanges,
+  hasEditableFile,
   initialWorkspaceFiles,
   insertWorkspaceFiles,
+  NO_EDITABLE_FILE_ERROR,
   readStarterFiles,
+  restoreEditableFiles,
 } from "../courses/assignment-files.js";
 import {
   ASSIGNMENT_COLUMNS,
@@ -1063,6 +1066,7 @@ export function registerCourseRoutes(
           400: ApiErrorSchema,
           403: ApiErrorSchema,
           404: ApiErrorSchema,
+          409: ApiErrorSchema,
         },
       },
     },
@@ -1125,7 +1129,16 @@ export function registerCourseRoutes(
 
       if (existingWs !== undefined) {
         const detail = loadWorkspaceDetail(dbManager, existingWs.id, includeHidden)!;
-        return reply.code(200).send(detail);
+        if (detail.files.some((file) => file.readOnly !== true)) {
+          return reply.code(200).send(detail);
+        }
+        dbManager.writeTx(
+          (db) => restoreEditableFiles(db, assignment, existingWs.id),
+          "assignments:restore-editable-files",
+        );
+        return reply
+          .code(200)
+          .send(loadWorkspaceDetail(dbManager, existingWs.id, includeHidden)!);
       }
 
       if (
@@ -1133,6 +1146,14 @@ export function registerCourseRoutes(
         isLearnerInCourse(principal, courseRole)
       ) {
         return reply.code(403).send(assignmentNotAvailableError(assignment.visibility));
+      }
+
+      const initialFiles = initialWorkspaceFiles(
+        assignment.kind,
+        readStarterFiles(assignment),
+      );
+      if (!hasEditableFile(initialFiles)) {
+        return reply.code(409).send(NO_EDITABLE_FILE_ERROR);
       }
 
       const { wsId: newWsId, visibleFiles } = dbManager.writeTx((db) => {
@@ -1153,11 +1174,7 @@ export function registerCourseRoutes(
 
         return {
           wsId,
-          visibleFiles: insertWorkspaceFiles(
-            db,
-            wsId,
-            initialWorkspaceFiles(assignment.kind, readStarterFiles(assignment)),
-          ),
+          visibleFiles: insertWorkspaceFiles(db, wsId, initialFiles),
         };
       }, "assignments:open-workspace");
 

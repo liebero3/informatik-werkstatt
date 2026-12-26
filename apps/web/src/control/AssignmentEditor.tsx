@@ -219,7 +219,7 @@ export function AssignmentEditor({
       onClose();
       return;
     }
-    const invalid = validateAssignmentChanges(changes);
+    const invalid = validateAssignmentChanges(changes, form);
     if (invalid !== null) {
       setProblem({ message: invalid });
       return;
@@ -390,7 +390,7 @@ export function AssignmentEditor({
         <fieldset class="oide-ctrl-editor-files">
           <legend class="oide-ctrl-field-label">Startdateien</legend>
           <p class="oide-ctrl-subtitle">
-            {describeStarterFiles(detail, form.files)}
+            {describeStarterFiles(detail, form.moduleKind, form.files)}
           </p>
           {form.files.map((file, index) => (
             <div key={index} class="oide-ctrl-editor-file">

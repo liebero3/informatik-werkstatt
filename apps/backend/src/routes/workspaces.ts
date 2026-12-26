@@ -48,7 +48,9 @@ import {
 } from "../courses/assignment-access.js";
 import {
   fileModeOf,
+  hasEditableFile,
   initialWorkspaceFiles,
+  NO_EDITABLE_FILE_ERROR,
   insertWorkspaceFiles,
   isHiddenTestConventionPath,
   readStarterFiles,
@@ -945,6 +947,9 @@ export function registerWorkspaceRoutes(
         protectedFiles.length > 0 && keptFiles.length === 0
           ? initialWorkspaceFiles(body.moduleKind, starterFiles)
           : [...keptFiles, ...protectedFiles];
+      if (protectedFiles.length > 0 && !hasEditableFile(initialFiles)) {
+        return reply.code(409).send(NO_EDITABLE_FILE_ERROR);
+      }
       const anyOptOut = ownFiles.some((file) => checkBeamerOptOut(file.content)) ? 1 : 0;
 
       const wsId = dbManager.writeTx((db) => {

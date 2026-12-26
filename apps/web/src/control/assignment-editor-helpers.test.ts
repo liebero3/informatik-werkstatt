@@ -74,9 +74,9 @@ describe("Assignment editor helpers (#181)", () => {
       ...form,
       files: [{ path: "", content: "class A {}" }],
     });
-    expect(validateAssignmentChanges(unnamed)).toMatch(/Namen/);
-    expect(validateAssignmentChanges({ title: "" })).toMatch(/Titel/);
-    expect(validateAssignmentChanges({ starterFiles: [] })).toBeNull();
+    expect(validateAssignmentChanges(unnamed, form)).toMatch(/Namen/);
+    expect(validateAssignmentChanges({ title: "" }, form)).toMatch(/Titel/);
+    expect(validateAssignmentChanges({ starterFiles: [] }, form)).toBeNull();
   });
 
   it("sends how learners may use a file, and „Bearbeitbar“ counts as unchanged (#186)", () => {
@@ -101,15 +101,30 @@ describe("Assignment editor helpers (#181)", () => {
 
   it("explains who gets changed files (#186)", () => {
     const own = { path: "Main.java", content: "" };
-    const locked = { ...own, mode: "readonly" as const };
-    expect(describeStarterFiles(DETAIL, [])).toContain("Standardvorlage");
-    expect(describeStarterFiles(DETAIL, [own, locked])).toContain("beim ersten Öffnen");
-    expect(describeStarterFiles(DETAIL, [locked])).toContain("zusätzlich die Standardvorlage");
+    const locked = { path: "MainTest.java", content: "", mode: "readonly" as const };
+    expect(describeStarterFiles(DETAIL, "java", [])).toContain("Standardvorlage");
+    expect(describeStarterFiles(DETAIL, "java", [own, locked])).toContain("beim ersten Öffnen");
+    expect(describeStarterFiles(DETAIL, "java", [locked])).toContain("zusätzlich die Standardvorlage");
     const used = { ...DETAIL, workspaceCount: 3 };
-    expect(describeStarterFiles(used, [own])).toContain("bei allen aktualisiert");
-    expect(describeStarterFiles({ ...used, preset: "exam" }, [own])).toContain("Klausuren bleiben");
+    expect(describeStarterFiles(used, "java", [own])).toContain("bei allen aktualisiert");
+    expect(describeStarterFiles({ ...used, preset: "exam" }, "java", [own])).toContain("Klausuren bleiben");
     expect(describeFileMode("hidden", "java")).toContain("JUnit");
     expect(describeFileMode("hidden", "web")).toContain("ohne Wirkung");
+  });
+
+  it("says before saving that learners would have nothing to edit (#186)", () => {
+    const locked = { path: "main.PY", content: "", mode: "readonly" as const };
+    const form = { ...createAssignmentForm(DETAIL), moduleKind: "python" as const, files: [locked] };
+    expect(validateAssignmentChanges({ starterFiles: [locked] }, form)).toContain("„main.PY“");
+    expect(validateAssignmentChanges({ moduleKind: "python" }, form)).toContain("„main.PY“");
+    // An old problem does not stop other changes.
+    expect(validateAssignmentChanges({ title: "Neu" }, form)).toBeNull();
+    for (const workspaceCount of [0, 3]) {
+      const hint = describeStarterFiles({ ...DETAIL, workspaceCount }, "python", [locked]);
+      expect(hint).toContain("„main.PY“");
+      expect(hint).toContain("„Bearbeitbar“");
+    }
+    expect(describeStarterFiles(DETAIL, "java", [locked])).toContain("zusätzlich");
   });
 
   it("keeps archived assignments selectable but last and labelled", () => {

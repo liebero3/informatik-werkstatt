@@ -123,7 +123,9 @@ export function mapTaskFilesToAssignment(
     return dir === undefined ? [] : [{ dir, mode }];
   });
   roots.sort(
-    (a, b) => b.dir.length - a.dir.length || MODE_RANK[b.mode] - MODE_RANK[a.mode],
+    (a, b) =>
+      comparablePath(b.dir).length - comparablePath(a.dir).length ||
+      MODE_RANK[b.mode] - MODE_RANK[a.mode],
   );
 
   const withheldReason = (path: string): WithheldTaskFileReason | undefined => {
@@ -148,6 +150,11 @@ export function mapTaskFilesToAssignment(
     const source = normalizeTaskPath(file.path);
     if (source === undefined) {
       withheld.push({ path: file.path, reason: "outside" });
+      continue;
+    }
+    if (source === "") {
+      // The task directory itself is not a file.
+      withheld.push({ path: file.path, reason: "unlisted" });
       continue;
     }
     const reason = withheldReason(source);

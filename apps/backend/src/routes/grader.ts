@@ -7,8 +7,6 @@ import {
   type Principal,
 } from "@oide/contracts";
 import type { AutomatonDocument } from "@oide/edu-modules/automata";
-import type { SqlDatasetSpec } from "@oide/sql-engine/equivalence";
-import type { SqlProfile } from "@oide/sql-engine/profile";
 import {
   fileModeOf,
   keepsStoredProtectedFiles,
@@ -23,21 +21,12 @@ import {
   MAX_GRADE_PAYLOAD_BYTES,
   UnifiedGraderService,
   type GraderEngine,
-  type PythonHiddenAssertion,
   type TurtleAssertions,
   type UnifiedGradeRequest,
   type UnifiedGraderServiceOptions,
 } from "../grader/index.js";
-import {
-  HiddenSpec,
-  findHiddenTestProblem,
-  isBoolean,
-  isRecord,
-  isString,
-  readHiddenSqlDatasets,
-  readHiddenWordTests,
-  type HiddenTestFile,
-} from "../grader/hidden-spec.js";
+import { readHiddenTests } from "../grader/hidden-spec.js";
+import { isGraderEngine } from "../grader/types.js";
 import { abortOnDisconnect } from "../grader/worker-slot-queue.js";
 import { SlidingWindowRateLimiter } from "./sql.js";
 
@@ -176,14 +165,6 @@ export interface RegisterGraderRoutesOptions {
   readonly rateLimitMaxEntries?: number;
 }
 
-const SUPPORTED_ENGINES: ReadonlySet<string> = new Set<GraderEngine>([
-  "java",
-  "python",
-  "blocks",
-  "automata",
-  "sql",
-]);
-
 /** Says nothing about the test itself: learners read this. */
 const HIDDEN_TESTS_INVALID_ERROR = {
   code: "hidden_tests_invalid",
@@ -321,30 +302,36 @@ function pickStudentFile(
 function withGridMap(documentJson: string, gridMap: Record<string, unknown>): string {
   try {
     const parsed: unknown = JSON.parse(documentJson);
-    return isRecord(parsed) ? JSON.stringify({ ...parsed, gridMap }) : documentJson;
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? JSON.stringify({ ...parsed, gridMap })
+      : documentJson;
   } catch {
     return documentJson;
   }
 }
 
-function hiddenTestFiles(files: readonly WorkspaceGradeFileRow[]): readonly HiddenTestFile[] {
-  return files
-    .filter((f) => f.is_hidden_test === 1)
-    .map((f) => ({ path: f.path, content: f.content_text }));
-}
+type BuiltGradeRequest =
+  | { readonly ok: true; readonly request: UnifiedGradeRequest }
+  | { readonly ok: false; readonly problem: "no_own_program" | "hidden_tests_invalid" };
 
-/** Not `ok` if there is no program of the learner to grade. */
+const NO_OWN_PROGRAM: BuiltGradeRequest = { ok: false, problem: "no_own_program" };
+const HIDDEN_TESTS_INVALID: BuiltGradeRequest = { ok: false, problem: "hidden_tests_invalid" };
+
 function buildGradeRequest(
   engine: GraderEngine,
   files: readonly WorkspaceGradeFileRow[],
   body: GradeWorkspaceBody,
-): { readonly ok: true; readonly request: UnifiedGradeRequest } | { readonly ok: false } {
+): BuiltGradeRequest {
   const ownFiles = files.filter((f) => f.is_locked === 0 && f.is_hidden_test === 0);
-  const hiddenFiles = hiddenTestFiles(files);
-  const hiddenSpec = new HiddenSpec(hiddenFiles);
+  const hiddenFiles = files
+    .filter((f) => f.is_hidden_test === 1)
+    .map((f) => ({ path: f.path, content: f.content_text }));
   // When server-side hidden tests exist, client grading spec overrides are strictly ignored
   // so students can NEVER substitute or probe hidden reference solutions / datasets.
-  const hasServerHiddenSpec = hiddenFiles.length > 0;
+  const readHidden = <K extends GraderEngine>(kind: K) =>
+    hiddenFiles.length > 0
+      ? readHiddenTests(kind, hiddenFiles, { strict: false })
+      : undefined;
 
   switch (engine) {
     case "java": {
@@ -358,7 +345,10 @@ function buildGradeRequest(
           locked: f.is_locked === 1,
         }));
       if (!ownFiles.some(isJava)) {
-        return { ok: false };
+        return NO_OWN_PROGRAM;
+      }
+      if (readHidden("java")?.ok === false) {
+        return HIDDEN_TESTS_INVALID;
       }
       return {
         ok: true,
@@ -374,24 +364,13 @@ function buildGradeRequest(
     case "python": {
       const studentFile = pickStudentFile(ownFiles, body.entryFile, [".py"]);
       if (studentFile === undefined) {
-        return { ok: false };
+        return NO_OWN_PROGRAM;
       }
-      if (hasServerHiddenSpec) {
-        const combinedHidden: PythonHiddenAssertion[] = [
-          ...(hiddenSpec.list("hiddenAssertions") as readonly PythonHiddenAssertion[]),
-          ...hiddenSpec
-            .findAll("expectedStdout", isString)
-            .map((expectedStdout) => ({ expectedStdout })),
-          ...hiddenSpec
-            .findAll("stdoutContains", (value) => isString(value) || Array.isArray(value))
-            .flatMap((needles) => needles)
-            .map((stdoutContains) => ({ stdoutContains })),
-          ...hiddenSpec
-            .findAll("turtleAssertions", isRecord)
-            .map((turtleAssertions) => ({
-              turtleAssertions: turtleAssertions as TurtleAssertions,
-            })),
-        ];
+      const hidden = readHidden("python");
+      if (hidden?.ok === false) {
+        return HIDDEN_TESTS_INVALID;
+      }
+      if (hidden !== undefined) {
         return {
           ok: true,
           request: {
@@ -399,7 +378,7 @@ function buildGradeRequest(
             source: studentFile.content_text,
             ...(body.maxSteps !== undefined ? { maxSteps: body.maxSteps } : {}),
             ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
-            ...(combinedHidden.length > 0 ? { hiddenAssertions: combinedHidden } : {}),
+            ...hidden.tests,
           },
         };
       }
@@ -429,35 +408,25 @@ function buildGradeRequest(
         ".json",
       ]);
       if (studentFile === undefined) {
-        return { ok: false };
+        return NO_OWN_PROGRAM;
       }
-      if (hasServerHiddenSpec) {
-        const serverExpectedStdout = hiddenSpec.find("expectedStdout", isString);
-        const serverTurtle = hiddenSpec.find("turtleAssertions", isRecord) as
-          | TurtleAssertions
-          | undefined;
-        const serverGridGoal = hiddenSpec.find("gridGoalRequired", isBoolean);
-        const serverForbidCollisions = hiddenSpec.find("forbidCollisions", isBoolean);
-        const serverGridMap = hiddenSpec.find("gridMap", isRecord);
+      const hidden = readHidden("blocks");
+      if (hidden?.ok === false) {
+        return HIDDEN_TESTS_INVALID;
+      }
+      if (hidden !== undefined) {
+        const { gridMap, ...checks } = hidden.tests;
         return {
           ok: true,
           request: {
             engine: "blocks",
-            hiddenExpectations: true,
             document:
-              serverGridMap !== undefined
-                ? withGridMap(studentFile.content_text, serverGridMap)
+              gridMap !== undefined
+                ? withGridMap(studentFile.content_text, gridMap)
                 : studentFile.content_text,
             ...(body.maxSteps !== undefined ? { maxSteps: body.maxSteps } : {}),
             ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
-            ...(serverExpectedStdout !== undefined
-              ? { expectedStdout: serverExpectedStdout }
-              : {}),
-            ...(serverTurtle !== undefined ? { turtleAssertions: serverTurtle } : {}),
-            ...(serverGridGoal !== undefined ? { gridGoalRequired: serverGridGoal } : {}),
-            ...(serverForbidCollisions !== undefined
-              ? { forbidCollisions: serverForbidCollisions }
-              : {}),
+            ...checks,
           },
         };
       }
@@ -490,24 +459,20 @@ function buildGradeRequest(
         ".json",
       ]);
       if (studentFile === undefined) {
-        return { ok: false };
+        return NO_OWN_PROGRAM;
       }
-      if (hasServerHiddenSpec) {
-        // Server-side hidden spec takes strict precedence; client overrides ignored!
-        const serverRefDoc = (hiddenSpec.document("oide.automata.v1") ??
-          hiddenSpec.find("referenceDoc", isRecord) ??
-          hiddenSpec.find("referenceDoc", isString)) as AutomatonDocument | string | undefined;
-        const serverWordTests = readHiddenWordTests(hiddenSpec);
+      const hidden = readHidden("automata");
+      if (hidden?.ok === false) {
+        return HIDDEN_TESTS_INVALID;
+      }
+      if (hidden !== undefined) {
         return {
           ok: true,
           request: {
             engine: "automata",
             studentDoc: studentFile.content_text,
-            ...(serverRefDoc !== undefined
-              ? { referenceDoc: serverRefDoc, hiddenReference: true }
-              : {}),
-            ...(serverWordTests.length > 0 ? { wordTests: serverWordTests } : {}),
             ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
+            ...hidden.tests,
           },
         };
       }
@@ -530,41 +495,21 @@ function buildGradeRequest(
     case "sql": {
       const studentFile = pickStudentFile(ownFiles, body.entryFile, [".sql"]);
       if (studentFile === undefined) {
-        return { ok: false };
+        return NO_OWN_PROGRAM;
       }
-      if (hasServerHiddenSpec) {
-        // Server-side hidden spec takes strict precedence; client NEVER overrides
-        // referenceSql/datasets/seedSql or mixes client datasets with server referenceSql!
-        const serverRefSql = hiddenSpec.find("referenceSql", isString);
-        const serverSeedSql = hiddenSpec.find("seedSql", isString);
-        const listedDatasets = readHiddenSqlDatasets(hiddenSpec);
-        const serverDatasets: readonly SqlDatasetSpec[] =
-          listedDatasets.length === 0 && serverSeedSql !== undefined
-            ? [{ name: "seedSql", seedSql: serverSeedSql, hidden: true }]
-            : listedDatasets;
-        const serverOrderSensitive = hiddenSpec.find("orderSensitive", isBoolean);
-        const serverProfile = hiddenSpec.find(
-          "profile",
-          (value): value is SqlProfile =>
-            value === "abitur-nrw" || value === "sqlite-standard",
-        );
-
+      const hidden = readHidden("sql");
+      if (hidden?.ok === false) {
+        return HIDDEN_TESTS_INVALID;
+      }
+      if (hidden !== undefined) {
         return {
           ok: true,
           request: {
             engine: "sql",
             studentSql: studentFile.content_text,
-            ...(serverRefSql !== undefined ? { referenceSql: serverRefSql } : {}),
-            ...(serverDatasets.length > 0 ? { datasets: serverDatasets } : {}),
-            ...(serverSeedSql !== undefined
-              ? { seedSql: serverSeedSql, hiddenSeed: true }
-              : {}),
-            ...(serverOrderSensitive !== undefined
-              ? { orderSensitive: serverOrderSensitive }
-              : {}),
-            ...(serverProfile !== undefined ? { profile: serverProfile } : {}),
             ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
             filePath: studentFile.path,
+            ...hidden.tests,
           },
         };
       }
@@ -691,7 +636,7 @@ export function registerGraderRoutes(
         }
       }
 
-      if (!SUPPORTED_ENGINES.has(ws.kind)) {
+      if (!isGraderEngine(ws.kind)) {
         return reply.code(400).send({
           code: "unsupported_engine",
           message: `Workspace kind '${ws.kind}' does not support automated grading.`,
@@ -711,16 +656,15 @@ export function registerGraderRoutes(
       const files = loadGradeFiles(dbManager, ws);
 
       const body = request.body ?? {};
-      const built = buildGradeRequest(ws.kind as GraderEngine, files, body);
+      const built = buildGradeRequest(ws.kind, files, body);
       if (!built.ok) {
-        return reply.code(400).send({
-          code: "no_own_program",
-          message:
-            "In diesem Arbeitsbereich gibt es noch kein eigenes Programm. Schreibgeschützte Dateien zählen nicht.",
-        });
-      }
-      if (findHiddenTestProblem(ws.kind, hiddenTestFiles(files), { strict: false }) !== undefined) {
-        return reply.code(422).send(HIDDEN_TESTS_INVALID_ERROR);
+        return built.problem === "hidden_tests_invalid"
+          ? reply.code(422).send(HIDDEN_TESTS_INVALID_ERROR)
+          : reply.code(400).send({
+              code: "no_own_program",
+              message:
+                "In diesem Arbeitsbereich gibt es noch kein eigenes Programm. Schreibgeschützte Dateien zählen nicht.",
+            });
       }
 
       // Hard pre-spawn payload size cap (1 MiB) BEFORE invoking graderService or spawning ANY worker!
@@ -748,7 +692,12 @@ export function registerGraderRoutes(
           });
       }
 
-      if (result.errorCode === "hidden_tests_invalid") {
+      // Last line of defence: success always needs the result of a hidden test, if there is one.
+      const passedWithoutHiddenTest =
+        result.passed &&
+        files.some((f) => f.is_hidden_test === 1) &&
+        !result.tests.some((test) => test.hidden);
+      if (result.errorCode === "hidden_tests_invalid" || passedWithoutHiddenTest) {
         return reply.code(422).send(HIDDEN_TESTS_INVALID_ERROR);
       }
 

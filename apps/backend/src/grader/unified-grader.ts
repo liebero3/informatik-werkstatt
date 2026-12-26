@@ -449,7 +449,7 @@ export class UnifiedGraderService {
       tests: [
         {
           name: "SQL-Ausführung",
-          hidden: request.hiddenSeed === true,
+          hidden: false,
           passed: queryPassed,
           status: queryPassed ? "passed" : "error",
           ...(exec.payload.result.error !== undefined

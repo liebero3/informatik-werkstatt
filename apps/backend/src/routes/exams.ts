@@ -19,7 +19,12 @@ import {
 } from "../storage/git-object-store.js";
 import type { RealtimeBroker } from "../realtime/broker.js";
 import type { CollabAuthority } from "../realtime/collab-authority.js";
-import { insertWorkspaceFiles } from "../courses/assignment-files.js";
+import {
+  hasEditableFile,
+  initialWorkspaceFiles,
+  insertWorkspaceFiles,
+  NO_EDITABLE_FILE_ERROR,
+} from "../courses/assignment-files.js";
 import {
   buildExamArchive,
   ensureExamSigningKeypair,
@@ -1116,12 +1121,18 @@ export function registerExamRoutes(
           });
           starterFiles =
             clonedFiles.length > 0
-              ? clonedFiles.map((f) => ({
-                  path: f.path,
-                  content: f.content_text,
-                  mode: f.is_locked === 1 ? ("readonly" as const) : ("editable" as const),
-                }))
+              ? initialWorkspaceFiles(
+                  exam.kind,
+                  clonedFiles.map((f) => ({
+                    path: f.path,
+                    content: f.content_text,
+                    mode: f.is_locked === 1 ? ("readonly" as const) : ("editable" as const),
+                  })),
+                )
               : defaultExamStarterFiles(exam.kind);
+          if (!hasEditableFile(starterFiles)) {
+            return reply.code(409).send(NO_EDITABLE_FILE_ERROR);
+          }
           originSource = "predecessor";
           sourceSpec = {
             kind: "student_workspace",

@@ -1,36 +1,82 @@
-import type { ModuleKind } from "@oide/contracts";
-import { parseAutomatonDocument, type WordTestCase } from "@oide/edu-modules/automata";
+import {
+  evaluateWordTests,
+  checkEquivalence,
+  parseAutomatonDocument,
+  type AutomatonDocument,
+  type WordTestCase,
+} from "@oide/edu-modules/automata";
 import type { SqlDatasetSpec } from "@oide/sql-engine/equivalence";
+import { splitSqlStatements, type SqlProfile } from "@oide/sql-engine/profile";
+import { parseGridWorldV1 } from "@oide/stage/core";
+import type { GraderEngine, PythonHiddenAssertion, TurtleAssertions } from "./types.js";
 
 /**
  * Hidden tests of an assignment: JUnit classes for Java, `.json` files with settings for the other
- * modules. A hidden test that checks nothing would count as passed, so it is refused when the
- * assignment is saved and reported as invalid when somebody grades with it.
+ * modules.
+ *
+ * `readHiddenTests` is the only place that interprets them. Saving an assignment and grading use
+ * the same result, so a test that was accepted is also the one that runs. Everything in every file
+ * counts, the stricter value wins, and whatever checks nothing or contradicts itself is a problem:
+ * the assignment is refused, and older ones are reported as invalid instead of passed.
  */
 export interface HiddenTestFile {
   readonly path: string;
   readonly content: string;
 }
 
-export function isRecord(value: unknown): value is Record<string, unknown> {
+/** The part of the grade request that comes from hidden tests. */
+export interface HiddenTestsByEngine {
+  /** The files themselves are the tests. */
+  readonly java: Readonly<Record<string, never>>;
+  readonly python: { readonly hiddenAssertions: readonly PythonHiddenAssertion[] };
+  readonly blocks: {
+    readonly hiddenExpectations: true;
+    readonly expectedStdout?: string;
+    readonly turtleAssertions?: TurtleAssertions;
+    readonly gridGoalRequired?: true;
+    readonly forbidCollisions?: true;
+    /** Replaces the map in the program, which learners could have made easier. */
+    readonly gridMap?: Record<string, unknown>;
+  };
+  readonly automata: {
+    readonly referenceDoc?: AutomatonDocument;
+    readonly hiddenReference?: true;
+    /** SECURITY INVARIANT: every entry is marked `hidden: true`. */
+    readonly wordTests?: readonly WordTestCase[];
+  };
+  readonly sql: {
+    readonly referenceSql: string;
+    /** SECURITY INVARIANT: every entry is marked `hidden: true`, so its content never leaks. */
+    readonly datasets: readonly SqlDatasetSpec[];
+    readonly orderSensitive?: true;
+    readonly profile?: SqlProfile;
+  };
+}
+
+export type HiddenTestsResult<K extends GraderEngine> =
+  | { readonly ok: true; readonly tests: HiddenTestsByEngine[K] }
+  /**
+   * `problemDe` is for teachers. It names files and settings, so it must not reach learners.
+   */
+  | { readonly ok: false; readonly problemDe: string };
+
+class HiddenTestProblem extends Error {}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-export function isString(value: unknown): value is string {
-  return typeof value === "string";
-}
+const isBoolean = (value: unknown): boolean => typeof value === "boolean";
+const isText = (value: unknown): boolean => typeof value === "string";
+const isNonBlankText = (value: unknown): boolean =>
+  typeof value === "string" && value.trim() !== "";
+const isNonNegativeNumber = (value: unknown): boolean =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0;
 
-export function isBoolean(value: unknown): value is boolean {
-  return typeof value === "boolean";
-}
-
-function isNonEmptyString(value: unknown): value is string {
-  return isString(value) && value.trim() !== "";
-}
-
-function isNonNegativeNumber(value: unknown): boolean {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0;
-}
+const nonEmptyListOf =
+  (isValid: (entry: unknown) => boolean) =>
+  (value: unknown): boolean =>
+    Array.isArray(value) && value.length > 0 && value.every(isValid);
 
 function parseJson(text: string): unknown {
   try {
@@ -40,168 +86,301 @@ function parseJson(text: string): unknown {
   }
 }
 
-/** Settings from all hidden `.json` tests of an assignment. */
-export class HiddenSpec {
-  private readonly parts: readonly Record<string, unknown>[];
-
-  constructor(hiddenFiles: readonly HiddenTestFile[]) {
-    this.parts = hiddenFiles
-      .filter((file) => file.path.toLowerCase().endsWith(".json"))
-      .map((file) => parseJson(file.content))
-      .filter(isRecord);
-  }
-
-  /** First value of this type; a second file cannot contradict it. */
-  find<T>(key: string, isType: (value: unknown) => value is T): T | undefined {
-    return this.parts.map((part) => part[key]).find(isType);
-  }
-
-  /** Every value of this type, one per file. */
-  findAll<T>(key: string, isType: (value: unknown) => value is T): readonly T[] {
-    return this.parts.map((part) => part[key]).filter(isType);
-  }
-
-  /** List entries of all files. */
-  list(key: string): readonly Record<string, unknown>[] {
-    return this.parts.flatMap((part) => {
-      const value = part[key];
-      return Array.isArray(value) ? value.filter(isRecord) : [];
-    });
-  }
-
-  /** A file that is itself a document of this schema. */
-  document(schema: string): Record<string, unknown> | undefined {
-    return this.parts.find((part) => part["schema"] === schema);
-  }
-}
-
-/**
- * SECURITY INVARIANT: EVERY dataset from an `is_hidden_test = 1` file is forcibly marked
- * `hidden: true` so table/column/row names can NEVER leak.
- */
-export function readHiddenSqlDatasets(spec: HiddenSpec): readonly SqlDatasetSpec[] {
-  return spec.list("datasets").flatMap(({ name, seedSql }) =>
-    isString(name) && isString(seedSql) ? [{ name, seedSql, hidden: true }] : [],
-  );
-}
-
-/** SECURITY INVARIANT: EVERY word test from a hidden file is forcibly marked `hidden: true`. */
-export function readHiddenWordTests(spec: HiddenSpec): readonly WordTestCase[] {
-  return spec.list("wordTests").flatMap(({ word, expected }) =>
-    isString(word) && isBoolean(expected) ? [{ word, expected, hidden: true }] : [],
-  );
-}
-
-/** `check` decides about passing, `setting` only changes how; undefined: not usable. */
-type KeyRole = "check" | "setting" | undefined;
 /** `strict` also refuses unknown names, which are most likely typing errors. */
-type KeyReader = (value: unknown, strict: boolean) => KeyRole;
+type Validator = (value: unknown, strict: boolean) => boolean;
 
-const checkIf =
-  (isValid: (value: unknown) => boolean): KeyReader =>
-  (value) =>
-    isValid(value) ? "check" : undefined;
+const TURTLE_KEYS: Readonly<Record<keyof TurtleAssertions, (value: unknown) => boolean>> = {
+  minSegments: isNonNegativeNumber,
+  maxSegments: isNonNegativeNumber,
+  exactSegments: isNonNegativeNumber,
+  closedPolygon: isBoolean,
+  minPathLength: isNonNegativeNumber,
+  minVertices: isNonNegativeNumber,
+};
 
-const settingIf =
-  (isValid: (value: unknown) => boolean): KeyReader =>
-  (value) =>
-    isValid(value) ? "setting" : undefined;
-
-/** `false` is a valid way to say that something is not checked. */
-const flag: KeyReader = (value) =>
-  value === true ? "check" : value === false ? "setting" : undefined;
-
-const nonEmptyListOf =
-  (isValid: (entry: unknown) => boolean) =>
-  (value: unknown): boolean =>
-    Array.isArray(value) && value.length > 0 && value.every(isValid);
-
-/** An object whose keys are all usable and that checks something. */
+/** An object with usable values, at least one of which can fail. */
 const objectOf =
-  (readers: Readonly<Record<string, KeyReader>>): KeyReader =>
+  (
+    validators: Readonly<Record<string, Validator>>,
+    canFail: (key: string, value: unknown) => boolean = () => true,
+  ): Validator =>
   (value, strict) => {
     if (!isRecord(value)) {
-      return undefined;
+      return false;
     }
-    const roles = Object.entries(value).map(([key, entry]) =>
-      Object.hasOwn(readers, key) ? readers[key]!(entry, strict) : strict ? undefined : "setting",
+    const known = Object.keys(value).filter((key) => Object.hasOwn(validators, key));
+    return (
+      (!strict || known.length === Object.keys(value).length) &&
+      known.every((key) => validators[key]!(value[key], strict)) &&
+      known.some((key) => canFail(key, value[key]))
     );
-    return !roles.includes(undefined) && roles.includes("check") ? "check" : undefined;
   };
 
-const turtleAssertions = objectOf({
-  minSegments: checkIf(isNonNegativeNumber),
-  maxSegments: checkIf(isNonNegativeNumber),
-  exactSegments: checkIf(isNonNegativeNumber),
-  closedPolygon: checkIf(isBoolean),
-  minPathLength: checkIf(isNonNegativeNumber),
-  minVertices: checkIf(isNonNegativeNumber),
+/** Every drawing has at least 0 segments. */
+const isTurtle = objectOf(TURTLE_KEYS, (key, value) => !(key.startsWith("min") && value === 0));
+
+const isPythonAssertion = objectOf({
+  expectedStdout: isNonBlankText,
+  stdoutContains: isNonBlankText,
+  turtleAssertions: isTurtle,
 });
 
-const pythonAssertion = objectOf({
-  expectedStdout: checkIf(isString),
-  stdoutContains: checkIf(isNonEmptyString),
-  turtleAssertions,
-});
+function parseReference(value: unknown): AutomatonDocument | undefined {
+  const parsed = parseAutomatonDocument(isRecord(value) ? JSON.stringify(value) : String(value));
+  // Without a start state nothing equals the reference, not even itself.
+  return parsed.ok && checkEquivalence(parsed.doc, parsed.doc).equivalent ? parsed.doc : undefined;
+}
 
-function isAutomaton(value: unknown): boolean {
+function isGridMap(value: unknown): boolean {
+  try {
+    return isRecord(value) && parseGridWorldV1(value) !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+/** Only a query has a result to compare. */
+function returnsRows(sql: unknown): boolean {
+  const last = typeof sql === "string" ? splitSqlStatements(sql).at(-1) : undefined;
   return (
-    (isString(value) || isRecord(value)) &&
-    parseAutomatonDocument(isString(value) ? value : JSON.stringify(value)).ok
+    last !== undefined &&
+    /^(?:select|values|with)\b/i.test(
+      last.sql.replace(/^(?:\s|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)+/, ""),
+    )
   );
 }
 
-type JsonTestKind = Exclude<ModuleKind, "java" | "web" | "struktogramm">;
+type JsonTestEngine = Exclude<GraderEngine, "java">;
 
-const JSON_TEST_KEYS: Readonly<Record<JsonTestKind, Readonly<Record<string, KeyReader>>>> = {
+const JSON_TEST_KEYS: Readonly<Record<JsonTestEngine, Readonly<Record<string, Validator>>>> = {
   python: {
-    expectedStdout: checkIf(isString),
-    stdoutContains: checkIf(
-      (value) => isNonEmptyString(value) || nonEmptyListOf(isNonEmptyString)(value),
-    ),
-    turtleAssertions,
+    expectedStdout: isNonBlankText,
+    stdoutContains: (value) => isNonBlankText(value) || nonEmptyListOf(isNonBlankText)(value),
+    turtleAssertions: isTurtle,
     hiddenAssertions: (value, strict) =>
-      nonEmptyListOf((entry) => pythonAssertion(entry, strict) === "check")(value)
-        ? "check"
-        : undefined,
+      nonEmptyListOf((entry) => isPythonAssertion(entry, strict))(value),
   },
   blocks: {
-    expectedStdout: checkIf(isString),
-    turtleAssertions,
-    gridGoalRequired: flag,
-    forbidCollisions: flag,
-    gridMap: settingIf(isRecord),
+    expectedStdout: isNonBlankText,
+    turtleAssertions: isTurtle,
+    gridGoalRequired: isBoolean,
+    forbidCollisions: isBoolean,
+    gridMap: isGridMap,
   },
   automata: {
-    referenceDoc: checkIf(isAutomaton),
-    wordTests: checkIf(
-      nonEmptyListOf(
-        (entry) => isRecord(entry) && isString(entry["word"]) && isBoolean(entry["expected"]),
-      ),
+    referenceDoc: (value) => parseReference(value) !== undefined,
+    wordTests: nonEmptyListOf(
+      (entry) => isRecord(entry) && isText(entry["word"]) && isBoolean(entry["expected"]),
     ),
   },
   sql: {
-    referenceSql: checkIf(isNonEmptyString),
-    seedSql: settingIf(isString),
-    datasets: settingIf(
-      nonEmptyListOf(
-        (entry) =>
-          isRecord(entry) && isNonEmptyString(entry["name"]) && isString(entry["seedSql"]),
-      ),
+    referenceSql: returnsRows,
+    seedSql: isText,
+    datasets: nonEmptyListOf(
+      (entry) => isRecord(entry) && isNonBlankText(entry["name"]) && isText(entry["seedSql"]),
     ),
-    orderSensitive: settingIf(isBoolean),
-    profile: settingIf((value) => value === "abitur-nrw" || value === "sqlite-standard"),
+    orderSensitive: isBoolean,
+    profile: (value) => value === "abitur-nrw" || value === "sqlite-standard",
   },
 };
 
 /** What a hidden test has to contain, for teachers. */
-const CHECK_NAMES_DE: Readonly<Record<JsonTestKind, string>> = {
+const CHECK_NAMES_DE: Readonly<Record<JsonTestEngine, string>> = {
   python: "„expectedStdout“, „stdoutContains“, „turtleAssertions“ oder „hiddenAssertions“",
   blocks:
     "„expectedStdout“, „turtleAssertions“, „gridGoalRequired“: true oder „forbidCollisions“: true",
   automata: "„referenceDoc“ oder „wordTests“",
   sql: "„referenceSql“ zusammen mit „seedSql“ oder „datasets“",
 };
+
+/** All values of a setting, one per file; already validated. */
+type ValuesOf = <T>(key: string) => readonly T[];
+
+function readJsonFiles(
+  engine: JsonTestEngine,
+  files: readonly HiddenTestFile[],
+  strict: boolean,
+): ValuesOf {
+  const validators = JSON_TEST_KEYS[engine];
+  const values = new Map<string, unknown[]>();
+  for (const { path, content } of files) {
+    if (!path.toLowerCase().endsWith(".json")) {
+      throw new HiddenTestProblem(
+        `Der versteckte Test „${path}“ kann nicht geprüft werden. In diesem Modul sind versteckte Tests .json-Dateien, zum Beispiel mit ${CHECK_NAMES_DE[engine]}.`,
+      );
+    }
+    const spec = parseJson(content);
+    if (!isRecord(spec)) {
+      throw new HiddenTestProblem(
+        `Der versteckte Test „${path}“ ist kein gültiges JSON-Objekt. Prüfe Klammern, Kommas und Anführungszeichen.`,
+      );
+    }
+    // An automaton saved from the editor is a reference as it is.
+    const entries: readonly (readonly [string, unknown])[] =
+      engine === "automata" && spec["schema"] === "oide.automata.v1"
+        ? [
+            ["referenceDoc", spec],
+            ...Object.entries(spec).filter(([key]) => Object.hasOwn(validators, key)),
+          ]
+        : Object.entries(spec);
+    for (const [key, value] of entries) {
+      if (!Object.hasOwn(validators, key)) {
+        if (strict) {
+          throw new HiddenTestProblem(
+            `Der versteckte Test „${path}“ enthält die unbekannte Angabe „${key}“. Möglich sind ${Object.keys(validators).join(", ")}.`,
+          );
+        }
+        continue;
+      }
+      if (!validators[key]!(value, strict)) {
+        throw new HiddenTestProblem(
+          `Im versteckten Test „${path}“ ist der Wert von „${key}“ leer oder ungültig.`,
+        );
+      }
+      values.set(key, [...(values.get(key) ?? []), value]);
+    }
+  }
+  return <T>(key: string) => (values.get(key) ?? []) as readonly T[];
+}
+
+function contradiction(key: string): HiddenTestProblem {
+  return new HiddenTestProblem(
+    `Die versteckten Tests widersprechen sich bei „${key}“. Kein Programm könnte alle bestehen. Gib den Wert nur einmal an.`,
+  );
+}
+
+function defined<T>(values: readonly (T | undefined)[]): readonly T[] {
+  return values.filter((value) => value !== undefined);
+}
+
+/** The value all files agree on. */
+function agreed<T>(key: string, values: readonly T[]): T | undefined {
+  if (new Set(values.map((value) => JSON.stringify(value))).size > 1) {
+    throw contradiction(key);
+  }
+  return values[0];
+}
+
+/** One set of rules that is met exactly if all of `rules` are met. */
+function mergeTurtle(rules: readonly TurtleAssertions[]): TurtleAssertions | undefined {
+  const key = "turtleAssertions";
+  if (rules.length === 0) {
+    return undefined;
+  }
+  const strictest = (name: keyof TurtleAssertions, pick: (...values: number[]) => number) => {
+    const values = defined(rules.map((rule) => rule[name] as number | undefined));
+    return values.length === 0 ? {} : { [name]: pick(...values) };
+  };
+  const exactSegments = agreed(key, defined(rules.map((rule) => rule.exactSegments)));
+  const closedPolygon = agreed(key, defined(rules.map((rule) => rule.closedPolygon)));
+  const merged: TurtleAssertions = {
+    ...strictest("minSegments", Math.max),
+    ...strictest("maxSegments", Math.min),
+    ...strictest("minPathLength", Math.max),
+    ...strictest("minVertices", Math.max),
+    ...(exactSegments !== undefined ? { exactSegments } : {}),
+    ...(closedPolygon !== undefined ? { closedPolygon } : {}),
+  };
+  const { minSegments = 0, maxSegments = Infinity } = merged;
+  const lowest = exactSegments ?? minSegments;
+  if (lowest < minSegments || lowest > maxSegments) {
+    throw contradiction(key);
+  }
+  return merged;
+}
+
+function readPython(all: ValuesOf): HiddenTestsByEngine["python"] | undefined {
+  const hiddenAssertions: readonly PythonHiddenAssertion[] = [
+    ...all<readonly PythonHiddenAssertion[]>("hiddenAssertions").flat(),
+    ...all<string>("expectedStdout").map((expectedStdout) => ({ expectedStdout })),
+    ...all<string | readonly string[]>("stdoutContains")
+      .flat()
+      .map((stdoutContains) => ({ stdoutContains })),
+    ...all<TurtleAssertions>("turtleAssertions").map((turtle) => ({ turtleAssertions: turtle })),
+  ];
+  const stdout = agreed(
+    "expectedStdout",
+    defined(hiddenAssertions.map((assertion) => assertion.expectedStdout?.trim())),
+  );
+  const needles = defined(hiddenAssertions.map((assertion) => assertion.stdoutContains?.trim()));
+  if (stdout !== undefined && needles.some((needle) => !stdout.includes(needle))) {
+    throw contradiction("stdoutContains");
+  }
+  mergeTurtle(defined(hiddenAssertions.map((assertion) => assertion.turtleAssertions)));
+  return hiddenAssertions.length > 0 ? { hiddenAssertions } : undefined;
+}
+
+function readBlocks(all: ValuesOf): HiddenTestsByEngine["blocks"] | undefined {
+  const expectedStdout = agreed(
+    "expectedStdout",
+    all<string>("expectedStdout").map((text) => text.trim()),
+  );
+  const turtleAssertions = mergeTurtle(all("turtleAssertions"));
+  const gridMap = agreed("gridMap", all<Record<string, unknown>>("gridMap"));
+  const gridGoalRequired = all("gridGoalRequired").includes(true);
+  const forbidCollisions = all("forbidCollisions").includes(true);
+  if ((gridGoalRequired || forbidCollisions) && gridMap === undefined) {
+    throw new HiddenTestProblem(
+      "Zu „gridGoalRequired“ und „forbidCollisions“ gehört die Karte „gridMap“ im versteckten Test. Sonst zählt die Karte im Programm, und die können Lernende ändern.",
+    );
+  }
+  const checks = {
+    ...(expectedStdout !== undefined ? { expectedStdout } : {}),
+    ...(turtleAssertions !== undefined ? { turtleAssertions } : {}),
+    ...(gridGoalRequired ? { gridGoalRequired } : {}),
+    ...(forbidCollisions ? { forbidCollisions } : {}),
+  };
+  return Object.keys(checks).length > 0
+    ? { hiddenExpectations: true, ...checks, ...(gridMap !== undefined ? { gridMap } : {}) }
+    : undefined;
+}
+
+function readAutomata(all: ValuesOf): HiddenTestsByEngine["automata"] | undefined {
+  const referenceDoc = agreed("referenceDoc", defined(all("referenceDoc").map(parseReference)));
+  const wordTests = all<readonly WordTestCase[]>("wordTests")
+    .flat()
+    .map(({ word, expected }) => ({ word, expected, hidden: true }));
+  const expectedByWord = new Map(wordTests.map(({ word, expected }) => [word, expected]));
+  if (
+    wordTests.some(({ word, expected }) => expectedByWord.get(word) !== expected) ||
+    (referenceDoc !== undefined &&
+      evaluateWordTests(referenceDoc, wordTests).results.some((result) => !result.passed))
+  ) {
+    throw contradiction("wordTests");
+  }
+  return referenceDoc === undefined && wordTests.length === 0
+    ? undefined
+    : {
+        ...(referenceDoc !== undefined ? { referenceDoc, hiddenReference: true } : {}),
+        ...(wordTests.length > 0 ? { wordTests } : {}),
+      };
+}
+
+function readSql(all: ValuesOf): HiddenTestsByEngine["sql"] | undefined {
+  const referenceSql = agreed(
+    "referenceSql",
+    all<string>("referenceSql").map((sql) => sql.trim()),
+  );
+  const datasets = [
+    ...all<string>("seedSql").map((seedSql) => ({ name: "seedSql", seedSql })),
+    ...all<readonly SqlDatasetSpec[]>("datasets").flat(),
+  ].map(({ name, seedSql }) => ({ name, seedSql, hidden: true }));
+  const profile = agreed("profile", all<SqlProfile>("profile"));
+  // Without tables there is nothing to compare the results on.
+  return referenceSql === undefined || datasets.length === 0
+    ? undefined
+    : {
+        referenceSql,
+        datasets,
+        ...(all("orderSensitive").includes(true) ? { orderSensitive: true } : {}),
+        ...(profile !== undefined ? { profile } : {}),
+      };
+}
+
+/** Every reader returns undefined if nothing would be checked. */
+const READERS: {
+  readonly [K in JsonTestEngine]: (all: ValuesOf) => HiddenTestsByEngine[K] | undefined;
+} = { python: readPython, blocks: readBlocks, automata: readAutomata, sql: readSql };
 
 const JAVA_TEXT_AND_COMMENTS =
   /"""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\/\/.*|\/\*[\s\S]*?\*\//g;
@@ -210,76 +389,45 @@ function hasJUnitTest({ content }: HiddenTestFile): boolean {
   return /@\s*(?:[\w.]+\.)?Test\b/.test(content.replace(JAVA_TEXT_AND_COMMENTS, " "));
 }
 
-function findJavaProblem(files: readonly HiddenTestFile[]): string | undefined {
+function assertJavaTests(files: readonly HiddenTestFile[]): void {
   const other = files.find((file) => !file.path.toLowerCase().endsWith(".java"));
   if (other !== undefined) {
-    return `Der versteckte Test „${other.path}“ kann nicht geprüft werden. Für Java sind versteckte Tests JUnit-Klassen in .java-Dateien.`;
+    throw new HiddenTestProblem(
+      `Der versteckte Test „${other.path}“ kann nicht geprüft werden. Für Java sind versteckte Tests JUnit-Klassen in .java-Dateien.`,
+    );
   }
-  return files.some(hasJUnitTest)
-    ? undefined
-    : `Der versteckte Test „${files[0]!.path}“ prüft nichts. Schreibe vor jede Testmethode „@Test“.`;
+  if (!files.some(hasJUnitTest)) {
+    throw new HiddenTestProblem(
+      `Der versteckte Test „${files[0]!.path}“ prüft nichts. Schreibe vor jede Testmethode „@Test“.`,
+    );
+  }
 }
 
-function findJsonProblem(
-  kind: JsonTestKind,
-  files: readonly HiddenTestFile[],
-  strict: boolean,
-): string | undefined {
-  const readers = JSON_TEST_KEYS[kind];
-  const used = new Set<string>();
-  let hasCheck = false;
-  for (const { path, content } of files) {
-    if (!path.toLowerCase().endsWith(".json")) {
-      return `Der versteckte Test „${path}“ kann nicht geprüft werden. In diesem Modul sind versteckte Tests .json-Dateien, zum Beispiel mit ${CHECK_NAMES_DE[kind]}.`;
-    }
-    const spec = parseJson(content);
-    if (!isRecord(spec)) {
-      return `Der versteckte Test „${path}“ ist kein gültiges JSON-Objekt. Prüfe Klammern, Kommas und Anführungszeichen.`;
-    }
-    if (kind === "automata" && spec["schema"] === "oide.automata.v1") {
-      if (!isAutomaton(spec)) {
-        return `Der versteckte Test „${path}“ enthält keinen gültigen Automaten.`;
-      }
-      hasCheck = true;
-      continue;
-    }
-    for (const [key, value] of Object.entries(spec)) {
-      if (!Object.hasOwn(readers, key)) {
-        if (strict) {
-          return `Der versteckte Test „${path}“ enthält die unbekannte Angabe „${key}“. Möglich sind ${Object.keys(readers).join(", ")}.`;
-        }
-        continue;
-      }
-      const role = readers[key]!(value, strict);
-      if (role === undefined) {
-        return `Im versteckten Test „${path}“ ist der Wert von „${key}“ leer oder ungültig.`;
-      }
-      used.add(key);
-      hasCheck ||= role === "check";
-    }
-  }
-  // Without tables there is nothing to compare the results on.
-  const lacksData = kind === "sql" && !used.has("seedSql") && !used.has("datasets");
-  return hasCheck && !lacksData
-    ? undefined
-    : `Der versteckte Test „${files[0]!.path}“ prüft nichts. Es fehlt ${CHECK_NAMES_DE[kind]}.`;
-}
-
-/**
- * Why the hidden tests of an assignment cannot be used, as a message for teachers; undefined if
- * they can. The settings may be spread over several files. The message names files and settings,
- * so it must not reach learners.
- */
-export function findHiddenTestProblem(
-  kind: ModuleKind,
+/** Interprets the hidden tests of an assignment (at least one file). */
+export function readHiddenTests<K extends GraderEngine>(
+  engine: K,
   files: readonly HiddenTestFile[],
   options: { readonly strict: boolean },
-): string | undefined {
-  // Web pages and structograms are not graded automatically.
-  if (files.length === 0 || kind === "web" || kind === "struktogramm") {
-    return undefined;
+): HiddenTestsResult<K> {
+  const read = (kind: GraderEngine): HiddenTestsByEngine[GraderEngine] => {
+    if (kind === "java") {
+      assertJavaTests(files);
+      return {};
+    }
+    const tests = READERS[kind](readJsonFiles(kind, files, options.strict));
+    if (tests === undefined) {
+      throw new HiddenTestProblem(
+        `Der versteckte Test „${files[0]!.path}“ prüft nichts. Es fehlt ${CHECK_NAMES_DE[kind]}.`,
+      );
+    }
+    return tests;
+  };
+  try {
+    return { ok: true, tests: read(engine) as HiddenTestsByEngine[K] };
+  } catch (err: unknown) {
+    if (err instanceof HiddenTestProblem) {
+      return { ok: false, problemDe: err.message };
+    }
+    throw err;
   }
-  return kind === "java"
-    ? findJavaProblem(files)
-    : findJsonProblem(kind, files, options.strict);
 }

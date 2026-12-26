@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import {
+  DEFAULT_FILE_PATHS,
   pathsCollide,
   type AssignmentFileMode,
   type AssignmentStarterFile,
@@ -73,52 +74,44 @@ export function readStarterFiles(
   return Array.isArray(files) ? (files as AssignmentStarterFile[]) : [];
 }
 
-export function defaultStarterFiles(kind: ModuleKind): readonly AssignmentStarterFile[] {
-  switch (kind) {
-    case "java":
-      return [
-        {
-          path: "Main.java",
-          content:
-            "public class Main {\n    public static void main(String[] args) {\n        \n    }\n}\n",
-        },
-      ];
-    case "python":
-      return [{ path: "main.py", content: "# Python starter\n" }];
-    case "sql":
-      return [{ path: "query.sql", content: "-- SQL starter\nSELECT 1;\n" }];
-    case "web":
-      return [
-        {
-          path: "index.html",
-          content: "<!DOCTYPE html>\n<html>\n<body>\n</body>\n</html>\n",
-        },
-      ];
-    case "struktogramm":
-      return [{ path: "diagram.json", content: "{}\n" }];
-    case "automata":
-      return [{ path: "automaton.json", content: "{}\n" }];
-    case "blocks":
-      return [{ path: "blocks.json", content: "{}\n" }];
-  }
-}
+const DEFAULT_FILE_CONTENTS: Readonly<Record<ModuleKind, string>> = {
+  java: "public class Main {\n    public static void main(String[] args) {\n        \n    }\n}\n",
+  python: "# Python starter\n",
+  sql: "-- SQL starter\nSELECT 1;\n",
+  web: "<!DOCTYPE html>\n<html>\n<body>\n</body>\n</html>\n",
+  struktogramm: "{}\n",
+  automata: "{}\n",
+  blocks: "{}\n",
+};
 
 /**
  * Files of a new workspace. An assignment that only defines protected files still gives learners
- * the default files of the module, so they have something to work in.
+ * the default file of the module, so they have something to work in. No name is made up if a
+ * read-only file takes that place (`describeMissingEditableFile`).
  */
 export function initialWorkspaceFiles(
   kind: ModuleKind,
   starterFiles: readonly AssignmentStarterFile[],
 ): readonly AssignmentStarterFile[] {
-  if (starterFiles.some((file) => fileModeOf(file) === "editable")) {
+  if (hasEditableFile(starterFiles)) {
     return starterFiles;
   }
-  const defaults = defaultStarterFiles(kind).filter(
-    (file) => !starterFiles.some((own) => pathsCollide(storedPathOf(own), file.path)),
-  );
-  return [...defaults, ...starterFiles];
+  const path = DEFAULT_FILE_PATHS[kind];
+  return starterFiles.some((file) => pathsCollide(storedPathOf(file), path))
+    ? starterFiles
+    : [{ path, content: DEFAULT_FILE_CONTENTS[kind] }, ...starterFiles];
 }
+
+export function hasEditableFile(files: readonly AssignmentStarterFile[]): boolean {
+  return files.some((file) => fileModeOf(file) === "editable");
+}
+
+/** Saving such an assignment is refused, so only data from elsewhere can cause this. */
+export const NO_EDITABLE_FILE_ERROR = {
+  code: "assignment_without_editable_file",
+  message:
+    "In dieser Aufgabe gibt es keine Datei, die du bearbeiten kannst. Sag deiner Lehrkraft Bescheid.",
+} as const;
 
 function insertFile(
   db: DatabaseSync,
@@ -245,6 +238,62 @@ function isOwnFile(row: { readonly is_locked: number; readonly is_hidden_test: n
   return row.is_locked === 0 && row.is_hidden_test === 0;
 }
 
+/** What a learner without any editable file gets. Never takes the place of an existing file. */
+function missingEditableFiles(
+  kind: ModuleKind,
+  starterFiles: readonly AssignmentStarterFile[],
+  rows: readonly Pick<SyncFileRow, "path" | "is_locked" | "is_hidden_test">[],
+): readonly AssignmentStarterFile[] {
+  return rows.some(isOwnFile)
+    ? []
+    : initialWorkspaceFiles(kind, starterFiles).filter(
+        (file) =>
+          fileModeOf(file) === "editable" &&
+          !rows.some((row) => pathsCollide(row.path, file.path)),
+      );
+}
+
+const SYNC_WORKSPACE_SQL = `SELECT w.id, w.updated_at, w.created_at, w.is_readonly, w.exam_attempt_id,
+       COALESCE(cm.role, u.school_role) = 'student' AS is_learner
+  FROM workspaces w
+  JOIN users u ON u.id = w.owner_id
+  LEFT JOIN course_memberships cm
+         ON cm.course_id = w.course_id AND cm.user_id = w.owner_id`;
+
+/**
+ * Gives an existing workspace something to edit when it is opened again and has nothing. Like
+ * `syncProtectedFiles` it leaves submitted work, exams and `workspaces.updated_at` alone.
+ */
+export function restoreEditableFiles(
+  db: DatabaseSync,
+  row: AssignmentFilesRow,
+  workspaceId: number,
+): void {
+  const rows = db
+    .prepare(
+      `SELECT path, sorting_order, is_locked, is_hidden_test
+         FROM workspace_files
+        WHERE workspace_id = ? AND is_folder = 0`,
+    )
+    .all(workspaceId) as unknown as readonly Omit<SyncFileRow, "id" | "content_sha256">[];
+  const missing = missingEditableFiles(row.kind, readStarterFiles(row), rows);
+  if (missing.length === 0) {
+    return;
+  }
+  const workspace = db
+    .prepare(`${SYNC_WORKSPACE_SQL} WHERE w.id = ?`)
+    .get(workspaceId) as unknown as SyncWorkspaceRow;
+  if (keepsStoredProtectedFiles(readFileOwner(row), workspace)) {
+    return;
+  }
+  const firstOrder = rows.reduce((max, file) => Math.max(max, file.sorting_order), -1) + 1;
+  missing.forEach((file, index) => insertFile(db, workspaceId, file, firstOrder + index));
+  db.prepare("UPDATE workspaces SET updated_at = ? WHERE id = ?").run(
+    workspace.updated_at,
+    workspaceId,
+  );
+}
+
 /** `Main.java` -> `Main.java.eigene-fassung.txt`: a second `.java` file would declare `Main` twice. */
 function backupPathFor(originalPath: string, isTaken: (path: string) => boolean): string {
   const base = originalPath.replace(/^\.+/, "").replaceAll("/", "-");
@@ -311,15 +360,7 @@ export function syncProtectedFiles(
 
   const workspaces = (
     db
-      .prepare(
-        `SELECT w.id, w.updated_at, w.created_at, w.is_readonly, w.exam_attempt_id,
-                COALESCE(cm.role, u.school_role) = 'student' AS is_learner
-           FROM workspaces w
-           JOIN users u ON u.id = w.owner_id
-           LEFT JOIN course_memberships cm
-                  ON cm.course_id = w.course_id AND cm.user_id = w.owner_id
-          WHERE w.assignment_id = ?`,
-      )
+      .prepare(`${SYNC_WORKSPACE_SQL} WHERE w.assignment_id = ?`)
       .all(assignment.id) as unknown as SyncWorkspaceRow[]
   ).filter((workspace) => !keepsStoredProtectedFiles(assignment, workspace));
 
@@ -457,12 +498,7 @@ export function syncProtectedFiles(
       }
     }
 
-    if (!rows.some(isOwnFile)) {
-      initialWorkspaceFiles(kind, nextFiles)
-        .filter((file) => !isProtected(file))
-        .filter((file) => !rows.some((row) => pathsCollide(row.path, file.path)))
-        .forEach(insert);
-    }
+    missingEditableFiles(kind, nextFiles, rows).forEach(insert);
     if (changed) {
       restoreTimestamp.run(workspace.updated_at, workspace.id);
       changes.push({ workspaceId: workspace.id, visible, replacedFileIds });

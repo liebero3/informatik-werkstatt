@@ -475,6 +475,9 @@ export function gradeSqlEquivalence(request: SqlEquivalenceRequest): SqlEquivale
     let expected: QueryExecutionOutput;
     try {
       expected = executeScriptAndCaptureLast(ds.seedSql, request.referenceSql, maxRows);
+      if (isHidden && expected.columns.length === 0) {
+        throw new Error("Die Referenzlösung liefert kein Ergebnis.");
+      }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       datasetResults.push({

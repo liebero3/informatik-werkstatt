@@ -271,7 +271,9 @@ async function describeOpenFailure(res: Response): Promise<string> {
     code?: string;
     message?: string;
   };
-  return body.code === "assignment_not_available" && body.message !== undefined
+  return (body.code === "assignment_not_available" ||
+    body.code === "assignment_without_editable_file") &&
+    body.message !== undefined
     ? body.message
     : `Aufgabe konnte nicht geöffnet werden (HTTP ${res.status}).`;
 }

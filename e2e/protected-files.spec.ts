@@ -117,6 +117,23 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await expect(editor.getByText(/Lernende sehen nur, ob sie den Test bestehen/)).toBeVisible();
     await assertNoHorizontalOverflow(page, "file access in the assignment editor");
 
+    // Learners would have nothing to edit; the editor says so without asking the server.
+    const patches: string[] = [];
+    page.on("request", (req) => {
+      if (req.method() === "PATCH") {
+        patches.push(req.url());
+      }
+    });
+    const nothingToEdit = editor.getByText(/keine Datei zum Bearbeiten: „Main\.java“/);
+    const ownAccess = editor.getByLabel("Zugriff auf Startdatei 1");
+    await ownAccess.selectOption({ label: "Schreibgeschützt" });
+    await expect(nothingToEdit).toHaveCount(1);
+    await editor.getByRole("button", { name: "Speichern" }).click();
+    await expect(nothingToEdit).toHaveCount(2);
+    expect(patches).toEqual([]);
+    await ownAccess.selectOption({ label: "Bearbeitbar" });
+    await expect(editor.getByText(/beim ersten Öffnen/)).toBeVisible();
+
     // A test that checks nothing would always count as passed.
     const hiddenContent = editor.getByLabel("Inhalt der Startdatei 3");
     await hiddenContent.fill("class GeheimTest {}");
@@ -280,7 +297,10 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     const saving = page.waitForRequest((req) => req.method() === "PUT");
     await editorText(page).fill("print('mein Text')\n");
     await saving;
-    await change([{ path: "main.py", content: "print('fertig')\n", mode: "readonly" }]);
+    await change([
+      { path: "main.py", content: "print('fertig')\n", mode: "readonly" },
+      { path: "loesung.py", content: "# Deine Lösung\n" },
+    ]);
     hold.resolve();
 
     await expect(page.getByRole("status", { name: "Hinweis zu Aufgabendateien" })).toContainText(
@@ -298,10 +318,13 @@ test.describe("Read-only files and hidden tests (#186)", () => {
       .getByRole("note", { name: "Schreibgeschützte Datei" })
       .getByRole("button", { name: "Zu meiner Datei" })
       .click();
-    await expect(editorText(page)).toContainText("mein Text");
+    await expect(editorText(page)).toContainText("Deine Lösung");
 
-    // Opening the task again leads to the learner's own text.
+    // The learner's own text is still there after opening the task again.
     await openAsStudent(page, slug);
+    await expect(editorText(page)).toContainText("Deine Lösung");
+    await page.getByRole("tab", { name: "Projektdateien" }).click();
+    await page.getByRole("button", { name: "main.py.eigene-fassung.txt" }).click();
     await expect(editorText(page)).toContainText("mein Text");
   });
 });

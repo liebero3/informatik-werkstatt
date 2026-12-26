@@ -52,6 +52,28 @@ const RESERVED_JAVA_HARNESS_TYPES: ReadonlySet<string> = new Set([
   JUNIT_RUNNER_CLASS_NAME,
 ]);
 
+/** `Assertions` works with these; a class of the same name would decide what counts as equal. */
+const JAVA_TYPES_BEHIND_ASSERTIONS: ReadonlySet<string> = new Set([
+  "Object",
+  "String",
+  "Math",
+  "System",
+  "Number",
+  "Integer",
+  "Long",
+  "Double",
+  "Float",
+  "Short",
+  "Byte",
+  "Boolean",
+  "Character",
+  "Throwable",
+  "Error",
+  "Exception",
+  "RuntimeException",
+  "AssertionError",
+]);
+
 /**
  * Ring-3 defense-in-depth: seal `process.getBuiltinModule` before reading untrusted stdin.
  */
@@ -245,6 +267,17 @@ function gradeJava(request: JavaGradeRequest, startedAt: number): UnifiedGradeRe
     }
   }
   const ownClassNames = extractDeclaredTypeNames(ownFiles);
+  if (hiddenFiles.length > 0 || lockedFiles.length > 0) {
+    for (const declared of ownClassNames) {
+      if (JAVA_TYPES_BEHIND_ASSERTIONS.has(declared)) {
+        return javaRejection(
+          `Die Klasse '${declared}' gehört zu Java.`,
+          `Die Klasse '${declared}' gibt es in Java schon, und die Tests brauchen sie. Gib deiner Klasse einen anderen Namen.`,
+          startedAt,
+        );
+      }
+    }
+  }
   for (const lockedFile of lockedFiles) {
     for (const declared of extractDeclaredTypeNames([lockedFile])) {
       if (ownClassNames.has(declared)) {
@@ -567,7 +600,9 @@ function gradeBlocks(request: BlocksGradeRequest, startedAt: number): UnifiedGra
 
   if (request.forbidCollisions === true) {
     const collisions = run.gridState?.collisions ?? stage.collisions;
-    const passed = execPassed && collisions === 0;
+    // Without a robot nothing can collide, which does not solve a hidden maze.
+    const hasRobot = !hidden || run.gridState !== undefined;
+    const passed = execPassed && hasRobot && collisions === 0;
     rawTests.push({
       name: "Labyrinth: Keine Wandkollisionen",
       hidden,

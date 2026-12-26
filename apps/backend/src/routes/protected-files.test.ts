@@ -35,6 +35,28 @@ const HIDDEN_TEST: AssignmentStarterFile = {
 };
 const HIDDEN_MARKERS = ["zebrafink", "nebelkraehe", "777123", "wiedehopf", "hidden-tests"];
 
+const maze = (goalCol: number) => ({
+  schema: "oide.gridworld.v1",
+  title: "Labyrinth",
+  cols: 3,
+  rows: 1,
+  cells: [goalCol === 1 ? "SG." : "S.G"],
+  actors: [{ id: "bot", x: 0, y: 0, dir: "east", skin: "robot" }],
+});
+const mazeProgram = (goalCol: number, steps: number) =>
+  JSON.stringify({
+    schema: "oide.blocks.v1",
+    mode: "grid",
+    gridMap: maze(goalCol),
+    fibers: [
+      {
+        id: "f1",
+        trigger: "on_start",
+        blocks: Array.from({ length: steps }, (_, i) => ({ id: `b${i}`, kind: "grid_move" })),
+      },
+    ],
+  });
+
 describe("Read-only files and hidden tests of assignments (#186)", () => {
   let dir: string;
   let backend: BackendApp;
@@ -291,6 +313,13 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       ["sql", "loesung.sql", "SELECT 1;", ".json"],
       ["sql", "x.json", '{"referenceSql": "SELECT 1;"}', "seedSql"],
       ["sql", "x.json", '{"seedSql": "CREATE TABLE t (a);"}', "referenceSql"],
+      // Everybody would pass these.
+      ["python", "x.json", '{"expectedStdout": " "}', "expectedStdout"],
+      ["python", "x.json", '{"turtleAssertions": {"minSegments": 0}}', "turtleAssertions"],
+      ["blocks", "x.json", '{"gridGoalRequired": true, "gridMap": {}}', "gridMap"],
+      ["automata", "x.json", '{"schema":"oide.automata.v1","kind":"dfa","alphabet":[],"states":[],"transitions":[]}', "referenceDoc"],
+      ["sql", "x.json", '{"referenceSql": "-- folgt", "seedSql": ""}', "referenceSql"],
+      ["sql", "x.json", '{"referenceSql": "CREATE TABLE t (a);", "seedSql": ""}', "referenceSql"],
     ])("refuses a hidden %s test in %s that checks nothing: %s", async (kind, name, content, hint) => {
       const res = await call(teacher, "POST", `/courses/${courseId}/assignments`, {
         slug: "q1-lds/wirkungslos",
@@ -312,6 +341,126 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       expect(res.json()).toMatchObject({ code: "invalid_starter_files" });
       storeWithoutChecks(id, [QUEUE, { ...HIDDEN_TEST, content: "" }]);
       expect((await patch(id, { title: "Nur der Titel" })).statusCode).toBe(200);
+    });
+
+    it.each<[string, readonly unknown[], string]>([
+      ["python", [{ expectedStdout: "a" }, { expectedStdout: "b" }], "expectedStdout"],
+      [
+        "python",
+        [{ expectedStdout: "a" }, { hiddenAssertions: [{ stdoutContains: "b" }] }],
+        "stdoutContains",
+      ],
+      ["blocks", [{ expectedStdout: "a" }, { expectedStdout: "b" }], "expectedStdout"],
+      [
+        "blocks",
+        [{ turtleAssertions: { minSegments: 4 } }, { turtleAssertions: { maxSegments: 3 } }],
+        "turtleAssertions",
+      ],
+      ["blocks", [{ expectedStdout: "a", gridMap: maze(1) }, { gridMap: maze(2) }], "gridMap"],
+      // The map in the program belongs to the learner.
+      ["blocks", [{ gridGoalRequired: true }], "gridMap"],
+      ["blocks", [{ expectedStdout: "a" }, { forbidCollisions: true }], "gridMap"],
+      [
+        "automata",
+        [JSON.parse(automaton(true)), { referenceDoc: JSON.parse(automaton(false)) as unknown }],
+        "referenceDoc",
+      ],
+      [
+        "automata",
+        [
+          { wordTests: [{ word: "a", expected: true }] },
+          { wordTests: [{ word: "a", expected: false }] },
+        ],
+        "wordTests",
+      ],
+      [
+        "sql",
+        [{ referenceSql: "SELECT 1;", seedSql: "" }, { referenceSql: "SELECT 2;" }],
+        "referenceSql",
+      ],
+      [
+        "sql",
+        [{ referenceSql: "SELECT 1;", seedSql: "", profile: "abitur-nrw" }, { profile: "sqlite-standard" }],
+        "profile",
+      ],
+    ])("refuses hidden %s tests that do not fit together: %j", async (kind, specs, key) => {
+      const hidden = specs.map((spec, i) => ({
+        path: `${i}.json`,
+        content: JSON.stringify(spec),
+        mode: "hidden" as const,
+      }));
+      const res = await call(teacher, "POST", `/courses/${courseId}/assignments`, {
+        slug: "q1-lds/widerspruch",
+        title: "Widerspruch",
+        moduleKind: kind,
+        starterFiles: hidden,
+      });
+      expect(res.statusCode, res.body).toBe(400);
+      expect((res.json() as { message: string }).message).toContain(`„${key}“`);
+
+      // Stored by an earlier version: closed as well.
+      const own = { path: "eigenes.json", content: "{}" };
+      const id = await create([own], { moduleKind: kind });
+      storeWithoutChecks(id, [own, ...hidden]);
+      const ws = await open(student, id);
+      const graded = await call(student, "POST", `/workspaces/${ws.id}/grade`, {});
+      expect(graded.statusCode, graded.body).toBe(422);
+    });
+
+    it.each([
+      ["python", "MAIN.PY"],
+      ["java", "Main.java/daten.txt"],
+      ["sql", "query.sql"],
+      ["web", "Index.html"],
+      ["struktogramm", "diagram.json"],
+      ["automata", "automaton.json"],
+      ["blocks", "blocks.json"],
+    ])("refuses %s assignments that leave learners nothing to edit (%s)", async (kind, name) => {
+      const locked = { path: name, content: "", mode: "readonly" as const };
+      const res = await call(teacher, "POST", `/courses/${courseId}/assignments`, {
+        slug: "q1-lds/gesperrt",
+        title: "Gesperrt",
+        moduleKind: kind,
+        starterFiles: [locked],
+      });
+      expect(res.statusCode).toBe(400);
+      const { code, message } = res.json() as { code: string; message: string };
+      expect(code).toBe("invalid_starter_files");
+      expect(message).toContain(`„${name}“`);
+      expect(message).toContain("„Bearbeitbar“");
+
+      const own = { path: "eigenes.txt", content: "" };
+      const id = await create([own], { moduleKind: kind });
+      const ws = await open(student, id);
+      expect((await patch(id, { starterFiles: [locked] })).statusCode).toBe(400);
+      expect(contents(await open(student, id))).toEqual({ "eigenes.txt": "" });
+      expect(ws.files).toHaveLength(1);
+      // With a file to work in, the same name is fine.
+      expect((await patch(id, { starterFiles: [own, locked] })).statusCode).toBe(200);
+    });
+
+    it("also checks for something to edit when only the module changes", async () => {
+      const id = await create([{ path: "index.html", content: "", mode: "readonly" }]);
+      const res = await patch(id, { moduleKind: "web" });
+      expect(res.statusCode).toBe(400);
+      expect(res.json()).toMatchObject({ code: "invalid_starter_files" });
+    });
+
+    it("never opens a workspace without an editable file", async () => {
+      const given = { path: "main.py", content: "print(1)", mode: "readonly" as const };
+      const id = await create([{ path: "main.py", content: "" }], { moduleKind: "python" });
+      storeWithoutChecks(id, [given]);
+      const opened = await call(student, "POST", `/assignments/${id}/open`);
+      expect(opened.statusCode).toBe(409);
+      expect(opened.json()).toMatchObject({ code: "assignment_without_editable_file" });
+      const direct = await call(student, "POST", "/workspaces", {
+        title: "Direkt",
+        moduleKind: "python",
+        assignmentId: id,
+        files: [{ path: "main.py", content: "eigenes" }],
+      });
+      expect(direct.statusCode).toBe(409);
+      expect(direct.json()).toMatchObject({ code: "assignment_without_editable_file" });
     });
 
     it("spreads the settings of a hidden test over several files", async () => {
@@ -825,32 +974,11 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
     });
 
     it("uses the maze of the hidden test, not the one in the learner's program", async () => {
-      const maze = (goalCol: number) => ({
-        schema: "oide.gridworld.v1",
-        title: "Labyrinth",
-        cols: 3,
-        rows: 1,
-        cells: [goalCol === 1 ? "SG." : "S.G"],
-        actors: [{ id: "bot", x: 0, y: 0, dir: "east", skin: "robot" }],
-      });
-      const program = (goalCol: number, steps: number) =>
-        JSON.stringify({
-          schema: "oide.blocks.v1",
-          mode: "grid",
-          gridMap: maze(goalCol),
-          fibers: [
-            {
-              id: "f1",
-              trigger: "on_start",
-              blocks: Array.from({ length: steps }, (_, i) => ({ id: `b${i}`, kind: "grid_move" })),
-            },
-          ],
-        });
       const ws = await open(
         student,
         await create(
           [
-            { path: "program.blocks.json", content: program(1, 0) },
+            { path: "program.blocks.json", content: mazeProgram(1, 0) },
             {
               path: "labyrinth.json",
               content: JSON.stringify({ gridMap: maze(2), gridGoalRequired: true }),
@@ -860,10 +988,158 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
           { moduleKind: "blocks" },
         ),
       );
-      await save(student, ws, "program.blocks.json", program(1, 1));
+      await save(student, ws, "program.blocks.json", mazeProgram(1, 1));
       expect((await grade(student, ws.id)).passed).toBe(false);
-      await save(student, ws, "program.blocks.json", program(1, 2), 2);
+      await save(student, ws, "program.blocks.json", mazeProgram(1, 2), 2);
       expect((await grade(student, ws.id)).passed).toBe(true);
+    });
+
+    it.each([
+      [[{ gridGoalRequired: false }, { gridGoalRequired: true }]],
+      [[{ gridGoalRequired: true }, { gridGoalRequired: false }]],
+      [[{ forbidCollisions: false }, { forbidCollisions: true }]],
+    ])("lets the stricter of several hidden block tests win: %j", async (specs) => {
+      const own = { path: "p.blocks.json", content: mazeProgram(1, 0) };
+      const id = await create(
+        [
+          own,
+          ...[...specs, { gridMap: maze(2) }].map((spec, i) => ({
+            path: `${i}.json`,
+            content: JSON.stringify(spec),
+            mode: "hidden" as const,
+          })),
+        ],
+        { moduleKind: "blocks" },
+      );
+      const ws = await open(student, id);
+      // Runs into the wall behind the goal.
+      const goal = "gridGoalRequired" in specs[0]!;
+      await save(student, ws, own.path, mazeProgram(1, goal ? 1 : 3));
+      expect((await grade(student, ws.id)).passed).toBe(false);
+      await save(student, ws, own.path, mazeProgram(1, 2), 2);
+      const solved = await grade(student, ws.id);
+      expect(solved.passed).toBe(true);
+      expect(solved.tests.filter((t) => t.hidden)).toHaveLength(1);
+    });
+
+    it("does not count a missing robot as a maze without collisions", async () => {
+      const id = await create(
+        [
+          { path: "p.blocks.json", content: mazeProgram(2, 0) },
+          {
+            path: "x.json",
+            content: JSON.stringify({ forbidCollisions: true, gridMap: maze(2) }),
+            mode: "hidden",
+          },
+        ],
+        { moduleKind: "blocks" },
+      );
+      const ws = await open(student, id);
+      await save(student, ws, "p.blocks.json", mazeProgram(2, 0).replace('"grid"', '"turtle"'));
+      expect((await grade(student, ws.id)).passed).toBe(false);
+    });
+
+    it.each([
+      {
+        name: "all turtle rules",
+        kind: "blocks",
+        own: { path: "p.blocks.json", content: blocks("x") },
+        specs: [
+          { turtleAssertions: { maxSegments: 100 } },
+          { turtleAssertions: { minSegments: 1 } },
+        ],
+      },
+      {
+        name: "every dataset",
+        kind: "sql",
+        own: { path: "query.sql", content: "SELECT 1 AS n;" },
+        specs: [
+          { referenceSql: "SELECT n FROM t;", seedSql: "CREATE TABLE t (n); INSERT INTO t VALUES (1);" },
+          { seedSql: "CREATE TABLE t (n); INSERT INTO t VALUES (2);" },
+        ],
+      },
+      {
+        name: "seedSql next to datasets",
+        kind: "sql",
+        own: { path: "query.sql", content: "SELECT 1 AS n;" },
+        specs: [
+          {
+            referenceSql: "SELECT n FROM t;",
+            seedSql: "CREATE TABLE t (n); INSERT INTO t VALUES (2);",
+            datasets: [{ name: "a", seedSql: "CREATE TABLE t (n); INSERT INTO t VALUES (1);" }],
+          },
+        ],
+      },
+      {
+        name: "the stricter order",
+        kind: "sql",
+        own: { path: "query.sql", content: "SELECT n FROM t ORDER BY n DESC;" },
+        specs: [
+          { referenceSql: "SELECT n FROM t ORDER BY n;", orderSensitive: false },
+          {
+            seedSql: "CREATE TABLE t (n); INSERT INTO t VALUES (1), (2);",
+            orderSensitive: true,
+          },
+        ],
+      },
+      {
+        name: "word tests next to an automaton",
+        kind: "automata",
+        own: { path: "a.json", content: automaton(false) },
+        specs: [{ wordTests: [{ word: "", expected: true }] }, JSON.parse(automaton(true)) as object],
+      },
+    ])("uses $name of several hidden $kind files", async ({ kind, own, specs }) => {
+      const id = await create(
+        [
+          own,
+          ...specs.map((spec, i) => ({
+            path: `${i}.json`,
+            content: JSON.stringify(spec),
+            mode: "hidden" as const,
+          })),
+        ],
+        { moduleKind: kind },
+      );
+      const result = await grade(student, (await open(student, id)).id);
+      expect(result.passed).toBe(false);
+      expect(result.tests.some((t) => t.hidden && !t.passed)).toBe(true);
+    });
+
+    it("does not let learners replace the classes the assertions rely on", async () => {
+      const id = await create([
+        { path: "Kreis.java", content: "class Kreis { double umfang() { return 0; } }" },
+        {
+          path: "KreisTest.java",
+          content:
+            "class KreisTest { @Test void t() { Assertions.assertEquals(6.28, new Kreis().umfang(), 0.01); } }",
+          mode: "hidden",
+        },
+      ]);
+      const ws = await open(student, id);
+      await call(student, "POST", `/workspaces/${ws.id}/files`, {
+        path: "Math.java",
+        content: "class Math { static double abs(double x) { return 0; } }",
+      });
+      const result = await grade(student, ws.id);
+      expect(result.passed).toBe(false);
+      expect(JSON.stringify(result)).toContain("'Math'");
+    });
+
+    it("never reports success if no hidden test ran", async () => {
+      const ws = await open(student, await create([QUEUE, HIDDEN_TEST]));
+      vi.spyOn(backend.graderService, "grade").mockResolvedValue({
+        ok: true,
+        engine: "java",
+        passed: true,
+        summary: "",
+        totalTests: 1,
+        passedTests: 1,
+        failedTests: 0,
+        tests: [{ name: "a", hidden: false, passed: true }],
+        durationMs: 1,
+      });
+      const res = await call(student, "POST", `/workspaces/${ws.id}/grade`, {});
+      expect(res.statusCode).toBe(422);
     });
 
     it.each(["web", "struktogramm"])("answers %s without mentioning hidden tests", async (kind) => {
@@ -963,6 +1239,53 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
         "Main.java": "class Main {}",
       });
       expect(rows(ws.id).filter((row) => row.is_locked === 0)).toHaveLength(1);
+    });
+
+    it("gives learners the new files if their only one is taken over by the assignment", async () => {
+      const template = { path: "main.py", content: "print('Vorlage')" };
+      const solution = { path: "loesung.py", content: "# hier" };
+      const worked = await login("fleissig", "student");
+      enroll(worked);
+      const id = await create([template], { moduleKind: "python" });
+      await open(student, id);
+      await save(worked, await open(worked, id), "main.py", "print('meins')");
+      await change(id, [{ ...template, content: "print('fest')", mode: "readonly" }, solution]);
+      expect(contents(await open(student, id))).toEqual({
+        "main.py": "print('fest')",
+        "loesung.py": "# hier",
+      });
+      // Own work is still editable, so nothing is added.
+      expect(contents(await open(worked, id))).toEqual({
+        "main.py": "print('fest')",
+        "main.py.eigene-fassung.txt": "print('meins')",
+      });
+    });
+
+    it("repairs a workspace without an editable file when it is opened again", async () => {
+      const id = await create([QUEUE, QUEUE_TEST]);
+      const ws = await open(student, id);
+      const removeOwn = () =>
+        backend.dbManager.writeTx((db) => {
+          db.prepare("DELETE FROM workspace_files WHERE workspace_id = ? AND is_locked = 0").run(
+            Number(ws.id),
+          );
+        });
+      removeOwn();
+      const before = await call(student, "GET", `/workspaces/${ws.id}`);
+      const repaired = await open(student, id);
+      expect(contents(repaired)).toEqual({
+        "Queue.java": QUEUE.content,
+        "QueueTest.java": QUEUE_TEST.content,
+      });
+      expect(fileOf(repaired, "Queue.java").readOnly).toBeUndefined();
+      expect(repaired.updatedAt).toBe((before.json() as WorkspaceDetail).updatedAt);
+
+      // Submitted work stays as it is.
+      removeOwn();
+      backend.dbManager.writeTx((db) => {
+        db.prepare("UPDATE workspaces SET is_readonly = 1 WHERE id = ?").run(Number(ws.id));
+      });
+      expect(Object.keys(contents(await open(student, id)))).toEqual(["QueueTest.java"]);
     });
 
     it("moves files through all modes", async () => {
@@ -1151,6 +1474,32 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       expect(rows(examWs).map((row) => [row.path, row.is_locked, row.is_hidden_test])).toEqual([
         ["Queue.java", 0, 0],
         ["QueueTest.java", 1, 0],
+      ]);
+    });
+
+    it("starts an exam with something to edit even if the earlier work has nothing", async () => {
+      const ws = await open(student, await create([QUEUE, QUEUE_TEST]));
+      backend.dbManager.writeTx((db) => {
+        db.prepare("DELETE FROM workspace_files WHERE workspace_id = ? AND is_locked = 0").run(
+          Number(ws.id),
+        );
+      });
+      const exam = await call(teacher, "POST", `/courses/${courseId}/exams`, {
+        title: "Änderungsaufgabe",
+        moduleKind: "java",
+        durationMinutes: 10,
+        startCode: "1234",
+        sourceMode: "student_workspace",
+        sourceAssignmentSlug: "q1-lds/schlange",
+      });
+      const examId = (exam.json() as { id: string }).id;
+      await call(teacher, "POST", `/exams/${examId}/state`, { state: "running" });
+      const entered = await call(student, "POST", `/exams/${examId}/enter`, { startCode: "1234" });
+      expect(entered.statusCode, entered.body).toBe(200);
+      const examWs = (entered.json() as { workspaceId: string }).workspaceId;
+      expect(rows(examWs).map((row) => [row.path, row.is_locked])).toEqual([
+        ["Main.java", 0],
+        ["QueueTest.java", 1],
       ]);
     });
 

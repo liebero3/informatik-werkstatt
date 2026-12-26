@@ -1,11 +1,12 @@
-import type {
-  AssignmentDetail,
-  AssignmentFileMode,
-  AssignmentStarterFile,
-  AssignmentSummary,
-  ModuleKind,
-  PedagogicalPreset,
-  UpdateAssignmentRequest,
+import {
+  describeMissingEditableFile,
+  type AssignmentDetail,
+  type AssignmentFileMode,
+  type AssignmentStarterFile,
+  type AssignmentSummary,
+  type ModuleKind,
+  type PedagogicalPreset,
+  type UpdateAssignmentRequest,
 } from "@oide/contracts";
 import { getModuleKindLabelDe, getPresetLabelDe } from "./cockpit-nav-helpers.js";
 
@@ -99,11 +100,23 @@ export function describeFileMode(mode: AssignmentFileMode, moduleKind: ModuleKin
   }
 }
 
+/** A row that was added but never filled in is not a file. */
+function filledFiles(files: readonly AssignmentStarterFile[]): AssignmentStarterFile[] {
+  return files
+    .map((f) => normalizeFile({ ...f, path: f.path.trim() }))
+    .filter((f) => f.path.length > 0 || f.content.length > 0);
+}
+
 /** Who receives the starter files, and what happens to workspaces that already exist. */
 export function describeStarterFiles(
   detail: Pick<AssignmentDetail, "workspaceCount" | "preset">,
+  moduleKind: ModuleKind,
   files: readonly AssignmentStarterFile[],
 ): string {
+  const nothingToEdit = describeMissingEditableFile(moduleKind, filledFiles(files));
+  if (nothingToEdit !== undefined) {
+    return nothingToEdit;
+  }
   if (detail.workspaceCount > 0) {
     return detail.preset === "exam"
       ? "Geänderte Dateien bekommt nur, wer neu anfängt. Schon geschriebene Klausuren bleiben, wie sie sind."
@@ -131,10 +144,7 @@ export function buildAssignmentChanges(
 ): AssignmentChanges {
   const saved = createAssignmentForm(detail);
   const title = form.title.trim();
-  // A row that was added but never filled in is not a file.
-  const files = form.files
-    .map((f) => normalizeFile({ ...f, path: f.path.trim() }))
-    .filter((f) => f.path.length > 0 || f.content.length > 0);
+  const files = filledFiles(form.files);
   return {
     ...(title !== saved.title.trim() ? { title } : {}),
     ...(form.instructions !== saved.instructions
@@ -152,12 +162,18 @@ export function buildAssignmentChanges(
 }
 
 /** First problem the teacher has to fix before saving, or `null`. */
-export function validateAssignmentChanges(changes: AssignmentChanges): string | null {
+export function validateAssignmentChanges(
+  changes: AssignmentChanges,
+  form: Pick<AssignmentForm, "moduleKind" | "files">,
+): string | null {
   if (changes.title !== undefined && changes.title.length === 0) {
     return "Bitte einen Titel eingeben.";
   }
   if (changes.starterFiles?.some((f) => f.path.length === 0) === true) {
     return "Bitte jeder Startdatei einen Namen geben.";
+  }
+  if (changes.starterFiles !== undefined || changes.moduleKind !== undefined) {
+    return describeMissingEditableFile(form.moduleKind, filledFiles(form.files)) ?? null;
   }
   return null;
 }
