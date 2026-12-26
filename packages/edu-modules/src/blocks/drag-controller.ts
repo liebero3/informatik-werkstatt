@@ -27,7 +27,7 @@ export interface DropPlace {
 
 export type DropTarget =
   | { readonly kind: "place"; readonly point: InsertionPoint }
-  | { readonly kind: "bin" };
+  | { readonly kind: "bin"; readonly bin: "button" | "palette" };
 
 export interface DropZones {
   /** Visible part of the program. */
@@ -41,7 +41,7 @@ export interface DropZones {
 
 /** Moving less than this is a tap on the grip. */
 const DRAG_START_PX = 6;
-/** The grips sit right next to the palette: a finger that strays a little must not delete. */
+/** How far a finger may stray. The grips sit right next to a palette on the left. */
 const PROGRAM_MARGIN_PX = 40;
 const SCROLL_EDGE_PX = 56;
 const SCROLL_SPEED_PX_PER_S = { min: 120, max: 900 } as const;
@@ -60,6 +60,12 @@ function contains(box: Box | null, { x, y }: Pointer, margin = 0): boolean {
   );
 }
 
+/** Only what can be seen takes blocks, not what is scrolled out of the program. */
+function isVisible({ box }: DropPlace, program: Box): boolean {
+  const middle = (box.top + box.bottom) / 2;
+  return middle >= program.top && middle <= program.bottom;
+}
+
 /**
  * Finds out what happens if the block is released here; `null` puts it back where it was.
  * No two seams share a height, so the nearest one switches exactly in the middle of the row
@@ -67,12 +73,20 @@ function contains(box: Box | null, { x, y }: Pointer, margin = 0): boolean {
  */
 export function findDropTarget(pointer: Pointer, zones: DropZones): DropTarget | null {
   if (contains(zones.binButton, pointer)) {
-    return { kind: "bin" };
+    return { kind: "bin", bin: "button" };
   }
-  if (!contains(zones.program, pointer, PROGRAM_MARGIN_PX)) {
-    return contains(zones.palette, pointer) ? { kind: "bin" } : null;
+  const { program } = zones;
+  const isNearProgram = contains(program, pointer, PROGRAM_MARGIN_PX);
+  const isBesideProgram = isNearProgram && pointer.y >= program.top && pointer.y < program.bottom;
+  if (contains(zones.palette, pointer) && !isBesideProgram) {
+    return { kind: "bin", bin: "palette" };
   }
-  const hit = zones.places.find((place) => !place.isMagnetic && contains(place.box, pointer));
+  if (!isNearProgram) {
+    return null;
+  }
+  const hit = contains(program, pointer)
+    ? zones.places.find((place) => !place.isMagnetic && contains(place.box, pointer))
+    : undefined;
   if (hit !== undefined) {
     return { kind: "place", point: hit.point };
   }
@@ -80,7 +94,7 @@ export function findDropTarget(pointer: Pointer, zones: DropZones): DropTarget |
   let shortest = Infinity;
   for (const place of zones.places) {
     const distance = Math.max(place.box.top - pointer.y, pointer.y - place.box.bottom, 0);
-    if (place.isMagnetic && distance < shortest) {
+    if (place.isMagnetic && isVisible(place, program) && distance < shortest) {
       nearest = place;
       shortest = distance;
     }

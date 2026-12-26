@@ -156,7 +156,8 @@ export function BlocksWorkspaceView({
     isEnabled: canEdit,
     onDrop: editor.dropBlock,
   });
-  const isOverBin = drag === null ? null : drag.target?.kind === "bin";
+  const isOverBin = (bin: "button" | "palette"): boolean | null =>
+    drag === null ? null : drag.target?.kind === "bin" && drag.target.bin === bin;
   const paletteItems = useMemo(() => getPaletteItems(doc.mode), [doc.mode]);
 
   const fullRun = useMemo(() => runBlocksProgram(doc), [doc]);
@@ -327,7 +328,7 @@ export function BlocksWorkspaceView({
               ...(selectedBlock?.disabled === true ? (["pause"] as const) : []),
               ...(editor.wrapIds.length > 0 ? (["wrap"] as const) : []),
             ]}
-            isOverBin={isOverBin}
+            isOverBin={isOverBin("button")}
             onAction={(action) =>
               selectedBlock !== null && editor.applyAction(action, selectedBlock.id)
             }
@@ -360,7 +361,7 @@ export function BlocksWorkspaceView({
               items={paletteItems}
               onInsert={editor.insertItem}
               onLeave={editor.leavePalette}
-              isOverBin={isOverBin}
+              isOverBin={isOverBin("palette")}
             />
           ) : null}
           <div class="oide-blk-viewport">

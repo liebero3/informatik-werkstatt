@@ -57,6 +57,18 @@ export interface UseBlockDragOptions {
 }
 
 /**
+ * For `mousedown` on a grip. Safari selects text while the mouse moves, even though the grip itself
+ * cannot be selected, and the next drag would then carry that text along instead of the block.
+ */
+export function preventTextSelection(event: MouseEvent): void {
+  event.preventDefault();
+  // The other half of what the browser would have done: a tap elsewhere leaves a text field.
+  if (document.activeElement instanceof HTMLElement) {
+    document.activeElement.blur();
+  }
+}
+
+/**
  * Drags blocks by their grip with mouse, finger or pen. Nothing is changed before the release;
  * a cancelled pointer (palm, system gesture), Escape or a release elsewhere change nothing.
  */
@@ -116,12 +128,12 @@ export function useBlockDrag({ paneRef, source, isEnabled, onDrop }: UseBlockDra
       };
 
       const showFrame = (elapsedMs: number): void => {
+        const target = findTarget();
         const program = pane.querySelector(".oide-blk-viewport > .oide-blk-tree");
-        if (program !== null) {
+        if (program !== null && target?.kind !== "bin") {
           const speed = getScrollSpeed(session.start, session.now, program.getBoundingClientRect());
           program.scrollTop += (speed * Math.min(elapsedMs, 50)) / 1000;
         }
-        const target = findTarget();
         setDrag((shown) =>
           shown !== null && JSON.stringify(shown.target) === JSON.stringify(target)
             ? shown
@@ -147,17 +159,25 @@ export function useBlockDrag({ paneRef, source, isEnabled, onDrop }: UseBlockDra
       };
 
       const { signal } = session.controller;
-      const listen = (type: string, handle: (event: PointerEvent) => void): void =>
-        grip.addEventListener(
+      // On the window, so the end of the drag also arrives if the browser drops the capture.
+      const listen = (
+        type: "pointermove" | "pointerup" | "pointercancel" | "lostpointercapture",
+        handle: (event: PointerEvent) => void,
+      ): void =>
+        window.addEventListener(
           type,
           (e) => {
-            if ((e as PointerEvent).pointerId === pointerId) {
-              handle(e as PointerEvent);
+            if (e.pointerId === pointerId) {
+              handle(e);
             }
           },
-          { signal },
+          { signal, capture: true },
         );
       listen("pointermove", (e) => {
+        if (e.pointerType === "mouse" && e.buttons === 0) {
+          endDrag(); // released where the browser did not tell
+          return;
+        }
         session.now = { x: e.clientX, y: e.clientY };
         if (!session.hasStarted && isDragStart(session.start, session.now)) {
           session.hasStarted = true;
@@ -174,7 +194,16 @@ export function useBlockDrag({ paneRef, source, isEnabled, onDrop }: UseBlockDra
         }
       });
       listen("pointercancel", endDrag);
-      listen("lostpointercapture", endDrag);
+      // Not at once: a release that arrives right after it still counts.
+      listen("lostpointercapture", () => {
+        setTimeout(() => {
+          if (!signal.aborted) {
+            endDrag();
+          }
+        });
+      });
+      // A system drag of selected text would swallow all further pointer events.
+      window.addEventListener("dragstart", (e) => e.preventDefault(), { signal, capture: true });
       window.addEventListener(
         "keydown",
         (e) => {

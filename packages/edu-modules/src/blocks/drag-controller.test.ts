@@ -27,7 +27,7 @@ const zones: DropZones = {
 };
 const indexAt = (x: number, y: number): number | string | null => {
   const target = findDropTarget({ x, y }, zones);
-  return target === null ? null : target.kind === "bin" ? "bin" : target.point.index;
+  return target === null ? null : target.kind === "bin" ? target.bin : target.point.index;
 };
 
 describe("findDropTarget", () => {
@@ -56,11 +56,41 @@ describe("findDropTarget", () => {
   });
 
   it("deletes over the bin and well inside the palette, but not next to the grips", () => {
-    expect(indexAt(470, 70)).toBe("bin");
-    expect(indexAt(100, 300)).toBe("bin");
+    expect(indexAt(470, 70)).toBe("button");
+    expect(indexAt(100, 300)).toBe("palette");
     expect(indexAt(170, 176)).toBe(1);
     expect(findDropTarget({ x: 100, y: 300 }, { ...zones, palette: null })).toBeNull();
-    expect(findDropTarget({ x: 100, y: 300 }, { ...zones, places: [] })).toEqual({ kind: "bin" });
+    expect(findDropTarget({ x: 100, y: 300 }, { ...zones, places: [] })).toEqual({
+      kind: "bin",
+      bin: "palette",
+    });
+  });
+
+  it("deletes on the whole palette when it lies below the program, however flat it is", () => {
+    const upright = { ...zones, palette: { left: 200, top: 600, right: 500, bottom: 665 } };
+    for (const y of [602, 632, 660]) {
+      expect(findDropTarget({ x: 300, y }, upright)).toEqual({ kind: "bin", bin: "palette" });
+    }
+    expect(findDropTarget({ x: 300, y: 598 }, upright)).toMatchObject({ kind: "place" });
+  });
+
+  it("only hits what is visible: nothing that is scrolled out of the program", () => {
+    const scrolled: DropZones = {
+      ...zones,
+      places: [
+        seam(0, 40),
+        { ...addElse, box: { left: 260, right: 340, top: 62, bottom: 110 } },
+        seam(1, 130),
+        seam(2, 590),
+        seam(3, 604),
+      ],
+    };
+    const at = (y: number) => findDropTarget({ x: 300, y }, scrolled);
+    // Behind the tool row, still close enough to the program to count
+    expect(at(80)).toEqual({ kind: "place", point: seam(1, 130).point });
+    expect(at(62)).toEqual({ kind: "place", point: seam(1, 130).point });
+    expect(at(104)).toEqual({ kind: "place", point: addElse.point });
+    expect(at(620)).toEqual({ kind: "place", point: seam(2, 590).point });
   });
 });
 

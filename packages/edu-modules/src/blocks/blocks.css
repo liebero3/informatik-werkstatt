@@ -842,7 +842,7 @@
     display: none;
   }
 
-  .oide-blk-editor .oide-btn[aria-disabled="true"] {
+  .oide-blk-editor .oide-btn[aria-disabled="true"]:not([data-over]) {
     opacity: 0.4;
     cursor: not-allowed;
   }
@@ -950,6 +950,13 @@
 
   .oide-blocks-palette-btn .oide-blk-icon {
     font-size: 13px;
+  }
+
+  /* Long words break instead of running out of the narrow palette, whatever font the device has. */
+  .oide-blocks-palette-btn > span:last-child {
+    min-width: 0;
+    hyphens: auto;
+    overflow-wrap: anywhere;
   }
 
   .oide-blocks-palette-btn:active {

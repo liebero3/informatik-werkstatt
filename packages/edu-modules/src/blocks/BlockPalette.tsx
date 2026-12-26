@@ -53,9 +53,10 @@ export interface BlockPaletteProps {
 /** Building blocks to tap. Contains no knowledge about the program it inserts into. */
 export function BlockPalette({ id, items, onInsert, onLeave, isOverBin }: BlockPaletteProps) {
   const [filter, setFilter] = useState<BlockCategory | "all">("all");
+  const hasCategories = items.length > MAX_ITEMS_WITHOUT_CATEGORIES;
   const visibleItems = useMemo(
-    () => items.filter((item) => filter === "all" || item.category === filter),
-    [filter, items],
+    () => items.filter((item) => !hasCategories || filter === "all" || item.category === filter),
+    [filter, hasCategories, items],
   );
   return (
     <div
@@ -71,7 +72,7 @@ export function BlockPalette({ id, items, onInsert, onLeave, isOverBin }: BlockP
         }
       }}
     >
-      {items.length > MAX_ITEMS_WITHOUT_CATEGORIES ? (
+      {hasCategories ? (
         <div class="oide-blk-categories" role="group" aria-label="Baustein-Kategorien">
           {CATEGORY_FILTERS.map((category) => (
             <button

@@ -44,7 +44,10 @@ class FakeNode {
   removeAttribute(name: string): void {
     this.attributes.delete(name);
   }
-  addEventListener(): void {}
+  readonly listeners = new Map<string, (event: unknown) => void>();
+  addEventListener(type: string, listener: (event: unknown) => void): void {
+    this.listeners.set(type.toLowerCase(), listener.bind(this));
+  }
   removeEventListener(): void {}
   /** Knows only the one selector the tree uses: the active insertion mark. */
   querySelector(): FakeNode | null {
@@ -179,5 +182,24 @@ describe("BlockPalette", () => {
     };
     expect(buttonsFor(8)).toBe(8);
     expect(buttonsFor(9)).toBe(9 + 5);
+  });
+
+  it("shows every block of a short list, even if a category was chosen in a long one", async () => {
+    const root = new FakeNode("root");
+    const all = getPaletteItems("turtle");
+    const show = (items: typeof all) =>
+      act(() => {
+        const props = { id: "p", items, onInsert: () => {}, onLeave: () => {}, isOverBin: null };
+        render(h(BlockPalette, props) as ComponentChild, root as unknown as Element);
+      });
+    const buttons = () => root.descendants.filter((node) => node.localName === "button");
+    await show(all);
+    const variables = buttons().find((node) => node.childNodes[0]?.data === "Variablen")!;
+    await act(() => variables.listeners.get("click")!({ type: "click" }));
+    expect(buttons().length).toBeLessThan(all.length);
+
+    const motion = all.filter((item) => item.category === "motion");
+    await show(motion);
+    expect(buttons()).toHaveLength(motion.length);
   });
 });

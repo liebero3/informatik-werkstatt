@@ -8,6 +8,18 @@ export async function openBlocks(page: Page, viewport: { width: number; height: 
   await expect(program(page)).toBeVisible();
 }
 
+/** Safari takes the focus away from everything when a button is tapped or clicked. */
+export async function imitateSafariFocus(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    window.addEventListener("mousedown", (event) => {
+      if (!event.defaultPrevented && (event.target as Element).closest("button") !== null) {
+        event.preventDefault();
+        (document.activeElement as HTMLElement | null)?.blur();
+      }
+    });
+  });
+}
+
 export const program = (page: Page): Locator => page.getByRole("group", { name: "Blockprogramm" });
 
 export const blockButton = (page: Page, name: string): Locator =>

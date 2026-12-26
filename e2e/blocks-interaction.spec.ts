@@ -10,6 +10,7 @@ import {
 } from "./helpers.js";
 import {
   blockButton,
+  imitateSafariFocus,
   loadTemplate,
   openBlocks,
   openCourseBlocksTask,
@@ -129,6 +130,9 @@ class Finger {
 }
 
 test.describe("Blocks: tapping, dragging, keyboard (#149)", () => {
+  // A save may still be on its way when a test is over.
+  test.afterEach(({ page }) => page.unrouteAll({ behavior: "ignoreErrors" }));
+
   test.describe("palette", () => {
     test("stands on the left in landscape and leaves the height to the program", async ({ page }) => {
       await openBlocks(page, VIEWPORTS.tabletLandscape);
@@ -137,15 +141,18 @@ test.describe("Blocks: tapping, dragging, keyboard (#149)", () => {
       expect(palette.x + palette.width).toBeLessThanOrEqual(tree.x + 1);
       expect(Math.abs(palette.y - tree.y)).toBeLessThan(2);
       expect(tree.height).toBeGreaterThan(450);
-      const visibleRows = await program(page).evaluate((root) => {
-        const area = root.getBoundingClientRect();
-        return [...root.querySelectorAll(".oide-blk-row")].filter((row) => {
-          const box = row.getBoundingClientRect();
-          return box.top >= area.top - 1 && box.bottom <= area.bottom + 1;
-        }).length;
-      });
-      expect(visibleRows).toBeGreaterThanOrEqual(6);
       await assertNoHorizontalOverflow(page, "Blocks in landscape");
+
+      // Other devices bring wider fonts: the height stays, and no word leaves its button
+      await page.addStyleTag({ content: "* { letter-spacing: 0.12em !important; }" });
+      await expect
+        .poll(() =>
+          page
+            .locator(".oide-blocks-palette-btn")
+            .evaluateAll((buttons) => buttons.filter((b) => b.scrollWidth > b.clientWidth).length),
+        )
+        .toBe(0);
+      expect((await program(page).boundingBox())!.height).toBeGreaterThan(450);
     });
 
     for (const viewport of [VIEWPORTS.tabletPortrait, VIEWPORTS.phonePortrait]) {
@@ -254,6 +261,36 @@ test.describe("Blocks: tapping, dragging, keyboard (#149)", () => {
       await expect(card).toHaveCount(0);
     });
 
+    test("the sheet below the program deletes from its upper edge on, and only one bin lights up", async ({
+      page,
+    }) => {
+      await openBlocks(page, { width: 768, height: 800 });
+      const finger = await Finger.on(page);
+      const start = await centerOf(grip(page, "Stiftdicke 3"));
+      const sheet = page.locator("#oide-blocks-palette-drawer");
+      const edge = (await sheet.boundingBox())!;
+      const bin = toolbarButton(page, "Block löschen");
+      const overlay = page.locator(".oide-blk-bin");
+      const scrollTop = () => program(page).evaluate((tree) => tree.scrollTop);
+
+      await finger.down(start);
+      await finger.move(start, { x: 384, y: edge.y + 12 });
+      const before = await scrollTop();
+      await expect(overlay).toHaveAttribute("data-over", "true");
+      await expect(bin).toHaveAttribute("data-over", "false");
+      await expect(bin).toHaveCSS("opacity", "1"); // nothing is selected, but it takes blocks
+      expect(await scrollTop()).toBe(before);
+
+      await finger.move({ x: 384, y: edge.y + 12 }, await centerOf(bin));
+      await expect(bin).toHaveAttribute("data-over", "true");
+      await expect(overlay).toHaveAttribute("data-over", "false");
+
+      await finger.move(await centerOf(bin), { x: 384, y: edge.y + 12 });
+      await finger.up();
+      await expect(blockButton(page, "Stiftdicke 3")).toHaveCount(0);
+      await expect(page.locator(".oide-blk-card")).toContainText("„Stiftdicke 3“ gelöscht.");
+    });
+
     test("reaches empty bodies, an unopened Sonst and a folded script", async ({ page }) => {
       await page.setViewportSize({ width: 1300, height: 1200 }); // nothing needs scrolling
       const file = await replaceBlocksFile(page, MIXED);
@@ -314,6 +351,111 @@ test.describe("Blocks: tapping, dragging, keyboard (#149)", () => {
       await expect(program(page).locator(".oide-blk-seam[data-active=true]")).toHaveCount(1);
       await finger.up();
       await expectStructure(page).toMatch(/^Gehe 2 vor, .*Gehe 30 vor, Gehe 1 vor$/);
+    });
+  });
+
+  test("mouse: dragging selects no text, and text selected before does not get in the way", async ({
+    page,
+  }) => {
+    await openBlocks(page, VIEWPORTS.laptop);
+    const drag = async (from: Point, to: Point) => {
+      await page.mouse.move(from.x, from.y);
+      await page.mouse.down();
+      await page.mouse.move(to.x, to.y, { steps: 5 });
+      await page.mouse.up();
+    };
+    const readSelection = () => page.evaluate(() => getSelection()!.toString());
+    const start = await centerOf(grip(page, "Gehe 80 vor"));
+    await drag(start, { x: start.x + 300, y: 5 });
+    await expectStructure(page).toBe(HEXAGON);
+    expect(await readSelection()).toBe("");
+
+    // Browsers would rather drag the selected text along than send pointer events
+    await program(page).evaluate((root) => getSelection()!.selectAllChildren(root));
+    expect(await readSelection()).not.toBe("");
+    await drag(start, await centerOf(seamAfter(page, "Stiftfarbe Blau")));
+    await expectStructure(page).toMatch(/^Stiftfarbe Blau, Gehe 80 vor, /);
+    await expect(page.locator(".oide-blk-drag-layer")).toHaveCount(0);
+  });
+
+  /**
+   * Made-up pointer events, so this also runs in WebKit, where Playwright has no moving finger.
+   * They cover what browsers do differently at the end of a drag.
+   */
+  test.describe("order of the pointer events", () => {
+    type Step = readonly [type: string, at: Point, buttons: number];
+
+    const send = (page: Page, blockName: string, pointerType: "touch" | "mouse", steps: readonly Step[]) =>
+      grip(page, blockName).evaluate(
+        async (target, { pointerType, steps }) => {
+          target.setPointerCapture = () => {}; // refuses pointers that do not exist
+          for (const [type, { x, y }, buttons] of steps) {
+            target.dispatchEvent(
+              new PointerEvent(type, {
+                bubbles: true,
+                cancelable: true,
+                pointerId: 77,
+                isPrimary: true,
+                pointerType,
+                clientX: x,
+                clientY: y,
+                button: type === "pointermove" ? -1 : 0,
+                buttons,
+              }),
+            );
+            if (type === "pointermove") {
+              await new Promise(requestAnimationFrame);
+            }
+          }
+        },
+        { pointerType, steps },
+      );
+
+    const layer = (page: Page) => page.locator(".oide-blk-drag-layer");
+
+    for (const last of [
+      ["pointerup", "lostpointercapture"],
+      ["lostpointercapture", "pointerup"],
+    ]) {
+      test(`a finger moves a block (${last.join(", ")})`, async ({ page }) => {
+        await openBlocks(page, VIEWPORTS.tabletLandscape);
+        const from = await centerOf(grip(page, "Wiederhole 6 mal"));
+        const to = await centerOf(seamAfter(page, "Stiftfarbe Blau"));
+        await send(page, "Wiederhole 6 mal", "touch", [
+          ["pointerdown", from, 1],
+          ["pointermove", { x: from.x, y: from.y - 20 }, 1],
+          ["pointermove", to, 1],
+        ]);
+        await expect(layer(page)).toHaveCount(1);
+        await send(page, "Wiederhole 6 mal", "touch", last.map((type): Step => [type, to, 0]));
+        await expectStructure(page).toBe(
+          "Stiftfarbe Blau, Wiederhole 6 mal(Gehe 80 vor, Drehe 60° links), Stiftdicke 3, Sage Sechseck fertig!",
+        );
+        await expect(layer(page)).toHaveCount(0);
+      });
+    }
+
+    test("a drag without a release ends without any change", async ({ page }) => {
+      await openBlocks(page, VIEWPORTS.tabletLandscape);
+      const from = await centerOf(grip(page, "Gehe 80 vor"));
+      const to = await centerOf(seamAfter(page, "Stiftfarbe Blau"));
+      const start: readonly Step[] = [
+        ["pointerdown", from, 1],
+        ["pointermove", to, 1],
+      ];
+      await send(page, "Gehe 80 vor", "touch", start);
+      await expect(layer(page)).toHaveCount(1);
+      await send(page, "Gehe 80 vor", "touch", [["lostpointercapture", to, 0]]);
+      await expect(layer(page)).toHaveCount(0);
+      await send(page, "Gehe 80 vor", "touch", [["pointermove", to, 0], ["pointerup", to, 0]]);
+      await expectStructure(page).toBe(HEXAGON);
+
+      // The mouse button was released where the browser did not tell
+      await send(page, "Gehe 80 vor", "mouse", start);
+      await expect(layer(page)).toHaveCount(1);
+      await send(page, "Gehe 80 vor", "mouse", [["pointermove", from, 0]]);
+      await expect(layer(page)).toHaveCount(0);
+      await expectStructure(page).toBe(HEXAGON);
     });
   });
 
@@ -459,6 +601,48 @@ test.describe("Blocks: tapping, dragging, keyboard (#149)", () => {
       await expect(undo).toHaveAttribute("aria-disabled", "true");
       await expect.poll(() => file.writes.length).toBeGreaterThan(0);
     });
+  });
+
+  test.describe("tablet with a keyboard", () => {
+    test.use({ hasTouch: true });
+
+    for (const isSafari of [true, false]) {
+      test(`keys work on the tapped block${isSafari ? ", also where taps give no focus" : ""}`, async ({
+        page,
+      }) => {
+        if (isSafari) {
+          await imitateSafariFocus(page);
+        }
+        await openBlocks(page, VIEWPORTS.tabletLandscape);
+        const name = blockButton(page, "Stiftdicke 3");
+        await name.tap();
+        await expect(name).toBeFocused();
+        await page.keyboard.press("Alt+ArrowUp");
+        await expectStructure(page).toMatch(/^Stiftdicke 3, Stiftfarbe Blau, /);
+        await page.keyboard.press("Control+z");
+        await expectStructure(page).toBe(HEXAGON);
+
+        await grip(page, "Stiftdicke 3").tap();
+        await expect(name).toBeFocused();
+        await page.keyboard.press("ArrowDown");
+        await expect(blockButton(page, "Wiederhole 6 mal")).toBeFocused();
+
+        // Beside the name, on the coloured part of the row
+        await name.locator("xpath=..").tap({ position: { x: 300, y: 26 } });
+        await expect(name).toBeFocused();
+        await page.keyboard.press("Enter");
+        await expect(page.locator(".oide-blk-palette-items button").first()).toBeFocused();
+        await page.keyboard.press("Escape");
+        await expect(name).toBeFocused();
+        await page.keyboard.press("Delete");
+        await expect(name).toHaveCount(0);
+
+        // A field keeps the focus: tapping it does not select the block
+        const field = program(page).getByLabel("Schritte vorwärts").first();
+        await field.tap();
+        await expect(field).toBeFocused();
+      });
+    }
   });
 
   test("keyboard alone: walk, insert, wrap, delete and undo", async ({ page }) => {

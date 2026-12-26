@@ -65,6 +65,9 @@ const TWO_SCRIPTS = JSON.stringify({
 });
 
 test.describe("Blocks puzzle editor (#148)", () => {
+  // A save may still be on its way when a test is over.
+  test.afterEach(({ page }) => page.unrouteAll({ behavior: "ignoreErrors" }));
+
   test.describe("by tapping", () => {
     test.use({ hasTouch: true });
 

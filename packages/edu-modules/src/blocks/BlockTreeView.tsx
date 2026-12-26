@@ -21,6 +21,7 @@ import {
   type InsertionPoint,
 } from "./selection.js";
 import { findNextStop } from "./tree-navigation.js";
+import { preventTextSelection } from "./use-block-drag.js";
 
 type SlotPart = Extract<BlockPart, { readonly type: "slot" }>;
 
@@ -232,6 +233,7 @@ function BlockRow({
           class="oide-blk-grip"
           aria-hidden="true"
           onPointerDown={(e) => onGripPointerDown(block.id, e)}
+          onMouseDown={preventTextSelection}
           onContextMenu={(e) => e.preventDefault()}
         >
           <BlockIcon kind={block.kind} />

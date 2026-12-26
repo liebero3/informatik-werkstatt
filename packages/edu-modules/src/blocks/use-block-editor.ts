@@ -226,13 +226,14 @@ export function useBlockEditor({
 
   const selectBlock = useCallback(
     (blockId: string, below?: InsertionPoint) => {
+      requestFocus(nameSelector(blockId)); // Safari gives tapped buttons no focus, the keys need it
       if (isWrapping && wrapChoice !== null) {
         extendWrap(wrapChoice.fromId, blockId);
       } else {
         selectIn(doc, blockId, below);
       }
     },
-    [doc, extendWrap, isWrapping, selectIn, wrapChoice],
+    [doc, extendWrap, isWrapping, requestFocus, selectIn, wrapChoice],
   );
 
   /** Placing the mark ends the selection: the bin must never hit a block out of sight. */
