@@ -137,6 +137,12 @@ test.describe("Changing the program while debugging (#183)", () => {
     await expect(inspector(page)).toContainText("Zeile 6");
     await expect(activeLine(page)).toHaveText("    a = 3;");
 
+    // Enter in front of the statement leaves the indentation on the line above.
+    await page.locator(".cm-line", { hasText: "a = 3;" }).click();
+    await page.keyboard.press("Home");
+    await page.keyboard.press("Enter");
+    await expect(breakpointLines(page)).toHaveText("    a = 3;");
+
     await page.locator(".cm-line", { hasText: "int neu = 9;" }).click();
     await page.keyboard.press("Control+Shift+K");
     await expect(breakpointLines(page)).toHaveText("    a = 3;");
@@ -222,6 +228,43 @@ test.describe("Breakpoints, stage and long runs in the Java debugger (#183)", ()
     await step(page, "Weiter").click();
     await step(page, "Weiter").click();
     expect(await drawnCommands()).toBe(twoLines);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("stepping back to before the first drawing empties the stage next to a kept run", async ({
+    page,
+  }) => {
+    const pageErrors = trackPageErrors(page);
+    await openWorkshop(
+      page,
+      "java",
+      "public class Main {\n  public static void main(String[] args) {\n    int a = 1;\n    Turtle t = new Turtle();\n    t.forward(50);\n    int z = 1;\n  }\n}\n",
+    );
+    /** The stage has no drawing commands of the current run. */
+    const expectEmptyStage = async (empty: boolean): Promise<void> => {
+      await openInspectorTab(page, /Bühne/);
+      await inspector(page).getByRole("button", { name: "Aktuell", exact: true }).click();
+      const timeline = inspector(page).getByLabel("Zeitachse", { exact: true });
+      await expect(timeline).toBeEnabled({ enabled: !empty });
+      await openInspectorTab(page, /Debug|Time-Travel/);
+    };
+    await startJavaDebugger(page);
+    await step(page, "Bis Haltepunkt / Ende").click();
+    await expect(inspector(page)).toContainText("(beendet)");
+    await openInspectorTab(page, /Konsole/);
+    await page.getByRole("button", { name: "Lauf als Vergleich festhalten" }).click();
+
+    // A new run starts without the drawing of the last one.
+    await openInspectorTab(page, /Debug|Time-Travel/);
+    await startJavaDebugger(page);
+    await expect(activeLine(page)).toHaveText("    int a = 1;");
+    await expectEmptyStage(true);
+    for (let i = 0; i < 3; i++) await step(page, "Weiter").click();
+    await expect(activeLine(page)).toHaveText("    int z = 1;");
+    await expectEmptyStage(false);
+    for (let i = 0; i < 3; i++) await step(page, "Zurück").click();
+    await expect(activeLine(page)).toHaveText("    int a = 1;");
+    await expectEmptyStage(true);
     expect(pageErrors).toEqual([]);
   });
 

@@ -616,7 +616,7 @@ describe("variable values", () => {
       );
   }
 
-  it("hides variables of another case until they are assigned", () => {
+  it("shows variables of another case once they are assigned", () => {
     const source = (selector: number): string => `public class Main {
   public static void main(String[] args) {
     int x = ${selector};
@@ -646,9 +646,9 @@ describe("variable values", () => {
       "10: x=7",
       "11: x=7",
       "12: x=7 q=6",
-      "14: x=8",
+      "14: x=8 q=6",
       "15: x=8 q=8",
-      "17: x=7",
+      "17: x=7 q=8",
       "19: x=0",
       "20: x=1",
     ]);
@@ -657,8 +657,223 @@ describe("variable values", () => {
       "4: x=0",
       "6: x=0",
       "7: x=0 q=5",
-      "9: x=1",
+      "9: x=1 q=5",
     ]);
+  });
+
+  it("does not show a variable whose assignment was skipped by && or ||", () => {
+    const source = (selector: number): string => `public class Main {
+  public static void main(String[] args) {
+    int x = ${selector};
+    switch (x) {
+      case 0:
+        int q = 5;
+        break;
+      default:
+        boolean b = x == 99 && (q = 6) > 0;
+        int z = 1;
+        b = x == 99 || (q = 7) > 0;
+        z = 2;
+    }
+  }
+}
+`;
+    expect(valuesOf(source(1))).toEqual([
+      "3:",
+      "4: x=1",
+      "9: x=1",
+      "10: x=1 b=false",
+      "11: x=1 b=false z=1",
+      "12: x=1 q=7 b=true z=1",
+      "14: x=1",
+    ]);
+    expect(valuesOf(source(99)).slice(3)).toEqual([
+      "10: x=99 q=6 b=true",
+      "11: x=99 q=6 b=true z=1",
+      "12: x=99 q=6 b=true z=1",
+      "14: x=99",
+    ]);
+  });
+
+  it("shows a variable without initial value from its first assignment on, in every pass", () => {
+    const source = `public class Main {
+  public static void main(String[] args) {
+    int a;
+    for (int i = 0; i < 2; i++) {
+      int b;
+      if (i == 0) {
+        a = 7;
+      }
+      b = i > 0 ? 3 : 4;
+      a = b;
+    }
+  }
+}
+`;
+    expect(valuesOf(source)).toEqual([
+      "3:",
+      "4:",
+      "5: i=0",
+      "6: i=0",
+      "7: i=0",
+      "9: a=7 i=0",
+      "10: a=7 i=0 b=4",
+      "4: a=4 i=0",
+      "5: a=4 i=1",
+      "6: a=4 i=1",
+      "9: a=4 i=1",
+      "10: a=4 i=1 b=3",
+      "4: a=3 i=1",
+      "12: a=3",
+    ]);
+  });
+
+  it("shows pattern variables only where the pattern has matched and the name is in scope", () => {
+    const source = `public class Main {
+  static int laenge(Object o) {
+    if (!(o instanceof String t) || t.isEmpty()) {
+      return 0;
+    }
+    return t.length();
+  }
+  public static void main(String[] args) {
+    {
+      int d1 = 111; int d2 = 222; int d3 = 333; int d4 = 444;
+    }
+    Object o = Integer.valueOf(7);
+    if (o instanceof String s) {
+      o = "nie";
+    } else {
+      o = "abc";
+    }
+    if (o instanceof String s && s.length() > 5) {
+      o = "nie";
+    } else {
+      o = "";
+    }
+    while (o instanceof String s) {
+      o = null;
+    }
+    laenge("");
+    laenge("ab");
+  }
+}
+`;
+    const values = valuesOf(source).map((v) => v.replace(/ o=(Objekt )?\S+/, ""));
+    expect(values).toEqual([
+      "10:",
+      "12:",
+      "13:",
+      "16:",
+      "18:",
+      "21:",
+      "23:",
+      '24: s=""',
+      "23:",
+      "26:",
+      "3:",
+      "4:",
+      "26:",
+      "27:",
+      "3:",
+      '6: t="ab"',
+      "27:",
+      "28:",
+    ]);
+  });
+
+  it("keeps the variables of a block visible while its last statement calls a method", () => {
+    const session = start(`import java.util.ArrayList;
+public class Main {
+  static class Box {
+    void ping() {
+      int n = 1;
+    }
+  }
+  public static void main(String[] args) {
+    if (true) {
+      Box b = new Box();
+      b.ping();
+    }
+    ArrayList<Integer> l = new ArrayList<>();
+    if (true) {
+      int a = 99;
+      l.add(a, 1);
+    }
+  }
+}
+`);
+    runToEnd(session);
+    const inPing = session.steps.find((s) => s.line === 5)!;
+    const caller = inPing.heapSnapshot.stackFrames.find((f) => f.depth === inPing.frameDepth - 1)!;
+    expect(caller.locals.map((l) => l.name)).toEqual(["args", "b"]);
+    const last = session.steps.at(-1)!;
+    expect(last.trap?.kind).toBe("IndexOutOfBoundsException");
+    expect(last.variableDiffs.map((v) => `${v.name}=${v.currentValue}`)).toContain("a=99");
+  });
+
+  it("knows the array type of pattern variables", () => {
+    const session = start(`public class Main {
+  static void f(Object o) {
+    if (o instanceof char[] c) {
+      int n = c.length;
+    }
+  }
+  static void g(Object o) {
+    if (o instanceof String c || !(o instanceof boolean[] c)) {
+      return;
+    }
+    int n = c.length;
+  }
+  public static void main(String[] args) {
+    f(new char[] { 'a', 'b' });
+    g(new boolean[] { true, false });
+  }
+}
+`);
+    runToEnd(session);
+    /** The array `c` refers to on `line`. */
+    const arrayAt = (line: number): string | undefined => {
+      const { frameDepth, heapSnapshot } = session.steps.find((s) => s.line === line)!;
+      const frame = heapSnapshot.stackFrames.find((f) => f.depth === frameDepth)!;
+      const value = frame.locals.find((l) => l.name === "c")!.value;
+      const array = heapSnapshot.objects.find((o) => value.kind === "ref" && o.objId === value.objId)!;
+      return `${array.className} ${array.adtSummary}`;
+    };
+    expect(arrayAt(4)).toBe("char[] ['a', 'b']");
+    expect(arrayAt(11)).toBe("boolean[] [true, false]");
+  });
+
+  it("shows the same variables when going back", () => {
+    const session = start(`public class Main {
+  public static void main(String[] args) {
+    for (int i = 0; i < 3; i++) {
+      switch (i) {
+        case 0:
+          int q = 5;
+        case 1:
+          q = i;
+        default:
+          int r = i;
+      }
+    }
+  }
+}
+`);
+    const show = (s: DebugStepRecord): string =>
+      `${s.line}: ${s.variableDiffs.map((v) => `${v.name}=${v.currentValue}`).join(" ")}`;
+    const forward = [show(session.steps[0]!)];
+    while (!session.vm.isHalted) {
+      forward.push(show(stepJavaDebugForward(session)));
+      // One step back and forward again must not disturb what is known about the variables.
+      stepJavaDebugBack(session);
+      expect(show(stepJavaDebugForward(session))).toBe(forward.at(-1));
+    }
+    const back = [forward.at(-1)!];
+    while (session.currentIndex > 0) back.unshift(show(stepJavaDebugBack(session)!));
+    expect(back).toEqual(forward);
+    expect(forward).toContain("10: i=1 q=1");
+    expect(forward).toContain("10: i=2");
   });
 
   it("shows char and boolean values as they are written in Java", () => {

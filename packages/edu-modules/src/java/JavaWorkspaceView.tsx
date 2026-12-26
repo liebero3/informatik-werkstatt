@@ -1007,12 +1007,8 @@ export function JavaWorkspaceView({
         setExitStatus(started.exitStatus);
         setLastSteps(started.session?.steps[0]?.vmStepIndex ?? 0);
 
-        if (started.hasStageOutput) {
-          setStagePackets(started.stagePackets);
-          setHasStageOutput(true);
-        } else {
-          setHasStageOutput(false);
-        }
+        setStagePackets(started.hasStageOutput ? started.stagePackets : []);
+        setHasStageOutput(started.hasStageOutput);
 
         if (started.ok && started.session !== null) {
           debugSessionRef.current = started.session;
@@ -1107,12 +1103,8 @@ export function JavaWorkspaceView({
           }
           setLastSteps(res.stepsExecuted);
 
-          if (res.hasStageOutput) {
-            setStagePackets(res.stagePackets);
-            setHasStageOutput(true);
-          } else {
-            setHasStageOutput(false);
-          }
+          setStagePackets(res.hasStageOutput ? res.stagePackets : []);
+          setHasStageOutput(res.hasStageOutput);
 
           clearDebugSession();
 
@@ -1211,9 +1203,7 @@ export function JavaWorkspaceView({
     setLastSteps(rec.vmStepIndex);
     setExitStatus(rec.trap !== null ? "trap" : "ok");
     setHasStageOutput(rec.hasStageOutput);
-    if (rec.hasStageOutput) {
-      setStagePackets(getJavaDebugStagePackets(session, rec));
-    }
+    setStagePackets(rec.hasStageOutput ? getJavaDebugStagePackets(session, rec) : []);
   }, [showDebugFile]);
 
   const handleStepBack = useCallback(() => {

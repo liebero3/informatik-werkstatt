@@ -36,6 +36,7 @@ import {
   captureHeapSnapshot,
   detectPointerIncidents,
   formatPrimitiveValue,
+  LocalVariableTracker,
   type HeapObjectSnapshot,
   type HeapSnapshot,
   type HeapValue,
@@ -348,6 +349,8 @@ export function buildJavaWatchTimeline(
 
 export interface JavaDebugSession {
   readonly vm: RegisterVm;
+  /** Also runs the VM; it must see every instruction. */
+  readonly variables: LocalVariableTracker;
   readonly artifact: CompiledJavaArtifact;
   readonly readString: ((objId: number) => string | null) | undefined;
   readonly runtime: Pick<JavaHostRuntime, "getStdout" | "getStdoutLength" | "getStderr"> | undefined;
@@ -419,6 +422,7 @@ function recordStep(
   const heapSnapshot = captureHeapSnapshot(vm, artifact, {
     ...(readString !== undefined ? { readString } : {}),
     ...(line !== null ? { line } : {}),
+    variables: session.variables,
   });
   const { variableDiffs, heapDiffs } = diffJavaSnapshots(prev?.heapSnapshot ?? null, heapSnapshot, {
     frameDepth: options.showVmDetails ? vm.currentCallDepth : frameDepth,
@@ -510,7 +514,7 @@ function advanceToNextStep(session: JavaDebugSession): {
   let minCallDepth = from.frameDepth;
 
   for (let guard = 0; guard < MAX_VM_STEPS_PER_SOURCE_STEP; guard += 1) {
-    vm.stepForward();
+    session.variables.step();
     if (vm.isHalted) {
       break;
     }
@@ -678,6 +682,7 @@ export function startJavaDebugSession(options: {
   const artifact = res.artifact;
   const session: JavaDebugSession = {
     vm: res.vm,
+    variables: new LocalVariableTracker(res.vm, artifact),
     artifact,
     readString: res.readString,
     runtime: res.runtime,
@@ -699,7 +704,7 @@ export function startJavaDebugSession(options: {
       guard < MAX_VM_STEPS_PER_SOURCE_STEP && !vm.isHalted && !atFirstLineOfMain();
       guard += 1
     ) {
-      vm.stepForward();
+      session.variables.step();
     }
   }
   const first = recordStep(session, { minCallDepth: 0, returned: false, showVmDetails });
@@ -734,7 +739,7 @@ export function stepJavaDebugForward(
     return from;
   }
   if (options.showVmDetails === true) {
-    session.vm.stepForward();
+    session.variables.step();
     return recordStep(session, {
       minCallDepth: Math.min(from.callDepth, session.vm.currentCallDepth),
       returned: false,

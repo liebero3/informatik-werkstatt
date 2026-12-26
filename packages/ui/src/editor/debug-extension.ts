@@ -32,8 +32,9 @@ function normalizeBreakpointLines(lines: readonly number[]): readonly number[] {
 }
 
 /**
- * Keeps breakpoints on their line of code when lines are inserted or deleted above them. A
- * breakpoint whose whole line is deleted disappears.
+ * Keeps breakpoints on their line of code when lines are inserted or deleted above them. They
+ * follow the first visible character of the line, since Enter pressed in front of it leaves the
+ * indentation behind. A breakpoint whose whole line is deleted disappears.
  */
 function mapBreakpointLines(lines: readonly number[], tr: Transaction): readonly number[] {
   const mapped: number[] = [];
@@ -44,7 +45,8 @@ function mapBreakpointLines(lines: readonly number[], tr: Transaction): readonly
     tr.changes.iterChangedRanges((from, to) => {
       deleted ||= from <= line.from && to >= line.to && to - from > line.length;
     });
-    if (!deleted) mapped.push(tr.newDoc.lineAt(tr.changes.mapPos(line.from, 1)).number);
+    const anchor = line.from + Math.max(0, line.text.search(/\S/));
+    if (!deleted) mapped.push(tr.newDoc.lineAt(tr.changes.mapPos(anchor, 1)).number);
   }
   return normalizeBreakpointLines(mapped);
 }

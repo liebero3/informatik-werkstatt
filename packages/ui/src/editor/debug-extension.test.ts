@@ -140,6 +140,16 @@ describe("CodeEditorCm6 debug-extension (Issue #121)", () => {
       expect(edit(state, 7, 7, "\n")).toEqual([2]);
     });
 
+    it("follows indented code when Enter is pressed in front of it", () => {
+      const state = start("eins\n    zwei\n    ", [2, 3]);
+      expect(edit(state, 9, 9, "\n    ")).toEqual([3, 4]);
+      expect(edit(state, 7, 7, "\n")).toEqual([3, 4]);
+      expect(edit(state, 5, 5, "neu\n")).toEqual([3, 4]);
+      expect(edit(state, 5, 9)).toEqual([2, 3]);
+      expect(edit(state, 5, 13, "    neu")).toEqual([2, 3]);
+      expect(edit(state, 11, 11, "\n    ")).toEqual([2, 4]);
+    });
+
     it("stays when the text of the line is replaced and goes when the line is deleted", () => {
       const state = start("eins\nzwei\ndrei", [2, 3]);
       expect(edit(state, 5, 9, "neu")).toEqual([2, 3]);

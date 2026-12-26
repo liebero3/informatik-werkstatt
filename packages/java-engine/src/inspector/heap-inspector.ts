@@ -20,6 +20,7 @@ import {
   type ObjId,
   type RegisterVm,
 } from "../vm/index.js";
+import type { LocalVariableTracker } from "./local-variable-tracker.js";
 
 // ---------------------------------------------------------------------------
 // Public JSON-Serializable Snapshot & Incident Contracts
@@ -101,6 +102,11 @@ export interface HeapSnapshotOptions {
   readonly readString?: (objId: number) => string | null;
   /** Optional source line number for the current snapshot. */
   readonly line?: number;
+  /**
+   * Knows which variables have a value. Without it, variables are shown behind their first
+   * assignment in the code, whether it was executed or not.
+   */
+  readonly variables?: LocalVariableTracker;
 }
 
 export type PointerIncidentKind =
@@ -658,12 +664,18 @@ export function captureHeapSnapshot(
     const locals: HeapStackSlot[] = [];
 
     if (localSlots && localSlots.length > 0) {
+      // Waiting frames store the pc after their CALL, where a scope may already have ended.
+      const pc = frame.depth === vm.currentCallDepth ? frame.pc : frame.pc - 1;
       // Deduplicate by reg (keep last bound name for a slot if shadowed); out-of-scope slots hold
       // temporaries or values of other variables
       const byReg = new Map<number, LocalSlotDebugInfo>();
       for (const slot of localSlots) {
-        const inScope = frame.pc >= slot.fromPc && frame.pc < slot.toPc;
-        if (inScope && slot.reg >= 0 && slot.reg < regVals.length) {
+        const hasValue =
+          options.variables?.hasValue(frame.depth, slot) ??
+          (pc >= slot.fromPc &&
+            pc < slot.toPc &&
+            (slot.stores === undefined || slot.stores.some((s) => s.toPc <= pc)));
+        if (hasValue && slot.reg >= 0 && slot.reg < regVals.length) {
           byReg.set(slot.reg, slot);
         }
       }
