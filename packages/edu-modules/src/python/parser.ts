@@ -59,7 +59,7 @@ export type PyStmt =
   | { readonly kind: "WhileStmt"; readonly test: PyExpr; readonly body: readonly PyStmt[]; readonly line: number; readonly col: number }
   | { readonly kind: "ForStmt"; readonly target: PyAssignTarget; readonly iter: PyExpr; readonly body: readonly PyStmt[]; readonly line: number; readonly col: number }
   | { readonly kind: "DefStmt"; readonly name: string; readonly params: readonly PyParam[]; readonly body: readonly PyStmt[]; readonly globalNames: ReadonlySet<string>; readonly line: number; readonly col: number }
-  | { readonly kind: "ClassStmt"; readonly name: string; readonly body: readonly PyStmt[]; readonly line: number; readonly col: number }
+  | { readonly kind: "ClassStmt"; readonly name: string; readonly body: readonly PyStmt[]; readonly globalNames: ReadonlySet<string>; readonly line: number; readonly col: number }
   | { readonly kind: "ReturnStmt"; readonly value: PyExpr | null; readonly line: number; readonly col: number }
   | { readonly kind: "BreakStmt"; readonly line: number; readonly col: number }
   | { readonly kind: "ContinueStmt"; readonly line: number; readonly col: number }
@@ -141,7 +141,7 @@ class PythonParser {
   private pos = 0;
   private depth = 0;
   private nodeCount: { count: number };
-  /** Names declared `global` in the function currently being parsed (`null` at module level). */
+  /** Names declared `global` in the function or class currently being parsed (`null` at module level). */
   private globalNames: Set<string> | null = null;
 
   constructor(tokens: readonly PythonToken[], initialDepth = 0, sharedNodeCount = { count: 0 }) {
@@ -517,12 +517,7 @@ class PythonParser {
     this.expect("(", "'('");
     const params = this.parseParamList(")");
     this.expect(")", "')'");
-    // `global` applies to the whole function body, so the names belong to the definition.
-    const enclosingGlobalNames = this.globalNames;
-    const globalNames = new Set<string>();
-    this.globalNames = globalNames;
-    const body = this.parseSuite();
-    this.globalNames = enclosingGlobalNames;
+    const { body, globalNames } = this.parseScopeBody();
     const clash = params.find((p) => globalNames.has(p.name));
     if (clash !== undefined) {
       throw new PythonSyntaxError(
@@ -532,6 +527,16 @@ class PythonParser {
       );
     }
     return { kind: "DefStmt", name, params, body, globalNames, line: tok.line, col: tok.col };
+  }
+
+  /** Body of a function or class. `global` applies to all of it, but not to the scope around it. */
+  private parseScopeBody(): { readonly body: readonly PyStmt[]; readonly globalNames: ReadonlySet<string> } {
+    const enclosingGlobalNames = this.globalNames;
+    const globalNames = new Set<string>();
+    this.globalNames = globalNames;
+    const body = this.parseSuite();
+    this.globalNames = enclosingGlobalNames;
+    return { body, globalNames };
   }
 
   private parseClassStmt(): PyStmt {
@@ -546,8 +551,8 @@ class PythonParser {
       }
       this.expect(")", "')'");
     }
-    const body = this.parseSuite();
-    return { kind: "ClassStmt", name, body, line: tok.line, col: tok.col };
+    const { body, globalNames } = this.parseScopeBody();
+    return { kind: "ClassStmt", name, body, globalNames, line: tok.line, col: tok.col };
   }
 
   private parseWithStmt(): PyStmt {

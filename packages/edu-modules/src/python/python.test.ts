@@ -637,6 +637,16 @@ print(punkte, neu, lokal(), aussen(), punkte)
     expect(res.diagnostics).toEqual([]);
     expect(res.stdout).toBe("2 da 99 50 3\n");
 
+    // A class body has its own `global`; it does not extend to the function around it.
+    expect(runPython("x = 1\nclass C:\n    global x\n    x = 2\nprint(x)").stdout).toBe("2\n");
+    expect(
+      runPython("x = 1\ndef f():\n    class C:\n        global x\n        x = 2\n    x = 3\nf()\nprint(x)").stdout,
+    ).toBe("2\n");
+    expect(
+      runPython("x = 1\ndef f():\n    global x\n    class C:\n        x = 2\n    x = x + 2\nf()\nprint(x)").stdout,
+    ).toBe("3\n");
+    expect(runPython("global x\nx = 1\nclass C:\n    def f(self):\n        global x\n        x = 2\nC().f()\nprint(x)").stdout).toBe("2\n");
+
     const clash = runPython("def f(a):\n    global a\n    a = 1\n");
     expect(clash.exitStatus).toBe("syntax_error");
     expect(clash.diagnostics[0]?.messageDe).toBe("'a' kann nicht zugleich Parameter und 'global' sein.");
@@ -704,6 +714,22 @@ print(f"{d[\"k\"]}")`)).toBe("3\n");
     expect(runPython("x = 1\nx //= 0.1\ny = 5.5\ny %= 0.1\nprint(x, y)").stdout).toBe(
       "9.0 0.0999999999999997\n",
     );
+  });
+
+  it("offers the conversions of the plus, arithmetic and condition blocks", () => {
+    const res = runPython(`
+from werkstatt import add, to_number, is_true
+print(add(1, 2), add("1", 2), add(1.5, "a"), add(True, " x"))
+print(to_number(" 5 "), to_number("-2.5"), to_number("abc"), to_number(""), to_number("Infinity"), to_number(3.5), to_number(True))
+print(is_true("0"), is_true("false"), is_true(""), is_true("nein"), is_true(0), is_true(2))
+`);
+    expect(res.diagnostics).toEqual([]);
+    expect(res.stdout).toBe("3 12 1.5a True x\n5 -2.5 0 0 0 3.5 1\nFalse False False True False True\n");
+
+    const messageOf = (code: string) =>
+      runPython(`from werkstatt import add, to_number\n${code}`).diagnostics[0]?.messageDe;
+    expect(messageOf("add(1)")).toBe("add() erwartet 2 Argumente, aber 1 erhalten.");
+    expect(messageOf("to_number([1])")).toBe("to_number() kann den Typ 'list' nicht in eine Zahl umwandeln.");
   });
 
   it("names the end of the line in syntax errors instead of printing a line break", () => {

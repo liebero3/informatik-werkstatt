@@ -3,7 +3,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import {
   COLLAB_SESSION_NOTE_MAX_LENGTH,
   OIDE_API_PREFIX,
-  isPythonDataFile,
   type AssignmentSummary,
   type CollabHandoverRequestState,
   type CollabParticipant,
@@ -145,6 +144,7 @@ import type {
 } from "./collab-client.js";
 import {
   applyUpdatedWebProjectFiles,
+  buildPythonDataFiles,
   buildSearchableProjectFiles,
   classifySnapshotListHttpError,
   collabSyncStatusLabelDe,
@@ -3040,16 +3040,10 @@ function IdeApp() {
     );
   }, [activeFile?.id, activeFilePath, activeWorkspace, guestJavaFiles, moduleKind, source, workspaceFiles]);
 
-  // Level files a Python program may open with GridWorld.load("level.grid.json"); the grader passes
-  // the same ones.
   const pythonDataFiles: Readonly<Record<string, string>> = useMemo(
     () =>
       moduleKind === "python" && activeWorkspace !== null
-        ? Object.fromEntries(
-            workspaceFiles
-              .filter((f) => isPythonDataFile(f.path))
-              .map((f) => [f.path, f.content]),
-          )
+        ? buildPythonDataFiles(workspaceFiles)
         : {},
     [activeWorkspace, moduleKind, workspaceFiles],
   );

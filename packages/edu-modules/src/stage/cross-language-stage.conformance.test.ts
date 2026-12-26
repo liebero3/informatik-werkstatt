@@ -821,7 +821,8 @@ function expectSameVariable(repr: string | undefined, expected: BlockValue, labe
   } else if (typeof expected === "boolean") {
     expect(repr, label).toBe(expected ? "True" : "False");
   } else {
-    const unquoted = repr?.slice(1, -1).replace(/\\([\\'])/g, "$1") ?? "";
+    expect(repr, label).toMatch(/^'.*'$/s);
+    const unquoted = repr!.slice(1, -1).replace(/\\([\\'])/g, "$1");
     expect(normalizeOutput(unquoted), label).toBe(normalizeOutput(expected));
   }
 }
@@ -940,10 +941,13 @@ function collectFeatures(node: unknown, found: Set<string>): void {
 }
 
 /**
- * Generates small, always terminating programs inside the documented contract: numbers, texts and
- * truth values stay in their own variables, divisors are not 0, and a broadcast is the last step of
- * its script and has one receiver, or two with a single step each. Everything else is free,
- * including blocks that belong to the other stage.
+ * Generates small, always terminating programs inside the documented contract: truth values stay in
+ * their own variable, divisors are not 0, and a broadcast is the last step of its script, or its
+ * receivers have a single step each. Everything else is free, including blocks that belong to the
+ * other stage, variables that are first set in a loop, branch or receiver, and a variable that holds
+ * numbers as well as texts.
+ *
+ * A text with a number in it is never used as a number again, because of the number format.
  */
 class ProgramGenerator {
   private readonly rng: StagePrng;
@@ -961,8 +965,8 @@ class ProgramGenerator {
 
   generate(): BlockProgramDocument {
     const main = [
-      set("Gruß", text("Hallo")),
       set("ok", bool(this.rng.nextBool())),
+      ...(this.rng.nextBool() ? [set("Gruß", text("Hallo"))] : []),
       ...this.blocks(2),
     ];
     const fibers: BlockFiber[] = [];
@@ -971,9 +975,11 @@ class ProgramGenerator {
       fibers.push(onBroadcast("Los geht's", [...this.blocks(1), ...(relay ? [broadcast("weiter")] : [])]));
       if (relay) fibers.push(onBroadcast("weiter", this.blocks(1)));
       main.push(broadcast("Los geht's"));
-    } else if (this.rng.nextBool(0.2)) {
-      fibers.push(onBroadcast("beide", [this.data()], "erster"), onBroadcast("beide", [this.data()], "zweiter"));
-      main.push(broadcast("beide"));
+    }
+    if (this.rng.nextBool(0.3)) {
+      fibers.push(onBroadcast("beide", [this.data()], "erster"));
+      if (this.rng.nextBool()) fibers.push(onBroadcast("beide", [this.data()], "zweiter"));
+      main.splice(Math.max(1, this.rng.nextInt(1, main.length - 1)), 0, broadcast("beide"), ...this.blocks(1));
     }
     if (this.rng.nextBool(0.2)) {
       fibers.push({ id: "taste", trigger: "on_key_pressed", key: "ArrowUp", blocks: this.blocks(1) });
@@ -1007,7 +1013,7 @@ class ProgramGenerator {
       case 1:
         return block({
           kind: "if_else",
-          cond: this.rng.nextBool(0.8) ? this.condition(2) : this.number(1),
+          cond: this.rng.nextBool(0.7) ? this.condition(2) : this.pick([this.number(1), ref(MIXED_VAR)]),
           thenBody: this.blocks(depth),
           elseBody: this.blocks(depth),
         });
@@ -1030,7 +1036,15 @@ class ProgramGenerator {
   }
 
   private data(): BlockNode {
-    switch (this.rng.nextInt(0, 5)) {
+    switch (this.rng.nextInt(0, 8)) {
+      case 5:
+      case 6:
+        return set(
+          MIXED_VAR,
+          this.pick([num(this.rng.nextInt(-3, 9)), text(this.pick(NUMBER_TEXTS)), bin(text("1"), "+", num(2))]),
+        );
+      case 7:
+        return change(MIXED_VAR, num(this.rng.nextInt(-3, 3)));
       case 0:
         return set(this.pick(NUMBER_VARS), this.number(2));
       case 1:
@@ -1042,12 +1056,14 @@ class ProgramGenerator {
       case 4:
         return broadcast("ungehört");
       default:
-        return say(this.pick([this.number(2), this.text(), this.condition(1)]));
+        return say(this.pick([this.number(2), this.text(), this.condition(1), this.mixedSum()]));
     }
   }
 
   private turtle(): BlockNode {
-    switch (this.rng.nextInt(0, 6)) {
+    switch (this.rng.nextInt(0, 7)) {
+      case 7:
+        return forward(ref(MIXED_VAR));
       case 0:
         return forward(this.number(2));
       case 1:
@@ -1076,6 +1092,8 @@ class ProgramGenerator {
         num(this.rng.nextInt(-40, 40) / 4),
         ref(this.pick(NUMBER_VARS)),
         sensor(this.pick(["turtle_x", "turtle_y", "turtle_heading"])),
+        bin(this.pick([ref(MIXED_VAR), this.mixedSum()]), this.pick(["-", "*", "/"]), num(2)),
+        neg(ref(MIXED_VAR)),
       ]);
     }
     const left = this.number(depth - 1);
@@ -1095,11 +1113,19 @@ class ProgramGenerator {
     }
   }
 
-  /** Text without variables, so that repeated assignments cannot grow it without bound. */
+  /** Joins or adds, depending on what the variable holds. */
+  private mixedSum(): ExprNode {
+    return bin(ref(MIXED_VAR), "+", num(this.rng.nextInt(0, 9)));
+  }
+
+  /**
+   * Text without variables, so that repeated assignments cannot grow it without bound. It does not
+   * end with a number, because `45` and `45.0` followed by a 6 would become different numbers.
+   */
   private label(): ExprNode {
     return this.pick([
       text(this.pick(TEXTS)),
-      bin(text("Weg: "), "+", this.number(1)),
+      bin(bin(text("Weg: "), "+", this.number(1)), "+", text("!")),
       bin(this.number(1), "+", text(" Schritte")),
       bin(bin(text("a "), "+", this.number(1)), "+", text(" b")),
     ]);
@@ -1108,7 +1134,11 @@ class ProgramGenerator {
   private text(): ExprNode {
     return this.pick([
       this.label(),
+      bin(text("Weg: "), "+", this.number(1)),
       ref("Gruß"),
+      ref(MIXED_VAR),
+      bin(text("Es ist "), "+", ref(MIXED_VAR)),
+      bin(ref("Gruß"), "+", this.number(1)),
       bin(ref("Gruß"), "+", text(" Welt")),
       bin(text("Text: "), "+", ref("Gruß")),
       bin(text("Wahr? "), "+", this.condition(1)),
@@ -1120,7 +1150,13 @@ class ProgramGenerator {
       const sensors = Object.keys(ALL_SENSORS).filter((name) => name.startsWith("grid_"));
       return this.pick([bool(this.rng.nextBool()), ref("ok"), sensor(this.pick(sensors) as SensorKind)]);
     }
-    switch (this.rng.nextInt(0, 4)) {
+    switch (this.rng.nextInt(0, 7)) {
+      case 5:
+        return not(ref(MIXED_VAR));
+      case 6:
+        return bin(ref(MIXED_VAR), this.pick(["==", "!="]), this.pick([num(5), text("5"), text("")]));
+      case 7:
+        return bin(ref(MIXED_VAR), this.pick(["<", "<=", ">", ">="]), this.pick([this.number(1), text("3")]));
       case 0:
         return not(this.condition(depth - 1));
       case 1:
@@ -1160,7 +1196,7 @@ function describeBlocks(expr: ExprNode): string {
   }
 }
 
-/** The same notation for parsed Python. `str(...)` is part of the contract for texts, not of the structure. */
+/** The same notation for parsed Python. Conversions are part of the contract for texts, not of the structure. */
 function describePython(expr: PyExpr): string {
   switch (expr.kind) {
     case "UnaryExpr":
@@ -1175,10 +1211,12 @@ function describePython(expr: PyExpr): string {
       return String(expr.value);
     case "StringLit":
       return JSON.stringify(expr.value);
-    case "CallExpr":
-      return expr.callee.kind === "NameExpr" && expr.callee.name === "str"
-        ? describePython(expr.args[0]!.value)
-        : "operand";
+    case "CallExpr": {
+      const name = expr.callee.kind === "NameExpr" ? expr.callee.name : "";
+      const args = expr.args.map((arg) => describePython(arg.value));
+      if (name === "add") return `(${args.join(" + ")})`;
+      return ["str", "to_number", "is_true"].includes(name) ? args[0]! : "operand";
+    }
     default:
       return "operand";
   }
@@ -1201,6 +1239,8 @@ function withoutOnePair(code: string): readonly string[] {
   return variants;
 }
 
+const MIXED_VAR = "Allerlei";
+const NUMBER_TEXTS = ["5", "-2.5", " 7 ", "abc", "", "0", "false"] as const;
 const NUMBER_VARS = ["länge", "x", "Punkte 1"] as const;
 const COLORS = ["#D55E00", "blue", "gibt es nicht"] as const;
 const TEXTS = ["Hallo", 'mit "Zitat" und \\', "Tab\tund\nZeile", "Größe 5 €", "Trenner\u2028\u0007", ""] as const;
@@ -1272,18 +1312,23 @@ describe("Blocks → Python equivalence", () => {
 
   it("agrees on 400 generated programs that together use every block, operator and sensor", () => {
     const found = new Set<string>();
-    const usedStageNames = new Set<string>();
+    const conversions = new Set<string>();
+    const usedNames = { t: new Set<string>(), bot: new Set<string>() };
     for (let seed = 1; seed <= 400; seed += 1) {
       const doc = new ProgramGenerator(seed).generate();
       const { emission } = expectEquivalent(doc, `seed ${seed}`);
       collectFeatures(doc.fibers, found);
-      for (const [, name] of emission.code.matchAll(/\b(?:t|bot)\.(\w+)/g)) usedStageNames.add(name!);
+      for (const [, name] of emission.code.matchAll(/\b(add|is_true|str|to_number)\(/g)) conversions.add(name!);
+      for (const [, object, name] of emission.code.matchAll(/\b(t|bot)\.(\w+)/g)) {
+        usedNames[object as keyof typeof usedNames].add(name!);
+      }
     }
+    expect([...conversions].sort()).toEqual(["add", "is_true", "str", "to_number"]);
     const { turtle, gridWorld } = STAGE_API_SPEC_V1.layers;
-    const canonicalNames = [...turtle.methods, ...turtle.properties, ...gridWorld.actorMethods].map(
-      (member) => member.pythonName,
-    );
-    expect(canonicalNames).toEqual(expect.arrayContaining([...usedStageNames]));
+    const namesOf = (members: readonly { readonly pythonName: string }[]): readonly string[] =>
+      members.map((member) => member.pythonName);
+    expect(namesOf([...turtle.methods, ...turtle.properties])).toEqual(expect.arrayContaining([...usedNames.t]));
+    expect(namesOf(gridWorld.actorMethods)).toEqual(expect.arrayContaining([...usedNames.bot]));
     expect([...found].sort()).toEqual(
       [
         ...Object.keys(ALL_BLOCK_KINDS),
@@ -1362,6 +1407,185 @@ describe("Blocks → Python equivalence", () => {
         'print(str(Punkte + 1) + " Punkte")',
         "print(Name + Name)",
       ]);
+    });
+
+    describe("texts that are first set in a loop, branch or receiver", () => {
+      const s = () => ref("s");
+      const setText = () => set("s", text("Schritt "));
+      const sayNext = () => say(bin(s(), "+", ref("n")));
+      const cases: Readonly<Record<string, { doc: BlockProgramDocument; line: string }>> = {
+        while_do: {
+          doc: program("turtle", [
+            onStart([
+              set("n", num(0)),
+              block({
+                kind: "while_do",
+                cond: bin(ref("n"), "<", num(2)),
+                body: [change("n", num(1)), setText(), sayNext()],
+              }),
+              say(s()),
+            ]),
+          ]),
+          line: "    print(s + str(n))",
+        },
+        repeat: {
+          doc: program("turtle", [
+            onStart([set("n", num(2)), repeat(ref("n"), [setText(), sayNext()]), say(s())]),
+          ]),
+          line: "    print(s + str(n))",
+        },
+        if_else: {
+          doc: program("turtle", [
+            onStart([
+              set("n", num(2)),
+              block({ kind: "if_else", cond: bool(true), thenBody: [setText(), sayNext()], elseBody: [] }),
+              say(s()),
+            ]),
+          ]),
+          line: "    print(s + str(n))",
+        },
+        broadcast: {
+          doc: program("turtle", [
+            onStart([set("n", num(2)), broadcast("setup"), sayNext()]),
+            onBroadcast("setup", [setText()]),
+          ]),
+          line: "print(s + str(n))",
+        },
+      };
+      for (const [name, { doc, line }] of Object.entries(cases)) {
+        it(name, () => {
+          const { emission, python } = expectEquivalent(doc);
+          expect(python.stdout).toContain("Schritt 2\n");
+          expect(emission.code.split("\n")).toContain(line);
+        });
+      }
+
+      it("does not start a variable at 0 that a receiver always sets", () => {
+        expect(codeOf(cases["broadcast"]!.doc)).not.toContain("s = 0");
+      });
+
+      it("keeps the type of a variable that a receiver does not touch", () => {
+        const code = codeOf(
+          program("turtle", [
+            onStart([say(s()), broadcast("zeichne"), setText(), broadcast("zeichne"), say(bin(s(), "+", num(1)))]),
+            onBroadcast("zeichne", [forward(num(5))]),
+          ]),
+        );
+        expect(code.at(-1)).toBe("print(s + str(1))");
+      });
+
+      it("follows a message that is passed on, and key handlers in any order", () => {
+        const passedOn = emitBlocksToPython(
+          program("turtle", [
+            onStart([set("s", num(5)), broadcast("a"), say(bin(s(), "+", num(1)))]),
+            onBroadcast("a", [broadcast("b")]),
+            onBroadcast("b", [setText()]),
+          ]),
+        );
+        expect(passedOn.code).toContain("print(s + str(1))");
+
+        const onKey = (key: string, blocks: readonly BlockNode[]): BlockFiber => ({
+          id: key,
+          trigger: "on_key_pressed",
+          key,
+          blocks,
+        });
+        const keys = emitBlocksToPython(
+          program("turtle", [
+            onStart([set("s", num(5))]),
+            onKey("a", [say(bin(s(), "+", num(1)))]),
+            onKey("b", [setText()]),
+          ]),
+        );
+        expect(keys.code).toContain("print(add(s, 1))");
+      });
+
+      it("handles receivers that call themselves", () => {
+        const code = codeOf(
+          program("turtle", [
+            onStart([set("n", num(3)), broadcast("weiter")]),
+            onBroadcast("weiter", [
+              change("n", num(-1)),
+              block({
+                kind: "if_else",
+                cond: bin(ref("n"), ">", num(0)),
+                thenBody: [broadcast("weiter")],
+                elseBody: [set("s", text("Ende ")), sayNext()],
+              }),
+            ]),
+          ]),
+        );
+        expect(code).toContain("        print(s + str(n))");
+
+        // Never ends, but still has to become readable code.
+        const endless = emitBlocksToPython(
+          program("turtle", [
+            onStart([broadcast("los"), setText(), sayNext()]),
+            onBroadcast("los", [broadcast("los")]),
+          ]),
+        );
+        expect(endless.code).toContain("print(s + str(n))");
+      });
+    });
+
+    it("converts variables that hold a number at one time and a text at another", () => {
+      const x = ref("x");
+      const swap = (first: ExprNode, second: ExprNode, uses: readonly BlockNode[]): BlockProgramDocument =>
+        program("turtle", [
+          onStart([set("x", first), repeat(num(2), [...uses, set("x", second)]), ...uses]),
+        ]);
+      const uses = (): readonly BlockNode[] => [
+        say(x),
+        say(bin(x, "+", num(1))),
+        say(bin(x, "+", x)),
+        say(bin(text("x: "), "+", x)),
+        say(bin(x, "-", num(1))),
+        say(bin(num(2), "*", x)),
+        say(neg(x)),
+        say(bin(x, "<", num(3))),
+        say(bin(x, "==", num(5))),
+        say(bin(x, "==", text("5"))),
+        say(not(x)),
+        say(bin(not(x), "or", bin(x, ">", num(4)))),
+        block({ kind: "if_else", cond: x, thenBody: [say(text("ja"))], elseBody: [say(text("nein"))] }),
+        set("y", x),
+        change("y", x),
+        say(ref("y")),
+        forward(x),
+        repeat(x, [say(text("mal"))]),
+        block({ kind: "turtle_width", width: x }),
+      ];
+      for (const content of ["5", "-2.5", " 7 ", "abc", "", "0", "false", "0x10", "1e1", "Infinity"]) {
+        expectEquivalent(swap(num(5), text(content), uses()), `number, then "${content}"`);
+        expectEquivalent(swap(text(content), num(5), uses()), `"${content}", then number`);
+        expectEquivalent(program("turtle", [onStart([set("x", text(content)), ...uses()])]), `only "${content}"`);
+      }
+    });
+
+    it("converts only where a value can really be a text", () => {
+      const x = () => ref("x");
+      const lineOf = (setup: readonly BlockNode[], last: BlockNode): string =>
+        codeOf(program("turtle", [onStart([...setup, last])])).at(-1)!;
+      const sometimesText = () => [
+        block({ kind: "if_else", cond: bool(true), thenBody: [set("x", text("5"))], elseBody: [] }),
+      ];
+      expect(lineOf([], say(bin(x(), "+", num(1))))).toBe("print(x + 1)");
+      expect(lineOf([set("x", text("5"))], say(bin(x(), "+", num(1))))).toBe("print(x + str(1))");
+      expect(lineOf(sometimesText(), say(bin(x(), "+", num(1))))).toBe("print(add(x, 1))");
+      expect(lineOf(sometimesText(), say(bin(bin(x(), "+", num(1)), "*", num(2))))).toBe(
+        "print(to_number(add(x, 1)) * 2)",
+      );
+      expect(lineOf(sometimesText(), change("x", num(1)))).toBe("x = to_number(x) + 1");
+      expect(lineOf([...sometimesText(), change("x", num(1))], change("x", num(1)))).toBe("x += 1");
+      expect(lineOf(sometimesText(), say(not(x())))).toBe("print(not is_true(x))");
+      expect(codeOf(program("turtle", [onStart([...sometimesText(), forward(x()), say(not(x()))])]))[0]).toBe(
+        "from werkstatt import Turtle, is_true, to_number",
+      );
+      // A variable must not hide one of the functions.
+      const { python } = runBoth(
+        program("turtle", [onStart([...sometimesText(), set("add", num(3)), say(bin(x(), "+", ref("add")))])]),
+      );
+      expect(python.stdout).toBe("53\n");
     });
 
     it("starts variables at 0 exactly when they may be read before they are set", () => {
@@ -1562,19 +1786,11 @@ describe("Blocks → Python equivalence", () => {
       expect(sayBoth(bin(num(7), "%", num(3)))).toEqual({ blocks: "1", python: "1" });
     });
 
-    it("does not calculate with texts in Python", () => {
-      expect(sayBoth(bin(text("5"), "-", num(1)))).toEqual({
-        blocks: "4",
-        python: "Operator '-' nicht unterstützt für 'str' und 'int'.",
-      });
-      const mixed = runBoth(program("turtle", [onStart([set("x", text("5")), change("x", num(1))])]));
-      expect(mixed.blocks.finalVars["x"]).toBe(6);
-      expect(mixed.python.exitStatus).toBe("runtime_error");
-    });
-
     it("treats truth values as numbers only in Python", () => {
       expect(sayBoth(bin(bool(true), "==", num(1)))).toEqual({ blocks: "false", python: "True" });
       expect(sayBoth(bin(num(3), "and", num(5)))).toEqual({ blocks: "true", python: "5" });
+      // A variable that was never set is 0, which is not "false" in Blocks.
+      expect(sayBoth(bin(ref("nie"), "==", bool(false)))).toEqual({ blocks: "false", python: "True" });
     });
 
     it("runs scripts one after the other instead of interleaved", () => {

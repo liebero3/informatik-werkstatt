@@ -91,7 +91,7 @@ export interface PythonRunResult {
 interface PyEnv {
   readonly values: Map<string, PyValue>;
   readonly parent: PyEnv | null;
-  /** Names this function declared `global`: reads and writes go to the module level. */
+  /** Names this function or class declared `global`: reads and writes go to the module level. */
   readonly globalNames?: ReadonlySet<string>;
 }
 
@@ -1062,7 +1062,7 @@ class PythonVm {
         return;
       }
       case "ClassStmt": {
-        const classEnv: PyEnv = { values: new Map(), parent: env };
+        const classEnv: PyEnv = { values: new Map(), parent: env, globalNames: stmt.globalNames };
         this.execBlock(stmt.body, classEnv);
         const methods = new Map<string, PyFunctionVal>();
         for (const [k, v] of classEnv.values) {
@@ -2443,6 +2443,51 @@ class PythonVm {
       repr: () => "<werkstatt.Color>",
     };
     members.set("Color", colorObj);
+
+    // Conversions the blocks do silently; the code generated from blocks needs them (blocks/xray.ts).
+    const defineConversion = (
+      name: string,
+      arity: number,
+      convert: (args: readonly PyValue[], line: number) => PyValue,
+    ): void => {
+      members.set(name, {
+        kind: "builtin",
+        name,
+        call: (args, _k, _vm, line) => {
+          if (args.length !== arity) {
+            throw new PyRuntimeError(
+              `${name}() erwartet ${arity} ${arity === 1 ? "Argument" : "Argumente"}, aber ${args.length} erhalten.`,
+              line,
+            );
+          }
+          return convert(args, line);
+        },
+      });
+    };
+    const asText = (value: PyValue): PyValue => ({ kind: "str", value: formatPyValue(value, false) });
+    defineConversion("add", 2, ([a, b], line) =>
+      a!.kind === "str" || b!.kind === "str"
+        ? this.applyBinaryOp("+", asText(a!), asText(b!), line)
+        : this.applyBinaryOp("+", a!, b!, line),
+    );
+    defineConversion("to_number", 1, ([value], line) => {
+      if (value!.kind === "str") {
+        const parsed = Number(value!.value);
+        return pyNum(Number.isFinite(parsed) ? parsed : 0);
+      }
+      if (!isNumeric(value!)) {
+        throw new PyRuntimeError(
+          `to_number() kann den Typ '${pyTypeName(value!)}' nicht in eine Zahl umwandeln.`,
+          line,
+        );
+      }
+      return value!.kind === "bool" ? pyInt(value!.value ? 1 : 0) : value!;
+    });
+    defineConversion("is_true", 1, ([value]) =>
+      pyBool(
+        value!.kind === "str" ? !["", "0", "false"].includes(value!.value) : isTruthy(value!),
+      ),
+    );
 
     // Turtle constructor
     const turtleCtor: PyValue = {

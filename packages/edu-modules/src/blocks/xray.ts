@@ -229,25 +229,22 @@ const PYTHON_BINARY_PRECEDENCE: Readonly<Record<BinaryOp, number>> = {
   "%": 6,
 };
 
-/** How tightly Python binds an expression; higher binds tighter (Python reference, section 6.17). */
-function pythonPrecedence(expr: ExprNode): number {
-  const sign = 7;
-  switch (expr.kind) {
-    case "binary":
-      return PYTHON_BINARY_PRECEDENCE[expr.op];
-    case "unary":
-      return expr.op === "not" ? 3 : sign;
-    case "number":
-      return expr.value < 0 ? sign : sign + 1;
-    default:
-      return sign + 1;
-  }
+const NOT_PRECEDENCE = 3;
+const SIGN_PRECEDENCE = 7;
+
+/** Precedence: how tightly Python binds the code (Python reference, section 6.17); absent = names, calls, ... */
+interface PythonCode {
+  readonly code: string;
+  readonly precedence?: number;
 }
+
+/** Functions of `werkstatt` that treat texts, numbers and truth values as the blocks do. */
+const PYTHON_CONVERSIONS = ["add", "is_true", "to_number"] as const;
 
 /** Names the generated program uses itself; a variable called `t` must not replace the turtle. */
 const PYTHON_RESERVED_NAMES: Readonly<Record<BlockProgramDocument["mode"], readonly string[]>> = {
-  turtle: ["Turtle", "t", "_", "print", "range", "int", "str", "round"],
-  grid: ["GridWorld", "world", "bot", "_", "print", "range", "int", "str"],
+  turtle: ["Turtle", "t", "_", "print", "range", "int", "str", "round", ...PYTHON_CONVERSIONS],
+  grid: ["GridWorld", "world", "bot", "_", "print", "range", "int", "str", ...PYTHON_CONVERSIONS],
 };
 
 /** True if the program picks a pen width itself before anything could be drawn. */
@@ -270,6 +267,10 @@ function startsWithPenWidth(fibers: readonly BlockFiber[]): boolean {
  * Made equal by the generated code:
  * - Stage size and pen width are set explicitly, because the Python defaults differ.
  * - Text + number: the number is wrapped in `str(...)`.
+ * - A value that can be a text, but is used as a number or condition, goes through `to_number(...)`
+ *   or `is_true(...)`. `add(a, b)` stands for `a + b` if only the running program can tell whether
+ *   it joins texts or adds numbers. `python-scope.ts` finds out where this is needed, so ordinary
+ *   programs contain none of them.
  * - A variable that may be read before it is set starts at 0.
  * - `turtle_fill` becomes `with t.fill(color):`, which restores the pen colour afterwards.
  * - A broadcast calls the functions of all receivers in order; without receivers it does nothing.
@@ -278,19 +279,18 @@ function startsWithPenWidth(fibers: readonly BlockFiber[]): boolean {
  *
  * Deliberately different, because matching them would need code no teacher would write:
  * - Number format: Blocks prints `2` and `3.333`, Python `2.0` and `3.3333333333333335`.
- *   Truth values print as `true` in Blocks and `True` in Python.
+ *   Truth values print as `true` in Blocks and `True` in Python. Texts joined from such values
+ *   keep the difference, also if they are compared or used as a number later.
  * - Division and remainder by 0 give 0 in Blocks; Python stops with an error in that line.
  * - Remainder of negative numbers: the sign follows the dividend in Blocks, the divisor in Python.
- * - Calculating with texts, or keeping text and numbers in the same variable: Blocks converts
- *   silently (`"5" - 1` is 4, `"abc" - 1` is -1, `"0"` counts as false), Python stops with an error
- *   or compares as text.
  * - Mixing numbers and truth values: `true = 1` is false in Blocks and true in Python, and
- *   `3 and 5` is `true` in Blocks and `5` in Python. As a condition both mean the same.
+ *   `3 and 5` is `true` in Blocks and `5` in Python. As a condition both mean the same. This
+ *   includes a variable that was never set: it is 0, which only Python considers equal to `False`.
  * - Scripts running at the same time: Blocks interleaves several start scripts, and a sender with its
  *   receivers, block by block. Python runs one start script after the other, and a function call
  *   finishes before the sender goes on. The results are the same if a script ends with its broadcast
- *   and only one script receives it: two receivers of `a1 a2` and `b1 b2` give `a1 b1 a2 b2` in
- *   Blocks and `a1 a2 b1 b2` in Python.
+ *   and only one script receives it, or if all receivers have a single step. Two receivers of
+ *   `a1 a2` and `b1 b2` give `a1 b1 a2 b2` in Blocks and `a1 a2 b1 b2` in Python.
  * - Key handlers are defined, but nothing calls them, as in a Blocks run without key presses.
  * - Limits: Blocks stops after 2000 steps, Python has its own step, nesting and recursion limits.
  */
@@ -312,45 +312,77 @@ export function emitBlocksToPython(doc: BlockProgramDocument): XRayEmissionResul
     }
   };
 
-  /** Adds parentheses if `expr` binds less tightly than its place in the expression requires. */
-  const emitExpr = (expr: ExprNode, minPrecedence = 0): string => {
-    const code = emitBareExpr(expr);
-    return pythonPrecedence(expr) < minPrecedence ? `(${code})` : code;
+  const usedConversions = new Set<string>();
+  const convert = (name: (typeof PYTHON_CONVERSIONS)[number], ...args: readonly string[]): string => {
+    usedConversions.add(name);
+    return `${name}(${args.join(", ")})`;
   };
 
-  const emitBareExpr = (expr: ExprNode): string => {
+  /** Adds parentheses if the code binds less tightly than its place in the expression requires. */
+  const emitExpr = (expr: ExprNode, minPrecedence = 0): string => {
+    const { code, precedence = Infinity } = emitBareExpr(expr);
+    return precedence < minPrecedence ? `(${code})` : code;
+  };
+  const emitNumber = (expr: ExprNode, minPrecedence = 0): string =>
+    scope.mayBeText(expr) ? convert("to_number", emitExpr(expr)) : emitExpr(expr, minPrecedence);
+  const emitCondition = (expr: ExprNode, minPrecedence = 0): string =>
+    scope.mayBeText(expr) ? convert("is_true", emitExpr(expr)) : emitExpr(expr, minPrecedence);
+
+  const emitBareExpr = (expr: ExprNode): PythonCode => {
     switch (expr.kind) {
       case "number":
-        return String(expr.value);
+        return {
+          code: String(expr.value),
+          ...(expr.value < 0 ? { precedence: SIGN_PRECEDENCE } : {}),
+        };
       case "string":
-        return `"${escapeQuotedString(expr.value)}"`;
+        return { code: `"${escapeQuotedString(expr.value)}"` };
       case "boolean":
-        return expr.value ? "True" : "False";
+        return { code: expr.value ? "True" : "False" };
       case "var":
-        return scope.nameOf(expr.name);
+        return { code: scope.nameOf(expr.name) };
       case "sensor":
-        return emitPythonSensor(expr.sensor, doc.mode);
-      case "unary": {
-        const precedence = pythonPrecedence(expr);
+        return { code: emitPythonSensor(expr.sensor, doc.mode) };
+      case "unary":
         // `-(-x)` instead of `--x`, which looks like a decrement.
         return expr.op === "not"
-          ? `not ${emitExpr(expr.arg, precedence)}`
-          : `-${emitExpr(expr.arg, precedence + 1)}`;
-      }
+          ? { code: `not ${emitCondition(expr.arg, NOT_PRECEDENCE)}`, precedence: NOT_PRECEDENCE }
+          : { code: `-${emitNumber(expr.arg, SIGN_PRECEDENCE + 1)}`, precedence: SIGN_PRECEDENCE };
       case "binary": {
-        const isTextJoin = expr.op === "+" && scope.typeOf(expr) === "text";
-        const emitOperand = (operand: ExprNode, minPrecedence: number): string =>
-          isTextJoin && scope.typeOf(operand) !== "text"
-            ? `str(${emitExpr(operand)})`
-            : emitExpr(operand, minPrecedence);
-        const precedence = pythonPrecedence(expr);
-        const isLogic = expr.op === "and" || expr.op === "or";
-        const isComparison = precedence === COMPARISON_PRECEDENCE;
-        // `a - b - c` groups from the left. `a == b == c` would be a chain with another meaning.
-        // For `and` and `or` the grouping makes no difference.
-        const left = emitOperand(expr.left, isComparison ? precedence + 1 : precedence);
-        const right = emitOperand(expr.right, isLogic ? precedence : precedence + 1);
-        return `${left} ${expr.op} ${right}`;
+        const { op, left, right } = expr;
+        const precedence = PYTHON_BINARY_PRECEDENCE[op];
+        const infix = (leftCode: string, rightCode: string): PythonCode => ({
+          code: `${leftCode} ${op} ${rightCode}`,
+          precedence,
+        });
+        switch (op) {
+          case "and":
+          case "or":
+            // `a and (b and c)` means the same as `a and b and c`.
+            return infix(emitCondition(left, precedence), emitCondition(right, precedence));
+          case "==":
+          case "!=":
+            // Without parentheses `a == b == c` would be a chain with another meaning.
+            return infix(emitExpr(left, precedence + 1), emitExpr(right, precedence + 1));
+          case "<":
+          case "<=":
+          case ">":
+          case ">=":
+            return infix(emitNumber(left, precedence + 1), emitNumber(right, precedence + 1));
+          case "+": {
+            if (!scope.mayBeText(left) && !scope.mayBeText(right)) break;
+            if (!scope.isText(left) && !scope.isText(right)) {
+              return { code: convert("add", emitExpr(left), emitExpr(right)) };
+            }
+            const emitText = (operand: ExprNode, minPrecedence: number): string =>
+              scope.isText(operand) ? emitExpr(operand, minPrecedence) : `str(${emitExpr(operand)})`;
+            return infix(emitText(left, precedence), emitText(right, precedence + 1));
+          }
+          default:
+            break;
+        }
+        // `a - b - c` groups from the left.
+        return infix(emitNumber(left, precedence), emitNumber(right, precedence + 1));
       }
     }
   };
@@ -390,14 +422,14 @@ export function emitBlocksToPython(doc: BlockProgramDocument): XRayEmissionResul
       }
       switch (block.kind) {
         case "repeat": {
-          const times = emitExpr(block.times);
-          const count = scope.typeOf(block.times) === "int" ? times : `int(${times})`;
+          const times = emitNumber(block.times);
+          const count = scope.isWholeNumber(block.times) ? times : `int(${times})`;
           pushLine(`${pad}for _ in range(${count}):`, block.id);
           emitBlocks(block.body, indent + 1);
           break;
         }
         case "if_else":
-          pushLine(`${pad}if ${emitExpr(block.cond)}:`, block.id);
+          pushLine(`${pad}if ${emitCondition(block.cond)}:`, block.id);
           emitBlocks(block.thenBody, indent + 1);
           if (block.elseBody.length > 0) {
             pushLine(`${pad}else:`, block.id);
@@ -405,15 +437,20 @@ export function emitBlocksToPython(doc: BlockProgramDocument): XRayEmissionResul
           }
           break;
         case "while_do":
-          pushLine(`${pad}while ${emitExpr(block.cond)}:`, block.id);
+          pushLine(`${pad}while ${emitCondition(block.cond)}:`, block.id);
           emitBlocks(block.body, indent + 1);
           break;
         case "set_var":
           pushLine(`${pad}${scope.nameOf(block.name)} = ${emitExpr(block.value)}`, block.id);
           break;
-        case "change_var":
-          pushLine(`${pad}${scope.nameOf(block.name)} += ${emitExpr(block.delta)}`, block.id);
+        case "change_var": {
+          const name = scope.nameOf(block.name);
+          const change = scope.mayBeText(block)
+            ? `= ${convert("to_number", name)} + ${emitNumber(block.delta, PYTHON_BINARY_PRECEDENCE["+"] + 1)}`
+            : `+= ${emitNumber(block.delta)}`;
+          pushLine(`${pad}${name} ${change}`, block.id);
           break;
+        }
         case "say":
           pushLine(`${pad}print(${emitExpr(block.text)})`, block.id);
           break;
@@ -429,16 +466,16 @@ export function emitBlocksToPython(doc: BlockProgramDocument): XRayEmissionResul
           break;
         }
         case "turtle_forward":
-          pushLine(`${pad}t.forward(${emitExpr(block.steps)})`, block.id);
+          pushLine(`${pad}t.forward(${emitNumber(block.steps)})`, block.id);
           break;
         case "turtle_backward":
-          pushLine(`${pad}t.backward(${emitExpr(block.steps)})`, block.id);
+          pushLine(`${pad}t.backward(${emitNumber(block.steps)})`, block.id);
           break;
         case "turtle_turn_right":
-          pushLine(`${pad}t.right(${emitExpr(block.deg)})`, block.id);
+          pushLine(`${pad}t.right(${emitNumber(block.deg)})`, block.id);
           break;
         case "turtle_turn_left":
-          pushLine(`${pad}t.left(${emitExpr(block.deg)})`, block.id);
+          pushLine(`${pad}t.left(${emitNumber(block.deg)})`, block.id);
           break;
         case "turtle_pen":
           pushLine(`${pad}${block.down ? "t.pen_down()" : "t.pen_up()"}`, block.id);
@@ -447,7 +484,7 @@ export function emitBlocksToPython(doc: BlockProgramDocument): XRayEmissionResul
           pushLine(`${pad}t.set_color("${escapeQuotedString(block.color)}")`, block.id);
           break;
         case "turtle_width":
-          pushLine(`${pad}t.set_width(${emitExpr(block.width)})`, block.id);
+          pushLine(`${pad}t.set_width(${emitNumber(block.width)})`, block.id);
           break;
         case "turtle_fill":
           pushLine(`${pad}with t.fill("${escapeQuotedString(block.color)}"):`, block.id);
@@ -492,6 +529,9 @@ export function emitBlocksToPython(doc: BlockProgramDocument): XRayEmissionResul
     }
     emitBlocks(fiber.blocks, 0);
   }
+
+  // The first line is the import from `werkstatt`; only now it is known what the program needs.
+  lines[0] = [lines[0], ...[...usedConversions].sort()].join(", ");
 
   return {
     language: "python",

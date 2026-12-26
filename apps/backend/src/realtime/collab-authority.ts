@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   COLLAB_SESSION_NOTE_MAX_LENGTH,
+  isHiddenTestConventionPath,
   type CollabChangeSetJson,
   type CollabFileStateResponse,
   type CollabHandoverRequestState,
@@ -38,17 +39,6 @@ function sanitizeCollabText(raw: string, maxLength: number): string {
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, maxLength);
-}
-
-function isHiddenTestConventionPath(filePath: string): boolean {
-  const segments = filePath.toLowerCase().split("/");
-  return segments.some(
-    (s) =>
-      s === "hidden_tests" ||
-      s === "hidden-tests" ||
-      s === ".hidden-tests" ||
-      s === "__hidden_tests__",
-  );
 }
 
 export class CollabError extends Error {
