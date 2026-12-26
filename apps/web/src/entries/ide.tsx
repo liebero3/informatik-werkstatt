@@ -1185,6 +1185,12 @@ function IdeApp() {
     }
   }, [route.kind]);
 
+  const resetMissingAssignment = useCallback(() => {
+    setMissingAssignment(null);
+    setRouteRetryTick(0);
+    setRouteRetryPending(false);
+  }, []);
+
   // Handle OIDC one-time handoff fragment (`#code=...`) if present, then scrub URL.
   useEffect(() => {
     const unsubscribe = authClient.onAuthChange((state) => {
@@ -1194,6 +1200,10 @@ function IdeApp() {
         setWipeHandoverNotice(null);
       }
       if (prevUserId !== null && prevUserId !== nextUserId) {
+        // What the previous account's link and course role revealed is not for the next one.
+        resetMissingAssignment();
+        launchSuggestionsRef.current = null;
+        setUnusableLink(null);
         // Account switch or logout: clear private free-workshop drafts (#96)
         // and reset the visible free editor state if currently on a free workshop route.
         clearAllFreeDrafts();
@@ -1259,6 +1269,9 @@ function IdeApp() {
         void authClient
           .exchangeOneTimeCode(code)
           .catch(() => {
+            // Without a valid code nothing vouches for the rest of the fragment.
+            launchSuggestionsRef.current = null;
+            setUnusableLink(null);
             setAuthError("Einmal-Anmeldecode ungültig oder abgelaufen.");
           })
           .finally(() => setCodeExchangePending(false));
@@ -1283,6 +1296,7 @@ function IdeApp() {
     authClient,
     clearAllFreeDrafts,
     resetGradeState,
+    resetMissingAssignment,
     resetUiPreferences,
   ]);
 
@@ -1820,6 +1834,19 @@ function IdeApp() {
     };
   }, [isExamMode, saveEngine]);
 
+  // Every address starts with a first look of its own. Must run before the effect below.
+  useEffect(() => {
+    resetMissingAssignment();
+  }, [resetMissingAssignment, route]);
+
+  const closeActiveWorkspace = useCallback(() => {
+    activeWorkspaceIdRef.current = null;
+    setActiveWorkspace(null);
+    setWorkspaceFiles([]);
+    setActiveFileId(null);
+    resetGradeState();
+  }, [resetGradeState]);
+
   // Reconcile active workshop / workspace / assignment whenever route or auth changes.
   useEffect(() => {
     const seq = ++navSeqRef.current;
@@ -1833,11 +1860,7 @@ function IdeApp() {
         setPinnedTaskStepId(null);
         if (activeWorkspaceIdRef.current !== null) {
           void saveEngine.flushAll().catch(() => {});
-          activeWorkspaceIdRef.current = null;
-          setActiveWorkspace(null);
-          setWorkspaceFiles([]);
-          setActiveFileId(null);
-          resetGradeState();
+          closeActiveWorkspace();
         }
       }
       return;
@@ -1923,6 +1946,7 @@ function IdeApp() {
       (course) => course.slug === route.courseSlug,
     );
     if (matchedCourse === undefined) {
+      resetMissingAssignment();
       setRouteStatusNotice(
         `Kurs „${route.courseSlug}“ wurde nicht gefunden oder du bist nicht eingeschrieben.`,
       );
@@ -1952,6 +1976,29 @@ function IdeApp() {
           (item) => item.slug === route.assignmentSlug,
         );
         if (matchedAssignment === undefined) {
+          if (activeWorkspaceIdRef.current !== null) {
+            // Reached by browser history while another assignment is open, which would hide the
+            // notice. Close it, but never at the cost of unsaved input.
+            const saved = await saveEngine.flushAll().catch(() => null);
+            if (navSeqRef.current !== seq) {
+              return;
+            }
+            if (
+              saved === null ||
+              saved.failedFileIds.length > 0 ||
+              saved.conflictFileIds.length > 0
+            ) {
+              setRouteStatusNotice(
+                "Deine letzten Änderungen sind noch nicht gespeichert. Deshalb bleibt die bisherige Aufgabe geöffnet.",
+              );
+              return;
+            }
+            appliedRouteKeyRef.current = key;
+            resetHistoryState();
+            setProjectSearchOpen(false);
+            setPinnedTaskStepId(null);
+            closeActiveWorkspace();
+          }
           setMissingAssignment({
             course: matchedCourse,
             assignmentSlug: route.assignmentSlug,
@@ -2003,12 +2050,14 @@ function IdeApp() {
     apiFetch,
     applyFreeWorkshop,
     applyLoadedWorkspace,
+    closeActiveWorkspace,
     codeExchangePending,
     courses,
     coursesLoaded,
     principal,
     resetGradeState,
     resetHistoryState,
+    resetMissingAssignment,
     route,
     routeRetryTick,
     saveEngine,
@@ -2063,7 +2112,10 @@ function IdeApp() {
       );
       // 409: someone else was faster; the assignment exists, so opening it is right as well.
       if (res.ok || res.status === 409) {
-        handleRetryAssignmentRoute();
+        // Someone who moved on meanwhile stays where they are.
+        if (routeRef.current === route) {
+          handleRetryAssignmentRoute();
+        }
         return null;
       }
       return res.status === 403
