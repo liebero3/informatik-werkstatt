@@ -34,8 +34,9 @@ export interface CompileAndRunOptions {
   readonly stepBudget?: number;
   /**
    * Stop after this many milliseconds of running (`exitStatus: "time_limit"`); not in debug mode.
-   * For long runs in the browser: such a run also frees unused text on the way and stops when
-   * the output gets too long, so its memory use stays bounded. Without it only `stepBudget` applies.
+   * For long runs in the browser: such a run also frees unused text on the way and stops when it
+   * keeps or prints too much. These limits count objects and characters, not real memory: a run
+   * that exhausts them took up to about 900 MB in Chromium. Without it only `stepBudget` applies.
    */
   readonly timeLimitMs?: number;
   /** Maximum call stack depth (default: 1024). */
@@ -111,7 +112,7 @@ function runWithTimeLimit(
     if (!runtime.releaseUnusedText(vm)) {
       const trap: VmTrap = {
         kind: VmTrapKind.OutOfMemoryError,
-        message: "Das Programm speichert zu viel Text gleichzeitig.",
+        message: "Das Programm speichert zu viel Text gleichzeitig. Vielleicht enthält es eine Endlosschleife.",
         functionId: vm.currentFunctionId,
         pc: vm.currentPc,
       };

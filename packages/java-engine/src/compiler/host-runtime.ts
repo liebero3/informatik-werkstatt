@@ -13,6 +13,7 @@ import {
   buildClassLayouts,
   HeapRecordKind,
   NULL_OBJ_ID,
+  OUT_OF_MEMORY_MESSAGE,
   VmTrapKind,
   type ClassLayout,
   type HostCallContext,
@@ -22,6 +23,7 @@ import {
   type RegisterVm,
 } from "../vm/index.js";
 import { createTextHostFunctions, DEFAULT_RANDOM_SEED } from "./host-text.js";
+import { cutOut, detachPart } from "./java-chars.js";
 
 export const STRING_CLASS_ID = 0;
 export const STATICS_CLASS_ID = 1;
@@ -581,7 +583,7 @@ export function createJavaHostRuntime(
       return {
         kind: "trap",
         trapKind: VmTrapKind.OutOfMemoryError,
-        message: "Out of heap memory allocating Integer",
+        message: OUT_OF_MEMORY_MESSAGE,
       };
     }
     obj.fieldsNum[0] = intVal;
@@ -616,7 +618,7 @@ export function createJavaHostRuntime(
       return {
         kind: "trap",
         trapKind: VmTrapKind.OutOfMemoryError,
-        message: "Out of heap memory allocating String",
+        message: OUT_OF_MEMORY_MESSAGE,
       };
     }
     obj.fieldsNum[0] = strIdx;
@@ -816,7 +818,7 @@ export function createJavaHostRuntime(
         message: `String index out of range: ${start}`,
       };
     }
-    return allocStringObj(ctx, s.slice(start));
+    return allocStringObj(ctx, cutOut(s, start));
   };
 
   hostFunctions[HostId.STR_SUBSTRING2] = (ctx) => {
@@ -833,7 +835,7 @@ export function createJavaHostRuntime(
         message: `Range [${start}, ${end}) out of bounds for length ${s.length}`,
       };
     }
-    return allocStringObj(ctx, s.slice(start, end));
+    return allocStringObj(ctx, cutOut(s, start, end));
   };
 
   hostFunctions[HostId.STR_EQUALS] = (ctx) => {
@@ -885,7 +887,7 @@ export function createJavaHostRuntime(
     if (s === null) {
       return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "Cannot invoke String.trim() on null" };
     }
-    return allocStringObj(ctx, s.trim());
+    return allocStringObj(ctx, detachPart(s, s.trim()));
   };
 
   hostFunctions[HostId.STR_CONTAINS] = (ctx) => {
@@ -1649,7 +1651,7 @@ export function createJavaHostRuntime(
       return {
         kind: "trap",
         trapKind: VmTrapKind.OutOfMemoryError,
-        message: "Out of heap memory allocating System.in",
+        message: OUT_OF_MEMORY_MESSAGE,
       };
     }
     systemInObjId = obj.objId;

@@ -7,6 +7,8 @@
  * `text length x program size` steps, and a work budget bounds repeated searches.
  */
 
+import { cutOut } from "./java-chars.js";
+
 /** Exception a pattern raises; the names are those of the Java API. */
 export type JavaRegexErrorKind = "PatternSyntaxException" | "UnsupportedOperationException";
 
@@ -764,7 +766,7 @@ export function splitJavaString(
       ({ start, end } = match);
     }
     if (end > 0) {
-      parts.push(text.slice(partStart, start));
+      parts.push(cutOut(text, partStart, start));
       partStart = end;
     }
     searchFrom = end === start ? end + 1 : end;
@@ -772,7 +774,7 @@ export function splitJavaString(
   if (parts.length === 0 && partStart === 0) {
     return [text];
   }
-  parts.push(text.slice(partStart));
+  parts.push(cutOut(text, partStart));
   if (limit === 0) {
     while (parts.length > 0 && parts[parts.length - 1] === "") parts.pop();
   }

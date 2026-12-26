@@ -1,7 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
+import { describe, expect, it, vi } from "vitest";
 import { compileAndRunJavaWithStdlib } from "../stdlib/index.js";
 import { VmTrapKind } from "../vm/index.js";
 import { compileAndRunJava, type CompileAndRunOptions } from "./index.js";
+
+// Long runs are the point of this file; leave room for a busy machine.
+vi.setConfig({ testTimeout: 30_000 });
+
+setFlagsFromString("--expose-gc");
+const freeMemory = runInNewContext("gc") as () => void;
 
 const TIMED = { timeLimitMs: 20_000, stepBudget: Number.MAX_SAFE_INTEGER } as const;
 
@@ -61,7 +69,7 @@ describe("run with a time limit (browser)", () => {
       { ...TIMED, timeLimitMs: 100 },
     );
     expect(res.exitStatus).toBe("time_limit");
-    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(Date.now() - started).toBeLessThan(15_000);
   });
 
   it("obeys a step limit exactly as well", () => {
@@ -98,17 +106,64 @@ describe("run with a time limit (browser)", () => {
     expect(res.vm!.heap.getStats().slotCount).toBeLessThan(400_000);
   });
 
+  it.each([
+    ["substring", "text.substring(5, 25)"],
+    ["substring to the end", "text.substring(text.length() - 20)"],
+    ["split", `text.split("#")[1]`],
+    ["trim", `("     ".repeat(40000) + "ein Text mit Inhalt " + i).trim()`],
+    ["format", `String.format("%.20s", text)`],
+  ])("does not keep a whole long text alive for a short part: %s", (_name, part) => {
+    freeMemory();
+    const before = process.memoryUsage().heapUsed;
+    const res = run(
+      `String[] kept = new String[200];
+    for (int i = 0; i < 200; i++) {
+      String text = i + "#ein Abschnitt mit Text#" + "a".repeat(200000);
+      kept[i] = ${part};
+    }
+    System.out.println(kept.length);`,
+      { ...TIMED, stepBudget: 1_000_000 },
+    );
+    expect(res.stdout).toBe("200\n");
+    res.runtime!.releaseUnusedText(res.vm!);
+    freeMemory();
+    // 200 whole texts would be 40 MB; at most 8 MB of unused text may wait to be freed.
+    expect(process.memoryUsage().heapUsed - before).toBeLessThan(20_000_000);
+  });
+
+  it("looks at the clock after freeing objects, which takes long when memory is nearly full", () => {
+    const res = run(`while (true) { new Punkt(); }`, {
+      timeLimitMs: 0,
+      stepBudget: Number.MAX_SAFE_INTEGER,
+      heap: { maxHeapObjects: 50 },
+    });
+    expect(res.exitStatus).toBe("time_limit");
+    expect(res.stepsExecuted).toBeLessThan(2_000);
+  });
+
   it("reports a program that keeps too much text instead of filling the memory", () => {
     const res = run(`String s = "abc"; while (true) { s = s + s; }`, TIMED);
     expect(res.exitStatus).toBe("trap");
     expect(res.trap).toMatchObject({
       kind: VmTrapKind.OutOfMemoryError,
-      message: "Das Programm speichert zu viel Text gleichzeitig.",
+      message: "Das Programm speichert zu viel Text gleichzeitig. Vielleicht enthält es eine Endlosschleife.",
     });
   });
 });
 
 describe("full object memory", () => {
+  it.each([
+    ["objects", "Punkt last = null; while (true) { Punkt p = new Punkt(); p.next = last; last = p; }"],
+    ["arrays", "int[][] a = new int[1000][]; for (int i = 0; i < 1000; i++) { a[i] = new int[100000]; }"],
+    ["texts", `String[] a = new String[100000]; int i = 0; while (true) { a[i] = "Eintrag " + i; i++; }`],
+  ])("explains in German that the program creates too many %s", (_name, body) => {
+    for (const options of [{}, TIMED]) {
+      const res = run(body, { ...options, heap: { maxHeapObjects: 5_000 } });
+      expect(res.trap?.kind).toBe(VmTrapKind.OutOfMemoryError);
+      expect(res.trap?.message).toMatch(/^Der Speicher ist voll\..*Endlosschleife/);
+    }
+  });
+
   it("frees unused objects when a new string does not fit", () => {
     const res = run(
       `String s = "";

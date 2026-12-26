@@ -1715,6 +1715,12 @@ export function JavaWorkspaceView({
         ) : null}
 
         {/* Above the output: below, a long output would push the message out of sight. */}
+        {trap !== null ? (
+          <div role="alert" class="oide-card oide-card--error">
+            <strong>Laufzeitfehler ({trap.kind}):</strong> {trap.message}
+          </div>
+        ) : null}
+
         {exitStatus === "step_limit" || exitStatus === "time_limit" ? (
           <div role="alert" class="oide-card oide-card--warning">
             <strong>Programm angehalten:</strong> Es lief länger als{" "}
@@ -1862,12 +1868,6 @@ export function JavaWorkspaceView({
 
         {stderr.length > 0 ? (
           <pre class="oide-code oide-console-pre oide-console-pre--error">{stderr}</pre>
-        ) : null}
-
-        {trap !== null ? (
-          <div role="alert" class="oide-card oide-card--error">
-            <strong>Laufzeitfehler ({trap.kind}):</strong> {trap.message}
-          </div>
         ) : null}
 
         {userDiagnostics.length > 0 ? (

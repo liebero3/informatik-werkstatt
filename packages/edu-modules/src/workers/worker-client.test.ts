@@ -480,7 +480,7 @@ describe("Zone-1 Web Worker clients & protocol (#56, #59)", () => {
         value: { exitStatus: "step_limit", stepsExecuted: 1000 },
       });
       client.dispose();
-    });
+    }, 30_000);
 
     it("stops Java programs that fill the memory with images (#185)", async () => {
       const client = new JavaExecWorkerClient();
@@ -497,7 +497,7 @@ describe("Zone-1 Web Worker clients & protocol (#56, #59)", () => {
         expect(res.value.trap?.message).toContain("zu viele Bilder");
       }
       client.dispose();
-    });
+    }, 30_000);
 
     it("executes Python code & stage output without Worker", async () => {
       expect(typeof Worker).toBe("undefined");

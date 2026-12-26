@@ -39,4 +39,18 @@ test.describe("Java: long runs and endless loops (#185)", () => {
     await expect(output.getByRole("alert")).toBeInViewport();
     expect(pageErrors).toEqual([]);
   });
+
+  test("shows the message about full memory above a long output", async ({ page }) => {
+    await page.setViewportSize({ width: 1366, height: 768 });
+    await page.goto("/app/werkstatt/java", { waitUntil: "domcontentloaded" });
+    const output = page.locator('section[aria-label="Bühne und Inspektor"]');
+
+    await runJava(
+      page,
+      `for (int i = 0; i < 200; i++) { System.out.println("Zeile " + i); } int[][] a = new int[1000][]; for (int i = 0; i < 1000; i++) { a[i] = new int[100000]; }`,
+    );
+    await expect(output).toContainText("Zeile 199");
+    await expect(output.getByRole("alert")).toContainText("Der Speicher ist voll");
+    await expect(output.getByRole("alert")).toBeInViewport();
+  });
 });

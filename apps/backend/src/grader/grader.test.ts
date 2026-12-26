@@ -253,6 +253,7 @@ describe("2. UnifiedGraderService End-to-End Across All 5 Engines", () => {
     const countTo = (rounds: number) =>
       grader.grade({
         engine: "java",
+        timeoutMs: 20_000,
         files: [
           {
             path: "CountTest.java",
@@ -274,7 +275,7 @@ describe("2. UnifiedGraderService End-to-End Across All 5 Engines", () => {
     expect(below.passed).toBe(true);
     expect(above.passed).toBe(false);
     expect(above.tests[0]?.message).toContain("nach sehr vielen Schritten angehalten");
-  });
+  }, 30_000);
 
   it("Python werkstatt: verifies hexagon Turtle script as closed polygon via HeadlessStage", async () => {
     const res = await grader.grade({

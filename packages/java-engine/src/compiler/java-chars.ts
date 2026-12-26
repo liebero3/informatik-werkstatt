@@ -93,3 +93,16 @@ export function isJavaBlank(text: string): boolean {
   }
   return true;
 }
+
+/**
+ * `part` of `text` as a string of its own. JavaScript engines keep the whole `text` alive for a
+ * part cut out of it, so a list of short parts could otherwise fill the memory unnoticed.
+ */
+export function detachPart(text: string, part: string): string {
+  // Prefixing forces a copy; the final `slice` then only refers to that small copy.
+  return text.length > 2 * part.length + 100 ? ` ${part}`.slice(1) : part;
+}
+
+export function cutOut(text: string, start: number, end?: number): string {
+  return detachPart(text, text.slice(start, end));
+}

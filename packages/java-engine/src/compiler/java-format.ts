@@ -5,6 +5,8 @@
  * decimal point, like `System.out.println`, so results do not depend on the device language.
  */
 
+import { cutOut } from "./java-chars.js";
+
 export type JavaFormatErrorKind =
   | "DuplicateFormatFlagsException"
   | "FormatFlagsConversionMismatchException"
@@ -470,7 +472,7 @@ function formatArgument(spec: FormatSpecifier, arg: JavaFormatArg): string {
         spec.conversion === "s"
           ? argToString(arg)
           : String(arg.type === "boolean" ? arg.value : arg.type !== "null");
-      return spec.precision === null ? text : text.slice(0, spec.precision);
+      return spec.precision === null ? text : cutOut(text, 0, spec.precision);
     }
     default:
       break;
