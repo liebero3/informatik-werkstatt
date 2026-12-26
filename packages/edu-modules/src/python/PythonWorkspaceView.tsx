@@ -289,6 +289,7 @@ export function PythonWorkspaceView({
   const [stagePackets, setStagePackets] = useState<readonly CommandBatchPacket[]>([]);
   const [traceFrames, setTraceFrames] = useState<readonly PythonTraceFrame[]>([]);
   const [traceIndex, setTraceIndex] = useState<number>(-1);
+  const [programChanged, setProgramChanged] = useState<boolean>(false);
   const [finalLocals, setFinalLocals] = useState<Readonly<Record<string, string>>>({});
   const [selectedAnchor, setSelectedAnchor] = useState<SourceAnchor | null>(null);
 
@@ -309,6 +310,16 @@ export function PythonWorkspaceView({
     [lastRunStdin],
   );
 
+  // The recorded lines only fit the program that ran: end stepping once it is edited.
+  const tracedSourceRef = useRef<string>(value);
+  useEffect(() => {
+    if (traceFrames.length > 0 && tracedSourceRef.current !== value) {
+      setTraceFrames([]);
+      setTraceIndex(-1);
+      setProgramChanged(true);
+    }
+  }, [traceFrames, value]);
+
   // Automatically clear RAM-only debug & run-comparison state on session/task/workspace switch (#122).
   const prevSessionKeyRef = useRef<string | undefined>(sessionKey);
   useEffect(() => {
@@ -324,6 +335,7 @@ export function PythonWorkspaceView({
     }
     setTraceFrames([]);
     setTraceIndex(-1);
+    setProgramChanged(false);
     setBreakpoints((cur) => (cur.size === 0 ? cur : new Set()));
     setWatchedVar("");
     setPinnedRuns(clearPinnedRunSnapshots());
@@ -343,6 +355,9 @@ export function PythonWorkspaceView({
       }
       return next;
     });
+  }, []);
+  const handleBreakpointsMoved = useCallback((lines: readonly number[]) => {
+    setBreakpoints(new Set(lines));
   }, []);
 
   const [isRunning, setIsRunning] = useState<boolean>(false);
@@ -587,6 +602,7 @@ export function PythonWorkspaceView({
       setInputPrompt("");
 
       const runToken = ++activeRunTokenRef.current;
+      setProgramChanged(false);
       setIsRunning(true);
 
       void client
@@ -651,6 +667,7 @@ export function PythonWorkspaceView({
           setSelectedAnchor(null);
 
           if (traceMode && res.trace.length > 0) {
+            tracedSourceRef.current = sourceToRun;
             setTraceFrames(res.trace);
             // Start cleanly at the first meaningful source step (frame 0), never at the end!
             setTraceIndex(0);
@@ -1661,6 +1678,11 @@ export function PythonWorkspaceView({
   const renderTimeTravelTab = useCallback(
     () => (
       <div class="oide-stack">
+        {programChanged ? (
+          <div role="status" class="oide-card oide-card--warning">
+            Programm geändert. Bitte den Debugger neu starten.
+          </div>
+        ) : null}
         {traceFrames.length === 0 ? (
           <div style={{ display: "flex", flexDirection: "column", gap: "8px", alignItems: "flex-start" }}>
             <p style={{ margin: 0, fontSize: "13px", color: "var(--oide-fg-muted)" }}>
@@ -1905,6 +1927,7 @@ export function PythonWorkspaceView({
       handleStepForward,
       handleStopDebug,
       isRunning,
+      programChanged,
       showVmDetails,
       sourcePreviewLines,
       traceFrames.length,
@@ -2247,6 +2270,7 @@ export function PythonWorkspaceView({
             diagnostics={editorDiagnostics}
             breakpoints={breakpoints}
             onToggleBreakpoint={handleToggleBreakpoint}
+            onBreakpointsMoved={handleBreakpointsMoved}
             activeDebugLine={activeDebugLine}
             {...(collab !== undefined ? { collab } : {})}
             {...(fontSizePx !== undefined ? { fontSizePx } : {})}
@@ -2276,6 +2300,7 @@ export function PythonWorkspaceView({
               diagnostics={editorDiagnostics}
               breakpoints={breakpoints}
               onToggleBreakpoint={handleToggleBreakpoint}
+              onBreakpointsMoved={handleBreakpointsMoved}
               activeDebugLine={activeDebugLine}
               {...(collab !== undefined ? { collab } : {})}
               {...(fontSizePx !== undefined ? { fontSizePx } : {})}

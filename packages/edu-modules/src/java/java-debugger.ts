@@ -24,15 +24,18 @@
 import {
   findInnermostSourceFrame,
   lookupSourceLocation,
+  type SourceLocation,
   type SourceStepPoint,
 } from "@oide/java-engine/bytecode";
 import type {
   CompiledJavaArtifact,
   JavaExecutionExitStatus,
+  JavaHostRuntime,
 } from "@oide/java-engine/compiler";
 import {
   captureHeapSnapshot,
   detectPointerIncidents,
+  formatPrimitiveValue,
   type HeapObjectSnapshot,
   type HeapSnapshot,
   type HeapValue,
@@ -93,7 +96,12 @@ export interface DebugStepRecord {
   readonly pointerIncidents: readonly PointerIncident[];
   readonly variableDiffs: readonly DebugVariableDiff[];
   readonly heapDiffs: readonly HeapObjectDiff[];
-  readonly stdout: string;
+  /** Length of the program's output so far; see `getJavaDebugStdout`. */
+  readonly stdoutLength: number;
+  /** Number of stage packets so far; see `getJavaDebugStagePackets`. */
+  readonly stagePacketCount: number;
+  /** `true` once the program has drawn something. */
+  readonly hasStageOutput: boolean;
 }
 
 export interface SourcePreviewLine {
@@ -114,6 +122,10 @@ const MAX_VM_STEPS_PER_SOURCE_STEP = 250_000;
 const MAX_VM_STEPS_FOR_CONTINUE = 250_000;
 /** Oldest steps are dropped beyond this; "Bis Haltepunkt" also pauses after as many steps. */
 const MAX_RECORDED_SOURCE_STEPS = 2_000;
+
+function splitLines(source: string): string[] {
+  return source.split(/\r\n|\r|\n/);
+}
 
 /** File name of a project URI, e.g. `ws:///Zaehler.java` -> `Zaehler.java`. */
 export function formatJavaFileName(uri: string): string {
@@ -142,7 +154,7 @@ export function formatHeapValueDe(value: HeapValue): string {
     case "null":
       return "null";
     case "prim":
-      return String(value.value);
+      return formatPrimitiveValue(value);
     case "string":
       return `"${value.value}"`;
     case "ref":
@@ -338,7 +350,7 @@ export interface JavaDebugSession {
   readonly vm: RegisterVm;
   readonly artifact: CompiledJavaArtifact;
   readonly readString: ((objId: number) => string | null) | undefined;
-  readonly runtime: { readonly getStdout: () => string; readonly getStderr: () => string } | undefined;
+  readonly runtime: Pick<JavaHostRuntime, "getStdout" | "getStdoutLength" | "getStderr"> | undefined;
   readonly turtleEngine: TurtleEngine;
   /** Source lines of the learner's files as they were compiled, by URI. */
   readonly sources: ReadonlyMap<string, readonly string[]>;
@@ -396,7 +408,7 @@ function recordStep(
     readonly showVmDetails: boolean;
   },
 ): DebugStepRecord {
-  const { vm, artifact, readString } = session;
+  const { vm, artifact, readString, turtleEngine } = session;
   const prev = session.steps[session.steps.length - 1] ?? null;
   const functionId = vm.currentFunctionId;
   const functionName = artifact.program.functions[functionId]?.name ?? `fn#${functionId}`;
@@ -438,7 +450,13 @@ function recordStep(
     pointerIncidents: detectIncidentsWithOrigin(prev, heapSnapshot, vm.trap, location),
     variableDiffs,
     heapDiffs,
-    stdout: session.runtime?.getStdout() ?? "",
+    stdoutLength: session.runtime?.getStdoutLength() ?? 0,
+    stagePacketCount: turtleEngine.getPackets().length,
+    hasStageOutput:
+      turtleEngine.drawnSegments.length > 0 ||
+      turtleEngine.filledPolygons.length > 0 ||
+      turtleEngine.dots.length > 0 ||
+      turtleEngine.texts.length > 0,
   };
 
   session.steps.push(record);
@@ -522,34 +540,92 @@ function advanceToNextStep(session: JavaDebugSession): {
   return { minCallDepth, returned: false };
 }
 
-/**
- * Maps every breakpoint to a line where stepping can stop: a breakpoint inside a statement that
- * spans several lines counts for the line on which the statement starts.
- */
-function resolveBreakpoints(
+/** Output of the program up to and including step `rec`. */
+export function getJavaDebugStdout(session: JavaDebugSession, rec: DebugStepRecord): string {
+  return session.runtime?.getStdout().slice(0, rec.stdoutLength) ?? "";
+}
+
+/** Everything drawn up to and including step `rec`. */
+export function getJavaDebugStagePackets(
   session: JavaDebugSession,
-  breakpoints: JavaBreakpoints,
-): ReadonlySet<string> {
+  rec: DebugStepRecord,
+): readonly CommandBatchPacket[] {
+  return session.turtleEngine.getPackets().slice(0, rec.stagePacketCount);
+}
+
+/**
+ * Line where a breakpoint on `line` takes effect, or `null` if there is none: `line` itself if
+ * stepping can stop there, the first line of a statement that spans several lines, otherwise
+ * the next line of the file where stepping can stop.
+ */
+export function resolveJavaBreakpointLine(
+  session: JavaDebugSession,
+  uri: string,
+  line: number,
+): number | null {
   const { files, functions } = session.artifact.lineTable;
-  const resolved = new Set<string>();
-  for (const [uri, lines] of breakpoints) {
-    const file = files.indexOf(uri);
-    for (const line of lines) {
-      resolved.add(`${uri}#${line}`);
-      for (const table of functions) {
-        if (table.steps.some((s) => s.file === file && s.line === line)) {
-          continue;
-        }
-        const run = table.lines.findIndex((l, i) => l === line && table.files[i] === file);
-        const statement =
-          run === -1 ? undefined : table.steps.findLast((s) => s.pc <= table.pcs[run]!);
-        if (statement !== undefined) {
-          resolved.add(`${uri}#${statement.line}`);
-        }
-      }
+  const file = files.indexOf(uri);
+  let next: number | null = null;
+  let statementLine: number | null = null;
+  for (const table of functions) {
+    for (const s of table.steps) {
+      if (s.file !== file || s.line < line) continue;
+      if (s.line === line) return line;
+      if (next === null || s.line < next) next = s.line;
+    }
+    const run = table.lines.findIndex((l, i) => l === line && table.files[i] === file);
+    if (run !== -1) {
+      statementLine ??= table.steps.findLast((s) => s.pc <= table.pcs[run]!)?.line ?? null;
     }
   }
-  return resolved;
+  return statementLine ?? next;
+}
+
+export interface ResolvedJavaBreakpoints {
+  readonly breakpoints: JavaBreakpoints;
+  /** Breakpoints without any line to stop at. They stay where they are. */
+  readonly unreachable: readonly SourceLocation[];
+}
+
+/** Moves all breakpoints in the files of the session to lines where stepping can stop. */
+export function resolveJavaBreakpoints(
+  session: JavaDebugSession,
+  breakpoints: JavaBreakpoints,
+): ResolvedJavaBreakpoints {
+  const resolved = new Map<string, ReadonlySet<number>>();
+  const unreachable: SourceLocation[] = [];
+  for (const [uri, lines] of breakpoints) {
+    if (!session.sources.has(uri)) {
+      resolved.set(uri, lines);
+      continue;
+    }
+    const moved = new Set<number>();
+    for (const line of lines) {
+      const target = resolveJavaBreakpointLine(session, uri, line);
+      if (target === null) unreachable.push({ uri, line });
+      moved.add(target ?? line);
+    }
+    resolved.set(uri, moved);
+  }
+  return { breakpoints: resolved, unreachable };
+}
+
+/**
+ * `true` while the project still contains every file of the session with the same text. Files
+ * added since then do not matter.
+ */
+export function isJavaDebugSessionCurrent(
+  session: JavaDebugSession,
+  files: readonly SourceFileInput[],
+): boolean {
+  const current = new Map(files.map((f) => [f.uri, f.source]));
+  for (const [uri, lines] of session.sources) {
+    const source = current.get(uri);
+    if (source === undefined || splitLines(source).join("\n") !== lines.join("\n")) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -606,7 +682,7 @@ export function startJavaDebugSession(options: {
     readString: res.readString,
     runtime: res.runtime,
     turtleEngine,
-    sources: new Map(debugInputs.map((f) => [f.uri, f.source.split(/\r\n|\r|\n/)])),
+    sources: new Map(debugInputs.map((f) => [f.uri, splitLines(f.source)])),
     stepPoints: artifact.lineTable.functions.map((fn) => new Map(fn.steps.map((s) => [s.pc, s]))),
     steps: [],
     currentIndex: -1,
@@ -626,24 +702,17 @@ export function startJavaDebugSession(options: {
       vm.stepForward();
     }
   }
-  recordStep(session, { minCallDepth: 0, returned: false, showVmDetails });
-
-  const packets = turtleEngine.getPackets();
-  const drewAnything =
-    turtleEngine.drawnSegments.length > 0 ||
-    turtleEngine.filledPolygons.length > 0 ||
-    turtleEngine.dots.length > 0 ||
-    turtleEngine.texts.length > 0;
+  const first = recordStep(session, { minCallDepth: 0, returned: false, showVmDetails });
 
   return {
     ok: true,
     diagnostics: res.diagnostics,
-    stdout: session.runtime?.getStdout() ?? "",
+    stdout: getJavaDebugStdout(session, first),
     stderr: session.runtime?.getStderr() ?? "",
     exitStatus: session.vm.trap !== null ? "trap" : "ok",
     trap: session.vm.trap,
-    stagePackets: packets,
-    hasStageOutput: drewAnything,
+    stagePackets: getJavaDebugStagePackets(session, first),
+    hasStageOutput: first.hasStageOutput,
     session,
   };
 }
@@ -681,6 +750,12 @@ export function stepJavaDebugBack(session: JavaDebugSession): DebugStepRecord | 
   return session.steps[session.currentIndex] ?? null;
 }
 
+export interface JavaDebugContinueResult {
+  readonly step: DebugStepRecord;
+  /** `true` if the program is still running and only paused because the run got too long. */
+  readonly paused: boolean;
+}
+
 /**
  * Continues until a breakpoint line is reached or the program ends. Very long runs pause after
  * `MAX_RECORDED_SOURCE_STEPS` steps and can be continued from there.
@@ -691,19 +766,20 @@ export function continueJavaDebugSession(
     readonly breakpoints?: JavaBreakpoints;
     readonly showVmDetails?: boolean;
   } = {},
-): DebugStepRecord {
-  const stops = resolveBreakpoints(session, options.breakpoints ?? new Map());
+): JavaDebugContinueResult {
+  const { breakpoints } = resolveJavaBreakpoints(session, options.breakpoints ?? new Map());
   const firstVmStep = session.vm.executedSteps;
-  let current = session.steps[session.currentIndex]!;
+  let step = session.steps[session.currentIndex]!;
 
-  for (let n = 0; n < MAX_RECORDED_SOURCE_STEPS && !current.halted; n += 1) {
+  for (let n = 0; n < MAX_RECORDED_SOURCE_STEPS && !step.halted; n += 1) {
     if (session.vm.executedSteps - firstVmStep >= MAX_VM_STEPS_FOR_CONTINUE) {
       break;
     }
-    current = stepJavaDebugForward(session, options);
-    if (current.returnedFrom === null && stops.has(`${current.uri}#${current.line}`)) {
-      break;
+    step = stepJavaDebugForward(session, options);
+    const { uri, line, returnedFrom } = step;
+    if (uri !== null && line !== null && returnedFrom === null && breakpoints.get(uri)?.has(line)) {
+      return { step, paused: false };
     }
   }
-  return current;
+  return { step, paused: !step.halted };
 }

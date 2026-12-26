@@ -29,11 +29,13 @@ export type HeapValue =
   | { readonly kind: "null" }
   | {
       readonly kind: "prim";
-      readonly type: "int" | "long" | "double" | "boolean";
+      readonly type: "int" | "long" | "double" | "boolean" | "char";
       readonly value: number | string | boolean;
     }
   | { readonly kind: "ref"; readonly objId: number }
   | { readonly kind: "string"; readonly objId: number; readonly value: string };
+
+type HeapPrimitive = Extract<HeapValue, { kind: "prim" }>;
 
 export interface HeapStackSlot {
   readonly name: string;
@@ -179,6 +181,34 @@ function readStringValue(
   return stringLiterals[idx] ?? `String#${objId}`;
 }
 
+/** An `int` of the VM as the value of its declared Java type. */
+function decodeInt(num: number, declaredType: string | undefined): HeapPrimitive {
+  if (declaredType === "char") {
+    return { kind: "prim", type: "char", value: String.fromCharCode(num) };
+  }
+  if (declaredType === "boolean") {
+    return { kind: "prim", type: "boolean", value: num !== 0 };
+  }
+  return { kind: "prim", type: "int", value: num | 0 };
+}
+
+const CHAR_ESCAPES: Readonly<Record<string, string>> = {
+  "\0": "\\0",
+  "\b": "\\b",
+  "\t": "\\t",
+  "\n": "\\n",
+  "\f": "\\f",
+  "\r": "\\r",
+  "'": "\\'",
+  "\\": "\\\\",
+};
+
+/** A primitive value as it is written in Java, e.g. `'A'`, `true` or `42`. */
+export function formatPrimitiveValue(value: HeapPrimitive): string {
+  const text = String(value.value);
+  return value.type === "char" ? `'${CHAR_ESCAPES[text] ?? text}'` : text;
+}
+
 function decodeVmValue(
   tag: number,
   num: number,
@@ -186,10 +216,11 @@ function decodeVmValue(
   vm: RegisterVm,
   stringLiterals: readonly string[],
   customReader?: (objId: number) => string | null,
+  declaredType?: string,
 ): HeapValue {
   switch (tag) {
     case ValueTag.INT:
-      return { kind: "prim", type: "int", value: num | 0 };
+      return decodeInt(num, declaredType);
     case ValueTag.LONG:
       return { kind: "prim", type: "long", value: long.toString() };
     case ValueTag.DOUBLE:
@@ -258,11 +289,44 @@ function readObjectFieldValue(
   vm: RegisterVm,
   stringLiterals: readonly string[],
   customReader?: (objId: number) => string | null,
+  declaredType?: string,
 ): HeapValue {
   const tag = rec.fieldsTag[fieldIndex] ?? ValueTag.UNINIT;
   const num = rec.fieldsNum[fieldIndex] ?? 0;
   const long = rec.fieldsLong !== null ? (rec.fieldsLong[fieldIndex] ?? 0n) : 0n;
-  return decodeVmValue(tag, num, long, vm, stringLiterals, customReader);
+  return decodeVmValue(tag, num, long, vm, stringLiterals, customReader, declaredType);
+}
+
+/**
+ * Element types of all `char` and `boolean` arrays, which the VM stores as `int[]`. They are
+ * found through the variables and fields that refer to them.
+ */
+class NarrowArrayTypes {
+  private readonly elementTypes = new Map<ObjId, string>();
+  private readonly vm: RegisterVm;
+
+  constructor(vm: RegisterVm) {
+    this.vm = vm;
+  }
+
+  static covers(declaredType: string | undefined): declaredType is string {
+    return declaredType !== undefined && /^(?:char|boolean)(?:\[\])+$/.test(declaredType);
+  }
+
+  add(objId: ObjId, declaredType: string | undefined): void {
+    if (objId <= NULL_OBJ_ID || !NarrowArrayTypes.covers(declaredType)) return;
+    if (this.elementTypes.has(objId)) return;
+    const elementType = declaredType.slice(0, -2);
+    this.elementTypes.set(objId, elementType);
+    const rec = this.vm.heap.getObjectInfo(objId);
+    if (rec !== null && rec.kind === HeapRecordKind.REF_ARRAY) {
+      for (const childId of rec.data) this.add(childId, elementType);
+    }
+  }
+
+  get(objId: ObjId): string | undefined {
+    return this.elementTypes.get(objId);
+  }
 }
 
 function getFieldRefId(
@@ -577,6 +641,8 @@ export function captureHeapSnapshot(
   const classFieldNames: readonly (readonly string[])[] = isArtifact
     ? programOrArtifact.classFieldNamesById
     : program.classes.map((c) => c.fieldKinds.map((_, i) => `field${i}`));
+  const classFieldTypes = isArtifact ? programOrArtifact.classFieldTypesById : [];
+  const narrowArrays = new NarrowArrayTypes(vm);
   const functionLocalSlots: Readonly<Record<number, readonly LocalSlotDebugInfo[]>> = isArtifact
     ? programOrArtifact.functionLocalSlotsById
     : {};
@@ -594,14 +660,14 @@ export function captureHeapSnapshot(
     if (localSlots && localSlots.length > 0) {
       // Deduplicate by reg (keep last bound name for a slot if shadowed); out-of-scope slots hold
       // temporaries or values of other variables
-      const byReg = new Map<number, string>();
+      const byReg = new Map<number, LocalSlotDebugInfo>();
       for (const slot of localSlots) {
         const inScope = frame.pc >= slot.fromPc && frame.pc < slot.toPc;
         if (inScope && slot.reg >= 0 && slot.reg < regVals.length) {
-          byReg.set(slot.reg, slot.name);
+          byReg.set(slot.reg, slot);
         }
       }
-      for (const [reg, name] of byReg.entries()) {
+      for (const [reg, { name, type }] of byReg.entries()) {
         const rv = regVals[reg]!;
         if (rv.tag === ValueTag.UNINIT) continue;
         const val = decodeVmValue(
@@ -611,8 +677,12 @@ export function captureHeapSnapshot(
           vm,
           stringLiterals,
           options.readString,
+          type,
         );
-        if (val.kind === "ref") rootObjIds.add(val.objId);
+        if (val.kind === "ref") {
+          rootObjIds.add(val.objId);
+          narrowArrays.add(val.objId, type);
+        }
         locals.push({ name, reg, value: val });
       }
       // Also scan any unnamed live ref registers so GC reachability is exact
@@ -691,6 +761,18 @@ export function captureHeapSnapshot(
 
   // 3. Materialize HeapObjectSnapshots (reachable first, then unreachable/ghosts)
   const allIds = vm.heap.getAllObjectIds();
+  const classesWithNarrowArrays = new Set(
+    classFieldTypes.flatMap((types, id) => (types.some(NarrowArrayTypes.covers) ? [id] : [])),
+  );
+  if (classesWithNarrowArrays.size > 0) {
+    for (const id of allIds) {
+      const rec = vm.heap.getObjectInfo(id);
+      if (rec?.kind !== HeapRecordKind.OBJECT || !classesWithNarrowArrays.has(rec.classId)) continue;
+      for (const i of rec.refFieldIndices) {
+        narrowArrays.add(rec.fieldsNum[i]! | 0, classFieldTypes[rec.classId]![i]);
+      }
+    }
+  }
   const orderedIds: ObjId[] = [];
   const unreachableIds: ObjId[] = [];
   for (const id of allIds) {
@@ -726,6 +808,8 @@ export function captureHeapSnapshot(
         vm,
         classNames,
         classFieldNames,
+        classFieldTypes,
+        narrowArrays,
         stringLiterals,
         maxArrayPreview,
         maxAdtElements,
@@ -752,6 +836,8 @@ function serializeHeapRecord(
   vm: RegisterVm,
   classNames: readonly string[],
   classFieldNames: readonly (readonly string[])[],
+  classFieldTypes: readonly (readonly string[])[],
+  narrowArrays: NarrowArrayTypes,
   stringLiterals: readonly string[],
   maxArrayPreview: number,
   maxAdtElements: number,
@@ -763,7 +849,8 @@ function serializeHeapRecord(
     const fields: HeapFieldEntry[] = [];
     for (let i = 0; i < rec.fieldsTag.length; i++) {
       const fName = fieldNames[i] ?? `field${i}`;
-      const val = readObjectFieldValue(rec, i, vm, stringLiterals, customReader);
+      const type = classFieldTypes[rec.classId]?.[i];
+      const val = readObjectFieldValue(rec, i, vm, stringLiterals, customReader, type);
       fields.push({ name: fName, value: val });
     }
 
@@ -799,13 +886,14 @@ function serializeHeapRecord(
   let totalLen = 0;
 
   if (rec.kind === HeapRecordKind.INT_ARRAY) {
-    className = "int[]";
+    const elementType = narrowArrays.get(rec.objId);
+    className = `${elementType ?? "int"}[]`;
     totalLen = rec.data.length;
     const count = Math.min(totalLen, maxArrayPreview);
     for (let i = 0; i < count; i++) {
-      const v = rec.data[i]!;
-      elements.push({ kind: "prim", type: "int", value: v });
-      previewParts.push(String(v));
+      const val = decodeInt(rec.data[i]!, elementType);
+      elements.push(val);
+      previewParts.push(formatPrimitiveValue(val));
     }
   } else if (rec.kind === HeapRecordKind.DOUBLE_ARRAY) {
     className = "double[]";

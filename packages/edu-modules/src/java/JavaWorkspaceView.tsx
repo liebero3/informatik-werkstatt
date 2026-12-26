@@ -65,6 +65,11 @@ import {
   continueJavaDebugSession,
   extractSourcePreviewLines,
   formatJavaFileName,
+  getJavaDebugStagePackets,
+  getJavaDebugStdout,
+  isJavaDebugSessionCurrent,
+  resolveJavaBreakpointLine,
+  resolveJavaBreakpoints,
   startJavaDebugSession,
   stepJavaDebugBack,
   stepJavaDebugForward,
@@ -251,6 +256,17 @@ function resolveStepLocation(rec: DebugStepRecord | undefined): SourceLocation |
   return rec !== undefined && rec.uri !== null && rec.line !== null
     ? { uri: rec.uri, line: rec.line }
     : null;
+}
+
+const PROGRAM_CHANGED_NOTICE_DE = "Programm geändert. Bitte den Debugger neu starten.";
+const LONG_RUN_NOTICE_DE =
+  "Das Programm läuft schon lange und macht hier eine Pause. Mit „Bis Haltepunkt / Ende“ läuft es weiter.";
+
+function unreachableBreakpointNoticeDe(where: SourceLocation): string {
+  return (
+    `Der Haltepunkt in Zeile ${where.line} in ${formatJavaFileName(where.uri)} hat keine Wirkung: ` +
+    "Dort und darunter steht keine Anweisung, an der das Programm anhalten kann."
+  );
 }
 
 /** Splits optional pre-filled stdin text into lines (empty string -> empty list). */
@@ -675,6 +691,7 @@ export function JavaWorkspaceView({
   const debugSessionRef = useRef<JavaDebugSession | null>(null);
   const [debugStep, setDebugStep] = useState<DebugStepRecord | null>(null);
   const [debugStepRev, setDebugStepRev] = useState<number>(0);
+  const [debugNotice, setDebugNotice] = useState<string | null>(null);
   const [breakpoints, setBreakpoints] = useState<JavaBreakpoints>(() => new Map());
   const breakpointsRef = useRef<JavaBreakpoints>(breakpoints);
   breakpointsRef.current = breakpoints;
@@ -698,15 +715,27 @@ export function JavaWorkspaceView({
 
   const handleToggleBreakpoint = useCallback((lineNumber: number) => {
     const uri = activeFileUriRef.current;
-    setBreakpoints((prev) => {
-      const lines = new Set(prev.get(uri));
-      if (lines.has(lineNumber)) {
-        lines.delete(lineNumber);
-      } else {
-        lines.add(lineNumber);
+    const lines = new Set(breakpointsRef.current.get(uri));
+    if (!lines.delete(lineNumber)) {
+      // While debugging it is known where the program can stop, otherwise this waits for the start.
+      const session = debugSessionRef.current;
+      const target =
+        session === null || !session.sources.has(uri)
+          ? lineNumber
+          : resolveJavaBreakpointLine(session, uri, lineNumber);
+      if (target === null) {
+        setDebugNotice(unreachableBreakpointNoticeDe({ uri, line: lineNumber }));
       }
-      return new Map(prev).set(uri, lines);
-    });
+      lines.add(target ?? lineNumber);
+    }
+    breakpointsRef.current = new Map(breakpointsRef.current).set(uri, lines);
+    setBreakpoints(breakpointsRef.current);
+  }, []);
+
+  const handleBreakpointsMoved = useCallback((lines: readonly number[]) => {
+    const uri = activeFileUriRef.current;
+    breakpointsRef.current = new Map(breakpointsRef.current).set(uri, new Set(lines));
+    setBreakpoints(breakpointsRef.current);
   }, []);
 
   const editorApiRef = useRef<CodeEditorApi | null>(null);
@@ -828,7 +857,21 @@ export function JavaWorkspaceView({
     debugSessionRef.current = null;
     setDebugStep(null);
     setDebugStepRev((r) => r + 1);
+    setDebugNotice(null);
   }, []);
+
+  // The recorded lines only fit the program that was started: end the session once a file of it
+  // is edited, renamed or deleted. Switching tabs or saving leaves the texts as they are.
+  useEffect(() => {
+    const session = debugSessionRef.current;
+    if (
+      session !== null &&
+      !isJavaDebugSessionCurrent(session, [{ uri: activeFileUri, source: value }, ...extraFiles])
+    ) {
+      clearDebugSession();
+      setDebugNotice(PROGRAM_CHANGED_NOTICE_DE);
+    }
+  }, [activeFileUri, clearDebugSession, extraFiles, value]);
 
   // Automatically clear RAM-only debug & run-comparison state on session/task/workspace switch (#122).
   const projectFileIds = useMemo(
@@ -973,6 +1016,12 @@ export function JavaWorkspaceView({
 
         if (started.ok && started.session !== null) {
           debugSessionRef.current = started.session;
+          const resolved = resolveJavaBreakpoints(started.session, breakpointsRef.current);
+          setBreakpoints(resolved.breakpoints);
+          const unreachable = resolved.unreachable[0];
+          setDebugNotice(
+            unreachable !== undefined ? unreachableBreakpointNoticeDe(unreachable) : null,
+          );
           const initialStep = started.session.steps[0] ?? null;
           setDebugStep(initialStep);
           setDebugStepRev((r) => r + 1);
@@ -1154,20 +1203,16 @@ export function JavaWorkspaceView({
   const syncAfterDebugStep = useCallback((session: JavaDebugSession, rec: DebugStepRecord) => {
     setDebugStep(rec);
     setDebugStepRev((r) => r + 1);
-    setStdout(rec.stdout);
+    setDebugNotice(null);
+    setStdout(getJavaDebugStdout(session, rec));
     setTrap(rec.trap);
     setTrapLocation(resolveStepLocation(rec));
     showDebugFile(rec);
     setLastSteps(rec.vmStepIndex);
     setExitStatus(rec.trap !== null ? "trap" : "ok");
-    const drewAnything =
-      session.turtleEngine.drawnSegments.length > 0 ||
-      session.turtleEngine.filledPolygons.length > 0 ||
-      session.turtleEngine.dots.length > 0 ||
-      session.turtleEngine.texts.length > 0;
-    if (drewAnything) {
-      setStagePackets(session.turtleEngine.getPackets());
-      setHasStageOutput(true);
+    setHasStageOutput(rec.hasStageOutput);
+    if (rec.hasStageOutput) {
+      setStagePackets(getJavaDebugStagePackets(session, rec));
     }
   }, [showDebugFile]);
 
@@ -1190,11 +1235,14 @@ export function JavaWorkspaceView({
   const handleContinueDebug = useCallback(() => {
     const session = debugSessionRef.current;
     if (!session) return;
-    const next = continueJavaDebugSession(session, {
+    const { step, paused } = continueJavaDebugSession(session, {
       breakpoints: breakpointsRef.current,
       showVmDetails: showVmDetailsRef.current,
     });
-    syncAfterDebugStep(session, next);
+    syncAfterDebugStep(session, step);
+    if (paused) {
+      setDebugNotice(LONG_RUN_NOTICE_DE);
+    }
   }, [syncAfterDebugStep]);
 
   const handleStopDebug = useCallback(() => {
@@ -2402,9 +2450,20 @@ export function JavaWorkspaceView({
     [junitReport],
   );
 
+  const debugNoticeCard = useMemo(
+    () =>
+      debugNotice !== null ? (
+        <div role="status" class="oide-card oide-card--warning">
+          {debugNotice}
+        </div>
+      ) : null,
+    [debugNotice],
+  );
+
   const renderTimeTravelTab = useCallback(
     () => (
       <div class="oide-stack">
+        {debugNoticeCard}
         {debugStep === null ? (
           <div style={{ display: "flex", flexDirection: "column", gap: "8px", alignItems: "flex-start" }}>
             <div class="oide-empty-state" style={{ padding: 0 }}>
@@ -2740,6 +2799,7 @@ export function JavaWorkspaceView({
       canStepBack,
       canStepForward,
       debugHeapDiffs,
+      debugNoticeCard,
       debugPositionDe,
       debugStep,
       handleContinueDebug,
@@ -2759,6 +2819,7 @@ export function JavaWorkspaceView({
   const renderCameraTab = useCallback(
     () => (
       <div class="oide-stack" style={{ flex: "1 1 auto" }}>
+        {debugNoticeCard}
         <HeapCameraView
           snapshot={heapSnap}
           incidents={pointerIncidents}
@@ -2786,6 +2847,7 @@ export function JavaWorkspaceView({
       canStepBack,
       canStepForward,
       debugHeapDiffs,
+      debugNoticeCard,
       debugPositionDe,
       debugStep,
       handleContinueDebug,
@@ -3367,11 +3429,13 @@ export function JavaWorkspaceView({
             value={value}
             theme={theme}
             language="java"
+            filePath={activeFileUri}
             readOnly={effectiveReadOnly}
             diagnostics={editorDiagnostics}
             lspProvider={javaLspProvider}
             breakpoints={activeFileBreakpoints}
             onToggleBreakpoint={handleToggleBreakpoint}
+            onBreakpointsMoved={handleBreakpointsMoved}
             activeDebugLine={activeDebugLine}
             {...(collab !== undefined ? { collab } : {})}
             {...(fontSizePx !== undefined ? { fontSizePx } : {})}
@@ -3401,11 +3465,13 @@ export function JavaWorkspaceView({
               value={value}
               theme={theme}
               language="java"
+              filePath={activeFileUri}
               readOnly={effectiveReadOnly}
               diagnostics={editorDiagnostics}
               lspProvider={javaLspProvider}
               breakpoints={activeFileBreakpoints}
               onToggleBreakpoint={handleToggleBreakpoint}
+              onBreakpointsMoved={handleBreakpointsMoved}
               activeDebugLine={activeDebugLine}
               {...(collab !== undefined ? { collab } : {})}
               {...(fontSizePx !== undefined ? { fontSizePx } : {})}

@@ -125,13 +125,13 @@ describe("Java source-line debugger & change highlights (Issue #121)", () => {
     // Continue with breakpoint on line 3 (`int ergebnis = x * 2;`)
     const paused = continueJavaDebugSession(session, {
       breakpoints: new Map([["ws:///Main.java", new Set([3])]]),
-    });
+    }).step;
     expect(paused.displayMethodName).toContain("doppelt");
     expect(paused.line).toBe(3);
     expect(paused.halted).toBe(false);
 
     // Continue to end
-    const ended = continueJavaDebugSession(session);
+    const ended = continueJavaDebugSession(session).step;
     expect(ended.halted).toBe(true);
     expect(session.runtime?.getStdout().trim()).toBe("14");
   });

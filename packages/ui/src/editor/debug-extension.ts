@@ -4,6 +4,7 @@ import {
   StateEffect,
   StateField,
   type Extension,
+  type Transaction,
 } from "@codemirror/state";
 import {
   Decoration,
@@ -30,6 +31,24 @@ function normalizeBreakpointLines(lines: readonly number[]): readonly number[] {
   return Array.from(unique).sort((a, b) => a - b);
 }
 
+/**
+ * Keeps breakpoints on their line of code when lines are inserted or deleted above them. A
+ * breakpoint whose whole line is deleted disappears.
+ */
+function mapBreakpointLines(lines: readonly number[], tr: Transaction): readonly number[] {
+  const mapped: number[] = [];
+  for (const lineNo of lines) {
+    if (lineNo > tr.startState.doc.lines) continue;
+    const line = tr.startState.doc.line(lineNo);
+    let deleted = false;
+    tr.changes.iterChangedRanges((from, to) => {
+      deleted ||= from <= line.from && to >= line.to && to - from > line.length;
+    });
+    if (!deleted) mapped.push(tr.newDoc.lineAt(tr.changes.mapPos(line.from, 1)).number);
+  }
+  return normalizeBreakpointLines(mapped);
+}
+
 export const debugBreakpointsField = StateField.define<readonly number[]>({
   create() {
     return [];
@@ -40,7 +59,7 @@ export const debugBreakpointsField = StateField.define<readonly number[]>({
         return normalizeBreakpointLines(effect.value);
       }
     }
-    return value;
+    return tr.docChanged && value.length > 0 ? mapBreakpointLines(value, tr) : value;
   },
 });
 
@@ -325,6 +344,8 @@ const debugLineScrollHandler: Extension = EditorView.scrollHandler.of((view, ran
 export interface DebugExtensionOptions {
   readonly interactive?: boolean;
   readonly getOnToggleBreakpoint?: () => ((lineNumber: number) => void) | undefined;
+  /** Receives the new lines when an edit has moved or deleted breakpoints. */
+  readonly getOnBreakpointsMoved?: () => ((lines: readonly number[]) => void) | undefined;
 }
 
 /**
@@ -395,6 +416,23 @@ export function createDebugExtension(options: DebugExtensionOptions = {}): Exten
     },
   });
 
+  const reportMovedBreakpoints = EditorView.updateListener.of((update) => {
+    if (!update.docChanged) {
+      return;
+    }
+    const before = update.startState.field(debugBreakpointsField, false);
+    const after = update.state.field(debugBreakpointsField, false);
+    const setFromOutside = update.transactions.some((tr) =>
+      tr.effects.some((e) => e.is(setDebugBreakpoints)),
+    );
+    if (before === undefined || after === undefined || setFromOutside) {
+      return;
+    }
+    if (before.join() !== after.join()) {
+      options.getOnBreakpointsMoved?.()?.(after);
+    }
+  });
+
   const debugKeymap = keymap.of([
     {
       key: "F9",
@@ -416,6 +454,7 @@ export function createDebugExtension(options: DebugExtensionOptions = {}): Exten
     debugLineDecorationsField,
     markersField,
     debugGutter,
+    reportMovedBreakpoints,
     debugKeymap,
     debugLineScrollHandler,
     debugEditorTheme,

@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   continueJavaDebugSession,
+  formatHeapValueDe,
+  getJavaDebugStagePackets,
+  getJavaDebugStdout,
+  isJavaDebugSessionCurrent,
+  resolveJavaBreakpoints,
   startJavaDebugSession,
   stepJavaDebugBack,
   stepJavaDebugForward,
@@ -122,7 +127,7 @@ describe("Java debugger follows the executed source lines (#183)", () => {
       "Main:10<",
       "Main:11",
     ]);
-    expect(rec.stdout).toBe("2\n");
+    expect(getJavaDebugStdout(session, rec)).toBe("2\n");
   });
 
   it("does not present the variables of a new recursive call as changes of the old one", () => {
@@ -201,20 +206,20 @@ describe("Java debugger follows the executed source lines (#183)", () => {
     const session = start(MAIN_WITH_COUNTER, { "Zaehler.java": COUNTER });
     // Main.java line 6 is `}`, Zaehler.java line 6 is a statement of the constructor.
     const inCounter = new Map([["ws:///Zaehler.java", new Set([6, 11])]]);
-    expect(format(continueJavaDebugSession(session, { breakpoints: inCounter }))).toBe("Zaehler:6");
-    expect(format(continueJavaDebugSession(session, { breakpoints: inCounter }))).toBe("Zaehler:11");
+    expect(format(continueJavaDebugSession(session, { breakpoints: inCounter }).step)).toBe("Zaehler:6");
+    expect(format(continueJavaDebugSession(session, { breakpoints: inCounter }).step)).toBe("Zaehler:11");
     expect(format(stepJavaDebugBack(session)!)).toBe("Zaehler:10");
     expect(format(stepJavaDebugBack(session)!)).toBe("Main:4");
-    expect(format(continueJavaDebugSession(session, { breakpoints: inCounter }))).toBe("Zaehler:11");
-    expect(continueJavaDebugSession(session, { breakpoints: inCounter }).halted).toBe(true);
-    expect(session.steps.at(-1)!.stdout).toBe("8\n");
+    expect(format(continueJavaDebugSession(session, { breakpoints: inCounter }).step)).toBe("Zaehler:11");
+    expect(continueJavaDebugSession(session, { breakpoints: inCounter }).step.halted).toBe(true);
+    expect(getJavaDebugStdout(session, session.steps.at(-1)!)).toBe("8\n");
   });
 
   it("a breakpoint on a calling line is not hit again when the call returns", () => {
     const session = start(MAIN_WITH_COUNTER, { "Zaehler.java": COUNTER });
     const breakpoints = new Map([[MAIN, new Set([4])]]);
-    expect(format(continueJavaDebugSession(session, { breakpoints }))).toBe("Main:4");
-    expect(continueJavaDebugSession(session, { breakpoints }).halted).toBe(true);
+    expect(format(continueJavaDebugSession(session, { breakpoints }).step)).toBe("Main:4");
+    expect(continueJavaDebugSession(session, { breakpoints }).step.halted).toBe(true);
   });
 
   it("a breakpoint inside a statement across several lines stops at that statement", () => {
@@ -228,7 +233,7 @@ describe("Java debugger follows the executed source lines (#183)", () => {
 }
 `);
     const breakpoints = new Map([[MAIN, new Set([5])]]);
-    expect(format(continueJavaDebugSession(session, { breakpoints }))).toBe("Main:4");
+    expect(format(continueJavaDebugSession(session, { breakpoints }).step)).toBe("Main:4");
   });
 
   it("going back and forward again neither repeats output nor changes the recorded steps", () => {
@@ -246,7 +251,7 @@ describe("Java debugger follows the executed source lines (#183)", () => {
     stepJavaDebugBack(session);
     stepJavaDebugForward(session);
     expect(stepJavaDebugForward(session)).toBe(atThird);
-    expect(stepJavaDebugForward(session).stdout).toBe("a\nb\nc\n");
+    expect(getJavaDebugStdout(session, stepJavaDebugForward(session))).toBe("a\nb\nc\n");
   });
 
   describe("loops: the condition appears on every pass and when the loop ends", () => {
@@ -403,7 +408,7 @@ describe("Java debugger follows the executed source lines (#183)", () => {
 
   describe("runtime errors", () => {
     function failure(source: string, extra: Record<string, string> = {}): DebugStepRecord {
-      const rec = continueJavaDebugSession(start(source, extra));
+      const rec = continueJavaDebugSession(start(source, extra)).step;
       expect(rec.trap).not.toBeNull();
       return rec;
     }
@@ -474,14 +479,239 @@ describe("Java debugger follows the executed source lines (#183)", () => {
       "public class Main {\n  public static void main(String[] args) {\n    int s = 0;\n    for (int i = 0; i < 3000; i++) {\n      s += i;\n    }\n    s = 1;\n  }\n}\n",
     );
     const breakpoints = new Map([[MAIN, new Set([7])]]);
-    let rec = continueJavaDebugSession(session, { breakpoints });
+    let rec = continueJavaDebugSession(session, { breakpoints }).step;
     for (let i = 0; i < 5 && rec.line !== 7; i += 1) {
-      rec = continueJavaDebugSession(session, { breakpoints });
+      rec = continueJavaDebugSession(session, { breakpoints }).step;
     }
     expect(format(rec)).toBe("Main:7");
     expect(rec.sourceStepIndex).toBe(6003);
     expect(format(stepJavaDebugBack(session)!)).toBe("Main:4");
     expect(stepJavaDebugForward(session)).toBe(rec);
+  });
+});
+
+describe("breakpoints on lines without a statement", () => {
+  const source = `public class Main {
+  static final int GRENZE = 3;
+
+  static int f(int n) {
+    // Kommentar
+    if (n > GRENZE) {
+      n = 1;
+    } else {
+      n = 2;
+    }
+    return n
+      + 1;
+  }
+
+  public static void main(String[] args) {
+    f(9);
+    f(1);
+  }
+}
+// Ende
+`;
+  const at = (...lines: number[]) => new Map([[MAIN, new Set(lines)]]);
+
+  it("take effect on the next line of the file that can stop", () => {
+    const session = start(source);
+    const moved = (line: number) => [
+      ...resolveJavaBreakpoints(session, at(line)).breakpoints.get(MAIN)!,
+    ];
+    expect([2, 3, 4, 5, 8, 10, 12, 13].map((line) => moved(line)[0])).toEqual([
+      6, 6, 6, 6, 9, 11, 11, 16,
+    ]);
+    expect(moved(7)).toEqual([7]);
+    expect([...resolveJavaBreakpoints(session, at(5, 6)).breakpoints.get(MAIN)!]).toEqual([6]);
+    expect(format(continueJavaDebugSession(session, { breakpoints: at(8) }).step)).toBe("Main:9");
+  });
+
+  it("stay and are reported if nothing can stop after them", () => {
+    const session = start(source);
+    const other = new Set([1]);
+    const breakpoints = new Map([
+      [MAIN, new Set([20])],
+      ["ws:///Fremd.java", other],
+    ]);
+    const resolved = resolveJavaBreakpoints(session, breakpoints);
+    expect(resolved.breakpoints).toEqual(breakpoints);
+    expect(resolved.unreachable).toEqual([{ uri: MAIN, line: 20 }]);
+  });
+});
+
+describe("state of each recorded step", () => {
+  it("keeps the output once instead of a copy per step", () => {
+    const session = start(
+      'public class Main {\n  public static void main(String[] args) {\n    for (int i = 0; i < 300; i++) {\n      System.out.println("0123456789");\n    }\n  }\n}\n',
+    );
+    const end = continueJavaDebugSession(session).step;
+    const longTexts = session.steps.filter((s) =>
+      Object.values(s).some((v) => typeof v === "string" && v.length > 100),
+    );
+    expect(longTexts).toEqual([]);
+    expect(getJavaDebugStdout(session, end)).toBe("0123456789\n".repeat(300));
+    const third = session.steps.filter((s) => s.line === 4)[2]!;
+    expect(getJavaDebugStdout(session, third)).toBe("0123456789\n".repeat(2));
+  });
+
+  it("knows what was drawn up to then", () => {
+    const session = start(
+      "public class Main {\n  public static void main(String[] args) {\n    Turtle t = new Turtle();\n    t.forward(50);\n    t.right(90);\n    t.forward(10);\n  }\n}\n",
+    );
+    runToEnd(session);
+    const byLine = (line: number) => session.steps.find((s) => s.line === line)!;
+    expect([3, 4, 5, 6, 7].map((line) => byLine(line).hasStageOutput)).toEqual([
+      false,
+      false,
+      true,
+      true,
+      true,
+    ]);
+    const packets = [4, 5, 6, 7].map((line) => getJavaDebugStagePackets(session, byLine(line)));
+    const counts = packets.map((p) => p.length);
+    expect(counts).toEqual([...new Set(counts)].sort((a, b) => a - b));
+    expect(packets[3]!.slice(0, counts[1])).toEqual(packets[1]);
+  });
+
+  it("tells a pause in a long run from a breakpoint and from the end", () => {
+    const session = start(
+      "public class Main {\n  public static void main(String[] args) {\n    int s = 0;\n    for (int i = 0; i < 1500; i++) {\n      s += i;\n    }\n    s = 1;\n  }\n}\n",
+    );
+    const breakpoints = new Map([[MAIN, new Set([7])]]);
+    expect(continueJavaDebugSession(session, { breakpoints }).paused).toBe(true);
+    const atBreakpoint = continueJavaDebugSession(session, { breakpoints });
+    expect([format(atBreakpoint.step), atBreakpoint.paused]).toEqual(["Main:7", false]);
+    const end = continueJavaDebugSession(session, { breakpoints });
+    expect([end.step.halted, end.paused]).toEqual([true, false]);
+  });
+});
+
+it("a session is current while its files are unchanged", () => {
+  const main = "public class Main {\n  public static void main(String[] args) {\n    new A();\n  }\n}\n";
+  const a = "public class A {\n}\n";
+  const session = start(main, { "A.java": a });
+  const files = [
+    { uri: "ws:///A.java", source: a },
+    { uri: MAIN, source: main },
+  ];
+  const isCurrent = (list: typeof files): boolean => isJavaDebugSessionCurrent(session, list);
+  expect(isCurrent(files)).toBe(true);
+  expect(isCurrent([...files, { uri: "ws:///Neu.java", source: "" }])).toBe(true);
+  expect(isCurrent(files.map((f) => ({ ...f, source: f.source.replace(/\n/g, "\r\n") })))).toBe(true);
+  expect(isCurrent([files[0]!, { uri: MAIN, source: `${main} ` }])).toBe(false);
+  expect(isCurrent([files[1]!])).toBe(false);
+  expect(isCurrent([{ uri: "ws:///Aneu.java", source: a }, files[1]!])).toBe(false);
+});
+
+describe("variable values", () => {
+  /** `line: name=value …` for every step of a program. */
+  function valuesOf(source: string): string[] {
+    const session = start(source);
+    runToEnd(session);
+    return session.steps
+      .filter((s) => !s.halted)
+      .map((s) =>
+        [`${s.line}:`, ...s.variableDiffs.map((v) => `${v.name}=${v.currentValue}`)].join(" "),
+      );
+  }
+
+  it("hides variables of another case until they are assigned", () => {
+    const source = (selector: number): string => `public class Main {
+  public static void main(String[] args) {
+    int x = ${selector};
+    switch (x) {
+      case 0:
+        int q = 5;
+        x++;
+      case 1:
+        x = 7;
+        if (x > 0) {
+          q = 6;
+          x++;
+        }
+        q = 8;
+        x--;
+      default:
+        x = 0;
+    }
+    x = 1;
+  }
+}
+`;
+    expect(valuesOf(source(1))).toEqual([
+      "3:",
+      "4: x=1",
+      "9: x=1",
+      "10: x=7",
+      "11: x=7",
+      "12: x=7 q=6",
+      "14: x=8",
+      "15: x=8 q=8",
+      "17: x=7",
+      "19: x=0",
+      "20: x=1",
+    ]);
+    expect(valuesOf(source(0)).slice(0, 5)).toEqual([
+      "3:",
+      "4: x=0",
+      "6: x=0",
+      "7: x=0 q=5",
+      "9: x=1",
+    ]);
+  });
+
+  it("shows char and boolean values as they are written in Java", () => {
+    const session = start(`public class Main {
+  static class Kiste {
+    char zeichen = 'x';
+    boolean voll = true;
+    boolean[] fach = new boolean[2];
+  }
+  static void f(char p, boolean b) {
+    b = !b;
+  }
+  public static void main(String[] args) {
+    char c = 'A';
+    c++;
+    char neu = '\\n';
+    boolean ja = c == 'B';
+    char[] wort = { 'h', 'i' };
+    boolean[][] feld = new boolean[1][2];
+    for (char z : wort) {
+      f(z, ja);
+    }
+    Kiste k = new Kiste();
+    int zahl = c;
+  }
+}
+`);
+    runToEnd(session);
+    const shown = new Set(
+      session.steps.flatMap((s) => s.variableDiffs.map((v) => `${v.name}=${v.currentValue}`)),
+    );
+    for (const expected of [
+      "c='A'",
+      "c='B'",
+      "neu='\\n'",
+      "ja=true",
+      "z='h'",
+      "p='i'",
+      "b=true",
+      "b=false",
+      "zahl=66",
+    ]) {
+      expect([...shown]).toContain(expected);
+    }
+    const last = session.steps.findLast((s) => s.line === 22)!.heapSnapshot;
+    const summaries = last.objects.map((o) =>
+      o.fields.length > 0
+        ? o.fields.map((f) => `${f.name}=${formatHeapValueDe(f.value)}`).join(" ")
+        : `${o.className} ${o.adtSummary}`,
+    );
+    expect(summaries).toContain("char[] ['h', 'i']");
+    expect(summaries.filter((s) => s === "boolean[] [false, false]")).toHaveLength(2);
+    expect(summaries).toContainEqual(expect.stringMatching(/^zeichen='x' voll=true fach=/));
   });
 });
 

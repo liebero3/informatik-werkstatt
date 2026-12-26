@@ -318,6 +318,8 @@ export interface JavaHostRuntimeOptions {
 export interface JavaHostRuntime {
   readonly hostFunctions: readonly HostFunction[];
   getStdout(): string;
+  /** `getStdout().length` without building the text. */
+  getStdoutLength(): number;
   getStderr(): string;
   readString(objId: ObjId, heap: HostCallContext["heap"]): string | null;
   /** Enqueue an interactive input line (or `null` for EOF) before resuming a suspended VM. */
@@ -1639,6 +1641,9 @@ export function createJavaHostRuntime(
     hostFunctions,
     getStdout(): string {
       return stdoutChunks.join("");
+    },
+    getStdoutLength(): number {
+      return stdoutChunks.reduce((length, chunk) => length + chunk.length, 0);
     },
     getStderr(): string {
       return stderrChunks.join("");
