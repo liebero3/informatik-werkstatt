@@ -72,7 +72,7 @@ const ALL_MCP_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     name: "oide_create_hint_drafts",
-    description: "Create anchored hint drafts (default visibility: 'draft') for pseudonymized submissions. In targetRef use filePath, lines and columns exactly as oide_list_submissions returned them; the server maps them back to the original file. Do not copy placeholders such as 'Person 1' into the hint text.",
+    description: "Create anchored hint drafts (default visibility: 'draft') for pseudonymized submissions. In targetRef use filePath, lines and columns exactly as oide_list_submissions returned them; the server maps them back to the original file. Every hint about a file needs baseSha256, the sha256 listed with that file; hints about changed files, unknown files or missing lines are rejected. The answer has one result per hint (created, duplicate, replaced or rejected with a reason); repeating a request is safe. Give each hint of a submission its own idempotencyKey (at most 80 characters) and keep it when you reword the hint: a known key with other content replaces your draft unless somebody has edited, published or resolved it, without a key a reworded hint is stored as a second one. Do not copy placeholders such as 'Person 1' into the hint text.",
     requiredScope: "hints:draft",
     inputSchema: {
       type: "object",
@@ -86,12 +86,13 @@ const ALL_MCP_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     name: "oide_save_plenum_briefing",
-    description: "Save a draft plenum briefing referencing non-opted-out submissions.",
+    description: "Save a draft plenum briefing referencing non-opted-out submissions. Each entry of clusters needs label and submissionIds (all submissions with that mistake) and may have clusterKey and description; the server counts the learners itself. Send the same idempotencyKey again to replace your draft instead of storing a second one.",
     requiredScope: "plenum:draft",
     inputSchema: {
       type: "object",
       properties: {
         assignmentId: { type: "string", minLength: 1 },
+        idempotencyKey: { type: "string", minLength: 1, maxLength: 80 },
         modelLabel: { type: "string", minLength: 1 },
         summaryMd: { type: "string", minLength: 1 },
         guideQuestion: { type: "string" },

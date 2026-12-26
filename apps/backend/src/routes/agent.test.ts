@@ -553,6 +553,7 @@ describe("Agent-API 2.0 (/api/v2/agent/*) & Security Invariants", () => {
               endLine: 1,
               endCol: 10,
             },
+            baseSha256: sha256Hex("class Main { void run() { /* ok */ } }"),
             body: "Prüfe den leeren Zustand der Warteschlange.",
           },
         ],
@@ -560,7 +561,9 @@ describe("Agent-API 2.0 (/api/v2/agent/*) & Security Invariants", () => {
     });
     expect(draftHintRes.statusCode).toBe(201);
     expect(draftHintRes.json()).toMatchObject({
-      created: [{ visibility: "draft", submissionId: normalSub.submissionId }],
+      results: [
+        { status: "created", visibility: "draft", submissionId: normalSub.submissionId },
+      ],
     });
 
     // Requesting student_visible without hints:publish -> hard 403 insufficient_scope.
@@ -885,7 +888,7 @@ describe("Agent-API 2.0 (/api/v2/agent/*) & Security Invariants", () => {
     expect(verifyOkRes.json()).toMatchObject({ status: "fixed_verified" });
   });
 
-  it("enforces allowedCourses authorization, whitespace-only name & profile TTL caps, demoted-owner rejection, and all-or-nothing hint batches", async () => {
+  it("enforces allowedCourses authorization, whitespace-only name & profile TTL caps, demoted-owner rejection, and one result per hint of a batch", async () => {
     const { backend, dir } = createTestBackend();
     openApps.push(backend);
     cleanupDirs.push(dir);
@@ -976,7 +979,7 @@ describe("Agent-API 2.0 (/api/v2/agent/*) & Security Invariants", () => {
     expect(goodCourseRes.statusCode).toBe(201);
     const createdKey = goodCourseRes.json() as { publicId: string; token: string };
 
-    // 4. All-or-nothing atomic hint batch: 1 valid + 1 non-existent workspace -> 404 & 0 rows inserted!
+    // 4. A deleted submission rejects its own hint and names it; the others are stored.
     const student = seedStudentSubmission(backend, {
       schoolId: env.schoolId,
       courseId: env.courseId,
@@ -1006,7 +1009,7 @@ describe("Agent-API 2.0 (/api/v2/agent/*) & Security Invariants", () => {
       999_999,
     );
 
-    const atomicBatchRes = await backend.app.inject({
+    const batchRes = await backend.app.inject({
       method: "POST",
       url: `/api/v2/agent/assignments/${env.assignmentId}/hints`,
       headers: {
@@ -1018,7 +1021,7 @@ describe("Agent-API 2.0 (/api/v2/agent/*) & Security Invariants", () => {
           {
             submissionId: validSubId,
             targetRef: { kind: "workspace_root" },
-            body: "First valid hint should NOT commit if second fails",
+            body: "Stored although the second one fails",
           },
           {
             submissionId: missingSubId,
@@ -1028,13 +1031,19 @@ describe("Agent-API 2.0 (/api/v2/agent/*) & Security Invariants", () => {
         ],
       },
     });
-    expect(atomicBatchRes.statusCode).toBe(404);
+    expect(batchRes.statusCode).toBe(201);
+    expect(batchRes.json()).toMatchObject({
+      results: [
+        { index: 0, submissionId: validSubId, status: "created" },
+        { index: 1, submissionId: missingSubId, status: "rejected", code: "not_found" },
+      ],
+    });
     const issueCount = backend.dbManager.read((db) =>
       db
         .prepare("SELECT COUNT(*) AS cnt FROM workspace_issues WHERE workspace_id = ?")
         .get(student.workspaceId),
     ) as { cnt: number };
-    expect(issueCount.cnt).toBe(0);
+    expect(issueCount.cnt).toBe(1);
 
     // 5. Demoted owner (school_role = 'student') immediately invalidates key (401).
     backend.dbManager.writeTx((db) => {
@@ -1054,7 +1063,7 @@ describe("Agent-API 2.0 (/api/v2/agent/*) & Security Invariants", () => {
   });
 });
 
-describe("Agent-API privacy", () => {
+describe("Agent-API privacy, hints and plenum drafts", () => {
   let backend: BackendApp;
   let dir: string;
   let env: ReturnType<typeof seedTeacherAndCourse>;
@@ -1135,8 +1144,51 @@ describe("Agent-API privacy", () => {
 
   const listSubmissions = async () => (await ask("GET", "submissions")).json() as SubmissionsBody;
 
-  const hintFor = (submissionId: string, targetRef: Record<string, unknown>) =>
-    ask("POST", "hints", { hints: [{ submissionId, targetRef, body: "Tipp" }] });
+  const hintFor = (
+    submissionId: string,
+    targetRef: Record<string, unknown>,
+    baseSha256?: string,
+  ) =>
+    ask("POST", "hints", {
+      hints: [{ submissionId, targetRef, body: "Tipp", ...(baseSha256 && { baseSha256 }) }],
+    });
+
+  const lines = (filePath: string, startLine: number, endLine = startLine) => ({
+    kind: "text_range",
+    filePath,
+    startLine,
+    startCol: 1,
+    endLine,
+    endCol: 1,
+  });
+
+  const postHints = async (...hints: unknown[]) => {
+    const res = await ask("POST", "hints", { hints });
+    return {
+      status: res.statusCode,
+      results: (res.json() as { results: Array<Record<string, unknown>> }).results,
+    };
+  };
+
+  interface IssueRow {
+    readonly id: number;
+    readonly body: string;
+    readonly visibility: string;
+    readonly target_ref_json: string;
+  }
+  const issues = () =>
+    backend.dbManager.read((db) =>
+      db.prepare("SELECT * FROM workspace_issues ORDER BY id").all(),
+    ) as unknown as IssueRow[];
+
+  /** What the learner does between two requests of the agent. */
+  const editFile = (fileId: number, code: string) =>
+    run(
+      "UPDATE workspace_files SET content_text = ?, content_sha256 = ? WHERE id = ?",
+      code,
+      sha256Hex(code),
+      fileId,
+    );
 
   it("replaces names in contents and file names and marks both as untrusted", async () => {
     const res = await ask("GET", "submissions");
@@ -1176,14 +1228,11 @@ describe("Agent-API privacy", () => {
     expect(res.statusCode).toBe(200);
     const { submissions } = res.json() as SubmissionsBody;
     expect(submissions).toHaveLength(2);
-    const hint = await hintFor(submissions[1]!.submissionId, {
-      kind: "text_range",
-      filePath: "liste.html",
-      startLine: 1,
-      startCol: 1,
-      endLine: 1,
-      endCol: 9,
-    });
+    const hint = await hintFor(
+      submissions[1]!.submissionId,
+      lines("liste.html", 1),
+      submissions[1]!.files[0]!.sha256,
+    );
     expect(hint.statusCode).toBe(201);
   });
 
@@ -1192,14 +1241,11 @@ describe("Agent-API privacy", () => {
     const file = submission.files[0]!;
     const line = file.content.untrusted.split("\n")[2]!;
     const startCol = line.indexOf("Math.max") + 1;
-    const res = await hintFor(submission.submissionId, {
-      kind: "text_range",
-      filePath: file.path.untrusted,
-      startLine: 3,
-      startCol,
-      endLine: 3,
-      endCol: startCol + 8,
-    });
+    const res = await hintFor(
+      submission.submissionId,
+      { ...lines(file.path.untrusted, 3), startCol, endCol: startCol + 8 },
+      file.sha256,
+    );
     expect(res.statusCode).toBe(201);
 
     const issue = backend.dbManager.read((db) =>
@@ -1238,8 +1284,9 @@ describe("Agent-API privacy", () => {
     expect(after.submissions.map((submission) => submission.submissionId)).toEqual([benId]);
 
     const hint = await hintFor(annaId!, { kind: "workspace_root" });
-    expect(hint.statusCode).toBe(403);
+    expect(hint.statusCode).toBe(422);
     expect(hint.json()).toMatchObject({ code: "ai_opt_out_enforced" });
+    expect(issues()).toHaveLength(0);
     expect((await hintFor(benId!, { kind: "workspace_root" })).statusCode).toBe(201);
 
     const draft = (selectedSubmissionIds: readonly string[]) =>
@@ -1308,5 +1355,401 @@ describe("Agent-API privacy", () => {
     expect(await statusFor("exam", "visible", past)).toBe(200);
     expect(await statusFor("exam", "archived", null)).toBe(200);
     expect(await statusFor("practice", "visible", future)).toBe(200);
+  });
+
+  it("answers a repeated batch with the hints that are already there", async () => {
+    const [first, second] = (await listSubmissions()).submissions;
+    const file = second!.files[0]!;
+    const batch = [
+      { submissionId: first!.submissionId, targetRef: { kind: "workspace_root" }, body: "Gut" },
+      {
+        submissionId: second!.submissionId,
+        targetRef: lines(file.path.untrusted, 1),
+        baseSha256: file.sha256,
+        idempotencyKey: "lauf-1:2",
+        body: "Hier fehlt etwas",
+      },
+    ];
+    const before = await postHints(...batch);
+    expect(before.status).toBe(201);
+    expect(before.results.map((result) => result["status"])).toEqual(["created", "created"]);
+
+    // The reply got lost and the learner went on working before the agent tries again.
+    editFile(ben.fileId, "");
+    const after = await postHints(...batch, batch[0]);
+    expect(after.status).toBe(200);
+    expect(after.results.map((result) => result["status"])).toEqual(Array(3).fill("duplicate"));
+    expect(after.results.map((result) => result["issueId"])).toEqual(
+      [0, 1, 0].map((index) => before.results[index]!["issueId"]),
+    );
+    expect(issues()).toHaveLength(2);
+  });
+
+  it("replaces an own draft with the same key, but nothing a teacher has handled", async () => {
+    const { submissionId } = (await listSubmissions()).submissions[1]!;
+    const send = async (body: string) =>
+      (
+        await postHints({
+          submissionId,
+          targetRef: { kind: "workspace_root" },
+          idempotencyKey: "k",
+          body,
+        })
+      ).results[0]!;
+
+    const { issueId } = await send("alt");
+    expect(await send("neu")).toMatchObject({ status: "replaced", issueId, number: 1 });
+    expect(issues()).toMatchObject([{ body: "neu" }]);
+
+    for (const change of [
+      "visibility = 'student_visible'",
+      "status = 'resolved'",
+      "updated_at = '2099-01-01T00:00:00.000Z'",
+    ]) {
+      run(
+        "UPDATE workspace_issues SET visibility = 'draft', status = 'open', updated_at = created_at",
+      );
+      run(`UPDATE workspace_issues SET ${change}`);
+      expect(await send("noch neuer")).toMatchObject({
+        status: "rejected",
+        code: "already_handled",
+      });
+      expect(await send("neu")).toMatchObject({ status: "duplicate", issueId });
+    }
+    expect(issues()).toMatchObject([{ body: "neu" }]);
+  });
+
+  it("does not let two hints of one request overwrite each other", async () => {
+    const { submissionId } = (await listSubmissions()).submissions[1]!;
+    const hint = { submissionId, targetRef: { kind: "workspace_root" }, idempotencyKey: "1" };
+    for (const status of ["created", "duplicate", "duplicate"]) {
+      const { results } = await postHints({ ...hint, body: "eins" }, { ...hint, body: "zwei" });
+      expect(results).toMatchObject([
+        { status },
+        { status: "rejected", code: "idempotency_key_reused" },
+      ]);
+      expect(issues()).toMatchObject([{ body: "eins" }]);
+    }
+  });
+
+  it("rejects hints for outdated files, unknown files and missing lines one by one", async () => {
+    const submission = (await listSubmissions()).submissions[0]!;
+    const { submissionId } = submission;
+    const file = submission.files[0]!;
+    const hint = (targetRef: Record<string, unknown>, baseSha256?: string) => ({
+      submissionId,
+      targetRef,
+      body: "Tipp",
+      ...(baseSha256 && { baseSha256 }),
+    });
+    const path = file.path.untrusted;
+    const current = file.sha256;
+    const { status, results } = await postHints(
+      hint(lines(path, 4), current),
+      hint(lines(path, 5), current),
+      hint(lines(path, 3, 2), current),
+      hint(lines("GibtsNicht.java", 1), current),
+      hint(lines("Anna_A_Loesung.java", 1), current),
+      hint(lines(path, 1)),
+      hint(lines(path, 1), "0".repeat(64)),
+      // The hash of the stored file would confirm a guessed name.
+      hint(lines(path, 1), sha256Hex(ANNA_CODE)),
+      hint({ kind: "sql_task", filePath: "GibtsNicht.sql" }, current),
+      hint({ kind: "workspace_root" }, current),
+    );
+    expect(status).toBe(201);
+    expect(results.map((result) => result["code"] ?? result["status"])).toEqual([
+      "created",
+      "line_out_of_range",
+      "line_out_of_range",
+      "unknown_file",
+      "unknown_file",
+      "invalid_hint",
+      "stale",
+      "stale",
+      "unknown_file",
+      "invalid_hint",
+    ]);
+    expect(issues()).toHaveLength(1);
+
+    editFile(anna.fileId, "// neu");
+    const late = await hintFor(submissionId, lines(path, 2), current);
+    expect(late.statusCode).toBe(422);
+    expect(late.json()).toMatchObject({ code: "stale", results: [{ code: "stale" }] });
+  });
+
+  it("keeps the columns of a hint inside its line", async () => {
+    const submission = (await listSubmissions()).submissions[1]!;
+    const { path, sha256 } = submission.files[0]!;
+    await hintFor(
+      submission.submissionId,
+      { ...lines(path.untrusted, 1), endCol: 5000 },
+      sha256,
+    );
+    expect(JSON.parse(issues()[0]!.target_ref_json)).toMatchObject({
+      startCol: 1,
+      endCol: "class Main { } // Ben".length + 1,
+    });
+  });
+
+  it("does not store a range that ends before it starts", async () => {
+    const submission = (await listSubmissions()).submissions[0]!;
+    const { path, sha256 } = submission.files[0]!;
+    const { results } = await postHints(
+      ...[lines(path.untrusted, 3), lines(path.untrusted, 2, 3)].map((targetRef) => ({
+        submissionId: submission.submissionId,
+        targetRef: { ...targetRef, startCol: 9, endCol: 2 },
+        baseSha256: sha256,
+        body: "Tipp",
+      })),
+    );
+    expect(results).toMatchObject([{ status: "created" }, { status: "created" }]);
+    expect(issues().map((issue) => JSON.parse(issue.target_ref_json) as unknown)).toMatchObject([
+      { startLine: 3, startCol: 9, endLine: 3, endCol: 9 },
+      { startLine: 2, startCol: 9, endLine: 3, endCol: 2 },
+    ]);
+  });
+
+  it("anchors a hint again when it is confirmed for a newer state", async () => {
+    const send = async () => {
+      const { submissionId, files } = (await listSubmissions()).submissions[1]!;
+      return (await hintFor(submissionId, lines("Main.java", 1), files[0]!.sha256)).json() as {
+        results: unknown[];
+      };
+    };
+    const own = async () =>
+      ((await ask("GET", "hints")).json() as { hints: Array<{ stale: boolean }> }).hints;
+    await send();
+    expect(await own()).toMatchObject([{ stale: false }]);
+    editFile(ben.fileId, "class Main { int x; }");
+    expect(await own()).toMatchObject([{ stale: true }]);
+    expect((await send()).results).toMatchObject([{ status: "replaced" }]);
+    expect(await own()).toMatchObject([{ stale: false }]);
+  });
+
+  it("anchors a hint again although the request also has it for the older state", async () => {
+    const hint = async () => {
+      const { submissionId, files } = (await listSubmissions()).submissions[1]!;
+      const targetRef = lines("Main.java", 1);
+      return { submissionId, targetRef, baseSha256: files[0]!.sha256, body: "Tipp" };
+    };
+    const old = await hint();
+    await postHints(old);
+    editFile(ben.fileId, "class Main { int x; }");
+    const current = await hint();
+    for (const status of ["replaced", "duplicate"]) {
+      expect((await postHints(old, current)).results).toMatchObject([
+        { status: "duplicate" },
+        { status },
+      ]);
+    }
+  });
+
+  it("links a draft to its file again after the file was deleted and restored", async () => {
+    const { submissionId, files } = (await listSubmissions()).submissions[1]!;
+    const send = async () =>
+      (
+        await postHints({
+          submissionId,
+          targetRef: lines("Main.java", 1),
+          baseSha256: files[0]!.sha256,
+          body: "Tipp",
+        })
+      ).results;
+    const own = async () =>
+      ((await ask("GET", "hints")).json() as { hints: Array<{ stale: boolean }> }).hints;
+    // Deleting a file clears the link.
+    const unlink = () => run("UPDATE workspace_issues SET file_id = NULL");
+    await send();
+    unlink();
+    expect(await own()).toMatchObject([{ stale: true }]);
+    expect(await send()).toMatchObject([{ status: "replaced" }]);
+    expect(await own()).toMatchObject([{ stale: false }]);
+
+    run("UPDATE workspace_issues SET visibility = 'student_visible'");
+    unlink();
+    expect(await send()).toMatchObject([{ status: "duplicate" }]);
+  });
+
+  it("says that a handled hint is not confirmed for a newer state", async () => {
+    const hint = async () => {
+      const { submissionId, files } = (await listSubmissions()).submissions[1]!;
+      const targetRef = lines("Main.java", 1);
+      return { submissionId, targetRef, baseSha256: files[0]!.sha256, body: "Tipp" };
+    };
+    const old = await hint();
+    await postHints(old);
+    const code = "class Main { int x; }";
+    for (const change of ["visibility = 'student_visible'", "status = 'resolved'"]) {
+      editFile(ben.fileId, "class Main { } // Ben");
+      run("UPDATE workspace_issues SET visibility = 'draft', status = 'open'");
+      run(`UPDATE workspace_issues SET ${change}`);
+      expect((await postHints(old)).results).toMatchObject([{ status: "duplicate" }]);
+
+      editFile(ben.fileId, code);
+      const before = issues();
+      const { status, results } = await postHints(await hint());
+      expect(status).toBe(422);
+      expect(results).toMatchObject([{ status: "rejected", code: "already_handled" }]);
+      // Repeating the first request is still only a repetition.
+      expect((await postHints(old)).results).toMatchObject([{ status: "duplicate" }]);
+      expect(issues()).toEqual(before);
+    }
+  });
+
+  it("names malformed entries and unknown fields instead of dropping them", async () => {
+    const { submissionId } = (await listSubmissions()).submissions[1]!;
+    const hint = { submissionId, targetRef: { kind: "workspace_root" }, body: "Tipp" };
+    const { status, results } = await postHints(
+      hint,
+      { ...hint, body: "x".repeat(8001) },
+      { ...hint, baseVersion: 3 },
+      { ...hint, targetRef: { ...lines("Main.java", 0) } },
+      { ...hint, targetRef: { kind: "sql_task", filePath: "a.sql", line: 1 } },
+      { ...hint, targetRef: { kind: "file" } },
+      { ...hint, targetRef: null },
+      { ...hint, submissionId: "sub_erfunden" },
+      null,
+    );
+    expect(status).toBe(201);
+    expect(results.map((result) => result["message"])).toEqual([
+      undefined,
+      "/body must not have more than 8000 characters",
+      "must not have additional properties: baseVersion",
+      "/targetRef/startLine must be >= 1",
+      "/targetRef must not have additional properties: line",
+      "/targetRef/kind is not a known kind",
+      "/targetRef/kind is not a known kind",
+      "Invalid or mismatched submissionId",
+      "must be object",
+    ]);
+    expect(results.map((result) => result["index"])).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+
+    for (const payload of [{ hints: [hint], runId: "1" }, { hints: [] }, {}]) {
+      const res = await ask("POST", "hints", payload);
+      expect(res.statusCode).toBe(400);
+      expect(res.json()).toMatchObject({ code: "validation_error" });
+    }
+    expect((await ask("POST", "hints", { hints: [hint], runId: "1" })).json()).toMatchObject({
+      message: "body must not have additional properties: runId",
+    });
+  });
+
+  it("lists only the hints of the asking key and keeps names out of them", async () => {
+    const [first, second] = (await listSubmissions()).submissions;
+    const root = { targetRef: { kind: "workspace_root" }, body: "Tipp" };
+    await postHints(
+      { ...root, submissionId: first!.submissionId, idempotencyKey: "a", clusterKey: "leerfall" },
+      { ...root, submissionId: second!.submissionId },
+    );
+    // A teacher corrects one of them, another key writes a third.
+    run("UPDATE workspace_issues SET body = 'Anna, prüfe size()' WHERE idempotency_key = 'a'");
+    run(
+      `INSERT INTO workspace_issues (workspace_id, number, target_ref_json, orig_target_ref_json,
+                                     category, body, author_kind, author_name, author_key_id)
+       VALUES (?, 99, '{}', '{}', 'hint', 'fremd', 'agent', 'x', 4711)`,
+      anna.workspaceId,
+    );
+
+    const res = await ask("GET", "hints");
+    expect(res.statusCode).toBe(200);
+    expect(res.body).not.toMatch(/anna|fremd/i);
+    expect(res.json()).toMatchObject({
+      hints: [
+        {
+          submissionId: first!.submissionId,
+          idempotencyKey: "a",
+          clusterKey: "leerfall",
+          visibility: "draft",
+          status: "open",
+          body: "Person 1, prüfe size()",
+          stale: null,
+        },
+        { submissionId: second!.submissionId, body: "Tipp" },
+      ],
+    });
+
+    run("UPDATE users SET ai_feedback_opt_out = 1 WHERE id = ?", anna.userId);
+    expect((await ask("GET", "hints")).json()).toMatchObject({
+      hints: [{ submissionId: second!.submissionId }],
+    });
+  });
+
+  describe("plenum drafts", () => {
+    const save = (extra: Record<string, unknown>) =>
+      ask("POST", "plenum-drafts", {
+        modelLabel: "m",
+        summaryMd: "s",
+        selectedSubmissionIds: [],
+        ...extra,
+      });
+    const briefings = () =>
+      backend.dbManager.read((db) =>
+        db.prepare("SELECT * FROM assignment_briefings ORDER BY id").all(),
+      ) as unknown as Array<{ readonly summary_md: string; readonly briefing_json: string }>;
+
+    it("counts the learners of a mistake itself and keeps the link to their submissions", async () => {
+      run(
+        `INSERT INTO workspaces (owner_id, course_id, assignment_id, kind, name)
+         VALUES (?, ?, ?, 'java', 'Zweiter Versuch')`,
+        ben.userId,
+        env.courseId,
+        env.assignmentId,
+      );
+      const ids = (await listSubmissions()).submissions.map((submission) => submission.submissionId);
+      const res = await save({
+        selectedSubmissionIds: [ids[1]],
+        clusters: [{ label: "Leerfall", clusterKey: "leerfall", submissionIds: [...ids, ids[0]] }],
+      });
+      expect(res.statusCode).toBe(201);
+      const stored = JSON.parse(briefings()[0]!.briefing_json) as {
+        clusters: Array<{ workspaceIds: number[] }>;
+      };
+      expect(stored).toMatchObject({
+        selectedWorkspaceIds: [ben.workspaceId],
+        clusters: [{ label: "Leerfall", clusterKey: "leerfall", count: 2 }],
+      });
+      expect(stored.clusters[0]!.workspaceIds).toHaveLength(3);
+    });
+
+    it("rejects invented numbers and submissions that must not be shown", async () => {
+      const [annaId, benId] = (await listSubmissions()).submissions.map((s) => s.submissionId);
+      const cluster = { label: "erfunden", submissionIds: [annaId, benId] };
+      const invented = await save({ clusters: [{ ...cluster, count: 9999 }] });
+      expect(invented.statusCode).toBe(400);
+      expect(invented.json()).toMatchObject({
+        message: "body/clusters/0 must not have additional properties: count",
+      });
+      expect((await save({ clusters: [{ label: "leer", submissionIds: [] }] })).statusCode).toBe(400);
+      expect(
+        (await save({ clusters: [{ label: "x", submissionIds: ["sub_erfunden"] }] })).json(),
+      ).toMatchObject({ code: "invalid_submission_id", submissionId: "sub_erfunden" });
+
+      run("UPDATE workspaces SET showcase_opt_out = 1 WHERE id = ?", ben.workspaceId);
+      const hidden = await save({ clusters: [cluster] });
+      expect(hidden.statusCode).toBe(403);
+      expect(hidden.json()).toMatchObject({ code: "opt_out_enforced", submissionId: benId });
+      expect(briefings()).toHaveLength(0);
+    });
+
+    it("does not store a repeated draft twice and replaces it only while it is a draft", async () => {
+      const first = await save({});
+      const again = await save({});
+      expect([first.statusCode, again.statusCode]).toEqual([201, 200]);
+      const { briefingId } = first.json() as { briefingId: string };
+      expect(again.json()).toMatchObject({ briefingId, result: "duplicate" });
+
+      expect((await save({ idempotencyKey: "k" })).statusCode).toBe(201);
+      expect((await save({ idempotencyKey: "k", summaryMd: "neu" })).json()).toMatchObject({
+        result: "replaced",
+      });
+      expect(briefings().map((row) => row.summary_md)).toEqual(["s", "neu"]);
+
+      run("UPDATE assignment_briefings SET status = 'active'");
+      const late = await save({ idempotencyKey: "k", summaryMd: "zu spät" });
+      expect(late.statusCode).toBe(409);
+      expect(late.json()).toMatchObject({ code: "already_handled" });
+      expect(briefings().map((row) => row.summary_md)).toEqual(["s", "neu"]);
+    });
   });
 });
