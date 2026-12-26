@@ -79,13 +79,13 @@ async function findCourseId(session: Session): Promise<string> {
 }
 
 /** Creates an assignment in the demo course and returns the link learners get. */
-async function createTask(page: Page, preset: "exam" | "practice") {
+async function createTask(page: Page, preset: "exam" | "practice", moduleKind = "python") {
   const teacher = await logIn(page, TEACHER, "teacher");
   const name = uniqueName(preset);
   await teacher.send("POST", `/courses/${await findCourseId(teacher)}/assignments`, {
     slug: `e2e/${name}`,
     title: name,
-    moduleKind: "python",
+    moduleKind,
     preset,
     instructionsMarkdown: "Gib die Summe aus.",
   });
@@ -468,6 +468,74 @@ test.describe("Assignments in exam mode (#212)", () => {
     await expect(page).toHaveURL(/\/app\/frei\/python$/);
     await page.goForward();
     await expect(homeView(page)).toBeVisible();
+  });
+
+  test("taking a file from the history does not replace text that is not saved", async ({
+    page,
+  }) => {
+    const task = await createTask(page, "practice");
+    await openAndLogIn(page, task.url);
+    await expect(editor(page)).toBeVisible();
+    const learner = await logIn(page, "demo-student", "student");
+    const workspaces = await learner.get<{ id: string; title: string }[]>("/workspaces");
+    const { id } = workspaces.find((workspace) => workspace.title === task.title)!;
+    await learner.send("POST", `/workspaces/${id}/snapshots`, { label: "Stand 1" });
+
+    await page.route(SAVE_URL, (route) => route.fulfill({ status: 503, json: {} }));
+    await type(page, "# noch offen");
+    await goHome(page);
+    await expect(unsaved(page)).toBeVisible();
+    await page.keyboard.press("ControlOrMeta+k");
+    await page.getByRole("combobox", { name: "Befehl suchen" }).fill("Verlauf");
+    await page.getByRole("option", { name: "Verlauf / Snapshots öffnen" }).click();
+    const history = page.getByRole("dialog");
+    await history.getByRole("button", { name: "Als Kopie übernehmen" }).click();
+    await history.getByRole("button", { name: "Kopie jetzt anlegen" }).click();
+    await expect(page.getByText(/Kopie angelegt/).first()).toBeVisible();
+    await expect(unsaved(page)).toBeVisible();
+
+    await page.unroute(SAVE_URL);
+    await unsaved(page).getByRole("button", { name: "Erneut versuchen" }).click();
+    await expect(homeView(page)).toBeVisible();
+    const { files } = await learner.get<{ files: { path: string; content: string }[] }>(
+      `/workspaces/${id}`,
+    );
+    expect(files).toHaveLength(2);
+    expect(files.find((file) => file.path === "main.py")?.content).toContain("# noch offen");
+  });
+
+  test("the question disappears together with the file that was not saved", async ({ page }) => {
+    const task = await createTask(page, "practice", "java");
+    await page.setViewportSize(VIEWPORTS.desktop);
+    await openAndLogIn(page, task.url);
+    await expect(editor(page)).toBeVisible();
+    const learner = await logIn(page, "demo-student", "student");
+    const workspaces = await learner.get<{ id: string; title: string }[]>("/workspaces");
+    const { id } = workspaces.find((workspace) => workspace.title === task.title)!;
+    await learner.send("POST", `/workspaces/${id}/files`, {
+      path: "Hilfe.java",
+      content: "class Hilfe {}",
+      mimeType: "text/x-java-source",
+    });
+    await openAndLogIn(page, task.url);
+    await page.getByRole("tab", { name: /Hilfe\.java/ }).click();
+    await expect(editor(page)).toContainText("class Hilfe");
+
+    await page.route(SAVE_URL, (route) =>
+      route.request().method() === "PUT"
+        ? route.fulfill({ status: 503, json: {} })
+        : route.fallback(),
+    );
+    await type(page, "// nicht gespeichert");
+    await goHome(page);
+    await expect(unsaved(page)).toBeVisible();
+    await page.getByRole("button", { name: "Hilfe.java löschen" }).click();
+    await page
+      .getByRole("region", { name: "Datei löschen bestätigen" })
+      .getByRole("button", { name: "Bestätigen" })
+      .click();
+    await expect(page.getByRole("tab", { name: /Hilfe\.java/ })).toHaveCount(0);
+    await expect(unsaved(page)).toHaveCount(0);
   });
 
   test("logging out saves the last changes first", async ({ page }) => {

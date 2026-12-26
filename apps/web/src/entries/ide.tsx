@@ -1843,6 +1843,17 @@ function IdeApp() {
     };
   }, [navigateToRoute]);
 
+  // Restoring, deleting or refetching files can settle what the question was about. No dependencies:
+  // the engine is no state, but each of these changes renders again.
+  useEffect(() => {
+    if (
+      blockedLeave !== null &&
+      !saveEngine.hasPendingOrFailedChanges(blockedLeave.workspaceId)
+    ) {
+      setBlockedLeave(null);
+    }
+  });
+
   const closeActiveWorkspace = useCallback(() => {
     const workspaceId = activeWorkspaceIdRef.current;
     if (workspaceId === null) {
@@ -3127,6 +3138,24 @@ function IdeApp() {
     [activeFilePath, activeWorkspace, guestJavaFiles, moduleKind, saveEngine, saveFreeDraft, workspaceFiles],
   );
 
+  /** Shows a file the server has just created and leaves the others with their unsaved text alone. */
+  const addWorkspaceFile = useCallback(
+    (workspaceId: string, file: WorkspaceFile, priority: "exam_code" | "practice_code") => {
+      saveEngine.registerFile({
+        workspaceId,
+        fileId: file.id,
+        content: file.content,
+        version: file.version,
+        priority,
+      });
+      setWorkspaceFiles((prev) => [...prev, file]);
+      setActiveFileId(file.id);
+      setActiveFilePath(file.path);
+      setSource(file.content);
+    },
+    [saveEngine],
+  );
+
   const handleCreateJavaFile = useCallback(
     async (newPath: string) => {
       const initialContent = createDefaultJavaClassContent(newPath);
@@ -3164,17 +3193,7 @@ function IdeApp() {
           return;
         }
         const created = data.file;
-        saveEngine.registerFile({
-          workspaceId: targetWsId,
-          fileId: created.id,
-          content: created.content,
-          version: created.version,
-          priority: targetFrozen ? "exam_code" : "practice_code",
-        });
-        setWorkspaceFiles((prev) => [...prev, created]);
-        setActiveFileId(created.id);
-        setActiveFilePath(created.path);
-        setSource(created.content);
+        addWorkspaceFile(targetWsId, created, targetFrozen ? "exam_code" : "practice_code");
         setConsoleOutput(`Datei „${created.path}“ angelegt.`);
         return;
       }
@@ -3193,7 +3212,7 @@ function IdeApp() {
       setSource(initialContent);
       saveFreeDraft("java", initialContent, nextFiles, newPath);
     },
-    [activeWorkspace, apiFetch, saveEngine, saveFreeDraft],
+    [activeWorkspace, addWorkspaceFile, apiFetch, saveEngine, saveFreeDraft],
   );
 
   const handleRenameJavaFile = useCallback(
@@ -3602,7 +3621,17 @@ function IdeApp() {
           mode === "copy"
             ? `Datei als Kopie „${nextFocusPath}“ übernommen (Sicherung: ${data.safetySnapshotId.slice(0, 7)}).`
             : `Datei „${nextFocusPath}“ aus Stand ${data.restoredSnapshotId.slice(0, 7)} wiederhergestellt (Sicherung: ${data.safetySnapshotId.slice(0, 7)}).`;
-        applyLoadedWorkspace(data.workspace, actionMsg, nextFocusPath);
+        const copy =
+          mode === "copy"
+            ? data.workspace.files.find((f) => f.path === nextFocusPath)
+            : undefined;
+        if (copy !== undefined) {
+          resetHistoryState();
+          addWorkspaceFile(targetWsId, copy, "practice_code");
+          setConsoleOutput(actionMsg);
+        } else {
+          applyLoadedWorkspace(data.workspace, actionMsg, nextFocusPath);
+        }
         setSnapshotStatus(
           mode === "copy"
             ? `Kopie angelegt (${nextFocusPath})`
@@ -3616,10 +3645,12 @@ function IdeApp() {
     },
     [
       activeWorkspace,
+      addWorkspaceFile,
       apiFetch,
       applyLoadedWorkspace,
       historyRestoring,
       historySummaries,
+      resetHistoryState,
       saveEngine,
     ],
   );
