@@ -24,6 +24,7 @@ export {
 export {
   compileToBytecode,
   type CompiledJavaArtifact,
+  JUNIT_RUNNER_CLASS_NAME,
 } from "./compiler.js";
 
 export {
