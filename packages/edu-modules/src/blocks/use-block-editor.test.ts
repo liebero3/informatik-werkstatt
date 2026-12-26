@@ -16,6 +16,8 @@ const go = (id: string): BlockNode => ({
   kind: "turtle_forward",
   steps: { kind: "number", value: 1 },
 });
+const steps = (id: string, value: number): BlockNode =>
+  ({ ...go(id), steps: { kind: "number", value } }) as BlockNode;
 const loop = (id: string, body: readonly BlockNode[]): BlockNode => ({
   id,
   kind: "repeat",
@@ -80,6 +82,9 @@ function open(source: string) {
     },
     get drag() {
       return now.drag.drag;
+    },
+    get source() {
+      return props.source;
     },
     startDrag: (blockId: string, event: PointerEvent) => now.drag.startDrag(blockId, event),
     /** Runs one user action, then everything that waits for the next frame. */
@@ -198,11 +203,84 @@ describe("a change that arrives late", () => {
     await view.outside(change);
     const before = view.editor.doc;
     await view.do(() => {
-      replaceBlock({ ...go("a"), kind: "turtle_backward" } as BlockNode);
+      replaceBlock({ ...go("a"), kind: "turtle_backward" } as BlockNode, true);
       applyAction("duplicate", "b");
     });
     expect(view.editor.doc).toEqual(before);
     expect(view.editor.canUndo).toBe(false);
+  });
+
+  it("does not bring back what an outdated undo knows", async () => {
+    const view = await openWith(go("a"));
+    await view.do((editor) => editor.replaceBlock(steps("a", 5), true));
+    const { travelHistory } = view.editor;
+    await view.do((editor) => editor.replaceBlock(steps("a", 7), true));
+    await view.do(() => travelHistory("undo", false));
+    expect(view.source).toBe(programOf(steps("a", 7)));
+  });
+
+  it("does not reach the next file after the editor was closed", async () => {
+    const view = await openWith(go("a"));
+    const { replaceBlock } = view.editor;
+    const before = view.source;
+    await view.close();
+    replaceBlock(steps("a", 9), true);
+    expect(view.source).toBe(before);
+  });
+
+  it("is refused if the same moment already brought a change", async () => {
+    const view = await openWith(go("a"));
+    await view.do((editor) => {
+      editor.replaceBlock(steps("a", 5), true);
+      editor.replaceBlock(steps("a", 9), true);
+    });
+    expect(view.source).toBe(programOf(steps("a", 5)));
+  });
+});
+
+describe("typed text and open boxes", () => {
+  it("survive every edit made here", async () => {
+    const view = await openWith(go("a"), go("b"));
+    const { revision } = view.editor;
+    await view.do((editor) => editor.replaceBlock(steps("a", 5), true));
+    await view.do((editor) => editor.replaceBlock(steps("a", 50), true));
+    await view.do((editor) => editor.applyAction("duplicate", "b"));
+    await view.outside({}); // rendered again without a change
+    expect(view.editor.revision).toBe(revision);
+  });
+
+  it("end with every other change: undo, redo, somebody else, a template", async () => {
+    const view = await openWith(go("a"), go("b"));
+    await view.do((editor) => editor.replaceBlock(steps("a", 5), true));
+    const own = view.source;
+    const changes = [
+      () => view.do((editor) => editor.travelHistory("undo", false)),
+      () => view.do((editor) => editor.travelHistory("redo", false)),
+      () => view.outside({ source: programOf(go("b")) }),
+      () => view.outside({ source: own }), // also back to what was written here
+      () =>
+        view.do((editor) =>
+          editor.replaceProgram({ labelDe: "x", document: { ...editor.doc, meta: {} } }),
+        ),
+    ];
+    for (const [index, change] of changes.entries()) {
+      const { revision } = view.editor;
+      await change();
+      expect(view.editor.revision, String(index)).toBe(revision + 1);
+    }
+  });
+
+  it("make one step per value until it is left", async () => {
+    const view = await openWith(go("a"));
+    const type = (value: number) => view.do((editor) => editor.replaceBlock(steps("a", value), true));
+    await type(5);
+    await type(50);
+    await view.do((editor) => editor.endTyping());
+    await type(7);
+    await view.do((editor) => editor.travelHistory("undo", false));
+    expect(view.source).toBe(programOf(steps("a", 50)));
+    await view.do((editor) => editor.travelHistory("undo", false));
+    expect(view.source).toBe(programOf(go("a")));
   });
 });
 

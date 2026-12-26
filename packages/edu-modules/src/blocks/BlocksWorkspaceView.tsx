@@ -256,7 +256,6 @@ export function BlocksWorkspaceView({
       class="oide-workspace-pane oide-blk-editor"
       data-standalone={!isSplitSlot}
       data-dragging={drag !== null}
-      onFocusOut={editor.handleFocusOut}
     >
       <div role="toolbar" aria-label="Blöcke-Steuerung" class="oide-toolbar oide-toolbar--bar">
         <button
@@ -376,7 +375,8 @@ export function BlocksWorkspaceView({
               onSelectInsertionPoint={editor.selectInsertionPoint}
               onMarkVisibilityChange={setMarkVisibility}
               onUpdateBlock={editor.replaceBlock}
-              onSlotClosed={editor.endTyping}
+              onValueLeft={editor.endTyping}
+              revision={editor.revision}
               {...(canEdit
                 ? {
                     onBlockKeyDown: editor.handleBlockKeyDown,

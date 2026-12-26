@@ -43,9 +43,11 @@ export interface BlockTreeViewProps {
   readonly onSelectInsertionPoint?: (point: InsertionPoint) => void;
   /** Reports where the open mark is, so the editor can point to it when it is out of sight. */
   readonly onMarkVisibilityChange?: (visibility: MarkVisibility) => void;
-  readonly onUpdateBlock?: (block: BlockNode) => void;
-  /** The box of a value was closed. */
-  readonly onSlotClosed?: () => void;
+  /** Changes in a row to one value count as one step, until `onValueLeft`. */
+  readonly onUpdateBlock?: (block: BlockNode, isValue: boolean) => void;
+  readonly onValueLeft?: () => void;
+  /** Goes up whenever the program changes other than by an edit: drops what is typed or open. */
+  readonly revision?: number;
   readonly onBlockKeyDown?: (blockId: string, event: KeyboardEvent) => void;
   readonly onInsertionKeyDown?: (point: InsertionPoint, event: KeyboardEvent) => void;
   /** Turns the pictograms into grips. The drag itself belongs to the caller. */
@@ -87,8 +89,9 @@ function PartView({
           slot={part}
           mode={tree.doc.mode}
           readOnly={readOnly}
-          onChange={(expr) => onUpdateBlock?.(part.apply(expr))}
-          onClosed={tree.onSlotClosed}
+          revision={tree.revision ?? 0}
+          onChange={(expr) => onUpdateBlock?.(part.apply(expr), true)}
+          onLeft={tree.onValueLeft}
         />
       );
     case "choice": {
@@ -107,7 +110,7 @@ function PartView({
               class="oide-blk-field"
               aria-label={part.labelDe}
               value={part.value}
-              onChange={(e) => onUpdateBlock(part.apply(e.currentTarget.value))}
+              onChange={(e) => onUpdateBlock(part.apply(e.currentTarget.value), false)}
             >
               {part.options.map((option) => (
                 <option key={option.value} value={option.value}>
@@ -175,8 +178,7 @@ function BlockRow({
         <span class="oide-blk-name">{name}</span>
       )}
       {rest.map((part, index) => (
-        // If the block turns into another kind, an open box and typed text do not carry over.
-        <PartView key={`${block.kind} ${index}`} part={part} tree={tree} />
+        <PartView key={index} part={part} tree={tree} />
       ))}
       {isPaused ? <span class="oide-blk-badge">Pausiert</span> : null}
     </div>

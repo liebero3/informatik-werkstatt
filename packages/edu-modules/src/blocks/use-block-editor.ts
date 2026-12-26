@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { BlockNode, BlockProgramDocument, BlockProgramMode } from "./ast.js";
 import type { BlockAction } from "./BlockActionBar.js";
 import { describeInsertionPointDe, getBlockTextDe } from "./block-registry.js";
@@ -60,7 +60,7 @@ function nameSelector(blockId: string): string {
   return `${rowSelector(blockId)} .oide-blk-name`;
 }
 
-function getHistoryShortcut(event: KeyboardEvent): HistoryDirection | null {
+export function getHistoryShortcut(event: KeyboardEvent): HistoryDirection | null {
   if (event.defaultPrevented || event.altKey || !(event.ctrlKey || event.metaKey)) {
     return null;
   }
@@ -120,9 +120,27 @@ export function useBlockEditor({
   /** Names what was just deleted, as long as nothing else has happened since. */
   const [deletedTextDe, setDeletedTextDe] = useState<string | null>(null);
   const paneRef = useRef<HTMLDivElement | null>(null);
-  /** What the file is now. Handlers of parts that just disappeared may still know older content. */
-  const latestRef = useRef({ source, readOnly });
-  latestRef.current = { source, readOnly };
+  const fileRef = useRef({
+    /** What the file is now. Handlers of parts that just disappeared may know older content. */
+    latest: source,
+    isClosed: readOnly,
+    shown: source,
+    /** What the last edit here has written, until it is shown. */
+    edited: null as string | null,
+    revision: 0,
+  });
+  const file = fileRef.current;
+  if (source !== file.shown) {
+    // Not our own edit: undo, a partner, an older version. Nothing typed belongs to it.
+    if (source !== file.edited) {
+      file.revision += 1;
+    }
+    file.shown = source;
+    file.edited = null;
+  }
+  file.latest = source;
+  file.isClosed = readOnly;
+  const { revision } = file;
   const pendingFocusRef = useRef<string | null>(null);
   /** The keyboard went from the program to the palette and wants to go back after inserting. */
   const returnsToProgramRef = useRef(false);
@@ -214,10 +232,31 @@ export function useBlockEditor({
     clearHints();
   }, [clearHints, onInteract]);
 
+  // Fields report being left while they are removed. By then another file may be open.
+  useLayoutEffect(
+    () => () => {
+      fileRef.current.isClosed = true;
+    },
+    [],
+  );
+
+  const canWrite = useCallback(
+    () => !fileRef.current.isClosed && fileRef.current.latest === source,
+    [source],
+  );
+  /** From here on, nothing that still knows the old content can write any more. */
+  const write = useCallback(
+    (next: string) => {
+      fileRef.current.latest = next;
+      onChange?.(next);
+    },
+    [onChange],
+  );
+
   /** The only way to change the file, apart from undo. Returns false when nothing was saved. */
   const commit = useCallback(
     (nextDoc: BlockProgramDocument, mergeKey: string | null = null): boolean => {
-      if (latestRef.current.readOnly || latestRef.current.source !== source) {
+      if (!canWrite()) {
         return false;
       }
       const result = prepareBlockEdit(opened, nextDoc);
@@ -227,10 +266,11 @@ export function useBlockEditor({
       }
       startInteraction();
       setHistory(recordStep(history, source, result.source, mergeKey));
-      onChange?.(result.source);
+      fileRef.current.edited = result.source;
+      write(result.source);
       return true;
     },
-    [history, onChange, opened, source, startInteraction],
+    [canWrite, history, opened, source, startInteraction, write],
   );
 
   const selectIn = useCallback(
@@ -340,31 +380,20 @@ export function useBlockEditor({
   }, [returnToProgram, selectedBlock]);
 
   const replaceBlock = useCallback(
-    (block: BlockNode) => {
-      // All changes while the focus stays in one field or slot are one step.
-      const isTyping = document.activeElement?.closest(`input, ${SLOT}`) != null;
-      commit(updateBlock(doc, block.id, () => block), isTyping ? block.id : null);
+    (block: BlockNode, isValue: boolean) => {
+      commit(updateBlock(doc, block.id, () => block), isValue ? block.id : null);
     },
     [commit, doc],
   );
 
-  /** Completes the step typed in a field or chosen in the box of a slot. */
+  /** Called when a value is left: completes the step made of everything that was typed there. */
   const endTyping = useCallback(() => setHistory(endStep), []);
-
-  const handleFocusOut = useCallback(
-    (event: FocusEvent) => {
-      const slot = (event.target as Element).closest(SLOT);
-      if (slot?.contains(event.relatedTarget as Node | null) !== true) {
-        endTyping();
-      }
-    },
-    [endTyping],
-  );
 
   const replaceProgram = useCallback(
     (template: BlockTemplate) => {
       setPendingTemplate(null);
       if (commit(template.document)) {
+        fileRef.current.edited = null; // another program, even if its blocks have the same ids
         setSelectedBlockId(null);
         setMark(null);
       }
@@ -497,24 +526,15 @@ export function useBlockEditor({
    */
   const travelHistory = useCallback(
     (direction: HistoryDirection, focusProgram: boolean) => {
-      const next = readOnly ? null : travel(history, source, direction);
+      const next = canWrite() ? travel(history, source, direction) : null;
       if (next === null) {
         return;
       }
-      const pane = paneRef.current;
       const focused = document.activeElement;
-      const slot = focused?.closest(SLOT) ?? null;
-      if (
-        focused instanceof HTMLElement &&
-        (slot !== null || focused.matches("input")) &&
-        pane?.contains(focused) === true
-      ) {
-        focused.blur(); // closes a box, and the field does not go on showing what was typed
-      }
       startInteraction();
       setNotice(null);
       setHistory(next);
-      onChange?.(next.present);
+      write(next.present);
 
       const nextDoc = openBlockProgram(next.present).doc;
       const known = new Set(flattenBlockIds(doc));
@@ -529,13 +549,11 @@ export function useBlockEditor({
       if (focusProgram) {
         const target =
           returned ?? focused?.closest("[data-block-id]")?.getAttribute("data-block-id");
-        requestFocus(
-          target == null || !nextIds.includes(target)
-            ? `${ACTIVE_SEAM} button`
-            : slot !== null && returned === undefined
-              ? `${rowSelector(target)} [data-slot-trigger]`
-              : nameSelector(target),
-        );
+        const isKept = target != null && nextIds.includes(target);
+        // A value keeps the focus by itself.
+        if (!isKept || returned !== undefined || focused?.closest(SLOT) == null) {
+          requestFocus(isKept ? nameSelector(target) : `${ACTIVE_SEAM} button`);
+        }
       }
       const stepsLeft = countSteps(next, next.present, direction);
       setAnnouncement(
@@ -543,24 +561,25 @@ export function useBlockEditor({
       );
     },
     [
+      canWrite,
       doc,
       goTo,
       history,
       mark,
-      onChange,
-      readOnly,
       requestFocus,
       scrollIntoView,
       selectIn,
       selectedBlockId,
       source,
       startInteraction,
+      write,
     ],
   );
 
   // On the document, because the focus is nowhere after some taps and clicks.
+  // Attached before the next key can arrive: an undo must know what the last key has changed.
   const isDialogOpen = pendingTemplate !== null;
-  useEffect(() => {
+  useLayoutEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       const direction = getHistoryShortcut(event);
       const target = event.target as Element;
@@ -701,7 +720,7 @@ export function useBlockEditor({
     dropBlock,
     leavePalette,
     endTyping,
-    handleFocusOut,
+    revision,
     travelHistory,
     canUndo: !readOnly && countSteps(history, source, "undo") > 0,
     canRedo: !readOnly && countSteps(history, source, "redo") > 0,
