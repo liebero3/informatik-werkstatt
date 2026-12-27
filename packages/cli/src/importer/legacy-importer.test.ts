@@ -785,6 +785,16 @@ describe("Deterministic 1-Shot Legacy DB Importer", () => {
       expect(readFileSync(fx.sourcePath).equals(before)).toBe(true);
     });
 
+    it("reports a target that cannot be opened instead of throwing", () => {
+      const fx = setup(SCHEMA, LEON);
+      mkdirSync(fx.targetPath, { recursive: true });
+      for (const dryRun of [true, false]) {
+        const report = fx.run(dryRun);
+        expect(report.ok).toBe(false);
+        expect(report.errorCode).toBe("target_unreadable");
+      }
+    });
+
     it("refuses a second import from a different legacy database", () => {
       const fx = setup(SCHEMA, LEON);
       expect(fx.run().ok).toBe(true);

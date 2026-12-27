@@ -1724,8 +1724,9 @@ export function importLegacyDatabase(
     // Refuse a target with foreign data before anything (even a CAS blob) is written.
     const registeredBlobs = new Map<string, RegisteredBlob>();
     if (existsSync(targetPath)) {
-      const existingTarget = new DatabaseSync(targetPath, { readOnly: true });
+      let existingTarget: DatabaseSync | null = null;
       try {
+        existingTarget = new DatabaseSync(targetPath, { readOnly: true });
         assertTargetAcceptsImport(existingTarget, sourceIdentityRows, sourceCommitPseudonym);
         if (getTableNames(existingTarget).has("blobs")) {
           const rows = existingTarget
@@ -1762,7 +1763,7 @@ export function importLegacyDatabase(
           agentKeysRemapped: 0,
         };
       } finally {
-        existingTarget.close();
+        existingTarget?.close();
       }
     }
 
