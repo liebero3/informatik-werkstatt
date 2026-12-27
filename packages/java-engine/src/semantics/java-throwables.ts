@@ -103,8 +103,12 @@ const FURTHER_CONSTRUCTORS: Readonly<Record<string, string>> = {
   public ExceptionInInitializerError(Throwable thrown) { super(null, thrown); }
   public Throwable getException() { return getCause(); }`,
   UncheckedIOException: `
-  public UncheckedIOException(String message, IOException cause) { super(message, cause); }
-  public UncheckedIOException(IOException cause) { super(cause); }`,
+  public UncheckedIOException(String message, IOException cause) { super(message, $required(cause)); }
+  public UncheckedIOException(IOException cause) { super($required(cause)); }
+  private static IOException $required(IOException cause) {
+    if (cause == null) { throw new NullPointerException(); }
+    return cause;
+  }`,
 };
 
 const CLASSES: ReadonlyMap<string, ThrowableClass> = new Map(

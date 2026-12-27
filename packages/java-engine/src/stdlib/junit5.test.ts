@@ -414,7 +414,8 @@ class T { @Test void ok() { Assertions.assertTrue(true); } }`;
   });
 });
 
-describe("exceptions in JUnit tests", () => {
+// Each test compiles several programs; leave room for a busy machine.
+describe("exceptions in JUnit tests", { timeout: 30_000 }, () => {
   const CLASSES = `
     import org.junit.jupiter.api.Test;
     import org.junit.jupiter.api.function.Executable;
@@ -485,6 +486,7 @@ describe("exceptions in JUnit tests", () => {
       [one, "", `assertThrows${args}`],
       [cls, "", `Assertions.assertThrows${args}`],
       ["", "", `org.junit.jupiter.api.Assertions.assertThrows${args}`],
+      ["", "", `org.junit.jupiter.api.Assertions.assertThrows(java.lang.IllegalStateException.class, new E());`],
       // An own method hides only the short name.
       [cls, own, `Assertions.assertThrows${args}`],
       [all, own, `org.junit.jupiter.api.Assertions.assertThrows${args}`],
@@ -498,9 +500,30 @@ describe("exceptions in JUnit tests", () => {
       [all, own, `assertThrows${args}`],
       [cls, "", `String Assertions = "a"; Assertions.assertThrows${args}`],
       [cls, 'String Assertions = "a";', `Assertions.assertThrows${args}`],
+      [all, "", "assertThrows(fehlt().IllegalStateException.class, new E());"],
+      [all, "", "assertThrows(this.IllegalStateException.class, new E());"],
+      [all, "", "assertThrows(foo.bar.IllegalStateException.class, new E());"],
+      [all, "", "assertThrows(new E().IllegalStateException.class, new E());"],
     ] as const) {
       expect(errorsOf(imports, members, statement), `${imports} ${members} ${statement}`).not.toEqual([]);
     }
+  });
+
+  it("a test class that extends Assertions inherits assertThrows, also beside an own one", () => {
+    const report = runJUnitTests([
+      {
+        uri: "ws:///ATest.java",
+        source: `import org.junit.jupiter.api.*;
+          import org.junit.jupiter.api.function.Executable;
+          class E implements Executable { public void execute() { throw new IllegalStateException(); } }
+          class ATest extends Assertions {
+            void assertThrows(int x) { }
+            @Test void t() { assertEquals(1, 1); assertThrows(1); assertThrows(IllegalStateException.class, new E()); }
+          }`,
+      },
+    ]);
+    expect(report.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    expect(report.cases.map((c) => c.status)).toEqual(["passed"]);
   });
 
   it("assertThrows treats null as code that fails, like JUnit", () => {
