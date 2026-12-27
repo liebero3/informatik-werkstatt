@@ -1646,6 +1646,9 @@ describe("Agent-API privacy, hints and plenum drafts", () => {
       run("UPDATE workspace_issues SET visibility = 'draft', status = 'open'");
       run(`UPDATE workspace_issues SET ${change}`);
       expect((await postHints(old)).results).toMatchObject([{ status: "duplicate" }]);
+      // Agents see the same placeholder and the same hash as before.
+      editFile(ben.fileId, "class Main { } // ben");
+      expect((await postHints(old)).results).toMatchObject([{ status: "duplicate" }]);
 
       editFile(ben.fileId, code);
       const before = issues();

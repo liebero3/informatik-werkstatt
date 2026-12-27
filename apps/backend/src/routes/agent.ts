@@ -548,13 +548,14 @@ function createHintWriter(
     // does not matter if the request names the same state again. Only a hint confirmed for a newer
     // state is stored again, and a draft whose file was deleted and restored.
     const isSameContent = existing?.request_sha256 === requestSha256;
+    const namesSameState = existing?.read_sha256 === (hint.baseSha256 ?? null);
     if (
       existing !== undefined &&
       isSameContent &&
       (anchor.ok
-        ? existing.base_sha256 === anchor.storedSha256 &&
-          (existing.file_id === anchor.fileId || existing.is_untouched === 0)
-        : existing.read_sha256 === hint.baseSha256)
+        ? (existing.base_sha256 === anchor.storedSha256 && existing.file_id === anchor.fileId) ||
+          (existing.is_untouched === 0 && namesSameState)
+        : namesSameState)
     ) {
       // Otherwise a second hint with this key would replace the one reported as present.
       written.add(existing.id);
