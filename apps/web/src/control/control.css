@@ -1225,6 +1225,23 @@
     background: var(--oide-surface-raised);
   }
 
+  .oide-ctrl-editor-mode {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 12px;
+  }
+
+  .oide-ctrl-editor-mode > select {
+    flex: 0 1 220px;
+    min-height: var(--oide-touch-min, 44px);
+  }
+
+  .oide-ctrl-editor-mode > span {
+    flex: 1 1 260px;
+    min-width: 0;
+  }
+
   .oide-ctrl-editor-code {
     font-family: var(--oide-font-mono);
     tab-size: 4;

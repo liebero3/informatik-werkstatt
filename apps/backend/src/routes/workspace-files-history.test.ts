@@ -279,7 +279,22 @@ describe("Multi-File Workspace CRUD & Snapshot History/Restore", () => {
     expect(deleteLocked.statusCode).toBe(400);
     expect(deleteLocked.json().code).toBe("file_locked");
 
-    // 8. Delete unlocked second file -> 200.
+    // 8. The last unlocked file stays (400); with another one, deleting works (200).
+    const lastOwn = await backend.app.inject({
+      method: "DELETE",
+      url: `/api/v2/workspaces/${ws.id}/files/${createdBody.file.id}`,
+      headers,
+    });
+    expect(lastOwn.statusCode).toBe(400);
+    expect(lastOwn.json().code).toBe("cannot_delete_last_file");
+    const secondOwn = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/workspaces/${ws.id}/files`,
+      headers,
+      payload: { path: "F2.java", content: "class F2 {}" },
+    });
+    expect(secondOwn.statusCode).toBe(201);
+
     const deleteRes = await backend.app.inject({
       method: "DELETE",
       url: `/api/v2/workspaces/${ws.id}/files/${createdBody.file.id}`,
@@ -287,10 +302,10 @@ describe("Multi-File Workspace CRUD & Snapshot History/Restore", () => {
     });
     expect(deleteRes.statusCode).toBe(200);
     expect(deleteRes.json().deletedFileId).toBe(createdBody.file.id);
-    expect(deleteRes.json().fileCount).toBe(1);
+    expect(deleteRes.json().fileCount).toBe(2);
 
     // 9. Enforce max 32 files per workspace.
-    for (let i = 2; i <= 32; i += 1) {
+    for (let i = 3; i <= 32; i += 1) {
       const r = await backend.app.inject({
         method: "POST",
         url: `/api/v2/workspaces/${ws.id}/files`,

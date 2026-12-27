@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { Type, type Static } from "typebox";
 import type { FastifyInstance } from "fastify";
 import {
+  hasEditableProgram,
   ApiErrorSchema,
   CreateWorkspaceFileRequestSchema,
   CreateWorkspaceSnapshotRequestSchema,
@@ -18,6 +19,8 @@ import {
   WorkspaceSnapshotRestoreRequestSchema,
   WorkspaceSnapshotRestoreResponseSchema,
   WorkspaceSummarySchema,
+  pathsCollide,
+  type AssignmentStarterFile,
   type AssignmentVisibility,
   type CreateWorkspaceFileRequest,
   type CreateWorkspaceSnapshotRequest,
@@ -44,6 +47,19 @@ import {
   isLearnerInCourse,
   readCourseRole,
 } from "../courses/assignment-access.js";
+import {
+  fileModeOf,
+  initialWorkspaceFiles,
+  NO_EDITABLE_FILE_ERROR,
+  restoreEditableFiles,
+  withoutProtectedPaths,
+  insertWorkspaceFiles,
+  isHiddenTestConventionPath,
+  isStoredHiddenTestPath,
+  readStarterFiles,
+  storedPathOf,
+  type AssignmentFilesRow,
+} from "../courses/assignment-files.js";
 import { sha256Hex } from "../auth/session-service.js";
 
 const FROZEN_EXAM_STATES: ReadonlySet<string> = new Set([
@@ -84,7 +100,7 @@ function sanitizeSnapshotText(raw: string | undefined, maxLength: number): strin
 
 function buildUniqueCopyPath(
   sourcePath: string,
-  existingPaths: ReadonlySet<string>,
+  isTaken: (path: string) => boolean,
 ): string | null {
   const slashIdx = sourcePath.lastIndexOf("/");
   const dir = slashIdx >= 0 ? sourcePath.slice(0, slashIdx + 1) : "";
@@ -104,7 +120,7 @@ function buildUniqueCopyPath(
     if (
       validated.ok &&
       !isHiddenTestConventionPath(validated.path) &&
-      !hasPathHierarchyConflict(validated.path, existingPaths)
+      !isTaken(validated.path)
     ) {
       return validated.path;
     }
@@ -177,17 +193,6 @@ export function validateWorkspaceFilePath(
   };
 }
 
-function isHiddenTestConventionPath(filePath: string): boolean {
-  const segments = filePath.toLowerCase().split("/");
-  return segments.some(
-    (s) =>
-      s === "hidden_tests" ||
-      s === "hidden-tests" ||
-      s === ".hidden-tests" ||
-      s === "__hidden_tests__",
-  );
-}
-
 export function hasPathHierarchyConflict(
   candidatePath: string,
   existingPaths: Iterable<string>,
@@ -204,6 +209,36 @@ export function hasPathHierarchyConflict(
   }
   return false;
 }
+
+interface ExistingFile {
+  readonly path: string;
+  readonly is_locked: number;
+  readonly is_hidden_test: number;
+}
+
+/** Also covers names that differ from a read-only file only in upper/lower case. */
+function isPathTaken(path: string, files: readonly ExistingFile[]): boolean {
+  return (
+    hasPathHierarchyConflict(
+      path,
+      files.map((file) => file.path),
+    ) ||
+    files.some(
+      (file) =>
+        file.is_locked === 1 && file.is_hidden_test === 0 && pathsCollide(file.path, path),
+    )
+  );
+}
+
+/** The limit applies to visible files only; otherwise it would reveal the number of hidden tests. */
+function countVisibleFiles(files: readonly ExistingFile[]): number {
+  return files.filter((file) => file.is_hidden_test === 0).length;
+}
+
+const RESERVED_FILE_PATH_ERROR = {
+  code: "invalid_file_path",
+  message: "This folder name is reserved",
+} as const;
 
 function mapSnapshotRefToKind(ref: string): WorkspaceSnapshotKind {
   switch (ref) {
@@ -516,7 +551,11 @@ function canWriteWorkspace(
   return false;
 }
 
-function canAccessHiddenFiles(
+/**
+ * Who may see hidden tests and change read-only files. In a course the role there decides, so a
+ * teacher account that is enrolled as a learner is treated like any other learner.
+ */
+export function canAccessHiddenFiles(
   dbManager: DatabaseManager,
   ws: WorkspaceAuthRow,
   principal: Principal,
@@ -527,34 +566,19 @@ function canAccessHiddenFiles(
   ) {
     return true;
   }
-  if (principal.schoolRole === "student") {
-    return false;
-  }
-  const principalSchoolId = Number.parseInt(principal.schoolId, 10);
-  if (ws.owner_school_id !== principalSchoolId) {
+  if (ws.owner_school_id !== Number.parseInt(principal.schoolId, 10)) {
     return false;
   }
   const userId = Number.parseInt(principal.userId, 10);
-  if (ws.owner_id === userId) {
-    return true;
+  const courseRole =
+    ws.course_id !== null ? readCourseRole(dbManager, ws.course_id, userId) : undefined;
+  if (courseRole === undefined) {
+    return ws.owner_id === userId && principal.schoolRole !== "student";
   }
-  if (ws.course_id !== null) {
-    return dbManager.read((db) => {
-      const mem = db
-        .prepare(
-          "SELECT role FROM course_memberships WHERE course_id = ? AND user_id = ?",
-        )
-        .get(ws.course_id, userId) as { role: string } | undefined;
-      return (
-        mem !== undefined &&
-        (mem.role === "teacher" ||
-          mem.role === "co_teacher" ||
-          mem.role === "tutor" ||
-          mem.role === "substitute")
-      );
-    });
-  }
-  return false;
+  // Tutors with a learner account are classmates.
+  return courseRole === "tutor"
+    ? principal.schoolRole !== "student"
+    : courseRole !== "student";
 }
 
 function mapWorkspaceSummary(row: WorkspaceRow): WorkspaceSummary {
@@ -797,6 +821,7 @@ export function registerWorkspaceRoutes(
           400: ApiErrorSchema,
           403: ApiErrorSchema,
           404: ApiErrorSchema,
+          409: ApiErrorSchema,
         },
       },
     },
@@ -826,13 +851,16 @@ export function registerWorkspaceRoutes(
         });
       }
 
+      let starterFiles: readonly AssignmentStarterFile[] = [];
       // Enforce multi-tenant school_id, (courseId, assignmentId) consistency & course enrollment.
       if (assignmentId !== null) {
         const assignment = dbManager.read((db) => {
           return db
-            .prepare("SELECT id, course_id, visibility FROM assignments WHERE id = ?")
+            .prepare(
+              "SELECT id, course_id, visibility, kind, preset, config_json FROM assignments WHERE id = ?",
+            )
             .get(assignmentId) as
-            | { id: number; course_id: number; visibility: AssignmentVisibility }
+            | (AssignmentFilesRow & { course_id: number; visibility: AssignmentVisibility })
             | undefined;
         });
         if (assignment === undefined) {
@@ -848,11 +876,18 @@ export function registerWorkspaceRoutes(
           });
         }
         courseId = assignment.course_id;
+        starterFiles = readStarterFiles(assignment);
         if (
           assignment.visibility !== "visible" &&
           isLearnerInCourse(principal, readCourseRole(dbManager, courseId, userId))
         ) {
           return reply.code(403).send(assignmentNotAvailableError(assignment.visibility));
+        }
+        if (assignment.kind !== body.moduleKind) {
+          return reply.code(400).send({
+            code: "assignment_module_mismatch",
+            message: "moduleKind differs from the module of the assignment",
+          });
         }
       }
 
@@ -888,16 +923,33 @@ export function registerWorkspaceRoutes(
         }
       }
 
-      const initialFiles = (body.files ?? []).map((f) => ({
-        path: f.path,
-        name: f.path.split("/").pop() || f.path,
-        content: f.content,
-        sha256: sha256Hex(f.content),
-        sizeBytes: Buffer.byteLength(f.content, "utf8"),
-        optOut: checkBeamerOptOut(f.content),
-      }));
-
-      const anyOptOut = initialFiles.some((f) => f.optOut) ? 1 : 0;
+      const ownFiles = body.files ?? [];
+      const acceptedPaths: string[] = [];
+      for (const { path } of ownFiles) {
+        const validated = validateWorkspaceFilePath(path);
+        if (!validated.ok) {
+          return reply.code(400).send({ code: "invalid_file_path", message: validated.message });
+        }
+        if (isHiddenTestConventionPath(path)) {
+          return reply.code(400).send(RESERVED_FILE_PATH_ERROR);
+        }
+        if (hasPathHierarchyConflict(path, acceptedPaths)) {
+          return reply.code(409).send({
+            code: "file_path_conflict",
+            message: `File path '${path}' is used twice or is also a folder`,
+          });
+        }
+        acceptedPaths.push(path);
+      }
+      // Protected files come from the assignment, whatever the client sends under their name.
+      const initialFiles =
+        assignmentId === null
+          ? ownFiles
+          : initialWorkspaceFiles(body.moduleKind, starterFiles, ownFiles);
+      if (assignmentId !== null && !hasEditableProgram(body.moduleKind, initialFiles)) {
+        return reply.code(409).send(NO_EDITABLE_FILE_ERROR);
+      }
+      const anyOptOut = ownFiles.some((file) => checkBeamerOptOut(file.content)) ? 1 : 0;
 
       const wsId = dbManager.writeTx((db) => {
         const res = db
@@ -908,29 +960,16 @@ export function registerWorkspaceRoutes(
           .run(userId, courseId, assignmentId, body.moduleKind, body.title, anyOptOut);
         const newWsId = Number(res.lastInsertRowid);
 
-        const insertFile = db.prepare(
-          `INSERT INTO workspace_files (
-             workspace_id, path, name, sorting_order, content_text, content_sha256, size_bytes
-           ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        );
-
-        let order = 0;
-        for (const f of initialFiles) {
-          insertFile.run(
-            newWsId,
-            f.path,
-            f.name,
-            order++,
-            f.content,
-            f.sha256,
-            f.sizeBytes,
-          );
-        }
-
+        insertWorkspaceFiles(db, newWsId, initialFiles);
         return newWsId;
       }, "workspaces:create");
 
-      const detail = loadWorkspaceDetail(dbManager, wsId, true)!;
+      const includeHidden = canAccessHiddenFiles(
+        dbManager,
+        { owner_id: userId, owner_school_id: principalSchoolId, course_id: courseId },
+        principal,
+      );
+      const detail = loadWorkspaceDetail(dbManager, wsId, includeHidden)!;
       return reply.code(201).send(detail);
     },
   );
@@ -1468,7 +1507,7 @@ export function registerWorkspaceRoutes(
         return reply.code(409).send(conflictResponse);
       }
 
-      if (txResult.savedMutated) {
+      if (txResult.savedMutated && preflight.file.is_hidden_test === 0) {
         broker.publish(`workspace:${wsId}`, {
           type: "workspace.saved",
           workspaceId: String(wsId),
@@ -1737,6 +1776,10 @@ export function registerWorkspaceRoutes(
         });
       }
 
+      if (isHiddenTestConventionPath(validated.path)) {
+        return reply.code(400).send(RESERVED_FILE_PATH_ERROR);
+      }
+
       const content = body.content ?? "";
       const contentBuffer = Buffer.from(content, "utf8");
       const sizeBytes = contentBuffer.byteLength;
@@ -1782,14 +1825,12 @@ export function registerWorkspaceRoutes(
         if (ws === undefined) {
           return null;
         }
-        const existingPaths = (
-          db
-            .prepare(
-              "SELECT path FROM workspace_files WHERE workspace_id = ? AND is_folder = 0",
-            )
-            .all(wsId) as Array<{ path: string }>
-        ).map((r) => r.path);
-        return { ws, existingPaths };
+        const existingFiles = db
+          .prepare(
+            "SELECT path, is_locked, is_hidden_test FROM workspace_files WHERE workspace_id = ? AND is_folder = 0",
+          )
+          .all(wsId) as unknown as ExistingFile[];
+        return { ws, existingFiles };
       });
 
       if (preflight === null) {
@@ -1819,13 +1860,13 @@ export function registerWorkspaceRoutes(
           message: "Workspace is read-only",
         });
       }
-      if (preflight.existingPaths.length >= MAX_WORKSPACE_FILES) {
+      if (countVisibleFiles(preflight.existingFiles) >= MAX_WORKSPACE_FILES) {
         return reply.code(400).send({
           code: "max_files_exceeded",
           message: `Workspace cannot contain more than ${MAX_WORKSPACE_FILES} files`,
         });
       }
-      if (hasPathHierarchyConflict(validated.path, preflight.existingPaths)) {
+      if (isPathTaken(validated.path, preflight.existingFiles)) {
         return reply.code(409).send({
           code: "file_path_conflict",
           message: "A file with this path already exists",
@@ -1883,22 +1924,13 @@ export function registerWorkspaceRoutes(
 
         const existingRows = db
           .prepare(
-            "SELECT path, sorting_order, is_hidden_test FROM workspace_files WHERE workspace_id = ? AND is_folder = 0",
+            "SELECT path, sorting_order, is_locked, is_hidden_test FROM workspace_files WHERE workspace_id = ? AND is_folder = 0",
           )
-          .all(wsId) as Array<{
-          path: string;
-          sorting_order: number;
-          is_hidden_test: number;
-        }>;
-        if (existingRows.length >= MAX_WORKSPACE_FILES) {
+          .all(wsId) as unknown as Array<ExistingFile & { readonly sorting_order: number }>;
+        if (countVisibleFiles(existingRows) >= MAX_WORKSPACE_FILES) {
           return { kind: "max_files" };
         }
-        if (
-          hasPathHierarchyConflict(
-            validated.path,
-            existingRows.map((r) => r.path),
-          )
-        ) {
+        if (isPathTaken(validated.path, existingRows)) {
           return { kind: "conflict" };
         }
 
@@ -1954,7 +1986,7 @@ export function registerWorkspaceRoutes(
 
         const visibleCount = allowHidden
           ? existingRows.length + 1
-          : existingRows.filter((r) => r.is_hidden_test === 0).length + 1;
+          : countVisibleFiles(existingRows) + 1;
 
         return {
           kind: "created",
@@ -2142,6 +2174,13 @@ export function registerWorkspaceRoutes(
           message: "File is locked and cannot be renamed",
         });
       }
+      if (
+        preflight.file.is_hidden_test === 1
+          ? !isStoredHiddenTestPath(validated.path)
+          : isHiddenTestConventionPath(validated.path)
+      ) {
+        return reply.code(400).send(RESERVED_FILE_PATH_ERROR);
+      }
 
       type RenameTxResult =
         | { readonly kind: "ws_not_found" }
@@ -2197,25 +2236,17 @@ export function registerWorkspaceRoutes(
 
         const allRows = db
           .prepare(
-            "SELECT id, path, is_hidden_test FROM workspace_files WHERE workspace_id = ? AND is_folder = 0",
+            "SELECT id, path, is_locked, is_hidden_test FROM workspace_files WHERE workspace_id = ? AND is_folder = 0",
           )
-          .all(wsId) as Array<{
-          id: number;
-          path: string;
-          is_hidden_test: number;
-        }>;
-        const visibleCount = allowHidden
-          ? allRows.length
-          : allRows.filter((r) => r.is_hidden_test === 0).length;
+          .all(wsId) as unknown as Array<ExistingFile & { readonly id: number }>;
+        const visibleCount = allowHidden ? allRows.length : countVisibleFiles(allRows);
 
         if (row.path === validated.path) {
           return { kind: "renamed", file: row, fileCount: visibleCount };
         }
 
-        const otherPaths = allRows
-          .filter((r) => r.id !== fileId)
-          .map((r) => r.path);
-        if (hasPathHierarchyConflict(validated.path, otherPaths)) {
+        const otherRows = allRows.filter((r) => r.id !== fileId);
+        if (isPathTaken(validated.path, otherRows)) {
           return { kind: "conflict" };
         }
 
@@ -2458,15 +2489,17 @@ export function registerWorkspaceRoutes(
           return { kind: "locked" };
         }
 
+        // Files of the assignment do not count: learners need one of their own to work in.
         const countRow = db
           .prepare(
-            `SELECT COUNT(*) AS cnt
+            `SELECT COUNT(*) AS cnt,
+                    SUM(is_locked = 0 AND is_hidden_test = 0 AND id <> ?) AS other_own
                FROM workspace_files
               WHERE workspace_id = ? AND is_folder = 0
                 ${allowHidden ? "" : "AND is_hidden_test = 0"}`,
           )
-          .get(wsId) as { cnt: number };
-        if (countRow.cnt <= 1) {
+          .get(fileId, wsId) as { cnt: number; other_own: number };
+        if (countRow.other_own < 1) {
           return { kind: "last_file" };
         }
 
@@ -3007,7 +3040,6 @@ export function registerWorkspaceRoutes(
       }
       if (
         validatedTargetPath !== null &&
-        !allowHidden &&
         (hiddenPathSet.has(validatedTargetPath.path) ||
           isHiddenTestConventionPath(validatedTargetPath.path))
       ) {
@@ -3199,7 +3231,7 @@ export function registerWorkspaceRoutes(
         }>;
 
         const existingByPath = new Map(existingFiles.map((f) => [f.path, f]));
-        const allExistingPaths = new Set(existingFiles.map((f) => f.path));
+        const visibleCount = countVisibleFiles(existingFiles);
 
         const recordSafetySnapshot = (): number => {
           const safetyInsert = db
@@ -3269,7 +3301,7 @@ export function registerWorkspaceRoutes(
               if (existingByPath.has(validatedTargetPath.path)) {
                 return { kind: "file_already_exists" };
               }
-              if (hasPathHierarchyConflict(validatedTargetPath.path, allExistingPaths)) {
+              if (isPathTaken(validatedTargetPath.path, existingFiles)) {
                 return { kind: "path_conflict" };
               }
               destPath = validatedTargetPath.path;
@@ -3277,7 +3309,7 @@ export function registerWorkspaceRoutes(
             } else {
               const generated = buildUniqueCopyPath(
                 singleFileEntry.sourcePath,
-                allExistingPaths,
+                (candidate) => isPathTaken(candidate, existingFiles),
               );
               if (generated === null) {
                 return { kind: "copy_path_exhausted" };
@@ -3296,13 +3328,13 @@ export function registerWorkspaceRoutes(
               if (targetExisting.is_hidden_test === 1 && !allowHidden) {
                 return { kind: "file_hidden" };
               }
-            } else if (hasPathHierarchyConflict(destPath, allExistingPaths)) {
+            } else if (isPathTaken(destPath, existingFiles)) {
               return { kind: "path_conflict" };
             }
           }
 
           const destExisting = existingByPath.get(destPath);
-          if (destExisting === undefined && existingFiles.length + 1 > MAX_WORKSPACE_FILES) {
+          if (destExisting === undefined && visibleCount + 1 > MAX_WORKSPACE_FILES) {
             return { kind: "max_files" };
           }
 
@@ -3356,25 +3388,21 @@ export function registerWorkspaceRoutes(
           };
         }
 
-        // Full workspace restore branch
-        const protectedPaths = new Set<string>();
-        let preservedVisibleCount = 0;
-        for (const f of existingFiles) {
-          if (!allowHidden && (f.is_hidden_test === 1 || f.is_locked === 1)) {
-            protectedPaths.add(f.path);
-            if (f.is_hidden_test === 0) {
-              preservedVisibleCount += 1;
-            }
-          }
-        }
+        // Full workspace restore branch. Protected files belong to the assignment, whoever restores.
+        const protectedFiles = existingFiles.filter(
+          (f) => f.is_hidden_test === 1 || f.is_locked === 1,
+        );
+        const protectedPaths = new Set(protectedFiles.map((f) => f.path));
+        const preservedVisibleCount = countVisibleFiles(protectedFiles);
 
         // Validate candidate restored paths against protected paths and workspace bounds BEFORE mutating!
         const candidateEntries: typeof restoredEntries = [];
         const acceptedPaths = new Set<string>(protectedPaths);
-        for (const entry of restoredEntries) {
-          if (protectedPaths.has(entry.path)) {
-            continue;
-          }
+        const ownEntries = withoutProtectedPaths(
+          restoredEntries.filter((entry) => !protectedPaths.has(entry.path)),
+          protectedFiles.filter((f) => f.is_hidden_test === 0).map((f) => f.path),
+        );
+        for (const entry of ownEntries) {
           if (hasPathHierarchyConflict(entry.path, acceptedPaths)) {
             return { kind: "path_conflict" };
           }
@@ -3382,10 +3410,10 @@ export function registerWorkspaceRoutes(
           candidateEntries.push(entry);
         }
 
-        if (preservedVisibleCount + candidateEntries.length < 1) {
+        if (candidateEntries.length < 1) {
           return { kind: "empty_restore" };
         }
-        if (protectedPaths.size + candidateEntries.length > MAX_WORKSPACE_FILES) {
+        if (preservedVisibleCount + candidateEntries.length > MAX_WORKSPACE_FILES) {
           return { kind: "max_files" };
         }
 
@@ -3454,6 +3482,9 @@ export function registerWorkspaceRoutes(
           ).run(wsId);
         }
 
+        // The old state may only have had a program that is read-only by now.
+        restoreEditableFiles(db, wsId);
+
         return {
           kind: "restored",
           safetySnapshotId,
@@ -3521,7 +3552,7 @@ export function registerWorkspaceRoutes(
         return reply.code(400).send({
           code: "empty_restore",
           message:
-            "Cannot restore a snapshot that leaves the workspace without visible files",
+            "Cannot restore a snapshot that leaves the workspace without files of its own",
         });
       }
       if (txResult.kind === "max_files") {

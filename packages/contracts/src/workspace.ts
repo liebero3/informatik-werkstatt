@@ -165,12 +165,28 @@ export const AssignmentSummarySchema = Type.Object({
 export type AssignmentSummary = Static<typeof AssignmentSummarySchema>;
 
 /**
- * File a learner receives when opening an assignment for the first time.
+ * What learners may do with a file of an assignment:
+ * - `editable`: they work in it; it belongs to them from then on.
+ * - `readonly`: they can read, but not change, rename, replace or delete it.
+ * - `hidden`: a test that only the server uses; learners never see content, name or number.
+ */
+export const AssignmentFileModeSchema = Type.Union([
+  Type.Literal("editable"),
+  Type.Literal("readonly"),
+  Type.Literal("hidden"),
+]);
+export type AssignmentFileMode = Static<typeof AssignmentFileModeSchema>;
+
+/**
+ * File a learner receives when opening an assignment for the first time. `readonly` and `hidden`
+ * files stay under the control of the assignment afterwards.
  */
 export const AssignmentStarterFileSchema = Type.Object(
   {
     path: Type.String({ minLength: 1, maxLength: 256 }),
     content: Type.String(),
+    /** Missing means `editable`. */
+    mode: Type.Optional(AssignmentFileModeSchema),
   },
   { additionalProperties: false },
 );
