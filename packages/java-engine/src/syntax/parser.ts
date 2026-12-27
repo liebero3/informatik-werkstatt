@@ -166,6 +166,29 @@ function isMemberOnlyModifier(kind: TokenKind): boolean {
   );
 }
 
+/** Keywords that start a statement, a branch or a declaration, but never an expression. */
+const NON_EXPRESSION_KEYWORDS: ReadonlySet<TokenKind> = new Set([
+  TokenKind.IfKeyword,
+  TokenKind.ElseKeyword,
+  TokenKind.WhileKeyword,
+  TokenKind.DoKeyword,
+  TokenKind.ForKeyword,
+  TokenKind.CaseKeyword,
+  TokenKind.DefaultKeyword,
+  TokenKind.TryKeyword,
+  TokenKind.CatchKeyword,
+  TokenKind.FinallyKeyword,
+  TokenKind.ReturnKeyword,
+  TokenKind.ThrowKeyword,
+  TokenKind.BreakKeyword,
+  TokenKind.ContinueKeyword,
+  TokenKind.AssertKeyword,
+  TokenKind.SynchronizedKeyword,
+  TokenKind.ClassKeyword,
+  TokenKind.InterfaceKeyword,
+  TokenKind.EnumKeyword,
+]);
+
 /** Whether whitespace or a comment contains a line break. */
 function breaksLine(trivia: { readonly text: string }): boolean {
   return /[\r\n]/.test(trivia.text);
@@ -1467,7 +1490,8 @@ class JavaParser {
     const children: GreenChild[] = [];
     const openIndex = this.cursor;
     if (!this.expectBodyStart(children)) {
-      this.isClassStructureLost = true;
+      // The end of an inner type does not tell anything about the text behind the outer one
+      if (this.nesting === 0) this.isClassStructureLost = true;
       return createGreenNode(SyntaxKind.EnumBody, children, GreenFlags.HasError);
     }
     if (!this.enterNesting()) {
@@ -1533,7 +1557,8 @@ class JavaParser {
     const children: GreenChild[] = [];
     const openIndex = this.cursor;
     if (!this.expectBodyStart(children)) {
-      this.isClassStructureLost = true;
+      // The end of an inner type does not tell anything about the text behind the outer one
+      if (this.nesting === 0) this.isClassStructureLost = true;
       return createGreenNode(SyntaxKind.ClassBody, children, GreenFlags.HasError);
     }
     if (!this.enterNesting()) {
@@ -2009,6 +2034,14 @@ class JavaParser {
     if (isMemberOnlyModifier(this.tokens[i]!.kind)) return true;
     // Local records are allowed (JLS 14.3)
     return !this.isRecordDeclAt(i) && this.isMethodHeaderAt(i, isAbstract);
+  }
+
+  /** Whether a new line starts here with something that cannot continue an expression. */
+  private isExpressionCutOff(): boolean {
+    return (
+      this.startsLine[this.cursor] === 1 &&
+      (NON_EXPRESSION_KEYWORDS.has(this.peekKind()) || this.isMemberDeclStart())
+    );
   }
 
   private isRecordDeclAt(index: number): boolean {
@@ -2697,7 +2730,15 @@ class JavaParser {
   private parseReturnStmt(): GreenNode {
     const children: GreenChild[] = [];
     children.push(this.bump()); // `return`
-    if (this.peekKind() !== TokenKind.Semicolon && !this.isAtEof() && this.peekKind() !== TokenKind.RBrace) {
+    const isNextLineDecl =
+      this.startsLine[this.cursor] === 1 && this.tryScanLocalVarDecl(this.cursor) !== MEMO_FAIL;
+    if (
+      this.peekKind() !== TokenKind.Semicolon &&
+      !this.isAtEof() &&
+      this.peekKind() !== TokenKind.RBrace &&
+      !this.isExpressionCutOff() &&
+      !isNextLineDecl
+    ) {
       children.push(this.parseExpression());
     }
     this.expectTerminator(children);
@@ -2717,7 +2758,10 @@ class JavaParser {
   ): GreenNode {
     const children: GreenChild[] = [];
     children.push(this.bump()); // `break` or `continue`
-    if (this.peekKind() === TokenKind.Identifier) {
+    if (
+      this.peekKind() === TokenKind.Identifier &&
+      (this.startsLine[this.cursor] === 0 || this.peekKind(1) === TokenKind.Semicolon)
+    ) {
       children.push(this.bump());
     }
     this.expectTerminator(children);
@@ -3019,6 +3063,7 @@ class JavaParser {
   private parsePrimaryExpression(): GreenNode {
     const k = this.peekKind();
 
+    if (this.isExpressionCutOff()) return this.parseMissingExpression();
     if (isLiteralKind(k)) {
       return createGreenNode(SyntaxKind.LiteralExpr, [this.bump()]);
     }
@@ -3067,11 +3112,17 @@ class JavaParser {
       return createGreenNode(SyntaxKind.PrimitiveType, [this.bump()]);
     }
 
-    // Error recovery: emit diagnostic without losing tokens
+    return this.parseMissingExpression();
+  }
+
+  /** Error recovery: emit diagnostic without losing tokens. */
+  private parseMissingExpression(): GreenNode {
+    const k = this.peekKind();
     const found = this.isAtEof() ? undefined : this.peek().text;
     this.pushDiag(diagExpectedSyntax(this.uri, this.currentSpan(), this.lineIndex, "einen Ausdruck", found));
     if (
       !this.isAtEof() &&
+      !this.isExpressionCutOff() &&
       k !== TokenKind.Semicolon &&
       k !== TokenKind.RParen &&
       k !== TokenKind.RBrace &&

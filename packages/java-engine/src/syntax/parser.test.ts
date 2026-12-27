@@ -737,6 +737,42 @@ describe("Error recovery: one correct message instead of a chain of wrong fixes"
     expect(codesAndLines(src)).toEqual(["J001:1", "J110:6"]);
   });
 
+  it("reports surplus code behind the outer class although an inner class lacks its {", () => {
+    const inner = "    void f() {\n    }\n  void g() {\n  }\n}\nfoo bar\n";
+    expect(codesAndLines(`class A {\n  class I\n${inner}`)).toEqual(["J002:2", "J110:8"]);
+    expect(codesAndLines("class A\n  void f() {\n  }\nfoo bar\n")).toEqual(["J002:1"]);
+    expect(codesAndLines("class A {\n  enum E\n  void g() {\n  }\n}\nfoo bar\n")).toEqual(["J002:2", "J110:6"]);
+  });
+
+  it("does not take the next line for the value of a return or the label of a break", () => {
+    for (const statement of ["return", "break", "continue"]) {
+      for (const member of ["static void b() {", "void b() {", "String b() {", "int b(int y) {", "A(int y) {"]) {
+        const src = `class A {\n    void a() {\n        ${statement}\n\n    ${member}\n    }\n}\n`;
+        expect(codesAndLines(src), `${statement} ${member}`).toEqual(["J001:3"]);
+        expect(applyFixes(src), `${statement} ${member}`).toBe(src.replace(`${statement}\n`, `${statement};\n    }\n`));
+      }
+      for (const next of ["if (x > 1) g();", "int y = 1;", "String s = null;", "static int g(int y) { return 1; }"]) {
+        expect(codesAndLines(inMethod(statement, next))[0], `${statement} ${next}`).toBe("J001:3");
+      }
+      expect(codesAndLines(inMethod(`if (x > 1) { ${statement}`, "else { x = 1; }")), statement).toEqual(["J001:3"]);
+      expect(codesAndLines(inMethod("switch (x) {", `case 1: ${statement}`, "case 2: g();", "}")), statement).toEqual(["J001:4"]);
+    }
+    expect(codesAndLines(inMethod("return", "    x;"))).toEqual([]);
+    expect(codesAndLines(inMethod("return", "    switch (x) { default -> 1; };"))).toEqual([]);
+    expect(codesAndLines(inMethod("break", "    outer;"))).toEqual([]);
+    expect(codesAndLines(inMethod("break", "x = 1;"))).toEqual(["J001:3"]);
+  });
+
+  it("keeps the start of the next statement if an expression is missing in front of it", () => {
+    for (const start of ["x =", "throw", "x = 1 +"]) {
+      expect(codesAndLines(inMethod(start, "if (x > 1) { x = 2; }", "x = 3;")), start).toEqual(["J110:4"]);
+      const src = `class A {\n    void a() {\n        ${start}\n\n    static void b() {\n    }\n}\n`;
+      const { diagnostics } = parse(src);
+      expect(diagnostics.map((d) => d.code), start).toEqual(["J110", "J002"]);
+      expect(diagnostics[1]!.quickFixes[0]!.edits[0], start).toMatchObject({ newText: "\n    }" });
+    }
+  });
+
   it("offers `else if` for a condition behind else", () => {
     const src = inMethod("if (x > 1) { x = 2; } else (x < 1) { x = 3; } else { x = 4; }");
     const { diagnostics } = parse(src);
