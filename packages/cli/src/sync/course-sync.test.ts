@@ -418,9 +418,9 @@ describe("@oide/cli Course-as-Code sync", () => {
     ).toBe(true);
   });
 
-  it("neither reads nor sends what learners must not get, and says so", async () => {
+  it("never sends what learners must not get, and says so", async () => {
     const course = createValidCourseFixture();
-    // Everything lies inside the starter directory, and the forbidden files are not even text.
+    // Everything lies inside the starter directory.
     writeFileSync(
       path.join(course, TASK_1, "oide.yaml"),
       [
@@ -458,15 +458,21 @@ describe("@oide/cli Course-as-Code sync", () => {
         "",
       ].join("\n"),
     );
-    const secret = Buffer.from([0xff, 0x00, 0xfe]);
+    const program = (value: number) =>
+      `public class Main { static int eins() { return ${value}; } } // GEHEIM`;
     put(course, `${TASK_1}/auftrag.md`, "\uFEFFZähle die Elemente.");
-    put(course, `${TASK_1}/loesung/Main.java`, secret);
-    put(course, `${TASK_1}/fehler/Main.java`, secret);
-    put(course, `${TASK_1}/.DS_Store`, secret);
-    put(course, `${TASK_1}/tests/extra/MainTest.java`, "class MainTest { @Test void t() {} }");
+    put(course, `${TASK_1}/loesung/Main.java`, program(1));
+    put(course, `${TASK_1}/fehler/Main.java`, program(2));
+    put(course, `${TASK_1}/.DS_Store`, Buffer.from([0xff, 0x00, 0xfe]));
+    put(
+      course,
+      `${TASK_1}/tests/extra/MainTest.java`,
+      "class MainTest { @Test void t() { Assertions.assertEquals(1, Main.eins()); } }",
+    );
 
     const plan = planCourseSync(course);
-    expect(plan.diagnostics).toEqual([]);
+    // The other task has no solution to run.
+    expect(plan.diagnostics).toMatchObject([{ severity: "warning", filePath: TASK_2 }]);
     const [task] = plan.tasks!;
     expect(task!.files.map((f) => f.path)).toEqual([
       "starter/Main.java",
@@ -503,7 +509,10 @@ describe("@oide/cli Course-as-Code sync", () => {
   });
 
   it("refuses directories that would lose tests or hand out a solution", () => {
-    const codes = (course: string) => planCourseSync(course).diagnostics.map((d) => d.code);
+    const codes = (course: string) =>
+      planCourseSync(course)
+        .diagnostics.filter((d) => d.severity === "error")
+        .map((d) => d.code);
 
     const misspelled = createValidCourseFixture();
     extendManifest(misspelled, TASK_1, ["testing:", "  runner: junit5", "  tiers:", "    - name: extra", "      dir: tests/extr", "      visibleToStudents: false", "      weight: 1"]);
