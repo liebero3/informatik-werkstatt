@@ -621,6 +621,22 @@ describe("exceptions in JUnit tests", { timeout: 30_000 }, () => {
     }
   });
 
+  it("assertThrows refuses a class inside a type parameter", () => {
+    const { diagnostics } = runJUnitTests([
+      {
+        uri: "ws:///BoxTest.java",
+        source: `import static org.junit.jupiter.api.Assertions.*;
+          class T { static class Sub extends RuntimeException { } }
+          class E implements Executable { public void execute() { } }
+          class Bag<S> { void pruefe() { assertThrows(T.Sub.class, new E()); } }
+          class Box<T> { void pruefe() { assertThrows(T.Sub.class, new E()); } }`,
+      },
+    ]);
+    expect(diagnostics.map((d) => `${d.lineCol.start.line} ${d.headline}`)).toEqual([
+      "5 Hier muss eine Klasse stehen, 'T' ist aber ein Typparameter.",
+    ]);
+  });
+
   it("a test fails with an AssertionError of Java and its subclasses; all other exceptions are errors", () => {
     expect(
       outcomes(`

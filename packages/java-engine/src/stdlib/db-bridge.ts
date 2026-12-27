@@ -147,8 +147,8 @@ export const NRW_DATABASE_JAVA_SOURCE = `${NRW_QUERY_RESULT_SOURCE}\n${NRW_DATAB
  */
 export function getDatabaseStdlibSources(
   userFiles: readonly SourceFileInput[] = [],
+  userDeclared = extractDeclaredTypeNames(userFiles),
 ): readonly SourceFileInput[] {
-  const userDeclared = extractDeclaredTypeNames(userFiles);
   // Coupled bundle: if the user declares QueryResult or DatabaseConnector,
   // omit the entire db-bridge bundle to prevent partial-override collisions.
   if (userDeclared.has("QueryResult") || userDeclared.has("DatabaseConnector")) {

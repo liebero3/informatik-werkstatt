@@ -251,8 +251,8 @@ export const SCANNER_JAVA_SOURCE = `public class Scanner {
 
 export function getScannerStdlibSources(
   userFiles: readonly SourceFileInput[] = [],
+  declaredTypes = extractDeclaredTypeNames(userFiles),
 ): readonly SourceFileInput[] {
-  const declaredTypes = extractDeclaredTypeNames(userFiles);
   const sources: SourceFileInput[] = [];
   if (!declaredTypes.has("InputStream")) {
     sources.push({

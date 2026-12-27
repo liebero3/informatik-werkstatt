@@ -146,6 +146,7 @@ import {
   settledType,
   type SubtypePredicate,
 } from "./types.js";
+import { findDeclaredTypeName, findDeclaredTypes } from "./declared-types.js";
 import { findUnsupportedSyntax, RESERVED_CLASS_NAMES } from "./unsupported-syntax.js";
 
 // ---------------------------------------------------------------------------
@@ -1022,23 +1023,6 @@ const COMPACT_CLASS_NAME = "$CompactMain";
 // Analyzer Implementation
 // ---------------------------------------------------------------------------
 
-function isTypeDeclarationKind(kind: SyntaxKind): boolean {
-  return (
-    kind === SyntaxKind.ClassDecl ||
-    kind === SyntaxKind.InterfaceDecl ||
-    kind === SyntaxKind.RecordDecl ||
-    kind === SyntaxKind.EnumDecl
-  );
-}
-
-function findDeclaredTypeName(node: SyntaxNode): SyntaxToken | null {
-  const idents = node.tokens().filter((t) => t.kind === TokenKind.Identifier);
-  // `record` is an ordinary identifier for the lexer.
-  const isRecordWord =
-    node.kind === SyntaxKind.RecordDecl && idents.length >= 2 && idents[0]!.text === "record";
-  return idents[isRecordWord ? 1 : 0] ?? null;
-}
-
 type JumpTarget =
   | { readonly kind: "loop" | "switch" | "switchExpression" }
   | { readonly kind: "label"; readonly name: string; readonly isLoop: boolean };
@@ -1264,7 +1248,7 @@ class SemanticAnalyzer {
     this.lineIndices.set(uri, parseResult.lineIndex);
     this.diagnostics.push(...parseResult.diagnostics);
     const names = uri.startsWith("stdlib:") ? this.libraryClassNames : this.ownClassNames;
-    this.collectClassNames(parseResult.root, names, this.isCompactSource(parseResult.root) ? COMPACT_CLASS_NAME : null);
+    this.collectClassNames(parseResult.root, names);
   }
 
   analyze(): SemanticModel {
@@ -1384,16 +1368,11 @@ class SemanticAnalyzer {
   // Phase 1: Workspace Declaration Index
   // -------------------------------------------------------------------------
 
-  private collectClassNames(node: SyntaxNode, names: Set<string>, outermost: string | null, enclosing = outermost): void {
-    for (const child of node.children()) {
-      if (child.kind === SyntaxKind.Block) continue;
-      const name = isTypeDeclarationKind(child.kind) ? (findDeclaredTypeName(child)?.text ?? null) : null;
-      if (name !== null) {
-        names.add(name);
-        this.outermostClassNames.set(name, outermost ?? name);
-        if (enclosing !== null) this.enclosingClassNames.set(name, enclosing);
-      }
-      this.collectClassNames(child, names, outermost ?? name, name ?? enclosing);
+  private collectClassNames(root: SyntaxNode, names: Set<string>): void {
+    for (const { name, enclosing } of findDeclaredTypes(root, this.isCompactSource(root) ? [COMPACT_CLASS_NAME] : [])) {
+      names.add(name);
+      this.outermostClassNames.set(name, enclosing[0] ?? name);
+      if (enclosing.length > 0) this.enclosingClassNames.set(name, enclosing.at(-1)!);
     }
   }
 
@@ -1580,7 +1559,7 @@ class SemanticAnalyzer {
         if (el.kind === TokenKind.Identifier && el.text === "permits") clause = "none";
       } else if (el instanceof SyntaxNode && el.kind === SyntaxKind.TypeReference) {
         const refName = this.extractTypeReferenceName(el);
-        if (refName.length > 0 && !this.reportTypeParameter(el, refName, uri, lineIndex)) {
+        if (refName.length > 0 && !this.reportTypeParameter(el, uri, lineIndex)) {
           const typeArgs = this.resolveTypeArguments(el, uri, lineIndex, false);
           if (typeArgs !== undefined) superTypeArgs.set(refName, typeArgs);
           if (clause === "extends") {
@@ -1690,7 +1669,7 @@ class SemanticAnalyzer {
         if (el.kind === TokenKind.LBrace) break;
       } else if (inImplements && el.kind === SyntaxKind.TypeReference) {
         const refName = this.extractTypeReferenceName(el);
-        if (refName.length > 0 && !this.reportTypeParameter(el, refName, uri, lineIndex)) {
+        if (refName.length > 0 && !this.reportTypeParameter(el, uri, lineIndex)) {
           const typeArgs = this.resolveTypeArguments(el, uri, lineIndex, false);
           if (typeArgs !== undefined) superTypeArgs.set(refName, typeArgs);
           interfaceNames.push(refName);
@@ -1902,7 +1881,7 @@ class SemanticAnalyzer {
         if (el.kind === TokenKind.LBrace) break;
       } else if (inImplements && el.kind === SyntaxKind.TypeReference) {
         const refName = this.extractTypeReferenceName(el);
-        if (refName.length > 0 && !this.reportTypeParameter(el, refName, uri, lineIndex)) {
+        if (refName.length > 0 && !this.reportTypeParameter(el, uri, lineIndex)) {
           const typeArgs = this.resolveTypeArguments(el, uri, lineIndex, false);
           if (typeArgs !== undefined) superTypeArgs.set(refName, typeArgs);
           interfaceNames.push(refName);
@@ -2476,9 +2455,11 @@ class SemanticAnalyzer {
     return isQualified ? undefined : this.activeTypeParams.get(name);
   }
 
-  /** Reports a type parameter where Java needs a class. */
-  private reportTypeParameter(node: SyntaxNode, name: string, uri: FileUri, lineIndex: LineIndex): boolean {
-    if (this.typeParameterBound(node, name) === undefined) return false;
+  /** Reports a type parameter where Java needs a class: `T`, or `T.Inner`, which belongs to no class. */
+  private reportTypeParameter(node: SyntaxNode, uri: FileUri, lineIndex: LineIndex): boolean {
+    const names = node.kind === SyntaxKind.TypeReference ? node.tokens().filter((t) => t.kind === TokenKind.Identifier) : [];
+    const name = names[0]?.text ?? dottedName(node)?.split(".")[0] ?? "";
+    if (!this.activeTypeParams.has(name)) return false;
     this.diagnostics.push(diagTypeParameterAsClass(uri, node.span, lineIndex, name, this.ownClassNames.has(name), node.id));
     return true;
   }
@@ -2493,6 +2474,8 @@ class SemanticAnalyzer {
   /** `Outer.Inner` -> `Inner`, `java.io.IOException` -> `IOException`; unchanged if there is no such class. */
   private resolveClassName(parts: readonly string[]): string {
     const name = parts.join(".");
+    // `T.Inner` in `class Box<T>` is no class, even next to an own class `T` (JLS §6.5.5.2).
+    if (parts.length > 1 && this.activeTypeParams.has(parts[0]!)) return name;
     const simpleName = parts.at(-1) ?? "";
     const throwable = parts.length > 1 ? qualifiedThrowableName(simpleName) : null;
     // The learner's own class of the same name is a different one than `java.lang.Error`.
@@ -2586,6 +2569,7 @@ class SemanticAnalyzer {
       if (activeBound !== undefined) {
         return makeClassType(activeBound, undefined, name);
       }
+      if (validateClassExists && this.reportTypeParameter(node, uri, lineIndex)) return TYPE_ERROR;
 
       const typeArgs = this.resolveTypeArguments(node, uri, lineIndex, validateClassExists);
       const isJavaClass = isJavaApiClass(name);
@@ -3981,7 +3965,7 @@ class SemanticAnalyzer {
       );
       return TYPE_ERROR;
     }
-    if (isInFrontOfDot && this.reportTypeParameter(node, name, this.currentUri, this.currentLineIndex)) return TYPE_ERROR;
+    if (isInFrontOfDot && this.reportTypeParameter(node, this.currentUri, this.currentLineIndex)) return TYPE_ERROR;
     if (this.classes.has(name)) {
       this.setResolvedSymbol(node.id, { kind: "class_ref", className: name });
       return makeClassType(name);
@@ -4647,6 +4631,7 @@ class SemanticAnalyzer {
       this.reportException(literal!, { kind: "typeParameterCaught", name: className, bound });
       return TYPE_ERROR;
     }
+    if (this.reportTypeParameter(typeNode, this.currentUri, this.currentLineIndex)) return TYPE_ERROR;
     if (className === "" || BUILTIN_CLASS_NAMES.has(className)) {
       this.reportException(literal!, { kind: "notThrowable", type: typeNode.text().trim(), place: "catch" });
       return TYPE_ERROR;
@@ -5327,7 +5312,7 @@ class SemanticAnalyzer {
 
     if (!typeNode) return TYPE_ERROR;
     const className = this.extractTypeReferenceName(typeNode);
-    if (this.reportTypeParameter(typeNode, className, this.currentUri, this.currentLineIndex)) return TYPE_ERROR;
+    if (this.reportTypeParameter(typeNode, this.currentUri, this.currentLineIndex)) return TYPE_ERROR;
 
     if (className === "String") {
       const [textType, ...furtherTypes] = argTypes;

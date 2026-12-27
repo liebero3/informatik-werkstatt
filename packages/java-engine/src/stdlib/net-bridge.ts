@@ -402,8 +402,8 @@ export const NRW_CLIENT_SOURCE = `public abstract class Client {
  */
 export function getNetStdlibSources(
   userFiles: readonly SourceFileInput[] = [],
+  userDeclared = extractDeclaredTypeNames(userFiles),
 ): readonly SourceFileInput[] {
-  const userDeclared = extractDeclaredTypeNames(userFiles);
   // Coupled bundle: if the user declares any of Server, Client, or $OideNetHub,
   // omit the entire net-bridge bundle to avoid partial-override type collisions.
   if (

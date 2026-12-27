@@ -785,7 +785,7 @@ export class JavaLanguageService {
       return { model: this.lastCache.model, root: this.lastCache.root };
     }
 
-    const files = this.buildWorkspaceFiles(uri, source, options);
+    const files = this.buildWorkspaceFiles(uri, source, { ...options, compilationMode });
     const model = analyzeProgram(files, { compilationMode });
     const unit = model.files.find((f) => f.uri === uri);
     const root = unit ? unit.parseResult.root : model.files[model.files.length - 1]!.parseResult.root;

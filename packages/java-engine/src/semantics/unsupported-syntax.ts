@@ -30,7 +30,11 @@ const VARIABLE_ARGUMENTS: Finding = {
 };
 
 /** The library of the workshop needs these classes of Java. An own class would take their place there, too. */
-export const RESERVED_CLASS_NAMES: readonly string[] = ["String", "Object", "Integer", "Double", "Math", "System"];
+export const RESERVED_CLASS_NAMES: readonly string[] = [
+  "String", "Object", "Integer", "Double", "Math", "System",
+  // Connect the library with the workshop.
+  "OideInternal", "OideInput", "OideDb", "OideTurtle", "OideGrid", "OidePixel", "OidePlot",
+];
 
 function checkTypeName(declaration: SyntaxNode, reservedNames: readonly string[]): Finding | null {
   const name = declaration
@@ -39,7 +43,7 @@ function checkTypeName(declaration: SyntaxNode, reservedNames: readonly string[]
   if (name === undefined) return null;
   return {
     feature: `eine eigene Klasse mit dem Namen '${name}'`,
-    advice: "So heißt schon eine Klasse von Java. Gib deiner Klasse einen anderen Namen.",
+    advice: `So heißt schon eine Klasse ${name.startsWith("Oide") ? "der Werkstatt" : "von Java"}. Gib deiner Klasse einen anderen Namen.`,
   };
 }
 

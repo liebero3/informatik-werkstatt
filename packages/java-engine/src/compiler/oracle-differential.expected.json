@@ -148,7 +148,7 @@
   "the values of c ? a : b and switch go to an interface that only each of them has": "J\nJ\nnone\nJ\nJJtrue\nnull anull\n",
   "constructors, records and enums that use everything Java allows": "9 10 10\nRange[from=0, to=4] 101 2 3 Pair[left=a!, right=1]\n1 9 HIGH\na\na or b\n",
   "class names in the text of objects and arrays without toString()": "Top true\nMain$Inner true\nOuter$Deep true\n[I true\n[J true\n[D true\n[Z true\n[C true\n[Ljava.lang.String; true\n[[I true\n[LMain$Inner; true\n[[LTop; true\n[LMain$Color; true\n[Ljava.lang.Integer; true\n[Main$Inner\n",
-  "a class inside a generic class hides the type parameter of the same name": "8 1 true false\n",
+  "a class inside a generic class hides the type parameter of the same name": "7 true 4\n8 6 true false\n",
   "exceptions: static methods that hide others and declare less or are not inherited": "java.io.FileNotFoundException: B.f\njava.io.FileNotFoundException: A.f\nB.p\nB.i\nI.i\nA.p\n",
   "exceptions: chains of causes with a cycle, and which classes let initCause() set the cause": "Can't overwrite cause with java.lang.Error: a true\nCan't overwrite cause with a null true\nCan't overwrite cause with java.lang.Error: a true\nok java.lang.Error: a\nok java.lang.Error: a\nok java.lang.Exception: b\nok java.lang.Exception: c\nok java.lang.Exception: b\njava.lang.Exception: a\njava.lang.Exception: b\njava.lang.Exception: c\njava.lang.Exception: b\njava.lang.Exception: c\njava.lang.Exception: b\n",
   "exceptions: UncheckedIOException needs a cause": "java.lang.NullPointerException\njava.lang.NullPointerException\njava.io.UncheckedIOException: m java.io.IOException: c\njava.io.UncheckedIOException: java.io.EOFException\nendtrue\n",

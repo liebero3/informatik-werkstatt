@@ -3672,7 +3672,17 @@ const LANGUAGE_CASES: readonly (Pick<DifferentialCase, "name" | "expectException
   {
     name: "a class inside a generic class hides the type parameter of the same name",
     source: `
-      class T { static int number = 1; }
+      class T { static int number = 1; static class Sub { int w = 5; } }
+      class Outer { static class E { int q = 7; } }
+      class Bin<E> {
+        Outer.E x = new Outer.E();
+        int f() { return x.q; }
+        boolean isOuterT(Object o) { return o instanceof Outer.E; }
+      }
+      class Shelf<K> {
+        static class K { static class Part { int v = 4; } }
+        K.Part sub = new K.Part();
+      }
       class Box<M> {
         static class M { static int number = 2; int x = 3; }
         M content = new M();
@@ -3681,12 +3691,15 @@ const LANGUAGE_CASES: readonly (Pick<DifferentialCase, "name" | "expectException
       class Bag<S> {
         S content;
         Bag(S content) { this.content = content; }
-        int read() { int S = T.number; return S; }
+        T.Sub sub = new T.Sub();
+        int read() { int S = T.number; return S + sub.w; }
         boolean isT(Object o) { return o instanceof T; }
       }
       public class Main {
         public static void main(String[] args) {
           Bag<T> bag = new Bag<>(new T());
+          Bin<String> bin = new Bin<>();
+          System.out.println(bin.f() + " " + bin.isOuterT(bin.x) + " " + new Shelf<String>().sub.v);
           System.out.println(new Box<String>().sum() + " " + bag.read() + " " + bag.isT(bag.content) + " " + bag.isT(bag));
         }
       }
@@ -3862,6 +3875,16 @@ const LANGUAGE_COMPILE_ERROR_CASES: readonly (readonly [name: string, declaratio
     "static int f() { return T.count(); }",
     "class Inner extends T { }",
   ].map((member) => [`a type parameter as a class: ${member}`, `class T { static int number; static int count() { return 1; } } class Box<T> { ${member} }`, ""] as const),
+  ...[
+    "T.Sub x;",
+    "Object f() { return new T.Sub(); }",
+    "boolean f(Object o) { return o instanceof T.Sub; }",
+    "Object f(Object o) { return (T.Sub) o; }",
+    "int f() { return T.Sub.k; }",
+    "class Inner extends T.Sub { }",
+    "class Inner implements T.I { }",
+  ].map((member) => [`a class inside a type parameter: ${member}`, `class T { static class Sub { static int k; } interface I { } } class Box<T> { ${member} }`, ""] as const),
+  ["a class inside a type parameter as a superclass", "class T { static class Sub { } } class Box<T> extends T.Sub { }", ""],
   ["a type parameter as a superclass", "class T { } class Box<T> extends T { }", ""],
   ["a type parameter as an interface of a class", "interface T { } class Box<T> implements T { }", ""],
   ["a type parameter as an interface of an interface", "interface T { } interface Box<T> extends T { }", ""],
@@ -4846,6 +4869,8 @@ const EXCEPTION_COMPILE_ERROR_CASES: readonly (readonly [string, string, string]
   ["an exception class with a type parameter", "class X<S> extends A { }", ""],
   ["a thrown type parameter nobody handles", "class X<S extends Exception> { S s; void f() { throw s; } }", ""],
   ["catch behind a catch of its superclass", "", "try { T.a(); } catch (A e) { } catch (B e) { }"],
+  ["catch of a class inside a type parameter", "class U { static class Sub extends RuntimeException { } } class X<U> { void f() { try { } catch (U.Sub e) { } } }", ""],
+  ["throws of a class inside a type parameter", "class U { static class Sub extends RuntimeException { } } class X<U> { void f() throws U.Sub { } }", ""],
   ["multi-catch of related classes", "", "try { T.a(); } catch (A | B e) { }"],
   ["assignment to a multi-catch parameter", "", "try { T.a(); } catch (A | R e) { e = null; }"],
   ["throw of a String", "", 'throw "x";'],

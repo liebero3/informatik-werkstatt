@@ -600,8 +600,8 @@ export const Q2_STDLIB_MODULES: readonly Q2StdlibModule[] = [
  */
 export function getQ2StdlibSources(
   userFiles: readonly SourceFileInput[] = [],
+  userDeclaredNames = extractDeclaredTypeNames(userFiles),
 ): readonly SourceFileInput[] {
-  const userDeclaredNames = extractDeclaredTypeNames(userFiles);
   return Q2_STDLIB_MODULES.filter((mod) => {
     if (userDeclaredNames.has(mod.className)) return false;
     // `HashMap.keys()` depends on stdlib `ArrayList<K>`, so omit `HashMap` if the user replaced `ArrayList`.

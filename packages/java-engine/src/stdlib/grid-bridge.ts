@@ -102,8 +102,8 @@ export const GRID_JAVA_SOURCE = `${GRID_ROBOT_JAVA_SOURCE}\n${GRID_WORLD_JAVA_SO
  */
 export function getGridStdlibSources(
   userFiles: readonly SourceFileInput[] = [],
+  userDeclared = extractDeclaredTypeNames(userFiles),
 ): readonly SourceFileInput[] {
-  const userDeclared = extractDeclaredTypeNames(userFiles);
   if (userDeclared.has("GridWorld") || userDeclared.has("GridRobot")) {
     return [];
   }
