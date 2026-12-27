@@ -34,6 +34,10 @@ export interface ImportLegacyDbOptions {
   readonly targetDataDir?: string;
   readonly dryRun?: boolean;
   readonly migrationsDir?: string;
+  /** Confirms that a target without a matching commit-pseudonym was filled from this source. */
+  readonly sameSource?: boolean;
+  /** Name or slug of the school for rows that name none, if there are several schools. */
+  readonly fallbackSchool?: string;
 }
 
 export interface ActiveExamViolation {
@@ -94,8 +98,12 @@ export interface AdjustedLegacyRow {
     | "renamed"
     | "attempt_archived"
     | "reference_dropped"
-    | "restriction_unreadable";
-  /** "old -> new" for renamed rows, the column name for references and restrictions. */
+    | "restriction_unreadable"
+    | "visibility_restricted";
+  /**
+   * "old -> new" for renamed rows, the column name for references and restrictions,
+   * the stored value for visibilities.
+   */
   readonly detail: string;
 }
 
@@ -812,89 +820,9 @@ const COURSE_ROLES_ASCENDING = [
 ] as const;
 type CourseRole = (typeof COURSE_ROLES_ASCENDING)[number];
 
-/** Aborts the import with a dedicated error code; the transaction is rolled back. */
 type SchoolTable = "users" | "courses";
 
-/**
- * Schools of legacy accounts and courses. A row without a known school takes the one
- * of the people in its course (or of the courses of the account). Links are followed
- * outwards from the known schools, always the highest course role first.
- */
-function resolveLegacySchools(
-  srcUsers: readonly SqlRow[],
-  srcCourses: readonly SqlRow[],
-  srcMemberships: readonly SqlRow[],
-  knownSchoolIdOf: (table: SchoolTable, row: SqlRow) => number | undefined,
-): ReadonlyMap<string, number> {
-  const courseIds = new Set(srcCourses.map((c) => asString(c["id"])));
-  const userIds = new Set(srcUsers.map((u) => asString(u["id"])));
-  const linksOf = new Map<string, Array<{ readonly to: string; readonly rank: number }>>();
-  const link = (courseId: unknown, userId: unknown, role: unknown): void => {
-    const course = asString(courseId);
-    const user = asString(userId);
-    // Placeholders like 0 must not connect the rows that share them.
-    if (!courseIds.has(course) || !userIds.has(user)) {
-      return;
-    }
-    const rank = Math.max(0, COURSE_ROLES_ASCENDING.findIndex((r) => r === role));
-    for (const [from, to] of [
-      [`courses:${course}`, `users:${user}`],
-      [`users:${user}`, `courses:${course}`],
-    ] as const) {
-      const links = linksOf.get(from);
-      if (links === undefined) {
-        linksOf.set(from, [{ to, rank }]);
-      } else {
-        links.push({ to, rank });
-      }
-    }
-  };
-  for (const c of srcCourses) {
-    link(c["id"], c["lehrkraft_id"], "teacher");
-    link(c["id"], c["zweitlehrkraft_id"], "co_teacher");
-  }
-  for (const m of srcMemberships) {
-    link(m["course_id"], m["user_id"], m["role"]);
-  }
-  for (const u of srcUsers) {
-    link(u["klasse_id"], u["id"], "student");
-  }
-
-  const schoolIds = new Map<string, number>();
-  // First in, first out: direct links to a known school come before detours.
-  const openByRank = COURSE_ROLES_ASCENDING.map(() => ({
-    links: [] as Array<{ readonly to: string; readonly schoolId: number }>,
-    next: 0,
-  }));
-  const settle = (key: string, schoolId: number): void => {
-    schoolIds.set(key, schoolId);
-    for (const { to, rank } of linksOf.get(key) ?? []) {
-      openByRank[rank]!.links.push({ to, schoolId });
-    }
-  };
-  for (const [table, rows] of [
-    ["courses", srcCourses],
-    ["users", srcUsers],
-  ] as const) {
-    for (const row of rows) {
-      const schoolId = knownSchoolIdOf(table, row);
-      if (schoolId !== undefined) {
-        settle(`${table}:${asString(row["id"])}`, schoolId);
-      }
-    }
-  }
-  for (;;) {
-    const open = openByRank.findLast((o) => o.next < o.links.length);
-    if (open === undefined) {
-      return schoolIds;
-    }
-    const { to, schoolId } = open.links[open.next++]!;
-    if (!schoolIds.has(to)) {
-      settle(to, schoolId);
-    }
-  }
-}
-
+/** Aborts the import with a dedicated error code; the transaction is rolled back. */
 class ImportAbortError extends Error {
   readonly code: string;
 
@@ -926,10 +854,6 @@ const IMPORT_TARGET_TABLES = [
   "agent_keys",
 ];
 
-/** Import log tables that can identify a legacy database; the most reliable one first. */
-const IDENTITY_TABLES = ["users", "courses", "database_templates", "schools"] as const;
-type IdentityTable = (typeof IDENTITY_TABLES)[number];
-
 /** Any row in these tables means that the target is already in use. */
 const TARGET_CONTENT_TABLES = [
   "users",
@@ -947,8 +871,8 @@ const TARGET_CONTENT_TABLES = [
  */
 function assertTargetAcceptsImport(
   targetDb: DatabaseSync,
-  sourceIdentityRows: Readonly<Record<IdentityTable, readonly SqlRow[]>>,
   sourceCommitPseudonym: string | null,
+  sameSourceConfirmed: boolean,
 ): void {
   const tables = getTableNames(targetDb);
   if (tables.size === 0) {
@@ -995,65 +919,18 @@ function assertTargetAcceptsImport(
     return;
   }
 
-  const sourceMismatch = (detail: string): ImportAbortError =>
-    new ImportAbortError(
-      "source_mismatch",
-      `Target database was filled from a different legacy database (${detail}).`,
-    );
   if (secretsDiffer) {
-    throw sourceMismatch("commit-pseudonym differs");
+    throw new ImportAbortError(
+      "source_mismatch",
+      "Target database was filled from a different legacy database (commit-pseudonym differs).",
+    );
   }
-  if (bothHaveSecret) {
-    return;
-  }
-  // Without the secret, the imported rows have to prove that both belong together:
-  // accounts if there are any, otherwise the next best kind of row.
-  const table = IDENTITY_TABLES.find(
-    (t) =>
-      targetDb
-        .prepare(`SELECT 1 FROM ${IMPORT_MAP_TABLE} WHERE legacy_table = ? LIMIT 1`)
-        .get(t) !== undefined,
-  );
-  if (table === undefined) {
-    throw sourceMismatch("nothing in the import log identifies the first one");
-  }
-  const importedRow = targetDb.prepare(
-    `SELECT content_sha256 FROM ${IMPORT_MAP_TABLE} WHERE legacy_table = ? AND legacy_id = ?`,
-  );
-  const renameHint =
-    "if it was only renamed, restore its old name in a copy of the legacy database";
-  for (const t of IDENTITY_TABLES) {
-    let same = 0;
-    const renamed: string[] = [];
-    for (const row of sourceIdentityRows[t]) {
-      const legacyId = asString(row["id"]);
-      const known = importedRow.get(t, legacyId) as
-        | { content_sha256: string | null }
-        | undefined;
-      if (known === undefined) {
-        continue;
-      }
-      if (known.content_sha256 === legacyIdentitySha(t, row)) {
-        same += 1;
-      } else {
-        renamed.push(legacyId);
-      }
-    }
-    if (t === table && renamed.length > 0) {
-      throw sourceMismatch(
-        `${t}: legacy row #${renamed[0]} has another name than in the first import; ${renameHint}`,
-      );
-    }
-    if (t === table && same === 0) {
-      throw sourceMismatch(`no row of ${t} in common with the first import`);
-    }
-    // A standard account like "admin" exists in many databases, so the other kinds
-    // of rows must not contradict it completely.
-    if (same === 0 && renamed.length > 0) {
-      throw sourceMismatch(
-        `${t}: every known legacy row has another name than in the first import, e.g. #${renamed[0]}; ${renameHint}`,
-      );
-    }
+  // Names and ids are no proof: accounts like "admin" #1 exist in many databases.
+  if (!bothHaveSecret && !sameSourceConfirmed) {
+    throw new ImportAbortError(
+      "source_unproven",
+      "Target database already contains an import, and without a commit-pseudonym on both sides nothing proves that it came from this legacy database. Repeat the import with --same-source only if you are sure: rows of a different database would be mixed up with the imported ones.",
+    );
   }
 }
 
@@ -1067,15 +944,6 @@ function legacySecretValue(secret: SqlRow): string | null {
 
 function legacyUsername(user: SqlRow): string {
   return (asNullableString(user["username"]) ?? `user_${asString(user["id"])}`).trim();
-}
-
-/** Identifies a legacy row in the import log, whatever it is called in the target. */
-function legacyIdentitySha(table: IdentityTable, row: SqlRow): string {
-  return sha256Hex(
-    table === "users"
-      ? legacyUsername(row).toLowerCase()
-      : JSON.stringify([asString(row["title"] ?? row["name"]), asString(row["created_at"])]),
-  );
 }
 
 /** The name itself, or the first free variant with the legacy id as suffix. */
@@ -1438,24 +1306,46 @@ function remapAgentKeyRestrictions(
   }
 }
 
-function sanitizeAgentScopesJson(raw: unknown): string {
+function sanitizeAgentScopesJson(raw: unknown, onUnreadable: () => void): string {
   const fallback = '["submissions:read","hints:draft"]';
-  const str = asNullableString(raw);
-  if (str === null || str.trim().length === 0) {
+  if (raw === null || raw === undefined || (typeof raw === "string" && raw.trim() === "")) {
     return fallback;
   }
   try {
-    const parsed = JSON.parse(str) as unknown;
+    const parsed = JSON.parse(asString(raw)) as unknown;
     if (!Array.isArray(parsed)) {
-      return fallback;
+      onUnreadable();
+      return "[]";
     }
     const valid = parsed.filter(
       (item): item is string => typeof item === "string" && item.trim().length > 0,
     );
     return JSON.stringify(valid);
   } catch {
-    return fallback;
+    onUnreadable();
+    return "[]";
   }
+}
+
+const ISSUE_VISIBILITIES = ["student_visible", "teacher_only", "draft"] as const;
+
+/** Feedback never becomes visible to students unless the legacy database says so. */
+function legacyIssueVisibility(
+  row: SqlRow,
+  onRestricted: (visibility: string) => void,
+): (typeof ISSUE_VISIBILITIES)[number] {
+  const raw = asString(row["visibility"]).trim().toLowerCase();
+  const known = ISSUE_VISIBILITIES.find((v) => v === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const byAgent = asString(row["author_kind"]).trim().toLowerCase() === "agent";
+  if (!("visibility" in row) && !byAgent) {
+    return "student_visible"; // this legacy version had no hidden feedback
+  }
+  const visibility = byAgent ? "draft" : "teacher_only";
+  onRestricted(visibility);
+  return visibility;
 }
 
 function fileHasShowcaseOptOut(content: string): boolean {
@@ -1489,6 +1379,11 @@ export function describeImportWarnings(report: ImportLegacyDbReport): string[] {
     } else if (row.change === "restriction_unreadable") {
       group(
         `${row.table}.${row.detail}: unreadable restriction, the key gets no access`,
+        row.legacyId,
+      );
+    } else if (row.change === "visibility_restricted") {
+      group(
+        `${row.table}: visibility missing or unreadable, stored as ${row.detail}`,
         row.legacyId,
       );
     } else if (row.change === "attempt_archived") {
@@ -1744,13 +1639,6 @@ export function importLegacyDatabase(
       }
     }
 
-    const sourceIdentityRows = {
-      users: srcUsers,
-      courses: srcCourses,
-      database_templates: srcDbTemplates,
-      schools: srcSchools,
-    };
-
     // Collect valid source ID sets for dangling-ref normalization
     const validSchoolIds = new Set(srcSchools.map((r) => asString(r["id"])));
     const validUserIds = new Set(srcUsers.map((r) => asString(r["id"])));
@@ -1840,7 +1728,7 @@ export function importLegacyDatabase(
       let existingTarget: DatabaseSync | null = null;
       try {
         existingTarget = new DatabaseSync(targetPath, { readOnly: true });
-        assertTargetAcceptsImport(existingTarget, sourceIdentityRows, sourceCommitPseudonym);
+        assertTargetAcceptsImport(existingTarget, sourceCommitPseudonym, options.sameSource === true);
         if (getTableNames(existingTarget).has("blobs")) {
           const rows = existingTarget
             .prepare("SELECT sha256, compression, size_bytes FROM blobs")
@@ -2245,7 +2133,7 @@ export function importLegacyDatabase(
       inTransaction = true;
       targetDb.exec("PRAGMA defer_foreign_keys = ON;");
       // Checked again under the write lock in case a server wrote in the meantime.
-      assertTargetAcceptsImport(targetDb, sourceIdentityRows, sourceCommitPseudonym);
+      assertTargetAcceptsImport(targetDb, sourceCommitPseudonym, options.sameSource === true);
       applyMigrations(targetDb, options.migrationsDir ?? defaultMigrationsDir());
 
       const mapper = new LegacyIdMapper(targetDb);
@@ -2403,13 +2291,7 @@ export function importLegacyDatabase(
               .lastInsertRowid;
             incImported("schools");
           }
-          mapper.add(
-            "schools",
-            legacyId,
-            "schools",
-            schoolId,
-            legacyIdentitySha("schools", sch),
-          );
+          mapper.add("schools", legacyId, "schools", schoolId);
           markAdded("schools");
         }
       }
@@ -2428,20 +2310,63 @@ export function importLegacyDatabase(
       };
       const schoolIdOfTarget = (table: SchoolTable, id: number): number =>
         (selectSchoolId[table].get(id) as { school_id: number }).school_id;
-      const legacySchoolIds = resolveLegacySchools(
-        srcUsers,
-        srcCourses,
-        srcMemberships,
-        (table, row) => {
-          // Rows of an earlier run stay where the target has them.
-          const targetId = mapper.get(table, asString(row["id"]));
-          return targetId !== undefined
-            ? schoolIdOfTarget(table, targetId)
-            : mapper.get("schools", asString(row["school_id"]));
-        },
-      );
-      const schoolIdOf = (table: SchoolTable, row: SqlRow): number =>
-        legacySchoolIds.get(`${table}:${asString(row["id"])}`) ?? defaultSchoolId;
+      const targetSchools = targetDb
+        .prepare("SELECT id, slug, name FROM schools ORDER BY id")
+        .all() as Array<{ id: number; slug: string; name: string }>;
+      const schoolChoices = `Schools: ${targetSchools.map((t) => `${t.slug} ("${t.name}")`).join(", ")}.`;
+      let fallbackSchoolId = srcSchools.length > 1 ? undefined : defaultSchoolId;
+      if (options.fallbackSchool !== undefined) {
+        const chosen = targetSchools.filter(
+          (t) => t.slug === options.fallbackSchool || t.name === options.fallbackSchool,
+        );
+        if (chosen.length !== 1) {
+          throw new ImportAbortError(
+            "fallback_school_unknown",
+            `--fallback-school '${options.fallbackSchool}' matches ${chosen.length} schools instead of one. ${schoolChoices}`,
+          );
+        }
+        fallbackSchoolId = chosen[0]!.id;
+      }
+      // With several schools a wrong guess would show people the data of another school.
+      if (fallbackSchoolId === undefined) {
+        const lost: string[] = [];
+        for (const [table, legacyKey, rows] of [
+          ["users", "users", srcUsers],
+          [srcCoursesTable ?? "courses", "courses", srcCourses],
+          [
+            "database_templates",
+            "database_templates",
+            // Templates with an owner belong to the school of this account.
+            preparedDbTemplates
+              .map(({ row }) => row)
+              .filter((row) => {
+                const ownerId = asString(row["owner_id"]);
+                return !validUserIds.has(ownerId) || mapper.stateOf("users", ownerId) === "removed";
+              }),
+          ],
+        ] as const) {
+          const ids = rows
+            .filter(
+              (row) =>
+                mapper.stateOf(legacyKey, asString(row["id"])) === "new" &&
+                mapper.get("schools", asString(row["school_id"])) === undefined,
+            )
+            .map((row) => `#${asString(row["id"])}`);
+          if (ids.length > 0) {
+            lost.push(
+              `${table} ${ids.slice(0, 5).join(", ")}${ids.length > 5 ? ", ..." : ""} (${ids.length} row(s))`,
+            );
+          }
+        }
+        if (lost.length > 0) {
+          throw new ImportAbortError(
+            "school_unknown",
+            `The legacy database has several schools, but these rows name none that exists: ${lost.join("; ")}. Set their school_id in a copy of the legacy database, or put all of them into one school with --fallback-school <slug or name>. ${schoolChoices}`,
+          );
+        }
+      }
+      const schoolIdOf = (row: SqlRow): number =>
+        mapper.get("schools", asString(row["school_id"])) ?? fallbackSchoolId ?? defaultSchoolId;
       const hasUnknownSchool = (row: SqlRow): boolean =>
         srcSchools.length > 0 &&
         asNullableString(row["school_id"]) !== null &&
@@ -2458,7 +2383,7 @@ export function importLegacyDatabase(
         `${schoolId}:${username.toLowerCase()}`;
       // Generated names must not take away a name that another legacy account has.
       const legacyUsernames = new Set(
-        srcUsers.map((u) => usernameKey(schoolIdOf("users", u), legacyUsername(u))),
+        srcUsers.map((u) => usernameKey(schoolIdOf(u), legacyUsername(u))),
       );
       const importedUserIds = new Set(
         srcUsers.map((u) => mapper.get("users", asString(u["id"]))),
@@ -2478,7 +2403,7 @@ export function importLegacyDatabase(
         if (!needsImport("users", u)) {
           continue;
         }
-        const schoolId = schoolIdOf("users", u);
+        const schoolId = schoolIdOf(u);
         const wantedUsername = legacyUsername(u);
         let username = wantedUsername;
         const holder = targetUsernames.get(usernameKey(schoolId, username));
@@ -2539,13 +2464,7 @@ export function importLegacyDatabase(
           normalizeIsoTimestamp(u["created_at"], nowIso),
           normalizeIsoTimestamp(u["updated_at"], nowIso),
         );
-        const userId = mapper.add(
-          "users",
-          legacyId,
-          "users",
-          res.lastInsertRowid,
-          legacyIdentitySha("users", u),
-        );
+        const userId = mapper.add("users", legacyId, "users", res.lastInsertRowid);
         importedUserIds.add(userId);
         targetUsernames.set(usernameKey(schoolId, username), userId);
         incImported("users");
@@ -2573,7 +2492,7 @@ export function importLegacyDatabase(
         if (!needsImport(srcCoursesTable!, c, "courses")) {
           continue;
         }
-        const schoolId = schoolIdOf("courses", c);
+        const schoolId = schoolIdOf(c);
         if (hasUnknownSchool(c)) {
           adjustRow(srcCoursesTable!, c, "reference_dropped", "school_id");
         }
@@ -2613,13 +2532,7 @@ export function importLegacyDatabase(
           normalizeIsoTimestamp(c["created_at"], nowIso),
           normalizeIsoTimestamp(c["updated_at"], nowIso),
         );
-        mapper.add(
-          "courses",
-          legacyId,
-          "courses",
-          res.lastInsertRowid,
-          legacyIdentitySha("courses", c),
-        );
+        mapper.add("courses", legacyId, "courses", res.lastInsertRowid);
         incImported("courses");
         markAdded(srcCoursesTable!);
       }
@@ -2758,7 +2671,7 @@ export function importLegacyDatabase(
           ownerLegacyId !== null ? (mapper.get("users", ownerLegacyId) ?? null) : null;
         const schoolId =
           mapper.get("schools", asString(tpl["school_id"])) ??
-          (ownerId !== null ? schoolIdOfTarget("users", ownerId) : defaultSchoolId);
+          (ownerId !== null ? schoolIdOfTarget("users", ownerId) : schoolIdOf(tpl));
         const title = asString(tpl["name"] ?? tpl["title"], `Database ${legacyId}`);
         const wantedSlug = slugify(
           asString(tpl["slug"], `legacy-db/${title}-${legacyId}`),
@@ -2800,7 +2713,6 @@ export function importLegacyDatabase(
           legacyId,
           "templates",
           res.lastInsertRowid,
-          legacyIdentitySha("database_templates", tpl),
         );
         insertTemplateRev.run(
           targetId,
@@ -3171,7 +3083,7 @@ export function importLegacyDatabase(
            workspace_id, number, target_ref_json, orig_target_ref_json,
            category, visibility, title, body, author_kind, author_user_id,
            author_name, status, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, 'student_visible', ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       for (const iss of srcIssues) {
         const legacyId = asString(iss["id"]);
@@ -3212,6 +3124,9 @@ export function importLegacyDatabase(
           targetRefJson,
           targetRefJson,
           category,
+          legacyIssueVisibility(iss, (visibility) =>
+            adjustRow("workspace_issues", iss, "visibility_restricted", visibility),
+          ),
           asNullableString(iss["title"]),
           asString(firstFilled(iss["body"], iss["text"])),
           authorKind,
@@ -3239,8 +3154,8 @@ export function importLegacyDatabase(
 
       const insertIssueComment = targetDb.prepare(
         `INSERT INTO workspace_issue_comments (
-           issue_id, author_kind, author_user_id, author_name, body, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?)`,
+           issue_id, author_kind, author_user_id, author_name, visibility, body, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
       );
       for (const cm of srcIssueComments) {
         const legacyId = asString(cm["id"]);
@@ -3275,6 +3190,9 @@ export function importLegacyDatabase(
           authorKind,
           authorUserId,
           asString(cm["author_name"], "Teacher"),
+          legacyIssueVisibility(cm, (visibility) =>
+            adjustRow("workspace_issue_comments", cm, "visibility_restricted", visibility),
+          ),
           asString(firstFilled(cm["body"], cm["text"])),
           normalizeIsoTimestamp(cm["created_at"], nowIso),
         );
@@ -3502,7 +3420,9 @@ export function importLegacyDatabase(
             ? rawProfile
             : "interactive-mcp";
 
-        const scopesJson = sanitizeAgentScopesJson(ak["scopes_json"]);
+        const scopesJson = sanitizeAgentScopesJson(ak["scopes_json"], () =>
+          adjustRow("agent_keys", ak, "restriction_unreadable", "scopes"),
+        );
 
         const res = insertAgentKey.run(
           publicId,

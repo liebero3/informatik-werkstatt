@@ -22,7 +22,10 @@ function printUsage(): void {
       "                       --overwrite        Replace changes made in the cockpit since the last sync",
       "                       --archive-missing  Archive synced assignments that are no longer in the directory",
       "  oide mcp             Start the thin stdio JSON-RPC 2.0 MCP adapter (requires OIDE_API_URL and OIDE_AGENT_TOKEN)",
-      "  oide import-legacy-db --source <legacy.db> --target <target.db> [--data-dir <legacy-data>] [--target-data-dir <new-data>] [--dry-run] [--json]",
+      "  oide import-legacy-db --source <legacy.db> --target <target.db> [--data-dir <legacy-data>] [--target-data-dir <new-data>] [--same-source] [--fallback-school <school>] [--dry-run] [--json]",
+      "                       --same-source      Repeat an import although no commit-pseudonym proves that the target came from this legacy database",
+      "                       --fallback-school  Name or slug of the school for rows that name none, if there are several schools",
+      "                       --dry-run          Only report what would change",
       "",
     ].join("\n"),
   );
@@ -48,46 +51,23 @@ function parseSyncArgs(args: readonly string[]) {
   }).values;
 }
 
-function parseImportArgs(args: readonly string[]): {
-  source?: string;
-  target?: string;
-  dataDir?: string;
-  targetDataDir?: string;
-  dryRun: boolean;
-  json: boolean;
-} {
-  let source: string | undefined;
-  let target: string | undefined;
-  let dataDir: string | undefined;
-  let targetDataDir: string | undefined;
-  let dryRun = false;
-  let json = false;
-
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i];
-    if (arg === "--source" && i + 1 < args.length) {
-      source = args[++i];
-    } else if (arg === "--target" && i + 1 < args.length) {
-      target = args[++i];
-    } else if (arg === "--data-dir" && i + 1 < args.length) {
-      dataDir = args[++i];
-    } else if (arg === "--target-data-dir" && i + 1 < args.length) {
-      targetDataDir = args[++i];
-    } else if (arg === "--dry-run") {
-      dryRun = true;
-    } else if (arg === "--json") {
-      json = true;
-    }
-  }
-
-  return {
-    ...(source !== undefined ? { source } : {}),
-    ...(target !== undefined ? { target } : {}),
-    ...(dataDir !== undefined ? { dataDir } : {}),
-    ...(targetDataDir !== undefined ? { targetDataDir } : {}),
-    dryRun,
-    json,
-  };
+/** Unknown options are an error: `--dryrun` must never start a real import. */
+function parseImportArgs(args: readonly string[]) {
+  return parseArgs({
+    args: [...args],
+    strict: true,
+    allowPositionals: false,
+    options: {
+      source: { type: "string" },
+      target: { type: "string" },
+      "data-dir": { type: "string" },
+      "target-data-dir": { type: "string" },
+      "same-source": { type: "boolean", default: false },
+      "fallback-school": { type: "string" },
+      "dry-run": { type: "boolean", default: false },
+      json: { type: "boolean", default: false },
+    },
+  }).values;
 }
 
 export async function runCli(
@@ -165,7 +145,19 @@ export async function runCli(
   }
 
   if (command === "import-legacy-db") {
-    const parsed = parseImportArgs(rest);
+    let parsed: ReturnType<typeof parseImportArgs>;
+    try {
+      parsed = parseImportArgs(rest);
+    } catch (err: unknown) {
+      process.stderr.write(
+        `[oide import-legacy-db] ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+      printUsage();
+      return 1;
+    }
+    const dataDir = parsed["data-dir"];
+    const targetDataDir = parsed["target-data-dir"];
+    const fallbackSchool = parsed["fallback-school"];
     if (!parsed.source || !parsed.target) {
       process.stderr.write(
         "[oide import-legacy-db] Missing required --source <legacy.db> and --target <target.db> arguments.\n",
@@ -175,11 +167,11 @@ export async function runCli(
     const report = importLegacyDatabase({
       sourcePath: parsed.source,
       targetPath: parsed.target,
-      ...(parsed.dataDir !== undefined ? { dataDir: parsed.dataDir } : {}),
-      ...(parsed.targetDataDir !== undefined
-        ? { targetDataDir: parsed.targetDataDir }
-        : {}),
-      dryRun: parsed.dryRun,
+      ...(dataDir !== undefined ? { dataDir } : {}),
+      ...(targetDataDir !== undefined ? { targetDataDir } : {}),
+      ...(fallbackSchool !== undefined ? { fallbackSchool } : {}),
+      sameSource: parsed["same-source"],
+      dryRun: parsed["dry-run"],
     });
 
     if (parsed.json) {
