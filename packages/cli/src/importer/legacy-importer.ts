@@ -1598,7 +1598,8 @@ export function importLegacyDatabase(
         table,
         rows: readAllRows(sourceDb, table),
         examIdColumn,
-        examTable: tables.has(examTable) ? examTable : examGenerations[0]?.table,
+        // Ids of the two generations overlap: never look an exam up in the other one.
+        examTable,
       }));
     const srcAgentKeys = tables.has("agent_keys")
       ? readAllRows(sourceDb, "agent_keys")
@@ -2079,17 +2080,7 @@ export function importLegacyDatabase(
     // =========================================================================
     // PHASE 3: Single Atomic Target Transaction (BEGIN IMMEDIATE ... COMMIT)
     // =========================================================================
-    // A dry run does the same work on a copy in memory and leaves the target alone.
     const targetIsNewFile = !dryRun && !existsSync(targetPath);
-    if (dryRun) {
-      targetDb = openDryRunTarget(targetPath);
-    } else {
-      mkdirSync(path.dirname(targetPath), { recursive: true });
-      targetDb = new DatabaseSync(targetPath);
-      targetDb.exec("PRAGMA journal_mode = WAL;");
-    }
-    targetDb.exec("PRAGMA foreign_keys = ON;");
-
     const nowIso = new Date().toISOString();
     const importedRowCounts: Record<string, number> = {};
     const incImported = (table: string, delta = 1): void => {
@@ -2128,6 +2119,16 @@ export function importLegacyDatabase(
     let inTransaction = false;
 
     try {
+      // A dry run does the same work on a copy in memory and leaves the target alone.
+      if (dryRun) {
+        targetDb = openDryRunTarget(targetPath);
+      } else {
+        mkdirSync(path.dirname(targetPath), { recursive: true });
+        targetDb = new DatabaseSync(targetPath);
+        targetDb.exec("PRAGMA journal_mode = WAL;");
+      }
+      targetDb.exec("PRAGMA foreign_keys = ON;");
+
       targetDb.exec("BEGIN IMMEDIATE;");
       inTransaction = true;
       targetDb.exec("PRAGMA defer_foreign_keys = ON;");
@@ -3248,8 +3249,7 @@ export function importLegacyDatabase(
             continue;
           }
           const examLegacyId = examLegacyIdOf(att);
-          const examId =
-            examTable !== undefined ? mapper.get(examTable, examLegacyId) : undefined;
+          const examId = mapper.get(examTable, examLegacyId);
           const userLegacyId = asString(att["user_id"]);
           const userId = mapper.get("users", userLegacyId);
           if (examId === undefined || userId === undefined) {
@@ -3258,7 +3258,7 @@ export function importLegacyDatabase(
               table,
               att,
               examId === undefined
-                ? mapper.missingReason(examTable ?? "exams", examLegacyId)
+                ? mapper.missingReason(examTable, examLegacyId)
                 : mapper.missingReason("users", userLegacyId),
             );
             continue;
@@ -3411,13 +3411,13 @@ export function importLegacyDatabase(
     } catch (err: unknown) {
       if (inTransaction) {
         try {
-          targetDb.exec("ROLLBACK;");
+          targetDb?.exec("ROLLBACK;");
         } catch {
           // ignore rollback errors if SQLite already rolled back
         }
       }
       // Remove the file this run created, unless someone else filled it meanwhile.
-      if (targetIsNewFile && getTableNames(targetDb).size === 0) {
+      if (targetDb !== null && targetIsNewFile && getTableNames(targetDb).size === 0) {
         targetDb.close();
         targetDb = null;
         for (const suffix of ["", "-wal", "-shm"]) {

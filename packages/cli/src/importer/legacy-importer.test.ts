@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -793,6 +794,44 @@ describe("Deterministic 1-Shot Legacy DB Importer", () => {
         expect(report.ok).toBe(false);
         expect(report.errorCode).toBe("target_unreadable");
       }
+    });
+
+    it("reports a target that cannot be written instead of throwing", () => {
+      const fx = setup(SCHEMA, LEON);
+      const readOnlyTarget = path.join(fx.rootDir, "readonly.db");
+      writeFileSync(readOnlyTarget, "");
+      chmodSync(readOnlyTarget, 0o444);
+      const file = path.join(fx.rootDir, "file");
+      writeFileSync(file, "x");
+      for (const targetPath of [readOnlyTarget, path.join(file, "target.db")]) {
+        const report = importLegacyDatabase({ sourcePath: fx.sourcePath, targetPath });
+        expect(report.ok).toBe(false);
+        expect(report.exitCode).toBe(EXIT_CODE_ERROR);
+        expect(report.errorCode).toBe("import_transaction_failed");
+      }
+      expect(readFileSync(readOnlyTarget).byteLength).toBe(0);
+      expect(readFileSync(file, "utf8")).toBe("x");
+    });
+
+    it.each([
+      ["pruefung_attempts", "pruefung_id", "exams"],
+      ["exam_attempts", "exam_id", "pruefungen"],
+    ])("never assigns %s to an exam of the other generation", (attempts, examId, exams) => {
+      const fx = setup(
+        `${SCHEMA}
+         CREATE TABLE ${exams} (id INTEGER PRIMARY KEY, course_id INTEGER, title TEXT, state TEXT);
+         CREATE TABLE ${attempts} (id INTEGER PRIMARY KEY, ${examId} INTEGER, user_id INTEGER, state TEXT);`,
+        {
+          ...LEON,
+          classes: [{ id: 1, name: "Fremder Kurs" }],
+          [exams]: [{ id: 1, course_id: 1, title: "Andere Klausur", state: "closed" }],
+          [attempts]: [{ id: 1, [examId]: 1, user_id: 1, state: "frozen" }],
+        },
+      );
+      expect(fx.run().transfer?.skippedRows).toEqual([
+        { table: attempts, legacyId: "1", reason: "dangling_reference" },
+      ]);
+      expect(fx.query("SELECT * FROM exam_attempts")).toEqual([]);
     });
 
     it("refuses a second import from a different legacy database", () => {
