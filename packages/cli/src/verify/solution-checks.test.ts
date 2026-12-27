@@ -504,6 +504,25 @@ describe("oide verify on damaged copies of the sample curriculum", SLOW, () => {
     expect(verifyTask(PYTHON).diagnostics).toEqual([]);
   });
 
+  it("finds the entry page of web projects regardless of the case of the file name", () => {
+    edit(`${PYTHON}/oide.yaml`, "module: python", "module: web");
+    edit(`${PYTHON}/oide.yaml`, "files:", "  web:\n    entryHtml: index.html\nfiles:");
+    const project = JSON.stringify({
+      schema: "oide.web.v1",
+      entryHtml: "index.html",
+      files: [{ path: "index.html", mimeType: "text/html", content: "<p>Hallo</p>" }],
+    });
+    remove(`${PYTHON}/solution/main.py`);
+    write(`${PYTHON}/solution/PROJEKT.WEB.JSON`, project);
+    write(`${PYTHON}/starter/PROJEKT.WEB.JSON`, project);
+    expect(codes(verifyTask(PYTHON).diagnostics)).toEqual([]);
+
+    remove(`${PYTHON}/solution/PROJEKT.WEB.JSON`);
+    remove(`${PYTHON}/starter/PROJEKT.WEB.JSON`);
+    write(`${PYTHON}/solution/seite.html`, "<p>Hallo</p>\n");
+    expect(codes(verifyTask(PYTHON).diagnostics)).toEqual(["ENTRY_FILE_MISSING"]);
+  });
+
   it("does not read seeds outside of the task directory", () => {
     const outside = mkdtempSync(path.join(os.tmpdir(), "oide-verify-outside-"));
     try {

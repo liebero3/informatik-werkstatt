@@ -604,7 +604,7 @@ export function checkTaskContents(contents: TaskContents): VerifyDiagnostic[] {
     const files = moduleFiles(module, [...contents.starter, ...(contents.solution ?? [])]);
     // `*.web.json` projects name their entry page themselves.
     const found = files.some(
-      (f) => f.name.endsWith(".json") || f.name === path.posix.normalize(entryHtml),
+      (f) => f.name.toLowerCase().endsWith(".json") || f.name === path.posix.normalize(entryHtml),
     );
     if (!found) {
       diagnostics.push(
