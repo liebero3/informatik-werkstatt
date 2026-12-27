@@ -4,6 +4,7 @@ import {
   ModuleKindSchema,
   PedagogicalPresetSchema,
 } from "./common.js";
+import { TaskHintsSchema } from "./task-hints.js";
 
 /**
  * API version literal for all Course-as-Code YAML manifests.
@@ -184,16 +185,7 @@ export const OideTaskYamlV1Schema = Type.Object({
       ),
     }),
   ),
-  hints: Type.Optional(
-    Type.Array(
-      Type.Object({
-        level: Type.Integer({ minimum: 1 }),
-        unlockAfterFailedRuns: Type.Optional(Type.Integer({ minimum: 0 })),
-        title: Type.String({ minLength: 1 }),
-        body: Type.String({ minLength: 1 }),
-      }),
-    ),
-  ),
+  hints: Type.Optional(TaskHintsSchema),
   exam: Type.Optional(
     Type.Object({
       mode: Type.Union([

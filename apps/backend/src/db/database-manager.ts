@@ -69,11 +69,12 @@ export class DatabaseManager {
   }
 
   private configureWriteHandle(db: DatabaseSync): void {
+    // busy_timeout comes first: switching to WAL already needs a lock that another process may hold.
     db.exec(`
+      PRAGMA busy_timeout = 5000;
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
       PRAGMA foreign_keys = ON;
-      PRAGMA busy_timeout = 5000;
       PRAGMA cache_size = -32000;
       PRAGMA mmap_size = 134217728;
       PRAGMA wal_autocheckpoint = 1000;

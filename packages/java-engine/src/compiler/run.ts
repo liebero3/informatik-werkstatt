@@ -9,8 +9,10 @@ import type { CompilationUnitMode, Diagnostic } from "../contracts/index.js";
 import { analyzeProgram, type SourceFileInput } from "../semantics/index.js";
 import {
   RegisterVm,
+  VmTrapKind,
   VmYield,
   type HeapArenaOptions,
+  type VmRunResult,
   type VmTrap,
 } from "../vm/index.js";
 import { compileToBytecode, type CompiledJavaArtifact } from "./compiler.js";
@@ -30,6 +32,13 @@ export interface CompileAndRunOptions {
   readonly debug?: boolean;
   /** Maximum bytecode instructions to execute (default: 5_000_000). */
   readonly stepBudget?: number;
+  /**
+   * Stop after this many milliseconds of running (`exitStatus: "time_limit"`); not in debug mode.
+   * For long runs in the browser: such a run also frees unused text on the way and stops when it
+   * keeps or prints too much. These limits count objects and characters, not real memory: a run
+   * that exhausts them took up to about 900 MB in Chromium. Without it only `stepBudget` applies.
+   */
+  readonly timeLimitMs?: number;
   /** Maximum call stack depth (default: 1024). */
   readonly maxCallDepth?: number;
   /** Optional HeapArena options. */
@@ -54,6 +63,8 @@ export interface CompileAndRunOptions {
   readonly interactiveInput?: boolean;
   /** Optional synchronous callback invoked when stdin is exhausted; return `null` for EOF. */
   readonly onReadLine?: (prompt: string) => string | null;
+  /** Start value of `Math.random()`; equal seeds give equal sequences. */
+  readonly randomSeed?: number;
 }
 
 export type JavaExecutionExitStatus =
@@ -61,6 +72,8 @@ export type JavaExecutionExitStatus =
   | "compile_error"
   | "trap"
   | "step_limit"
+  | "time_limit"
+  | "output_limit"
   | "awaiting_input";
 
 export interface JavaExecutionResult {
@@ -78,6 +91,38 @@ export interface JavaExecutionResult {
   readonly readString?: (objId: number) => string | null;
 }
 
+/** Bytecode instructions between two looks at the clock (about a millisecond). */
+const STEPS_PER_SLICE = 100_000;
+/** Longest console output of a run with `timeLimitMs`. */
+const MAX_TIMED_OUTPUT_LENGTH = 2_000_000;
+/** New objects after which a run with `timeLimitMs` frees the unused ones. */
+const TIMED_RUN_GC_INTERVAL = 100_000;
+
+function runWithTimeLimit(
+  vm: RegisterVm,
+  runtime: JavaHostRuntime,
+  stepBudget: number,
+  timeLimitMs: number,
+): { readonly result: VmRunResult; readonly limit?: "time_limit" | "output_limit" } {
+  const deadline = Date.now() + timeLimitMs;
+  for (;;) {
+    const result = vm.runSlice(Math.min(STEPS_PER_SLICE, stepBudget - vm.executedSteps));
+    if (runtime.isOutputFull()) return { result, limit: "output_limit" };
+    if (result.yield !== VmYield.StepLimit) return { result };
+    if (!runtime.releaseUnusedText(vm)) {
+      const trap: VmTrap = {
+        kind: VmTrapKind.OutOfMemoryError,
+        message: "Das Programm speichert zu viel Text gleichzeitig. Vielleicht enthält es eine Endlosschleife.",
+        functionId: vm.currentFunctionId,
+        pc: vm.currentPc,
+      };
+      return { result: { ...result, yield: VmYield.Trapped, trap } };
+    }
+    if (vm.executedSteps >= stepBudget) return { result };
+    if (Date.now() >= deadline) return { result, limit: "time_limit" };
+  }
+}
+
 /**
  * Parse, semantically analyze, compile to verified 32-bit register bytecode,
  * and execute one or more Java source files on `RegisterVm`.
@@ -86,6 +131,15 @@ export function compileAndRunJava(
   files: string | readonly SourceFileInput[],
   options: CompileAndRunOptions = {},
 ): JavaExecutionResult {
+  const { stepBudget = 5_000_000 } = options;
+  const timeLimitMs = options.debug ? undefined : options.timeLimitMs;
+  if (!(stepBudget >= 0)) {
+    throw new RangeError(`stepBudget must not be negative or NaN: ${stepBudget}`);
+  }
+  if (timeLimitMs !== undefined && !(timeLimitMs >= 0 && Number.isFinite(timeLimitMs))) {
+    throw new RangeError(`timeLimitMs must be a finite number of at least 0: ${timeLimitMs}`);
+  }
+
   const inputs: readonly SourceFileInput[] =
     typeof files === "string" ? [{ uri: "ws:///Main.java", source: files }] : files;
 
@@ -133,23 +187,30 @@ export function compileAndRunJava(
       ...(options.stdinLines !== undefined ? { stdinLines: options.stdinLines } : {}),
       ...(options.interactiveInput !== undefined ? { interactiveInput: options.interactiveInput } : {}),
       ...(options.onReadLine !== undefined ? { onReadLine: options.onReadLine } : {}),
+      ...(options.randomSeed !== undefined ? { randomSeed: options.randomSeed } : {}),
+      ...(timeLimitMs !== undefined ? { maxOutputLength: MAX_TIMED_OUTPUT_LENGTH } : {}),
     },
   );
   const vm = new RegisterVm(artifact.program, {
     hostFunctions: runtime.hostFunctions,
     ...(options.maxCallDepth !== undefined ? { maxCallDepth: options.maxCallDepth } : {}),
-    ...(options.heap !== undefined ? { heap: options.heap } : {}),
+    heap: {
+      ...(timeLimitMs !== undefined ? { gcEveryNAllocs: TIMED_RUN_GC_INTERVAL } : {}),
+      ...options.heap,
+    },
     ...(options.deltaRingCapacity !== undefined
       ? { deltaRingCapacity: options.deltaRingCapacity }
       : {}),
   });
 
-  const stepBudget = options.stepBudget ?? 5_000_000;
-  const runResult = options.debug ? vm.runDebug(stepBudget) : vm.runFast(stepBudget);
+  const { result: runResult, limit } =
+    timeLimitMs !== undefined
+      ? runWithTimeLimit(vm, runtime, stepBudget, timeLimitMs)
+      : { result: options.debug ? vm.runDebug(stepBudget) : vm.runFast(stepBudget) };
 
   const readString = (objId: number): string | null => runtime.readString(objId, vm.heap);
 
-  if (runResult.yield === VmYield.WaitingForInput) {
+  if (limit === undefined && runResult.yield === VmYield.WaitingForInput) {
     return {
       compiled: true,
       diagnostics: model.diagnostics,
@@ -157,7 +218,7 @@ export function compileAndRunJava(
       stderr: runtime.getStderr(),
       exitStatus: "awaiting_input",
       inputPrompt: runResult.inputPrompt ?? "",
-      stepsExecuted: runResult.stepsExecuted,
+      stepsExecuted: vm.executedSteps,
       vm,
       runtime,
       artifact,
@@ -165,7 +226,7 @@ export function compileAndRunJava(
     };
   }
 
-  if (runResult.yield === VmYield.Trapped) {
+  if (limit === undefined && runResult.yield === VmYield.Trapped) {
     return {
       compiled: true,
       diagnostics: model.diagnostics,
@@ -173,7 +234,7 @@ export function compileAndRunJava(
       stderr: runtime.getStderr(),
       exitStatus: "trap",
       ...(runResult.trap !== undefined ? { trap: runResult.trap } : {}),
-      stepsExecuted: runResult.stepsExecuted,
+      stepsExecuted: vm.executedSteps,
       vm,
       runtime,
       artifact,
@@ -181,14 +242,14 @@ export function compileAndRunJava(
     };
   }
 
-  if (runResult.yield === VmYield.StepLimit) {
+  if (limit !== undefined || runResult.yield === VmYield.StepLimit) {
     return {
       compiled: true,
       diagnostics: model.diagnostics,
       stdout: runtime.getStdout(),
       stderr: runtime.getStderr(),
-      exitStatus: "step_limit",
-      stepsExecuted: runResult.stepsExecuted,
+      exitStatus: limit ?? "step_limit",
+      stepsExecuted: vm.executedSteps,
       vm,
       runtime,
       artifact,
@@ -202,7 +263,7 @@ export function compileAndRunJava(
     stdout: runtime.getStdout(),
     stderr: runtime.getStderr(),
     exitStatus: "ok",
-    stepsExecuted: runResult.stepsExecuted,
+    stepsExecuted: vm.executedSteps,
     vm,
     runtime,
     artifact,

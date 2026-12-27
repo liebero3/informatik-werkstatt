@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  ORACLE_TIMEOUT_MS,
   isJavaOracleAvailable,
   resolveLocalJdk,
   WarmJavaOracle,
@@ -375,7 +376,7 @@ const NRW_CASES: readonly NrwOracleCase[] = [
   },
 ];
 
-describe("NRW Abitur Stdlib (All 9 Pure-Java Classes) + OpenJDK 25 Differential Oracle", () => {
+describe("NRW Abitur Stdlib (All 9 Pure-Java Classes) + OpenJDK 25 Differential Oracle", { timeout: ORACLE_TIMEOUT_MS }, () => {
   const oracleAvailable = isJavaOracleAvailable();
   let oracle: WarmJavaOracle | null = null;
 
@@ -386,7 +387,7 @@ describe("NRW Abitur Stdlib (All 9 Pure-Java Classes) + OpenJDK 25 Differential 
       oracle = new WarmJavaOracle();
       await oracle.start();
     }
-  }, 30_000);
+  }, ORACLE_TIMEOUT_MS);
 
   afterAll(async () => {
     if (oracle) {

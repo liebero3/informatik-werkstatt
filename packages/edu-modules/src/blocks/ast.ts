@@ -39,6 +39,7 @@ export type SensorKind =
   | "grid_right_clear"
   | "grid_on_item"
   | "grid_on_goal"
+  | "grid_is_marked"
   | "turtle_x"
   | "turtle_y"
   | "turtle_heading";
@@ -57,7 +58,10 @@ export type ExprNode =
   | { readonly kind: "unary"; readonly op: UnaryOp; readonly arg: ExprNode }
   | { readonly kind: "sensor"; readonly sensor: SensorKind };
 
-export type BlockNode =
+/** `disabled`: the pupil paused the block. It stays in the program, but never runs. */
+export type BlockNode = BlockNodeVariant & { readonly disabled?: boolean };
+
+type BlockNodeVariant =
   // Control & Variables
   | {
       readonly id: string;
@@ -148,7 +152,8 @@ export type BlockNode =
   | { readonly id: string; readonly kind: "grid_turn_right" }
   | { readonly id: string; readonly kind: "grid_pick_up" }
   | { readonly id: string; readonly kind: "grid_put_down" }
-  | { readonly id: string; readonly kind: "grid_mark" };
+  | { readonly id: string; readonly kind: "grid_mark" }
+  | { readonly id: string; readonly kind: "grid_unmark" };
 
 export interface BlockFiber {
   readonly id: string;
@@ -231,6 +236,7 @@ const VALID_SENSORS = new Set<string>([
   "grid_right_clear",
   "grid_on_item",
   "grid_on_goal",
+  "grid_is_marked",
   "turtle_x",
   "turtle_y",
   "turtle_heading",
@@ -261,6 +267,14 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 
 function getOwn(obj: Record<string, unknown>, key: string): unknown {
   return Object.hasOwn(obj, key) ? obj[key] : undefined;
+}
+
+/**
+ * Carries fields over that this version does not know, so editing a file never drops them.
+ * They are not validated and have no effect here.
+ */
+function withUnknownFields<T extends object>(raw: Record<string, unknown>, parsed: T): T {
+  return { ...raw, ...parsed };
 }
 
 export function isValidVariableName(name: unknown): name is string {
@@ -402,7 +416,12 @@ function parseBlockList(
       });
       break;
     }
-    result.push(parseBlockNode(raw[i], `${path}[${i}]`, depth, state));
+    const rawBlock: unknown = raw[i];
+    const block = parseBlockNode(rawBlock, `${path}[${i}]`, depth, state);
+    if (isPlainRecord(rawBlock) && !["undefined", "boolean"].includes(typeof rawBlock["disabled"])) {
+      state.issues.push({ path: `${path}[${i}].disabled`, message: "'disabled' must be a boolean." });
+    }
+    result.push(isPlainRecord(rawBlock) ? withUnknownFields(rawBlock, block) : block);
   }
   return result;
 }
@@ -589,6 +608,8 @@ function parseBlockNode(
       return { id, kind: "grid_put_down" };
     case "grid_mark":
       return { id, kind: "grid_mark" };
+    case "grid_unmark":
+      return { id, kind: "grid_unmark" };
     default:
       state.issues.push({ path: `${path}.kind`, message: `Unknown block kind '${String(kind)}'.` });
       return { id, kind: "grid_mark" };
@@ -733,13 +754,15 @@ function parseInternal(input: unknown): {
       }
 
       const blocks = parseBlockList(getOwn(fRaw, "blocks"), `${fPath}.blocks`, 1, state);
-      fibers.push({
-        id,
-        trigger,
-        ...(key !== undefined ? { key } : {}),
-        ...(eventName !== undefined ? { eventName } : {}),
-        blocks,
-      });
+      fibers.push(
+        withUnknownFields(fRaw, {
+          id,
+          trigger,
+          ...(key !== undefined ? { key } : {}),
+          ...(eventName !== undefined ? { eventName } : {}),
+          blocks,
+        }),
+      );
     }
   }
 
@@ -760,22 +783,22 @@ function parseInternal(input: unknown): {
           message: "'meta.showcaseOptOut' must be a boolean.",
         });
       }
-      meta = {
+      meta = withUnknownFields(rawMeta, {
         ...(typeof rawTitle === "string" ? { title: rawTitle } : {}),
         ...(typeof rawOptOut === "boolean" ? { showcaseOptOut: rawOptOut } : {}),
-      };
+      });
     }
   }
 
   const valid = state.issues.length === 0;
   const doc: BlockProgramDocument | null = valid
-    ? {
+    ? withUnknownFields(raw, {
         schema: BLOCKS_SCHEMA_VERSION,
         mode,
         ...(gridMap !== undefined ? { gridMap } : {}),
         fibers,
         ...(meta !== undefined ? { meta } : {}),
-      }
+      })
     : null;
 
   return {

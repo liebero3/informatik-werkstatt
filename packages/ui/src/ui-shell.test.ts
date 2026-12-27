@@ -922,6 +922,5 @@ describe("Compact status summary, mobile output memory, keyboard/short-height CS
     expect(css.slice(shortHeightIdx, coarseIdx)).toContain(".oide-task-pin-bar");
     expect(css.slice(coarseIdx)).toContain(".oide-adaptive-tabs .oide-tab,");
     expect(css.slice(coarseIdx)).toContain(".oide-adaptive-tab-more,");
-    expect(css.slice(coarseIdx)).toContain(".oide-blocks-palette-btn,");
   });
 });

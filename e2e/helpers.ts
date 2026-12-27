@@ -240,3 +240,52 @@ export async function setVirtualKeyboardInset(
   await waitForLayoutSettle(page);
 }
 
+export interface ServedBlocksFile {
+  /** What the server answers from now on. Both can change during a test. */
+  content: string;
+  frozen: boolean | undefined;
+  readonly writes: readonly string[];
+  readonly replacements: number;
+}
+
+/** Serves `content` as the pupil's file of the course task and records every attempt to save. */
+export async function replaceBlocksFile(
+  page: Page,
+  content: string,
+  { frozen }: { readonly frozen?: boolean } = {},
+): Promise<ServedBlocksFile> {
+  const file = { content, frozen, writes: [] as string[], replacements: 0 };
+  await page.route("**/api/v2/**", async (route) => {
+    const request = route.request();
+    if (request.method() === "PUT" && request.url().includes("/files/")) {
+      file.writes.push(request.url());
+    }
+    const response = await route.fetch();
+    const body = await response.text();
+    if (!body.includes('"blocks.json"')) {
+      await route.fulfill({ response, body });
+      return;
+    }
+    const json = JSON.parse(body, (key, value: unknown) => {
+      if (key === "frozen" && file.frozen !== undefined) {
+        return file.frozen;
+      }
+      if (typeof value === "object" && value !== null && "content" in value && "path" in value) {
+        file.replacements += 1;
+        return { ...value, content: file.content };
+      }
+      return value;
+    }) as unknown;
+    await route.fulfill({ response, json });
+  });
+  return file;
+}
+
+export async function openCourseBlocksTask(page: Page): Promise<void> {
+  const courses = page.locator('section[aria-label="Meine Kurse und Aufgaben"]');
+  await courses.getByRole("button", { name: /Kl\. 6/ }).first().click();
+  await courses
+    .getByRole("button", { name: /^(Öffnen|Weiterarbeiten)$/i })
+    .first()
+    .click();
+}
