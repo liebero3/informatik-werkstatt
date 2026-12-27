@@ -253,11 +253,11 @@ export class SaveEngine {
   private readonly nowFn: () => number;
   private readonly pageEvents: PageEventTarget | undefined;
   private readonly randomFn: () => number;
-  private readonly onSaved: ((event: SaveSuccessEvent) => void) | undefined;
-  private readonly onConflict: ((event: SaveConflictEvent) => void) | undefined;
-  private readonly onExamLateSave: ((event: ExamLateSaveEvent) => void) | undefined;
-  private readonly onStaleSeq: ((event: SaveStaleSeqEvent) => void) | undefined;
-  private readonly onError: ((event: SaveErrorEvent) => void) | undefined;
+  private onSaved: ((event: SaveSuccessEvent) => void) | undefined;
+  private onConflict: ((event: SaveConflictEvent) => void) | undefined;
+  private onExamLateSave: ((event: ExamLateSaveEvent) => void) | undefined;
+  private onStaleSeq: ((event: SaveStaleSeqEvent) => void) | undefined;
+  private onError: ((event: SaveErrorEvent) => void) | undefined;
 
   private readonly files = new Map<string, InternalFileState>();
   private readonly activeFlushes = new Map<string, Promise<FileSaveResponse | null>>();
@@ -289,19 +289,14 @@ export class SaveEngine {
   }
 
   /**
-   * Registers or refreshes the baseline state of a workspace file.
+   * Registers a workspace file or gives it a new baseline. Answers to a save that is
+   * still running for the previous baseline are ignored.
    */
   registerFile(input: RegisterFileInput): void {
     const key = makeFileKey(input.workspaceId, input.fileId);
     const existing = this.files.get(key);
     if (existing !== undefined) {
-      existing.content = input.content;
-      existing.expectedVersion = input.version;
-      existing.priority = input.priority ?? existing.priority;
-      existing.dirty = false;
-      existing.retryCount = 0;
-      existing.lastFailureKind = null;
-      return;
+      this.unregisterFile(input.workspaceId, input.fileId);
     }
 
     this.files.set(key, {
@@ -309,13 +304,13 @@ export class SaveEngine {
       fileId: input.fileId,
       content: input.content,
       expectedVersion: input.version,
-      clientSeq: 0,
-      lastCollectedNativeSeq: null,
+      clientSeq: existing?.clientSeq ?? 0,
+      lastCollectedNativeSeq: existing?.lastCollectedNativeSeq ?? null,
       dirty: false,
       inFlight: false,
       pendingFlush: false,
       request: null,
-      priority: input.priority ?? "practice_code",
+      priority: input.priority ?? existing?.priority ?? "practice_code",
       saveTimer: null,
       retryCount: 0,
       staleSeqRetries: 0,
@@ -647,18 +642,12 @@ export class SaveEngine {
    * Builds `KeepaliveItem` payloads for all dirty files (with `isKeepalive: true`) and
    * flushes them through the 56 KiB `KeepaliveBudgetScheduler`. Files that do not fit
    * are saved with a normal request, which completes if the page is only in the background.
+   * Planned saves stay planned, because nobody notices when a keepalive request fails.
+   * The same clientSeq makes the second request harmless.
    */
   async flushPagehide(
     extraItems: readonly KeepaliveItem[] = [],
   ): Promise<KeepaliveFlushResult> {
-    for (const state of this.files.values()) {
-      // After a failure the save stays planned, even with newer text: the burst below may fail as well.
-      if (state.dirty && state.saveTimer !== null && state.retryCount === 0) {
-        clearTimeout(state.saveTimer);
-        state.saveTimer = null;
-      }
-    }
-
     const items = [...this.buildKeepaliveItems(), ...extraItems];
     const burst = this.keepaliveScheduler.flushPagehide(items);
     this.saveNormally(this.keepaliveScheduler.planPagehide(items).droppedByBudget);
@@ -669,7 +658,7 @@ export class SaveEngine {
     const items: KeepaliveItem[] = [];
 
     for (const state of this.files.values()) {
-      if (!state.dirty) {
+      if (!state.dirty || isHalted(state)) {
         continue;
       }
 
@@ -719,7 +708,7 @@ export class SaveEngine {
     let found = false;
     for (const item of items) {
       const state = this.files.get(item.id);
-      if (state === undefined || isHalted(state)) {
+      if (state === undefined) {
         continue;
       }
       found = true;
@@ -875,10 +864,16 @@ export class SaveEngine {
   }
 
   /**
-   * Cancels all planned saves and stops listening to page events.
+   * Cancels all planned saves and stops listening to page events. Requests that are already
+   * running may finish, so that their text is not lost, but nothing is reported any more.
    */
   dispose(): void {
     this.disposed = true;
+    this.onSaved = undefined;
+    this.onConflict = undefined;
+    this.onExamLateSave = undefined;
+    this.onStaleSeq = undefined;
+    this.onError = undefined;
     this.pageEvents?.removeEventListener("online", this.handleOnline);
     this.pageEvents?.removeEventListener("beforeunload", this.handleBeforeUnload);
     for (const state of this.files.values()) {
@@ -952,10 +947,6 @@ export class SaveEngine {
     failure: { readonly error: unknown; readonly httpStatus?: number },
     isTemporary: boolean,
   ): void {
-    if (!state.dirty) {
-      // The file got a new baseline while the request was running, so nothing is unsaved.
-      return;
-    }
     state.lastFailureKind = "error";
     if (isTemporary) {
       this.planRetry(state);
@@ -1038,7 +1029,13 @@ export class SaveEngine {
           return lastResponse;
         }
 
+        // A refusal only counts for the text it was given for. Newer text is sent at once.
+        const hasNewerText = state.clientSeq !== sentSeq;
+
         if (!response.ok && response.status !== 409 && response.status !== 423) {
+          if (hasNewerText && !isTemporaryStatus(response.status)) {
+            continue;
+          }
           this.failSave(
             state,
             {
@@ -1051,6 +1048,9 @@ export class SaveEngine {
         }
 
         if (!Value.Check(FileSaveResponseSchema, parsedBody)) {
+          if (hasNewerText && !response.ok) {
+            continue;
+          }
           this.failSave(
             state,
             { error: new Error("Invalid FileSaveResponse payload from server") },
@@ -1123,6 +1123,10 @@ export class SaveEngine {
             );
             break;
           }
+          continue;
+        }
+
+        if (hasNewerText) {
           continue;
         }
 

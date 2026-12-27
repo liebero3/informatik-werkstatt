@@ -58,11 +58,12 @@ test.describe("Saving recovers on its own", () => {
     const dialog = await question;
     expect(dialog.type()).toBe("beforeunload");
     await dialog.dismiss();
-    await page.unroute(SAVE_URL);
 
-    const saved = await page.waitForResponse(
+    const nextSave = page.waitForResponse(
       (res) => SAVE_URL.test(res.url()) && res.request().method() === "PUT",
     );
+    await page.unroute(SAVE_URL);
+    const saved = await nextSave;
     expect((saved.request().postDataJSON() as { content: string }).content).toMatch(
       /^(ab|ba)start/,
     );

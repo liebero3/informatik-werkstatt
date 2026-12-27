@@ -978,6 +978,139 @@ describe("SaveEngine recovery", () => {
     engine.dispose();
   });
 
+  it("goes on saving when the keepalive request of a hidden page is lost", async () => {
+    const { engine, requests, keepaliveIds } = setupEngine(async (request) =>
+      savedResponse(request),
+    );
+    engine.markDirty("ws", "f", "v1");
+    await engine.flushPagehide();
+    expect(keepaliveIds).toHaveLength(1);
+    expect(requests).toHaveLength(0);
+
+    await vi.advanceTimersByTimeAsync(SHARED_DEVICE_AUTOSAVE_DEBOUNCE_MS);
+    expect(requests.map((r) => r.clientSeq)).toEqual([1]);
+    expect(engine.hasPendingOrFailedChanges("ws")).toBe(false);
+    engine.dispose();
+  });
+
+  it("does not spend the keepalive budget on a file in conflict", async () => {
+    const { engine, keepaliveIds, pageEvents } = setupEngine(async () =>
+      jsonResponse(
+        { outcome: "conflict", version: 9, contentSha256: SHA, showcaseOptOut: false },
+        409,
+      ),
+    );
+    engine.registerFile({ workspaceId: "ws", fileId: "g", content: "", version: 1 });
+    engine.markDirty("ws", "f", "x".repeat(40_000));
+    await engine.flushFile("ws", "f");
+    engine.markDirty("ws", "g", "y".repeat(30_000));
+
+    const event = new Event("beforeunload", { cancelable: true });
+    pageEvents.dispatchEvent(event);
+    await engine.flushPagehide();
+    expect(event.defaultPrevented).toBe(false);
+    expect(keepaliveIds).toEqual(["ws\u0000g"]);
+    engine.dispose();
+  });
+
+  it.each([
+    ["HTTP 413", () => new Response("", { status: 413 })],
+    ["HTTP 423 without a save result", () => new Response("{}", { status: 423 })],
+    ...(["conflict", "exam_late_save"] as const).map(
+      (outcome) =>
+        [
+          outcome,
+          () =>
+            jsonResponse({ outcome, version: 9, contentSha256: SHA, showcaseOptOut: false }, 409),
+        ] as const,
+    ),
+  ] as const)("still sends text typed while the previous text was refused (%s)", async (_name, refuse) => {
+    const { engine, requests } = setupEngine(async (request) => {
+      if (request.content === "v1") {
+        engine.markDirty("ws", "f", "v2");
+        return refuse();
+      }
+      return savedResponse(request);
+    });
+    engine.markDirty("ws", "f", "v1");
+    await engine.flushFile("ws", "f");
+    expect(requests.map((r) => r.content)).toEqual(["v1", "v2"]);
+    expect(engine.hasPendingOrFailedChanges("ws")).toBe(false);
+    engine.dispose();
+  });
+
+  it("finishes a running save after dispose without reporting it", async () => {
+    const answers: ((request: FileSaveRequest) => Response)[] = [
+      savedResponse,
+      () => new Response("", { status: 503 }),
+      ...(["conflict", "exam_late_save", "stale_client_seq"] as const).map(
+        (outcome) => () =>
+          jsonResponse({ outcome, version: 9, contentSha256: SHA, showcaseOptOut: false }, 409),
+      ),
+    ];
+    for (const answer of answers) {
+      const report = vi.fn();
+      let signal: AbortSignal | null | undefined;
+      const { engine, requests } = setupEngine(
+        async (request, init) => {
+          signal = init.signal;
+          engine.dispose();
+          return answer(request);
+        },
+        {
+          onSaved: report,
+          onError: report,
+          onConflict: report,
+          onExamLateSave: report,
+          onStaleSeq: report,
+        },
+      );
+      engine.markDirty("ws", "f", "v1");
+      await engine.flushFile("ws", "f");
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(report).not.toHaveBeenCalled();
+      expect(signal?.aborted).toBe(false);
+      expect(requests).toHaveLength(1);
+    }
+  });
+
+  it.each([
+    ["saved", 200],
+    ["conflict", 409],
+  ] as const)("ignores a late answer (%s) after the file got a new baseline", async (outcome, status) => {
+    const report = vi.fn();
+    let answer: (response: Response) => void = () => {};
+    const { engine, requests } = setupEngine(
+      (request) =>
+        request.content === "v1"
+          ? new Promise((resolve) => {
+              answer = resolve;
+            })
+          : Promise.resolve(savedResponse(request)),
+      { onSaved: report, onConflict: report },
+    );
+    engine.markDirty("ws", "f", "v1");
+    const flush = engine.flushFile("ws", "f");
+    engine.registerFile({ workspaceId: "ws", fileId: "f", content: "server", version: 5 });
+    expect(engine.hasPendingOrFailedChanges("ws")).toBe(false);
+
+    answer(
+      jsonResponse({ outcome, version: 2, contentSha256: SHA, showcaseOptOut: false }, status),
+    );
+    await flush;
+    expect(report).not.toHaveBeenCalled();
+    expect(engine.getFileState("ws", "f")).toMatchObject({
+      content: "server",
+      expectedVersion: 5,
+      lastFailureKind: null,
+    });
+
+    engine.markDirty("ws", "f", "v2");
+    await engine.flushFile("ws", "f");
+    expect(requests.at(-1)).toMatchObject({ content: "v2", expectedVersion: 5, clientSeq: 2 });
+    engine.dispose();
+  });
+
   it("does not hold back the page for a large file in conflict", async () => {
     const { engine, requests, pageEvents } = setupEngine(async () =>
       jsonResponse(
