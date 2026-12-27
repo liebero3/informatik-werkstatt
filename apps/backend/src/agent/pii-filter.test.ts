@@ -376,6 +376,11 @@ describe("pseudonymising submissions", () => {
     expect(redact("A.java", "// siehe LoesungBen.java und Annahme.java, src/annaTest.py")).toBe(
       "// siehe LoesungPerson2.java und Annahme.java, src/Person1Test.py",
     );
+    expect(
+      redact("A.java", "// LoesungBen.JAVA, LoesungBen.blocks.json, BenProjekt.web.json, xBen.test.js"),
+    ).toBe(
+      "// LoesungPerson2.JAVA, LoesungPerson2.blocks.json, Person2Projekt.web.json, xPerson2.test.js",
+    );
     expect(redact("A.java", 'lies("LoesungBen.java"); LoesungBen.java')).toBe(
       'lies("LoesungPerson2.java"); LoesungBen.java',
     );
@@ -418,6 +423,109 @@ describe("pseudonymising submissions", () => {
       const shown = redactAll([{ path, content: "" }, { path: "A.java", content }])[1]!.content;
       expect(shown).not.toMatch(/ben|anna|foo/i);
     }
+  });
+
+  it("tells escape sequences from names behind a backslash", () => {
+    const people = ["Ben", "Tim", "Nina", "Felix", "Rita"].map((name, index) =>
+      person(index + 2, name, ""),
+    );
+    people.push(person(1, "Anna", "Bauer"));
+    const show = (path: string, content: string) =>
+      redactAll([{ path, content }], 1, people)[0]!.content;
+    // No escape sequences: raw strings, HTML and SQL.
+    for (const [path, content] of [
+      ["a.py", 'p = r"C:\\ben\\tim\\nina\\felix\\rita\\t.py"'],
+      ["a.html", "<p>C:\\ben\\tim\\nina\\felix\\rita</p>"],
+      ["a.sql", "SELECT 'C:\\ben\\tim\\nina\\felix\\rita'"],
+      ["a.js", "String.raw`C:\\ben\\tim\\nina\\felix\\rita`"],
+    ] as const) {
+      const shown = show(path, content);
+      expect(shown, path).not.toMatch(/ben|tim|nina|felix|rita/i);
+      expect(shown.match(/Person \d/g), path).toHaveLength(5);
+    }
+    expect(show("a.py", 'print("a\\tim Kurs", fr"x")')).toBe('print("a\\tim Kurs", fr"x")');
+    // The sequence between two names stays.
+    expect(show("A.java", 'a = "Anna\\nBauer"; b = "Anna\\"Bauer"; c = "Anna Bauer";')).toBe(
+      'a = "Person 1\\nPerson 1"; b = "Person 1\\"Person 1"; c = "Person 1";',
+    );
+    expect(show("a.js", 's = "<meta name=\\"author\\" content=\\"Zoe Quast\\">"')).toBe(
+      's = "<meta name=\\"author\\" content=\\"Person 2\\">"',
+    );
+  });
+
+  it("reads the files inside of a web project like single files", () => {
+    const inner = (path: string, content: string) => ({ path, content });
+    const project = (files: readonly { path: string; content: string }[]) =>
+      JSON.stringify({ schema: "oide.web.v1", files }, null, 2);
+    const before = project([
+      inner(
+        "index.html",
+        '<meta name="author" content="Zoe Quast">\n<!-- @author Zoe Fremd -->\n<img src="ben.svg">',
+      ),
+      inner("app.js", '// @author Kim Quast\nlet Ben = 1; alert("Hallo\\nAnna"); log("Partner:\\tBen");'),
+      inner("style.css", ".Ben { background: url(ben.svg) } /* C:\\ben */"),
+      inner("ben.svg", "<svg></svg>"),
+    ]);
+    const [file] = redactAll([{ path: "project.web.json", content: before }]);
+    expect((JSON.parse(file!.content) as { files: unknown }).files).toEqual([
+      inner(
+        "index.html",
+        '<meta name="author" content="Person 2">\n<!-- @author Person 3 -->\n<img src="Person4.svg">',
+      ),
+      inner(
+        "app.js",
+        '// @author Person 5\nlet Ben = 1; alert("Hallo\\nPerson 1"); log("Partner:\\tPerson 4");',
+      ),
+      inner("style.css", ".Ben { background: url(Person4.svg) } /* C:\\Person 4 */"),
+      inner("Person4.svg", "<svg></svg>"),
+    ]);
+    // Columns still lead back to the stored text.
+    const line = file!.content.split("\n").findIndex((text) => text.includes("Hallo"));
+    const shown = file!.content.split("\n")[line]!;
+    const stored = before.split("\n")[line]!;
+    expect(file!.toOriginalColumn(line + 1, shown.indexOf("log(") + 1, "start")).toBe(
+      stored.indexOf("log(") + 1,
+    );
+    expect(redact("d.json", '{"text":"J\\u00fcrgen sagt \\"ja\\""}')).toBe(
+      '{"text":"Person 2 sagt \\"ja\\""}',
+    );
+  });
+
+  it("replaces a whole name even if a class is called like its first part", () => {
+    const people = [person(1, "Anna", "Li"), person(2, "Ben", "B.")];
+    const show = (path: string, content: string) =>
+      redactAll([{ path, content }], 1, people)[0]!.content;
+    expect(show("Anna.java", "class Anna {} // Anna Li, Li Anna, Anna")).toBe(
+      "class Person1 {} // Person 1, Person 1, Person1",
+    );
+    expect(show("Ben.java", "class Ben {} // Ben B")).toBe("class Person2 {} // Person 2");
+  });
+
+  it("completes accounts that only have one half of the name", () => {
+    const people = [
+      person(1, "Anna", "", { display_name: "Anna Müller" }),
+      person(2, "", "Schmidt", { display_name: "Ben Schmidt" }),
+    ];
+    const show = (path: string, content: string) => {
+      const [file] = redactAll([{ path, content }], 1, people);
+      return [file!.path, file!.content];
+    };
+    expect(show("annamueller.py", "# Anna Müller; Müller; Anna M")).toEqual([
+      "Person1.py",
+      "# Person 1; Person 1; Person 1",
+    ]);
+    expect(show("benschmidt.py", "# Ben Schmidt, Ben, Ben S")).toEqual([
+      "Person2.py",
+      "# Person 2, Person 2, Person 2",
+    ]);
+  });
+
+  it("prefers the author where a first name is also a surname", () => {
+    const people = [person(1, "Anna", "Martin"), person(2, "Martin", "Bauer")];
+    expect(
+      redactAll([{ path: "a.txt", content: "Martin Bauer, Martin, martin" }], 2, people)[0]!
+        .content,
+    ).toBe("Person 1, Person 1, Person 1");
   });
 
   it("does not take an initial in an account name for a word", () => {
@@ -494,6 +602,11 @@ describe("pseudonymising submissions", () => {
       ["a.txt", "a@a."],
       ["a.txt", "autor:   \n"],
       ["a.txt", "Vorak "],
+      ["a.json", '"Vorak",', "["],
+      ["a.json", '"\\\\'],
+      ["a.json", '{"path":"a.js","content":"\\"Vorak\\";//"},'],
+      ["a.json", '\\"path\\":\\"b.json\\",\\"content\\":\\"', '{"path":"a.json","content":"'],
+      ["a.js", '"\\nVorak.a.a.js",'],
     ] as const satisfies readonly (readonly [string, string, string?])[]) {
       const content = start + unit.repeat(size / unit.length);
       // Files that get another name are searched for in the content.

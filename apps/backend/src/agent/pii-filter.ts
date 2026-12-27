@@ -94,8 +94,8 @@ const EMAIL_RE =
 const FILE_EXTENSION = String.raw`\.(?:java|m?js|ts|css|py|sql|json|html?|svg|xml|txt|md|csv)`;
 const FILE_EXTENSION_RE = new RegExp(`${FILE_EXTENSION}$`, "i");
 const FILE_NAME_RE = new RegExp(
-  String.raw`(?<![\p{L}\p{M}\p{N}_-])[\p{L}\p{M}\p{N}_-]{1,120}${FILE_EXTENSION}(?![\p{L}\p{M}\p{N}_])`,
-  "gu",
+  String.raw`(?<![\p{L}\p{M}\p{N}_-])[\p{L}\p{M}\p{N}_-]{1,120}(?:\.[\p{L}\p{M}\p{N}_-]{1,40}){0,3}${FILE_EXTENSION}(?![\p{L}\p{M}\p{N}_])`,
+  "giu",
 );
 
 /** Letters that do not decompose into a base letter and an accent. */
@@ -188,11 +188,23 @@ export class NameIndex {
       ? [first.folded, first.folded.slice(0, -1)]
       : [first.folded];
     for (const candidate of candidates) {
+      let found: { people: readonly number[]; wordCount: number; end: number } | null = null;
       for (const pattern of this.byFirstWord.get(candidate) ?? []) {
+        if (found !== null && pattern.words.length < found.wordCount) {
+          break;
+        }
         const end = this.matchPattern(pattern, text, words, index, inFileName);
         if (end !== null) {
-          return { people: pattern.people, wordCount: pattern.words.length, end };
+          // "Martin" may be the first name of one person and the surname of another.
+          found = {
+            people: found === null ? pattern.people : [...found.people, ...pattern.people],
+            wordCount: pattern.words.length,
+            end,
+          };
         }
+      }
+      if (found !== null) {
+        return found;
       }
     }
     return null;
@@ -250,6 +262,15 @@ export class NameIndex {
       // Some logins only send a display name.
       first = display.length > 1 ? display.slice(0, -1) : display;
       last = display.length > 1 ? display.slice(-1) : [];
+    } else if (first.length === 0 || last.length === 0) {
+      // Others only one half of the name.
+      const known = new Set([...first, ...last].map(fold));
+      const missing = display.filter((raw) => !known.has(fold(raw)));
+      if (first.length === 0) {
+        first = missing;
+      } else {
+        last = missing;
+      }
     }
 
     if (display.length > 1) {
@@ -365,6 +386,8 @@ interface Segment {
   readonly kind: SegmentKind;
   readonly start: number;
   readonly end: number;
+  /** True for strings in which `\n` is a line break and not a backslash and an n. */
+  readonly escapes?: boolean;
 }
 
 // Comments and strings per language. Unterminated ones run to the end of the line or file.
@@ -413,6 +436,9 @@ function languageOf(path: string): Language {
   }
 }
 
+/** `r"C:\new"` in Python, `String.raw` in JavaScript. */
+const RAW_PREFIX_RE = /(?:(?<![\p{L}\p{N}_])(?:r|[bf]r|r[bf])|\bString\.raw)$/iu;
+
 function segmentsOf(text: string, language: Language, base = 0): readonly Segment[] {
   if (language === "prose") {
     return [{ kind: "prose", start: base, end: base + text.length }];
@@ -432,10 +458,12 @@ function segmentsOf(text: string, language: Language, base = 0): readonly Segmen
     const isId =
       language === "json" &&
       /"id"\s*:\s*$/.test(text.slice(Math.max(0, match.index - 16), match.index));
+    const isRaw = RAW_PREFIX_RE.test(text.slice(Math.max(0, match.index - 12), match.index));
     segments.push({
       kind: isId ? "code" : isComment ? "comment" : "string",
       start: base + match.index,
       end: base + position,
+      escapes: language !== "sql" && !isRaw,
     });
   }
   segments.push({ kind: "code", start: base + position, end: base + text.length });
@@ -476,9 +504,9 @@ function htmlSegments(text: string): readonly Segment[] {
  */
 const AUTHOR_LABEL_RE =
   /@author\b|(?<!\p{L})(?:(?:autor(?:in|en)?|author|verfasser(?:in)?|partner(?:in)?)[ \t]{0,9}:|(?:erstellt|bearbeitet|geschrieben|programmiert|entwickelt)[ \t]{1,9}von\b)|^[ \t]{0,40}(?:\/\/+|\/\*+|\*+|#+|--+|"""|''')?[ \t]{0,40}(?:(?<field>(?:name|namen|vorname|nachname|sch(?:ü|ue)ler(?:in)?)[ \t]{0,9}:)|(?<loose>(?:gruppe|von)[ \t]{0,9}:|by\b:?))|[,;][ \t]{0,9}(?<nextField>(?:vorname|nachname)[ \t]{0,9}:)/gimu;
-/** `<meta name="author" content="…">`, attributes in any order. */
+/** `<meta name="author" content="…">`, attributes in any order. `\0`: an escaped quote. */
 const AUTHOR_META_RE =
-  /<meta\b(?=[^<>]{0,300}\bname=["']?author\b)[^<>]{0,300}?\bcontent=["']?/gi;
+  /<meta\b(?=[^<>]{0,300}\bname=[\0"']{0,2}author\b)[^<>]{0,300}?\bcontent=[\0"']{0,2}/gi;
 const JOINING_WORDS = new Set(["und", "and", "mit"]);
 const NOT_IN_A_NAME = new Set(
   "am an auf aus der die das fur fuer im in ist klasse mit und and von vom zu zur".split(" "),
@@ -660,13 +688,50 @@ export class SubmissionPseudonymizer {
     file: SourceFile,
     renamedStems: ReadonlyMap<string, string>,
   ): readonly Edit[] {
-    const language = languageOf(file.path);
-    const stems = withoutImported(file.content, renamedStems);
+    return this.findTextEdits(
+      file.content,
+      languageOf(file.path),
+      withoutImported(file.content, renamedStems),
+    );
+  }
+
+  private findTextEdits(
+    text: string,
+    language: Language,
+    stems: ReadonlyMap<string, string>,
+  ): readonly Edit[] {
     const edits: Edit[] = [];
-    for (const segment of segmentsOf(file.content, language)) {
-      const text = file.content.slice(segment.start, segment.end);
+    /** Web projects are a JSON file with a list of files: `{ "path": …, "content": … }`. */
+    let innerPath: string | undefined;
+    for (const segment of segmentsOf(text, language)) {
+      const part = text.slice(segment.start, segment.end);
+      let found: readonly Edit[];
+      if (language === "json" && segment.kind === "string") {
+        const before = text.slice(Math.max(0, segment.start - 20), segment.start);
+        const key = /"(path|content)"\s*:\s*$/.exec(before)?.[1];
+        const decoded = decodeJsonString(part);
+        const inner =
+          key === "content" && innerPath !== undefined
+            ? this.findTextEdits(decoded.text, languageOf(innerPath), stems)
+            : this.findSegmentEdits(decoded.text, segment.kind, language, stems);
+        found = inner.map((edit) => ({
+          start: decoded.offsets[edit.start]!,
+          end: decoded.offsets[edit.end]!,
+          text: JSON.stringify(edit.text).slice(1, -1),
+        }));
+        if (key !== undefined) {
+          innerPath = key === "path" ? decoded.text : undefined;
+        }
+      } else {
+        // In "\nAnna" the n belongs to the escape sequence, not to the name.
+        const scanned =
+          segment.kind === "string" && segment.escapes === true
+            ? part.replace(/\\[ntrbf0"'\\]/g, "\0\0")
+            : part;
+        found = this.findSegmentEdits(scanned, segment.kind, language, stems);
+      }
       // No spread: a file has more names than a call may have arguments.
-      for (const edit of this.findSegmentEdits(text, segment.kind, language, stems)) {
+      for (const edit of found) {
         edits.push({
           ...edit,
           start: edit.start + segment.start,
@@ -686,29 +751,49 @@ export class SubmissionPseudonymizer {
     if (!/[\p{L}\p{N}]/u.test(text)) {
       return [];
     }
-    // In "\nAnna" the n belongs to the escape sequence, not to the name.
-    const scanned = kind === "string" ? text.replace(/\\[ntrbf0"'\\]/g, "  ") : text;
     // In CSS code `url(anna.svg)` needs no quotes.
     const hasLinks = kind !== "code" || language === "css";
     // Of two edits for exactly the same place the first one counts.
     const fixed = withoutOverlaps([
-      ...(hasLinks ? (this.renamedFiles?.findIn(scanned) ?? []) : []),
-      ...this.findEmails(scanned, kind === "code" && language === "py"),
-      ...findPlaceholders(scanned),
-      ...findIdentifiers(scanned, stems),
-      ...(kind !== "code" ? this.findFileNames(scanned) : []),
+      ...(hasLinks ? (this.renamedFiles?.findIn(text) ?? []) : []),
+      ...this.findEmails(text, kind === "code" && language === "py"),
+      ...findPlaceholders(text),
+      ...(kind === "code"
+        ? findIdentifiers(text, stems)
+        : this.withoutPartsOfNames(text, findIdentifiers(text, stems))),
+      ...(hasLinks ? this.findFileNames(text) : []),
     ]);
     if (kind === "code") {
       return fixed;
     }
     // Names are only looked for in what is left, so that no edit cuts another one in half.
-    const rest = blankOut(scanned, fixed);
+    const rest = blankOut(text, fixed);
     const known = byPosition([...fixed, ...this.findKnownNames(rest, wordsOf(rest), "text")]);
     const labels = kind === "string" ? AUTHOR_META_RE : AUTHOR_LABEL_RE;
     return byPosition([
       ...known,
-      ...this.findLabelledNames(scanned, wordsOf(scanned), known, labels),
+      ...this.findLabelledNames(text, wordsOf(text), known, labels),
     ]);
+  }
+
+  /** In "// Anna Li" the name counts, even if there is a `class Anna`. */
+  private withoutPartsOfNames(text: string, identifiers: readonly Edit[]): readonly Edit[] {
+    if (identifiers.length === 0) {
+      return identifiers;
+    }
+    const names = this.findKnownNames(text, wordsOf(text), "text");
+    let index = 0;
+    return identifiers.filter((identifier) => {
+      while (index < names.length && names[index]!.end < identifier.end) {
+        index += 1;
+      }
+      const name = names[index];
+      return (
+        name === undefined ||
+        name.start > identifier.start ||
+        name.end - name.start === identifier.end - identifier.start
+      );
+    });
   }
 
   /** Names of files that are not part of the submission, such as `LoesungAnna.java`. */
@@ -994,6 +1079,41 @@ function findPlaceholders(text: string): readonly Edit[] {
     text: match[0],
   }));
 }
+
+/** The text of a JSON string token, and for each of its positions the one in the token. */
+function decodeJsonString(token: string): {
+  readonly text: string;
+  readonly offsets: readonly number[];
+} {
+  const offsets: number[] = [];
+  let text = "";
+  const end = token.length > 1 && token.endsWith('"') ? token.length - 1 : token.length;
+  for (let position = 1; position < end; ) {
+    offsets.push(position);
+    if (token[position] !== "\\" || position + 1 >= end) {
+      text += token[position]!;
+      position += 1;
+      continue;
+    }
+    const code = /^u([0-9a-f]{4})/i.exec(token.slice(position + 1, position + 6))?.[1];
+    const letter = token[position + 1]!;
+    text +=
+      code !== undefined
+        ? String.fromCharCode(Number.parseInt(code, 16))
+        : (JSON_ESCAPES[letter] ?? letter);
+    position += code !== undefined ? 6 : 2;
+  }
+  offsets.push(end);
+  return { text, offsets };
+}
+
+const JSON_ESCAPES: Readonly<Record<string, string>> = {
+  n: "\n",
+  t: "\t",
+  r: "\r",
+  b: "\b",
+  f: "\f",
+};
 
 function byPosition(edits: readonly Edit[]): readonly Edit[] {
   return [...edits].sort((a, b) => a.start - b.start);
