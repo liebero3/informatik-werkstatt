@@ -168,6 +168,34 @@ describe("calls that an exception ends", () => {
   });
 });
 
+describe("texts about null", () => {
+  it("never name a variable of another method or an earlier value", () => {
+    const res = run(`public class Main {
+  static void andere(String fremd) {
+    String a = fremd; String b = fremd; String c = fremd; String d = fremd; String e = fremd;
+    System.out.println(a + b + c + d + e);
+  }
+  static void ziel(Integer[] zahlen) {
+    for (int x : zahlen) { System.out.println(x); }
+  }
+  static void nachBlock(Integer[] zahlen, String[] args) {
+    { String a = args[0]; String b = a; String c = a; String d = a; System.out.println(a + b + c + d); }
+    for (int x : zahlen) { System.out.println(x); }
+  }
+  public static void main(String[] args) {
+    andere("a");
+    Integer[] zahlen = { null };
+    try { ziel(zahlen); } catch (NullPointerException e) { System.out.println(e.getMessage()); }
+    try { nachBlock(zahlen, new String[] { "b" }); } catch (NullPointerException e) { System.out.println(e.getMessage()); }
+  }
+}
+`);
+    // Java adds the numbers of its registers: because "<local1>[<local3>]" is null
+    const text = 'Cannot invoke "java.lang.Integer.intValue()"';
+    expect(res.stdout).toBe(`aaaaa\n${text}\nbbbb\n${text}\n`);
+  });
+});
+
 describe("printStackTrace()", () => {
   it("prints calls and causes as Java does", () => {
     const res = run(`public class Main {

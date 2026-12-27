@@ -113,7 +113,7 @@ export class MethodResolver {
     return (
       cls.methods.find(
         (m) =>
-          !m.isStatic &&
+          m.isStatic === method.isStatic &&
           (m.isPrivate !== true || m === method) &&
           signatures.includes(signature(m.name, m.params.map((p) => p.type))),
       ) ?? null
@@ -143,7 +143,7 @@ export class MethodResolver {
     for (const cls of this.classChain(className)) {
       const found = cls.methods.find(
         (m) =>
-          !m.isStatic &&
+          m.isStatic === method.isStatic &&
           m.name === method.name &&
           m.params.length === method.params.length &&
           m.params.every((p, i) => isAssignable(method.params[i]!.type, p.type, this.isSubtype)),

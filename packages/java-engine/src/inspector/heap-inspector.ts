@@ -151,6 +151,8 @@ export interface PointerIncidentContext {
 
 const STRING_CLASS_ID = 0;
 const STATICS_CLASS_ID = 1;
+/** Fields the exceptions library needs for itself, see `java-throwables.ts`. */
+const THROWABLE_BOOKKEEPING: ReadonlySet<string> = new Set(["$trace", "$hasCause", "$lastPrint"]);
 
 const FORWARD_POINTER_FIELDS = new Set<string>([
   "next",
@@ -895,8 +897,7 @@ function serializeHeapRecord(
     const fieldNames = classFieldNames[rec.classId] ?? [];
     const fields: HeapFieldEntry[] = [];
     for (let i = 0; i < rec.fieldsTag.length; i++) {
-      // Bookkeeping of the exceptions library, see `java-throwables.ts`.
-      if (fieldNames[i] === "$trace" || fieldNames[i] === "$hasCause") continue;
+      if (THROWABLE_BOOKKEEPING.has(fieldNames[i] ?? "")) continue;
       // Enum constants hold their name and position in `$name` and `$ordinal`, exceptions their
       // text and cause in `$message` and `$cause`.
       const fName = fieldNames[i]?.replace(/^\$(name|ordinal|message|cause)$/, "$1") ?? `field${i}`;

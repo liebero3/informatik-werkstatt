@@ -2783,6 +2783,71 @@ const LANGUAGE_COMPILE_ERROR_CASES: readonly (readonly [name: string, declaratio
 /** Exceptions; for the texts of the messages see also `exceptions.test.ts`. */
 const EXCEPTION_CASES: typeof LANGUAGE_CASES = [
   {
+    name: "exceptions: static methods that hide others and declare less or are not inherited",
+    source: `
+      public class Main {
+        interface I { static void i() { System.out.println("I.i"); } }
+        static class A implements I {
+          static void f() throws java.io.IOException { throw new java.io.FileNotFoundException("A.f"); }
+          private static void p() { System.out.println("A.p"); }
+        }
+        static class B extends A {
+          static void f() throws java.io.FileNotFoundException { throw new java.io.FileNotFoundException("B.f"); }
+          static void p() throws Exception { System.out.println("B.p"); }
+          static void i() throws Exception { System.out.println("B.i"); }
+        }
+        public static void main(String[] args) throws Exception {
+          try { B.f(); } catch (java.io.FileNotFoundException e) { System.out.println(e); }
+          try { A.f(); } catch (java.io.IOException e) { System.out.println(e); }
+          B.p(); B.i(); I.i(); A.p();
+        }
+      }`,
+  },
+  {
+    name: "exceptions: chains of causes with a cycle, and which classes let initCause() set the cause",
+    source: `
+      public class Main {
+        static void set(Throwable t, Throwable cause) {
+          try { t.initCause(cause); System.out.println("ok " + t.getCause()); }
+          catch (IllegalStateException e) { System.out.println(e.getMessage() + " " + (e.getCause() == t)); }
+        }
+        public static void main(String[] args) {
+          set(new ExceptionInInitializerError(), new Error("a"));
+          set(new ExceptionInInitializerError("text"), null);
+          set(new ExceptionInInitializerError(new Error("b")), new Error("a"));
+          set(new NoClassDefFoundError("text"), new Error("a"));
+          set(new LinkageError("text"), new Error("a"));
+          Throwable a = new Exception("a"), b = new Exception("b"), c = new Exception("c");
+          set(a, b); set(b, c); set(c, b);
+          Throwable t = a;
+          for (int i = 0; i < 6; i++) { System.out.println(t); t = t.getCause(); }
+        }
+      }`,
+  },
+  {
+    name: "collections that contain themselves",
+    source: `
+      import java.util.*;
+      public class Main {
+        public static void main(String[] args) {
+          ArrayList<Object> list = new ArrayList<>();
+          list.add(1); list.add(list); list.add(null);
+          System.out.println(list);
+          HashMap<String, Object> map = new HashMap<>();
+          map.put("a", map); map.put("b", null); map.put("c", "x");
+          System.out.println(map);
+          ArrayList<Object> outer = new ArrayList<>();
+          outer.add(map); outer.add(list); outer.add(outer);
+          System.out.println(outer);
+          ArrayList<Object> first = new ArrayList<>(), second = new ArrayList<>();
+          first.add(second); second.add(first);
+          try { System.out.println(first); } catch (StackOverflowError e) { System.out.println("toString"); }
+          try { System.out.println(first.hashCode()); } catch (StackOverflowError e) { System.out.println("hashCode"); }
+          try { System.out.println(first.equals(second)); } catch (StackOverflowError e) { System.out.println("equals"); }
+        }
+      }`,
+  },
+  {
     name: "exceptions: every way out of try, catch and finally",
     source: `
       public class Main {
@@ -3239,6 +3304,7 @@ const EXCEPTION_COMPILE_ERROR_CASES: readonly (readonly [string, string, string]
   ["missing return behind catch", "class X { int f() { try { return 1; } catch (R e) { } } }", ""],
   ["throws the overridden method does not have", "class X { void f() { } } class Y extends X { void f() throws A { } }", ""],
   ["throws the interface does not have", "interface X { void f(); } class Y implements X { public void f() throws A { } }", ""],
+  ["throws the hidden static method does not have", "class X { static void f() { } } class Y extends X { static void f() throws A { } }", ""],
   ["throws at toString()", 'class X { public String toString() throws A { return ""; } }', ""],
   ["throws at equals()", "class X { public boolean equals(Object o) throws A { return true; } }", ""],
   ["throws at hashCode()", "class X { public int hashCode() throws A { return 1; } }", ""],

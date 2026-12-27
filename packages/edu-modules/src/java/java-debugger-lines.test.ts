@@ -14,6 +14,7 @@ import {
   type DebugStepRecord,
   type JavaDebugSession,
 } from "./java-debugger.js";
+import { computeHeapLayout } from "./heap-layout.js";
 import { moveJavaBreakpoints } from "./JavaWorkspaceView.js";
 import { executeJavaRequest } from "../workers/java-exec.worker.js";
 import { WORKER_PROTOCOL_VERSION } from "../workers/protocol.js";
@@ -1801,4 +1802,48 @@ describe("Java debugger and exceptions (#222)", () => {
     while (session.currentIndex > 0) lines.push(stepJavaDebugBack(session)!.line);
     expect(lines).toEqual([9, 7, 6, 5, 3]);
   });
+});
+
+describe("Java debugger with cycles and very many objects", () => {
+  it("draws objects that lead to each other", () => {
+    const session = start(`import java.util.ArrayList;
+public class Main {
+  public static void main(String[] args) {
+    ArrayList<Object> liste = new ArrayList<>();
+    liste.add(liste);
+    Object[] feld = { liste, null };
+    feld[1] = feld;
+    Exception a = new Exception("a"), b = new Exception("b", a);
+    a.initCause(b);
+    System.out.println(liste);
+  }
+}
+`);
+    let rec = session.steps[0]!;
+    while (!rec.halted) {
+      rec = stepJavaDebugForward(session);
+      expect(computeHeapLayout(rec.heapSnapshot, rec.pointerIncidents).boxes.length).toBeLessThan(20);
+    }
+    expect(rec.trap).toBeNull();
+    expect(getJavaDebugStdout(session, rec)).toBe("[(this Collection)]\n");
+  });
+
+  it("pauses early instead of blocking the page while it looks at 100,000 objects again and again", () => {
+    const session = start(`public class Main {
+  public static void main(String[] args) {
+    String[] teile = "a".repeat(100000).split("");
+    int summe = 0;
+    for (int i = 0; i < 100000; i++) {
+      summe = summe + i;
+    }
+  }
+}
+`);
+    const { step, paused } = continueJavaDebugSession(session);
+    expect(paused).toBe(true);
+    expect(step.heapSnapshot.totalLiveObjects).toBeGreaterThan(100_000);
+    expect(session.steps.length).toBeLessThan(200);
+    computeHeapLayout(step.heapSnapshot, step.pointerIncidents);
+    expect(stepJavaDebugForward(session).vmStepIndex).toBeGreaterThan(step.vmStepIndex);
+  }, 30_000);
 });

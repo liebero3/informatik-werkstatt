@@ -188,7 +188,7 @@ export const Q2_ARRAY_LIST_SOURCE = `public class ArrayList<E> {
         result = result + ", ";
       }
       Object elem = this.elements[i];
-      result = result + (elem == null ? "null" : elem.toString());
+      result = result + (elem == this ? "(this Collection)" : elem == null ? "null" : elem.toString());
     }
     return result + "]";
   }
@@ -426,8 +426,8 @@ export const Q2_HASH_MAP_SOURCE = `public class HashMap<K, V> {
         if (!first) {
           result = result + ", ";
         }
-        String kStr = cur.key == null ? "null" : cur.key.toString();
-        String vStr = cur.value == null ? "null" : cur.value.toString();
+        String kStr = cur.key == this ? "(this Map)" : cur.key == null ? "null" : cur.key.toString();
+        String vStr = cur.value == this ? "(this Map)" : cur.value == null ? "null" : cur.value.toString();
         result = result + kStr + "=" + vStr;
         first = false;
         cur = cur.next;

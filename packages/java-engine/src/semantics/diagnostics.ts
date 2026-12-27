@@ -763,6 +763,7 @@ export type ExceptionProblem =
       readonly methodClass: string;
       readonly superClass: string;
       readonly isOwnSuperClass: boolean;
+      readonly isStatic: boolean;
       /** Class that inherits the method and needs it for the interface `superClass`; `null` if it declares it itself. */
       readonly inheritedBy: string | null;
     };
@@ -865,7 +866,7 @@ function describeExceptionProblem(problem: ExceptionProblem): ProblemText {
         message:
           problem.inheritedBy !== null
             ? `'${problem.inheritedBy}' erbt sie von '${problem.methodClass}' und braucht sie für '${problem.superClass}'. Dort ist diese Ausnahme nicht angekündigt. Überschreibe die Methode in '${problem.inheritedBy}' und fange die Ausnahme dort ab.`
-            : `Sie überschreibt die Methode aus '${problem.superClass}', und die kündigt diese Ausnahme nicht an. Fange die Ausnahme in der Methode ab${problem.isOwnSuperClass ? ` oder ergänze 'throws' auch in '${problem.superClass}'` : ""}.`,
+            : `Sie ${problem.isStatic ? "verdeckt" : "überschreibt"} die Methode aus '${problem.superClass}', und die kündigt diese Ausnahme nicht an. Fange die Ausnahme in der Methode ab${problem.isOwnSuperClass ? ` oder ergänze 'throws' auch in '${problem.superClass}'` : ""}.`,
         jlsRef: "JLS §8.4.8.3",
       };
   }

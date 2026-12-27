@@ -199,6 +199,8 @@ class RegAllocator {
     hidden?: PcRange[];
   })[] = [];
   private readonly scopeDebugLocals: number[] = [];
+  /** Expression whose value was last put into a register since it was reserved. */
+  private readonly expressions = new Map<number, SyntaxNode>();
 
   constructor(fb: FunctionBuilder, initialRegCount: number) {
     this.fb = fb;
@@ -309,8 +311,17 @@ class RegAllocator {
     return undefined;
   }
 
+  noteExpression(reg: number, node: SyntaxNode): void {
+    this.expressions.set(reg, node);
+  }
+
+  expressionIn(reg: number): SyntaxNode | undefined {
+    return this.expressions.get(reg);
+  }
+
   allocTemp(): number {
     const r = this.top++;
+    this.expressions.delete(r);
     if (r >= 255) {
       throw new Error("Compiler error: function exceeded 255 register limit");
     }
@@ -322,6 +333,7 @@ class RegAllocator {
     const count = Math.max(1, size);
     const base = this.top;
     this.top += count;
+    for (let r = base; r < this.top; r++) this.expressions.delete(r);
     if (this.top > 255) {
       throw new Error("Compiler error: function exceeded 255 register limit");
     }
@@ -574,8 +586,6 @@ class JavaBytecodeCompiler {
   private readonly qualifiedNames: ReadonlyMap<string, string>;
   private readonly nullMessages: NullMessages | null;
   private readonly nullChecks: Record<number, NullCheck[]> = {};
-  /** Expression whose value was last put into a register. */
-  private readonly expressionIn = new Map<number, SyntaxNode>();
 
   private readonly methods: MethodResolver;
   private readonly startValues: StartValueRules;
@@ -2185,7 +2195,7 @@ class JavaBytecodeCompiler {
 
         const lenReg = regs.allocTemp();
         fb.emitABC(OpCode.ARRAY_LEN, lenReg, arrReg, 0);
-        this.noteNullCheck(fb, arrReg, "Cannot read the array length");
+        this.noteNullCheck(fb, regs, arrReg, "Cannot read the array length");
         const idxReg = regs.allocTemp();
         this.emitLoadInt(fb, idxReg, 0);
         const elemVarReg = regs.bindLocal(varTok.text);
@@ -2203,7 +2213,7 @@ class JavaBytecodeCompiler {
 
         regs.declareLocal(varTok.text, elemVarReg, declaredType);
         const loadPc = fb.currentPc;
-        this.emitArrayLoad(fb, elemVarReg, arrReg, idxReg, elemType);
+        this.emitArrayLoad(fb, regs, elemVarReg, arrReg, idxReg, elemType);
         this.emitConvert(fb, regs, elemVarReg, elemVarReg, elemType, declaredType);
         regs.markStored(elemVarReg, loadPc);
 
@@ -2301,7 +2311,7 @@ class JavaBytecodeCompiler {
         const thrownReg = regs.allocTemp();
         this.compileExpression(fb, regs, stmt.children()[0]!, thrownReg);
         fb.emitABC(OpCode.THROW, thrownReg, 0, 0);
-        this.noteNullCheck(fb, thrownReg, "Cannot throw exception");
+        this.noteNullCheck(fb, regs, thrownReg, "Cannot throw exception");
         regs.restoreTop(saved);
         return;
       }
@@ -2493,7 +2503,7 @@ class JavaBytecodeCompiler {
     const win = regs.allocWindow(1);
     fb.emitABC(OpCode.MOV, win, msgReg, 0);
     fb.emitABC(OpCode.CALL_HOST, win, 1, HostId.TRAP_NULL_POINTER);
-    if (action !== undefined) this.noteNullCheck(fb, reg, action);
+    if (action !== undefined) this.noteNullCheck(fb, regs, reg, action);
     regs.restoreTop(saved);
     fb.bindLabel(notNullLbl);
   }
@@ -2634,7 +2644,7 @@ class JavaBytecodeCompiler {
         const elemActual = this.compileInitializer(fb, regs, elems[i]!, elemType, valReg);
         this.emitConvert(fb, regs, valReg, valReg, elemActual, elemType);
         this.emitLoadInt(fb, idxReg, i);
-        this.emitArrayStore(fb, dst, idxReg, valReg, elemType);
+        this.emitArrayStore(fb, regs, dst, idxReg, valReg, elemType);
       }
       regs.restoreTop(saved);
       return expectedType;
@@ -2663,15 +2673,15 @@ class JavaBytecodeCompiler {
     const outerLine = fb.sourceLine;
     if (!this.inCaseLabel) fb.setSourceLine(this.currentFile, this.lineOfExpression(node));
     const type = this.compileExpressionNode(fb, regs, node, dst);
-    this.expressionIn.set(dst, node);
+    regs.noteExpression(dst, node);
     fb.setSourceLine(this.currentFile, outerLine);
     return type;
   }
 
   /** The instruction emitted last fails if the object in `reg` is `null`. `action`: see `NullMessages`. */
-  private noteNullCheck(fb: FunctionBuilder, reg: number, action: string): void {
+  private noteNullCheck(fb: FunctionBuilder, regs: RegAllocator, reg: number, action: string): void {
     if (this.nullMessages === null || this.currentLineIndex === null) return;
-    const message = this.nullMessages.message(action, this.currentUri, this.expressionIn.get(reg));
+    const message = this.nullMessages.message(action, this.currentUri, regs.expressionIn(reg));
     (this.nullChecks[fb.id] ??= []).push({ pc: fb.currentPc - 1, reg, message });
   }
 
@@ -2737,7 +2747,7 @@ class JavaBytecodeCompiler {
         const idxType = this.compileExpression(fb, regs, node.children()[1]!, idxReg);
         this.emitConvert(fb, regs, idxReg, idxReg, idxType, TYPE_INT);
         const elemType = arrType.kind === "array" ? arrType.element : exprType;
-        this.emitArrayLoad(fb, dst, arrReg, idxReg, elemType);
+        this.emitArrayLoad(fb, regs, dst, arrReg, idxReg, elemType);
         regs.restoreTop(saved);
         return elemType;
       }
@@ -2921,7 +2931,7 @@ class JavaBytecodeCompiler {
       const arrReg = regs.allocTemp();
       this.compileExpression(fb, regs, node.children()[0]!, arrReg);
       fb.emitABC(OpCode.ARRAY_LEN, dst, arrReg, 0);
-      this.noteNullCheck(fb, arrReg, "Cannot read the array length");
+      this.noteNullCheck(fb, regs, arrReg, "Cannot read the array length");
       regs.restoreTop(saved);
       return;
     }
@@ -2978,7 +2988,7 @@ class JavaBytecodeCompiler {
       const layout = this.classLayouts.get(field.className)!;
       const idx = layout.fieldIndices.get(field.name)!;
       fb.emitABC(OpCode.GET_FIELD, dst, objReg ?? 0, idx);
-      if (objReg !== null) this.noteNullCheck(fb, objReg, `Cannot read field "${field.name}"`);
+      if (objReg !== null) this.noteNullCheck(fb, regs, objReg, `Cannot read field "${field.name}"`);
     }
   }
 
@@ -3001,7 +3011,7 @@ class JavaBytecodeCompiler {
       const layout = this.classLayouts.get(field.className)!;
       const idx = layout.fieldIndices.get(field.name)!;
       fb.emitABC(OpCode.SET_FIELD, objReg ?? 0, idx, valReg);
-      if (objReg !== null) this.noteNullCheck(fb, objReg, `Cannot assign field "${field.name}"`);
+      if (objReg !== null) this.noteNullCheck(fb, regs, objReg, `Cannot assign field "${field.name}"`);
     }
   }
 
@@ -3089,7 +3099,7 @@ class JavaBytecodeCompiler {
           fb.emitABx(OpCode.CALL, win, disp.fnId);
         }
         // Without an object, the dispatch function fails right at its start.
-        if (this.nullMessages !== null) this.noteNullCheck(fb, recvReg, this.nullMessages.invoke(method, recvType));
+        if (this.nullMessages !== null) this.noteNullCheck(fb, regs, recvReg, this.nullMessages.invoke(method, recvType));
         if (disp.isMonomorphic) fb.emitABx(OpCode.CALL, win, disp.fnId);
       }
 
@@ -3233,7 +3243,7 @@ class JavaBytecodeCompiler {
         const win = regs.allocWindow(1);
         fb.emitABC(OpCode.MOV, win, recvReg, 0);
         this.emitObjectMethodCall(fb, win, kind, isSuperCall);
-        if (this.nullMessages !== null) this.noteNullCheck(fb, recvReg, this.nullMessages.invokeBuiltin(sym, recvType));
+        if (this.nullMessages !== null) this.noteNullCheck(fb, regs, recvReg, this.nullMessages.invokeBuiltin(sym, recvType));
         fb.emitABC(OpCode.MOV, dst, win, 0);
       } else {
         const otherReg = regs.allocTemp();
@@ -3243,7 +3253,7 @@ class JavaBytecodeCompiler {
         fb.emitABC(OpCode.MOV, win, recvReg, 0);
         fb.emitABC(OpCode.MOV, win + 1, otherReg, 0);
         this.emitObjectMethodCall(fb, win, kind, isSuperCall);
-        if (this.nullMessages !== null) this.noteNullCheck(fb, recvReg, this.nullMessages.invokeBuiltin(sym, recvType));
+        if (this.nullMessages !== null) this.noteNullCheck(fb, regs, recvReg, this.nullMessages.invokeBuiltin(sym, recvType));
         fb.emitABC(OpCode.MOV, dst, win, 0);
       }
       regs.restoreTop(saved);
@@ -3273,7 +3283,7 @@ class JavaBytecodeCompiler {
       const win = regs.allocWindow(1);
       fb.emitABC(OpCode.MOV, win, recvReg, 0);
       fb.emitABC(OpCode.CALL_HOST, win, 1, HostId.UNBOX_INT);
-      this.noteNullCheck(fb, recvReg, UNBOXING);
+      this.noteNullCheck(fb, regs, recvReg, UNBOXING);
       fb.emitABC(OpCode.MOV, dst, win, 0);
       regs.restoreTop(saved);
       return;
@@ -3477,7 +3487,7 @@ class JavaBytecodeCompiler {
       };
       const hid = hostMap[sym.builtin]!;
       fb.emitABC(OpCode.CALL_HOST, win, 1 + argTemps.length, hid);
-      if (this.nullMessages !== null) this.noteNullCheck(fb, recvReg, this.nullMessages.invokeBuiltin(sym));
+      if (this.nullMessages !== null) this.noteNullCheck(fb, regs, recvReg, this.nullMessages.invokeBuiltin(sym));
       fb.emitABC(OpCode.MOV, dst, win, 0);
       regs.restoreTop(saved);
       return;
@@ -3838,6 +3848,7 @@ class JavaBytecodeCompiler {
 
   private emitArrayLoad(
     fb: FunctionBuilder,
+    regs: RegAllocator,
     dst: number,
     arrReg: number,
     idxReg: number,
@@ -3852,11 +3863,12 @@ class JavaBytecodeCompiler {
     } else {
       fb.emitABC(OpCode.AALOAD, dst, arrReg, idxReg);
     }
-    this.noteNullCheck(fb, arrReg, `Cannot load from ${arrayKindText(elemType)} array`);
+    this.noteNullCheck(fb, regs, arrReg, `Cannot load from ${arrayKindText(elemType)} array`);
   }
 
   private emitArrayStore(
     fb: FunctionBuilder,
+    regs: RegAllocator,
     arrReg: number,
     idxReg: number,
     valReg: number,
@@ -3871,7 +3883,7 @@ class JavaBytecodeCompiler {
     } else {
       fb.emitABC(OpCode.AASTORE, arrReg, idxReg, valReg);
     }
-    this.noteNullCheck(fb, arrReg, `Cannot store to ${arrayKindText(elemType)} array`);
+    this.noteNullCheck(fb, regs, arrReg, `Cannot store to ${arrayKindText(elemType)} array`);
   }
 
   private compileUnaryExpr(
@@ -4002,9 +4014,9 @@ class JavaBytecodeCompiler {
       const idxType = this.compileExpression(fb, regs, target.children()[1]!, idxReg);
       this.emitConvert(fb, regs, idxReg, idxReg, idxType, TYPE_INT);
       const elemType = arrType.kind === "array" ? arrType.element : targetType;
-      this.emitArrayLoad(fb, oldVal, arrReg, idxReg, elemType);
+      this.emitArrayLoad(fb, regs, oldVal, arrReg, idxReg, elemType);
       applyDelta();
-      this.emitArrayStore(fb, arrReg, idxReg, newVal, elemType);
+      this.emitArrayStore(fb, regs, arrReg, idxReg, newVal, elemType);
     } else {
       const sym = this.getResolvedSymbol(target);
       if (sym?.kind === "local") {
@@ -4369,7 +4381,7 @@ class JavaBytecodeCompiler {
     const computeCompound = (curValReg: number, outReg: number): void => {
       // Fails for `null` before the right-hand side runs.
       const curType = isIntegerType(lhsType) ? TYPE_INT : lhsType;
-      this.expressionIn.set(curValReg, lhsNode);
+      regs.noteExpression(curValReg, lhsNode);
       this.emitConvert(fb, regs, curValReg, curValReg, lhsType, curType);
       const rhsType = this.compileExpression(fb, regs, rhsNode, rhsReg);
       if (opTok.kind === TokenKind.PlusAssign && isStringType(lhsType)) {
@@ -4425,14 +4437,14 @@ class JavaBytecodeCompiler {
       if (opTok.kind === TokenKind.Assign) {
         const rt = this.compileExpression(fb, regs, rhsNode, rhsReg);
         this.emitConvert(fb, regs, rhsReg, rhsReg, rt, elemType);
-        this.emitArrayStore(fb, arrReg, idxReg, rhsReg, elemType);
+        this.emitArrayStore(fb, regs, arrReg, idxReg, rhsReg, elemType);
         fb.emitABC(OpCode.MOV, dst, rhsReg, 0);
       } else {
         const curReg = regs.allocTemp();
         const outReg = regs.allocTemp();
-        this.emitArrayLoad(fb, curReg, arrReg, idxReg, elemType);
+        this.emitArrayLoad(fb, regs, curReg, arrReg, idxReg, elemType);
         computeCompound(curReg, outReg);
-        this.emitArrayStore(fb, arrReg, idxReg, outReg, elemType);
+        this.emitArrayStore(fb, regs, arrReg, idxReg, outReg, elemType);
         fb.emitABC(OpCode.MOV, dst, outReg, 0);
       }
       regs.restoreTop(saved);
@@ -4744,7 +4756,7 @@ class JavaBytecodeCompiler {
       const win = regs.allocWindow(1);
       fb.emitABC(OpCode.MOV, win, src, 0);
       fb.emitABC(OpCode.CALL_HOST, win, 1, HostId.UNBOX_INT);
-      this.noteNullCheck(fb, src, UNBOXING);
+      this.noteNullCheck(fb, regs, src, UNBOXING);
       fb.emitABC(OpCode.MOV, dst, win, 0);
       if (to.name === "long") {
         fb.emitABC(OpCode.I2L, dst, dst, 0);

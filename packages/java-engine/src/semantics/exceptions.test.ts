@@ -46,6 +46,14 @@ describe("checked exceptions", () => {
     expect(errorsIn(code + inMain(""))[0]).toMatch(/^3: J509 Die Methode 'f' darf hier keine 'KontoException' ankündigen\./);
   });
 
+  it("may not be added by a static method that hides another one", () => {
+    const code = "class A { static void f() { } }\nclass B extends A {\n  static void f() throws KontoException { }\n}\n";
+    expect(errorsIn(code + inMain(""))).toEqual([
+      "3: J509 Die Methode 'f' darf hier keine 'KontoException' ankündigen. Sie verdeckt die Methode aus 'A', " +
+        "und die kündigt diese Ausnahme nicht an. Fange die Ausnahme in der Methode ab oder ergänze 'throws' auch in 'A'.",
+    ]);
+  });
+
   it("may not be added to toString() or by an inherited method", () => {
     const own = "class A {\n  public String toString() throws KontoException { return null; }\n}\n";
     expect(errorsIn(own + inMain(""))).toEqual([

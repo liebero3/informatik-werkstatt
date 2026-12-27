@@ -40,7 +40,7 @@ const CLASS_TABLE = `
   AssertionError < Error java.lang nc
   AssertionFailedError < AssertionError org.opentest4j nsc
   LinkageError < Error java.lang nsc
-  ExceptionInInitializerError < LinkageError java.lang ns
+  ExceptionInInitializerError < LinkageError java.lang -
   NoClassDefFoundError < LinkageError java.lang ns
   VirtualMachineError < Error java.lang nsct
   OutOfMemoryError < VirtualMachineError java.lang ns
@@ -48,7 +48,7 @@ const CLASS_TABLE = `
   Exception < Throwable java.lang nsct
   CloneNotSupportedException < Exception java.lang ns
   InterruptedException < Exception java.lang ns
-  TimeoutException < Exception java.util.concurrent nsct
+  TimeoutException < Exception java.util.concurrent ns
   IOException < Exception java.io nsct
   EOFException < IOException java.io ns
   FileNotFoundException < IOException java.io ns
@@ -98,6 +98,8 @@ const FURTHER_CONSTRUCTORS: Readonly<Record<string, string>> = {
   public AssertionError(long detail) { super("" + detail); }
   public AssertionError(double detail) { super("" + detail); }`,
   ExceptionInInitializerError: `
+  public ExceptionInInitializerError() { super(null, null); }
+  public ExceptionInInitializerError(String message) { super(message, null); }
   public ExceptionInInitializerError(Throwable thrown) { super(null, thrown); }
   public Throwable getException() { return getCause(); }`,
   UncheckedIOException: `
@@ -140,6 +142,8 @@ const THROWABLE_SOURCE = `public class Throwable {
   private Throwable $cause;
   private boolean $hasCause;
   private int $trace = OideInternal.captureTrace(this);
+  private int $lastPrint;
+  private static int $prints;
 
   public Throwable() { }
   public Throwable(String message) { $message = message; }
@@ -186,13 +190,15 @@ const THROWABLE_SOURCE = `public class Throwable {
     OideInternal.printTrace(toString(), this, null);
     Throwable printed = this;
     Throwable next = getCause();
+    $prints++;
+    int print = $prints;
+    $lastPrint = print;
     while (next != null) {
-      Throwable seen = this;
-      while (seen != printed && seen != next) { seen = seen.getCause(); }
-      if (seen == next) {
+      if (next.$lastPrint == print) {
         OideInternal.printTrace("Caused by: [CIRCULAR REFERENCE: " + next + "]", null, null);
         return;
       }
+      next.$lastPrint = print;
       OideInternal.printTrace("Caused by: " + next, next, printed);
       printed = next;
       next = next.getCause();

@@ -146,6 +146,7 @@ export class CheckedExceptionRules {
         method: method.name,
         methodClass: method.className,
         superClass,
+        isStatic: method.isStatic,
         isOwnSuperClass: this.context.classes.get(superClass)?.uri.startsWith("stdlib:") === false,
       } as const;
       if (method.className === cls.name) this.reportAt(method, { ...problem, inheritedBy: null });

@@ -463,6 +463,46 @@ describe("exceptions in JUnit tests", () => {
     });
   });
 
+  it("finds assertThrows by the rules of Java for names", () => {
+    const errorsOf = (imports: string, members: string, statement: string): string[] => {
+      const source = `${imports}
+        import org.junit.jupiter.api.Test;
+        import org.junit.jupiter.api.function.Executable;
+        class E implements Executable { public void execute() { throw new IllegalStateException(); } }
+        class ATest { ${members} @Test void t() { ${statement} } }`;
+      const report = runJUnitTests([{ uri: "ws:///ATest.java", source }]);
+      if (report.compiled) expect(report.cases.map((c) => c.status)).toEqual(["passed"]);
+      return report.diagnostics.filter((d) => d.severity === "error").map((d) => d.code);
+    };
+    const args = "(IllegalStateException.class, new E());";
+    const all = "import static org.junit.jupiter.api.Assertions.*;";
+    const one = "import static org.junit.jupiter.api.Assertions.assertThrows;";
+    const cls = "import org.junit.jupiter.api.Assertions;";
+    const own = "void assertThrows(int x) { }";
+
+    for (const [imports, members, statement] of [
+      [all, "", `assertThrows${args}`],
+      [one, "", `assertThrows${args}`],
+      [cls, "", `Assertions.assertThrows${args}`],
+      ["", "", `org.junit.jupiter.api.Assertions.assertThrows${args}`],
+      // An own method hides only the short name.
+      [cls, own, `Assertions.assertThrows${args}`],
+      [all, own, `org.junit.jupiter.api.Assertions.assertThrows${args}`],
+    ] as const) {
+      expect(errorsOf(imports, members, statement), `${imports} ${members} ${statement}`).toEqual([]);
+    }
+    for (const [imports, members, statement] of [
+      ["", "", `assertThrows${args}`],
+      [cls, "", `assertThrows${args}`],
+      [one, "", `assertThrowsExactly${args}`],
+      [all, own, `assertThrows${args}`],
+      [cls, "", `String Assertions = "a"; Assertions.assertThrows${args}`],
+      [cls, 'String Assertions = "a";', `Assertions.assertThrows${args}`],
+    ] as const) {
+      expect(errorsOf(imports, members, statement), `${imports} ${members} ${statement}`).not.toEqual([]);
+    }
+  });
+
   it("assertThrows treats null as code that fails, like JUnit", () => {
     // Checked against JUnit 5.5.2.
     expect(

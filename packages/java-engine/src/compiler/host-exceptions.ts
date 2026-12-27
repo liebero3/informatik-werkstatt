@@ -180,9 +180,11 @@ export function createExceptionHost(options: ExceptionHostOptions): ExceptionHos
       let rec = objectAt(objId, vm.heap)!;
       let text = message === null ? null : options.readString(message, vm.heap);
       // What failed while a class got its start values says more than the exception around it.
+      const seen = new Set([rec]);
       while (rec.classId === table.libraryClassIds.get("ExceptionInInitializerError")) {
         const cause = objectAt(rec.fieldsNum[table.fields.cause]!, vm.heap);
-        if (cause === null || cause === rec) break;
+        if (cause === null || seen.has(cause)) break;
+        seen.add(cause);
         rec = cause;
         text = options.readString(rec.fieldsNum[table.fields.message]!, vm.heap);
       }

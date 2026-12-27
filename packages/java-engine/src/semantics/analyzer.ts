@@ -1228,15 +1228,16 @@ class SemanticAnalyzer {
   /**
    * Which methods of superclasses and interfaces the methods of `cls` override or implement,
    * among them a method it inherits from its superclass and needs for one of its interfaces.
+   * Static methods hide those of superclasses by the same rules; those of interfaces are not inherited.
    */
   private overridesOf(cls: ClassSymbol): readonly MethodOverride[] {
     return [...this.classes.values()]
       .filter((c) => c !== cls && this.isSubtype(cls.name, c.name))
-      .flatMap((c) => c.methods)
-      .filter((m) => !m.isStatic && m.isPrivate !== true)
+      .flatMap((c) => (c.isInterface ? c.methods.filter((m) => !m.isStatic) : c.methods))
+      .filter((m) => m.isPrivate !== true)
       .flatMap((overridden) => {
         const method = this.methodResolver.resolve(cls.name, overridden);
-        if (method === null || method.isStatic || method.isPrivate === true) return [];
+        if (method === null || method.isStatic !== overridden.isStatic || method.isPrivate === true) return [];
         const isOwn = method.className === cls.name;
         const isInherited =
           method.bodyNode !== null &&
@@ -4058,6 +4059,18 @@ class SemanticAnalyzer {
     return TYPE_ERROR;
   }
 
+  /** Whether `name` or `Assertions.name` means the class of JUnit here (JLS §6.4.1, §6.5). */
+  private isAssertionsMethod(callee: SyntaxNode, name: string, scope: LexicalScope): boolean {
+    const className = this.currentClass?.name;
+    if (callee.kind === SyntaxKind.IdentifierExpr) {
+      if (className !== undefined && this.collectMethods(className, name).length > 0) return false;
+      const imports = this.staticImportsByUri.get(this.currentUri) ?? [];
+      return imports.some((i) => i.className === "Assertions" && (i.memberName ?? name) === name);
+    }
+    const first = callee.text().match(/\w+/)![0];
+    return scope.lookup(first) === null && (className === undefined || this.lookupField(className, first) === null);
+  }
+
   /** `assertThrows(IOException.class, code)` of JUnit; `null` if the call means another method. */
   private checkAssertThrows(
     node: SyntaxNode,
@@ -4071,7 +4084,7 @@ class SemanticAnalyzer {
     const run = methods.find((m) => m.name === "$thrownBy");
     const fail = methods.find((m) => m.name === "$failThrows");
     if (!isClassLiteralOfAssertThrows(literal!) || run === undefined || fail === undefined) return null;
-    if (this.currentClass !== null && this.collectMethods(this.currentClass.name, name!).length > 0) return null;
+    if (!this.isAssertionsMethod(callee, name!, scope)) return null;
 
     const typeNode = literal!.children()[0]!;
     const className = typeNode.tokens().findLast((t) => t.kind === TokenKind.Identifier)?.text ?? "";

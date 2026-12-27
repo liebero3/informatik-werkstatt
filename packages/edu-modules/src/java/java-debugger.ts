@@ -131,6 +131,8 @@ const MAX_VM_STEPS_PER_SOURCE_STEP = 250_000;
 const MAX_VM_STEPS_FOR_CONTINUE = 250_000;
 /** Oldest steps are dropped beyond this; "Bis Haltepunkt" also pauses after as many steps. */
 const MAX_RECORDED_SOURCE_STEPS = 2_000;
+/** Every step looks at all objects: with very many of them, "Bis Haltepunkt" pauses earlier. */
+const MAX_OBJECTS_FOR_CONTINUE = 5_000_000;
 
 function splitLines(source: string): string[] {
   return source.split(/\r\n|\r|\n/);
@@ -793,7 +795,7 @@ export interface JavaDebugContinueResult {
 
 /**
  * Continues until a breakpoint line is reached or the program ends. Very long runs pause after
- * `MAX_RECORDED_SOURCE_STEPS` steps and can be continued from there.
+ * `MAX_RECORDED_SOURCE_STEPS` steps, or earlier with very many objects, and can be continued from there.
  */
 export function continueJavaDebugSession(
   session: JavaDebugSession,
@@ -805,12 +807,14 @@ export function continueJavaDebugSession(
   const { breakpoints } = resolveJavaBreakpoints(session, options.breakpoints ?? new Map());
   const firstVmStep = session.vm.executedSteps;
   let step = session.steps[session.currentIndex]!;
+  let objects = 0;
 
-  for (let n = 0; n < MAX_RECORDED_SOURCE_STEPS && !step.halted; n += 1) {
+  for (let n = 0; n < MAX_RECORDED_SOURCE_STEPS && !step.halted && objects < MAX_OBJECTS_FOR_CONTINUE; n += 1) {
     if (session.vm.executedSteps - firstVmStep >= MAX_VM_STEPS_FOR_CONTINUE) {
       break;
     }
     step = stepJavaDebugForward(session, options);
+    objects += step.heapSnapshot.totalLiveObjects;
     const { uri, line, returnedFrom } = step;
     if (uri !== null && line !== null && returnedFrom === null && breakpoints.get(uri)?.has(line)) {
       return { step, paused: false };
