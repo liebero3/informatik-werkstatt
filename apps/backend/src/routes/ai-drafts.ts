@@ -84,7 +84,8 @@ function readAssignment(
   assignmentId: number,
   userId: number,
 ): AssignmentAccessRow | undefined {
-  return db.prepare(`${ASSIGNMENT_ACCESS_SQL} WHERE a.id = ?`).get(userId, assignmentId) as
+  // Of any school: the caller decides who may see the assignment.
+  return db.prepare(`${ASSIGNMENT_ACCESS_SQL} AND a.id = ?`).get(userId, 1, 0, assignmentId) as
     | AssignmentAccessRow
     | undefined;
 }
