@@ -6,6 +6,7 @@ import DeviceCheck
 public struct ManagedAppConfig: Sendable, Equatable {
     public let serverBaseUrl: URL
     public let moodleBaseUrl: URL?
+    public let oidcIssuerUrl: URL?
     public let allowedHostSuffixes: [String]
     public let deviceMode: NativeDeviceMode
     public let sharedDevice: Bool
@@ -19,6 +20,7 @@ public struct ManagedAppConfig: Sendable, Equatable {
     public init(
         serverBaseUrl: URL,
         moodleBaseUrl: URL? = nil,
+        oidcIssuerUrl: URL? = nil,
         allowedHostSuffixes: [String] = [],
         deviceMode: NativeDeviceMode = .oneToOne,
         sharedDevice: Bool = false,
@@ -31,6 +33,7 @@ public struct ManagedAppConfig: Sendable, Equatable {
     ) {
         self.serverBaseUrl = serverBaseUrl
         self.moodleBaseUrl = moodleBaseUrl
+        self.oidcIssuerUrl = oidcIssuerUrl
         self.allowedHostSuffixes = allowedHostSuffixes
         self.deviceMode = deviceMode
         self.sharedDevice = sharedDevice
@@ -70,7 +73,7 @@ public struct ManagedAppConfig: Sendable, Equatable {
     }
 
     /// Returns `true` if `url` is allowed to load in the IDE WebView based on
-    /// `serverBaseUrl` and `allowedHostSuffixes` with strict HTTPS-only enforcement.
+    /// `serverBaseUrl`, `moodleBaseUrl`, `oidcIssuerUrl`, and `allowedHostSuffixes` with strict HTTPS-only enforcement.
     public func isAllowedNavigationUrl(_ url: URL) -> Bool {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
               components.user == nil,
@@ -89,6 +92,9 @@ public struct ManagedAppConfig: Sendable, Equatable {
             return true
         }
         if let moodleHost = moodleBaseUrl?.host?.lowercased(), host == moodleHost {
+            return true
+        }
+        if let oidcHost = oidcIssuerUrl?.host?.lowercased(), host == oidcHost {
             return true
         }
         return allowedHostSuffixes.contains { suffix in
@@ -272,6 +278,11 @@ public final class ManagedConfigStore {
             allowInsecureLocalHttp: allowInsecureLocalHttp
         )
 
+        let oidcIssuerUrl = validateEndpointUrl(
+            dict["oidcIssuerUrl"] as? String,
+            allowInsecureLocalHttp: allowInsecureLocalHttp
+        )
+
         let allowedHostSuffixes = (dict["allowedHostSuffixes"] as? [String]) ?? []
 
         let rawMode = (dict["deviceMode"] as? String) ?? NativeDeviceMode.oneToOne.rawValue
@@ -296,6 +307,7 @@ public final class ManagedConfigStore {
         return ManagedAppConfig(
             serverBaseUrl: serverBaseUrl,
             moodleBaseUrl: moodleBaseUrl,
+            oidcIssuerUrl: oidcIssuerUrl,
             allowedHostSuffixes: allowedHostSuffixes,
             deviceMode: deviceMode,
             sharedDevice: sharedDevice,
