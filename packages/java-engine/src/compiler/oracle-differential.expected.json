@@ -143,5 +143,8 @@
   "== between objects of different types": "true true true true true\nfalse true true true true\n",
   "qualified names of enum constants behind case": "1 1\nred\n2 2\nblue\n",
   "enum constants made of other constants of the enum": "FIRST null\nSECOND FIRST\nTHIRD SECOND\n",
-  "System.in next to an own class InputStream": "5 true true false\n"
+  "System.in next to an own class InputStream": "5 true true false\n",
+  "the values of a switch keep their objects in brackets, in a switch and as arguments": "true\ntrue\nnull\nnull\nnull null\nnull\nnull\nnull\n",
+  "the values of c ? a : b and switch go to an interface that only each of them has": "J\nJ\nnone\nJ\nJJtrue\nnull anull\n",
+  "constructors, records and enums that use everything Java allows": "9 10 10\nRange[from=0, to=4] 101 2 3 Pair[left=a!, right=1]\n1 9 HIGH\na\na or b\n"
 }

@@ -1085,11 +1085,6 @@ class JavaBytecodeCompiler {
       return;
     }
 
-    // Constants like `final int MAX = 5;` have their value even while the superclass still runs.
-    for (const field of cls.fields.values()) {
-      if (!field.isStatic && this.isConstant(field)) this.compileFieldInitializer(fb, regs, field, 0);
-    }
-
     const stmts = ctor.bodyNode ? ctor.bodyNode.children() : [];
     let startIdx = 0;
     let delegatingThis = false;
@@ -2632,11 +2627,19 @@ class JavaBytecodeCompiler {
     objReg: number | null,
     dst: number,
   ): void {
+    const constant = this.model.constantOfField(field);
+    if (constant !== null) {
+      // The value of `final int MAX = 5;` is there even while the superclass still runs. Reading
+      // the field only finds out whether there is an object at all.
+      if (objReg !== null) fb.emitABC(OpCode.GET_FIELD, dst, objReg, this.classLayouts.get(field.className)!.fieldIndices.get(field.name)!);
+      this.emitLoadConstant(fb, regs, dst, constant);
+      return;
+    }
     if (field.isStatic) {
       const saved = regs.currentTop;
       const staticsReg = regs.allocWindow(1);
       fb.emitABC(OpCode.CALL_HOST, staticsReg, 0, HostId.GET_STATICS_OBJ);
-      if (!this.isConstant(field)) this.emitClassInitialization(fb, regs, field.className, staticsReg);
+      this.emitClassInitialization(fb, regs, field.className, staticsReg);
       const idx = this.staticFieldIndex.get(`${field.className}.${field.name}`)!;
       fb.emitABC(OpCode.GET_FIELD, dst, staticsReg, idx);
       regs.restoreTop(saved);

@@ -7,15 +7,17 @@
 
 export type PrimitiveName = "int" | "long" | "double" | "boolean" | "char";
 
+/**
+ * Only while an expression is checked: the different types of the values of a `switch` or `c ? a : b`,
+ * of which each goes to the place itself. An `Object` gets a `Character` or an `Integer`.
+ */
+type Choices = readonly JavaType[];
+
 export type JavaType =
   | {
       readonly kind: "primitive";
       readonly name: PrimitiveName;
-      /**
-       * Only while an expression is checked: the different types of the values of a `switch`, of
-       * which each goes to the place itself. An `Object` gets a `Character` or an `Integer`.
-       */
-      readonly choices?: readonly JavaType[];
+      readonly choices?: Choices;
     }
   | { readonly kind: "void" }
   | { readonly kind: "null" }
@@ -24,6 +26,7 @@ export type JavaType =
       readonly name: string;
       readonly typeArgs?: readonly JavaType[];
       readonly typeParam?: string;
+      readonly choices?: Choices;
     }
   | { readonly kind: "array"; readonly element: JavaType }
   | { readonly kind: "error" };
@@ -50,7 +53,12 @@ const PRIMITIVE_TYPES: Readonly<Record<PrimitiveName, JavaType>> = {
 
 /** The type without what only matters while its expression is checked. */
 export function settledType(type: JavaType): JavaType {
-  return type.kind === "primitive" && type.choices !== undefined ? PRIMITIVE_TYPES[type.name] : type;
+  if (choicesOf(type) === undefined) return type;
+  return type.kind === "primitive" ? PRIMITIVE_TYPES[type.name] : makeClassType(typeToString(type));
+}
+
+export function choicesOf(type: JavaType): readonly JavaType[] | undefined {
+  return type.kind === "primitive" || type.kind === "class" ? type.choices : undefined;
 }
 
 export function isIntegerType(t: JavaType): boolean {
@@ -218,9 +226,8 @@ export function isAssignableStrict(
   if (target.kind === "error" || source.kind === "error") {
     return true;
   }
-  if (source.kind === "primitive" && source.choices !== undefined) {
-    return source.choices.every((choice) => isAssignableStrict(target, choice, isSubtype));
-  }
+  const choices = choicesOf(source);
+  if (choices !== undefined) return choices.every((choice) => isAssignableStrict(target, choice, isSubtype));
   if (typesEqual(target, source)) {
     return true;
   }
@@ -256,9 +263,8 @@ export function isAssignable(
   source: JavaType,
   isSubtype: SubtypePredicate,
 ): boolean {
-  if (source.kind === "primitive" && source.choices !== undefined) {
-    return source.choices.every((choice) => isAssignable(target, choice, isSubtype));
-  }
+  const choices = choicesOf(source);
+  if (choices !== undefined) return choices.every((choice) => isAssignable(target, choice, isSubtype));
   if (isAssignableStrict(target, source, isSubtype)) {
     return true;
   }
@@ -303,6 +309,10 @@ export function canCast(
   }
   if (isAssignable(target, source, isSubtype) || isAssignable(source, target, isSubtype)) {
     return true;
+  }
+  if (target.kind === "array" && source.kind === "array") {
+    const isPrimitive = target.element.kind === "primitive" || source.element.kind === "primitive";
+    return !isPrimitive && canCast(target.element, source.element, isSubtype, isInterface, isFinalClass);
   }
   // JLS §5.5.1: Narrowing reference conversion between interfaces and non-final classes
   if (target.kind === "class" && source.kind === "class" && isInterface !== undefined) {

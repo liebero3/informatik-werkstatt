@@ -991,6 +991,59 @@ export function diagStaticFieldInEnum(uri: FileUri, span: TextSpan, lineIndex: L
   });
 }
 
+/** A rule of Java about where something may stand, see `declaration-rules.ts`. */
+export function diagNotAllowed(
+  uri: FileUri,
+  lineIndex: LineIndex,
+  problem: { readonly span: TextSpan; readonly nodeId: number; readonly headline: string; readonly message: string; readonly jlsRef: string },
+): Diagnostic {
+  return createSemanticDiagnostic({ code: "J226", category: "OTHER", uri, lineIndex, ...problem });
+}
+
+/** `name` belongs to an object that does not exist yet inside of `super(...)` and `this(...)`. */
+export function diagBeforeObjectExists(uri: FileUri, span: TextSpan, lineIndex: LineIndex, name: string, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J227",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `'${name}' kannst du hier noch nicht benutzen.`,
+    message:
+      "Java rechnet die Werte in den Klammern von 'super(...)' und 'this(...)' aus, bevor das Objekt fertig ist. Benutze dort nur Parameter, feste Werte und statische Methoden.",
+    jlsRef: "JLS §8.8.7.1",
+  });
+}
+
+export function diagRecursiveConstructor(uri: FileUri, span: TextSpan, lineIndex: LineIndex, className: string, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J228",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Die Konstruktoren von '${className}' rufen sich endlos gegenseitig auf.`,
+    message: "Mindestens ein Konstruktor muss ohne 'this(...)' auskommen.",
+    jlsRef: "JLS §8.8.7",
+  });
+}
+
+export function diagFinalWithoutValue(uri: FileUri, span: TextSpan, lineIndex: LineIndex, name: string, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J229",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `'${name}' bekommt keinen Wert.`,
+    message: `Ein Feld mit 'final' braucht einen Startwert, oder jeder Konstruktor setzt es, zum Beispiel mit 'this.${name} = ...'.`,
+    jlsRef: "JLS §8.3.1.2",
+  });
+}
+
 export function diagNotEnumConstant(
   uri: FileUri,
   span: TextSpan,

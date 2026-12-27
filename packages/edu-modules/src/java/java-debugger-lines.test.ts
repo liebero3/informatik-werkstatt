@@ -421,6 +421,14 @@ describe("Java debugger follows the executed source lines (#183)", () => {
     ]);
   });
 
+  it("stops once at an attribute with a constant value", () => {
+    const session = start(
+      "public class Main {\n  public static void main(String[] args) {\n    new Hund();\n  }\n}\n",
+      { "Hund.java": "public class Hund extends Tier {\n  final int pfoten = 4;\n}\n", "Tier.java": "public class Tier {\n  int alter = 3;\n}\n" },
+    );
+    expect(runToEnd(session)).toEqual(["Main:3", "Tier:2", "Hund:2", "Main:4"]);
+  });
+
   it("virtual calls enter the overriding method", () => {
     const session = start(
       "public class Main {\n  public static void main(String[] args) {\n    Tier t = new Hund();\n    String s = t.laut();\n  }\n}\n",
