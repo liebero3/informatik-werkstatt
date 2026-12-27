@@ -878,9 +878,11 @@ describe("Error recovery: one correct message instead of a chain of wrong fixes"
       const { diagnostics } = parse(tokens.join(separator));
       expect(diagnostics.map((d) => `${d.lineCol.start.line}: ${d.headline}`)).toEqual([]);
     }
-    for (let i = 1; i < tokens.length; i++) {
-      const broken = `${tokens.slice(0, i).join(" ")}\n${tokens.slice(i).join(" ")}`;
-      expect(parse(broken).diagnostics, broken.slice(-200)).toEqual([]);
+    // Every place gets a line break once. Several distant ones at a time save parses.
+    const distance = Math.ceil(tokens.length / 5);
+    for (let i = 0; i < distance; i++) {
+      const broken = tokens.map((t, k) => (k % distance === i ? "\n" : " ") + t).join("");
+      expect(parse(broken).diagnostics, broken).toEqual([]);
     }
   });
 

@@ -82,16 +82,19 @@ describe("Java 21 Parser Torture Fuzzer & Backtracking-Bomb Gate", () => {
     expect(deepRes.diagnostics.some((d) => d.code === "J120")).toBe(true);
   });
 
-  it("looks ahead over many unclosed brackets or modifiers in linear time", () => {
-    // Below 400 ms here. A lookahead up to the end of the file for every line takes about 3 s.
-    const limitMs = 1_500;
-    for (const line of ["a[0 = 1\n", "int a(int x\n", "default\n", "@A(\n"]) {
+  // Below 400 ms here. A lookahead up to the end of the file for every line takes about 3 s.
+  const LOOKAHEAD_LIMIT_MS = 1_500;
+  it.each(["a[0 = 1\n", "int a(int x\n", "default\n", "@A(\n"])(
+    "looks ahead over many lines like %j in linear time",
+    (line) => {
       const source = `class B { void f(int[] a) {\n${line.repeat(5_000)}} }`;
-      const { res, ms } = timedParse(source, limitMs);
+      const { res, ms } = timedParse(source, LOOKAHEAD_LIMIT_MS);
       expect(reconstructText(res.root)).toBe(source);
-      expect(ms, line).toBeLessThan(limitMs);
-    }
-  });
+      expect(ms).toBeLessThan(LOOKAHEAD_LIMIT_MS);
+    },
+    // Leaves time for all attempts on a busy machine
+    4 * MAX_ATTEMPTS * LOOKAHEAD_LIMIT_MS,
+  );
 
   it("survives 1,000+ deterministic prefix-typing & chaos-mutation cases with 0 crashes, < 20 ms max, and 100% lossless round-trip", () => {
     const corpus: readonly string[] = [
