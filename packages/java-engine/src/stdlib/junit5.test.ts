@@ -378,6 +378,20 @@ describe("Silent-Pass-Immune JUnit 5 Runner (@oide/java-engine/stdlib)", () => {
     expect(report.passed).toBe(1);
   });
 
+  it("passes the seed for Math.random on to every test", () => {
+    const source = `
+      public class RandomTest {
+        @Test void drawsFirst() { Assertions.assertEquals("", "" + Math.random()); }
+        @Test void drawsAgain() { Assertions.assertEquals("", "" + Math.random()); }
+      }
+    `;
+    const drawn = (randomSeed: number) => runJUnitTests(source, { randomSeed }).cases.map((c) => c.message);
+    const [first, again] = drawn(1);
+    expect(first).toContain("0.");
+    expect(again).toBe(first);
+    expect(drawn(2)[0]).not.toBe(first);
+  });
+
   it("feeds the given stdin to Scanner inside a test, fresh for every test", () => {
     const source = `
       public class InputTest {
@@ -390,5 +404,33 @@ describe("Silent-Pass-Immune JUnit 5 Runner (@oide/java-engine/stdlib)", () => {
       expect(report.cases.map((c) => c.status), JSON.stringify(report.cases)).toEqual(["passed", "passed"]);
     }
     expect(runJUnitTests(source).cases.map((c) => c.status)).toEqual(["error", "error"]);
+  });
+
+  it("runs only the test classes of the given files, compiled together with the others", () => {
+    const files = [
+      { uri: "ws:///Queue.java", source: "public class Queue { int size() { return 0; } }" },
+      {
+        uri: "ws:///OpenTest.java",
+        source: "class OpenTest { @Test void open() { Assertions.assertEquals(0, new Queue().size()); } }",
+      },
+      {
+        uri: "ws:///OtherTest.java",
+        source: "class OtherTest { @Test void other() { Assertions.assertEquals(1, new Queue().size()); } }",
+      },
+    ];
+    const names = (testFileUris?: ReadonlySet<string>) =>
+      runJUnitTests(files, testFileUris === undefined ? {} : { testFileUris }).cases.map(
+        (c) => `${c.methodName}:${c.status}`,
+      );
+    expect(names()).toEqual(["open:passed", "other:failed"]);
+    expect(names(new Set(["ws:///OpenTest.java"]))).toEqual(["open:passed"]);
+    expect(names(new Set())).toEqual([]);
+  });
+
+  it("does not offer a time limit, which tests do not have", () => {
+    const source = `import org.junit.jupiter.api.*;
+class T { @Test void ok() { Assertions.assertTrue(true); } }`;
+    // @ts-expect-error -- a silently ignored `timeLimitMs` would look like a working limit
+    expect(runJUnitTests(source, { timeLimitMs: 1000 }).passed).toBe(1);
   });
 });

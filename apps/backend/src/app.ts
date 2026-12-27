@@ -232,7 +232,7 @@ export function createApp(
   registerRealtimeRoutes(app, { config, dbManager, sessionService, broker });
   registerWorkspaceRoutes(app, { dbManager, casStore, gitStore, broker });
   registerBugReportRoutes(app, { config, dbManager, casStore, broker });
-  registerCourseRoutes(app, { dbManager, gitStore });
+  registerCourseRoutes(app, { dbManager, gitStore, broker, collabAuthority });
   registerBeamerRoutes(app, { dbManager, sessionService, broker });
   registerSqlRoutes(app, overrides?.sqlRoutes);
   const graderService = registerGraderRoutes(app, {
@@ -243,7 +243,14 @@ export function createApp(
   registerCollabRoutes(app, { dbManager, collabAuthority });
   registerHelpQueueRoutes(app, { dbManager, broker, helpQueueService });
   if (config.enabledDocks.includes("agent")) {
-    registerAgentRoutes(app, { config, dbManager, casStore, agentAuthService });
+    registerAgentRoutes(app, {
+      config,
+      dbManager,
+      casStore,
+      agentAuthService,
+      broker,
+      collabAuthority,
+    });
   }
 
   // Hexagonal LMS Docks (controlled by config.enabledDocks).

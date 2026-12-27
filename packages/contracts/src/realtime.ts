@@ -290,6 +290,14 @@ export const RealtimeEventSchema = Type.Union([
     contentSha256: Sha256HexSchema,
     clientSessionId: Type.Optional(Type.String({ minLength: 1 })),
   }),
+  /** The teacher changed protected files of the assignment; clients reload the workspace. */
+  Type.Object(
+    {
+      type: Type.Literal("workspace.files_changed"),
+      workspaceId: Type.String({ minLength: 1 }),
+    },
+    { additionalProperties: false },
+  ),
   Type.Object(
     {
       type: Type.Literal("collab.update"),
@@ -441,6 +449,7 @@ export type RealtimeEvent = Static<typeof RealtimeEventSchema>;
  */
 export const RealtimeEventTypeSchema = Type.Union([
   Type.Literal("workspace.saved"),
+  Type.Literal("workspace.files_changed"),
   Type.Literal("collab.update"),
   Type.Literal("collab.presence"),
   Type.Literal("collab.participants"),
