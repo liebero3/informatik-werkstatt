@@ -17,7 +17,7 @@ import {
   type LineIndex,
   type TextSpan,
 } from "../contracts/index.js";
-import { withQualifiedNames } from "./java-interfaces.js";
+import { withQualifiedNames } from "./java-throwables.js";
 
 export interface SemanticDiagnosticInput {
   readonly code: DiagnosticCode;
@@ -417,6 +417,30 @@ export function diagUnresolvedSymbol(
     explanationMarkdown:
       "Jede Variable, Methode und Klasse muss vor der Verwendung deklariert oder importiert sein.",
     jlsRef: "JLS §6.5",
+  });
+}
+
+/** `new T()`, `T.f()` or `extends T` inside `class Box<T>`, even next to an own class `T` (JLS §6.4.1). */
+export function diagTypeParameterAsClass(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  name: string,
+  hidesClass: boolean,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J201",
+    category: "TYPE_MISMATCH",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Hier muss eine Klasse stehen, '${name}' ist aber ein Typparameter.`,
+    message: hidesClass
+      ? `'${name}' in spitzen Klammern verdeckt deine Klasse '${name}'. Gib dem Typparameter einen anderen Namen.`
+      : `Wofür '${name}' steht, ist erst bekannt, wenn ein Objekt erzeugt wird. Verwende den Namen einer Klasse.`,
+    jlsRef: "JLS §4.4",
   });
 }
 

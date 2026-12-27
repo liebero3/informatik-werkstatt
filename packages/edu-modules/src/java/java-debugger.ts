@@ -54,7 +54,7 @@ import {
   detectJavaCompilationMode,
 } from "@oide/java-engine/stdlib";
 import type { CompilationUnitMode, Diagnostic } from "@oide/java-engine/contracts";
-import type { SourceFileInput } from "@oide/java-engine/semantics";
+import { withQualifiedNames, type SourceFileInput } from "@oide/java-engine/semantics";
 import type { HeapStats, RegisterVm, VmTrap } from "@oide/java-engine/vm";
 import { TurtleEngine } from "@oide/stage/core";
 import type { CommandBatchPacket } from "@oide/contracts/stage-protocol";
@@ -465,7 +465,7 @@ function recordStep(
     vmStepIndex: vm.executedSteps,
     pc: vm.currentPc,
     functionId,
-    functionName,
+    functionName: withQualifiedNames(functionName),
     displayMethodName:
       location === null && vm.isHalted
         ? "Programm"

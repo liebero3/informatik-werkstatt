@@ -26,10 +26,10 @@ import {
   isNumberClass,
   libraryConstantsOf,
   numberClassNamed,
-  SHADOWED_PREFIX,
   substituteTypeParams,
   typeToString,
   upperBound,
+  withQualifiedNames,
   WRAPPER_TYPES,
   type ClassSymbol,
   type ClassType,
@@ -574,7 +574,7 @@ const JAVA_KEYWORDS: readonly string[] = [
 
 /** Format a `JavaType` including generic type arguments (e.g. `Queue<String>`). */
 export function formatJavaType(t: JavaType): string {
-  return describeType(t).replaceAll(SHADOWED_PREFIX, "");
+  return withQualifiedNames(describeType(t));
 }
 
 /** Standard Wagner-Fischer Levenshtein edit distance (O(m*n), pure TS). */
@@ -877,7 +877,7 @@ export class JavaLanguageService {
       return { model: this.lastCache.model, root: this.lastCache.root };
     }
 
-    const files = this.buildWorkspaceFiles(uri, source, options);
+    const files = this.buildWorkspaceFiles(uri, source, { ...options, compilationMode });
     const model = analyzeProgram(files, { compilationMode });
     const unit = model.files.find((f) => f.uri === uri);
     const root = unit ? unit.parseResult.root : model.files[model.files.length - 1]!.parseResult.root;
@@ -1331,7 +1331,7 @@ export class JavaLanguageService {
         const doc = SYMBOL_DOCS_DE[docKeyOf(model, sym.symbol.className, sym.symbol.name)];
         return {
           span: token.span,
-          signature: `${displayThrowableName(sym.symbol.className)}.${sig}`,
+          signature: `${withQualifiedNames(sym.symbol.className)}.${sig}`,
           typeName: retType,
           ...(doc !== undefined ? { documentationDe: doc } : {}),
         };
@@ -1542,7 +1542,7 @@ export class JavaLanguageService {
         const doc = SYMBOL_DOCS_DE[docKeyOf(model, sym.symbol.className, sym.symbol.name)];
         return {
           span,
-          signature: `${sym.symbol.isStatic ? "static " : ""}${tn} ${displayThrowableName(sym.symbol.className)}.${sym.symbol.name}`,
+          signature: `${sym.symbol.isStatic ? "static " : ""}${tn} ${withQualifiedNames(sym.symbol.className)}.${sym.symbol.name}`,
           typeName: tn,
           ...(doc !== undefined ? { documentationDe: doc } : {}),
         };
@@ -1551,7 +1551,7 @@ export class JavaLanguageService {
         const doc = SYMBOL_DOCS_DE[docKeyOf(model, sym.symbol.className, sym.symbol.name)];
         return {
           span,
-          signature: `${displayThrowableName(sym.symbol.className)}.${formatMethodSignature(sym.symbol)}`,
+          signature: `${withQualifiedNames(sym.symbol.className)}.${formatMethodSignature(sym.symbol)}`,
           typeName: formatJavaType(sym.symbol.returnType),
           ...(doc !== undefined ? { documentationDe: doc } : {}),
         };
@@ -1662,7 +1662,7 @@ export class JavaLanguageService {
         return {
           uri: sym.symbol.uri,
           span: sym.symbol.span,
-          name: sym.symbol.className,
+          name: withQualifiedNames(sym.symbol.className),
           kind: "constructor",
         };
       }
@@ -1699,7 +1699,7 @@ export class JavaLanguageService {
           return {
             uri: sym.symbol.uri,
             span: sym.symbol.span,
-            name: sym.symbol.className,
+            name: withQualifiedNames(sym.symbol.className),
             kind: "constructor",
           };
         case "class_ref": {
@@ -1876,7 +1876,7 @@ export class JavaLanguageService {
             return { label: `${tn} ${p.name}`, name: p.name, typeName: tn };
           });
           signatures.push({
-            label: `${cls.name}(${params.map((p) => p.label).join(", ")})`,
+            label: `${withQualifiedNames(cls.name)}(${params.map((p) => p.label).join(", ")})`,
             parameters: params,
           });
         }

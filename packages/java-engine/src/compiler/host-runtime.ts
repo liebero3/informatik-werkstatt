@@ -38,7 +38,8 @@ import {
   type WrappedValue,
 } from "./host-wrappers.js";
 import { copyText } from "./java-chars.js";
-import { displayThrowableName } from "../semantics/java-throwables.js";
+import type { CompiledJavaArtifact } from "./compiler.js";
+import { runtimeClassNameOf } from "./qualified-names.js";
 
 export const STRING_CLASS_ID = 0;
 export const STATICS_CLASS_ID = 1;
@@ -431,7 +432,7 @@ const MAX_LIVE_TEXT_CHARS = 64 * 1024 * 1024;
 
 export function createJavaHostRuntime(
   initialStringLiterals: readonly string[],
-  classNamesById: readonly string[],
+  { classNamesById, runtimeNames }: Pick<CompiledJavaArtifact, "classNamesById" | "runtimeNames">,
   options: JavaHostRuntimeOptions = {},
 ): JavaHostRuntime {
   let stringTable: string[] = [...initialStringLiterals];
@@ -698,16 +699,15 @@ export function createJavaHostRuntime(
       }
       const wrapped = readWrapped(rec);
       if (wrapped !== null) return wrappedText(wrapped);
-      const clsName = classNamesById[rec.classId] ?? `Class#${rec.classId}`;
-      return `${displayThrowableName(clsName)}@${objId.toString(16)}`;
     }
-    return `[Array@${objId.toString(16)}]`;
+    return `${runtimeClassNameOf(rec, runtimeNames)}@${objId.toString(16)}`;
   }
 
   const hostFunctions: HostFunction[] = new Array<HostFunction>(HostId.HOST_COUNT);
 
   const textFunctions = createTextHostFunctions({
     classNamesById,
+    runtimeNames,
     randomSeed: options.randomSeed ?? DEFAULT_RANDOM_SEED,
     allocString: allocStringObj,
     readString: readStringOrNull,
@@ -1466,6 +1466,8 @@ export function createJavaHostRuntime(
         kind: "trap",
         trapKind: VmTrapKind.IllegalArgumentException,
         message: `Invalid PixelCanvas dimensions ${width}x${height}: must be in 1..1024`,
+        // Too large is a limit of the workshop, 0 and less a mistake as in any other method.
+        isFinal: width >= 1 && height >= 1,
       };
     }
     return guardPortCall(() => {
@@ -1754,6 +1756,7 @@ export function createJavaHostRuntime(
       ? createExceptionHost({
           ...options.exceptions,
           classNamesById,
+          runtimeNames,
           allocString: allocStringObj,
           readString: readStringOrNull,
           writeError: (ctx, text) => writeOutput(ctx, text, stderrChunks),

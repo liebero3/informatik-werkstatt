@@ -256,6 +256,14 @@ describe("@oide/java-engine/semantics", () => {
     expect(model.diagnostics).toEqual([]);
   });
 
+  it("tells a class with the name of a type parameter from it by the class around it", () => {
+    const uses = "Mid.T t = new Mid.T(); Object o = t; if (o instanceof Mid.T) { } Mid.T[] many = { t }; return t.n;";
+    const model = analyzeProgram([
+      { uri: "ws:///Main.java", source: `class Box<T> { static class Mid { static class T { int n; } } static int f() { ${uses} } int g() { ${uses} } }` },
+    ]);
+    expect(model.diagnostics).toEqual([]);
+  });
+
   it("names a library class like in Java next to an own class of that name", () => {
     const model = analyzeProgram([
       { uri: "ws:///Main.java", source: "class Comparable { } class Main { String f(boolean b) { return b ? 1 : 'c' + \"\"; } int g(boolean b) { Main m = b ? 1 : \"a\"; return 1; } }" },

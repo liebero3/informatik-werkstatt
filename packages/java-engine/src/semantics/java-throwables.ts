@@ -230,9 +230,52 @@ export function qualifiedThrowableName(className: string): string | null {
   return cls === undefined ? null : `${cls.package}.${name}`;
 }
 
+/** Packages of the other library classes; those of the exams and of the stage have none. */
+export const LIBRARY_PACKAGES: Readonly<Record<string, string>> = {
+  ArrayList: "java.util",
+  HashMap: "java.util",
+  Iterator: "java.util",
+  Collection: "java.util",
+  Set: "java.util",
+  Map: "java.util",
+  Entry: "java.util.Map",
+  Scanner: "java.util",
+  InputStream: "java.io",
+  Comparable: "java.lang",
+  Iterable: "java.lang",
+  Boolean: "java.lang",
+  Byte: "java.lang",
+  Character: "java.lang",
+  Double: "java.lang",
+  Integer: "java.lang",
+  IO: "java.lang",
+  Long: "java.lang",
+  Math: "java.lang",
+  Number: "java.lang",
+  Object: "java.lang",
+  Short: "java.lang",
+  String: "java.lang",
+  StringBuilder: "java.lang",
+  System: "java.lang",
+  Assertions: "org.junit.jupiter.api",
+  Executable: "org.junit.jupiter.api.function",
+};
+
+/** `ArrayList` -> `java.util.ArrayList`; `null` for classes without a package. */
+export function qualifiedLibraryName(className: string): string | null {
+  const name = displayThrowableName(className);
+  const packageName = LIBRARY_PACKAGES[name];
+  return packageName === undefined ? qualifiedThrowableName(name) : `${packageName}.${name}`;
+}
+
 /** Name of a library class as in Java, even if the learner has a class of the same name. */
 export function displayThrowableName(className: string): string {
   return className.startsWith(SHADOWED_PREFIX) ? className.slice(SHADOWED_PREFIX.length) : className;
+}
+
+/** `text` with library classes that own classes hide under their full name: `java.lang.Exception`. */
+export function withQualifiedNames(text: string): string {
+  return text.replace(/\$Java\$([\w$]+)/g, (_, name: string) => qualifiedLibraryName(name) ?? name);
 }
 
 /** Name of the library class `name` in the class table of a program with these own classes. */
@@ -240,13 +283,16 @@ export function throwableClassName(name: string, ownClassNames: { has(name: stri
   return ownClassNames.has(name) ? `${SHADOWED_PREFIX}${name}` : name;
 }
 
-const MAY_USE_EXCEPTIONS = /\b(?:try|throws?|\w*(?:Exception|Error)|Throwable|assertThrows|Executable)\b/;
 /** Names from the JUnit library whose Java code uses `Throwable`. */
 const JUNIT_NAMES: ReadonlySet<string> = new Set(["assertThrows", "assertThrowsExactly", "Executable"]);
+const JUNIT_NAME = [...JUNIT_NAMES].join("|");
+// Quick checks before the source is split into tokens.
+const MAY_USE_ASSERT_THROWS = new RegExp(`\\b(?:${JUNIT_NAME})\\b`);
+const MAY_USE_EXCEPTIONS = new RegExp(`\\b(?:try|throws?|\\w*(?:Exception|Error)|Throwable|${JUNIT_NAME})\\b`);
 
 /** Whether this file uses the part of JUnit that catches exceptions. Comments and texts do not count. */
 export function usesAssertThrows(source: string): boolean {
-  if (!/assertThrows|Executable/.test(source)) return false;
+  if (!MAY_USE_ASSERT_THROWS.test(source)) return false;
   return lexJava(source).tokens.some(({ kind, text }) => kind === TokenKind.Identifier && JUNIT_NAMES.has(text));
 }
 
@@ -273,7 +319,8 @@ export function withLibraryNames(
 ): string {
   const shadowed = names.filter((name) => ownClassNames.has(name));
   if (shadowed.length === 0) return source;
-  const textOrName = new RegExp(`"(?:[^"\\\\]|\\\\.)*"|\\b(?:${shadowed.join("|")})\\b`, "g");
+  const anyName = shadowed.map((name) => name.replaceAll("$", "\\$")).join("|");
+  const textOrName = new RegExp(`"(?:[^"\\\\]|\\\\.)*"|(?<![\\w$])(?:${anyName})(?![\\w$])`, "g");
   return source.replace(textOrName, (found) => (found.startsWith('"') ? found : SHADOWED_PREFIX + found));
 }
 

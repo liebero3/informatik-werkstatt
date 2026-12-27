@@ -3644,6 +3644,67 @@ const LANGUAGE_CASES: readonly (Pick<DifferentialCase, "name" | "expectException
       }
     `,
   },
+  {
+    name: "class names in the text of objects and arrays without toString()",
+    source: `
+      class Top { }
+      class Outer { static class Deep { } }
+      public class Main {
+        static class Inner { }
+        enum Color { RED }
+        static void show(Object o) {
+          String text = "" + o;
+          String same = o.toString() + String.valueOf(o);
+          System.out.println(text.substring(0, text.indexOf("@")) + " " + same.startsWith(text));
+        }
+        public static void main(String[] args) {
+          show(new Top()); show(new Inner()); show(new Outer.Deep());
+          show(new int[1]); show(new long[1]); show(new double[1]); show(new boolean[1]); show(new char[1]);
+          show(new String[1]); show(new int[1][1]); show(new Inner[1]); show(new Top[1][1]); show(new Color[1]); show(new Integer[1]);
+          java.util.ArrayList<Inner> list = new java.util.ArrayList<>();
+          list.add(new Inner());
+          String text = list.toString();
+          System.out.println(text.substring(0, text.indexOf("@")));
+        }
+      }
+    `,
+  },
+  {
+    name: "a class inside a generic class hides the type parameter of the same name",
+    source: `
+      class T { static int number = 1; static class Sub { int w = 5; } }
+      class Outer { static class E { int q = 7; } }
+      class Bin<E> {
+        Outer.E x = new Outer.E();
+        int f() { return x.q; }
+        boolean isOuterT(Object o) { return o instanceof Outer.E; }
+      }
+      class Shelf<K> {
+        static class K { static class Part { int v = 4; } }
+        K.Part sub = new K.Part();
+      }
+      class Box<M> {
+        static class M { static int number = 2; int x = 3; }
+        M content = new M();
+        int sum() { M m = new M(); return m.x + content.x + M.number; }
+      }
+      class Bag<S> {
+        S content;
+        Bag(S content) { this.content = content; }
+        T.Sub sub = new T.Sub();
+        int read() { int S = T.number; return S + sub.w; }
+        boolean isT(Object o) { return o instanceof T; }
+      }
+      public class Main {
+        public static void main(String[] args) {
+          Bag<T> bag = new Bag<>(new T());
+          Bin<String> bin = new Bin<>();
+          System.out.println(bin.f() + " " + bin.isOuterT(bin.x) + " " + new Shelf<String>().sub.v);
+          System.out.println(new Box<String>().sum() + " " + bag.read() + " " + bag.isT(bag.content) + " " + bag.isT(bag));
+        }
+      }
+    `,
+  },
 ];
 
 
@@ -3806,6 +3867,34 @@ const LANGUAGE_COMPILE_ERROR_CASES: readonly (readonly [name: string, declaratio
   ["a cast from an interface to an enum without it", "interface I { } enum E { A }", "I i = null; E e = (E) i;"],
   ["a cast from a String to an own interface", "interface I { }", 'I i = (I) "a";'],
   ["a cast from an own interface to Integer", "interface I { }", "I i = null; Integer n = (Integer) i;"],
+  ...[
+    "Object f() { return new T(); }",
+    "int f() { return T.number; }",
+    "int f() { return T.count(); }",
+    "int x = T.count();",
+    "static int f() { return T.count(); }",
+    "static int x = T.number;",
+    "static Object f() { return new T.In(); }",
+    "static T.In in;",
+    "static class Inner { T.In in; int f() { return T.count(); } }",
+    "class Inner extends T { }",
+    "static class Inner extends T { }",
+  ].map((member) => [`a type parameter as a class: ${member}`, `class T { static int number; static int count() { return 1; } static class In { } } class Box<T> { ${member} }`, ""] as const),
+  ...[
+    "T.Sub x;",
+    "Object f() { return new T.Sub(); }",
+    "boolean f(Object o) { return o instanceof T.Sub; }",
+    "Object f(Object o) { return (T.Sub) o; }",
+    "int f() { return T.Sub.k; }",
+    "class Inner extends T.Sub { }",
+    "class Inner implements T.I { }",
+  ].map((member) => [`a class inside a type parameter: ${member}`, `class T { static class Sub { static int k; } interface I { } } class Box<T> { ${member} }`, ""] as const),
+  ["a class inside a type parameter as a superclass", "class T { static class Sub { } } class Box<T> extends T.Sub { }", ""],
+  ["a type parameter as a superclass", "class T { } class Box<T> extends T { }", ""],
+  ["a type parameter as an interface of a class", "interface T { } class Box<T> implements T { }", ""],
+  ["a type parameter as an interface of an interface", "interface T { } interface Box<T> extends T { }", ""],
+  ["a type parameter as an interface of a record", "interface T { } record Box<T>(int x) implements T { }", ""],
+  ["a type parameter as an enum", "enum T { A } class Box<T> { Object f() { return T.A; } }", ""],
   ["instanceof between arrays of unrelated classes", "class C { } class D { }", "C[] c = null; System.out.println(c instanceof D[]);"],
 ];
 
@@ -3870,6 +3959,13 @@ const STRUCTURE_ERROR_CASES: readonly (readonly [declarations: string, statement
   ["class X { final int v; X(int k) { if (k > 0) v = 1; } }", ""],
   ["class X { final int v; X(int k) { if (k > 0) return; v = 1; } }", ""],
   ["class X { final int v; X(int k) { switch (k) { case 1: v = 1; break; case 2: v = 2; } } }", ""],
+  ["class X { final int v; X(int k) { for (int i = 0; i < k; v = 1) { } } }", ""],
+  ["class X { final int v; X(int k) { a: for (int i = 0; i < k; v = 1) { if (i > 2) continue a; } } }", ""],
+  ["class X { final int v; X(int k) { a: do { if (k++ == 0) continue a; v = 1; return; } while (k < 1); } }", ""],
+  ["class X { final int v; X(int k) { a: b: do { if (k++ == 0) continue a; v = 1; return; } while (k < 1); } }", ""],
+  ["class X { final int v; X(int k) { a: do { try { if (k++ == 0) continue a; } finally { k++; } v = 1; return; } while (k < 9); } }", ""],
+  ["class X { final int v; X(int k) { a: while (true) { do { if (k++ > 3) break a; } while (true); } } }", ""],
+  ["class X { final int v; X(int k) { a: for (int e : new int[k]) { v = e; break a; } } }", ""],
   // JLS §8.8
   ["class B { B(int i) { System.out.println(i); } } class S extends B { int x = 5; S() { super(x); } }", ""],
   ["class B { B(int i) { System.out.println(i); } } class S extends B { int x = 5; S() { super(this.x); } }", ""],
@@ -4001,6 +4097,74 @@ const EXCEPTION_CASES: typeof LANGUAGE_CASES = [
       }`,
   },
   {
+    name: "exceptions: class names in the messages of String.format",
+    source: `
+      class Exception extends RuntimeException { Exception(String text) { super(text); } }
+      public class Main {
+        static class Inner { }
+        static class MyError extends RuntimeException { }
+        enum Color { RED }
+        static void show(String format, Object o) {
+          try { System.out.println(String.format(format, o)); } catch (java.util.IllegalFormatException e) { System.out.println(e.getMessage()); }
+        }
+        public static void main(String[] args) {
+          show("%d", new java.io.IOException("x")); show("%d", new java.lang.Exception("x")); show("%d", new Exception("x"));
+          show("%d", new RuntimeException()); show("%d", new java.util.ArrayList<String>()); show("%d", new java.util.HashMap<String, Integer>());
+          show("%d", new StringBuilder("x")); show("%d", new Inner()); show("%c", new MyError()); show("%.2f", Color.RED); show("%d", "x");
+          show("%d", new int[1]); show("%d", new char[1]); show("%d", new int[1][1]);
+          try { String.format("%d", (Object) new Inner[1]); } catch (java.util.IllegalFormatException e) { System.out.println(e); }
+          try { String.format("%d", (Object) new String[1]); } catch (java.util.IllegalFormatException e) { System.out.println(e); }
+          try { String.format("%d", 1.5); } catch (java.util.IllegalFormatException e) { System.out.println(e); }
+        }
+      }`,
+  },
+  {
+    name: "exceptions: messages of casts to int and to the classes of numbers",
+    source: `
+      public class Main {
+        interface Cast { void run(Object o); }
+        static class ToInt implements Cast { public void run(Object o) { int x = (int) o; System.out.println(x); } }
+        static class ToInteger implements Cast { public void run(Object o) { Integer x = (Integer) o; System.out.println(x); } }
+        static class ToDouble implements Cast { public void run(Object o) { Double x = (Double) o; System.out.println(x == null); } }
+        static class ToLong implements Cast { public void run(Object o) { Long x = (Long) o; System.out.println(x == null); } }
+        public static void main(String[] args) {
+          Cast[] casts = { new ToInt(), new ToInteger(), new ToDouble(), new ToLong() };
+          Object[] all = { 5, "hi", new int[1], new String[1], new java.util.ArrayList<String>(), null };
+          for (Cast cast : casts) {
+            for (Object o : all) {
+              try { cast.run(o); }
+              catch (ClassCastException e) { System.out.println(e.getMessage()); }
+              catch (NullPointerException e) { System.out.println("null"); }
+            }
+          }
+        }
+      }`,
+  },
+  {
+    name: "own classes with the names of library classes and of classes inside them",
+    source: `
+      class List<T> {
+        private static class ListNode<T> { T content; ListNode<T> next; ListNode(T content) { this.content = content; } }
+        private ListNode<T> first;
+        void prepend(T content) { ListNode<T> node = new ListNode<>(content); node.next = first; first = node; }
+        T front() { return first.content; }
+      }
+      class ArrayList { int size = 7; }
+      class MapEntry { String key = "own"; }
+      class QueueNode { int number = 3; }
+      class Client { String name = "Ada"; }
+      public class Main {
+        public static void main(String[] args) {
+          List<String> list = new List<>();
+          list.prepend("b"); list.prepend("a");
+          java.util.HashMap<String, Integer> map = new java.util.HashMap<>();
+          map.put("x", 1); map.put("x", map.get("x") + 1);
+          System.out.println(list.front() + " " + map.get("x") + " " + map + " " + new ArrayList().size);
+          System.out.println(new MapEntry().key + new QueueNode().number + new Client().name);
+        }
+      }`,
+  },
+  {
     name: "exceptions: own classes with the names of java.lang classes",
     source: `
       class Exception { public String toString() { return "own"; } }
@@ -4105,6 +4269,9 @@ const EXCEPTION_CASES: typeof LANGUAGE_CASES = [
         Age(int a, int b) { switch (a) { case 1: value = b; break; case 2: value = -b; break; default: throw new ArithmeticException(); } }
         Age(int a, int b, int c) { switch (a) { case 1 -> value = b; case 2 -> { value = c; } default -> throw new ArithmeticException("s"); } }
         Age(char c) { for (;;) { if (c == 'x') { value = 1; break; } if (c == 'y') throw new IllegalStateException("y"); c = 'x'; } }
+        Age(int[] a) { b: do { if (a.length > 9) continue b; value = a.length; return; } while (true); }
+        Age(long n) { outer: for (;;) { for (;;) { if (n++ > 3) continue outer; if (n > 2) break outer; } } value = (int) n; }
+        Age(int[] a, int n) { a: do { try { if (n++ < 2) continue a; } finally { n++; } } while (n < 5); value = n; }
         Age(double d) { try { if (d < 0) throw new IllegalStateException("d"); } finally { value = 7; } }
       }
       record Name(String text) {
@@ -4122,8 +4289,30 @@ const EXCEPTION_CASES: typeof LANGUAGE_CASES = [
               System.out.println(age.value);
             } catch (RuntimeException e) { System.out.println(e); }
           }
+          System.out.println(new Age(new int[3]).value + " " + new Age(0L).value + " " + new Age(new int[0], 1).value);
           System.out.println(new Name("n"));
           try { new Name(null); } catch (NullPointerException e) { System.out.println(e.getMessage()); }
+        }
+      }`,
+  },
+  {
+    name: "exceptions: throw, throws and instanceof with a type parameter",
+    source: `
+      class Box<T extends Exception> {
+        T content;
+        Box(T content) { this.content = content; }
+        void open() throws T { T t = content; if (t != null) throw t; }
+        void twice() throws T { open(); throw content; }
+        boolean isSame(T other) { return other instanceof T && content instanceof RuntimeException; }
+        String check() { try { open(); return "empty"; } catch (RuntimeException e) { return "run " + e; } catch (Exception e) { return "ex " + e; } }
+      }
+      public class Main {
+        public static void main(String[] args) throws Exception {
+          Box<Exception> a = new Box<>(new Exception("a"));
+          Box<RuntimeException> b = new Box<>(new IllegalStateException("b"));
+          System.out.println(a.check() + " " + b.check() + " " + new Box<Exception>(null).check());
+          System.out.println(a.isSame(new Exception()) + " " + b.isSame(new IllegalStateException()));
+          try { a.twice(); } catch (Exception e) { System.out.println(e); }
         }
       }`,
   },
@@ -4721,7 +4910,18 @@ const EXCEPTION_COMPILE_ERROR_CASES: readonly (readonly [string, string, string]
   ["a final field without a value behind catch", "class X { final int v; X(int k) { try { if (k < 0) throw new R(); v = k; } catch (R e) { } } }", ""],
   ["throw of ?: with two checked exceptions", "class C extends Exception { }", "throw args == null ? new A() : new C();"],
   ["a cause that is not always an exception", "", 'throw new RuntimeException(args == null ? "a" : new A());'],
+  ["catch of a type parameter", "class X<S extends Exception> { void f() { try { T.a(); } catch (S e) { } } }", ""],
+  ["catch of a type parameter together with a class", "class X<S extends Exception> { void f() { try { T.a(); } catch (S | RuntimeException e) { } } }", ""],
+  ["catch of a type parameter without a bound", "class X<S> { void f() { try { T.a(); } catch (S e) { } } }", ""],
+  ["instanceof with a type parameter", "class X<S extends Exception> { boolean f(Exception e) { return e instanceof S; } }", ""],
+  ["a pattern with a type parameter", "class X<S extends Exception> { boolean f(Object o) { return o instanceof S s; } }", ""],
+  ["instanceof with an array of a type parameter", "class X<S> { boolean f(Object o) { return o instanceof S[]; } }", ""],
+  ["new with a type parameter", "class X<S extends Exception> { void f() throws S { throw new S(); } }", ""],
+  ["an exception class with a type parameter", "class X<S> extends A { }", ""],
+  ["a thrown type parameter nobody handles", "class X<S extends Exception> { S s; void f() { throw s; } }", ""],
   ["catch behind a catch of its superclass", "", "try { T.a(); } catch (A e) { } catch (B e) { }"],
+  ["catch of a class inside a type parameter", "class U { static class Sub extends RuntimeException { } } class X<U> { void f() { try { } catch (U.Sub e) { } } }", ""],
+  ["throws of a class inside a type parameter", "class U { static class Sub extends RuntimeException { } } class X<U> { void f() throws U.Sub { } }", ""],
   ["multi-catch of related classes", "", "try { T.a(); } catch (A | B e) { }"],
   ["assignment to a multi-catch parameter", "", "try { T.a(); } catch (A | R e) { e = null; }"],
   ["throw of a String", "", 'throw "x";'],

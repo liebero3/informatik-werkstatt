@@ -82,7 +82,7 @@ import {
 } from "./host-runtime.js";
 import { INT_ARRAY_CODES, WRAPPER_CLASSES } from "./host-wrappers.js";
 import { arrayKindText, NullMessages, type NullCheck } from "./null-messages.js";
-import { qualifiedClassNames, runtimeClassName } from "./qualified-names.js";
+import { qualifiedClassNames, runtimeClassName, type RuntimeClassNames } from "./qualified-names.js";
 import { needsInitializer } from "./start-values.js";
 
 export interface PcRange {
@@ -116,6 +116,7 @@ export interface CompiledJavaArtifact {
   readonly program: CompiledProgram;
   readonly stringLiterals: readonly string[];
   readonly classNamesById: readonly string[];
+  readonly runtimeNames: RuntimeClassNames;
   readonly classFieldNamesById: readonly (readonly string[])[];
   /** Declared types of the fields in `classFieldNamesById`. */
   readonly classFieldTypesById: readonly (readonly string[])[];
@@ -558,7 +559,7 @@ class JavaBytecodeCompiler {
   private mainMethod: MethodSymbol | null = null;
   private jumpScopes: readonly JumpScope[] = [];
 
-  /** Names of the classes in messages; only needed by programs with exceptions. */
+  /** Names of the classes as Java shows them at run time. */
   private readonly qualifiedNames: ReadonlyMap<string, string>;
   private readonly nullMessages: NullMessages | null;
   private readonly nullChecks: Record<number, NullCheck[]> = {};
@@ -571,7 +572,7 @@ class JavaBytecodeCompiler {
   constructor(model: SemanticModel) {
     this.model = model;
     this.methods = new MethodResolver(model.classes, model.isSubtype);
-    this.qualifiedNames = model.hasExceptions ? qualifiedClassNames(model) : new Map();
+    this.qualifiedNames = qualifiedClassNames(model);
     this.nullMessages = model.hasExceptions ? new NullMessages(model, this.qualifiedNames) : null;
   }
 
@@ -772,6 +773,10 @@ class JavaBytecodeCompiler {
       program,
       stringLiterals: this.stringLiterals,
       classNamesById: this.classNamesById,
+      runtimeNames: {
+        classes: this.classNamesById.map((name) => this.qualifiedNames.get(name) ?? name),
+        arrays: this.arrayElementTypes().map((type) => runtimeClassName(makeArrayType(type), this.qualifiedNames)),
+      },
       classFieldNamesById: this.classFieldNamesById,
       classFieldTypesById: this.classFieldTypesById,
       functionLocalSlotsById: this.functionLocalSlotsById,
@@ -792,8 +797,11 @@ class JavaBytecodeCompiler {
     const { fieldIndices } = this.classLayouts.get(this.model.throwableClassName("Throwable"))!;
     const traceNames: Record<number, string> = {};
     const libraryClassIds = new Map<string, number>();
+    const assertionClassIds = new Set<number>();
+    const assertionError = this.model.throwableClassName("AssertionError");
     for (const cls of this.model.classes.values()) {
       const name = names.get(cls.name)!;
+      if (this.model.isSubtype(cls.name, assertionError)) assertionClassIds.add(this.classLayouts.get(cls.name)!.classId);
       if (cls.uri.startsWith("stdlib:")) {
         libraryClassIds.set(displayThrowableName(cls.name), this.classLayouts.get(cls.name)!.classId);
         continue;
@@ -807,8 +815,7 @@ class JavaBytecodeCompiler {
     }
     return {
       libraryClassIds,
-      qualifiedNames: this.classNamesById.map((name) => names.get(name) ?? name),
-      arrayClassNames: this.arrayElementTypes().map((type) => runtimeClassName(makeArrayType(type), names)),
+      assertionClassIds,
       traceNames,
       nullChecks: this.nullChecks,
       messageFunctionId: this.methodFnIds.get(EXCEPTION_MESSAGE_ID)!,
@@ -826,6 +833,11 @@ class JavaBytecodeCompiler {
     fb.emitABC(OpCode.MOV, 1, 0, 0);
     fb.emitABx(OpCode.CALL, 1, this.getOrCreateVirtualDispatch(throwable, getMessage).fnId);
     fb.emitABC(OpCode.HALT, 1, 0, 0);
+  }
+
+  /** `Main.Node` for the class that is named `Main$Node` at run time (JLS §6.7). */
+  private canonicalName(className: string): string {
+    return this.qualifiedNames.get(className)!.replaceAll("$", ".");
   }
 
   private throwableMethod(name: string): MethodSymbol {
@@ -1696,7 +1708,7 @@ class JavaBytecodeCompiler {
         }
 
         const prefixReg = regs.allocTemp();
-        const enumName = (this.qualifiedNames.get(cls.name) ?? cls.name).replaceAll("$", ".");
+        const enumName = this.canonicalName(cls.name);
         this.emitLoadStringLiteral(fb, regs, prefixReg, `No enum constant ${enumName}.`);
         const msgWin = regs.allocWindow(2);
         fb.emitABC(OpCode.MOV, msgWin, prefixReg, 0);
@@ -3301,7 +3313,7 @@ class JavaBytecodeCompiler {
       this.emitTypeMatchJump(fb, regs, thrownReg, makeClassType(sym.expected), okLabel);
     }
     const win = regs.allocWindow(3);
-    this.emitLoadStringLiteral(fb, regs, win, this.qualifiedNames.get(sym.expected)!);
+    this.emitLoadStringLiteral(fb, regs, win, this.canonicalName(sym.expected));
     fb.emitABC(OpCode.MOV, win + 1, thrownReg, 0);
     fb.emitABC(OpCode.MOV, win + 2, messageReg, 0);
     fb.emitABx(OpCode.CALL, win, this.methodFnIds.get(sym.fail.id)!);

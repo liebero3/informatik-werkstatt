@@ -9,7 +9,6 @@ import type { CompiledProgram } from "../bytecode/isa.js";
 import { lookupSourceLocation, type ProgramLineTable } from "../bytecode/line-table.js";
 import { displayThrowableName } from "../semantics/java-throwables.js";
 import {
-  ArrayElementCode,
   buildClassLayouts,
   HeapRecordKind,
   NULL_OBJ_ID,
@@ -24,24 +23,15 @@ import {
   type VmExceptionSupport,
   type VmTrap,
 } from "../vm/index.js";
-import { INT_ARRAY_CODES } from "./host-wrappers.js";
 import type { NullCheck } from "./null-messages.js";
-import { ARRAY_LETTERS } from "./qualified-names.js";
-
-/** Letters in the class names of the arrays that the VM stores like an `int[]`, by their element code. */
-const INT_ARRAY_LETTERS: readonly string[] = Object.entries(INT_ARRAY_CODES).reduce<string[]>((letters, [name, code]) => {
-  letters[code] = ARRAY_LETTERS[name as keyof typeof INT_ARRAY_CODES];
-  return letters;
-}, []);
+import { runtimeClassNameOf, type RuntimeClassNames } from "./qualified-names.js";
 
 /** What the compiler knows about the exceptions of a program. */
 export interface ExceptionTable {
   /** Class ids of the Java library classes by their simple name. */
   readonly libraryClassIds: ReadonlyMap<string, number>;
-  /** Names of all classes as `toString()` shows them, e.g. `java.io.IOException` or `Main$MyError`. */
-  readonly qualifiedNames: readonly string[];
-  /** Class names of the arrays of objects by their element code, from `ArrayElementCode.FIRST_OTHER` on. */
-  readonly arrayClassNames: readonly string[];
+  /** Ids of `AssertionError` of Java and its subclasses. */
+  readonly assertionClassIds: ReadonlySet<number>;
   /** Messages for `null` by function id. */
   readonly nullChecks: Readonly<Record<number, readonly NullCheck[]>>;
   /** Names of the functions as in a stack trace, e.g. `Main.<init>`; missing for generated code. */
@@ -56,6 +46,7 @@ export interface ExceptionHostOptions {
   readonly program: CompiledProgram;
   readonly lineTable: ProgramLineTable;
   readonly classNamesById: readonly string[];
+  readonly runtimeNames: RuntimeClassNames;
   allocString(ctx: Pick<HostCallContext, "heap" | "vm">, text: string): HostCallReturn;
   readString(objId: ObjId, heap: HostCallContext["heap"]): string | null;
   writeError(ctx: HostCallContext, text: string): HostCallReturn;
@@ -85,7 +76,7 @@ const MAX_TRACES = 20_000;
 const NO_TRACE: Trace = { calls: [] };
 
 export function createExceptionHost(options: ExceptionHostOptions): ExceptionHost {
-  const { table, program, lineTable, classNamesById } = options;
+  const { table, program, lineTable, classNamesById, runtimeNames } = options;
   const layouts = buildClassLayouts(program.classes);
   /** Entry 0 stands for "not known". */
   const traces: Trace[] = [NO_TRACE];
@@ -132,20 +123,7 @@ export function createExceptionHost(options: ExceptionHostOptions): ExceptionHos
 
   function runtimeClassOf(objId: ObjId, heap: HostCallContext["heap"]): string {
     const rec = heap.get(objId);
-    switch (rec?.kind) {
-      case HeapRecordKind.OBJECT:
-        return table.qualifiedNames[rec.classId]!;
-      case HeapRecordKind.DOUBLE_ARRAY:
-        return "[D";
-      case HeapRecordKind.LONG_ARRAY:
-        return "[J";
-      case HeapRecordKind.INT_ARRAY:
-        return `[${INT_ARRAY_LETTERS[rec.elementCode]}`;
-      case HeapRecordKind.REF_ARRAY:
-        return table.arrayClassNames[rec.elementCode - ArrayElementCode.FIRST_OTHER] ?? "[Ljava.lang.String;";
-      default:
-        return "null";
-    }
+    return rec === null ? "null" : runtimeClassNameOf(rec, runtimeNames);
   }
 
   /** Lines as in Java, without the calls inside the library. */
@@ -186,6 +164,7 @@ export function createExceptionHost(options: ExceptionHostOptions): ExceptionHos
 
     describeUncaught(objId: ObjId, message: ObjId | null, vm: RegisterVm) {
       let rec = objectAt(objId, vm.heap)!;
+      const isFailedAssertion = table.assertionClassIds.has(rec.classId);
       let text = message === null ? null : options.readString(message, vm.heap);
       // What failed while a class got its start values says more than the exception around it.
       const seen = new Set([rec]);
@@ -201,6 +180,7 @@ export function createExceptionHost(options: ExceptionHostOptions): ExceptionHos
       return {
         kind: displayThrowableName(classNamesById[rec.classId]!),
         message: (isUnchanged ? explanation : undefined) ?? text ?? "",
+        isFailedAssertion,
         ...(calls.length > 0
           ? { origin: calls.map(({ functionId, pc }, i) => ({ functionId, pc: i === 0 ? pc : pc + 1 })).reverse() }
           : {}),
@@ -234,10 +214,7 @@ export function createExceptionHost(options: ExceptionHostOptions): ExceptionHos
       return { kind: "int", value: rememberTrace({ calls: currentCalls(ctx.vm, constructors) }) };
     },
 
-    className: (ctx) => {
-      const rec = objectAt(ctx.readRefArg(0), ctx.heap);
-      return options.allocString(ctx, rec === null ? "null" : table.qualifiedNames[rec.classId]!);
-    },
+    className: (ctx) => options.allocString(ctx, runtimeClassOf(ctx.readRefArg(0), ctx.heap)),
 
     printTrace: (ctx) => {
       const text = options.readString(ctx.readRefArg(0), ctx.heap) ?? "null";

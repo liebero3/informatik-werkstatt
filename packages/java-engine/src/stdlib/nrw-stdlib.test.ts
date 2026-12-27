@@ -413,7 +413,7 @@ describe("NRW Abitur Stdlib (All 9 Pure-Java Classes) + OpenJDK 25 Differential 
   for (const tc of NRW_CASES) {
     it(tc.name, async () => {
       const userFiles = [{ uri: "ws:///Main.java", source: tc.mainSource }];
-      const allFiles = [...getNrwStdlibSources(userFiles), ...userFiles];
+      const allFiles = [...getNrwStdlibSources(), ...userFiles];
 
       const vmRes = compileAndRunJava(allFiles);
       expect(vmRes.compiled, JSON.stringify(vmRes.diagnostics)).toBe(true);

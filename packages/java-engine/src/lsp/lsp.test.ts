@@ -171,6 +171,36 @@ public class Main {
     });
   });
 
+  it("never shows the inner name of an exception from Java next to an own class of that name", () => {
+    const uri = "ws:///Main.java";
+    const source = `class Exception { }
+class Throwable { }
+public class Main {
+  static java.lang.Exception first(java.lang.Exception[] all, java.lang.Throwable cause) { all[0].initCause(cause); return all[0]; }
+  public static void main(String[] args) {
+    java.util.ArrayList<java.lang.Exception> list = new java.util.ArrayList<>();
+    var e = new java.lang.Exception("a", null);
+    list.add(e);
+    Main.first(new java.lang.Exception[1], e.getCause());
+  }
+}`;
+    const service = new JavaLanguageService();
+    const shown: unknown[] = [service.getInlayHints(uri, source)];
+    for (const { index } of source.matchAll(/\w+|\(/g)) {
+      shown.push(service.getHover(uri, source, index), service.getDefinition(uri, source, index));
+      shown.push(service.getSignatureHelp(uri, source, index + 1));
+    }
+    // Each of these analyzes the program anew.
+    for (const place of ["list.add", "e.getCause", "Main.first"]) {
+      shown.push(service.getCompletions(uri, source, source.indexOf(place) + place.lastIndexOf(".") + 1));
+    }
+    const text = JSON.stringify(shown);
+    expect(text).not.toContain("$Java$");
+    expect(text).toContain("ArrayList<java.lang.Exception> list");
+    expect(text).toContain("java.lang.Throwable getCause()");
+    expect(text).toContain("java.lang.Exception first(java.lang.Exception[] all, java.lang.Throwable cause)");
+  });
+
   describe("Hover", () => {
     it("returns hover info for local variables, fields, method calls, and NRW classes", () => {
       const source = `public class Main {
@@ -543,14 +573,16 @@ class Names extends Chain<String> { void run() { first.value = "x"; } }`;
       }
     });
 
-    it("shows interfaces of the library by their name next to own classes with the same", () => {
+    it("shows interfaces of the library with their package next to own classes with the same name", () => {
       const source = `import java.util.*; public class Main { void f(HashMap<String, Integer> m, ArrayList<String> l) {
         for (var e : m.entrySet()) e.getKey(); l.iterator().hasNext(); } } class Entry { } class Iterator { }`;
       const plain = source.replace("class Entry { } class Iterator { }", "");
       for (const [method, signature] of [["getKey", "Entry.String getKey()"], ["hasNext", "Iterator.boolean hasNext()"]] as const) {
+        const packageName = method === "getKey" ? "java.util.Map" : "java.util";
         const hover = lsp.getHover(URI, source, source.indexOf(method) + 1);
-        expect(hover?.signature).toBe(signature);
-        expect(hover).toEqual({ ...lsp.getHover(URI, plain, plain.indexOf(method) + 1) });
+        expect(hover?.signature).toBe(`${packageName}.${signature}`);
+        expect(hover).toEqual({ ...lsp.getHover(URI, plain, plain.indexOf(method) + 1), signature: hover?.signature });
+        expect(lsp.getHover(URI, plain, plain.indexOf(method) + 1)?.signature).toBe(signature);
         expect(hover?.documentationDe).toBeTruthy();
       }
     });

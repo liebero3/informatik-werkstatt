@@ -177,7 +177,7 @@ export function compileAndRunJava(
 
   const runtime = createJavaHostRuntime(
     artifact.stringLiterals,
-    artifact.classNamesById,
+    artifact,
     {
       ...(options.turtlePort !== undefined ? { turtlePort: options.turtlePort } : {}),
       ...(options.databasePort !== undefined ? { databasePort: options.databasePort } : {}),

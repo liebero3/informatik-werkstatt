@@ -10,8 +10,7 @@
  * Iron rule: 100% Pure-Java bytecode — zero JS re-entrancy, zero external deps.
  */
 
-import { withLibraryInterfaces, type SourceFileInput } from "../semantics/index.js";
-import { extractDeclaredTypeNames } from "./source-scan.js";
+import type { SourceFileInput } from "../semantics/index.js";
 
 export const Q2_ARRAY_LIST_SOURCE = `public class ArrayList<E> implements Collection<E> {
   private Object[] elements;
@@ -978,23 +977,13 @@ export const Q2_STDLIB_MODULES: readonly Q2StdlibModule[] = [
 ];
 
 /**
- * Returns `SourceFileInput[]` for Q2 standard classes (`ArrayList`, `HashMap`, `StringBuilder`),
- * automatically omitting any class that the user already declared in `userFiles`.
- * An own `Iterator` or `Entry` does not get in the way of the library's.
+ * Returns `SourceFileInput[]` for Q2 standard classes (`ArrayList`, `HashMap`, `StringBuilder`).
+ * Most programs need no maps. Then the editor only has to know the class.
  */
-export function getQ2StdlibSources(
-  userFiles: readonly SourceFileInput[] = [],
-): readonly SourceFileInput[] {
-  const userDeclaredNames = extractDeclaredTypeNames(userFiles);
-  // Most programs need no maps. Then the editor only has to know the class.
+export function getQ2StdlibSources(userFiles: readonly SourceFileInput[] = []): readonly SourceFileInput[] {
   const usesMaps = userFiles.some(({ source }) => source.includes("Map"));
-  return Q2_STDLIB_MODULES.filter((mod) => {
-    if (userDeclaredNames.has(mod.className)) return false;
-    // `HashMap.keys()` depends on stdlib `ArrayList<K>`, so omit `HashMap` if the user replaced `ArrayList`.
-    if (mod.className === "HashMap" && userDeclaredNames.has("ArrayList")) return false;
-    return true;
-  }).map((mod) => ({
+  return Q2_STDLIB_MODULES.map((mod) => ({
     uri: `stdlib:///q2/${mod.fileName}`,
-    source: withLibraryInterfaces(usesMaps ? mod.source : withoutMapViews(mod.source), userDeclaredNames),
+    source: usesMaps ? mod.source : withoutMapViews(mod.source),
   }));
 }

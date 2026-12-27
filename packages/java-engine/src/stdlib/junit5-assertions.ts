@@ -26,12 +26,12 @@ const assertThrowsMethods = (throwable: string): string => `
       fail(fmt(message, "Expected " + expected + " to be thrown, but nothing was thrown."));
     }
     fail(fmt(message, "Unexpected exception type thrown, expected: <" + expected
-      + "> but was: <" + OideInternal.className(actual) + ">"));
+      + "> but was: <" + OideInternal.className(actual).replace('$', '.') + ">"));
   }
 `;
 
-const executableSource = (throwable: string): string => `
-public interface Executable {
+/** Source of `Executable` in a program with `assertThrows`. */
+export const getExecutableSource = (throwable: string): string => `public interface Executable {
   void execute() throws ${throwable};
 }
 `;
@@ -46,8 +46,7 @@ export interface AssertionsOptions {
 /** Only with the methods the program can call: most programs are no tests. */
 export function getAssertionsSource({ throwable, comparesValues }: AssertionsOptions): string {
   const variants = comparesValues ? WRAPPER_VARIANTS : "";
-  if (throwable === null) return withMethods(variants);
-  return `${withMethods(variants + assertThrowsMethods(throwable))}\n${executableSource(throwable)}`;
+  return withMethods(variants + (throwable === null ? "" : assertThrowsMethods(throwable)));
 }
 
 function withMethods(methods: string): string {
