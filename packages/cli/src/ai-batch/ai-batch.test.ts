@@ -589,6 +589,16 @@ describe("oide ai-batch", () => {
       expect(storedHints()).toHaveLength(1);
     });
 
+    it("rejects the placeholder of an e-mail address, but not a variable that looks like one", async () => {
+      werkstatt.add("a", code("Person person1;"));
+      const variable = "Wann bekommt person1 einen Wert?";
+      llm.replies = [
+        () => answerOf(hint({ body: variable }), hint({ body: "Schreibe an person1@example.invalid." })),
+      ];
+      expect((await run()).llmRequests).toBe(2);
+      expect(storedHints().map((stored) => stored.body)).toEqual([variable]);
+    });
+
     it("notices an answer that was cut off and allows twice the length once", async () => {
       werkstatt.add("a", code("int x;"));
       // Valid JSON on purpose: only `finish_reason` tells.
@@ -709,11 +719,13 @@ describe("oide ai-batch", () => {
       for (let i = 0; i < 6; i += 1) {
         werkstatt.add(`s${i}`, code(`int x${i};`));
       }
-      const availableAt = Date.now() + 700;
+      // Begins with the first question, however long it takes to get there.
+      let availableAt = 0;
       const paused = () => ({ status: 503, body: body(new Date(availableAt).toISOString()) });
       const early: number[] = [];
       llm.replies = [
         () => {
+          availableAt ||= Date.now() + 700;
           if (Date.now() < availableAt - 1) {
             early.push(Date.now());
             return paused();
@@ -733,10 +745,11 @@ describe("oide ai-batch", () => {
       werkstatt.add("b", code("int b;"));
       werkstatt.add("c", code("int c;"));
       werkstatt.add("d", code("int d;"));
-      const availableAt = Date.now() + 400;
+      let availableAt = 0;
       const sent: string[] = [];
       llm.replies = [
         (request) => {
+          availableAt ||= Date.now() + 400;
           if (Date.now() < availableAt - 1) {
             werkstatt.aiOptOuts.add("sub_a").add("sub_c");
             werkstatt.add("b", code("int b2;"));

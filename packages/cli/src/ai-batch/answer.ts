@@ -115,8 +115,8 @@ function quotesCode(label: string, files: readonly SubmissionFile[]): boolean {
   );
 }
 
-/** "Person 2" is somebody else in every submission. */
-const PLACEHOLDER = /\bPerson ?\d/;
+/** "Person 2" is somebody else in every submission; e-mail addresses get one in lower case. */
+const PLACEHOLDER = /\bPerson ?\d|\bperson\d+@example\.invalid/;
 
 /** `value` leaves out what cannot be used; `problems` tells the model what that was. */
 export interface ParsedAnswer<T> {
