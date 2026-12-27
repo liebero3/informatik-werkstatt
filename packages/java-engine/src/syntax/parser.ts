@@ -185,6 +185,11 @@ function isDamagedToken(token: GreenToken): boolean {
   );
 }
 
+/** Number of `{` minus number of `}` in the text. */
+function braceBalanceOf(text: string): number {
+  return text.split("{").length - text.split("}").length;
+}
+
 function smartQuoteOf(token: GreenToken): "double" | "single" | null {
   if (token.kind !== TokenKind.BadChar) return null;
   if (/[“”„‟«»]/.test(token.text)) return "double";
@@ -277,7 +282,11 @@ class JavaParser {
     this.tokenTextStarts = new Uint32Array(count);
     this.startsLine = new Uint8Array(count);
     this.damaged = new Uint8Array(count);
-    let structureUnknownFrom = lexDiagnostics.some((d) => d.code === "J101") ? count - 1 : count;
+    const openComment = lexDiagnostics.find((d) => d.code === "J101");
+    let structureUnknownFrom = openComment !== undefined ? count - 1 : count;
+    // An open comment or text block has swallowed the real braces up to the end of the file
+    if (openComment !== undefined) this.braceBalance += braceBalanceOf(source.slice(openComment.span.from));
+    let balanceInOpenStrings = 0;
     let lineEnded = true;
     let lineDamaged = false;
     let openSmartQuote: "double" | "single" | null = null;
@@ -305,6 +314,8 @@ class JavaParser {
         lineDamaged = true;
         if (tok.kind === TokenKind.TextBlockLiteral || /[{}]/.test(tok.text)) {
           structureUnknownFrom = Math.min(structureUnknownFrom, i + 1);
+          if (tok.kind === TokenKind.TextBlockLiteral) this.braceBalance += braceBalanceOf(tok.text);
+          else balanceInOpenStrings += braceBalanceOf(tok.text);
         }
       }
       if (lineDamaged) this.damaged[i] = 1;
@@ -317,6 +328,10 @@ class JavaParser {
       }
     }
     this.structureUnknownFrom = structureUnknownFrom;
+    // Braces in an open string may be text or code: assume whatever leaves fewer braces missing or surplus
+    const other = this.braceBalance + balanceInOpenStrings;
+    if (this.braceBalance * other < 0) this.braceBalance = 0;
+    else if (Math.abs(other) < Math.abs(this.braceBalance)) this.braceBalance = other;
 
     this.memo = new Int32Array(count * PROD_COUNT);
     this.memo.fill(MEMO_UNKNOWN);
@@ -419,8 +434,15 @@ class JavaParser {
 
   /** Like `pushDiag` for text missing behind the previous token, which may be an unclosed literal. */
   private pushMissingAfterPrevious(diag: Diagnostic): void {
+    if (this.lastErrorCursor === this.cursor) return;
     if (this.cursor > 0 && this.damaged[this.cursor - 1] === 1) {
       this.lastErrorCursor = this.cursor;
+      return;
+    }
+    if (this.isPreviousLineFinished() && this.cursor < this.structureUnknownFrom && !this.aborted) {
+      // Damage on the next line does not explain an error on this one
+      this.lastErrorCursor = this.cursor;
+      this.addDiag(diag);
       return;
     }
     this.pushDiag(diag);
@@ -1769,8 +1791,7 @@ class JavaParser {
       children.push(this.bump());
       this.pendingGtCount = 2;
     } else {
-      const found = this.isAtEof() ? undefined : this.peek().text;
-      this.pushDiag(diagUnmatchedDelimiter(this.uri, this.currentSpan(), this.lineIndex, ">", found));
+      this.reportMissingDelimiter(TokenKind.Gt, ">");
     }
   }
 

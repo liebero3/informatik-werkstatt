@@ -481,6 +481,31 @@ describe("Error recovery: one correct message instead of a chain of wrong fixes"
     ]);
   });
 
+  it("does not let an open literal or comment change the messages of methods in front of it", () => {
+    for (const open of ["/* offen", 'String s = """\n        offen', 'String s = "hi }', 'String s = "hi {', 'g("a); }']) {
+      const b = `  void b() {\n    ${open}\n  }\n}\n`;
+      const linesBefore = (src: string) => codesAndLines(src).filter((l) => !/^J10[12]/.test(l));
+      expect(linesBefore(`class A {\n  void a() {\n    private int x = 1;\n  }\n${b}`), open).toEqual(["J110:3"]);
+      // With `"hi {` it is unclear whether a `{` is missing at all
+      if (open.endsWith("hi {")) continue;
+      expect(linesBefore(`class A {\n  void a()\n    int x = 1;\n  }\n${b}`), open).toEqual(["J002:2"]);
+    }
+  });
+
+  it("reports an error at the end of a line in front of a damaged one", () => {
+    expect(codesAndLines(inMethod("x = 1", "„Hallo“;"))).toEqual(["J019:4", "J019:4", "J001:3"]);
+    expect(codesAndLines(inMethod("g(x", '"Hallo;'))).toEqual(["J102:4", "J002:3"]);
+    // A string that continues on the next line is one error, not two
+    expect(codesAndLines(inMethod('g("a"', '    "b");'))).toEqual(["J002:3"]);
+  });
+
+  it("reports a missing > at the end of the line it belongs to", () => {
+    for (const src of ["class A { List<String", "class A { <U", "class A {\n  void f() {\n    var m = new ArrayList<"]) {
+      expect(parse(src).diagnostics.at(-1)!.message, src).toContain("`>`");
+    }
+    expect(codesAndLines("class A {\n  List<String\n  int x = 1;\n}\n")[0]).toBe("J002:2");
+  });
+
   it("still reports independent errors on other lines", () => {
     expect(codesAndLines(inMethod('String s = "Hallo;', "x = 2", "x = 3;"))).toEqual(["J102:3", "J001:4"]);
   });
