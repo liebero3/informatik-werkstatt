@@ -366,6 +366,8 @@ const MISSING_HERE = /^J205 /;
 const WRONG_ARGUMENTS = /^J201 /;
 const NO_STATIC_METHOD = /^J202 Unbekanntes Symbol: Statische Methode /;
 const NO_METHOD = /^J202 Unbekanntes Symbol: Methode /;
+/** Unlike those of classes, they cannot be called on an object. */
+const STATIC_OF_INTERFACE = /^J202 '\w+' ist eine statische Methode des Interfaces /;
 /** The call works. */
 const NOTHING = /^$/;
 
@@ -381,7 +383,7 @@ function expectedMessages(call: Call, isImplemented: (name: string, isStatic: bo
   if (overloads.length === 0) return [NO_METHOD];
   if (target === "new") return fitsOne(overloads) ? [NOTHING, MISSING_HERE] : wrong(isImplemented(name, false));
   if (target === "object") {
-    if (fitsOne(overloads)) return [NOTHING, MISSING_HERE];
+    if (fitsOne(overloads)) return [NOTHING, MISSING_HERE, ...(statics.length > 0 ? [STATIC_OF_INTERFACE] : [])];
     return wrong(isImplemented(name, false) || isImplemented(name, true));
   }
   if (fitsOne(statics)) return [NOTHING, MISSING_HERE];
@@ -398,7 +400,6 @@ describe("messages for calls of Java methods follow from their signatures", () =
       .filter((target) => target === "object" || className !== "System.out")
       // The learner's classes have constructors of their own; `Number` is abstract.
       .filter((target) => target !== "new" || (className === receiver.javaClass && className !== "Number"))
-      .filter((target) => target === "object" || className !== "Map.Entry")
       .map((target) => ({ className, target, list: callsOn(className, receiver, target) })),
   );
   const all = calls.flatMap(({ className, list }) => list.map((call) => ({ ...call, className })));

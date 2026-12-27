@@ -480,6 +480,100 @@ public class Main {
     });
   });
 
+  describe("Lambda expressions and method references", () => {
+    const PRELUDE = `import java.util.*;
+import java.util.function.*;
+class Person {
+  String name;
+  String getName() { return name; }
+  static int count(Person p) { return 1; }
+}
+public class Main {
+  int add(int n) { return n; }
+  public static void main(String[] args) {
+    ArrayList<Person> list = new ArrayList<>();
+    HashMap<String, Integer> map = new HashMap<>();
+    Main main = new Main();
+    int outside = 3;
+    `;
+    /** The program with `line` in it and the place of `|`. */
+    const at = (line: string): [string, string, number] => {
+      const source = `${PRELUDE}${line}\n  }\n}\n`;
+      const offset = source.indexOf("|", PRELUDE.length);
+      return [URI, source.slice(0, offset) + source.slice(offset + 1), offset];
+    };
+    const items = (line: string) => lsp.getCompletions(...at(line));
+    const labels = (line: string): string[] => items(line).map((i) => i.label);
+
+    it.each([
+      ["list.|", ["forEach", "removeIf", "replaceAll", "sort"]],
+      ["map.|", ["computeIfAbsent", "forEach", "merge"]],
+      ["Comparator.|", ["comparing", "comparingInt", "naturalOrder", "reverseOrder"]],
+      ["Function<String, Integer> f = String::length; f.|", ["apply", "andThen", "compose"]],
+    ])("completes `%s` with an explanation", (line, expected) => {
+      const found = items(line);
+      for (const name of expected) {
+        expect(found.find((i) => i.label === name)?.documentationDe, name).toBeTruthy();
+      }
+      expect(found.filter((i) => i.label.includes("$"))).toEqual([]);
+    });
+
+    it.each([
+      ["list.forEach(p -> p.|", "getName"],
+      ["list.forEach(p -> p.|);", "getName"],
+      ["list.forEach(p -> { p.| });", "getName"],
+      ["list.sort((a, b) -> a.|);", "getName"],
+      ["list.sort(Comparator.comparing(p -> p.|));", "getName"],
+      ["map.forEach((word, n) -> n.|);", "intValue"],
+      ["Predicate<Person> f = p -> p.name.is|", "isEmpty"],
+    ])("knows the type of the parameter in `%s`", (line, expected) => {
+      expect(labels(line)).toContain(expected);
+    });
+
+    it("offers parameters and variables of a lambda expression only inside it", () => {
+      const inside = labels("list.forEach(p -> { int inner = 1; | });");
+      expect(inside).toEqual(expect.arrayContaining(["p", "inner", "outside"]));
+      const behind = labels("list.forEach(p -> { int inner = 1; }); |");
+      expect(behind).toContain("outside");
+      expect(behind).not.toContain("p");
+      expect(behind).not.toContain("inner");
+    });
+
+    it("offers methods without parentheses behind `::`", () => {
+      const inserted = (line: string) => items(line).map((i) => i.insertText);
+      expect(inserted("Supplier<Person> f = Person::|;")).toEqual(expect.arrayContaining(["getName", "count", "new"]));
+      expect(inserted("IntUnaryOperator f = main::|;")).toContain("add");
+      expect(inserted("IntUnaryOperator f = main::|;")).not.toContain("new");
+      expect(inserted("IntFunction<int[]> f = int[]::|;")).toEqual(["new"]);
+      expect(inserted("Consumer<String> f = System.out::|;")).toContain("println");
+    });
+
+    it.each([
+      ["list.forEach(|p -> System.out.println(p));", "Person p", "parameter"],
+      ["list.forEach(p -> System.out.println(|p));", "Person p", "parameter"],
+      ["list.forEach(p -> System.out.println(|outside));", "int outside", "local"],
+      ["list.sort(Comparator.comparing(Person::|getName));", "String getName()", "method"],
+      ["IntUnaryOperator f = main::|add;", "int add(int n)", "method"],
+      ["IntUnaryOperator f = |main::add;", "Main main", "local"],
+      ["|Function<String, Integer> f = String::length;", "interface Function<T, R>", "class"],
+      ["list.|forEach(System.out::println);", "forEach(Consumer<? super Person> action)", "method"],
+    ])("explains and finds `%s`", (line, signature, kind) => {
+      expect(lsp.getHover(...at(line))?.signature).toContain(signature);
+      expect(lsp.getDefinition(...at(line))?.kind).toBe(kind);
+    });
+
+    it.each([
+      ["list.sort(|)", "sort(Comparator<? super Person> c)", 0],
+      ['map.merge("a", 1, |)', "merge(String key, Integer value, BiFunction<", 2],
+      ["BiFunction<Integer, String, Person> f = null; f.apply(1, |)", "Person apply(Integer t, String u)", 1],
+      ["list.forEach(p -> main.add(|))", "int add(int n)", 0],
+    ])("shows the signature in `%s`", (line, label, parameter) => {
+      const help = lsp.getSignatureHelp(...at(line));
+      expect(help?.signatures[help.activeSignature]?.label).toContain(label);
+      expect(help?.activeParameter).toBe(parameter);
+    });
+  });
+
   describe("Inlay Hints", () => {
     it("emits inferred type hints for `var` and parameter-name hints for multi-arg calls", () => {
       const source = `public class Main {

@@ -2079,6 +2079,125 @@ describe("breakpoints on the ways of an exception", () => {
   });
 });
 
+describe("Java debugger and lambda expressions (#224)", () => {
+  const SOURCE = `import java.util.*;
+public class Main {
+  int feld = 1;
+  static int doppelt(int n) {
+    return n * 2;
+  }
+  void tu() {
+    int plus = 4;
+    Runnable r = () -> feld += plus;
+    r.run();
+  }
+  public static void main(String[] args) {
+    ArrayList<Integer> liste = new ArrayList<>();
+    liste.add(3);
+    liste.add(1);
+    int faktor = 10;
+    liste.forEach(x -> {
+      int y = doppelt(x);
+      System.out.println(y * faktor);
+    });
+    liste.sort((a, b) -> a - b);
+    Comparator<Integer> c = Comparator.comparing(Main::doppelt);
+    c.compare(1, 2);
+    new Main().tu();
+  }
+}
+`;
+  const describeStep = (rec: DebugStepRecord): string => {
+    const vars = Object.entries(variables(rec))
+      .filter(([name]) => name !== "this" && name !== "args" && name !== "liste" && name !== "c")
+      .map(([k, v]) => `${k}=${v.replace(/ \(Integer #\d+\)| #\d+$/, "")}`);
+    return [format(rec), ...vars.sort()].join(" ");
+  };
+
+  it("steps into and out of the lambda expression and shows its variables and the captured ones", () => {
+    const session = start(SOURCE);
+    const seen: string[] = [];
+    for (let rec = session.steps[0]!; !rec.halted; rec = stepJavaDebugForward(session)) seen.push(describeStep(rec));
+    expect(seen).toEqual([
+      "Main:13", "Main:14", "Main:15", "Main:16",
+      "Main:17 faktor=10",
+      "Main:18 faktor=10 x=3",
+      "Main:5 n=3",
+      "Main:18< faktor=10 x=3",
+      "Main:19 faktor=10 x=3 y=6",
+      "Main:20 faktor=10 x=3 y=6",
+      "Main:18 faktor=10 x=1",
+      "Main:5 n=1",
+      "Main:18< faktor=10 x=1",
+      "Main:19 faktor=10 x=1 y=2",
+      "Main:20 faktor=10 x=1 y=2",
+      "Main:21 faktor=10",
+      "Main:21 a=1 b=3",
+      "Main:22 faktor=10",
+      "Main:23 faktor=10",
+      "Main:5 n=1",
+      "Main:5 n=2",
+      "Main:24 faktor=10",
+      "Main:3",
+      "Main:24< faktor=10",
+      "Main:8",
+      "Main:9 plus=4",
+      "Main:10 plus=4 r=Objekt",
+      "Main:9 plus=4",
+      "Main:11 plus=4 r=Objekt",
+      "Main:25 faktor=10",
+    ]);
+  });
+
+  it("goes back into and out of the lambda expression", () => {
+    const session = start(SOURCE);
+    const forward = [describeStep(session.steps[0]!)];
+    while (!stepJavaDebugForward(session).halted) forward.push(describeStep(session.steps[session.currentIndex]!));
+    const back: string[] = [];
+    while (session.currentIndex > 0) back.unshift(describeStep(stepJavaDebugBack(session)!));
+    expect(back).toEqual(forward);
+  });
+
+  it("stops at a breakpoint in the lambda expression once per call", () => {
+    const session = start(SOURCE);
+    const breakpoints = new Map([[MAIN, new Set([9, 19])]]);
+    const hits: string[] = [];
+    for (;;) {
+      const { step } = continueJavaDebugSession(session, { breakpoints });
+      if (step.halted) break;
+      hits.push(`${describeStep(step)} ${step.heapSnapshot.stackFrames.map((f) => f.methodName).join(" > ")}`);
+    }
+    expect(hits).toEqual([
+      "Main:19 faktor=10 x=3 y=6 Main.main > Main.main (Lambda)",
+      "Main:19 faktor=10 x=1 y=2 Main.main > Main.main (Lambda)",
+      "Main:9 plus=4 Main.main > Main.tu",
+      "Main:9 plus=4 Main.main > Main.tu > Main.tu (Lambda)",
+    ]);
+  });
+
+  it("draws a function with what it has captured and hides helper objects", () => {
+    const session = start(`import java.util.function.*;
+public class Main {
+  public static void main(String[] args) {
+    String gruss = "Hallo ";
+    Function<String, String> f = name -> gruss + name;
+    Runnable leer = () -> { };
+    System.out.println(f.apply("Ada"));
+  }
+}
+`);
+    let rec = session.steps[0]!;
+    while (rec.line !== 7) rec = stepJavaDebugForward(session);
+    const functions = rec.heapSnapshot.objects.filter((o) => o.kind === "function");
+    expect(functions.map((o) => [o.className, o.fields.map((f) => f.name)])).toEqual([
+      ["Funktion (Zeile 5)", ["gruss"]],
+      ["Funktion (Zeile 6)", []],
+    ]);
+    expect(rec.heapSnapshot.objects.filter((o) => o.className.includes("$"))).toEqual([]);
+    expect(rec.pointerIncidents).toEqual([]);
+  });
+});
+
 describe("Java debugger with cycles and very many objects", () => {
   it("draws objects that lead to each other", () => {
     const session = start(`import java.util.ArrayList;

@@ -33,6 +33,24 @@ export interface ClassType {
   readonly choices?: readonly JavaType[];
 }
 
+/**
+ * Only while an expression is checked: a lambda expression or method reference. The interface it
+ * becomes an object of follows from its place (JLS §15.13.2, §15.27.3).
+ */
+export interface FunctionType {
+  readonly kind: "function";
+  readonly isLambda: boolean;
+  /**
+   * What the code itself says about its parameters: the types a lambda expression names, or what
+   * the only method with this name takes. `null` if they follow from the place.
+   */
+  readonly paramTypes: readonly JavaType[] | null;
+  /** Whether it can become an object of this interface, as far as that is known yet (JLS §15.12.2.1). */
+  suits(target: JavaType): boolean;
+  /** Types of the values it gives for parameters of these types. */
+  resultsFor(params: readonly JavaType[]): readonly JavaType[];
+}
+
 export type JavaType =
   | PrimitiveType
   | { readonly kind: "void" }
@@ -41,6 +59,7 @@ export type JavaType =
   /** Only as a type argument: `?`, `? extends Bound` or `? super Bound`. */
   | { readonly kind: "wildcard"; readonly bound: JavaType | null; readonly isLower: boolean }
   | { readonly kind: "array"; readonly element: JavaType }
+  | FunctionType
   | { readonly kind: "error" };
 
 export const TYPE_BYTE: JavaType = { kind: "primitive", name: "byte" };
@@ -147,7 +166,11 @@ export function substituteTypeParams(
     const bound = type.bound === null ? null : substituteTypeParams(type.bound, subst);
     if (bound === type.bound || bound === null) return type;
     // `? extends T` for a `T` that is itself unknown is just as unknown.
-    if (bound.kind === "wildcard") return bound.isLower === type.isLower ? bound : { ...type, bound: null };
+    if (bound.kind === "wildcard") {
+      if (bound.isLower === type.isLower) return bound;
+      // `forEach(Consumer<? super T>)` of an `ArrayList<? extends Shape>` takes what can handle every `Shape`.
+      return { ...type, bound: type.isLower ? upperBound(bound) : null };
+    }
     return { ...type, bound };
   }
   if (type.kind === "class") {
@@ -238,6 +261,8 @@ export function typeToString(t: JavaType): string {
       return "?";
     case "array":
       return `${typeToString(t.element)}[]`;
+    case "function":
+      return t.isLambda ? "Lambda-Ausdruck" : "Methodenverweis";
     case "error":
       return "<error>";
   }
@@ -331,6 +356,7 @@ export function containsTypeArg(target: JavaType, source: JavaType, rel: TypeRel
  */
 export function isAssignableStrict(target: JavaType, source: JavaType, rel: TypeRelations): boolean {
   if (target.kind === "error" || source.kind === "error") return true;
+  if (source.kind === "function" && target.kind !== "wildcard") return source.suits(target);
   // A parameter of type `T` of something like `ArrayList<? extends A>`.
   if (target.kind === "wildcard") {
     return target.isLower && target.bound !== null ? isAssignableStrict(target.bound, source, rel) : source.kind === "null";
@@ -424,7 +450,7 @@ export function canCast(
   if (target.kind === "error" || source.kind === "error") return true;
   if (isNumericType(target) && isNumericType(source)) return true;
   if (isAssignable(target, source, rel)) return true;
-  if (source.kind === "primitive" || source.kind === "null" || source.kind === "void") return false;
+  if (source.kind !== "class" && source.kind !== "array") return false;
   if (target.kind === "primitive") {
     // `(int) object` checks for an `Integer` and takes its value.
     return !isWrapperType(source) && isAssignableStrict(source, WRAPPER_TYPES[target.name], rel);

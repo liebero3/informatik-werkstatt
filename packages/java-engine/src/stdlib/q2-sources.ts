@@ -10,8 +10,489 @@
  * Iron rule: 100% Pure-Java bytecode — zero JS re-entrancy, zero external deps.
  */
 
-import { withLibraryInterfaces, type SourceFileInput } from "../semantics/index.js";
+import { usesFunctions, withLibraryInterfaces, type SourceFileInput } from "../semantics/index.js";
 import { extractDeclaredTypeNames } from "./source-scan.js";
+
+/** Methods of `ArrayList` that take functions. */
+const ARRAY_LIST_FUNCTIONS = `  public void forEach(Consumer<? super E> action) {
+    OideInternal.requireNonNull(action);
+    int expectedModCount = this.$modCount;
+    Object[] es = this.elements;
+    int size = this.size;
+    for (int i = 0; this.$modCount == expectedModCount && i < size; i++) {
+      action.accept((E) es[i]);
+    }
+    if (this.$modCount != expectedModCount) {
+      OideInternal.throwConcurrentModification();
+    }
+  }
+
+  // Asks for all elements first and removes afterwards.
+  public boolean removeIf(Predicate<? super E> filter) {
+    OideInternal.requireNonNull(filter);
+    int expectedModCount = this.$modCount;
+    Object[] es = this.elements;
+    int size = this.size;
+    $Removed first = null;
+    $Removed last = null;
+    for (int i = 0; i < size; i++) {
+      if (filter.test((E) es[i])) {
+        $Removed found = new $Removed(i);
+        if (last == null) {
+          first = found;
+        } else {
+          last.next = found;
+        }
+        last = found;
+      }
+    }
+    if (this.$modCount != expectedModCount) {
+      OideInternal.throwConcurrentModification();
+    }
+    if (first == null) {
+      return false;
+    }
+    this.$modCount++;
+    int kept = first.index;
+    for (int i = kept; i < size; i++) {
+      if (first != null && first.index == i) {
+        first = first.next;
+      } else {
+        es[kept] = es[i];
+        kept = kept + 1;
+      }
+    }
+    for (int i = kept; i < size; i++) {
+      es[i] = null;
+    }
+    this.size = kept;
+    return true;
+  }
+
+  private static class $Removed {
+    final int index;
+    $Removed next;
+
+    $Removed(int index) {
+      this.index = index;
+    }
+  }
+
+  public void replaceAll(UnaryOperator<E> operator) {
+    OideInternal.requireNonNull(operator);
+    int expectedModCount = this.$modCount;
+    Object[] es = this.elements;
+    int size = this.size;
+    for (int i = 0; this.$modCount == expectedModCount && i < size; i++) {
+      es[i] = operator.apply((E) es[i]);
+    }
+    if (this.$modCount != expectedModCount) {
+      OideInternal.throwConcurrentModification();
+    }
+    this.$modCount++;
+  }
+
+`;
+
+/** `null` as comparator stands for the natural order. */
+const ARRAY_LIST_SORT = `  public void sort(Comparator<? super E> c) {
+    int expectedModCount = this.$modCount;
+    new $Sorter(this.elements, (Comparator<Object>) c).sort(this.size);
+    if (this.$modCount != expectedModCount) {
+      OideInternal.throwConcurrentModification();
+    }
+    this.$modCount++;
+  }
+
+  // Merge sort that uses ascending and descending stretches ("Timsort"), written from the
+  // description by Tim Peters. It asks the comparator the same questions in the same order as Java.
+  private static class $Sorter {
+    private final Object[] a;
+    private final Comparator<Object> c;
+    // Sorted stretches that still have to be merged.
+    private int[] runBase;
+    private int[] runLen;
+    private int runs;
+    private int minGallop = 7;
+
+    $Sorter(Object[] a, Comparator<Object> c) {
+      this.a = a;
+      this.c = c;
+    }
+
+    private int compare(Object x, Object y) {
+      return this.c == null ? ((Comparable) x).compareTo(y) : this.c.compare(x, y);
+    }
+
+    void sort(int size) {
+      if (size < 2) {
+        return;
+      }
+      int minRun = size;
+      int rest = 0;
+      while (minRun >= 32) {
+        rest = rest | (minRun & 1);
+        minRun = minRun >> 1;
+      }
+      minRun = minRun + rest;
+      if (size >= 32) {
+        this.runBase = new int[50];
+        this.runLen = new int[50];
+      }
+      int lo = 0;
+      while (lo < size) {
+        int length = this.findRun(lo, size);
+        if (length < minRun) {
+          int wanted = size - lo < minRun ? size - lo : minRun;
+          this.insertInto(lo, lo + length, lo + wanted);
+          length = wanted;
+        }
+        if (length == size) {
+          return;
+        }
+        this.runBase[this.runs] = lo;
+        this.runLen[this.runs] = length;
+        this.runs = this.runs + 1;
+        this.keepBalance();
+        lo = lo + length;
+      }
+      while (this.runs > 1) {
+        int n = this.runs - 2;
+        this.mergeAt(n > 0 && this.runLen[n - 1] < this.runLen[n + 1] ? n - 1 : n);
+      }
+    }
+
+    // Length of the ascending or strictly descending stretch at lo; the latter is turned around.
+    private int findRun(int lo, int hi) {
+      Object[] a = this.a;
+      Comparator<Object> c = this.c;
+      int runHi = lo + 1;
+      if (runHi == hi) {
+        return 1;
+      }
+      boolean isDescending = (c == null ? ((Comparable) a[runHi]).compareTo(a[lo]) : c.compare(a[runHi], a[lo])) < 0;
+      runHi = runHi + 1;
+      while (runHi < hi
+        && (c == null ? ((Comparable) a[runHi]).compareTo(a[runHi - 1]) : c.compare(a[runHi], a[runHi - 1])) < 0 == isDescending) {
+        runHi = runHi + 1;
+      }
+      if (isDescending) {
+        int left = lo;
+        int right = runHi - 1;
+        while (left < right) {
+          Object swapped = a[left];
+          a[left] = a[right];
+          a[right] = swapped;
+          left = left + 1;
+          right = right - 1;
+        }
+      }
+      return runHi - lo;
+    }
+
+    // Inserts the elements from start on into the sorted stretch before them.
+    private void insertInto(int lo, int start, int hi) {
+      Object[] a = this.a;
+      Comparator<Object> c = this.c;
+      for (int next = start; next < hi; next++) {
+        Object pivot = a[next];
+        int left = lo;
+        int right = next;
+        while (left < right) {
+          int mid = (left + right) >>> 1;
+          if ((c == null ? ((Comparable) pivot).compareTo(a[mid]) : c.compare(pivot, a[mid])) < 0) {
+            right = mid;
+          } else {
+            left = mid + 1;
+          }
+        }
+        for (int i = next; i > left; i--) {
+          a[i] = a[i - 1];
+        }
+        a[left] = pivot;
+      }
+    }
+
+    private void keepBalance() {
+      int[] len = this.runLen;
+      while (this.runs > 1) {
+        int n = this.runs - 2;
+        if ((n > 0 && len[n - 1] <= len[n] + len[n + 1]) || (n > 1 && len[n - 2] <= len[n - 1] + len[n])) {
+          if (len[n - 1] < len[n + 1]) {
+            n = n - 1;
+          }
+        } else if (len[n] > len[n + 1]) {
+          return;
+        }
+        this.mergeAt(n);
+      }
+    }
+
+    private void mergeAt(int i) {
+      Object[] a = this.a;
+      int base1 = this.runBase[i];
+      int len1 = this.runLen[i];
+      int base2 = this.runBase[i + 1];
+      int len2 = this.runLen[i + 1];
+      this.runLen[i] = len1 + len2;
+      if (i == this.runs - 3) {
+        this.runBase[i + 1] = this.runBase[i + 2];
+        this.runLen[i + 1] = this.runLen[i + 2];
+      }
+      this.runs = this.runs - 1;
+      int skipped = this.gallop(a[base2], a, base1, len1, 0, true);
+      base1 = base1 + skipped;
+      len1 = len1 - skipped;
+      if (len1 == 0) {
+        return;
+      }
+      len2 = this.gallop(a[base1 + len1 - 1], a, base2, len2, len2 - 1, false);
+      if (len2 == 0) {
+        return;
+      }
+      if (len1 <= len2) {
+        this.mergeLow(base1, len1, base2, len2);
+      } else {
+        this.mergeHigh(base1, len1, base2, len2);
+      }
+    }
+
+    // Whether key belongs behind x. isRight: also if both are equal.
+    private boolean isBehind(Object key, Object x, boolean isRight) {
+      return isRight ? this.compare(key, x) >= 0 : this.compare(key, x) > 0;
+    }
+
+    // Number of elements in the sorted stretch that stay before key, searched in growing steps from hint on.
+    private int gallop(Object key, Object[] a, int base, int len, int hint, boolean isRight) {
+      int lastOfs = 0;
+      int ofs = 1;
+      int from;
+      int to;
+      if (this.isBehind(key, a[base + hint], isRight)) {
+        int maxOfs = len - hint;
+        while (ofs < maxOfs && this.isBehind(key, a[base + hint + ofs], isRight)) {
+          lastOfs = ofs;
+          ofs = (ofs << 1) + 1;
+        }
+        from = hint + lastOfs + 1;
+        to = hint + (ofs < maxOfs ? ofs : maxOfs);
+      } else {
+        int maxOfs = hint + 1;
+        while (ofs < maxOfs && !this.isBehind(key, a[base + hint - ofs], isRight)) {
+          lastOfs = ofs;
+          ofs = (ofs << 1) + 1;
+        }
+        from = hint - (ofs < maxOfs ? ofs : maxOfs) + 1;
+        to = hint - lastOfs;
+      }
+      while (from < to) {
+        int mid = from + ((to - from) >>> 1);
+        if (this.isBehind(key, a[base + mid], isRight)) {
+          from = mid + 1;
+        } else {
+          to = mid;
+        }
+      }
+      return to;
+    }
+
+    private void copy(Object[] source, int from, Object[] target, int to, int count) {
+      if (from < to) {
+        for (int i = count - 1; i >= 0; i--) {
+          target[to + i] = source[from + i];
+        }
+      } else {
+        for (int i = 0; i < count; i++) {
+          target[to + i] = source[from + i];
+        }
+      }
+    }
+
+    // Merges from the left. The first element of the second stretch is the smallest of all,
+    // the last one of the first stretch the largest.
+    private void mergeLow(int base1, int len1, int base2, int len2) {
+      Object[] a = this.a;
+      Object[] tmp = new Object[len1];
+      this.copy(a, base1, tmp, 0, len1);
+      int next1 = 0;
+      int next2 = base2;
+      int dest = base1;
+      a[dest] = a[next2];
+      dest = dest + 1;
+      next2 = next2 + 1;
+      len2 = len2 - 1;
+      boolean isDone = len2 == 0 || len1 == 1;
+      while (!isDone) {
+        int count1 = 0;
+        int count2 = 0;
+        while (!isDone && (count1 | count2) < this.minGallop) {
+          if (this.compare(a[next2], tmp[next1]) < 0) {
+            a[dest] = a[next2];
+            next2 = next2 + 1;
+            len2 = len2 - 1;
+            count2 = count2 + 1;
+            count1 = 0;
+            isDone = len2 == 0;
+          } else {
+            a[dest] = tmp[next1];
+            next1 = next1 + 1;
+            len1 = len1 - 1;
+            count1 = count1 + 1;
+            count2 = 0;
+            isDone = len1 == 1;
+          }
+          dest = dest + 1;
+        }
+        boolean isWorthIt = true;
+        while (!isDone && isWorthIt) {
+          count1 = this.gallop(a[next2], tmp, next1, len1, 0, true);
+          this.copy(tmp, next1, a, dest, count1);
+          dest = dest + count1;
+          next1 = next1 + count1;
+          len1 = len1 - count1;
+          if (len1 <= 1) {
+            isDone = true;
+            break;
+          }
+          a[dest] = a[next2];
+          dest = dest + 1;
+          next2 = next2 + 1;
+          len2 = len2 - 1;
+          if (len2 == 0) {
+            isDone = true;
+            break;
+          }
+          count2 = this.gallop(tmp[next1], a, next2, len2, 0, false);
+          this.copy(a, next2, a, dest, count2);
+          dest = dest + count2;
+          next2 = next2 + count2;
+          len2 = len2 - count2;
+          if (len2 == 0) {
+            isDone = true;
+            break;
+          }
+          a[dest] = tmp[next1];
+          dest = dest + 1;
+          next1 = next1 + 1;
+          len1 = len1 - 1;
+          if (len1 == 1) {
+            isDone = true;
+            break;
+          }
+          this.minGallop = this.minGallop - 1;
+          isWorthIt = count1 >= 7 || count2 >= 7;
+        }
+        if (!isDone) {
+          this.minGallop = (this.minGallop < 0 ? 0 : this.minGallop) + 2;
+        }
+      }
+      if (this.minGallop < 1) {
+        this.minGallop = 1;
+      }
+      if (len1 == 1) {
+        this.copy(a, next2, a, dest, len2);
+        a[dest + len2] = tmp[next1];
+      } else if (len1 == 0) {
+        OideInternal.throwIllegalArgument("Comparison method violates its general contract!");
+      } else {
+        this.copy(tmp, next1, a, dest, len1);
+      }
+    }
+
+    // The same from the right.
+    private void mergeHigh(int base1, int len1, int base2, int len2) {
+      Object[] a = this.a;
+      Object[] tmp = new Object[len2];
+      this.copy(a, base2, tmp, 0, len2);
+      int next1 = base1 + len1 - 1;
+      int next2 = len2 - 1;
+      int dest = base2 + len2 - 1;
+      a[dest] = a[next1];
+      dest = dest - 1;
+      next1 = next1 - 1;
+      len1 = len1 - 1;
+      boolean isDone = len1 == 0 || len2 == 1;
+      while (!isDone) {
+        int count1 = 0;
+        int count2 = 0;
+        while (!isDone && (count1 | count2) < this.minGallop) {
+          if (this.compare(tmp[next2], a[next1]) < 0) {
+            a[dest] = a[next1];
+            next1 = next1 - 1;
+            len1 = len1 - 1;
+            count1 = count1 + 1;
+            count2 = 0;
+            isDone = len1 == 0;
+          } else {
+            a[dest] = tmp[next2];
+            next2 = next2 - 1;
+            len2 = len2 - 1;
+            count2 = count2 + 1;
+            count1 = 0;
+            isDone = len2 == 1;
+          }
+          dest = dest - 1;
+        }
+        boolean isWorthIt = true;
+        while (!isDone && isWorthIt) {
+          count1 = len1 - this.gallop(tmp[next2], a, base1, len1, len1 - 1, true);
+          dest = dest - count1;
+          next1 = next1 - count1;
+          len1 = len1 - count1;
+          this.copy(a, next1 + 1, a, dest + 1, count1);
+          if (len1 == 0) {
+            isDone = true;
+            break;
+          }
+          a[dest] = tmp[next2];
+          dest = dest - 1;
+          next2 = next2 - 1;
+          len2 = len2 - 1;
+          if (len2 == 1) {
+            isDone = true;
+            break;
+          }
+          count2 = len2 - this.gallop(a[next1], tmp, 0, len2, len2 - 1, false);
+          dest = dest - count2;
+          next2 = next2 - count2;
+          len2 = len2 - count2;
+          this.copy(tmp, next2 + 1, a, dest + 1, count2);
+          if (len2 <= 1) {
+            isDone = true;
+            break;
+          }
+          a[dest] = a[next1];
+          dest = dest - 1;
+          next1 = next1 - 1;
+          len1 = len1 - 1;
+          if (len1 == 0) {
+            isDone = true;
+            break;
+          }
+          this.minGallop = this.minGallop - 1;
+          isWorthIt = count1 >= 7 || count2 >= 7;
+        }
+        if (!isDone) {
+          this.minGallop = (this.minGallop < 0 ? 0 : this.minGallop) + 2;
+        }
+      }
+      if (this.minGallop < 1) {
+        this.minGallop = 1;
+      }
+      if (len2 == 1) {
+        dest = dest - len1;
+        next1 = next1 - len1;
+        this.copy(a, next1 + 1, a, dest + 1, len1);
+        a[dest] = tmp[next2];
+      } else if (len2 == 0) {
+        OideInternal.throwIllegalArgument("Comparison method violates its general contract!");
+      } else {
+        this.copy(tmp, 0, a, dest - (len2 - 1), len2);
+      }
+    }
+  }
+
+`;
 
 export const Q2_ARRAY_LIST_SOURCE = `public class ArrayList<E> implements Collection<E> {
   private Object[] elements;
@@ -145,7 +626,7 @@ export const Q2_ARRAY_LIST_SOURCE = `public class ArrayList<E> implements Collec
     this.size = 0;
   }
 
-  public Iterator<E> iterator() {
+${ARRAY_LIST_FUNCTIONS}${ARRAY_LIST_SORT}  public Iterator<E> iterator() {
     return new $ArrayListIterator<E>(this);
   }
 
@@ -246,6 +727,37 @@ export const Q2_ARRAY_LIST_SOURCE = `public class ArrayList<E> implements Collec
   }
 }
 `;
+
+/** `forEach` of the views of a map: unlike a loop, it notices changes at the end. */
+const MAP_VIEW_FUNCTIONS = {
+  keys: `
+    public void forEach(Consumer<? super K> action) {
+      OideInternal.requireNonNull(action);
+      this.map.forEach((key, value) -> action.accept(key));
+    }
+`,
+  values: `
+    public void forEach(Consumer<? super V> action) {
+      OideInternal.requireNonNull(action);
+      this.map.forEach((key, value) -> action.accept(value));
+    }
+`,
+  entries: `
+    public void forEach(Consumer<? super Entry<K, V>> action) {
+      OideInternal.requireNonNull(action);
+      int expectedModCount = this.map.$modCount;
+      Object[] buckets = this.map.buckets;
+      for (int i = 0; i < buckets.length; i++) {
+        $MapNode<K, V> cur = ($MapNode<K, V>) buckets[i];
+        while (cur != null) {
+          action.accept(cur);
+          cur = cur.next;
+        }
+      }
+      this.map.checkModCount(expectedModCount);
+    }
+`,
+} as const;
 
 /** `keySet()`, `values()` and `entrySet()` of `HashMap`. */
 const HASH_MAP_VIEWS = `  // The same objects on every call, as in Java.
@@ -459,7 +971,7 @@ const HASH_MAP_VIEWS = `  // The same objects on every call, as in Java.
     public Iterator<K> iterator() {
       return new $KeyIterator<K, V>(this.map);
     }
-  }
+${MAP_VIEW_FUNCTIONS.keys}  }
 
   private static class $Values<K, V> extends $MapView<V> {
     private final HashMap<K, V> map;
@@ -490,7 +1002,7 @@ const HASH_MAP_VIEWS = `  // The same objects on every call, as in Java.
     public Iterator<V> iterator() {
       return new $ValueIterator<K, V>(this.map);
     }
-  }
+${MAP_VIEW_FUNCTIONS.values}  }
 
   private static class $EntrySet<K, V> extends $MapSet<Entry<K, V>> {
     private final HashMap<K, V> map;
@@ -532,6 +1044,121 @@ const HASH_MAP_VIEWS = `  // The same objects on every call, as in Java.
     public Iterator<Entry<K, V>> iterator() {
       return new $EntryIterator<K, V>(this.map);
     }
+${MAP_VIEW_FUNCTIONS.entries}  }
+
+`;
+
+/** Methods of `HashMap` that take functions. */
+const HASH_MAP_FUNCTIONS = `  // Notices changes at the end, as in Java.
+  public void forEach(BiConsumer<? super K, ? super V> action) {
+    OideInternal.requireNonNull(action);
+    int expectedModCount = this.$modCount;
+    Object[] buckets = this.buckets;
+    for (int i = 0; i < buckets.length; i++) {
+      $MapNode<K, V> cur = ($MapNode<K, V>) buckets[i];
+      while (cur != null) {
+        action.accept(cur.key, cur.value);
+        cur = cur.next;
+      }
+    }
+    this.checkModCount(expectedModCount);
+  }
+
+  public void replaceAll(BiFunction<? super K, ? super V, ? extends V> function) {
+    OideInternal.requireNonNull(function);
+    int expectedModCount = this.$modCount;
+    Object[] buckets = this.buckets;
+    for (int i = 0; i < buckets.length; i++) {
+      $MapNode<K, V> cur = ($MapNode<K, V>) buckets[i];
+      while (cur != null) {
+        cur.value = function.apply(cur.key, cur.value);
+        cur = cur.next;
+      }
+    }
+    this.checkModCount(expectedModCount);
+  }
+
+  private void checkModCount(int expectedModCount) {
+    if (this.$modCount != expectedModCount) {
+      OideInternal.throwConcurrentModification();
+    }
+  }
+
+  private $MapNode<K, V> findNode(Object key) {
+    int h = this.computeHash(key);
+    $MapNode<K, V> cur = ($MapNode<K, V>) this.buckets[h & (this.buckets.length - 1)];
+    while (cur != null) {
+      if (cur.hash == h && this.keysEqual(cur.key, key)) {
+        return cur;
+      }
+      cur = cur.next;
+    }
+    return null;
+  }
+
+  public V computeIfAbsent(K key, Function<? super K, ? extends V> mappingFunction) {
+    OideInternal.requireNonNull(mappingFunction);
+    $MapNode<K, V> node = this.findNode(key);
+    if (node != null && node.value != null) {
+      return node.value;
+    }
+    int expectedModCount = this.$modCount;
+    V value = mappingFunction.apply(key);
+    this.checkModCount(expectedModCount);
+    if (value != null) {
+      this.put(key, value);
+    }
+    return value;
+  }
+
+  public V computeIfPresent(K key, BiFunction<? super K, ? super V, ? extends V> remappingFunction) {
+    OideInternal.requireNonNull(remappingFunction);
+    $MapNode<K, V> node = this.findNode(key);
+    if (node == null || node.value == null) {
+      return null;
+    }
+    return this.store(key, node, remappingFunction, node.value);
+  }
+
+  public V compute(K key, BiFunction<? super K, ? super V, ? extends V> remappingFunction) {
+    OideInternal.requireNonNull(remappingFunction);
+    $MapNode<K, V> node = this.findNode(key);
+    return this.store(key, node, remappingFunction, node == null ? null : node.value);
+  }
+
+  // null as result of the function removes the entry.
+  private V store(K key, $MapNode<K, V> node, BiFunction<? super K, ? super V, ? extends V> function, V old) {
+    int expectedModCount = this.$modCount;
+    V value = function.apply(key, old);
+    this.checkModCount(expectedModCount);
+    this.storeResult(key, node, value);
+    return value;
+  }
+
+  private void storeResult(K key, $MapNode<K, V> node, V value) {
+    if (node == null) {
+      if (value != null) {
+        this.put(key, value);
+      }
+    } else if (value == null) {
+      this.remove(key);
+    } else {
+      node.value = value;
+    }
+  }
+
+  public V merge(K key, V value, BiFunction<? super V, ? super V, ? extends V> remappingFunction) {
+    OideInternal.requireNonNull(value);
+    OideInternal.requireNonNull(remappingFunction);
+    $MapNode<K, V> node = this.findNode(key);
+    V result = value;
+    if (node != null && node.value != null) {
+      int expectedModCount = this.$modCount;
+      result = remappingFunction.apply(node.value, value);
+      this.checkModCount(expectedModCount);
+    }
+    this.storeResult(key, node, result);
+    return result;
   }
 
 `;
@@ -634,6 +1261,8 @@ export const Q2_HASH_MAP_SOURCE = `public class HashMap<K, V> implements Map<K, 
         tails[idx] = cur;
         cur = next;
       }
+      // Whoever still walks through the old buckets finds nothing more, as in Java.
+      this.buckets[i] = null;
     }
     this.buckets = newBuckets;
     this.threshold = (newCap * 3) / 4;
@@ -744,7 +1373,7 @@ export const Q2_HASH_MAP_SOURCE = `public class HashMap<K, V> implements Map<K, 
     this.size = 0;
   }
 
-${HASH_MAP_VIEWS}  public ArrayList<K> keys() {
+${HASH_MAP_VIEWS}${HASH_MAP_FUNCTIONS}  public ArrayList<K> keys() {
     ArrayList<K> result = new ArrayList<K>(this.size);
     for (int i = 0; i < this.buckets.length; i++) {
       $MapNode<K, V> cur = ($MapNode<K, V>) this.buckets[i];
@@ -961,8 +1590,8 @@ export const Q2_STRING_BUILDER_SOURCE = `public class StringBuilder {
 }
 `;
 
-function withoutMapViews(source: string): string {
-  return source.replace(HASH_MAP_VIEWS, "").replace(" implements Map<K, V>", "");
+function withoutParts(source: string, parts: readonly string[]): string {
+  return parts.reduce((rest, part) => rest.replace(part, ""), source);
 }
 
 export interface Q2StdlibModule {
@@ -988,6 +1617,14 @@ export function getQ2StdlibSources(
   const userDeclaredNames = extractDeclaredTypeNames(userFiles);
   // Most programs need no maps. Then the editor only has to know the class.
   const usesMaps = userFiles.some(({ source }) => source.includes("Map"));
+  const hasFunctions = userFiles.some(({ source }) => usesFunctions(source));
+  const sorts = userFiles.some(({ source }) => /\bsort\b/.test(source));
+  const unused = [
+    ...(usesMaps ? [] : [HASH_MAP_VIEWS, " implements Map<K, V>"]),
+    ...(usesMaps && hasFunctions ? [] : [HASH_MAP_FUNCTIONS]),
+    ...(hasFunctions ? [] : [ARRAY_LIST_FUNCTIONS, ...Object.values(MAP_VIEW_FUNCTIONS)]),
+    ...(sorts ? [] : [ARRAY_LIST_SORT]),
+  ];
   return Q2_STDLIB_MODULES.filter((mod) => {
     if (userDeclaredNames.has(mod.className)) return false;
     // `HashMap.keys()` depends on stdlib `ArrayList<K>`, so omit `HashMap` if the user replaced `ArrayList`.
@@ -995,6 +1632,6 @@ export function getQ2StdlibSources(
     return true;
   }).map((mod) => ({
     uri: `stdlib:///q2/${mod.fileName}`,
-    source: withLibraryInterfaces(usesMaps ? mod.source : withoutMapViews(mod.source), userDeclaredNames),
+    source: withLibraryInterfaces(withoutParts(mod.source, unused), userDeclaredNames),
   }));
 }

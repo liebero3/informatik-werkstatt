@@ -19,6 +19,8 @@ import {
   TYPE_NULL,
   TYPE_OBJECT,
   upperBound,
+  type ClassType,
+  type FunctionType,
   type JavaType,
   type TypeRelations,
 } from "./types.js";
@@ -27,6 +29,18 @@ import {
 export interface TypeHierarchy extends TypeRelations {
   superNames(type: JavaType): readonly string[];
   isInterface(name: string): boolean;
+  /**
+   * What the only method without a body of this interface takes and gives; `null` for all other
+   * types. `paramTypes`: types a lambda expression names for its parameters.
+   */
+  functionOf(type: JavaType, paramTypes?: readonly JavaType[] | null): FunctionShape | null;
+}
+
+export interface FunctionShape {
+  /** The interface without `?` between its angle brackets. */
+  readonly type: ClassType;
+  readonly params: readonly JavaType[];
+  readonly returnType: JavaType;
 }
 
 function isOpenType(type: JavaType): boolean {
@@ -35,6 +49,8 @@ function isOpenType(type: JavaType): boolean {
 
 /** The nearest type all `types` fit into. Primitive types count as their wrapper classes. */
 export function commonSuperType(types: readonly JavaType[], hierarchy: TypeHierarchy): JavaType {
+  // Each of them goes to the place itself.
+  if (types.some((t) => t.kind === "function")) return TYPE_OBJECT;
   const known = types.filter((t) => t.kind !== "null").map(boxedType);
   const boxed = known.map(settledType);
   const [first] = boxed;
@@ -75,6 +91,8 @@ export interface InferredTypes {
   readonly types: ReadonlyMap<string, JavaType>;
   /** How far a place can still change the type arguments of the result, `null` if not at all. */
   readonly openness: "adjustable" | "unknown" | null;
+  /** Type parameters about which nothing at all is known. */
+  readonly guessed: ReadonlySet<string>;
 }
 
 interface Bounds {
@@ -89,10 +107,17 @@ class Inference {
   private readonly bounds = new Map<string, Bounds>();
   private readonly params: readonly InferableParam[];
   private readonly hierarchy: TypeHierarchy;
+  /** Lambda expressions and method references whose results still have to be looked at. */
+  private readonly functions: { readonly source: FunctionType; readonly shape: FunctionShape }[] = [];
+  /** Parameters of lambda expressions had to get a type although nothing is known about it. */
+  private readonly assumed = new Set<string>();
+  /** Only what the arguments say by themselves counts, not what follows from the parameter types. */
+  private readonly isForChoice: boolean;
 
-  constructor(params: readonly InferableParam[], hierarchy: TypeHierarchy) {
+  constructor(params: readonly InferableParam[], hierarchy: TypeHierarchy, isForChoice: boolean) {
     this.params = params;
     this.hierarchy = hierarchy;
+    this.isForChoice = isForChoice;
     for (const { key } of params) this.bounds.set(key, { equal: [], lower: [], upper: [] });
   }
 
@@ -107,6 +132,10 @@ class Inference {
       for (const choice of choices) this.below(choice, sup);
       return;
     }
+    if (sub.kind === "function") {
+      this.addFunction(sub, sup);
+      return;
+    }
     if (sub.kind === "primitive") {
       this.below(boxedType(sub), sup);
       return;
@@ -114,7 +143,7 @@ class Inference {
     const supBounds = this.boundsOf(sup);
     if (supBounds !== undefined) {
       const isAnything = sub.kind === "class" && sub.openness === "unknown" && sub.typeArgs === undefined;
-      if (sub.kind !== "null" && sub.kind !== "error" && !isAnything) supBounds.lower.push(sub);
+      if (sub.kind !== "null" && sub.kind !== "error" && sub.kind !== "void" && !isAnything) supBounds.lower.push(sub);
       return;
     }
     const subBounds = this.boundsOf(sub);
@@ -135,6 +164,54 @@ class Inference {
       if (sub.openness === "adjustable" && this.boundsOf(arg) !== undefined) this.below(upperBound(own), arg);
       else this.contained(own, arg);
     });
+  }
+
+  /** Notes what the types written in a lambda expression, or the only method with this name, say (JLS §18.2.1). */
+  private addFunction(source: FunctionType, sup: JavaType): void {
+    const shape = this.hierarchy.functionOf(sup, source.isLambda ? source.paramTypes : null);
+    if (shape === null || (source.paramTypes === null && this.isForChoice)) return;
+    source.paramTypes?.forEach((type, i) => {
+      const param = shape.params[i];
+      if (param === undefined) return;
+      if (source.isLambda || type.kind === "primitive") this.same(source.isLambda ? type : boxedType(type), param);
+      else this.below(param, type);
+    });
+    // `(String s) -> ...` for a `Function<? super T, R>`: a `T` has to be a `String`.
+    if (source.isLambda && sup.kind === "class") {
+      sup.typeArgs?.forEach((arg, i) => {
+        const own = shape.type.typeArgs?.[i];
+        if (own !== undefined && arg.kind === "wildcard" && own !== arg.bound) this.contained(own, arg);
+      });
+    }
+    this.functions.push({ source, shape });
+  }
+
+  /**
+   * The results of the functions, one after the other. The types of the parameters must be known
+   * before; if they depend on the result of another function, that comes first (JLS §18.5.2.2).
+   */
+  useFunctions(): void {
+    const keysIn = (types: readonly JavaType[]): string[] =>
+      [...this.bounds.keys()].filter((key) => types.some((type) => mentionsTypeParam(type, new Set([key]))));
+    while (this.functions.length > 0) {
+      const isReady = ({ shape }: { readonly shape: FunctionShape }): boolean =>
+        keysIn(shape.params).every((key) => {
+          const { equal, lower } = this.bounds.get(key)!;
+          return equal.length + lower.length > 0 || !this.functions.some((o) => o.shape !== shape && keysIn([o.shape.returnType]).includes(key));
+        });
+      const next = this.functions.splice(Math.max(0, this.functions.findIndex(isReady)), 1)[0]!;
+      const inputs = keysIn(next.shape.params);
+      const { types, guessed } = this.solve(TYPE_NULL);
+      if (next.source.paramTypes === null) {
+        for (const key of inputs) {
+          this.bounds.get(key)!.equal.push(types.get(key)!);
+          if (guessed.has(key)) this.assumed.add(key);
+        }
+      }
+      const params = next.shape.params.map((p) => substituteTypeParams(p, types));
+      if (next.shape.returnType.kind === "void") continue;
+      for (const result of next.source.resultsFor(params)) this.below(result, next.shape.returnType);
+    }
   }
 
   private contained(own: JavaType, wanted: JavaType): void {
@@ -197,16 +274,22 @@ class Inference {
     if (known?.equal.length === 0 && known.lower.length === 0) known.upper.push(boxedType(target));
   }
 
-  solve(result: JavaType): InferredTypes {
+  /** `target`: whether the place of the result is known already. */
+  solve(result: JavaType, hasTarget = false): InferredTypes {
     this.useDeclaredBounds();
     const keys = new Set(this.bounds.keys());
     const types = new Map<string, JavaType>();
+    const guessed = new Set<string>();
     let openness: InferredTypes["openness"] = null;
     for (const { key, bound } of this.params) {
       const { equal, lower, upper } = this.bounds.get(key)!;
       const exact = equal.find((t) => !mentionsTypeParam(t, keys));
       if (exact !== undefined) {
         types.set(key, exact);
+        if (this.assumed.has(key)) {
+          guessed.add(key);
+          if (mentionsTypeParam(result, new Set([key]))) openness = "unknown";
+        }
       } else if (lower.length > 0) {
         types.set(key, this.placeFor(lower, upper, keys) ?? commonSuperType(lower, this.hierarchy));
         const isResult = result.kind === "class" && result.typeParam === key;
@@ -216,19 +299,21 @@ class Inference {
       } else {
         const wanted = [bound, ...upper].filter((t) => t.kind !== "primitive" && !mentionsTypeParam(t, keys));
         const narrowest = wanted.find((t) => wanted.every((o) => isAssignableStrict(o, t, this.hierarchy)));
-        if (upper.length === 0 && mentionsTypeParam(result, new Set([key]))) openness = "unknown";
+        if ((upper.length === 0 || !hasTarget) && mentionsTypeParam(result, new Set([key]))) openness = "unknown";
+        if (upper.length === 0) guessed.add(key);
         types.set(key, upperBound(narrowest ?? makeClassType(bound.kind === "class" ? bound.name : "Object")));
       }
     }
     // A bound or a value may name other parameters: `<A, B extends A>`.
     for (const [key, type] of types) types.set(key, substituteTypeParams(type, types));
-    return { types, openness };
+    return { types, openness, guessed };
   }
 }
 
 /**
  * The types for `params` that fit the arguments and, if known, the place `target` where the result
- * goes to. Whether they really fit is up to the caller.
+ * goes to. Whether they really fit is up to the caller. `isForChoice`: while Java still chooses
+ * between methods of the same name, lambda expressions without types do not count (JLS §15.12.2.2).
  */
 export function inferTypeArgs(
   params: readonly InferableParam[],
@@ -237,13 +322,15 @@ export function inferTypeArgs(
   returnType: JavaType,
   target: JavaType | null,
   hierarchy: TypeHierarchy,
+  isForChoice = false,
 ): InferredTypes {
-  const inference = new Inference(params, hierarchy);
+  const inference = new Inference(params, hierarchy, isForChoice);
   paramTypes.forEach((param, i) => {
     const arg = argTypes[i];
     if (arg !== undefined && arg.kind !== "void") inference.below(arg, param);
   });
   if (target?.kind === "primitive") inference.unboxed(returnType, target);
   else if (target !== null) inference.below(returnType, target);
-  return inference.solve(returnType);
+  inference.useFunctions();
+  return inference.solve(returnType, target !== null);
 }

@@ -464,6 +464,33 @@ describe("exceptions in JUnit tests", { timeout: 30_000 }, () => {
     });
   });
 
+  it("assertThrows accepts lambda expressions and method references, also with checked exceptions", () => {
+    expect(
+      outcomes(`
+      int stand = 1;
+      void lesen() throws java.io.IOException { throw new java.io.IOException("kaputt"); }
+      @Test void gefangen() {
+        int betrag = 11;
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> new Abheben(betrag).execute());
+        assertEquals("Zu wenig Geld", e.getMessage());
+      }
+      @Test void block() { assertThrows(ArithmeticException.class, () -> { stand = 5; stand = stand / 0; }); }
+      @Test void geprueft() { assertEquals("kaputt", assertThrows(java.io.IOException.class, () -> lesen()).getMessage()); }
+      @Test void verweis() { assertThrows(java.io.IOException.class, this::lesen); }
+      @Test void variable() { Executable e = () -> lesen(); assertThrows(Exception.class, e); }
+      @Test void nichts() { assertThrows(IllegalArgumentException.class, () -> stand++, "Text"); }
+      @Test void andere() { assertThrows(IllegalStateException.class, this::lesen); }`),
+    ).toEqual({
+      gefangen: "passed: ",
+      block: "passed: ",
+      geprueft: "passed: ",
+      verweis: "passed: ",
+      variable: "passed: ",
+      nichts: "failed: Text ==> Expected java.lang.IllegalArgumentException to be thrown, but nothing was thrown.",
+      andere: "failed: Unexpected exception type thrown, expected: <java.lang.IllegalStateException> but was: <java.io.IOException>",
+    });
+  });
+
   it("finds assertThrows by the rules of Java for names", () => {
     const errorsOf = (imports: string, members: string, statement: string): string[] => {
       const source = `${imports}

@@ -58,18 +58,6 @@ function checkNode(node: SyntaxNode, parent: SyntaxNode | null, reservedNames: r
         advice: "Lege das Objekt vor dem 'try' an.",
       };
 
-    case SyntaxKind.LambdaExpr:
-      return {
-        feature: "Lambda-Ausdrücke (->)",
-        advice: "Schreibe stattdessen eine eigene Methode oder eine Klasse, die das Interface implementiert.",
-      };
-
-    case SyntaxKind.MethodRefExpr:
-      return {
-        feature: "Methodenverweise (::)",
-        advice: "Rufe die Methode direkt auf, zum Beispiel in einer Schleife.",
-      };
-
     case SyntaxKind.ClassLiteralExpr:
       if (isClassLiteralOfAssertThrows(node)) return null;
       return { feature: "'.class'", advice: "Prüfe die Klasse eines Objekts mit 'instanceof'." };

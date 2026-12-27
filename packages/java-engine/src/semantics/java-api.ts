@@ -362,6 +362,19 @@ const JAVA_METHODS: ReadonlyMap<string, JavaMethodNames> = new Map([
     },
   ],
   [
+    // JUnit
+    "Assertions",
+    {
+      ofObjects: names(""),
+      ofClass: names(`
+        assertAll assertArrayEquals assertDoesNotThrow assertEquals assertFalse
+        assertInstanceOf assertIterableEquals assertLinesMatch assertNotEquals
+        assertNotNull assertNotSame assertNull assertSame assertThrows
+        assertThrowsExactly assertTimeout assertTimeoutPreemptively assertTrue fail
+      `),
+    },
+  ],
+  [
     "Enum",
     {
       ofObjects: names(`
@@ -387,12 +400,13 @@ const NRW_METHOD_NAMES: ReadonlyMap<string, ReadonlyMap<string, string>> = new M
 /** Library classes learners meet in textbooks and online examples. */
 const JAVA_CLASSES = names(`
   AbstractList AbstractMap ArrayDeque ArrayList Arrays AtomicInteger AtomicLong BiConsumer
-  BiFunction BigDecimal BigInteger Boolean BufferedReader BufferedWriter Byte CharSequence
+  BiFunction BigDecimal BigInteger Boolean BufferedReader BufferedWriter Byte Callable CharSequence
   Character Charset Class Collection Collections Collectors Comparable Comparator Consumer
-  Date DateTimeFormatter DecimalFormat Deque Double Duration EnumMap File FileReader
+  Date DateTimeFormatter DecimalFormat Deque Double DoubleStream Duration EnumMap ExecutorService
+  Executors File FileReader
   FileWriter Files Float Function HashMap HashSet Hashtable InputStreamReader Instant
   IntFunction IntStream Integer Iterable Iterator LinkedHashMap LinkedHashSet LinkedList
-  List ListIterator LocalDate LocalDateTime LocalTime Locale Long Map Matcher Math Number
+  List ListIterator LocalDate LocalDateTime LocalTime Locale Long LongStream Map Matcher Math Number
   NumberFormat Objects Optional OutputStream Path Paths Pattern Predicate PrintStream
   PrintWriter PriorityQueue Properties Queue Random Readable ReadableByteChannel
   ResourceBundle Runnable Runtime Scanner SecurityManager Set Short SimpleDateFormat Stack
@@ -436,4 +450,35 @@ export function isJavaApiClass(className: string): boolean {
 
 export function primitiveTypeForWrapper(className: string): string | null {
   return PRIMITIVE_BY_WRAPPER.get(simpleNameOfJavaClass(className)) ?? null;
+}
+
+/**
+ * Methods of which Java has several variants, although the workshop may have only one. It matters
+ * for method references: `String::length` says what it takes, `String::toUpperCase` does not
+ * (JLS §15.13.1). Public API of Java 25, without variants inherited from `Object`.
+ */
+const OVERLOADED_METHODS: Readonly<Record<string, readonly string[]>> = {
+  String: ["format", "indexOf", "join", "lastIndexOf", "replace", "split", "startsWith", "substring", "toLowerCase", "toUpperCase", "valueOf"],
+  Byte: ["hashCode", "parseByte", "toString", "valueOf"],
+  Short: ["hashCode", "parseShort", "toString", "valueOf"],
+  Integer: ["hashCode", "parseInt", "toString", "valueOf"],
+  Long: ["hashCode", "parseLong", "toString", "valueOf"],
+  Double: ["hashCode", "isInfinite", "isNaN", "toString", "valueOf"],
+  Character: [
+    "getNumericValue", "hashCode", "isDigit", "isLetter", "isLetterOrDigit", "isLowerCase", "isUpperCase", "isWhitespace",
+    "toLowerCase", "toString", "toUpperCase",
+  ],
+  Boolean: ["hashCode", "toString", "valueOf"],
+  Math: ["abs", "floorDiv", "floorMod", "max", "min", "round", "signum"],
+  IO: ["println"],
+  ArrayList: ["add", "remove", "toArray"],
+  HashMap: ["remove", "replace"],
+  Map: ["remove", "replace"],
+  StringBuilder: ["append", "indexOf", "insert", "lastIndexOf"],
+  Scanner: ["hasNext", "hasNextInt", "next", "nextInt"],
+};
+
+/** Whether the library class of this name has several methods `methodName` in Java. */
+export function isJavaOverloaded(className: string, methodName: string): boolean {
+  return Object.hasOwn(OVERLOADED_METHODS, className) && OVERLOADED_METHODS[className]!.includes(methodName);
 }

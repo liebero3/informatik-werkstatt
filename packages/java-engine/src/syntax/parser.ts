@@ -2436,6 +2436,15 @@ class JavaParser {
     return expr;
   }
 
+  /** Generic type before `::`, e.g. `List<String>::size` or `Map.Entry<String, Integer>::getKey`. */
+  private isGenericTypeOfMethodRef(): boolean {
+    let ahead = 1;
+    while (this.peekKind(ahead) === TokenKind.Dot && this.peekKind(ahead + 1) === TokenKind.Identifier) ahead += 2;
+    if (this.peekKind(ahead) !== TokenKind.Lt) return false;
+    const end = this.tryScanGenericTypeArguments(this.cursor + ahead);
+    return end !== MEMO_FAIL && end < this.eofIndex && this.tokens[end]!.kind === TokenKind.DoubleColon;
+  }
+
   private parsePrimaryExpression(): GreenNode {
     const k = this.peekKind();
 
@@ -2449,20 +2458,8 @@ class JavaParser {
       return createGreenNode(SyntaxKind.SuperExpr, [this.bump()]);
     }
     if (k === TokenKind.Identifier || k === TokenKind.UnderscoreKeyword) {
-      const id = this.bump();
-      // Generic type before `::` (e.g., `List<String>::size`)
-      if (this.peekKind() === TokenKind.Lt) {
-        const genEnd = this.tryScanGenericTypeArguments(this.cursor);
-        if (
-          genEnd !== MEMO_FAIL &&
-          genEnd < this.eofIndex &&
-          this.tokens[genEnd]!.kind === TokenKind.DoubleColon
-        ) {
-          const typeArgs = this.parseTypeArgumentList();
-          return createGreenNode(SyntaxKind.TypeReference, [id, typeArgs]);
-        }
-      }
-      return createGreenNode(SyntaxKind.IdentifierExpr, [id]);
+      if (this.isGenericTypeOfMethodRef()) return this.parseType();
+      return createGreenNode(SyntaxKind.IdentifierExpr, [this.bump()]);
     }
     if (k === TokenKind.NewKeyword) {
       return this.parseNewExpr();

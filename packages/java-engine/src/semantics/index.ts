@@ -81,11 +81,15 @@ export { displayThrowableName, throwableClassName, usesAssertThrows, usesExcepti
 
 export {
   INTERFACES_URI,
-  isJavaInterface,
   qualifiedInterfaceName,
   withLibraryInterfaces,
   type JavaInterfaceName,
 } from "./java-interfaces.js";
+
+export { capturesOf } from "./captured-variables.js";
+
+export { lambdaParameters } from "./function-syntax.js";
+export { functionInterfaceHeaders, usesFunctions } from "./java-functions.js";
 
 export { hasBody, MethodResolver } from "./method-resolution.js";
 
@@ -98,6 +102,7 @@ export {
   type ConstructorSymbol,
   type EnumConstantSymbol,
   type FieldSymbol,
+  type FunctionSymbol,
   type InitializerSymbol,
   type LocalVarSymbol,
   type MethodSymbol,

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { anonymizeCstSource } from "./anonymize.js";
-import { reconstructText, SyntaxKind } from "./cst.js";
+import { reconstructText, SyntaxKind, type SyntaxNode } from "./cst.js";
 import { parseJava } from "./parser.js";
 
 describe("Java 21 Lossless Green/Red CST Parser", () => {
@@ -400,5 +400,29 @@ describe("PR #11 Reviewer Regression Suite (JLS edge cases)", () => {
     }
     expect(castCount).toBe(3);
     expect(lambdaCount).toBe(3);
+  });
+
+  it("parses a generic type in front of :: and still compares numbers", () => {
+    const src = `class C {
+    void f(int a, int b) {
+        var k = Map.Entry<String, Integer>::getKey;
+        var n = ArrayList<String>::new;
+        var i = int[]::new;
+        boolean c = a < b;
+    }
+}`;
+    const res = parseJava(src);
+    expect(res.diagnostics).toEqual([]);
+    expect(reconstructText(res.root)).toBe(src);
+    const references: string[] = [];
+    let comparisons = 0;
+    const visit = (n: SyntaxNode): void => {
+      if (n.kind === SyntaxKind.MethodRefExpr) references.push(n.text().trim());
+      if (n.kind === SyntaxKind.BinaryExpr) comparisons++;
+      for (const c of n.children()) visit(c);
+    };
+    visit(res.root);
+    expect(references).toEqual(["Map.Entry<String, Integer>::getKey", "ArrayList<String>::new", "int[]::new"]);
+    expect(comparisons).toBe(1);
   });
 });

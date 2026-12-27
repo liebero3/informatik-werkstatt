@@ -12,6 +12,7 @@ import {
   type CompiledProgram,
 } from "../bytecode/isa.js";
 import type { CompiledJavaArtifact, LocalSlotDebugInfo } from "../compiler/compiler.js";
+import { functionLineOf } from "../compiler/function-classes.js";
 import { readWrapped, type WrappedValue } from "../compiler/host-wrappers.js";
 import { WRAPPER_TYPES } from "../semantics/index.js";
 import {
@@ -67,6 +68,8 @@ export type HeapObjectKind =
   | "nrw_graph"
   | "linked_node"
   | "array_1d"
+  /** Made by a lambda expression or method reference. */
+  | "function"
   | "object_graph";
 
 export interface HeapFieldEntry {
@@ -165,12 +168,17 @@ const STATICS_CLASS_ID = 1;
 const SHOWN_LIBRARY_FIELD = /^\$(name|ordinal|message|cause)$/;
 
 function isBookkeeping(fieldName: string | undefined): boolean {
-  return fieldName?.startsWith("$") === true && !SHOWN_LIBRARY_FIELD.test(fieldName);
+  // Static fields have the name of their class in front.
+  const name = fieldName?.slice(fieldName.lastIndexOf(".") + 1);
+  return name?.startsWith("$") === true && !SHOWN_LIBRARY_FIELD.test(name);
 }
 
-/** `$Node` and the like: classes that only the library knows. */
+/**
+ * `$Node` and the like: classes that only the library knows. The classes of lambda expressions do
+ * not appear in the program either.
+ */
 function isLibraryInternal(className: string): boolean {
-  return className.startsWith("$") && className !== COMPACT_CLASS;
+  return (className.startsWith("$") && className !== COMPACT_CLASS) || functionLineOf(className) !== null;
 }
 
 const FORWARD_POINTER_FIELDS = new Set<string>([
@@ -247,6 +255,8 @@ function displayClassName(className: string): string {
 
 /** Without the `$` that keeps classes of the library apart from own ones: `$KeySet` -> `KeySet`. */
 function shownClassName(className: string): string {
+  const line = functionLineOf(className);
+  if (line !== null) return line === 0 ? "Funktion" : `Funktion (Zeile ${line})`;
   return isLibraryInternal(className) ? className.slice(1) : className;
 }
 
@@ -256,6 +266,10 @@ export function formatJavaMethodNameDe(functionName: string): string {
     return "Startwerte";
   }
   const withoutSignature = functionName.replace(/\(.*$/, "");
+  if (withoutSignature.endsWith(".<lambda>")) {
+    const place = formatJavaMethodNameDe(withoutSignature.slice(0, -".<lambda>".length)).replace(/ \(.*$/, "");
+    return `${place} (Lambda)`;
+  }
   const dot = withoutSignature.lastIndexOf(".");
   const className = withoutSignature.slice(0, dot);
   const methodName = withoutSignature.slice(dot + 1);
@@ -454,6 +468,7 @@ function recognizeObjectAdt(
   maxAdtElements: number,
   customReader?: (objId: number) => string | null,
 ): AdtRecognition {
+  if (functionLineOf(className) !== null) return { kind: "function" };
   const hasField = (name: string) => fieldNames.includes(name);
 
   // 1. NRW Queue (or custom Queue with head & tail)
@@ -861,7 +876,8 @@ export function captureHeapSnapshot(
   const internalIds = new Set(
     allIds.filter((id) => {
       const rec = vm.heap.getObjectInfo(id);
-      return rec?.kind === HeapRecordKind.OBJECT && isLibraryInternal(classNames[rec.classId] ?? "");
+      if (rec?.kind !== HeapRecordKind.OBJECT || rec.classId === STATICS_CLASS_ID) return false;
+      return isLibraryInternal(classNames[rec.classId] ?? "");
     }),
   );
   const shownIds = new Set<ObjId>();
@@ -1148,7 +1164,8 @@ export function detectPointerIncidents(
   if (isForwardStep) {
     const orphanedIds: number[] = [];
     for (const prevObj of prev.objects) {
-      if (!prevObj.reachable) continue;
+      // `list.forEach(x -> ...)`: nobody needs the function any more.
+      if (!prevObj.reachable || prevObj.kind === "function") continue;
       const nowObj = currById.get(prevObj.objId);
       if (nowObj === undefined || !nowObj.reachable) {
         orphanedIds.push(prevObj.objId);

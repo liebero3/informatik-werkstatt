@@ -3776,6 +3776,53 @@ const PROGRAM_CASES: readonly DifferentialCase[] = readdirSync(PROGRAM_DIR)
     };
   });
 
+/** Statements with functions that neither Java nor the workshop accept. */
+const FUNCTION_COMPILE_ERRORS: readonly string[] = [
+  "IntUnaryOperator f = (long a) -> 1;",
+  "IntUnaryOperator f = (a, b) -> a;",
+  "IntUnaryOperator f = a -> { };",
+  "IntUnaryOperator f = a -> { if (a > 0) return a; };",
+  "IntUnaryOperator f = a -> 1L;",
+  "Two t = () -> { };",
+  "Same g = x -> x;",
+  "Abs a = x -> x;",
+  "Object o = () -> 1;",
+  "var v = () -> 1;",
+  "take(() -> 1);",
+  "over(s -> s.length());",
+  "int i = 5; IntUnaryOperator f = i -> i;",
+  "IntUnaryOperator f = a -> { int a = 1; return a; };",
+  "IntUnaryOperator f = a -> f.applyAsInt(a);",
+  "IntUnaryOperator f = a -> field;",
+  "IntUnaryOperator f = a -> this.field;",
+  "int i = 1; Runnable r = () -> i++;",
+  "int i = 1; Runnable r = () -> take(i); i = 2;",
+  "int i; Runnable r = () -> take(i);",
+  "for (int i = 0; i < 3; i++) { Runnable r = () -> take(i); }",
+  "Runnable r = () -> 5;",
+  "Runnable r = () -> { return 5; };",
+  "Supplier<Integer> s = () -> System.out.println();",
+  "Supplier<Long> s = () -> 5;",
+  "Function<String, Long> f = String::length;",
+  "Function<Object, Integer> f = String::length;",
+  "Supplier<P> f = P::new;",
+  "Function<P, Integer> f = new P(1)::st;",
+  "Supplier<Abs> f = Abs::new;",
+  "Function<Integer, String> f = Integer::toString;",
+  "Comparator<Integer> c = (a, b) -> a > b;",
+  "Runnable r = this::toString;",
+  "int x = () -> 5;",
+  "Runnable r = () -> open();",
+  "Runnable r = Main::open;",
+  'Runnable r = () -> { throw new Exception("x"); };',
+  "new ArrayList<String>().forEach(s -> s.length);",
+  "new ArrayList<String>().removeIf(s -> s.length());",
+  "new ArrayList<String>().sort(Comparator.comparing(s -> s.length()).reversed());",
+  "new ArrayList<P>().sort(Comparator.naturalOrder());",
+  "ArrayList<Integer> l = new ArrayList<>(); l.sort(Comparator.comparing(String::length));",
+  "ArrayList<Object> l = new ArrayList<>(); l.replaceAll(String::length);",
+];
+
 const GENERICS_COMPILE_ERROR_CASES: readonly (readonly [name: string, source: string])[] = [
   ["an int in a Long", `public class Main { public static void main(String[] args) { Long x = 5; } }`],
   ["another element type behind new", `import java.util.*; public class Main { public static void main(String[] args) { ArrayList<Integer> x = new ArrayList<String>(); } }`],
@@ -3817,6 +3864,29 @@ const ALL_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
   ...TEXT_DIFFERENTIAL_CASES,
   ...LANGUAGE_DIFFERENTIAL_CASES,
   ...PROGRAM_CASES,
+  ...FUNCTION_COMPILE_ERRORS.map((statements) => ({
+    name: `functions: ${statements} does not compile`,
+    files: [
+      {
+        name: "Main.java",
+        source: `import java.util.*; import java.util.function.*;
+          interface Two { void a(); void b(); }
+          interface Same { <T> T f(T t); }
+          abstract class Abs { abstract int f(int a); }
+          class P { P(int x) { } int x() { return 1; } static int st(P p) { return 1; } }
+          public class Main {
+            int field = 1;
+            static void take(Object o) { }
+            static void over(Consumer<String> c) { }
+            static void over(Function<String, Integer> f) { }
+            static void open() throws Exception { }
+            public static void main(String[] args) { ${statements} }
+          }`,
+      },
+    ],
+    expectCompileError: true,
+    withLibrary: true,
+  })),
   ...GENERICS_COMPILE_ERROR_CASES.map(([name, source]) => ({
     name: `generics: ${name} does not compile`,
     files: [{ name: "Main.java", source }],
