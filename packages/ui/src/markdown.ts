@@ -149,7 +149,7 @@ function tokenizeInline(input: string): InlineToken[] {
       const close = findClosingBackticks(input, end, value.length);
       if (close !== -1) {
         const code = input.slice(end, close);
-        const isPadded = code.startsWith(" ") && code.endsWith(" ") && code.trim() !== "";
+        const isPadded = code.startsWith(" ") && code.endsWith(" ") && /[^ ]/.test(code);
         tokens.push({ type: "code", value: isPadded ? code.slice(1, -1) : code });
         pattern.lastIndex = close + value.length;
         continue;
@@ -223,6 +223,10 @@ function resolveEmphasis(tokens: readonly InlineToken[]): MarkdownInlineNode[] {
       add(token);
       continue;
     }
+    if (token.length > MAX_NESTING) {
+      addAsterisks(token.length);
+      continue;
+    }
     let unused = token.length;
     while (token.canClose && unused > 0) {
       const index = open.findLastIndex(({ run }) => isPair(run, token));
@@ -241,7 +245,7 @@ function resolveEmphasis(tokens: readonly InlineToken[]): MarkdownInlineNode[] {
         add(node);
       }
     }
-    if (token.canOpen && unused > 0 && token.length <= MAX_NESTING) {
+    if (token.canOpen && unused > 0) {
       open.push({ run: token, unused, nodes: [] });
     } else {
       addAsterisks(unused);

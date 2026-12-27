@@ -426,6 +426,8 @@ describe("Markdown emphasis", () => {
     ["an escaped asterisk is text", "\\*a\\* und *b\\**", [text("*a* und "), italic(text("b*"))]],
     ["other backslashes stay", "C:\\_x \\d \\` \\\\", [text("C:\\_x \\d \\` \\\\")]],
     ["underscores stay", "_a_ __b__", [text("_a_ __b__")]],
+    ["runs of more than 16 asterisks do not end emphasis", `**a${"*".repeat(17)}`, [text(`**a${"*".repeat(17)}`)]],
+    ["runs of more than 16 asterisks do not start it", `${"*".repeat(17)}a**`, [text(`${"*".repeat(17)}a**`)]],
   ])("follows the rule set: %s", (_rule, source, expected) => {
     expect(parseInlineMarkdown(source)).toEqual(expected);
   });
@@ -442,8 +444,9 @@ describe("Markdown emphasis", () => {
   });
 
   it("ends a code span at a run of the same length and never formats its content", () => {
-    expect(parseInlineMarkdown("``a ` b`` und `` ` `` und ` a` und ```x``` und `offen")).toEqual([
-      code("a ` b"), text(" und "), code("`"), text(" und "), code(" a"), text(" und "), code("x"), text(" und `offen"),
+    expect(parseInlineMarkdown("``a ` b`` und `` ` `` und ` a` und ```x``` und ` \t ` und `offen")).toEqual([
+      code("a ` b"), text(" und "), code("`"), text(" und "), code(" a"), text(" und "), code("x"),
+      text(" und "), code("\t"), text(" und `offen"),
     ]);
     const content = 'COUNT(*) **a** _b_ \\* liste[i](x) "*"*3 /* c */ <b>';
     expect(parseInlineMarkdown(`*Nutze* \`${content}\`.`)).toEqual([
