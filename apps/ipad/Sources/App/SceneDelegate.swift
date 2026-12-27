@@ -14,6 +14,7 @@ public final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         let rootVC = RootViewController()
         let window = UIWindow(windowScene: windowScene)
         window.rootViewController = rootVC
+        rootVC.shieldWindow = window
         window.makeKeyAndVisible()
         self.rootViewController = rootVC
         self.window = window

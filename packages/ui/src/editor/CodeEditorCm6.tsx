@@ -383,7 +383,7 @@ export const tabEscapeArmedField = StateField.define<boolean>({
         return effect.value;
       }
     }
-    if (tr.docChanged || tr.selection !== null) {
+    if (tr.docChanged || tr.selection !== undefined) {
       return false;
     }
     return armed;
@@ -393,6 +393,10 @@ export const tabEscapeArmedField = StateField.define<boolean>({
 export function createTabEscapeKeymap(): Extension {
   return [
     tabEscapeArmedField,
+    // The iPad app reads this mark: it claims Tab only while Tab indents.
+    EditorView.contentAttributes.compute([tabEscapeArmedField], (state): Record<string, string> =>
+      state.field(tabEscapeArmedField) ? { "data-tab-leaves-editor": "" } : {},
+    ),
     keymap.of([
       {
         key: "Escape",
