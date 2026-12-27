@@ -131,4 +131,50 @@ describe("stepSelectQuery", () => {
       db.close();
     }
   });
+
+  it("handles line comments between and after all clauses", () => {
+    const db = openSealedMemoryDb();
+    try {
+      db.exec(SEED_SQL);
+      const steps = stepSelectQuery(
+        createSealedQueryExecutor(db),
+        `SELECT u.username, COUNT(p.id) AS post_count -- Name und Anzahl
+        FROM users u JOIN posts p ON p.user_id = u.id -- alle Beiträge
+        WHERE u.active = 1 -- nur aktive
+        GROUP BY u.username -- je Person
+        HAVING COUNT(p.id) >= 2 -- mindestens zwei
+        ORDER BY post_count DESC -- meiste zuerst
+        LIMIT 1 -- nur die erste`,
+      );
+      expect(steps.map((s) => [s.stage, s.rowCount])).toEqual([
+        ["from_join", 7],
+        ["where", 6],
+        ["group_by", 3],
+        ["having", 2],
+        ["select", 2],
+        ["order_limit", 1],
+      ]);
+      expect(steps[2]!.columns).toEqual(["username", "_group_count"]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("keeps the column names of steps without rows", () => {
+    const db = openSealedMemoryDb();
+    try {
+      db.exec(SEED_SQL);
+      const steps = stepSelectQuery(
+        createSealedQueryExecutor(db),
+        "SELECT username FROM users WHERE id = 99",
+      );
+      expect(steps.map((s) => s.columns)).toEqual([
+        ["id", "username", "active"],
+        ["id", "username", "active"],
+        ["username"],
+      ]);
+    } finally {
+      db.close();
+    }
+  });
 });

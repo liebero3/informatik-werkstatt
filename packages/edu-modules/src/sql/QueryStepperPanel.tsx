@@ -212,7 +212,7 @@ export function QueryStepperPanel({
       </div>
 
       {/* Step result table with sticky header and affected-column highlights */}
-      {current.columns.length > 0 ? (
+      {current.rows.length > 0 ? (
         <div class="oide-sql-table-wrap" style={{ flex: "1 1 auto", maxHeight: "none" }}>
           <table
             aria-label={`Zwischenergebnis: ${current.labelDe}`}
