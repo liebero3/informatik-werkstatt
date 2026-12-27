@@ -145,7 +145,10 @@ function checkNode(node: SyntaxNode, parent: SyntaxNode | null, reservedNames: r
       // `main(String... args)` is a common way to write the entry method.
       const method = parent?.parent ?? null;
       const isMain =
-        method?.kind === SyntaxKind.MethodDecl && method.tokens().some((t) => t.text === "main");
+        method?.kind === SyntaxKind.MethodDecl &&
+        method.tokens().some((t) => t.text === "main") &&
+        parent?.children().length === 1 &&
+        node.children().some((c) => c.kind === SyntaxKind.TypeReference && c.text().trim() === "String");
       return isMain ? null : VARIABLE_ARGUMENTS;
     }
 

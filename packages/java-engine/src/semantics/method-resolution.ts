@@ -139,7 +139,7 @@ export class MethodResolver {
   }
 
   /** What `target<A, B>` means for its subtype `className`, e.g. `[String]`; `null` if raw or unrelated. */
-  private typeArgsSeenFrom(className: string, target: string): readonly JavaType[] | null {
+  typeArgsSeenFrom(className: string, target: string): readonly JavaType[] | null {
     const cls = this.classes.get(className);
     if (cls === undefined || cls.hasCyclicInheritance || className === target) return null;
     const superNames = [...(cls.superClassName !== null ? [cls.superClassName] : []), ...cls.interfaceNames];

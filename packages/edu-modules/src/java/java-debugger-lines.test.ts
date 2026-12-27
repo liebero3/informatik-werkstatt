@@ -1999,4 +1999,23 @@ public class Main {
     expect(variables(back)).toEqual({ half: "2" });
     expect(variables(stepJavaDebugBack(session)!)).toEqual({});
   });
+
+  it("starts in main(String[]) and not in another method called main, also in a superclass", () => {
+    const session = start(`class Base {
+  static void main(int x) {
+    System.out.println(x);
+  }
+  public static void main(String[] args) {
+    int a = args.length;
+    main(a);
+  }
+}
+public class Main extends Base {
+  static void main() {
+    System.out.println("no");
+  }
+}
+`);
+    expect(trace(session)).toEqual(["Base.main 6:", "Base.main 7: a=0", "Base.main 3: x=0", "Base.main 4: x=0", "Base.main 8: a=0"]);
+  });
 });

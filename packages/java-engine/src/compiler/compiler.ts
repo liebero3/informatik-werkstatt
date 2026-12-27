@@ -554,8 +554,8 @@ class JavaBytecodeCompiler {
 
     // 3. Find entry `main` method
     const entryMain = this.findMainMethod();
-    this.mainMethod = entryMain;
-    this.mainClass = this.model.classes.get(entryMain.className) ?? null;
+    this.mainMethod = entryMain.method;
+    this.mainClass = entryMain.cls;
 
     // 4. Reserve FunctionBuilder IDs: function 0 = $entry, then all constructors & methods
     const entryFb = this.pb.addFunction("$entry", 0, 8);
@@ -590,7 +590,7 @@ class JavaBytecodeCompiler {
     }
 
     // 5. Compile $entry
-    this.compileEntry(entryFb, entryMain);
+    this.compileEntry(entryFb, entryMain.cls, entryMain.method);
 
     // 6. Compile all constructors & methods
     for (const cls of orderedClasses) {
@@ -639,8 +639,8 @@ class JavaBytecodeCompiler {
       classFieldTypesById: this.classFieldTypesById,
       functionLocalSlotsById: this.functionLocalSlotsById,
       lineTable: { files: this.sourceFiles, functions: this.pb.buildLineTables() },
-      entryClassName: entryMain.className,
-      mainMethodId: entryMain.id,
+      entryClassName: entryMain.cls.name,
+      mainMethodId: entryMain.method.id,
       startValueFunctionIds: [
         program.entryFunctionId,
         ...[...this.lazyClasses].map((name) => this.methodFnIds.get(staticInitializerId(name))!),
@@ -710,7 +710,20 @@ class JavaBytecodeCompiler {
     return [...names];
   }
 
-  private findMainMethod(): MethodSymbol {
+  /** Methods named `main` that Java can start in `cls`, also inherited ones, nearest first (JLS §12.1.4). */
+  private *mainMethodsOf(cls: ClassSymbol, isInherited = false): Iterable<MethodSymbol> {
+    for (const m of cls.methods) {
+      if (m.name !== "main" || !isVoidType(m.returnType) || m.isPrivate === true) continue;
+      // The `static` methods of an interface are not inherited (JLS §8.4.8).
+      if (!(isInherited && cls.isInterface && m.isStatic)) yield m;
+    }
+    for (const name of [cls.superClassName, ...cls.interfaceNames]) {
+      const superType = name !== null ? this.model.classes.get(name) : undefined;
+      if (superType !== undefined) yield* this.mainMethodsOf(superType, true);
+    }
+  }
+
+  private findMainMethod(): { readonly cls: ClassSymbol; readonly method: MethodSymbol } {
     // The generated JUnit runner always wins: otherwise a learner's own `main` would run instead of
     // the test and every test would pass silently. Then `$CompactMain.main`, `Main.main`, any `main`.
     const preferred = [
@@ -719,17 +732,31 @@ class JavaBytecodeCompiler {
       this.model.classes.get("Main"),
       ...this.model.classes.values(),
     ];
+    let withoutObject: ClassSymbol | null = null;
     for (const cls of preferred) {
       if (!cls) continue;
-      for (const m of cls.methods) {
-        if (m.name === "main" && isVoidType(m.returnType)) {
-          if (m.params.length === 0 || m.params.length === 1) {
-            return m;
-          }
-        }
-      }
+      const methods = [...this.mainMethodsOf(cls)];
+      const found =
+        methods.find(({ params: [param, ...more] }) => param?.type.kind === "array" && isStringType(param.type.element) && more.length === 0) ??
+        methods.find((m) => m.params.length === 0);
+      if (found === undefined) continue;
+      if (found.isStatic) return { cls, method: found };
+      const hasObject =
+        !cls.isInterface &&
+        cls.isAbstract !== true &&
+        cls.isEnum !== true &&
+        cls.constructors.some((c) => c.params.length === 0 && c.isPrivate !== true);
+      if (hasObject) return { cls, method: this.methods.resolve(cls.name, found) ?? found };
+      withoutObject ??= cls;
     }
-    throw new Error("Keine Einstiegsmethode 'main' gefunden.");
+    if (withoutObject !== null) {
+      throw new Error(
+        `Java kann die main-Methode von '${withoutObject.name}' nicht starten: Dafür braucht es ein Objekt und einen Konstruktor ohne Parameter, der nicht private ist. Schreibe 'static' vor 'void main'.`,
+      );
+    }
+    throw new Error(
+      "Es gibt keine main-Methode, mit der das Programm beginnen kann. Schreibe 'public static void main(String[] args)' oder 'void main()'.",
+    );
   }
 
   // -------------------------------------------------------------------------
@@ -847,7 +874,7 @@ class JavaBytecodeCompiler {
   // Entry Function, Constructors & Methods
   // -------------------------------------------------------------------------
 
-  private compileEntry(fb: FunctionBuilder, mainMethod: MethodSymbol): void {
+  private compileEntry(fb: FunctionBuilder, mainClass: ClassSymbol, mainMethod: MethodSymbol): void {
     const regs = new RegAllocator(fb, 1);
     // Keep $Statics object alive in r0 for the entire program lifetime (GC root!)
     fb.emitABx(OpCode.NEW_OBJ, 0, STATICS_CLASS_ID);
@@ -863,7 +890,7 @@ class JavaBytecodeCompiler {
       if (this.isConstant(field) || !this.lazyClasses.has(field.className)) this.compileFieldInitializer(fb, regs, field, null);
     }
     this.currentClass = null;
-    this.emitClassInitialization(fb, regs, mainMethod.className);
+    this.emitClassInitialization(fb, regs, mainClass.name);
 
     // Invoke `main`
     fb.setSourceLine(this.currentFile, 0);
@@ -873,7 +900,7 @@ class JavaBytecodeCompiler {
     let slot = callWin;
     if (!mainMethod.isStatic) {
       // Compact source instance `void main()` -> allocate receiver and call its default ctor
-      const clsLayout = this.classLayouts.get(mainMethod.className)!;
+      const clsLayout = this.classLayouts.get(mainClass.name)!;
       fb.emitABx(OpCode.NEW_OBJ, slot, clsLayout.classId);
       const ctor = clsLayout.classSym.constructors.find((c) => c.params.length === 0);
       if (ctor) {
@@ -3494,6 +3521,42 @@ class JavaBytecodeCompiler {
     }
   }
 
+  /** An `Object[]` can be a `String[]` that takes only strings (JLS §10.5). `valueType`: what is known about the value. */
+  private emitArrayStoreCheck(
+    fb: FunctionBuilder,
+    regs: RegAllocator,
+    arrReg: number,
+    idxReg: number,
+    valReg: number,
+    elemType: JavaType,
+    valueType: JavaType,
+  ): void {
+    if (elemType.kind === "primitive" || this.currentUri.startsWith("stdlib:")) return;
+    const fits = (target: JavaType, type: JavaType): boolean => isAssignableStrict(target, type, this.model.isSubtype);
+    const narrower = [TYPE_STRING, ...this.arrayElementTypes()].filter((t) => !fits(t, elemType) && fits(elemType, t) && !fits(t, valueType));
+    if (narrower.length === 0) return;
+    const saved = regs.currentTop;
+    const win = regs.allocWindow(1);
+    const okLabel = fb.createLabel();
+    fb.emitJmpIfZero(arrReg, okLabel);
+    fb.emitJmpIfZero(valReg, okLabel);
+    this.emitArrayTagJump(fb, regs, arrReg, elemType, okLabel);
+    // A wrong index is reported first.
+    this.emitArrayLoad(fb, win, arrReg, idxReg, elemType);
+    for (const type of narrower) {
+      const trapLabel = fb.createLabel();
+      const nextLabel = fb.createLabel();
+      this.emitArrayTagJump(fb, regs, arrReg, type, trapLabel);
+      fb.emitJmp(nextLabel);
+      fb.bindLabel(trapLabel);
+      this.emitTypeMatchJump(fb, regs, valReg, type, okLabel);
+      fb.emitABC(OpCode.CALL_HOST, win, 0, HostId.TRAP_ARRAY_STORE);
+      fb.bindLabel(nextLabel);
+    }
+    fb.bindLabel(okLabel);
+    regs.restoreTop(saved);
+  }
+
   private compileUnaryExpr(
     fb: FunctionBuilder,
     regs: RegAllocator,
@@ -4018,6 +4081,7 @@ class JavaBytecodeCompiler {
       if (opTok.kind === TokenKind.Assign) {
         const rt = this.compileExpression(fb, regs, rhsNode, rhsReg);
         this.emitConvert(fb, regs, rhsReg, rhsReg, rt, elemType);
+        this.emitArrayStoreCheck(fb, regs, arrReg, idxReg, rhsReg, elemType, rt.kind === "primitive" ? elemType : rt);
         this.emitArrayStore(fb, arrReg, idxReg, rhsReg, elemType);
         fb.emitABC(OpCode.MOV, dst, rhsReg, 0);
       } else {
@@ -4025,6 +4089,7 @@ class JavaBytecodeCompiler {
         const outReg = regs.allocTemp();
         this.emitArrayLoad(fb, curReg, arrReg, idxReg, elemType);
         computeCompound(curReg, outReg);
+        this.emitArrayStoreCheck(fb, regs, arrReg, idxReg, outReg, elemType, elemType);
         this.emitArrayStore(fb, arrReg, idxReg, outReg, elemType);
         fb.emitABC(OpCode.MOV, dst, outReg, 0);
       }
@@ -4105,24 +4170,38 @@ class JavaBytecodeCompiler {
       }
     } else if (targetType.kind === "array") {
       const elem = targetType.element;
-      const tagOf = (type: JavaType): number => {
-        if (type.kind === "primitive" && type.name === "double") return 3;
-        if (type.kind === "primitive" && type.name === "long") return 2;
-        const code = this.arrayElementCode(type);
-        return code === ArrayElementCode.PLAIN ? 1 : CODED_ARRAY_TAG_BASE + code;
-      };
       const isSubtype = this.model.isSubtype;
       const fitting =
         elem.kind === "primitive"
           ? [elem]
           : [TYPE_STRING, ...this.arrayElementTypes()].filter((t) => isAssignableStrict(elem, t, isSubtype));
       for (const type of fitting) {
-        this.emitLoadInt(fb, expReg, tagOf(type));
+        this.emitLoadInt(fb, expReg, this.arrayTag(type));
         fb.emitABC(OpCode.ISUB, diffReg, tagReg, expReg);
         fb.emitJmpIfZero(diffReg, trueLabel);
       }
     }
 
+    regs.restoreTop(saved);
+  }
+
+  /** What GET_HEAP_TAG gives for an array created with elements of this type. */
+  private arrayTag(elemType: JavaType): number {
+    if (elemType.kind === "primitive" && elemType.name === "double") return 3;
+    if (elemType.kind === "primitive" && elemType.name === "long") return 2;
+    const code = this.arrayElementCode(elemType);
+    return code === ArrayElementCode.PLAIN ? 1 : CODED_ARRAY_TAG_BASE + code;
+  }
+
+  /** Jumps if the array was created for elements of exactly this type. */
+  private emitArrayTagJump(fb: FunctionBuilder, regs: RegAllocator, arrReg: number, elemType: JavaType, label: number): void {
+    const saved = regs.currentTop;
+    const tagReg = regs.allocTemp();
+    const expReg = regs.allocTemp();
+    fb.emitABC(OpCode.GET_HEAP_TAG, tagReg, arrReg, 0);
+    this.emitLoadInt(fb, expReg, this.arrayTag(elemType));
+    fb.emitABC(OpCode.ISUB, tagReg, tagReg, expReg);
+    fb.emitJmpIfZero(tagReg, label);
     regs.restoreTop(saved);
   }
 

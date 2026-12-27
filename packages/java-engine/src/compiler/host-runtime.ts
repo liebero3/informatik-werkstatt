@@ -186,7 +186,8 @@ export const HostId = {
   CHAR_GET_NUMERIC_VALUE: 151,
   MATH_RANDOM: 152,
   CHAR_TO_STRING: 153,
-  HOST_COUNT: 154,
+  TRAP_ARRAY_STORE: 154,
+  HOST_COUNT: 155,
 } as const;
 
 export type HostIdValue = (typeof HostId)[keyof typeof HostId];
@@ -1139,6 +1140,10 @@ export function createJavaHostRuntime(
 
   hostFunctions[HostId.TRAP_CLASS_CAST] = () => {
     return { kind: "trap", trapKind: VmTrapKind.ClassCastException, message: "ClassCastException" };
+  };
+
+  hostFunctions[HostId.TRAP_ARRAY_STORE] = () => {
+    return { kind: "trap", trapKind: VmTrapKind.ArrayStoreException, message: "ArrayStoreException" };
   };
 
   hostFunctions[HostId.TRAP_ASSERTION_FAILED] = (ctx) => {

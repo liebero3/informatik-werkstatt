@@ -149,5 +149,7 @@
   "constructors, records and enums that use everything Java allows": "9 10 10\nRange[from=0, to=4] 101 2 3 Pair[left=a!, right=1]\n1 9 HIGH\na\na or b\n",
   "c ? a : b and switch keep the types behind the names of their classes": "hi2hi36dogcatone\n",
   "constants that are no enum constants behind case": "2 1 3\nzero\n",
-  "super of an interface in a record and final attributes set as (this).x": "Rtrue2 56\n"
+  "super of an interface in a record and final attributes set as (this).x": "Rtrue2 56\n",
+  "c ? a : b and switch with different type arguments": "O:42O:42\nO:2\nO:7truetrue7\nO:null\nmuh4muhnamedNamedNamed\nO:tS:t\nO:1\nO:51\ngacknamedNamed\ntrue\nnamedmuhNamed\nO:7!\ntrue false trueI:1000\n",
+  "c ? a : b and switch with arrays of different types": "muh2muhAnimal[]2\nmuhmuh13Object[]\n1Object[]ObjectObject[]\nObjecttrue\n2\n"
 }

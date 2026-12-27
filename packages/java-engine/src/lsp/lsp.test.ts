@@ -46,6 +46,19 @@ describe("@oide/java-engine/lsp — JavaLanguageService", () => {
       }
     });
 
+    it("does not promise a String if `c ? a : b` can also be a queue of something else", () => {
+      const source = `public class Main {
+  public static void main(String[] args) {
+    Queue<String> q = new Queue<>();
+    Queue<Integer> r = new Queue<>();
+    var a = args.length == 0 ? q : r;
+    a.
+  }
+}`;
+      const items = lsp.getCompletions(URI, source, source.lastIndexOf("a.") + 2);
+      expect(items.find((i) => i.label === "front")?.detail).toContain("Object front()");
+    });
+
     it("completes the variables of a static block", () => {
       const source = `public class Main {
   static int[] squares = new int[5];

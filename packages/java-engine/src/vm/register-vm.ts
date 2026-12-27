@@ -143,6 +143,7 @@ export const VmTrapKind = {
   StringIndexOutOfBoundsException: "StringIndexOutOfBoundsException",
   NegativeArraySizeException: "NegativeArraySizeException",
   ArithmeticException: "ArithmeticException",
+  ArrayStoreException: "ArrayStoreException",
   ClassCastException: "ClassCastException",
   IllegalArgumentException: "IllegalArgumentException",
   IllegalStateException: "IllegalStateException",

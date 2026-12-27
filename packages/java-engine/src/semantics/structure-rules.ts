@@ -29,6 +29,9 @@ const FORBIDDEN_COMPONENTS: ReadonlySet<string> = new Set([
   "clone", "finalize", "getClass", "hashCode", "notify", "notifyAll", "toString", "wait",
 ]);
 
+/** Words with a meaning of their own that cannot be the name of a class (JLS §3.9). */
+const FORBIDDEN_CLASS_NAMES: ReadonlySet<string> = new Set(["var", "yield", "record", "sealed", "permits"]);
+
 function modifierOf(declaration: SyntaxNode, kinds: readonly TokenKind[]): SyntaxToken | undefined {
   return declaration
     .children()
@@ -55,6 +58,9 @@ export function findDeclarationProblems(cls: ClassSymbol, node: SyntaxNode): rea
   const report = (place: { readonly span: TextSpan; readonly nodeId: number }, jlsRef: string, headline: string, message: string): void => {
     problems.push({ span: place.span, nodeId: place.nodeId, headline, message, jlsRef });
   };
+  if (FORBIDDEN_CLASS_NAMES.has(cls.name)) {
+    report(cls, "JLS §8.1", `Eine Klasse darf nicht '${cls.name}' heißen.`, "Das Wort hat in Java schon eine Bedeutung. Nimm einen anderen Namen.");
+  }
   const reportModifier = (declaration: SyntaxNode, kinds: readonly TokenKind[], place: string, jlsRef: string): void => {
     const token = modifierOf(declaration, kinds);
     if (token === undefined) return;
@@ -169,6 +175,25 @@ function findRecordProblems(
       );
     }
   }
+}
+
+/** What is wrong with a local variable whose type is `var` (JLS §14.4.1). `typeNode` may also be `var[]`. */
+export function findVarProblem(declaration: SyntaxNode, typeNode: SyntaxNode): StructureProblem | null {
+  const report = (place: SyntaxNode | SyntaxToken, headline: string, message: string): StructureProblem => {
+    return { span: place.span, nodeId: declaration.id, headline, message, jlsRef: "JLS §14.4.1" };
+  };
+  const declarators = declaration.children().filter((c) => c.kind === SyntaxKind.VariableDeclarator);
+  const places = [typeNode, ...declarators, declaration];
+  const bracket = places.flatMap((n) => n.tokens()).find((t) => t.kind === TokenKind.LBracket);
+  if (bracket !== undefined) {
+    return report(bracket, "Neben 'var' dürfen keine eckigen Klammern stehen.", "Schreibe nur 'var x = ...' oder nenne den Typ, zum Beispiel 'int[] x = ...'.");
+  }
+  if (declarators.length > 1) {
+    return report(declarators[1]!, "Mit 'var' kannst du nur eine Variable auf einmal anlegen.", "Lege jede Variable für sich an oder nenne den Typ, zum Beispiel 'int a = 1, b = 2'.");
+  }
+  const list = declarators[0]?.children().find((c) => c.kind === SyntaxKind.ArrayInitializer);
+  if (list === undefined) return null;
+  return report(list, "Bei 'var' muss vor der Liste in geschweiften Klammern der Typ stehen.", "Schreibe zum Beispiel 'int[] x = {1, 2}' oder 'var x = new int[] {1, 2}'.");
 }
 
 /** `keyOf` gives what a `case` stands for as text, `null` if that is not known. */

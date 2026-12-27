@@ -13,6 +13,12 @@ export type PrimitiveName = "int" | "long" | "double" | "boolean" | "char";
  */
 type Choices = readonly JavaType[];
 
+/**
+ * Only in a type argument and in what comes from it: some type that fits here, but nobody knows which.
+ * A `Box<String>` or `Box<Integer>` gives an `Object` and takes nothing but `null` (JLS §4.5.1).
+ */
+type Unknown = true;
+
 export type JavaType =
   | {
       readonly kind: "primitive";
@@ -27,8 +33,11 @@ export type JavaType =
       readonly typeArgs?: readonly JavaType[];
       readonly typeParam?: string;
       readonly choices?: Choices;
+      readonly isUnknown?: Unknown;
+      /** Other interfaces of the value: `c ? dog : cat` can be an `Animal` and a `Pet` at once (JLS §4.9). */
+      readonly alsoIs?: readonly JavaType[];
     }
-  | { readonly kind: "array"; readonly element: JavaType }
+  | { readonly kind: "array"; readonly element: JavaType; readonly choices?: Choices; readonly isUnknown?: Unknown }
   | { readonly kind: "error" };
 
 export const TYPE_INT: JavaType = { kind: "primitive", name: "int" };
@@ -53,13 +62,44 @@ const PRIMITIVE_TYPES: Readonly<Record<PrimitiveName, JavaType>> = {
 
 /** The type without what only matters while its expression is checked. */
 export function settledType(type: JavaType): JavaType {
-  if (choicesOf(type) === undefined) return type;
+  if (type.kind === "array") {
+    const element = settledType(type.element);
+    return element === type.element && choicesOf(type) === undefined && !isUnknown(type) ? type : makeArrayType(element);
+  }
+  if (choicesOf(type) === undefined && !isUnknown(type)) return type;
   if (type.kind === "primitive") return PRIMITIVE_TYPES[type.name];
-  return type.kind === "class" ? makeClassType(type.name, type.typeArgs, type.typeParam) : type;
+  return type.kind === "class" ? withInterfaces(makeClassType(type.name, type.typeArgs, type.typeParam), type.alsoIs) : type;
+}
+
+export function withInterfaces(type: JavaType, alsoIs: readonly JavaType[] = []): JavaType {
+  return type.kind === "class" && alsoIs.length > 0 ? { ...type, alsoIs } : type;
+}
+
+/** The type itself and its other interfaces. */
+export function allTypesOf(type: JavaType): readonly JavaType[] {
+  return type.kind === "class" && type.alsoIs !== undefined ? [type, ...type.alsoIs] : [type];
 }
 
 export function choicesOf(type: JavaType): readonly JavaType[] | undefined {
-  return type.kind === "primitive" || type.kind === "class" ? type.choices : undefined;
+  return type.kind === "primitive" || type.kind === "class" || type.kind === "array" ? type.choices : undefined;
+}
+
+function isUnknown(type: JavaType): boolean {
+  return (type.kind === "class" || type.kind === "array") && type.isUnknown === true;
+}
+
+/** `Box<String> b` does not take a box of which nobody knows what is in it. `Object` may be written as `?`. */
+function wantsKnownArgs(target: JavaType, source: JavaType): boolean {
+  if (target.kind !== "class" || source.kind !== "class" || target.name !== source.name) return false;
+  return target.typeArgs?.some((arg, i) => {
+    const own = source.typeArgs?.[i];
+    return own !== undefined && isUnknown(own) && !isUnknown(arg) && !typesEqual(arg, TYPE_OBJECT);
+  }) ?? false;
+}
+
+/** Whether `type` itself or what is stored in an array of it is unknown. */
+function takesOnlyNull(type: JavaType): boolean {
+  return isUnknown(type) || (type.kind === "array" && takesOnlyNull(type.element));
 }
 
 export function isIntegerType(t: JavaType): boolean {
@@ -170,10 +210,14 @@ export function typeToString(t: JavaType): string {
       return "void";
     case "null":
       return "null";
-    case "class":
-      return t.name;
+    case "class": {
+      const own = t.typeArgs?.some(isUnknown) ? `${t.name}<${t.typeArgs.map(typeToString).join(", ")}>` : t.name;
+      const name = [own, ...(t.alsoIs ?? []).map(typeToString)].join(" & ");
+      if (!isUnknown(t)) return name;
+      return name === "Object" ? "?" : `? extends ${name}`;
+    }
     case "array":
-      return `${typeToString(t.element)}[]`;
+      return `${isUnknown(t) ? "? extends " : ""}${typeToString(t.element)}[]`;
     case "error":
       return "<error>";
   }
@@ -191,6 +235,20 @@ export function typesEqual(a: JavaType, b: JavaType): boolean {
     default:
       return true;
   }
+}
+
+/** Like `typesEqual`, but also compares the type arguments. */
+export function typesIdentical(a: JavaType, b: JavaType): boolean {
+  if (a.kind === "array" && b.kind === "array") return isUnknown(a) === isUnknown(b) && typesIdentical(a.element, b.element);
+  if (a.kind !== "class" || b.kind !== "class") return typesEqual(a, b);
+  const [own, other] = [a, b].map((t) => [...(t.typeArgs ?? []), ...(t.alsoIs ?? [])]) as [JavaType[], JavaType[]];
+  return (
+    a.name === b.name &&
+    a.typeParam === b.typeParam &&
+    isUnknown(a) === isUnknown(b) &&
+    own.length === other.length &&
+    own.every((arg, i) => typesIdentical(arg, other[i]!))
+  );
 }
 
 export type SubtypePredicate = (subClassName: string, superClassName: string) => boolean;
@@ -229,6 +287,9 @@ export function isAssignableStrict(
   }
   const choices = choicesOf(source);
   if (choices !== undefined) return choices.every((choice) => isAssignableStrict(target, choice, isSubtype));
+  if (takesOnlyNull(target)) return source.kind === "null";
+  if (wantsKnownArgs(target, source)) return false;
+  if (allTypesOf(target).some((t) => t !== target && !isAssignableStrict(t, source, isSubtype))) return false;
   if (typesEqual(target, source)) {
     return true;
   }
@@ -244,7 +305,7 @@ export function isAssignableStrict(
     return source.kind === "class" || source.kind === "array";
   }
   if (target.kind === "class" && source.kind === "class") {
-    return isSubtype(source.name, target.name);
+    return allTypesOf(source).some((t) => t.kind === "class" && isSubtype(t.name, target.name));
   }
   if (target.kind === "array" && source.kind === "array") {
     if (target.element.kind === "primitive" || source.element.kind === "primitive") {
@@ -269,6 +330,7 @@ export function isAssignable(
   if (isAssignableStrict(target, source, isSubtype)) {
     return true;
   }
+  if (takesOnlyNull(target)) return false;
   // JLS §5.1.7 / §5.1.8: Boxing (`int` -> `Integer` / `Object`) & unboxing (`Integer` -> `int`/`long`/`double`)
   if (
     source.kind === "primitive" &&

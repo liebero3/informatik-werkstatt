@@ -472,3 +472,56 @@ describe("every kind of syntax runs like Java or is rejected", () => {
     ]);
   });
 });
+
+// Expected values from the launcher of OpenJDK 25 (JLS §12.1.4)
+describe("the start of the program", () => {
+  const print = (text: string): string => `System.out.print(${text});`;
+  const NO_MAIN = "Es gibt keine main-Methode, mit der das Programm beginnen kann.";
+  const NO_OBJECT = "Java kann die main-Methode von 'Main' nicht starten:";
+
+  it.each([
+    ["main(int) next to it", `class Main { static void main(int x) { ${print("x")} } public static void main(String[] a) { ${print('"start"')} } }`, "start"],
+    ["main(String) next to it", `class Main { static void main(String x) { ${print("x")} } public static void main(String[] a) { ${print('"start"')} } }`, "start"],
+    ["main() next to it", `class Main { static void main() { ${print('"none"')} } public static void main(String... a) { ${print("a.length")} } }`, "0"],
+    ["main(String[]) of an object next to a static main()", `class Main { static void main() { ${print('"none"')} } void main(String[] a) { ${print('"object"')} } }`, "object"],
+    ["main(String[]) that gives a value", `class Main { static int main(String[] a) { return 1; } static void main() { ${print('"none"')} } }`, "none"],
+    ["a private main(String[])", `class Main { private static void main(String[] a) { ${print('"private"')} } static void main() { ${print('"none"')} } }`, "none"],
+    [
+      "an inherited main",
+      `class Base { static { ${print('"Base "')} } public static void main(String[] a) { ${print('"start"')} } } class Main extends Base { static { ${print('"Main "')} } static void main() { } }`,
+      "Base Main start",
+    ],
+    [
+      "an inherited main that calls a method of the class",
+      `abstract class Base { void main() { ${print("number()")} } abstract int number(); } class Other extends Base { int number() { return 1; } } class Main extends Base { int k; Main() { k = 7; } int number() { return k; } }`,
+      "7",
+    ],
+    ["a default method", `interface Start { default void main() { ${print('"default"')} } } class Main implements Start { }`, "default"],
+    ["another class if Main has no main", `class Main { static void main(int x) { } } class Other { public static void main(String[] a) { ${print('"other"')} } }`, "other"],
+  ])("finds the right method: %s", (_name, source, stdout) => {
+    const res = compileAndRunJavaWithStdlib(source, { compilationMode: "standard" });
+    expect(res).toMatchObject({ exitStatus: "ok", stdout, diagnostics: [] });
+  });
+
+  it.each([
+    ["only main(int)", `class Main { static void main(int x) { } }`, NO_MAIN],
+    ["only main(String)", `class Main { static void main(String x) { } }`, NO_MAIN],
+    ["only main(Object[])", `class Main { static void main(Object[] x) { } }`, NO_MAIN],
+    ["only main(String[][])", `class Main { static void main(String[][] x) { } }`, NO_MAIN],
+    ["only a private main", `class Main { private static void main(String[] a) { } }`, NO_MAIN],
+    ["no constructor without parameters", `class Main { Main(int x) { } void main() { } }`, NO_OBJECT],
+    ["a private constructor", `class Main { private Main() { } void main() { } }`, NO_OBJECT],
+    ["an abstract class", `abstract class Main { void main() { } }`, NO_OBJECT],
+  ])("starts nothing: %s", (_name, source, message) => {
+    const res = compileAndRunJavaWithStdlib(source, { compilationMode: "standard" });
+    expect(res.exitStatus).toBe("compile_error");
+    expect(res.stderr).toContain(message);
+  });
+
+  it.each(["int... x", "int x, String... a", "String x, String... a", "String[]... a"])("rejects main(%s)", (params) => {
+    const res = compileAndRunJavaWithStdlib(`class Main { static void main(${params}) { } }`, { compilationMode: "standard" });
+    expect(res.diagnostics.map((d) => d.headline)).toEqual([
+      "Die Werkstatt unterstützt Parameter mit beliebig vielen Werten (...) nicht.",
+    ]);
+  });
+});

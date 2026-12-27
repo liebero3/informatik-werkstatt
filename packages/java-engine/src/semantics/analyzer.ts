@@ -86,7 +86,7 @@ import {
   simpleNameOfJavaClass,
 } from "./java-api.js";
 import { ConstantExpressions, type ConstantValue } from "./constant-expressions.js";
-import { calledConstructor, findDeclarationProblems, findFieldsWithoutValue, findSwitchProblems, isOwnName } from "./structure-rules.js";
+import { calledConstructor, findDeclarationProblems, findFieldsWithoutValue, findSwitchProblems, findVarProblem, isOwnName } from "./structure-rules.js";
 import { hasBody, MethodResolver } from "./method-resolution.js";
 import {
   binaryNumericPromotion,
@@ -104,6 +104,7 @@ import {
   isParamsMoreSpecific,
   isReferenceType,
   isStringType,
+  allTypesOf,
   isVoidType,
   makeArrayType,
   makeClassType,
@@ -120,6 +121,8 @@ import {
   TYPE_STRING,
   TYPE_VOID,
   typesEqual,
+  typesIdentical,
+  withInterfaces,
   typeToString,
   unaryNumericPromotion,
   choicesOf,
@@ -2908,7 +2911,7 @@ class SemanticAnalyzer {
         const iterType = iterableNode ? this.checkExpression(iterableNode, scope) : TYPE_ERROR;
         let elemType: JavaType = TYPE_ERROR;
         if (iterType.kind === "array") {
-          elemType = iterType.element;
+          elemType = settledType(iterType.element);
         } else if (!isErrorType(iterType)) {
           this.diagnostics.push(
             diagTypeMismatch(this.currentUri, iterableNode?.span ?? stmt.span, this.currentLineIndex, "Array", typeToString(iterType), iterableNode?.id),
@@ -2917,10 +2920,11 @@ class SemanticAnalyzer {
 
         let declaredType: JavaType = elemType;
         if (typeNode) {
-          if (typeNode.kind === SyntaxKind.TypeReference && this.extractTypeReferenceName(typeNode) === "var") {
-            declaredType = elemType;
+          if (this.isVarType(typeNode)) {
+            declaredType = this.checkVarDeclaration(stmt, typeNode) ? elemType : TYPE_ERROR;
           } else {
             declaredType = this.resolveTypeNode(typeNode, this.currentUri, this.currentLineIndex, true);
+            for (let d = countTrailingArrayBrackets(stmt); d > 0; d--) declaredType = makeArrayType(declaredType);
             if (!isAssignable(declaredType, elemType, (a, b) => this.isSubtype(a, b))) {
               this.diagnostics.push(
                 diagTypeMismatch(this.currentUri, typeNode.span, this.currentLineIndex, typeToString(declaredType), typeToString(elemType), typeNode.id),
@@ -3393,13 +3397,23 @@ class SemanticAnalyzer {
     );
   }
 
+  /** Whether the variables get the type of their values. `typeNode` is `var`, or wrongly `var[]`. */
+  private isVarType(typeNode: SyntaxNode | undefined): boolean {
+    if (typeNode?.kind === SyntaxKind.ArrayType) return this.isVarType(typeNode.children()[0]);
+    return typeNode?.kind === SyntaxKind.TypeReference && this.extractTypeReferenceName(typeNode) === "var";
+  }
+
+  private checkVarDeclaration(declaration: SyntaxNode, typeNode: SyntaxNode): boolean {
+    const problem = findVarProblem(declaration, typeNode);
+    if (problem !== null) this.diagnostics.push(diagNotAllowed(this.currentUri, this.currentLineIndex, problem));
+    return problem === null;
+  }
+
   private checkLocalVarDeclStmt(node: SyntaxNode, scope: LexicalScope): void {
     const isFinal = hasModifier(node, TokenKind.FinalKeyword);
     const typeNode = node.children().find((c) => isTypeNodeKind(c.kind));
-    const isVar =
-      typeNode !== undefined &&
-      typeNode.kind === SyntaxKind.TypeReference &&
-      this.extractTypeReferenceName(typeNode) === "var";
+    const isVar = this.isVarType(typeNode);
+    const isValidVar = isVar && this.checkVarDeclaration(node, typeNode!);
     const baseType = isVar
       ? TYPE_ERROR
       : typeNode
@@ -3424,14 +3438,14 @@ class SemanticAnalyzer {
           );
           varType = TYPE_ERROR;
         } else {
-          const inferred = this.checkExpression(initNode, scope);
+          const inferred = initNode.kind === SyntaxKind.ArrayInitializer ? TYPE_ERROR : this.checkExpression(initNode, scope);
           if (inferred.kind === "null" || inferred.kind === "void") {
             this.diagnostics.push(
               diagTypeMismatch(this.currentUri, initNode.span, this.currentLineIndex, "konkreter Typ für 'var'", typeToString(inferred), initNode.id),
             );
             varType = TYPE_ERROR;
           } else {
-            varType = settledType(inferred);
+            varType = isValidVar ? settledType(inferred) : TYPE_ERROR;
           }
         }
       } else if (initNode !== null) {
@@ -4064,7 +4078,7 @@ class SemanticAnalyzer {
               return TYPE_ERROR;
             }
             this.setResolvedSymbol(node.id, { kind: "method", symbol: resolved, isSuperCall: false });
-            return this.memberType(thisType, resolved.className, resolved.returnType);
+            return settledType(this.memberType(thisType, resolved.className, resolved.returnType));
           }
           return TYPE_ERROR;
         }
@@ -4110,7 +4124,8 @@ class SemanticAnalyzer {
       if (!recvNode || !memberTok) return TYPE_ERROR;
       const methodName = memberTok.text;
 
-      const recvType = this.checkExpression(recvNode, scope);
+      const seenType = this.checkExpression(recvNode, scope);
+      const recvType = allTypesOf(seenType).find((t) => this.collectMethods(t, methodName).length > 0) ?? seenType;
       const recvSym = this.resolvedSymbols.get(makeNodeKey(this.currentUri, recvNode.id));
 
       // `System.out.println(...)` / `System.out.print(...)`
@@ -4316,7 +4331,7 @@ class SemanticAnalyzer {
               return TYPE_ERROR;
             }
             this.setResolvedSymbol(node.id, { kind: "method", symbol: target, isSuperCall });
-            return this.memberType(recvType, resolved.className, resolved.returnType);
+            return settledType(this.memberType(recvType, resolved.className, resolved.returnType));
           }
           return TYPE_ERROR;
         }
@@ -4850,10 +4865,14 @@ class SemanticAnalyzer {
     );
   }
 
-  /** `type` as its superclass or interface `name`, e.g. `Box<String>` for a class that extends it. */
-  private asSuperType(type: JavaType, name: string): JavaType {
-    const params = this.classes.get(name)?.typeParams ?? [];
-    return makeClassType(name, params.map((tp) => this.memberType(type, name, makeClassType(tp.boundName, undefined, tp.name))));
+  /** The type arguments of `type` as its superclass or interface `name`, e.g. `[String]` for `Dog extends Box<String>`. */
+  private typeArgsAs(value: JavaType, name: string): readonly JavaType[] | undefined {
+    const type = allTypesOf(value).find((t) => t.kind === "class" && this.isSubtype(t.name, name));
+    if (type?.kind !== "class") return undefined;
+    if (type.name === name) return type.typeArgs;
+    const cls = this.classes.get(type.name);
+    const subst = new Map(cls?.typeParams.map((tp, i) => [tp.name, type.typeArgs?.[i] ?? makeClassType(tp.boundName)]));
+    return this.methodResolver.typeArgsSeenFrom(type.name, name)?.map((arg) => substituteTypeParams(arg, subst));
   }
 
   private paramTypes(receiver: JavaType, method: MethodSymbol): readonly JavaType[] {
@@ -5428,7 +5447,7 @@ class SemanticAnalyzer {
     }
     // The text is stored in the variable, which can also be an `Object`.
     const isTextJoined = opTok.kind === TokenKind.PlusAssign && isStringType(rhsType);
-    if (isTextJoined && isAssignable(lhsType, rhsType, (a, b) => this.isSubtype(a, b))) return lhsType;
+    if (isTextJoined && isAssignable(settledType(lhsType), rhsType, (a, b) => this.isSubtype(a, b))) return lhsType;
     const isLogical = [TokenKind.AmpAssign, TokenKind.PipeAssign, TokenKind.CaretAssign].some((k) => k === opTok.kind);
     if (isLogical && isBooleanType(lhsType) && isBooleanType(rhsType)) return lhsType;
     const isShift = [TokenKind.LtLtAssign, TokenKind.GtGtAssign, TokenKind.GtGtGtAssign].some((k) => k === opTok.kind);
@@ -5686,7 +5705,8 @@ class SemanticAnalyzer {
     if (!isSwitch && type.kind === "primitive") return type;
     this.branchesOf.set(makeNodeKey(this.currentUri, node.id), results);
     const isInteger = !isSwitch && isIntegerType(type);
-    if ((type.kind !== "primitive" && type.kind !== "class") || typesEqual(type, TYPE_CHAR) || isInteger) return type;
+    const hasChoices = type.kind === "primitive" || type.kind === "class" || type.kind === "array";
+    if (!hasChoices || typesEqual(type, TYPE_CHAR) || isInteger) return type;
     const choices = results.flatMap(({ type: t }) => choicesOf(t) ?? [t]);
     return choices.every((t) => typesEqual(t, type)) ? type : { ...type, choices };
   }
@@ -5712,7 +5732,9 @@ class SemanticAnalyzer {
 
     const hasNull = types.length < typed.length;
     const isNumber = (t: JavaType): boolean => isNumericType(t) || isIntegerType(t);
-    if (!hasNull && types.every((t) => typesEqual(t, first))) return first;
+    // Other classes can still differ in their type arguments.
+    const isSimple = first.kind === "primitive" || isIntegerType(first);
+    if (isSimple && !hasNull && types.every((t) => typesEqual(t, first))) return first;
     if (!hasNull && types.every(isNumber)) {
       const isChar = (t: JavaType): boolean => t.kind === "primitive" && t.name === "char";
       const others = typed.filter((r) => !isChar(r.type));
@@ -5730,10 +5752,48 @@ class SemanticAnalyzer {
         return TYPE_ERROR;
       }
     }
-    const fitsAll = (candidate: JavaType): boolean => wrapped.every((t) => isAssignable(candidate, t, isSub));
-    const [one] = wrapped;
-    const superTypes = one?.kind === "class" ? this.superTypesOf(one.name).map((name) => this.asSuperType(one, name)) : [];
-    return wrapped.find(fitsAll) ?? superTypes.find(fitsAll) ?? TYPE_OBJECT;
+    return this.commonReferenceType(wrapped);
+  }
+
+  /** The one of `types` that all others fit, or else the nearest class or interface they share (JLS §4.10.4). */
+  private commonReferenceType(types: readonly JavaType[], nesting = 0): JavaType {
+    const elements = types.flatMap((t) => (t.kind === "array" && t.element.kind !== "primitive" ? [t.element] : []));
+    if (elements.length === types.length) return makeArrayType(this.commonReferenceType(elements, nesting));
+
+    const isSub = (a: string, b: string): boolean => this.isSubtype(a, b);
+    const fits = (target: JavaType, type: JavaType): boolean => {
+      if (!isAssignableStrict(target, type, isSub)) return false;
+      if (target.kind !== "class") return true;
+      if (target.typeParam !== undefined) return type.kind === "class" && target.typeParam === type.typeParam;
+      const args = this.typeArgsAs(type, target.name);
+      // `Box` and `Box<String>` fit each other, but not in a type argument (JLS §4.5.1, §5.1.9).
+      if (args === undefined) return nesting === 0 || target.typeArgs === undefined;
+      return target.typeArgs?.every((arg, i) => typesIdentical(arg, args[i]!)) ?? true;
+    };
+    const widest = types.find((target) => types.every((t) => fits(target, t)));
+    if (widest !== undefined) return widest;
+
+    const names = allTypesOf(types[0]!).flatMap((t) => (t.kind === "class" ? this.superTypesOf(t.name) : []));
+    const shared = [...new Set(names)].filter((n) => types.every((t) => isAssignableStrict(makeClassType(n), t, isSub)));
+    const nearest = shared.filter((n) => !shared.some((other) => other !== n && this.isSubtype(other, n)));
+    const [common, ...alsoIs] = nearest.map((n) => this.asShared(types, n, nesting));
+    return common === undefined ? TYPE_OBJECT : withInterfaces(common, alsoIs);
+  }
+
+  /** The class or interface `name` for a value that has one of `types`, which all belong to it. */
+  private asShared(types: readonly JavaType[], name: string, nesting: number): JavaType {
+    const argLists = types.map((t) => this.typeArgsAs(t, name));
+    if (argLists.includes(undefined)) return makeClassType(name);
+    return makeClassType(
+      name,
+      this.classes.get(name)?.typeParams.map((tp, i) => {
+        const args = argLists.map((list) => list![i]!);
+        if (args.every((arg) => typesIdentical(arg, args[0]!))) return args[0]!;
+        const common = nesting < 2 ? this.commonReferenceType(args.map(settledType), nesting + 1) : TYPE_OBJECT;
+        const isBoundNearer = common.kind === "class" && tp.boundName !== common.name && this.isSubtype(tp.boundName, common.name);
+        return { ...(isBoundNearer ? makeClassType(tp.boundName) : common), isUnknown: true } as JavaType;
+      }),
+    );
   }
 
   /** Superclasses, nearest first, then the interfaces of all of them. */
