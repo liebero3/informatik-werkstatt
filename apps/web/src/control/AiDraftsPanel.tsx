@@ -208,7 +208,9 @@ function AiDraftsReview({
     if (next === null) {
       return;
     }
-    setEditing(null);
+    if (before !== undefined) {
+      setEditing(null); // Undoing an earlier change leaves a text begun since then alone.
+    }
     setMessage({
       text:
         before !== undefined

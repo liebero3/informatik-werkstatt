@@ -164,8 +164,14 @@ test("Lehrkraft prüft KI-Hinweise, Lernende sehen nur die freigegebenen", async
     await expect(group.getByText("Denk an ein Feld der Länge 0.")).toHaveCount(2);
   };
   await writeText();
+  // Another text begun meanwhile stays.
+  await group.getByRole("button", { name: "Text für Ben B. ändern" }).click();
+  await group.getByRole("textbox", { name: "Hinweis" }).fill("Angefangen");
   await message.getByRole("button", { name: "Rückgängig" }).click();
   await expect(group.getByText("Was passiert bei einem leeren Feld?")).toHaveCount(2);
+  await expect(message).toContainText("Der frühere Text ist wieder da.");
+  await expect(group.getByRole("textbox", { name: "Hinweis" })).toHaveValue("Angefangen", { timeout: 2_000 });
+  await group.getByRole("button", { name: "Abbrechen" }).click();
   await writeText();
 
   // The common text goes to the hints that were ticked when it was begun, and are still drafts.
