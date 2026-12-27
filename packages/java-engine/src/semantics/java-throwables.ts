@@ -105,6 +105,7 @@ const FURTHER_CONSTRUCTORS: Readonly<Record<string, string>> = {
   UncheckedIOException: `
   public UncheckedIOException(String message, IOException cause) { super(message, $required(cause)); }
   public UncheckedIOException(IOException cause) { super($required(cause)); }
+  public IOException getCause() { return (IOException) super.getCause(); }
   private static IOException $required(IOException cause) {
     if (cause == null) { throw new NullPointerException(); }
     return cause;

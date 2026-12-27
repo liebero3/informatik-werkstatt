@@ -3418,6 +3418,67 @@ const EXCEPTION_CASES: typeof LANGUAGE_CASES = [
           try { throw new UncheckedIOException("m", new IOException("c")); }
           catch (UncheckedIOException e) { System.out.println(e + " " + e.getCause()); }
           System.out.println(new UncheckedIOException(new EOFException()));
+          IOException cause = new UncheckedIOException(new EOFException("end")).getCause();
+          Throwable same = ((RuntimeException) new UncheckedIOException(cause)).getCause();
+          System.out.println(cause.getMessage() + (same == cause));
+        }
+      }`,
+  },
+  {
+    name: "exceptions: classes with short names in the text of a ClassCastException",
+    source: `
+      class A { }
+      class B { }
+      public class Main {
+        static void show(String text) {
+          System.out.println(text.substring(0, text.indexOf("(")) + text.contains("java.base") + text.contains("unnamed"));
+        }
+        static void cast(Object o) {
+          try { B b = (B) o; } catch (ClassCastException e) { show(e.getMessage()); }
+        }
+        public static void main(String[] args) {
+          cast(new A()); cast(new A[1]); cast(new A[1][1]); cast(new int[1]); cast(new int[1][1]); cast("text"); cast(new String[1]);
+          try { int[] a = (int[]) (Object) new A(); } catch (ClassCastException e) { show(e.getMessage()); }
+        }
+      }`,
+  },
+  {
+    name: "exceptions: names of nested exception classes",
+    source: `
+      class Outer {
+        static class Lost extends RuntimeException { Lost(String text) { super(text); } }
+        static class Deep { static class Low extends Exception { } }
+      }
+      public class Main {
+        static class Own extends Outer.Lost { Own() { super("own"); } }
+        static void run(int k) throws Outer.Deep.Low {
+          if (k == 0) throw new Outer.Lost("a");
+          if (k == 1) throw new Outer.Deep.Low();
+          throw new Main.Own();
+        }
+        public static void main(String[] args) {
+          for (int k = 0; k < 3; k++) {
+            try { run(k); }
+            catch (Main.Own e) { System.out.println("own " + e.getMessage()); }
+            catch (Outer.Lost | Outer.Deep.Low e) { System.out.println(e.getMessage() + (e instanceof Outer.Lost)); }
+          }
+        }
+      }`,
+  },
+  {
+    name: "exceptions: parentheses around variables and conditions",
+    source: `
+      public class Main {
+        static int f(int k) {
+          while ((true)) { if (k > 2) throw new IllegalStateException("f" + k); k++; }
+        }
+        static int g(int k) { for (; ((true)); ) { if (k > 2) return k; k++; } }
+        static void h() throws CloneNotSupportedException {
+          try { throw new CloneNotSupportedException("h"); } catch (Exception e) { throw (e); }
+        }
+        public static void main(String[] args) {
+          try { f(0); } catch (RuntimeException e) { (e) = new RuntimeException((e).getMessage() + g(0)); System.out.println(e); }
+          try { h(); } catch (CloneNotSupportedException e) { System.out.println(e); }
         }
       }`,
   },
@@ -3887,6 +3948,7 @@ const EXCEPTION_COMPILE_ERROR_CASES: readonly (readonly [string, string, string]
   ["a checked exception in an initial value", "class X { int i = T.a(); }", ""],
   ["a checked exception of an inherited constructor", "class X { X() throws A { } } class Y extends X { }", ""],
   ["a rethrown exception after an assignment", "", "try { T.a(); } catch (A e) { } try { T.a(); } catch (Exception e) { e = new Exception(); throw e; }"],
+  ["a rethrown exception that only an assignment in parentheses sets", "", "try { args = null; } catch (Exception e) { (e) = new Exception(); throw (e); }"],
   ["catch of a checked exception that cannot occur", "", "try { args = null; } catch (A e) { }"],
   ["catch behind a catch of its superclass", "", "try { T.a(); } catch (A e) { } catch (B e) { }"],
   ["multi-catch of related classes", "", "try { T.a(); } catch (A | B e) { }"],
@@ -3911,6 +3973,12 @@ const EXCEPTION_COMPILE_ERROR_CASES: readonly (readonly [string, string, string]
   ["throws too narrow in one constructor", "class X { int i = T.a(); X() throws B { } X(int j) throws A { } }", ""],
   ["a checked exception and a finally that may end", "", "for (;;) { try { T.a(); } finally { if (args == null) break; } }"],
   ["a statement behind throw and continue", "", "for (;;) { if (args == null) throw new R(); else continue; args = null; }"],
+  ["throws at the constructor of a record with all components", "record P(int x) { P(int x) throws A { this.x = x; } }", ""],
+  ["throws of an unchecked exception at that constructor", "record P(int x, String s) { P(int y, String t) throws R { x = y; s = t; } }", ""],
+  ["throws at the method of a record that returns a component", "record P(int x) { public int x() throws R { return x; } }", ""],
+  ["throws at the short constructor of a record", "record P(int x) { P throws A { } }", ""],
+  ["catch of a class that is not in the named one", "", "try { args = null; } catch (T.R e) { }"],
+  ["catch of a library class in the wrong package", "", "try { args = null; } catch (java.util.IllegalStateException e) { }"],
   ["a generic exception class", "class G<E> extends Exception { }", ""],
   ["a static block that always throws", "class X { static { throw new R(); } }", ""],
   ["a catch parameter with a name in use", "", "int e = 1; try { args = null; } catch (R e) { }"],

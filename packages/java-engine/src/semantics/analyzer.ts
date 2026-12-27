@@ -1181,7 +1181,8 @@ function isEndlessLoop(loop: SyntaxNode): boolean {
   } else {
     condition = loop.children()[loop.kind === SyntaxKind.DoWhileStmt ? 1 : 0];
   }
-  return condition?.kind === SyntaxKind.LiteralExpr && condition.tokens()[0]?.kind === TokenKind.TrueKeyword;
+  const value = condition && withoutParentheses(condition);
+  return value?.kind === SyntaxKind.LiteralExpr && value.tokens()[0]?.kind === TokenKind.TrueKeyword;
 }
 
 function isLoopKind(kind: SyntaxKind): boolean {
@@ -1250,6 +1251,8 @@ class SemanticAnalyzer {
       readonly index: number;
     }
   >();
+  /** Class directly around a nested class. */
+  private readonly enclosingClassNames = new Map<string, string>();
   /** Class a nested class is written in, or the class itself. */
   private readonly outermostClassNames = new Map<string, string>();
   private readonly methodResolver = new MethodResolver(this.classes, (sub, sup) => this.isSubtype(sub, sup));
@@ -1394,15 +1397,16 @@ class SemanticAnalyzer {
   // Phase 1: Workspace Declaration Index
   // -------------------------------------------------------------------------
 
-  private collectClassNames(node: SyntaxNode, names: Set<string>, outermost: string | null): void {
+  private collectClassNames(node: SyntaxNode, names: Set<string>, outermost: string | null, enclosing = outermost): void {
     for (const child of node.children()) {
       if (child.kind === SyntaxKind.Block) continue;
       const name = isTypeDeclarationKind(child.kind) ? (findDeclaredTypeName(child)?.text ?? null) : null;
       if (name !== null) {
         names.add(name);
         this.outermostClassNames.set(name, outermost ?? name);
+        if (enclosing !== null) this.enclosingClassNames.set(name, enclosing);
       }
-      this.collectClassNames(child, names, outermost ?? name);
+      this.collectClassNames(child, names, outermost ?? name, name ?? enclosing);
     }
   }
 
@@ -2209,6 +2213,10 @@ class SemanticAnalyzer {
     }
 
     const throwsTypes = this.extractThrows(node, uri, lineIndex);
+    if (throwsTypes.length > 0 && params.length === 0 && cls.recordComponents?.some((c) => c.name === nameTok.text)) {
+      const problem = { kind: "recordThrows", className: cls.name, method: nameTok.text } as const;
+      this.diagnostics.push(diagExceptionProblem(uri, nameTok.span, lineIndex, problem, node.id));
+    }
     const annotations = extractAnnotations(node);
     const isPrivate = hasModifier(node, TokenKind.PrivateKeyword);
     const isAbstract =
@@ -2271,6 +2279,12 @@ class SemanticAnalyzer {
         : [];
     const bodyNode = findDirectChild(node, SyntaxKind.Block);
     const throwsTypes = this.extractThrows(node, uri, lineIndex);
+
+    const components = cls.recordComponents?.map((c) => typeToString(c.type)).join();
+    if (throwsTypes.length > 0 && params.map((p) => typeToString(p.type)).join() === components) {
+      const problem = { kind: "recordThrows", className: cls.name, method: null } as const;
+      this.diagnostics.push(diagExceptionProblem(uri, nameTok.span, lineIndex, problem, node.id));
+    }
 
     const sig = methodSignatureKey(cls.name, params);
     const duplicate = cls.constructors.find((c) => methodSignatureKey(c.className, c.params) === sig);
@@ -2452,10 +2466,20 @@ class SemanticAnalyzer {
         parts.push(tok.text);
       }
     }
+    return this.resolveClassName(parts);
+  }
+
+  /** `Outer.Inner` -> `Inner`, `java.io.IOException` -> `IOException`; unchanged if there is no such class. */
+  private resolveClassName(parts: readonly string[]): string {
     const name = parts.join(".");
-    const simpleName = simpleNameOfJavaClass(name);
-    // The learner's own class of the same name is a different one.
-    return this.ownClassNames.has(simpleName) ? name : simpleName;
+    const simpleName = parts.at(-1) ?? "";
+    if (this.ownClassNames.has(simpleName)) {
+      // The learner's own class of the same name is a different one than `java.lang.Error`.
+      return parts.every((part, i) => i === 0 || this.enclosingClassNames.get(part) === parts[i - 1]) ? simpleName : name;
+    }
+    const throwable = parts.length > 1 ? qualifiedThrowableName(simpleName) : null;
+    if (throwable !== null) return throwable === name ? simpleName : name;
+    return simpleNameOfJavaClass(name);
   }
 
   /** `Box<Punkt>` needs `Punkt` to be what `class Box<T extends Form>` asks for (JLS §4.5). */
@@ -4527,14 +4551,7 @@ class SemanticAnalyzer {
     if (!this.isAssertionsMethod(callee, name!, scope)) return null;
 
     const typeNode = literal!.children()[0]!;
-    const fullName = dottedName(typeNode) ?? "";
-    const [simpleName = "", outer = ""] = fullName.split(".").reverse();
-    const isNested = this.ownClassNames.has(outer);
-    // With an own class of the same name, `java.lang.Error` is a different one.
-    const isLibraryName =
-      !this.ownClassNames.has(simpleName) &&
-      (simpleNameOfJavaClass(fullName) === simpleName || qualifiedThrowableName(simpleName) === fullName);
-    const className = isNested || isLibraryName ? simpleName : fullName;
+    const className = this.resolveClassName(dottedName(typeNode)?.split(".") ?? []);
     if (className === "" || BUILTIN_CLASS_NAMES.has(className)) {
       this.reportException(literal!, { kind: "notThrowable", type: typeNode.text().trim(), place: "catch" });
       return TYPE_ERROR;

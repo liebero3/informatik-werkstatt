@@ -760,6 +760,8 @@ export type ExceptionProblem =
   | { readonly kind: "unreachable" }
   | { readonly kind: "initializerNeverEnds" }
   | { readonly kind: "genericThrowable"; readonly className: string }
+  /** At the constructor that gets all components, or with `method` at the method that returns one. */
+  | { readonly kind: "recordThrows"; readonly className: string; readonly method: string | null }
   | {
       readonly kind: "broaderThrows";
       readonly exception: string;
@@ -861,6 +863,14 @@ function describeExceptionProblem(problem: ExceptionProblem): ProblemText {
         headline: `Die Ausnahmeklasse '${problem.className}' darf keinen Typparameter haben.`,
         message: "Lass die spitzen Klammern hinter dem Klassennamen weg.",
         jlsRef: "JLS §8.1.2",
+      };
+    case "recordThrows":
+      return {
+        code: "J510",
+        category: "CHECKED_EXCEPTION",
+        headline: `${problem.method === null ? "Dieser Konstruktor" : `Die Methode '${problem.method}'`} von '${problem.className}' darf kein 'throws' haben.`,
+        message: `${problem.method === null ? "Er nimmt die Werte des Records entgegen." : "Sie liefert einen Wert des Records."} Lass 'throws' weg und wirf dort nur Ausnahmen, die niemand ankündigen muss, zum Beispiel IllegalArgumentException.`,
+        jlsRef: "JLS §8.10.4",
       };
     case "broaderThrows":
       return {

@@ -7,7 +7,7 @@
  */
 
 import type { FileUri, TextSpan } from "../contracts/index.js";
-import { SyntaxKind, TokenKind, type SyntaxNode } from "../syntax/index.js";
+import { SyntaxKind, TokenKind, withoutParentheses, type SyntaxNode } from "../syntax/index.js";
 import type {
   ClassSymbol,
   ConstructorSymbol,
@@ -60,11 +60,6 @@ interface ThrownException {
 
 function childOf(node: SyntaxNode, kind: SyntaxKind): SyntaxNode | null {
   return node.children().find((c) => c.kind === kind) ?? null;
-}
-
-function withoutParentheses(node: SyntaxNode): SyntaxNode {
-  const inner = node.kind === SyntaxKind.ParenthesizedExpr ? node.children()[0] : undefined;
-  return inner === undefined ? node : withoutParentheses(inner);
 }
 
 /** The types between the parentheses of a `catch`. */
@@ -268,7 +263,7 @@ export class CheckedExceptionRules {
 
   private isAssigned(node: SyntaxNode, variable: LocalVarSymbol): boolean {
     if (node.kind === SyntaxKind.AssignmentExpr) {
-      const target = this.context.symbolOf(this.uri, node.children()[0]!);
+      const target = this.context.symbolOf(this.uri, withoutParentheses(node.children()[0]!));
       if (target?.kind === "local" && target.symbol === variable) return true;
     }
     return node.children().some((c) => this.isAssigned(c, variable));
