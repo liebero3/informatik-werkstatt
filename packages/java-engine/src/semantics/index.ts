@@ -63,6 +63,8 @@ export {
   type SemanticDiagnosticInput,
 } from "./diagnostics.js";
 
+export type { ConstantValue } from "./constant-expressions.js";
+
 export { hasBody, MethodResolver } from "./method-resolution.js";
 
 export {

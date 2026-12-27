@@ -54,6 +54,7 @@ import {
   diagNotAStatement,
   diagNotAVariable,
   diagNotConstant,
+  diagNotEnumConstant,
   diagOverloadAmbiguous,
   diagPrivateMember,
   diagStaticFieldInEnum,
@@ -461,8 +462,10 @@ export interface SemanticModel {
   nodeKey(uri: FileUri, nodeId: number): string;
   /** True if `subClassName` is equal to or inherits from `superClassName`. */
   isSubtype(subClassName: string, superClassName: string): boolean;
-  /** The text a constant like `"a" + 1` stands for, otherwise `null`. Equal constants are one object (JLS §15.29). */
-  constantText(uri: FileUri, node: SyntaxNode): string | null;
+  /** Value of a constant expression like `"a" + 1`, otherwise `null` (JLS §15.29). */
+  constantOf(uri: FileUri, node: SyntaxNode): ConstantValue | null;
+  /** Value of a constant variable like `static final int MAX = 10`, otherwise `null` (JLS §4.12.4). */
+  constantOfField(field: FieldSymbol): ConstantValue | null;
   /** Code of the class `fromClassName` may use the `private` members of `className`. */
   canAccessPrivate(fromClassName: string, className: string): boolean;
 }
@@ -1206,6 +1209,7 @@ class SemanticAnalyzer {
       this.diagnostics.push(this.fallbackDiagnostic);
       hasErrors = true;
     }
+    this.constants.finishChecking();
     const isSubtypeFn = (sub: string, sup: string): boolean => this.isSubtype(sub, sup);
 
     return {
@@ -1218,10 +1222,8 @@ class SemanticAnalyzer {
       compilationMode: this.compilationMode,
       nodeKey: makeNodeKey,
       isSubtype: isSubtypeFn,
-      constantText: (uri, node) => {
-        const constant = this.constants.valueOf(uri, node);
-        return constant?.type === "String" ? constant.value : null;
-      },
+      constantOf: (uri, node) => this.constants.valueOf(uri, node),
+      constantOfField: (field) => this.constants.valueOfField(field),
       canAccessPrivate: (from, className) => this.canAccessPrivate(className, from),
     };
   }
@@ -2375,7 +2377,9 @@ class SemanticAnalyzer {
         name !== "ArithmeticException" &&
         name !== "IllegalArgumentException" &&
         name !== "NullPointerException" &&
-        name !== "ArrayIndexOutOfBoundsException"
+        name !== "ArrayIndexOutOfBoundsException" &&
+        // `System.in` next to an own class `InputStream`
+        name !== "java.io.InputStream"
       ) {
         this.diagnostics.push(
           isJavaClass
@@ -3189,31 +3193,30 @@ class SemanticAnalyzer {
     selectorType: JavaType,
     scope: LexicalScope,
   ): void {
-    // JLS §14.11.1: Enum switch case labels use unqualified enum constant names
-    if (selectorType.kind === "class") {
-      const enumCls = this.classes.get(selectorType.name);
-      if (enumCls?.isEnum && caseExpr.kind === SyntaxKind.IdentifierExpr) {
-        const identTok = findDirectToken(caseExpr, TokenKind.Identifier);
-        if (identTok !== null) {
-          const field = enumCls.fields.get(identTok.text);
-          if (field && field.isStatic && enumCls.enumConstants?.some((c) => c.name === identTok.text)) {
-            this.setResolvedSymbol(caseExpr.id, { kind: "field", symbol: field });
-            this.setNodeType(caseExpr.id, selectorType);
-            return;
-          }
-          this.diagnostics.push(
-            diagUnresolvedSymbol(
-              this.currentUri,
-              identTok.span,
-              this.currentLineIndex,
-              "Enum-Konstante",
-              `${enumCls.name}.${identTok.text}`,
-              caseExpr.id,
-            ),
-          );
-          this.setNodeType(caseExpr.id, TYPE_ERROR);
+    // JLS §14.11.1: the constant of an enum may stand without the name of the enum.
+    const selectorClass = selectorType.kind === "class" ? this.classes.get(selectorType.name) : undefined;
+    const enumCls = selectorClass?.isEnum === true ? selectorClass : null;
+    if (enumCls !== null && caseExpr.kind === SyntaxKind.IdentifierExpr) {
+      const identTok = findDirectToken(caseExpr, TokenKind.Identifier);
+      if (identTok !== null) {
+        const field = enumCls.fields.get(identTok.text);
+        if (field && field.isStatic && enumCls.enumConstants?.some((c) => c.name === identTok.text)) {
+          this.setResolvedSymbol(caseExpr.id, { kind: "field", symbol: field });
+          this.setNodeType(caseExpr.id, selectorType);
           return;
         }
+        this.diagnostics.push(
+          diagUnresolvedSymbol(
+            this.currentUri,
+            identTok.span,
+            this.currentLineIndex,
+            "Enum-Konstante",
+            `${enumCls.name}.${identTok.text}`,
+            caseExpr.id,
+          ),
+        );
+        this.setNodeType(caseExpr.id, TYPE_ERROR);
+        return;
       }
     }
     const caseType = this.checkExpression(caseExpr, scope);
@@ -3230,10 +3233,21 @@ class SemanticAnalyzer {
       );
       return;
     }
-    const isEnumConstant = selectorType.kind === "class" && this.classes.get(selectorType.name)?.isEnum === true;
-    if (!isErrorType(caseType) && !isErrorType(selectorType) && !isEnumConstant && this.constants.valueOf(this.currentUri, caseExpr) === null) {
+    if (isErrorType(caseType) || isErrorType(selectorType)) return;
+    if (enumCls !== null) {
+      if (this.isEnumConstant(caseExpr, enumCls)) return;
+      this.diagnostics.push(diagNotEnumConstant(this.currentUri, caseExpr.span, this.currentLineIndex, enumCls.name, caseExpr.id));
+    } else if (this.constants.valueOf(this.currentUri, caseExpr) === null) {
       this.diagnostics.push(diagNotConstant(this.currentUri, caseExpr.span, this.currentLineIndex, caseExpr.id));
     }
+  }
+
+  /** `node`, which is already checked, names a constant of `enumCls`, only `name` if it is given. */
+  private isEnumConstant(node: SyntaxNode, enumCls: ClassSymbol, name?: string): boolean {
+    const symbol = this.resolvedSymbols.get(makeNodeKey(this.currentUri, withoutParentheses(node).id));
+    if (symbol?.kind !== "field" || symbol.symbol.className !== enumCls.name) return false;
+    const constant = enumCls.enumConstants?.find((c) => c.name === symbol.symbol.name);
+    return constant !== undefined && (name === undefined || constant.name === name);
   }
 
   private checkSwitchRule(
@@ -3575,7 +3589,9 @@ class SemanticAnalyzer {
     while (use.parent?.kind === SyntaxKind.ParenthesizedExpr) use = use.parent;
     const assignment = use.parent?.kind === SyntaxKind.AssignmentExpr ? use.parent : null;
     const isTarget = assignment?.children()[0] === use && assignment.tokens()[0]?.kind === TokenKind.Assign;
-    if (isTarget || node.span.from >= (field.initializerNode ?? field).span.to) return;
+    // `ONE(ONE)`: the arguments belong to the start value.
+    const enumConstant = cls.enumConstants?.find((c) => c.name === field.name);
+    if (isTarget || node.span.from >= (field.initializerNode ?? enumConstant?.argListNode ?? field).span.to) return;
     this.diagnostics.push(diagFieldTooEarly(this.currentUri, node.span, this.currentLineIndex, field.name, node.id));
   }
 
@@ -3755,7 +3771,7 @@ class SemanticAnalyzer {
       }
       if (targetSym.className === "System" && memberName === "in") {
         this.setResolvedSymbol(node.id, { kind: "system_in" });
-        return makeClassType("InputStream");
+        return makeClassType(this.ownClassNames.has("InputStream") ? "java.io.InputStream" : "InputStream");
       }
       if (targetSym.className === "Math") {
         if (memberName === "PI") {
@@ -3837,7 +3853,7 @@ class SemanticAnalyzer {
           );
           return TYPE_ERROR;
         }
-        if (targetSym?.kind === "class_ref") this.checkFieldIsReady(field, node);
+        this.checkFieldIsReady(field, node);
         this.setResolvedSymbol(node.id, { kind: "field", symbol: field });
         return this.memberType(targetType, field.className, field.type);
       }
@@ -5195,7 +5211,8 @@ class SemanticAnalyzer {
         const compatible =
           ((isNumericType(lhs) || isIntegerType(lhs)) && (isNumericType(rhs) || isIntegerType(rhs))) ||
           (isBooleanType(lhs) && isBooleanType(rhs)) ||
-          (isReferenceType(lhs) && isReferenceType(rhs));
+          // Two objects can only be the same if one type can be cast to the other (JLS §15.21.3).
+          (isReferenceType(lhs) && isReferenceType(rhs) && (lhs.kind === "null" || this.canCast(lhs, rhs)));
         if (!compatible) {
           this.diagnostics.push(
             diagTypeMismatch(this.currentUri, node.span, this.currentLineIndex, typeToString(lhs), typeToString(rhs), node.id),
@@ -5235,7 +5252,7 @@ class SemanticAnalyzer {
       opTok.kind === TokenKind.Assign
         ? this.checkExpressionFor(rhsNode, lhsType, scope)
         : this.checkExpression(rhsNode, scope);
-    if (!this.checkMutationAllowed(lhsNode)) return TYPE_ERROR;
+    if (!this.checkMutationAllowed(lhsNode, opTok.kind === TokenKind.Assign)) return TYPE_ERROR;
 
     if (isErrorType(lhsType) || isErrorType(rhsType)) return lhsType;
 
@@ -5265,12 +5282,18 @@ class SemanticAnalyzer {
       }
       return TYPE_STRING;
     }
+    // The text is stored in the variable, which can also be an `Object`.
+    const isTextJoined = opTok.kind === TokenKind.PlusAssign && isStringType(rhsType);
+    if (isTextJoined && isAssignable(lhsType, rhsType, (a, b) => this.isSubtype(a, b))) return lhsType;
     const isLogical = [TokenKind.AmpAssign, TokenKind.PipeAssign, TokenKind.CaretAssign].some((k) => k === opTok.kind);
     if (isLogical && isBooleanType(lhsType) && isBooleanType(rhsType)) return lhsType;
     const isShift = [TokenKind.LtLtAssign, TokenKind.GtGtAssign, TokenKind.GtGtGtAssign].some((k) => k === opTok.kind);
     const fits = (t: JavaType): boolean =>
       isIntegerType(t) || (isLogical || isShift ? isIntegralType(t) : isNumericType(t));
-    if (!fits(lhsType) || !fits(rhsType)) {
+    // `Integer w; w += 1.5;` calculates a `double`, which does not become an `Integer` again (JLS §15.26.2).
+    const isTooLarge = (): boolean =>
+      isIntegerType(lhsType) && !isShift && !typesEqual(binaryNumericPromotion(lhsType, rhsType), TYPE_INT);
+    if (!fits(lhsType) || !fits(rhsType) || isTooLarge()) {
       this.diagnostics.push(
         diagTypeMismatch(
           this.currentUri,
@@ -5286,7 +5309,7 @@ class SemanticAnalyzer {
   }
 
   /** Reports a change of something that is not a variable; then the result is `false`. */
-  private checkMutationAllowed(node: SyntaxNode): boolean {
+  private checkMutationAllowed(node: SyntaxNode, isPlainAssignment = false): boolean {
     const lhsNode = withoutParentheses(node);
     const key = makeNodeKey(this.currentUri, lhsNode.id);
     const sym = this.resolvedSymbols.get(key);
@@ -5297,7 +5320,7 @@ class SemanticAnalyzer {
       }
       return false;
     }
-    // A `final` field gets its value as `x` or `this.x`, never as `other.x` or `A.x` (JLS §16).
+    // A `final` field gets its value once, as `x = 1` or `this.x = 1`, never as `other.x`, `A.x` or `x++` (JLS §16).
     const isOwnName =
       lhsNode.kind === SyntaxKind.IdentifierExpr || withoutParentheses(lhsNode.children()[0]!).kind === SyntaxKind.ThisExpr;
     if (sym?.kind === "local" && sym.symbol.isFinal) {
@@ -5307,7 +5330,8 @@ class SemanticAnalyzer {
     } else if (
       sym?.kind === "field" &&
       sym.symbol.isFinal &&
-      (!isOwnName ||
+      (!isPlainAssignment ||
+        !isOwnName ||
         this.assignableFinals !== (sym.symbol.isStatic ? "static" : "instance") ||
         sym.symbol.className !== this.currentClass?.name ||
         sym.symbol.initializerNode !== null)
@@ -5513,9 +5537,9 @@ class SemanticAnalyzer {
     if (labels.some((label) => label !== null && findDirectToken(label, TokenKind.DefaultKeyword) !== null)) {
       return true;
     }
-    const constants = selectorType.kind === "class" ? this.classes.get(selectorType.name)?.enumConstants : undefined;
-    const named = new Set(labels.flatMap((label) => label?.children().map((c) => c.tokens()[0]?.text) ?? []));
-    return constants !== undefined && constants.every((c) => named.has(c.name));
+    const enumCls = selectorType.kind === "class" ? this.classes.get(selectorType.name) : undefined;
+    const cases = labels.flatMap((label) => label?.children() ?? []);
+    return enumCls?.enumConstants?.every(({ name }) => cases.some((c) => this.isEnumConstant(c, enumCls, name))) ?? false;
   }
 
   /** Type of a `switch` or `?:` that gives one of these values (JLS §15.25, §15.28.1). `canBeChar`: `65` may mean 'A'. */

@@ -69,6 +69,21 @@ const POSITIONS: Readonly<Record<string, readonly string[]>> = {
   ],
 };
 
+/** Every compound assignment to a variable of every type; an operand of each type is enough here. */
+const COMPOUND_ASSIGNMENT = "a compound assignment";
+const OPERANDS = ["5", "5L", "2.5", "'c'", "true", '"text"', "w", "ob", "null", "o", "color", "nothing()"];
+const COMPOUND_POSITIONS = ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", ">>>"].flatMap((operator) => [
+  ...["x", "l", "d", "c", "b", "s", "w", "ob", "color", "a[1]", "this.f", "o.v", "Item.T", "box.v"].map(
+    (variable) => `${variable} ${operator}= @; return STATE;`,
+  ),
+  ...["Integer", "long", "double", "char", "String", "Object"].map(
+    (type) => `${type}[] q = {${type === "String" ? '"q"' : type === "char" ? "'q'" : "9"}}; q[0] ${operator}= @; return show(q[0]);`,
+  ),
+  `return show(x ${operator}= @);`,
+  `return show(w ${operator}= @);`,
+]);
+const ALL_POSITIONS: typeof POSITIONS = { ...POSITIONS, [COMPOUND_ASSIGNMENT]: COMPOUND_POSITIONS };
+
 const VARIABLES = `int x = 1; long l = 7L; double d = 2.5; char c = 'c'; boolean b = true; String s = "text";
 int[] a = {1, 2, 0}; int[][] aa = {{1}, {2}}; Item o = new Item(); Object ob = "obj"; Integer w = 9;
 Box<String> box = new Box<>("inside"); Color color = Color.RED; final int FIXED = 65; Object five = 5;`.replaceAll("\n", " ");
@@ -106,8 +121,10 @@ interface Combination {
   readonly expression: string;
 }
 
-const combinationsAt = (position: string): readonly Combination[] =>
-  EXPRESSIONS.flatMap((e) => [e, `(${e})`]).map((expression) => ({ position, expression }));
+const expressionsFor = (kind: string): readonly string[] => (kind === COMPOUND_ASSIGNMENT ? OPERANDS : EXPRESSIONS);
+
+const combinationsAt = (position: string, expressions: readonly string[]): readonly Combination[] =>
+  expressions.flatMap((e) => (expressions === OPERANDS ? [e] : [e, `(${e})`])).map((expression) => ({ position, expression }));
 
 /** A class per combination, together with the combination each line belongs to. */
 function programOf(combinations: readonly Combination[]): { source: string; combinationAt: Map<number, Combination> } {
@@ -208,15 +225,17 @@ describe("every expression in every position runs like in Java or is reported", 
     if (IS_UPDATE) writeFileSync(EXPECTED_FILE, `${JSON.stringify(expected, null, 1)}\n`);
   });
 
-  for (const [kind, positions] of Object.entries(POSITIONS)) {
+  for (const [kind, positions] of Object.entries(ALL_POSITIONS)) {
+    const expressions = expressionsFor(kind);
     it(kind, async () => {
       if (IS_UPDATE) {
         for (const position of positions) {
-          const results = await runWhatCompiles(combinationsAt(position), runInJava);
+          const results = await runWhatCompiles(combinationsAt(position, expressions), runInJava);
           const outputOf = new Map([...results].map(([c, output]) => [c.expression, output]));
           expected[position] = Object.fromEntries(
-            EXPRESSIONS.flatMap((e) => {
-              const [plain, inParentheses] = [outputOf.get(e), outputOf.get(`(${e})`)];
+            expressions.flatMap((e) => {
+              const plain = outputOf.get(e);
+              const inParentheses = expressions === OPERANDS ? plain : outputOf.get(`(${e})`);
               return [
                 ...(plain !== undefined ? [[e, plain]] : []),
                 ...(plain !== inParentheses ? [[`(${e})`, inParentheses ?? null]] : []),
@@ -225,7 +244,7 @@ describe("every expression in every position runs like in Java or is reported", 
           );
         }
       }
-      const all = positions.flatMap(combinationsAt);
+      const all = positions.flatMap((position) => combinationsAt(position, expressions));
       if (oracle !== null && !IS_UPDATE) {
         // Checks the file itself, but not again what Java refuses to compile.
         const valid = all.filter((c) => expectedOutput(c) !== null);

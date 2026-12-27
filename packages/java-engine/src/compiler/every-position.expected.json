@@ -2918,5 +2918,1094 @@
   "switch (x) { case 1 -> 'a'; default -> 65; }": "Object a",
   "switch (x) { case 1 -> \"one\"; default -> s; }": "Object one",
   "switch (x) { case 1 -> w; default -> 3; }": "Integer 9"
+ },
+ "x += @; return STATE;": {
+  "5": "6 72.5ctruetext1226obj93248",
+  "5L": "6 72.5ctruetext1226obj93248",
+  "2.5": "3 72.5ctruetext1226obj93248",
+  "'c'": "100 72.5ctruetext1226obj93248",
+  "w": "10 72.5ctruetext1226obj93248"
+ },
+ "l += @; return STATE;": {
+  "5": "1 122.5ctruetext1226obj93248",
+  "5L": "1 122.5ctruetext1226obj93248",
+  "2.5": "1 92.5ctruetext1226obj93248",
+  "'c'": "1 1062.5ctruetext1226obj93248",
+  "w": "1 162.5ctruetext1226obj93248"
+ },
+ "d += @; return STATE;": {
+  "5": "1 77.5ctruetext1226obj93248",
+  "5L": "1 77.5ctruetext1226obj93248",
+  "2.5": "1 75.0ctruetext1226obj93248",
+  "'c'": "1 7101.5ctruetext1226obj93248",
+  "w": "1 711.5ctruetext1226obj93248"
+ },
+ "c += @; return STATE;": {
+  "5": "1 72.5htruetext1226obj93248",
+  "5L": "1 72.5htruetext1226obj93248",
+  "2.5": "1 72.5etruetext1226obj93248",
+  "'c'": "1 72.5Ætruetext1226obj93248",
+  "w": "1 72.5ltruetext1226obj93248"
+ },
+ "b += @; return STATE;": {},
+ "s += @; return STATE;": {
+  "5": "1 72.5ctruetext51226obj93248",
+  "5L": "1 72.5ctruetext51226obj93248",
+  "2.5": "1 72.5ctruetext2.51226obj93248",
+  "'c'": "1 72.5ctruetextc1226obj93248",
+  "true": "1 72.5ctruetexttrue1226obj93248",
+  "\"text\"": "1 72.5ctruetexttext1226obj93248",
+  "w": "1 72.5ctruetext91226obj93248",
+  "ob": "1 72.5ctruetextobj1226obj93248",
+  "null": "1 72.5ctruetextnull1226obj93248",
+  "o": "1 72.5ctruetextitem61226obj93248",
+  "color": "1 72.5ctruetextRED1226obj93248"
+ },
+ "w += @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj143248",
+  "'c'": "1 72.5ctruetext1226obj1083248",
+  "w": "1 72.5ctruetext1226obj183248"
+ },
+ "ob += @; return STATE;": {
+  "\"text\"": "1 72.5ctruetext1226objtext93248"
+ },
+ "color += @; return STATE;": {},
+ "a[1] += @; return STATE;": {
+  "5": "1 72.5ctruetext1726obj93248",
+  "5L": "1 72.5ctruetext1726obj93248",
+  "2.5": "1 72.5ctruetext1426obj93248",
+  "'c'": "1 72.5ctruetext110126obj93248",
+  "w": "1 72.5ctruetext11126obj93248"
+ },
+ "this.f += @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj98248",
+  "5L": "1 72.5ctruetext1226obj98248",
+  "2.5": "1 72.5ctruetext1226obj95248",
+  "'c'": "1 72.5ctruetext1226obj9102248",
+  "w": "1 72.5ctruetext1226obj912248"
+ },
+ "o.v += @; return STATE;": {
+  "5": "1 72.5ctruetext12211obj93248",
+  "5L": "1 72.5ctruetext12211obj93248",
+  "2.5": "1 72.5ctruetext1228obj93248",
+  "'c'": "1 72.5ctruetext122105obj93248",
+  "w": "1 72.5ctruetext12215obj93248"
+ },
+ "Item.T += @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj932413",
+  "5L": "1 72.5ctruetext1226obj932413",
+  "2.5": "1 72.5ctruetext1226obj932410",
+  "'c'": "1 72.5ctruetext1226obj9324107",
+  "w": "1 72.5ctruetext1226obj932417"
+ },
+ "box.v += @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj93248",
+  "5L": "1 72.5ctruetext1226obj93248",
+  "2.5": "1 72.5ctruetext1226obj93248",
+  "'c'": "1 72.5ctruetext1226obj93248",
+  "true": "1 72.5ctruetext1226obj93248",
+  "\"text\"": "1 72.5ctruetext1226obj93248",
+  "w": "1 72.5ctruetext1226obj93248",
+  "ob": "1 72.5ctruetext1226obj93248",
+  "null": "1 72.5ctruetext1226obj93248",
+  "o": "1 72.5ctruetext1226obj93248",
+  "color": "1 72.5ctruetext1226obj93248"
+ },
+ "Integer[] q = {9}; q[0] += @; return show(q[0]);": {
+  "5": "Integer 14",
+  "'c'": "Integer 108",
+  "w": "Integer 18"
+ },
+ "long[] q = {9}; q[0] += @; return show(q[0]);": {
+  "5": "long 14",
+  "5L": "long 14",
+  "2.5": "long 11",
+  "'c'": "long 108",
+  "w": "long 18"
+ },
+ "double[] q = {9}; q[0] += @; return show(q[0]);": {
+  "5": "double 14.0",
+  "5L": "double 14.0",
+  "2.5": "double 11.5",
+  "'c'": "double 108.0",
+  "w": "double 18.0"
+ },
+ "char[] q = {'q'}; q[0] += @; return show(q[0]);": {
+  "5": "char v",
+  "5L": "char v",
+  "2.5": "char s",
+  "'c'": "char Ô",
+  "w": "char z"
+ },
+ "String[] q = {\"q\"}; q[0] += @; return show(q[0]);": {
+  "5": "Object q5",
+  "5L": "Object q5",
+  "2.5": "Object q2.5",
+  "'c'": "Object qc",
+  "true": "Object qtrue",
+  "\"text\"": "Object qtext",
+  "w": "Object q9",
+  "ob": "Object qobj",
+  "null": "Object qnull",
+  "o": "Object qitem6",
+  "color": "Object qRED"
+ },
+ "Object[] q = {9}; q[0] += @; return show(q[0]);": {
+  "\"text\"": "Object 9text"
+ },
+ "return show(x += @);": {
+  "5": "int 6",
+  "5L": "int 6",
+  "2.5": "int 3",
+  "'c'": "int 100",
+  "w": "int 10"
+ },
+ "return show(w += @);": {
+  "5": "Integer 14",
+  "'c'": "Integer 108",
+  "w": "Integer 18"
+ },
+ "x -= @; return STATE;": {
+  "5": "-4 72.5ctruetext1226obj93248",
+  "5L": "-4 72.5ctruetext1226obj93248",
+  "2.5": "-1 72.5ctruetext1226obj93248",
+  "'c'": "-98 72.5ctruetext1226obj93248",
+  "w": "-8 72.5ctruetext1226obj93248"
+ },
+ "l -= @; return STATE;": {
+  "5": "1 22.5ctruetext1226obj93248",
+  "5L": "1 22.5ctruetext1226obj93248",
+  "2.5": "1 42.5ctruetext1226obj93248",
+  "'c'": "1 -922.5ctruetext1226obj93248",
+  "w": "1 -22.5ctruetext1226obj93248"
+ },
+ "d -= @; return STATE;": {
+  "5": "1 7-2.5ctruetext1226obj93248",
+  "5L": "1 7-2.5ctruetext1226obj93248",
+  "2.5": "1 70.0ctruetext1226obj93248",
+  "'c'": "1 7-96.5ctruetext1226obj93248",
+  "w": "1 7-6.5ctruetext1226obj93248"
+ },
+ "c -= @; return STATE;": {
+  "5": "1 72.5^truetext1226obj93248",
+  "5L": "1 72.5^truetext1226obj93248",
+  "2.5": "1 72.5`truetext1226obj93248",
+  "'c'": "1 72.5\u0000truetext1226obj93248",
+  "w": "1 72.5Ztruetext1226obj93248"
+ },
+ "b -= @; return STATE;": {},
+ "s -= @; return STATE;": {},
+ "w -= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj43248",
+  "'c'": "1 72.5ctruetext1226obj-903248",
+  "w": "1 72.5ctruetext1226obj03248"
+ },
+ "ob -= @; return STATE;": {},
+ "color -= @; return STATE;": {},
+ "a[1] -= @; return STATE;": {
+  "5": "1 72.5ctruetext1-326obj93248",
+  "5L": "1 72.5ctruetext1-326obj93248",
+  "2.5": "1 72.5ctruetext1026obj93248",
+  "'c'": "1 72.5ctruetext1-9726obj93248",
+  "w": "1 72.5ctruetext1-726obj93248"
+ },
+ "this.f -= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj9-2248",
+  "5L": "1 72.5ctruetext1226obj9-2248",
+  "2.5": "1 72.5ctruetext1226obj90248",
+  "'c'": "1 72.5ctruetext1226obj9-96248",
+  "w": "1 72.5ctruetext1226obj9-6248"
+ },
+ "o.v -= @; return STATE;": {
+  "5": "1 72.5ctruetext1221obj93248",
+  "5L": "1 72.5ctruetext1221obj93248",
+  "2.5": "1 72.5ctruetext1223obj93248",
+  "'c'": "1 72.5ctruetext122-93obj93248",
+  "w": "1 72.5ctruetext122-3obj93248"
+ },
+ "Item.T -= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj93243",
+  "5L": "1 72.5ctruetext1226obj93243",
+  "2.5": "1 72.5ctruetext1226obj93245",
+  "'c'": "1 72.5ctruetext1226obj9324-91",
+  "w": "1 72.5ctruetext1226obj9324-1"
+ },
+ "box.v -= @; return STATE;": {},
+ "Integer[] q = {9}; q[0] -= @; return show(q[0]);": {
+  "5": "Integer 4",
+  "'c'": "Integer -90",
+  "w": "Integer 0"
+ },
+ "long[] q = {9}; q[0] -= @; return show(q[0]);": {
+  "5": "long 4",
+  "5L": "long 4",
+  "2.5": "long 6",
+  "'c'": "long -90",
+  "w": "long 0"
+ },
+ "double[] q = {9}; q[0] -= @; return show(q[0]);": {
+  "5": "double 4.0",
+  "5L": "double 4.0",
+  "2.5": "double 6.5",
+  "'c'": "double -90.0",
+  "w": "double 0.0"
+ },
+ "char[] q = {'q'}; q[0] -= @; return show(q[0]);": {
+  "5": "char l",
+  "5L": "char l",
+  "2.5": "char n",
+  "'c'": "char \u000e",
+  "w": "char h"
+ },
+ "String[] q = {\"q\"}; q[0] -= @; return show(q[0]);": {},
+ "Object[] q = {9}; q[0] -= @; return show(q[0]);": {},
+ "return show(x -= @);": {
+  "5": "int -4",
+  "5L": "int -4",
+  "2.5": "int -1",
+  "'c'": "int -98",
+  "w": "int -8"
+ },
+ "return show(w -= @);": {
+  "5": "Integer 4",
+  "'c'": "Integer -90",
+  "w": "Integer 0"
+ },
+ "x *= @; return STATE;": {
+  "5": "5 72.5ctruetext1226obj93248",
+  "5L": "5 72.5ctruetext1226obj93248",
+  "2.5": "2 72.5ctruetext1226obj93248",
+  "'c'": "99 72.5ctruetext1226obj93248",
+  "w": "9 72.5ctruetext1226obj93248"
+ },
+ "l *= @; return STATE;": {
+  "5": "1 352.5ctruetext1226obj93248",
+  "5L": "1 352.5ctruetext1226obj93248",
+  "2.5": "1 172.5ctruetext1226obj93248",
+  "'c'": "1 6932.5ctruetext1226obj93248",
+  "w": "1 632.5ctruetext1226obj93248"
+ },
+ "d *= @; return STATE;": {
+  "5": "1 712.5ctruetext1226obj93248",
+  "5L": "1 712.5ctruetext1226obj93248",
+  "2.5": "1 76.25ctruetext1226obj93248",
+  "'c'": "1 7247.5ctruetext1226obj93248",
+  "w": "1 722.5ctruetext1226obj93248"
+ },
+ "c *= @; return STATE;": {
+  "5": "1 72.5ǯtruetext1226obj93248",
+  "5L": "1 72.5ǯtruetext1226obj93248",
+  "2.5": "1 72.5÷truetext1226obj93248",
+  "'c'": "1 72.5♉truetext1226obj93248",
+  "w": "1 72.5ͻtruetext1226obj93248"
+ },
+ "b *= @; return STATE;": {},
+ "s *= @; return STATE;": {},
+ "w *= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj453248",
+  "'c'": "1 72.5ctruetext1226obj8913248",
+  "w": "1 72.5ctruetext1226obj813248"
+ },
+ "ob *= @; return STATE;": {},
+ "color *= @; return STATE;": {},
+ "a[1] *= @; return STATE;": {
+  "5": "1 72.5ctruetext11026obj93248",
+  "5L": "1 72.5ctruetext11026obj93248",
+  "2.5": "1 72.5ctruetext1526obj93248",
+  "'c'": "1 72.5ctruetext119826obj93248",
+  "w": "1 72.5ctruetext11826obj93248"
+ },
+ "this.f *= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj915248",
+  "5L": "1 72.5ctruetext1226obj915248",
+  "2.5": "1 72.5ctruetext1226obj97248",
+  "'c'": "1 72.5ctruetext1226obj9297248",
+  "w": "1 72.5ctruetext1226obj927248"
+ },
+ "o.v *= @; return STATE;": {
+  "5": "1 72.5ctruetext12230obj93248",
+  "5L": "1 72.5ctruetext12230obj93248",
+  "2.5": "1 72.5ctruetext12215obj93248",
+  "'c'": "1 72.5ctruetext122594obj93248",
+  "w": "1 72.5ctruetext12254obj93248"
+ },
+ "Item.T *= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj932440",
+  "5L": "1 72.5ctruetext1226obj932440",
+  "2.5": "1 72.5ctruetext1226obj932420",
+  "'c'": "1 72.5ctruetext1226obj9324792",
+  "w": "1 72.5ctruetext1226obj932472"
+ },
+ "box.v *= @; return STATE;": {},
+ "Integer[] q = {9}; q[0] *= @; return show(q[0]);": {
+  "5": "Integer 45",
+  "'c'": "Integer 891",
+  "w": "Integer 81"
+ },
+ "long[] q = {9}; q[0] *= @; return show(q[0]);": {
+  "5": "long 45",
+  "5L": "long 45",
+  "2.5": "long 22",
+  "'c'": "long 891",
+  "w": "long 81"
+ },
+ "double[] q = {9}; q[0] *= @; return show(q[0]);": {
+  "5": "double 45.0",
+  "5L": "double 45.0",
+  "2.5": "double 22.5",
+  "'c'": "double 891.0",
+  "w": "double 81.0"
+ },
+ "char[] q = {'q'}; q[0] *= @; return show(q[0]);": {
+  "5": "char ȵ",
+  "5L": "char ȵ",
+  "2.5": "char Ě",
+  "'c'": "char ⮳",
+  "w": "char Ϲ"
+ },
+ "String[] q = {\"q\"}; q[0] *= @; return show(q[0]);": {},
+ "Object[] q = {9}; q[0] *= @; return show(q[0]);": {},
+ "return show(x *= @);": {
+  "5": "int 5",
+  "5L": "int 5",
+  "2.5": "int 2",
+  "'c'": "int 99",
+  "w": "int 9"
+ },
+ "return show(w *= @);": {
+  "5": "Integer 45",
+  "'c'": "Integer 891",
+  "w": "Integer 81"
+ },
+ "x /= @; return STATE;": {
+  "5": "0 72.5ctruetext1226obj93248",
+  "5L": "0 72.5ctruetext1226obj93248",
+  "2.5": "0 72.5ctruetext1226obj93248",
+  "'c'": "0 72.5ctruetext1226obj93248",
+  "w": "0 72.5ctruetext1226obj93248"
+ },
+ "l /= @; return STATE;": {
+  "5": "1 12.5ctruetext1226obj93248",
+  "5L": "1 12.5ctruetext1226obj93248",
+  "2.5": "1 22.5ctruetext1226obj93248",
+  "'c'": "1 02.5ctruetext1226obj93248",
+  "w": "1 02.5ctruetext1226obj93248"
+ },
+ "d /= @; return STATE;": {
+  "5": "1 70.5ctruetext1226obj93248",
+  "5L": "1 70.5ctruetext1226obj93248",
+  "2.5": "1 71.0ctruetext1226obj93248",
+  "'c'": "1 70.025252525252525252ctruetext1226obj93248",
+  "w": "1 70.2777777777777778ctruetext1226obj93248"
+ },
+ "c /= @; return STATE;": {
+  "5": "1 72.5\u0013truetext1226obj93248",
+  "5L": "1 72.5\u0013truetext1226obj93248",
+  "2.5": "1 72.5'truetext1226obj93248",
+  "'c'": "1 72.5\u0001truetext1226obj93248",
+  "w": "1 72.5\u000btruetext1226obj93248"
+ },
+ "b /= @; return STATE;": {},
+ "s /= @; return STATE;": {},
+ "w /= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj13248",
+  "'c'": "1 72.5ctruetext1226obj03248",
+  "w": "1 72.5ctruetext1226obj13248"
+ },
+ "ob /= @; return STATE;": {},
+ "color /= @; return STATE;": {},
+ "a[1] /= @; return STATE;": {
+  "5": "1 72.5ctruetext1026obj93248",
+  "5L": "1 72.5ctruetext1026obj93248",
+  "2.5": "1 72.5ctruetext1026obj93248",
+  "'c'": "1 72.5ctruetext1026obj93248",
+  "w": "1 72.5ctruetext1026obj93248"
+ },
+ "this.f /= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj90248",
+  "5L": "1 72.5ctruetext1226obj90248",
+  "2.5": "1 72.5ctruetext1226obj91248",
+  "'c'": "1 72.5ctruetext1226obj90248",
+  "w": "1 72.5ctruetext1226obj90248"
+ },
+ "o.v /= @; return STATE;": {
+  "5": "1 72.5ctruetext1221obj93248",
+  "5L": "1 72.5ctruetext1221obj93248",
+  "2.5": "1 72.5ctruetext1222obj93248",
+  "'c'": "1 72.5ctruetext1220obj93248",
+  "w": "1 72.5ctruetext1220obj93248"
+ },
+ "Item.T /= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj93241",
+  "5L": "1 72.5ctruetext1226obj93241",
+  "2.5": "1 72.5ctruetext1226obj93243",
+  "'c'": "1 72.5ctruetext1226obj93240",
+  "w": "1 72.5ctruetext1226obj93240"
+ },
+ "box.v /= @; return STATE;": {},
+ "Integer[] q = {9}; q[0] /= @; return show(q[0]);": {
+  "5": "Integer 1",
+  "'c'": "Integer 0",
+  "w": "Integer 1"
+ },
+ "long[] q = {9}; q[0] /= @; return show(q[0]);": {
+  "5": "long 1",
+  "5L": "long 1",
+  "2.5": "long 3",
+  "'c'": "long 0",
+  "w": "long 1"
+ },
+ "double[] q = {9}; q[0] /= @; return show(q[0]);": {
+  "5": "double 1.8",
+  "5L": "double 1.8",
+  "2.5": "double 3.6",
+  "'c'": "double 0.09090909090909091",
+  "w": "double 1.0"
+ },
+ "char[] q = {'q'}; q[0] /= @; return show(q[0]);": {
+  "5": "char \u0016",
+  "5L": "char \u0016",
+  "2.5": "char -",
+  "'c'": "char \u0001",
+  "w": "char \f"
+ },
+ "String[] q = {\"q\"}; q[0] /= @; return show(q[0]);": {},
+ "Object[] q = {9}; q[0] /= @; return show(q[0]);": {},
+ "return show(x /= @);": {
+  "5": "int 0",
+  "5L": "int 0",
+  "2.5": "int 0",
+  "'c'": "int 0",
+  "w": "int 0"
+ },
+ "return show(w /= @);": {
+  "5": "Integer 1",
+  "'c'": "Integer 0",
+  "w": "Integer 1"
+ },
+ "x %= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj93248",
+  "5L": "1 72.5ctruetext1226obj93248",
+  "2.5": "1 72.5ctruetext1226obj93248",
+  "'c'": "1 72.5ctruetext1226obj93248",
+  "w": "1 72.5ctruetext1226obj93248"
+ },
+ "l %= @; return STATE;": {
+  "5": "1 22.5ctruetext1226obj93248",
+  "5L": "1 22.5ctruetext1226obj93248",
+  "2.5": "1 22.5ctruetext1226obj93248",
+  "'c'": "1 72.5ctruetext1226obj93248",
+  "w": "1 72.5ctruetext1226obj93248"
+ },
+ "d %= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj93248",
+  "5L": "1 72.5ctruetext1226obj93248",
+  "2.5": "1 70.0ctruetext1226obj93248",
+  "'c'": "1 72.5ctruetext1226obj93248",
+  "w": "1 72.5ctruetext1226obj93248"
+ },
+ "c %= @; return STATE;": {
+  "5": "1 72.5\u0004truetext1226obj93248",
+  "5L": "1 72.5\u0004truetext1226obj93248",
+  "2.5": "1 72.5\u0001truetext1226obj93248",
+  "'c'": "1 72.5\u0000truetext1226obj93248",
+  "w": "1 72.5\u0000truetext1226obj93248"
+ },
+ "b %= @; return STATE;": {},
+ "s %= @; return STATE;": {},
+ "w %= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj43248",
+  "'c'": "1 72.5ctruetext1226obj93248",
+  "w": "1 72.5ctruetext1226obj03248"
+ },
+ "ob %= @; return STATE;": {},
+ "color %= @; return STATE;": {},
+ "a[1] %= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj93248",
+  "5L": "1 72.5ctruetext1226obj93248",
+  "2.5": "1 72.5ctruetext1226obj93248",
+  "'c'": "1 72.5ctruetext1226obj93248",
+  "w": "1 72.5ctruetext1226obj93248"
+ },
+ "this.f %= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj93248",
+  "5L": "1 72.5ctruetext1226obj93248",
+  "2.5": "1 72.5ctruetext1226obj90248",
+  "'c'": "1 72.5ctruetext1226obj93248",
+  "w": "1 72.5ctruetext1226obj93248"
+ },
+ "o.v %= @; return STATE;": {
+  "5": "1 72.5ctruetext1221obj93248",
+  "5L": "1 72.5ctruetext1221obj93248",
+  "2.5": "1 72.5ctruetext1221obj93248",
+  "'c'": "1 72.5ctruetext1226obj93248",
+  "w": "1 72.5ctruetext1226obj93248"
+ },
+ "Item.T %= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj93243",
+  "5L": "1 72.5ctruetext1226obj93243",
+  "2.5": "1 72.5ctruetext1226obj93240",
+  "'c'": "1 72.5ctruetext1226obj93248",
+  "w": "1 72.5ctruetext1226obj93248"
+ },
+ "box.v %= @; return STATE;": {},
+ "Integer[] q = {9}; q[0] %= @; return show(q[0]);": {
+  "5": "Integer 4",
+  "'c'": "Integer 9",
+  "w": "Integer 0"
+ },
+ "long[] q = {9}; q[0] %= @; return show(q[0]);": {
+  "5": "long 4",
+  "5L": "long 4",
+  "2.5": "long 1",
+  "'c'": "long 9",
+  "w": "long 0"
+ },
+ "double[] q = {9}; q[0] %= @; return show(q[0]);": {
+  "5": "double 4.0",
+  "5L": "double 4.0",
+  "2.5": "double 1.5",
+  "'c'": "double 9.0",
+  "w": "double 0.0"
+ },
+ "char[] q = {'q'}; q[0] %= @; return show(q[0]);": {
+  "5": "char \u0003",
+  "5L": "char \u0003",
+  "2.5": "char \u0000",
+  "'c'": "char \u000e",
+  "w": "char \u0005"
+ },
+ "String[] q = {\"q\"}; q[0] %= @; return show(q[0]);": {},
+ "Object[] q = {9}; q[0] %= @; return show(q[0]);": {},
+ "return show(x %= @);": {
+  "5": "int 1",
+  "5L": "int 1",
+  "2.5": "int 1",
+  "'c'": "int 1",
+  "w": "int 1"
+ },
+ "return show(w %= @);": {
+  "5": "Integer 4",
+  "'c'": "Integer 9",
+  "w": "Integer 0"
+ },
+ "x &= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj93248",
+  "5L": "1 72.5ctruetext1226obj93248",
+  "'c'": "1 72.5ctruetext1226obj93248",
+  "w": "1 72.5ctruetext1226obj93248"
+ },
+ "l &= @; return STATE;": {
+  "5": "1 52.5ctruetext1226obj93248",
+  "5L": "1 52.5ctruetext1226obj93248",
+  "'c'": "1 32.5ctruetext1226obj93248",
+  "w": "1 12.5ctruetext1226obj93248"
+ },
+ "d &= @; return STATE;": {},
+ "c &= @; return STATE;": {
+  "5": "1 72.5\u0001truetext1226obj93248",
+  "5L": "1 72.5\u0001truetext1226obj93248",
+  "'c'": "1 72.5ctruetext1226obj93248",
+  "w": "1 72.5\u0001truetext1226obj93248"
+ },
+ "b &= @; return STATE;": {
+  "true": "1 72.5ctruetext1226obj93248"
+ },
+ "s &= @; return STATE;": {},
+ "w &= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj13248",
+  "'c'": "1 72.5ctruetext1226obj13248",
+  "w": "1 72.5ctruetext1226obj93248"
+ },
+ "ob &= @; return STATE;": {},
+ "color &= @; return STATE;": {},
+ "a[1] &= @; return STATE;": {
+  "5": "1 72.5ctruetext1026obj93248",
+  "5L": "1 72.5ctruetext1026obj93248",
+  "'c'": "1 72.5ctruetext1226obj93248",
+  "w": "1 72.5ctruetext1026obj93248"
+ },
+ "this.f &= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj91248",
+  "5L": "1 72.5ctruetext1226obj91248",
+  "'c'": "1 72.5ctruetext1226obj93248",
+  "w": "1 72.5ctruetext1226obj91248"
+ },
+ "o.v &= @; return STATE;": {
+  "5": "1 72.5ctruetext1224obj93248",
+  "5L": "1 72.5ctruetext1224obj93248",
+  "'c'": "1 72.5ctruetext1222obj93248",
+  "w": "1 72.5ctruetext1220obj93248"
+ },
+ "Item.T &= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj93240",
+  "5L": "1 72.5ctruetext1226obj93240",
+  "'c'": "1 72.5ctruetext1226obj93240",
+  "w": "1 72.5ctruetext1226obj93248"
+ },
+ "box.v &= @; return STATE;": {},
+ "Integer[] q = {9}; q[0] &= @; return show(q[0]);": {
+  "5": "Integer 1",
+  "'c'": "Integer 1",
+  "w": "Integer 9"
+ },
+ "long[] q = {9}; q[0] &= @; return show(q[0]);": {
+  "5": "long 1",
+  "5L": "long 1",
+  "'c'": "long 1",
+  "w": "long 9"
+ },
+ "double[] q = {9}; q[0] &= @; return show(q[0]);": {},
+ "char[] q = {'q'}; q[0] &= @; return show(q[0]);": {
+  "5": "char \u0001",
+  "5L": "char \u0001",
+  "'c'": "char a",
+  "w": "char \u0001"
+ },
+ "String[] q = {\"q\"}; q[0] &= @; return show(q[0]);": {},
+ "Object[] q = {9}; q[0] &= @; return show(q[0]);": {},
+ "return show(x &= @);": {
+  "5": "int 1",
+  "5L": "int 1",
+  "'c'": "int 1",
+  "w": "int 1"
+ },
+ "return show(w &= @);": {
+  "5": "Integer 1",
+  "'c'": "Integer 1",
+  "w": "Integer 9"
+ },
+ "x |= @; return STATE;": {
+  "5": "5 72.5ctruetext1226obj93248",
+  "5L": "5 72.5ctruetext1226obj93248",
+  "'c'": "99 72.5ctruetext1226obj93248",
+  "w": "9 72.5ctruetext1226obj93248"
+ },
+ "l |= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj93248",
+  "5L": "1 72.5ctruetext1226obj93248",
+  "'c'": "1 1032.5ctruetext1226obj93248",
+  "w": "1 152.5ctruetext1226obj93248"
+ },
+ "d |= @; return STATE;": {},
+ "c |= @; return STATE;": {
+  "5": "1 72.5gtruetext1226obj93248",
+  "5L": "1 72.5gtruetext1226obj93248",
+  "'c'": "1 72.5ctruetext1226obj93248",
+  "w": "1 72.5ktruetext1226obj93248"
+ },
+ "b |= @; return STATE;": {
+  "true": "1 72.5ctruetext1226obj93248"
+ },
+ "s |= @; return STATE;": {},
+ "w |= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj133248",
+  "'c'": "1 72.5ctruetext1226obj1073248",
+  "w": "1 72.5ctruetext1226obj93248"
+ },
+ "ob |= @; return STATE;": {},
+ "color |= @; return STATE;": {},
+ "a[1] |= @; return STATE;": {
+  "5": "1 72.5ctruetext1726obj93248",
+  "5L": "1 72.5ctruetext1726obj93248",
+  "'c'": "1 72.5ctruetext19926obj93248",
+  "w": "1 72.5ctruetext11126obj93248"
+ },
+ "this.f |= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj97248",
+  "5L": "1 72.5ctruetext1226obj97248",
+  "'c'": "1 72.5ctruetext1226obj999248",
+  "w": "1 72.5ctruetext1226obj911248"
+ },
+ "o.v |= @; return STATE;": {
+  "5": "1 72.5ctruetext1227obj93248",
+  "5L": "1 72.5ctruetext1227obj93248",
+  "'c'": "1 72.5ctruetext122103obj93248",
+  "w": "1 72.5ctruetext12215obj93248"
+ },
+ "Item.T |= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj932413",
+  "5L": "1 72.5ctruetext1226obj932413",
+  "'c'": "1 72.5ctruetext1226obj9324107",
+  "w": "1 72.5ctruetext1226obj93249"
+ },
+ "box.v |= @; return STATE;": {},
+ "Integer[] q = {9}; q[0] |= @; return show(q[0]);": {
+  "5": "Integer 13",
+  "'c'": "Integer 107",
+  "w": "Integer 9"
+ },
+ "long[] q = {9}; q[0] |= @; return show(q[0]);": {
+  "5": "long 13",
+  "5L": "long 13",
+  "'c'": "long 107",
+  "w": "long 9"
+ },
+ "double[] q = {9}; q[0] |= @; return show(q[0]);": {},
+ "char[] q = {'q'}; q[0] |= @; return show(q[0]);": {
+  "5": "char u",
+  "5L": "char u",
+  "'c'": "char s",
+  "w": "char y"
+ },
+ "String[] q = {\"q\"}; q[0] |= @; return show(q[0]);": {},
+ "Object[] q = {9}; q[0] |= @; return show(q[0]);": {},
+ "return show(x |= @);": {
+  "5": "int 5",
+  "5L": "int 5",
+  "'c'": "int 99",
+  "w": "int 9"
+ },
+ "return show(w |= @);": {
+  "5": "Integer 13",
+  "'c'": "Integer 107",
+  "w": "Integer 9"
+ },
+ "x ^= @; return STATE;": {
+  "5": "4 72.5ctruetext1226obj93248",
+  "5L": "4 72.5ctruetext1226obj93248",
+  "'c'": "98 72.5ctruetext1226obj93248",
+  "w": "8 72.5ctruetext1226obj93248"
+ },
+ "l ^= @; return STATE;": {
+  "5": "1 22.5ctruetext1226obj93248",
+  "5L": "1 22.5ctruetext1226obj93248",
+  "'c'": "1 1002.5ctruetext1226obj93248",
+  "w": "1 142.5ctruetext1226obj93248"
+ },
+ "d ^= @; return STATE;": {},
+ "c ^= @; return STATE;": {
+  "5": "1 72.5ftruetext1226obj93248",
+  "5L": "1 72.5ftruetext1226obj93248",
+  "'c'": "1 72.5\u0000truetext1226obj93248",
+  "w": "1 72.5jtruetext1226obj93248"
+ },
+ "b ^= @; return STATE;": {
+  "true": "1 72.5cfalsetext1226obj93248"
+ },
+ "s ^= @; return STATE;": {},
+ "w ^= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj123248",
+  "'c'": "1 72.5ctruetext1226obj1063248",
+  "w": "1 72.5ctruetext1226obj03248"
+ },
+ "ob ^= @; return STATE;": {},
+ "color ^= @; return STATE;": {},
+ "a[1] ^= @; return STATE;": {
+  "5": "1 72.5ctruetext1726obj93248",
+  "5L": "1 72.5ctruetext1726obj93248",
+  "'c'": "1 72.5ctruetext19726obj93248",
+  "w": "1 72.5ctruetext11126obj93248"
+ },
+ "this.f ^= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj96248",
+  "5L": "1 72.5ctruetext1226obj96248",
+  "'c'": "1 72.5ctruetext1226obj996248",
+  "w": "1 72.5ctruetext1226obj910248"
+ },
+ "o.v ^= @; return STATE;": {
+  "5": "1 72.5ctruetext1223obj93248",
+  "5L": "1 72.5ctruetext1223obj93248",
+  "'c'": "1 72.5ctruetext122101obj93248",
+  "w": "1 72.5ctruetext12215obj93248"
+ },
+ "Item.T ^= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj932413",
+  "5L": "1 72.5ctruetext1226obj932413",
+  "'c'": "1 72.5ctruetext1226obj9324107",
+  "w": "1 72.5ctruetext1226obj93241"
+ },
+ "box.v ^= @; return STATE;": {},
+ "Integer[] q = {9}; q[0] ^= @; return show(q[0]);": {
+  "5": "Integer 12",
+  "'c'": "Integer 106",
+  "w": "Integer 0"
+ },
+ "long[] q = {9}; q[0] ^= @; return show(q[0]);": {
+  "5": "long 12",
+  "5L": "long 12",
+  "'c'": "long 106",
+  "w": "long 0"
+ },
+ "double[] q = {9}; q[0] ^= @; return show(q[0]);": {},
+ "char[] q = {'q'}; q[0] ^= @; return show(q[0]);": {
+  "5": "char t",
+  "5L": "char t",
+  "'c'": "char \u0012",
+  "w": "char x"
+ },
+ "String[] q = {\"q\"}; q[0] ^= @; return show(q[0]);": {},
+ "Object[] q = {9}; q[0] ^= @; return show(q[0]);": {},
+ "return show(x ^= @);": {
+  "5": "int 4",
+  "5L": "int 4",
+  "'c'": "int 98",
+  "w": "int 8"
+ },
+ "return show(w ^= @);": {
+  "5": "Integer 12",
+  "'c'": "Integer 106",
+  "w": "Integer 0"
+ },
+ "x <<= @; return STATE;": {
+  "5": "32 72.5ctruetext1226obj93248",
+  "5L": "32 72.5ctruetext1226obj93248",
+  "'c'": "8 72.5ctruetext1226obj93248",
+  "w": "512 72.5ctruetext1226obj93248"
+ },
+ "l <<= @; return STATE;": {
+  "5": "1 2242.5ctruetext1226obj93248",
+  "5L": "1 2242.5ctruetext1226obj93248",
+  "'c'": "1 2405181685762.5ctruetext1226obj93248",
+  "w": "1 35842.5ctruetext1226obj93248"
+ },
+ "d <<= @; return STATE;": {},
+ "c <<= @; return STATE;": {
+  "5": "1 72.5ౠtruetext1226obj93248",
+  "5L": "1 72.5ౠtruetext1226obj93248",
+  "'c'": "1 72.5̘truetext1226obj93248",
+  "w": "1 72.5였truetext1226obj93248"
+ },
+ "b <<= @; return STATE;": {},
+ "s <<= @; return STATE;": {},
+ "w <<= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj2883248",
+  "5L": "1 72.5ctruetext1226obj2883248",
+  "'c'": "1 72.5ctruetext1226obj723248",
+  "w": "1 72.5ctruetext1226obj46083248"
+ },
+ "ob <<= @; return STATE;": {},
+ "color <<= @; return STATE;": {},
+ "a[1] <<= @; return STATE;": {
+  "5": "1 72.5ctruetext16426obj93248",
+  "5L": "1 72.5ctruetext16426obj93248",
+  "'c'": "1 72.5ctruetext11626obj93248",
+  "w": "1 72.5ctruetext1102426obj93248"
+ },
+ "this.f <<= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj996248",
+  "5L": "1 72.5ctruetext1226obj996248",
+  "'c'": "1 72.5ctruetext1226obj924248",
+  "w": "1 72.5ctruetext1226obj91536248"
+ },
+ "o.v <<= @; return STATE;": {
+  "5": "1 72.5ctruetext122192obj93248",
+  "5L": "1 72.5ctruetext122192obj93248",
+  "'c'": "1 72.5ctruetext12248obj93248",
+  "w": "1 72.5ctruetext1223072obj93248"
+ },
+ "Item.T <<= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj9324256",
+  "5L": "1 72.5ctruetext1226obj9324256",
+  "'c'": "1 72.5ctruetext1226obj932464",
+  "w": "1 72.5ctruetext1226obj93244096"
+ },
+ "box.v <<= @; return STATE;": {},
+ "Integer[] q = {9}; q[0] <<= @; return show(q[0]);": {
+  "5": "Integer 288",
+  "5L": "Integer 288",
+  "'c'": "Integer 72",
+  "w": "Integer 4608"
+ },
+ "long[] q = {9}; q[0] <<= @; return show(q[0]);": {
+  "5": "long 288",
+  "5L": "long 288",
+  "'c'": "long 309237645312",
+  "w": "long 4608"
+ },
+ "double[] q = {9}; q[0] <<= @; return show(q[0]);": {},
+ "char[] q = {'q'}; q[0] <<= @; return show(q[0]);": {
+  "5": "char ภ",
+  "5L": "char ภ",
+  "'c'": "char Έ",
+  "w": "char "
+ },
+ "String[] q = {\"q\"}; q[0] <<= @; return show(q[0]);": {},
+ "Object[] q = {9}; q[0] <<= @; return show(q[0]);": {},
+ "return show(x <<= @);": {
+  "5": "int 32",
+  "5L": "int 32",
+  "'c'": "int 8",
+  "w": "int 512"
+ },
+ "return show(w <<= @);": {
+  "5": "Integer 288",
+  "5L": "Integer 288",
+  "'c'": "Integer 72",
+  "w": "Integer 4608"
+ },
+ "x >>= @; return STATE;": {
+  "5": "0 72.5ctruetext1226obj93248",
+  "5L": "0 72.5ctruetext1226obj93248",
+  "'c'": "0 72.5ctruetext1226obj93248",
+  "w": "0 72.5ctruetext1226obj93248"
+ },
+ "l >>= @; return STATE;": {
+  "5": "1 02.5ctruetext1226obj93248",
+  "5L": "1 02.5ctruetext1226obj93248",
+  "'c'": "1 02.5ctruetext1226obj93248",
+  "w": "1 02.5ctruetext1226obj93248"
+ },
+ "d >>= @; return STATE;": {},
+ "c >>= @; return STATE;": {
+  "5": "1 72.5\u0003truetext1226obj93248",
+  "5L": "1 72.5\u0003truetext1226obj93248",
+  "'c'": "1 72.5\ftruetext1226obj93248",
+  "w": "1 72.5\u0000truetext1226obj93248"
+ },
+ "b >>= @; return STATE;": {},
+ "s >>= @; return STATE;": {},
+ "w >>= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj03248",
+  "5L": "1 72.5ctruetext1226obj03248",
+  "'c'": "1 72.5ctruetext1226obj13248",
+  "w": "1 72.5ctruetext1226obj03248"
+ },
+ "ob >>= @; return STATE;": {},
+ "color >>= @; return STATE;": {},
+ "a[1] >>= @; return STATE;": {
+  "5": "1 72.5ctruetext1026obj93248",
+  "5L": "1 72.5ctruetext1026obj93248",
+  "'c'": "1 72.5ctruetext1026obj93248",
+  "w": "1 72.5ctruetext1026obj93248"
+ },
+ "this.f >>= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj90248",
+  "5L": "1 72.5ctruetext1226obj90248",
+  "'c'": "1 72.5ctruetext1226obj90248",
+  "w": "1 72.5ctruetext1226obj90248"
+ },
+ "o.v >>= @; return STATE;": {
+  "5": "1 72.5ctruetext1220obj93248",
+  "5L": "1 72.5ctruetext1220obj93248",
+  "'c'": "1 72.5ctruetext1220obj93248",
+  "w": "1 72.5ctruetext1220obj93248"
+ },
+ "Item.T >>= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj93240",
+  "5L": "1 72.5ctruetext1226obj93240",
+  "'c'": "1 72.5ctruetext1226obj93241",
+  "w": "1 72.5ctruetext1226obj93240"
+ },
+ "box.v >>= @; return STATE;": {},
+ "Integer[] q = {9}; q[0] >>= @; return show(q[0]);": {
+  "5": "Integer 0",
+  "5L": "Integer 0",
+  "'c'": "Integer 1",
+  "w": "Integer 0"
+ },
+ "long[] q = {9}; q[0] >>= @; return show(q[0]);": {
+  "5": "long 0",
+  "5L": "long 0",
+  "'c'": "long 0",
+  "w": "long 0"
+ },
+ "double[] q = {9}; q[0] >>= @; return show(q[0]);": {},
+ "char[] q = {'q'}; q[0] >>= @; return show(q[0]);": {
+  "5": "char \u0003",
+  "5L": "char \u0003",
+  "'c'": "char \u000e",
+  "w": "char \u0000"
+ },
+ "String[] q = {\"q\"}; q[0] >>= @; return show(q[0]);": {},
+ "Object[] q = {9}; q[0] >>= @; return show(q[0]);": {},
+ "return show(x >>= @);": {
+  "5": "int 0",
+  "5L": "int 0",
+  "'c'": "int 0",
+  "w": "int 0"
+ },
+ "return show(w >>= @);": {
+  "5": "Integer 0",
+  "5L": "Integer 0",
+  "'c'": "Integer 1",
+  "w": "Integer 0"
+ },
+ "x >>>= @; return STATE;": {
+  "5": "0 72.5ctruetext1226obj93248",
+  "5L": "0 72.5ctruetext1226obj93248",
+  "'c'": "0 72.5ctruetext1226obj93248",
+  "w": "0 72.5ctruetext1226obj93248"
+ },
+ "l >>>= @; return STATE;": {
+  "5": "1 02.5ctruetext1226obj93248",
+  "5L": "1 02.5ctruetext1226obj93248",
+  "'c'": "1 02.5ctruetext1226obj93248",
+  "w": "1 02.5ctruetext1226obj93248"
+ },
+ "d >>>= @; return STATE;": {},
+ "c >>>= @; return STATE;": {
+  "5": "1 72.5\u0003truetext1226obj93248",
+  "5L": "1 72.5\u0003truetext1226obj93248",
+  "'c'": "1 72.5\ftruetext1226obj93248",
+  "w": "1 72.5\u0000truetext1226obj93248"
+ },
+ "b >>>= @; return STATE;": {},
+ "s >>>= @; return STATE;": {},
+ "w >>>= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj03248",
+  "5L": "1 72.5ctruetext1226obj03248",
+  "'c'": "1 72.5ctruetext1226obj13248",
+  "w": "1 72.5ctruetext1226obj03248"
+ },
+ "ob >>>= @; return STATE;": {},
+ "color >>>= @; return STATE;": {},
+ "a[1] >>>= @; return STATE;": {
+  "5": "1 72.5ctruetext1026obj93248",
+  "5L": "1 72.5ctruetext1026obj93248",
+  "'c'": "1 72.5ctruetext1026obj93248",
+  "w": "1 72.5ctruetext1026obj93248"
+ },
+ "this.f >>>= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj90248",
+  "5L": "1 72.5ctruetext1226obj90248",
+  "'c'": "1 72.5ctruetext1226obj90248",
+  "w": "1 72.5ctruetext1226obj90248"
+ },
+ "o.v >>>= @; return STATE;": {
+  "5": "1 72.5ctruetext1220obj93248",
+  "5L": "1 72.5ctruetext1220obj93248",
+  "'c'": "1 72.5ctruetext1220obj93248",
+  "w": "1 72.5ctruetext1220obj93248"
+ },
+ "Item.T >>>= @; return STATE;": {
+  "5": "1 72.5ctruetext1226obj93240",
+  "5L": "1 72.5ctruetext1226obj93240",
+  "'c'": "1 72.5ctruetext1226obj93241",
+  "w": "1 72.5ctruetext1226obj93240"
+ },
+ "box.v >>>= @; return STATE;": {},
+ "Integer[] q = {9}; q[0] >>>= @; return show(q[0]);": {
+  "5": "Integer 0",
+  "5L": "Integer 0",
+  "'c'": "Integer 1",
+  "w": "Integer 0"
+ },
+ "long[] q = {9}; q[0] >>>= @; return show(q[0]);": {
+  "5": "long 0",
+  "5L": "long 0",
+  "'c'": "long 0",
+  "w": "long 0"
+ },
+ "double[] q = {9}; q[0] >>>= @; return show(q[0]);": {},
+ "char[] q = {'q'}; q[0] >>>= @; return show(q[0]);": {
+  "5": "char \u0003",
+  "5L": "char \u0003",
+  "'c'": "char \u000e",
+  "w": "char \u0000"
+ },
+ "String[] q = {\"q\"}; q[0] >>>= @; return show(q[0]);": {},
+ "Object[] q = {9}; q[0] >>>= @; return show(q[0]);": {},
+ "return show(x >>>= @);": {
+  "5": "int 0",
+  "5L": "int 0",
+  "'c'": "int 0",
+  "w": "int 0"
+ },
+ "return show(w >>>= @);": {
+  "5": "Integer 0",
+  "5L": "Integer 0",
+  "'c'": "Integer 1",
+  "w": "Integer 0"
  }
 }

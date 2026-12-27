@@ -11,6 +11,7 @@ import {
 } from "../../../../tools/java-oracle/oracle-client.js";
 import { HeapRecordKind } from "../vm/index.js";
 import { compileAndRunJavaWithStdlib } from "../stdlib/index.js";
+import { analyzeProgram } from "../semantics/index.js";
 import { compileAndRunJava } from "./run.js";
 
 // The first program waits for the JVM, which takes long on a busy machine.
@@ -3381,6 +3382,113 @@ const LANGUAGE_CASES: readonly (Pick<DifferentialCase, "name" | "expectException
     `,
   },
   {
+    name: "constants made with a division behind case, in a superclass constructor and without initializing their class",
+    source: `
+      class K {
+        static { System.out.println("K is initialized"); }
+        static final int TWO = 2, HALF = 10 / TWO, REST = 10 % (1 + 2), LETTER = 206 / 'g';
+        static final double ENDLESS = 1.0 / 0;
+        static final String TEXT = "a" + 1.5;
+      }
+      class Early { Early() { System.out.println(value()); } int value() { return 0; } }
+      class Late extends Early { final int x = 10 / (1 + 1); int value() { return x; } }
+      public class Main {
+        static String find(int n) {
+          switch (n) {
+            case K.HALF: return "half";
+            case K.REST: return "rest";
+            case K.LETTER: return "letter";
+            case 10 / -2: return "negative";
+            default: return "none";
+          }
+        }
+        public static void main(String[] args) {
+          System.out.println(find(5) + " " + find(1) + " " + find(2) + " " + find(-5) + " " + find(0));
+          switch ("a1.5") { case K.TEXT: System.out.println("found"); break; default: System.out.println("not found"); }
+          System.out.println(K.ENDLESS + " " + (("a" + 1.5) == K.TEXT) + " " + ("a1.5" == K.TEXT));
+          new Late();
+          System.out.println(new K() != null);
+        }
+      }
+    `,
+  },
+  {
+    name: "a positive and a negative zero as constants",
+    source: `
+      public class Main {
+        static final double NEGATIVE = -0.0;
+        public static void main(String[] args) {
+          double positive = 0.0;
+          double negative = -0.0;
+          System.out.println(positive + " " + negative + " " + -positive + " " + 1 / NEGATIVE + " " + 1 / positive + " " + (positive == negative));
+        }
+      }
+    `,
+  },
+  {
+    name: "== between objects of different types",
+    source: `
+      interface Named { }
+      class Animal { }
+      class Dog extends Animal implements Named { }
+      class Box<T> { T v; Box(T v) { this.v = v; } boolean holds(T other) { return v == other; } boolean isText(Object o) { return o == v; } }
+      public class Main {
+        public static void main(String[] args) {
+          Dog dog = new Dog();
+          Animal animal = dog;
+          Named named = dog;
+          Object object = dog;
+          Integer five = 5;
+          Object number = five;
+          int[] numbers = {1};
+          Object array = numbers;
+          System.out.println((dog == animal) + " " + (named == animal) + " " + (object == named) + " " + (five == number) + " " + (array == numbers));
+          System.out.println((null == dog) + " " + (dog != null) + " " + (null == null) + " " + new Box<>(dog).holds(dog) + " " + new Box<Animal>(dog).isText(animal));
+        }
+      }
+    `,
+  },
+  {
+    name: "qualified names of enum constants behind case",
+    source: `
+      enum Color { RED, BLUE; }
+      public class Main {
+        static int number(Color c) { return switch (c) { case Color.RED -> 1; case (Color.BLUE) -> 2; }; }
+        static int mixed(Color c) { return switch (c) { case RED -> 1; case Color.BLUE -> 2; }; }
+        static void old(Color c) { switch (c) { case Color.BLUE: System.out.println("blue"); break; case RED: System.out.println("red"); } }
+        public static void main(String[] args) {
+          for (Color c : Color.values()) { System.out.println(number(c) + " " + mixed(c)); old(c); }
+        }
+      }
+    `,
+  },
+  {
+    name: "enum constants made of other constants of the enum",
+    source: `
+      enum Step {
+        FIRST(null), SECOND(FIRST), THIRD(Step.SECOND);
+        final Step before;
+        Step(Step before) { this.before = before; }
+      }
+      public class Main { public static void main(String[] args) { for (Step s : Step.values()) System.out.println(s + " " + s.before); } }
+    `,
+  },
+  {
+    name: "System.in next to an own class InputStream",
+    source: `
+      import java.util.Scanner;
+      class InputStream { int x = 5; }
+      public class Main {
+        public static void main(String[] args) {
+          Scanner in = new Scanner(System.in);
+          java.io.InputStream source = System.in;
+          Object object = System.in;
+          System.out.println(new InputStream().x + " " + (in != null) + " " + (source == System.in) + " " + (object instanceof InputStream));
+        }
+      }
+    `,
+  },
+  {
     name: "a cast from a text to a number",
     source: `public class Main { public static void main(String[] args) { Object o = "5"; System.out.println((int) o); } }`,
     expectException: "ClassCastException",
@@ -3496,6 +3604,7 @@ const LANGUAGE_COMPILE_ERROR_CASES: readonly (readonly [name: string, declaratio
   ["a value in the head of a loop", "", "for (int i = 0; i < 3; i + 1) { }"],
   ["a value as a case of a switch without result", "", "switch (args.length) { case 0 -> 5; default -> { } }"],
   ["a variable behind case", "", "int x = 1; switch (args.length) { case x: }"],
+  ["a long shifted by a long behind case", "", "switch (0) { case (-1L >>> 60L) == 15 ? 0 : 1: }"],
   ["a call behind case", "", 'switch ("a") { case "a".trim(): }'],
   ["super as a value", "class A { Object f() { return super; } }", ""],
   ["instanceof with a class that cannot fit", "class A { }", 'System.out.println(new A() instanceof String);'],
@@ -3517,6 +3626,27 @@ const LANGUAGE_COMPILE_ERROR_CASES: readonly (readonly [name: string, declaratio
   ["a final field of another object in a constructor", "class A { final int x; A() { x = 1; } A(A other) { this.x = 1; other.x = 2; } }", ""],
   ["++ on a final field of another object in a constructor", "class A { final int x; A() { x = 1; } A(A other) { this.x = 1; other.x++; } }", ""],
   ["a final field with the name of the class in a static block", "class A { static final int X; static { A.X = 5; } }", ""],
+  ["an Integer += a double", "", "Integer w = 5; w += 1.5;"],
+  ["an Integer += a long", "", "Integer w = 5; w += 1L;"],
+  ["an Integer in an array -= a double", "", "Integer[] a = {5}; a[0] -= 1.9;"],
+  ["== between an object and a text", "class A { }", 'System.out.println(new A() == "a");'],
+  ["== between constants of two enums", "enum E { A } enum F { A }", "System.out.println(E.A == F.A);"],
+  ["a call behind case of an enum", "enum E { A, B; static E get() { return A; } }", "E e = E.A; switch (e) { case E.get(): }"],
+  ["a static field behind case of an enum", "enum E { A, B; static final E X = A; }", "E e = E.A; switch (e) { case E.X: }"],
+  ["a static field without the enum behind case", "enum E { A, B; static final E X = A; }", "E e = E.A; switch (e) { case X: }"],
+  ["a constant of another enum behind case", "enum E { A, B } enum F { A }", "E e = E.A; switch (e) { case F.A: }"],
+  ["the constructor of an enum that reads a static field as this.x", "enum E { ONE; static int x = 5; int y; E() { y = this.x; } }", ""],
+  ["the constructor of an enum that reads a static field of an object", "enum E { ONE; static int x = 5; int y; E() { E e = this; y = e.x; } }", ""],
+  ["the constructor of an enum that changes a static field as this.x", "enum E { ONE; static int x = 5; E() { this.x = 1; } }", ""],
+  ["an enum constant made of itself", "enum E { ONE(ONE); E(E other) { } }", ""],
+  ["an enum constant made of itself with the name of the enum", "enum E { ONE(E.ONE); E(E other) { } }", ""],
+  ["an enum constant made of a later one", "enum E { ONE(TWO), TWO(null); E(E other) { } }", ""],
+  ["+= on a final field without a value", "class A { final int x; A() { x += 5; } }", ""],
+  ["++ on a final field without a value", "class A { final int x; A() { x++; } }", ""],
+  ["-- in front of a final field that has its value", "class A { static final int x; static { x = 1; --x; } }", ""],
+  ["a field of an own class InputStream in System.in", "class InputStream { int x = 5; }", "System.out.println(System.in.x);"],
+  ["System.in as an own class InputStream", "class InputStream { int x = 5; }", "InputStream s = System.in;"],
+  ["a Scanner for an own class InputStream", "class InputStream { int x = 5; }", "Object s = new java.util.Scanner(new InputStream());"],
   ["return in the short constructor of a record", "record P(int x) { P { if (x < 0) return; } }", ""],
 ];
 
@@ -3630,7 +3760,8 @@ describe("End-to-End Java-to-Bytecode Execution & OpenJDK 25 Differential Oracle
       if (tc.expectCompileError) {
         expect(engineRes.compiled).toBe(false);
         expect(engineRes.exitStatus).toBe("compile_error");
-        expect(engineRes.diagnostics.filter((d) => d.severity === "error")).not.toEqual([]);
+        // What only the compiler rejects is not marked in the editor.
+        expect(analyzeProgram(inputs).hasErrors).toBe(true);
       } else if (tc.expectException) {
         expect(engineRes.compiled, JSON.stringify(engineRes.diagnostics)).toBe(true);
         expect(engineRes.exitStatus).toBe("trap");

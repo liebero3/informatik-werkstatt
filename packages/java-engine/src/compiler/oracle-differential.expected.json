@@ -137,5 +137,11 @@
   "super.toString() of an enum and of its interface": "A|A|true BB\n",
   "a cast from Object to a number": "20 8\n6\n",
   "equal constant texts are one object": "true true true false\nsame\n",
-  "fields that are set or read before their start value where Java allows it": "5 1 7 1 5 11 11\n"
+  "fields that are set or read before their start value where Java allows it": "5 1 7 1 5 11 11\n",
+  "constants made with a division behind case, in a superclass constructor and without initializing their class": "half rest letter negative none\nfound\nInfinity true true\n5\nK is initialized\ntrue\n",
+  "a positive and a negative zero as constants": "0.0 -0.0 -0.0 -Infinity Infinity true\n",
+  "== between objects of different types": "true true true true true\nfalse true true true true\n",
+  "qualified names of enum constants behind case": "1 1\nred\n2 2\nblue\n",
+  "enum constants made of other constants of the enum": "FIRST null\nSECOND FIRST\nTHIRD SECOND\n",
+  "System.in next to an own class InputStream": "5 true true false\n"
 }

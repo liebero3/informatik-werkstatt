@@ -1,6 +1,6 @@
 /**
- * Values of character literals, string literals and text blocks, and checks for number literals
- * (JLS §3.3, §3.10).
+ * Values of character literals, string literals and text blocks, checks for number literals
+ * (JLS §3.3, §3.10), and the way back from a `double` to its text.
  *
  * Clean-room MIT implementation. Zero external dependencies, zero DOM types, zero `node:*` imports.
  */
@@ -158,4 +158,16 @@ export function parseLongLiteral(raw: string): bigint {
 /** Value of a `double` literal, e.g. `2.5` or `1e3`. */
 export function parseDoubleLiteral(raw: string): number {
   return Number(raw.replace(/_/g, "").replace(/[dDfF]$/, ""));
+}
+
+/** Text of a `double` as in `Double.toString` in Java. */
+export function formatJavaDouble(value: number): string {
+  if (!Number.isFinite(value)) return String(value);
+  if (Object.is(value, -0)) return "-0.0";
+  const abs = Math.abs(value);
+  if (value === 0 || (abs >= 1e-3 && abs < 1e7)) return Number.isInteger(value) ? `${value}.0` : String(value);
+  const shortest = value.toExponential();
+  // Java writes at least two digits and picks the closest ones: `4.9E-324`.
+  const [mantissa, exponent] = (shortest.includes(".") ? shortest : value.toExponential(1)).split("e");
+  return `${mantissa}E${exponent!.replace("+", "")}`;
 }

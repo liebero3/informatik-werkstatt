@@ -1,13 +1,15 @@
 /**
  * Values of constant expressions (JLS §15.29), which Java works out while it compiles: `case` needs
- * one, and they decide whether `b ? 'a' : MAX` gives a letter. Names of other constants may stand in
- * other classes and files.
+ * one, they decide whether `b ? 'a' : MAX` gives a letter, equal constant texts are one object, and
+ * reading a constant does not initialize its class. This is the only place that decides what is a
+ * constant. Names of other constants may stand in other classes and files.
  *
  * Clean-room MIT implementation. Zero external dependencies, zero DOM types, zero `node:*` imports.
  */
 
 import type { FileUri } from "../contracts/index.js";
 import {
+  formatJavaDouble,
   parseDoubleLiteral,
   parseIntLiteral,
   parseLongLiteral,
@@ -59,7 +61,7 @@ function toLong({ type, value }: NumberConstant): bigint {
 function toInt(constant: NumberConstant): number {
   if (constant.type === "long") return Number(BigInt.asIntN(32, constant.value));
   if (Number.isNaN(constant.value)) return 0;
-  return Math.max(-(2 ** 31), Math.min(2 ** 31 - 1, Math.trunc(constant.value)));
+  return Math.max(-(2 ** 31), Math.min(2 ** 31 - 1, constant.value)) | 0;
 }
 
 /** `constant` as a value of another type, `null` if there is no such value. */
@@ -72,9 +74,9 @@ function convert(constant: ConstantValue, type: PrimitiveName | "String"): Const
   return { type, value: type === "char" ? value & 0xffff : value };
 }
 
-/** What stands in a text for the constant; for `double` that is up to the running program. */
-function toText({ type, value }: ConstantValue): string | null {
-  if (type === "double") return null;
+/** What stands in a text for the constant. */
+function toText({ type, value }: ConstantValue): string {
+  if (type === "double") return formatJavaDouble(value);
   return type === "char" ? String.fromCharCode(value) : String(value);
 }
 
@@ -186,6 +188,8 @@ function shift(operator: TokenKind, a: NumberConstant, b: NumberConstant): Const
     const [value, by] = [a.value, toInt(b)];
     return intOf(isLeft ? value << by : operator === TokenKind.GtGt ? value >> by : value >>> by);
   }
+  // The Java compiler leaves out just this one; its value is only known while the program runs.
+  if (operator === TokenKind.GtGtGt && b.type === "long") return null;
   const by = toLong(b) & 63n;
   const isSigned = operator === TokenKind.GtGt;
   return longOf(isLeft ? a.value << by : (isSigned ? a.value : BigInt.asUintN(64, a.value)) >> by);
@@ -195,7 +199,7 @@ function foldBinary(operator: TokenKind, a: ConstantValue, b: ConstantValue): Co
   if (a.type === "String" || b.type === "String") {
     if (operator === TokenKind.Plus) {
       const [first, second] = [toText(a), toText(b)];
-      if (first === null || second === null || first.length + second.length > MAX_TEXT_LENGTH) return null;
+      if (first.length + second.length > MAX_TEXT_LENGTH) return null;
       return { type: "String", value: first + second };
     }
     // Equal constant texts are the same object.
@@ -245,14 +249,29 @@ export class ConstantExpressions {
   private readonly names: ConstantNames;
   /** `null` as well while the value is being worked out: a constant cannot be made of itself. */
   private readonly fields = new Map<FieldSymbol, ConstantValue | null>();
+  /** Values of all parts, so that a long sum is not worked out again for each of its parts. */
+  private nodes: Map<SyntaxNode, ConstantValue | null> | null = null;
   private chain = 0;
 
   constructor(names: ConstantNames) {
     this.names = names;
   }
 
+  /** From now on every expression has its type, so values can be kept. */
+  finishChecking(): void {
+    this.nodes = new Map();
+  }
+
   /** Value of `node` in the file `uri`, `null` if it is no constant. */
   valueOf(uri: FileUri, node: SyntaxNode): ConstantValue | null {
+    const known = this.nodes?.get(node);
+    if (known !== undefined) return known;
+    const value = this.workOut(uri, node);
+    this.nodes?.set(node, value);
+    return value;
+  }
+
+  private workOut(uri: FileUri, node: SyntaxNode): ConstantValue | null {
     const type = this.names.typeOf(uri, node);
     if (type === undefined || type.kind === "error") return null;
     const children = node.children();

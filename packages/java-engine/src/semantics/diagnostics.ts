@@ -991,6 +991,26 @@ export function diagStaticFieldInEnum(uri: FileUri, span: TextSpan, lineIndex: L
   });
 }
 
+export function diagNotEnumConstant(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  enumName: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J223",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Hinter 'case' muss eine Konstante von '${enumName}' stehen.`,
+    message: `Erlaubt sind nur die Namen, die in '${enumName}' ganz oben aufgezählt sind. Vergleiche andere Werte mit 'if'.`,
+    jlsRef: "JLS §14.11.1",
+  });
+}
+
 export function diagNotConstant(uri: FileUri, span: TextSpan, lineIndex: LineIndex, nodeId?: number): Diagnostic {
   return createSemanticDiagnostic({
     code: "J223",
