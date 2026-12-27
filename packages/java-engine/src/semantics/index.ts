@@ -47,6 +47,7 @@ export {
   unaryNumericPromotion,
   unboxedType,
   upperBound,
+  withoutCaptures,
   WRAPPER_TYPES,
   wrapperNamed,
   type ClassType,

@@ -408,6 +408,8 @@ describe("PR #11 Reviewer Regression Suite (JLS edge cases)", () => {
         var k = Map.Entry<String, Integer>::getKey;
         var n = ArrayList<String>::new;
         var i = int[]::new;
+        var l = ArrayList<?>[]::new;
+        var m = Map.Entry<?, ?>[ ][]::new;
         boolean c = a < b;
     }
 }`;
@@ -422,7 +424,7 @@ describe("PR #11 Reviewer Regression Suite (JLS edge cases)", () => {
       for (const c of n.children()) visit(c);
     };
     visit(res.root);
-    expect(references).toEqual(["Map.Entry<String, Integer>::getKey", "ArrayList<String>::new", "int[]::new"]);
+    expect(references).toEqual(["Map.Entry<String, Integer>::getKey", "ArrayList<String>::new", "int[]::new", "ArrayList<?>[]::new", "Map.Entry<?, ?>[ ][]::new"]);
     expect(comparisons).toBe(1);
   });
 });

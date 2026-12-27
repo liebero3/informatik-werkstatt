@@ -552,6 +552,7 @@ public class Main {
       ["list.forEach(|p -> System.out.println(p));", "Person p", "parameter"],
       ["list.forEach(p -> System.out.println(|p));", "Person p", "parameter"],
       ["list.forEach(p -> System.out.println(|outside));", "int outside", "local"],
+      ["ArrayList<? extends Person> some = list; some.forEach(p -> System.out.println(|p));", "Person p", "parameter"],
       ["list.sort(Comparator.comparing(Person::|getName));", "String getName()", "method"],
       ["IntUnaryOperator f = main::|add;", "int add(int n)", "method"],
       ["IntUnaryOperator f = |main::add;", "Main main", "local"],
@@ -560,6 +561,25 @@ public class Main {
     ])("explains and finds `%s`", (line, signature, kind) => {
       expect(lsp.getHover(...at(line))?.signature).toContain(signature);
       expect(lsp.getDefinition(...at(line))?.kind).toBe(kind);
+    });
+
+    it.each([
+      ["Übung::|", ["getGröße", "öffne", "new"]],
+      ["Übung::getGrö|", ["getGröße"]],
+      ["Schüler::|", ["ändere", "new"]],
+      ["Schüler<String>::|", ["ändere", "new"]],
+      ["Map.Entry::|", ["getKey", "comparingByValue"]],
+      ["Map.Entry<String, Integer>::|", ["getKey", "comparingByValue"]],
+      ["java.lang.String::|", ["length", "valueOf", "new"]],
+      ["java.util.ArrayList<String>::|", ["size", "new"]],
+      ["Übung[]::|", ["new"]],
+    ])("knows the class in front of `%s`", (line, expected) => {
+      const [uri, source, offset] = at(`Object f = ${line};`);
+      const own = "class Übung { int größe; int getGröße() { return größe; } static void öffne() { } }\nclass Schüler<T> { T ändere() { return null; } }\n";
+      const found = lsp.getCompletions(uri, source + own, offset).map((i) => i.label);
+      expect(found).toEqual(expect.arrayContaining(expected));
+      // The methods of `Map` are not those of `Map.Entry`.
+      expect(found).not.toContain("put");
     });
 
     it.each([

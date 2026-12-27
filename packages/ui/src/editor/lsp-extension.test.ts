@@ -233,6 +233,21 @@ describe("lsp-extension (Phase 4E / Issue #68)", () => {
       expect(dom.children[0]!.textContent).toBe("int count");
     });
 
+    it.each([
+      ["Übung", 0],
+      ["schüler.getGrö", 8],
+      ["Übung::öff", 7],
+    ])("treats umlauts in `%s` as part of the name", async (doc, from) => {
+      const provider = makeMockProvider({
+        complete: vi.fn(async (): Promise<readonly EditorCompletionItem[]> => [{ label: "x", kind: "method", detail: "", insertText: "x" }]),
+      });
+      const context = new CompletionContext(EditorState.create({ doc }), doc.length, false);
+      const res = await createLspCompletionSource(provider)(context);
+      expect(res?.from).toBe(from);
+      expect((res?.validFor as RegExp).test("größe1")).toBe(true);
+      expect((res?.validFor as RegExp).test("größe.")).toBe(false);
+    });
+
     it("renders completion info DOM safely without innerHTML", () => {
       const dom = buildCompletionInfoDom({
         label: "test",

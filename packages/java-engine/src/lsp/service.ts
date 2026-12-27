@@ -27,6 +27,7 @@ import {
   substituteTypeParams,
   typeToString,
   upperBound,
+  withoutCaptures,
   type ClassSymbol,
   type ClassType,
   type FieldSymbol,
@@ -43,6 +44,8 @@ import {
   getStdlibSources,
 } from "../stdlib/index.js";
 import {
+  isIdentifierPart,
+  isIdentifierStart,
   lexJava,
   SyntaxKind,
   SyntaxNode,
@@ -624,7 +627,7 @@ const JAVA_KEYWORDS: readonly string[] = [
 
 /** Format a `JavaType` including generic type arguments (e.g. `Queue<String>`). */
 export function formatJavaType(t: JavaType): string {
-  return describeType(t);
+  return describeType(withoutCaptures(t));
 }
 
 /** Standard Wagner-Fischer Levenshtein edit distance (O(m*n), pure TS). */
@@ -666,15 +669,7 @@ function countSharedEnds(a: string, b: string): number {
 }
 
 function isIdentChar(ch: string): boolean {
-  if (ch.length === 0) return false;
-  const c = ch.charCodeAt(0);
-  return (
-    (c >= 0x41 && c <= 0x5a) || // A-Z
-    (c >= 0x61 && c <= 0x7a) || // a-z
-    (c >= 0x30 && c <= 0x39) || // 0-9
-    c === 0x5f || // _
-    c === 0x24 // $
-  );
+  return ch.length > 0 && isIdentifierPart(ch.charCodeAt(0));
 }
 
 function scoreCandidate(candidate: string, prefix: string, baseBoost = 0): number {
@@ -998,7 +993,7 @@ export class JavaLanguageService {
       trimmedAfter.startsWith("}") ||
       trimmedAfter.startsWith("//") ||
       trimmedAfter.startsWith("/*") ||
-      /^[A-Za-z_]/.test(trimmedAfter);
+      isIdentifierStart(trimmedAfter.charCodeAt(0));
     const needsLineBreakCheck = afterCursor.indexOf("\n");
     const sameLineRest =
       needsLineBreakCheck >= 0 ? afterCursor.slice(0, needsLineBreakCheck).trim() : trimmedAfter;
@@ -1102,9 +1097,9 @@ export class JavaLanguageService {
     const enclosingClass = findEnclosingClass(model, root, dotOffset);
 
     // `Name::` also leads to the constructors and to the methods of the objects.
-    const isClass = recvSym?.kind === "class_ref" || recvSym?.kind === "builtin_class" || recvNode.kind === SyntaxKind.TypeReference;
+    const isClass = recvSym?.kind === "class_ref" || recvSym?.kind === "builtin_class";
     if (isReference && (isClass || recvNode.kind === SyntaxKind.ArrayType)) {
-      const name = isClass ? /^\w+/.exec(recvNode.text().trim())![0] : "";
+      const name = isClass ? recvSym.className : "";
       const cls = model.classes.get(name);
       if (cls !== undefined) {
         this.collectClassMembers(model, cls, enclosingClass, undefined, true, addItem);
@@ -2230,7 +2225,7 @@ export class JavaLanguageService {
       // 3. `J202` (`UNRESOLVED_SYMBOL`): Levenshtein typo suggestion
       if (diag.code === "J202" || diag.category === "UNRESOLVED_SYMBOL") {
         const unknownName = source.slice(diag.span.from, diag.span.to).trim();
-        if (unknownName.length > 0 && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(unknownName)) {
+        if (unknownName.length > 0 && [...unknownName].every(isIdentChar)) {
           const candidates = this.getCompletions(uri, source, diag.span.to, options);
           let bestCandidate: string | null = null;
           let bestDist = Infinity;

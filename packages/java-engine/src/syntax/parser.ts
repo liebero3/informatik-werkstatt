@@ -2441,8 +2441,10 @@ class JavaParser {
     let ahead = 1;
     while (this.peekKind(ahead) === TokenKind.Dot && this.peekKind(ahead + 1) === TokenKind.Identifier) ahead += 2;
     if (this.peekKind(ahead) !== TokenKind.Lt) return false;
-    const end = this.tryScanGenericTypeArguments(this.cursor + ahead);
-    return end !== MEMO_FAIL && end < this.eofIndex && this.tokens[end]!.kind === TokenKind.DoubleColon;
+    let end = this.tryScanGenericTypeArguments(this.cursor + ahead);
+    if (end === MEMO_FAIL) return false;
+    while (this.tokens[end]?.kind === TokenKind.LBracket && this.tokens[end + 1]?.kind === TokenKind.RBracket) end += 2;
+    return this.tokens[end]?.kind === TokenKind.DoubleColon;
   }
 
   private parsePrimaryExpression(): GreenNode {

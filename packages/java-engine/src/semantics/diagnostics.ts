@@ -1293,9 +1293,12 @@ export type FunctionProblem =
   | { readonly kind: "noInterface"; readonly type: string }
   /** `methods`: those without a body, not exactly one. */
   | { readonly kind: "methodCount"; readonly type: string; readonly methods: readonly string[] }
+  /** A `?` whose bound names another type parameter. */
+  | { readonly kind: "openTypeArgument"; readonly type: string }
   | { readonly kind: "genericMethod"; readonly type: string; readonly method: string }
   | { readonly kind: "parameterCount"; readonly method: string; readonly expected: number; readonly actual: number }
   | { readonly kind: "mixedParameters" }
+  | { readonly kind: "varArray" }
   | { readonly kind: "resultMissing"; readonly method: string; readonly returnType: string }
   | { readonly kind: "resultUnused"; readonly method: string }
   /** `wanted`: the values the method has to take, e.g. "(String, int)". */
@@ -1327,6 +1330,11 @@ function describeFunctionProblem(problem: FunctionProblem, what: string): Pick<P
             headline: `Ein ${what} passt nicht zum Interface '${problem.type}', weil es mehrere Methoden ohne Inhalt hat.`,
             message: `Ein ${what} kann nur für eine Methode stehen. In '${problem.type}' sind es: ${problem.methods.join(", ")}. Schreibe eine Klasse, die das Interface implementiert.`,
           };
+    case "openTypeArgument":
+      return {
+        headline: `Ein ${what} passt nicht zum Typ '${problem.type}'.`,
+        message: `Das '?' in '${problem.type}' lässt offen, welche Typen die Methode verwendet. Schreibe dort einen bestimmten Typ.`,
+      };
     case "genericMethod":
       return {
         headline: `Ein ${what} passt nicht zum Interface '${problem.type}'.`,
@@ -1340,7 +1348,12 @@ function describeFunctionProblem(problem: FunctionProblem, what: string): Pick<P
     case "mixedParameters":
       return {
         headline: `Entweder haben alle Parameter eines Lambda-Ausdrucks einen Typ oder keiner.`,
-        message: "Schreibe vor jeden Parameter seinen Typ oder lass alle Typen weg.",
+        message: "Schreibe vor jeden Parameter seinen Typ, vor jeden 'var' oder lass alle Typen weg.",
+      };
+    case "varArray":
+      return {
+        headline: "'var' kann nicht zusammen mit '[]' oder '...' stehen.",
+        message: "Schreibe den Typ hin, zum Beispiel int[] a, oder nur den Namen des Parameters.",
       };
     case "resultMissing":
       return {

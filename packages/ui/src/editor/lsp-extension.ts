@@ -488,7 +488,7 @@ export function createLspCompletionSource(
     if (provider.enabled === false) {
       return null;
     }
-    const word = context.matchBefore(/[A-Za-z_$][A-Za-z0-9_$]*/);
+    const word = context.matchBefore(/[\p{L}_$][\p{L}\p{N}_$]*/u);
     const beforePos = word !== null ? word.from : context.pos;
     const afterDot =
       beforePos > 0 && context.state.doc.sliceString(beforePos - 1, beforePos) === ".";
@@ -512,7 +512,7 @@ export function createLspCompletionSource(
     return {
       from: word !== null ? word.from : context.pos,
       options: items.map(mapEditorCompletionItem),
-      validFor: /^[A-Za-z0-9_$]*$/,
+      validFor: /^[\p{L}\p{N}_$]*$/u,
     };
   };
 }

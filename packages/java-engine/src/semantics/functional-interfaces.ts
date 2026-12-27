@@ -11,11 +11,16 @@ import type { FunctionShape } from "./inference.js";
 import { hasBody, type MethodResolver } from "./method-resolution.js";
 import {
   erasedType,
+  isAssignableStrict,
+  isReferenceType,
   makeClassType,
+  mentionsTypeParam,
+  sameType,
   substituteTypeParams,
   TYPE_OBJECT,
   type ClassType,
   type JavaType,
+  type TypeRelations,
 } from "./types.js";
 
 /** Methods every object has; an interface may repeat them. */
@@ -25,14 +30,38 @@ export interface FunctionSignature extends FunctionShape {
   readonly method: MethodSymbol;
 }
 
+/**
+ * Finds out which types the parameters `keys` of an interface have if its method takes `declared`
+ * and a lambda expression names `written` (JLS §18.5.3). `false` if that cannot be.
+ */
+function matchParameter(declared: JavaType, written: JavaType, keys: ReadonlySet<string>, found: Map<string, JavaType>): boolean {
+  if (written.kind === "error") return true;
+  if (declared.kind === "class" && declared.typeParam !== undefined && keys.has(declared.typeParam)) {
+    const known = found.get(declared.typeParam);
+    found.set(declared.typeParam, written);
+    return isReferenceType(written) && (known === undefined || sameType(known, written));
+  }
+  if (declared.kind === "array" && written.kind === "array") return matchParameter(declared.element, written.element, keys, found);
+  if (declared.kind === "wildcard" && written.kind === "wildcard" && declared.bound !== null && written.bound !== null) {
+    return declared.isLower === written.isLower && matchParameter(declared.bound, written.bound, keys, found);
+  }
+  if (declared.kind !== "class" || written.kind !== "class" || declared.typeArgs === undefined) return sameType(declared, written);
+  return (
+    declared.name === written.name &&
+    declared.typeArgs.every((arg, i) => written.typeArgs?.[i] !== undefined && matchParameter(arg, written.typeArgs[i], keys, found))
+  );
+}
+
 export class FunctionalInterfaces {
   private readonly classes: ReadonlyMap<string, ClassSymbol>;
   private readonly resolver: MethodResolver;
+  private readonly relations: TypeRelations;
   private readonly known = new Map<string, readonly MethodSymbol[]>();
 
-  constructor(classes: ReadonlyMap<string, ClassSymbol>, resolver: MethodResolver) {
+  constructor(classes: ReadonlyMap<string, ClassSymbol>, resolver: MethodResolver, relations: TypeRelations) {
     this.classes = classes;
     this.resolver = resolver;
+    this.relations = relations;
   }
 
   /** The methods a class that implements the interface still has to provide. */
@@ -49,7 +78,7 @@ export class FunctionalInterfaces {
         if (method.isStatic || method.isPrivate === true) continue;
         const signature = this.resolver.signatureSeenFrom(interfaceName, method);
         if (OBJECT_METHODS.includes(signature) || open.has(signature)) continue;
-        const target = this.resolver.resolve(interfaceName, method) ?? method;
+        const target = this.resolver.inherited(interfaceName, method, this.relations) ?? method;
         if (!hasBody(target)) open.set(signature, target);
       }
       for (const superName of cls.interfaceNames) visit(superName);
@@ -61,7 +90,7 @@ export class FunctionalInterfaces {
   }
 
   isInterface(type: JavaType): type is ClassType {
-    return type.kind === "class" && type.typeParam === undefined && this.classes.get(type.name)?.isInterface === true;
+    return type.kind === "class" && type.typeParam === undefined && type.captured === undefined && this.classes.get(type.name)?.isInterface === true;
   }
 
   /** `paramTypes`: types a lambda expression names for its parameters. */
@@ -75,13 +104,8 @@ export class FunctionalInterfaces {
     if (cls.typeParams.length > 0 && type.typeArgs === undefined) {
       return { method, type, params: declared.map(erasedType), returnType: erasedType(returned) };
     }
-    const args = cls.typeParams.map((tp, i): JavaType => {
-      const arg = type.typeArgs?.[i] ?? TYPE_OBJECT;
-      if (arg.kind !== "wildcard") return arg;
-      // `(Object o) -> ...` for a `Predicate<? super String>` is a `Predicate<Object>` (JLS §18.5.3).
-      const position = declared.findIndex((p) => p.kind === "class" && p.typeParam === tp.key);
-      return paramTypes?.[position] ?? arg.bound ?? erasedType(tp.bound);
-    });
+    const args = this.namedArguments(cls, type, declared, paramTypes) ?? this.usableArguments(cls, type.typeArgs ?? []);
+    if (args === null) return null;
     const known = new Map(cls.typeParams.map((tp, i) => [tp.key, args[i]!]));
     return {
       method,
@@ -89,5 +113,41 @@ export class FunctionalInterfaces {
       params: declared.map((p) => substituteTypeParams(p, known)),
       returnType: substituteTypeParams(returned, known),
     };
+  }
+
+  /**
+   * The type arguments without `?` (JLS §9.9). `null` if a `?` could be anything that its bound
+   * makes of another type: `Pair<Animal, ?>` with `interface Pair<A, B extends A>`.
+   */
+  private usableArguments(cls: ClassSymbol, given: readonly JavaType[]): readonly JavaType[] | null {
+    const keys = new Set(cls.typeParams.map((tp) => tp.key));
+    const args: JavaType[] = [];
+    for (const [i, { bound }] of cls.typeParams.entries()) {
+      const arg = given[i] ?? TYPE_OBJECT;
+      if (arg.kind === "wildcard" && arg.bound === null && mentionsTypeParam(bound, keys)) return null;
+      args.push(arg.kind === "wildcard" ? (arg.bound ?? bound) : arg);
+    }
+    return args;
+  }
+
+  /**
+   * `(Object o) -> ...` for a `Predicate<? super String>` is a `Predicate<Object>` (JLS §18.5.3).
+   * `null` if there is no such type. It need not fit `type`; Java looks at that only after it has
+   * chosen a method.
+   */
+  private namedArguments(
+    cls: ClassSymbol,
+    type: ClassType,
+    declared: readonly JavaType[],
+    written: readonly JavaType[] | null,
+  ): readonly JavaType[] | null {
+    if (written?.length !== declared.length || !type.typeArgs?.some((arg) => arg.kind === "wildcard")) return null;
+    const found = new Map<string, JavaType>();
+    const keys = new Set(cls.typeParams.map((tp) => tp.key));
+    if (!declared.every((param, i) => matchParameter(param, written[i]!, keys, found))) return null;
+    const args = this.usableArguments(cls, cls.typeParams.map((tp, i) => found.get(tp.key) ?? type.typeArgs![i]!));
+    if (args === null) return null;
+    const known = new Map(cls.typeParams.map((tp, i) => [tp.key, args[i]!]));
+    return cls.typeParams.every((tp, i) => isAssignableStrict(substituteTypeParams(tp.bound, known), args[i]!, this.relations)) ? args : null;
   }
 }

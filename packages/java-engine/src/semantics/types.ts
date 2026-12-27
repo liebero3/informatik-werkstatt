@@ -14,6 +14,19 @@ interface PrimitiveType {
   readonly choices?: readonly JavaType[];
 }
 
+/**
+ * What stands for one `?` while an expression is checked (JLS §5.1.10). Nobody knows which type it
+ * is, so only values that come from the same object fit into a place of this type.
+ */
+export interface Capture {
+  readonly id: number;
+  /** Everything known about its values: `A` for `? extends A`. */
+  readonly upper: JavaType;
+  /** `A` for `? super A`: objects of `A` fit in any case. */
+  readonly lower: JavaType | null;
+  readonly wildcard: JavaType;
+}
+
 export interface ClassType {
   readonly kind: "class";
   /** Of a type parameter: the class its values are treated as, `Object` without `extends`. */
@@ -31,6 +44,8 @@ export interface ClassType {
   readonly openness?: "adjustable" | "unknown";
   /** Only while an expression is checked: the types of `a` and `b` in `c ? a : b`, of which each goes to the place itself. */
   readonly choices?: readonly JavaType[];
+  /** The values can be used like all others of this class, but the exact type is unknown. */
+  readonly captured?: Capture;
 }
 
 /**
@@ -58,7 +73,7 @@ export type JavaType =
   | ClassType
   /** Only as a type argument: `?`, `? extends Bound` or `? super Bound`. */
   | { readonly kind: "wildcard"; readonly bound: JavaType | null; readonly isLower: boolean }
-  | { readonly kind: "array"; readonly element: JavaType }
+  | { readonly kind: "array"; readonly element: JavaType; readonly captured?: Capture }
   | FunctionType
   | { readonly kind: "error" };
 
@@ -143,6 +158,42 @@ export function makeClassType(
 /** The types of the values between which `c ? a : b` or `switch` chooses, if they go to its place one by one. */
 export function choicesOf(type: JavaType): readonly JavaType[] | undefined {
   return type.kind === "class" || type.kind === "primitive" ? type.choices : undefined;
+}
+
+export function captureOf(type: JavaType): Capture | undefined {
+  return type.kind === "class" || type.kind === "array" ? type.captured : undefined;
+}
+
+/** `ArrayList<? extends A>` again for a list whose exact type is unknown, and `A` for its values (JLS §4.10.5). */
+export function withoutCaptures(type: JavaType): JavaType {
+  const captured = captureOf(type);
+  if (captured !== undefined) return withoutCaptures(captured.upper);
+  if (type.kind === "array") {
+    const element = withoutCaptures(type.element);
+    return element === type.element ? type : makeArrayType(element);
+  }
+  if (type.kind !== "class" || type.typeArgs === undefined) return type;
+  const typeArgs = type.typeArgs.map((arg): JavaType => {
+    if (arg.kind === "wildcard") {
+      const bound = arg.bound === null ? null : withoutCaptures(arg.bound);
+      if (bound === arg.bound) return arg;
+      if (!arg.isLower) return { ...arg, bound };
+      const lower = captureOf(arg.bound!)?.lower ?? null;
+      return { kind: "wildcard", bound: lower, isLower: lower !== null };
+    }
+    const own = captureOf(arg);
+    if (own !== undefined) return own.wildcard;
+    const known = withoutCaptures(arg);
+    return known === arg ? arg : { kind: "wildcard", bound: known, isLower: false };
+  });
+  return typeArgs.every((arg, i) => arg === type.typeArgs![i]) ? type : { ...type, typeArgs };
+}
+
+/** The class of a value without the fact that its exact type is unknown. */
+export function usableType(type: JavaType): JavaType {
+  if (captureOf(type) === undefined || (type.kind !== "class" && type.kind !== "array")) return type;
+  const { captured: _captured, ...usable } = type;
+  return usable;
 }
 
 /** The type without what only matters while its expression is checked. */
@@ -281,7 +332,12 @@ export function describeType(t: JavaType): string {
   }
   if (t.kind !== "class") return typeToString(t);
   if (t.typeParam !== undefined) return typeParamName(t.typeParam);
-  return t.typeArgs === undefined ? t.name : `${t.name}<${t.typeArgs.map(describeType).join(", ")}>`;
+  return t.typeArgs === undefined ? t.name : `${t.name}<${t.typeArgs.map(describePlace).join(", ")}>`;
+}
+
+/** What a place for values is called: `? extends A` if nobody knows which class exactly belongs there. */
+export function describePlace(t: JavaType): string {
+  return describeType(captureOf(t)?.wildcard ?? t);
 }
 
 /** Whether both types are the same once type arguments are left out (JLS §4.6). */
@@ -294,6 +350,7 @@ export function typesEqual(a: JavaType, b: JavaType): boolean {
 
 /** Whether both types are the same, type arguments included. */
 export function sameType(a: JavaType, b: JavaType): boolean {
+  if (captureOf(a) !== undefined || captureOf(b) !== undefined) return captureOf(a)?.id === captureOf(b)?.id;
   if (a.kind === "array") return b.kind === "array" && sameType(a.element, b.element);
   if (a.kind === "wildcard") {
     if (b.kind !== "wildcard") return false;
@@ -356,11 +413,7 @@ export function containsTypeArg(target: JavaType, source: JavaType, rel: TypeRel
  */
 export function isAssignableStrict(target: JavaType, source: JavaType, rel: TypeRelations): boolean {
   if (target.kind === "error" || source.kind === "error") return true;
-  if (source.kind === "function" && target.kind !== "wildcard") return source.suits(target);
-  // A parameter of type `T` of something like `ArrayList<? extends A>`.
-  if (target.kind === "wildcard") {
-    return target.isLower && target.bound !== null ? isAssignableStrict(target.bound, source, rel) : source.kind === "null";
-  }
+  if (source.kind === "function") return source.suits(target);
   const choices = choicesOf(source);
   if (choices !== undefined) return choices.every((choice) => isAssignableStrict(target, choice, rel));
   if (target.kind === "primitive" && source.kind === "primitive") {
@@ -369,6 +422,16 @@ export function isAssignableStrict(target: JavaType, source: JavaType, rel: Type
   if (source.kind === "null") return isReferenceType(target);
   // `take(nothing(null))`: the call can still give an object of any class.
   if (source.kind === "class" && source.openness === "unknown" && source.typeArgs === undefined) return isReferenceType(target);
+  // A parameter of type `T` of something like `ArrayList<? extends A>`.
+  const captured = captureOf(target);
+  if (captured !== undefined) {
+    const own = captureOf(source);
+    return (
+      own?.id === captured.id ||
+      (own !== undefined && isAssignableStrict(target, own.upper, rel)) ||
+      (captured.lower !== null && isAssignableStrict(captured.lower, source, rel))
+    );
+  }
   if (target.kind === "class") {
     if (target.typeParam !== undefined) {
       if (source.kind !== "class" || source.typeParam === undefined) return false;
@@ -400,13 +463,18 @@ export function isAssignableStrict(target: JavaType, source: JavaType, rel: Type
   return target.kind === source.kind;
 }
 
+/** Whether a method that returns `own` can take the place of one that returns `wanted` (JLS §8.4.5). */
+export function canReplaceReturnType(own: JavaType, wanted: JavaType, rel: TypeRelations): boolean {
+  if (own.kind === "error" || wanted.kind === "error") return true;
+  return isReferenceType(own) && isReferenceType(wanted) ? isAssignableStrict(wanted, own, rel) : typesEqual(own, wanted);
+}
+
 /**
  * Check whether a value of type `source` can be assigned to a slot of type `target`
  * via identity, primitive widening, boxing/unboxing, null conversion, or reference subtyping (JLS §5.2).
  */
 export function isAssignable(target: JavaType, source: JavaType, rel: TypeRelations): boolean {
   if (isAssignableStrict(target, source, rel)) return true;
-  if (target.kind === "wildcard") return target.isLower && target.bound !== null && isAssignable(target.bound, source, rel);
   const choices = choicesOf(source);
   if (choices !== undefined) return choices.every((choice) => isAssignable(target, choice, rel));
   if (source.kind === "primitive") return isReferenceType(target) && isAssignableStrict(target, boxedType(source), rel);
@@ -429,6 +497,8 @@ function areDistinct(a: JavaType, b: JavaType, rel: TypeRelations): boolean {
 
 /** The class a cast to this type checks at run time (JLS §4.6). */
 export function erasedType(t: JavaType): JavaType {
+  const captured = captureOf(t);
+  if (captured !== undefined) return erasedType(captured.upper);
   if (t.kind === "array") {
     const element = erasedType(t.element);
     return element === t.element ? t : makeArrayType(element);
@@ -447,6 +517,8 @@ export function canCast(
   isInterface?: (className: string) => boolean,
   isFinalClass?: (className: string) => boolean,
 ): boolean {
+  const [known, knownSource] = [withoutCaptures(target), withoutCaptures(source)];
+  if (known !== target || knownSource !== source) return canCast(known, knownSource, rel, isInterface, isFinalClass);
   if (target.kind === "error" || source.kind === "error") return true;
   if (isNumericType(target) && isNumericType(source)) return true;
   if (isAssignable(target, source, rel)) return true;

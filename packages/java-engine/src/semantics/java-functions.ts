@@ -180,6 +180,7 @@ class $NullComparator<T> implements Comparator<T> {
     if (b == null) { return nullFirst ? 1 : -1; }
     return real == null ? 0 : real.compare(a, b);
   }
+  public Comparator<T> reversed() { return new $NullComparator<T>(!nullFirst, real == null ? null : real.reversed()); }
   public Comparator<T> thenComparing(Comparator<? super T> other) {
     OideInternal.requireNonNull(other);
     return new $NullComparator<T>(nullFirst, real == null ? other : real.thenComparing(other));
@@ -249,11 +250,14 @@ function numberInterfaces(name: string, type: string): [string, string][] {
   ];
 }
 
-/** Methods of the collections that call a function of the program. */
-const METHODS_WITH_FUNCTIONS = "forEach|removeIf|replaceAll|sort|compute|computeIfAbsent|computeIfPresent|merge";
+/** Methods of the collections that take a function or give a `Comparator`. A test compares the list with the library. */
+const METHODS_WITH_FUNCTIONS: readonly string[] = [
+  "comparingByKey", "comparingByValue", "compute", "computeIfAbsent", "computeIfPresent", "forEach", "forEachRemaining",
+  "merge", "removeIf", "replaceAll", "sort",
+];
 
 const NAMES = new RegExp(`\\b(?:${[...SOURCES.keys()].join("|")})\\b`, "g");
-const USE_OF_FUNCTIONS = new RegExp(`->|::|\\b(?:${METHODS_WITH_FUNCTIONS})\\b|${NAMES.source}`);
+const USE_OF_FUNCTIONS = new RegExp(`->|::|\\b(?:${METHODS_WITH_FUNCTIONS.join("|")})\\b|${NAMES.source}`);
 
 /** Whether a program with this file needs the parts of the library that work with functions. */
 export function usesFunctions(source: string): boolean {

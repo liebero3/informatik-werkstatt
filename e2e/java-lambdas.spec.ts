@@ -80,4 +80,20 @@ test.describe("Java: lambda expressions and method references (#224)", () => {
     await expect(list).toContainText("name");
     expect(pageErrors).toEqual([]);
   });
+
+  test("completes names with umlauts behind `::`", async ({ page }) => {
+    const pageErrors = trackPageErrors(page);
+    await openWorkshop(page, SOURCE.replace("record Person(", "record Übung(int größe) { }\n  record Person("));
+    await page.locator(".cm-line", { hasText: "liste.removeIf" }).click();
+    await page.keyboard.press("End");
+    await page.keyboard.press("Enter");
+    await page.keyboard.type("java.util.function.Function<Übung, Integer> f = Übung::grö");
+    const list = page.locator(".cm-tooltip-autocomplete");
+    await expect(list.getByRole("option")).toHaveCount(1);
+    await expect(list).toContainText("größe");
+    await page.keyboard.type("ß");
+    await list.getByRole("option", { name: "größe" }).click();
+    await expect(page.locator(".cm-line", { hasText: "Übung::" })).toHaveText(/= Übung::größe$/);
+    expect(pageErrors).toEqual([]);
+  });
 });

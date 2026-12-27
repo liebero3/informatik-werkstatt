@@ -77,6 +77,10 @@ interface Knowledge {
 /** Behind a `return` or an endless loop everything holds. */
 const NEVER: Knowledge = { isSet: true, isUnset: true };
 
+function isNever({ isSet, isUnset }: Knowledge): boolean {
+  return isSet && isUnset;
+}
+
 function either(a: Knowledge, b: Knowledge): Knowledge {
   return { isSet: a.isSet && b.isSet, isUnset: a.isUnset && b.isUnset };
 }
@@ -345,13 +349,24 @@ class AssignmentFlow {
     const block = children.find((c) => c.kind === SyntaxKind.Block);
     const catches = children.filter((c) => c.kind === SyntaxKind.CatchClause);
     const last = children.find((c) => c.kind === SyntaxKind.FinallyClause);
+    const outer = this.goals;
+    if (last !== undefined) this.goals = outer.map((goal) => ({ ...goal, afterBreak: NEVER, afterContinue: NEVER }));
     let after = block === undefined ? before : this.run(block, before);
     const atCatch = { ...before, isUnset: before.isUnset && !this.isAssignedIn(block) };
     for (const clause of catches) after = either(after, this.run(clause, atCatch));
     if (last === undefined) return after;
+    const jumps = this.goals;
+    this.goals = outer;
     const isTouched = [block, ...catches].some((part) => this.isAssignedIn(part));
     const atEnd = this.run(last, { ...before, isUnset: before.isUnset && !isTouched });
-    return { isSet: after.isSet || atEnd.isSet, isUnset: after.isUnset && atEnd.isUnset };
+    const throughEnd = (state: Knowledge): Knowledge => ({ isSet: state.isSet || atEnd.isSet, isUnset: state.isUnset && atEnd.isUnset });
+    // A jump out of the `try` block runs `finally` first.
+    if (!isNever(atEnd)) jumps.forEach(({ afterBreak, afterContinue }, i) => {
+      const goal = outer[i]!;
+      if (!isNever(afterBreak)) goal.afterBreak = either(goal.afterBreak, throughEnd(afterBreak));
+      if (!isNever(afterContinue)) goal.afterContinue = either(goal.afterContinue, throughEnd(afterContinue));
+    });
+    return throughEnd(after);
   }
 
   private runSwitch(node: SyntaxNode, before: Knowledge): Knowledge {

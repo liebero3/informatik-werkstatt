@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { compileAndRunJavaWithStdlib } from "../stdlib/index.js";
+import { parseJava, SyntaxKind, type SyntaxNode } from "../syntax/index.js";
+import { compileAndRunJavaWithStdlib, getStdlibSources } from "../stdlib/index.js";
+import { functionInterfaceNames, usesFunctions } from "./java-functions.js";
+import { getLibraryInterfaces } from "./java-interfaces.js";
 
 // Which programs are accepted and what they print is compared with real Java in
 // `oracle-differential.test.ts`. This file covers how the messages explain what is wrong.
@@ -7,6 +10,7 @@ import { compileAndRunJavaWithStdlib } from "../stdlib/index.js";
 const CLASSES = `import java.util.*; import java.util.function.*;
 interface Two { void a(); void b(); }
 interface Same { <T> T f(T t); }
+interface Pair<A, B extends A> { B other(A a); }
 abstract class Shape { abstract int area(int a); }
 class Point { final int x; Point(int x) { this.x = x; } int getX() { return x; } static int zero(Point p) { return 0; } }
 `;
@@ -62,6 +66,15 @@ describe("variables from outside a lambda expression", () => {
     expect(inMain("int n; if (args.length > 0) n = 1; else n = 2; Runnable r = () -> System.out.println(n);")).toEqual([]);
     expect(errorsIn("public class Main { int n; Runnable r = () -> n++; }")).toEqual([]);
   });
+
+  it.each([
+    "end: { try { break end; } finally { n = 1; } }",
+    "end: { try { throw new RuntimeException(); } catch (RuntimeException e) { break end; } finally { n = 1; } }",
+    "do { try { continue; } finally { n = 1; } } while (false);",
+    "int m = switch (args.length) { default -> { try { yield 1; } finally { n = 1; } } };",
+  ])("get their value on every way through `finally`: %s", (jump) => {
+    expect(inMain(`int n; ${jump} Runnable r = () -> System.out.println(n);`)).toEqual([]);
+  });
 });
 
 describe("places a lambda expression does not fit into", () => {
@@ -71,6 +84,7 @@ describe("places a lambda expression does not fit into", () => {
     ["Shape s = a -> a;", /^1: Ein Lambda-Ausdruck passt nicht zum Typ 'Shape'\./],
     ["Two t = () -> { };", /^1: .* 'Two', weil es mehrere Methoden ohne Inhalt hat\. .* In 'Two' sind es: a\(\), b\(\)\./],
     ["Same s = x -> x;", /^1: .* 'Same'\. Die Methode 'f\(Object\)' hat einen eigenen Typparameter/],
+    ["Pair<Shape, ?> p = s -> s;", /^1: Ein Lambda-Ausdruck passt nicht zum Typ 'Pair<Shape, \?>'\. .*Schreibe dort einen bestimmten Typ\./],
     ["Two t = Main::new;", /^1: Ein Methodenverweis passt nicht zum Interface 'Two'/],
   ])("%s", (statement, message) => {
     const errors = inMain(statement);
@@ -91,6 +105,10 @@ describe("lambda expressions that do not match the method of the interface", () 
     ["l.sort((a, b) -> a.compareTo(b) > 0);", /^2: Typfehler: 'boolean' passt nicht zu erwartetem Typ 'int'\./],
     ["l.sort(Comparator.comparing(s -> s.size()));", /^2: Unbekanntes Symbol: Methode 'String\.size' wurde nicht gefunden\./],
     ["IntBinaryOperator f = (int a, b) -> a;", /^2: Entweder haben alle Parameter eines Lambda-Ausdrucks einen Typ oder keiner\./],
+    ["IntBinaryOperator f = (var a, b) -> a;", /^2: Entweder haben alle Parameter eines Lambda-Ausdrucks einen Typ oder keiner\. .*'var'/],
+    ["Function<int[], Integer> f = (var a[]) -> 1;", /^2: 'var' kann nicht zusammen mit '\[\]' oder '\.\.\.' stehen\./],
+    ["Consumer<?> c = (int x) -> { };", /^2: Typfehler: 'int' passt nicht zu erwartetem Typ 'Object'\./],
+    ["l.forEach((int x) -> { });", /^2: Typfehler: 'int' passt nicht zu erwartetem Typ 'String'\./],
   ])("%s", (statement, message) => {
     const errors = inMain(LIST + statement);
     expect(errors).toHaveLength(1);
@@ -98,8 +116,50 @@ describe("lambda expressions that do not match the method of the interface", () 
   });
 });
 
+describe("functions for objects whose exact type is unknown", () => {
+  const LISTS =
+    "ArrayList<? extends Shape> some = new ArrayList<>(); ArrayList<? super Point> places = new ArrayList<Object>(); HashMap<String, ? extends Point> map = new HashMap<>();\n";
+
+  it.each([
+    ["some.replaceAll(s -> places.get(0));", /^2: Typfehler: 'Object' passt nicht zu erwartetem Typ '\? extends Shape'\./],
+    ["some.replaceAll((Shape s) -> s);", /^2: Typfehler: 'Shape' passt nicht zu erwartetem Typ '\? extends Shape'\./],
+    ["places.forEach((Point p) -> { });", /^2: Typfehler: 'Point' passt nicht zu erwartetem Typ 'Object'\./],
+    ["places.forEach(p -> { Point q = p; });", /^2: Typfehler: 'Object' passt nicht zu erwartetem Typ 'Point'\./],
+    ["Comparator<Point> c = (a, b) -> 0; places.sort(c);", /'\(Comparator<Point>\)' passt nicht zu erwartetem Typ '\(Comparator<\? super Object>\)'/],
+    ['map.compute("a", (k, v) -> new Point(1));', /^2: Typfehler: 'Point' passt nicht zu erwartetem Typ '\? extends Point'\./],
+  ])("%s", (statement, message) => {
+    const errors = inMain(LISTS + statement);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatch(message);
+  });
+});
+
+it("messages about unknown types say what is unknown", () => {
+  const code = `class Box<T> { T value; void copy(Box<T> other) { value = other.value; } }
+public class Main { void f(Box<? extends Shape> box, Shape shape) {
+box.copy(box);
+box.value = shape; } }`;
+  const unknown = "Welcher Typ genau für das '?' steht, ist hier nicht bekannt.";
+  expect(errorsIn(code)).toEqual([
+    `3: Typfehler: '(Box<? extends Shape>)' passt nicht zu erwartetem Typ '(Box<? extends Shape>)'. Hier wird ein Wert vom Typ '(Box<? extends Shape>)' erwartet, aber der Ausdruck hat den Typ '(Box<? extends Shape>)'. ${unknown}`,
+    `4: Typfehler: 'Shape' passt nicht zu erwartetem Typ '? extends Shape'. Hier wird ein Wert vom Typ '? extends Shape' erwartet, aber der Ausdruck hat den Typ 'Shape'. ${unknown}`,
+  ]);
+});
+
+describe("arrays of generic types", () => {
+  it.each(["IntFunction<ArrayList<String>[]> f = ArrayList<String>[]::new;", "ArrayList<String>[] a = {null};", "ArrayList<String>[][] a = {{null}};"])(
+    "%s",
+    (statement) => {
+      const errors = inMain(statement);
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toMatch(/^1: Java kann kein Array mit Elementen vom Typ 'ArrayList<String>' erzeugen\./);
+    },
+  );
+});
+
 describe("method references that do not match", () => {
   it.each([
+    ["BiFunction<Integer, Integer, int[]> f = int[]::new;", /^1: Der Methodenverweis 'int\[\]::new' passt hier nicht\./],
     ["Supplier<Point> s = Point::new;", /^1: Der Methodenverweis 'Point::new' passt hier nicht\. .* mit \(\) aufrufen lassen\./],
     ["Comparator<String> c = String::length;", /^1: Der Methodenverweis 'String::length' passt hier nicht\. .*'compare\(String, String\)'/],
     ["Function<Point, Integer> f = new Point(1)::zero;", /^1: 'new Point\(1\)::zero' ist eine statische Methode\. .*den Namen der Klasse/],
@@ -171,5 +231,35 @@ public class Main {
 }`);
     expect(res.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
     expect(res.stdout).toBe("own\n[1]\n");
+  });
+});
+
+describe("the parts of the library that work with functions", () => {
+  // The workshop's own helpers, which programs cannot name, start with `$`.
+  const names = functionInterfaceNames().filter((name) => !name.startsWith("$"));
+  const functionTypes = new RegExp(`^[^{]*\\b(?:interface|class) (?:\\$|(?:${names.join("|")})\\b)`);
+  /** Public methods of the collections for a program with this text. */
+  const libraryMethods = (source: string): Set<string> => {
+    const files = [{ uri: "ws:///Main.java", source: `class Main { ArrayList<String> l; HashMap<String, String> m; Map.Entry<String, String> e; ${source} }` }];
+    const library = [...files, ...getStdlibSources(files)];
+    const names = new Set<string>();
+    const visit = (node: SyntaxNode): void => {
+      const text = node.text().trim();
+      if (functionTypes.test(text)) return;
+      if (node.kind === SyntaxKind.MethodDecl && !text.startsWith("private")) names.add(/([\w$]+)\s*\(/.exec(text)![1]!);
+      node.children().forEach(visit);
+    };
+    for (const text of [...library.slice(1).map((f) => f.source), getLibraryInterfaces(library, new Set()).source]) {
+      visit(parseJava(text).root);
+    }
+    return names;
+  };
+
+  it("are there as soon as a program uses one of their methods", () => {
+    const plain = libraryMethods("");
+    const all = libraryMethods("Object o = () -> 1; Object sort;");
+    const added = [...all].filter((name) => !plain.has(name));
+    expect(added).toEqual(expect.arrayContaining(["comparingByKey", "forEach", "forEachRemaining", "merge", "removeIf", "sort"]));
+    expect(added.filter((name) => !usesFunctions(`x.${name}(y)`))).toEqual([]);
   });
 });

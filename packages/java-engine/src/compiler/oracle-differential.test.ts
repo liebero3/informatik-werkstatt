@@ -3821,6 +3821,51 @@ const FUNCTION_COMPILE_ERRORS: readonly string[] = [
   "new ArrayList<P>().sort(Comparator.naturalOrder());",
   "ArrayList<Integer> l = new ArrayList<>(); l.sort(Comparator.comparing(String::length));",
   "ArrayList<Object> l = new ArrayList<>(); l.replaceAll(String::length);",
+  // What a function takes has to fit the interface.
+  "Consumer<?> c = (int x) -> { };",
+  "ArrayList<Integer> l = new ArrayList<>(); l.forEach((int x) -> { });",
+  "ArrayList<Integer> l = new ArrayList<>(); l.forEach((String x) -> { });",
+  "Consumer<? extends Number> c = (String x) -> { };",
+  "unclear((String s) -> { });",
+  "IntBinaryOperator f = (var a, b) -> a;",
+  "IntBinaryOperator f = (var a, int b) -> a;",
+  "Function<int[], Integer> f = (var a[]) -> 1;",
+  "Function<int[], Integer> f = (var... a) -> 1;",
+  "Runnable r = System.out::println; Supplier<String> s = System.out::println;",
+  "both(System.out::println);",
+  "Function<String, Integer> f = String::substring;",
+  "BiFunction<Integer, Integer, int[]> f = int[]::new;",
+  "Supplier<int[]> f = int[]::new;",
+  "Function<String, int[]> f = int[]::new;",
+  "IntFunction<ArrayList<String>[]> f = ArrayList<String>[]::new;",
+  "ArrayList<String>[] a = {new ArrayList<String>()};",
+  "Function<Integer, Integer>[] a = {x -> x};",
+  "int x; while (true) { try { break; } finally { x = 1; } } Runnable r = () -> take(x);",
+  // Nobody knows which type `?` stands for.
+  "ArrayList<? extends Number> l = new ArrayList<Integer>(); l.replaceAll(n -> 1.5);",
+  "ArrayList<? extends Number> l = new ArrayList<Integer>(); l.replaceAll((Number n) -> n);",
+  "ArrayList<? extends Number> l = new ArrayList<Integer>(); l.replaceAll(n -> { Number m = n; return m; });",
+  "ArrayList<? extends Number> l = new ArrayList<Integer>(); l.replaceAll(n -> l.get(0));",
+  "ArrayList<? extends Number> l = new ArrayList<Integer>(); UnaryOperator<Number> f = n -> 1.5; l.replaceAll(f);",
+  "ArrayList<? extends String> l = new ArrayList<String>(); l.replaceAll(String::trim);",
+  "ArrayList<? extends Number> l = new ArrayList<Integer>(); l.forEach(n -> { n = 1.5; });",
+  "ArrayList<? extends Number> l = new ArrayList<Integer>(); change(l, n -> 1.5);",
+  "ArrayList<? extends Number> l = new ArrayList<Integer>(); ArrayList<? extends Number> m = new ArrayList<Double>(); mix(l, m);",
+  "ArrayList<? super Integer> l = new ArrayList<Object>(); l.forEach((Integer n) -> { });",
+  "ArrayList<? super Integer> l = new ArrayList<Object>(); l.forEach(n -> { int m = n; });",
+  "ArrayList<? super Integer> l = new ArrayList<Object>(); Comparator<Integer> c = (a, b) -> 0; l.sort(c);",
+  "ArrayList<? super Integer> l = new ArrayList<Object>(); l.replaceAll(n -> 1.5);",
+  "ArrayList<? super Runnable> l = new ArrayList<Object>(); l.add(() -> { });",
+  "HashMap<String, ? extends Number> m = new HashMap<String, Integer>(); m.compute(\"a\", (k, v) -> 1.5);",
+  "HashMap<String, ? extends Number> m = new HashMap<String, Integer>(); m.getOrDefault(\"a\", 1.5);",
+  "Function<? super Integer, ?> f = x -> x; f.compose((String s) -> \"a\");",
+  "Predicate<? super String> p = x -> true; Predicate<String> q = x -> true; p.and(q);",
+  "Holder<? extends Number> h = new Holder<Integer>(); h.value = 1.5;",
+  "Holder<? extends Number> h = new Holder<Integer>(); h.copy(new Holder<Number>());",
+  "Holder<? extends Number> h = new Holder<Integer>(); h.copy(h);",
+  "Ranked<?> r = null; r.best.compareTo(\"a\");",
+  "ArrayList<Holder<Integer>> l = new ArrayList<>(); Iterable<? extends Holder<? extends Number>> m = l; m.forEach(h -> { h.value = 1.5; });",
+  "Pair<Number, ?> p = n -> 1;",
 ];
 
 const GENERICS_COMPILE_ERROR_CASES: readonly (readonly [name: string, source: string])[] = [
@@ -3874,12 +3919,22 @@ const ALL_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
           interface Same { <T> T f(T t); }
           abstract class Abs { abstract int f(int a); }
           class P { P(int x) { } int x() { return 1; } static int st(P p) { return 1; } }
+          interface TextUser { void use(String s); }
+          interface Pair<A, B extends A> { B other(A a); }
+          class Ranked<T extends Comparable<T>> { T best; }
+          class Holder<T> { T value; void copy(Holder<T> other) { value = other.value; } }
           public class Main {
             int field = 1;
             static void take(Object o) { }
             static void over(Consumer<String> c) { }
             static void over(Function<String, Integer> f) { }
             static void open() throws Exception { }
+            static void unclear(Consumer<? super Integer> c) { }
+            static void unclear(TextUser c) { }
+            static void both(Consumer<String> c) { }
+            static void both(Runnable r) { }
+            static <T> void change(ArrayList<T> l, UnaryOperator<T> f) { }
+            static <T> void mix(ArrayList<T> a, ArrayList<T> b) { }
             public static void main(String[] args) { ${statements} }
           }`,
       },
