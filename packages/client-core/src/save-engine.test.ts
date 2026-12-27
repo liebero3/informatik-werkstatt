@@ -664,6 +664,16 @@ describe("SaveEngine recovery", () => {
     engine.dispose();
   });
 
+  it.each([409, 423])("does not repeat a save refused with HTTP %i and no JSON", async (status) => {
+    const { engine, requests } = setupEngine(async () => new Response("", { status }));
+    engine.markDirty("ws", "f", "v1");
+    await engine.flushFile("ws", "f");
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(requests).toHaveLength(1);
+    expect(engine.getFileState("ws", "f")?.lastFailureKind).toBe("error");
+    engine.dispose();
+  });
+
   it.each(["conflict", "exam_late_save"] as const)("does not repeat a save after %s", async (outcome) => {
     const { engine, requests, pageEvents } = setupEngine(async () =>
       jsonResponse({ outcome, version: 9, contentSha256: SHA, showcaseOptOut: false }, 409),
@@ -1016,6 +1026,7 @@ describe("SaveEngine recovery", () => {
   it.each([
     ["HTTP 413", () => new Response("", { status: 413 })],
     ["HTTP 423 without a save result", () => new Response("{}", { status: 423 })],
+    ["HTTP 409 without JSON", () => new Response("Locked", { status: 409 })],
     ...(["conflict", "exam_late_save"] as const).map(
       (outcome) =>
         [
@@ -1108,6 +1119,64 @@ describe("SaveEngine recovery", () => {
     engine.markDirty("ws", "f", "v2");
     await engine.flushFile("ws", "f");
     expect(requests.at(-1)).toMatchObject({ content: "v2", expectedVersion: 5, clientSeq: 2 });
+    engine.dispose();
+  });
+
+  it("reports nothing for an old baseline when clearing the journal takes longer", async () => {
+    for (const isCleared of [true, false]) {
+      const report = vi.fn();
+      const cleared = Promise.withResolvers<void>();
+      const journal = new MemoryOnlyDirtyJournal();
+      const { engine } = setupEngine(async (request) => savedResponse(request), {
+        dirtyJournal: journal,
+        onSaved: report,
+        onError: report,
+      });
+      vi.spyOn(journal, "delete").mockReturnValueOnce(cleared.promise);
+      engine.markDirty("ws", "f", "v1");
+      const flush = engine.flushFile("ws", "f");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(journal.delete).toHaveBeenCalledTimes(1);
+      engine.registerFile({ workspaceId: "ws", fileId: "f", content: "server", version: 5 });
+      if (isCleared) {
+        cleared.resolve();
+      } else {
+        cleared.reject(new Error("journal unavailable"));
+      }
+      await flush;
+      expect(report).not.toHaveBeenCalled();
+      engine.dispose();
+    }
+  });
+
+  it("starts afresh after a conflict that followed failed attempts", async () => {
+    let attempt = 0;
+    const { engine, requests, pageEvents } = setupEngine(
+      async () => {
+        attempt += 1;
+        return attempt === 3
+          ? jsonResponse(
+              { outcome: "conflict", version: 9, contentSha256: SHA, showcaseOptOut: false },
+              409,
+            )
+          : new Response("", { status: 503 });
+      },
+      { random: () => 1 },
+    );
+    engine.markDirty("ws", "f", "v1");
+    await engine.flushFile("ws", "f");
+    await vi.advanceTimersByTimeAsync(4_000 + 8_000);
+    expect(engine.getFileState("ws", "f")?.lastFailureKind).toBe("conflict");
+
+    engine.resolveConflict("ws", "f", "merged", 9);
+    const event = new Event("beforeunload", { cancelable: true });
+    pageEvents.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(false);
+
+    await engine.flushFile("ws", "f");
+    expect(requests).toHaveLength(4);
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(requests).toHaveLength(5);
     engine.dispose();
   });
 

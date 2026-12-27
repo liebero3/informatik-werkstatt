@@ -111,11 +111,25 @@ test.describe("Saving recovers on its own", () => {
     await page.unroute(/\/collab\/join$/);
     await expect(statusBar(page).getByText("Gespeichert")).toBeVisible();
 
+    // The same holds if that text is already saved, but the shared text was read before.
+    await page.route(/\/files\/\d+\/state$/, async (route) => {
+      const response = await route.fetch();
+      const saved = page.waitForResponse((res) => res.request().method() === "PUT" && res.ok());
+      await typeAtStart(page, "LATE");
+      await saved;
+      await expect(statusBar(page).getByText("Gespeichert")).toBeVisible();
+      await route.fulfill({ response });
+    });
+    await startPairProgramming();
+    await expect(hint).toContainText("noch nicht alles gespeichert");
+    await expect(editorText(page)).toContainText("LATEMORESOLO");
+    await page.unroute(/\/files\/\d+\/state$/);
+
     await startPairProgramming();
     await expect(page.getByRole("button", { name: "Link kopieren" })).toBeVisible();
-    expect(joins).toHaveLength(2);
+    expect(joins).toHaveLength(3);
     await expect(hint).toHaveCount(0);
-    await expect(editorText(page)).toContainText("MORESOLO");
+    await expect(editorText(page)).toContainText("LATEMORESOLO");
   });
 
   test("closing the tab asks first while a large file is unsaved", async ({ page }) => {

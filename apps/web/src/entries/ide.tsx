@@ -2481,6 +2481,7 @@ function IdeApp() {
       if (saved?.ok !== true) {
         throw new Error(COLLAB_UNSAVED_MESSAGE);
       }
+      const savedSeq = saveEngine.getFileState(targetWsId, targetFileId)?.clientSeq;
 
       // Lazy-load CollabClient + FetchSSEClient only when collaboration is activated.
       const collabMod = await import("./collab-client.js");
@@ -2799,8 +2800,11 @@ function IdeApp() {
         return;
       }
 
-      // Something was typed while joining.
-      if (saveEngine.hasPendingOrFailedChanges(targetWsId)) {
+      // Something was typed while joining; even if it is saved by now, fileState may lack it.
+      if (
+        saveEngine.hasPendingOrFailedChanges(targetWsId) ||
+        saveEngine.getFileState(targetWsId, targetFileId)?.clientSeq !== savedSeq
+      ) {
         throw new Error(COLLAB_UNSAVED_MESSAGE);
       }
 

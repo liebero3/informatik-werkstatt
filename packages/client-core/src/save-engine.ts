@@ -818,6 +818,7 @@ export class SaveEngine {
         state.saveTimer = null;
       }
       state.lastFailureKind = "conflict";
+      state.retryCount = 0;
       this.onConflict?.({
         workspaceId: ack.workspaceId,
         fileId: ack.fileId,
@@ -835,6 +836,7 @@ export class SaveEngine {
         state.saveTimer = null;
       }
       state.lastFailureKind = "frozen";
+      state.retryCount = 0;
       this.onExamLateSave?.({
         workspaceId: ack.workspaceId,
         fileId: ack.fileId,
@@ -1010,7 +1012,12 @@ export class SaveEngine {
           );
           // HTTP 200 (normal), 409 (conflict / stale_client_seq), and 423 (exam frozen) can return FileSaveResponse JSON.
           if (response.ok || response.status === 409 || response.status === 423) {
-            parsedBody = await response.json();
+            parsedBody = await response.json().catch((error: unknown) => {
+              if (error instanceof SyntaxError) {
+                return undefined; // Not JSON, e.g. an error page: rejected by the schema check below.
+              }
+              throw error;
+            });
           }
         } catch (error: unknown) {
           if (abort.signal.reason === CONNECTION_RESTORED) {
@@ -1072,13 +1079,20 @@ export class SaveEngine {
           if (state.clientSeq === sentSeq) {
             state.dirty = false;
             state.lastCollectedNativeSeq = null;
+            let journalFailure: { readonly error: unknown } | null = null;
             try {
               await this.dirtyJournal.delete(state.workspaceId, state.fileId);
             } catch (error: unknown) {
+              journalFailure = { error };
+            }
+            if (this.files.get(key) !== state) {
+              return lastResponse;
+            }
+            if (journalFailure !== null) {
               this.onError?.({
                 workspaceId: state.workspaceId,
                 fileId: state.fileId,
-                error,
+                ...journalFailure,
               });
             }
           }
@@ -1132,6 +1146,7 @@ export class SaveEngine {
 
         if (outcome === "conflict") {
           state.lastFailureKind = "conflict";
+          state.retryCount = 0;
           // Preserve user's local draft untouched; stop flushing until UI resolves conflict.
           this.onConflict?.({
             workspaceId: state.workspaceId,
@@ -1146,6 +1161,7 @@ export class SaveEngine {
 
         if (outcome === "exam_late_save") {
           state.lastFailureKind = "frozen";
+          state.retryCount = 0;
           // Preserve local text without losing it; notify UI that exam is frozen.
           this.onExamLateSave?.({
             workspaceId: state.workspaceId,
