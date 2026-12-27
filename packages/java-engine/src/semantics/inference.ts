@@ -11,11 +11,13 @@ import {
   choicesOf,
   erasedType,
   isAssignableStrict,
+  isOpenFunction,
   isStringType,
   isWrapperType,
   makeArrayType,
   makeClassType,
   mentionsTypeParam,
+  opennessAt,
   sameType,
   settledType,
   substituteTypeParams,
@@ -25,6 +27,8 @@ import {
   type ClassType,
   type FunctionType,
   type JavaType,
+  type OpenCallType,
+  type Openness,
   type TypeRelations,
 } from "./types.js";
 
@@ -61,13 +65,12 @@ export function commonSuperType(types: readonly JavaType[], hierarchy: TypeHiera
   if (types.some((t) => t.kind === "function")) return TYPE_OBJECT;
   // Arrays of `make()` do not wait for each other: next to a `String[]` it is an `Object[]`.
   const known = types.filter((t) => t.kind !== "null").map((t) => (t.kind === "array" ? settledType(t) : boxedType(t)));
-  const boxed = known.map(settledType);
+  // Nothing waits for the others: `new ArrayList<>()` next to an `ArrayList<String>` is an `ArrayList<Object>`.
+  const boxed = known.map((t) => settledType((t.kind === "class" ? t.call?.alone : null) ?? t));
   const [first] = boxed;
   if (first === undefined) return TYPE_NULL;
   if (boxed.some((t) => t.kind === "error" || t.kind === "void")) return boxed.find((t) => t.kind === "error") ?? TYPE_OBJECT;
-  // `new ArrayList<>()` next to an `ArrayList<String>` becomes one as well.
-  const byCertainty = [...known.filter((t) => !isOpenType(t)), ...known.filter(isOpenType)];
-  const widest = byCertainty.map(settledType).find((candidate) => known.every((t) => isAssignableStrict(candidate, t, hierarchy)));
+  const widest = boxed.find((candidate) => boxed.every((t) => isAssignableStrict(candidate, t, hierarchy)));
   if (widest !== undefined) return widest;
   if (boxed.every((t) => t.kind === "array")) {
     const elements = boxed.map((t) => t.element);
@@ -111,9 +114,15 @@ export interface InferableParam {
 export interface InferredTypes {
   readonly types: ReadonlyMap<string, JavaType>;
   /** How far a place can still change the type arguments of the result, `null` if not at all. */
-  readonly openness: NonNullable<ClassType["openness"]> | null;
+  readonly openness: Openness | null;
+  /** The same for each type parameter in the result that is still open. */
+  readonly openParams: ReadonlyMap<string, Openness>;
+  /** Type parameters that only the result of a lambda expression without types says something about. */
+  readonly vague: ReadonlySet<string>;
   /** Type parameters about which nothing at all is known. */
   readonly guessed: ReadonlySet<string>;
+  /** Only for a result `T` whose values come from calls that the place still changes: see `ClassType.call`. */
+  readonly call?: OpenCallType | null;
   /** Type parameters without a type that has a name: `T extends Comparable<T>` and nothing else is known. */
   readonly unnamed: ReadonlySet<string>;
   /**
@@ -137,17 +146,35 @@ interface Bounds {
   readonly unnamed: JavaType[];
 }
 
+interface OpenFunction {
+  readonly shape: FunctionShape;
+  /** The code does not name the types of its parameters, so they have to be known before. */
+  readonly needsTypes: boolean;
+  /** Types of the results if the type parameters have these types. */
+  resultsFor(types: ReadonlyMap<string, JavaType>): readonly JavaType[];
+}
+
 class Inference {
   private readonly bounds = new Map<string, Bounds>();
   private readonly notUnboxed = new Set<string>();
   private readonly params: readonly InferableParam[];
   private readonly hierarchy: TypeHierarchy;
   /** Lambda expressions and method references whose results still have to be looked at. */
-  private readonly functions: { readonly source: FunctionType; readonly shape: FunctionShape }[] = [];
+  private readonly functions: OpenFunction[] = [];
+  /** Values of `c ? a : b` with such code in them that go to the place of a type parameter directly. */
+  private readonly waiting: { readonly choices: readonly JavaType[]; readonly place: JavaType }[] = [];
   /** Parameters that a lambda expression or method reference goes to directly. */
   private readonly functionPlaces = new Set<string>();
   /** Parameters of lambda expressions had to get a type although nothing is known about it. */
   private readonly assumed = new Set<string>();
+  /** Parameters that got their type only because a lambda expression needed it; the place can still ask for another one. */
+  private readonly chosen = new Set<string>();
+  /** Parameters that only the result of a lambda expression without types says something about. */
+  private readonly vague = new Set<string>();
+  /** Parameters that a lambda expression says something about whose own parameters had to be guessed. */
+  private readonly unsure = new Set<string>();
+  /** Parameters whose values come from an inner call that cannot say yet what it gives, or gives back what it takes. */
+  private readonly unclear = new Set<string>();
   /** Only what the arguments say by themselves counts, not what follows from the parameter types. */
   private readonly isForChoice: boolean;
 
@@ -166,7 +193,15 @@ class Inference {
   below(sub: JavaType, sup: JavaType): void {
     const choices = choicesOf(sub);
     if (choices !== undefined) {
-      for (const choice of choices) this.below(choice, sup);
+      const places = this.boundsOf(sup);
+      if (places !== undefined && choices.some(isOpenFunction)) {
+        // `pick(f, c ? g : x -> x)`: what `T` is follows from the other arguments, if they say something.
+        if (!this.isForChoice) this.waiting.push({ choices, place: sup });
+        return;
+      }
+      // `c ? Function.identity() : x -> x + 1` does not count while Java chooses (JLS §15.12.2.2).
+      const isLater = this.isForChoice && choices.some((t) => t.kind === "function" && t.paramTypes === null);
+      for (const choice of choices) if (!isLater || !isOpenType(choice)) this.below(choice, sup);
       return;
     }
     if (sub.kind === "function") {
@@ -195,19 +230,30 @@ class Inference {
     }
     if (sub.kind !== "class" || sup.kind !== "class" || sup.typeArgs === undefined) return;
     if (sub.call !== undefined) this.connect(sub.call, sup);
-    if (sub.openness === "unknown") return;
+    if (sub.call?.typeFor !== undefined) this.addCall(sub.call.typeFor, sup);
     const seen = this.hierarchy.asSuper(sub, sup.name);
     sup.typeArgs.forEach((arg, i) => {
       const own = seen?.typeArgs?.[i];
       if (own === undefined) return;
-      if (sub.openness === "limited") {
+      const openness = opennessAt(sub, sup.name, i, this.hierarchy);
+      if (this.isForChoice && sub.call !== undefined) {
+        // What a lambda expression gives does not count yet (JLS §15.12.2.2).
+        const declared = this.hierarchy.asSuper(sub.call.declared, sup.name)?.typeArgs?.[i];
+        if (declared !== undefined && mentionsTypeParam(declared, sub.call.vague)) {
+          const place = arg.kind !== "wildcard" ? arg : arg.isLower ? null : arg.bound;
+          if (place !== null && this.boundsOf(place) !== undefined) this.unclear.add((place as ClassType).typeParam!);
+          return;
+        }
+      }
+      if (openness === "unknown") return;
+      if (openness === "limited") {
         // `nullsFirst(comparing(Person::name))`: it compares nothing but persons.
         const wanted = arg.kind === "wildcard" ? (arg.isLower ? arg.bound : null) : arg;
         if (wanted !== null) this.below(wanted, upperBound(own));
         return;
       }
       // `join(listOf(1), listOf(2.5))`: both lists may still become a `List<Number>`.
-      if (sub.openness === "adjustable" && this.boundsOf(arg) !== undefined) this.below(upperBound(own), arg);
+      if (openness === "adjustable" && this.boundsOf(arg) !== undefined) this.below(upperBound(own), arg);
       else this.contained(own, arg);
     });
   }
@@ -228,11 +274,29 @@ class Inference {
       if (unnamed?.kind === "wildcard") input?.unnamed.push(upperBound(unnamed));
       // `comparing(Function.identity(), order)`: the inner call gives the same type back that it takes.
       sup.typeArgs!.forEach((given, k) => {
-        if (paramAt(i) === undefined || paramAt(i) !== paramAt(k) || given.kind !== "wildcard" || given.isLower || given.bound === null) return;
-        input?.upper.push(given.bound);
-        this.boundsOf(given.bound)?.lower.push(taken);
+        if (i === k || paramAt(i) === undefined || paramAt(i) !== paramAt(k)) return;
+        const wanted = given.kind !== "wildcard" ? given : given.isLower ? null : given.bound;
+        if (wanted === null) return;
+        for (const place of [taken, wanted]) if (this.boundsOf(place) !== undefined) this.unclear.add((place as ClassType).typeParam!);
+        if (arg.kind !== "wildcard" && given.kind !== "wildcard") {
+          this.unite(taken, wanted);
+          return;
+        }
+        input?.upper.push(wanted);
+        this.boundsOf(wanted)?.lower.push(taken);
       });
     });
+  }
+
+  /** `apply("a", Function.identity())` with a `Function<A, B>`: `A` and `B` are the same type. */
+  private unite(a: JavaType, b: JavaType): void {
+    const [known, other] = [this.boundsOf(a), this.boundsOf(b)];
+    if (known === undefined || other === undefined) {
+      this.same(a, b);
+    } else if (known !== other) {
+      for (const kind of ["equal", "lower", "upper", "open", "unnamed"] as const) known[kind].push(...other[kind]);
+      this.bounds.set((b as ClassType).typeParam!, known);
+    }
   }
 
   /** The other parameters that take the values of the parameter `key`. */
@@ -271,7 +335,27 @@ class Inference {
         if (own !== undefined && arg.kind === "wildcard" && own !== arg.bound) this.contained(own, arg);
       });
     }
-    this.functions.push({ source, shape });
+    const resultsFor = (types: ReadonlyMap<string, JavaType>): readonly JavaType[] =>
+      source.resultsFor(shape.params.map((p) => substituteTypeParams(p, types)));
+    this.functions.push({ shape, needsTypes: source.paramTypes === null, resultsFor });
+  }
+
+  /** `runWith("abc", same(x -> x.length()))`: with the type of `x`, the inner call says what it gives. */
+  private addCall(typeFor: NonNullable<OpenCallType["typeFor"]>, sup: ClassType): void {
+    const shape = this.isForChoice ? null : this.hierarchy.functionOf(sup);
+    if (shape === null) return;
+    const isInput = (arg: JavaType): boolean => this.keysIn([arg]).every((key) => this.keysIn(shape.params).includes(key));
+    const resultsFor = (types: ReadonlyMap<string, JavaType>): readonly JavaType[] => {
+      const typeArgs = sup.typeArgs!.map((arg): JavaType => (isInput(arg) ? substituteTypeParams(arg, types) : { kind: "wildcard", bound: null, isLower: false, isQuestion: true }));
+      const type = typeFor({ ...sup, typeArgs });
+      const result = type === null ? undefined : this.hierarchy.functionOf(settledType(type))?.returnType;
+      return result === undefined ? [] : [result];
+    };
+    this.functions.push({ shape, needsTypes: true, resultsFor });
+  }
+
+  private keysIn(types: readonly JavaType[]): readonly string[] {
+    return [...this.bounds.keys()].filter((key) => types.some((type) => mentionsTypeParam(type, new Set([key]))));
   }
 
   /**
@@ -279,26 +363,39 @@ class Inference {
    * before; if they depend on the result of another function, that comes first (JLS §18.5.2.2).
    */
   useFunctions(): void {
-    const keysIn = (types: readonly JavaType[]): string[] =>
-      [...this.bounds.keys()].filter((key) => types.some((type) => mentionsTypeParam(type, new Set([key]))));
+    for (const { choices, place } of this.waiting) {
+      const { equal, lower, upper } = this.boundsOf(place)!;
+      const isKnown = equal.length + lower.length + upper.length > 0;
+      for (const choice of choices) if (!isKnown || choice.kind === "function") this.below(choice, place);
+    }
     while (this.functions.length > 0) {
       const isReady = ({ shape }: { readonly shape: FunctionShape }): boolean =>
-        keysIn(shape.params).every((key) => {
+        this.keysIn(shape.params).every((key) => {
           const { equal, lower } = this.bounds.get(key)!;
-          return equal.length + lower.length > 0 || !this.functions.some((o) => o.shape !== shape && keysIn([o.shape.returnType]).includes(key));
+          return equal.length + lower.length > 0 || !this.functions.some((o) => o.shape !== shape && this.keysIn([o.shape.returnType]).includes(key));
         });
       const next = this.functions.splice(Math.max(0, this.functions.findIndex(isReady)), 1)[0]!;
-      const inputs = keysIn(next.shape.params);
+      const inputs = this.keysIn(next.shape.params);
       const { types, guessed } = this.solve(TYPE_NULL);
-      if (next.source.paramTypes === null) {
+      if (next.needsTypes) {
         for (const key of inputs) {
-          this.bounds.get(key)!.equal.push(types.get(key)!);
-          if (guessed.has(key)) this.assumed.add(key);
+          const known = this.bounds.get(key)!;
+          const united = [...this.bounds].flatMap(([k, bounds]) => (bounds === known ? [k] : []));
+          if (known.equal.length === 0) for (const k of united) this.chosen.add(k);
+          if (guessed.has(key)) for (const k of united) this.assumed.add(k);
+          known.equal.push(types.get(key)!);
         }
       }
-      const params = next.shape.params.map((p) => substituteTypeParams(p, types));
       if (next.shape.returnType.kind === "void") continue;
-      for (const result of next.source.resultsFor(params)) this.below(result, next.shape.returnType);
+      if (next.needsTypes) {
+        const isGuess = inputs.some((key) => this.assumed.has(key) || this.unsure.has(key));
+        for (const key of this.keysIn([next.shape.returnType])) {
+          const { equal, lower } = this.bounds.get(key)!;
+          if (equal.length + lower.length === 0) this.vague.add(key);
+          if (isGuess) this.unsure.add(key);
+        }
+      }
+      for (const result of next.resultsFor(types)) this.below(result, next.shape.returnType);
     }
   }
 
@@ -355,6 +452,26 @@ class Inference {
     );
   }
 
+  /** `run(person, pick(byName, same(x -> x)))`: a value whose type is settled, if the others can still become the same. */
+  private fittingAll(lower: readonly JavaType[]): JavaType | undefined {
+    const byCertainty = [...lower.filter((t) => !isOpenType(t)), ...lower.filter((t) => isOpenType(t) && t.openness !== "unknown")];
+    return byCertainty.map(settledType).find((t) => t.kind === "class" && lower.every((l) => isAssignableStrict(t, l, this.hierarchy)));
+  }
+
+  /** What is known about a result `T` with these values. It gives an only one back as it is. */
+  private callBehind(lower: readonly JavaType[], declared: ClassType, alone: JavaType): OpenCallType | null {
+    const [only] = lower;
+    if (lower.length === 1 && only?.kind === "class") return only.call ?? null;
+    if (alone.kind !== "class" || alone.typeArgs === undefined) return null;
+    const waiting = lower.flatMap((t) => (t.kind === "class" && t.call?.typeFor !== undefined ? [t.call.typeFor] : []));
+    // `pick(same(x -> 1), same(x -> 2.5))`: all of them learn from the place what `x` is.
+    const typeFor = (target: JavaType): JavaType | null => {
+      const types = waiting.flatMap((ask) => ask(target) ?? []);
+      return types.length < waiting.length ? null : commonSuperType(types, this.hierarchy);
+    };
+    return { declared, alone, openness: new Map(), vague: new Set(), ...(waiting.length === lower.length ? { typeFor } : {}) };
+  }
+
   /**
    * `Comparable<?> c = pick(1, 2.5)`: to Java the result is all that the values have in common, here a
    * `Number` as well as a `Comparable`. The one the place asks for, if it is not `common` already.
@@ -404,11 +521,17 @@ class Inference {
     const types = new Map<string, JavaType>();
     const guessed = new Set<string>();
     let openness: InferredTypes["openness"] = null;
+    let call: OpenCallType | null = null;
+    const openParams = new Map<string, Openness>();
     const intersections = new Set<string>();
     const unsolved = new Set(this.notUnboxed);
     const unnamed = new Set<string>();
     for (const { key, bound } of this.params) {
-      const { equal, lower, open } = this.bounds.get(key)!;
+      const { equal, lower: given, open } = this.bounds.get(key)!;
+      // `A` for `B`, where only the type of `A` says what it has in common with the others.
+      const named = given.map((t) => substituteTypeParams(t, types)).filter((t) => this.boundsOf(t) === undefined);
+      const lower = named.length > 0 ? named : given;
+      const isInResult = mentionsTypeParam(result, new Set([key]));
       const takers = [...this.takersOf(key)];
       const upper = takers.flatMap((k) => this.bounds.get(k)!.upper).filter((t) => !mentionsTypeParam(t, keys));
       const exact = equal.find((t) => !mentionsTypeParam(t, keys));
@@ -416,18 +539,33 @@ class Inference {
         types.set(key, exact);
         if (this.assumed.has(key)) {
           guessed.add(key);
-          if (mentionsTypeParam(result, new Set([key]))) openness = "unknown";
+          if (isInResult) {
+            openness = "unknown";
+            openParams.set(key, "unknown");
+          }
+        } else if (isInResult && this.chosen.has(key) && (lower.length > 0 || !hasTarget)) {
+          const own = lower.length > 0 ? "adjustable" : "limited";
+          openness ??= own;
+          openParams.set(key, own);
         }
       } else if (lower.length > 0) {
         const isResult = result.kind === "class" && result.typeParam === key;
-        const common = this.placeFor(lower, upper, keys) ?? commonSuperType(lower, this.hierarchy);
+        const alone = commonSuperType(lower, this.hierarchy);
+        const fitting = isResult ? this.fittingAll(lower) : undefined;
+        const wanted = this.placeFor(lower, upper, keys);
+        const isQuestion = wanted?.kind === "class" && wanted.typeArgs?.some((arg) => arg.kind === "wildcard" && arg.isQuestion === true) === true;
+        const isBetter = isQuestion && fitting !== undefined && isAssignableStrict(wanted, fitting, this.hierarchy);
+        const common = (isBetter ? fitting : wanted) ?? fitting ?? alone;
+        if (isResult && lower.some(isOpenType)) call = this.callBehind(lower, result, alone);
         const place = isResult ? this.otherCommonType(common, lower, upper, keys) : undefined;
         if (place !== undefined && lower.every((l) => isAssignableStrict(bound, l, this.hierarchy))) intersections.add(key);
         types.set(key, place ?? common);
-        const isAdjustable = isResult ? lower.some(isOpenType) : mentionsTypeParam(result, new Set([key]));
+        const isAdjustable = isResult ? lower.some(isOpenType) : isInResult;
         const isUnknown = (t: JavaType): boolean => isOpenType(t) && t.openness === "unknown";
         if (isResult && (lower.every(isUnknown) || lower.some((t) => t.kind === "array" && isUnknown(t)))) openness = "unknown";
         else if (isAdjustable) openness ??= "adjustable";
+        const isGuess = this.unsure.has(key) || given.every((t) => this.boundsOf(t) !== undefined);
+        if (isInResult) openParams.set(key, isGuess ? "unknown" : "adjustable");
       } else {
         // `larger(number(), number())` with `<T extends Comparable<T>>`: nothing says what `T` compares with.
         if (mentionsTypeParam(bound, new Set([key])) && open.some((t) => !sameType(t, TYPE_OBJECT))) unsolved.add(key);
@@ -444,14 +582,18 @@ class Inference {
           ...takers.flatMap((k) => this.bounds.get(k)!.unnamed),
           ...others.filter((p) => !sameType(erasedType(p.bound), TYPE_OBJECT)).map((p) => erasedType(p.bound)),
         ];
+        // `comparing(Function.identity(), Comparator.naturalOrder())`: Java then takes `Object`, which has no such order.
+        const needsOrder = takers.some((k) => this.bounds.get(k)!.unnamed.some((t) => !sameType(t, TYPE_OBJECT)));
+        if (this.isForChoice && this.unclear.has(key) && needsOrder) unsolved.add(key);
         const isOpen = upper.length === 0 && classes.length === 0;
         if (isOpen) guessed.add(key);
         if (upper.length === 0 && (takers.some((k) => this.bounds.get(k)!.unnamed.length > 0) || [{ key, bound }, ...others].some(isSelfBounded))) {
           unnamed.add(key);
         }
-        if ((upper.length === 0 || !hasTarget) && mentionsTypeParam(result, new Set([key]))) {
+        if ((upper.length === 0 || !hasTarget) && isInResult) {
           const isResult = result.kind === "class" && result.typeParam === key;
           openness = isOpen || isResult || openness === "unknown" ? "unknown" : "limited";
+          openParams.set(key, isOpen || isResult ? "unknown" : "limited");
         }
         const both = this.narrowest([least, ...classes, ...places]);
         const place = both === undefined ? this.narrowest(places) : undefined;
@@ -462,8 +604,13 @@ class Inference {
     // A bound or a value may name other parameters: `<A, B extends A>`.
     for (const _ of this.params) {
       for (const [key, type] of types) types.set(key, substituteTypeParams(type, types));
+      for (const { key } of this.params) {
+        const { equal, lower } = this.bounds.get(key)!;
+        const isGuess = (t: JavaType): boolean => t.kind === "class" && t.typeParam !== undefined && guessed.has(t.typeParam);
+        if (equal.length === 0 && lower.length > 0 && lower.every(isGuess)) guessed.add(key);
+      }
     }
-    return { types, openness, guessed, unnamed, intersections, unsolved };
+    return { types, openness, openParams, vague: this.vague, call, guessed, unnamed, intersections, unsolved };
   }
 }
 

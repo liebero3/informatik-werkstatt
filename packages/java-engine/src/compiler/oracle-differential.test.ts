@@ -4928,6 +4928,39 @@ const FUNCTION_COMPILE_ERRORS: readonly string[] = [
   // Type arguments behind `::` do not help Java to choose, although only one method would fit.
   "order(Comparator::<String>naturalOrder);",
   "var c = Comparator.comparing(Holder::<String>first);",
+  "Comparator<Dog> d = null; var c = last(d, Comparator.comparing(Animal::name)); c.compare(new Dog(), new Dog());",
+  "Comparator<Animal> a = null; var c = last(a, Comparator.comparing(Dog::name)); c.compare(new Dog(), new Dog());",
+  "Comparator<Animal> a = null; Comparator<Dog> c = last(a, Comparator.comparing(Dog::name));",
+  "Function<Dog, Integer> d = null; Function<String, Integer> l = null; var f = last(d, l.compose(Animal::name)); f.apply(new Dog());",
+  "Function<String, Integer> l = null; Function<Object, Integer> f = l.compose(Animal::name);",
+  "Function<String, Integer> l = null; Function<Dog, Number> f = l.compose(Animal::name);",
+  "Function<String, String> f = null; var g = last(f, Function.identity()); g.apply(\"a\");",
+  'var l = last(new ArrayList<String>(), new ArrayList<>()); l.add("x");',
+  "ArrayList<Dog> l = null; ArrayList<Animal> m = all(l, Function.identity());",
+  "ArrayList<Dog> l = null; all(l, UnaryOperator.identity()).add(new Animal());",
+  "var f = wrap((Holder<? extends String> h) -> h.value); Function<Holder<? extends String>, String> g = f;",
+  "Holder<? extends String> h = null; run(h, x -> x).copy(new Holder<String>());",
+  'Holder<? extends String> h = null; var l = all(new ArrayList<Integer>(), n -> h.value); l.add("x");',
+  "ArrayList<Dog> l = null; l.sort(Comparator.comparing(wrap(d -> d.name()), Comparator.naturalOrder()));",
+  "Comparator<String> c = Comparator.comparing(Function.identity(), Comparator.reverseOrder());",
+  "ArrayList<Dog> l = null; l.sort(Comparator.comparing(Dog::name).thenComparing(Function.identity(), Comparator.naturalOrder()));",
+  "Comparator<Dog> d = null; last(d, Comparator.comparing(Animal::name)).compare(new Dog(), new Dog());",
+  "last(new ArrayList<Integer>(), new ArrayList<>()).add(1);",
+  "Supplier<ArrayList<String>> s = ArrayList::<String>new;",
+  "Supplier<ArrayList<String>> s = ArrayList::<NoSuchType>new;",
+  "Supplier<ArrayList<String>> s = ArrayList::<int>new;",
+  "Supplier<ArrayList<String>> s = ArrayList<String>::<NoSuchType>new;",
+  "Supplier<ArrayList<String>> s = ArrayList<String>::<int>new;",
+  "Supplier<Holder> s = Holder::<String>new;",
+  "Supplier<Statics> s = Statics::<NoSuchType>new;",
+  "Supplier<Statics> s = Statics::<int>new;",
+  "IntFunction<int[]> s = int[]::<NoSuchType>new;",
+  "Function<String, Integer> s = String::<NoSuchType>length;",
+  "Function<String, Integer> s = String::<int>length;",
+  "Function<String, Integer> s = String::<HashMap<String>>length;",
+  "Supplier<Object> s = Source<String>::toString;",
+  "Supplier<Object> s = Ranked<Object>::new;",
+  "Supplier<Object> s = HashMap<String>::new;",
 ];
 
 /** Classes with functions that neither Java nor the workshop accept, because of when their code runs. */
@@ -5347,7 +5380,9 @@ const ALL_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
           interface Pair<A, B extends A> { B other(A a); }
           interface TextOrder { Comparator<String> get(); }
           class Ranked<T extends Comparable<T>> { T best; }
-          class Holder<T> { T value; void copy(Holder<T> other) { value = other.value; } static <U> U first(Holder<U> h) { return h.value; } }
+          class Holder<T> { T value; void copy(Holder<T> other) { value = other.value; } T get() { return value; } static <U> U first(Holder<U> h) { return h.value; } }
+          class Animal { String name() { return "a"; } }
+          class Dog extends Animal { }
           public class Main {
             int field = 1;
             static void take(Object o) { }
@@ -5370,6 +5405,10 @@ const ALL_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
             static void order(TextOrder s) { }
             static <T> void change(ArrayList<T> l, UnaryOperator<T> f) { }
             static <T> void mix(ArrayList<T> a, ArrayList<T> b) { }
+            static <T> T last(T a, T b) { return b; }
+            static <A, B> Function<A, B> wrap(Function<A, B> f) { return f; }
+            static <A, B> B run(A a, Function<? super A, ? extends B> f) { return f.apply(a); }
+            static <A, B> ArrayList<B> all(ArrayList<A> l, Function<A, B> f) { return new ArrayList<B>(); }
             public static void main(String[] args) { ${statements} }
           }`,
       },

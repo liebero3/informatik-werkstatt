@@ -1372,6 +1372,8 @@ export type FunctionProblem =
   | { readonly kind: "noMethod"; readonly name: string; readonly wanted: string; readonly method: string }
   | { readonly kind: "ambiguousMethod"; readonly name: string }
   | { readonly kind: "objectForStatic"; readonly name: string }
+  /** `ArrayList::<String>new`; `corrected`: what is probably meant. */
+  | { readonly kind: "typeArgumentsForNew"; readonly corrected: string }
   | { readonly kind: "wrongResult"; readonly actual: string; readonly returnType: string; readonly method: string };
 
 function describeFunctionProblem(problem: FunctionProblem, what: string): Pick<ProblemText, "headline" | "message"> {
@@ -1446,6 +1448,11 @@ function describeFunctionProblem(problem: FunctionProblem, what: string): Pick<P
       return {
         headline: `'${problem.name}' ist eine statische Methode.`,
         message: "Schreibe vor '::' den Namen der Klasse und nicht ein Objekt.",
+      };
+    case "typeArgumentsForNew":
+      return {
+        headline: "Zwischen '::' und 'new' kann hier kein Typ stehen.",
+        message: `Der Typ gehört hinter den Namen der Klasse: ${problem.corrected}.`,
       };
     case "wrongResult":
       return {

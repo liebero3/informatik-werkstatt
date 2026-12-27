@@ -182,6 +182,19 @@ describe("lsp-extension (Phase 4E / Issue #68)", () => {
       expect(res!.options[1]!.apply).toBe("enqueue(");
     });
 
+    it.each([
+      { doc: "Übung::", triggers: [".", "::"], isAsked: true },
+      { doc: "Übung:", triggers: [".", "::"], isAsked: false },
+      { doc: "q.", triggers: [".", "::"], isAsked: true },
+      { doc: "std::", triggers: undefined, isAsked: false },
+      { doc: "if x:", triggers: undefined, isAsked: false },
+    ])("asks for suggestions behind '$doc' only if the language says so", async ({ doc, triggers, isAsked }) => {
+      const provider = makeMockProvider(triggers === undefined ? {} : { completionTriggers: triggers });
+      const context = new CompletionContext(EditorState.create({ doc }), doc.length, false);
+      await createLspCompletionSource(provider)(context);
+      expect(provider.complete).toHaveBeenCalledTimes(isAsked ? 1 : 0);
+    });
+
     it("does not query provider on whitespace when not explicit, and skips when disabled", async () => {
       const provider = makeMockProvider();
       const source = createLspCompletionSource(provider);

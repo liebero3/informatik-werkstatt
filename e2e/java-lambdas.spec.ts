@@ -81,6 +81,19 @@ test.describe("Java: lambda expressions and method references (#224)", () => {
     expect(pageErrors).toEqual([]);
   });
 
+  test("suggests methods as soon as `::` is typed", async ({ page }) => {
+    const pageErrors = trackPageErrors(page);
+    await openWorkshop(page, SOURCE);
+    await page.locator(".cm-line", { hasText: "liste.removeIf" }).click();
+    await page.keyboard.press("End");
+    await page.keyboard.press("Enter");
+    await page.keyboard.type("liste.sort(Comparator.comparing(Person::");
+    const list = page.locator(".cm-tooltip-autocomplete");
+    await expect(list).toContainText("alter");
+    await expect(list).toContainText("new");
+    expect(pageErrors).toEqual([]);
+  });
+
   test("completes names with umlauts behind `::`", async ({ page }) => {
     const pageErrors = trackPageErrors(page);
     await openWorkshop(page, SOURCE.replace("record Person(", "record Übung(int größe) { }\n  record Person("));

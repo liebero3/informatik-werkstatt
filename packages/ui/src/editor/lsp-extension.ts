@@ -77,6 +77,8 @@ export interface EditorLspProvider {
   hover(source: string, offset: number): Promise<EditorHoverInfo | null>;
   signatureHelp(source: string, offset: number): Promise<EditorSignatureInfo | null>;
   readonly enabled?: boolean;
+  /** Text behind which suggestions open while typing, only `.` if missing. Java also has `::`. */
+  readonly completionTriggers?: readonly string[];
 }
 
 export interface SignatureHelpTooltipState {
@@ -490,10 +492,11 @@ export function createLspCompletionSource(
     }
     const word = context.matchBefore(/[\p{L}_$][\p{L}\p{N}_$]*/u);
     const beforePos = word !== null ? word.from : context.pos;
-    const afterDot =
-      beforePos > 0 && context.state.doc.sliceString(beforePos - 1, beforePos) === ".";
+    const isBehindTrigger = (provider.completionTriggers ?? ["."]).some(
+      (trigger) => context.state.doc.sliceString(Math.max(0, beforePos - trigger.length), beforePos) === trigger,
+    );
 
-    if (!context.explicit && word === null && !afterDot) {
+    if (!context.explicit && word === null && !isBehindTrigger) {
       return null;
     }
 

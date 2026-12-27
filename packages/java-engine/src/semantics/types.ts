@@ -28,6 +28,8 @@ export interface Capture {
   readonly wildcard: JavaType;
 }
 
+export type Openness = "adjustable" | "unknown" | "limited";
+
 export interface ClassType {
   readonly kind: "class";
   /**
@@ -45,8 +47,9 @@ export interface ClassType {
    * Only while an expression is checked: its place still decides about the type arguments.
    * "unknown": nothing else says anything about them, as in `new Name<>()`. "limited": they can
    * become subclasses, as in `Comparator.comparing(Person::name)`, which could compare pupils as well.
+   * `call` says it for each of them.
    */
-  readonly openness?: "adjustable" | "unknown" | "limited";
+  readonly openness?: Openness;
   /** Only next to `openness`: more about the call this type comes from. */
   readonly call?: OpenCallType;
   /** Only while an expression is checked: the types of `a` and `b` in `c ? a : b`, of which each goes to the place itself. */
@@ -57,7 +60,7 @@ export interface ClassType {
   readonly captured?: Capture;
 }
 
-interface OpenCallType {
+export interface OpenCallType {
   /** The type as the method declares it, `Function<T, T>` for `Function.identity()`. */
   readonly declared: ClassType;
   /**
@@ -65,6 +68,12 @@ interface OpenCallType {
    * `Comparator<? extends Comparable>` for `Comparator.naturalOrder()` (JLS §18.4).
    */
   readonly alone: ClassType | null;
+  /** How far the place can still change the type parameters in `declared`, by their `key`. */
+  readonly openness: ReadonlyMap<string, Openness>;
+  /** Those of them that only the result of a lambda expression without types says something about. */
+  readonly vague: ReadonlySet<string>;
+  /** Only if a lambda expression or method reference in it still waits for its types: the type in a place of type `target`. */
+  readonly typeFor?: (target: JavaType) => JavaType | null;
 }
 
 /**
@@ -90,8 +99,11 @@ export type JavaType =
   | { readonly kind: "void" }
   | { readonly kind: "null" }
   | ClassType
-  /** Only as a type argument: `?`, `? extends Bound` or `? super Bound`. */
-  | { readonly kind: "wildcard"; readonly bound: JavaType | null; readonly isLower: boolean }
+  /**
+   * Only as a type argument: `?`, `? extends Bound` or `? super Bound`. `isQuestion`: only in the
+   * place an inner call is asked for its type with, for a type argument to be found.
+   */
+  | { readonly kind: "wildcard"; readonly bound: JavaType | null; readonly isLower: boolean; readonly isQuestion?: true }
   | {
       readonly kind: "array";
       readonly element: JavaType;
@@ -191,30 +203,42 @@ export function choicesOf(type: JavaType): readonly JavaType[] | undefined {
   return type.kind === "class" || type.kind === "primitive" || type.kind === "array" ? type.choices : undefined;
 }
 
+/** A lambda expression or method reference, or `c ? a : b` with one. */
+export function isOpenFunction(type: JavaType): boolean {
+  return type.kind === "function" || choicesOf(type)?.some(isOpenFunction) === true;
+}
+
 export function captureOf(type: JavaType): Capture | undefined {
   return type.kind === "class" || type.kind === "array" ? type.captured : undefined;
 }
 
-/** `ArrayList<? extends A>` again for a list whose exact type is unknown, and `A` for its values (JLS §4.10.5). */
-export function withoutCaptures(type: JavaType): JavaType {
-  const captured = captureOf(type);
-  if (captured !== undefined) return withoutCaptures(captured.upper);
+/**
+ * `ArrayList<? extends A>` again for a list whose exact type is unknown, and `A` for its values
+ * (JLS §4.10.5). `isMeant`: which of these unknown types to replace, by their `id`.
+ */
+export function withoutCaptures(type: JavaType, isMeant: (id: number) => boolean = () => true): JavaType {
+  const meantIn = (t: JavaType): Capture | undefined => {
+    const captured = captureOf(t);
+    return captured !== undefined && isMeant(captured.id) ? captured : undefined;
+  };
+  const captured = meantIn(type);
+  if (captured !== undefined) return withoutCaptures(captured.upper, isMeant);
   if (type.kind === "array") {
-    const element = withoutCaptures(type.element);
+    const element = withoutCaptures(type.element, isMeant);
     return element === type.element ? type : makeArrayType(element);
   }
   if (type.kind !== "class" || type.typeArgs === undefined) return type;
   const typeArgs = type.typeArgs.map((arg): JavaType => {
     if (arg.kind === "wildcard") {
-      const bound = arg.bound === null ? null : withoutCaptures(arg.bound);
+      const bound = arg.bound === null ? null : withoutCaptures(arg.bound, isMeant);
       if (bound === arg.bound) return arg;
       if (!arg.isLower) return { ...arg, bound };
-      const lower = captureOf(arg.bound!)?.lower ?? null;
+      const lower = meantIn(arg.bound!)?.lower ?? null;
       return { kind: "wildcard", bound: lower, isLower: lower !== null };
     }
-    const own = captureOf(arg);
+    const own = meantIn(arg);
     if (own !== undefined) return own.wildcard;
-    const known = withoutCaptures(arg);
+    const known = withoutCaptures(arg, isMeant);
     return known === arg ? arg : { kind: "wildcard", bound: known, isLower: false };
   });
   return typeArgs.every((arg, i) => arg === type.typeArgs![i]) ? type : { ...type, typeArgs };
@@ -225,6 +249,15 @@ export function usableType(type: JavaType): JavaType {
   if (captureOf(type) === undefined || (type.kind !== "class" && type.kind !== "array")) return type;
   const { captured: _captured, ...usable } = type;
   return usable;
+}
+
+/** How far the place of `type` can still change its type argument `i` as an object of the class `name`; `null` if not at all. */
+export function opennessAt(type: ClassType, name: string, i: number, rel: Pick<TypeRelations, "asSuper">): Openness | null {
+  if (type.openness === undefined) return null;
+  const declared = type.call === undefined ? undefined : rel.asSuper(type.call.declared, name)?.typeArgs?.[i];
+  if (type.call === undefined || declared === undefined) return type.openness;
+  const found = [...type.call.openness].flatMap(([key, openness]) => (mentionsTypeParam(declared, new Set([key])) ? [openness] : []));
+  return (["unknown", "limited", "adjustable"] as const).find((openness) => found.includes(openness)) ?? null;
 }
 
 /** The type without what only matters while its expression is checked. */
@@ -496,16 +529,27 @@ export function isAssignableStrict(target: JavaType, source: JavaType, rel: Type
     if (source.kind !== "class") return false;
     const seen = rel.asSuper(source, target.name);
     if (seen === null) return false;
-    if (source.openness === "unknown" || source.openness === "limited" || target.typeArgs === undefined || seen.typeArgs === undefined) return true;
-    if (source.openness === "adjustable") {
-      // `listOf(1)` can also become an `ArrayList<Number>`, but no `ArrayList<String>`.
-      return target.typeArgs.every((arg, i) => {
-        const own = seen.typeArgs![i];
-        if (own === undefined || arg.kind === "wildcard" || (own.kind === "class" && own.typeArgs !== undefined)) return true;
-        return isAssignableStrict(arg, own, rel);
-      });
-    }
-    return target.typeArgs.every((arg, i) => containsTypeArg(arg, seen.typeArgs![i] ?? arg, rel));
+    if (target.typeArgs === undefined || seen.typeArgs === undefined) return true;
+    return target.typeArgs.every((arg, i) => {
+      const given = seen.typeArgs![i];
+      if (given === undefined) return true;
+      const own = upperBound(given);
+      switch (opennessAt(source, target.name, i, rel)) {
+        case null:
+          return containsTypeArg(arg, given, rel);
+        case "unknown":
+          return true;
+        case "limited": {
+          // `comparing(Person::name)` can also become a `Comparator<Pupil>`, but no `Comparator<Object>`.
+          const wanted = arg.kind !== "wildcard" ? arg : arg.isLower ? arg.bound : null;
+          return wanted === null || (own.kind === "class" && own.typeArgs !== undefined) || isAssignableStrict(own, wanted, rel);
+        }
+        case "adjustable":
+          // `listOf(1)` can also become an `ArrayList<Number>`, but no `ArrayList<String>`.
+          if (arg.kind === "wildcard" || (own.kind === "class" && own.typeArgs !== undefined)) return true;
+          return isAssignableStrict(arg, own, rel);
+      }
+    });
   }
   if (target.kind === "array" && source.kind === "array") {
     if (target.element.kind === "primitive" || source.element.kind === "primitive") {
