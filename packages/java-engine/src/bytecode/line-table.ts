@@ -12,11 +12,6 @@ export interface SourceStepPoint {
   readonly line: number;
   /** `true` if every arrival is a new execution of this line, e.g. the next pass of a loop. */
   readonly repeats: boolean;
-  /**
-   * Set for steps inside an expression, e.g. a branch of `?:`: from this instruction on the
-   * code belongs to the surrounding statement again.
-   */
-  readonly endPc?: number;
 }
 
 /** Maps the bytecode of one function to source lines. */
@@ -33,8 +28,11 @@ export interface FunctionLineTable {
   /** Index into `ProgramLineTable.files` per run. */
   readonly files: Uint32Array;
   readonly steps: readonly SourceStepPoint[];
-  /** Instructions that only store the result of a call which the statement does not use. */
-  readonly droppedResults: readonly number[];
+  /**
+   * Instructions that are no work of their own on their line: jumps, and storing a call result
+   * that nobody reads.
+   */
+  readonly idlePcs: ReadonlySet<number>;
 }
 
 export interface ProgramLineTable {
@@ -54,7 +52,7 @@ export interface SourceLocation {
 export class LineTableBuilder {
   private readonly runs: { readonly pc: number; readonly file: number; readonly line: number }[] = [];
   private readonly steps: SourceStepPoint[] = [];
-  private readonly droppedResults: number[] = [];
+  private readonly idlePcs = new Set<number>();
   private currentFile = 0;
   private currentLine = 0;
   fromSource = false;
@@ -87,15 +85,8 @@ export class LineTableBuilder {
     this.steps.push({ pc, file, line, repeats });
   }
 
-  /** The part of an expression that started at `fromPc` ends in front of `pc`, and its steps with it. */
-  endSteps(fromPc: number, pc: number): void {
-    for (let i = this.steps.length - 1; i >= 0 && this.steps[i]!.pc >= fromPc; i--) {
-      this.steps[i] = { endPc: pc, ...this.steps[i]! };
-    }
-  }
-
-  addDroppedResult(pc: number): void {
-    this.droppedResults.push(pc);
+  addIdle(pc: number): void {
+    this.idlePcs.add(pc);
   }
 
   build(): FunctionLineTable {
@@ -105,14 +96,37 @@ export class LineTableBuilder {
       lines: Uint32Array.from(this.runs, (r) => r.line),
       files: Uint32Array.from(this.runs, (r) => r.file),
       steps: this.steps,
-      droppedResults: this.droppedResults,
+      idlePcs: this.idlePcs,
     };
   }
 }
 
-/** Line of the step that the instruction at `pc` is part of, or `null` in front of the first one. */
-export function findStepLine(table: FunctionLineTable, pc: number): number | null {
-  return table.steps.findLast((s) => s.pc <= pc && pc < (s.endPc ?? Infinity))?.line ?? null;
+/**
+ * For every instruction of a function the lines on which it does something. A statement counts
+ * from its first instruction on, even if that belongs to a line further down. If it is the only
+ * instruction there, as in `a =` with `b;` on the next line, it stands for both lines.
+ */
+export function listCodeLocations(
+  table: ProgramLineTable,
+  functionId: number,
+  codeLength: number,
+): readonly (readonly SourceLocation[])[] {
+  const { pcs, lines, files, idlePcs, steps } = table.functions[functionId]!;
+  const locations = new Array<readonly SourceLocation[]>(codeLength).fill([]);
+  lines.forEach((line, i) => {
+    if (line === 0) return;
+    const location = [{ uri: table.files[files[i]!]!, line }];
+    for (let pc = pcs[i]!; pc < (pcs[i + 1] ?? codeLength); pc++) {
+      if (!idlePcs.has(pc)) locations[pc] = location;
+    }
+  });
+  for (const { pc, file, line } of steps) {
+    const operand = locations[pc]![0];
+    const isOnly = operand?.line !== line && operand?.line !== locations[pc + 1]?.[0]?.line;
+    const statement = { uri: table.files[file]!, line };
+    locations[pc] = operand !== undefined && isOnly ? [statement, operand] : [statement];
+  }
+  return locations;
 }
 
 /** Source location of the instruction at `pc`, or `null` for code without a source line. */

@@ -230,7 +230,7 @@ describe("Java debugger follows the executed source lines (#183)", () => {
     expect(continueJavaDebugSession(session, { breakpoints }).step.halted).toBe(true);
   });
 
-  it("a breakpoint inside a statement across several lines stops at that statement", () => {
+  it("a breakpoint inside a statement across several lines stops when that line is reached", () => {
     const session = start(`public class Main {
   public static void main(String[] args) {
     int a = 1;
@@ -240,8 +240,17 @@ describe("Java debugger follows the executed source lines (#183)", () => {
   }
 }
 `);
-    const breakpoints = new Map([[MAIN, new Set([5])]]);
-    expect(format(continueJavaDebugSession(session, { breakpoints }).step)).toBe("Main:4");
+    const breakpoints = new Map([[MAIN, new Set([5, 6])]]);
+    expect(format(continueJavaDebugSession(session, { breakpoints }).step)).toBe("Main:5");
+    expect(format(continueJavaDebugSession(session, { breakpoints }).step)).toBe("Main:6");
+    expect(continueJavaDebugSession(session, { breakpoints }).step.halted).toBe(true);
+
+    // The lines were passed without a stop the first time: going back, their statement stops.
+    const later = start(session.sources.get(MAIN)!.join("\n"));
+    runToEnd(later);
+    while (later.currentIndex > 0) stepJavaDebugBack(later);
+    expect(format(continueJavaDebugSession(later, { breakpoints }).step)).toBe("Main:4");
+    expect(continueJavaDebugSession(later, { breakpoints }).step.halted).toBe(true);
   });
 
   it("going back and forward again neither repeats output nor changes the recorded steps", () => {
@@ -580,7 +589,7 @@ describe("breakpoints on lines without a statement", () => {
       ...resolveJavaBreakpoints(session, at(line)).breakpoints.get(MAIN)!,
     ];
     expect([2, 3, 4, 5, 8, 10, 12, 13].map((line) => moved(line)[0])).toEqual([
-      6, 6, 6, 6, 9, 11, 11, 16,
+      6, 6, 6, 6, 9, 11, 12, 16,
     ]);
     expect(moved(7)).toEqual([7]);
     expect([...resolveJavaBreakpoints(session, at(5, 6)).breakpoints.get(MAIN)!]).toEqual([6]);
@@ -698,24 +707,12 @@ describe("breakpoints on lines without a statement", () => {
     expect(atLabel.halted).toBe(true);
   });
 
-  // Marked lines: `// <line where the breakpoint takes effect> <number of hits>`
-  it.each([
-    ["?:", "int x = (a > 0\n? 10\n: 20)\n+ b; // 5 2"],
-    ["?: across more lines", "int x = (a > 0\n? 10\n+ a // 6 1\n: 20\n+ a) // 8 1\n+ b; // 5 2"],
-    ["nested ?:", "int x = (a > 0\n? a > 5\n? 1\n: 2\n: 3)\n+ b; // 5 2"],
-    ["?: as the left side of ?:", "int x = (a > 0\n? 10\n: 20)\n+ b // 5 2\n> 5\n? 1\n: 2;"],
-    ["&&", "String t = (a > 0\n&& b > 0)\n+ text(); // 5 2"],
-    ["||", "String t = (a > 0\n|| b > 0)\n+ text(); // 5 2"],
-    ["&& as an argument", "nimm(a > 0\n&& b > 0,\nb); // 5 2"],
-    ["&& in a condition", "if ((a > 0\n&& b > 0)\n== true) // 5 2\nb++;"],
-    ["a switch expression", "int x = switch (a) {\ncase 1 -> 10;\ndefault -> 20;\n}\n+ b; // 5 2"],
-    ["a switch expression with blocks", "int x = switch (a) {\ncase 1 -> 10;\ndefault -> {\nb++;\nyield b\n+ 1; // 9 1\n}\n}\n+ b; // 5 2"],
-    ["?: in a return", "return (a > 0\n? 10\n: 20)\n+ b; // 5 2"],
-  ])("behind %s in the same statement belong to the whole statement", (_name, body) => {
+  /** A breakpoint on a line marked `// <hits>` stays there and is hit that often. */
+  function expectMarkedLines(body: string): void {
     const code = body.includes("return") ? body : `${body}\nreturn 0;`;
-    const source = `public class Main {
+    expectMarkedSource(`public class Main {
   static String text() { return ""; }
-  static void nimm(boolean x, int y) { }
+  static void nimm(boolean x, int y) { } static int one() { return 1; } static int g(boolean x) { return 1; }
   static int f(int a, int b) {
 ${code}
   }
@@ -724,13 +721,16 @@ ${code}
     f(1, 1);
   }
 }
-`;
+`);
+  }
+
+  function expectMarkedSource(source: string): void {
     const wanted: number[][] = [];
     const found: number[][] = [];
     source.split("\n").forEach((text, i) => {
-      const mark = / \/\/ (\d+) (\d+)$/.exec(text);
+      const mark = / \/\/ (\d+)$/.exec(text);
       if (mark === null) return;
-      wanted.push([i + 1, Number(mark[1]), Number(mark[2])]);
+      wanted.push([i + 1, i + 1, Number(mark[1])]);
       const session = start(source);
       const moved = [...resolveJavaBreakpoints(session, at(i + 1)).breakpoints.get(MAIN)!];
       let hits = 0;
@@ -738,6 +738,145 @@ ${code}
       found.push([i + 1, moved[0]!, hits]);
     });
     expect(found).toEqual(wanted);
+  }
+
+  it.each([
+    ["?:", "int x = (a > 0\n? 10\n: 20)\n+ b; // 2"],
+    ["?: across more lines", "int x = (a > 0\n? 10\n+ a // 1\n: 20\n+ a) // 1\n+ b; // 2"],
+    ["nested ?:", "int x = (a > 0\n? a > 5\n? 1\n: 2\n: 3)\n+ b; // 2"],
+    ["?: as the left side of ?:", "int x = (a > 0\n? 10\n: 20)\n+ b // 2\n> 5\n? 1\n: 2;"],
+    ["&&", "String t = (a > 0\n&& b > 0)\n+ text(); // 2"],
+    ["||", "String t = (a > 0\n|| b > 0)\n+ text(); // 2"],
+    ["&& as an argument", "nimm(a > 0\n&& b > 0,\nb); // 2"],
+    ["&& in a condition", "if ((a > 0\n&& b > 0)\n== true) // 2\nb++;"],
+    ["a switch expression", "int x = switch (a) {\ncase 1 -> 10;\ndefault -> 20;\n}\n+ b; // 2"],
+    ["a switch expression with blocks", "int x = switch (a) {\ncase 1 -> 10;\ndefault -> {\nb++;\nyield b\n+ 1; // 1\n}\n}\n+ b; // 2"],
+    ["?: in a return", "return (a > 0\n? 10\n: 20)\n+ b; // 2"],
+    // The condition and its branches share a line with code that always runs.
+    ["&& on one line in an argument", "int x = 1\n+ g(a > 0 && b > 0); // 2"],
+    ["&& on one line as the argument", "nimm(\na > 0 && b > 0, // 2\nb); // 2"],
+    ["|| on one line", "String t = \"x=\"\n+ (a > 0 || b > 0); // 2"],
+    ["?: on one line after a call", "int x = 1\n+ (one() > 0 ? 10 : 20); // 2"],
+    ["?: on one line, other branch", "int x = 1\n+ (one() > 1 ? 10 : 20); // 2"],
+    ["a switch expression on one line", "int x = 1\n+ switch (one()) { case 1 -> 10; default -> 20; }; // 2"],
+    ["two of them on one line", "int x = 1\n+ (one() > a ? one() : 2) + (a > 0 && one() > 0 ? 3 : 4); // 2"],
+    ["nested ones on one line", "int x = 1\n+ (a > 0 ? one() > 0 ? 1 : 2 : 3); // 2"],
+    ["?: on one line in a return", "return 1\n+ (one() > a ? 10 : 20); // 2"],
+    ["&& on one line in a condition", "if (b > 0\n& (a > 0 && one() > 0)) // 2\nb++;"],
+    ["a branch that ends on the line of the next one", "int x = a > 0 ? one()\n+ 1 : one(); // 2"],
+    ["the condition in a loop head", "for (int i = 0;\ni\n+ (one() > a ? 1 : 2) < 4; i++) // 12\nb++;"],
+  ])("behind %s are hit whenever the statement gets there", (_name, body) => {
+    expectMarkedLines(body);
+  });
+
+  it.each([
+    ["the end of the try block", "try {\nb++; // 2\n} finally {\nb--; // 2\n}"],
+    ["return with a value", "try {\nreturn one(); // 2\n} finally {\nb--; // 2\n}"],
+    ["return in one branch", "try {\nif (a > 0) // 2\nreturn 1; // 1\nb++; // 1\n} finally {\nb--; // 2\n}\nreturn b; // 1"],
+    ["break", "while (true) { // 2\ntry {\nbreak; // 2\n} finally {\nb--; // 2\n}\n}"],
+    ["continue", "for (int i = 0; i < 3; i++) { // 8\ntry {\nif (i > a)\ncontinue; // 3\nb++; // 3\n} finally {\nb--; // 6\n}\n}"],
+    ["jumps with a label", "outer:\nfor (int i = 0; i < 3; i++) { // 4\nwhile (true) {\ntry {\nif (i == 0)\ncontinue outer; // 2\nbreak outer; // 2\n} finally {\nb--; // 4\n}\n}\n}"],
+    ["return through two of them", "try {\ntry {\nreturn b; // 2\n} finally {\nb++; // 2\n}\n} finally {\nb--; // 2\n}"],
+    ["yield", "b = switch (a) {\ncase 0 -> {\ntry {\nyield one(); // 1\n} finally {\nb++; // 1\n}\n}\ndefault -> 1; // 1\n};"],
+    ["break that the block replaces", "while (true) {\ntry {\nbreak; // 2\n} finally {\nreturn b; // 2\n}\n}"],
+    ["continue that the block replaces", "for (int i = 0; i < 3; i++) {\ntry {\ncontinue; // 3\n} finally {\nif (i >= a) // 3\nbreak; // 2\n}\n}"],
+    ["a jump on the line of the block", "for (int i = 0; i < 3; i++) {\ntry { continue; } finally { b++; } // 6\n}"],
+  ])("in and before a finally block are hit once per pass, left by %s", (_name, body) => {
+    expectMarkedLines(body);
+  });
+
+  it("in finally blocks of methods without a value, constructors and initializer blocks are hit once per pass", () => {
+    expectMarkedSource(`public class Main {
+  static class Box {
+    static int n;
+    static {
+      for (int i = 0; i < 3; i++) {
+        try {
+          if (i == 1) // 3
+            continue; // 1
+          n++; // 2
+        } finally {
+          n += 2; // 3
+        }
+      }
+    }
+    int v;
+    {
+      do {
+        try {
+          break; // 2
+        } finally {
+          v++; // 2
+        }
+      } while (true);
+    }
+    Box(int a) {
+      try {
+        if (a > 0)
+          return; // 1
+        v = a; // 1
+      } finally {
+        v++; // 2
+      }
+    }
+  }
+  static void leave() {
+    try {
+      return; // 1
+    } finally {
+      System.out.println(Box.n); // 1
+    }
+  }
+  public static void main(String[] args) {
+    new Box(0);
+    new Box(1);
+    leave();
+  }
+}
+`);
+  });
+
+  it.each([
+    ["the end of a statement in front of the next one", "int x = b\n+ one(); x = 2; // 2"],
+    ["the end of a statement whose branch starts there", "int x = b\n+ (a > 0 ? one() : 2); x = 2; // 2"],
+    ["&& on lines of their own", "boolean x = b > 0\n&& a > 0 // 2\n&& one() > 0; // 1"],
+    ["the last statement of a nested branch", "if (a > 0) {\nif (b > 0)\nb++; // 1\n} else b--;"],
+    ["branches on lines of their own", "int x = a > 0\n? one() // 1\n: one(); // 1"],
+    ["a branch that starts on the line before", "int x = a > 0 ? 1 +\none() // 1\n: 2;"],
+    ["a single operand", "int x =\nb; // 2\nx = b +\n3; // 2\nreturn\nx; // 2"],
+    // Loops as the first statement of a method or branch.
+    ["a do loop at the start", "do { a = a\n+ 1; } while (a < 3); // 5\na = 9; // 2"],
+    ["an endless loop at the start", "for (; ; a++) { a = a\n+ 1; if (a > 2) break; } // 4\na = 9; // 2"],
+    ["a do loop at the start of a branch", "if (a > 0) {\ndo { b = b\n+ 1; } while (b < 3); // 2\n}"],
+    ["a do loop completely below its first line", "do { for (;\na < 0; ) { } a++; } while (a < 3); // 5"],
+    // The statement in front of the next one on the line jumps away.
+    ["a do condition in front of a statement", "do { a++; } while (a\n< 3); a = 9; // 5"],
+    ["a do condition in front of a statement that is never reached", "do { if (a == 2) return a; a++; } while (a\n< 5); a = 9; // 3\nreturn a;"],
+    ["a while condition in front of a statement", "while (a++\n< 3); a = 9; // 7"],
+    ["a return in front of a statement", "if (a > 0) { return 1\n+ 2; } int y = 4; // 2\nreturn y;"],
+  ])("stay on the line: %s", (_name, body) => {
+    expectMarkedLines(body);
+  });
+
+  it("are hit behind a call that takes more steps than are recorded", () => {
+    const session = start(`public class Main {
+  static int slow() {
+    int n = 0;
+    while (n < 3000) {
+      n++;
+    }
+    return n;
+  }
+  public static void main(String[] args) {
+    int x = slow()
+      + 1; x = 2;
+  }
+}
+`);
+    let result = continueJavaDebugSession(session, { breakpoints: at(11) });
+    while (result.paused) result = continueJavaDebugSession(session, { breakpoints: at(11) });
+    expect(format(result.step)).toBe("Main:11");
+    expect(continueJavaDebugSession(session, { breakpoints: at(11) }).step.halted).toBe(true);
   });
 
   it("are hit once for several statements on one line", () => {
@@ -1478,7 +1617,7 @@ describe("Java debugger follows jumps, finally and initializers (#221)", () => {
     return out;
   }
 
-  it("runs a finally block before the jump that leaves it, without the variables of the try block", () => {
+  it("stops at a jump and then in the finally block it leaves, without the variables of the try block", () => {
     const session = start(`public class Main {
   static int s = 1;
   static int jumps(int x) {
@@ -1528,14 +1667,14 @@ describe("Java debugger follows jumps, finally and initializers (#221)", () => {
       "Main.jumps 4: x=1",
       "Main.jumps 6: x=1 i=0",
       "Main.jumps 7: x=1 i=0 a=1",
-      "Main.jumps 12: x=1 i=0",
       "Main.jumps 8: x=1 i=0 a=1",
+      "Main.jumps 12: x=1 i=0",
       "Main.jumps 4: x=1 i=0",
       "Main.jumps 6: x=1 i=1",
       "Main.jumps 7: x=1 i=1 a=1",
       "Main.jumps 9: x=1 i=1 a=1",
-      "Main.jumps 12: x=1 i=1",
       "Main.jumps 10: x=1 i=1 a=1",
+      "Main.jumps 12: x=1 i=1",
       "Main.jumps 15: x=1",
       "Main.jumps 18: x=1",
       "Main.jumps 19: x=1 b=5",
@@ -1613,6 +1752,49 @@ public class Main {
       "Main.main 35: q=Objekt",
       "Main.main 36: q=Objekt",
     ]);
+  });
+
+  it("keeps the variables of a try block apart from pattern variables with the same name in finally", () => {
+    const session = start(`public class Main {
+  static int text(Object b) {
+    try {
+      int s = 1;
+      return s;
+    } finally {
+      if (b instanceof String s)
+        System.out.println(s);
+    }
+  }
+  static void loop(Object b) {
+    for (int i = 0; i < 2; i++) {
+      try {
+        int s = 4;
+        if (i == 0) continue;
+        System.out.println(s);
+      } finally {
+        System.out.println(b instanceof String s && s.length() > 2 ? s : "-");
+      }
+    }
+  }
+  public static void main(String[] args) {
+    System.out.println(text("world"));
+    loop("abc");
+  }
+}
+`);
+    const steps = trace(session);
+    expect(steps.filter((l) => l.startsWith("Main.text"))).toEqual([
+      'Main.text 4: b="world"',
+      'Main.text 5: b="world" s=1',
+      'Main.text 7: b="world"',
+      'Main.text 8: b="world" s="world"',
+      'Main.text 5: b="world" s=1',
+    ]);
+    expect(steps.filter((l) => l.startsWith("Main.loop 15"))).toEqual([
+      'Main.loop 15: b="abc" i=0 s=4',
+      'Main.loop 15: b="abc" i=1 s=4',
+    ]);
+    expect(session.steps.at(-1)!.halted).toBe(true);
   });
 
   it("stops in static blocks with their variables, but not on start values", () => {
@@ -1801,6 +1983,44 @@ describe("Java debugger and exceptions (#222)", () => {
     const lines = [];
     while (session.currentIndex > 0) lines.push(stepJavaDebugBack(session)!.line);
     expect(lines).toEqual([9, 7, 6, 5, 3]);
+  });
+});
+
+describe("breakpoints on the ways of an exception", () => {
+  it("stop once per pass in try, catch, finally and behind them", () => {
+    const source = `public class Main {
+  static void pruefe(int n) {
+    if (n % 2 == 1)
+      throw new IllegalArgumentException("ungerade " +
+        n);
+  }
+  public static void main(String[] args) {
+    int fehler = 0;
+    for (int i = 0; i < 4; i++) {
+      try {
+        pruefe(i);
+        continue;
+      } catch (IllegalArgumentException e) {
+        fehler = fehler + 1;
+      } finally {
+        System.out.println(i);
+      }
+      System.out.println(fehler);
+    }
+  }
+}
+`;
+    const hitsAt = (line: number): number => {
+      const session = start(source);
+      const breakpoints = new Map([[MAIN, new Set([line])]]);
+      let hits = 0;
+      while (!continueJavaDebugSession(session, { breakpoints }).step.halted) hits += 1;
+      return hits;
+    };
+    const lines = [3, 4, 5, 11, 12, 13, 14, 16, 18];
+    expect(Object.fromEntries(lines.map((line) => [line, hitsAt(line)]))).toEqual({
+      3: 4, 4: 2, 5: 2, 11: 4, 12: 2, 13: 2, 14: 2, 16: 4, 18: 2,
+    });
   });
 });
 

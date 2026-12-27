@@ -39,7 +39,7 @@ export type {
 export {
   findInnermostSourceFrame,
   findTrapLocation,
-  findStepLine,
+  listCodeLocations,
   LineTableBuilder,
   lookupSourceLocation,
   type FunctionLineTable,

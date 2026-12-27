@@ -53,6 +53,9 @@ function hasChild(node: SyntaxNode, kind: SyntaxKind): boolean {
 
 /** `parent` is the node directly around `node`. */
 function checkNode(node: SyntaxNode, parent: SyntaxNode | null, reservedNames: readonly string[]): Finding | null {
+  if (hasToken(node, TokenKind.UnderscoreKeyword)) {
+    return { feature: "Variablen ohne Namen (_)", advice: "Gib der Variablen einen Namen, auch wenn du sie nicht brauchst." };
+  }
   switch (node.kind) {
     case SyntaxKind.ResourceList:
       return {
@@ -75,6 +78,17 @@ function checkNode(node: SyntaxNode, parent: SyntaxNode | null, reservedNames: r
     case SyntaxKind.ClassLiteralExpr:
       if (isClassLiteralOfAssertThrows(node)) return null;
       return { feature: "'.class'", advice: "Prüfe die Klasse eines Objekts mit 'instanceof'." };
+
+    case SyntaxKind.CallExpr: {
+      const callee = node.children()[0]?.kind;
+      if (callee !== SyntaxKind.SuperExpr && callee !== SyntaxKind.ThisExpr) return null;
+      const block = parent?.kind === SyntaxKind.ExprStmt ? parent.parent : null;
+      if (block?.children()[0] === parent && block?.parent?.kind === SyntaxKind.ConstructorDecl) return null;
+      return {
+        feature: `'${callee === SyntaxKind.SuperExpr ? "super" : "this"}(...)' an dieser Stelle`,
+        advice: "Schreibe den Aufruf als erste Anweisung in den Konstruktor.",
+      };
+    }
 
     case SyntaxKind.NewExpr:
       if (!hasChild(node, SyntaxKind.ClassBody)) return null;

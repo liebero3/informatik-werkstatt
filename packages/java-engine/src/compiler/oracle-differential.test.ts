@@ -2210,6 +2210,101 @@ const LANGUAGE_CASES: readonly (Pick<DifferentialCase, "name" | "expectException
     expectException: "NullPointerException",
   },
   {
+    name: "text blocks lose the indentation their lines share",
+    source: String.raw`
+      public class Main {
+        static void show(String s) { System.out.println("[" + s + "]" + s.length()); }
+        public static void main(String[] args) {
+          show("""
+              Hallo
+                Welt
+              """);
+          show("""
+              weiter rechts
+            """);
+          show("""   
+              ohne
+
+              Umbruch   
+              am Ende""");
+          show("""
+              ein \
+              Satz \s
+              Tab\tund "Zitat" \""" \u0041\n  x
+              """);
+          show("""
+              """);
+        }
+      }
+    `,
+  },
+  {
+    name: "largest and smallest numbers",
+    source: `
+      public class Main {
+        public static void main(String[] args) {
+          System.out.println(-2147483648 + " " + 0xFFFFFFFF + " " + 037777777777 + " " + 0_17 + " " + 0b1_01);
+          System.out.println(-9223372036854775808L + " " + 0xFFFFFFFFFFFFFFFFL + " " + 010L + " " + 09.5);
+        }
+      }
+    `,
+  },
+  {
+    name: "escapes in characters and texts",
+    source: String.raw`
+      public class Main {
+        static char zero = '\0', seven = '\07';
+        public static void main(String[] args) {
+          char[] all = { '\s', '\377', '\101', '\uuu0041', '\u005cn', '\'', '"', '\"', '\\', '\t', '\b', '\f', '\r' };
+          for (char c : all) System.out.print((int) c + " ");
+          System.out.println('\377' + 1 + zero + seven);
+          System.out.println("a\sb\1234\60\u00e4\\u0041".length() + "\101\\u0041\400");
+        }
+      }
+    `,
+  },
+  {
+    name: "methods without a body inherited twice with different return types",
+    source: `
+      class P { }
+      class Q extends P { int q = 7; }
+      interface A { P f(); Object g(); }
+      interface B { Q f(); String g(); }
+      interface C extends A, B { }
+      abstract class S { protected abstract Object g(); }
+      abstract class T extends S implements B { }
+      class D extends T implements C { public Q f() { return new Q(); } public String g() { return "abc"; } }
+      public class Main {
+        public static void main(String[] args) {
+          C c = new D();
+          T t = new D();
+          A a = c;
+          System.out.println(c.f().q + c.g().length() + t.g().length() + " " + a.g());
+        }
+      }
+    `,
+  },
+  {
+    name: "finally that replaces every jump out of its try block",
+    source: `
+      public class Main {
+        static int byReturn() { while (true) { try { break; } finally { return 2; } } }
+        static int byContinue() {
+          int i = 0;
+          while (true) { if (i++ > 2) return i; try { break; } finally { continue; } }
+        }
+        static int behindLabel() { block: { try { break block; } finally { return 3; } } }
+        static int inDo() { do { try { continue; } finally { return 5; } } while (false); }
+        static int inSwitch(int n) {
+          switch (n) { case 1: try { break; } finally { return 6; } default: return 7; }
+        }
+        public static void main(String[] args) {
+          System.out.println(byReturn() + " " + byContinue() + " " + behindLabel() + " " + inDo() + " " + inSwitch(1));
+        }
+      }
+    `,
+  },
+  {
     name: "finally with return, break and continue",
     source: `
       public class Main {
@@ -2754,10 +2849,268 @@ const LANGUAGE_CASES: readonly (Pick<DifferentialCase, "name" | "expectException
       }
     `,
   },
+  {
+    name: "fields of interfaces are constants of the interface and everything below it",
+    source: `
+      interface I { int X = 5; default int f() { return X; } }
+      class A implements I { int y = 99; int g() { return X + y; } }
+      interface Sub extends I { default int h() { return X + 1; } }
+      class B extends A implements Sub { }
+      interface Limits { int MAX = 10, MIN = -MAX; String NAME = "Grenze"; int[] STEPS = {1, 2, 3}; }
+      class P { private int X = 7; }
+      class C extends P implements I { int g() { return X; } }
+      enum E implements Limits { ONE; int max() { return MAX; } }
+      public class Main implements Limits {
+        public static void main(String[] args) {
+          System.out.println(new A().f() + " " + new A().g() + " " + new B().h() + " " + new C().g() + " " + E.ONE.max());
+          System.out.println(I.X + " " + A.X + " " + B.X + " " + Sub.X + " " + new B().X);
+          System.out.println(Limits.NAME + MIN + MAX + Main.MAX);
+          STEPS[0] = 9;
+          for (int s : Limits.STEPS) System.out.println(s);
+          switch (10) {
+            case MAX -> System.out.println("max");
+            default -> System.out.println("?");
+          }
+        }
+      }
+    `,
+  },
+  {
+    name: "a class initializes its interfaces with default methods",
+    source: `
+      class Log { static int n(String s) { System.out.println("init " + s); return s.length(); } }
+      interface Greeter {
+        static String PREFIX = makePrefix();
+        static String makePrefix() { System.out.println("init"); return "Hallo "; }
+        default String greet(String n) { return PREFIX + n; }
+      }
+      class Student implements Greeter { }
+      interface Base { int B = Log.n("Base"); default int b() { return B; } }
+      interface OnlyFields extends Base { int O = Log.n("OnlyFields"); }
+      interface Second extends Base { int S = Log.n("Second"); default int s() { return S; } }
+      class Parent { static int p = Log.n("Parent"); }
+      class Impl extends Parent implements OnlyFields, Second { static int i = Log.n("Impl"); }
+      class Early { static final String TEXT = new Late().text(); }
+      class Late extends Early implements Texts { }
+      interface Texts { String T = String.valueOf(Log.n("Texts")); default String text() { return T; } }
+      public class Main implements Greeter {
+        public static void main(String[] args) {
+          System.out.println("main");
+          System.out.println(new Student().greet("Welt"));
+          System.out.println(new Main().greet("Main"));
+          Impl impl = new Impl();
+          System.out.println(impl.b() + impl.s());
+          System.out.println(OnlyFields.O);
+          System.out.println(Late.TEXT);
+        }
+      }
+    `,
+  },
+  {
+    name: "private methods and static methods of interfaces are not inherited",
+    source: `
+      class Base {
+        private void log(int x) { System.out.println("Base:int:" + x); }
+        private String same() { return "Base"; }
+        void callBase() { log(5); System.out.println(same()); }
+      }
+      class Sub extends Base {
+        void log(double x) { System.out.println("Sub:double:" + x); }
+        String same() { return "Sub"; }
+        void test() { log(5); System.out.println(same()); }
+      }
+      interface I {
+        static String make(int x) { return "I:" + x; }
+        private String hidden(int x) { return "hidden" + x; }
+        default String shown() { return hidden(1) + make(2); }
+      }
+      class A implements I {
+        String make(double x) { return "A:" + x; }
+        String hidden(double x) { return "A" + x; }
+        void test() { System.out.println(make(5) + hidden(6) + shown() + I.make(7)); }
+      }
+      class Safe {
+        private Safe(int x) { System.out.println("private " + x); }
+        Safe(double x) { System.out.println("double " + x); }
+        private int open(int x) { return 1; }
+        int open(double x) { return 2; }
+      }
+      public class Main {
+        static class Inner { private int v = 3; private int twice() { return v * 2; } private Inner() { } }
+        public static void main(String[] args) {
+          new Sub().test();
+          new Sub().callBase();
+          new A().test();
+          System.out.println(new Safe(1).open(1));
+          Inner inner = new Inner();
+          System.out.println(inner.v + inner.twice());
+        }
+      }
+    `,
+  },
+  {
+    name: "Object methods redeclared in an interface or next to an overload",
+    source: `
+      interface I { String toString(); boolean equals(Object o); int hashCode(); }
+      class A implements I { String name() { return toString(); } }
+      class B implements I {
+        public String toString() { return "B"; }
+        public boolean equals(Object o) { return true; }
+        public int hashCode() { return 7; }
+      }
+      class SuperA extends A { public String toString() { return super.toString() == null ? "null" : "SuperA"; } }
+      abstract class Shape { public abstract String toString(); }
+      class Circle extends Shape { public String toString() { return "Circle"; } }
+      class Point {
+        int x;
+        Point(int x) { this.x = x; }
+        boolean equals(Point p) { return p.x == x; }
+      }
+      public class Main {
+        static void show(I x) {
+          System.out.println((x.toString() != null) + " " + x.equals(x) + " " + x.equals("x") + " " + (x.hashCode() == x.hashCode()));
+        }
+        public static void main(String[] args) {
+          show(new A());
+          show(new B());
+          I a = new A();
+          System.out.println(a.toString().startsWith("A@") + " " + new A().name().startsWith("A@"));
+          I b = new B();
+          System.out.println(b + b.toString() + b.hashCode() + new SuperA());
+          Shape s = new Circle();
+          System.out.println(s.toString());
+          Point p = new Point(1);
+          Object o = new Point(1);
+          System.out.println(p.equals(new Point(1)) + " " + p.equals(o) + " " + p.equals("x"));
+        }
+      }
+    `,
+  },
+  {
+    name: "an enum without constants",
+    source: `
+      enum Empty { }
+      enum AlsoEmpty { ; static int count() { return values().length; } }
+      public class Main {
+        public static void main(String[] args) {
+          System.out.println(Empty.values().length + AlsoEmpty.count());
+          for (Empty e : Empty.values()) System.out.println(e);
+          Empty none = null;
+          System.out.println(none == null);
+        }
+      }
+    `,
+  },
+  {
+    name: "an enum without constants nobody uses",
+    source: `
+      enum Empty { }
+      public class Main { public static void main(String[] args) { System.out.println("ok"); } }
+    `,
+  },
+  {
+    name: "type arguments of superclasses and interfaces",
+    source: `
+      interface Box<T> { T get(); void put(T x); default T first() { return get(); } }
+      interface Mid<S> extends Box<S> { default S again() { return first(); } }
+      class WordBox implements Box<String> {
+        String v = "hi";
+        public String get() { return v; }
+        public void put(String x) { v = x; }
+        String up() { return Box.super.first().toUpperCase() + first().length() + this.first().length(); }
+      }
+      class MidBox implements Mid<String> {
+        public String get() { return "mid"; }
+        public void put(String x) { }
+        int size() { return again().length(); }
+      }
+      class Cell<T> {
+        T value;
+        Cell(T value) { this.value = value; }
+        T get() { return value; }
+        void set(T x) { value = x; }
+        String kind(Object o) { return "obj"; }
+        String kind(String s) { return "str"; }
+      }
+      class TextCell extends Cell<String> {
+        TextCell() { super("cell"); }
+        void set(String x) { super.set(x + "!"); }
+        String up() { return super.get().toUpperCase() + get().length() + value.length() + super.value.length(); }
+        String kinds() { return kind(get()) + kind(value) + kind(super.get()); }
+      }
+      class Two<A, B> { A a; B b; A one() { return a; } B two() { return b; } }
+      class Swapped<B> extends Two<B, String> { String up() { return two().toUpperCase() + b.length(); } }
+      class Stored { public void put(Integer x) { System.out.println("stored " + x); } }
+      interface Sink<T> { void put(T x); }
+      class IntSink extends Stored implements Sink<Integer> { }
+      class RawBox implements Box {
+        Object v;
+        public Object get() { return v; }
+        public void put(Object x) { v = x; }
+      }
+      public class Main {
+        public static void main(String[] args) {
+          WordBox w = new WordBox();
+          System.out.println(w.up() + w.first().length() + new MidBox().size() + new MidBox().again().length());
+          Box<String> box = w;
+          box.put("neu");
+          System.out.println(box.first().length() + w.up());
+          TextCell t = new TextCell();
+          System.out.println(t.up() + t.kinds() + t.get().length() + t.value.length() + t.kind(t.get()));
+          Cell<String> c = t;
+          c.set("x");
+          System.out.println(c.get().length());
+          Swapped<Integer> s = new Swapped<Integer>();
+          s.a = 4;
+          s.b = "vier";
+          System.out.println(s.up() + (s.one() + 1) + s.two().length());
+          Sink<Integer> sink = new IntSink();
+          sink.put(3);
+          Box raw = new RawBox();
+          raw.put("roh");
+          System.out.println(raw.first() + "" + raw.get());
+        }
+      }
+    `,
+  },
+  {
+    name: "a division by a binary zero in a class nobody uses",
+    source: `
+      class Dead { static final int X = 1 / 0b0; static final int Y = 1 / 0B0_0; }
+      public class Main { public static void main(String[] args) { System.out.println("ok"); } }
+    `,
+  },
 ];
 
 /** Java refuses to compile each of these programs, and so does the workshop. */
 const LANGUAGE_COMPILE_ERROR_CASES: readonly (readonly [name: string, declarations: string, statements: string])[] = [
+  ["an int that is too large", "", "long x = 3000000000;"],
+  ["an int that is too large behind a minus sign in parentheses", "", "int x = -(2147483648);"],
+  ["a hexadecimal int that is too large", "", "int x = 0x100000000;"],
+  ["a long that is too large", "", "long x = 9223372036854775808L;"],
+  ["a decimal digit in an octal number", "", "int x = 09;"],
+  ["an underscore at the end of a number", "", "int x = 1_;"],
+  ["a double that is too large", "", "double x = 1e400;"],
+  ["a double that is too small", "", "double x = 1e-400;"],
+  ["two characters in a char", "", String.raw`char c = 'ab';`],
+  ["no character in a char", "", String.raw`char c = '';`],
+  ["an escape and a character in a char", "", String.raw`char c = '\nn';`],
+  ["an unknown escape in a char", "", String.raw`char c = '\q';`],
+  ["too large an octal escape", "", String.raw`char c = '\400';`],
+  ["a decimal escape", "", String.raw`char c = '\8';`],
+  ["a character outside of char", "", String.raw`char c = '😀';`],
+  ["a char that is not closed", "", String.raw`char c = 'a;`],
+  ["an incomplete unicode escape", "", String.raw`char c = '\u004';`],
+  ["a line break as unicode escape", "", String.raw`char c = '\u000a';`],
+  ["a quotation mark as unicode escape", "", String.raw`char c = '\u0027';`],
+  ["an unknown escape in a text", "", String.raw`String s = "C:\Programme";`],
+  ["a blank behind the backslash that joins two lines", "", 'String s = """\n    a\\ \n    b""";'],
+  ["an unknown escape in a text block", "", String.raw`String s = """
+    a\q
+    """;`],
+  ["a default method next to one without a body", "interface A { default int f() { return 1; } } interface B { int f(); } interface C extends A, B { }", ""],
+  ["methods without a body whose return types do not fit", "interface A { int f(); } interface B { String f(); } interface C extends A, B { }", ""],
+  ["no return behind a break that finally replaces only sometimes", "class A { static int f(int n) { while (true) { try { break; } finally { if (n > 0) return 1; } } } }", "A.f(1);"],
   ["an unknown label", "", "for (;;) { break aussen; }"],
   ["continue with the label of a block", "", "a: { while (true) { continue a; } }"],
   ["a label outside of its statement", "", "a: { } while (true) { break a; }"],
@@ -2778,6 +3131,43 @@ const LANGUAGE_COMPILE_ERROR_CASES: readonly (readonly [name: string, declaratio
   ["an unknown type of a parameter", "class A { void f(Gibtsnicht g) { } }", ""],
   ["an unknown return type", "class A { Gibtsnicht f() { return null; } }", ""],
   ["an endless loop left without a value", "class A { int f() { for (;;) { break; } } }", ""],
+  ["a static method of an interface called on a class", "interface I { static int make(int x) { return x; } } class A implements I { }", "A.make(1);"],
+  ["a static method of an interface called on an object", "interface I { static int make(int x) { return x; } } class A implements I { }", "new A().make(1);"],
+  ["a static method of an interface called on a variable of its type", "interface I { static int make(int x) { return x; } } class A implements I { }", "I i = new A(); i.make(1);"],
+  ["a static method of a super interface called without its name", "interface I { static int make(int x) { return x; } } interface J extends I { default int f() { return make(1); } }", ""],
+  ["a private method of another class", "class A { private int f() { return 1; } }", "new A().f();"],
+  ["an inherited private method", "class A { private int f() { return 1; } } class B extends A { int g() { return f(); } }", ""],
+  ["a private field of another class", "class A { private int x; }", "System.out.println(new A().x);"],
+  ["a component of a record as a field", "record P(int x) { }", "System.out.println(new P(1).x);"],
+  ["a private constructor of another class", "class A { private A() { } }", "new A();"],
+  ["the same constant in two interfaces", "interface I { int X = 1; } interface J { int X = 2; } class A implements I, J { int f() { return X; } }", ""],
+  ["a new value for a constant of an interface", "interface I { int X = 1; } class A implements I { static { X = 2; } }", ""],
+  ["a constant of an interface without a value", "interface I { int X; }", ""],
+  ["a raw interface with a narrower parameter", "interface Box<T> { void put(T x); } class BadBox implements Box { public void put(int x) { } }", ""],
+  ["a raw interface with a private method", "interface Box<T> { void put(T x); } class BadBox implements Box { private void put(Object x) { } }", ""],
+  ["a raw interface with String instead of Object", "interface Box<T> { void put(T x); } class BadBox implements Box { public void put(String x) { } }", ""],
+  ["a wrong value for a type argument", "class C<T> { C(T v) { } }", 'new C<Integer>("x");'],
+  ["Interface.super next to a more specific interface", "interface I { default int f() { return 1; } } interface J extends I { } class A implements I, J { int g() { return I.super.f(); } }", ""],
+  ["two default methods in an interface", "interface I { default int f() { return 1; } } interface J { default int f() { return 2; } } interface K extends I, J { }", ""],
+  ["an overriding method with another return type", "class A { int f() { return 1; } } class B extends A { double f() { return 2; } }", ""],
+  ["an inherited method with another return type", "interface I { double f(); } class A { public int f() { return 1; } } class B extends A implements I { }", ""],
+  ["a static method in place of an instance method", "class A { int f() { return 1; } } class B extends A { static int f() { return 2; } }", ""],
+  ["an instance method in place of a static method", "class A { static int f() { return 1; } } class B extends A { int f() { return 2; } }", ""],
+  ["an inherited static method in place of an instance method", "interface I { default int f() { return 1; } } class A { public static int f() { return 2; } } class B extends A implements I { }", ""],
+  ["an overridden final method", "class A { final int f() { return 1; } } class B extends A { int f() { return 2; } }", ""],
+  ["a method of an interface without public", "interface I { int f(); } class A implements I { int f() { return 1; } }", ""],
+  ["toString without public", "class A { String toString() { return null; } }", ""],
+  ["toString with another return type", "class A { public int toString() { return 1; } }", ""],
+  ["toString as a default method", 'interface I { default String toString() { return "I"; } }', ""],
+  ["an abstract toString without an implementation", "abstract class A { public abstract String toString(); } class B extends A { }", ""],
+  ["a missing constructor with super", "class A { A(int x) { } } class B extends A { }", ""],
+  ["a constructor without super", "class A { A(int x) { } } class B extends A { B() { int y = 1; } }", ""],
+  ["a private constructor of the superclass", "class A { private A() { } } class B extends A { }", ""],
+  ["interfaces that extend each other", "interface I extends J { } interface J extends I { } class A implements I { }", ""],
+  ["an interface behind extends", "interface I { } class A extends I { }", ""],
+  ["a class behind implements", "class A { } class B implements A { }", ""],
+  ["a type argument outside of its bound", "interface I { } class C<T extends I> { } class X { }", "C<X> c = null;"],
+  ["a class name as a value", "", "System.out.println(Character);"],
 ];
 
 /** Exceptions; for the texts of the messages see also `exceptions.test.ts`. */

@@ -56,6 +56,7 @@ import {
   type SemanticModel,
 } from "../semantics/index.js";
 import {
+  readTextLiteral,
   SyntaxKind,
   syntaxKindName,
   SyntaxNode,
@@ -170,7 +171,7 @@ type JumpScope =
   | { readonly kind: "label"; readonly name: string; readonly breakLabel: number }
   | { readonly kind: "switchExpression"; readonly dst: number; readonly exprType: JavaType; readonly endLabel: number }
   /** `try` with `finally`: whoever leaves it runs a copy of `block` first. */
-  | (ProtectedCode & { readonly kind: "finally"; readonly block: SyntaxNode; readonly firstLocal: number })
+  | (ProtectedCode & { readonly kind: "finally"; readonly block: SyntaxNode; readonly firstLocal: number; readonly scopeCount: number })
   /** `try` with `catch`. */
   | (ProtectedCode & { readonly kind: "catch" });
 
@@ -293,6 +294,17 @@ class RegAllocator {
     for (const local of this.debugLocals.slice(first, end)) {
       (local.hidden ??= []).push({ fromPc, toPc: this.fb.currentPc });
     }
+  }
+
+  get scopeCount(): number {
+    return this.scopes.length;
+  }
+
+  /** The code compiled inside only knows the variables of the first `count` scopes. */
+  inOuterScopes(count: number, compileInside: () => void): void {
+    const innerScopes = this.scopes.splice(count);
+    compileInside();
+    this.scopes.push(...innerScopes);
   }
 
   lookupLocal(name: string): number {
@@ -459,82 +471,6 @@ function parseDoubleLiteral(raw: string): number {
   return Number(clean);
 }
 
-function unescapeJavaString(inner: string): string {
-  let out = "";
-  for (let i = 0; i < inner.length; i++) {
-    const ch = inner[i]!;
-    if (ch === "\\" && i + 1 < inner.length) {
-      const next = inner[++i]!;
-      switch (next) {
-        case "n":
-          out += "\n";
-          break;
-        case "r":
-          out += "\r";
-          break;
-        case "t":
-          out += "\t";
-          break;
-        case "b":
-          out += "\b";
-          break;
-        case "f":
-          out += "\f";
-          break;
-        case "\\":
-          out += "\\";
-          break;
-        case '"':
-          out += '"';
-          break;
-        case "'":
-          out += "'";
-          break;
-        case "0":
-          out += "\0";
-          break;
-        case "u": {
-          const hex = inner.slice(i + 1, i + 5);
-          if (/^[0-9a-fA-F]{4}$/.test(hex)) {
-            out += String.fromCharCode(Number.parseInt(hex, 16));
-            i += 4;
-          } else {
-            out += "\\u";
-          }
-          break;
-        }
-        default:
-          out += next;
-          break;
-      }
-    } else {
-      out += ch;
-    }
-  }
-  return out;
-}
-
-function parseStringLiteral(raw: string): string {
-  if (raw.startsWith('"""') && raw.endsWith('"""') && raw.length >= 6) {
-    let body = raw.slice(3, -3);
-    if (body.startsWith("\r\n")) body = body.slice(2);
-    else if (body.startsWith("\n")) body = body.slice(1);
-    return unescapeJavaString(body);
-  }
-  if (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) {
-    return unescapeJavaString(raw.slice(1, -1));
-  }
-  return raw;
-}
-
-function parseCharLiteral(raw: string): number {
-  if (raw.startsWith("'") && raw.endsWith("'") && raw.length >= 2) {
-    const unescaped = unescapeJavaString(raw.slice(1, -1));
-    return unescaped.length > 0 ? unescaped.charCodeAt(0) : 0;
-  }
-  return 0;
-}
-
 // ---------------------------------------------------------------------------
 // Compiler Class
 // ---------------------------------------------------------------------------
@@ -626,11 +562,11 @@ class JavaBytecodeCompiler {
       }
     }
     const hiddenStatics: string[] = [];
-    // A superclass comes before its subclasses, which have to initialize it.
+    // A superclass or interface comes before the classes that have to initialize it.
     const orderedClasses = this.topologicalSortClasses();
     for (const cls of orderedClasses) {
       const isLazy =
-        this.startValues.needInitializer(cls) || (cls.superClassName !== null && this.lazyClasses.has(cls.superClassName));
+        this.startValues.needInitializer(cls) || this.initializedBefore(cls).some((name) => this.lazyClasses.has(name));
       if (!isLazy) continue;
       this.lazyClasses.add(cls.name);
       hiddenStatics.push(`${INIT_STARTED_PREFIX}${cls.name}`);
@@ -868,8 +804,8 @@ class JavaBytecodeCompiler {
     const visit = (cls: ClassSymbol): void => {
       if (visited.has(cls.name)) return;
       visited.add(cls.name);
-      if (cls.superClassName !== null) {
-        const sup = this.model.classes.get(cls.superClassName);
+      for (const name of [cls.superClassName, ...cls.interfaceNames]) {
+        const sup = name !== null ? this.model.classes.get(name) : undefined;
         if (sup) visit(sup);
       }
       result.push(cls);
@@ -884,6 +820,25 @@ class JavaBytecodeCompiler {
     const rank = (cls: ClassSymbol): number =>
       !this.model.isSubtype(cls.name, throwable) ? 0 : cls.uri.startsWith("stdlib:") ? 1 : 2;
     return result.map((cls) => ({ cls, rank: rank(cls) })).sort((a, b) => a.rank - b.rank).map(({ cls }) => cls);
+  }
+
+  /**
+   * What Java initializes before the class: the superclass, then every inherited interface with a
+   * method that is neither `abstract` nor `static` (JLS §12.4.2). Interfaces initialize nothing else.
+   */
+  private initializedBefore(cls: ClassSymbol): readonly string[] {
+    if (cls.isInterface) return [];
+    const names = new Set<string>(cls.superClassName !== null ? [cls.superClassName] : []);
+    const collect = (interfaceNames: readonly string[]): void => {
+      for (const name of interfaceNames) {
+        const iface = this.model.classes.get(name);
+        if (iface === undefined) continue;
+        collect(iface.interfaceNames);
+        if (iface.methods.some((m) => !m.isStatic && hasBody(m))) names.add(name);
+      }
+    };
+    collect(cls.interfaceNames);
+    return [...names];
   }
 
   private findMainMethod(): MethodSymbol {
@@ -945,6 +900,15 @@ class JavaBytecodeCompiler {
     if (this.inCaseLabel) return;
     fb.setSourceLine(this.currentFile, line);
     fb.markStep(this.currentFile, line, repeats);
+  }
+
+  /**
+   * Starts a branch of `?:`, `&&`, `||` or a `switch` expression. It is a step of its own only
+   * below the end of `condition`: on the same line stepping would stop in the middle of it.
+   */
+  private beginBranch(fb: FunctionBuilder, condition: SyntaxNode, branch: SyntaxNode): void {
+    const line = this.lineAt(branch.span.from);
+    if (line !== this.lineAt(condition.span.to - 1)) this.beginStep(fb, line);
   }
 
   /** Line on which `stmt` first stops the debugger, or `null` if it contains nothing to execute. */
@@ -1150,7 +1114,7 @@ class JavaBytecodeCompiler {
     fb.emitABC(OpCode.SET_FIELD, staticsReg, this.staticFieldIndex.get(`${INIT_STARTED_PREFIX}${cls.name}`)!, startedReg);
     regs.restoreTop(0);
     const fromPc = fb.currentPc;
-    if (cls.superClassName !== null) this.emitInitializerCall(fb, regs, cls.superClassName);
+    for (const name of this.initializedBefore(cls)) this.emitInitializerCall(fb, regs, name);
 
     this.compileEnumConstants(fb, regs, cls);
     for (const [i, { isStatic, code }] of cls.initializers.entries()) {
@@ -1240,8 +1204,8 @@ class JavaBytecodeCompiler {
   private emitClassInitialization(fb: FunctionBuilder, regs: RegAllocator, className: string): void {
     if (this.inCaseLabel) return;
     // Code of a class only runs once the class and its superclasses are initialized. The class
-    // with `main` is the first one of all.
-    const started = this.currentClass !== null ? [this.currentClass, this.mainClass!] : [];
+    // with `main` is the first one of all. A superclass may call a method of an interface earlier.
+    const started = this.currentClass !== null ? [this.currentClass, this.mainClass!].filter((c) => !c.isInterface) : [];
     if (started.some((cls) => this.isOrExtends(cls, className))) return;
     this.emitInitializerCall(fb, regs, className);
   }
@@ -2240,7 +2204,8 @@ class JavaBytecodeCompiler {
         const expr = stmt.children()[0] ?? null;
         this.beginStep(fb, line);
         if (expr === null) {
-          this.emitFinallyBlocks(fb, regs, 0, line);
+          this.keepStopBeforeFinally(fb, 0);
+          if (this.emitFinallyBlocks(fb, regs, 0)) this.beginStep(fb, line);
           fb.emitABC(OpCode.RET_VOID, 0, 0, 0);
           return;
         }
@@ -2248,7 +2213,7 @@ class JavaBytecodeCompiler {
         const valReg = regs.allocTemp();
         const actual = this.compileExpression(fb, regs, expr, valReg);
         this.emitConvert(fb, regs, valReg, valReg, actual, this.currentReturnType);
-        this.emitFinallyBlocks(fb, regs, 0, line);
+        if (this.emitFinallyBlocks(fb, regs, 0)) this.beginStep(fb, line);
         fb.emitABC(OpCode.RET, valReg, 0, 0);
         regs.restoreTop(saved);
         return;
@@ -2262,7 +2227,7 @@ class JavaBytecodeCompiler {
         this.beginStep(fb, line);
         const actual = this.compileExpression(fb, regs, expr, target.dst);
         this.emitConvert(fb, regs, target.dst, target.dst, actual, target.exprType);
-        this.emitFinallyBlocks(fb, regs, index + 1, null);
+        this.emitFinallyBlocks(fb, regs, index + 1);
         fb.emitJmp(target.endLabel);
         return;
       }
@@ -2277,7 +2242,8 @@ class JavaBytecodeCompiler {
         const target = this.jumpScopes[index];
         if (target === undefined || !("breakLabel" in target)) throw this.untranslated(stmt);
         this.beginStep(fb, line);
-        this.emitFinallyBlocks(fb, regs, index + 1, line);
+        this.keepStopBeforeFinally(fb, index + 1);
+        this.emitFinallyBlocks(fb, regs, index + 1);
         fb.emitJmp(target.breakLabel);
         return;
       }
@@ -2296,7 +2262,8 @@ class JavaBytecodeCompiler {
         const target = this.jumpScopes[index];
         if (target?.kind !== "loop") throw this.untranslated(stmt);
         this.beginStep(fb, line, target.headLine === line);
-        this.emitFinallyBlocks(fb, regs, index + 1, line);
+        this.keepStopBeforeFinally(fb, index + 1);
+        this.emitFinallyBlocks(fb, regs, index + 1);
         fb.emitJmp(target.continueLabel);
         return;
       }
@@ -2368,7 +2335,8 @@ class JavaBytecodeCompiler {
       return;
     }
 
-    const scope: JumpScope = { kind: "finally", block, firstLocal: regs.debugLocals.length, gaps: [] };
+    const { debugLocals, scopeCount } = regs;
+    const scope: JumpScope = { kind: "finally", block, firstLocal: debugLocals.length, scopeCount, gaps: [] };
     const fromPc = fb.currentPc;
     this.inJumpScope(scope, () => this.compileTryAndCatch(fb, regs, stmt));
     const toPc = fb.currentPc;
@@ -2459,10 +2427,20 @@ class JavaBytecodeCompiler {
   }
 
   /**
-   * Copies of the `finally` blocks a jump on `line` runs before it leaves `jumpScopes[from]` and
-   * everything inside. A jump in such a block replaces the first one (JLS §14.20.2).
+   * Code for a jump without a value that leaves `jumpScopes[from]`: without it the debugger would
+   * go straight to the `finally` block, and never stop here if that block jumps itself.
    */
-  private emitFinallyBlocks(fb: FunctionBuilder, regs: RegAllocator, from: number, line: number | null): void {
+  private keepStopBeforeFinally(fb: FunctionBuilder, from: number): void {
+    if (this.jumpScopes.slice(from).some((scope) => scope.kind === "finally")) {
+      fb.emitABC(OpCode.NOP, 0, 0, 0);
+    }
+  }
+
+  /**
+   * Copies of the `finally` blocks a jump runs before it leaves `jumpScopes[from]` and everything
+   * inside. A jump in such a block replaces the first one (JLS §14.20.2). `false` if there are none.
+   */
+  private emitFinallyBlocks(fb: FunctionBuilder, regs: RegAllocator, from: number): boolean {
     const scopes = this.jumpScopes;
     const localCount = regs.debugLocals.length;
     let hasRun = false;
@@ -2472,7 +2450,7 @@ class JavaBytecodeCompiler {
       hasRun = true;
       const startPc = fb.currentPc;
       this.jumpScopes = scopes.slice(0, i);
-      this.compileBlock(fb, regs, scope.block);
+      regs.inOuterScopes(scope.scopeCount, () => this.compileBlock(fb, regs, scope.block));
       regs.hideLocals(scope.firstLocal, localCount, startPc);
       // The jump has left this `try` and all inside: they do not see exceptions of the copy.
       for (const left of scopes.slice(i)) {
@@ -2480,7 +2458,7 @@ class JavaBytecodeCompiler {
       }
     }
     this.jumpScopes = scopes;
-    if (hasRun && line !== null) this.beginStep(fb, line);
+    return hasRun;
   }
 
   private emitNullCheck(
@@ -2566,7 +2544,6 @@ class JavaBytecodeCompiler {
     fb.emitJmp(defaultLabel);
 
     // Emit rule bodies
-    const rulesPc = fb.currentPc;
     regs.pushScope();
     const scope: JumpScope = result
       ? { kind: "switchExpression", ...result, endLabel }
@@ -2583,11 +2560,12 @@ class JavaBytecodeCompiler {
             this.compileStatement(fb, regs, child);
             continue;
           }
-          this.beginStep(fb, this.lineAt(child.span.from));
           if (result) {
+            this.beginBranch(fb, selector, child);
             const type = this.compileExpression(fb, regs, child, result.dst);
             this.emitConvert(fb, regs, result.dst, result.dst, type, result.exprType);
           } else {
+            this.beginStep(fb, this.lineAt(child.span.from));
             this.compileUnusedExpression(fb, regs, child);
           }
         }
@@ -2598,7 +2576,6 @@ class JavaBytecodeCompiler {
     });
     regs.popScope();
     fb.bindLabel(endLabel);
-    if (result) fb.endStepsSince(rulesPc);
     regs.restoreTop(switchSaved);
   }
 
@@ -2781,19 +2758,17 @@ class JavaBytecodeCompiler {
         regs.restoreTop(saved);
 
         regs.endScopeInBranch(this.patternVarNamesOutOfScope(children[0]!, true));
-        const branchesPc = fb.currentPc;
-        this.beginStep(fb, this.lineAt(children[1]!.span.from));
+        this.beginBranch(fb, children[0]!, children[1]!);
         const t1 = this.compileExpression(fb, regs, children[1]!, dst);
         this.emitConvert(fb, regs, dst, dst, t1, exprType);
         fb.emitJmp(endLabel);
 
         fb.bindLabel(elseLabel);
         regs.endScopeInBranch(this.patternVarNamesOutOfScope(children[0]!, false));
-        this.beginStep(fb, this.lineAt(children[2]!.span.from));
+        this.beginBranch(fb, children[0]!, children[2]!);
         const t2 = this.compileExpression(fb, regs, children[2]!, dst);
         this.emitConvert(fb, regs, dst, dst, t2, exprType);
         fb.bindLabel(endLabel);
-        fb.endStepsSince(branchesPc);
         if (unbound.length > 0) {
           regs.popScope();
         }
@@ -2856,11 +2831,11 @@ class JavaBytecodeCompiler {
         this.emitLoadDouble(fb, dst, parseDoubleLiteral(tok.text));
         return;
       case TokenKind.CharLiteral:
-        this.emitLoadInt(fb, dst, parseCharLiteral(tok.text));
+        this.emitLoadInt(fb, dst, readTextLiteral(tok.kind, tok.text).value.charCodeAt(0));
         return;
       case TokenKind.StringLiteral:
       case TokenKind.TextBlockLiteral:
-        this.emitLoadStringLiteral(fb, regs, dst, parseStringLiteral(tok.text));
+        this.emitLoadStringLiteral(fb, regs, dst, readTextLiteral(tok.kind, tok.text).value);
         return;
       case TokenKind.TrueKeyword:
         this.emitLoadInt(fb, dst, 1);
@@ -3827,8 +3802,8 @@ class JavaBytecodeCompiler {
     for (const type of this.model.exprTypes.values()) {
       if (type.kind === "array") add(type.element);
     }
-    for (const field of this.staticFieldsOrdered) {
-      if (this.model.classes.get(field.className)?.isEnum === true) add(field.type);
+    for (const cls of this.model.classes.values()) {
+      if (cls.isEnum === true) add(makeClassType(cls.name));
     }
     this.knownArrayElementTypes = [...found.values()];
     return this.knownArrayElementTypes;
@@ -4063,11 +4038,9 @@ class JavaBytecodeCompiler {
       this.compileExpression(fb, regs, lhsNode, dst);
       fb.emitJmpIfZero(dst, endLabel);
       regs.endScopeInBranch(this.patternVarNamesOutOfScope(lhsNode, true));
-      const rhsPc = fb.currentPc;
-      this.beginStep(fb, this.lineAt(rhsNode.span.from));
+      this.beginBranch(fb, lhsNode, rhsNode);
       this.compileExpression(fb, regs, rhsNode, dst);
       fb.bindLabel(endLabel);
-      fb.endStepsSince(rhsPc);
       if (unbound.length > 0) {
         regs.popScope();
       }
@@ -4086,11 +4059,9 @@ class JavaBytecodeCompiler {
       this.compileExpression(fb, regs, lhsNode, dst);
       fb.emitJmpIfNz(dst, endLabel);
       regs.endScopeInBranch(this.patternVarNamesOutOfScope(lhsNode, false));
-      const rhsPc = fb.currentPc;
-      this.beginStep(fb, this.lineAt(rhsNode.span.from));
+      this.beginBranch(fb, lhsNode, rhsNode);
       this.compileExpression(fb, regs, rhsNode, dst);
       fb.bindLabel(endLabel);
-      fb.endStepsSince(rhsPc);
       if (unbound.length > 0) {
         regs.popScope();
       }

@@ -43,6 +43,30 @@ describe("@oide/java-engine/lsp — JavaLanguageService", () => {
       expect(items.find((i) => i.label === "half")?.detail).toBe("int half");
     });
 
+    it("only offers members that can be used at that place", () => {
+      const source = `interface Shape {
+  int SIDES = 4;
+  static int count() { return 1; }
+}
+class Square implements Shape {
+  private int size;
+  int area() { return this.si; }
+}
+public class Main {
+  public static void main(String[] args) {
+    Square s = new Square();
+    s.a;
+    Square.S;
+  }
+}`;
+      const labelsBehind = (code: string): string[] =>
+        lsp.getCompletions(URI, source, source.indexOf(code) + code.indexOf(".") + 1).map((i) => i.label);
+      expect(labelsBehind("this.si")).toEqual(expect.arrayContaining(["size", "area"]));
+      expect(labelsBehind("s.a;")).toContain("area");
+      expect(labelsBehind("s.a;")).not.toContain("size");
+      expect(labelsBehind("Square.S")).toEqual(["SIDES"]);
+    });
+
     it("ranks partial prefix completions on `q.en`", () => {
       const source = `public class Main {
   public static void main(String[] args) {

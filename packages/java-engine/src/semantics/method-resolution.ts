@@ -7,19 +7,15 @@
  */
 
 import type { ClassSymbol, MethodSymbol } from "./analyzer.js";
-import { isAssignable, substituteTypeParams, typeToString, type JavaType, type SubtypePredicate } from "./types.js";
+import { makeClassType, substituteTypeParams, typeToString, type JavaType, type SubtypePredicate } from "./types.js";
 
 function signature(name: string, paramTypes: readonly JavaType[]): string {
   return `${name}(${paramTypes.map(typeToString).join(",")})`;
 }
 
+/** Without `typeArgs`, as in `implements Box`, a type parameter only means its bound (JLS §4.8). */
 function substitution(cls: ClassSymbol, typeArgs: readonly JavaType[]): ReadonlyMap<string, JavaType> {
-  const subst = new Map<string, JavaType>();
-  cls.typeParams.forEach((tp, i) => {
-    const arg = typeArgs[i];
-    if (arg !== undefined) subst.set(tp.name, arg);
-  });
-  return subst;
+  return new Map(cls.typeParams.map((tp, i) => [tp.name, typeArgs[i] ?? makeClassType(tp.boundName)]));
 }
 
 export function hasBody(method: MethodSymbol): boolean {
@@ -50,7 +46,7 @@ export class MethodResolver {
    */
   interfaceMethods(className: string, method: MethodSymbol): readonly MethodSymbol[] {
     const found = [...this.superInterfaces(className)].flatMap(
-      (iface) => this.ownMatch(iface, method) ?? [],
+      (iface) => this.ownMatch(className, iface, method) ?? [],
     );
     return found
       .filter((m) => !found.some((o) => o !== m && this.isSubtype(o.className, m.className)))
@@ -60,10 +56,37 @@ export class MethodResolver {
   /** Like `resolve`, but without default methods. */
   resolveInClasses(className: string, method: MethodSymbol): MethodSymbol | null {
     for (const cls of this.classChain(className)) {
-      const found = this.ownMatch(cls, method);
+      const found = this.ownMatch(className, cls, method);
       if (found !== null) return found;
     }
-    return this.resolveRaw(className, method);
+    return null;
+  }
+
+  /** The method with this signature declared in the class or inherited from a superclass, `static` ones included. */
+  findInClasses(className: string, seenSignature: string): MethodSymbol | null {
+    for (const cls of this.classChain(className)) {
+      const found = cls.methods.find(
+        (m) =>
+          (m.isPrivate !== true || cls.name === className) && this.signatureSeenFrom(className, m) === seenSignature,
+      );
+      if (found !== undefined) return found;
+    }
+    return null;
+  }
+
+  /** Name and parameters of `method` for an object of class `className`, e.g. `put(String)` for `Box<String>`. */
+  signatureSeenFrom(className: string, method: MethodSymbol): string {
+    return signature(
+      method.name,
+      method.params.map((p) => this.typeSeenFrom(className, method.className, p.type)),
+    );
+  }
+
+  /** What `type` in a member of the class `declaring` means for its subtype `className`. */
+  typeSeenFrom(className: string, declaring: string, type: JavaType): JavaType {
+    const cls = this.classes.get(declaring);
+    if (cls === undefined || cls.typeParams.length === 0 || className === declaring) return type;
+    return substituteTypeParams(type, substitution(cls, this.typeArgsSeenFrom(className, declaring) ?? []));
   }
 
   /** The method `signature` declared by the class or the nearest superclass. */
@@ -100,22 +123,17 @@ export class MethodResolver {
     return result;
   }
 
-  /** The method of `cls` itself that is or overrides `method`. */
-  private ownMatch(cls: ClassSymbol, method: MethodSymbol): MethodSymbol | null {
-    const paramTypes = method.params.map((p) => p.type);
-    const signatures = [signature(method.name, paramTypes)];
-    const declaring = this.classes.get(method.className);
-    const typeArgs = this.typeArgsSeenFrom(cls.name, method.className);
-    if (declaring !== undefined && typeArgs !== null) {
-      const subst = substitution(declaring, typeArgs);
-      signatures.push(signature(method.name, paramTypes.map((t) => substituteTypeParams(t, subst))));
-    }
+  /** The method of `cls` itself that is or overrides `method` in an object of class `className`. */
+  private ownMatch(className: string, cls: ClassSymbol, method: MethodSymbol): MethodSymbol | null {
+    if (method.isPrivate === true) return cls.methods.find((m) => m === method) ?? null;
+    const wanted = this.signatureSeenFrom(className, method);
     return (
       cls.methods.find(
         (m) =>
-          m.isStatic === method.isStatic &&
-          (m.isPrivate !== true || m === method) &&
-          signatures.includes(signature(m.name, m.params.map((p) => p.type))),
+          m.name === method.name &&
+          !m.isStatic &&
+          m.isPrivate !== true &&
+          this.signatureSeenFrom(className, m) === wanted,
       ) ?? null
     );
   }
@@ -123,7 +141,7 @@ export class MethodResolver {
   /** What `target<A, B>` means for its subtype `className`, e.g. `[String]`; `null` if raw or unrelated. */
   private typeArgsSeenFrom(className: string, target: string): readonly JavaType[] | null {
     const cls = this.classes.get(className);
-    if (cls === undefined || className === target) return null;
+    if (cls === undefined || cls.hasCyclicInheritance || className === target) return null;
     const superNames = [...(cls.superClassName !== null ? [cls.superClassName] : []), ...cls.interfaceNames];
     for (const superName of superNames) {
       const superArgs = cls.superTypeArgs.get(superName);
@@ -132,23 +150,6 @@ export class MethodResolver {
       if (args === null) continue;
       const subst = substitution(this.classes.get(superName)!, superArgs ?? []);
       return args.map((t) => substituteTypeParams(t, subst));
-    }
-    return null;
-  }
-
-  /** `implements Box` without `<...>`: a method with fitting parameters counts as overriding. */
-  private resolveRaw(className: string, method: MethodSymbol): MethodSymbol | null {
-    if ((this.classes.get(method.className)?.typeParams.length ?? 0) === 0) return null;
-    if (this.typeArgsSeenFrom(className, method.className) !== null) return null;
-    for (const cls of this.classChain(className)) {
-      const found = cls.methods.find(
-        (m) =>
-          m.isStatic === method.isStatic &&
-          m.name === method.name &&
-          m.params.length === method.params.length &&
-          m.params.every((p, i) => isAssignable(method.params[i]!.type, p.type, this.isSubtype)),
-      );
-      if (found !== undefined) return found;
     }
     return null;
   }

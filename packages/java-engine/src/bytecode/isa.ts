@@ -293,11 +293,6 @@ export class FunctionBuilder {
     this.lineTable.addStep(this.code.length, file, line, repeats);
   }
 
-  /** Ends the steps inside an expression whose conditional code started at `fromPc`. */
-  endStepsSince(fromPc: number): void {
-    this.lineTable.endSteps(fromPc, this.code.length);
-  }
-
   /**
    * Notes that the last instruction only stores the result of a call in `reg`, where nobody
    * reads it. Does nothing if no such instruction was emitted since `fromPc`.
@@ -306,7 +301,7 @@ export class FunctionBuilder {
     const pc = this.code.length - 1;
     const word = this.code[pc] ?? 0;
     if (pc >= fromPc && (word & 0xff) === OpCode.MOV && ((word >>> 8) & 0xff) === reg) {
-      this.lineTable.addDroppedResult(pc);
+      this.lineTable.addIdle(pc);
     }
   }
 
@@ -369,6 +364,7 @@ export class FunctionBuilder {
   emitJmp(labelId: number): this {
     const pc = this.code.length;
     this.code.push(encodeSAx(OpCode.JMP, 0));
+    this.lineTable.addIdle(pc);
     this.fixups.push({ pc, labelId, kind: "sAx" });
     return this;
   }
@@ -376,6 +372,7 @@ export class FunctionBuilder {
   emitJmpIfZero(reg: number, labelId: number): this {
     const pc = this.code.length;
     this.code.push(encodeAsBx(OpCode.JMP_IF_ZERO, reg, 0));
+    this.lineTable.addIdle(pc);
     this.fixups.push({ pc, labelId, kind: "AsBx" });
     return this;
   }
@@ -383,6 +380,7 @@ export class FunctionBuilder {
   emitJmpIfNz(reg: number, labelId: number): this {
     const pc = this.code.length;
     this.code.push(encodeAsBx(OpCode.JMP_IF_NZ, reg, 0));
+    this.lineTable.addIdle(pc);
     this.fixups.push({ pc, labelId, kind: "AsBx" });
     return this;
   }

@@ -881,3 +881,187 @@ export function diagExceptionProblem(
 ): Diagnostic {
   return createSemanticDiagnostic({ ...describeExceptionProblem(problem), uri, span, lineIndex, nodeId });
 }
+
+/** The superclass has no constructor without parameters Java could call by itself. */
+export function diagMissingSuperCall(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  className: string,
+  superClassName: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J220",
+    category: "OVERRIDE_CONTRACT",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Im Konstruktor von '${className}' fehlt der Aufruf 'super(...)'.`,
+    message: `Die Oberklasse '${superClassName}' hat keinen Konstruktor ohne Parameter. Schreibe 'super(...)' mit passenden Werten als erste Anweisung in den Konstruktor von '${className}'.`,
+    jlsRef: "JLS §8.8.7",
+  });
+}
+
+/** `extends` with an interface or `implements` with a class. */
+export function diagWrongInheritance(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  className: string,
+  superName: string,
+  /** What to write instead; `null` if there is nothing. */
+  keyword: "extends" | "implements" | null,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J211",
+    category: "OVERRIDE_CONTRACT",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `'${superName}' ist ${keyword === "implements" ? "ein Interface" : "eine Klasse"}, kein${keyword === "implements" ? "e Klasse" : " Interface"}.`,
+    message:
+      keyword === null
+        ? `Ein Interface kann nur andere Interfaces erweitern. Lass '${superName}' hinter 'extends' weg.`
+        : `Schreibe '${className} ${keyword} ${superName}'.`,
+    jlsRef: "JLS §8.1.4",
+  });
+}
+
+export type OverridingProblem =
+  | { readonly kind: "static"; readonly isStatic: boolean }
+  | { readonly kind: "final" }
+  | { readonly kind: "default" }
+  | { readonly kind: "visibility"; readonly needed: string }
+  | { readonly kind: "returnType"; readonly own: string; readonly wanted: string };
+
+function explainOverridingProblem(problem: OverridingProblem, inheritedFrom: string): string {
+  switch (problem.kind) {
+    case "static":
+      return problem.isStatic
+        ? `Hier ist sie 'static', in '${inheritedFrom}' nicht. Lass 'static' weg oder gib ihr einen anderen Namen.`
+        : `In '${inheritedFrom}' ist sie 'static', hier nicht. Gib ihr einen anderen Namen.`;
+    case "final":
+      return `In '${inheritedFrom}' ist sie 'final' und darf nicht ersetzt werden. Gib ihr einen anderen Namen.`;
+    case "default":
+      return "Diese Methode hat jede Klasse schon. Schreibe sie in die Klassen, die das Interface implementieren.";
+    case "visibility":
+      return problem.needed === "package"
+        ? `In '${inheritedFrom}' ist sie nicht 'private'. Lass 'private' weg.`
+        : `In '${inheritedFrom}' ist sie '${problem.needed}'. Schreibe auch hier '${problem.needed}' davor.`;
+    case "returnType":
+      return `In '${inheritedFrom}' liefert sie '${problem.wanted}', hier '${problem.own}'. Beide müssen zusammenpassen.`;
+  }
+}
+
+/** The method stands where an inherited one is expected but does not fit there. */
+export function diagInvalidOverride(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  method: string,
+  className: string,
+  inheritedFrom: string,
+  problem: OverridingProblem,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J216",
+    category: "OVERRIDE_CONTRACT",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Die Methode '${method}' in '${className}' passt nicht zu der aus '${inheritedFrom}'.`,
+    message: explainOverridingProblem(problem, inheritedFrom),
+    jlsRef: "JLS §8.4.8.3",
+  });
+}
+
+/** `member` like "Das Attribut 'name'". */
+export function diagPrivateMember(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  member: string,
+  className: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J217",
+    category: "UNRESOLVED_SYMBOL",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `${member} ist in '${className}' 'private'.`,
+    message: `Nur '${className}' selbst darf darauf zugreifen. Verwende eine Methode von '${className}', die nicht 'private' ist.`,
+    jlsRef: "JLS §6.6.1",
+  });
+}
+
+export function diagAmbiguousField(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  name: string,
+  firstClass: string,
+  secondClass: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J218",
+    category: "UNRESOLVED_SYMBOL",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `'${name}' gibt es sowohl in '${firstClass}' als auch in '${secondClass}'.`,
+    message: `Schreibe den Namen davor, den du meinst, zum Beispiel ${secondClass}.${name}.`,
+    jlsRef: "JLS §6.5.6.1",
+  });
+}
+
+export function diagConstantWithoutValue(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  name: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J219",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Der Konstanten '${name}' fehlt ein Wert.`,
+    message: `Felder in einem Interface sind immer Konstanten. Gib gleich einen Wert an, zum Beispiel int ${name} = 10;`,
+    jlsRef: "JLS §9.3.1",
+  });
+}
+
+export function diagInterfaceMethodOnObject(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  interfaceName: string,
+  methodName: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J202",
+    category: "UNRESOLVED_SYMBOL",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `'${methodName}' ist eine statische Methode des Interfaces '${interfaceName}'.`,
+    message: `Rufe sie über das Interface auf: ${interfaceName}.${methodName}(...)`,
+    jlsRef: "JLS §15.12.3",
+  });
+}
