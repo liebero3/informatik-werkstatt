@@ -46,6 +46,37 @@ describe("@oide/java-engine/lsp — JavaLanguageService", () => {
       }
     });
 
+    it("knows all members of a value that is a class and an interface at once", () => {
+      const source = `interface Named { String named(int number); default void both(int number) { } }
+interface Loud extends Other { default void loud() { } }
+interface Other { default void other(int volume) { } }
+class Animal { private int secret; int age; void sound() { } public void both(int number) { } }
+class Hen extends Animal implements Named, Loud { public String named(int number) { return ""; } }
+class Cow extends Animal implements Named, Loud { public String named(int number) { return ""; } }
+public class Main {
+  public static void main(String[] args) {
+    var x = args.length > 0 ? new Hen() : new Cow();
+    var all = args.length > 0 ? new Hen[1] : new Cow[1];
+    x.named(1);
+    x.other(1);
+    x.
+  }
+}`;
+      const labels = lsp.getCompletions(URI, source, source.lastIndexOf("x.") + 2).map((i) => i.label);
+      expect(labels).toEqual(expect.arrayContaining(["age", "sound", "named", "loud", "other", "toString"]));
+      expect(labels.filter((l) => l === "both")).toEqual(["both"]);
+      expect(labels).not.toContain("secret");
+
+      const complete = source.replace("    x.\n", "");
+      expect(lsp.getHover(URI, complete, complete.indexOf("named(1)") + 1)?.signature).toContain("Named.String named(int number)");
+      expect(lsp.getSignatureHelp(URI, complete, complete.indexOf("named(1)") + 6)?.signatures.map((s) => s.label)).toEqual(["String named(int number)"]);
+      expect(lsp.getSignatureHelp(URI, complete, complete.indexOf("other(1)") + 6)?.signatures.map((s) => s.label)).toEqual(["void other(int volume)"]);
+      expect(lsp.getInlayHints(URI, complete).filter((h) => h.kind === "type").map((h) => h.label)).toEqual([
+        ": Animal & Named & Loud",
+        ": (Animal & Named & Loud)[]",
+      ]);
+    });
+
     it("does not promise a String if `c ? a : b` can also be a queue of something else", () => {
       const source = `public class Main {
   public static void main(String[] args) {
@@ -57,6 +88,7 @@ describe("@oide/java-engine/lsp — JavaLanguageService", () => {
 }`;
       const items = lsp.getCompletions(URI, source, source.lastIndexOf("a.") + 2);
       expect(items.find((i) => i.label === "front")?.detail).toContain("Object front()");
+      expect(lsp.getInlayHints(URI, source.replace("a.\n", "\n")).map((h) => h.label)).toContain(": Queue<?>");
     });
 
     it("completes the variables of a static block", () => {

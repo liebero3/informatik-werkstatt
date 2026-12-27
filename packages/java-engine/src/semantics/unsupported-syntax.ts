@@ -144,11 +144,13 @@ function checkNode(node: SyntaxNode, parent: SyntaxNode | null, reservedNames: r
       if (!hasToken(node, TokenKind.Ellipsis)) return null;
       // `main(String... args)` is a common way to write the entry method.
       const method = parent?.parent ?? null;
+      const typeNode = node.children().find((c) => c.kind === SyntaxKind.TypeReference);
       const isMain =
         method?.kind === SyntaxKind.MethodDecl &&
         method.tokens().some((t) => t.text === "main") &&
         parent?.children().length === 1 &&
-        node.children().some((c) => c.kind === SyntaxKind.TypeReference && c.text().trim() === "String");
+        ["String", "java.lang.String"].includes(typeNode?.text().replace(/\s/g, "") ?? "") &&
+        !hasToken(node, TokenKind.LBracket);
       return isMain ? null : VARIABLE_ARGUMENTS;
     }
 

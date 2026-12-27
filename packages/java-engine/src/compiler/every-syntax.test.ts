@@ -483,6 +483,7 @@ describe("the start of the program", () => {
     ["main(int) next to it", `class Main { static void main(int x) { ${print("x")} } public static void main(String[] a) { ${print('"start"')} } }`, "start"],
     ["main(String) next to it", `class Main { static void main(String x) { ${print("x")} } public static void main(String[] a) { ${print('"start"')} } }`, "start"],
     ["main() next to it", `class Main { static void main() { ${print('"none"')} } public static void main(String... a) { ${print("a.length")} } }`, "0"],
+    ["main(java.lang.String...)", `class Main { static void main() { ${print('"none"')} } public static void main(final java.lang.String... a) { ${print("a.length")} } }`, "0"],
     ["main(String[]) of an object next to a static main()", `class Main { static void main() { ${print('"none"')} } void main(String[] a) { ${print('"object"')} } }`, "object"],
     ["main(String[]) that gives a value", `class Main { static int main(String[] a) { return 1; } static void main() { ${print('"none"')} } }`, "none"],
     ["a private main(String[])", `class Main { private static void main(String[] a) { ${print('"private"')} } static void main() { ${print('"none"')} } }`, "none"],
@@ -518,7 +519,7 @@ describe("the start of the program", () => {
     expect(res.stderr).toContain(message);
   });
 
-  it.each(["int... x", "int x, String... a", "String x, String... a", "String[]... a"])("rejects main(%s)", (params) => {
+  it.each(["int... x", "int x, String... a", "String x, String... a", "String[]... a", "String... a[]"])("rejects main(%s)", (params) => {
     const res = compileAndRunJavaWithStdlib(`class Main { static void main(${params}) { } }`, { compilationMode: "standard" });
     expect(res.diagnostics.map((d) => d.headline)).toEqual([
       "Die Werkstatt unterstützt Parameter mit beliebig vielen Werten (...) nicht.",

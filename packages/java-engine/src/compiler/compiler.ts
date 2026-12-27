@@ -34,6 +34,7 @@ import {
   isVoidType,
   makeNodeKey,
   MethodResolver,
+  runtimeType,
   TYPE_BOOLEAN,
   TYPE_CHAR,
   TYPE_INT,
@@ -1981,7 +1982,7 @@ class JavaBytecodeCompiler {
         const arrReg = regs.allocTemp();
         const arrType = this.compileExpression(fb, regs, iterableNode!, arrReg);
         const elemType = arrType.kind === "array" ? arrType.element : TYPE_INT;
-        const declaredType = this.model.exprTypes.get(makeNodeKey(this.currentUri, stmt.id)) ?? elemType;
+        const declaredType = this.typeOfNode(stmt) ?? elemType;
 
         const lenReg = regs.allocTemp();
         fb.emitABC(OpCode.ARRAY_LEN, lenReg, arrReg, 0);
@@ -2311,7 +2312,7 @@ class JavaBytecodeCompiler {
       const nameTok = findDirectToken(decl, TokenKind.Identifier);
       if (!nameTok) continue;
 
-      const varType = this.model.exprTypes.get(makeNodeKey(this.currentUri, decl.id)) ?? TYPE_INT;
+      const varType = this.typeOfNode(decl) ?? TYPE_INT;
       const reg = regs.bindLocal(nameTok.text);
       regs.declareLocal(nameTok.text, reg, varType);
       const initNode = decl.children()[0] ?? null;
@@ -2359,8 +2360,14 @@ class JavaBytecodeCompiler {
   // Expressions
   // -------------------------------------------------------------------------
 
-  private getExprType(node: SyntaxNode): JavaType {
+  /** The program only knows `runtimeType`s: `A & I` stands for the same values and arrays as `A`. */
+  private typeOfNode(node: SyntaxNode): JavaType | undefined {
     const type = this.model.exprTypes.get(makeNodeKey(this.currentUri, node.id));
+    return type && runtimeType(type);
+  }
+
+  private getExprType(node: SyntaxNode): JavaType {
+    const type = this.typeOfNode(node);
     if (type === undefined || type.kind === "error") throw this.untranslated(node);
     return type;
   }
@@ -2730,7 +2737,8 @@ class JavaBytecodeCompiler {
         if (callee.kind === SyntaxKind.MemberAccessExpr) {
           const recvNode = callee.children()[0]!;
           const rt = this.compileExpression(fb, regs, recvNode, recvReg);
-          if (rt.kind === "class") recvStaticClass = rt.name;
+          // The method can also belong to an interface next to the class, e.g. to `I` in `A & I`.
+          if (rt.kind === "class" && this.model.isSubtype(rt.name, method.className)) recvStaticClass = rt.name;
         } else {
           fb.emitABC(OpCode.MOV, recvReg, 0, 0);
           if (this.currentClass) recvStaticClass = this.currentClass.name;
@@ -3464,7 +3472,7 @@ class JavaBytecodeCompiler {
       if (type.kind === "array") add(type.element);
     };
     for (const type of this.model.exprTypes.values()) {
-      if (type.kind === "array") add(type.element);
+      if (type.kind === "array") add(runtimeType(type.element));
     }
     for (const cls of this.model.classes.values()) {
       if (cls.isEnum === true) add(makeClassType(cls.name));
@@ -4282,9 +4290,7 @@ class JavaBytecodeCompiler {
         c.kind === SyntaxKind.ArrayType ||
         c.kind === SyntaxKind.PrimitiveType,
     );
-    const targetType = typeNode
-      ? this.model.exprTypes.get(makeNodeKey(this.currentUri, typeNode.id)) ?? TYPE_INT
-      : TYPE_INT;
+    const targetType = (typeNode && this.typeOfNode(typeNode)) ?? TYPE_INT;
 
     const typePat = findDirectChild(node, SyntaxKind.TypePattern);
     const patTok = typePat ? findDirectToken(typePat, TokenKind.Identifier) : null;

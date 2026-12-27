@@ -40,6 +40,8 @@ export type JavaType =
   | { readonly kind: "array"; readonly element: JavaType; readonly choices?: Choices; readonly isUnknown?: Unknown }
   | { readonly kind: "error" };
 
+type ClassType = Extract<JavaType, { readonly kind: "class" }>;
+
 export const TYPE_INT: JavaType = { kind: "primitive", name: "int" };
 export const TYPE_LONG: JavaType = { kind: "primitive", name: "long" };
 export const TYPE_DOUBLE: JavaType = { kind: "primitive", name: "double" };
@@ -75,9 +77,33 @@ export function withInterfaces(type: JavaType, alsoIs: readonly JavaType[] = [])
   return type.kind === "class" && alsoIs.length > 0 ? { ...type, alsoIs } : type;
 }
 
-/** The type itself and its other interfaces. */
+/** The type itself and its other interfaces. Whoever looks for what a value can do or fits needs all of them. */
 export function allTypesOf(type: JavaType): readonly JavaType[] {
   return type.kind === "class" && type.alsoIs !== undefined ? [type, ...type.alsoIs] : [type];
+}
+
+/** The names of the class and the interfaces in which the members of a value are. */
+export function classNamesOf(type: JavaType): readonly string[] {
+  return allTypesOf(type).flatMap((t) => (t.kind === "class" ? [t.name] : []));
+}
+
+/** The one of `allTypesOf(type)` that has the members of the class `className`. */
+export function typeWithMembersOf(type: JavaType, className: string, isSubtype: SubtypePredicate): ClassType | undefined {
+  return allTypesOf(type).find((t): t is ClassType => t.kind === "class" && isSubtype(t.name, className));
+}
+
+/** What is left of the type while the program runs: only the first class, without type arguments (JLS §4.6). */
+export function runtimeType(type: JavaType): JavaType {
+  if (type.kind === "array") {
+    const element = runtimeType(type.element);
+    return element === type.element && !isUnknown(type) ? type : makeArrayType(element);
+  }
+  return type.kind !== "class" || (isClassItself(type) && type.typeArgs === undefined) ? type : makeClassType(type.name);
+}
+
+/** Not for `A & I`, `T extends A` or `? extends A`: those are no `A` and have no `private` members (JLS §4.4, §4.9). */
+export function isClassItself(type: JavaType): boolean {
+  return type.kind === "class" && type.alsoIs === undefined && type.typeParam === undefined && !isUnknown(type);
 }
 
 export function choicesOf(type: JavaType): readonly JavaType[] | undefined {
@@ -216,8 +242,10 @@ export function typeToString(t: JavaType): string {
       if (!isUnknown(t)) return name;
       return name === "Object" ? "?" : `? extends ${name}`;
     }
-    case "array":
-      return `${isUnknown(t) ? "? extends " : ""}${typeToString(t.element)}[]`;
+    case "array": {
+      const element = typeToString(t.element);
+      return `${isUnknown(t) ? "? extends " : ""}${allTypesOf(t.element).length > 1 ? `(${element})` : element}[]`;
+    }
     case "error":
       return "<error>";
   }
@@ -288,8 +316,12 @@ export function isAssignableStrict(
   const choices = choicesOf(source);
   if (choices !== undefined) return choices.every((choice) => isAssignableStrict(target, choice, isSubtype));
   if (takesOnlyNull(target)) return source.kind === "null";
-  if (wantsKnownArgs(target, source)) return false;
+  if (allTypesOf(source).some((t) => wantsKnownArgs(target, t))) return false;
   if (allTypesOf(target).some((t) => t !== target && !isAssignableStrict(t, source, isSubtype))) return false;
+  // Before `typesEqual`, which only compares names.
+  if (target.kind === "array" && source.kind === "array" && target.element.kind !== "primitive") {
+    return source.element.kind !== "primitive" && isAssignableStrict(target.element, source.element, isSubtype);
+  }
   if (typesEqual(target, source)) {
     return true;
   }
@@ -305,13 +337,7 @@ export function isAssignableStrict(
     return source.kind === "class" || source.kind === "array";
   }
   if (target.kind === "class" && source.kind === "class") {
-    return allTypesOf(source).some((t) => t.kind === "class" && isSubtype(t.name, target.name));
-  }
-  if (target.kind === "array" && source.kind === "array") {
-    if (target.element.kind === "primitive" || source.element.kind === "primitive") {
-      return typesEqual(target.element, source.element);
-    }
-    return isAssignableStrict(target.element, source.element, isSubtype);
+    return typeWithMembersOf(source, target.name, isSubtype) !== undefined;
   }
   return false;
 }
@@ -379,14 +405,10 @@ export function canCast(
   }
   // JLS §5.5.1: Narrowing reference conversion between interfaces and non-final classes
   if (target.kind === "class" && source.kind === "class" && isInterface !== undefined) {
-    const targetIsIface = isInterface(target.name);
-    const sourceIsIface = isInterface(source.name);
-    if (targetIsIface && !(isFinalClass?.(source.name) ?? false)) {
-      return true;
-    }
-    if (sourceIsIface && !(isFinalClass?.(target.name) ?? false)) {
-      return true;
-    }
+    const isOpenInterface = (a: string, b: string): boolean => isInterface(a) && !(isFinalClass?.(b) ?? false);
+    const canBeBoth = (a: string, b: string): boolean =>
+      isSubtype(a, b) || isSubtype(b, a) || isOpenInterface(a, b) || isOpenInterface(b, a);
+    return classNamesOf(target).every((a) => classNamesOf(source).every((b) => canBeBoth(a, b)));
   }
   return false;
 }

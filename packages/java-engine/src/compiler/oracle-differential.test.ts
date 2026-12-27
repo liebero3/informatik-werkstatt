@@ -3828,6 +3828,99 @@ const LANGUAGE_CASES: readonly (Pick<DifferentialCase, "name" | "expectException
     expectException: "ArrayStoreException",
   })),
   {
+    name: "values that are a class and an interface at once",
+    source: `
+      interface Named {
+        int TAG = 42;
+        String call(String text);
+        default String only(int number) { return "Named:" + number; }
+        Object exact();
+      }
+      interface Loud { String exact(); default String loud() { return "!"; } }
+      interface Source<T> { T get(); }
+      class Animal {
+        int age = 3;
+        static final int LEGS = 4;
+        public String call(Object value) { return "Animal:" + value; }
+        String only(String text) { return "Animal:" + text; }
+        String sound() { return "..."; }
+      }
+      class Hen extends Animal implements Named, Loud, Source<Hen> {
+        public String call(String text) { return "Hen:" + text; }
+        public String exact() { return "hen"; }
+        public Hen get() { return this; }
+        String sound() { return "cluck"; }
+      }
+      class Cow extends Animal implements Named, Loud, Source<Cow> {
+        public String call(String text) { return "Cow:" + text; }
+        public String exact() { return "cows"; }
+        public Cow get() { return this; }
+        String sound() { return "moo"; }
+      }
+      class Calf extends Cow { }
+      class Fish extends Animal { }
+      class Box<T> { T value; Box(T value) { this.value = value; } }
+      public class Main {
+        static String kind(Animal a) { return "Animal"; }
+        static String kind(Object o) { return "Object"; }
+        static String name(Named n) { return "Named"; }
+        static String name(Object o) { return "Object"; }
+        static Animal animal(boolean first) { var x = first ? new Hen() : new Cow(); return x; }
+        static Named named(boolean first) { return first ? new Hen() : new Cow(); }
+        public static void main(String[] args) {
+          boolean first = args.length > 0;
+          var x = first ? new Hen() : new Cow();
+          System.out.println(x.call("hi") + x.call(3) + x.call(null) + x.only(5) + x.only("a"));
+          System.out.println(x.TAG + x.LEGS + x.age);
+          x.age += 2;
+          x.age++;
+          System.out.println("" + x.age + x.exact() + x.exact().length() + x.loud() + x.sound());
+          System.out.println(x.get().call("deep") + x.get().TAG + x.get().sound());
+          System.out.println((x instanceof Hen) + " " + (x instanceof Named) + (x instanceof Cow c ? c.sound() : "-") + (x instanceof Fish));
+          Named n = x;
+          Animal a = x;
+          System.out.println((x == n) + " " + (a == x) + (x == new Fish()) + (new Hen() == x) + ((Named) x).TAG + ((Animal) x).sound() + ((Cow) x).sound());
+          System.out.println(kind(x) + name(x) + animal(first).sound() + named(first).TAG);
+          var y = first ? new Hen() : args.length > 5 ? x : new Calf();
+          System.out.println(y.call("nested") + y.TAG + (first ? new Hen() : new Cow()).call("direct"));
+          y = new Hen();
+          y = x;
+          var z = first ? x : new Fish();
+          System.out.println(z.call("z") + z.sound() + (first ? null : (Fish) z).sound());
+          var box = first ? new Box<Hen>(new Hen()) : new Box<Cow>(new Cow());
+          System.out.println(box.value.call("box") + box.value.TAG + box.value.age);
+
+          var all = first ? new Hen[] { new Hen() } : new Cow[] { new Cow() };
+          System.out.println(all[0].call("array") + all[0].TAG + all[0].sound());
+          for (var one : all) System.out.println(one.call("each") + one.TAG);
+          for (Named one : all) System.out.println(one.call("each"));
+          Named[] names = all;
+          var table = first ? new Hen[][] { { new Hen() } } : new Cow[][] { { new Cow() } };
+          Animal[][] animals = table;
+          System.out.println(names[0].TAG + animals[0][0].sound() + table[0][0].call("table"));
+          for (var row : table) for (var one : row) System.out.println(one.TAG + one.sound());
+          Object[] arrays = { new Animal[1], new Named[1], new Loud[1], new Hen[1], new Object[1], all, new Animal[1][1], new Named[1][1], table };
+          for (Object o : arrays) {
+            System.out.print((o instanceof Animal[]) + " " + (o instanceof Named[]) + " " + (o instanceof Loud[]) + " ");
+            System.out.println((o instanceof Animal[][]) + " " + (o instanceof Named[][]) + " " + (o instanceof Cow[]));
+          }
+        }
+      }
+    `,
+  },
+  ...(
+    [
+      ["an A[] as an I[]", "I[] wrong = (I[]) (Object) new A[1];"],
+      ["an I[] as a J[]", "J[] wrong = (J[]) (Object) new I[1];"],
+      ["an A[][] as an I[][]", "I[][] wrong = (I[][]) (Object) new A[1][1];"],
+      ["one class as the other", "var x = args.length > 0 ? new B() : new C(); B wrong = (B) x;"],
+    ] as const
+  ).map(([name, statements]) => ({
+    name: `ClassCastException next to values that are an A, an I and a J: ${name}`,
+    source: `interface I { } interface J { } class A { } class B extends A implements I, J { } class C extends A implements I, J { } public class Main { public static void main(String[] args) { var all = args.length > 0 ? new B[1] : new C[1]; var table = args.length > 0 ? new B[1][1] : new C[1][1]; System.out.println(all.length + table.length); ${statements} } }`,
+    expectException: "ClassCastException",
+  })),
+  {
     name: "a wrong index goes before a wrong value for the array",
     source: `public class Main { public static void main(String[] args) { Object[] all = new String[1]; all[1] = 4; } }`,
     expectException: "ArrayIndexOutOfBoundsException",
@@ -4014,6 +4107,37 @@ const LANGUAGE_COMPILE_ERROR_CASES: readonly (readonly [name: string, declaratio
   ["a value of an unrelated attribute from subclasses of different boxes", "class Box<T> { T value; T[] all; Box(T value) { this.value = value; } T get() { return value; } void set(T value) { } } class A { int a; } class B { int b; } class Dog extends Box<A> { Dog() { super(null); } } class Cat extends Box<B> { Cat() { super(null); } }", "var x = args.length > 0 ? new Dog() : new Cat(); A y = x.get();"],
   ["an A for a variable that is a B or a C", "class A { } class B extends A { } class C extends A { }", "var x = args.length > 0 ? new B[1] : new C[1]; B[] y = x;"],
   ["a superclass without the interface for a variable that has both", "interface I { } class A { } class B extends A implements I { } class C extends A implements I { }", "var x = args.length > 0 ? new B() : new C(); x = new A();"],
+  ...(
+    [
+      ["an A[] for a variable that has arrays of both", "var x = args.length > 0 ? new B[1] : new C[1]; x = new A[] { new A() };"],
+      ["an A[][] for a variable that has arrays of both", "var x = args.length > 0 ? new B[1][1] : new C[1][1]; x = new A[1][1];"],
+      ["an A[] in an array of arrays of both", "var x = args.length > 0 ? new B[1][1] : new C[1][1]; x[0] = new A[1];"],
+      ["an attribute that both have", "var x = args.length > 0 ? new B() : new C(); System.out.println(x.SIZE);"],
+      ["a static method of the interface", "var x = args.length > 0 ? new B() : new C(); x.make();"],
+      ["a call that fits a method of both", "var x = args.length > 0 ? new B() : new C(); x.pick(null);"],
+      ["the less exact result of the class", "var x = args.length > 0 ? new B() : new C(); String s = x.code();"],
+      ["a final class without the interface", "var x = args.length > 0 ? new B() : new C(); System.out.println((E) x);"],
+      ["a comparison with a final class without the interface", "var x = args.length > 0 ? new B() : new C(); System.out.println(x == new E());"],
+      ["another type argument of the interface", "var x = args.length > 0 ? new B() : new C(); Source<String> s = x;"],
+      ["a String from an interface with another type argument", "var x = args.length > 0 ? new B() : new D(); var y = args.length > 0 ? x : new C(); y.get().length();"],
+    ] as const
+  ).map(([name, statements]): readonly [string, string, string] => [
+    `${name}, for a value that is an A and an I`,
+    'interface I { int SIZE = 1; static void make() { } default void pick(Integer n) { } String code(); } interface Source<T> { T get(); } class A { int SIZE = 2; void pick(String s) { } public Object code() { return ""; } } class B extends A implements I, Source<String> { public String get() { return ""; } public String code() { return ""; } } class C extends A implements I, Source<Integer> { public Integer get() { return 1; } public String code() { return ""; } } class D extends A implements I, Source<String> { public String get() { return ""; } public String code() { return ""; } } final class E extends A { }',
+    statements,
+  ]),
+  ...(
+    [
+      ["attribute", "B b, C c", "(b == null ? c : b).secret = 2;"],
+      ["method", "B b, C c", "(b == null ? c : b).hide();"],
+      ["attribute through a type parameter", "T t", "t.secret = 2;"],
+    ] as const
+  ).map(([name, param, statement]): readonly [string, string, string] => [
+    `a private ${name} of the class A within the same class, for a value that is more than an A`,
+    `class Outer { interface I { } static class A { private int secret; private void hide() { } } static class B extends A implements I { } static class C extends A implements I { } static class Use<T extends A> { void run(${param}) { ${statement} } } }`,
+    "",
+  ]),
+  ["a Box<String>[] from arrays of different boxes", "class Box<T> { }", "Box<String>[] a = null; Box<Integer>[] b = null; var x = args.length > 0 ? a : b; Box<String>[] y = x;"],
   ["the length of an int[] or a String[]", "", "var x = args.length > 0 ? new int[1] : new String[1]; System.out.println(x.length);"],
   ["var with brackets behind the name", "", "var x[] = new int[2];"],
   ["var with brackets in front of the name", "", "var[] x = new int[2];"],

@@ -151,5 +151,6 @@
   "constants that are no enum constants behind case": "2 1 3\nzero\n",
   "super of an interface in a record and final attributes set as (this).x": "Rtrue2 56\n",
   "c ? a : b and switch with different type arguments": "O:42O:42\nO:2\nO:7truetrue7\nO:null\nmuh4muhnamedNamedNamed\nO:tS:t\nO:1\nO:51\ngacknamedNamed\ntrue\nnamedmuhNamed\nO:7!\ntrue false trueI:1000\n",
-  "c ? a : b and switch with arrays of different types": "muh2muhAnimal[]2\nmuhmuh13Object[]\n1Object[]ObjectObject[]\nObjecttrue\n2\n"
+  "c ? a : b and switch with arrays of different types": "muh2muhAnimal[]2\nmuhmuh13Object[]\n1Object[]ObjectObject[]\nObjecttrue\n2\n",
+  "values that are a class and an interface at once": "Cow:hiAnimal:3Cow:nullNamed:5Animal:a\n49\n6cows4!moo\nCow:deep42moo\nfalse truemoofalse\ntrue truefalsefalse42moomoo\nAnimalNamedmoo42\nCow:nested42Cow:direct\nAnimal:z......\nCow:box423\nCow:array42moo\nCow:each42\nCow:each\n42mooCow:table\n42moo\ntrue false false false false false\nfalse true false false false false\nfalse false true false false false\ntrue true true false false false\nfalse false false false false false\ntrue true true false false true\nfalse false false true false false\nfalse false false false true false\nfalse false false true true false\n"
 }

@@ -105,6 +105,8 @@ import {
   isReferenceType,
   isStringType,
   allTypesOf,
+  classNamesOf,
+  isClassItself,
   isVoidType,
   makeArrayType,
   makeClassType,
@@ -122,6 +124,7 @@ import {
   TYPE_VOID,
   typesEqual,
   typesIdentical,
+  typeWithMembersOf,
   withInterfaces,
   typeToString,
   unaryNumericPromotion,
@@ -3728,7 +3731,7 @@ class SemanticAnalyzer {
 
     // 2. Field in current class or superclass
     if (this.currentClass !== null) {
-      const field = this.lookupField(this.currentClass.name, name, node, node.span);
+      const field = this.lookupField(makeClassType(this.currentClass.name), name, node, node.span);
       if (field === "reported") return TYPE_ERROR;
       if (field !== null) {
         if (!field.isStatic && this.currentIsStatic) {
@@ -3766,14 +3769,15 @@ class SemanticAnalyzer {
     return TYPE_ERROR;
   }
 
-  /** The field `fieldName` of the class. `"reported"`: Java forbids to use the name there. */
+  /** The field `fieldName` of the object. `"reported"`: Java forbids to use the name there. */
   private lookupField(
-    className: string,
+    receiver: JavaType,
     fieldName: string,
     node: SyntaxNode,
     span: TextSpan,
   ): FieldSymbol | "reported" | null {
-    const [field, other] = this.findFields(className, fieldName);
+    const fields = new Set(classNamesOf(receiver).flatMap((name) => this.findFields(name, fieldName)));
+    const [field, other] = [...fields].filter((f) => f.isPrivate !== true || isClassItself(receiver));
     if (field !== undefined && other !== undefined) {
       this.diagnostics.push(
         diagAmbiguousField(this.currentUri, span, this.currentLineIndex, fieldName, field.className, other.className, node.id),
@@ -3781,7 +3785,7 @@ class SemanticAnalyzer {
       return "reported";
     }
     if (field !== undefined && (field.isPrivate !== true || this.canAccessPrivate(field.className))) return field;
-    const hidden = field ?? this.findInSuperclasses(className, (c) => c.fields.get(fieldName));
+    const hidden = field ?? this.findInSuperclasses(receiver, (c) => c.fields.get(fieldName));
     if (hidden === undefined) return null;
     this.reportPrivate(node, span, `Das Attribut '${fieldName}'`, hidden.className);
     return "reported";
@@ -3798,8 +3802,8 @@ class SemanticAnalyzer {
     return [...new Set(inherited.filter((f) => f.isPrivate !== true))];
   }
 
-  private findInSuperclasses<T>(className: string, find: (cls: ClassSymbol) => T | undefined): T | undefined {
-    for (const name of this.superTypesOf(className)) {
+  private findInSuperclasses<T>(type: JavaType, find: (cls: ClassSymbol) => T | undefined): T | undefined {
+    for (const name of this.superTypesOf(type)) {
       const found = find(this.classes.get(name)!);
       if (found !== undefined) return found;
     }
@@ -3966,7 +3970,7 @@ class SemanticAnalyzer {
 
     // Class field (static or instance)
     if (targetType.kind === "class") {
-      const field = this.lookupField(targetType.name, memberName, node, memberTok.span);
+      const field = this.lookupField(targetType, memberName, node, memberTok.span);
       if (field === "reported") return TYPE_ERROR;
       if (field !== null) {
         if (targetSym?.kind === "class_ref" && !field.isStatic) {
@@ -4111,7 +4115,7 @@ class SemanticAnalyzer {
         }
       }
 
-      if (this.currentClass !== null && this.reportPrivateMethod(node, this.currentClass.name, methodName, nameTok.span)) {
+      if (this.currentClass !== null && this.reportPrivateMethod(node, makeClassType(this.currentClass.name), methodName, nameTok.span)) {
         return TYPE_ERROR;
       }
       return this.checkInheritedJavaCall(node, methodName, argNodes, argTypes, nameTok.span);
@@ -4124,8 +4128,7 @@ class SemanticAnalyzer {
       if (!recvNode || !memberTok) return TYPE_ERROR;
       const methodName = memberTok.text;
 
-      const seenType = this.checkExpression(recvNode, scope);
-      const recvType = allTypesOf(seenType).find((t) => this.collectMethods(t, methodName).length > 0) ?? seenType;
+      const recvType = this.checkExpression(recvNode, scope);
       const recvSym = this.resolvedSymbols.get(makeNodeKey(this.currentUri, recvNode.id));
 
       // `System.out.println(...)` / `System.out.print(...)`
@@ -4293,7 +4296,7 @@ class SemanticAnalyzer {
             argTypes,
             (m) => this.paramTypes(recvType, m),
             memberTok.span,
-            `${recvType.name}.${methodName}`,
+            `${typeToString(recvType)}.${methodName}`,
             node.id,
           );
           if (resolved !== null) {
@@ -4335,7 +4338,7 @@ class SemanticAnalyzer {
           }
           return TYPE_ERROR;
         }
-        if (this.reportPrivateMethod(node, recvType.name, methodName, memberTok.span)) return TYPE_ERROR;
+        if (this.reportPrivateMethod(node, recvType, methodName, memberTok.span)) return TYPE_ERROR;
 
         const signature = [...OBJECT_METHOD_TYPES.keys()].find((key) => key.startsWith(`${methodName}(`));
         const isQualifiedSuper = qualifiedSelfKeyword(recvNode)?.kind === TokenKind.SuperKeyword;
@@ -4349,7 +4352,7 @@ class SemanticAnalyzer {
           return TYPE_ERROR;
         }
         const withoutBody = isInterfaceSuper
-          ? this.findInSuperclasses(recvType.name, (c) =>
+          ? this.findInSuperclasses(recvType, (c) =>
               c.methods.find((m) => m.name === methodName && OBJECT_METHOD_TYPES.has(methodSignatureKey(m.name, m.params))),
             )
           : undefined;
@@ -4854,10 +4857,11 @@ class SemanticAnalyzer {
 
   /** What `type` in a member of the class `declaring` means for the object, e.g. `String` for `T` in a `Box<String>`. */
   private memberType(receiver: JavaType, declaring: string, type: JavaType): JavaType {
-    if (receiver.kind !== "class") return type;
-    const cls = this.classes.get(receiver.name);
-    const seen = this.methodResolver.typeSeenFrom(receiver.name, declaring, type);
-    const typeArgs = receiver.typeArgs ?? [];
+    const owner = typeWithMembersOf(receiver, declaring, (a, b) => this.isSubtype(a, b));
+    if (owner === undefined) return type;
+    const cls = this.classes.get(owner.name);
+    const seen = this.methodResolver.typeSeenFrom(owner.name, declaring, type);
+    const typeArgs = owner.typeArgs ?? [];
     if (cls === undefined || typeArgs.length === 0) return seen;
     return substituteTypeParams(
       seen,
@@ -4867,8 +4871,8 @@ class SemanticAnalyzer {
 
   /** The type arguments of `type` as its superclass or interface `name`, e.g. `[String]` for `Dog extends Box<String>`. */
   private typeArgsAs(value: JavaType, name: string): readonly JavaType[] | undefined {
-    const type = allTypesOf(value).find((t) => t.kind === "class" && this.isSubtype(t.name, name));
-    if (type?.kind !== "class") return undefined;
+    const type = typeWithMembersOf(value, name, (a, b) => this.isSubtype(a, b));
+    if (type === undefined) return undefined;
     if (type.name === name) return type.typeArgs;
     const cls = this.classes.get(type.name);
     const subst = new Map(cls?.typeParams.map((tp, i) => [tp.name, type.typeArgs?.[i] ?? makeClassType(tp.boundName)]));
@@ -4884,7 +4888,7 @@ class SemanticAnalyzer {
     if (receiver.kind !== "class") return [];
     const result = new Map<string, MethodSymbol>();
     const visited = new Set<string>();
-    const queue: string[] = [receiver.name];
+    const queue = [...classNamesOf(receiver)];
     while (queue.length > 0) {
       const curName = queue.shift()!;
       if (visited.has(curName)) continue;
@@ -4894,13 +4898,14 @@ class SemanticAnalyzer {
       for (const m of cur.methods) {
         if (m.name !== methodName) continue;
         // Subclasses inherit neither `private` methods nor the `static` ones of an interface (JLS §8.4.8).
-        if (curName !== receiver.name && (m.isPrivate === true || (cur.isInterface && m.isStatic))) continue;
+        const isOwn = curName === receiver.name && isClassItself(receiver);
+        if (!isOwn && (m.isPrivate === true || (cur.isInterface && m.isStatic))) continue;
         if (m.isPrivate === true && !this.canAccessPrivate(curName)) continue;
         // `String toString();` in an interface adds nothing to the method every object has (JLS §9.2).
         if (cur.isInterface && !hasBody(m) && OBJECT_METHOD_TYPES.has(methodSignatureKey(m.name, m.params))) continue;
         const sig = this.paramTypes(receiver, m).map(typeToString).join(",");
         const known = result.get(sig);
-        if (known === undefined || this.isSubtype(curName, known.className) || this.returnsMore(receiver, m, known)) {
+        if (known === undefined || this.isSubtype(curName, known.className) || this.isPreferred(receiver, m, known)) {
           result.set(sig, m);
         }
       }
@@ -4910,13 +4915,15 @@ class SemanticAnalyzer {
     return [...result.values()];
   }
 
-  /** Two unrelated types declare the same method; the more exact return type counts (JLS §15.12.2.5). */
-  private returnsMore(receiver: JavaType, method: MethodSymbol, known: MethodSymbol): boolean {
+  /** Two unrelated types declare the same method; code in a class counts, then the more exact return type (JLS §15.12.2.5). */
+  private isPreferred(receiver: JavaType, method: MethodSymbol, known: MethodSymbol): boolean {
     if (this.isSubtype(known.className, method.className)) return false;
+    const [isOwnCode, isKnownCode] = [method, known].map((m) => hasBody(m) && !this.classes.get(m.className)?.isInterface);
+    if (isOwnCode !== isKnownCode) return isOwnCode === true;
     const own = this.memberType(receiver, method.className, method.returnType);
     const other = this.memberType(receiver, known.className, known.returnType);
     const isSub = (a: string, b: string): boolean => this.isSubtype(a, b);
-    return !typesEqual(own, other) && canReplaceReturnType(own, other, isSub);
+    return canReplaceReturnType(own, other, isSub) && !canReplaceReturnType(other, own, isSub);
   }
 
   /** None of the class' own methods fits the call as well as the one from `Object`, e.g. next to `equals(Punkt p)`. */
@@ -4937,8 +4944,8 @@ class SemanticAnalyzer {
   }
 
   /** Explains why a method that exists cannot be called from here. */
-  private reportPrivateMethod(node: SyntaxNode, className: string, methodName: string, span: TextSpan): boolean {
-    const method = this.findInSuperclasses(className, (c) =>
+  private reportPrivateMethod(node: SyntaxNode, receiver: JavaType, methodName: string, span: TextSpan): boolean {
+    const method = this.findInSuperclasses(receiver, (c) =>
       c.methods.find((m) => m.name === methodName && m.isPrivate === true),
     );
     if (method === undefined || findBuiltinSpecs(OBJECT_METHODS, methodName)) return false;
@@ -5763,6 +5770,7 @@ class SemanticAnalyzer {
     const isSub = (a: string, b: string): boolean => this.isSubtype(a, b);
     const fits = (target: JavaType, type: JavaType): boolean => {
       if (!isAssignableStrict(target, type, isSub)) return false;
+      if (allTypesOf(target).some((t) => t !== target && !fits(t, type))) return false;
       if (target.kind !== "class") return true;
       if (target.typeParam !== undefined) return type.kind === "class" && target.typeParam === type.typeParam;
       const args = this.typeArgsAs(type, target.name);
@@ -5773,8 +5781,7 @@ class SemanticAnalyzer {
     const widest = types.find((target) => types.every((t) => fits(target, t)));
     if (widest !== undefined) return widest;
 
-    const names = allTypesOf(types[0]!).flatMap((t) => (t.kind === "class" ? this.superTypesOf(t.name) : []));
-    const shared = [...new Set(names)].filter((n) => types.every((t) => isAssignableStrict(makeClassType(n), t, isSub)));
+    const shared = this.superTypesOf(types[0]!).filter((n) => types.every((t) => isAssignableStrict(makeClassType(n), t, isSub)));
     const nearest = shared.filter((n) => !shared.some((other) => other !== n && this.isSubtype(other, n)));
     const [common, ...alsoIs] = nearest.map((n) => this.asShared(types, n, nesting));
     return common === undefined ? TYPE_OBJECT : withInterfaces(common, alsoIs);
@@ -5796,8 +5803,8 @@ class SemanticAnalyzer {
     );
   }
 
-  /** Superclasses, nearest first, then the interfaces of all of them. */
-  private superTypesOf(className: string): readonly string[] {
+  /** The classes and interfaces of the type with their superclasses, nearest first, then the interfaces of all of them. */
+  private superTypesOf(type: JavaType): readonly string[] {
     const classNames: string[] = [];
     const interfaceNames: string[] = [];
     const visit = (name: string, target: string[]): void => {
@@ -5807,8 +5814,8 @@ class SemanticAnalyzer {
       for (const iface of cls.interfaceNames) visit(iface, interfaceNames);
       if (cls.superClassName !== null) visit(cls.superClassName, target);
     };
-    visit(className, classNames);
-    return [...classNames, ...interfaceNames];
+    for (const name of classNamesOf(type)) visit(name, classNames);
+    return [...new Set([...classNames, ...interfaceNames])];
   }
 
   // -------------------------------------------------------------------------
