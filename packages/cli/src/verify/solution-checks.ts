@@ -74,7 +74,7 @@ const MODULE_FILE_SUFFIXES: Readonly<Record<OideTaskYamlV1["module"], readonly s
   blocks: ["blocks.json"],
   automata: [".json"],
   struktogramm: [".json"],
-  web: [".html", ".htm", "web.json"],
+  web: [".html", ".htm", ".css", ".js", ".mjs", "web.json"],
 };
 
 function error(code: string, message: string, filePath?: string): VerifyDiagnostic {
@@ -600,15 +600,24 @@ export function checkTaskContents(contents: TaskContents): VerifyDiagnostic[] {
   }
 
   const entryHtml = manifest.runtime?.web?.entryHtml;
-  if (module === "web" && entryHtml !== undefined && contents.starter !== undefined) {
+  if (module === "web" && contents.starter !== undefined) {
     const files = moduleFiles(module, [...contents.starter, ...(contents.solution ?? [])]);
     // `*.web.json` projects name their entry page themselves.
     const found = files.some(
-      (f) => f.name.toLowerCase().endsWith(".json") || f.name === path.posix.normalize(entryHtml),
+      (f) =>
+        f.name.toLowerCase().endsWith(".json") ||
+        (entryHtml !== undefined
+          ? f.name === path.posix.normalize(entryHtml)
+          : /\.html?$/i.test(f.name)),
     );
     if (!found) {
       diagnostics.push(
-        error("ENTRY_FILE_MISSING", `Declared entryHtml '${entryHtml}' does not exist.`),
+        error(
+          "ENTRY_FILE_MISSING",
+          entryHtml !== undefined
+            ? `Declared entryHtml '${entryHtml}' does not exist.`
+            : "Neither starter nor solution contains an HTML page.",
+        ),
       );
     }
   }

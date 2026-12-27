@@ -138,65 +138,70 @@ function findManifestFile(
   return null;
 }
 
-function collectFilesRecursive(
-  dirPath: string,
-  realBase: string,
-  diagnostics: VerifyDiagnostic[],
-  out: string[] = [],
-  parentDirs: readonly string[] = [],
-): string[] {
-  if (!existsSync(dirPath)) {
-    return out;
-  }
-  const realDir = realpathSync(dirPath);
-  if (parentDirs.includes(realDir)) {
-    const relDir = path.relative(realBase, realDir) || ".";
-    diagnostics.push({
-      severity: "error",
-      code: "SYMLINK_CYCLE_DETECTED",
-      message: `A symlink leads back to its parent directory '${relDir}'.`,
-      filePath: relDir,
-    });
-    return out;
-  }
-  const dirs = [...parentDirs, realDir];
-  const entries = readdirSync(dirPath, { withFileTypes: true });
-  for (const entry of entries) {
-    if (entry.name === ".git" || entry.name === "node_modules") {
-      continue;
-    }
-    const full = path.join(dirPath, entry.name);
-    if (entry.isSymbolicLink()) {
-      let realTarget: string;
-      try {
-        realTarget = realpathSync(full);
-      } catch {
+interface TaskFile {
+  readonly absPath: string;
+  /** Path relative to the task directory, with forward slashes. */
+  readonly path: string;
+  readonly content: string;
+}
+
+function toPosixRelative(from: string, to: string): string {
+  return path.relative(from, to).split(path.sep).join("/");
+}
+
+/** Reads every file of a task once; all later checks work on this list. */
+function readTaskFiles(taskDir: string, diagnostics: VerifyDiagnostic[]): TaskFile[] {
+  const files: TaskFile[] = [];
+  const visit = (absPath: string): void => {
+    for (const entry of readdirSync(absPath, { withFileTypes: true })) {
+      if (entry.name === ".git" || entry.name === "node_modules") {
         continue;
       }
-      if (!isWithinBase(realBase, realTarget)) {
+      const full = path.join(absPath, entry.name);
+      const relPath = toPosixRelative(taskDir, full);
+      if (entry.isSymbolicLink()) {
+        diagnostics.push(describeSymlink(taskDir, full, relPath));
+        continue;
+      }
+      try {
+        if (entry.isDirectory()) {
+          visit(full);
+        } else if (entry.isFile()) {
+          files.push({ absPath: full, path: relPath, content: readFileSync(full, "utf8") });
+        }
+      } catch (err: unknown) {
         diagnostics.push({
           severity: "error",
-          code: "PATH_TRAVERSAL_FORBIDDEN",
-          message: `Symlink '${path.relative(realBase, full)}' escapes task directory.`,
-          filePath: path.relative(realBase, full),
+          code: "FILE_UNREADABLE",
+          message: `Cannot be read: ${err instanceof Error ? err.message : String(err)}`,
+          filePath: relPath,
         });
-        continue;
       }
-      const st = statSync(realTarget);
-      if (st.isDirectory()) {
-        collectFilesRecursive(realTarget, realBase, diagnostics, out, dirs);
-      } else if (st.isFile()) {
-        out.push(realTarget);
-      }
-      continue;
     }
-    if (entry.isDirectory()) {
-      collectFilesRecursive(full, realBase, diagnostics, out, dirs);
-    } else if (entry.isFile()) {
-      out.push(full);
-    }
+  };
+  visit(taskDir);
+  return files.sort((a, b) => (a.path < b.path ? -1 : 1));
+}
+
+/**
+ * Tasks must not contain symlinks: `oide sync` transfers a link's target, but not the link itself,
+ * so the task would lack a file on the server.
+ */
+function describeSymlink(taskDir: string, full: string, relPath: string): VerifyDiagnostic {
+  let escapes = false;
+  try {
+    escapes = !isWithinBase(realpathSync(taskDir), realpathSync(full));
+  } catch {
+    // Broken or circular link.
   }
-  return out;
+  return {
+    severity: "error",
+    code: escapes ? "PATH_TRAVERSAL_FORBIDDEN" : "SYMLINK_NOT_SUPPORTED",
+    message: escapes
+      ? `Symlink '${relPath}' escapes task directory.`
+      : `'${relPath}' is a symlink, which 'oide sync' cannot transfer. Use a copy instead.`,
+    filePath: relPath,
+  };
 }
 
 function checkLockMarkers(filePath: string, content: string): VerifyDiagnostic[] {
@@ -255,37 +260,23 @@ function checkLockMarkers(filePath: string, content: string): VerifyDiagnostic[]
   return diagnostics;
 }
 
-function scanDirectoryHygiene(dirPath: string): VerifyDiagnostic[] {
+function checkFileHygiene(files: readonly TaskFile[]): VerifyDiagnostic[] {
   const diagnostics: VerifyDiagnostic[] = [];
-  const realBase = existsSync(dirPath) ? realpathSync(dirPath) : dirPath;
-  const files = collectFilesRecursive(dirPath, realBase, diagnostics);
-
-  for (const fullPath of files) {
-    const relPath = path.relative(realBase, fullPath);
-    let content: string;
-    try {
-      const buf = readFileSync(fullPath);
-      if (buf.includes(0)) {
-        continue;
-      }
-      content = buf.toString("utf8");
-    } catch {
-      continue;
+  for (const { path: filePath, content } of files) {
+    if (content.includes("\0")) {
+      continue; // Binary file.
     }
-
     const secretMatch = SECRET_LEAK_RE.exec(content);
     if (secretMatch !== null) {
       diagnostics.push({
         severity: "error",
         code: "SECRET_LEAK_DETECTED",
         message: `Hardcoded OIDE credential token detected (prefix '${secretMatch[0].slice(0, 7)}...').`,
-        filePath: relPath,
+        filePath,
       });
     }
-
-    diagnostics.push(...checkLockMarkers(relPath, content));
+    diagnostics.push(...checkLockMarkers(filePath, content));
   }
-
   return diagnostics;
 }
 
@@ -311,7 +302,8 @@ function checkDeclaredPath(
     });
     return undefined;
   }
-  const stats = statSync(check.absPath, { throwIfNoEntry: false });
+  // Unlike `statSync`, `existsSync` does not throw for circular symlinks.
+  const stats = existsSync(check.absPath) ? statSync(check.absPath) : undefined;
   if (expected === "file" ? stats?.isFile() : stats?.isDirectory()) {
     return check.absPath;
   }
@@ -327,50 +319,36 @@ function checkDeclaredPath(
   return undefined;
 }
 
-/** Reads all text files below `dir`; escaping symlinks are reported by the hygiene scan. */
-function readSourceFiles(taskDir: string, dir: string): TaskSourceFile[] {
-  const realBase = realpathSync(taskDir);
-  const realDir = realpathSync(dir);
-  const toPosix = (from: string, to: string): string =>
-    path.relative(from, to).split(path.sep).join("/");
-  // A set, because symlinks can lead to the same file twice.
-  return [...new Set(collectFilesRecursive(realDir, realBase, []))]
-    .sort()
-    .map((file) => ({
-      path: toPosix(realBase, file),
-      name: toPosix(realDir, file),
-      content: readFileSync(file, "utf8"),
-    }));
-}
-
 /** Seeds a task is graded against: the course database (or the task's own seed) plus tier seeds. */
 function collectSqlDatasets(
   taskDir: string,
+  taskFiles: readonly TaskFile[],
   manifest: OideTaskYamlV1,
   tierDirs: readonly string[],
   courseDatabases: CourseDatabases | undefined,
 ): readonly SqlDatasetSpec[] | undefined {
   const databaseSlug = manifest.runtime?.sql?.databaseSlug;
-  // Seeds behind escaping symlinks are reported by the hygiene scan and must not be read.
-  const isFile = (p: string): boolean =>
-    statSync(p, { throwIfNoEntry: false })?.isFile() === true &&
-    isWithinBase(realpathSync(taskDir), realpathSync(p));
   const courseSeeds =
     databaseSlug !== undefined ? (courseDatabases?.get(databaseSlug) ?? []) : [];
-  const ownSeed = [path.join(taskDir, "seed.sql"), path.join(taskDir, "db", "seed.sql")].find(isFile);
-  const seedPaths = new Set(
-    [
-      ...(courseSeeds.length > 0 ? courseSeeds : ownSeed !== undefined ? [ownSeed] : []),
-      ...tierDirs.map((dir) => path.join(dir, "seed.sql")).filter(isFile),
-    ].map((p) => realpathSync(p)),
-  );
-  if (seedPaths.size === 0) {
+  const seeds = new Map(courseSeeds.map((seed) => [seed, readFileSync(seed, "utf8")]));
+  const addTaskSeed = (absPath: string): boolean => {
+    const file = taskFiles.find((f) => f.absPath === absPath);
+    if (file !== undefined) seeds.set(absPath, file.content);
+    return file !== undefined;
+  };
+  if (seeds.size === 0) {
+    ["seed.sql", "db/seed.sql"].some((name) => addTaskSeed(path.join(taskDir, name)));
+  }
+  for (const dir of tierDirs) {
+    addTaskSeed(path.join(dir, "seed.sql"));
+  }
+  if (seeds.size === 0) {
     // Without a declared database the solution has to bring its own tables.
     return databaseSlug === undefined ? [{ name: "default", seedSql: "" }] : undefined;
   }
-  return [...seedPaths].map((p) => ({
-    name: path.relative(realpathSync(taskDir), p),
-    seedSql: readFileSync(p, "utf8"),
+  return [...seeds].map(([absPath, seedSql]) => ({
+    name: toPosixRelative(taskDir, absPath),
+    seedSql,
   }));
 }
 
@@ -397,6 +375,12 @@ export function verifyTaskDir(
       code: "MANIFEST_NOT_FOUND",
       message: `No oide.yaml manifest found in '${absDir}'.`,
     });
+    return { ok: false, kind: "Task", dirPath: absDir, diagnostics };
+  }
+
+  const taskFiles = readTaskFiles(absDir, diagnostics);
+  if (diagnostics.length > 0) {
+    // Nothing below may follow a symlink or judge a task that is only partly known.
     return { ok: false, kind: "Task", dirPath: absDir, diagnostics };
   }
 
@@ -437,6 +421,20 @@ export function verifyTaskDir(
       filePath: path.basename(manifestPath),
     });
   }
+
+  // Wrong solutions may live in a subdirectory of the correct one, and a tier may contain another
+  // tier or be the task directory itself. The files of an inner directory never belong to the outer.
+  const filesBelow = (dir: string, innerDirs: readonly (string | undefined)[] = []): TaskSourceFile[] => {
+    const nested = innerDirs
+      .filter((inner) => inner !== undefined)
+      .filter((inner) => inner !== dir && isWithinBase(dir, inner));
+    return taskFiles
+      .filter(
+        (f) =>
+          isWithinBase(dir, f.absPath) && !nested.some((inner) => isWithinBase(inner, f.absPath)),
+      )
+      .map((f) => ({ path: f.path, name: toPosixRelative(dir, f.absPath), content: f.content }));
+  };
 
   // Every path the manifest declares must exist inside the task directory.
   const { files, testing, exam } = manifest;
@@ -485,7 +483,7 @@ export function verifyTaskDir(
       diagnostics,
     );
     if (checkAbs !== undefined) {
-      misconceptions.push({ ...check, absDir: checkAbs, files: readSourceFiles(absDir, checkAbs) });
+      misconceptions.push({ ...check, absDir: checkAbs, files: filesBelow(checkAbs) });
     }
     if (!testing?.tiers.some((t) => t.name === check.mustFailTier)) {
       diagnostics.push({
@@ -512,22 +510,10 @@ export function verifyTaskDir(
     });
   }
 
-  // Hygiene checks: hardcoded secrets, symlink containment & balanced lock markers.
-  diagnostics.push(...scanDirectoryHygiene(absDir));
+  // Hygiene checks: hardcoded secrets & balanced lock markers.
+  diagnostics.push(...checkFileHygiene(taskFiles));
 
   // Open the starter and solution documents and run the solution.
-  // Wrong solutions may live in a subdirectory of the correct one, and a tier may contain another
-  // tier or be the task directory itself. The files of the inner directory never belong to the outer.
-  const readWithout = (dir: string, innerDirs: readonly (string | undefined)[]): TaskSourceFile[] => {
-    const realTaskDir = realpathSync(absDir);
-    const realDir = realpathSync(dir);
-    const nested = innerDirs
-      .flatMap((inner) => (inner !== undefined ? [realpathSync(inner)] : []))
-      .filter((inner) => inner !== realDir && isWithinBase(realDir, inner));
-    return readSourceFiles(absDir, dir).filter(
-      (f) => !nested.some((inner) => isWithinBase(inner, path.join(realTaskDir, f.path))),
-    );
-  };
   const wrongDirs = misconceptions.map((m) => m.absDir);
   const tierInnerDirs = [
     starterAbs,
@@ -540,12 +526,13 @@ export function verifyTaskDir(
     diagnostics.push(
       ...checkTaskContents({
         manifest,
-        starter: starterAbs !== undefined ? readWithout(starterAbs, wrongDirs) : undefined,
-        solution: solutionAbs !== undefined ? readWithout(solutionAbs, wrongDirs) : undefined,
-        tiers: tiers.map((tier) => ({ ...tier, files: readWithout(tier.absDir, tierInnerDirs) })),
+        starter: starterAbs !== undefined ? filesBelow(starterAbs, wrongDirs) : undefined,
+        solution: solutionAbs !== undefined ? filesBelow(solutionAbs, wrongDirs) : undefined,
+        tiers: tiers.map((tier) => ({ ...tier, files: filesBelow(tier.absDir, tierInnerDirs) })),
         misconceptions,
         sqlDatasets: collectSqlDatasets(
           absDir,
+          taskFiles,
           manifest,
           tiers.map((tier) => tier.absDir),
           courseDatabases,

@@ -307,14 +307,6 @@ describe("oide verify on damaged copies of the sample curriculum", SLOW, () => {
     expect(codes(verifyTask(JAVA).diagnostics)).toContain("SOLUTION_TESTS_FAILED");
   });
 
-  it("finds visible tests that the starter only links to", () => {
-    const test = "DruckerWarteschlangeTest.java";
-    symlinkSync(`../tests/${test}`, path.join(dir, JAVA, "starter", test));
-    expect(verifyTask(JAVA).diagnostics).toEqual([]);
-    edit(`${JAVA}/oide.yaml`, "dir: ./tests", "dir: .");
-    expect(verifyTask(JAVA).diagnostics).toEqual([]);
-  });
-
   it("does not pass a JUnit runner without tiers silently", () => {
     edit(
       `${JAVA}/oide.yaml`,
@@ -488,20 +480,50 @@ describe("oide verify on damaged copies of the sample curriculum", SLOW, () => {
     ]);
   });
 
-  it("reports directory symlinks that lead back to a parent directory", () => {
-    const loop = path.join(dir, PYTHON, "starter/loop");
-    for (const target of [".", ".."]) {
-      symlinkSync(target, loop);
-      expect(verifyTask(PYTHON).diagnostics, target).toMatchObject([
-        { severity: "error", code: "SYMLINK_CYCLE_DETECTED" },
+  it("rejects every kind of symlink inside a task, because sync cannot transfer it", async () => {
+    const cases: readonly (readonly [link: string, target: string])[] = [
+      [`${PYTHON}/starter/parent`, ".."],
+      [`${PYTHON}/starter/self`, "self"],
+      [`${PYTHON}/starter/gone`, "gibt-es-nicht"],
+      [`${PYTHON}/starter/copy.py`, "main.py"],
+      [`${PYTHON}/starter/tasks`, "../solution"],
+      [`${PYTHON}/oide.yml`, "oide.yaml"],
+      [`${JAVA}/aufgabe.md`, "aufgabe.md"],
+      [`${JAVA}/starter/DruckerWarteschlangeTest.java`, "../tests/DruckerWarteschlangeTest.java"],
+      [`${SQL}/tests`, "tests"],
+    ];
+    for (const [link, target] of cases) {
+      const full = path.join(dir, link);
+      const task = link.split("/").slice(0, 2).join("/");
+      rmSync(full, { force: true });
+      symlinkSync(target, full);
+      expect(verifyTask(task).diagnostics, link).toMatchObject([
+        { severity: "error", code: "SYMLINK_NOT_SUPPORTED", filePath: link.slice(task.length + 1) },
       ]);
-      rmSync(loop);
+      expect(await executeCourseSync({ courseDir: dir, dryRun: true }), link).toMatchObject({
+        ok: false,
+      });
+      rmSync(full);
+      if (link.endsWith("aufgabe.md")) write(link, "# Aufgabe\n");
     }
-    // Two links to the same directory are no cycle.
-    mkdirSync(path.join(dir, PYTHON, "bilder"));
-    symlinkSync("../bilder", path.join(dir, PYTHON, "starter/a"));
-    symlinkSync("../bilder", path.join(dir, PYTHON, "starter/b"));
-    expect(verifyTask(PYTHON).diagnostics).toEqual([]);
+  });
+
+  it("reports a course seed that is a circular symlink", () => {
+    symlinkSync("kreis.sql", path.join(dir, "kreis.sql"));
+    edit("oide-course.yaml", "./q1-sql/instahub-top-user/seed.sql", "./kreis.sql");
+    expect(codes(verifyCourseDir(dir).diagnostics)).toEqual(["DECLARED_PATH_MISSING"]);
+  });
+
+  it("accepts web solutions that only change a stylesheet or script", () => {
+    edit(`${PYTHON}/oide.yaml`, "module: python", "module: web");
+    remove(`${PYTHON}/solution/main.py`);
+    write(`${PYTHON}/solution/style.css`, "p { color: red; }\n");
+    write(`${PYTHON}/starter/style.css`, "p { color: blue; }\n");
+    expect(codes(verifyTask(PYTHON).diagnostics)).toEqual(["ENTRY_FILE_MISSING"]);
+    write(`${PYTHON}/starter/index.html`, "<p>Hallo</p>\n");
+    expect(codes(verifyTask(PYTHON).diagnostics)).toEqual([]);
+    edit(`${PYTHON}/oide.yaml`, "files:", "  web:\n    entryHtml: index.html\nfiles:");
+    expect(codes(verifyTask(PYTHON).diagnostics)).toEqual([]);
   });
 
   it("finds the entry page of web projects regardless of the case of the file name", () => {
