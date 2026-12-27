@@ -715,6 +715,28 @@ describe("Error recovery: one correct message instead of a chain of wrong fixes"
     expect(codesAndLines("class A {\n  void a() {\n  }\n  }\n  void b() {\n    g();\n  }\n}\n")).toEqual(["J110:5"]);
   });
 
+  it("asks for the ; of a method that has no body", () => {
+    for (const [head, member] of [
+      ["abstract class A", "abstract void a()"],
+      ["class A", "native void a()"],
+      ["interface A", "void a()"],
+    ]) {
+      const rest = "  static void b() {\n    int x = 1;\n  }\n";
+      expect(codesAndLines(`${head} {\n  ${member}\n${rest}  }\n}\n`), head).toEqual(["J001:2", "J110:7"]);
+      expect(codesAndLines(`${head} {\n  ${member}\n${rest.replace("int", "/* } int")}}\n`), head).toEqual(["J101:4", "J001:2"]);
+    }
+    expect(codesAndLines("interface A {\n  default void a()\n    int x = 1;\n  }\n  void b();\n}\n")).toEqual(["J002:2"]);
+    // An anonymous class inside an interface is a class again
+    expect(
+      codesAndLines("interface A {\n  A a = new A() {\n    void a()\n      int x = 1;\n    }\n  };\n  void b();\n}\n"),
+    ).toEqual(["J002:3"]);
+  });
+
+  it("still reports a surplus } if the first line lacks its ;", () => {
+    const src = "import java.util.List\nvoid a() {}\nclass A {\n  void f() {}\n  }\n  void g() {}\n}\n";
+    expect(codesAndLines(src)).toEqual(["J001:1", "J110:6"]);
+  });
+
   it("offers `else if` for a condition behind else", () => {
     const src = inMethod("if (x > 1) { x = 2; } else (x < 1) { x = 3; } else { x = 4; }");
     const { diagnostics } = parse(src);

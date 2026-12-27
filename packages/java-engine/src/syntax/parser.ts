@@ -255,7 +255,9 @@ class JavaParser {
   private thenBranchCursor = -1;
   /** Name of the innermost type declaration that is being parsed. */
   private enclosingTypeName: string | undefined;
-  private topLevelErrorReported = false;
+  private isInInterface = false;
+  /** Once this is set, more messages about unexpected text outside of a class do not help. */
+  private isClassStructureLost = false;
 
   constructor(
     source: string,
@@ -1280,9 +1282,12 @@ class JavaParser {
   private parseTypeDecl(existingModifiers?: GreenNode | null): GreenNode {
     const modifiers = existingModifiers !== undefined ? existingModifiers : this.parseModifiers();
     const outerTypeName = this.enclosingTypeName;
+    const isOuterInterface = this.isInInterface;
     this.enclosingTypeName = this.peek(1).text;
+    this.isInInterface = this.peekKind() === TokenKind.InterfaceKeyword || this.peekKind() === TokenKind.At;
     const decl = this.parseTypeDeclBehindModifiers(modifiers);
     this.enclosingTypeName = outerTypeName;
+    this.isInInterface = isOuterInterface;
     return decl;
   }
 
@@ -1308,9 +1313,8 @@ class JavaParser {
     // Recovery: unexpected token at top level
     const children: GreenChild[] = [];
     if (modifiers !== null) children.push(modifiers);
-    // Once the parser has lost the class structure, more messages of this kind do not help
-    if (!this.topLevelErrorReported) {
-      this.topLevelErrorReported = !this.isExplainedByEarlierError();
+    if (!this.isClassStructureLost) {
+      const count = this.diagnostics.length;
       const found = this.isAtEof() ? undefined : this.peek().text;
       this.pushDiag(
         diagExpectedSyntax(
@@ -1321,6 +1325,7 @@ class JavaParser {
           found,
         ),
       );
+      this.isClassStructureLost = this.diagnostics.length > count;
     }
     if (!this.isAtEof()) {
       children.push(this.bumpErroneous());
@@ -1462,6 +1467,7 @@ class JavaParser {
     const children: GreenChild[] = [];
     const openIndex = this.cursor;
     if (!this.expectBodyStart(children)) {
+      this.isClassStructureLost = true;
       return createGreenNode(SyntaxKind.EnumBody, children, GreenFlags.HasError);
     }
     if (!this.enterNesting()) {
@@ -1527,6 +1533,7 @@ class JavaParser {
     const children: GreenChild[] = [];
     const openIndex = this.cursor;
     if (!this.expectBodyStart(children)) {
+      this.isClassStructureLost = true;
       return createGreenNode(SyntaxKind.ClassBody, children, GreenFlags.HasError);
     }
     if (!this.enterNesting()) {
@@ -1564,6 +1571,14 @@ class JavaParser {
       return this.parseTypeDecl(modifiers);
     }
     return this.parseClassMemberWithModifiers(modifiers, false);
+  }
+
+  /** Whether a method with these modifiers may have a block (JLS §8.4.7, §9.4.3). */
+  private mayHaveBody(modifiers: GreenNode | null): boolean {
+    const kinds = modifiers?.children.map((c) => c.kind) ?? [];
+    return this.isInInterface
+      ? [TokenKind.DefaultKeyword, TokenKind.StaticKeyword, TokenKind.PrivateKeyword].some((k) => kinds.includes(k))
+      : !kinds.includes(TokenKind.AbstractKeyword) && !kinds.includes(TokenKind.NativeKeyword);
   }
 
   private parseClassMemberWithModifiers(
@@ -1648,7 +1663,7 @@ class JavaParser {
         this.expectTerminator(children);
       } else if (
         this.peekKind() === TokenKind.LBrace ||
-        (this.braceBalance < 0 && this.peekKind() !== TokenKind.Semicolon)
+        (this.braceBalance < 0 && this.peekKind() !== TokenKind.Semicolon && this.mayHaveBody(modifiers))
       ) {
         children.push(this.parseBlock());
       } else {
@@ -3125,7 +3140,10 @@ class JavaParser {
       this.expect(TokenKind.LParen, "(", children);
     }
     if (this.peekKind() === TokenKind.LBrace) {
+      const isOuterInterface = this.isInInterface;
+      this.isInInterface = false;
       children.push(this.parseClassBody());
+      this.isInInterface = isOuterInterface;
     }
     return createGreenNode(SyntaxKind.NewExpr, children);
   }
