@@ -1,3 +1,4 @@
+import type { DatabaseSync } from "node:sqlite";
 import type {
   ApiError,
   AssignmentVisibility,
@@ -42,4 +43,41 @@ export function assignmentNotAvailableError(visibility: AssignmentVisibility): A
         ? "Diese Aufgabe ist archiviert und lässt sich nicht mehr neu beginnen. Frag deine Lehrkraft, wenn du sie noch brauchst."
         : "Diese Aufgabe steht noch nicht bereit.",
   };
+}
+
+/**
+ * True while an exam of this assignment is running or being collected. Only the state of the exam
+ * counts: attempts nobody handed in stay 'writing' after the exam is closed.
+ */
+export function hasRunningExam(db: DatabaseSync, assignmentId: number): boolean {
+  return (
+    db
+      .prepare(
+        `SELECT 1 AS ok
+           FROM exams e
+          WHERE e.state IN ('running', 'collecting')
+            AND (e.assignment_id = ?
+                 OR e.id IN (SELECT ea.exam_id
+                               FROM workspaces w
+                               JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
+                              WHERE w.assignment_id = ?))
+          LIMIT 1`,
+      )
+      .get(assignmentId, assignmentId) !== undefined
+  );
+}
+
+/** True while the user is writing an exam that has not been closed yet. */
+export function isWritingExam(db: DatabaseSync, userId: number): boolean {
+  return (
+    db
+      .prepare(
+        `SELECT 1 AS ok
+           FROM exam_attempts ea
+           JOIN exams e ON e.id = ea.exam_id
+          WHERE ea.user_id = ? AND ea.state = 'writing' AND e.state IN ('running', 'collecting')
+          LIMIT 1`,
+      )
+      .get(userId) !== undefined
+  );
 }
