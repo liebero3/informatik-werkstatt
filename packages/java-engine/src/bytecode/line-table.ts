@@ -10,12 +10,15 @@ export interface SourceStepPoint {
   readonly pc: number;
   readonly file: number;
   readonly line: number;
-  /** `true` if every arrival is a new execution of this line, e.g. the next pass of a loop. */
-  readonly repeats: boolean;
 }
 
 /** Maps the bytecode of one function to source lines. */
 export interface FunctionLineTable {
+  /**
+   * `true` for methods and constructors of the classes in `ProgramLineTable.files`, `false` for
+   * the standard library and for code the compiler adds on its own.
+   */
+  readonly fromSource: boolean;
   /** First pc of each run in ascending order; a run ends where the next one starts. */
   readonly pcs: Uint32Array;
   /** 1-based source line per run; `0` marks compiler-generated and stdlib code. */
@@ -23,6 +26,11 @@ export interface FunctionLineTable {
   /** Index into `ProgramLineTable.files` per run. */
   readonly files: Uint32Array;
   readonly steps: readonly SourceStepPoint[];
+  /**
+   * Instructions that are no work of their own on their line: jumps, and storing a call result
+   * that nobody reads.
+   */
+  readonly idlePcs: ReadonlySet<number>;
 }
 
 export interface ProgramLineTable {
@@ -42,8 +50,10 @@ export interface SourceLocation {
 export class LineTableBuilder {
   private readonly runs: { readonly pc: number; readonly file: number; readonly line: number }[] = [];
   private readonly steps: SourceStepPoint[] = [];
+  private readonly idlePcs = new Set<number>();
   private currentFile = 0;
   private currentLine = 0;
+  fromSource = false;
 
   get line(): number {
     return this.currentLine;
@@ -62,25 +72,53 @@ export class LineTableBuilder {
   }
 
   /** Marks `pc` as the start of a statement (or loop pass) on `line`. */
-  addStep(pc: number, file: number, line: number, repeats: boolean): void {
+  addStep(pc: number, file: number, line: number): void {
     if (line === 0) return;
-    const last = this.steps[this.steps.length - 1];
-    if (last?.pc === pc) {
-      // Two statements start at the same instruction, e.g. `do` and the first line of its body.
-      this.steps.pop();
-      repeats ||= last.repeats && last.line === line;
-    }
-    this.steps.push({ pc, file, line, repeats });
+    // Two statements start at the same instruction, e.g. `for (; ;)` and the first one of its body.
+    if (this.steps[this.steps.length - 1]?.pc === pc) this.steps.pop();
+    this.steps.push({ pc, file, line });
+  }
+
+  addIdle(pc: number): void {
+    this.idlePcs.add(pc);
   }
 
   build(): FunctionLineTable {
     return {
+      fromSource: this.fromSource,
       pcs: Uint32Array.from(this.runs, (r) => r.pc),
       lines: Uint32Array.from(this.runs, (r) => r.line),
       files: Uint32Array.from(this.runs, (r) => r.file),
       steps: this.steps,
+      idlePcs: this.idlePcs,
     };
   }
+}
+
+/**
+ * For every instruction of a function the lines on which it does something. A statement counts
+ * from its first instruction on, even if that belongs to a line further down, as in `a =` with
+ * `f();` on the next line. The instruction then stands for both lines, in this order.
+ */
+export function listCodeLocations(
+  table: ProgramLineTable,
+  functionId: number,
+  codeLength: number,
+): readonly (readonly SourceLocation[])[] {
+  const { pcs, lines, files, idlePcs, steps } = table.functions[functionId]!;
+  const locations = new Array<readonly SourceLocation[]>(codeLength).fill([]);
+  lines.forEach((line, i) => {
+    if (line === 0) return;
+    const location = [{ uri: table.files[files[i]!]!, line }];
+    for (let pc = pcs[i]!; pc < (pcs[i + 1] ?? codeLength); pc++) {
+      if (!idlePcs.has(pc)) locations[pc] = location;
+    }
+  });
+  for (const { pc, file, line } of steps) {
+    const statement = { uri: table.files[file]!, line };
+    locations[pc] = [statement, ...locations[pc]!.filter((operand) => operand.line !== line)];
+  }
+  return locations;
 }
 
 /** Source location of the instruction at `pc`, or `null` for code without a source line. */

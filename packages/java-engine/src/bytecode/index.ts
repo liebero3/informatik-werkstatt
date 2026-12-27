@@ -37,6 +37,7 @@ export type {
 
 export {
   findInnermostSourceFrame,
+  listCodeLocations,
   LineTableBuilder,
   lookupSourceLocation,
   type FunctionLineTable,

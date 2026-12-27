@@ -15,6 +15,9 @@
  *   (`returnedFrom` is set), e.g. storing the result or running the next statement on it.
  * - Compiler-generated code and the standard library have no lines and are skipped.
  *
+ * Breakpoints do not depend on steps: they stop as soon as the program gets to their line, also in
+ * the middle of a statement across several lines; see `LineEntryTracker`.
+ *
  * Every step is recorded as a full snapshot. Going back only moves along that recording; the VM
  * stays at the newest step, so output is never produced twice.
  *
@@ -22,7 +25,6 @@
  */
 
 import {
-  OpCode,
   findInnermostSourceFrame,
   lookupSourceLocation,
   type SourceLocation,
@@ -36,7 +38,9 @@ import type {
 import {
   captureHeapSnapshot,
   detectPointerIncidents,
+  formatJavaMethodNameDe,
   formatPrimitiveValue,
+  LineEntryTracker,
   LocalVariableTracker,
   type HeapObjectSnapshot,
   type HeapSnapshot,
@@ -89,6 +93,8 @@ export interface DebugStepRecord {
   readonly line: number | null;
   /** Method that has just returned to the middle of `line`, otherwise `null`. */
   readonly returnedFrom: string | null;
+  /** Lines the program arrives at with this step and before the next one, each pass anew. */
+  readonly enteredLines: readonly SourceLocation[];
   readonly lineText: string;
   readonly isInternalVmFrame: boolean;
   readonly halted: boolean;
@@ -134,22 +140,7 @@ export function formatJavaFileName(uri: string): string {
   return uri.replace(/^ws:\/+/, "");
 }
 
-/** Readable name of a compiled function, e.g. `Zaehler.doppelt(int)` -> `Zaehler.doppelt`. */
-export function formatJavaMethodNameDe(functionName: string): string {
-  if (functionName === "$entry") {
-    return "Startwerte";
-  }
-  const withoutSignature = functionName.replace(/\(.*$/, "");
-  const dot = withoutSignature.lastIndexOf(".");
-  const className = withoutSignature.slice(0, dot);
-  const methodName = withoutSignature.slice(dot + 1);
-  // `$CompactMain` holds the methods of a file without a class.
-  const isCompactMain = className.startsWith("$");
-  if (methodName === "<init>") {
-    return isCompactMain ? "Startwerte" : `${className} (Konstruktor)`;
-  }
-  return isCompactMain ? methodName : withoutSignature;
-}
+export { formatJavaMethodNameDe };
 
 export function formatHeapValueDe(value: HeapValue): string {
   switch (value.kind) {
@@ -352,6 +343,8 @@ export interface JavaDebugSession {
   readonly vm: RegisterVm;
   /** Also runs the VM; it must see every instruction. */
   readonly variables: LocalVariableTracker;
+  /** Must see every instruction, too; see `runInstruction`. */
+  readonly lines: LineEntryTracker;
   readonly artifact: CompiledJavaArtifact;
   readonly readString: ((objId: number) => string | null) | undefined;
   readonly runtime: Pick<JavaHostRuntime, "getStdout" | "getStdoutLength" | "getStderr"> | undefined;
@@ -359,6 +352,8 @@ export interface JavaDebugSession {
   /** Source lines of the learner's files as they were compiled, by URI. */
   readonly sources: ReadonlyMap<string, readonly string[]>;
   readonly stepPoints: readonly ReadonlyMap<number, SourceStepPoint>[];
+  /** Lines with code by URI: a breakpoint can stop there. */
+  readonly codeLines: ReadonlyMap<string, ReadonlySet<number>>;
   readonly steps: DebugStepRecord[];
   currentIndex: number;
 }
@@ -380,6 +375,20 @@ interface UserFrame {
   readonly line: number;
   readonly depth: number;
   readonly functionName: string;
+}
+
+function runInstruction(session: JavaDebugSession): void {
+  session.variables.step();
+  session.lines.update();
+}
+
+/** Position of `line` among the lines that the next instruction has reached, or -1. */
+function indexOfEntered(session: JavaDebugSession, line: number | null): number {
+  return session.lines.entered.findIndex((where) => where.line === line);
+}
+
+function hasBreakpoint(breakpoints: JavaBreakpoints, where: SourceLocation): boolean {
+  return breakpoints.get(where.uri)?.has(where.line) === true;
 }
 
 /** Innermost call that runs the learner's code, with the line it is about to run (or failed on). */
@@ -410,19 +419,27 @@ function recordStep(
     readonly minCallDepth: number;
     readonly returned: boolean;
     readonly showVmDetails: boolean;
+    /** Breakpoint line that was reached. */
+    readonly hit?: SourceLocation | undefined;
   },
 ): DebugStepRecord {
   const { vm, artifact, readString, turtleEngine } = session;
   const prev = session.steps[session.steps.length - 1] ?? null;
   const functionId = vm.currentFunctionId;
   const functionName = artifact.program.functions[functionId]?.name ?? `fn#${functionId}`;
-  const location = locateUserFrame(session);
+  const frame = locateUserFrame(session);
+  const location = frame !== null && options.hit !== undefined ? { ...frame, ...options.hit } : frame;
   const line = location?.line ?? null;
   const frameDepth = location?.depth ?? vm.currentCallDepth;
+
+  // One instruction can reach two lines. Those behind `line` have not been shown yet.
+  const firstEntered = prev?.vmStepIndex === vm.executedSteps ? indexOfEntered(session, prev.line) + 1 : 0;
+  const lastEntered = options.showVmDetails ? undefined : indexOfEntered(session, line) + 1;
 
   const heapSnapshot = captureHeapSnapshot(vm, artifact, {
     ...(readString !== undefined ? { readString } : {}),
     ...(line !== null ? { line } : {}),
+    hideLibraryFrames: !options.showVmDetails,
     variables: session.variables,
   });
   const { variableDiffs, heapDiffs } = diffJavaSnapshots(prev?.heapSnapshot ?? null, heapSnapshot, {
@@ -437,16 +454,20 @@ function recordStep(
     pc: vm.currentPc,
     functionId,
     functionName,
-    displayMethodName: location !== null ? formatJavaMethodNameDe(location.functionName) : functionName,
+    displayMethodName:
+      location === null && vm.isHalted
+        ? "Programm"
+        : formatJavaMethodNameDe(location?.functionName ?? functionName),
     callDepth: vm.currentCallDepth,
     frameDepth,
     uri: location?.uri ?? null,
     line,
     returnedFrom: options.returned ? (prev?.displayMethodName ?? null) : null,
+    enteredLines: session.lines.entered.slice(firstEntered, lastEntered),
     lineText:
       location !== null
         ? (session.sources.get(location.uri)?.[location.line - 1] ?? "").trim()
-        : `${functionName} (PC ${vm.currentPc})`,
+        : "",
     isInternalVmFrame: lookupSourceLocation(artifact.lineTable, functionId, vm.currentPc) === null,
     halted: vm.isHalted,
     trap: vm.trap,
@@ -504,20 +525,35 @@ function detectIncidentsWithOrigin(
   });
 }
 
-/** Runs the VM until the next step begins or the program ends. */
-function advanceToNextStep(session: JavaDebugSession): {
+/** Runs the VM until the next step begins, a breakpoint is reached or the program ends. */
+function advanceToNextStep(
+  session: JavaDebugSession,
+  breakpoints: JavaBreakpoints,
+): {
   readonly minCallDepth: number;
   readonly returned: boolean;
+  readonly hit?: SourceLocation | undefined;
 } {
-  const { vm, artifact, stepPoints } = session;
+  const { vm, artifact, stepPoints, lines } = session;
   const from = session.steps[session.steps.length - 1]!;
+  const enteredLines = [...from.enteredLines];
+  const pass = (entered: readonly SourceLocation[]): void => {
+    enteredLines.push(...entered);
+    session.steps[session.steps.length - 1] = { ...from, enteredLines };
+  };
   const entryFunctionId = artifact.program.entryFunctionId;
   let minCallDepth = from.frameDepth;
   let depth = session.vm.currentCallDepth;
   let callLine: number | null = null;
 
+  // The instruction in front of which the program stands may have reached another line.
+  const others = lines.entered.slice(indexOfEntered(session, from.line) + 1);
+  const otherHit = others.find((where) => hasBreakpoint(breakpoints, where));
+  if (otherHit !== undefined) return { minCallDepth, returned: false, hit: otherHit };
+  if (others.length > 0) pass(others);
+
   for (let guard = 0; guard < MAX_VM_STEPS_PER_SOURCE_STEP; guard += 1) {
-    session.variables.step();
+    runInstruction(session);
     if (vm.isHalted) {
       break;
     }
@@ -530,24 +566,32 @@ function advanceToNextStep(session: JavaDebugSession): {
     }
 
     const point = stepPoints[functionId]?.get(vm.currentPc);
+    const hit = lines.entered.find((where) => hasBreakpoint(breakpoints, where));
     if (depth === minCallDepth && depth < from.frameDepth) {
       // Back in a calling method: either in the middle of a line or already at the next one.
       const lineAt = (pc: number): number | null =>
         lookupSourceLocation(artifact.lineTable, functionId, pc)?.line ?? null;
       if (hasReturned) callLine = lineAt(vm.currentPc - 1);
       if (point !== undefined) {
-        return { minCallDepth, returned: point.line === callLine && !point.repeats };
+        return { minCallDepth, returned: point.line === callLine && !lines.isNextPass, hit };
       }
-      // A jump, e.g. over the `else` branch, only leads to the code that comes next.
-      const opcode = artifact.program.functions[functionId]!.code[vm.currentPc]! & 0xff;
-      if (opcode !== OpCode.JMP && lineAt(vm.currentPc) !== null) {
-        return { minCallDepth, returned: true };
+      // Neither dropping an unused result nor a jump, e.g. over the `else` branch, is work left
+      // on this line: they only lead to the code that comes next.
+      const pc = vm.currentPc;
+      const isIdle = artifact.lineTable.functions[functionId]!.idlePcs.has(pc);
+      if (!isIdle && lineAt(pc) !== null) {
+        return { minCallDepth, returned: true, hit };
       }
     } else if (
       point !== undefined &&
-      (depth > minCallDepth || point.repeats || point.line !== from.line)
+      (depth > minCallDepth || lines.isNextPass || point.line !== from.line)
     ) {
-      return { minCallDepth, returned: false };
+      return { minCallDepth, returned: false, hit };
+    }
+    if (lines.entered.length > 0) {
+      // In the middle of a statement.
+      if (hit !== undefined) return { minCallDepth, returned: false, hit };
+      pass(lines.entered);
     }
   }
   return { minCallDepth, returned: false };
@@ -567,34 +611,19 @@ export function getJavaDebugStagePackets(
 }
 
 /**
- * Line where a breakpoint on `line` takes effect, or `null` if there is none: `line` itself if
- * stepping can stop there, the first line of a statement that spans several lines, otherwise
- * the next line of the file where stepping can stop.
+ * Line where a breakpoint on `line` takes effect: `line` itself or, if nothing is executed there,
+ * the next line of the file with code. `null` if there is none.
  */
 export function resolveJavaBreakpointLine(
   session: JavaDebugSession,
   uri: string,
   line: number,
 ): number | null {
-  const { artifact } = session;
-  const { files, functions } = artifact.lineTable;
-  const file = files.indexOf(uri);
   let next: number | null = null;
-  let statementLine: number | null = null;
-  for (const [functionId, table] of functions.entries()) {
-    // Initial values of static fields and enum constants: stepping never stops there.
-    if (functionId === artifact.program.entryFunctionId) continue;
-    for (const s of table.steps) {
-      if (s.file !== file || s.line < line) continue;
-      if (s.line === line) return line;
-      if (next === null || s.line < next) next = s.line;
-    }
-    const run = table.lines.findIndex((l, i) => l === line && table.files[i] === file);
-    if (run !== -1) {
-      statementLine ??= table.steps.findLast((s) => s.pc <= table.pcs[run]!)?.line ?? null;
-    }
+  for (const l of session.codeLines.get(uri) ?? []) {
+    if (l >= line && (next === null || l < next)) next = l;
   }
-  return statementLine ?? next;
+  return next;
 }
 
 export interface ResolvedJavaBreakpoints {
@@ -694,8 +723,15 @@ export function startJavaDebugSession(options: {
   }
 
   const artifact = res.artifact;
+  const lines = new LineEntryTracker(res.vm, artifact);
+  const codeLines = new Map<string, Set<number>>();
+  for (const { uri, line } of lines.listLocations()) {
+    codeLines.set(uri, (codeLines.get(uri) ?? new Set()).add(line));
+  }
   const session: JavaDebugSession = {
     vm: res.vm,
+    lines,
+    codeLines,
     variables: new LocalVariableTracker(res.vm, artifact),
     artifact,
     readString: res.readString,
@@ -708,26 +744,24 @@ export function startJavaDebugSession(options: {
   };
 
   const showVmDetails = options.showVmDetails ?? false;
+  let hit: SourceLocation | undefined;
   if (!showVmDetails) {
     const { vm, stepPoints } = session;
     const mainId = artifact.program.functions.findIndex((f) => f.name === artifact.mainMethodId);
     const { breakpoints } = resolveJavaBreakpoints(session, options.breakpoints ?? new Map());
     const atFirstStop = (): boolean => {
-      const functionId = vm.currentFunctionId;
-      const point = stepPoints[functionId]?.get(vm.currentPc);
-      if (point === undefined || functionId === artifact.program.entryFunctionId) return false;
-      const uri = artifact.lineTable.files[point.file]!;
-      return functionId === mainId || breakpoints.get(uri)?.has(point.line) === true;
+      hit = lines.entered.find((where) => hasBreakpoint(breakpoints, where));
+      return hit !== undefined || (vm.currentFunctionId === mainId && stepPoints[mainId]!.has(vm.currentPc));
     };
     for (
       let guard = 0;
       guard < MAX_VM_STEPS_PER_SOURCE_STEP && !vm.isHalted && !atFirstStop();
       guard += 1
     ) {
-      session.variables.step();
+      runInstruction(session);
     }
   }
-  const first = recordStep(session, { minCallDepth: 0, returned: false, showVmDetails });
+  const first = recordStep(session, { minCallDepth: 0, returned: false, showVmDetails, hit });
 
   return {
     ok: true,
@@ -744,11 +778,12 @@ export function startJavaDebugSession(options: {
 
 /**
  * Advances the Java debug session by one source step (or one bytecode step when `showVmDetails`
- * is enabled). After going back it first replays the recorded steps.
+ * is enabled), or up to a breakpoint before that. After going back it first replays the recorded
+ * steps.
  */
 export function stepJavaDebugForward(
   session: JavaDebugSession,
-  options: { readonly showVmDetails?: boolean } = {},
+  options: { readonly showVmDetails?: boolean; readonly breakpoints?: JavaBreakpoints } = {},
 ): DebugStepRecord {
   if (session.currentIndex < session.steps.length - 1) {
     session.currentIndex += 1;
@@ -759,14 +794,15 @@ export function stepJavaDebugForward(
     return from;
   }
   if (options.showVmDetails === true) {
-    session.variables.step();
+    runInstruction(session);
     return recordStep(session, {
       minCallDepth: Math.min(from.callDepth, session.vm.currentCallDepth),
       returned: false,
       showVmDetails: true,
     });
   }
-  return recordStep(session, { ...advanceToNextStep(session), showVmDetails: false });
+  const progress = advanceToNextStep(session, options.breakpoints ?? new Map());
+  return recordStep(session, { ...progress, showVmDetails: false });
 }
 
 /** Moves back to the previous recorded step, which also shows its own changes again. */
@@ -800,9 +836,9 @@ export function continueJavaDebugSession(
     if (session.vm.executedSteps - firstVmStep >= MAX_VM_STEPS_FOR_CONTINUE) {
       break;
     }
-    step = stepJavaDebugForward(session, options);
-    const { uri, line, returnedFrom } = step;
-    if (uri !== null && line !== null && returnedFrom === null && breakpoints.get(uri)?.has(line)) {
+    step = stepJavaDebugForward(session, { ...options, breakpoints });
+    // While repeating recorded steps, a line in the middle of a statement stops at that statement.
+    if (step.enteredLines.some((where) => hasBreakpoint(breakpoints, where))) {
       return { step, paused: false };
     }
   }

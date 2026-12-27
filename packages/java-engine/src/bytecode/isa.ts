@@ -270,8 +270,24 @@ export class FunctionBuilder {
   }
 
   /** Marks the next instruction as a place where the debugger can stop; see `SourceStepPoint`. */
-  markStep(file: number, line: number, repeats = false): void {
-    this.lineTable.addStep(this.code.length, file, line, repeats);
+  markStep(file: number, line: number): void {
+    this.lineTable.addStep(this.code.length, file, line);
+  }
+
+  /**
+   * Notes that the last instruction only stores the result of a call in `reg`, where nobody
+   * reads it. Does nothing if no such instruction was emitted since `fromPc`.
+   */
+  markDroppedResult(fromPc: number, reg: number): void {
+    const pc = this.code.length - 1;
+    const word = this.code[pc] ?? 0;
+    if (pc >= fromPc && (word & 0xff) === OpCode.MOV && ((word >>> 8) & 0xff) === reg) {
+      this.lineTable.addIdle(pc);
+    }
+  }
+
+  markFromSource(): void {
+    this.lineTable.fromSource = true;
   }
 
   buildLineTable(): FunctionLineTable {
@@ -329,6 +345,7 @@ export class FunctionBuilder {
   emitJmp(labelId: number): this {
     const pc = this.code.length;
     this.code.push(encodeSAx(OpCode.JMP, 0));
+    this.lineTable.addIdle(pc);
     this.fixups.push({ pc, labelId, kind: "sAx" });
     return this;
   }
@@ -336,6 +353,7 @@ export class FunctionBuilder {
   emitJmpIfZero(reg: number, labelId: number): this {
     const pc = this.code.length;
     this.code.push(encodeAsBx(OpCode.JMP_IF_ZERO, reg, 0));
+    this.lineTable.addIdle(pc);
     this.fixups.push({ pc, labelId, kind: "AsBx" });
     return this;
   }
@@ -343,6 +361,7 @@ export class FunctionBuilder {
   emitJmpIfNz(reg: number, labelId: number): this {
     const pc = this.code.length;
     this.code.push(encodeAsBx(OpCode.JMP_IF_NZ, reg, 0));
+    this.lineTable.addIdle(pc);
     this.fixups.push({ pc, labelId, kind: "AsBx" });
     return this;
   }

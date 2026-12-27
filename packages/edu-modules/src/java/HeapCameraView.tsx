@@ -343,8 +343,8 @@ export function HeapCameraView({
             <title>Live-Heap Objekt- und Zeigergraph</title>
             <desc>
               Visualisierung von {layout.roots.length} Stack-Variable(n), {layout.boxes.length}{" "}
-              Heap-Objekt(en) und {layout.edges.length} Zeiger-Referenz(en) in Methode{" "}
-              {snapshot.methodName}.
+              Heap-Objekt(en) und {layout.edges.length} Zeiger-Referenz(en)
+              {snapshot.methodName !== "" ? ` in Methode ${snapshot.methodName}` : ""}.
             </desc>
 
             <defs>
