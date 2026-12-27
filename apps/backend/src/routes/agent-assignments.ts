@@ -41,6 +41,7 @@ import {
 } from "../courses/assignment-files.js";
 import type { DatabaseManager } from "../db/database-manager.js";
 import {
+  readDetailsSize,
   readLatestVerificationRun,
   readWorkspaceState,
   type ReportFilter,
@@ -68,7 +69,7 @@ import {
  */
 
 const DEFAULT_PAGE_SIZE = 50;
-/** Replacing names blocks the server; a page ends once its files exceed this size together. */
+/** Replacing names blocks the server; a page ends once files and check results exceed this size. */
 const MAX_PAGE_BYTES = 512 * 1024;
 
 const READ_POLICY = {
@@ -434,7 +435,10 @@ export function registerAgentAssignmentRoutes(
         const page: typeof matching = [];
         let pageBytes = 0;
         for (const entry of matching.slice(0, pageSize)) {
-          pageBytes += entry.head.files.reduce((sum, file) => sum + file.sizeBytes, 0);
+          pageBytes += entry.head.files.reduce(
+            (sum, file) => sum + file.sizeBytes,
+            readDetailsSize(db, entry.head.id),
+          );
           if (page.length > 0 && pageBytes > MAX_PAGE_BYTES) {
             break;
           }

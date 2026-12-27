@@ -594,6 +594,24 @@ describe("pseudonymising submissions", () => {
     expect(pseudonymizer.redactReport("AnnaLoesung.test1")).toBe("Person1Loesung.test1");
   });
 
+  it("stays fast on long reports about long files", () => {
+    for (const [content, words] of [
+      ["a".repeat(500_000), () => "aB"],
+      ["int wertA = 1; ".repeat(33_000), (index: number) => `wertX${index}`],
+      ["a".repeat(500_000), (index: number) => `BenX${index}`],
+    ] as const) {
+      const pseudonymizer = new SubmissionPseudonymizer(new NameIndex(PEOPLE), 1);
+      pseudonymizer.redactFiles([{ path: "Main.java", content }]);
+      const start = performance.now();
+      // The limits of a stored check: 200 tests with name and message, 50 diagnostics.
+      for (let report = 0; report < 450; report += 1) {
+        const text = Array.from({ length: 330 }, (_, word) => words(report * 330 + word)).join(" ");
+        pseudonymizer.redactReport(text.slice(0, 1000));
+      }
+      expect(performance.now() - start).toBeLessThan(5_000);
+    }
+  }, 30_000);
+
   it("names files in reports the way the list does, and hides those that are gone", () => {
     const pseudonymizer = new SubmissionPseudonymizer(new NameIndex(PEOPLE), 1);
     const paths = ["Anna/Main.java", "anna/Main.java", "Queue.java"];

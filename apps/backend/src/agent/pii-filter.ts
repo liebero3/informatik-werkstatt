@@ -616,6 +616,8 @@ export class SubmissionPseudonymizer {
   private renamedFiles: RenamedFiles | undefined;
   private renamedStems: ReadonlyMap<string, string> = new Map();
   private redactions: readonly Redaction[] = [];
+  /** Identifiers in the files the agent sees; collected with the first report. */
+  private shownIdentifiers: ReadonlySet<string> | undefined;
 
   constructor(index: NameIndex, ownerId: number) {
     this.index = index;
@@ -672,6 +674,7 @@ export class SubmissionPseudonymizer {
       (file, position) =>
         new Redaction(file, paths[position]!, this.findEdits(file, renamedStems)),
     );
+    this.shownIdentifiers = undefined;
     return this.redactions;
   }
 
@@ -685,11 +688,13 @@ export class SubmissionPseudonymizer {
    * class like `AnnaLoesung` that none of them shows any more.
    */
   redactReport(text: string): string {
+    this.shownIdentifiers ??= new Set(
+      this.redactions.flatMap(({ content }) => content.match(IDENTIFIER_RE) ?? []),
+    );
     const stems = new Map(this.renamedStems);
-    for (const [word] of text.matchAll(IDENTIFIER_RE)) {
-      const isCompound = wordsOf(word, CAMEL_WORD_RE).length > 1;
-      const isShown = () => this.redactions.some(({ content }) => content.includes(word));
-      if (isCompound && !stems.has(word) && !isShown()) {
+    for (const word of new Set(text.match(IDENTIFIER_RE))) {
+      const isKnown = stems.has(word) || this.shownIdentifiers.has(word);
+      if (!isKnown && wordsOf(word, CAMEL_WORD_RE).length > 1) {
         const shown = this.redactPath(word);
         if (shown !== word) {
           stems.set(word, shown);

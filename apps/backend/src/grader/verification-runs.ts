@@ -132,6 +132,18 @@ export interface VerificationRun extends VerificationDetails {
   readonly failedTests: number;
 }
 
+/** Bytes of the stored details, 0 without any. */
+export function readDetailsSize(db: DatabaseSync, workspaceId: number): number {
+  const row = db
+    .prepare(
+      `SELECT octet_length(details_json) AS bytes
+         FROM verification_runs
+        WHERE workspace_id = ? AND source = ? AND details_json != '{}'`,
+    )
+    .get(workspaceId, SOURCE) as { bytes: number } | undefined;
+  return row?.bytes ?? 0;
+}
+
 /** Replaces names in what learners can influence. */
 export interface ReportFilter {
   readonly text: (text: string) => string;

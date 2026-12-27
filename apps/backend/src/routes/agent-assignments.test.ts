@@ -769,6 +769,26 @@ describe("Agent-API: assignments, context and resuming a run", () => {
         expect(await check()).toMatchObject({ isCurrent: true, errorCode: "timeout" });
       });
 
+      it("count for the size of a page", async () => {
+        const tests = Array.from({ length: 200 }, (_, index) => ({
+          name: `A.test${index}`,
+          hidden: false,
+          passed: false,
+          message: "x".repeat(1_400),
+        }));
+        await open(anna);
+        await open(ben);
+        run("UPDATE workspace_files SET size_bytes = 200000 WHERE path = 'Queue.java'");
+        expect((await submissions()).submissions).toHaveLength(2);
+        for (const account of [anna, ben]) {
+          const wsId = (await open(account)).id;
+          record(wsId, stateOf(wsId), { ...FAILED, tests });
+        }
+        const first = await submissions();
+        expect(first.submissions).toHaveLength(1);
+        expect((await submissions(`?cursor=${first.nextCursor}`)).submissions).toHaveLength(1);
+      });
+
       it("do not lose a complete result to a timeout with the same files", async () => {
         const wsId = (await open(anna)).id;
         record(wsId, stateOf(wsId), TIMEOUT);
