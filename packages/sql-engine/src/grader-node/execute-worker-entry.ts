@@ -104,11 +104,23 @@ interface ChangeMark {
   readonly changes: number;
 }
 
+/** Compares like SQLite: quotes are not part of a name, and only ASCII letters ignore case. */
+function normalizeName(raw: string): string {
+  const quote = raw[0] ?? "";
+  let name = raw;
+  if (quote === "[") {
+    name = raw.slice(1, -1);
+  } else if (quote === '"' || quote === "'" || quote === "`") {
+    name = raw.slice(1, -1).replaceAll(quote + quote, quote);
+  }
+  return name.replace(/[A-Z]/gu, (letter) => letter.toLowerCase());
+}
+
 /** Updates the open `marks` for a transaction statement and returns the change count after it. */
 function applyTransaction(tokens: readonly SqlToken[], marks: ChangeMark[], changes: number): number {
   const words = tokens.map((token) => token.upper);
-  // The savepoint name is always the last word; SQLite ignores its case and quotes.
-  const name = tokens.at(-1)?.value.toUpperCase().replace(/^["'`[]|["'`\]]$/gu, "") ?? "";
+  // The savepoint name is always the last token.
+  const name = normalizeName(tokens.at(-1)?.value ?? "");
   const markIdx = marks.findLastIndex((mark) => mark.name === name);
 
   switch (words[0]) {
@@ -119,7 +131,9 @@ function applyTransaction(tokens: readonly SqlToken[], marks: ChangeMark[], chan
       marks.push({ name, changes });
       return changes;
     case "RELEASE":
-      marks.splice(markIdx);
+      if (markIdx >= 0) {
+        marks.splice(markIdx);
+      }
       return changes;
     case "COMMIT":
     case "END":
@@ -127,8 +141,12 @@ function applyTransaction(tokens: readonly SqlToken[], marks: ChangeMark[], chan
       return changes;
     case "ROLLBACK":
       if (words.includes("TO")) {
+        const mark = marks[markIdx];
+        if (mark === undefined) {
+          return changes;
+        }
         marks.splice(markIdx + 1);
-        return marks[markIdx]?.changes ?? changes;
+        return mark.changes;
       }
       return marks.splice(0)[0]?.changes ?? changes;
     default:

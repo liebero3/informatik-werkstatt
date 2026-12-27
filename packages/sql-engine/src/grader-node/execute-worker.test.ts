@@ -25,6 +25,14 @@ async function execute(
   return res.payload;
 }
 
+async function changesOf(sql: string): Promise<unknown> {
+  const { result } = await execute(sql);
+  expect(result.error).toBeUndefined();
+  return [result.changes, result.dml];
+}
+
+const DELETE_POST = "DELETE FROM posts WHERE id = 101;";
+
 describe("SQL execute worker", () => {
   it("keeps both values when a JOIN returns columns of the same name", async () => {
     const { result, steps } = await execute(
@@ -111,11 +119,6 @@ describe("SQL execute worker", () => {
   });
 
   it("counts changed rows only for data changes that were not rolled back", async () => {
-    const changesOf = async (sql: string): Promise<unknown> => {
-      const { result } = await execute(sql);
-      expect(result.error).toBeUndefined();
-      return [result.changes, result.dml];
-    };
     expect(await changesOf("CREATE TABLE t (id INTEGER PRIMARY KEY)")).toEqual([0, false]);
     expect(await changesOf("DROP TABLE follows")).toEqual([0, false]);
     expect(await changesOf("DELETE FROM users WHERE id = 99")).toEqual([0, true]);
@@ -129,18 +132,21 @@ describe("SQL execute worker", () => {
       ),
     ).toEqual([1, true]);
     expect(await changesOf("BEGIN; DELETE FROM follows; COMMIT")).toEqual([4, true]);
+  });
 
-    // SAVEPOINT opens a transaction itself; ROLLBACK TO keeps the savepoint and what came before.
-    const del = "DELETE FROM posts WHERE id = 101;";
-    for (const [sql, changes] of [
-      [`${del} SAVEPOINT a; DELETE FROM follows; ROLLBACK`, 1],
-      [`BEGIN; ${del} SAVEPOINT a; DELETE FROM follows; ROLLBACK TO a; COMMIT`, 1],
-      [`SAVEPOINT a; ${del} SAVEPOINT b; DELETE FROM follows; ROLLBACK TRANSACTION TO SAVEPOINT "A"`, 0],
-      [`SAVEPOINT a; ${del} SAVEPOINT a; DELETE FROM follows; ROLLBACK TO a; ROLLBACK TO a; RELEASE a`, 1],
-      [`SAVEPOINT a; ${del} SAVEPOINT b; DELETE FROM follows; RELEASE 'b'; ROLLBACK TO 'a'`, 0],
-      [`SAVEPOINT a; ${del} RELEASE SAVEPOINT a; BEGIN; DELETE FROM follows; ROLLBACK`, 1],
-    ] as const) {
-      expect([sql, await changesOf(sql)]).toEqual([sql, [changes, true]]);
-    }
+  // SAVEPOINT opens a transaction itself; ROLLBACK TO keeps the savepoint and what came before.
+  it.each([
+    [`${DELETE_POST} SAVEPOINT a; DELETE FROM follows; ROLLBACK`, 1],
+    [`BEGIN; ${DELETE_POST} SAVEPOINT a; DELETE FROM follows; ROLLBACK TO a; COMMIT`, 1],
+    [`SAVEPOINT a; ${DELETE_POST} SAVEPOINT b; DELETE FROM follows; ROLLBACK TRANSACTION TO SAVEPOINT "A"`, 0],
+    [`SAVEPOINT a; ${DELETE_POST} SAVEPOINT a; DELETE FROM follows; ROLLBACK TO a; ROLLBACK TO a; RELEASE a`, 1],
+    [`SAVEPOINT a; ${DELETE_POST} SAVEPOINT b; DELETE FROM follows; RELEASE 'b'; ROLLBACK TO 'a'`, 0],
+    [`SAVEPOINT a; ${DELETE_POST} RELEASE SAVEPOINT a; BEGIN; DELETE FROM follows; ROLLBACK`, 1],
+    // Names compare like in SQLite: without quotes, ignoring the case of ASCII letters only.
+    [`BEGIN; ${DELETE_POST} SAVEPOINT "a""b"; DELETE FROM follows; ROLLBACK TO [A"b]; ROLLBACK`, 0],
+    [`SAVEPOINT 'a''b'; ${DELETE_POST} ROLLBACK TO "a'b"`, 0],
+    [`SAVEPOINT ä; ${DELETE_POST} SAVEPOINT Ä; DELETE FROM follows; ROLLBACK TO ä`, 0],
+  ])("counts changed rows with savepoints: %s", async (sql, changes) => {
+    expect(await changesOf(sql)).toEqual([changes, true]);
   });
 });
