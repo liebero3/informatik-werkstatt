@@ -221,6 +221,7 @@ export function syncAndReconfigureCollab(
     effects: collabCompartment.reconfigure([]),
   });
 
+  const mountsSession = nextCollab !== undefined && nextCollab.enabled !== false;
   const currentDoc = view.state.doc.toString();
   if (currentDoc !== targetValue) {
     clearPendingEmits(pendingEmits);
@@ -230,15 +231,14 @@ export function syncAndReconfigureCollab(
     // Without a next session the editor is switching to another file: replace
     // everything, so undo steps of the old file cannot delete text of the new one.
     const nextDoc = view.state.toText(targetValue);
-    const change =
-      nextCollab !== undefined
-        ? computeMinimalChange(currentDoc, nextDoc.toString())
-        : { from: 0, to: view.state.doc.length, insert: targetValue };
+    const change = mountsSession
+      ? computeMinimalChange(currentDoc, nextDoc.toString())
+      : { from: 0, to: view.state.doc.length, insert: targetValue };
     const caret = view.state.selection.main.head;
     view.dispatch({
       changes: change,
       // A caret inside the changed part cannot be mapped: keep its line and column.
-      ...(nextCollab !== undefined && caret > change.from && caret < change.to
+      ...(mountsSession && caret > change.from && caret < change.to
         ? {
             selection: {
               anchor: offsetAtSameLineAndColumn(view.state.doc, nextDoc, caret),
@@ -252,7 +252,7 @@ export function syncAndReconfigureCollab(
     });
   }
 
-  if (nextCollab !== undefined && nextCollab.enabled !== false) {
+  if (mountsSession) {
     view.dispatch({
       effects: collabCompartment.reconfigure(buildCollabExtension(nextCollab)),
     });

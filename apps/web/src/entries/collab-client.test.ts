@@ -1022,6 +1022,77 @@ describe("CollabClient", () => {
     await client.destroy();
   });
 
+  it("does not report synced after a resync while another file still has an open edit", async () => {
+    vi.useFakeTimers();
+    const visibility = createMockVisibilitySource(false);
+    let answerHelperPush = () => createJsonResponse({ code: "conflict", message: "old" }, 409);
+    const apiFetch = vi.fn(async (path: string) => {
+      if (path.endsWith("/collab/join")) {
+        return createJsonResponse({
+          workspaceId: "42",
+          role: "driver",
+          colorSlot: 0,
+          participants: [...SAMPLE_PARTICIPANTS],
+          hasTeacherGuest: false,
+        });
+      }
+      if (path.endsWith("/collab/files/7/updates")) {
+        return createJsonResponse({ code: "validation_error", message: "bad" }, 400);
+      }
+      if (path.endsWith("/collab/files/8/updates")) {
+        return answerHelperPush();
+      }
+      if (path.endsWith("/state")) {
+        return createJsonResponse({
+          workspaceId: "42",
+          fileId: path.includes("/files/7/") ? "7" : "8",
+          version: 2,
+          content: "x",
+          participants: [...SAMPLE_PARTICIPANTS],
+        });
+      }
+      return createJsonResponse({ workspaceId: "42", left: true, participants: [] });
+    });
+    const client = new CollabClient({
+      workspaceId: "42",
+      selfUserId: "10",
+      apiFetch,
+      sseFetch: vi.fn(async () => createMockSseStream().response),
+      visibilitySource: visibility,
+    });
+    await client.join();
+    await vi.advanceTimersByTimeAsync(10);
+    const update = { clientId: "c1", changes: [[0, "x"]] };
+
+    // File 7 keeps an edit the server refused; the person goes on in file 8.
+    await expect(client.pushUpdates("7", 1, [update])).rejects.toThrow("bad");
+    await client.fetchFileState("8");
+    expect(client.getSyncStatus()).toBe("connected");
+
+    // A version conflict reloads file 8 only.
+    expect((await client.pushUpdates("8", 1, [update])).ok).toBe(false);
+    expect(client.getSyncStatus()).toBe("connected");
+
+    // So does a reconnect.
+    visibility.setHidden(true);
+    await vi.advanceTimersByTimeAsync(9_500);
+    visibility.setHidden(false);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(client.getSyncStatus()).toBe("connected");
+
+    // A confirmed push in file 8 says nothing about file 7.
+    answerHelperPush = () =>
+      createJsonResponse({ workspaceId: "42", fileId: "8", version: 3, acceptedCount: 1 });
+    expect((await client.pushUpdates("8", 2, [update])).ok).toBe(true);
+    expect(client.getSyncStatus()).toBe("connected");
+
+    // Opening file 7 again shows the server text, so nothing is open anymore.
+    await client.fetchFileState("7");
+    expect(client.getSyncStatus()).toBe("synced");
+
+    await client.destroy();
+  });
+
   it("manages voluntary FollowState without auto-jumping on mere presence (#128)", () => {
     const partnerPresence = {
       userId: "10",

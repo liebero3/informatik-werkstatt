@@ -60,7 +60,7 @@ async function joinSession(
 
 async function typeAtEnd(page: Page, text: string): Promise<void> {
   await editor(page).click();
-  await page.keyboard.press("Control+End");
+  await page.keyboard.press("ControlOrMeta+End");
   await page.keyboard.type(text);
 }
 
@@ -96,7 +96,7 @@ test("typing still reaches the partner after a resync while the partner's cursor
 
     const partnerCursor = student.locator(".oide-collab-cursor");
     await editor(teacher).click();
-    await teacher.keyboard.press("Control+End");
+    await teacher.keyboard.press("ControlOrMeta+End");
     await expect(partnerCursor).toHaveCount(1);
 
     // One rejected push makes the student's editor load the server state again.
@@ -112,8 +112,10 @@ test("typing still reaches the partner after a resync while the partner's cursor
       { times: 1 },
     );
     const reloaded = student.waitForResponse((res) => res.url().endsWith("/state"));
-    await typeAtEnd(student, "#");
+    await typeAtEnd(student, "§");
     await reloaded;
+    // The rejected character disappears once the editor shows the server text.
+    await expect.poll(() => editorText(student)).not.toContain("§");
     await expect(partnerPanel(student)).toContainText("Synchron");
     await expect(partnerCursor).toHaveCount(1);
 

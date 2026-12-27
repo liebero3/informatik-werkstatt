@@ -583,12 +583,9 @@ export class CollabClient {
     this.onSyncStatusChangeCb?.(next);
   }
 
-  private statusFromOpenEdits(fileId?: string): CollabSyncStatus {
-    const hasUnconfirmedPush =
-      fileId !== undefined
-        ? this.unconfirmedPushes.has(fileId)
-        : this.unconfirmedPushes.size > 0;
-    return hasUnconfirmedPush || this.hasPendingLocalEdits(fileId)
+  /** One status covers all files, so an open edit of any file rules out `synced`. */
+  private statusFromOpenEdits(): CollabSyncStatus {
+    return this.unconfirmedPushes.size > 0 || this.hasPendingLocalEdits()
       ? "connected"
       : "synced";
   }
@@ -892,7 +889,7 @@ export class CollabClient {
       const state = await this.fetchFileState(fileId);
       if (!this.disposed && this.joined) {
         this.onResyncCb?.(state);
-        this.setSyncStatus(this.statusFromOpenEdits(fileId));
+        this.setSyncStatus(this.statusFromOpenEdits());
       }
       return { ok: false, resynced: true, state };
     }
@@ -1064,7 +1061,7 @@ export class CollabClient {
                   this.activeFileId === targetFileId
                 ) {
                   this.onResyncCb?.(state);
-                  this.setSyncStatus(this.statusFromOpenEdits(targetFileId));
+                  this.setSyncStatus(this.statusFromOpenEdits());
                 }
               })
               .catch((err: unknown) => {

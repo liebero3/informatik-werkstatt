@@ -505,6 +505,7 @@ describe("CM6 Collab Extension & Remote Cursors", () => {
   it.each([
     ["above", "a = 1\nb = 2X\nc = 3", "# neu\na = 1\nb = 2\nc = 3"],
     ["below", "a = 1\nb = 2X\nc = 3", "a = 1\nb = 2\nc = 34"],
+    ["above and below", "a = 1\nb = 2X\nc = 3", "a = 10\nb = 2\nc = 34"],
   ])("keeps the caret in its line when a resync brings a partner edit %s", (_where, own, server) => {
     // "X" is the own keystroke the server has not accepted; the caret stands behind it.
     let state = EditorState.create({
@@ -538,7 +539,10 @@ describe("CM6 Collab Extension & Remote Cursors", () => {
     expect(state.doc.toString()).toBe(server);
   });
 
-  it("does not let undo steps of the previous file delete text after a file switch", () => {
+  it.each([
+    ["no session", undefined],
+    ["a disabled session", { enabled: false, startVersion: 1, clientId: "clientA", role: "driver" }],
+  ] as const)("does not let undo steps of the previous file delete text after a file switch with %s", (_name, detached) => {
     let state = EditorState.create({
       doc: "class Queue {}",
       extensions: [history(), collabCompartment.of([])],
@@ -556,7 +560,7 @@ describe("CM6 Collab Extension & Remote Cursors", () => {
 
     // The IDE detaches the session first and mounts the one of the next file later.
     const nextFile = "public class Helper {}";
-    syncAndReconfigureCollab(fakeView, nextFile, [], undefined);
+    syncAndReconfigureCollab(fakeView, nextFile, [], detached);
     syncAndReconfigureCollab(fakeView, nextFile, [], {
       startVersion: 1,
       clientId: "clientA",
