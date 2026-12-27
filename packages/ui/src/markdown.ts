@@ -82,10 +82,13 @@ const STRING_RES: Readonly<Record<string, readonly RegExp[]>> = {
   "„": [/„((?:`[^`]+`|[^„“”`]){0,400})[“”]/y, /„((?:`[^`]+`|[^„“”"`]){0,400})"/y],
   "“": [/“((?:`[^`]+`|[^„“”`]){0,400})”/y],
 };
+/** Interval that is open on one or both sides: `[0, 1)`, `(0; 1]` or `]0, 1[`. */
+const INTERVAL_RE =
+  /(?<![\p{L}\p{N}_)\]])(?:\[(?=[^\])]*[)[])|\((?=[^\])]*\])|\])[^\s()[\]{}*`"';]{1,20}[,;]\s?[^\s()[\]{}*`"';]{1,20}[)[\]]/uy;
 /** Python string prefix such as in `f'...'` and `rb'...'`. */
 const STRING_PREFIX_RE = /(?<![\p{L}\p{N}_])[bfr]{1,2}$/u;
-/** A passage without further asterisks, except in code: `*z. B.*` or `***Achtung***`. */
-const PASSAGE_RE = /(\*{1,3})(?![\s*])((?:`[^`]+`|[^*`])+)(?<!\s)\1(?!\*)/y;
+/** A passage without further asterisks, except in code and bold text: `*z. B.*` or `*Das ist **neu**.*`. */
+const PASSAGE_RE = /(\*{1,3})(?![\s*])((?:`[^`]+`|[^*`]|\*\*(?![\s*])[^*`]+(?<!\s)\*\*)+)(?<!\s)\1(?!\*)/y;
 /** A bold passage may also contain operators and italic text: `**a) Nutze *x* oder 2*n**`. */
 const BOLD_PASSAGE_RE = /(\*\*)(?![\s*])((?:`[^`]+`|[^*`]|(?<!\*)\*(?!\*(?!\*(?!\*))))+)(?<!\s)\1(?!\*)/y;
 /** The bracket after `a`, `12`, `1a` or `ii` numbers a sub-task: `Teil a)`. */
@@ -137,6 +140,12 @@ function appendNode<T extends { readonly type: string }>(
   } else {
     target.push(node);
   }
+}
+
+/** Returns the interval that starts at `index`, or an empty string. */
+function matchInterval(input: string, index: number): string {
+  INTERVAL_RE.lastIndex = index;
+  return INTERVAL_RE.exec(input)?.[0] ?? "";
 }
 
 /** Returns the content of the string that starts at `index`, or `null` if there is none. */
@@ -194,7 +203,10 @@ function isSelfContained(content: string, isCall: boolean): boolean {
     const ch = content[i]!;
     const before = content.slice(Math.max(0, i - 12), i);
     const quoted = matchString(content, i);
-    if (ch === "`") {
+    const interval = matchInterval(content, i);
+    if (interval !== "") {
+      i += interval.length - 1;
+    } else if (ch === "`") {
       i = Math.max(i, content.indexOf("`", i + 1));
     } else if (quoted !== null) {
       i += quoted.length + 1;
@@ -230,7 +242,7 @@ function endsLater(rest: string, width: number): boolean {
       after.startsWith("/") ||
       (/^\s/.test(after) ? /\s/.test(before) : OPERAND_END_RE.test(before) && OPERAND_START_RE.test(after));
     if (marker.length === width && !isOperator) {
-      return !/[\s([{"'„‚»«‹–—]/.test(before) && !/^[\p{L}\p{N}]/u.test(after);
+      return !/[\s([{"'„‚»«‹–—]/.test(before) && /^(?:$|[\s.,:;!?)\]}"'“”«»…–—/-])/.test(after);
     }
   }
   return false;
@@ -252,10 +264,10 @@ function matchPassage(input: string, index: number, isCall: boolean): { width: n
     /^-\d/.test(rest) && (width > 1 || !/^\p{L}$|\d$/u.test(content)) && !endsLater(rest, width);
   if (
     source === "" ||
-    // Also `**a**/**b**`, `**a)**-**c)**` and `21/**Python**`, but not `src/*.java`.
+    // Also `**a**/**b**`, `**a)**-**c)**` and `21-**SDK**`, but not `src/*.java`.
     !(
       /(?:^|[\s([{»›«‹‚–—]|(?:^|[\s*)])\/|\*-)$/.test(before) ||
-      (width > 1 && /[\p{L}\p{N}]\/$/u.test(before))
+      (width > 1 && /[\p{L}\p{N}][/:-]$/u.test(before))
     ) ||
     /^["'„“”`*]/.test(rest) ||
     (OPERAND_START_RE.test(rest) && !isHyphenated) ||
@@ -265,14 +277,14 @@ function matchPassage(input: string, index: number, isCall: boolean): { width: n
     // `**kwargs und /** Doku */`, `**= 2`
     /[\s([{»]\/$|^=\s/.test(content) ||
     // `*b **c***`: the last asterisk belongs to the text around the passage.
-    (content.endsWith("*") && !/(?:^|[\s(])\*(?![\s*])(?:`[^`]+`|[^*`])+(?<!\s)\*$/.test(content))
+    (width === 2 && content.endsWith("*") && !/(?:^|[\s(])\*(?![\s*])(?:`[^`]+`|[^*`])+(?<!\s)\*$/.test(content))
   ) {
     return null;
   }
   if (width === 1) {
     const isCode =
       // `*, t.*`, `*.java und Main*`, `*/*`, `*p; import java.util.*`
-      /^(?:[)\]},;/]|\.\p{L})|\b(?:import\s(?:static\s)?\w+(?:\.\w+)+|SELECT\s(?:[\w.]+,\s)*\w{1,2})\.$/u.test(content) ||
+      /^(?:[)},;/]|\](?![\d-])|\.\p{L})|\b(?:import\s(?:static\s)?\w+(?:\.\w+)+|SELECT\s(?:[\w.]+,\s)*\w{1,2})\.$/u.test(content) ||
       // `*p und src/*.java`
       /^\.\p{L}/u.test(rest) ||
       // `/* siehe *a*/`
@@ -383,6 +395,13 @@ function tokenizeInline(input: string): InlineToken[] {
       const end = i + content.length + 1;
       addGroup(ch, resolveEmphasis(tokenizeInline(content), "group"), input[end] ?? "");
       i = end + 1;
+      continue;
+    }
+
+    const interval = matchInterval(input, i);
+    if (interval !== "") {
+      add({ type: "text", value: interval });
+      i += interval.length;
       continue;
     }
 

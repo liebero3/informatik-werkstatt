@@ -653,6 +653,12 @@ describe("Markdown emphasis", () => {
     ["(*P*redict, *R*un, *I*nvestigate) und „*M*ake“", "(Predict, Run, Investigate) und „Make“"],
     ["(siehe *f*(x), *Klasse*n und *`String`*s)", "(siehe f(x), Klassen und Strings)"],
     ["Nutze /* ... */. Wähle *Ja*/ *Nein*.", "Nutze /* ... */. Wähle Ja/ Nein."],
+    ["**Java**-21-**(LTS)**, **Java**-21/**(LTS)** und *Ordner src/*/*(alt)*", "Java-21-(LTS), Java-21/(LTS) und Ordner src//(alt)"],
+    ["**Java**-17-**Java**-21, **UTF**-8:**ISO**-8859-1", "Java-17-Java-21, UTF-8:ISO-8859-1"],
+    ["Nach ISO-**8859**-1 kodiert", "Nach ISO-8859-1 kodiert"],
+    ["(*Das ist **wichtig**.*, *und **das** auch.*)", "(Das ist wichtig., und das auch.)"],
+    ["`random()` liefert [0, 1), nicht **(0, 1]** oder *]0; 1[*.", "random() liefert [0, 1), nicht (0, 1] oder ]0; 1[."],
+    ["In [0, 1) gilt *P*redict und in (0, 1] *R*un.", "In [0, 1) gilt Predict und in (0, 1] Run."],
     ["»*z. B.*, *d. h.*« und ‚*z. B.*, *d. h.*‘", "»z. B., d. h.« und ‚z. B., d. h.‘"],
   ])("formats a passage that stands on its own, whatever surrounds it: %s", (source, expected) => {
     expect(inlineMarkdownToText(source)).toBe(expected);
@@ -673,6 +679,8 @@ describe("Markdown emphasis", () => {
     "x = (*a*n) und f(*args*n) und [*werte*n]",
     "int *p; import static java.util.*; SELECT a.x, t.*, u.x",
     "src/**/*.java und test/**/*.java",
+    "SELECT kunde.*, auftrag.* FROM kunde",
+    "a[i], b[j] und f(*a, b[0], c) sowie x[*n, 1)",
   ])("does not mistake the code %s for such a passage", (source) => {
     expect(parseInlineMarkdown(source)).toEqual([text(source)]);
   });
@@ -706,6 +714,20 @@ describe("Markdown emphasis", () => {
     expect(inlineMarkdownToText(`${source} | ${source} | *kursiv*`)).toBe(
       `${before}${content}${after} | ${before}${content}${after} | kursiv`,
     );
+  });
+
+  it("pairs the markers around intervals and after compounds with their own partner", () => {
+    const bold = (value: string) => ({ type: "bold", children: [text(value)] });
+    for (const [first, second] of [["[0, 1)", "(0, 1]"], ["]0; 1[", "[-1,5; ∞["]]) {
+      expect(parseInlineMarkdown(`Vergleiche **${first}** und **${second}**.`)).toEqual([
+        text("Vergleiche "), bold(first!), text(" und "), bold(second!), text("."),
+      ]);
+    }
+    for (const second of [">= 50", "(LTS)", "Hinweis"]) {
+      expect(parseInlineMarkdown(`**Java**-21:**${second}** gilt`)).toEqual([
+        bold("Java"), text("-21:"), bold(second), text(" gilt"),
+      ]);
+    }
   });
 
   it("ignores apostrophes that are never closed and primes", () => {
