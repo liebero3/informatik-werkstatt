@@ -82,10 +82,10 @@ describe("Java 21 Parser Torture Fuzzer & Backtracking-Bomb Gate", () => {
     expect(deepRes.diagnostics.some((d) => d.code === "J120")).toBe(true);
   });
 
-  it("looks for the end of many unclosed brackets in linear time", () => {
+  it("looks ahead over many unclosed brackets or modifiers in linear time", () => {
     // Below 400 ms here. A lookahead up to the end of the file for every line takes about 3 s.
     const limitMs = 1_500;
-    for (const line of ["a[0 = 1\n", "int a(int x\n"]) {
+    for (const line of ["a[0 = 1\n", "int a(int x\n", "default\n", "@A(\n"]) {
       const source = `class B { void f(int[] a) {\n${line.repeat(5_000)}} }`;
       const { res, ms } = timedParse(source, limitMs);
       expect(reconstructText(res.root)).toBe(source);

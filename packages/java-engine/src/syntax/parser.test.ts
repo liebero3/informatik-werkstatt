@@ -477,6 +477,21 @@ describe("Error recovery: one correct message instead of a chain of wrong fixes"
     expect(codesAndLines(next)).toEqual(["J102:6", "J002:3"]);
   });
 
+  it("keeps looking for errors behind a closed literal of the other kind", () => {
+    expect(codesAndLines(inMethod(`if (x == '{') { String s = "Hallo;`, "}", "x = 1", "x = 2;"))).toEqual([
+      "J102:3",
+      "J001:5",
+    ]);
+  });
+
+  it("recognizes the end of a line inside a comment", () => {
+    const [diag, ...rest] = parse(inMethod("g(x /* eins", "zwei */ x = 4;")).diagnostics;
+    expect(rest).toEqual([]);
+    expect(diag!.message).toBe("Hier wird ein `)` erwartet.");
+    expect(diag!.lineCol.end.line).toBe(3);
+    expect(codesAndLines(inMethod("x = 1 /* eins", 'zwei */ String s = "Hallo;'))).toEqual(["J102:4", "J001:3"]);
+  });
+
   it("reports a missing } although the line in front of it or behind it is damaged", () => {
     const a = "class A {\n  void a() {\n    x = 1;\n";
     expect(codesAndLines(`${a}  void b() { g("a);\n  }\n}\n`)).toEqual(["J102:4", "J002:3"]);
@@ -510,12 +525,24 @@ describe("Error recovery: one correct message instead of a chain of wrong fixes"
   });
 
   it("does not let an open literal or comment change the messages of methods in front of it", () => {
-    for (const open of ["/* offen", 'String s = """\n        offen', 'String s = "hi }', 'String s = "hi {', 'g("a); }']) {
+    for (const open of [
+      "/* offen",
+      "/* if (x) {",
+      'String s = """\n        offen',
+      'String s = """\n        {',
+      'String s = "}" /* offen',
+      'String s = """\n        {\n        """ /* offen',
+      'String s = "hi }',
+      'String s = "hi {',
+      'g("a); }',
+    ]) {
       const b = `  void b() {\n    ${open}\n  }\n}\n`;
       const linesBefore = (src: string) => codesAndLines(src).filter((l) => !/^J10[12]/.test(l));
       expect(linesBefore(`class A {\n  void a() {\n    private int x = 1;\n  }\n${b}`), open).toEqual(["J110:3"]);
-      // With `"hi {` it is unclear whether a `{` is missing at all
-      if (open.endsWith("hi {")) continue;
+      const missingEnd = `class A {\n  void a() {\n    x = 1;\n\n${b}`;
+      // With an open `{` it is unclear whether a `{` or `}` is missing at all
+      if (open.endsWith("{")) continue;
+      if (!open.endsWith("}")) expect(linesBefore(missingEnd), open).toEqual(["J002:3"]);
       expect(linesBefore(`class A {\n  void a()\n    int x = 1;\n  }\n${b}`), open).toEqual(["J002:2"]);
     }
   });
@@ -589,7 +616,13 @@ describe("Error recovery: one correct message instead of a chain of wrong fixes"
   });
 
   it("closes a method in front of an abstract method or a constructor without modifiers", () => {
-    for (const member of ["abstract int f();", "A(int y) {\n    }", "A() {\n    }", "A(int y) throws E {\n    }"]) {
+    for (const member of [
+      "abstract int f();",
+      "A(int y) {\n    }",
+      "A() {\n    }",
+      "A(int y) throws E {\n    }",
+      '@SuppressWarnings({"a", "b"})\n    void b() {\n    }',
+    ]) {
       const src = `abstract class A {\n    void a() {\n        int x = 3;\n\n    ${member}\n}\n`;
       expect(codesAndLines(src), member).toEqual(["J002:3"]);
       expect(applyFixes(src), member).toBe(src.replace("3;\n", "3;\n    }\n"));

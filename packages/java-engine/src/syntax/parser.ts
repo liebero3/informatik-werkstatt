@@ -166,6 +166,11 @@ function isMemberOnlyModifier(kind: TokenKind): boolean {
   );
 }
 
+/** Whether whitespace or a comment contains a line break. */
+function breaksLine(trivia: { readonly text: string }): boolean {
+  return /[\r\n]/.test(trivia.text);
+}
+
 function isCommentKind(kind: TokenKind): boolean {
   return (
     kind === TokenKind.LineComment ||
@@ -174,22 +179,12 @@ function isCommentKind(kind: TokenKind): boolean {
   );
 }
 
-/** Text that the lexer could not read as intended, e.g. `"Hallo;` without a closing quote. */
-function isDamagedToken(token: GreenToken): boolean {
-  if (token.kind === TokenKind.BadChar) return true;
-  return (
-    (token.flags & GreenFlags.HasError) !== 0 &&
-    (isTextLiteral(token) || token.kind === TokenKind.TextBlockLiteral)
-  );
-}
-
 function isTextLiteral(token: GreenToken): boolean {
   return token.kind === TokenKind.StringLiteral || token.kind === TokenKind.CharLiteral;
 }
 
-/** Number of `{` minus number of `}` in the text. */
-function braceBalanceOf(text: string): number {
-  return text.split("{").length - text.split("}").length;
+function countOf(text: string, char: string): number {
+  return text.split(char).length - 1;
 }
 
 function smartQuoteOf(token: GreenToken): "double" | "single" | null {
@@ -292,27 +287,37 @@ class JavaParser {
       let lead = 0;
       for (let j = 0; j < tok.leadingTrivia.length; j++) {
         lead += tok.leadingTrivia[j]!.text.length;
-        if (tok.leadingTrivia[j]!.kind === TokenKind.Newline) lineEnded = true;
+        if (breaksLine(tok.leadingTrivia[j]!)) lineEnded = true;
       }
       this.tokenTextStarts[i] = offset + lead;
       offset += tok.fullWidth;
 
       if (lineEnded) this.startsLine[i] = 1;
-      // Trailing trivia ends with the first newline
-      lineEnded = tok.trailingTrivia.at(-1)?.kind === TokenKind.Newline;
+      lineEnded = tok.trailingTrivia.some(breaksLine);
     }
 
     this.structureUnknownFrom = count;
-    const openComment = lexDiagnostics.find((d) => d.code === "J101");
-    if (openComment !== undefined) {
-      // It has swallowed the real braces up to the end of the file
-      this.structureUnknownFrom = count - 1;
-      this.braceBalance += braceBalanceOf(source.slice(openComment.span.from));
-    }
     const doubtful = { opening: 0, closing: 0 };
+    // An open comment or text block has swallowed the real `}` up to the end of the file, but any `{` may be text
+    const swallowRest = (textFrom: number, tokenIndex: number) => {
+      this.structureUnknownFrom = Math.min(this.structureUnknownFrom, tokenIndex);
+      const rest = source.slice(textFrom);
+      this.braceBalance -= countOf(rest, "}");
+      doubtful.opening += countOf(rest, "{");
+    };
+    const openLiterals = new Set<number>();
+    for (const { code, span } of lexDiagnostics) {
+      if (code === "J101") swallowRest(span.from, count - 1);
+      else if (code === "J102" || code === "J103") openLiterals.add(span.from);
+    }
     for (let from = 0, to = 1; from < count; from = to++) {
       while (to < count && this.startsLine[to] === 0) to++;
-      this.inspectLine(from, to, doubtful);
+      const openIndex = this.tokenTextStarts.subarray(from, to).findIndex((start) => openLiterals.has(start));
+      const open = openIndex < 0 ? undefined : tokens[from + openIndex]!;
+      if (open?.kind === TokenKind.TextBlockLiteral) {
+        swallowRest(this.tokenTextStarts[from + openIndex]!, from + openIndex + 1);
+      }
+      this.inspectLine(from, to, open, doubtful);
     }
     // Assume whatever leaves fewer braces missing or surplus
     this.braceBalance =
@@ -322,13 +327,21 @@ class JavaParser {
     this.memo.fill(MEMO_UNKNOWN);
   }
 
-  /** Count the braces of the line with the tokens `from` to `to` (exclusive) and mark it if it is damaged. */
-  private inspectLine(from: number, to: number, doubtful: { opening: number; closing: number }): void {
+  /**
+   * Count the braces of the line with the tokens `from` to `to` (exclusive) and mark it if it is damaged.
+   * `open` is the unclosed literal of the line.
+   */
+  private inspectLine(
+    from: number,
+    to: number,
+    open: GreenToken | undefined,
+    doubtful: { opening: number; closing: number },
+  ): void {
     const line = this.tokens.slice(from, to);
-    if (line.some(isDamagedToken)) this.damaged.fill(1, from, to);
-    // The missing quote may belong to any literal of the line. Behind the first one, text and code may be swapped.
-    const isUnclosed = line.some((t) => isTextLiteral(t) && (t.flags & GreenFlags.HasError) !== 0);
-    const firstUnsure = isUnclosed ? line.findIndex(isTextLiteral) : line.length;
+    if (open !== undefined || line.some((t) => t.kind === TokenKind.BadChar)) this.damaged.fill(1, from, to);
+    // The missing quote may belong to any literal like this. Behind the first one, text and code may be swapped.
+    const firstUnsure =
+      open !== undefined && isTextLiteral(open) ? line.findIndex((t) => t.kind === open.kind) : line.length;
     let openSmartQuote: "double" | "single" | null = null;
     let balanceInSmartQuotes = 0;
     const addDoubtful = (balance: number) => {
@@ -344,17 +357,18 @@ class JavaParser {
         openSmartQuote = null;
         balanceInSmartQuotes = 0;
       }
-      const isOpenTextBlock = tok.kind === TokenKind.TextBlockLiteral && isDamagedToken(tok);
       const isBrace = tok.kind === TokenKind.LBrace || tok.kind === TokenKind.RBrace;
-      if (!isBrace && !isOpenTextBlock && !isTextLiteral(tok)) return;
-      const balance = braceBalanceOf(tok.text);
-      const isUnsure = i >= firstUnsure || openSmartQuote !== null;
-      if (isOpenTextBlock || (isUnsure && /[{}]/.test(tok.text))) {
+      if (!isBrace && !isTextLiteral(tok)) return;
+      const balance = countOf(tok.text, "{") - countOf(tok.text, "}");
+      if (i < firstUnsure && openSmartQuote === null) {
+        if (isBrace) this.braceBalance += balance;
+        return;
+      }
+      if (/[{}]/.test(tok.text)) {
         this.structureUnknownFrom = Math.min(this.structureUnknownFrom, from + i + 1);
       }
-      if (isOpenTextBlock || (isBrace && !isUnsure)) this.braceBalance += balance;
-      else if (i >= firstUnsure) addDoubtful(balance);
-      else if (openSmartQuote !== null) balanceInSmartQuotes += balance;
+      if (i >= firstUnsure) addDoubtful(balance);
+      else balanceInSmartQuotes += balance;
     });
     addDoubtful(balanceInSmartQuotes);
   }
@@ -1010,13 +1024,9 @@ class JavaParser {
         if (i < this.eofIndex && this.tokens[i]!.kind === TokenKind.Identifier) {
           i++;
           if (i < this.eofIndex && this.tokens[i]!.kind === TokenKind.LParen) {
-            let depth = 1;
-            i++;
-            while (i < this.eofIndex && depth > 0) {
-              if (this.tokens[i]!.kind === TokenKind.LParen) depth++;
-              else if (this.tokens[i]!.kind === TokenKind.RParen) depth--;
-              i++;
-            }
+            const close = this.findBracketEnd(i + 1, TokenKind.RParen);
+            if (close === MEMO_FAIL) return this.memoSet(startIndex, PROD_LOCAL_VAR_DECL, MEMO_FAIL);
+            i = close + 1;
           }
         } else {
           return this.memoSet(startIndex, PROD_LOCAL_VAR_DECL, MEMO_FAIL);
@@ -1956,23 +1966,30 @@ class JavaParser {
 
   private scanMemberDeclStart(startIndex: number): boolean {
     let i = startIndex;
-    while (this.tokens[i]!.kind === TokenKind.At && this.tokens[i + 1]!.kind === TokenKind.Identifier) {
-      i += 2;
-      if (this.tokens[i]!.kind === TokenKind.LParen) {
-        i = this.findClosingParen(i) + 1;
-        if (i === 0) return false;
-      }
-    }
     let isAbstract = false;
-    while (
-      this.tokens[i]!.kind === TokenKind.FinalKeyword ||
-      this.tokens[i]!.kind === TokenKind.AbstractKeyword ||
-      this.tokens[i]!.kind === TokenKind.DefaultKeyword ||
-      (this.tokens[i]!.kind === TokenKind.SynchronizedKeyword &&
-        this.tokens[i + 1]!.kind !== TokenKind.LParen)
-    ) {
-      if (this.tokens[i]!.kind === TokenKind.AbstractKeyword) isAbstract = true;
-      i++;
+    // The limit keeps the lookahead linear for thousands of modifiers in a row
+    for (let skipped = 0; ; skipped++) {
+      const k = this.tokens[i]!.kind;
+      const next = this.tokens[i + 1]?.kind;
+      if (k === TokenKind.At && next === TokenKind.Identifier) {
+        i += 2;
+        if (this.tokens[i]!.kind === TokenKind.LParen) {
+          const close = this.findBracketEnd(i + 1, TokenKind.RParen);
+          if (close === MEMO_FAIL) return false;
+          i = close + 1;
+        }
+      } else if (
+        k === TokenKind.FinalKeyword ||
+        k === TokenKind.AbstractKeyword ||
+        k === TokenKind.DefaultKeyword ||
+        (k === TokenKind.SynchronizedKeyword && next !== TokenKind.LParen)
+      ) {
+        if (k === TokenKind.AbstractKeyword) isAbstract = true;
+        i++;
+      } else {
+        break;
+      }
+      if (skipped === MAX_NESTING) return false;
     }
     if (isMemberOnlyModifier(this.tokens[i]!.kind)) return true;
     // Local records are allowed (JLS 14.3)
@@ -2011,7 +2028,7 @@ class JavaParser {
     ) {
       return false;
     }
-    const close = this.findClosingParen(nameIndex + 1);
+    const close = this.findBracketEnd(nameIndex + 2, TokenKind.RParen);
     if (close === MEMO_FAIL) return false;
     const next = this.tokens[close + 1]!.kind;
     return (
@@ -2029,19 +2046,27 @@ class JavaParser {
     return typeEnd !== MEMO_FAIL && this.tokens[typeEnd]!.kind === TokenKind.Ellipsis;
   }
 
-  /** Index of the `)` that closes the `(` at `openIndex` within the same statement. */
-  private findClosingParen(openIndex: number): number {
+  /** Index of the `closer` that ends the bracket around the token at `index`. */
+  private findBracketEnd(index: number, closer: TokenKind): number {
     let depth = 0;
-    for (let i = openIndex; i < this.eofIndex; i++) {
-      const k = this.tokens[i]!.kind;
-      if (k === TokenKind.LParen) {
-        depth++;
-        if (depth > MAX_NESTING) break;
-      } else if (k === TokenKind.RParen) {
-        depth--;
-        if (depth === 0) return i;
-      } else if (k === TokenKind.LBrace || k === TokenKind.RBrace || k === TokenKind.Semicolon) {
-        break;
+    for (let i = index; i < this.eofIndex && depth <= MAX_NESTING; i++) {
+      switch (this.tokens[i]!.kind) {
+        case TokenKind.LParen:
+        case TokenKind.LBracket:
+        case TokenKind.LBrace:
+          depth++;
+          break;
+        case TokenKind.RParen:
+        case TokenKind.RBracket:
+        case TokenKind.RBrace:
+          if (depth === 0) return this.tokens[i]!.kind === closer ? i : MEMO_FAIL;
+          depth--;
+          break;
+        case TokenKind.Semicolon:
+          if (depth === 0) return MEMO_FAIL;
+          break;
+        default:
+          break;
       }
     }
     return MEMO_FAIL;
@@ -2937,7 +2962,7 @@ class JavaParser {
         const lb = this.bump();
         let indexExpr = this.parseTernaryExpression();
         // `a[i = 1]` is legal, but `a[0 = 1;` lacks the `]` in front of `=`
-        if (isAssignmentOperator(this.peekKind()) && this.isBracketClosedAhead()) {
+        if (isAssignmentOperator(this.peekKind()) && this.findBracketEnd(this.cursor, TokenKind.RBracket) !== MEMO_FAIL) {
           const op = this.bump();
           const right = this.parseAssignmentExpression();
           indexExpr = createGreenNode(SyntaxKind.AssignmentExpr, [indexExpr, op, right]);
@@ -2974,33 +2999,6 @@ class JavaParser {
     }
 
     return expr;
-  }
-
-  /** Whether the `[` around the current token is closed by a matching `]`. */
-  private isBracketClosedAhead(): boolean {
-    let depth = 0;
-    for (let i = this.cursor; i < this.eofIndex; i++) {
-      switch (this.tokens[i]!.kind) {
-        case TokenKind.LParen:
-        case TokenKind.LBracket:
-        case TokenKind.LBrace:
-          depth++;
-          if (depth > MAX_NESTING) return false;
-          break;
-        case TokenKind.RParen:
-        case TokenKind.RBracket:
-        case TokenKind.RBrace:
-          if (depth === 0) return this.tokens[i]!.kind === TokenKind.RBracket;
-          depth--;
-          break;
-        case TokenKind.Semicolon:
-          if (depth === 0) return false;
-          break;
-        default:
-          break;
-      }
-    }
-    return false;
   }
 
   private parsePrimaryExpression(): GreenNode {
