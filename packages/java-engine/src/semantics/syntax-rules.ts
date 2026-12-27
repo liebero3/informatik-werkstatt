@@ -141,7 +141,7 @@ function checkImport(node: SyntaxNode, report: Report): void {
   const path = isAll ? names.slice(0, -1) : names;
   const isStatic = tokenOf(node, TokenKind.StaticKeyword) !== undefined;
   // Classes start with a capital letter, packages do not.
-  const classIndex = path.findIndex((name) => /^[A-Z]/.test(name));
+  const classIndex = path.findIndex((name) => /^\p{Lu}/u.test(name));
   if (classIndex === 0) {
     report(node, "JLS §7.5", `Die Klasse '${path[0]}' lässt sich nicht importieren.`, "Sie gehört zu keinem Paket. Klassen aus demselben Projekt kannst du ohne 'import' verwenden.");
   } else if (names.length === 1) {

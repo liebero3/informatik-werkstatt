@@ -61,6 +61,24 @@ describe("Java multi-file bar actions & touch-safe separation (#129)", () => {
     expect(state.canDelete).toBe(false);
   });
 
+  it("blocks deleting the last file that is not locked", () => {
+    const resolve = (projectFiles: readonly JavaFileBarItem[]) =>
+      resolveJavaFileBarActions({
+        projectFiles,
+        activeFilePath: "Queue.java",
+        readOnly: false,
+        examMode: false,
+        hasCreateHandler: true,
+        hasRenameHandler: true,
+        hasDeleteHandler: true,
+      }).canDelete;
+    const own = { id: 1, path: "Queue.java" };
+    const given = { id: 2, path: "QueueTest.java", isLocked: true };
+
+    expect(resolve([own, given])).toBe(false);
+    expect(resolve([own, given, { id: 3, path: "Knoten.java" }])).toBe(true);
+  });
+
   it("disables all mutating file actions in readOnly or examMode while preserving navigation", () => {
     for (const flags of [
       { readOnly: true, examMode: false },

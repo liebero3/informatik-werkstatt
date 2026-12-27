@@ -13,6 +13,7 @@ import {
   StepBackIcon,
   StepForwardIcon,
 } from "@oide/ui";
+import { getAssignmentOptionLabel } from "./assignment-editor-helpers.js";
 import {
   DIDACTIC_CHIPS,
   buildSubmissionsUrl,
@@ -261,7 +262,7 @@ export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
             <option value="">Alle Aufgaben</option>
             {assignments.map((a) => (
               <option key={a.id} value={a.id}>
-                {a.title} ({a.moduleKind})
+                {getAssignmentOptionLabel(a)} ({a.moduleKind})
               </option>
             ))}
           </select>

@@ -49,7 +49,10 @@ export interface JUnitRunReport {
  */
 export interface RunJUnitOptions
   extends Omit<CompileAndRunOptions, "debug" | "interactiveInput" | "deltaRingCapacity" | "timeLimitMs">,
-    Omit<StdlibInclusionOptions, "includeAssertions"> {}
+    Omit<StdlibInclusionOptions, "includeAssertions"> {
+  /** Runs only test classes declared in these files; all files are compiled together. */
+  readonly testFileUris?: ReadonlySet<string>;
+}
 
 function normalizeInputs(files: string | readonly SourceFileInput[]): readonly SourceFileInput[] {
   return typeof files === "string" ? [{ uri: "ws:///Tests.java", source: files }] : files;
@@ -97,6 +100,7 @@ export function runJUnitTests(
   const discovered: DiscoveredTest[] = [];
   for (const cls of model.classes.values()) {
     if (cls.uri.startsWith("stdlib:///") || cls.isInterface) continue;
+    if (options.testFileUris?.has(cls.uri) === false) continue;
     const beforeEach = cls.methods
       .filter((m) => m.annotations.includes("BeforeEach") && m.params.length === 0)
       .map((m) => ({ name: m.name, isStatic: m.isStatic }));

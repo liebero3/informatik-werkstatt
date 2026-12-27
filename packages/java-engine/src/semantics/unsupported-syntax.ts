@@ -57,7 +57,13 @@ const ANNOTATIONS: ReadonlyMap<string, readonly SyntaxKind[]> = new Map([
 
 /** Only the usual forms: `@Override`, `@SuppressWarnings("unused")` and `@SuppressWarnings({"a", "b"})`. */
 function checkAnnotation(annotation: SyntaxNode): Finding | null {
-  const nameOf = (node: SyntaxNode): string => node.children().find((c) => c.kind === SyntaxKind.QualifiedName)?.text().replace(/\s/g, "") ?? "";
+  const nameOf = (node: SyntaxNode): string => {
+    const path = node.children().find((c) => c.kind === SyntaxKind.QualifiedName)?.tokens().map((t) => t.text) ?? [];
+    const name = path.at(-1) ?? "";
+    // The package may stand in front: `@org.junit.jupiter.api.Test`.
+    const packageName = /^(?:Test|BeforeEach|AfterEach)$/.test(name) ? "org.junit.jupiter.api" : "java.lang";
+    return path.slice(0, -2).join("") === packageName && ANNOTATIONS.has(name) ? name : path.join("");
+  };
   const name = nameOf(annotation);
   const places = ANNOTATIONS.get(name);
   // The parser reports an `@` without a name.
