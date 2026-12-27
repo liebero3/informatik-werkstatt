@@ -87,6 +87,9 @@ const STRING_PREFIX_RE = /(?<![\p{L}\p{N}_])[bfr]{1,2}$/u;
 /** Bold punctuation such as `**;**` or `**(**`; its brackets are not part of a pair. */
 const BOLD_SYMBOLS_RE = /\*\*([^\p{L}\p{N}\s*`"'„“”]+)\*\*(?![\p{L}\p{N}*/])/uy;
 
+/** A quotation mark on its own, as in `**"**`. It does not start a string. */
+const EMPHASIZED_QUOTE_RE = /(\*\*?)(["'„“”])\1(?![\p{L}\p{N}*"'“”])/uy;
+
 /** One to three asterisks that may start or end bold (2) and italic (1) text. */
 interface EmphasisMarker {
   readonly type: "marker";
@@ -166,7 +169,7 @@ function matchString(input: string, index: number): string | null {
 function isSymbolPart(input: string, start: number, end: number): boolean {
   const before = input[start - 1] ?? "";
   const after = input[end] ?? "";
-  if ((before === after && /[^\p{L}\p{N}_\s`]/u.test(before)) || before + after === "<>") {
+  if ((before === after && /[^\p{L}\p{N}_\s`()[\]{}]/u.test(before)) || before + after === "<>") {
     return true;
   }
   if (end - start === 1 && before === "." && /[,:;]/.test(after)) {
@@ -237,6 +240,14 @@ function tokenizeInline(input: string): InlineToken[] {
         i += symbols.length + 4;
         continue;
       }
+      EMPHASIZED_QUOTE_RE.lastIndex = i;
+      const quoted = /[^\s(]/.test(input[i - 1] ?? "") ? null : EMPHASIZED_QUOTE_RE.exec(input);
+      if (quoted !== null) {
+        const [source, marker, value = ""] = quoted;
+        add({ type: marker === "**" ? "bold" : "italic", children: [{ type: "text", value }] });
+        i += source.length;
+        continue;
+      }
       const start = i;
       while (input[i] === "*") {
         i += 1;
@@ -258,7 +269,8 @@ function tokenizeInline(input: string): InlineToken[] {
         const safeHref =
           closeParen === -1 ? null : sanitizeLinkUrl(input.slice(closeBracket + 2, closeParen));
         // `liste[i](x)` is code, not a link with a bad address.
-        const isIndex = OPERAND_END_RE.test(input[i - 1] ?? "");
+        const isIndex =
+          OPERAND_END_RE.test(input[i - 1] ?? "") || frames.at(-1)!.tokens.at(-1)?.type === "code";
         if (closeParen !== -1 && (safeHref !== null || !isIndex)) {
           const label = input.slice(i + 1, closeBracket);
           if (safeHref !== null) {
@@ -290,7 +302,7 @@ function tokenizeInline(input: string): InlineToken[] {
     // The first bracket of `**a) Text**)` ends nothing.
     const isEnumerator =
       ch === ")" &&
-      /\s[^()]*\)/y.test(input.slice(i)) &&
+      /^\s(?:`[^`]*`|\([^()]*\)|[^()`])*\)/.test(input.slice(i, i + 300)) &&
       /(?:^|[\s(])\*{1,3}(?:[a-zA-Z]|\d{1,2})$/.test(input.slice(Math.max(0, i - 7), i - 1));
     if (isEnumerator || !/[)\]}]/.test(ch) || !closeFrame(ch)) {
       add({ type: "text", value: ch });
@@ -854,7 +866,7 @@ function parseBlocks(lines: readonly string[], context: BlockContext): MarkdownB
         }
         const markerLine = lines[markerIndex] ?? "";
         const match = (ordered ? ORDERED_ITEM_RE : UNORDERED_ITEM_RE).exec(markerLine);
-        if (match === null) {
+        if (match === null || RULE_RE.test(markerLine)) {
           break;
         }
         if (ordered) {

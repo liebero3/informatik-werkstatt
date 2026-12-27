@@ -164,6 +164,12 @@ describe("task-steps extraction (#119)", () => {
     }
   });
 
+  it("skips horizontal rules between bullet points", () => {
+    for (const rule of ["- - -", "* * *", "- - - -"]) {
+      expect(extractTaskSteps(`- Punkt 1\n\n${rule}\n\n- Punkt 2`).map((s) => s.text)).toEqual(["Punkt 1", "Punkt 2"]);
+    }
+  });
+
   it("separates a small heading from the text directly below it", () => {
     const steps = extractTaskSteps("#### Teil A\nLies die Zahlen\nein.\n##### Teil B\na) erster");
     expect(steps.map((s) => [s.kind, s.text, s.lineNumber])).toEqual([

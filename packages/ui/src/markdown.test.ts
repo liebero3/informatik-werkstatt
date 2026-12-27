@@ -272,6 +272,15 @@ describe("Markdown lists", () => {
         "list", "rule", "list", "paragraph", "rule", "paragraph",
       ]);
     }
+    for (const rule of ["- - -", "* * *", "---"]) {
+      const types = ["list", "rule", "list"];
+      expect(parse("- a", "", rule, "", "- b").map((b) => b.type)).toEqual(types);
+      expect(parse("- a", rule, "- b").map((b) => b.type)).toEqual(types);
+      expect(parse("> - a", `> ${rule}`, "> - b")).toMatchObject([{ children: types.map((type) => ({ type })) }]);
+      expect(parse("1. Eins", "   - a", `   ${rule}`, "   - b", "2. Zwei")).toMatchObject([
+        { items: [[text("Eins"), ...types.map((type) => ({ type }))], [text("Zwei")]] },
+      ]);
+    }
     expect(parse("- -5", "** fett").map((b) => b.type)).toEqual(["list", "paragraph"]);
   });
 
@@ -565,6 +574,23 @@ describe("Markdown emphasis", () => {
     expect(inlineMarkdownToText("*f'(x)*, '*' und **f'(x)** + '-'*20")).toBe("f'(x), '*' und f'(x) + '-'*20");
   });
 
+  it("formats a single quotation mark without starting a string", () => {
+    for (const [first, second] of [['"', '"'], ["'", "'"], ["„", "“"], ["“", "”"]]) {
+      for (const marker of ["*", "**"]) {
+        const [a, b] = [first, second].map((quote) => `${marker}${quote}${marker}`);
+        expect(inlineMarkdownToText(`Das Zeichen ${a} öffnet und (${b}) schließt, z. B. "Hallo" oder 'x'.`)).toBe(
+          `Das Zeichen ${first} öffnet und (${second}) schließt, z. B. "Hallo" oder 'x'.`,
+        );
+      }
+    }
+    expect(inlineMarkdownToText('s = "**"+"**" und t = "*" *"*"')).toBe('s = "**"+"**" und t = "*" *"*"');
+  });
+
+  it("keeps an index and call that follow a code span", () => {
+    expect(inlineMarkdownToText('`liste`[i](x) und "a" + `b`[0](x)')).toBe('liste[i](x) und "a" + b[0](x)');
+    expect(inlineMarkdownToText("`liste` [Hilfe](javascript:x)")).toBe("liste Hilfe");
+  });
+
   it("tells strings from genitives, units and escaped quotes", () => {
     expect(inlineMarkdownToText("**F's Liste** und **B's Liste**")).toBe("F's Liste und B's Liste");
     expect(inlineMarkdownToText("Nutze f' ' und **a 'b'**")).toBe("Nutze f' ' und a 'b'");
@@ -578,6 +604,9 @@ describe("Markdown emphasis", () => {
     );
     expect(inlineMarkdownToText("(**a) Quadrat**) und (**b) Kreis**), f(**a) und g(**b)")).toBe(
       "(a) Quadrat) und (b) Kreis), f(**a) und g(**b)",
+    );
+    expect(inlineMarkdownToText("(z. B. **a) `draw_petal(95)`**), (siehe **a) eins (Test)**), (**1) `f(x)`** und **2) `g(y)`**)")).toBe(
+      "(z. B. a) draw_petal(95)), (siehe a) eins (Test)), (1) f(x) und 2) g(y))",
     );
     for (const [open, close] of [['"', '"'], ["'", "'"], ["[", "]"], ["{", "}"], ["(", ")"], ["„", "“"]]) {
       expect(inlineMarkdownToText(`${open}**(**${close}, ${open}**;**${close}, ${open}**; und ,**${close}`)).toBe(
