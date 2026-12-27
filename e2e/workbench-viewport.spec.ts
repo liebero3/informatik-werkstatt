@@ -118,5 +118,27 @@ test.describe("Workbench stays inside the viewport", () => {
       await expect(page.locator(SYMBOL_BAR)).toHaveCount(0);
       expect(await verticalEdges(page, ".oide-shell")).toEqual({ top: 0, bottom: height });
     });
+
+    for (const moduleKind of ["java", "python", "sql", "web"]) {
+      test(`${moduleKind}: landscape phone keeps the active line above the symbol bar`, async ({
+        page,
+      }) => {
+        await installVirtualKeyboardMock(page);
+        await page.setViewportSize({ width: 812, height: 375 });
+        await page.goto(`/app/werkstatt/${moduleKind}`, { waitUntil: "domcontentloaded" });
+        await page.locator(".cm-content").first().click();
+        await page.keyboard.press("ControlOrMeta+End");
+
+        // Nothing is typed before each check: opening the keyboard and the bar itself must suffice.
+        for (const scale of [1, FOCUS_ZOOM]) {
+          await setVirtualKeyboardInset(page, 0);
+          await setVirtualKeyboardInset(page, 195, { scale });
+          await expectActiveLineAboveSymbolBar(page);
+          await page.locator(SYMBOL_BAR).getByRole("button").first().click();
+          await waitForLayoutSettle(page);
+          await expectActiveLineAboveSymbolBar(page);
+        }
+      });
+    }
   });
 });

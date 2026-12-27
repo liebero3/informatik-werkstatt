@@ -51,6 +51,30 @@ describe("measureVisualViewport", () => {
     },
   );
 
+  it("does not mistake a browser toolbar for a keyboard", () => {
+    expect(
+      measureVisualViewport(844, { height: 730, offsetTop: 0, scale: 1 }),
+    ).toMatchObject({ viewportHeight: 730, isKeyboardOpen: false });
+  });
+
+  it("never makes the workbench higher than the window through rounding while zoomed", () => {
+    expect(
+      measureVisualViewport(844, { height: 470, offsetTop: 0, scale: 1.8 }),
+    ).toMatchObject({ viewportHeight: 844, isKeyboardOpen: false });
+  });
+
+  it("fills the larger visible area while the browser hides its toolbars", () => {
+    expect(
+      measureVisualViewport(664, { height: 745, offsetTop: 0, scale: 1 }),
+    ).toMatchObject({ viewportHeight: 745, isKeyboardOpen: false });
+  });
+
+  it("ignores the negative offset of an iOS overscroll", () => {
+    expect(
+      measureVisualViewport(844, { height: 508, offsetTop: -40, scale: 1 }),
+    ).toMatchObject({ viewportHeight: 508, viewportOffsetTop: 0, isKeyboardOpen: true });
+  });
+
   it("falls back to the layout height without visualViewport support", () => {
     expect(measureVisualViewport(768, null)).toMatchObject({
       viewportHeight: 768,

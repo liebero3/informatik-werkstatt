@@ -691,10 +691,18 @@
     display: none;
   }
 
-  .oide-shell[data-keyboard-open="true"] .oide-cm6-host .cm-scroller {
-    /* Room for .oide-symbol-bar, also when the browser scrolls the active line into view. */
+  /* Room for .oide-symbol-bar, also when the browser scrolls the active line into view. */
+  .oide-shell[data-keyboard-open="true"] {
     --oide-symbolbar-room: calc(52px + var(--oide-kb-overlap, 0px));
+  }
+
+  .oide-shell[data-keyboard-open="true"] .oide-cm6-host .cm-scroller {
     padding-bottom: var(--oide-symbolbar-room);
+    scroll-padding-bottom: var(--oide-symbolbar-room);
+  }
+
+  /* On landscape phones the whole pane scrolls, not only the editor. */
+  .oide-shell[data-keyboard-open="true"] .oide-workspace-pane {
     scroll-padding-bottom: var(--oide-symbolbar-room);
   }
 

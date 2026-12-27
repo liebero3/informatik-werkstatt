@@ -770,6 +770,7 @@ export function CodeEditorCm6({
         view.dispatch({
           changes: { from: sel.from, to: sel.to, insert: clean },
           selection: { anchor: sel.from + clean.length },
+          scrollIntoView: true,
           userEvent: "input",
         });
         view.focus();
