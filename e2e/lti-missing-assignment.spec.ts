@@ -162,6 +162,51 @@ test.describe("#182 LTI launch of an assignment that does not exist yet", () => 
     expect(pageErrors).toEqual([]);
   });
 
+  test("a missing exam: the notice follows the loading view, and trying again opens the exam view", async ({
+    page,
+    browser,
+  }) => {
+    const platform = registerPlatform();
+    const slug = `klausur/${randomUUID()}`;
+    const link = { resource_link_title: "Klausur 1", custom_assignment_slug: slug };
+    const held = Promise.withResolvers<void>();
+    await page.route("**/api/v2/courses/*/assignments", async (route) => {
+      await held.promise;
+      await route.fallback();
+    });
+    await launch(page, platform, "Lea Lernend", "Learner", link);
+    const loadingView = page.getByRole("status", { name: "Aufgabe wird geladen…" });
+    await expect(loadingView).toBeVisible();
+    held.resolve();
+    const notice = page.getByRole("region", { name: "Diese Aufgabe steht noch nicht bereit" });
+    await expect(notice).toBeVisible();
+    await expect(loadingView).toHaveCount(0);
+
+    // Looking again must not throw away what the teacher has typed into the form.
+    const teacherContext = await browser.newContext();
+    const teacherPage = await teacherContext.newPage();
+    await launch(teacherPage, platform, "Tom Lehrend", "Instructor", link);
+    const form = teacherPage.getByRole("form", { name: "Aufgabe anlegen" });
+    await form.getByLabel("Titel").fill("Klausur Listen");
+    await form.getByLabel("Werkstatt").selectOption("java");
+    const panel = teacherPage.getByRole("region", { name: "Diese Aufgabe gibt es noch nicht" });
+    await panel.getByRole("button", { name: "Erneut versuchen" }).click();
+    await expect(panel.getByRole("status")).toContainText("geprüft um");
+    await expect(form.getByLabel("Titel")).toHaveValue("Klausur Listen");
+    await form.getByRole("button", { name: "Aufgabe anlegen" }).click();
+    await expect(teacherPage.locator(".cm-editor .cm-content").first()).toBeVisible();
+    await teacherContext.close();
+    const db = new DatabaseSync(DB_PATH, { timeout: 5_000 });
+    db.prepare("UPDATE assignments SET preset = 'exam' WHERE slug = ?").run(slug);
+    db.close();
+
+    await notice.getByRole("button", { name: "Erneut versuchen" }).click();
+    await expect(page.getByRole("status", { name: "Prüfungsmodus" })).toContainText(
+      "Klausuraufgabe",
+    );
+    await expect(page.getByRole("tab", { name: /Üben/ })).toHaveCount(0);
+  });
+
   test("a teacher whose colleague was faster gets into the existing assignment", async ({
     page,
     context,
@@ -385,9 +430,9 @@ test.describe("#182 LTI launch of an assignment that does not exist yet", () => 
       await page.keyboard.press("Control+Home");
       await page.keyboard.type(`${marker}\n`, { delay: 0 });
       await page.goBack();
-      await expect(page).toHaveURL(/q1-java%2Ffehlt$/);
 
       if (saveWorks) {
+        await expect(page).toHaveURL(/q1-java%2Ffehlt$/);
         await expect(panel).toBeVisible();
         await expect(editor).toHaveCount(0);
         await page.goForward();
@@ -395,6 +440,8 @@ test.describe("#182 LTI launch of an assignment that does not exist yet", () => 
       } else {
         await expect(page.getByText("Deine letzten Änderungen sind noch nicht")).toBeVisible();
         await expect(editor).toContainText(marker);
+        // The address stays that of the task on the screen.
+        await expect(page).toHaveURL(/q1-java%2Fvorhanden$/);
       }
     });
   }

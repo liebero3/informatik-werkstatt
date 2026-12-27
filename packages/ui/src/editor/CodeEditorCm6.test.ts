@@ -20,6 +20,7 @@ import {
   readOnlyCompartment,
   setTabEscapeArmed,
   smartQuotesFilter,
+  createTabEscapeKeymap,
   tabEscapeArmedField,
   tabSizeCompartment,
   wordWrapCompartment,
@@ -254,9 +255,26 @@ describe("CodeEditorCm6 editing ergonomics & compartments (Issues #45, #46)", ()
     state = state.update({ effects: setTabEscapeArmed.of(true) }).state;
     expect(state.field(tabEscapeArmedField)).toBe(true);
 
+    // Background updates (diagnostics, settings) say nothing about the keyboard user
+    state = state.update({ effects: setActiveDebugLine.of(null) }).state;
+    expect(state.field(tabEscapeArmedField)).toBe(true);
+
     // Selection change disarms tab-escape
     state = state.update({ selection: { anchor: 2 } }).state;
     expect(state.field(tabEscapeArmedField)).toBe(false);
+  });
+
+  it("marks the content element while Tab leaves the editor (read by the iPad app)", () => {
+    const marked = (state: EditorState) =>
+      state
+        .facet(EditorView.contentAttributes)
+        .some((attrs) => typeof attrs !== "function" && "data-tab-leaves-editor" in attrs);
+    let state = EditorState.create({ doc: "hello", extensions: [createTabEscapeKeymap()] });
+    expect(marked(state)).toBe(false);
+    state = state.update({ effects: setTabEscapeArmed.of(true) }).state;
+    expect(marked(state)).toBe(true);
+    state = state.update({ changes: { from: 0, insert: "a" } }).state;
+    expect(marked(state)).toBe(false);
   });
 
   it("reconfigures language, readOnly, fontSize, wordWrap, and tabSize via Compartments", () => {

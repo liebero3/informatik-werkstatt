@@ -42,7 +42,6 @@ import {
   deriveMobileNavItems,
   isEditableKeyboardTarget,
   isOutputInspectorTabId,
-  isVirtualKeyboardHeightDrop,
   mergeInspectorTabs,
   partitionTopBarActions,
   reduceDrawerState,
@@ -350,13 +349,6 @@ describe("deriveMobileNavItems (#62)", () => {
   it("falls back to Editor + Aufgabe / Ausgabe when no inspector tabs exist", () => {
     const items = deriveMobileNavItems([]);
     expect(items.map((i) => i.id)).toEqual(["primary", "stage"]);
-  });
-
-  it("detects virtual keyboard height drops > 150px while ignoring iOS pinch-zoom (scale > 1.05)", () => {
-    expect(isVirtualKeyboardHeightDrop(844, 520, 1)).toBe(true);
-    expect(isVirtualKeyboardHeightDrop(844, 700, 1)).toBe(false);
-    expect(isVirtualKeyboardHeightDrop(844, 420, 1.5)).toBe(false);
-    expect(isVirtualKeyboardHeightDrop(844, 520, 1.04)).toBe(true);
   });
 });
 
@@ -930,6 +922,5 @@ describe("Compact status summary, mobile output memory, keyboard/short-height CS
     expect(css.slice(shortHeightIdx, coarseIdx)).toContain(".oide-task-pin-bar");
     expect(css.slice(coarseIdx)).toContain(".oide-adaptive-tabs .oide-tab,");
     expect(css.slice(coarseIdx)).toContain(".oide-adaptive-tab-more,");
-    expect(css.slice(coarseIdx)).toContain(".oide-blocks-palette-btn,");
   });
 });

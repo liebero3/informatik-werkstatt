@@ -224,6 +224,106 @@ test.describe("Teacher edits course assignments (#181)", () => {
     await expect(page.getByRole("button", { name: "Vom Admin bearbeiten" })).toBeVisible();
   });
 
+  test("takes the focus together with the form, never later while somebody types", async ({ page }) => {
+    await page.addInitScript(() => {
+      new MutationObserver((_records, observer) => {
+        const editor = document.querySelector('section[aria-label="Aufgabe bearbeiten"]');
+        if (editor?.querySelector("form") == null) {
+          return;
+        }
+        observer.disconnect();
+        const focused = document.activeElement;
+        document.documentElement.dataset["focusAtOpen"] =
+          focused !== null && editor.contains(focused) ? focused.tagName : "outside";
+      }).observe(document, { childList: true, subtree: true });
+    });
+    await createCourseWithAssignment(page, "Fokus");
+    await expect(page.locator("html")).toHaveAttribute("data-focus-at-open", /^H\d$/);
+
+    const title = page.getByRole("region", { name: "Aufgabe bearbeiten" }).getByLabel("Titel");
+    await title.focus();
+    await waitForLayoutSettle(page);
+    await expect(title).toBeFocused();
+    await page.keyboard.press("End");
+    await page.keyboard.type(" bleibt");
+    await waitForLayoutSettle(page);
+    await expect(title).toBeFocused();
+    await page.getByRole("button", { name: "Speichern" }).click();
+    await expect(page.getByRole("button", { name: "Fokus bleibt bearbeiten" })).toBeVisible();
+  });
+
+  test("shows no form while the latest state loads, and keeps the input if that fails", async ({
+    page,
+  }) => {
+    await createCourseWithAssignment(page, "Neu laden");
+    const editor = page.getByRole("region", { name: "Aufgabe bearbeiten" });
+    await editor.getByLabel("Auftrag").fill("Getippt");
+
+    const detailUrl = /\/api\/v2\/assignments\/\d+$/;
+    let requests = 0;
+    let reply = Promise.withResolvers<"unavailable" | "deleted" | "renamed" | "answer">();
+    await page.route(detailUrl, async (route) => {
+      if (route.request().method() === "PATCH") {
+        return route.fulfill({
+          status: 409,
+          json: { code: "assignment_changed", message: "Diese Aufgabe wurde inzwischen geändert." },
+        });
+      }
+      requests += 1;
+      switch (await reply.promise) {
+        case "unavailable":
+          return route.fulfill({ status: 503, json: {} });
+        case "deleted":
+          return route.fulfill({ status: 404, json: {} });
+        case "renamed": {
+          const response = await route.fetch();
+          return route.fulfill({
+            response,
+            json: { ...((await response.json()) as object), title: "Vom Kollegen" },
+          });
+        }
+        case "answer":
+          return route.continue();
+      }
+    });
+    reply.resolve("renamed");
+    await editor.getByRole("button", { name: "Speichern" }).click();
+    const reload = editor.getByRole("button", { name: "Eingaben verwerfen und aktuellen Stand laden" });
+    await expect(reload).toBeVisible();
+    const theirTitle = editor.getByLabel("Titel – aktueller Stand");
+    await expect(theirTitle).toHaveValue("Vom Kollegen");
+    expect(requests).toBe(1);
+
+    reply = Promise.withResolvers();
+    await reload.dblclick();
+    await expect(editor.getByText("Aufgabe wird geladen…")).toBeVisible();
+    await expect(editor.getByLabel("Auftrag")).toHaveCount(0);
+    reply.resolve("unavailable");
+    await expect(editor.getByRole("alert")).toContainText("konnte nicht geladen werden");
+    await expect(editor.getByLabel("Auftrag")).toHaveValue("Getippt");
+    await expect(theirTitle).toHaveValue("Vom Kollegen");
+
+    reply = Promise.withResolvers();
+    reply.resolve("answer");
+    await reload.click();
+    await expect(editor.getByLabel("Auftrag")).toHaveValue("");
+    await expect(editor.getByRole("heading", { name: "Aufgabe bearbeiten" })).toBeFocused();
+    expect(requests).toBe(3);
+
+    // Once the assignment is gone, there is no latest state to compare with any more.
+    reply = Promise.withResolvers();
+    reply.resolve("renamed");
+    await editor.getByLabel("Auftrag").fill("Noch einmal");
+    await editor.getByRole("button", { name: "Speichern" }).click();
+    await expect(theirTitle).toBeVisible();
+    reply = Promise.withResolvers();
+    reply.resolve("deleted");
+    await reload.click();
+    await expect(editor.getByRole("alert")).toContainText("gibt es nicht mehr");
+    await expect(theirTitle).toHaveCount(0);
+    await expect(editor.getByLabel("Auftrag")).toHaveValue("Noch einmal");
+  });
+
   test("asks before unsaved input gets lost", async ({ page }) => {
     await signInToCockpit(page);
     const otherCourse = await createCourse(page, "Andere");
@@ -236,7 +336,6 @@ test.describe("Teacher edits course assignments (#181)", () => {
     await editor.getByLabel("Auftrag").fill("Lange getippt");
 
     // Closing or reloading the page.
-    await waitForLayoutSettle(page);
     expect(await answerDialog(page, false, () => page.close({ runBeforeUnload: true }))).toBe(
       "beforeunload",
     );

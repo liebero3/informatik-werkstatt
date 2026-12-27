@@ -7,6 +7,7 @@
  */
 
 import type { CommandBatchPacket } from "@oide/contracts/stage-protocol";
+import { findInnermostSourceFrame } from "@oide/java-engine/bytecode";
 import type {
   StageGridPort,
   StagePixelPort,
@@ -18,6 +19,7 @@ import {
   detectJavaCompilationMode,
   runJUnitTests,
 } from "@oide/java-engine/stdlib";
+import { VmTrapKind } from "@oide/java-engine/vm";
 import {
   directionNameToCode,
   GridWorldEngine,
@@ -30,6 +32,7 @@ import {
 import {
   collectStagePacketTransferables,
   isDedicatedWorkerGlobalScope,
+  resolveJavaRunLimits,
   WORKER_PROTOCOL_VERSION,
   type DedicatedWorkerScopeLike,
   type JavaExecRequest,
@@ -37,6 +40,30 @@ import {
   type JavaExecRunPayload,
   type WorkerSourceFile,
 } from "./protocol.js";
+
+/** Most memory for everything a program draws or labels, as kept by the stages and as sent on. */
+const MAX_STAGE_BYTES = 512 * 1024 * 1024;
+const TOO_MUCH_ON_STAGE_MESSAGE =
+  "Das Programm hat zu viele Bilder, Diagramme oder Beschriftungen erzeugt. Vielleicht enthält es eine Endlosschleife.";
+/** Rough fixed cost of one canvas or plot. */
+const STAGE_OBJECT_BYTES = 8 * 1024;
+/** Rough cost of one packet or plot series besides its data. */
+const RECORD_BYTES = 512;
+const PLOT_POINT_BYTES = 32;
+
+function textBytes(...texts: readonly (string | undefined)[]): number {
+  return texts.reduce((sum, text) => sum + (text?.length ?? 0) * 2, 0);
+}
+
+function packetBytes(packet: CommandBatchPacket): number {
+  return (packet.rasters ?? []).reduce(
+    (sum, raster) => sum + raster.byteLength,
+    RECORD_BYTES +
+      packet.ops.byteLength +
+      packet.floats.byteLength +
+      textBytes(...packet.strings),
+  );
+}
 
 function buildJavaSourceInputs(
   source: string,
@@ -105,13 +132,38 @@ export function executeJavaRequest(req: JavaExecRequest): JavaExecResponse {
     }
 
     const stagePackets: CommandBatchPacket[] = [];
-    const turtleEngine = new TurtleEngine();
+    let stageBytes = 0;
+    const requireStageMemory = (bytes: number): void => {
+      if (stageBytes + bytes > MAX_STAGE_BYTES) throw new RangeError(TOO_MUCH_ON_STAGE_MESSAGE);
+    };
+    /** Call before a stage stores something; the number of commands is limited by the stages. */
+    const reserveStageMemory = (bytes: number): void => {
+      requireStageMemory(bytes);
+      stageBytes += bytes;
+    };
+    const addStagePacket = (packet: CommandBatchPacket): void => {
+      reserveStageMemory(packetBytes(packet));
+      stagePackets.push(packet);
+    };
+
+    const turtlePackets: CommandBatchPacket[] = [];
+    const turtleEngine = new (class extends TurtleEngine {
+      override write(text: string): this {
+        reserveStageMemory(textBytes(text));
+        return super.write(text);
+      }
+    })({
+      onBatch: (packet) => {
+        reserveStageMemory(packetBytes(packet));
+        turtlePackets.push(packet);
+      },
+    });
 
     let gridEngine: GridWorldEngine | null = null;
     const ensureGrid = (): GridWorldEngine => {
       if (gridEngine === null) {
         gridEngine = new GridWorldEngine(createDefaultJavaGridDoc(), {
-          onBatch: (pkt) => stagePackets.push(pkt),
+          onBatch: addStagePacket,
         });
       }
       return gridEngine;
@@ -134,18 +186,23 @@ export function executeJavaRequest(req: JavaExecRequest): JavaExecResponse {
       getY: () => ensureGrid().robot().y,
       getHeading: () => directionNameToCode(ensureGrid().robot().dir),
       setTile: (x, y, kind) => ensureGrid().setTile(x, y, kind as GridTileName),
-      setLabel: (x, y, label) => ensureGrid().setLabel(x, y, label),
+      setLabel: (x, y, label) => {
+        reserveStageMemory(textBytes(label));
+        ensureGrid().setLabel(x, y, label);
+      },
     };
 
     const pixelEngines: PixelCanvasEngine[] = [];
+    const flushPixels = (canvas: PixelCanvasEngine): void => {
+      const changed = canvas.getDirtyRect();
+      requireStageMemory(changed ? changed.w * changed.h * 4 : 0);
+      canvas.flush();
+    };
     const pixelPort: StagePixelPort = {
       create(width, height) {
+        reserveStageMemory(STAGE_OBJECT_BYTES + width * height * 4);
         const id = pixelEngines.length;
-        pixelEngines.push(
-          new PixelCanvasEngine(width, height, {
-            onBatch: (pkt) => stagePackets.push(pkt),
-          }),
-        );
+        pixelEngines.push(new PixelCanvasEngine(width, height, { onBatch: addStagePacket }));
         return id;
       },
       getWidth: (id) => pixelEngines[id]?.width ?? 0,
@@ -159,45 +216,45 @@ export function executeJavaRequest(req: JavaExecRequest): JavaExecResponse {
         pixelEngines[id]?.fillRect(x, y, w, h, r, g, b),
       drawLine: (id, x0, y0, x1, y1, r, g, b) =>
         pixelEngines[id]?.drawLine(x0, y0, x1, y1, r, g, b),
-      flush: (id) => pixelEngines[id]?.flush(),
+      flush: (id) => {
+        const canvas = pixelEngines[id];
+        if (canvas !== undefined) flushPixels(canvas);
+      },
     };
 
     const plotEngines: PlotEngine[] = [];
+    /** Memory each plot keeps; every `show()` copies all of it. */
+    const plotBytes: number[] = [];
+    const addSeries =
+      (kind: "line" | "scatter" | "bar"): StagePlotPort["addLine"] =>
+      (id, xs, ys, label, color) => {
+        const plot = plotEngines[id];
+        if (plot === undefined) return;
+        const bytes = RECORD_BYTES + xs.length * PLOT_POINT_BYTES + textBytes(label);
+        reserveStageMemory(bytes);
+        plotBytes[id]! += bytes;
+        plot[kind](xs, ys, { label, ...(color !== undefined ? { color } : {}) });
+      };
     const plotPort: StagePlotPort = {
       create(title, xLabel, yLabel) {
-        const id = plotEngines.length;
-        plotEngines.push(
-          new PlotEngine({
-            title,
-            xLabel,
-            yLabel,
-            onBatch: (pkt) => stagePackets.push(pkt),
-          }),
-        );
-        return id;
+        const bytes = STAGE_OBJECT_BYTES + textBytes(title, xLabel, yLabel);
+        reserveStageMemory(bytes);
+        plotBytes.push(bytes);
+        return plotEngines.push(new PlotEngine({ title, xLabel, yLabel, onBatch: addStagePacket })) - 1;
       },
-      addLine: (id, xs, ys, label, color) =>
-        plotEngines[id]?.line(xs, ys, {
-          label,
-          ...(color !== undefined ? { color } : {}),
-        }),
-      addScatter: (id, xs, ys, label, color) =>
-        plotEngines[id]?.scatter(xs, ys, {
-          label,
-          ...(color !== undefined ? { color } : {}),
-        }),
-      addBar: (id, xs, ys, label, color) =>
-        plotEngines[id]?.bar(xs, ys, {
-          label,
-          ...(color !== undefined ? { color } : {}),
-        }),
-      show: (id) => plotEngines[id]?.commit(),
+      addLine: addSeries("line"),
+      addScatter: addSeries("scatter"),
+      addBar: addSeries("bar"),
+      show: (id) => {
+        requireStageMemory(plotBytes[id] ?? 0);
+        plotEngines[id]?.commit();
+      },
     };
 
     const res = compileAndRunJavaWithStdlib(sourceInputs, {
       compilationMode,
       debug: false,
-      ...(req.stepBudget !== undefined ? { stepBudget: req.stepBudget } : {}),
+      ...resolveJavaRunLimits(req),
       ...(req.stdinLines !== undefined ? { stdinLines: req.stdinLines } : {}),
       ...(req.interactiveInput !== undefined ? { interactiveInput: req.interactiveInput } : {}),
       turtlePort: turtleEngine,
@@ -207,11 +264,13 @@ export function executeJavaRequest(req: JavaExecRequest): JavaExecResponse {
     });
 
     const usedGrid = gridEngine !== null;
-    if (gridEngine !== null) {
-      (gridEngine as GridWorldEngine).flush();
-    }
-    for (const px of pixelEngines) {
-      px.flush();
+    let stageIsFull = false;
+    try {
+      turtleEngine.flush();
+      (gridEngine as GridWorldEngine | null)?.flush();
+      for (const canvas of pixelEngines) flushPixels(canvas);
+    } catch {
+      stageIsFull = true;
     }
 
     const turtleDrew =
@@ -221,21 +280,36 @@ export function executeJavaRequest(req: JavaExecRequest): JavaExecResponse {
       turtleEngine.texts.length > 0;
 
     const allPackets: CommandBatchPacket[] = turtleDrew
-      ? [...turtleEngine.getPackets(), ...stagePackets]
+      ? [...turtlePackets, ...stagePackets]
       : stagePackets;
 
     const hasStageOutput =
       turtleDrew || usedGrid || pixelEngines.length > 0 || plotEngines.length > 0;
+
+    // Do not leave out images of a program that otherwise ended normally without saying so.
+    const { exitStatus, trap } =
+      stageIsFull && res.exitStatus === "ok"
+        ? {
+            exitStatus: "trap" as const,
+            trap: { kind: VmTrapKind.OutOfMemoryError, message: TOO_MUCH_ON_STAGE_MESSAGE, functionId: 0, pc: 0 },
+          }
+        : res;
+
+    const trapLocation =
+      res.trap !== undefined && res.vm !== undefined && res.artifact !== undefined
+        ? findInnermostSourceFrame(res.artifact.lineTable, res.vm.getCallStackSnapshot())?.location
+        : undefined;
 
     const payload: JavaExecRunPayload = {
       compiled: res.compiled,
       diagnostics: res.diagnostics,
       stdout: res.stdout,
       stderr: res.stderr,
-      exitStatus: res.exitStatus,
-      ...(res.exitStatus === "awaiting_input" ? { awaitingInput: true } : {}),
+      exitStatus,
+      ...(exitStatus === "awaiting_input" ? { awaitingInput: true } : {}),
       ...(res.inputPrompt !== undefined ? { inputPrompt: res.inputPrompt } : {}),
-      ...(res.trap !== undefined ? { trap: res.trap } : {}),
+      ...(trap !== undefined ? { trap } : {}),
+      ...(trapLocation !== undefined ? { trapLocation } : {}),
       stepsExecuted: res.stepsExecuted,
       stagePackets: allPackets,
       hasStageOutput,

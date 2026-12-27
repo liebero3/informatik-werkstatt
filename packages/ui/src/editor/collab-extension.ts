@@ -368,29 +368,32 @@ export function createCollabExtension(config: EditorCollabConfig): Extension {
       constructor(view: EditorView) {
         this.view = view;
 
-        if (config.remoteCursors !== undefined && config.remoteCursors.length > 0) {
-          queueMicrotask(() => {
-            if (this.destroyed) {
-              return;
-            }
+        // CodeMirror rejects dispatches while it is still mounting this plugin
+        // and then drops the plugin for good, so nothing typed would be sent
+        // anymore. Owners may set cached cursors as soon as they get the
+        // receiver, so hand it over only after the mounting update is done.
+        queueMicrotask(() => {
+          if (this.destroyed) {
+            return;
+          }
+          if (config.remoteCursors !== undefined && config.remoteCursors.length > 0) {
             this.view.dispatch({
-              effects: setRemoteCollaboratorCursors.of(config.remoteCursors!),
+              effects: setRemoteCollaboratorCursors.of(config.remoteCursors),
             });
+          }
+          config.onRegisterReceiver?.({
+            applyRemoteUpdates: (updates) =>
+              applySerializedRemoteUpdates(this.view, updates),
+            setRemoteCursors: (cursors) => {
+              if (this.destroyed) {
+                return;
+              }
+              this.view.dispatch({
+                effects: setRemoteCollaboratorCursors.of(cursors),
+              });
+            },
+            getSyncedVersion: () => getSyncedVersion(this.view.state),
           });
-        }
-
-        config.onRegisterReceiver?.({
-          applyRemoteUpdates: (updates) =>
-            applySerializedRemoteUpdates(this.view, updates),
-          setRemoteCursors: (cursors) => {
-            if (this.destroyed) {
-              return;
-            }
-            this.view.dispatch({
-              effects: setRemoteCollaboratorCursors.of(cursors),
-            });
-          },
-          getSyncedVersion: () => getSyncedVersion(this.view.state),
         });
       }
 

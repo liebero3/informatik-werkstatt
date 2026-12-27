@@ -109,6 +109,8 @@ public final class DualExamContainerVC: UIViewController {
         countdownTimer = nil
         ideWebView.setExamNavigationAllowlist([])
         moodleWebView?.setExamNavigationAllowlist([])
+        ideWebView.isExamActive = false
+        moodleWebView?.isExamActive = false
     }
 
     /// Activates the AAC/ASAM exam lock and emits `exam.lock_entered`.
@@ -236,6 +238,8 @@ public final class DualExamContainerVC: UIViewController {
     private func applyExamAllowlistAndLoad() {
         ideWebView.setExamNavigationAllowlist(ticket.allowedUrlPrefixes)
         moodleWebView?.setExamNavigationAllowlist(ticket.allowedUrlPrefixes)
+        ideWebView.isExamActive = true
+        moodleWebView?.isExamActive = true
 
         if let moodleUrlStr = ticket.moodlePartAUrl, let moodleUrl = URL(string: moodleUrlStr) {
             moodleWebView?.load(URLRequest(url: moodleUrl))

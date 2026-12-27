@@ -15,6 +15,7 @@ import {
   type BlockProgramDocument,
   type ExprNode,
 } from "./ast.js";
+import { withoutDisabledBlocks } from "./operations.js";
 
 /**
  * 100% isomorphic multi-fiber cooperative AST-VM for Kl. 6 Blocks (`oide.blocks.v1`).
@@ -32,6 +33,9 @@ class BlocksRuntimeLimitError extends Error {
     this.name = "BlocksRuntimeLimitError";
   }
 }
+
+/** Stage and pen a block program starts with. Generated code sets the same values explicitly. */
+export const BLOCKS_TURTLE_START = { width: 600, height: 460, penWidth: 3 } as const;
 
 export type BlockValue = number | string | boolean;
 
@@ -107,7 +111,8 @@ interface ActiveFiber {
   readonly stack: FiberFrame[];
 }
 
-const DEFAULT_GRID_MAP: GridWorldDocument = {
+/** Level used by grid programs that do not bring their own `gridMap`. */
+export const DEFAULT_GRID_MAP: GridWorldDocument = {
   schema: "oide.gridworld.v1",
   title: "Standard-Gitter",
   cols: 6,
@@ -174,7 +179,7 @@ function snapshotVars(vars: Map<string, BlockValue>): Readonly<Record<string, Bl
  */
 export class BlocksVm {
   run(input: BlockProgramDocument | string, options: BlocksVmOptions = {}): BlocksRunResult {
-    const doc = typeof input === "string" ? parseBlockProgram(input) : parseBlockProgram(input);
+    const doc = withoutDisabledBlocks(parseBlockProgram(input));
     const stepLimit =
       options.maxSteps !== undefined && Number.isFinite(options.maxSteps)
         ? Math.max(0, Math.min(MAX_STEPS, Math.floor(options.maxSteps)))
@@ -189,11 +194,11 @@ export class BlocksVm {
 
     if (doc.mode === "turtle") {
       turtle = new TurtleEngine({
-        width: 600,
-        height: 460,
+        width: BLOCKS_TURTLE_START.width,
+        height: BLOCKS_TURTLE_START.height,
         background: OKABE_ITO_PALETTE.WHITE,
         initialColor: OKABE_ITO_PALETTE.BLUE,
-        initialWidth: 3,
+        initialWidth: BLOCKS_TURTLE_START.penWidth,
         onBatch: (pkt) => packets.push(pkt),
       });
       stageSeq = 2; // InitStage + TurtleSpawn
@@ -348,6 +353,10 @@ export class BlocksVm {
               if (robot === null) return false;
               stageSeq += 1;
               return robot.isOnGoal();
+            case "grid_is_marked":
+              if (robot === null) return false;
+              stageSeq += 1;
+              return robot.isMarked();
           }
         }
       }
@@ -593,6 +602,13 @@ export class BlocksVm {
           case "grid_mark": {
             if (robot !== null) {
               robot.mark();
+              stageSeq += 1;
+            }
+            break;
+          }
+          case "grid_unmark": {
+            if (robot !== null) {
+              robot.unmark();
               stageSeq += 1;
             }
             break;

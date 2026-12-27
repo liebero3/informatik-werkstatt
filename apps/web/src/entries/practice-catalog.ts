@@ -319,7 +319,7 @@ const WEB_CLICK_PARSONS_BLOCKS: readonly ParsonsBlock[] = [
   },
   {
     id: "web-toggle",
-    code: 'card?.classList.toggle("accent");',
+    code: 'document.querySelector(".card")?.classList.toggle("accent");',
     expectedIndent: 1,
   },
   {
@@ -363,7 +363,7 @@ ${challengeLine}
     primmHeadingDe: "PRIMM-Einstieg · Buntes Sechseck",
     predictQuestionDe:
       "Wie viele Drehungen um 60° führt die Schildkröte im Sechseck aus — und in welche Richtung schaut sie am Ende?",
-    predictPlaceholderDe: "z. B. 6 Drehungen, insgesamt 360° …",
+    predictPlaceholderDe: "Ich vermute: … Drehungen, Blick nach …",
     expectedResultDe:
       "Die Schleife läuft 6-mal: 6 × 60° = 360°. Die Schildkröte schließt das Sechseck, schaut am Ende wieder in ihre Startrichtung und sagt „Sechseck fertig!“.",
     hintsHeadingDe: "Gestufte Hilfen (Blöcke · Sechseck)",
@@ -436,9 +436,9 @@ ${challengeLine}
     primmHeadingDe: "PRIMM-Einstieg · Instahub & LEFT JOIN",
     predictQuestionDe:
       "Welche Zeilen verschwinden aus dem Ergebnis, wenn du `LEFT JOIN likes` durch `JOIN likes` ersetzt?",
-    predictPlaceholderDe: "z. B. Nutzer:innen, deren Beiträge 0 Likes haben …",
+    predictPlaceholderDe: "Ich vermute: Alle Personen, die …, weil …",
     expectedResultDe:
-      "Mit `LEFT JOIN likes` bleiben Q1-Nutzer:innen mit Beiträgen ohne Likes als Zeile mit `likes = 0` erhalten. Ein innerer `JOIN` entfernt alle Beiträge ohne passenden Eintrag in `likes`.",
+      "Mit `LEFT JOIN likes` bleiben Q1-Personen, deren Beiträge keine Likes haben, als Zeile mit `likes = 0` erhalten — hier `katherine_j`. Ein innerer `JOIN` entfernt alle Beiträge ohne passenden Eintrag in `likes`, deshalb fehlt ihre Zeile.",
     hintsHeadingDe: "Gestufte Hilfen (SQL · LEFT JOIN)",
     hints: [
       {
@@ -467,7 +467,7 @@ ${challengeLine}
       maxIndent: 1,
       targetModuleKind: "sql",
       solvedMessageDe:
-        "[Parsons] Gelöst! Alle SQL-Klauseln stehen in gültiger Ausführungs- und Schreibreihenfolge.",
+        "[Parsons] Gelöst! Alle SQL-Klauseln stehen in gültiger Schreibreihenfolge.",
       allowOpenInEditor: false,
     },
   };
@@ -497,9 +497,9 @@ ${challengeLine}
     primmHeadingDe: "PRIMM-Einstieg · Turtle-Blüte",
     predictQuestionDe:
       "Wie viele Quadrate zeichnet das Skript insgesamt — und welche Endrichtung (in Grad) erscheint in der Konsole?",
-    predictPlaceholderDe: "z. B. 12 Quadrate, Richtung 0° …",
+    predictPlaceholderDe: "Ich vermute: … Quadrate, Richtung …°",
     expectedResultDe:
-      "Die äußere Schleife läuft 12-mal und dreht jeweils um 30° (12 × 30° = 360°). Jedes Blütenblatt ist ein Quadrat (4 × 90°). Die Konsole meldet Position `(0.0, 0.0)` und Richtung `0°` (bzw. `360°`).",
+      "Die äußere Schleife läuft 12-mal und dreht jeweils um 30° (12 × 30° = 360°). Jedes Blütenblatt ist ein Quadrat (4 × 90°). Die Konsole meldet Position `(0, 0)` und Richtung `0°`.",
     hintsHeadingDe: "Gestufte Hilfen (Python · Turtle-Blüte)",
     hints: [
       {
@@ -558,7 +558,7 @@ ${challengeLine}
     primmHeadingDe: "PRIMM-Einstieg · Interaktive Visitenkarte",
     predictQuestionDe:
       "Welchen Zustand hat die Karte (hell oder dunkel) und welcher Text steht in `#status`, nachdem du dreimal geklickt hast?",
-    predictPlaceholderDe: "z. B. dunkel, Text: Farbwechsel: 3× geklickt …",
+    predictPlaceholderDe: "Ich vermute: Karte …, Text …, weil …",
     expectedResultDe:
       "Nach 3 Klicks (ungerade Anzahl) ist die CSS-Klasse `.accent` aktiv (dunkler Hintergrund) und `#status` zeigt „Farbwechsel: 3× geklickt“.",
     hintsHeadingDe: "Gestufte Hilfen (Web · HTML/CSS/JS)",
@@ -669,7 +669,7 @@ ${challengeLine}
     primmHeadingDe: "PRIMM-Einstieg · Erste Java-Ausgabe",
     predictQuestionDe:
       "Welche exakte Ausgabe erzeugt `Main.java` beim Start — und warum braucht Java die Methode `main`?",
-    predictPlaceholderDe: "z. B. Hallo Informatik-Werkstatt! …",
+    predictPlaceholderDe: "Ich vermute: …; main ist nötig, weil …",
     expectedResultDe:
       'In der Konsole erscheint genau „Hallo Informatik-Werkstatt!“. Die Methode `public static void main(String[] args)` ist der feste Startpunkt jedes Java-Programms.',
     hintsHeadingDe: "Gestufte Hilfen (Java · Einstieg)",
@@ -730,7 +730,7 @@ ${challengeLine}
     primmHeadingDe: "PRIMM-Einstieg · Gerade Anzahl Einsen (DEA)",
     predictQuestionDe:
       "Wird das Wort `1011` vom geöffneten DEA akzeptiert oder verworfen — und in welchem Zustand endet der Lauf?",
-    predictPlaceholderDe: "z. B. verworfen, endet in q1 …",
+    predictPlaceholderDe: "Ich vermute: Es wird …, Ende in …, weil …",
     expectedResultDe:
       "`1011` wird verworfen: `q0 --1--> q1 --0--> q1 --1--> q0 --1--> q1`. Weil `q1` kein akzeptierender Zustand ist (drei Einsen = ungerade), lehnt der DEA das Wort ab.",
     hintsHeadingDe: "Gestufte Hilfen (Automaten · DEA)",
@@ -773,6 +773,11 @@ ${challengeLine}
         promptDe: "Wort `1011`: warum wird es verworfen?",
         answerDe: "Es enthält drei Einsen (ungerade) und endet deshalb im nicht akzeptierenden Zustand `q1`.",
       },
+      {
+        id: "auto-check-4",
+        promptDe: "Wort `1010`: was ändert die letzte `0` gegenüber `101`?",
+        answerDe: "Nichts — eine `0` lässt den Zustand unverändert, der Lauf endet weiter in `q0` (akzeptiert).",
+      },
     ],
   };
 }
@@ -782,8 +787,8 @@ function buildStruktogrammEntry(profile: UiProfileId): WorkshopPracticeEntry {
     profile === "explorer"
       ? "3. Füge eine Eingabe, eine einfache `Wenn … sonst …`-Verzweigung und zwei Ausgaben hinzu."
       : profile === "workshop"
-        ? "3. Modelliere eine Ampel- oder Punkteprüfung (`>= 50` bestanden) und gehe das Diagramm Schritt für Schritt durch."
-        : "3. Entwirf einen Algorithmus mit kopfgesteuerter Schleife und prüfe seine Abbruchbedingung im Einzelschritt-Modus.";
+        ? "3. Modelliere eine Ampel- oder Punkteprüfung (`>= 50` bestanden) und spiele das Diagramm mit den Grenzwerten im Kopf durch."
+        : "3. Entwirf einen Algorithmus mit kopfgesteuerter Schleife und prüfe seine Schleifenbedingung mit einem Schreibtischtest (notiere die Variablenwerte nach jedem Durchlauf).";
 
   return {
     moduleKind: "struktogramm",
@@ -794,16 +799,16 @@ function buildStruktogrammEntry(profile: UiProfileId): WorkshopPracticeEntry {
 Mit einem Nassi-Shneiderman-Diagramm planst du Abläufe klar von oben nach unten — ganz ohne Sprachsyntax.
 
 1. Überlege vor dem Bauen: Welcher Zweig einer Verzweigung (\`punktzahl >= 50\`) greift bei genau \`50\`?
-2. Füge Bausteine über die Werkzeugleiste hinzu und prüfe den Ablauf im Einzelschritt-Modus.
+2. Füge Bausteine über die Werkzeugleiste hinzu und spiele den Ablauf mit einem Beispielwert im Kopf durch.
 ${challengeLine}
 
 > **Freie Werkstatt:** Änderungen bleiben in dieser Sitzung im Arbeitsspeicher erhalten.`,
     primmHeadingDe: "PRIMM-Einstieg · Verzweigung im Struktogramm",
     predictQuestionDe:
-      "Welcher Zweig wird bei `punktzahl >= 50` ausgeführt, wenn `punktzahl = 50` ist — und wann greift der Sonst-Zweig?",
-    predictPlaceholderDe: "z. B. Bei 50 der Ja-Zweig, ab 49 der Nein-Zweig …",
+      "Welcher Zweig (Wahr oder Falsch) wird bei `punktzahl >= 50` ausgeführt, wenn `punktzahl = 50` ist — und wann greift der andere Zweig?",
+    predictPlaceholderDe: "Ich vermute: …-Zweig, der andere bei …",
     expectedResultDe:
-      "Weil die Bedingung `>=` (größer oder gleich) heißt, ist `50 >= 50` wahr — es läuft der Ja-Zweig. Erst bei `49` oder kleiner wird der Nein-/Sonst-Zweig ausgeführt.",
+      "Weil die Bedingung `>=` (größer oder gleich) heißt, ist `50 >= 50` wahr — es läuft der Wahr-Zweig. Erst bei `49` oder kleiner wird der Falsch-Zweig (sonst) ausgeführt.",
     hintsHeadingDe: "Gestufte Hilfen (Struktogramm)",
     hints: [
       {
@@ -836,8 +841,8 @@ ${challengeLine}
       },
       {
         id: "str-check-2",
-        promptDe: "Sind beide Zweige (Ja und Nein) einer Verzweigung klar beschriftet?",
-        answerDe: "Ja — so ist sofort erkennbar, was für beide Fälle ausgegeben oder berechnet wird.",
+        promptDe: "Enthalten beide Zweige (Wahr und Falsch) einer Verzweigung die richtigen Bausteine?",
+        answerDe: "Links (Wahr) steht, was bei erfüllter Bedingung passiert, rechts (Falsch) steht der Sonst-Fall.",
       },
       {
         id: "str-check-3",

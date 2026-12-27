@@ -17,6 +17,7 @@ import {
   toSqlComparableResult,
 } from "./sql-result-helpers.js";
 import { compareSqlResults } from "../run-compare.js";
+import { resolveSqlResultNotice } from "./SqlWorkspaceView.js";
 
 describe("SQL mobile result helpers (#124)", () => {
   const eightColumns = [
@@ -164,6 +165,51 @@ describe("SQL mobile result helpers (#124)", () => {
     expect(deltas[2]?.addedColumns).toEqual(["likes_count"]);
     expect(deltas[2]?.removedColumns).toEqual(["user_id", "grade_level", "post_id"]);
     expect(deltas[2]?.affectedColumns).toEqual(["likes_count", "username"]);
+  });
+
+  it("matches columns between steps by SQL name when labels carry the table name", () => {
+    const deltas = computeQueryStepDeltas([
+      {
+        stage: "from_join",
+        labelDe: "1. Tabellen laden & verknüpfen (FROM / JOIN)",
+        sqlFragment: "FROM users u JOIN posts p ON p.user_id = u.id",
+        executedSql: "",
+        columns: ["users.id", "username", "posts.id", "user_id"],
+        sqlNames: ["id", "username", "id", "user_id"],
+        rows: [],
+        rowCount: 5,
+        truncated: false,
+      },
+      {
+        stage: "select",
+        labelDe: "5. Spalten projizieren (SELECT)",
+        sqlFragment: "SELECT u.id, username",
+        executedSql: "",
+        columns: ["id", "username"],
+        rows: [],
+        rowCount: 5,
+        truncated: false,
+      },
+    ]);
+
+    expect(deltas[0]?.affectedColumns).toEqual(["users.id", "posts.id", "user_id"]);
+    expect(deltas[1]?.addedColumns).toEqual([]);
+    expect(deltas[1]?.removedColumns).toEqual(["user_id"]);
+    expect(deltas[1]?.affectedColumns).toEqual(["id", "username"]);
+  });
+
+  it("reports statements without row changes without a row count", () => {
+    const notice = (dml: boolean | undefined) =>
+      resolveSqlResultNotice({
+        columnsCount: 0,
+        rowsCount: 0,
+        changes: 0,
+        dml,
+        hasError: false,
+        examMode: false,
+      })?.message;
+    expect(notice(false)).toBe("Anweisung erfolgreich ausgeführt.");
+    expect(notice(true)).toBe("Anweisung erfolgreich ausgeführt (0 Zeilen geändert).");
   });
 });
 

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   COLLAB_SESSION_NOTE_MAX_LENGTH,
+  isHiddenTestConventionPath,
   type CollabChangeSetJson,
   type CollabFileStateResponse,
   type CollabHandoverRequestState,
@@ -14,7 +15,6 @@ import {
   type CollabSerializedUpdate,
   type CollabSessionNoteResponse,
 } from "@oide/contracts";
-import { isHiddenTestConventionPath } from "../courses/assignment-files.js";
 import type { DatabaseManager } from "../db/database-manager.js";
 import type { CasBlobStore } from "../storage/cas-blob-store.js";
 import type { RealtimeBroker } from "./broker.js";

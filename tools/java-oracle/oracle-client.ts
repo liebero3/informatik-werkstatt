@@ -131,9 +131,12 @@ export class WarmJavaOracle {
       timeout: ORACLE_TIMEOUT_MS,
     });
 
-    const proc = spawn(jdk.javaBin, ["-cp", classDir, "OracleWorker"], {
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    // Fixed language: `String.format` otherwise follows the system (decimal comma in German).
+    const proc = spawn(
+      jdk.javaBin,
+      ["-Duser.language=en", "-Duser.country=US", "-cp", classDir, "OracleWorker"],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
     this.proc = proc;
 
     const rl = createInterface({ input: proc.stdout });

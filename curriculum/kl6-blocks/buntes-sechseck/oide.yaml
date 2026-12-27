@@ -19,13 +19,14 @@ runtime:
     toolboxProfile: turtle-basic
     maxBlocks: 12
 files:
+  statement: ./aufgabe.md
   starterDir: ./starter
   solutionDir: ./solution
 hints:
   - level: 1
     unlockAfterFailedRuns: 1
     title: "Wie viele Seiten hat ein Sechseck?"
-    body: "Passe die Wiederholungszahl in der repeat-Schleife an die Anzahl der Seiten an."
+    body: "Passe die Zahl im Wiederhole-Block an die Anzahl der Seiten an."
   - level: 2
     unlockAfterFailedRuns: 2
     title: "Außenwinkel berechnen"
