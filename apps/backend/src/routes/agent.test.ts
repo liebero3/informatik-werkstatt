@@ -1424,6 +1424,23 @@ describe("Agent-API privacy, hints and plenum drafts", () => {
       { status: "rejected", code: "invalid_hint" },
       { status: "duplicate" },
     ]);
+
+    // Read after the first request, but changed again since; and a hash nobody has listed.
+    editFile(ben.fileId, "class Main { int x; }");
+    const outdated = [sha256, "0".repeat(64)].map((baseSha256) => ({ ...hint, baseSha256 }));
+    expect((await postHints(...outdated, first)).results).toMatchObject([
+      { status: "rejected", code: "stale" },
+      { status: "rejected", code: "stale" },
+      { status: "duplicate" },
+    ]);
+
+    run("DELETE FROM workspace_files WHERE id = ?", ben.fileId);
+    expect((await postHints(hint, ...outdated, first)).results).toMatchObject([
+      { status: "rejected", code: "invalid_hint" },
+      { status: "rejected", code: "unknown_file" },
+      { status: "rejected", code: "unknown_file" },
+      { status: "duplicate" },
+    ]);
   });
 
   it("replaces an own draft with the same key, but nothing a teacher has handled", async () => {
@@ -1578,12 +1595,15 @@ describe("Agent-API privacy, hints and plenum drafts", () => {
     await postHints(old);
     editFile(ben.fileId, "class Main { int x; }");
     const current = await hint();
-    for (const status of ["replaced", "duplicate"]) {
-      expect((await postHints(old, current)).results).toMatchObject([
-        { status: "duplicate" },
-        { status },
-      ]);
-    }
+    expect((await postHints(old, current)).results).toMatchObject([
+      { status: "duplicate" },
+      { status: "replaced" },
+    ]);
+    // The stored hint now belongs to the newer state.
+    expect((await postHints(old, current)).results).toMatchObject([
+      { status: "rejected", code: "stale" },
+      { status: "duplicate" },
+    ]);
   });
 
   it("links a draft to its file again after the file was deleted and restored", async () => {
