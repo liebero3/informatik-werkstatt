@@ -20,6 +20,7 @@ import {
   type HostFunction,
   type ObjId,
 } from "../vm/index.js";
+import { createTextHostFunctions, DEFAULT_RANDOM_SEED } from "./host-text.js";
 
 export const STRING_CLASS_ID = 0;
 export const STATICS_CLASS_ID = 1;
@@ -156,7 +157,31 @@ export const HostId = {
   TRAP_NO_SUCH_ELEMENT: 127,
   TRAP_INPUT_MISMATCH: 128,
   TRAP_ILLEGAL_STATE: 129,
-  HOST_COUNT: 130,
+  STR_INDEX_OF_CHAR: 130,
+  STR_LAST_INDEX_OF: 131,
+  STR_LAST_INDEX_OF_CHAR: 132,
+  STR_REPLACE_CHAR: 133,
+  STR_EQUALS_IGNORE_CASE: 134,
+  STR_COMPARE_TO_IGNORE_CASE: 135,
+  STR_REPEAT: 136,
+  STR_IS_BLANK: 137,
+  STR_TO_CHAR_ARRAY: 138,
+  STR_FROM_CHAR_ARRAY: 139,
+  STR_SPLIT: 140,
+  STR_JOIN: 141,
+  STR_FORMAT: 142,
+  CHAR_IS_DIGIT: 143,
+  CHAR_IS_LETTER: 144,
+  CHAR_IS_LETTER_OR_DIGIT: 145,
+  CHAR_IS_UPPER_CASE: 146,
+  CHAR_IS_LOWER_CASE: 147,
+  CHAR_IS_WHITESPACE: 148,
+  CHAR_TO_UPPER_CASE: 149,
+  CHAR_TO_LOWER_CASE: 150,
+  CHAR_GET_NUMERIC_VALUE: 151,
+  MATH_RANDOM: 152,
+  CHAR_TO_STRING: 153,
+  HOST_COUNT: 154,
 } as const;
 
 export type HostIdValue = (typeof HostId)[keyof typeof HostId];
@@ -313,6 +338,8 @@ export interface JavaHostRuntimeOptions {
   readonly interactiveInput?: boolean;
   /** Optional synchronous callback invoked when stdin is exhausted; return `null` for EOF. */
   readonly onReadLine?: (prompt: string) => string | null;
+  /** Start value of `Math.random()`; equal seeds give equal sequences. */
+  readonly randomSeed?: number;
 }
 
 export interface JavaHostRuntime {
@@ -643,6 +670,40 @@ export function createJavaHostRuntime(
 
   const hostFunctions: HostFunction[] = new Array<HostFunction>(HostId.HOST_COUNT);
 
+  const textFunctions = createTextHostFunctions({
+    classNamesById,
+    integerClassId: INTEGER_CLASS_ID,
+    randomSeed: options.randomSeed ?? DEFAULT_RANDOM_SEED,
+    allocString: allocStringObj,
+    readString: readStringOrNull,
+    toDisplayString: refToDisplayString,
+    formatDouble: formatJavaDouble,
+  });
+  hostFunctions[HostId.STR_INDEX_OF_CHAR] = textFunctions.indexOfChar;
+  hostFunctions[HostId.STR_LAST_INDEX_OF] = textFunctions.lastIndexOf;
+  hostFunctions[HostId.STR_LAST_INDEX_OF_CHAR] = textFunctions.lastIndexOfChar;
+  hostFunctions[HostId.STR_REPLACE_CHAR] = textFunctions.replaceChar;
+  hostFunctions[HostId.STR_EQUALS_IGNORE_CASE] = textFunctions.equalsIgnoreCase;
+  hostFunctions[HostId.STR_COMPARE_TO_IGNORE_CASE] = textFunctions.compareToIgnoreCase;
+  hostFunctions[HostId.STR_REPEAT] = textFunctions.repeat;
+  hostFunctions[HostId.STR_IS_BLANK] = textFunctions.isBlank;
+  hostFunctions[HostId.STR_TO_CHAR_ARRAY] = textFunctions.toCharArray;
+  hostFunctions[HostId.STR_FROM_CHAR_ARRAY] = textFunctions.fromCharArray;
+  hostFunctions[HostId.STR_SPLIT] = textFunctions.split;
+  hostFunctions[HostId.STR_JOIN] = textFunctions.join;
+  hostFunctions[HostId.STR_FORMAT] = textFunctions.format;
+  hostFunctions[HostId.CHAR_IS_DIGIT] = textFunctions.charIsDigit;
+  hostFunctions[HostId.CHAR_IS_LETTER] = textFunctions.charIsLetter;
+  hostFunctions[HostId.CHAR_IS_LETTER_OR_DIGIT] = textFunctions.charIsLetterOrDigit;
+  hostFunctions[HostId.CHAR_IS_UPPER_CASE] = textFunctions.charIsUpperCase;
+  hostFunctions[HostId.CHAR_IS_LOWER_CASE] = textFunctions.charIsLowerCase;
+  hostFunctions[HostId.CHAR_IS_WHITESPACE] = textFunctions.charIsWhitespace;
+  hostFunctions[HostId.CHAR_TO_UPPER_CASE] = textFunctions.charToUpperCase;
+  hostFunctions[HostId.CHAR_TO_LOWER_CASE] = textFunctions.charToLowerCase;
+  hostFunctions[HostId.CHAR_GET_NUMERIC_VALUE] = textFunctions.charGetNumericValue;
+  hostFunctions[HostId.CHAR_TO_STRING] = textFunctions.charToString;
+  hostFunctions[HostId.MATH_RANDOM] = textFunctions.mathRandom;
+
   hostFunctions[HostId.STR_CONST] = (ctx) => {
     const idx = ctx.readIntArg(0);
     return allocStringObj(ctx, stringTable[idx] ?? "", idx);
@@ -857,7 +918,9 @@ export function createJavaHostRuntime(
     if (s === null || target === null || replacement === null) {
       return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in String.replace" };
     }
-    return allocStringObj(ctx, s.split(target).join(replacement));
+    // An empty search text matches before every character and at the end.
+    const parts = target === "" ? ["", ...s.split(""), ""] : s.split(target);
+    return allocStringObj(ctx, parts.join(replacement));
   };
 
   hostFunctions[HostId.MATH_ABS_INT] = (ctx) => {
