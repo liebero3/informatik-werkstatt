@@ -17,6 +17,20 @@ function reachLine(reached: ReachedLines, line: number): boolean {
   return true;
 }
 
+/** `true` if the statement or loop pass starting with `step` is a new arrival at its line. */
+function startStatement(reached: ReachedLines, { line, pc, kind }: SourceStepPoint): boolean {
+  if (kind === "resumed") return reachLine(reached, line);
+  const started = reached.get(line);
+  if (kind !== "nextPass" && started?.has(pc) === false && line === Math.max(...reached.keys())) {
+    // Another statement on the line that is already running, e.g. `a = 1; b = 2;`.
+    started.add(pc);
+    return false;
+  }
+  for (const l of reached.keys()) if (l >= line) reached.delete(l);
+  reached.set(line, new Set([pc]));
+  return true;
+}
+
 /**
  * Tells when a running program gets to a source line, once per pass: coming back to a line within
  * one statement, e.g. to make a call after its arguments, is not a new arrival.
@@ -34,8 +48,8 @@ export class LineEntryTracker {
   private readonly frames: ReachedLines[] = [];
   /** Lines that the next instruction is the first one to reach. */
   entered: readonly SourceLocation[] = [];
-  /** `true` if the next instruction starts another pass of a loop. */
-  isNextPass = false;
+  /** `true` if the next instruction starts a statement or loop pass and is new on its line. */
+  isNewStart = false;
 
   constructor(vm: RegisterVm, artifact: CompiledJavaArtifact) {
     this.vm = vm;
@@ -50,10 +64,10 @@ export class LineEntryTracker {
     const pc = this.vm.currentPc;
     const code = this.vm.isHalted ? null : this.codeOf(this.vm.currentFunctionId);
     const step = code?.steps.get(pc);
-    this.isNextPass = step !== undefined && reached.get(step.line)?.has(pc) === true;
+    this.isNewStart = step !== undefined && startStatement(reached, step);
     this.entered =
       code?.locations[pc]?.filter(({ line }) =>
-        step?.line === line ? this.startStatement(reached, step) : reachLine(reached, line),
+        step?.line === line ? this.isNewStart : reachLine(reached, line),
       ) ?? [];
   }
 
@@ -62,19 +76,6 @@ export class LineEntryTracker {
     return this.artifact.program.functions.flatMap(
       (_, id) => this.codeOf(id)?.locations.flat() ?? [],
     );
-  }
-
-  /** `true` if the statement starting with `step` is a new arrival at its line. */
-  private startStatement(reached: ReachedLines, { line, pc, resumes }: SourceStepPoint): boolean {
-    if (resumes) return reachLine(reached, line);
-    if (!this.isNextPass && line === Math.max(...reached.keys())) {
-      // Another statement on the line that is already running, e.g. `a = 1; b = 2;`.
-      reached.get(line)!.add(pc);
-      return false;
-    }
-    for (const l of reached.keys()) if (l >= line) reached.delete(l);
-    reached.set(line, new Set([pc]));
-    return true;
   }
 
   /** `null` for the standard library and for initial values of static fields and enum constants. */

@@ -572,7 +572,7 @@ function advanceToNextStep(
         lookupSourceLocation(artifact.lineTable, functionId, pc)?.line ?? null;
       if (hasReturned) callLine = lineAt(vm.currentPc - 1);
       if (point !== undefined) {
-        return { minCallDepth, returned: point.line === callLine && !lines.isNextPass, hit };
+        return { minCallDepth, returned: point.line === callLine && !lines.isNewStart, hit };
       }
       // Neither dropping an unused result nor a jump, e.g. over the `else` branch, is work left
       // on this line: they only lead to the code that comes next.
@@ -583,7 +583,7 @@ function advanceToNextStep(
       }
     } else if (
       point !== undefined &&
-      (depth > minCallDepth || lines.isNextPass || point.line !== from.line)
+      (depth > minCallDepth || lines.isNewStart || point.line !== from.line)
     ) {
       return { minCallDepth, returned: false, hit };
     }
@@ -749,8 +749,9 @@ export function startJavaDebugSession(options: {
     const mainId = artifact.program.functions.findIndex((f) => f.name === artifact.mainMethodId);
     const { breakpoints } = resolveJavaBreakpoints(session, options.breakpoints ?? new Map());
     const atFirstStop = (): boolean => {
+      if (vm.currentFunctionId === mainId && stepPoints[mainId]!.has(vm.currentPc)) return true;
       hit = lines.entered.find((where) => hasBreakpoint(breakpoints, where));
-      return hit !== undefined || (vm.currentFunctionId === mainId && stepPoints[mainId]!.has(vm.currentPc));
+      return hit !== undefined;
     };
     for (
       let guard = 0;

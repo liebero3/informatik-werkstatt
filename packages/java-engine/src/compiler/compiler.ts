@@ -15,7 +15,7 @@ import {
   type CompiledProgram,
   type FieldKindValue,
 } from "../bytecode/isa.js";
-import type { ProgramLineTable } from "../bytecode/line-table.js";
+import type { ProgramLineTable, SourceStepPoint } from "../bytecode/line-table.js";
 import type { Diagnostic, FileUri, LineIndex } from "../contracts/index.js";
 import {
   binaryNumericPromotion,
@@ -793,14 +793,11 @@ class JavaBytecodeCompiler {
     return this.lineAt((token ?? node).span.from);
   }
 
-  /**
-   * Starts a new step on `line`; the instructions emitted next belong to it. With `resumes` it goes
-   * on with a statement that has already been running.
-   */
-  private beginStep(fb: FunctionBuilder, line: number, resumes = false): void {
+  /** Starts a new step on `line`; the instructions emitted next belong to it. */
+  private beginStep(fb: FunctionBuilder, line: number, kind: SourceStepPoint["kind"] = "start"): void {
     if (this.inCaseLabel) return;
     fb.setSourceLine(this.currentFile, line);
-    fb.markStep(this.currentFile, line, resumes);
+    fb.markStep(this.currentFile, line, kind);
   }
 
   /**
@@ -2006,7 +2003,7 @@ class JavaBytecodeCompiler {
         const endLabel = fb.createLabel();
 
         fb.bindLabel(condLabel);
-        this.beginStep(fb, line);
+        fb.setSourceLine(this.currentFile, line);
         const cmpSaved = regs.currentTop;
         const cmpReg = regs.allocTemp();
         this.emitIntComparison(fb, cmpReg, idxReg, lenReg, TokenKind.Lt);
@@ -2024,7 +2021,7 @@ class JavaBytecodeCompiler {
         });
 
         fb.bindLabel(stepLabel);
-        this.beginStep(fb, line);
+        this.beginStep(fb, line, "nextPass");
         fb.emitAsBx(OpCode.IADD_IMM, idxReg, 1);
         fb.emitJmp(condLabel);
         fb.bindLabel(endLabel);
@@ -2043,7 +2040,7 @@ class JavaBytecodeCompiler {
         this.beginStep(fb, line);
         if (expr === null) {
           this.keepStopBeforeFinally(fb, 0);
-          if (this.emitFinallyBlocks(fb, regs, 0)) this.beginStep(fb, line, true);
+          if (this.emitFinallyBlocks(fb, regs, 0)) this.beginStep(fb, line, "resumed");
           fb.emitABC(OpCode.RET_VOID, 0, 0, 0);
           return;
         }
@@ -2051,7 +2048,7 @@ class JavaBytecodeCompiler {
         const valReg = regs.allocTemp();
         const actual = this.compileExpression(fb, regs, expr, valReg);
         this.emitConvert(fb, regs, valReg, valReg, actual, this.currentReturnType);
-        if (this.emitFinallyBlocks(fb, regs, 0)) this.beginStep(fb, line, true);
+        if (this.emitFinallyBlocks(fb, regs, 0)) this.beginStep(fb, line, "resumed");
         fb.emitABC(OpCode.RET, valReg, 0, 0);
         regs.restoreTop(saved);
         return;

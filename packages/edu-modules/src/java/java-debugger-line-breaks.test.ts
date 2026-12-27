@@ -7,10 +7,10 @@ const KINDS = [...LOOPS, "if", "if-else", "switch", "arrow", "finally", "block"]
 /** Place where a line may break. */
 const BREAK = null;
 /**
- * Text and, if it is code, the number of the part it belongs to. `inexact` text runs only if the
- * part does, but maybe not equally often.
+ * Text and, if it is code, the number of the part it belongs to. It runs as often as the part, or
+ * with `atMost` between never and that many times as often.
  */
-type Piece = readonly [text: string, part?: number, inexact?: "inexact"] | typeof BREAK;
+type Piece = readonly [text: string, part?: number, atMost?: number] | typeof BREAK;
 
 /** Collects a program. Every part of it evaluates `operand(part)`, every block starts with `guard`. */
 class ProgramPieces {
@@ -39,11 +39,12 @@ class ProgramPieces {
   }
 
   leaf(kind: string): void {
+    if (kind === "empty") return;
     if (kind === "assign") return this.part("s = ", "+ 1; ");
     this.part("if (", "< 2) ");
     this.text(BREAK);
     if (kind === "return") this.part("return ", "+ 1; ");
-    else this.text([`${kind}; `, this.parts - 1, "inexact"]);
+    else this.text([`${kind}; `, this.parts - 1, 1]);
   }
 
   compound(kind: string, first: () => void, second: () => void): void {
@@ -63,7 +64,8 @@ class ProgramPieces {
       this.text(["while ("]);
       this.part("", "< 2); ");
     } else if (kind === "each") {
-      this.text([`for (int x${this.parts} : `, this.parts, "inexact"]);
+      // Two elements: once to begin, once for the second element and once to find the end.
+      this.text([`for (int x${this.parts} : `, this.parts, 3], BREAK);
       this.part("new int[]{", ", 1}) ");
       this.block(first);
     } else if (kind === "switch" || kind === "arrow") {
@@ -97,7 +99,7 @@ function* programs(operand: (part: number, program: number) => string, guard = "
     [() => true, (i: number) => i % 2 === 0, (i: number) => i % 3 === 0].map((f) => Array.from({ length: n }, (_, i) => f(i)));
   let index = 0;
   for (const outer of KINDS) {
-    const leaves = ["assign", "return", ...(LOOPS.includes(outer) ? ["break", "continue"] : [])];
+    const leaves = ["assign", "empty", "return", ...(LOOPS.includes(outer) ? ["break", "continue"] : [])];
     for (const inner of [...leaves, ...KINDS]) {
       const i = index++;
       const program = new ProgramPieces((part) => operand(part, i), guard);
@@ -113,7 +115,7 @@ function* programs(operand: (part: number, program: number) => string, guard = "
       program.leaf("assign");
       const n = program.pieces.filter((p) => p === BREAK).length;
       const single = Array.from({ length: n }, (_, k) => Array.from({ length: n }, (_, i) => i === k));
-      yield { name: `${outer}/${inner}`, program, breaks: [...patterns(n), ...(inner === "assign" ? single : [])] };
+      yield { name: `${outer}/${inner}`, program, breaks: [...patterns(n), ...(inner === "assign" || inner === "empty" ? single : [])] };
     }
   }
 }
@@ -126,7 +128,7 @@ it("every line is reached exactly when its code runs, however a statement is bro
   static int c(int part) { C[part]++; return C[part] % 3; }
   static void p() { String t = ""; for (int k = 0; k < 20; k++) { t = t + C[k] + " "; C[k] = 0; } System.out.println(t); }`.split("\n");
   const helperLines = lines.length;
-  const checks: { readonly method: number; readonly line: number; readonly exact: Set<number>; readonly inexact: Set<number>; readonly name: string }[] = [];
+  const checks: { readonly method: number; readonly line: number; readonly code: [part: number, atMost: number | undefined][]; readonly name: string }[] = [];
   /** Per method the line on which each part is counted. */
   const callLines: number[][] = [];
   let methods = 0;
@@ -134,21 +136,19 @@ it("every line is reached exactly when its code runs, however a statement is bro
     for (const places of breaks) {
       lines.push(`static int m${methods}() {`, "");
       let place = 0;
-      let exact = new Set<number>();
-      let inexact = new Set<number>();
+      let code: [part: number, atMost: number | undefined][] = [];
       callLines.push([]);
-      const check = (): void => void checks.push({ method: methods, line: lines.length, exact, inexact, name });
+      const check = (): void => void checks.push({ method: methods, line: lines.length, code, name });
       for (const piece of program.pieces) {
         if (piece !== BREAK) {
-          const [text, part, kind] = piece;
+          const [text, part, atMost] = piece;
           lines[lines.length - 1] += text;
           if (part !== undefined && /^(k|new K)\d/.test(text)) callLines[methods]![part] = lines.length;
-          if (part !== undefined) (kind === "inexact" ? inexact : exact).add(part);
+          if (part !== undefined && !code.some(([p, most]) => p === part && most === atMost)) code.push([part, atMost]);
         } else if (places[place++]) {
           check();
           lines.push("");
-          exact = new Set();
-          inexact = new Set();
+          code = [];
         }
       }
       check();
@@ -189,14 +189,14 @@ it("every line is reached exactly when its code runs, however a statement is bro
   expect(counts.length).toBe(methods);
 
   // Parts that share a line may count as one arrival, but no part is missed.
-  const wrong = checks.flatMap(({ method, line, exact, inexact, name }) => {
-    const runs = [...exact].map((part) => counts[method]![part]!);
-    const min = Math.max(0, ...runs);
-    const isOpen = [...inexact].some((part) => counts[method]![part]! > 0);
-    const max = isOpen ? Infinity : runs.reduce((a, b) => a + b, 0);
+  const wrong = checks.flatMap(({ method, line, code, name }) => {
+    const runs = (part: number): number => counts[method]![part]!;
+    const min = Math.max(0, ...code.map(([part, atMost]) => (atMost === undefined ? runs(part) : 0)));
+    const most = new Map<number, number>();
+    for (const [part, atMost = 1] of code) most.set(part, Math.max(runs(part) * atMost, most.get(part) ?? 0));
+    const max = [...most.values()].reduce((a, b) => a + b, 0);
     const found = arrivals[line]!;
-    const isRight = exact.size + inexact.size === 0 || (min <= found && found <= max);
-    return isRight ? [] : [`${name}, line "${lines[line - 1]}": ${found} instead of ${min}..${max}`];
+    return code.length === 0 || (min <= found && found <= max) ? [] : [`${name}, line "${lines[line - 1]}": ${found} instead of ${min}..${max}`];
   });
   expect(wrong).toEqual([]);
   expect(checks.length).toBeGreaterThan(3000);
@@ -225,4 +225,38 @@ it("stepping stops equally often, whether an operand on its own line takes one i
   const found = stops("s");
   expect(found.length).toBeGreaterThan(1000);
   expect(found).toEqual(stops("s * 1").map((l) => l.replaceAll("s * 1", "s")));
+}, 30_000);
+
+it("stepping stops on every pass of a loop, however its head is broken into lines", () => {
+  // Every part `n` runs the method in line `n + 1`.
+  const lines = Array.from({ length: 20 }, (_, n) => `${n === 0 ? "public class Main { static int s, i, c; " : ""}static int k${n}() { return c++ / 3; }`);
+  const names: string[] = [];
+  const bodies = [...programs((part) => `k${part}()`)].filter(({ name }) => /\/(assign|empty)$/.test(name));
+  for (const { name, program, breaks } of bodies) {
+    for (const places of breaks) {
+      let place = 0;
+      const text = program.pieces.map((p) => (p === BREAK ? (places[place++] ? "\n" : "") : p[0])).join("");
+      lines.push(`static int m${names.length}() { c = 0;`, ...text.split("\n"), "return s; }");
+      names.push(`${name}: ${text}`);
+    }
+  }
+  lines.push("public static void main(String[] args) {", ...names.map((_, m) => `m${m}();`), "} }");
+  const { session, diagnostics } = startJavaDebugSession({ source: lines.join("\n"), uri: "ws:///Main.java" });
+  expect(diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+  const wrong = new Set<string>();
+  /** Parts that ran since the debugger last stopped in front of a statement or pass. */
+  let ran = new Set<number>();
+  let method = -1;
+  for (let step = session!.steps[0]!; !step.halted; step = stepJavaDebugForward(session!)) {
+    if (step.line! > 20) {
+      if (step.returnedFrom === null) ran = new Set();
+      if (lines[step.line! - 1]!.startsWith("static int m")) method += 1;
+    } else if (ran.has(step.line!)) {
+      wrong.add(names[method]!);
+    } else {
+      ran.add(step.line!);
+    }
+  }
+  expect(method).toBe(names.length - 1);
+  expect([...wrong]).toEqual([]);
 }, 30_000);
