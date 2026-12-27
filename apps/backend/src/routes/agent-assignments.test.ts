@@ -359,6 +359,27 @@ describe("Agent-API: assignments, context and resuming a run", () => {
       expect(hasHiddenTests).toBe(false);
     });
 
+    it("shows the same title in the list and in the context", async () => {
+      run("UPDATE users SET last_name = 'Bauer' WHERE id = ?", ben.userId);
+      await changeStarterFiles([{ path: "Bauer.java", content: "class Bauer {} // Annabell" }]);
+      run("UPDATE assignments SET title = 'Klasse Bauer für Benedikt' WHERE id = ?", Number(assignmentId));
+      const { title } = await context();
+      expect(title).toMatch(/^Klasse Bauer für Person\d$/);
+      expect((await list()).assignments[0]!.title).toBe(title);
+    });
+
+    it("names the default file like the submissions do", async () => {
+      run("UPDATE users SET last_name = 'Main' WHERE id = ?", ben.userId);
+      assignmentId = await createAssignment(courseId, "q1-lds/leer", { starterFiles: [] });
+      await open(anna);
+      const { files } = (await submissions()).submissions[0]!;
+      const { starterFiles } = await context();
+      expect(files.map((file) => [file.path.untrusted, file.content.untrusted])).toEqual(
+        starterFiles.map((file) => [file.path, file.content]),
+      );
+      expect(starterFiles[0]!.path).toBe("Main.java");
+    });
+
     it("replaces the names of course members", async () => {
       run(
         "UPDATE assignments SET instructions_md = 'Annabell beginnt.', title = 'Benedikts Schlange' WHERE id = ?",
@@ -372,6 +393,19 @@ describe("Agent-API: assignments, context and resuming a run", () => {
   });
 
   describe("submissions", () => {
+    it("hide a name in a file of their own that is called like a hidden test", async () => {
+      run("UPDATE users SET last_name = 'Bauer' WHERE id = ?", ben.userId);
+      await changeStarterFiles([QUEUE, { ...HIDDEN_TEST, path: "Bauer.java" }]);
+      const ws = await open(anna);
+      const res = await call(anna, "POST", `/workspaces/${ws.id}/files`, {
+        path: "Bauer.java",
+        content: "class Bauer {}",
+      });
+      expect(res.statusCode, res.body).toBe(201);
+      const own = (await submissions()).submissions[0]!.files.map((file) => file.path.untrusted);
+      expect(own).toEqual(expect.arrayContaining(["Queue.java", "Nachname2.java"]));
+    });
+
     it("come from learners only, with a mark on untouched ones", async () => {
       await open(teacher);
       await open(anna);
@@ -388,6 +422,25 @@ describe("Agent-API: assignments, context and resuming a run", () => {
       expect((await submissions()).submissions).toHaveLength(2);
       run("UPDATE course_memberships SET role = 'tutor' WHERE user_id = ?", anna.userId);
       expect((await submissions()).submissions).toHaveLength(1);
+    });
+
+    it("take no hints any more once the learner has become a tutor", async () => {
+      await open(anna);
+      const { submissionId } = (await submissions()).submissions[0]!;
+      const hint = { submissionId, targetRef: { kind: "workspace_root" }, body: "Tipp" };
+      const url = `/assignments/${assignmentId}`;
+      const send = async (body: string) =>
+        (await ask(`${url}/hints`, { hints: [{ ...hint, body }] })).json();
+      const draft = { modelLabel: "test", summaryMd: "Plenum", selectedSubmissionIds: [submissionId] };
+      expect(await send("Tipp 1")).toMatchObject({ results: [{ status: "created" }] });
+      expect((await ask(`${url}/plenum-drafts`, draft)).statusCode).toBe(201);
+
+      run("UPDATE course_memberships SET role = 'tutor' WHERE user_id = ?", anna.userId);
+      expect(await send("Tipp 2")).toMatchObject({
+        results: [{ status: "rejected", code: "not_found" }],
+      });
+      expect((await ask(`${url}/hints`)).json()).toMatchObject({ hints: [] });
+      expect((await ask(`${url}/plenum-drafts`, draft)).statusCode).toBe(404);
     });
 
     it("count as changed as soon as there is a file of their own", async () => {
@@ -700,6 +753,33 @@ describe("Agent-API: assignments, context and resuming a run", () => {
       expect(runs()).toHaveLength(1);
     });
 
+    it("hide a deleted file in all parts, whatever comes first", async () => {
+      run("UPDATE users SET last_name = 'Bauer' WHERE id = ?", ben.userId);
+      const wsId = (await open(anna)).id;
+      recordVerificationRun(backend.dbManager, {
+        workspaceId: Number(wsId),
+        state: backend.dbManager.read((db) => readWorkspaceState(db, Number(wsId))),
+        userId: anna.userId,
+        result: {
+          ok: true,
+          engine: "java",
+          passed: false,
+          summary: "package bauer",
+          totalTests: 1,
+          passedTests: 0,
+          failedTests: 1,
+          tests: [{ name: "bauer", hidden: false, passed: false, message: "in bauer" }],
+          diagnostics: [
+            { severity: "error", message: "package bauer", file: "bauer/Queue.java", line: 1 },
+          ],
+          durationMs: 5,
+        },
+      });
+      const { untrusted } = (await check())!.details;
+      expect(JSON.stringify(untrusted)).not.toMatch(/bauer/i);
+      expect(untrusted.diagnostics[0]!.file).toBe("nachname2/Queue.java");
+    });
+
     describe("that end out of order", () => {
       const COMPLETE: UnifiedGradeResponse = {
         ok: true,
@@ -836,6 +916,29 @@ describe("Agent-API: assignments, context and resuming a run", () => {
         submissionCount: 5,
         verificationRunCount: 2,
         passRate: 0,
+      });
+
+      // Code that does not compile has not passed the tests either.
+      await changeStarterFiles([QUEUE, QUEUE_TEST]);
+      await save(ben, "public class Queue { int size() { return 0; } }");
+      await grade(ben, (await open(ben)).id);
+      expect(await analytics()).toMatchObject({ verificationRunCount: 3, passRate: 1 / 3 });
+    });
+
+    it("leave the pass rate open if the assignment has no tests", async () => {
+      assignmentId = await createAssignment(courseId, "q1-lds/frei", { starterFiles: [QUEUE] });
+      for (const name of ["clara", "david", "emil", "frida"]) {
+        const account = await login(name, "student");
+        enroll(account);
+        await open(account);
+      }
+      const wsId = (await open(anna)).id;
+      await grade(anna, wsId);
+      await save(anna, "public class Queue { int");
+      await grade(anna, wsId);
+      expect((await ask(`/assignments/${assignmentId}/analytics`)).json()).toMatchObject({
+        verificationRunCount: 2,
+        passRate: null,
       });
     });
   });

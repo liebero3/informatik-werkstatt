@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import type { SubmissionPseudonymizer } from "../agent/pii-filter.js";
 import { sha256Hex } from "../auth/session-service.js";
 import type { DatabaseManager } from "../db/database-manager.js";
 import type { UnifiedGradeResponse } from "./types.js";
@@ -64,6 +65,13 @@ function detailsOf(result: UnifiedGradeResponse): VerificationDetails {
   };
 }
 
+/** Why a check ended before the first test, or null if there simply are no tests. */
+function abortReason({ errorCode, totalTests, diagnostics }: UnifiedGradeResponse): string | null {
+  const notCompiled =
+    totalTests === 0 && diagnostics?.some(({ severity }) => severity === "error") === true;
+  return errorCode ?? (notCompiled ? "not_compiled" : null);
+}
+
 export interface VerificationRunInput {
   readonly workspaceId: number;
   /** From `readWorkspaceState`, read together with the files that were checked. */
@@ -107,8 +115,8 @@ export function recordVerificationRun(dbManager: DatabaseManager, input: Verific
     db.prepare(
       `INSERT INTO verification_runs (
          workspace_id, exam_attempt_id, user_id, kind, source, overall, passed, failed,
-         duration_ms, details_json, state_sha256
-       ) SELECT id, exam_attempt_id, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM workspaces WHERE id = ?`,
+         duration_ms, details_json, error_text, state_sha256
+       ) SELECT id, exam_attempt_id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM workspaces WHERE id = ?`,
     ).run(
       userId,
       result.engine,
@@ -118,6 +126,7 @@ export function recordVerificationRun(dbManager: DatabaseManager, input: Verific
       result.failedTests,
       Math.max(0, Math.round(result.durationMs)),
       keepsStored ? "{}" : JSON.stringify(detailsOf(result)),
+      abortReason(result),
       state,
       workspaceId,
     );
@@ -144,17 +153,11 @@ export function readDetailsSize(db: DatabaseSync, workspaceId: number): number {
   return row?.bytes ?? 0;
 }
 
-/** Replaces names in what learners can influence. */
-export interface ReportFilter {
-  readonly text: (text: string) => string;
-  readonly path: (path: string) => string;
-}
-
-/** The run that has the details. */
+/** The run that has the details, with names replaced in what learners can influence. */
 export function readLatestVerificationRun(
   db: DatabaseSync,
   workspaceId: number,
-  filter: ReportFilter,
+  createFilter: SubmissionPseudonymizer["createReportFilter"],
 ): VerificationRun | null {
   const row = db
     .prepare(
@@ -176,6 +179,14 @@ export function readLatestVerificationRun(
     return null;
   }
   const details = JSON.parse(row.details_json) as VerificationDetails;
+  const filter = createFilter(
+    [
+      details.summary,
+      ...details.tests.flatMap(({ name, message }) => [name, message ?? ""]),
+      ...details.diagnostics.map(({ message }) => message),
+    ],
+    details.diagnostics.flatMap(({ file }) => file ?? []),
+  );
   return {
     ...details,
     summary: filter.text(details.summary),

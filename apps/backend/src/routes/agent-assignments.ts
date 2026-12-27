@@ -36,7 +36,6 @@ import { sha256Hex } from "../auth/session-service.js";
 import type { BackendConfig } from "../config.js";
 import {
   fileModeOf,
-  initialWorkspaceFiles,
   readStarterFiles,
 } from "../courses/assignment-files.js";
 import type { DatabaseManager } from "../db/database-manager.js";
@@ -44,13 +43,13 @@ import {
   readDetailsSize,
   readLatestVerificationRun,
   readWorkspaceState,
-  type ReportFilter,
 } from "../grader/verification-runs.js";
 import {
   AI_OPT_OUT_MESSAGE,
   AI_OPT_OUT_SQL,
   ASSIGNMENT_ACCESS_SQL,
   LEARNER_SQL,
+  visibleStarterFiles,
   SUBMISSIONS_NOTICE,
   assignmentAccessParams,
   checkAssignmentAccess,
@@ -150,14 +149,6 @@ function readSubmissionHeads(db: DatabaseSync, assignmentId: number): readonly S
   return heads;
 }
 
-/** Today's files learners start with, without hidden tests. */
-function visibleStarterFiles(assignment: ResolvedAssignment) {
-  return initialWorkspaceFiles(
-    assignment.kind,
-    readStarterFiles({ config_json: assignment.configJson }),
-  ).filter((file) => fileModeOf(file) !== "hidden");
-}
-
 /** Whether a submission only has the starter files. A starter file that was deleted is no work. */
 function createStarterComparison(
   db: DatabaseSync,
@@ -186,16 +177,31 @@ function createStarterComparison(
     });
 }
 
-/** For texts of the teacher. `Person1` stays free: in submissions that is the author. */
-function createTeacherTextFilter(
-  db: DatabaseSync,
-  assignment: ResolvedAssignment,
-): SubmissionPseudonymizer {
+/**
+ * What the teacher wrote, with names replaced. The title may name a class of the starter files, so
+ * they always belong to it. `Person1` stays free: in submissions that is the author.
+ */
+function readTeacherTexts(db: DatabaseSync, assignment: ResolvedAssignment) {
   const nobody = 0;
-  return new SubmissionPseudonymizer(
+  const filter = new SubmissionPseudonymizer(
     new NameIndex(readAssignmentPeople(db, assignment)),
     nobody,
   );
+  const files = visibleStarterFiles(assignment);
+  const redactions = filter.redactFiles(files.map((file) => ({ ...file, keepPath: true })));
+  return {
+    title: filter.redactText(assignment.title),
+    instructionsMarkdown: filter.redactText(assignment.instructionsMarkdown),
+    starterFiles: files.map((file, index) => {
+      const { content } = redactions[index]!;
+      return {
+        path: file.path,
+        content,
+        readOnly: fileModeOf(file) === "readonly",
+        sha256: sha256Hex(content),
+      };
+    }),
+  };
 }
 
 function summarizeAssignment(
@@ -208,7 +214,7 @@ function summarizeAssignment(
     assignmentId: String(assignment.id),
     courseSlug: assignment.courseSlug,
     slug: assignment.slug,
-    title: createTeacherTextFilter(db, assignment).redactText(assignment.title),
+    title: readTeacherTexts(db, assignment).title,
     moduleKind: assignment.kind,
     visibility: assignment.visibility,
     dueAt: assignment.dueAt,
@@ -225,27 +231,17 @@ function describeAssignment(
   db: DatabaseSync,
   assignment: ResolvedAssignment,
 ): AgentAssignmentContext {
-  const filter = createTeacherTextFilter(db, assignment);
-  const files = visibleStarterFiles(assignment);
-  const redactions = filter.redactFiles(files.map((file) => ({ ...file, keepPath: true })));
+  const { title, instructionsMarkdown, starterFiles } = readTeacherTexts(db, assignment);
   const context = {
     assignmentId: String(assignment.id),
     courseSlug: assignment.courseSlug,
     slug: assignment.slug,
-    title: filter.redactText(assignment.title),
+    title,
     moduleKind: assignment.kind,
     visibility: assignment.visibility,
     dueAt: assignment.dueAt,
-    instructionsMarkdown: filter.redactText(assignment.instructionsMarkdown),
-    starterFiles: files.map((file, index) => {
-      const { content } = redactions[index]!;
-      return {
-        path: file.path,
-        content,
-        readOnly: fileModeOf(file) === "readonly",
-        sha256: sha256Hex(content),
-      };
-    }),
+    instructionsMarkdown,
+    starterFiles,
     hasHiddenTests: readStarterFiles({ config_json: assignment.configJson }).some(
       (file) => fileModeOf(file) === "hidden",
     ),
@@ -256,9 +252,9 @@ function describeAssignment(
 function readLatestCheck(
   db: DatabaseSync,
   workspaceId: number,
-  reportFilter: ReportFilter,
+  createReportFilter: SubmissionPseudonymizer["createReportFilter"],
 ): AgentLatestCheck | null {
-  const run = readLatestVerificationRun(db, workspaceId, reportFilter);
+  const run = readLatestVerificationRun(db, workspaceId, createReportFilter);
   if (run === null) {
     return null;
   }
@@ -448,7 +444,7 @@ export function registerAgentAssignmentRoutes(
         const isUnchanged = createStarterComparison(db, assignment);
         const readSubmission = createSubmissionReader(db, assignment);
         const submissions = page.map(({ head, contentRevision, pending }): AgentSubmission => {
-          const { files, reportFilter } = readSubmission(head.id, head.ownerId);
+          const { files, createReportFilter } = readSubmission(head.id, head.ownerId);
           return {
             submissionId: submissionIdOf(ctx, assignment.id, head.id),
             moduleKind: head.kind,
@@ -457,7 +453,7 @@ export function registerAgentAssignmentRoutes(
             showcaseOptOut: head.showcaseOptOut,
             unchangedFromStarter: isUnchanged(head),
             pending,
-            latestCheck: readLatestCheck(db, head.id, reportFilter),
+            latestCheck: readLatestCheck(db, head.id, createReportFilter),
             files: files.map(({ redaction, readOnly, sha256, updatedAt }) => ({
               path: { untrusted: redaction.path },
               content: { untrusted: redaction.content },
