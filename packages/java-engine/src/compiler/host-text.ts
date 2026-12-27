@@ -33,7 +33,7 @@ import {
 } from "./java-regex.js";
 
 /** Longest text a single call may build; the heap quota does not count characters. */
-const MAX_TEXT_LENGTH = 1 << 24;
+export const MAX_TEXT_LENGTH = 1 << 24;
 
 /** Same default as `StagePrng` in `@oide/stage`, so all languages draw the same numbers. */
 export const DEFAULT_RANDOM_SEED = 0x5eed1234;
@@ -171,6 +171,8 @@ export function createTextHostFunctions(
     if (lastPattern?.source !== pattern) {
       lastPattern = { source: pattern, regex: compileJavaRegex(pattern) };
     }
+    // A single search can take long: let the caller look at the clock afterwards.
+    ctx.vm.requestYield();
     const parts = splitJavaString(text, pattern, lastPattern.regex, limit);
     const array = ctx.heap.allocRefArray(parts.length);
     if (array === null) throw outOfMemory("Das Ergebnis von split");

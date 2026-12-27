@@ -426,4 +426,11 @@ describe("Silent-Pass-Immune JUnit 5 Runner (@oide/java-engine/stdlib)", () => {
     expect(names(new Set(["ws:///OpenTest.java"]))).toEqual(["open:passed"]);
     expect(names(new Set())).toEqual([]);
   });
+
+  it("does not offer a time limit, which tests do not have", () => {
+    const source = `import org.junit.jupiter.api.*;
+class T { @Test void ok() { Assertions.assertTrue(true); } }`;
+    // @ts-expect-error -- a silently ignored `timeLimitMs` would look like a working limit
+    expect(runJUnitTests(source, { timeLimitMs: 1000 }).passed).toBe(1);
+  });
 });
