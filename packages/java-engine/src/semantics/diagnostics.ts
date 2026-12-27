@@ -552,7 +552,7 @@ export function diagMisplacedStatement(
   span: TextSpan,
   lineIndex: LineIndex,
   keyword: "break" | "continue" | "return" | "yield",
-  place: "switchExpression" | "outsideSwitchExpression" | "initializer",
+  place: "switchExpression" | "outsideSwitchExpression" | "initializer" | "recordConstructor",
   nodeId?: number,
 ): Diagnostic {
   const texts = {
@@ -567,6 +567,10 @@ export function diagMisplacedStatement(
     initializer: [
       `'${keyword}' ist in einem Initialisierungsblock nicht erlaubt.`,
       "Der Block gehört zu keiner Methode. Er läuft immer bis zum Ende.",
+    ],
+    recordConstructor: [
+      `'${keyword}' ist in einem Record-Konstruktor ohne Parameterliste nicht erlaubt.`,
+      "Er läuft immer bis zum Ende und speichert dort die Werte. Schreibe die übrigen Anweisungen in ein 'if'.",
     ],
   } as const;
   const [headline, message] = texts[place];
@@ -925,5 +929,51 @@ export function diagInterfaceMethodOnObject(
     headline: `'${methodName}' ist eine statische Methode des Interfaces '${interfaceName}'.`,
     message: `Rufe sie über das Interface auf: ${interfaceName}.${methodName}(...)`,
     jlsRef: "JLS §15.12.3",
+  });
+}
+
+/** The left side of an assignment, or the operand of `++` and `--`, cannot store a value. */
+export function diagNotAVariable(uri: FileUri, span: TextSpan, lineIndex: LineIndex, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J221",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: "Diese Stelle kann keinen neuen Wert bekommen.",
+    message:
+      "Nur Variablen, Attribute und Elemente eines Arrays lassen sich ändern. Die Länge eines Arrays und Konstanten wie Math.PI stehen fest.",
+    jlsRef: "JLS §15.26",
+  });
+}
+
+export function diagNotAStatement(uri: FileUri, span: TextSpan, lineIndex: LineIndex, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J222",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: "Das ist ein Wert, aber keine Anweisung.",
+    message: "Speichere den Wert in einer Variablen, gib ihn aus oder lass die Zeile weg.",
+    jlsRef: "JLS §14.8",
+  });
+}
+
+/** `case x` with a value that is only known when the program runs. */
+export function diagNotConstant(uri: FileUri, span: TextSpan, lineIndex: LineIndex, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J223",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: "Hinter 'case' muss ein fester Wert stehen.",
+    message:
+      "Erlaubt sind Zahlen, Zeichen, Texte und Konstanten, zum Beispiel final int GRENZE = 10; Vergleiche veränderliche Werte mit 'if'.",
+    jlsRef: "JLS §14.11.1",
   });
 }

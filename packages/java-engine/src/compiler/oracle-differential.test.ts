@@ -3080,7 +3080,173 @@ const LANGUAGE_CASES: readonly (Pick<DifferentialCase, "name" | "expectException
       public class Main { public static void main(String[] args) { System.out.println("ok"); } }
     `,
   },
+  {
+    name: "escapes next to quotation marks in text blocks",
+    source: String.raw`
+      public class Main {
+        static void show(String s) { System.out.println("[" + s + "]" + s.length()); }
+        public static void main(String[] args) {
+          show("""
+              ""\n"
+              """);
+          show("""
+              ""\""
+              """);
+          show("""
+              "\"""
+              """);
+          show("""
+              ""\t"" \"""a""\"""");
+          show("""
+              \""" ""\
+              "x"" \\""");
+        }
+      }
+    `,
+  },
+  {
+    name: "a switch with char and int as a value and as an argument",
+    source: `
+      public class Main {
+        static final int LETTER = 60 + 5;
+        static void show(char c) { System.out.println("char " + c); }
+        static void show(int i) { System.out.println("int " + i); }
+        public static void main(String[] args) {
+          for (int x = 1; x <= 2; x++) {
+            var octal = switch (x) { case 1 -> 'a'; default -> 0177777; };
+            System.out.println(octal == 'a' ? "" + octal : "" + (int) octal);
+            var tooLarge = switch (x) { case 1 -> 'a'; default -> 0200000; };
+            System.out.println(tooLarge);
+            var hex = switch (x) { case 1 -> 'a'; default -> 0x4_1; };
+            System.out.println(hex);
+            var negative = switch (x) { case 1 -> 'a'; default -> -1; };
+            System.out.println(negative);
+            var constant = switch (x) { case 1 -> 'a'; default -> LETTER; };
+            System.out.println(constant);
+            System.out.println(switch (x) { case 1 -> 'a'; default -> 65; });
+            System.out.println(switch (x) { case 1 -> 'a'; default -> 0; });
+            System.out.println((switch (x) { case 1: yield 'a'; default: yield 65; }));
+            System.out.println("" + switch (x) { case 1 -> 'a'; default -> 65; });
+            show(switch (x) { case 1 -> 'a'; default -> 65; });
+            show(switch (x) { case 1 -> 'a'; default -> 'b'; });
+            char c = switch (x) { case 1 -> 'a'; default -> 65; };
+            show(c);
+          }
+        }
+      }
+    `,
+  },
+  {
+    name: "a conditional expression with char, int, Integer, null and text",
+    source: `
+      public class Main {
+        static void show(Object o) { System.out.println(o instanceof Integer ? "Integer " + o : "Object " + o); }
+        public static void main(String[] args) {
+          final int letter = 'A';
+          int number = 65;
+          Integer object = 7;
+          for (int i = 0; i < 2; i++) {
+            boolean b = i == 0;
+            System.out.println(b ? 'z' : 65);
+            System.out.println(b ? 0x41 : 'z');
+            System.out.println(b ? 'z' : letter + 1);
+            System.out.println(b ? 'z' : number);
+            System.out.println(b ? 'z' : -1);
+            System.out.println(b ? 'z' : 65536);
+            System.out.println(b ? 'z' : object);
+            System.out.println(b ? 5 : null);
+            System.out.println(b ? "text" : 5);
+            show(b ? 5 : null);
+            show(b ? 5 : "text");
+          }
+        }
+      }
+    `,
+  },
+  {
+    name: "assignments to variables in parentheses",
+    source: `
+      public class Main {
+        static int calls = 0;
+        int field = 1;
+        static int next() { return calls++; }
+        public static void main(String[] args) {
+          int x = 1;
+          (x) = 2;
+          (x)++;
+          --((x));
+          int[] a = {10, 20};
+          (a[0]) += 5;
+          (a[next()])++;
+          (calls) *= 3;
+          Main m = new Main();
+          (m.field) = 4;
+          ((m).field)--;
+          String s = "a";
+          (s) += "b";
+          char c = 'a';
+          (c)++;
+          Integer w = 5;
+          (w) = 6;
+          int sum = (x) = 7;
+          System.out.println(x + " " + a[0] + " " + calls + " " + m.field + s + c + w + sum + (x)++ + ++(x));
+        }
+      }
+    `,
+  },
+  {
+    name: "classes nobody uses with a negative or huge array",
+    source: `
+      class Negative { static int[] a = new int[0x80000000]; }
+      class Octal { static int[] a = new int[037777777777]; }
+      class Binary { static int[][] a = new int[2][0b11111111111111111111111111111111]; }
+      class Huge { static long[] a = new long[2000000000]; }
+      class Product { static int[][] a = new int[100000][100000]; }
+      class Nested { static int[][] a = {new int[0xFFFFFFFF]}; }
+      public class Main { public static void main(String[] args) { System.out.println("ok"); } }
+    `,
+  },
+  {
+    name: "enums whose constructor changes another object",
+    source: `
+      enum Dead {
+        A;
+        int x;
+        static Dead boom() { System.out.println("boom"); return null; }
+        Dead() { boom().x = 1; }
+      }
+      class Item { int v; }
+      enum Shared {
+        A, B;
+        int own;
+        Shared() { (this.own) = 3; }
+      }
+      public class Main {
+        public static void main(String[] args) { System.out.println("ok " + Shared.B.own); }
+      }
+    `,
+  },
+  {
+    name: "loops with several labels",
+    source: `
+      public class Main {
+        static int f(int x) { a: b: do { if (x++ < 3) continue b; if (x == 9) break a; return x; } while (true); return -1; }
+        static int g(int x) { a: b: while (true) { if (x++ < 3) continue b; return x; } }
+        static int h(int x) { a: b: do { if (x > 0) { return 1; } return 2; } while (x > 10); }
+        public static void main(String[] args) { System.out.println(f(0) + " " + g(0) + " " + h(0)); }
+      }
+    `,
+  },
+  {
+    name: "Interface.super.toString() without an own declaration",
+    source: `
+      interface I { default int f() { return 1; } }
+      class A implements I { public String toString() { return I.super.toString().startsWith("A@") + "" + I.super.f(); } }
+      public class Main { public static void main(String[] args) { System.out.println(new A()); } }
+    `,
+  },
 ];
+
 
 /** Java refuses to compile each of these programs, and so does the workshop. */
 const LANGUAGE_COMPILE_ERROR_CASES: readonly (readonly [name: string, declarations: string, statements: string])[] = [
@@ -3168,6 +3334,33 @@ const LANGUAGE_COMPILE_ERROR_CASES: readonly (readonly [name: string, declaratio
   ["a class behind implements", "class A { } class B implements A { }", ""],
   ["a type argument outside of its bound", "interface I { } class C<T extends I> { } class X { }", "C<X> c = null;"],
   ["a class name as a value", "", "System.out.println(Character);"],
+  ["an assignment to the length of an array", "", "int[] a = {1}; a.length = 5;"],
+  ["a larger length of an array", "", "int[] a = {1}; a.length++;"],
+  ["an assignment to a constant of Java", "", "Math.PI = 3.0;"],
+  ["an assignment to a call", "class A { static int f() { return 1; } }", "A.f() = 2;"],
+  ["an assignment to a number", "", "5 = 2;"],
+  ["an assignment to a sum", "", "int x = 1; x + 1 = 2;"],
+  ["an assignment behind a condition without parentheses", "", "int x = 1; int y = 2; int z = x > 0 ? x : y = 3;"],
+  ["an assignment to an assignment", "", "int x = 1; (x = 2) = 3;"],
+  ["++ behind ++", "", "int x = 1; x++++;"],
+  ["++ in front of a call", "class A { static int f() { return 1; } }", "++A.f();"],
+  ["an assignment to a constant in parentheses", "", "final int x = 1; (x) = 2;"],
+  ["an assignment to this", "class A { void f() { this = null; } }", ""],
+  ["a value as a statement", "", "int x = 1; x;"],
+  ["a value in parentheses as a statement", "", "int x = 1; (x++);"],
+  ["a value in the head of a loop", "", "for (int i = 0; i < 3; i + 1) { }"],
+  ["a value as a case of a switch without result", "", "switch (args.length) { case 0 -> 5; default -> { } }"],
+  ["a variable behind case", "", "int x = 1; switch (args.length) { case x: }"],
+  ["a call behind case", "", 'switch ("a") { case "a".trim(): }'],
+  ["super as a value", "class A { Object f() { return super; } }", ""],
+  ["instanceof with a class that cannot fit", "class A { }", 'System.out.println(new A() instanceof String);'],
+  ["an int from a switch as a char argument", "class A { static void f(char c) { } }", "A.f(switch (args.length) { case 0 -> 'a'; default -> 65; });"],
+  ["continue with the outer one of two labels", "class A { static int f(int x) { a: b: do { if (x > 0) continue a; return 1; } while (x > 10); } }", ""],
+  ["break with the outer one of two labels", "class A { static int f(int x) { a: b: while (true) { if (x > 0) break a; } } }", ""],
+  ["break in a switch with the outer one of two labels", "class A { static int f(int x) { a: b: switch (x) { case 1: break a; default: return 1; } } }", ""],
+  ["Interface.super.toString() declared without a body", "interface I { String toString(); } class A implements I { public String toString() { return I.super.toString(); } }", ""],
+  ["Interface.super.equals() declared in a super interface", "interface I { boolean equals(Object o); } interface J extends I { } class A implements J { boolean f() { return J.super.equals(null); } }", ""],
+  ["return in the short constructor of a record", "record P(int x) { P { if (x < 0) return; } }", ""],
 ];
 
 const LANGUAGE_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
@@ -3280,6 +3473,7 @@ describe("End-to-End Java-to-Bytecode Execution & OpenJDK 25 Differential Oracle
       if (tc.expectCompileError) {
         expect(engineRes.compiled).toBe(false);
         expect(engineRes.exitStatus).toBe("compile_error");
+        expect(engineRes.diagnostics.filter((d) => d.severity === "error")).not.toEqual([]);
       } else if (tc.expectException) {
         expect(engineRes.compiled, JSON.stringify(engineRes.diagnostics)).toBe(true);
         expect(engineRes.exitStatus).toBe("trap");

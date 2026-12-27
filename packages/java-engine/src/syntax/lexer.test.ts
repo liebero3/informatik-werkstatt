@@ -120,6 +120,13 @@ describe("Java 21 Zero-Alloc Lexer", () => {
     expect(j019[2]!.quickFixes[0]!.edits[0]!.newText).toBe("'");
   });
 
+  it.each([String.raw`""\n"`, String.raw`""\""`, String.raw`"\"""`, String.raw`""\t""\"`])(
+    "accepts the escape between the quotation marks %s in a text block",
+    (text) => {
+      expect(lexJava(`String s = """\n    ${text}\n    """;`).diagnostics).toEqual([]);
+    },
+  );
+
   it("extracts all 4 comment directives accurately", () => {
     const src = [
       "//   NICHT   ZEIGEN  ",
