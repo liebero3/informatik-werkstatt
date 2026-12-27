@@ -263,6 +263,14 @@ function getOwn(obj: Record<string, unknown>, key: string): unknown {
   return Object.hasOwn(obj, key) ? obj[key] : undefined;
 }
 
+/**
+ * Carries fields over that this version does not know, so editing a file never drops them.
+ * They are not validated and have no effect here.
+ */
+function withUnknownFields<T extends object>(raw: Record<string, unknown>, parsed: T): T {
+  return { ...raw, ...parsed };
+}
+
 export function isValidVariableName(name: unknown): name is string {
   if (typeof name !== "string") {
     return false;
@@ -402,7 +410,9 @@ function parseBlockList(
       });
       break;
     }
-    result.push(parseBlockNode(raw[i], `${path}[${i}]`, depth, state));
+    const rawBlock: unknown = raw[i];
+    const block = parseBlockNode(rawBlock, `${path}[${i}]`, depth, state);
+    result.push(isPlainRecord(rawBlock) ? withUnknownFields(rawBlock, block) : block);
   }
   return result;
 }
@@ -733,13 +743,15 @@ function parseInternal(input: unknown): {
       }
 
       const blocks = parseBlockList(getOwn(fRaw, "blocks"), `${fPath}.blocks`, 1, state);
-      fibers.push({
-        id,
-        trigger,
-        ...(key !== undefined ? { key } : {}),
-        ...(eventName !== undefined ? { eventName } : {}),
-        blocks,
-      });
+      fibers.push(
+        withUnknownFields(fRaw, {
+          id,
+          trigger,
+          ...(key !== undefined ? { key } : {}),
+          ...(eventName !== undefined ? { eventName } : {}),
+          blocks,
+        }),
+      );
     }
   }
 
@@ -760,22 +772,22 @@ function parseInternal(input: unknown): {
           message: "'meta.showcaseOptOut' must be a boolean.",
         });
       }
-      meta = {
+      meta = withUnknownFields(rawMeta, {
         ...(typeof rawTitle === "string" ? { title: rawTitle } : {}),
         ...(typeof rawOptOut === "boolean" ? { showcaseOptOut: rawOptOut } : {}),
-      };
+      });
     }
   }
 
   const valid = state.issues.length === 0;
   const doc: BlockProgramDocument | null = valid
-    ? {
+    ? withUnknownFields(raw, {
         schema: BLOCKS_SCHEMA_VERSION,
         mode,
         ...(gridMap !== undefined ? { gridMap } : {}),
         fibers,
         ...(meta !== undefined ? { meta } : {}),
-      }
+      })
     : null;
 
   return {
