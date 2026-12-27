@@ -47,6 +47,7 @@ import {
   ASSIGNMENT_ACCESS_SQL,
   LEARNER_SQL,
   SUBMISSIONS_NOTICE,
+  assignmentAccessParams,
   checkAssignmentAccess,
   createSubmissionReader,
   resolveAccessibleAssignment,
@@ -250,9 +251,9 @@ function describeAssignment(
 function readLatestCheck(
   db: DatabaseSync,
   workspaceId: number,
-  redactText: (text: string) => string,
+  redactReport: (text: string) => string,
 ): AgentLatestCheck | null {
-  const run = readLatestVerificationRun(db, workspaceId, redactText);
+  const run = readLatestVerificationRun(db, workspaceId, redactReport);
   if (run === null) {
     return null;
   }
@@ -316,11 +317,11 @@ export function registerAgentAssignmentRoutes(
         const rows = db
           .prepare(
             `${ASSIGNMENT_ACCESS_SQL}
-              WHERE a.id > ? AND (? IS NULL OR c.slug = ?)
+                AND a.id > ? AND (? IS NULL OR c.slug = ?)
               ORDER BY a.id`,
           )
           .all(
-            ctx.ownerUserId,
+            ...assignmentAccessParams(ctx),
             Number(query.cursor ?? 0),
             query.courseSlug ?? null,
             query.courseSlug ?? null,
@@ -439,7 +440,7 @@ export function registerAgentAssignmentRoutes(
         const isUnchanged = createStarterComparison(db, assignment);
         const readSubmission = createSubmissionReader(db, assignment);
         const submissions = page.map(({ head, contentRevision, pending }): AgentSubmission => {
-          const { files, redactText } = readSubmission(head.id, head.ownerId);
+          const { files, redactReport } = readSubmission(head.id, head.ownerId);
           return {
             submissionId: submissionIdOf(ctx, assignment.id, head.id),
             moduleKind: head.kind,
@@ -448,7 +449,7 @@ export function registerAgentAssignmentRoutes(
             showcaseOptOut: head.showcaseOptOut,
             unchangedFromStarter: isUnchanged(head),
             pending,
-            latestCheck: readLatestCheck(db, head.id, redactText),
+            latestCheck: readLatestCheck(db, head.id, redactReport),
             files: files.map(({ redaction, readOnly, sha256, updatedAt }) => ({
               path: { untrusted: redaction.path },
               content: { untrusted: redaction.content },
@@ -501,10 +502,13 @@ export function registerAgentAssignmentRoutes(
         const heads = new Map(
           readSubmissionHeads(db, assignment.id).map((head) => [head.id, head]),
         );
+        // The last parameter is the current state: once acknowledged, a late answer for an older
+        // one must not reopen it.
         const store = db.prepare(
           `INSERT INTO agent_acks (key_id, workspace_id, content_revision) VALUES (?, ?, ?)
            ON CONFLICT (key_id, workspace_id) DO UPDATE
-              SET content_revision = excluded.content_revision, acked_at = excluded.acked_at`,
+              SET content_revision = excluded.content_revision, acked_at = excluded.acked_at
+            WHERE agent_acks.content_revision != ?`,
         );
         return acks.map(({ submissionId, contentRevision }, index): AgentAckResult => {
           const reject = (
@@ -522,12 +526,13 @@ export function registerAgentAssignmentRoutes(
           if (head.aiOptOut) {
             return reject("ai_opt_out_enforced", AI_OPT_OUT_MESSAGE);
           }
-          store.run(ctx.id, workspaceId, contentRevision);
+          const current = revisionOf(ctx, head);
+          store.run(ctx.id, workspaceId, contentRevision, current);
           return {
             index,
             submissionId,
             status: "acknowledged",
-            isCurrent: contentRevision === revisionOf(ctx, head),
+            isCurrent: contentRevision === current,
           };
         });
       }, "agent:acknowledge");

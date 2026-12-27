@@ -570,6 +570,21 @@ describe("pseudonymising submissions", () => {
     expect(redact("A.java", '"\\nanna@preview.local"')).toBe('"\\nperson1@example.invalid"');
   });
 
+  it("names classes in reports the way the files do", () => {
+    const pseudonymizer = new SubmissionPseudonymizer(new NameIndex(PEOPLE), 1);
+    pseudonymizer.redactFiles([
+      { path: "AnnaLoesung.java", content: "class AnnaLoesung { MaxHeap heap; }" },
+    ]);
+    expect(pseudonymizer.redactReport("AnnaLoesung.test1: 'MaxHeap' fehlt")).toBe(
+      "Person1Loesung.test1: 'MaxHeap' fehlt",
+    );
+    expect(pseudonymizer.redactText("Siehe AnnaLoesung")).toBe("Siehe Person1Loesung");
+    // The file of this class has been deleted since. "max" alone may be anything.
+    expect(pseudonymizer.redactReport("BenLoesung.test1: max, Anna, AnnaLoesung.java")).toBe(
+      "Person2Loesung.test1: max, Person 1, Person1Loesung.java",
+    );
+  });
+
   it("knows a surname in the spelling of everybody who has it", () => {
     const people = [person(1, "Tom", "Mcdonald"), person(2, "Tim", "McDonald")];
     for (const spelling of ["Mcdonald", "McDonald", "MCDONALD"]) {

@@ -132,7 +132,7 @@ export interface VerificationRun extends VerificationDetails {
   readonly failedTests: number;
 }
 
-/** The run that has the details. `redactText` is applied to every text of the details. */
+/** The run that has the details. `redactText` is applied to every text learners can influence. */
 export function readLatestVerificationRun(
   db: DatabaseSync,
   workspaceId: number,
@@ -157,11 +157,20 @@ export function readLatestVerificationRun(
   if (row === undefined || row.state_sha256 === null) {
     return null;
   }
-  const details = JSON.parse(row.details_json, (_key, value: unknown) =>
-    typeof value === "string" ? redactText(value) : value,
-  ) as VerificationDetails;
+  const details = JSON.parse(row.details_json) as VerificationDetails;
   return {
     ...details,
+    summary: redactText(details.summary),
+    tests: details.tests.map((test) => ({
+      ...test,
+      name: redactText(test.name),
+      ...(test.message !== undefined ? { message: redactText(test.message) } : {}),
+    })),
+    diagnostics: details.diagnostics.map((diagnostic) => ({
+      ...diagnostic,
+      message: redactText(diagnostic.message),
+      ...(diagnostic.file !== undefined ? { file: redactText(diagnostic.file) } : {}),
+    })),
     checkedAt: row.created_at,
     state: row.state_sha256,
     totalTests: row.overall,

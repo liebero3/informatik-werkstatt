@@ -207,7 +207,10 @@ export interface AssignmentAccessRow {
   readonly owner_role: string | null;
 }
 
-/** Continue with a condition; the first parameter is the owner of the key. */
+/**
+ * Assignments of the school of the key; those of other schools must not influence an answer.
+ * Continue with further conditions; `assignmentAccessParams` come first.
+ */
 export const ASSIGNMENT_ACCESS_SQL = `
   SELECT a.id, a.school_id, a.course_id, a.slug, a.title, a.kind, a.preset, a.visibility,
          a.due_at, a.instructions_md, a.config_json, c.slug AS course_slug,
@@ -220,7 +223,12 @@ export const ASSIGNMENT_ACCESS_SQL = `
          (SELECT cm.role FROM course_memberships cm
            WHERE cm.course_id = a.course_id AND cm.user_id = ?) AS owner_role
     FROM assignments a
-    JOIN courses c ON c.id = a.course_id`;
+    JOIN courses c ON c.id = a.course_id
+   WHERE (? OR a.school_id = ?)`;
+
+export function assignmentAccessParams(ctx: AgentKeyContext): readonly [number, number, number] {
+  return [ctx.ownerUserId, ctx.ownerSchoolRole === "system_admin" ? 1 : 0, ctx.schoolId];
+}
 
 /**
  * Decides whether a key may see an assignment:
@@ -316,10 +324,15 @@ export function resolveAccessibleAssignment(
     db
       .prepare(
         `${ASSIGNMENT_ACCESS_SQL}
-          WHERE ${id !== null ? "a.id" : "a.slug"} = ? AND (? IS NULL OR c.slug = ?)
+            AND ${id !== null ? "a.id" : "a.slug"} = ? AND (? IS NULL OR c.slug = ?)
           ORDER BY a.id`,
       )
-      .all(agentCtx.ownerUserId, id ?? reference, courseSlug ?? null, courseSlug ?? null),
+      .all(
+        ...assignmentAccessParams(agentCtx),
+        id ?? reference,
+        courseSlug ?? null,
+        courseSlug ?? null,
+      ),
   ) as unknown as AssignmentAccessRow[];
   const checked = rows.map((row) => checkAssignmentAccess(agentCtx, row));
   const found = checked.filter((result) => result.ok);
@@ -349,6 +362,8 @@ interface PseudonymizedSubmission {
   readonly files: readonly SubmissionFile[];
   /** Replaces names in other texts about this submission. */
   readonly redactText: (text: string) => string;
+  /** The same for messages of an earlier check. */
+  readonly redactReport: (text: string) => string;
 }
 
 interface SubmissionFile {
@@ -407,7 +422,11 @@ export function createSubmissionReader(
       storedSha256: row.content_sha256,
       updatedAt: row.updated_at,
     }));
-    return { files, redactText: (text) => pseudonymizer.redactText(text) };
+    return {
+      files,
+      redactText: (text) => pseudonymizer.redactText(text),
+      redactReport: (text) => pseudonymizer.redactReport(text),
+    };
   };
 }
 

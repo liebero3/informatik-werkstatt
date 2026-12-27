@@ -297,6 +297,21 @@ describe("Agent-API: assignments, context and resuming a run", () => {
       expect((await ask(`/assignments/${reference}/context`, undefined, single)).statusCode).toBe(200);
     });
 
+    it("gives the reason for its own school, whatever slugs other schools have", async () => {
+      const other = await createCourse("2026-27/fremd");
+      const foreignId = Number(await createAssignment(other, "q1-lds/gesperrt"));
+      const { lastInsertRowid: school } = run("INSERT INTO schools (slug, name) VALUES ('fremd', 'Fremd')");
+      run("UPDATE courses SET school_id = ? WHERE id = ?", Number(school), other);
+      run("UPDATE assignments SET school_id = ? WHERE id = ?", Number(school), foreignId);
+      await createAssignment(courseId, "q1-lds/gesperrt");
+      const elsewhere = createKey({ allowedCourses: ["2026-27/q1-gk2"] });
+      const res = await ask("/assignments/q1-lds%2Fgesperrt/context", undefined, elsewhere);
+      expect(res.statusCode, res.body).toBe(403);
+      expect(res.json()).toMatchObject({ code: "course_not_allowed" });
+      expect((await ask(`/assignments/${foreignId}/context`)).statusCode).toBe(404);
+      expect((await list()).assignments.map((a) => a.assignmentId)).not.toContain(String(foreignId));
+    });
+
     it("accepts slugs of the full length", async () => {
       const long = `${"a".repeat(60)}/${"b".repeat(60)}/${"c".repeat(60)}`;
       const id = await createAssignment(courseId, long);
@@ -555,6 +570,18 @@ describe("Agent-API: assignments, context and resuming a run", () => {
       expect((await submissions("?pending=1")).submissions).toHaveLength(1);
     });
 
+    it("is not undone by a late one for an older state", async () => {
+      await open(anna);
+      const older = (await submissions()).submissions[0]!;
+      await save(anna, "public class Queue { }");
+      const current = (await submissions()).submissions[0]!;
+      await acknowledge(current);
+      expect((await acknowledge(older)).json()).toMatchObject({
+        results: [{ status: "acknowledged", isCurrent: false }],
+      });
+      expect((await submissions("?pending=1")).submissions).toEqual([]);
+    });
+
     it("judges every entry on its own", async () => {
       await open(anna);
       await open(ben);
@@ -626,6 +653,24 @@ describe("Agent-API: assignments, context and resuming a run", () => {
       expect(latest.passed).toBe(false);
     });
 
+    it("name classes the way the files do, and hide those that are gone", async () => {
+      const wsId = (await open(anna)).id;
+      const created = await call(anna, "POST", `/workspaces/${wsId}/files`, {
+        path: "AnnabellLoesung.java",
+        content:
+          "class AnnabellLoesung { @Test void test1() { Assertions.assertEquals(1, 2); } }",
+      });
+      expect(created.statusCode, created.body).toBe(201);
+      await grade(anna, wsId);
+      const names = async () => (await check())!.details.untrusted.tests.map((test) => test.name);
+      expect(await names()).toContain("Person1Loesung.test1");
+
+      const { id } = (await open(anna)).files.find((file) => file.path === "AnnabellLoesung.java")!;
+      expect((await call(anna, "DELETE", `/workspaces/${wsId}/files/${id}`)).statusCode).toBe(200);
+      expect(await check()).toMatchObject({ isCurrent: false });
+      expect(await names()).toEqual(expect.arrayContaining(["Person1Loesung.test1", "QueueTest.leer"]));
+    });
+
     it("are outdated when the teacher changes a hidden test", async () => {
       const wsId = (await open(anna)).id;
       await grade(anna, wsId);
@@ -679,6 +724,22 @@ describe("Agent-API: assignments, context and resuming a run", () => {
           userId: anna.userId,
           result,
         });
+
+      it("keep words that are not from the learner", async () => {
+        for (const name of ["info", "timeout"]) {
+          enroll(await login(name, "student"));
+        }
+        const wsId = (await open(anna)).id;
+        record(wsId, stateOf(wsId), {
+          ...TIMEOUT,
+          diagnostics: [{ severity: "info", message: "Hallo info", file: "Queue.java", line: 1 }],
+        });
+        const latest = (await check())!;
+        expect(latest.errorCode).toBe("timeout");
+        expect(latest.details.untrusted.diagnostics).toEqual([
+          { severity: "info", message: "Hallo Person 2", file: "Queue.java", line: 1 },
+        ]);
+      });
 
       it("keep the result for the current files", async () => {
         const wsId = await save(anna, "public class Queue { int size() { while (true); } }");

@@ -614,6 +614,8 @@ export class SubmissionPseudonymizer {
   private readonly index: NameIndex;
   private readonly ownerId: number;
   private renamedFiles: RenamedFiles | undefined;
+  private renamedStems: ReadonlyMap<string, string> = new Map();
+  private contents: readonly string[] = [];
 
   constructor(index: NameIndex, ownerId: number) {
     this.index = index;
@@ -665,6 +667,8 @@ export class SubmissionPseudonymizer {
     });
     this.renamedFiles =
       renamedPaths.size > 0 ? new RenamedFiles([...renamedPaths, ...renamedNames]) : undefined;
+    this.renamedStems = renamedStems;
+    this.contents = files.map((file) => file.content);
     return files.map(
       (file, position) =>
         new Redaction(file, paths[position]!, this.findEdits(file, renamedStems)),
@@ -673,7 +677,25 @@ export class SubmissionPseudonymizer {
 
   /** Free text such as console output. In "prose" a label also marks unknown names: "Autor: …". */
   redactText(text: string, kind: "string" | "prose" = "string"): string {
-    return applyEdits(text, this.findSegmentEdits(text, kind, "prose", new Map()));
+    return applyEdits(text, this.findSegmentEdits(text, kind, "prose", this.renamedStems));
+  }
+
+  /**
+   * Text about the program, such as compiler errors. It may be older than the files and name a
+   * class like `AnnaLoesung` that none of them has any more.
+   */
+  redactReport(text: string): string {
+    const stems = new Map(this.renamedStems);
+    for (const [word] of text.matchAll(IDENTIFIER_RE)) {
+      const isCompound = wordsOf(word, CAMEL_WORD_RE).length > 1;
+      if (isCompound && !stems.has(word) && !this.contents.some((own) => own.includes(word))) {
+        const shown = this.redactPath(word);
+        if (shown !== word) {
+          stems.set(word, shown);
+        }
+      }
+    }
+    return applyEdits(text, this.findSegmentEdits(text, "string", "prose", stems));
   }
 
   redactPath(path: string): string {
