@@ -130,12 +130,16 @@ function parseSandboxOrigin(raw: string, sandboxHost: string): string {
   return url.origin;
 }
 
-/** The sandbox usually sits behind the same proxy as the IDE, so it shares scheme and port. */
-function deriveSandboxOrigin(ideOrigin: string, sandboxHost: string): string {
-  const { protocol, port } = URL.canParse(ideOrigin)
-    ? new URL(ideOrigin)
+/** Origin of another host behind the same proxy: it shares scheme and port with `origin`. */
+export function originOnHost(origin: string, hostname: string): string {
+  const { protocol, port } = URL.canParse(origin)
+    ? new URL(origin)
     : { protocol: "https:", port: "" };
-  const origin = `${protocol}//${sandboxHost}${port === "" ? "" : `:${port}`}`;
+  return `${protocol}//${hostname}${port === "" ? "" : `:${port}`}`;
+}
+
+function deriveSandboxOrigin(ideOrigin: string, sandboxHost: string): string {
+  const origin = originOnHost(ideOrigin, sandboxHost);
   try {
     return parseSandboxOrigin(origin, sandboxHost);
   } catch {

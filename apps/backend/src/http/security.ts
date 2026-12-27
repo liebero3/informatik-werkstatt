@@ -11,7 +11,7 @@ import {
   type SchoolRole,
   type ZoneId,
 } from "@oide/contracts";
-import type { BackendConfig } from "../config.js";
+import { originOnHost, type BackendConfig } from "../config.js";
 import type { AgentKeyContext } from "../agent/agent-auth.js";
 
 export interface RoutePolicy {
@@ -309,9 +309,7 @@ export function buildCspHeader(zone: ZoneId, config: BackendConfig): string {
         config.embedOrigin,
         ...(config.devAuthEnabled
           ? []
-          : config.legacyAliasHosts.map((alias) =>
-              config.ideOrigin.replace(config.ideHost, alias),
-            )),
+          : config.legacyAliasHosts.map((alias) => originOnHost(config.ideOrigin, alias))),
         ...config.lmsOrigins,
       ];
       frameAncestors = Array.from(

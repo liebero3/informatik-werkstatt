@@ -104,7 +104,10 @@ describe("Diffkurs Web Document Model & Zone-4 Sandbox Handshake", () => {
 
   it("takes the sandbox address from the server-provided meta tag, else from the own host", () => {
     const docWith = (meta: object | null) =>
-      ({ querySelector: () => meta }) as unknown as Pick<Document, "querySelector">;
+      ({
+        querySelector: (selector: string) =>
+          selector === 'meta[name="oide-sandbox-origin"]' ? meta : null,
+      }) as unknown as Pick<Document, "querySelector">;
     expect(resolveSandboxUrl(docWith({ content: "https://sandbox.example.org" }))).toBe(
       "https://sandbox.example.org/sandbox.html",
     );
