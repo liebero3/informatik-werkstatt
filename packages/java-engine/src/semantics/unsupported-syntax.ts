@@ -24,11 +24,6 @@ const LOCAL_TYPE: Finding = {
   advice: "Schreibe die Deklaration außerhalb der Methode.",
 };
 
-const VARIABLE_ARGUMENTS: Finding = {
-  feature: "Parameter mit beliebig vielen Werten (...)",
-  advice: "Nimm stattdessen ein Array, zum Beispiel int[] statt int...",
-};
-
 /** The library of the workshop needs these classes of Java. An own class would take their place there, too. */
 export const RESERVED_CLASS_NAMES: readonly string[] = ["String", "Object", "Integer", "Double", "Math", "System"];
 
@@ -124,25 +119,19 @@ function checkNode(node: SyntaxNode, parent: SyntaxNode | null, reservedNames: r
       if (parent?.kind === SyntaxKind.Block || parent?.kind === SyntaxKind.SwitchRule) return LOCAL_TYPE;
       return checkTypeName(node, reservedNames);
 
-    case SyntaxKind.MethodDecl:
     case SyntaxKind.ConstructorDecl:
       if (!hasChild(node, SyntaxKind.TypeParameterList)) return null;
       return {
-        feature: "Methoden mit eigenem Typparameter (<T>)",
-        advice: "Schreibe den Typparameter hinter den Namen der Klasse oder verwende den Typ Object.",
+        feature: "Konstruktoren mit eigenem Typparameter (<T>)",
+        advice: "Schreibe den Typparameter hinter den Namen der Klasse.",
       };
 
-    case SyntaxKind.RecordComponent:
-      return hasToken(node, TokenKind.Ellipsis) ? VARIABLE_ARGUMENTS : null;
-
-    case SyntaxKind.Parameter: {
-      if (!hasToken(node, TokenKind.Ellipsis)) return null;
-      // `main(String... args)` is a common way to write the entry method.
-      const method = parent?.parent ?? null;
-      const isMain =
-        method?.kind === SyntaxKind.MethodDecl && method.tokens().some((t) => t.text === "main");
-      return isMain ? null : VARIABLE_ARGUMENTS;
-    }
+    case SyntaxKind.TypeParameter:
+      if (!hasToken(node, TokenKind.Amp)) return null;
+      return {
+        feature: "mehrere Schranken für einen Typparameter (&)",
+        advice: "Nenne hinter 'extends' nur einen Typ.",
+      };
 
     case SyntaxKind.PrimitiveType:
       if (hasToken(node, TokenKind.ByteKeyword) || hasToken(node, TokenKind.ShortKeyword)) {

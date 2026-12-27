@@ -6,7 +6,14 @@
 
 import type { FileUri } from "../contracts/index.js";
 import { displayThrowableName, qualifiedThrowableName } from "../semantics/java-throwables.js";
-import type { ClassSymbol, JavaType, SemanticModel } from "../semantics/index.js";
+import {
+  isWrapperType,
+  qualifiedInterfaceName,
+  type ClassSymbol,
+  type JavaType,
+  type SemanticModel,
+  typeToString,
+} from "../semantics/index.js";
 import { SyntaxKind, TokenKind, type SyntaxNode } from "../syntax/index.js";
 
 const TYPE_DECLARATIONS: readonly SyntaxKind[] = [
@@ -22,10 +29,27 @@ const PACKAGES: Readonly<Record<string, string>> = {
   HashMap: "java.util",
   Scanner: "java.util",
   InputStream: "java.io",
+  Boolean: "java.lang",
+  Character: "java.lang",
+  Double: "java.lang",
   Integer: "java.lang",
+  Long: "java.lang",
+  Number: "java.lang",
   Object: "java.lang",
   String: "java.lang",
   StringBuilder: "java.lang",
+};
+
+/** Classes inside of `ArrayList` and `HashMap` with the names they have in Java. */
+const COLLECTION_PARTS: Readonly<Record<string, string>> = {
+  $ArrayListIterator: "java.util.ArrayList$Itr",
+  $MapNode: "java.util.HashMap$Node",
+  $KeySet: "java.util.HashMap$KeySet",
+  $Values: "java.util.HashMap$Values",
+  $EntrySet: "java.util.HashMap$EntrySet",
+  $KeyIterator: "java.util.HashMap$KeyIterator",
+  $ValueIterator: "java.util.HashMap$ValueIterator",
+  $EntryIterator: "java.util.HashMap$EntryIterator",
 };
 
 function fileBaseName(uri: FileUri): string {
@@ -71,7 +95,9 @@ export function qualifiedClassNames(model: SemanticModel): ReadonlyMap<string, s
     if (model.classes.get(name)?.uri.startsWith("stdlib:") !== false) names.set(name, `${packageName}.${name}`);
   }
   for (const cls of model.classes.values()) {
-    const libraryName = cls.uri.startsWith("stdlib:") ? qualifiedThrowableName(cls.name) : null;
+    const libraryName = cls.uri.startsWith("stdlib:")
+      ? (COLLECTION_PARTS[cls.name] ?? qualifiedThrowableName(cls.name) ?? qualifiedInterfaceName(displayThrowableName(cls.name)))
+      : null;
     if (libraryName !== null) names.set(cls.name, libraryName);
   }
   return names;
@@ -88,6 +114,7 @@ export function qualifiedTypeName(
 ): string {
   if (type.kind === "primitive") return type.name;
   if (type.kind === "array") return `${qualifiedTypeName(type.element, classNames, { isShort })}[]`;
+  if (isWrapperType(type)) return `java.lang.${typeToString(type)}`;
   const name = type.kind === "class" && classNames.has(type.name) ? type.name : "Object";
   return isShort && (name === "Object" || name === "String") ? name : classNames.get(name)!;
 }

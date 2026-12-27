@@ -34,12 +34,53 @@ public interface Executable {
 }
 `;
 
-/** `throwable`: name of the class `Throwable` of Java in a program with `assertThrows`, otherwise `null`. */
-export function getAssertionsSource(throwable: string | null): string {
-  if (throwable === null) return JUNIT_ASSERTIONS_SOURCE;
-  const end = JUNIT_ASSERTIONS_SOURCE.lastIndexOf("}");
-  return `${JUNIT_ASSERTIONS_SOURCE.slice(0, end)}${assertThrowsMethods(throwable)}}\n${executableSource(throwable)}`;
+export interface AssertionsOptions {
+  /** Name of the class `Throwable` of Java in a program with `assertThrows`, otherwise `null`. */
+  readonly throwable: string | null;
+  /** The program compares values with `assertEquals` or `assertNotEquals`. */
+  readonly comparesValues: boolean;
 }
+
+/** Only with the methods the program can call: most programs are no tests. */
+export function getAssertionsSource({ throwable, comparesValues }: AssertionsOptions): string {
+  const variants = comparesValues ? WRAPPER_VARIANTS : "";
+  if (throwable === null) return withMethods(variants);
+  return `${withMethods(variants + assertThrowsMethods(throwable))}\n${executableSource(throwable)}`;
+}
+
+function withMethods(methods: string): string {
+  return `${JUNIT_ASSERTIONS_SOURCE.slice(0, JUNIT_ASSERTIONS_SOURCE.lastIndexOf("}"))}${methods}}\n`;
+}
+
+/**
+ * `assertEquals(5, list.get(0))`: without these variants Java could not choose between comparing
+ * numbers and comparing objects.
+ */
+function wrapperVariants(simple: string, wrapper: string): string {
+  const pairs = [[simple, wrapper], [wrapper, simple], [wrapper, wrapper]];
+  return ["assertEquals", "assertNotEquals"]
+    .flatMap((method) =>
+      pairs.map(
+        ([first, second]) => `
+  public static void ${method}(${first} expected, ${second} actual) {
+    ${method}((Object) expected, (Object) actual, null);
+  }
+
+  public static void ${method}(${first} expected, ${second} actual, String message) {
+    ${method}((Object) expected, (Object) actual, message);
+  }
+`,
+      ),
+    )
+    .join("");
+}
+
+const WRAPPER_VARIANTS = [
+  wrapperVariants("int", "Integer"),
+  wrapperVariants("long", "Long"),
+  wrapperVariants("double", "Double"),
+  wrapperVariants("char", "Character"),
+].join("");
 
 export const JUNIT_ASSERTIONS_SOURCE = `public class Assertions {
   private static String fmt(String msg, String detail) {
@@ -47,6 +88,12 @@ export const JUNIT_ASSERTIONS_SOURCE = `public class Assertions {
       return msg + " ==> " + detail;
     }
     return detail;
+  }
+
+  private static String simpleClass(Object value) {
+    return value instanceof Integer ? "Integer" : value instanceof Long ? "Long"
+      : value instanceof Double ? "Double" : value instanceof Character ? "Character"
+      : value instanceof Boolean ? "Boolean" : value instanceof String ? "String" : "";
   }
 
   public static void fail() {
@@ -157,18 +204,6 @@ export const JUNIT_ASSERTIONS_SOURCE = `public class Assertions {
     }
   }
 
-  public static void assertEquals(boolean expected, boolean actual) {
-    assertEquals(expected, actual, null);
-  }
-
-  public static void assertEquals(boolean expected, boolean actual, String message) {
-    if (expected != actual) {
-      OideInternal.failAssertion(
-        fmt(message, "expected: <" + expected + "> but was: <" + actual + ">")
-      );
-    }
-  }
-
   public static void assertEquals(char expected, char actual) {
     assertEquals(expected, actual, null);
   }
@@ -208,9 +243,14 @@ export const JUNIT_ASSERTIONS_SOURCE = `public class Assertions {
     if (expected != null && actual != null && expected.equals(actual)) {
       return;
     }
-    OideInternal.failAssertion(
-      fmt(message, "expected: <" + expected + "> but was: <" + actual + ">")
-    );
+    String expectedText = "<" + expected + ">";
+    String actualText = "<" + actual + ">";
+    if (expected != null && actual != null && expectedText.equals(actualText)) {
+      // A \`Long\` with the value 5 is not equal to an \`Integer\` with the value 5.
+      expectedText = simpleClass(expected) + expectedText;
+      actualText = simpleClass(actual) + actualText;
+    }
+    OideInternal.failAssertion(fmt(message, "expected: " + expectedText + " but was: " + actualText));
   }
 
   public static void assertNotEquals(int unexpected, int actual) {
@@ -233,16 +273,21 @@ export const JUNIT_ASSERTIONS_SOURCE = `public class Assertions {
     }
   }
 
-  public static void assertNotEquals(boolean unexpected, boolean actual) {
-    assertNotEquals(unexpected, actual, null);
+  public static void assertNotEquals(double unexpected, double actual) {
+    assertNotEquals((Object) unexpected, (Object) actual, null);
   }
 
-  public static void assertNotEquals(boolean unexpected, boolean actual, String message) {
-    if (unexpected == actual) {
-      OideInternal.failAssertion(fmt(message, "expected: not equal but was: <" + actual + ">"));
-    }
+  public static void assertNotEquals(double unexpected, double actual, String message) {
+    assertNotEquals((Object) unexpected, (Object) actual, message);
   }
 
+  public static void assertNotEquals(char unexpected, char actual) {
+    assertNotEquals((Object) unexpected, (Object) actual, null);
+  }
+
+  public static void assertNotEquals(char unexpected, char actual, String message) {
+    assertNotEquals((Object) unexpected, (Object) actual, message);
+  }
   public static void assertNotEquals(Object unexpected, Object actual) {
     assertNotEquals(unexpected, actual, null);
   }

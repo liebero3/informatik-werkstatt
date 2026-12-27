@@ -64,6 +64,6 @@ export {
   type SyntaxDiagnosticInput,
 } from "./diagnostics.js";
 
-export { findNumberProblem, readTextLiteral, type LiteralProblem, type TextLiteralKind } from "./literals.js";
+export { findNumberProblem, parseIntLiteral, readTextLiteral, type LiteralProblem, type TextLiteralKind } from "./literals.js";
 
 export { anonymizeCstSource } from "./anonymize.js";

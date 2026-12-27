@@ -26,6 +26,7 @@ import {
   toJavaUpperCase,
 } from "./java-chars.js";
 import { formatJavaString, JavaFormatError, type JavaFormatArg } from "./java-format.js";
+import { readWrapped } from "./host-wrappers.js";
 import {
   compileJavaRegex,
   JavaRegexError,
@@ -59,7 +60,6 @@ export const JOIN_ARRAY_COUNT = -1;
 
 export interface TextHostDependencies {
   readonly classNamesById: readonly string[];
-  readonly integerClassId: number;
   readonly randomSeed: number;
   allocString(ctx: HostCallContext, text: string): HostCallReturn;
   readString(objId: ObjId, heap: HostCallContext["heap"]): string | null;
@@ -242,9 +242,8 @@ export function createTextHostFunctions(
     const rec = objId === NULL_OBJ_ID ? null : ctx.heap.get(objId);
     if (rec === null) return { type: "null" };
     if (rec.kind !== HeapRecordKind.OBJECT) return { type: "object", className: "Array", text };
-    if (rec.classId === deps.integerClassId) {
-      return { type: "int", value: rec.fieldsNum[0]! | 0 };
-    }
+    const wrapped = readWrapped(rec);
+    if (wrapped !== null) return wrapped.type === "double" ? { ...wrapped, text } : wrapped;
     const className = deps.classNamesById[rec.classId] ?? "Object";
     return { type: "object", className, text };
   }
@@ -368,6 +367,7 @@ export function createTextHostFunctions(
         throw new HostTrap(
           VmTrapKind.NullPointerException,
           "NullPointerException: Das Zeichen-Array ist null",
+          'Cannot read the array length because "value" is null',
         );
       }
       let text = "";

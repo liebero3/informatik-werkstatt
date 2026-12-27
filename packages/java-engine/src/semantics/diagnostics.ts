@@ -84,6 +84,192 @@ export function diagTypeMismatch(
   });
 }
 
+/** `static <T extends Comparable<T>> T max(T a, T b)` called with values that have no such type. */
+export function diagOutsideOfBound(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  callee: string,
+  typeParam: string,
+  bound: string,
+  args: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J201",
+    category: "TYPE_MISMATCH",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `'${callee}' lässt sich mit diesen Werten nicht aufrufen: (${args}).`,
+    message: `Für '${typeParam}' passen nur Typen, die zu '${typeParam} extends ${bound}' gehören. Hier gibt es keinen, der alle Werte aufnimmt.`,
+    jlsRef: "JLS §4.4",
+  });
+}
+
+export function diagMisplacedVarargs(uri: FileUri, span: TextSpan, lineIndex: LineIndex, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J201",
+    category: "TYPE_MISMATCH",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: "Ein Parameter mit '...' muss der letzte sein.",
+    message: "Er nimmt alle Werte auf, die beim Aufruf noch übrig sind. Schreibe ihn ans Ende der runden Klammern.",
+    jlsRef: "JLS §8.4.1",
+  });
+}
+
+/** `for (x : value)` over something that is neither an array nor `Iterable`. */
+export function diagNotIterable(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  type: string,
+  /** The class of the workshop's library, if it is one. */
+  libraryClass: string | null,
+  nodeId?: number,
+): Diagnostic {
+  const loops: Readonly<Record<string, string>> = {
+    List: "Gehe die Liste mit toFirst(), hasAccess(), getContent() und next() durch.",
+    Queue: "Hole die Elemente mit front() und dequeue() heraus, solange isEmpty() nicht gilt.",
+    Stack: "Hole die Elemente mit top() und pop() heraus, solange isEmpty() nicht gilt.",
+    HashMap: "Gehe mit keySet() die Schlüssel, mit values() die Werte oder mit entrySet() beides durch.",
+    Map: "Gehe mit keySet() die Schlüssel, mit values() die Werte oder mit entrySet() beides durch.",
+  };
+  return createSemanticDiagnostic({
+    code: "J201",
+    category: "TYPE_MISMATCH",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Typfehler: 'for (... : ...)' kann '${type}' nicht durchlaufen.`,
+    message:
+      (libraryClass !== null ? loops[libraryClass] : undefined) ??
+      "Hinter dem Doppelpunkt muss ein Array, eine ArrayList oder ein Objekt einer Klasse stehen, die Iterable implementiert.",
+    jlsRef: "JLS §14.14.2",
+  });
+}
+
+export function diagPrimitiveTypeArgument(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  primitive: string,
+  wrapper: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J201",
+    category: "TYPE_MISMATCH",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Typfehler: In spitzen Klammern muss '${wrapper}' statt '${primitive}' stehen.`,
+    message: `Listen und andere generische Klassen speichern nur Objekte. Schreibe '${wrapper}'; Werte vom Typ '${primitive}' wandelt Java dann von selbst um.`,
+    jlsRef: "JLS §4.5.1",
+  });
+}
+
+export function diagTypeArgumentCount(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  className: string,
+  expected: number,
+  actual: number,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J201",
+    category: "TYPE_MISMATCH",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline:
+      expected === 0
+        ? `'${className}' hat keine Typen in spitzen Klammern.`
+        : `'${className}' braucht ${expected === 1 ? "einen Typ" : `${expected} Typen`} in spitzen Klammern, hier ${actual === 1 ? "steht einer" : `stehen ${actual}`}.`,
+    message: expected === 0 ? `Lass <...> hinter '${className}' weg.` : `Passe die Angabe hinter '${className}' an.`,
+    jlsRef: "JLS §4.5",
+  });
+}
+
+/** `new T()`, `new Number()` and the like. */
+export function diagNotCreatable(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  name: string,
+  isTypeParam: boolean,
+  nodeId?: number,
+): Diagnostic {
+  const isAbstract = name === "Number";
+  return createSemanticDiagnostic({
+    code: isTypeParam || isAbstract ? "J201" : "J205",
+    category: isTypeParam || isAbstract ? "TYPE_MISMATCH" : "UNSUPPORTED_FEATURE",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Mit 'new ${name}(...)' lässt sich hier kein Objekt erzeugen.`,
+    message: isTypeParam
+      ? `'${name}' steht für einen Typ, den Java erst beim Aufruf kennt. Übergib ein fertiges Objekt als Parameter.`
+      : isAbstract
+        ? "'Number' ist abstrakt. Verwende zum Beispiel 'Integer' oder 'Double'."
+        : `Weise den Wert direkt zu oder schreibe ${name}.valueOf(...).`,
+  });
+}
+
+/** `new T[10]` and `new ArrayList<String>[10]` (JLS §15.10.1). */
+export function diagGenericArray(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  type: string,
+  erased: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J201",
+    category: "TYPE_MISMATCH",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Java kann kein Array mit Elementen vom Typ '${type}' erzeugen.`,
+    message: `Erzeuge ein Array vom Typ '${erased}' und wandle es um: (${type}[]) new ${erased}[...].`,
+    jlsRef: "JLS §15.10.1",
+  });
+}
+
+/** `o instanceof ArrayList<String>`: objects do not know their type arguments (JLS §15.20.2). */
+export function diagUncheckableType(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  type: string,
+  erased: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J201",
+    category: "TYPE_MISMATCH",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Ob ein Objekt vom Typ '${type}' ist, lässt sich beim Ausführen nicht prüfen.`,
+    message: `Ein Objekt merkt sich nicht, was in spitzen Klammern stand. Prüfe nur auf '${erased}'.`,
+    jlsRef: "JLS §15.20.2",
+  });
+}
+
 export function diagWrongValueCount(
   uri: FileUri,
   span: TextSpan,
@@ -936,6 +1122,8 @@ export type OverridingProblem =
   | { readonly kind: "final" }
   | { readonly kind: "default" }
   | { readonly kind: "visibility"; readonly needed: string }
+  /** `compareTo(Object)` in a class that implements `Comparable<Person>`. */
+  | { readonly kind: "sameErasure"; readonly wanted: string }
   | { readonly kind: "returnType"; readonly own: string; readonly wanted: string };
 
 function explainOverridingProblem(problem: OverridingProblem, inheritedFrom: string): string {
@@ -952,6 +1140,8 @@ function explainOverridingProblem(problem: OverridingProblem, inheritedFrom: str
       return problem.needed === "package"
         ? `In '${inheritedFrom}' ist sie nicht 'private'. Lass 'private' weg.`
         : `In '${inheritedFrom}' ist sie '${problem.needed}'. Schreibe auch hier '${problem.needed}' davor.`;
+    case "sameErasure":
+      return `In '${inheritedFrom}' heißt sie für diese Klasse '${problem.wanted}'. Zur Laufzeit kann Java beide nicht unterscheiden. Verwende dieselben Parameter.`;
     case "returnType":
       return `In '${inheritedFrom}' liefert sie '${problem.wanted}', hier '${problem.own}'. Beide müssen zusammenpassen.`;
   }

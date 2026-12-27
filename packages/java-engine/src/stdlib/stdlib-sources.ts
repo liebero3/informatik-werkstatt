@@ -81,7 +81,8 @@ export function getStdlibSources(
   if (options.includeAssertions !== false && !declaredTypes.has("Assertions")) {
     const hasAssertThrows = !declaredTypes.has("Executable") && userFiles.some((f) => usesAssertThrows(f.source));
     const throwable = hasAssertThrows ? throwableClassName("Throwable", declaredTypes) : null;
-    stdlibFiles.push({ uri: "stdlib:///junit/Assertions.java", source: getAssertionsSource(throwable) });
+    const comparesValues = userFiles.some((f) => /\bassert(?:Not)?Equals\b/.test(f.source));
+    stdlibFiles.push({ uri: "stdlib:///junit/Assertions.java", source: getAssertionsSource({ throwable, comparesValues }) });
   }
   return stdlibFiles;
 }

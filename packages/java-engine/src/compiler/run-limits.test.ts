@@ -293,3 +293,58 @@ public class Main {
     expect(res.stdout).toBe("44850\n");
   });
 });
+
+describe("numbers as objects and iterators", () => {
+  function runWithLibrary(body: string, options: CompileAndRunOptions) {
+    const res = compileAndRunJavaWithStdlib(
+      `class Forever implements Iterable<Integer>, Iterator<Integer> {
+  private int next = 1000;
+  public Iterator<Integer> iterator() { return this; }
+  public boolean hasNext() { return true; }
+  public Integer next() { return next++; }
+}
+public class Main {
+  public static void main(String[] args) {
+    ${body}
+  }
+}`,
+      options,
+    );
+    expect(res.diagnostics).toEqual([]);
+    return res;
+  }
+
+  it("count every step of an endless iterator", () => {
+    const res = runWithLibrary(`for (int i : new Forever()) { }`, { stepBudget: 50_000 });
+    expect(res.exitStatus).toBe("step_limit");
+    expect(res.stepsExecuted).toBe(50_000);
+  });
+
+  it("stop when the time is up", () => {
+    const res = runWithLibrary(`long sum = 0; for (Integer i : new Forever()) { sum += i; }`, { ...TIMED, timeLimitMs: 50 });
+    expect(res.exitStatus).toBe("time_limit");
+  });
+
+  it("stop when the output gets too long", () => {
+    const res = runWithLibrary(`for (Integer i : new Forever()) { System.out.println(i); }`, TIMED);
+    expect(res.exitStatus).toBe("output_limit");
+  });
+
+  it("free numbers nobody uses any more", () => {
+    const res = runWithLibrary(
+      `Integer last = 0; for (Integer i : new Forever()) { last = i; if (i == 201000) break; } System.out.println(last);`,
+      { ...TIMED, heap: { maxHeapObjects: 5_000 } },
+    );
+    expect(res.exitStatus).toBe("ok");
+    expect(res.stdout).toBe("201000\n");
+  });
+
+  it("report a list of numbers that does not fit into the memory", () => {
+    const res = runWithLibrary(
+      `ArrayList<Integer> all = new ArrayList<>(); for (Integer i : new Forever()) { all.add(i); }`,
+      { ...TIMED, heap: { maxHeapObjects: 5_000 } },
+    );
+    expect(res.exitStatus).toBe("trap");
+    expect(res.trap?.kind).toBe(VmTrapKind.OutOfMemoryError);
+  });
+});

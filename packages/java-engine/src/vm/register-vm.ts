@@ -146,6 +146,7 @@ export const VmTrapKind = {
   NegativeArraySizeException: "NegativeArraySizeException",
   ArithmeticException: "ArithmeticException",
   ClassCastException: "ClassCastException",
+  ConcurrentModificationException: "ConcurrentModificationException",
   IllegalArgumentException: "IllegalArgumentException",
   IllegalStateException: "IllegalStateException",
   InputMismatchException: "InputMismatchException",

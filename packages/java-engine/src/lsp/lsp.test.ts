@@ -436,6 +436,50 @@ public class Main {
     });
   });
 
+  describe("Lists, wrapper classes and own generic methods", () => {
+    const inMain = (body: string): string => `public class Main {
+  static int sum(int... values) { return values.length; }
+  static <T extends Comparable<T>> T largest(ArrayList<T> list) { return list.get(0); }
+  public static void main(String[] args) {
+    HashMap<String, Double> prices = new HashMap<>();
+    ArrayList<Integer> list = new ArrayList<>();
+    Integer number = 5;
+    ${body}
+  }
+}`;
+    const details = (receiver: string): string[] => {
+      const source = inMain(receiver);
+      return lsp.getCompletions(URI, source, source.indexOf(`    ${receiver}\n`) + 4 + receiver.length).map((i) => i.detail ?? "");
+    };
+
+    it.each([
+      ["prices.", "Double get(Object key)"],
+      ["prices.", "Set<String> keySet()"],
+      ["prices.", "Set<Entry<String, Double>> entrySet()"],
+      ["prices.keySet().", "Iterator<String> iterator()"],
+      ["prices.entrySet().iterator().next().", "Double getValue()"],
+      ["list.iterator().", "Integer next()"],
+      ["number.", "int compareTo(Integer"],
+      ["largest(list).", "int intValue()"],
+      ["Double.", "double parseDouble(String"],
+    ])("completes `%s` with `%s`", (receiver, expected) => {
+      expect(details(receiver).filter((d) => d.includes(expected))).toHaveLength(1);
+    });
+
+    it("shows any number of values in the signature and keeps that parameter active", () => {
+      const source = inMain(`sum(1, 2, 3);`);
+      const help = lsp.getSignatureHelp(URI, source, source.indexOf("2, 3") + 4);
+      expect(help?.signatures[0]?.label).toContain("sum(int... values)");
+      expect(help?.activeParameter).toBe(0);
+    });
+
+    it("names the element type of a loop over a list", () => {
+      const source = inMain(`for (var entry : prices.entrySet()) { System.out.println(entry); }`);
+      const hover = lsp.getHover(URI, source, source.indexOf("println(entry") + 9);
+      expect(hover?.signature).toContain("Entry<String, Double> entry");
+    });
+  });
+
   describe("Inlay Hints", () => {
     it("emits inferred type hints for `var` and parameter-name hints for multi-arg calls", () => {
       const source = `public class Main {

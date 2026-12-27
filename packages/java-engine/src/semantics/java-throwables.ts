@@ -12,7 +12,7 @@ import { lexJava, TokenKind } from "../syntax/index.js";
 export const THROWABLES_URI = "stdlib:///lang/Throwable.java";
 
 /** Marks a library class whose name the learner uses for a class of their own. */
-const SHADOWED_PREFIX = "$Java$";
+export const SHADOWED_PREFIX = "$Java$";
 
 /** `n`: no argument, `s`: message, `c`: message and cause, `t`: cause. */
 type ConstructorCode = "n" | "s" | "c" | "t";

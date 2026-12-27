@@ -977,6 +977,30 @@ describe("variable values", () => {
       );
   }
 
+  it("shows numbers as objects with value and identity, and the variable of a loop over a list", () => {
+    const values = valuesOf(`public class Main {
+  public static void main(String[] args) {
+    Integer a = 128;
+    Integer b = 128;
+    Double none = null;
+    ArrayList<Double> list = new ArrayList<>();
+    list.add(1.5);
+    for (double d : list) {
+      a++;
+    }
+  }
+}
+`);
+    const all = values.join("\n");
+    const [, first, second] = /a=128 \(Integer #(\d+)\)[^]*b=128 \(Integer #(\d+)\)/.exec(all) ?? [];
+    expect(first).toBeDefined();
+    expect(second).not.toBe(first);
+    expect(all).toContain("none=null");
+    expect(all).toContain(" d=1.5");
+    expect(all).toMatch(/a=129 \(Integer #\d+\)/);
+    expect(all).not.toContain("$");
+  });
+
   it("shows variables of another case once they are assigned", () => {
     const source = (selector: number): string => `public class Main {
   public static void main(String[] args) {
@@ -1120,7 +1144,7 @@ describe("variable values", () => {
   }
 }
 `;
-    const values = valuesOf(source).map((v) => v.replace(/ o=(Objekt )?\S+/, ""));
+    const values = valuesOf(source).map((v) => v.replace(/ o=(?:7 \(Integer #\d+\)|\S+)/, ""));
     expect(values).toEqual([
       "10:",
       "12:",

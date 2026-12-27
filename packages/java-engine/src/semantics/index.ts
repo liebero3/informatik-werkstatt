@@ -11,19 +11,22 @@ export {
   TYPE_INTEGER,
   TYPE_LONG,
   TYPE_NULL,
+  TYPE_NUMBER,
   TYPE_OBJECT,
   TYPE_STRING,
   TYPE_VOID,
   binaryNumericPromotion,
   canCast,
-  computeCallMatchCost,
+  boxedType,
+  describeType,
+  erasedType,
   isAssignable,
   isAssignableStrict,
   isBooleanType,
   isCharArrayType,
   isErrorType,
-  isIntegerType,
   isIntegralType,
+  isNumberType,
   isNumericType,
   isParamsApplicable,
   isParamsApplicableStrict,
@@ -31,15 +34,23 @@ export {
   isReferenceType,
   isStringType,
   isVoidType,
+  isWrapperType,
   makeArrayType,
   makeClassType,
+  sameType,
   substituteTypeParams,
   typeToString,
   typesEqual,
+  typeParamName,
   unaryNumericPromotion,
+  unboxedType,
+  upperBound,
+  WRAPPER_TYPES,
+  wrapperNamed,
+  type ClassType,
   type JavaType,
   type PrimitiveName,
-  type SubtypePredicate,
+  type TypeRelations,
 } from "./types.js";
 
 export {
@@ -66,6 +77,14 @@ export { catchTypeNodes } from "./checked-exceptions.js";
 
 export { displayThrowableName, throwableClassName, usesAssertThrows, usesExceptions } from "./java-throwables.js";
 
+export {
+  INTERFACES_URI,
+  isJavaInterface,
+  qualifiedInterfaceName,
+  withLibraryInterfaces,
+  type JavaInterfaceName,
+} from "./java-interfaces.js";
+
 export { hasBody, MethodResolver } from "./method-resolution.js";
 
 export {
@@ -80,6 +99,7 @@ export {
   type InitializerSymbol,
   type LocalVarSymbol,
   type MethodSymbol,
+  type PackedArguments,
   type ParameterSymbol,
   type ParsedFileUnit,
   type ResolvedSymbol,

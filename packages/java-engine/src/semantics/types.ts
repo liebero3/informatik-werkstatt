@@ -7,16 +7,39 @@
 
 export type PrimitiveName = "int" | "long" | "double" | "boolean" | "char";
 
+interface PrimitiveType {
+  readonly kind: "primitive";
+  readonly name: PrimitiveName;
+  /** See `ClassType`; only `switch` has them. */
+  readonly choices?: readonly JavaType[];
+}
+
+export interface ClassType {
+  readonly kind: "class";
+  /** Of a type parameter: the class its values are treated as, `Object` without `extends`. */
+  readonly name: string;
+  /** Missing for classes without type parameters and for raw types. */
+  readonly typeArgs?: readonly JavaType[];
+  /** `key` of the type parameter this type is. */
+  readonly typeParam?: string;
+  /** Only the wrapper classes of Java have it, not an own class of the same name. */
+  readonly wraps?: PrimitiveName;
+  /**
+   * Only while an expression is checked: its place still decides about the type arguments.
+   * "unknown": nothing else says anything about them, as in `new Name<>()`.
+   */
+  readonly openness?: "adjustable" | "unknown";
+  /** Only while an expression is checked: the types of `a` and `b` in `c ? a : b`, of which each goes to the place itself. */
+  readonly choices?: readonly JavaType[];
+}
+
 export type JavaType =
-  | { readonly kind: "primitive"; readonly name: PrimitiveName }
+  | PrimitiveType
   | { readonly kind: "void" }
   | { readonly kind: "null" }
-  | {
-      readonly kind: "class";
-      readonly name: string;
-      readonly typeArgs?: readonly JavaType[];
-      readonly typeParam?: string;
-    }
+  | ClassType
+  /** Only as a type argument: `?`, `? extends Bound` or `? super Bound`. */
+  | { readonly kind: "wildcard"; readonly bound: JavaType | null; readonly isLower: boolean }
   | { readonly kind: "array"; readonly element: JavaType }
   | { readonly kind: "error" };
 
@@ -28,37 +51,81 @@ export const TYPE_CHAR: JavaType = { kind: "primitive", name: "char" };
 export const TYPE_VOID: JavaType = { kind: "void" };
 export const TYPE_NULL: JavaType = { kind: "null" };
 export const TYPE_ERROR: JavaType = { kind: "error" };
-export const TYPE_STRING: JavaType = { kind: "class", name: "String" };
-export const TYPE_OBJECT: JavaType = { kind: "class", name: "Object" };
-export const TYPE_INTEGER: JavaType = { kind: "class", name: "Integer" };
+export const TYPE_STRING: ClassType = { kind: "class", name: "String" };
+export const TYPE_OBJECT: ClassType = { kind: "class", name: "Object" };
+export const TYPE_NUMBER: ClassType = { kind: "class", name: "Number" };
 
-export function isIntegerType(t: JavaType): boolean {
-  return t.kind === "class" && t.name === "Integer";
+/** The wrapper class of each primitive type (JLS §5.1.7). */
+export const WRAPPER_TYPES: Readonly<Record<PrimitiveName, ClassType>> = {
+  int: { kind: "class", name: "Integer", wraps: "int" },
+  long: { kind: "class", name: "Long", wraps: "long" },
+  double: { kind: "class", name: "Double", wraps: "double" },
+  char: { kind: "class", name: "Character", wraps: "char" },
+  boolean: { kind: "class", name: "Boolean", wraps: "boolean" },
+};
+export const TYPE_INTEGER: ClassType = WRAPPER_TYPES.int;
+
+const PRIMITIVE_TYPES: Readonly<Record<PrimitiveName, JavaType>> = {
+  int: TYPE_INT,
+  long: TYPE_LONG,
+  double: TYPE_DOUBLE,
+  char: TYPE_CHAR,
+  boolean: TYPE_BOOLEAN,
+};
+
+/** The wrapper class with this name, or `null`. */
+export function wrapperNamed(name: string): ClassType | null {
+  return Object.values(WRAPPER_TYPES).find((t) => t.name === name) ?? null;
+}
+
+export function isWrapperType(t: JavaType): boolean {
+  return t.kind === "class" && t.wraps !== undefined;
+}
+
+/** `int` for `Integer`; every other type stays what it is. */
+export function unboxedType(t: JavaType): JavaType {
+  return t.kind === "class" && t.wraps !== undefined ? PRIMITIVE_TYPES[t.wraps] : t;
+}
+
+/** `Integer` for `int`; every other type stays what it is. */
+export function boxedType(t: JavaType): JavaType {
+  return t.kind === "primitive" ? WRAPPER_TYPES[t.name] : t;
+}
+
+export function isNumberType(t: JavaType): boolean {
+  return t.kind === "class" && t.name === "Number" && t.typeParam === undefined;
 }
 
 export function makeClassType(
   name: string,
   typeArgs?: readonly JavaType[],
   typeParam?: string,
-): JavaType {
+): ClassType {
+  const simpleName = /^java\.lang\.(?:String|Object|Integer)$/.test(name) ? name.slice("java.lang.".length) : name;
   if ((typeArgs === undefined || typeArgs.length === 0) && typeParam === undefined) {
-    if (name === "String" || name === "java.lang.String") return TYPE_STRING;
-    if (name === "Object" || name === "java.lang.Object") return TYPE_OBJECT;
-    if (name === "Integer" || name === "java.lang.Integer") return TYPE_INTEGER;
+    if (simpleName === "String") return TYPE_STRING;
+    if (simpleName === "Object") return TYPE_OBJECT;
+    if (simpleName === "Integer") return TYPE_INTEGER;
   }
   return {
     kind: "class",
-    name:
-      name === "java.lang.String"
-        ? "String"
-        : name === "java.lang.Object"
-          ? "Object"
-          : name === "java.lang.Integer"
-            ? "Integer"
-            : name,
+    name: simpleName,
     ...(typeArgs !== undefined && typeArgs.length > 0 ? { typeArgs } : {}),
     ...(typeParam !== undefined ? { typeParam } : {}),
   };
+}
+
+/** The types of the values between which `c ? a : b` or `switch` chooses, if they go to its place one by one. */
+export function choicesOf(type: JavaType): readonly JavaType[] | undefined {
+  return type.kind === "class" || type.kind === "primitive" ? type.choices : undefined;
+}
+
+/** The type without what only matters while its expression is checked. */
+export function settledType(type: JavaType): JavaType {
+  if (type.kind === "primitive") return type.choices === undefined ? type : PRIMITIVE_TYPES[type.name];
+  if (type.kind !== "class" || (type.openness === undefined && type.choices === undefined)) return type;
+  const { openness: _openness, choices: _choices, ...settled } = type;
+  return settled;
 }
 
 export function substituteTypeParams(
@@ -69,6 +136,13 @@ export function substituteTypeParams(
   if (type.kind === "array") {
     const nextElem = substituteTypeParams(type.element, subst);
     return nextElem === type.element ? type : makeArrayType(nextElem);
+  }
+  if (type.kind === "wildcard") {
+    const bound = type.bound === null ? null : substituteTypeParams(type.bound, subst);
+    if (bound === type.bound || bound === null) return type;
+    // `? extends T` for a `T` that is itself unknown is just as unknown.
+    if (bound.kind === "wildcard") return bound.isLower === type.isLower ? bound : { ...type, bound: null };
+    return { ...type, bound };
   }
   if (type.kind === "class") {
     if (type.typeParam !== undefined) {
@@ -124,6 +198,23 @@ export function isReferenceType(t: JavaType): boolean {
   return t.kind === "class" || t.kind === "array" || t.kind === "null";
 }
 
+/** `extends` and `super` in `? extends A` count as well. */
+export function mentionsTypeParam(type: JavaType, keys: ReadonlySet<string>): boolean {
+  switch (type.kind) {
+    case "array":
+      return mentionsTypeParam(type.element, keys);
+    case "wildcard":
+      return type.bound !== null && mentionsTypeParam(type.bound, keys);
+    case "class":
+      return (
+        (type.typeParam !== undefined && keys.has(type.typeParam)) ||
+        (type.typeArgs ?? []).some((arg) => mentionsTypeParam(arg, keys))
+      );
+    default:
+      return false;
+  }
+}
+
 export function isStringType(t: JavaType): boolean {
   return t.kind === "class" && t.name === "String";
 }
@@ -132,6 +223,7 @@ export function isCharArrayType(t: JavaType): boolean {
   return t.kind === "array" && t.element.kind === "primitive" && t.element.name === "char";
 }
 
+/** Name of the erased type, as it stands in signatures: `ArrayList` for `ArrayList<String>`. */
 export function typeToString(t: JavaType): string {
   switch (t.kind) {
     case "primitive":
@@ -142,6 +234,8 @@ export function typeToString(t: JavaType): string {
       return "null";
     case "class":
       return t.name;
+    case "wildcard":
+      return "?";
     case "array":
       return `${typeToString(t.element)}[]`;
     case "error":
@@ -149,21 +243,57 @@ export function typeToString(t: JavaType): string {
   }
 }
 
-export function typesEqual(a: JavaType, b: JavaType): boolean {
-  if (a.kind !== b.kind) return false;
-  switch (a.kind) {
-    case "primitive":
-      return a.name === (b as { readonly kind: "primitive"; readonly name: PrimitiveName }).name;
-    case "class":
-      return a.name === (b as { readonly kind: "class"; readonly name: string }).name;
-    case "array":
-      return typesEqual(a.element, (b as { readonly kind: "array"; readonly element: JavaType }).element);
-    default:
-      return true;
-  }
+/** The name of the type parameter with this `key`. */
+export function typeParamName(key: string): string {
+  return key.slice(key.lastIndexOf(".") + 1);
 }
 
-export type SubtypePredicate = (subClassName: string, superClassName: string) => boolean;
+/** The type as learners write it: `ArrayList<String>`, `T`. */
+export function describeType(t: JavaType): string {
+  if (t.kind === "array") return `${describeType(t.element)}[]`;
+  if (t.kind === "wildcard") {
+    return t.bound === null ? "?" : `? ${t.isLower ? "super" : "extends"} ${describeType(t.bound)}`;
+  }
+  if (t.kind !== "class") return typeToString(t);
+  if (t.typeParam !== undefined) return typeParamName(t.typeParam);
+  return t.typeArgs === undefined ? t.name : `${t.name}<${t.typeArgs.map(describeType).join(", ")}>`;
+}
+
+/** Whether both types are the same once type arguments are left out (JLS §4.6). */
+export function typesEqual(a: JavaType, b: JavaType): boolean {
+  if (a.kind === "primitive") return b.kind === "primitive" && a.name === b.name;
+  if (a.kind === "class") return b.kind === "class" && a.name === b.name && a.wraps === b.wraps;
+  if (a.kind === "array") return b.kind === "array" && typesEqual(a.element, b.element);
+  return a.kind === b.kind;
+}
+
+/** Whether both types are the same, type arguments included. */
+export function sameType(a: JavaType, b: JavaType): boolean {
+  if (a.kind === "array") return b.kind === "array" && sameType(a.element, b.element);
+  if (a.kind === "wildcard") {
+    if (b.kind !== "wildcard") return false;
+    if (a.bound === null || b.bound === null) return a.bound === b.bound;
+    return a.isLower === b.isLower && sameType(a.bound, b.bound);
+  }
+  if (a.kind !== "class" || b.kind !== "class") return typesEqual(a, b);
+  if (a.typeParam !== b.typeParam) return false;
+  if (a.typeParam !== undefined) return true;
+  return (
+    typesEqual(a, b) &&
+    a.typeArgs?.length === b.typeArgs?.length &&
+    (a.typeArgs ?? []).every((arg, i) => sameType(arg, b.typeArgs![i]!))
+  );
+}
+
+/** What the rules for types need to know about the classes of the program. */
+export interface TypeRelations {
+  /** Whether the class `sub` is `sup` or inherits from it. */
+  isSubclass(sub: string, sup: string): boolean;
+  /** `type` as its superclass or interface `name`, e.g. `Comparable<String>` for `String`; `null` if unrelated. */
+  asSuper(type: ClassType, name: string): ClassType | null;
+  /** What stands behind `extends` of a type parameter. */
+  boundOf(typeParam: string): JavaType;
+}
 
 /**
  * Primitive widening rank (JLS §5.1.2):
@@ -184,75 +314,111 @@ function primitiveWideningRank(name: PrimitiveName): number {
   }
 }
 
+/** What can be read from something of this type argument: `A` for `? extends A`, `Object` for `?`. */
+export function upperBound(arg: JavaType): JavaType {
+  if (arg.kind !== "wildcard") return arg;
+  return arg.bound === null || arg.isLower ? TYPE_OBJECT : arg.bound;
+}
+
+/** Whether `ArrayList<source>` is also an `ArrayList<target>` (JLS §4.5.1). */
+export function containsTypeArg(target: JavaType, source: JavaType, rel: TypeRelations): boolean {
+  if (target.kind === "error" || source.kind === "error") return true;
+  if (target.kind !== "wildcard") return sameType(target, source);
+  if (target.bound === null) return true;
+  if (target.isLower) {
+    const lower = source.kind !== "wildcard" ? source : source.isLower ? source.bound : null;
+    return lower !== null && isAssignableStrict(lower, target.bound, rel);
+  }
+  return isAssignableStrict(target.bound, upperBound(source), rel);
+}
+
 /**
  * Check whether a value of type `source` can be assigned to a slot of type `target`
  * via strict conversion (identity, primitive widening, null conversion, or reference subtyping;
- * NO boxing/unboxing — JLS §15.12.2.2 Phase 1).
+ * NO boxing/unboxing — JLS §15.12.2.2 Phase 1). Raw types fit all type arguments (JLS §5.1.9).
  */
-export function isAssignableStrict(
-  target: JavaType,
-  source: JavaType,
-  isSubtype: SubtypePredicate,
-): boolean {
-  if (target.kind === "error" || source.kind === "error") {
-    return true;
+export function isAssignableStrict(target: JavaType, source: JavaType, rel: TypeRelations): boolean {
+  if (target.kind === "error" || source.kind === "error") return true;
+  // A parameter of type `T` of something like `ArrayList<? extends A>`.
+  if (target.kind === "wildcard") {
+    return target.isLower && target.bound !== null ? isAssignableStrict(target.bound, source, rel) : source.kind === "null";
   }
-  if (typesEqual(target, source)) {
-    return true;
-  }
+  const choices = choicesOf(source);
+  if (choices !== undefined) return choices.every((choice) => isAssignableStrict(target, choice, rel));
   if (target.kind === "primitive" && source.kind === "primitive") {
     const tr = primitiveWideningRank(target.name);
     const sr = primitiveWideningRank(source.name);
-    return tr > 0 && sr > 0 && sr < tr;
+    return target.name === source.name || (tr > 0 && sr > 0 && sr < tr);
   }
-  if (source.kind === "null") {
-    return target.kind === "class" || target.kind === "array";
-  }
-  if (target.kind === "class" && target.name === "Object") {
-    return source.kind === "class" || source.kind === "array";
-  }
-  if (target.kind === "class" && source.kind === "class") {
-    return isSubtype(source.name, target.name);
+  if (source.kind === "null") return isReferenceType(target);
+  // `take(nothing(null))`: the call can still give an object of any class.
+  if (source.kind === "class" && source.openness === "unknown" && source.typeArgs === undefined) return isReferenceType(target);
+  if (target.kind === "class") {
+    if (target.typeParam !== undefined) {
+      if (source.kind !== "class" || source.typeParam === undefined) return false;
+      return (
+        source.typeParam === target.typeParam || isAssignableStrict(target, rel.boundOf(source.typeParam), rel)
+      );
+    }
+    if (target.name === "Object") return source.kind === "class" || source.kind === "array";
+    if (source.kind !== "class") return false;
+    const seen = rel.asSuper(source, target.name);
+    if (seen === null || seen.wraps !== target.wraps) return false;
+    if (source.openness === "unknown" || target.typeArgs === undefined || seen.typeArgs === undefined) return true;
+    if (source.openness === "adjustable") {
+      // `listOf(1)` can also become an `ArrayList<Number>`, but no `ArrayList<String>`.
+      return target.typeArgs.every((arg, i) => {
+        const own = seen.typeArgs![i];
+        if (own === undefined || arg.kind === "wildcard" || (own.kind === "class" && own.typeArgs !== undefined)) return true;
+        return isAssignableStrict(arg, own, rel);
+      });
+    }
+    return target.typeArgs.every((arg, i) => containsTypeArg(arg, seen.typeArgs![i] ?? arg, rel));
   }
   if (target.kind === "array" && source.kind === "array") {
     if (target.element.kind === "primitive" || source.element.kind === "primitive") {
       return typesEqual(target.element, source.element);
     }
-    return isAssignableStrict(target.element, source.element, isSubtype);
+    return isAssignableStrict(target.element, source.element, rel);
   }
-  return false;
+  return target.kind === source.kind;
 }
 
 /**
  * Check whether a value of type `source` can be assigned to a slot of type `target`
  * via identity, primitive widening, boxing/unboxing, null conversion, or reference subtyping (JLS §5.2).
  */
-export function isAssignable(
-  target: JavaType,
-  source: JavaType,
-  isSubtype: SubtypePredicate,
-): boolean {
-  if (isAssignableStrict(target, source, isSubtype)) {
-    return true;
+export function isAssignable(target: JavaType, source: JavaType, rel: TypeRelations): boolean {
+  if (isAssignableStrict(target, source, rel)) return true;
+  if (target.kind === "wildcard") return target.isLower && target.bound !== null && isAssignable(target.bound, source, rel);
+  const choices = choicesOf(source);
+  if (choices !== undefined) return choices.every((choice) => isAssignable(target, choice, rel));
+  if (source.kind === "primitive") return isReferenceType(target) && isAssignableStrict(target, boxedType(source), rel);
+  if (target.kind !== "primitive" || source.kind !== "class") return false;
+  if (source.openness === "unknown" && source.typeArgs === undefined) return true;
+  return isWrapperType(source) && isAssignableStrict(target, unboxedType(source), rel);
+}
+
+/** No object can be of both types because the type arguments differ (JLS §4.5.1). */
+function areDistinct(a: JavaType, b: JavaType, rel: TypeRelations): boolean {
+  if (a.kind === "error" || b.kind === "error") return false;
+  if (a.kind === "wildcard" || b.kind === "wildcard") return false;
+  if (a.kind === "class" && b.kind === "class") {
+    if (a.typeParam !== undefined || b.typeParam !== undefined) return false;
+    if (!typesEqual(a, b)) return true;
+    return (a.typeArgs ?? []).some((arg, i) => b.typeArgs?.[i] !== undefined && areDistinct(arg, b.typeArgs[i], rel));
   }
-  // JLS §5.1.7 / §5.1.8: Boxing (`int` -> `Integer` / `Object`) & unboxing (`Integer` -> `int`/`long`/`double`)
-  if (
-    source.kind === "primitive" &&
-    source.name === "int" &&
-    target.kind === "class" &&
-    (target.name === "Integer" || target.name === "Object")
-  ) {
-    return true;
+  return !sameType(a, b);
+}
+
+/** The class a cast to this type checks at run time (JLS §4.6). */
+export function erasedType(t: JavaType): JavaType {
+  if (t.kind === "array") {
+    const element = erasedType(t.element);
+    return element === t.element ? t : makeArrayType(element);
   }
-  if (
-    source.kind === "class" &&
-    source.name === "Integer" &&
-    target.kind === "primitive" &&
-    (target.name === "int" || target.name === "long" || target.name === "double")
-  ) {
-    return true;
-  }
-  return false;
+  if (t.kind !== "class" || (t.typeArgs === undefined && t.typeParam === undefined)) return settledType(t);
+  return t.wraps !== undefined ? WRAPPER_TYPES[t.wraps] : makeClassType(t.name);
 }
 
 /**
@@ -261,62 +427,52 @@ export function isAssignable(
 export function canCast(
   target: JavaType,
   source: JavaType,
-  isSubtype: SubtypePredicate,
+  rel: TypeRelations,
   isInterface?: (className: string) => boolean,
   isFinalClass?: (className: string) => boolean,
 ): boolean {
-  if (target.kind === "error" || source.kind === "error") {
-    return true;
+  if (target.kind === "error" || source.kind === "error") return true;
+  if (isNumericType(target) && isNumericType(source)) return true;
+  if (isAssignable(target, source, rel)) return true;
+  if (source.kind === "primitive" || source.kind === "null" || source.kind === "void") return false;
+  if (target.kind === "primitive") {
+    // `(int) object` checks for an `Integer` and takes its value.
+    return !isWrapperType(source) && isAssignableStrict(source, WRAPPER_TYPES[target.name], rel);
   }
-  if (typesEqual(target, source)) {
-    return true;
+  const to = erasedType(target);
+  const from = erasedType(source);
+  if (to.kind === "array" && from.kind === "array") {
+    if (to.element.kind === "primitive" || from.element.kind === "primitive") return typesEqual(to, from);
+    return canCast((target as typeof to).element, (source as typeof from).element, rel, isInterface, isFinalClass);
   }
-  if (isNumericType(target) && isNumericType(source)) {
-    return true;
-  }
-  if (isAssignable(target, source, isSubtype) || isAssignable(source, target, isSubtype)) {
-    return true;
-  }
-  // JLS §5.5.1: Narrowing reference conversion between interfaces and non-final classes
-  if (target.kind === "class" && source.kind === "class" && isInterface !== undefined) {
-    const targetIsIface = isInterface(target.name);
-    const sourceIsIface = isInterface(source.name);
-    if (targetIsIface && !(isFinalClass?.(source.name) ?? false)) {
-      return true;
+  if (target.kind === "class" && source.kind === "class") {
+    if (target.typeParam === undefined && source.typeParam === undefined) {
+      const seen = rel.asSuper(source, target.name) ?? target;
+      const wanted = seen === target ? (rel.asSuper(target, source.name) ?? target) : target;
+      const other = seen === target ? source : seen;
+      if (wanted.name === other.name && areDistinct(wanted, other, rel)) return false;
     }
-    if (sourceIsIface && !(isFinalClass?.(target.name) ?? false)) {
-      return true;
-    }
+    if (rel.isSubclass(target.name, source.name) || rel.isSubclass(source.name, target.name)) return true;
+    // JLS §5.5.1: Narrowing reference conversion between interfaces and non-final classes
+    if (isInterface?.(target.name) === true && isFinalClass?.(source.name) !== true) return true;
+    return isInterface?.(source.name) === true && isFinalClass?.(target.name) !== true;
   }
-  return false;
+  return isAssignableStrict(to, from, rel) || isAssignableStrict(from, to, rel);
 }
 
-/** Unary numeric promotion (JLS §5.6.1): `char` and `Integer` promote to `int`. */
+/** Unary numeric promotion (JLS §5.6.1): `char` promotes to `int`; wrappers give their value. */
 export function unaryNumericPromotion(t: JavaType): JavaType {
   if (t.kind === "error") return TYPE_ERROR;
-  if (t.kind === "primitive" && t.name === "char") return TYPE_INT;
-  if (isIntegerType(t)) return TYPE_INT;
-  return t;
+  const value = settledType(unboxedType(t));
+  return value.kind === "primitive" && value.name === "char" ? TYPE_INT : value;
 }
 
 /** Binary numeric promotion (JLS §5.6.2). */
 export function binaryNumericPromotion(a: JavaType, b: JavaType): JavaType {
   if (a.kind === "error" || b.kind === "error") return TYPE_ERROR;
-  const ua = isIntegerType(a) ? TYPE_INT : a;
-  const ub = isIntegerType(b) ? TYPE_INT : b;
-  if (
-    (ua.kind === "primitive" && ua.name === "double") ||
-    (ub.kind === "primitive" && ub.name === "double")
-  ) {
-    return TYPE_DOUBLE;
-  }
-  if (
-    (ua.kind === "primitive" && ua.name === "long") ||
-    (ub.kind === "primitive" && ub.name === "long")
-  ) {
-    return TYPE_LONG;
-  }
-  return TYPE_INT;
+  const values = [unboxedType(a), unboxedType(b)];
+  const isAny = (name: PrimitiveName): boolean => values.some((t) => t.kind === "primitive" && t.name === name);
+  return isAny("double") ? TYPE_DOUBLE : isAny("long") ? TYPE_LONG : TYPE_INT;
 }
 
 /**
@@ -325,16 +481,11 @@ export function binaryNumericPromotion(a: JavaType, b: JavaType): JavaType {
 export function isParamsApplicableStrict(
   paramTypes: readonly JavaType[],
   argTypes: readonly JavaType[],
-  isSubtype: SubtypePredicate,
+  rel: TypeRelations,
 ): boolean {
-  if (paramTypes.length !== argTypes.length) return false;
-  for (let i = 0; i < paramTypes.length; i++) {
-    const p = paramTypes[i]!;
-    const a = argTypes[i]!;
-    if (p.kind === "error" || a.kind === "error") continue;
-    if (!isAssignableStrict(p, a, isSubtype)) return false;
-  }
-  return true;
+  return (
+    paramTypes.length === argTypes.length && paramTypes.every((p, i) => isAssignableStrict(p, argTypes[i]!, rel))
+  );
 }
 
 /**
@@ -344,16 +495,9 @@ export function isParamsApplicableStrict(
 export function isParamsApplicable(
   paramTypes: readonly JavaType[],
   argTypes: readonly JavaType[],
-  isSubtype: SubtypePredicate,
+  rel: TypeRelations,
 ): boolean {
-  if (paramTypes.length !== argTypes.length) return false;
-  for (let i = 0; i < paramTypes.length; i++) {
-    const p = paramTypes[i]!;
-    const a = argTypes[i]!;
-    if (p.kind === "error" || a.kind === "error") continue;
-    if (!isAssignable(p, a, isSubtype)) return false;
-  }
-  return true;
+  return paramTypes.length === argTypes.length && paramTypes.every((p, i) => isAssignable(p, argTypes[i]!, rel));
 }
 
 /**
@@ -363,47 +507,10 @@ export function isParamsApplicable(
 export function isParamsMoreSpecific(
   moreSpecific: readonly JavaType[],
   lessSpecific: readonly JavaType[],
-  isSubtype: SubtypePredicate,
+  rel: TypeRelations,
 ): boolean {
-  if (moreSpecific.length !== lessSpecific.length) return false;
-  for (let i = 0; i < moreSpecific.length; i++) {
-    if (!isAssignableStrict(lessSpecific[i]!, moreSpecific[i]!, isSubtype)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-/**
- * Compute overload match distance between parameter types and argument types.
- * Returns `-1` if not applicable, `0` for exact match, or positive cost for widening/subtyping.
- */
-export function computeCallMatchCost(
-  paramTypes: readonly JavaType[],
-  argTypes: readonly JavaType[],
-  isSubtype: SubtypePredicate,
-): number {
-  if (paramTypes.length !== argTypes.length) return -1;
-  let cost = 0;
-  for (let i = 0; i < paramTypes.length; i++) {
-    const p = paramTypes[i]!;
-    const a = argTypes[i]!;
-    if (p.kind === "error" || a.kind === "error") {
-      continue;
-    }
-    if (typesEqual(p, a)) {
-      continue;
-    }
-    if (!isAssignable(p, a, isSubtype)) {
-      return -1;
-    }
-    if (p.kind === "primitive" && a.kind === "primitive") {
-      cost += primitiveWideningRank(p.name) - primitiveWideningRank(a.name);
-    } else if (p.kind === "class" && p.name === "Object") {
-      cost += 10;
-    } else {
-      cost += 2;
-    }
-  }
-  return cost;
+  return (
+    moreSpecific.length === lessSpecific.length &&
+    moreSpecific.every((type, i) => isAssignableStrict(lessSpecific[i]!, type, rel))
+  );
 }

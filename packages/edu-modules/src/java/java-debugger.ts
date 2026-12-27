@@ -159,7 +159,9 @@ export function formatHeapValueDe(value: HeapValue): string {
     case "string":
       return `"${value.value}"`;
     case "ref":
-      return `Objekt #${value.objId}`;
+      return value.wrapped === undefined
+        ? `Objekt #${value.objId}`
+        : `${value.wrapped.text} (${value.wrapped.className} #${value.objId})`;
   }
 }
 

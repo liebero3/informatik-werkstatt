@@ -96,6 +96,38 @@ public class Main {
     expect(fields("RuntimeException")).toEqual(["message", "cause"]);
   });
 
+  it("shows numbers as objects with their value and what they are", () => {
+    const res = compileAndRunJavaWithStdlib(
+      `public class Main {
+         public static void main(String[] args) {
+           Integer a = 127, b = 127, c = 128, d = 128;
+           Double half = 0.5;
+           ArrayList<Integer> list = new ArrayList<>();
+           for (int i = 1; i <= 3; i++) list.add(i);
+           HashMap<String, Integer> ages = new HashMap<>();
+           ages.put("Ada", 36);
+           for (Integer x : list) { while (true) { } }
+         }
+       }`,
+      { stepBudget: 5_000 },
+    );
+    expect(res.exitStatus).toBe("step_limit");
+    const snapshot = captureHeapSnapshot(res.vm!, res.artifact!, { readString: res.readString! });
+    const variable = (name: string) => {
+      const value = snapshot.stackFrames.flatMap((f) => f.locals).find((v) => v.name === name)?.value;
+      return value?.kind === "ref" ? value : null;
+    };
+    expect(variable("a")?.wrapped).toEqual({ className: "Integer", text: "127" });
+    expect(variable("half")?.wrapped).toEqual({ className: "Double", text: "0.5" });
+    // Why `a == b`, but not `c == d`.
+    expect(variable("a")?.objId).toBe(variable("b")?.objId);
+    expect(variable("c")?.objId).not.toBe(variable("d")?.objId);
+    expect(snapshot.objects.map((o) => o.adtSummary ?? "").filter((text) => text.startsWith("[1, 2, 3"))).toHaveLength(1);
+    // Neither the iterator of the loop nor what the library counts for itself.
+    expect(snapshot.objects.filter((o) => /Iterator|\$/.test(o.className))).toEqual([]);
+    expect(snapshot.objects.flatMap((o) => o.fields.map((f) => f.name)).filter((n) => n.includes("$"))).toEqual([]);
+  });
+
   it("recognizes NRW Queue<String>, List<String> (with current), and BinarySearchTree summaries", () => {
     const source = `
 class Item implements ComparableContent<Item> {

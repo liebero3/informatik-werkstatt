@@ -8,7 +8,12 @@ const lsp = new JavaLanguageService();
 /** An expression for each receiver of the analyzer's method tables. */
 const RECEIVERS: Readonly<Record<string, string>> = {
   "String object": "s",
+  "Number object": "nummer",
   "Integer object": "zahl",
+  "Long object": "lang",
+  "Double object": "komma",
+  "Character object": "zeichen",
+  "Boolean object": "wahr",
   "Object object": "new Main()",
 };
 
@@ -17,6 +22,7 @@ const VALUES: Readonly<Record<string, string>> = {
   long: "1L",
   double: "1.5",
   char: "'a'",
+  boolean: "true",
   String: `"a"`,
   Object: `"a"`,
 };
@@ -36,7 +42,8 @@ const METHODS = listImplementedJavaMethods().flatMap((method) =>
 
 const program = (statement: string): string => `public class Main {
   public static void main(String[] args) {
-    String s = "Baum"; Integer zahl = 5;
+    String s = "Baum"; Integer zahl = 5; Number nummer = 5; Long lang = 5L; Double komma = 1.5;
+    Character zeichen = 'a'; Boolean wahr = true;
     StringBuilder puffer = new StringBuilder(); ArrayList<String> liste = new ArrayList<>();
     ${statement}
   }
@@ -86,7 +93,10 @@ describe("editor help for the implemented Java methods", () => {
   });
 
   it("offers nothing the workshop does not have", () => {
-    for (const target of ["s", "zahl", "Math", "Integer", "Double", "Character", "String", "System.out", "IO"]) {
+    for (const target of [
+      "s", "nummer", "zahl", "lang", "komma", "zeichen", "wahr",
+      "Math", "Integer", "Long", "Double", "Character", "Boolean", "String", "System.out", "IO",
+    ]) {
       const source = program(`${target}.`);
       const receiver = Object.keys(RECEIVERS).find((key) => RECEIVERS[key] === target) ?? target;
       const known = new Set(

@@ -206,7 +206,7 @@ export function createExceptionHost(options: ExceptionHostOptions): ExceptionHos
     describeCast: (objId, target, heap) => {
       const source = runtimeClassOf(objId, heap);
       const place = (name: string): string =>
-        /^\[*(?:L?java\.|.$)/.test(name) ? "module java.base of loader 'bootstrap'" : "unnamed module of loader 'app'";
+        /^\[*L?java\.|^\[+.$/.test(name) ? "module java.base of loader 'bootstrap'" : "unnamed module of loader 'app'";
       const places =
         place(source) === place(target)
           ? `${source} and ${target} are in ${place(source)}`

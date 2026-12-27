@@ -24,6 +24,7 @@ const CLASSES: Readonly<Record<string, readonly string[]>> = {
   "java.lang.Long": [],
   "java.lang.Double": [],
   "java.lang.Boolean": [],
+  "java.lang.Number": [],
   "java.lang.Math": [],
   "java.lang.System": [],
   "java.lang.IO": [],
@@ -31,6 +32,11 @@ const CLASSES: Readonly<Record<string, readonly string[]>> = {
   "java.io.PrintStream": [],
   "java.util.ArrayList": ["java.util.List", "java.util.Collection", "java.util.AbstractCollection"],
   "java.util.HashMap": ["java.util.Map", "java.util.AbstractMap"],
+  "java.util.Map": [],
+  "java.util.Map$Entry": [],
+  "java.util.Collection": ["java.lang.Iterable"],
+  "java.util.Set": ["java.util.Collection", "java.lang.Iterable"],
+  "java.util.Iterator": [],
   "java.util.Scanner": [],
   "java.lang.Enum": [],
   "java.util.Stack": ["java.util.Vector", "java.util.List", "java.util.Collection"],
@@ -38,7 +44,7 @@ const CLASSES: Readonly<Record<string, readonly string[]>> = {
   "java.util.List": ["java.util.Collection", "java.lang.Iterable"],
 };
 
-const simpleName = (className: string): string => className.slice(className.lastIndexOf(".") + 1);
+const simpleName = (className: string): string => className.slice(Math.max(className.lastIndexOf("."), className.lastIndexOf("$")) + 1);
 
 /** `java.util.Map<? extends K, ? extends V>` becomes `Map`, the type variable `K` becomes `Object`. */
 function simpleType(type: string): string {
@@ -102,10 +108,18 @@ const VARIABLES = `
     Integer zahl = 5;
     Long grosseZahl = null;
     Double kommazahl = null;
+    Boolean wahrheit = true;
+    Character zeichen = 'a';
+    Number nummer = 5;
     StringBuilder puffer = new StringBuilder("Baum");
     ArrayList<String> texte = new ArrayList<String>();
     ArrayList<Object> liste = new ArrayList<Object>();
     HashMap<Object, Object> tabelle = new HashMap<Object, Object>();
+    Map<Object, Object> zuordnung = tabelle;
+    Collection<Object> sammlung = liste;
+    Set<Object> menge = zuordnung.keySet();
+    Iterator<Object> durchlauf = liste.iterator();
+    Map.Entry<Object, Object> eintrag = null;
     Scanner eingabe = new Scanner("Baum");
     Stack<Object> stapel = new Stack<Object>();
     Queue<Object> schlange = new Queue<Object>();
@@ -125,16 +139,23 @@ interface Receiver {
 const RECEIVERS: Readonly<Record<string, Receiver>> = {
   Object: { javaClass: "Object", object: "objekt" },
   String: { javaClass: "String", object: "text" },
-  Character: { javaClass: "Character", object: null },
+  Character: { javaClass: "Character", object: "zeichen" },
   Integer: { javaClass: "Integer", object: "zahl" },
   Long: { javaClass: "Long", object: "grosseZahl" },
   Double: { javaClass: "Double", object: "kommazahl" },
+  Boolean: { javaClass: "Boolean", object: "wahrheit" },
+  Number: { javaClass: "Number", object: "nummer" },
   Math: { javaClass: "Math", object: null },
   System: { javaClass: "System", object: null },
   IO: { javaClass: "IO", object: null },
   StringBuilder: { javaClass: "StringBuilder", object: "puffer" },
   ArrayList: { javaClass: "ArrayList", object: "liste" },
   HashMap: { javaClass: "HashMap", object: "tabelle" },
+  Map: { javaClass: "Map", object: "zuordnung" },
+  "Map.Entry": { javaClass: "Entry", object: "eintrag" },
+  Collection: { javaClass: "Collection", object: "sammlung" },
+  Set: { javaClass: "Set", object: "menge" },
+  Iterator: { javaClass: "Iterator", object: "durchlauf" },
   Scanner: { javaClass: "Scanner", object: "eingabe" },
   Stack: { javaClass: "Stack", object: "stapel" },
   Queue: { javaClass: "Queue", object: "schlange" },
@@ -165,6 +186,8 @@ const ARGUMENTS: Readonly<Record<string, readonly string[]>> = {
   "Integer": ["zahl"],
   "Long": ["grosseZahl"],
   "Double": ["kommazahl"],
+  "Boolean": ["wahrheit"],
+  "Character": ["zeichen"],
   "char[]": ["new char[2]"],
   "int[]": ["new int[2]"],
   "byte[]": ["new byte[2]"],
@@ -176,6 +199,9 @@ const ARGUMENTS: Readonly<Record<string, readonly string[]>> = {
   "Map": ["tabelle"],
   "InputStream": ["System.in"],
   "PrintStream": ["System.out"],
+  "Map.Entry": ["eintrag"],
+  "Map.Entry...": [""],
+  "Enum": ["Farbe.BLAU"],
   "MethodHandles.Lookup": ["null"],
 };
 
@@ -193,18 +219,19 @@ const ACCEPTED_FOR: Readonly<Record<string, readonly string[]>> = {
   "zahl": ["Integer", "int", "long", "float", "double"],
   "grosseZahl": ["Long", "long", "float", "double"],
   "kommazahl": ["Double", "double"],
+  "wahrheit": ["Boolean", "boolean"],
+  "zeichen": ["Character", "char", "int", "long", "float", "double"],
   "new char[2]": ["char[]"],
   "new int[2]": ["int[]"],
   "new byte[2]": ["byte[]"],
   "new Object[2]": ["Object[]"],
   "texte": ["Collection", "Iterable"],
   "tabelle": ["Map"],
+  "eintrag": ["Map.Entry"],
+  "Farbe.BLAU": ["Enum"],
   "System.in": ["InputStream"],
   "System.out": ["PrintStream"],
 };
-/** The workshop turns only `int` into an object, for all of the language and not only here. */
-const NOT_BOXED = new Set(["1L", "1.5", "1.5f", "true", "'x'"]);
-
 const isMissingType = (argument: string): boolean => /^\(\S+\) null$/.test(argument);
 
 /** Arguments of a primitive type the workshop lacks, with that type. */
@@ -246,7 +273,9 @@ function overloadsOf(javaClass: string): Overload[] {
   const inherited =
     javaClass === "Object" ? [] : signatures.Object!.filter((signature) => !signature.startsWith("new("));
   if (javaClass === "Enum") inherited.push(...ENUM_METHODS);
-  return [...new Set([...signatures[javaClass]!, ...inherited])].map((signature) => {
+  // `compareTo(E)`: only constants of the same enum are accepted.
+  const own = signatures[javaClass]!.map((s) => (javaClass === "Enum" && s === "compareTo(Object)" ? "compareTo(Enum)" : s));
+  return [...new Set([...own, ...inherited])].map((signature) => {
     const [, isStatic, name, params] = /^(static )?(\w+)\((.*)\)$/.exec(signature)!;
     return {
       name: name!,
@@ -290,10 +319,6 @@ function callsOn(className: string, { javaClass, object }: Receiver, target: Tar
     const all = [...own, ...own.map((args) => [...args, "true"]), [], ["1"], ["'x'"], ["true"], ["text"], ["objekt"]];
     const distinct = new Map(all.map((args) => [args.join(", "), args]));
     return [...distinct].flatMap(([list, args]) => {
-      const fitsAsObject = overloads.some(({ params }) =>
-        params.some((param, i) => /^(CharSequence|Object)?(\.\.\.)?$/.test(param) && NOT_BOXED.has(args[i] ?? "")),
-      );
-      if (fitsAsObject) return [];
       const callee = target === "new" ? `new ${className}` : `${target === "class" ? className : object}.${name}`;
       return [{ code: `${callee}(${list})`, target, name, args, overloads }];
     });
@@ -357,7 +382,9 @@ describe("messages for calls of Java methods follow from their signatures", () =
   const calls = receivers.flatMap(([className, receiver]) =>
     (["class", "object", "new"] as const)
       .filter((target) => target === "object" || className !== "System.out")
-      .filter((target) => target !== "new" || className === receiver.javaClass)
+      // The learner's classes have constructors of their own; `Number` is abstract.
+      .filter((target) => target !== "new" || (className === receiver.javaClass && className !== "Number"))
+      .filter((target) => target === "object" || className !== "Map.Entry")
       .map((target) => ({ className, target, list: callsOn(className, receiver, target) })),
   );
   const all = calls.flatMap(({ className, list }) => list.map((call) => ({ ...call, className })));

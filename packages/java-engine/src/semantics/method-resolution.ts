@@ -7,7 +7,9 @@
  */
 
 import type { ClassSymbol, MethodSymbol } from "./analyzer.js";
-import { makeClassType, substituteTypeParams, typeToString, type JavaType, type SubtypePredicate } from "./types.js";
+import { erasedType, substituteTypeParams, typeToString, type ClassType, type JavaType } from "./types.js";
+
+type SubtypePredicate = (subClassName: string, superClassName: string) => boolean;
 
 function signature(name: string, paramTypes: readonly JavaType[]): string {
   return `${name}(${paramTypes.map(typeToString).join(",")})`;
@@ -15,7 +17,7 @@ function signature(name: string, paramTypes: readonly JavaType[]): string {
 
 /** Without `typeArgs`, as in `implements Box`, a type parameter only means its bound (JLS §4.8). */
 function substitution(cls: ClassSymbol, typeArgs: readonly JavaType[]): ReadonlyMap<string, JavaType> {
-  return new Map(cls.typeParams.map((tp, i) => [tp.name, typeArgs[i] ?? makeClassType(tp.boundName)]));
+  return new Map(cls.typeParams.map((tp, i) => [tp.key, typeArgs[i] ?? erasedType(tp.bound)]));
 }
 
 export function hasBody(method: MethodSymbol): boolean {
@@ -136,6 +138,17 @@ export class MethodResolver {
           this.signatureSeenFrom(className, m) === wanted,
       ) ?? null
     );
+  }
+
+  /** `type` as its superclass or interface `target`, both classes of the program; raw if `type` is raw. */
+  asSuper(type: ClassType, target: string): ClassType | null {
+    if (type.name === target) return type;
+    const cls = this.classes.get(type.name);
+    if (cls === undefined || !this.isSubtype(type.name, target)) return null;
+    const args = this.typeArgsSeenFrom(type.name, target);
+    if (args === null || (cls.typeParams.length > 0 && type.typeArgs === undefined)) return { kind: "class", name: target };
+    const subst = substitution(cls, type.typeArgs ?? []);
+    return { kind: "class", name: target, typeArgs: args.map((arg) => substituteTypeParams(arg, subst)) };
   }
 
   /** What `target<A, B>` means for its subtype `className`, e.g. `[String]`; `null` if raw or unrelated. */

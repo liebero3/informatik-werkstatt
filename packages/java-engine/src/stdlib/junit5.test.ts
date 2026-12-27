@@ -588,4 +588,51 @@ describe("exceptions in JUnit tests", () => {
       @Test void schleife() { while (true) { try { while (true) { } } catch (Throwable t) { return; } finally { } } }`);
     expect(schleife).not.toMatch(/^passed/);
   });
+
+  it("compares wrapper objects and numbers as JUnit does", () => {
+    const { cases } = runJUnitTests(`
+      import java.util.ArrayList;
+      import java.util.HashMap;
+      import org.junit.jupiter.api.Test;
+      import static org.junit.jupiter.api.Assertions.*;
+
+      public class WrapperTest {
+        ArrayList<Integer> zahlen = new ArrayList<>();
+        ArrayList<Double> noten = new ArrayList<>();
+        HashMap<Character, Long> anzahl = new HashMap<>();
+        WrapperTest() { zahlen.add(1000); noten.add(1.5); anzahl.put('a', 5000L); }
+
+        @Test void gleich() {
+          assertEquals(1000, zahlen.get(0));
+          assertEquals(zahlen.get(0), 1000, "Zahl");
+          assertEquals(Integer.valueOf(1000), zahlen.get(0));
+          assertEquals(1.5, noten.get(0));
+          assertEquals(1.4, noten.get(0), 0.11);
+          assertEquals(1.4, noten.get(0), 0.11, "Note");
+          assertEquals(5000L, anzahl.get('a'));
+          assertEquals('a', Character.valueOf('a'));
+          assertEquals(true, Boolean.valueOf(true));
+          assertEquals(1, 1L);
+          assertEquals(2, 2.0);
+          assertNotEquals(7, zahlen.get(0));
+          assertNotEquals(1.6, noten.get(0));
+          assertNotEquals('a', 'b');
+          assertTrue(Boolean.valueOf(true));
+        }
+        @Test void delta() { assertEquals(1.4, noten.get(0), 0.01); }
+        @Test void nichts() { assertEquals(3, zahlen.size() > 5 ? zahlen.get(5) : null); }
+        @Test void falscheZahl() { assertEquals(5, zahlen.get(0), "erste Zahl"); }
+        @Test void falscherTyp() { Object lang = 5L; assertEquals(5, lang); }
+        @Test void wahr() { assertEquals(true, false); }
+      }
+    `);
+    expect(cases.map((c) => [c.methodName, c.message ?? c.status])).toEqual([
+      ["gleich", "passed"],
+      ["delta", "expected: <1.4> but was: <1.5> (delta=0.01)"],
+      ["nichts", "expected: <3> but was: <null>"],
+      ["falscheZahl", "erste Zahl ==> expected: <5> but was: <1000>"],
+      ["falscherTyp", "expected: Integer<5> but was: Long<5>"],
+      ["wahr", "expected: <true> but was: <false>"],
+    ]);
+  });
 });

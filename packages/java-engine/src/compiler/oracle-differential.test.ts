@@ -3743,10 +3743,65 @@ const LANGUAGE_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
   })),
 ];
 
-const ALL_DIFFERENTIAL_CASES = [
+/** Programs about boxing, generics and loops over lists, one file for each. */
+const PROGRAM_DIR = join(dirname(fileURLToPath(import.meta.url)), "oracle-cases");
+const PROGRAMS_WITH_EXCEPTION: Readonly<Record<string, string>> = {
+  "list-changed-in-loop": "ConcurrentModificationException",
+};
+
+const PROGRAM_CASES: readonly DifferentialCase[] = readdirSync(PROGRAM_DIR)
+  .sort()
+  .map((file) => {
+    const name = file.replace(/\.java$/, "");
+    const exception = PROGRAMS_WITH_EXCEPTION[name];
+    return {
+      name: `program: ${name}`,
+      files: [{ name: "Main.java", source: readFileSync(join(PROGRAM_DIR, file), "utf8") }],
+      withLibrary: true,
+      ...(exception === undefined ? {} : { expectException: exception }),
+    };
+  });
+
+const GENERICS_COMPILE_ERROR_CASES: readonly (readonly [name: string, source: string])[] = [
+  ["an int in a Long", `public class Main { public static void main(String[] args) { Long x = 5; } }`],
+  ["another element type behind new", `import java.util.*; public class Main { public static void main(String[] args) { ArrayList<Integer> x = new ArrayList<String>(); } }`],
+  ["a list of strings as a list of objects", `import java.util.*; public class Main { static void f(ArrayList<Object> l) { } public static void main(String[] args) { f(new ArrayList<String>()); } }`],
+  ["adding to a list of unknown elements", `import java.util.*; public class Main { static void f(ArrayList<?> l) { l.add("x"); } public static void main(String[] args) { } }`],
+  ["a type parameter bound that does not fit", `import java.util.*; public class Main { static <T extends Comparable<T>> T m(T a, T b) { return a; } public static void main(String[] args) { m(new Main(), new Main()); } }`],
+  ["different types for one bounded parameter", `import java.util.*; public class Main { static <T extends Comparable<T>> T m(T a, T b) { return a; } public static void main(String[] args) { m(1, "a"); } }`],
+  ["a loop over a String", `public class Main { public static void main(String[] args) { for (String s : "abc") { } } }`],
+  ["a loop variable of the wrong type", `import java.util.*; public class Main { public static void main(String[] args) { ArrayList<String> l = new ArrayList<>(); for (int s : l) { } } }`],
+  ["== between Integer and Long", `public class Main { public static void main(String[] args) { Integer a = 5; Long b = 5L; System.out.println(a == b); } }`],
+  ["a generic result of the wrong type", `public class Main { static <T> T f(T t) { return t; } public static void main(String[] args) { String s = f(5); } }`],
+  ["a conditional with one branch that does not fit", `public class Main { public static void main(String[] args) { boolean b = true; String s = b ? "a" : 1; } }`],
+  ["overloads that only boxing tells apart", `public class Main { static void f(Integer a, long b) { } static void f(long a, Integer b) { } public static void main(String[] args) { f(1, 2); } }`],
+  ["a type argument outside of its bound", `class A<T extends Number> { } public class Main { public static void main(String[] args) { A<String> a = null; } }`],
+  ["compareTo twice after erasure", `class S implements Comparable<S> { public int compareTo(Object o) { return 1; } public int compareTo(S o) { return 1; } } public class Main { public static void main(String[] args) { } }`],
+  ["Comparable without compareTo", `class S implements Comparable<S> { } public class Main { public static void main(String[] args) { } }`],
+  ["a type argument without compareTo", `class S { } class B<T extends Comparable<T>> { } public class Main { public static void main(String[] args) { B<S> b = new B<>(); } }`],
+  ["a T used as an int", `public class Main { static <T> void f(T t) { int x = t; t.foo(); } public static void main(String[] args) { } }`],
+  ["a T compared with <", `public class Main { static <T> void f(T a, T b) { System.out.println(a < b); } public static void main(String[] args) { } }`],
+  ["the T of a class in static code", `public class Main<T> { static T x; static T f() { return null; } public static void main(String[] args) { T t = null; } }`],
+  ["new T", `public class Main { static <T> T[] f() { return new T[3]; } static <T> T g() { return new T(); } public static void main(String[] args) { } }`],
+  ["instanceof T", `public class Main { static <T> boolean f(Object o) { return o instanceof T; } public static void main(String[] args) { } }`],
+  ["an iterator of other elements", `import java.util.*; class K implements Iterable<String> { public Iterator<Integer> iterator() { return null; } } public class Main { public static void main(String[] args) { } }`],
+  ["int as a type argument", `import java.util.*; public class Main { public static void main(String[] args) { ArrayList<int> l = new ArrayList<>(); } }`],
+  ["values of any number that are not last", `public class Main { static void f(int... a, int b) { } public static void main(String[] args) { } }`],
+  ["numbers of the wrong size in wrappers", `public class Main { public static void main(String[] args) { Double d = 1; Character c = 1000000; Boolean b = 1; double e = "x"; } }`],
+  ["an override that only fits after erasure", `class A<T> { void f(T t) { } } class S extends A<String> { void f(Object o) { } } class U<X> extends A<X> { void f(Object o) { } } public class Main { public static void main(String[] args) { } }`],
+];
+
+const ALL_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
   ...DIFFERENTIAL_CASES,
   ...TEXT_DIFFERENTIAL_CASES,
   ...LANGUAGE_DIFFERENTIAL_CASES,
+  ...PROGRAM_CASES,
+  ...GENERICS_COMPILE_ERROR_CASES.map(([name, source]) => ({
+    name: `generics: ${name} does not compile`,
+    files: [{ name: "Main.java", source }],
+    expectCompileError: true,
+    withLibrary: true,
+  })),
 ];
 
 /**
