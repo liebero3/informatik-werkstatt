@@ -7,10 +7,12 @@ import {
   describeDeletion,
   describeExamEnd,
   describeFileMode,
+  describeHints,
   describeLoadProblem,
   describeRequestProblem,
   describeStarterFiles,
   isRequestTooLarge,
+  listUnlockOptions,
   getAssignmentOptionLabel,
   rebaseAssignmentForm,
   sortArchivedLast,
@@ -29,6 +31,7 @@ const DETAIL: AssignmentDetail = {
   instructionsMarkdown: "Auftrag",
   visibility: "visible",
   starterFiles: [{ path: "Main.java", content: "class Main {}\r\n" }],
+  hints: [],
   workspaceCount: 0,
   briefingCount: 0,
   examLocked: false,
@@ -129,6 +132,81 @@ describe("Assignment editor helpers (#181)", () => {
       expect(withText).toContain(".py-Datei");
     }
     expect(describeStarterFiles(DETAIL, "java", [locked])).toContain("zusätzlich");
+  });
+
+  it("sends hints in the order of the form and ignores empty rows (#188)", () => {
+    const saved = [{ level: 1, title: "Tipp", body: "Lies genau." }];
+    const detail = { ...DETAIL, hints: saved };
+    const form = createAssignmentForm(detail);
+    const blank = { level: 2, title: " ", body: "", unlockAfterFailedRuns: 3 };
+    expect(buildAssignmentChanges(detail, { ...form, hints: [blank, ...saved] })).toEqual({});
+    const second = { level: 2, title: "Mehr", body: "x", unlockAfterFailedRuns: 0 };
+    expect(buildAssignmentChanges(detail, { ...form, hints: [second, ...saved] })).toEqual({
+      hints: [
+        { level: 1, title: "Mehr", body: "x" },
+        { level: 2, title: "Tipp", body: "Lies genau." },
+      ],
+    });
+    expect(buildAssignmentChanges(detail, { ...form, hints: [] })).toEqual({ hints: [] });
+    for (const incomplete of [{ title: "" }, { body: " " }]) {
+      const hints = [{ ...saved[0]!, ...incomplete }];
+      const changes = buildAssignmentChanges(detail, { ...form, hints });
+      expect(validateAssignmentChanges(changes, form)).toMatch(/Titel und einen Text/);
+    }
+  });
+
+  it("shows changed hints in a conflict and keeps the own ones (#188)", () => {
+    const hint = { level: 1, title: "Tipp", body: "Lies genau.", unlockAfterFailedRuns: 2 };
+    const latest = { ...DETAIL, hints: [hint] };
+    const own = { ...createAssignmentForm(DETAIL), hints: [{ ...hint, title: "Von mir" }] };
+    expect(describeConflict(DETAIL, latest, own)).toEqual([
+      {
+        label: "Hilfen",
+        current: "1. Tipp (Nach 2-mal „Prüfen“ ohne Erfolg)\nLies genau.",
+        own: "1. Von mir (Nach 2-mal „Prüfen“ ohne Erfolg)\nLies genau.",
+      },
+    ]);
+    expect(rebaseAssignmentForm(DETAIL, latest, own).hints).toEqual(own.hints);
+    expect(rebaseAssignmentForm(DETAIL, latest, createAssignmentForm(DETAIL)).hints).toEqual([
+      hint,
+    ]);
+  });
+
+  it("shows own hints in a conflict as they would be saved (#188)", () => {
+    const latest = { ...DETAIL, hints: [{ level: 1, title: "Neu", body: "n" }] };
+    const form = createAssignmentForm(DETAIL);
+    // Two hints removed, one added: the levels in the form are out of date.
+    const reordered = [
+      { level: 3, title: "C", body: "c" },
+      { level: 2, title: "D", body: "d" },
+    ];
+    expect(describeConflict(DETAIL, latest, { ...form, hints: reordered })[0]!.own).toBe(
+      "1. C (Sofort verfügbar)\nc\n\n2. D (Sofort verfügbar)\nd",
+    );
+    const blank = { level: 1, title: "", body: " " };
+    expect(describeConflict(DETAIL, latest, { ...form, hints: [blank] })[0]!.own).toBeNull();
+  });
+
+  it("tells teachers when hints open, and when their choice has no effect (#188)", () => {
+    const form = createAssignmentForm(DETAIL);
+    const hints = [{ level: 1, title: "Tipp", body: "x", unlockAfterFailedRuns: 1 }];
+    const test = { path: "GeheimTest.java", content: "@Test", mode: "hidden" as const };
+    expect(describeHints(form)).toContain("fällt der Bereich");
+    expect(describeHints({ ...form, hints: [{ ...hints[0]!, unlockAfterFailedRuns: 0 }] })).toBe(
+      "Lernende öffnen eine Hilfe nach der anderen.",
+    );
+    expect(describeHints({ ...form, hints })).toContain("Ohne Test");
+    expect(describeHints({ ...form, hints, files: [test] })).toContain("werden frei");
+    expect(describeHints({ ...form, hints, files: [test], moduleKind: "web" })).toContain("Ohne Test");
+    expect(describeHints({ ...form, hints, files: [test], preset: "exam" })).toContain("In Klausuren");
+    // Judged by what is saved: blank rows are dropped, names trimmed.
+    const blankTest = { path: " ", content: "", mode: "hidden" as const };
+    const readable = { path: "MainTest.java ", content: "class T { @Test void a() {} }" };
+    expect(describeHints({ ...form, hints, files: [blankTest] })).toContain("Ohne Test");
+    expect(describeHints({ ...form, hints, files: [readable] })).toContain("werden frei");
+    const blankHint = { level: 1, title: " ", body: "", unlockAfterFailedRuns: 1 };
+    expect(describeHints({ ...form, hints: [blankHint] })).toContain("fällt der Bereich");
+    expect(listUnlockOptions(7).map((option) => option.value)).toEqual([0, 1, 2, 3, 4, 5, 7, 10]);
   });
 
   it("keeps archived assignments selectable but last and labelled", () => {

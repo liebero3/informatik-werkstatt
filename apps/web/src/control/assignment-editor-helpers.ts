@@ -1,12 +1,15 @@
 import {
+  canCheckSolution,
   describeMissingEditableFile,
   hasEditableProgram,
+  normalizeTaskHints,
   type AssignmentDetail,
   type AssignmentFileMode,
   type AssignmentStarterFile,
   type AssignmentSummary,
   type ModuleKind,
   type PedagogicalPreset,
+  type TaskHint,
   type UpdateAssignmentRequest,
 } from "@oide/contracts";
 import { getModuleKindLabelDe, getPresetLabelDe } from "./cockpit-nav-helpers.js";
@@ -37,6 +40,7 @@ export interface AssignmentForm {
   /** Value of `<input type="datetime-local">` in local time, empty without a due date. */
   readonly dueLocal: string;
   readonly files: readonly AssignmentStarterFile[];
+  readonly hints: readonly TaskHint[];
 }
 
 /** `2027-01-31T10:00:00.000Z` -> `2027-01-31T11:00` (local time of the browser). */
@@ -65,6 +69,7 @@ export function createAssignmentForm(detail: AssignmentDetail): AssignmentForm {
     preset: detail.preset,
     dueLocal: toLocalInputValue(detail.dueAt),
     files: detail.starterFiles,
+    hints: detail.hints,
   };
 }
 
@@ -131,6 +136,47 @@ export function describeStarterFiles(
     : "Weil keine Programmdatei bearbeitbar ist, bekommen die Lernenden zusätzlich die Standardvorlage des Moduls.";
 }
 
+/** Failed checks to choose from; keeps a stored value that is not in the usual list. */
+export function listUnlockOptions(
+  current: number,
+): readonly { readonly value: number; readonly label: string }[] {
+  const usual = [0, 1, 2, 3, 4, 5, 10];
+  const values = usual.includes(current) ? usual : [...usual, current].sort((a, b) => a - b);
+  return values.map((value) => ({
+    value,
+    label: value === 0 ? "Sofort verfügbar" : `Nach ${value}-mal „Prüfen“ ohne Erfolg`,
+  }));
+}
+
+/** When learners get to see the hints; tells the teacher if the chosen number has no effect. */
+export function describeHints(
+  form: Pick<AssignmentForm, "moduleKind" | "preset" | "files" | "hints">,
+): string {
+  if (form.preset === "exam") {
+    return "In Klausuren sehen Lernende keine Hilfen. Eingetragene Hilfen bleiben gespeichert.";
+  }
+  const hints = filledHints(form.hints);
+  if (hints.length === 0) {
+    return "Ohne eigene Hilfen fällt der Bereich bei den Lernenden weg.";
+  }
+  const inOrder = "Lernende öffnen eine Hilfe nach der anderen.";
+  if (!hints.some((hint) => (hint.unlockAfterFailedRuns ?? 0) > 0)) {
+    return inOrder;
+  }
+  return canCheckSolution(form.moduleKind, filledFiles(form.files))
+    ? `${inOrder} Gesperrte Hilfen werden frei, sobald „Prüfen“ oft genug ohne Erfolg war.`
+    : `${inOrder} Ohne Test kann „Prüfen“ falsche Lösungen nicht erkennen. Deshalb sind alle Hilfen sofort verfügbar, egal was du hier einstellst.`;
+}
+
+/** A row that was added but never filled in is not a hint. */
+function filledHints(hints: readonly TaskHint[]): TaskHint[] {
+  return normalizeTaskHints(
+    hints
+      .map((hint, index) => ({ ...hint, level: index + 1 }))
+      .filter(({ title, body }) => title.trim() !== "" || body.trim() !== ""),
+  );
+}
+
 /** „Bearbeitbar“ is the default and not stored, so equal files always compare equal. */
 function normalizeFile({ path, content, mode }: AssignmentStarterFile): AssignmentStarterFile {
   return mode === undefined || mode === "editable" ? { path, content } : { path, content, mode };
@@ -146,6 +192,7 @@ export function buildAssignmentChanges(
   const saved = createAssignmentForm(detail);
   const title = form.title.trim();
   const files = filledFiles(form.files);
+  const hints = filledHints(form.hints);
   return {
     ...(title !== saved.title.trim() ? { title } : {}),
     ...(form.instructions !== saved.instructions
@@ -158,6 +205,9 @@ export function buildAssignmentChanges(
       : {}),
     ...(JSON.stringify(files) !== JSON.stringify(saved.files.map(normalizeFile))
       ? { starterFiles: files }
+      : {}),
+    ...(JSON.stringify(hints) !== JSON.stringify(normalizeTaskHints(saved.hints))
+      ? { hints }
       : {}),
   };
 }
@@ -172,6 +222,9 @@ export function validateAssignmentChanges(
   }
   if (changes.starterFiles?.some((f) => f.path.length === 0) === true) {
     return "Bitte jeder Startdatei einen Namen geben.";
+  }
+  if (changes.hints?.some((h) => h.title === "" || h.body.trim() === "") === true) {
+    return "Bitte jeder Hilfe einen Titel und einen Text geben.";
   }
   if (changes.starterFiles !== undefined || changes.moduleKind !== undefined) {
     return describeMissingEditableFile(form.moduleKind, filledFiles(form.files)) ?? null;
@@ -217,6 +270,16 @@ const CONFLICT_FIELDS: readonly {
         })
         .join("\n\n"),
   },
+  {
+    label: "Hilfen",
+    read: (f) =>
+      filledHints(f.hints)
+        .map(
+          ({ level, title, body, unlockAfterFailedRuns = 0 }) =>
+            `${level}. ${title} (${listUnlockOptions(unlockAfterFailedRuns).find((option) => option.value === unlockAfterFailedRuns)!.label})\n${body}`,
+        )
+        .join("\n\n"),
+  },
 ];
 
 /** What somebody else changed between `base` (loaded into the editor) and `latest`. */
@@ -260,6 +323,7 @@ export function rebaseAssignmentForm(
     ...(own.preset !== undefined ? { preset: form.preset } : {}),
     ...(own.dueAt !== undefined ? { dueLocal: form.dueLocal } : {}),
     ...(own.starterFiles !== undefined ? { files: form.files } : {}),
+    ...(own.hints !== undefined ? { hints: form.hints } : {}),
   };
 }
 
@@ -283,7 +347,7 @@ export function describeExamEnd(
   }
   const nextDue = typeof changes.dueAt === "string" ? Date.parse(changes.dueAt) : Infinity;
   if (changes.visibility === "archived" || nextDue <= nowMs) {
-    return `Damit gilt die Klausur „${detail.title}“ sofort als beendet, auch wenn noch jemand daran schreibt. Auftrag, Modus und Startdateien lassen sich danach wieder ändern. Klausur jetzt beenden?`;
+    return `Damit gilt die Klausur „${detail.title}“ sofort als beendet, auch wenn noch jemand daran schreibt. Auftrag, Hilfen, Modus und Startdateien lassen sich danach wieder ändern. Klausur jetzt beenden?`;
   }
   if (detail.examLocked && Number.isFinite(currentDue) && nextDue < currentDue) {
     return `Lernende schreiben die Klausur „${detail.title}“ gerade. Mit dem neuen Abgabetermin endet sie früher als bisher. Termin vorziehen?`;
@@ -334,7 +398,7 @@ export function describeRequestProblem(
     case 404:
       return "Diese Aufgabe gibt es nicht mehr.";
     case 413:
-      return "Auftrag und Startdateien sind zusammen zu groß (höchstens 1 MB). Es wurde nichts gespeichert. Kürze sie oder entferne eine Datei.";
+      return "Auftrag, Hilfen und Startdateien sind zusammen zu groß (höchstens 1 MB). Es wurde nichts gespeichert. Kürze sie oder entferne eine Datei.";
     case 429:
       return "Das waren gerade zu viele Anfragen. Warte einen Moment und versuche es noch einmal.";
     default:

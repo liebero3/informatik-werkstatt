@@ -246,7 +246,14 @@ export function createApp(
   registerCollabRoutes(app, { dbManager, collabAuthority });
   registerHelpQueueRoutes(app, { dbManager, broker, helpQueueService });
   if (config.enabledDocks.includes("agent")) {
-    registerAgentRoutes(app, { config, dbManager, casStore, agentAuthService });
+    registerAgentRoutes(app, {
+      config,
+      dbManager,
+      casStore,
+      agentAuthService,
+      broker,
+      collabAuthority,
+    });
     registerAgentAssignmentRoutes(app, { config, dbManager });
   }
 
