@@ -94,6 +94,7 @@ let cachedSnapshotHistoryModal: ComponentType<SnapshotHistoryModalProps> | null 
 let cachedProjectSearchModal: ComponentType<ProjectSearchModalProps> | null = null;
 let cachedGlossaryDrawer: ComponentType<GlossaryDrawerProps> | null = null;
 import {
+  createDefaultJavaClassContent,
   DEFAULT_JAVA_SOURCE,
   getDefaultWorkshopSpec,
   hasModuleOptOut,
@@ -214,12 +215,6 @@ interface ActiveCollabSession {
   readonly pendingHandover: CollabHandoverRequestState | null;
   readonly sessionNote: string;
   readonly syncStatus: CollabSyncStatus;
-}
-
-function createDefaultJavaClassContent(filePath: string): string {
-  const baseName = filePath.replace(/\.java$/i, "").replace(/[^A-Za-z0-9_]/g, "");
-  const className = baseName.length > 0 ? baseName : "Klasse";
-  return `public class ${className} {\n\n}\n`;
 }
 
 function formatWorkspaceCrudErrorDe(actionDe: string, status: number): string {

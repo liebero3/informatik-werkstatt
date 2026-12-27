@@ -36,6 +36,7 @@ import {
   type WorkbenchSecondarySlotPayload,
   type WorkbenchSecondaryTabFocusRequest,
 } from "@oide/ui";
+import { JAVA_FILE_NAME_RE } from "../meta/java-file-name.js";
 import { StageViewport } from "../stage/StageViewport.js";
 import {
   createJavaLspEditorProvider,
@@ -149,8 +150,6 @@ export interface JavaWorkspaceViewProps {
   readonly onDeleteFile?: (path: string) => Promise<void> | void;
 }
 
-const JAVA_FILE_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*(\.java)?$/;
-
 export type JavaFileNameValidation =
   | { readonly ok: true; readonly normalized: string }
   | { readonly ok: false; readonly errorDe: string };
@@ -164,7 +163,8 @@ export function validateJavaFileName(
   existingPaths: readonly string[],
   currentPath?: string,
 ): JavaFileNameValidation {
-  const trimmed = rawName.trim();
+  // Names pasted from Finder spell "Ü" as "U" plus a combining mark, which Java does not accept.
+  const trimmed = rawName.trim().normalize("NFC");
   if (trimmed.length === 0) {
     return { ok: false, errorDe: "Bitte einen Dateinamen eingeben." };
   }
