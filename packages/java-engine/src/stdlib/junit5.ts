@@ -48,7 +48,7 @@ export interface JUnitRunReport {
  * by `onReadLine`, but a run never suspends for interactive input.
  */
 export interface RunJUnitOptions
-  extends Omit<CompileAndRunOptions, "debug" | "interactiveInput" | "deltaRingCapacity">,
+  extends Omit<CompileAndRunOptions, "debug" | "interactiveInput" | "deltaRingCapacity" | "timeLimitMs">,
     Omit<StdlibInclusionOptions, "includeAssertions"> {
   /** Runs only test classes declared in these files; all files are compiled together. */
   readonly testFileUris?: ReadonlySet<string>;
@@ -218,7 +218,8 @@ export function runJUnitTests(
         className: tc.className,
         methodName: tc.methodName,
         status: "error",
-        message: "Step limit exceeded (possible infinite loop)",
+        message:
+          "Der Test wurde nach sehr vielen Schritten angehalten. Vielleicht enthält das Programm eine Endlosschleife.",
         durationMs,
       });
     }

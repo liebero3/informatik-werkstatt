@@ -40,10 +40,12 @@ import {
 import { StageViewport } from "../stage/StageViewport.js";
 import {
   createJavaLspEditorProvider,
+  resolveJavaRunLimits,
   formatElapsedDe,
   JavaExecWorkerClient,
   JavaLspWorkerClient,
   RUNNING_UI_DELAY_MS,
+  type JavaRunLimits,
   type WorkerSourceFile,
 } from "../workers/index.js";
 import {
@@ -132,6 +134,8 @@ export interface JavaWorkspaceViewProps {
   readonly readOnly?: boolean;
   readonly showVmMetrics?: boolean;
   readonly examMode?: boolean;
+  /** Limits for "Ausführen", e.g. set by the assignment; the defaults suit free work. */
+  readonly runLimits?: JavaRunLimits;
   /** Optional session/task/workspace identity key; changing it clears RAM-only debug & compare state. */
   readonly sessionKey?: string;
   readonly fontSizePx?: number;
@@ -420,6 +424,10 @@ function javaStatusLabelDe(status: string): string {
       return "Laufzeitfehler";
     case "step_limit":
       return "Schrittlimit";
+    case "time_limit":
+      return "Zeitlimit";
+    case "output_limit":
+      return "Zu viel Ausgabe";
     default:
       return status;
   }
@@ -436,6 +444,7 @@ export function JavaWorkspaceView({
   readOnly = false,
   showVmMetrics = false,
   examMode = false,
+  runLimits,
   sessionKey,
   fontSizePx,
   wordWrap,
@@ -468,6 +477,9 @@ export function JavaWorkspaceView({
   const [trap, setTrap] = useState<VmTrap | null>(null);
   const [exitStatus, setExitStatus] = useState<string>("idle");
   const [lastSteps, setLastSteps] = useState<number>(0);
+  const runLimitsRef = useRef(runLimits);
+  runLimitsRef.current = runLimits;
+  const { timeLimitMs } = resolveJavaRunLimits(runLimits);
 
   const [stagePackets, setStagePackets] = useState<readonly CommandBatchPacket[]>([]);
   const [hasStageOutput, setHasStageOutput] = useState<boolean>(false);
@@ -984,6 +996,7 @@ export function JavaWorkspaceView({
           compilationMode,
           stdinLines: effectiveStdinLines,
           interactiveInput: effectiveInteractive,
+          ...(runLimitsRef.current !== undefined ? { limits: runLimitsRef.current } : {}),
         })
         .then((outcome) => {
           if (activeRunTokenRef.current !== runToken) {
@@ -1723,6 +1736,31 @@ export function JavaWorkspaceView({
           </div>
         ) : null}
 
+        {/* Above the output: below, a long output would push the message out of sight. */}
+        {trap !== null ? (
+          <div role="alert" class="oide-card oide-card--error">
+            <strong>Laufzeitfehler ({trap.kind}):</strong> {trap.message}
+          </div>
+        ) : null}
+
+        {exitStatus === "step_limit" || exitStatus === "time_limit" ? (
+          <div role="alert" class="oide-card oide-card--warning">
+            <strong>Programm angehalten:</strong> Es lief länger als{" "}
+            {exitStatus === "time_limit"
+              ? `${(timeLimitMs / 1000).toLocaleString("de-DE")} Sekunden`
+              : `${lastSteps.toLocaleString("de-DE")} Schritte`}
+            . Entweder enthält es eine Endlosschleife oder es braucht sehr viele Schritte. Prüfe
+            zuerst, ob jede Schleife irgendwann endet. Falls ja, probiere es mit kleineren Zahlen.
+          </div>
+        ) : null}
+
+        {exitStatus === "output_limit" ? (
+          <div role="alert" class="oide-card oide-card--warning">
+            <strong>Programm angehalten:</strong> Es hat zu viel Text ausgegeben. Unten steht nur der
+            Anfang. Prüfe, ob eine Schleife mit einer Ausgabe nie endet.
+          </div>
+        ) : null}
+
         {consoleTranscript.length > 0 ? (
           <div
             role="log"
@@ -1852,19 +1890,6 @@ export function JavaWorkspaceView({
 
         {stderr.length > 0 ? (
           <pre class="oide-code oide-console-pre oide-console-pre--error">{stderr}</pre>
-        ) : null}
-
-        {trap !== null ? (
-          <div role="alert" class="oide-card oide-card--error">
-            <strong>Laufzeitfehler ({trap.kind}):</strong> {trap.message}
-          </div>
-        ) : null}
-
-        {exitStatus === "step_limit" ? (
-          <div role="alert" class="oide-card oide-card--warning">
-            <strong>Schrittlimit erreicht:</strong> Die Ausführung wurde nach{" "}
-            {lastSteps.toLocaleString("de-DE")} VM-Schritten gestoppt (mögliche Endlosschleife).
-          </div>
         ) : null}
 
         {userDiagnostics.length > 0 ? (
@@ -2196,6 +2221,7 @@ export function JavaWorkspaceView({
       stderr,
       stdinPrefillOpen,
       stdinPrefillText,
+      timeLimitMs,
       trap,
       userDiagnostics,
       visibleInputPrompt,

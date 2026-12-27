@@ -93,3 +93,12 @@ export function isJavaBlank(text: string): boolean {
   }
   return true;
 }
+
+/**
+ * `text` as a string of its own. JavaScript engines keep a whole long text alive for a part cut
+ * out of it, so a list of short parts could otherwise fill the memory unnoticed.
+ */
+export function copyText(text: string): string {
+  // Prefixing forces a copy; the final `slice` then only refers to that copy.
+  return ` ${text}`.slice(1);
+}

@@ -13,14 +13,18 @@ import {
   buildClassLayouts,
   HeapRecordKind,
   NULL_OBJ_ID,
+  OUT_OF_MEMORY_MESSAGE,
   VmTrapKind,
   type ClassLayout,
+  type HeapObjectRecord,
   type HostCallContext,
   type HostCallReturn,
   type HostFunction,
   type ObjId,
+  type RegisterVm,
 } from "../vm/index.js";
-import { createTextHostFunctions, DEFAULT_RANDOM_SEED } from "./host-text.js";
+import { createTextHostFunctions, DEFAULT_RANDOM_SEED, MAX_TEXT_LENGTH } from "./host-text.js";
+import { copyText } from "./java-chars.js";
 
 export const STRING_CLASS_ID = 0;
 export const STATICS_CLASS_ID = 1;
@@ -340,6 +344,8 @@ export interface JavaHostRuntimeOptions {
   readonly onReadLine?: (prompt: string) => string | null;
   /** Start value of `Math.random()`; equal seeds give equal sequences. */
   readonly randomSeed?: number;
+  /** Longest output kept; reaching it ends the current `vm.runSlice()`. Default: unlimited. */
+  readonly maxOutputLength?: number;
 }
 
 export interface JavaHostRuntime {
@@ -349,7 +355,25 @@ export interface JavaHostRuntime {
   readString(objId: ObjId, heap: HostCallContext["heap"]): string | null;
   /** Enqueue an interactive input line (or `null` for EOF) before resuming a suspended VM. */
   provideInputLine(line: string | null): void;
+  isOutputFull(): boolean;
+  /**
+   * Frees the texts of strings the program no longer uses, once enough have piled up.
+   * Call only between `vm.runSlice()` calls. Returns `false` if the program holds too much text.
+   */
+  releaseUnusedText(vm: RegisterVm): boolean;
 }
+
+/** Text piled up before unused strings are freed (characters and number of strings). */
+const TEXT_RELEASE_CHARS = 8 * 1024 * 1024;
+const TEXT_RELEASE_STRINGS = 100_000;
+/**
+ * Text read by string methods after which the live strings are copied, because a string may be a
+ * part of a longer, unused one and keep it alive. Joining with `+` does not count: it cuts nothing
+ * out, and copying a long text again and again while it is built would take too long.
+ */
+const TEXT_COPY_CHARS = 32 * 1024 * 1024;
+/** Most characters a program may hold in strings at the same time. */
+const MAX_LIVE_TEXT_CHARS = 64 * 1024 * 1024;
 
 /**
  * Format a Java `double` matching `java.lang.Double.toString(double)` for
@@ -382,7 +406,15 @@ export function createJavaHostRuntime(
   classNamesById: readonly string[],
   options: JavaHostRuntimeOptions = {},
 ): JavaHostRuntime {
-  const stringTable: string[] = [...initialStringLiterals];
+  let stringTable: string[] = [...initialStringLiterals];
+  let newTextChars = 0;
+  let newStrings = 0;
+  /** Strings and outputs before these positions are copies of their own already. */
+  let copiedStrings = 0;
+  let copiedOutputs = 0;
+  let readTextChars = 0;
+  const maxOutputLength = options.maxOutputLength ?? Number.POSITIVE_INFINITY;
+  let outputLength = 0;
   const literalObjCache: ObjId[] = new Array<ObjId>(initialStringLiterals.length).fill(NULL_OBJ_ID);
   const stdoutChunks: string[] = [];
   const stderrChunks: string[] = [];
@@ -563,7 +595,7 @@ export function createJavaHostRuntime(
       return {
         kind: "trap",
         trapKind: VmTrapKind.OutOfMemoryError,
-        message: "Out of heap memory allocating Integer",
+        message: OUT_OF_MEMORY_MESSAGE,
       };
     }
     obj.fieldsNum[0] = intVal;
@@ -591,22 +623,35 @@ export function createJavaHostRuntime(
       }
     } else {
       strIdx = stringTable.length;
-      stringTable.push(text);
     }
 
-    let obj = ctx.heap.allocObject(stringLayout);
+    const obj = ctx.heap.allocObject(stringLayout);
     if (obj === null) {
       return {
         kind: "trap",
         trapKind: VmTrapKind.OutOfMemoryError,
-        message: "Out of heap memory allocating String",
+        message: OUT_OF_MEMORY_MESSAGE,
       };
     }
     obj.fieldsNum[0] = strIdx;
     if (literalIdx !== undefined) {
       literalObjCache[literalIdx] = obj.objId;
+    } else {
+      stringTable.push(text);
+      newStrings += 1;
+      newTextChars += text.length;
+      if (newTextChars >= TEXT_RELEASE_CHARS || newStrings >= TEXT_RELEASE_STRINGS) {
+        ctx.vm.requestYield();
+      }
     }
     return { kind: "ref", value: obj.objId };
+  }
+
+  function writeOutput(ctx: HostCallContext, text: string): HostCallReturn {
+    stdoutChunks.push(text);
+    outputLength += text.length;
+    if (outputLength > maxOutputLength) ctx.vm.requestYield();
+    return { kind: "void" };
   }
 
   function readStringOrNull(objId: ObjId, heap: HostCallContext["heap"]): string | null {
@@ -615,8 +660,15 @@ export function createJavaHostRuntime(
     if (rec === null || rec.kind !== HeapRecordKind.OBJECT || rec.classId !== STRING_CLASS_ID) {
       return null;
     }
-    const idx = rec.fieldsNum[0]! | 0;
-    return stringTable[idx] ?? "";
+    const text = stringTable[rec.fieldsNum[0]! | 0] ?? "";
+    readTextChars += text.length;
+    return text;
+  }
+
+  /** Stages keep the texts they get, so hand out copies that keep nothing else alive. */
+  function readStageText(ctx: HostCallContext, slot: number): string | null {
+    const text = readStringOrNull(ctx.readRefArg(slot), ctx.heap);
+    return text === null ? null : copyText(text);
   }
 
   const MAX_PLOT_POINTS = 16_384;
@@ -676,7 +728,7 @@ export function createJavaHostRuntime(
     randomSeed: options.randomSeed ?? DEFAULT_RANDOM_SEED,
     allocString: allocStringObj,
     readString: readStringOrNull,
-    toDisplayString: refToDisplayString,
+    toDisplayString: (objId, heap) => readStringOrNull(objId, heap) ?? refToDisplayString(objId, heap),
     formatDouble: formatJavaDouble,
   });
   hostFunctions[HostId.STR_INDEX_OF_CHAR] = textFunctions.indexOfChar;
@@ -744,14 +796,10 @@ export function createJavaHostRuntime(
     const ref = ctx.readRefArg(0);
     const withNewline = ctx.readIntArg(1) !== 0;
     const text = refToDisplayString(ref, ctx.heap);
-    stdoutChunks.push(withNewline ? `${text}\n` : text);
-    return { kind: "void" };
+    return writeOutput(ctx, withNewline ? `${text}\n` : text);
   };
 
-  hostFunctions[HostId.PRINTLN_EMPTY] = () => {
-    stdoutChunks.push("\n");
-    return { kind: "void" };
-  };
+  hostFunctions[HostId.PRINTLN_EMPTY] = (ctx) => writeOutput(ctx, "\n");
 
   hostFunctions[HostId.STR_LENGTH] = (ctx) => {
     const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
@@ -920,6 +968,10 @@ export function createJavaHostRuntime(
     }
     // An empty search text matches before every character and at the end.
     const parts = target === "" ? ["", ...s.split(""), ""] : s.split(target);
+    const growth = (parts.length - 1) * (replacement.length - target.length);
+    if (growth > 0 && s.length + growth > MAX_TEXT_LENGTH) {
+      return { kind: "trap", trapKind: VmTrapKind.OutOfMemoryError, message: OUT_OF_MEMORY_MESSAGE };
+    }
     return allocStringObj(ctx, parts.join(replacement));
   };
 
@@ -1167,7 +1219,7 @@ export function createJavaHostRuntime(
     return { kind: "void" };
   };
   hostFunctions[HostId.TURTLE_SET_COLOR] = (ctx) => {
-    const color = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "#0072B2";
+    const color = readStageText(ctx, 0) ?? "#0072B2";
     turtlePort.setColor(color);
     return { kind: "void" };
   };
@@ -1192,7 +1244,7 @@ export function createJavaHostRuntime(
     return { kind: "void" };
   };
   hostFunctions[HostId.TURTLE_WRITE] = (ctx) => {
-    const text = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "";
+    const text = readStageText(ctx, 0) ?? "";
     turtlePort.write(text);
     return { kind: "void" };
   };
@@ -1432,7 +1484,7 @@ export function createJavaHostRuntime(
   hostFunctions[HostId.GRID_SET_TILE] = (ctx) => {
     const x = ctx.readIntArg(0);
     const y = ctx.readIntArg(1);
-    const kind = readStringOrNull(ctx.readRefArg(2), ctx.heap);
+    const kind = readStageText(ctx, 2);
     if (kind === null || kind.length === 0) {
       return { kind: "void" };
     }
@@ -1444,7 +1496,7 @@ export function createJavaHostRuntime(
   hostFunctions[HostId.GRID_SET_LABEL] = (ctx) => {
     const x = ctx.readIntArg(0);
     const y = ctx.readIntArg(1);
-    const label = readStringOrNull(ctx.readRefArg(2), ctx.heap) ?? "";
+    const label = readStageText(ctx, 2) ?? "";
     return guardPortCall(() => {
       gridPort.setLabel(x, y, label);
       return { kind: "void" };
@@ -1546,9 +1598,9 @@ export function createJavaHostRuntime(
   // --- StagePlotPort (OidePlot.*) ---
 
   hostFunctions[HostId.PLOT_CREATE] = (ctx) => {
-    const title = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "";
-    const xLabel = readStringOrNull(ctx.readRefArg(1), ctx.heap) ?? "x";
-    const yLabel = readStringOrNull(ctx.readRefArg(2), ctx.heap) ?? "y";
+    const title = readStageText(ctx, 0) ?? "";
+    const xLabel = readStageText(ctx, 1) ?? "x";
+    const yLabel = readStageText(ctx, 2) ?? "y";
     return guardPortCall(() => {
       const id = plotPort.create(title, xLabel, yLabel);
       return { kind: "int", value: id | 0 };
@@ -1585,8 +1637,8 @@ export function createJavaHostRuntime(
     if (xsRes.data === null || ysRes.data === null) {
       return { kind: "void" };
     }
-    const label = readStringOrNull(ctx.readRefArg(3), ctx.heap) ?? "";
-    const color = readStringOrNull(ctx.readRefArg(4), ctx.heap) ?? undefined;
+    const label = readStageText(ctx, 3) ?? "";
+    const color = readStageText(ctx, 4) ?? undefined;
     return guardPortCall(() => {
       addFn(id, xsRes.data!, ysRes.data!, label, color);
       return { kind: "void" };
@@ -1610,7 +1662,11 @@ export function createJavaHostRuntime(
   hostFunctions[HostId.GET_SYSTEM_IN] = (ctx) => {
     if (systemInObjId !== NULL_OBJ_ID) {
       const existing = ctx.heap.get(systemInObjId);
-      if (existing !== null && existing.kind === HeapRecordKind.OBJECT) {
+      if (
+        existing !== null &&
+        existing.kind === HeapRecordKind.OBJECT &&
+        existing.classId === systemInLayout.classId
+      ) {
         return { kind: "ref", value: systemInObjId };
       }
     }
@@ -1619,7 +1675,7 @@ export function createJavaHostRuntime(
       return {
         kind: "trap",
         trapKind: VmTrapKind.OutOfMemoryError,
-        message: "Out of heap memory allocating System.in",
+        message: OUT_OF_MEMORY_MESSAGE,
       };
     }
     systemInObjId = obj.objId;
@@ -1628,9 +1684,13 @@ export function createJavaHostRuntime(
 
   hostFunctions[HostId.STDIN_READ_CHUNK] = (ctx) => {
     if (stdinQueue.length > 0) {
-      const next = stdinQueue.shift()!;
-      markPromptConsumed();
-      return allocStringObj(ctx, next);
+      // Take the line only once its string exists: the VM retries when memory was full.
+      const text = allocStringObj(ctx, stdinQueue[0]!);
+      if (text.kind === "ref") {
+        stdinQueue.shift();
+        markPromptConsumed();
+      }
+      return text;
     }
     if (stdinEof) {
       return { kind: "ref", value: NULL_OBJ_ID };
@@ -1643,7 +1703,10 @@ export function createJavaHostRuntime(
         stdinEof = true;
         return { kind: "ref", value: NULL_OBJ_ID };
       }
-      return allocStringObj(ctx, `${line}\n`);
+      stdinQueue.push(`${line}\n`);
+      const text = allocStringObj(ctx, stdinQueue[0]!);
+      if (text.kind === "ref") stdinQueue.shift();
+      return text;
     }
     if (options.interactiveInput === true) {
       return { kind: "suspend_input", prompt: getCurrentPrompt() };
@@ -1701,7 +1764,8 @@ export function createJavaHostRuntime(
   return {
     hostFunctions,
     getStdout(): string {
-      return stdoutChunks.join("");
+      const text = stdoutChunks.join("");
+      return text.length > maxOutputLength ? text.slice(0, maxOutputLength) : text;
     },
     getStderr(): string {
       return stderrChunks.join("");
@@ -1715,6 +1779,43 @@ export function createJavaHostRuntime(
       } else {
         stdinQueue.push(`${line}\n`);
       }
+    },
+    isOutputFull: () => outputLength > maxOutputLength,
+    releaseUnusedText(vm: RegisterVm): boolean {
+      if (newTextChars < TEXT_RELEASE_CHARS && newStrings < TEXT_RELEASE_STRINGS) return true;
+      vm.collectGarbage();
+      const copied: HeapObjectRecord[] = [];
+      const uncopied: HeapObjectRecord[] = [];
+      let liveChars = 0;
+      for (const objId of vm.heap.getLiveObjectIds()) {
+        const rec = vm.heap.get(objId);
+        if (rec?.kind !== HeapRecordKind.OBJECT || rec.classId !== STRING_CLASS_ID) continue;
+        const index = rec.fieldsNum[0]! | 0;
+        if (index < initialStringLiterals.length) continue;
+        liveChars += stringTable[index]!.length;
+        (index < copiedStrings ? copied : uncopied).push(rec);
+      }
+      if (liveChars > MAX_LIVE_TEXT_CHARS) return false;
+
+      const kept = stringTable.slice(0, initialStringLiterals.length);
+      const keep = (rec: HeapObjectRecord, copy: boolean): void => {
+        const text = stringTable[rec.fieldsNum[0]! | 0]!;
+        rec.fieldsNum[0] = kept.push(copy ? copyText(text) : text) - 1;
+      };
+      for (const rec of copied) keep(rec, false);
+      copiedStrings = kept.length;
+      const copyNow = readTextChars >= TEXT_COPY_CHARS;
+      for (const rec of uncopied) keep(rec, copyNow);
+      stringTable = kept;
+      if (copyNow) {
+        copiedStrings = kept.length;
+        stdoutChunks.push(copyText(stdoutChunks.splice(copiedOutputs).join("")));
+        copiedOutputs = stdoutChunks.length;
+        readTextChars = 0;
+      }
+      newTextChars = 0;
+      newStrings = 0;
+      return true;
     },
   };
 }

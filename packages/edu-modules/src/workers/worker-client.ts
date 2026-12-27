@@ -31,6 +31,7 @@ import {
   type JavaLspAnalyzePayload,
   type JavaLspRequest,
   type JavaLspResponse,
+  type JavaRunLimits,
   type PythonExecRequest,
   type PythonExecResponse,
   type PythonExecRunPayload,
@@ -335,7 +336,7 @@ export class JavaExecWorkerClient {
     readonly uri?: string;
     readonly extraFiles?: readonly WorkerSourceFile[];
     readonly compilationMode?: CompilationUnitMode;
-    readonly stepBudget?: number;
+    readonly limits?: JavaRunLimits;
     readonly stdinLines?: readonly string[];
     readonly interactiveInput?: boolean;
   }): Promise<WorkerCallResult<JavaExecRunPayload>> {
@@ -351,8 +352,11 @@ export class JavaExecWorkerClient {
       ...(options.compilationMode !== undefined
         ? { compilationMode: options.compilationMode }
         : {}),
-      ...(options.stepBudget !== undefined
-        ? { stepBudget: options.stepBudget }
+      ...(options.limits?.timeLimitMs !== undefined
+        ? { timeLimitMs: options.limits.timeLimitMs }
+        : {}),
+      ...(options.limits?.stepBudget !== undefined
+        ? { stepBudget: options.limits.stepBudget }
         : {}),
       ...(options.stdinLines !== undefined
         ? { stdinLines: options.stdinLines }
