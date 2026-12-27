@@ -446,6 +446,7 @@ export class PythonExecWorkerClient {
     readonly maxSteps?: number;
     readonly stdinLines?: readonly string[];
     readonly interactiveInput?: boolean;
+    readonly files?: Readonly<Record<string, string>>;
   }): Promise<WorkerCallResult<PythonExecRunPayload>> {
     const res = await this.client.send((requestId) => ({
       version: WORKER_PROTOCOL_VERSION,
@@ -459,6 +460,7 @@ export class PythonExecWorkerClient {
       ...(options.interactiveInput !== undefined
         ? { interactiveInput: options.interactiveInput }
         : {}),
+      ...(options.files !== undefined ? { files: options.files } : {}),
     }));
     if (res.status !== "ok") {
       return res;

@@ -65,6 +65,8 @@ export interface PythonHiddenAssertion {
 export interface PythonGradeRequest {
   readonly engine: "python";
   readonly source: string;
+  /** Visible project files by path for `GridWorld.load(...)`. Never contains hidden test files. */
+  readonly files?: Readonly<Record<string, string>>;
   readonly maxSteps?: number;
   readonly timeoutMs?: number;
   readonly expectedStdout?: string;

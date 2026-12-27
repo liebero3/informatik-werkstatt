@@ -2,11 +2,13 @@ import { Type, type Static } from "typebox";
 import type { FastifyInstance } from "fastify";
 import {
   isProgramFile,
+  isPythonDataFile,
   OIDE_API_PREFIX,
   type ModuleKind,
   type Principal,
 } from "@oide/contracts";
 import type { AutomatonDocument } from "@oide/edu-modules/automata";
+import { parseGridWorldV1 } from "@oide/stage/core";
 import {
   fileModeOf,
   keepsStoredProtectedFiles,
@@ -321,6 +323,19 @@ type BuiltGradeRequest =
   | { readonly ok: true; readonly request: UnifiedGradeRequest }
   | { readonly ok: false; readonly problem: "no_own_program" | "hidden_tests_invalid" };
 
+/**
+ * Programs can only load grid levels. Other files keep their name, so that `GridWorld.load` can say
+ * what is wrong, but not their content, which could exceed `MAX_GRADE_PAYLOAD_BYTES`.
+ */
+function levelContent(content: string): string {
+  try {
+    parseGridWorldV1(content);
+    return content;
+  } catch {
+    return "";
+  }
+}
+
 const NO_OWN_PROGRAM: BuiltGradeRequest = { ok: false, problem: "no_own_program" };
 const HIDDEN_TESTS_INVALID: BuiltGradeRequest = { ok: false, problem: "hidden_tests_invalid" };
 
@@ -374,6 +389,12 @@ function buildGradeRequest(
       if (studentFile === undefined) {
         return NO_OWN_PROGRAM;
       }
+      // SECURITY INVARIANT: only visible files. A program must not be able to open a hidden test.
+      const dataFiles = files.filter((f) => f.is_hidden_test === 0 && isPythonDataFile(f.path));
+      const filesField =
+        dataFiles.length > 0
+          ? { files: Object.fromEntries(dataFiles.map((f) => [f.path, levelContent(f.content_text)])) }
+          : {};
       const hidden = readHidden("python");
       if (hidden?.ok === false) {
         return HIDDEN_TESTS_INVALID;
@@ -384,6 +405,7 @@ function buildGradeRequest(
           request: {
             engine: "python",
             source: studentFile.content_text,
+            ...filesField,
             ...(body.maxSteps !== undefined ? { maxSteps: body.maxSteps } : {}),
             ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
             ...hidden.tests,
@@ -395,6 +417,7 @@ function buildGradeRequest(
         request: {
           engine: "python",
           source: studentFile.content_text,
+          ...filesField,
           ...(body.maxSteps !== undefined ? { maxSteps: body.maxSteps } : {}),
           ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
           ...(body.expectedStdout !== undefined

@@ -420,6 +420,7 @@ function gradeJava(request: JavaGradeRequest, startedAt: number): UnifiedGradeRe
 function gradePython(request: PythonGradeRequest, startedAt: number): UnifiedGradeResponse {
   const run = runPython(request.source, {
     trace: false,
+    ...(request.files !== undefined ? { files: request.files } : {}),
     ...(request.maxSteps !== undefined ? { maxSteps: request.maxSteps } : {}),
   });
 

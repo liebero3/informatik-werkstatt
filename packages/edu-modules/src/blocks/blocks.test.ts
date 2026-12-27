@@ -168,7 +168,8 @@ describe("Kl. 6 Blocks Multi-Fiber AST VM & X-Ray Emitter", () => {
     const java = emitBlocksToJava(spiral);
 
     expect(py.code).toContain("from werkstatt import Turtle");
-    expect(py.code).toContain("t = Turtle()");
+    // Same stage size as the block program; it sets its own pen width, so no default is repeated.
+    expect(py.code).toContain("t = Turtle(width=600, height=460)\n\nt.set_color");
     expect(py.code).toContain("laenge = 20");
     expect(py.code).toContain("    t.forward(laenge)");
     expect(Object.values(py.lineToBlockId)).toContain("sp-fwd");

@@ -26,21 +26,7 @@ import type { CollabAuthority } from "../realtime/collab-authority.js";
  */
 const HIDDEN_TEST_DIR = ".hidden-tests";
 
-const RESERVED_DIR_NAMES: ReadonlySet<string> = new Set([
-  "hidden_tests",
-  "hidden-tests",
-  HIDDEN_TEST_DIR,
-  "__hidden_tests__",
-]);
-
 const MAX_FILE_PATH_LENGTH = 120;
-
-export function isHiddenTestConventionPath(filePath: string): boolean {
-  return filePath
-    .toLowerCase()
-    .split("/")
-    .some((segment) => RESERVED_DIR_NAMES.has(segment));
-}
 
 export function fileModeOf(file: AssignmentStarterFile): AssignmentFileMode {
   return file.mode ?? "editable";

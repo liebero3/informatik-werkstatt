@@ -163,6 +163,8 @@ export interface PythonWorkspaceViewProps {
   readonly tabSize?: number;
   /** Optional realtime pair-programming collaboration config forwarded to CodeEditorCm6. */
   readonly collab?: EditorCollabConfig;
+  /** Other project files by path that the program may open with `GridWorld.load(...)`. */
+  readonly dataFiles?: Readonly<Record<string, string>>;
   readonly onChange?: (nextPython: string) => void;
   readonly onEditorReady?: (api: CodeEditorApi) => void;
   /** Optional WorkbenchShell split-slot callback to project Stage/Console/Vars/Time-Travel into Zone D. */
@@ -269,6 +271,7 @@ export function PythonWorkspaceView({
   wordWrap,
   tabSize,
   collab,
+  dataFiles,
   onChange,
   onEditorReady,
   onSecondarySlotChange,
@@ -601,6 +604,7 @@ export function PythonWorkspaceView({
           fileName: "main.py",
           stdinLines: effectiveStdinLines,
           interactiveInput: effectiveInteractive,
+          ...(dataFiles !== undefined ? { files: dataFiles } : {}),
         })
         .then((outcome) => {
           if (activeRunTokenRef.current !== runToken) {
@@ -675,7 +679,7 @@ export function PythonWorkspaceView({
           }
         });
     },
-    [requestPanelTab, stdinPrefillText],
+    [dataFiles, requestPanelTab, stdinPrefillText],
   );
 
   const handleSubmitStdinLine = useCallback(() => {
