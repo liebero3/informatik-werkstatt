@@ -195,6 +195,16 @@ describe("Markdown lists", () => {
     expect(parse("- a", "- b", "Text").map((b) => b.type)).toEqual(["list", "paragraph"]);
   });
 
+  it.each([
+    ["   - ```python", "     x = 1", "     ```"],
+    ["   - ```python", "if x:", "    y()", "   ```"],
+    ["   1. - ```python", "x = 1", "   ```"],
+  ])("keeps the items after a code block that starts a sub-list item (case %#)", (...code) => {
+    const [list, ...rest] = parse("1. Eins", ...code, "2. Zwei", "3. Drei");
+    expect(rest).toEqual([]);
+    expect(list?.type === "list" && list.items.slice(1)).toEqual([[text("Zwei")], [text("Drei")]]);
+  });
+
   it("keeps code intact when it is indented less than its list item", () => {
     const [list, ...rest] = parse("1. a", "   ```", "if x:", "    y()", "   ```", "2. b");
     expect(rest).toEqual([]);
@@ -256,6 +266,16 @@ describe("Markdown emphasis", () => {
     "x**n+y**m",
     "f(x**a,y**b)",
     "a**b*c**d",
+    "a**b**c",
+    "f(*a,*b) und [*a,*b]",
+    "f(**a,**b) und {**a,**b}",
+    "def f(a,*b,*c):",
+    "x = *p+*q",
+    "print(*'ab',*'cd')",
+    "f(*x) und 2*-1",
+    "[*a*2] und [*a*n]",
+    "print('='*20) und print(\" \"*n + \"*\"*3)",
+    "'-'*n*'-'*n und wert*'-'*x",
   ])("keeps %s as plain text", (source) => {
     expect(parseInlineMarkdown(source)).toEqual([text(source)]);
   });
@@ -290,6 +310,17 @@ describe("Markdown emphasis", () => {
     ["**Nutze `x`**n**", "Nutze x**n"],
     ["**draw_petal**(95) und *f*(x)", "draw_petal(95) und f(x)"],
     ["**(x+1)**2**", "(x+1)**2"],
+    ["**`x`**n**", "x**n"],
+    ["**`x + 1`**2**", "x + 1**2"],
+    ["*`x`*2*", "x*2"],
+    ["**2**n**", "2**n"],
+    ["*Berechne n*`x`*'-'*2 jetzt*", "Berechne n*x*'-'*2 jetzt"],
+    ["**a**n**", "a**n"],
+    ["**a**2 + b**2**", "a**2 + b**2"],
+    ["**a**(n + 1) + 1** und **fett**", "a**(n + 1) + 1 und fett"],
+    ["**Rufe f(**kwargs) auf** und *nutze f(*args) hier*", "Rufe f(**kwargs) auf und nutze f(*args) hier"],
+    ['„**Fett**" und "**Fett**", *geht\'s* \'*gut*\'', '„Fett" und "Fett", geht\'s \'gut\''],
+    ["**a) Nutze [*a, b]** und *b*", "a) Nutze [*a, b] und b"],
     ["**x***y + **a***b", "x*y + a*b"],
     ["*x***y + *a***b", "x**y + a**b"],
     ["**Nutze *args hier**", "Nutze *args hier"],
@@ -308,6 +339,36 @@ describe("Markdown emphasis", () => {
   it("nests bold and italic", () => {
     expect(inlineMarkdownToText("***a*** *b **c*** **P**redict *R*un")).toBe("a b c Predict Run");
     expect(inlineMarkdownToText("***a***b **2. Teil** Haus**auf**gabe")).toBe("ab 2. Teil Hausaufgabe");
+  });
+
+  it("never loses an operator between two operands, whatever surrounds it", () => {
+    const operands = ["a", "wert", "2", "'-'", "`x`", "(b + 1)", "f(*args)", "liste[i]"];
+    const operators = ["*", "**", " * ", " ** "];
+    for (const left of operands) {
+      for (const operator of operators) {
+        for (const right of operands) {
+          const code = `${left}${operator}${right}${operator}n`;
+          const visible = code.replaceAll("`", "");
+          for (const markers of ["", "*", "**", "***"]) {
+            expect(inlineMarkdownToText(`${markers}${code}${markers}`)).toBe(visible);
+            expect(
+              inlineMarkdownToText(`${markers}Berechne ${code} jetzt${markers} mit **Fett** bei ${code}`),
+            ).toBe(`Berechne ${visible} jetzt mit Fett bei ${visible}`);
+          }
+        }
+      }
+    }
+  });
+
+  it("formats words that are joined to other text", () => {
+    expect(inlineMarkdownToText("**Klasse**n, **H**2O und **fett**")).toBe("Klassen, H2O und fett");
+    expect(inlineMarkdownToText("Haus**tür** und **`int`**s")).toBe("Haustür und ints");
+    expect(inlineMarkdownToText("**Java**-Programm, **Achtung:**Text und (**a**/**b**)")).toBe(
+      "Java-Programm, Achtung:Text und (a/b)",
+    );
+    expect(inlineMarkdownToText('**5**mal, **iPadOS 17+**, "**C++**" und **`main`**`()`')).toBe(
+      '5mal, iPadOS 17+, "C++" und main()',
+    );
   });
 
   it("separates bold from directly following italic", () => {

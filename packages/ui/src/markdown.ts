@@ -60,96 +60,120 @@ export function sanitizeLinkUrl(rawUrl: string): string | null {
   return parsed.href;
 }
 
-const WORD_CHAR_RE = /[\p{L}\p{N}_]/u;
-/** Start of a word or bracket. */
-const OPERAND_START_RE = /[\p{L}\p{N}_([]/u;
-/** End of a word, bracket or code span: `*`, `**` or `[` right after it is an operator or index. */
+/** Start of an operand: a word, bracket, code span or number. */
+const OPERAND_START_RE = /^(?:[\p{L}_([`]|[-+.]?\p{N})/u;
+/** End of an operand: a word, bracket or code span. */
 const OPERAND_END_RE = /[\p{L}\p{N}_)\]`]/u;
+const WORD_RE = /^[\p{L}\p{N}_]+$/u;
 
 /** Bounds the nesting for input such as thousands of `> > > >` or `*a **b *c`. */
 const MAX_NESTING = 16;
 
-/** Emphasis started by `markers` asterisks whose end has not been found yet. */
-interface OpenEmphasis {
-  markers: number;
-  readonly contentStart: number;
-  nodes: MarkdownInlineNode[];
+/** One to three asterisks that may start or end bold (2) and italic (1) text. */
+interface EmphasisMarker {
+  readonly type: "marker";
+  readonly length: number;
+  readonly canStart: boolean;
+  readonly canEnd: boolean;
+  /** Widths of the emphasis that ends or starts here, in source order. */
+  readonly ends: (1 | 2)[];
+  readonly starts: (1 | 2)[];
+  /** Asterisks that belong to no pair and stay visible. */
+  unused: number;
 }
 
-/** Whether the asterisks from `start` to `end` can start emphasis. */
-function canStartEmphasis(input: string, start: number, end: number): boolean {
+type InlineToken = MarkdownInlineNode | EmphasisMarker;
+
+/**
+ * Follows straight quotes, which look the same at both ends, so that `"-"*20` is a product
+ * and `"**Text**"` is bold.
+ */
+class QuoteTracker {
+  private readonly input: string;
+  private readonly open = new Set<string>();
+
+  constructor(input: string) {
+    this.input = input;
+  }
+
+  /** Has to be called for every character outside of code and links. */
+  visit(index: number): void {
+    const ch = this.input[index] ?? "";
+    if (ch === "„") {
+      this.open.add('"'); // often closed by a straight quote
+    } else if (ch === "“" || ch === "”") {
+      this.open.delete('"');
+    } else if (ch === '"' || ch === "'") {
+      const afterWord = WORD_RE.test(this.input[index - 1] ?? "");
+      const isApostrophe = afterWord && WORD_RE.test(this.input[index + 1] ?? "");
+      if (this.open.has(ch) && !isApostrophe) {
+        this.open.delete(ch);
+      } else if (!afterWord) {
+        this.open.add(ch);
+      }
+    }
+  }
+
+  /** Whether the character before `index`, which was visited last, is an end quote. */
+  endsBefore(index: number): boolean {
+    const ch = this.input[index - 1] ?? "";
+    return (ch === '"' || ch === "'") && !this.open.has(ch);
+  }
+
+  /** Whether the next character at `index` is a start quote. */
+  startsAt(index: number): boolean {
+    const ch = this.input[index] ?? "";
+    return (ch === '"' || ch === "'") && !this.open.has(ch);
+  }
+}
+
+/**
+ * Emphasis starts before text, but not after an operand, and ends after text, but not before an
+ * operand. So `a * b`, `COUNT(*)`, `a**n`, `2*(a + b)` and `f(*a,*b)` keep their asterisks.
+ */
+function classifyMarker(
+  input: string,
+  start: number,
+  end: number,
+  quotes: QuoteTracker,
+): EmphasisMarker {
   const before = input[start - 1] ?? "";
   const after = input[end] ?? "";
-  if (after === "" || /[\s),;]/.test(after)) {
-    return false; // `a * b`, `COUNT(*)`, `t.*, u.*`
-  }
-  if (end - start === 1) {
-    return !OPERAND_END_RE.test(before); // `a*b`, `(a + b)*2`, `Schüler*innen`
-  }
-  // `2**n`, `(x + 1)**n` and `a**2` are powers, but `Haus**auf**gabe` is bold.
-  return !/[\d)\]`]/.test(before) && !(OPERAND_END_RE.test(before) && /[\d([]/.test(after));
+  const followsOperand = OPERAND_END_RE.test(before) || quotes.endsBefore(start);
+  const precedesOperand =
+    OPERAND_START_RE.test(input.slice(end, end + 2)) || quotes.startsAt(end);
+  return {
+    type: "marker",
+    length: end - start,
+    ends: [],
+    starts: [],
+    unused: end - start,
+    canStart: after !== "" && !/[\s),;\]}]/.test(after) && !followsOperand,
+    canEnd:
+      before !== "" &&
+      !/[\s([{]/.test(before) &&
+      // `**Achtung:**Text` is common although a space is missing.
+      (!precedesOperand || /[.:!?]/.test(before)),
+  };
 }
 
-function appendNode(target: MarkdownInlineNode[], node: MarkdownInlineNode): void {
+function appendNode<T extends { readonly type: string }>(
+  target: (T | MarkdownInlineNode)[],
+  node: MarkdownInlineNode,
+): void {
   const last = target.at(-1);
-  if (node.type === "text" && last?.type === "text") {
+  if (node.type === "text" && last?.type === "text" && "value" in last) {
     target[target.length - 1] = { type: "text", value: last.value + node.value };
   } else {
     target.push(node);
   }
 }
 
-/**
- * Parses inline formatting (`**bold**`, `*italic*`, `` `code` ``, `[text](url)`).
- * Unmatched delimiters and raw HTML tags remain literal text nodes.
- */
-export function parseInlineMarkdown(input: string): MarkdownInlineNode[] {
-  const root: MarkdownInlineNode[] = [];
-  /** Innermost emphasis last. An end marker belongs to the nearest start it fits. */
-  const open: OpenEmphasis[] = [];
-  let lastNonWordChar = -1;
+/** Splits the input into code, links, emphasis markers and the text between them. */
+function tokenizeInline(input: string): InlineToken[] {
+  const tokens: InlineToken[] = [];
+  const quotes = new QuoteTracker(input);
   let i = 0;
-
-  const add = (node: MarkdownInlineNode): void => appendNode(open.at(-1)?.nodes ?? root, node);
-
-  /** Turns the start marker at `index` back into literal asterisks. */
-  const giveUp = (index: number): void => {
-    const parent = open[index - 1]?.nodes ?? root;
-    for (const { markers, nodes } of open.splice(index, 1)) {
-      appendNode(parent, { type: "text", value: "*".repeat(markers) });
-      nodes.forEach((node) => appendNode(parent, node));
-    }
-  };
-
-  /** Ends open emphasis with up to `markers` asterisks and returns how many are left over. */
-  const endEmphasis = (markers: number, insideWord: boolean): number => {
-    let left = markers;
-    while (left > 0) {
-      const bold = left === 2 || (left === 3 && open.at(-1)?.markers !== 1);
-      const index = open.findLastIndex((entry) =>
-        bold ? entry.markers >= 2 : entry.markers !== 2,
-      );
-      const entry = open[index];
-      // `*R*un` is emphasis, but `f(*args) und a*b` is not.
-      if (entry === undefined || (insideWord && lastNonWordChar >= entry.contentStart)) {
-        break;
-      }
-      while (open.length > index + 1) {
-        giveUp(open.length - 1);
-      }
-      const node: MarkdownInlineNode = { type: bold ? "bold" : "italic", children: entry.nodes };
-      const width = bold ? 2 : 1;
-      left -= width;
-      entry.markers -= width;
-      if (entry.markers > 0) {
-        entry.nodes = [node];
-      } else {
-        open.pop();
-        add(node);
-      }
-    }
-    return left;
-  };
 
   while (i < input.length) {
     const ch = input[i] ?? "";
@@ -158,7 +182,7 @@ export function parseInlineMarkdown(input: string): MarkdownInlineNode[] {
     if (ch === "`") {
       const end = input.indexOf("`", i + 1);
       if (end > i + 1) {
-        add({ type: "code", value: input.slice(i + 1, end) });
+        tokens.push({ type: "code", value: input.slice(i + 1, end) });
         i = end + 1;
         continue;
       }
@@ -170,30 +194,11 @@ export function parseInlineMarkdown(input: string): MarkdownInlineNode[] {
       while (input[i] === "*") {
         i += 1;
       }
-      let left = i - start;
-      if (left <= 3) {
-        const before = input[start - 1] ?? "";
-        const betweenOperands =
-          OPERAND_END_RE.test(before) && OPERAND_START_RE.test(input[i] ?? "");
-        const insideWord = left < 3 && betweenOperands;
-        if (!/[\s([{]/.test(before)) {
-          left = endEmphasis(left, insideWord);
-        }
-        // `**Berechne a**n**`: bold does not start again inside a word of bold text.
-        const isNestedBold = insideWord && open.some((entry) => entry.markers >= 2);
-        // `**x***y`: what is left over after the bold `x` is an operator.
-        const isLeftOperator = left < i - start && betweenOperands;
-        if (left > 0 && !isNestedBold && !isLeftOperator && canStartEmphasis(input, start, i)) {
-          open.push({ markers: left, contentStart: i, nodes: [] });
-          left = 0;
-          if (open.length > MAX_NESTING) {
-            giveUp(0);
-          }
-        }
-      }
-      if (left > 0) {
-        lastNonWordChar = start;
-        add({ type: "text", value: "*".repeat(left) });
+      const length = i - start;
+      if (length <= 3) {
+        tokens.push(classifyMarker(input, start, i, quotes));
+      } else {
+        appendNode(tokens, { type: "text", value: "*".repeat(length) });
       }
       continue;
     }
@@ -210,10 +215,10 @@ export function parseInlineMarkdown(input: string): MarkdownInlineNode[] {
         if (closeParen !== -1 && (safeHref !== null || !isIndex)) {
           const label = input.slice(i + 1, closeBracket);
           if (safeHref !== null) {
-            add({ type: "link", href: safeHref, children: parseInlineMarkdown(label) });
+            tokens.push({ type: "link", href: safeHref, children: parseInlineMarkdown(label) });
           } else {
             // Unsafe protocol rejected: render only the plain label text, never a clickable link.
-            add({ type: "text", value: label });
+            appendNode(tokens, { type: "text", value: label });
           }
           i = closeParen + 1;
           continue;
@@ -221,15 +226,139 @@ export function parseInlineMarkdown(input: string): MarkdownInlineNode[] {
       }
     }
 
-    if (!WORD_CHAR_RE.test(ch)) {
-      lastNonWordChar = i;
-    }
-    add({ type: "text", value: ch });
+    quotes.visit(i);
+    appendNode(tokens, { type: "text", value: ch });
     i += 1;
   }
+  return tokens;
+}
 
-  while (open.length > 0) {
-    giveUp(open.length - 1);
+/**
+ * Pairs start and end markers. An end marker belongs to the nearest start it fits, and
+ * emphasis never reaches out of its brackets: `f(*args) und *alle*`.
+ */
+function matchMarkers(tokens: readonly InlineToken[]): void {
+  let open: { readonly marker: EmphasisMarker; readonly bracketDepth: number }[] = [];
+  let bracketDepth = 0;
+
+  for (const token of tokens) {
+    if (token.type === "text") {
+      for (const bracket of token.value.match(/[()[\]{}]/g) ?? []) {
+        bracketDepth = Math.max(0, bracketDepth + ("([{".includes(bracket) ? 1 : -1));
+        while ((open.at(-1)?.bracketDepth ?? 0) > bracketDepth) {
+          open.pop();
+        }
+      }
+    }
+    if (token.type !== "marker") {
+      continue;
+    }
+    while (token.canEnd && token.unused > 0) {
+      const isBold = token.unused === 2 || (token.unused === 3 && open.at(-1)?.marker.unused !== 1);
+      const index = open.findLastIndex(({ marker }) =>
+        isBold ? marker.unused >= 2 : marker.unused !== 2,
+      );
+      const start = open[index]?.marker;
+      if (start === undefined) {
+        break;
+      }
+      const width = isBold ? 2 : 1;
+      token.ends.push(width);
+      token.unused -= width;
+      start.starts.unshift(width);
+      start.unused -= width;
+      open = open.slice(0, start.unused > 0 ? index + 1 : index);
+    }
+    if (token.canStart && token.unused > 0) {
+      open.push({ marker: token, bracketDepth });
+      if (open.length > MAX_NESTING) {
+        open.shift();
+      }
+    }
+  }
+}
+
+/**
+ * Whether unpaired markers at `index` and `index + 2` surround a word or code span that is joined
+ * to other text, such as `**P**redict`, `*f*(x)` or `Haus**auf**gabe`.
+ */
+function surroundsJoinedWord(tokens: readonly InlineToken[], index: number, insideBold: boolean): boolean {
+  const [marker, word, end, next] = tokens.slice(index, index + 4);
+  if (
+    marker?.type !== "marker" ||
+    end?.type !== "marker" ||
+    marker.unused < marker.length ||
+    end.unused < end.length
+  ) {
+    return false;
+  }
+  const previous = tokens[index - 1];
+  const textBefore = previous?.type === "text" ? previous.value : "";
+  if (marker.canStart) {
+    return (
+      end.length >= marker.length &&
+      (word?.type === "code" || (word?.type === "text" && WORD_RE.test(word.value))) &&
+      !(marker.length === 1 && /[([{]$/.test(textBefore)) // `[*a*2]`
+    );
+  }
+  // Two letters or more in every part, because `a**b**c` is a power.
+  return (
+    !insideBold &&
+    marker.length === 2 &&
+    end.length === 2 &&
+    /\p{L}{2}$/u.test(textBefore) &&
+    word?.type === "text" &&
+    /^\p{L}{2,}$/u.test(word.value) &&
+    (end.canEnd || (next?.type === "text" && /^\p{L}{2}/u.test(next.value)))
+  );
+}
+
+/**
+ * Parses inline formatting (`**bold**`, `*italic*`, `` `code` ``, `[text](url)`).
+ * Unmatched delimiters and raw HTML tags remain literal text nodes.
+ */
+export function parseInlineMarkdown(input: string): MarkdownInlineNode[] {
+  const tokens = tokenizeInline(input);
+  matchMarkers(tokens);
+
+  const root: MarkdownInlineNode[] = [];
+  const open: { readonly width: 1 | 2; readonly nodes: MarkdownInlineNode[] }[] = [];
+  const add = (node: MarkdownInlineNode): void => appendNode(open.at(-1)?.nodes ?? root, node);
+  const start = (width: 1 | 2): void => void open.push({ width, nodes: [] });
+  const end = (): void => {
+    const emphasis = open.pop();
+    if (emphasis !== undefined) {
+      add({ type: emphasis.width === 2 ? "bold" : "italic", children: emphasis.nodes });
+    }
+  };
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token?.type !== "marker") {
+      if (token !== undefined) {
+        add(token);
+      }
+      continue;
+    }
+    const word = tokens[i + 1];
+    const wordEnd = tokens[i + 2];
+    const insideBold = open.some(({ width }) => width === 2);
+    if (word?.type !== "marker" && word !== undefined && surroundsJoinedWord(tokens, i, insideBold)) {
+      const widths: (1 | 2)[] = token.length === 3 ? [1, 2] : [token.length === 2 ? 2 : 1];
+      widths.forEach(start);
+      add(word);
+      widths.forEach(end);
+      if (wordEnd?.type === "marker" && wordEnd.length > token.length) {
+        add({ type: "text", value: "*".repeat(wordEnd.length - token.length) });
+      }
+      i += 2;
+      continue;
+    }
+    token.ends.forEach(end);
+    if (token.unused > 0) {
+      add({ type: "text", value: "*".repeat(token.unused) });
+    }
+    token.starts.forEach(start);
   }
   return root;
 }
@@ -274,6 +403,7 @@ export function markdownToText(source: string): string {
 const HEADING_RE = /^(#{1,3})\s+(.+)$/;
 const UNORDERED_ITEM_RE = /^\s*[-*]\s+(.+)$/;
 const ORDERED_ITEM_RE = /^\s*(\d{1,9})\.\s+(.+)$/;
+const ITEM_WITH_FENCE_RE = /^\s*(?:(?:[-*]|\d{1,9}\.)\s+)+```[a-zA-Z0-9_-]*\s*$/;
 const FENCE_RE = /^```([a-zA-Z0-9_-]*)\s*$/;
 /** Sub-tasks such as `a) …` start on their own line. */
 const LETTERED_LINE_RE = /^\s*[a-zA-Z]\)\s+\S/;
@@ -302,8 +432,7 @@ export function stripQuoteMarkers(line: string): { readonly content: string; rea
 
 /** Whether a code fence opens directly after a list marker, as in `` 1. ```python ``. */
 export function isListItemWithFence(line: string): boolean {
-  const itemText = ORDERED_ITEM_RE.exec(line)?.[2] ?? UNORDERED_ITEM_RE.exec(line)?.[1] ?? "";
-  return FENCE_RE.test(itemText.trim());
+  return ITEM_WITH_FENCE_RE.test(line);
 }
 
 /**
@@ -378,7 +507,7 @@ function collectListItemBody(
   itemText: string,
 ): { readonly body: readonly string[]; readonly next: number } {
   const markerLine = lines[markerIndex] ?? "";
-  let inFence = FENCE_RE.test(itemText.trim());
+  let inFence = isListItemWithFence(markerLine);
   let end = markerIndex + 1;
   for (let i = end; i < lines.length; i += 1) {
     const line = lines[i] ?? "";
@@ -388,7 +517,7 @@ function collectListItemBody(
     } else if (trimmed.length === 0) {
       continue;
     } else if (isListItemContinuation(line, markerLine)) {
-      inFence = FENCE_RE.test(trimmed);
+      inFence = FENCE_RE.test(trimmed) || isListItemWithFence(line);
     } else {
       break;
     }
