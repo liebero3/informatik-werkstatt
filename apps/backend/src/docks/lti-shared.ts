@@ -285,44 +285,55 @@ export function resolveLtiLaunchIdentityAndBindings(
       );
     }
 
-    // Stage 3: Trusted federation circle (ONLY when platform.trusted_federation === 1
-    // on BOTH sides, email is not explicitly unverified, account is not ephemeral/locked,
-    // and email uniquely matches a single user!).
+    // Stage 3: Link to a school account by email, only if the operator allowed it for this
+    // platform. The account must come from the school sign-on: an address known only from another
+    // launch proves nothing. If several school accounts share the address, or another user of the
+    // same LMS already claims the address or the account, nobody can tell who is meant, so
+    // nothing is linked. (LTI 1.1 and 1.3 of one LMS share its user ids.)
+    const email = input.email?.trim() ?? "";
     if (
       userId === null &&
       input.platform.trusted_federation === 1 &&
       input.emailVerified !== false &&
-      input.email !== undefined &&
-      input.email.trim().length > 0
+      email.length > 0
     ) {
       const matches = db
         .prepare(
-          `SELECT u.id
+          `SELECT DISTINCT u.id, u.is_ephemeral, u.is_locked
              FROM users u
-            WHERE u.school_id = ?
-              AND u.email = ? COLLATE NOCASE
-              AND u.is_ephemeral = 0
-              AND u.is_locked = 0
-              AND EXISTS (
-                    SELECT 1 FROM external_identities ei
-                     WHERE ei.user_id = u.id AND ei.trusted_for_link = 1
-                  )`,
+             JOIN external_identities oidc
+               ON oidc.user_id = u.id AND oidc.provider = 'oidc' AND oidc.trusted_for_link = 1
+            WHERE u.school_id = ? AND oidc.email = ? COLLATE NOCASE`,
         )
-        .all(schoolId, input.email.trim()) as Array<{ id: number }>;
-      if (matches.length === 1 && matches[0] !== undefined) {
-        userId = matches[0].id;
+        .all(schoolId, email) as Array<{ id: number; is_ephemeral: number; is_locked: number }>;
+      const match = matches.length === 1 ? matches[0] : undefined;
+      const claimedByOther =
+        match !== undefined &&
+        db
+          .prepare(
+            `SELECT 1 FROM external_identities
+              WHERE provider <> 'oidc' AND issuer = ? AND external_subject <> ?
+                AND (user_id = ? OR email = ? COLLATE NOCASE)`,
+          )
+          .get(input.platform.issuer, input.externalSubject, match.id, email) !== undefined;
+      if (match !== undefined && match.is_ephemeral === 0 && !claimedByOther) {
+        if (match.is_locked === 1) {
+          // A separate account would get around the lock and stay separate after it is lifted.
+          throw new UserLockedError(match.id);
+        }
+        userId = match.id;
         db.prepare(
           `INSERT INTO external_identities (
              user_id, provider, issuer, external_subject, external_username,
              email, trusted_for_link, claims_json, last_login_at
-           ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`,
         ).run(
           userId,
           input.dockKind,
           input.platform.issuer,
           input.externalSubject,
           input.externalUsername ?? null,
-          input.email.trim(),
+          email,
           JSON.stringify(input.claimsJson ?? {}),
           nowIso,
         );
@@ -368,12 +379,11 @@ export function resolveLtiLaunchIdentityAndBindings(
         );
       userId = Number(userRes.lastInsertRowid);
 
-      const trustedForLink = input.platform.trusted_federation === 1 ? 1 : 0;
       db.prepare(
         `INSERT INTO external_identities (
            user_id, provider, issuer, external_subject, external_username,
            email, trusted_for_link, claims_json, last_login_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`,
       ).run(
         userId,
         input.dockKind,
@@ -381,7 +391,6 @@ export function resolveLtiLaunchIdentityAndBindings(
         input.externalSubject,
         input.externalUsername ?? null,
         input.email?.trim() ?? null,
-        trustedForLink,
         JSON.stringify(input.claimsJson ?? {}),
         nowIso,
       );

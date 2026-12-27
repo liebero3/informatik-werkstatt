@@ -94,6 +94,10 @@ node packages/cli/dist/bin.js mcp
 node packages/cli/dist/bin.js --help
 ```
 
+### Connecting Moodle (LTI)
+
+LTI platforms are managed on the server with `node apps/backend/dist/lti-admin.js` (also available in the production image). Step-by-step guide in German: [`docs/moodle-lti.md`](./docs/moodle-lti.md).
+
 ---
 
 ## License
