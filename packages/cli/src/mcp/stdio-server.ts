@@ -85,6 +85,19 @@ const ALL_MCP_TOOLS: readonly McpToolDefinition[] = [
     },
   },
   {
+    name: "oide_list_own_hints",
+    description: "List the hints this key has stored for an assignment, with idempotencyKey, visibility and status. 'stale' is true if the file has changed since the hint was written.",
+    requiredScope: "hints:draft",
+    inputSchema: {
+      type: "object",
+      properties: {
+        assignmentId: { type: "string", minLength: 1 },
+      },
+      required: ["assignmentId"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "oide_save_plenum_briefing",
     description: "Save a draft plenum briefing referencing non-opted-out submissions. Each entry of clusters needs label and submissionIds (all submissions with that mistake) and may have clusterKey and description; the server counts the learners itself. Send the same idempotencyKey again to replace your draft instead of storing a second one.",
     requiredScope: "plenum:draft",
@@ -435,6 +448,11 @@ export class McpStdioServer {
           `/api/v2/agent/assignments/${assignmentId}/hints`,
           { hints: args["hints"] },
         );
+      }
+
+      case "oide_list_own_hints": {
+        const assignmentId = parseStrictAssignmentId(args["assignmentId"]);
+        return this.apiRequest("GET", `/api/v2/agent/assignments/${assignmentId}/hints`);
       }
 
       case "oide_save_plenum_briefing": {

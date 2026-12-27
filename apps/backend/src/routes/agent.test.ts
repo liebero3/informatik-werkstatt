@@ -1265,14 +1265,11 @@ describe("Agent-API privacy, hints and plenum drafts", () => {
     const shown = file.content.untrusted.split("\n")[1]!;
     const marked = async (text: string) => {
       const startCol = shown.indexOf(text) + 1;
-      const res = await hintFor(submission.submissionId, {
-        kind: "text_range",
-        filePath: file.path.untrusted,
-        startLine: 2,
-        startCol,
-        endLine: 2,
-        endCol: startCol + text.length,
-      });
+      const res = await hintFor(
+        submission.submissionId,
+        { ...lines(file.path.untrusted, 2), startCol, endCol: startCol + text.length },
+        file.sha256,
+      );
       expect(res.statusCode).toBe(201);
       const row = backend.dbManager.read((db) =>
         db.prepare("SELECT target_ref_json FROM workspace_issues ORDER BY id DESC LIMIT 1").get(),
@@ -1410,6 +1407,23 @@ describe("Agent-API privacy, hints and plenum drafts", () => {
       [0, 1, 0].map((index) => before.results[index]!["issueId"]),
     );
     expect(issues()).toHaveLength(2);
+  });
+
+  it("does not take an invalid place for a repetition of the stored hint", async () => {
+    editFile(ben.fileId, "class Main {\n}");
+    const { submissionId, files } = (await listSubmissions()).submissions[1]!;
+    const hint = { submissionId, targetRef: lines("Main.java", 2), body: "Tipp" };
+    const first = { ...hint, baseSha256: files[0]!.sha256 };
+    expect((await postHints(first)).results).toMatchObject([{ status: "created" }]);
+
+    editFile(ben.fileId, "class Main { }");
+    const { sha256 } = (await listSubmissions()).submissions[1]!.files[0]!;
+    const { results } = await postHints({ ...hint, baseSha256: sha256 }, hint, first);
+    expect(results).toMatchObject([
+      { status: "rejected", code: "line_out_of_range" },
+      { status: "rejected", code: "invalid_hint" },
+      { status: "duplicate" },
+    ]);
   });
 
   it("replaces an own draft with the same key, but nothing a teacher has handled", async () => {

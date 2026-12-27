@@ -543,16 +543,17 @@ function createHintWriter(
         }
       | undefined;
 
-    // A repeated request is answered before its anchor is judged: the learner may have gone on
-    // working since the first one. Only a hint confirmed for a newer state is stored again, and a
-    // draft whose file was deleted and restored.
+    // The learner may have gone on working since the first request, so a changed or missing file
+    // does not matter for a repetition. Only a hint confirmed for a newer state is stored again,
+    // and a draft whose file was deleted and restored.
     const isSameRequest = existing?.request_sha256 === requestSha256;
     if (
       existing !== undefined &&
       isSameRequest &&
-      (!anchor.ok ||
-        (existing.base_sha256 === anchor.storedSha256 &&
-          (existing.file_id === anchor.fileId || existing.is_untouched === 0)))
+      (anchor.ok
+        ? existing.base_sha256 === anchor.storedSha256 &&
+          (existing.file_id === anchor.fileId || existing.is_untouched === 0)
+        : anchor.code === "stale" || anchor.code === "unknown_file")
     ) {
       // Otherwise a second hint with this key would replace the one reported as present.
       written.add(existing.id);
