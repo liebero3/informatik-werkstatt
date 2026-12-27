@@ -461,7 +461,10 @@ ${names.map((name) => `      - path: ${name}\n`).join("")}`,
 
     it("does what the README says", async () => {
       const readme = readFileSync(path.join(ROOT, "README.md"), "utf8");
-      const section = readme.slice(readme.indexOf("#### Filling a course from files"));
+      // Up to the next heading; `oide ai-batch` has examples of its own.
+      const section = readme
+        .slice(readme.indexOf("#### Filling a course from files"))
+        .split(/\n#{2,4} /)[0]!;
       const blocks = (language: string) =>
         [...section.matchAll(new RegExp(`\`\`\`${language}\\n([\\s\\S]*?)\`\`\``, "g"))].map(
           (match) => match[1]!.replaceAll("<course-slug>", "lti/inf_q1.2"),
