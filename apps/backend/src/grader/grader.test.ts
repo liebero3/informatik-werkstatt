@@ -1000,8 +1000,10 @@ describe("4. Red-Team Audit Regression Tests (Exploit Prevention)", () => {
            size_bytes, is_locked, is_hidden_test, version, sorting_order
          ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, 1, 99)`,
       );
-      // The second one lies in a folder for hidden tests, but nobody marked it as hidden.
-      const files = { "geheim.grid.json": level, "hidden_tests/welt.json": level, ...dataFiles };
+      // The first one is a real hidden test. The second one lies in a folder for hidden tests, but
+      // nobody marked it as hidden.
+      const hiddenTest = JSON.stringify({ expectedStdout: "True\n" });
+      const files = { "geheim.grid.json": hiddenTest, "hidden_tests/welt.json": level, ...dataFiles };
       for (const [path, content] of Object.entries(files)) {
         const isHidden = path === "geheim.grid.json" ? 1 : 0;
         insertFile.run(Number(wsId), path, path, content, "2".repeat(64), Buffer.byteLength(content, "utf8"), isHidden);
