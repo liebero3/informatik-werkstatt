@@ -38,10 +38,8 @@ import {
   MethodResolver,
   TYPE_BOOLEAN,
   TYPE_CHAR,
-  TYPE_DOUBLE,
   TYPE_INT,
   TYPE_INTEGER,
-  TYPE_LONG,
   TYPE_OBJECT,
   TYPE_STRING,
   TYPE_VOID,
@@ -50,6 +48,7 @@ import {
   unaryNumericPromotion,
   type BuiltinCallKind,
   type ClassSymbol,
+  type ConstantValue,
   type ConstructorSymbol,
   type FieldSymbol,
   type JavaType,
@@ -58,10 +57,7 @@ import {
   type SemanticModel,
 } from "../semantics/index.js";
 import {
-  parseDoubleLiteral,
-  parseIntLiteral,
-  parseLongLiteral,
-  readTextLiteral,
+  formatJavaDouble,
   SyntaxKind,
   syntaxKindName,
   SyntaxNode,
@@ -81,7 +77,7 @@ import {
 } from "./host-runtime.js";
 import { arrayKindText, NullMessages, type NullCheck } from "./null-messages.js";
 import { qualifiedClassNames, runtimeClassName } from "./qualified-names.js";
-import { StartValueRules } from "./start-values.js";
+import { needsInitializer } from "./start-values.js";
 
 export interface PcRange {
   readonly fromPc: number;
@@ -487,7 +483,8 @@ class JavaBytecodeCompiler {
   private knownArrayElementTypes: readonly JavaType[] | null = null;
   private readonly intConstCache = new Map<number, number>();
   private readonly longConstCache = new Map<bigint, number>();
-  private readonly doubleConstCache = new Map<number, number>();
+  /** By their text, because `0.0` and `-0.0` are the same key. */
+  private readonly doubleConstCache = new Map<string, number>();
 
   // Per-function compilation state
   private currentUri: FileUri = "";
@@ -508,7 +505,6 @@ class JavaBytecodeCompiler {
   private readonly nullChecks: Record<number, NullCheck[]> = {};
 
   private readonly methods: MethodResolver;
-  private readonly startValues: StartValueRules;
   /** Classes whose static initializers run when the class is first used, as in Java (JLS §12.4.1). */
   private readonly lazyClasses = new Set<string>();
   private mainClass: ClassSymbol | null = null;
@@ -516,7 +512,6 @@ class JavaBytecodeCompiler {
   constructor(model: SemanticModel) {
     this.model = model;
     this.methods = new MethodResolver(model.classes, model.isSubtype);
-    this.startValues = new StartValueRules(model);
     this.qualifiedNames = model.hasExceptions ? qualifiedClassNames(model) : new Map();
     this.nullMessages = model.hasExceptions ? new NullMessages(model, this.qualifiedNames) : null;
   }
@@ -550,7 +545,7 @@ class JavaBytecodeCompiler {
     const orderedClasses = this.topologicalSortClasses();
     for (const cls of orderedClasses) {
       const isLazy =
-        this.startValues.needInitializer(cls) || this.initializedBefore(cls).some((name) => this.lazyClasses.has(name));
+        needsInitializer(cls, this.model) || this.initializedBefore(cls).some((name) => this.lazyClasses.has(name));
       if (!isLazy) continue;
       this.lazyClasses.add(cls.name);
       hiddenStatics.push(`${INIT_STARTED_PREFIX}${cls.name}`);
@@ -960,10 +955,11 @@ class JavaBytecodeCompiler {
   }
 
   private emitLoadDouble(fb: FunctionBuilder, dst: number, value: number): void {
-    let idx = this.doubleConstCache.get(value);
+    const key = formatJavaDouble(value);
+    let idx = this.doubleConstCache.get(key);
     if (idx === undefined) {
       idx = this.pb.addDoubleConst(value);
-      this.doubleConstCache.set(value, idx);
+      this.doubleConstCache.set(key, idx);
     }
     fb.emitABx(OpCode.LOAD_CONST, dst, idx);
   }
@@ -993,10 +989,9 @@ class JavaBytecodeCompiler {
     regs.restoreTop(saved);
 
     // Start values that do not depend on the order in which classes are used
-    const { constants, others } = this.startValues.independentStaticFields();
-    for (const field of constants) this.compileFieldInitializer(fb, regs, field, null);
-    for (const field of others) {
-      if (!this.lazyClasses.has(field.className)) this.compileFieldInitializer(fb, regs, field, null);
+    for (const field of this.staticFieldsOrdered) {
+      if (field.initializerNode === null) continue;
+      if (this.isConstant(field) || !this.lazyClasses.has(field.className)) this.compileFieldInitializer(fb, regs, field, null);
     }
     this.currentClass = null;
     this.emitClassInitialization(fb, regs, mainMethod.className);
@@ -1108,7 +1103,7 @@ class JavaBytecodeCompiler {
     for (const [i, { isStatic, code }] of cls.initializers.entries()) {
       if (!isStatic) continue;
       if (code.kind === "field") {
-        if (!this.startValues.isConstant(code.field)) this.compileFieldInitializer(fb, regs, code.field, null);
+        if (!this.isConstant(code.field)) this.compileFieldInitializer(fb, regs, code.field, null);
       } else {
         const win = regs.allocWindow(1);
         fb.emitABx(OpCode.CALL, win, this.methodFnIds.get(staticBlockId(cls.name, i))!);
@@ -1251,11 +1246,6 @@ class JavaBytecodeCompiler {
         this.functionLocalSlotsById[ctorFnId] = regs.debugLocals;
       }
       return;
-    }
-
-    // Constants like `final int MAX = 5;` have their value even while the superclass still runs.
-    for (const field of cls.fields.values()) {
-      if (!field.isStatic && this.startValues.isConstant(field)) this.compileFieldInitializer(fb, regs, field, 0);
     }
 
     const stmts = ctor.bodyNode ? ctor.bodyNode.children() : [];
@@ -2034,7 +2024,6 @@ class JavaBytecodeCompiler {
         if (patVars.length > 0) {
           regs.popScope();
         }
-        this.beginStep(fb, line);
         fb.emitJmp(startLabel);
         fb.bindLabel(endLabel);
         return;
@@ -2110,6 +2099,9 @@ class JavaBytecodeCompiler {
           this.compileExpression(fb, regs, condNode, condReg);
           fb.emitJmpIfZero(condReg, endLabel);
           regs.restoreTop(s);
+        } else {
+          // Only stays if the body has no code either; otherwise the loop starts there.
+          this.beginStep(fb, line);
         }
 
         this.inJumpScope({ kind: "loop", breakLabel: endLabel, continueLabel: updateLabel }, () => {
@@ -2117,8 +2109,7 @@ class JavaBytecodeCompiler {
         });
 
         fb.bindLabel(updateLabel);
-        const passNode: SyntaxNode = updates[0] ?? condNode ?? stmt;
-        this.beginStep(fb, this.lineAt(passNode.span.from));
+        if (updates.length > 0) this.beginStep(fb, this.lineAt(updates[0]!.span.from), "nextPass");
         for (const upd of updates) {
           this.compileUnusedExpression(fb, regs, upd);
         }
@@ -2693,9 +2684,16 @@ class JavaBytecodeCompiler {
   ): JavaType {
     const exprType = this.getExprType(node);
 
+    const constant = this.model.constantOf(this.currentUri, node);
+    if (constant !== null) {
+      this.emitLoadConstant(fb, regs, dst, constant);
+      return exprType;
+    }
+
     switch (node.kind) {
       case SyntaxKind.LiteralExpr:
-        this.compileLiteral(fb, regs, node, dst);
+        if (node.tokens()[0]!.kind !== TokenKind.NullKeyword) throw this.untranslated(node);
+        fb.emitABC(OpCode.LOAD_NULL, dst, 0, 0);
         return exprType;
 
       case SyntaxKind.ParenthesizedExpr:
@@ -2745,12 +2743,8 @@ class JavaBytecodeCompiler {
       case SyntaxKind.PostfixExpr:
         return this.compilePostfixExpr(fb, regs, node, dst, exprType);
 
-      case SyntaxKind.BinaryExpr: {
-        const text = isStringType(exprType) ? this.model.constantText(this.currentUri, node) : null;
-        if (text === null) return this.compileBinaryExpr(fb, regs, node, dst, exprType);
-        this.emitLoadStringLiteral(fb, regs, dst, text);
-        return TYPE_STRING;
-      }
+      case SyntaxKind.BinaryExpr:
+        return this.compileBinaryExpr(fb, regs, node, dst, exprType);
 
       case SyntaxKind.AssignmentExpr:
         return this.compileAssignmentExpr(fb, regs, node, dst);
@@ -2834,38 +2828,15 @@ class JavaBytecodeCompiler {
     }
   }
 
-  private compileLiteral(fb: FunctionBuilder, regs: RegAllocator, node: SyntaxNode, dst: number): void {
-    const tok = node.tokens()[0]!;
-    switch (tok.kind) {
-      case TokenKind.IntLiteral:
-        this.emitLoadInt(fb, dst, parseIntLiteral(tok.text));
-        return;
-      case TokenKind.LongLiteral:
-        this.emitLoadLong(fb, dst, parseLongLiteral(tok.text));
-        return;
-      case TokenKind.DoubleLiteral:
-      case TokenKind.FloatLiteral:
-        this.emitLoadDouble(fb, dst, parseDoubleLiteral(tok.text));
-        return;
-      case TokenKind.CharLiteral:
-        this.emitLoadInt(fb, dst, readTextLiteral(tok.kind, tok.text).value.charCodeAt(0));
-        return;
-      case TokenKind.StringLiteral:
-      case TokenKind.TextBlockLiteral:
-        this.emitLoadStringLiteral(fb, regs, dst, readTextLiteral(tok.kind, tok.text).value);
-        return;
-      case TokenKind.TrueKeyword:
-        this.emitLoadInt(fb, dst, 1);
-        return;
-      case TokenKind.FalseKeyword:
-        this.emitLoadInt(fb, dst, 0);
-        return;
-      case TokenKind.NullKeyword:
-        fb.emitABC(OpCode.LOAD_NULL, dst, 0, 0);
-        return;
-      default:
-        throw this.untranslated(node);
-    }
+  private emitLoadConstant(fb: FunctionBuilder, regs: RegAllocator, dst: number, { type, value }: ConstantValue): void {
+    if (type === "String") this.emitLoadStringLiteral(fb, regs, dst, value);
+    else if (type === "long") this.emitLoadLong(fb, dst, value);
+    else if (type === "double") this.emitLoadDouble(fb, dst, value);
+    else this.emitLoadInt(fb, dst, Number(value));
+  }
+
+  private isConstant(field: FieldSymbol): boolean {
+    return this.model.constantOfField(field) !== null;
   }
 
   private compileIdentifierRead(
@@ -2911,7 +2882,10 @@ class JavaBytecodeCompiler {
     if (sym.kind === "system_in") {
       const saved = regs.currentTop;
       const win = regs.allocWindow(1);
-      fb.emitABC(OpCode.CALL_HOST, win, 0, HostId.GET_SYSTEM_IN);
+      // A learner's own class `InputStream` is a different one.
+      const library = this.classLayouts.get("InputStream");
+      this.emitLoadInt(fb, win, library?.classSym.uri.startsWith("stdlib:") ? library.classId : STATICS_CLASS_ID);
+      fb.emitABC(OpCode.CALL_HOST, win, 1, HostId.GET_SYSTEM_IN);
       fb.emitABC(OpCode.MOV, dst, win, 0);
       regs.restoreTop(saved);
       return;
@@ -2967,11 +2941,19 @@ class JavaBytecodeCompiler {
     objReg: number | null,
     dst: number,
   ): void {
+    const constant = this.model.constantOfField(field);
+    if (constant !== null) {
+      // The value of `final int MAX = 5;` is there even while the superclass still runs. Reading
+      // the field only finds out whether there is an object at all.
+      if (objReg !== null) fb.emitABC(OpCode.GET_FIELD, dst, objReg, this.classLayouts.get(field.className)!.fieldIndices.get(field.name)!);
+      this.emitLoadConstant(fb, regs, dst, constant);
+      return;
+    }
     if (field.isStatic) {
       const saved = regs.currentTop;
       const staticsReg = regs.allocWindow(1);
       fb.emitABC(OpCode.CALL_HOST, staticsReg, 0, HostId.GET_STATICS_OBJ);
-      if (!this.startValues.isConstant(field)) this.emitClassInitialization(fb, regs, field.className, staticsReg);
+      this.emitClassInitialization(fb, regs, field.className, staticsReg);
       const idx = this.staticFieldIndex.get(`${field.className}.${field.name}`)!;
       fb.emitABC(OpCode.GET_FIELD, dst, staticsReg, idx);
       regs.restoreTop(saved);
@@ -2994,7 +2976,7 @@ class JavaBytecodeCompiler {
       const saved = regs.currentTop;
       const staticsReg = regs.allocWindow(1);
       fb.emitABC(OpCode.CALL_HOST, staticsReg, 0, HostId.GET_STATICS_OBJ);
-      if (!this.startValues.isConstant(field)) this.emitClassInitialization(fb, regs, field.className, staticsReg);
+      if (!this.isConstant(field)) this.emitClassInitialization(fb, regs, field.className, staticsReg);
       const idx = this.staticFieldIndex.get(`${field.className}.${field.name}`)!;
       fb.emitABC(OpCode.SET_FIELD, staticsReg, idx, valReg);
       regs.restoreTop(saved);
@@ -3891,19 +3873,6 @@ class JavaBytecodeCompiler {
     const opTok = node.tokens()[0]!;
     const operand = node.children()[0]!;
 
-    // Special case: negative integer/long literal (e.g. `-2147483648`, `-9223372036854775808L`)
-    if (opTok.kind === TokenKind.Minus && operand.kind === SyntaxKind.LiteralExpr) {
-      const litTok = operand.tokens()[0]!;
-      if (litTok.kind === TokenKind.IntLiteral) {
-        this.emitLoadInt(fb, dst, parseIntLiteral(`-${litTok.text}`));
-        return TYPE_INT;
-      }
-      if (litTok.kind === TokenKind.LongLiteral) {
-        this.emitLoadLong(fb, dst, parseLongLiteral(`-${litTok.text}`));
-        return TYPE_LONG;
-      }
-    }
-
     if (opTok.kind === TokenKind.PlusPlus || opTok.kind === TokenKind.MinusMinus) {
       const delta = opTok.kind === TokenKind.PlusPlus ? 1 : -1;
       return this.compileIncDec(fb, regs, operand, dst, delta, true);
@@ -4378,7 +4347,7 @@ class JavaBytecodeCompiler {
       regs.noteExpression(curValReg, lhsNode);
       this.emitConvert(fb, regs, curValReg, curValReg, lhsType, curType);
       const rhsType = this.compileExpression(fb, regs, rhsNode, rhsReg);
-      if (opTok.kind === TokenKind.PlusAssign && isStringType(lhsType)) {
+      if (opTok.kind === TokenKind.PlusAssign && (isStringType(lhsType) || isStringType(rhsType))) {
         const s1 = regs.allocTemp();
         const s2 = regs.allocTemp();
         this.emitToString(fb, regs, s1, curValReg, lhsType);

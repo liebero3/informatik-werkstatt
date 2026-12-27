@@ -67,6 +67,8 @@ export { catchTypeNodes } from "./checked-exceptions.js";
 
 export { displayThrowableName, throwableClassName, usesAssertThrows, usesExceptions } from "./java-throwables.js";
 
+export type { ConstantValue } from "./constant-expressions.js";
+
 export { hasBody, MethodResolver } from "./method-resolution.js";
 
 export {

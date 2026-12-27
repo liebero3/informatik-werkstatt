@@ -310,6 +310,14 @@ describe("Java debugger follows the executed source lines (#183)", () => {
       ["for without condition, body across lines", "int i = 0;\nfor (;;) { if (i++\n> 1) break; }", "3 4 4 4 5 6"],
       ["for with an update after a condition across lines", "for (int i = 0; i\n< 2; i++) {}", "3 4 3 4 3 5"],
       ["while in while, body across lines", "int i = 0;\nwhile (i++ < 2) while (i++ < 2) i = i\n+ 0;", "3 4 4 6"],
+      // Compared with the Java debugger: it also stops once per pass at the head.
+      ["for with an update across lines and a body", "for (int i = 0; i < 2; i =\ni + 1) {\nint y = i;\n}", "3 5 3 5 3 7"],
+      ["for with two updates on two lines", "int s = 0;\nfor (int i = 0; i < 2; i++,\ns++) {\nint y = i;\n}", "3 4 6 4 6 4 8"],
+      ["for with an update that starts on the line of the condition", "for (int i = 0;\ni < 2; i =\ni + 1) {\nint y = i;\n}", "3 4 6 4 6 4 8"],
+      ["for with an update on its own line", "for (int i = 0;\ni < 2;\ni++) {\nint y = i;\n}", "3 4 6 5 4 6 5 4 8"],
+      ["for without a head and one pass", "int i = 0;\nfor (;;) {\ni++;\nif (i == 1) break;\n}\ni = 9;", "3 5 6 8 9"],
+      ["for without a head and three passes", "int i = 0;\nfor (;;) {\ni++;\nif (i == 3) break;\n}\ni = 9;", "3 5 6 5 6 5 6 8 9"],
+      ["for with nothing but an initial value", "int i = 0;\nfor (i = 1;;) {\ni++;\nif (i == 3) break;\n}\ni = 9;", "3 4 5 6 5 6 8 9"],
       ["for each over an array on its own line", "int[] a = {1, 2};\nfor (int x :\na) {\nint y = x;\n}", "3 4 6 4 6 4 8"],
       ["for each over an empty array on its own line", "int[] a = {};\nfor (int x :\na) {\nint y = x;\n}", "3 4 8"],
       ["for each without a body", "int[] a = {1, 2};\nfor (int x : a);\nfor (int x :\na);", "3 4 4 4 5 5 5 7"],
@@ -345,6 +353,22 @@ describe("Java debugger follows the executed source lines (#183)", () => {
     expect(
       linesOf("int s = f(1) + f(2);\nleer();", "static int f(int x) {\nreturn x;\n}\nstatic void leer() {\n}\n"),
     ).toBe("3 7 3< 7 3< 4 10 5");
+  });
+
+  describe("a call at the end of a loop on one line is followed by the next pass, not by a return", () => {
+    // C stands for a step inside `call` or `f`. The Java debugger stops equally often.
+    const members = "\n".repeat(20) + "static void call() {\n}\nstatic int f() {\nreturn 1;\n}\n";
+    it.each([
+      ["while", "int i = 0;\nwhile (i++ < 2) call();\ni = 9;", "3 4 C 4 C 4 5 6"],
+      ["while with braces", "int i = 0;\nwhile (i++ < 2) { call(); }\ni = 9;", "3 4 C 4 C 4 5 6"],
+      ["unused result", "int i = 0;\nwhile (i++ < 2) f();\ni = 9;", "3 4 C 4 C 4 5 6"],
+      ["for without update", "int i = 0;\nfor (; i++ < 2; ) call();\ni = 9;", "3 4 C 4 C 4 5 6"],
+      ["for with update", "for (int i = 0; i < 2; i++) call();\nint j = 9;", "3 C 3 C 3 4 5"],
+      ["for without condition", "int i = 0;\nfor (;;) { if (i++ > 1) break; call(); }\ni = 9;", "3 4 C 4 C 4 5 6"],
+      ["condition with a call, which does go on", "int i = 0;\nwhile (i++ < 2 * f()) call();\ni = 9;", "3 4 C 4< C 4 C 4< C 4 C 4< 5 6"],
+    ])("%s", (_name, body, lines) => {
+      expect(linesOf(body, members).replace(/\b[23]\d\b/g, "C")).toBe(lines);
+    });
   });
 
   describe("a call at the end of a branch does not stop again when it returns", () => {
@@ -433,6 +457,14 @@ describe("Java debugger follows the executed source lines (#183)", () => {
       "Tier:2",
       "Main:7",
     ]);
+  });
+
+  it("stops once at an attribute with a constant value", () => {
+    const session = start(
+      "public class Main {\n  public static void main(String[] args) {\n    new Hund();\n  }\n}\n",
+      { "Hund.java": "public class Hund extends Tier {\n  final int pfoten = 4;\n}\n", "Tier.java": "public class Tier {\n  int alter = 3;\n}\n" },
+    );
+    expect(runToEnd(session)).toEqual(["Main:3", "Tier:2", "Hund:2", "Main:4"]);
   });
 
   it("virtual calls enter the overriding method", () => {
@@ -733,6 +765,25 @@ describe("breakpoints on lines without a statement", () => {
     while (stops.at(-1) !== "end") {
       const { step } = continueJavaDebugSession(session, { breakpoints: at(4) });
       stops.push(step.halted ? "end" : String(step.line));
+    }
+    expect(stops).toEqual(hits);
+  });
+
+  it.each([
+    ["one update", "int s = 0;\nfor (int i = 0; i < 2; i =\ni + 1) {\ns++;\n}", 4, ["4", "4", "4"]],
+    ["two updates", "int s = 0;\nfor (int i = 0; i < 2; i++,\ns++) {\nint y = i;\n}", 4, ["4", "4", "4"]],
+    ["condition and update below the head", "for (int i = 0;\ni < 2; i =\ni + 1) {\nint y = i;\n}", 4, ["4", "4", "4"]],
+    ["the second line of the update", "int s = 0;\nfor (int i = 0; i < 2; i =\ni + 1) {\ns++;\n}", 5, ["5", "5"]],
+    // Like in Java, the line of `for (;;)` has no code of its own.
+    ["for without a head", "int i = 0;\nfor (;;) {\ni++;\nif (i == 1) break;\n}", 4, ["5"]],
+    ["for without a head, two passes", "int i = 0;\nfor (;;) {\ni++;\nif (i == 2) break;\n}", 4, ["5", "5"]],
+  ])("in a loop over lines are hit once per pass: %s", (_name, body, line, hits) => {
+    const session = start(`public class Main {\n  public static void main(String[] args) {\n${body}\n  }\n}\n`);
+    const stops: string[] = [];
+    for (;;) {
+      const { step } = continueJavaDebugSession(session, { breakpoints: at(line) });
+      if (step.halted) break;
+      stops.push(String(step.line));
     }
     expect(stops).toEqual(hits);
   });
