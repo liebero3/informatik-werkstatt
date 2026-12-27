@@ -32,7 +32,7 @@
             {
               "id": "hex-left",
               "kind": "turtle_turn_left",
-              "deg": { "kind": "number", "value": 60 }
+              "deg": { "kind": "number", "value": 90 }
             }
           ]
         }
