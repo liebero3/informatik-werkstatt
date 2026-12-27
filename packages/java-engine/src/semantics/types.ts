@@ -8,7 +8,15 @@
 export type PrimitiveName = "int" | "long" | "double" | "boolean" | "char";
 
 export type JavaType =
-  | { readonly kind: "primitive"; readonly name: PrimitiveName }
+  | {
+      readonly kind: "primitive";
+      readonly name: PrimitiveName;
+      /**
+       * Only while an expression is checked: the different types of the values of a `switch`, of
+       * which each goes to the place itself. An `Object` gets a `Character` or an `Integer`.
+       */
+      readonly choices?: readonly JavaType[];
+    }
   | { readonly kind: "void" }
   | { readonly kind: "null" }
   | {
@@ -31,6 +39,19 @@ export const TYPE_ERROR: JavaType = { kind: "error" };
 export const TYPE_STRING: JavaType = { kind: "class", name: "String" };
 export const TYPE_OBJECT: JavaType = { kind: "class", name: "Object" };
 export const TYPE_INTEGER: JavaType = { kind: "class", name: "Integer" };
+
+const PRIMITIVE_TYPES: Readonly<Record<PrimitiveName, JavaType>> = {
+  int: TYPE_INT,
+  long: TYPE_LONG,
+  double: TYPE_DOUBLE,
+  boolean: TYPE_BOOLEAN,
+  char: TYPE_CHAR,
+};
+
+/** The type without what only matters while its expression is checked. */
+export function settledType(type: JavaType): JavaType {
+  return type.kind === "primitive" && type.choices !== undefined ? PRIMITIVE_TYPES[type.name] : type;
+}
 
 export function isIntegerType(t: JavaType): boolean {
   return t.kind === "class" && t.name === "Integer";
@@ -197,6 +218,9 @@ export function isAssignableStrict(
   if (target.kind === "error" || source.kind === "error") {
     return true;
   }
+  if (source.kind === "primitive" && source.choices !== undefined) {
+    return source.choices.every((choice) => isAssignableStrict(target, choice, isSubtype));
+  }
   if (typesEqual(target, source)) {
     return true;
   }
@@ -232,6 +256,9 @@ export function isAssignable(
   source: JavaType,
   isSubtype: SubtypePredicate,
 ): boolean {
+  if (source.kind === "primitive" && source.choices !== undefined) {
+    return source.choices.every((choice) => isAssignable(target, choice, isSubtype));
+  }
   if (isAssignableStrict(target, source, isSubtype)) {
     return true;
   }

@@ -98,7 +98,7 @@ export function readTextLiteral(
     body = stripIndent(lines.slice(lines.indexOf("\n") + 1));
   }
   // Only possible with `\u0022` and the like; the lexer has already found the end in the source.
-  const unescaped = body.replace(/\\[^]/g, "");
+  const unescaped = body.replace(/\\[^]/g, " ");
   if (unescaped.includes(isTextBlock ? '"""' : text[0]!) || unescaped.endsWith("\\") || (!isTextBlock && /[\n\r]/.test(body))) {
     report("endsEarly", source);
   }
@@ -133,4 +133,23 @@ export function findNumberProblem(kind: NumberLiteralKind, source: string, isNeg
   // Other notations than the decimal one also cover the negative numbers (JLS §3.10.1).
   const largest = prefix !== undefined ? 2n ** bits - 1n : 2n ** (bits - 1n) - (isNegated ? 0n : 1n);
   return value > largest ? report(isLong ? "largeLong" : "largeInt") : null;
+}
+
+/** Value of an `int` literal, e.g. `1_000` or `0x1F`; a minus sign in front is allowed. */
+export function parseIntLiteral(raw: string): number {
+  const clean = raw.replace(/_/g, "");
+  const neg = clean.startsWith("-");
+  const mag = neg ? clean.slice(1) : clean;
+  let val: bigint;
+  if (mag.startsWith("0x") || mag.startsWith("0X")) {
+    val = BigInt(mag);
+  } else if (mag.startsWith("0b") || mag.startsWith("0B")) {
+    val = BigInt(mag);
+  } else if (mag.length > 1 && mag.startsWith("0") && /^[0-7]+$/.test(mag)) {
+    val = BigInt(`0o${mag.slice(1)}`);
+  } else {
+    val = BigInt(mag);
+  }
+  if (neg) val = -val;
+  return Number(BigInt.asIntN(32, val));
 }

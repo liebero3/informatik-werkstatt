@@ -17,12 +17,12 @@ function reachLine(reached: ReachedLines, line: number): boolean {
   return true;
 }
 
-/** `true` if the statement starting with `step` is a new arrival at its line. */
-function startStatement(reached: ReachedLines, { line, pc, repeats }: SourceStepPoint): boolean {
+/** `true` if the statement or loop pass starting with `step` is a new arrival at its line. */
+function startStatement(reached: ReachedLines, { line, pc, kind }: SourceStepPoint): boolean {
+  if (kind === "resumed") return reachLine(reached, line);
   const started = reached.get(line);
-  // Another statement on the line that is already running, e.g. `a = 1; b = 2;`. If it has run
-  // there before, the line contains all of a loop and this is the next pass.
-  if (started !== undefined && !repeats && !started.has(pc)) {
+  if (kind !== "nextPass" && started?.has(pc) === false && line === Math.max(...reached.keys())) {
+    // Another statement on the line that is already running, e.g. `a = 1; b = 2;`.
     started.add(pc);
     return false;
   }
@@ -48,6 +48,8 @@ export class LineEntryTracker {
   private readonly frames: ReachedLines[] = [];
   /** Lines that the next instruction is the first one to reach. */
   entered: readonly SourceLocation[] = [];
+  /** `true` if the next instruction starts a statement or loop pass and is new on its line. */
+  isNewStart = false;
 
   constructor(vm: RegisterVm, artifact: CompiledJavaArtifact) {
     this.vm = vm;
@@ -62,9 +64,10 @@ export class LineEntryTracker {
     const pc = this.vm.currentPc;
     const code = this.vm.isHalted ? null : this.codeOf(this.vm.currentFunctionId);
     const step = code?.steps.get(pc);
+    this.isNewStart = step !== undefined && startStatement(reached, step);
     this.entered =
       code?.locations[pc]?.filter(({ line }) =>
-        step?.line === line ? startStatement(reached, step) : reachLine(reached, line),
+        step?.line === line ? this.isNewStart : reachLine(reached, line),
       ) ?? [];
   }
 

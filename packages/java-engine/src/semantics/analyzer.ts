@@ -21,11 +21,14 @@ import type {
 import {
   diagInvalidLiteral,
   findNumberProblem,
+  parseIntLiteral,
   parseJava,
+  readTextLiteral,
   SyntaxKind,
   SyntaxNode,
   SyntaxToken,
   TokenKind,
+  withoutParentheses,
   type ParseResult,
 } from "../syntax/index.js";
 import {
@@ -49,6 +52,9 @@ import {
   diagOverridesNothing,
   diagMissingReturn,
   diagMissingSuperCall,
+  diagNotAStatement,
+  diagNotAVariable,
+  diagNotConstant,
   diagOverloadAmbiguous,
   diagPrivateMember,
   diagStringEqualityWarning,
@@ -127,6 +133,7 @@ import {
   typeToString,
   unaryNumericPromotion,
   type JavaType,
+  settledType,
   type SubtypePredicate,
 } from "./types.js";
 import { findUnsupportedSyntax, RESERVED_CLASS_NAMES } from "./unsupported-syntax.js";
@@ -300,6 +307,8 @@ export interface LocalVarSymbol {
   readonly name: string;
   readonly type: JavaType;
   readonly isFinal: boolean;
+  /** Value of a constant variable like `final int N = 5;` (JLS §4.12.4). */
+  readonly constant?: number | string | boolean;
   readonly declNodeId: number;
   readonly span: TextSpan;
 }
@@ -1081,10 +1090,74 @@ function declaresTypeParameters(body: SyntaxNode): boolean {
   return body.parent !== null && findDirectChild(body.parent, SyntaxKind.TypeParameterList) !== null;
 }
 
-/** `65` can also be the character 'A' (JLS §5.2). */
-function isCharConstant(node: SyntaxNode): boolean {
-  const tok = node.kind === SyntaxKind.LiteralExpr ? node.tokens()[0] : undefined;
-  return tok?.kind === TokenKind.IntLiteral && Number(tok.text.replaceAll("_", "")) <= 0xffff;
+type ConstantValue = number | string | boolean;
+
+/** `a op b` for two `int` or two `boolean` values; `null` for a division by zero. */
+function calculate(operator: TokenKind, a: number, b: number): number | boolean | null {
+  switch (operator) {
+    case TokenKind.EqEq:
+      return a === b;
+    case TokenKind.BangEq:
+      return a !== b;
+    case TokenKind.Lt:
+      return a < b;
+    case TokenKind.LtEq:
+      return a <= b;
+    case TokenKind.Gt:
+      return a > b;
+    case TokenKind.GtEq:
+      return a >= b;
+    case TokenKind.Plus:
+      return (a + b) | 0;
+    case TokenKind.Minus:
+      return (a - b) | 0;
+    case TokenKind.Star:
+      return Math.imul(a, b);
+    case TokenKind.Slash:
+      return b === 0 ? null : (a / b) | 0;
+    case TokenKind.Percent:
+      return b === 0 ? null : (a % b) | 0;
+    case TokenKind.Amp:
+      return a & b;
+    case TokenKind.Pipe:
+      return a | b;
+    case TokenKind.Caret:
+      return a ^ b;
+    case TokenKind.LtLt:
+      return a << b;
+    case TokenKind.GtGt:
+      return a >> b;
+    case TokenKind.GtGtGt:
+      return (a >>> b) | 0;
+    default:
+      return null;
+  }
+}
+
+/** Whether Java accepts the expression followed by a semicolon (JLS §14.8). */
+function isStatementExpression(node: SyntaxNode): boolean {
+  switch (node.kind) {
+    case SyntaxKind.AssignmentExpr:
+    case SyntaxKind.PostfixExpr:
+    case SyntaxKind.CallExpr:
+    case SyntaxKind.NewExpr:
+      return true;
+    case SyntaxKind.UnaryExpr:
+      return node.tokens()[0]?.kind === TokenKind.PlusPlus || node.tokens()[0]?.kind === TokenKind.MinusMinus;
+    default:
+      return false;
+  }
+}
+
+/** The value of a `switch` goes to the parameter of a method, where Java converts no `int` to `char` (JLS §5.3). */
+function isArgument(node: SyntaxNode): boolean {
+  let parent = node.parent;
+  if (parent?.kind === SyntaxKind.SwitchRule || parent?.kind === SyntaxKind.YieldStmt) {
+    while (parent !== null && parent.kind !== SyntaxKind.SwitchExpr) parent = parent.parent;
+  } else if (parent?.kind !== SyntaxKind.ParenthesizedExpr) {
+    return parent?.kind === SyntaxKind.ArgumentList;
+  }
+  return parent !== null && isArgument(parent);
 }
 
 /** The text of `a` or `a.b.c`; `null` for everything else, e.g. `f().c` or `this.c`. */
@@ -1109,12 +1182,6 @@ function isEndlessLoop(loop: SyntaxNode): boolean {
     condition = loop.children()[loop.kind === SyntaxKind.DoWhileStmt ? 1 : 0];
   }
   return condition?.kind === SyntaxKind.LiteralExpr && condition.tokens()[0]?.kind === TokenKind.TrueKeyword;
-}
-
-/** The statement behind one or more labels. */
-function withoutLabels(stmt: SyntaxNode): SyntaxNode {
-  const inner = stmt.kind === SyntaxKind.LabeledStmt ? stmt.children()[0] : undefined;
-  return inner === undefined ? stmt : withoutLabels(inner);
 }
 
 function isLoopKind(kind: SyntaxKind): boolean {
@@ -1163,7 +1230,8 @@ class SemanticAnalyzer {
   private currentIsStatic = false;
   /** Which `final` fields the code may set: those of the class or those of the new object. */
   private assignableFinals: "static" | "instance" | null = null;
-  private inInitializerBlock = false;
+  /** Kind of the body being checked if `return` is not allowed in it. */
+  private bodyWithoutReturn: "initializer" | "recordConstructor" | null = null;
   /** What `break`, `continue` and `yield` can refer to, innermost last. */
   private jumpTargets: JumpTarget[] = [];
   /** Values the enclosing `switch` expressions give, innermost last. */
@@ -1185,9 +1253,11 @@ class SemanticAnalyzer {
   /** Class a nested class is written in, or the class itself. */
   private readonly outermostClassNames = new Map<string, string>();
   private readonly methodResolver = new MethodResolver(this.classes, (sub, sup) => this.isSubtype(sub, sup));
-  /** First expression without a type for which no message explains why. */
-  private unexplainedError: { readonly uri: FileUri; readonly lineIndex: LineIndex; readonly node: SyntaxNode } | null =
-    null;
+  /**
+   * About the first place that cannot run although maybe no other message says so. The learner
+   * only sees it if there is no other error.
+   */
+  private fallbackDiagnostic: Diagnostic | null = null;
 
   constructor(inputs: readonly SourceFileInput[], options: AnalyzeOptions) {
     this.compilationMode =
@@ -1229,8 +1299,10 @@ class SemanticAnalyzer {
     // Phase 2: Body Typechecking & CFG
     for (const cls of this.classes.values()) {
       this.checkClassContract(cls);
-      this.checkClassBodies(cls);
+      this.checkClassBodies(cls, (c) => this.checkInitializers(c));
     }
+    // The methods may use constants of all classes behind `case`.
+    for (const cls of this.classes.values()) this.checkClassBodies(cls, (c) => this.checkMethods(c));
     // These rules only hold if all calls and types are known.
     if (this.hasExceptions && !this.diagnostics.some((d) => d.severity === "error")) this.checkExceptionRules();
 
@@ -1240,9 +1312,8 @@ class SemanticAnalyzer {
     if (reservedNames.some((name) => this.ownClassNames.has(name))) this.diagnostics.length = reportedBefore;
 
     let hasErrors = this.diagnostics.some((d) => d.severity === "error");
-    if (!hasErrors && this.unexplainedError !== null) {
-      const { uri, lineIndex, node } = this.unexplainedError;
-      this.diagnostics.push(diagUnsupportedPlace(uri, node, lineIndex));
+    if (!hasErrors && this.fallbackDiagnostic !== null) {
+      this.diagnostics.push(this.fallbackDiagnostic);
       hasErrors = true;
     }
     const isSubtypeFn = (sub: string, sup: string): boolean => this.isSubtype(sub, sup);
@@ -2497,7 +2568,7 @@ class SemanticAnalyzer {
   // Phase 2: Class Bodies, Constructors, Methods
   // -------------------------------------------------------------------------
 
-  private checkClassBodies(cls: ClassSymbol): void {
+  private checkClassBodies(cls: ClassSymbol, check: (cls: ClassSymbol) => void): void {
     this.currentClass = cls;
     this.currentUri = cls.uri;
     this.currentLineIndex = this.lineIndices.get(cls.uri)!;
@@ -2507,7 +2578,7 @@ class SemanticAnalyzer {
       this.activeTypeParams.set(tp.name, tp.boundName);
     }
     try {
-      this.checkClassBodiesInner(cls);
+      check(cls);
     } finally {
       this.activeTypeParams.clear();
       for (const [k, v] of savedTypeParams) {
@@ -2521,6 +2592,7 @@ class SemanticAnalyzer {
     this.currentReturnType = returnType;
     this.assignableFinals = assignableFinals;
     this.jumpTargets = [];
+    this.bodyWithoutReturn = null;
   }
 
   /**
@@ -2662,9 +2734,8 @@ class SemanticAnalyzer {
     );
   }
 
-  private checkClassBodiesInner(cls: ClassSymbol): void {
-
-    // 0. Enum constant constructor arguments
+  private checkInitializers(cls: ClassSymbol): void {
+    // 1. Enum constant constructor arguments
     if (cls.isEnum && cls.enumConstants !== undefined) {
       this.enterBody(true, TYPE_VOID);
       const emptyScope = new LexicalScope(null);
@@ -2685,13 +2756,12 @@ class SemanticAnalyzer {
       }
     }
 
-    // 1. Field initializers and initializer blocks
+    // 2. Field initializers and initializer blocks
     for (const { isStatic, code } of cls.initializers) {
       this.enterBody(isStatic, TYPE_VOID, isStatic ? "static" : "instance");
       if (code.kind === "block") {
-        this.inInitializerBlock = true;
+        this.bodyWithoutReturn = "initializer";
         this.checkBlock(code.blockNode, new LexicalScope(null));
-        this.inInitializerBlock = false;
         if (containsThrow(code.blockNode) && this.alwaysReturns(code.blockNode)) {
           this.reportException(code.blockNode, { kind: "initializerNeverEnds" });
         }
@@ -2712,12 +2782,16 @@ class SemanticAnalyzer {
         );
       }
     }
+  }
 
-    // 2. Constructors
+  private checkMethods(cls: ClassSymbol): void {
+    // 1. Constructors
     for (const ctor of cls.constructors) {
       if (!this.callsOtherConstructor(ctor)) this.checkImplicitSuperCall(cls, ctor);
       if (ctor.bodyNode === null || declaresTypeParameters(ctor.bodyNode)) continue;
-      this.enterBody(false, TYPE_VOID, "instance");
+      // A compact constructor stores the values of its parameters at the end, so it cannot store any itself.
+      this.enterBody(false, TYPE_VOID, ctor.isCompactRecordCtor ? null : "instance");
+      if (ctor.isCompactRecordCtor) this.bodyWithoutReturn = "recordConstructor";
 
       const scope = new LexicalScope(null);
       for (const p of ctor.params) {
@@ -2738,7 +2812,7 @@ class SemanticAnalyzer {
       this.checkBlock(ctor.bodyNode, scope);
     }
 
-    // 3. Methods
+    // 2. Methods
     for (const method of cls.methods) {
       if (method.bodyNode === null || declaresTypeParameters(method.bodyNode)) continue;
       this.enterBody(method.isStatic, method.returnType);
@@ -2813,7 +2887,7 @@ class SemanticAnalyzer {
 
       case SyntaxKind.ExprStmt: {
         const expr = stmt.children()[0];
-        if (expr) this.checkExpression(expr, scope);
+        if (expr) this.checkStatementExpression(expr, scope);
         return;
       }
 
@@ -2921,7 +2995,7 @@ class SemanticAnalyzer {
               if (el.kind === SyntaxKind.LocalVarDeclStmt) {
                 this.checkLocalVarDeclStmt(el, forScope);
               } else {
-                this.checkExpression(el, forScope);
+                this.checkStatementExpression(el, forScope);
               }
             } else if (semiCount === 1) {
               const condType = this.checkExpression(el, forScope);
@@ -2931,7 +3005,7 @@ class SemanticAnalyzer {
                 );
               }
             } else {
-              this.checkExpression(el, forScope);
+              this.checkStatementExpression(el, forScope);
             }
           }
         }
@@ -3036,8 +3110,9 @@ class SemanticAnalyzer {
       case SyntaxKind.ReturnStmt: {
         const expr = stmt.children()[0] ?? null;
         const isInSwitchExpr = this.jumpTargets.some((t) => t.kind === "switchExpression");
-        if (isInSwitchExpr || this.inInitializerBlock) {
-          this.reportMisplaced(stmt, "return", isInSwitchExpr ? "switchExpression" : "initializer");
+        const place = isInSwitchExpr ? "switchExpression" : this.bodyWithoutReturn;
+        if (place !== null) {
+          this.reportMisplaced(stmt, "return", place);
           return;
         }
         if (isVoidType(this.currentReturnType)) {
@@ -3111,7 +3186,7 @@ class SemanticAnalyzer {
             diagDuplicateDeclaration(this.currentUri, nameTok.span, this.currentLineIndex, "Sprungmarke", nameTok.text, stmt.id),
           );
         }
-        this.jumpTargets.push({ kind: "label", name: nameTok.text, isLoop: isLoopKind(withoutLabels(inner).kind) });
+        this.jumpTargets.push({ kind: "label", name: nameTok.text, isLoop: isLoopKind(inner.kind) });
         this.checkStatement(inner, scope);
         this.jumpTargets.pop();
         return;
@@ -3225,6 +3300,86 @@ class SemanticAnalyzer {
     return makeClassType(common ?? first.name);
   }
 
+  private checkStatementExpression(expr: SyntaxNode, scope: LexicalScope): void {
+    const type = this.checkExpression(expr, scope);
+    if (isErrorType(type) || isStatementExpression(expr)) return;
+    this.diagnostics.push(diagNotAStatement(this.currentUri, expr.span, this.currentLineIndex, expr.id));
+  }
+
+  /** Value of a constant expression without `long` and `double` (JLS §15.29), `null` for anything else. */
+  private constantValue(node: SyntaxNode, uri: FileUri = this.currentUri): ConstantValue | null {
+    const [first, second, third] = node.children();
+    const operator = node.tokens()[0];
+    const key = makeNodeKey(uri, node.id);
+    const type = this.exprTypes.get(key) ?? TYPE_ERROR;
+    const isConstantType = [TYPE_INT, TYPE_CHAR, TYPE_BOOLEAN, TYPE_STRING].some((t) => typesEqual(t, type));
+    if (!isConstantType || operator === undefined) return null;
+    switch (node.kind) {
+      case SyntaxKind.LiteralExpr:
+        if (operator.kind === TokenKind.IntLiteral) return parseIntLiteral(operator.text);
+        if (typesEqual(type, TYPE_BOOLEAN)) return operator.kind === TokenKind.TrueKeyword;
+        if (operator.kind === TokenKind.CharLiteral) return readTextLiteral(operator.kind, operator.text).value.charCodeAt(0);
+        return operator.kind === TokenKind.StringLiteral || operator.kind === TokenKind.TextBlockLiteral
+          ? readTextLiteral(operator.kind, operator.text).value
+          : null;
+
+      case SyntaxKind.ParenthesizedExpr:
+        return first ? this.constantValue(first, uri) : null;
+
+      case SyntaxKind.IdentifierExpr:
+      case SyntaxKind.MemberAccessExpr: {
+        const sym = this.resolvedSymbols.get(key);
+        if (sym?.kind === "local") return sym.symbol.constant ?? null;
+        if (sym?.kind === "static_const") return typeof sym.value === "number" ? sym.value : null;
+        if (sym?.kind !== "field" || !sym.symbol.isFinal || sym.symbol.initializerNode === null) return null;
+        const owner = node.kind === SyntaxKind.MemberAccessExpr && first ? makeNodeKey(uri, first.id) : null;
+        const isByName = owner === null || this.resolvedSymbols.get(owner)?.kind === "class_ref";
+        return isByName ? this.constantValue(sym.symbol.initializerNode, sym.symbol.uri) : null;
+      }
+
+      case SyntaxKind.CastExpr: {
+        const value = second ? this.constantValue(second, uri) : null;
+        return typeof value === "number" && typesEqual(type, TYPE_CHAR) ? value & 0xffff : value;
+      }
+
+      case SyntaxKind.UnaryExpr: {
+        const value = first ? this.constantValue(first, uri) : null;
+        if (typeof value === "boolean") return !value;
+        if (typeof value !== "number") return null;
+        if (operator.kind === TokenKind.Minus) return -value | 0;
+        if (operator.kind === TokenKind.Tilde) return ~value;
+        return operator.kind === TokenKind.Plus ? value : null;
+      }
+
+      case SyntaxKind.BinaryExpr: {
+        const a = first ? this.constantValue(first, uri) : null;
+        const b = second ? this.constantValue(second, uri) : null;
+        if (a === null || b === null) return null;
+        if (typeof a === "number" && typeof b === "number") return calculate(operator.kind, a, b);
+        if (typeof a === "boolean" && typeof b === "boolean") {
+          if (operator.kind === TokenKind.AmpAmp) return a && b;
+          if (operator.kind === TokenKind.PipePipe) return a || b;
+          const value = calculate(operator.kind, Number(a), Number(b));
+          return typeof value === "number" ? value !== 0 : value;
+        }
+        const toText = (part: SyntaxNode, value: ConstantValue): string =>
+          typesEqual(this.exprTypes.get(makeNodeKey(uri, part.id)) ?? TYPE_ERROR, TYPE_CHAR)
+            ? String.fromCharCode(Number(value))
+            : String(value);
+        return operator.kind === TokenKind.Plus ? toText(first!, a) + toText(second!, b) : null;
+      }
+
+      case SyntaxKind.TernaryExpr: {
+        const [condition, a, b] = [first, second, third].map((part) => (part ? this.constantValue(part, uri) : null));
+        if (typeof condition !== "boolean" || a === null || b === null) return null;
+        return (condition ? a : b) ?? null;
+      }
+
+      default:
+        return null;
+    }
+  }
+
   private checkCondition(cond: SyntaxNode, scope: LexicalScope): void {
     const condType = this.checkExpression(cond, scope);
     if (!isBooleanType(condType) && !isErrorType(condType)) {
@@ -3251,7 +3406,7 @@ class SemanticAnalyzer {
   private reportMisplaced(
     stmt: SyntaxNode,
     keyword: "break" | "continue" | "return" | "yield",
-    place: "switchExpression" | "outsideSwitchExpression" | "initializer",
+    place: "switchExpression" | "outsideSwitchExpression" | "initializer" | "recordConstructor",
   ): void {
     this.diagnostics.push(
       diagMisplacedStatement(this.currentUri, stmt.span, this.currentLineIndex, keyword, place, stmt.id),
@@ -3354,6 +3509,11 @@ class SemanticAnalyzer {
           caseExpr.id,
         ),
       );
+      return;
+    }
+    const isEnumConstant = selectorType.kind === "class" && this.classes.get(selectorType.name)?.isEnum === true;
+    if (!isErrorType(caseType) && !isErrorType(selectorType) && !isEnumConstant && this.constantValue(caseExpr) === null) {
+      this.diagnostics.push(diagNotConstant(this.currentUri, caseExpr.span, this.currentLineIndex, caseExpr.id));
     }
   }
 
@@ -3386,8 +3546,8 @@ class SemanticAnalyzer {
       if (child.kind === SyntaxKind.Block) {
         this.checkBlock(child, ruleScope);
       } else if (isArrow && !this.isStatementKind(child.kind)) {
-        const type = this.checkExpression(child, ruleScope);
-        results?.push({ node: child, type });
+        if (results === undefined) this.checkStatementExpression(child, ruleScope);
+        else results.push({ node: child, type: this.checkExpression(child, ruleScope) });
       } else {
         this.checkStatement(child, ruleScope);
       }
@@ -3457,7 +3617,7 @@ class SemanticAnalyzer {
             );
             varType = TYPE_ERROR;
           } else {
-            varType = inferred;
+            varType = settledType(inferred);
           }
         }
       } else if (initNode !== null) {
@@ -3481,10 +3641,12 @@ class SemanticAnalyzer {
           diagDuplicateDeclaration(this.currentUri, nameTok.span, this.currentLineIndex, "Variable", varName, decl.id),
         );
       } else {
+        const constant = isFinal && initNode !== null ? this.constantValue(initNode) : null;
         const sym: LocalVarSymbol = {
           name: varName,
           type: varType,
           isFinal,
+          ...(constant !== null ? { constant } : {}),
           declNodeId: decl.id,
           span: nameTok.span,
         };
@@ -3531,7 +3693,7 @@ class SemanticAnalyzer {
   // -------------------------------------------------------------------------
 
   private setNodeType(nodeId: number, type: JavaType): JavaType {
-    this.exprTypes.set(makeNodeKey(this.currentUri, nodeId), type);
+    this.exprTypes.set(makeNodeKey(this.currentUri, nodeId), settledType(type));
     return type;
   }
 
@@ -3554,7 +3716,7 @@ class SemanticAnalyzer {
   private checkExpression(node: SyntaxNode, scope: LexicalScope): JavaType {
     const type = this.checkExpressionNode(node, scope);
     if (isErrorType(type)) {
-      this.unexplainedError ??= { uri: this.currentUri, lineIndex: this.currentLineIndex, node };
+      this.fallbackDiagnostic ??= diagUnsupportedPlace(this.currentUri, node, this.currentLineIndex);
     }
     return type;
   }
@@ -3593,6 +3755,7 @@ class SemanticAnalyzer {
           );
           return this.setNodeType(node.id, TYPE_ERROR);
         }
+        if (this.reportLoneSuper(node)) return this.setNodeType(node.id, TYPE_ERROR);
         return this.setNodeType(node.id, this.superType(this.currentClass, this.currentClass.superClassName));
       }
 
@@ -3786,10 +3949,23 @@ class SemanticAnalyzer {
     return name === null ? TYPE_OBJECT : makeClassType(name, cls.superTypeArgs.get(name));
   }
 
+  /** `super` is no value, it only stands in front of a dot or of the arguments for a constructor. */
+  private reportLoneSuper(node: SyntaxNode): boolean {
+    if (node.parent?.kind === SyntaxKind.MemberAccessExpr || node.parent?.kind === SyntaxKind.CallExpr) return false;
+    this.diagnostics.push(
+      diagUnsupportedSyntax(
+        this.currentUri, node.span, this.currentLineIndex, "'super' ohne einen Punkt dahinter",
+        "Schreibe 'this', wenn du das Objekt selbst meinst.", node.id,
+      ),
+    );
+    return true;
+  }
+
   /** `Name.this` for the class itself and `Name.super` for its superclass or one of its interfaces. */
   private checkQualifiedSelf(node: SyntaxNode, targetNode: SyntaxNode, keyword: SyntaxToken): JavaType {
     const name = targetNode.kind === SyntaxKind.IdentifierExpr ? targetNode.tokens()[0]!.text : "";
     const cls = this.currentClass;
+    if (keyword.kind === TokenKind.SuperKeyword && this.reportLoneSuper(node)) return TYPE_ERROR;
     if (cls !== null && !this.currentIsStatic) {
       if (name === cls.name) {
         return keyword.kind === TokenKind.ThisKeyword ? makeClassType(name) : this.superType(cls, cls.superClassName);
@@ -3827,6 +4003,12 @@ class SemanticAnalyzer {
     // Built-in static fields / `System.out` & `System.in`
     if (targetSym?.kind === "builtin_class") {
       if (targetSym.className === "System" && memberName === "out") {
+        if (node.parent?.kind !== SyntaxKind.MemberAccessExpr) {
+          this.fallbackDiagnostic ??= diagUnsupportedSyntax(
+            this.currentUri, node.span, this.currentLineIndex, "'System.out' als Wert",
+            "Rufe die Methoden direkt auf, zum Beispiel System.out.println(...).", node.id,
+          );
+        }
         this.setResolvedSymbol(node.id, { kind: "system_out" });
         // The learner's own `PrintStream` is a different class.
         return makeClassType(this.ownClassNames.has("PrintStream") ? "java.io.PrintStream" : "PrintStream");
@@ -4278,6 +4460,20 @@ class SemanticAnalyzer {
         }
         if (this.reportPrivateMethod(node, recvType.name, methodName, memberTok.span)) return TYPE_ERROR;
 
+        const withoutBody =
+          qualifiedSelfKeyword(recvNode)?.kind === TokenKind.SuperKeyword && this.classes.get(recvType.name)?.isInterface
+            ? this.findInSuperclasses(recvType.name, (c) =>
+                c.methods.find((m) => m.name === methodName && OBJECT_METHOD_TYPES.has(methodSignatureKey(m.name, m.params))),
+              )
+            : undefined;
+        if (withoutBody !== undefined) {
+          this.diagnostics.push(
+            diagSuperWithoutBody(
+              this.currentUri, memberTok.span, this.currentLineIndex, withoutBody.className, displaySignature(withoutBody), node.id,
+            ),
+          );
+          return TYPE_ERROR;
+        }
         const specs = findBuiltinSpecs(OBJECT_METHODS, methodName);
         if (specs && recvSym?.kind !== "builtin_class" && recvSym?.kind !== "class_ref") {
           // `zahl.toString(5)` means the method of the class `Integer`.
@@ -4474,8 +4670,10 @@ class SemanticAnalyzer {
       );
       return TYPE_ERROR;
     }
-    // `print` has variants for `char[]` and `String`, and `null` fits both.
-    if (name.startsWith("System.out.") && argTypes[0]?.kind === "null") {
+    const choices = argTypes[0]?.kind === "primitive" ? argTypes[0].choices : undefined;
+    // `print` has variants for `char[]` and `String`, and `null` fits both. A `switch` that gives
+    // an `int` or an `Integer` fits `int` as well as `Object`.
+    if ((name.startsWith("System.out.") && argTypes[0]?.kind === "null") || choices?.some((t) => t.kind === "class")) {
       return this.reportAmbiguousNull(node, name, argTypes, span);
     }
     this.setResolvedSymbol(node.id, { kind: "builtin_call", builtin: name, argTypes, returnType });
@@ -4614,6 +4812,17 @@ class SemanticAnalyzer {
       const argNode = argNodes[voidIndex]!;
       this.diagnostics.push(
         diagTypeMismatch(this.currentUri, argNode.span, this.currentLineIndex, "einen Wert", "void", argNode.id),
+      );
+      return TYPE_ERROR;
+    }
+    // Java turns every value into an object, for a `switch` each case on its own.
+    const mixedIndex = argTypes.findIndex(
+      (type) => type.kind === "primitive" && type.choices?.some((t) => t.kind === "primitive" && t.name !== "int"),
+    );
+    if (mixedIndex >= 0) {
+      const argNode = argNodes[mixedIndex]!;
+      this.diagnostics.push(
+        diagTypeMismatch(this.currentUri, argNode.span, this.currentLineIndex, "Object", "switch", argNode.id),
       );
       return TYPE_ERROR;
     }
@@ -5172,7 +5381,7 @@ class SemanticAnalyzer {
 
       case TokenKind.PlusPlus:
       case TokenKind.MinusMinus:
-        this.checkMutationAllowed(operand);
+        if (!this.checkMutationAllowed(operand)) return TYPE_ERROR;
         if (!isNumericType(t)) {
           this.diagnostics.push(
             diagTypeMismatch(this.currentUri, operand.span, this.currentLineIndex, "Zahlentyp", typeToString(t), operand.id),
@@ -5190,7 +5399,7 @@ class SemanticAnalyzer {
     const operand = node.children()[0];
     if (!operand) return TYPE_ERROR;
     const t = this.checkExpression(operand, scope);
-    this.checkMutationAllowed(operand);
+    if (!this.checkMutationAllowed(operand)) return TYPE_ERROR;
     if (!isErrorType(t) && !isNumericType(t)) {
       this.diagnostics.push(
         diagTypeMismatch(this.currentUri, operand.span, this.currentLineIndex, "Zahlentyp", typeToString(t), operand.id),
@@ -5368,7 +5577,7 @@ class SemanticAnalyzer {
       opTok.kind === TokenKind.Assign
         ? this.checkExpressionFor(rhsNode, lhsType, scope)
         : this.checkExpression(rhsNode, scope);
-    this.checkMutationAllowed(lhsNode);
+    if (!this.checkMutationAllowed(lhsNode)) return TYPE_ERROR;
 
     if (isErrorType(lhsType) || isErrorType(rhsType)) return lhsType;
 
@@ -5418,15 +5627,24 @@ class SemanticAnalyzer {
     return lhsType;
   }
 
-  private checkMutationAllowed(lhsNode: SyntaxNode): void {
-    const sym = this.resolvedSymbols.get(makeNodeKey(this.currentUri, lhsNode.id));
-    if (!sym) return;
-    if (sym.kind === "local" && sym.symbol.isFinal) {
+  /** Reports a change of something that is not a variable; then the result is `false`. */
+  private checkMutationAllowed(node: SyntaxNode): boolean {
+    const lhsNode = withoutParentheses(node);
+    const key = makeNodeKey(this.currentUri, lhsNode.id);
+    const sym = this.resolvedSymbols.get(key);
+    if (lhsNode.kind !== SyntaxKind.ArrayAccessExpr && sym?.kind !== "local" && sym?.kind !== "field") {
+      // An unknown name has its own message.
+      if (!isErrorType(this.exprTypes.get(key) ?? TYPE_ERROR)) {
+        this.diagnostics.push(diagNotAVariable(this.currentUri, node.span, this.currentLineIndex, node.id));
+      }
+      return false;
+    }
+    if (sym?.kind === "local" && sym.symbol.isFinal) {
       this.diagnostics.push(
         diagFinalMutation(this.currentUri, lhsNode.span, this.currentLineIndex, sym.symbol.name, lhsNode.id),
       );
     } else if (
-      sym.kind === "field" &&
+      sym?.kind === "field" &&
       sym.symbol.isFinal &&
       (this.assignableFinals !== (sym.symbol.isStatic ? "static" : "instance") ||
         sym.symbol.className !== this.currentClass?.name ||
@@ -5436,6 +5654,7 @@ class SemanticAnalyzer {
         diagFinalMutation(this.currentUri, lhsNode.span, this.currentLineIndex, sym.symbol.name, lhsNode.id),
       );
     }
+    return true;
   }
 
   private checkTernaryExpr(node: SyntaxNode, scope: LexicalScope): JavaType {
@@ -5454,32 +5673,22 @@ class SemanticAnalyzer {
     const condFlow = this.getExprFlow(cond.id);
     const t1 = this.checkExpression(thenExpr, this.scopeWithBindings(scope, condFlow.whenTrue));
     const t2 = this.checkExpression(elseExpr, this.scopeWithBindings(scope, condFlow.whenFalse));
-    if (isVoidType(t1)) {
-      this.diagnostics.push(
-        diagTypeMismatch(this.currentUri, thenExpr.span, this.currentLineIndex, "einen Wert", "void", thenExpr.id),
-      );
+    if (elseExpr.kind === SyntaxKind.AssignmentExpr) {
+      // Java reads `a ? b : c = 1` as `(a ? b : c) = 1`.
+      this.diagnostics.push(diagNotAVariable(this.currentUri, node.span, this.currentLineIndex, node.id));
       return TYPE_ERROR;
     }
-    if (isVoidType(t2)) {
-      this.diagnostics.push(
-        diagTypeMismatch(this.currentUri, elseExpr.span, this.currentLineIndex, "einen Wert", "void", elseExpr.id),
-      );
-      return TYPE_ERROR;
-    }
-    if (isErrorType(t1)) return t2;
-    if (isErrorType(t2)) return t1;
-    if (typesEqual(t1, t2)) return t1;
-    if (
-      (isNumericType(t1) || isIntegerType(t1)) &&
-      (isNumericType(t2) || isIntegerType(t2))
-    ) {
-      return binaryNumericPromotion(t1, t2);
-    }
-    if (t1.kind === "null") return t2;
-    if (t2.kind === "null") return t1;
-    if (isAssignable(t1, t2, (a, b) => this.isSubtype(a, b))) return t1;
-    if (isAssignable(t2, t1, (a, b) => this.isSubtype(a, b))) return t2;
-    return TYPE_OBJECT;
+    return this.commonResultType([{ node: thenExpr, type: t1 }, { node: elseExpr, type: t2 }]);
+  }
+
+  private canCast(target: JavaType, source: JavaType): boolean {
+    return canCast(
+      target,
+      source,
+      (a, b) => this.isSubtype(a, b),
+      (c) => this.classes.get(c)?.isInterface === true,
+      (c) => this.classes.get(c)?.isFinal === true,
+    );
   }
 
   private checkCastExpr(node: SyntaxNode, scope: LexicalScope): JavaType {
@@ -5488,17 +5697,9 @@ class SemanticAnalyzer {
     if (!typeNode || !exprNode || exprNode === typeNode) return TYPE_ERROR;
 
     const targetType = this.resolveTypeNode(typeNode, this.currentUri, this.currentLineIndex, true);
-    const sourceType = this.checkExpression(exprNode, scope);
+    const sourceType = settledType(this.checkExpression(exprNode, scope));
 
-    if (
-      !canCast(
-        targetType,
-        sourceType,
-        (a, b) => this.isSubtype(a, b),
-        (c) => this.classes.get(c)?.isInterface === true,
-        (c) => this.classes.get(c)?.isFinal === true,
-      )
-    ) {
+    if (!this.canCast(targetType, sourceType)) {
       this.diagnostics.push(
         diagTypeMismatch(
           this.currentUri,
@@ -5517,8 +5718,8 @@ class SemanticAnalyzer {
     const children = node.children();
     const exprNode = children[0];
     const typeNode = children.find((c) => isTypeNodeKind(c.kind));
+    const exprType = exprNode ? this.checkExpression(exprNode, scope) : TYPE_ERROR;
     if (exprNode) {
-      const exprType = this.checkExpression(exprNode, scope);
       if (!isErrorType(exprType) && !isReferenceType(exprType)) {
         this.diagnostics.push(
           diagTypeMismatch(this.currentUri, exprNode.span, this.currentLineIndex, "Referenztyp", typeToString(exprType), exprNode.id),
@@ -5529,6 +5730,11 @@ class SemanticAnalyzer {
     if (typeNode) {
       targetType = this.resolveTypeNode(typeNode, this.currentUri, this.currentLineIndex, true);
       this.setNodeType(typeNode.id, targetType);
+    }
+    if (exprNode && isReferenceType(exprType) && !this.canCast(targetType, exprType)) {
+      this.diagnostics.push(
+        diagTypeMismatch(this.currentUri, node.span, this.currentLineIndex, typeToString(targetType), typeToString(exprType), node.id),
+      );
     }
     const typePat = findDirectChild(node, SyntaxKind.TypePattern);
     if (typePat !== null) {
@@ -5634,7 +5840,10 @@ class SemanticAnalyzer {
       );
     }
     this.resultsOfSwitch.set(makeNodeKey(this.currentUri, node.id), results);
-    return this.commonResultType(results);
+    const type = this.commonResultType(results, !isArgument(node));
+    const choices = results.flatMap(({ type: t }) => (t.kind === "primitive" && t.choices ? t.choices : [t]));
+    const isMixed = type.kind === "primitive" && !typesEqual(type, TYPE_CHAR) && !choices.every((t) => typesEqual(t, type));
+    return isMixed ? { ...type, choices } : type;
   }
 
   private isExhaustive(rules: readonly SyntaxNode[], selectorType: JavaType): boolean {
@@ -5647,11 +5856,11 @@ class SemanticAnalyzer {
     return constants !== undefined && constants.every((c) => named.has(c.name));
   }
 
-  /** Type of a `switch` that gives one of these values (JLS §15.28.1). */
-  private commonResultType(results: readonly SwitchResult[]): JavaType {
+  /** Type of a `switch` or `?:` that gives one of these values (JLS §15.25, §15.28.1). `canBeChar`: `65` may mean 'A'. */
+  private commonResultType(results: readonly SwitchResult[], canBeChar = true): JavaType {
     for (const { node, type } of results) this.requireValue(node, type);
     const typed = results.filter(({ type }) => !isErrorType(type) && !isVoidType(type));
-    const types = typed.map((r) => r.type).filter((t) => t.kind !== "null");
+    const types = typed.map((r) => settledType(r.type)).filter((t) => t.kind !== "null");
     const first = types[0];
     if (typed.length < results.length) return TYPE_ERROR;
     if (first === undefined) return typed.length > 0 ? TYPE_NULL : TYPE_ERROR;
@@ -5662,7 +5871,11 @@ class SemanticAnalyzer {
     if (!hasNull && types.every(isNumber)) {
       const isChar = (t: JavaType): boolean => t.kind === "primitive" && t.name === "char";
       const others = typed.filter((r) => !isChar(r.type));
-      if (others.length < typed.length && others.every((r) => isCharConstant(r.node))) return TYPE_CHAR;
+      const fitsChar = ({ node }: SwitchResult): boolean => {
+        const value = this.constantValue(node);
+        return typeof value === "number" && value >= 0 && value <= 0xffff;
+      };
+      if (canBeChar && others.length < typed.length && others.every(fitsChar)) return TYPE_CHAR;
       return types.reduce<JavaType>(binaryNumericPromotion, first);
     }
 

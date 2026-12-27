@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { analyzeProgram } from "../semantics/index.js";
 import { compileAndRunJavaWithStdlib } from "../stdlib/index.js";
 import { parseJava, SyntaxKind, type SyntaxNode } from "../syntax/index.js";
+import { compileToBytecode, UntranslatableProgramError } from "./compiler.js";
 
 /**
  * No syntax may be skipped silently: a program with it either prints what Java prints, or it is
@@ -261,6 +263,22 @@ const REJECTED_FORMS: Record<string, Program> = {
     declarations: "class A { A(int x) { }\nA() {\nint y = 4;\nthis(y); // !\n} }",
     rejected: notSupported("'this(...)' an dieser Stelle"),
   },
+  "System.out as a value": {
+    statements: "Object o = System.out; // !",
+    rejected: notSupported("'System.out' als Wert"),
+  },
+  "System.out as an argument": {
+    statements: "System.out.println((System.out)); // !",
+    rejected: notSupported("'System.out' als Wert"),
+  },
+  "super without a dot": {
+    declarations: "class A {\nObject f() { return super; } // !\n}",
+    rejected: notSupported("'super' ohne einen Punkt dahinter"),
+  },
+  "a switch in front of a dot": {
+    statements: 'String s = switch (1) { default -> "a"; }.trim(); // !',
+    rejected: notSupported("'switch' direkt vor einem Punkt oder einer eckigen Klammer"),
+  },
   "the object of an outer class": {
     declarations: "class A { int v; class B {\nint f() { return A.this.v; } // !\n} }",
     rejected: notSupported("'A.this' an dieser Stelle"),
@@ -269,6 +287,27 @@ const REJECTED_FORMS: Record<string, Program> = {
 
 /** Programs Java rejects as well, because a part is missing or in the wrong place. */
 const INCOMPLETE_PROGRAMS: Record<string, Program> = {
+  "an assignment to the length of an array": {
+    statements: "int[] a = {1}; a.length = 5; // !",
+    rejected: "Diese Stelle kann keinen neuen Wert bekommen.",
+  },
+  "++ in front of a call": {
+    statements: "++Math.abs(1); // !",
+    rejected: "Diese Stelle kann keinen neuen Wert bekommen.",
+  },
+  "a value as a statement": { statements: "int x = 1; x + 1; // !", rejected: "Das ist ein Wert, aber keine Anweisung." },
+  "a variable behind case": {
+    statements: "int x = 1;\nswitch (1) {\ncase x: // !\n}",
+    rejected: "Hinter 'case' muss ein fester Wert stehen.",
+  },
+  "return in the short constructor of a record": {
+    declarations: "record P(int x) {\nP { if (x < 0) return; } // !\n}",
+    rejected: "'return' ist in einem Record-Konstruktor ohne Parameterliste nicht erlaubt.",
+  },
+  "this.x = … in the short constructor of a record": {
+    declarations: "record P(int x) {\nP { this.x = 1; } // !\n}",
+    rejected: "Konstante 'x' (final) darf nicht neu zugewiesen werden.",
+  },
   "an unknown label": { statements: "while (true) { break aussen; } // !", rejected: "Die Sprungmarke 'aussen' gibt es hier nicht." },
   "yield outside of a switch": { statements: "yield 5; // !", rejected: "'yield' ist nur in einem 'switch' erlaubt, der einen Wert liefert." },
   "return inside a switch expression": {
@@ -354,6 +393,17 @@ const VARIANTS: Record<string, Program> = {
     statements: "System.out.println(new A().f() + new A().g());",
     prints: "4.5",
   },
+  "a cast in front of a switch and yield in front of ++": {
+    statements:
+      "int x = 1; System.out.println((int) switch (x) { default -> 'a'; }); System.out.println(switch (x) { case 1: yield ++x; default: yield --x; });",
+    prints: "97 2",
+  },
+  "constants of other classes behind case": {
+    declarations: "class A { static final int N = B.M + 1; }\nclass B { static final int M = 2 * 3; static final String S = \"a\" + 1; }",
+    statements:
+      'switch (7) { case A.N: System.out.println(1); } switch ("a1") { case B.S -> System.out.println(2); } switch (args.length) { case true ? 0 : 1 -> System.out.println(3); }',
+    prints: "1 2 3",
+  },
   "toString() declared in an interface": {
     declarations: "interface I { String toString(); }\nclass A implements I { }",
     statements: "I i = new A(); System.out.println(i.toString().startsWith(\"A@\"));",
@@ -398,6 +448,24 @@ describe("every kind of syntax runs like Java or is rejected", () => {
   for (const [name, program] of Object.entries(INCOMPLETE_PROGRAMS)) {
     it(`rejects ${name}`, () => expectOutcome(program));
   }
+
+  const repeat = (count: number, code: (i: number) => string): string => Array.from({ length: count }, (_, i) => code(i)).join("");
+  it.each([
+    ["variables", "", repeat(300, (i) => `int v${i} = ${i};\n`), /^Zeile (?:2[5-9]|30)\d: Die Werkstatt unterstützt so viele Variablen und Werte in einer Methode nicht\.$/],
+    ["static fields", `class A { ${repeat(300, (i) => `static int s${i};`)} }`, "", /^Zeile 3: Die Werkstatt unterstützt so große Programme nicht\.$/],
+    ["statements in a branch", "", `int x = 0;\nif (x == 0) {\n${repeat(12_000, (i) => `x = x + ${i};\n`)}}`, /^Zeile 3: Die Werkstatt unterstützt so große Programme nicht\.$/],
+  ])("rejects too many %s with a line", (_name, declarations, statements, message) => {
+    const res = compileAndRunJavaWithStdlib(sourceOf({ declarations, statements, prints: "" }));
+    expect(res.exitStatus).toBe("compile_error");
+    expect(res.diagnostics.map((d) => `Zeile ${d.lineCol.start.line}: ${d.headline}`)).toEqual([expect.stringMatching(message)]);
+  });
+
+  it("names the line even if the analyzer misses something", () => {
+    const model = analyzeProgram([{ uri: "ws:///Main.java", source: sourceOf({ statements: "int x = 1;\nx = 2;", prints: "" }) }]);
+    const isTranslated = (): unknown => compileToBytecode({ ...model, resolvedSymbols: new Map() });
+    expect(isTranslated).toThrow(UntranslatableProgramError);
+    expect(isTranslated).toThrow("Zeile 5: Die Werkstatt unterstützt diese Stelle nicht.");
+  });
 
   it("points out that assert is not checked", () => {
     const res = compileAndRunJavaWithStdlib(sourceOf({ statements: "assert 1 > 2;", prints: "" }));

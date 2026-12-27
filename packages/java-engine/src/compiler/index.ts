@@ -24,6 +24,7 @@ export {
 export {
   compileToBytecode,
   type CompiledJavaArtifact,
+  UntranslatableProgramError,
   JUNIT_RUNNER_CLASS_NAME,
 } from "./compiler.js";
 
