@@ -46,7 +46,7 @@ describe("oide command line", () => {
 
   it("rejects a misspelt --dry-run instead of doing the real thing", async () => {
     const sync = await cli("sync", "--dir", CURRICULUM, "--api", api, "--token", TOKEN, "--dryrun");
-    expect(sync.exitCode).toBe(2);
+    expect(sync.exitCode).toBe(1);
     expect(sync.stderr).toContain("--dryrun");
     expect(authorization).toHaveLength(0);
 
@@ -54,19 +54,25 @@ describe("oide command line", () => {
     const source = path.join(dir, "legacy.db");
     writeFileSync(source, "");
     const legacy = await cli("import-legacy-db", "--source", source, "--target", target, "--dryrun");
-    expect(legacy.exitCode).toBe(2);
+    expect(legacy.exitCode).toBe(1);
     expect(existsSync(target)).toBe(false);
 
-    expect((await cli("pull", "--course", "a/b", "--out", dir, "--force")).exitCode).toBe(2);
-    expect((await cli("verify", CURRICULUM, "--strikt")).exitCode).toBe(2);
-    expect((await cli("mcp", "--api", api)).exitCode).toBe(2);
+    expect(legacy.stderr).toContain("--dryrun");
+
+    // The exit code alone would not tell a wrong option from any other failure.
+    const verify = await cli("verify", CURRICULUM, "--strikt");
+    expect(verify).toMatchObject({ exitCode: 1, stderr: expect.stringContaining("--strikt") });
+    const mcp = await cli("mcp", "--api", api);
+    expect(mcp).toMatchObject({ exitCode: 1, stderr: expect.stringContaining("--api") });
   });
 
   it("rejects missing values and stray arguments without repeating a key", async () => {
-    expect((await cli("sync", "--api", api, "--token", "--dry-run")).exitCode).toBe(2);
-    expect((await cli("sync", "--dir", "", "--dry-run")).exitCode).toBe(2);
+    const noToken = await cli("sync", "--api", api, "--token", "--dry-run");
+    expect(noToken).toMatchObject({ exitCode: 1, stderr: expect.stringContaining("--token") });
+    const noDir = await cli("sync", "--dir", "", "--dry-run");
+    expect(noDir).toMatchObject({ exitCode: 1, stderr: expect.stringContaining("'--dir' needs a value") });
     const stray = await cli("sync", "--api", api, TOKEN);
-    expect(stray.exitCode).toBe(2);
+    expect(stray.exitCode).toBe(1);
     expect(stray.stderr).not.toContain(TOKEN);
     expect(authorization).toHaveLength(0);
   });
@@ -75,13 +81,12 @@ describe("oide command line", () => {
     const file = path.join(dir, "agent.key");
     writeFileSync(file, `${TOKEN}\n`);
     await cli("sync", "--dir", CURRICULUM, "--api", api, "--token-file", file);
-    await cli("pull", "--course", "a/b", "--out", dir, "--api", api, "--token-file", file);
-    expect(authorization).toEqual([`Bearer ${TOKEN}`, `Bearer ${TOKEN}`]);
+    expect(authorization).toEqual([`Bearer ${TOKEN}`]);
 
     const twice = await cli("sync", "--api", api, "--token-file", file, "--token", TOKEN);
-    expect(twice.exitCode).toBe(2);
+    expect(twice.exitCode).toBe(1);
     const missing = await cli("sync", "--api", api, "--token-file", path.join(dir, "fehlt"));
-    expect(missing.exitCode).toBe(2);
+    expect(missing.exitCode).toBe(1);
     expect(missing.stderr).toContain("ENOENT");
   });
 

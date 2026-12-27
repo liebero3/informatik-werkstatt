@@ -19,7 +19,7 @@ Informatik-Werkstatt unifies seven interactive computer science workbenches, a s
 | `@oide/sql-engine` | `node:sqlite` sandboxed SQL execution & Authorizer lockdown, query stepper, ER-diagram generator, equivalence grader, and live NRW Q2 `DatabaseConnector` ↔ SQLite bridge. |
 | `@oide/edu-modules` | All 7 interactive instructional workbenches plus Touch Pixel/Sprite Editor (`oide.sprite.v1`) and GridWorld Level Editor (`oide.gridworld.v1`). |
 | `@oide/ui` | Preact 11 + `@preact/signals` + CodeMirror 6 workbench shell, accessible UI primitives, SpeedGrader, Beamer showcase, Quiet Live-Help Queue, and didactic widgets. |
-| `@oide/cli` | `oide` CLI: `oide verify` (offline Course-as-Code validator), `oide mcp` (Model Context Protocol stdio server), `oide ai-batch` (draft hints on all submissions of an assignment with a language model), and `oide import-legacy-db` (read-only legacy database importer). |
+| `@oide/cli` | `oide` CLI: `oide verify` (offline Course-as-Code validator), `oide sync` (fills a course from a directory of task files), `oide mcp` (Model Context Protocol stdio server), `oide ai-batch` (draft hints on all submissions of an assignment with a language model), and `oide import-legacy-db` (read-only legacy database importer). |
 
 ### Applications (`apps/*`)
 
@@ -94,7 +94,54 @@ node packages/cli/dist/bin.js mcp
 node packages/cli/dist/bin.js --help
 ```
 
-Unknown options and missing values end with exit code 2 before anything happens. `oide sync` and `oide pull` read the agent key from `--token-file <file>` or `OIDE_AGENT_TOKEN`, so that it does not have to be typed on the command line.
+Unknown options and missing values end with exit code 1 before anything happens.
+
+#### Filling a course from files (`oide sync`)
+
+```bash
+export OIDE_API_URL=https://werkstatt.example
+export OIDE_AGENT_TOKEN=...            # agent key with the scope templates:sync, or use --token-file <file>
+
+# Show what would change; nothing is written
+node packages/cli/dist/bin.js sync --dir ./curriculum --dry-run
+
+# Create or update the course; running it again without changes has no effect
+node packages/cli/dist/bin.js sync --dir ./curriculum
+
+# Fill an existing course instead, e.g. one created by an LTI launch
+node packages/cli/dist/bin.js sync --dir ./curriculum --course <course-slug>
+
+# Leave out one task, e.g. because it belongs to an exam; repeat --skip for more
+node packages/cli/dist/bin.js sync --dir ./curriculum --skip q1-java/b2-queue-drucker
+```
+
+Create the key with `POST /api/v2/cockpit/agent-keys`:
+
+```json
+{ "name": "Course sync", "profile": "gitops-ci", "scopes": ["templates:sync"], "expiresInDays": 30 }
+```
+
+Teachers who only hold the course role (LTI launch) also name their courses. Such a key cannot create new courses:
+
+```json
+{
+  "name": "Course sync",
+  "profile": "gitops-ci",
+  "scopes": ["templates:sync"],
+  "expiresInDays": 30,
+  "allowedCourses": ["<course-slug>"]
+}
+```
+
+- **All or nothing:** if one task cannot be taken over, for example because a hidden test cannot be evaluated, nothing is written and every problem is listed.
+- **Learners at work:** protected files and hidden tests are updated everywhere, files learners edit are never touched. Submissions and exams stay as they are.
+- **Changes made in the cockpit** since the last sync are never replaced silently. The sync stops and names them; `--overwrite` replaces them.
+- **Hints** come from `hints` in `oide.yaml`. Removing them there removes them in the course; hints written in the cockpit stay if the file never had any. Failed checks already counted for a learner are kept.
+- **Assignments missing in the directory** stay in the course and are reported. `--archive-missing` archives those that came from an earlier sync.
+- **Stays on your computer:** sample solutions, misconception checks, B variants and files `oide.yaml` does not mention. Not transferred yet: `runtime`, `exam` and `docks` settings, `databases`, block titles and goals, test weights and timeouts.
+- **Exam tasks** are created as drafts that learners cannot see. To release one, choose "Archivieren" and then "Wieder sichtbar machen" in the cockpit.
+- **Tasks that belong to an exam** in the exam panel cannot be synced until that exam is archived, and the sync stops as a whole. `--skip <task-slug>` leaves them out: they stay exactly as they are, and everything else is synced.
+- **Limits:** 8 MiB per sync, 1 MiB and UTF-8 text per file, 30 files per task.
 
 #### Draft hints on all submissions (`oide ai-batch`)
 
@@ -132,7 +179,11 @@ Create the agent key with `POST /api/v2/cockpit/agent-keys`:
 - **Pauses:** if the server answers 503 with `available_at` or `Retry-After`, the run waits, at most `--max-wait` hours (default 12). Failures without such a time are repeated for ten minutes.
 - **Answers** that are cut off (`finish_reason: length`) are requested once more with twice the length, malformed ones once more with the reason. Submissions that still fail are reported and are due again at the end of the next run. If a model has never given a usable answer and the first three questions fail, the run stops; if it has, ten new failures in a row stop it. Models that reason at length may need a higher `--max-tokens`.
 - **Progress file:** one per assignment and key in `~/.local/state/oide/ai-batch`, readable only by you. It has submission IDs, revisions and short names of mistakes, but neither code nor hints. `--state <file>` puts it elsewhere.
-- **Exit codes:** 0 done, 1 something is missing, 2 wrong command line, 130 interrupted.
+- **Exit codes:** 0 done, 1 something is missing or the command line is wrong, 130 interrupted.
+
+### Connecting Moodle (LTI)
+
+LTI platforms are managed on the server with `node apps/backend/dist/lti-admin.js` (also available in the production image). Step-by-step guide in German: [`docs/moodle-lti.md`](./docs/moodle-lti.md).
 
 ---
 

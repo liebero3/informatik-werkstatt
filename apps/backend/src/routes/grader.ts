@@ -16,6 +16,11 @@ import {
   withoutProtectedPaths,
   type WorkspaceSyncState,
 } from "../courses/assignment-files.js";
+import {
+  countFailedCheck,
+  isFailedCheck,
+  readWorkspaceHelp,
+} from "../courses/assignment-hints.js";
 import { getAssignment } from "../courses/assignment-store.js";
 import type { DatabaseManager } from "../db/database-manager.js";
 import {
@@ -730,7 +735,11 @@ export function registerGraderRoutes(
         }
       }
 
-      return reply.code(200).send(result);
+      if (isFailedCheck(result)) {
+        dbManager.writeTx((db) => countFailedCheck(db, wsId, principal), "grade:failed-check");
+      }
+      const help = dbManager.read((db) => readWorkspaceHelp(db, wsId, principal));
+      return reply.code(200).send({ ...result, ...help });
     },
   );
 

@@ -32,7 +32,7 @@ import {
   nextHintVersion,
   type AssignmentAccessRow,
 } from "./agent.js";
-import { canManageCourse } from "./courses.js";
+import { canManageCourse } from "../courses/assignment-access.js";
 
 const CONTEXT_LINES = 2;
 const MAX_CODE_LINES = 16;
