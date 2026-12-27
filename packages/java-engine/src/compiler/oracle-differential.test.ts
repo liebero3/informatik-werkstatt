@@ -3778,6 +3778,18 @@ const PROGRAM_CASES: readonly DifferentialCase[] = readdirSync(PROGRAM_DIR)
 
 /** Statements with functions that neither Java nor the workshop accept. */
 const FUNCTION_COMPILE_ERRORS: readonly string[] = [
+  'Source<? extends Object> s = () -> "x"; Number n = s.get();',
+  'Source<? super Object> s = () -> "x"; Number n = s.get();',
+  "Source<? super Number> s = () -> 1; Source<? super Object> t = null;",
+  'Pair<Number, ? extends Object> p = n -> "x"; Number n = p.other(1);',
+  'Pair<Number, ? super Object> p = n -> "x"; Number n = p.other(1);',
+  "Pair<? extends Number, ? extends Integer> p = null;",
+  'fixed((Integer a) -> "x");',
+  'fixed((Integer a, String b) -> "x");',
+  "open((String a) -> a.length());",
+  "BiFunction<int[], Integer, Integer> f = (int... a, Integer b) -> 1;",
+  "BiConsumer<Statics, String> f = new Statics()::many;",
+  "Function<Integer, Integer> f = new Statics()::one;",
   "IntUnaryOperator f = (long a) -> 1;",
   "IntUnaryOperator f = (a, b) -> a;",
   "IntUnaryOperator f = a -> { };",
@@ -3920,6 +3932,11 @@ const ALL_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
           abstract class Abs { abstract int f(int a); }
           class P { P(int x) { } int x() { return 1; } static int st(P p) { return 1; } }
           interface TextUser { void use(String s); }
+          interface Source<T extends Number> { T get(); }
+          interface Texts<A, B> { String go(A a, B b); }
+          interface FromInteger { String go(Integer a); }
+          interface FromBoth { Object go(Integer a, String b); }
+          class Statics { static int one(int a) { return a; } static void many(int a, String b) { } void many(int... a) { } }
           interface Pair<A, B extends A> { B other(A a); }
           class Ranked<T extends Comparable<T>> { T best; }
           class Holder<T> { T value; void copy(Holder<T> other) { value = other.value; } }
@@ -3933,6 +3950,12 @@ const ALL_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
             static void unclear(TextUser c) { }
             static void both(Consumer<String> c) { }
             static void both(Runnable r) { }
+            static void fixed(Function<String, ?> f) { }
+            static void fixed(FromInteger f) { }
+            static void fixed(Texts<String, ?> f) { }
+            static void fixed(FromBoth f) { }
+            static void open(Function<?, ?> f) { }
+            static void open(Consumer<?> c) { }
             static <T> void change(ArrayList<T> l, UnaryOperator<T> f) { }
             static <T> void mix(ArrayList<T> a, ArrayList<T> b) { }
             public static void main(String[] args) { ${statements} }

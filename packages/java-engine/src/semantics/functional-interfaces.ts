@@ -116,18 +116,25 @@ export class FunctionalInterfaces {
   }
 
   /**
-   * The type arguments without `?` (JLS §9.9). `null` if a `?` could be anything that its bound
-   * makes of another type: `Pair<Animal, ?>` with `interface Pair<A, B extends A>`.
+   * The type arguments without `?` (JLS §9.9): `Number` for `? extends Object` if the interface says
+   * `T extends Number`. `null` if there are none that keep to the bounds, as for `Pair<Animal, ?>`
+   * with `interface Pair<A, B extends A>`.
    */
   private usableArguments(cls: ClassSymbol, given: readonly JavaType[]): readonly JavaType[] | null {
     const keys = new Set(cls.typeParams.map((tp) => tp.key));
-    const args: JavaType[] = [];
-    for (const [i, { bound }] of cls.typeParams.entries()) {
+    const args = cls.typeParams.map(({ bound }, i): JavaType => {
       const arg = given[i] ?? TYPE_OBJECT;
-      if (arg.kind === "wildcard" && arg.bound === null && mentionsTypeParam(bound, keys)) return null;
-      args.push(arg.kind === "wildcard" ? (arg.bound ?? bound) : arg);
-    }
-    return args;
+      if (arg.kind !== "wildcard") return arg;
+      const own = arg.bound ?? TYPE_OBJECT;
+      const isLess = !arg.isLower && !mentionsTypeParam(bound, keys) && isAssignableStrict(own, bound, this.relations);
+      return isLess ? bound : own;
+    });
+    return this.keepsBounds(cls, args) ? args : null;
+  }
+
+  private keepsBounds(cls: ClassSymbol, args: readonly JavaType[]): boolean {
+    const known = new Map(cls.typeParams.map((tp, i) => [tp.key, args[i]!]));
+    return cls.typeParams.every((tp, i) => isAssignableStrict(substituteTypeParams(tp.bound, known), args[i]!, this.relations));
   }
 
   /**
@@ -145,9 +152,6 @@ export class FunctionalInterfaces {
     const found = new Map<string, JavaType>();
     const keys = new Set(cls.typeParams.map((tp) => tp.key));
     if (!declared.every((param, i) => matchParameter(param, written[i]!, keys, found))) return null;
-    const args = this.usableArguments(cls, cls.typeParams.map((tp, i) => found.get(tp.key) ?? type.typeArgs![i]!));
-    if (args === null) return null;
-    const known = new Map(cls.typeParams.map((tp, i) => [tp.key, args[i]!]));
-    return cls.typeParams.every((tp, i) => isAssignableStrict(substituteTypeParams(tp.bound, known), args[i]!, this.relations)) ? args : null;
+    return this.usableArguments(cls, cls.typeParams.map((tp, i) => found.get(tp.key) ?? type.typeArgs![i]!));
   }
 }

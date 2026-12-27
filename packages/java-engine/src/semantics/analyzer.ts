@@ -1489,6 +1489,14 @@ function qualifiedSelfKeyword(node: SyntaxNode): SyntaxToken | null {
   return findDirectToken(node, TokenKind.ThisKeyword) ?? findDirectToken(node, TokenKind.SuperKeyword);
 }
 
+/** Whether a parameter of type `param` takes `wanted` and nothing else is known about it; `? super Integer` does for `Integer`. */
+function takesExactly(param: JavaType, wanted: JavaType): boolean {
+  const lower = captureOf(param)?.lower ?? null;
+  if (lower !== null) return sameType(lower, wanted);
+  if (param.kind === "array" && wanted.kind === "array") return takesExactly(param.element, wanted.element);
+  return sameType(param, wanted);
+}
+
 class SemanticAnalyzer {
   private readonly files: ParsedFileUnit[] = [];
   private readonly lineIndices = new Map<FileUri, LineIndex>();
@@ -2909,15 +2917,25 @@ class SemanticAnalyzer {
       if (param === undefined || type.kind === "error") continue;
       const known = this.captured({ kind: "class", name: owner, typeArgs: params.map((p, i) => args[i] ?? p.bound) }) as ClassType;
       const bound = substituteTypeParams(param.bound, new Map(params.map((p, i) => [p.key, known.typeArgs![i]!])));
-      const value = type.kind === "wildcard" ? (type.isLower ? null : type.bound) : type;
+      const value = type.kind === "wildcard" ? type.bound : type;
       if (value === null) continue;
       const fits =
-        type.kind === "wildcard"
-          ? this.canCast(bound, value)
-          : isAssignableStrict(bound, value, this.hierarchy);
-      if (fits) continue;
+        type.kind === "wildcard" && !type.isLower ? this.canMeet(bound, value) : isAssignableStrict(bound, value, this.hierarchy);
+      // `? super Integer` for `T extends Comparable<T>`: what `T` is stays open, so only the class counts.
+      const isOwnBound = type.kind === "wildcard" && type.isLower && mentionsTypeParam(param.bound, new Set([param.key]));
+      if (fits || (isOwnBound && isAssignableStrict(erasedType(bound), value, this.hierarchy) && this.canCast(bound, value))) continue;
       this.diagnostics.push(diagTypeMismatch(uri, node.span, lineIndex, describeType(bound), describeType(value), node.id));
     }
+  }
+
+  /** Whether `? extends value` may stand where the bound asks for `bound` (JLS §4.5). */
+  private canMeet(bound: JavaType, value: JavaType): boolean {
+    const open = captureOf(bound);
+    if (open === undefined) return this.canCast(bound, value);
+    if (open.lower !== null && this.canCast(open.lower, value)) return true;
+    const isLess = isAssignableStrict(open.upper, value, this.hierarchy) && !sameType(open.upper, value);
+    // Whatever the captured type is, one of its subclasses may implement the interface.
+    return this.canCast(open.upper, value) && (!isLess || (value.kind === "class" && this.hierarchy.isInterface(value.name)));
   }
 
   /** The wrapper class of Java with this name, unless the learner has a class of the same name. */
@@ -5984,6 +6002,10 @@ class SemanticAnalyzer {
     }
     const varArray = params.find((p) => p.isVar && dimensionsOf(p.node) > 0);
     if (varArray !== undefined) this.reportFunction(varArray.node, { kind: "varArray" }, true);
+    const misplaced = params.slice(0, -1).find((p) => findDirectToken(p.node, TokenKind.Ellipsis) !== null);
+    if (misplaced !== undefined) {
+      this.diagnostics.push(diagMisplacedVarargs(this.currentUri, misplaced.node.span, this.currentLineIndex, misplaced.node.id));
+    }
     const written = isTyped
       ? params.map((p) => {
           let type = this.resolveTypeNode(p.typeNode!, this.currentUri, this.currentLineIndex, true);
@@ -6142,14 +6164,13 @@ class SemanticAnalyzer {
     const choices = choicesOf(arg);
     if (choices !== undefined) return choices.every((choice) => this.isMoreSpecificFor(choice, param, other));
     if (arg.kind !== "function" || arg.paramTypes === null) return false;
-    const named = arg.isLambda ? arg.paramTypes : null;
-    const [own, wanted] = [this.functional.signatureOf(param, named), this.functional.signatureOf(other, named)];
+    const [own, wanted] = [this.functional.signatureOf(this.captured(param)), this.functional.signatureOf(other)];
     if (own === null || wanted === null || this.isSubtype(wanted.type.name, own.type.name)) return false;
-    if (own.params.length !== wanted.params.length || !own.params.every((p, i) => sameType(p, wanted.params[i]!))) return false;
+    if (own.params.length !== wanted.params.length || !own.params.every((p, i) => takesExactly(p, wanted.params[i]!))) return false;
     if (isVoidType(wanted.returnType)) return true;
     if (isVoidType(own.returnType)) return false;
     if (isAssignableStrict(wanted.returnType, own.returnType, this.hierarchy)) return true;
-    const results = arg.resultsFor(own.params);
+    const results = arg.resultsFor(wanted.params);
     const isValue = own.returnType.kind === "primitive";
     if (isValue !== (wanted.returnType.kind === "primitive")) {
       return results.every((r) => (settledType(r).kind === "primitive") === isValue);
@@ -6239,7 +6260,7 @@ class SemanticAnalyzer {
     const fromTable = (table: Readonly<Record<string, readonly BuiltinMethodSpec[]>> | undefined, isStatic: boolean): ReferencedMethod[] =>
       (findBuiltinSpecs(table ?? {}, name) ?? []).map(({ params }) => ({ params, isStatic, isVarargs: false, isGeneric: false }));
     const isBuiltin = !this.classes.has(typeName);
-    return [
+    const methods = [
       ...own,
       ...(isBuiltin && isStringType(seen) ? fromTable(STRING_METHODS, false) : []),
       ...(isBuiltin ? fromTable(WRAPPER_OBJECT_METHODS[typeName], false) : []),
@@ -6247,8 +6268,12 @@ class SemanticAnalyzer {
       ...(isBuiltin && isValueMethod(`${typeName}.${name}`)
         ? [{ params: [TYPE_OBJECT], isStatic: true, isVarargs: false, isGeneric: false }]
         : []),
-      ...(own.length === 0 ? fromTable(OBJECT_METHODS, false) : []),
     ];
+    // A `static String toString(int n)` does not replace the `toString()` every object has.
+    const inherited = fromTable(OBJECT_METHODS, false).filter(
+      ({ params }) => !methods.some((m) => !m.isStatic && m.params.length === params.length && m.params.every((p, i) => typesEqual(p, params[i]!))),
+    );
+    return [...methods, ...inherited];
   }
 
   private checkMethodRef(node: SyntaxNode, scope: LexicalScope): JavaType {
@@ -6264,21 +6289,28 @@ class SemanticAnalyzer {
     const methods = this.referencedMethods(qualifier, name);
     const isObject = className === null;
     const inJava = owner.kind === "class" && !this.ownClassNames.has(owner.name) ? javaVariants(displayThrowableName(owner.name), name) : [];
+    const isEnumValueOf = name === "valueOf" && owner.kind === "class" && this.classes.get(owner.name)?.isEnum === true;
     const variants = [
-      ...inJava,
+      ...inJava.map((m) => ({ ...m, isStatic: m.isStatic || name === "new" })),
+      // Every enum also inherits `Enum.valueOf(Class, String)`.
+      ...(isEnumValueOf ? [{ isStatic: true, isVarargs: false, count: 2 }] : []),
       ...methods.map(({ params, isStatic, isVarargs }) => ({ isStatic, isVarargs, count: params.length - (isVarargs ? 1 : 0) })),
     ];
     /** How many parameters the method of the interface may have (JLS §15.12.2.1). */
-    const canTake = (count: number): boolean =>
-      variants.length === 0 ||
-      variants.some((m) => {
-        const own = isObject || m.isStatic || name === "new" ? count : count - 1;
-        return m.isVarargs ? own >= m.count : own === m.count;
-      });
+    const canTake = (count: number): boolean => {
+      if (variants.length === 0) return true;
+      const found = (given: number, isStatic: boolean): boolean => {
+        // Java lets `...` stand for any number of values only if no method has exactly `given` parameters.
+        const exact = variants.filter((m) => m.count + (m.isVarargs ? 1 : 0) === given);
+        const all = exact.length > 0 ? exact : variants.filter((m) => m.isVarargs && m.count <= given);
+        return all.some((m) => m.isStatic === isStatic);
+      };
+      return isObject ? found(count, false) : found(count, true) || found(count - 1, false);
+    };
     const [only, ...others] = methods;
     const isExact =
       only !== undefined && others.length === 0 && !only.isVarargs && !only.isGeneric &&
-      !(qualifier.isRaw && name === "new") && inJava.length === 0;
+      !(qualifier.isRaw && name === "new") && inJava.length === 0 && !isEnumValueOf;
     // `Map.Entry::getValue` leaves open what the entries contain; the place has to say so.
     const paramTypes =
       !isExact || (qualifier.isRaw && !only.isStatic) ? null : [...(isObject || only.isStatic ? [] : [owner]), ...only.params];

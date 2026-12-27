@@ -108,6 +108,7 @@ describe("lambda expressions that do not match the method of the interface", () 
     ["IntBinaryOperator f = (var a, b) -> a;", /^2: Entweder haben alle Parameter eines Lambda-Ausdrucks einen Typ oder keiner\. .*'var'/],
     ["Function<int[], Integer> f = (var a[]) -> 1;", /^2: 'var' kann nicht zusammen mit '\[\]' oder '\.\.\.' stehen\./],
     ["Consumer<?> c = (int x) -> { };", /^2: Typfehler: 'int' passt nicht zu erwartetem Typ 'Object'\./],
+    ["BiFunction<int[], Integer, Integer> f = (int... a, Integer b) -> 1;", /^2: Ein Parameter mit '\.\.\.' muss der letzte sein\./],
     ["l.forEach((int x) -> { });", /^2: Typfehler: 'int' passt nicht zu erwartetem Typ 'String'\./],
   ])("%s", (statement, message) => {
     const errors = inMain(LIST + statement);
