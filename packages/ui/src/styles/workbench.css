@@ -691,8 +691,19 @@
     display: none;
   }
 
+  /* Room for .oide-symbol-bar, also when the browser scrolls the active line into view. */
+  .oide-shell[data-keyboard-open="true"] {
+    --oide-symbolbar-room: calc(52px + var(--oide-kb-overlap, 0px));
+  }
+
   .oide-shell[data-keyboard-open="true"] .oide-cm6-host .cm-scroller {
-    padding-bottom: 52px;
+    padding-bottom: var(--oide-symbolbar-room);
+    scroll-padding-bottom: var(--oide-symbolbar-room);
+  }
+
+  /* On landscape phones the whole pane scrolls, not only the editor. */
+  .oide-shell[data-keyboard-open="true"] .oide-workspace-pane {
+    scroll-padding-bottom: var(--oide-symbolbar-room);
   }
 
   @media (max-width: 839px) {
@@ -2558,7 +2569,7 @@
     font-weight: 700;
   }
 
-  /* Touch-Safe Web File Bar & Blocks Palette Buttons (#129) */
+  /* Touch-Safe Web File Bar (#129) */
   .oide-web-file-bar {
     display: flex;
     align-items: center;
@@ -2581,36 +2592,6 @@
 
   .oide-web-file-picker {
     max-width: 180px;
-  }
-
-  .oide-blocks-palette-btn {
-    min-height: var(--oide-touch-min, 44px);
-    padding: 6px 12px;
-    border-radius: 8px;
-    border: 1px solid var(--oide-border);
-    background: var(--oide-surface-raised);
-    color: var(--oide-fg);
-    font-weight: 500;
-    font-size: 12.5px;
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .oide-blocks-palette-btn:hover:not(:disabled) {
-    border-color: var(--oide-border-strong);
-    background: var(--oide-surface);
-  }
-
-  .oide-blocks-palette-btn:focus-visible {
-    outline: 2px solid var(--oide-accent);
-    outline-offset: 2px;
-  }
-
-  .oide-blocks-palette-btn:disabled {
-    opacity: 0.48;
-    cursor: not-allowed;
   }
 
   .oide-adaptive-tab-more-label {
@@ -2668,7 +2649,6 @@
     .oide-segmented .oide-tab,
     .oide-adaptive-tabs .oide-tab,
     .oide-adaptive-tab-more,
-    .oide-blocks-palette-btn,
     .oide-select,
     .oide-menu-item,
     .oide-mobile-nav-btn,

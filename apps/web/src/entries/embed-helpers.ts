@@ -52,6 +52,53 @@ export const EMBED_UNSUPPORTED_RUN_MESSAGE_DE =
 export const EMBED_UNSUPPORTED_TESTS_MESSAGE_DE =
   "Automatische Tests sind in der Einbettung nicht verfügbar — bitte in der Werkbank öffnen.";
 
+/** Modules whose files are diagrams or blocks; the embed can only show their raw JSON. */
+const VISUAL_MODULE_LABELS_DE: Readonly<Partial<Record<ModuleKind, string>>> = {
+  blocks: "Blockprogramme",
+  struktogramm: "Struktogramme",
+  automata: "Automaten",
+};
+
+/**
+ * Resolves the `?template=...` slug requested by the host page. The embed has no public
+ * template source, so the slug only serves to name what could not be loaded.
+ */
+export function resolveEmbedTemplate(search: string): string | null {
+  const slug = new URLSearchParams(search).get("template")?.trim() ?? "";
+  return slug.length > 0 ? slug.slice(0, 120) : null;
+}
+
+/**
+ * Explains why the embed cannot show the requested content, or `null` if it can.
+ * Kept short for low embeds; the workbench link always stands next to it.
+ */
+export function embedNoticeDe(
+  template: string | null,
+  viewMode: EmbedViewMode,
+  moduleKind: ModuleKind,
+  hasHostFiles: boolean,
+): string | null {
+  if (template !== null) {
+    return `Die Vorlage „${template}“ ist in der Einbettung nicht verfügbar.`;
+  }
+  if (viewMode === "stage") {
+    return hasHostFiles ? "Die eingebettete Bühne kann eigenen Code nicht ausführen." : null;
+  }
+  const visualLabel = viewMode === "code" ? VISUAL_MODULE_LABELS_DE[moduleKind] : undefined;
+  return visualLabel !== undefined
+    ? `${visualLabel} lassen sich in der Einbettung nicht grafisch anzeigen.`
+    : null;
+}
+
+/**
+ * Link into the workbench. The backend redirects it to the IDE origin, which the
+ * cookieless embed origin does not know. Templates belong to courses, so they lead
+ * to the start page instead of an empty workshop.
+ */
+export function embedWorkbenchHref(template: string | null, moduleKind: ModuleKind): string {
+  return template !== null ? "/e/werkbank" : `/e/werkbank/${moduleKind}`;
+}
+
 function parseValidModuleKind(raw: string | null | undefined): ModuleKind | null {
   const normalized = (raw ?? "").trim().toLowerCase();
   return VALID_MODULE_KINDS.has(normalized) ? (normalized as ModuleKind) : null;
@@ -235,6 +282,16 @@ export function decodeEmbedHashState(hash: string): DecodedEmbedHashState | null
   }
 }
 
+function parseEmbedStageDemoParam(raw: string | null | undefined): EmbedStageDemoParam | null {
+  const normalized = (raw ?? "").trim().toLowerCase();
+  return EMBED_STAGE_DEMO_PARAMS.find((param) => param === normalized) ?? null;
+}
+
+/** Whether `?demo=...` names a built-in demo, as opposed to being missing, blank or unknown. */
+export function isEmbedStageDemoParam(raw: string | null | undefined): boolean {
+  return parseEmbedStageDemoParam(raw) !== null;
+}
+
 /**
  * Validates the `/e/stage?demo=...` query parameter against the strict allowlist
  * (`turtle`, `grid`, `sprite`, `plot`) and maps it to a `<StageViewport>` demo ID.
@@ -243,19 +300,14 @@ export function decodeEmbedHashState(hash: string): DecodedEmbedHashState | null
 export function resolveEmbedStageDemo(
   rawDemo: string | null | undefined,
 ): EmbedStageDemoId {
-  const normalized = (rawDemo ?? "").trim().toLowerCase();
-  if (
-    normalized === "turtle" ||
-    normalized === "grid" ||
-    normalized === "sprite" ||
-    normalized === "plot"
-  ) {
-    return EMBED_STAGE_DEMO_MAP[normalized];
-  }
-  return "koch";
+  const demo = parseEmbedStageDemoParam(rawDemo);
+  return demo !== null ? EMBED_STAGE_DEMO_MAP[demo] : "koch";
 }
 
 export const COMPACT_EMBED_MAX_HEIGHT_PX = 460;
+
+/** Up to this height the frame bar drops its file label so that content stays visible on phones. */
+export const LOW_EMBED_MAX_HEIGHT_PX = 240;
 
 /**
  * Returns `true` when an embedded iframe has tight vertical space (e.g. `360 x 320`

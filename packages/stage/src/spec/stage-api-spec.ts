@@ -222,6 +222,14 @@ export const STAGE_API_SPEC_V1: StageApiSpecV1 = {
           docDe: "Schließt und füllt die seit beginFill gezeichnete Fläche.",
         },
         {
+          name: "fill",
+          pythonName: "fill",
+          blocklyId: "turtle_fill_block",
+          params: [{ name: "color", type: "color", optional: true, docDe: "Füllfarbe; danach gilt wieder die vorherige Stiftfarbe" }],
+          returns: "void",
+          docDe: "Nur in Python: „with t.fill(farbe):“ füllt die im eingerückten Block gezeichnete Fläche.",
+        },
+        {
           name: "dot",
           pythonName: "dot",
           blocklyId: "turtle_dot",

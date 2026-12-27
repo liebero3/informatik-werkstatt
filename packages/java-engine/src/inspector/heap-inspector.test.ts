@@ -27,6 +27,54 @@ function stepBackIntoMain(
 }
 
 describe("@oide/java-engine/inspector — Live-Heap & Zeiger-Unfall-Kamera", () => {
+  it("shows char and boolean contents in summaries as they are written in Java", () => {
+    const source = `
+class Node {
+  char content; Node next;
+  Node(char c) { content = c; }
+}
+class Queue { Node head; Node tail; }
+class Stack { Node top; }
+class Reihe { Node first; Node last; Node current; }
+class BNode { boolean content; Object left; Object right; }
+class BinaryTree { BNode node; }
+class Feld { boolean value; }
+class Notiz { char zeichen; }
+
+public class Main {
+  public static void main(String[] args) {
+    Queue q = new Queue();
+    q.head = new Node('A');
+    q.head.next = new Node('\\n');
+    Stack s = new Stack();
+    s.top = q.head;
+    Reihe r = new Reihe();
+    r.first = q.head;
+    r.current = q.head;
+    BinaryTree b = new BinaryTree();
+    b.node = new BNode();
+    b.node.content = true;
+    Feld f = new Feld();
+    f.value = true;
+    Notiz n = new Notiz();
+    n.zeichen = 'z';
+    Object[] a = { f, n };
+  }
+}`;
+    const res = compileAndRunJavaWithStdlib(source, { debug: true });
+    expect(res.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    const snap = stepBackIntoMain(res.vm!, res.artifact!, res.readString);
+    const summary = (className: string): string | undefined =>
+      snap.objects.find((o) => o.className === className && o.adtSummary !== "[]")?.adtSummary;
+    expect(["Queue", "Stack", "Reihe", "BinaryTree", "Object[]"].map(summary)).toEqual([
+      "vorn ['A', '\\n'] hinten",
+      "oben ['A', '\\n']",
+      "[>'A'<, '\\n']",
+      "Wurzel: true (1 Knoten)",
+      "[Feld(true), Notiz('z')]",
+    ]);
+  });
+
   it("recognizes NRW Queue<String>, List<String> (with current), and BinarySearchTree summaries", () => {
     const source = `
 class Item implements ComparableContent<Item> {

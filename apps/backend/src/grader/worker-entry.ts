@@ -20,7 +20,7 @@ import {
   parseAutomatonDocument,
   type AutomatonDocument,
 } from "@oide/edu-modules/automata";
-import { runBlocksProgram } from "@oide/edu-modules/blocks";
+import { runBlocksProgram } from "@oide/edu-modules/blocks/core";
 import { runPython } from "@oide/edu-modules/python";
 import {
   extractDeclaredTypeNames,
@@ -420,6 +420,7 @@ function gradeJava(request: JavaGradeRequest, startedAt: number): UnifiedGradeRe
 function gradePython(request: PythonGradeRequest, startedAt: number): UnifiedGradeResponse {
   const run = runPython(request.source, {
     trace: false,
+    ...(request.files !== undefined ? { files: request.files } : {}),
     ...(request.maxSteps !== undefined ? { maxSteps: request.maxSteps } : {}),
   });
 

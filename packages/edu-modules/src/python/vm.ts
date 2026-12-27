@@ -1,10 +1,12 @@
-import type { CommandBatchPacket } from "@oide/contracts/stage-protocol";
+import { StageMode, type CommandBatchPacket } from "@oide/contracts/stage-protocol";
 import {
+  CommandBatchEncoder,
   GridWorldEngine,
   OKABE_ITO_PALETTE,
   PixelCanvasEngine,
   PlotEngine,
   TurtleEngine,
+  parseGridWorldV1,
   type GridRobot,
   type GridTileName,
   type GridWorldDocument,
@@ -65,6 +67,11 @@ export interface PythonRunOptions {
   readonly interactiveInput?: boolean;
   /** Optional synchronous callback invoked when stdin is exhausted; return `null` for EOF. */
   readonly onReadLine?: (prompt: string) => string | null;
+  /**
+   * Project files by path that the program may open, e.g. `GridWorld.load("level.grid.json")`.
+   * This map is the only source; the VM never touches a real file system.
+   */
+  readonly files?: Readonly<Record<string, string>>;
 }
 
 export interface PythonRunResult {
@@ -85,6 +92,8 @@ export interface PythonRunResult {
 interface PyEnv {
   readonly values: Map<string, PyValue>;
   readonly parent: PyEnv | null;
+  /** Names this function or class declared `global`: reads and writes go to the module level. */
+  readonly globalNames?: ReadonlySet<string>;
 }
 
 type PyBuiltinHandler = (
@@ -101,6 +110,7 @@ interface PyFunctionVal {
   readonly defaults: readonly (PyValue | undefined)[];
   readonly body: readonly PyStmt[] | PyExpr;
   readonly closure: PyEnv;
+  readonly globalNames?: ReadonlySet<string>;
   readonly isLambda: boolean;
 }
 
@@ -142,7 +152,13 @@ type PyValue =
   | PyClassVal
   | PyInstanceVal
   | { readonly kind: "module"; readonly name: string; readonly members: Map<string, PyValue> }
-  | { readonly kind: "builtin"; readonly name: string; readonly call: PyBuiltinHandler }
+  | {
+      readonly kind: "builtin";
+      readonly name: string;
+      readonly call: PyBuiltinHandler;
+      /** Attributes on a native class, e.g. `GridWorld.load`. */
+      readonly attrs?: ReadonlyMap<string, PyValue>;
+    }
   | PyNativeVal;
 
 const PY_NONE: PyValue = { kind: "none" };
@@ -152,6 +168,9 @@ const PY_FALSE: PyValue = { kind: "bool", value: false };
 function pyBool(v: boolean): PyValue {
   return v ? PY_TRUE : PY_FALSE;
 }
+
+/** Type name of what `t.fill(...)` returns; it only takes effect in a `with` statement. */
+const TURTLE_FILL_CONTEXT = "TurtleFillContext";
 
 function pyInt(n: number): PyValue {
   return { kind: "int", value: Math.trunc(n) };
@@ -165,7 +184,27 @@ function pyNum(n: number, forceFloat = false): PyValue {
   if (forceFloat || !Number.isInteger(n)) {
     return { kind: "float", value: n };
   }
-  return { kind: "int", value: n };
+  return { kind: "int", value: n + 0 }; // + 0: an int has no negative zero
+}
+
+/**
+ * Python's `//` and `%`: the quotient is rounded down, so the remainder has the sign of the divisor
+ * (-7 // 2 == -4, -7 % 2 == 1). The quotient is derived from the exact remainder, because `a / b` is
+ * already rounded: 1 / 0.1 gives 10, although 0.1 as a float fits only 9 times into 1.
+ */
+function floorDivMod(a: number, b: number): { readonly quotient: number; readonly remainder: number } {
+  const rest = a % b;
+  // Without its remainder, `a` is a multiple of `b`, so only a rounding error can follow the point.
+  // Exactly .5 occurs with very large numbers; Python rounds it down.
+  const divided = (a - rest) / b;
+  const below = Math.floor(divided);
+  const quotient = divided - below > 0.5 ? below + 1 : below;
+  if (rest !== 0 && rest < 0 !== b < 0) return { quotient: quotient - 1, remainder: rest + b };
+  // As in Python, a zero keeps the sign of the exact result.
+  return {
+    quotient: quotient === 0 ? 0 * (a / b) : quotient,
+    remainder: rest === 0 ? (b < 0 ? -0 : 0) : rest,
+  };
 }
 
 function pyStr(s: string, line: number): PyValue {
@@ -334,7 +373,7 @@ function formatPyValue(v: PyValue, reprMode = false, maxChars = MAX_STRING_LENGT
         append(String(val.value));
         return;
       case "float":
-        append(Number.isInteger(val.value) ? `${val.value}.0` : String(val.value));
+        append(String(val.value).replace(/^-?\d+$/, "$&.0"));
         return;
       case "str": {
         if (!isRepr) {
@@ -772,7 +811,16 @@ class PythonVm {
   readonly trace: PythonTraceFrame[] = [];
   readonly stagePackets: CommandBatchPacket[] = [];
   private latestStageSeq = 0;
-  private readonly flushHooks: (() => void)[] = [];
+  private readonly flushHooks = new Set<() => void>();
+  private readonly turtleEncoder = new CommandBatchEncoder({
+    mode: StageMode.Turtle,
+    onFlush: (packet) => this.recordStagePacket(packet),
+  });
+  private readonly flushTurtles = (): void => {
+    const packet = this.turtleEncoder.flush();
+    if (packet !== null) this.recordStagePacket(packet);
+  };
+  private turtleCount = 0;
 
   readonly globalEnv: PyEnv;
   private readonly builtinMap: Map<string, PyValue>;
@@ -780,6 +828,7 @@ class PythonVm {
   private readonly stdinQueue: string[] = [];
   private readonly interactiveInput: boolean;
   private readonly onReadLine?: (prompt: string) => string | null;
+  private readonly files: Readonly<Record<string, string>>;
 
   constructor(options: PythonRunOptions) {
     this.fileName = options.fileName ?? "main.py";
@@ -787,6 +836,7 @@ class PythonVm {
     this.maxSteps =
       options.maxSteps ?? (this.traceEnabled ? MAX_STEPS_TRACE : MAX_STEPS_FAST);
     this.interactiveInput = options.interactiveInput === true;
+    this.files = options.files ?? {};
     if (options.onReadLine !== undefined) {
       this.onReadLine = options.onReadLine;
     }
@@ -831,8 +881,22 @@ class PythonVm {
     }
   }
 
+  /** Registering a hook again moves it to the end, so the stage created last is flushed last. */
   registerFlushHook(fn: () => void): void {
-    this.flushHooks.push(fn);
+    this.flushHooks.delete(fn);
+    this.flushHooks.add(fn);
+  }
+
+  /** All turtles share one encoder, so their commands stay in program order with rising numbers. */
+  createTurtle(width: number, height: number): PyNativeVal {
+    const engine = new TurtleEngine({
+      turtleId: this.turtleCount++,
+      width,
+      height,
+      encoder: this.turtleEncoder,
+    });
+    this.registerFlushHook(this.flushTurtles);
+    return this.wrapTurtle(engine);
   }
 
   flushAllStages(): void {
@@ -890,6 +954,9 @@ class PythonVm {
   lookupVar(name: string, env: PyEnv, line: number): PyValue {
     let cur: PyEnv | null = env;
     while (cur !== null) {
+      if (cur.globalNames?.has(name) === true) {
+        cur = this.globalEnv;
+      }
       const val = cur.values.get(name);
       if (val !== undefined) return val;
       cur = cur.parent;
@@ -897,6 +964,12 @@ class PythonVm {
     const builtin = this.builtinMap.get(name);
     if (builtin !== undefined) return builtin;
     throw new PyRuntimeError(`Name '${name}' ist nicht definiert.`, line);
+  }
+
+  /** Binds a name in the current scope, or at module level if the function declared it `global`. */
+  private bindName(name: string, value: PyValue, env: PyEnv): void {
+    const scope = env.globalNames?.has(name) === true ? this.globalEnv : env;
+    scope.values.set(name, value);
   }
 
   executeProgram(stmts: readonly PyStmt[]): void {
@@ -915,6 +988,7 @@ class PythonVm {
 
     switch (stmt.kind) {
       case "PassStmt":
+      case "GlobalStmt":
         return;
       case "BreakStmt":
         throw new PyBreakSignal();
@@ -924,9 +998,16 @@ class PythonVm {
         const val = stmt.value !== null ? this.evalExpr(stmt.value, env) : PY_NONE;
         throw new PyReturnSignal(val);
       }
-      case "ExprStmt":
-        this.evalExpr(stmt.expr, env);
+      case "ExprStmt": {
+        const result = this.evalExpr(stmt.expr, env);
+        if (result.kind === "native" && result.typeName === TURTLE_FILL_CONTEXT) {
+          throw new PyRuntimeError(
+            "fill() füllt nur zusammen mit 'with': with t.fill(\"blue\"): und darunter eingerückt die Fläche zeichnen.",
+            stmt.line,
+          );
+        }
         return;
+      }
       case "AssignStmt": {
         const val = this.evalExpr(stmt.value, env);
         for (const target of stmt.targets) {
@@ -998,13 +1079,14 @@ class PythonVm {
           defaults,
           body: stmt.body,
           closure: env,
+          globalNames: stmt.globalNames,
           isLambda: false,
         };
-        env.values.set(stmt.name, fnVal);
+        this.bindName(stmt.name, fnVal, env);
         return;
       }
       case "ClassStmt": {
-        const classEnv: PyEnv = { values: new Map(), parent: env };
+        const classEnv: PyEnv = { values: new Map(), parent: env, globalNames: stmt.globalNames };
         this.execBlock(stmt.body, classEnv);
         const methods = new Map<string, PyFunctionVal>();
         for (const [k, v] of classEnv.values) {
@@ -1012,7 +1094,7 @@ class PythonVm {
             methods.set(k, v);
           }
         }
-        env.values.set(stmt.name, { kind: "class", name: stmt.name, methods });
+        this.bindName(stmt.name, { kind: "class", name: stmt.name, methods }, env);
         return;
       }
       case "WithStmt": {
@@ -1020,7 +1102,7 @@ class PythonVm {
         const enterFn = this.getAttribute(ctxVal, "__enter__", stmt.line, true);
         const entered = enterFn !== undefined ? this.callValue(enterFn, [], new Map(), stmt.line) : ctxVal;
         if (stmt.alias !== null) {
-          env.values.set(stmt.alias, entered);
+          this.bindName(stmt.alias, entered, env);
         }
         try {
           this.execBlock(stmt.body, env);
@@ -1035,7 +1117,7 @@ class PythonVm {
       case "ImportStmt": {
         for (const item of stmt.names) {
           const mod = this.resolveModule(item.name, stmt.line);
-          env.values.set(item.alias, mod);
+          this.bindName(item.alias, mod, env);
         }
         return;
       }
@@ -1047,7 +1129,7 @@ class PythonVm {
         for (const item of stmt.names) {
           if (item.name === "*") {
             for (const [k, v] of mod.members) {
-              env.values.set(k, v);
+              this.bindName(k, v, env);
             }
           } else {
             const member = mod.members.get(item.name);
@@ -1057,7 +1139,7 @@ class PythonVm {
                 stmt.line,
               );
             }
-            env.values.set(item.alias, member);
+            this.bindName(item.alias, member, env);
           }
         }
         return;
@@ -1086,7 +1168,7 @@ class PythonVm {
   private assignTarget(target: PyAssignTarget, value: PyValue, env: PyEnv): void {
     switch (target.kind) {
       case "NameTarget":
-        env.values.set(target.name, value);
+        this.bindName(target.name, value, env);
         return;
       case "AttrTarget": {
         const obj = this.evalExpr(target.object, env);
@@ -1437,16 +1519,13 @@ class PythonVm {
           if (b === 0) {
             throw new PyRuntimeError("Ganzzahldivision durch Null (ZeroDivisionError).", line);
           }
-          // Python floor division: -7 // 2 == -4
-          return pyNum(Math.floor(a / b), anyFloat);
+          return pyNum(floorDivMod(a, b).quotient, anyFloat);
         }
         case "%": {
           if (b === 0) {
             throw new PyRuntimeError("Modulo durch Null (ZeroDivisionError).", line);
           }
-          // Python modulo: sign follows divisor
-          const rem = a - Math.floor(a / b) * b;
-          return pyNum(rem, anyFloat);
+          return pyNum(floorDivMod(a, b).remainder, anyFloat);
         }
         case "**": {
           const res = a ** b;
@@ -1634,7 +1713,11 @@ class PythonVm {
     }
 
     try {
-      const localEnv: PyEnv = { values: new Map(), parent: fn.closure };
+      const localEnv: PyEnv = {
+        values: new Map(),
+        parent: fn.closure,
+        ...(fn.globalNames !== undefined ? { globalNames: fn.globalNames } : {}),
+      };
       if (args.length > fn.params.length) {
         throw new PyRuntimeError(
           `Funktion '${fn.name}' erwartet höchstens ${fn.params.length} Argumente, aber ${args.length} erhalten.`,
@@ -1714,6 +1797,9 @@ class PythonVm {
     } else if (obj.kind === "class") {
       const method = obj.methods.get(attr);
       if (method !== undefined) return method;
+    } else if (obj.kind === "builtin") {
+      const member = obj.attrs?.get(attr);
+      if (member !== undefined) return member;
     } else if (obj.kind === "native" && obj.getAttr !== undefined) {
       const val = obj.getAttr(attr, this, line);
       if (val !== undefined) return val;
@@ -1729,6 +1815,15 @@ class PythonVm {
     }
 
     if (optional) return undefined;
+    if (obj.kind === "builtin") {
+      const available = [...(obj.attrs?.keys() ?? [])];
+      throw new PyRuntimeError(
+        `'${obj.name}' hat kein Attribut '${attr}'.${
+          available.length > 0 ? ` Vorhanden: ${available.join(", ")}.` : ""
+        }`,
+        line,
+      );
+    }
     throw new PyRuntimeError(
       `Typ '${pyTypeName(obj)}' hat kein Attribut '${attr}'.`,
       line,
@@ -2373,6 +2468,51 @@ class PythonVm {
     };
     members.set("Color", colorObj);
 
+    // Conversions the blocks do silently; the code generated from blocks needs them (blocks/xray.ts).
+    const defineConversion = (
+      name: string,
+      arity: number,
+      convert: (args: readonly PyValue[], line: number) => PyValue,
+    ): void => {
+      members.set(name, {
+        kind: "builtin",
+        name,
+        call: (args, _k, _vm, line) => {
+          if (args.length !== arity) {
+            throw new PyRuntimeError(
+              `${name}() erwartet ${arity} ${arity === 1 ? "Argument" : "Argumente"}, aber ${args.length} erhalten.`,
+              line,
+            );
+          }
+          return convert(args, line);
+        },
+      });
+    };
+    const asText = (value: PyValue): PyValue => ({ kind: "str", value: formatPyValue(value, false) });
+    defineConversion("add", 2, ([a, b], line) =>
+      a!.kind === "str" || b!.kind === "str"
+        ? this.applyBinaryOp("+", asText(a!), asText(b!), line)
+        : this.applyBinaryOp("+", a!, b!, line),
+    );
+    defineConversion("to_number", 1, ([value], line) => {
+      if (value!.kind === "str") {
+        const parsed = Number(value!.value);
+        return pyNum(Number.isFinite(parsed) ? parsed : 0);
+      }
+      if (!isNumeric(value!)) {
+        throw new PyRuntimeError(
+          `to_number() kann den Typ '${pyTypeName(value!)}' nicht in eine Zahl umwandeln.`,
+          line,
+        );
+      }
+      return value!.kind === "bool" ? pyInt(value!.value ? 1 : 0) : value!;
+    });
+    defineConversion("is_true", 1, ([value]) =>
+      pyBool(
+        value!.kind === "str" ? !["", "0", "false"].includes(value!.value) : isTruthy(value!),
+      ),
+    );
+
     // Turtle constructor
     const turtleCtor: PyValue = {
       kind: "builtin",
@@ -2380,15 +2520,7 @@ class PythonVm {
       call: (_args, kwargs, vm) => {
         const width = kwargs.has("width") ? toNumber(kwargs.get("width")!, vm.currentLine) : 800;
         const height = kwargs.has("height") ? toNumber(kwargs.get("height")!, vm.currentLine) : 600;
-        const engine = new TurtleEngine({
-          width,
-          height,
-          onBatch: (pkt) => vm.recordStagePacket(pkt),
-        });
-        vm.registerFlushHook(() => {
-          engine.flush();
-        });
-        return vm.wrapTurtle(engine);
+        return vm.createTurtle(width, height);
       },
     };
     members.set("Turtle", turtleCtor);
@@ -2449,18 +2581,61 @@ class PythonVm {
       call: (args, kwargs, vm, line) => {
         const cols = args[0] !== undefined ? toInt(args[0], line, "Spalten") : kwargs.has("cols") ? toInt(kwargs.get("cols")!, line, "Spalten") : 6;
         const rows = args[1] !== undefined ? toInt(args[1], line, "Zeilen") : kwargs.has("rows") ? toInt(kwargs.get("rows")!, line, "Zeilen") : 5;
-        const engine = new GridWorldEngine(createDefaultGridDoc(cols, rows), {
-          onBatch: (pkt) => vm.recordStagePacket(pkt),
-        });
-        vm.registerFlushHook(() => {
-          engine.flush();
-        });
-        return vm.wrapGridWorld(engine);
+        return vm.createGridWorld(createDefaultGridDoc(cols, rows));
       },
+      attrs: new Map([
+        [
+          "load",
+          {
+            kind: "builtin",
+            name: "GridWorld.load",
+            call: (args, _k, vm, line) => vm.createGridWorld(vm.readGridLevel(args[0], line)),
+          },
+        ],
+      ]),
     };
     members.set("GridWorld", gridCtor);
 
     return { kind: "module", name: moduleName, members };
+  }
+
+  private createGridWorld(doc: GridWorldDocument): PyNativeVal {
+    const engine = new GridWorldEngine(doc, {
+      onBatch: (pkt) => this.recordStagePacket(pkt),
+    });
+    this.registerFlushHook(() => {
+      engine.flush();
+    });
+    return this.wrapGridWorld(engine);
+  }
+
+  private readGridLevel(pathVal: PyValue | undefined, line: number): GridWorldDocument {
+    if (pathVal?.kind !== "str") {
+      throw new PyRuntimeError(
+        'GridWorld.load() erwartet einen Dateinamen in Anführungszeichen, z. B. "level.grid.json".',
+        line,
+      );
+    }
+    const path = pathVal.value;
+    if (!Object.hasOwn(this.files, path)) {
+      const available = Object.keys(this.files);
+      throw new PyRuntimeError(
+        `Die Datei „${path}“ wurde nicht gefunden. ${
+          available.length > 0
+            ? `Vorhanden: ${available.slice(0, 8).join(", ")}.`
+            : "Zu diesem Programm gehören keine weiteren Dateien."
+        }`,
+        line,
+      );
+    }
+    try {
+      return parseGridWorldV1(this.files[path]);
+    } catch {
+      throw new PyRuntimeError(
+        `Die Datei „${path}“ enthält keine gültige Gitterwelt. Prüfe Größe, Felder und Startposition des Roboters.`,
+        line,
+      );
+    }
   }
 
   private wrapTurtle(engine: TurtleEngine): PyNativeVal {
@@ -2584,27 +2759,48 @@ class PythonVm {
               return selfObj;
             });
           case "fill":
-            return m("fill", () => ({
-              kind: "native",
-              typeName: "TurtleFillContext",
-              getAttr: (a) => {
-                if (a === "__enter__") {
-                  return m("__enter__", (_a2, _k2, _vm2, l2) => {
-                    anchor(l2);
-                    engine.beginFill();
-                    return selfObj;
-                  });
-                }
-                if (a === "__exit__") {
-                  return m("__exit__", (_a2, _k2, _vm2, l2) => {
-                    anchor(l2);
-                    engine.endFill();
-                    return PY_NONE;
-                  });
-                }
-                return undefined;
-              },
-            }));
+            // `with t.fill("blue"):` draws and fills in that colour, then restores the pen colour.
+            return m("fill", (args, kwargs, _vm, line) => {
+              const unknown = [...kwargs.keys()].find((name) => name !== "color");
+              if (unknown !== undefined) {
+                throw new PyRuntimeError(
+                  `fill() kennt das Argument '${unknown}' nicht. Erlaubt ist nur 'color'.`,
+                  line,
+                );
+              }
+              if (args.length + kwargs.size > 1) {
+                throw new PyRuntimeError("fill() erwartet höchstens eine Farbe.", line);
+              }
+              const color = args[0] ?? kwargs.get("color");
+              if (color !== undefined && color.kind !== "str") {
+                throw new PyRuntimeError("fill() erwartet einen Farbnamen oder Hex-Wert.", line);
+              }
+              let previousColor = engine.penColor;
+              return {
+                kind: "native",
+                typeName: TURTLE_FILL_CONTEXT,
+                getAttr: (a) => {
+                  if (a === "__enter__") {
+                    return m("__enter__", (_a2, _k2, _vm2, l2) => {
+                      anchor(l2);
+                      previousColor = engine.penColor;
+                      if (color !== undefined) engine.setColor(color.value);
+                      engine.beginFill();
+                      return selfObj;
+                    });
+                  }
+                  if (a === "__exit__") {
+                    return m("__exit__", (_a2, _k2, _vm2, l2) => {
+                      anchor(l2);
+                      engine.endFill();
+                      if (color !== undefined) engine.setColor(previousColor);
+                      return PY_NONE;
+                    });
+                  }
+                  return undefined;
+                },
+              };
+            });
           case "dot":
             return m("dot", (args, _k, _vm, line) => {
               anchor(line);
@@ -2652,7 +2848,7 @@ class PythonVm {
             return m("get_heading", () => pyFloat(engine.heading));
           case "flush":
             return m("flush", () => {
-              engine.flush();
+              this.flushTurtles();
               return PY_NONE;
             });
           default:
@@ -2901,9 +3097,20 @@ class PythonVm {
         if (attr === "rows") return pyInt(engine.rows);
         switch (attr) {
           case "robot":
-            return m("robot", (args) => {
+            return m("robot", (args, _k, _vm, line) => {
               const id = args[0]?.kind === "str" ? args[0].value : undefined;
-              return this.wrapGridRobot(engine.robot(id));
+              let bot: GridRobot;
+              try {
+                bot = engine.robot(id);
+              } catch {
+                throw new PyRuntimeError(
+                  id === undefined
+                    ? "In dieser Gitterwelt steht kein Roboter."
+                    : `In dieser Gitterwelt gibt es keinen Roboter „${id}“.`,
+                  line,
+                );
+              }
+              return this.wrapGridRobot(bot, engine);
             });
           case "set_tile":
             return m("set_tile", (args, _k, _vm, line) => {
@@ -2943,11 +3150,14 @@ class PythonVm {
     };
   }
 
-  private wrapGridRobot(bot: GridRobot): PyNativeVal {
+  private wrapGridRobot(bot: GridRobot, engine: GridWorldEngine): PyNativeVal {
     const m = (name: string, fn: PyBuiltinHandler): PyValue => ({
       kind: "builtin",
       name: `GridRobot.${name}`,
-      call: fn,
+      call: (args, kwargs, vm, line) => {
+        engine.setSourceAnchor({ file: this.fileName, line });
+        return fn(args, kwargs, vm, line);
+      },
     });
     return {
       kind: "native",
@@ -2974,12 +3184,28 @@ class PythonVm {
             return m("pick_up", () => pyBool(bot.pickUp()));
           case "put_down":
             return m("put_down", () => pyBool(bot.putDown()));
+          case "mark":
+            return m("mark", () => {
+              bot.mark();
+              return PY_NONE;
+            });
+          case "unmark":
+            return m("unmark", () => {
+              bot.unmark();
+              return PY_NONE;
+            });
           case "is_front_clear":
             return m("is_front_clear", () => pyBool(bot.isFrontClear()));
+          case "is_left_clear":
+            return m("is_left_clear", () => pyBool(bot.isLeftClear()));
+          case "is_right_clear":
+            return m("is_right_clear", () => pyBool(bot.isRightClear()));
           case "is_on_item":
             return m("is_on_item", () => pyBool(bot.isOnItem()));
           case "is_on_goal":
             return m("is_on_goal", () => pyBool(bot.isOnGoal()));
+          case "is_marked":
+            return m("is_marked", () => pyBool(bot.isMarked()));
           default:
             return undefined;
         }

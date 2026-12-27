@@ -3,6 +3,7 @@ import {
   describeMissingEditableFile,
   normalizeTaskHints,
   pathsCollide,
+  isHiddenTestConventionPath,
   type AssignmentStarterFile,
   type AssignmentVisibility,
   type ModuleKind,
@@ -18,7 +19,6 @@ import {
 import { hasRunningExam } from "./assignment-access.js";
 import {
   fileModeOf,
-  isHiddenTestConventionPath,
   parseAssignmentConfig,
   readFileOwner,
   readStarterFiles,

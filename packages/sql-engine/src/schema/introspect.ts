@@ -11,6 +11,16 @@ export type SqlRow = Readonly<Record<string, unknown>>;
  */
 export interface SqlQueryExecutor {
   all(sql: string, params?: readonly SqlParamValue[]): SqlRow[];
+  /** Reads a result set by position, so columns of the same name stay apart. */
+  query(sql: string): SqlQueryTable;
+}
+
+export interface SqlQueryTable {
+  /** Unique column labels, see `labelResultColumns`. */
+  readonly columns: readonly string[];
+  /** Column names as reported by SQLite, possibly with duplicates. */
+  readonly sqlNames: readonly string[];
+  readonly rows: readonly (readonly unknown[])[];
 }
 
 export interface ErColumnModel {

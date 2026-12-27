@@ -6,6 +6,7 @@ import {
   type CourseSyncResponse,
   type WithheldTaskFileReason,
 } from "@oide/contracts";
+import { formatDiagnostics } from "../verify/report.js";
 import type { CourseSyncPlan, ExecuteCourseSyncResult } from "./course-sync.js";
 
 /** Reasons worth a line. Learners read the statement, and nobody misses the manifest. */
@@ -86,17 +87,12 @@ function describeRemote(remote: CourseSyncResponse): string[] {
 /** What stays on this computer and why. */
 function describePlan(plan: CourseSyncPlan): string[] {
   const lines: string[] = [];
-  for (const { taskSlug, withheld, conflicts } of plan.tasks) {
+  for (const { taskSlug, withheld } of plan.tasks) {
     for (const reason of Object.keys(WITHHELD_LABELS_DE) as WithheldTaskFileReason[]) {
       const paths = withheld.filter((file) => file.reason === reason).map(({ path }) => path);
       if (paths.length > 0) {
         lines.push(`  ${taskSlug}: ${WITHHELD_LABELS_DE[reason]}: ${shorten(paths)}`);
       }
-    }
-    for (const { keptSource, droppedSource } of conflicts) {
-      lines.push(
-        `  ${taskSlug}: ${droppedSource} hätte bei Lernenden denselben Platz wie ${keptSource}. Nur ${keptSource} wird übertragen.`,
-      );
     }
   }
   const tasksBySetting = new Map<string, string[]>();
@@ -125,9 +121,7 @@ function describeFailure(result: ExecuteCourseSyncResult): string[] {
   return [
     `[oide sync] Fehlgeschlagen: ${result.errorMessage ?? "Unbekannter Fehler"}`,
     ...(result.errorCode === "SYNC_PLAN_FAILED"
-      ? diagnostics.map(
-          ({ filePath, message }) => `  - ${filePath !== undefined ? `${filePath}: ` : ""}${message}`,
-        )
+      ? formatDiagnostics(diagnostics)
       : []),
     ...problems.map(({ slug, message }) => `  - ${slug}: ${message}`),
     ...(problems.some(({ code }) => code === COURSE_SYNC_CONFLICT_CODE)
@@ -146,6 +140,7 @@ function describeFailure(result: ExecuteCourseSyncResult): string[] {
 /** The result of `oide sync` for teachers, line by line. */
 export function formatSyncReport(result: ExecuteCourseSyncResult): readonly string[] {
   const { plan, remote, skipped = [] } = result;
+  const checked = formatDiagnostics(result.diagnostics);
   const left = skipped.length > 0 ? [`Ausgelassen: ${skipped.join(", ")}`] : [];
   const lines = !result.ok || plan === undefined
     ? describeFailure(result)
@@ -154,6 +149,7 @@ export function formatSyncReport(result: ExecuteCourseSyncResult): readonly stri
           `[oide sync] Nur auf diesem Rechner geprüft, ohne Fehler: ${plan.courseSlug} (${plan.tasks.length} Aufgaben). Mit --api und --token zeigt der Probelauf auch, was sich im Kurs ändern würde.`,
           ...left,
           ...describePlan(plan),
+          ...(checked.length > 0 ? ["Hinweise aus der Prüfung:", ...checked] : []),
         ]
       : [
           remote.dryRun
@@ -162,6 +158,7 @@ export function formatSyncReport(result: ExecuteCourseSyncResult): readonly stri
           ...describeRemote(remote),
           ...left,
           ...describePlan(plan),
+          ...(checked.length > 0 ? ["Hinweise aus der Prüfung:", ...checked] : []),
         ];
   // Names and titles come from files and from the server; they must not control the terminal.
   return lines.map((line) => line.replace(/[\u0000-\u001f\u007f-\u009f]/g, " "));

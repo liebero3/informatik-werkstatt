@@ -6,9 +6,9 @@
  * - Sends `{ type: "oide:sandbox:ready", nonce }` strictly to `allowedParentOrigin` (never `"*"`).
  * - Requires `event.source === window.parent && event.origin === allowedParentOrigin && data.nonce === nonce`.
  * - Inlines CSS/JS and uses `data:` URIs for ES-module importmaps and assets (zero `blob:null` errors).
- * - Cleans up on `pagehide` (no deprecated `unload` listener).
  * - Renders into an inner `<iframe srcdoc="...">` WITHOUT a nested `sandbox` attribute.
- * - Forwards bounded console/error events from the inner srcdoc over the MessagePort.
+ * - Forwards bounded console/error events and blocked alert/prompt/confirm calls from the inner
+ *   srcdoc over the MessagePort.
  */
 
 import {
@@ -20,7 +20,7 @@ import {
 } from "./sandbox-helpers.js";
 
 export function buildSandboxConsoleBridgeScript(runId: number): string {
-  return `<script>(()=>{let n=0,s=(level,m,file,line,col)=>++n>100||parent.postMessage({type:"console",runId:${runId},r:${runId},level,message:(""+m).slice(0,1e3),file,line,col},"*"),v=x=>{try{return x+""===x?x:x?.stack||JSON.stringify(x)}catch{return""+x}};["log","info","warn","error"].map(l=>{let c=console,o=c[l];c[l]=(...a)=>(s(l,a.map(v).join(" ")),o?.(...a))});onerror=(m,f,a,b,e)=>s("error",e?.stack||m,f,a,b);onunhandledrejection=e=>s("error",v(e.reason))})()</script>`;
+  return `<script>(()=>{let n=0,s=(level,m,file,line,col)=>++n>100||parent.postMessage({type:"console",runId:${runId},level,message:(""+m).slice(0,1e3),file,line,col},"*"),v=x=>{try{return x+""===x?x:x?.stack||JSON.stringify(x)}catch{return""+x}};["log","info","warn","error","alert","prompt","confirm"].map(l=>{let c=l in console?console:self,o=c[l];c[l]=(...a)=>(s(l,a.map(v).join(" ")),o(...a))});onerror=(m,f,a,b,e)=>s("error",e?.stack||m,f,a,b);onunhandledrejection=e=>s("error",v(e.reason))})()</script>`;
 }
 
 let innerFrame: HTMLIFrameElement | undefined;
@@ -28,12 +28,12 @@ let port: MessagePort | undefined;
 let runId = 0;
 
 function renderFiles(msg: SandboxRenderMessage): void {
-  const { html, entryHtml, urlMap } = buildSandboxSrcdoc(
+  const { html, urlMap } = buildSandboxSrcdoc(
     msg,
     buildSandboxConsoleBridgeScript(++runId),
   );
 
-  port?.postMessage({ type: "console-clear", runId, entryHtml, urlMap });
+  port?.postMessage({ type: "console-clear", runId, urlMap });
 
   if (!innerFrame) {
     innerFrame = document.createElement("iframe");
@@ -55,20 +55,25 @@ if (typeof window !== "undefined") {
       if (!port) {
         const p = e.ports[0];
         if (p && isValidSandboxInitEvent(e, parent, window, allowedOrigin, nonce)) {
+          // Assigning `onmessage` also starts the port.
           (port = p).onmessage = (pe: MessageEvent<unknown>) => {
+            // Heartbeat: answer everything; an endless loop in the preview blocks this thread.
+            p.postMessage(0);
             if (isValidSandboxRenderMessage(pe.data)) renderFiles(pe.data);
           };
-          p.start();
         }
         return;
       }
       const d = e.data as Record<string, unknown> | null;
-      if (e.source === innerFrame?.contentWindow && d?.["type"] === "console" && d["r"] === runId) {
+      if (
+        e.source === innerFrame?.contentWindow &&
+        d?.["type"] === "console" &&
+        d["runId"] === runId
+      ) {
         port.postMessage(d);
       }
     };
 
-    onpagehide = () => port?.close();
     parent.postMessage({ type: "oide:sandbox:ready", nonce }, allowedOrigin);
   }
 }

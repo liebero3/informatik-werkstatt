@@ -18,6 +18,7 @@ runtime:
   python:
     entryFile: main.py
 files:
+  statement: ./aufgabe.md
   starterDir: ./starter
   solutionDir: ./solution
   lockedRegions:

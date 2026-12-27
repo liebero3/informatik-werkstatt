@@ -139,6 +139,15 @@ export const Q2_ARRAY_LIST_SOURCE = `public class ArrayList<E> {
     this.size = 0;
   }
 
+  // Used by String.join(delimiter, list).
+  public String[] $toStringArray() {
+    String[] result = new String[this.size];
+    for (int i = 0; i < this.size; i++) {
+      result[i] = (String) this.elements[i];
+    }
+    return result;
+  }
+
   public String toString() {
     if (this.size == 0) {
       return "[]";
