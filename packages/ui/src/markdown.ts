@@ -60,7 +60,8 @@ export function sanitizeLinkUrl(rawUrl: string): string | null {
   return parsed.href;
 }
 
-const WORD_CHAR_RE = /[\p{L}\p{N}_]/u;
+/** Start of a word or bracket. */
+const OPERAND_START_RE = /[\p{L}\p{N}_([]/u;
 /** End of a word, bracket or code span: `*`, `**` or `[` right after it is an operator or index. */
 const OPERAND_END_RE = /[\p{L}\p{N}_)\]`]/u;
 
@@ -85,7 +86,7 @@ function canStartEmphasis(input: string, start: number, end: number): boolean {
     return !OPERAND_END_RE.test(before); // `a*b`, `(a + b)*2`, `Schüler*innen`
   }
   // `2**n`, `(x + 1)**n` and `a**2` are powers, but `Haus**auf**gabe` is bold.
-  return !/[\d)\]]/.test(before) && !(OPERAND_END_RE.test(before) && /\d/.test(after));
+  return !/[\d)\]`]/.test(before) && !(OPERAND_END_RE.test(before) && /[\d([]/.test(after));
 }
 
 function appendNode(target: MarkdownInlineNode[], node: MarkdownInlineNode): void {
@@ -171,12 +172,14 @@ export function parseInlineMarkdown(input: string): MarkdownInlineNode[] {
       let left = i - start;
       if (left <= 3) {
         const before = input[start - 1] ?? "";
+        const insideWord =
+          left < 3 && OPERAND_END_RE.test(before) && OPERAND_START_RE.test(input[i] ?? "");
         if (!/[\s([{]/.test(before)) {
-          const insideWord =
-            left < 3 && OPERAND_END_RE.test(before) && WORD_CHAR_RE.test(input[i] ?? "");
           left = endEmphasis(left, insideWord);
         }
-        if (left > 0 && canStartEmphasis(input, start, i)) {
+        // `**Berechne a**n**`: bold does not start again inside a word of bold text.
+        const isNestedBold = insideWord && open.some((entry) => entry.markers >= 2);
+        if (left > 0 && !isNestedBold && canStartEmphasis(input, start, i)) {
           open.push({ markers: left, contentStart: i, nodes: [] });
           left = 0;
           if (open.length > MAX_NESTING) {
@@ -273,8 +276,23 @@ const LETTERED_LINE_RE = /^\s*[a-zA-Z]\)\s+\S/;
 const QUOTE_RE = /^\s*>(?![>=])\s?(.*)$/;
 
 /** Returns the content of a `> quoted` line, or `null` if the line is not a quote. */
-export function matchQuoteLine(line: string): string | null {
+function matchQuoteLine(line: string): string | null {
   return QUOTE_RE.exec(line)?.[1] ?? null;
+}
+
+/** Removes all quote markers at the start of `line` and counts them. */
+export function stripQuoteMarkers(line: string): { readonly content: string; readonly depth: number } {
+  let content = line;
+  let depth = 0;
+  while (depth < MAX_NESTING) {
+    const quoted = matchQuoteLine(content);
+    if (quoted === null) {
+      break;
+    }
+    content = quoted;
+    depth += 1;
+  }
+  return { content, depth };
 }
 
 /** Whether a code fence opens directly after a list marker, as in `` 1. ```python ``. */

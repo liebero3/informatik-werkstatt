@@ -70,12 +70,13 @@ describe("task-steps extraction (#119)", () => {
   });
 
   it("joins indented wrapped lines with their list item", () => {
-    const steps = extractTaskSteps("1. Schreibe **eine\n   Methode**.\nHinweis\n- a\n  b\n\n> Zitat\n>= 5");
+    const steps = extractTaskSteps("1. Schreibe **eine\n   Methode**.\nHinweis\n- a\n  b\n\n> Zitat\n> weiter\n>= 5");
     expect(steps.map((s) => [s.kind, s.text, s.lineNumber])).toEqual([
       ["numbered", "Schreibe eine Methode.", 1],
       ["paragraph", "Hinweis", 3],
       ["bullet", "a b", 4],
-      ["paragraph", "Zitat >= 5", 7],
+      ["paragraph", "Zitat weiter", 7],
+      ["paragraph", ">= 5", 9],
     ]);
   });
 
@@ -88,6 +89,27 @@ describe("task-steps extraction (#119)", () => {
       ["Schritt 4", "Hinweis"],
       ["1)", "Eins weiter"],
     ]);
+  });
+
+  it("reads lists and code inside quotes like the task text does", () => {
+    const texts = (...lines: string[]) =>
+      extractTaskSteps(lines.join("\n")).map((s) => [s.kind, s.text]);
+    expect(texts("a) Prüfe `x >= 0`.", "> **Hinweis:** Randfall 0", "b) Weiter")).toEqual([
+      ["lettered", "Prüfe x >= 0."],
+      ["paragraph", "Hinweis: Randfall 0"],
+      ["lettered", "Weiter"],
+    ]);
+    expect(texts("> **Hinweis:**", "> - Punkt 1", ">   mehr", "> > - Punkt 2")).toEqual([
+      ["paragraph", "Hinweis:"],
+      ["bullet", "Punkt 1 mehr"],
+      ["bullet", "Punkt 2"],
+    ]);
+    expect(texts("> ```python", "> x = 1", "> ```", "> Danach", "> ```", "> y = 2", "Ende")).toEqual([
+      ["paragraph", "Danach"],
+      ["paragraph", "Ende"],
+    ]);
+    expect(texts("```", "> kein Zitat", "```", "Ende")).toEqual([["paragraph", "Ende"]]);
+    expect(() => extractTaskSteps("> ".repeat(50_000))).not.toThrow();
   });
 
   it("keeps the steps after a code fence that opens on the marker line", () => {

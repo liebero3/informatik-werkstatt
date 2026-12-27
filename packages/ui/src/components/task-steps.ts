@@ -2,7 +2,7 @@ import {
   inlineMarkdownToText,
   isListItemContinuation,
   isListItemWithFence,
-  matchQuoteLine,
+  stripQuoteMarkers,
 } from "../markdown.js";
 
 export type TaskStepKind = "heading" | "numbered" | "lettered" | "bullet" | "paragraph";
@@ -70,7 +70,9 @@ export function extractTaskSteps(markdown: string): readonly TaskStep[] {
     readonly lineNumber: number;
   }> = [];
 
-  let inCodeFence = false;
+  let quoteDepth = 0;
+  /** Quote depth of the open code fence, `null` outside of code. */
+  let fenceDepth: number | null = null;
   /** List item or paragraph that may still continue on the next line. */
   let openStep: {
     readonly label: string;
@@ -97,14 +99,24 @@ export function extractTaskSteps(markdown: string): readonly TaskStep[] {
   for (let i = 0; i < lines.length; i += 1) {
     const lineNum = i + 1;
     const rawLine = lines[i]!;
-    const trimmed = rawLine.trim();
+    const { content, depth } = stripQuoteMarkers(rawLine);
+    const trimmed = content.trim();
 
-    if (isCodeFenceLine(trimmed)) {
-      flushOpenStep();
-      inCodeFence = !inCodeFence;
+    if (fenceDepth !== null && depth >= fenceDepth) {
+      if (isCodeFenceLine(fenceDepth === 0 ? rawLine.trim() : trimmed)) {
+        fenceDepth = null;
+      }
       continue;
     }
-    if (inCodeFence) {
+    fenceDepth = null; // The end of a quote also ends its code.
+
+    if (depth !== quoteDepth) {
+      flushOpenStep();
+      quoteDepth = depth;
+    }
+    if (isCodeFenceLine(trimmed)) {
+      flushOpenStep();
+      fenceDepth = depth;
       continue;
     }
 
@@ -114,9 +126,9 @@ export function extractTaskSteps(markdown: string): readonly TaskStep[] {
     }
 
     // The item consists of code only, so it is no step of its own.
-    if (isListItemWithFence(rawLine)) {
+    if (isListItemWithFence(content)) {
       flushOpenStep();
-      inCodeFence = true;
+      fenceDepth = depth;
       continue;
     }
 
@@ -151,7 +163,7 @@ export function extractTaskSteps(markdown: string): readonly TaskStep[] {
         kind: "numbered",
         lineNumber: lineNum,
         lines: [numberedMatch[2]!],
-        markerLine: rawLine,
+        markerLine: content,
       };
       continue;
     }
@@ -165,7 +177,7 @@ export function extractTaskSteps(markdown: string): readonly TaskStep[] {
         kind: "lettered",
         lineNumber: lineNum,
         lines: [letteredMatch[2]!],
-        markerLine: rawLine,
+        markerLine: content,
       };
       continue;
     }
@@ -179,27 +191,21 @@ export function extractTaskSteps(markdown: string): readonly TaskStep[] {
         kind: "bullet",
         lineNumber: lineNum,
         lines: [bulletMatch[1]!],
-        markerLine: rawLine,
+        markerLine: content,
       };
       continue;
     }
 
-    // Blockquote prefix stripping for paragraph text
-    const unquoted = (matchQuoteLine(trimmed) ?? trimmed).trim();
-    if (unquoted.length === 0) {
-      flushOpenStep();
-      continue;
-    }
     // Wrapped lines belong to an item only if they are indented far enough below its marker.
     if (openStep !== null && openStep.markerLine !== null) {
-      if (!isListItemContinuation(rawLine, openStep.markerLine)) {
+      if (!isListItemContinuation(content, openStep.markerLine)) {
         flushOpenStep();
       }
     }
     if (openStep === null) {
       openStep = { label: "", kind: "paragraph", lineNumber: lineNum, lines: [], markerLine: null };
     }
-    openStep.lines.push(unquoted);
+    openStep.lines.push(trimmed);
   }
 
   flushOpenStep();
