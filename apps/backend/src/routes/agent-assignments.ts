@@ -186,7 +186,7 @@ function createStarterComparison(
     });
 }
 
-/** For texts of the teacher. `Person 1` stays free: in submissions that is the author. */
+/** For texts of the teacher. `Person1` stays free: in submissions that is the author. */
 function createTeacherTextFilter(
   db: DatabaseSync,
   assignment: ResolvedAssignment,
