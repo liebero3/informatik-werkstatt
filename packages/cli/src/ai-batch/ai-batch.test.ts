@@ -99,6 +99,7 @@ class FakeWerkstatt {
       unchangedFromStarter: code === STARTER,
       pending: true,
       latestCheck: null,
+      placeholderLabels: ["Person", "Nachname"],
       files: [fileOf("Queue.java", code)],
       ...extra,
     };
@@ -302,6 +303,7 @@ class FakeLlm {
   models = ["modell-a"];
   /** Answers to questions about submissions; the last one stays. */
   replies: ((request: LlmRequest) => LlmReply)[] = [() => answerOf(hint())];
+  plenumReply: LlmReply = PLENUM;
   apiKey: string | undefined;
 
   readonly handle = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
@@ -322,7 +324,7 @@ class FakeLlm {
     this.running -= 1;
     const isPlenum = body.response_format.json_schema.name === "plenum";
     const next = this.replies.length > 1 && !isPlenum ? this.replies.shift()! : this.replies[0]!;
-    const reply = isPlenum ? PLENUM : next(body);
+    const reply = isPlenum ? this.plenumReply : next(body);
     if (reply === "hang") {
       return;
     }
@@ -589,40 +591,32 @@ describe("oide ai-batch", () => {
       expect(storedHints()).toHaveLength(1);
     });
 
-    it("rejects the placeholder of an e-mail address, but not a variable that looks like one", async () => {
-      werkstatt.add("a", code("Person person1;"));
-      const variable = "Wann bekommt person1 einen Wert?";
-      llm.replies = [
-        () => answerOf(hint({ body: variable }), hint({ body: "Schreibe an person1@example.invalid." })),
-      ];
-      expect((await run()).llmRequests).toBe(2);
-      expect(storedHints().map((stored) => stored.body)).toEqual([variable]);
-    });
-
     it("tells placeholders of the server from words of the learner", async () => {
-      const addRedacted = (id: string, content: string) =>
-        werkstatt.add(id, content, {
-          files: [{ ...fileOf("Queue.java", content), redacted: true }],
-        });
-      addRedacted("a", code("int x = person1 + anzahl;"));
-      llm.replies = [
-        () =>
-          answerOf(
-            hint(),
-            hint({ body: "Wo bekommt person1 einen Wert?" }),
-            hint({ body: "Frag Nachname2." }),
-          ),
-      ];
-      await run();
-      expect(storedHints()).toHaveLength(1);
+      const bodies = async (id: string, content: string, labels: string[], ...texts: string[]) => {
+        werkstatt.add(id, content, { placeholderLabels: labels });
+        llm.replies = [() => answerOf(...texts.map((body) => hint({ body })))];
+        await run();
+        return storedHints()
+          .filter((stored) => stored.submissionId === `sub_${id}`)
+          .map((stored) => stored.body);
+      };
+      const good = "Wann ändert sich die Größe?";
+      // The learner's name in the code, and somebody else's in the name of another file.
+      const usual = ["Person", "Nachname"];
+      expect(
+        await bodies("a", code("int x = person1 + anzahl;"), usual, good, "Was ist person1?", "Frag Nachname 2."),
+      ).toEqual([good]);
 
-      // The learner's own word: the server has chosen the other placeholders.
-      addRedacted("b", code("int person1 = 1; // von Pseudonym1"));
+      // The learner has such words, so the server takes others.
+      const other = ["Pseudonym", "Familienname"];
       const own = "Wozu brauchst du person1?";
-      llm.replies = [() => answerOf(hint({ body: own }), hint({ body: "Gut, Pseudonym1!" }))];
-      await run();
-      expect(storedHints().map((stored) => stored.body)).toContain(own);
-      expect(JSON.stringify(storedHints())).not.toContain("Pseudonym1");
+      const variable = code("int person1 = 1; // person2@example.invalid");
+      expect(
+        await bodies("b", variable, other, own, "Gut, Pseudonym1!", "Schreibe an person2@example.invalid."),
+      ).toEqual([own]);
+
+      // The same text, but here the server has written it.
+      expect(await bodies("c", variable, usual, good, own)).toEqual([good]);
     });
 
     it("notices an answer that was cut off and allows twice the length once", async () => {
@@ -890,6 +884,22 @@ describe("oide ai-batch", () => {
       await expect(run()).rejects.toThrow("klein, groß");
       expect((await run({ model: "groß" })).model).toBe("groß");
       expect(llm.questions[0]!.model).toBe("groß");
+    });
+
+    it("tells a wrong setup from a failed answer when only the plenum draft is left", async () => {
+      werkstatt.scopes = ["submissions:read", "hints:draft"];
+      werkstatt.add("a", code("int x;"));
+      werkstatt.add("b", code("int y;"));
+      await run();
+      werkstatt.scopes.push("plenum:draft");
+
+      llm.models = ["klein", "groß"];
+      await expect(run()).rejects.toThrow("Wähle mit --model eines der Modelle: klein, groß");
+
+      llm.plenumReply = { status: 404, body: { error: { message: "unknown model" } } };
+      const report = await run({ model: "mini" });
+      expect(report.stopped).toContain("--model");
+      expect(report).toMatchObject({ plenum: "skipped", failures: [] });
     });
   });
 

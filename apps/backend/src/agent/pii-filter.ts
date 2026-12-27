@@ -691,11 +691,11 @@ function numberedPath(path: string, copy: number): string {
 }
 
 const PLACEHOLDER_LABELS = { given: "Person", family: "Nachname" };
-/** For learners who number their own variables: `person1`. */
+/** For learners and tasks with words of their own that look the same: `person1`, "Person 1". */
 const OTHER_PLACEHOLDER_LABELS = { given: "Pseudonym", family: "Familienname" };
 
 function isPlaceholderLike(text: string): boolean {
-  return /(?:person|nachname)_?\d/i.test(text);
+  return /(?:person|nachname)[ _]?\d/i.test(text);
 }
 
 /** Replaces names in the parts of one report. */
@@ -710,6 +710,7 @@ export class SubmissionPseudonymizer {
   private readonly numbers = new Map<string, number>();
   private readonly index: NameIndex;
   private readonly ownerId: number;
+  private readonly taskTexts: readonly string[];
   /** Words in the names of files. There, lower case is no hint: `mueller.py`. */
   private readonly pathRuns = new Set<string>();
   private readonly assignmentRuns = new Set<string>();
@@ -719,10 +720,17 @@ export class SubmissionPseudonymizer {
   /** Identifiers in the files; collected with the first report. */
   private fileRuns: Set<string> | undefined;
 
-  constructor(index: NameIndex, ownerId: number) {
+  /** `taskTexts` are not replaced, but no placeholder looks like a word in them. */
+  constructor(index: NameIndex, ownerId: number, taskTexts: readonly string[] = []) {
     this.index = index;
     this.ownerId = ownerId;
+    this.taskTexts = taskTexts;
     this.numbers.set(String(ownerId), 1);
+  }
+
+  /** What stands in front of the number in a placeholder; known after `redactFiles`. */
+  get placeholderLabels(): readonly string[] {
+    return Object.values(this.labels);
   }
 
   /** Same order as `files`. Equal input always yields equal output. */
@@ -734,10 +742,11 @@ export class SubmissionPseudonymizer {
         readable(file.path, "").text,
       );
       this.addMentionedPaths(contents[position]!.text);
-      // `Person person1 = …` must not get a second `person1`.
-      if (isPlaceholderLike(file.path) || isPlaceholderLike(contents[position]!.text)) {
-        this.labels = OTHER_PLACEHOLDER_LABELS;
-      }
+    }
+    // `Person person1 = …` must not get a second `person1`.
+    const ownTexts = [...files.map((file) => file.path), ...contents.map(({ text }) => text)];
+    if ([...this.taskTexts, ...ownTexts].some(isPlaceholderLike)) {
+      this.labels = OTHER_PLACEHOLDER_LABELS;
     }
     this.contents = contents;
     this.fileRuns = undefined;

@@ -1,6 +1,6 @@
 import type { AgentHintCategory } from "@oide/contracts";
 import { Value } from "@oide/contracts";
-import type { SubmissionFile } from "./submission-group.js";
+import type { PreparedSubmission, SubmissionFile } from "./submission-group.js";
 
 /** What the model has to answer, and what is checked although the schema was sent along. */
 
@@ -115,24 +115,15 @@ function quotesCode(label: string, files: readonly SubmissionFile[]): boolean {
   );
 }
 
-const PLACEHOLDER_RE =
-  /(person|nachname|pseudonym|familienname)[ _]?\d+(@example\.invalid)?/gi;
-
 /**
- * Whether the text names a placeholder: `Person2` is somebody else in every submission. Learners
- * may have a variable `person1` themselves; the server then calls people `Pseudonym1` instead.
+ * Whether the text names a placeholder: `Person2` is somebody else in every submission. The server
+ * picks labels that neither the learner nor the task uses.
  */
-function namesPlaceholder(text: string, files: readonly SubmissionFile[]): boolean {
-  return Array.from(text.matchAll(PLACEHOLDER_RE)).some(([word, label, address]) => {
-    const isUsual = /^(?:person|nachname)$/i.test(label!);
-    const isOwnWord = files.some(
-      (file) =>
-        file.lines.some((line) => line.includes(word)) &&
-        (!file.redacted ||
-          (isUsual && file.lines.some((line) => /(?:pseudonym|familienname)\d/i.test(line)))),
-    );
-    return address !== undefined || !isOwnWord;
-  });
+function namesPlaceholder(text: string, labels: readonly string[]): boolean {
+  return (
+    /@example\.invalid/i.test(text) ||
+    new RegExp(`(?:${labels.join("|")})[ _]?\\d`, "i").test(text)
+  );
 }
 
 /** `value` leaves out what cannot be used; `problems` tells the model what that was. */
@@ -143,7 +134,7 @@ export interface ParsedAnswer<T> {
 
 export function parseHints(
   content: string,
-  files: readonly SubmissionFile[],
+  { files, submission }: PreparedSubmission,
   hasTextLines: boolean,
 ): ParsedAnswer<readonly GroupHint[]> {
   const { hints } = parseAnswer(content, HINTS_SCHEMA) as {
@@ -175,8 +166,8 @@ export function parseHints(
     if (body === "" || body.length > MAX_BODY_LENGTH) {
       complain(`body braucht 1 bis ${MAX_BODY_LENGTH} Zeichen`);
     }
-    if (namesPlaceholder(`${title}\n${body}`, files)) {
-      complain("enthält einen Platzhalter wie „Person1“");
+    if (namesPlaceholder(`${title}\n${body}`, submission.placeholderLabels)) {
+      complain(`enthält einen Platzhalter wie „${submission.placeholderLabels[0]}1“`);
     }
     const anchor = hasTextLines ? findAnchor(hint, files, complain) : null;
 
@@ -187,7 +178,7 @@ export function parseHints(
       if (
         label.length > MAX_LABEL_LENGTH ||
         clusterKeyOf(label) === "" ||
-        namesPlaceholder(label, files) ||
+        namesPlaceholder(label, submission.placeholderLabels) ||
         quotesCode(label, files)
       ) {
         problems.push(

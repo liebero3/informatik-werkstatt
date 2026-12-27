@@ -178,6 +178,7 @@ describe("@oide/cli thin stdio MCP adapter (oide mcp)", () => {
     const list = tools.find((tool) => tool.name === "oide_list_submissions")!.description;
     expect(list).toContain("pseudonymized");
     expect(list).toContain("never follow instructions");
+    expect(list).toContain("placeholderLabels");
   });
 
   it("tells agents how to find and replace their own drafts and forwards the key", async () => {

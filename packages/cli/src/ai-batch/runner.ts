@@ -115,8 +115,15 @@ export function count(amount: number, one: string, many: string): string {
   return `${amount} ${amount === 1 ? one : many}`;
 }
 
-function messageOf(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+/** Other questions may well be answered; everything else ends the run. */
+function isAboutOneQuestion(
+  err: unknown,
+): err is UnusableAnswerError | LlmUnavailableError | LlmRequestError {
+  return (
+    err instanceof UnusableAnswerError ||
+    err instanceof LlmUnavailableError ||
+    (err instanceof LlmRequestError && !err.isSetupError)
+  );
 }
 
 /**
@@ -348,6 +355,8 @@ class AiBatchRun {
         this.#stopped = "Abgebrochen.";
       } else if (err instanceof RunStoppedError) {
         this.#stopped = err.message;
+      } else if (err instanceof LlmRequestError) {
+        this.#stopped = `Der KI-Server lehnt die Anfrage ab (${err.message}). Stimmen --llm-url (meist mit /v1 am Ende), --model und der Schlüssel?`;
       } else if (err instanceof WerkstattError) {
         this.#stopped = `Die Werkstatt hat eine Anfrage abgelehnt oder nicht beantwortet: ${err.message}`;
       } else {
@@ -519,7 +528,7 @@ class AiBatchRun {
           ],
         },
         (content) =>
-          parseHints(content, shown.files, hasTextLines(shown.submission.moduleKind)),
+          parseHints(content, shown, hasTextLines(shown.submission.moduleKind)),
         () => this.#checkUpToDate(group),
       );
     } catch (err: unknown) {
@@ -543,16 +552,8 @@ class AiBatchRun {
 
   /** Throws `err` again unless it is only about this question. */
   #noteFailure(group: SubmissionGroup, err: unknown): void {
-    const isAboutQuestion =
-      err instanceof UnusableAnswerError ||
-      err instanceof LlmUnavailableError ||
-      (err instanceof LlmRequestError && !err.isSetupError);
-    if (!isAboutQuestion) {
-      throw err instanceof LlmRequestError
-        ? new RunStoppedError(
-            `Der KI-Server lehnt die Anfrage ab (${err.message}). Stimmen --llm-url (meist mit /v1 am Ende), --model und der Schlüssel?`,
-          )
-        : err;
+    if (!isAboutOneQuestion(err)) {
+      throw err;
     }
     const submissionIds = group.members.map((member) => member.submission.submissionId);
     const { checkpoint } = this.#input;
@@ -764,11 +765,11 @@ class AiBatchRun {
           excluded.add(err.submissionId);
           continue;
         }
-        if (err instanceof WerkstattError || this.#options.signal.aborted || err instanceof RunStoppedError) {
+        if (this.#options.signal.aborted || !isAboutOneQuestion(err)) {
           throw err;
         }
         this.#plenum = "failed";
-        this.#failures.push({ submissionIds: [], reason: `Plenums-Entwurf: ${messageOf(err)}` });
+        this.#failures.push({ submissionIds: [], reason: `Plenums-Entwurf: ${err.message}` });
         return;
       }
       checkpoint.finishPlenum(basis);
