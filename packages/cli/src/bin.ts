@@ -2,7 +2,8 @@
 import { verifyPath } from "./verify/task-verifier.js";
 import { McpStdioServer } from "./mcp/stdio-server.js";
 import { importLegacyDatabase } from "./importer/legacy-importer.js";
-import { executeCoursePull, executeCourseSync, redactToken } from "./sync/course-sync.js";
+import { executeCourseSync, redactToken } from "./sync/course-sync.js";
+import { formatSyncReport } from "./sync/report.js";
 import { AI_BATCH_USAGE, runAiBatchCommand } from "./ai-batch/command.js";
 import { UsageError, parseOptions, readKeyFile } from "./options.js";
 
@@ -11,8 +12,16 @@ function printUsage(): void {
     [
       "Usage:",
       "  oide verify <path>   Validate an oide.yaml task or oide-course.yaml course directory",
-      "  oide sync --dir <courseDir> --api <url> (--token-file <file> | --token <oidea2_...>) [--dry-run] [--json]",
-      "  oide pull --course <slug> --out <dir> --api <url> (--token-file <file> | --token <oidea2_...>) [--json]",
+      "  oide sync --dir <courseDir> --api <url> [--token-file <file> | --token <oidea2_...>] [--course <slug>]",
+      "            [--dry-run] [--skip <task-slug>]... [--overwrite] [--archive-missing] [--json]",
+      "                       Create or update a course from an oide-course.yaml directory",
+      "                       --token-file       File with an agent key with scope templates:sync (or OIDE_AGENT_TOKEN)",
+      "                       --token            The key itself; other users of the computer may see it",
+      "                       --course           Fill this existing course instead of the one in oide-course.yaml",
+      "                       --dry-run          Only report what would change",
+      "                       --skip             Leave out this task of the directory, e.g. one that belongs to an exam",
+      "                       --overwrite        Replace changes made in the cockpit since the last sync",
+      "                       --archive-missing  Archive synced assignments that are no longer in the directory",
       ...AI_BATCH_USAGE,
       "  oide mcp             Start the thin stdio JSON-RPC 2.0 MCP adapter (requires OIDE_API_URL and OIDE_AGENT_TOKEN)",
       "  oide import-legacy-db --source <legacy.db> --target <target.db> [--data-dir <legacy-data>] [--target-data-dir <new-data>] [--dry-run] [--json]",
@@ -21,26 +30,17 @@ function printUsage(): void {
   );
 }
 
-const CREDENTIAL_OPTIONS = {
-  api: { type: "string" },
-  token: { type: "string" },
-  "token-file": { type: "string" },
-} as const;
-
 function parseSyncArgs(args: readonly string[]) {
   return parseOptions(args, {
-    ...CREDENTIAL_OPTIONS,
     dir: { type: "string", default: "." },
-    "dry-run": { type: "boolean", default: false },
-    json: { type: "boolean", default: false },
-  }).values;
-}
-
-function parsePullArgs(args: readonly string[]) {
-  return parseOptions(args, {
-    ...CREDENTIAL_OPTIONS,
+    api: { type: "string" },
+    token: { type: "string" },
+    "token-file": { type: "string" },
     course: { type: "string" },
-    out: { type: "string" },
+    "dry-run": { type: "boolean", default: false },
+    skip: { type: "string", multiple: true, default: [] },
+    overwrite: { type: "boolean", default: false },
+    "archive-missing": { type: "boolean", default: false },
     json: { type: "boolean", default: false },
   }).values;
 }
@@ -70,7 +70,6 @@ function agentTokenOf(
   return readKeyFile("--token-file", file);
 }
 
-/** Exit code 2 stands for a wrong command line: nothing has been done then. */
 export async function runCli(
   argv: readonly string[],
   env: Readonly<Record<string, string | undefined>> = process.env,
@@ -83,7 +82,7 @@ export async function runCli(
     }
     process.stderr.write(`[oide ${argv[0]}] ${redactToken(err.message)}\n`);
     printUsage();
-    return 2;
+    return 1;
   }
 }
 
@@ -119,58 +118,25 @@ async function runCommand(
 
   if (command === "sync") {
     const parsed = parseSyncArgs(rest);
-    const courseDir = parsed.dir;
     const apiUrl = parsed.api ?? env["OIDE_API_URL"]?.trim();
     const agentToken = agentTokenOf(parsed, env);
 
     const result = await executeCourseSync({
-      courseDir,
+      courseDir: parsed.dir,
+      ...(parsed.course !== undefined ? { courseSlug: parsed.course } : {}),
       ...(apiUrl !== undefined ? { apiUrl } : {}),
       ...(agentToken !== undefined ? { agentToken } : {}),
       dryRun: parsed["dry-run"],
+      skip: parsed.skip,
+      overwrite: parsed.overwrite,
+      archiveMissing: parsed["archive-missing"],
     });
 
     if (parsed.json) {
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-    } else if (result.ok) {
-      process.stdout.write(
-        `[oide sync] ${result.dryRun ? "DRY-RUN OK" : "SYNC OK"}: ${result.plan?.courseSlug ?? courseDir} (${result.syncedTaskCount} task(s), sha256=${result.plan?.planSha256.slice(0, 12) ?? "n/a"})\n`,
-      );
     } else {
-      process.stderr.write(
-        `[oide sync] FAILED (${result.errorCode ?? "error"}): ${result.errorMessage ?? "Unknown error"}\n`,
-      );
-    }
-    return result.ok ? 0 : 1;
-  }
-
-  if (command === "pull") {
-    const parsed = parsePullArgs(rest);
-    const apiUrl = parsed.api ?? env["OIDE_API_URL"]?.trim();
-    const agentToken = agentTokenOf(parsed, env);
-    if (!parsed.course || !parsed.out || !apiUrl || !agentToken) {
-      process.stderr.write(
-        "[oide pull] Missing required --course <slug>, --out <dir>, --api <url>, and --token-file <file> arguments.\n",
-      );
-      return 1;
-    }
-
-    const result = await executeCoursePull({
-      courseSlug: parsed.course,
-      outDir: parsed.out,
-      apiUrl,
-      agentToken,
-    });
-
-    if (parsed.json) {
-      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-    } else if (result.ok) {
-      process.stdout.write(
-        `[oide pull] OK: ${result.courseSlug} -> ${result.outDir} (${result.writtenFiles.length} file(s))\n`,
-      );
-    } else {
-      process.stderr.write(
-        `[oide pull] FAILED (${result.errorCode ?? "error"}): ${result.errorMessage ?? "Unknown error"}\n`,
+      (result.ok ? process.stdout : process.stderr).write(
+        `${formatSyncReport(result).join("\n")}\n`,
       );
     }
     return result.ok ? 0 : 1;

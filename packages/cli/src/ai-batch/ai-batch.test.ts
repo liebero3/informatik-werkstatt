@@ -1450,11 +1450,12 @@ describe("oide ai-batch", () => {
         ["--max-wait", "bald"],
       ]) {
         const result = await cli(["--assignment", "q1/schlange", "--llm-url", llmUrl, ...wrong]);
-        expect(result.exitCode, wrong.join(" ")).toBe(2);
+        expect(result.exitCode, wrong.join(" ")).toBe(1);
+        expect(result.stderr, wrong.join(" ")).toContain("Usage:");
         expect(result.stderr).not.toContain("geheim");
       }
       const embedded = await cli(["--assignment", "q1/schlange", "--llm-url", "http://u:geheim@x/v1"]);
-      expect(embedded.exitCode).toBe(2);
+      expect(embedded.exitCode).toBe(1);
       expect(embedded.stderr).not.toContain("geheim");
       expect(werkstatt.requests).toHaveLength(0);
     });

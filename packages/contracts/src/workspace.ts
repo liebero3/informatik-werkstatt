@@ -9,6 +9,7 @@ import {
   Sha256HexSchema,
   UiProfileIdSchema,
 } from "./common.js";
+import { TaskHintsSchema, WorkspaceHintsSchema } from "./task-hints.js";
 
 /**
  * Single file inside a student or template workspace.
@@ -57,6 +58,10 @@ export const WorkspaceDetailSchema = Type.Object({
   uiProfile: Type.Optional(UiProfileIdSchema),
   preset: Type.Optional(PedagogicalPresetSchema),
   instructionsMarkdown: Type.Optional(Type.String()),
+  /** Hints of the assignment for the signed-in user; missing if there are none. */
+  hints: Type.Optional(WorkspaceHintsSchema),
+  /** `true` in exams: neither hints nor practice material may be offered. */
+  helpDisabled: Type.Optional(Type.Boolean()),
   files: Type.Array(WorkspaceFileSchema),
 });
 export type WorkspaceDetail = Static<typeof WorkspaceDetailSchema>;
@@ -205,6 +210,8 @@ export const AssignmentDetailSchema = Type.Object({
   visibility: AssignmentVisibilitySchema,
   /** Empty when learners receive the default files of the module. */
   starterFiles: AssignmentStarterFilesSchema,
+  /** All hints, including those learners have not unlocked yet. */
+  hints: TaskHintsSchema,
   /** Number of workspaces that were already opened for this assignment. */
   workspaceCount: Type.Integer({ minimum: 0 }),
   /** Number of plenum drafts that are deleted together with this assignment. */
@@ -218,6 +225,9 @@ export const AssignmentDetailSchema = Type.Object({
   updatedAt: Type.String({ minLength: 1, maxLength: 64 }),
 });
 export type AssignmentDetail = Static<typeof AssignmentDetailSchema>;
+
+/** Limit for the task text of an assignment. */
+export const MAX_INSTRUCTIONS_LENGTH = 100_000;
 
 /**
  * Request body for `PATCH /api/v2/assignments/:assignmentId`.
@@ -235,8 +245,10 @@ export const UpdateAssignmentRequestSchema = Type.Object(
     templateSlug: Type.Optional(Type.Union([CanonicalSlugSchema, Type.Null()])),
     continueFromSlug: Type.Optional(Type.Union([CanonicalSlugSchema, Type.Null()])),
     dueAt: Type.Optional(Type.Union([IsoUtcTimestampSchema, Type.Null()])),
-    instructionsMarkdown: Type.Optional(Type.String({ maxLength: 100_000 })),
+    instructionsMarkdown: Type.Optional(Type.String({ maxLength: MAX_INSTRUCTIONS_LENGTH })),
     starterFiles: Type.Optional(AssignmentStarterFilesSchema),
+    /** Replaces all hints; an empty list removes them. */
+    hints: Type.Optional(TaskHintsSchema),
     visibility: Type.Optional(
       Type.Union([Type.Literal("visible"), Type.Literal("archived")]),
     ),

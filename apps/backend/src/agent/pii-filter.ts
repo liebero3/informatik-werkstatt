@@ -121,8 +121,12 @@ const FILE_PATH_RE = new RegExp(
 );
 /** The account in `C:\Users\mueller\Meine Dateien` and `/home/mueller/projekt`. */
 const HOME_FOLDER_RE = /(?<![\p{L}\p{N}])(?:users|benutzer|home)(?:\/|\\{1,2})([\p{L}\p{M}\p{N}._-]{1,80})/giu;
-/** Up to a folder in `C:\Users\`, `..\` or, with doubled backslashes, any string. */
-const WINDOWS_PATH_RE = /(?:(?<![\p{L}\p{N}])(?:\p{L}:|\.{1,2}|~)\\[^\n"'`<>|]*|\\\\)$/u;
+/**
+ * Up to a folder in `C:\Users\`, `..\`, `\Users\`, `\\server\home\` or, with doubled backslashes,
+ * any string.
+ */
+const WINDOWS_PATH_RE =
+  /(?:(?:(?<![\p{L}\p{N}.])(?:\p{L}:|\.{1,2}|~)|(?<![\p{L}\p{N}\\])\\(?:users|benutzer|home|\\[\p{L}\p{N}][\p{L}\p{N}._-]+))\\[^\n"'`<>|]*|\\\\)$/iu;
 /** Whether the n belongs to "\n". In `C:\nina` it does not. */
 function isEscapeLetter(text: string, position: number): boolean {
   return (
@@ -255,35 +259,23 @@ export class NameIndex {
     while (words.length > 0 && TITLES.has(fold(words[0]!))) {
       words.shift();
     }
-    // Ordinary words may be names, too: "Tim Schüler", "Dev Patel". They are never replaced alone.
-    const ordinary = words.filter(isGeneric);
-    let display = words.filter((word) => !isGeneric(word));
-    if (display.length === 0) {
-      display = ordinary.splice(0);
-    } else if (display.length === 1 && words[0] === display[0] && ordinary.length > 0) {
-      display = [display[0]!, ordinary.pop()!];
-    }
     let given = lettersIn(person.first_name);
     let family = lettersIn(person.last_name);
     const known = new Set([...given, ...family].map(fold));
-    const others = display.filter((word) => !known.has(fold(word)));
+    // They may be ordinary words, too: "Tim Schüler", "Dev Patel". Those are never replaced alone.
+    const others = words.filter((word) => !known.has(fold(word)));
     if (given.length === 0 && family.length === 0) {
       // Some logins only send a display name, others only one half of the name.
       // "Frau Klein" only has a surname.
-      const hasFamily = display.length > 1 || hasTitle;
-      given = hasFamily ? display.slice(0, -1) : display;
-      family = hasFamily ? display.slice(-1) : [];
+      const hasFamily = words.length > 1 || hasTitle;
+      given = hasFamily ? words.slice(0, -1) : words;
+      family = hasFamily ? words.slice(-1) : [];
     } else if (given.length === 0) {
       given = others;
     } else if (family.length === 0) {
       family = others;
     } else {
       others.forEach((word) => this.addName(person.id, word, "extra"));
-    }
-
-    ordinary.forEach((word) => this.addName(person.id, word, "extra"));
-    if (ordinary.length > 0) {
-      this.addName(person.id, words.join(""), "given");
     }
 
     // "Anna-Lena" is also written "Annalena", and "García López" "GarciaLopez".
@@ -309,7 +301,7 @@ export class NameIndex {
     }
 
     // "Anna A." may be all a course shows of a longer name.
-    for (const letter of display.filter((word) => word.length === 1)) {
+    for (const letter of words.filter((word) => word.length === 1)) {
       for (const kind of NAME_KINDS) {
         this.initials.add(`${person.id} ${kind} ${fold(letter)}`);
       }
@@ -856,8 +848,8 @@ export class SubmissionPseudonymizer {
       const end = match.index + address.length;
       // In "\nanna@schule.example" the n belongs to the backslash.
       if (
-        text.charAt(match.index - 1) === "\\" &&
-        /^[abfnrtv][^@]/.test(address) &&
+        isEscapeLetter(text, match.index) &&
+        address.charAt(1) !== "@" &&
         this.index.personByAddress(address) === undefined
       ) {
         address = address.slice(1);

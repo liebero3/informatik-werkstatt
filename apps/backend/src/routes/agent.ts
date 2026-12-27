@@ -13,9 +13,13 @@ import {
   AgentKeyProfileSchema,
   AgentMeResponseSchema,
   AgentScopeSchema,
+  ApiErrorSchema,
   BugClusterStatusSchema,
+  CourseSyncRequestSchema,
+  CourseSyncResponseSchema,
   CreateAgentHintsRequestSchema,
   CreatePlenumDraftRequestSchema,
+  MAX_COURSE_SYNC_BODY_BYTES,
   OIDE_API_PREFIX,
   OIDE_PROTOCOL_VERSION,
   OracleVerdictSchema,
@@ -33,6 +37,7 @@ import {
   type AgentScope,
   type AssignmentVisibility,
   type BugClusterStatus,
+  type CourseSyncRequest,
   type CreateAgentHintsRequest,
   type CreateAgentHintsResponse,
   type CreatePlenumDraftRequest,
@@ -50,6 +55,7 @@ import {
   DEFAULT_ROTATION_GRACE_HOURS,
   MAX_AGENT_KEY_TTL_DAYS,
   PROFILE_MAX_TTL_DAYS,
+  mayHoldAgentKey,
   type AgentAuthService,
   type AgentKeyContext,
 } from "../agent/agent-auth.js";
@@ -63,11 +69,16 @@ import {
   readAssignmentPeople,
   type Redaction,
 } from "../agent/pii-filter.js";
+import { isCourseStaffRole } from "../courses/assignment-access.js";
 import {
+  announceWorkspaceFileChanges,
   fileModeOf,
   initialWorkspaceFiles,
   readStarterFiles,
 } from "../courses/assignment-files.js";
+import { CourseSyncError, syncCourse } from "../courses/course-sync.js";
+import type { RealtimeBroker } from "../realtime/broker.js";
+import type { CollabAuthority } from "../realtime/collab-authority.js";
 
 const K_ANONYMITY_MIN_COHORT = 5;
 
@@ -841,13 +852,15 @@ export interface RegisterAgentRoutesOptions {
   readonly dbManager: DatabaseManager;
   readonly casStore: CasBlobStore;
   readonly agentAuthService: AgentAuthService;
+  readonly broker: RealtimeBroker;
+  readonly collabAuthority: CollabAuthority;
 }
 
 export function registerAgentRoutes(
   app: FastifyInstance,
   options: RegisterAgentRoutesOptions,
 ): void {
-  const { config, dbManager, casStore, agentAuthService } = options;
+  const { config, dbManager, casStore, agentAuthService, broker, collabAuthority } = options;
 
   const decodeWorkspaceId = (
     ctx: AgentKeyContext,
@@ -925,7 +938,8 @@ export function registerAgentRoutes(
         policy: {
           zones: ["control"],
           auth: "user",
-          roles: ["teacher", "school_admin", "system_admin"],
+          // No school role required: teachers from an LTI launch only hold the course role. The
+          // handler limits what they can get.
         },
       },
       schema: {
@@ -954,6 +968,19 @@ export function registerAgentRoutes(
 
       const ownerUserId = Number.parseInt(principal.userId, 10);
       const principalSchoolId = Number.parseInt(principal.schoolId, 10);
+
+      if (
+        !mayHoldAgentKey(principal.schoolRole, {
+          scopes: body.scopes as AgentScope[],
+          allowedCourses: body.allowedCourses,
+        })
+      ) {
+        return reply.code(403).send({
+          code: "forbidden",
+          message:
+            "Ohne Lehrkraft-Konto gibt es nur Schlüssel mit dem Recht „templates:sync“ für Kurse, die du unterrichtest. Nenne diese Kurse in „allowedCourses“.",
+        });
+      }
 
       // Authorize every requested allowedCourses entry against caller's managed courses.
       if (Array.isArray(body.allowedCourses) && body.allowedCourses.length > 0) {
@@ -999,12 +1026,7 @@ export function registerAgentRoutes(
                 "SELECT role FROM course_memberships WHERE course_id = ? AND user_id = ?",
               )
               .get(courseRow.id, ownerUserId) as { role: string } | undefined;
-            if (
-              mem === undefined ||
-              (mem.role !== "teacher" &&
-                mem.role !== "co_teacher" &&
-                mem.role !== "substitute")
-            ) {
+            if (!isCourseStaffRole(mem?.role)) {
               return entry;
             }
           }
@@ -1058,7 +1080,7 @@ export function registerAgentRoutes(
         policy: {
           zones: ["control"],
           auth: "user",
-          roles: ["teacher", "school_admin", "system_admin"],
+          // `findManageableKey` limits everybody but administrators to their own keys.
         },
       },
       schema: {
@@ -1106,7 +1128,7 @@ export function registerAgentRoutes(
         policy: {
           zones: ["control"],
           auth: "user",
-          roles: ["teacher", "school_admin", "system_admin"],
+          // Like above. Revoking always works, even if the key itself no longer does.
         },
       },
     },
@@ -1171,6 +1193,68 @@ export function registerAgentRoutes(
           ctx.allowedNamespaces !== null ? [...ctx.allowedNamespaces] : null,
         protocolVersion: OIDE_PROTOCOL_VERSION,
       });
+    },
+  );
+
+  // POST /api/v2/agent/courses/sync — Fill a course from a Course-as-Code directory (`oide sync`)
+  app.post(
+    `${OIDE_API_PREFIX}/agent/courses/sync`,
+    {
+      bodyLimit: MAX_COURSE_SYNC_BODY_BYTES,
+      config: {
+        policy: {
+          zones: ["ide"],
+          auth: "agent-only",
+          scopes: ["templates:sync"],
+        },
+      },
+      schema: {
+        body: CourseSyncRequestSchema,
+        response: {
+          200: CourseSyncResponseSchema,
+          400: ApiErrorSchema,
+          403: ApiErrorSchema,
+          404: ApiErrorSchema,
+          409: ApiErrorSchema,
+          413: ApiErrorSchema,
+        },
+      },
+      errorHandler: (err, request, reply) => {
+        if ((err as { code?: string }).code !== "FST_ERR_CTP_BODY_TOO_LARGE") {
+          throw err;
+        }
+        setAuditMeta(request, { errorCode: "course_too_large" });
+        return reply.code(413).send({
+          code: "course_too_large",
+          message: `Der Kurs ist zu groß für einen Abgleich. Zusammen dürfen die Dateien höchstens ${MAX_COURSE_SYNC_BODY_BYTES / 1024 / 1024} MB groß sein.`,
+        });
+      },
+    },
+    async (request, reply) => {
+      try {
+        const { response, fileChanges } = syncCourse(
+          dbManager,
+          request.agentContext!,
+          request.body as CourseSyncRequest,
+          {
+            readLiveContent: (workspaceId, fileId) =>
+              collabAuthority.readUnsavedContent(workspaceId, fileId),
+          },
+        );
+        announceWorkspaceFileChanges(fileChanges, { collabAuthority, broker });
+        setAuditMeta(request, { itemCount: response.tasks.length });
+        return reply.code(200).send(response);
+      } catch (err: unknown) {
+        if (!(err instanceof CourseSyncError)) {
+          throw err;
+        }
+        setAuditMeta(request, { errorCode: err.code });
+        return reply.code(err.statusCode).send({
+          code: err.code,
+          message: err.message,
+          ...(err.problems.length > 0 ? { details: { problems: err.problems } } : {}),
+        });
+      }
     },
   );
 
