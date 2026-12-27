@@ -170,6 +170,7 @@ import {
   pickInitialFile,
   refreshTaskFiles as carryOutTaskFileRefresh,
 } from "./task-file-refresh.js";
+import { pickWorkspaceHelp, WorkspaceHintsSection, type WorkspaceHelp } from "./workspace-hints.js";
 import "@oide/ui/styles/tokens.css";
 import "@oide/ui/styles/workbench.css";
 
@@ -625,6 +626,8 @@ function IdeApp() {
   const homeSummaryAbortRef = useRef<AbortController | null>(null);
   const loggingOutRef = useRef<boolean>(false);
   const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceDetail | null>(null);
+  /** Changes while the workspace stays open (#188), so it is not part of `activeWorkspace`. */
+  const [workspaceHelp, setWorkspaceHelp] = useState<WorkspaceHelp>({});
   const [workspaceFiles, setWorkspaceFiles] = useState<readonly WorkspaceFile[]>([]);
   const [activeFileId, setActiveFileId] = useState<string | null>(null);
   const [guestJavaFiles, setGuestJavaFiles] = useState<readonly JavaProjectFile[]>(() => [
@@ -1133,6 +1136,10 @@ function IdeApp() {
     [activeWorkspace?.preset, hasActiveExamSession, hostKind, profile, sharedDevice],
   );
   const isExamMode = config.examMode || hasActiveExamSession;
+  const isPracticeHidden =
+    isExamMode ||
+    principal?.examLockAttemptId !== undefined ||
+    (activeWorkspace !== null && workspaceHelp.helpDisabled === true);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -1140,12 +1147,17 @@ function IdeApp() {
 
   useEffect(() => {
     if (isExamMode) {
-      setPracticeOpen(false);
       setProjectSearchOpen(false);
-      setPendingParsonsHandoff(null);
       setResetDraftConfirmOpen(false);
     }
   }, [isExamMode]);
+
+  useEffect(() => {
+    if (isPracticeHidden) {
+      setPracticeOpen(false);
+      setPendingParsonsHandoff(null);
+    }
+  }, [isPracticeHidden]);
 
   useEffect(() => {
     if (!resetDraftConfirmOpen || typeof document === "undefined") {
@@ -1713,6 +1725,7 @@ function IdeApp() {
       setPinnedTaskStepId(null);
       setTaskFileNotice(null);
       setActiveWorkspace(ws);
+      setWorkspaceHelp(pickWorkspaceHelp(ws));
       setWorkspaceFiles(ws.files);
       setModuleKind(ws.moduleKind);
       setBeamerOptOut(ws.showcaseOptOut);
@@ -1756,7 +1769,11 @@ function IdeApp() {
       return;
     }
     const detail = (await res.json()) as WorkspaceDetail;
-    if (detail.frozen || activeWorkspaceIdRef.current !== wsId) {
+    if (activeWorkspaceIdRef.current !== wsId) {
+      return;
+    }
+    setWorkspaceHelp(pickWorkspaceHelp(detail));
+    if (detail.frozen) {
       return;
     }
     const show = (files: readonly WorkspaceFile[], adopted: readonly WorkspaceFile[]) => {
@@ -4090,6 +4107,9 @@ function IdeApp() {
         return;
       }
 
+      if (res.ok) {
+        setWorkspaceHelp(pickWorkspaceHelp(payload));
+      }
       const outcome = parseGradeHttpResponse(res.status, payload, gradeReq.engine);
       setGradeOutcome(outcome);
       setGradeSnapshotHash(outcome.ok ? gradedFingerprint : null);
@@ -4837,7 +4857,7 @@ function IdeApp() {
 
   const executeParsonsHandoff = useCallback(
     async (code: string, mode: "add_file" | "replace") => {
-      if (hasActiveExamSession || isExamMode || parsonsHandoffInFlightRef.current) {
+      if (isPracticeHidden || parsonsHandoffInFlightRef.current) {
         return;
       }
       parsonsHandoffInFlightRef.current = true;
@@ -4919,8 +4939,7 @@ function IdeApp() {
     },
     [
       activeWorkspace,
-      hasActiveExamSession,
-      isExamMode,
+      isPracticeHidden,
       navigateToRoute,
       resetGradeState,
       resetHistoryState,
@@ -4934,40 +4953,49 @@ function IdeApp() {
       labelDe: "Üben (PRIMM & Parsons)",
       shortLabelDe: "Üben",
       render: () => {
+        const isCourseAssignment = activeWorkspace?.assignmentId !== undefined;
+        const courseHints =
+          isCourseAssignment && workspaceHelp.hints !== undefined ? (
+            <WorkspaceHintsSection key={activeWorkspace.id} hints={workspaceHelp.hints} />
+          ) : null;
         if (practiceCatalog === null) {
           if (practiceCatalogError !== null) {
             return (
-              <div
-                role="alert"
-                class="oide-card"
-                style={{
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "10px",
-                  borderColor: "var(--oide-danger)",
-                  background: "var(--oide-danger-soft)",
-                }}
-              >
-                <strong style={{ fontSize: "0.92rem" }}>
-                  Übungsmodul konnte nicht geladen werden
-                </strong>
-                <p style={{ margin: 0, fontSize: "0.85rem" }}>
-                  {practiceCatalogError}
-                </p>
-                <div>
-                  <button
-                    type="button"
-                    class="oide-btn oide-btn--compact"
-                    onClick={() => setPracticeCatalogRetryTick((tick) => tick + 1)}
-                  >
-                    Erneut versuchen
-                  </button>
+              <div class="oide-stack" style={{ gap: "14px" }}>
+                {courseHints}
+                <div
+                  role="alert"
+                  class="oide-card"
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "10px",
+                    borderColor: "var(--oide-danger)",
+                    background: "var(--oide-danger-soft)",
+                  }}
+                >
+                  <strong style={{ fontSize: "0.92rem" }}>
+                    Übungsmodul konnte nicht geladen werden
+                  </strong>
+                  <p style={{ margin: 0, fontSize: "0.85rem" }}>
+                    {practiceCatalogError}
+                  </p>
+                  <div>
+                    <button
+                      type="button"
+                      class="oide-btn oide-btn--compact"
+                      onClick={() => setPracticeCatalogRetryTick((tick) => tick + 1)}
+                    >
+                      Erneut versuchen
+                    </button>
+                  </div>
                 </div>
               </div>
             );
           }
           return (
             <div class="oide-stack" style={{ gap: "10px" }}>
+              {courseHints}
               <p style={{ margin: 0, fontSize: "0.9rem", color: "var(--oide-fg-muted)" }}>
                 Übungsmodul wird geladen…
               </p>
@@ -5001,13 +5029,18 @@ function IdeApp() {
                   Aktive Kursaufgabe: {activeWorkspace.title}
                 </strong>
                 <p style={{ margin: 0, fontSize: "0.84rem", color: "var(--oide-fg-muted)" }}>
-                  Die Aufgabenstellung im Tab „Aufgabe“ hat Vorrang. Für diese Kursaufgabe ist
-                  kein eigenes Zusatzmaterial hinterlegt — du kannst hier eine Vorhersage zu deinem
-                  Programm festhalten oder die Einstiegsübung für {entry.workshopLabelDe} nutzen.
+                  Die Aufgabenstellung im Tab „Aufgabe“ hat Vorrang.{" "}
+                  {courseHints === null
+                    ? "Für diese Kursaufgabe ist kein eigenes Zusatzmaterial hinterlegt — du"
+                    : "Du"}{" "}
+                  kannst hier eine Vorhersage zu deinem Programm festhalten oder die
+                  Einstiegsübung für {entry.workshopLabelDe} nutzen.
                   Deine Kursdatei bleibt unverändert zugänglich.
                 </p>
               </section>
             ) : null}
+
+            {courseHints}
 
             <section
               aria-label="PRIMM-Übung"
@@ -5197,7 +5230,7 @@ function IdeApp() {
                 {...(entry.parsons.allowOpenInEditor
                   ? {
                       onOpenInEditor: (code: string) => {
-                        if (hasActiveExamSession || isExamMode) {
+                        if (isPracticeHidden) {
                           return;
                         }
                         const existingJavaDraft = freeDraftsRef.current.get("java");
@@ -5254,11 +5287,13 @@ function IdeApp() {
               </section>
             )}
 
-            <TieredHintsPanel
-              key={`hints:${moduleKind}:${profile}`}
-              headingDe={entry.hintsHeadingDe}
-              hints={entry.hints}
-            />
+            {isCourseAssignment ? null : (
+              <TieredHintsPanel
+                key={`hints:${moduleKind}:${profile}`}
+                headingDe={entry.hintsHeadingDe}
+                hints={entry.hints}
+              />
+            )}
           </div>
         );
       },
@@ -5267,8 +5302,7 @@ function IdeApp() {
       activeWorkspace,
       consoleOutput,
       executeParsonsHandoff,
-      hasActiveExamSession,
-      isExamMode,
+      isPracticeHidden,
       moduleKind,
       practiceCatalog,
       practiceCatalogError,
@@ -5277,6 +5311,7 @@ function IdeApp() {
       primmSavedPrediction,
       primmSelfCheckOpen,
       profile,
+      workspaceHelp,
     ],
   );
 
@@ -5476,8 +5511,8 @@ function IdeApp() {
   }, []);
 
   const moduleInspectorTabs: readonly WorkbenchInspectorTab[] = useMemo(
-    () => (isExamMode ? [taskInspectorTab] : [taskInspectorTab, practiceInspectorTab]),
-    [isExamMode, practiceInspectorTab, taskInspectorTab],
+    () => (isPracticeHidden ? [taskInspectorTab] : [taskInspectorTab, practiceInspectorTab]),
+    [isPracticeHidden, practiceInspectorTab, taskInspectorTab],
   );
 
   const activeModule: WorkbenchModule = useMemo(() => {
@@ -5572,7 +5607,7 @@ function IdeApp() {
               </pre>
             ),
           },
-          ...(!isExamMode ? [practiceInspectorTab] : []),
+          ...(!isPracticeHidden ? [practiceInspectorTab] : []),
         ],
       });
     }
@@ -6162,7 +6197,7 @@ function IdeApp() {
         </section>
       ) : null}
 
-      {!isExamMode ? (
+      {!isPracticeHidden ? (
         <section
           aria-label="Übungseinheiten"
           style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "12px" }}
@@ -6513,18 +6548,17 @@ function IdeApp() {
         keywords: ["glossar", "daz", "begriffe", "woerterbuch"],
         onSelect: () => setGlossaryOpen((prev) => !prev),
       },
-      {
-        id: "toggle-practice",
-        labelDe: "Üben (PRIMM & Parsons) öffnen",
-        group: "action",
-        keywords: ["ueben", "primm", "parsons", "bausteine"],
-        hideInExam: true,
-        onSelect: () => {
-          if (!isExamMode) {
-            setPracticeOpen(true);
-          }
-        },
-      },
+      ...(isPracticeHidden
+        ? []
+        : [
+            {
+              id: "toggle-practice",
+              labelDe: "Üben (PRIMM & Parsons) öffnen",
+              group: "action" as const,
+              keywords: ["ueben", "primm", "parsons", "bausteine"],
+              onSelect: () => setPracticeOpen(true),
+            },
+          ]),
       {
         id: "toggle-word-wrap",
         labelDe: editorWordWrap ? "Zeilenumbruch ausschalten" : "Zeilenumbruch einschalten",
@@ -6560,6 +6594,7 @@ function IdeApp() {
     handleSelectProjectFile,
     handleToggleBeamerOptOut,
     isExamMode,
+    isPracticeHidden,
     moduleKind,
     navigateToRoute,
     principal,
@@ -6619,7 +6654,7 @@ function IdeApp() {
     return activeWorkspace === null && freeDraftsRef.current.get(moduleKind)?.dirty === true;
   }, [activeWorkspace, freeDraftRevision, moduleKind]);
 
-  const practiceModal = practiceOpen && !isExamMode ? (
+  const practiceModal = practiceOpen && !isPracticeHidden ? (
     <div
       class="oide-modal-backdrop"
       role="dialog"
@@ -6828,7 +6863,7 @@ function IdeApp() {
           }
           onPrefetchWorkshop={prefetchModule}
           onOpenPractice={() => {
-            if (!isExamMode) {
+            if (!isPracticeHidden) {
               setPracticeOpen(true);
             }
           }}
@@ -7710,7 +7745,13 @@ function IdeApp() {
                     }}
                   >
                     {gradeOutcome.ok
-                      ? buildGradeNextStepDe(gradeOutcome, { examMode: isExamMode })
+                      ? `${buildGradeNextStepDe(gradeOutcome, { examMode: isExamMode })}${
+                          !gradeOutcome.passed &&
+                          !isPracticeHidden &&
+                          (workspaceHelp.hints?.unlocked.length ?? 0) > 0
+                            ? " Hilfen zu dieser Aufgabe findest du unter „Üben“."
+                            : ""
+                        }`
                       : gradeOutcome.nextStepDe}
                   </p>
                 ) : null}

@@ -1,3 +1,5 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -142,6 +144,34 @@ describe("DatabaseManager & 001_init.sql", () => {
       db.prepare("PRAGMA foreign_key_check").all(),
     );
     expect(fkViolations).toEqual([]);
+  });
+
+  it("waits while another process holds the database lock instead of failing to open", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "oide-db-lock-"));
+    const dbPath = path.join(dir, "locked.db");
+    const holder = spawn(
+      process.execPath,
+      [
+        "-e",
+        `const { DatabaseSync } = require("node:sqlite");
+         const db = new DatabaseSync(process.argv[1]);
+         db.exec("CREATE TABLE t (x); BEGIN EXCLUSIVE");
+         process.stdout.write("locked");
+         setTimeout(() => db.exec("COMMIT"), 300);`,
+        dbPath,
+      ],
+      { stdio: ["ignore", "pipe", "inherit"] },
+    );
+    try {
+      const exited = once(holder, "exit");
+      await once(holder.stdout, "data");
+      const dbm = new DatabaseManager({ dbPath });
+      dbm.close();
+      await exited;
+    } finally {
+      holder.kill();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("enforces STRICT types, JSON CHECK constraints, and readDb query_only", () => {

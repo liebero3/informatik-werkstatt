@@ -1237,6 +1237,11 @@
     min-height: var(--oide-touch-min, 44px);
   }
 
+  .oide-ctrl-editor-file > select {
+    align-self: flex-start;
+    min-height: var(--oide-touch-min, 44px);
+  }
+
   .oide-ctrl-editor-mode > span {
     flex: 1 1 260px;
     min-width: 0;
