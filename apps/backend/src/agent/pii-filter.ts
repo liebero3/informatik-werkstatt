@@ -98,6 +98,8 @@ const LETTERS_RE = /[\p{L}\p{M}]+/gu;
 /** Splits `LoesungAnna`. */
 const CAMEL_RE =
   /(?:\p{Lu}\p{M}*)+(?!\p{Ll})|(?:\p{Lu}\p{M}*)?(?:\p{Ll}\p{M}*)+|[\p{L}\p{M}]+/gu;
+/** Where `CAMEL_RE` splits an identifier: `LoesungAnna`, `ANNALoesung`. */
+const CAMEL_BORDER_RE = /\p{Ll}\p{M}*\p{Lu}|\p{Lu}\p{M}*\p{Lu}\p{M}*\p{Ll}/u;
 /** Identifiers, and the parts of a path between dots, slashes and hyphens. */
 const RUN_RE = /[\p{L}\p{M}\p{N}_$]+/gu;
 /** What may stand between the words of one name: `Anna A.`, `anna.a`, `Anna_A`, `A., Anna`, `O'Neil`. */
@@ -696,6 +698,13 @@ function isPlaceholderLike(text: string): boolean {
   return /(?:person|nachname)_?\d/i.test(text);
 }
 
+/** Replaces names in the parts of one report. */
+export interface ReportFilter {
+  readonly text: (text: string) => string;
+  /** The file a part is about, under the name the agent sees. */
+  readonly path: (path: string) => string;
+}
+
 /** Pseudonymises the files of one submission; use a new instance for every submission. */
 export class SubmissionPseudonymizer {
   private readonly numbers = new Map<string, number>();
@@ -757,28 +766,37 @@ export class SubmissionPseudonymizer {
   }
 
   /**
-   * Text about the program, such as compiler errors. It may be older than the files and name a
-   * class like `SchmidtLoesung` that has been deleted since: that is read like the name of a file.
+   * For a report about the program, such as compiler errors. It may be older than the files and
+   * name a class like `SchmidtLoesung` that has been deleted since: that is read like the name of
+   * a file. Takes all parts at once, because a path in one part explains the words in the others.
    */
-  redactReport(text: string): string {
+  createReportFilter(texts: readonly string[], paths: readonly string[]): ReportFilter {
     if (this.fileRuns === undefined) {
       this.fileRuns = new Set();
       for (const content of this.contents) {
         addRuns(this.fileRuns, content.text);
       }
     }
-    for (const run of text.normalize("NFC").match(RUN_RE) ?? []) {
-      if (!this.fileRuns.has(run) && /\p{Ll}\p{Lu}/u.test(run)) {
-        this.pathRuns.add(run);
+    for (const report of texts) {
+      const { text } = readable(report, "");
+      for (const run of text.normalize("NFC").match(RUN_RE) ?? []) {
+        if (!this.fileRuns.has(run) && CAMEL_BORDER_RE.test(run)) {
+          this.pathRuns.add(run);
+        }
+      }
+      this.addMentionedPaths(text);
+    }
+    const shownPaths = new Map(this.redactions.map((file) => [file.originalPath, file.path]));
+    for (const path of paths) {
+      if (!shownPaths.has(path)) {
+        addRuns(this.pathRuns, readable(path, "").text);
       }
     }
-    return this.redactText(text);
-  }
-
-  /** The file a report is about, under the name the agent sees. It may be gone, too. */
-  redactReportPath(path: string): string {
-    const file = this.redactions.find(({ originalPath }) => originalPath === path);
-    return file?.path ?? this.redactPath(path);
+    return {
+      text: (text) => this.redactText(text),
+      // The file may be gone, too.
+      path: (path) => shownPaths.get(path) ?? this.redactPath(path),
+    };
   }
 
   redactPath(path: string): string {

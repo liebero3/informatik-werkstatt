@@ -40,6 +40,14 @@ function redact(path: string, content: string, ownerId = 1): string {
   return redactAll([{ path, content }], ownerId)[0]!.content;
 }
 
+function redactReport(pseudonymizer: SubmissionPseudonymizer, text: string): string {
+  return pseudonymizer.createReportFilter([text], []).text(text);
+}
+
+function redactReportPath(pseudonymizer: SubmissionPseudonymizer, path: string): string {
+  return pseudonymizer.createReportFilter([], [path]).path(path);
+}
+
 describe("pseudonymising submissions", () => {
   it("replaces names, account names and addresses of the course", () => {
     expect(
@@ -618,12 +626,12 @@ describe("pseudonymising submissions", () => {
     pseudonymizer.redactFiles([
       { path: "AnnaLoesung.java", content: "class AnnaLoesung { MaxHeap heap; }" },
     ]);
-    expect(pseudonymizer.redactReport("AnnaLoesung.test1: 'MaxHeap' fehlt")).toBe(
+    expect(redactReport(pseudonymizer, "AnnaLoesung.test1: 'MaxHeap' fehlt")).toBe(
       "Person1Loesung.test1: 'MaxHeap' fehlt",
     );
     expect(pseudonymizer.redactText("Siehe AnnaLoesung")).toBe("Siehe Person1Loesung");
     // The file of this class has been deleted since. "max" alone may be anything.
-    expect(pseudonymizer.redactReport("BenLoesung.test1: max, Anna, AnnaLoesung.java")).toBe(
+    expect(redactReport(pseudonymizer, "BenLoesung.test1: max, Anna, AnnaLoesung.java")).toBe(
       "Person2Loesung.test1: max, Person1, Person1Loesung.java",
     );
   });
@@ -634,7 +642,31 @@ describe("pseudonymising submissions", () => {
       { path: "Main.java", content: "// vorher in AnnaLoesung.java\nclass Main {}" },
     ]);
     expect(main!.content).toContain("Person1Loesung.java");
-    expect(pseudonymizer.redactReport("AnnaLoesung.test1")).toBe("Person1Loesung.test1");
+    expect(redactReport(pseudonymizer, "AnnaLoesung.test1")).toBe("Person1Loesung.test1");
+  });
+
+  it("knows a deleted file in every part of a report, whatever comes first", () => {
+    const filter = new SubmissionPseudonymizer(new NameIndex(PEOPLE), 1).createReportFilter(
+      ["package bauer", "package mueller", "in mueller/Stack.java"],
+      ["bauer/Queue.java"],
+    );
+    expect(filter.text("package bauer")).toBe("package nachname2");
+    expect(filter.text("package mueller")).toBe("package nachname3");
+    expect(filter.path("bauer/Queue.java")).toBe("nachname2/Queue.java");
+  });
+
+  it("hides deleted classes that begin with a name in capitals", () => {
+    const pseudonymizer = new SubmissionPseudonymizer(new NameIndex(PEOPLE), 1);
+    expect(redactReport(pseudonymizer, "BAUERLoesung.test1")).toBe("NACHNAME2Loesung.test1");
+  });
+
+  it("hides deleted classes whose name is written with escapes", () => {
+    for (const name of ["Müller", "M\\u00fcller", "M&uuml;ller"]) {
+      const pseudonymizer = new SubmissionPseudonymizer(new NameIndex(PEOPLE), 1);
+      expect(redactReport(pseudonymizer, `expected ${name}Loesung`)).toBe(
+        "expected Nachname2Loesung",
+      );
+    }
   });
 
   it("stays fast on long reports about long files", () => {
@@ -647,10 +679,10 @@ describe("pseudonymising submissions", () => {
       pseudonymizer.redactFiles([{ path: "Main.java", content }]);
       const start = performance.now();
       // The limits of a stored check: 200 tests with name and message, 50 diagnostics.
-      for (let report = 0; report < 450; report += 1) {
-        const text = Array.from({ length: 330 }, (_, word) => words(report * 330 + word)).join(" ");
-        pseudonymizer.redactReport(text.slice(0, 1000));
-      }
+      const texts = Array.from({ length: 450 }, (_, part) =>
+        Array.from({ length: 330 }, (_, word) => words(part * 330 + word)).join(" ").slice(0, 1000),
+      );
+      texts.map(pseudonymizer.createReportFilter(texts, []).text);
       expect(performance.now() - start).toBeLessThan(5_000);
     }
   }, 30_000);
@@ -662,13 +694,13 @@ describe("pseudonymising submissions", () => {
       ...paths.map((path) => ({ path, content: "" })),
       { path: "mueller/MaxHeap.java", content: "", keepPath: true },
     ]);
-    expect(paths.map((path) => pseudonymizer.redactReportPath(path))).toEqual(
+    expect(paths.map((path) => redactReportPath(pseudonymizer, path))).toEqual(
       files.slice(0, 3).map((file) => file.path),
     );
-    expect(pseudonymizer.redactReportPath("mueller/MaxHeap.java")).toBe("mueller/MaxHeap.java");
-    expect(pseudonymizer.redactReportPath("bauer/Queue.java")).toBe("nachname2/Queue.java");
+    expect(redactReportPath(pseudonymizer, "mueller/MaxHeap.java")).toBe("mueller/MaxHeap.java");
+    expect(redactReportPath(pseudonymizer, "bauer/Queue.java")).toBe("nachname2/Queue.java");
     // Classes that have been deleted.
-    expect(pseudonymizer.redactReport("BauerLoesung.test1, MaxLoesung.test1, MaxHeap")).toBe(
+    expect(redactReport(pseudonymizer, "BauerLoesung.test1, MaxLoesung.test1, MaxHeap")).toBe(
       "Nachname2Loesung.test1, Person2Loesung.test1, MaxHeap",
     );
   });
