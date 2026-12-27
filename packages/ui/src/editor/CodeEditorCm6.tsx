@@ -91,6 +91,11 @@ export interface CodeEditorCm6Props {
   readonly breakpoints?: ReadonlySet<number>;
   /** Invoked when the user clicks/taps or activates a breakpoint gutter line. */
   readonly onToggleBreakpoint?: (lineNumber: number) => void;
+  /**
+   * Invoked with all breakpoint lines when an edit has moved or deleted some. Pass `filePath` if
+   * the editor shows several files, so that switching files is not mistaken for an edit.
+   */
+  readonly onBreakpointsMoved?: (lines: readonly number[]) => void;
   /** Optional 1-based line number currently paused in the debugger. */
   readonly activeDebugLine?: number | null;
   readonly extraExtensions?: readonly Extension[];
@@ -208,6 +213,7 @@ export function syncAndReconfigureCollab(
   targetValue: string,
   pendingEmits: string[],
   nextCollab: EditorCollabConfig | undefined,
+  breakpoints: Iterable<number> = [],
 ): void {
   view.dispatch({
     effects: collabCompartment.reconfigure([]),
@@ -225,6 +231,8 @@ export function syncAndReconfigureCollab(
         externalSyncAnnotation.of(true),
         Transaction.addToHistory.of(false),
       ],
+      // Replacing the whole text would otherwise count as deleting every breakpoint.
+      effects: setDebugBreakpoints.of([...breakpoints]),
     });
   }
 
@@ -548,6 +556,7 @@ export function CodeEditorCm6({
   collab,
   breakpoints,
   onToggleBreakpoint,
+  onBreakpointsMoved,
   activeDebugLine = null,
   extraExtensions = [],
   ariaLabel = "Code-Editor",
@@ -569,6 +578,8 @@ export function CodeEditorCm6({
   onApplyQuickFixRef.current = onApplyQuickFix;
   const onToggleBreakpointRef = useRef(onToggleBreakpoint);
   onToggleBreakpointRef.current = onToggleBreakpoint;
+  const onBreakpointsMovedRef = useRef(onBreakpointsMoved);
+  onBreakpointsMovedRef.current = onBreakpointsMoved;
   const breakpointsRef = useRef(breakpoints);
   breakpointsRef.current = breakpoints;
   const activeDebugLineRef = useRef(activeDebugLine);
@@ -668,6 +679,7 @@ export function CodeEditorCm6({
             ? createDebugExtension({
                 interactive: hasBreakpointToggleRef.current,
                 getOnToggleBreakpoint: () => onToggleBreakpointRef.current,
+                getOnBreakpointsMoved: () => onBreakpointsMovedRef.current,
               })
             : [],
         ),
@@ -872,6 +884,7 @@ export function CodeEditorCm6({
             getRole: () => collabRef.current?.role ?? "navigator",
           }
         : undefined,
+      breakpointsRef.current,
     );
   }, [collabEnabled, collabSessionKey, collabStartVersion, collabClientId]);
 
@@ -903,6 +916,7 @@ export function CodeEditorCm6({
           ? createDebugExtension({
               interactive: hasBreakpointToggle,
               getOnToggleBreakpoint: () => onToggleBreakpointRef.current,
+              getOnBreakpointsMoved: () => onBreakpointsMovedRef.current,
             })
           : [],
       ),
@@ -962,7 +976,10 @@ export function CodeEditorCm6({
   }, [activeDebugLine, debugEnabled]);
 
   // Synchronize external value changes without overwriting newer local input or polluting undo history
+  const shownFilePathRef = useRef(filePath);
   useEffect(() => {
+    const isOtherFile = shownFilePathRef.current !== filePath;
+    shownFilePathRef.current = filePath;
     const view = viewRef.current;
     if (view === null) {
       return;
@@ -976,9 +993,19 @@ export function CodeEditorCm6({
           externalSyncAnnotation.of(true),
           Transaction.addToHistory.of(false),
         ],
+        ...(isOtherFile
+          ? { effects: setDebugBreakpoints.of([...(breakpointsRef.current ?? [])]) }
+          : {}),
       });
+      // The debugger may have switched files: the scroll above still used the old document.
+      const debugLine = activeDebugLineRef.current;
+      if (debugLine !== null && debugLine >= 1 && debugLine <= view.state.doc.lines) {
+        view.dispatch({
+          effects: EditorView.scrollIntoView(view.state.doc.line(debugLine).from, { y: "center" }),
+        });
+      }
     }
-  }, [value]);
+  }, [value, filePath]);
 
   const errorCount = normalizedDiagnostics.filter((d) => d.severity === "error").length;
 

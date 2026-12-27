@@ -318,6 +318,8 @@ export interface CollabClientOptions {
   ) => void;
   readonly onSyncStatusChange?: (status: CollabSyncStatus) => void;
   readonly onResync?: (state: CollabFileStateResponse) => void;
+  /** The teacher changed read-only files of the assignment. */
+  readonly onFilesChanged?: () => void;
   readonly onEvicted?: (reason: string) => void;
   readonly onStatusChange?: (status: FetchSseStatus) => void;
   readonly onError?: (error: unknown) => void;
@@ -419,6 +421,7 @@ export class CollabClient {
   private readonly onResyncCb:
     | ((state: CollabFileStateResponse) => void)
     | undefined;
+  private readonly onFilesChangedCb: (() => void) | undefined;
   private readonly onEvictedCb: ((reason: string) => void) | undefined;
   private readonly onStatusChangeCb:
     | ((status: FetchSseStatus) => void)
@@ -474,6 +477,7 @@ export class CollabClient {
     this.onSessionNoteChangeCb = options.onSessionNoteChange;
     this.onSyncStatusChangeCb = options.onSyncStatusChange;
     this.onResyncCb = options.onResync;
+    this.onFilesChangedCb = options.onFilesChanged;
     this.onEvictedCb = options.onEvicted;
     this.onStatusChangeCb = options.onStatusChange;
     this.onErrorCb = options.onError;
@@ -1051,6 +1055,11 @@ export class CollabClient {
     }
 
     switch (event.type) {
+      case "workspace.files_changed":
+        if (event.workspaceId === this.workspaceId) {
+          this.onFilesChangedCb?.();
+        }
+        break;
       case "collab.update":
         if (event.workspaceId === this.workspaceId) {
           this.onRemoteUpdatesCb?.({

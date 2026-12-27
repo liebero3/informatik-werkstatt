@@ -7,6 +7,7 @@ import {
   type ModuleKind,
 } from "@oide/contracts";
 import { DownloadIcon } from "@oide/ui";
+import { getAssignmentOptionLabel } from "./assignment-editor-helpers.js";
 
 export interface ExamListItem {
   readonly id: string;
@@ -355,7 +356,7 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
               <option value="">Quell-Aufgabe wählen…</option>
               {assignments.map((a) => (
                 <option key={a.id} value={a.slug}>
-                  {a.title} ({a.slug})
+                  {getAssignmentOptionLabel(a)} ({a.slug})
                 </option>
               ))}
             </select>

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   COLLAB_SESSION_NOTE_MAX_LENGTH,
+  isHiddenTestConventionPath,
   type CollabChangeSetJson,
   type CollabFileStateResponse,
   type CollabHandoverRequestState,
@@ -29,6 +30,8 @@ const MAX_CHANGESET_INSERT_BYTES = 128 * 1024;
 const MAX_PRESENCE_FILE_PATH_LENGTH = 120;
 const MAX_PRESENCE_LINE = 1_000_000;
 const MAX_PRESENCE_COLUMN = 100_000;
+/** Identical for missing and hidden files, so nobody can probe ids for hidden tests. */
+const FILE_NOT_FOUND_MESSAGE = "File not found";
 // eslint-disable-next-line no-control-regex
 const COLLAB_CONTROL_CHARS_RE = /[\x00-\x1f\x7f]+/g;
 
@@ -38,17 +41,6 @@ function sanitizeCollabText(raw: string, maxLength: number): string {
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, maxLength);
-}
-
-function isHiddenTestConventionPath(filePath: string): boolean {
-  const segments = filePath.toLowerCase().split("/");
-  return segments.some(
-    (s) =>
-      s === "hidden_tests" ||
-      s === "hidden-tests" ||
-      s === ".hidden-tests" ||
-      s === "__hidden_tests__",
-  );
 }
 
 export class CollabError extends Error {
@@ -520,7 +512,7 @@ export class CollabAuthority {
       return;
     }
     if (!isStaff) {
-      throw new CollabError("file_not_found", 404, "File not found");
+      throw new CollabError("file_not_found", 404, FILE_NOT_FOUND_MESSAGE);
     }
     throw new CollabError(
       "hidden_test_collab_forbidden",
@@ -545,7 +537,7 @@ export class CollabAuthority {
       throw new CollabError(
         "file_not_found",
         404,
-        `File ${fileId} not found in workspace ${session.workspaceId}`,
+        FILE_NOT_FOUND_MESSAGE,
       );
     }
 
@@ -566,6 +558,22 @@ export class CollabAuthority {
     };
     session.files.set(fileId, fileDoc);
     return fileDoc;
+  }
+
+  /** Text of a jointly edited file while the database does not have it yet. */
+  readUnsavedContent(workspaceId: number, fileId: number): string | undefined {
+    const fileDoc = this.sessions.get(workspaceId)?.files.get(fileId);
+    return fileDoc !== undefined && fileDoc.dirtyRevision > fileDoc.flushedRevision
+      ? fileDoc.doc
+      : undefined;
+  }
+
+  /** Drops cached documents whose rows were replaced; the next access reads the new row. */
+  forgetFiles(workspaceId: number, fileIds: readonly number[]): void {
+    const files = this.sessions.get(workspaceId)?.files;
+    for (const fileId of fileIds) {
+      files?.delete(fileId);
+    }
   }
 
   private scheduleFlush(session: WorkspaceCollabSession): void {
@@ -894,7 +902,7 @@ export class CollabAuthority {
       throw new CollabError(
         "file_not_found",
         404,
-        `File ${fileId} not found in workspace ${workspaceId}`,
+        FILE_NOT_FOUND_MESSAGE,
       );
     }
     this.assertNotHiddenTest(row.is_hidden_test === 1, isStaff);
@@ -1017,6 +1025,10 @@ export class CollabAuthority {
     const fileRow = this.readWorkspaceFileRow(params.workspaceId, params.fileId);
     if (fileRow !== undefined && fileRow.is_hidden_test === 1) {
       this.assertNotHiddenTest(true, params.isStaff === true);
+    }
+
+    if (fileRow === undefined && params.isStaff !== true) {
+      throw new CollabError("file_not_found", 404, FILE_NOT_FOUND_MESSAGE);
     }
 
     let safeFilePath: string | undefined;

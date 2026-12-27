@@ -699,7 +699,7 @@ describe("SpeedGrader 2.0 Course Submissions & Feedback Routes", () => {
     };
     expect(studentFiltered.upcomingDue.map((d) => d.assignmentId)).toEqual([assignment.id]);
 
-    // Course teacher still sees draft and archived assignments in home-summary
+    // Course teacher still sees draft assignments in home-summary, but archived ones are done
     const teacherRes = await backend.app.inject({
       method: "GET",
       url: "/api/v2/courses/home-summary",
@@ -711,8 +711,48 @@ describe("SpeedGrader 2.0 Course Submissions & Feedback Routes", () => {
     };
     expect(teacherBody.upcomingDue.map((d) => d.assignmentId)).toEqual([
       draftAssign.id,
-      archivedAssign.id,
       assignment.id,
     ]);
+
+    // Eight old archived due dates (the size of the list) must not push out the current ones.
+    for (let i = 0; i < 8; i += 1) {
+      const old = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${course.id}/assignments`,
+        headers: teacherHeaders,
+        payload: {
+          slug: `q1-home/alt-${i}`,
+          title: `Alt ${i}`,
+          moduleKind: "sql",
+          dueAt: `2025-01-0${i + 1}T10:00:00.000Z`,
+        },
+      });
+      const { id } = old.json() as { id: string };
+      const detail = await backend.app.inject({
+        method: "GET",
+        url: `/api/v2/assignments/${id}`,
+        headers: teacherHeaders,
+      });
+      const archived = await backend.app.inject({
+        method: "PATCH",
+        url: `/api/v2/assignments/${id}`,
+        headers: teacherHeaders,
+        payload: {
+          expectedUpdatedAt: (detail.json() as { updatedAt: string }).updatedAt,
+          visibility: "archived",
+        },
+      });
+      expect(archived.statusCode).toBe(200);
+    }
+    const teacherLater = await backend.app.inject({
+      method: "GET",
+      url: "/api/v2/courses/home-summary",
+      headers: teacherHeaders,
+    });
+    expect(
+      (teacherLater.json() as { upcomingDue: Array<{ assignmentId: string }> }).upcomingDue.map(
+        (d) => d.assignmentId,
+      ),
+    ).toEqual([draftAssign.id, assignment.id]);
   });
 });
