@@ -193,7 +193,11 @@ export function substituteTypeParams(
     if (bound === type.bound || bound === null) return type;
     // `? extends T` for a `T` that is itself unknown is just as unknown.
     if (bound.kind === "wildcard") {
-      if (bound.fixed === undefined) return bound.isLower === type.isLower ? bound : { ...type, bound: null };
+      if (bound.fixed === undefined) {
+        // What fits `extends` of the `T` says something about `? extends T`, but nothing about `? super T`.
+        if (type.isLower) return { ...type, bound: bound.isLower ? bound.bound : null };
+        return bound.isLower ? { ...type, bound: bound.limit ?? null } : bound;
+      }
       // An `ArrayList<? super T>` for a `Box<? extends Number>` has to take every `Number` to be sure.
       if (type.isLower) return { ...type, bound: upperBound(bound) };
       return bound.isLower ? { ...type, bound: bound.bound } : bound;
@@ -421,7 +425,7 @@ function isSameTypeArg(a: JavaType, b: JavaType, rel: TypeRelations): boolean {
     aArgs.every((arg, i) => {
       const other = bArgs[i]!;
       if (arg.kind !== "wildcard" || other.kind !== "wildcard") return isSameTypeArg(arg, other, rel);
-      return arg.fixed === undefined && !arg.isLower && !other.isLower && sameType(upperBound(arg), upperBound(other));
+      return containsTypeArg(arg, other, rel) && containsTypeArg(other, arg, rel);
     })
   );
 }
@@ -434,9 +438,27 @@ export function containsTypeArg(target: JavaType, source: JavaType, rel: TypeRel
   if (target.bound === null) return true;
   if (target.isLower) {
     const lower = source.kind !== "wildcard" ? source : source.isLower ? source.bound : null;
-    return lower !== null && isAssignableStrict(lower, target.bound, rel);
+    return lower !== null && isSubtypeOf(lower, target.bound, rel);
   }
-  return isAssignableStrict(target.bound, upperBound(source), rel);
+  return isSubtypeOf(target.bound, upperBound(source), rel);
+}
+
+/**
+ * Whether every object of type `source` is one of type `target`, too. Other than for a value, a raw
+ * `ArrayList` between `<` and `>` does not count as an `ArrayList<String>` (JLS §4.10.2, §5.1.9).
+ */
+export function isSubtypeOf(target: JavaType, source: JavaType, rel: TypeRelations): boolean {
+  if (target.kind === "array" && source.kind === "array" && target.element.kind !== "primitive" && source.element.kind !== "primitive") {
+    return isSubtypeOf(target.element, source.element, rel);
+  }
+  if (target.kind === "class" && target.typeArgs !== undefined && source.kind === "class" && !isOpen(source)) {
+    if (rel.asSuper(source, target.name)?.typeArgs === undefined) return false;
+  }
+  return isAssignableStrict(target, source, rel);
+}
+
+function isOpen(type: ClassType): boolean {
+  return type.openness !== undefined || type.choices !== undefined;
 }
 
 /**
@@ -514,19 +536,44 @@ function areDistinct(
 ): boolean {
   if (a.kind === "error" || b.kind === "error") return false;
   if (b.kind === "wildcard" && a.kind !== "wildcard") return areDistinct(b, a, rel, isPossible);
+  // What a type parameter stands for is not known here, only what it `extends`.
+  const canBelong = (sub: JavaType, sup: JavaType): boolean =>
+    isTypeParam(sub) || isTypeParam(sup) ? isPossible(sup, sub) : couldBeSubtype(sup, sub, rel, isPossible);
   if (a.kind === "wildcard") {
     const other = b.kind === "wildcard" ? b.bound : b;
     if (a.bound === null || other === null) return false;
-    const isOtherLower = b.kind === "wildcard" && b.isLower;
-    if (a.isLower) return !isOtherLower && !isPossible(other, a.bound);
-    return isOtherLower ? !isPossible(a.bound, other) : !isPossible(a.bound, other) && !isPossible(other, a.bound);
+    if (b.kind !== "wildcard") return a.isLower ? !canBelong(a.bound, b) : !canBelong(b, a.bound);
+    if (a.isLower !== b.isLower) return a.isLower ? !canBelong(a.bound, other) : !canBelong(other, a.bound);
+    return !a.isLower && !isPossible(a.bound, other) && !isPossible(other, a.bound);
   }
-  if (a.kind === "class" && b.kind === "class") {
-    if (a.typeParam !== undefined || b.typeParam !== undefined) return false;
-    if (!typesEqual(a, b)) return true;
-    return (a.typeArgs ?? []).some((arg, i) => b.typeArgs?.[i] !== undefined && areDistinct(arg, b.typeArgs[i], rel, isPossible));
+  if (isTypeParam(a) && isTypeParam(b)) return false;
+  if (isTypeParam(a) || isTypeParam(b)) {
+    const [one, two] = [a, b].map((type) => withoutTypeParams(type, rel));
+    const isBelow = (sub: JavaType, sup: JavaType): boolean => isAssignableStrict(erasedType(sup), erasedType(sub), rel);
+    return !(isTypeParam(a) && isBelow(two!, one!)) && !(isTypeParam(b) && isBelow(one!, two!));
   }
-  return !sameType(a, b);
+  return !couldBeSame(a, b, rel, isPossible);
+}
+
+function isTypeParam(type: JavaType): boolean {
+  return type.kind === "class" && type.typeParam !== undefined;
+}
+
+/** Whether both can be the same type once it is known what stands for type parameters and for the `?` of the cast. */
+function couldBeSame(a: JavaType, b: JavaType, rel: TypeRelations, isPossible: (target: JavaType, source: JavaType) => boolean): boolean {
+  if (isSameTypeArg(a, b, rel) || isTypeParam(a) || isTypeParam(b)) return true;
+  const [isUnknown, isOtherUnknown] = [a, b].map((type) => type.kind === "wildcard" && type.origin !== undefined);
+  if (isUnknown || isOtherUnknown) return (isUnknown === isOtherUnknown || (a.kind === "wildcard") !== (b.kind === "wildcard")) && !areDistinct(a, b, rel, isPossible);
+  if (a.kind === "array" && b.kind === "array") return couldBeSame(a.element, b.element, rel, isPossible);
+  if (a.kind !== "class" || b.kind !== "class" || a.name !== b.name || a.typeArgs?.length !== b.typeArgs?.length) return false;
+  return a.typeArgs !== undefined && a.typeArgs.every((arg, i) => couldBeSame(arg, b.typeArgs![i]!, rel, isPossible));
+}
+
+function couldBeSubtype(target: JavaType, source: JavaType, rel: TypeRelations, isPossible: (target: JavaType, source: JavaType) => boolean): boolean {
+  if (isSubtypeOf(target, source, rel)) return true;
+  if (target.kind !== "class" || source.kind !== "class") return couldBeSame(target, source, rel, isPossible);
+  const seen = rel.asSuper(source, target.name);
+  return seen !== null && couldBeSame(target, seen, rel, isPossible);
 }
 
 /** The class a cast to this type checks at run time (JLS §4.6). */
@@ -543,6 +590,13 @@ export function erasedType(t: JavaType): JavaType {
 /** What a type parameter `extends`, for all other types the type itself. */
 function withoutTypeParams(type: JavaType, rel: TypeRelations): JavaType {
   return type.kind === "class" && type.typeParam !== undefined ? withoutTypeParams(rel.boundOf(type.typeParam), rel) : type;
+}
+
+/** `Lists<?>` is a `Box<ArrayList<X>>` of one certain unknown type `X`, not a `Box<ArrayList<?>>` (JLS §5.1.10). */
+function withUnknownArgs(type: JavaType): JavaType {
+  if (type.kind !== "class" || type.typeArgs?.some((arg) => arg.kind === "wildcard") !== true) return type;
+  const typeArgs = type.typeArgs.map((arg, i) => (arg.kind === "wildcard" ? { ...arg, origin: arg.origin ?? `${type.name}.${i}` } : arg));
+  return { ...type, typeArgs };
 }
 
 /**
@@ -574,13 +628,15 @@ export function canCast(
     return canCast((target as typeof to).element, (source as typeof from).element, rel, isInterface, isFinalClass);
   }
   if (target.kind === "class" && source.kind === "class") {
-    const [ownTarget, ownSource] = [withoutTypeParams(target, rel), withoutTypeParams(source, rel)];
+    const [ownTarget, ownSource] = [target, source].map((type) => withUnknownArgs(withoutTypeParams(type, rel))) as [JavaType, JavaType];
     if (ownTarget.kind === "class" && ownSource.kind === "class") {
       const seen = rel.asSuper(ownSource, ownTarget.name) ?? ownTarget;
       const wanted = seen === ownTarget ? (rel.asSuper(ownTarget, ownSource.name) ?? ownTarget) : ownTarget;
       const other = seen === ownTarget ? ownSource : seen;
       const isPossible = (a: JavaType, b: JavaType): boolean => canCast(a, b, rel, isInterface, isFinalClass);
-      if (wanted.name === other.name && areDistinct(wanted, other, rel, isPossible)) return false;
+      const isDistinct = (arg: JavaType, i: number): boolean =>
+        other.typeArgs?.[i] !== undefined && areDistinct(arg, other.typeArgs[i], rel, isPossible);
+      if (wanted.name === other.name && wanted.typeArgs?.some(isDistinct) === true) return false;
     }
     if (rel.isSubclass(target.name, source.name) || rel.isSubclass(source.name, target.name)) return true;
     // JLS §5.5.1: Narrowing reference conversion between interfaces and non-final classes
@@ -607,7 +663,7 @@ export function binaryNumericPromotion(a: JavaType, b: JavaType): JavaType {
 
 /**
  * JLS §15.12.2.5 pairwise specificity: returns `true` iff every parameter type
- * of `moreSpecific` is strictly assignable (without boxing) to the corresponding parameter type of `lessSpecific`.
+ * of `moreSpecific` is a subtype (or narrower primitive type) of the corresponding parameter type of `lessSpecific`.
  */
 export function isParamsMoreSpecific(
   moreSpecific: readonly JavaType[],
@@ -616,6 +672,6 @@ export function isParamsMoreSpecific(
 ): boolean {
   return (
     moreSpecific.length === lessSpecific.length &&
-    moreSpecific.every((type, i) => isAssignableStrict(lessSpecific[i]!, type, rel))
+    moreSpecific.every((type, i) => isSubtypeOf(lessSpecific[i]!, type, rel))
   );
 }

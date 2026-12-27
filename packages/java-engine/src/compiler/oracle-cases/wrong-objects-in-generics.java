@@ -36,9 +36,15 @@ public class Main {
     Box<String> text = new Box<>("a");
     Box raw = text;
     Box<Integer> number = raw;
+    Box<Dog> dog = new Box<>(new Dog());
+    Box<Dog> otherDog = new Box<>(new Dog());
+    Box rawDog = dog;
+    Box rawOtherDog = otherDog;
 
     void use(int i) {
       raw.value = 5;
+      rawDog.value = new Cat();
+      rawOtherDog.value = new Cat();
       switch (i) {
         case 0 -> { String s = label.getOwn(); System.out.println(s.length()); }
         case 1 -> System.out.println(label.own + "!");
@@ -57,13 +63,20 @@ public class Main {
         case 14 -> { Object o = i > 0 ? text.value : null; System.out.println(o); }
         case 15 -> { raw.all = new Integer[] { 1 }; text.all[0] += "!"; System.out.println("done"); }
         case 16 -> { raw.value = "five"; number.value++; System.out.println("done"); }
+        case 17 -> System.out.println("" + (dog.value = otherDog.value));
+        case 18 -> System.out.println("" + (i > 0 ? dog.value : null));
+        case 19 -> System.out.println("" + (i > 0 ? dog.value : new Dog()));
+        case 20 -> System.out.println("" + switch (i) { case 20 -> dog.value; default -> null; });
+        case 21 -> { dog.value = i > 0 ? otherDog.value : null; System.out.println("" + dog.value); }
+        case 22 -> { Object o = (dog.value = otherDog.value); System.out.println(o); }
+        case 23 -> { Object o = (Object) (i > 0 ? dog.value : null); System.out.println(o); }
         default -> { raw.value = "five"; number.value += 1; System.out.println("done"); }
       }
     }
   }
 
   public static void main(String[] args) {
-    for (int i = 0; i < 18; i++) {
+    for (int i = 0; i < 25; i++) {
       System.out.print(i + ": ");
       try {
         new Uses().use(i);

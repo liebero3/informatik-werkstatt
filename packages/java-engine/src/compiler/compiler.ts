@@ -140,6 +140,11 @@ export class UntranslatableProgramError extends Error {
   }
 }
 
+/** `c ? a : b`, whose values go to a place on their own (JLS §15.25). */
+function isChoice(node: SyntaxNode): boolean {
+  return withoutParentheses(node).kind === SyntaxKind.TernaryExpr;
+}
+
 /** The program is larger than the bytecode allows. The texts belong into `diagUnsupportedSyntax`. */
 class LimitError extends Error {
   readonly feature: string;
@@ -1821,7 +1826,7 @@ class JavaBytecodeCompiler {
     for (const [clsName, layout] of this.classLayouts.entries()) {
       if (layout.classSym.isInterface || layout.classSym.isAbstract === true) continue;
       if (!this.model.isSubtype(clsName, baseClass)) continue;
-      const resolved = this.methods.resolve(clsName, methodSym);
+      const resolved = this.methods.resolveAtRunTime(clsName, methodSym);
       if (resolved !== null && hasBody(resolved)) {
         out.push({ classId: layout.classId, method: resolved });
       }
@@ -2314,7 +2319,7 @@ class JavaBytecodeCompiler {
         const expr = stmt.children()[0];
         if (target?.kind !== "switchExpression" || !expr) throw this.untranslated(stmt);
         this.beginStep(fb, line);
-        this.compileValue(fb, regs, expr, target.dst, target.exprType);
+        this.compileYieldedValue(fb, regs, expr, target.dst, target.exprType);
         this.emitFinallyBlocks(fb, regs, index + 1);
         fb.emitJmp(target.endLabel);
         return;
@@ -2712,7 +2717,7 @@ class JavaBytecodeCompiler {
           }
           if (result) {
             this.beginBranch(fb, selector, child);
-            this.compileValue(fb, regs, child, result.dst, result.exprType);
+            this.compileYieldedValue(fb, regs, child, result.dst, result.exprType);
           } else {
             this.beginStep(fb, this.lineAt(child.span.from));
             this.compileUnusedExpression(fb, regs, child);
@@ -2833,6 +2838,15 @@ class JavaBytecodeCompiler {
     this.emitConvert(fb, regs, dst, dst, actual, type);
   }
 
+  /**
+   * `compileValue` for the value of a `switch`. Java makes sure that it is of its own type before it
+   * goes anywhere, even to an `Object`; only `c ? a : b` leaves that to the place.
+   */
+  private compileYieldedValue(fb: FunctionBuilder, regs: RegAllocator, node: SyntaxNode, dst: number, type: JavaType): void {
+    const actual = this.compileExpression(fb, regs, node, dst, isChoice(node) ? type : undefined);
+    this.emitConvert(fb, regs, dst, dst, actual, type);
+  }
+
   /** The instruction emitted last fails if the object in `reg` is `null`. `action`: see `NullMessages`. */
   private noteNullCheck(fb: FunctionBuilder, regs: RegAllocator, reg: number, action: string): void {
     if (this.nullMessages === null || this.currentLineIndex === null) return;
@@ -2950,7 +2964,8 @@ class JavaBytecodeCompiler {
         regs.endScopeInBranch(this.patternVarNamesOutOfScope(children[0]!, true));
         this.beginBranch(fb, children[0]!, children[1]!);
         // A choice between numbers is one itself; otherwise each value goes to the place on its own (JLS §15.25).
-        const branchPlace = exprType.kind === "primitive" || isWrapperType(exprType) ? exprType : place;
+        // In `"" + (c ? a : b)` there is no place that says anything about the type.
+        const branchPlace = place === null || exprType.kind === "primitive" || isWrapperType(exprType) ? exprType : place;
         const t1 = this.compileExpression(fb, regs, children[1]!, dst, branchPlace);
         this.emitConvert(fb, regs, dst, dst, t1, exprType);
         fb.emitJmp(endLabel);
@@ -2970,7 +2985,7 @@ class JavaBytecodeCompiler {
       case SyntaxKind.CastExpr: {
         const inner = node.children()[node.children().length - 1]!;
         const isCheck = exprType.kind !== "primitive";
-        const srcType = this.compileExpression(fb, regs, inner, dst, isCheck ? exprType : undefined);
+        const srcType = this.compileExpression(fb, regs, inner, dst, isCheck && !isChoice(inner) ? exprType : undefined);
         const isKnown =
           srcType.kind === "primitive" ||
           srcType.kind === "null" ||
@@ -4712,8 +4727,9 @@ class JavaBytecodeCompiler {
     } else if (sym?.kind === "field") {
       const objReg = this.compileFieldOwner(fb, regs, lhsNode, sym.symbol);
       if (opTok.kind === TokenKind.Assign) {
-        // A field of type `T` takes any object, also in a `Box<String>`.
-        const type = this.compileExpression(fb, regs, rhsNode, rhsReg, lhsType.kind === "primitive" ? lhsType : sym.symbol.type);
+        // A field of type `T` takes any object, also in a `Box<String>`. Only `c ? a : b` has to give a `String`.
+        const isExact = lhsType.kind === "primitive" || isChoice(rhsNode);
+        const type = this.compileExpression(fb, regs, rhsNode, rhsReg, isExact ? lhsType : sym.symbol.type);
         this.emitConvert(fb, regs, rhsReg, rhsReg, type, lhsType);
         this.emitFieldWrite(fb, regs, sym.symbol, objReg, rhsReg);
         fb.emitABC(OpCode.MOV, dst, rhsReg, 0);
@@ -4815,7 +4831,10 @@ class JavaBytecodeCompiler {
 
   /** Whether `node` reads something like the `T` of a `Box<Dog>`: only a check would tell if it is a `Dog`. */
   private isErasedRead(node: SyntaxNode): boolean {
-    const symbol = this.getResolvedSymbol(withoutParentheses(node));
+    const read = withoutParentheses(node);
+    // `box.value = other.value` has the value of the field, which can take any object.
+    if (read.kind === SyntaxKind.AssignmentExpr) return this.isErasedRead(read.children()[0]!);
+    const symbol = this.getResolvedSymbol(read);
     const declared =
       symbol?.kind === "field" ? symbol.symbol.type : symbol?.kind === "method" ? symbol.symbol.returnType : null;
     if (declared === null) return false;

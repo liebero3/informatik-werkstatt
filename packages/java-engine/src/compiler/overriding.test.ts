@@ -9,7 +9,7 @@ import { compileAndRunJavaWithStdlib, getStdlibSources } from "../stdlib/index.j
 /**
  * Pairs of a method and one of the same name in a subclass, and of a generic type and another one
  * its values are checked for: which of them Java refuses, and which method a call runs
- * (JLS §4.8, §8.4.2, §8.4.5, §8.4.8, §15.20.2).
+ * (JLS §4.8, §8.4.2, §8.4.5, §8.4.8, §15.12.4.4, §15.20.2).
  */
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
 
@@ -130,7 +130,73 @@ function overridingLine({ classes, superArgs }: Pairs, inherited: Method, own: M
   };
 }
 
-/** Name of a group -> for each row a letter per column: `x` if Java refuses it, otherwise `o` for the own and `i` for the inherited method. */
+/** With one parameter, first with and then without anything in angle brackets. */
+const TYPED = [
+  "f(ArrayList<String> x)", "f(ArrayList<Integer> x)", "f(ArrayList<?> x)", "f(Comparable<String> x)", "<A> f(A x)", "<A extends Number> f(A x)",
+  "<A extends Comparable<A>> f(A x)", "<A> f(ArrayList<A> x)", "<A extends Number> f(ArrayList<A> x)", "<A extends ArrayList<String>> f(A x)",
+];
+const ERASED = ["f(ArrayList x)", "f(Comparable x)", "f(Object x)", "f(Number x)", "f(String x)"];
+
+interface Calls {
+  /** The interface around the second method, `{}` is the method. */
+  readonly face: string;
+  /** Behind the name of the superclass, its declaration and in `extends`. */
+  readonly base: readonly [string, string];
+  readonly inherited: readonly string[];
+  readonly defaults: readonly string[];
+}
+
+/**
+ * Not here: two methods that differ although Java cannot tell them apart at run time, like `f(T)` of a
+ * `Box<String>` and `f(Object)`. The workshop refuses them (JLS §8.4.8.3), while javac lets them pass.
+ */
+const CALLS: Readonly<Record<string, Calls>> = {
+  "typed method, erased default": { face: "interface Face {}", base: ["", ""], inherited: TYPED, defaults: ERASED },
+  "erased method, typed default": { face: "interface Face {}", base: ["", ""], inherited: ERASED, defaults: [...TYPED, ...ERASED] },
+  "typed method, erased default between": {
+    face: "interface Upper<T> { default void f(T x) { System.out.println('u'); } } interface Face extends Upper<String> {}",
+    base: ["", ""], inherited: ["<A> f(A x)", "f(Object x)", "f(String x)", "f(ArrayList x)"], defaults: ["f(String x)", "f(Object x)"],
+  },
+  "method of a Box<String>": {
+    face: "interface Face {}", base: ["<T>", "<String>"], inherited: ["f(T x)", "f(ArrayList<T> x)", "<A extends T> f(A x)"], defaults: ["f(ArrayList x)", "f(Number x)", "f(String x)", "f(ArrayList<String> x)"],
+  },
+  "method of a raw Box": { face: "interface Face {}", base: ["<T>", ""], inherited: ["f(T x)", "f(ArrayList<T> x)"], defaults: [...ERASED, ...TYPED.slice(0, 2)] },
+};
+
+/** What is in front of `.f(...)`; the methods the calls name are not always the ones they run. */
+const RECEIVERS = {
+  "the class": { type: "Sub", isForDefault: false },
+  "the class with a value for the default": { type: "Sub", isForDefault: true },
+  "the superclass": { type: "Base", isForDefault: false },
+  "the interface": { type: "Face", isForDefault: true },
+  "the interface above": { type: "Upper<String>", isForDefault: true },
+  "super": { type: "super", isForDefault: false },
+} as const;
+
+function valueFor(signature: string): string {
+  if (signature.includes("ArrayList")) return signature.includes("<A extends ArrayList") ? "new ArrayList<String>()" : "new ArrayList()";
+  if (signature.includes("Number")) return "(Number) 5";
+  return /Object|<A> f\(A/.test(signature) ? '(Object) "text"' : '"text"';
+}
+
+/** `Sub` inherits a method from `Base` and a `default` one from `Face`. */
+function callLine({ face, base }: Calls, inherited: string, own: string, receiver: keyof typeof RECEIVERS, i: number): Line {
+  const method = (signature: string, modifier: string, text: string): string =>
+    `${modifier} ${signature.replace("f(", "void f(")} { System.out.println("${text}"); }`;
+  const { type, isForDefault } = RECEIVERS[receiver];
+  const value = valueFor(isForDefault ? own : inherited);
+  const isSuper = type === "super";
+  const named = (text: string): string => text.replaceAll("'", '"').replace(/\b(Sub|Base|Face|Upper)\b/g, `$1${i}`);
+  return {
+    declaration: named(
+      `class Base${base[0]} { ${method(inherited, "public", "i")} } ${face.replace("{}", `{ ${method(own, "default", "d")} }`)} ` +
+        `class Sub extends Base${base[1]} implements Face { ${isSuper ? `void callSuper() { super.f(${value}); }` : ""} }`,
+    ),
+    call: named(isSuper ? "new Sub().callSuper();" : `{ ${type} object = new Sub(); object.f(${value}); }`),
+  };
+}
+
+/** Name of a group -> for each row a letter per column: `x` if Java refuses it, otherwise `o` for the own, `i` for the inherited method, `d` and `u` for default ones. */
 type Expected = Record<string, Record<string, string>>;
 const EXPECTED_FILE = join(dirname(fileURLToPath(import.meta.url)), "overriding.expected.json");
 const IS_UPDATE = process.env.OIDE_UPDATE_JAVA_ORACLE === "1";
@@ -148,7 +214,9 @@ async function resultsOf(lines: readonly Line[], run: Run): Promise<string> {
   for (let from = 0; from < lines.length; from += 150) {
     const chunk = lines.slice(from, from + 150);
     const { errorLines } = await run(programOf(chunk));
-    const wrong = new Set(errorLines.map((line) => line - 2));
+    // The errors are in the declarations or in `main`, which has a line for each of them, too.
+    const beforeMain = chunk.length + GENERIC_CLASSES.split("\n").length + 1;
+    const wrong = new Set(errorLines.map((line) => (line - 2 < chunk.length ? line - 2 : line - 2 - beforeMain)));
     expect([...wrong].filter((i) => i < 0 || i >= chunk.length), "an error outside of all pairs").toEqual([]);
     const valid = await run(programOf(chunk.filter((_, i) => !wrong.has(i))));
     expect(valid.errorLines, programOf(chunk.filter((_, i) => !wrong.has(i)))).toEqual([]);
@@ -210,6 +278,22 @@ describe("generic methods and types in subclasses are accepted or refused like i
       );
       await check(group, rows, pairs.own.map(label));
     });
+  }
+
+  for (const [group, calls] of Object.entries(CALLS)) {
+    for (const receiver of Object.keys(RECEIVERS) as (keyof typeof RECEIVERS)[]) {
+      if (receiver === "the interface above" && !calls.face.includes("Upper")) continue;
+      it(`calls on ${receiver}: ${group}`, async () => {
+        let count = 0;
+        const rows = new Map(
+          calls.inherited.map((inherited) => [
+            inherited,
+            calls.defaults.map((own) => callLine(calls, inherited, own, receiver, count++)),
+          ]),
+        );
+        await check(`calls on ${receiver}: ${group}`, rows, calls.defaults);
+      });
+    }
   }
 
   for (const [group, use] of Object.entries({ instanceof: "boolean is = x instanceof TARGET;", cast: "TARGET y = (TARGET) x;" })) {

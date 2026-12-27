@@ -19,6 +19,11 @@ function substitution(cls: ClassSymbol, typeArgs: readonly JavaType[]): Readonly
   return new Map(cls.allTypeParams.map((tp, i) => [tp.key, typeArgs[i] ?? erasedType(tp.bound)]));
 }
 
+function hasSameErasure(a: MethodSymbol, b: MethodSymbol): boolean {
+  const erasure = (m: MethodSymbol): string => signature(m.name, [m.returnType, ...m.params.map((p) => p.type)]);
+  return a.name === b.name && a.params.length === b.params.length && erasure(a) === erasure(b);
+}
+
 /** A method, field or constructor. */
 export type Member = Pick<MethodSymbol, "className"> & { readonly isStatic?: boolean };
 
@@ -77,6 +82,34 @@ export class MethodResolver {
    */
   resolve(className: string, method: MethodSymbol): MethodSymbol | null {
     return this.resolveInClasses(className, method) ?? this.interfaceMethods(className, method)[0] ?? null;
+  }
+
+  /**
+   * What a call of `method` really runs. Next to `f(ArrayList<String>)` of a superclass, a `default`
+   * `f(ArrayList)` stays a method of its own (JLS §8.4.2), but objects cannot tell them apart: they
+   * look for the name and the types without anything in angle brackets, and in the superclasses first.
+   */
+  resolveAtRunTime(className: string, method: MethodSymbol): MethodSymbol | null {
+    const found = this.resolve(className, method);
+    if (found === null || this.classes.get(found.className)?.isInterface !== true) return found;
+    for (const cls of this.classChain(className)) {
+      const hiding = cls.methods.find((m) => !m.isStatic && m.isPrivate !== true && hasSameErasure(m, method));
+      if (hiding !== undefined) return this.resolve(className, hiding);
+    }
+    return found;
+  }
+
+  /**
+   * Whether a class finds the inherited `method` when a call of `other` looks for its name and types: they are the
+   * same without anything in angle brackets, or `method` already replaces one with these types in a superclass.
+   */
+  isFoundAtRunTime(className: string, method: MethodSymbol, other: MethodSymbol): boolean {
+    if (hasSameErasure(method, other)) return true;
+    const superName = this.classes.get(className)?.superClassName;
+    if (superName === null || superName === undefined) return false;
+    return [...this.classChain(superName), ...this.superInterfaces(superName)].some((cls) =>
+      cls.methods.some((m) => hasSameErasure(m, other) && this.resolve(superName, m) === method),
+    );
   }
 
   /**

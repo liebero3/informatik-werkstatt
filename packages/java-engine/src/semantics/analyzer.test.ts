@@ -285,6 +285,9 @@ describe("@oide/java-engine/semantics", () => {
     ["class Box<T> { static class Node { } Box<String>.Node n; }", "Schreibe 'Box.Node'."],
     ["class Box<T> { class Node<S> { } } class Use { Box.Node<String> n; }", "J201 'Box' braucht einen Typ in spitzen Klammern, hier steht keiner."],
     ["class Box<T> { class Node<S> { } } class Use { Box<String>.Node n; }", "J201 'Node' braucht einen Typ in spitzen Klammern, hier steht keiner."],
+    ["class Box<T> { } class Use { Box<> b; }", "J201 'Box' braucht einen Typ in spitzen Klammern, hier steht keiner."],
+    ["class Box<T> { class Node { } } class Use { Object o = new Box<>.Node(); }", "J201 'Box' braucht einen Typ in spitzen Klammern, hier steht keiner."],
+    ["class Box<T> { } class Use { Box<Box<>> b; }", "J201 'Box' braucht einen Typ in spitzen Klammern, hier steht keiner."],
   ])("explains what belongs to the objects of a generic class: %s", (source, hint) => {
     const [first, ...others] = analyzeProgram([{ uri: "ws:///Box.java", source }]).diagnostics;
     expect(others).toEqual([]);

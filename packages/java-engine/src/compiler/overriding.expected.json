@@ -92,6 +92,182 @@
   "<A> Object[] f(A x)": "xxoxxxxxxoox",
   "<A> Comparable<A> f(A x)": "xxxxxxxxoxxo"
  },
+ "calls on the class: typed method, erased default": {
+  "f(ArrayList<String> x)": "iiiii",
+  "f(ArrayList<Integer> x)": "iiiii",
+  "f(ArrayList<?> x)": "iiiii",
+  "f(Comparable<String> x)": "iiiid",
+  "<A> f(A x)": "iiiii",
+  "<A extends Number> f(A x)": "iiiii",
+  "<A extends Comparable<A>> f(A x)": "iiiid",
+  "<A> f(ArrayList<A> x)": "iiiii",
+  "<A extends Number> f(ArrayList<A> x)": "iiiii",
+  "<A extends ArrayList<String>> f(A x)": "iiiii"
+ },
+ "calls on the class with a value for the default: typed method, erased default": {
+  "f(ArrayList<String> x)": "idddd",
+  "f(ArrayList<Integer> x)": "idddd",
+  "f(ArrayList<?> x)": "idddd",
+  "f(Comparable<String> x)": "diddd",
+  "<A> f(A x)": "ddidd",
+  "<A extends Number> f(A x)": "dddid",
+  "<A extends Comparable<A>> f(A x)": "diddd",
+  "<A> f(ArrayList<A> x)": "idddd",
+  "<A extends Number> f(ArrayList<A> x)": "idddd",
+  "<A extends ArrayList<String>> f(A x)": "idddd"
+ },
+ "calls on the superclass: typed method, erased default": {
+  "f(ArrayList<String> x)": "iiiii",
+  "f(ArrayList<Integer> x)": "iiiii",
+  "f(ArrayList<?> x)": "iiiii",
+  "f(Comparable<String> x)": "iiiii",
+  "<A> f(A x)": "iiiii",
+  "<A extends Number> f(A x)": "iiiii",
+  "<A extends Comparable<A>> f(A x)": "iiiii",
+  "<A> f(ArrayList<A> x)": "iiiii",
+  "<A extends Number> f(ArrayList<A> x)": "iiiii",
+  "<A extends ArrayList<String>> f(A x)": "iiiii"
+ },
+ "calls on the interface: typed method, erased default": {
+  "f(ArrayList<String> x)": "idddd",
+  "f(ArrayList<Integer> x)": "idddd",
+  "f(ArrayList<?> x)": "idddd",
+  "f(Comparable<String> x)": "diddd",
+  "<A> f(A x)": "ddidd",
+  "<A extends Number> f(A x)": "dddid",
+  "<A extends Comparable<A>> f(A x)": "diddd",
+  "<A> f(ArrayList<A> x)": "idddd",
+  "<A extends Number> f(ArrayList<A> x)": "idddd",
+  "<A extends ArrayList<String>> f(A x)": "idddd"
+ },
+ "calls on super: typed method, erased default": {
+  "f(ArrayList<String> x)": "iiiii",
+  "f(ArrayList<Integer> x)": "iiiii",
+  "f(ArrayList<?> x)": "iiiii",
+  "f(Comparable<String> x)": "iiiii",
+  "<A> f(A x)": "iiiii",
+  "<A extends Number> f(A x)": "iiiii",
+  "<A extends Comparable<A>> f(A x)": "iiiii",
+  "<A> f(ArrayList<A> x)": "iiiii",
+  "<A extends Number> f(ArrayList<A> x)": "iiiii",
+  "<A extends ArrayList<String>> f(A x)": "iiiii"
+ },
+ "calls on the class: erased method, typed default": {
+  "f(ArrayList x)": "iiiiiiiiiiiiiii",
+  "f(Comparable x)": "iiiiiiiiiiiiiid",
+  "f(Object x)": "iiiiiiiiiiiiiii",
+  "f(Number x)": "iiiiiiiiiiiiiii",
+  "f(String x)": "iiiiiiiiiiiiiii"
+ },
+ "calls on the class with a value for the default: erased method, typed default": {
+  "f(ArrayList x)": "iiiddddiiiidddd",
+  "f(Comparable x)": "dddiddiddddiddd",
+  "f(Object x)": "ddddidddddddidd",
+  "f(Number x)": "dddddidddddddid",
+  "f(String x)": "dddiddiddddiddi"
+ },
+ "calls on the superclass: erased method, typed default": {
+  "f(ArrayList x)": "iiiiiiiiiiiiiii",
+  "f(Comparable x)": "iiiiiiiiiiiiiii",
+  "f(Object x)": "iiiiiiiiiiiiiii",
+  "f(Number x)": "iiiiiiiiiiiiiii",
+  "f(String x)": "iiiiiiiiiiiiiii"
+ },
+ "calls on the interface: erased method, typed default": {
+  "f(ArrayList x)": "iiiddddiiiidddd",
+  "f(Comparable x)": "dddiddiddddiddd",
+  "f(Object x)": "ddddidddddddidd",
+  "f(Number x)": "dddddidddddddid",
+  "f(String x)": "ddddddddddddddi"
+ },
+ "calls on super: erased method, typed default": {
+  "f(ArrayList x)": "iiiiiiiiiiiiiii",
+  "f(Comparable x)": "iiiiiiiiiiiiiii",
+  "f(Object x)": "iiiiiiiiiiiiiii",
+  "f(Number x)": "iiiiiiiiiiiiiii",
+  "f(String x)": "iiiiiiiiiiiiiii"
+ },
+ "calls on the class: typed method, erased default between": {
+  "<A> f(A x)": "ix",
+  "f(Object x)": "ix",
+  "f(String x)": "ix",
+  "f(ArrayList x)": "ix"
+ },
+ "calls on the class with a value for the default: typed method, erased default between": {
+  "<A> f(A x)": "dx",
+  "f(Object x)": "dx",
+  "f(String x)": "ix",
+  "f(ArrayList x)": "dx"
+ },
+ "calls on the superclass: typed method, erased default between": {
+  "<A> f(A x)": "ix",
+  "f(Object x)": "ix",
+  "f(String x)": "ix",
+  "f(ArrayList x)": "ix"
+ },
+ "calls on the interface: typed method, erased default between": {
+  "<A> f(A x)": "dx",
+  "f(Object x)": "dx",
+  "f(String x)": "ix",
+  "f(ArrayList x)": "dx"
+ },
+ "calls on the interface above: typed method, erased default between": {
+  "<A> f(A x)": "ix",
+  "f(Object x)": "ix",
+  "f(String x)": "ix",
+  "f(ArrayList x)": "dx"
+ },
+ "calls on super: typed method, erased default between": {
+  "<A> f(A x)": "ix",
+  "f(Object x)": "ix",
+  "f(String x)": "ix",
+  "f(ArrayList x)": "ix"
+ },
+ "calls on the class: method of a Box<String>": {
+  "f(T x)": "iiii",
+  "f(ArrayList<T> x)": "iiii",
+  "<A extends T> f(A x)": "iiii"
+ },
+ "calls on the class with a value for the default: method of a Box<String>": {
+  "f(T x)": "ddid",
+  "f(ArrayList<T> x)": "iddi",
+  "<A extends T> f(A x)": "ddid"
+ },
+ "calls on the superclass: method of a Box<String>": {
+  "f(T x)": "iiii",
+  "f(ArrayList<T> x)": "iiii",
+  "<A extends T> f(A x)": "iiii"
+ },
+ "calls on the interface: method of a Box<String>": {
+  "f(T x)": "ddid",
+  "f(ArrayList<T> x)": "iddi",
+  "<A extends T> f(A x)": "dddd"
+ },
+ "calls on super: method of a Box<String>": {
+  "f(T x)": "iiii",
+  "f(ArrayList<T> x)": "iiii",
+  "<A extends T> f(A x)": "iiii"
+ },
+ "calls on the class: method of a raw Box": {
+  "f(T x)": "idiidii",
+  "f(ArrayList<T> x)": "iiiiiii"
+ },
+ "calls on the class with a value for the default: method of a raw Box": {
+  "f(T x)": "ddidddd",
+  "f(ArrayList<T> x)": "iddddii"
+ },
+ "calls on the superclass: method of a raw Box": {
+  "f(T x)": "iiiiiii",
+  "f(ArrayList<T> x)": "iiiiiii"
+ },
+ "calls on the interface: method of a raw Box": {
+  "f(T x)": "ddidddd",
+  "f(ArrayList<T> x)": "iddddii"
+ },
+ "calls on super: method of a raw Box": {
+  "f(T x)": "iiiiiii",
+  "f(ArrayList<T> x)": "iiiiiii"
+ },
  "instanceof": {
   "Object": "oxxoxooxoxxxxoxxoxoxxxxxoxxxoo",
   "Box": "oxxoxooxoxxxxoxxoxoxxxxxxxxxxx",

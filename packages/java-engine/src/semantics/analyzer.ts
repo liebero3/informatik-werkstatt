@@ -148,6 +148,7 @@ import {
   hasFixedType,
   isReferenceType,
   isStringType,
+  isSubtypeOf,
   isVoidType,
   isNumberType,
   isWrapperType,
@@ -1389,14 +1390,14 @@ type Overridden = Pick<MethodSymbol, "className" | "returnType" | "isStatic" | "
 
 /**
  * Why `method`, which returns `own`, cannot take the place of `inherited` in objects of `cls`.
- * `isErasure`: it does without the type arguments of `inherited`.
+ * `mayErase`: it does without the type arguments of `inherited`, and its return type may as well.
  */
 function findOverridingProblem(
   cls: ClassSymbol,
   method: MethodSymbol,
   own: JavaType,
   inherited: Overridden,
-  isErasure: boolean,
+  mayErase: boolean,
   isSubtype: TypeRelations,
 ): OverridingProblem | null {
   if (method.isStatic !== inherited.isStatic) return { kind: "static", isStatic: method.isStatic };
@@ -1408,8 +1409,8 @@ function findOverridingProblem(
   }
   const wanted = inherited.returnType;
   if (canReplaceReturnType(own, wanted, isSubtype)) return null;
-  // Then the return type does without them, too (JLS §8.4.5).
-  if (isErasure && canReplaceReturnType(own, erasedType(wanted), isSubtype)) return null;
+  // JLS §8.4.5
+  if (mayErase && canReplaceReturnType(own, erasedType(wanted), isSubtype)) return null;
   return { kind: "returnType", own: describeType(own), wanted: describeType(wanted) };
 }
 
@@ -1435,14 +1436,21 @@ function displayFullSignature(
   return `${bounds.length > 0 ? `<${bounds.join(", ")}> ` : ""}${name}(${params.map(describeType).join(", ")})`;
 }
 
-/** What the type parameters in `pattern` stand for if it means `type`: `A` is `String` for `Box<A>` and `Box<String>`. */
+/**
+ * What the type parameters in `pattern` stand for if it means `type`: `A` is `String` for `Box<A>` and
+ * `Box<String>`. Those about which `type` says nothing are not in `found`.
+ */
 function collectTypeArgs(pattern: JavaType, type: JavaType, found: Map<string, JavaType>): void {
   if (pattern.kind === "class" && pattern.typeParam !== undefined) {
     if (!found.has(pattern.typeParam)) found.set(pattern.typeParam, type);
   } else if (pattern.kind === "class" && type.kind === "class") {
-    pattern.typeArgs?.forEach((arg, i) => collectTypeArgs(arg, type.typeArgs?.[i] ?? TYPE_ERROR, found));
+    pattern.typeArgs?.forEach((arg, i) => {
+      if (type.typeArgs?.[i] !== undefined) collectTypeArgs(arg, type.typeArgs[i], found);
+    });
   } else if (pattern.kind === "array" && type.kind === "array") {
     collectTypeArgs(pattern.element, type.element, found);
+  } else if (pattern.kind === "wildcard" && type.kind === "wildcard") {
+    if (pattern.isLower === type.isLower && pattern.bound !== null && type.bound !== null) collectTypeArgs(pattern.bound, type.bound, found);
   }
 }
 
@@ -3038,9 +3046,18 @@ class SemanticAnalyzer {
   private withLimits(type: ClassType): ClassType {
     if (type.typeArgs?.some((arg) => arg.kind === "wildcard") !== true) return type;
     const params = this.classes.get(type.name)?.allTypeParams ?? [];
+    const args = new Map(params.map((tp, i) => [tp.key, type.typeArgs![i] ?? erasedType(tp.bound)]));
+    const hasLimit = (arg: JavaType): boolean => arg.kind === "wildcard" && (arg.isLower || arg.bound === null);
+    const limitOf = ({ bound }: TypeParamSymbol): JavaType => {
+      // `<A extends Number, B extends A>`: what is known about `A` is also known about `B`.
+      const other = bound.kind === "class" ? params.find((tp) => tp.key === bound.typeParam) : undefined;
+      if (other === undefined) return substituteTypeParams(bound, args);
+      const arg = args.get(other.key)!;
+      return hasLimit(arg) ? limitOf(other) : upperBound(arg);
+    };
     const limited = (arg: JavaType, param: TypeParamSymbol | undefined): JavaType =>
-      arg.kind === "wildcard" && (arg.isLower || arg.bound === null) && param !== undefined && param.boundName !== "Object"
-        ? { ...arg, limit: arg.limit ?? erasedType(param.bound) }
+      arg.kind === "wildcard" && hasLimit(arg) && param !== undefined && param.boundName !== "Object"
+        ? { ...arg, limit: arg.limit ?? limitOf(param) }
         : arg;
     return { ...type, typeArgs: type.typeArgs.map((arg, i) => limited(arg, params[i])) };
   }
@@ -3130,16 +3147,34 @@ class SemanticAnalyzer {
       const params = this.classes.get(owner)?.allTypeParams ?? [];
       const param = params[index];
       if (param === undefined || type.kind === "error") continue;
-      const bound = substituteTypeParams(param.bound, new Map(params.map((p, i) => [p.key, args[i] ?? p.bound])));
-      const value = type.kind === "wildcard" ? (type.isLower ? null : type.bound) : type;
+      const { typeArgs } = this.withLimits(makeClassType(owner, args));
+      const bound = substituteTypeParams(param.bound, new Map(params.map((p, i) => [p.key, typeArgs?.[i] ?? p.bound])));
+      const value = type.kind === "wildcard" ? type.bound : type;
       if (value === null) continue;
       const fits =
-        type.kind === "wildcard"
-          ? this.canCast(bound, value)
-          : isAssignableStrict(bound, value, this.hierarchy);
+        type.kind !== "wildcard"
+          ? isSubtypeOf(bound, value, this.hierarchy)
+          : type.isLower ? this.canBeAbove(value, bound) : this.canMeetBound(value, bound);
       if (fits) continue;
       this.diagnostics.push(diagTypeMismatch(uri, node.span, lineIndex, describeType(bound), describeType(value), node.id));
     }
+  }
+
+  /** Whether `? super value` may stand for a type parameter that extends `bound` (JLS §4.5). */
+  private canBeAbove(value: JavaType, bound: JavaType): boolean {
+    const isTypeParam = [value, bound].some((type) => type.kind === "class" && type.typeParam !== undefined);
+    if (!isTypeParam) return isSubtypeOf(bound, value, this.hierarchy);
+    return bound.kind !== "wildcard" && this.canCast(this.withoutTypeParam(bound), this.withoutTypeParam(value));
+  }
+
+  /** Whether `? extends value` may stand for a type parameter that extends `bound`. */
+  private canMeetBound(value: JavaType, bound: JavaType): boolean {
+    if (isAssignableStrict(bound, value, this.hierarchy) || isSubtypeOf(value, upperBound(bound), this.hierarchy)) return true;
+    if (bound.kind === "wildcard" && bound.isLower && bound.bound !== null) return this.canMeetBound(value, bound.bound);
+    const isUnknown = (type: JavaType): boolean => type.kind === "wildcard" || (type.kind === "class" && type.typeParam !== undefined);
+    const isInterface = (type: JavaType): boolean => type.kind === "class" && this.hierarchy.isInterface(type.name);
+    if (isUnknown(value) ? isUnknown(bound) || !isInterface(bound) : isUnknown(bound) && !isInterface(value)) return false;
+    return this.canCast(this.withoutTypeParam(upperBound(bound)), this.withoutTypeParam(value));
   }
 
   /** The wrapper class of Java or `Number` with this name, unless the learner has a class of the same name. */
@@ -3227,9 +3262,9 @@ class SemanticAnalyzer {
       else if (isAroundWritten && this.declarations.has(owner)) {
         this.diagnostics.push(diagStaticMemberOfGeneric(uri, node.span, lineIndex, names[i - 1]!, owner, node.id));
       }
-      isAroundWritten ||= list !== null;
       const isComplete = own.length > 0 || isDiamond || expected.length === 0;
-      if (!isComplete && isAroundWritten) reportCount(owner, 0);
+      if (!isComplete && isAroundWritten && list === null) reportCount(owner, 0);
+      isAroundWritten ||= list !== null;
       if (outerArgs === undefined && (own.length > 0 || isDiamond) && expected.length > 0) {
         // `Chain.Node<A>` says something about `Node`, but nothing about `Chain` (JLS §4.8).
         reportCount(outer.find((cls) => cls.typeParams.length > 0)!.name, 0);
@@ -3453,11 +3488,11 @@ class SemanticAnalyzer {
         ),
       );
     };
-    const check = (method: MethodSymbol, inherited: Overridden & Pick<MethodSymbol, "typeParams">, isErasure: boolean): void => {
+    const check = (method: MethodSymbol, inherited: Overridden & Pick<MethodSymbol, "typeParams">, mayErase: boolean): void => {
       const seen = this.methodResolver.typeSeenFrom(cls.name, method, method.returnType);
       // `<T> T f()` in both classes: the two `T` mean the same.
       const returnType = withTypeParamsOf(seen, method.typeParams ?? [], inherited.typeParams ?? []);
-      report(method, inherited.className, findOverridingProblem(cls, method, returnType, inherited, isErasure, isSub));
+      report(method, inherited.className, findOverridingProblem(cls, method, returnType, inherited, mayErase, isSub));
     };
     for (const m of cls.methods) {
       const signature = methodSignatureKey(m.name, m.params);
@@ -3485,16 +3520,23 @@ class SemanticAnalyzer {
           if (other !== undefined && other.className !== m.className) report(other, m.className, problem);
           inherited.push(m);
         }
+        if (method !== null && superCls.isInterface) {
+          const atRunTime = this.methodResolver.resolveAtRunTime(cls.name, m);
+          const visibility = atRunTime === null || atRunTime === method ? "public" : (atRunTime.visibility ?? "public");
+          if (visibility !== "public") report(atRunTime!, m.className, { kind: "visibility", needed: "public" });
+        }
         if (method === null || method.className === m.className) continue;
         // Classes of the library fit among themselves.
         if (method.uri.startsWith("stdlib:")) continue;
         if (!hasBody(method) && !hasBody(m) && this.fitTogether(cls, [method, ...this.methodResolver.interfaceMethods(cls.name, m)])) {
           continue;
         }
+        // A class that only inherits the method does not always find it in place of the other one.
+        const mayErase = method.className === cls.name || (hasBody(m) && this.methodResolver.isFoundAtRunTime(cls.name, method, m));
         check(
           method,
           { ...m, returnType: this.methodResolver.typeSeenFrom(cls.name, m, m.returnType) },
-          this.methodResolver.canReplace(cls.name, method, m) === "erased",
+          mayErase && this.methodResolver.canReplace(cls.name, method, m) === "erased",
         );
       }
     }
@@ -6015,16 +6057,33 @@ class SemanticAnalyzer {
         // `String toString();` in an interface adds nothing to the method every object has (JLS §9.2).
         if (cur.isInterface && !hasBody(m) && OBJECT_METHOD_TYPES.has(methodSignatureKey(m.name, m.params))) continue;
         const index = result.findIndex(
-          (o) => this.methodResolver.canReplace(receiver.name, o, m) !== null || this.methodResolver.canReplace(receiver.name, m, o) !== null,
+          (o) => this.canStandFor(receiver.name, o, m) || this.canStandFor(receiver.name, m, o),
         );
         const known = result[index];
         if (known === undefined) result.push(m);
-        else if (this.isSubtype(curName, known.className) || this.returnsMore(receiver, m, known)) result[index] = m;
+        else if (this.isSubtype(curName, known.className) || this.hidesDefault(receiver.name, m, known) || this.returnsMore(receiver, m, known)) {
+          result[index] = m;
+        }
       }
       if (cur.superClassName !== null) queue.push(cur.superClassName);
       for (const iface of cur.interfaceNames) queue.push(iface);
     }
     return result;
+  }
+
+  /** Whether an object of class `className` has `method` instead of `other`. A class does not get rid of a method through an interface. */
+  private canStandFor(className: string, method: MethodSymbol, other: MethodSymbol): boolean {
+    const how = this.methodResolver.canReplace(className, method, other);
+    return how === "same" || (how === "erased" && (!this.isFromInterface(method) || this.isFromInterface(other)));
+  }
+
+  private isFromInterface(method: Pick<MethodSymbol, "className">): boolean {
+    return this.classes.get(method.className)?.isInterface === true;
+  }
+
+  /** A method of a superclass counts more than one of an interface (JLS §8.4.8), however far up it is. */
+  private hidesDefault(className: string, method: MethodSymbol, known: MethodSymbol): boolean {
+    return !this.isFromInterface(method) && this.isFromInterface(known) && hasBody(method) && this.canStandFor(className, method, known);
   }
 
   /** Two unrelated types declare the same method; the more exact return type counts (JLS §15.12.2.5). */
@@ -6175,16 +6234,26 @@ class SemanticAnalyzer {
       applicable = candidates.filter((c) => signatures.get(c)!.isVarargs && isApplicable(c, true, isAssignable));
     }
 
+    /** `<A extends T> f(A a)` of a `Box<String>` takes a `String`, which `A` alone does not say. */
+    const withBoundInObject = (type: JavaType, { typeParams }: CallSignature): JavaType => {
+      const tp = type.kind === "class" ? typeParams.find(({ key }) => key === type.typeParam) : undefined;
+      return tp === undefined || tp.bound.kind === "wildcard" || sameType(tp.bound, this.hierarchy.boundOf(tp.key)) ? type : tp.bound;
+    };
     /** `a` can take the place of `b` in every call that fits `a` (JLS §15.12.2.5). */
     const isMoreSpecific = (a: T, b: T): boolean => {
       const [sigA, sigB] = [signatures.get(a)!, signatures.get(b)!];
       const count = isExpanded ? Math.max(argTypes.length, sigA.params.length, sigB.params.length) : argTypes.length;
-      const params = isExpanded ? expandVarargs(sigA.params, count)! : sigA.params;
+      const params = (isExpanded ? expandVarargs(sigA.params, count)! : sigA.params).map((type) => withBoundInObject(type, sigA));
       const other = this.instantiate(sigB, params, null, isExpanded);
       return other !== null && other.outside === null && isParamsMoreSpecific(params, other.params, this.hierarchy);
     };
     const best = applicable.filter((c) => applicable.every((o) => o === c || isMoreSpecific(c, o)));
-    const symbol = applicable.length === 1 ? applicable[0]! : best.length === 1 ? best[0]! : null;
+    // `<A> void f(A a)` of a superclass next to a `default void f(Object o)`: objects run the one of the class.
+    const erasureOf = (c: T): string =>
+      signatures.get(c)!.params.map((type) => typeToString(erasedType(withBoundInObject(type, signatures.get(c)!)))).join();
+    const erasures = new Set(best.map(erasureOf));
+    const chosen = best.length > 1 && erasures.size === 1 ? best.filter((c) => !this.isFromInterface(c)) : best;
+    const symbol = applicable.length === 1 ? applicable[0]! : chosen.length === 1 ? chosen[0]! : null;
     if (symbol === null) {
       const args = argTypes.map(describeType).join(", ");
       const [only] = candidates;
@@ -6454,7 +6523,8 @@ class SemanticAnalyzer {
 
     const typeArgs = this.resolveTypeArguments(typeNode, this.currentUri, this.currentLineIndex, true, "new");
     // `new Box<>(5)`: the types follow from the arguments and the place the object goes to (JLS §15.9.3).
-    const isDiamond = typeNode.children().at(-1)?.kind === SyntaxKind.TypeArgumentList && typeNode.children().at(-1)!.children().length === 0;
+    const lastPart = typeNode.allElements().at(-1);
+    const isDiamond = lastPart instanceof SyntaxNode && lastPart.kind === SyntaxKind.TypeArgumentList && lastPart.children().length === 0;
     const calledType = makeClassType(className, typeArgs, undefined, cls.outer);
     const type = isDiamond ? makeClassType(className) : calledType;
     const constructors = this.usableConstructors(node, cls, typeNode.span);

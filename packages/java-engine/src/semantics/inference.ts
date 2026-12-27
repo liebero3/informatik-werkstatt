@@ -12,6 +12,7 @@ import {
   erasedType,
   isAssignableStrict,
   isStringType,
+  isSubtypeOf,
   isWrapperType,
   makeArrayType,
   makeClassType,
@@ -50,12 +51,23 @@ function withOuterOf(type: JavaType, source: JavaType, hierarchy: TypeHierarchy)
   return makeClassType(type.name, [...type.typeArgs!.slice(0, ownCount), ...typeArgs.slice(ownCount)], undefined, type.outer);
 }
 
+/** Whether the types mean the same class around `name`: not so for `Chain<String>.Node` and `Chain<Integer>.Node`. */
+function haveSameOuter(types: readonly JavaType[], name: string, hierarchy: TypeHierarchy): boolean {
+  const seen = types.map((t) => (t.kind === "class" ? hierarchy.asSuper(t, name) : null));
+  // Next to a raw type the result is raw as well.
+  if (seen.some((t) => t?.typeArgs === undefined)) return true;
+  const [first, ...others] = seen.map((t) => t!.typeArgs!.slice(t!.typeArgs!.length - outerParamCount(t!.outer)));
+  return others.every((args) => args.every((arg, i) => sameType(arg, first![i]!)));
+}
+
 /**
  * The nearest type all `types` fit into. Primitive types count as their wrapper classes. Behind
  * `depth` type arguments it no longer looks for a bound: `Integer` and `String` are both a
- * `Comparable` of something that is a `Comparable` of something ...
+ * `Comparable` of something that is a `Comparable` of something ... Of `Chain<String>.Node` and
+ * `Chain<Integer>.Node` Java takes the first one for `c ? a : b`, but not for the type parameter of a method:
+ * that becomes `Object`.
  */
-export function commonSuperType(types: readonly JavaType[], hierarchy: TypeHierarchy, depth = 2): JavaType {
+export function commonSuperType(types: readonly JavaType[], hierarchy: TypeHierarchy, depth = 2, place: "value" | "typeParam" = "value"): JavaType {
   // Arrays of `make()` do not wait for each other: next to a `String[]` it is an `Object[]`.
   const known = types.filter((t) => t.kind !== "null").map((t) => (t.kind === "array" ? settledType(t) : boxedType(t)));
   const boxed = known.map(settledType);
@@ -64,11 +76,15 @@ export function commonSuperType(types: readonly JavaType[], hierarchy: TypeHiera
   if (boxed.some((t) => t.kind === "error" || t.kind === "void")) return boxed.find((t) => t.kind === "error") ?? TYPE_OBJECT;
   // `new ArrayList<>()` next to an `ArrayList<String>` becomes one as well.
   const byCertainty = [...known.filter((t) => !isOpenType(t)), ...known.filter(isOpenType)];
-  const widest = byCertainty.map(settledType).find((candidate) => known.every((t) => isAssignableStrict(candidate, t, hierarchy)));
+  const isUsable = (name: string): boolean => place === "value" || haveSameOuter(boxed, name, hierarchy);
+  const fits = place === "value" ? isAssignableStrict : isSubtypeOf;
+  const widest = byCertainty
+    .map(settledType)
+    .find((candidate) => known.every((t) => fits(candidate, t, hierarchy)) && (candidate.kind !== "class" || isUsable(candidate.name)));
   if (widest !== undefined) return withOuterOf(widest, first, hierarchy);
   if (boxed.every((t) => t.kind === "array")) {
     const elements = boxed.map((t) => t.element);
-    if (elements.every((e) => e.kind !== "primitive")) return makeArrayType(commonSuperType(elements, hierarchy, depth));
+    if (elements.every((e) => e.kind !== "primitive")) return makeArrayType(commonSuperType(elements, hierarchy, depth, place));
     return TYPE_OBJECT;
   }
   if (!boxed.every((t) => t.kind === "class")) return TYPE_OBJECT;
@@ -76,7 +92,7 @@ export function commonSuperType(types: readonly JavaType[], hierarchy: TypeHiera
     .superNames(first)
     .filter((name) => name !== "Object" && boxed.every((t) => hierarchy.asSuper(t, name) !== null));
   const name = shared.find((n) => !hierarchy.isInterface(n)) ?? shared[0];
-  if (name === undefined) return TYPE_OBJECT;
+  if (name === undefined || !isUsable(name)) return TYPE_OBJECT;
   // Java names `Serializable` before `Comparable`, which the workshop does not know.
   const isEnum = boxed.map((t) => hierarchy.isEnum(t.name));
   const isMixture =
@@ -96,7 +112,7 @@ export function commonSuperType(types: readonly JavaType[], hierarchy: TypeHiera
         if (i >= ownCount) return arg;
         const all = seen.map((t) => t.typeArgs![i]!);
         if (all.every((other) => sameType(arg, other))) return arg;
-        const bound = depth > 0 ? commonSuperType(all.map(upperBound), hierarchy, depth - 1) : TYPE_OBJECT;
+        const bound = depth > 0 ? commonSuperType(all.map(upperBound), hierarchy, depth - 1, place) : TYPE_OBJECT;
         return { kind: "wildcard", bound: sameType(bound, TYPE_OBJECT) ? null : bound, isLower: false };
       }),
       undefined,
@@ -352,10 +368,13 @@ class Inference {
         types.set(key, exact);
       } else if (lower.length > 0) {
         const isResult = result.kind === "class" && result.typeParam === key;
-        const common = this.placeFor(lower, upper, keys) ?? commonSuperType(lower, this.hierarchy);
-        const place = isResult ? this.otherCommonType(common, lower, upper, keys) : undefined;
+        const common = this.placeFor(lower, upper, keys) ?? commonSuperType(lower, this.hierarchy, 2, "typeParam");
+        const fitBound = !mentionsTypeParam(bound, keys) && lower.every((l) => isAssignableStrict(bound, l, this.hierarchy));
+        // With nothing but `Object` in common, what the place or `extends` asks for is still true for all values.
+        const isResultOrOpen = isResult || sameType(common, TYPE_OBJECT);
+        const place = isResultOrOpen ? this.otherCommonType(common, lower, upper, keys) : undefined;
         if (place !== undefined && lower.every((l) => isAssignableStrict(bound, l, this.hierarchy))) intersections.add(key);
-        types.set(key, place ?? common);
+        types.set(key, place ?? (fitBound && sameType(common, TYPE_OBJECT) ? bound : common));
         const isAdjustable = isResult ? lower.some(isOpenType) : mentionsTypeParam(result, new Set([key]));
         const isUnknown = (t: JavaType): boolean => isOpenType(t) && t.openness === "unknown";
         if (isResult && (lower.every(isUnknown) || lower.some((t) => t.kind === "array" && isUnknown(t)))) openness = "unknown";
