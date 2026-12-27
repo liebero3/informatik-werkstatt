@@ -992,6 +992,116 @@ describe("Deterministic 1-Shot Legacy DB Importer", () => {
       ]);
     });
 
+    it("keeps assignments, exams, templates and agent keys in the school they belong to", () => {
+      const fx = setup(
+        `CREATE TABLE schools (id INTEGER PRIMARY KEY, slug TEXT, name TEXT);
+         CREATE TABLE users (id INTEGER PRIMARY KEY, school_id INTEGER, username TEXT);
+         CREATE TABLE courses (id INTEGER PRIMARY KEY, school_id INTEGER, title TEXT);
+         CREATE TABLE assignments (id INTEGER PRIMARY KEY, course_id INTEGER, title TEXT);
+         CREATE TABLE exams (id INTEGER PRIMARY KEY, course_id INTEGER, title TEXT, state TEXT);
+         CREATE TABLE pruefungen (id INTEGER PRIMARY KEY, klasse_id INTEGER, title TEXT, status TEXT);
+         CREATE TABLE agent_keys (id INTEGER PRIMARY KEY, owner_user_id INTEGER, name TEXT);
+         CREATE TABLE database_templates (id INTEGER PRIMARY KEY, owner_id INTEGER, school_id INTEGER,
+                                          name TEXT, dump BLOB);`,
+        {
+          schools: [
+            { id: 1, slug: "nord", name: "Nord" },
+            { id: 2, slug: "sued", name: "Sued" },
+          ],
+          users: [
+            { id: 1, school_id: 1, username: "anna" },
+            { id: 2, school_id: 2, username: "bob" },
+          ],
+          courses: [
+            { id: 1, school_id: 1, title: "Kurs Nord" },
+            { id: 2, school_id: 2, title: "Kurs Sued" },
+          ],
+          assignments: [
+            { id: 1, course_id: 1, title: "Nord" },
+            { id: 2, course_id: 2, title: "Sued" },
+          ],
+          exams: [
+            { id: 1, course_id: 1, title: "Nord", state: "closed" },
+            { id: 2, course_id: 2, title: "Sued", state: "closed" },
+          ],
+          pruefungen: [{ id: 1, klasse_id: 2, title: "Sued alt", status: "closed" }],
+          agent_keys: [
+            { id: 1, owner_user_id: 1, name: "Nord" },
+            { id: 2, owner_user_id: 2, name: "Sued" },
+          ],
+          database_templates: [
+            { id: 1, owner_id: 1, school_id: null, name: "Nord" },
+            { id: 2, owner_id: 2, school_id: null, name: "Sued Konto" },
+            { id: 3, owner_id: null, school_id: 2, name: "Sued Schule" },
+            { id: 4, owner_id: null, school_id: null, name: "Nord ohne Angabe" },
+          ],
+        },
+      );
+      const dump = Buffer.concat([Buffer.from("SQLite format 3\0"), Buffer.alloc(16)]);
+      fx.editSource(`UPDATE database_templates SET dump = x'${dump.toString("hex")}'`);
+      expect(fx.run().errorMessage).toBeUndefined();
+      const schoolsOf = (table: string, column: string): Row[] =>
+        fx.query(
+          `SELECT t.${column} AS name, s.name AS school FROM ${table} t
+             JOIN schools s ON s.id = t.school_id ORDER BY t.id`,
+        );
+      const both = [
+        { name: "Nord", school: "Nord" },
+        { name: "Sued", school: "Sued" },
+      ];
+      expect(schoolsOf("assignments", "title")).toEqual(both);
+      expect(schoolsOf("exams", "title")).toEqual([...both, { name: "Sued alt", school: "Sued" }]);
+      expect(schoolsOf("agent_keys", "name")).toEqual(both);
+      expect(schoolsOf("templates", "title")).toEqual([
+        { name: "Nord", school: "Nord" },
+        { name: "Sued Konto", school: "Sued" },
+        { name: "Sued Schule", school: "Sued" },
+        { name: "Nord ohne Angabe", school: "Nord" },
+      ]);
+    });
+
+    it("does not take a blank commit-pseudonym as proof of the same source", () => {
+      const secrets = { server_secrets: [{ name: "commit-pseudonym", value_enc: " " }] };
+      const fx = setup(SCHEMA, { ...LEON, ...secrets });
+      expect(fx.run().ok).toBe(true);
+      const other = setup(SCHEMA, {
+        ...secrets,
+        users: [{ id: 1, username: "mia", is_teacher: 0, klasse_id: null }],
+        workspaces: LEON["workspaces"]!,
+        files: [{ id: 1, workspace_id: 1, name: "Main.java", text: "// fremd" }],
+      });
+      const report = importLegacyDatabase({
+        sourcePath: other.sourcePath,
+        targetPath: fx.targetPath,
+      });
+      expect(report.errorCode).toBe("source_mismatch");
+      expect(fx.query("SELECT content_text FROM workspace_files")).toEqual([
+        { content_text: "// alt von Leon" },
+      ]);
+
+      // The real secret may follow later and then replaces the blank one.
+      expect(fx.run().ok).toBe(true);
+      fx.editSource("UPDATE server_secrets SET value_enc = 'echt'");
+      expect(fx.run().errorMessage).toBeUndefined();
+      expect(fx.query("SELECT value_enc FROM server_secrets")).toEqual([{ value_enc: "echt" }]);
+    });
+
+    it("ignores blank paths and entries that are their own folder", () => {
+      const fx = setup(`${SCHEMA} ALTER TABLE files ADD COLUMN path TEXT;`, {
+        users: LEON["users"]!,
+        workspaces: LEON["workspaces"]!,
+        files: [
+          { id: 1, workspace_id: 1, name: "Empty.java", text: "", parent_folder_id: 1 },
+          { id: 2, workspace_id: 1, name: "Main.java", text: "class Main {}", path: "   " },
+        ],
+      });
+      expect(fx.run().transfer?.skippedRows).toEqual([]);
+      expect(fx.query("SELECT path FROM workspace_files ORDER BY id")).toEqual([
+        { path: "Empty.java" },
+        { path: "Main.java" },
+      ]);
+    });
+
     it("drops and reports agent key courses and exam workspaces that do not exist", () => {
       const fx = setup(
         `${SCHEMA}
@@ -1549,6 +1659,21 @@ describe("Deterministic 1-Shot Legacy DB Importer", () => {
         { path: "a", content_text: "Text" },
         { path: "b", content_text: "Grüße" },
       ]);
+    });
+
+    it("does not let an empty newer text column hide the older one", () => {
+      const fx = setup(
+        `${SCHEMA} ALTER TABLE files ADD COLUMN content_text TEXT;
+         CREATE TABLE workspace_issues (id INTEGER PRIMARY KEY, workspace_id INTEGER, body TEXT, text TEXT);`,
+        {
+          ...LEON,
+          files: [{ id: 1, workspace_id: 1, name: "A.java", content_text: "", text: "// Code" }],
+          workspace_issues: [{ id: 1, workspace_id: 1, body: "", text: "Rückmeldung" }],
+        },
+      );
+      expect(fx.run().errorMessage).toBeUndefined();
+      expect(fx.query("SELECT content_text AS t FROM workspace_files")).toEqual([{ t: "// Code" }]);
+      expect(fx.query("SELECT body FROM workspace_issues")).toEqual([{ body: "Rückmeldung" }]);
     });
 
     it("rolls back if target rows are missing at the end and reports what was left out", () => {

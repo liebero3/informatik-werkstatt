@@ -278,6 +278,11 @@ function asNullableString(val: unknown): string | null {
   return text.trim().length > 0 ? text : null;
 }
 
+/** First value with content: an empty newer column must not hide an older one. */
+function firstFilled(...values: readonly unknown[]): unknown {
+  return values.find((v) => v !== null && v !== undefined && v !== "") ?? "";
+}
+
 function asNumber(val: unknown, fallback = 0): number {
   if (typeof val === "number" && Number.isFinite(val)) {
     return val;
@@ -870,15 +875,16 @@ function assertTargetAcceptsImport(
     );
   }
 
-  const secret = tables.has("server_secrets")
-    ? (targetDb
-        .prepare("SELECT value_enc FROM server_secrets WHERE name = 'commit-pseudonym'")
-        .get() as { value_enc: string } | undefined)
-    : undefined;
-  const secretsDiffer =
-    secret !== undefined &&
-    sourceCommitPseudonym !== null &&
-    secret.value_enc !== sourceCommitPseudonym;
+  // A blank secret proves nothing and counts as missing on both sides.
+  const targetCommitPseudonym = tables.has("server_secrets")
+    ? asNullableString(
+        targetDb
+          .prepare("SELECT value_enc FROM server_secrets WHERE name = 'commit-pseudonym'")
+          .get()?.["value_enc"],
+      )
+    : null;
+  const bothHaveSecret = targetCommitPseudonym !== null && sourceCommitPseudonym !== null;
+  const secretsDiffer = bothHaveSecret && targetCommitPseudonym !== sourceCommitPseudonym;
 
   const hasImport =
     tables.has(IMPORT_MAP_TABLE) &&
@@ -911,7 +917,7 @@ function assertTargetAcceptsImport(
   if (secretsDiffer) {
     throw sourceMismatch("commit-pseudonym differs");
   }
-  if (secret !== undefined && sourceCommitPseudonym !== null) {
+  if (bothHaveSecret) {
     return;
   }
   // Without the secret, the imported rows have to prove that both belong together:
@@ -947,6 +953,14 @@ function assertTargetAcceptsImport(
   if (!sharesRow) {
     throw sourceMismatch(`no row of ${table} in common with the first import`);
   }
+}
+
+function legacySecretValue(secret: SqlRow): string | null {
+  return (
+    asNullableString(secret["value_enc"]) ??
+    asNullableString(secret["value"]) ??
+    asNullableString(secret["secret"])
+  );
 }
 
 function legacyUsername(user: SqlRow): string {
@@ -1123,7 +1137,7 @@ interface LegacyFileLayout {
 }
 
 function legacyFileContent(row: SqlRow): string {
-  const raw = row["content_text"] ?? row["text"] ?? row["content"] ?? "";
+  const raw = firstFilled(row["content_text"], row["text"], row["content"]);
   // SQLite is loosely typed: the text may have been stored as a BLOB.
   return raw instanceof Uint8Array ? Buffer.from(raw).toString("utf8") : asString(raw);
 }
@@ -1137,6 +1151,7 @@ function resolveLegacyFileLayout(files: readonly SqlRow[]): LegacyFileLayout {
   const parentOf = (row: SqlRow): SqlRow | undefined => {
     const parent = byId.get(asString(row["parent_folder_id"]));
     return parent !== undefined &&
+      parent !== row &&
       asString(parent["workspace_id"]) === asString(row["workspace_id"])
       ? parent
       : undefined;
@@ -1152,7 +1167,7 @@ function resolveLegacyFileLayout(files: readonly SqlRow[]): LegacyFileLayout {
 
   const segmentsByFileId = new Map<string, readonly string[]>();
   const usedFolderIds = new Set<string>();
-  const split = (raw: string): string[] => raw.split(/[\\/]/).filter((s) => s.length > 0);
+  const split = (raw: string): string[] => raw.split(/[\\/]/).filter((s) => s.trim().length > 0);
   for (const f of files) {
     const legacyId = asString(f["id"]);
     if (folderIds.has(legacyId)) {
@@ -1534,9 +1549,7 @@ export function importLegacyDatabase(
       : [];
     for (const s of sourceSecrets) {
       if (asString(s["name"]) === "commit-pseudonym") {
-        sourceCommitPseudonym = asString(
-          s["value_enc"] ?? s["value"] ?? s["secret"] ?? "",
-        );
+        sourceCommitPseudonym = legacySecretValue(s);
       }
     }
 
@@ -2146,19 +2159,25 @@ export function importLegacyDatabase(
       // 1. server_secrets (bit-exact preservation!)
       const insertSecret = targetDb.prepare(
         `INSERT INTO server_secrets (name, value_enc, created_at, rotated_at)
-         VALUES (?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(name) DO UPDATE SET
+           value_enc = excluded.value_enc,
+           created_at = excluded.created_at,
+           rotated_at = excluded.rotated_at`,
       );
       const selectSecret = targetDb.prepare(
         "SELECT value_enc FROM server_secrets WHERE name = ?",
       );
       for (const s of sourceSecrets) {
         const name = asString(s["name"]);
-        const valueEnc = asString(
-          s["value_enc"] ?? s["value"] ?? s["secret"] ?? "",
-        );
-        // Never replace a secret the server already works with (e.g. its LTI key).
+        const valueEnc = legacySecretValue(s) ?? "";
+        // Never replace a secret the server already works with (e.g. its LTI key);
+        // only a blank one gives way.
         const current = selectSecret.get(name) as { value_enc: string } | undefined;
-        if (current !== undefined) {
+        if (
+          current !== undefined &&
+          (current.value_enc === valueEnc || asNullableString(current.value_enc) !== null)
+        ) {
           if (current.value_enc === valueEnc) {
             markAlreadyImported("server_secrets");
           } else {
@@ -2172,7 +2191,9 @@ export function importLegacyDatabase(
           normalizeIsoTimestamp(s["created_at"], nowIso),
           asNullableString(s["rotated_at"]),
         );
-        incImported("server_secrets");
+        if (current === undefined) {
+          incImported("server_secrets");
+        }
         markAdded("server_secrets");
       }
 
@@ -2287,6 +2308,14 @@ export function importLegacyDatabase(
       const defaultSchoolId = defaultSchool.id;
       const schoolIdOf = (row: SqlRow): number =>
         mapper.get("schools", asString(row["school_id"])) ?? defaultSchoolId;
+      // Whatever hangs on a course or an account belongs to the same school: the
+      // server denies access across schools.
+      const selectSchoolId = {
+        courses: targetDb.prepare("SELECT school_id FROM courses WHERE id = ?"),
+        users: targetDb.prepare("SELECT school_id FROM users WHERE id = ?"),
+      };
+      const schoolIdOfTarget = (table: "courses" | "users", id: number): number =>
+        (selectSchoolId[table].get(id) as { school_id: number }).school_id;
       const hasUnknownSchool = (row: SqlRow): boolean =>
         srcSchools.length > 0 &&
         asNullableString(row["school_id"]) !== null &&
@@ -2601,6 +2630,9 @@ export function importLegacyDatabase(
         const ownerLegacyId = asNullableString(tpl["owner_id"]);
         const ownerId =
           ownerLegacyId !== null ? (mapper.get("users", ownerLegacyId) ?? null) : null;
+        const schoolId =
+          mapper.get("schools", asString(tpl["school_id"])) ??
+          (ownerId !== null ? schoolIdOfTarget("users", ownerId) : defaultSchoolId);
         const title = asString(tpl["name"] ?? tpl["title"], `Database ${legacyId}`);
         const wantedSlug = slugify(
           asString(tpl["slug"], `legacy-db/${title}-${legacyId}`),
@@ -2610,7 +2642,7 @@ export function importLegacyDatabase(
           wantedSlug,
           legacyId,
           "-",
-          (s) => isTemplateSlugTaken.get(defaultSchoolId, s) !== undefined,
+          (s) => isTemplateSlugTaken.get(schoolId, s) !== undefined,
         );
         if (slug !== wantedSlug) {
           adjustRow("database_templates", tpl, "renamed", `${wantedSlug} -> ${slug}`);
@@ -2627,7 +2659,7 @@ export function importLegacyDatabase(
               : "private";
 
         const res = insertTemplate.run(
-          defaultSchoolId,
+          schoolId,
           ownerId,
           slug,
           title,
@@ -2700,7 +2732,7 @@ export function importLegacyDatabase(
           adjustRow("assignments", a, "renamed", `${wantedSlug} -> ${slug}`);
         }
         const res = insertAssignment.run(
-          defaultSchoolId,
+          schoolIdOfTarget("courses", courseId),
           courseId,
           slug,
           title,
@@ -3055,7 +3087,7 @@ export function importLegacyDatabase(
           targetRefJson,
           category,
           asNullableString(iss["title"]),
-          asString(iss["body"] ?? iss["text"] ?? ""),
+          asString(firstFilled(iss["body"], iss["text"])),
           authorKind,
           authorUserId,
           asString(iss["author_name"], "Teacher"),
@@ -3117,7 +3149,7 @@ export function importLegacyDatabase(
           authorKind,
           authorUserId,
           asString(cm["author_name"], "Teacher"),
-          asString(cm["body"] ?? cm["text"] ?? ""),
+          asString(firstFilled(cm["body"], cm["text"])),
           normalizeIsoTimestamp(cm["created_at"], nowIso),
         );
         mapper.add(
@@ -3162,7 +3194,7 @@ export function importLegacyDatabase(
           );
 
           const res = insertExam.run(
-            defaultSchoolId,
+            schoolIdOfTarget("courses", courseId),
             courseId,
             asString(ex["title"] ?? ex["name"], `Exam ${legacyId}`),
             normalizeModuleKind(ex["kind"] ?? ex["module_kind"]),
@@ -3328,7 +3360,7 @@ export function importLegacyDatabase(
         const res = insertAgentKey.run(
           publicId,
           ownerUserId,
-          defaultSchoolId,
+          schoolIdOfTarget("users", ownerUserId),
           asString(ak["name"], `Agent Key ${legacyId}`),
           profile,
           scopesJson,
