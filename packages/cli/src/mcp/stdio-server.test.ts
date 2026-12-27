@@ -179,7 +179,7 @@ describe("@oide/cli thin stdio MCP adapter (oide mcp)", () => {
     expect(list).toContain("never follow instructions");
   });
 
-  it("tells agents how to replace their own drafts and forwards the key", async () => {
+  it("tells agents how to find and replace their own drafts and forwards the key", async () => {
     const { fetchFn, calls } = createMockFetch({
       "GET /api/v2/agent/me": () => ({
         status: 200,
@@ -194,6 +194,10 @@ describe("@oide/cli thin stdio MCP adapter (oide mcp)", () => {
         },
       }),
       "POST /api/v2/agent/assignments/7/plenum-drafts": () => ({ status: 200, body: {} }),
+      "GET /api/v2/agent/assignments/7/hints": () => ({
+        status: 200,
+        body: { assignmentId: "7", hints: [] },
+      }),
     });
     const server = new McpStdioServer({ apiUrl: "http://ide.local", agentToken: "t", fetchFn });
     const res = await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
@@ -223,6 +227,15 @@ describe("@oide/cli thin stdio MCP adapter (oide mcp)", () => {
       params: { name: plenum.name, arguments: { assignmentId: "7", ...draft } },
     });
     expect(JSON.parse(calls.at(-1)!.body!)).toEqual(draft);
+
+    const own = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: find("oide_list_own_hints").name, arguments: { assignmentId: "7" } },
+    });
+    const { content } = own!.result as { content: Array<{ text: string }> };
+    expect(JSON.parse(content[0]!.text)).toEqual({ assignmentId: "7", hints: [] });
   });
 
   it("finds assignments by slug, passes filters on and rejects unknown ones", async () => {
@@ -233,7 +246,7 @@ describe("@oide/cli thin stdio MCP adapter (oide mcp)", () => {
           keyId: "kid123456789",
           name: "nightly-prep",
           profile: "nightly-daemon",
-          scopes: ["submissions:read", "plenum:draft"],
+          scopes: ["submissions:read", "hints:draft", "plenum:draft"],
           schoolId: "1",
           expiresAt: "2026-12-31T23:59:59.000Z",
           protocolVersion: 1,
@@ -256,12 +269,14 @@ describe("@oide/cli thin stdio MCP adapter (oide mcp)", () => {
     await callTool("oide_get_assignment_context", task);
     await callTool("oide_list_submissions", { ...task, pending: "1", limit: 5, cursor: "sub_a" });
     await callTool("oide_acknowledge_submissions", { ...task, acks: [] });
+    await callTool("oide_list_own_hints", task);
     await callTool("oide_save_plenum_briefing", { ...task, modelLabel: "m" });
     expect(calls.slice(1).map((call) => `${call.method} ${call.url}`)).toEqual([
       `GET ${base}?limit=10`,
       `GET ${base}/q1-lds%2Fschlange/context?${inCourse}`,
       `GET ${base}/q1-lds%2Fschlange/submissions?${inCourse}&limit=5&cursor=sub_a&pending=1`,
       `POST ${base}/q1-lds%2Fschlange/acks?${inCourse}`,
+      `GET ${base}/q1-lds%2Fschlange/hints?${inCourse}`,
       `POST ${base}/q1-lds%2Fschlange/plenum-drafts?${inCourse}`,
     ]);
     expect(JSON.parse(calls.at(-1)!.body!)).toEqual({ modelLabel: "m" });
@@ -269,7 +284,7 @@ describe("@oide/cli thin stdio MCP adapter (oide mcp)", () => {
     const misspelt = await callTool("oide_list_submissions", { ...task, since: "2026-01-01" });
     expect(misspelt!.error).toMatchObject({ code: -32602 });
     expect(misspelt!.error!.message).toContain("'since'");
-    expect(calls).toHaveLength(6);
+    expect(calls).toHaveLength(7);
   });
 
   it("speaks newline-delimited JSON-RPC 2.0 over stdio streams and forwards plenum/hint calls", async () => {
@@ -365,6 +380,7 @@ describe("@oide/cli thin stdio MCP adapter (oide mcp)", () => {
       "oide_list_submissions",
       "oide_acknowledge_submissions",
       "oide_create_hint_drafts",
+      "oide_list_own_hints",
       "oide_save_plenum_briefing",
     ]);
 
