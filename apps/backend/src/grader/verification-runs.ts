@@ -132,11 +132,29 @@ export interface VerificationRun extends VerificationDetails {
   readonly failedTests: number;
 }
 
-/** The run that has the details. `redactText` is applied to every text of the details. */
+/** Bytes of the stored details, 0 without any. */
+export function readDetailsSize(db: DatabaseSync, workspaceId: number): number {
+  const row = db
+    .prepare(
+      `SELECT octet_length(details_json) AS bytes
+         FROM verification_runs
+        WHERE workspace_id = ? AND source = ? AND details_json != '{}'`,
+    )
+    .get(workspaceId, SOURCE) as { bytes: number } | undefined;
+  return row?.bytes ?? 0;
+}
+
+/** Replaces names in what learners can influence. */
+export interface ReportFilter {
+  readonly text: (text: string) => string;
+  readonly path: (path: string) => string;
+}
+
+/** The run that has the details. */
 export function readLatestVerificationRun(
   db: DatabaseSync,
   workspaceId: number,
-  redactText: (text: string) => string,
+  filter: ReportFilter,
 ): VerificationRun | null {
   const row = db
     .prepare(
@@ -157,11 +175,20 @@ export function readLatestVerificationRun(
   if (row === undefined || row.state_sha256 === null) {
     return null;
   }
-  const details = JSON.parse(row.details_json, (_key, value: unknown) =>
-    typeof value === "string" ? redactText(value) : value,
-  ) as VerificationDetails;
+  const details = JSON.parse(row.details_json) as VerificationDetails;
   return {
     ...details,
+    summary: filter.text(details.summary),
+    tests: details.tests.map((test) => ({
+      ...test,
+      name: filter.text(test.name),
+      ...(test.message !== undefined ? { message: filter.text(test.message) } : {}),
+    })),
+    diagnostics: details.diagnostics.map((diagnostic) => ({
+      ...diagnostic,
+      message: filter.text(diagnostic.message),
+      ...(diagnostic.file !== undefined ? { file: filter.path(diagnostic.file) } : {}),
+    })),
     checkedAt: row.created_at,
     state: row.state_sha256,
     totalTests: row.overall,

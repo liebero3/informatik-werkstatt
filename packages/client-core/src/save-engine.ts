@@ -932,6 +932,11 @@ export class SaveEngine {
             }
           }
 
+          const isDone = state.clientSeq === sentSeq && !state.pendingFlush;
+          if (isDone) {
+            // Before the report, so listeners asking for pending changes get the final answer.
+            state.inFlight = false;
+          }
           this.onSaved?.({
             workspaceId: state.workspaceId,
             fileId: state.fileId,
@@ -941,7 +946,7 @@ export class SaveEngine {
             showcaseOptOut: data.showcaseOptOut,
           });
 
-          if (state.clientSeq === sentSeq && !state.pendingFlush) {
+          if (isDone) {
             break;
           }
           continue;

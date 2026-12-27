@@ -1259,6 +1259,30 @@ describe("Agent-API privacy, hints and plenum drafts", () => {
     ).toBe("Math.max");
   });
 
+  it("anchors hints next to and on a placeholder without cutting the name", async () => {
+    const submission = (await listSubmissions()).submissions[0]!;
+    const file = submission.files[0]!;
+    const shown = file.content.untrusted.split("\n")[1]!;
+    const marked = async (text: string) => {
+      const startCol = shown.indexOf(text) + 1;
+      const res = await hintFor(
+        submission.submissionId,
+        { ...lines(file.path.untrusted, 2), startCol, endCol: startCol + text.length },
+        file.sha256,
+      );
+      expect(res.statusCode).toBe(201);
+      const row = backend.dbManager.read((db) =>
+        db.prepare("SELECT target_ref_json FROM workspace_issues ORDER BY id DESC LIMIT 1").get(),
+      ) as { target_ref_json: string };
+      const target = JSON.parse(row.target_ref_json) as Record<string, number>;
+      return ANNA_CODE.split("\n")[1]!.slice(target["startCol"]! - 1, target["endCol"]! - 1);
+    };
+    expect(await marked("public class ")).toBe("public class ");
+    expect(await marked("Person1_Loesung")).toBe("Anna_A_Loesung");
+    expect(await marked("son1")).toBe("Anna_A_Loesung");
+    expect(await marked(" {")).toBe(" {");
+  });
+
   it("keeps submissions of learners who object away from agents", async () => {
     const before = await listSubmissions();
     const [annaId, benId] = before.submissions.map((submission) => submission.submissionId);
@@ -1383,6 +1407,40 @@ describe("Agent-API privacy, hints and plenum drafts", () => {
       [0, 1, 0].map((index) => before.results[index]!["issueId"]),
     );
     expect(issues()).toHaveLength(2);
+  });
+
+  it("does not take an invalid place for a repetition of the stored hint", async () => {
+    editFile(ben.fileId, "class Main {\n}");
+    const { submissionId, files } = (await listSubmissions()).submissions[1]!;
+    const hint = { submissionId, targetRef: lines("Main.java", 2), body: "Tipp" };
+    const first = { ...hint, baseSha256: files[0]!.sha256 };
+    expect((await postHints(first)).results).toMatchObject([{ status: "created" }]);
+
+    editFile(ben.fileId, "class Main { }");
+    const { sha256 } = (await listSubmissions()).submissions[1]!.files[0]!;
+    const { results } = await postHints({ ...hint, baseSha256: sha256 }, hint, first);
+    expect(results).toMatchObject([
+      { status: "rejected", code: "line_out_of_range" },
+      { status: "rejected", code: "invalid_hint" },
+      { status: "duplicate" },
+    ]);
+
+    // Read after the first request, but changed again since; and a hash nobody has listed.
+    editFile(ben.fileId, "class Main { int x; }");
+    const outdated = [sha256, "0".repeat(64)].map((baseSha256) => ({ ...hint, baseSha256 }));
+    expect((await postHints(...outdated, first)).results).toMatchObject([
+      { status: "rejected", code: "stale" },
+      { status: "rejected", code: "stale" },
+      { status: "duplicate" },
+    ]);
+
+    run("DELETE FROM workspace_files WHERE id = ?", ben.fileId);
+    expect((await postHints(hint, ...outdated, first)).results).toMatchObject([
+      { status: "rejected", code: "invalid_hint" },
+      { status: "rejected", code: "unknown_file" },
+      { status: "rejected", code: "unknown_file" },
+      { status: "duplicate" },
+    ]);
   });
 
   it("replaces an own draft with the same key, but nothing a teacher has handled", async () => {
@@ -1537,12 +1595,15 @@ describe("Agent-API privacy, hints and plenum drafts", () => {
     await postHints(old);
     editFile(ben.fileId, "class Main { int x; }");
     const current = await hint();
-    for (const status of ["replaced", "duplicate"]) {
-      expect((await postHints(old, current)).results).toMatchObject([
-        { status: "duplicate" },
-        { status },
-      ]);
-    }
+    expect((await postHints(old, current)).results).toMatchObject([
+      { status: "duplicate" },
+      { status: "replaced" },
+    ]);
+    // The stored hint now belongs to the newer state.
+    expect((await postHints(old, current)).results).toMatchObject([
+      { status: "rejected", code: "stale" },
+      { status: "duplicate" },
+    ]);
   });
 
   it("links a draft to its file again after the file was deleted and restored", async () => {
@@ -1584,6 +1645,9 @@ describe("Agent-API privacy, hints and plenum drafts", () => {
       editFile(ben.fileId, "class Main { } // Ben");
       run("UPDATE workspace_issues SET visibility = 'draft', status = 'open'");
       run(`UPDATE workspace_issues SET ${change}`);
+      expect((await postHints(old)).results).toMatchObject([{ status: "duplicate" }]);
+      // Agents see the same placeholder and the same hash as before.
+      editFile(ben.fileId, "class Main { } // ben");
       expect((await postHints(old)).results).toMatchObject([{ status: "duplicate" }]);
 
       editFile(ben.fileId, code);

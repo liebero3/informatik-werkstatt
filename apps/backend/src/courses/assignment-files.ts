@@ -48,9 +48,14 @@ export function fileModeOf(file: AssignmentStarterFile): AssignmentFileMode {
 
 /** Path in `workspace_files`. The whole path of a hidden test is below the reserved folder. */
 export function storedPathOf(file: AssignmentStarterFile): string {
-  return fileModeOf(file) === "hidden" && !file.path.startsWith(`${HIDDEN_TEST_DIR}/`)
+  return fileModeOf(file) === "hidden" && !isStoredHiddenTestPath(file.path)
     ? `${HIDDEN_TEST_DIR}/${file.path}`
     : file.path;
+}
+
+/** Where hidden tests have to stay. Anywhere else, learners would find their names taken. */
+export function isStoredHiddenTestPath(path: string): boolean {
+  return path.startsWith(`${HIDDEN_TEST_DIR}/`);
 }
 
 /** The columns of `assignments` that decide about files. */
@@ -86,22 +91,47 @@ const DEFAULT_FILE_CONTENTS: Readonly<Record<ModuleKind, string>> = {
   blocks: "{}\n",
 };
 
+/** Own files that do not take the place of a protected file; `protectedPaths` as stored. */
+export function withoutProtectedPaths<T extends { readonly path: string }>(
+  ownFiles: readonly T[],
+  protectedPaths: readonly string[],
+): readonly T[] {
+  return ownFiles.filter((file) => !protectedPaths.some((path) => pathsCollide(path, file.path)));
+}
+
 /**
- * Files of a new workspace. An assignment without an editable program still gives learners the
- * default file of the module, so they have something to work in. No other name is made up if that one
- * is taken (`describeMissingEditableFile`).
+ * Files of a new workspace; every way to create one goes through here.
+ *
+ * All read-only files and hidden tests of `starterFiles` are always included. Only `ownFiles`,
+ * which learners bring along, make room. Whoever brings no program gets the editable starter
+ * files, or the default file of the module if there is no program among them either. No other name
+ * is made up if that one is taken (`describeMissingEditableFile`).
  */
 export function initialWorkspaceFiles(
   kind: ModuleKind,
   starterFiles: readonly AssignmentStarterFile[],
+  ownFiles: readonly AssignmentStarterFile[] = [],
 ): readonly AssignmentStarterFile[] {
-  if (hasEditableProgram(kind, starterFiles)) {
-    return starterFiles;
+  const defaultPath = DEFAULT_FILE_PATHS[kind];
+  const needsDefault =
+    !hasEditableProgram(kind, starterFiles) &&
+    !starterFiles.some((file) => pathsCollide(storedPathOf(file), defaultPath));
+  const given = needsDefault
+    ? [{ path: defaultPath, content: DEFAULT_FILE_CONTENTS[kind] }, ...starterFiles]
+    : starterFiles;
+  const protectedFiles = given.filter((file) => fileModeOf(file) !== "editable");
+  const own = withoutProtectedPaths(ownFiles, protectedFiles.map(storedPathOf));
+  if (own.length === 0) {
+    return given;
   }
-  const path = DEFAULT_FILE_PATHS[kind];
-  return starterFiles.some((file) => pathsCollide(storedPathOf(file), path))
-    ? starterFiles
-    : [{ path, content: DEFAULT_FILE_CONTENTS[kind] }, ...starterFiles];
+  const editableFiles = hasEditableProgram(kind, own)
+    ? []
+    : given.filter(
+        (file) =>
+          fileModeOf(file) === "editable" &&
+          !own.some((other) => pathsCollide(other.path, file.path)),
+      );
+  return [...editableFiles, ...own, ...protectedFiles];
 }
 
 /** Saving such an assignment is refused, so only data from elsewhere can cause this. */
