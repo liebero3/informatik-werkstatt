@@ -114,6 +114,15 @@
     --edge: var(--blk-vars-edge);
   }
 
+  /* A paused block and everything inside it lose their colour; the badge says why. */
+  .oide-blk-tree .oide-blk[data-category][data-paused="true"],
+  .oide-blk-tree .oide-blk[data-paused="true"] .oide-blk[data-category] {
+    --fill: var(--oide-surface-raised);
+    --ink: var(--oide-fg-muted);
+    --edge: var(--oide-fg-muted);
+    border-style: dashed;
+  }
+
   /* ---------- Program tree ---------- */
 
   .oide-blk-tree {
@@ -131,19 +140,41 @@
     --rail: calc(var(--blk-target) + 4px);
   }
 
+  /* Program and palette. Upright the palette is a sheet at the lower edge, where the thumbs are. */
+  .oide-blk-body {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column-reverse;
+    min-height: 0;
+  }
+
+  /* A container of its own: next to the palette a wide pane leaves the program little room. */
   .oide-blk-viewport {
+    container-type: inline-size;
     position: relative;
     display: flex;
     flex: 1 1 auto;
     flex-direction: column;
+    min-width: 0;
     min-height: 0;
   }
 
+  /* No double-tap zoom; scrolling and pinching work everywhere except on the grips. */
   .oide-blk-viewport > .oide-blk-tree {
     flex: 1 1 auto;
     min-height: 0;
     overflow: auto;
     overscroll-behavior: contain;
+    touch-action: manipulation;
+  }
+
+  /* Room for the card at the lower edge. Always there, so nothing jumps when the card goes. */
+  .oide-blk-viewport > .oide-blk-tree[data-editable="true"] {
+    padding-bottom: 8em;
+  }
+
+  .oide-blk-viewport:has(> .oide-blk-card) > .oide-blk-tree {
+    scroll-padding-bottom: 8em;
   }
 
   /* Grows with very deep nesting, so rows stay readable and the tree scrolls sideways. */
@@ -257,6 +288,43 @@
     min-width: var(--blk-target);
     min-height: var(--blk-target);
     cursor: pointer;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
+  /* The only part of a block that drags instead of scrolling. */
+  .oide-blk-grip {
+    display: flex;
+    flex: none;
+    align-items: center;
+    align-self: stretch;
+    justify-content: space-between;
+    width: var(--blk-target);
+    min-height: var(--blk-target);
+    margin-left: -0.5em;
+    padding-left: 4px;
+    cursor: grab;
+    touch-action: none;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
+  .oide-blk-grip::before {
+    content: "";
+    width: 8px;
+    height: 20px;
+    background: radial-gradient(circle, currentColor 1.4px, transparent 1.9px) 0 0 / 4px 5px;
+  }
+
+  .oide-blk-badge {
+    margin-left: auto;
+    padding: 0.15em 0.7em;
+    border: 2px solid currentColor;
+    border-radius: 1em;
+    background: var(--oide-surface);
+    color: var(--oide-fg);
+    font-size: 0.85em;
   }
 
   /* Pictogram tile; its outline shape repeats the category without relying on colour. */
@@ -817,6 +885,58 @@
     box-shadow: none;
   }
 
+  /* Blocks chosen for a new bracket. */
+  .oide-blk[data-marked="true"] {
+    outline: 4px dashed var(--oide-accent);
+    outline-offset: 0;
+  }
+
+  /* ---------- Dragging ---------- */
+
+  .oide-blk[data-dragged="true"] {
+    opacity: 0.35;
+  }
+
+  .oide-blk-editor[data-dragging="true"],
+  .oide-blk-editor[data-dragging="true"] .oide-blk-grip {
+    cursor: grabbing;
+  }
+
+  .oide-blk-hat[data-drop-active="true"],
+  .oide-blk-add-else[data-drop-active="true"] {
+    outline: 4px solid var(--oide-accent);
+    outline-offset: 1px;
+  }
+
+  .oide-blk-drag-layer {
+    position: absolute;
+    z-index: 5;
+    inset: 0;
+    overflow: hidden;
+    pointer-events: none;
+  }
+
+  /* Shown as soon as it has its place under the finger. */
+  .oide-blk-drag-layer > div {
+    visibility: hidden;
+    width: max-content;
+    max-width: 20em;
+  }
+
+  /* Hidden, so blocks can also be dropped behind it. */
+  .oide-blk-editor[data-dragging="true"] .oide-blk-card {
+    visibility: hidden;
+  }
+
+  .oide-blk-picture {
+    max-height: 14em;
+    padding: 0;
+    overflow: hidden;
+    background: none;
+    filter: drop-shadow(0 6px 10px rgb(0 0 0 / 0.4));
+    opacity: 0.92;
+  }
+
   .oide-blk-fold {
     display: inline-grid;
     place-items: center;
@@ -833,7 +953,11 @@
     rotate: -90deg;
   }
 
-  /* ---------- Editor chrome: tool row and palette ---------- */
+  /* ---------- Editor chrome: tool row, card and palette ---------- */
+
+  .oide-blk-editor {
+    position: relative;
+  }
 
   .oide-blk-editor[data-standalone="true"] {
     border-right: 1px solid var(--oide-border);
@@ -852,9 +976,9 @@
   }
 
   .oide-blk-editor .oide-toolbar-select {
-    flex: 0 1 15.5em;
+    flex: 1 1 8em;
     min-width: 8em;
-    max-width: 100%;
+    max-width: 15.5em;
     text-overflow: ellipsis;
   }
 
@@ -863,42 +987,164 @@
     font-size: 14px;
   }
 
-  /* The label may take two lines on phones, so the actions stay in the same row. */
-  .oide-blk-toolrow > .oide-btn {
-    flex: 1 1 84px;
-    max-width: max-content;
-    white-space: normal;
+  .oide-blk-toolrow > .oide-btn > .oide-blk-plus {
+    display: none;
   }
 
-  .oide-blk-actions {
+  .oide-blk-toolrow > .oide-btn[aria-expanded="true"] > .oide-blk-plus {
+    rotate: 45deg;
+  }
+
+  .oide-blk-actions,
+  .oide-blk-history {
     display: flex;
     flex: none;
     gap: 4px;
+  }
+
+  .oide-blk-actions {
     margin-left: auto;
   }
 
-  .oide-blk-editor .oide-btn[aria-disabled="true"] {
+  .oide-blk-actions [data-over] {
+    border-color: var(--oide-danger);
+    color: var(--oide-danger);
+  }
+
+  .oide-blk-actions [data-over="true"] {
+    background: var(--oide-danger);
+    color: var(--oide-surface);
+  }
+
+  /* Hint with buttons above the program: what was deleted, or what goes into a new bracket. */
+  .oide-blk-card {
+    position: absolute;
+    z-index: 4;
+    right: 8px;
+    bottom: 8px;
+    left: 8px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 8px;
+    border: 2px solid var(--oide-accent);
+    border-radius: 10px;
+    background: var(--oide-surface);
+    box-shadow: var(--oide-shadow-lg);
+    color: var(--oide-fg);
+    font-size: 15px;
+  }
+
+  .oide-blk-card > span {
+    flex: 1 1 12em;
+    padding-left: 4px;
+    overflow-wrap: anywhere;
+  }
+
+  .oide-blk-card[role="group"] > span {
+    flex-basis: 100%;
+  }
+
+  .oide-blk-card > .oide-btn {
+    min-height: var(--blk-target);
+    font-weight: 700;
+  }
+
+  .oide-blk-card ~ .oide-blk-mark-hint {
+    display: none;
+  }
+
+  .oide-blk-editor .oide-btn[aria-disabled="true"]:not([data-over]) {
     opacity: 0.4;
     cursor: not-allowed;
   }
 
   .oide-blk-recent,
-  .oide-blk-palette-row {
+  .oide-blk-palette-items {
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
   }
 
   .oide-blk-palette {
+    position: relative;
+    z-index: 1;
     display: flex;
     flex: none;
     flex-direction: column;
-    gap: 8px;
     max-height: clamp(118px, 25vh, 240px);
-    padding: 6px 8px 8px;
-    overflow-y: auto;
-    border-bottom: 1px solid var(--oide-border);
+    border-top: 1px solid var(--oide-border-strong);
+    border-radius: 14px 14px 0 0;
     background: var(--oide-surface-raised);
+    box-shadow: 0 -4px 12px rgb(0 0 0 / 0.12);
+  }
+
+  .oide-blk-palette-items {
+    padding: 8px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .oide-blk-categories {
+    display: flex;
+    flex: none;
+    gap: 6px;
+    padding: 8px 8px 0;
+    overflow-x: auto;
+  }
+
+  .oide-blk-categories > .oide-btn {
+    flex: none;
+  }
+
+  /* Covers the palette while a block is dragged. Side by side, it fits a sheet with one row. */
+  .oide-blk-bin {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 8px;
+    border: 3px dashed var(--oide-danger);
+    border-radius: inherit;
+    background: var(--oide-surface);
+    color: var(--oide-danger);
+    font-weight: 700;
+    text-align: center;
+  }
+
+  .oide-blk-bin[data-over="true"] {
+    background: var(--oide-danger);
+    color: var(--oide-surface);
+  }
+
+  /* Sideways there is little height: the palette stands on the left and leaves it to the program. */
+  @media (orientation: landscape) {
+    @container (min-width: 400px) {
+      .oide-blk-body {
+        flex-direction: row;
+      }
+
+      .oide-blk-palette {
+        width: clamp(148px, 28cqi, 220px);
+        max-height: none;
+        border-top: 0;
+        border-right: 1px solid var(--oide-border-strong);
+        border-radius: 0;
+        box-shadow: none;
+      }
+
+      .oide-blk-bin {
+        flex-direction: column;
+      }
+
+      .oide-blk-palette-items > .oide-blocks-palette-btn {
+        width: 100%;
+        padding-right: 4px;
+      }
+    }
   }
 
   .oide-blocks-palette-btn {
@@ -913,11 +1159,20 @@
     color: var(--ink);
     font-size: 15px;
     font-weight: 600;
+    text-align: left;
     cursor: pointer;
+    touch-action: manipulation;
   }
 
   .oide-blocks-palette-btn .oide-blk-icon {
     font-size: 13px;
+  }
+
+  /* Long words break instead of running out of the narrow palette, whatever font the device has. */
+  .oide-blocks-palette-btn > span:last-child {
+    min-width: 0;
+    hyphens: auto;
+    overflow-wrap: anywhere;
   }
 
   .oide-blocks-palette-btn:active {
@@ -976,13 +1231,23 @@
 
   /* ---------- Narrow panes ---------- */
 
-  @container (max-width: 420px) {
-    .oide-blk-palette-row[data-scroll="true"] {
-      flex: none;
-      flex-wrap: nowrap;
-      overflow-x: auto;
+  @container (max-width: 500px) {
+    /* The palette button shrinks to its sign, so the actions stay in the same row. */
+    .oide-blk-toolrow > .oide-btn {
+      width: var(--blk-target);
+      padding: 0;
     }
 
+    .oide-blk-toolrow > .oide-btn > .oide-blk-plus {
+      display: block;
+    }
+
+    .oide-blk-toolrow > .oide-btn > .oide-blk-toggle-text {
+      display: none;
+    }
+  }
+
+  @container (max-width: 420px) {
     .oide-blk-viewport > .oide-blk-tree {
       padding-inline: 8px;
     }
@@ -990,6 +1255,10 @@
     .oide-blk-viewport > .oide-blk-tree[data-editable="true"] {
       --rail: var(--blk-target);
       padding-right: 0;
+    }
+
+    .oide-blk-actions {
+      gap: 2px;
     }
 
     .oide-blk-icon {

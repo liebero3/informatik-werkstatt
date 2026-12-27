@@ -212,13 +212,21 @@ export async function setVirtualKeyboardInset(page: Page, insetPx: number): Prom
   await waitForLayoutSettle(page);
 }
 
+export interface ServedBlocksFile {
+  /** What the server answers from now on. Both can change during a test. */
+  content: string;
+  frozen: boolean | undefined;
+  readonly writes: readonly string[];
+  readonly replacements: number;
+}
+
 /** Serves `content` as the pupil's file of the course task and records every attempt to save. */
 export async function replaceBlocksFile(
   page: Page,
   content: string,
   { frozen }: { readonly frozen?: boolean } = {},
-): Promise<{ readonly writes: readonly string[]; readonly replacements: number }> {
-  const file = { writes: [] as string[], replacements: 0 };
+): Promise<ServedBlocksFile> {
+  const file = { content, frozen, writes: [] as string[], replacements: 0 };
   await page.route("**/api/v2/**", async (route) => {
     const request = route.request();
     if (request.method() === "PUT" && request.url().includes("/files/")) {
@@ -231,12 +239,12 @@ export async function replaceBlocksFile(
       return;
     }
     const json = JSON.parse(body, (key, value: unknown) => {
-      if (key === "frozen" && frozen !== undefined) {
-        return frozen;
+      if (key === "frozen" && file.frozen !== undefined) {
+        return file.frozen;
       }
       if (typeof value === "object" && value !== null && "content" in value && "path" in value) {
         file.replacements += 1;
-        return { ...value, content };
+        return { ...value, content: file.content };
       }
       return value;
     }) as unknown;

@@ -7,27 +7,17 @@ import {
   trackPageErrors,
   waitForLayoutSettle,
 } from "./helpers.js";
+import {
+  blockButton,
+  imitateSafariFocus,
+  openBlocks,
+  program,
+  readStructure,
+} from "./blocks-helpers.js";
 
-const program = (page: Page): Locator => page.getByRole("group", { name: "Blockprogramm" });
 const field = (page: Page, name: string): Locator =>
   program(page).getByRole("spinbutton", { name, exact: true });
-const blockButton = (page: Page, name: string): Locator =>
-  program(page).getByRole("button", { name, exact: true });
 const box = (page: Page, name: string): Locator => page.getByRole("dialog", { name, exact: true });
-
-async function openBlocks(
-  page: Page,
-  viewport: { width: number; height: number },
-  template?: "spiral" | "maze",
-): Promise<void> {
-  await page.setViewportSize({ width: viewport.width, height: viewport.height });
-  await page.goto("/app/werkstatt/blocks", { waitUntil: "domcontentloaded" });
-  await expect(program(page)).toBeVisible();
-  if (template !== undefined) {
-    await page.getByLabel("Block-Vorlage auswählen").selectOption(template);
-    await page.getByRole("button", { name: "Programm ersetzen" }).click();
-  }
-}
 
 /** Opens the pupil's file with these start blocks. */
 async function openProgram(
@@ -51,18 +41,6 @@ async function openProgram(
 const num = (value: number) => ({ kind: "number", value });
 const ref = (name: string) => ({ kind: "var", name });
 const bin = (left: object, op: string, right: object) => ({ kind: "binary", op, left, right });
-
-/** Safari takes the focus away from everything when a button is tapped or clicked. */
-async function imitateSafariFocus(page: Page): Promise<void> {
-  await page.addInitScript(() => {
-    window.addEventListener("mousedown", (event) => {
-      if (!event.defaultPrevented && (event.target as Element).closest("button") !== null) {
-        event.preventDefault();
-        (document.activeElement as HTMLElement | null)?.blur();
-      }
-    });
-  });
-}
 
 test.describe("Blocks value slots (#150)", () => {
   // A save may still be on its way when a test is over.
@@ -548,5 +526,192 @@ test.describe("Blocks value slots (#150)", () => {
     await program(page).locator(".oide-blk-value", { hasText: "4" }).click();
     await expect(blockButton(page, "Wiederhole 4 mal")).toHaveAttribute("aria-pressed", "true");
     await expect(page.getByRole("dialog")).toHaveCount(0);
+  });
+
+  test.describe("together with dragging, pausing and undo (#149)", () => {
+    const undoButton = (page: Page): Locator =>
+      page.getByRole("button", { name: "Rückgängig", exact: true }).first();
+    const dialogs = (page: Page): Locator => page.getByRole("dialog");
+
+    /** Turns the dial with the mouse from stop to stop, without letting go in between. */
+    async function turnDial(page: Page, degrees: readonly number[]): Promise<void> {
+      const dial = (await dialogs(page).getByRole("slider").boundingBox())!;
+      const at = (angle: number): [number, number] => [
+        dial.x + dial.width / 2 + Math.cos((angle * Math.PI) / 180) * dial.width * 0.35,
+        dial.y + dial.height / 2 - Math.sin((angle * Math.PI) / 180) * dial.height * 0.35,
+      ];
+      await page.mouse.move(...at(degrees[0]!));
+      await page.mouse.down();
+      for (const angle of degrees.slice(1)) await page.mouse.move(...at(angle), { steps: 4 });
+      await expect(page.locator(".oide-blk-drag-layer")).toHaveCount(0);
+      await page.mouse.up();
+    }
+
+    test("one turn of the dial and one number from the pad are one undo step each", async ({ page }) => {
+      await openBlocks(page, VIEWPORTS.laptop);
+      const angle = field(page, "Grad links");
+      await angle.click();
+      await turnDial(page, [60, 90, 120, 180]);
+      await expect(angle).toHaveValue("180");
+      await page.keyboard.press("Escape");
+
+      const steps = field(page, "Schritte vorwärts");
+      await steps.click();
+      const pad = box(page, "Schritte vorwärts");
+      for (const name of ["1", "2", "5", "Fertig"]) {
+        await pad.getByRole("button", { name, exact: true }).click();
+      }
+      await steps.click(); // a second visit to the same value is a step of its own
+      await pad.getByRole("button", { name: "7", exact: true }).click();
+      await expect(blockButton(page, "Gehe 7 vor")).toBeVisible();
+
+      const undo = undoButton(page);
+      await undo.click();
+      await expect(dialogs(page)).toHaveCount(0);
+      await expect(steps).toHaveValue("125");
+      await undo.click();
+      await expect(steps).toHaveValue("80");
+      await undo.click();
+      await expect(angle).toHaveValue("60");
+      await expect(undo).toHaveAttribute("aria-disabled", "true");
+    });
+
+    test("keyboard: turning the dial is one step, and Strg+Z works in the box and in the field", async ({
+      page,
+    }) => {
+      await openBlocks(page, VIEWPORTS.laptop);
+      const angle = field(page, "Grad links");
+      await angle.click();
+      await dialogs(page).getByRole("slider").focus();
+      for (let i = 0; i < 4; i += 1) await page.keyboard.press("ArrowUp");
+      await expect(angle).toHaveValue("64");
+      await page.keyboard.press("Control+z");
+      await expect(angle).toHaveValue("60");
+      await expect(dialogs(page)).toHaveCount(0);
+      await expect(angle).toBeFocused();
+      await expect(undoButton(page)).toHaveAttribute("aria-disabled", "true");
+
+      await page.keyboard.press("Control+Shift+z");
+      await expect(angle).toHaveValue("64");
+      await angle.click();
+      await turnDial(page, [60, 90, 120]);
+      await expect(angle).toHaveValue("120");
+      await page.keyboard.press("Control+z"); // the field still has the focus
+      await expect(angle).toHaveValue("64");
+      await expect(angle).toBeFocused();
+    });
+
+    test("putting an expression back and undo do not contradict each other", async ({ page }) => {
+      await openProgram(page, "turtle", [{ id: "go", kind: "turtle_forward", steps: ref("laenge") }]);
+      const slot = blockButton(page, "Schritte vorwärts: laenge");
+      const pad = box(page, "Schritte vorwärts");
+      const restore = pad.getByRole("button", { name: "Wieder „laenge“ einsetzen" });
+      const undo = undoButton(page);
+      const replace = async () => {
+        await slot.click();
+        await pad.getByRole("button", { name: "Stattdessen eine Zahl eingeben" }).click();
+        await page.keyboard.type("50");
+        await expect(blockButton(page, "Gehe 50 vor")).toBeVisible();
+      };
+      // In one go nothing has happened, so there is nothing to undo
+      await replace();
+      await restore.click();
+      await expect(slot).toBeVisible();
+      await expect(undo).toHaveAttribute("aria-disabled", "true");
+
+      // Later it is a step like any other
+      await replace();
+      await pad.getByRole("button", { name: "Fertig" }).click();
+      await field(page, "Schritte vorwärts").click();
+      await restore.click();
+      await expect(slot).toBeVisible();
+      await undo.click();
+      await expect(blockButton(page, "Gehe 50 vor")).toBeVisible();
+      await undo.click();
+      await expect(slot).toBeVisible();
+      await expect(undo).toHaveAttribute("aria-disabled", "true");
+      await slot.click();
+      await expect(restore).toHaveCount(0);
+    });
+
+    for (const hasBox of [true, false]) {
+      test(`a grip drags right away while a number is unfinished (${hasBox ? "box" : "field only"})`, async ({
+        page,
+      }) => {
+        await openBlocks(page, VIEWPORTS.laptop);
+        const width = field(page, "Stiftdicke");
+        if (hasBox) {
+          await width.click();
+        } else {
+          await width.focus();
+        }
+        await page.keyboard.press("Control+a");
+        await page.keyboard.type("0"); // too small: becomes 1 on leaving
+        const grip = (await program(page).locator(".oide-blk-grip").nth(1).boundingBox())!;
+        const target = (await program(page)
+          .getByRole("button", { name: "Hier einfügen: am Anfang des Programms" })
+          .boundingBox())!;
+        await page.mouse.move(grip.x + 24, grip.y + 24);
+        await page.mouse.down();
+        await expect(dialogs(page)).toHaveCount(0);
+        await page.mouse.move(target.x + 10, target.y + target.height / 2, { steps: 6 });
+        await page.mouse.up();
+        await expect.poll(() => readStructure(page)).toMatch(/^Stiftdicke 1, Stiftfarbe Blau, /);
+      });
+    }
+
+    test("the box closes with everything that turns to the block itself", async ({ page }) => {
+      await openBlocks(page, VIEWPORTS.laptop);
+      const steps = field(page, "Schritte vorwärts");
+      const name = blockButton(page, "Gehe 80 vor");
+      await name.click();
+      const openBox = async () => {
+        await steps.click();
+        await expect(dialogs(page)).toHaveCount(1);
+      };
+      for (const action of ["Block pausieren", "Blöcke umschließen", "Block duplizieren"]) {
+        await openBox();
+        await page.getByRole("button", { name: action, exact: true }).click();
+        await expect(dialogs(page), action).toHaveCount(0);
+      }
+      // The keyboard of the slot does not reach the block: nothing is moved, wrapped or deleted
+      const before = await readStructure(page);
+      await program(page).getByRole("spinbutton", { name: "Schritte vorwärts" }).first().click();
+      for (const key of ["Shift+ArrowDown", "Delete", "+"]) await page.keyboard.press(key);
+      await page.keyboard.press("Escape");
+      await expect(page.locator(".oide-blk-card")).toHaveCount(0);
+      await expect.poll(() => readStructure(page).then((now) => now.split(",").length)).toBe(
+        before.split(",").length,
+      );
+    });
+
+    test("turning the device keeps the box on the screen and at its slot", async ({ page }) => {
+      await openBlocks(page, VIEWPORTS.tabletLandscape);
+      await field(page, "Schritte vorwärts").click();
+      for (const viewport of [VIEWPORTS.tabletPortrait, { width: 390, height: 844 }, { width: 844, height: 390 }]) {
+        await page.setViewportSize({ width: viewport.width, height: viewport.height });
+        await waitForLayoutSettle(page);
+        const outer = (await dialogs(page).boundingBox())!;
+        expect(outer.x).toBeGreaterThanOrEqual(7.5);
+        expect(outer.y).toBeGreaterThanOrEqual(7.5);
+        expect(outer.x + outer.width).toBeLessThanOrEqual(viewport.width - 7.5);
+        expect(outer.y + outer.height).toBeLessThanOrEqual(viewport.height - 7.5);
+      }
+      await dialogs(page).getByRole("button", { name: "4", exact: true }).click();
+      await expect(blockButton(page, "Gehe 804 vor").or(blockButton(page, "Gehe 4 vor"))).toBeVisible();
+    });
+
+    test("paused blocks keep their values readable and editable", async ({ page }) => {
+      await openProgram(page, "grid", [
+        { id: "if", kind: "if_else", disabled: true, cond: { kind: "sensor", sensor: "grid_is_marked" },
+          thenBody: [{ id: "un", kind: "grid_unmark" }], elseBody: [] },
+        { id: "loop", kind: "repeat", times: num(4), disabled: true, body: [] },
+      ]);
+      await field(page, "Wiederholungen").fill("6");
+      await expect(blockButton(page, "Wiederhole 6 mal, pausiert")).toBeVisible();
+      await blockButton(page, "Bedingung: markiert?").click();
+      await box(page, "Bedingung").getByRole("button", { name: "nicht", exact: true }).click();
+      await expect(blockButton(page, "Wenn nicht markiert? dann, pausiert")).toBeVisible();
+    });
   });
 });

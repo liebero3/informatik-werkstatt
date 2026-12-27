@@ -4,6 +4,7 @@ import { insertAt } from "./operations.js";
 import {
   findBlockPath,
   flattenBlockIds,
+  getBlockRange,
   getBlocksAt,
   getFiberEndPoint,
   getNextInsertionPoint,
@@ -95,5 +96,43 @@ describe("insertion points", () => {
     expect(getPointAfter(maze, "missing")).toBeNull();
     expect(isSameInsertionPoint(null, undefined)).toBe(true);
     expect(isSameInsertionPoint(points[0], null)).toBe(false);
+  });
+});
+
+describe("getBlockRange", () => {
+  const range = (fromId: string, toId: string) => getBlockRange(twoScripts, fromId, toId);
+  const maze0 = maze.fibers[0]!;
+  const twoScripts = {
+    ...maze,
+    fibers: [
+      maze0,
+      {
+        id: "signal",
+        trigger: "on_broadcast" as const,
+        eventName: "los",
+        blocks: [{ id: "other", kind: "grid_move" as const }],
+      },
+    ],
+  };
+
+  it("covers neighbours in screen order, whichever was chosen first", () => {
+    expect(range("maze-check-item", "maze-check-front")).toEqual(["maze-check-item", "maze-check-front"]);
+    expect(range("maze-check-front", "maze-check-item")).toEqual(["maze-check-item", "maze-check-front"]);
+    expect(range("maze-move", "maze-move")).toEqual(["maze-move"]);
+  });
+
+  it("takes the whole bracket if the blocks are not in the same list", () => {
+    expect(range("maze-pick", "maze-left")).toEqual(["maze-check-item", "maze-check-front"]);
+    expect(range("maze-left", "maze-say")).toEqual(["maze-loop", "maze-say"]);
+    expect(range("maze-pick", "maze-loop")).toEqual(["maze-loop"]);
+    // Same index, but one is in "Dann" and one in "Sonst"
+    expect(range("maze-move", "maze-check-right")).toEqual(["maze-check-front"]);
+    expect(range("maze-right", "maze-left")).toEqual(["maze-check-right"]);
+  });
+
+  it("is empty for blocks of different scripts and unknown blocks", () => {
+    expect(range("maze-say", "other")).toEqual([]);
+    expect(range("maze-say", "missing")).toEqual([]);
+    expect(range("missing", "maze-say")).toEqual([]);
   });
 });

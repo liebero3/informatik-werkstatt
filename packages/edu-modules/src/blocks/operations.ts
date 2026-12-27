@@ -83,6 +83,18 @@ function mapStacks(
   return fibers === doc.fibers ? doc : { ...doc, fibers };
 }
 
+/** The program as it runs: paused blocks and everything inside them are gone. */
+export function withoutDisabledBlocks(doc: BlockProgramDocument): BlockProgramDocument {
+  const prune = (blocks: readonly BlockNode[]): readonly BlockNode[] =>
+    mapStable(
+      blocks.some((block) => block.disabled === true)
+        ? blocks.filter((block) => block.disabled !== true)
+        : blocks,
+      (block) => mapBranches(block, prune),
+    );
+  return mapStacks(doc, prune);
+}
+
 /** Edits exactly the list a (valid) point refers to. */
 function editListAt(
   doc: BlockProgramDocument,
@@ -204,6 +216,37 @@ export function duplicateBlock(doc: BlockProgramDocument, blockId: string): Bloc
   const path = findBlockPath(doc, blockId);
   const point = getPointAfter(doc, blockId);
   return path === null || point === null ? doc : insertAt(doc, point, path.block);
+}
+
+/**
+ * Puts the neighbours `blockIds` (as returned by `getBlockRange`) into the first body of the empty
+ * bracket `wrapper`. The wrapped blocks keep their ids, the bracket gets a free one.
+ */
+export function wrapRange(
+  doc: BlockProgramDocument,
+  blockIds: readonly string[],
+  wrapper: BlockNode,
+): BlockProgramDocument {
+  const [firstId] = blockIds;
+  const point = firstId === undefined ? null : getPointBefore(doc, firstId);
+  const body = getBlockBranches(wrapper)[0];
+  if (point === null || body === undefined) {
+    return doc;
+  }
+  const bracket = claimIds(wrapper, new Set(flattenBlockIds(doc)));
+  return editListAt(doc, point, (blocks) => {
+    const inside = blocks.slice(point.index, point.index + blockIds.length);
+    return blockIds.every((id, index) => inside[index]?.id === id)
+      ? blocks.toSpliced(point.index, blockIds.length, withBranch(bracket, body.branch, inside))
+      : blocks;
+  });
+}
+
+/** Pauses a block, or switches it on again. A block that runs has no `disabled` field. */
+export function toggleDisabled(doc: BlockProgramDocument, blockId: string): BlockProgramDocument {
+  return updateBlock(doc, blockId, ({ disabled, ...block }) =>
+    disabled === true ? block : { ...block, disabled: true },
+  );
 }
 
 /** Replaces a single block. The id always stays the same. */

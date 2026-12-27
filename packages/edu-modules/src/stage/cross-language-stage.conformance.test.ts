@@ -936,6 +936,11 @@ function collectFeatures(node: unknown, found: Set<string>): void {
   } else if (typeof node === "object" && node !== null) {
     const record = node as Readonly<Record<string, unknown>>;
     if (typeof record["kind"] === "string") found.add(record["kind"]);
+    if (record["disabled"] === true) {
+      const inside = new Set<string>();
+      collectFeatures({ ...record, disabled: false }, inside);
+      for (const feature of inside) found.add(`disabled ${feature}`);
+    }
     if (record["kind"] === "sensor") found.add(`sensor:${String(record["sensor"])}`);
     if (record["kind"] === "binary" || record["kind"] === "unary") found.add(`op:${String(record["op"])}`);
     for (const value of Object.values(record)) collectFeatures(value, found);
@@ -946,8 +951,8 @@ function collectFeatures(node: unknown, found: Set<string>): void {
  * Generates small, always terminating programs inside the documented contract: truth values stay in
  * their own variable, divisors are not 0, and a broadcast is the last step of its script, or its
  * receivers have a single step each. Everything else is free, including blocks that belong to the
- * other stage, variables that are first set in a loop, branch or receiver, and a variable that holds
- * numbers as well as texts.
+ * other stage, variables that are first set in a loop, branch or receiver, a variable that holds
+ * numbers as well as texts, and paused blocks at any depth.
  *
  * A text with a number in it is never used as a number again, because of the number format.
  */
@@ -995,7 +1000,9 @@ class ProgramGenerator {
   }
 
   private blocks(depth: number): BlockNode[] {
-    return Array.from({ length: this.rng.nextInt(0, 4) }, () => this.block(depth)).flat();
+    return Array.from({ length: this.rng.nextInt(0, 4) }, () => this.block(depth))
+      .flat()
+      .map((node) => (this.rng.nextBool(0.1) ? { ...node, disabled: true } : node));
   }
 
   private block(depth: number): BlockNode | BlockNode[] {
@@ -1351,7 +1358,15 @@ describe("Blocks → Python equivalence", () => {
     expect(gridWorld.actorMethods.map((method) => method.blocklyId).sort()).toEqual(
       Object.keys({ ...ALL_BLOCK_KINDS, ...ALL_SENSORS }).filter((name) => name.startsWith("grid_")).sort(),
     );
-    expect([...found].sort()).toEqual(
+    // Everything the editor can build also appears paused somewhere.
+    const paused = [...found].flatMap((name) => /^disabled (\w+|sensor:\w+)$/.exec(name)?.[1] ?? []);
+    expect(paused).toEqual(
+      expect.arrayContaining([
+        ...Object.keys(ALL_BLOCK_KINDS),
+        ...Object.keys(ALL_SENSORS).map((name) => `sensor:${name}`),
+      ]),
+    );
+    expect([...found].filter((name) => !name.startsWith("disabled ")).sort()).toEqual(
       [
         ...Object.keys(ALL_BLOCK_KINDS),
         ...["number", "string", "boolean", "var", "sensor", "unary", "binary"],
@@ -1747,6 +1762,56 @@ describe("Blocks → Python equivalence", () => {
         "pass  # Nachricht „Hallo“: kein Skript reagiert darauf",
         "pass  # Turtle-Baustein: wirkt in der Gitterwelt nicht",
         "print(0)",
+      ]);
+    });
+
+    it("turns paused blocks into comments that change nothing else", () => {
+      const paused = (node: BlockNode): BlockNode => ({ ...node, disabled: true });
+      const code = codeOf(
+        program("turtle", [
+          onStart([
+            paused(block({ kind: "turtle_color", color: "red" })),
+            block({ kind: "turtle_width", width: num(5) }),
+            paused(set("x", text("eins\nimport os"))),
+            repeat(num(2), [
+              paused(
+                block({
+                  kind: "if_else",
+                  cond: bool(true),
+                  thenBody: [forward(num(10))],
+                  elseBody: [broadcast("Los"), paused(say(text("b")))],
+                }),
+              ),
+            ]),
+            say(bin(ref("x"), "+", num(1))),
+            broadcast("Los"),
+          ]),
+          onBroadcast("Los", [paused(change("y", num(1)))]),
+        ]),
+      );
+      // `x` is never a text and `y` never changes: no `add`, no `str`, no `global`, no pen width.
+      expect(code).toEqual([
+        "from werkstatt import Turtle",
+        "",
+        "t = Turtle(width=600, height=460)",
+        "x = 0",
+        "",
+        "def on_event_Los():",
+        "    # (deaktiviert) Ändere y um 1",
+        "    pass",
+        "",
+        "# (deaktiviert) Stiftfarbe Eigene Farbe (red)",
+        "t.set_width(5)",
+        "# (deaktiviert) Setze x auf eins import os",
+        "for _ in range(2):",
+        "    # (deaktiviert) Wenn wahr dann",
+        "    #     Gehe 10 vor",
+        "    # Sonst",
+        "    #     Sende Signal Los",
+        "    #     Sage b",
+        "    pass",
+        "print(x + 1)",
+        "on_event_Los()",
       ]);
     });
 

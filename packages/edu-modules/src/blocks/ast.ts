@@ -58,7 +58,10 @@ export type ExprNode =
   | { readonly kind: "unary"; readonly op: UnaryOp; readonly arg: ExprNode }
   | { readonly kind: "sensor"; readonly sensor: SensorKind };
 
-export type BlockNode =
+/** `disabled`: the pupil paused the block. It stays in the program, but never runs. */
+export type BlockNode = BlockNodeVariant & { readonly disabled?: boolean };
+
+type BlockNodeVariant =
   // Control & Variables
   | {
       readonly id: string;
@@ -415,6 +418,9 @@ function parseBlockList(
     }
     const rawBlock: unknown = raw[i];
     const block = parseBlockNode(rawBlock, `${path}[${i}]`, depth, state);
+    if (isPlainRecord(rawBlock) && !["undefined", "boolean"].includes(typeof rawBlock["disabled"])) {
+      state.issues.push({ path: `${path}[${i}].disabled`, message: "'disabled' must be a boolean." });
+    }
     result.push(isPlainRecord(rawBlock) ? withUnknownFields(rawBlock, block) : block);
   }
   return result;

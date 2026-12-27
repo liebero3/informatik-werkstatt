@@ -1,5 +1,5 @@
 import { ChevronDownIcon } from "@oide/ui";
-import { useId, useRef, useState } from "preact/hooks";
+import { useId, useRef } from "preact/hooks";
 import { AngleDial } from "./AngleDial.js";
 import type { BlockProgramMode, ExprNode, SensorKind } from "./ast.js";
 import {
@@ -10,7 +10,8 @@ import {
   type BlockPart,
 } from "./block-registry.js";
 import { getTypeHintDe, inferExprType } from "./expr-types.js";
-import { SlotPopover, useSlotPopover } from "./SlotPopover.js";
+import { SlotPopover } from "./SlotPopover.js";
+import { useSlotVisit } from "./use-slot-visit.js";
 
 type SlotPart = Extract<BlockPart, { readonly type: "slot" }>;
 
@@ -18,7 +19,9 @@ interface EditableSlotProps {
   readonly slot: SlotPart;
   /** Set if the value does not fit: id of the text that explains it. */
   readonly hintId: string | undefined;
+  readonly revision: number;
   readonly onChange: (expr: ExprNode) => void;
+  readonly onLeft: (() => void) | undefined;
 }
 
 /** Hexagon = yes/no question, pill = every other value. */
@@ -39,29 +42,6 @@ function ExprText({
       </span>
     </span>
   );
-}
-
-/**
- * Remembers an expression this editor cannot build (variables, calculations, comparisons) while a
- * simple value takes its place, so that a wrong tap loses nothing. A value of the wrong kind is
- * not offered again.
- */
-function useReplaceableExpr(
-  expr: ExprNode,
-  isRightKind: boolean,
-  isSimple: (expr: ExprNode) => boolean,
-  onChange: (expr: ExprNode) => void,
-) {
-  const [replaced, setReplaced] = useState<ExprNode | null>(null);
-  return {
-    replace: (next: ExprNode) => {
-      if (!isSimple(expr) && isSimple(next)) {
-        setReplaced(isRightKind ? expr : null);
-      }
-      onChange(next);
-    },
-    restorable: isSimple(expr) ? replaced : null,
-  };
 }
 
 function RestoreButton({
@@ -135,47 +115,54 @@ const isNumberLiteral = (expr: ExprNode): boolean => expr.kind === "number";
  * Shows exactly what is typed until the slot is left. Saving waits while the text is no number or
  * too small ("0" on the way to "0,5"); the block itself decides how to round the value.
  */
-function NumberSlot({ slot, hintId, onChange }: EditableSlotProps) {
+function NumberSlot({ slot, hintId, revision, onChange, onLeft }: EditableSlotProps) {
   const { expr, labelDe } = slot;
   const { min, whole = false, turn } = slot.number ?? {};
+  const canBeNegative = min === undefined || min < 0;
   const helpId = useId();
   const inputRef = useRef<HTMLInputElement | null>(null);
-  /** An empty draft over an expression asks for a number; the expression stays until there is one. */
-  const [draft, setDraft] = useState<string | null>(null);
-  const { replace, restorable } = useReplaceableExpr(
-    expr,
-    hintId === undefined,
-    isNumberLiteral,
-    onChange,
-  );
   const value = expr.kind === "number" ? expr.value : null;
+  /** "6,5" times is no number here. Saving 6 would show one number and use another. */
+  const parse = (text: string): number | null => {
+    const typed = parseNumberDe(text);
+    return typed !== null && whole && !Number.isInteger(typed) ? null : typed;
+  };
+  const visit = useSlotVisit({
+    expr,
+    revision,
+    isRightKind: hintId === undefined,
+    isSimple: isNumberLiteral,
+    isSaved: (text) => value !== null && parse(text) === value,
+    complete: (text) => {
+      const typed = parse(text);
+      return typed !== null && min !== undefined && typed < min && min !== value
+        ? { kind: "number", value: min }
+        : null;
+    },
+    onChange,
+    onLeft,
+  });
+  /** An empty draft over an expression asks for a number; the expression stays until there is one. */
+  const { draft } = visit;
 
   const change = (next: number) => {
     if (next !== value) {
-      replace({ kind: "number", value: next });
+      visit.change({ kind: "number", value: next });
     }
   };
-  const popover = useSlotPopover(() => {
-    setDraft(null);
-    const typed = draft === null ? null : parseNumberDe(draft);
-    if (typed !== null && min !== undefined && typed < min) {
-      change(min);
-    }
-  });
-
   const typeDraft = (raw: string) => {
-    setDraft(raw);
-    const typed = parseNumberDe(raw);
+    visit.setDraft(raw);
+    const typed = parse(raw);
     if (typed !== null && (min === undefined || typed >= min)) {
       change(typed);
     }
   };
   const setNumber = (next: number) => {
-    setDraft(null);
+    visit.setDraft(null);
     change(next);
   };
   const step = (delta: 1 | -1) => {
-    const current = (draft === null ? null : parseNumberDe(draft)) ?? value ?? 0;
+    const current = (draft === null ? null : parse(draft)) ?? value ?? 0;
     const next = stepNumber(current, delta);
     setNumber(min === undefined ? next : Math.max(min, next));
   };
@@ -183,7 +170,7 @@ function NumberSlot({ slot, hintId, onChange }: EditableSlotProps) {
   const isField = value !== null || draft !== null;
   const shown = draft ?? (value === null ? "" : formatNumberDe(value));
   return (
-    <span {...popover.slotProps}>
+    <span {...visit.slotProps}>
       {isField ? (
         <input
           ref={inputRef}
@@ -201,15 +188,17 @@ function NumberSlot({ slot, hintId, onChange }: EditableSlotProps) {
           {...(value !== null ? { "aria-valuenow": value } : {})}
           {...(min !== undefined ? { "aria-valuemin": min } : {})}
           value={shown}
+          // The same characters as on the number pad, for keys and for pasted text.
           onBeforeInput={(e) => {
-            if (/[^\d\s.,−-]/.test(e.data ?? "")) {
+            const usable = `\\d\\s${whole ? "" : ".,"}${canBeNegative ? "−-" : ""}`;
+            if (new RegExp(`[^${usable}]`).test(e.data ?? "")) {
               e.preventDefault();
             }
           }}
           onInput={(e) => typeDraft(e.currentTarget.value)}
           onClick={(e) => {
-            if (!popover.isOpen) {
-              popover.open();
+            if (!visit.isOpen) {
+              visit.open();
               e.currentTarget.select();
             }
           }}
@@ -218,10 +207,10 @@ function NumberSlot({ slot, hintId, onChange }: EditableSlotProps) {
               e.preventDefault();
               step(e.key === "ArrowUp" ? 1 : -1);
             } else if (e.key === "Enter") {
-              if (popover.isOpen) {
-                popover.close();
+              if (visit.isOpen) {
+                visit.close();
               } else {
-                popover.open();
+                visit.open();
                 e.currentTarget.select();
               }
             }
@@ -234,9 +223,9 @@ function NumberSlot({ slot, hintId, onChange }: EditableSlotProps) {
           class="oide-blk-slot-btn"
           aria-label={`${labelDe}: ${formatExprDe(expr)}`}
           aria-haspopup="dialog"
-          aria-expanded={popover.isOpen}
+          aria-expanded={visit.isOpen}
           aria-describedby={hintId}
-          onClick={popover.isOpen ? popover.close : popover.open}
+          onClick={() => (visit.isOpen ? visit.close() : visit.open())}
         >
           <ExprText expr={expr} shape="pill" isTrigger />
         </button>
@@ -246,8 +235,8 @@ function NumberSlot({ slot, hintId, onChange }: EditableSlotProps) {
           Eingabetaste öffnet den Ziffernblock.
         </span>
       ) : null}
-      {popover.isOpen ? (
-        <SlotPopover labelDe={labelDe} slotRef={popover.slotRef} onLeave={popover.leave}>
+      {visit.isOpen ? (
+        <SlotPopover labelDe={labelDe} slotRef={visit.slotRef}>
           {isField ? (
             <>
               {/* Repeats the field, in case a small screen leaves no room beside it. */}
@@ -259,7 +248,7 @@ function NumberSlot({ slot, hintId, onChange }: EditableSlotProps) {
                   <AngleDial value={value ?? 0} turn={turn} labelDe={labelDe} onChange={setNumber} />
                 ) : null}
                 <NumberPad
-                  canBeNegative={min === undefined || min < 0}
+                  canBeNegative={canBeNegative}
                   canHaveComma={!whole}
                   onKey={(key) => {
                     if (inputRef.current !== null) {
@@ -267,16 +256,12 @@ function NumberSlot({ slot, hintId, onChange }: EditableSlotProps) {
                       typeDraft(inputRef.current.value);
                     }
                   }}
-                  onDone={popover.close}
+                  onDone={() => visit.close()}
                 />
               </div>
               <RestoreButton
-                expr={restorable}
-                onRestore={(previous) => {
-                  setDraft(null);
-                  popover.dismiss();
-                  onChange(previous);
-                }}
+                expr={visit.restorable}
+                onRestore={visit.close}
               />
             </>
           ) : (
@@ -289,8 +274,8 @@ function NumberSlot({ slot, hintId, onChange }: EditableSlotProps) {
                 autofocus
                 class="oide-btn oide-blk-popover-wide"
                 onClick={() => {
-                  popover.focusSlot();
-                  setDraft("");
+                  visit.focusSlot();
+                  visit.setDraft("");
                 }}
               >
                 Stattdessen eine Zahl eingeben
@@ -341,37 +326,40 @@ function ConditionSlot({
   slot,
   hintId,
   mode,
+  revision,
   onChange,
+  onLeft,
 }: EditableSlotProps & { readonly mode: BlockProgramMode }) {
   const { expr, labelDe } = slot;
-  const popover = useSlotPopover();
   const { isNegated, question } = splitNegation(expr);
   const conditions = getConditions(mode);
   const findCondition = (wanted: ExprNode) =>
     conditions.findIndex((condition) => isSameCondition(condition, wanted));
   const current = findCondition(question);
-  const { replace, restorable } = useReplaceableExpr(
+  const visit = useSlotVisit({
     expr,
-    hintId === undefined,
-    (candidate) => findCondition(splitNegation(candidate).question) >= 0,
+    revision,
+    isRightKind: hintId === undefined,
+    isSimple: (candidate) => findCondition(splitNegation(candidate).question) >= 0,
     onChange,
-  );
+    onLeft,
+  });
   return (
-    <span {...popover.slotProps}>
+    <span {...visit.slotProps}>
       <button
         type="button"
         data-slot-trigger
         class="oide-blk-slot-btn"
         aria-label={`${labelDe}: ${formatExprDe(expr)}`}
         aria-haspopup="dialog"
-        aria-expanded={popover.isOpen}
+        aria-expanded={visit.isOpen}
         aria-describedby={hintId}
-        onClick={popover.isOpen ? popover.close : popover.open}
+        onClick={() => (visit.isOpen ? visit.close() : visit.open())}
       >
         <ExprText expr={expr} shape="hexagon" isTrigger />
       </button>
-      {popover.isOpen ? (
-        <SlotPopover labelDe={labelDe} slotRef={popover.slotRef} onLeave={popover.leave}>
+      {visit.isOpen ? (
+        <SlotPopover labelDe={labelDe} slotRef={visit.slotRef}>
           <p class="oide-blk-popover-title">
             {labelDe}: <strong>{formatExprDe(expr)}</strong>
           </p>
@@ -380,7 +368,7 @@ function ConditionSlot({
             class="oide-btn oide-blk-popover-wide"
             aria-pressed={isNegated}
             disabled={hintId !== undefined}
-            onClick={() => onChange(isNegated ? question : negate(expr))}
+            onClick={() => visit.change(isNegated ? question : negate(expr))}
           >
             nicht
           </button>
@@ -392,23 +380,19 @@ function ConditionSlot({
                 class="oide-blk-slot-btn"
                 autofocus={index === Math.max(0, current)}
                 aria-pressed={index === current}
-                onClick={() => {
-                  popover.close();
-                  if (index !== current) {
-                    replace(isNegated ? negate(condition) : condition);
-                  }
-                }}
+                onClick={() =>
+                  visit.close(
+                    index === current ? null : isNegated ? negate(condition) : condition,
+                  )
+                }
               >
                 <ExprText expr={condition} shape="hexagon" />
               </button>
             ))}
           </div>
           <RestoreButton
-            expr={restorable}
-            onRestore={(previous) => {
-              popover.close();
-              onChange(previous);
-            }}
+            expr={visit.restorable}
+            onRestore={visit.close}
           />
         </SlotPopover>
       ) : null}
@@ -420,21 +404,25 @@ export interface ExprSlotProps {
   readonly slot: SlotPart;
   readonly mode: BlockProgramMode;
   readonly readOnly: boolean;
+  /** Typed text and an open box only last as long as this stays the same. */
+  readonly revision: number;
   readonly onChange: (expr: ExprNode) => void;
+  /** This value is done: whatever comes next is a step of its own. */
+  readonly onLeft?: (() => void) | undefined;
 }
 
 /**
  * A value inside a block. Its shape tells what belongs there, and the box that opens on a tap only
  * offers what fits. Values that do not fit can only come from a file; they get an explanation.
  */
-export function ExprSlot({ slot, mode, readOnly, onChange }: ExprSlotProps) {
+export function ExprSlot({ slot, mode, readOnly, revision, onChange, onLeft }: ExprSlotProps) {
   const { expr, expected, labelDe } = slot;
   const id = useId();
   const hint = getTypeHintDe(expr, expected);
   const hintId = hint === null ? undefined : id;
   const isCondition =
     expected === "boolean" || (expected !== "number" && inferExprType(expr) === "boolean");
-  const editable = { slot, hintId, onChange };
+  const editable = { slot, hintId, revision, onChange, onLeft };
   return (
     <>
       {!readOnly && isCondition ? (
@@ -447,6 +435,7 @@ export function ExprSlot({ slot, mode, readOnly, onChange }: ExprSlotProps) {
           maxLength={512}
           value={expr.value}
           onInput={(e) => onChange({ kind: "string", value: e.currentTarget.value })}
+          onBlur={onLeft}
         />
       ) : !readOnly && (expr.kind === "number" || expected !== "string") ? (
         <NumberSlot {...editable} />
