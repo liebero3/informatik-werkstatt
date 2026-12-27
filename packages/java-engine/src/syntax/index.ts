@@ -67,7 +67,9 @@ export {
 
 export {
   findNumberProblem,
+  parseDoubleLiteral,
   parseIntLiteral,
+  parseLongLiteral,
   readTextLiteral,
   type LiteralProblem,
   type TextLiteralKind,

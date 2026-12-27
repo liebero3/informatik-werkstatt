@@ -130,5 +130,12 @@
   "classes nobody uses with a negative or huge array": "ok\n",
   "enums whose constructor changes another object": "ok 3\n",
   "loops with several labels": "4 4 2\n",
-  "Interface.super.toString() without an own declaration": "true1\n"
+  "Interface.super.toString() without an own declaration": "true1\n",
+  "constants of classes and lines further down": "aa1bchar c\nd1\nname\nlong\n",
+  "final fields that name each other": "0anullbnullb1\n2 1\n0\n",
+  "classes nobody uses with more objects than there is memory for": "ok\n",
+  "super.toString() of an enum and of its interface": "A|A|true BB\n",
+  "a cast from Object to a number": "20 8\n6\n",
+  "equal constant texts are one object": "true true true false\nsame\n",
+  "fields that are set or read before their start value where Java allows it": "5 1 7 1 5 11 11\n"
 }

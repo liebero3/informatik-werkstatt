@@ -653,7 +653,7 @@ describe("breakpoints on lines without a statement", () => {
       wert = w;
     }
   }
-  static int start = berechne(4);
+  static int start = berechne(Farbe.ROT.wert + 3);
   static int berechne(int n) {
     return n * 2;
   }
@@ -1726,6 +1726,11 @@ describe("Java debugger follows jumps, finally and initializers (#221)", () => {
     ["loop without a body in a finally block", "int i = 0;\ntry {\nreturn;\n} finally {\nwhile (i++\n< 2);\n}", "3 5 7 7 7 5"],
   ])("stops at every pass and every jump in front of a finally block: %s", (_name, body, lines) => {
     expect(linesOf(body)).toBe(lines);
+  });
+
+  it("creates the constants of an enum when it is used for the first time", () => {
+    const members = "enum Farbe {\nROT(1), BLAU(2);\nint wert;\nFarbe(int w) {\nwert = w;\n}\n}\n";
+    expect(linesOf("int x = 1;\nFarbe f = Farbe.ROT;\nx = f.wert;\nf = Farbe.BLAU;", members)).toBe("3 4 12 13 12 13 4< 5 6 7");
   });
 
   it("stops at a jump and then in the finally block it leaves, without the variables of the try block", () => {
