@@ -64,6 +64,7 @@ export function sanitizeLinkUrl(rawUrl: string): string | null {
 const OPERAND_START_RE = /^(?:[\p{L}_([`]|[-+.]?\p{N})/u;
 /** End of an operand: a word, bracket or code span. */
 const OPERAND_END_RE = /[\p{L}\p{N}_)\]`]/u;
+const STRAIGHT_QUOTE_RE = /["']/;
 const WORD_RE = /^[\p{L}\p{N}_]+$/u;
 
 /** Bounds the nesting for input such as thousands of `> > > >` or `*a **b *c`. */
@@ -103,7 +104,7 @@ class QuoteTracker {
       this.open.add('"'); // often closed by a straight quote
     } else if (ch === "“" || ch === "”") {
       this.open.delete('"');
-    } else if (ch === '"' || ch === "'") {
+    } else if (STRAIGHT_QUOTE_RE.test(ch)) {
       const afterWord = WORD_RE.test(this.input[index - 1] ?? "");
       const isApostrophe = afterWord && WORD_RE.test(this.input[index + 1] ?? "");
       if (this.open.has(ch) && !isApostrophe) {
@@ -114,17 +115,27 @@ class QuoteTracker {
     }
   }
 
-  /** Whether the character before `index`, which was visited last, is an end quote. */
-  endsBefore(index: number): boolean {
-    const ch = this.input[index - 1] ?? "";
-    return (ch === '"' || ch === "'") && !this.open.has(ch);
+  /** Whether the quote `ch` was started but not ended yet. */
+  isOpen(ch: string): boolean {
+    return this.open.has(ch);
   }
+}
 
-  /** Whether the next character at `index` is a start quote. */
-  startsAt(index: number): boolean {
-    const ch = this.input[index] ?? "";
-    return (ch === '"' || ch === "'") && !this.open.has(ch);
+// Whether the asterisks belong to `/*`, `*/`, `<*>`, `"*"` or a path such as `/*.java`.
+function isSymbolPart(input: string, start: number, end: number): boolean {
+  const before = input[start - 1] ?? "";
+  const after = input[end] ?? "";
+  if (before === after && /[^\p{L}\p{N}_\s]/u.test(before)) {
+    return true;
   }
+  const slashEndsWord = /[^\s([{<"'„,;]/.test(input[start - 2] ?? "");
+  const wordFollowsSlash = /[^\s)\]}>"'“”.,;:!?]/.test(input[end + 1] ?? "");
+  // `src/*`, but `**src/**` is bold.
+  const isWildcard = end - start === 1 && !/\S/.test(after);
+  return (
+    (before === "/" && (after === "." || isWildcard || !slashEndsWord)) ||
+    (after === "/" && !wordFollowsSlash)
+  );
 }
 
 /**
@@ -139,21 +150,24 @@ function classifyMarker(
 ): EmphasisMarker {
   const before = input[start - 1] ?? "";
   const after = input[end] ?? "";
-  const followsOperand = OPERAND_END_RE.test(before) || quotes.endsBefore(start);
+  const quoteBefore = STRAIGHT_QUOTE_RE.test(before);
+  const quoteAfter = STRAIGHT_QUOTE_RE.test(after);
+  const followsOperand = OPERAND_END_RE.test(before) || (quoteBefore && !quotes.isOpen(before));
   const precedesOperand =
-    OPERAND_START_RE.test(input.slice(end, end + 2)) || quotes.startsAt(end);
+    OPERAND_START_RE.test(input.slice(end, end + 2)) || (quoteAfter && !quotes.isOpen(after));
+  const followsText = /[^\s([{<„]/.test(before) && !(quoteBefore && quotes.isOpen(before));
+  const precedesText = /[^\s)\]}>“”,;]/.test(after) && !(quoteAfter && quotes.isOpen(after));
+  const isLiteral = isSymbolPart(input, start, end);
   return {
     type: "marker",
     length: end - start,
     ends: [],
     starts: [],
     unused: end - start,
-    canStart: after !== "" && !/[\s),;\]}]/.test(after) && !followsOperand,
-    canEnd:
-      before !== "" &&
-      !/[\s([{]/.test(before) &&
-      // `**Achtung:**Text` is common although a space is missing.
-      (!precedesOperand || /[.:!?]/.test(before)),
+    // `**/*.ts` is a path.
+    canStart: !isLiteral && precedesText && !followsOperand && input.slice(end, end + 2) !== "/*",
+    // `**Achtung:**Text` is common although a space is missing.
+    canEnd: !isLiteral && followsText && (!precedesOperand || /[.:!?]/.test(before)),
   };
 }
 
@@ -532,7 +546,8 @@ function parseListItem(
   depth: number,
 ): MarkdownListItem {
   const lines = [itemText, ...dedent(body)];
-  let textEnd = FENCE_RE.test(itemText.trim()) ? 0 : 1;
+  // Code, quotes and sub-lists may start on the marker line: `1. > Zitat`.
+  let textEnd = isPlainTextLine(itemText) ? 1 : 0;
   while (textEnd > 0 && textEnd < lines.length && continuesParagraph(lines[textEnd] ?? "")) {
     textEnd += 1;
   }

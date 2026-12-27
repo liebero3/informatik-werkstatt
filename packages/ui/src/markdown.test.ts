@@ -195,14 +195,31 @@ describe("Markdown lists", () => {
     expect(parse("- a", "- b", "Text").map((b) => b.type)).toEqual(["list", "paragraph"]);
   });
 
-  it.each([
-    ["   - ```python", "     x = 1", "     ```"],
-    ["   - ```python", "if x:", "    y()", "   ```"],
-    ["   1. - ```python", "x = 1", "   ```"],
-  ])("keeps the items after a code block that starts a sub-list item (case %#)", (...code) => {
-    const [list, ...rest] = parse("1. Eins", ...code, "2. Zwei", "3. Drei");
-    expect(rest).toEqual([]);
-    expect(list?.type === "list" && list.items.slice(1)).toEqual([[text("Zwei")], [text("Drei")]]);
+  it("keeps the items after a code block that starts a sub-list item", () => {
+    const code = (value: string) => ({ type: "code_block", language: "python", code: value });
+    const bullet = (block: object) => ({ type: "list", ordered: false, items: [[block]] });
+    const expectSubList = (subList: object, ...lines: string[]) => {
+      expect(parse("1. Eins", ...lines, "2. Zwei", "3. Drei")).toEqual([
+        { type: "list", ordered: true, items: [[text("Eins"), subList], [text("Zwei")], [text("Drei")]] },
+      ]);
+    };
+    expectSubList(bullet(code("x = 1")), "   - ```python", "     x = 1", "     ```");
+    expectSubList(bullet(code("if x:\n    y()")), "   - ```python", "if x:", "    y()", "   ```");
+    expectSubList(
+      { type: "list", ordered: true, items: [[bullet(code("x = 1"))]] },
+      "   1. - ```python",
+      "x = 1",
+      "   ```",
+    );
+  });
+
+  it("reads quotes and sub-lists that start on the marker line", () => {
+    const quote = { type: "quote", children: [{ type: "paragraph", children: [text("Zitat weiter")] }] };
+    const subList = { type: "list", ordered: false, items: [[text("A")], [text("B")]] };
+    expect(parse("1. > Zitat", "   > weiter", "2. - A", "   - B", "3. Drei")).toEqual([
+      { type: "list", ordered: true, items: [[quote], [subList], [text("Drei")]] },
+    ]);
+    expect(() => parse("- ".repeat(50_000))).not.toThrow();
   });
 
   it("keeps code intact when it is indented less than its list item", () => {
@@ -274,6 +291,16 @@ describe("Markdown emphasis", () => {
     "print(*'ab',*'cd')",
     "f(*x) und 2*-1",
     "[*a*2] und [*a*n]",
+    'print("*"*3 + "*"*3) und s = "**" + "**"',
+    'print("* " + " *" + "* " + " *")',
+    "if (c == '*' || c == '*')",
+    "„*“ und „*“, <*> und <*>, |*| und |*|",
+    "Ersetze /* TODO */ durch /* fertig */",
+    "Kommentare enden mit */ und beginnen mit /*",
+    "/*x*/ und /** Doku */",
+    "Pfad /*.java und /*.py",
+    "**/*.ts und **/*.tsx",
+    "Accept: */*, */*",
     "print('='*20) und print(\" \"*n + \"*\"*3)",
     "'-'*n*'-'*n und wert*'-'*x",
   ])("keeps %s as plain text", (source) => {
@@ -314,6 +341,9 @@ describe("Markdown emphasis", () => {
     ["**`x + 1`**2**", "x + 1**2"],
     ["*`x`*2*", "x*2"],
     ["**2**n**", "2**n"],
+    ["*Nimm src/* und */* hier*", "Nimm src/* und */* hier"],
+    ["*Lies /*x*/ und '*'*, **/usr/bin** oder **src/**", "Lies /*x*/ und '*', /usr/bin oder src/"],
+    ['„**Fett**“ und "**Fett**", \'*gut*\' sowie **A**/**B**', '„Fett“ und "Fett", \'gut\' sowie A/B'],
     ["*Berechne n*`x`*'-'*2 jetzt*", "Berechne n*x*'-'*2 jetzt"],
     ["**a**n**", "a**n"],
     ["**a**2 + b**2**", "a**2 + b**2"],

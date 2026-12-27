@@ -123,6 +123,11 @@ describe("task-steps extraction (#119)", () => {
     ]);
   });
 
+  it("drops quote and sub-list markers on the marker line, as the task text does", () => {
+    const steps = extractTaskSteps("1. > Zitat\n2. - A\n   - B\n- > C\n1) - 5 Grad\n4. >= 5");
+    expect(steps.map((s) => s.text)).toEqual(["Zitat", "A", "B", "C", "- 5 Grad", ">= 5"]);
+  });
+
   it("navigates adjacent steps safely and finds steps by id", () => {
     const steps = extractTaskSteps("1. Erster Schritt\n2. Zweiter Schritt\n3. Dritter Schritt");
     expect(findTaskStepById(steps, "step-2")?.text).toBe("Zweiter Schritt");

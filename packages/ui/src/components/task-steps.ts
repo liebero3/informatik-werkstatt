@@ -20,6 +20,9 @@ export interface TaskStep {
 const MAX_SUMMARY_CHARS = 140;
 const MAX_FULL_CHARS = 480;
 
+/** Quotes and bullet lists that start on the marker line of a list item: `1. > Zitat`. */
+const NESTED_MARKERS_RE = /^(?:[-*]\s+|>(?![>=])\s?)+/;
+
 /** Plain text of a Markdown line: formatting markers disappear, code stays as written. */
 export function stripInlineMarkdown(raw: string): string {
   return inlineMarkdownToText(raw).replace(/\s+/g, " ").trim();
@@ -162,7 +165,11 @@ export function extractTaskSteps(markdown: string): readonly TaskStep[] {
         label: numberedMatch[1]!,
         kind: "numbered",
         lineNumber: lineNum,
-        lines: [numberedMatch[2]!],
+        lines: [
+          numberedMatch[1]!.endsWith(".")
+            ? numberedMatch[2]!.replace(NESTED_MARKERS_RE, "")
+            : numberedMatch[2]!,
+        ],
         markerLine: content,
       };
       continue;
@@ -190,7 +197,7 @@ export function extractTaskSteps(markdown: string): readonly TaskStep[] {
         label: "",
         kind: "bullet",
         lineNumber: lineNum,
-        lines: [bulletMatch[1]!],
+        lines: [bulletMatch[1]!.replace(NESTED_MARKERS_RE, "")],
         markerLine: content,
       };
       continue;
