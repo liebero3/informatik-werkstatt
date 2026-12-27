@@ -2354,11 +2354,20 @@ class JavaBytecodeCompiler {
   private compileTryStmt(fb: FunctionBuilder, regs: RegAllocator, stmt: SyntaxNode): void {
     const finallyClause = findDirectChild(stmt, SyntaxKind.FinallyClause);
     const block = finallyClause && findDirectChild(finallyClause, SyntaxKind.Block);
-    if (!block) {
+    if (!block || block.children().length === 0) {
+      // An empty `finally` block does nothing; Java only stops at its end if there is a `catch` as well.
       this.compileTryAndCatch(fb, regs, stmt);
+      if (block && findDirectChild(stmt, SyntaxKind.CatchClause)) {
+        this.beginStep(fb, this.lineAt(block.span.to - 1));
+        fb.emitABC(OpCode.NOP, 0, 0, 0);
+      }
       return;
     }
 
+    // Like Java, stepping stops on the closing brace unless a jump has left the block.
+    const stopAtEnd = (): void => {
+      if (!this.cannotCompleteNormally(block)) this.beginStep(fb, this.lineAt(block.span.to - 1));
+    };
     const { debugLocals, scopeCount } = regs;
     const scope: JumpScope = { kind: "finally", block, firstLocal: debugLocals.length, scopeCount, gaps: [] };
     const fromPc = fb.currentPc;
@@ -2366,6 +2375,7 @@ class JavaBytecodeCompiler {
     const toPc = fb.currentPc;
     const endLabel = fb.createLabel();
     this.compileBlock(fb, regs, block);
+    stopAtEnd();
     fb.emitJmp(endLabel);
 
     // Copy for an exception that goes on behind the `finally` block
@@ -2373,7 +2383,7 @@ class JavaBytecodeCompiler {
     const thrownReg = regs.allocTemp();
     this.addHandlers(fb, scope, fromPc, toPc, thrownReg, null);
     this.compileBlock(fb, regs, block);
-    this.beginStep(fb, this.lineAt(block.span.to - 1));
+    stopAtEnd();
     fb.emitABC(OpCode.THROW, thrownReg, 0, 0);
     regs.restoreTop(saved);
     fb.bindLabel(endLabel);
