@@ -974,6 +974,23 @@ describe("pseudonymising submissions", () => {
     expect(redactAll([{ path: "a.txt", content: words }], 1, people)[0]!.content).toBe(words);
   });
 
+  it("tells first name and surname apart in a display name with an ordinary word", () => {
+    const shown = (display_name: string, content: string) =>
+      redactAll([{ path: "a.txt", content }], 1, [
+        person(1, "", "", { username: "lti-1", display_name }),
+      ])[0]!.content;
+    for (const display_name of ["Dev Klein", "Lehrkraft Klein", "Schüler Klein"]) {
+      // A surname is often a noun, so an identifier never means the person.
+      const code = "boolean istKlein = klein < 5; class FeldKlein {} def ist_klein(wert): pass";
+      expect(shown(display_name, code)).toBe(code);
+      expect(shown(display_name, `${display_name}, Klein`)).toBe("Person1 Nachname1, Nachname1");
+    }
+    expect(shown("Dev Klein", "D. Klein")).toBe("Nachname1");
+    expect(shown("Anna Maria Gast", "Anna Maria Gast, maria, istMaria, ein Gast")).toBe(
+      "Person1 Person1 Nachname1, person1, istPerson1, ein Gast",
+    );
+  });
+
   it("finds surnames with an apostrophe", () => {
     const people = [person(1, "Dev", "O'Neil"), person(2, "Lia", "D’Angelo")];
     expect(
@@ -995,6 +1012,11 @@ describe("pseudonymising submissions", () => {
       ['"Zeile 1\\nWert:\\tim Bereich \\ttim"', '"Zeile 1\\nWert:\\tim Bereich \\tperson1"'],
       ['r"C:\\Meine Dateien\\tim\\nina.txt"', 'r"C:\\Meine Dateien\\person1\\person2.txt"'],
       ['"daten\\\\tim\\\\nina"', '"daten\\\\person1\\\\person2"'],
+      ["\\\\schule-fs01\\home\\nina.kern\\abgabe.txt", "\\\\schule-fs01\\home\\person2\\abgabe.txt"],
+      ['r"\\\\server\\share\\nina.kern\\a.py"', 'r"\\\\server\\share\\person2\\a.py"'],
+      ['r"\\\\server\\Klasse 8\\tim\\a.py"', 'r"\\\\server\\Klasse 8\\person1\\a.py"'],
+      ['r"\\Users\\nina.kern\\Desktop\\a.py"', 'r"\\Users\\person2\\Desktop\\a.py"'],
+      ['r"\\Benutzer\\tim\\a.py"', 'r"\\Benutzer\\person1\\a.py"'],
     ] as const) {
       expect(redactAll([{ path: "a.py", content }], 1, people)[0]!.content).toBe(shown);
     }
