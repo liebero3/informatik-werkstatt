@@ -652,6 +652,77 @@ describe("pseudonymising submissions", () => {
     }
   });
 
+  it("recognises labels in the first line of files in a web project and in HTML comments", () => {
+    for (const [path, content, shown] of [
+      ["app.js", "// Name: Zoe Fremd\nlet x = 1;", "// Name: Person2\nlet x = 1;"],
+      ["style.css", "/* Schüler: Kim Quast */\nbody {}", "/* Schüler: Person2 */\nbody {}"],
+      ["index.html", "<!-- Name: Lea Muster -->\n<p>Hi</p>", "<!-- Name: Person2 -->\n<p>Hi</p>"],
+      ["index.html", "<!-- Von: Lea Muster -->", "<!-- Von: Person2 -->"],
+      ["a.js", "// @author Zoe", "// @author Person2"],
+    ] as const) {
+      expect(redact(path, content)).toBe(shown);
+      // Without any line breaks, and the path behind the content.
+      const project = JSON.stringify({ files: [{ content, path }] });
+      expect(redact("project.web.json", project)).toBe(
+        JSON.stringify({ files: [{ content: shown, path }] }),
+      );
+    }
+    expect(redact("a.js", 'const h = "// Autor: Zoe"; const greeting = "Hallo";')).toBe(
+      'const h = "// Autor: Person2"; const greeting = "Hallo";',
+    );
+    expect(redact("a.js", "let a = \"x\"; // autor: 'zoe'")).toBe(
+      "let a = \"x\"; // autor: 'Person2'",
+    );
+  });
+
+  it("replaces account names that are also the surname or a second name", () => {
+    const people = [
+      person(1, "Tim", "Schmidt", { username: "schmidt" }),
+      person(2, "Jürgen", "Müller", { email: "mueller@schule.example" }),
+      person(3, "Anna", "Bauer", { username: "maria", display_name: "Anna Maria Bauer" }),
+    ];
+    expect(
+      redactAll([{ path: "a.py", content: "# von schmidt, mueller und Maria, maria" }], 1, people)[0]!
+        .content,
+    ).toBe("# von person1, person2 und Person3, person3");
+  });
+
+  it("finds names in longer words behind a backslash", () => {
+    const people = ["Anna", "Ben", "Nina", "Tim", "Felix"].map((name, index) =>
+      person(index + 1, name, "Bauer"),
+    );
+    const path = "C:\\annaLoesung\\benTest\\ninaAbgabe\\timProjekt\\felixCode.py";
+    for (const content of [`p = r"${path}"`, `p = ${JSON.stringify(path)}`, '"\\nBauer \\nbenTest"']) {
+      for (const [file, stored] of [
+        ["A.java", content],
+        ["project.web.json", JSON.stringify({ files: [{ content }] })],
+      ] as const) {
+        expect(redactAll([{ path: file, content: stored }], 1, people)[0]!.content).not.toMatch(
+          /anna|ben|nina|tim|felix|bauer/i,
+        );
+      }
+    }
+  });
+
+  it("keeps lists of people apart from names with an initial", () => {
+    const people = [person(1, "Anna", "Bauer"), person(2, "Lou", "O'Neill")];
+    for (const [before, after] of [
+      ["Bauer, A.", "Nachname1."],
+      ["Anna, B", "Person1, B"],
+      ["Anna BTest", "Person1 BTest"],
+      ["A. Bauer", "Nachname1"],
+      ["AnnaB", "Person1"],
+      ["Neill, ONeill, oneill.py", "Nachname2, Nachname2, nachname2.py"],
+    ] as const) {
+      expect(redactAll([{ path: "A.java", content: before }], 1, people)[0]!.content).toBe(after);
+    }
+    expect(
+      redactAll([{ path: "a.html", content: "Garc&iacute;a, Fran&ccedil;ois&nbsp;G" }], 1, [
+        person(1, "François", "García"),
+      ])[0]!.content,
+    ).toBe("Nachname1, Person1");
+  });
+
   it("does not take code for the name of an author", () => {
     for (const [path, code] of [
       ["a.py", "def f(autor: str, partner: Person = None):\n    autor: Autor"],
@@ -679,6 +750,9 @@ describe("pseudonymising submissions", () => {
     const content = '{"states":[{"id":"Ben","label":"\\"Anna\\""},{"id":"q1"}]}';
     const [file] = redactAll([{ path: "a.json", content }]);
     expect(file!.content).toBe('{"states":[{"id":"Person2","label":"\\"Person1\\""},{"id":"q1"}]}');
+    const titled = '{"meta":{"title":"Anna A"},"states":[{"id":"Anna"},{"id":"Juergen"}],"to":"Jürgen"}';
+    const [other] = redactAll([{ path: "a.json", content: titled }]);
+    expect(["Person1", "Person2"].map((id) => other!.toOriginalId(id))).toEqual(["Anna", "Juergen"]);
     expect(["Person2", "q1", '"Person1"', "fehlt"].map((id) => file!.toOriginalId(id))).toEqual([
       "Ben",
       "q1",

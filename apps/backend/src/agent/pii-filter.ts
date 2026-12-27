@@ -114,7 +114,8 @@ const FILE_PATH_RE = new RegExp(
   String.raw`(?<!${PATH_PART})(?:${PATH_PART}{1,80}\/){0,6}${PATH_PART}{1,120}(?:\.${PATH_PART}{1,40}){0,3}${FILE_EXTENSION}(?![\p{L}\p{M}\p{N}_])`,
   "giu",
 );
-const WEB_PROJECT_PATH_RE = /"(?:path|entryHtml)"\s{0,9}:\s{0,9}"([^"\n]{1,200})"/g;
+/** In the form `readable` gives JSON. */
+const WEB_PROJECT_PATH_RE = /\n(?:path|entryHtml)\n\s{0,9}:\s{0,9}\n([^\n]{1,200})\n/g;
 
 /** Letters that do not decompose into a base letter and an accent. */
 const SPECIAL_LETTERS: Readonly<Record<string, string>> = {
@@ -166,7 +167,9 @@ function isGeneric(word: string): boolean {
  * - `family`: often nouns ("Klein", "Bauer"), so lower case never means the person
  * - `extra`: more words of the display name, only replaced next to another name of the person
  */
-type NameKind = "given" | "family" | "extra";
+type NameKind = (typeof NAME_KINDS)[number];
+/** The most certain one first. */
+const NAME_KINDS = ["given", "family", "extra"] as const;
 
 interface NameEntry {
   readonly person: number;
@@ -248,7 +251,8 @@ export class NameIndex {
     }
 
     given.forEach((word) => this.addName(person.id, word, "given"));
-    family.forEach((word) => this.addName(person.id, word, "family"));
+    // "García López" is also written "GarciaLopez".
+    [...family, family.join("")].forEach((word) => this.addName(person.id, word, "family"));
     if (given.length > 0 && family.length > 0) {
       const [first, last] = [given[0]!, family.join("")];
       // "annaschmidt.py", "SchmidtAnna"; shorter ones may be words ("Al So").
@@ -265,7 +269,7 @@ export class NameIndex {
 
     // "Anna A." may be all a course shows of a longer name.
     for (const letter of display.filter((word) => word.length === 1)) {
-      for (const kind of ["given", "family", "extra"] satisfies NameKind[]) {
+      for (const kind of NAME_KINDS) {
         this.initials.add(`${person.id} ${kind} ${fold(letter)}`);
       }
     }
@@ -299,8 +303,11 @@ export class NameIndex {
     for (const spelling of spellings(word)) {
       const entries = this.names.get(spelling) ?? [];
       this.names.set(spelling, entries);
-      if (!entries.some((entry) => entry.person === person)) {
+      const known = entries.findIndex((entry) => entry.person === person);
+      if (known === -1) {
         entries.push({ person, kind });
+      } else if (NAME_KINDS.indexOf(kind) < NAME_KINDS.indexOf(entries[known]!.kind)) {
+        entries[known] = { person, kind };
       }
     }
   }
@@ -341,11 +348,13 @@ function wordsOf(text: string, index: NameIndex): readonly Word[] {
     for (const letters of run[0].matchAll(LETTERS_RE)) {
       let start = run.index + letters.index;
       let raw = letters[0];
-      // In "\nAnna" the n belongs to the backslash, in "C:\nina" it does not.
+      // In "\nAnna" the n belongs to the backslash, in "C:\nina" and "C:\ninaTest" it does not.
       if (
         text.charAt(start - 1) === "\\" &&
         /^[abfnrtv]/.test(raw) &&
-        index.lookup(raw) === undefined
+        index.lookup(raw) === undefined &&
+        (/^.\p{Lu}/u.test(raw) ||
+          !raw.match(CAMEL_RE)!.some((part) => index.lookup(part) !== undefined))
       ) {
         start += 1;
         raw = raw.slice(1);
@@ -400,11 +409,16 @@ function decode(source: DecodedText, pattern: RegExp, read: (match: string) => s
   return { text: parts.join(""), offsets };
 }
 
-const JSON_ESCAPE_RE = /\\(?:u[0-9a-fA-F]{4}|["\\/bfnrt])/g;
+const JSON_SYNTAX_RE = /\\(?:u[0-9a-fA-F]{4}|["\\/bfnrt])|"/g;
 const JSON_ESCAPES: Readonly<Record<string, string>> = { n: "\n", t: "\t", r: "\r", b: "\b", f: "\f" };
 /** `J\u00fcrgen`, `J&uuml;rgen`, `J&#252;rgen`, `J%C3%BCrgen` and `Anna%20Schmidt`. */
 const LETTER_ESCAPE_RE =
-  /\\u[0-9a-f]{4}|&(?:[aou]uml|szlig|#\d{2,6}|#x[0-9a-f]{2,5});|%20|%(?:c[2-9a-f]|d[0-9a-f])%[89ab][0-9a-f]/gi;
+  /\\u[0-9a-f]{4}|&(?:[a-z](?:uml|acute|grave|circ|cedil|tilde|caron|ring)|szlig|nbsp|#\d{2,6}|#x[0-9a-f]{2,5});|%20|%(?:c[2-9a-f]|d[0-9a-f])%[89ab][0-9a-f]/gi;
+
+const LETTER_MARKS: Readonly<Record<string, string>> = {
+  uml: "\u0308", acute: "\u0301", grave: "\u0300", circ: "\u0302", cedil: "\u0327", tilde: "\u0303",
+  caron: "\u030c", ring: "\u030a",
+};
 
 function readJsonEscape(escape: string): string {
   return escape.length > 2
@@ -423,14 +437,22 @@ function readLetterEscape(escape: string): string {
     const isHex = /^&#x/i.test(escape);
     return String.fromCodePoint(Number.parseInt(escape.slice(isHex ? 3 : 2), isHex ? 16 : 10));
   }
-  return /szlig/i.test(escape) ? "ß" : `${escape.charAt(1)}\u0308`.normalize("NFC");
+  const mark = LETTER_MARKS[escape.slice(2, -1).toLowerCase()];
+  return mark !== undefined
+    ? `${escape.charAt(1)}${mark}`.normalize("NFC")
+    : escape === "&nbsp;"
+      ? "\u00a0"
+      : "ß";
 }
 
-/** The text a reader sees. JSON files contain other files, whose line breaks are written `\n`. */
+/**
+ * The text a reader sees. JSON files contain other files: each of their strings becomes lines of its
+ * own, so that nothing is taken for a name across the end of a string.
+ */
 function readable(stored: string, path: string): DecodedText {
   const plainText: DecodedText = { text: stored, offsets: undefined };
   const outer = /\.json$/i.test(path)
-    ? decode(plainText, JSON_ESCAPE_RE, readJsonEscape)
+    ? decode(plainText, JSON_SYNTAX_RE, (found) => (found === '"' ? "\n" : readJsonEscape(found)))
     : plainText;
   return decode(outer, LETTER_ESCAPE_RE, readLetterEscape);
 }
@@ -441,14 +463,14 @@ function readable(stored: string, path: string): DecodedText {
  * ones ("Von: Montag") additionally a first and a last name.
  */
 const AUTHOR_LABEL_RE =
-  /@author\b|(?<!\p{L})(?:(?:autor(?:[:/*_]?in(?:nen)?|en)?|author|verfasser(?:in)?|partner(?:in)?)[ \t]{0,9}:|(?:erstellt|bearbeitet|geschrieben|programmiert|entwickelt)[ \t]{1,9}von\b)|^[ \t]{0,40}(?:\/\/+|\/\*+|\*+|#+|--+|"""|''')?[ \t]{0,40}(?:(?<field>(?:name|namen|vorname|nachname|sch(?:ü|ue)ler(?:in)?)[ \t]{0,9}:)|(?<loose>(?:gruppe|von)[ \t]{0,9}:|by\b:?))|[,;][ \t]{0,9}(?<nextField>(?:vorname|nachname)[ \t]{0,9}:)/gimu;
+  /@author\b|(?<!\p{L})(?:(?:autor(?:[:/*_]?in(?:nen)?|en)?|author|verfasser(?:in)?|partner(?:in)?)[ \t]{0,9}:|(?:erstellt|bearbeitet|geschrieben|programmiert|entwickelt)[ \t]{1,9}von\b)|^[ \t]{0,40}(?:<!--+|\/\/+|\/\*+|\*+|#+|--+|"""|''')?[ \t]{0,40}(?:(?<field>(?:name|namen|vorname|nachname|sch(?:ü|ue)ler(?:in)?)[ \t]{0,9}:)|(?<loose>(?:gruppe|von)[ \t]{0,9}:|by\b:?))|[,;][ \t]{0,9}(?<nextField>(?:vorname|nachname)[ \t]{0,9}:)/gimu;
 /** `<meta name="author" content="…">`, attributes in any order. */
 const AUTHOR_META_RE =
   /<meta\b(?=[^<>]{0,300}\bname=[\\"']{0,2}author\b)[^<>]{0,300}?\bcontent=[\\"']{0,2}/gi;
 const COMMENT_START_RE = /\/\/|\/\*|#|--|"""|'''|^\s*\*/;
 /** Names after a label, or a place where one has been replaced already. */
 const LABELLED_RE = /\0+|[\p{L}\p{M}]+/gu;
-const LABEL_GAP_RE = /^[ \t.,;:=&+/()@_[\]-]{0,6}$/;
+const LABEL_GAP_RE = /^[ \t.,;:=&+/()@_[\]-]{0,6}["'„“‚‘«]?$/;
 const COMMENT_LABEL_GAP_RE = /^[ \t.,;:=&+/()@_[\]"'„“”‚‘’«»-]{0,6}$/;
 const NOT_IN_A_NAME = setOf(
   `abgabe am an auf aufgabe aus bearbeitet das datum date die ein eine erstellt fuer fur hat ich im in
@@ -489,7 +511,12 @@ export class Redaction {
   /** Finds the stored form of an id the agent read in a JSON document. */
   toOriginalId(shown: string): string {
     const token = JSON.stringify(shown);
-    const start = this.content.indexOf(token);
+    // Other texts may show the same placeholder for another spelling of the name.
+    const field = new RegExp(`"id"\\s*:\\s*${token.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&")}`).exec(
+      this.content,
+    );
+    const start =
+      field !== null ? field.index + field[0].length - token.length : this.content.indexOf(token);
     if (start === -1) {
       return shown;
     }
@@ -737,11 +764,20 @@ export class SubmissionPseudonymizer {
         /^\p{Lu}\p{M}*$/u.test(other.raw) &&
         this.index.isInitial(other.raw, entry);
       const before = words[position - 1];
-      if (isInitial(before) && before.start >= (edits.at(-1)?.end ?? 0) && isNameGap(text, before, word)) {
+      if (
+        isInitial(before) &&
+        before.start >= (edits.at(-1)?.end ?? 0) &&
+        isInitialGap(text.slice(before.end, start), before)
+      ) {
         start = before.start;
       }
       const after = words[position + 1];
-      if (end === word.end && isInitial(after) && isNameGap(text, word, after)) {
+      if (
+        end === word.end &&
+        isInitial(after) &&
+        // "Schmidt, A." is a name, "Anna, B" is not.
+        isInitialGap(text.slice(end, after.start).replace(entry.kind === "family" ? "," : "", ""), after)
+      ) {
         end = after.end;
         position += 1;
       }
@@ -823,7 +859,8 @@ export class SubmissionPseudonymizer {
 
 interface AuthorLabel {
   readonly end: number;
-  readonly inComment: boolean;
+  /** What may stand between the names. */
+  readonly gap: RegExp;
   readonly allowLowerCase: boolean;
   readonly minWords: number;
 }
@@ -831,15 +868,15 @@ interface AuthorLabel {
 function labelsIn(text: string, isProse: boolean): readonly AuthorLabel[] {
   const labels: AuthorLabel[] = Array.from(text.matchAll(AUTHOR_META_RE), (match) => ({
     end: match.index + match[0].length,
-    inComment: false,
+    gap: LABEL_GAP_RE,
     allowLowerCase: true,
     minWords: 1,
   }));
   for (const match of text.matchAll(AUTHOR_LABEL_RE)) {
     const end = match.index + match[0].length;
     const before = text.slice(Math.max(0, end - 200), end);
-    const inComment =
-      isProse || COMMENT_START_RE.test(before.slice(before.lastIndexOf("\n") + 1));
+    const line = before.slice(before.lastIndexOf("\n") + 1);
+    const inComment = isProse || COMMENT_START_RE.test(line);
     const { field, nextField, loose } = match.groups ?? {};
     const isStrict = (field ?? nextField ?? loose) === undefined;
     // `autor: str` and `name: Hund,` are code, "Autor: zoe" is not.
@@ -847,7 +884,8 @@ function labelsIn(text: string, isProse: boolean): readonly AuthorLabel[] {
     if (loose !== undefined ? inComment : isStrict || isWritten) {
       labels.push({
         end,
-        inComment,
+        // `"// Autor: Zoe"; let x` is a string: the closing quote ends the list of names.
+        gap: inComment && !/["'`]/.test(line) ? COMMENT_LABEL_GAP_RE : LABEL_GAP_RE,
         allowLowerCase: isStrict && isWritten,
         minWords: isWritten && loose === undefined ? 1 : 2,
       });
@@ -865,7 +903,6 @@ interface LabelledName {
 /** The names behind a label, up to the first word that is none. Known ones are blanked out. */
 function namesAfter(text: string, label: AuthorLabel): readonly LabelledName[] {
   const rest = /^[^\n]{0,400}/.exec(text.slice(label.end, label.end + 400))![0];
-  const gapPattern = label.inComment ? COMMENT_LABEL_GAP_RE : LABEL_GAP_RE;
   const names: LabelledName[] = [];
   let { minWords } = label;
   let name: { start: number; end: number; words: string[] } | undefined;
@@ -884,7 +921,7 @@ function namesAfter(text: string, label: AuthorLabel): readonly LabelledName[] {
     const folded = fold(raw);
     const gap = rest.slice(previousEnd, match.index);
     previousEnd = match.index + raw.length;
-    if (!gapPattern.test(gap)) {
+    if (!label.gap.test(gap)) {
       break;
     }
     if (/[,;&+/]/.test(gap)) {
@@ -935,6 +972,11 @@ function isNameAlone(word: Word, { kind }: NameEntry, inPath: boolean): boolean 
     return /^\p{Lu}.*\p{Ll}/u.test(word.raw) && (inPath || !word.isPart);
   }
   return kind === "given" || inPath || (isCapitalized(word.raw) && !word.isPart);
+}
+
+/** In "Anna BTest" the B belongs to the next word, in "AnnaB" to the name. */
+function isInitialGap(gap: string, initial: Word): boolean {
+  return gap === "" || (!initial.isPart && /^[ \t\u00a0._-]{1,3}$/.test(gap));
 }
 
 function isNameGap(text: string, left: Word, right: Word): boolean {
