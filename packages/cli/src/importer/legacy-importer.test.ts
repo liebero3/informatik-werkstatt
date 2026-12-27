@@ -1202,6 +1202,60 @@ describe("Deterministic 1-Shot Legacy DB Importer", () => {
       expect(fx.run().errorMessage).toBeUndefined();
       fx.insert("users", { id: 5, school_id: null, username: "neu" });
       expect(fx.run().errorMessage).toContain("users #5 (1 row(s)).");
+      // The target still has two schools, even if the legacy database lost one.
+      fx.editSource("DELETE FROM schools WHERE id = 2");
+      expect(fx.run().errorCode).toBe("school_unknown");
+    });
+
+    it("does not move a template with an unknown school into the one of its owner", () => {
+      const fx = setup(
+        `CREATE TABLE schools (id INTEGER PRIMARY KEY, slug TEXT, name TEXT);
+         CREATE TABLE users (id INTEGER PRIMARY KEY, school_id INTEGER, username TEXT);
+         CREATE TABLE database_templates (id INTEGER PRIMARY KEY, owner_id INTEGER, school_id INTEGER,
+                                          name TEXT, published_to INTEGER, dump BLOB);`,
+        {
+          schools: [
+            { id: 1, slug: "nord", name: "Nord" },
+            { id: 2, slug: "sued", name: "Sued" },
+            { id: 3, slug: "west", name: "West" },
+          ],
+          users: [{ id: 1, school_id: 1, username: "nora" }],
+        },
+      );
+      const dump = Buffer.concat([Buffer.from("SQLite format 3\0"), Buffer.alloc(16)]);
+      const addTemplate = (id: number, schoolId: number | null): void => {
+        fx.insert("database_templates", { id, owner_id: 1, school_id: schoolId, name: `T${id}`, published_to: 1 });
+        fx.editSource(`UPDATE database_templates SET dump = x'${dump.toString("hex")}'`);
+      };
+      addTemplate(1, null);
+      expect(fx.run().errorMessage).toBeUndefined();
+      // Never existed, and removed in the target.
+      fx.editTarget("DELETE FROM schools WHERE name = 'West'");
+      addTemplate(2, 99);
+      addTemplate(3, 3);
+      const stopped = fx.run();
+      expect(stopped.errorCode).toBe("school_unknown");
+      expect(stopped.errorMessage).toContain("database_templates #2, #3 (2 row(s))");
+
+      const report = fx.run(false, { fallbackSchool: "sued" });
+      expect(report.errorMessage).toBeUndefined();
+      expect(
+        fx.query(
+          "SELECT t.title, s.name FROM templates t JOIN schools s ON s.id = t.school_id ORDER BY t.id",
+        ),
+      ).toEqual([
+        { title: "T1", name: "Nord" },
+        { title: "T2", name: "Sued" },
+        { title: "T3", name: "Sued" },
+      ]);
+      expect(report.transfer?.adjustedRows).toEqual(
+        ["2", "3"].map((legacyId) => ({
+          table: "database_templates",
+          legacyId,
+          change: "reference_dropped",
+          detail: "school_id",
+        })),
+      );
     });
 
     it("puts rows without a school into the only one there is", () => {

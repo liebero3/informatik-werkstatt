@@ -2314,7 +2314,7 @@ export function importLegacyDatabase(
         .prepare("SELECT id, slug, name FROM schools ORDER BY id")
         .all() as Array<{ id: number; slug: string; name: string }>;
       const schoolChoices = `Schools: ${targetSchools.map((t) => `${t.slug} ("${t.name}")`).join(", ")}.`;
-      let fallbackSchoolId = srcSchools.length > 1 ? undefined : defaultSchoolId;
+      let fallbackSchoolId = targetSchools.length > 1 ? undefined : defaultSchoolId;
       if (options.fallbackSchool !== undefined) {
         const chosen = targetSchools.filter(
           (t) => t.slug === options.fallbackSchool || t.name === options.fallbackSchool,
@@ -2336,12 +2336,16 @@ export function importLegacyDatabase(
           [
             "database_templates",
             "database_templates",
-            // Templates with an owner belong to the school of this account.
+            // A template that names no school belongs to the one of its owner.
             preparedDbTemplates
               .map(({ row }) => row)
               .filter((row) => {
                 const ownerId = asString(row["owner_id"]);
-                return !validUserIds.has(ownerId) || mapper.stateOf("users", ownerId) === "removed";
+                return (
+                  asNullableString(row["school_id"]) !== null ||
+                  !validUserIds.has(ownerId) ||
+                  mapper.stateOf("users", ownerId) === "removed"
+                );
               }),
           ],
         ] as const) {
@@ -2361,7 +2365,7 @@ export function importLegacyDatabase(
         if (lost.length > 0) {
           throw new ImportAbortError(
             "school_unknown",
-            `The legacy database has several schools, but these rows name none that exists: ${lost.join("; ")}. Set their school_id in a copy of the legacy database, or put all of them into one school with --fallback-school <slug or name>. ${schoolChoices}`,
+            `There are several schools, but these legacy rows name none that exists: ${lost.join("; ")}. Set their school_id in a copy of the legacy database, or put all of them into one school with --fallback-school <slug or name>. ${schoolChoices}`,
           );
         }
       }
@@ -2670,8 +2674,12 @@ export function importLegacyDatabase(
         const ownerId =
           ownerLegacyId !== null ? (mapper.get("users", ownerLegacyId) ?? null) : null;
         const schoolId =
-          mapper.get("schools", asString(tpl["school_id"])) ??
-          (ownerId !== null ? schoolIdOfTarget("users", ownerId) : schoolIdOf(tpl));
+          asNullableString(tpl["school_id"]) === null && ownerId !== null
+            ? schoolIdOfTarget("users", ownerId)
+            : schoolIdOf(tpl);
+        if (hasUnknownSchool(tpl)) {
+          adjustRow("database_templates", tpl, "reference_dropped", "school_id");
+        }
         const title = asString(tpl["name"] ?? tpl["title"], `Database ${legacyId}`);
         const wantedSlug = slugify(
           asString(tpl["slug"], `legacy-db/${title}-${legacyId}`),
