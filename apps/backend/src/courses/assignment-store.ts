@@ -1,11 +1,13 @@
 import type { DatabaseSync } from "node:sqlite";
 import {
   describeMissingEditableFile,
+  normalizeTaskHints,
   pathsCollide,
   type AssignmentStarterFile,
   type AssignmentVisibility,
   type ModuleKind,
   type PedagogicalPreset,
+  type TaskHint,
 } from "@oide/contracts";
 import { readHiddenTests } from "../grader/hidden-spec.js";
 import { isGraderEngine } from "../grader/types.js";
@@ -13,6 +15,7 @@ import {
   hasPathHierarchyConflict,
   validateWorkspaceFilePath,
 } from "../routes/workspaces.js";
+import { hasRunningExam } from "./assignment-access.js";
 import {
   fileModeOf,
   isHiddenTestConventionPath,
@@ -24,6 +27,7 @@ import {
   type ProtectedFileSyncInput,
   type WorkspaceFileChange,
 } from "./assignment-files.js";
+import { readAssignmentHints } from "./assignment-hints.js";
 
 /**
  * Creating, changing and deleting course assignments.
@@ -70,6 +74,7 @@ export interface AssignmentPatch {
   readonly dueAt?: string | null | undefined;
   readonly instructionsMarkdown?: string | undefined;
   readonly starterFiles?: readonly AssignmentStarterFile[] | undefined;
+  readonly hints?: readonly TaskHint[] | undefined;
   readonly visibility?: AssignmentVisibility | undefined;
 }
 
@@ -88,12 +93,19 @@ export interface AssignmentCourseContext {
 export type AssignmentWriteErrorCode =
   | "invalid_starter_files"
   | "assignment_title_empty"
+  | "assignment_hints_incomplete"
   | "assignment_slug_exists"
   | "assignment_slug_immutable"
   | "assignment_changed"
   | "assignment_exam_running"
   | "assignment_kind_locked"
   | "assignment_has_work";
+
+const INVALID_INPUT_CODES: ReadonlySet<AssignmentWriteErrorCode> = new Set([
+  "invalid_starter_files",
+  "assignment_title_empty",
+  "assignment_hints_incomplete",
+]);
 
 /** Rejected change; `message` is German because the cockpit shows it to teachers. */
 export class AssignmentWriteError extends Error {
@@ -104,8 +116,7 @@ export class AssignmentWriteError extends Error {
     super(message);
     this.name = "AssignmentWriteError";
     this.code = code;
-    this.statusCode =
-      code === "invalid_starter_files" || code === "assignment_title_empty" ? 400 : 409;
+    this.statusCode = INVALID_INPUT_CODES.has(code) ? 400 : 409;
   }
 }
 
@@ -118,7 +129,7 @@ export function getAssignment(
     .get(assignmentId) as unknown as AssignmentRow | undefined;
 }
 
-function findAssignmentBySlug(
+export function findAssignmentBySlug(
   db: DatabaseSync,
   courseId: number,
   slug: string,
@@ -152,7 +163,7 @@ export function countAssignmentBriefings(
 }
 
 /** Fixed key order and no explicit `editable`, so equal files always compare equal. */
-function normalizeStarterFiles(
+export function normalizeStarterFiles(
   files: readonly AssignmentStarterFile[],
 ): readonly AssignmentStarterFile[] {
   return files.map(({ path, content, mode }) =>
@@ -168,13 +179,44 @@ function withStarterFiles(
   configJson: string,
   files: readonly AssignmentStarterFile[],
 ): string {
-  const starterFiles = normalizeStarterFiles(files);
-  const previous = normalizeStarterFiles(readStarterFiles({ config_json: configJson }));
-  if (JSON.stringify(starterFiles) === JSON.stringify(previous)) {
+  return withConfigList(
+    configJson,
+    "starterFiles",
+    normalizeStarterFiles(files),
+    normalizeStarterFiles(readStarterFiles({ config_json: configJson })),
+  );
+}
+
+/** Like `withStarterFiles`. */
+function withHints(configJson: string, hints: readonly TaskHint[]): string {
+  return withConfigList(
+    configJson,
+    "hints",
+    normalizeTaskHints(hints),
+    readAssignmentHints({ config_json: configJson }),
+  );
+}
+
+function withConfigList(
+  configJson: string,
+  key: "starterFiles" | "hints",
+  next: readonly unknown[],
+  previous: readonly unknown[],
+): string {
+  if (JSON.stringify(next) === JSON.stringify(previous)) {
     return configJson;
   }
-  const { starterFiles: _previous, ...rest } = parseAssignmentConfig(configJson);
-  return JSON.stringify(starterFiles.length > 0 ? { ...rest, starterFiles } : rest);
+  const { [key]: _previous, ...rest } = parseAssignmentConfig(configJson);
+  return JSON.stringify(next.length > 0 ? { ...rest, [key]: next } : rest);
+}
+
+function assertValidHints(hints: readonly TaskHint[]): void {
+  if (hints.some(({ title, body }) => title.trim() === "" || body.trim() === "")) {
+    throw new AssignmentWriteError(
+      "assignment_hints_incomplete",
+      "Bitte jeder Hilfe einen Titel und einen Text geben.",
+    );
+  }
 }
 
 /** Title without surrounding spaces; a blank one would leave an unlabelled row in every list. */
@@ -237,28 +279,6 @@ function assertValidStarterFiles(
       throw new AssignmentWriteError("invalid_starter_files", hidden.problemDe);
     }
   }
-}
-
-/**
- * True while an exam of this assignment is running or being collected. Only the state of the exam
- * counts: attempts nobody handed in stay 'writing' after the exam is closed.
- */
-function hasRunningExam(db: DatabaseSync, assignmentId: number): boolean {
-  return (
-    db
-      .prepare(
-        `SELECT 1 AS ok
-           FROM exams e
-          WHERE e.state IN ('running', 'collecting')
-            AND (e.assignment_id = ?
-                 OR e.id IN (SELECT ea.exam_id
-                               FROM workspaces w
-                               JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
-                              WHERE w.assignment_id = ?))
-          LIMIT 1`,
-      )
-      .get(assignmentId, assignmentId) !== undefined
-  );
 }
 
 /**
@@ -335,6 +355,7 @@ export function createAssignment(
   const title = normalizeTitle(input.title);
   const starterFiles = input.starterFiles ?? [];
   assertValidStarterFiles(input.moduleKind, starterFiles);
+  assertValidHints(input.hints ?? []);
   if (findAssignmentBySlug(db, ctx.courseId, input.slug) !== undefined) {
     throw new AssignmentWriteError(
       "assignment_slug_exists",
@@ -362,7 +383,7 @@ export function createAssignment(
       input.continueFromSlug ?? null,
       input.dueAt ?? null,
       input.instructionsMarkdown ?? "",
-      withStarterFiles("{}", starterFiles),
+      withHints(withStarterFiles("{}", starterFiles), input.hints ?? []),
       ctx.actorUserId,
     );
   return getAssignment(db, Number(res.lastInsertRowid))!;
@@ -403,6 +424,9 @@ export function updateAssignment(
       patch.starterFiles ?? readStarterFiles(current),
     );
   }
+  if (patch.hints !== undefined) {
+    assertValidHints(patch.hints);
+  }
   const optional = (value: string | null | undefined, kept: string | null) =>
     value === undefined ? kept : value;
   const next: AssignmentRow = {
@@ -421,6 +445,9 @@ export function updateAssignment(
         ? withStarterFiles(current.config_json, patch.starterFiles)
         : current.config_json,
   };
+  if (patch.hints !== undefined) {
+    next.config_json = withHints(next.config_json, patch.hints);
+  }
   if (current.preset === "exam" && next.preset !== "exam") {
     next.config_json = JSON.stringify({
       ...parseAssignmentConfig(next.config_json),
@@ -453,7 +480,7 @@ export function updateAssignment(
     throw new AssignmentWriteError(
       "assignment_exam_running",
       current.preset === "exam"
-        ? "Lernende bearbeiten diese Klausur gerade. Titel, Auftrag, Modus und Startdateien lassen sich erst wieder ändern, wenn der Abgabetermin vorbei ist oder du die Aufgabe archivierst."
+        ? "Lernende bearbeiten diese Klausur gerade. Titel, Auftrag, Hilfen, Modus und Startdateien lassen sich erst wieder ändern, wenn der Abgabetermin vorbei ist oder du die Aufgabe archivierst."
         : "Lernende bearbeiten diese Aufgabe gerade. In eine Klausur lässt sie sich erst umwandeln, wenn der Abgabetermin vorbei ist oder du sie archivierst.",
     );
   }
