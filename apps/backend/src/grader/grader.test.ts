@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getAutomataPreset } from "@oide/edu-modules/automata";
-import { getBlocksPreset } from "@oide/edu-modules/blocks";
+import { getBlocksPreset } from "@oide/edu-modules/blocks/core";
 import { createApp, type BackendApp, type CreateAppOverrides } from "../app.js";
 import { loadConfigFromEnv } from "../config.js";
 import {

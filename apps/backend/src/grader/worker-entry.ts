@@ -20,7 +20,7 @@ import {
   parseAutomatonDocument,
   type AutomatonDocument,
 } from "@oide/edu-modules/automata";
-import { runBlocksProgram } from "@oide/edu-modules/blocks";
+import { runBlocksProgram } from "@oide/edu-modules/blocks/core";
 import { runPython } from "@oide/edu-modules/python";
 import {
   extractDeclaredTypeNames,
