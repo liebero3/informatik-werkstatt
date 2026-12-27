@@ -10,8 +10,8 @@ export interface SourceStepPoint {
   readonly pc: number;
   readonly file: number;
   readonly line: number;
-  /** `true` if every arrival is a new execution of this line, e.g. the next pass of a loop. */
-  readonly repeats: boolean;
+  /** `true` if the statement was already running and only goes on here: `return` after `finally`. */
+  readonly resumes: boolean;
 }
 
 /** Maps the bytecode of one function to source lines. */
@@ -74,15 +74,11 @@ export class LineTableBuilder {
   }
 
   /** Marks `pc` as the start of a statement (or loop pass) on `line`. */
-  addStep(pc: number, file: number, line: number, repeats: boolean): void {
+  addStep(pc: number, file: number, line: number, resumes: boolean): void {
     if (line === 0) return;
-    const last = this.steps[this.steps.length - 1];
-    if (last?.pc === pc) {
-      // Two statements start at the same instruction, e.g. `do` and the first line of its body.
-      this.steps.pop();
-      repeats ||= last.repeats && last.line === line;
-    }
-    this.steps.push({ pc, file, line, repeats });
+    // Two statements start at the same instruction, e.g. `for (; ;)` and the first one of its body.
+    if (this.steps[this.steps.length - 1]?.pc === pc) this.steps.pop();
+    this.steps.push({ pc, file, line, resumes });
   }
 
   addIdle(pc: number): void {
@@ -103,8 +99,8 @@ export class LineTableBuilder {
 
 /**
  * For every instruction of a function the lines on which it does something. A statement counts
- * from its first instruction on, even if that belongs to a line further down. If it is the only
- * instruction there, as in `a =` with `b;` on the next line, it stands for both lines.
+ * from its first instruction on, even if that belongs to a line further down, as in `a =` with
+ * `f();` on the next line. The instruction then stands for both lines, in this order.
  */
 export function listCodeLocations(
   table: ProgramLineTable,
@@ -121,10 +117,8 @@ export function listCodeLocations(
     }
   });
   for (const { pc, file, line } of steps) {
-    const operand = locations[pc]![0];
-    const isOnly = operand?.line !== line && operand?.line !== locations[pc + 1]?.[0]?.line;
     const statement = { uri: table.files[file]!, line };
-    locations[pc] = operand !== undefined && isOnly ? [statement, operand] : [statement];
+    locations[pc] = [statement, ...locations[pc]!.filter((operand) => operand.line !== line)];
   }
   return locations;
 }

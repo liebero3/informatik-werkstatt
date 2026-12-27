@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { startJavaDebugSession } from "./java-debugger.js";
+import { startJavaDebugSession, stepJavaDebugForward } from "./java-debugger.js";
 
 const LOOPS = ["while", "do", "for", "for-init", "for-update", "for-all", "each"];
 const KINDS = [...LOOPS, "if", "if-else", "switch", "arrow", "finally", "block"];
@@ -12,10 +12,15 @@ const BREAK = null;
  */
 type Piece = readonly [text: string, part?: number, inexact?: "inexact"] | typeof BREAK;
 
-/** Collects a program. Every part of it calls `c(part)`, which counts how often the part runs. */
+/** Collects a program. Every part of it evaluates `operand(part)`, every block starts with `guard`. */
 class ProgramPieces {
   readonly pieces: Piece[] = [];
   parts = 0;
+
+  constructor(
+    readonly operand: (part: number) => string,
+    readonly guard: string,
+  ) {}
 
   text(...pieces: Piece[]): void {
     this.pieces.push(...pieces);
@@ -24,11 +29,11 @@ class ProgramPieces {
   part(before: string, after: string): void {
     const n = this.parts++;
     const code = (text: string): Piece => (/[\w+<]/.test(text) ? [text, n] : [text]);
-    this.text(code(before), BREAK, [`c(${n})`, n], BREAK, code(after));
+    this.text(code(before), BREAK, [this.operand(n), n], BREAK, code(after));
   }
 
   block(content: () => void): void {
-    this.text(["{ "], BREAK);
+    this.text([`{ ${this.guard}`], BREAK);
     content();
     this.text(BREAK, ["} "], BREAK);
   }
@@ -87,13 +92,15 @@ class ProgramPieces {
 }
 
 /** Kinds inside each other, once with every single line break and otherwise with typical patterns. */
-function* programs(): Generator<{ readonly name: string; readonly program: ProgramPieces; readonly breaks: boolean[][] }> {
+function* programs(operand: (part: number, program: number) => string, guard = ""): Generator<{ readonly name: string; readonly program: ProgramPieces; readonly breaks: boolean[][] }> {
   const patterns = (n: number): boolean[][] =>
     [() => true, (i: number) => i % 2 === 0, (i: number) => i % 3 === 0].map((f) => Array.from({ length: n }, (_, i) => f(i)));
+  let index = 0;
   for (const outer of KINDS) {
     const leaves = ["assign", "return", ...(LOOPS.includes(outer) ? ["break", "continue"] : [])];
     for (const inner of [...leaves, ...KINDS]) {
-      const program = new ProgramPieces();
+      const i = index++;
+      const program = new ProgramPieces((part) => operand(part, i), guard);
       const last = (): void => program.leaf("assign");
       program.compound(
         outer,
@@ -112,24 +119,30 @@ function* programs(): Generator<{ readonly name: string; readonly program: Progr
 }
 
 it("every line is reached exactly when its code runs, however a statement is broken into lines", () => {
-  const lines = `public class Main {
-  static int s = 0, i = 0;
+  // Every part `n` counts its runs by calling `k<n>()` or creating a `K<n>`, both in line `n + 1`.
+  const operand = (part: number, program: number): string => ((part + program) % 2 === 0 ? `k${part}()` : `new K${part}().v`);
+  const lines = `${Array.from({ length: 20 }, (_, n) => `${n === 0 ? "public class Main { " : ""}static int k${n}() { return c(${n}); } static class K${n} { int v = Main.c(${n}); }\n`).join("")}  static int s = 0, i = 0;
   static int[] C = new int[20];
   static int c(int part) { C[part]++; return C[part] % 3; }
   static void p() { String t = ""; for (int k = 0; k < 20; k++) { t = t + C[k] + " "; C[k] = 0; } System.out.println(t); }`.split("\n");
+  const helperLines = lines.length;
   const checks: { readonly method: number; readonly line: number; readonly exact: Set<number>; readonly inexact: Set<number>; readonly name: string }[] = [];
+  /** Per method the line on which each part is counted. */
+  const callLines: number[][] = [];
   let methods = 0;
-  for (const { name, program, breaks } of programs()) {
+  for (const { name, program, breaks } of programs(operand)) {
     for (const places of breaks) {
       lines.push(`static int m${methods}() {`, "");
       let place = 0;
       let exact = new Set<number>();
       let inexact = new Set<number>();
+      callLines.push([]);
       const check = (): void => void checks.push({ method: methods, line: lines.length, exact, inexact, name });
       for (const piece of program.pieces) {
         if (piece !== BREAK) {
           const [text, part, kind] = piece;
           lines[lines.length - 1] += text;
+          if (part !== undefined && /^(k|new K)\d/.test(text)) callLines[methods]![part] = lines.length;
           if (part !== undefined) (kind === "inexact" ? inexact : exact).add(part);
         } else if (places[place++]) {
           check();
@@ -143,19 +156,35 @@ it("every line is reached exactly when its code runs, however a statement is bro
       methods += 1;
     }
   }
-  const calls = Array.from({ length: methods }, (_, m) => `m${m}(); p();`);
-  for (let b = 0; b * 100 < methods; b += 1) lines.push(`static void b${b}() {`, ...calls.slice(b * 100, b * 100 + 100), "}");
+  const methodCalledIn = new Map<number, number>();
+  for (let m = 0; m < methods; m += 1) {
+    if (m % 100 === 0) lines.push(`${m > 0 ? "} " : ""}static void b${m / 100}() {`);
+    lines.push(`m${m}(); p();`);
+    methodCalledIn.set(lines.length, m);
+  }
+  lines.push("}");
   lines.push("public static void main(String[] args) {", ...Array.from({ length: Math.ceil(methods / 100) }, (_, b) => `b${b}();`), "}", "}");
 
   const { session, diagnostics } = startJavaDebugSession({ source: lines.join("\n"), uri: "ws:///Main.java" });
   expect(diagnostics.filter((d) => d.severity === "error")).toEqual([]);
   const { vm, lines: tracker, runtime } = session!;
   const arrivals = new Uint32Array(lines.length + 1);
+  const lateArrivals: string[] = [];
+  let method = 0;
+  let current = 0;
   while (!vm.isHalted) {
     vm.stepForward();
     tracker.update();
-    for (const { line } of tracker.entered) arrivals[line]! += 1;
+    for (const { line } of tracker.entered) {
+      arrivals[line]! += 1;
+      method = methodCalledIn.get(line) ?? method;
+      if (line > helperLines) current = line;
+      // A part is about to be counted: its line must have been reached before that.
+      const callLine = callLines[method]![line - 1];
+      if (line <= 20 && current !== callLine) lateArrivals.push(`line ${callLine}: ${lines[callLine! - 1]}`);
+    }
   }
+  expect(lateArrivals).toEqual([]);
   const counts = runtime!.getStdout().trimEnd().split("\n").map((l) => l.trim().split(" ").map(Number));
   expect(counts.length).toBe(methods);
 
@@ -171,4 +200,29 @@ it("every line is reached exactly when its code runs, however a statement is bro
   });
   expect(wrong).toEqual([]);
   expect(checks.length).toBeGreaterThan(3000);
-});
+}, 30_000);
+
+it("stepping stops equally often, whether an operand on its own line takes one instruction or several", () => {
+  const stops = (operand: string): string[] => {
+    const lines = ["public class Main {"];
+    let methods = 0;
+    // The guard ends loops that would run forever.
+    for (const { program, breaks } of programs(() => operand, "if (n++ > 3) return 0; ")) {
+      let place = 0;
+      const text = program.pieces.map((p) => (p === BREAK ? (breaks[0]![place++] ? "\n" : "") : p[0])).join("");
+      lines.push(`static int m${methods++}() { int s = 0, i = 0, n = 0;`, ...text.split("\n"), "return s; }");
+    }
+    lines.push("public static void main(String[] args) {", ...Array.from({ length: methods }, (_, m) => `m${m}();`), "} }");
+    const { session, diagnostics } = startJavaDebugSession({ source: lines.join("\n"), uri: "ws:///Main.java" });
+    expect(diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    const found: string[] = [];
+    for (;;) {
+      const step = stepJavaDebugForward(session!);
+      if (step.halted) return found;
+      found.push(`${step.line}: ${lines[step.line! - 1]}`);
+    }
+  };
+  const found = stops("s");
+  expect(found.length).toBeGreaterThan(1000);
+  expect(found).toEqual(stops("s * 1").map((l) => l.replaceAll("s * 1", "s")));
+}, 30_000);

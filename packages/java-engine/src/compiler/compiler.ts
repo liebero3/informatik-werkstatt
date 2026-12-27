@@ -173,8 +173,6 @@ type JumpScope =
       readonly kind: "loop";
       readonly breakLabel: number;
       readonly continueLabel: number;
-      /** Source line where the next pass starts; `0` if `continueLabel` marks the pass itself. */
-      readonly headLine: number;
     }
   | { readonly kind: "switch"; readonly breakLabel: number }
   | { readonly kind: "label"; readonly name: string; readonly breakLabel: number }
@@ -795,11 +793,14 @@ class JavaBytecodeCompiler {
     return this.lineAt((token ?? node).span.from);
   }
 
-  /** Starts a new step on `line`; the instructions emitted next belong to it. */
-  private beginStep(fb: FunctionBuilder, line: number, repeats = false): void {
+  /**
+   * Starts a new step on `line`; the instructions emitted next belong to it. With `resumes` it goes
+   * on with a statement that has already been running.
+   */
+  private beginStep(fb: FunctionBuilder, line: number, resumes = false): void {
     if (this.inCaseLabel) return;
     fb.setSourceLine(this.currentFile, line);
-    fb.markStep(this.currentFile, line, repeats);
+    fb.markStep(this.currentFile, line, resumes);
   }
 
   /**
@@ -809,17 +810,6 @@ class JavaBytecodeCompiler {
   private beginBranch(fb: FunctionBuilder, condition: SyntaxNode, branch: SyntaxNode): void {
     const line = this.lineAt(branch.span.from);
     if (line !== this.lineAt(condition.span.to - 1)) this.beginStep(fb, line);
-  }
-
-  /** Line on which `stmt` first stops the debugger, or `null` if it contains nothing to execute. */
-  private firstStepLine(stmt: SyntaxNode): number | null {
-    if (stmt.kind === SyntaxKind.EmptyStmt) return null;
-    if (stmt.kind !== SyntaxKind.Block) return this.lineAt(stmt.span.from);
-    for (const child of stmt.children()) {
-      const line = this.firstStepLine(child);
-      if (line !== null) return line;
-    }
-    return null;
   }
 
   /** Return at the end of a `void` body, shown on its closing brace so the last effect stays visible. */
@@ -1880,14 +1870,14 @@ class JavaBytecodeCompiler {
         regs.restoreTop(saved);
         regs.endScopeInBranch(this.patternVarNamesOutOfScope(cond, true));
 
-        this.inJumpScope({ kind: "loop", breakLabel: endLabel, continueLabel: startLabel, headLine: line }, () => {
+        this.inJumpScope({ kind: "loop", breakLabel: endLabel, continueLabel: startLabel }, () => {
           this.compileBody(fb, regs, body);
         });
 
         if (patVars.length > 0) {
           regs.popScope();
         }
-        this.beginStep(fb, line, true);
+        this.beginStep(fb, line);
         fb.emitJmp(startLabel);
         fb.bindLabel(endLabel);
         return;
@@ -1904,9 +1894,7 @@ class JavaBytecodeCompiler {
 
         fb.bindLabel(bodyLabel);
         const condLine = this.lineAt(cond.span.from);
-        const bodyLine = this.firstStepLine(body) ?? condLine;
-        if (bodyLine === condLine) this.beginStep(fb, bodyLine, true);
-        this.inJumpScope({ kind: "loop", breakLabel: endLabel, continueLabel: condLabel, headLine: 0 }, () => {
+        this.inJumpScope({ kind: "loop", breakLabel: endLabel, continueLabel: condLabel }, () => {
           this.compileBody(fb, regs, body);
         });
 
@@ -1967,13 +1955,13 @@ class JavaBytecodeCompiler {
           regs.restoreTop(s);
         }
 
-        this.inJumpScope({ kind: "loop", breakLabel: endLabel, continueLabel: updateLabel, headLine: 0 }, () => {
+        this.inJumpScope({ kind: "loop", breakLabel: endLabel, continueLabel: updateLabel }, () => {
           if (bodyNode) this.compileBody(fb, regs, bodyNode);
         });
 
         fb.bindLabel(updateLabel);
         const passNode: SyntaxNode = updates[0] ?? condNode ?? stmt;
-        this.beginStep(fb, this.lineAt(passNode.span.from), true);
+        this.beginStep(fb, this.lineAt(passNode.span.from));
         for (const upd of updates) {
           this.compileUnusedExpression(fb, regs, upd);
         }
@@ -2018,6 +2006,7 @@ class JavaBytecodeCompiler {
         const endLabel = fb.createLabel();
 
         fb.bindLabel(condLabel);
+        this.beginStep(fb, line);
         const cmpSaved = regs.currentTop;
         const cmpReg = regs.allocTemp();
         this.emitIntComparison(fb, cmpReg, idxReg, lenReg, TokenKind.Lt);
@@ -2030,12 +2019,12 @@ class JavaBytecodeCompiler {
         this.emitConvert(fb, regs, elemVarReg, elemVarReg, elemType, declaredType);
         regs.markStored(elemVarReg, loadPc);
 
-        this.inJumpScope({ kind: "loop", breakLabel: endLabel, continueLabel: stepLabel, headLine: 0 }, () => {
+        this.inJumpScope({ kind: "loop", breakLabel: endLabel, continueLabel: stepLabel }, () => {
           if (bodyNode) this.compileBody(fb, regs, bodyNode);
         });
 
         fb.bindLabel(stepLabel);
-        this.beginStep(fb, line, true);
+        this.beginStep(fb, line);
         fb.emitAsBx(OpCode.IADD_IMM, idxReg, 1);
         fb.emitJmp(condLabel);
         fb.bindLabel(endLabel);
@@ -2054,7 +2043,7 @@ class JavaBytecodeCompiler {
         this.beginStep(fb, line);
         if (expr === null) {
           this.keepStopBeforeFinally(fb, 0);
-          if (this.emitFinallyBlocks(fb, regs, 0)) this.beginStep(fb, line);
+          if (this.emitFinallyBlocks(fb, regs, 0)) this.beginStep(fb, line, true);
           fb.emitABC(OpCode.RET_VOID, 0, 0, 0);
           return;
         }
@@ -2062,7 +2051,7 @@ class JavaBytecodeCompiler {
         const valReg = regs.allocTemp();
         const actual = this.compileExpression(fb, regs, expr, valReg);
         this.emitConvert(fb, regs, valReg, valReg, actual, this.currentReturnType);
-        if (this.emitFinallyBlocks(fb, regs, 0)) this.beginStep(fb, line);
+        if (this.emitFinallyBlocks(fb, regs, 0)) this.beginStep(fb, line, true);
         fb.emitABC(OpCode.RET, valReg, 0, 0);
         regs.restoreTop(saved);
         return;
@@ -2110,7 +2099,7 @@ class JavaBytecodeCompiler {
             : this.jumpScopes.findLastIndex((scope) => scope.kind === "loop");
         const target = this.jumpScopes[index];
         if (target?.kind !== "loop") throw this.untranslated(stmt);
-        this.beginStep(fb, line, target.headLine === line);
+        this.beginStep(fb, line);
         this.keepStopBeforeFinally(fb, index + 1);
         this.emitFinallyBlocks(fb, regs, index + 1);
         fb.emitJmp(target.continueLabel);

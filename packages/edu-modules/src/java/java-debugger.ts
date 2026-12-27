@@ -382,6 +382,11 @@ function runInstruction(session: JavaDebugSession): void {
   session.lines.update();
 }
 
+/** Position of `line` among the lines that the next instruction has reached, or -1. */
+function indexOfEntered(session: JavaDebugSession, line: number | null): number {
+  return session.lines.entered.findIndex((where) => where.line === line);
+}
+
 function hasBreakpoint(breakpoints: JavaBreakpoints, where: SourceLocation): boolean {
   return breakpoints.get(where.uri)?.has(where.line) === true;
 }
@@ -427,6 +432,10 @@ function recordStep(
   const line = location?.line ?? null;
   const frameDepth = location?.depth ?? vm.currentCallDepth;
 
+  // One instruction can reach two lines. Those behind `line` have not been shown yet.
+  const firstEntered = prev?.vmStepIndex === vm.executedSteps ? indexOfEntered(session, prev.line) + 1 : 0;
+  const lastEntered = options.showVmDetails ? undefined : indexOfEntered(session, line) + 1;
+
   const heapSnapshot = captureHeapSnapshot(vm, artifact, {
     ...(readString !== undefined ? { readString } : {}),
     ...(line !== null ? { line } : {}),
@@ -454,7 +463,7 @@ function recordStep(
     uri: location?.uri ?? null,
     line,
     returnedFrom: options.returned ? (prev?.displayMethodName ?? null) : null,
-    enteredLines: session.lines.entered,
+    enteredLines: session.lines.entered.slice(firstEntered, lastEntered),
     lineText:
       location !== null
         ? (session.sources.get(location.uri)?.[location.line - 1] ?? "").trim()
@@ -528,9 +537,19 @@ function advanceToNextStep(
   const { vm, artifact, stepPoints, lines } = session;
   const from = session.steps[session.steps.length - 1]!;
   const enteredLines = [...from.enteredLines];
+  const pass = (entered: readonly SourceLocation[]): void => {
+    enteredLines.push(...entered);
+    session.steps[session.steps.length - 1] = { ...from, enteredLines };
+  };
   let minCallDepth = from.frameDepth;
   let depth = session.vm.currentCallDepth;
   let callLine: number | null = null;
+
+  // The instruction in front of which the program stands may have reached another line.
+  const others = lines.entered.slice(indexOfEntered(session, from.line) + 1);
+  const otherHit = others.find((where) => hasBreakpoint(breakpoints, where));
+  if (otherHit !== undefined) return { minCallDepth, returned: false, hit: otherHit };
+  if (others.length > 0) pass(others);
 
   for (let guard = 0; guard < MAX_VM_STEPS_PER_SOURCE_STEP; guard += 1) {
     runInstruction(session);
@@ -553,7 +572,7 @@ function advanceToNextStep(
         lookupSourceLocation(artifact.lineTable, functionId, pc)?.line ?? null;
       if (hasReturned) callLine = lineAt(vm.currentPc - 1);
       if (point !== undefined) {
-        return { minCallDepth, returned: point.line === callLine && !point.repeats, hit };
+        return { minCallDepth, returned: point.line === callLine && !lines.isNextPass, hit };
       }
       // Neither dropping an unused result nor a jump, e.g. over the `else` branch, is work left
       // on this line: they only lead to the code that comes next.
@@ -564,15 +583,14 @@ function advanceToNextStep(
       }
     } else if (
       point !== undefined &&
-      (depth > minCallDepth || lines.entered.length > 0 || point.line !== from.line)
+      (depth > minCallDepth || lines.isNextPass || point.line !== from.line)
     ) {
       return { minCallDepth, returned: false, hit };
     }
     if (lines.entered.length > 0) {
       // In the middle of a statement.
       if (hit !== undefined) return { minCallDepth, returned: false, hit };
-      enteredLines.push(...lines.entered);
-      session.steps[session.steps.length - 1] = { ...from, enteredLines };
+      pass(lines.entered);
     }
   }
   return { minCallDepth, returned: false };
