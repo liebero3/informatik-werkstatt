@@ -282,6 +282,16 @@ export function decodeEmbedHashState(hash: string): DecodedEmbedHashState | null
   }
 }
 
+function parseEmbedStageDemoParam(raw: string | null | undefined): EmbedStageDemoParam | null {
+  const normalized = (raw ?? "").trim().toLowerCase();
+  return EMBED_STAGE_DEMO_PARAMS.find((param) => param === normalized) ?? null;
+}
+
+/** Whether `?demo=...` names a built-in demo, as opposed to being missing, blank or unknown. */
+export function isEmbedStageDemoParam(raw: string | null | undefined): boolean {
+  return parseEmbedStageDemoParam(raw) !== null;
+}
+
 /**
  * Validates the `/e/stage?demo=...` query parameter against the strict allowlist
  * (`turtle`, `grid`, `sprite`, `plot`) and maps it to a `<StageViewport>` demo ID.
@@ -290,16 +300,8 @@ export function decodeEmbedHashState(hash: string): DecodedEmbedHashState | null
 export function resolveEmbedStageDemo(
   rawDemo: string | null | undefined,
 ): EmbedStageDemoId {
-  const normalized = (rawDemo ?? "").trim().toLowerCase();
-  if (
-    normalized === "turtle" ||
-    normalized === "grid" ||
-    normalized === "sprite" ||
-    normalized === "plot"
-  ) {
-    return EMBED_STAGE_DEMO_MAP[normalized];
-  }
-  return "koch";
+  const demo = parseEmbedStageDemoParam(rawDemo);
+  return demo !== null ? EMBED_STAGE_DEMO_MAP[demo] : "koch";
 }
 
 export const COMPACT_EMBED_MAX_HEIGHT_PX = 460;

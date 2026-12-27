@@ -10,6 +10,7 @@ import {
   embedNoticeDe,
   embedWorkbenchHref,
   isCompactEmbedHeight,
+  isEmbedStageDemoParam,
   resolveEmbedModuleKind,
   resolveEmbedStageDemo,
   resolveEmbedTemplate,
@@ -74,6 +75,12 @@ describe("Zone-3 embed-helpers (#109 honest embed & accurate filenames)", () => 
     expect(resolveEmbedStageDemo("sprite")).toBe("sprite-2d");
     expect(resolveEmbedStageDemo("plot")).toBe("plot-demo");
     expect(resolveEmbedStageDemo("invalid")).toBe("koch");
+    expect(resolveEmbedStageDemo(" Grid ")).toBe("grid-maze");
+
+    expect(isEmbedStageDemoParam(" Grid ")).toBe(true);
+    for (const raw of [null, "", "   ", "invalid", "toString"]) {
+      expect(isEmbedStageDemoParam(raw)).toBe(false);
+    }
   });
 
   it("explains content the embed cannot show and links to the matching workbench page", () => {

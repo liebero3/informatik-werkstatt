@@ -26,6 +26,7 @@ import {
   embedNoticeDe,
   embedWorkbenchHref,
   isCompactEmbedHeight,
+  isEmbedStageDemoParam,
   resolveEmbedModuleKind,
   resolveEmbedStageDemo,
   resolveEmbedTemplate,
@@ -103,7 +104,9 @@ function EmbedApp() {
   // The stage only plays its built-in demos: code from the host page must stay readable instead,
   // and a demo nobody asked for must not pass for the requested template.
   const [showsStageDemo] = useState<boolean>(
-    () => template === null || new URLSearchParams(window.location.search).has("demo"),
+    () =>
+      template === null ||
+      isEmbedStageDemoParam(new URLSearchParams(window.location.search).get("demo")),
   );
   const viewMode: EmbedViewMode =
     requestedViewMode === "stage" && (hasHostFiles || !showsStageDemo) ? "code" : requestedViewMode;

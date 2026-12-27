@@ -50,6 +50,7 @@ test.describe("<oide-embed> on a learning page", () => {
       /\/e\/stage\?.*demo=grid/,
     );
     await expect(frame.getByLabel("Eingebettete Grafik-Bühne").first()).toBeVisible();
+    await expect(frame.getByLabel("Bühnen-Demo auswählen")).toHaveValue("grid-maze");
     await expect(frame.getByLabel(EDITOR_LABEL)).toHaveCount(0);
   });
 
@@ -114,6 +115,7 @@ test.describe("<oide-embed> on a learning page", () => {
   for (const [name, attrs] of [
     ["template without code", 'module="python" template="diff9-python/turtle-bluete"'],
     ["stage template without code", 'module="stage" template="diff9-python/turtle-bluete"'],
+    ["stage template with unknown demo", 'module="stage" demo="labyrinth" template="diff9-python/turtle-bluete"'],
     ["blocks module", 'module="blocks"'],
   ] as const) {
     test(`shows a clear message with a working link instead of placeholder code (${name})`, async ({
@@ -126,7 +128,8 @@ test.describe("<oide-embed> on a learning page", () => {
       await expect(frame.getByRole("note")).toContainText("Einbettung");
       await expect(frame.getByLabel(EDITOR_LABEL)).toHaveCount(0);
       await expect(frame.getByText("Hallo Embed!")).toHaveCount(0);
-      await expect(frame.getByLabel("Eingebettete Grafik-Bühne")).toHaveCount(0);
+      // The stage itself loads lazily; its frame label appears together with the notice.
+      await expect(frame.getByText("Bühne", { exact: true })).toHaveCount(0);
 
       const popupPromise = page.waitForEvent("popup");
       await frame.getByRole("link", { name: /Werkbank öffnen/ }).click();
