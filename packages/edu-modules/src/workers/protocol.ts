@@ -6,6 +6,7 @@
  */
 
 import type { CommandBatchPacket } from "@oide/contracts/stage-protocol";
+import type { SourceLocation } from "@oide/java-engine/bytecode";
 import type { CompilationUnitMode, Diagnostic, QuickFix } from "@oide/java-engine/contracts";
 import type { JavaExecutionExitStatus } from "@oide/java-engine/compiler";
 import type {
@@ -90,6 +91,8 @@ export interface JavaExecRunPayload {
   readonly awaitingInput?: boolean;
   readonly inputPrompt?: string;
   readonly trap?: VmTrap;
+  /** Line of the learner's code that caused `trap`. */
+  readonly trapLocation?: SourceLocation;
   readonly stepsExecuted: number;
   readonly stagePackets: readonly CommandBatchPacket[];
   readonly hasStageOutput: boolean;
