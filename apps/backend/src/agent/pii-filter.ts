@@ -66,14 +66,14 @@ export function readCoursemates(db: DatabaseSync, userId: number): readonly Pers
 
 const setOf = (words: string): ReadonlySet<string> => new Set(words.trim().split(/\s+/));
 
-/** Parts of account names and display names that name nobody. */
+/** Parts of account names and display names that name nobody, except in a full name: "Anna Gast". */
 const GENERIC_WORDS = setOf(
   `admin autor autorin benutzer demo dev frau gast gruppe guest herr informatik klasse kurs lehrer
    lehrerin lehrkraft lernende lernender nachname name namen partner partnerin person prof schueler
    schuelerin schule student studentin teacher team test user vorname von van der den dem del und and
    boolean char double int integer string text`,
 );
-const NAME_PARTICLES = setOf("von van der den dem del de di da zu zur al el la le ter ten");
+const NAME_PARTICLES = setOf("von van der den dem del de di da zu zur al el la le ter ten o d");
 
 /** Names that are also everyday words or part of a language: alone only replaced as `Max`. */
 const EVERYDAY_WORDS = setOf(
@@ -100,8 +100,8 @@ const CAMEL_RE =
   /(?:\p{Lu}\p{M}*)+(?!\p{Ll})|(?:\p{Lu}\p{M}*)?(?:\p{Ll}\p{M}*)+|[\p{L}\p{M}]+/gu;
 /** Identifiers, and the parts of a path between dots, slashes and hyphens. */
 const RUN_RE = /[\p{L}\p{M}\p{N}_$]+/gu;
-/** What may stand between the words of one name: `Anna A.`, `anna.a`, `Anna_A`, `A., Anna`. */
-const NAME_GAP_RE = /^[ \t\u00a0.,_-]{0,3}$/;
+/** What may stand between the words of one name: `Anna A.`, `anna.a`, `Anna_A`, `A., Anna`, `O'Neil`. */
+const NAME_GAP_RE = /^(?:[ \t\u00a0.,_-]{0,3}|['’])$/;
 const EMAIL_RE =
   /[\p{L}\p{M}\p{N}._%+-]{1,64}@(?:[\p{L}\p{M}\p{N}-]{1,63}\.)+[\p{L}\p{M}]{2,63}(?![\p{L}\p{M}\p{N}])/gu;
 /** `X@W.sum()` in Python: a matrix product and an attribute of the result. */
@@ -118,6 +118,8 @@ const FILE_PATH_RE = new RegExp(
 );
 /** The account in `C:\Users\mueller\Meine Dateien` and `/home/mueller/projekt`. */
 const HOME_FOLDER_RE = /(?<![\p{L}\p{N}])(?:users|benutzer|home)(?:\/|\\{1,2})([\p{L}\p{M}\p{N}._-]{1,80})/giu;
+/** Up to a folder in `C:\Users\`, `..\` or, with doubled backslashes, any string. */
+const WINDOWS_PATH_RE = /(?:(?<![\p{L}\p{N}])(?:\p{L}:|\.{1,2}|~)\\[^\n"'`<>|]*|\\\\)$/u;
 /** In the form `readable` gives JSON. */
 const WEB_PROJECT_PATH_RE = /\n(?:path|entryHtml)\n\s{0,9}:\s{0,9}\n([^\n]{1,200})\n/g;
 
@@ -293,7 +295,9 @@ export class NameIndex {
 
   private addAccount(person: number, account: string): void {
     if (/^[\p{L}\p{M}]*$/u.test(account)) {
-      this.addName(person, account, "given");
+      if (!isGeneric(account)) {
+        this.addName(person, account, "given");
+      }
       return;
     }
     // Neither `schueler1` nor `max1` names anybody: programs use them, too.
@@ -312,7 +316,7 @@ export class NameIndex {
   }
 
   private addName(person: number, word: string, kind: NameKind): void {
-    if (word.length < 2 || isGeneric(word)) {
+    if (word.length < 2 || (isGeneric(word) && NAME_PARTICLES.has(fold(word)))) {
       return;
     }
     for (const spelling of spellings(word)) {
@@ -369,6 +373,7 @@ function wordsOf(text: string, index: NameIndex): readonly Word[] {
         text.charAt(start - 1) === "\\" &&
         /^[abfnrtv]/.test(raw) &&
         (/^.\p{Lu}/u.test(raw) ||
+          !WINDOWS_PATH_RE.test(text.slice(Math.max(0, start - 200), start)) ||
           ![raw, raw.match(CAMEL_RE)![0]].some((part) => index.lookup(part) !== undefined))
       ) {
         start += 1;
@@ -481,42 +486,45 @@ const AUTHOR_LABEL_RE =
   /@author\b|(?<!\p{L})(?:(?:autor(?:[:/*_]?in(?:nen)?|en)?|author|verfasser(?:in)?|partner(?:in)?)[ \t]{0,9}:|(?:erstellt|bearbeitet|geschrieben|programmiert|entwickelt)[ \t]{1,9}von\b)|^[ \t]{0,40}(?:<!--+|\/\/+|\/\*+|\*+|#+|--+|"""|''')?[ \t]{0,40}(?:(?<field>(?:name|namen|vorname|nachname|sch(?:ü|ue)ler(?:in)?)[ \t]{0,9}:)|(?<loose>(?:gruppe|von)[ \t]{0,9}:|by\b:?))|[,;][ \t]{0,9}(?<nextField>(?:vorname|nachname)[ \t]{0,9}:)/gimu;
 /** `<meta name="author" content="…">`, attributes in any order. */
 const AUTHOR_META_RE =
-  /<meta\b(?=[^<>]{0,300}\bname=[\\"']{0,2}author\b)[^<>]{0,300}?\bcontent=[\\"']{0,2}/gi;
-/**
- * The line in front of a label, from left to right: closed strings and comments are over, the first
- * one that stays open says where the label stands. `x--` and `#fff` do not begin a comment.
- */
-const LINE_START_RE =
-  /""".*?"""|'''.*?'''|(?<comment>"""|'''|(?<!:)\/\/|\/\*(?!.*?\*\/)|<!--(?!.*?-->)|^\s*\*|(?<!\S)(?:--|#(?=[\s#!]))).*|\/\*.*?\*\/|<!--.*?-->|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|(?<string>["'`]).*/gu;
-/** Text between HTML tags: `<p>Autor: Zoe`, but not `List<string>`. */
-const IN_TAG_RE = /(?<!\w)<[a-z][^<>]*>[^<>{}()=;]*$/i;
+  /<meta\b(?=[^<>]{0,300}\bname=[\\"']{0,2}author\b)[^<>]{0,300}?\bcontent=\\?["']/gi;
+/** The label opens a comment. `x--`, `10//2`, `--farbe`, `*args` and `#feld` do not. */
+const COMMENT_BEFORE_RE =
+  /(?:(?:(?<!:)\/\/+|\/\*+!?|<!--+|"""|''')[ \t]*|(?:(?:^|\s)(?:#+|--)|^\s*\*+)[ \t]+)$/;
+/** "#Autor:" without a space, but not the field `#autor: Buch`. */
+const HASH_BEFORE_RE = /(?:^|\s)#+$/;
+/** The label opens a string or an element: `"Autor: Zoe"`, `<p>Autor: Zoe</p>`. */
+const TEXT_BEFORE_RE = /["'`>][ \t]*$/;
 /** Names after a label, or a place where one has been replaced already. */
 const LABELLED_RE = /\0+|[\p{L}\p{M}]+/gu;
 
-/** What may stand between a label and the first name, and between the words after that. */
+/** Where a label stands, and how names after it look like there. */
 interface LabelPlace {
+  /** What may stand between the label and the first name, and between the words after that. */
   readonly first: RegExp;
   readonly next: RegExp;
-  /** What makes a word code instead of a name. */
-  readonly codeBehind: RegExp;
+  /** What follows a name. */
+  readonly behind: RegExp;
+  readonly allowLowerCase: boolean;
+  readonly minWords: number;
 }
 /** Nothing breaks here, so many ways to write a list of names are accepted. */
 const IN_COMMENT: LabelPlace = {
   first: /^[ \t.,;:=&+/()@_[\]-]{0,6}["'„“‚‘«]?$/,
-  // A quotation mark that ends one name must begin the next: not `"// Autor: " + titel`.
-  next: /^(?:[ \t.,;:=&+/()@_[\]-]{0,6}|["'“”‘’»]?[ \t.,;&+/()-]{0,6}["'„“‚‘«]|["'“”‘’»][ \t]{0,3}(?:und|and|&)?[ \t]{0,3})$/,
-  codeBehind: /^(?!)/,
-};
-const IN_STRING: LabelPlace = {
-  first: /^[ \t]{0,6}["'„“‚‘«]?$/,
-  next: /^(?:[ \t]{1,3}|-|\.[ \t]{0,3}|[ \t]{0,3}[,&+/][ \t]{0,3})$/,
-  codeBehind: /^(?:[\p{N}_$([{]|\.\p{L})/u,
+  next: /^[ \t.,;:=&+/()@_[\]"'„“”‚‘’«»-]{0,6}$/,
+  behind: /^/,
+  allowLowerCase: true,
+  minWords: 1,
 };
 const IN_CODE: LabelPlace = {
-  first: IN_STRING.first,
+  first: /^[ \t]{0,6}["'„“‚‘«]?$/,
   next: /^(?:[ \t]{1,3}|-|\.[ \t]{1,3}|[ \t]{0,3}[,&][ \t]{0,3})$/,
-  codeBehind: /^(?:[\p{N}_$([{]|\.\p{L}|[ \t]{0,9}[=;])/u,
+  behind: /^(?![\p{N}_$([{]|\.\p{L}|[ \t]{0,9}[=;])/u,
+  allowLowerCase: false,
+  minWords: 2,
 };
+/** The names fill the string or the element, so the closing mark shows that this is no code. */
+const IN_TEXT: LabelPlace = { ...IN_CODE, behind: /^[.!]?[ \t]{0,3}(?:["'`\\]|<\/|,[ \t])/, minWords: 1 };
+const IN_ATTRIBUTE: LabelPlace = { ...IN_TEXT, behind: /^/, allowLowerCase: true };
 const TITLES = setOf("dr frau herr herrn prof team");
 const NOT_IN_A_NAME = setOf(
   `abgabe am an auf aufgabe aus bearbeitet das datum date die ein eine erstellt fuer fur hat ich im in
@@ -920,53 +928,52 @@ export class SubmissionPseudonymizer {
 interface AuthorLabel {
   readonly end: number;
   readonly place: LabelPlace;
-  readonly allowLowerCase: boolean;
-  readonly minWords: number;
-}
-
-function placeOf(line: string): LabelPlace {
-  let place: LabelPlace = IN_TAG_RE.test(line) ? IN_STRING : IN_CODE;
-  for (const { groups } of line.matchAll(LINE_START_RE)) {
-    if (groups!["comment"] !== undefined) {
-      place = IN_COMMENT;
-    } else if (groups!["string"] !== undefined) {
-      place = IN_STRING;
-    }
-  }
-  return place;
+  /** Only a first and a last name: "Von: Lea Muster". */
+  readonly isLoose: boolean;
 }
 
 /**
- * Only the line of a label decides what counts as a name, because no language is parsed. A word is
- * replaced here and nowhere else, which would break code: outside of comments and strings, only a first
- * and a last name in a row are accepted, as code hardly ever has two such words side by side.
+ * A word behind a label is replaced there and nowhere else, which would break code. No language is
+ * parsed to find out: only what stands directly before the label and behind the names decides. Where
+ * that leaves a doubt, a first and a last name in a row are needed; code hardly ever has them.
  */
 function labelsIn(text: string, isProse: boolean): readonly AuthorLabel[] {
   const labels: AuthorLabel[] = Array.from(text.matchAll(AUTHOR_META_RE), (match) => ({
     end: match.index + match[0].length,
-    place: IN_COMMENT,
-    allowLowerCase: true,
-    minWords: 1,
+    place: IN_ATTRIBUTE,
+    isLoose: false,
   }));
+  /** End of the last label in a comment: "// Autor: Zoe, Partner: Kim". */
+  let commentEnd = -1;
   for (const match of text.matchAll(AUTHOR_LABEL_RE)) {
-    const end = match.index + match[0].length;
-    const before = text.slice(Math.max(0, end - 200), end);
     const { field, nextField, loose } = match.groups ?? {};
+    const end = match.index + match[0].length;
+    // Labels at the start of a line are matched together with the comment mark.
+    const start = end - (field ?? nextField ?? loose ?? match[0]).length;
+    const before = text.slice(Math.max(0, start - 100), start);
+    const line = before.slice(before.lastIndexOf("\n") + 1);
+    const inComment =
+      isProse ||
+      match[0].startsWith("@") ||
+      COMMENT_BEFORE_RE.test(line) ||
+      (HASH_BEFORE_RE.test(line) && isCapitalized(text.slice(start, end))) ||
+      (commentEnd !== -1 && /^[^\n*<>"'`]*$/.test(text.slice(commentEnd, start)));
     const isStrict = (field ?? nextField ?? loose) === undefined;
-    const place =
-      isProse || match[0].startsWith("@")
-        ? IN_COMMENT
-        : placeOf(before.slice(before.lastIndexOf("\n") + 1));
     // Not `name: "Rote Kugel"` and "ORDER\nBY Titel DESC".
-    const isWritten = /^[,;\s]*\p{Lu}.*:$/u.test(match[0]);
-    if (isStrict || place === IN_COMMENT || isWritten) {
+    if (isStrict || inComment || /^\p{Lu}.*:$/u.test(text.slice(start, end))) {
       labels.push({
         end,
-        place,
-        allowLowerCase: isStrict && place === IN_COMMENT,
-        minWords: place === IN_CODE || loose !== undefined ? 2 : 1,
+        place: inComment
+          ? isStrict
+            ? IN_COMMENT
+            : { ...IN_COMMENT, allowLowerCase: false }
+          : TEXT_BEFORE_RE.test(line)
+            ? IN_TEXT
+            : IN_CODE,
+        isLoose: loose !== undefined,
       });
     }
+    commentEnd = inComment ? end : -1;
   }
   return labels.sort((a, b) => a.end - b.end);
 }
@@ -981,7 +988,10 @@ interface LabelledName {
 function namesAfter(text: string, label: AuthorLabel): readonly LabelledName[] {
   const rest = /^[^\n]{0,400}/.exec(text.slice(label.end, label.end + 400))![0];
   const names: LabelledName[] = [];
-  let { minWords } = label;
+  const { place } = label;
+  let minWords = label.isLoose ? 2 : place.minWords;
+  /** Quotation marks only separate names if there is one in front of the first. */
+  let isQuoted = false;
   let name: { start: number; end: number; words: string[]; count: number } | undefined;
   let previousEnd = 0;
   /** At the start of a name; only there and in a lower-case name lower case is accepted. */
@@ -990,7 +1000,7 @@ function namesAfter(text: string, label: AuthorLabel): readonly LabelledName[] {
     if (
       name !== undefined &&
       name.count >= minWords &&
-      !label.place.codeBehind.test(text.slice(name.end, name.end + 10))
+      place.behind.test(text.slice(name.end, name.end + 10))
     ) {
       names.push(name);
       minWords = 1;
@@ -1001,7 +1011,11 @@ function namesAfter(text: string, label: AuthorLabel): readonly LabelledName[] {
     const raw = match[0];
     const folded = fold(raw);
     const gap = rest.slice(previousEnd, match.index);
-    if (!(previousEnd === 0 ? label.place.first : label.place.next).test(gap)) {
+    const hasQuote = /["'„“”‚‘’«»]/.test(gap);
+    if (previousEnd === 0) {
+      isQuoted = hasQuote;
+    }
+    if (!(previousEnd === 0 ? place.first : place.next).test(gap) || (hasQuote && !isQuoted)) {
       break;
     }
     previousEnd = match.index + raw.length;
@@ -1011,14 +1025,14 @@ function namesAfter(text: string, label: AuthorLabel): readonly LabelledName[] {
     }
     if (raw.startsWith("\0")) {
       finishName();
-      minWords = label.place === IN_CODE ? minWords : 1;
+      minWords = place === IN_CODE ? minWords : 1;
       isStart = false;
     } else if (folded === "und" || folded === "and" || folded === "mit") {
       finishName();
       isStart = folded !== "mit";
     } else if (!(isStart && TITLES.has(folded)) && (!NAME_PARTICLES.has(folded) || isCapitalized(raw))) {
       const isLowerCaseName =
-        label.allowLowerCase &&
+        place.allowLowerCase &&
         (isStart || (name?.words.length === 1 && !isCapitalized(name.words[0]!)));
       if (
         !(isCapitalized(raw) || isLowerCaseName) ||
@@ -1047,12 +1061,14 @@ function addRuns(runs: Set<string>, path: string): void {
 
 /** Whether the word is a name without another one next to it. */
 function isNameAlone(word: Word, { kind }: NameEntry, inPath: boolean): boolean {
-  const folded = fold(word.raw.slice(0, word.nameEnd - word.start));
+  const raw = word.raw.slice(0, word.nameEnd - word.start);
+  const folded = fold(raw);
   if (
     kind === "extra" ||
     folded.length < 3 ||
     TYPE_WORDS.has(folded) ||
-    NAME_PARTICLES.has(folded)
+    NAME_PARTICLES.has(folded) ||
+    isGeneric(raw)
   ) {
     return false;
   }
