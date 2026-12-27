@@ -9,6 +9,7 @@ import {
   type StruktolabDocumentSettings,
   type StruktolabNode,
 } from "struktolab/core";
+import { setModuleOptOut } from "../meta/index.js";
 
 export type { StruktolabDocument, StruktolabDocumentSettings, StruktolabNode };
 
@@ -29,7 +30,15 @@ export type ParseStruktogrammResult =
 
 export const BEAMER_OPT_OUT_LINE_RE = /^(?:\/\/|#|--|<!--)\s*nicht\s+zeigen\b/i;
 
+/** Limit for blocks nested inside each other; statements in a sequence do not count. */
 export const MAX_STRUKTOGRAMM_AST_DEPTH = 128 as const;
+
+/**
+ * Limit for the blocks on the way from the first block to any other, in sequence
+ * or nested. `struktolab` recurses along this path; in Chromium its editor
+ * overflows the stack somewhere between 350 and 400 blocks.
+ */
+export const MAX_STRUKTOGRAMM_PATH_LENGTH = 300 as const;
 
 export const DEFAULT_STRUKTOGRAMM_PSEUDOCODE = [
   'eingabe("Zahl n")',
@@ -47,8 +56,7 @@ const ALLOWED_CODE_MODES = new Set([
   "none",
 ]);
 
-const SINGLE_CHILD_FIELDS = [
-  "followElement",
+const NESTED_CHILD_FIELDS = [
   "trueChild",
   "falseChild",
   "child",
@@ -62,61 +70,68 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Recursively validates a StruktoLab AST node up to `maxDepth`, verifying all
- * structural child references and `cases` entries before passing the tree to
- * `struktolab/core` functions.
+ * Validates a StruktoLab AST before it is passed to `struktolab/core` functions:
+ * all structural child references and `cases` entries, the nesting depth and the
+ * path length.
  */
-function validateAstNode(
-  value: unknown,
-  depth: number,
-  maxDepth: number = MAX_STRUKTOGRAMM_AST_DEPTH,
-): string | null {
-  if (depth > maxDepth) {
-    return `Struktogramm AST exceeds maximum nesting depth of ${maxDepth}`;
-  }
-  if (!isPlainObject(value)) {
-    return "Struktogramm node must be a plain object";
-  }
-  if (typeof value["type"] !== "string" || value["type"].trim().length === 0) {
-    return "Struktogramm node 'type' must be a non-empty string";
-  }
-  if (value["text"] !== undefined && typeof value["text"] !== "string") {
-    return "Struktogramm node 'text' must be a string";
-  }
-
-  for (const field of SINGLE_CHILD_FIELDS) {
-    const child = value[field];
-    if (child !== undefined && child !== null) {
-      const err = validateAstNode(child, depth + 1, maxDepth);
+function validateAst(root: unknown): string | null {
+  function validateSequence(first: unknown, depth: number, precedingNodes: number): string | null {
+    if (depth > MAX_STRUKTOGRAMM_AST_DEPTH) {
+      return `Struktogramm AST exceeds maximum nesting depth of ${MAX_STRUKTOGRAMM_AST_DEPTH}`;
+    }
+    let node = first;
+    let pathLength = precedingNodes;
+    do {
+      pathLength += 1;
+      const err = validateNode(node, depth, pathLength);
       if (err !== null) {
-        return `Invalid '${field}': ${err}`;
+        return node === first ? err : `Invalid 'followElement': ${err}`;
       }
-    }
+      node = (node as Record<string, unknown>)["followElement"];
+    } while (node !== undefined && node !== null);
+    return null;
   }
 
-  if (value["cases"] !== undefined) {
-    const cases = value["cases"];
-    if (!Array.isArray(cases)) {
-      return "Struktogramm node 'cases' must be an array";
+  function validateNode(value: unknown, depth: number, pathLength: number): string | null {
+    if (pathLength > MAX_STRUKTOGRAMM_PATH_LENGTH) {
+      return `Struktogramm AST exceeds maximum path length of ${MAX_STRUKTOGRAMM_PATH_LENGTH} nodes`;
     }
-    for (let i = 0; i < cases.length; i += 1) {
-      const entry = cases[i];
-      if (!isPlainObject(entry)) {
-        return `Invalid 'cases[${i}]': must be an object`;
-      }
-      if (entry["header"] !== undefined && typeof entry["header"] !== "string") {
-        return `Invalid 'cases[${i}].header': must be a string`;
-      }
-      if (entry["child"] !== undefined && entry["child"] !== null) {
-        const err = validateAstNode(entry["child"], depth + 1, maxDepth);
+    if (!isPlainObject(value)) {
+      return "Struktogramm node must be a plain object";
+    }
+    if (typeof value["type"] !== "string" || value["type"].trim().length === 0) {
+      return "Struktogramm node 'type' must be a non-empty string";
+    }
+    if (value["text"] !== undefined && typeof value["text"] !== "string") {
+      return "Struktogramm node 'text' must be a string";
+    }
+
+    for (const field of NESTED_CHILD_FIELDS) {
+      const child = value[field];
+      if (child !== undefined && child !== null) {
+        const err = validateSequence(child, depth + 1, pathLength);
         if (err !== null) {
-          return `Invalid 'cases[${i}].child': ${err}`;
+          return `Invalid '${field}': ${err}`;
         }
       }
     }
+
+    // Each entry is a node itself: the label with the branch as its `followElement`.
+    const cases = value["cases"];
+    if (cases === undefined ? value["type"] === "CaseNode" : !Array.isArray(cases)) {
+      return "Struktogramm node 'cases' must be an array";
+    }
+    for (const [i, entry] of ((cases ?? []) as unknown[]).entries()) {
+      const err = validateSequence(entry, depth + 1, pathLength);
+      if (err !== null) {
+        return `Invalid 'cases[${i}]': ${err}`;
+      }
+    }
+
+    return null;
   }
 
-  return null;
+  return validateSequence(root, 0, 0);
 }
 
 function safeStripInsertNodes(
@@ -213,12 +228,13 @@ function failClosed(error: string, optOut: boolean): ParseStruktogrammResult {
 /**
  * Parses, validates, and normalizes a Struktogramm document JSON string.
  * Supports:
- * - Empty string or `{}` -> returns the German starter template.
+ * - Empty string or `{}`, also with only an opt-out flag -> returns the German starter template.
  * - Optional line-1 `// nicht zeigen` directive or `"showcaseOptOut": true`.
  * - Full `struktolab` v2 documents (`{ version, model, settings }`).
  * - Bare `struktolab` node trees (`{ type: "...", ... }`).
- * Fails closed with a safe fallback document on malformed JSON, invalid AST nodes,
- * or excessive nesting depth (> 128).
+ * Fails closed on malformed JSON, invalid AST nodes, or a tree that is too deep or
+ * too long. The fallback document is for display only: storing it would replace the
+ * unreadable file.
  */
 export function parseStruktogrammDocument(raw: string): ParseStruktogrammResult {
   const { body, headerOptOut } = stripOptOutHeader(raw);
@@ -245,20 +261,20 @@ export function parseStruktogrammDocument(raw: string): ParseStruktogrammResult 
     return failClosed("Struktogramm document must be a JSON object", headerOptOut);
   }
 
-  // Empty JSON object `{}` (e.g. default starter from backend).
-  if (Object.keys(parsed).length === 0) {
+  const optOut = headerOptOut || parsed["showcaseOptOut"] === true;
+
+  // `{}` (e.g. default starter from backend), possibly after toggling the opt-out on it.
+  if (Object.keys(parsed).every((key) => key === "showcaseOptOut")) {
     const starter = createDefaultStruktogrammDocument();
     return {
       ok: true,
-      doc: headerOptOut ? { ...starter, showcaseOptOut: true } : starter,
+      doc: optOut ? { ...starter, showcaseOptOut: true } : starter,
     };
   }
 
-  const optOut = headerOptOut || parsed["showcaseOptOut"] === true;
-
   // Case 1: Bare StruktoLab node tree (`{ type: "TaskNode", ... }`).
   if (typeof parsed["type"] === "string") {
-    const astError = validateAstNode(parsed, 0);
+    const astError = validateAst(parsed);
     if (astError !== null) {
       return failClosed(astError, optOut);
     }
@@ -283,7 +299,7 @@ export function parseStruktogrammDocument(raw: string): ParseStruktogrammResult 
     const rawModel = parsed["model"];
     let normalizedModel: StruktolabNode | null = null;
     if (rawModel !== null && rawModel !== undefined) {
-      const astError = validateAstNode(rawModel, 0);
+      const astError = validateAst(rawModel);
       if (astError !== null) {
         return failClosed(astError, optOut);
       }
@@ -350,10 +366,14 @@ export function hasStruktogrammOptOut(raw: string): boolean {
 
 /**
  * Updates the `showcaseOptOut` flag on a serialized Struktogramm document.
+ * Unreadable files keep their content and only get or lose the opt-out marker.
  */
 export function setStruktogrammOptOut(raw: string, optOut: boolean): string {
   const parsed = parseStruktogrammDocument(raw);
-  const base = parsed.ok ? parsed.doc : parsed.fallback;
+  if (!parsed.ok) {
+    return setModuleOptOut("struktogramm", raw, optOut);
+  }
+  const base = parsed.doc;
   const updated: StruktogrammDocument = optOut
     ? { ...base, showcaseOptOut: true }
     : {
@@ -373,7 +393,7 @@ export function extractStruktogrammPseudocode(doc: StruktogrammDocument): string
   if (doc.model === null) {
     return "";
   }
-  if (validateAstNode(doc.model, 0) !== null) {
+  if (validateAst(doc.model) !== null) {
     return "";
   }
   try {

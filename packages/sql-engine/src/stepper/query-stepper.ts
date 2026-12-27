@@ -1,4 +1,5 @@
 import { splitSqlStatements, tokenizeSql, type SqlToken } from "../profile/sql-splitter.js";
+import { toSqlRow } from "../lockdown/result-table.js";
 import type { SqlQueryExecutor, SqlRow } from "../schema/introspect.js";
 
 export type QueryStepStage =
@@ -15,6 +16,8 @@ export interface QueryStepSnapshot {
   readonly sqlFragment: string;
   readonly executedSql: string;
   readonly columns: readonly string[];
+  /** Plain SQL column names by position; only set if `columns` had to tell equal names apart. */
+  readonly sqlNames?: readonly string[];
   readonly rows: readonly SqlRow[];
   readonly rowCount: number;
   readonly truncated: boolean;
@@ -155,12 +158,11 @@ function executeSnapshot(
   executedSql: string,
   maxRowsPerStep: number,
 ): QueryStepSnapshot {
-  const allRows = executor.all(executedSql);
+  const { columns, sqlNames, rows: allRows } = executor.query(executedSql);
   const rowCount = allRows.length;
   const truncated = rowCount > maxRowsPerStep;
-  const rows = truncated ? allRows.slice(0, maxRowsPerStep) : allRows;
-  const firstRow = rows[0];
-  const columns = firstRow !== undefined ? Object.keys(firstRow) : [];
+  const rows = allRows.slice(0, maxRowsPerStep).map((cells) => toSqlRow(columns, cells));
+  const hasEqualNames = columns.some((label, idx) => label !== sqlNames[idx]);
 
   return {
     stage,
@@ -168,6 +170,7 @@ function executeSnapshot(
     sqlFragment,
     executedSql,
     columns,
+    ...(hasEqualNames ? { sqlNames } : {}),
     rows,
     rowCount,
     truncated,
@@ -306,6 +309,7 @@ export function stepSelectQuery(
     return [executeSnapshot(executor, "select", cleaned, cleaned, limitRows)];
   }
 
+  // Clause texts may end with a `--` comment, so everything after them starts on a new line.
   const steps: QueryStepSnapshot[] = [];
   const fromPart = `FROM ${parsed.fromJoin}`;
 
@@ -328,7 +332,7 @@ export function stepSelectQuery(
         executor,
         "where",
         wherePart,
-        `SELECT * ${fromPart} ${wherePart}`,
+        `SELECT * ${fromPart}\n${wherePart}`,
         limitRows,
       ),
     );
@@ -337,13 +341,14 @@ export function stepSelectQuery(
   // 3. GROUP BY
   const groupByPart = parsed.groupBy !== null ? `GROUP BY ${parsed.groupBy}` : "";
   if (parsed.groupBy !== null) {
-    const groupSql = `SELECT ${parsed.groupBy}, COUNT(*) AS _group_count ${fromPart} ${wherePart} ${groupByPart}`.trim();
+    const groupSql =
+      `SELECT ${parsed.groupBy}\n, COUNT(*) AS _group_count ${fromPart}\n${wherePart}\n${groupByPart}`.trim();
     try {
       steps.push(executeSnapshot(executor, "group_by", groupByPart, groupSql, limitRows));
     } catch {
       // Fallback when GROUP BY references a SELECT-list alias
       const aliasGroupSql =
-        `${parsed.selectPrefix} ${parsed.selectList} ${fromPart} ${wherePart} ${groupByPart}`.trim();
+        `${parsed.selectPrefix} ${parsed.selectList}\n${fromPart}\n${wherePart}\n${groupByPart}`.trim();
       steps.push(executeSnapshot(executor, "group_by", groupByPart, aliasGroupSql, limitRows));
     }
   }
@@ -352,13 +357,13 @@ export function stepSelectQuery(
   const havingPart = parsed.having !== null ? `HAVING ${parsed.having}` : "";
   if (parsed.having !== null) {
     const havingSql =
-      `${parsed.selectPrefix} ${parsed.selectList} ${fromPart} ${wherePart} ${groupByPart} ${havingPart}`.trim();
+      `${parsed.selectPrefix} ${parsed.selectList}\n${fromPart}\n${wherePart}\n${groupByPart}\n${havingPart}`.trim();
     steps.push(executeSnapshot(executor, "having", havingPart, havingSql, limitRows));
   }
 
   // 5. SELECT projection
   const selectSql =
-    `${parsed.selectPrefix} ${parsed.selectList} ${fromPart} ${wherePart} ${groupByPart} ${havingPart}`.trim();
+    `${parsed.selectPrefix} ${parsed.selectList}\n${fromPart}\n${wherePart}\n${groupByPart}\n${havingPart}`.trim();
   steps.push(
     executeSnapshot(
       executor,
@@ -373,8 +378,8 @@ export function stepSelectQuery(
   if (parsed.orderBy !== null || parsed.limit !== null) {
     const orderPart = parsed.orderBy !== null ? `ORDER BY ${parsed.orderBy}` : "";
     const limitPart = parsed.limit !== null ? `LIMIT ${parsed.limit}` : "";
-    const tailFragment = [orderPart, limitPart].filter((s) => s.length > 0).join(" ");
-    const finalSql = `${selectSql} ${tailFragment}`.trim();
+    const tailFragment = [orderPart, limitPart].filter((s) => s.length > 0).join("\n");
+    const finalSql = `${selectSql}\n${tailFragment}`.trim();
     steps.push(executeSnapshot(executor, "order_limit", tailFragment, finalSql, limitRows));
   }
 

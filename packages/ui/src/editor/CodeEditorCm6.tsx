@@ -21,6 +21,7 @@ import {
   StateField,
   Transaction,
   type Extension,
+  type Text,
 } from "@codemirror/state";
 import {
   Decoration,
@@ -48,6 +49,7 @@ import {
 } from "./diagnostics-extension.js";
 import {
   clearPendingEmits,
+  computeMinimalChange,
   decideExternalSync,
   hasUserDocChange,
   recordLocalEmit,
@@ -196,6 +198,12 @@ export interface CollabSyncViewLike {
   dispatch: EditorView["dispatch"];
 }
 
+function offsetAtSameLineAndColumn(currentDoc: Text, nextDoc: Text, offset: number): number {
+  const line = currentDoc.lineAt(offset);
+  const nextLine = nextDoc.line(Math.min(line.number, nextDoc.lines));
+  return nextLine.from + Math.min(offset - line.from, nextLine.length);
+}
+
 /**
  * Synchronizes an authoritative document value and reconfigures `collabCompartment`
  * without ever emitting the external document replacement diff as a local collab update.
@@ -203,7 +211,7 @@ export interface CollabSyncViewLike {
  * Order of operations:
  * 1. Detach any previous `@codemirror/collab` compartment (`[]`) so its singleton
  *    `StateField` is freshly re-created on mount and does not record the doc replacement.
- * 2. Replace the document with `targetValue` (marked `externalSyncAnnotation` and
+ * 2. Change the document to `targetValue` (marked `externalSyncAnnotation` and
  *    excluded from undo history) and clear `pendingEmits` if the text differs.
  * 3. Mount the new `@codemirror/collab` compartment initialized at `startVersion`
  *    directly on top of `targetValue` so `sendableUpdates(view.state)` is `[]`.
@@ -219,14 +227,30 @@ export function syncAndReconfigureCollab(
     effects: collabCompartment.reconfigure([]),
   });
 
-  if (view.state.doc.toString() !== targetValue) {
+  const mountsSession = nextCollab !== undefined && nextCollab.enabled !== false;
+  const currentDoc = view.state.doc.toString();
+  if (currentDoc !== targetValue) {
     clearPendingEmits(pendingEmits);
+    // Resync: change only what differs. Replacing the whole text would move the
+    // caret to the start of the file, and whatever is typed next would land there.
+    // Compare with the normalized text, because the editor turns "\r\n" into "\n".
+    // Without a next session the editor is switching to another file: replace
+    // everything, so undo steps of the old file cannot delete text of the new one.
+    const nextDoc = view.state.toText(targetValue);
+    const change = mountsSession
+      ? computeMinimalChange(currentDoc, nextDoc.toString())
+      : { from: 0, to: view.state.doc.length, insert: targetValue };
+    const caret = view.state.selection.main.head;
     view.dispatch({
-      changes: {
-        from: 0,
-        to: view.state.doc.length,
-        insert: targetValue,
-      },
+      changes: change,
+      // A caret inside the changed part cannot be mapped: keep its line and column.
+      ...(mountsSession && caret > change.from && caret < change.to
+        ? {
+            selection: {
+              anchor: offsetAtSameLineAndColumn(view.state.doc, nextDoc, caret),
+            },
+          }
+        : {}),
       annotations: [
         externalSyncAnnotation.of(true),
         Transaction.addToHistory.of(false),
@@ -236,7 +260,7 @@ export function syncAndReconfigureCollab(
     });
   }
 
-  if (nextCollab !== undefined && nextCollab.enabled !== false) {
+  if (mountsSession) {
     view.dispatch({
       effects: collabCompartment.reconfigure(buildCollabExtension(nextCollab)),
     });
@@ -359,7 +383,7 @@ export const tabEscapeArmedField = StateField.define<boolean>({
         return effect.value;
       }
     }
-    if (tr.docChanged || tr.selection !== null) {
+    if (tr.docChanged || tr.selection !== undefined) {
       return false;
     }
     return armed;
@@ -369,6 +393,10 @@ export const tabEscapeArmedField = StateField.define<boolean>({
 export function createTabEscapeKeymap(): Extension {
   return [
     tabEscapeArmedField,
+    // The iPad app reads this mark: it claims Tab only while Tab indents.
+    EditorView.contentAttributes.compute([tabEscapeArmedField], (state): Record<string, string> =>
+      state.field(tabEscapeArmedField) ? { "data-tab-leaves-editor": "" } : {},
+    ),
     keymap.of([
       {
         key: "Escape",
