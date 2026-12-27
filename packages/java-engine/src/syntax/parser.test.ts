@@ -849,6 +849,59 @@ describe("Error recovery: one correct message instead of a chain of wrong fixes"
     expect(codesAndLines(inMethod("x =", "int b, c;"))).toEqual(["J110:4"]);
   });
 
+  it("accepts valid programs wherever their lines are broken", () => {
+    const src = `interface A {
+      static int g(boolean p, boolean q) { return 1; }
+      <U, V extends Comparable<V>> void gen(Map<U, V> m) throws E;
+      String s(int a);
+      default int f(int x, int a, int b, int c, int[] d) {
+        g(a < b, c > d[0]); g(a < b, c > x + 1); g(a < b, c > x, a); g(a < b, c > x && a > b);
+        g(a < b, c > (x)); g(a < b, c > x);
+        boolean[] arr = { a < b, c > x }; boolean[] more = new boolean[] { a < b, c > x, a > b };
+        Map<String, List<int[]>> m = new HashMap<>(), n; final int y = (int) x, z = -a;
+        Runnable r = () -> { }; Supplier<List<A>> t = ArrayList<A>::new; f = (int p, final A q) -> p; h = (p, q) -> { return p; };
+        outer: for (int i = 0, j = 1; i < b; i++, j--) { if (i > 2) continue outer; else if (i > 3) break outer; else break; }
+        for (final String e : m.keySet()) { synchronized (this) { assert a < b : "x" + e; } }
+        do { x--; } while (x > 0);
+        try (A q = o(); q) { throw new E(a < b, c > x); } catch (E | F e) { x = 1; } finally { x++; }
+        record P(int a, int b) { P { } } enum F { X, Y(1) { void f() { } }; F(int... i) { } } class C extends B<A> implements I, J { C() { super(); } }
+        switch (x) { case 1, 2: g(a < b, c > x); break; case 3: { return a; } default: x = 2; }
+        int k = switch (o) { case String w when w.length() > 1 -> 1; case null, default -> { yield g(a < b, c > x); } };
+        int l = switch (x) { default: yield g(a < b, c > x); }; l = switch (x) { case RED when b > 1 -> 1; default -> 0; };
+        x = a > b ? c : o instanceof String q ? q.length() : int.class.hashCode() + new A() { void b() { } }.x + o.new I().y;
+        A[] v = { new A(1), null }, w[] = { };
+        return a < b ? x : g(a < b, c > x);
+      }
+    }`;
+    const tokens = parse(src).tokens.map((t) => t.text);
+    for (const separator of [" ", "\n"]) {
+      const { diagnostics } = parse(tokens.join(separator));
+      expect(diagnostics.map((d) => `${d.lineCol.start.line}: ${d.headline}`)).toEqual([]);
+    }
+    for (let i = 1; i < tokens.length; i++) {
+      const broken = `${tokens.slice(0, i).join(" ")}\n${tokens.slice(i).join(" ")}`;
+      expect(parse(broken).diagnostics, broken.slice(-200)).toEqual([]);
+    }
+  });
+
+  it("reads a name behind break only as a label if the statement ends there", () => {
+    for (const statement of ["break", "continue"]) {
+      expect(applyFixes(`class A { void a() { ${statement} String b() { return ""; } }`), statement).toBe(
+        `class A { void a() { ${statement}; } String b() { return ""; } }`,
+      );
+      for (const [line, fixed] of [
+        ["if (x > 0) break x = 1;", "if (x > 0) break; x = 1;"],
+        ["switch (x) { case 1: break foo(); }", "switch (x) { case 1: break; foo(); }"],
+        ["switch (x) { case 1: break outer case 2: }", "switch (x) { case 1: break outer; case 2: }"],
+        ["while (x > 0) { break outer }", "while (x > 0) { break outer; }"],
+      ] as const) {
+        const use = (l: string) => inMethod(l.replace("break", statement));
+        expect(applyFixes(use(line)), line).toBe(use(fixed));
+      }
+      expect(applyFixes(inMethod(`${statement} outer`, "x = 1;"))).toBe(inMethod(`${statement} outer;`, "x = 1;"));
+    }
+  });
+
   it("offers `else if` for a condition behind else", () => {
     const src = inMethod("if (x > 1) { x = 2; } else (x < 1) { x = 3; } else { x = 4; }");
     const { diagnostics } = parse(src);

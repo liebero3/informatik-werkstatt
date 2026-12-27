@@ -2059,6 +2059,9 @@ class JavaParser {
     const end = this.tryScanLocalVarDecl(this.cursor);
     if (end === MEMO_FAIL || this.startsLine.subarray(this.cursor + 1, end).includes(1)) return false;
     const next = this.tokens[end]!.kind;
+    if (next === TokenKind.Assign || next === TokenKind.Semicolon) return true;
+    // `a < b, c > d` may also be two arguments, and `RED when x` a guard
+    if (this.tokens.slice(this.cursor, end).some((t) => t.kind === TokenKind.Lt || t.text === "when")) return false;
     const isParameter =
       next === TokenKind.RParen ||
       (next === TokenKind.Comma && this.tryScanLocalVarDecl(end + 1) !== MEMO_FAIL);
@@ -2101,10 +2104,12 @@ class JavaParser {
   /**
    * `void name(`, `Type name(...) {` or the constructor `Name(...) {` of the surrounding class.
    * `Type name(...);` only counts with `allowsNoBody` or in an interface if it cannot be a
-   * misspelled statement like `retrun name();` or the valid `yield name();`.
+   * misspelled statement like `retrun name();`.
    */
   private isMethodHeaderAt(index: number, allowsNoBody: boolean): boolean {
     const first = this.tokens[index]!;
+    // Per JLS §3.9, `yield` cannot be a type name
+    if (first.text === "yield") return false;
     const isVoid = first.kind === TokenKind.VoidKeyword;
     const isConstructor =
       first.kind === TokenKind.Identifier &&
@@ -2811,14 +2816,23 @@ class JavaParser {
   ): GreenNode {
     const children: GreenChild[] = [];
     children.push(this.bump()); // `break` or `continue`
-    if (
-      this.peekKind() === TokenKind.Identifier &&
-      (this.startsLine[this.cursor] === 0 || this.peekKind(1) === TokenKind.Semicolon)
-    ) {
+    if (this.peekKind() === TokenKind.Identifier && this.isLabelReference()) {
       children.push(this.bump());
     }
     this.expectTerminator(children);
     return createGreenNode(kind, children);
+  }
+
+  /** Whether the statement ends behind the name at the cursor. Otherwise the name belongs to the next one. */
+  private isLabelReference(): boolean {
+    const next = this.peekKind(1);
+    if (next === TokenKind.Semicolon) return true;
+    const endsHere =
+      next === TokenKind.RBrace ||
+      next === TokenKind.Eof ||
+      CLAUSE_KEYWORDS.has(next) ||
+      this.startsLine[this.cursor + 1] === 1;
+    return this.startsLine[this.cursor] === 0 && endsHere;
   }
 
   private parseAssertStmt(): GreenNode {
