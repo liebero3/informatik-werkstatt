@@ -185,6 +185,10 @@ function isDamagedToken(token: GreenToken): boolean {
   );
 }
 
+function isSmartQuote(token: GreenToken): boolean {
+  return token.kind === TokenKind.BadChar && /[“”„‟«»‘’‚‛‹›]/.test(token.text);
+}
+
 /** Expressions that may be used as a statement (JLS §14.8). Broken ones were already reported. */
 function isStatementExpression(expr: GreenNode): boolean {
   if ((expr.flags & GreenFlags.HasError) !== 0) return true;
@@ -239,8 +243,8 @@ class JavaParser {
   private braceBalance = 0;
   /** Token index of the latest parse error. Further errors at the same token are only consequences. */
   private lastErrorCursor = -1;
-  /** Token index of the latest missing `}`. */
-  private lastMissingBraceCursor = -1;
+  /** Token index of the latest missing `;` or bracket. Only one is reported at a time per place. */
+  private lastMissingTextCursor = -1;
   /** Token index right behind the latest `else`. */
   private elseBranchCursor = -1;
   /** Token index where the latest branch directly behind an `if` condition starts. */
@@ -274,6 +278,7 @@ class JavaParser {
     let structureUnknownFrom = lexDiagnostics.some((d) => d.code === "J101") ? count - 1 : count;
     let lineEnded = true;
     let lineDamaged = false;
+    let insideSmartQuotes = false;
     let offset = 0;
     for (let i = 0; i < count; i++) {
       const tok = tokens[i]!;
@@ -289,6 +294,12 @@ class JavaParser {
       if (lineEnded) {
         this.startsLine[i] = 1;
         lineDamaged = false;
+        insideSmartQuotes = false;
+      }
+      if (isSmartQuote(tok)) {
+        insideSmartQuotes = !insideSmartQuotes;
+      } else if (insideSmartQuotes && (tok.kind === TokenKind.LBrace || tok.kind === TokenKind.RBrace)) {
+        structureUnknownFrom = Math.min(structureUnknownFrom, i + 1);
       }
       if (isDamagedToken(tok)) {
         lineDamaged = true;
@@ -413,6 +424,13 @@ class JavaParser {
     this.pushDiag(diag);
   }
 
+  /** Report a missing `;` or bracket. */
+  private reportMissingText(diag: Diagnostic): void {
+    const count = this.diagnostics.length;
+    this.pushMissingAfterPrevious(diag);
+    if (this.diagnostics.length > count) this.lastMissingTextCursor = this.cursor;
+  }
+
   private step(): boolean {
     this.steps++;
     if (this.steps > this.maxSteps) {
@@ -453,7 +471,7 @@ class JavaParser {
       return true;
     }
     if (kind === TokenKind.Semicolon) {
-      this.pushMissingAfterPrevious(
+      this.reportMissingText(
         diagMissingSemicolon(this.uri, this.previousTokenEndOffset(), this.lineIndex),
       );
     } else if (
@@ -491,7 +509,7 @@ class JavaParser {
     const offset = this.previousTokenEndOffset();
     const isCloser =
       kind === TokenKind.RBrace || kind === TokenKind.RParen || kind === TokenKind.RBracket;
-    this.pushMissingAfterPrevious(
+    this.reportMissingText(
       diagUnmatchedDelimiter(
         this.uri,
         this.missingTextSpan(offset),
@@ -538,9 +556,9 @@ class JavaParser {
       return;
     }
     this.braceBalance--;
-    // Reported even after another error at this token, but only once for all open bodies
-    if (this.lastMissingBraceCursor === this.cursor) return;
-    this.lastMissingBraceCursor = this.cursor;
+    // Reported even after another error at this token, unless other text has to be inserted here first
+    if (this.lastMissingTextCursor === this.cursor) return;
+    this.lastMissingTextCursor = this.cursor;
     this.lastErrorCursor = this.cursor;
     if (this.isExplainedByEarlierError()) return;
     const insertion = this.isPreviousLineFinished()
@@ -562,7 +580,7 @@ class JavaParser {
   private previousLineContentEnd(): number {
     let end = this.previousTokenEndOffset();
     let pos = end;
-    for (const trivia of [...this.peek(-1).trailingTrivia, ...this.peek().leadingTrivia]) {
+    for (const trivia of this.peek(-1).trailingTrivia) {
       if (trivia.kind === TokenKind.Newline) break;
       pos += trivia.text.length;
       if (isCommentKind(trivia.kind)) end = pos;
@@ -1910,6 +1928,7 @@ class JavaParser {
     while (
       this.tokens[i]!.kind === TokenKind.FinalKeyword ||
       this.tokens[i]!.kind === TokenKind.AbstractKeyword ||
+      this.tokens[i]!.kind === TokenKind.DefaultKeyword ||
       (this.tokens[i]!.kind === TokenKind.SynchronizedKeyword &&
         this.tokens[i + 1]!.kind !== TokenKind.LParen)
     ) {
@@ -1949,7 +1968,7 @@ class JavaParser {
     const firstParam = nameIndex + 2;
     if (
       this.tokens[firstParam]!.kind !== TokenKind.RParen &&
-      this.tryScanLocalVarDecl(firstParam) === MEMO_FAIL
+      !this.isParameterAt(firstParam)
     ) {
       return false;
     }
@@ -1961,6 +1980,14 @@ class JavaParser {
       next === TokenKind.ThrowsKeyword ||
       (allowsNoBody && next === TokenKind.Semicolon)
     );
+  }
+
+  /** `[final] Type name` or `[final] Type... name`. */
+  private isParameterAt(index: number): boolean {
+    if (this.tryScanLocalVarDecl(index) !== MEMO_FAIL) return true;
+    const start = this.tokens[index]!.kind === TokenKind.FinalKeyword ? index + 1 : index;
+    const typeEnd = this.scanTypeAt(start, 1);
+    return typeEnd !== MEMO_FAIL && this.tokens[typeEnd]!.kind === TokenKind.Ellipsis;
   }
 
   /** Index of the `)` that closes the `(` at `openIndex` within the same statement. */

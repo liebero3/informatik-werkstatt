@@ -337,6 +337,31 @@ describe("@oide/java-engine/lsp — JavaLanguageService", () => {
     });
   });
 
+  describe("Expressions that are no statement", () => {
+    const inMain = (line: string) =>
+      `public class Main {\n  public static void main(String[] args) {\n    Queue<String> q = new Queue<>();\n    ${line}\n  }\n}`;
+
+    it("does not offer `print` for `println` and the other way round", () => {
+      for (const line of ['System.out.println "a");', "System.out.println;", 'System.out.print "a");']) {
+        const source = inMain(line);
+        const diags = lsp.getDiagnostics(URI, source);
+        expect(diags.map((d) => d.headline), line).toEqual(["Das ist keine Anweisung."]);
+        expect(lsp.getQuickFixes(URI, source, diags), line).toEqual([]);
+      }
+    });
+
+    it("still completes members and types in an unfinished line", () => {
+      for (const line of ["q.fr", "q.fr;", "q."]) {
+        const source = inMain(line);
+        const offset = source.indexOf(line) + line.replace(";", "").length;
+        const labels = lsp.getCompletions(URI, source, offset).map((i) => i.label);
+        expect(labels, line).toContain("front");
+      }
+      const source = inMain("q;");
+      expect(JSON.stringify(lsp.getHover(URI, source, source.indexOf("q;")))).toContain("Queue<String>");
+    });
+  });
+
   describe("Inlay Hints", () => {
     it("emits inferred type hints for `var` and parameter-name hints for multi-arg calls", () => {
       const source = `public class Main {

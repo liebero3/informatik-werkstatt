@@ -1905,7 +1905,11 @@ class SemanticAnalyzer {
 
       case SyntaxKind.ExprStmt: {
         const expr = stmt.children()[0];
-        if (expr) this.checkExpression(expr, scope);
+        if (!expr) return;
+        const count = this.diagnostics.length;
+        this.checkExpression(expr, scope);
+        // The parser has already rejected the statement around this expression. Only the types are needed.
+        if (stmt.hasError && !expr.hasError) this.diagnostics.length = count;
         return;
       }
 

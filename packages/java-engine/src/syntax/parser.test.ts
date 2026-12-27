@@ -453,6 +453,19 @@ describe("Error recovery: one correct message instead of a chain of wrong fixes"
     expect(codesAndLines(inMethod("System.out.println(„Hallo, wie geht es?“);", "x = 2;"))).toEqual(["J019:3", "J019:3"]);
   });
 
+  it("does not count braces inside typographic quotes", () => {
+    for (const text of ["„Hallo { welt“", "„Hallo } welt“", "‚{‘", "“a” + “{”"]) {
+      expect(new Set(codesAndLines(inMethod(`String s = ${text};`, "x = 2;"))), text).toEqual(new Set(["J019:3"]));
+    }
+    // A brace behind the closing quote is real, so errors further down are still found
+    expect(codesAndLines(inMethod("if (s.equals(„a“)) {", "x = 2", "}"))).toEqual(["J019:3", "J019:3", "J001:4"]);
+    expect(codesAndLines("class A {\n  void f() {\n    g(„a“); }\n  void h() {\n    x = 2\n  }\n}\n")).toEqual([
+      "J019:3",
+      "J019:3",
+      "J001:5",
+    ]);
+  });
+
   it("still reports independent errors on other lines", () => {
     expect(codesAndLines(inMethod('String s = "Hallo;', "x = 2", "x = 3;"))).toEqual(["J102:3", "J001:4"]);
   });
@@ -517,6 +530,25 @@ describe("Error recovery: one correct message instead of a chain of wrong fixes"
     expect(codesAndLines(inMethod("abstract int g();", "x = 1;"))).toEqual(["J110:3"]);
   });
 
+  it("closes a method in front of a default method or a method with varargs", () => {
+    const members = [
+      "default void b() {",
+      "default int b(int y) {",
+      "int sum(int... nums) {",
+      "A(final int... nums) {",
+      "String join(String[]... parts) {",
+    ];
+    for (const member of members) {
+      const src = `interface A {\n    default void a() {\n        int x = 3;\n\n    ${member}\n        g();\n    }\n}\n`;
+      expect(codesAndLines(src), member).toEqual(["J002:3"]);
+      expect(applyFixes(src), member).toBe(src.replace("3;\n", "3;\n    }\n"));
+    }
+    // `default` still belongs to a switch
+    const src = "class A {\n    void a(int x) {\n        switch (x) {\n            case 1: g(); break;\n            default: h();\n        }\n\n    void b() {\n    }\n}\n";
+    expect(codesAndLines(src)).toEqual(["J002:6"]);
+    expect(codesAndLines(src.replace("default:", "default ->").replace("1: g(); break;", "1 -> g();"))).toEqual(["J002:6"]);
+  });
+
   it("does not mistake calls for member declarations", () => {
     expect(codesAndLines(inMethod("x = switch (x) { default: yield g(); };"))).toEqual([]);
     for (const line of ["retrun g();", "While (x < 3) {", "A(x) {"]) {
@@ -548,6 +580,17 @@ describe("Error recovery: one correct message instead of a chain of wrong fixes"
     expect(applyFixes("class A {\n    void f() {\n    }")).toBe("class A {\n    void f() {\n    }\n}");
   });
 
+  it("asks for a missing ) or ] before the } at the same place", () => {
+    const start = "class A {\n    void f(int x, int[] a) {\n        ";
+    for (const [line, fixed] of [["g(x", "g(x);"], ["int y = a[0", "int y = a[0];"], ["while (x > g(1", undefined]] as const) {
+      const { diagnostics } = parse(start + line);
+      expect(diagnostics.map((d) => d.code), line).toEqual(["J002"]);
+      if (fixed !== undefined) expect(applyFixes(start + line), line).toBe(`${start}${fixed}\n    }\n}`);
+    }
+    const next = `${start}g(x\n\n    static void b() {\n    }\n}\n`;
+    expect(applyFixes(next)).toBe(next.replace("g(x\n", "g(x);\n    }\n"));
+  });
+
   it("explains a method inside a method when no } is missing", () => {
     const src = inMethod("static int g(int a) {", "    return a;", "}", "x = g(1);");
     const { diagnostics } = parse(src);
@@ -575,6 +618,16 @@ describe("Error recovery: one correct message instead of a chain of wrong fixes"
     expect(applyFixes(inMethod("if (x > 1) x = 2;", "else (x < 1)", "    x = 3;"))).toBe(
       inMethod("if (x > 1) x = 2;", "else if (x < 1)", "    x = 3;"),
     );
+  });
+
+  it("adds `if` and parentheses behind an else without a space", () => {
+    for (const [cond, fixed] of [
+      ["else!b { }", "else if (!b) { }"],
+      ["else(x < 1) && (x < 2) { x = 3; }", "else if ((x < 1) && (x < 2)) { x = 3; }"],
+      ["else(x < 1) { x = 3; }", "else if(x < 1) { x = 3; }"],
+    ] as const) {
+      expect(applyFixes(inMethod(`if (x > 1) { x = 2; } ${cond}`))).toBe(inMethod(`if (x > 1) { x = 2; } ${fixed}`));
+    }
   });
 
   it("rejects expressions that are no statements (JLS 14.8)", () => {

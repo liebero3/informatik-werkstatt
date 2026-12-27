@@ -313,15 +313,13 @@ export function diagElseCondition(
         kind: "quickfix",
         isPreferred: true,
         examAllowed: true,
-        edits: [
-          { uri, span: { from: elseSpan.to, to: elseSpan.to }, newText: " if" },
-          ...(isParenthesized
-            ? []
-            : [
-                { uri, span: { from: condition.from, to: condition.from }, newText: "(" },
-                { uri, span: { from: condition.to, to: condition.to }, newText: ")" },
-              ]),
-        ],
+        // One edit for the text in front: `else!b` would otherwise get two edits at the same offset
+        edits: isParenthesized
+          ? [{ uri, span: { from: elseSpan.to, to: elseSpan.to }, newText: " if" }]
+          : [
+              { uri, span: { from: elseSpan.to, to: condition.from }, newText: " if (" },
+              { uri, span: { from: condition.to, to: condition.to }, newText: ")" },
+            ],
         cursorAfterOffset: elseSpan.to + 3,
       },
     ],
