@@ -6,6 +6,7 @@ import type {
   ExprNode,
   SensorKind,
 } from "./ast.js";
+import { inferExprType } from "./expr-types.js";
 import {
   analyzePythonScope,
   assignedVariables,
@@ -201,6 +202,8 @@ function emitPythonSensor(sensor: SensorKind, mode: BlockProgramDocument["mode"]
       return "bot.is_on_item()";
     case "grid_on_goal":
       return "bot.is_on_goal()";
+    case "grid_is_marked":
+      return "bot.is_marked()";
     // Blocks reads positions to 3 decimals, so that "x = 0" holds after a full round.
     case "turtle_x":
       return "round(t.x, 3)";
@@ -508,6 +511,9 @@ export function emitBlocksToPython(doc: BlockProgramDocument): XRayEmissionResul
         case "grid_mark":
           pushLine(`${pad}bot.mark()`, block.id);
           break;
+        case "grid_unmark":
+          pushLine(`${pad}bot.unmark()`, block.id);
+          break;
       }
     }
   };
@@ -552,6 +558,8 @@ function emitJavaSensor(sensor: SensorKind): string {
       return "bot.isOnItem()";
     case "grid_on_goal":
       return "bot.isOnGoal()";
+    case "grid_is_marked":
+      return "bot.isMarked()";
     case "turtle_x":
       return "t.getX()";
     case "turtle_y":
@@ -589,38 +597,8 @@ function emitJavaExpr(expr: ExprNode, parenthesize = false): string {
 }
 
 function inferJavaType(expr: ExprNode): "double" | "String" | "boolean" {
-  switch (expr.kind) {
-    case "string":
-      return "String";
-    case "boolean":
-      return "boolean";
-    case "sensor":
-      return expr.sensor.startsWith("grid_") ? "boolean" : "double";
-    case "unary":
-      return expr.op === "not" ? "boolean" : "double";
-    case "binary":
-      if (
-        expr.op === "==" ||
-        expr.op === "!=" ||
-        expr.op === "<" ||
-        expr.op === "<=" ||
-        expr.op === ">" ||
-        expr.op === ">=" ||
-        expr.op === "and" ||
-        expr.op === "or"
-      ) {
-        return "boolean";
-      }
-      if (
-        expr.op === "+" &&
-        (inferJavaType(expr.left) === "String" || inferJavaType(expr.right) === "String")
-      ) {
-        return "String";
-      }
-      return "double";
-    default:
-      return "double";
-  }
+  const type = inferExprType(expr);
+  return type === "string" ? "String" : type === "boolean" ? "boolean" : "double";
 }
 
 /**
@@ -756,6 +734,9 @@ export function emitBlocksToJava(doc: BlockProgramDocument): XRayEmissionResult 
           break;
         case "grid_mark":
           pushLine(`${pad}bot.mark();`, block.id);
+          break;
+        case "grid_unmark":
+          pushLine(`${pad}bot.unmark();`, block.id);
           break;
       }
     }

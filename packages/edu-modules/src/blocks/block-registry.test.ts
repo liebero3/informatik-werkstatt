@@ -6,6 +6,9 @@ import {
   formatExprDe,
   getBlockTextDe,
   getFiberTextDe,
+  formatNumberDe,
+  parseNumberDe,
+  stepNumber,
 } from "./block-registry.js";
 import { getBlocksPreset } from "./examples.js";
 import { getPaletteItems } from "./palette-items.js";
@@ -92,6 +95,26 @@ describe("block registry", () => {
         right: { kind: "unary", op: "not", arg: { kind: "sensor", sensor: "grid_on_goal" } },
       }),
     ).toBe("(x ≤ −2,5) und nicht am Ziel?");
+  });
+
+  it("reads numbers the way they are typed and shown", () => {
+    for (const value of [0, 7, -5, 12.5, -0.25, 1234.5]) {
+      expect(parseNumberDe(formatNumberDe(value))).toBe(value);
+    }
+    expect(["12,5", "12.5", " 3 ", "-3", "−3", ",5", "7,", "05"].map(parseNumberDe)).toEqual([
+      12.5, 12.5, 3, -3, -3, 0.5, 7, 5,
+    ]);
+    for (const raw of ["", " ", "-", ",", "-,", "1,2,3", "1-", "--1", "laenge", "1e3", "0x10", "9".repeat(400)]) {
+      expect(parseNumberDe(raw), raw).toBeNull();
+    }
+  });
+
+  it("steps numbers without binary leftovers", () => {
+    expect(stepNumber(1.1, -1)).toBe(0.1);
+    expect(stepNumber(1.001, -1)).toBe(0.001);
+    expect(stepNumber(0.7, -1)).toBe(-0.3);
+    expect(stepNumber(-72.5, 1)).toBe(-71.5);
+    expect(stepNumber(1234567890123, 1)).toBe(1234567890124);
   });
 
   it("explains insertion points in words", () => {

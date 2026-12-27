@@ -90,6 +90,7 @@ export function getBlockBranches(block: BlockNode): readonly BlockBranchContent[
     case "grid_pick_up":
     case "grid_put_down":
     case "grid_mark":
+    case "grid_unmark":
       return [];
     default:
       return assertNever(block);
