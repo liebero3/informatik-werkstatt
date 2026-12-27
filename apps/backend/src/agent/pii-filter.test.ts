@@ -645,7 +645,7 @@ describe("pseudonymising submissions", () => {
       ["// Autor:in: Zoe", "// Autor:in: Person2"],
       ["// Autor/in: Zoe", "// Autor/in: Person2"],
       ["// Autor: Lang", "// Autor: Person2"],
-      ["/*\n Autor: zoe\n*/", "/*\n Autor: Person2\n*/"],
+      ["/*\n * Autor: zoe\n*/", "/*\n * Autor: Person2\n*/"],
       ["// @author Zoe Fremd hat das geschrieben", "// @author Person2 hat das geschrieben"],
     ] as const) {
       expect(redact("A.java", before)).toBe(after);
@@ -853,17 +853,30 @@ describe("pseudonymising submissions", () => {
       expect(
         redact(
           path,
-          `${open}\nAufgabe 1\nGruppe: Zoe Fremd, Kim\nVon: Lea Muster\nAutor: zoe\nautor: Tim Quast\n${close}\nautor: str\nname: Hund`,
+          `${open}\nAufgabe 1\nGruppe: Zoe Fremd, Kim\nVon: Lea Muster\nAutor: Ada M.\nautor: Tim Quast\n${close}\nautor: str\nname: Hund`,
         ),
       ).toBe(
-        `${open}\nAufgabe 1\nGruppe: Person2, Person3\nVon: Person4\nAutor: Person5\nautor: Person6\n${close}\nautor: str\nname: Hund`,
+        `${open}\nAufgabe 1\nGruppe: Person2, Person3\nVon: Person4\nAutor: Person5.\nautor: Person6\n${close}\nautor: str\nname: Hund`,
       );
+    }
+  });
+
+  it("recognises authors in the texts of a program", () => {
+    for (const [content, shown] of [
+      ['print("Autor: Zoe")', 'print("Autor: Person2")'],
+      ['print(\'He said "Hi"\', "Autor: Zoe Fremd, Kim")', 'print(\'He said "Hi"\', "Autor: Person2, Person3")'],
+      ["<p>Autor: Zoe</p>", "<p>Autor: Person2</p>"],
+      ["let x = 'a'; // it's by \"me\", autor: zoe", "let x = 'a'; // it's by \"me\", autor: Person2"],
+      ['x = 1 # "a" Autor: zoe', 'x = 1 # "a" Autor: Person2'],
+      ["SELECT 'It''s' -- Autor: zoe", "SELECT 'It''s' -- Autor: Person2"],
+    ] as const) {
+      expect(redact("a.py", content)).toBe(shown);
     }
   });
 
   it("finds authors in a docstring below a comment that mentions docstrings", () => {
     expect(
-      redact("a.py", '# Hinweis: """ hier\n"""\nVon: Lea Muster\nAutor: zoe\n"""\ndef f(autor: str):'),
+      redact("a.py", '# Hinweis: """ hier\n"""\nVon: Lea Muster\nAutor: Zoe Fremd\n"""\ndef f(autor: str):'),
     ).toBe('# Hinweis: """ hier\n"""\nVon: Person2\nAutor: Person3\n"""\ndef f(autor: str):');
   });
 
@@ -909,6 +922,23 @@ describe("pseudonymising submissions", () => {
         '<input accept="image/*">\n<script>\nconst buch = {\n  autor: buch.autor,\n  name: Hund,\n};\nlog("Autor: " + buch.titel);\n</script>',
       ],
       ["a.js", 'const s = "/* Autor: " + buch.titel;'],
+      ["A.java", '/* Hinweis */ System.out.println("Autor: " + titel);'],
+      ["A.java", 'int n = x--; System.out.println("Autor: " + titel);'],
+      ["a.html", '<!-- Kopf --><script>alert("Autor: " + titel);</script>'],
+      ["a.js", "const o = { /* kommentar */ autor: buch.autor, name: Hund };"],
+      ["a.js", 'this.#n++; log("Autor: " + titel);'],
+      ["a.js", 'class A {\n  #n = "Autor: " + titel;\n  #partner: Spieler;\n}'],
+      ["a.css", 'p { color: #111; content: "Autor: " attr(title); }'],
+      ["a.js", 'log("// Autor: " + titel, \'Autor: \' + Buch, "Autor:", "Titel");'],
+      // Types, values and jump labels.
+      ["a.ts", "const f = (a: Map<string, Tier>, partner: Buch, b: List<string>, autor: Buch) => 1;"],
+      ["a.js", 'const x = {\n  name: "Rote Kugel",\n  von: "Halle Nord",\n};'],
+      ["a.py", "def add(autor: AutorInfo = None, partner: Spieler = None): pass"],
+      ["a.py", "def f(autor: Optional[Buch] = None): pass"],
+      ["a.py", 'class Buch:\n    Autor: str = ""\n    Name: Titel\n    Partner: Breite-Hoehe'],
+      ["a.js", "const x = { autor: Foo(Bar), partner: Buch.Default, Autor: buch.autor };"],
+      ["a.js", "const x = {\n  Name: Tier.Standard,\n  Autor: Titel,\n};"],
+      ["A.java", "switch (s) {\n  case Autor: return zeile;\n  case Partner: Buch Neu = finde();\n}"],
       ["a.js", 'const buch = { farbe: "#fff", autor: value };\nconst t = {\n  Von: Tag.Montag };'],
       ["a.py", 'files = glob("data/*")\ndef zeige(autor: str, name: Buch):\n    x = """Autor: """ + Buch'],
     ] as const) {
