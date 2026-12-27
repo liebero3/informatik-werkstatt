@@ -120,6 +120,11 @@ test.describe("Saving recovers on its own", () => {
       await expect(statusBar(page).getByText("Gespeichert")).toBeVisible();
       await route.fulfill({ response });
     });
+    // Until the server has ended the first session, it would hand out the old text again.
+    await page.route(/\/collab\/leave$/, async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+      await route.continue();
+    });
     await startPairProgramming();
     await expect(hint).toContainText("noch nicht alles gespeichert");
     await expect(editorText(page)).toContainText("LATEMORESOLO");

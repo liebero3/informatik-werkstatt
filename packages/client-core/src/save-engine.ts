@@ -290,7 +290,8 @@ export class SaveEngine {
 
   /**
    * Registers a workspace file or gives it a new baseline. Answers to a save that is
-   * still running for the previous baseline are ignored.
+   * still running for the previous baseline are ignored; the higher clientSeq also
+   * marks late answers of the native app as outdated.
    */
   registerFile(input: RegisterFileInput): void {
     const key = makeFileKey(input.workspaceId, input.fileId);
@@ -304,7 +305,7 @@ export class SaveEngine {
       fileId: input.fileId,
       content: input.content,
       expectedVersion: input.version,
-      clientSeq: existing?.clientSeq ?? 0,
+      clientSeq: existing === undefined ? 0 : existing.clientSeq + 1,
       lastCollectedNativeSeq: existing?.lastCollectedNativeSeq ?? null,
       dirty: false,
       inFlight: false,
@@ -788,14 +789,8 @@ export class SaveEngine {
         state.retryCount = 0;
         state.lastFailureKind = null;
         state.lastCollectedNativeSeq = null;
-        try {
-          await this.dirtyJournal.delete(ack.workspaceId, ack.fileId);
-        } catch (error: unknown) {
-          this.onError?.({
-            workspaceId: ack.workspaceId,
-            fileId: ack.fileId,
-            error,
-          });
+        if (!(await this.clearJournal(state))) {
+          return;
         }
         this.onSaved?.({
           workspaceId: ack.workspaceId,
@@ -958,6 +953,20 @@ export class SaveEngine {
     this.onError?.({ workspaceId: state.workspaceId, fileId: state.fileId, ...failure });
   }
 
+  /** Returns `false` if the file was removed or got a new baseline in the meantime. */
+  private async clearJournal(state: InternalFileState): Promise<boolean> {
+    const { workspaceId, fileId } = state;
+    const isCurrent = () => this.files.get(makeFileKey(workspaceId, fileId)) === state;
+    try {
+      await this.dirtyJournal.delete(workspaceId, fileId);
+    } catch (error: unknown) {
+      if (isCurrent()) {
+        this.onError?.({ workspaceId, fileId, error });
+      }
+    }
+    return isCurrent();
+  }
+
   private buildFileUrl(workspaceId: string, fileId: string): string {
     return `${this.baseUrl}${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(workspaceId)}/files/${encodeURIComponent(fileId)}`;
   }
@@ -1079,21 +1088,8 @@ export class SaveEngine {
           if (state.clientSeq === sentSeq) {
             state.dirty = false;
             state.lastCollectedNativeSeq = null;
-            let journalFailure: { readonly error: unknown } | null = null;
-            try {
-              await this.dirtyJournal.delete(state.workspaceId, state.fileId);
-            } catch (error: unknown) {
-              journalFailure = { error };
-            }
-            if (this.files.get(key) !== state) {
+            if (!(await this.clearJournal(state))) {
               return lastResponse;
-            }
-            if (journalFailure !== null) {
-              this.onError?.({
-                workspaceId: state.workspaceId,
-                fileId: state.fileId,
-                ...journalFailure,
-              });
             }
           }
 

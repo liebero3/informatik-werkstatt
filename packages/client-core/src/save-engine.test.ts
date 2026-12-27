@@ -1118,7 +1118,63 @@ describe("SaveEngine recovery", () => {
 
     engine.markDirty("ws", "f", "v2");
     await engine.flushFile("ws", "f");
-    expect(requests.at(-1)).toMatchObject({ content: "v2", expectedVersion: 5, clientSeq: 2 });
+    expect(requests.at(-1)).toMatchObject({ content: "v2", expectedVersion: 5 });
+    expect(requests.at(-1)?.clientSeq).toBeGreaterThan(requests[0]!.clientSeq);
+    engine.dispose();
+  });
+
+  it("ignores late answers of the native app after the file got a new baseline", async () => {
+    for (const outcome of ["saved", "conflict", "stale_client_seq"] as const) {
+      for (const hasSeq of [true, false]) {
+        const report = vi.fn();
+        const { engine } = setupEngine(async (request) => savedResponse(request), {
+          onSaved: report,
+          onConflict: report,
+          onStaleSeq: report,
+        });
+        engine.markDirty("ws", "f", "v1");
+        const [snapshot] = engine.collectDirtySnapshots();
+        engine.registerFile({ workspaceId: "ws", fileId: "f", content: "server", version: 5 });
+        await engine.applyNativeSaveAck({
+          workspaceId: "ws",
+          fileId: "f",
+          outcome,
+          version: 2,
+          savedAt: "2026-12-27T00:00:00.000Z",
+          ...(hasSeq ? { clientSeq: snapshot!.clientSeq } : {}),
+        });
+        expect(report).not.toHaveBeenCalled();
+        expect(engine.getFileState("ws", "f")).toMatchObject({
+          expectedVersion: 5,
+          lastFailureKind: null,
+        });
+        engine.dispose();
+      }
+    }
+  });
+
+  it("reports no native save for an old baseline when clearing the journal takes longer", async () => {
+    const onSaved = vi.fn();
+    const cleared = Promise.withResolvers<void>();
+    const journal = new MemoryOnlyDirtyJournal();
+    const { engine } = setupEngine(async (request) => savedResponse(request), {
+      dirtyJournal: journal,
+      onSaved,
+    });
+    vi.spyOn(journal, "delete").mockReturnValueOnce(cleared.promise);
+    engine.markDirty("ws", "f", "v1");
+    engine.collectDirtySnapshots();
+    const ack = engine.applyNativeSaveAck({
+      workspaceId: "ws",
+      fileId: "f",
+      outcome: "saved",
+      version: 2,
+      savedAt: "2026-12-27T00:00:00.000Z",
+    });
+    engine.registerFile({ workspaceId: "ws", fileId: "f", content: "server", version: 5 });
+    cleared.resolve();
+    await ack;
+    expect(onSaved).not.toHaveBeenCalled();
     engine.dispose();
   });
 

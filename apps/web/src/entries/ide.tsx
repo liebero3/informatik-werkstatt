@@ -2843,7 +2843,12 @@ function IdeApp() {
         const failedClient = collabClientRef.current;
         collabClientRef.current = null;
         if (failedClient !== null) {
-          void failedClient.destroy().catch(() => {});
+          // A new attempt has to wait: until the server has ended this session, it answers with the
+          // old text, and leaving late would end the new session.
+          await failedClient.destroy().catch(() => {});
+          if (collabLifecycleGenRef.current !== gen) {
+            return;
+          }
         }
         const message =
           err instanceof Error && err.message.length > 0
