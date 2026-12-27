@@ -915,6 +915,65 @@ describe("pseudonymising submissions", () => {
     );
   });
 
+  it("never leaves the string around an author", () => {
+    for (const [path, content] of [
+      ["a.js", `const h = "// Autor: 'Zoe'"; const greeting = "Hallo";`],
+      ["a.js", `const s = "// Autor: 'Zoe'", msg = "Hallo";`],
+      ["a.js", `if ("// Autor: 'Zoe'" == Expected) {}`],
+      ["A.java", `assertEquals("// Autor: 'Zoe'", expected);`],
+      ["A.java", `assertEquals("@author 'Zoe'", "Hallo");`],
+      ["a.js", `log("// Autor: 'Zoe' " + "Hallo", '// Autor: "Zoe"' + titel);`],
+      ["a.py", `x = """Autor: 'Zoe'"""; y = 2`],
+      ["a.sql", `SELECT '/* Autor: "Zoe"', titel FROM buecher;`],
+    ] as const) {
+      const shown = content.replaceAll("Zoe", "Person2");
+      expect(redact(path, content)).toBe(shown);
+      expect(redact("project.web.json", JSON.stringify([{ path, content }]))).toBe(
+        JSON.stringify([{ path, content: shown }]),
+      );
+    }
+    expect(redact("A.java", "// Autor: 'Zoe Fremd' und \"Kim\", 'Lia'")).toBe(
+      "// Autor: 'Person2' und \"Person3\", 'Person4'",
+    );
+  });
+
+  it("keeps the comment mark in front of an address", () => {
+    const people = [
+      person(1, "Anna", "A", { email: "anna@preview.local" }),
+      person(2, "Anna", "B", { email: "anna.b@preview.local" }),
+    ];
+    for (const [content, shown] of [
+      ["--anna.b@preview.local\nSELECT 1;", "--person2@example.invalid\nSELECT 1;"],
+      ["<!--anna@preview.local-->", "<!--person1@example.invalid-->"],
+      ["...zoe-marie@web.example", "...person2@example.invalid"],
+    ] as const) {
+      expect(redactAll([{ path: "a.html", content }], 1, people)[0]!.content).toBe(shown);
+    }
+  });
+
+  it("knows people by a display name that contains an ordinary word", () => {
+    const named = (id: number, display_name: string, first = "") =>
+      person(id, first, "", { username: `lti-${id}`, display_name });
+    const people = [
+      named(1, "Tim Schüler"),
+      named(2, "Anna Maria Gast"),
+      named(3, "Lukas Herr", "Lukas"),
+      named(4, "Dev Patel"),
+      named(5, "Frau Klein"),
+      named(6, "Zoe Quast (Lernende)"),
+      named(7, "Demo Student"),
+      named(8, "Dev Gast"),
+    ];
+    const names = ["Tim Schüler", "Anna Maria Gast", "Lukas Herr", "Dev Patel", "Tim_Schueler", "devpatel", "Zoe Quast", "Dev Gast"];
+    for (const name of names) {
+      expect(redactAll([{ path: "a.txt", content: name }], 1, people)[0]!.content).toMatch(
+        /^(?:(?:person|nachname)\d[ _]?)+$/i,
+      );
+    }
+    const words = "Ein Schüler, ein Gast, der Herr und die Lernende; dev, klein, Demo; Student, demo, Frau";
+    expect(redactAll([{ path: "a.txt", content: words }], 1, people)[0]!.content).toBe(words);
+  });
+
   it("finds surnames with an apostrophe", () => {
     const people = [person(1, "Dev", "O'Neil"), person(2, "Lia", "D’Angelo")];
     expect(
@@ -927,8 +986,11 @@ describe("pseudonymising submissions", () => {
   });
 
   it("takes the letter of an escape sequence for a name only in a path", () => {
-    const people = [person(1, "Tim", "Albers"), person(2, "Nina", "Kern")];
+    const people = [person(1, "Tim", "Albers"), person(2, "Nina", "Kern", { username: "nina.kern" })];
     for (const [content, shown] of [
+      ['"Hallo\\nina.kern"', '"Hallo\\nina.kern"'],
+      ['"Hallo\\nnina.kern"', '"Hallo\\nperson2"'],
+      ['r"C:\\nina.kern\\a.py"', 'r"C:\\person2\\a.py"'],
       ['"Wert:\\tim Bereich"', '"Wert:\\tim Bereich"'],
       ['"Zeile 1\\nWert:\\tim Bereich \\ttim"', '"Zeile 1\\nWert:\\tim Bereich \\tperson1"'],
       ['r"C:\\Meine Dateien\\tim\\nina.txt"', 'r"C:\\Meine Dateien\\person1\\person2.txt"'],

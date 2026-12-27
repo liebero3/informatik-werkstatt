@@ -102,8 +102,9 @@ const CAMEL_RE =
 const RUN_RE = /[\p{L}\p{M}\p{N}_$]+/gu;
 /** What may stand between the words of one name: `Anna A.`, `anna.a`, `Anna_A`, `A., Anna`, `O'Neil`. */
 const NAME_GAP_RE = /^(?:[ \t\u00a0.,_-]{0,3}|['’])$/;
+/** Begins with a letter or digit: `--` and `<!--` in front of an address are comment marks. */
 const EMAIL_RE =
-  /[\p{L}\p{M}\p{N}._%+-]{1,64}@(?:[\p{L}\p{M}\p{N}-]{1,63}\.)+[\p{L}\p{M}]{2,63}(?![\p{L}\p{M}\p{N}])/gu;
+  /[\p{L}\p{N}_][\p{L}\p{M}\p{N}._%+-]{0,63}@(?:[\p{L}\p{M}\p{N}-]{1,63}\.)+[\p{L}\p{M}]{2,63}(?![\p{L}\p{M}\p{N}])/gu;
 /** `X@W.sum()` in Python: a matrix product and an attribute of the result. */
 const MATRIX_ATTRIBUTE_RE =
   /\.(?:all|any|argmax|argmin|astype|clip|conj|copy|cumsum|data|diagonal|dot|dtype|flat|flatten|forward|imag|index|inv|max|mean|min|ndim|ravel|real|reshape|round|shape|size|sort|squeeze|std|sum|tolist|trace|transpose|values|var)$/;
@@ -120,6 +121,14 @@ const FILE_PATH_RE = new RegExp(
 const HOME_FOLDER_RE = /(?<![\p{L}\p{N}])(?:users|benutzer|home)(?:\/|\\{1,2})([\p{L}\p{M}\p{N}._-]{1,80})/giu;
 /** Up to a folder in `C:\Users\`, `..\` or, with doubled backslashes, any string. */
 const WINDOWS_PATH_RE = /(?:(?<![\p{L}\p{N}])(?:\p{L}:|\.{1,2}|~)\\[^\n"'`<>|]*|\\\\)$/u;
+/** Whether the n belongs to "\n". In `C:\nina` it does not. */
+function isEscapeLetter(text: string, position: number): boolean {
+  return (
+    text.charAt(position - 1) === "\\" &&
+    /[abfnrtv]/.test(text.charAt(position)) &&
+    !WINDOWS_PATH_RE.test(text.slice(Math.max(0, position - 200), position))
+  );
+}
 /** In the form `readable` gives JSON. */
 const WEB_PROJECT_PATH_RE = /\n(?:path|entryHtml)\n\s{0,9}:\s{0,9}\n([^\n]{1,200})\n/g;
 
@@ -218,7 +227,7 @@ export class NameIndex {
           start: match.index,
           end: match.index + match[0].length,
           person: this.accounts.get(match[0].toLowerCase()) ?? 0,
-        })).filter(({ person }) => person !== 0);
+        })).filter(({ start, person }) => person !== 0 && !isEscapeLetter(text, start));
   }
 
   /** `length` is shorter than the word in "Annas Lösung". */
@@ -239,21 +248,40 @@ export class NameIndex {
   }
 
   private addPerson(person: PersonIdentity): void {
-    const display = lettersIn(person.display_name).filter((word) => !isGeneric(word));
+    const words = lettersIn(person.display_name.replace(/\([^()]*\)/g, " ")).filter((word) => !isAnd(word));
+    const hasTitle = words.length > 0 && TITLES.has(fold(words[0]!));
+    while (words.length > 0 && TITLES.has(fold(words[0]!))) {
+      words.shift();
+    }
+    // Ordinary words may be names, too: "Tim Schüler", "Dev Patel". They are never replaced alone.
+    const ordinary = words.filter(isGeneric);
+    let display = words.filter((word) => !isGeneric(word));
+    if (display.length === 0) {
+      display = ordinary.splice(0);
+    } else if (display.length === 1 && words[0] === display[0] && ordinary.length > 0) {
+      display = [display[0]!, ordinary.pop()!];
+    }
     let given = lettersIn(person.first_name);
     let family = lettersIn(person.last_name);
     const known = new Set([...given, ...family].map(fold));
     const others = display.filter((word) => !known.has(fold(word)));
     if (given.length === 0 && family.length === 0) {
       // Some logins only send a display name, others only one half of the name.
-      given = display.length > 1 ? display.slice(0, -1) : display;
-      family = display.length > 1 ? display.slice(-1) : [];
+      // "Frau Klein" only has a surname.
+      const hasFamily = display.length > 1 || hasTitle;
+      given = hasFamily ? display.slice(0, -1) : display;
+      family = hasFamily ? display.slice(-1) : [];
     } else if (given.length === 0) {
       given = others;
     } else if (family.length === 0) {
       family = others;
     } else {
       others.forEach((word) => this.addName(person.id, word, "extra"));
+    }
+
+    ordinary.forEach((word) => this.addName(person.id, word, "extra"));
+    if (ordinary.length > 0) {
+      this.addName(person.id, words.join(""), "given");
     }
 
     // "Anna-Lena" is also written "Annalena", and "García López" "GarciaLopez".
@@ -332,7 +360,11 @@ export class NameIndex {
   }
 }
 
-function lettersIn(text: string): readonly string[] {
+function isAnd(word: string): boolean {
+  return /^(?:und|and)$/i.test(word);
+}
+
+function lettersIn(text: string): string[] {
   return text.match(LETTERS_RE) ?? [];
 }
 
@@ -373,7 +405,7 @@ function wordsOf(text: string, index: NameIndex): readonly Word[] {
         text.charAt(start - 1) === "\\" &&
         /^[abfnrtv]/.test(raw) &&
         (/^.\p{Lu}/u.test(raw) ||
-          !WINDOWS_PATH_RE.test(text.slice(Math.max(0, start - 200), start)) ||
+          isEscapeLetter(text, start) ||
           ![raw, raw.match(CAMEL_RE)![0]].some((part) => index.lookup(part) !== undefined))
       ) {
         start += 1;
@@ -507,10 +539,14 @@ interface LabelPlace {
   readonly allowLowerCase: boolean;
   readonly minWords: number;
 }
+/** `"Zoe", "Kim"` and `"Zoe" und "Kim"`, but not `'", "` where the string around the label ends. */
+const NEXT_QUOTED_RE = /^["'“”‘’»][ \t]{0,3}[,;&+/][ \t]{0,3}["'„“‚‘«]$/;
+const QUOTED_BEFORE_AND_RE = /^["'“”‘’»][ \t]{1,3}$/;
+const QUOTED_AFTER_AND_RE = /^[ \t]{1,3}["'„“‚‘«]$/;
 /** Nothing breaks here, so many ways to write a list of names are accepted. */
 const IN_COMMENT: LabelPlace = {
   first: /^[ \t.,;:=&+/()@_[\]-]{0,6}["'„“‚‘«]?$/,
-  next: /^[ \t.,;:=&+/()@_[\]"'„“”‚‘’«»-]{0,6}$/,
+  next: /^[ \t.,;:=&+/()@_[\]-]{0,6}$/,
   behind: /^/,
   allowLowerCase: true,
   minWords: 1,
@@ -992,6 +1028,7 @@ function namesAfter(text: string, label: AuthorLabel): readonly LabelledName[] {
   let minWords = label.isLoose ? 2 : place.minWords;
   /** Quotation marks only separate names if there is one in front of the first. */
   let isQuoted = false;
+  let wasAnd = false;
   let name: { start: number; end: number; words: string[]; count: number } | undefined;
   let previousEnd = 0;
   /** At the start of a name; only there and in a lower-case name lower case is accepted. */
@@ -1011,13 +1048,20 @@ function namesAfter(text: string, label: AuthorLabel): readonly LabelledName[] {
     const raw = match[0];
     const folded = fold(raw);
     const gap = rest.slice(previousEnd, match.index);
-    const hasQuote = /["'„“”‚‘’«»]/.test(gap);
-    if (previousEnd === 0) {
-      isQuoted = hasQuote;
-    }
-    if (!(previousEnd === 0 ? place.first : place.next).test(gap) || (hasQuote && !isQuoted)) {
+    const isAndWord = isAnd(raw);
+    const isNext =
+      previousEnd === 0
+        ? place.first.test(gap)
+        : place.next.test(gap) ||
+          (isQuoted &&
+            (NEXT_QUOTED_RE.test(gap) ||
+              (isAndWord && QUOTED_BEFORE_AND_RE.test(gap)) ||
+              (wasAnd && QUOTED_AFTER_AND_RE.test(gap))));
+    if (!isNext) {
       break;
     }
+    isQuoted ||= previousEnd === 0 && /["'„“‚‘«]$/.test(gap);
+    wasAnd = isAndWord;
     previousEnd = match.index + raw.length;
     if (/[,;&+/]/.test(gap)) {
       finishName();
@@ -1027,7 +1071,7 @@ function namesAfter(text: string, label: AuthorLabel): readonly LabelledName[] {
       finishName();
       minWords = place === IN_CODE ? minWords : 1;
       isStart = false;
-    } else if (folded === "und" || folded === "and" || folded === "mit") {
+    } else if (isAndWord || folded === "mit") {
       finishName();
       isStart = folded !== "mit";
     } else if (!(isStart && TITLES.has(folded)) && (!NAME_PARTICLES.has(folded) || isCapitalized(raw))) {
