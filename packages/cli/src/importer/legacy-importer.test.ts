@@ -1193,6 +1193,164 @@ describe("Deterministic 1-Shot Legacy DB Importer", () => {
       expect(schoolsOf("assignments")).toEqual(["Sued"]);
     });
 
+    it("follows the teacher before a class member when a school is missing", () => {
+      const fx = setup(
+        `CREATE TABLE schools (id INTEGER PRIMARY KEY, slug TEXT, name TEXT);
+         CREATE TABLE users (id INTEGER PRIMARY KEY, school_id INTEGER, username TEXT, klasse_id INTEGER);
+         CREATE TABLE classes (id INTEGER PRIMARY KEY, school_id INTEGER, name TEXT, lehrkraft_id INTEGER);`,
+        {
+          schools: [
+            { id: 1, slug: "nord", name: "Nord" },
+            { id: 2, slug: "sued", name: "Sued" },
+          ],
+          users: [
+            { id: 1, school_id: null, username: "lehrer", klasse_id: null },
+            { id: 2, school_id: 1, username: "schueler", klasse_id: 1 },
+          ],
+          classes: [
+            { id: 1, school_id: null, name: "Q1", lehrkraft_id: 1 },
+            { id: 2, school_id: 2, name: "Q2", lehrkraft_id: 1 },
+          ],
+        },
+      );
+      expect(fx.run().errorMessage).toBeUndefined();
+      const schoolIds = (table: string): Row[] =>
+        fx.query(
+          `SELECT s.name AS school FROM ${table} t JOIN schools s ON s.id = t.school_id ORDER BY t.id`,
+        );
+      expect(schoolIds("courses")).toEqual([{ school: "Sued" }, { school: "Sued" }]);
+      expect(schoolIds("users")).toEqual([{ school: "Sued" }, { school: "Nord" }]);
+    });
+
+    it("puts later members into the school their course already has in the target", () => {
+      const fx = setup(
+        `CREATE TABLE schools (id INTEGER PRIMARY KEY, slug TEXT, name TEXT);
+         CREATE TABLE users (id INTEGER PRIMARY KEY, school_id INTEGER, username TEXT, klasse_id INTEGER);
+         CREATE TABLE classes (id INTEGER PRIMARY KEY, name TEXT, lehrkraft_id INTEGER);`,
+        {
+          schools: [
+            { id: 1, slug: "nord", name: "Nord" },
+            { id: 2, slug: "sued", name: "Sued" },
+          ],
+          users: [{ id: 1, school_id: null, username: "lehrer", klasse_id: null }],
+          classes: [{ id: 1, name: "Q1", lehrkraft_id: 1 }],
+        },
+      );
+      expect(fx.run().errorMessage).toBeUndefined();
+      fx.insert("users", { id: 2, school_id: 2, username: "gast", klasse_id: 1 });
+      fx.insert("users", { id: 3, school_id: null, username: "neu", klasse_id: 1 });
+      expect(fx.run().errorMessage).toBeUndefined();
+      expect(
+        fx.query(
+          "SELECT u.username, s.name AS school FROM users u JOIN schools s ON s.id = u.school_id ORDER BY u.id",
+        ),
+      ).toEqual([
+        { username: "lehrer", school: "Nord" },
+        { username: "gast", school: "Sued" },
+        { username: "neu", school: "Nord" },
+      ]);
+    });
+
+    it.each([
+      ["pruefungen", "pruefung_attempts", "pruefung_id"],
+      ["exams", "exam_attempts", "exam_id"],
+    ])("keeps workspaces of %s under exam protection", (exams, attempts, examId) => {
+      const fx = setup(
+        `${SCHEMA}
+         CREATE TABLE ${exams} (id INTEGER PRIMARY KEY, course_id INTEGER, title TEXT, state TEXT, exam_mode TEXT);
+         CREATE TABLE ${attempts} (id INTEGER PRIMARY KEY, ${examId} INTEGER, user_id INTEGER,
+                                   workspace_id INTEGER, state TEXT);`,
+        {
+          ...LEON,
+          classes: [{ id: 1, name: "Q1" }],
+          workspaces: [
+            { id: 1, owner_id: 1, name: "Klausur", kind: "java" },
+            { id: 2, owner_id: 1, name: "Uebung", kind: "java" },
+          ],
+          [exams]: [{ id: 1, course_id: 1, title: "Klausur", state: "closed", exam_mode: "klausur" }],
+          // Both attempts share one workspace: the one that counts has to win.
+          [attempts]: [
+            { id: 1, [examId]: 1, user_id: 1, workspace_id: 1, state: "frozen" },
+            { id: 2, [examId]: 1, user_id: 1, workspace_id: 1, state: "archived" },
+          ],
+        },
+      );
+      expect(fx.run().errorMessage).toBeUndefined();
+      expect(
+        fx.query(
+          `SELECT w.name, a.state FROM workspaces w
+             LEFT JOIN exam_attempts a ON a.id = w.exam_attempt_id ORDER BY w.id`,
+        ),
+      ).toEqual([
+        { name: "Klausur", state: "frozen" },
+        { name: "Uebung", state: null },
+      ]);
+      expect(() => fx.editTarget("DELETE FROM workspaces WHERE id = 1")).toThrow(
+        "KLAUSUR_WORKSPACE_DELETE_BLOCKED",
+      );
+
+      // The exam of a project that an earlier run imported can also come later.
+      fx.insert(exams, { id: 2, course_id: 1, title: "Test", state: "closed" });
+      fx.insert(attempts, { id: 3, [examId]: 2, user_id: 1, workspace_id: 2, state: "frozen" });
+      expect(fx.run().errorMessage).toBeUndefined();
+      expect(fx.query("SELECT exam_attempt_id AS id FROM workspaces ORDER BY id")).toEqual([
+        { id: 1 },
+        { id: 3 },
+      ]);
+    });
+
+    it("leaves the workspace of a waiting attempt alone, the server creates one at the start", () => {
+      const fx = setup(
+        `${SCHEMA}
+         CREATE TABLE exams (id INTEGER PRIMARY KEY, course_id INTEGER, title TEXT, state TEXT);
+         CREATE TABLE exam_attempts (id INTEGER PRIMARY KEY, exam_id INTEGER, user_id INTEGER,
+                                     workspace_id INTEGER, state TEXT);`,
+        {
+          ...LEON,
+          classes: [{ id: 1, name: "Q1" }],
+          exams: [{ id: 1, course_id: 1, title: "Klausur", state: "preparing" }],
+          exam_attempts: [{ id: 1, exam_id: 1, user_id: 1, workspace_id: 1, state: "waiting" }],
+        },
+      );
+      expect(fx.run().errorMessage).toBeUndefined();
+      expect(fx.query("SELECT exam_attempt_id AS id FROM workspaces")).toEqual([{ id: null }]);
+    });
+
+    it("never widens the access of an agent key", () => {
+      const fx = setup(
+        `${SCHEMA}
+         CREATE TABLE agent_keys (id INTEGER PRIMARY KEY, owner_user_id INTEGER,
+                                  allowed_courses_json TEXT, restrict_classes, restrict_tasks);`,
+        {
+          ...LEON,
+          classes: [{ id: 1, name: "Q1" }],
+          agent_keys: [
+            { id: 1, owner_user_id: 1, restrict_classes: "1", restrict_tasks: "[broken" },
+            { id: 2, owner_user_id: 1, restrict_classes: "{}", restrict_tasks: 7 },
+            { id: 3, owner_user_id: 1, allowed_courses_json: "", restrict_classes: "[1]" },
+            { id: 4, owner_user_id: 1, restrict_classes: "", restrict_tasks: null },
+          ],
+        },
+      );
+      fx.editSource("UPDATE agent_keys SET restrict_tasks = x'5b315d' WHERE id = 3");
+      const report = fx.run();
+      expect(report.errorMessage).toBeUndefined();
+      expect(
+        fx.query(
+          "SELECT allowed_courses_json AS c, allowed_namespaces_json AS n FROM agent_keys ORDER BY id",
+        ),
+      ).toEqual([
+        { c: "[]", n: "[]" },
+        { c: "[]", n: "[]" },
+        { c: '["1"]', n: "[]" },
+        { c: null, n: null },
+      ]);
+      expect(describeImportWarnings(report)).toEqual([
+        "agent_keys.allowed_courses: unreadable restriction, the key gets no access (2 row(s): #1, #2)",
+        "agent_keys.allowed_namespaces: unreadable restriction, the key gets no access (3 row(s): #1, #2, #3)",
+      ]);
+    });
+
     it("does not take a blank commit-pseudonym as proof of the same source", () => {
       const secrets = { server_secrets: [{ name: "commit-pseudonym", value_enc: " " }] };
       const fx = setup(SCHEMA, { ...LEON, ...secrets });

@@ -90,8 +90,12 @@ export interface SkippedLegacyRow {
 export interface AdjustedLegacyRow {
   readonly table: string;
   readonly legacyId: string;
-  readonly change: "renamed" | "attempt_archived" | "reference_dropped";
-  /** "old -> new" for renamed rows, the column name for dropped references. */
+  readonly change:
+    | "renamed"
+    | "attempt_archived"
+    | "reference_dropped"
+    | "restriction_unreadable";
+  /** "old -> new" for renamed rows, the column name for references and restrictions. */
   readonly detail: string;
 }
 
@@ -809,77 +813,80 @@ const COURSE_ROLES_ASCENDING = [
 type CourseRole = (typeof COURSE_ROLES_ASCENDING)[number];
 
 /** Aborts the import with a dedicated error code; the transaction is rolled back. */
-interface LegacySchoolLookup {
-  readonly users: ReadonlyMap<string, number>;
-  readonly courses: ReadonlyMap<string, number>;
-}
+type SchoolTable = "users" | "courses";
 
 /**
- * Schools of legacy accounts and courses. A row without a school of its own takes the
- * one of the people in its course (or of the courses of the account), teachers first.
+ * Schools of legacy accounts and courses. A row without a known school takes the one
+ * of the people in its course (or of the courses of the account). Links are followed
+ * outwards from the known schools, always the highest course role first.
  */
 function resolveLegacySchools(
   srcUsers: readonly SqlRow[],
   srcCourses: readonly SqlRow[],
   srcMemberships: readonly SqlRow[],
-  ownSchoolIdOf: (row: SqlRow) => number | undefined,
-): LegacySchoolLookup {
-  const ownSchools = (rows: readonly SqlRow[]): Map<string, number> => {
-    const known = new Map<string, number>();
-    for (const row of rows) {
-      const schoolId = ownSchoolIdOf(row);
-      if (schoolId !== undefined) {
-        known.set(asString(row["id"]), schoolId);
+  knownSchoolIdOf: (table: SchoolTable, row: SqlRow) => number | undefined,
+): ReadonlyMap<string, number> {
+  const linksOf = new Map<string, Array<{ readonly to: string; readonly rank: number }>>();
+  const link = (courseId: unknown, userId: unknown, role: unknown): void => {
+    const course = asNullableString(courseId);
+    const user = asNullableString(userId);
+    if (course === null || user === null) {
+      return;
+    }
+    const rank = Math.max(0, COURSE_ROLES_ASCENDING.findIndex((r) => r === role));
+    for (const [from, to] of [
+      [`courses:${course}`, `users:${user}`],
+      [`users:${user}`, `courses:${course}`],
+    ] as const) {
+      const links = linksOf.get(from);
+      if (links === undefined) {
+        linksOf.set(from, [{ to, rank }]);
+      } else {
+        links.push({ to, rank });
       }
     }
-    return known;
   };
-  const users = ownSchools(srcUsers);
-  const courses = ownSchools(srcCourses);
+  for (const c of srcCourses) {
+    link(c["id"], c["lehrkraft_id"], "teacher");
+    link(c["id"], c["zweitlehrkraft_id"], "co_teacher");
+  }
+  for (const m of srcMemberships) {
+    link(m["course_id"], m["user_id"], m["role"]);
+  }
+  for (const u of srcUsers) {
+    link(u["klasse_id"], u["id"], "student");
+  }
 
-  const rankOf = (role: unknown): number =>
-    COURSE_ROLES_ASCENDING.findIndex((r) => r === role);
-  const links = [
-    ...srcCourses.flatMap((c) => [
-      { course: c["id"], user: c["lehrkraft_id"], rank: rankOf("teacher") },
-      { course: c["id"], user: c["zweitlehrkraft_id"], rank: rankOf("co_teacher") },
-    ]),
-    ...srcMemberships.map((m) => ({
-      course: m["course_id"],
-      user: m["user_id"],
-      rank: rankOf(m["role"]),
-    })),
-    ...srcUsers.map((u) => ({
-      course: u["klasse_id"],
-      user: u["id"],
-      rank: rankOf("student"),
-    })),
-  ]
-    .map(({ course, user, rank }) => ({
-      course: asNullableString(course),
-      user: asNullableString(user),
-      rank,
-    }))
-    .sort((a, b) => b.rank - a.rank);
-
-  for (let changed = true; changed; ) {
-    changed = false;
-    for (const { course, user } of links) {
-      if (course === null || user === null) {
-        continue;
-      }
-      const ofCourse = courses.get(course);
-      const ofUser = users.get(user);
-      if (ofCourse === undefined && ofUser !== undefined) {
-        courses.set(course, ofUser);
-        changed = true;
-      } else if (ofUser === undefined && ofCourse !== undefined) {
-        users.set(user, ofCourse);
-        changed = true;
+  const schoolIds = new Map<string, number>();
+  const openByRank = COURSE_ROLES_ASCENDING.map(
+    (): Array<{ readonly to: string; readonly schoolId: number }> => [],
+  );
+  const settle = (key: string, schoolId: number): void => {
+    schoolIds.set(key, schoolId);
+    for (const { to, rank } of linksOf.get(key) ?? []) {
+      openByRank[rank]!.push({ to, schoolId });
+    }
+  };
+  for (const [table, rows] of [
+    ["courses", srcCourses],
+    ["users", srcUsers],
+  ] as const) {
+    for (const row of rows) {
+      const schoolId = knownSchoolIdOf(table, row);
+      if (schoolId !== undefined) {
+        settle(`${table}:${asString(row["id"])}`, schoolId);
       }
     }
   }
-  return { users, courses };
+  for (;;) {
+    const next = openByRank.findLast((open) => open.length > 0)?.pop();
+    if (next === undefined) {
+      return schoolIds;
+    }
+    if (!schoolIds.has(next.to)) {
+      settle(next.to, next.schoolId);
+    }
+  }
 }
 
 class ImportAbortError extends Error {
@@ -1346,24 +1353,27 @@ function findFreeFilePath(
   }
 }
 
+/** `null` means "no restriction" to the server, so an unreadable value becomes an empty list. */
 function remapAgentKeyRestrictions(
   rawJson: unknown,
   courseMapper: (legacyCourseId: string) => number | undefined,
   assignmentMapper: (legacyAssignmentId: string) => number | undefined,
   kind: "courses" | "tasks",
   onDropped: () => void,
+  onUnreadable: () => void,
 ): string | null {
   if (rawJson === null || rawJson === undefined) {
     return null;
   }
-  const str = asString(rawJson).trim();
-  if (str.length === 0) {
+  if (typeof rawJson === "string" && rawJson.trim().length === 0) {
     return null;
   }
+  const str = asString(rawJson);
   try {
     const parsed = JSON.parse(str) as unknown;
     if (!Array.isArray(parsed)) {
-      return null;
+      onUnreadable();
+      return "[]";
     }
     const remapped: string[] = [];
     for (const item of parsed) {
@@ -1400,7 +1410,8 @@ function remapAgentKeyRestrictions(
     }
     return JSON.stringify(remapped);
   } catch {
-    return null;
+    onUnreadable();
+    return "[]";
   }
 }
 
@@ -1452,6 +1463,11 @@ export function describeImportWarnings(report: ImportLegacyDbReport): string[] {
   for (const row of report.transfer?.adjustedRows ?? []) {
     if (row.change === "reference_dropped") {
       group(`${row.table}.${row.detail}: reference to a missing row dropped`, row.legacyId);
+    } else if (row.change === "restriction_unreadable") {
+      group(
+        `${row.table}.${row.detail}: unreadable restriction, the key gets no access`,
+        row.legacyId,
+      );
     } else if (row.change === "attempt_archived") {
       group(
         `${row.table}: stored as archived, the same person has another attempt in this exam`,
@@ -2381,22 +2397,28 @@ export function importLegacyDatabase(
         throw new Error("The default school no longer exists in the target database");
       }
       const defaultSchoolId = defaultSchool.id;
-      const legacySchools = resolveLegacySchools(
-        srcUsers,
-        srcCourses,
-        srcMemberships,
-        (row) => mapper.get("schools", asString(row["school_id"])),
-      );
-      const schoolIdOf = (table: keyof LegacySchoolLookup, row: SqlRow): number =>
-        legacySchools[table].get(asString(row["id"])) ?? defaultSchoolId;
       // Whatever hangs on a course or an account belongs to the same school: the
       // server denies access across schools.
       const selectSchoolId = {
         courses: targetDb.prepare("SELECT school_id FROM courses WHERE id = ?"),
         users: targetDb.prepare("SELECT school_id FROM users WHERE id = ?"),
       };
-      const schoolIdOfTarget = (table: "courses" | "users", id: number): number =>
+      const schoolIdOfTarget = (table: SchoolTable, id: number): number =>
         (selectSchoolId[table].get(id) as { school_id: number }).school_id;
+      const legacySchoolIds = resolveLegacySchools(
+        srcUsers,
+        srcCourses,
+        srcMemberships,
+        (table, row) => {
+          // Rows of an earlier run stay where the target has them.
+          const targetId = mapper.get(table, asString(row["id"]));
+          return targetId !== undefined
+            ? schoolIdOfTarget(table, targetId)
+            : mapper.get("schools", asString(row["school_id"]));
+        },
+      );
+      const schoolIdOf = (table: SchoolTable, row: SqlRow): number =>
+        legacySchoolIds.get(`${table}:${asString(row["id"])}`) ?? defaultSchoolId;
       const hasUnknownSchool = (row: SqlRow): boolean =>
         srcSchools.length > 0 &&
         asNullableString(row["school_id"]) !== null &&
@@ -3298,6 +3320,19 @@ export function importLegacyDatabase(
            frozen_at, created_at, updated_at
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       );
+      // The server recognizes exam workspaces by this back reference. Without it students
+      // could edit a frozen submission. Several attempts may share one workspace. A
+      // waiting attempt gets a new workspace from the server when the exam starts.
+      const linkExamWorkspace = targetDb.prepare(
+        `UPDATE workspaces
+            SET exam_attempt_id = (
+                  SELECT id FROM exam_attempts
+                   WHERE workspace_id = workspaces.id AND state != 'waiting'
+                   ORDER BY state = 'archived', id DESC
+                   LIMIT 1)
+          WHERE id = ? AND exam_attempt_id IS NULL`,
+      );
+      const examWorkspaceIds = new Set<number>();
       const hasActiveAttempt = targetDb.prepare(
         "SELECT 1 FROM exam_attempts WHERE exam_id = ? AND user_id = ? AND state != 'archived'",
       );
@@ -3358,6 +3393,9 @@ export function importLegacyDatabase(
           if (wsLegacy !== null && wsId === null) {
             adjustRow(table, att, "reference_dropped", "workspace_id");
           }
+          if (wsId !== null) {
+            examWorkspaceIds.add(wsId);
+          }
 
           const res = insertAttempt.run(
             examId,
@@ -3373,6 +3411,10 @@ export function importLegacyDatabase(
           incImported("exam_attempts");
           markAdded(table);
         }
+      }
+
+      for (const wsId of examWorkspaceIds) {
+        linkExamWorkspace.run(wsId);
       }
 
       // 14. agent_keys (with explicit remapping of restrict_classes & restrict_tasks!)
@@ -3412,18 +3454,20 @@ export function importLegacyDatabase(
             : sha256Hex(rawSalt || `salt:${publicId}`);
 
         const remappedCourses = remapAgentKeyRestrictions(
-          ak["allowed_courses_json"] ?? ak["restrict_classes"],
+          firstFilled(ak["allowed_courses_json"], ak["restrict_classes"]),
           (id) => mapper.get("courses", id),
           (id) => mapper.get("assignments", id),
           "courses",
           () => adjustRow("agent_keys", ak, "reference_dropped", "allowed_courses"),
+          () => adjustRow("agent_keys", ak, "restriction_unreadable", "allowed_courses"),
         );
         const remappedTasks = remapAgentKeyRestrictions(
-          ak["allowed_namespaces_json"] ?? ak["restrict_tasks"],
+          firstFilled(ak["allowed_namespaces_json"], ak["restrict_tasks"]),
           (id) => mapper.get("courses", id),
           (id) => mapper.get("assignments", id),
           "tasks",
           () => adjustRow("agent_keys", ak, "reference_dropped", "allowed_namespaces"),
+          () => adjustRow("agent_keys", ak, "restriction_unreadable", "allowed_namespaces"),
         );
 
         const rawProfile = asString(ak["profile"], "interactive-mcp");
