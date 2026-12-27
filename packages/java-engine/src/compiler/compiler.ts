@@ -53,6 +53,7 @@ import {
   type SemanticModel,
 } from "../semantics/index.js";
 import {
+  readTextLiteral,
   SyntaxKind,
   syntaxKindName,
   SyntaxNode,
@@ -401,82 +402,6 @@ function parseLongLiteral(raw: string): bigint {
 function parseDoubleLiteral(raw: string): number {
   const clean = raw.replace(/_/g, "").replace(/[dDfF]$/, "");
   return Number(clean);
-}
-
-function unescapeJavaString(inner: string): string {
-  let out = "";
-  for (let i = 0; i < inner.length; i++) {
-    const ch = inner[i]!;
-    if (ch === "\\" && i + 1 < inner.length) {
-      const next = inner[++i]!;
-      switch (next) {
-        case "n":
-          out += "\n";
-          break;
-        case "r":
-          out += "\r";
-          break;
-        case "t":
-          out += "\t";
-          break;
-        case "b":
-          out += "\b";
-          break;
-        case "f":
-          out += "\f";
-          break;
-        case "\\":
-          out += "\\";
-          break;
-        case '"':
-          out += '"';
-          break;
-        case "'":
-          out += "'";
-          break;
-        case "0":
-          out += "\0";
-          break;
-        case "u": {
-          const hex = inner.slice(i + 1, i + 5);
-          if (/^[0-9a-fA-F]{4}$/.test(hex)) {
-            out += String.fromCharCode(Number.parseInt(hex, 16));
-            i += 4;
-          } else {
-            out += "\\u";
-          }
-          break;
-        }
-        default:
-          out += next;
-          break;
-      }
-    } else {
-      out += ch;
-    }
-  }
-  return out;
-}
-
-function parseStringLiteral(raw: string): string {
-  if (raw.startsWith('"""') && raw.endsWith('"""') && raw.length >= 6) {
-    let body = raw.slice(3, -3);
-    if (body.startsWith("\r\n")) body = body.slice(2);
-    else if (body.startsWith("\n")) body = body.slice(1);
-    return unescapeJavaString(body);
-  }
-  if (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) {
-    return unescapeJavaString(raw.slice(1, -1));
-  }
-  return raw;
-}
-
-function parseCharLiteral(raw: string): number {
-  if (raw.startsWith("'") && raw.endsWith("'") && raw.length >= 2) {
-    const unescaped = unescapeJavaString(raw.slice(1, -1));
-    return unescaped.length > 0 ? unescaped.charCodeAt(0) : 0;
-  }
-  return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -2090,7 +2015,8 @@ class JavaBytecodeCompiler {
         const expr = stmt.children()[0] ?? null;
         this.beginStep(fb, line);
         if (expr === null) {
-          this.emitFinallyBlocks(fb, regs, 0, line);
+          this.keepStopBeforeFinally(fb, 0);
+          if (this.emitFinallyBlocks(fb, regs, 0)) this.beginStep(fb, line);
           fb.emitABC(OpCode.RET_VOID, 0, 0, 0);
           return;
         }
@@ -2098,7 +2024,7 @@ class JavaBytecodeCompiler {
         const valReg = regs.allocTemp();
         const actual = this.compileExpression(fb, regs, expr, valReg);
         this.emitConvert(fb, regs, valReg, valReg, actual, this.currentReturnType);
-        this.emitFinallyBlocks(fb, regs, 0, line);
+        if (this.emitFinallyBlocks(fb, regs, 0)) this.beginStep(fb, line);
         fb.emitABC(OpCode.RET, valReg, 0, 0);
         regs.restoreTop(saved);
         return;
@@ -2112,7 +2038,7 @@ class JavaBytecodeCompiler {
         this.beginStep(fb, line);
         const actual = this.compileExpression(fb, regs, expr, target.dst);
         this.emitConvert(fb, regs, target.dst, target.dst, actual, target.exprType);
-        this.emitFinallyBlocks(fb, regs, index + 1, null);
+        this.emitFinallyBlocks(fb, regs, index + 1);
         fb.emitJmp(target.endLabel);
         return;
       }
@@ -2127,7 +2053,8 @@ class JavaBytecodeCompiler {
         const target = this.jumpScopes[index];
         if (target === undefined || !("breakLabel" in target)) throw this.untranslated(stmt);
         this.beginStep(fb, line);
-        this.emitFinallyBlocks(fb, regs, index + 1, line);
+        this.keepStopBeforeFinally(fb, index + 1);
+        this.emitFinallyBlocks(fb, regs, index + 1);
         fb.emitJmp(target.breakLabel);
         return;
       }
@@ -2146,7 +2073,8 @@ class JavaBytecodeCompiler {
         const target = this.jumpScopes[index];
         if (target?.kind !== "loop") throw this.untranslated(stmt);
         this.beginStep(fb, line, target.headLine === line);
-        this.emitFinallyBlocks(fb, regs, index + 1, line);
+        this.keepStopBeforeFinally(fb, index + 1);
+        this.emitFinallyBlocks(fb, regs, index + 1);
         fb.emitJmp(target.continueLabel);
         return;
       }
@@ -2220,10 +2148,20 @@ class JavaBytecodeCompiler {
   }
 
   /**
-   * Copies of the `finally` blocks a jump on `line` runs before it leaves `jumpScopes[from]` and
-   * everything inside. A jump in such a block replaces the first one (JLS §14.20.2).
+   * Code for a jump without a value that leaves `jumpScopes[from]`: without it the debugger would
+   * go straight to the `finally` block, and never stop here if that block jumps itself.
    */
-  private emitFinallyBlocks(fb: FunctionBuilder, regs: RegAllocator, from: number, line: number | null): void {
+  private keepStopBeforeFinally(fb: FunctionBuilder, from: number): void {
+    if (this.jumpScopes.slice(from).some((scope) => scope.kind === "finally")) {
+      fb.emitABC(OpCode.NOP, 0, 0, 0);
+    }
+  }
+
+  /**
+   * Copies of the `finally` blocks a jump runs before it leaves `jumpScopes[from]` and everything
+   * inside. A jump in such a block replaces the first one (JLS §14.20.2). `false` if there are none.
+   */
+  private emitFinallyBlocks(fb: FunctionBuilder, regs: RegAllocator, from: number): boolean {
     const scopes = this.jumpScopes;
     const localCount = regs.debugLocals.length;
     let hasRun = false;
@@ -2237,7 +2175,7 @@ class JavaBytecodeCompiler {
       regs.hideLocals(scope.firstLocal, localCount, startPc);
     }
     this.jumpScopes = scopes;
-    if (hasRun && line !== null) this.beginStep(fb, line);
+    return hasRun;
   }
 
   private emitNullCheck(
@@ -2590,11 +2528,11 @@ class JavaBytecodeCompiler {
         this.emitLoadDouble(fb, dst, parseDoubleLiteral(tok.text));
         return;
       case TokenKind.CharLiteral:
-        this.emitLoadInt(fb, dst, parseCharLiteral(tok.text));
+        this.emitLoadInt(fb, dst, readTextLiteral(tok.kind, tok.text).value.charCodeAt(0));
         return;
       case TokenKind.StringLiteral:
       case TokenKind.TextBlockLiteral:
-        this.emitLoadStringLiteral(fb, regs, dst, parseStringLiteral(tok.text));
+        this.emitLoadStringLiteral(fb, regs, dst, readTextLiteral(tok.kind, tok.text).value);
         return;
       case TokenKind.TrueKeyword:
         this.emitLoadInt(fb, dst, 1);

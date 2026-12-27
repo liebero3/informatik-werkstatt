@@ -2210,6 +2210,101 @@ const LANGUAGE_CASES: readonly (Pick<DifferentialCase, "name" | "expectException
     expectException: "NullPointerException",
   },
   {
+    name: "text blocks lose the indentation their lines share",
+    source: String.raw`
+      public class Main {
+        static void show(String s) { System.out.println("[" + s + "]" + s.length()); }
+        public static void main(String[] args) {
+          show("""
+              Hallo
+                Welt
+              """);
+          show("""
+              weiter rechts
+            """);
+          show("""   
+              ohne
+
+              Umbruch   
+              am Ende""");
+          show("""
+              ein \
+              Satz \s
+              Tab\tund "Zitat" \""" \u0041\n  x
+              """);
+          show("""
+              """);
+        }
+      }
+    `,
+  },
+  {
+    name: "largest and smallest numbers",
+    source: `
+      public class Main {
+        public static void main(String[] args) {
+          System.out.println(-2147483648 + " " + 0xFFFFFFFF + " " + 037777777777 + " " + 0_17 + " " + 0b1_01);
+          System.out.println(-9223372036854775808L + " " + 0xFFFFFFFFFFFFFFFFL + " " + 010L + " " + 09.5);
+        }
+      }
+    `,
+  },
+  {
+    name: "escapes in characters and texts",
+    source: String.raw`
+      public class Main {
+        static char zero = '\0', seven = '\07';
+        public static void main(String[] args) {
+          char[] all = { '\s', '\377', '\101', '\uuu0041', '\u005cn', '\'', '"', '\"', '\\', '\t', '\b', '\f', '\r' };
+          for (char c : all) System.out.print((int) c + " ");
+          System.out.println('\377' + 1 + zero + seven);
+          System.out.println("a\sb\1234\60\u00e4\\u0041".length() + "\101\\u0041\400");
+        }
+      }
+    `,
+  },
+  {
+    name: "methods without a body inherited twice with different return types",
+    source: `
+      class P { }
+      class Q extends P { int q = 7; }
+      interface A { P f(); Object g(); }
+      interface B { Q f(); String g(); }
+      interface C extends A, B { }
+      abstract class S { protected abstract Object g(); }
+      abstract class T extends S implements B { }
+      class D extends T implements C { public Q f() { return new Q(); } public String g() { return "abc"; } }
+      public class Main {
+        public static void main(String[] args) {
+          C c = new D();
+          T t = new D();
+          A a = c;
+          System.out.println(c.f().q + c.g().length() + t.g().length() + " " + a.g());
+        }
+      }
+    `,
+  },
+  {
+    name: "finally that replaces every jump out of its try block",
+    source: `
+      public class Main {
+        static int byReturn() { while (true) { try { break; } finally { return 2; } } }
+        static int byContinue() {
+          int i = 0;
+          while (true) { if (i++ > 2) return i; try { break; } finally { continue; } }
+        }
+        static int behindLabel() { block: { try { break block; } finally { return 3; } } }
+        static int inDo() { do { try { continue; } finally { return 5; } } while (false); }
+        static int inSwitch(int n) {
+          switch (n) { case 1: try { break; } finally { return 6; } default: return 7; }
+        }
+        public static void main(String[] args) {
+          System.out.println(byReturn() + " " + byContinue() + " " + behindLabel() + " " + inDo() + " " + inSwitch(1));
+        }
+      }
+    `,
+  },
+  {
     name: "finally with return, break and continue",
     source: `
       public class Main {
@@ -2989,6 +3084,33 @@ const LANGUAGE_CASES: readonly (Pick<DifferentialCase, "name" | "expectException
 
 /** Java refuses to compile each of these programs, and so does the workshop. */
 const LANGUAGE_COMPILE_ERROR_CASES: readonly (readonly [name: string, declarations: string, statements: string])[] = [
+  ["an int that is too large", "", "long x = 3000000000;"],
+  ["an int that is too large behind a minus sign in parentheses", "", "int x = -(2147483648);"],
+  ["a hexadecimal int that is too large", "", "int x = 0x100000000;"],
+  ["a long that is too large", "", "long x = 9223372036854775808L;"],
+  ["a decimal digit in an octal number", "", "int x = 09;"],
+  ["an underscore at the end of a number", "", "int x = 1_;"],
+  ["a double that is too large", "", "double x = 1e400;"],
+  ["a double that is too small", "", "double x = 1e-400;"],
+  ["two characters in a char", "", String.raw`char c = 'ab';`],
+  ["no character in a char", "", String.raw`char c = '';`],
+  ["an escape and a character in a char", "", String.raw`char c = '\nn';`],
+  ["an unknown escape in a char", "", String.raw`char c = '\q';`],
+  ["too large an octal escape", "", String.raw`char c = '\400';`],
+  ["a decimal escape", "", String.raw`char c = '\8';`],
+  ["a character outside of char", "", String.raw`char c = '😀';`],
+  ["a char that is not closed", "", String.raw`char c = 'a;`],
+  ["an incomplete unicode escape", "", String.raw`char c = '\u004';`],
+  ["a line break as unicode escape", "", String.raw`char c = '\u000a';`],
+  ["a quotation mark as unicode escape", "", String.raw`char c = '\u0027';`],
+  ["an unknown escape in a text", "", String.raw`String s = "C:\Programme";`],
+  ["a blank behind the backslash that joins two lines", "", 'String s = """\n    a\\ \n    b""";'],
+  ["an unknown escape in a text block", "", String.raw`String s = """
+    a\q
+    """;`],
+  ["a default method next to one without a body", "interface A { default int f() { return 1; } } interface B { int f(); } interface C extends A, B { }", ""],
+  ["methods without a body whose return types do not fit", "interface A { int f(); } interface B { String f(); } interface C extends A, B { }", ""],
+  ["no return behind a break that finally replaces only sometimes", "class A { static int f(int n) { while (true) { try { break; } finally { if (n > 0) return 1; } } } }", "A.f(1);"],
   ["an unknown label", "", "for (;;) { break aussen; }"],
   ["continue with the label of a block", "", "a: { while (true) { continue a; } }"],
   ["a label outside of its statement", "", "a: { } while (true) { break a; }"],

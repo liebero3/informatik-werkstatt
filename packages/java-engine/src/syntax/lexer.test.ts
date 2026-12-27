@@ -65,6 +65,19 @@ describe("Java 21 Zero-Alloc Lexer", () => {
     expect(res.tokens.some((t) => t.kind === TokenKind.TextBlockLiteral)).toBe(true);
   });
 
+  it.each([
+    [String.raw`char c = 'ab';`, 1, "Zwischen einfachen Anführungszeichen darf nur ein Zeichen stehen."],
+    [String.raw`char c = '';`, 1, "Zwischen den einfachen Anführungszeichen steht kein Zeichen."],
+    [String.raw`char c = '😀';`, 1, "Das Zeichen `😀` passt nicht in einen `char`."],
+    [String.raw`char c = '\u0027';`, 1, "Der Text endet schon vor dem letzten Anführungszeichen."],
+    [String.raw`String s = "C:\Programme";`, 1, "`\\P` hat in Java keine Bedeutung."],
+    [String.raw`String s = "\u00";`, 1, "Hinter `\\u` fehlen Ziffern."],
+    ['String s = """\n  a\n  \\q\n  """;', 3, "`\\q` hat in Java keine Bedeutung."],
+  ])("explains what is wrong with the literal in %s", (source, line, headline) => {
+    const { diagnostics } = lexJava(source);
+    expect(diagnostics.map((d) => [d.code, d.lineCol.start.line, d.headline])).toEqual([["J105", line, headline]]);
+  });
+
   it("emits contextual keywords as Identifier tokens", () => {
     const src = "var yield record sealed permits when";
     const res = lexJava(src);

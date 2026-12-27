@@ -708,7 +708,7 @@ describe("breakpoints on lines without a statement", () => {
   /** A breakpoint on a line marked `// <hits>` stays there and is hit that often. */
   function expectMarkedLines(body: string): void {
     const code = body.includes("return") ? body : `${body}\nreturn 0;`;
-    const source = `public class Main {
+    expectMarkedSource(`public class Main {
   static String text() { return ""; }
   static void nimm(boolean x, int y) { } static int one() { return 1; } static int g(boolean x) { return 1; }
   static int f(int a, int b) {
@@ -719,7 +719,10 @@ ${code}
     f(1, 1);
   }
 }
-`;
+`);
+  }
+
+  function expectMarkedSource(source: string): void {
     const wanted: number[][] = [];
     const found: number[][] = [];
     source.split("\n").forEach((text, i) => {
@@ -762,6 +765,73 @@ ${code}
     ["the condition in a loop head", "for (int i = 0;\ni\n+ (one() > a ? 1 : 2) < 4; i++) // 12\nb++;"],
   ])("behind %s are hit whenever the statement gets there", (_name, body) => {
     expectMarkedLines(body);
+  });
+
+  it.each([
+    ["the end of the try block", "try {\nb++; // 2\n} finally {\nb--; // 2\n}"],
+    ["return with a value", "try {\nreturn one(); // 2\n} finally {\nb--; // 2\n}"],
+    ["return in one branch", "try {\nif (a > 0) // 2\nreturn 1; // 1\nb++; // 1\n} finally {\nb--; // 2\n}\nreturn b; // 1"],
+    ["break", "while (true) { // 2\ntry {\nbreak; // 2\n} finally {\nb--; // 2\n}\n}"],
+    ["continue", "for (int i = 0; i < 3; i++) { // 8\ntry {\nif (i > a)\ncontinue; // 3\nb++; // 3\n} finally {\nb--; // 6\n}\n}"],
+    ["jumps with a label", "outer:\nfor (int i = 0; i < 3; i++) { // 4\nwhile (true) {\ntry {\nif (i == 0)\ncontinue outer; // 2\nbreak outer; // 2\n} finally {\nb--; // 4\n}\n}\n}"],
+    ["return through two of them", "try {\ntry {\nreturn b; // 2\n} finally {\nb++; // 2\n}\n} finally {\nb--; // 2\n}"],
+    ["yield", "b = switch (a) {\ncase 0 -> {\ntry {\nyield one(); // 1\n} finally {\nb++; // 1\n}\n}\ndefault -> 1; // 1\n};"],
+    ["break that the block replaces", "while (true) {\ntry {\nbreak; // 2\n} finally {\nreturn b; // 2\n}\n}"],
+    ["continue that the block replaces", "for (int i = 0; i < 3; i++) {\ntry {\ncontinue; // 3\n} finally {\nif (i >= a) // 3\nbreak; // 2\n}\n}"],
+    ["a jump on the line of the block", "for (int i = 0; i < 3; i++) {\ntry { continue; } finally { b++; } // 6\n}"],
+  ])("in and before a finally block are hit once per pass, left by %s", (_name, body) => {
+    expectMarkedLines(body);
+  });
+
+  it("in finally blocks of methods without a value, constructors and initializer blocks are hit once per pass", () => {
+    expectMarkedSource(`public class Main {
+  static class Box {
+    static int n;
+    static {
+      for (int i = 0; i < 3; i++) {
+        try {
+          if (i == 1) // 3
+            continue; // 1
+          n++; // 2
+        } finally {
+          n += 2; // 3
+        }
+      }
+    }
+    int v;
+    {
+      do {
+        try {
+          break; // 2
+        } finally {
+          v++; // 2
+        }
+      } while (true);
+    }
+    Box(int a) {
+      try {
+        if (a > 0)
+          return; // 1
+        v = a; // 1
+      } finally {
+        v++; // 2
+      }
+    }
+  }
+  static void leave() {
+    try {
+      return; // 1
+    } finally {
+      System.out.println(Box.n); // 1
+    }
+  }
+  public static void main(String[] args) {
+    new Box(0);
+    new Box(1);
+    leave();
+  }
+}
+`);
   });
 
   it.each([
@@ -1545,7 +1615,7 @@ describe("Java debugger follows jumps, finally and initializers (#221)", () => {
     return out;
   }
 
-  it("runs a finally block before the jump that leaves it, without the variables of the try block", () => {
+  it("stops at a jump and then in the finally block it leaves, without the variables of the try block", () => {
     const session = start(`public class Main {
   static int s = 1;
   static int jumps(int x) {
@@ -1595,14 +1665,14 @@ describe("Java debugger follows jumps, finally and initializers (#221)", () => {
       "Main.jumps 4: x=1",
       "Main.jumps 6: x=1 i=0",
       "Main.jumps 7: x=1 i=0 a=1",
-      "Main.jumps 12: x=1 i=0",
       "Main.jumps 8: x=1 i=0 a=1",
+      "Main.jumps 12: x=1 i=0",
       "Main.jumps 4: x=1 i=0",
       "Main.jumps 6: x=1 i=1",
       "Main.jumps 7: x=1 i=1 a=1",
       "Main.jumps 9: x=1 i=1 a=1",
-      "Main.jumps 12: x=1 i=1",
       "Main.jumps 10: x=1 i=1 a=1",
+      "Main.jumps 12: x=1 i=1",
       "Main.jumps 15: x=1",
       "Main.jumps 18: x=1",
       "Main.jumps 19: x=1 b=5",
@@ -1719,7 +1789,6 @@ public class Main {
       'Main.text 5: b="world" s=1',
     ]);
     expect(steps.filter((l) => l.startsWith("Main.loop 15"))).toEqual([
-      'Main.loop 15: b="abc" i=0 s=4',
       'Main.loop 15: b="abc" i=0 s=4',
       'Main.loop 15: b="abc" i=1 s=4',
     ]);

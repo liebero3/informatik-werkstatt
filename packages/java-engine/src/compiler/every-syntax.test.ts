@@ -172,6 +172,18 @@ const PROGRAMS: Record<keyof typeof SyntaxKind, Program> = {
 
 /** Forms the workshop cannot run although other programs with the same kind of node work. */
 const REJECTED_FORMS: Record<string, Program> = {
+  "an int that is too large": {
+    statements: "long x = 3000000000; // !",
+    rejected: "Die Zahl `3000000000` ist zu groß für `int`.",
+  },
+  "a text in single quotes": {
+    statements: "char c = 'ab'; // !",
+    rejected: "Zwischen einfachen Anführungszeichen darf nur ein Zeichen stehen.",
+  },
+  "a hexadecimal double": {
+    statements: "double d = 0x1p3; // !",
+    rejected: "Die Werkstatt unterstützt die Schreibweise `0x1p3` nicht.",
+  },
   "byte": { statements: "byte b = 1; // !", rejected: notSupported("den Typ 'byte'") },
   "short": { statements: "short s = 1; // !", rejected: notSupported("den Typ 'short'") },
   "float": { statements: "float f = 1; // !", rejected: notSupported("den Typ 'float'") },
@@ -318,6 +330,10 @@ const INCOMPLETE_PROGRAMS: Record<string, Program> = {
 
 /** Forms that share their kind of node with another program but once gave a wrong result. */
 const VARIANTS: Record<string, Program> = {
+  "a text block with indentation": {
+    statements: 'System.out.println("""\n    a\n      b\n    """ + """\n    c\\\n    d""" + \'\\s\' + \'\\61\');',
+    prints: "a   b cd 1",
+  },
   "a field of an interface without modifiers": {
     declarations: "interface I { int X = 5; default int f() { return X; } }\nclass A implements I { int y = 99; }",
     statements: "System.out.println(new A().f() + I.X + A.X);",

@@ -19,6 +19,8 @@ import type {
   TextSpan,
 } from "../contracts/index.js";
 import {
+  diagInvalidLiteral,
+  findNumberProblem,
   parseJava,
   SyntaxKind,
   SyntaxNode,
@@ -1003,12 +1005,15 @@ function findOverridingProblem(
     return { kind: "visibility", needed: visibility };
   }
   const wanted = inherited.returnType;
-  const fits =
-    isReferenceType(own) && isReferenceType(wanted)
-      ? isAssignableStrict(wanted, own, isSubtype)
-      : typesEqual(own, wanted);
-  if (fits || isErrorType(own) || isErrorType(wanted)) return null;
+  if (canReplaceReturnType(own, wanted, isSubtype)) return null;
   return { kind: "returnType", own: typeToString(own), wanted: typeToString(wanted) };
+}
+
+function canReplaceReturnType(own: JavaType, wanted: JavaType, isSubtype: SubtypePredicate): boolean {
+  if (isErrorType(own) || isErrorType(wanted)) return true;
+  return isReferenceType(own) && isReferenceType(wanted)
+    ? isAssignableStrict(wanted, own, isSubtype)
+    : typesEqual(own, wanted);
 }
 
 function displaySignature(method: MethodSymbol): string {
@@ -1029,19 +1034,6 @@ function declaresTypeParameters(body: SyntaxNode): boolean {
 function isCharConstant(node: SyntaxNode): boolean {
   const tok = node.kind === SyntaxKind.LiteralExpr ? node.tokens()[0] : undefined;
   return tok?.kind === TokenKind.IntLiteral && Number(tok.text.replaceAll("_", "")) <= 0xffff;
-}
-
-/**
- * Whether a `break` or `continue` inside `node` belongs to the statement around `node`, either
- * because it names `label` or because it has no label and is not in a nested loop or `switch`.
- */
-function jumpsTo(node: SyntaxNode, keyword: "break" | "continue", label: string | null, onlyLabeled = false): boolean {
-  if (node.kind === (keyword === "break" ? SyntaxKind.BreakStmt : SyntaxKind.ContinueStmt)) {
-    const labelTok = findDirectToken(node, TokenKind.Identifier);
-    return labelTok === null ? !onlyLabeled : labelTok.text === label;
-  }
-  const isNested = isLoopKind(node.kind) || (keyword === "break" && node.kind === SyntaxKind.SwitchStmt);
-  return node.children().some((c) => jumpsTo(c, keyword, label, onlyLabeled || isNested));
 }
 
 /** Whether the condition of a loop is missing or `true`, so that only a jump leaves the loop. */
@@ -2470,9 +2462,20 @@ class SemanticAnalyzer {
         if (method === null || method.className === m.className) continue;
         // Classes of the library fit among themselves.
         if (method.uri.startsWith("stdlib:")) continue;
+        if (!hasBody(method) && !hasBody(m) && this.fitTogether(cls, [method, ...this.methodResolver.interfaceMethods(cls.name, m)])) {
+          continue;
+        }
         check(method, { ...m, returnType: this.methodResolver.typeSeenFrom(cls.name, m.className, m.returnType) });
       }
     }
+  }
+
+  /** Of methods without a body that a class only inherits, one has to fit all others (JLS §8.4.8.3). */
+  private fitTogether(cls: ClassSymbol, inherited: readonly MethodSymbol[]): boolean {
+    if (inherited.some((m) => m.className === cls.name || hasBody(m))) return false;
+    const types = inherited.map((m) => this.methodResolver.typeSeenFrom(cls.name, m.className, m.returnType));
+    const isSub = (a: string, b: string): boolean => this.isSubtype(a, b);
+    return types.some((own) => types.every((other) => canReplaceReturnType(own, other, isSub)));
   }
 
   private overridesNothing(cls: ClassSymbol, method: MethodSymbol): boolean {
@@ -3447,6 +3450,14 @@ class SemanticAnalyzer {
   private checkLiteral(node: SyntaxNode): JavaType {
     const tok = node.tokens()[0];
     if (!tok) return TYPE_ERROR;
+    if (tok.kind === TokenKind.IntLiteral || tok.kind === TokenKind.LongLiteral || tok.kind === TokenKind.DoubleLiteral) {
+      const isNegated = node.parent?.kind === SyntaxKind.UnaryExpr && node.parent.tokens()[0]?.kind === TokenKind.Minus;
+      const problem = findNumberProblem(tok.kind, tok.text, isNegated);
+      if (problem !== null) {
+        this.diagnostics.push(diagInvalidLiteral(this.currentUri, tok.span, this.currentLineIndex, problem));
+        return TYPE_ERROR;
+      }
+    }
     switch (tok.kind) {
       case TokenKind.IntLiteral:
         return TYPE_INT;
@@ -4567,12 +4578,23 @@ class SemanticAnalyzer {
         if (cur.isInterface && !hasBody(m) && OBJECT_METHOD_TYPES.has(methodSignatureKey(m.name, m.params))) continue;
         const sig = this.paramTypes(receiver, m).map(typeToString).join(",");
         const known = result.get(sig);
-        if (known === undefined || this.isSubtype(curName, known.className)) result.set(sig, m);
+        if (known === undefined || this.isSubtype(curName, known.className) || this.returnsMore(receiver, m, known)) {
+          result.set(sig, m);
+        }
       }
       if (cur.superClassName !== null) queue.push(cur.superClassName);
       for (const iface of cur.interfaceNames) queue.push(iface);
     }
     return [...result.values()];
+  }
+
+  /** Two unrelated types declare the same method; the more exact return type counts (JLS §15.12.2.5). */
+  private returnsMore(receiver: JavaType, method: MethodSymbol, known: MethodSymbol): boolean {
+    if (this.isSubtype(known.className, method.className)) return false;
+    const own = this.memberType(receiver, method.className, method.returnType);
+    const other = this.memberType(receiver, known.className, known.returnType);
+    const isSub = (a: string, b: string): boolean => this.isSubtype(a, b);
+    return !typesEqual(own, other) && canReplaceReturnType(own, other, isSub);
   }
 
   /** None of the class' own methods fits the call as well as the one from `Object`, e.g. next to `equals(Punkt p)`. */
@@ -5398,18 +5420,37 @@ class SemanticAnalyzer {
   // Definite Return CFG Analysis
   // -------------------------------------------------------------------------
 
+  /**
+   * Whether a `break` or `continue` inside `node` belongs to the statement around `node`, either
+   * because it names `label` or because it has no label and is not in a nested loop or `switch`.
+   */
+  private jumpsTo(node: SyntaxNode, keyword: "break" | "continue", label: string | null, onlyLabeled = false): boolean {
+    if (node.kind === (keyword === "break" ? SyntaxKind.BreakStmt : SyntaxKind.ContinueStmt)) {
+      const labelTok = findDirectToken(node, TokenKind.Identifier);
+      return labelTok === null ? !onlyLabeled : labelTok.text === label;
+    }
+    const isNested = isLoopKind(node.kind) || (keyword === "break" && node.kind === SyntaxKind.SwitchStmt);
+    // A `finally` block that never ends normally replaces all jumps out of its `try` (JLS §14.22).
+    const last = node.kind === SyntaxKind.TryStmt ? findDirectChild(node, SyntaxKind.FinallyClause) : null;
+    const replacesJumps = last && this.alwaysReturns(findDirectChild(last, SyntaxKind.Block)!);
+    const parts = replacesJumps ? [last] : node.children();
+    return parts.some((c) => this.jumpsTo(c, keyword, label, onlyLabeled || isNested));
+  }
+
   /** Execution never goes on behind `stmt`. `label` is the name in front of it. */
   private alwaysReturns(stmt: SyntaxNode, label: string | null = null): boolean {
     switch (stmt.kind) {
       case SyntaxKind.LabeledStmt: {
         const inner = stmt.children()[0];
         const name = findDirectToken(stmt, TokenKind.Identifier)?.text ?? null;
-        return inner !== undefined && !jumpsTo(inner, "break", name, true) && this.alwaysReturns(inner, name);
+        return inner !== undefined && !this.jumpsTo(inner, "break", name, true) && this.alwaysReturns(inner, name);
       }
 
       case SyntaxKind.ReturnStmt:
       case SyntaxKind.ThrowStmt:
       case SyntaxKind.YieldStmt:
+      case SyntaxKind.BreakStmt:
+      case SyntaxKind.ContinueStmt:
         return true;
 
       case SyntaxKind.SynchronizedStmt:
@@ -5427,14 +5468,14 @@ class SemanticAnalyzer {
 
       case SyntaxKind.DoWhileStmt: {
         const body = stmt.children()[0];
-        if (!body || jumpsTo(body, "break", label)) return false;
-        return isEndlessLoop(stmt) || (!jumpsTo(body, "continue", label) && this.alwaysReturns(body));
+        if (!body || this.jumpsTo(body, "break", label)) return false;
+        return isEndlessLoop(stmt) || (!this.jumpsTo(body, "continue", label) && this.alwaysReturns(body));
       }
 
       case SyntaxKind.ForStmt:
       case SyntaxKind.WhileStmt: {
         const body = stmt.children().at(-1);
-        return body !== undefined && isEndlessLoop(stmt) && !jumpsTo(body, "break", label);
+        return body !== undefined && isEndlessLoop(stmt) && !this.jumpsTo(body, "break", label);
       }
 
       case SyntaxKind.SwitchStmt: {
@@ -5453,7 +5494,7 @@ class SemanticAnalyzer {
           }
           const isArrow = findDirectToken(rule, TokenKind.Arrow) !== null;
           const stmts = rule.children().filter((c) => c.kind !== SyntaxKind.SwitchLabel);
-          const leavesSwitch = stmts.some((s) => jumpsTo(s, "break", label));
+          const leavesSwitch = stmts.some((s) => this.jumpsTo(s, "break", label));
           const selfReturns = !leavesSwitch && stmts.some((s) => this.alwaysReturns(s));
           if (selfReturns) {
             ruleReturns[i] = true;
