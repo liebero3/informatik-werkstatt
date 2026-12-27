@@ -367,7 +367,7 @@ describe("Agent-API: assignments, context and resuming a run", () => {
       const res = await ask(`/assignments/${assignmentId}/context`);
       expect(res.body).not.toMatch(/annabell|benedikt/i);
       expect((await list()).assignments[0]!.title).not.toMatch(/benedikt/i);
-      expect((res.json() as AgentAssignmentContext).instructionsMarkdown).toMatch(/^Person \d beginnt\.$/);
+      expect((res.json() as AgentAssignmentContext).instructionsMarkdown).toMatch(/^Person\d beginnt\.$/);
     });
   });
 
@@ -746,8 +746,8 @@ describe("Agent-API: assignments, context and resuming a run", () => {
         const latest = (await check())!;
         expect(latest.errorCode).toBe("timeout");
         expect(latest.details.untrusted.diagnostics).toEqual([
-          { severity: "info", message: "Hallo Person 2", file: "Queue.java", line: 1 },
-          { severity: "info", message: "Weg", file: "Person1/Queue.java" },
+          { severity: "info", message: "Hallo person2", file: "Queue.java", line: 1 },
+          { severity: "info", message: "Weg", file: "person1/Queue.java" },
         ]);
       });
 
