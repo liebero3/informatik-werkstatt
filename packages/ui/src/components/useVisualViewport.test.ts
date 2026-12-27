@@ -63,6 +63,12 @@ describe("measureVisualViewport", () => {
     ).toMatchObject({ viewportHeight: 844, isKeyboardOpen: false });
   });
 
+  it("stays inside the window when both height and pan end in half a pixel", () => {
+    expect(
+      measureVisualViewport(844, { height: 507.5, offsetTop: 336.5, scale: 1 }),
+    ).toMatchObject({ viewportHeight: 508, viewportOffsetTop: 336, keyboardOverlapPx: 0 });
+  });
+
   it("fills the larger visible area while the browser hides its toolbars", () => {
     expect(
       measureVisualViewport(664, { height: 745, offsetTop: 0, scale: 1 }),

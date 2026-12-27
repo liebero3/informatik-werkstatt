@@ -203,18 +203,23 @@ export async function installVirtualKeyboardMock(page: Page): Promise<void> {
       nextScale: number,
       nextPan: number,
     ) => {
+      const inset = Math.max(0, Math.round(nextInset));
+      // Browsers report a mere pan as "scroll" on visualViewport and nothing else.
+      const isPan = inset === insetPx && nextScale === scale && nextPan !== panPx;
       scale = nextScale;
       panPx = nextPan;
-      insetPx = Math.max(0, Math.round(nextInset));
-      const evt = new Event("resize");
-      for (const cb of listeners.get("resize") ?? []) {
+      insetPx = inset;
+      const evt = new Event(isPan ? "scroll" : "resize");
+      for (const cb of listeners.get(evt.type) ?? []) {
         if (typeof cb === "function") {
           cb(evt);
         } else {
           cb.handleEvent(evt);
         }
       }
-      window.dispatchEvent(new Event("resize"));
+      if (!isPan) {
+        window.dispatchEvent(new Event("resize"));
+      }
     };
   });
 }

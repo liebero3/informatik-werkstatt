@@ -29,17 +29,19 @@ export function measureVisualViewport(
   const scale = viewport?.scale ?? 1;
   // Rounding while zoomed must not make the page scrollable. Unzoomed, the visible area may really
   // be higher than the layout viewport, e.g. while Safari hides its toolbars.
-  const height = scale > 1 ? Math.min(layoutHeight, visibleHeight * scale) : visibleHeight;
+  const height = Math.round(
+    scale > 1 ? Math.min(layoutHeight, visibleHeight * scale) : visibleHeight,
+  );
   const keyboardHeight = Math.max(0, layoutHeight - height);
   const offsetTop = Math.max(0, Math.min(visibleTop, keyboardHeight));
   const isKeyboardOpen = keyboardHeight > KEYBOARD_OPEN_THRESHOLD_PX;
   const visibleBottom = visibleTop + visibleHeight;
   return {
-    viewportHeight: Math.round(height),
+    viewportHeight: height,
     viewportOffsetTop: Math.round(offsetTop),
     keyboardInsetPx: isKeyboardOpen ? Math.max(0, Math.round(layoutHeight - visibleBottom)) : 0,
     keyboardOverlapPx: isKeyboardOpen
-      ? Math.max(0, Math.round(offsetTop + height - visibleBottom))
+      ? Math.max(0, Math.floor(offsetTop + height - visibleBottom))
       : 0,
     isKeyboardOpen,
   };

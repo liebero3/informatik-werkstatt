@@ -24,14 +24,17 @@ async function verticalEdges(
     });
 }
 
-async function expectActiveLineAboveSymbolBar(page: Page, visibleTop = 0): Promise<void> {
+async function expectActiveLineAboveSymbolBar(page: Page): Promise<void> {
   await expect(page.locator(SYMBOL_BAR)).toBeVisible();
   await expect
     .poll(async () => {
       const line = await verticalEdges(page, ".cm-activeLine");
       const bar = await verticalEdges(page, SYMBOL_BAR);
-      return line.top >= visibleTop && line.bottom <= bar.top;
-    }, "The active line must be visible above the symbol bar")
+      // Either of them scrolls, so the lower top edge is where the bars above the editor end.
+      const pane = await verticalEdges(page, ".oide-workspace-pane");
+      const scroller = await verticalEdges(page, ".cm-scroller");
+      return line.top >= Math.max(pane.top, scroller.top) && line.bottom <= bar.top;
+    }, "The active line must be visible between the bars above the editor and the symbol bar")
     .toBe(true);
 }
 
@@ -94,7 +97,7 @@ test.describe("Workbench stays inside the viewport", () => {
       // The browser may move the visible area by the whole keyboard height: the workbench follows.
       await setVirtualKeyboardInset(page, KEYBOARD_PX, { panPx: KEYBOARD_PX });
       expect(await verticalEdges(page, ".oide-shell")).toEqual({ top: KEYBOARD_PX, bottom: height });
-      await expectActiveLineAboveSymbolBar(page, KEYBOARD_PX);
+      await expectActiveLineAboveSymbolBar(page);
       expect((await verticalEdges(page, SYMBOL_BAR)).bottom).toBe(height);
 
       // iOS zooms in on focus and moves to the caret. The bar sits at the lower edge of the visible
@@ -107,10 +110,10 @@ test.describe("Workbench stays inside the viewport", () => {
           bottom: panPx + height - KEYBOARD_PX,
         });
         expect((await verticalEdges(page, SYMBOL_BAR)).bottom).toBe(panPx + visibleHeight);
-        await expectActiveLineAboveSymbolBar(page, panPx);
+        await expectActiveLineAboveSymbolBar(page);
         await page.keyboard.press("Enter");
         await page.keyboard.type("print(2)");
-        await expectActiveLineAboveSymbolBar(page, panPx);
+        await expectActiveLineAboveSymbolBar(page);
       }
 
       // Zooming without a keyboard leaves the layout alone.
