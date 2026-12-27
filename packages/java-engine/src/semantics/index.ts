@@ -80,7 +80,7 @@ export {
 export { catchTypeNodes } from "./checked-exceptions.js";
 
 export { libraryConstantsOf } from "./constants.js";
-export { displayThrowableName, throwableClassName, usesAssertThrows, usesExceptions } from "./java-throwables.js";
+export { displayThrowableName, throwableClassName, usesAssertThrows, usesExceptions, withLibraryNames } from "./java-throwables.js";
 
 export {
   INTERFACES_URI,

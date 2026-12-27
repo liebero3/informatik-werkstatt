@@ -400,6 +400,21 @@ describe("wrong number of arguments for a method the workshop has", () => {
 });
 
 describe("variants of a method that only Java has", () => {
+  it("does not round what Java would ask for a float", () => {
+    const codesOf = (value: string): string[] =>
+      analyzeProgram([{
+        uri: "ws:///Main.java",
+        source: `public class Main { static boolean ja;
+          static <T> T any() { return null; } static <T extends Number> T number() { return null; }
+          static <T extends Integer> T whole() { return null; } static <T extends Double> T real() { return null; }
+          public static void main(String[] args) { Object o = Math.round(${value}); } }`,
+      }]).diagnostics.map((d) => d.code);
+    for (const value of ["any()", "(any())", "number()", "ja ? any() : 1", "ja ? 'c' : number()", "switch (1) { case 1 -> any(); default -> 5L; }"]) {
+      expect(codesOf(value), value).toEqual(["J205"]);
+    }
+    for (const value of ["whole()", "real()", "ja ? any() : 1.5", "ja ? whole() : 'c'"]) expect(codesOf(value), value).toEqual([]);
+  });
+
   it.each([
     [`b.append(new char[2]);`, "StringBuilder.append", "char[]"],
     [`b.insert(0, 5);`, "StringBuilder.insert", "int, int"],

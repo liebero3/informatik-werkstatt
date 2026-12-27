@@ -13,7 +13,7 @@ import {
 } from "../bytecode/isa.js";
 import type { CompiledJavaArtifact, LocalSlotDebugInfo } from "../compiler/compiler.js";
 import { readWrapped, type WrappedValue } from "../compiler/host-wrappers.js";
-import { typeToString, WRAPPER_TYPES } from "../semantics/index.js";
+import { displayThrowableName, typeToString, WRAPPER_TYPES } from "../semantics/index.js";
 import {
   HeapRecordKind,
   NULL_OBJ_ID,
@@ -242,7 +242,7 @@ export function formatPrimitiveValue(value: HeapPrimitive): string {
 const COMPACT_CLASS = "$CompactMain";
 
 function displayClassName(className: string): string {
-  return className === COMPACT_CLASS ? "Hauptprogramm" : className;
+  return className === COMPACT_CLASS ? "Hauptprogramm" : displayThrowableName(className);
 }
 
 /** Without the `$` that keeps classes of the library apart from own ones: `$KeySet` -> `KeySet`. */
@@ -255,7 +255,7 @@ export function formatJavaMethodNameDe(functionName: string): string {
   if (functionName === "$entry") {
     return "Startwerte";
   }
-  const withoutSignature = functionName.replace(/\(.*$/, "");
+  const withoutSignature = displayThrowableName(functionName).replace(/\(.*$/, "");
   const dot = withoutSignature.lastIndexOf(".");
   const className = withoutSignature.slice(0, dot);
   const methodName = withoutSignature.slice(dot + 1);

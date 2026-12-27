@@ -117,6 +117,7 @@ interface Bounds {
 
 class Inference {
   private readonly bounds = new Map<string, Bounds>();
+  private readonly notUnboxed = new Set<string>();
   private readonly params: readonly InferableParam[];
   private readonly hierarchy: TypeHierarchy;
 
@@ -221,12 +222,34 @@ class Inference {
     );
   }
 
+  /**
+   * `Comparable<?> c = pick(1, 2.5)`: to Java the result is all that the values have in common, here a
+   * `Number` as well as a `Comparable`. The one the place asks for, if it is not `common` already.
+   */
+  private otherCommonType(
+    common: JavaType,
+    lower: readonly JavaType[],
+    upper: readonly JavaType[],
+    keys: ReadonlySet<string>,
+  ): JavaType | undefined {
+    return upper.find(
+      (t) =>
+        t.kind === "class" &&
+        !mentionsTypeParam(t, keys) &&
+        !isAssignableStrict(t, common, this.hierarchy) &&
+        lower.every((l) => isAssignableStrict(t, l, this.hierarchy)),
+    );
+  }
+
   /** Unboxes a result nothing else is known about: `boolean b = nothing(null)`. */
   unboxed(result: JavaType, target: JavaType): void {
     // `long n = one()` with `<T extends Integer>`: it gives an `Integer`, whose value then becomes a `long`.
     if (this.params.some(({ key, bound }) => result.kind === "class" && result.typeParam === key && isWrapperType(bound))) return;
     const known = this.boundsOf(result);
-    if (known?.equal.length === 0 && known.lower.length === 0) known.upper.push(boxedType(target));
+    if (known === undefined || known.equal.length > 0 || known.lower.length > 0) return;
+    // `int n = same(one())`: Java does not unbox what only another open call says about the type.
+    if (known.open.some(isWrapperType)) this.notUnboxed.add(result.kind === "class" ? result.typeParam! : "");
+    known.upper.push(boxedType(target));
   }
 
   private narrowest(types: readonly JavaType[]): JavaType | undefined {
@@ -247,15 +270,18 @@ class Inference {
     const types = new Map<string, JavaType>();
     let openness: InferredTypes["openness"] = null;
     const intersections = new Set<string>();
-    const unsolved = new Set<string>();
+    const unsolved = new Set(this.notUnboxed);
     for (const { key, bound } of this.params) {
       const { equal, lower, upper, open } = this.bounds.get(key)!;
       const exact = equal.find((t) => !mentionsTypeParam(t, keys));
       if (exact !== undefined) {
         types.set(key, exact);
       } else if (lower.length > 0) {
-        types.set(key, this.placeFor(lower, upper, keys) ?? commonSuperType(lower, this.hierarchy));
         const isResult = result.kind === "class" && result.typeParam === key;
+        const common = this.placeFor(lower, upper, keys) ?? commonSuperType(lower, this.hierarchy);
+        const place = isResult ? this.otherCommonType(common, lower, upper, keys) : undefined;
+        if (place !== undefined && lower.every((l) => isAssignableStrict(bound, l, this.hierarchy))) intersections.add(key);
+        types.set(key, place ?? common);
         const isAdjustable = isResult ? lower.some(isOpenType) : mentionsTypeParam(result, new Set([key]));
         const isUnknown = (t: JavaType): boolean => isOpenType(t) && t.openness === "unknown";
         if (isResult && (lower.every(isUnknown) || lower.some((t) => t.kind === "array" && isUnknown(t)))) openness = "unknown";

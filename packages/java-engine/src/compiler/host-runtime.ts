@@ -37,6 +37,7 @@ import {
   type WrappedValue,
 } from "./host-wrappers.js";
 import { copyText } from "./java-chars.js";
+import { displayThrowableName } from "../semantics/java-throwables.js";
 
 export const STRING_CLASS_ID = 0;
 export const STATICS_CLASS_ID = 1;
@@ -228,7 +229,8 @@ export const HostId = {
   UNBOX_SHORT: 183,
   BYTE_PARSE_BYTE: 184,
   SHORT_PARSE_SHORT: 185,
-  HOST_COUNT: 186,
+  MATH_ROUND_WHOLE: 186,
+  HOST_COUNT: 187,
 } as const;
 
 export type HostIdValue = (typeof HostId)[keyof typeof HostId];
@@ -731,7 +733,7 @@ export function createJavaHostRuntime(
       const wrapped = readWrapped(rec);
       if (wrapped !== null) return wrappedText(wrapped);
       const clsName = classNamesById[rec.classId] ?? `Class#${rec.classId}`;
-      return `${clsName}@${objId.toString(16)}`;
+      return `${displayThrowableName(clsName)}@${objId.toString(16)}`;
     }
     return `[Array@${objId.toString(16)}]`;
   }
@@ -1062,7 +1064,15 @@ export function createJavaHostRuntime(
     if (Math.abs(v) >= 4503599627370496) {
       return { kind: "long", value: BigInt(v) };
     }
-    return { kind: "long", value: BigInt(Math.floor(v + 0.5)) };
+    // `v + 0.5` would already round up the number just below 0.5.
+    const below = Math.floor(v);
+    return { kind: "long", value: BigInt(v - below >= 0.5 ? below + 1 : below) };
+  };
+
+  // Java has no variant for whole numbers: they become a `float`, whose result is an `int`.
+  hostFunctions[HostId.MATH_ROUND_WHOLE] = (ctx) => {
+    const float = Math.fround(Number(ctx.readLongArg(0)));
+    return { kind: "int", value: Math.max(-2147483648, Math.min(2147483647, float)) };
   };
 
   hostFunctions[HostId.MATH_SIN] = (ctx) => {

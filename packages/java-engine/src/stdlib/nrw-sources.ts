@@ -16,7 +16,7 @@
  * Iron rule: 100% Pure-Java bytecode — zero JS re-entrancy, zero external deps.
  */
 
-import type { SourceFileInput } from "../semantics/index.js";
+import { analyzeProgram, withLibraryNames, type SourceFileInput } from "../semantics/index.js";
 import { extractDeclaredTypeNames } from "./source-scan.js";
 
 export const NRW_LIST_SOURCE = `public class List<ContentType> {
@@ -745,17 +745,32 @@ export const NRW_STDLIB_MODULES: readonly NrwStdlibModule[] = [
   { className: "Graph", fileName: "Graph.java", source: NRW_GRAPH_SOURCE },
 ];
 
+/** Classes other classes of this library are built on. */
+const NRW_BASE_CLASSES = ["List", "Vertex", "Edge", "ComparableContent"];
+const USES_BASE_CLASSES = /\b(?:Edge|Graph|BinarySearchTree)\b/;
+
 /**
- * Returns `SourceFileInput[]` for all 9 NRW Abitur data structures, automatically
- * omitting any class that the user already defined in `userFiles` (so student
- * custom overrides never collide).
+ * Returns `SourceFileInput[]` for all 9 NRW Abitur data structures, without those the user
+ * defined in `userFiles`.
+ *
+ * These classes have no package. So an own `List` with the methods of the exam takes the place of this
+ * one, as it does in Java, and `Graph` gives such lists. If `Graph` cannot work with it, Java would
+ * report an error in the middle of `Graph`; here `Graph` keeps the `List` of this library.
  */
 export function getNrwStdlibSources(
   userFiles: readonly SourceFileInput[] = [],
 ): readonly SourceFileInput[] {
   const userDeclaredNames = extractDeclaredTypeNames(userFiles);
-  return NRW_STDLIB_MODULES.filter((mod) => !userDeclaredNames.has(mod.className)).map((mod) => ({
-    uri: `stdlib:///nrw/${mod.fileName}`,
-    source: mod.source,
-  }));
+  const sourcesWith = (kept: readonly string[]): readonly SourceFileInput[] =>
+    NRW_STDLIB_MODULES.filter((mod) => !userDeclaredNames.has(mod.className) || kept.includes(mod.className)).map((mod) => ({
+      uri: `stdlib:///nrw/${mod.fileName}`,
+      source: withLibraryNames(mod.source, kept, userDeclaredNames),
+    }));
+  const replaced = NRW_BASE_CLASSES.filter((name) => userDeclaredNames.has(name));
+  if (replaced.length === 0) return sourcesWith([]);
+  if (!userFiles.some(({ source }) => USES_BASE_CLASSES.test(source))) return sourcesWith(replaced);
+  const works = (sources: readonly SourceFileInput[]): boolean =>
+    !analyzeProgram([...sources, ...userFiles]).diagnostics.some((d) => d.severity === "error" && d.uri.startsWith("stdlib:///nrw/"));
+  const attempts = [[], ...replaced.map((name) => [name])].map(sourcesWith);
+  return attempts.find(works) ?? sourcesWith(replaced);
 }

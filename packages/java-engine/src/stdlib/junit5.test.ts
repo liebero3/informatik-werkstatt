@@ -551,6 +551,49 @@ describe("exceptions in JUnit tests", { timeout: 30_000 }, () => {
     expect(report.cases.map((c) => c.status)).toEqual(["passed"]);
   });
 
+  it("assertThrows takes the result of a generic method only as what it needs", () => {
+    // Checked against Java 25 with the three variants of `assertThrows` that JUnit has.
+    const members = (value: string): string => `
+      static Object value = ${value};
+      static class Fehler implements Executable { public void execute() { throw new IllegalStateException(); } }
+      static class Zaehler implements Executable { int n = 3; public void execute() { n++; } }
+      static boolean ja = true;
+      static <T> T any() { return (T) value; }
+      static <T> T same(T x) { return x; }
+      static <T> T last(T a, T b) { return b; }
+      static <T extends String> T text() { return (T) value; }
+      static <T extends Number> T number() { return (T) value; }
+      static <T extends Executable> T code() { return (T) value; }
+      static <T extends Fehler> T error() { return (T) value; }`;
+    const passes = "passed: ";
+    const nothing = (text = ""): string => `failed: ${text}Expected java.lang.RuntimeException to be thrown, but nothing was thrown.`;
+    const isNoCode = "ClassCastException";
+    for (const [value, args, outcome] of [
+      ['"hi"', "any()", isNoCode], ['"hi"', "text()", isNoCode], ["new Fehler()", "text()", isNoCode], ["5", "(any())", isNoCode],
+      ["5", "KontoTest.<Fehler>any()", isNoCode], ["new Zaehler()", "error()", isNoCode], ['"hi"', "code()", isNoCode],
+      ["5", "new Zaehler(), KontoTest.<String>any()", isNoCode],
+      ["new Fehler()", "any()", passes], ["new Fehler()", "code()", passes], ["new Fehler()", "ja ? any() : new Zaehler()", passes],
+      ["0", "same(new Fehler())", passes], ["0", "last(new Fehler(), new Zaehler())", nothing()],
+      ["0", 'new Zaehler(), same("Text")', nothing("Text ==> ")], ['"m"', 'new Zaehler(), ja ? text() : "b"', nothing("m ==> ")],
+    ] as const) {
+      const call = `assertThrows(RuntimeException.class, ${args});`;
+      const isCaught = outcome === isNoCode;
+      const body = isCaught ? `try { ${call} } catch (ClassCastException e) { gefangen = true; } assertTrue(gefangen);` : call;
+      // The exception must come from the place of the argument, not from the code that ran.
+      const expected = isCaught ? { t: "passed: " } : { t: outcome };
+      const source = `${members(value)} @Test void t() { boolean gefangen = false; ${body} }`;
+      expect(outcomes(source), `${value}: ${args}`).toEqual(expected);
+    }
+    const errorsOf = (args: string): string[] =>
+      runJUnitTests([
+        { uri: "ws:///KontoTest.java", source: `${CLASSES}\nclass KontoTest { ${members("0")} @Test void t() { assertThrows(RuntimeException.class, ${args}); } }` },
+      ]).diagnostics.map((d) => d.code);
+    for (const args of ["any()", "text()", "code()", "same(null)", "null"]) expect(errorsOf(`new Zaehler(), ${args}`), args).toEqual(["J204"]);
+    expect(errorsOf("new Zaehler(), number()")).toEqual(["J205"]);
+    expect(errorsOf("new Zaehler(), 5")).toEqual(["J201"]);
+    expect(errorsOf('ja ? "a" : new Fehler()')).toEqual(["J201"]);
+  });
+
   it("assertThrows treats null as code that fails, like JUnit", () => {
     // Checked against JUnit 5.5.2.
     expect(

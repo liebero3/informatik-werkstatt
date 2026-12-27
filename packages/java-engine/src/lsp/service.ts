@@ -22,6 +22,7 @@ import type {
 import {
   analyzeProgram,
   describeType,
+  displayThrowableName,
   isNumberClass,
   libraryConstantsOf,
   numberClassNamed,
@@ -672,6 +673,13 @@ function returnTypeOf(method: MethodSymbol, subst?: ReadonlyMap<string, JavaType
   return formatJavaType(subst ? upperBound(substituteTypeParams(method.returnType, subst)) : method.returnType);
 }
 
+/** Key of the text about a class or its member. The library's texts do not describe own classes. */
+function docKeyOf(model: SemanticModel, className: string, member?: string): string {
+  const isOwn = model.classes.get(className)?.uri.startsWith("stdlib:") === false;
+  const name = isOwn ? "" : displayThrowableName(className);
+  return member === undefined ? name : `${name}.${member}`;
+}
+
 function formatClassHeader(cls: ClassSymbol): string {
   const tp =
     cls.typeParams.length > 0
@@ -1116,7 +1124,7 @@ export class JavaLanguageService {
           "field",
           `${formatJavaType(ft)} ${field.name}`,
           field.name,
-          `${cur.name}.${field.name}`,
+          docKeyOf(model, cur.name, field.name),
           boost,
         );
       }
@@ -1137,7 +1145,7 @@ export class JavaLanguageService {
           "method",
           sig,
           insertText,
-          `${cur.name}.${method.name}`,
+          docKeyOf(model, cur.name, method.name),
           boost + 5,
         );
       }
@@ -1254,7 +1262,7 @@ export class JavaLanguageService {
         "class",
         formatClassHeader(cls),
         cls.name,
-        cls.name,
+        docKeyOf(model, cls.name),
         25,
       );
     }
@@ -1319,10 +1327,10 @@ export class JavaLanguageService {
         }
         const sig = formatMethodSignature(sym.symbol, subst);
         const retType = callType ? formatJavaType(callType) : returnTypeOf(sym.symbol, subst);
-        const doc = SYMBOL_DOCS_DE[`${sym.symbol.className}.${sym.symbol.name}`];
+        const doc = SYMBOL_DOCS_DE[docKeyOf(model, sym.symbol.className, sym.symbol.name)];
         return {
           span: token.span,
-          signature: `${sym.symbol.className}.${sig}`,
+          signature: `${displayThrowableName(sym.symbol.className)}.${sig}`,
           typeName: retType,
           ...(doc !== undefined ? { documentationDe: doc } : {}),
         };
@@ -1339,8 +1347,11 @@ export class JavaLanguageService {
         const receiverType = receiver && model.exprTypes.get(model.nodeKey(uri, receiver.id));
         const isShared = builtin.startsWith("Wrapper.") && receiverType !== undefined;
         const methodName = findDirectToken(parent, TokenKind.Identifier)?.text ?? "";
-        const name = isShared ? `${typeToString(receiverType)}.${methodName}` : builtin;
-        const docKeys = [name, `Wrapper.${methodName}`, ...(methodName === "compareTo" ? ["Comparable.compareTo"] : [])];
+        // `Integer.max` is the method of `Math` with another name.
+        const receiverSym = receiver && model.resolvedSymbols.get(model.nodeKey(uri, receiver.id));
+        const isRenamed = builtin.startsWith("Math.") && receiverSym?.kind === "builtin_class";
+        const name = isShared ? `${typeToString(receiverType)}.${methodName}` : isRenamed ? `${receiverSym.className}.${methodName}` : builtin;
+        const docKeys = [name, builtin, `Wrapper.${methodName}`, ...(methodName === "compareTo" ? ["Comparable.compareTo"] : [])];
         const doc = docKeys.map((key) => SYMBOL_DOCS_DE[key]).find((text) => text !== undefined);
         return {
           span: token.span,
@@ -1364,7 +1375,7 @@ export class JavaLanguageService {
     if (parent.kind === SyntaxKind.TypeReference) {
       const cls = model.classes.get(token.text);
       if (cls) {
-        const doc = SYMBOL_DOCS_DE[cls.name];
+        const doc = SYMBOL_DOCS_DE[docKeyOf(model, cls.name)];
         return {
           span: token.span,
           signature: formatClassHeader(cls),
@@ -1392,7 +1403,7 @@ export class JavaLanguageService {
     ) {
       const cls = model.classes.get(token.text);
       if (cls) {
-        const doc = SYMBOL_DOCS_DE[cls.name];
+        const doc = SYMBOL_DOCS_DE[docKeyOf(model, cls.name)];
         return {
           span: token.span,
           signature: formatClassHeader(cls),
@@ -1525,26 +1536,26 @@ export class JavaLanguageService {
       }
       case "field": {
         const tn = formatJavaType(sym.symbol.type);
-        const doc = SYMBOL_DOCS_DE[`${sym.symbol.className}.${sym.symbol.name}`];
+        const doc = SYMBOL_DOCS_DE[docKeyOf(model, sym.symbol.className, sym.symbol.name)];
         return {
           span,
-          signature: `${sym.symbol.isStatic ? "static " : ""}${tn} ${sym.symbol.className}.${sym.symbol.name}`,
+          signature: `${sym.symbol.isStatic ? "static " : ""}${tn} ${displayThrowableName(sym.symbol.className)}.${sym.symbol.name}`,
           typeName: tn,
           ...(doc !== undefined ? { documentationDe: doc } : {}),
         };
       }
       case "method": {
-        const doc = SYMBOL_DOCS_DE[`${sym.symbol.className}.${sym.symbol.name}`];
+        const doc = SYMBOL_DOCS_DE[docKeyOf(model, sym.symbol.className, sym.symbol.name)];
         return {
           span,
-          signature: `${sym.symbol.className}.${formatMethodSignature(sym.symbol)}`,
+          signature: `${displayThrowableName(sym.symbol.className)}.${formatMethodSignature(sym.symbol)}`,
           typeName: formatJavaType(sym.symbol.returnType),
           ...(doc !== undefined ? { documentationDe: doc } : {}),
         };
       }
       case "class_ref": {
         const cls = model.classes.get(sym.className);
-        const doc = SYMBOL_DOCS_DE[sym.className];
+        const doc = SYMBOL_DOCS_DE[docKeyOf(model, sym.className)];
         return {
           span,
           signature: cls ? formatClassHeader(cls) : `class ${sym.className}`,
@@ -1998,7 +2009,7 @@ export class JavaLanguageService {
         seenKeys.add(key);
 
         const params = m.params.map((_, i) => parameterOf(m, i, subst));
-        const doc = SYMBOL_DOCS_DE[`${cur.name}.${m.name}`];
+        const doc = SYMBOL_DOCS_DE[docKeyOf(model, cur.name, m.name)];
         out.push({
           label: formatMethodSignature(m, subst),
           parameters: params,

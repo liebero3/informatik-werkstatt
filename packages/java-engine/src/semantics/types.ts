@@ -449,6 +449,11 @@ export function erasedType(t: JavaType): JavaType {
   return makeClassType(t.name);
 }
 
+/** What a type parameter `extends`, for all other types the type itself. */
+function withoutTypeParams(type: JavaType, rel: TypeRelations): JavaType {
+  return type.kind === "class" && type.typeParam !== undefined ? withoutTypeParams(rel.boundOf(type.typeParam), rel) : type;
+}
+
 /**
  * Check whether an explicit cast `(target) source` is valid in Java (JLS §5.5).
  */
@@ -464,8 +469,12 @@ export function canCast(
   if (isAssignable(target, source, rel)) return true;
   if (source.kind === "primitive" || source.kind === "null" || source.kind === "void") return false;
   if (target.kind === "primitive") {
-    // `(int) object` checks for an `Integer` and takes its value.
-    return !isWrapperType(source) && isAssignableStrict(source, WRAPPER_TYPES[target.name], rel);
+    // `(int) object` checks for an `Integer` and takes its value. Of a `T` it depends on what `T` extends.
+    const from = withoutTypeParams(source, rel);
+    // Something is a `Comparable<?>`, but nobody knows of what; as the limit of a `T` it takes them all (JLS §5.1.10).
+    const isCaptured =
+      from === source && from.kind === "class" && from.isMixture !== true && from.typeArgs?.some((arg) => arg.kind === "wildcard") === true;
+    return !isWrapperType(from) && !isCaptured && isAssignableStrict(from, WRAPPER_TYPES[target.name], rel);
   }
   const to = erasedType(target);
   const from = erasedType(source);
@@ -474,10 +483,11 @@ export function canCast(
     return canCast((target as typeof to).element, (source as typeof from).element, rel, isInterface, isFinalClass);
   }
   if (target.kind === "class" && source.kind === "class") {
-    if (target.typeParam === undefined && source.typeParam === undefined) {
-      const seen = rel.asSuper(source, target.name) ?? target;
-      const wanted = seen === target ? (rel.asSuper(target, source.name) ?? target) : target;
-      const other = seen === target ? source : seen;
+    const [ownTarget, ownSource] = [withoutTypeParams(target, rel), withoutTypeParams(source, rel)];
+    if (ownTarget.kind === "class" && ownSource.kind === "class") {
+      const seen = rel.asSuper(ownSource, ownTarget.name) ?? ownTarget;
+      const wanted = seen === ownTarget ? (rel.asSuper(ownTarget, ownSource.name) ?? ownTarget) : ownTarget;
+      const other = seen === ownTarget ? ownSource : seen;
       if (wanted.name === other.name && areDistinct(wanted, other, rel)) return false;
     }
     if (rel.isSubclass(target.name, source.name) || rel.isSubclass(source.name, target.name)) return true;

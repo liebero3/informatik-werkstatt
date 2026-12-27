@@ -77,7 +77,9 @@ export function diagTypeMismatch(
     lineIndex,
     nodeId,
     headline: `Typfehler: '${actual}' passt nicht zu erwartetem Typ '${expected}'.`,
-    message: `Hier wird ein Wert vom Typ '${expected}' erwartet, aber der Ausdruck hat den Typ '${actual}'.`,
+    message: `Hier wird ein Wert vom Typ '${expected}' erwartet, aber der Ausdruck hat den Typ '${actual}'.${
+      expected === actual ? " Beide heißen gleich, sind aber verschieden, zum Beispiel eine eigene Klasse und eine der Bibliothek." : ""
+    }`,
     explanationMarkdown:
       "Java ist statisch typisiert: Werte müssen zum erwarteten Typ passen oder explizit umgewandelt (gecastet) werden.",
     jlsRef: "JLS §5.2",

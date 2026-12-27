@@ -3273,9 +3273,9 @@ class JavaBytecodeCompiler {
     const saved = regs.currentTop;
     const [, code, message] = argNodes;
     const codeReg = regs.allocTemp();
-    this.compileExpression(fb, regs, code!, codeReg);
+    this.compileExpression(fb, regs, code!, codeReg, makeClassType("Executable"));
     const messageReg = regs.allocTemp();
-    if (message !== undefined) this.compileExpression(fb, regs, message, messageReg);
+    if (message !== undefined) this.compileExpression(fb, regs, message, messageReg, TYPE_STRING);
     else fb.emitABC(OpCode.LOAD_NULL, messageReg, 0, 0);
 
     const thrownReg = regs.allocWindow(1);
@@ -3667,7 +3667,7 @@ class JavaBytecodeCompiler {
     else if (sym.builtin === "Math.pow") hid = HostId.MATH_POW;
     else if (sym.builtin === "Math.floor") hid = HostId.MATH_FLOOR;
     else if (sym.builtin === "Math.ceil") hid = HostId.MATH_CEIL;
-    else if (sym.builtin === "Math.round") hid = HostId.MATH_ROUND;
+    else if (sym.builtin === "Math.round") hid = typesEqual(sym.returnType, TYPE_INT) ? HostId.MATH_ROUND_WHOLE : HostId.MATH_ROUND;
     else if (sym.builtin === "Math.sin") hid = HostId.MATH_SIN;
     else if (sym.builtin === "Math.cos") hid = HostId.MATH_COS;
     else if (sym.builtin === "Byte.parseByte") hid = HostId.BYTE_PARSE_BYTE;

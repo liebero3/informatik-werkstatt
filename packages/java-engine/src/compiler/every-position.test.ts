@@ -29,10 +29,15 @@ const OBJECTS_AND_CALLS: readonly string[] = [
   "someText()", "someChar()", "same(5)", "same('c')", "Place.<Object>same(5)", "nothingYet()", "number()", "larger(3, w)", "firstOf()", "firstOf(1, 'a')",
   "arrayOf(1, 2)", "sumOf(1, 2, 3)", "b ? w : 2.5", "b ? same(1) : 2.5", "!b ? null : L",
   "switch (x) { case 1 -> C; default -> 2L; }", "switch (x) { case 1 -> same(1); default -> 'a'; }",
+  "someFlag()", "comparable()", "Place.<String>nothingYet()", "b ? someText() : nothingYet()", "b ? number() : 5",
+  "switch (x) { case 1 -> someChar(); default -> nothingYet(); }",
 ];
 
+/** The rest of the class behind a method, for places that are not inside of one. */
+const outside = (code: string): string => `} ${code} int last() { return 0;`;
+
 /** `@` is the place of the expression, `STATE` shows all variables. */
-const POSITIONS: Readonly<Record<string, readonly string[]>> = {
+const POSITIONS: Record<string, readonly string[]> = {
   "the left side": [
     "@ = 1; return STATE;", '@ = "new"; return STATE;', "@ = null; return STATE;", "@ += 2; return STATE;",
     "@ ^= true; return STATE;", "@++; return STATE;", "--@; return STATE;", "int q = (@ = 5) + 1; return q + STATE;",
@@ -97,6 +102,27 @@ const POSITIONS: Readonly<Record<string, readonly string[]>> = {
   ],
 };
 
+/**
+ * Where an object or the result of a call goes to a place of a known type; `#` stands for that type.
+ * Here the workshop also has to compile everything Java compiles.
+ */
+const TYPED_PLACES: readonly string[] = [
+  `return show(value); ${outside("# value = @;")}`,
+  `return show(give()); ${outside("# give() { return @; }")}`,
+  `return show(take(1, @)); ${outside("Object take(int first, # value) { return value; }")}`,
+  `return show(takeAll(@)); ${outside("Object takeAll(#... values) { return values[0]; }")}`,
+  `value = @; return show(value); ${outside("# value;")}`,
+  `values[1] = @; return show(values[1]); ${outside("#[] values = new #[2];")}`,
+  "#[] q = {@}; return show(q[0]);", "return show(new #[][] {{@}}[0][0]);", "# q = b ? @ : @; return show(q);",
+  "# q = switch (x) { case 1: yield @; default: yield @; }; return show(q);",
+];
+const PLACE_TYPES = ["int", "long", "double", "char", "boolean", "String", "Integer", "Character", "Number", "Comparable<Integer>", "Object"];
+const KNOWN_TYPE = "a place of a known type";
+const otherPlaces = Object.values(POSITIONS).flat();
+POSITIONS[KNOWN_TYPE] = TYPED_PLACES.flatMap((place) =>
+  PLACE_TYPES.filter((type) => !type.includes("<") || !place.includes("#[]")).map((type) => place.replaceAll("#", type)),
+).filter((place) => !otherPlaces.includes(place));
+
 const VARIABLES = `int x = 1; long l = 7L; double d = 2.5; char c = 'c'; boolean b = true; String s = "text";
 int[] a = {1, 2, 0}; int[][] aa = {{1}, {2}}; Item o = new Item(); Object ob = "obj"; Integer w = 9;
 Box<String> box = new Box<>("inside"); Color color = Color.RED; final int FIXED = 65;`.replaceAll("\n", " ");
@@ -132,6 +158,8 @@ class Place extends Super {
   static <T extends Number> T number() { return null; }
   static <T extends String> T someText() { return (T) "2"; }
   static <T extends Character> T someChar() { return (T) (Character) 'C'; }
+  static <T extends Boolean> T someFlag() { return (T) (Boolean) true; }
+  static <T extends Comparable<T>> T comparable() { return (T) (Integer) 3; }
   static <T extends Comparable<T>> T larger(T v, T w) { return v.compareTo(w) > 0 ? v : w; }
   static <T> T firstOf(T... v) { return v.length == 0 ? null : v[0]; }
   static <T> T[] arrayOf(T... v) { return v; }
@@ -147,7 +175,10 @@ interface Combination {
 }
 
 const combinationsAt = (position: string): readonly Combination[] =>
-  [...EXPRESSIONS.flatMap((e) => [e, `(${e})`]), ...OBJECTS_AND_CALLS].map((expression) => ({ position, expression }));
+  [
+    ...(POSITIONS[KNOWN_TYPE]!.includes(position) ? [] : EXPRESSIONS.flatMap((e) => [e, `(${e})`])),
+    ...OBJECTS_AND_CALLS,
+  ].map((expression) => ({ position, expression }));
 
 /** A class per combination, together with the combination each line belongs to. */
 function programOf(combinations: readonly Combination[]): { source: string; combinationAt: Map<number, Combination> } {
@@ -166,7 +197,7 @@ function programOf(combinations: readonly Combination[]): { source: string; comb
     try { System.out.println(p.run() + "\\u0001"); } catch (Throwable e) { System.out.println("exception\\u0001"); }
   }
   public static void main(String[] args) {
-${combinations.map((_, i) => `    run(new Place${i}());`).join("\n")}
+${combinations.map((_, i) => `    try { run(new Place${i}()); } catch (Throwable e) { System.out.println("exception\\u0001"); }`).join("\n")}
   }
 }
 `;
@@ -280,6 +311,8 @@ describe("every expression in every position runs like in Java or is reported", 
       const wrong = results.filter(([c, output]) => output !== expectedOutput(c));
       expect(wrong.map(([c, output]) => ({ ...c, output, java: expectedOutput(c) ?? "does not compile" }))).toEqual([]);
       compiledInWorkshop += results.length;
+      const compiled = new Set(results.map(([c]) => c));
+      if (kind === KNOWN_TYPE) expect(all.filter((c) => expectedOutput(c) !== null && !compiled.has(c))).toEqual([]);
     });
   }
 
