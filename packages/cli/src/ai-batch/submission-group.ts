@@ -10,6 +10,8 @@ import type { AgentAssignmentContext, AgentLatestCheck, AgentSubmission } from "
 export interface SubmissionFile {
   readonly path: string;
   readonly sha256: string;
+  /** The server has replaced names in it. */
+  readonly redacted: boolean;
   /** Without line endings. */
   readonly lines: readonly string[];
   /** Numbers of the lines that are not blank, counted from 1. */
@@ -57,6 +59,7 @@ function prepareSubmission(
     files.push({
       path,
       sha256: file.sha256,
+      redacted: file.redacted,
       lines,
       codeLines: lines.flatMap((line, index) => (line === "" ? [] : [index + 1])),
     });
