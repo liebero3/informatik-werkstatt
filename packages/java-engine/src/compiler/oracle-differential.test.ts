@@ -3644,6 +3644,54 @@ const LANGUAGE_CASES: readonly (Pick<DifferentialCase, "name" | "expectException
       }
     `,
   },
+  {
+    name: "class names in the text of objects and arrays without toString()",
+    source: `
+      class Top { }
+      class Outer { static class Deep { } }
+      public class Main {
+        static class Inner { }
+        enum Color { RED }
+        static void show(Object o) {
+          String text = "" + o;
+          String same = o.toString() + String.valueOf(o);
+          System.out.println(text.substring(0, text.indexOf("@")) + " " + same.startsWith(text));
+        }
+        public static void main(String[] args) {
+          show(new Top()); show(new Inner()); show(new Outer.Deep());
+          show(new int[1]); show(new long[1]); show(new double[1]); show(new boolean[1]); show(new char[1]);
+          show(new String[1]); show(new int[1][1]); show(new Inner[1]); show(new Top[1][1]); show(new Color[1]); show(new Integer[1]);
+          java.util.ArrayList<Inner> list = new java.util.ArrayList<>();
+          list.add(new Inner());
+          String text = list.toString();
+          System.out.println(text.substring(0, text.indexOf("@")));
+        }
+      }
+    `,
+  },
+  {
+    name: "a class inside a generic class hides the type parameter of the same name",
+    source: `
+      class T { static int number = 1; }
+      class Box<M> {
+        static class M { static int number = 2; int x = 3; }
+        M content = new M();
+        int sum() { M m = new M(); return m.x + content.x + M.number; }
+      }
+      class Bag<S> {
+        S content;
+        Bag(S content) { this.content = content; }
+        int read() { int S = T.number; return S; }
+        boolean isT(Object o) { return o instanceof T; }
+      }
+      public class Main {
+        public static void main(String[] args) {
+          Bag<T> bag = new Bag<>(new T());
+          System.out.println(new Box<String>().sum() + " " + bag.read() + " " + bag.isT(bag.content) + " " + bag.isT(bag));
+        }
+      }
+    `,
+  },
 ];
 
 
@@ -3806,6 +3854,19 @@ const LANGUAGE_COMPILE_ERROR_CASES: readonly (readonly [name: string, declaratio
   ["a cast from an interface to an enum without it", "interface I { } enum E { A }", "I i = null; E e = (E) i;"],
   ["a cast from a String to an own interface", "interface I { }", 'I i = (I) "a";'],
   ["a cast from an own interface to Integer", "interface I { }", "I i = null; Integer n = (Integer) i;"],
+  ...[
+    "Object f() { return new T(); }",
+    "int f() { return T.number; }",
+    "int f() { return T.count(); }",
+    "int x = T.count();",
+    "static int f() { return T.count(); }",
+    "class Inner extends T { }",
+  ].map((member) => [`a type parameter as a class: ${member}`, `class T { static int number; static int count() { return 1; } } class Box<T> { ${member} }`, ""] as const),
+  ["a type parameter as a superclass", "class T { } class Box<T> extends T { }", ""],
+  ["a type parameter as an interface of a class", "interface T { } class Box<T> implements T { }", ""],
+  ["a type parameter as an interface of an interface", "interface T { } interface Box<T> extends T { }", ""],
+  ["a type parameter as an interface of a record", "interface T { } record Box<T>(int x) implements T { }", ""],
+  ["a type parameter as an enum", "enum T { A } class Box<T> { Object f() { return T.A; } }", ""],
   ["instanceof between arrays of unrelated classes", "class C { } class D { }", "C[] c = null; System.out.println(c instanceof D[]);"],
 ];
 
@@ -4004,6 +4065,28 @@ const EXCEPTION_CASES: typeof LANGUAGE_CASES = [
         public static void main(String[] args) {
           cast(new A()); cast(new A[1]); cast(new A[1][1]); cast(new int[1]); cast(new int[1][1]); cast("text"); cast(new String[1]);
           try { int[] a = (int[]) (Object) new A(); } catch (ClassCastException e) { show(e.getMessage()); }
+        }
+      }`,
+  },
+  {
+    name: "exceptions: class names in the messages of String.format",
+    source: `
+      class Exception extends RuntimeException { Exception(String text) { super(text); } }
+      public class Main {
+        static class Inner { }
+        static class MyError extends RuntimeException { }
+        enum Color { RED }
+        static void show(String format, Object o) {
+          try { System.out.println(String.format(format, o)); } catch (java.util.IllegalFormatException e) { System.out.println(e.getMessage()); }
+        }
+        public static void main(String[] args) {
+          show("%d", new java.io.IOException("x")); show("%d", new java.lang.Exception("x")); show("%d", new Exception("x"));
+          show("%d", new RuntimeException()); show("%d", new java.util.ArrayList<String>()); show("%d", new java.util.HashMap<String, Integer>());
+          show("%d", new StringBuilder("x")); show("%d", new Inner()); show("%c", new MyError()); show("%.2f", Color.RED); show("%d", "x");
+          show("%d", new int[1]); show("%d", new char[1]); show("%d", new int[1][1]);
+          try { String.format("%d", (Object) new Inner[1]); } catch (java.util.IllegalFormatException e) { System.out.println(e); }
+          try { String.format("%d", (Object) new String[1]); } catch (java.util.IllegalFormatException e) { System.out.println(e); }
+          try { String.format("%d", 1.5); } catch (java.util.IllegalFormatException e) { System.out.println(e); }
         }
       }`,
   },

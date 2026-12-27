@@ -66,6 +66,7 @@ import {
   diagStringEqualityWarning,
   diagSuperWithoutBody,
   diagTypeMismatch,
+  diagTypeParameterAsClass,
   diagUncheckableType,
   diagUnknownLabel,
   diagUnresolvedSymbol,
@@ -1579,7 +1580,7 @@ class SemanticAnalyzer {
         if (el.kind === TokenKind.Identifier && el.text === "permits") clause = "none";
       } else if (el instanceof SyntaxNode && el.kind === SyntaxKind.TypeReference) {
         const refName = this.extractTypeReferenceName(el);
-        if (refName.length > 0) {
+        if (refName.length > 0 && !this.reportTypeParameter(el, refName, uri, lineIndex)) {
           const typeArgs = this.resolveTypeArguments(el, uri, lineIndex, false);
           if (typeArgs !== undefined) superTypeArgs.set(refName, typeArgs);
           if (clause === "extends") {
@@ -1616,6 +1617,7 @@ class SemanticAnalyzer {
     };
     this.classes.set(className, cls);
 
+    this.hideTypeParametersBehindMembers(className);
     const body = findDirectChild(node, SyntaxKind.ClassBody);
     if (body !== null) {
       for (const member of body.children()) {
@@ -1688,7 +1690,7 @@ class SemanticAnalyzer {
         if (el.kind === TokenKind.LBrace) break;
       } else if (inImplements && el.kind === SyntaxKind.TypeReference) {
         const refName = this.extractTypeReferenceName(el);
-        if (refName.length > 0) {
+        if (refName.length > 0 && !this.reportTypeParameter(el, refName, uri, lineIndex)) {
           const typeArgs = this.resolveTypeArguments(el, uri, lineIndex, false);
           if (typeArgs !== undefined) superTypeArgs.set(refName, typeArgs);
           interfaceNames.push(refName);
@@ -1746,6 +1748,7 @@ class SemanticAnalyzer {
     }
 
     // Index explicit record body members
+    this.hideTypeParametersBehindMembers(recordName);
     const body = findDirectChild(node, SyntaxKind.ClassBody);
     if (body !== null) {
       for (const member of body.children()) {
@@ -1899,7 +1902,7 @@ class SemanticAnalyzer {
         if (el.kind === TokenKind.LBrace) break;
       } else if (inImplements && el.kind === SyntaxKind.TypeReference) {
         const refName = this.extractTypeReferenceName(el);
-        if (refName.length > 0) {
+        if (refName.length > 0 && !this.reportTypeParameter(el, refName, uri, lineIndex)) {
           const typeArgs = this.resolveTypeArguments(el, uri, lineIndex, false);
           if (typeArgs !== undefined) superTypeArgs.set(refName, typeArgs);
           interfaceNames.push(refName);
@@ -2467,6 +2470,26 @@ class SemanticAnalyzer {
     return this.resolveClassName(parts);
   }
 
+  /** The erased bound if `node`, which names the class `name`, means a type parameter: `T`, but not `Outer.T`. */
+  private typeParameterBound(node: SyntaxNode, name: string): string | undefined {
+    const isQualified = node.tokens().filter((t) => t.kind === TokenKind.Identifier).length > 1;
+    return isQualified ? undefined : this.activeTypeParams.get(name);
+  }
+
+  /** Reports a type parameter where Java needs a class. */
+  private reportTypeParameter(node: SyntaxNode, name: string, uri: FileUri, lineIndex: LineIndex): boolean {
+    if (this.typeParameterBound(node, name) === undefined) return false;
+    this.diagnostics.push(diagTypeParameterAsClass(uri, node.span, lineIndex, name, this.ownClassNames.has(name), node.id));
+    return true;
+  }
+
+  /** Inside `class Box<T> { class T { } }`, `T` is the class (JLS §6.4.1). */
+  private hideTypeParametersBehindMembers(className: string): void {
+    for (const name of [...this.activeTypeParams.keys()]) {
+      if (this.enclosingClassNames.get(name) === className) this.activeTypeParams.delete(name);
+    }
+  }
+
   /** `Outer.Inner` -> `Inner`, `java.io.IOException` -> `IOException`; unchanged if there is no such class. */
   private resolveClassName(parts: readonly string[]): string {
     const name = parts.join(".");
@@ -2559,7 +2582,7 @@ class SemanticAnalyzer {
       if (name === "Object") return TYPE_OBJECT;
 
       // Active class/interface generic type parameter (e.g. `ContentType` -> erased bound with `typeParam`)
-      const activeBound = this.activeTypeParams.get(name);
+      const activeBound = this.typeParameterBound(node, name);
       if (activeBound !== undefined) {
         return makeClassType(activeBound, undefined, name);
       }
@@ -2601,6 +2624,7 @@ class SemanticAnalyzer {
     for (const tp of cls.typeParams) {
       this.activeTypeParams.set(tp.name, tp.boundName);
     }
+    this.hideTypeParametersBehindMembers(cls.name);
     try {
       check();
     } finally {
@@ -3957,6 +3981,7 @@ class SemanticAnalyzer {
       );
       return TYPE_ERROR;
     }
+    if (isInFrontOfDot && this.reportTypeParameter(node, name, this.currentUri, this.currentLineIndex)) return TYPE_ERROR;
     if (this.classes.has(name)) {
       this.setResolvedSymbol(node.id, { kind: "class_ref", className: name });
       return makeClassType(name);
@@ -4616,6 +4641,12 @@ class SemanticAnalyzer {
 
     const typeNode = literal!.children()[0]!;
     const className = this.resolveClassName(dottedName(typeNode)?.split(".") ?? []);
+    const typeParamBound = this.activeTypeParams.get(typeNode.text().trim());
+    if (typeParamBound !== undefined) {
+      const bound = this.isThrowable(makeClassType(typeParamBound)) ? typeParamBound : null;
+      this.reportException(literal!, { kind: "typeParameterCaught", name: className, bound });
+      return TYPE_ERROR;
+    }
     if (className === "" || BUILTIN_CLASS_NAMES.has(className)) {
       this.reportException(literal!, { kind: "notThrowable", type: typeNode.text().trim(), place: "catch" });
       return TYPE_ERROR;
@@ -5296,6 +5327,7 @@ class SemanticAnalyzer {
 
     if (!typeNode) return TYPE_ERROR;
     const className = this.extractTypeReferenceName(typeNode);
+    if (this.reportTypeParameter(typeNode, className, this.currentUri, this.currentLineIndex)) return TYPE_ERROR;
 
     if (className === "String") {
       const [textType, ...furtherTypes] = argTypes;

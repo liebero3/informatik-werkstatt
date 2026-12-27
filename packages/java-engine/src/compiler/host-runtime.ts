@@ -28,6 +28,8 @@ import {
 import { createExceptionHost, type ExceptionHostOptions } from "./host-exceptions.js";
 import { createTextHostFunctions, DEFAULT_RANDOM_SEED, MAX_TEXT_LENGTH, nullArgument } from "./host-text.js";
 import { copyText } from "./java-chars.js";
+import type { CompiledJavaArtifact } from "./compiler.js";
+import { runtimeClassNameOf } from "./qualified-names.js";
 
 export const STRING_CLASS_ID = 0;
 export const STATICS_CLASS_ID = 1;
@@ -392,7 +394,7 @@ const MAX_LIVE_TEXT_CHARS = 64 * 1024 * 1024;
 
 export function createJavaHostRuntime(
   initialStringLiterals: readonly string[],
-  classNamesById: readonly string[],
+  { classNamesById, runtimeNames }: Pick<CompiledJavaArtifact, "classNamesById" | "runtimeNames">,
   options: JavaHostRuntimeOptions = {},
 ): JavaHostRuntime {
   let stringTable: string[] = [...initialStringLiterals];
@@ -695,16 +697,15 @@ export function createJavaHostRuntime(
       if (rec.classId === INTEGER_CLASS_ID) {
         return String(rec.fieldsNum[0]! | 0);
       }
-      const clsName = classNamesById[rec.classId] ?? `Class#${rec.classId}`;
-      return `${clsName}@${objId.toString(16)}`;
     }
-    return `[Array@${objId.toString(16)}]`;
+    return `${runtimeClassNameOf(rec, runtimeNames)}@${objId.toString(16)}`;
   }
 
   const hostFunctions: HostFunction[] = new Array<HostFunction>(HostId.HOST_COUNT);
 
   const textFunctions = createTextHostFunctions({
     classNamesById,
+    runtimeNames,
     integerClassId: INTEGER_CLASS_ID,
     randomSeed: options.randomSeed ?? DEFAULT_RANDOM_SEED,
     allocString: allocStringObj,
@@ -1770,6 +1771,7 @@ export function createJavaHostRuntime(
       ? createExceptionHost({
           ...options.exceptions,
           classNamesById,
+          runtimeNames,
           allocString: allocStringObj,
           readString: readStringOrNull,
           writeError: (ctx, text) => writeOutput(ctx, text, stderrChunks),

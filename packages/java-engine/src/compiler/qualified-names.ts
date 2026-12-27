@@ -8,6 +8,15 @@ import type { FileUri } from "../contracts/index.js";
 import { displayThrowableName, qualifiedThrowableName } from "../semantics/java-throwables.js";
 import type { ClassSymbol, JavaType, SemanticModel } from "../semantics/index.js";
 import { SyntaxKind, TokenKind, type SyntaxNode } from "../syntax/index.js";
+import { ArrayElementCode, HeapRecordKind, type HeapRecord } from "../vm/index.js";
+
+/** What `getClass().getName()` gives in Java for the objects of a program. */
+export interface RuntimeClassNames {
+  /** By class id, e.g. `java.io.IOException` or `Main$Node`. */
+  readonly classes: readonly string[];
+  /** For arrays of objects by their element code, from `ArrayElementCode.FIRST_OTHER` on. */
+  readonly arrays: readonly string[];
+}
 
 const TYPE_DECLARATIONS: readonly SyntaxKind[] = [
   SyntaxKind.ClassDecl,
@@ -101,4 +110,20 @@ export function runtimeClassName(type: JavaType, classNames: ReadonlyMap<string,
   if (element.kind === "array") return `[${runtimeClassName(element, classNames)}`;
   if (element.kind === "primitive") return `[${ARRAY_CODES[element.name]}`;
   return `[L${qualifiedTypeName(element, classNames, { isShort: false })};`;
+}
+
+/** Class name of an object or array of the running program; the only source for all texts that name it. */
+export function runtimeClassNameOf(rec: HeapRecord, names: RuntimeClassNames): string {
+  switch (rec.kind) {
+    case HeapRecordKind.OBJECT:
+      return names.classes[rec.classId]!;
+    case HeapRecordKind.DOUBLE_ARRAY:
+      return "[D";
+    case HeapRecordKind.LONG_ARRAY:
+      return "[J";
+    case HeapRecordKind.INT_ARRAY:
+      return rec.elementCode === ArrayElementCode.CHAR ? "[C" : rec.elementCode === ArrayElementCode.BOOLEAN ? "[Z" : "[I";
+    case HeapRecordKind.REF_ARRAY:
+      return names.arrays[rec.elementCode - ArrayElementCode.FIRST_OTHER] ?? "[Ljava.lang.String;";
+  }
 }

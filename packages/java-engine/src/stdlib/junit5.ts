@@ -18,7 +18,7 @@ import {
   type CompileAndRunOptions,
 } from "../compiler/index.js";
 import { analyzeProgram, type SourceFileInput } from "../semantics/index.js";
-import { VmTrapKind } from "../vm/index.js";
+import { VmTrapKind, type VmTrap } from "../vm/index.js";
 import { getStdlibSources, type StdlibInclusionOptions } from "./stdlib-sources.js";
 
 export { JUNIT_ASSERTIONS_SOURCE } from "./junit5-assertions.js";
@@ -51,8 +51,10 @@ export interface RunJUnitOptions
   extends Omit<CompileAndRunOptions, "debug" | "interactiveInput" | "deltaRingCapacity" | "timeLimitMs">,
     Omit<StdlibInclusionOptions, "includeAssertions"> {}
 
-/** Exceptions that mean a wrong result; all others are errors of the program. */
-const FAILURE_KINDS: readonly string[] = [VmTrapKind.AssertionFailedError, "AssertionError"];
+/** A failed assertion means a wrong result; all other exceptions are errors of the program. */
+function isFailedAssertion(trap: VmTrap): boolean {
+  return trap.isFailedAssertion ?? trap.kind === VmTrapKind.AssertionFailedError;
+}
 
 function normalizeInputs(files: string | readonly SourceFileInput[]): readonly SourceFileInput[] {
   return typeof files === "string" ? [{ uri: "ws:///Tests.java", source: files }] : files;
@@ -194,12 +196,12 @@ export function runJUnitTests(
       });
     } else if (exec.exitStatus === "trap") {
       failed++;
-      if (exec.trap !== undefined && FAILURE_KINDS.includes(exec.trap.kind)) {
+      if (exec.trap !== undefined && isFailedAssertion(exec.trap)) {
         cases.push({
           className: tc.className,
           methodName: tc.methodName,
           status: "failed",
-          message: exec.trap.message,
+          message: exec.trap.message || exec.trap.kind,
           durationMs,
         });
       } else {

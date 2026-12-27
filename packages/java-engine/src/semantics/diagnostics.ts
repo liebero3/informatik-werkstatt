@@ -133,6 +133,30 @@ export function diagUnresolvedSymbol(
   });
 }
 
+/** `new T()`, `T.f()` or `extends T` inside `class Box<T>`, even next to an own class `T` (JLS §6.4.1). */
+export function diagTypeParameterAsClass(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  name: string,
+  hidesClass: boolean,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J201",
+    category: "TYPE_MISMATCH",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Hier muss eine Klasse stehen, '${name}' ist aber ein Typparameter.`,
+    message: hidesClass
+      ? `'${name}' in spitzen Klammern verdeckt deine Klasse '${name}'. Gib dem Typparameter einen anderen Namen.`
+      : `Wofür '${name}' steht, ist erst bekannt, wenn ein Objekt erzeugt wird. Verwende den Namen einer Klasse.`,
+    jlsRef: "JLS §4.4",
+  });
+}
+
 /** A method or class that Java has but the workshop does not; the learner did not misspell it. */
 function diagUnsupportedJavaApi(
   uri: FileUri,

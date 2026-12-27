@@ -24,7 +24,7 @@ const assertThrowsMethods = (throwable: string): string => `
       fail(fmt(message, "Expected " + expected + " to be thrown, but nothing was thrown."));
     }
     fail(fmt(message, "Unexpected exception type thrown, expected: <" + expected
-      + "> but was: <" + OideInternal.className(actual) + ">"));
+      + "> but was: <" + OideInternal.className(actual).replace('$', '.') + ">"));
   }
 `;
 
