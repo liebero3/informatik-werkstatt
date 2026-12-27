@@ -167,6 +167,12 @@ test.describe("Struktogramm storage safety", () => {
     await expect(editor.getByText("schritt 140").first()).toBeAttached();
     await page.waitForTimeout(AUTOSAVE_SETTLE_MS);
 
+    // Opening the broken file again shows its text without another attempt to load it.
+    await page.getByText("defekt.json").first().click();
+    await expect(page.getByLabel("Dateiinhalt")).toHaveText(UNDRAWABLE_DIAGRAM);
+    await page.waitForTimeout(500);
+    expect(loadFailures).toHaveLength(1);
+
     expect(writes).toEqual([]);
     const stored = await readStoredWorkspace(request, task);
     expect(stored.files.find((f) => f.path === "hinweise.md")?.content).toBe(note);

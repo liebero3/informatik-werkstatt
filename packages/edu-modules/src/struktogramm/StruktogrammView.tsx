@@ -337,12 +337,24 @@ export function StruktogrammView({
     [mountElement],
   );
 
+  // While editing, a diagram can outgrow the limits that apply to opening it.
+  const outgrown =
+    !parsed.ok && elementRef.current !== null && isSameDiagram(value, syncedValueRef.current);
+  const unreadable = (!parsed.ok && !outgrown) || value === failedValue;
+
   // A `value` that did not come from this editor is another document (e.g. a different file).
   // Toggling the Beamer opt-out leaves the diagram as it is, so the editor stays.
   // Any other document gets a fresh element, because the old one keeps its tree when the new
   // document has none and may still have a parse timer running. This is a layout effect so that
   // no edit of the old document can reach the new `onChange` in between.
   useLayoutEffect(() => {
+    if (unreadable) {
+      // The host is gone from the page, but its cleanup only runs after the next paint.
+      teardownRef.current?.();
+      teardownRef.current = null;
+      containerRef.current = null;
+      return;
+    }
     const container = containerRef.current;
     if (container === null || value === syncedValueRef.current) {
       return;
@@ -353,7 +365,7 @@ export function StruktogrammView({
     }
     teardownRef.current?.();
     teardownRef.current = mountElement(container);
-  }, [mountElement, value]);
+  }, [mountElement, unreadable, value]);
 
   // View settings are changed in place, so the editor keeps its Undo/Redo stack (#104).
   useEffect(() => {
@@ -366,11 +378,7 @@ export function StruktogrammView({
     );
   }, [hideCodePane, pseudocodeLock, readOnly, updateElement]);
 
-  // While editing, a diagram can outgrow the limits that apply to opening it.
-  const outgrown =
-    !parsed.ok && elementRef.current !== null && isSameDiagram(value, syncedValueRef.current);
-
-  if ((!parsed.ok && !outgrown) || value === failedValue) {
+  if (unreadable) {
     return (
       <UnreadableStruktogramm
         value={value}
