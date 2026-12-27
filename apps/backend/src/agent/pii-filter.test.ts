@@ -585,6 +585,29 @@ describe("pseudonymising submissions", () => {
     );
   });
 
+  it("hides a class in reports that the files only mention in replaced form", () => {
+    const pseudonymizer = new SubmissionPseudonymizer(new NameIndex(PEOPLE), 1);
+    const [main] = pseudonymizer.redactFiles([
+      { path: "Main.java", content: "// vorher in AnnaLoesung.java\nclass Main {}" },
+    ]);
+    expect(main!.content).toContain("Person1Loesung.java");
+    expect(pseudonymizer.redactReport("AnnaLoesung.test1")).toBe("Person1Loesung.test1");
+  });
+
+  it("names files in reports the way the list does, and hides those that are gone", () => {
+    const pseudonymizer = new SubmissionPseudonymizer(new NameIndex(PEOPLE), 1);
+    const paths = ["Anna/Main.java", "anna/Main.java", "Queue.java"];
+    const files = pseudonymizer.redactFiles([
+      ...paths.map((path) => ({ path, content: "" })),
+      { path: "mueller/MaxHeap.java", content: "", keepPath: true },
+    ]);
+    expect(paths.map((path) => pseudonymizer.redactReportPath(path))).toEqual(
+      files.slice(0, 3).map((file) => file.path),
+    );
+    expect(pseudonymizer.redactReportPath("mueller/MaxHeap.java")).toBe("mueller/MaxHeap.java");
+    expect(pseudonymizer.redactReportPath("mueller/Queue.java")).toBe("Person2/Queue.java");
+  });
+
   it("knows a surname in the spelling of everybody who has it", () => {
     const people = [person(1, "Tom", "Mcdonald"), person(2, "Tim", "McDonald")];
     for (const spelling of ["Mcdonald", "McDonald", "MCDONALD"]) {

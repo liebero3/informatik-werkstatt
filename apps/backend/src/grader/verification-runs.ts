@@ -132,11 +132,17 @@ export interface VerificationRun extends VerificationDetails {
   readonly failedTests: number;
 }
 
-/** The run that has the details. `redactText` is applied to every text learners can influence. */
+/** Replaces names in what learners can influence. */
+export interface ReportFilter {
+  readonly text: (text: string) => string;
+  readonly path: (path: string) => string;
+}
+
+/** The run that has the details. */
 export function readLatestVerificationRun(
   db: DatabaseSync,
   workspaceId: number,
-  redactText: (text: string) => string,
+  filter: ReportFilter,
 ): VerificationRun | null {
   const row = db
     .prepare(
@@ -160,16 +166,16 @@ export function readLatestVerificationRun(
   const details = JSON.parse(row.details_json) as VerificationDetails;
   return {
     ...details,
-    summary: redactText(details.summary),
+    summary: filter.text(details.summary),
     tests: details.tests.map((test) => ({
       ...test,
-      name: redactText(test.name),
-      ...(test.message !== undefined ? { message: redactText(test.message) } : {}),
+      name: filter.text(test.name),
+      ...(test.message !== undefined ? { message: filter.text(test.message) } : {}),
     })),
     diagnostics: details.diagnostics.map((diagnostic) => ({
       ...diagnostic,
-      message: redactText(diagnostic.message),
-      ...(diagnostic.file !== undefined ? { file: redactText(diagnostic.file) } : {}),
+      message: filter.text(diagnostic.message),
+      ...(diagnostic.file !== undefined ? { file: filter.path(diagnostic.file) } : {}),
     })),
     checkedAt: row.created_at,
     state: row.state_sha256,

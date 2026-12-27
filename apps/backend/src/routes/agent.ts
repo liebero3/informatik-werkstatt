@@ -64,6 +64,7 @@ import {
   type Redaction,
 } from "../agent/pii-filter.js";
 import { readStarterFiles } from "../courses/assignment-files.js";
+import type { ReportFilter } from "../grader/verification-runs.js";
 
 const K_ANONYMITY_MIN_COHORT = 5;
 
@@ -345,7 +346,8 @@ export function resolveAccessibleAssignment(
       message: `Several courses have this assignment; add courseSlug (one of: ${courses})`,
     };
   }
-  return found[0] ?? checked[0] ?? NOT_FOUND;
+  // An exam that must not be known does not hide the reason for another assignment.
+  return found[0] ?? checked.find((result) => result !== NOT_FOUND) ?? NOT_FOUND;
 }
 
 /** Answers a request for an assignment the key may not see. */
@@ -362,8 +364,8 @@ interface PseudonymizedSubmission {
   readonly files: readonly SubmissionFile[];
   /** Replaces names in other texts about this submission. */
   readonly redactText: (text: string) => string;
-  /** The same for messages of an earlier check. */
-  readonly redactReport: (text: string) => string;
+  /** The same for the results of an earlier check. */
+  readonly reportFilter: ReportFilter;
 }
 
 interface SubmissionFile {
@@ -425,7 +427,10 @@ export function createSubmissionReader(
     return {
       files,
       redactText: (text) => pseudonymizer.redactText(text),
-      redactReport: (text) => pseudonymizer.redactReport(text),
+      reportFilter: {
+        text: (text) => pseudonymizer.redactReport(text),
+        path: (path) => pseudonymizer.redactReportPath(path),
+      },
     };
   };
 }

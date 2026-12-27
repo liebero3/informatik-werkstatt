@@ -615,7 +615,7 @@ export class SubmissionPseudonymizer {
   private readonly ownerId: number;
   private renamedFiles: RenamedFiles | undefined;
   private renamedStems: ReadonlyMap<string, string> = new Map();
-  private contents: readonly string[] = [];
+  private redactions: readonly Redaction[] = [];
 
   constructor(index: NameIndex, ownerId: number) {
     this.index = index;
@@ -668,11 +668,11 @@ export class SubmissionPseudonymizer {
     this.renamedFiles =
       renamedPaths.size > 0 ? new RenamedFiles([...renamedPaths, ...renamedNames]) : undefined;
     this.renamedStems = renamedStems;
-    this.contents = files.map((file) => file.content);
-    return files.map(
+    this.redactions = files.map(
       (file, position) =>
         new Redaction(file, paths[position]!, this.findEdits(file, renamedStems)),
     );
+    return this.redactions;
   }
 
   /** Free text such as console output. In "prose" a label also marks unknown names: "Autor: …". */
@@ -682,13 +682,14 @@ export class SubmissionPseudonymizer {
 
   /**
    * Text about the program, such as compiler errors. It may be older than the files and name a
-   * class like `AnnaLoesung` that none of them has any more.
+   * class like `AnnaLoesung` that none of them shows any more.
    */
   redactReport(text: string): string {
     const stems = new Map(this.renamedStems);
     for (const [word] of text.matchAll(IDENTIFIER_RE)) {
       const isCompound = wordsOf(word, CAMEL_WORD_RE).length > 1;
-      if (isCompound && !stems.has(word) && !this.contents.some((own) => own.includes(word))) {
+      const isShown = () => this.redactions.some(({ content }) => content.includes(word));
+      if (isCompound && !stems.has(word) && !isShown()) {
         const shown = this.redactPath(word);
         if (shown !== word) {
           stems.set(word, shown);
@@ -696,6 +697,12 @@ export class SubmissionPseudonymizer {
       }
     }
     return applyEdits(text, this.findSegmentEdits(text, "string", "prose", stems));
+  }
+
+  /** The file a report is about, under the name the agent sees. It may be gone, too. */
+  redactReportPath(path: string): string {
+    const file = this.redactions.find(({ originalPath }) => originalPath === path);
+    return file?.path ?? this.redactPath(path);
   }
 
   redactPath(path: string): string {

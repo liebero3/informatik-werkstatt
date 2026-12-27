@@ -40,7 +40,11 @@ import {
   readStarterFiles,
 } from "../courses/assignment-files.js";
 import type { DatabaseManager } from "../db/database-manager.js";
-import { readLatestVerificationRun, readWorkspaceState } from "../grader/verification-runs.js";
+import {
+  readLatestVerificationRun,
+  readWorkspaceState,
+  type ReportFilter,
+} from "../grader/verification-runs.js";
 import {
   AI_OPT_OUT_MESSAGE,
   AI_OPT_OUT_SQL,
@@ -251,9 +255,9 @@ function describeAssignment(
 function readLatestCheck(
   db: DatabaseSync,
   workspaceId: number,
-  redactReport: (text: string) => string,
+  reportFilter: ReportFilter,
 ): AgentLatestCheck | null {
-  const run = readLatestVerificationRun(db, workspaceId, redactReport);
+  const run = readLatestVerificationRun(db, workspaceId, reportFilter);
   if (run === null) {
     return null;
   }
@@ -440,7 +444,7 @@ export function registerAgentAssignmentRoutes(
         const isUnchanged = createStarterComparison(db, assignment);
         const readSubmission = createSubmissionReader(db, assignment);
         const submissions = page.map(({ head, contentRevision, pending }): AgentSubmission => {
-          const { files, redactReport } = readSubmission(head.id, head.ownerId);
+          const { files, reportFilter } = readSubmission(head.id, head.ownerId);
           return {
             submissionId: submissionIdOf(ctx, assignment.id, head.id),
             moduleKind: head.kind,
@@ -449,7 +453,7 @@ export function registerAgentAssignmentRoutes(
             showcaseOptOut: head.showcaseOptOut,
             unchangedFromStarter: isUnchanged(head),
             pending,
-            latestCheck: readLatestCheck(db, head.id, redactReport),
+            latestCheck: readLatestCheck(db, head.id, reportFilter),
             files: files.map(({ redaction, readOnly, sha256, updatedAt }) => ({
               path: { untrusted: redaction.path },
               content: { untrusted: redaction.content },

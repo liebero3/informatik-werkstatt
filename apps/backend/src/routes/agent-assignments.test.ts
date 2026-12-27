@@ -309,6 +309,12 @@ describe("Agent-API: assignments, context and resuming a run", () => {
       expect(res.statusCode, res.body).toBe(403);
       expect(res.json()).toMatchObject({ code: "course_not_allowed" });
       expect((await ask(`/assignments/${foreignId}/context`)).statusCode).toBe(404);
+
+      // Nor does an exam show up by changing the answer.
+      await createAssignment(courseId, "q1-lds/probe", { preset: "exam" });
+      await createAssignment(await createCourse("2026-27/q1-gk3"), "q1-lds/probe");
+      const besideExam = await ask("/assignments/q1-lds%2Fprobe/context", undefined, elsewhere);
+      expect(besideExam.json()).toMatchObject({ code: "course_not_allowed" });
       expect((await list()).assignments.map((a) => a.assignmentId)).not.toContain(String(foreignId));
     });
 
@@ -732,12 +738,16 @@ describe("Agent-API: assignments, context and resuming a run", () => {
         const wsId = (await open(anna)).id;
         record(wsId, stateOf(wsId), {
           ...TIMEOUT,
-          diagnostics: [{ severity: "info", message: "Hallo info", file: "Queue.java", line: 1 }],
+          diagnostics: [
+            { severity: "info", message: "Hallo info", file: "Queue.java", line: 1 },
+            { severity: "info", message: "Weg", file: "annabell/Queue.java" },
+          ],
         });
         const latest = (await check())!;
         expect(latest.errorCode).toBe("timeout");
         expect(latest.details.untrusted.diagnostics).toEqual([
           { severity: "info", message: "Hallo Person 2", file: "Queue.java", line: 1 },
+          { severity: "info", message: "Weg", file: "Person1/Queue.java" },
         ]);
       });
 
