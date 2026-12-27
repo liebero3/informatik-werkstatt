@@ -31,6 +31,21 @@ describe("@oide/java-engine/lsp — JavaLanguageService", () => {
       expect(enqueueItem?.detail).toContain("enqueue(String");
     });
 
+    it("keeps the types of a list chosen by `c ? a : b` or `switch`", () => {
+      for (const code of ["a.", "b.", "(args.length == 0 ? q : null)."]) {
+        const source = `public class Main {
+  public static void main(String[] args) {
+    Queue<String> q = new Queue<>();
+    var a = args.length == 0 ? q : null;
+    var b = switch (args.length) { case 0 -> q; default -> null; };
+    ${code}
+  }
+}`;
+        const items = lsp.getCompletions(URI, source, source.lastIndexOf(code) + code.length);
+        expect(items.find((i) => i.label === "front")?.detail, code).toContain("String front()");
+      }
+    });
+
     it("completes the variables of a static block", () => {
       const source = `public class Main {
   static int[] squares = new int[5];

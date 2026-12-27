@@ -86,7 +86,7 @@ import {
   simpleNameOfJavaClass,
 } from "./java-api.js";
 import { ConstantExpressions, type ConstantValue } from "./constant-expressions.js";
-import { calledConstructor, findDeclarationProblems, findFieldsWithoutValue, findSwitchProblems } from "./structure-rules.js";
+import { calledConstructor, findDeclarationProblems, findFieldsWithoutValue, findSwitchProblems, isOwnName } from "./structure-rules.js";
 import { hasBody, MethodResolver } from "./method-resolution.js";
 import {
   binaryNumericPromotion,
@@ -1065,12 +1065,6 @@ function isStatementExpression(node: SyntaxNode): boolean {
     default:
       return false;
   }
-}
-
-/** `A` or `Color.RED`, without any call that would have to run (JLS §6.5). */
-function isName(node: SyntaxNode): boolean {
-  if (node.kind === SyntaxKind.IdentifierExpr) return true;
-  return node.kind === SyntaxKind.MemberAccessExpr && isName(node.children()[0]!);
 }
 
 /** The value of a `switch` goes to the parameter of a method, where Java converts no `int` to `char` (JLS §5.3). */
@@ -2606,7 +2600,11 @@ class SemanticAnalyzer {
       );
     }
     if (cls.isInterface) return;
-    for (const { field, ctor } of findFieldsWithoutValue(cls)) {
+    const fieldOf = ({ id }: SyntaxNode): FieldSymbol | null => {
+      const symbol = this.resolvedSymbols.get(makeNodeKey(cls.uri, id));
+      return symbol?.kind === "field" ? symbol.symbol : null;
+    };
+    for (const { field, ctor } of findFieldsWithoutValue(cls, fieldOf)) {
       const place = ctor ?? field;
       this.diagnostics.push(diagFinalWithoutValue(this.currentUri, place.span, this.currentLineIndex, field.name, place.nodeId));
     }
@@ -3250,7 +3248,8 @@ class SemanticAnalyzer {
   private checkSwitchStructure(switchBlock: SyntaxNode): void {
     const keyOf = (caseExpr: SyntaxNode): string | null => {
       const symbol = this.resolvedSymbols.get(makeNodeKey(this.currentUri, withoutParentheses(caseExpr).id));
-      if (symbol?.kind === "field" && this.classes.get(symbol.symbol.className)?.isEnum === true) return symbol.symbol.name;
+      const enumCls = symbol?.kind === "field" ? this.classes.get(symbol.symbol.className) : undefined;
+      if (symbol?.kind === "field" && enumCls !== undefined && this.isEnumConstant(caseExpr, enumCls)) return symbol.symbol.name;
       const constant = this.constants.valueOf(this.currentUri, caseExpr);
       return constant === null ? null : String(constant.value);
     };
@@ -3323,8 +3322,11 @@ class SemanticAnalyzer {
 
   /** `node`, which is already checked, names a constant of `enumCls`, only `name` if it is given. */
   private isEnumConstant(node: SyntaxNode, enumCls: ClassSymbol, name?: string): boolean {
-    if (!isName(withoutParentheses(node))) return false;
-    const symbol = this.resolvedSymbols.get(makeNodeKey(this.currentUri, withoutParentheses(node).id));
+    const label = withoutParentheses(node);
+    const symbolOf = ({ id }: SyntaxNode): ResolvedSymbol | undefined => this.resolvedSymbols.get(makeNodeKey(this.currentUri, id));
+    // Only the name of the enum may stand in front, nothing that has a value (JLS §14.11.1).
+    if (label.kind !== SyntaxKind.IdentifierExpr && symbolOf(label.children()[0]!)?.kind !== "class_ref") return false;
+    const symbol = symbolOf(label);
     if (symbol?.kind !== "field" || symbol.symbol.className !== enumCls.name) return false;
     const constant = enumCls.enumConstants?.find((c) => c.name === symbol.symbol.name);
     return constant !== undefined && (name === undefined || constant.name === name);
@@ -3582,7 +3584,7 @@ class SemanticAnalyzer {
           return this.setNodeType(node.id, TYPE_ERROR);
         }
         if (this.reportLoneSuper(node)) return this.setNodeType(node.id, TYPE_ERROR);
-        return this.setNodeType(node.id, this.superType(this.currentClass, this.currentClass.superClassName));
+        return this.setNodeType(node.id, this.superclassType(this.currentClass, node));
       }
 
       case SyntaxKind.IdentifierExpr:
@@ -3799,6 +3801,21 @@ class SemanticAnalyzer {
     return name === null ? TYPE_OBJECT : makeClassType(name, cls.superTypeArgs.get(name));
   }
 
+  /** The type of `super` in `cls`. */
+  private superclassType(cls: ClassSymbol, node: SyntaxNode): JavaType {
+    if (!cls.isInterface) return this.superType(cls, cls.superClassName);
+    this.diagnostics.push(
+      diagNotAllowed(this.currentUri, this.currentLineIndex, {
+        span: node.span,
+        nodeId: node.id,
+        headline: `'super' gibt es im Interface '${cls.name}' nicht.`,
+        message: "Ein Interface hat keine Oberklasse. Die default-Methode eines anderen Interfaces rufst du mit 'Name.super.methode()' auf.",
+        jlsRef: "JLS §15.11.2",
+      }),
+    );
+    return TYPE_ERROR;
+  }
+
   /** `super` is no value, it only stands in front of a dot or of the arguments for a constructor. */
   private reportLoneSuper(node: SyntaxNode): boolean {
     if (node.parent?.kind === SyntaxKind.MemberAccessExpr || node.parent?.kind === SyntaxKind.CallExpr) return false;
@@ -3818,7 +3835,7 @@ class SemanticAnalyzer {
     if (keyword.kind === TokenKind.SuperKeyword && this.reportLoneSuper(node)) return TYPE_ERROR;
     if (cls !== null && !this.currentIsStatic) {
       if (name === cls.name) {
-        return keyword.kind === TokenKind.ThisKeyword ? makeClassType(name) : this.superType(cls, cls.superClassName);
+        return keyword.kind === TokenKind.ThisKeyword ? makeClassType(name) : this.superclassType(cls, node);
       }
       // An interface another superclass or interface already extends does not count (JLS §15.12.1).
       const isDirect =
@@ -4306,19 +4323,21 @@ class SemanticAnalyzer {
         if (this.reportPrivateMethod(node, recvType.name, methodName, memberTok.span)) return TYPE_ERROR;
 
         const signature = [...OBJECT_METHOD_TYPES.keys()].find((key) => key.startsWith(`${methodName}(`));
-        if (recvNode.kind === SyntaxKind.SuperExpr && this.currentClass?.isRecord === true && signature !== undefined) {
+        const isQualifiedSuper = qualifiedSelfKeyword(recvNode)?.kind === TokenKind.SuperKeyword;
+        const isInterfaceSuper = isQualifiedSuper && this.classes.get(recvType.name)?.isInterface === true;
+        const isSuper = isQualifiedSuper || recvNode.kind === SyntaxKind.SuperExpr;
+        if (isSuper && !isInterfaceSuper && this.currentClass?.isRecord === true && signature !== undefined) {
           // `Record` declares these methods without a body.
           this.diagnostics.push(
             diagSuperWithoutBody(this.currentUri, memberTok.span, this.currentLineIndex, "Record", signature, node.id),
           );
           return TYPE_ERROR;
         }
-        const withoutBody =
-          qualifiedSelfKeyword(recvNode)?.kind === TokenKind.SuperKeyword && this.classes.get(recvType.name)?.isInterface
-            ? this.findInSuperclasses(recvType.name, (c) =>
-                c.methods.find((m) => m.name === methodName && OBJECT_METHOD_TYPES.has(methodSignatureKey(m.name, m.params))),
-              )
-            : undefined;
+        const withoutBody = isInterfaceSuper
+          ? this.findInSuperclasses(recvType.name, (c) =>
+              c.methods.find((m) => m.name === methodName && OBJECT_METHOD_TYPES.has(methodSignatureKey(m.name, m.params))),
+            )
+          : undefined;
         if (withoutBody !== undefined) {
           this.diagnostics.push(
             diagSuperWithoutBody(
@@ -4829,6 +4848,12 @@ class SemanticAnalyzer {
       seen,
       new Map(cls.typeParams.slice(0, typeArgs.length).map((tp, i) => [tp.name, typeArgs[i]!])),
     );
+  }
+
+  /** `type` as its superclass or interface `name`, e.g. `Box<String>` for a class that extends it. */
+  private asSuperType(type: JavaType, name: string): JavaType {
+    const params = this.classes.get(name)?.typeParams ?? [];
+    return makeClassType(name, params.map((tp) => this.memberType(type, name, makeClassType(tp.boundName, undefined, tp.name))));
   }
 
   private paramTypes(receiver: JavaType, method: MethodSymbol): readonly JavaType[] {
@@ -5440,8 +5465,6 @@ class SemanticAnalyzer {
       return false;
     }
     // A `final` field gets its value once, as `x = 1` or `this.x = 1`, never as `other.x`, `A.x` or `x++` (JLS §16).
-    const isOwnName =
-      lhsNode.kind === SyntaxKind.IdentifierExpr || withoutParentheses(lhsNode.children()[0]!).kind === SyntaxKind.ThisExpr;
     if (sym?.kind === "local" && sym.symbol.isFinal) {
       this.diagnostics.push(
         diagFinalMutation(this.currentUri, lhsNode.span, this.currentLineIndex, sym.symbol.name, lhsNode.id),
@@ -5451,7 +5474,7 @@ class SemanticAnalyzer {
       sym.symbol.isFinal &&
       (!isPlainAssignment ||
         this.isBehindThisCall ||
-        !isOwnName ||
+        !isOwnName(lhsNode) ||
         this.assignableFinals !== (sym.symbol.isStatic ? "static" : "instance") ||
         sym.symbol.className !== this.currentClass?.name ||
         sym.symbol.initializerNode !== null ||
@@ -5500,7 +5523,7 @@ class SemanticAnalyzer {
 
   private isFinalClass(name: string): boolean {
     const cls = this.classes.get(name);
-    if (cls === undefined) return name === "String" || name === "Integer";
+    if (cls === undefined) return BUILTIN_CLASS_NAMES.has(name) && name !== "Object";
     return cls.isFinal || cls.isRecord === true || cls.isEnum === true;
   }
 
@@ -5708,8 +5731,9 @@ class SemanticAnalyzer {
       }
     }
     const fitsAll = (candidate: JavaType): boolean => wrapped.every((t) => isAssignable(candidate, t, isSub));
-    const superTypes = wrapped[0]!.kind === "class" ? this.superTypesOf(wrapped[0]!.name) : [];
-    return wrapped.find(fitsAll) ?? superTypes.map((name) => makeClassType(name)).find(fitsAll) ?? TYPE_OBJECT;
+    const [one] = wrapped;
+    const superTypes = one?.kind === "class" ? this.superTypesOf(one.name).map((name) => this.asSuperType(one, name)) : [];
+    return wrapped.find(fitsAll) ?? superTypes.find(fitsAll) ?? TYPE_OBJECT;
   }
 
   /** Superclasses, nearest first, then the interfaces of all of them. */

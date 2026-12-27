@@ -54,7 +54,8 @@ const PRIMITIVE_TYPES: Readonly<Record<PrimitiveName, JavaType>> = {
 /** The type without what only matters while its expression is checked. */
 export function settledType(type: JavaType): JavaType {
   if (choicesOf(type) === undefined) return type;
-  return type.kind === "primitive" ? PRIMITIVE_TYPES[type.name] : makeClassType(typeToString(type));
+  if (type.kind === "primitive") return PRIMITIVE_TYPES[type.name];
+  return type.kind === "class" ? makeClassType(type.name, type.typeArgs, type.typeParam) : type;
 }
 
 export function choicesOf(type: JavaType): readonly JavaType[] | undefined {

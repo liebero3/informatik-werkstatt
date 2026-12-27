@@ -2,6 +2,23 @@ import { describe, expect, it } from "vitest";
 import { analyzeProgram } from "./analyzer.js";
 
 describe("@oide/java-engine/semantics", () => {
+  // javac also takes `c.RED` and `h.c.RED`, against JLS §14.11.1: they look like values but Java never reads them.
+  it("only allows the name of the enum in front of a constant behind case", () => {
+    const codesFor = (label: string): readonly string[] =>
+      analyzeProgram([
+        {
+          uri: "ws:///Main.java",
+          source: `
+            enum Color { RED, BLUE }
+            class Holder { Color c; }
+            class Main { void f(Color c, Holder h) { switch (c) { case ${label}: break; case BLUE: } } }
+          `,
+        },
+      ]).diagnostics.map((d) => d.code);
+    for (const label of ["RED", "Color.RED", "(Color.RED)"]) expect(codesFor(label), label).toEqual([]);
+    for (const label of ["c.RED", "h.c.RED", "Color.BLUE.RED"]) expect(codesFor(label), label).toEqual(["J223"]);
+  });
+
   it("indexes multi-file classes, inheritance, and method overloads", () => {
     const model = analyzeProgram([
       {

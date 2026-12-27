@@ -209,14 +209,21 @@ export function findSwitchProblems(switchBlock: SyntaxNode, keyOf: (caseExpr: Sy
   return problems;
 }
 
-/** Whether `code` contains `name = ...` or `this.name = ...`. */
-function assignsField(code: SyntaxNode, name: string): boolean {
+/** `x` or `this.x`: only so may a constructor name the `final` field it gives a value (JLS §16). */
+export function isOwnName(target: SyntaxNode): boolean {
+  if (target.kind === SyntaxKind.IdentifierExpr) return true;
+  return target.kind === SyntaxKind.MemberAccessExpr && withoutParentheses(target.children()[0]!).kind === SyntaxKind.ThisExpr;
+}
+
+type FieldLookup = (name: SyntaxNode) => FieldSymbol | null;
+
+/** Whether `code` contains `x = ...` or `this.x = ...` for the field `x`. */
+function assignsField(code: SyntaxNode, field: FieldSymbol, fieldOf: FieldLookup): boolean {
   if (code.kind === SyntaxKind.AssignmentExpr && code.tokens()[0]?.kind === TokenKind.Assign) {
     const target = withoutParentheses(code.children()[0]!);
-    const isOwn = target.kind === SyntaxKind.IdentifierExpr || target.children()[0]?.kind === SyntaxKind.ThisExpr;
-    if (isOwn && target.tokens().some((t) => t.kind === TokenKind.Identifier && t.text === name)) return true;
+    if (isOwnName(target) && fieldOf(target) === field) return true;
   }
-  return code.children().some((c) => assignsField(c, name));
+  return code.children().some((c) => assignsField(c, field, fieldOf));
 }
 
 function contains(code: SyntaxNode, kind: SyntaxKind): boolean {
@@ -225,17 +232,19 @@ function contains(code: SyntaxNode, kind: SyntaxKind): boolean {
 
 /**
  * `final` fields that nothing gives a value, together with the constructor that forgets it. Whether
- * a value comes on every path through the code is not checked (JLS §8.3.1.2).
+ * a value comes on every path through the code is not checked (JLS §8.3.1.2). `fieldOf` gives the
+ * field a name in the code stands for.
  */
 export function findFieldsWithoutValue(
   cls: ClassSymbol,
+  fieldOf: FieldLookup,
 ): readonly { readonly field: FieldSymbol; readonly ctor: ConstructorSymbol | null }[] {
   const constants = new Set(cls.enumConstants?.map((c) => c.name));
   const components = new Set(cls.recordComponents?.map((c) => c.name));
   return [...cls.fields.values()].flatMap((field) => {
     if (!field.isFinal || field.initializerNode !== null || constants.has(field.name) || (cls.isEnum === true && field.name.startsWith("$"))) return [];
     const isSet = cls.initializers.some(
-      ({ isStatic, code }) => isStatic === field.isStatic && code.kind === "block" && assignsField(code.blockNode, field.name),
+      ({ isStatic, code }) => isStatic === field.isStatic && code.kind === "block" && assignsField(code.blockNode, field, fieldOf),
     );
     if (isSet) return [];
     if (field.isStatic) return [{ field, ctor: null }];
@@ -243,7 +252,7 @@ export function findFieldsWithoutValue(
       .filter(({ bodyNode, isCompactRecordCtor }) => {
         // Java stores the components itself.
         if (components.has(field.name) && (bodyNode === null || isCompactRecordCtor === true)) return false;
-        return bodyNode === null || !(assignsField(bodyNode, field.name) || contains(bodyNode, SyntaxKind.ThrowStmt));
+        return bodyNode === null || !(assignsField(bodyNode, field, fieldOf) || contains(bodyNode, SyntaxKind.ThrowStmt));
       })
       .filter((ctor) => calledConstructor(ctor)?.keyword !== "this")
       .slice(0, 1)

@@ -3644,6 +3644,70 @@ const LANGUAGE_CASES: readonly (Pick<DifferentialCase, "name" | "expectException
       }
     `,
   },
+  {
+    name: "c ? a : b and switch keep the types behind the names of their classes",
+    source: `
+      import java.util.ArrayList;
+      import java.util.HashMap;
+      class Box<T> { T value; Box(T value) { this.value = value; } T get() { return value; } }
+      class Dog extends Box<String> { Dog() { super("dog"); } }
+      class Cat extends Box<String> { Cat() { super("cat"); } }
+      interface Source<T> { T next(); }
+      class One implements Source<String> { public String next() { return "one"; } }
+      class Two implements Source<String> { public String next() { return "two"; } }
+      public class Main {
+        public static void main(String[] args) {
+          boolean first = args.length == 0;
+          ArrayList<String> list = new ArrayList<>();
+          list.add("hi");
+          var a = first ? list : null;
+          var b = switch (args.length) { case 0 -> list; default -> null; };
+          String text = a.get(0) + b.get(0).length();
+          String direct = (first ? (first ? list : null) : null).get(0);
+          HashMap<String, Integer> ages = new HashMap<>();
+          ages.put("Ada", 36);
+          var c = first ? ages : null;
+          int age = c.get("Ada");
+          String pet = (first ? new Dog() : new Cat()).get();
+          var d = first ? new Cat() : new Dog();
+          String other = d.value;
+          var e = first ? new One() : new Two();
+          String next = e.next();
+          System.out.println(text + direct + age + pet + other + next);
+        }
+      }
+    `,
+  },
+  {
+    name: "constants that are no enum constants behind case",
+    source: `
+      enum E { A, B; static final String S = "hello"; static final int X = 1; }
+      public class Main {
+        static int text(String t) { return switch (t) { case E.S -> 1; case "S" -> 2; default -> 3; }; }
+        public static void main(String[] args) {
+          System.out.println(text("S") + " " + text("hello") + " " + text("A"));
+          switch (args.length) { case E.X: System.out.println("one"); break; case 0: System.out.println("zero"); }
+        }
+      }
+    `,
+  },
+  {
+    name: "super of an interface in a record and final attributes set as (this).x",
+    source: `
+      interface Named { }
+      interface Rank { default int rank() { return 1; } }
+      interface High extends Rank { default int rank() { return Rank.super.rank() + 1; } }
+      record R(int x) implements Named, High {
+        public String toString() { return "R" + (Named.super.hashCode() == Named.super.hashCode()) + High.super.rank(); }
+      }
+      class A { final int x; final int y; { (this).y = 6; } A(int x) { ((this).x) = x; } }
+      public class Main {
+        public static void main(String[] args) {
+          System.out.println(new R(1) + " " + new A(5).x + new A(5).y);
+        }
+      }
+    `,
+  },
 ];
 
 
@@ -3806,6 +3870,19 @@ const LANGUAGE_COMPILE_ERROR_CASES: readonly (readonly [name: string, declaratio
   ["a cast from an interface to an enum without it", "interface I { } enum E { A }", "I i = null; E e = (E) i;"],
   ["a cast from a String to an own interface", "interface I { }", 'I i = (I) "a";'],
   ["a cast from an own interface to Integer", "interface I { }", "I i = null; Integer n = (Integer) i;"],
+  ["a constant of an enum class and the same text behind case", 'enum E { A; static final String S = "hello"; }', 'switch ("") { case E.S: case "hello": }'],
+  ["a constant of an enum class and the same number behind case", "enum E { A; static final int X = 1; }", "switch (1) { case E.X -> { } case 1 -> { } }"],
+  ["R.super.toString() in a record", "record R(int x) { public String toString() { return R.super.toString(); } }", ""],
+  ["R.super.hashCode() in a record", "record R(int x) { public int hashCode() { return R.super.hashCode(); } }", ""],
+  ["R.super.equals() in a record", "record R(int x) { boolean same() { return R.super.equals(null); } }", ""],
+  ["super in an interface", "interface I { default String f() { return super.toString(); } }", ""],
+  ["the own name before super in an interface", "interface I { default String f() { return I.super.toString(); } }", ""],
+  ["instanceof between a Double and an own interface", "interface I { }", "Double d = null; System.out.println(d instanceof I);"],
+  ["a cast from a Long to an own interface", "interface I { }", "Long l = null; I i = (I) l;"],
+  ["a cast from an array of Double to an array of an own interface", "interface I { }", "Double[] d = null; I[] i = (I[]) d;"],
+  ["== between a Double and an own interface", "interface I { }", "Double d = null; I i = null; System.out.println(d == i);"],
+  ["a parameter that gets the value meant for a final field", "class A { final int x; A(int x) { x = 1; } }", ""],
+  ["a variable that gets the value meant for a static final field", "class A { static final int X; static { int X; X = 5; } }", ""],
   ["instanceof between arrays of unrelated classes", "class C { } class D { }", "C[] c = null; System.out.println(c instanceof D[]);"],
 ];
 

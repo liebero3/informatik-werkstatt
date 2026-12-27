@@ -146,5 +146,8 @@
   "System.in next to an own class InputStream": "5 true true false\n",
   "the values of a switch keep their objects in brackets, in a switch and as arguments": "true\ntrue\nnull\nnull\nnull null\nnull\nnull\nnull\n",
   "the values of c ? a : b and switch go to an interface that only each of them has": "J\nJ\nnone\nJ\nJJtrue\nnull anull\n",
-  "constructors, records and enums that use everything Java allows": "9 10 10\nRange[from=0, to=4] 101 2 3 Pair[left=a!, right=1]\n1 9 HIGH\na\na or b\n"
+  "constructors, records and enums that use everything Java allows": "9 10 10\nRange[from=0, to=4] 101 2 3 Pair[left=a!, right=1]\n1 9 HIGH\na\na or b\n",
+  "c ? a : b and switch keep the types behind the names of their classes": "hi2hi36dogcatone\n",
+  "constants that are no enum constants behind case": "2 1 3\nzero\n",
+  "super of an interface in a record and final attributes set as (this).x": "Rtrue2 56\n"
 }
