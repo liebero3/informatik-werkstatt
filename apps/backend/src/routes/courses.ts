@@ -12,9 +12,11 @@ import {
   CourseSummarySchema,
   CreateCourseRequestSchema,
   IsoUtcTimestampSchema,
+  MAX_INSTRUCTIONS_LENGTH,
   ModuleKindSchema,
   OIDE_API_PREFIX,
   PedagogicalPresetSchema,
+  TaskHintsSchema,
   UpdateAssignmentRequestSchema,
   WorkspaceDetailSchema,
   type AssignmentDetail,
@@ -33,7 +35,10 @@ import type { GitObjectStore } from "../storage/git-object-store.js";
 import { sha256Hex } from "../auth/session-service.js";
 import {
   assignmentNotAvailableError,
+  canManageCourse,
   isLearnerInCourse,
+  isSchoolAdminInSchool,
+  isSystemAdmin,
   readCourseRole,
 } from "../courses/assignment-access.js";
 import {
@@ -44,6 +49,7 @@ import {
   readStarterFiles,
   restoreEditableFiles,
 } from "../courses/assignment-files.js";
+import { readAssignmentHints } from "../courses/assignment-hints.js";
 import {
   ASSIGNMENT_COLUMNS,
   AssignmentWriteError,
@@ -56,6 +62,7 @@ import {
   updateAssignment,
   type AssignmentRow,
 } from "../courses/assignment-store.js";
+import { COURSE_CREATOR_ROLES, createCourse } from "../courses/course-store.js";
 import { canAccessHiddenFiles, loadWorkspaceDetail } from "./workspaces.js";
 
 const CreateCourseAssignmentBodySchema = Type.Object(
@@ -69,8 +76,9 @@ const CreateCourseAssignmentBodySchema = Type.Object(
     templateSlug: Type.Optional(CanonicalSlugSchema),
     continueFromSlug: Type.Optional(CanonicalSlugSchema),
     dueAt: Type.Optional(IsoUtcTimestampSchema),
-    instructionsMarkdown: Type.Optional(Type.String({ maxLength: 100_000 })),
+    instructionsMarkdown: Type.Optional(Type.String({ maxLength: MAX_INSTRUCTIONS_LENGTH })),
     starterFiles: Type.Optional(AssignmentStarterFilesSchema),
+    hints: Type.Optional(TaskHintsSchema),
   },
   { additionalProperties: false },
 );
@@ -133,52 +141,6 @@ function parsePositiveIntId(raw: string): number | null {
   return Number.isSafeInteger(n) && n > 0 ? n : null;
 }
 
-/** The part of a principal that decides what someone may do in a course. */
-export type CourseActor = Pick<Principal, "userId" | "schoolId" | "schoolRole">;
-
-function isSystemAdmin(principal: CourseActor): boolean {
-  return principal.schoolRole === "system_admin";
-}
-
-function isSchoolAdminInSchool(principal: CourseActor, schoolId: number): boolean {
-  return (
-    principal.schoolRole === "school_admin" &&
-    Number.parseInt(principal.schoolId, 10) === schoolId
-  );
-}
-
-export function canManageCourse(
-  dbManager: DatabaseManager,
-  principal: CourseActor,
-  courseId: number,
-  courseSchoolId: number,
-): boolean {
-  if (isSystemAdmin(principal)) {
-    return true;
-  }
-  const principalSchoolId = Number.parseInt(principal.schoolId, 10);
-  if (courseSchoolId !== principalSchoolId) {
-    return false;
-  }
-  if (principal.schoolRole === "school_admin") {
-    return true;
-  }
-  const userId = Number.parseInt(principal.userId, 10);
-  return dbManager.read((db) => {
-    const mem = db
-      .prepare(
-        "SELECT role FROM course_memberships WHERE course_id = ? AND user_id = ?",
-      )
-      .get(courseId, userId) as { role: string } | undefined;
-    return (
-      mem !== undefined &&
-      (mem.role === "teacher" ||
-        mem.role === "co_teacher" ||
-        mem.role === "substitute")
-    );
-  });
-}
-
 function mapCourseSummary(row: CourseJoinRow): CourseSummary {
   return {
     id: String(row.id),
@@ -219,6 +181,7 @@ function readAssignmentDetail(db: DatabaseSync, row: AssignmentRow): AssignmentD
     ...mapAssignmentSummary(row),
     visibility: row.visibility,
     starterFiles: [...readStarterFiles(row)],
+    hints: [...readAssignmentHints(row)],
     workspaceCount: countAssignmentWorkspaces(db, row.id),
     briefingCount: countAssignmentBriefings(db, row.id),
     examLocked: isExamLocked(db, row),
@@ -643,7 +606,7 @@ export function registerCourseRoutes(
         policy: {
           zones: ["ide", "control"],
           auth: "user",
-          roles: ["teacher", "school_admin", "system_admin"],
+          roles: COURSE_CREATOR_ROLES,
         },
       },
       schema: {
@@ -662,18 +625,7 @@ export function registerCourseRoutes(
 
       try {
         const created = dbManager.writeTx((db) => {
-          const res = db
-            .prepare(
-              `INSERT INTO courses (school_id, slug, title, school_year)
-               VALUES (?, ?, ?, ?)`,
-            )
-            .run(schoolId, body.slug, body.title, body.schoolYear);
-          const courseId = Number(res.lastInsertRowid);
-
-          db.prepare(
-            `INSERT INTO course_memberships (course_id, user_id, role, source)
-             VALUES (?, ?, 'teacher', 'manual')`,
-          ).run(courseId, userId);
+          const courseId = createCourse(db, { schoolId, teacherId: userId }, body);
 
           return db
             .prepare(
@@ -1132,7 +1084,12 @@ export function registerCourseRoutes(
       });
 
       if (existingWs !== undefined) {
-        const detail = loadWorkspaceDetail(dbManager, existingWs.id, includeHidden)!;
+        const detail = loadWorkspaceDetail(
+          dbManager,
+          existingWs.id,
+          includeHidden,
+          principal,
+        )!;
         const own = detail.files.filter((file) => file.readOnly !== true);
         if (own.some((file) => isProgramFile(assignment.kind, file.path))) {
           return reply.code(200).send(detail);
@@ -1143,7 +1100,7 @@ export function registerCourseRoutes(
         );
         return reply
           .code(200)
-          .send(loadWorkspaceDetail(dbManager, existingWs.id, includeHidden)!);
+          .send(loadWorkspaceDetail(dbManager, existingWs.id, includeHidden, principal)!);
       }
 
       if (
@@ -1210,7 +1167,7 @@ export function registerCourseRoutes(
         );
       }, "assignments:record-baseline");
 
-      const detail = loadWorkspaceDetail(dbManager, newWsId, includeHidden)!;
+      const detail = loadWorkspaceDetail(dbManager, newWsId, includeHidden, principal)!;
       return reply.code(201).send(detail);
     },
   );
