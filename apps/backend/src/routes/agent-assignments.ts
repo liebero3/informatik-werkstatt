@@ -185,16 +185,31 @@ function createStarterComparison(
     });
 }
 
-/** For texts of the teacher. `Person1` stays free: in submissions that is the author. */
-function createTeacherTextFilter(
-  db: DatabaseSync,
-  assignment: ResolvedAssignment,
-): SubmissionPseudonymizer {
+/**
+ * What the teacher wrote, with names replaced. The title may name a class of the starter files, so
+ * they always belong to it. `Person1` stays free: in submissions that is the author.
+ */
+function readTeacherTexts(db: DatabaseSync, assignment: ResolvedAssignment) {
   const nobody = 0;
-  return new SubmissionPseudonymizer(
+  const filter = new SubmissionPseudonymizer(
     new NameIndex(readAssignmentPeople(db, assignment)),
     nobody,
   );
+  const files = visibleStarterFiles(assignment);
+  const redactions = filter.redactFiles(files.map((file) => ({ ...file, keepPath: true })));
+  return {
+    title: filter.redactText(assignment.title),
+    instructionsMarkdown: filter.redactText(assignment.instructionsMarkdown),
+    starterFiles: files.map((file, index) => {
+      const { content } = redactions[index]!;
+      return {
+        path: file.path,
+        content,
+        readOnly: fileModeOf(file) === "readonly",
+        sha256: sha256Hex(content),
+      };
+    }),
+  };
 }
 
 function summarizeAssignment(
@@ -207,7 +222,7 @@ function summarizeAssignment(
     assignmentId: String(assignment.id),
     courseSlug: assignment.courseSlug,
     slug: assignment.slug,
-    title: createTeacherTextFilter(db, assignment).redactText(assignment.title),
+    title: readTeacherTexts(db, assignment).title,
     moduleKind: assignment.kind,
     visibility: assignment.visibility,
     dueAt: assignment.dueAt,
@@ -224,27 +239,17 @@ function describeAssignment(
   db: DatabaseSync,
   assignment: ResolvedAssignment,
 ): AgentAssignmentContext {
-  const filter = createTeacherTextFilter(db, assignment);
-  const files = visibleStarterFiles(assignment);
-  const redactions = filter.redactFiles(files.map((file) => ({ ...file, keepPath: true })));
+  const { title, instructionsMarkdown, starterFiles } = readTeacherTexts(db, assignment);
   const context = {
     assignmentId: String(assignment.id),
     courseSlug: assignment.courseSlug,
     slug: assignment.slug,
-    title: filter.redactText(assignment.title),
+    title,
     moduleKind: assignment.kind,
     visibility: assignment.visibility,
     dueAt: assignment.dueAt,
-    instructionsMarkdown: filter.redactText(assignment.instructionsMarkdown),
-    starterFiles: files.map((file, index) => {
-      const { content } = redactions[index]!;
-      return {
-        path: file.path,
-        content,
-        readOnly: fileModeOf(file) === "readonly",
-        sha256: sha256Hex(content),
-      };
-    }),
+    instructionsMarkdown,
+    starterFiles,
     hasHiddenTests: readStarterFiles({ config_json: assignment.configJson }).some(
       (file) => fileModeOf(file) === "hidden",
     ),

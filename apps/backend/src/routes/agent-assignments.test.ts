@@ -359,6 +359,15 @@ describe("Agent-API: assignments, context and resuming a run", () => {
       expect(hasHiddenTests).toBe(false);
     });
 
+    it("shows the same title in the list and in the context", async () => {
+      run("UPDATE users SET last_name = 'Bauer' WHERE id = ?", ben.userId);
+      await changeStarterFiles([{ path: "Bauer.java", content: "class Bauer {} // Annabell" }]);
+      run("UPDATE assignments SET title = 'Klasse Bauer für Benedikt' WHERE id = ?", Number(assignmentId));
+      const { title } = await context();
+      expect(title).toMatch(/^Klasse Bauer für Person\d$/);
+      expect((await list()).assignments[0]!.title).toBe(title);
+    });
+
     it("replaces the names of course members", async () => {
       run(
         "UPDATE assignments SET instructions_md = 'Annabell beginnt.', title = 'Benedikts Schlange' WHERE id = ?",
@@ -372,6 +381,19 @@ describe("Agent-API: assignments, context and resuming a run", () => {
   });
 
   describe("submissions", () => {
+    it("hide a name in a file of their own that is called like a hidden test", async () => {
+      run("UPDATE users SET last_name = 'Bauer' WHERE id = ?", ben.userId);
+      await changeStarterFiles([QUEUE, { ...HIDDEN_TEST, path: "Bauer.java" }]);
+      const ws = await open(anna);
+      const res = await call(anna, "POST", `/workspaces/${ws.id}/files`, {
+        path: "Bauer.java",
+        content: "class Bauer {}",
+      });
+      expect(res.statusCode, res.body).toBe(201);
+      const own = (await submissions()).submissions[0]!.files.map((file) => file.path.untrusted);
+      expect(own).toEqual(expect.arrayContaining(["Queue.java", "Nachname2.java"]));
+    });
+
     it("come from learners only, with a mark on untouched ones", async () => {
       await open(teacher);
       await open(anna);

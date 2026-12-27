@@ -63,7 +63,7 @@ import {
   readAssignmentPeople,
   type Redaction,
 } from "../agent/pii-filter.js";
-import { readStarterFiles } from "../courses/assignment-files.js";
+import { fileModeOf, readStarterFiles } from "../courses/assignment-files.js";
 
 const K_ANONYMITY_MIN_COHORT = 5;
 
@@ -385,7 +385,10 @@ export function createSubmissionReader(
 ): SubmissionReader {
   const nameIndex = new NameIndex(readAssignmentPeople(db, assignment));
   const starterPaths = new Set(
-    readStarterFiles({ config_json: assignment.configJson }).map((file) => file.path),
+    // Learners do not know the names of hidden tests: a file of the same name is their own.
+    readStarterFiles({ config_json: assignment.configJson })
+      .filter((file) => fileModeOf(file) !== "hidden")
+      .map((file) => file.path),
   );
   const fileStmt = db.prepare(
     `SELECT id, path, content_text, content_sha256, updated_at, is_locked
