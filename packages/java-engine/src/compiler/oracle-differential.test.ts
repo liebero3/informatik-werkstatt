@@ -3600,6 +3600,96 @@ const EXCEPTION_CASES: typeof LANGUAGE_CASES = [
       }`,
   },
   {
+    name: "exceptions: own classes with the names of java.lang classes",
+    source: `
+      class Exception { public String toString() { return "own"; } }
+      class Error extends java.lang.Error { Error(String text) { super(text); } }
+      class Throwable { }
+      class Boom { static int x = 1 / Main.zero; }
+      public class Main {
+        static int zero = 0;
+        static void run(int k) throws java.lang.Exception {
+          if (k == 0) throw new java.lang.Exception("library");
+          if (k == 1) throw new Error("mine");
+          if (k == 2) throw new java.lang.Error("not mine");
+          System.out.println(Boom.x);
+        }
+        public static void main(String[] args) {
+          System.out.println(new Exception());
+          for (int k = 0; k < 5; k++) {
+            try { run(k); }
+            catch (Error e) { System.out.println("own " + e); }
+            catch (java.lang.Exception | java.lang.Error e) {
+              java.lang.Throwable cause = e.getCause();
+              String text = cause == null ? "-" : cause.getMessage().replace("oracle-exec", "main");
+              System.out.println(e + " " + (e instanceof java.lang.Error) + " " + text);
+            }
+          }
+          java.lang.Throwable[] all = { new Error("a"), new java.lang.Exception("b") };
+          System.out.println((java.lang.Exception) all[1]);
+        }
+      }`,
+  },
+  {
+    name: "exceptions: clone in an interface may announce any exception",
+    source: `
+      interface Copy { Object clone() throws java.io.IOException; }
+      interface Late { default Object clone() throws java.io.IOException { throw new java.io.EOFException("late"); } }
+      class Sheep implements Copy { public Object clone() { return this; } }
+      public class Main {
+        static String copy(Copy c) {
+          try { return "" + (c.clone() == c); } catch (java.io.IOException e) { return "no"; }
+        }
+        public static void main(String[] args) {
+          Sheep dolly = new Sheep();
+          System.out.println(copy(dolly) + (dolly.clone() == dolly));
+        }
+      }`,
+  },
+  {
+    name: "exceptions: a method inherited from several places throws only what all of them announce",
+    source: `
+      class A extends Exception { }
+      class B extends A { }
+      class C extends Exception { }
+      interface None { void f(); }
+      interface OnlyA { void f() throws A; }
+      interface OnlyC { void f() throws C; }
+      interface Both { void f() throws A, C; }
+      interface SubAndC { void f() throws B, C; }
+      interface Quiet extends OnlyA, None { }
+      interface Quiet2 extends None, OnlyA { }
+      interface Quieter extends Quiet { }
+      interface Disjoint extends OnlyA, OnlyC { }
+      interface Narrow extends Both, SubAndC { }
+      abstract class Base { public abstract void f() throws A; }
+      abstract class FromBase extends Base implements OnlyC { void call() { f(); this.f(); } }
+      abstract class FromInterfaces implements OnlyA, None { }
+      interface Take<T> { void take(T t) throws A; }
+      interface TakeAll<T> { void take(T t); }
+      interface Taker extends Take<String>, TakeAll<String> { }
+      class Impl extends FromBase implements Quiet, Quiet2, Quieter, Disjoint, Narrow {
+        public void f() { System.out.print("f "); }
+      }
+      class Holder<X extends Quiet> { void run(X x) { x.f(); } }
+      class Impl2 extends FromInterfaces { public void f() { System.out.print("g "); } }
+      class Impl3 implements Taker { public void take(String s) { System.out.println(s); } }
+      public class Main {
+        static void run(Quiet a, Quiet2 b, Quieter c, Disjoint d, FromBase e, FromInterfaces g, Taker t) {
+          a.f(); b.f(); c.f(); d.f(); e.f(); g.f(); e.call(); t.take("t");
+        }
+        static void narrow(Narrow n) {
+          try { n.f(); } catch (B | C e) { System.out.println("never"); }
+        }
+        public static void main(String[] args) {
+          Impl i = new Impl();
+          run(i, i, i, i, i, new Impl2(), new Impl3());
+          new Holder<Impl>().run(i);
+          narrow(i);
+        }
+      }`,
+  },
+  {
     name: "exceptions: names of nested exception classes",
     source: `
       class Outer {
@@ -4157,6 +4247,12 @@ const EXCEPTION_COMPILE_ERROR_CASES: readonly (readonly [string, string, string]
   ["a rethrown exception after an assignment", "", "try { T.a(); } catch (A e) { } try { T.a(); } catch (Exception e) { e = new Exception(); throw e; }"],
   ["a rethrown exception that only an assignment in parentheses sets", "", "try { args = null; } catch (Exception e) { (e) = new Exception(); throw (e); }"],
   ["catch of a checked exception that cannot occur", "", "try { args = null; } catch (A e) { }"],
+  ["catch of an exception that only one of two interfaces announces", "interface X { void f() throws A; } interface Y { void f(); } interface Z extends X, Y { }", "Z z = null; try { z.f(); } catch (A e) { }"],
+  ["an exception that both interfaces announce", "interface X { void f() throws A; } interface Y { void f() throws A, B; } interface Z extends X, Y { }", "Z z = null; z.f();"],
+  ["a subclass exception that both interfaces allow", "interface X { void f() throws A; } interface Y { void f() throws B; } interface Z extends X, Y { }", "Z z = null; z.f();"],
+  ["an implementation that announces more than one of its interfaces", "interface X { void f() throws A; } interface Y { void f(); } class Z implements X, Y { public void f() throws A { } }", ""],
+  ["clone that announces an exception as its interface but not Object does", "interface X { Object clone() throws A; } class Y implements X { public Object clone() throws A { return this; } }", ""],
+  ["the exception of clone in an interface", "interface X { Object clone() throws A; }", "X x = null; x.clone();"],
   ["catch behind a catch of its superclass", "", "try { T.a(); } catch (A e) { } catch (B e) { }"],
   ["multi-catch of related classes", "", "try { T.a(); } catch (A | B e) { }"],
   ["assignment to a multi-catch parameter", "", "try { T.a(); } catch (A | R e) { e = null; }"],

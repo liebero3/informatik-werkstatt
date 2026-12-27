@@ -17,6 +17,7 @@ import {
   type LineIndex,
   type TextSpan,
 } from "../contracts/index.js";
+import { withQualifiedThrowables } from "./java-throwables.js";
 
 export interface SemanticDiagnosticInput {
   readonly code: DiagnosticCode;
@@ -48,8 +49,8 @@ export function createSemanticDiagnostic(input: SemanticDiagnosticInput): Diagno
     span: input.span,
     lineCol,
     ...(input.nodeId !== undefined ? { nodeId: input.nodeId } : {}),
-    headline: input.headline,
-    message: input.message,
+    headline: withQualifiedThrowables(input.headline),
+    message: withQualifiedThrowables(input.message),
     ...(input.explanationMarkdown !== undefined
       ? { explanationMarkdown: input.explanationMarkdown }
       : {}),

@@ -139,4 +139,50 @@ public class Main {
 }`);
     expect(res.stdout).toBe("7 IllegalStateException\nIndex 0 out of bounds for length 0\n");
   });
+
+  it("are still there under their full name next to a class of the program with the same name", () => {
+    const headlineOf = (statements: string, members = ""): string[] =>
+      compileAndRunJavaWithStdlib(
+        `class Error { } public class Main { ${members} public static void main(String[] args) { ${statements} } }`,
+      )
+        .diagnostics.filter((d) => d.severity === "error")
+        .map((d) => `${d.code} ${d.headline}`);
+
+    for (const statement of [
+      "try { args = null; } catch (java.lang.Error e) { }",
+      "java.lang.Error[] all = { new java.lang.Error() }; Object o = (java.lang.Error) all[0];",
+      "Object o = args; if (o instanceof java.lang.Error e) { throw e; }",
+    ]) {
+      expect(headlineOf(statement), statement).toEqual([]);
+    }
+    expect(headlineOf("", "static class Own extends java.lang.Error { } void f() throws java.lang.Error { }")).toEqual([]);
+    expect(headlineOf("java.lang.Error e = new Error();")).toEqual([
+      "J201 Typfehler: 'Error' passt nicht zu erwartetem Typ 'java.lang.Error'.",
+    ]);
+    expect(headlineOf("Error e = new java.lang.Error();")).toEqual([
+      "J201 Typfehler: 'java.lang.Error' passt nicht zu erwartetem Typ 'Error'.",
+    ]);
+    expect(headlineOf("throw new java.util.Error();")).toEqual([
+      "J202 Unbekanntes Symbol: Klasse 'java.util.Error' wurde nicht gefunden.",
+    ]);
+  });
+
+  it("keep their messages next to a class of the program with the same name", () => {
+    const res = compileAndRunJavaWithStdlib(`class Exception { }
+class Boom { static int x = 1 / 0; }
+public class Main {
+  public static void main(String[] args) {
+    try { args[0] = "" + Boom.x; } catch (ExceptionInInitializerError e) { }
+    try { args[0] = "" + Boom.x; } catch (NoClassDefFoundError e) { System.out.println(e.getCause().getMessage()); }
+  }
+}`);
+    expect(res.stdout).toBe('Exception java.lang.ArithmeticException: / by zero [in thread "main"]\n');
+  });
+
+  it("are named in full if the short name means a class of the program", () => {
+    const [error] = compileAndRunJavaWithStdlib(
+      "class Exception { } public class Main { public static void main(String[] args) { throw new java.lang.Exception(); } }",
+    ).diagnostics;
+    expect(error!.message).toContain("schreibe 'throws java.lang.Exception' in den Kopf der Methode 'main'");
+  });
 });

@@ -90,7 +90,6 @@ import {
   type MethodOverride,
 } from "./checked-exceptions.js";
 import {
-  displayThrowableName,
   getThrowablesSource,
   isJavaThrowable,
   qualifiedThrowableName,
@@ -1328,6 +1327,7 @@ class SemanticAnalyzer {
       typeOf: (uri, { id }) => this.exprTypes.get(makeNodeKey(uri, id)),
       neverCompletes: (stmt) => this.alwaysReturns(stmt),
       overridesOf: (cls) => this.overridesOf(cls),
+      declarationsOf: (className, method) => this.methodResolver.declarationsOf(className, method),
       report: (_uri, place, problem) => this.reportException(place, problem),
     });
     for (const cls of this.classes.values()) {
@@ -2442,13 +2442,13 @@ class SemanticAnalyzer {
   private resolveClassName(parts: readonly string[]): string {
     const name = parts.join(".");
     const simpleName = parts.at(-1) ?? "";
+    const throwable = parts.length > 1 ? qualifiedThrowableName(simpleName) : null;
+    // The learner's own class of the same name is a different one than `java.lang.Error`.
+    if (throwable === name) return this.throwableName(simpleName);
     if (this.ownClassNames.has(simpleName)) {
-      // The learner's own class of the same name is a different one than `java.lang.Error`.
       return parts.every((part, i) => i === 0 || this.enclosingClassNames.get(part) === parts[i - 1]) ? simpleName : name;
     }
-    const throwable = parts.length > 1 ? qualifiedThrowableName(simpleName) : null;
-    if (throwable !== null) return throwable === name ? simpleName : name;
-    return simpleNameOfJavaClass(name);
+    return throwable !== null ? name : simpleNameOfJavaClass(name);
   }
 
   /** `Box<Punkt>` needs `Punkt` to be what `class Box<T extends Form>` asks for (JLS §4.5). */
@@ -3256,8 +3256,8 @@ class SemanticAnalyzer {
       if (superClass == null) continue;
       this.reportException(typeNodes[i]!, {
         kind: "relatedAlternatives",
-        exception: displayThrowableName(name!),
-        superClass: displayThrowableName(superClass),
+        exception: name!,
+        superClass,
       });
       break;
     }
