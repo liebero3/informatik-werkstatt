@@ -496,6 +496,36 @@ public class Main {
     });
   });
 
+  it("copes with unfinished code", () => {
+    const program = `class Pair<A, B> { A a; B b; }
+class Same<T> extends Pair<T, T> { }
+class Main {
+  void main(String[] args) {
+    HashMap<String, Integer> m = new HashMap<>();
+    HashMap<String, Integer> n = new HashMap<String, Integer>();
+    var x = args.length > 0 ? m : n;
+    Pair<String, Integer> p = null;
+    var y = switch (args.length) { case 1 -> p; case 2 -> new Same<String>(); default -> new Pair<Object, String>(); };
+  }
+}`;
+    // While `HashMap<String, Integer>` is being typed, the second type is missing.
+    const lists = [...program.matchAll(/<(\w+), \w+>/g)].map(({ 0: list, 1: first, index }) => {
+      return [`${program.slice(0, index)}<${first}>${program.slice(index + list.length)}`, index + 1 + first!.length] as const;
+    });
+    const beginnings = [...program.matchAll(/\w+|[^\s\w]/g)]
+      .filter((_, i) => i % 10 === 0)
+      .map(({ 0: token, index }) => [program.slice(0, index + token.length), index + token.length] as const);
+    for (const [source, offset] of [...lists, ...beginnings]) {
+      const diagnostics = lsp.getDiagnostics(URI, source);
+      expect(diagnostics, source).not.toEqual([]);
+      expect(() => lsp.getQuickFixes(URI, source, diagnostics), source).not.toThrow();
+      expect(() => lsp.getCompletions(URI, source, offset), source).not.toThrow();
+      expect(() => lsp.getSignatureHelp(URI, source, offset), source).not.toThrow();
+      expect(() => lsp.getHover(URI, source, offset - 1), source).not.toThrow();
+      expect(() => lsp.getInlayHints(URI, source), source).not.toThrow();
+    }
+  }, 30_000);
+
   describe("Inlay Hints", () => {
     it("emits inferred type hints for `var` and parameter-name hints for multi-arg calls", () => {
       const source = `public class Main {

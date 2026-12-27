@@ -137,6 +137,13 @@ function checkNode(node: SyntaxNode, parent: SyntaxNode | null, reservedNames: r
         advice: "Schreibe den Typparameter hinter den Namen der Klasse oder verwende den Typ Object.",
       };
 
+    case SyntaxKind.TypeParameter:
+      if (!hasToken(node, TokenKind.Amp)) return null;
+      return {
+        feature: "mehrere Schranken für einen Typparameter (&)",
+        advice: "Nenne hinter 'extends' nur einen Typ.",
+      };
+
     case SyntaxKind.RecordComponent:
       return hasToken(node, TokenKind.Ellipsis) ? VARIABLE_ARGUMENTS : null;
 

@@ -109,6 +109,52 @@ export function diagWrongValueCount(
   });
 }
 
+export function diagPrimitiveTypeArgument(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  primitive: string,
+  wrapper: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J201",
+    category: "TYPE_MISMATCH",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Typfehler: In spitzen Klammern muss '${wrapper}' statt '${primitive}' stehen.`,
+    message: `Listen und andere generische Klassen speichern nur Objekte. Schreibe '${wrapper}'; Werte vom Typ '${primitive}' wandelt Java dann von selbst um.`,
+    jlsRef: "JLS §4.5.1",
+  });
+}
+
+export function diagTypeArgumentCount(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  className: string,
+  expected: number,
+  actual: number,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J201",
+    category: "TYPE_MISMATCH",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline:
+      expected === 0
+        ? `'${className}' hat keine Typen in spitzen Klammern.`
+        : `'${className}' braucht ${expected === 1 ? "einen Typ" : `${expected} Typen`} in spitzen Klammern, hier ${actual === 0 ? "steht keiner" : actual === 1 ? "steht einer" : `stehen ${actual}`}.`,
+    message: expected === 0 ? `Lass <...> hinter '${className}' weg.` : `Passe die Angabe hinter '${className}' an.`,
+    jlsRef: "JLS §4.5",
+  });
+}
+
 export function diagUnresolvedSymbol(
   uri: FileUri,
   span: TextSpan,
@@ -991,7 +1037,7 @@ export function diagStaticFieldInEnum(uri: FileUri, span: TextSpan, lineIndex: L
   });
 }
 
-/** A rule of Java about where something may stand, see `declaration-rules.ts`. */
+/** A rule of Java about where something may stand, see `structure-rules.ts` and `syntax-rules.ts`. */
 export function diagNotAllowed(
   uri: FileUri,
   lineIndex: LineIndex,

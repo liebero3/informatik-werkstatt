@@ -269,14 +269,30 @@ export function typesEqual(a: JavaType, b: JavaType): boolean {
 export function typesIdentical(a: JavaType, b: JavaType): boolean {
   if (a.kind === "array" && b.kind === "array") return isUnknown(a) === isUnknown(b) && typesIdentical(a.element, b.element);
   if (a.kind !== "class" || b.kind !== "class") return typesEqual(a, b);
-  const [own, other] = [a, b].map((t) => [...(t.typeArgs ?? []), ...(t.alsoIs ?? [])]) as [JavaType[], JavaType[]];
   return (
     a.name === b.name &&
     a.typeParam === b.typeParam &&
     isUnknown(a) === isUnknown(b) &&
-    own.length === other.length &&
-    own.every((arg, i) => typesIdentical(arg, other[i]!))
+    allIdentical(a.typeArgs, b.typeArgs) &&
+    allIdentical(a.alsoIs, b.alsoIs)
   );
+}
+
+export function allIdentical(a: readonly JavaType[] = [], b: readonly JavaType[] = []): boolean {
+  return a.length === b.length && a.every((type, i) => typesIdentical(type, b[i]!));
+}
+
+const WRAPPER_NAMES: Readonly<Record<PrimitiveName, string>> = {
+  boolean: "Boolean",
+  char: "Character",
+  int: "Integer",
+  long: "Long",
+  double: "Double",
+};
+
+/** The class for objects with a value of the primitive type. */
+export function wrapperNameOf(name: PrimitiveName): string {
+  return WRAPPER_NAMES[name];
 }
 
 export type SubtypePredicate = (subClassName: string, superClassName: string) => boolean;

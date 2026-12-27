@@ -61,24 +61,11 @@ export function findDeclarationProblems(cls: ClassSymbol, node: SyntaxNode): rea
   if (FORBIDDEN_CLASS_NAMES.has(cls.name)) {
     report(cls, "JLS §8.1", `Eine Klasse darf nicht '${cls.name}' heißen.`, "Das Wort hat in Java schon eine Bedeutung. Nimm einen anderen Namen.");
   }
-  const reportModifier = (declaration: SyntaxNode, kinds: readonly TokenKind[], place: string, jlsRef: string): void => {
-    const token = modifierOf(declaration, kinds);
-    if (token === undefined) return;
-    report({ span: token.span, nodeId: declaration.id }, jlsRef, `'${token.text}' ist ${place} nicht erlaubt.`, `Lass '${token.text}' weg.`);
-  };
-
-  if (cls.isEnum) reportModifier(node, [TokenKind.AbstractKeyword, TokenKind.FinalKeyword], "vor 'enum'", "JLS §8.9");
-  if (cls.isRecord) reportModifier(node, [TokenKind.AbstractKeyword], "vor 'record'", "JLS §8.10");
-
   for (const ctor of cls.constructors) {
-    const declaration = ctor.bodyNode?.parent;
-    if (declaration === undefined || declaration === null) continue;
     if (cls.isInterface) {
       report(ctor, "JLS §9.1.4", "Ein Interface hat keinen Konstruktor.", `Von '${cls.name}' gibt es keine eigenen Objekte. Schreibe den Konstruktor in eine Klasse.`);
     }
-    reportModifier(declaration, [TokenKind.StaticKeyword, TokenKind.FinalKeyword, TokenKind.AbstractKeyword], "vor einem Konstruktor", "JLS §8.8.3");
     if (!cls.isEnum) continue;
-    reportModifier(declaration, [TokenKind.PublicKeyword, TokenKind.ProtectedKeyword], "vor dem Konstruktor eines Enums", "JLS §8.9.2");
     const called = calledConstructor(ctor);
     if (called?.keyword === "super") {
       report(
@@ -95,7 +82,44 @@ export function findDeclarationProblems(cls: ClassSymbol, node: SyntaxNode): rea
       report(method, "JLS §8.9.2", `'${signature}' gibt es in jedem Enum schon.`, "Java erlaubt hier keine eigene Fassung. Gib deiner Methode einen anderen Namen.");
     }
   }
-  if (cls.isRecord) findRecordProblems(cls, node, report, reportModifier);
+  if (cls.isRecord) findRecordProblems(cls, node, report);
+  return problems;
+}
+
+/** Only the classes that a `sealed` class names may extend it (JLS §8.1.1.2, §8.1.6). */
+export function findSealedProblems(cls: ClassSymbol, classes: ReadonlyMap<string, ClassSymbol>): readonly StructureProblem[] {
+  const problems: StructureProblem[] = [];
+  const report = (headline: string, message: string): void => {
+    problems.push({ span: cls.span, nodeId: cls.nodeId, headline, message, jlsRef: "JLS §8.1.1.2" });
+  };
+  const isBelow = (sub: ClassSymbol | undefined, sup: string): boolean =>
+    sub !== undefined && (sub.superClassName === sup || sub.interfaceNames.includes(sup));
+  // Without `permits`, these are the subclasses in the same file.
+  const permittedBy = (sealed: ClassSymbol): readonly string[] =>
+    sealed.permits ?? [...classes.values()].filter((c) => c.uri === sealed.uri && isBelow(c, sealed.name)).map((c) => c.name);
+
+  if (cls.openness !== "sealed" && cls.permits) report(`Vor '${cls.name}' fehlt 'sealed'.`, "'permits' gibt es nur zusammen mit 'sealed'.");
+  if (cls.openness === "sealed") {
+    if (permittedBy(cls).length === 0) report(`'${cls.name}' braucht mindestens eine Unterklasse.`, "Mit 'sealed' muss in derselben Datei oder hinter 'permits' eine stehen.");
+    for (const name of cls.permits ?? []) {
+      if (classes.has(name) && isBelow(classes.get(name), cls.name)) continue;
+      report(`'${name}' hinter 'permits' erbt nicht von '${cls.name}'.`, `Dort stehen nur Klassen und Interfaces, die '${cls.name}' direkt erweitern.`);
+    }
+  }
+
+  const sealedTypes = [cls.superClassName ?? "", ...cls.interfaceNames].flatMap((name) => classes.get(name) ?? []).filter((c) => c.openness === "sealed");
+  for (const sealed of sealedTypes) {
+    if (permittedBy(sealed).includes(cls.name)) continue;
+    report(`'${cls.name}' darf '${sealed.name}' nicht erweitern.`, `'${sealed.name}' ist 'sealed'. Nenne '${cls.name}' dort hinter 'permits'.`);
+  }
+  const isClosed = cls.isFinal || cls.isEnum === true || Boolean(cls.openness);
+  if (sealedTypes.length > 0 && !isClosed) {
+    const words = cls.isInterface ? "'sealed' oder 'non-sealed'" : "'final', 'sealed' oder 'non-sealed'";
+    report(`Vor '${cls.name}' fehlt ${words}.`, `'${sealedTypes[0]!.name}' ist 'sealed'. Seine Unterklassen legen fest, ob es weitere geben darf.`);
+  }
+  if (cls.openness === "non-sealed" && sealedTypes.length === 0) {
+    report(`'non-sealed' passt nicht zu '${cls.name}'.`, "Das Wort gibt es nur bei Unterklassen einer Klasse mit 'sealed'. Lass es weg.");
+  }
   return problems;
 }
 
@@ -103,15 +127,8 @@ function findRecordProblems(
   cls: ClassSymbol,
   node: SyntaxNode,
   report: (place: { readonly span: TextSpan; readonly nodeId: number }, jlsRef: string, headline: string, message: string) => void,
-  reportModifier: (declaration: SyntaxNode, kinds: readonly TokenKind[], place: string, jlsRef: string) => void,
 ): void {
   const components = cls.recordComponents ?? [];
-  const header = node.children().find((c) => c.kind === SyntaxKind.RecordHeader);
-  for (const component of header?.children() ?? []) {
-    const modifiers = component.children().find((c) => c.kind === SyntaxKind.ModifierList);
-    const [modifier] = modifiers?.tokens() ?? [];
-    if (modifier !== undefined) reportModifier(component, [modifier.kind], "vor der Komponente eines Records", "JLS §8.10.1");
-  }
   for (const component of components) {
     if (!FORBIDDEN_COMPONENTS.has(component.name)) continue;
     report(
