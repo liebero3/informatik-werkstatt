@@ -63,9 +63,10 @@ async function createProjects(page: Page, scripts: readonly string[]): Promise<s
 }
 
 /**
- * Presses buttons and opens projects (steps starting with "/") the way the browser's back button
- * does, so the web view stays mounted. Works inside the page because Playwright's own clicks
- * would wait for a sandbox that an endless loop is blocking.
+ * Presses buttons, replaces the text of the open file (steps starting with "type:") and opens
+ * projects (steps starting with "/") the way the browser's back button does, so the web view
+ * stays mounted. Works inside the page because Playwright's own input would wait for a sandbox
+ * that an endless loop is blocking.
  */
 async function act(page: Page, ...steps: readonly string[]): Promise<void> {
   await page.evaluate(async (list) => {
@@ -73,6 +74,10 @@ async function act(page: Page, ...steps: readonly string[]): Promise<void> {
       if (step.startsWith("/")) {
         history.pushState(null, "", step);
         dispatchEvent(new PopStateEvent("popstate"));
+      } else if (step.startsWith("type:")) {
+        document.querySelector<HTMLElement>('[aria-label^="Quelltext von"]')!.focus();
+        document.execCommand("selectAll");
+        document.execCommand("insertText", false, step.slice("type:".length));
       } else if (step === "preset") {
         const select = document.querySelector<HTMLSelectElement>(
           'select[aria-label="Web-Vorlage auswählen"]',
@@ -145,7 +150,7 @@ test("Web: forms fire submit; alert, prompt and confirm are explained in the con
   await replaceFile(
     page,
     "index.html",
-    '<!doctype html><html><head></head><body><form><input name="n" aria-label="Name"><button>Senden</button></form><p id="out">Hi</p><script src="app.js"></script></body></html>',
+    '<!doctype html><html><head><link rel="stylesheet" href="style.css"></head><body><form><input name="n" aria-label="Name"><button>Senden</button></form><p id="out">Hi</p><script src="app.js"></script></body></html>',
   );
   await replaceFile(
     page,
@@ -172,8 +177,11 @@ console.log("Werte: " + prompt("Name?") + " " + confirm("Sicher?"));`,
   await expect(output).toContainText("Werte: null false");
 
   // Refreshing only the CSS keeps the output of the last run.
-  await replaceFile(page, "style.css", "p { color: red; }");
-  await page.waitForTimeout(600);
+  await replaceFile(page, "style.css", "p { color: rgb(1, 2, 3); }");
+  await output.getByRole("tab", { name: "Vorschau" }).click();
+  await expect(preview.locator("#out")).toHaveCSS("color", "rgb(1, 2, 3)");
+  await expect(preview.locator("#out")).toHaveText("Hi");
+  await output.getByRole("tab", { name: /Konsole/i }).click();
   await expect(output).toContainText("Werte: null false");
 });
 
@@ -268,6 +276,44 @@ test("Web: the hint also covers JavaScript in event handler attributes", async (
   await expect(page.getByText(RUN_HINT)).toHaveCount(0);
   await innerPreview(page).getByRole("button", { name: "Klick" }).click();
   await expect(innerPreview(page).getByRole("button", { name: "Geklickt" })).toBeVisible();
+
+  // Without any JavaScript left there is no hint, so the old script must not keep running.
+  const body = innerPreview(page).locator("body");
+  await replaceFile(page, "index.html", '<p>Seite</p><script>document.body.append("Läuft")</script>');
+  await expect(body).toHaveText("Seite");
+  await runButton(page).click();
+  await expect(body).toHaveText("SeiteLäuft");
+  await replaceFile(page, "index.html", "<p>Seite</p>");
+  await expect(body).toHaveText("Seite");
+  await expect(page.getByText(RUN_HINT)).toHaveCount(0);
+});
+
+test("Web: a restart only starts the version „Ausführen“ was clicked for", async ({
+  browserName,
+  baseURL,
+}) => {
+  test.skip(browserName !== "chromium", "needs a sandbox process of its own");
+  test.setTimeout(60_000);
+  const browser = await launchIsolatedChromium();
+  try {
+    const page = await browser.newPage();
+    await openWebWorkshop(page, `${baseURL}/app/werkstatt/web`);
+    const body = innerPreview(page).locator("body");
+
+    // 1. Edits after a second click neither hide the endless loop nor get started themselves.
+    await replaceFile(page, "app.js", "while (true) {}");
+    await act(page, "Ausführen", "Ausführen", 'type:document.body.append("Angeklickt");');
+    await expect(page.getByText(LOOP_HINT)).toBeVisible();
+
+    // 2. While the preview restarts, „Ausführen“ is remembered for exactly this version.
+    await act(page, "Ausführen", 'type:document.body.append("Nur getippt");');
+    await expect(body).toContainText("Angeklickt");
+    await expect(page.getByText(RUN_HINT)).toBeVisible();
+    await page.waitForTimeout(600);
+    await expect(body).not.toContainText("Nur getippt");
+  } finally {
+    await browser.close();
+  }
 });
 
 test("Web: an endless loop is not blamed on the project or template opened next", async ({

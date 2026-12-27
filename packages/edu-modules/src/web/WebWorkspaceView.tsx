@@ -468,8 +468,8 @@ export function WebWorkspaceView({
   const pendingRendersRef = useRef<SandboxRender[]>([]);
   /** Last render the sandbox has started, i.e. the program that may be blocking it. */
   const startedRenderRef = useRef<SandboxRender | null>(null);
-  /** „Ausführen“ was requested, but the sandbox has not confirmed the start yet. */
-  const runRequestedRef = useRef<boolean>(false);
+  /** Version „Ausführen“ was clicked for, until the sandbox confirms the start. */
+  const requestedRunRef = useRef<WebProjectDocument | null>(null);
   const missedHeartbeatsRef = useRef<number>(0);
   /** Project whose JavaScript the preview currently runs; `null` = HTML/CSS only. */
   const [runningDoc, setRunningDoc] = useState<WebProjectDocument | null>(null);
@@ -604,7 +604,7 @@ export function WebWorkspaceView({
           if (started?.withJavaScript === true) {
             clearConsole();
             if (!pendingRendersRef.current.some((r) => r.withJavaScript)) {
-              runRequestedRef.current = false;
+              requestedRunRef.current = null;
             }
           }
           return;
@@ -647,7 +647,8 @@ export function WebWorkspaceView({
 
       const targetOrigin = handshake.getInitTargetOrigin(event.origin);
       iframeWin?.postMessage(handshake.createInitMessage(), targetOrigin, [channel.port2]);
-      sendRenderToSandbox(channel.port1, docRef.current, runRequestedRef.current);
+      const requested = requestedRunRef.current;
+      sendRenderToSandbox(channel.port1, requested ?? docRef.current, requested !== null);
       setSandboxStatus("ready");
     };
 
@@ -697,11 +698,12 @@ export function WebWorkspaceView({
         return;
       }
       // A changed program requested while the old one was stuck starts after the restart.
+      const requested = requestedRunRef.current;
       if (
         isCurrentProgram(started) &&
-        (!runRequestedRef.current || hasSameFiles(started.doc, docRef.current))
+        (requested === null || hasSameFiles(started.doc, requested))
       ) {
-        runRequestedRef.current = false;
+        requestedRunRef.current = null;
         setStoppedByLoop(true);
         consoleSeqRef.current += 1;
         const entry = {
@@ -722,8 +724,10 @@ export function WebWorkspaceView({
     return () => clearInterval(heartbeatHandle);
   }, [handshake, restartSandbox, sandboxStatus]);
 
+  const hasJavaScript = useMemo(() => projectHasJavaScript(doc), [doc]);
+
   // Refresh HTML/CSS shortly after typing. A running page stays untouched while only its
-  // JavaScript is edited.
+  // JavaScript is edited, unless none is left.
   useEffect(() => {
     if (sandboxStatus !== "ready") {
       return;
@@ -735,18 +739,19 @@ export function WebWorkspaceView({
         port !== null &&
         rendered !== null &&
         rendered !== doc &&
-        !hasSameFiles(toStaticPreviewDoc(rendered), toStaticPreviewDoc(doc))
+        ((runningDoc !== null && !hasJavaScript) ||
+          !hasSameFiles(toStaticPreviewDoc(rendered), toStaticPreviewDoc(doc)))
       ) {
         sendRenderToSandbox(port, doc, false);
       }
     }, STATIC_PREVIEW_DELAY_MS);
     return () => clearTimeout(refreshHandle);
-  }, [doc, sandboxStatus, sendRenderToSandbox]);
+  }, [doc, hasJavaScript, runningDoc, sandboxStatus, sendRenderToSandbox]);
 
   /** Replaces the page of another project or version without attributing its output or loop. */
   const resetPreview = useCallback(
     (nextDoc: WebProjectDocument) => {
-      runRequestedRef.current = false;
+      requestedRunRef.current = null;
       clearConsole();
       setStoppedByLoop(false);
       for (const render of [startedRenderRef.current, ...pendingRendersRef.current]) {
@@ -955,7 +960,7 @@ export function WebWorkspaceView({
 
   const runTooltip = useMemo(() => formatRunTooltipDe("Ausführen"), []);
   const handleRunPreview = useCallback(() => {
-    runRequestedRef.current = true;
+    requestedRunRef.current = docRef.current;
     setStoppedByLoop(false);
     const port = portRef.current;
     const started = startedRenderRef.current;
@@ -976,7 +981,6 @@ export function WebWorkspaceView({
     setFocusTabRequest({ tabId: "preview", seq: focusSeqRef.current, revealOnCompact: true });
   }, [restartSandbox, sandboxStatus, sendRenderToSandbox]);
 
-  const hasJavaScript = useMemo(() => projectHasJavaScript(doc), [doc]);
   const javaScriptHint = stoppedByLoop
     ? "Angehalten: vermutlich Endlosschleife"
     : hasJavaScript && (runningDoc === null || !hasSameFiles(runningDoc, doc))
