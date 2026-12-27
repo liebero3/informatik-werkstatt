@@ -238,6 +238,10 @@ describe("CodeEditorCm6 editing ergonomics & compartments (Issues #45, #46)", ()
     state = state.update({ effects: setTabEscapeArmed.of(true) }).state;
     expect(state.field(tabEscapeArmedField)).toBe(true);
 
+    // Background updates (diagnostics, settings) say nothing about the keyboard user
+    state = state.update({ effects: setActiveDebugLine.of(null) }).state;
+    expect(state.field(tabEscapeArmedField)).toBe(true);
+
     // Selection change disarms tab-escape
     state = state.update({ selection: { anchor: 2 } }).state;
     expect(state.field(tabEscapeArmedField)).toBe(false);

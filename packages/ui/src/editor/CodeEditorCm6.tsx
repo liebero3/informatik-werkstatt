@@ -351,7 +351,7 @@ export const tabEscapeArmedField = StateField.define<boolean>({
         return effect.value;
       }
     }
-    if (tr.docChanged || tr.selection !== null) {
+    if (tr.docChanged || tr.selection !== undefined) {
       return false;
     }
     return armed;

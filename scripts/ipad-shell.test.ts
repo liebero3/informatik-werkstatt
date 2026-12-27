@@ -44,7 +44,8 @@ describe("iPad bridge script: Tab belongs to the editor only while it has focus"
   const runButton = fakeElement(false);
   let posted: unknown[];
   let now: number;
-  let timers: { readonly at: number; readonly run: () => void }[];
+  let lastTimerId: number;
+  let timers: { readonly id: number; readonly at: number; readonly run: () => void }[];
   let listeners: Map<string, ((event: unknown) => void)[]>;
   let setEditorContext: (context: unknown) => void;
   let onAttributeChange: () => void;
@@ -93,6 +94,7 @@ describe("iPad bridge script: Tab belongs to the editor only while it has focus"
     posted = [];
     now = 1_000_000;
     timers = [];
+    lastTimerId = 0;
     listeners = new Map();
     editorAttributes.clear();
     const addEventListener = (type: string, listener: (event: unknown) => void) => {
@@ -109,8 +111,15 @@ describe("iPad bridge script: Tab belongs to the editor only while it has focus"
     runInNewContext(extractBridgeScript(), {
       window,
       document: fakeDocument,
-      Date: { now: () => now },
-      setTimeout: (run: () => void, ms: number) => timers.push({ at: now + ms, run }),
+      // No `Date` on purpose: a timer may fire before the wall clock shows its due time.
+      setTimeout: (run: () => void, ms: number) => {
+        lastTimerId += 1;
+        timers.push({ id: lastTimerId, at: now + ms, run });
+        return lastTimerId;
+      },
+      clearTimeout: (id: number) => {
+        timers = timers.filter((timer) => timer.id !== id);
+      },
       MutationObserver: class {
         constructor(callback: () => void) {
           onAttributeChange = callback;
@@ -207,20 +216,17 @@ describe("iPad app configuration", () => {
     expect([...new Set(parsed)].sort()).toEqual([...documented].sort());
   });
 
-  it("uses every documented configuration key outside of parsing it", () => {
-    const sources = readdirSync(join(IPAD_ROOT, "Sources"), { recursive: true, encoding: "utf8" })
-      .filter((file) => file.endsWith(".swift"))
-      .map((file) => readIpadFile(join("Sources", file)))
+  it("uses every documented configuration key and does not only parse it", () => {
+    // `ManagedConfigStore` itself applies these: navigation rule and Managed App Feedback.
+    const usedByStore = ["moodleBaseUrl", "oidcIssuerUrl", "allowedHostSuffixes", "deviceAssetTag"];
+    const code = readdirSync(join(IPAD_ROOT, "Sources"), { recursive: true, encoding: "utf8" })
+      .filter((file) => file.endsWith(".swift") && !file.endsWith("ManagedConfigStore.swift"))
+      .map((file) => readIpadFile(join("Sources", file)).replace(/\/\/.*$/gm, ""))
       .join("\n");
-    const navigationRule = /func isAllowedNavigationUrl[\s\S]*?\n {4}\}/.exec(sources)![0];
     const readme = readIpadFile("README.md").split("### Managed App Feedback")[0]!;
     const unused = [...readme.matchAll(/^\| `(\w+)` \|/gm)]
       .map((match) => match[1]!)
-      .filter(
-        (key) =>
-          !new RegExp(`\\b(?:current|cfg)\\.${key}\\b`).test(sources) &&
-          !new RegExp(`\\b${key}\\b`).test(navigationRule),
-      );
+      .filter((key) => !usedByStore.includes(key) && !new RegExp(`\\.${key}\\b`).test(code));
     expect(unused).toEqual([]);
   });
 });

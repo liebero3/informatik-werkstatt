@@ -508,7 +508,7 @@ public final class OideWebView: WKWebView {
           // for two seconds after every Escape, even one that only closes a popup.
           var releaseMark = "data-tab-leaves-editor";
           var reportedFocus = false;
-          var tabReleasedUntil = 0;
+          var tabReleaseTimer = 0;
 
           function focusedEditor() {
             var active = document.activeElement;
@@ -519,7 +519,7 @@ public final class OideWebView: WKWebView {
             var editor = focusedEditor();
             var focused = editor !== null
               && !editor.hasAttribute(releaseMark)
-              && Date.now() >= tabReleasedUntil;
+              && tabReleaseTimer === 0;
             if (focused === reportedFocus) { return; }
             reportedFocus = focused;
             window.webkit.messageHandlers[handlerName].postMessage({ editorFocused: focused });
@@ -529,10 +529,14 @@ public final class OideWebView: WKWebView {
           document.addEventListener("focusout", reportEditorFocus, true);
           document.addEventListener("keydown", function(event) {
             if (event.key === "Escape" && focusedEditor() !== null) {
-              tabReleasedUntil = Date.now() + 2000;
-              setTimeout(reportEditorFocus, 2000);
+              clearTimeout(tabReleaseTimer);
+              tabReleaseTimer = setTimeout(function() {
+                tabReleaseTimer = 0;
+                reportEditorFocus();
+              }, 2000);
             } else if (["Tab", "Shift", "Control", "Alt", "Meta"].indexOf(event.key) < 0) {
-              tabReleasedUntil = 0;
+              clearTimeout(tabReleaseTimer);
+              tabReleaseTimer = 0;
             }
             reportEditorFocus();
           }, true);
@@ -632,8 +636,11 @@ extension OideWebView: WKNavigationDelegate {
         if navigationResponse.canShowMIMEType {
             decisionHandler(.allow)
         } else {
-            let isDownload = navigationResponse.isForMainFrame && !isExamRestricted
-            decisionHandler(isDownload ? .download : .cancel)
+            let isDownload = navigationResponse.isForMainFrame
+            decisionHandler(isDownload && !isExamRestricted ? .download : .cancel)
+            if isDownload && isExamRestricted {
+                showDownloadBlockedNotice()
+            }
         }
     }
 
@@ -641,8 +648,13 @@ extension OideWebView: WKNavigationDelegate {
         hasCommittedPage = true
         needsReloadAfterTermination = false
         isCodeEditorFocused = false
-        // Otherwise the exam restriction of the workbench would stick in the cockpit.
+        // Otherwise the exam restriction and the symbol bar of the workbench would stick in the
+        // cockpit and on the login page.
         editorContext = Self.initialEditorContext
+        bridgeDelegate?.webView(
+            self,
+            didReceiveBridgeMessage: .setEditorContext(context: Self.initialEditorContext)
+        )
         removeLoadFailureView()
         let onCommit = onNextCommit
         onNextCommit = nil
@@ -688,9 +700,10 @@ extension OideWebView: WKNavigationDelegate {
     }
 
     /// Waits until the page is visible: iOS mostly ends the process while the app is in the
-    /// background, where a reload could not finish.
+    /// background, where a reload could not finish. An idle wipe replaces the page anyway.
     @objc private func reloadTerminatedPageIfVisible() {
         guard needsReloadAfterTermination,
+              !Self.isInputLocked,
               window != nil,
               UIApplication.shared.applicationState != .background else {
             return
