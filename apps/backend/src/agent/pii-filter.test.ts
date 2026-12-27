@@ -853,12 +853,46 @@ describe("pseudonymising submissions", () => {
       expect(
         redact(
           path,
-          `${open}\nAufgabe 1\nGruppe: Zoe Fremd, Kim\nVon: Lea Muster\nby Tim Quast\nautor: zoe\n${close}\nautor: str\nname: Hund`,
+          `${open}\nAufgabe 1\nGruppe: Zoe Fremd, Kim\nVon: Lea Muster\nAutor: zoe\nautor: Tim Quast\n${close}\nautor: str\nname: Hund`,
         ),
       ).toBe(
-        `${open}\nAufgabe 1\nGruppe: Person2, Person3\nVon: Person4\nby Person5\nautor: Person6\n${close}\nautor: str\nname: Hund`,
+        `${open}\nAufgabe 1\nGruppe: Person2, Person3\nVon: Person4\nAutor: Person5\nautor: Person6\n${close}\nautor: str\nname: Hund`,
       );
     }
+  });
+
+  it("finds authors in a docstring below a comment that mentions docstrings", () => {
+    expect(
+      redact("a.py", '# Hinweis: """ hier\n"""\nVon: Lea Muster\nAutor: zoe\n"""\ndef f(autor: str):'),
+    ).toBe('# Hinweis: """ hier\n"""\nVon: Person2\nAutor: Person3\n"""\ndef f(autor: str):');
+  });
+
+  it("finds names of two parts behind an escape sequence", () => {
+    const people = [person(1, "Anna", "Schmidt"), person(2, "Ben", "Bauer"), person(3, "Nina", "Kern")];
+    for (const [content, shown] of [
+      ['"\\nannaSchmidt"', '"\\nPerson1"'],
+      ['"\\nannaBen \\tbenBauer"', '"\\nperson1Person2 \\tPerson2"'],
+      ["C:\\ninaKern\\ninaTest", "C:\\Person2\\person2Test"],
+    ] as const) {
+      expect(redactAll([{ path: "A.java", content }], 1, people)[0]!.content).toBe(shown);
+    }
+  });
+
+  it("finds surnames in the folder of an account, however long the path is", () => {
+    for (const [content, shown] of [
+      ['r"C:\\Users\\mueller\\Meine Dateien\\aufgabe.py"', 'r"C:\\Users\\nachname2\\Meine Dateien\\aufgabe.py"'],
+      ['"/home/mueller/a/b/c/d/e/f/g/main.py"', '"/home/nachname2/a/b/c/d/e/f/g/main.py"'],
+      ['"C:\\\\Benutzer\\\\müller\\\\projekt"', '"C:\\\\Benutzer\\\\nachname2\\\\projekt"'],
+    ] as const) {
+      expect(redact("a.py", content)).toBe(shown);
+    }
+  });
+
+  it("does not take the particle of a surname for a name", () => {
+    const people = [person(1, "Anna", "Albers"), person(2, "Lara", "zur Heide")];
+    expect(
+      redactAll([{ path: "A.java", content: "// Zur Aufgabe von Lara zur Heide\nclass Zur {}" }], 1, people)[0]!.content,
+    ).toBe("// Zur Aufgabe von Person2 nachname2 Nachname2\nclass Zur {}");
   });
 
   it("does not take code for the name of an author", () => {
@@ -868,6 +902,15 @@ describe("pseudonymising submissions", () => {
       ["A.java", 'System.out.println("Autor: " + buch.autor);'],
       ["a.js", "zeige(`Autor: ${buch.autor}`);"],
       ["a.sql", "SELECT * FROM t ORDER\nBY Titel, Jahr"],
+      // What looks like the beginning of a comment, but is none.
+      ["a.sql", "-- /*\nSELECT * FROM t ORDER\nBY Titel DESC"],
+      [
+        "a.html",
+        '<input accept="image/*">\n<script>\nconst buch = {\n  autor: buch.autor,\n  name: Hund,\n};\nlog("Autor: " + buch.titel);\n</script>',
+      ],
+      ["a.js", 'const s = "/* Autor: " + buch.titel;'],
+      ["a.js", 'const buch = { farbe: "#fff", autor: value };\nconst t = {\n  Von: Tag.Montag };'],
+      ["a.py", 'files = glob("data/*")\ndef zeige(autor: str, name: Buch):\n    x = """Autor: """ + Buch'],
     ] as const) {
       expect(redact(path, code)).toBe(code);
     }

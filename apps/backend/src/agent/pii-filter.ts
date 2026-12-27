@@ -116,6 +116,8 @@ const FILE_PATH_RE = new RegExp(
   String.raw`(?<!${PATH_PART})(?:${PATH_PART}{1,80}(?:\/|\\{1,2})){0,6}${PATH_PART}{1,120}(?:\.${PATH_PART}{1,40}){0,3}${FILE_EXTENSION}(?![\p{L}\p{M}\p{N}_])`,
   "giu",
 );
+/** The account in `C:\Users\mueller\Meine Dateien` and `/home/mueller/projekt`. */
+const HOME_FOLDER_RE = /(?<![\p{L}\p{N}])(?:users|benutzer|home)(?:\/|\\{1,2})([\p{L}\p{M}\p{N}._-]{1,80})/giu;
 /** In the form `readable` gives JSON. */
 const WEB_PROJECT_PATH_RE = /\n(?:path|entryHtml)\n\s{0,9}:\s{0,9}\n([^\n]{1,200})\n/g;
 
@@ -367,7 +369,7 @@ function wordsOf(text: string, index: NameIndex): readonly Word[] {
         text.charAt(start - 1) === "\\" &&
         /^[abfnrtv]/.test(raw) &&
         (/^.\p{Lu}/u.test(raw) ||
-          ![raw, ...raw.match(CAMEL_RE)!].some((part) => index.lookup(part) !== undefined))
+          ![raw, raw.match(CAMEL_RE)![0]].some((part) => index.lookup(part) !== undefined))
       ) {
         start += 1;
         raw = raw.slice(1);
@@ -481,14 +483,12 @@ const AUTHOR_LABEL_RE =
 const AUTHOR_META_RE =
   /<meta\b(?=[^<>]{0,300}\bname=[\\"']{0,2}author\b)[^<>]{0,300}?\bcontent=[\\"']{0,2}/gi;
 const COMMENT_START_RE = /\/\/|\/\*|#|--|"""|'''|^\s*\*/;
-/** How long comments begin and end. */
-const LONG_COMMENTS: Readonly<Record<string, string>> = {
-  "/*": "*/", "<!--": "-->", '"""': '"""', "'''": "'''",
-};
 /** Names after a label, or a place where one has been replaced already. */
 const LABELLED_RE = /\0+|[\p{L}\p{M}]+/gu;
 const LABEL_GAP_RE = /^[ \t.,;:=&+/()@_[\]-]{0,6}["'„“‚‘«]?$/;
 const COMMENT_LABEL_GAP_RE = /^[ \t.,;:=&+/()@_[\]"'„“”‚‘’«»-]{0,6}$/;
+/** "Von: Lea Muster" is written by hand, "By: Klasse.Wert" is not. */
+const TWO_NAMES_RE = /^[ \t]{0,9}\p{Lu}[\p{L}\p{M}]*[ \t]\p{Lu}/u;
 const TITLES = setOf("dr frau herr herrn prof team");
 const NOT_IN_A_NAME = setOf(
   `abgabe am an auf aufgabe aus bearbeitet das datum date die ein eine erstellt fuer fur hat ich im in
@@ -689,8 +689,10 @@ export class SubmissionPseudonymizer {
     for (const [path] of text.matchAll(FILE_PATH_RE)) {
       addRuns(this.pathRuns, path);
     }
-    for (const match of text.matchAll(WEB_PROJECT_PATH_RE)) {
-      addRuns(this.pathRuns, match[1]!);
+    for (const pattern of [WEB_PROJECT_PATH_RE, HOME_FOLDER_RE]) {
+      for (const match of text.matchAll(pattern)) {
+        addRuns(this.pathRuns, match[1]!);
+      }
     }
   }
 
@@ -902,21 +904,23 @@ function labelsIn(text: string, isProse: boolean): readonly AuthorLabel[] {
     allowLowerCase: true,
     minWords: 1,
   }));
-  const isInLongComment = longCommentsIn(text);
   for (const match of text.matchAll(AUTHOR_LABEL_RE)) {
     const end = match.index + match[0].length;
     const before = text.slice(Math.max(0, end - 200), end);
     const line = before.slice(before.lastIndexOf("\n") + 1);
-    const isCertain = isProse || isInLongComment(end);
-    const inComment = isCertain || COMMENT_START_RE.test(line);
+    // Only this line decides: whether a comment is open from above depends on the language.
+    const code = line.replace(/("""|''')|"[^"]*"|'[^']*'|`[^`]*`/g, "$1");
+    const inComment = isProse || COMMENT_START_RE.test(code);
     // `"// Autor: Zoe"; let x` is a string: its closing quote ends the list of names.
     const [beforeComment] = line.replace(/"[^"]*"|'[^']*'|`[^`]*`/g, "").split(COMMENT_START_RE, 1);
-    const isString = !isCertain && /["'`]/.test(beforeComment!);
+    const isString = !isProse && /["'`]/.test(beforeComment!);
     const { field, nextField, loose } = match.groups ?? {};
     const isStrict = (field ?? nextField ?? loose) === undefined;
     // `autor: str` and `name: Hund,` are code, "Autor: zoe" is not.
     const isWritten = inComment || /^\s*[@\p{Lu}]/u.test(match[0]);
-    if (loose !== undefined ? inComment : isStrict || isWritten) {
+    const isLooseName =
+      inComment || (/^\s*\p{Lu}.*:$/u.test(match[0]) && TWO_NAMES_RE.test(text.slice(end, end + 200)));
+    if (loose !== undefined ? isLooseName : isStrict || isWritten) {
       labels.push({
         end,
         gap: inComment && !isString ? COMMENT_LABEL_GAP_RE : LABEL_GAP_RE,
@@ -926,24 +930,6 @@ function labelsIn(text: string, isProse: boolean): readonly AuthorLabel[] {
     }
   }
   return labels.sort((a, b) => a.end - b.end);
-}
-
-/** Tells whether a comment that began on an earlier line is still open; ask in ascending order. */
-function longCommentsIn(text: string): (position: number) => boolean {
-  const marks = text.matchAll(/\/\*|\*\/|<!--|-->|"""|'''/g);
-  let next = marks.next();
-  let closing: string | undefined;
-  return (position) => {
-    for (; !next.done && next.value.index < position; next = marks.next()) {
-      const mark = next.value[0];
-      if (closing === undefined) {
-        closing = LONG_COMMENTS[mark];
-      } else if (mark === closing) {
-        closing = undefined;
-      }
-    }
-    return closing !== undefined;
-  };
 }
 
 interface LabelledName {
@@ -1017,7 +1003,12 @@ function addRuns(runs: Set<string>, path: string): void {
 /** Whether the word is a name without another one next to it. */
 function isNameAlone(word: Word, { kind }: NameEntry, inPath: boolean): boolean {
   const folded = fold(word.raw.slice(0, word.nameEnd - word.start));
-  if (kind === "extra" || folded.length < 3 || TYPE_WORDS.has(folded)) {
+  if (
+    kind === "extra" ||
+    folded.length < 3 ||
+    TYPE_WORDS.has(folded) ||
+    NAME_PARTICLES.has(folded)
+  ) {
     return false;
   }
   if (EVERYDAY_WORDS.has(folded)) {
