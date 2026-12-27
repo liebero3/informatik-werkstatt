@@ -98,6 +98,44 @@ function getStatementLine(span: SqlStatementSpan, tokens: readonly SqlToken[]): 
   return span.startLine + offsetToLineCol(span.sql, tokens[0]?.startOffset ?? 0).line - 1;
 }
 
+/** An open transaction (`name: null` for `BEGIN`) or savepoint with the change count at its start. */
+interface ChangeMark {
+  readonly name: string | null;
+  readonly changes: number;
+}
+
+/** Updates the open `marks` for a transaction statement and returns the change count after it. */
+function applyTransaction(tokens: readonly SqlToken[], marks: ChangeMark[], changes: number): number {
+  const words = tokens.map((token) => token.upper);
+  // The savepoint name is always the last word; SQLite ignores its case and quotes.
+  const name = tokens.at(-1)?.value.toUpperCase().replace(/^["'`[]|["'`\]]$/gu, "") ?? "";
+  const markIdx = marks.findLastIndex((mark) => mark.name === name);
+
+  switch (words[0]) {
+    case "BEGIN":
+      marks.push({ name: null, changes });
+      return changes;
+    case "SAVEPOINT":
+      marks.push({ name, changes });
+      return changes;
+    case "RELEASE":
+      marks.splice(markIdx);
+      return changes;
+    case "COMMIT":
+    case "END":
+      marks.length = 0;
+      return changes;
+    case "ROLLBACK":
+      if (words.includes("TO")) {
+        marks.splice(markIdx + 1);
+        return marks[markIdx]?.changes ?? changes;
+      }
+      return marks.splice(0)[0]?.changes ?? changes;
+    default:
+      return changes;
+  }
+}
+
 /**
  * Splits the row limit between all results of a script. Small results stay complete and leave
  * their unused share to the larger ones.
@@ -172,7 +210,7 @@ function executeRequest(request: SqlExecuteRequest): SqlExecutePayload {
 
     const queries: { line: number; table: SqlQueryTable; rowCount: number }[] = [];
     let totalChanges = 0;
-    let changesAtBegin = 0;
+    const openMarks: ChangeMark[] = [];
     let hasNonQuery = false;
     let hasDml = false;
     let schemaDirty = false;
@@ -202,12 +240,10 @@ function executeRequest(request: SqlExecuteRequest): SqlExecutePayload {
           if (leading !== null && DML_KEYWORDS.has(leading)) {
             hasDml = true;
             totalChanges += Number(runRes.changes);
-          } else if (leading === "BEGIN") {
-            changesAtBegin = totalChanges;
-          } else if (leading === "ROLLBACK" && !tokens.some((token) => token.upper === "TO")) {
-            totalChanges = changesAtBegin;
           } else if (leading === "CREATE" || leading === "ALTER" || leading === "DROP") {
             schemaDirty = true;
+          } else {
+            totalChanges = applyTransaction(tokens, openMarks, totalChanges);
           }
         }
       } catch (err: unknown) {

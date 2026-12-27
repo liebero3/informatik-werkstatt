@@ -129,5 +129,18 @@ describe("SQL execute worker", () => {
       ),
     ).toEqual([1, true]);
     expect(await changesOf("BEGIN; DELETE FROM follows; COMMIT")).toEqual([4, true]);
+
+    // SAVEPOINT opens a transaction itself; ROLLBACK TO keeps the savepoint and what came before.
+    const del = "DELETE FROM posts WHERE id = 101;";
+    for (const [sql, changes] of [
+      [`${del} SAVEPOINT a; DELETE FROM follows; ROLLBACK`, 1],
+      [`BEGIN; ${del} SAVEPOINT a; DELETE FROM follows; ROLLBACK TO a; COMMIT`, 1],
+      [`SAVEPOINT a; ${del} SAVEPOINT b; DELETE FROM follows; ROLLBACK TRANSACTION TO SAVEPOINT "A"`, 0],
+      [`SAVEPOINT a; ${del} SAVEPOINT a; DELETE FROM follows; ROLLBACK TO a; ROLLBACK TO a; RELEASE a`, 1],
+      [`SAVEPOINT a; ${del} SAVEPOINT b; DELETE FROM follows; RELEASE 'b'; ROLLBACK TO 'a'`, 0],
+      [`SAVEPOINT a; ${del} RELEASE SAVEPOINT a; BEGIN; DELETE FROM follows; ROLLBACK`, 1],
+    ] as const) {
+      expect([sql, await changesOf(sql)]).toEqual([sql, [changes, true]]);
+    }
   });
 });
