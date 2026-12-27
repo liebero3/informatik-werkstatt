@@ -85,14 +85,16 @@ export function AssignmentEditor({
   const [problem, setProblem] = useState<Problem | null>(null);
   /** Latest state on the server after somebody else changed the assignment meanwhile. */
   const [latest, setLatest] = useState<AssignmentDetail | null>(null);
+  /** While loading, the form is not shown: the reply would replace whatever is typed meanwhile. */
+  const [loading, setLoading] = useState<boolean>(true);
   const [busy, setBusy] = useState<boolean>(false);
   const headingRef = useRef<HTMLHeadingElement | null>(null);
 
   const url = `${OIDE_API_PREFIX}/assignments/${encodeURIComponent(assignmentId)}`;
 
   const load = useCallback(async () => {
+    setLoading(true);
     setProblem(null);
-    setLatest(null);
     try {
       const res = await apiFetch(url);
       if (!res.ok) {
@@ -106,11 +108,14 @@ export function AssignmentEditor({
       const loaded = (await res.json()) as AssignmentDetail;
       setDetail(loaded);
       setForm(createAssignmentForm(loaded));
+      setLatest(null);
     } catch {
       setProblem({
         message: "Die Aufgabe konnte nicht geladen werden.",
         offer: "reload",
       });
+    } finally {
+      setLoading(false);
     }
   }, [apiFetch, url]);
 
@@ -120,7 +125,7 @@ export function AssignmentEditor({
 
   // The editor replaces the list, so keyboard and screen reader users have to land in it. This has
   // to happen before the form is painted: a later focus change would swallow what is typed by then.
-  const isLoaded = detail !== null;
+  const isLoaded = detail !== null && !loading;
   useLayoutEffect(() => {
     if (isLoaded) {
       headingRef.current?.focus();
@@ -130,7 +135,8 @@ export function AssignmentEditor({
   const changes =
     detail === null || form === null ? {} : buildAssignmentChanges(detail, form);
   const isDirty = Object.keys(changes).length > 0;
-  useEffect(() => {
+  // Without delay, so leaving right after typing asks and leaving right after closing does not.
+  useLayoutEffect(() => {
     if (!isDirty) {
       return;
     }
@@ -197,7 +203,7 @@ export function AssignmentEditor({
     }
   };
 
-  if (detail === null || form === null) {
+  if (loading || detail === null || form === null) {
     return (
       <section class="oide-ctrl-card" aria-label="Aufgabe bearbeiten">
         {problem === null ? (

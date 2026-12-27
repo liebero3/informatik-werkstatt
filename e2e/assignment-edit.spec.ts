@@ -239,6 +239,59 @@ test.describe("Teacher edits course assignments (#181)", () => {
     });
     await createCourseWithAssignment(page, "Fokus");
     await expect(page.locator("html")).toHaveAttribute("data-focus-at-open", /^H\d$/);
+
+    const title = page.getByRole("region", { name: "Aufgabe bearbeiten" }).getByLabel("Titel");
+    await title.focus();
+    await waitForLayoutSettle(page);
+    await expect(title).toBeFocused();
+    await page.keyboard.press("End");
+    await page.keyboard.type(" bleibt");
+    await waitForLayoutSettle(page);
+    await expect(title).toBeFocused();
+    await page.getByRole("button", { name: "Speichern" }).click();
+    await expect(page.getByRole("button", { name: "Fokus bleibt bearbeiten" })).toBeVisible();
+  });
+
+  test("shows no form while the latest state loads, and keeps the input if that fails", async ({
+    page,
+  }) => {
+    await createCourseWithAssignment(page, "Neu laden");
+    const editor = page.getByRole("region", { name: "Aufgabe bearbeiten" });
+    await editor.getByLabel("Auftrag").fill("Getippt");
+
+    const detailUrl = /\/api\/v2\/assignments\/\d+$/;
+    let requests = 0;
+    let reply = Promise.withResolvers<"fail" | "answer">();
+    await page.route(detailUrl, async (route) => {
+      if (route.request().method() === "PATCH") {
+        return route.fulfill({
+          status: 409,
+          json: { code: "assignment_changed", message: "Diese Aufgabe wurde inzwischen geändert." },
+        });
+      }
+      requests += 1;
+      return (await reply.promise) === "fail" ? route.fulfill({ status: 503, json: {} }) : route.continue();
+    });
+    reply.resolve("answer");
+    await editor.getByRole("button", { name: "Speichern" }).click();
+    const reload = editor.getByRole("button", { name: "Eingaben verwerfen und aktuellen Stand laden" });
+    await expect(reload).toBeVisible();
+    await expect.poll(() => requests).toBe(1);
+
+    reply = Promise.withResolvers();
+    await reload.dblclick();
+    await expect(editor.getByText("Aufgabe wird geladen…")).toBeVisible();
+    await expect(editor.getByLabel("Auftrag")).toHaveCount(0);
+    reply.resolve("fail");
+    await expect(editor.getByRole("alert")).toContainText("konnte nicht geladen werden");
+    await expect(editor.getByLabel("Auftrag")).toHaveValue("Getippt");
+
+    reply = Promise.withResolvers();
+    reply.resolve("answer");
+    await reload.click();
+    await expect(editor.getByLabel("Auftrag")).toHaveValue("");
+    await expect(editor.getByRole("heading", { name: "Aufgabe bearbeiten" })).toBeFocused();
+    expect(requests).toBe(3);
   });
 
   test("asks before unsaved input gets lost", async ({ page }) => {
@@ -253,7 +306,6 @@ test.describe("Teacher edits course assignments (#181)", () => {
     await editor.getByLabel("Auftrag").fill("Lange getippt");
 
     // Closing or reloading the page.
-    await waitForLayoutSettle(page);
     expect(await answerDialog(page, false, () => page.close({ runBeforeUnload: true }))).toBe(
       "beforeunload",
     );
