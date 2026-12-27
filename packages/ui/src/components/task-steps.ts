@@ -34,35 +34,22 @@ interface RawStep {
   readonly lines: string[];
 }
 
-/** Markers inside a text block that start a step of their own although the task text shows them as text. */
-const INNER_MARKERS: readonly { readonly kind: TaskStepKind; readonly pattern: RegExp }[] = [
-  { kind: "heading", pattern: /^#{4,6}()\s+(.+)$/ },
-  { kind: "numbered", pattern: /^(\d+\))\s+(.+)$/ },
-  { kind: "lettered", pattern: /^([a-zA-Z][.)])\s+(.+)$/ },
-  { kind: "bullet", pattern: /^\+()\s+(.+)$/ },
-];
+/** Sub-tasks such as `a)`, `a.` and `1)`; the task text shows their markers as text. */
+const SUBTASK_RE = /^([a-zA-Z][.)]|\d+\))\s+(.+)$/;
 
-/** Splits the lines of a text block at sub-tasks such as `a) …` and at small headings. */
-function splitTextBlock(first: RawStep, lines: readonly string[]): RawStep[] {
+/** Splits the lines of a paragraph or list item at its sub-tasks. */
+function splitSubtasks(first: RawStep, lines: readonly string[]): RawStep[] {
   const steps = [first];
-  lines.forEach((rawLine, index) => {
-    const line = rawLine.trim();
-    const lineNumber = first.lineNumber + index;
-    if (index === 0 && first.kind !== "paragraph") {
-      first.lines.push(line); // `1. a) …` keeps its number.
-      return;
+  lines.forEach((line, index) => {
+    // `1. a) …` keeps its number.
+    const match = index === 0 && first.kind !== "paragraph" ? null : SUBTASK_RE.exec(line);
+    if (match === null) {
+      steps.at(-1)!.lines.push(line);
+    } else {
+      const [, label = "", text = ""] = match;
+      const kind = /^\d/.test(label) ? "numbered" : "lettered";
+      steps.push({ label, kind, lineNumber: first.lineNumber + index, lines: [text] });
     }
-    for (const { kind, pattern } of INNER_MARKERS) {
-      const match = pattern.exec(line);
-      if (match !== null) {
-        steps.push({ label: match[1]!, kind, lineNumber, lines: [match[2]!] });
-        if (kind === "heading") {
-          steps.push({ label: "", kind: "paragraph", lineNumber: lineNumber + 1, lines: [] });
-        }
-        return;
-      }
-    }
-    steps.at(-1)!.lines.push(line);
   });
   return steps;
 }
@@ -75,19 +62,11 @@ function splitTextBlock(first: RawStep, lines: readonly string[]): RawStep[] {
 export function extractTaskSteps(markdown: string): readonly TaskStep[] {
   const rawSteps: Array<Omit<RawStep, "lines"> & { readonly text: string }> = [];
   let topHeadingCandidate: { readonly text: string; readonly lineNumber: number } | null = null;
-  /** Number of an item that starts with another block, as in `1. > Zitat`. */
-  let outerLabel = { label: "", lineNumber: 0 };
 
-  for (const { type, label: ownLabel, headingLevel, lines, lineNumber } of listMarkdownTextBlocks(markdown)) {
-    const label =
-      outerLabel.lineNumber === lineNumber ? `${outerLabel.label} ${ownLabel}`.trim() : ownLabel;
-    if (lines.length === 0) {
-      outerLabel = { label, lineNumber };
-      continue;
-    }
+  for (const { type, label, headingLevel, lines, lineNumber } of listMarkdownTextBlocks(markdown)) {
     const blockKind = type === "item" ? "bullet" : type;
     const first: RawStep = { label, kind: label === "" ? blockKind : "numbered", lineNumber, lines: [] };
-    for (const step of splitTextBlock(first, lines)) {
+    for (const step of splitSubtasks(first, lines)) {
       const text = stripInlineMarkdown(step.lines.join(" "));
       if (text.length === 0) {
         continue;
@@ -95,9 +74,9 @@ export function extractTaskSteps(markdown: string): readonly TaskStep[] {
       if (step.kind !== "heading") {
         rawSteps.push({ label: step.label, text, kind: step.kind, lineNumber: step.lineNumber });
       } else if (headingLevel === 1 && topHeadingCandidate === null && rawSteps.length === 0) {
-        topHeadingCandidate = { text, lineNumber: step.lineNumber };
+        topHeadingCandidate = { text, lineNumber };
       } else {
-        rawSteps.push({ label: text, text, kind: "heading", lineNumber: step.lineNumber });
+        rawSteps.push({ label: text, text, kind: "heading", lineNumber });
       }
     }
   }

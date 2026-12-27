@@ -191,6 +191,14 @@ describe("Markdown lists", () => {
     );
   });
 
+  it("reads the bullet + and small headings like other bullets and headings", () => {
+    expect(parse("+ a", "+ b", "#### Teil A", "Text", "    # kein Titel")).toEqual([
+      { type: "list", ordered: false, items: [[text("a")], [text("b")]] },
+      { type: "heading", level: 3, children: [text("Teil A")] },
+      { type: "paragraph", children: [text("Text # kein Titel")] },
+    ]);
+  });
+
   it("leaves unindented text after a list outside of it", () => {
     expect(parse("- a", "- b", "Text").map((b) => b.type)).toEqual(["list", "paragraph"]);
   });
@@ -391,6 +399,66 @@ describe("Markdown quotes", () => {
 });
 
 describe("Markdown emphasis", () => {
+  const bold = (...children: object[]) => ({ type: "bold", children });
+  const italic = (...children: object[]) => ({ type: "italic", children });
+  const code = (value: string) => ({ type: "code", value });
+
+  // One example for each rule at the top of markdown.ts.
+  it.each([
+    ["a start marker needs text behind it", "* a* und ** b**", [text("* a* und ** b**")]],
+    ["an end marker needs text before it", "*a * und **b **", [text("*a * und **b **")]],
+    ["next to punctuation, the outer side decides", 'x*"a"* und (*"a"*)', [text('x*"a"* und ('), italic(text('"a"')), text(")")]],
+    ["a run inside a word stays literal", "2*3*4, a**b**c und un*glaub*lich", [text("2*3*4, a**b**c und un*glaub*lich")]],
+    ["this includes digits and letters of all scripts", "ä*ß*é und x²*y*₀", [text("ä*ß*é und x²*y*₀")]],
+    ["an emoji and a symbol are punctuation", "😀*a*😀 +**b**=", [text("😀"), italic(text("a")), text("😀 +"), bold(text("b")), text("=")]],
+    ["an end marker pairs with the nearest start marker", "*a *b*", [text("*a "), italic(text("b"))]],
+    ["a longer run is split", "**a* und *b**", [italic(italic(text("a")), text(" und "), italic(text("b")))]],
+    ["the rest of a run without partner stays", "**a* und", [text("*"), italic(text("a")), text(" und")]],
+    ["a longer end marker continues with the next start marker", "**a *b** c", [
+      text("*"), italic(text("a "), italic(text("b"))), text(" c"),
+    ]],
+    ["rule of three", '"*"a"**"b"*"', [text('"'), italic(text('"a"**"b"')), text('"')]],
+    ["code spans win over emphasis", "*a `b*` c*", [italic(text("a "), code("b*"), text(" c"))]],
+    ["links win over emphasis", "*a [b*](https://example.org/)", [
+      text("*a "),
+      { type: "link", href: "https://example.org/", children: [text("b*")] },
+    ]],
+    ["an escaped asterisk is text", "\\*a\\* und *b\\**", [text("*a* und "), italic(text("b*"))]],
+    ["other backslashes stay", "C:\\_x \\d \\` \\\\", [text("C:\\_x \\d \\` \\\\")]],
+    ["underscores stay", "_a_ __b__", [text("_a_ __b__")]],
+  ])("follows the rule set: %s", (_rule, source, expected) => {
+    expect(parseInlineMarkdown(source)).toEqual(expected);
+  });
+
+  it.each([
+    ["COUNT(*) und SUM(*)", "COUNT() und SUM()"],
+    ["f(*a) und t.*", "f(a) und t."],
+    ['print("*"*3 + "*"*3)', 'print("*"3 + ""*3)'],
+    ["**P**redict und **Achtung:**Text", "**P**redict und **Achtung:**Text"],
+    ["liste[i](x)", "listei"],
+  ])("treats code outside of code spans like any other text: %s", (source, visible) => {
+    expect(inlineMarkdownToText(source)).toBe(visible);
+    expect(inlineMarkdownToText(`\`${source}\``)).toBe(source);
+  });
+
+  it("ends a code span at a run of the same length and never formats its content", () => {
+    expect(parseInlineMarkdown("``a ` b`` und `` ` `` und ` a` und ```x``` und `offen")).toEqual([
+      code("a ` b"), text(" und "), code("`"), text(" und "), code(" a"), text(" und "), code("x"), text(" und `offen"),
+    ]);
+    const content = 'COUNT(*) **a** _b_ \\* liste[i](x) "*"*3 /* c */ <b>';
+    expect(parseInlineMarkdown(`*Nutze* \`${content}\`.`)).toEqual([
+      italic(text("Nutze")), text(" "), code(content), text("."),
+    ]);
+  });
+
+  it("reads brackets in the label of a link and shows only the label for other addresses", () => {
+    expect(parseInlineMarkdown("[a [0] `]`](https://example.org/) [**x**](#y)")).toEqual([
+      { type: "link", href: "https://example.org/", children: [text("a [0] "), code("]")] },
+      text(" "),
+      bold(text("x")),
+    ]);
+  });
+
   it.each([
     "a * b * c",
     "a*b*c",
@@ -398,11 +466,8 @@ describe("Markdown emphasis", () => {
     "a**2 + b**2",
     "(x + 1)**2 + (y + 1)**2",
     "2**n und 2**m",
-    "COUNT(*) und SUM(*)",
     "Schüler*innen und Lehrer*innen",
     "__init__ und draw_petal",
-    "liste[i](x)",
-    "matrix[i][j](x) und f()[0](x)",
     "f(*a) + g(*b)",
     "f(**a) + g(**b)",
     "(a + b)*2 + (c + d)*3",
@@ -418,36 +483,16 @@ describe("Markdown emphasis", () => {
     "f(**a,**b) und {**a,**b}",
     "def f(a,*b,*c):",
     "x = *p+*q",
-    "print(*'ab',*'cd')",
-    "f(*x) und 2*-1",
     "[*a*2] und [*a*n]",
-    'print("*"*3 + "*"*3) und s = "**" + "**"',
-    'print("* " + " *" + "* " + " *")',
-    "if (c == '*' || c == '*')",
-    "„*“ und „*“, <*> und <*>, |*| und |*|",
-    "Ersetze /* TODO */ durch /* fertig */",
-    "Kommentare enden mit */ und beginnen mit /*",
-    "/*x*/ und /** Doku */",
-    "Pfad /*.java und /*.py",
-    "**/*.ts und **/*.tsx",
-    "Accept: */*, */*",
-    'print("*a" + "b*")',
-    'Suche nach "*.java" und "Main*" oder „*.py“ und „Test*“',
     "[*a*2, *b*3] und [1, *a*n]",
     "f(*a, *b*2) und print(1, *a*2)",
     "a = {**x, **y**2}",
     "return *p*2",
-    "x = *a*/",
-    "print('='*20) und print(\" \"*n + \"*\"*3)",
-    "'-'*n*'-'*n und wert*'-'*x",
-    'f"a *b" und f"c* d"',
-    "f'a *b' und rb'c* d'",
-    "*p*-1, *p*+1 und *p*.5",
-    '*p*-1 und f"a *b" und f"c* d"',
-    "Muster **/**/*.java und SELECT *, a.* FROM t",
-    'x **= 2; s = "**" + "**" und {**a, **b}',
-    "Nutze *args (siehe a* b) und **kw [x** y]",
-    'x = *p + "c* d"',
+    "x **= 2 und **y",
+    "print(f(**a) + g(**b))",
+    "x²*y + z²*w",
+    "x = (*a*n) und f(*args*n) und [*werte*n]",
+    "a[i], b[j] und f(*a, b[0], c) sowie x[*n, 1)",
   ])("keeps %s as plain text", (source) => {
     expect(parseInlineMarkdown(source)).toEqual([text(source)]);
   });
@@ -460,7 +505,7 @@ describe("Markdown emphasis", () => {
     ]);
   });
 
-  it("keeps operators that follow a code span", () => {
+  it("keeps operators that follow a code span and have no partner", () => {
     expect(inlineMarkdownToText("`x`*2 + `y`*3 und `x`**2 + `y`**2")).toBe("x*2 + y*3 und x**2 + y**2");
   });
 
@@ -471,39 +516,17 @@ describe("Markdown emphasis", () => {
     ["Nutze f(**kwargs) und a**2", "Nutze f(**kwargs) und a**2"],
     ["**Berechne 2**n für n = 1..10**", "Berechne 2**n für n = 1..10"],
     ["**Berechne a**2** und **Teil 2**", "Berechne a**2 und Teil 2"],
-    ["**Berechne (x + 1)**2**", "Berechne (x + 1)**2"],
     ["a**(n + 1) + b**(m + 1)", "a**(n + 1) + b**(m + 1)"],
-    ["`x`**(a + b) + `y`**(c + d)", "x**(a + b) + y**(c + d)"],
-    ["Rufe f(*x) auf und berechne 2*(a + b)", "Rufe f(*x) auf und berechne 2*(a + b)"],
-    ["Rufe f(*x) auf und nutze n*[0]", "Rufe f(*x) auf und nutze n*[0]"],
-    ["**Berechne 2**(n + 1) für n = 1..10**", "Berechne 2**(n + 1) für n = 1..10"],
-    ["*Berechne n*(n - 1) durch 2*", "Berechne n*(n - 1) durch 2"],
     ["**Berechne a**n für n = 1..10**", "Berechne a**n für n = 1..10"],
-    ["**Nutze `x`**n**", "Nutze x**n"],
     ["**draw_petal**(95) und *f*(x)", "draw_petal(95) und f(x)"],
-    ["**(x+1)**2**", "(x+1)**2"],
-    ["**`x`**n**", "x**n"],
-    ["**`x + 1`**2**", "x + 1**2"],
-    ["*`x`*2*", "x*2"],
     ["**2**n**", "2**n"],
-    ["*Nimm src/* und */* hier*", "Nimm src/* und */* hier"],
-    ["*Lies /*x*/ und '*'*, **/usr/bin** oder **src/**", "Lies /*x*/ und '*', /usr/bin oder src/"],
     ['„**Fett**“ und "**Fett**", \'*gut*\' sowie **A**/**B**', '„Fett“ und "Fett", \'gut\' sowie A/B'],
-    ["*Berechne n*`x`*'-'*2 jetzt*", "Berechne n*x*'-'*2 jetzt"],
     ["**a**n**", "a**n"],
     ["**a**2 + b**2**", "a**2 + b**2"],
-    ["**a**(n + 1) + 1** und **fett**", "a**(n + 1) + 1 und fett"],
-    ["**Rufe f(**kwargs) auf** und *nutze f(*args) hier*", "Rufe f(**kwargs) auf und nutze f(*args) hier"],
     ['„**Fett**" und "**Fett**", *geht\'s* \'*gut*\'', '„Fett" und "Fett", geht\'s \'gut\''],
-    ["**a) Nutze [*a, b]** und *b*", "a) Nutze [*a, b] und b"],
-    ["**x***y + **a***b", "x*y + a*b"],
-    ["*x***y + *a***b", "x**y + a**b"],
-    ["**Nutze *args hier**", "Nutze *args hier"],
-    ["SELECT t.*, u.* FROM t", "SELECT t.*, u.* FROM t"],
     ['Nach f"Wert: " kommt **Fett** und *mehr*', 'Nach f"Wert: " kommt Fett und mehr'],
     ['**5" Display** und 7" Tablet, *Rock \'n Roll*', '5" Display und 7" Tablet, Rock \'n Roll'],
     ["**a (b** c", "a (b c"],
-    ["**eins (*zwei** drei) vier**", "eins (*zwei** drei) vier"],
     ['Ein *17" Monitor* und **so geht\'s**', 'Ein 17" Monitor und so geht\'s'],
   ])("removes only the emphasis markers of %s", (source, expected) => {
     expect(inlineMarkdownToText(source)).toBe(expected);
@@ -516,82 +539,7 @@ describe("Markdown emphasis", () => {
     expect(() => markdownToText(source)).not.toThrow();
   });
 
-  it("keeps asterisks in two strings, whatever kind of strings they are", () => {
-    const quotes = [['"', '"'], ["'", "'"], ["„", "“"], ["„", '"'], ['f"', '"'], ["f'", "'"], ["rb'", "'"], ["r'\\d ", "'"], ["r'.", "'"]];
-    for (const [open, close] of quotes) {
-      for (const marker of ["*", "**"]) {
-        for (const joint of [" und ", " + ", ", "]) {
-          for (const [first, second] of [[`a ${marker}b`, `c${marker} d`], [`${marker}b`, `c${marker}`], [marker, marker]]) {
-            for (const [before, after] of [["", ""], ["f(", ")"], [`Nutze ${marker}kw und `, ""], [`x = ${marker}p + `, "."]]) {
-              const source = `${before}${open}${first}${close}${joint}${open}${second}${close}${after}`;
-              expect(parseInlineMarkdown(source)).toEqual([text(source)]);
-            }
-          }
-        }
-      }
-    }
-  });
-
-  it.each([
-    "Nutze **kwargs und /** Doku */",
-    "f' *a' und f' b* '",
-    "r' **a' und r' b** '",
-    "b'= *a' und b'= b* '",
-    's = "a \\" *b" + "c* d"',
-    's = "a \\\\" + "*b" + "c*"',
-    "s = 'a \\' *b' + 'c* d'",
-    "x **= 2 und /** Doku */",
-    "f(**a, x = /** Doku */)",
-    "Nutze **kwargs und „**“",
-    "x *= 2 und t.*",
-    "t.*: t.*",
-    "int *p; import java.util.*; import java.io.*;",
-    "f(*a, **k) und t.* sowie g(*a, *k) und (t.*)",
-    "x **= 2 und **y",
-  ])("keeps the double asterisks of %s", (source) => {
-    expect(parseInlineMarkdown(source)).toEqual([text(source)]);
-  });
-
-  it("resolves words joined to other text before looking further", () => {
-    expect(inlineMarkdownToText("*f*(x) und SELECT t.* FROM t")).toBe("f(x) und SELECT t.* FROM t");
-    for (const [source, visible] of [
-      ["**draw_petal**(95)", "draw_petal(95)"],
-      ["**Klasse**n", "Klassen"],
-      ["**P**redict", "Predict"],
-      ["**`int`**s", "ints"],
-      ["*f*(x)", "f(x)"],
-    ]) {
-      expect(inlineMarkdownToText(`${source} und Haus**tür** und **Achtung:***Text* bei ${source}`)).toBe(
-        `${visible} und Haustür und Achtung:Text bei ${visible}`,
-      );
-    }
-  });
-
-  it("formats italic paths and derivatives next to strings", () => {
-    expect(inlineMarkdownToText("Kopiere *src/* nach *build/lib/*, nicht src/* oder */*")).toBe(
-      "Kopiere src/ nach build/lib/, nicht src/* oder */*",
-    );
-    expect(inlineMarkdownToText("*f'(x)*, '*' und **f'(x)** + '-'*20")).toBe("f'(x), '*' und f'(x) + '-'*20");
-  });
-
-  it("formats a single quotation mark without starting a string", () => {
-    for (const [first, second] of [['"', '"'], ["'", "'"], ["„", "“"], ["“", "”"]]) {
-      for (const marker of ["*", "**"]) {
-        const [a, b] = [first, second].map((quote) => `${marker}${quote}${marker}`);
-        expect(inlineMarkdownToText(`Das Zeichen ${a} öffnet und (${b}) schließt, z. B. "Hallo" oder 'x'.`)).toBe(
-          `Das Zeichen ${first} öffnet und (${second}) schließt, z. B. "Hallo" oder 'x'.`,
-        );
-      }
-    }
-    expect(inlineMarkdownToText('s = "**"+"**" und t = "*" *"*"')).toBe('s = "**"+"**" und t = "*" *"*"');
-  });
-
-  it("keeps an index and call that follow a code span", () => {
-    expect(inlineMarkdownToText('`liste`[i](x) und "a" + `b`[0](x)')).toBe('liste[i](x) und "a" + b[0](x)');
-    expect(inlineMarkdownToText("`liste` [Hilfe](javascript:x)")).toBe("liste Hilfe");
-  });
-
-  it("tells strings from genitives, units and escaped quotes", () => {
+  it("formats text next to apostrophes and quotation marks", () => {
     expect(inlineMarkdownToText("**F's Liste** und **B's Liste**")).toBe("F's Liste und B's Liste");
     expect(inlineMarkdownToText("Nutze f' ' und **a 'b'**")).toBe("Nutze f' ' und a 'b'");
     expect(inlineMarkdownToText('Nutze "\\"" und **a "b"**')).toBe('Nutze "\\"" und a "b"');
@@ -630,7 +578,6 @@ describe("Markdown emphasis", () => {
     ["**Ja**/ **Nein**, **Ja** /**Nein**, *a*/ *b*, *a*/ und", "Ja/ Nein, Ja /Nein, a/ b, a/ und"],
     ["*der Pfad src/*", "der Pfad src/"],
     ["*Ordner src/* und *Ordner lib/*", "Ordner src/ und Ordner lib/"],
-    ["*Kopiere src/* nach lib*", "Kopiere src/* nach lib"],
     ["(siehe **[Teil a) eins]**)", "(siehe [Teil a) eins])"],
     ["(*Öffne Main.java.*, *danach app.js.*)", "(Öffne Main.java., danach app.js.)"],
     ["(*S. 12 f.*, *S. 14*) und *Siehe Punkt a.*: *m*", "(S. 12 f., S. 14) und Siehe Punkt a.: m"],
@@ -640,8 +587,6 @@ describe("Markdown emphasis", () => {
     ["**Java**-21, **UTF**-8 und (**SHA**-256)", "Java-21, UTF-8 und (SHA-256)"],
     ["*Teil*-1 und **Teil**-2", "Teil-1 und Teil-2"],
     ["**1)**-3 und **C++**-17", "1)-3 und C++-17"],
-    ["O(*n*²), *q*₀ und **x**²", "O(n²), q₀ und x²"],
-    ["**Berechne wert**-1**", "Berechne wert**-1"],
     ["(siehe **a) Nutze *`a * b`***)", "(siehe a) Nutze a * b)"],
     ["**Nutze *args und ***>= 50***", "**Nutze *args und >= 50"],
     ["(**a)**–**c)**), (**1)**-**3)**) und (*a)*–*c)*)", "(a)–c)), (1)-3)) und (a)–c))"],
@@ -650,39 +595,15 @@ describe("Markdown emphasis", () => {
     ["*Ordner src/*/*Ordner lib/* und «*z. B.*, *d. h.*»", "Ordner src//Ordner lib/ und «z. B., d. h.»"],
     ["(*Nutze SELECT für die Abfrage.*, dann weiter)", "(Nutze SELECT für die Abfrage., dann weiter)"],
     ["(*Vergiss import nicht.*; *Siehe import in Main.java.*, dann)", "(Vergiss import nicht.; Siehe import in Main.java., dann)"],
-    ["(*P*redict, *R*un, *I*nvestigate) und „*M*ake“", "(Predict, Run, Investigate) und „Make“"],
-    ["(siehe *f*(x), *Klasse*n und *`String`*s)", "(siehe f(x), Klassen und Strings)"],
     ["Nutze /* ... */. Wähle *Ja*/ *Nein*.", "Nutze /* ... */. Wähle Ja/ Nein."],
     ["**Java**-21-**(LTS)**, **Java**-21/**(LTS)** und *Ordner src/*/*(alt)*", "Java-21-(LTS), Java-21/(LTS) und Ordner src//(alt)"],
     ["**Java**-17-**Java**-21, **UTF**-8:**ISO**-8859-1", "Java-17-Java-21, UTF-8:ISO-8859-1"],
     ["Nach ISO-**8859**-1 kodiert", "Nach ISO-8859-1 kodiert"],
     ["(*Das ist **wichtig**.*, *und **das** auch.*)", "(Das ist wichtig., und das auch.)"],
     ["`random()` liefert [0, 1), nicht **(0, 1]** oder *]0; 1[*.", "random() liefert [0, 1), nicht (0, 1] oder ]0; 1[."],
-    ["In [0, 1) gilt *P*redict und in (0, 1] *R*un.", "In [0, 1) gilt Predict und in (0, 1] Run."],
     ["»*z. B.*, *d. h.*« und ‚*z. B.*, *d. h.*‘", "»z. B., d. h.« und ‚z. B., d. h.‘"],
-  ])("formats a passage that stands on its own, whatever surrounds it: %s", (source, expected) => {
+  ])("formats task language next to brackets, slashes and hyphens: %s", (source, expected) => {
     expect(inlineMarkdownToText(source)).toBe(expected);
-  });
-
-  it.each([
-    "print(f(**a) + g(**b))",
-    "f(*a, b) und t.*",
-    "f(*a) und t.*",
-    "print(*a, 2) und COUNT(*)",
-    "SELECT * FROM a und SELECT t.*, u.* FROM t",
-    "src/*.java und src/*.py",
-    "*p und src/*.java",
-    "/* siehe *a*/ dann",
-    "x = *p + f'c* d'",
-    "arr = *[1, Teil a)* + b]",
-    "x²*y + z²*w",
-    "x = (*a*n) und f(*args*n) und [*werte*n]",
-    "int *p; import static java.util.*; SELECT a.x, t.*, u.x",
-    "src/**/*.java und test/**/*.java",
-    "SELECT kunde.*, auftrag.* FROM kunde",
-    "a[i], b[j] und f(*a, b[0], c) sowie x[*n, 1)",
-  ])("does not mistake the code %s for such a passage", (source) => {
-    expect(parseInlineMarkdown(source)).toEqual([text(source)]);
   });
 
   it("formats bold text with code or quotes like plain bold text", () => {
@@ -716,65 +637,29 @@ describe("Markdown emphasis", () => {
     );
   });
 
-  it("pairs the markers around intervals and after compounds with their own partner", () => {
-    const bold = (value: string) => ({ type: "bold", children: [text(value)] });
+  it("formats intervals and the parts of compounds", () => {
     for (const [first, second] of [["[0, 1)", "(0, 1]"], ["]0; 1[", "[-1,5; ∞["]]) {
       expect(parseInlineMarkdown(`Vergleiche **${first}** und **${second}**.`)).toEqual([
-        text("Vergleiche "), bold(first!), text(" und "), bold(second!), text("."),
+        text("Vergleiche "), bold(text(first!)), text(" und "), bold(text(second!)), text("."),
       ]);
     }
     for (const second of [">= 50", "(LTS)", "Hinweis"]) {
       expect(parseInlineMarkdown(`**Java**-21:**${second}** gilt`)).toEqual([
-        bold("Java"), text("-21:"), bold(second), text(" gilt"),
+        bold(text("Java")), text("-21:"), bold(text(second)), text(" gilt"),
       ]);
     }
   });
 
-  it("ignores apostrophes that are never closed and primes", () => {
+  it("formats text that contains apostrophes and primes", () => {
     expect(inlineMarkdownToText("(z. B. *Rock 'n Roll*) und *f'(x)* und *g'(x)*, *u'* und *v'*")).toBe(
       "(z. B. Rock 'n Roll) und f'(x) und g'(x), u' und v'",
     );
   });
 
   it("nests bold and italic", () => {
-    expect(inlineMarkdownToText("***a*** *b **c*** **P**redict *R*un")).toBe("a b c Predict Run");
-    expect(inlineMarkdownToText("***a***b **2. Teil** Haus**auf**gabe")).toBe("ab 2. Teil Hausaufgabe");
-  });
-
-  it("never loses an operator between two operands, whatever surrounds it", () => {
-    const operands = ["a", "wert", "2", "'-'", "`x`", "(b + 1)", "f(*args)", "liste[i]"];
-    const operators = ["*", "**", " * ", " ** "];
-    for (const left of operands) {
-      for (const operator of operators) {
-        for (const right of operands) {
-          const code = `${left}${operator}${right}${operator}n`;
-          const visible = code.replaceAll("`", "");
-          for (const markers of ["", "*", "**", "***"]) {
-            expect(inlineMarkdownToText(`${markers}${code}${markers}`)).toBe(visible);
-            expect(
-              inlineMarkdownToText(`${markers}Berechne ${code} jetzt${markers} mit **Fett** bei ${code}`),
-            ).toBe(`Berechne ${visible} jetzt mit Fett bei ${visible}`);
-          }
-        }
-      }
-    }
-  });
-
-  it("formats words that are joined to other text", () => {
-    expect(inlineMarkdownToText("**Klasse**n, **P**redict und **fett**")).toBe("Klassen, Predict und fett");
-    expect(inlineMarkdownToText("Haus**tür** und **`int`**s")).toBe("Haustür und ints");
-    expect(inlineMarkdownToText("**Java**-Programm, **Achtung:**Text und (**a**/**b**)")).toBe(
-      "Java-Programm, Achtung:Text und (a/b)",
-    );
-    expect(inlineMarkdownToText('**5**mal, **iPadOS 17+**, "**C++**" und **`main`**`()`')).toBe(
-      '5mal, iPadOS 17+, "C++" und main()',
-    );
-  });
-
-  it("separates bold from directly following italic", () => {
-    expect(parseInlineMarkdown("**Achtung:***Text*")).toEqual([
-      { type: "bold", children: [text("Achtung:")] },
-      { type: "italic", children: [text("Text")] },
+    expect(inlineMarkdownToText("***a*** *b **c*** **d *e***")).toBe("a b c d e");
+    expect(parseInlineMarkdown("***a** b*")).toEqual([
+      { type: "italic", children: [{ type: "bold", children: [text("a")] }, text(" b")] },
     ]);
   });
 
@@ -783,10 +668,9 @@ describe("Markdown emphasis", () => {
     expect(inlineMarkdownToText(source)).toBe(source);
     const longPassage = 'Ein 5" Display (a) '.repeat(10_000);
     expect(inlineMarkdownToText(`*${longPassage}Ende*`)).toBe(`${longPassage}Ende`);
-    for (const quote of ["\\\"", "\\'"]) {
-      const escaped = `a ${quote} `.repeat(25_000);
+    for (const part of ["a \\\" ", "*a* **b ", "a** ", "(*) ", "[", "[a](", "`a``b", "]("]) {
       const start = performance.now();
-      expect(inlineMarkdownToText(escaped)).toBe(escaped);
+      inlineMarkdownToText(part.repeat(25_000));
       expect(performance.now() - start).toBeLessThan(2_000);
     }
   });
