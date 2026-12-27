@@ -1263,7 +1263,7 @@ class JavaParser {
     if (modifiers !== null) children.push(modifiers);
     // Once the parser has lost the class structure, more messages of this kind do not help
     if (!this.topLevelErrorReported) {
-      this.topLevelErrorReported = true;
+      this.topLevelErrorReported = !this.isExplainedByEarlierError();
       const found = this.isAtEof() ? undefined : this.peek().text;
       this.pushDiag(
         diagExpectedSyntax(
@@ -2016,10 +2016,11 @@ class JavaParser {
     // `private int x = 1;` still declares a usable variable
     let i = this.cursor;
     while (isStandardModifierKeyword(this.tokens[i]!.kind)) i++;
+    const declEnd = this.tryScanLocalVarDecl(i);
     if (
-      this.tryScanLocalVarDecl(i) !== MEMO_FAIL &&
+      declEnd !== MEMO_FAIL &&
       !this.isRecordDeclAt(i) &&
-      !this.isMethodHeaderAt(i, true)
+      this.tokens[declEnd]!.kind !== TokenKind.LParen
     ) {
       return this.parseLocalVarDeclStmt();
     }
@@ -2120,7 +2121,7 @@ class JavaParser {
           return this.parseElseCondition(start, expr);
         }
         if (!isStatementExpression(expr)) {
-          return this.parseNonStatement(start, expr);
+          return this.parseNonStatement(start, expr, errorCursorBefore === start);
         }
       }
       this.expectTerminator(children);
@@ -2159,15 +2160,17 @@ class JavaParser {
     return createGreenNode(SyntaxKind.IfStmt, children);
   }
 
-  /** Report an expression that is no statement and skip the rest of its line. */
-  private parseNonStatement(start: number, expr: GreenNode): GreenNode {
-    this.pushMissingAfterPrevious(
-      diagNotAStatement(
-        this.uri,
-        { from: this.tokenTextStarts[start]!, to: this.previousTokenEndOffset() },
-        this.lineIndex,
-      ),
-    );
+  /** Report an expression that is no statement, unless its start was reported before, and skip the rest of its line. */
+  private parseNonStatement(start: number, expr: GreenNode, isReported: boolean): GreenNode {
+    if (!isReported) {
+      this.pushMissingAfterPrevious(
+        diagNotAStatement(
+          this.uri,
+          { from: this.tokenTextStarts[start]!, to: this.previousTokenEndOffset() },
+          this.lineIndex,
+        ),
+      );
+    }
     const children: GreenChild[] = [expr];
     while (
       !this.isPreviousLineFinished() &&

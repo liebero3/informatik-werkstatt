@@ -411,6 +411,8 @@ describe("Error recovery: one correct message instead of a chain of wrong fixes"
   function parse(src: string) {
     const res = parseJava(src);
     expect(reconstructText(res.root)).toBe(src);
+    const ids = res.diagnostics.map((d) => d.id);
+    expect(new Set(ids).size, `unique ids in:\n${src}`).toBe(ids.length);
     return res;
   }
 
@@ -638,6 +640,39 @@ describe("Error recovery: one correct message instead of a chain of wrong fixes"
     expect(applyFixes(inMethod("if (x > 1) x = 2;", "else (x < 1)", "    x = 3;"))).toBe(
       inMethod("if (x > 1) x = 2;", "else if (x < 1)", "    x = 3;"),
     );
+  });
+
+  it("does not report an unexpected token a second time as a statement", () => {
+    for (const line of ["int y = 1, 2;", "a. 2;", "a:: 2;", "new 2;", "int y 5;", "switch (x) { case 1 2; }"]) {
+      expect(codesAndLines(inMethod(line, "x = 2;")), line).toHaveLength(1);
+    }
+    expect(codesAndLines(inMethod("int y = (1, 2);", "x = 2;"))).toEqual(["J002:3", "J110:3"]);
+    // The next line is still checked
+    expect(codesAndLines(inMethod("int y = 1, 2;", "x + 1;"))).toEqual(["J110:3", "J110:4"]);
+  });
+
+  it("does not offer a semicolon inside the header of a misplaced method", () => {
+    for (const header of ["static int g(a) {", "static int g(int a {", "private int g(int a, b) {"]) {
+      const { diagnostics } = parse(inMethod(header, "    return 1;", "}", "x = 1;"));
+      expect(diagnostics[0]!.headline, header).toBe("Diese Deklaration darf nicht innerhalb einer Methode stehen.");
+      expect(diagnostics.map((d) => d.code), header).not.toContain("J001");
+      for (const edit of diagnostics.flatMap((d) => d.quickFixes.flatMap((f) => f.edits))) {
+        expect(edit.newText, header).toBe(")");
+      }
+    }
+  });
+
+  it("reports a class without a name once", () => {
+    expect(codesAndLines("class {\n  void a() {\n  }\n}\n")).toEqual(["J110:1"]);
+    expect(codesAndLines("class A B {\n  static void a() {\n  }\n}\n")).toEqual(["J002:1"]);
+  });
+
+  it("reports a surplus } although the first line is damaged", () => {
+    expect(codesAndLines("„Hallo“\nclass A {\n  void a() {\n  }\n  }\n  void b() {\n  }\n}\n")).toEqual([
+      "J019:1",
+      "J019:1",
+      "J110:6",
+    ]);
   });
 
   it("adds `if` and parentheses behind an else without a space", () => {
