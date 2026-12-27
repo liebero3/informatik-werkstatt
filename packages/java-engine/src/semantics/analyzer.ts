@@ -586,6 +586,8 @@ export interface SemanticModel {
   /** The program contains `Comparable`, `Iterable` and the other interfaces of the library. */
   readonly hasInterfaces: boolean;
   readonly relations: TypeRelations;
+  /** Class an argument needs for this call, by node key: a `String` for `value` in `names.add(value)`. */
+  readonly argumentPlaces: ReadonlyMap<string, JavaType>;
   /**
    * The program uses raw types or casts nobody can check, so an object may be of another class than
    * its type says (JLS §4.12.2).
@@ -1404,6 +1406,7 @@ class SemanticAnalyzer {
   /** Classes the program names without type arguments. */
   private readonly rawTypeNames = new Set<string>();
   private hasUncheckedCasts = false;
+  private readonly argumentPlaces = new Map<string, JavaType>();
   /** Types behind `throws`, to be checked once all classes are known. */
   private readonly throwsNodes: {
     readonly uri: FileUri;
@@ -1465,6 +1468,7 @@ class SemanticAnalyzer {
   private readonly hierarchy: TypeHierarchy = {
     isSubclass: (sub, sup) => this.isSubtype(sub, sup),
     isInterface: (name) => this.classes.get(name)?.isInterface === true,
+    isEnum: (name) => this.classes.get(name)?.isEnum === true,
     boundOf: (key) => this.typeParamsByKey.get(key)?.bound ?? TYPE_OBJECT,
     asSuper: (type, name) => this.asSuper(type, name),
     superNames: (type) => (type.kind === "class" ? this.superTypesOf(type.name) : []),
@@ -1546,6 +1550,7 @@ class SemanticAnalyzer {
       hasExceptions: this.hasExceptions,
       hasInterfaces: this.hasInterfaces,
       relations: this.hierarchy,
+      argumentPlaces: this.argumentPlaces,
       hasUncheckedTypes:
         this.hasUncheckedCasts || [...this.rawTypeNames].some((name) => (this.classes.get(name)?.typeParams.length ?? 0) > 0),
       interfaceName: (name) => this.interfaceName(name),
@@ -5448,7 +5453,7 @@ class SemanticAnalyzer {
   ): ResolvedCall<T> | null {
     const signatures = new Map(candidates.map((c) => [c, signatureOf(c)]));
     const instantiated = (c: T, isExpanded: boolean): InstantiatedCall | null =>
-      this.instantiate(signatures.get(c)!, argTypes, null, isExpanded, typeArgs);
+      instantiateFor(signatures.get(c)!, null, isExpanded);
     if (argTypes.some(isErrorType)) {
       const symbol = candidates.find((c) => signatures.get(c)!.params.length === argTypes.length) ?? candidates[0];
       if (symbol === undefined) return null;
@@ -5464,6 +5469,26 @@ class SemanticAnalyzer {
           ? fits(param, argTypes[i]!, this.hierarchy)
           : this.canGive(argNodes[i], argTypes[i]!, param, fits),
       );
+    /**
+     * `listOf(number(), "a")` with `<T extends Number> T number()`: a call that cannot give what the
+     * other values ask for counts with its bound.
+     */
+    const instantiateFor = (signature: CallSignature, target: JavaType | null, isExpanded: boolean): InstantiatedCall | null => {
+      const call = this.instantiate(signature, argTypes, target, isExpanded, typeArgs);
+      if (call === null || typeArgs !== undefined) return call;
+      const settle = (t: JavaType): JavaType => {
+        const choices = choicesOf(t)?.map(settle);
+        if (choices !== undefined) return { ...t, choices } as JavaType;
+        return t.kind === "class" && t.openness === "unknown" && t.typeArgs === undefined ? settledType(t) : t;
+      };
+      const isBounded = (t: JavaType): boolean =>
+        choicesOf(t)?.some(isBounded) ??
+        (t.kind === "class" && t.openness === "unknown" && t.typeArgs === undefined && t.name !== "Object");
+      const settled = argTypes.map((t, i) =>
+        argNodes[i] !== undefined && isBounded(t) && !this.canGive(argNodes[i], t, call.params[i]!, isAssignable) ? settle(t) : t,
+      );
+      return settled.every((t, i) => t === argTypes[i]) ? call : this.instantiate(signature, settled, target, isExpanded);
+    };
     const isApplicable = (c: T, isExpanded: boolean, fits: typeof isAssignable): boolean => {
       const call = instantiated(c, isExpanded);
       return call !== null && call.outside === null && canGiveAll(call.params, fits);
@@ -5516,7 +5541,7 @@ class SemanticAnalyzer {
     const signature = signatures.get(symbol)!;
     const call = instantiated(symbol, isExpanded)!;
     const forTarget = (target: JavaType): InstantiatedCall | null => {
-      const fitting = this.instantiate(signature, argTypes, target, isExpanded, typeArgs);
+      const fitting = instantiateFor(signature, target, isExpanded);
       return fitting !== null &&
         fitting.outside === null &&
         isAssignable(target, fitting.returnType, this.hierarchy) &&
@@ -5541,10 +5566,7 @@ class SemanticAnalyzer {
     if (isForPlace) {
       this.openCalls.set(makeNodeKey(this.currentUri, nodeId), {
         complete: (target) => complete(target).returnType,
-        fits: (target) => {
-          const fitting = forTarget(target);
-          return fitting !== null && canGiveAll(fitting.params, isAssignable);
-        },
+        fits: (target) => forTarget(target) !== null,
       });
     }
     if (isForPlace && returnType.kind === "array" && openness === "unknown") {
@@ -5578,6 +5600,7 @@ class SemanticAnalyzer {
       if (node === undefined || type === undefined) return;
       const target = param.kind === "wildcard" ? (param.isLower ? param.bound : null) : param;
       if (target === null) return;
+      this.argumentPlaces.set(makeNodeKey(this.currentUri, node.id), erasedType(target));
       const fitted = settledType(this.fitToTarget(node, type, target));
       const isReported = this.diagnostics.some((d) => d.nodeId === node.id && d.uri === this.currentUri);
       if (!isAssignable(target, fitted, this.hierarchy) && !isReported) this.reportMismatch(node, target, fitted);
@@ -6372,7 +6395,8 @@ class SemanticAnalyzer {
       const [boxed, ...others] = types.filter((t) => t.kind !== "null").map(boxedType);
       if (boxed !== undefined && isWrapperType(boxed) && others.every((t) => typesEqual(t, boxed))) return settledType(boxed);
     }
-    const common = commonSuperType(types, this.hierarchy);
+    // Without a place, `c ? listOf() : names` has its type from what both sides are by themselves.
+    const common = commonSuperType(types.map(settledType), this.hierarchy);
     return common.kind === "class" || common.kind === "array" ? { ...common, choices: types } : common;
   }
 

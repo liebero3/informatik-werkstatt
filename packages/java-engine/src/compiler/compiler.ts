@@ -1347,7 +1347,9 @@ class JavaBytecodeCompiler {
     const single = packed === undefined ? argNodes : argNodes.slice(0, packed.from);
     const argRegs = single.map((node, i) => {
       const reg = regs.allocTemp();
-      this.compileValue(fb, regs, node, reg, params[i]!.type);
+      const { type } = params[i]!;
+      const place = this.model.argumentPlaces.get(makeNodeKey(this.currentUri, node.id)) ?? type;
+      this.emitConvert(fb, regs, reg, reg, this.compileExpression(fb, regs, node, reg, place), type);
       return reg;
     });
     if (packed?.arrayType.kind !== "array") return argRegs;

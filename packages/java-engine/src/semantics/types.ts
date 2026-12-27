@@ -31,6 +31,8 @@ export interface ClassType {
   readonly openness?: "adjustable" | "unknown";
   /** Only while an expression is checked: the types of `a` and `b` in `c ? a : b`, of which each goes to the place itself. */
   readonly choices?: readonly JavaType[];
+  /** What a number and a text have in common: at run time Java treats it as another interface than `Comparable`. */
+  readonly isMixture?: boolean;
 }
 
 export type JavaType =
@@ -415,6 +417,7 @@ export function erasedType(t: JavaType): JavaType {
     const element = erasedType(t.element);
     return element === t.element ? t : makeArrayType(element);
   }
+  if (t.kind === "class" && t.isMixture === true) return TYPE_OBJECT;
   if (t.kind !== "class" || (t.typeArgs === undefined && t.typeParam === undefined)) return settledType(t);
   return t.wraps !== undefined ? WRAPPER_TYPES[t.wraps] : makeClassType(t.name);
 }
