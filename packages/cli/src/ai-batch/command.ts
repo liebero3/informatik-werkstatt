@@ -96,9 +96,11 @@ export async function runAiBatchCommand(
   };
   process.once("SIGINT", interrupt);
   process.once("SIGTERM", interrupt);
-  // The result goes to stdout, everything on the way there to stderr.
+  // The result goes to stdout, everything on the way there to stderr. Both may quote answers of
+  // the Werkstatt.
+  const redact = (text: string) => redactToken(text, agentToken);
   const log = (line: string) => {
-    process.stderr.write(`[oide ai-batch] ${line}\n`);
+    process.stderr.write(`[oide ai-batch] ${redact(line)}\n`);
   };
   try {
     const report = await runAiBatch({
@@ -124,7 +126,9 @@ export async function runAiBatchCommand(
       log,
     });
     process.stdout.write(
-      values.json ? `${JSON.stringify(report, null, 2)}\n` : `${formatReport(report).join("\n")}\n`,
+      redact(
+        values.json ? `${JSON.stringify(report, null, 2)}\n` : `${formatReport(report).join("\n")}\n`,
+      ),
     );
     if (interruption.signal.aborted) {
       return 130;
@@ -140,7 +144,7 @@ export async function runAiBatchCommand(
       err instanceof CheckpointError ||
       err instanceof WerkstattError
     ) {
-      log(redactToken(err.message, agentToken));
+      log(err.message);
       return 1;
     }
     throw err;

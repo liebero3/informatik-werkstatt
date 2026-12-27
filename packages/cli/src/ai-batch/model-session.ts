@@ -171,7 +171,7 @@ export class ModelSession {
 
   /**
    * Repeats a request while the server is away. Announced pauses hold for all workers and may last
-   * for hours; other failures are only put up with for `outageMs`.
+   * for hours; other failures are only put up with for `outageMs`, in which pauses do not count.
    */
   async #patiently<T>(
     send: () => Promise<T>,
@@ -179,8 +179,14 @@ export class ModelSession {
   ): Promise<T> {
     let firstFailureAt: number | null = null;
     let failures = 0;
+    let pausedMs = 0;
     for (;;) {
+      const pausedFrom = Date.now();
       await this.#sleepUntil(() => this.#pausedUntil);
+      if (firstFailureAt !== null) {
+        pausedMs += Date.now() - pausedFrom;
+      }
+      const lastPause = this.#pausedUntil;
       try {
         const result = await send();
         this.#lastAnswerAt = Date.now();
@@ -192,13 +198,16 @@ export class ModelSession {
         }
         const now = Date.now();
         if (err.retryAt !== null) {
-          this.#pauses += 1;
+          // Otherwise another worker has met this pause first.
+          if (this.#pausedUntil === lastPause) {
+            this.#pauses += 1;
+          }
           this.#pause(Math.max(err.retryAt, now + this.#delayAfter(this.#pauses)));
           continue;
         }
         failures += 1;
         firstFailureAt ??= now;
-        if (failures >= 3 && now - firstFailureAt >= outageMs) {
+        if (failures >= 3 && now - firstFailureAt - pausedMs >= outageMs) {
           // If the others get answers, it is only this question that fails.
           throw this.#lastAnswerAt > firstFailureAt || outageMs === 0
             ? err

@@ -271,7 +271,7 @@ class AiBatchRun {
   #stopped: string | null = null;
   #omittedByAiOptOut: number;
   #unchangedCount: number;
-  readonly #doneBeforeCount: number;
+  #doneBeforeCount: number;
   #openCount: number;
   #doneCount = 0;
   #changedMeanwhile = 0;
@@ -291,10 +291,8 @@ class AiBatchRun {
     this.#taskMessage = buildTaskMessage(context);
     this.#listed = this.#index(submissions);
     checkpoint.retainOnly(new Set(this.#listed.keys()));
+    this.#rememberFinished();
     const workedOn = this.#listWorkedOn();
-    for (const { submission } of workedOn) {
-      this.#rememberMistakes(this.#findFinished(submission)?.mistakes ?? []);
-    }
     const open = workedOn.filter(({ submission }) => this.#findFinished(submission) === undefined);
     this.#unchangedCount = submissions.length - workedOn.length;
     this.#doneBeforeCount = workedOn.length - open.length;
@@ -362,6 +360,13 @@ class AiBatchRun {
   #findFinished({ submissionId, contentRevision }: AgentSubmission) {
     const { checkpoint, context } = this.#input;
     return checkpoint.find(submissionId, contentRevision, context.revision);
+  }
+
+  /** After every listing: a submission may be back to a state an earlier run has finished. */
+  #rememberFinished(): void {
+    for (const { submission } of this.#listWorkedOn()) {
+      this.#rememberMistakes(this.#findFinished(submission)?.mistakes ?? []);
+    }
   }
 
   #rememberMistakes(labels: readonly string[]): void {
@@ -473,12 +478,13 @@ class AiBatchRun {
     this.#listed = this.#index(submissions);
     this.#listedAt = listedAt;
     this.#omittedByAiOptOut = omittedByAiOptOut;
+    this.#rememberFinished();
     const queue = this.#queue;
     this.#queue = this.#updateQuestions(queue);
     this.#questionCount += this.#queue.length - queue.length;
   }
 
-  /** The same submissions as they are now, without those that are withdrawn or reset. */
+  /** The same submissions as they are now, without those that are withdrawn, reset or done. */
   #updateQuestions(groups: readonly SubmissionGroup[]): SubmissionGroup[] {
     const current = groups
       .flatMap((group) => group.members)
@@ -487,6 +493,11 @@ class AiBatchRun {
         if (listed?.prepared === undefined) {
           this.#openCount -= 1;
           this.#unchangedCount += listed === undefined ? 0 : 1;
+          return [];
+        }
+        if (this.#findFinished(listed.prepared.submission) !== undefined) {
+          this.#openCount -= 1;
+          this.#doneBeforeCount += 1;
           return [];
         }
         return listed.prepared;

@@ -87,6 +87,7 @@ class FakeWerkstatt {
   readonly requests: string[] = [];
   /** Turned down before anything else happens. */
   failures: number[] = [];
+  failureMessage = "Neustart";
 
   add(id: string, code: string, extra: Partial<AgentSubmission> = {}): void {
     const submission: AgentSubmission = {
@@ -112,7 +113,7 @@ class FakeWerkstatt {
     this.requests.push(route);
     const failure = this.failures.shift();
     if (failure !== undefined) {
-      return sendJson(response, failure, { code: "unavailable", message: "Neustart" });
+      return sendJson(response, failure, { code: "unavailable", message: this.failureMessage });
     }
     if (request.headers.authorization !== "Bearer oidea2_agentkey") {
       return sendJson(response, 401, { code: "unauthorized", message: "Unauthorized" });
@@ -760,6 +761,45 @@ describe("oide ai-batch", () => {
       expect(formatReport(report)[0]).toContain("1 von 1 bearbeiteten Abgaben");
     });
 
+    it("does not make a pause longer because all workers hit it", async () => {
+      for (let i = 0; i < 6; i += 1) {
+        werkstatt.add(`s${i}`, code(`int x${i};`));
+      }
+      llm.delayMs = 50;
+      const busy = () => ({ status: 429, body: {}, headers: { "Retry-After": "0" } });
+      llm.replies = [busy, busy, busy, busy, busy, busy, () => answerOf(hint())];
+      const startedAt = Date.now();
+      const report = await run({ concurrency: 6, retryBaseMs: 500 });
+      expect(report).toMatchObject({ stopped: null, submissions: { done: 6 } });
+      // Counted as six pauses it would be 16 seconds.
+      expect(Date.now() - startedAt).toBeLessThan(5000);
+      expect(log.filter((line) => line.includes("Pause"))).toHaveLength(1);
+    }, 20_000);
+
+    it.each([
+      ["of its own", 1],
+      ["another worker has met", 2],
+    ])("does not count a pause %s as an outage", async (_name, concurrency) => {
+      const crash = (): LlmReply => ({ status: 502, body: {} });
+      const pause = (): LlmReply => ({
+        status: 503,
+        body: { available_at: new Date(Date.now() + 1200).toISOString() },
+      });
+      const answer = () => answerOf(hint());
+      const repliesTo =
+        concurrency === 1
+          ? { x: [crash, pause, crash, crash, answer], y: [answer] }
+          : { x: [crash, crash, crash, crash, answer], y: [pause, answer] };
+      werkstatt.add("a", code("int x;"));
+      werkstatt.add("b", code("int y;"));
+      llm.replies = [
+        (request) =>
+          repliesTo[request.messages[1]!.content.includes("int x;") ? "x" : "y"].shift()!(),
+      ];
+      const report = await run({ concurrency, outageMs: 1000, retryBaseMs: 20 });
+      expect(report).toMatchObject({ stopped: null, failures: [], submissions: { done: 2 } });
+    });
+
     it("stops if the pause is too long, and goes on with the next call", async () => {
       werkstatt.add("a", code("int x;"));
       llm.replies = [
@@ -1057,6 +1097,52 @@ describe("oide ai-batch", () => {
       expect(werkstatt.plenumDrafts.get("ai-batch:2")!.clusters![0]!.submissionIds).toHaveLength(5);
     });
 
+    it("names the mistakes of submissions that are back to an earlier state", async () => {
+      werkstatt.add("a", code("int a;"));
+      werkstatt.add("b", code("int b;"));
+      await run();
+      werkstatt.add("a", STARTER);
+      werkstatt.add("b", STARTER);
+      werkstatt.add("c", code("int c;"));
+      llm.replies = [
+        () => {
+          werkstatt.add("a", code("int a;"));
+          werkstatt.add("b", code("int b;"));
+          return { status: 503, body: { available_at: new Date(Date.now() + 100).toISOString() } };
+        },
+        () => answerOf(),
+      ];
+      expect(await run()).toMatchObject({ stopped: null, plenum: "saved" });
+      expect(werkstatt.plenumDrafts.get("ai-batch")!.clusters).toEqual([
+        {
+          label: "Größe wird nicht gezählt",
+          clusterKey: "größe-wird-nicht-gezählt",
+          submissionIds: ["sub_a", "sub_b"],
+        },
+      ]);
+    });
+
+    it("does not ask again about a submission that is back to a finished state", async () => {
+      werkstatt.add("a", code("int a;"));
+      await run();
+      werkstatt.add("a", code("int a2;"));
+      werkstatt.add("b", code("int b;"));
+      llm.replies = [
+        () => {
+          werkstatt.add("a", code("int a;"));
+          return { status: 503, body: { available_at: new Date(Date.now() + 100).toISOString() } };
+        },
+        () => answerOf(hint()),
+      ];
+      const report = await run({ concurrency: 1 });
+      expect(report).toMatchObject({
+        questions: 1,
+        submissions: { total: 2, doneBefore: 1, open: 1, done: 1 },
+      });
+      // One in the first run; in the second the one that met the pause and the one about `b`.
+      expect(llm.questions).toHaveLength(3);
+    });
+
     it("tells an objection during the run from a change", async () => {
       werkstatt.add("a", code("int a;"));
       werkstatt.add("b", code("int b;"));
@@ -1161,6 +1247,23 @@ describe("oide ai-batch", () => {
       expect(result.stdout).toContain("1 von 1 bearbeiteten Abgaben ausgewertet");
       expect(result.stdout).toContain("Alles sind Entwürfe");
       expect(result.stderr).toContain("1 von 1 Fragen erledigt");
+    });
+
+    it("never prints the agent key, whatever the Werkstatt answers", async () => {
+      werkstatt.add("a", code("int x;"));
+      llm.replies = [
+        () => {
+          werkstatt.failures = [400];
+          werkstatt.failureMessage = "Key oidea2_agentkey is revoked";
+          return answerOf(hint());
+        },
+      ];
+      for (const format of [[], ["--json"]]) {
+        const result = await cli(["--assignment", "q1/schlange", "--llm-url", llmUrl, ...format]);
+        expect(result.exitCode).toBe(1);
+        expect(result.stdout).toContain("Key [REDACTED] is revoked");
+        expect(result.stdout + result.stderr).not.toContain("oidea2_agentkey");
+      }
     });
 
     it("sends and stores nothing in a dry run", async () => {
