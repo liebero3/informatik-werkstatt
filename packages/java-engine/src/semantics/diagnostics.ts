@@ -84,6 +84,31 @@ export function diagTypeMismatch(
   });
 }
 
+export function diagWrongValueCount(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  name: string,
+  isOptional: boolean,
+  count: number,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J201",
+    category: "TYPE_MISMATCH",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `'${name}' nimmt ${isOptional ? "höchstens" : "genau"} einen Wert, hier ${count === 0 ? "steht keiner" : `stehen ${count}`}.`,
+    message:
+      count === 0
+        ? "Schreibe in die Klammern den Wert, der verwendet werden soll."
+        : `Verbinde mehrere Werte mit + zu einem Text, zum Beispiel ${name}("x = " + x).`,
+    jlsRef: "JLS §15.12.2",
+  });
+}
+
 export function diagUnresolvedSymbol(
   uri: FileUri,
   span: TextSpan,
@@ -105,6 +130,153 @@ export function diagUnresolvedSymbol(
       "Jede Variable, Methode und Klasse muss vor der Verwendung deklariert oder importiert sein.",
     jlsRef: "JLS §6.5",
   });
+}
+
+/** A method or class that Java has but the workshop does not; the learner did not misspell it. */
+function diagUnsupportedJavaApi(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  headline: string,
+  message: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J205",
+    category: "UNSUPPORTED_FEATURE",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline,
+    message,
+    explanationMarkdown:
+      "Die Werkstatt führt Java im Browser aus und enthält nur einen Teil der Java-Bibliothek. Der Name ist richtig geschrieben, die Funktion fehlt hier aber.",
+  });
+}
+
+export function diagUnsupportedJavaMethod(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  name: string,
+  nodeId?: number,
+): Diagnostic {
+  return diagUnsupportedJavaApi(
+    uri,
+    span,
+    lineIndex,
+    `Die Werkstatt unterstützt die Java-Methode '${name}' nicht.`,
+    `In Java gibt es '${name}', in der Werkstatt aber nicht. Löse die Stelle mit anderen Methoden. Welche es gibt, zeigt der Editor nach dem Punkt.`,
+    nodeId,
+  );
+}
+
+export function diagRenamedNrwMethod(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  className: string,
+  javaName: string,
+  nrwName: string,
+  nodeId?: number,
+): Diagnostic {
+  return diagUnsupportedJavaApi(
+    uri,
+    span,
+    lineIndex,
+    `Die Klasse '${className}' der Werkstatt hat keine Methode '${javaName}'. Sie heißt hier '${nrwName}'.`,
+    `'${className}' ist hier die Klasse aus dem NRW-Abitur, nicht die gleichnamige aus Java. Welche Methoden sie hat, zeigt der Editor nach dem Punkt.`,
+    nodeId,
+  );
+}
+
+/** `advice`: how to write the argument as a text instead. */
+export function diagCharInsteadOfString(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  methodName: string,
+  advice: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J201",
+    category: "TYPE_MISMATCH",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `'${methodName}' braucht hier einen Text, kein einzelnes Zeichen.`,
+    message: `Einfache Anführungszeichen stehen für ein Zeichen (char), doppelte für einen Text (String). ${advice}`,
+    explanationMarkdown:
+      "Ein Zeichen (`char`) und ein Text (`String`) sind in Java verschiedene Typen, auch wenn der Text nur aus einem Zeichen besteht.",
+    jlsRef: "JLS §5.3",
+  });
+}
+
+export function diagUnsupportedJavaOverload(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  name: string,
+  argTypes: string,
+  nodeId?: number,
+): Diagnostic {
+  return diagUnsupportedJavaApi(
+    uri,
+    span,
+    lineIndex,
+    `Die Werkstatt unterstützt '${name}' nicht mit diesen Angaben (${argTypes}).`,
+    `Die Werkstatt kennt '${name}', aber nicht mit den Angaben (${argTypes}). Welche Angaben möglich sind, zeigt der Editor nach der öffnenden Klammer.`,
+    nodeId,
+  );
+}
+
+export function diagStaticMethodOnObject(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  className: string,
+  methodName: string,
+  nodeId?: number,
+): Diagnostic {
+  return diagUnsupportedJavaApi(
+    uri,
+    span,
+    lineIndex,
+    `Rufe '${methodName}' hier über die Klasse auf: ${className}.${methodName}(...)`,
+    `'${methodName}' ist eine Methode der Klasse '${className}'. Java erlaubt den Aufruf auch über ein Objekt, die Werkstatt nur über den Klassennamen.`,
+    nodeId,
+  );
+}
+
+/** `primitive`: simple type to use instead when `name` is a wrapper class. */
+export function diagUnsupportedJavaClass(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  name: string,
+  primitive: string | null,
+  nodeId?: number,
+): Diagnostic {
+  return primitive !== null
+    ? diagUnsupportedJavaApi(
+        uri,
+        span,
+        lineIndex,
+        `Die Werkstatt unterstützt '${name}' nicht als Typ.`,
+        `Verwende für Variablen und Parameter den einfachen Typ '${primitive}'. In Listen kannst du die Werte als String speichern.`,
+        nodeId,
+      )
+    : diagUnsupportedJavaApi(
+        uri,
+        span,
+        lineIndex,
+        `Die Werkstatt unterstützt die Java-Klasse '${name}' nicht.`,
+        `In Java gibt es die Klasse '${name}', in der Werkstatt aber nicht. Löse die Stelle ohne sie oder schreibe eine eigene Klasse.`,
+        nodeId,
+      );
 }
 
 export function diagDuplicateDeclaration(
@@ -144,7 +316,11 @@ export function diagOverloadAmbiguous(
     lineIndex,
     nodeId,
     headline: `Mehrdeutiger Methodenaufruf: '${name}(${argTypes})'.`,
-    message: `Mehrere überladene Varianten von '${name}' passen gleich gut auf die Argumente (${argTypes}).`,
+    message: `Mehrere überladene Varianten von '${name}' passen gleich gut auf die Argumente (${argTypes}).${
+      /\bnull\b/.test(argTypes)
+        ? " Ein einfaches null passt zu mehreren Typen. Schreibe den gemeinten Typ davor, zum Beispiel (String) null."
+        : ""
+    }`,
     jlsRef: "JLS §15.12.2",
   });
 }

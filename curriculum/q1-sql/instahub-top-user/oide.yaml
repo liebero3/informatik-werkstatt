@@ -19,6 +19,7 @@ runtime:
     databaseSlug: instahub
     readOnly: true
 files:
+  statement: ./aufgabe.md
   starterDir: ./starter
   solutionDir: ./solution
 testing:

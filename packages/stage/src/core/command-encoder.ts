@@ -606,7 +606,7 @@ export class CommandBatchEncoder {
   ): number {
     if (this.totalCommandCount >= this.maxTotalCommands) {
       throw new Error(
-        `Stage command limit exceeded (${this.maxTotalCommands}). Check for infinite loops.`,
+        `Das Programm hat mehr als ${this.maxTotalCommands.toLocaleString("de-DE")} Befehle für die Bühne ausgeführt. Vielleicht enthält es eine Endlosschleife.`,
       );
     }
     const seq = this.nextSeq++;

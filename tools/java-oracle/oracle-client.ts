@@ -15,6 +15,12 @@ import { dirname, join, resolve } from "node:path";
 import { createInterface, type Interface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
+/**
+ * Time limit for starting the oracle and for each test that runs a real JVM, which takes several
+ * seconds on a busy machine. Vitest does not pass a `describe` timeout on to its hooks.
+ */
+export const ORACLE_TIMEOUT_MS = 30_000;
+
 export interface OracleSourceFile {
   readonly name: string;
   readonly source: string;
@@ -122,12 +128,15 @@ export class WarmJavaOracle {
     execFileSync(jdk.javacBin, ["--release", "21", "-d", classDir, workerJava], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
-      timeout: 30_000,
+      timeout: ORACLE_TIMEOUT_MS,
     });
 
-    const proc = spawn(jdk.javaBin, ["-cp", classDir, "OracleWorker"], {
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    // Fixed language: `String.format` otherwise follows the system (decimal comma in German).
+    const proc = spawn(
+      jdk.javaBin,
+      ["-Duser.language=en", "-Duser.country=US", "-cp", classDir, "OracleWorker"],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
     this.proc = proc;
 
     const rl = createInterface({ input: proc.stdout });

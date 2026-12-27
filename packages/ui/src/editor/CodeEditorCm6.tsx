@@ -21,6 +21,7 @@ import {
   StateField,
   Transaction,
   type Extension,
+  type Text,
 } from "@codemirror/state";
 import {
   Decoration,
@@ -48,6 +49,7 @@ import {
 } from "./diagnostics-extension.js";
 import {
   clearPendingEmits,
+  computeMinimalChange,
   decideExternalSync,
   hasUserDocChange,
   recordLocalEmit,
@@ -91,6 +93,11 @@ export interface CodeEditorCm6Props {
   readonly breakpoints?: ReadonlySet<number>;
   /** Invoked when the user clicks/taps or activates a breakpoint gutter line. */
   readonly onToggleBreakpoint?: (lineNumber: number) => void;
+  /**
+   * Invoked with all breakpoint lines when an edit has moved or deleted some. Pass `filePath` if
+   * the editor shows several files, so that switching files is not mistaken for an edit.
+   */
+  readonly onBreakpointsMoved?: (lines: readonly number[]) => void;
   /** Optional 1-based line number currently paused in the debugger. */
   readonly activeDebugLine?: number | null;
   readonly extraExtensions?: readonly Extension[];
@@ -191,6 +198,12 @@ export interface CollabSyncViewLike {
   dispatch: EditorView["dispatch"];
 }
 
+function offsetAtSameLineAndColumn(currentDoc: Text, nextDoc: Text, offset: number): number {
+  const line = currentDoc.lineAt(offset);
+  const nextLine = nextDoc.line(Math.min(line.number, nextDoc.lines));
+  return nextLine.from + Math.min(offset - line.from, nextLine.length);
+}
+
 /**
  * Synchronizes an authoritative document value and reconfigures `collabCompartment`
  * without ever emitting the external document replacement diff as a local collab update.
@@ -198,7 +211,7 @@ export interface CollabSyncViewLike {
  * Order of operations:
  * 1. Detach any previous `@codemirror/collab` compartment (`[]`) so its singleton
  *    `StateField` is freshly re-created on mount and does not record the doc replacement.
- * 2. Replace the document with `targetValue` (marked `externalSyncAnnotation` and
+ * 2. Change the document to `targetValue` (marked `externalSyncAnnotation` and
  *    excluded from undo history) and clear `pendingEmits` if the text differs.
  * 3. Mount the new `@codemirror/collab` compartment initialized at `startVersion`
  *    directly on top of `targetValue` so `sendableUpdates(view.state)` is `[]`.
@@ -208,27 +221,46 @@ export function syncAndReconfigureCollab(
   targetValue: string,
   pendingEmits: string[],
   nextCollab: EditorCollabConfig | undefined,
+  breakpoints: Iterable<number> = [],
 ): void {
   view.dispatch({
     effects: collabCompartment.reconfigure([]),
   });
 
-  if (view.state.doc.toString() !== targetValue) {
+  const mountsSession = nextCollab !== undefined && nextCollab.enabled !== false;
+  const currentDoc = view.state.doc.toString();
+  if (currentDoc !== targetValue) {
     clearPendingEmits(pendingEmits);
+    // Resync: change only what differs. Replacing the whole text would move the
+    // caret to the start of the file, and whatever is typed next would land there.
+    // Compare with the normalized text, because the editor turns "\r\n" into "\n".
+    // Without a next session the editor is switching to another file: replace
+    // everything, so undo steps of the old file cannot delete text of the new one.
+    const nextDoc = view.state.toText(targetValue);
+    const change = mountsSession
+      ? computeMinimalChange(currentDoc, nextDoc.toString())
+      : { from: 0, to: view.state.doc.length, insert: targetValue };
+    const caret = view.state.selection.main.head;
     view.dispatch({
-      changes: {
-        from: 0,
-        to: view.state.doc.length,
-        insert: targetValue,
-      },
+      changes: change,
+      // A caret inside the changed part cannot be mapped: keep its line and column.
+      ...(mountsSession && caret > change.from && caret < change.to
+        ? {
+            selection: {
+              anchor: offsetAtSameLineAndColumn(view.state.doc, nextDoc, caret),
+            },
+          }
+        : {}),
       annotations: [
         externalSyncAnnotation.of(true),
         Transaction.addToHistory.of(false),
       ],
+      // Replacing the whole text would otherwise count as deleting every breakpoint.
+      effects: setDebugBreakpoints.of([...breakpoints]),
     });
   }
 
-  if (nextCollab !== undefined && nextCollab.enabled !== false) {
+  if (mountsSession) {
     view.dispatch({
       effects: collabCompartment.reconfigure(buildCollabExtension(nextCollab)),
     });
@@ -544,6 +576,7 @@ export function CodeEditorCm6({
   collab,
   breakpoints,
   onToggleBreakpoint,
+  onBreakpointsMoved,
   activeDebugLine = null,
   extraExtensions = [],
   ariaLabel = "Code-Editor",
@@ -565,6 +598,8 @@ export function CodeEditorCm6({
   onApplyQuickFixRef.current = onApplyQuickFix;
   const onToggleBreakpointRef = useRef(onToggleBreakpoint);
   onToggleBreakpointRef.current = onToggleBreakpoint;
+  const onBreakpointsMovedRef = useRef(onBreakpointsMoved);
+  onBreakpointsMovedRef.current = onBreakpointsMoved;
   const breakpointsRef = useRef(breakpoints);
   breakpointsRef.current = breakpoints;
   const activeDebugLineRef = useRef(activeDebugLine);
@@ -664,6 +699,7 @@ export function CodeEditorCm6({
             ? createDebugExtension({
                 interactive: hasBreakpointToggleRef.current,
                 getOnToggleBreakpoint: () => onToggleBreakpointRef.current,
+                getOnBreakpointsMoved: () => onBreakpointsMovedRef.current,
               })
             : [],
         ),
@@ -868,6 +904,7 @@ export function CodeEditorCm6({
             getRole: () => collabRef.current?.role ?? "navigator",
           }
         : undefined,
+      breakpointsRef.current,
     );
   }, [collabEnabled, collabSessionKey, collabStartVersion, collabClientId]);
 
@@ -899,6 +936,7 @@ export function CodeEditorCm6({
           ? createDebugExtension({
               interactive: hasBreakpointToggle,
               getOnToggleBreakpoint: () => onToggleBreakpointRef.current,
+              getOnBreakpointsMoved: () => onBreakpointsMovedRef.current,
             })
           : [],
       ),
@@ -958,7 +996,10 @@ export function CodeEditorCm6({
   }, [activeDebugLine, debugEnabled]);
 
   // Synchronize external value changes without overwriting newer local input or polluting undo history
+  const shownFilePathRef = useRef(filePath);
   useEffect(() => {
+    const isOtherFile = shownFilePathRef.current !== filePath;
+    shownFilePathRef.current = filePath;
     const view = viewRef.current;
     if (view === null) {
       return;
@@ -972,9 +1013,19 @@ export function CodeEditorCm6({
           externalSyncAnnotation.of(true),
           Transaction.addToHistory.of(false),
         ],
+        ...(isOtherFile
+          ? { effects: setDebugBreakpoints.of([...(breakpointsRef.current ?? [])]) }
+          : {}),
       });
+      // The debugger may have switched files: the scroll above still used the old document.
+      const debugLine = activeDebugLineRef.current;
+      if (debugLine !== null && debugLine >= 1 && debugLine <= view.state.doc.lines) {
+        view.dispatch({
+          effects: EditorView.scrollIntoView(view.state.doc.line(debugLine).from, { y: "center" }),
+        });
+      }
     }
-  }, [value]);
+  }, [value, filePath]);
 
   const errorCount = normalizedDiagnostics.filter((d) => d.severity === "error").length;
 

@@ -71,6 +71,8 @@ declare module "struktolab/editor" {
     pseudocode: string;
     codeMode: string;
     codeHidden: boolean;
+    /** Code as typed, even if it does not parse; null when the diagram alone reproduces it. */
+    readonly codeSnapshot: { readonly lang: string; readonly text: string } | null;
     saveJSON(): string;
     loadJSON(json: string): void;
     toDocument(): StruktolabDocument;
@@ -79,6 +81,10 @@ declare module "struktolab/editor" {
     redo(): void;
     readonly canUndo: boolean;
     readonly canRedo: boolean;
+    /** Library internal: set while typed code waits to be parsed. */
+    readonly _debounceTimer?: ReturnType<typeof setTimeout> | null;
+    /** Library internal: parses typed code now and fires `change` if it is readable. */
+    _syncPseudocodeToTree?(): void;
   }
 
   export const StruktolabEditor: CustomElementConstructor;
