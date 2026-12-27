@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { listImplementedJavaMethods } from "../semantics/analyzer.js";
-import { WRAPPER_TYPES, libraryConstantsOf } from "../semantics/index.js";
+import { WRAPPER_TYPES, libraryConstantsOf, typeToString } from "../semantics/index.js";
 import { JavaLanguageService } from "./index.js";
 
 const URI = "ws:///Main.java";
@@ -118,7 +118,8 @@ describe("editor help for the implemented Java methods", () => {
     }
   });
 
-  it.each(Object.entries(WRAPPER_TYPES))("knows %s and its class", (primitive, { name }) => {
+  it.each(Object.entries(WRAPPER_TYPES))("knows %s and its class", (primitive, type) => {
+    const name = typeToString(type);
     const labels = (source: string, after: string): string[] =>
       lsp.getCompletions(URI, source, source.indexOf(after) + after.length).map((item) => item.label);
     expect(labels(program(primitive.slice(0, 2)), `\n    ${primitive.slice(0, 2)}`)).toContain(primitive);

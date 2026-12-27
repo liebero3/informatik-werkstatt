@@ -22,7 +22,9 @@ import type {
 import {
   analyzeProgram,
   describeType,
+  isNumberClass,
   libraryConstantsOf,
+  numberClassNamed,
   substituteTypeParams,
   typeToString,
   upperBound,
@@ -525,9 +527,10 @@ const STATIC_MEMBERS_BY_CLASS: ReadonlyMap<string, readonly BuiltinMemberSpec[]>
 ]);
 
 /** Members of a value whose class is not written in Java here; every object has `equals` etc. */
-function objectMembers(className: string): readonly BuiltinMemberSpec[] {
-  if (className === "String") return STRING_MEMBERS;
-  return [...(WRAPPER_OBJECT_MEMBERS.get(className) ?? []), ...OBJECT_MEMBERS];
+function objectMembers(type: ClassType): readonly BuiltinMemberSpec[] {
+  if (type.name === "String") return STRING_MEMBERS;
+  const ownMembers = isNumberClass(type) ? WRAPPER_OBJECT_MEMBERS.get(typeToString(type)) : undefined;
+  return [...(ownMembers ?? []), ...OBJECT_MEMBERS];
 }
 
 const JAVA_KEYWORDS: readonly string[] = [
@@ -1066,7 +1069,7 @@ export class JavaLanguageService {
       if (cls) {
         this.collectClassMembers(model, cls, enclosingClass, recvType, false, addItem);
       }
-      addBuiltinSpecs(objectMembers(recvType.name));
+      addBuiltinSpecs(objectMembers(recvType));
     }
 
     return sortCompletions(rawItems);
@@ -1328,10 +1331,17 @@ export class JavaLanguageService {
         const retType = formatJavaType(sym.returnType);
         const argsStr = sym.argTypes.map(formatJavaType).join(", ");
         // `String.indexOf2`, `String.indexOfChar`: variants of the same Java method
-        const name = sym.builtin
+        const builtin = sym.builtin
           .replace(/\d+$/, "")
           .replace(/^(String\.(?:indexOf|lastIndexOf|replace))Char$/, "$1");
-        const doc = SYMBOL_DOCS_DE[name];
+        // All wrapper classes share these: the program says which class and which name is meant.
+        const receiver = parent.kind === SyntaxKind.MemberAccessExpr ? parent.children()[0] : undefined;
+        const receiverType = receiver && model.exprTypes.get(model.nodeKey(uri, receiver.id));
+        const isShared = builtin.startsWith("Wrapper.") && receiverType !== undefined;
+        const methodName = findDirectToken(parent, TokenKind.Identifier)?.text ?? "";
+        const name = isShared ? `${typeToString(receiverType)}.${methodName}` : builtin;
+        const docKeys = [name, `Wrapper.${methodName}`, ...(methodName === "compareTo" ? ["Comparable.compareTo"] : [])];
+        const doc = docKeys.map((key) => SYMBOL_DOCS_DE[key]).find((text) => text !== undefined);
         return {
           span: token.span,
           signature: `${retType} ${name}(${argsStr})`,
@@ -1362,11 +1372,13 @@ export class JavaLanguageService {
           ...(doc !== undefined ? { documentationDe: doc } : {}),
         };
       }
-      if (token.text === "String" || token.text === "Object") {
+      if (token.text === "String" || token.text === "Object" || numberClassNamed(token.text) !== null) {
+        const doc = SYMBOL_DOCS_DE[token.text];
         return {
           span: token.span,
           signature: `class ${token.text}`,
           typeName: token.text,
+          ...(doc !== undefined ? { documentationDe: doc } : {}),
         };
       }
     }
@@ -1888,7 +1900,7 @@ export class JavaLanguageService {
               this.pushClassMethodSignatures(model, cls, methodName, recvType, false, signatures);
             }
             if (signatures.length === 0) {
-              this.pushBuiltinSignatures(objectMembers(recvType.name), methodName, signatures);
+              this.pushBuiltinSignatures(objectMembers(recvType), methodName, signatures);
             }
           }
         }

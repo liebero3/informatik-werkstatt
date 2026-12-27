@@ -44,6 +44,7 @@ import {
   TYPE_STRING,
   TYPE_VOID,
   typesEqual,
+  typeIdentity,
   typeToString,
   boxedType,
   unaryNumericPromotion,
@@ -3360,7 +3361,8 @@ class JavaBytecodeCompiler {
       const valReg = regs.allocTemp();
       const valType = this.compilePrintedValue(fb, regs, argNodes[0]!, valReg, false);
       // A bare `null` selects Java's variant for `char[]`, which does not accept it.
-      const textType = valType.kind === "null" ? makeArrayType(TYPE_CHAR) : valType;
+      // An empty `String` counts as any object and becomes the text "null".
+      const textType = valType.kind === "null" ? makeArrayType(TYPE_CHAR) : isStringType(valType) ? TYPE_OBJECT : valType;
       this.emitTextValue(fb, regs, dst, valReg, textType);
       regs.restoreTop(saved);
       return;
@@ -3854,7 +3856,10 @@ class JavaBytecodeCompiler {
     // All values first, then `toString()`: the order Java uses, too.
     const values = argNodes.slice(1).map((argNode) => {
       const reg = regs.allocTemp();
-      return { reg, type: this.compileExpression(fb, regs, argNode, reg, null) };
+      // A single array is handed over as all the values, so it has to be one.
+      const type = this.getExprType(argNode);
+      const isArray = argNodes.length === 2 && type.kind === "array" && type.element.kind !== "primitive";
+      return { reg, type: this.compileExpression(fb, regs, argNode, reg, isArray ? type : null) };
     });
     let tags = "";
     const slots: number[] = [];
@@ -4062,9 +4067,7 @@ class JavaBytecodeCompiler {
     const found = new Map<string, JavaType>();
     const add = (type: JavaType): void => {
       if (type.kind !== "class" && type.kind !== "array") return;
-      // An own class may have the name of a wrapper class.
-      const name = `${typeToString(type)}${isWrapperType(type) ? "$" : ""}`;
-      if (!isStringType(type)) found.set(name, erasedType(type));
+      if (!isStringType(type)) found.set(typeIdentity(type), erasedType(type));
       if (type.kind === "array") add(type.element);
     };
     for (const type of this.model.exprTypes.values()) {

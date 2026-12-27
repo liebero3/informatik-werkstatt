@@ -4,7 +4,7 @@
  * Clean-room MIT implementation. Zero external dependencies.
  */
 
-import { WRAPPER_TYPES } from "../semantics/index.js";
+import { typeToString, WRAPPER_TYPES } from "../semantics/index.js";
 
 /**
  * Added to `Assertions` for programs with `assertThrows`. The analyzer turns the call into these
@@ -77,7 +77,7 @@ function wrapperVariants(simple: string, wrapper: string): string {
     .join("");
 }
 
-/** JUnit compares `boolean` values only as objects. */
+/** JUnit compares `boolean` values only as objects. With their full names the types are never classes of the program. */
 const WRAPPER_VARIANTS = Object.entries(WRAPPER_TYPES)
   .filter(([simple]) => simple !== "boolean")
   .map(([simple, wrapper]) => wrapperVariants(simple, wrapper.name))
@@ -92,7 +92,7 @@ export const JUNIT_ASSERTIONS_SOURCE = `public class Assertions {
   }
 
   private static String simpleClass(Object value) {
-    return ${Object.values(WRAPPER_TYPES).map(({ name }) => `value instanceof ${name} ? "${name}" : `).join("")}
+    return ${Object.values(WRAPPER_TYPES).map((type) => `value instanceof ${type.name} ? "${typeToString(type)}" : `).join("")}
       value instanceof String ? "String" : "";
   }
 

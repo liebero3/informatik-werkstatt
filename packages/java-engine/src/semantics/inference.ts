@@ -223,6 +223,8 @@ class Inference {
 
   /** Unboxes a result nothing else is known about: `boolean b = nothing(null)`. */
   unboxed(result: JavaType, target: JavaType): void {
+    // `long n = one()` with `<T extends Integer>`: it gives an `Integer`, whose value then becomes a `long`.
+    if (this.params.some(({ key, bound }) => result.kind === "class" && result.typeParam === key && isWrapperType(bound))) return;
     const known = this.boundsOf(result);
     if (known?.equal.length === 0 && known.lower.length === 0) known.upper.push(boxedType(target));
   }

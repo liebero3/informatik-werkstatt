@@ -26,7 +26,7 @@ const EXPRESSIONS: readonly string[] = [
 /** Objects for numbers, generic calls and any number of values. */
 const OBJECTS_AND_CALLS: readonly string[] = [
   "by", "sh", "BY", "L", "C", "B", "(byte) x", "by++", "W[0]", "w + 1", "list", "list.get(0)",
-  "same(5)", "same('c')", "Place.<Object>same(5)", "nothingYet()", "number()", "larger(3, w)", "firstOf()", "firstOf(1, 'a')",
+  "someText()", "someChar()", "same(5)", "same('c')", "Place.<Object>same(5)", "nothingYet()", "number()", "larger(3, w)", "firstOf()", "firstOf(1, 'a')",
   "arrayOf(1, 2)", "sumOf(1, 2, 3)", "b ? w : 2.5", "b ? same(1) : 2.5", "!b ? null : L",
   "switch (x) { case 1 -> C; default -> 2L; }", "switch (x) { case 1 -> same(1); default -> 'a'; }",
 ];
@@ -48,6 +48,12 @@ const POSITIONS: Readonly<Record<string, readonly string[]>> = {
     "return show(same(@));", "return show(firstOf(@));", 'return show(firstOf(@, "z"));', 'return "" + sumOf(4, @);',
     'return "" + arrayOf(@).length;', "return show(larger(@, @));", "return show(larger(@, 4));", 'list.add(@); return "" + list;',
     "return objects.add(@) + show(objects.get(2));", "return show(new Box<>(@).v);", 'return "" + w.equals(@) + w.compareTo(@);',
+  ],
+  "an argument of a library method": [
+    'return "" + "a5C".indexOf(@);', 'return "" + "a2c".contains(@);', 'return "abc".substring(@);', 'return show(Integer.valueOf(@));',
+    'return "" + Double.valueOf(@);', 'return "" + Character.isDigit(@);', 'return "" + Math.sqrt(@) + Math.max(@, 3);',
+    'return String.join(",", @) + String.join(",", @, "z");', 'return String.format(@);', 'return String.format("%s %s", 1, @);',
+    'return new StringBuilder("q").append(@).toString();', 'return new String(@);',
   ],
   "a receiver": [
     "return @.toString();", 'return "" + @.length();', 'return "" + @.length;', 'return "" + @.v;', '@.println("p"); return "";',
@@ -124,6 +130,8 @@ class Place extends Super {
   static <T> T same(T v) { return v; }
   static <T> T nothingYet() { return null; }
   static <T extends Number> T number() { return null; }
+  static <T extends String> T someText() { return (T) "2"; }
+  static <T extends Character> T someChar() { return (T) (Character) 'C'; }
   static <T extends Comparable<T>> T larger(T v, T w) { return v.compareTo(w) > 0 ? v : w; }
   static <T> T firstOf(T... v) { return v.length == 0 ? null : v[0]; }
   static <T> T[] arrayOf(T... v) { return v; }

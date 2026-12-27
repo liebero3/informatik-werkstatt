@@ -7,7 +7,7 @@
 import type { FileUri } from "../contracts/index.js";
 import { displayThrowableName, qualifiedThrowableName } from "../semantics/java-throwables.js";
 import {
-  isWrapperType,
+  isNumberClass,
   qualifiedInterfaceName,
   type ClassSymbol,
   type JavaType,
@@ -117,7 +117,7 @@ export function qualifiedTypeName(
 ): string {
   if (type.kind === "primitive") return type.name;
   if (type.kind === "array") return `${qualifiedTypeName(type.element, classNames, { isShort })}[]`;
-  if (isWrapperType(type)) return `java.lang.${typeToString(type)}`;
+  if (isNumberClass(type)) return `java.lang.${typeToString(type)}`;
   const name = type.kind === "class" && classNames.has(type.name) ? type.name : "Object";
   return isShort && (name === "Object" || name === "String") ? name : classNames.get(name)!;
 }

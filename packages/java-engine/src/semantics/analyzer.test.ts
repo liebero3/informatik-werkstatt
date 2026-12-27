@@ -217,6 +217,8 @@ describe("@oide/java-engine/semantics", () => {
     ["Main.<String, Integer>one(null);", 3, "einen Typ"],
     ["Main.<int>one(5);", 3, "Integer"],
     ["Main.<byte>one(null);", 3, "Byte"],
+    ["Main.<?>one(null);", 3, "kein '?'"],
+    ["Main.<? extends String>one(null);", 3, "kein '?'"],
   ])("explains wrong type arguments of a call: %s", (call, line, hint) => {
     const model = analyzeProgram([
       {
@@ -231,6 +233,35 @@ describe("@oide/java-engine/semantics", () => {
     expect(model.diagnostics).toHaveLength(1);
     expect(model.diagnostics[0]!.lineCol.start.line).toBe(line);
     expect(`${model.diagnostics[0]!.headline} ${model.diagnostics[0]!.message}`).toContain(hint);
+  });
+
+  it.each([
+    [`"hi" instanceof Integer`, "'String' passt nicht zu erwartetem Typ 'Integer'"],
+    ["texts instanceof ArrayList<Integer>", "'ArrayList<String>' passt nicht zu erwartetem Typ 'ArrayList<Integer>'"],
+    ["object instanceof ArrayList<String>", "ArrayList<String>"],
+    ["object instanceof int", "Integer"],
+  ])("gives one message for a wrong instanceof: %s", (test, hint) => {
+    const model = analyzeProgram([
+      { uri: "ws:///ArrayList.java", source: "class ArrayList<T> { }" },
+      { uri: "ws:///Main.java", source: `class Main { boolean f(Object object, ArrayList<String> texts) { return ${test}; } }` },
+    ]);
+    expect(model.diagnostics).toHaveLength(1);
+    expect(`${model.diagnostics[0]!.headline} ${model.diagnostics[0]!.message}`).toContain(hint);
+  });
+
+  it("knows that null is an object of no type, even one that is unknown at run time", () => {
+    const model = analyzeProgram([
+      { uri: "ws:///Main.java", source: "class Box<T> { boolean f() { return null instanceof T || null instanceof Box<String>; } }" },
+    ]);
+    expect(model.diagnostics).toEqual([]);
+  });
+
+  it("names a library class like in Java next to an own class of that name", () => {
+    const model = analyzeProgram([
+      { uri: "ws:///Main.java", source: "class Comparable { } class Main { String f(boolean b) { return b ? 1 : 'c' + \"\"; } int g(boolean b) { Main m = b ? 1 : \"a\"; return 1; } }" },
+    ]);
+    expect(model.hasErrors).toBe(true);
+    for (const d of model.diagnostics) expect(d.headline + d.message).not.toContain("$");
   });
 
   it("reports type parameters bounded by each other instead of following them forever", () => {

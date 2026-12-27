@@ -13,7 +13,7 @@ import {
 } from "../bytecode/isa.js";
 import type { CompiledJavaArtifact, LocalSlotDebugInfo } from "../compiler/compiler.js";
 import { readWrapped, type WrappedValue } from "../compiler/host-wrappers.js";
-import { WRAPPER_TYPES } from "../semantics/index.js";
+import { typeToString, WRAPPER_TYPES } from "../semantics/index.js";
 import {
   HeapRecordKind,
   NULL_OBJ_ID,
@@ -301,7 +301,7 @@ function decodeVmValue(
       const wrapped = rec?.kind === HeapRecordKind.OBJECT ? readWrapped(rec) : null;
       if (wrapped === null) return { kind: "ref", objId };
       const text = formatPrimitiveValue(primitiveOf(wrapped));
-      return { kind: "ref", objId, wrapped: { className: WRAPPER_TYPES[wrapped.type].name, text } };
+      return { kind: "ref", objId, wrapped: { className: typeToString(WRAPPER_TYPES[wrapped.type]), text } };
     }
     default:
       return { kind: "null" };

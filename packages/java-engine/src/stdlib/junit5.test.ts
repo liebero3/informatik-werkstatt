@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { WRAPPER_TYPES } from "../semantics/index.js";
+import { typeToString, WRAPPER_TYPES } from "../semantics/index.js";
 import { runJUnitTests } from "./junit5.js";
 
 describe("Silent-Pass-Immune JUnit 5 Runner (@oide/java-engine/stdlib)", () => {
@@ -199,7 +199,8 @@ describe("Silent-Pass-Immune JUnit 5 Runner (@oide/java-engine/stdlib)", () => {
 
   it.each(Object.entries(WRAPPER_TYPES).filter(([type]) => type !== "boolean"))(
     "compares %s with its class in both directions",
-    (type, { name }) => {
+    (type, wrapper) => {
+      const name = typeToString(wrapper);
       const report = runJUnitTests(`
         import org.junit.jupiter.api.Test;
         import static org.junit.jupiter.api.Assertions.*;

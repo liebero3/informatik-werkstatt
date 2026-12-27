@@ -154,6 +154,35 @@ export function diagNotIterable(
   });
 }
 
+export function diagMisplacedWildcard(uri: FileUri, span: TextSpan, lineIndex: LineIndex, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J201",
+    category: "TYPE_MISMATCH",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: "Typfehler: Hier darf kein '?' in den spitzen Klammern stehen.",
+    message: "Das '?' passt nur zum Typ einer Variablen, eines Parameters oder eines Attributs. Schreibe hier den genauen Typ hin.",
+    jlsRef: "JLS §4.5.1",
+  });
+}
+
+/** `<T extends int[]>` */
+export function diagNoClassAsBound(uri: FileUri, span: TextSpan, lineIndex: LineIndex, type: string, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J201",
+    category: "TYPE_MISMATCH",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Typfehler: Hinter 'extends' muss in spitzen Klammern eine Klasse oder ein Interface stehen, nicht '${type}'.`,
+    message: "Schreibe eine Klasse hin oder lass 'extends' weg.",
+    jlsRef: "JLS §4.4",
+  });
+}
+
 export function diagPrimitiveTypeArgument(
   uri: FileUri,
   span: TextSpan,
