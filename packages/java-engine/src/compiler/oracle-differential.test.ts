@@ -4114,6 +4114,30 @@ const EXCEPTION_CASES: typeof LANGUAGE_CASES = [
       }`,
   },
   {
+    name: "own classes with the names of library classes and of classes inside them",
+    source: `
+      class List<T> {
+        private static class ListNode<T> { T content; ListNode<T> next; ListNode(T content) { this.content = content; } }
+        private ListNode<T> first;
+        void prepend(T content) { ListNode<T> node = new ListNode<>(content); node.next = first; first = node; }
+        T front() { return first.content; }
+      }
+      class ArrayList { int size = 7; }
+      class MapEntry { String key = "own"; }
+      class QueueNode { int number = 3; }
+      class Client { String name = "Ada"; }
+      public class Main {
+        public static void main(String[] args) {
+          List<String> list = new List<>();
+          list.prepend("b"); list.prepend("a");
+          java.util.HashMap<String, Integer> map = new java.util.HashMap<>();
+          map.put("x", 1); map.put("x", map.get("x") + 1);
+          System.out.println(list.front() + " " + map.get("x") + " " + map + " " + new ArrayList().size);
+          System.out.println(new MapEntry().key + new QueueNode().number + new Client().name);
+        }
+      }`,
+  },
+  {
     name: "exceptions: own classes with the names of java.lang classes",
     source: `
       class Exception { public String toString() { return "own"; } }

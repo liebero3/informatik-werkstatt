@@ -9,7 +9,6 @@
  */
 
 import type { SourceFileInput } from "../semantics/index.js";
-import { extractDeclaredTypeNames } from "./source-scan.js";
 
 export const INPUT_STREAM_JAVA_SOURCE = `public class InputStream {
   public InputStream() {
@@ -249,22 +248,9 @@ export const SCANNER_JAVA_SOURCE = `public class Scanner {
 }
 `;
 
-export function getScannerStdlibSources(
-  userFiles: readonly SourceFileInput[] = [],
-  declaredTypes = extractDeclaredTypeNames(userFiles),
-): readonly SourceFileInput[] {
-  const sources: SourceFileInput[] = [];
-  if (!declaredTypes.has("InputStream")) {
-    sources.push({
-      uri: "stdlib:///io/InputStream.java",
-      source: INPUT_STREAM_JAVA_SOURCE,
-    });
-  }
-  if (!declaredTypes.has("Scanner")) {
-    sources.push({
-      uri: "stdlib:///util/Scanner.java",
-      source: SCANNER_JAVA_SOURCE,
-    });
-  }
-  return sources;
+export function getScannerStdlibSources(): readonly SourceFileInput[] {
+  return [
+    { uri: "stdlib:///io/InputStream.java", source: INPUT_STREAM_JAVA_SOURCE },
+    { uri: "stdlib:///util/Scanner.java", source: SCANNER_JAVA_SOURCE },
+  ];
 }

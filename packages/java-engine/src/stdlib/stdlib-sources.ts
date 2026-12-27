@@ -12,6 +12,7 @@ import { getGridStdlibSources } from "./grid-bridge.js";
 import { getAssertionsSource } from "./junit5-assertions.js";
 import { getNetStdlibSources } from "./net-bridge.js";
 import { getNrwStdlibSources } from "./nrw-sources.js";
+import { fitLibraryToOwnClasses } from "./own-classes.js";
 import { getPixelStdlibSource } from "./pixel-bridge.js";
 import { getPlotStdlibSource } from "./plot-bridge.js";
 import { getQ2StdlibSources } from "./q2-sources.js";
@@ -45,8 +46,8 @@ export interface StdlibInclusionOptions {
 }
 
 /**
- * Returns all enabled stdlib `SourceFileInput[]` entries, automatically omitting any class
- * declared in `userFiles`.
+ * Returns all enabled stdlib `SourceFileInput[]` entries. Classes declared in `userFiles` take the
+ * place of library classes.
  */
 export function getStdlibSources(
   userFiles: readonly SourceFileInput[] = [],
@@ -55,36 +56,36 @@ export function getStdlibSources(
   const declaredTypes = extractDeclaredTypeNames(userFiles, options.compilationMode);
   const stdlibFiles: SourceFileInput[] = [];
   if (options.includeNrwStdlib !== false) {
-    stdlibFiles.push(...getNrwStdlibSources(userFiles, declaredTypes));
+    stdlibFiles.push(...getNrwStdlibSources());
   }
   if (options.includeQ2Stdlib !== false) {
-    stdlibFiles.push(...getQ2StdlibSources(userFiles, declaredTypes));
+    stdlibFiles.push(...getQ2StdlibSources());
   }
   if (options.includeDatabase !== false) {
-    stdlibFiles.push(...getDatabaseStdlibSources(userFiles, declaredTypes));
+    stdlibFiles.push(...getDatabaseStdlibSources());
   }
   if (options.includeNetwork !== false) {
-    stdlibFiles.push(...getNetStdlibSources(userFiles, declaredTypes));
+    stdlibFiles.push(...getNetStdlibSources(userFiles));
   }
-  if (options.includeTurtle !== false && !declaredTypes.has("Turtle")) {
+  if (options.includeTurtle !== false) {
     stdlibFiles.push(getTurtleStdlibSource());
   }
   if (options.includeGrid !== false) {
-    stdlibFiles.push(...getGridStdlibSources(userFiles, declaredTypes));
+    stdlibFiles.push(...getGridStdlibSources());
   }
-  if (options.includePixel !== false && !declaredTypes.has("PixelCanvas")) {
+  if (options.includePixel !== false) {
     stdlibFiles.push(getPixelStdlibSource());
   }
-  if (options.includePlot !== false && !declaredTypes.has("Plot")) {
+  if (options.includePlot !== false) {
     stdlibFiles.push(getPlotStdlibSource());
   }
   if (options.includeScanner !== false) {
-    stdlibFiles.push(...getScannerStdlibSources(userFiles, declaredTypes));
+    stdlibFiles.push(...getScannerStdlibSources());
   }
-  if (options.includeAssertions !== false && !declaredTypes.has("Assertions")) {
+  if (options.includeAssertions !== false) {
     const hasAssertThrows = !declaredTypes.has("Executable") && userFiles.some((f) => usesAssertThrows(f.source));
     const throwable = hasAssertThrows ? throwableClassName("Throwable", declaredTypes) : null;
     stdlibFiles.push({ uri: "stdlib:///junit/Assertions.java", source: getAssertionsSource(throwable) });
   }
-  return stdlibFiles;
+  return fitLibraryToOwnClasses(stdlibFiles, userFiles, declaredTypes, options.compilationMode);
 }

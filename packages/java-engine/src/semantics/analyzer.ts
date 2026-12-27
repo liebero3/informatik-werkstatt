@@ -4605,6 +4605,7 @@ class SemanticAnalyzer {
       return imports.some((i) => i.className === "Assertions" && (i.memberName ?? name) === name);
     }
     const first = callee.text().match(/\w+/)![0];
+    if (this.activeTypeParams.has(first) || (first !== "Assertions" && this.ownClassNames.has(first))) return false;
     return scope.lookup(first) === null && (className === undefined || this.findFields(className, first).length === 0);
   }
 

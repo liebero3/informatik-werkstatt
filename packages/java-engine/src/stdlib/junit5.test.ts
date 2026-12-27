@@ -637,6 +637,31 @@ describe("exceptions in JUnit tests", { timeout: 30_000 }, () => {
     ]);
   });
 
+  it("a type parameter or own class in front hides the Assertions of JUnit, for assertThrows as for all others", () => {
+    const messages = (box: string, call: string): readonly string[] =>
+      runJUnitTests([
+        {
+          uri: "ws:///BoxTest.java",
+          source: `import org.junit.jupiter.api.Assertions;
+            import org.junit.jupiter.api.function.Executable;
+            class E implements Executable { public void execute() { } }
+            class ${box} { void pruefe() { ${call}; } }`,
+        },
+      ]).diagnostics.map((d) => d.headline);
+    for (const call of ["assertThrows(RuntimeException.class, new E())", "assertEquals(1, 1)"]) {
+      expect(messages("Box<Assertions>", `Assertions.${call}`)).toEqual([
+        "Hier muss eine Klasse stehen, 'Assertions' ist aber ein Typparameter.",
+      ]);
+      expect(messages("Box<org>", `org.junit.jupiter.api.Assertions.${call}`)).toEqual([
+        "Hier muss eine Klasse stehen, 'org' ist aber ein Typparameter.",
+      ]);
+      expect(messages("org { } class Box", `org.junit.jupiter.api.Assertions.${call}`)).toEqual([
+        "Unbekanntes Symbol: Feld 'org.junit' wurde nicht gefunden.",
+      ]);
+      expect(messages("Bag<Assertions, org> { } class Box", `Assertions.${call}`)).toEqual([]);
+    }
+  });
+
   it("a test fails with an AssertionError of Java and its subclasses; all other exceptions are errors", () => {
     expect(
       outcomes(`
