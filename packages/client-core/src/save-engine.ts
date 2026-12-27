@@ -150,6 +150,8 @@ interface InternalFileState {
   lastFailureKind: FileSaveFailureKind | null;
 }
 
+type FileSeqs = Pick<InternalFileState, "clientSeq" | "lastCollectedNativeSeq">;
+
 const KEY_SEPARATOR = "\u0000";
 
 function makeFileKey(workspaceId: string, fileId: string): string {
@@ -260,8 +262,8 @@ export class SaveEngine {
 
   private readonly files = new Map<string, InternalFileState>();
   private readonly activeFlushes = new Map<string, Promise<FileSaveResponse | null>>();
-  /** Highest `clientSeq` of dropped files, so that a file registered again counts on from there. */
-  private readonly droppedSeqs = new Map<string, number>();
+  /** Where a dropped file goes on counting, so that late answers to its old saves stay outdated. */
+  private readonly droppedSeqs = new Map<string, FileSeqs>();
   private disposed = false;
 
   constructor(options: SaveEngineOptions) {
@@ -306,8 +308,7 @@ export class SaveEngine {
       fileId: input.fileId,
       content: input.content,
       expectedVersion: input.version,
-      clientSeq: existing === undefined ? (this.droppedSeqs.get(key) ?? 0) : existing.clientSeq + 1,
-      lastCollectedNativeSeq: existing?.lastCollectedNativeSeq ?? null,
+      ...this.firstSeqs(key),
       dirty: false,
       inFlight: false,
       request: null,
@@ -351,7 +352,10 @@ export class SaveEngine {
         state.saveTimer = null;
       }
       state.dirty = false;
-      this.droppedSeqs.set(key, state.clientSeq);
+      this.droppedSeqs.set(key, {
+        clientSeq: state.clientSeq + 1,
+        lastCollectedNativeSeq: state.lastCollectedNativeSeq,
+      });
       this.files.delete(key);
       this.activeFlushes.delete(key);
       void this.dirtyJournal.delete(state.workspaceId, state.fileId).catch(() => {});
@@ -382,7 +386,10 @@ export class SaveEngine {
         state.saveTimer = null;
       }
       state.dirty = false;
-      this.droppedSeqs.set(key, state.clientSeq);
+      this.droppedSeqs.set(key, {
+        clientSeq: state.clientSeq + 1,
+        lastCollectedNativeSeq: state.lastCollectedNativeSeq,
+      });
       this.files.delete(key);
       this.activeFlushes.delete(key);
       void this.dirtyJournal.delete(state.workspaceId, state.fileId).catch(() => {});
@@ -409,6 +416,10 @@ export class SaveEngine {
     for (const request of this.runningRequests(workspaceId)) {
       request.abort(SENDING_AGAIN);
     }
+  }
+
+  private firstSeqs(key: string): FileSeqs {
+    return this.droppedSeqs.get(key) ?? { clientSeq: 0, lastCollectedNativeSeq: null };
   }
 
   private runningRequests(workspaceId: string): AbortController[] {
@@ -511,8 +522,7 @@ export class SaveEngine {
         fileId,
         content,
         expectedVersion: 0,
-        clientSeq: this.droppedSeqs.get(key) ?? 0,
-        lastCollectedNativeSeq: null,
+        ...this.firstSeqs(key),
         dirty: false,
         inFlight: false,
         request: null,

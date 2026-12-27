@@ -1124,7 +1124,15 @@ describe("SaveEngine recovery", () => {
     engine.dispose();
   });
 
-  it("ignores late answers of the native app after the file got a new baseline", async () => {
+  it.each([
+    ["registerFile alone", () => {}],
+    ["resetFiles", (engine) => engine.resetFiles("ws")],
+    ["discardChanges", (engine) => engine.discardChanges("ws")],
+    ["unregisterFile", (engine) => engine.unregisterFile("ws", "f")],
+  ] satisfies [string, (engine: SaveEngine) => void][])("ignores late answers of the native app after the file got a new baseline (%s)", async (
+    _name,
+    drop,
+  ) => {
     for (const outcome of ["saved", "conflict", "stale_client_seq"] as const) {
       for (const hasSeq of [true, false]) {
         const report = vi.fn();
@@ -1135,6 +1143,7 @@ describe("SaveEngine recovery", () => {
         });
         engine.markDirty("ws", "f", "v1");
         const [snapshot] = engine.collectDirtySnapshots();
+        drop(engine);
         engine.registerFile({ workspaceId: "ws", fileId: "f", content: "server", version: 5 });
         await engine.applyNativeSaveAck({
           workspaceId: "ws",
@@ -1774,7 +1783,7 @@ describe("SaveEngine requests without an answer (#212)", () => {
     // Also for an edit that arrives before the file is registered again.
     engine.markDirty("ws_1", "f_1", "newer");
     void engine.flushAll("ws_1");
-    expect(requests.map((request) => request.body.clientSeq)).toEqual([2, 3, 4]);
+    expect(requests.map((request) => request.body.clientSeq)).toEqual([2, 4, 6]);
     engine.dispose();
   });
 });
