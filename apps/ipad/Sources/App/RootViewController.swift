@@ -139,10 +139,16 @@ public final class RootViewController: UIViewController {
         isIdleWipeRunning = true
         idleWipeLabel.isHidden = false
         setPrivacyShieldVisible(true)
+        // The shield only stops touches. Without this, a hardware keyboard would type into the
+        // previous person's editor, and that text would be saved to their account.
+        OideWebView.isInputLocked = true
+        let host: UIView = shieldWindow ?? view
+        host.endEditing(true)
         Task { @MainActor in
             await backgroundSaveManager.flushBeforeWipe()
             _ = await wipeCoordinator.executeWipe(aacAvailable: lockProvider.isAacAvailable)
             isIdleWipeRunning = false
+            OideWebView.isInputLocked = false
             idleWipeLabel.isHidden = true
             // Otherwise `sceneDidBecomeActive` lifts the shield later.
             if shieldWindow?.windowScene?.activationState == .foregroundActive {

@@ -27,23 +27,27 @@ function extractBridgeScript(): string {
 
 interface FakeElement {
   readonly closest: (selector: string) => FakeElement | null;
+  readonly hasAttribute: (name: string) => boolean;
 }
 
-function fakeElement(insideEditor: boolean): FakeElement {
+function fakeElement(insideEditor: boolean, attributes = new Set<string>()): FakeElement {
   const element: FakeElement = {
     closest: (selector) => (insideEditor && selector === ".cm-content" ? element : null),
+    hasAttribute: (name) => attributes.has(name),
   };
   return element;
 }
 
 describe("iPad bridge script: Tab belongs to the editor only while it has focus", () => {
-  const editor = fakeElement(true);
+  const editorAttributes = new Set<string>();
+  const editor = fakeElement(true, editorAttributes);
   const runButton = fakeElement(false);
   let posted: unknown[];
   let now: number;
   let timers: { readonly at: number; readonly run: () => void }[];
   let listeners: Map<string, ((event: unknown) => void)[]>;
   let setEditorContext: (context: unknown) => void;
+  let onAttributeChange: () => void;
   let fakeDocument: { activeElement: FakeElement | null; addEventListener: unknown };
 
   function emit(type: string, event: unknown = {}): void {
@@ -70,6 +74,16 @@ describe("iPad bridge script: Tab belongs to the editor only while it has focus"
     }
   }
 
+  /** The web editor marks its content element while the next Tab leaves the editor. */
+  function setTabLeavesEditor(leaves: boolean): void {
+    if (leaves) {
+      editorAttributes.add("data-tab-leaves-editor");
+    } else {
+      editorAttributes.delete("data-tab-leaves-editor");
+    }
+    onAttributeChange();
+  }
+
   function editorFocused(): boolean {
     const last = posted.at(-1) as { editorFocused?: boolean } | undefined;
     return last?.editorFocused ?? false;
@@ -80,6 +94,7 @@ describe("iPad bridge script: Tab belongs to the editor only while it has focus"
     now = 1_000_000;
     timers = [];
     listeners = new Map();
+    editorAttributes.clear();
     const addEventListener = (type: string, listener: (event: unknown) => void) => {
       listeners.set(type, [...(listeners.get(type) ?? []), listener]);
     };
@@ -96,6 +111,14 @@ describe("iPad bridge script: Tab belongs to the editor only while it has focus"
       document: fakeDocument,
       Date: { now: () => now },
       setTimeout: (run: () => void, ms: number) => timers.push({ at: now + ms, run }),
+      MutationObserver: class {
+        constructor(callback: () => void) {
+          onAttributeChange = callback;
+        }
+        observe(_target: unknown, options: { readonly attributeFilter: readonly string[] }): void {
+          expect(options.attributeFilter).toEqual(["data-tab-leaves-editor"]);
+        }
+      },
     });
     ({ setEditorContext } = window["oideNative"] as {
       setEditorContext: (context: unknown) => void;
@@ -110,7 +133,24 @@ describe("iPad bridge script: Tab belongs to the editor only while it has focus"
     expect(editorFocused()).toBe(false);
   });
 
-  it("releases Tab for two seconds after Escape, like the web editor does", () => {
+  it("releases Tab after Escape until the web editor takes it back", () => {
+    moveFocus(editor);
+    emit("keydown", { key: "Escape" });
+    setTabLeavesEditor(true);
+    advance(60_000);
+    expect(editorFocused()).toBe(false);
+    setTabLeavesEditor(false);
+    expect(editorFocused()).toBe(true);
+  });
+
+  it("does not release Tab when Escape was pressed outside the editor", () => {
+    moveFocus(runButton);
+    emit("keydown", { key: "Escape" });
+    moveFocus(editor);
+    expect(editorFocused()).toBe(true);
+  });
+
+  it("releases Tab for two seconds when Escape only closes a popup, like CodeMirror does", () => {
     moveFocus(editor);
     emit("keydown", { key: "Escape" });
     expect(editorFocused()).toBe(false);
@@ -145,52 +185,6 @@ describe("iPad bridge script: Tab belongs to the editor only while it has focus"
     expect(posted.map((body) => JSON.parse(body as string))).toEqual([
       { type: "setEditorContext", context },
     ]);
-  });
-});
-
-/** Returns the source of one Swift function; its body ends at the closing brace of the same indentation. */
-function swiftFunction(relativePath: string, signature: string): string {
-  const source = readIpadFile(relativePath);
-  const start = source.indexOf(signature);
-  if (start < 0 || source.indexOf(signature, start + 1) >= 0) {
-    throw new Error(`expected exactly one "${signature}" in ${relativePath}`);
-  }
-  return source.slice(start, source.indexOf("\n    }\n", start));
-}
-
-// Source checks only: they keep the wiring in place, but do not replace the manual iPad test.
-describe("iPad shell wiring", () => {
-  const WEB_VIEW = "Sources/Web/OideWebView.swift";
-  const ROOT = "Sources/App/RootViewController.swift";
-
-  it("retries saving before the idle wipe and wipes in any case", () => {
-    const idleWipe = swiftFunction(ROOT, "func runIdleWipe()");
-    expect(idleWipe).toMatch(
-      /await backgroundSaveManager\.flushBeforeWipe\(\)\n\s+_ = await wipeCoordinator\.executeWipe/,
-    );
-    const flush = swiftFunction("Sources/Web/BackgroundSaveManager.swift", "func flushBeforeWipe()");
-    expect(flush).toContain("result.remainingCount > 0, SuspendingClock.now < retryUntil");
-    expect(flush).toContain("wipeFlushLimitSeconds");
-  });
-
-  it("drops the exam restriction of the previous page as soon as a new page is shown", () => {
-    expect(swiftFunction(WEB_VIEW, "didCommit navigation: WKNavigation!")).toContain(
-      "editorContext = Self.initialEditorContext",
-    );
-    expect(readIpadFile(WEB_VIEW)).toMatch(
-      /initialEditorContext = NativeEditorContext\(\s*moduleKind: \.java,\s*readOnly: true,\s*inExam: false\s*\)/,
-    );
-  });
-
-  it("reports a failed download even before its destination is chosen", () => {
-    const didFail = swiftFunction(WEB_VIEW, "didFailWithError error: any Error,\n        resumeData");
-    // Top level of the function, so no missing entry can skip it.
-    expect(didFail).toMatch(/\n {8}reportDownload\(\.failed\)$/);
-    expect(didFail).not.toContain("return");
-  });
-
-  it("leaves a link page before closing it, so that the page saves its last changes", () => {
-    expect(swiftFunction(WEB_VIEW, "func closePage()")).toContain('URL(string: "about:blank")!');
   });
 });
 

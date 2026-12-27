@@ -34,6 +34,10 @@ public final class OideWebView: WKWebView {
     private var editorContext = OideWebView.initialEditorContext
     private var messageProxy: WeakScriptMessageProxy?
 
+    /// Set while an idle wipe saves behind the privacy shield. Pages, including link pages, then
+    /// get no shortcuts and cannot show dialogs or sheets above the shield.
+    public static var isInputLocked = false
+
     /// Set by `DualExamContainerVC` for the duration of a native exam.
     public var isExamActive = false
     /// `true` while the caret is in the code editor; only then does the app claim Tab.
@@ -118,9 +122,15 @@ public final class OideWebView: WKWebView {
         messageProxy = nil
         answerPendingPanelWithCancel()
         for entry in activeDownloads.values {
+            // Without a delegate, the cancelled download is not reported as failed.
+            entry.download.delegate = nil
             entry.download.cancel(nil)
+            Self.removeDownload(entry.file)
         }
         activeDownloads.removeAll()
+        for case .finished(let file) in unreportedDownloads {
+            Self.removeDownload(file)
+        }
         unreportedDownloads.removeAll()
         needsReloadAfterTermination = false
     }
@@ -201,6 +211,7 @@ public final class OideWebView: WKWebView {
     // MARK: - Deterministic UIKeyCommand Responder Chain
 
     public override var keyCommands: [UIKeyCommand]? {
+        guard !Self.isInputLocked else { return nil }
         guard enableNativeBridge else { return super.keyCommands }
 
         var definitions: [(input: String, flags: UIKeyModifierFlags, title: String, command: String)] = [
@@ -492,15 +503,22 @@ public final class OideWebView: WKWebView {
             enumerable: true
           });
 
-          // Tell the shell whether the caret is in the code editor. The web editor lets Tab
-          // leave the editor for two seconds after Escape, so Tab is released for that time.
+          // Tell the shell whether the caret is in the code editor. After Escape, the web editor
+          // marks itself for as long as the next Tab leaves it. CodeMirror also lets Tab leave
+          // for two seconds after every Escape, even one that only closes a popup.
+          var releaseMark = "data-tab-leaves-editor";
           var reportedFocus = false;
           var tabReleasedUntil = 0;
 
-          function reportEditorFocus() {
+          function focusedEditor() {
             var active = document.activeElement;
-            var focused = !!active
-              && active.closest(".cm-content") !== null
+            return active ? active.closest(".cm-content") : null;
+          }
+
+          function reportEditorFocus() {
+            var editor = focusedEditor();
+            var focused = editor !== null
+              && !editor.hasAttribute(releaseMark)
               && Date.now() >= tabReleasedUntil;
             if (focused === reportedFocus) { return; }
             reportedFocus = focused;
@@ -510,7 +528,7 @@ public final class OideWebView: WKWebView {
           document.addEventListener("focusin", reportEditorFocus, true);
           document.addEventListener("focusout", reportEditorFocus, true);
           document.addEventListener("keydown", function(event) {
-            if (event.key === "Escape") {
+            if (event.key === "Escape" && focusedEditor() !== null) {
               tabReleasedUntil = Date.now() + 2000;
               setTimeout(reportEditorFocus, 2000);
             } else if (["Tab", "Shift", "Control", "Alt", "Meta"].indexOf(event.key) < 0) {
@@ -518,6 +536,11 @@ public final class OideWebView: WKWebView {
             }
             reportEditorFocus();
           }, true);
+          new MutationObserver(reportEditorFocus).observe(document, {
+            subtree: true,
+            attributes: true,
+            attributeFilter: [releaseMark]
+          });
           // The shell forgets both reports when a page appears. A page restored from the page
           // cache does not run its start code again.
           window.addEventListener("pageshow", function(event) {
@@ -866,13 +889,18 @@ extension OideWebView: WKUIDelegate {
         return nil
     }
 
-    /// The view controller showing this WebView, unless it already presents something.
+    /// The view controller showing this WebView, unless it already presents something or is
+    /// just appearing or disappearing, when UIKit ignores a new presentation.
     private var freePresenter: UIViewController? {
-        guard window != nil else { return nil }
+        guard window != nil, !Self.isInputLocked else { return nil }
         var responder: UIResponder? = next
         while let current = responder {
             if let controller = current as? UIViewController {
-                return controller.presentedViewController == nil ? controller : nil
+                let screen = controller.navigationController ?? controller
+                let isFree = controller.presentedViewController == nil
+                    && !screen.isBeingPresented
+                    && !screen.isBeingDismissed
+                return isFree ? controller : nil
             }
             responder = current.next
         }
@@ -907,6 +935,10 @@ extension OideWebView: WKUIDelegate {
         }
         cancelPendingPanel = { reply.send(cancelValue) }
         presenter.present(alert, animated: true)
+        if presenter.presentedViewController !== alert {
+            // UIKit refused to show the dialog, so nobody could ever answer it.
+            answerPendingPanelWithCancel()
+        }
     }
 
     private func answerPendingPanelWithCancel() {
@@ -1083,6 +1115,14 @@ private final class LinkSheetViewController: UIViewController {
             webView.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
         ])
         webView.load(request)
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        // Not if another screen only covers the page.
+        if navigationController?.isBeingDismissed == true {
+            webView.tearDownBridge()
+        }
     }
 
     /// Leaves the page before closing it: a page that is left saves its last changes, while a

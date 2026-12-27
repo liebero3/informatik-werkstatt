@@ -116,7 +116,15 @@ test.describe("Critical learning & regression workflows", () => {
 
   test("Text typed right before leaving the page is saved (iPad app: \"Fertig\" on a link page)", async ({
     page,
-  }) => {
+  }, testInfo) => {
+    // This test really saves. Its own student per browser keeps the browsers, which share one
+    // server, from overwriting each other's text.
+    const username =
+      testInfo.project.name === "webkit" ? "clara@preview.local" : "anna@preview.local";
+    await page.route("**/api/v2/auth/dev-login", (route) =>
+      route.continue({ postData: { ...route.request().postDataJSON(), username } }),
+    );
+
     async function logInAndOpenAssignment() {
       await loginAsDevStudentOnHome(page);
       const coursesSection = page.locator('section[aria-label="Meine Kurse und Aufgaben"]');

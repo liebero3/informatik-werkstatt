@@ -50,7 +50,7 @@ open OideIpad.xcodeproj
 - **Downloads:** Saved to a temporary folder, offered through the share sheet as soon as no other dialog or link page is open, and deleted afterwards. Failed downloads always show a notice.
 - **Exams:** New windows and downloads are blocked with a notice.
 - **One window:** `Resources/Info.plist` disables multiple scenes, because each scene would hold its own session that a wipe in the other window does not reach.
-- **Tab:** Indents only while the caret is in the code editor. After `Esc`, Tab leaves the editor for two seconds, as in the web version.
+- **Tab:** Indents only while the caret is in the code editor. After `Esc`, the next Tab leaves the editor, as in the web version. The web editor marks this state with `data-tab-leaves-editor`.
 
 ### Exams on Shared iPads
 
@@ -61,7 +61,6 @@ The exception from the idle wipe only covers native exams (`startExamFromTicket`
 ### Known Limits on Shared iPads
 
 - **Short return after iOS ended the page:** If the background upload failed, iOS ended the page process, and the app is opened again before `wipeOnBackgroundSeconds`, the reloaded page starts signed out and the changes that were not uploaded are discarded.
-- **While the idle wipe is saving** (up to 30 seconds), the old session is covered by the shield but still active: a keyboard can still type into it, and a dialog or share sheet that appears in this time may show above the shield.
 - **Copies in the Files app:** The share sheet can save a download to the Files app. The wipe does not remove such copies.
 
 ## Manual Test on a Real iPad
@@ -72,10 +71,10 @@ There is no Swift toolchain in CI, so check these points before every release:
 2. Start without Wi-Fi: the retry screen appears; "Erneut versuchen" works once Wi-Fi is back.
 3. Cockpit: exam transitions ask for confirmation; "Abbrechen" and "OK" both take effect.
 4. "Live mitarbeiten" opens and "Fertig" returns to the cockpit; an external link opens Safari. Text typed right before "Fertig" is saved.
-5. The SVG export and the exam archive offer the complete file in the share sheet, also after leaving an exam workspace through "Lehrer-Cockpit".
+5. The SVG export and the exam archive offer the complete file in the share sheet, also after leaving an exam workspace through "Lehrer-Cockpit". A download that fails (Wi-Fi off) shows a notice.
 6. "Schul-Login" works with `oidcIssuerUrl` and names the blocked host without it.
-7. Hardware keyboard: Tab indents in the editor, moves on from "Ausführen", and leaves the editor after `Esc`.
-8. Shared device: open a project, sleep the iPad for longer than `wipeOnBackgroundSeconds`, wake it: the start page appears without a glimpse of the old session, and the last change was saved. Repeat with a link page, a dialog, and the share sheet open, with a shorter pause (no wipe), and with Wi-Fi switched on only a few seconds after waking (the change must still be saved).
+7. Hardware keyboard: Tab indents in the editor, moves on from "Ausführen", and leaves the editor after `Esc`, also after waiting a few seconds.
+8. Shared device: open a project, sleep the iPad for longer than `wipeOnBackgroundSeconds`, wake it: the start page appears without a glimpse of the old session, and the last change was saved. Repeat with a link page, a dialog, and the share sheet open, with a shorter pause (no wipe), and with Wi-Fi switched on only a few seconds after waking (the change must still be saved). Type on a hardware keyboard while "Änderungen werden gespeichert" is shown: nothing of it may reach the old project.
 9. The app offers no second window (App Exposé, Split View with itself).
 
 ## Release Cadence (`ipad/v*` Tags)
