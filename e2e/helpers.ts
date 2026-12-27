@@ -204,7 +204,8 @@ export async function installVirtualKeyboardMock(page: Page): Promise<void> {
       nextPan: number,
     ) => {
       const inset = Math.max(0, Math.round(nextInset));
-      // Browsers report a mere pan as "scroll" on visualViewport and nothing else.
+      // Browsers report a keyboard or zoom only as "resize" on visualViewport, a mere pan as
+      // "scroll". The window itself keeps its size.
       const isPan = inset === insetPx && nextScale === scale && nextPan !== panPx;
       scale = nextScale;
       panPx = nextPan;
@@ -216,9 +217,6 @@ export async function installVirtualKeyboardMock(page: Page): Promise<void> {
         } else {
           cb.handleEvent(evt);
         }
-      }
-      if (!isPan) {
-        window.dispatchEvent(new Event("resize"));
       }
     };
   });
