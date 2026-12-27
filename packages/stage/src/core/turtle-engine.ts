@@ -186,14 +186,14 @@ export class TurtleEngine {
       },
     });
 
-    this.encoder.emitInitStage(
+    this.anchoredEncoder.emitInitStage(
       StageMode.Turtle,
       this.width,
       this.height,
       StageOriginKind.CenterMath,
       this._bgRgba,
     );
-    this.encoder.emitTurtleSpawn(
+    this.anchoredEncoder.emitTurtleSpawn(
       this.turtleId,
       0,
       0,

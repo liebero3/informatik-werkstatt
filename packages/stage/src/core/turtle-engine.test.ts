@@ -109,9 +109,10 @@ describe("TurtleEngine & SVG export", () => {
     });
     const a = new TurtleEngine({ turtleId: 0, encoder });
     const b = new TurtleEngine({ turtleId: 1, encoder });
-    const c = new TurtleEngine({ turtleId: 2, encoder });
     a.setSourceAnchor({ file: "main.py", line: 10 });
     b.setSourceAnchor({ file: "main.py", line: 20 });
+    // Created while another turtle's anchor is active
+    const c = new TurtleEngine({ turtleId: 2, encoder });
     for (let i = 0; i < 3; i++) {
       a.forward(50).dot(5);
       b.forward(50).write("b");
@@ -125,7 +126,9 @@ describe("TurtleEngine & SVG export", () => {
 
     const lines = [new Set<unknown>(), new Set<unknown>(), new Set<unknown>()];
     for (const cmd of packets.flatMap((packet) => [...decodeCommandBatch(packet)])) {
-      if ("turtleId" in cmd && cmd.op !== StageOpCode.TurtleSpawn) {
+      if (cmd.op === StageOpCode.InitStage || cmd.op === StageOpCode.TurtleSpawn) {
+        expect(cmd.anchor).toBeUndefined();
+      } else if ("turtleId" in cmd) {
         lines[cmd.turtleId]!.add(cmd.anchor?.line);
       }
     }
