@@ -54,6 +54,8 @@ export interface CompileAndRunOptions {
   readonly interactiveInput?: boolean;
   /** Optional synchronous callback invoked when stdin is exhausted; return `null` for EOF. */
   readonly onReadLine?: (prompt: string) => string | null;
+  /** Start value of `Math.random()`; equal seeds give equal sequences. */
+  readonly randomSeed?: number;
 }
 
 export type JavaExecutionExitStatus =
@@ -133,6 +135,7 @@ export function compileAndRunJava(
       ...(options.stdinLines !== undefined ? { stdinLines: options.stdinLines } : {}),
       ...(options.interactiveInput !== undefined ? { interactiveInput: options.interactiveInput } : {}),
       ...(options.onReadLine !== undefined ? { onReadLine: options.onReadLine } : {}),
+      ...(options.randomSeed !== undefined ? { randomSeed: options.randomSeed } : {}),
     },
   );
   const vm = new RegisterVm(artifact.program, {
