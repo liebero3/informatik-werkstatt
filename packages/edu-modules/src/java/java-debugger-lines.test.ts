@@ -289,6 +289,16 @@ describe("Java debugger follows the executed source lines (#183)", () => {
       ["for with a variable on its own line", "boolean b = true;\nfor (; (\nb\n); ) {\nb = false;\n}", "3 4 7 4 9"],
       ["for with an update across lines", "for (int i = 0; i < 2; i =\ni + 1) {\n}", "3 3 3 6"],
       ["do with a loop at its start", "int n = 0;\ndo { for (int i = 0; i < 1; i++) { n++; }\n} while (n < 2);", "3 4 4 5 4 4 5 6"],
+      ["while without a body, condition across lines", "int i = 0;\nwhile (i++\n< 2);", "3 4 4 4 6"],
+      ["while without a body, one pass", "int i = 0;\nwhile (i++\n< 1);", "3 4 4 6"],
+      ["while with empty braces, condition on its own line", "int i = 0;\nwhile (\ni++ < 2\n) {}", "3 4 4 4 7"],
+      ["for without update and body", "int i = 0;\nfor (; i++\n< 2; ) {}", "3 4 4 4 6"],
+      ["for without condition, body across lines", "int i = 0;\nfor (;;) { if (i++\n> 1) break; }", "3 4 4 4 5 6"],
+      ["for with an update after a condition across lines", "for (int i = 0; i\n< 2; i++) {}", "3 4 3 4 3 5"],
+      ["while in while, body across lines", "int i = 0;\nwhile (i++ < 2) while (i++ < 2) i = i\n+ 0;", "3 4 4 6"],
+      ["for each over an array on its own line", "int[] a = {1, 2};\nfor (int x :\na) {\nint y = x;\n}", "3 4 6 4 6 4 8"],
+      ["for each over an empty array on its own line", "int[] a = {};\nfor (int x :\na) {\nint y = x;\n}", "3 4 8"],
+      ["for each without a body", "int[] a = {1, 2};\nfor (int x : a);\nfor (int x :\na);", "3 4 4 4 5 5 5 7"],
       ["do and while on one line", "int n = 0;\ndo while (n % 2 == 0) n++; while (n++ < 2);", "3 4 4 4 4 5"],
       ["nested", "for (int i = 0; i < 2; i++) {\n  for (int j = 0; j < 1; j++) {\n    int k = j;\n  }\n}", "3 4 5 4 3 4 5 4 3 8"],
     ])("%s", (_name, body, lines) => {
@@ -669,6 +679,48 @@ describe("breakpoints on lines without a statement", () => {
 
     const { session } = startJavaDebugSession({ source, uri: MAIN, breakpoints: at(11) });
     expect(runToEnd(session!)).toEqual(["Main:11", "Main:14", "Main:15"]);
+  });
+
+  describe("in the first statement of main do not change where the program starts", () => {
+    it.each([
+      ["a call on its own line", "int x =\nf() + 1;"],
+      ["a call behind the first operand", "int x = 1\n+ f();"],
+      ["a condition on its own line", "if (\nf() > 5) { }"],
+      ["a loop as the only statement", "while (\nf() > 5);"],
+      ["a call as the only argument", "System.out.println(\nf());"],
+    ])("%s", (_name, body) => {
+      const source = `public class Main {\n  public static void main(String[] args) {\n${body}\n  }\n  static int f() {\n    return 1;\n  }\n}\n`;
+      for (const breakpoints of [at(4), at(3, 4)]) {
+        const session = startJavaDebugSession({ source, uri: MAIN, breakpoints }).session!;
+        expect(format(session.steps[0]!)).toBe("Main:3");
+        expect(session.steps[0]!.enteredLines.map((l) => l.line)).toEqual([3]);
+        expect(format(continueJavaDebugSession(session, { breakpoints }).step)).toBe("Main:4");
+        expect(continueJavaDebugSession(session, { breakpoints }).step.halted).toBe(true);
+      }
+    });
+
+    it("but code before main still stops first", () => {
+      const source = `public class Main {\n  static int a =\n    f();\n  public static void main(String[] args) {\n    a =\n      f();\n  }\n  static int f() {\n    return 1;\n  }\n}\n`;
+      const breakpoints = at(6, 9);
+      const session = startJavaDebugSession({ source, uri: MAIN, breakpoints }).session!;
+      const stops = [format(session.steps[0]!)];
+      for (let i = 0; i < 2; i += 1) stops.push(format(continueJavaDebugSession(session, { breakpoints }).step));
+      expect(stops).toEqual(["Main:9", "Main:6", "Main:9"]);
+      expect(continueJavaDebugSession(session, { breakpoints }).step.halted).toBe(true);
+    });
+  });
+
+  it.each([
+    ["an empty array", "{}", ["4", "end"]],
+    ["two elements", "{10, 20}", ["4", "4", "4", "end"]],
+  ])("on the head of a for each over lines are hit once per pass: %s", (_name, elements, hits) => {
+    const session = start(`public class Main {\n  public static void main(String[] args) {\nint[] a = ${elements};\nfor (int x :\na) {\nint y = x;\n}\n  }\n}\n`);
+    const stops: string[] = [];
+    while (stops.at(-1) !== "end") {
+      const { step } = continueJavaDebugSession(session, { breakpoints: at(4) });
+      stops.push(step.halted ? "end" : String(step.line));
+    }
+    expect(stops).toEqual(hits);
   });
 
   it("on a case label move into that case instead of to the switch", () => {

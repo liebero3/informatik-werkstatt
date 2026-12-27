@@ -10,6 +10,8 @@ export interface SourceStepPoint {
   readonly pc: number;
   readonly file: number;
   readonly line: number;
+  /** `true` if only the second and later passes of a loop start here. */
+  readonly isNextPass: boolean;
 }
 
 /** Maps the bytecode of one function to source lines. */
@@ -72,11 +74,11 @@ export class LineTableBuilder {
   }
 
   /** Marks `pc` as the start of a statement (or loop pass) on `line`. */
-  addStep(pc: number, file: number, line: number): void {
+  addStep(pc: number, file: number, line: number, isNextPass: boolean): void {
     if (line === 0) return;
     // Two statements start at the same instruction, e.g. `for (; ;)` and the first one of its body.
     if (this.steps[this.steps.length - 1]?.pc === pc) this.steps.pop();
-    this.steps.push({ pc, file, line });
+    this.steps.push({ pc, file, line, isNextPass });
   }
 
   addIdle(pc: number): void {

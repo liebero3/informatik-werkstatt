@@ -709,10 +709,10 @@ class JavaBytecodeCompiler {
   }
 
   /** Starts a new step on `line`; the instructions emitted next belong to it. */
-  private beginStep(fb: FunctionBuilder, line: number): void {
+  private beginStep(fb: FunctionBuilder, line: number, isNextPass = false): void {
     if (this.inCaseLabel) return;
     fb.setSourceLine(this.currentFile, line);
-    fb.markStep(this.currentFile, line);
+    fb.markStep(this.currentFile, line, isNextPass);
   }
 
   /**
@@ -1883,7 +1883,7 @@ class JavaBytecodeCompiler {
         const endLabel = fb.createLabel();
 
         fb.bindLabel(condLabel);
-        this.beginStep(fb, line);
+        fb.setSourceLine(this.currentFile, line);
         const cmpSaved = regs.currentTop;
         const cmpReg = regs.allocTemp();
         this.emitIntComparison(fb, cmpReg, idxReg, lenReg, TokenKind.Lt);
@@ -1901,7 +1901,7 @@ class JavaBytecodeCompiler {
         this.loopStack.pop();
 
         fb.bindLabel(stepLabel);
-        this.beginStep(fb, line);
+        this.beginStep(fb, line, true);
         fb.emitAsBx(OpCode.IADD_IMM, idxReg, 1);
         fb.emitJmp(condLabel);
         fb.bindLabel(endLabel);
