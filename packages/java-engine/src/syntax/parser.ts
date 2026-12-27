@@ -665,6 +665,7 @@ class JavaParser {
         next === TokenKind.MinusMinus ||
         next === TokenKind.Bang ||
         next === TokenKind.Tilde ||
+        next === TokenKind.SwitchKeyword ||
         isLiteralKind(next)
       ) {
         return this.memoSet(startIndex, PROD_CAST, i);
@@ -1695,13 +1696,13 @@ class JavaParser {
 
   private isYieldStatementStart(): boolean {
     const next = this.peekKind(1);
+    // `yield ++x;` gives a value, `yield++;` changes a variable.
+    if (next === TokenKind.PlusPlus || next === TokenKind.MinusMinus) return this.peekKind(2) !== TokenKind.Semicolon;
     return (
       next !== TokenKind.Semicolon &&
       next !== TokenKind.Assign &&
       next !== TokenKind.Dot &&
       next !== TokenKind.Colon &&
-      next !== TokenKind.PlusPlus &&
-      next !== TokenKind.MinusMinus &&
       next !== TokenKind.LBracket &&
       !isAssignmentOperator(next) &&
       next !== TokenKind.Eof

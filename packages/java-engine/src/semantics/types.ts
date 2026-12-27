@@ -5,6 +5,8 @@
  * zero `node:*` imports.
  */
 
+import { displayThrowableName } from "./java-throwables.js";
+
 export type PrimitiveName = "byte" | "short" | "int" | "long" | "double" | "boolean" | "char";
 
 interface PrimitiveType {
@@ -29,7 +31,10 @@ export interface Capture {
 
 export interface ClassType {
   readonly kind: "class";
-  /** Of a type parameter: the class its values are treated as, `Object` without `extends`. */
+  /**
+   * Of a type parameter: the class its values are treated as, `Object` without `extends`. The
+   * wrapper classes and `Number` have their full name here: `Long` alone is a class of the program.
+   */
   readonly name: string;
   /** Missing for classes without type parameters and for raw types. */
   readonly typeArgs?: readonly JavaType[];
@@ -39,13 +44,28 @@ export interface ClassType {
   readonly wraps?: PrimitiveName;
   /**
    * Only while an expression is checked: its place still decides about the type arguments.
-   * "unknown": nothing else says anything about them, as in `new Name<>()`.
+   * "unknown": nothing else says anything about them, as in `new Name<>()`. "limited": they can
+   * become subclasses, as in `Comparator.comparing(Person::name)`, which could compare pupils as well.
    */
-  readonly openness?: "adjustable" | "unknown";
+  readonly openness?: "adjustable" | "unknown" | "limited";
+  /** Only next to `openness`: more about the call this type comes from. */
+  readonly call?: OpenCallType;
   /** Only while an expression is checked: the types of `a` and `b` in `c ? a : b`, of which each goes to the place itself. */
   readonly choices?: readonly JavaType[];
+  /** What a number and a text have in common: at run time Java treats it as another interface than `Comparable`. */
+  readonly isMixture?: boolean;
   /** The values can be used like all others of this class, but the exact type is unknown. */
   readonly captured?: Capture;
+}
+
+interface OpenCallType {
+  /** The type as the method declares it, `Function<T, T>` for `Function.identity()`. */
+  readonly declared: ClassType;
+  /**
+   * The type without a place that says more, if Java then gives a type argument no name:
+   * `Comparator<? extends Comparable>` for `Comparator.naturalOrder()` (JLS §18.4).
+   */
+  readonly alone: ClassType | null;
 }
 
 /**
@@ -73,7 +93,14 @@ export type JavaType =
   | ClassType
   /** Only as a type argument: `?`, `? extends Bound` or `? super Bound`. */
   | { readonly kind: "wildcard"; readonly bound: JavaType | null; readonly isLower: boolean }
-  | { readonly kind: "array"; readonly element: JavaType; readonly captured?: Capture }
+  | {
+      readonly kind: "array";
+      readonly element: JavaType;
+      /** See `ClassType`, e.g. `T[] make(T... values)` without values. */
+      readonly openness?: "unknown";
+      readonly choices?: readonly JavaType[];
+      readonly captured?: Capture;
+    }
   | FunctionType
   | { readonly kind: "error" };
 
@@ -89,17 +116,17 @@ export const TYPE_NULL: JavaType = { kind: "null" };
 export const TYPE_ERROR: JavaType = { kind: "error" };
 export const TYPE_STRING: ClassType = { kind: "class", name: "String" };
 export const TYPE_OBJECT: ClassType = { kind: "class", name: "Object" };
-export const TYPE_NUMBER: ClassType = { kind: "class", name: "Number" };
+export const TYPE_NUMBER: ClassType = { kind: "class", name: "java.lang.Number" };
 
 /** The wrapper class of each primitive type (JLS §5.1.7). */
 export const WRAPPER_TYPES: Readonly<Record<PrimitiveName, ClassType>> = {
-  byte: { kind: "class", name: "Byte", wraps: "byte" },
-  short: { kind: "class", name: "Short", wraps: "short" },
-  int: { kind: "class", name: "Integer", wraps: "int" },
-  long: { kind: "class", name: "Long", wraps: "long" },
-  double: { kind: "class", name: "Double", wraps: "double" },
-  char: { kind: "class", name: "Character", wraps: "char" },
-  boolean: { kind: "class", name: "Boolean", wraps: "boolean" },
+  byte: { kind: "class", name: "java.lang.Byte", wraps: "byte" },
+  short: { kind: "class", name: "java.lang.Short", wraps: "short" },
+  int: { kind: "class", name: "java.lang.Integer", wraps: "int" },
+  long: { kind: "class", name: "java.lang.Long", wraps: "long" },
+  double: { kind: "class", name: "java.lang.Double", wraps: "double" },
+  char: { kind: "class", name: "java.lang.Character", wraps: "char" },
+  boolean: { kind: "class", name: "java.lang.Boolean", wraps: "boolean" },
 };
 export const TYPE_INTEGER: ClassType = WRAPPER_TYPES.int;
 
@@ -113,9 +140,13 @@ const PRIMITIVE_TYPES: Readonly<Record<PrimitiveName, JavaType>> = {
   boolean: TYPE_BOOLEAN,
 };
 
-/** The wrapper class with this name, or `null`. */
-export function wrapperNamed(name: string): ClassType | null {
-  return Object.values(WRAPPER_TYPES).find((t) => t.name === name) ?? null;
+const NUMBER_CLASSES: ReadonlyMap<string, ClassType> = new Map(
+  [TYPE_NUMBER, ...Object.values(WRAPPER_TYPES)].map((type) => [type.name, type]),
+);
+
+/** The wrapper class of Java or `Number` with this name in the program, e.g. `Long` or `java.lang.Long`. */
+export function numberClassNamed(name: string): ClassType | null {
+  return NUMBER_CLASSES.get(name) ?? NUMBER_CLASSES.get(`java.lang.${name}`) ?? null;
 }
 
 export function isWrapperType(t: JavaType): boolean {
@@ -133,7 +164,7 @@ export function boxedType(t: JavaType): JavaType {
 }
 
 export function isNumberType(t: JavaType): boolean {
-  return t.kind === "class" && t.name === "Number" && t.typeParam === undefined;
+  return t.kind === "class" && t.name === TYPE_NUMBER.name && t.typeParam === undefined;
 }
 
 export function makeClassType(
@@ -141,11 +172,12 @@ export function makeClassType(
   typeArgs?: readonly JavaType[],
   typeParam?: string,
 ): ClassType {
-  const simpleName = /^java\.lang\.(?:String|Object|Integer)$/.test(name) ? name.slice("java.lang.".length) : name;
+  const simpleName = /^java\.lang\.(?:String|Object)$/.test(name) ? name.slice("java.lang.".length) : name;
   if ((typeArgs === undefined || typeArgs.length === 0) && typeParam === undefined) {
     if (simpleName === "String") return TYPE_STRING;
     if (simpleName === "Object") return TYPE_OBJECT;
-    if (simpleName === "Integer") return TYPE_INTEGER;
+    const numberClass = NUMBER_CLASSES.get(name);
+    if (numberClass !== undefined) return numberClass;
   }
   return {
     kind: "class",
@@ -157,7 +189,7 @@ export function makeClassType(
 
 /** The types of the values between which `c ? a : b` or `switch` chooses, if they go to its place one by one. */
 export function choicesOf(type: JavaType): readonly JavaType[] | undefined {
-  return type.kind === "class" || type.kind === "primitive" ? type.choices : undefined;
+  return type.kind === "class" || type.kind === "primitive" || type.kind === "array" ? type.choices : undefined;
 }
 
 export function captureOf(type: JavaType): Capture | undefined {
@@ -199,8 +231,13 @@ export function usableType(type: JavaType): JavaType {
 /** The type without what only matters while its expression is checked. */
 export function settledType(type: JavaType): JavaType {
   if (type.kind === "primitive") return type.choices === undefined ? type : PRIMITIVE_TYPES[type.name];
-  if (type.kind !== "class" || (type.openness === undefined && type.choices === undefined)) return type;
+  if (type.kind !== "class" && type.kind !== "array") return type;
+  if (type.openness === undefined && type.choices === undefined) return type;
   const { openness: _openness, choices: _choices, ...settled } = type;
+  if (settled.kind === "class" && settled.call !== undefined) {
+    const { call: _call, ...known } = settled;
+    return known;
+  }
   return settled;
 }
 
@@ -297,6 +334,22 @@ export function isCharArrayType(t: JavaType): boolean {
   return t.kind === "array" && t.element.kind === "primitive" && t.element.name === "char";
 }
 
+/** A wrapper class of Java or `Number`, also as what a type parameter `extends`; never a class of the program. */
+export function isNumberClass(t: JavaType): boolean {
+  return t.kind === "class" && NUMBER_CLASSES.has(t.name);
+}
+
+/** `Long` for the class of Java, too. */
+function simpleClassName(t: ClassType): string {
+  return isNumberClass(t) ? t.name.slice("java.lang.".length) : t.name;
+}
+
+/** Tells erased types apart, even a class of the program from the one of Java with the same name. */
+export function typeIdentity(t: JavaType): string {
+  if (t.kind === "array") return `${typeIdentity(t.element)}[]`;
+  return t.kind === "class" ? t.name : typeToString(t);
+}
+
 /** Name of the erased type, as it stands in signatures: `ArrayList` for `ArrayList<String>`. */
 export function typeToString(t: JavaType): string {
   switch (t.kind) {
@@ -307,7 +360,7 @@ export function typeToString(t: JavaType): string {
     case "null":
       return "null";
     case "class":
-      return t.name;
+      return simpleClassName(t);
     case "wildcard":
       return "?";
     case "array":
@@ -332,7 +385,8 @@ export function describeType(t: JavaType): string {
   }
   if (t.kind !== "class") return typeToString(t);
   if (t.typeParam !== undefined) return typeParamName(t.typeParam);
-  return t.typeArgs === undefined ? t.name : `${t.name}<${t.typeArgs.map(describePlace).join(", ")}>`;
+  const name = displayThrowableName(simpleClassName(t));
+  return t.typeArgs === undefined ? name : `${name}<${t.typeArgs.map(describePlace).join(", ")}>`;
 }
 
 /** What a place for values is called: `? extends A` if nobody knows which class exactly belongs there. */
@@ -343,7 +397,7 @@ export function describePlace(t: JavaType): string {
 /** Whether both types are the same once type arguments are left out (JLS §4.6). */
 export function typesEqual(a: JavaType, b: JavaType): boolean {
   if (a.kind === "primitive") return b.kind === "primitive" && a.name === b.name;
-  if (a.kind === "class") return b.kind === "class" && a.name === b.name && a.wraps === b.wraps;
+  if (a.kind === "class") return b.kind === "class" && a.name === b.name;
   if (a.kind === "array") return b.kind === "array" && typesEqual(a.element, b.element);
   return a.kind === b.kind;
 }
@@ -442,8 +496,8 @@ export function isAssignableStrict(target: JavaType, source: JavaType, rel: Type
     if (target.name === "Object") return source.kind === "class" || source.kind === "array";
     if (source.kind !== "class") return false;
     const seen = rel.asSuper(source, target.name);
-    if (seen === null || seen.wraps !== target.wraps) return false;
-    if (source.openness === "unknown" || target.typeArgs === undefined || seen.typeArgs === undefined) return true;
+    if (seen === null) return false;
+    if (source.openness === "unknown" || source.openness === "limited" || target.typeArgs === undefined || seen.typeArgs === undefined) return true;
     if (source.openness === "adjustable") {
       // `listOf(1)` can also become an `ArrayList<Number>`, but no `ArrayList<String>`.
       return target.typeArgs.every((arg, i) => {
@@ -458,6 +512,7 @@ export function isAssignableStrict(target: JavaType, source: JavaType, rel: Type
     if (target.element.kind === "primitive" || source.element.kind === "primitive") {
       return typesEqual(target.element, source.element);
     }
+    if (source.openness === "unknown") return true;
     return isAssignableStrict(target.element, source.element, rel);
   }
   return target.kind === source.kind;
@@ -503,8 +558,9 @@ export function erasedType(t: JavaType): JavaType {
     const element = erasedType(t.element);
     return element === t.element ? t : makeArrayType(element);
   }
+  if (t.kind === "class" && t.isMixture === true) return TYPE_OBJECT;
   if (t.kind !== "class" || (t.typeArgs === undefined && t.typeParam === undefined)) return settledType(t);
-  return t.wraps !== undefined ? WRAPPER_TYPES[t.wraps] : makeClassType(t.name);
+  return makeClassType(t.name);
 }
 
 /**
@@ -561,31 +617,6 @@ export function binaryNumericPromotion(a: JavaType, b: JavaType): JavaType {
   const values = [unboxedType(a), unboxedType(b)];
   const isAny = (name: PrimitiveName): boolean => values.some((t) => t.kind === "primitive" && t.name === name);
   return isAny("double") ? TYPE_DOUBLE : isAny("long") ? TYPE_LONG : TYPE_INT;
-}
-
-/**
- * Check whether an argument list is strictly applicable (NO boxing/unboxing, JLS §15.12.2.2 Phase 1).
- */
-export function isParamsApplicableStrict(
-  paramTypes: readonly JavaType[],
-  argTypes: readonly JavaType[],
-  rel: TypeRelations,
-): boolean {
-  return (
-    paramTypes.length === argTypes.length && paramTypes.every((p, i) => isAssignableStrict(p, argTypes[i]!, rel))
-  );
-}
-
-/**
- * Check whether an argument list is applicable to a parameter list via
- * identity, primitive widening, boxing/unboxing, null conversion, or reference subtyping (JLS §15.12.2.3).
- */
-export function isParamsApplicable(
-  paramTypes: readonly JavaType[],
-  argTypes: readonly JavaType[],
-  rel: TypeRelations,
-): boolean {
-  return paramTypes.length === argTypes.length && paramTypes.every((p, i) => isAssignable(p, argTypes[i]!, rel));
 }
 
 /**

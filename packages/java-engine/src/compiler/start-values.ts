@@ -16,10 +16,13 @@ import {
   type ResolvedSymbol,
   type SemanticModel,
 } from "../semantics/index.js";
-import { SyntaxKind, SyntaxNode, TokenKind } from "../syntax/index.js";
+import { parseIntLiteral, SyntaxKind, SyntaxNode, TokenKind, withoutParentheses } from "../syntax/index.js";
 
 /** Library classes whose constructor without arguments only creates an empty object. */
 const LIBRARY_URIS = ["stdlib:///q2/", "stdlib:///nrw/"];
+
+/** Largest array that is created before the program starts even if nobody uses it. */
+const MAX_INDEPENDENT_CELLS = 1_000_000;
 
 export class StartValueRules {
   private readonly model: SemanticModel;
@@ -100,7 +103,7 @@ export class StartValueRules {
       case SyntaxKind.IdentifierExpr:
       case SyntaxKind.MemberAccessExpr: {
         const symbol = this.symbolOf(uri, node.id);
-        if (symbol?.kind === "static_const") return true;
+        if (symbol?.kind === "static_const") return symbol.type.kind === "primitive";
         if (symbol?.kind !== "field") return false;
         const isByName =
           node.kind === SyntaxKind.IdentifierExpr ||
@@ -149,16 +152,19 @@ export class StartValueRules {
         return true;
       case SyntaxKind.ArrayInitializer:
         return node.children().every((c) => this.isIndependent(uri, c));
-      case SyntaxKind.ArrayCreationExpr:
-        return node
-          .children()
-          .every(
-            (c) =>
-              c.kind === SyntaxKind.PrimitiveType ||
-              c.kind === SyntaxKind.TypeReference ||
-              c.kind === SyntaxKind.LiteralExpr ||
-              (c.kind === SyntaxKind.ArrayInitializer && this.isIndependent(uri, c)),
-          );
+      case SyntaxKind.ArrayCreationExpr: {
+        const [, ...parts] = node.children();
+        let cells = 1;
+        for (const part of parts) {
+          if (part.kind === SyntaxKind.ArrayInitializer) return this.isIndependent(uri, part);
+          const token = part.kind === SyntaxKind.LiteralExpr ? part.tokens()[0] : undefined;
+          const size = token?.kind === TokenKind.IntLiteral ? parseIntLiteral(token.text) : -1;
+          // A negative or huge array can fail, and then it must do so at the right moment.
+          if (size < 0) return false;
+          cells *= Math.max(size, 1);
+        }
+        return cells <= MAX_INDEPENDENT_CELLS;
+      }
       case SyntaxKind.NewExpr: {
         const symbol = this.symbolOf(uri, node.id);
         if (symbol?.kind !== "constructor" || symbol.symbol.params.length > 0) return false;
@@ -178,9 +184,11 @@ export class StartValueRules {
     const isStore = (stmt: SyntaxNode): boolean => {
       const expr = stmt.kind === SyntaxKind.ExprStmt ? stmt.children()[0] : undefined;
       if (expr?.kind !== SyntaxKind.AssignmentExpr || expr.tokens()[0]?.kind !== TokenKind.Assign) return false;
-      const [target, value] = expr.children() as [SyntaxNode, SyntaxNode];
+      const [target, value] = expr.children().map(withoutParentheses) as [SyntaxNode, SyntaxNode];
       const field = this.symbolOf(cls.uri, target.id);
+      const isOwn = target.kind === SyntaxKind.IdentifierExpr || target.children()[0]!.kind === SyntaxKind.ThisExpr;
       return (
+        isOwn &&
         field?.kind === "field" &&
         !field.symbol.isStatic &&
         (this.symbolOf(cls.uri, value.id)?.kind === "local" || this.isIndependent(cls.uri, value))

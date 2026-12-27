@@ -4,6 +4,8 @@
  * Clean-room MIT implementation. Zero external dependencies.
  */
 
+import { typeToString, WRAPPER_TYPES } from "../semantics/index.js";
+
 /**
  * Added to `Assertions` for programs with `assertThrows`. The analyzer turns the call into these
  * two methods, because `X.class` is no value here. As in JUnit, `null` instead of the code counts
@@ -75,12 +77,11 @@ function wrapperVariants(simple: string, wrapper: string): string {
     .join("");
 }
 
-const WRAPPER_VARIANTS = [
-  wrapperVariants("int", "Integer"),
-  wrapperVariants("long", "Long"),
-  wrapperVariants("double", "Double"),
-  wrapperVariants("char", "Character"),
-].join("");
+/** JUnit compares `boolean` values only as objects. With their full names the types are never classes of the program. */
+const WRAPPER_VARIANTS = Object.entries(WRAPPER_TYPES)
+  .filter(([simple]) => simple !== "boolean")
+  .map(([simple, wrapper]) => wrapperVariants(simple, wrapper.name))
+  .join("");
 
 export const JUNIT_ASSERTIONS_SOURCE = `public class Assertions {
   private static String fmt(String msg, String detail) {
@@ -91,10 +92,8 @@ export const JUNIT_ASSERTIONS_SOURCE = `public class Assertions {
   }
 
   private static String simpleClass(Object value) {
-    return value instanceof Integer ? "Integer" : value instanceof Long ? "Long"
-      : value instanceof Double ? "Double" : value instanceof Character ? "Character"
-      : value instanceof Boolean ? "Boolean" : value instanceof Byte ? "Byte" : value instanceof Short ? "Short"
-      : value instanceof String ? "String" : "";
+    return ${Object.values(WRAPPER_TYPES).map((type) => `value instanceof ${type.name} ? "${typeToString(type)}" : `).join("")}
+      value instanceof String ? "String" : "";
   }
 
   public static void fail() {

@@ -14,7 +14,7 @@ import {
 import type { CompiledJavaArtifact, LocalSlotDebugInfo } from "../compiler/compiler.js";
 import { functionLineOf } from "../compiler/function-classes.js";
 import { readWrapped, type WrappedValue } from "../compiler/host-wrappers.js";
-import { WRAPPER_TYPES } from "../semantics/index.js";
+import { typeToString, WRAPPER_TYPES } from "../semantics/index.js";
 import {
   HeapRecordKind,
   NULL_OBJ_ID,
@@ -226,7 +226,7 @@ function decodeInt(num: number, declaredType: string | undefined): HeapPrimitive
   if (declaredType === "boolean") {
     return { kind: "prim", type: "boolean", value: num !== 0 };
   }
-  return { kind: "prim", type: "int", value: num | 0 };
+  return { kind: "prim", type: declaredType === "byte" || declaredType === "short" ? declaredType : "int", value: num | 0 };
 }
 
 const CHAR_ESCAPES: Readonly<Record<string, string>> = {
@@ -315,7 +315,7 @@ function decodeVmValue(
       const wrapped = rec?.kind === HeapRecordKind.OBJECT ? readWrapped(rec) : null;
       if (wrapped === null) return { kind: "ref", objId };
       const text = formatPrimitiveValue(primitiveOf(wrapped));
-      return { kind: "ref", objId, wrapped: { className: WRAPPER_TYPES[wrapped.type].name, text } };
+      return { kind: "ref", objId, wrapped: { className: typeToString(WRAPPER_TYPES[wrapped.type]), text } };
     }
     default:
       return { kind: "null" };

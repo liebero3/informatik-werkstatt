@@ -10,6 +10,7 @@ import {
   type OracleSourceFile,
 } from "../../../../tools/java-oracle/oracle-client.js";
 import { HeapRecordKind } from "../vm/index.js";
+import { typeToString, WRAPPER_TYPES, type PrimitiveName } from "../semantics/index.js";
 import { compileAndRunJavaWithStdlib } from "../stdlib/index.js";
 import { compileAndRunJava } from "./run.js";
 
@@ -3080,7 +3081,173 @@ const LANGUAGE_CASES: readonly (Pick<DifferentialCase, "name" | "expectException
       public class Main { public static void main(String[] args) { System.out.println("ok"); } }
     `,
   },
+  {
+    name: "escapes next to quotation marks in text blocks",
+    source: String.raw`
+      public class Main {
+        static void show(String s) { System.out.println("[" + s + "]" + s.length()); }
+        public static void main(String[] args) {
+          show("""
+              ""\n"
+              """);
+          show("""
+              ""\""
+              """);
+          show("""
+              "\"""
+              """);
+          show("""
+              ""\t"" \"""a""\"""");
+          show("""
+              \""" ""\
+              "x"" \\""");
+        }
+      }
+    `,
+  },
+  {
+    name: "a switch with char and int as a value and as an argument",
+    source: `
+      public class Main {
+        static final int LETTER = 60 + 5;
+        static void show(char c) { System.out.println("char " + c); }
+        static void show(int i) { System.out.println("int " + i); }
+        public static void main(String[] args) {
+          for (int x = 1; x <= 2; x++) {
+            var octal = switch (x) { case 1 -> 'a'; default -> 0177777; };
+            System.out.println(octal == 'a' ? "" + octal : "" + (int) octal);
+            var tooLarge = switch (x) { case 1 -> 'a'; default -> 0200000; };
+            System.out.println(tooLarge);
+            var hex = switch (x) { case 1 -> 'a'; default -> 0x4_1; };
+            System.out.println(hex);
+            var negative = switch (x) { case 1 -> 'a'; default -> -1; };
+            System.out.println(negative);
+            var constant = switch (x) { case 1 -> 'a'; default -> LETTER; };
+            System.out.println(constant);
+            System.out.println(switch (x) { case 1 -> 'a'; default -> 65; });
+            System.out.println(switch (x) { case 1 -> 'a'; default -> 0; });
+            System.out.println((switch (x) { case 1: yield 'a'; default: yield 65; }));
+            System.out.println("" + switch (x) { case 1 -> 'a'; default -> 65; });
+            show(switch (x) { case 1 -> 'a'; default -> 65; });
+            show(switch (x) { case 1 -> 'a'; default -> 'b'; });
+            char c = switch (x) { case 1 -> 'a'; default -> 65; };
+            show(c);
+          }
+        }
+      }
+    `,
+  },
+  {
+    name: "a conditional expression with char, int, Integer, null and text",
+    source: `
+      public class Main {
+        static void show(Object o) { System.out.println(o instanceof Integer ? "Integer " + o : "Object " + o); }
+        public static void main(String[] args) {
+          final int letter = 'A';
+          int number = 65;
+          Integer object = 7;
+          for (int i = 0; i < 2; i++) {
+            boolean b = i == 0;
+            System.out.println(b ? 'z' : 65);
+            System.out.println(b ? 0x41 : 'z');
+            System.out.println(b ? 'z' : letter + 1);
+            System.out.println(b ? 'z' : number);
+            System.out.println(b ? 'z' : -1);
+            System.out.println(b ? 'z' : 65536);
+            System.out.println(b ? 'z' : object);
+            System.out.println(b ? 5 : null);
+            System.out.println(b ? "text" : 5);
+            show(b ? 5 : null);
+            show(b ? 5 : "text");
+          }
+        }
+      }
+    `,
+  },
+  {
+    name: "assignments to variables in parentheses",
+    source: `
+      public class Main {
+        static int calls = 0;
+        int field = 1;
+        static int next() { return calls++; }
+        public static void main(String[] args) {
+          int x = 1;
+          (x) = 2;
+          (x)++;
+          --((x));
+          int[] a = {10, 20};
+          (a[0]) += 5;
+          (a[next()])++;
+          (calls) *= 3;
+          Main m = new Main();
+          (m.field) = 4;
+          ((m).field)--;
+          String s = "a";
+          (s) += "b";
+          char c = 'a';
+          (c)++;
+          Integer w = 5;
+          (w) = 6;
+          int sum = (x) = 7;
+          System.out.println(x + " " + a[0] + " " + calls + " " + m.field + s + c + w + sum + (x)++ + ++(x));
+        }
+      }
+    `,
+  },
+  {
+    name: "classes nobody uses with a negative or huge array",
+    source: `
+      class Negative { static int[] a = new int[0x80000000]; }
+      class Octal { static int[] a = new int[037777777777]; }
+      class Binary { static int[][] a = new int[2][0b11111111111111111111111111111111]; }
+      class Huge { static long[] a = new long[2000000000]; }
+      class Product { static int[][] a = new int[100000][100000]; }
+      class Nested { static int[][] a = {new int[0xFFFFFFFF]}; }
+      public class Main { public static void main(String[] args) { System.out.println("ok"); } }
+    `,
+  },
+  {
+    name: "enums whose constructor changes another object",
+    source: `
+      enum Dead {
+        A;
+        int x;
+        static Dead boom() { System.out.println("boom"); return null; }
+        Dead() { boom().x = 1; }
+      }
+      class Item { int v; }
+      enum Shared {
+        A, B;
+        int own;
+        Shared() { (this.own) = 3; }
+      }
+      public class Main {
+        public static void main(String[] args) { System.out.println("ok " + Shared.B.own); }
+      }
+    `,
+  },
+  {
+    name: "loops with several labels",
+    source: `
+      public class Main {
+        static int f(int x) { a: b: do { if (x++ < 3) continue b; if (x == 9) break a; return x; } while (true); return -1; }
+        static int g(int x) { a: b: while (true) { if (x++ < 3) continue b; return x; } }
+        static int h(int x) { a: b: do { if (x > 0) { return 1; } return 2; } while (x > 10); }
+        public static void main(String[] args) { System.out.println(f(0) + " " + g(0) + " " + h(0)); }
+      }
+    `,
+  },
+  {
+    name: "Interface.super.toString() without an own declaration",
+    source: `
+      interface I { default int f() { return 1; } }
+      class A implements I { public String toString() { return I.super.toString().startsWith("A@") + "" + I.super.f(); } }
+      public class Main { public static void main(String[] args) { System.out.println(new A()); } }
+    `,
+  },
 ];
+
 
 /** Java refuses to compile each of these programs, and so does the workshop. */
 const LANGUAGE_COMPILE_ERROR_CASES: readonly (readonly [name: string, declarations: string, statements: string])[] = [
@@ -3168,6 +3335,33 @@ const LANGUAGE_COMPILE_ERROR_CASES: readonly (readonly [name: string, declaratio
   ["a class behind implements", "class A { } class B implements A { }", ""],
   ["a type argument outside of its bound", "interface I { } class C<T extends I> { } class X { }", "C<X> c = null;"],
   ["a class name as a value", "", "System.out.println(Character);"],
+  ["an assignment to the length of an array", "", "int[] a = {1}; a.length = 5;"],
+  ["a larger length of an array", "", "int[] a = {1}; a.length++;"],
+  ["an assignment to a constant of Java", "", "Math.PI = 3.0;"],
+  ["an assignment to a call", "class A { static int f() { return 1; } }", "A.f() = 2;"],
+  ["an assignment to a number", "", "5 = 2;"],
+  ["an assignment to a sum", "", "int x = 1; x + 1 = 2;"],
+  ["an assignment behind a condition without parentheses", "", "int x = 1; int y = 2; int z = x > 0 ? x : y = 3;"],
+  ["an assignment to an assignment", "", "int x = 1; (x = 2) = 3;"],
+  ["++ behind ++", "", "int x = 1; x++++;"],
+  ["++ in front of a call", "class A { static int f() { return 1; } }", "++A.f();"],
+  ["an assignment to a constant in parentheses", "", "final int x = 1; (x) = 2;"],
+  ["an assignment to this", "class A { void f() { this = null; } }", ""],
+  ["a value as a statement", "", "int x = 1; x;"],
+  ["a value in parentheses as a statement", "", "int x = 1; (x++);"],
+  ["a value in the head of a loop", "", "for (int i = 0; i < 3; i + 1) { }"],
+  ["a value as a case of a switch without result", "", "switch (args.length) { case 0 -> 5; default -> { } }"],
+  ["a variable behind case", "", "int x = 1; switch (args.length) { case x: }"],
+  ["a call behind case", "", 'switch ("a") { case "a".trim(): }'],
+  ["super as a value", "class A { Object f() { return super; } }", ""],
+  ["instanceof with a class that cannot fit", "class A { }", 'System.out.println(new A() instanceof String);'],
+  ["an int from a switch as a char argument", "class A { static void f(char c) { } }", "A.f(switch (args.length) { case 0 -> 'a'; default -> 65; });"],
+  ["continue with the outer one of two labels", "class A { static int f(int x) { a: b: do { if (x > 0) continue a; return 1; } while (x > 10); } }", ""],
+  ["break with the outer one of two labels", "class A { static int f(int x) { a: b: while (true) { if (x > 0) break a; } } }", ""],
+  ["break in a switch with the outer one of two labels", "class A { static int f(int x) { a: b: switch (x) { case 1: break a; default: return 1; } } }", ""],
+  ["Interface.super.toString() declared without a body", "interface I { String toString(); } class A implements I { public String toString() { return I.super.toString(); } }", ""],
+  ["Interface.super.equals() declared in a super interface", "interface I { boolean equals(Object o); } interface J extends I { } class A implements J { boolean f() { return J.super.equals(null); } }", ""],
+  ["return in the short constructor of a record", "record P(int x) { P { if (x < 0) return; } }", ""],
 ];
 
 /** Exceptions; for the texts of the messages see also `exceptions.test.ts`. */
@@ -3878,7 +4072,211 @@ const FUNCTION_COMPILE_ERRORS: readonly string[] = [
   "Ranked<?> r = null; r.best.compareTo(\"a\");",
   "ArrayList<Holder<Integer>> l = new ArrayList<>(); Iterable<? extends Holder<? extends Number>> m = l; m.forEach(h -> { h.value = 1.5; });",
   "Pair<Number, ?> p = n -> 1;",
+  // Orders that are built from other orders: Java does not look at what follows.
+  "new ArrayList<String>().sort(Comparator.naturalOrder().reversed());",
+  "new ArrayList<String>().sort(Comparator.nullsFirst(Comparator.comparing(s -> s.length())).reversed());",
+  "new ArrayList<String>().sort(Comparator.nullsLast(Comparator.comparing(Integer::intValue)));",
+  "ArrayList<P> l = new ArrayList<>(); l.sort(Comparator.nullsFirst(Comparator.comparing(P::x)).thenComparing(String::length));",
+  "var c = Comparator.nullsFirst(Comparator.comparing(P::x)); Comparator<String> d = c;",
+  "BinaryOperator.minBy(Comparator.comparing(String::length)).apply(1, 2);",
+  "BinaryOperator.maxBy(Comparator.comparing(s -> s.length())).apply(\"a\", \"b\");",
+  "Comparator<Object> c = Comparator.comparing(String::length);",
+  "Comparator<P> c = Comparator.comparing(p -> p);",
+  // What a lambda returns decides between the methods, also if it is a call with a limit.
+  "natural(() -> Comparator.naturalOrder());",
+  // Type arguments behind `::` do not help Java to choose, although only one method would fit.
+  "order(Comparator::<String>naturalOrder);",
+  "var c = Comparator.comparing(Holder::<String>first);",
 ];
+
+/** A larger and a smaller value of each simple type. */
+const VALUES_BY_TYPE: Readonly<Record<PrimitiveName, readonly [high: string, low: string]>> = {
+  byte: ["(byte) 100", "(byte) -7"],
+  short: ["(short) 30000", "(short) -7"],
+  int: ["1000", "-7"],
+  long: ["5000000000L", "-7L"],
+  double: ["2.5", "-7.0"],
+  char: ["'x'", "'7'"],
+  boolean: ["true", "false"],
+};
+
+/** Goes through everything that depends on the type, so that no table misses one. */
+function everyUseOf(type: PrimitiveName): string {
+  const [high, low] = VALUES_BY_TYPE[type];
+  const wrapper = typeToString(WRAPPER_TYPES[type]);
+  const isNumber = type !== "boolean";
+  return `import java.util.ArrayList;
+import java.util.HashMap;
+public class Main {
+  static ${type} vorgabe; ${wrapper} leer; final ${type}[] feld = new ${type}[2];
+  record R(${type} x, ${wrapper} y) { }
+  static class Box<T> { T v; Box(T v) { this.v = v; } T get() { return v; } }
+  static <T> T id(T x) { return x; }
+  static <T extends ${wrapper}> T eng(T x) { return x; }
+  static <T extends Comparable<T>> T max(T x, T y) { return x.compareTo(y) >= 0 ? x : y; }
+  static String art(${type} x) { return "einfach"; }
+  static String art(Object x) { return "Objekt"; }
+  static int zahl(${type}... xs) { int n = 0; for (${type} x : xs) n += x == ${high} ? 1 : 10; return n; }
+  static ${type} raus(${wrapper} x) { return x; }
+  public static void main(String[] args) {
+    ${type} a = ${high}, b = ${low}; ${wrapper} A = a, B = ${low}, N = null;
+    System.out.println("${type} " + vorgabe + new Main().leer + new Main().feld[1] + a + A + b + B + N);
+    System.out.println(A.equals(a) + " " + A.equals("x") + (A == a) + (a == A) + (B == b) + A.hashCode() + " " + A.compareTo(B) + " " + ${wrapper}.compare(a, b) + ${wrapper}.valueOf(a) + ${wrapper}.toString(b));
+    ${type}[] f = { a, B }; ${wrapper}[] F = { a, B }; ${type}[][] ff = { f, { b } }; F[1] = f[0]; f[1] = F[0];
+    System.out.println(f[1] + " " + F[1] + ff[1][0] + ff[0].length + (f == ff[0]));
+    ArrayList<${wrapper}> l = new ArrayList<>(); l.add(a); l.add(B); l.set(1, a); l.add(b);
+    for (${type} x : l) System.out.print(x + ";"); for (${wrapper} x : f) System.out.print(x + ";"); for (Object x : l) System.out.print(x);
+    System.out.println(l + " " + l.contains(a) + l.indexOf(b) + l.get(0).equals(l.get(1)));
+    HashMap<${wrapper}, ${wrapper}> m = new HashMap<>(); m.put(a, b); m.put(A, A); System.out.println(m + " " + m.get(a) + m.containsKey(B));
+    R r = new R(a, b); System.out.println(r + " " + r.equals(new R(A, B)) + r.equals(new R(b, a)) + r.hashCode() + r.x() + r.y());
+    System.out.println(new Box<>(a).get() + " " + new Box<${wrapper}>(B).v + id(a) + eng(B) + max(a, b) + art(a) + art(A) + art((Object) a) + zahl() + zahl(a) + zahl(a, B, b));
+    boolean q = l.size() == 3; ${type} t = q ? A : b; ${wrapper} T = q ? b : A; Object o = q ? a : "s"; Object o2 = q ? A : b;
+    System.out.println(t + " " + T + o + o2 + (o instanceof ${wrapper}) + (o2 instanceof ${wrapper}) + (${type}) o + ((${wrapper}) o2) + raus(A));
+${isNumber ? `    ${type} z = a; z++; z += 3; z -= 1; z *= 2; z /= 3; --z; ${wrapper} Z = b; Z++; Z = (${type}) (Z + 1); System.out.println(z + " " + Z + (a + B) + (-A) + (A > b) + (a % 3) + (int) a + (long) a + (double) a + (char) a + (byte) a + (short) a);`
+: `    ${type} z = a; z &= b; z |= a; z ^= a; System.out.println(z + " " + (A && !B) + (A & b) + (A ^ B));`}
+${isNumber && type !== "char" ? `    System.out.println(A.intValue() + " " + A.longValue() + A.doubleValue() + A.byteValue() + A.shortValue() + ${wrapper}.parse${type === "int" ? "Int" : wrapper}("12") + ${wrapper}.valueOf("-5"));` : ""}
+${type === "boolean" ? "" : `    System.out.println(${wrapper}.MIN_VALUE + " " + ${wrapper}.MAX_VALUE);`}
+${["byte", "short", "int", "char"].includes(type) ? `    switch (a) { case ${low}: System.out.println("b"); break; case ${high}: System.out.println("a"); } System.out.println(switch (B) { case ${low} -> 1; default -> 2; }); final ${type} K = ${high}; switch (A) { case K: System.out.println("K"); }` : ""}
+    try { a = N; } catch (NullPointerException e) { System.out.println(e.getMessage()); }
+    try { a = raus(null); } catch (NullPointerException e) { System.out.println(e.getMessage()); }
+    try { a = l.get(0) == null ? a : m.get(${low}); } catch (NullPointerException e) { System.out.println(e.getMessage()); }
+    Object[] alle = { a, A, f, F, ff, new ${wrapper}[1][1] };
+    for (Object x : alle) try { String s = (String) x; } catch (ClassCastException e) { System.out.println(e.getMessage()); }
+    Object s = "s";
+    try { System.out.println((${type}) s); } catch (ClassCastException e) { System.out.println(e.getMessage()); }
+    try { System.out.println((${wrapper}) s); } catch (ClassCastException e) { System.out.println(e.getMessage()); }
+    try { System.out.println((${type}[]) s); } catch (ClassCastException e) { System.out.println(e.getMessage()); }
+    try { System.out.println((${wrapper}[]) s); } catch (ClassCastException e) { System.out.println(e.getMessage()); }
+    try { System.out.println((${type}[][]) s); } catch (ClassCastException e) { System.out.println(e.getMessage()); }
+    try { System.out.println((${type}[]) (Object) F); } catch (ClassCastException e) { System.out.println(e.getMessage()); }
+    try { f[2] = a; } catch (ArrayIndexOutOfBoundsException e) { System.out.println(e.getMessage()); }
+    try { f = null; ${isNumber ? "f[0]++" : "f[0] = true"}; } catch (NullPointerException e) { System.out.println(e.getMessage()); }
+  }
+}`;
+}
+
+const TYPE_CASES: readonly DifferentialCase[] = (Object.keys(VALUES_BY_TYPE) as PrimitiveName[]).map((type) => ({
+  name: `every use of ${type}`,
+  files: [{ name: "Main.java", source: everyUseOf(type) }],
+  withLibrary: true,
+}));
+
+const CONSTANTS_ACROSS_FILES: DifferentialCase = {
+  name: "constants in other files",
+  files: [
+    {
+      name: "Main.java",
+      source: `public class Main {
+  static final int A = 9;
+  public static void main(String[] args) {
+    byte b = Other.B; short s = Other.C; char c = Other.B; Byte d = Other.D;
+    switch (b) { case Other.B: System.out.println("B"); break; case Other.A: System.out.println("A"); }
+    System.out.println(b + s + d + (int) c);
+  }
+}`,
+    },
+    {
+      name: "Other.java",
+      source: `public class Other {
+  public static final int A = 5;
+  public static final int B = A + 1;
+  static final int C = Third.Z * B;
+  static final byte D = Main.A;
+}`,
+    },
+    { name: "Third.java", source: `class Third { static final int Z = (int) 3L; }` },
+  ],
+};
+
+/** Java folds a constant wherever it is declared, so also before its class is checked. */
+const CONSTANTS_OF_LATER_CLASSES: DifferentialCase = {
+  name: "constants of later classes",
+  files: [
+    {
+      name: "Main.java",
+      source: `class A {
+  static String s = "" + (true ? 'a' : B.Y) + switch (1) { case 1 -> 'a'; default -> B.Y; };
+  static int x = switch (65) { case B.Y -> 1; default -> 2; };
+  static byte b = B.Y;
+  static { boolean q = true; s += (q ? 'a' : B.X) + "" + (q ? B.Z : 'c'); }
+}
+public class Main {
+  int x = switch (1) { case ONE -> 1; default -> 2; };
+  static final int ONE = 1;
+  public static void main(String[] args) {
+    final int cycle = Left.L;
+    System.out.println(A.s + A.x + A.b + new Main().x + cycle);
+  }
+}
+class B { static final int Y = 65, X = C.V - 1; static final char Z = 'z'; }
+class C { static final short V = 66; }
+class Left { static final int L = Right.R; }
+class Right { static final int R = Left.L; }`,
+    },
+  ],
+};
+
+/** Names of library classes a program may use for its own ones. An own `List` is missing: it also replaces the one the exam classes use. */
+const LIBRARY_NAMES = [
+  "Number", "Byte", "Short", "Long", "Character", "Boolean", "CharSequence", "StringBuilder", "StringBuffer", "IO", "PrintStream",
+  "Comparable", "Iterable", "Iterator", "Collection", "Set", "Map", "Entry", "ArrayList", "HashMap", "Scanner", "Random", "Locale",
+  "Queue", "Stack", "Throwable", "Exception", "RuntimeException", "Error", "ArithmeticException", "Record", "Enum",
+];
+const VALUE_CLASSES = ["Number", "Byte", "Short", "Integer", "Long", "Double", "Character", "Boolean", "Comparable", "String"];
+
+/** An own class of this name is never the one of the library: neither for values in objects nor for types. */
+function programWithOwn(name: string): string {
+  const others = VALUE_CLASSES.filter((other) => other !== name);
+  return `public class Main {
+  static String f(Object x) { return "Object "; }
+  static String f(${name} x) { return "eigen" + x.wert + " "; }
+  static String g(${name} x) { return "eigen "; }
+  static String g(double x) { return "double "; }
+  static String g(Object... x) { return "mehrere "; }
+  static <T extends ${name}> int wert(T x) { ${name} same = x; return same.wert; }
+  static <T> T id(T x) { return x; }
+  static <T> T[] make(T... xs) { return xs; }
+  static <T> T any(Object x) { return (T) x; }
+  public static void main(String[] args) {
+    ${name} own = new ${name}(9);
+    Object[] all = { (byte) 1, (short) 2, 3, 4L, 'c', true, 2.5, "s", own };
+    for (Object x : all) {
+      System.out.print((x instanceof ${name}) + " " + (x == own ? "eigen" : x));
+      ${others.map((other) => `System.out.print(x instanceof ${other} ? " ${other}" : "");`).join("\n      ")}
+      try { ${name} y = (${name}) x; System.out.print(" cast" + y.wert); } catch (ClassCastException e) { System.out.print(" kein cast"); }
+      try { ${name} y = any(x); System.out.println(" " + y.wert); } catch (ClassCastException e) { System.out.println(" falsche Klasse"); }
+    }
+    System.out.println(f((byte) 1) + f((short) 2) + f(3) + f(4L) + f('c') + f(true) + f(2.5) + f("s") + f(own) + f(all[8]));
+    System.out.println(g((byte) 1) + g((short) 2) + g(3) + g(4L) + g('c') + g(true) + g(2.5) + g("s") + g(own) + g(all[8]) + g());
+    System.out.println(wert(own) + id(own).wert + make(own, null).length + " " + id(4L) + id('c') + id(true) + make(4L, 'c').length);
+    ${name}[] field = { own, new ${name}(2) }; ${name}[][] fields = { field };
+    Object array = make(4L), chars = make('c'), bools = make(true), bytes = make((byte) 1), shorts = make((short) 1), ints = make(1);
+    for (Object x : new Object[] { field, fields, array, chars, bools, bytes, shorts, ints })
+      System.out.print((x instanceof ${name}[]) + " " + (x instanceof ${name}[][]) + " " + (x instanceof Object[]) + "; ");
+    System.out.println(fields[0][1].wert + field.length);
+    ${name === "Number" ? "" : 'Number n = 4L, m = (byte) 1, o = (short) 2, p = 3; System.out.println(n + " " + m + o + p.doubleValue() + n.intValue());'}
+    ${name === "Comparable" ? "" : 'Comparable<?> c = 4L, d = \'c\', e = true, h = (short) 2; System.out.println(c + " " + d + e + h);'}
+    ${name === "Long" ? "" : 'Long l = 4L; long k = l + l; System.out.println(k + " " + l.equals(4L) + Long.valueOf(5));'}
+    ${name === "Character" ? "" : 'Character z = \'c\'; System.out.println(z + " " + Character.isLetter(z) + z.compareTo(\'d\'));'}
+    ${name === "Boolean" ? "" : 'Boolean b = true; System.out.println(b + " " + (b ? 1 : 2) + Boolean.parseBoolean("true"));'}
+    Object mixed = args.length == 0 ? 4L : 'c', chosen = args.length == 0 ? 1 : true;
+    System.out.println(mixed + " " + chosen + (all[3] == all[4]) + all[3].equals(4L) + all[4].equals('c') + all[5].hashCode());
+  }
+}
+class ${name} { int wert = 1; ${name}(int wert) { this.wert = wert; } }`;
+}
+
+const OWN_NAME_CASES: readonly DifferentialCase[] = LIBRARY_NAMES.map((name) => ({
+  name: `own class ${name}`,
+  files: [{ name: "Main.java", source: programWithOwn(name) }],
+  withLibrary: true,
+}));
+
+/** `[own class, a value Java puts into the library class of that name]` */
+const VALUES_IN_OWN_CLASSES = [
+  ["Number", "42"], ["Number", "4L"], ["Number", "2.5"], ["Byte", "(byte) 1"], ["Short", "(short) 1"], ["Long", "4L"],
+  ["Character", "'c'"], ["Boolean", "true"], ["Comparable", "42"], ["Comparable", '"s"'],
+] as const;
 
 const GENERICS_COMPILE_ERROR_CASES: readonly (readonly [name: string, source: string])[] = [
   ["an int in a Long", `public class Main { public static void main(String[] args) { Long x = 5; } }`],
@@ -3914,6 +4312,76 @@ const GENERICS_COMPILE_ERROR_CASES: readonly (readonly [name: string, source: st
   ["a byte in an Integer", `public class Main { public static void main(String[] args) { byte b = 1; Integer i = b; } }`],
   ["a byte[] as an int[]", `public class Main { public static void main(String[] args) { int[] a = new byte[1]; } }`],
   ["a case label too large for a byte", `public class Main { public static void main(String[] args) { byte b = 1; switch (b) { case 200: } } }`],
+  ["constants that name each other", `public class Main { static final int A = Main.B; static final int B = Main.A; public static void main(String[] args) { byte x = A; } }`],
+  ["a constant made of itself", `public class Main { static final int A = Main.A + 1; public static void main(String[] args) { byte x = A; } }`],
+  ["a field of an object is no constant", `public class Main { public static void main(String[] args) { Z z = new Z(); byte b = z.A; } } class Z { static final int A = 5; }`],
+  ["a field of this is no constant", `public class Main { final int A = 5; void f() { byte b = this.A; } public static void main(String[] args) {  } }`],
+  ["a wrapper is no constant", `public class Main { static final Integer A = 5; public static void main(String[] args) { byte b = A; } }`],
+  ["a long constant in a byte", `public class Main { public static void main(String[] args) { final long L = 5; byte b = L; } }`],
+  ["a constant conditional that does not fit", `public class Main { public static void main(String[] args) { byte b = false ? 1 : 300; } }`],
+  ["a conditional that is no constant", `public class Main { public static void main(String[] args) { boolean q = true; byte b = q ? 1 : 2; } }`],
+  ["a number as a String", `public class Main { static <T extends Number> T number() { return null; } public static void main(String[] args) { String s = number(); } }`],
+  ["a number cast to a String", `public class Main { static <T extends Number> T number() { return null; } public static void main(String[] args) { String s = (String) number(); } }`],
+  ["a number as an unrelated class", `public class Main { static <T extends Number> T number() { return null; } public static void main(String[] args) { Z z = number(); } } class Z { }`],
+  ["a Comparable of other objects", `public class Main { static <T extends Integer> T whole() { return null; } public static void main(String[] args) { Comparable<String> x = whole(); } }`],
+  ["an array of numbers as texts", `public class Main { static <T extends Number> T[] numbers() { return null; } public static void main(String[] args) { String[] a = numbers(); } }`],
+  ["too many type arguments of a call", `public class Main { static <T> void one(T x) { } public static void main(String[] args) { Main.<String, Integer>one("hi"); } }`],
+  ["too few type arguments of a call", `public class Main { static <A, B> void two(A a, B b) { } public static void main(String[] args) { Main.<Integer>two(1, 2); } }`],
+  ["type arguments no overload has", `public class Main { static <T> void f(T x) { } static <A, B> void f(A x, B y) { } public static void main(String[] args) { Main.<String, Integer>f("hi"); } }`],
+  ["int as a type argument of a call", `public class Main { static <T> void one(T x) { } public static void main(String[] args) { Main.<int>one(5); } }`],
+  ["int as a type argument of a call without any", `public class Main { static void plain(int x) { } public static void main(String[] args) { Main.<int>plain(5); } }`],
+  ["a type parameter bounded by itself", `public class Main { static <T extends U, U extends T> void f(T x) { } public static void main(String[] args) {  } }`],
+  ["an open list next to another in a loop", `import java.util.ArrayList; public class Main { static <T> T any() { return null; } static <T> ArrayList<T> listOf(T... x) { return null; } static <T> T[] make(T... x) { return x; } static <T> T first(T a, T b) { return a; } public static void main(String[] args) { boolean q = true; ArrayList<Integer> a = null; ArrayList<Double> b = null; ArrayList<String> c = null; for (String x : (q ? listOf() : c)) { } } }`],
+  ["an open call as the receiver", `import java.util.ArrayList; public class Main { static <T> T any() { return null; } static <T> ArrayList<T> listOf(T... x) { return null; } static <T> T[] make(T... x) { return x; } static <T> T first(T a, T b) { return a; } public static void main(String[] args) { boolean q = true; ArrayList<Integer> a = null; ArrayList<Double> b = null; ArrayList<String> c = null; int n = (q ? any() : "a").length(); } }`],
+  ["a number for either of two lists", `import java.util.ArrayList; public class Main { static <T> T any() { return null; } static <T> ArrayList<T> listOf(T... x) { return null; } static <T> T[] make(T... x) { return x; } static <T> T first(T a, T b) { return a; } public static void main(String[] args) { boolean q = true; ArrayList<Integer> a = null; ArrayList<Double> b = null; ArrayList<String> c = null; var x = q ? a : b; x.add(1); } }`],
+  ["lists of numbers as a list of Number", `import java.util.ArrayList; public class Main { static <T> T any() { return null; } static <T> ArrayList<T> listOf(T... x) { return null; } static <T> T[] make(T... x) { return x; } static <T> T first(T a, T b) { return a; } public static void main(String[] args) { boolean q = true; ArrayList<Integer> a = null; ArrayList<Double> b = null; ArrayList<String> c = null; ArrayList<Number> x = q ? a : b; } }`],
+  ["numbers out of a list of texts", `import java.util.ArrayList; public class Main { static <T> T any() { return null; } static <T> ArrayList<T> listOf(T... x) { return null; } static <T> T[] make(T... x) { return x; } static <T> T first(T a, T b) { return a; } public static void main(String[] args) { boolean q = true; ArrayList<Integer> a = null; ArrayList<Double> b = null; ArrayList<String> c = null; for (Number x : q ? a : c) { } } }`],
+  ["an open array next to texts", `import java.util.ArrayList; public class Main { static <T> T any() { return null; } static <T> ArrayList<T> listOf(T... x) { return null; } static <T> T[] make(T... x) { return x; } static <T> T first(T a, T b) { return a; } public static void main(String[] args) { boolean q = true; ArrayList<Integer> a = null; ArrayList<Double> b = null; ArrayList<String> c = null; String s = first(make(), new String[0])[0]; } }`],
+  ["an int or an Integer printed", `public class Main { static <T> T any() { return null; } static <T extends Comparable<T>> T larger(T a, T b) { return a; } static <T extends Number> T number() { return null; } public static void main(String[] args) { int n = 1; Integer w = 5; System.out.println(switch (n) { case 1 -> 5; default -> w; }); } }`],
+  ["anything or a number as a text", `public class Main { static <T> T any() { return null; } static <T extends Comparable<T>> T larger(T a, T b) { return a; } static <T extends Number> T number() { return null; } public static void main(String[] args) { int n = 1; Integer w = 5; System.out.println(String.valueOf(switch (n) { case 1 -> any(); default -> 5; })); } }`],
+  ["the larger of two unknown numbers", `public class Main { static <T> T any() { return null; } static <T extends Comparable<T>> T larger(T a, T b) { return a; } static <T extends Number> T number() { return null; } public static void main(String[] args) { int n = 1; Integer w = 5; Object x = larger(number(), number()); } }`],
+  ["a case with a variable", `public class Main { static <T> T any() { return null; } static <T extends Comparable<T>> T larger(T a, T b) { return a; } static <T extends Number> T number() { return null; } public static void main(String[] args) { int n = 1; Integer w = 5; switch (n) { case w: } } }`],
+  ["a text as an index", `public class Main { static <T> T any() { return null; } static <T extends String> T text() { return null; } static <T extends Double> T half() { return null; } static <T extends Number> T number() { return null; } static <T extends Comparable<T>> T comparable() { return null; } static <T> T one(T x) { return x; } public static void main(String[] args) { int[] a = { 1 }; int x = a[text()]; } }`],
+  ["a text as an index to write to", `public class Main { static <T> T any() { return null; } static <T extends String> T text() { return null; } static <T extends Double> T half() { return null; } static <T extends Number> T number() { return null; } static <T extends Comparable<T>> T comparable() { return null; } static <T> T one(T x) { return x; } public static void main(String[] args) { int[] a = { 1 }; a[text()] = 1; } }`],
+  ["a comma number as an index", `public class Main { static <T> T any() { return null; } static <T extends String> T text() { return null; } static <T extends Double> T half() { return null; } static <T extends Number> T number() { return null; } static <T extends Comparable<T>> T comparable() { return null; } static <T> T one(T x) { return x; } public static void main(String[] args) { int[] a = { 1 }; int x = a[half()]; } }`],
+  ["a text as a size", `public class Main { static <T> T any() { return null; } static <T extends String> T text() { return null; } static <T extends Double> T half() { return null; } static <T extends Number> T number() { return null; } static <T extends Comparable<T>> T comparable() { return null; } static <T> T one(T x) { return x; } public static void main(String[] args) { int[] a = new int[text()]; } }`],
+  ["a text as the size of an inner array", `public class Main { static <T> T any() { return null; } static <T extends String> T text() { return null; } static <T extends Double> T half() { return null; } static <T extends Number> T number() { return null; } static <T extends Comparable<T>> T comparable() { return null; } static <T> T one(T x) { return x; } public static void main(String[] args) { int[][] a = new int[1][text()]; } }`],
+  ["a text in one case of an index", `public class Main { static <T> T any() { return null; } static <T extends String> T text() { return null; } static <T extends Double> T half() { return null; } static <T extends Number> T number() { return null; } static <T extends Comparable<T>> T comparable() { return null; } static <T> T one(T x) { return x; } public static void main(String[] args) { int n = 1; int[] a = { 1 }; int x = a[switch (n) { case 1 -> 0; default -> text(); }]; } }`],
+  ["a text in an array of int", `public class Main { static <T> T any() { return null; } static <T extends String> T text() { return null; } static <T extends Double> T half() { return null; } static <T extends Number> T number() { return null; } static <T extends Comparable<T>> T comparable() { return null; } static <T> T one(T x) { return x; } public static void main(String[] args) { int[] a = { text() }; } }`],
+  ["a text as a number of Math", `public class Main { static <T> T any() { return null; } static <T extends String> T text() { return null; } static <T extends Double> T half() { return null; } static <T extends Number> T number() { return null; } static <T extends Comparable<T>> T comparable() { return null; } static <T> T one(T x) { return x; } public static void main(String[] args) { double d = Math.sqrt(text()); } }`],
+  ["a text as a char", `public class Main { static <T> T any() { return null; } static <T extends String> T text() { return null; } static <T extends Double> T half() { return null; } static <T extends Number> T number() { return null; } static <T extends Comparable<T>> T comparable() { return null; } static <T> T one(T x) { return x; } public static void main(String[] args) { boolean b = Character.isDigit(text()); } }`],
+  ["anything appended", `public class Main { static <T> T any() { return null; } static <T extends String> T text() { return null; } static <T extends Double> T half() { return null; } static <T extends Number> T number() { return null; } static <T extends Comparable<T>> T comparable() { return null; } static <T> T one(T x) { return x; } public static void main(String[] args) { new StringBuilder().append(any()); } }`],
+  ["null appended", `public class Main { static <T> T any() { return null; } static <T extends String> T text() { return null; } static <T extends Double> T half() { return null; } static <T extends Number> T number() { return null; } static <T extends Comparable<T>> T comparable() { return null; } static <T> T one(T x) { return x; } public static void main(String[] args) { new StringBuilder().append(null); } }`],
+  ["something comparable appended", `public class Main { static <T> T any() { return null; } static <T extends String> T text() { return null; } static <T extends Double> T half() { return null; } static <T extends Number> T number() { return null; } static <T extends Comparable<T>> T comparable() { return null; } static <T> T one(T x) { return x; } public static void main(String[] args) { new StringBuilder().append(comparable()); } }`],
+  ["anything inserted", `public class Main { static <T> T any() { return null; } static <T extends String> T text() { return null; } static <T extends Double> T half() { return null; } static <T extends Number> T number() { return null; } static <T extends Comparable<T>> T comparable() { return null; } static <T> T one(T x) { return x; } public static void main(String[] args) { new StringBuilder().insert(0, any()); } }`],
+  ["anything as a new String", `public class Main { static <T> T any() { return null; } static <T extends String> T text() { return null; } static <T extends Double> T half() { return null; } static <T extends Number> T number() { return null; } static <T extends Comparable<T>> T comparable() { return null; } static <T> T one(T x) { return x; } public static void main(String[] args) { String s = new String(any()); } }`],
+  ["something comparable as a new String", `public class Main { static <T> T any() { return null; } static <T extends String> T text() { return null; } static <T extends Double> T half() { return null; } static <T extends Number> T number() { return null; } static <T extends Comparable<T>> T comparable() { return null; } static <T> T one(T x) { return x; } public static void main(String[] args) { String s = new String(comparable()); } }`],
+  ["anything joined", `public class Main { static <T> T any() { return null; } static <T extends String> T text() { return null; } static <T extends Double> T half() { return null; } static <T extends Number> T number() { return null; } static <T extends Comparable<T>> T comparable() { return null; } static <T> T one(T x) { return x; } public static void main(String[] args) { String s = String.join(",", any()); } }`],
+  ["anything as a format with a text", `public class Main { static <T> T any() { return null; } static <T extends String> T text() { return null; } static <T extends Double> T half() { return null; } static <T extends Number> T number() { return null; } static <T extends Comparable<T>> T comparable() { return null; } static <T> T one(T x) { return x; } public static void main(String[] args) { String s = String.format(any(), "a"); } }`],
+  ["a number as a format", `public class Main { static <T> T any() { return null; } static <T extends String> T text() { return null; } static <T extends Double> T half() { return null; } static <T extends Number> T number() { return null; } static <T extends Comparable<T>> T comparable() { return null; } static <T> T one(T x) { return x; } public static void main(String[] args) { String s = String.format(number()); } }`],
+  ["a text compared with a comma number", `public class Main { static <T> T any() { return null; } static <T extends String> T text() { return null; } static <T extends Double> T half() { return null; } static <T extends Number> T number() { return null; } static <T extends Comparable<T>> T comparable() { return null; } static <T> T one(T x) { return x; } public static void main(String[] args) { boolean b = text() == half(); } }`],
+  ["a number is a String", `public class Main { static <T> T any() { return null; } static <T extends String> T text() { return null; } static <T extends Double> T half() { return null; } static <T extends Number> T number() { return null; } static <T extends Comparable<T>> T comparable() { return null; } static <T> T one(T x) { return x; } public static void main(String[] args) { boolean b = number() instanceof String; } }`],
+  ["a text is an Integer", `public class Main { static <T> T any() { return null; } static <T extends String> T text() { return null; } static <T extends Double> T half() { return null; } static <T extends Number> T number() { return null; } static <T extends Comparable<T>> T comparable() { return null; } static <T> T one(T x) { return x; } public static void main(String[] args) { boolean b = "hi" instanceof Integer; } }`],
+  ["an object is an int", `public class Main { static <T> T any() { return null; } static <T extends String> T text() { return null; } static <T extends Double> T half() { return null; } static <T extends Number> T number() { return null; } static <T extends Comparable<T>> T comparable() { return null; } static <T> T one(T x) { return x; } public static void main(String[] args) { Object o = 1; boolean b = o instanceof int; } }`],
+  ["? as the type of a call", `public class Main { static <T> T any() { return null; } static <T extends String> T text() { return null; } static <T extends Double> T half() { return null; } static <T extends Number> T number() { return null; } static <T extends Comparable<T>> T comparable() { return null; } static <T> T one(T x) { return x; } public static void main(String[] args) { Main.<?>one("hi"); } }`],
+  ["? as the type of a call in a value", `public class Main { static <T> T any() { return null; } static <T extends String> T text() { return null; } static <T extends Double> T half() { return null; } static <T extends Number> T number() { return null; } static <T extends Comparable<T>> T comparable() { return null; } static <T> T one(T x) { return x; } public static void main(String[] args) { String s = Main.<?>one("hi"); } }`],
+  ["a bounded ? as the type of a call", `public class Main { static <T> T any() { return null; } static <T extends String> T text() { return null; } static <T extends Double> T half() { return null; } static <T extends Number> T number() { return null; } static <T extends Comparable<T>> T comparable() { return null; } static <T> T one(T x) { return x; } public static void main(String[] args) { String s = Main.<? extends String>one("hi"); } }`],
+  ["a list of one element type as another", `import java.util.ArrayList; public class Main { public static void main(String[] args) { ArrayList<String> a = null; boolean b = a instanceof ArrayList<Integer>; } }`],
+  ["? extends int", `import java.util.ArrayList; public class Main { public static void main(String[] args) { ArrayList<? extends int> a = null; } }`],
+  ["? super byte", `import java.util.ArrayList; public class Main { public static void main(String[] args) { ArrayList<? super byte> a = null; } }`],
+  ["? behind new", `import java.util.ArrayList; public class Main { public static void main(String[] args) { ArrayList<?> a = new ArrayList<?>(); } }`],
+  ["? in a superclass", `class Box<T> { } class Any extends Box<?> { } public class Main { public static void main(String[] args) { } }`],
+  ["? in an interface", `interface Box<T> { } class Any implements Box<? extends String> { } public class Main { public static void main(String[] args) { } }`],
+  ["? in the interface of an interface", `interface Box<T> { } interface Any extends Box<?> { } public class Main { public static void main(String[] args) { } }`],
+  ["a type parameter that extends an array", `class Box<T extends int[]> { } public class Main { public static void main(String[] args) { } }`],
+  ["a type parameter that extends int", `public class Main { static <T extends int> void f() { } public static void main(String[] args) { } }`],
+  ...VALUES_IN_OWN_CLASSES.flatMap(([name, value]) => [
+    [`${value} as an own ${name}`, `public class Main { public static void main(String[] args) { ${name} x = ${value}; } } class ${name} { }`] as const,
+    [`${value} cast to an own ${name}`, `public class Main { public static void main(String[] args) { Object x = (${name}) ${value}; } } class ${name} { }`] as const,
+    [`${value} for an own ${name}`, `public class Main { static void f(${name} x) { } public static void main(String[] args) { f(${value}); } } class ${name} { }`] as const,
+    [`${value} next to an own ${name}`, `public class Main { static <T extends ${name}> T id(T x) { return x; } public static void main(String[] args) { id(${value}); } } class ${name} { }`] as const,
+  ]),
+  ["Map.Entry next to an own Map", `public class Main { public static void main(String[] args) { Map.Entry<String, String> e = null; } } class Map { }`],
 ];
 
 const ALL_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
@@ -3938,8 +4406,9 @@ const ALL_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
           interface FromBoth { Object go(Integer a, String b); }
           class Statics { static int one(int a) { return a; } static void many(int a, String b) { } void many(int... a) { } }
           interface Pair<A, B extends A> { B other(A a); }
+          interface TextOrder { Comparator<String> get(); }
           class Ranked<T extends Comparable<T>> { T best; }
-          class Holder<T> { T value; void copy(Holder<T> other) { value = other.value; } }
+          class Holder<T> { T value; void copy(Holder<T> other) { value = other.value; } static <U> U first(Holder<U> h) { return h.value; } }
           public class Main {
             int field = 1;
             static void take(Object o) { }
@@ -3956,6 +4425,10 @@ const ALL_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
             static void fixed(FromBoth f) { }
             static void open(Function<?, ?> f) { }
             static void open(Consumer<?> c) { }
+            static void natural(Supplier<Comparator<String>> s) { }
+            static void natural(TextOrder s) { }
+            static void order(Supplier<Comparator<Integer>> s) { }
+            static void order(TextOrder s) { }
             static <T> void change(ArrayList<T> l, UnaryOperator<T> f) { }
             static <T> void mix(ArrayList<T> a, ArrayList<T> b) { }
             public static void main(String[] args) { ${statements} }
@@ -3965,6 +4438,10 @@ const ALL_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
     expectCompileError: true,
     withLibrary: true,
   })),
+  ...TYPE_CASES,
+  ...OWN_NAME_CASES,
+  CONSTANTS_ACROSS_FILES,
+  CONSTANTS_OF_LATER_CLASSES,
   ...GENERICS_COMPILE_ERROR_CASES.map(([name, source]) => ({
     name: `generics: ${name} does not compile`,
     files: [{ name: "Main.java", source }],
@@ -4059,6 +4536,7 @@ describe("End-to-End Java-to-Bytecode Execution & OpenJDK 25 Differential Oracle
       if (tc.expectCompileError) {
         expect(engineRes.compiled).toBe(false);
         expect(engineRes.exitStatus).toBe("compile_error");
+        expect(engineRes.diagnostics.filter((d) => d.severity === "error")).not.toEqual([]);
       } else if (tc.expectException) {
         expect(engineRes.compiled, JSON.stringify(engineRes.diagnostics)).toBe(true);
         expect(engineRes.exitStatus).toBe("trap");

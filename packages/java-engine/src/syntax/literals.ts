@@ -98,7 +98,7 @@ export function readTextLiteral(
     body = stripIndent(lines.slice(lines.indexOf("\n") + 1));
   }
   // Only possible with `\u0022` and the like; the lexer has already found the end in the source.
-  const unescaped = body.replace(/\\[^]/g, "");
+  const unescaped = body.replace(/\\[^]/g, " ");
   if (unescaped.includes(isTextBlock ? '"""' : text[0]!) || unescaped.endsWith("\\") || (!isTextBlock && /[\n\r]/.test(body))) {
     report("endsEarly", source);
   }
@@ -135,21 +135,27 @@ export function findNumberProblem(kind: NumberLiteralKind, source: string, isNeg
   return value > largest ? report(isLong ? "largeLong" : "largeInt") : null;
 }
 
-/** Value of an `int` literal, e.g. `1_000` or `0x1F`; a minus sign in front is allowed. */
-export function parseIntLiteral(raw: string): number {
+/** Value of a whole number without its `L`; a minus sign in front is allowed. */
+function parseWholeNumber(raw: string): bigint {
   const clean = raw.replace(/_/g, "");
-  const neg = clean.startsWith("-");
-  const mag = neg ? clean.slice(1) : clean;
-  let val: bigint;
-  if (mag.startsWith("0x") || mag.startsWith("0X")) {
-    val = BigInt(mag);
-  } else if (mag.startsWith("0b") || mag.startsWith("0B")) {
-    val = BigInt(mag);
-  } else if (mag.length > 1 && mag.startsWith("0") && /^[0-7]+$/.test(mag)) {
-    val = BigInt(`0o${mag.slice(1)}`);
-  } else {
-    val = BigInt(mag);
-  }
-  if (neg) val = -val;
-  return Number(BigInt.asIntN(32, val));
+  const isNegative = clean.startsWith("-");
+  const digits = isNegative ? clean.slice(1) : clean;
+  const isOctal = digits.length > 1 && /^0[0-7]+$/.test(digits);
+  const value = BigInt(isOctal ? `0o${digits.slice(1)}` : digits);
+  return isNegative ? -value : value;
+}
+
+/** Value of an `int` literal, e.g. `1_000` or `0x1F`. */
+export function parseIntLiteral(raw: string): number {
+  return Number(BigInt.asIntN(32, parseWholeNumber(raw)));
+}
+
+/** Value of a `long` literal, e.g. `5L`. */
+export function parseLongLiteral(raw: string): bigint {
+  return BigInt.asIntN(64, parseWholeNumber(raw.replace(/[lL]$/, "")));
+}
+
+/** Value of a `double` literal, e.g. `2.5` or `1e3`. */
+export function parseDoubleLiteral(raw: string): number {
+  return Number(raw.replace(/_/g, "").replace(/[dDfF]$/, ""));
 }

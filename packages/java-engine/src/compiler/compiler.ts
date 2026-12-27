@@ -15,11 +15,12 @@ import {
   type CompiledProgram,
   type FieldKindValue,
 } from "../bytecode/isa.js";
-import type { ProgramLineTable } from "../bytecode/line-table.js";
+import type { ProgramLineTable, SourceStepPoint } from "../bytecode/line-table.js";
 import type { Diagnostic, FileUri, LineIndex } from "../contracts/index.js";
 import {
   binaryNumericPromotion,
   catchTypeNodes,
+  diagUnsupportedSyntax,
   displayThrowableName,
   hasBody,
   erasedType,
@@ -43,6 +44,7 @@ import {
   TYPE_STRING,
   TYPE_VOID,
   typesEqual,
+  typeIdentity,
   typeToString,
   boxedType,
   unaryNumericPromotion,
@@ -61,13 +63,16 @@ import {
   type SemanticModel,
 } from "../semantics/index.js";
 import {
+  parseDoubleLiteral,
   parseIntLiteral,
+  parseLongLiteral,
   readTextLiteral,
   SyntaxKind,
   syntaxKindName,
   SyntaxNode,
   SyntaxToken,
   TokenKind,
+  withoutParentheses,
 } from "../syntax/index.js";
 import { ArrayElementCode, CODED_ARRAY_TAG_BASE } from "../vm/index.js";
 import type { ExceptionTable } from "./host-exceptions.js";
@@ -78,7 +83,7 @@ import {
   STRING_CLASS_ID,
   type HostIdValue,
 } from "./host-runtime.js";
-import { WRAPPER_CLASSES } from "./host-wrappers.js";
+import { INT_ARRAY_CODES, WRAPPER_CLASSES } from "./host-wrappers.js";
 import {
   collectFunctionClasses,
   withFunctionClasses,
@@ -134,6 +139,32 @@ export interface CompiledJavaArtifact {
   readonly diagnostics: readonly Diagnostic[];
 }
 
+/** The compiler cannot translate a program although the analyzer found no error in it. */
+export class UntranslatableProgramError extends Error {
+  readonly diagnostic: Diagnostic;
+
+  constructor(diagnostic: Diagnostic, cause: unknown) {
+    super(`Zeile ${diagnostic.lineCol.start.line}: ${diagnostic.headline}`, { cause });
+    this.diagnostic = diagnostic;
+  }
+}
+
+/** The program is larger than the bytecode allows. The texts belong into `diagUnsupportedSyntax`. */
+class LimitError extends Error {
+  readonly feature: string;
+  readonly advice: string;
+
+  constructor(feature: string, advice: string) {
+    super(feature);
+    this.feature = feature;
+    this.advice = advice;
+  }
+}
+
+function tooManyRegisters(): LimitError {
+  return new LimitError("so viele Variablen und Werte in einer Methode", "Teile die Methode in mehrere kürzere auf.");
+}
+
 interface ClassLayoutInfo {
   readonly classId: number;
   readonly classSym: ClassSymbol;
@@ -176,8 +207,6 @@ type JumpScope =
       readonly kind: "loop";
       readonly breakLabel: number;
       readonly continueLabel: number;
-      /** Source line where the next pass starts; `0` if `continueLabel` marks the pass itself. */
-      readonly headLine: number;
     }
   | { readonly kind: "switch"; readonly breakLabel: number }
   | { readonly kind: "label"; readonly name: string; readonly breakLabel: number }
@@ -239,14 +268,6 @@ const PARSERS: Partial<Record<PrimitiveName, HostIdValue>> = {
   long: HostId.LONG_PARSE_LONG,
   double: HostId.DOUBLE_PARSE_DOUBLE,
   boolean: HostId.BOOLEAN_PARSE_BOOLEAN,
-};
-
-/** Element codes of the arrays that the VM stores like an `int[]`. */
-const INT_ARRAY_CODES: Partial<Record<PrimitiveName, number>> = {
-  char: ArrayElementCode.CHAR,
-  boolean: ArrayElementCode.BOOLEAN,
-  byte: ArrayElementCode.BYTE,
-  short: ArrayElementCode.SHORT,
 };
 
 /** Classes whose objects the host creates; the ids of all others follow behind. */
@@ -403,9 +424,7 @@ class RegAllocator {
   allocTemp(): number {
     const r = this.top++;
     this.expressions.delete(r);
-    if (r >= 255) {
-      throw new Error("Compiler error: function exceeded 255 register limit");
-    }
+    if (r >= 255) throw tooManyRegisters();
     this.fb.ensureRegs(this.top);
     return r;
   }
@@ -415,9 +434,7 @@ class RegAllocator {
     const base = this.top;
     this.top += count;
     for (let r = base; r < this.top; r++) this.expressions.delete(r);
-    if (this.top > 255) {
-      throw new Error("Compiler error: function exceeded 255 register limit");
-    }
+    if (this.top > 255) throw tooManyRegisters();
     this.fb.ensureRegs(this.top);
     return base;
   }
@@ -496,33 +513,6 @@ function isStatementKind(kind: SyntaxKind): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// Literal Parsing Helpers
-// ---------------------------------------------------------------------------
-
-function parseLongLiteral(raw: string): bigint {
-  const clean = raw.replace(/_/g, "").replace(/[lL]$/, "");
-  const neg = clean.startsWith("-");
-  const mag = neg ? clean.slice(1) : clean;
-  let val: bigint;
-  if (mag.startsWith("0x") || mag.startsWith("0X")) {
-    val = BigInt(mag);
-  } else if (mag.startsWith("0b") || mag.startsWith("0B")) {
-    val = BigInt(mag);
-  } else if (mag.length > 1 && mag.startsWith("0") && /^[0-7]+$/.test(mag)) {
-    val = BigInt(`0o${mag.slice(1)}`);
-  } else {
-    val = BigInt(mag);
-  }
-  if (neg) val = -val;
-  return BigInt.asIntN(64, val);
-}
-
-function parseDoubleLiteral(raw: string): number {
-  const clean = raw.replace(/_/g, "").replace(/[dDfF]$/, "");
-  return Number(clean);
-}
-
-// ---------------------------------------------------------------------------
 // Compiler Class
 // ---------------------------------------------------------------------------
 
@@ -568,6 +558,9 @@ class JavaBytecodeCompiler {
   private readonly sourceFiles: FileUri[] = [];
   private currentClass: ClassSymbol | null = null;
   private currentReturnType: JavaType = TYPE_VOID;
+  /** Statement or expression being translated, for the message if that fails. */
+  private currentNode: SyntaxNode | null = null;
+  private mainMethod: MethodSymbol | null = null;
   private jumpScopes: readonly JumpScope[] = [];
   /** Line shown for the code behind `::` in stack traces, `0` for none; `null` in all other code. */
   private methodReferenceLine: number | null = null;
@@ -705,6 +698,7 @@ class JavaBytecodeCompiler {
 
     // 3. Find entry `main` method
     const entryMain = this.findMainMethod();
+    this.mainMethod = entryMain;
     this.mainClass = this.model.classes.get(entryMain.className) ?? null;
 
     // 4. Reserve FunctionBuilder IDs: function 0 = $entry, then all constructors & methods
@@ -857,6 +851,26 @@ class JavaBytecodeCompiler {
     return this.model.classes.get(this.model.throwableClassName("Throwable"))!.methods.find((m) => m.name === name)!;
   }
 
+  /** Turns whatever went wrong while compiling into a message at the line it happened on. */
+  explain(error: unknown): unknown {
+    // Without `main` there is nothing to point at.
+    if (this.mainMethod === null) return error;
+    const isInLibrary = this.currentNode === null || this.currentLineIndex === null;
+    if (isInLibrary) this.enterFile(this.mainMethod.uri);
+    if (this.currentLineIndex === null) return error;
+    const span = isInLibrary ? this.mainMethod.span : this.currentNode!.span;
+    const [feature, advice] =
+      error instanceof LimitError
+        ? [error.feature, error.advice]
+        : isInLibrary
+          ? ["so große Programme", "Teile lange Methoden und Klassen mit sehr vielen Attributen auf."]
+          : ["diese Stelle", "Schreibe sie anders oder lass sie weg."];
+    return new UntranslatableProgramError(
+      diagUnsupportedSyntax(this.currentUri, span, this.currentLineIndex, feature, advice),
+      error,
+    );
+  }
+
   private getNextFnIdFromBuilder(id: number): number {
     return id;
   }
@@ -959,10 +973,10 @@ class JavaBytecodeCompiler {
   }
 
   /** Starts a new step on `line`; the instructions emitted next belong to it. */
-  private beginStep(fb: FunctionBuilder, line: number, repeats = false): void {
+  private beginStep(fb: FunctionBuilder, line: number, kind: SourceStepPoint["kind"] = "start"): void {
     if (this.inCaseLabel) return;
     fb.setSourceLine(this.currentFile, line);
-    fb.markStep(this.currentFile, line, repeats);
+    fb.markStep(this.currentFile, line, kind);
   }
 
   /**
@@ -972,17 +986,6 @@ class JavaBytecodeCompiler {
   private beginBranch(fb: FunctionBuilder, condition: SyntaxNode, branch: SyntaxNode): void {
     const line = this.lineAt(branch.span.from);
     if (line !== this.lineAt(condition.span.to - 1)) this.beginStep(fb, line);
-  }
-
-  /** Line on which `stmt` first stops the debugger, or `null` if it contains nothing to execute. */
-  private firstStepLine(stmt: SyntaxNode): number | null {
-    if (stmt.kind === SyntaxKind.EmptyStmt) return null;
-    if (stmt.kind !== SyntaxKind.Block) return this.lineAt(stmt.span.from);
-    for (const child of stmt.children()) {
-      const line = this.firstStepLine(child);
-      if (line !== null) return line;
-    }
-    return null;
   }
 
   /** Return at the end of a `void` body, shown on its closing brace so the last effect stays visible. */
@@ -1400,7 +1403,9 @@ class JavaBytecodeCompiler {
     const single = packed === undefined ? argNodes : argNodes.slice(0, packed.from);
     const argRegs = single.map((node, i) => {
       const reg = regs.allocTemp();
-      this.compileValue(fb, regs, node, reg, params[i]!.type);
+      const { type } = params[i]!;
+      const place = this.model.argumentPlaces.get(makeNodeKey(this.currentUri, node.id)) ?? type;
+      this.emitConvert(fb, regs, reg, reg, this.compileExpression(fb, regs, node, reg, place), type);
       return reg;
     });
     if (packed?.arrayType.kind !== "array") return argRegs;
@@ -2121,6 +2126,13 @@ class JavaBytecodeCompiler {
   }
 
   private compileStatement(fb: FunctionBuilder, regs: RegAllocator, stmt: SyntaxNode): void {
+    const outerNode = this.currentNode;
+    this.currentNode = stmt;
+    this.compileStatementNode(fb, regs, stmt);
+    this.currentNode = outerNode;
+  }
+
+  private compileStatementNode(fb: FunctionBuilder, regs: RegAllocator, stmt: SyntaxNode): void {
     const line = this.lineAt(stmt.span.from);
     switch (stmt.kind) {
       case SyntaxKind.Block:
@@ -2223,14 +2235,14 @@ class JavaBytecodeCompiler {
         regs.restoreTop(saved);
         regs.endScopeInBranch(this.patternVarNamesOutOfScope(cond, true));
 
-        this.inJumpScope({ kind: "loop", breakLabel: endLabel, continueLabel: startLabel, headLine: line }, () => {
+        this.inJumpScope({ kind: "loop", breakLabel: endLabel, continueLabel: startLabel }, () => {
           this.compileBody(fb, regs, body);
         });
 
         if (patVars.length > 0) {
           regs.popScope();
         }
-        this.beginStep(fb, line, true);
+        this.beginStep(fb, line);
         fb.emitJmp(startLabel);
         fb.bindLabel(endLabel);
         return;
@@ -2247,9 +2259,7 @@ class JavaBytecodeCompiler {
 
         fb.bindLabel(bodyLabel);
         const condLine = this.lineAt(cond.span.from);
-        const bodyLine = this.firstStepLine(body) ?? condLine;
-        if (bodyLine === condLine) this.beginStep(fb, bodyLine, true);
-        this.inJumpScope({ kind: "loop", breakLabel: endLabel, continueLabel: condLabel, headLine: 0 }, () => {
+        this.inJumpScope({ kind: "loop", breakLabel: endLabel, continueLabel: condLabel }, () => {
           this.compileBody(fb, regs, body);
         });
 
@@ -2310,13 +2320,13 @@ class JavaBytecodeCompiler {
           regs.restoreTop(s);
         }
 
-        this.inJumpScope({ kind: "loop", breakLabel: endLabel, continueLabel: updateLabel, headLine: 0 }, () => {
+        this.inJumpScope({ kind: "loop", breakLabel: endLabel, continueLabel: updateLabel }, () => {
           if (bodyNode) this.compileBody(fb, regs, bodyNode);
         });
 
         fb.bindLabel(updateLabel);
         const passNode: SyntaxNode = updates[0] ?? condNode ?? stmt;
-        this.beginStep(fb, this.lineAt(passNode.span.from), true);
+        this.beginStep(fb, this.lineAt(passNode.span.from));
         for (const upd of updates) {
           this.compileUnusedExpression(fb, regs, upd);
         }
@@ -2369,6 +2379,7 @@ class JavaBytecodeCompiler {
         const endLabel = fb.createLabel();
 
         fb.bindLabel(condLabel);
+        fb.setSourceLine(this.currentFile, line);
         const cmpSaved = regs.currentTop;
         const cmpReg = regs.allocTemp();
         this.emitIntComparison(fb, cmpReg, idxReg, lenReg, TokenKind.Lt);
@@ -2381,12 +2392,12 @@ class JavaBytecodeCompiler {
         this.emitConvert(fb, regs, elemVarReg, elemVarReg, elemType, declaredType);
         regs.markStored(elemVarReg, loadPc);
 
-        this.inJumpScope({ kind: "loop", breakLabel: endLabel, continueLabel: stepLabel, headLine: 0 }, () => {
+        this.inJumpScope({ kind: "loop", breakLabel: endLabel, continueLabel: stepLabel }, () => {
           if (bodyNode) this.compileBody(fb, regs, bodyNode);
         });
 
         fb.bindLabel(stepLabel);
-        this.beginStep(fb, line, true);
+        this.beginStep(fb, line, "nextPass");
         fb.emitAsBx(OpCode.IADD_IMM, idxReg, 1);
         fb.emitJmp(condLabel);
         fb.bindLabel(endLabel);
@@ -2405,14 +2416,14 @@ class JavaBytecodeCompiler {
         this.beginStep(fb, line);
         if (expr === null) {
           this.keepStopBeforeFinally(fb, 0);
-          if (this.emitFinallyBlocks(fb, regs, 0)) this.beginStep(fb, line);
+          if (this.emitFinallyBlocks(fb, regs, 0)) this.beginStep(fb, line, "resumed");
           fb.emitABC(OpCode.RET_VOID, 0, 0, 0);
           return;
         }
         const saved = regs.currentTop;
         const valReg = regs.allocTemp();
         this.compileValue(fb, regs, expr, valReg, this.currentReturnType);
-        if (this.emitFinallyBlocks(fb, regs, 0)) this.beginStep(fb, line);
+        if (this.emitFinallyBlocks(fb, regs, 0)) this.beginStep(fb, line, "resumed");
         fb.emitABC(OpCode.RET, valReg, 0, 0);
         regs.restoreTop(saved);
         return;
@@ -2459,7 +2470,7 @@ class JavaBytecodeCompiler {
             : this.jumpScopes.findLastIndex((scope) => scope.kind === "loop");
         const target = this.jumpScopes[index];
         if (target?.kind !== "loop") throw this.untranslated(stmt);
-        this.beginStep(fb, line, target.headLine === line);
+        this.beginStep(fb, line);
         this.keepStopBeforeFinally(fb, index + 1);
         this.emitFinallyBlocks(fb, regs, index + 1);
         fb.emitJmp(target.continueLabel);
@@ -2612,9 +2623,8 @@ class JavaBytecodeCompiler {
 
   /** The analyzer has to reject everything the compiler cannot translate. */
   private untranslated(node: SyntaxNode): Error {
-    return new Error(
-      `Zeile ${this.lineAt(node.span.from)}: Die Werkstatt kann diese Stelle nicht ausführen (${syntaxKindName(node.kind)}).`,
-    );
+    this.currentNode = node;
+    return new Error(`No translation for ${syntaxKindName(node.kind)}`);
   }
 
   private inJumpScope(scope: JumpScope, compileInside: () => void): void {
@@ -2728,11 +2738,11 @@ class JavaBytecodeCompiler {
     this.emitConvert(fb, regs, varReg, win, elementType, declaredType);
     regs.markStored(varReg, loadPc);
 
-    this.inJumpScope({ kind: "loop", breakLabel: endLabel, continueLabel: stepLabel, headLine: 0 }, () => {
+    this.inJumpScope({ kind: "loop", breakLabel: endLabel, continueLabel: stepLabel }, () => {
       this.compileBody(fb, regs, loop.bodyNode);
     });
     fb.bindLabel(stepLabel);
-    this.beginStep(fb, line, true);
+    this.beginStep(fb, line, "nextPass");
     fb.emitJmp(nextLabel);
     fb.bindLabel(endLabel);
   }
@@ -2897,7 +2907,9 @@ class JavaBytecodeCompiler {
   // -------------------------------------------------------------------------
 
   private getExprType(node: SyntaxNode): JavaType {
-    return this.model.exprTypes.get(makeNodeKey(this.currentUri, node.id)) ?? TYPE_INT;
+    const type = this.model.exprTypes.get(makeNodeKey(this.currentUri, node.id));
+    if (type === undefined || type.kind === "error") throw this.untranslated(node);
+    return type;
   }
 
   private getResolvedSymbol(node: SyntaxNode): ResolvedSymbol | undefined {
@@ -2917,8 +2929,11 @@ class JavaBytecodeCompiler {
   ): JavaType {
     const outerLine = fb.sourceLine;
     if (!this.inCaseLabel) fb.setSourceLine(this.currentFile, this.lineOfExpression(node));
+    const outerNode = this.currentNode;
+    this.currentNode = node;
     const type = this.compileExpressionNode(fb, regs, node, dst, place);
     regs.noteExpression(dst, node);
+    this.currentNode = outerNode;
     fb.setSourceLine(this.currentFile, outerLine);
     return type;
   }
@@ -3014,8 +3029,12 @@ class JavaBytecodeCompiler {
       case SyntaxKind.PostfixExpr:
         return this.compilePostfixExpr(fb, regs, node, dst, exprType);
 
-      case SyntaxKind.BinaryExpr:
-        return this.compileBinaryExpr(fb, regs, node, dst, exprType);
+      case SyntaxKind.BinaryExpr: {
+        const text = isStringType(exprType) ? this.model.constantText(this.currentUri, node) : null;
+        if (text === null) return this.compileBinaryExpr(fb, regs, node, dst, exprType);
+        this.emitLoadStringLiteral(fb, regs, dst, text);
+        return TYPE_STRING;
+      }
 
       case SyntaxKind.AssignmentExpr:
         return this.compileAssignmentExpr(fb, regs, node, dst);
@@ -3117,8 +3136,7 @@ class JavaBytecodeCompiler {
         fb.emitABC(OpCode.LOAD_NULL, dst, 0, 0);
         return;
       default:
-        this.emitLoadInt(fb, dst, 0);
-        return;
+        throw this.untranslated(node);
     }
   }
 
@@ -3459,7 +3477,8 @@ class JavaBytecodeCompiler {
       const valReg = regs.allocTemp();
       const valType = this.compilePrintedValue(fb, regs, argNodes[0]!, valReg, false);
       // A bare `null` selects Java's variant for `char[]`, which does not accept it.
-      const textType = valType.kind === "null" ? makeArrayType(TYPE_CHAR) : valType;
+      // An empty `String` counts as any object and becomes the text "null".
+      const textType = valType.kind === "null" ? makeArrayType(TYPE_CHAR) : isStringType(valType) ? TYPE_OBJECT : valType;
       this.emitTextValue(fb, regs, dst, valReg, textType);
       regs.restoreTop(saved);
       return;
@@ -3960,7 +3979,10 @@ class JavaBytecodeCompiler {
     // All values first, then `toString()`: the order Java uses, too.
     const values = argNodes.slice(1).map((argNode) => {
       const reg = regs.allocTemp();
-      return { reg, type: this.compileExpression(fb, regs, argNode, reg, null) };
+      // A single array is handed over as all the values, so it has to be one.
+      const type = this.getExprType(argNode);
+      const isArray = argNodes.length === 2 && type.kind === "array" && type.element.kind !== "primitive";
+      return { reg, type: this.compileExpression(fb, regs, argNode, reg, isArray ? type : null) };
     });
     let tags = "";
     const slots: number[] = [];
@@ -4151,12 +4173,14 @@ class JavaBytecodeCompiler {
   /** Number stored with an array of `elemType` elements (see `ArrayElementCode`). */
   private arrayElementCode(elemType: JavaType): number {
     if (elemType.kind === "primitive") {
-      return INT_ARRAY_CODES[elemType.name] ?? ArrayElementCode.PLAIN;
+      return elemType.name === "long" || elemType.name === "double" ? ArrayElementCode.PLAIN : INT_ARRAY_CODES[elemType.name];
     }
     if (isStringType(elemType)) return ArrayElementCode.STRING;
     const index = this.arrayElementTypes().findIndex((t) => typesEqual(t, elemType));
     const code = ArrayElementCode.FIRST_OTHER + index;
-    if (index === -1 || code > 0xff) throw new Error("Das Programm verwendet zu viele verschiedene Array-Typen.");
+    if (index === -1 || code > 0xff) {
+      throw new LimitError("so viele verschiedene Arten von Arrays", "Verwende weniger verschiedene Typen in Arrays.");
+    }
     return code;
   }
 
@@ -4166,9 +4190,7 @@ class JavaBytecodeCompiler {
     const found = new Map<string, JavaType>();
     const add = (type: JavaType): void => {
       if (type.kind !== "class" && type.kind !== "array") return;
-      // An own class may have the name of a wrapper class.
-      const name = `${typeToString(type)}${isWrapperType(type) ? "$" : ""}`;
-      if (!isStringType(type)) found.set(name, erasedType(type));
+      if (!isStringType(type)) found.set(typeIdentity(type), erasedType(type));
       if (type.kind === "array") add(type.element);
     };
     for (const type of this.model.exprTypes.values()) {
@@ -4311,7 +4333,7 @@ class JavaBytecodeCompiler {
       }
 
       default:
-        return exprType;
+        throw this.untranslated(node);
     }
   }
 
@@ -4331,11 +4353,12 @@ class JavaBytecodeCompiler {
   private compileIncDec(
     fb: FunctionBuilder,
     regs: RegAllocator,
-    target: SyntaxNode,
+    operand: SyntaxNode,
     dst: number,
     delta: number,
     isPrefix: boolean,
   ): JavaType {
+    const target = withoutParentheses(operand);
     const targetType = this.getExprType(target);
     const saved = regs.currentTop;
     const oldVal = regs.allocTemp();
@@ -4388,6 +4411,8 @@ class JavaBytecodeCompiler {
         this.emitFieldRead(fb, regs, sym.symbol, objReg, oldVal);
         applyDelta();
         this.emitFieldWrite(fb, regs, sym.symbol, objReg, newVal);
+      } else {
+        throw this.untranslated(target);
       }
     }
 
@@ -4589,7 +4614,7 @@ class JavaBytecodeCompiler {
         fb.emitABC(isLong ? OpCode.LUSHR : OpCode.IUSHR, dst, lhsReg, rhsReg);
         return;
       default:
-        return;
+        throw new Error(`No arithmetic operator: ${op}`);
     }
   }
 
@@ -4622,7 +4647,7 @@ class JavaBytecodeCompiler {
         fb.emitCondJmp(OpCode.JMP_INE, lhs, rhs, trueLabel);
         break;
       default:
-        break;
+        throw new Error(`No comparison operator: ${op}`);
     }
     this.emitLoadInt(fb, dst, 0);
     fb.emitJmp(endLabel);
@@ -4721,7 +4746,7 @@ class JavaBytecodeCompiler {
     node: SyntaxNode,
     dst: number,
   ): JavaType {
-    const lhsNode = node.children()[0]!;
+    const lhsNode = withoutParentheses(node.children()[0]!);
     const rhsNode = node.children()[1]!;
     const opTok = node.tokens()[0]!;
     const lhsType = this.getExprType(lhsNode);
@@ -4766,7 +4791,8 @@ class JavaBytecodeCompiler {
         [TokenKind.GtGtAssign]: TokenKind.GtGt,
         [TokenKind.GtGtGtAssign]: TokenKind.GtGtGt,
       };
-      const binOp = binOpMap[opTok.kind] ?? TokenKind.Plus;
+      const binOp = binOpMap[opTok.kind];
+      if (binOp === undefined) throw this.untranslated(node);
       const isShift =
         binOp === TokenKind.LtLt || binOp === TokenKind.GtGt || binOp === TokenKind.GtGtGt;
       const promo = isShift
@@ -4835,6 +4861,8 @@ class JavaBytecodeCompiler {
         this.emitFieldWrite(fb, regs, sym.symbol, objReg, outReg);
         fb.emitABC(OpCode.MOV, dst, outReg, 0);
       }
+    } else {
+      throw this.untranslated(lhsNode);
     }
 
     regs.restoreTop(saved);
@@ -5148,6 +5176,9 @@ class JavaBytecodeCompiler {
       regs.restoreTop(saved);
       return;
     }
+    if (from.kind === "primitive" || to.kind === "primitive") {
+      throw new Error(`No conversion from ${typeToString(from)} to ${typeToString(to)}`);
+    }
     if (dst !== src) {
       fb.emitABC(OpCode.MOV, dst, src, 0);
     }
@@ -5256,5 +5287,9 @@ export function compileToBytecode(model: SemanticModel): CompiledJavaArtifact {
     throw new Error("Cannot compile Java program with semantic or syntax errors");
   }
   const compiler = new JavaBytecodeCompiler(model);
-  return compiler.compile();
+  try {
+    return compiler.compile();
+  } catch (error) {
+    throw compiler.explain(error);
+  }
 }

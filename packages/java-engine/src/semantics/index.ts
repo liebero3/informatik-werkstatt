@@ -30,8 +30,6 @@ export {
   isIntegralType,
   isNumberType,
   isNumericType,
-  isParamsApplicable,
-  isParamsApplicableStrict,
   isParamsMoreSpecific,
   isReferenceType,
   isStringType,
@@ -49,7 +47,9 @@ export {
   upperBound,
   withoutCaptures,
   WRAPPER_TYPES,
-  wrapperNamed,
+  isNumberClass,
+  numberClassNamed,
+  typeIdentity,
   type ClassType,
   type JavaType,
   type PrimitiveName,
@@ -61,6 +61,7 @@ export {
   diagBreakContinueOutsideLoop,
   diagCannotExtendFinal,
   diagCyclicInheritance,
+  diagCyclicTypeParameter,
   diagDuplicateDeclaration,
   diagFinalMutation,
   diagMissingReturn,
@@ -73,11 +74,13 @@ export {
   diagRenamedNrwMethod,
   diagUnsupportedJavaMethod,
   diagUnsupportedJavaOverload,
+  diagUnsupportedSyntax,
   type SemanticDiagnosticInput,
 } from "./diagnostics.js";
 
 export { catchTypeNodes } from "./checked-exceptions.js";
 
+export { libraryConstantsOf } from "./constants.js";
 export { displayThrowableName, throwableClassName, usesAssertThrows, usesExceptions } from "./java-throwables.js";
 
 export {

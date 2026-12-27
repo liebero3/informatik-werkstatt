@@ -7,10 +7,11 @@
 import type { FileUri } from "../contracts/index.js";
 import { displayThrowableName, qualifiedThrowableName } from "../semantics/java-throwables.js";
 import {
-  isWrapperType,
+  isNumberClass,
   qualifiedInterfaceName,
   type ClassSymbol,
   type JavaType,
+  type PrimitiveName,
   type SemanticModel,
   typeToString,
 } from "../semantics/index.js";
@@ -116,18 +117,27 @@ export function qualifiedTypeName(
 ): string {
   if (type.kind === "primitive") return type.name;
   if (type.kind === "array") return `${qualifiedTypeName(type.element, classNames, { isShort })}[]`;
-  if (isWrapperType(type)) return `java.lang.${typeToString(type)}`;
+  if (isNumberClass(type)) return `java.lang.${typeToString(type)}`;
   const name = type.kind === "class" && classNames.has(type.name) ? type.name : "Object";
   return isShort && (name === "Object" || name === "String") ? name : classNames.get(name)!;
 }
 
-const ARRAY_CODES: Readonly<Record<string, string>> = { int: "I", long: "J", double: "D", char: "C", boolean: "Z" };
+/** What stands behind the `[` in the class name of an array of simple values. */
+export const ARRAY_LETTERS: Readonly<Record<PrimitiveName, string>> = {
+  byte: "B",
+  short: "S",
+  int: "I",
+  long: "J",
+  double: "D",
+  char: "C",
+  boolean: "Z",
+};
 
 /** Name of the class of an object of this type, e.g. `[I` for `int[]` (`Class.getName()`). */
 export function runtimeClassName(type: JavaType, classNames: ReadonlyMap<string, string>): string {
   if (type.kind !== "array") return qualifiedTypeName(type, classNames, { isShort: false });
   const { element } = type;
   if (element.kind === "array") return `[${runtimeClassName(element, classNames)}`;
-  if (element.kind === "primitive") return `[${ARRAY_CODES[element.name]}`;
+  if (element.kind === "primitive") return `[${ARRAY_LETTERS[element.name]}`;
   return `[L${qualifiedTypeName(element, classNames, { isShort: false })};`;
 }

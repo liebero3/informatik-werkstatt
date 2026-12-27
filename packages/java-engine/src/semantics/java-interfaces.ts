@@ -12,7 +12,7 @@ import {
   qualifiedFunctionInterfaceName,
   usesFunctions,
 } from "./java-functions.js";
-import { SHADOWED_PREFIX } from "./java-throwables.js";
+import { withLibraryNames } from "./java-throwables.js";
 
 export const INTERFACES_URI = "stdlib:///lang/Interfaces.java";
 
@@ -141,9 +141,9 @@ export function qualifiedInterfaceName(name: string): string | null {
   return name === "Entry" ? "java.util.Map$Entry" : `${PACKAGES[name]}.${name}`;
 }
 
-/** Whether a program with this file needs the interfaces of the collections. */
+/** Whether a program with this file needs the interfaces of the collections; every enum is a `Comparable`. */
 function usesCollections(source: string): boolean {
-  return /\b(?:Comparable|Iterable|Iterator|Collection|Set|Map)\b/.test(source);
+  return /\b(?:Comparable|Iterable|Iterator|Collection|Set|Map|enum)\b/.test(source);
 }
 
 interface LibraryInterfaces {
@@ -173,7 +173,5 @@ export function getLibraryInterfaces(
 
 /** Library `source` in which an interface keeps its meaning although an own class has the same name. */
 export function withLibraryInterfaces(source: string, ownClassNames: ReadonlySet<string>): string {
-  const shadowed = [...Object.keys(PACKAGES), ...functionInterfaceNames()].filter((name) => ownClassNames.has(name));
-  if (shadowed.length === 0) return source;
-  return source.replace(new RegExp(`\\b(?:${shadowed.join("|")})\\b`, "g"), (name) => SHADOWED_PREFIX + name);
+  return withLibraryNames(source, [...Object.keys(PACKAGES), ...functionInterfaceNames()], ownClassNames);
 }

@@ -154,6 +154,35 @@ export function diagNotIterable(
   });
 }
 
+export function diagMisplacedWildcard(uri: FileUri, span: TextSpan, lineIndex: LineIndex, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J201",
+    category: "TYPE_MISMATCH",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: "Typfehler: Hier darf kein '?' in den spitzen Klammern stehen.",
+    message: "Das '?' passt nur zum Typ einer Variablen, eines Parameters oder eines Attributs. Schreibe hier den genauen Typ hin.",
+    jlsRef: "JLS §4.5.1",
+  });
+}
+
+/** `<T extends int[]>` */
+export function diagNoClassAsBound(uri: FileUri, span: TextSpan, lineIndex: LineIndex, type: string, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J201",
+    category: "TYPE_MISMATCH",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Typfehler: Hinter 'extends' muss in spitzen Klammern eine Klasse oder ein Interface stehen, nicht '${type}'.`,
+    message: "Schreibe eine Klasse hin oder lass 'extends' weg.",
+    jlsRef: "JLS §4.4",
+  });
+}
+
 export function diagPrimitiveTypeArgument(
   uri: FileUri,
   span: TextSpan,
@@ -538,6 +567,27 @@ export function diagCyclicInheritance(
   });
 }
 
+/** `<T extends U, U extends T>` */
+export function diagCyclicTypeParameter(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  name: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J210",
+    category: "OVERRIDE_CONTRACT",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `'${name}' ist hier durch sich selbst festgelegt.`,
+    message: `Hinter 'extends' muss am Ende eine Klasse oder ein Interface stehen, nicht wieder '${name}'.`,
+    jlsRef: "JLS §4.4",
+  });
+}
+
 export function diagCannotExtendFinal(
   uri: FileUri,
   span: TextSpan,
@@ -743,7 +793,7 @@ export function diagMisplacedStatement(
   span: TextSpan,
   lineIndex: LineIndex,
   keyword: "break" | "continue" | "return" | "yield",
-  place: "switchExpression" | "outsideSwitchExpression" | "initializer",
+  place: "switchExpression" | "outsideSwitchExpression" | "initializer" | "recordConstructor",
   nodeId?: number,
 ): Diagnostic {
   const texts = {
@@ -758,6 +808,10 @@ export function diagMisplacedStatement(
     initializer: [
       `'${keyword}' ist in einem Initialisierungsblock nicht erlaubt.`,
       "Der Block gehört zu keiner Methode. Er läuft immer bis zum Ende.",
+    ],
+    recordConstructor: [
+      `'${keyword}' ist in einem Record-Konstruktor ohne Parameterliste nicht erlaubt.`,
+      "Er läuft immer bis zum Ende und speichert dort die Werte. Schreibe die übrigen Anweisungen in ein 'if'.",
     ],
   } as const;
   const [headline, message] = texts[place];
@@ -1397,7 +1451,7 @@ export function diagFunctionProblem(
   nodeId?: number,
 ): Diagnostic {
   return createSemanticDiagnostic({
-    code: "J221",
+    code: "J224",
     category: "TYPE_MISMATCH",
     uri,
     span,
@@ -1497,5 +1551,51 @@ export function diagFieldWithoutValue(uri: FileUri, span: TextSpan, lineIndex: L
     headline: `Das Attribut '${name}' hat an dieser Stelle vielleicht noch keinen Wert.`,
     message: `'${name}' ist 'final'. Ein Lambda-Ausdruck darf es erst verwenden, wenn es sicher einen Wert hat. Setze '${name}' vorher.`,
     jlsRef: "JLS §16.9",
+  });
+}
+
+/** The left side of an assignment, or the operand of `++` and `--`, cannot store a value. */
+export function diagNotAVariable(uri: FileUri, span: TextSpan, lineIndex: LineIndex, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J221",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: "Diese Stelle kann keinen neuen Wert bekommen.",
+    message:
+      "Nur Variablen, Attribute und Elemente eines Arrays lassen sich ändern. Die Länge eines Arrays und Konstanten wie Math.PI stehen fest.",
+    jlsRef: "JLS §15.26",
+  });
+}
+
+export function diagNotAStatement(uri: FileUri, span: TextSpan, lineIndex: LineIndex, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J222",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: "Das ist ein Wert, aber keine Anweisung.",
+    message: "Speichere den Wert in einer Variablen, gib ihn aus oder lass die Zeile weg.",
+    jlsRef: "JLS §14.8",
+  });
+}
+
+/** `case x` with a value that is only known when the program runs. */
+export function diagNotConstant(uri: FileUri, span: TextSpan, lineIndex: LineIndex, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J223",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: "Hinter 'case' muss ein fester Wert stehen.",
+    message:
+      "Erlaubt sind Zahlen, Zeichen, Texte und Konstanten, zum Beispiel final int GRENZE = 10; Vergleiche veränderliche Werte mit 'if'.",
+    jlsRef: "JLS §14.11.1",
   });
 }

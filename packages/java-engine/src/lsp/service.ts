@@ -24,10 +24,14 @@ import {
   describeType,
   functionInterfaceHeaders,
   lambdaParameters,
+  isNumberClass,
+  libraryConstantsOf,
+  numberClassNamed,
   substituteTypeParams,
   typeToString,
   upperBound,
   withoutCaptures,
+  WRAPPER_TYPES,
   type ClassSymbol,
   type ClassType,
   type FieldSymbol,
@@ -222,7 +226,7 @@ const SYMBOL_DOCS_DE: Readonly<Record<string, string>> = {
   "Long": "Eine lange ganze Zahl als Objekt, zum Beispiel für `ArrayList<Long>`.",
   "Double": "Eine Kommazahl als Objekt, zum Beispiel für `ArrayList<Double>`.",
   "Boolean": "Ein Wahrheitswert als Objekt, zum Beispiel für `ArrayList<Boolean>`.",
-  "Number": "Gemeinsame Oberklasse von `Integer`, `Long` und `Double`.",
+  "Number": "Gemeinsame Oberklasse der Zahlen als Objekte, zum Beispiel `Integer` und `Double`.",
   "Byte.parseByte": "Macht aus einem Text eine ganze Zahl von -128 bis 127.",
   "Short.parseShort": "Macht aus einem Text eine ganze Zahl von -32768 bis 32767.",
   "Integer.parseInt": "Macht aus einem Text wie `\"42\"` eine ganze Zahl.",
@@ -482,15 +486,21 @@ const MATH_MEMBERS: readonly BuiltinMemberSpec[] = [
   { name: "sin", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }] },
   { name: "cos", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }] },
   { name: "random", kind: "method", returnType: "double", params: [], docKey: "Math.random" },
-  { name: "PI", kind: "field", returnType: "double", params: [] },
-  { name: "E", kind: "field", returnType: "double", params: [] },
+  ...constantMembers("Math"),
 ];
+
+/** Constants like `Integer.MAX_VALUE`. */
+function constantMembers(className: string): readonly BuiltinMemberSpec[] {
+  return libraryConstantsOf(className).map(([name, { type }]) => ({
+    name, kind: "field", returnType: describeType(type), params: [],
+  }));
+}
 
 function method(name: string, returnType: string, params: BuiltinMemberSpec["params"], docKey?: string): BuiltinMemberSpec {
   return { name, kind: "method", returnType, params, ...(docKey !== undefined ? { docKey } : {}) };
 }
 
-/** `valueOf`, `toString` and `compare`, which all wrapper classes have, and what turns a text into a value. */
+/** `valueOf`, `compare` and the constants, which all wrapper classes have, and what turns a text into a value. */
 function wrapperClassMembers(wrapper: string, simple: string, parse: string | null): readonly BuiltinMemberSpec[] {
   const value = { name: simple.charAt(0), type: simple };
   const text = { name: "s", type: "String" };
@@ -500,26 +510,23 @@ function wrapperClassMembers(wrapper: string, simple: string, parse: string | nu
       : [method(parse, simple, [text], `${wrapper}.${parse}`), method("valueOf", wrapper, [text], "Wrapper.valueOf")]),
     method("valueOf", wrapper, [value], "Wrapper.valueOf"),
     method("compare", "int", [{ name: "x", type: simple }, { name: "y", type: simple }], "Wrapper.compare"),
+    ...constantMembers(wrapper),
   ];
 }
 
-/** `Integer.min(a, b)` and the like, the largest and the smallest value. */
+/** `Integer.min(a, b)` and the like. */
 function numberClassMembers(simple: string): readonly BuiltinMemberSpec[] {
   const values = [{ name: "a", type: simple }, { name: "b", type: simple }];
   return [
     method("min", simple, values, "Math.min"),
     method("max", simple, values, "Math.max"),
     method("sum", simple, values, "Wrapper.sum"),
-    ...smallNumberMembers(simple),
+    toStringMember(simple),
   ];
 }
 
-function smallNumberMembers(simple: string): readonly BuiltinMemberSpec[] {
-  return [
-    method("toString", "String", [{ name: simple.charAt(0), type: simple }]),
-    { name: "MAX_VALUE", kind: "field", returnType: simple, params: [] },
-    { name: "MIN_VALUE", kind: "field", returnType: simple, params: [] },
-  ];
+function toStringMember(simple: string): BuiltinMemberSpec {
+  return method("toString", "String", [{ name: simple.charAt(0), type: simple }]);
 }
 
 const DOUBLE_MEMBERS: readonly BuiltinMemberSpec[] = [
@@ -531,7 +538,7 @@ const DOUBLE_MEMBERS: readonly BuiltinMemberSpec[] = [
 
 const BOOLEAN_MEMBERS: readonly BuiltinMemberSpec[] = [
   ...wrapperClassMembers("Boolean", "boolean", "parseBoolean"),
-  method("toString", "String", [{ name: "b", type: "boolean" }]),
+  toStringMember("boolean"),
 ];
 
 const OBJECT_MEMBERS: readonly BuiltinMemberSpec[] = [
@@ -568,8 +575,8 @@ const STATIC_MEMBERS_BY_CLASS: ReadonlyMap<string, readonly BuiltinMemberSpec[]>
   ["System", SYSTEM_MEMBERS],
   ["IO", IO_MEMBERS],
   ["Math", MATH_MEMBERS],
-  ["Byte", [...wrapperClassMembers("Byte", "byte", "parseByte"), ...smallNumberMembers("byte")]],
-  ["Short", [...wrapperClassMembers("Short", "short", "parseShort"), ...smallNumberMembers("short")]],
+  ["Byte", [...wrapperClassMembers("Byte", "byte", "parseByte"), toStringMember("byte")]],
+  ["Short", [...wrapperClassMembers("Short", "short", "parseShort"), toStringMember("short")]],
   ["Integer", [...wrapperClassMembers("Integer", "int", "parseInt"), ...numberClassMembers("int")]],
   ["Long", [...wrapperClassMembers("Long", "long", "parseLong"), ...numberClassMembers("long")]],
   ["Double", DOUBLE_MEMBERS],
@@ -579,9 +586,10 @@ const STATIC_MEMBERS_BY_CLASS: ReadonlyMap<string, readonly BuiltinMemberSpec[]>
 ]);
 
 /** Members of a value whose class is not written in Java here; every object has `equals` etc. */
-function objectMembers(className: string): readonly BuiltinMemberSpec[] {
-  if (className === "String") return STRING_MEMBERS;
-  return [...(WRAPPER_OBJECT_MEMBERS.get(className) ?? []), ...OBJECT_MEMBERS];
+function objectMembers(type: ClassType): readonly BuiltinMemberSpec[] {
+  if (type.name === "String") return STRING_MEMBERS;
+  const ownMembers = isNumberClass(type) ? WRAPPER_OBJECT_MEMBERS.get(typeToString(type)) : undefined;
+  return [...(ownMembers ?? []), ...OBJECT_MEMBERS];
 }
 
 const JAVA_KEYWORDS: readonly string[] = [
@@ -595,11 +603,7 @@ const JAVA_KEYWORDS: readonly string[] = [
   "extends",
   "implements",
   "void",
-  "int",
-  "long",
-  "double",
-  "boolean",
-  "char",
+  ...Object.keys(WRAPPER_TYPES),
   "var",
   "if",
   "else",
@@ -1106,7 +1110,7 @@ export class JavaLanguageService {
         this.collectClassMembers(model, cls, enclosingClass, undefined, false, addItem);
       } else if (isClass) {
         addBuiltinSpecs(STATIC_MEMBERS_BY_CLASS.get(name) ?? []);
-        addBuiltinSpecs(name === "Math" || name === "IO" || name === "System" ? [] : objectMembers(name));
+        addBuiltinSpecs(name === "Math" || name === "IO" || name === "System" ? [] : objectMembers(numberClassNamed(name) ?? { kind: "class", name }));
       }
       const isCreatable = cls === undefined ? !isClass || name === "String" : !cls.isInterface && cls.isEnum !== true && cls.isAbstract !== true;
       if (isCreatable) addItem("new", "keyword", `${recvNode.text().trim()}::new`, "new", undefined, 25);
@@ -1144,7 +1148,7 @@ export class JavaLanguageService {
       if (cls) {
         this.collectClassMembers(model, cls, enclosingClass, recvType, false, addItem);
       }
-      addBuiltinSpecs(objectMembers(recvType.name));
+      addBuiltinSpecs(objectMembers(recvType));
     }
 
     return sortCompletions(rawItems);
@@ -1418,10 +1422,17 @@ export class JavaLanguageService {
         const retType = formatJavaType(sym.returnType);
         const argsStr = sym.argTypes.map(formatJavaType).join(", ");
         // `String.indexOf2`, `String.indexOfChar`: variants of the same Java method
-        const name = sym.builtin
+        const builtin = sym.builtin
           .replace(/\d+$/, "")
           .replace(/^(String\.(?:indexOf|lastIndexOf|replace))Char$/, "$1");
-        const doc = SYMBOL_DOCS_DE[name];
+        // All wrapper classes share these: the program says which class and which name is meant.
+        const receiver = parent.kind === SyntaxKind.MemberAccessExpr ? parent.children()[0] : undefined;
+        const receiverType = receiver && model.exprTypes.get(model.nodeKey(uri, receiver.id));
+        const isShared = builtin.startsWith("Wrapper.") && receiverType !== undefined;
+        const methodName = findDirectToken(parent, TokenKind.Identifier)?.text ?? "";
+        const name = isShared ? `${typeToString(receiverType)}.${methodName}` : builtin;
+        const docKeys = [name, `Wrapper.${methodName}`, ...(methodName === "compareTo" ? ["Comparable.compareTo"] : [])];
+        const doc = docKeys.map((key) => SYMBOL_DOCS_DE[key]).find((text) => text !== undefined);
         return {
           span: token.span,
           signature: `${retType} ${name}(${argsStr})`,
@@ -1452,11 +1463,13 @@ export class JavaLanguageService {
           ...(doc !== undefined ? { documentationDe: doc } : {}),
         };
       }
-      if (token.text === "String" || token.text === "Object") {
+      if (token.text === "String" || token.text === "Object" || numberClassNamed(token.text) !== null) {
+        const doc = SYMBOL_DOCS_DE[token.text];
         return {
           span: token.span,
           signature: `class ${token.text}`,
           typeName: token.text,
+          ...(doc !== undefined ? { documentationDe: doc } : {}),
         };
       }
     }
@@ -1684,7 +1697,7 @@ export class JavaLanguageService {
         const tn = formatJavaType(sym.type);
         return {
           span,
-          signature: `static final ${tn} ${sym.name} = ${String(sym.value)}`,
+          signature: `static final ${tn} ${sym.name} = ${tn === "Boolean" ? sym.value !== 0 : sym.value}`,
           typeName: tn,
         };
       }
@@ -2006,7 +2019,7 @@ export class JavaLanguageService {
               this.pushClassMethodSignatures(model, cls, methodName, recvType, false, signatures);
             }
             if (signatures.length === 0) {
-              this.pushBuiltinSignatures(objectMembers(recvType.name), methodName, signatures);
+              this.pushBuiltinSignatures(objectMembers(recvType), methodName, signatures);
             }
           }
         }

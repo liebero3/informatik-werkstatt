@@ -82,7 +82,7 @@ export class NullMessages {
       return rawName.endsWith("IndexOfChar") || rawName === "indexOfChar" ? "int" : this.typeText(type);
     });
     const isShort = className === "String" || className === "Object";
-    const owner = isShort ? className : (this.classNames.get(className) ?? `java.lang.${className}`);
+    const owner = isShort ? className : (isOwnVersion ? (this.classNames.get(className) ?? className) : `java.lang.${className}`);
     return `${owner}.${name}(${params.join(", ")})`;
   }
 

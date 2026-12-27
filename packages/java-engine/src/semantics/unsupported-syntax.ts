@@ -140,6 +140,14 @@ function checkNode(node: SyntaxNode, parent: SyntaxNode | null, reservedNames: r
         advice: "Nenne in den Klammern nur einen Typ.",
       };
 
+    case SyntaxKind.SwitchExpr:
+      if (parent?.kind !== SyntaxKind.MemberAccessExpr && parent?.kind !== SyntaxKind.ArrayAccessExpr) return null;
+      if (parent.children()[0] !== node) return null;
+      return {
+        feature: "'switch' direkt vor einem Punkt oder einer eckigen Klammer",
+        advice: "Setze runde Klammern um den ganzen 'switch'.",
+      };
+
     case SyntaxKind.SwitchLabel:
       if (hasChild(node, SyntaxKind.TypePattern)) {
         return {

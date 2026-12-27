@@ -138,7 +138,12 @@ const SOURCES: ReadonlyMap<string, string> = new Map(
   }
   static <T> Comparator<T> comparingLong(ToLongFunction<? super T> keyExtractor) {
     OideInternal.requireNonNull(keyExtractor);
-    return (c1, c2) -> Long.compare(keyExtractor.applyAsLong(c1), keyExtractor.applyAsLong(c2));
+    // The program may have an own class Long.
+    return (c1, c2) -> {
+      long a = keyExtractor.applyAsLong(c1);
+      long b = keyExtractor.applyAsLong(c2);
+      return a < b ? -1 : a > b ? 1 : 0;
+    };
   }
   static <T> Comparator<T> comparingDouble(ToDoubleFunction<? super T> keyExtractor) {
     OideInternal.requireNonNull(keyExtractor);

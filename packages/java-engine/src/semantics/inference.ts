@@ -9,7 +9,10 @@
 import {
   boxedType,
   choicesOf,
+  erasedType,
   isAssignableStrict,
+  isStringType,
+  isWrapperType,
   makeArrayType,
   makeClassType,
   mentionsTypeParam,
@@ -29,6 +32,7 @@ import {
 export interface TypeHierarchy extends TypeRelations {
   superNames(type: JavaType): readonly string[];
   isInterface(name: string): boolean;
+  isEnum(name: string): boolean;
   /**
    * What the only method without a body of this interface takes and gives; `null` for all other
    * types. `paramTypes`: types a lambda expression names for its parameters.
@@ -43,15 +47,20 @@ export interface FunctionShape {
   readonly returnType: JavaType;
 }
 
-function isOpenType(type: JavaType): boolean {
-  return type.kind === "class" && type.openness !== undefined;
+function isOpenType(type: JavaType): type is Extract<JavaType, { kind: "class" | "array" }> {
+  return (type.kind === "class" || type.kind === "array") && type.openness !== undefined;
 }
 
-/** The nearest type all `types` fit into. Primitive types count as their wrapper classes. */
-export function commonSuperType(types: readonly JavaType[], hierarchy: TypeHierarchy): JavaType {
+/**
+ * The nearest type all `types` fit into. Primitive types count as their wrapper classes. Behind
+ * `depth` type arguments it no longer looks for a bound: `Integer` and `String` are both a
+ * `Comparable` of something that is a `Comparable` of something ...
+ */
+export function commonSuperType(types: readonly JavaType[], hierarchy: TypeHierarchy, depth = 2): JavaType {
   // Each of them goes to the place itself.
   if (types.some((t) => t.kind === "function")) return TYPE_OBJECT;
-  const known = types.filter((t) => t.kind !== "null").map(boxedType);
+  // Arrays of `make()` do not wait for each other: next to a `String[]` it is an `Object[]`.
+  const known = types.filter((t) => t.kind !== "null").map((t) => (t.kind === "array" ? settledType(t) : boxedType(t)));
   const boxed = known.map(settledType);
   const [first] = boxed;
   if (first === undefined) return TYPE_NULL;
@@ -62,7 +71,7 @@ export function commonSuperType(types: readonly JavaType[], hierarchy: TypeHiera
   if (widest !== undefined) return widest;
   if (boxed.every((t) => t.kind === "array")) {
     const elements = boxed.map((t) => t.element);
-    if (elements.every((e) => e.kind !== "primitive")) return makeArrayType(commonSuperType(elements, hierarchy));
+    if (elements.every((e) => e.kind !== "primitive")) return makeArrayType(commonSuperType(elements, hierarchy, depth));
     return TYPE_OBJECT;
   }
   if (!boxed.every((t) => t.kind === "class")) return TYPE_OBJECT;
@@ -71,13 +80,25 @@ export function commonSuperType(types: readonly JavaType[], hierarchy: TypeHiera
     .filter((name) => name !== "Object" && boxed.every((t) => hierarchy.asSuper(t, name) !== null));
   const name = shared.find((n) => !hierarchy.isInterface(n)) ?? shared[0];
   if (name === undefined) return TYPE_OBJECT;
+  // Java names `Serializable` before `Comparable`, which the workshop does not know.
+  const isEnum = boxed.map((t) => hierarchy.isEnum(t.name));
+  const isMixture =
+    name === shared[0] && hierarchy.isInterface(name) &&
+    !isEnum.every(Boolean) &&
+    boxed.every((t, i) => isEnum[i] || isStringType(t) || isWrapperType(t));
+  const mark = (type: JavaType): JavaType => (isMixture ? ({ ...type, isMixture } as JavaType) : type);
   const seen = boxed.map((t) => hierarchy.asSuper(t, name)!);
   const args = seen[0]!.typeArgs;
-  if (args === undefined || seen.some((t) => t.typeArgs === undefined)) return makeClassType(name);
-  return makeClassType(
-    name,
-    args.map((arg, i) =>
-      seen.every((t) => sameType(arg, t.typeArgs![i]!)) ? arg : { kind: "wildcard", bound: null, isLower: false },
+  if (args === undefined || seen.some((t) => t.typeArgs === undefined)) return mark(makeClassType(name));
+  return mark(
+    makeClassType(
+      name,
+      args.map((arg, i) => {
+        const all = seen.map((t) => t.typeArgs![i]!);
+        if (all.every((other) => sameType(arg, other))) return arg;
+        const bound = depth > 0 ? commonSuperType(all.map(upperBound), hierarchy, depth - 1) : TYPE_OBJECT;
+        return { kind: "wildcard", bound: sameType(bound, TYPE_OBJECT) ? null : bound, isLower: false };
+      }),
     ),
   );
 }
@@ -90,9 +111,18 @@ export interface InferableParam {
 export interface InferredTypes {
   readonly types: ReadonlyMap<string, JavaType>;
   /** How far a place can still change the type arguments of the result, `null` if not at all. */
-  readonly openness: "adjustable" | "unknown" | null;
+  readonly openness: NonNullable<ClassType["openness"]> | null;
   /** Type parameters about which nothing at all is known. */
   readonly guessed: ReadonlySet<string>;
+  /** Type parameters without a type that has a name: `T extends Comparable<T>` and nothing else is known. */
+  readonly unnamed: ReadonlySet<string>;
+  /**
+   * Keys of the parameters that stand for an unnamed type which is both what `extends` asks for
+   * and what the place wants, e.g. a `Number` that is a `Comparable<Integer>` (JLS §4.9).
+   */
+  readonly intersections?: ReadonlySet<string>;
+  /** Keys of the parameters Java finds no type for. */
+  readonly unsolved?: ReadonlySet<string>;
 }
 
 interface Bounds {
@@ -101,6 +131,10 @@ interface Bounds {
   readonly lower: JavaType[];
   /** Where the value goes to. */
   readonly upper: JavaType[];
+  /** What values that are still open have to be: a `Number` for `<T extends Number> T number()`. */
+  readonly open: JavaType[];
+  /** The parameter stands for an unnamed type that belongs to these classes. */
+  readonly unnamed: JavaType[];
 }
 
 class Inference {
@@ -109,6 +143,8 @@ class Inference {
   private readonly hierarchy: TypeHierarchy;
   /** Lambda expressions and method references whose results still have to be looked at. */
   private readonly functions: { readonly source: FunctionType; readonly shape: FunctionShape }[] = [];
+  /** Parameters that a lambda expression or method reference goes to directly. */
+  private readonly functionPlaces = new Set<string>();
   /** Parameters of lambda expressions had to get a type although nothing is known about it. */
   private readonly assumed = new Set<string>();
   /** Only what the arguments say by themselves counts, not what follows from the parameter types. */
@@ -118,7 +154,7 @@ class Inference {
     this.params = params;
     this.hierarchy = hierarchy;
     this.isForChoice = isForChoice;
-    for (const { key } of params) this.bounds.set(key, { equal: [], lower: [], upper: [] });
+    for (const { key } of params) this.bounds.set(key, { equal: [], lower: [], upper: [], open: [], unnamed: [] });
   }
 
   private boundsOf(type: JavaType): Bounds | undefined {
@@ -143,7 +179,8 @@ class Inference {
     const supBounds = this.boundsOf(sup);
     if (supBounds !== undefined) {
       const isAnything = sub.kind === "class" && sub.openness === "unknown" && sub.typeArgs === undefined;
-      if (sub.kind !== "null" && sub.kind !== "error" && sub.kind !== "void" && !isAnything) supBounds.lower.push(sub);
+      if (isAnything) supBounds.open.push(settledType(sub));
+      else if (sub.kind !== "null" && sub.kind !== "error" && sub.kind !== "void") supBounds.lower.push(sub);
       return;
     }
     const subBounds = this.boundsOf(sub);
@@ -155,19 +192,69 @@ class Inference {
       this.below(sub.element, sup.element);
       return;
     }
-    if (sub.kind !== "class" || sup.kind !== "class" || sup.typeArgs === undefined || sub.openness === "unknown") return;
+    if (sub.kind !== "class" || sup.kind !== "class" || sup.typeArgs === undefined) return;
+    if (sub.call !== undefined) this.connect(sub.call, sup);
+    if (sub.openness === "unknown") return;
     const seen = this.hierarchy.asSuper(sub, sup.name);
     sup.typeArgs.forEach((arg, i) => {
       const own = seen?.typeArgs?.[i];
       if (own === undefined) return;
+      if (sub.openness === "limited") {
+        // `nullsFirst(comparing(Person::name))`: it compares nothing but persons.
+        const wanted = arg.kind === "wildcard" ? (arg.isLower ? arg.bound : null) : arg;
+        if (wanted !== null) this.below(wanted, upperBound(own));
+        return;
+      }
       // `join(listOf(1), listOf(2.5))`: both lists may still become a `List<Number>`.
       if (sub.openness === "adjustable" && this.boundsOf(arg) !== undefined) this.below(upperBound(own), arg);
       else this.contained(own, arg);
     });
   }
 
+  /** What an inner call says although its types are still open. */
+  private connect({ declared, alone }: NonNullable<ClassType["call"]>, sup: ClassType): void {
+    const [own, known] = [declared, alone].map((type) => (type === null ? undefined : this.hierarchy.asSuper(type, sup.name)?.typeArgs));
+    const paramAt = (i: number): string | undefined => {
+      const arg = own?.[i];
+      return arg?.kind === "class" ? arg.typeParam : undefined;
+    };
+    sup.typeArgs?.forEach((arg, i) => {
+      const taken = arg.kind !== "wildcard" ? arg : arg.isLower ? arg.bound : null;
+      if (taken === null) return;
+      const input = this.boundsOf(taken);
+      // `nullsFirst(naturalOrder())` compares objects of a class without a name.
+      const unnamed = known?.[i];
+      if (unnamed?.kind === "wildcard") input?.unnamed.push(upperBound(unnamed));
+      // `comparing(Function.identity(), order)`: the inner call gives the same type back that it takes.
+      sup.typeArgs!.forEach((given, k) => {
+        if (paramAt(i) === undefined || paramAt(i) !== paramAt(k) || given.kind !== "wildcard" || given.isLower || given.bound === null) return;
+        input?.upper.push(given.bound);
+        this.boundsOf(given.bound)?.lower.push(taken);
+      });
+    });
+  }
+
+  /** The other parameters that take the values of the parameter `key`. */
+  private takersOf(key: string, seen = new Set([key])): ReadonlySet<string> {
+    for (const place of this.bounds.get(key)!.upper) {
+      const next = this.boundsOf(place) === undefined ? undefined : (place as ClassType).typeParam;
+      if (next !== undefined && !seen.has(next)) this.takersOf(next, seen.add(next));
+    }
+    return seen;
+  }
+
+  /** `<T extends Comparable<T>>`, also by way of others: `<T extends Comparable<U>, U extends Comparable<T>>`. */
+  private isRecursive(key: string, from = key, seen = new Set<string>()): boolean {
+    const bound = this.params.find((p) => p.key === from)!.bound;
+    return this.params.some((next) => {
+      if (seen.has(next.key) || !mentionsTypeParam(bound, new Set([next.key]))) return false;
+      return next.key === key || this.isRecursive(key, next.key, seen.add(next.key));
+    });
+  }
+
   /** Notes what the types written in a lambda expression, or the only method with this name, say (JLS §18.2.1). */
   private addFunction(source: FunctionType, sup: JavaType): void {
+    if (this.boundsOf(sup) !== undefined && !this.isForChoice) this.functionPlaces.add((sup as ClassType).typeParam!);
     const shape = this.hierarchy.functionOf(sup, source.isLambda ? source.paramTypes : null);
     if (shape === null || (source.paramTypes === null && this.isForChoice)) return;
     source.paramTypes?.forEach((type, i) => {
@@ -260,8 +347,7 @@ class Inference {
     return (
       upper.find(
         (t) =>
-          t.kind === "class" &&
-          t.typeArgs !== undefined &&
+          (t.kind === "array" || (t.kind === "class" && t.typeArgs !== undefined)) &&
           !mentionsTypeParam(t, keys) &&
           lower.every((l) => isAssignableStrict(t, l, this.hierarchy)),
       ) ?? null
@@ -270,8 +356,22 @@ class Inference {
 
   /** Unboxes a result nothing else is known about: `boolean b = nothing(null)`. */
   unboxed(result: JavaType, target: JavaType): void {
+    // `long n = one()` with `<T extends Integer>`: it gives an `Integer`, whose value then becomes a `long`.
+    if (this.params.some(({ key, bound }) => result.kind === "class" && result.typeParam === key && isWrapperType(bound))) return;
     const known = this.boundsOf(result);
     if (known?.equal.length === 0 && known.lower.length === 0) known.upper.push(boxedType(target));
+  }
+
+  private narrowest(types: readonly JavaType[]): JavaType | undefined {
+    return types.find((t) => types.every((o) => isAssignableStrict(o, t, this.hierarchy)));
+  }
+
+  /** Neither type belongs to the other, but Java allows an object of both, even if one class is `final`. */
+  private canMeet(a: JavaType, b: JavaType): boolean {
+    if (a.kind !== "class" || b.kind !== "class") return false;
+    const { asSuper, isInterface } = this.hierarchy;
+    if (asSuper(a, b.name) !== null || asSuper(b, a.name) !== null) return false;
+    return isInterface(a.name) || isInterface(b.name);
   }
 
   /** `target`: whether the place of the result is known already. */
@@ -281,8 +381,13 @@ class Inference {
     const types = new Map<string, JavaType>();
     const guessed = new Set<string>();
     let openness: InferredTypes["openness"] = null;
+    const intersections = new Set<string>();
+    const unsolved = new Set<string>();
+    const unnamed = new Set<string>();
     for (const { key, bound } of this.params) {
-      const { equal, lower, upper } = this.bounds.get(key)!;
+      const { equal, lower, open } = this.bounds.get(key)!;
+      const takers = [...this.takersOf(key)];
+      const upper = takers.flatMap((k) => this.bounds.get(k)!.upper).filter((t) => !mentionsTypeParam(t, keys));
       const exact = equal.find((t) => !mentionsTypeParam(t, keys));
       if (exact !== undefined) {
         types.set(key, exact);
@@ -294,19 +399,45 @@ class Inference {
         types.set(key, this.placeFor(lower, upper, keys) ?? commonSuperType(lower, this.hierarchy));
         const isResult = result.kind === "class" && result.typeParam === key;
         const isAdjustable = isResult ? lower.some(isOpenType) : mentionsTypeParam(result, new Set([key]));
-        if (isResult && lower.every((t) => t.kind === "class" && t.openness === "unknown")) openness = "unknown";
+        const isUnknown = (t: JavaType): boolean => isOpenType(t) && t.openness === "unknown";
+        if (isResult && (lower.every(isUnknown) || lower.some((t) => t.kind === "array" && isUnknown(t)))) openness = "unknown";
         else if (isAdjustable) openness ??= "adjustable";
       } else {
-        const wanted = [bound, ...upper].filter((t) => t.kind !== "primitive" && !mentionsTypeParam(t, keys));
-        const narrowest = wanted.find((t) => wanted.every((o) => isAssignableStrict(o, t, this.hierarchy)));
-        if ((upper.length === 0 || !hasTarget) && mentionsTypeParam(result, new Set([key]))) openness = "unknown";
-        if (upper.length === 0) guessed.add(key);
-        types.set(key, upperBound(narrowest ?? makeClassType(bound.kind === "class" ? bound.name : "Object")));
+        // `larger(number(), number())` with `<T extends Comparable<T>>`: nothing says what `T` compares with.
+        if (mentionsTypeParam(bound, new Set([key])) && open.some((t) => !sameType(t, TYPE_OBJECT))) unsolved.add(key);
+        // The type would not have a name then, so it cannot be an interface with one method either.
+        const isNamed = upper.some((t) => isAssignableStrict(erasedType(bound), t, this.hierarchy));
+        if (this.functionPlaces.has(key) && !isNamed && this.isRecursive(key)) unsolved.add(key);
+        const places = upper.filter((t) => t.kind !== "primitive" && !mentionsTypeParam(t, keys));
+        // `<A, B extends A>`: with nothing known about `B`, it is what `A` turns out to be.
+        const isOtherParam = this.boundsOf(bound) !== undefined && places.length === 0;
+        const least = mentionsTypeParam(bound, keys) && !isOtherParam ? erasedType(bound) : bound;
+        const others = takers.map((k) => this.params.find((p) => p.key === k)!).filter((p) => p.key !== key);
+        const isSelfBounded = (p: InferableParam): boolean => mentionsTypeParam(p.bound, new Set([p.key]));
+        const classes = [
+          ...takers.flatMap((k) => this.bounds.get(k)!.unnamed),
+          ...others.filter((p) => !sameType(erasedType(p.bound), TYPE_OBJECT)).map((p) => erasedType(p.bound)),
+        ];
+        const isOpen = upper.length === 0 && classes.length === 0;
+        if (isOpen) guessed.add(key);
+        if (upper.length === 0 && (takers.some((k) => this.bounds.get(k)!.unnamed.length > 0) || [{ key, bound }, ...others].some(isSelfBounded))) {
+          unnamed.add(key);
+        }
+        if ((upper.length === 0 || !hasTarget) && mentionsTypeParam(result, new Set([key]))) {
+          const isResult = result.kind === "class" && result.typeParam === key;
+          openness = isOpen || isResult || openness === "unknown" ? "unknown" : "limited";
+        }
+        const both = this.narrowest([least, ...classes, ...places]);
+        const place = both === undefined ? this.narrowest(places) : undefined;
+        if (place !== undefined && this.canMeet(least, place)) intersections.add(key);
+        types.set(key, upperBound(both ?? place ?? least));
       }
     }
     // A bound or a value may name other parameters: `<A, B extends A>`.
-    for (const [key, type] of types) types.set(key, substituteTypeParams(type, types));
-    return { types, openness, guessed };
+    for (const _ of this.params) {
+      for (const [key, type] of types) types.set(key, substituteTypeParams(type, types));
+    }
+    return { types, openness, guessed, unnamed, intersections, unsolved };
   }
 }
 

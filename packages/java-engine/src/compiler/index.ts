@@ -25,6 +25,7 @@ export { readWrapped, WRAPPER_CLASSES, type WrappedValue } from "./host-wrappers
 export {
   compileToBytecode,
   type CompiledJavaArtifact,
+  UntranslatableProgramError,
   JUNIT_RUNNER_CLASS_NAME,
 } from "./compiler.js";
 

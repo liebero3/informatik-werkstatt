@@ -473,6 +473,38 @@ public class Main {
       expect(help?.activeParameter).toBe(0);
     });
 
+    it.each(["Number", "Byte", "Short", "Long", "Character", "Boolean"])("offers nothing of Java for an own class %s", (name) => {
+      const at = (expression: string): string => `public class Main { void f() { ${expression} } } class ${name} { int ownField = 1; }`;
+      const source = at(`new ${name}().`);
+      const labels = lsp.getCompletions(URI, source, source.indexOf(`).`, source.indexOf("new ")) + 2).map((item) => item.label);
+      expect([...labels].sort()).toEqual(["equals", "hashCode", "ownField", "toString"]);
+      for (const method of ["intValue", "compareTo", "charValue", "booleanValue"]) {
+        const call = at(`new ${name}().${method}(1);`);
+        expect(lsp.getSignatureHelp(URI, call, call.indexOf("1)"))).toBeNull();
+      }
+      const declaration = at(`${name} x = null;`);
+      expect(lsp.getHover(URI, declaration, declaration.indexOf(`${name} x`) + 1)?.signature).toContain(`class ${name}`);
+    });
+
+    it.each([
+      ['Double.valueOf("1.5");', "valueOf", "Double Double.valueOf(String)"],
+      ["Integer.valueOf(5);", "valueOf", "Integer Integer.valueOf(int)"],
+      ["Integer.compare(1, 2);", "compare", "int Integer.compare(int, int)"],
+      ["number.compareTo(5);", "compareTo", "int Integer.compareTo(Integer)"],
+      ["Double.toString(1.5);", "toString", "String Double.toString(double)"],
+      ["number.intValue();", "intValue", "int Number.intValue()"],
+    ])("explains `%s` with the names of Java", (body, name, signature) => {
+      const source = inMain(body);
+      expect(lsp.getHover(URI, source, source.indexOf(`.${name}`) + 2)?.signature).toBe(signature);
+    });
+
+    it.each(["Number", "Byte", "Short", "Integer", "Long", "Double", "Character", "Boolean"])("explains the type %s", (name) => {
+      const source = inMain(`${name} x = null;`);
+      const hover = lsp.getHover(URI, source, source.indexOf(`${name} x`) + 1);
+      expect(hover?.signature).toBe(`class ${name}`);
+      expect(hover?.documentationDe).toBeTruthy();
+    });
+
     it("names the element type of a loop over a list", () => {
       const source = inMain(`for (var entry : prices.entrySet()) { System.out.println(entry); }`);
       const hover = lsp.getHover(URI, source, source.indexOf("println(entry") + 9);

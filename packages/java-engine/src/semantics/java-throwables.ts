@@ -255,6 +255,21 @@ export function usesExceptions(source: string): boolean {
   );
 }
 
+/**
+ * Library `source` in which the classes `names` keep their meaning although own classes have the
+ * same names. Texts stay as they are: `[(this Collection)]` is what the program prints.
+ */
+export function withLibraryNames(
+  source: string,
+  names: readonly string[],
+  ownClassNames: { has(name: string): boolean },
+): string {
+  const shadowed = names.filter((name) => ownClassNames.has(name));
+  if (shadowed.length === 0) return source;
+  const textOrName = new RegExp(`"(?:[^"\\\\]|\\\\.)*"|\\b(?:${shadowed.join("|")})\\b`, "g");
+  return source.replace(textOrName, (found) => (found.startsWith('"') ? found : SHADOWED_PREFIX + found));
+}
+
 /** Java source of all exception classes. Own classes of the same name take precedence, as in Java. */
 export function getThrowablesSource(ownClassNames: ReadonlySet<string>): string {
   const classes = [...CLASSES].map(([name, cls]) => {
@@ -264,7 +279,5 @@ export function getThrowablesSource(ownClassNames: ReadonlySet<string>): string 
     return `public class ${name} extends ${cls.superClass} {\n${constructors.join("\n")}${cls.source ?? ""}\n}\n`;
   });
   const source = THROWABLE_SOURCE + classes.join("");
-  const shadowed = [...CLASSES.keys(), "Throwable"].filter((name) => ownClassNames.has(name));
-  if (shadowed.length === 0) return source;
-  return source.replace(new RegExp(`\\b(?:${shadowed.join("|")})\\b`, "g"), (name) => SHADOWED_PREFIX + name);
+  return withLibraryNames(source, [...CLASSES.keys(), "Throwable"], ownClassNames);
 }
