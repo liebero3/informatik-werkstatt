@@ -809,6 +809,79 @@ const COURSE_ROLES_ASCENDING = [
 type CourseRole = (typeof COURSE_ROLES_ASCENDING)[number];
 
 /** Aborts the import with a dedicated error code; the transaction is rolled back. */
+interface LegacySchoolLookup {
+  readonly users: ReadonlyMap<string, number>;
+  readonly courses: ReadonlyMap<string, number>;
+}
+
+/**
+ * Schools of legacy accounts and courses. A row without a school of its own takes the
+ * one of the people in its course (or of the courses of the account), teachers first.
+ */
+function resolveLegacySchools(
+  srcUsers: readonly SqlRow[],
+  srcCourses: readonly SqlRow[],
+  srcMemberships: readonly SqlRow[],
+  ownSchoolIdOf: (row: SqlRow) => number | undefined,
+): LegacySchoolLookup {
+  const ownSchools = (rows: readonly SqlRow[]): Map<string, number> => {
+    const known = new Map<string, number>();
+    for (const row of rows) {
+      const schoolId = ownSchoolIdOf(row);
+      if (schoolId !== undefined) {
+        known.set(asString(row["id"]), schoolId);
+      }
+    }
+    return known;
+  };
+  const users = ownSchools(srcUsers);
+  const courses = ownSchools(srcCourses);
+
+  const rankOf = (role: unknown): number =>
+    COURSE_ROLES_ASCENDING.findIndex((r) => r === role);
+  const links = [
+    ...srcCourses.flatMap((c) => [
+      { course: c["id"], user: c["lehrkraft_id"], rank: rankOf("teacher") },
+      { course: c["id"], user: c["zweitlehrkraft_id"], rank: rankOf("co_teacher") },
+    ]),
+    ...srcMemberships.map((m) => ({
+      course: m["course_id"],
+      user: m["user_id"],
+      rank: rankOf(m["role"]),
+    })),
+    ...srcUsers.map((u) => ({
+      course: u["klasse_id"],
+      user: u["id"],
+      rank: rankOf("student"),
+    })),
+  ]
+    .map(({ course, user, rank }) => ({
+      course: asNullableString(course),
+      user: asNullableString(user),
+      rank,
+    }))
+    .sort((a, b) => b.rank - a.rank);
+
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const { course, user } of links) {
+      if (course === null || user === null) {
+        continue;
+      }
+      const ofCourse = courses.get(course);
+      const ofUser = users.get(user);
+      if (ofCourse === undefined && ofUser !== undefined) {
+        courses.set(course, ofUser);
+        changed = true;
+      } else if (ofUser === undefined && ofCourse !== undefined) {
+        users.set(user, ofCourse);
+        changed = true;
+      }
+    }
+  }
+  return { users, courses };
+}
+
 class ImportAbortError extends Error {
   readonly code: string;
 
@@ -2308,8 +2381,14 @@ export function importLegacyDatabase(
         throw new Error("The default school no longer exists in the target database");
       }
       const defaultSchoolId = defaultSchool.id;
-      const schoolIdOf = (row: SqlRow): number =>
-        mapper.get("schools", asString(row["school_id"])) ?? defaultSchoolId;
+      const legacySchools = resolveLegacySchools(
+        srcUsers,
+        srcCourses,
+        srcMemberships,
+        (row) => mapper.get("schools", asString(row["school_id"])),
+      );
+      const schoolIdOf = (table: keyof LegacySchoolLookup, row: SqlRow): number =>
+        legacySchools[table].get(asString(row["id"])) ?? defaultSchoolId;
       // Whatever hangs on a course or an account belongs to the same school: the
       // server denies access across schools.
       const selectSchoolId = {
@@ -2334,7 +2413,7 @@ export function importLegacyDatabase(
         `${schoolId}:${username.toLowerCase()}`;
       // Generated names must not take away a name that another legacy account has.
       const legacyUsernames = new Set(
-        srcUsers.map((u) => usernameKey(schoolIdOf(u), legacyUsername(u))),
+        srcUsers.map((u) => usernameKey(schoolIdOf("users", u), legacyUsername(u))),
       );
       const importedUserIds = new Set(
         srcUsers.map((u) => mapper.get("users", asString(u["id"]))),
@@ -2354,7 +2433,7 @@ export function importLegacyDatabase(
         if (!needsImport("users", u)) {
           continue;
         }
-        const schoolId = schoolIdOf(u);
+        const schoolId = schoolIdOf("users", u);
         const wantedUsername = legacyUsername(u);
         let username = wantedUsername;
         const holder = targetUsernames.get(usernameKey(schoolId, username));
@@ -2449,7 +2528,7 @@ export function importLegacyDatabase(
         if (!needsImport(srcCoursesTable!, c, "courses")) {
           continue;
         }
-        const schoolId = schoolIdOf(c);
+        const schoolId = schoolIdOf("courses", c);
         if (hasUnknownSchool(c)) {
           adjustRow(srcCoursesTable!, c, "reference_dropped", "school_id");
         }

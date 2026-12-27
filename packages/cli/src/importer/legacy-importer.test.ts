@@ -1134,6 +1134,65 @@ describe("Deterministic 1-Shot Legacy DB Importer", () => {
       ]);
     });
 
+    it.each([
+      ["courses", "school_id INTEGER, ", ""],
+      ["accounts", "", "school_id INTEGER, "],
+    ])("derives a missing school of %s from the people in the course", (_what, ofUser, ofClass) => {
+      const inUser = ofUser !== "";
+      const user = (id: number, school: number, username: string, klasse: number | null): Row => ({
+        id,
+        username,
+        klasse_id: klasse,
+        ...(inUser ? { school_id: school } : {}),
+      });
+      const klasse = (id: number, school: number, name: string, rest: Row = {}): Row => ({
+        id,
+        name,
+        ...rest,
+        ...(inUser ? {} : { school_id: school }),
+      });
+      const fx = setup(
+        `CREATE TABLE schools (id INTEGER PRIMARY KEY, slug TEXT, name TEXT);
+         CREATE TABLE users (id INTEGER PRIMARY KEY, ${ofUser}username TEXT, klasse_id INTEGER);
+         CREATE TABLE classes (id INTEGER PRIMARY KEY, ${ofClass}name TEXT, lehrkraft_id INTEGER,
+                               zweitlehrkraft_id INTEGER);
+         CREATE TABLE course_memberships (course_id INTEGER, user_id INTEGER, role TEXT);
+         CREATE TABLE assignments (id INTEGER PRIMARY KEY, course_id INTEGER, title TEXT);`,
+        {
+          schools: [
+            { id: 1, slug: "nord", name: "Nord" },
+            { id: 2, slug: "sued", name: "Sued" },
+          ],
+          users: [
+            user(1, 1, "nora", null),
+            user(2, 2, "sven", null),
+            user(3, 2, "sara", null),
+            user(4, 2, "silke", null),
+            user(5, 2, "sina", 5),
+          ],
+          classes: [
+            klasse(1, 1, "Nord", { lehrkraft_id: 1 }),
+            klasse(2, 2, "Lehrkraft", { lehrkraft_id: 2 }),
+            klasse(3, 2, "Zweitlehrkraft", { zweitlehrkraft_id: 3 }),
+            klasse(4, 2, "Mitgliedschaft"),
+            klasse(5, 2, "Klasse"),
+          ],
+          course_memberships: [{ course_id: 4, user_id: 4, role: "teacher" }],
+          assignments: [{ id: 1, course_id: 2, title: "Aufgabe" }],
+        },
+      );
+      expect(fx.run().errorMessage).toBeUndefined();
+      const schoolsOf = (table: string): unknown[] =>
+        fx
+          .query(
+            `SELECT s.name AS school FROM ${table} t JOIN schools s ON s.id = t.school_id ORDER BY t.id`,
+          )
+          .map((r) => r["school"]);
+      expect(schoolsOf("courses")).toEqual(["Nord", "Sued", "Sued", "Sued", "Sued"]);
+      expect(schoolsOf("users")).toEqual(["Nord", "Sued", "Sued", "Sued", "Sued"]);
+      expect(schoolsOf("assignments")).toEqual(["Sued"]);
+    });
+
     it("does not take a blank commit-pseudonym as proof of the same source", () => {
       const secrets = { server_secrets: [{ name: "commit-pseudonym", value_enc: " " }] };
       const fx = setup(SCHEMA, { ...LEON, ...secrets });
