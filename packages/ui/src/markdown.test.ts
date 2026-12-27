@@ -247,6 +247,25 @@ describe("Markdown lists", () => {
     ]);
   });
 
+  it("ends a code block only at a line that consists of the fence", () => {
+    const list = { type: "list", ordered: true, items: [[text("Danach")]] };
+    expect(parse("~~~text", "~~~ Abschnitt ~~~", "Hallo", "~~~", "1. Danach")).toEqual([
+      { type: "code_block", language: "text", code: "~~~ Abschnitt ~~~\nHallo" },
+      list,
+    ]);
+    expect(parse("```", "```x```", "```", "1. Danach")).toEqual([
+      { type: "code_block", language: "", code: "```x```" },
+      list,
+    ]);
+    expect(parse("1. ```", "   ```x```", "   `````", "2. Zwei")).toEqual([
+      {
+        type: "list",
+        ordered: true,
+        items: [[{ type: "code_block", language: "", code: "```x```" }], [text("Zwei")]],
+      },
+    ]);
+  });
+
   it("accepts a file name, a space or more than three characters at the opening fence", () => {
     const code = (language: string, value: string) => ({ type: "code_block", language, code: value });
     const list = { type: "list", ordered: true, items: [[text("Eins")]] };
@@ -364,6 +383,8 @@ describe("Markdown emphasis", () => {
     "f'a *b' und rb'c* d'",
     "*p*-1, *p*+1 und *p*.5",
     '*p*-1 und f"a *b" und f"c* d"',
+    "Muster **/**/*.java und SELECT *, a.* FROM t",
+    'x **= 2; s = "**" + "**" und {**a, **b}',
     "Nutze *args (siehe a* b) und **kw [x** y]",
     'x = *p + "c* d"',
   ])("keeps %s as plain text", (source) => {
@@ -432,6 +453,33 @@ describe("Markdown emphasis", () => {
     "*a **b ".repeat(5_000) + "b** a* ".repeat(5_000),
   ])("survives extremely nested emphasis (case %#)", (source) => {
     expect(() => markdownToText(source)).not.toThrow();
+  });
+
+  it.each([
+    ["Nutze ", ">= 50", " für bestanden."],
+    ["Beende Zeilen mit ", ";", " und Listen nicht."],
+    ["Das ", ",", "-Zeichen"],
+    ["Ein ", "“Zitat”", "."],
+    ["Öffne ", "(", " und schließe später."],
+    ["Klammer ", "]", ""],
+    ["Vergleiche ", "f'(x)", " mit x."],
+    ["Wort ", "u'", ", dann weiter"],
+    ["Ordner ", "src/", "."],
+    ["Teile mit (", "/", ")"],
+    ["Größe ", '5"', "!"],
+  ])("reads a free-standing bold passage whatever it contains (%s**%s**%s)", (before, content, after) => {
+    const once = [text(before), { type: "bold", children: [text(content)] }, ...(after === "" ? [] : [text(after)])];
+    const source = `${before}**${content}**${after}`;
+    expect(parseInlineMarkdown(source)).toEqual(once);
+    expect(inlineMarkdownToText(`${source} | ${source} | *kursiv*`)).toBe(
+      `${before}${content}${after} | ${before}${content}${after} | kursiv`,
+    );
+  });
+
+  it("ignores apostrophes that are never closed and primes", () => {
+    expect(inlineMarkdownToText("(z. B. *Rock 'n Roll*) und *f'(x)* und *g'(x)*, *u'* und *v'*")).toBe(
+      "(z. B. Rock 'n Roll) und f'(x) und g'(x), u' und v'",
+    );
   });
 
   it("nests bold and italic", () => {

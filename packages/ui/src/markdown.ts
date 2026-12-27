@@ -66,7 +66,9 @@ const OPERAND_START_RE = /^(?:[\p{L}_([`]|[-+.]?\p{N})/u;
 const OPERAND_END_RE = /[\p{L}\p{N}_)\]`]/u;
 const STRAIGHT_QUOTE_RE = /["']/;
 /** Python string prefix such as in `f"..."` and `rb'...'`. */
-const STRING_PREFIX_RE = /(?<![\p{L}\p{N}_])[bfru]{1,2}$/iu;
+const STRING_PREFIX_RE = /(?<![\p{L}\p{N}_])[bfr]{1,2}$/iu;
+/** Bold text without further asterisks or code. */
+const PLAIN_BOLD_RE = /\*\*([^\s*`]|[^\s*`][^*`]*[^\s*`])\*\*(?=\s|$|[-–—.,:;!?…)“”|](?!\p{N}))/uy;
 const WORD_RE = /^[\p{L}\p{N}_]+$/u;
 
 /** Bounds the nesting for input such as thousands of `> > > >` or `*a **b *c`. */
@@ -137,11 +139,14 @@ class ScopeTracker {
     } else if (ch === "“" || ch === "”") {
       this.close('"', index);
     } else if (STRAIGHT_QUOTE_RE.test(ch)) {
-      // `geht's` and `Jungs'` contain an apostrophe and `5"` a unit, but `f'...'` is a string.
+      // `geht's` and `f'(x)` contain an apostrophe and `5"` a unit, but `f'...'` is a string.
+      const next = this.input[index + 1] ?? "";
+      const startsString =
+        /[\p{L}\p{N}_{]/u.test(next) &&
+        STRING_PREFIX_RE.test(this.input.slice(Math.max(0, index - 3), index));
       const afterWord =
-        (ch === "'" ? WORD_RE : /\d/).test(this.input[index - 1] ?? "") &&
-        !STRING_PREFIX_RE.test(this.input.slice(Math.max(0, index - 3), index));
-      const isApostrophe = ch === "'" && afterWord && WORD_RE.test(this.input[index + 1] ?? "");
+        (ch === "'" ? WORD_RE : /\d/).test(this.input[index - 1] ?? "") && !startsString;
+      const isApostrophe = ch === "'" && afterWord && WORD_RE.test(next);
       if (this.isQuoteOpen(ch) && !isApostrophe) {
         this.close(ch, index);
       } else if (!afterWord) {
@@ -158,8 +163,10 @@ class ScopeTracker {
 
   private close(closer: string, index: number): void {
     const start = this.open.findLastIndex((scope) => scope.closer === closer);
-    for (const scope of start === -1 ? [] : this.open.splice(start)) {
-      scope.end = index;
+    if (start > 0) {
+      // Pairs inside that are still open were none, as in `(Rock 'n Roll)`.
+      this.open[start]!.end = index;
+      this.open.length = start;
     }
   }
 }
@@ -217,6 +224,32 @@ function classifyMarker(
   };
 }
 
+function isBalanced(text: string): boolean {
+  const open: string[] = [];
+  for (const ch of text) {
+    const closer = BRACKET_CLOSERS[ch];
+    if (closer !== undefined) {
+      open.push(closer);
+    } else if (/[)\]}]/.test(ch) && open.pop() !== ch) {
+      return false;
+    }
+  }
+  return open.length === 0 && text.split('"').length % 2 === 1;
+}
+
+/**
+ * Returns the content of a bold passage that stands free at `index`, such as `**f'(x)**`,
+ * `**>= 50**` or `**(**`. It is bold whatever it contains unless it cuts brackets or strings apart.
+ */
+function matchPlainBold(input: string, index: number): string | null {
+  if (/[^\s(]/.test(input[index - 1] ?? "")) {
+    return null;
+  }
+  PLAIN_BOLD_RE.lastIndex = index;
+  const content = PLAIN_BOLD_RE.exec(input)?.[1] ?? "";
+  return content !== "" && (isBalanced(content) || !/[\p{L}\p{N}\s]/u.test(content)) ? content : null;
+}
+
 function appendNode<T extends { readonly type: string }>(
   target: (T | MarkdownInlineNode)[],
   node: MarkdownInlineNode,
@@ -249,6 +282,12 @@ function tokenizeInline(input: string): InlineToken[] {
     }
 
     // Bold and italic: **text**, *text*
+    const plainBold = ch === "*" ? matchPlainBold(input, i) : null;
+    if (plainBold !== null) {
+      tokens.push({ type: "bold", children: parseInlineMarkdown(plainBold) });
+      i += plainBold.length + 4;
+      continue;
+    }
     if (ch === "*") {
       const start = i;
       while (input[i] === "*") {
@@ -310,7 +349,7 @@ function matchMarkers(tokens: readonly InlineToken[]): void {
     if (token.type !== "marker") {
       continue;
     }
-    while ((open.at(-1)?.scope.end ?? Infinity) < token.position) {
+    while (open.length > 0 && closedScope(open.at(-1)!).end < token.position) {
       open.pop();
     }
     const scope = closedScope(token);
@@ -472,6 +511,11 @@ const ORDERED_ITEM_RE = /^\s*(\d{1,9})\.\s+(.+)$/;
 const FENCE_RE = /^(`{3,}|~{3,})([^`~]*)$/;
 /** A code fence may open directly after list markers, as in `` 1. ```python ``. */
 const FENCE_IN_ITEM_RE = /^\s*(?:(?:[-*]|\d{1,9}\.)\s+)*(`{3,}|~{3,})[^`~]*$/;
+/** A code block ends at a line that consists of its fence: `` ```x``` `` inside of it is code. */
+function isClosingFence(trimmed: string, fence: string): boolean {
+  return trimmed.startsWith(fence) && trimmed.replaceAll(fence[0]!, "") === "";
+}
+
 /** Sub-tasks such as `a) …` and `1) …` start on their own line. */
 const SUBTASK_LINE_RE = /^\s*(?:[a-zA-Z]|\d{1,3})\)\s+\S/;
 // `>=` and the Python prompt `>>>` at the start of a line are content, not quote markers.
@@ -563,7 +607,7 @@ function collectListItemBody(
     const line = lines[i] ?? "";
     const trimmed = line.trim();
     if (fence !== undefined) {
-      fence = trimmed.startsWith(fence) ? undefined : fence;
+      fence = isClosingFence(trimmed, fence) ? undefined : fence;
     } else if (trimmed.length === 0) {
       continue;
     } else if (isListItemContinuation(line, markerLine)) {
@@ -681,7 +725,7 @@ function parseBlocks(lines: readonly string[], context: BlockContext): MarkdownB
       const language = /^[\w+#.-]*/.exec((fenceMatch[2] ?? "").trim())?.[0] ?? "";
       const fenceStart = i;
       i += 1;
-      while (i < lines.length && !(lines[i] ?? "").trim().startsWith(fence)) {
+      while (i < lines.length && !isClosingFence((lines[i] ?? "").trim(), fence)) {
         i += 1;
       }
       // The fence line takes part so that only its own indentation is removed from the code.
