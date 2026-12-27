@@ -22,6 +22,7 @@ export interface StructureProblem {
 /** Methods every enum gets from Java and cannot declare itself (JLS §8.9.2). */
 const ENUM_METHODS: ReadonlySet<string> = new Set([
   "values()", "valueOf(String)", "name()", "ordinal()", "equals(Object)", "hashCode()", "clone()", "finalize()", "getDeclaringClass()",
+  "describeConstable()",
 ]);
 
 /** Names of methods that every object has; the method of a component would replace them (JLS §8.10.1). */
@@ -82,7 +83,7 @@ export function findDeclarationProblems(cls: ClassSymbol, node: SyntaxNode): rea
   if (cls.isEnum) {
     for (const method of cls.methods) {
       const signature = signatureOf(method.name, method.params);
-      if (!ENUM_METHODS.has(signature) && signature !== `compareTo(${cls.name})`) continue;
+      if (!ENUM_METHODS.has(signature) && ![cls.name, "Object"].some((type) => signature === `compareTo(${type})`)) continue;
       report(method, "JLS §8.9.2", `'${signature}' gibt es in jedem Enum schon.`, "Java erlaubt hier keine eigene Fassung. Gib deiner Methode einen anderen Namen.");
     }
   }

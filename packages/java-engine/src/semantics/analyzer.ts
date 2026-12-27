@@ -249,8 +249,8 @@ export type BuiltinClassName = (typeof BUILTIN_CLASSES)[number];
 const BUILTIN_CLASS_NAMES: ReadonlySet<string> = new Set(BUILTIN_CLASSES);
 
 /** The exception classes that can be named, each with its superclass. */
-const BUILTIN_EXCEPTIONS: ReadonlyMap<string, string> = new Map([
-  ["Exception", "Object"],
+const BUILTIN_EXCEPTIONS: ReadonlyMap<string, string | null> = new Map([
+  ["Exception", null],
   ["RuntimeException", "Exception"],
   ["ArithmeticException", "RuntimeException"],
   ["IllegalArgumentException", "RuntimeException"],
@@ -1050,14 +1050,31 @@ function opennessOf(node: SyntaxNode): "sealed" | "non-sealed" | null {
   return words.includes("non") ? "non-sealed" : "sealed";
 }
 
-/** Methods every object has from `Object`, with the type they return. */
-const OBJECT_METHOD_TYPES: ReadonlyMap<string, JavaType> = new Map([
-  ["equals(Object)", TYPE_BOOLEAN],
-  ["hashCode()", TYPE_INT],
-  ["toString()", TYPE_STRING],
+type Overridden = Pick<MethodSymbol, "className" | "returnType" | "isStatic" | "isFinal" | "visibility">;
+
+function inObject(returnType: JavaType, rest: Pick<Overridden, "isFinal" | "visibility"> = {}): Overridden {
+  return { className: "Object", returnType, isStatic: false, visibility: "public", ...rest };
+}
+
+/** The methods every object has from `Object`. The workshop only runs some of them, see `OBJECT_METHODS`. */
+const DECLARED_IN_OBJECT: ReadonlyMap<string, Overridden> = new Map([
+  ["equals(Object)", inObject(TYPE_BOOLEAN)],
+  ["hashCode()", inObject(TYPE_INT)],
+  ["toString()", inObject(TYPE_STRING)],
+  ["clone()", inObject(TYPE_OBJECT, { visibility: "protected" })],
+  ["finalize()", inObject(TYPE_VOID, { visibility: "protected" })],
+  ["getClass()", inObject(TYPE_OBJECT, { isFinal: true })],
+  ["notify()", inObject(TYPE_VOID, { isFinal: true })],
+  ["notifyAll()", inObject(TYPE_VOID, { isFinal: true })],
+  ["wait()", inObject(TYPE_VOID, { isFinal: true })],
+  ["wait(long)", inObject(TYPE_VOID, { isFinal: true })],
+  ["wait(long,int)", inObject(TYPE_VOID, { isFinal: true })],
 ]);
 
-type Overridden = Pick<MethodSymbol, "className" | "returnType" | "isStatic" | "isFinal" | "visibility">;
+/** Those a class may replace and an interface may declare again without adding anything (JLS §9.2). */
+const PUBLIC_OBJECT_METHODS: ReadonlySet<string> = new Set(
+  [...DECLARED_IN_OBJECT].flatMap(([signature, m]) => (m.visibility === "public" && m.isFinal !== true ? [signature] : [])),
+);
 
 /** Why `method`, which returns `own`, cannot take the place of `inherited` in objects of `cls`. */
 function findOverridingProblem(
@@ -1067,8 +1084,8 @@ function findOverridingProblem(
   inherited: Overridden,
   isSubtype: SubtypePredicate,
 ): OverridingProblem | null {
-  if (method.isStatic !== inherited.isStatic) return { kind: "static", isStatic: method.isStatic };
   if (inherited.isFinal === true) return { kind: "final" };
+  if (method.isStatic !== inherited.isStatic) return { kind: "static", isStatic: method.isStatic };
   if (cls.isInterface && inherited.className === "Object" && hasBody(method)) return { kind: "default" };
   const { visibility = "public" } = inherited;
   if (VISIBILITIES.indexOf(method.visibility ?? "public") < VISIBILITIES.indexOf(visibility)) {
@@ -2320,30 +2337,29 @@ class SemanticAnalyzer {
     }
   }
 
+  /** Name of the direct superclass, or `null` if it is just `Object`. */
+  private superClassOf(name: string): string | null {
+    const cls = this.classes.get(name);
+    if (cls !== undefined) return cls.superClassName;
+    let superName = BUILTIN_EXCEPTIONS.get(name) ?? null;
+    // The learner's own class `RuntimeException` is another one than that of Java.
+    while (superName !== null && this.classes.has(superName)) superName = BUILTIN_EXCEPTIONS.get(superName) ?? null;
+    return superName;
+  }
+
   private isSubtype(subClassName: string, superClassName: string): boolean {
     if (subClassName === superClassName) return true;
     if (superClassName === "Object") return true;
-    if (BUILTIN_EXCEPTIONS.has(superClassName) && !this.classes.has(superClassName) && !this.classes.has(subClassName)) {
-      let name = BUILTIN_EXCEPTIONS.get(subClassName);
-      while (name !== undefined && name !== superClassName) name = BUILTIN_EXCEPTIONS.get(name);
-      return name !== undefined;
-    }
     const visited = new Set<string>();
     const queue: string[] = [subClassName];
     while (queue.length > 0) {
-      const curName = queue.shift()!;
-      if (visited.has(curName)) continue;
-      visited.add(curName);
-      const cur = this.classes.get(curName);
-      if (cur === undefined) continue;
-      if (cur.superClassName !== null) {
-        if (cur.superClassName === superClassName) return true;
-        queue.push(cur.superClassName);
-      }
-      for (const iface of cur.interfaceNames) {
-        if (iface === superClassName) return true;
-        queue.push(iface);
-      }
+      const name = queue.shift()!;
+      if (visited.has(name)) continue;
+      visited.add(name);
+      const superName = this.superClassOf(name);
+      const superNames = [...(superName !== null ? [superName] : []), ...(this.classes.get(name)?.interfaceNames ?? [])];
+      if (superNames.includes(superClassName)) return true;
+      queue.push(...superNames);
     }
     return false;
   }
@@ -2542,7 +2558,7 @@ class SemanticAnalyzer {
       for (const m of superCls.methods) {
         const sig = methodSignatureKey(m.name, m.params);
         if (m.isStatic || m.isPrivate === true || reported.has(sig)) continue;
-        if (superCls.isInterface && OBJECT_METHOD_TYPES.has(sig)) continue;
+        if (superCls.isInterface && PUBLIC_OBJECT_METHODS.has(sig)) continue;
         const target = this.methodResolver.resolve(cls.name, m);
         if (target?.isAbstract === true) open.add(this.methodResolver.signatureSeenFrom(cls.name, m));
         const hasTarget = target !== null && (hasBody(target) || target.isAbstract !== true);
@@ -2593,23 +2609,36 @@ class SemanticAnalyzer {
     const lineIndex = this.lineIndices.get(cls.uri)!;
     const isSub = (a: string, b: string): boolean => this.isSubtype(a, b);
     const reported = new Set<MethodSymbol>();
-    const check = (method: MethodSymbol, inherited: Overridden): void => {
-      const returnType = this.methodResolver.typeSeenFrom(cls.name, method.className, method.returnType);
-      const problem = findOverridingProblem(cls, method, returnType, inherited, isSub);
-      if (problem === null || reported.has(method)) return;
+    const report = (method: MethodSymbol, inheritedFrom: string, problem: OverridingProblem): void => {
+      if (reported.has(method)) return;
       reported.add(method);
       const isOwn = method.className === cls.name;
       this.diagnostics.push(
         diagInvalidOverride(
           cls.uri, isOwn ? method.span : cls.span, lineIndex, displaySignature(method), method.className,
-          inherited.className, problem, isOwn ? method.nodeId : cls.nodeId,
+          inheritedFrom, problem, isOwn ? method.nodeId : cls.nodeId,
         ),
       );
     };
+    const check = (method: MethodSymbol, inherited: Overridden): void => {
+      const returnType = this.methodResolver.typeSeenFrom(cls.name, method.className, method.returnType);
+      const problem = findOverridingProblem(cls, method, returnType, inherited, isSub);
+      if (problem !== null) report(method, inherited.className, problem);
+    };
     for (const m of cls.methods) {
-      const returnType = OBJECT_METHOD_TYPES.get(methodSignatureKey(m.name, m.params));
-      if (returnType !== undefined) {
-        check(m, { className: "Object", returnType, isStatic: false, isFinal: false, visibility: "public" });
+      const inherited = this.methodOfObject(cls, m);
+      if (inherited !== undefined) check(m, inherited);
+      const type = m.name === "equals" && m.params.length === 1 ? m.params[0]!.type : TYPE_ERROR;
+      if (type.kind === "class" && type.name === "Object" && type.typeParam !== undefined) {
+        this.diagnostics.push(
+          diagNotAllowed(cls.uri, lineIndex, {
+            span: m.span,
+            nodeId: m.nodeId,
+            headline: `'${displaySignature(m)}' und 'equals(Object)' sind für Java dieselbe Methode.`,
+            message: "Ersetzt wird die Methode aus 'Object' damit aber nicht. Schreibe 'equals(Object o)'.",
+            jlsRef: "JLS §8.4.2",
+          }),
+        );
       }
     }
     for (const superCls of this.classes.values()) {
@@ -2620,7 +2649,14 @@ class SemanticAnalyzer {
         const method =
           this.methodResolver.findInClasses(cls.name, sig) ??
           (m.isStatic ? null : this.methodResolver.resolve(cls.name, m));
-        if (method === null || method.className === m.className) continue;
+        if (method === null) continue;
+        const { visibility } = this.methodOfObject(cls, method) ?? {};
+        if (visibility === "protected" && this.classes.get(method.className)?.isInterface === true) {
+          // The class has `clone()` from `Object`, which cannot be the public one of the interface.
+          if (cls.isAbstract === true || hasBody(method)) report(method, "Object", { kind: "visibility", needed: "public" });
+          continue;
+        }
+        if (method.className === m.className) continue;
         // Classes of the library fit among themselves.
         if (method.uri.startsWith("stdlib:")) continue;
         if (!hasBody(method) && !hasBody(m) && this.fitTogether(cls, [method, ...this.methodResolver.interfaceMethods(cls.name, m)])) {
@@ -2629,6 +2665,12 @@ class SemanticAnalyzer {
         check(method, { ...m, returnType: this.methodResolver.typeSeenFrom(cls.name, m.className, m.returnType) });
       }
     }
+  }
+
+  /** The method of `Object` with the signature of `method`. An interface only has the public ones (JLS §9.2). */
+  private methodOfObject(cls: ClassSymbol, method: MethodSymbol): Overridden | undefined {
+    const found = DECLARED_IN_OBJECT.get(methodSignatureKey(method.name, method.params));
+    return cls.isInterface && found?.visibility !== "public" ? undefined : found;
   }
 
   /** Of methods without a body that a class only inherits, one has to fit all others (JLS §8.4.8.3). */
@@ -2641,7 +2683,7 @@ class SemanticAnalyzer {
 
   private overridesNothing(cls: ClassSymbol, method: MethodSymbol): boolean {
     if (method.isStatic) return true;
-    if (OBJECT_METHOD_TYPES.has(methodSignatureKey(method.name, method.params))) return false;
+    if (this.methodOfObject(cls, method) !== undefined) return false;
     // A record has a method for each component.
     if (cls.recordComponents?.some((c) => c.name === method.name) && method.params.length === 0) return false;
     const superClasses = [...this.classes.values()].filter((c) => c !== cls && this.isSubtype(cls.name, c.name));
@@ -3902,7 +3944,8 @@ class SemanticAnalyzer {
 
   private findInSuperclasses<T>(type: JavaType, find: (cls: ClassSymbol) => T | undefined): T | undefined {
     for (const name of this.superTypesOf(type)) {
-      const found = find(this.classes.get(name)!);
+      const cls = this.classes.get(name);
+      const found = cls && find(cls);
       if (found !== undefined) return found;
     }
     return undefined;
@@ -4454,7 +4497,7 @@ class SemanticAnalyzer {
         }
         if (this.reportPrivateMethod(node, recvType, methodName, memberTok.span)) return TYPE_ERROR;
 
-        const signature = [...OBJECT_METHOD_TYPES.keys()].find((key) => key.startsWith(`${methodName}(`));
+        const signature = [...PUBLIC_OBJECT_METHODS].find((key) => key.startsWith(`${methodName}(`));
         const isQualifiedSuper = qualifiedSelfKeyword(recvNode)?.kind === TokenKind.SuperKeyword;
         const isInterfaceSuper = isQualifiedSuper && this.classes.get(recvType.name)?.isInterface === true;
         const isSuper = isQualifiedSuper || recvNode.kind === SyntaxKind.SuperExpr;
@@ -4467,7 +4510,7 @@ class SemanticAnalyzer {
         }
         const withoutBody = isInterfaceSuper
           ? this.findInSuperclasses(recvType, (c) =>
-              c.methods.find((m) => m.name === methodName && OBJECT_METHOD_TYPES.has(methodSignatureKey(m.name, m.params))),
+              c.methods.find((m) => m.name === methodName && PUBLIC_OBJECT_METHODS.has(methodSignatureKey(m.name, m.params))),
             )
           : undefined;
         if (withoutBody !== undefined) {
@@ -4964,7 +5007,7 @@ class SemanticAnalyzer {
       const isLibraryClass = cls === undefined || cls.uri.startsWith("stdlib:");
       if (isLibraryClass && isJavaApiMethod(current, methodName, kind)) return current;
       if (cls?.isEnum && isJavaApiMethod("Enum", methodName, kind)) return "Enum";
-      current = cls?.superClassName ?? null;
+      current = this.superClassOf(current);
     }
     return isJavaApiMethod("Object", methodName, kind) ? "Object" : null;
   }
@@ -5016,7 +5059,7 @@ class SemanticAnalyzer {
         if (!isOwn && (m.isPrivate === true || (cur.isInterface && m.isStatic))) continue;
         if (m.isPrivate === true && !this.canAccessPrivate(curName)) continue;
         // `String toString();` in an interface adds nothing to the method every object has (JLS §9.2).
-        if (cur.isInterface && !hasBody(m) && OBJECT_METHOD_TYPES.has(methodSignatureKey(m.name, m.params))) continue;
+        if (cur.isInterface && !hasBody(m) && PUBLIC_OBJECT_METHODS.has(methodSignatureKey(m.name, m.params))) continue;
         const sig = this.paramTypes(receiver, m).map(typeToString).join(",");
         const known = result.get(sig);
         if (known === undefined || this.isSubtype(curName, known.className) || this.isPreferred(receiver, m, known)) {
@@ -5928,11 +5971,12 @@ class SemanticAnalyzer {
     const classNames: string[] = [];
     const interfaceNames: string[] = [];
     const visit = (name: string, target: string[]): void => {
-      const cls = this.classes.get(name);
-      if (cls === undefined || target.includes(name)) return;
+      const isKnown = this.classes.has(name) || BUILTIN_EXCEPTIONS.has(name);
+      if (!isKnown || target.includes(name)) return;
       target.push(name);
-      for (const iface of cls.interfaceNames) visit(iface, interfaceNames);
-      if (cls.superClassName !== null) visit(cls.superClassName, target);
+      for (const iface of this.classes.get(name)?.interfaceNames ?? []) visit(iface, interfaceNames);
+      const superName = this.superClassOf(name);
+      if (superName !== null) visit(superName, target);
     };
     for (const name of classNamesOf(type)) visit(name, classNames);
     return [...new Set([...classNames, ...interfaceNames])];
