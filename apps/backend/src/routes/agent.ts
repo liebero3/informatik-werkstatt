@@ -64,7 +64,6 @@ import {
   type Redaction,
 } from "../agent/pii-filter.js";
 import { readStarterFiles } from "../courses/assignment-files.js";
-import type { ReportFilter } from "../grader/verification-runs.js";
 
 const K_ANONYMITY_MIN_COHORT = 5;
 
@@ -365,7 +364,7 @@ interface PseudonymizedSubmission {
   /** Replaces names in other texts about this submission. */
   readonly redactText: (text: string) => string;
   /** The same for the results of an earlier check. */
-  readonly reportFilter: ReportFilter;
+  readonly createReportFilter: SubmissionPseudonymizer["createReportFilter"];
 }
 
 interface SubmissionFile {
@@ -427,10 +426,7 @@ export function createSubmissionReader(
     return {
       files,
       redactText: (text) => pseudonymizer.redactText(text),
-      reportFilter: {
-        text: (text) => pseudonymizer.redactReport(text),
-        path: (path) => pseudonymizer.redactReportPath(path),
-      },
+      createReportFilter: (texts, paths) => pseudonymizer.createReportFilter(texts, paths),
     };
   };
 }
@@ -538,7 +534,7 @@ function createHintWriter(
 ): (workspaceId: number, hint: AgentHintInput) => { ok: true; hint: StoredHint } | Rejection {
   const workspaceStmt = db.prepare(
     `SELECT w.owner_id, w.assignment_id, w.is_folder, w.exam_attempt_id,
-            ex.state AS exam_state, ${AI_OPT_OUT_SQL} AS ai_opt_out
+            ex.state AS exam_state, ${LEARNER_SQL} AS is_learner, ${AI_OPT_OUT_SQL} AS ai_opt_out
        FROM workspaces w
        LEFT JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
        LEFT JOIN exams ex ON ex.id = ea.exam_id
@@ -564,11 +560,13 @@ function createHintWriter(
           is_folder: number;
           exam_attempt_id: number | null;
           exam_state: string | null;
+          is_learner: number;
           ai_opt_out: number;
         }
       | undefined;
     if (
       ws === undefined ||
+      ws.is_learner !== 1 ||
       ws.is_folder !== 0 ||
       ws.assignment_id !== assignment.id ||
       (ws.exam_attempt_id !== null && ws.exam_state !== "archived")
@@ -1282,6 +1280,7 @@ export function registerAgentRoutes(
                 AND wi.author_kind = 'agent'
                 AND wi.author_key_id = ?
                 AND (w.exam_attempt_id IS NULL OR ex.state = 'archived')
+                AND ${LEARNER_SQL}
                 AND NOT ${AI_OPT_OUT_SQL}
               ORDER BY wi.workspace_id ASC, wi.number ASC`,
           )
@@ -1405,7 +1404,8 @@ export function registerAgentRoutes(
       const txResult = dbManager.writeTx((db) => {
         const wsStmt = db.prepare(
           `SELECT w.owner_id, w.assignment_id, w.showcase_opt_out, w.exam_attempt_id,
-                  ex.state AS exam_state, ${AI_OPT_OUT_SQL} AS ai_opt_out
+                  ex.state AS exam_state, ${LEARNER_SQL} AS is_learner,
+                  ${AI_OPT_OUT_SQL} AS ai_opt_out
              FROM workspaces w
              LEFT JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
              LEFT JOIN exams ex ON ex.id = ea.exam_id
@@ -1420,12 +1420,14 @@ export function registerAgentRoutes(
                 showcase_opt_out: number;
                 exam_attempt_id: number | null;
                 exam_state: string | null;
+                is_learner: number;
                 ai_opt_out: number;
               }
             | undefined;
 
           if (
             ws === undefined ||
+            ws.is_learner !== 1 ||
             ws.assignment_id !== assignment.id ||
             (ws.exam_attempt_id !== null && ws.exam_state !== "archived")
           ) {
@@ -1614,6 +1616,8 @@ export function registerAgentRoutes(
           .prepare(
             `SELECT COUNT(vr.id) AS run_count,
                     COUNT(CASE WHEN vr.overall > 0 THEN 1 END) AS tested_runs,
+                    COUNT(CASE WHEN vr.overall = 0 AND vr.error_text IS NOT NULL THEN 1 END)
+                      AS aborted_runs,
                     SUM(CASE WHEN vr.overall > 0 AND vr.failed = 0 THEN 1 ELSE 0 END) AS passed_runs
                FROM verification_runs vr
                JOIN workspaces w ON w.id = vr.workspace_id
@@ -1627,6 +1631,7 @@ export function registerAgentRoutes(
           .get(assignment.id) as {
           run_count: number;
           tested_runs: number;
+          aborted_runs: number;
           passed_runs: number | null;
         };
 
@@ -1636,6 +1641,7 @@ export function registerAgentRoutes(
           optedOutCount: wsAgg.opted_out_count ?? 0,
           verificationRunCount: verifAgg.run_count,
           testedRuns: verifAgg.tested_runs,
+          abortedRuns: verifAgg.aborted_runs,
           passedRuns: verifAgg.passed_runs ?? 0,
         };
       });
@@ -1657,8 +1663,12 @@ export function registerAgentRoutes(
         submissionCount: stats.submissionCount,
         optedOutCount: stats.optedOutCount,
         verificationRunCount: stats.verificationRunCount,
-        // Of the runs that got as far as a test: many assignments have none.
-        passRate: stats.testedRuns > 0 ? stats.passedRuns / stats.testedRuns : null,
+        // Many assignments have no tests: there, no run says anything. Otherwise a run that ended
+        // before the tests has not passed them.
+        passRate:
+          stats.testedRuns > 0
+            ? stats.passedRuns / (stats.testedRuns + stats.abortedRuns)
+            : null,
       });
     },
   );
