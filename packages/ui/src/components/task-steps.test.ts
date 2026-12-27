@@ -140,6 +140,8 @@ describe("task-steps extraction (#119)", () => {
       ["3.", "Titel", 4],
     ]);
     expect(steps("```python", "~~~x", "```", "1. Danach")).toEqual([["1.", "Danach", 4]]);
+    expect(steps('```python title="a.py"', "# x", "```", "1. Danach")).toEqual([["1.", "Danach", 4]]);
+    expect(steps("``` python", "# x", "```", "1. Danach")).toEqual([["1.", "Danach", 4]]);
   });
 
   it("keeps the number of an item whose text starts with a sub-task marker", () => {
@@ -153,6 +155,16 @@ describe("task-steps extraction (#119)", () => {
 
   it("numbers steps like the task text when every item starts with 1.", () => {
     expect(extractTaskSteps("1. a\n1. b\n\n5. c\n5. d").map((s) => s.label)).toEqual(["1.", "2.", "5.", "6."]);
+  });
+
+  it("separates a small heading from the text directly below it", () => {
+    const steps = extractTaskSteps("#### Teil A\nLies die Zahlen\nein.\n##### Teil B\na) erster");
+    expect(steps.map((s) => [s.kind, s.text, s.lineNumber])).toEqual([
+      ["heading", "Teil A", 1],
+      ["paragraph", "Lies die Zahlen ein.", 2],
+      ["heading", "Teil B", 4],
+      ["lettered", "erster", 5],
+    ]);
   });
 
   it("navigates adjacent steps safely and finds steps by id", () => {

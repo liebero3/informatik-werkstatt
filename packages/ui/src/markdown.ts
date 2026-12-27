@@ -65,15 +65,18 @@ const OPERAND_START_RE = /^(?:[\p{L}_([`]|[-+.]?\p{N})/u;
 /** End of an operand: a word, bracket or code span. */
 const OPERAND_END_RE = /[\p{L}\p{N}_)\]`]/u;
 const STRAIGHT_QUOTE_RE = /["']/;
+/** Python string prefix such as in `f"..."` and `rb'...'`. */
+const STRING_PREFIX_RE = /(?<![\p{L}\p{N}_])[bfru]{1,2}$/iu;
 const WORD_RE = /^[\p{L}\p{N}_]+$/u;
 
 /** Bounds the nesting for input such as thousands of `> > > >` or `*a **b *c`. */
 const MAX_NESTING = 16;
 const MAX_SCOPES = 64;
 
-/** A pair of brackets or quotes. Emphasis never reaches out of it: `f(*args) und *alle*`. */
+/** A pair of brackets or quotes. Emphasis never crosses it: `f(*args) und *alle*`. */
 interface Scope {
   readonly closer: string;
+  readonly parent: Scope | null;
   /** Position of the closing character; infinite as long as there is none. */
   end: number;
 }
@@ -106,7 +109,7 @@ type InlineToken = MarkdownInlineNode | EmphasisMarker;
  */
 class ScopeTracker {
   private readonly input: string;
-  private readonly open: Scope[] = [{ closer: "", end: Infinity }];
+  private readonly open: Scope[] = [{ closer: "", parent: null, end: Infinity }];
 
   constructor(input: string) {
     this.input = input;
@@ -134,8 +137,11 @@ class ScopeTracker {
     } else if (ch === "“" || ch === "”") {
       this.close('"', index);
     } else if (STRAIGHT_QUOTE_RE.test(ch)) {
-      const afterWord = WORD_RE.test(this.input[index - 1] ?? "");
-      const isApostrophe = afterWord && WORD_RE.test(this.input[index + 1] ?? "");
+      // `geht's` and `Jungs'` contain an apostrophe and `5"` a unit, but `f'...'` is a string.
+      const afterWord =
+        (ch === "'" ? WORD_RE : /\d/).test(this.input[index - 1] ?? "") &&
+        !STRING_PREFIX_RE.test(this.input.slice(Math.max(0, index - 3), index));
+      const isApostrophe = ch === "'" && afterWord && WORD_RE.test(this.input[index + 1] ?? "");
       if (this.isQuoteOpen(ch) && !isApostrophe) {
         this.close(ch, index);
       } else if (!afterWord) {
@@ -145,9 +151,8 @@ class ScopeTracker {
   }
 
   private start(closer: string): void {
-    this.open.push({ closer, end: Infinity });
-    if (this.open.length > MAX_SCOPES) {
-      this.open.splice(1, 1);
+    if (this.open.length < MAX_SCOPES) {
+      this.open.push({ closer, parent: this.current(), end: Infinity });
     }
   }
 
@@ -288,6 +293,15 @@ function tokenizeInline(input: string): InlineToken[] {
   return tokens;
 }
 
+/** Innermost pair around the marker; brackets and quotes that are never closed do not count. */
+function closedScope(marker: EmphasisMarker): Scope {
+  let scope = marker.scope;
+  while (scope.end === Infinity && scope.parent !== null) {
+    scope = scope.parent;
+  }
+  return scope;
+}
+
 /** Pairs start and end markers. An end marker belongs to the nearest start it fits. */
 function matchMarkers(tokens: readonly InlineToken[]): void {
   let open: EmphasisMarker[] = [];
@@ -299,9 +313,12 @@ function matchMarkers(tokens: readonly InlineToken[]): void {
     while ((open.at(-1)?.scope.end ?? Infinity) < token.position) {
       open.pop();
     }
+    const scope = closedScope(token);
     while (token.canEnd && token.unused > 0) {
       const isBold = token.unused === 2 || (token.unused === 3 && open.at(-1)?.unused !== 1);
-      const index = open.findLastIndex(({ unused }) => (isBold ? unused >= 2 : unused !== 2));
+      const index = open.findLastIndex(
+        (start) => (isBold ? start.unused >= 2 : start.unused !== 2) && closedScope(start) === scope,
+      );
       const start = open[index];
       if (start === undefined) {
         break;
@@ -342,8 +359,8 @@ function surroundsJoinedWord(tokens: readonly InlineToken[], index: number, insi
     return (
       end.length >= marker.length &&
       (word?.type === "code" || (word?.type === "text" && WORD_RE.test(word.value))) &&
-      // `*p*2` and `[*a*n]` are products.
-      !/^\p{N}/u.test(textAfter) &&
+      // `*p*2`, `*p*-1` and `[*a*n]` are calculations.
+      !/^[-+.]?\p{N}/u.test(textAfter) &&
       !(marker.length === 1 && marker.scope.closer !== "")
     );
   }
@@ -451,13 +468,14 @@ export function markdownToText(source: string): string {
 const HEADING_RE = /^(#{1,3})\s+(.+)$/;
 const UNORDERED_ITEM_RE = /^\s*[-*]\s+(.+)$/;
 const ORDERED_ITEM_RE = /^\s*(\d{1,9})\.\s+(.+)$/;
-const FENCE_RE = /^(```|~~~)([a-zA-Z0-9_-]*)\s*$/;
+/** Opening fence with an optional language and title, as in `` ```python title="a.py" ``. */
+const FENCE_RE = /^(`{3,}|~{3,})([^`~]*)$/;
 /** A code fence may open directly after list markers, as in `` 1. ```python ``. */
-const FENCE_IN_ITEM_RE = /^\s*(?:(?:[-*]|\d{1,9}\.)\s+)*(```|~~~)[a-zA-Z0-9_-]*\s*$/;
-/** Sub-tasks such as `a) …` start on their own line. */
-const LETTERED_LINE_RE = /^\s*[a-zA-Z]\)\s+\S/;
+const FENCE_IN_ITEM_RE = /^\s*(?:(?:[-*]|\d{1,9}\.)\s+)*(`{3,}|~{3,})[^`~]*$/;
+/** Sub-tasks such as `a) …` and `1) …` start on their own line. */
+const SUBTASK_LINE_RE = /^\s*(?:[a-zA-Z]|\d{1,3})\)\s+\S/;
 // `>=` and the Python prompt `>>>` at the start of a line are content, not quote markers.
-const QUOTE_RE = /^\s*>(?![>=])\s?(.*)$/;
+const QUOTE_RE = /^\s*>(?!>?=|>>)\s?(.*)$/;
 
 /** Returns the content of a `> quoted` line, or `null` if the line is not a quote. */
 function matchQuoteLine(line: string): string | null {
@@ -523,7 +541,7 @@ function isPlainTextLine(line: string): boolean {
 
 /** Whether `line` continues the paragraph above it. */
 function continuesParagraph(line: string): boolean {
-  return isPlainTextLine(line) && !LETTERED_LINE_RE.test(line);
+  return isPlainTextLine(line) && !SUBTASK_LINE_RE.test(line);
 }
 
 function parseTextLines(lines: readonly string[]): MarkdownInlineNode[] {
@@ -641,7 +659,7 @@ function parseBlocks(lines: readonly string[], context: BlockContext): MarkdownB
     return { type: "paragraph", children: parseTextLines(textLines) };
   };
   if (depth > MAX_NESTING) {
-    return [parseParagraph(0, lines.length)];
+    return lines.some((line) => line.trim().length > 0) ? [parseParagraph(0, lines.length)] : [];
   }
 
   const blocks: MarkdownBlockNode[] = [];
@@ -660,7 +678,7 @@ function parseBlocks(lines: readonly string[], context: BlockContext): MarkdownB
     const fenceMatch = FENCE_RE.exec(line.trim());
     if (fenceMatch !== null) {
       const fence = fenceMatch[1] ?? "";
-      const language = fenceMatch[2] ?? "";
+      const language = /^[\w+#.-]*/.exec((fenceMatch[2] ?? "").trim())?.[0] ?? "";
       const fenceStart = i;
       i += 1;
       while (i < lines.length && !(lines[i] ?? "").trim().startsWith(fence)) {

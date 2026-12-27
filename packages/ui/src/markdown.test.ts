@@ -186,8 +186,8 @@ describe("Markdown lists", () => {
         items: [[text("Zwei"), paragraph("a) erster Teil"), paragraph("b) zweiter")], [text("Drei")]],
       },
     ]);
-    expect(parse("Text", "a) eins", "b) zwei")).toEqual(
-      ["Text", "a) eins", "b) zwei"].map(paragraph),
+    expect(parse("Text", "a) eins", "b) zwei", "1) drei", "2) vier")).toEqual(
+      ["Text", "a) eins", "b) zwei", "1) drei", "2) vier"].map(paragraph),
     );
   });
 
@@ -247,6 +247,18 @@ describe("Markdown lists", () => {
     ]);
   });
 
+  it("accepts a file name, a space or more than three characters at the opening fence", () => {
+    const code = (language: string, value: string) => ({ type: "code_block", language, code: value });
+    const list = { type: "list", ordered: true, items: [[text("Eins")]] };
+    expect(parse('```python title="a.py"', "# x", "```", "1. Eins")).toEqual([code("python", "# x"), list]);
+    expect(parse("``` c++", "x", "```", "1. Eins")).toEqual([code("c++", "x"), list]);
+    expect(parse("````", "```", "x", "```", "````", "1. Eins")).toEqual([code("", "```\nx\n```"), list]);
+    expect(parse("1. ```java Main.java", "   x", "   ```", "2. Zwei")).toEqual([
+      { type: "list", ordered: true, items: [[code("java", "x")], [text("Zwei")]] },
+    ]);
+    expect(parse("```x``` ist Code", "1. Eins")[1]).toEqual(list);
+  });
+
   it("keeps code intact when it is indented less than its list item", () => {
     const [list, ...rest] = parse("1. a", "   ```", "if x:", "    y()", "   ```", "2. b");
     expect(rest).toEqual([]);
@@ -278,10 +290,23 @@ describe("Markdown quotes", () => {
       { type: "paragraph", children: [text("Wenn x >= 50 ist")] },
     ]);
     expect(parse(">>> print(1)")).toEqual([{ type: "paragraph", children: [text(">>> print(1)")] }]);
+    expect(parse("> Zitat", ">> tief")).toMatchObject([
+      { type: "quote", children: [{ type: "paragraph" }, { type: "quote", children: [{ children: [text("tief")] }] }] },
+    ]);
   });
 
   it("survives extreme nesting", () => {
     expect(() => parse("> ".repeat(50_000))).not.toThrow();
+  });
+
+  it("adds no empty paragraph below deeply nested blocks", () => {
+    for (const marker of ["- ", "1. ", "> "]) {
+      for (let depth = 14; depth < 20; depth += 1) {
+        for (const source of [marker.repeat(depth) + "Text", marker.repeat(depth)]) {
+          expect(JSON.stringify(parse(source))).not.toMatch(/"paragraph","children":\[(\]|\{"type":"text","value":""\})/);
+        }
+      }
+    }
   });
 });
 
@@ -335,6 +360,12 @@ describe("Markdown emphasis", () => {
     "x = *a*/",
     "print('='*20) und print(\" \"*n + \"*\"*3)",
     "'-'*n*'-'*n und wert*'-'*x",
+    'f"a *b" und f"c* d"',
+    "f'a *b' und rb'c* d'",
+    "*p*-1, *p*+1 und *p*.5",
+    '*p*-1 und f"a *b" und f"c* d"',
+    "Nutze *args (siehe a* b) und **kw [x** y]",
+    'x = *p + "c* d"',
   ])("keeps %s as plain text", (source) => {
     expect(parseInlineMarkdown(source)).toEqual([text(source)]);
   });
@@ -387,6 +418,11 @@ describe("Markdown emphasis", () => {
     ["*x***y + *a***b", "x**y + a**b"],
     ["**Nutze *args hier**", "Nutze *args hier"],
     ["SELECT t.*, u.* FROM t", "SELECT t.*, u.* FROM t"],
+    ['Nach f"Wert: " kommt **Fett** und *mehr*', 'Nach f"Wert: " kommt Fett und mehr'],
+    ['**5" Display** und 7" Tablet, *Rock \'n Roll*', '5" Display und 7" Tablet, Rock \'n Roll'],
+    ["**a (b** c", "a (b c"],
+    ["**eins (*zwei** drei) vier**", "eins (*zwei** drei) vier"],
+    ['Ein *17" Monitor* und **so geht\'s**', 'Ein 17" Monitor und so geht\'s'],
   ])("removes only the emphasis markers of %s", (source, expected) => {
     expect(inlineMarkdownToText(source)).toBe(expected);
   });

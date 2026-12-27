@@ -61,6 +61,9 @@ const INNER_MARKERS: readonly { readonly kind: TaskStepKind; readonly pattern: R
 /** Splits the lines of a text block at sub-tasks such as `a) …` and at horizontal rules. */
 function splitTextBlock(first: RawStep, lines: readonly string[]): RawStep[] {
   const steps = [first];
+  const startParagraph = (lineNumber: number): void => {
+    steps.push({ label: "", kind: "paragraph", lineNumber, lines: [] });
+  };
   lines.forEach((rawLine, index) => {
     const line = rawLine.trim();
     const lineNumber = first.lineNumber + index;
@@ -69,13 +72,16 @@ function splitTextBlock(first: RawStep, lines: readonly string[]): RawStep[] {
       return;
     }
     if (isHorizontalRule(line)) {
-      steps.push({ label: "", kind: "paragraph", lineNumber: lineNumber + 1, lines: [] });
+      startParagraph(lineNumber + 1);
       return;
     }
     for (const { kind, pattern } of INNER_MARKERS) {
       const match = pattern.exec(line);
       if (match !== null) {
         steps.push({ label: match[1]!, kind, lineNumber, lines: [match[2]!] });
+        if (kind === "heading") {
+          startParagraph(lineNumber + 1);
+        }
         return;
       }
     }
