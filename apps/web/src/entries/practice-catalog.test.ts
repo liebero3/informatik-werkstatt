@@ -99,6 +99,87 @@ describe("practice-catalog (#117)", () => {
     expect(sql.parsons?.blocks.some((b) => b.code.includes("LEFT JOIN"))).toBe(true);
   });
 
+  it("never reveals the solution in the prediction placeholder", () => {
+    const solutionTokens: Readonly<Record<ModuleKind, RegExp>> = {
+      blocks: /sechs|startrichtung/i,
+      python: /zwölf/i,
+      web: /dunkel|hell|geklickt/i,
+      java: /hallo|leer/i,
+      sql: /likes|katherine/i,
+      struktogramm: /wahr|falsch|ja-|nein-/i,
+      automata: /verworfen|akzeptiert|q[01]/i,
+    };
+    for (const kind of ALL_WORKSHOPS) {
+      for (const profile of ALL_PROFILES) {
+        const placeholder = getWorkshopPracticeEntry(kind, profile).predictPlaceholderDe;
+        expect(placeholder.trim().length, `${kind}/${profile}`).toBeGreaterThan(10);
+        // Every expected number is part of a solution, so placeholders carry no digits at all.
+        expect(placeholder, `${kind}/${profile}`).not.toMatch(/\d/);
+        expect(placeholder, `${kind}/${profile}`).not.toMatch(solutionTokens[kind]);
+      }
+    }
+  });
+
+  it("keeps the sentence openings short enough for the prediction field on a 320 px phone", () => {
+    for (const kind of ALL_WORKSHOPS) {
+      for (const profile of ALL_PROFILES) {
+        const placeholder = getWorkshopPracticeEntry(kind, profile).predictPlaceholderDe;
+        if (placeholder.startsWith("Ich vermute:")) {
+          // The field shows 236 px of text there; 42 characters measured at most 229 px.
+          expect(placeholder.length, `${kind}/${profile}`).toBeLessThanOrEqual(42);
+        }
+      }
+    }
+  });
+
+  it("describes the struktogramm workshop as it is: no single-step mode, branches Wahr/Falsch", () => {
+    for (const profile of ALL_PROFILES) {
+      const text = JSON.stringify(getWorkshopPracticeEntry("struktogramm", profile));
+      expect(text).not.toMatch(/Einzelschritt/i);
+      expect(text).not.toMatch(/\bJa\b(?! —)|\bNein\b/);
+      expect(text).toContain("Wahr-Zweig");
+    }
+  });
+
+  it("announces exactly as many self-checks as it lists", () => {
+    const numerals: Readonly<Record<string, number>> = { drei: 3, vier: 4, fünf: 5 };
+    for (const kind of ALL_WORKSHOPS) {
+      const entry = getWorkshopPracticeEntry(kind, "workshop");
+      if (entry.alternativeChecks === undefined) {
+        continue;
+      }
+      const announced = /diese[r]? (drei|vier|fünf) /.exec(entry.alternativeIntroDe ?? "")?.[1];
+      expect(numerals[announced ?? ""], kind).toBe(entry.alternativeChecks.length);
+    }
+  });
+
+  it("has a web parsons solution that runs on its own", () => {
+    const blocks = getWorkshopPracticeEntry("web", "workshop").parsons?.blocks ?? [];
+    const code = blocks
+      .filter((b) => b.isDistractor !== true)
+      .map((b) => b.code)
+      .join("\n");
+    let onClick: (() => void) | undefined;
+    let toggles = 0;
+    const documentStub = {
+      getElementById: () => ({
+        addEventListener: (_type: string, handler: () => void) => {
+          onClick = handler;
+        },
+      }),
+      querySelector: () => ({ classList: { toggle: () => (toggles += 1) } }),
+    };
+    new Function("document", code)(documentStub);
+    onClick?.();
+    expect(toggles).toBe(1);
+  });
+
+  it("does not call the SQL clause order an execution order", () => {
+    const message = getWorkshopPracticeEntry("sql", "workshop").parsons?.solvedMessageDe;
+    expect(message).toContain("Schreibreihenfolge");
+    expect(message).not.toContain("Ausführung");
+  });
+
   it("gives active course assignment markdown strict precedence over guest starter tasks", () => {
     const courseMd = resolveWorkshopTaskMarkdown(
       {
