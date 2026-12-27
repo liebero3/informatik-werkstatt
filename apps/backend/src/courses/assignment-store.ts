@@ -129,7 +129,7 @@ export function getAssignment(
     .get(assignmentId) as unknown as AssignmentRow | undefined;
 }
 
-function findAssignmentBySlug(
+export function findAssignmentBySlug(
   db: DatabaseSync,
   courseId: number,
   slug: string,
@@ -163,7 +163,7 @@ export function countAssignmentBriefings(
 }
 
 /** Fixed key order and no explicit `editable`, so equal files always compare equal. */
-function normalizeStarterFiles(
+export function normalizeStarterFiles(
   files: readonly AssignmentStarterFile[],
 ): readonly AssignmentStarterFile[] {
   return files.map(({ path, content, mode }) =>
