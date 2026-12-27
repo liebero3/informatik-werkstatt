@@ -455,6 +455,34 @@ describe("Error recovery: one correct message instead of a chain of wrong fixes"
     expect(codesAndLines(inMethod("System.out.println(„Hallo, wie geht es?“);", "x = 2;"))).toEqual(["J019:3", "J019:3"]);
   });
 
+  it("reports only the open quote if the line has more than one literal", () => {
+    for (const [line, code] of [
+      ['System.out.println("Hallo + "Welt");', "J102"],
+      ['String s = "Hallo + "Welt";', "J102"],
+      ['g("a, "b", "c");', "J102"],
+      ['System.out.println(Hallo Welt");', "J102"],
+      ["char a = 'x, b = 'y';", "J103"],
+      ['System.out.println("Hallo“ + "Welt");', "J102"],
+      ['System.out.println("a {" + "b);', "J102"],
+    ] as const) {
+      expect(codesAndLines(inMethod(line, "x = 2;")), line).toEqual([`${code}:3`]);
+    }
+    // The open quote is not the last one of the line, so the braces behind it are in the wrong literal
+    for (const line of ['if (s.equals("a) && t.equals("b")) {', 'if (s.equals("a) { String t = "b";']) {
+      expect(codesAndLines(inMethod(line, "x = 2;", "}", "x = 3;")), line).toEqual(["J102:3"]);
+    }
+    expect(codesAndLines(inMethod('if (s.equals(„a")) { t = „b";', "x = 2;", "}"))).toEqual(["J019:3"]);
+    // Text of an open string that looks like a block does not affect the method in front of it
+    const next = 'class A {\n  void a() {\n    x = 1;\n\n  void b() {\n    g("a + "{");\n  }\n}\n';
+    expect(codesAndLines(next)).toEqual(["J102:6", "J002:3"]);
+  });
+
+  it("reports a missing } although the line in front of it or behind it is damaged", () => {
+    const a = "class A {\n  void a() {\n    x = 1;\n";
+    expect(codesAndLines(`${a}  void b() { g("a);\n  }\n}\n`)).toEqual(["J102:4", "J002:3"]);
+    expect(codesAndLines(`${a}    s = "a;\n  void b() {\n  }\n}\n`)).toEqual(["J102:4", "J002:4"]);
+  });
+
   it("does not count braces inside typographic quotes", () => {
     for (const text of ["„Hallo { welt“", "„Hallo } welt“", "‚{‘", "“a” + “{”"]) {
       expect(new Set(codesAndLines(inMethod(`String s = ${text};`, "x = 2;"))), text).toEqual(new Set(["J019:3"]));
