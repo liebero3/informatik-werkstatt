@@ -287,7 +287,7 @@ describe("pseudonymising submissions", () => {
       ["stil.css", "a { background: url(bilder/Person2%20Bild.svg) } .Ben { }"],
       [
         "index.html",
-        '<a href="Person2-seite.html">Person 2</a><img src="./bilder/Person2%20Bild.svg"><!-- Person2 Bild.svg, alte-Person 2-seite.html -->',
+        '<a href="Person2-seite.html">Person 2</a><img src="./bilder/Person2%20Bild.svg"><!-- Person2 Bild.svg, alte-Person2-seite.html -->',
       ],
       ["a.js", 'open("Person2-seite.html"); ben.html'],
     ]);
@@ -352,9 +352,44 @@ describe("pseudonymising submissions", () => {
       [["Person1/.env", "Anna/.env"], ["Person1/.env", "Person1/_2.env"]],
       [["Person1", "Anna", "anna"], ["Person1", "Person1_2", "Person1_3"]],
     ] as const) {
-      const files = redactAll(paths.map((path) => ({ path, content: "" })));
+      const content = "void f(String... args) { int x = 1; } // wait ...";
+      const files = redactAll(paths.map((path) => ({ path, content })));
       expect(files.map((file) => file.path)).toEqual(expected);
+      expect(files.map((file) => file.content)).toEqual(paths.map(() => content));
     }
+    // Only the folder has the name of a person: "Main.java" means both files.
+    const [, second] = redactAll([
+      { path: "Anna/Main.java", content: "" },
+      { path: "anna/Main.java", content: "// Main.java, anna/Main.java" },
+    ]);
+    expect(second).toMatchObject({
+      path: "Person1/Main_2.java",
+      content: "// Main.java, Person1/Main_2.java",
+    });
+  });
+
+  it("finds names inside the names of files that are not part of the submission", () => {
+    expect(redact("A.java", "// siehe LoesungBen.java und Annahme.java, src/annaTest.py")).toBe(
+      "// siehe LoesungPerson2.java und Annahme.java, src/Person1Test.py",
+    );
+    expect(redact("A.java", 'lies("LoesungBen.java"); LoesungBen.java')).toBe(
+      'lies("LoesungPerson2.java"); LoesungBen.java',
+    );
+  });
+
+  it("does not take an initial in an account name for a word", () => {
+    const people = [
+      person(1, "Anna", "A.", { username: "anna.a" }),
+      person(2, "Max", "I.", { username: "max.i", email: "max.i@schule.example" }),
+    ];
+    const show = (content: string) =>
+      redactAll([{ path: "A.java", content }], 1, people)[0]!.content;
+    expect(show("// Anna as parameter, max i ist 5, Max is cool")).toBe(
+      "// Person 1 as parameter, max i ist 5, Person 2 is cool",
+    );
+    expect(show("// anna.a, max.i, max_i, Max I., Anna A")).toBe(
+      "// Person 1, Person 2, Person 2, Person 2., Person 1",
+    );
   });
 
   it("does not insert two replacements for the same place", () => {

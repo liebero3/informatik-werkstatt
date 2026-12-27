@@ -144,10 +144,15 @@ function redactCoursemates(
     }
     if (value !== null && typeof value === "object") {
       return Object.fromEntries(
-        Object.entries(value).map(([key, entry]) => [
-          key,
-          isSchemaWord(key, entry) ? entry : redactDeep(entry),
-        ]),
+        Object.entries(value).map(([key, entry]) => {
+          if (isSchemaWord(key, entry)) {
+            return [key, entry];
+          }
+          // The file may be missing in `files`: "LoesungAnna.java".
+          return typeof entry === "string" && (key === "filePath" || key === "file")
+            ? [key, renamed.get(entry) ?? pseudonymizer.redactPath(entry)]
+            : [key, redactDeep(entry)];
+        }),
       );
     }
     return value;

@@ -85,8 +85,13 @@ const WORD_RE = /[\p{L}\p{M}]+|\p{N}+/gu;
 const CAMEL_WORD_RE = /\p{Lu}+(?!\p{Ll})|\p{Lu}?\p{Ll}+|[\p{L}\p{M}]+|\p{N}+/gu;
 /** What may stand between the words of one name: `Anna A.`, `anna.a`, `Anna_A`, `A., Anna`. */
 const NAME_GAP_RE = /^[ \t\u00a0.,_-]{0,3}$/;
+/** The same for account names with an initial: `max.i` is one, "max i" is not. */
+const ACCOUNT_GAP_RE = /^[._-]{0,3}$/;
 const EMAIL_RE =
   /(?<![\p{L}\p{N}._%+-])[\p{L}\p{N}._%+-]{1,64}@(?:[\p{L}\p{N}-]{1,63}\.)+\p{L}{2,63}(?![\p{L}\p{N}])/gu;
+
+const FILE_NAME_RE =
+  /(?<![\p{L}\p{M}\p{N}_-])[\p{L}\p{M}\p{N}_-]{1,120}\.(?:java|m?js|ts|css|py|sql|json|html?|svg|xml|txt|md|csv)(?![\p{L}\p{M}\p{N}_])/gu;
 
 /** Letters that do not decompose into a base letter and an accent. */
 const SPECIAL_LETTERS: Readonly<Record<string, string>> = {
@@ -143,6 +148,8 @@ interface NamePattern {
   readonly people: number[];
   /** Accepted spellings of the last word without accents; undefined ignores upper and lower case. */
   exact: ReadonlySet<string> | undefined;
+  /** What may stand between the words. */
+  readonly gap: RegExp;
 }
 
 /** Name patterns of a group of people; build once and share it between their submissions. */
@@ -198,12 +205,16 @@ export class NameIndex {
       }
       if (
         offset > 0 &&
-        !NAME_GAP_RE.test(text.slice(words[index + offset - 1]!.end, word.start))
+        !pattern.gap.test(text.slice(words[index + offset - 1]!.end, word.start))
       ) {
         return null;
       }
       const isLast = offset === pattern.words.length - 1;
-      const isGenitive = isLast && word.folded === `${expected}s` && /s$/i.test(word.raw);
+      const isGenitive =
+        isLast &&
+        expected.length > 1 &&
+        word.folded === `${expected}s` &&
+        /s$/i.test(word.raw);
       if (word.folded !== expected && !isGenitive) {
         return null;
       }
@@ -282,7 +293,13 @@ export class NameIndex {
     const words = wordsOf(accountName.split("@")[0]!);
     if (words.length > 1) {
       if (words.some((word) => !isGeneric(word.raw))) {
-        this.addSequence(personId, words.map((word) => word.raw));
+        const hasInitial = words.some((word) => word.raw.length === 1);
+        this.addSequence(
+          personId,
+          words.map((word) => word.raw),
+          undefined,
+          hasInitial ? ACCOUNT_GAP_RE : NAME_GAP_RE,
+        );
       }
     } else if (words.length === 1) {
       this.addSingle(personId, words[0]!.raw, EVERYDAY_WORDS.has(words[0]!.folded));
@@ -306,6 +323,7 @@ export class NameIndex {
     personId: number,
     words: readonly string[],
     exact?: ReadonlySet<string>,
+    gap: RegExp = NAME_GAP_RE,
   ): void {
     const variants = words.map(spellings);
     for (let variant = 0; variant < 2; variant += 1) {
@@ -315,10 +333,11 @@ export class NameIndex {
       const existing = patterns.find(
         (pattern) =>
           (pattern.exact === undefined) === (exact === undefined) &&
+          pattern.gap === gap &&
           pattern.words.join(" ") === sequence.join(" "),
       );
       if (existing === undefined) {
-        patterns.push({ words: sequence, people: [personId], exact });
+        patterns.push({ words: sequence, people: [personId], exact, gap });
       } else {
         if (!existing.people.includes(personId)) {
           existing.people.push(personId);
@@ -543,6 +562,10 @@ function numberedPath(path: string, copy: number): string {
   return `${path.slice(0, stemEnd)}_${copy}${path.slice(stemEnd)}`;
 }
 
+function fileName(path: string): string {
+  return path.slice(path.lastIndexOf("/") + 1);
+}
+
 type PlaceholderStyle = "text" | "identifier";
 
 /** Pseudonymises the files of one submission; use a new instance for every submission. */
@@ -564,7 +587,8 @@ export class SubmissionPseudonymizer {
     // `Anna_Loesung.java` declares `class Anna_Loesung`: both must keep matching. Without such a
     // declaration an equal word is something else, for example `java.util.List`.
     const renamedStems = new Map<string, string>();
-    const renamedFiles = new Map<string, string>();
+    const renamedPaths = new Map<string, string>();
+    const renamedNames = new Map<string, string>();
     const modules = moduleNames(files);
     const paths = files.map((file) => {
       if (file.keepPath === true) {
@@ -579,7 +603,12 @@ export class SubmissionPseudonymizer {
         unique = numberedPath(path, copy);
       }
       taken.add(unique);
-      renamedFiles.set(file.path, unique);
+      renamedPaths.set(file.path, unique);
+      // In "Anna/Main.java" only the folder changes, "Main.java" alone may be another file.
+      const name = fileName(file.path);
+      if (fileName(path) !== name && !renamedNames.has(name)) {
+        renamedNames.set(name, fileName(unique));
+      }
       const original = file.path.split("/");
       const classes = classNames(file.content);
       for (const [position, segment] of unique.split("/").entries()) {
@@ -591,7 +620,8 @@ export class SubmissionPseudonymizer {
       }
       return unique;
     });
-    this.renamedFiles = renamedFiles.size > 0 ? new RenamedFiles(renamedFiles) : undefined;
+    this.renamedFiles =
+      renamedPaths.size > 0 ? new RenamedFiles([...renamedPaths, ...renamedNames]) : undefined;
     return files.map(
       (file, position) =>
         new Redaction(file, paths[position]!, this.findEdits(file, renamedStems)),
@@ -650,6 +680,7 @@ export class SubmissionPseudonymizer {
       ...this.findEmails(scanned, kind === "code" && language === "py"),
       ...(hasLinks ? (this.renamedFiles?.findIn(scanned) ?? []) : []),
       ...findIdentifiers(scanned, stems),
+      ...(kind !== "code" ? this.findFileNames(scanned) : []),
     ]);
     if (kind === "code") {
       return fixed;
@@ -662,6 +693,18 @@ export class SubmissionPseudonymizer {
       ...known,
       ...this.findLabelledNames(scanned, wordsOf(scanned), known, labels),
     ]);
+  }
+
+  /** Names of files that are not part of the submission, such as `LoesungAnna.java`. */
+  private findFileNames(text: string): readonly Edit[] {
+    const edits: Edit[] = [];
+    for (const match of text.matchAll(FILE_NAME_RE)) {
+      const name = this.redactPath(match[0]);
+      if (name !== match[0]) {
+        edits.push({ start: match.index, end: match.index + match[0].length, text: name });
+      }
+    }
+    return edits;
   }
 
   private findEmails(text: string, onlyKnown = false): readonly Edit[] {
@@ -833,13 +876,10 @@ class RenamedFiles {
   private readonly pattern: RegExp;
   private readonly minLength: number;
 
-  constructor(paths: ReadonlyMap<string, string>) {
-    const fileName = (path: string) => path.slice(path.lastIndexOf("/") + 1);
-    for (const [from, to] of paths) {
+  /** Of two entries for the same name the first one counts. */
+  constructor(renamed: readonly (readonly [from: string, to: string])[]) {
+    for (const [from, to] of renamed) {
       this.add(from, to);
-    }
-    for (const [from, to] of paths) {
-      this.add(fileName(from), fileName(to));
     }
     const alternatives = [...this.names.keys()]
       .sort((a, b) => b.length - a.length || (a < b ? -1 : 1))

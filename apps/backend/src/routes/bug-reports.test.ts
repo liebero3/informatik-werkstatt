@@ -268,6 +268,41 @@ describe("1-Click Bug Report MVP, PII Scrubbing, 5-s Undo & Exam Quarantine", ()
     ]);
     expect(bundle.diagnostics[0]!.targetRef).toMatchObject({ filePath: "Person2.java" });
     expect(bundle.schemaVersion).toBe(1);
+
+    // Reports may refer to files that are not attached.
+    const withoutFiles = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/bug-reports",
+      headers: { host: "localhost", authorization: `Bearer ${accessToken}` },
+      payload: {
+        ...base,
+        reproBundle: {
+          ...base.reproBundle,
+          files: [],
+          diagnostics: [
+            {
+              ...base.reproBundle.diagnostics[0],
+              messageDe: "Fehler in LoesungBen.java",
+              targetRef: {
+                ...base.reproBundle.diagnostics[0]!.targetRef,
+                filePath: "AnnaTeil/LoesungBen",
+              },
+            },
+          ],
+        },
+      },
+    });
+    expect(withoutFiles.statusCode).toBe(201);
+    const latest = backend.dbManager.read((db) =>
+      db.prepare("SELECT bundle_blob_sha256 AS sha FROM bug_reports ORDER BY id DESC LIMIT 1").get(),
+    ) as { sha: string };
+    const { diagnostics } = JSON.parse(
+      (await backend.casStore.get(latest.sha)).data.toString("utf8"),
+    ) as ReproBundleV1;
+    expect(diagnostics[0]).toMatchObject({
+      messageDe: "Fehler in LoesungPerson2.java",
+      targetRef: { filePath: "Person1Teil/LoesungPerson2" },
+    });
   });
 
   it("stores a valid bundle even if people are called like words of the schema", async () => {
