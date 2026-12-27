@@ -9,7 +9,7 @@ import type { CompilationUnitMode } from "../contracts/index.js";
 import { throwableClassName, usesAssertThrows, type SourceFileInput } from "../semantics/index.js";
 import { getDatabaseStdlibSources } from "./db-bridge.js";
 import { getGridStdlibSources } from "./grid-bridge.js";
-import { getAssertionsSource } from "./junit5-assertions.js";
+import { getAssertionsSource, getExecutableSource } from "./junit5-assertions.js";
 import { getNetStdlibSources } from "./net-bridge.js";
 import { getNrwStdlibSources } from "./nrw-sources.js";
 import { fitLibraryToOwnClasses } from "./own-classes.js";
@@ -83,9 +83,12 @@ export function getStdlibSources(
     stdlibFiles.push(...getScannerStdlibSources());
   }
   if (options.includeAssertions !== false) {
-    const hasAssertThrows = !declaredTypes.has("Executable") && userFiles.some((f) => usesAssertThrows(f.source));
+    const hasAssertThrows = userFiles.some((f) => usesAssertThrows(f.source));
     const throwable = hasAssertThrows ? throwableClassName("Throwable", declaredTypes) : null;
     stdlibFiles.push({ uri: "stdlib:///junit/Assertions.java", source: getAssertionsSource(throwable) });
+    if (throwable !== null) {
+      stdlibFiles.push({ uri: "stdlib:///junit/Executable.java", source: getExecutableSource(throwable) });
+    }
   }
   return fitLibraryToOwnClasses(stdlibFiles, userFiles, declaredTypes, options.compilationMode);
 }

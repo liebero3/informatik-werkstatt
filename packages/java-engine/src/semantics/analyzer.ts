@@ -4651,13 +4651,13 @@ class SemanticAnalyzer {
       return TYPE_ERROR;
     }
     const argTypes = [code, message].flatMap((a) => (a !== undefined ? [this.checkExpression(a, scope)] : []));
-    const paramTypes = [makeClassType("Executable"), TYPE_STRING].slice(0, Math.max(1, argTypes.length));
+    const paramTypes = [run.params[0]!.type, TYPE_STRING].slice(0, Math.max(1, argTypes.length));
     const fits =
       others.length === 0 &&
       argTypes.length > 0 &&
       paramTypes.every((p, i) => isErrorType(argTypes[i]!) || isAssignable(p, argTypes[i]!, (a, b) => this.isSubtype(a, b)));
     if (!fits) {
-      return this.reportArgumentMismatch(node, "(Class, Executable)", [makeClassType("Class"), ...argTypes], callee.span);
+      return this.reportArgumentMismatch(node, `(Class, ${typeToString(run.params[0]!.type)})`, [makeClassType("Class"), ...argTypes], callee.span);
     }
     if (argTypes.some(isErrorType)) return TYPE_ERROR;
     this.setResolvedSymbol(node.id, {

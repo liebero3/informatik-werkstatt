@@ -80,15 +80,9 @@ const declarationsOf = (source: string) => findDeclaredTypes(parseJava(source, {
 
 /** The library in a program with `assertThrows`: then no class is missing. */
 const LIBRARY = getStdlibSources([{ uri: "ws:///Main.java", source: "class Main { void f() { assertThrows(Error.class, null); } }" }]);
-const MODULES = LIBRARY.flatMap(({ source }) => {
+const MODULES = LIBRARY.map(({ source }) => {
   const types = declarationsOf(source);
-  return types
-    .filter(({ enclosing }) => enclosing.length === 0)
-    .map(({ name }) => ({
-      name,
-      source: name === "Executable" ? source.slice(source.indexOf("public interface Executable")) : source,
-      innerNames: types.filter(({ enclosing }) => enclosing[0] === name).map((type) => type.name),
-    }));
+  return { name: types[0]!.name, source, innerNames: types.filter(({ enclosing }) => enclosing.length > 0).map((type) => type.name) };
 });
 /** Modules whose code names the class. */
 const usersOf = (name: string) =>
@@ -119,6 +113,13 @@ describe("own classes instead of or next to those of the library", { timeout: 60
     expect(MODULES.flatMap((m) => m.innerNames)).toEqual(
       expect.arrayContaining(["ListNode", "StackNode", "QueueNode", "BTNode", "BSTNode", "MapEntry"]),
     );
+  });
+
+  it("has one file for each class outside of others, so that an own class replaces nothing else", () => {
+    for (const { uri, source } of LIBRARY) {
+      const names = declarationsOf(source).flatMap(({ name, enclosing }) => (enclosing.length === 0 ? [`${name}.java`] : []));
+      expect(names, uri).toEqual([uri.split("/").at(-1)]);
+    }
   });
 
   for (const { name, source, innerNames } of MODULES.filter((m) => !NEVER_OWN.has(m.name))) {
@@ -204,6 +205,30 @@ describe("own classes instead of or next to those of the library", { timeout: 60
       public void remove() { remove(at); }
     }`;
     expect(run(list, [USES["Graph"]!])).toBe("B2.5");
+  });
+
+  it("keeps Assertions and Executable apart", () => {
+    const code = "class Code implements Executable { public void execute() { System.out.print(7); } }";
+    expect(run("class Assertions { int x = 1; }", [{ classes: code, body: "new Code().execute(); System.out.print(new Assertions().x);" }])).toBe("71");
+    const throwing = "class Executable { int x = 1; }";
+    const checks = `Assertions.assertThrows(NullPointerException.class, null); Assertions.assertEquals(1, new Executable().x);`;
+    expect(run(throwing, [{ body: `${checks} System.out.print("ok");` }])).toBe("ok");
+    // JUnit takes no other `Executable`.
+    expect(run("interface Executable { void execute(); }", [{ classes: code, body: "Assertions.assertThrows(Error.class, new Code());" }])).toContain(
+      "'(Class, Code)' passt nicht zu erwartetem Typ '(Class, org.junit.jupiter.api.function.Executable)'",
+    );
+  });
+
+  it("names a class of the library with its package next to an own class of the same name", () => {
+    const own = "class ArrayList { int x = 1; }";
+    const keys = `HashMap<String, Integer> map = new HashMap<>(); Object keys = map.keys();`;
+    const show = (code: string): string => `try { ${code} } catch (RuntimeException e) { System.out.println(e.getMessage()); }`;
+    expect(run(own, [{ body: `${keys} ${show("String s = (String) keys;")} ${show("ArrayList l = (ArrayList) keys;")} ${show('String.format("%d", keys);')}` }])).toBe(
+      "class java.util.ArrayList cannot be cast to class java.lang.String (java.util.ArrayList and java.lang.String are in module java.base of loader 'bootstrap')\n" +
+        "class java.util.ArrayList cannot be cast to class ArrayList (java.util.ArrayList is in module java.base of loader 'bootstrap'; ArrayList is in unnamed module of loader 'app')\n" +
+        "d != java.util.ArrayList\n",
+    );
+    expect(run(own, [{ body: `${keys} ArrayList l = map.keys();` }])).toContain("'java.util.ArrayList' passt nicht zu erwartetem Typ 'ArrayList'");
   });
 
   it("fits the library to a program without a class", () => {

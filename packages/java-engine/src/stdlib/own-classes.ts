@@ -6,7 +6,7 @@
  */
 
 import type { CompilationUnitMode } from "../contracts/index.js";
-import { analyzeProgram, withLibraryNames, type SourceFileInput } from "../semantics/index.js";
+import { analyzeProgram, qualifiedLibraryName, withLibraryNames, type SourceFileInput } from "../semantics/index.js";
 
 /** Library classes whose code uses other library classes. */
 const NEEDS: Readonly<Record<string, readonly string[]>> = {
@@ -19,10 +19,8 @@ const NEEDS: Readonly<Record<string, readonly string[]>> = {
   Client: ["Server", "$OideNetHub"],
   $OideNetHub: ["Server", "Client"],
   GridWorld: ["GridRobot"],
+  Assertions: ["Executable"],
 };
-
-/** Java has them in a package. So an own class of the same name never takes their place in the library. */
-const CLASSES_IN_PACKAGES: ReadonlySet<string> = new Set(["ArrayList"]);
 
 const classNameOf = (uri: string): string => /([\w$]+)\.java$/.exec(uri)![1]!;
 
@@ -81,7 +79,8 @@ export function fitLibraryToOwnClasses(
     return found;
   };
 
-  let kept: readonly string[] = [...needed].filter((name) => isReplaced(name) && CLASSES_IN_PACKAGES.has(name));
+  // An own class never takes the place of one that has a package in Java.
+  let kept: readonly string[] = [...needed].filter((name) => isReplaced(name) && qualifiedLibraryName(name) !== null);
   // `Edge` before `Graph`: what the smaller one needs from the library, the larger one needs as well.
   const users = [...needed]
     .filter((name) => !isReplaced(name))

@@ -230,6 +230,32 @@ export function qualifiedThrowableName(className: string): string | null {
   return cls === undefined ? null : `${cls.package}.${name}`;
 }
 
+/** Packages of the other library classes; those of the exams and of the stage have none. */
+export const LIBRARY_PACKAGES: Readonly<Record<string, string>> = {
+  ArrayList: "java.util",
+  HashMap: "java.util",
+  Scanner: "java.util",
+  InputStream: "java.io",
+  Double: "java.lang",
+  Integer: "java.lang",
+  IO: "java.lang",
+  Long: "java.lang",
+  Math: "java.lang",
+  Object: "java.lang",
+  String: "java.lang",
+  StringBuilder: "java.lang",
+  System: "java.lang",
+  Assertions: "org.junit.jupiter.api",
+  Executable: "org.junit.jupiter.api.function",
+};
+
+/** `ArrayList` -> `java.util.ArrayList`; `null` for classes without a package. */
+export function qualifiedLibraryName(className: string): string | null {
+  const name = displayThrowableName(className);
+  const packageName = LIBRARY_PACKAGES[name];
+  return packageName === undefined ? qualifiedThrowableName(name) : `${packageName}.${name}`;
+}
+
 /** Name of a library class as in Java, even if the learner has a class of the same name. */
 export function displayThrowableName(className: string): string {
   return className.startsWith(SHADOWED_PREFIX) ? className.slice(SHADOWED_PREFIX.length) : className;
@@ -237,7 +263,7 @@ export function displayThrowableName(className: string): string {
 
 /** `text` with library classes that own classes hide under their full name: `java.lang.Exception`. */
 export function withQualifiedThrowables(text: string): string {
-  return text.replace(/\$Java\$(\w+)/g, (_, name: string) => qualifiedThrowableName(name) ?? name);
+  return text.replace(/\$Java\$(\w+)/g, (_, name: string) => qualifiedLibraryName(name) ?? name);
 }
 
 /** Name of the library class `name` in the class table of a program with these own classes. */

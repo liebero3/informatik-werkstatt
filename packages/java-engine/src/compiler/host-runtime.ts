@@ -1512,6 +1512,8 @@ export function createJavaHostRuntime(
         kind: "trap",
         trapKind: VmTrapKind.IllegalArgumentException,
         message: `Invalid PixelCanvas dimensions ${width}x${height}: must be in 1..1024`,
+        // Too large is a limit of the workshop, 0 and less a mistake as in any other method.
+        isFinal: width >= 1 && height >= 1,
       };
     }
     return guardPortCall(() => {

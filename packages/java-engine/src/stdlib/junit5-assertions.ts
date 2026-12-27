@@ -28,8 +28,8 @@ const assertThrowsMethods = (throwable: string): string => `
   }
 `;
 
-const executableSource = (throwable: string): string => `
-public interface Executable {
+/** Source of `Executable` in a program with `assertThrows`. */
+export const getExecutableSource = (throwable: string): string => `public interface Executable {
   void execute() throws ${throwable};
 }
 `;
@@ -38,7 +38,7 @@ public interface Executable {
 export function getAssertionsSource(throwable: string | null): string {
   if (throwable === null) return JUNIT_ASSERTIONS_SOURCE;
   const end = JUNIT_ASSERTIONS_SOURCE.lastIndexOf("}");
-  return `${JUNIT_ASSERTIONS_SOURCE.slice(0, end)}${assertThrowsMethods(throwable)}}\n${executableSource(throwable)}`;
+  return `${JUNIT_ASSERTIONS_SOURCE.slice(0, end)}${assertThrowsMethods(throwable)}}\n`;
 }
 
 export const JUNIT_ASSERTIONS_SOURCE = `public class Assertions {

@@ -2811,8 +2811,7 @@ class JavaBytecodeCompiler {
           const trapSaved = regs.currentTop;
           const trapWin = regs.allocWindow(2);
           if (this.model.hasExceptions) {
-            const target = runtimeClassName(exprType, this.qualifiedNames);
-            this.emitLoadStringLiteral(fb, regs, trapWin + 1, target);
+            this.emitLoadStringLiteral(fb, regs, trapWin + 1, runtimeClassName(target, this.qualifiedNames));
           } else {
             fb.emitABC(OpCode.LOAD_NULL, trapWin + 1, 0, 0);
           }

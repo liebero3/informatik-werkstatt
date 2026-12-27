@@ -4114,6 +4114,28 @@ const EXCEPTION_CASES: typeof LANGUAGE_CASES = [
       }`,
   },
   {
+    name: "exceptions: messages of casts to int and to the classes of numbers",
+    source: `
+      public class Main {
+        interface Cast { void run(Object o); }
+        static class ToInt implements Cast { public void run(Object o) { int x = (int) o; System.out.println(x); } }
+        static class ToInteger implements Cast { public void run(Object o) { Integer x = (Integer) o; System.out.println(x); } }
+        static class ToDouble implements Cast { public void run(Object o) { Double x = (Double) o; System.out.println(x == null); } }
+        static class ToLong implements Cast { public void run(Object o) { Long x = (Long) o; System.out.println(x == null); } }
+        public static void main(String[] args) {
+          Cast[] casts = { new ToInt(), new ToInteger(), new ToDouble(), new ToLong() };
+          Object[] all = { 5, "hi", new int[1], new String[1], new java.util.ArrayList<String>(), null };
+          for (Cast cast : casts) {
+            for (Object o : all) {
+              try { cast.run(o); }
+              catch (ClassCastException e) { System.out.println(e.getMessage()); }
+              catch (NullPointerException e) { System.out.println("null"); }
+            }
+          }
+        }
+      }`,
+  },
+  {
     name: "own classes with the names of library classes and of classes inside them",
     source: `
       class List<T> {

@@ -66,7 +66,7 @@ export {
 export { catchTypeNodes } from "./checked-exceptions.js";
 export { findDeclaredTypes } from "./declared-types.js";
 
-export { displayThrowableName, throwableClassName, usesAssertThrows, usesExceptions, withLibraryNames, withQualifiedThrowables } from "./java-throwables.js";
+export { displayThrowableName, qualifiedLibraryName, throwableClassName, usesAssertThrows, usesExceptions, withLibraryNames, withQualifiedThrowables } from "./java-throwables.js";
 
 export type { ConstantValue } from "./constant-expressions.js";
 

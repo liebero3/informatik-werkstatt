@@ -5,7 +5,7 @@
  */
 
 import type { FileUri } from "../contracts/index.js";
-import { displayThrowableName, qualifiedThrowableName } from "../semantics/java-throwables.js";
+import { displayThrowableName, LIBRARY_PACKAGES, qualifiedLibraryName } from "../semantics/java-throwables.js";
 import type { ClassSymbol, JavaType, SemanticModel } from "../semantics/index.js";
 import { SyntaxKind, TokenKind, type SyntaxNode } from "../syntax/index.js";
 import { ArrayElementCode, HeapRecordKind, type HeapRecord } from "../vm/index.js";
@@ -24,18 +24,6 @@ const TYPE_DECLARATIONS: readonly SyntaxKind[] = [
   SyntaxKind.RecordDecl,
   SyntaxKind.EnumDecl,
 ];
-
-/** Packages of the other library classes; those of the NRW exams have none. */
-const PACKAGES: Readonly<Record<string, string>> = {
-  ArrayList: "java.util",
-  HashMap: "java.util",
-  Scanner: "java.util",
-  InputStream: "java.io",
-  Integer: "java.lang",
-  Object: "java.lang",
-  String: "java.lang",
-  StringBuilder: "java.lang",
-};
 
 function fileBaseName(uri: FileUri): string {
   const name = uri.slice(uri.lastIndexOf("/") + 1);
@@ -76,11 +64,12 @@ export function qualifiedClassNames(model: SemanticModel): ReadonlyMap<string, s
     visit(uri, parseResult.root, isCompact ? `${fileBaseName(uri)}$` : packageOf(parseResult.root));
   }
 
-  for (const [name, packageName] of Object.entries(PACKAGES)) {
-    if (model.classes.get(name)?.uri.startsWith("stdlib:") !== false) names.set(name, `${packageName}.${name}`);
+  // Some, such as `String`, are no classes of the library.
+  for (const name of Object.keys(LIBRARY_PACKAGES)) {
+    if (!model.classes.has(name)) names.set(name, qualifiedLibraryName(name)!);
   }
   for (const cls of model.classes.values()) {
-    const libraryName = cls.uri.startsWith("stdlib:") ? qualifiedThrowableName(cls.name) : null;
+    const libraryName = cls.uri.startsWith("stdlib:") ? qualifiedLibraryName(cls.name) : null;
     if (libraryName !== null) names.set(cls.name, libraryName);
   }
   return names;
