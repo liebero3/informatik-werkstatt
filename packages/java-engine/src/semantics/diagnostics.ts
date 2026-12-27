@@ -1111,6 +1111,34 @@ export function diagNotAStatement(uri: FileUri, span: TextSpan, lineIndex: LineI
 }
 
 /** `case x` with a value that is only known when the program runs. */
+export function diagFieldTooEarly(uri: FileUri, span: TextSpan, lineIndex: LineIndex, name: string, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J224",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `'${name}' hat hier noch keinen Wert.`,
+    message: `Java setzt die Startwerte einer Klasse von oben nach unten. Schreibe '${name}' weiter nach oben.`,
+    jlsRef: "JLS §8.3.3",
+  });
+}
+
+export function diagStaticFieldInEnum(uri: FileUri, span: TextSpan, lineIndex: LineIndex, name: string, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J225",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `'${name}' hat hier noch keinen Wert.`,
+    message: `Java erzeugt die Objekte eines Enums, bevor '${name}' seinen Startwert bekommt. Benutze '${name}' erst in einer Methode.`,
+    jlsRef: "JLS §8.9.2",
+  });
+}
+
 export function diagNotConstant(uri: FileUri, span: TextSpan, lineIndex: LineIndex, nodeId?: number): Diagnostic {
   return createSemanticDiagnostic({
     code: "J223",

@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { isJavaOracleAvailable, WarmJavaOracle } from "../../../../tools/java-oracle/oracle-client.js";
+import { analyzeProgram } from "../semantics/index.js";
 import { compileAndRunJava } from "./run.js";
 
 /**
@@ -12,10 +13,10 @@ import { compileAndRunJava } from "./run.js";
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
 
 const EXPRESSIONS: readonly string[] = [
-  "5", "0101", "0x1_0", "5L", "2.5", "'c'", '"text"', '"""\n  a\\n"\n  """', "true", "null", "this", "super", "System.out",
+  "5", "0101", "0x1_0", "5L", "2.5", "'c'", '"text"', '"""\n  a\\n"\n  """', "true", "null", "this", "super", "System.out", "System.in",
   "x", "l", "d", "c", "b", "s", "a", "ob", "w", "color", "FIXED", "f", "S", "this.f", "super.g", "o.v", "Item.T",
   "a.length", "Math.PI", "Integer.MAX_VALUE", "Color.RED", "a[1]", "aa[1][0]", "m()", "nothing()", "super.name()",
-  "s.charAt(0)", "new int[2]", "new int[] {1}", "new Item()", "(int) d", "(char) 65", "(Object) s", "-x", "-5", "!b", "~x",
+  "s.charAt(0)", "new int[2]", "new int[] {1}", "new Item()", "(int) d", "(char) 65", "(Object) s", "(int) five", "-x", "-5", "!b", "~x",
   "x++", "++x", "x + 1", "60 + 5", "b && x > 0", "x < 2", "s + 1", "x = 3", "x += 2", "a[0] = 4", "s = null",
   "b ? 1 : 2", "b ? 'z' : 65", "b ? s : null", "ob instanceof String", "color.ordinal()", "box.v", "Color",
   'new RuntimeException("no")',
@@ -78,7 +79,7 @@ const POSITIONS: Readonly<Record<string, readonly string[]>> = {
 
 const VARIABLES = `int x = 1; long l = 7L; double d = 2.5; char c = 'c'; boolean b = true; String s = "text";
 int[] a = {1, 2, 0}; int[][] aa = {{1}, {2}}; Item o = new Item(); Object ob = "obj"; Integer w = 9;
-Box<String> box = new Box<>("inside"); Color color = Color.RED; final int FIXED = 65;`.replaceAll("\n", " ");
+Box<String> box = new Box<>("inside"); Color color = Color.RED; final int FIXED = 65; Object five = 5;`.replaceAll("\n", " ");
 
 const STATE = `x + " " + l + d + c + b + s + a[0] + a[1] + aa[1][0] + o.v + ob + w + f + S + super.g + Item.T`;
 
@@ -186,9 +187,13 @@ async function runWhatCompiles(
 }
 
 const runInWorkshop = async (source: string) => {
+  // The analyzer has to find every error: what only the compiler rejects is not marked in the editor.
+  const { diagnostics } = analyzeProgram([{ uri: "ws:///Main.java", source }]);
+  const errorLines = diagnostics.filter((d) => d.severity === "error").map((d) => d.lineCol.start.line);
+  if (errorLines.length > 0) return { errorLines, outputs: [] };
   const res = compileAndRunJava(source, { stepBudget: 50_000_000 });
-  const errorLines = res.diagnostics.filter((d) => d.severity === "error").map((d) => d.lineCol.start.line);
-  if (!res.compiled) expect(errorLines, `no message, only: ${res.stderr}`).not.toEqual([]);
+  expect(res.diagnostics.filter((d) => d.severity === "error").map((d) => [d.headline, source.slice(d.span.from, d.span.to)])).toEqual([]);
+  expect(res.compiled, res.stderr).toBe(true);
   // `new int[Integer.MAX_VALUE]` needs too much memory; that ends the program and cannot be caught.
   return { errorLines, outputs: [...outputsIn(res.stdout), ...(res.exitStatus === "trap" ? ["exception"] : [])] };
 };
@@ -236,8 +241,8 @@ describe("every expression in every position runs like in Java or is reported", 
         expect(valid.filter((c) => inJava.get(c) !== expectedOutput(c))).toEqual([]);
       }
 
-      // The analyzer reports only one `System.out` per program, so these need many short programs.
-      const isReportedLast = ({ expression }: Combination): boolean => expression.includes("System.out");
+      // The analyzer reports only one `System.out` or `System.in` per program, so these need many short programs.
+      const isReportedLast = ({ expression }: Combination): boolean => expression.includes("System.");
       const chunks = [
         ...chunksOf(all.filter((c) => !isReportedLast(c)), 150),
         ...chunksOf(all.filter(isReportedLast), 5),
