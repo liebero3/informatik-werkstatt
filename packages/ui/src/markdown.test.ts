@@ -645,6 +645,14 @@ describe("Markdown emphasis", () => {
     ["(siehe **a) Nutze *`a * b`***)", "(siehe a) Nutze a * b)"],
     ["**Nutze *args und ***>= 50***", "**Nutze *args und >= 50"],
     ["(**a)**–**c)**), (**1)**-**3)**) und (*a)*–*c)*)", "(a)–c)), (1)-3)) und (a)–c))"],
+    ["**Java**-21:**Hinweis** und **Java**-21/**Python**-3", "Java-21:Hinweis und Java-21/Python-3"],
+    ["**Java**-21-**SDK** mit **UTF**-8-**Kodierung**", "Java-21-SDK mit UTF-8-Kodierung"],
+    ["*Ordner src/*/*Ordner lib/* und «*z. B.*, *d. h.*»", "Ordner src//Ordner lib/ und «z. B., d. h.»"],
+    ["(*Nutze SELECT für die Abfrage.*, dann weiter)", "(Nutze SELECT für die Abfrage., dann weiter)"],
+    ["(*Vergiss import nicht.*; *Siehe import in Main.java.*, dann)", "(Vergiss import nicht.; Siehe import in Main.java., dann)"],
+    ["(*P*redict, *R*un, *I*nvestigate) und „*M*ake“", "(Predict, Run, Investigate) und „Make“"],
+    ["(siehe *f*(x), *Klasse*n und *`String`*s)", "(siehe f(x), Klassen und Strings)"],
+    ["Nutze /* ... */. Wähle *Ja*/ *Nein*.", "Nutze /* ... */. Wähle Ja/ Nein."],
     ["»*z. B.*, *d. h.*« und ‚*z. B.*, *d. h.*‘", "»z. B., d. h.« und ‚z. B., d. h.‘"],
   ])("formats a passage that stands on its own, whatever surrounds it: %s", (source, expected) => {
     expect(inlineMarkdownToText(source)).toBe(expected);
@@ -662,6 +670,9 @@ describe("Markdown emphasis", () => {
     "x = *p + f'c* d'",
     "arr = *[1, Teil a)* + b]",
     "x²*y + z²*w",
+    "x = (*a*n) und f(*args*n) und [*werte*n]",
+    "int *p; import static java.util.*; SELECT a.x, t.*, u.x",
+    "src/**/*.java und test/**/*.java",
   ])("does not mistake the code %s for such a passage", (source) => {
     expect(parseInlineMarkdown(source)).toEqual([text(source)]);
   });

@@ -106,6 +106,9 @@ interface EmphasisMarker {
   unused: number;
 }
 
+/** Where markers stand: in brackets such as `f(…)` and `[…]`, in other brackets and strings, or outside. */
+type EmphasisScope = "code" | "group" | "text";
+
 /** A complete string or pair of brackets. Emphasis never crosses it: `f(*args) und *alle*`. */
 interface InlineGroup {
   readonly type: "group";
@@ -227,7 +230,7 @@ function endsLater(rest: string, width: number): boolean {
       after.startsWith("/") ||
       (/^\s/.test(after) ? /\s/.test(before) : OPERAND_END_RE.test(before) && OPERAND_START_RE.test(after));
     if (marker.length === width && !isOperator) {
-      return !/[\s([{"'„‚»–—]/.test(before);
+      return !/[\s([{"'„‚»«‹–—]/.test(before) && !/^[\p{L}\p{N}]/u.test(after);
     }
   }
   return false;
@@ -249,8 +252,11 @@ function matchPassage(input: string, index: number, isCall: boolean): { width: n
     /^-\d/.test(rest) && (width > 1 || !/^\p{L}$|\d$/u.test(content)) && !endsLater(rest, width);
   if (
     source === "" ||
-    // Also `**a**/**b**` and `**a)**-**c)**`.
-    !/(?:^|[\s([{»›‚–—]|(?:^|[\s*)])\/|\*-)$/.test(before) ||
+    // Also `**a**/**b**`, `**a)**-**c)**` and `21/**Python**`, but not `src/*.java`.
+    !(
+      /(?:^|[\s([{»›«‹‚–—]|(?:^|[\s*)])\/|\*-)$/.test(before) ||
+      (width > 1 && /[\p{L}\p{N}]\/$/u.test(before))
+    ) ||
     /^["'„“”`*]/.test(rest) ||
     (OPERAND_START_RE.test(rest) && !isHyphenated) ||
     (/\s/.test(content) && content.endsWith("/") && endsLater(rest, width)) ||
@@ -266,12 +272,12 @@ function matchPassage(input: string, index: number, isCall: boolean): { width: n
   if (width === 1) {
     const isCode =
       // `*, t.*`, `*.java und Main*`, `*/*`, `*p; import java.util.*`
-      /^(?:[)\]},;/]|\.\p{L})|\b(?:import|SELECT)\s[^*]*\.$/u.test(content) ||
+      /^(?:[)\]},;/]|\.\p{L})|\b(?:import\s(?:static\s)?\w+(?:\.\w+)+|SELECT\s(?:[\w.]+,\s)*\w{1,2})\.$/u.test(content) ||
       // `*p und src/*.java`
       /^\.\p{L}/u.test(rest) ||
       // `/* siehe *a*/`
       rest === "/" ||
-      (rest.startsWith("/") && /\/\*(?!\*\S)/.test(input.slice(Math.max(0, index - 200), index)));
+      (rest.startsWith("/") && /\/\*(?!\*\S|.*\*\/)/.test(input.slice(Math.max(0, index - 200), index)));
     if (isCode) {
       return null;
     }
@@ -297,8 +303,8 @@ function tokenizeInline(input: string): InlineToken[] {
       return false;
     }
     dissolveFrames(index + 1);
-    const { opener, tokens } = frames.pop()!;
-    addGroup(opener, resolveEmphasis(tokens, true), closer);
+    const { opener, isCall, tokens } = frames.pop()!;
+    addGroup(opener, resolveEmphasis(tokens, isCall || opener !== "(" ? "code" : "group"), closer);
     return true;
   };
   const addGroup = (opener: string, content: readonly MarkdownInlineNode[], closer: string): void => {
@@ -326,7 +332,7 @@ function tokenizeInline(input: string): InlineToken[] {
       const passage = matchPassage(input, i, frames.at(-1)!.isCall);
       if (passage !== null) {
         const { width, content } = passage;
-        let nodes = resolveEmphasis(tokenizeInline(content), false);
+        let nodes = resolveEmphasis(tokenizeInline(content), "text");
         if (width > 1) {
           nodes = [{ type: "bold", children: nodes }];
         }
@@ -375,7 +381,7 @@ function tokenizeInline(input: string): InlineToken[] {
     const content = matchString(input, i);
     if (content !== null) {
       const end = i + content.length + 1;
-      addGroup(ch, resolveEmphasis(tokenizeInline(content), true), input[end] ?? "");
+      addGroup(ch, resolveEmphasis(tokenizeInline(content), "group"), input[end] ?? "");
       i = end + 1;
       continue;
     }
@@ -464,7 +470,7 @@ function endsBeforeMarker(tokens: readonly InlineToken[], index: number): boolea
 function surroundsJoinedWord(
   tokens: readonly InlineToken[],
   index: number,
-  { onlyCertain, inGroup, insideBold }: Record<"onlyCertain" | "inGroup" | "insideBold", boolean>,
+  { onlyCertain, scope, insideBold }: { onlyCertain: boolean; scope: EmphasisScope; insideBold: boolean },
 ): boolean {
   const [marker, word, end, next] = tokens.slice(index, index + 4);
   if (
@@ -479,23 +485,21 @@ function surroundsJoinedWord(
   const isWord = WORD_RE.test(word.value);
   const textAfter = next?.type === "text" ? next.value : "";
   if (marker.canStart) {
+    const isLong = word.type === "code" || word.value.length > 1;
+    const isCall = next?.type === "group" && next.isBracket && (isLong || marker.length === 1);
+    // `*R*un`, `*Klasse*n` and `*f*(x)`, but not `*a*n`
+    const looksLikeWord =
+      end.length === marker.length && (isCall || (isLong ? /^\p{L}/u : /^\p{L}{2}/u).test(textAfter));
     const isJoined =
       end.length >= marker.length &&
       (word.type === "code" || isWord) &&
       // `*p*2`, `*p*-1` and `[*a*n]` are calculations.
       !/^[-+.]?\p{Nd}/u.test(textAfter) &&
-      !(marker.length === 1 && inGroup);
+      (marker.length > 1 || scope === "text" || (scope === "group" && looksLikeWord));
     if (!isJoined || !onlyCertain) {
       return isJoined;
     }
-    const isLong = word.type === "code" || word.value.length > 1;
-    const isCall = next?.type === "group" && next.isBracket && (isLong || marker.length === 1);
-    return (
-      !end.canEnd &&
-      end.length === marker.length &&
-      (isCall || (isLong ? /^\p{L}/u : /^\p{L}{2}/u).test(textAfter)) &&
-      endsBeforeMarker(tokens, index + 3)
-    );
+    return !end.canEnd && looksLikeWord && endsBeforeMarker(tokens, index + 3);
   }
   const previous = tokens[index - 1];
   // Two letters or more in every part, because `a**b**c` is a power.
@@ -523,14 +527,14 @@ function pairJoinedWord(tokens: readonly InlineToken[], index: number): void {
 }
 
 /** Builds the nodes of one level: the whole input or the content of one group. */
-function resolveEmphasis(tokens: readonly InlineToken[], inGroup: boolean): MarkdownInlineNode[] {
+function resolveEmphasis(tokens: readonly InlineToken[], scope: EmphasisScope): MarkdownInlineNode[] {
   tokens.forEach((token, index) => {
     if (token.type === "marker") {
       classifyMarker(token, tokens[index - 1], tokens[index + 1]);
     }
   });
   for (let i = 0; i < tokens.length; i += 1) {
-    if (surroundsJoinedWord(tokens, i, { onlyCertain: true, inGroup, insideBold: false })) {
+    if (surroundsJoinedWord(tokens, i, { onlyCertain: true, scope, insideBold: false })) {
       pairJoinedWord(tokens, i);
     }
   }
@@ -550,7 +554,7 @@ function resolveEmphasis(tokens: readonly InlineToken[], inGroup: boolean): Mark
       return;
     }
     const insideBold = open.some(({ width }) => width === 2);
-    if (surroundsJoinedWord(tokens, index, { onlyCertain: false, inGroup, insideBold })) {
+    if (surroundsJoinedWord(tokens, index, { onlyCertain: false, scope, insideBold })) {
       pairJoinedWord(tokens, index);
     }
     for (const width of token.ends) {
@@ -570,7 +574,7 @@ function resolveEmphasis(tokens: readonly InlineToken[], inGroup: boolean): Mark
  * Unmatched delimiters and raw HTML tags remain literal text nodes.
  */
 export function parseInlineMarkdown(input: string): MarkdownInlineNode[] {
-  return resolveEmphasis(tokenizeInline(input), false);
+  return resolveEmphasis(tokenizeInline(input), "text");
 }
 
 function nodesToText(nodes: MarkdownListItem): string {
