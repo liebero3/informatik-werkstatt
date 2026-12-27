@@ -124,7 +124,7 @@ const HOME_FOLDER_RE = /(?<![\p{L}\p{N}])(?:users|benutzer|home)(?:\/|\\{1,2})([
  * any string.
  */
 const WINDOWS_PATH_RE =
-  /(?:(?:(?<![\p{L}\p{N}])(?:\p{L}:|\.{1,2}|~)|(?<![\p{L}\p{N}\\])\\(?:users|benutzer|home|\\[\p{L}\p{N}][\p{L}\p{N}._-]+))\\[^\n"'`<>|]*|\\\\)$/iu;
+  /(?:(?:(?<![\p{L}\p{N}.])(?:\p{L}:|\.{1,2}|~)|(?<![\p{L}\p{N}\\])\\(?:users|benutzer|home|\\[\p{L}\p{N}][\p{L}\p{N}._-]+))\\[^\n"'`<>|]*|\\\\)$/iu;
 /** Whether the n belongs to "\n". In `C:\nina` it does not. */
 function isEscapeLetter(text: string, position: number): boolean {
   return (
@@ -274,10 +274,6 @@ export class NameIndex {
       family = others;
     } else {
       others.forEach((word) => this.addName(person.id, word, "extra"));
-    }
-
-    if (words.some(isGeneric)) {
-      this.addName(person.id, words.join(""), "given");
     }
 
     // "Anna-Lena" is also written "Annalena", and "García López" "GarciaLopez".
@@ -793,8 +789,8 @@ export class SubmissionPseudonymizer {
       const end = match.index + address.length;
       // In "\nanna@schule.example" the n belongs to the backslash.
       if (
-        text.charAt(match.index - 1) === "\\" &&
-        /^[abfnrtv][^@]/.test(address) &&
+        isEscapeLetter(text, match.index) &&
+        address.charAt(1) !== "@" &&
         this.index.personByAddress(address) === undefined
       ) {
         address = address.slice(1);

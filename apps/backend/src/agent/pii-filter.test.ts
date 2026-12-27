@@ -986,6 +986,15 @@ describe("pseudonymising submissions", () => {
       expect(shown(display_name, `${display_name}, Klein`)).toBe("Person1 Nachname1, Nachname1");
     }
     expect(shown("Dev Klein", "D. Klein")).toBe("Nachname1");
+    // "Test S." is no reason to rename every `tests`.
+    for (const display_name of ["Test S.", "User S."]) {
+      const code = "List<Test> tests = runTests(); SELECT * FROM users";
+      expect(shown(display_name, code)).toBe(code);
+    }
+    expect(
+      redactAll([{ path: "a.txt", content: "Frau Informatik" }], 1, [person(1, "Frau", "Informatik")])[0]!
+        .content,
+    ).toBe("Person1 Nachname1");
     expect(shown("Anna Maria Gast", "Anna Maria Gast, maria, istMaria, ein Gast")).toBe(
       "Person1 Person1 Nachname1, person1, istPerson1, ein Gast",
     );
@@ -1009,6 +1018,11 @@ describe("pseudonymising submissions", () => {
       ['"Hallo\\nnina.kern"', '"Hallo\\nperson2"'],
       ['r"C:\\nina.kern\\a.py"', 'r"C:\\person2\\a.py"'],
       ['"Wert:\\tim Bereich"', '"Wert:\\tim Bereich"'],
+      ['"Warte...\\tim Bereich"', '"Warte...\\tim Bereich"'],
+      ['r"..\\tim\\a.py"', 'r"..\\person1\\a.py"'],
+      ['"Hallo\\ntim@web.example"', '"Hallo\\nperson1@example.invalid"'],
+      ['r"C:\\Users\\tim@web.example\\a.py"', 'r"C:\\Users\\person1@example.invalid\\a.py"'],
+      ['r"\\\\server\\home\\nina.kern@web.example\\a.py"', 'r"\\\\server\\home\\person2@example.invalid\\a.py"'],
       ['"Zeile 1\\nWert:\\tim Bereich \\ttim"', '"Zeile 1\\nWert:\\tim Bereich \\tperson1"'],
       ['r"C:\\Meine Dateien\\tim\\nina.txt"', 'r"C:\\Meine Dateien\\person1\\person2.txt"'],
       ['"daten\\\\tim\\\\nina"', '"daten\\\\person1\\\\person2"'],
