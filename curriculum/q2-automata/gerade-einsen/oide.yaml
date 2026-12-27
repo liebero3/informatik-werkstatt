@@ -15,6 +15,7 @@ pedagogy:
     - "Zustandsbedeutungen (Parität) als Invarianten begründen"
   plenumGuideQuestion: "Warum muss der Startzustand q0 gleichzeitig ein Endzustand sein?"
 files:
+  statement: ./aufgabe.md
   starterDir: ./starter
   solutionDir: ./solution
 hints:
