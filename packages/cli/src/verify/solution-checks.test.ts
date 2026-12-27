@@ -13,8 +13,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { gradeSqlEquivalence } from "@oide/sql-engine";
-import { executeCourseSync } from "../sync/course-sync.js";
-import { verifyCourseDir, verifyTaskDir, type VerifyDiagnostic } from "./task-verifier.js";
+import { executeCourseSync, planCourseSync } from "../sync/course-sync.js";
+import {
+  verifyCourseDir,
+  verifyPath,
+  verifyTaskDir,
+  type VerifyDiagnostic,
+} from "./task-verifier.js";
 
 const CURRICULUM_DIR = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -141,7 +146,7 @@ describe("oide verify on damaged copies of the sample curriculum", SLOW, () => {
     edit(`${BLOCKS}/solution/program.blocks.json`, '"value": 6 }', '"value": 100000 }');
     const { diagnostics } = verifyTask(BLOCKS);
     expect(codes(diagnostics)).toEqual(["MAX_BLOCKS_EXCEEDED", "SOLUTION_RUN_FAILED"]);
-    expect(diagnostics[0]?.message).toContain("6 blocks");
+    expect(diagnostics[0]?.message).toContain("6 Blöcke");
   });
 
   it("runs the JUnit tests against the Java solution", () => {
@@ -227,15 +232,21 @@ describe("oide verify on damaged copies of the sample curriculum", SLOW, () => {
     expect(codes(broken.diagnostics, "warning")).toEqual(["TESTS_NOT_EXECUTED"]);
   });
 
-  it("accepts a copy of visible tests in the project, but not of hidden ones", () => {
+  it("checks what learners hand in: read-only tests replace copies, hidden ones must not be copied", () => {
     const test = readFileSync(path.join(dir, JAVA, "tests/DruckerWarteschlangeTest.java"), "utf8");
     const copy = `${JAVA}/starter/DruckerWarteschlangeTest.java`;
-    write(copy, test);
+    // Learners only get the read-only file, however the copies look.
+    write(copy, test.replace("Drei Auftraege", "3 Auftraege"));
     write(`${JAVA}/solution/DruckerWarteschlangeTest.java`, test);
-    expect(verifyTask(JAVA).diagnostics).toEqual([]);
+    expect(verifyTask(JAVA)).toMatchObject({
+      ok: true,
+      diagnostics: [
+        { code: "FILE_NOT_TRANSFERRED", filePath: "starter/DruckerWarteschlangeTest.java" },
+      ],
+    });
+    remove(copy);
 
     // The copied tests must not count for another tier.
-    remove(`${JAVA}/solution/DruckerWarteschlangeTest.java`);
     write(`${JAVA}/geheim/LeererTest.java`, "public class LeererTest {}\n");
     const hiddenTier =
       "    - name: hidden\n      dir: ./geheim\n      visibleToStudents: false\n      weight: 0\n";
@@ -243,16 +254,86 @@ describe("oide verify on damaged copies of the sample curriculum", SLOW, () => {
     expect(codes(verifyTask(JAVA).diagnostics)).toEqual(["TESTS_MISSING"]);
     edit(`${JAVA}/oide.yaml`, hiddenTier, "");
 
-    write(copy, test.replace("Drei Auftraege", "3 Auftraege"));
+    // Under another name, the server refuses the class.
+    write(`${JAVA}/starter/kopie/DruckerWarteschlangeTest.java`, test);
     expect(verifyTask(JAVA).diagnostics).toMatchObject([
-      { code: "TEST_CLASS_CONFLICT", filePath: "starter/DruckerWarteschlangeTest.java" },
+      { code: "TEST_CLASS_CONFLICT", filePath: "starter/kopie/DruckerWarteschlangeTest.java" },
     ]);
+    remove(`${JAVA}/starter/kopie`);
 
-    write(copy, test);
     edit(`${JAVA}/oide.yaml`, "visibleToStudents: true", "visibleToStudents: false");
     expect(verifyTask(JAVA).diagnostics).toMatchObject([
-      { code: "TEST_CLASS_CONFLICT", message: expect.stringContaining("Hidden tests") },
+      { code: "TEST_CLASS_CONFLICT", filePath: "solution/DruckerWarteschlangeTest.java" },
     ]);
+  });
+
+  it("runs hidden tests next to the visible ones, like the server", () => {
+    const hidden = (body: string) =>
+      `class GeheimTest { @Test void t() { ${body} } }\n`;
+    edit(
+      `${JAVA}/oide.yaml`,
+      "hints:",
+      "    - name: hidden\n      dir: ./geheim\n      visibleToStudents: false\n      weight: 0\nhints:",
+    );
+    write(`${JAVA}/tests/Helfer.java`, "class Helfer { static int eins() { return 1; } }\n");
+    write(`${JAVA}/geheim/GeheimTest.java`, hidden("Assertions.assertEquals(1, Helfer.eins());"));
+    expect(verifyTask(JAVA).diagnostics).toEqual([]);
+
+    // Compiled together, a second class of that name is an error.
+    write(`${JAVA}/geheim/Helfer.java`, "class Helfer { static int eins() { return 1; } }\n");
+    rmSync(path.join(dir, JAVA, "geheim/GeheimTest.java"));
+    write(`${JAVA}/geheim/B.java`, "class DruckerWarteschlangeTest { @Test void t() {} }\n");
+    expect(verifyTask(JAVA).ok).toBe(false);
+  });
+
+  it("refuses hidden tests the server cannot evaluate", () => {
+    const hiddenTier = (task: string) =>
+      edit(
+        `${task}/oide.yaml`,
+        "hints:",
+        `${task === JAVA ? "" : "testing:\n  runner: stdin-stdout\n  tiers:\n"}    - name: hidden\n      dir: ./geheim\n      visibleToStudents: false\n      weight: 0\nhints:`,
+      );
+    hiddenTier(JAVA);
+    write(`${JAVA}/geheim/GeheimTest.java`, "class GeheimTest { @Test void t() {} }\n");
+    write(`${JAVA}/geheim/notiz.md`, "nur für mich\n");
+    expect(verifyTask(JAVA).diagnostics).toMatchObject([
+      { severity: "error", code: "HIDDEN_TEST_UNSUPPORTED", filePath: "geheim/notiz.md" },
+    ]);
+  });
+
+  it("refuses starter files that leave learners nothing to edit", () => {
+    remove(`${JAVA}/starter/DruckerWarteschlange.java`);
+    write(`${JAVA}/starter/liesmich.txt`, "Hallo\n");
+    write(`${JAVA}/tests/Main.java`, "public class Main {}\n");
+    expect(codes(verifyTask(JAVA).diagnostics)).toContain("NO_EDITABLE_FILE");
+  });
+
+  it("judges a course like sync does, whatever its files look like", () => {
+    const damages: readonly (readonly [code: string, damage: () => void])[] = [
+      ["FILE_COUNT_LIMIT_EXCEEDED", () => {
+        for (let i = 0; i < 31; i += 1) write(`${PYTHON}/starter/f${i}.py`, "");
+      }],
+      ["NOT_A_TEXT_FILE", () => write(`${PYTHON}/starter/bild.png`, "\0")],
+      ["FILE_SIZE_LIMIT_EXCEEDED", () => write(`${PYTHON}/starter/x.csv`, "a".repeat(1024 * 1024 + 1))],
+      ["STATEMENT_TOO_LONG", () => write(`${PYTHON}/aufgabe.md`, "a".repeat(100_001))],
+      ["DUPLICATE_TASK_SLUG", () =>
+        edit(`${PYTHON}/oide.yaml`, "slug: diff9-python/turtle-bluete", `slug: ${BLOCKS}`)],
+      ["PATH_TRAVERSAL_FORBIDDEN", () =>
+        edit(`${PYTHON}/oide.yaml`, "./solution", "./starter/../solution")],
+      ["TASK_DIR_NOT_FOUND", () => remove(PYTHON)],
+      ["PATH_TRAVERSAL_FORBIDDEN", () => {
+        remove("oide-course.yaml");
+        symlinkSync(path.join(CURRICULUM_DIR, "oide-course.yaml"), path.join(dir, "oide-course.yaml"));
+      }],
+    ];
+    for (const [code, damage] of damages) {
+      rmSync(dir, { recursive: true });
+      cpSync(CURRICULUM_DIR, dir, { recursive: true });
+      damage();
+      const verified = verifyPath(dir);
+      expect(codes(verified.diagnostics), code).toContain(code);
+      expect(planCourseSync(dir).diagnostics, code).toEqual(verified.diagnostics);
+    }
   });
 
   it("allows misconception solutions inside the solution directory", () => {
@@ -278,7 +359,7 @@ describe("oide verify on damaged copies of the sample curriculum", SLOW, () => {
     const [first] = verifyTask(JAVA).diagnostics;
     expect(first).toMatchObject({
       code: "SOLUTION_TESTS_FAILED",
-      message: expect.stringContaining("without a database connection"),
+      message: expect.stringContaining("ohne Datenbankverbindung"),
     });
   });
 
@@ -346,7 +427,7 @@ describe("oide verify on damaged copies of the sample curriculum", SLOW, () => {
     write(`${JAVA}/solution/App.java`, "public class App { void run() { int x = 1 / 0; } }\n");
     edit(`${JAVA}/oide.yaml`, "libraries:", "mainClass: App\n    libraries:");
     expect(verifyTask(JAVA).diagnostics).toMatchObject([
-      { code: "SOLUTION_NOT_EXECUTED", message: expect.stringContaining("'App'") },
+      { code: "SOLUTION_NOT_EXECUTED", message: expect.stringContaining("„App“") },
     ]);
   });
 
@@ -372,7 +453,7 @@ describe("oide verify on damaged copies of the sample curriculum", SLOW, () => {
     write(`${JAVA}/solution/App.java`, "public class App { App(int x) {} void main() {} }\n");
     const [first] = verifyTask(JAVA).diagnostics;
     expect(first).toMatchObject({ code: "SOLUTION_RUN_FAILED", filePath: "solution/App.java" });
-    expect(first?.message).toMatch(/'App' cannot be started: .*\(int\)/);
+    expect(first?.message).toMatch(/„App“ lässt sich nicht starten: .*\(int\)/);
   });
 
   it("does not count the tests of a nested tier for the outer one", () => {
@@ -418,7 +499,7 @@ describe("oide verify on damaged copies of the sample curriculum", SLOW, () => {
 
     write(solution, "print(1)\nprint(1 // 0)\n");
     expect(verifyTask(PYTHON).diagnostics).toMatchObject([
-      { code: "SOLUTION_RUN_FAILED", message: expect.stringContaining("Line 2") },
+      { code: "SOLUTION_RUN_FAILED", message: expect.stringContaining("Zeile 2") },
     ]);
 
     write(solution, 'name = input("Name? ")\nprint(name)\n');
@@ -476,29 +557,34 @@ describe("oide verify on damaged copies of the sample curriculum", SLOW, () => {
     remove(`${SQL}/solution/z-leer.sql`);
     write(`${SQL}/solution/z-variante.sql`, "SELECT * FROM other_file;\n");
     expect(sqlDiagnostics()).toMatchObject([
-      { message: expect.stringContaining("complete solution on its own") },
+      { message: expect.stringContaining("für sich eine vollständige Lösung") },
     ]);
   });
 
   it("rejects every kind of symlink inside a task, because sync cannot transfer it", async () => {
-    const cases: readonly (readonly [link: string, target: string])[] = [
-      [`${PYTHON}/starter/parent`, ".."],
-      [`${PYTHON}/starter/self`, "self"],
-      [`${PYTHON}/starter/gone`, "gibt-es-nicht"],
-      [`${PYTHON}/starter/copy.py`, "main.py"],
-      [`${PYTHON}/starter/tasks`, "../solution"],
-      [`${PYTHON}/oide.yml`, "oide.yaml"],
-      [`${JAVA}/aufgabe.md`, "aufgabe.md"],
-      [`${JAVA}/starter/DruckerWarteschlangeTest.java`, "../tests/DruckerWarteschlangeTest.java"],
-      [`${SQL}/tests`, "tests"],
+    const cases: readonly (readonly [link: string, target: string, code: string])[] = [
+      [`${PYTHON}/starter/parent`, "..", "SYMLINK_CYCLE_DETECTED"],
+      [`${PYTHON}/starter/self`, "self", "BROKEN_SYMLINK"],
+      [`${PYTHON}/starter/gone`, "gibt-es-nicht", "BROKEN_SYMLINK"],
+      [`${PYTHON}/starter/copy.py`, "main.py", "SYMLINK_NOT_SUPPORTED"],
+      [`${PYTHON}/starter/tasks`, "../solution", "SYMLINK_NOT_SUPPORTED"],
+      [`${PYTHON}/oide.yml`, "oide.yaml", "SYMLINK_NOT_SUPPORTED"],
+      [`${PYTHON}/notiz.md`, "/etc/hostname", "PATH_TRAVERSAL_FORBIDDEN"],
+      [`${JAVA}/aufgabe.md`, "aufgabe.md", "BROKEN_SYMLINK"],
+      [
+        `${JAVA}/starter/DruckerWarteschlangeTest.java`,
+        "../tests/DruckerWarteschlangeTest.java",
+        "SYMLINK_NOT_SUPPORTED",
+      ],
+      [`${SQL}/tests`, "tests", "BROKEN_SYMLINK"],
     ];
-    for (const [link, target] of cases) {
+    for (const [link, target, code] of cases) {
       const full = path.join(dir, link);
       const task = link.split("/").slice(0, 2).join("/");
       rmSync(full, { force: true });
       symlinkSync(target, full);
       expect(verifyTask(task).diagnostics, link).toMatchObject([
-        { severity: "error", code: "SYMLINK_NOT_SUPPORTED", filePath: link.slice(task.length + 1) },
+        { severity: "error", code, filePath: link.slice(task.length + 1) },
       ]);
       expect(await executeCourseSync({ courseDir: dir, dryRun: true }), link).toMatchObject({
         ok: false,

@@ -150,7 +150,10 @@ const PYTHON_KNOWN_STARTER_SOURCES: readonly string[] = [
 export interface PythonWorkspaceViewProps {
   readonly value: string;
   readonly theme: ThemeId;
+  /** Whole workspace is frozen (e.g. exam): neither editing nor running with input. */
   readonly readOnly?: boolean;
+  /** Only the open file is read-only; running it stays possible. */
+  readonly fileLocked?: boolean;
   readonly showVmMetrics?: boolean;
   readonly examMode?: boolean;
   /** Optional session/task/workspace identity key; changing it clears RAM-only debug & compare state. */
@@ -258,6 +261,7 @@ export function PythonWorkspaceView({
   value,
   theme,
   readOnly = false,
+  fileLocked = false,
   showVmMetrics = false,
   examMode = false,
   sessionKey,
@@ -424,11 +428,12 @@ export function PythonWorkspaceView({
     setExitStatus((status) => (status === "awaiting_input" ? "idle" : status));
   }, [value]);
 
+  const editorReadOnly = readOnly || fileLocked;
   useEffect(() => {
-    if (readOnly) {
+    if (editorReadOnly) {
       setPendingExampleConfirm(null);
     }
-  }, [readOnly]);
+  }, [editorReadOnly]);
 
   const execClientRef = useRef<PythonExecWorkerClient | null>(null);
   const activeRunTokenRef = useRef<number>(0);
@@ -730,7 +735,7 @@ export function PythonWorkspaceView({
 
   const handleSelectExample = useCallback(
     (id: string) => {
-      if (readOnly || id.length === 0 || !onChange) {
+      if (editorReadOnly || id.length === 0 || !onChange) {
         return;
       }
       const nextExample =
@@ -757,7 +762,7 @@ export function PythonWorkspaceView({
       }
       applySelectedExample(nextExample.id, nextExample.source);
     },
-    [applySelectedExample, onChange, readOnly],
+    [applySelectedExample, editorReadOnly, onChange],
   );
 
   const activeFrame: PythonTraceFrame | null =
@@ -2043,7 +2048,7 @@ export function PythonWorkspaceView({
           aria-label="Python-Beispiel laden"
           class="oide-select oide-toolbar-select"
           value={selectedExample}
-          disabled={readOnly}
+          disabled={editorReadOnly}
           onChange={(e) => handleSelectExample(e.currentTarget.value)}
         >
           <option value="">Beispiel laden…</option>
@@ -2243,7 +2248,7 @@ export function PythonWorkspaceView({
             value={value}
             theme={theme}
             language="python"
-            readOnly={readOnly}
+            readOnly={editorReadOnly}
             diagnostics={editorDiagnostics}
             breakpoints={breakpoints}
             onToggleBreakpoint={handleToggleBreakpoint}
@@ -2272,7 +2277,7 @@ export function PythonWorkspaceView({
               value={value}
               theme={theme}
               language="python"
-              readOnly={readOnly}
+              readOnly={editorReadOnly}
               diagnostics={editorDiagnostics}
               breakpoints={breakpoints}
               onToggleBreakpoint={handleToggleBreakpoint}

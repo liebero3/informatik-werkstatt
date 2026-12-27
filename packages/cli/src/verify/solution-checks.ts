@@ -1,4 +1,5 @@
 import path from "node:path";
+import { pathsCollide } from "@oide/contracts";
 import type { OideTaskYamlV1 } from "@oide/contracts/oide-yaml";
 import {
   parseAutomatonDocument,
@@ -29,12 +30,12 @@ import {
   type SourceFileInput,
 } from "@oide/java-engine";
 import { gradeSqlEquivalence, splitSqlStatements, type SqlDatasetSpec } from "@oide/sql-engine";
-import type { VerifyDiagnostic } from "./task-verifier.js";
+import { error, warning, type VerifyDiagnostic } from "./task-loader.js";
 
 export interface TaskSourceFile {
   /** Path relative to the task directory, used in diagnostics. */
   readonly path: string;
-  /** Path relative to the declared starter, solution or tier directory. */
+  /** Path in a workspace, i.e. relative to the declared starter, solution or tier directory. */
   readonly name: string;
   readonly content: string;
 }
@@ -55,12 +56,14 @@ export interface TaskMisconception {
 
 export interface TaskContents {
   readonly manifest: OideTaskYamlV1;
-  /** `undefined` when the declared directory is missing (reported separately). */
-  readonly starter: readonly TaskSourceFile[] | undefined;
+  /** Editable files learners start with. */
+  readonly starter: readonly TaskSourceFile[];
+  /** Files of visible test tiers, which learners cannot change. */
+  readonly readonlyFiles: readonly TaskSourceFile[];
+  readonly hiddenFiles: readonly TaskSourceFile[];
+  /** `undefined` if the task declares no `solutionDir`. */
   readonly solution: readonly TaskSourceFile[] | undefined;
-  /** Declared test tiers whose directory exists. */
   readonly tiers: readonly TaskTestTier[];
-  /** Declared misconception checks whose directory exists. */
   readonly misconceptions: readonly TaskMisconception[];
   /** Database seeds for SQL tasks; `undefined` when none could be resolved. */
   readonly sqlDatasets: readonly SqlDatasetSpec[] | undefined;
@@ -76,14 +79,6 @@ const MODULE_FILE_SUFFIXES: Readonly<Record<OideTaskYamlV1["module"], readonly s
   struktogramm: [".json"],
   web: [".html", ".htm", ".css", ".js", ".mjs", "web.json"],
 };
-
-function error(code: string, message: string, filePath?: string): VerifyDiagnostic {
-  return { severity: "error", code, message, ...(filePath !== undefined ? { filePath } : {}) };
-}
-
-function warning(code: string, message: string, filePath?: string): VerifyDiagnostic {
-  return { severity: "warning", code, message, ...(filePath !== undefined ? { filePath } : {}) };
-}
 
 function moduleFiles(
   module: OideTaskYamlV1["module"],
@@ -103,7 +98,7 @@ function javaCompileErrors(diagnostics: readonly JavaDiagnostic[]): VerifyDiagno
     .map((d) =>
       error(
         "SOLUTION_COMPILE_ERROR",
-        `Line ${d.lineCol.start.line}: ${d.headline}`,
+        `Zeile ${d.lineCol.start.line}: ${d.headline}`,
         d.uri.replace(/^ws:\/\/\//, ""),
       ),
     );
@@ -127,66 +122,94 @@ function completeJavaProject(
   return [...files, ...untouched];
 }
 
-type TierRun =
-  | { readonly kind: "conflict"; readonly diagnostics: readonly VerifyDiagnostic[] }
-  | { readonly kind: "not_compiled"; readonly diagnostics: readonly VerifyDiagnostic[] }
-  | { readonly kind: "ran"; readonly cases: readonly JUnitTestCaseResult[] };
+/**
+ * What the server checks if learners change the files of `base` to `changed`: read-only files
+ * replace their own ones of the same name (`loadGradeFiles` in the backend).
+ */
+function submit(
+  contents: TaskContents,
+  changed: readonly TaskSourceFile[],
+  base: readonly TaskSourceFile[],
+): readonly TaskSourceFile[] {
+  const own = changed.filter(
+    (f) => !contents.readonlyFiles.some((r) => pathsCollide(r.name, f.name)),
+  );
+  return completeJavaProject(own, base);
+}
 
-/** Runs the tests of one tier, and only those, against a project. */
-function runJavaTier(project: readonly TaskSourceFile[], tier: TaskTestTier): TierRun {
-  const tests = moduleFiles("java", tier.files);
-  const testTypes = extractDeclaredTypeNames(tests.map(toJavaInput));
-  // Visible tests may also be part of the project, so that learners can run them in the IDE.
-  const copies = new Set(tier.visibleToStudents ? tests.map((f) => f.content) : []);
-  const own = project.filter((f) => !copies.has(f.content));
-  // The server grader rejects submissions that declare a class of a hidden test, too.
-  const conflicts = own.flatMap((f) =>
+/** The server rejects submissions that declare a class of a protected file once more. */
+function findClassConflicts(
+  contents: TaskContents,
+  submission: readonly TaskSourceFile[],
+): VerifyDiagnostic[] {
+  const protectedFiles = [...contents.readonlyFiles, ...contents.hiddenFiles];
+  const ownerOf = new Map(
+    moduleFiles("java", protectedFiles).flatMap((f) =>
+      [...extractDeclaredTypeNames([toJavaInput(f)])].map((name) => [name, f.path] as const),
+    ),
+  );
+  return submission.flatMap((f) =>
     [...extractDeclaredTypeNames([toJavaInput(f)])]
-      .filter((name) => testTypes.has(name))
+      .filter((name) => ownerOf.has(name))
       .map((name) =>
         error(
           "TEST_CLASS_CONFLICT",
-          `Class '${name}' is also declared in test tier '${tier.name}'. ` +
-            (tier.visibleToStudents
-              ? "Only an identical copy of the test file is allowed here."
-              : "Hidden tests must not be part of the starter or solution."),
+          `Die Klasse „${name}“ steht schon in „${ownerOf.get(name)}“. Der Server lehnt solche Abgaben ab.`,
           f.path,
         ),
       ),
   );
-  if (conflicts.length > 0) {
-    return { kind: "conflict", diagnostics: conflicts };
-  }
-  const report = runJUnitTests([...own, ...tests].map(toJavaInput));
-  return report.compiled
-    ? { kind: "ran", cases: report.cases.filter((c) => testTypes.has(c.className)) }
-    : { kind: "not_compiled", diagnostics: javaCompileErrors(report.diagnostics) };
 }
 
-/** Runs each wrong solution, completed by `project`, against the tier that has to reject it. */
+type TierRun =
+  | { readonly compiled: false; readonly diagnostics: readonly VerifyDiagnostic[] }
+  | { readonly compiled: true; readonly cases: readonly JUnitTestCaseResult[] };
+
+/** Runs the tests of one tier like the server: with all files, hidden ones only for hidden tests. */
+function runJavaTier(
+  contents: TaskContents,
+  submission: readonly TaskSourceFile[],
+  tier: TaskTestTier,
+): TierRun {
+  const files = [
+    ...submission,
+    ...moduleFiles("java", contents.readonlyFiles),
+    ...(tier.visibleToStudents ? [] : moduleFiles("java", contents.hiddenFiles)),
+  ];
+  const report = runJUnitTests(files.map(toJavaInput), {
+    testFileUris: new Set(tier.files.map((f) => toJavaInput(f).uri)),
+  });
+  return report.compiled
+    ? { compiled: true, cases: report.cases }
+    : { compiled: false, diagnostics: javaCompileErrors(report.diagnostics) };
+}
+
+/** Runs each wrong solution, completed by the correct one, against the tier that has to reject it. */
 function checkJavaMisconceptions(
   contents: TaskContents,
-  project: readonly TaskSourceFile[],
+  correct: readonly TaskSourceFile[],
 ): VerifyDiagnostic[] {
   return contents.misconceptions.flatMap(({ dir, mustFailTier, files }) => {
     const tier = contents.tiers.find((t) => t.name === mustFailTier);
     if (tier === undefined) {
-      return []; // Already reported as unknown tier or missing directory.
+      return []; // Already reported as unknown tier.
     }
     const wrong = moduleFiles("java", files);
     if (wrong.length === 0) {
-      return [warning("TESTS_NOT_EXECUTED", "Misconception check contains no .java file.", dir)];
+      return [warning("TESTS_NOT_EXECUTED", "Die Fehlvorstellung enthält keine .java-Datei.", dir)];
     }
-    const run = runJavaTier(completeJavaProject(wrong, project), tier);
-    if (run.kind === "conflict") {
-      return run.diagnostics;
+    const submission = submit(contents, wrong, correct);
+    const conflicts = findClassConflicts(contents, submission);
+    if (conflicts.length > 0) {
+      return conflicts;
     }
-    if (run.kind === "not_compiled") {
+    const run = runJavaTier(contents, submission, tier);
+    if (!run.compiled) {
       const [first] = run.diagnostics;
       return [
         warning(
           "TESTS_NOT_EXECUTED",
-          `Misconception check does not compile, so no test rejected it: ${first?.message ?? ""}`,
+          `Die Fehlvorstellung lässt sich nicht übersetzen, also hat kein Test sie abgelehnt: ${first?.message ?? ""}`,
           first?.filePath ?? dir,
         ),
       ];
@@ -196,11 +219,51 @@ function checkJavaMisconceptions(
       : [
           error(
             "MISCONCEPTION_NOT_DETECTED",
-            `Wrong solution passes all tests of tier '${mustFailTier}', but has to fail.`,
+            `Die falsche Lösung besteht alle Tests der Stufe „${mustFailTier}“, sollte dort aber scheitern.`,
             dir,
           ),
         ];
   });
+}
+
+/** Runs all test tiers against the solution, then the wrong solutions. */
+function checkJavaTests(
+  contents: TaskContents,
+  solution: readonly TaskSourceFile[],
+  usesDatabase: boolean,
+): VerifyDiagnostic[] {
+  const submission = submit(contents, solution, contents.starter);
+  const conflicts = findClassConflicts(contents, submission);
+  if (conflicts.length > 0) {
+    return conflicts;
+  }
+  const databaseHint = usesDatabase ? " (Die Tests laufen hier ohne Datenbankverbindung.)" : "";
+  const failures: VerifyDiagnostic[] = [];
+  for (const tier of contents.tiers) {
+    const run = runJavaTier(contents, submission, tier);
+    if (!run.compiled) {
+      // The other tiers use the same files.
+      return [...failures, ...run.diagnostics];
+    }
+    if (run.cases.length === 0) {
+      failures.push(
+        error("TESTS_MISSING", `Die Teststufe „${tier.name}“ enthält keine Methode mit @Test.`, tier.dir),
+      );
+    }
+    for (const { className, methodName, status, message } of run.cases) {
+      if (status !== "passed") {
+        failures.push(
+          error(
+            "SOLUTION_TESTS_FAILED",
+            `Die Musterlösung scheitert in der Stufe „${tier.name}“ an ${className}.${methodName}: ${message ?? status}${databaseHint}`,
+            tier.dir,
+          ),
+        );
+      }
+    }
+  }
+  // Wrong solutions say nothing about tests that the correct solution does not pass either.
+  return failures.length > 0 ? failures : checkJavaMisconceptions(contents, submission);
 }
 
 /** Whether `method` can start a program: `void main()` or `void main(String[] args)`. */
@@ -233,7 +296,7 @@ function checkJava(
   solution: readonly TaskSourceFile[],
 ): VerifyDiagnostic[] {
   // Learners keep the starter classes they do not touch, so a solution may leave them out.
-  const project = completeJavaProject(solution, contents.starter ?? []);
+  const project = completeJavaProject(solution, contents.starter);
   const inputs = project.map(toJavaInput);
 
   const mainClass = contents.manifest.runtime?.java?.mainClass?.split(".").at(-1);
@@ -248,7 +311,7 @@ function checkJava(
     !extractDeclaredTypeNames(inputs).has(mainClass)
   ) {
     return [
-      error("ENTRY_FILE_MISSING", `Declared mainClass '${mainClass}' is not part of the solution.`),
+      error("ENTRY_FILE_MISSING", `Die Klasse „${mainClass}“ aus mainClass fehlt in der Musterlösung.`),
     ];
   }
 
@@ -256,29 +319,7 @@ function checkJava(
     lexJava(f.source, { uri: f.uri }).tokens.some((t) => t.text === "DatabaseConnector"),
   );
   if (contents.manifest.testing?.runner === "junit5" && contents.tiers.length > 0) {
-    const databaseHint = usesDatabase ? " (tests run without a database connection)" : "";
-    const failures = contents.tiers.flatMap((tier) => {
-      const run = runJavaTier(project, tier);
-      if (run.kind !== "ran") {
-        return run.diagnostics;
-      }
-      if (run.cases.length === 0) {
-        return [
-          error("TESTS_MISSING", `Test tier '${tier.name}' contains no @Test methods.`, tier.dir),
-        ];
-      }
-      return run.cases
-        .filter((c) => c.status !== "passed")
-        .map((c) =>
-          error(
-            "SOLUTION_TESTS_FAILED",
-            `Solution fails ${c.className}.${c.methodName} in tier '${tier.name}': ${c.message ?? c.status}${databaseHint}`,
-            tier.dir,
-          ),
-        );
-    });
-    // Wrong solutions say nothing about tests that the correct solution does not pass either.
-    return failures.length > 0 ? failures : checkJavaMisconceptions(contents, project);
+    return checkJavaTests(contents, solution, usesDatabase);
   }
 
   const compilationMode =
@@ -293,12 +334,12 @@ function checkJava(
   });
   if (mains.length === 0) {
     return [
-      warning("SOLUTION_NOT_EXECUTED", "Solution compiles, but has neither JUnit tests nor a main method."),
+      warning("SOLUTION_NOT_EXECUTED", "Die Musterlösung lässt sich übersetzen, hat aber weder JUnit-Tests noch eine main-Methode."),
     ];
   }
   if (usesDatabase) {
     return [
-      warning("SOLUTION_NOT_EXECUTED", "Solution compiles, but needs a database connection to run."),
+      warning("SOLUTION_NOT_EXECUTED", "Die Musterlösung lässt sich übersetzen, braucht zum Ausführen aber eine Datenbank."),
     ];
   }
 
@@ -310,7 +351,7 @@ function checkJava(
     return [
       warning(
         "SOLUTION_NOT_EXECUTED",
-        `Declared mainClass '${mainClass}' has no main method of its own, so nothing was executed.`,
+        `Die Klasse „${mainClass}“ aus mainClass hat keine eigene main-Methode. Es wurde nichts ausgeführt.`,
       ),
     ];
   }
@@ -328,8 +369,8 @@ function checkJava(
     interactiveInput: true,
   });
   if (response.kind !== "java:run:result") {
-    const detail = response.kind === "error" ? response.message : "unexpected engine response";
-    return [error("SOLUTION_RUN_FAILED", `Solution could not be executed: ${detail}`)];
+    const detail = response.kind === "error" ? response.message : "unerwartete Antwort der Laufzeit";
+    return [error("SOLUTION_RUN_FAILED", `Die Musterlösung ließ sich nicht ausführen: ${detail}`)];
   }
   const run = response.result;
   if (run.exitStatus === "ok") {
@@ -337,7 +378,7 @@ function checkJava(
   }
   if (run.exitStatus === "awaiting_input") {
     return [
-      warning("SOLUTION_NOT_EXECUTED", "Solution was only executed up to its first console input."),
+      warning("SOLUTION_NOT_EXECUTED", "Die Musterlösung lief nur bis zur ersten Eingabe."),
     ];
   }
   if (run.exitStatus === "compile_error") {
@@ -346,14 +387,14 @@ function checkJava(
     return [
       error(
         "SOLUTION_RUN_FAILED",
-        `Class '${start.className}' cannot be started: ${reason}`,
+        `Die Klasse „${start.className}“ lässt sich nicht starten: ${reason}`,
         start.uri.replace(/^ws:\/\/\//, ""),
       ),
     ];
   }
   const detail =
     run.trap !== undefined ? `${run.trap.kind}: ${run.trap.message}` : run.stderr || run.exitStatus;
-  return [error("SOLUTION_RUN_FAILED", `Solution did not finish normally: ${detail}`)];
+  return [error("SOLUTION_RUN_FAILED", `Die Musterlösung ist nicht normal zu Ende gelaufen: ${detail}`)];
 }
 
 function checkPython(
@@ -367,7 +408,7 @@ function checkPython(
     (declaredEntry === undefined ? solution[0] : undefined);
   if (entry === undefined) {
     return [
-      error("ENTRY_FILE_MISSING", `Declared entryFile '${entryName}' is not part of the solution.`),
+      error("ENTRY_FILE_MISSING", `Die Datei „${entryName}“ aus entryFile fehlt in der Musterlösung.`),
     ];
   }
 
@@ -378,7 +419,7 @@ function checkPython(
       parsePython(file.content);
     } catch (err: unknown) {
       const detail =
-        err instanceof PythonSyntaxError ? `Line ${err.line}: ${err.messageDe}` : String(err);
+        err instanceof PythonSyntaxError ? `Zeile ${err.line}: ${err.messageDe}` : String(err);
       diagnostics.push(error("SOLUTION_COMPILE_ERROR", detail, file.path));
     }
   }
@@ -392,7 +433,7 @@ function checkPython(
     diagnostics.push(
       warning(
         "SOLUTION_NOT_EXECUTED",
-        "Solution was only executed up to its first console input.",
+        "Die Musterlösung lief nur bis zur ersten Eingabe.",
         entry.path,
       ),
     );
@@ -401,7 +442,7 @@ function checkPython(
     diagnostics.push(
       error(
         run.exitStatus === "syntax_error" ? "SOLUTION_COMPILE_ERROR" : "SOLUTION_RUN_FAILED",
-        first !== undefined ? `Line ${first.line}: ${first.messageDe}` : run.exitStatus,
+        first !== undefined ? `Zeile ${first.line}: ${first.messageDe}` : run.exitStatus,
         entry.path,
       ),
     );
@@ -438,7 +479,7 @@ function checkBlocksSolution(
       diagnostics.push(
         error(
           "MAX_BLOCKS_EXCEEDED",
-          `Solution uses ${blockCount} blocks, but maxBlocks allows only ${maxBlocks}.`,
+          `Die Musterlösung braucht ${blockCount} Blöcke, maxBlocks erlaubt nur ${maxBlocks}.`,
           file.path,
         ),
       );
@@ -448,7 +489,7 @@ function checkBlocksSolution(
       diagnostics.push(
         error(
           "SOLUTION_RUN_FAILED",
-          `Solution did not finish normally: ${run.error ?? run.terminatedReason}`,
+          `Die Musterlösung ist nicht normal zu Ende gelaufen: ${run.error ?? run.terminatedReason}`,
           file.path,
         ),
       );
@@ -472,7 +513,7 @@ function checkAutomataSolution(solution: readonly TaskSourceFile[]): VerifyDiagn
       diagnostics.push(
         warning(
           "SOLUTION_NOT_EXECUTED",
-          "Automaton is well-formed, but the language it accepts was not checked.",
+          "Der Automat ist gültig. Welche Wörter er akzeptiert, wurde nicht geprüft.",
           file.path,
         ),
       );
@@ -490,16 +531,16 @@ function checkSql(
     return [
       warning(
         "SOLUTION_NOT_EXECUTED",
-        `No seed.sql found for database '${contents.manifest.runtime?.sql?.databaseSlug ?? ""}'.`,
+        `Zur Datenbank „${contents.manifest.runtime?.sql?.databaseSlug ?? ""}“ gibt es keine seed.sql.`,
       ),
     ];
   }
   // Every file is a solution of its own and starts with a fresh copy of the database.
   const hint =
-    solution.length > 1 ? " (each .sql file must be a complete solution on its own)" : "";
+    solution.length > 1 ? " (Jede .sql-Datei muss für sich eine vollständige Lösung sein.)" : "";
   const failures = solution.flatMap((file) => {
     if (splitSqlStatements(file.content).length === 0) {
-      return [error("SQL_SOLUTION_VERIFICATION_FAILED", "Solution contains no SQL statement.", file.path)];
+      return [error("SQL_SOLUTION_VERIFICATION_FAILED", "Die Musterlösung enthält keine SQL-Anweisung.", file.path)];
     }
     const report = gradeSqlEquivalence({
       referenceSql: file.content,
@@ -513,11 +554,11 @@ function checkSql(
     const failed = report.datasets.find((d) => !d.passed);
     const detail =
       report.diagnostics.find((d) => d.severity === "error")?.messageDe ??
-      (failed !== undefined ? `${failed.name}: ${failed.messageDe}` : "SQL verification failed");
+      (failed !== undefined ? `${failed.name}: ${failed.messageDe}` : "unbekannter Fehler");
     return [
       error(
         "SQL_SOLUTION_VERIFICATION_FAILED",
-        `In-process SQL solution verification failed: ${detail}${hint}`,
+        `Die Musterlösung läuft nicht: ${detail}${hint}`,
         file.path,
       ),
     ];
@@ -527,7 +568,7 @@ function checkSql(
     : [
         warning(
           "SOLUTION_RESULT_NOT_CHECKED",
-          "Solution runs, but whether it returns the right rows was not checked.",
+          "Die Musterlösung läuft. Ob sie die richtigen Zeilen liefert, wurde nicht geprüft.",
           contents.manifest.files.solutionDir,
         ),
       ];
@@ -540,7 +581,7 @@ export function checkSqlSeed(seedSql: string): string | undefined {
     studentSql: "SELECT 1",
     datasets: [{ name: "seed", seedSql }],
   });
-  return report.passed ? undefined : (report.datasets[0]?.messageDe ?? "Seed could not be loaded.");
+  return report.passed ? undefined : (report.datasets[0]?.messageDe ?? "Die Datei lässt sich nicht laden.");
 }
 
 /** Problems that keep a JSON document (blocks, automaton, ...) from opening at all. */
@@ -569,6 +610,35 @@ function documentProblems(
 }
 
 /**
+ * The server refuses a course with hidden tests it cannot evaluate. Only the kind of file is
+ * checked here; what a `.json` test has to contain, only the server knows (`readHiddenTests`).
+ */
+function checkHiddenTestFiles(
+  module: OideTaskYamlV1["module"],
+  hiddenFiles: readonly TaskSourceFile[],
+): VerifyDiagnostic[] {
+  const extension = module === "java" ? ".java" : ".json";
+  const unusable = hiddenFiles.filter((f) => !f.name.toLowerCase().endsWith(extension));
+  return [
+    ...unusable.map((f) =>
+      error(
+        "HIDDEN_TEST_UNSUPPORTED",
+        `Versteckte Tests für „${module}“ sind ${extension}-Dateien. Der Server lehnt diese Datei ab.`,
+        f.path,
+      ),
+    ),
+    ...(module !== "java" && hiddenFiles.length > unusable.length
+      ? [
+          warning(
+            "TESTS_NOT_EXECUTED",
+            "Den Inhalt versteckter Tests prüft erst der Server, auch mit „oide sync --dry-run“ samt --api und --token.",
+          ),
+        ]
+      : []),
+  ];
+}
+
+/**
  * Checks that starter and solution documents can be opened and that the solution runs (and passes
  * the declared tests) on the engines the platform itself uses. Everything that is not executed is
  * reported as a warning, so a clean result means the solution really ran. SQL solutions are what
@@ -579,11 +649,11 @@ export function checkTaskContents(contents: TaskContents): VerifyDiagnostic[] {
   const { module } = manifest;
   const diagnostics: VerifyDiagnostic[] = [];
 
-  if (contents.starter !== undefined && moduleFiles(module, contents.starter).length === 0) {
+  if (moduleFiles(module, contents.starter).length === 0) {
     diagnostics.push(
       warning(
         "STARTER_FILES_MISSING",
-        `starterDir contains no ${MODULE_FILE_SUFFIXES[module][0]} file for module '${module}'.`,
+        `Lernende bekommen keine ${MODULE_FILE_SUFFIXES[module][0]}-Datei, sondern nur die leere Vorlage für „${module}“.`,
         manifest.files.starterDir,
       ),
     );
@@ -599,9 +669,18 @@ export function checkTaskContents(contents: TaskContents): VerifyDiagnostic[] {
     }
   }
 
+  // Without grader for a module (web, struktogramm) the server does not look at hidden tests.
+  if (module !== "web" && module !== "struktogramm") {
+    diagnostics.push(...checkHiddenTestFiles(module, contents.hiddenFiles));
+  }
+
   const entryHtml = manifest.runtime?.web?.entryHtml;
-  if (module === "web" && contents.starter !== undefined) {
-    const files = moduleFiles(module, [...contents.starter, ...(contents.solution ?? [])]);
+  if (module === "web") {
+    const files = moduleFiles(module, [
+      ...contents.starter,
+      ...contents.readonlyFiles,
+      ...(contents.solution ?? []),
+    ]);
     // `*.web.json` projects name their entry page themselves.
     const found = files.some(
       (f) =>
@@ -615,19 +694,17 @@ export function checkTaskContents(contents: TaskContents): VerifyDiagnostic[] {
         error(
           "ENTRY_FILE_MISSING",
           entryHtml !== undefined
-            ? `Declared entryHtml '${entryHtml}' does not exist.`
-            : "Neither starter nor solution contains an HTML page.",
+            ? `Die Seite „${entryHtml}“ aus entryHtml gibt es nicht.`
+            : "Weder Startdateien noch Musterlösung enthalten eine HTML-Seite.",
         ),
       );
     }
   }
 
   if (contents.solution === undefined) {
-    if (manifest.files.solutionDir === undefined) {
-      diagnostics.push(
-        warning("SOLUTION_NOT_EXECUTED", "Task declares no solutionDir, so nothing was executed."),
-      );
-    }
+    diagnostics.push(
+      warning("SOLUTION_NOT_EXECUTED", "Die Aufgabe hat keine Musterlösung (solutionDir). Es wurde nichts ausgeführt."),
+    );
     return diagnostics;
   }
 
@@ -636,7 +713,7 @@ export function checkTaskContents(contents: TaskContents): VerifyDiagnostic[] {
     diagnostics.push(
       error(
         "SOLUTION_FILES_MISSING",
-        `solutionDir contains no ${MODULE_FILE_SUFFIXES[module][0]} file for module '${module}'.`,
+        `Die Musterlösung enthält keine ${MODULE_FILE_SUFFIXES[module][0]}-Datei für „${module}“.`,
         manifest.files.solutionDir,
       ),
     );
@@ -664,7 +741,7 @@ export function checkTaskContents(contents: TaskContents): VerifyDiagnostic[] {
       diagnostics.push(
         warning(
           "SOLUTION_NOT_EXECUTED",
-          `Solutions for module '${module}' cannot be executed offline.`,
+          `Musterlösungen für „${module}“ kann der Befehl nicht ausführen.`,
           manifest.files.solutionDir,
         ),
       );
@@ -676,15 +753,15 @@ export function checkTaskContents(contents: TaskContents): VerifyDiagnostic[] {
     (module === "java" && runner === "junit5") || (module === "sql" && runner === "sql-equivalence");
   if (runner !== undefined && !testsExecuted) {
     diagnostics.push(
-      warning("TESTS_NOT_EXECUTED", `Tests for runner '${runner}' are not executed offline.`),
+      warning("TESTS_NOT_EXECUTED", `Tests mit „${runner}“ führt der Befehl nicht aus.`),
     );
   } else if (runner === "junit5" && manifest.testing?.tiers.length === 0) {
     diagnostics.push(
-      warning("TESTS_NOT_EXECUTED", "Runner 'junit5' is declared without any test tier."),
+      warning("TESTS_NOT_EXECUTED", "Für „junit5“ ist keine Teststufe angegeben."),
     );
   } else if (module !== "java" && contents.misconceptions.length > 0) {
     diagnostics.push(
-      warning("TESTS_NOT_EXECUTED", "misconceptionChecks are only executed for JUnit tests."),
+      warning("TESTS_NOT_EXECUTED", "Fehlvorstellungen (misconceptionChecks) werden nur mit JUnit-Tests geprüft."),
     );
   }
   return diagnostics;
