@@ -49,7 +49,7 @@ describe("pseudonymising submissions", () => {
       "// Person1 und Person2., Person3 Nachname3",
     );
     expect(redact("a.py", "# von max.bauer, BAUER, Max und maxbauer@web.example")).toBe(
-      "# von person3, NACHNAME3, Person3 und person2@example.invalid",
+      "# von person2, NACHNAME2, Person2 und person2@example.invalid",
     );
     expect(redact("A.java", "// Zeynep hat geholfen")).toBe("// Person2 hat geholfen");
   });
@@ -721,6 +721,81 @@ describe("pseudonymising submissions", () => {
         person(1, "François", "García"),
       ])[0]!.content,
     ).toBe("Nachname1, Person1");
+  });
+
+  it("finds names with two letters next to the other half of the name", () => {
+    const people = [person(1, "Bo", "Schmidt"), person(2, "Anna", "Li"), person(3, "Bo", "So")];
+    for (const [path, shown] of [
+      ["bo_schmidt.py", "person1_nachname1.py"],
+      ["anna_li.py", "person2_nachname2.py"],
+      ["bo-so.py", "person2-nachname2.py"],
+    ] as const) {
+      expect(redactAll([{ path, content: "" }], 1, people)[0]!.path).toBe(shown);
+    }
+    expect(
+      redactAll(
+        [{ path: "a.py", content: "# bo schmidt, Bo schmidt; anna Li; bo Schmidt; bo so wie Li" }],
+        1,
+        people,
+      )[0]!.content,
+    ).toBe("# person1 nachname1, Person1 nachname1; person2 Nachname2; person1 Nachname1; bo so wie Li");
+    expect(
+      redactAll([{ path: "a.py", content: "for x in anna: pass" }], 1, [person(1, "Anna", "In")])[0]!
+        .content,
+    ).toBe("for x in person1: pass");
+  });
+
+  it("replaces addresses in Python comments, whatever follows", () => {
+    expect(redact("a.py", "# maxbauer@web.example(10a) und zoe@gmail.example(10b)")).toBe(
+      "# person2@example.invalid(10a) und person3@example.invalid(10b)",
+    );
+  });
+
+  it("reads escaped names in reports and file names as well", () => {
+    const pseudonymizer = new SubmissionPseudonymizer(new NameIndex(PEOPLE), 4);
+    expect(
+      pseudonymizer.redactText("at https://ide.example/J%C3%BCrgen/app.js:1:1 (J&uuml;rgen, J\\u00fcrgen)"),
+    ).toBe("at https://ide.example/Person1/app.js:1:1 (Person1, Person1)");
+    expect(pseudonymizer.redactPath("J%C3%BCrgen_Loesung.java")).toBe("Person1_Loesung.java");
+    // macOS stores the umlaut as two characters.
+    expect(
+      redactAll([
+        { path: "main.py", content: "import müller" },
+        { path: "mu\u0308ller.py", content: "# müller" },
+      ]).map((file) => [file.path, file.content]),
+    ).toEqual([
+      ["main.py", "import nachname2"],
+      ["nachname2.py", "# nachname2"],
+    ]);
+  });
+
+  it("knows account names in every spelling", () => {
+    for (const username of ["j.mueller", "j.müller"]) {
+      const people = [person(1, "Jürgen", "Müller", { username })];
+      expect(
+        redactAll([{ path: "a.py", content: "# j.müller, j.muller, j.mueller, j.mu\u0308ller" }], 1, people)[0]!
+          .content,
+      ).toBe("# person1, person1, person1, person1");
+    }
+  });
+
+  it("keeps escape sequences in front of a capital letter", () => {
+    const people = [person(1, "Tim", "A"), person(2, "Nina", "B"), person(3, "Ina", "C")];
+    expect(
+      redactAll([{ path: "A.java", content: '"Wert\\tIm Mittel\\nIna"' }], 1, people)[0]!.content,
+    ).toBe('"Wert\\tIm Mittel\\nPerson2"');
+  });
+
+  it("recognises authors behind a title and behind quotes", () => {
+    for (const [before, after] of [
+      ["// Autor: Frau Zoe Fremd", "// Autor: Frau Person2"],
+      ["// Erstellt von Herrn Dr. Kim Quast", "// Erstellt von Herrn Dr. Person2"],
+      ["// Gruppe: Team Lea Muster", "// Gruppe: Team Person2"],
+      ['// Datei "a.java", Autor: "Zoe Fremd", "Kim"', '// Datei "a.java", Autor: "Person2", "Person3"'],
+      ['// Don\'t touch! Autor: "Zoe Fremd", "Kim"', '// Don\'t touch! Autor: "Person2", "Person3"'],
+    ] as const) {
+      expect(redact("A.java", before)).toBe(after);
+    }
   });
 
   it("does not take code for the name of an author", () => {

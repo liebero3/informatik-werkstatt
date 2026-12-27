@@ -85,7 +85,8 @@ const EVERYDAY_WORDS = setOf(
    item key label lambda len let line link list long main map meta name nav new none not null num
    object or package page pass path pop print public raise range raw return row script select self
    short sort span start state static step style sub super svg switch table tag this throw title
-   true try type value var void while with yield`,
+   true try type value var void while with yield
+   am da du er es go id ja la le no ob of ok on so to up we wo zu`,
 );
 /** Types every program uses: never a name on their own. */
 const TYPE_WORDS = setOf(
@@ -103,8 +104,9 @@ const RUN_RE = /[\p{L}\p{M}\p{N}_$]+/gu;
 const NAME_GAP_RE = /^[ \t\u00a0.,_-]{0,3}$/;
 const EMAIL_RE =
   /[\p{L}\p{N}._%+-]{1,64}@(?:[\p{L}\p{N}-]{1,63}\.)+\p{L}{2,63}(?![\p{L}\p{N}])/gu;
-/** `X@W.shape` in Python: a matrix product and an attribute of the result. */
-const MATRIX_ATTRIBUTE_RE = /\.(?:data|dtype|flat|imag|index|ndim|real|shape|size|values)$/;
+/** `X@W.sum()` in Python: a matrix product and an attribute of the result. */
+const MATRIX_ATTRIBUTE_RE =
+  /\.(?:all|any|argmax|argmin|astype|clip|conj|copy|cumsum|data|diagonal|dot|dtype|flat|flatten|forward|imag|index|inv|max|mean|min|ndim|ravel|real|reshape|round|shape|size|sort|squeeze|std|sum|tolist|trace|transpose|values|var)$/;
 
 const FILE_EXTENSION = String.raw`\.(?:java|class|m?js|ts|css|py|sql|json|html?|svg|png|jpe?g|gif|webp|xml|txt|md|csv)`;
 const FILE_EXTENSION_RE = new RegExp(`${FILE_EXTENSION}$`, "i");
@@ -292,7 +294,13 @@ export class NameIndex {
       ? lettersIn(account).some((word) => word.length > 1 && !isGeneric(word))
       : lettersIn(account).some((word) => !isGeneric(word) && !EVERYDAY_WORDS.has(fold(word)));
     if (account.length >= 4 && (isPersonal || /\p{N}{4}/u.test(account))) {
-      this.accounts.set(account.toLowerCase(), person);
+      const umlauts = account
+        .normalize("NFC")
+        .replace(/(?<![aeq])ue|oe|ae/gi, (pair) => `${pair[0]!}\u0308`.normalize("NFC"));
+      for (const spelling of [account, umlauts, ...spellings(account)]) {
+        this.accounts.set(spelling.normalize("NFC").toLowerCase(), person);
+        this.accounts.set(spelling.normalize("NFD").toLowerCase(), person);
+      }
     }
   }
 
@@ -345,6 +353,7 @@ function wordsOf(text: string, index: NameIndex): readonly Word[] {
     });
   };
   for (const run of text.matchAll(RUN_RE)) {
+    const identifier = run[0].normalize("NFC");
     for (const letters of run[0].matchAll(LETTERS_RE)) {
       let start = run.index + letters.index;
       let raw = letters[0];
@@ -352,9 +361,8 @@ function wordsOf(text: string, index: NameIndex): readonly Word[] {
       if (
         text.charAt(start - 1) === "\\" &&
         /^[abfnrtv]/.test(raw) &&
-        index.lookup(raw) === undefined &&
         (/^.\p{Lu}/u.test(raw) ||
-          !raw.match(CAMEL_RE)!.some((part) => index.lookup(part) !== undefined))
+          ![raw, ...raw.match(CAMEL_RE)!].some((part) => index.lookup(part) !== undefined))
       ) {
         start += 1;
         raw = raw.slice(1);
@@ -363,12 +371,12 @@ function wordsOf(text: string, index: NameIndex): readonly Word[] {
         continue;
       }
       if (index.lookup(raw) !== undefined) {
-        add(start, raw, run[0], false);
+        add(start, raw, identifier, false);
         continue;
       }
       const parts = Array.from(raw.matchAll(CAMEL_RE));
       for (const part of parts) {
-        add(start + part.index, part[0], run[0], parts.length > 1);
+        add(start + part.index, part[0], identifier, parts.length > 1);
       }
     }
   }
@@ -472,6 +480,7 @@ const COMMENT_START_RE = /\/\/|\/\*|#|--|"""|'''|^\s*\*/;
 const LABELLED_RE = /\0+|[\p{L}\p{M}]+/gu;
 const LABEL_GAP_RE = /^[ \t.,;:=&+/()@_[\]-]{0,6}["'„“‚‘«]?$/;
 const COMMENT_LABEL_GAP_RE = /^[ \t.,;:=&+/()@_[\]"'„“”‚‘’«»-]{0,6}$/;
+const TITLES = setOf("dr frau herr herrn prof team");
 const NOT_IN_A_NAME = setOf(
   `abgabe am an auf aufgabe aus bearbeitet das datum date die ein eine erstellt fuer fur hat ich im in
    ist mit programmiert seite stand version vom war wird wir`,
@@ -626,7 +635,10 @@ export class SubmissionPseudonymizer {
   redactFiles(files: readonly SourceFile[]): readonly Redaction[] {
     const contents = files.map((file) => readable(file.content, file.path));
     for (const [position, file] of files.entries()) {
-      addRuns(file.keepPath === true ? this.assignmentRuns : this.pathRuns, file.path);
+      addRuns(
+        file.keepPath === true ? this.assignmentRuns : this.pathRuns,
+        readable(file.path, "").text,
+      );
       this.addMentionedPaths(contents[position]!.text);
       // `Person person1 = …` must not get a second `person1`.
       if (isPlaceholderLike(file.path) || isPlaceholderLike(contents[position]!.text)) {
@@ -644,32 +656,23 @@ export class SubmissionPseudonymizer {
         }
         taken.add(path);
       }
-      const { text, offsets } = contents[position]!;
-      const edits = this.findEdits(text, file.path);
-      return new Redaction(
-        file,
-        path,
-        offsets === undefined
-          ? edits
-          : edits.map((edit) => ({
-              ...edit,
-              start: offsets[edit.start]!,
-              end: offsets[edit.end]!,
-            })),
-      );
+      const content = contents[position]!;
+      return new Redaction(file, path, toStored(this.findEdits(content.text, file.path), content));
     });
   }
 
   /** Other texts about the submission, such as error messages. */
   redactText(text: string): string {
-    this.addMentionedPaths(text);
-    return applyEdits(text, this.findEdits(text, ""));
+    const content = readable(text, "");
+    this.addMentionedPaths(content.text);
+    return applyEdits(text, toStored(this.findEdits(content.text, ""), content));
   }
 
   redactPath(path: string): string {
     const normalized = path.normalize("NFC");
-    addRuns(this.pathRuns, normalized);
-    const result = applyEdits(normalized, this.findKnownNames(normalized, ""));
+    const name = readable(normalized, "");
+    addRuns(this.pathRuns, name.text);
+    const result = applyEdits(normalized, toStored(this.findKnownNames(name.text, ""), name));
     return result === normalized ? path : result;
   }
 
@@ -720,8 +723,8 @@ export class SubmissionPseudonymizer {
       const person = this.personOfAddress(address);
       const isProduct =
         isPython &&
-        person === undefined &&
-        (text.charAt(end) === "(" || MATRIX_ATTRIBUTE_RE.test(address));
+        this.index.personByAddress(address) === undefined &&
+        MATRIX_ATTRIBUTE_RE.test(address);
       if (!isProduct) {
         const key = person === undefined ? `unknown:${fold(address)}` : String(person);
         edits.push({
@@ -742,11 +745,13 @@ export class SubmissionPseudonymizer {
     // "anna.schmidt@web.example", "annaschmidt@web.example"
     const words = lettersIn(address.slice(0, address.indexOf("@")));
     const people = words.map((word) => this.index.lookup(word)?.entries ?? []);
-    return people.length > 1
-      ? people[0]!.find(({ person }) =>
-          people.every((entries) => entries.some((entry) => entry.person === person)),
-        )?.person
-      : undefined;
+    if (people.length === 1) {
+      const [only, ...others] = people[0]!;
+      return only?.kind === "given" && others.length === 0 ? only.person : undefined;
+    }
+    return people[0]?.find(({ person }) =>
+      people.every((entries) => entries.some((entry) => entry.person === person)),
+    )?.person;
   }
 
   private findNames(text: string): readonly Edit[] {
@@ -798,7 +803,10 @@ export class SubmissionPseudonymizer {
     if ((isOfAssignment && word.isPart) || (!inPath && isPartOfId(text, word))) {
       return undefined;
     }
-    const beside = [-1, 1].flatMap((step) => nameBeside(text, words, position, step)?.entries ?? []);
+    const beside = [-1, 1].flatMap((step) => {
+      const other = nameBeside(text, words, position, step);
+      return other !== undefined && isPair(text, word, other, inPath) ? other.entries : [];
+    });
     const isBeside = (entry: NameEntry) => beside.some(({ person }) => person === entry.person);
     const candidates = word.entries.filter(
       (entry) => isBeside(entry) || (!isOfAssignment && isNameAlone(word, entry, inPath)),
@@ -877,6 +885,9 @@ function labelsIn(text: string, isProse: boolean): readonly AuthorLabel[] {
     const before = text.slice(Math.max(0, end - 200), end);
     const line = before.slice(before.lastIndexOf("\n") + 1);
     const inComment = isProse || COMMENT_START_RE.test(line);
+    // `"// Autor: Zoe"; let x` is a string: its closing quote ends the list of names.
+    const [beforeComment] = line.replace(/"[^"]*"|'[^']*'|`[^`]*`/g, "").split(COMMENT_START_RE, 1);
+    const isString = !isProse && /["'`]/.test(beforeComment!);
     const { field, nextField, loose } = match.groups ?? {};
     const isStrict = (field ?? nextField ?? loose) === undefined;
     // `autor: str` and `name: Hund,` are code, "Autor: zoe" is not.
@@ -884,8 +895,7 @@ function labelsIn(text: string, isProse: boolean): readonly AuthorLabel[] {
     if (loose !== undefined ? inComment : isStrict || isWritten) {
       labels.push({
         end,
-        // `"// Autor: Zoe"; let x` is a string: the closing quote ends the list of names.
-        gap: inComment && !/["'`]/.test(line) ? COMMENT_LABEL_GAP_RE : LABEL_GAP_RE,
+        gap: inComment && !isString ? COMMENT_LABEL_GAP_RE : LABEL_GAP_RE,
         allowLowerCase: isStrict && isWritten,
         minWords: isWritten && loose === undefined ? 1 : 2,
       });
@@ -935,7 +945,7 @@ function namesAfter(text: string, label: AuthorLabel): readonly LabelledName[] {
     } else if (folded === "und" || folded === "and" || folded === "mit") {
       finishName();
       isStart = folded !== "mit";
-    } else if (!NAME_PARTICLES.has(folded) || isCapitalized(raw)) {
+    } else if (!(isStart && TITLES.has(folded)) && (!NAME_PARTICLES.has(folded) || isCapitalized(raw))) {
       const isLowerCaseName =
         label.allowLowerCase &&
         (isStart || (name?.words.length === 1 && !isCapitalized(name.words[0]!)));
@@ -957,7 +967,7 @@ function namesAfter(text: string, label: AuthorLabel): readonly LabelledName[] {
 }
 
 function addRuns(runs: Set<string>, path: string): void {
-  for (const run of path.match(RUN_RE) ?? []) {
+  for (const run of path.normalize("NFC").match(RUN_RE) ?? []) {
     runs.add(run);
   }
 }
@@ -983,6 +993,22 @@ function isNameGap(text: string, left: Word, right: Word): boolean {
   return right.start - left.end <= 3 && NAME_GAP_RE.test(text.slice(left.end, right.start));
 }
 
+/** Whether two words in a row may be a first name and a surname. */
+function isPair(text: string, word: Word, other: Word, inPath: boolean): boolean {
+  if (fold(word.raw) === fold(other.raw)) {
+    return false;
+  }
+  if (inPath || (isCapitalized(word.raw) && isCapitalized(other.raw))) {
+    return true;
+  }
+  // "max lang" and "anna li" are names, `max, lang = 1, 2` and "anna so wie" are not.
+  const between = text.slice(Math.min(word.end, other.end), Math.max(word.start, other.start));
+  return (
+    !between.includes(",") &&
+    [word.raw, other.raw].every((raw) => raw.length > 2 || !EVERYDAY_WORDS.has(fold(raw)))
+  );
+}
+
 /** The next word of the same name, as the Schmidt of "Anna Schmidt" and the Berg of "Anna von Berg". */
 function nameBeside(
   text: string,
@@ -990,19 +1016,14 @@ function nameBeside(
   position: number,
   step: number,
 ): Word | undefined {
-  const word = words[position]!;
-  let previous = word;
+  let previous = words[position]!;
   for (let distance = 1; distance <= 3; distance += 1) {
     const other = words[position + step * distance];
     if (other === undefined || !(step > 0 ? isNameGap(text, previous, other) : isNameGap(text, other, previous))) {
       return undefined;
     }
     if (other.entries.length > 0) {
-      const gap = step > 0 ? text.slice(word.end, other.start) : text.slice(other.end, word.start);
-      // "Li, Anna" is a name, `max, lang = 1, 2` is not.
-      const isLongEnough = [word, other].every((one) => one.raw.length > 2 && !gap.includes(","));
-      const isWritten = [word, other].every((one) => isCapitalized(one.raw));
-      return (isLongEnough || isWritten) && fold(other.raw) !== fold(word.raw) ? other : undefined;
+      return other;
     }
     if (!NAME_PARTICLES.has(fold(other.raw))) {
       return undefined;
@@ -1030,6 +1051,13 @@ function isPartOfId(text: string, word: Word): boolean {
 
 function byPosition(edits: readonly Edit[]): readonly Edit[] {
   return [...edits].sort((a, b) => a.start - b.start);
+}
+
+/** Moves edits of the readable text to the stored one. */
+function toStored(edits: readonly Edit[], { offsets }: DecodedText): readonly Edit[] {
+  return offsets === undefined
+    ? edits
+    : edits.map((edit) => ({ ...edit, start: offsets[edit.start]!, end: offsets[edit.end]! }));
 }
 
 /** Same length, but nothing in the replaced places looks like a word or a gap between words. */
