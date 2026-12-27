@@ -1,5 +1,5 @@
 import path from "node:path";
-import { pathsCollide } from "@oide/contracts";
+import { DEFAULT_FILE_PATHS, isProgramFile, pathsCollide } from "@oide/contracts";
 import type { OideTaskYamlV1 } from "@oide/contracts/oide-yaml";
 import {
   parseAutomatonDocument,
@@ -69,23 +69,11 @@ export interface TaskContents {
   readonly sqlDatasets: readonly SqlDatasetSpec[] | undefined;
 }
 
-/** File name endings that carry the learner's work, per module. */
-const MODULE_FILE_SUFFIXES: Readonly<Record<OideTaskYamlV1["module"], readonly string[]>> = {
-  java: [".java"],
-  python: [".py"],
-  sql: [".sql"],
-  blocks: ["blocks.json"],
-  automata: [".json"],
-  struktogramm: [".json"],
-  web: [".html", ".htm", ".css", ".js", ".mjs", "web.json"],
-};
-
 function moduleFiles(
   module: OideTaskYamlV1["module"],
   files: readonly TaskSourceFile[],
 ): readonly TaskSourceFile[] {
-  const suffixes = MODULE_FILE_SUFFIXES[module];
-  return files.filter((f) => suffixes.some((s) => f.name.toLowerCase().endsWith(s)));
+  return files.filter((f) => isProgramFile(module, f.name));
 }
 
 function toJavaInput(file: TaskSourceFile): SourceFileInput {
@@ -584,6 +572,11 @@ export function checkSqlSeed(seedSql: string): string | undefined {
   return report.passed ? undefined : (report.datasets[0]?.messageDe ?? "Die Datei lässt sich nicht laden.");
 }
 
+/** Other `.json` files of a web page are its data. */
+function isWebProject(name: string): boolean {
+  return name.toLowerCase().endsWith("web.json");
+}
+
 /** Problems that keep a JSON document (blocks, automaton, ...) from opening at all. */
 function documentProblems(
   module: OideTaskYamlV1["module"],
@@ -601,7 +594,7 @@ function documentProblems(
       return parsed.ok ? [] : [parsed.error];
     }
     case "web":
-      return name.toLowerCase().endsWith(".json")
+      return isWebProject(name)
         ? validateWebProjectDocument(content).issues.map((i) => `${i.path}: ${i.message}`)
         : [];
     default:
@@ -653,7 +646,7 @@ export function checkTaskContents(contents: TaskContents): VerifyDiagnostic[] {
     diagnostics.push(
       warning(
         "STARTER_FILES_MISSING",
-        `Lernende bekommen keine ${MODULE_FILE_SUFFIXES[module][0]}-Datei, sondern nur die leere Vorlage für „${module}“.`,
+        `Lernende bekommen kein Programm, sondern nur die leere Vorlage „${DEFAULT_FILE_PATHS[module]}“.`,
         manifest.files.starterDir,
       ),
     );
@@ -684,7 +677,7 @@ export function checkTaskContents(contents: TaskContents): VerifyDiagnostic[] {
     // `*.web.json` projects name their entry page themselves.
     const found = files.some(
       (f) =>
-        f.name.toLowerCase().endsWith(".json") ||
+        isWebProject(f.name) ||
         (entryHtml !== undefined
           ? f.name === path.posix.normalize(entryHtml)
           : /\.html?$/i.test(f.name)),
@@ -713,7 +706,7 @@ export function checkTaskContents(contents: TaskContents): VerifyDiagnostic[] {
     diagnostics.push(
       error(
         "SOLUTION_FILES_MISSING",
-        `Die Musterlösung enthält keine ${MODULE_FILE_SUFFIXES[module][0]}-Datei für „${module}“.`,
+        `Die Musterlösung enthält kein Programm wie „${DEFAULT_FILE_PATHS[module]}“.`,
         manifest.files.solutionDir,
       ),
     );

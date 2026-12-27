@@ -141,6 +141,22 @@ describe("oide verify on damaged copies of the sample curriculum", SLOW, () => {
     ]);
   });
 
+  it("opens every .json file of a blocks task, as learners and the server do", async () => {
+    const move = (part: string) =>
+      renameSync(
+        path.join(dir, BLOCKS, part, "program.blocks.json"),
+        path.join(dir, BLOCKS, part, "sechseck.json"),
+      );
+    move("starter");
+    move("solution");
+    expect(verifyTask(BLOCKS).diagnostics).toEqual([]);
+    write(`${BLOCKS}/starter/sechseck.json`, "{kaputt");
+    expect(verifyTask(BLOCKS).diagnostics).toMatchObject([
+      { code: "STARTER_DOCUMENT_INVALID", filePath: "starter/sechseck.json" },
+    ]);
+    expect(await executeCourseSync({ courseDir: dir, dryRun: true })).toMatchObject({ ok: false });
+  });
+
   it("requires the blocks solution to finish and to respect maxBlocks", () => {
     edit(`${BLOCKS}/oide.yaml`, "maxBlocks: 12", "maxBlocks: 5");
     edit(`${BLOCKS}/solution/program.blocks.json`, '"value": 6 }', '"value": 100000 }');
@@ -605,6 +621,9 @@ describe("oide verify on damaged copies of the sample curriculum", SLOW, () => {
     remove(`${PYTHON}/solution/main.py`);
     write(`${PYTHON}/solution/style.css`, "p { color: red; }\n");
     write(`${PYTHON}/starter/style.css`, "p { color: blue; }\n");
+    expect(codes(verifyTask(PYTHON).diagnostics)).toEqual(["ENTRY_FILE_MISSING"]);
+    // Data for a script is not a page.
+    write(`${PYTHON}/starter/daten.json`, "[1, 2]\n");
     expect(codes(verifyTask(PYTHON).diagnostics)).toEqual(["ENTRY_FILE_MISSING"]);
     write(`${PYTHON}/starter/index.html`, "<p>Hallo</p>\n");
     expect(codes(verifyTask(PYTHON).diagnostics)).toEqual([]);
