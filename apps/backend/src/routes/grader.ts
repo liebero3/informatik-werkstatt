@@ -3,7 +3,6 @@ import type { FastifyInstance } from "fastify";
 import {
   isProgramFile,
   OIDE_API_PREFIX,
-  pathsCollide,
   type ModuleKind,
   type Principal,
 } from "@oide/contracts";
@@ -14,6 +13,7 @@ import {
   readFileOwner,
   readStarterFiles,
   storedPathOf,
+  withoutProtectedPaths,
   type WorkspaceSyncState,
 } from "../courses/assignment-files.js";
 import { getAssignment } from "../courses/assignment-store.js";
@@ -174,6 +174,12 @@ const HIDDEN_TESTS_INVALID_ERROR = {
     "Der versteckte Test dieser Aufgabe ist ungültig. Das liegt nicht an deinem Programm. Sag deiner Lehrkraft Bescheid.",
 } as const;
 
+const HIDDEN_TESTS_MISSING_ERROR = {
+  code: "hidden_tests_missing",
+  message:
+    "Diese Aufgabe hat versteckte Tests, die in diesem Arbeitsstand fehlen, zum Beispiel weil sie erst nach der Abgabe dazukamen. Deshalb gibt es kein automatisches Ergebnis. Der Arbeitsstand bleibt unverändert.",
+} as const;
+
 function parsePositiveIntId(raw: string): number | null {
   if (!/^\d+$/.test(raw)) {
     return null;
@@ -233,12 +239,13 @@ function resolveGradeAccess(
 /**
  * Files "Prüfen" works with. Protected files come from the assignment, not from the workspace; own
  * files that pose as one of them are left out. Exams and submitted work are graded with the
- * files they were written with.
+ * files they were written with; without any hidden test (say, because it was added later) they get
+ * no result, as neither leaving it out nor using it would be what the submission was promised.
  */
 function loadGradeFiles(
   dbManager: DatabaseManager,
   ws: WorkspaceGradeAuthRow,
-): readonly WorkspaceGradeFileRow[] {
+): readonly WorkspaceGradeFileRow[] | "hidden_tests_missing" {
   return dbManager.read((db) => {
     const rows = db
       .prepare(
@@ -250,13 +257,17 @@ function loadGradeFiles(
       .all(ws.id) as unknown as WorkspaceGradeFileRow[];
     const assignment =
       ws.assignment_id !== null ? getAssignment(db, ws.assignment_id) : undefined;
-    if (
-      assignment === undefined ||
-      keepsStoredProtectedFiles(readFileOwner(assignment), ws)
-    ) {
+    if (assignment === undefined) {
       return rows;
     }
-    const protectedFiles = readStarterFiles(assignment)
+    const starterFiles = readStarterFiles(assignment);
+    if (keepsStoredProtectedFiles(readFileOwner(assignment), ws)) {
+      return starterFiles.some((file) => fileModeOf(file) === "hidden") &&
+        !rows.some((row) => row.is_hidden_test === 1)
+        ? "hidden_tests_missing"
+        : rows;
+    }
+    const protectedFiles = starterFiles
       .filter((file) => fileModeOf(file) !== "editable")
       .map((file) => ({
         path: storedPathOf(file),
@@ -268,11 +279,9 @@ function loadGradeFiles(
       return rows;
     }
     return [
-      ...rows.filter(
-        (row) =>
-          row.is_locked === 0 &&
-          row.is_hidden_test === 0 &&
-          !protectedFiles.some((file) => pathsCollide(file.path, row.path)),
+      ...withoutProtectedPaths(
+        rows.filter((row) => row.is_locked === 0 && row.is_hidden_test === 0),
+        protectedFiles.map((file) => file.path),
       ),
       ...protectedFiles,
     ];
@@ -643,6 +652,9 @@ export function registerGraderRoutes(
       // ALL files server-side, INCLUDING hidden tests!
       // Hidden test contents & details NEVER leave the server unredacted.
       const files = loadGradeFiles(dbManager, ws);
+      if (files === "hidden_tests_missing") {
+        return reply.code(409).send(HIDDEN_TESTS_MISSING_ERROR);
+      }
       const state = dbManager.read((db) => readWorkspaceState(db, ws.id));
 
       const body = request.body ?? {};

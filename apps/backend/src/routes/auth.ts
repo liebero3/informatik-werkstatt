@@ -379,10 +379,16 @@ export function registerAuthRoutes(
       config: { policy: { zones: ["ide", "control"], auth: "user", csrfRequired: true } },
       schema: {
         body: AiFeedbackSettingSchema,
-        response: { 200: AiFeedbackSettingSchema, 404: ApiErrorSchema },
+        response: { 200: AiFeedbackSettingSchema, 403: ApiErrorSchema, 404: ApiErrorSchema },
       },
     },
     async (request, reply) => {
+      if (request.authContext!.principal.sessionScope.kind === "exam_only") {
+        return reply.code(403).send({
+          code: "exam_mode_persistence_forbidden",
+          message: "The objection to AI feedback cannot be changed during an exam session",
+        });
+      }
       const { optOut } = request.body as AiFeedbackSetting;
       const changes = dbManager?.writeTx(
         (db) =>

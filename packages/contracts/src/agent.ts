@@ -150,7 +150,7 @@ export const AgentSubmissionsQuerySchema = Type.Object(
   {
     courseSlug: Type.Optional(CanonicalSlugSchema),
     purpose: Type.Optional(Type.Union([Type.Literal("review"), Type.Literal("plenum")])),
-    /** A page may be shorter if the files are large: only `nextCursor` tells whether it is the last. */
+    /** A page may be shorter if files or check results are large: only `nextCursor` tells whether it is the last. */
     limit: Type.Optional(PageLimitSchema),
     cursor: Type.Optional(Type.String({ minLength: 5 })),
     /**

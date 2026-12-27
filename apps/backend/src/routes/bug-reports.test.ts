@@ -268,6 +268,142 @@ describe("1-Click Bug Report MVP, PII Scrubbing, 5-s Undo & Exam Quarantine", ()
     ]);
     expect(bundle.diagnostics[0]!.targetRef).toMatchObject({ filePath: "Person2.java" });
     expect(bundle.schemaVersion).toBe(1);
+
+    // Names nobody in the course has, next to the reporter, whose name is replaced first.
+    const labelled = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/bug-reports",
+      headers: { host: "localhost", authorization: `Bearer ${accessToken}` },
+      payload: {
+        ...base,
+        category: "other",
+        summary: "Autor: Zoe Fremd, Fehler in Zeile 1",
+        reproBundle: {
+          ...base.reproBundle,
+          files: [
+            {
+              path: "Main.java",
+              content:
+                "/** @author Anna A. (anna@preview.local), Zoe Fremd */\n// Autor: Anna A. und Kim Quast\nclass Main {}",
+            },
+          ],
+          errorStack: "// Autorin: Zoe Fremd\nError",
+        },
+      },
+    });
+    expect(labelled.statusCode).toBe(201);
+    const report = backend.dbManager.read((db) =>
+      db
+        .prepare(
+          "SELECT r.bundle_blob_sha256 AS sha, c.title FROM bug_reports r JOIN bug_clusters c ON c.id = r.cluster_id ORDER BY r.id DESC LIMIT 1",
+        )
+        .get(),
+    ) as { sha: string; title: string };
+    expect(report.title).toMatch(/^Autor: Person \d, /);
+    expect(report.title).not.toMatch(/zoe|fremd/i);
+    const labelledBundle = (await backend.casStore.get(report.sha)).data.toString("utf8");
+    expect(labelledBundle).toContain("[REDACTED_USER]");
+    expect(labelledBundle).not.toMatch(/zoe|fremd|kim|quast/i);
+
+    // Reports may refer to files that are not attached.
+    const withoutFiles = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/bug-reports",
+      headers: { host: "localhost", authorization: `Bearer ${accessToken}` },
+      payload: {
+        ...base,
+        reproBundle: {
+          ...base.reproBundle,
+          files: [],
+          diagnostics: [
+            {
+              ...base.reproBundle.diagnostics[0],
+              messageDe: "Fehler in LoesungBen.java",
+              targetRef: {
+                ...base.reproBundle.diagnostics[0]!.targetRef,
+                filePath: "AnnaTeil/LoesungBen",
+              },
+            },
+          ],
+        },
+      },
+    });
+    expect(withoutFiles.statusCode).toBe(201);
+    const latest = backend.dbManager.read((db) =>
+      db.prepare("SELECT bundle_blob_sha256 AS sha FROM bug_reports ORDER BY id DESC LIMIT 1").get(),
+    ) as { sha: string };
+    const { diagnostics } = JSON.parse(
+      (await backend.casStore.get(latest.sha)).data.toString("utf8"),
+    ) as ReproBundleV1;
+    expect(diagnostics[0]).toMatchObject({
+      messageDe: "Fehler in LoesungPerson2.java",
+      targetRef: { filePath: "Person1Teil/LoesungPerson2" },
+    });
+  });
+
+  it("stores a valid bundle even if people are called like words of the schema", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+    const login = async (username: string, displayName: string, role: string) => {
+      const res = await backend.app.inject({
+        method: "POST",
+        url: "/api/v2/auth/dev-login",
+        headers: { host: "localhost" },
+        payload: { username, displayName, role },
+      });
+      return (res.json() as { accessToken: string }).accessToken;
+    };
+    // The reporter herself is called like a severity as well.
+    const studentToken = await login("hint", "Ben Beispiel", "student");
+    const teacherToken = await login("triage-teacher", "T", "teacher");
+    backend.sessionService.ensureDemoUser({
+      username: "info@schule.example",
+      displayName: "Sekretariat",
+      schoolRole: "student",
+    });
+    backend.dbManager.writeTx((db) => {
+      db.exec(`INSERT INTO courses (school_id, slug, title, school_year)
+               SELECT school_id, 'if', 'IF', '2026/27' FROM users WHERE username = 'hint';
+               INSERT INTO course_memberships (course_id, user_id, role)
+               SELECT c.id, u.id, 'student' FROM courses c, users u
+                WHERE u.username IN ('hint', 'info@schule.example')`);
+    });
+
+    const base = makeSampleBugPayload();
+    const diagnostic = base.reproBundle.diagnostics[0]!;
+    const submitted = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/bug-reports",
+      headers: { host: "localhost", authorization: `Bearer ${studentToken}` },
+      payload: {
+        ...base,
+        reproBundle: {
+          ...base.reproBundle,
+          diagnostics: ["info", "hint"].map((severity) => ({
+            ...diagnostic,
+            severity,
+            messageDe: "Sekretariat fragen",
+          })),
+          // Placeholders are longer than names, the limits of the schema stay the same.
+          stdinLog: "Ben ".repeat(1024),
+          errorStack: "Ben ".repeat(4096),
+        },
+      },
+    });
+    expect(submitted.statusCode).toBe(201);
+    const { publicId } = submitted.json() as { publicId: string };
+    const bundle = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/cockpit/bug-reports/${publicId}/bundle`,
+      headers: { host: "localhost", authorization: `Bearer ${teacherToken}` },
+    });
+    expect(bundle.statusCode).toBe(200);
+    const { diagnostics } = bundle.json() as ReproBundleV1;
+    expect(diagnostics.map((item) => item.severity)).toEqual(["info", "hint"]);
+    expect(diagnostics[0]!.messageDe).toBe("Person 2 fragen");
+    expect(bundle.body).not.toContain("Ben ");
   });
 
   it("quarantines exam bug reports, emits proctor SSE alert, and DB trigger blocks agentApproved=true (409)", async () => {

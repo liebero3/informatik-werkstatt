@@ -64,6 +64,7 @@ import {
   type Redaction,
 } from "../agent/pii-filter.js";
 import { readStarterFiles } from "../courses/assignment-files.js";
+import type { ReportFilter } from "../grader/verification-runs.js";
 
 const K_ANONYMITY_MIN_COHORT = 5;
 
@@ -207,7 +208,10 @@ export interface AssignmentAccessRow {
   readonly owner_role: string | null;
 }
 
-/** Continue with a condition; the first parameter is the owner of the key. */
+/**
+ * Assignments of the school of the key; those of other schools must not influence an answer.
+ * Continue with further conditions; `assignmentAccessParams` come first.
+ */
 export const ASSIGNMENT_ACCESS_SQL = `
   SELECT a.id, a.school_id, a.course_id, a.slug, a.title, a.kind, a.preset, a.visibility,
          a.due_at, a.instructions_md, a.config_json, c.slug AS course_slug,
@@ -220,7 +224,12 @@ export const ASSIGNMENT_ACCESS_SQL = `
          (SELECT cm.role FROM course_memberships cm
            WHERE cm.course_id = a.course_id AND cm.user_id = ?) AS owner_role
     FROM assignments a
-    JOIN courses c ON c.id = a.course_id`;
+    JOIN courses c ON c.id = a.course_id
+   WHERE (? OR a.school_id = ?)`;
+
+export function assignmentAccessParams(ctx: AgentKeyContext): readonly [number, number, number] {
+  return [ctx.ownerUserId, ctx.ownerSchoolRole === "system_admin" ? 1 : 0, ctx.schoolId];
+}
 
 export function belongsToUnfinishedExam(
   row: Pick<AssignmentAccessRow, "has_active_exam" | "preset" | "visibility" | "due_at">,
@@ -322,10 +331,15 @@ export function resolveAccessibleAssignment(
     db
       .prepare(
         `${ASSIGNMENT_ACCESS_SQL}
-          WHERE ${id !== null ? "a.id" : "a.slug"} = ? AND (? IS NULL OR c.slug = ?)
+            AND ${id !== null ? "a.id" : "a.slug"} = ? AND (? IS NULL OR c.slug = ?)
           ORDER BY a.id`,
       )
-      .all(agentCtx.ownerUserId, id ?? reference, courseSlug ?? null, courseSlug ?? null),
+      .all(
+        ...assignmentAccessParams(agentCtx),
+        id ?? reference,
+        courseSlug ?? null,
+        courseSlug ?? null,
+      ),
   ) as unknown as AssignmentAccessRow[];
   const checked = rows.map((row) => checkAssignmentAccess(agentCtx, row));
   const found = checked.filter((result) => result.ok);
@@ -338,7 +352,8 @@ export function resolveAccessibleAssignment(
       message: `Several courses have this assignment; add courseSlug (one of: ${courses})`,
     };
   }
-  return found[0] ?? checked[0] ?? NOT_FOUND;
+  // An exam that must not be known does not hide the reason for another assignment.
+  return found[0] ?? checked.find((result) => result !== NOT_FOUND) ?? NOT_FOUND;
 }
 
 /** Answers a request for an assignment the key may not see. */
@@ -355,6 +370,8 @@ interface PseudonymizedSubmission {
   readonly files: readonly SubmissionFile[];
   /** Replaces names in other texts about this submission. */
   readonly redactText: (text: string) => string;
+  /** The same for the results of an earlier check. */
+  readonly reportFilter: ReportFilter;
 }
 
 interface SubmissionFile {
@@ -413,7 +430,14 @@ export function createSubmissionReader(
       storedSha256: row.content_sha256,
       updatedAt: row.updated_at,
     }));
-    return { files, redactText: (text) => pseudonymizer.redactText(text) };
+    return {
+      files,
+      redactText: (text) => pseudonymizer.redactText(text),
+      reportFilter: {
+        text: (text) => pseudonymizer.redactReport(text),
+        path: (path) => pseudonymizer.redactReportPath(path),
+      },
+    };
   };
 }
 
@@ -446,15 +470,15 @@ function resolveHintAnchor(
       ? { ok: true, targetRef, fileId: null, storedSha256: null }
       : reject("invalid_hint", "baseSha256 needs a targetRef that names a file");
   }
-  const file = readFiles().find((candidate) => candidate.redaction.path === targetRef.filePath);
-  if (file === undefined) {
-    return reject("unknown_file", "The submission has no file with this filePath");
-  }
   if (baseSha256 === undefined) {
     return reject(
       "invalid_hint",
       "baseSha256 is missing: send the sha256 listed with the file the hint is about",
     );
+  }
+  const file = readFiles().find((candidate) => candidate.redaction.path === targetRef.filePath);
+  if (file === undefined) {
+    return reject("unknown_file", "The submission has no file with this filePath");
   }
   if (baseSha256 !== file.sha256) {
     return reject("stale", "The file has changed since it was read; read the submission again");
@@ -512,7 +536,7 @@ function createHintWriter(
   );
   // Every edit has to move `updated_at`: that is how a draft counts as touched.
   const existingStmt = db.prepare(
-    `SELECT id, number, visibility, file_id, request_sha256, base_sha256,
+    `SELECT id, number, visibility, file_id, request_sha256, read_sha256, base_sha256,
             (visibility != 'student_visible' AND status = 'open'
              AND updated_at = created_at) AS is_untouched
        FROM workspace_issues
@@ -572,21 +596,24 @@ function createHintWriter(
           visibility: AgentHintVisibility;
           file_id: number | null;
           request_sha256: string;
+          read_sha256: string | null;
           base_sha256: string | null;
           is_untouched: number;
         }
       | undefined;
 
-    // A repeated request is answered before its anchor is judged: the learner may have gone on
-    // working since the first one. Only a hint confirmed for a newer state is stored again, and a
-    // draft whose file was deleted and restored.
-    const isSameRequest = existing?.request_sha256 === requestSha256;
+    // The learner may have gone on working since the first request, so a changed or missing file
+    // does not matter if the request names the same state again. Only a hint confirmed for a newer
+    // state is stored again, and a draft whose file was deleted and restored.
+    const isSameContent = existing?.request_sha256 === requestSha256;
+    const namesSameState = existing?.read_sha256 === (hint.baseSha256 ?? null);
     if (
       existing !== undefined &&
-      isSameRequest &&
-      (!anchor.ok ||
-        (existing.base_sha256 === anchor.storedSha256 &&
-          (existing.file_id === anchor.fileId || existing.is_untouched === 0)))
+      isSameContent &&
+      (anchor.ok
+        ? (existing.base_sha256 === anchor.storedSha256 && existing.file_id === anchor.fileId) ||
+          (existing.is_untouched === 0 && namesSameState)
+        : namesSameState)
     ) {
       // Otherwise a second hint with this key would replace the one reported as present.
       written.add(existing.id);
@@ -606,7 +633,7 @@ function createHintWriter(
 
     const targetRefJson = JSON.stringify(anchor.targetRef);
     if (existing !== undefined) {
-      if (written.has(existing.id) && !isSameRequest) {
+      if (written.has(existing.id) && !isSameContent) {
         return reject(
           "idempotency_key_reused",
           "Another hint of this request has the same idempotencyKey",
@@ -622,7 +649,7 @@ function createHintWriter(
         `UPDATE workspace_issues
             SET file_id = ?, target_ref_json = ?, orig_target_ref_json = ?, anchor_lost = 0,
                 category = ?, visibility = ?, cluster_key = ?, title = ?, body = ?,
-                author_name = ?, request_sha256 = ?, base_sha256 = ?,
+                author_name = ?, request_sha256 = ?, read_sha256 = ?, base_sha256 = ?,
                 created_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
           WHERE id = ?`,
@@ -637,6 +664,7 @@ function createHintWriter(
         hint.body,
         ctx.name,
         requestSha256,
+        hint.baseSha256 ?? null,
         anchor.storedSha256,
         existing.id,
       );
@@ -664,8 +692,8 @@ function createHintWriter(
            workspace_id, number, file_id, target_ref_json, orig_target_ref_json,
            category, visibility, cluster_key, title, body,
            author_kind, author_user_id, author_name, author_key_id,
-           idempotency_key, request_sha256, base_sha256
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'agent', ?, ?, ?, ?, ?, ?)`,
+           idempotency_key, request_sha256, read_sha256, base_sha256
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'agent', ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         workspaceId,
@@ -683,6 +711,7 @@ function createHintWriter(
         ctx.id,
         idempotencyKey,
         requestSha256,
+        hint.baseSha256 ?? null,
         anchor.storedSha256,
       );
     written.add(Number(lastInsertRowid));
