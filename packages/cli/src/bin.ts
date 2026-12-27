@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { pathToFileURL } from "node:url";
-import { verifyPath } from "./verify/task-verifier.js";
+import { verifyPath, type VerifyDiagnostic } from "./verify/task-verifier.js";
 import { McpStdioServer } from "./mcp/stdio-server.js";
 import { importLegacyDatabase } from "./importer/legacy-importer.js";
 import { executeCoursePull, executeCourseSync } from "./sync/course-sync.js";
@@ -17,6 +17,17 @@ function printUsage(): void {
       "",
     ].join("\n"),
   );
+}
+
+function writeDiagnostics(
+  out: NodeJS.WritableStream,
+  diagnostics: readonly VerifyDiagnostic[],
+): void {
+  for (const d of diagnostics) {
+    const loc = d.filePath !== undefined ? ` (${d.filePath})` : "";
+    const label = d.severity === "warning" ? "warning: " : "";
+    out.write(`  - ${label}[${d.code}]${loc}: ${d.message}\n`);
+  }
 }
 
 function parseSyncArgs(args: readonly string[]): {
@@ -148,11 +159,7 @@ export async function runCli(
     out.write(
       `[oide verify] ${result.ok ? "PASSED" : "FAILED"} (${result.kind}): ${result.dirPath}\n`,
     );
-    for (const d of result.diagnostics) {
-      const loc = d.filePath !== undefined ? ` (${d.filePath})` : "";
-      const label = d.severity === "warning" ? "warning: " : "";
-      out.write(`  - ${label}[${d.code}]${loc}: ${d.message}\n`);
-    }
+    writeDiagnostics(out, result.diagnostics);
     return result.ok ? 0 : 1;
   }
 
@@ -175,10 +182,12 @@ export async function runCli(
       process.stdout.write(
         `[oide sync] ${result.dryRun ? "DRY-RUN OK" : "SYNC OK"}: ${result.plan?.courseSlug ?? courseDir} (${result.syncedTaskCount} task(s), sha256=${result.plan?.planSha256.slice(0, 12) ?? "n/a"})\n`,
       );
+      writeDiagnostics(process.stdout, result.diagnostics);
     } else {
       process.stderr.write(
         `[oide sync] FAILED (${result.errorCode ?? "error"}): ${result.errorMessage ?? "Unknown error"}\n`,
       );
+      writeDiagnostics(process.stderr, result.diagnostics);
     }
     return result.ok ? 0 : 1;
   }

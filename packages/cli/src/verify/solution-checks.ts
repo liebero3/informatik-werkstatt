@@ -15,11 +15,17 @@ import { parseStruktogrammDocument } from "@oide/edu-modules/struktogramm/doc";
 import { validateWebProjectDocument } from "@oide/edu-modules/web";
 import { executeJavaRequest } from "@oide/edu-modules/workers/java-exec";
 import {
+  analyzeProgram,
   detectJavaCompilationMode,
   extractDeclaredTypeNames,
+  getStdlibSources,
+  JUNIT_RUNNER_CLASS_NAME,
+  lexJava,
   runJUnitTests,
+  typeToString,
   type Diagnostic as JavaDiagnostic,
   type JUnitTestCaseResult,
+  type MethodSymbol,
   type SourceFileInput,
 } from "@oide/java-engine";
 import { gradeSqlEquivalence, splitSqlStatements, type SqlDatasetSpec } from "@oide/sql-engine";
@@ -197,6 +203,30 @@ function checkJavaMisconceptions(
   });
 }
 
+/** Whether `method` can start a program: `void main()` or `void main(String[] args)`. */
+function isMainMethod({ name, returnType, params }: MethodSymbol): boolean {
+  return (
+    name === "main" &&
+    typeToString(returnType) === "void" &&
+    (params.length === 0 || (params.length === 1 && typeToString(params[0]!.type) === "String[]"))
+  );
+}
+
+/**
+ * Starts the program in `className`. The engine itself prefers a class named `Main`; only its
+ * generated runner class comes before that one.
+ */
+function createJavaLauncher(className: string, main: MethodSymbol): SourceFileInput {
+  const target = main.isStatic ? className : `new ${className}()`;
+  const args = main.params.length === 0 ? "" : "args";
+  return {
+    uri: `stdlib:///verify/${JUNIT_RUNNER_CLASS_NAME}.java`,
+    source:
+      `public class ${JUNIT_RUNNER_CLASS_NAME} { ` +
+      `public static void main(String[] args) { ${target}.main(${args}); } }`,
+  };
+}
+
 function checkJava(
   contents: TaskContents,
   solution: readonly TaskSourceFile[],
@@ -221,7 +251,9 @@ function checkJava(
     ];
   }
 
-  const usesDatabase = project.some((f) => /\bDatabaseConnector\b/.test(f.content));
+  const usesDatabase = inputs.some((f) =>
+    lexJava(f.source, { uri: f.uri }).tokens.some((t) => t.text === "DatabaseConnector"),
+  );
   if (contents.manifest.testing?.runner === "junit5" && contents.tiers.length > 0) {
     const databaseHint = usesDatabase ? " (tests run without a database connection)" : "";
     const failures = contents.tiers.flatMap((tier) => {
@@ -250,11 +282,15 @@ function checkJava(
 
   const compilationMode =
     inputs.length === 1 ? detectJavaCompilationMode(inputs[0]!.source) : "standard";
-  const compiled = runJUnitTests(inputs, { compilationMode });
-  if (!compiled.compiled) {
-    return javaCompileErrors(compiled.diagnostics);
+  const model = analyzeProgram([...getStdlibSources(inputs), ...inputs], { compilationMode });
+  if (model.hasErrors) {
+    return javaCompileErrors(model.diagnostics);
   }
-  if (!project.some((f) => /\bvoid\s+main\s*\(/.test(f.content))) {
+  const mains = [...model.classes.values()].flatMap((cls) => {
+    const main = cls.uri.startsWith("stdlib:///") ? undefined : cls.methods.find(isMainMethod);
+    return main !== undefined ? [{ className: cls.name, main }] : [];
+  });
+  if (mains.length === 0) {
     return [
       warning("SOLUTION_NOT_EXECUTED", "Solution compiles, but has neither JUnit tests nor a main method."),
     ];
@@ -265,20 +301,16 @@ function checkJava(
     ];
   }
 
-  // `main` of the declared main class comes first, matching the order in which the engine searches.
-  const ordered = [...inputs].sort(
-    (a, b) =>
-      Number(mainClass !== undefined && extractDeclaredTypeNames([b]).has(mainClass)) -
-      Number(mainClass !== undefined && extractDeclaredTypeNames([a]).has(mainClass)),
-  );
-  const [first, ...rest] = ordered;
+  const declared = mains.find((m) => m.className === mainClass);
+  const launcher = declared !== undefined ? [createJavaLauncher(declared.className, declared.main)] : [];
+  const [first, ...rest] = inputs;
   const response = executeJavaRequest({
     version: 1,
     requestId: 1,
     kind: "java:run",
     source: first!.source,
     uri: first!.uri,
-    extraFiles: rest,
+    extraFiles: [...rest, ...launcher],
     compilationMode,
     interactiveInput: true,
   });
@@ -441,7 +473,7 @@ function checkSql(
   // Every file is a solution of its own and starts with a fresh copy of the database.
   const hint =
     solution.length > 1 ? " (each .sql file must be a complete solution on its own)" : "";
-  return solution.flatMap((file) => {
+  const failures = solution.flatMap((file) => {
     if (splitSqlStatements(file.content).length === 0) {
       return [error("SQL_SOLUTION_VERIFICATION_FAILED", "Solution contains no SQL statement.", file.path)];
     }
@@ -466,6 +498,15 @@ function checkSql(
       ),
     ];
   });
+  return failures.length > 0
+    ? failures
+    : [
+        warning(
+          "SOLUTION_RESULT_NOT_CHECKED",
+          "Solution runs, but whether it returns the right rows was not checked.",
+          contents.manifest.files.solutionDir,
+        ),
+      ];
 }
 
 /** Loads a course database seed on its own; returns what is wrong with it. */
@@ -506,7 +547,8 @@ function documentProblems(
 /**
  * Checks that starter and solution documents can be opened and that the solution runs (and passes
  * the declared tests) on the engines the platform itself uses. Everything that is not executed is
- * reported as a warning, so a clean result means the solution really ran.
+ * reported as a warning, so a clean result means the solution really ran. SQL solutions are what
+ * submissions are compared with, so their unchecked result is reported, too.
  */
 export function checkTaskContents(contents: TaskContents): VerifyDiagnostic[] {
   const { manifest } = contents;
@@ -602,6 +644,10 @@ export function checkTaskContents(contents: TaskContents): VerifyDiagnostic[] {
   if (runner !== undefined && !testsExecuted) {
     diagnostics.push(
       warning("TESTS_NOT_EXECUTED", `Tests for runner '${runner}' are not executed offline.`),
+    );
+  } else if (runner === "junit5" && manifest.testing?.tiers.length === 0) {
+    diagnostics.push(
+      warning("TESTS_NOT_EXECUTED", "Runner 'junit5' is declared without any test tier."),
     );
   } else if (module !== "java" && contents.misconceptions.length > 0) {
     diagnostics.push(

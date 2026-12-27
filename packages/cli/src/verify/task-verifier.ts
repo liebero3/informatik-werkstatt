@@ -320,7 +320,8 @@ function readSourceFiles(taskDir: string, dir: string): TaskSourceFile[] {
   const realDir = realpathSync(dir);
   const toPosix = (from: string, to: string): string =>
     path.relative(from, to).split(path.sep).join("/");
-  return collectFilesRecursive(realDir, realBase, [])
+  // A set, because symlinks can lead to the same file twice.
+  return [...new Set(collectFilesRecursive(realDir, realBase, []))]
     .sort()
     .map((file) => ({
       path: toPosix(realBase, file),
@@ -337,7 +338,10 @@ function collectSqlDatasets(
   courseDatabases: CourseDatabases | undefined,
 ): readonly SqlDatasetSpec[] | undefined {
   const databaseSlug = manifest.runtime?.sql?.databaseSlug;
-  const isFile = (p: string): boolean => statSync(p, { throwIfNoEntry: false })?.isFile() === true;
+  // Seeds behind escaping symlinks are reported by the hygiene scan and must not be read.
+  const isFile = (p: string): boolean =>
+    statSync(p, { throwIfNoEntry: false })?.isFile() === true &&
+    isWithinBase(realpathSync(taskDir), realpathSync(p));
   const courseSeeds =
     databaseSlug !== undefined ? (courseDatabases?.get(databaseSlug) ?? []) : [];
   const ownSeed = [path.join(taskDir, "seed.sql"), path.join(taskDir, "db", "seed.sql")].find(isFile);
@@ -499,37 +503,27 @@ export function verifyTaskDir(
   diagnostics.push(...scanDirectoryHygiene(absDir));
 
   // Open the starter and solution documents and run the solution.
-  // Wrong solutions may live in a subdirectory of the correct one without being part of it.
-  const readWork = (dir: string): TaskSourceFile[] => {
-    const nested = new Set(
-      misconceptions
-        .filter((m) => m.absDir !== dir && isWithinBase(dir, m.absDir))
-        .flatMap((m) => m.files.map((f) => f.path)),
+  // Wrong solutions may live in a subdirectory of the correct one, and a tier may be the task
+  // directory itself. Neither makes the files of the inner directory part of the outer one.
+  const readWithout = (dir: string, innerDirs: readonly (string | undefined)[]): TaskSourceFile[] => {
+    const realTaskDir = realpathSync(absDir);
+    const realDir = realpathSync(dir);
+    const nested = innerDirs
+      .flatMap((inner) => (inner !== undefined ? [realpathSync(inner)] : []))
+      .filter((inner) => inner !== realDir && isWithinBase(realDir, inner));
+    return readSourceFiles(absDir, dir).filter(
+      (f) => !nested.some((inner) => isWithinBase(inner, path.join(realTaskDir, f.path))),
     );
-    return readSourceFiles(absDir, dir).filter((f) => !nested.has(f.path));
   };
-  const starter = starterAbs !== undefined ? readWork(starterAbs) : undefined;
-  const solution = solutionAbs !== undefined ? readWork(solutionAbs) : undefined;
-  const variantB = variantBAbs !== undefined ? readSourceFiles(absDir, variantBAbs) : [];
-  const workPaths = new Set(
-    [
-      ...(starter ?? []),
-      ...(solution ?? []),
-      ...variantB,
-      ...misconceptions.flatMap((m) => m.files),
-    ].map((f) => f.path),
-  );
+  const wrongDirs = misconceptions.map((m) => m.absDir);
+  const workDirs = [starterAbs, solutionAbs, variantBAbs, ...wrongDirs];
   try {
     diagnostics.push(
       ...checkTaskContents({
         manifest,
-        starter,
-        solution,
-        tiers: tiers.map((tier) => ({
-          ...tier,
-          // A tier may be the task directory itself.
-          files: readSourceFiles(absDir, tier.absDir).filter((f) => !workPaths.has(f.path)),
-        })),
+        starter: starterAbs !== undefined ? readWithout(starterAbs, wrongDirs) : undefined,
+        solution: solutionAbs !== undefined ? readWithout(solutionAbs, wrongDirs) : undefined,
+        tiers: tiers.map((tier) => ({ ...tier, files: readWithout(tier.absDir, workDirs) })),
         misconceptions,
         sqlDatasets: collectSqlDatasets(
           absDir,

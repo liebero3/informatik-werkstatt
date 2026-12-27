@@ -25,6 +25,7 @@ import {
 import { parseYamlSubset } from "../verify/yaml-parser.js";
 import {
   resolveContainedPath,
+  verifyCourseDir,
   type VerifyDiagnostic,
 } from "../verify/task-verifier.js";
 import type { FetchLike } from "../mcp/stdio-server.js";
@@ -430,6 +431,7 @@ export function validatePullRelativePath(
  * - Enforces strict `realpathSync` containment (rejects `..`, escaping manifest/file symlinks & dir cycles)
  * - Enforces hard file-count (500), single-file-size (1 MiB), and total-size (16 MiB) limits
  * - Validates canonical slugs (`CanonicalSlugSchema`) & schema invariants
+ * - Requires the course to pass `oide verify` (declared paths, references, solutions)
  * - Computes deterministic SHA-256 content hashes for every file, task, and the overall plan
  */
 export function planCourseSync(courseDir: string): CourseSyncPlanResult {
@@ -737,8 +739,11 @@ export function planCourseSync(courseDir: string): CourseSyncPlanResult {
     });
   }
 
-  const hasError = diagnostics.some((d) => d.severity === "error");
-  if (hasError) {
+  // The full check reads and runs the course, so containment and size limits have to hold first.
+  if (!diagnostics.some((d) => d.severity === "error")) {
+    diagnostics.push(...verifyCourseDir(realCourseDir).diagnostics);
+  }
+  if (diagnostics.some((d) => d.severity === "error")) {
     return { ok: false, diagnostics };
   }
 
@@ -789,7 +794,8 @@ export async function executeCourseSync(
       diagnostics: planResult.diagnostics,
       errorCode: "SYNC_PLAN_FAILED",
       errorMessage:
-        planResult.diagnostics[0]?.message ?? "Course sync planning failed.",
+        planResult.diagnostics.find((d) => d.severity === "error")?.message ??
+        "Course sync planning failed.",
     };
   }
 

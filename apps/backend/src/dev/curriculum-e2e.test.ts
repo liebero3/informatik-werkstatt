@@ -65,10 +65,15 @@ afterEach(() => {
 describe("PR #29 Full-Stack Curriculum & Cross-Engine E2E Suite", () => {
   it("verifies curriculum/oide-course.yaml DAG integrity and every sample task directory", () => {
     const courseResult = verifyCourseDir(CURRICULUM_DIR);
-    // Automata are only checked formally; everything else runs without any complaint.
+    // SQL results and the language of automata are not checked; nothing else is worth a complaint.
     expect(courseResult.diagnostics).toMatchObject([
+      { severity: "warning", code: "SOLUTION_RESULT_NOT_CHECKED" },
       { severity: "warning", code: "SOLUTION_NOT_EXECUTED" },
     ]);
+    const expectedWarnings: Readonly<Record<string, string>> = {
+      sql: "SOLUTION_RESULT_NOT_CHECKED",
+      automata: "SOLUTION_NOT_EXECUTED",
+    };
     expect(courseResult.ok).toBe(true);
     expect(courseResult.kind).toBe("Course");
     expect(courseResult.taskResults).toHaveLength(CURRICULUM_TASK_DIRS.length);
@@ -80,7 +85,7 @@ describe("PR #29 Full-Stack Curriculum & Cross-Engine E2E Suite", () => {
       expect(
         taskRes.diagnostics.map((d) => d.code),
         `Task ${relTaskDir} must have no unexpected diagnostics`,
-      ).toEqual(taskRes.manifest?.module === "automata" ? ["SOLUTION_NOT_EXECUTED"] : []);
+      ).toEqual([expectedWarnings[taskRes.manifest?.module ?? ""] ?? []].flat());
       expect(taskRes.ok, `Task ${relTaskDir} must verify cleanly`).toBe(true);
       expect(taskRes.manifest?.slug).toMatch(/^[a-z0-9-]+(?:\/[a-z0-9-]+)+$/);
       expect(taskRes.manifest?.license).toBe("MIT");

@@ -1,9 +1,19 @@
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { gradeSqlEquivalence } from "@oide/sql-engine";
+import { executeCourseSync } from "../sync/course-sync.js";
 import { verifyCourseDir, verifyTaskDir, type VerifyDiagnostic } from "./task-verifier.js";
 
 const CURRICULUM_DIR = path.resolve(
@@ -54,10 +64,11 @@ describe("oide verify on damaged copies of the sample curriculum", SLOW, () => {
   }
   const verifyTask = (task: string) => verifyTaskDir(path.join(dir, task));
 
-  it("accepts the untouched copy and only says that the automaton was not run", () => {
+  it("accepts the untouched copy and only names what was not checked", () => {
     const result = verifyCourseDir(dir);
     expect(result.ok).toBe(true);
     expect(result.diagnostics).toMatchObject([
+      { severity: "warning", code: "SOLUTION_RESULT_NOT_CHECKED", filePath: `${SQL}/solution` },
       {
         severity: "warning",
         code: "SOLUTION_NOT_EXECUTED",
@@ -285,6 +296,57 @@ describe("oide verify on damaged copies of the sample curriculum", SLOW, () => {
     expect(verifyTask(JAVA).diagnostics).toEqual([]);
   });
 
+  it("finds visible tests inside the starter directory", () => {
+    const test = "DruckerWarteschlangeTest.java";
+    mkdirSync(path.join(dir, JAVA, "starter/tests"));
+    renameSync(path.join(dir, JAVA, "tests", test), path.join(dir, JAVA, "starter/tests", test));
+    edit(`${JAVA}/oide.yaml`, "dir: ./tests", "dir: ./starter/tests");
+    expect(verifyTask(JAVA).diagnostics).toEqual([]);
+
+    edit(`${JAVA}/solution/DruckerWarteschlange.java`, "this.auftraege.dequeue();", "");
+    expect(codes(verifyTask(JAVA).diagnostics)).toContain("SOLUTION_TESTS_FAILED");
+  });
+
+  it("finds visible tests that the starter only links to", () => {
+    const test = "DruckerWarteschlangeTest.java";
+    symlinkSync(`../tests/${test}`, path.join(dir, JAVA, "starter", test));
+    expect(verifyTask(JAVA).diagnostics).toEqual([]);
+    edit(`${JAVA}/oide.yaml`, "dir: ./tests", "dir: .");
+    expect(verifyTask(JAVA).diagnostics).toEqual([]);
+  });
+
+  it("does not pass a JUnit runner without tiers silently", () => {
+    edit(
+      `${JAVA}/oide.yaml`,
+      "  tiers:\n    - name: public\n      dir: ./tests\n      visibleToStudents: true\n      weight: 1\n",
+      "  tiers: []\n",
+    );
+    write(`${JAVA}/solution/Main.java`, "public class Main { void main() {} }\n");
+    expect(codes(verifyTask(JAVA).diagnostics, "warning")).toEqual(["TESTS_NOT_EXECUTED"]);
+  });
+
+  it("starts the declared mainClass and ignores text that only looks like a main method", () => {
+    withoutJavaTests();
+    write(
+      `${JAVA}/solution/Notiz.java`,
+      "// Beispiel: public static void main(String[] args), DatabaseConnector\n" +
+        "public class Notiz { void main(int a, int b) {} }\n",
+    );
+    expect(codes(verifyTask(JAVA).diagnostics)).toEqual([]);
+    expect(codes(verifyTask(JAVA).diagnostics, "warning")).toEqual(["SOLUTION_NOT_EXECUTED"]);
+
+    // The engine prefers a class named `Main`, which the starter brings along here.
+    write(`${JAVA}/starter/Main.java`, "public class Main { void main() {} }\n");
+    edit(`${JAVA}/oide.yaml`, "libraries:", "mainClass: App\n    libraries:");
+    for (const main of ["public static void main(String[] args)", "void main()"]) {
+      const app = (body: string) => `public class App { ${main} { ${body} } }\n`;
+      write(`${JAVA}/solution/App.java`, app("int[] a = new int[1]; a[1] = 1;"));
+      expect(codes(verifyTask(JAVA).diagnostics), main).toEqual(["SOLUTION_RUN_FAILED"]);
+      write(`${JAVA}/solution/App.java`, app("int[] a = new int[1]; a[0] = 1;"));
+      expect(verifyTask(JAVA).diagnostics, main).toEqual([]);
+    }
+  });
+
   it("runs a Java main program when there are no tests", () => {
     withoutJavaTests();
     const main = `${JAVA}/solution/Main.java`;
@@ -355,7 +417,7 @@ describe("oide verify on damaged copies of the sample curriculum", SLOW, () => {
     const sqlDiagnostics = () =>
       verifyCourseDir(dir).diagnostics.filter((d) => d.filePath?.startsWith(SQL));
     edit("oide-course.yaml", "./q1-sql/instahub-top-user/seed.sql", "./seed.sql");
-    expect(sqlDiagnostics()).toEqual([]);
+    expect(sqlDiagnostics()).toMatchObject([{ code: "SOLUTION_RESULT_NOT_CHECKED" }]);
     expect(codes(verifyTask(SQL).diagnostics, "warning")).toEqual(["SOLUTION_NOT_EXECUTED"]);
 
     write(`${SQL}/solution/z-variante.sql`, "SELECT nope FROM users;\n");
@@ -371,6 +433,39 @@ describe("oide verify on damaged copies of the sample curriculum", SLOW, () => {
     write(`${SQL}/solution/z-variante.sql`, "SELECT * FROM other_file;\n");
     expect(sqlDiagnostics()).toMatchObject([
       { message: expect.stringContaining("complete solution on its own") },
+    ]);
+  });
+
+  it("does not read seeds outside of the task directory", () => {
+    const outside = mkdtempSync(path.join(os.tmpdir(), "oide-verify-outside-"));
+    try {
+      writeFileSync(path.join(outside, "geheim.txt"), "streng_geheim 42\n", "utf8");
+      remove(`${SQL}/seed.sql`);
+      symlinkSync(path.join(outside, "geheim.txt"), path.join(dir, SQL, "seed.sql"));
+      const { diagnostics } = verifyTask(SQL);
+      expect(codes(diagnostics)).toEqual(["PATH_TRAVERSAL_FORBIDDEN"]);
+      expect(JSON.stringify(diagnostics)).not.toContain("streng_geheim");
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a damaged course from being synced", async () => {
+    const dryRun = () => executeCourseSync({ courseDir: dir, dryRun: true });
+    expect(await dryRun()).toMatchObject({ ok: true, syncedTaskCount: 5 });
+
+    remove(`${BLOCKS}/aufgabe.md`);
+    write(`${PYTHON}/solution/main.py`, "def (\n");
+    edit("oide-course.yaml", "seed.sql", "sed.sql");
+    edit("oide-course.yaml", "continueFromSlug: kl6-blocks/", "continueFromSlug: kl6-block/");
+    const result = await dryRun();
+    expect(result).toMatchObject({ ok: false, errorCode: "SYNC_PLAN_FAILED" });
+    expect(result.errorMessage).toContain("sed.sql");
+    expect(codes(result.diagnostics)).toEqual([
+      "DECLARED_PATH_MISSING",
+      "DECLARED_PATH_MISSING",
+      "SOLUTION_COMPILE_ERROR",
+      "CONTINUE_FROM_UNKNOWN",
     ]);
   });
 
