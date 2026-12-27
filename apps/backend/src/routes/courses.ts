@@ -144,7 +144,7 @@ function isSchoolAdminInSchool(principal: Principal, schoolId: number): boolean 
   );
 }
 
-function canManageCourse(
+export function canManageCourse(
   dbManager: DatabaseManager,
   principal: Principal,
   courseId: number,

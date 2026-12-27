@@ -24,6 +24,7 @@ import {
   FlaskIcon,
   HandIcon,
   HistoryIcon,
+  SparkleIcon,
 } from "@oide/ui";
 import { buildBeamerUrl } from "./beamer-hash.js";
 import {
@@ -57,6 +58,7 @@ import {
   getAssignmentOptionLabel,
   sortArchivedLast,
 } from "./assignment-editor-helpers.js";
+import { AiDraftsPanel } from "./AiDraftsPanel.js";
 import { AssignmentEditor } from "./AssignmentEditor.js";
 import { canManageCourse } from "../course-permissions.js";
 import {
@@ -67,6 +69,7 @@ import { SpeedGraderPanel } from "./SpeedGraderPanel.js";
 import { ExamControlPanel } from "./ExamControlPanel.js";
 import { HelpQueuePanel } from "./HelpQueuePanel.js";
 import { OralExamPanel } from "./OralExamPanel.js";
+import { PlenumDraftsPanel } from "./PlenumDraftsPanel.js";
 import "./control.css";
 
 const BUG_STATUSES: readonly BugClusterStatus[] = [
@@ -109,6 +112,8 @@ function renderTabIcon(id: CockpitTab) {
       return <CheckIcon size={15} />;
     case "exams":
       return <FlaskIcon size={15} />;
+    case "ai-drafts":
+      return <SparkleIcon size={15} />;
     case "oral":
       return <HistoryIcon size={15} />;
     case "bugs":
@@ -937,6 +942,8 @@ export function CockpitApp() {
     secondaryId?: string;
     nextPaused?: boolean;
     nextActivePane?: BeamerActivePane;
+    /** Ignores excerpt and marked lines: they belong to the solution on display so far. */
+    withoutMarks?: boolean;
   }) => {
     if (activeBeamer === null) {
       setErrorMsg("Bitte zuerst eine Beamer-Sitzung starten.");
@@ -960,8 +967,13 @@ export function CockpitApp() {
         : undefined;
 
     setErrorMsg(null);
-    const excerptStartLine = parseOptionalPositiveInt(excerptStartText);
-    const excerptEndLine = parseOptionalPositiveInt(excerptEndText);
+    const withoutMarks = overrides?.withoutMarks === true;
+    const excerptStartLine = withoutMarks
+      ? undefined
+      : parseOptionalPositiveInt(excerptStartText);
+    const excerptEndLine = withoutMarks
+      ? undefined
+      : parseOptionalPositiveInt(excerptEndText);
     const secondaryExcerptStartLine = parseOptionalPositiveInt(
       secondaryExcerptStartText,
     );
@@ -997,7 +1009,7 @@ export function CockpitApp() {
         paused: effectivePaused,
         ...(excerptStartLine !== undefined ? { excerptStartLine } : {}),
         ...(excerptEndLine !== undefined ? { excerptEndLine } : {}),
-        highlightLines: parsedPrimaryHighlights,
+        highlightLines: withoutMarks ? [] : parsedPrimaryHighlights,
         ...(secondaryExcerptStartLine !== undefined
           ? { secondaryExcerptStartLine }
           : {}),
@@ -1022,6 +1034,22 @@ export function CockpitApp() {
         ? `${primaryCandidate.anonymousLabel} & ${secondaryCandidate.anonymousLabel} werden im Beamer verglichen.`
         : `${primaryCandidate.anonymousLabel} wird auf dem Beamer projiziert.`,
     );
+  };
+
+  const handleShowSolution = (workspaceId: string) => {
+    setPrimaryWorkspaceId(workspaceId);
+    setSecondaryWorkspaceId("");
+    setExcerptStartText("");
+    setExcerptEndText("");
+    setHighlightText("");
+    setPaused(false);
+    void handleStageProjection({
+      primaryId: workspaceId,
+      secondaryId: "",
+      nextPaused: false,
+      nextActivePane: "a",
+      withoutMarks: true,
+    });
   };
 
   const handleTriageUpdate = async (
@@ -1791,6 +1819,18 @@ export function CockpitApp() {
                 />
               ) : null}
 
+              {tab === "ai-drafts" ? (
+                <AiDraftsPanel
+                  courses={courses}
+                  selectedCourseId={selectedCourseId}
+                  onSelectCourse={handleSelectCourse}
+                  assignments={assignments}
+                  selectedAssignmentId={activeAssignmentId}
+                  onSelectAssignment={setSelectedAssignmentId}
+                  apiFetch={apiFetch}
+                />
+              ) : null}
+
               {tab === "oral" ? (
                 <OralExamPanel
                   courses={courses}
@@ -1904,6 +1944,16 @@ export function CockpitApp() {
                       ) : null}
                     </div>
                   </div>
+
+                  {activeAssignmentId.length > 0 ? (
+                    <PlenumDraftsPanel
+                      key={activeAssignmentId}
+                      assignmentId={activeAssignmentId}
+                      apiFetch={apiFetch}
+                      candidates={beamerCandidates}
+                      onShow={handleShowSolution}
+                    />
+                  ) : null}
 
                   {activeBeamer !== null ? (
                     <>

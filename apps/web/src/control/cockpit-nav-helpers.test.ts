@@ -30,6 +30,7 @@ describe("Cockpit Tablet Navigation & Selection Helpers (#126)", () => {
     expect(mobile.overflow.map((i) => i.id)).toEqual([
       "speedgrader",
       "exams",
+      "ai-drafts",
       "oral",
       "bugs",
     ]);
@@ -43,6 +44,7 @@ describe("Cockpit Tablet Navigation & Selection Helpers (#126)", () => {
     ]);
     expect(tabletPortrait.overflow.map((i) => i.id)).toEqual([
       "exams",
+      "ai-drafts",
       "oral",
       "bugs",
     ]);
@@ -55,7 +57,7 @@ describe("Cockpit Tablet Navigation & Selection Helpers (#126)", () => {
       "speedgrader",
       "exams",
     ]);
-    expect(tabletLandscape.overflow.map((i) => i.id)).toEqual(["oral", "bugs"]);
+    expect(tabletLandscape.overflow.map((i) => i.id)).toEqual(["ai-drafts", "oral", "bugs"]);
   });
 
   it("highlights the active destination in the Mehr button when an overflow tab is active", () => {

@@ -13,3 +13,4 @@ export * from "./starter-files.js";
 export * from "./native-bridge.js";
 export * from "./embed-protocol.js";
 export * from "./agent.js";
+export * from "./ai-drafts.js";

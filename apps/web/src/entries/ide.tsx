@@ -112,6 +112,7 @@ import {
   parseGradeHttpResponse,
   type ParsedGradeOutcome,
 } from "./grade-helpers.js";
+import { AiHintsPanel, useReleasedAiHints } from "./AiHintsPanel.js";
 import { HOME_COURSES_SECTION_ID, HomeStartView } from "./HomeStartView.js";
 import {
   MissingAssignmentPanel,
@@ -5336,16 +5337,22 @@ function IdeApp() {
       } else {
         const taskTabBtn = Array.from(
           document.querySelectorAll<HTMLButtonElement>('.oide-zone-d [role="tab"]'),
-        ).find((btn) => btn.textContent?.trim() === "Aufgabe");
+        ).find((btn) => /^Aufgabe\d*$/.test(btn.textContent?.trim() ?? "")); // may end with a badge
         taskTabBtn?.click();
       }
     }
   }, []);
 
+  const aiHints = useReleasedAiHints(
+    activeWorkspace?.assignmentId !== undefined && principal !== null ? activeWorkspace.id : null,
+    apiFetch,
+  );
+
   const taskInspectorTab: WorkbenchInspectorTab = useMemo(
     () => ({
       id: "task",
       labelDe: "Aufgabe",
+      badgeCount: aiHints.length,
       render: () => (
         <div class="oide-stack" style={{ gap: "10px" }}>
           <TaskStepPinBar
@@ -5354,6 +5361,7 @@ function IdeApp() {
             onSelectStep={setPinnedTaskStepId}
             placement="panel"
           />
+          <AiHintsPanel hints={aiHints} />
           {activeWorkspace === null &&
           practiceCatalog === null &&
           practiceCatalogError !== null ? (
@@ -5390,7 +5398,7 @@ function IdeApp() {
         </div>
       ),
     }),
-    [activeWorkspace, pinnedTaskStepId, practiceCatalog, practiceCatalogError, taskMarkdown, taskSteps],
+    [activeWorkspace, aiHints, pinnedTaskStepId, practiceCatalog, practiceCatalogError, taskMarkdown, taskSteps],
   );
 
   const isGuestUser = principal === null;

@@ -103,12 +103,12 @@ describe("DatabaseManager & 001_init.sql", () => {
   it("applies all migrations idempotently with exactly 40 application tables, 8 triggers, and clean FK check", () => {
     const dbm = createDb();
     const first = dbm.migrate();
-    expect(first.applied).toEqual(["001_init.sql", "002_collab.sql", "003_agent_hints.sql", "004_agent_resume.sql"]);
+    expect(first.applied).toEqual(["001_init.sql", "002_collab.sql", "003_agent_hints.sql", "004_agent_resume.sql", "005_hint_release.sql"]);
     expect(first.alreadyApplied).toEqual([]);
 
     const second = dbm.migrate();
     expect(second.applied).toEqual([]);
-    expect(second.alreadyApplied).toEqual(["001_init.sql", "002_collab.sql", "003_agent_hints.sql", "004_agent_resume.sql"]);
+    expect(second.alreadyApplied).toEqual(["001_init.sql", "002_collab.sql", "003_agent_hints.sql", "004_agent_resume.sql", "005_hint_release.sql"]);
 
     const tables = dbm.read((db) => {
       return db
@@ -178,7 +178,11 @@ describe("DatabaseManager & 001_init.sql", () => {
 
     const after = new DatabaseManager({ dbPath });
     managers.push(after);
-    expect(after.migrate().applied).toEqual(["003_agent_hints.sql", "004_agent_resume.sql"]);
+    expect(after.migrate().applied).toEqual([
+      "003_agent_hints.sql",
+      "004_agent_resume.sql",
+      "005_hint_release.sql",
+    ]);
     const read = (sql: string) => after.read((db) => db.prepare(sql).all());
     expect(
       read("SELECT number, body, idempotency_key, base_sha256 FROM workspace_issues"),

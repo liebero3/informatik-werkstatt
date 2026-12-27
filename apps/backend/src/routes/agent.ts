@@ -222,6 +222,21 @@ export const ASSIGNMENT_ACCESS_SQL = `
     FROM assignments a
     JOIN courses c ON c.id = a.course_id`;
 
+export function belongsToUnfinishedExam(
+  row: Pick<AssignmentAccessRow, "has_active_exam" | "preset" | "visibility" | "due_at">,
+): boolean {
+  if (row.has_active_exam === 1) {
+    return true;
+  }
+  // An assignment in exam mode has no row in `exams`. Whether somebody has opened it does not
+  // matter here: without a due date only archiving ends it.
+  return (
+    row.preset === "exam" &&
+    row.visibility !== "archived" &&
+    !(row.due_at !== null && Date.parse(row.due_at) <= Date.now())
+  );
+}
+
 /**
  * Decides whether a key may see an assignment:
  * 1. Hard Exam Firewall: active/unarchived exams (`exams.state != 'archived'`) return 404, and so
@@ -233,18 +248,9 @@ export function checkAssignmentAccess(
   agentCtx: AgentKeyContext,
   row: AssignmentAccessRow,
 ): AssignmentResolution {
-  // Hard Exam Firewall: active/unarchived exams NEVER exist for agent scopes.
-  if (row.has_active_exam === 1) {
+  // Hard Exam Firewall: exams that are not over NEVER exist for agent scopes.
+  if (belongsToUnfinishedExam(row)) {
     return NOT_FOUND;
-  }
-
-  // An assignment in exam mode has no row in `exams`. Whether somebody has opened it does not
-  // matter here: without a due date only archiving ends it.
-  if (row.preset === "exam" && row.visibility !== "archived") {
-    const isOver = row.due_at !== null && Date.parse(row.due_at) <= Date.now();
-    if (!isOver) {
-      return NOT_FOUND;
-    }
   }
 
   // School isolation.
