@@ -3,7 +3,6 @@ import path from "node:path";
 import type {
   AgentAssignmentContext,
   AgentHintInput,
-  AgentHintRejectionCode,
   AgentHintResult,
   AgentMeResponse,
   AgentSubmission,
@@ -221,7 +220,7 @@ class OutdatedQuestionError extends Error {
   override readonly name = "OutdatedQuestionError";
 }
 
-function isWithdrawn(code: AgentHintRejectionCode): boolean {
+function isWithdrawn(code: string): boolean {
   return (
     code === "ai_opt_out_enforced" || code === "not_found" || code === "invalid_submission_id"
   );
@@ -277,7 +276,6 @@ class AiBatchRun {
 
   #plenum: AiBatchReport["plenum"] = "skipped";
   #stopped: string | null = null;
-  #hasStartedOver = false;
   #omittedByAiOptOut: number;
   #unchangedCount: number;
   #doneBeforeCount: number;
@@ -343,12 +341,7 @@ class AiBatchRun {
       return this.#report();
     }
     try {
-      if (this.#queue.length > 0) {
-        // Until the setup has proved right, the progress file stays as it is.
-        await this.#model.connect();
-      }
       this.#forgetWithdrawn();
-      this.#hasStartedOver = options.redo;
       if (this.#queue.length > 0) {
         await this.#answerGroups();
       }
@@ -415,6 +408,7 @@ class AiBatchRun {
   // ---- Questions about submissions -------------------------------------------------------------
 
   async #answerGroups(): Promise<void> {
+    await this.#model.connect();
     await this.#readStoredHints();
     const { signal } = this.#stop;
     const running = new Set<Promise<void>>();
@@ -549,7 +543,7 @@ class AiBatchRun {
       this.#noteFailure(group, err);
       return;
     }
-    this.#input.checkpoint.confirmSetup(this.#setup);
+    this.#input.checkpoint.noteUsableAnswer(this.#setup);
     this.#newFailuresInARow = 0;
     this.#rememberMistakes(hints.flatMap((hint) => hint.mistake ?? []));
     for (const member of group.members) {
@@ -609,6 +603,7 @@ class AiBatchRun {
       } else if (result.code === "invalid_hint" || result.code === "idempotency_key_reused") {
         throw new RunStoppedError(`Die Werkstatt nimmt einen Hinweis nicht an: ${result.message}`);
       } else if (isWithdrawn(result.code)) {
+        this.#openCount -= 1;
         this.#noteWithdrawal(submissionId, result.code);
         return;
       } else {
@@ -621,6 +616,7 @@ class AiBatchRun {
         contentRevision,
       });
       if (ack.status === "rejected") {
+        this.#openCount -= 1;
         this.#noteWithdrawal(submissionId, ack.code);
         return;
       }
@@ -642,8 +638,7 @@ class AiBatchRun {
   }
 
   /** The learner objects by now, or the submission is deleted: it does not count any more. */
-  #noteWithdrawal(submissionId: string, code: AgentHintRejectionCode): void {
-    this.#openCount -= 1;
+  #noteWithdrawal(submissionId: string, code: string): void {
     // If it is not listed any more, `omittedByAiOptOut` of that listing has it already.
     if (this.#listed.delete(submissionId) && code === "ai_opt_out_enforced") {
       this.#omittedByAiOptOut += 1;
@@ -772,6 +767,9 @@ class AiBatchRun {
       } catch (err: unknown) {
         if (err instanceof WerkstattError && err.submissionId !== undefined) {
           excluded.add(err.submissionId);
+          if (isWithdrawn(err.code)) {
+            this.#noteWithdrawal(err.submissionId, err.code);
+          }
           continue;
         }
         if (this.#options.signal.aborted || !isAboutOneQuestion(err)) {
@@ -849,10 +847,10 @@ class AiBatchRun {
   }
 
   #report(): AiBatchReport {
-    const { context, stateFile } = this.#input;
+    const { context, stateFile, checkpoint } = this.#input;
     return {
       dryRun: this.#options.dryRun,
-      redo: this.#hasStartedOver,
+      redo: this.#options.redo && !checkpoint.isAboutToRestart,
       assignment: context.slug,
       title: context.title,
       model: this.#model.name,

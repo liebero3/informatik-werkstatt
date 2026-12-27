@@ -83,6 +83,7 @@ class FakeWerkstatt {
   readonly usedPlenumDrafts = new Set<string>();
   readonly showcaseOptOuts = new Set<string>();
   readonly aiOptOuts = new Set<string>();
+  withdrawnBeforePlenum: { readonly submissionId: string; readonly code: string } | undefined;
   courses = ["2026/q1"];
   readonly requests: string[] = [];
   /** Turned down before anything else happens. */
@@ -208,9 +209,11 @@ class FakeWerkstatt {
         if (!Value.Check(CreatePlenumDraftRequestSchema, body)) {
           return sendJson(response, 400, { code: "validation_error", message: "invalid" });
         }
-        const optedOut = body.clusters
-          ?.flatMap((cluster) => cluster.submissionIds)
-          .find((id) => this.showcaseOptOuts.has(id));
+        const named = body.clusters?.flatMap((cluster) => cluster.submissionIds) ?? [];
+        if (named.includes(this.withdrawnBeforePlenum?.submissionId ?? "")) {
+          return sendJson(response, 403, { ...this.withdrawnBeforePlenum, message: "withdrawn" });
+        }
+        const optedOut = named.find((id) => this.showcaseOptOuts.has(id));
         if (optedOut !== undefined) {
           return sendJson(response, 403, {
             code: "opt_out_enforced",
@@ -975,8 +978,7 @@ describe("oide ai-batch", () => {
         werkstatt.add(`s${i}`, code(`int x${i};`));
       }
       expect(formatReport(await run()).join("\n")).not.toContain("Derselbe Befehl");
-      // Not even one answer: what was done before must not count as done again.
-      for (const answered of [0, 2]) {
+      for (const answered of [1, 3]) {
         const interruption = new AbortController();
         const interrupt = (): LlmReply => {
           interruption.abort();
@@ -996,20 +998,44 @@ describe("oide ai-batch", () => {
       }
     });
 
-    it("does not start over with --redo before the setup has proved right", async () => {
+    it("forgets nothing with --redo before the first usable answer", async () => {
       werkstatt.add("a", code("int x;"));
+      werkstatt.add("b", code("int y;"));
       await run();
-      const before = readFileSync(stateFile, "utf8");
+      const progress = () => {
+        const { finished, plenumBasis } = JSON.parse(readFileSync(stateFile, "utf8"));
+        return { finished, plenumBasis };
+      };
+      const before = progress();
+      expect(Object.keys(before.finished)).toHaveLength(2);
+      expect(before.plenumBasis).not.toBeNull();
 
+      const interruption = new AbortController();
+      const wrongModel: LlmReply = { status: 404, body: { error: { message: "unknown model" } } };
+      for (const [reply, extra] of [
+        [wrongModel, { model: "falsch" }],
+        [wrongModel, { model: "modell-a", llmUrl: llmUrl.replace("/v1", "") }],
+        [wrongModel, { llmUrl: "http://127.0.0.1:1/v1" }],
+        [{ content: "Gern!" }, {}],
+        ["hang", { signal: interruption.signal }],
+      ] as const) {
+        llm.replies = [
+          () => {
+            if (reply === "hang") {
+              interruption.abort();
+            }
+            return reply;
+          },
+        ];
+        const report = await run({ redo: true, ...extra });
+        expect(report.submissions).toMatchObject({ doneBefore: 0, open: 2, done: 0 });
+        // Without the option there would be nothing left to do.
+        expect(formatReport(report).at(-1)).toMatch(/^Derselbe Befehl macht dort weiter/);
+        expect(progress()).toEqual(before);
+      }
       llm.models = ["klein", "groß"];
       await expect(run({ redo: true })).rejects.toThrow("--model");
-      expect(readFileSync(stateFile, "utf8")).toBe(before);
-
-      const report = await run({ redo: true, llmUrl: "http://127.0.0.1:1/v1" });
-      expect(report.stopped).toContain("antwortet nicht");
-      // Without the option there would be nothing left to do.
-      expect(formatReport(report).join("\n")).not.toContain("ohne --redo");
-      expect(readFileSync(stateFile, "utf8")).toBe(before);
+      expect(progress()).toEqual(before);
     });
 
     it("forgets learners who object, even if there is nothing else to write", async () => {
@@ -1047,6 +1073,21 @@ describe("oide ai-batch", () => {
       ];
       await run();
       expect(readFileSync(stateFile, "utf8")).not.toMatch(/sub_[cd]/);
+    });
+
+    it.each([
+      ["ai_opt_out_enforced", 1],
+      ["not_found", 0],
+    ])("forgets a submission the plenum draft is turned down for: %s", async (code_, omitted) => {
+      for (const id of ["a", "b", "c"]) {
+        werkstatt.add(id, code(`int ${id};`));
+      }
+      werkstatt.withdrawnBeforePlenum = { submissionId: "sub_a", code: code_ };
+      const report = await run();
+      expect(report).toMatchObject({ plenum: "saved", submissions: { omittedByAiOptOut: omitted } });
+      expect(readFileSync(stateFile, "utf8")).not.toContain("sub_a");
+      const [draft] = werkstatt.plenumDrafts.values();
+      expect(draft!.summaryMd).toContain("Ausgewertet: 2 von 2 bearbeiteten Abgaben.");
     });
 
     it.each([

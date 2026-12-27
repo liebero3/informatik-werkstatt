@@ -30,7 +30,7 @@ export interface FinishedSubmission {
 interface CheckpointData {
   readonly version: 1;
   readonly scope: CheckpointScope;
-  readonly finished: Record<string, FinishedSubmission>;
+  finished: Record<string, FinishedSubmission>;
   /** What the stored plenum draft is based on. */
   plenumBasis: string | null;
   /** Submissions whose question has failed since they were last finished; the latest one is last. */
@@ -68,13 +68,16 @@ function toAccessError(file: string, err: unknown): CheckpointError {
 export class Checkpoint {
   readonly #file: string;
   readonly #data: CheckpointData;
+  /** What is done is hidden, but stays in the file until `noteUsableAnswer`. */
+  #isAboutToRestart: boolean;
 
-  private constructor(file: string, data: CheckpointData) {
+  private constructor(file: string, data: CheckpointData, restart: boolean) {
     this.#file = file;
     this.#data = data;
+    this.#isAboutToRestart = restart;
   }
 
-  /** `restart` forgets what is done, but nothing is written before the first change. */
+  /** `restart` forgets what is done as soon as there is something new to replace it. */
   static open(file: string, scope: CheckpointScope, restart: boolean): Checkpoint {
     const fresh: CheckpointData = {
       version: 1,
@@ -89,7 +92,7 @@ export class Checkpoint {
       text = readFileSync(file, "utf8");
     } catch (err: unknown) {
       if (isNodeError(err, "ENOENT")) {
-        return new Checkpoint(file, fresh);
+        return new Checkpoint(file, fresh, restart);
       }
       throw toAccessError(file, err);
     }
@@ -112,11 +115,12 @@ export class Checkpoint {
         `${file} gehört zu einer anderen Aufgabe, einem anderen Schlüssel oder einer anderen Werkstatt`,
       );
     }
-    return new Checkpoint(file, {
-      ...fresh,
-      ...stored,
-      ...(restart ? { finished: fresh.finished, plenumBasis: fresh.plenumBasis } : {}),
-    });
+    return new Checkpoint(file, { ...fresh, ...stored }, restart);
+  }
+
+  /** Whether the file still has what was done before the restart. */
+  get isAboutToRestart(): boolean {
+    return this.#isAboutToRestart;
   }
 
   /** `undefined` if the submission or the task has changed since. */
@@ -125,7 +129,7 @@ export class Checkpoint {
     contentRevision: string,
     taskRevision: string,
   ): FinishedSubmission | undefined {
-    const entry = this.#data.finished[submissionId];
+    const entry = this.#isAboutToRestart ? undefined : this.#data.finished[submissionId];
     return entry?.contentRevision === contentRevision && entry.taskRevision === taskRevision
       ? entry
       : undefined;
@@ -154,8 +158,14 @@ export class Checkpoint {
     return this.#data.workingSetup;
   }
 
-  confirmSetup(setup: string): void {
-    if (this.#data.workingSetup !== setup) {
+  /** `setup` works. A restart takes effect now: whatever fails before this costs no progress. */
+  noteUsableAnswer(setup: string): void {
+    if (this.#isAboutToRestart || this.#data.workingSetup !== setup) {
+      if (this.#isAboutToRestart) {
+        this.#data.finished = {};
+        this.#data.plenumBasis = null;
+        this.#isAboutToRestart = false;
+      }
       this.#data.workingSetup = setup;
       this.#save();
     }
@@ -173,7 +183,7 @@ export class Checkpoint {
   }
 
   get plenumBasis(): string | null {
-    return this.#data.plenumBasis;
+    return this.#isAboutToRestart ? null : this.#data.plenumBasis;
   }
 
   finishPlenum(basis: string): void {
