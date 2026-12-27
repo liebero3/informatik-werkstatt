@@ -157,15 +157,18 @@ function redactCoursemates(
     }
     return value;
   };
-  const redacted = redactDeep({ ...bundle, files: [] }) as ReproBundleV1;
   return {
-    ...redacted,
-    // A placeholder may be longer than the name; these are the limits of `ReproBundleV1Schema`.
-    ...(redacted.stdinLog !== undefined ? { stdinLog: redacted.stdinLog.slice(0, 4096) } : {}),
-    ...(redacted.errorStack !== undefined
-      ? { errorStack: redacted.errorStack.slice(0, 16384) }
-      : {}),
+    ...(redactDeep({ ...bundle, files: [] }) as ReproBundleV1),
     files: files.map(({ path, content }) => ({ path, content })),
+  };
+}
+
+/** A placeholder may be longer than the name; these are the limits of `ReproBundleV1Schema`. */
+function withinLimits(bundle: ReproBundleV1): ReproBundleV1 {
+  return {
+    ...bundle,
+    ...(bundle.stdinLog !== undefined ? { stdinLog: bundle.stdinLog.slice(0, 4096) } : {}),
+    ...(bundle.errorStack !== undefined ? { errorStack: bundle.errorStack.slice(0, 16384) } : {}),
   };
 }
 
@@ -327,9 +330,13 @@ export function registerBugReportRoutes(
       );
 
       // Recursively scrub ALL string values inside BOTH reproBundle AND env!
-      const scrubbedBundle: ReproBundleV1 = redactCoursemates(
-        scrubDeepValue(body.reproBundle, extraRedactions, userRe),
-        pseudonymizer,
+      // Coursemates first: "Bo Bauer" is only recognised while the surname they share still stands.
+      const scrubbedBundle: ReproBundleV1 = withinLimits(
+        scrubDeepValue(
+          redactCoursemates(body.reproBundle, pseudonymizer),
+          extraRedactions,
+          userRe,
+        ),
       );
       const scrubbedEnv: EnvSummary = scrubDeepValue(
         body.env,
@@ -338,7 +345,7 @@ export function registerBugReportRoutes(
       );
       const scrubbedSummary =
         body.summary !== undefined
-          ? pseudonymizer.redactText(scrubPiiText(body.summary, extraRedactions, userRe))
+          ? scrubPiiText(pseudonymizer.redactText(body.summary), extraRedactions, userRe)
           : undefined;
 
       // Determine exam quarantine status from session lock or active writing attempt.

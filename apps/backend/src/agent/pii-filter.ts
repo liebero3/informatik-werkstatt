@@ -103,7 +103,7 @@ const RUN_RE = /[\p{L}\p{M}\p{N}_$]+/gu;
 /** What may stand between the words of one name: `Anna A.`, `anna.a`, `Anna_A`, `A., Anna`. */
 const NAME_GAP_RE = /^[ \t\u00a0.,_-]{0,3}$/;
 const EMAIL_RE =
-  /[\p{L}\p{N}._%+-]{1,64}@(?:[\p{L}\p{N}-]{1,63}\.)+\p{L}{2,63}(?![\p{L}\p{N}])/gu;
+  /[\p{L}\p{M}\p{N}._%+-]{1,64}@(?:[\p{L}\p{M}\p{N}-]{1,63}\.)+[\p{L}\p{M}]{2,63}(?![\p{L}\p{M}\p{N}])/gu;
 /** `X@W.sum()` in Python: a matrix product and an attribute of the result. */
 const MATRIX_ATTRIBUTE_RE =
   /\.(?:all|any|argmax|argmin|astype|clip|conj|copy|cumsum|data|diagonal|dot|dtype|flat|flatten|forward|imag|index|inv|max|mean|min|ndim|ravel|real|reshape|round|shape|size|sort|squeeze|std|sum|tolist|trace|transpose|values|var)$/;
@@ -113,7 +113,7 @@ const FILE_EXTENSION_RE = new RegExp(`${FILE_EXTENSION}$`, "i");
 const PATH_PART = String.raw`[\p{L}\p{M}\p{N}_-]`;
 /** Paths in a text, such as links and the files of a web project. */
 const FILE_PATH_RE = new RegExp(
-  String.raw`(?<!${PATH_PART})(?:${PATH_PART}{1,80}\/){0,6}${PATH_PART}{1,120}(?:\.${PATH_PART}{1,40}){0,3}${FILE_EXTENSION}(?![\p{L}\p{M}\p{N}_])`,
+  String.raw`(?<!${PATH_PART})(?:${PATH_PART}{1,80}(?:\/|\\{1,2})){0,6}${PATH_PART}{1,120}(?:\.${PATH_PART}{1,40}){0,3}${FILE_EXTENSION}(?![\p{L}\p{M}\p{N}_])`,
   "giu",
 );
 /** In the form `readable` gives JSON. */
@@ -204,7 +204,7 @@ export class NameIndex {
   }
 
   personByAddress(address: string): number | undefined {
-    return this.addresses.get(address.toLowerCase());
+    return this.addresses.get(address.normalize("NFC").toLowerCase());
   }
 
   findAccounts(text: string): readonly { start: number; end: number; person: number }[] {
@@ -252,15 +252,20 @@ export class NameIndex {
       others.forEach((word) => this.addName(person.id, word, "extra"));
     }
 
-    given.forEach((word) => this.addName(person.id, word, "given"));
-    // "García López" is also written "GarciaLopez".
+    // "Anna-Lena" is also written "Annalena", and "García López" "GarciaLopez".
+    [...given, given.join("")].forEach((word) => this.addName(person.id, word, "given"));
     [...family, family.join("")].forEach((word) => this.addName(person.id, word, "family"));
     if (given.length > 0 && family.length > 0) {
-      const [first, last] = [given[0]!, family.join("")];
-      // "annaschmidt.py", "SchmidtAnna"; shorter ones may be words ("Al So").
-      for (const joined of [first + last, last + first, given.join("") + last]) {
-        if (last.length > 1 && joined.length >= 6) {
-          this.addName(person.id, joined, "given");
+      const [first, all] = [given[0]!, given.join("")];
+      // "annaschmidt.py", "SchmidtAnna", "annaberg"; shorter ones may be words ("Al So").
+      for (const last of [
+        family.join(""),
+        family.filter((word) => !NAME_PARTICLES.has(fold(word))).join(""),
+      ]) {
+        for (const joined of [first + last, last + first, all + last]) {
+          if (last.length > 1 && joined.length >= 6) {
+            this.addName(person.id, joined, "given");
+          }
         }
       }
       for (const word of family) {
@@ -278,7 +283,7 @@ export class NameIndex {
 
     for (const account of [person.username, person.email ?? ""]) {
       if (account.includes("@")) {
-        this.addresses.set(account.toLowerCase(), person.id);
+        this.addresses.set(account.normalize("NFC").toLowerCase(), person.id);
       }
       this.addAccount(person.id, account.split("@")[0]!);
     }
@@ -448,7 +453,7 @@ function readLetterEscape(escape: string): string {
   const mark = LETTER_MARKS[escape.slice(2, -1).toLowerCase()];
   return mark !== undefined
     ? `${escape.charAt(1)}${mark}`.normalize("NFC")
-    : escape === "&nbsp;"
+    : /nbsp/i.test(escape)
       ? "\u00a0"
       : "ß";
 }
@@ -476,6 +481,10 @@ const AUTHOR_LABEL_RE =
 const AUTHOR_META_RE =
   /<meta\b(?=[^<>]{0,300}\bname=[\\"']{0,2}author\b)[^<>]{0,300}?\bcontent=[\\"']{0,2}/gi;
 const COMMENT_START_RE = /\/\/|\/\*|#|--|"""|'''|^\s*\*/;
+/** How long comments begin and end. */
+const LONG_COMMENTS: Readonly<Record<string, string>> = {
+  "/*": "*/", "<!--": "-->", '"""': '"""', "'''": "'''",
+};
 /** Names after a label, or a place where one has been replaced already. */
 const LABELLED_RE = /\0+|[\p{L}\p{M}]+/gu;
 const LABEL_GAP_RE = /^[ \t.,;:=&+/()@_[\]-]{0,6}["'„“‚‘«]?$/;
@@ -764,25 +773,12 @@ export class SubmissionPseudonymizer {
         continue;
       }
       let { start, nameEnd: end } = word;
-      const isInitial = (other: Word | undefined): other is Word =>
-        other !== undefined &&
-        /^\p{Lu}\p{M}*$/u.test(other.raw) &&
-        this.index.isInitial(other.raw, entry);
-      const before = words[position - 1];
-      if (
-        isInitial(before) &&
-        before.start >= (edits.at(-1)?.end ?? 0) &&
-        isInitialGap(text.slice(before.end, start), before)
-      ) {
+      const before = this.initialBeside(text, words, position, -1, entry);
+      if (before !== undefined && before.start >= (edits.at(-1)?.end ?? 0)) {
         start = before.start;
       }
-      const after = words[position + 1];
-      if (
-        end === word.end &&
-        isInitial(after) &&
-        // "Schmidt, A." is a name, "Anna, B" is not.
-        isInitialGap(text.slice(end, after.start).replace(entry.kind === "family" ? "," : "", ""), after)
-      ) {
+      const after = this.initialBeside(text, words, position, 1, entry);
+      if (after !== undefined) {
         end = after.end;
         position += 1;
       }
@@ -793,6 +789,29 @@ export class SubmissionPseudonymizer {
       });
     }
     return edits;
+  }
+
+  /** The A of "Anna A.", "A. Schmidt" or "Schmidt, A.", if the entry is Anna Schmidt. */
+  private initialBeside(
+    text: string,
+    words: readonly Word[],
+    position: number,
+    step: -1 | 1,
+    entry: NameEntry,
+  ): Word | undefined {
+    const word = words[position]!;
+    const other = words[position + step];
+    if (
+      other === undefined ||
+      !/^\p{Lu}\p{M}*$/u.test(other.raw) ||
+      !this.index.isInitial(other.raw, entry) ||
+      (step === 1 && word.nameEnd !== word.end)
+    ) {
+      return undefined;
+    }
+    const gap = step === 1 ? text.slice(word.end, other.start) : text.slice(other.end, word.start);
+    const isReversed = step === 1 && entry.kind === "family";
+    return isInitialGap(isReversed ? gap.replace(",", "") : gap, other) ? other : undefined;
   }
 
   /** Whom the word means here, if it is a name at all. */
@@ -812,9 +831,12 @@ export class SubmissionPseudonymizer {
       (entry) => isBeside(entry) || (!isOfAssignment && isNameAlone(word, entry, inPath)),
     );
     // "Martin" may be the first name of one person and the surname of another. Several people may
-    // share a first name; the owner is the most likely one.
+    // share a first name; without a surname or an initial the owner is the most likely one.
     return (
       candidates.find(isBeside) ??
+      candidates.find((entry) =>
+        ([-1, 1] as const).some((step) => this.initialBeside(text, words, position, step, entry)),
+      ) ??
       candidates.find((entry) => entry.person === this.ownerId) ??
       candidates[0]
     );
@@ -880,14 +902,16 @@ function labelsIn(text: string, isProse: boolean): readonly AuthorLabel[] {
     allowLowerCase: true,
     minWords: 1,
   }));
+  const isInLongComment = longCommentsIn(text);
   for (const match of text.matchAll(AUTHOR_LABEL_RE)) {
     const end = match.index + match[0].length;
     const before = text.slice(Math.max(0, end - 200), end);
     const line = before.slice(before.lastIndexOf("\n") + 1);
-    const inComment = isProse || COMMENT_START_RE.test(line);
+    const isCertain = isProse || isInLongComment(end);
+    const inComment = isCertain || COMMENT_START_RE.test(line);
     // `"// Autor: Zoe"; let x` is a string: its closing quote ends the list of names.
     const [beforeComment] = line.replace(/"[^"]*"|'[^']*'|`[^`]*`/g, "").split(COMMENT_START_RE, 1);
-    const isString = !isProse && /["'`]/.test(beforeComment!);
+    const isString = !isCertain && /["'`]/.test(beforeComment!);
     const { field, nextField, loose } = match.groups ?? {};
     const isStrict = (field ?? nextField ?? loose) === undefined;
     // `autor: str` and `name: Hund,` are code, "Autor: zoe" is not.
@@ -902,6 +926,24 @@ function labelsIn(text: string, isProse: boolean): readonly AuthorLabel[] {
     }
   }
   return labels.sort((a, b) => a.end - b.end);
+}
+
+/** Tells whether a comment that began on an earlier line is still open; ask in ascending order. */
+function longCommentsIn(text: string): (position: number) => boolean {
+  const marks = text.matchAll(/\/\*|\*\/|<!--|-->|"""|'''/g);
+  let next = marks.next();
+  let closing: string | undefined;
+  return (position) => {
+    for (; !next.done && next.value.index < position; next = marks.next()) {
+      const mark = next.value[0];
+      if (closing === undefined) {
+        closing = LONG_COMMENTS[mark];
+      } else if (mark === closing) {
+        closing = undefined;
+      }
+    }
+    return closing !== undefined;
+  };
 }
 
 interface LabelledName {

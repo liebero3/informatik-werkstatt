@@ -798,6 +798,69 @@ describe("pseudonymising submissions", () => {
     }
   });
 
+  it("tells people with the same first name or surname apart by the initial", () => {
+    const people = [
+      person(1, "Anna", "Albers"),
+      person(2, "Anna", "Müller"),
+      person(3, "Ben", "Müller"),
+      person(4, "Max", "Albers"),
+    ];
+    const show = (path: string, content: string) => redactAll([{ path, content }], 1, people)[0]!;
+    expect(show("Anna_M.java", "").path).toBe("Person2.java");
+    expect(show("a.txt", "Anna M., Anna A., B. Müller, Müller, B., M. Albers").content).toBe(
+      "Person2., Person1., Nachname3, Nachname3., Nachname4",
+    );
+    expect(show("A.java", "// Autor: Anna M.").content).toBe("// Autor: Person2.");
+  });
+
+  it("finds addresses whose umlauts are stored as two characters", () => {
+    const people = [person(1, "Jürgen", "Müller", { email: "jürgen@müller.example" })];
+    expect(
+      redactAll(
+        [
+          {
+            path: "a.txt",
+            content: "jürgen@müller.example zoe@müller.example zoe@schule.münchen.example".normalize("NFD"),
+          },
+        ],
+        1,
+        people,
+      )[0]!.content,
+    ).toBe("person1@example.invalid person2@example.invalid person3@example.invalid");
+  });
+
+  it("finds surnames in the folders of Windows paths", () => {
+    for (const [content, shown] of [
+      ['r"C:\\Users\\müller\\Desktop\\aufgabe.py"', 'r"C:\\Users\\nachname2\\Desktop\\aufgabe.py"'],
+      ['"C:\\\\mueller\\\\loesung.java"', '"C:\\\\nachname2\\\\loesung.java"'],
+    ] as const) {
+      expect(redact("a.py", content)).toBe(shown);
+    }
+  });
+
+  it("knows first names and surnames of several words written together", () => {
+    const [file] = redactAll([{ path: "annalena.py", content: "# Annalena annalena annaberg annalenaberg" }], 5);
+    expect([file!.path, file!.content]).toEqual(["person1.py", "# Person1 person1 person1 person1"]);
+    expect(redact("a.html", "<p>Max&NBSP;Bauer</p>")).toBe("<p>Person2&NBSP;Nachname2</p>");
+  });
+
+  it("recognises labels inside of long comments", () => {
+    for (const [path, open, close] of [
+      ["A.java", "/*", "*/"],
+      ["a.py", '"""', '"""'],
+      ["a.html", "<!--", "-->"],
+    ] as const) {
+      expect(
+        redact(
+          path,
+          `${open}\nAufgabe 1\nGruppe: Zoe Fremd, Kim\nVon: Lea Muster\nby Tim Quast\nautor: zoe\n${close}\nautor: str\nname: Hund`,
+        ),
+      ).toBe(
+        `${open}\nAufgabe 1\nGruppe: Person2, Person3\nVon: Person4\nby Person5\nautor: Person6\n${close}\nautor: str\nname: Hund`,
+      );
+    }
+  });
+
   it("does not take code for the name of an author", () => {
     for (const [path, code] of [
       ["a.py", "def f(autor: str, partner: Person = None):\n    autor: Autor"],
