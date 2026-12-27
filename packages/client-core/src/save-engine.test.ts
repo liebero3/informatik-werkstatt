@@ -35,6 +35,33 @@ describe("SaveEngine", () => {
     vi.useRealTimers();
   });
 
+  it("has nothing pending any more when it reports the last save", async () => {
+    const pending: boolean[] = [];
+    const engine: SaveEngine = new SaveEngine({
+      sharedDevice: true,
+      authClient: new AuthClient({ initialAccessToken: "oides_save_test_token_1234" }),
+      dirtyJournal: new MemoryOnlyDirtyJournal(),
+      keepaliveScheduler: new KeepaliveBudgetScheduler({ sendKeepalive: vi.fn() }),
+      fetch: async (_url, init) => {
+        const { content, expectedVersion } = JSON.parse(String(init?.body)) as FileSaveRequest;
+        if (content === "first") {
+          engine.markDirty("ws", "1", "typed while saving");
+        }
+        return jsonResponse({
+          outcome: "saved",
+          version: expectedVersion + 1,
+          contentSha256: SHA,
+          showcaseOptOut: false,
+        });
+      },
+      onSaved: () => pending.push(engine.hasPendingOrFailedChanges("ws")),
+    });
+    engine.registerFile({ workspaceId: "ws", fileId: "1", content: "", version: 1 });
+    engine.markDirty("ws", "1", "first");
+    await engine.flushFile("ws", "1");
+    expect(pending).toEqual([true, false]);
+  });
+
   it("uses 1000 ms debounce on shared devices and 2500 ms on personal devices, coalescing rapid edits with monotonic clientSeq", async () => {
     vi.useFakeTimers();
 
@@ -452,6 +479,27 @@ describe("SaveEngine", () => {
     expect(errors).toHaveLength(2);
     expect(engine.getFileState("ws_err", "f_1")?.dirty).toBe(true);
 
+    engine.dispose();
+  });
+
+  it("tells the caller which HTTP status refused a save", async () => {
+    const statuses: (number | undefined)[] = [];
+    const engine = new SaveEngine({
+      sharedDevice: true,
+      authClient: new AuthClient({ initialAccessToken: "oides_tok_1234567890" }),
+      dirtyJournal: new MemoryOnlyDirtyJournal(),
+      keepaliveScheduler: new KeepaliveBudgetScheduler({ sendKeepalive: vi.fn() }),
+      fetch: vi
+        .fn()
+        .mockResolvedValueOnce(new Response("{}", { status: 403 }))
+        .mockRejectedValueOnce(new Error("offline")),
+      onError: (ev) => statuses.push(ev.httpStatus),
+    });
+    engine.registerFile({ workspaceId: "ws", fileId: "f", content: "a", version: 1 });
+    engine.markDirty("ws", "f", "b");
+    await engine.flushFile("ws", "f");
+    await engine.flushFile("ws", "f");
+    expect(statuses).toEqual([403, undefined]);
     engine.dispose();
   });
 });

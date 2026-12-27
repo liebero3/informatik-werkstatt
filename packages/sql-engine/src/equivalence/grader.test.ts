@@ -35,6 +35,17 @@ describe("gradeSqlEquivalence", () => {
     expect(report.testCases.every((tc) => tc.passed)).toBe(true);
   });
 
+  it("never passes a hidden dataset whose reference returns no result to compare", () => {
+    const report = gradeSqlEquivalence({
+      referenceSql:
+        "WITH n (id) AS (VALUES (9)) INSERT INTO users SELECT id, 'neu', 1.0 FROM n;",
+      studentSql: "UPDATE users SET score = 0;",
+      datasets: DATASETS.filter((dataset) => dataset.hidden === true),
+      profile: "sqlite-standard",
+    });
+    expect(report.datasets.map((dataset) => dataset.passed)).toEqual([false]);
+  });
+
   it("catches a hardcoded query on the hidden dataset without leaking hidden row contents", () => {
     const report = gradeSqlEquivalence({
       referenceSql: "SELECT username FROM users WHERE score >= 80;",
