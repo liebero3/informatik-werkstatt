@@ -242,6 +242,13 @@ export function resolveDiagramWheelAction(
 /** Wheel events of one trackpad swipe follow each other faster than this. */
 const SWIPE_EVENT_GAP_MS = 150;
 
+/** Non-standard WebKit event; `scale` is relative to the start of the gesture. */
+interface SafariGestureEvent extends Event {
+  readonly scale: number;
+  readonly clientX: number;
+  readonly clientY: number;
+}
+
 interface PointerPosition {
   readonly x: number;
   readonly y: number;
@@ -490,6 +497,31 @@ export function DiagramViewport({
     },
     [panBy, zoomBy],
   );
+
+  // Safari on macOS reports trackpad pinches as its own gesture events instead of wheel events
+  // and zooms the page unless they are cancelled. JSX has no props for them.
+  useEffect(() => {
+    const viewportEl = viewportRef.current;
+    if (viewportEl === null) {
+      return;
+    }
+    let previousScale = 1;
+    const handleGesture = (event: Event) => {
+      event.preventDefault();
+      const { scale, clientX, clientY } = event as SafariGestureEvent;
+      // On touch screens the same gesture also arrives as pointer events, which already zoom.
+      if (event.type === "gesturechange" && pointersRef.current.size === 0) {
+        zoomBy(scale / previousScale, { x: clientX, y: clientY });
+      }
+      previousScale = scale;
+    };
+    viewportEl.addEventListener("gesturestart", handleGesture);
+    viewportEl.addEventListener("gesturechange", handleGesture);
+    return () => {
+      viewportEl.removeEventListener("gesturestart", handleGesture);
+      viewportEl.removeEventListener("gesturechange", handleGesture);
+    };
+  }, [zoomBy]);
 
   // Pointers are tracked in the capture phase so that a pinch also works when a finger
   // lands on a diagram element that handles (and stops) pointer events itself.

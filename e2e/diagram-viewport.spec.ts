@@ -175,6 +175,47 @@ test.describe("Diagram viewport — fit, zoom and pan", () => {
     expect(await readZoomPercent(viewport)).toBeGreaterThanOrEqual(percent - 3);
   });
 
+  test("Safari trackpad pinch zooms the diagram instead of the page", async ({ page }) => {
+    const viewport = await openAutomata(page, VIEWPORTS.laptop);
+    const state = viewport.locator(`${STATE} >> nth=1`).locator("circle").first();
+    await expect.poll(() => findFitProblems(viewport)).toEqual([]);
+    const percent = await readZoomPercent(viewport);
+    const start = await centerOf(state);
+
+    // Safari on macOS reports a pinch as gesture events with the scale since the gesture started.
+    const gesture = (steps: readonly (readonly [type: string, scale: number])[]) =>
+      state.evaluate(
+        (el, { steps, start }) =>
+          steps.map(([type, scale]) => {
+            const event = new Event(type, { bubbles: true, cancelable: true });
+            Object.assign(event, { scale, clientX: start.x, clientY: start.y });
+            return !el.dispatchEvent(event);
+          }),
+        { steps, start },
+      );
+    const prevented = await gesture([
+      ["gesturestart", 1],
+      ["gesturechange", 1.2],
+      ["gesturechange", 1.5],
+      ["gestureend", 1.5],
+    ]);
+    expect(prevented.slice(0, 3)).toEqual([true, true, true]);
+    await expect.poll(() => readZoomPercent(viewport)).toBeGreaterThanOrEqual(percent * 1.5 - 2);
+    expect(await readZoomPercent(viewport)).toBeLessThanOrEqual(percent * 1.5 + 2);
+    const zoomed = await centerOf(state);
+    expect(zoomed.x).toBeCloseTo(start.x, 0);
+    expect(zoomed.y).toBeCloseTo(start.y, 0);
+
+    // Every gesture starts at scale 1 again
+    await gesture([
+      ["gesturestart", 1],
+      ["gesturechange", 1 / 1.5],
+      ["gestureend", 1 / 1.5],
+    ]);
+    await expect.poll(() => readZoomPercent(viewport)).toBeLessThanOrEqual(percent + 2);
+    expect(await readZoomPercent(viewport)).toBeGreaterThanOrEqual(percent - 2);
+  });
+
   test("clicking a state with a slightly moving mouse selects it without moving it", async ({
     page,
   }) => {
@@ -258,6 +299,14 @@ test.describe("Diagram viewport — fit, zoom and pan", () => {
       const zoomed = await centerOf(circle);
       expect(Math.abs(zoomed.x - c.x)).toBeLessThan(2);
       expect(Math.abs(zoomed.y - c.y)).toBeLessThan(2);
+
+      // Safari sends gesture events on top of the touch input; they must not zoom a second time.
+      await circle.evaluate((el) => {
+        const event = new Event("gesturechange", { bubbles: true, cancelable: true });
+        el.dispatchEvent(Object.assign(event, { scale: 0.5, clientX: 0, clientY: 0 }));
+      });
+      await page.waitForTimeout(100);
+      expect(await readZoomPercent(viewport)).toBeGreaterThanOrEqual(percent * 2 - 2);
 
       // Lifting one finger continues as a pan, and the state itself was never dragged.
       await touch("touchEnd", [{ id: 1, x: c.x + 20 }]);
