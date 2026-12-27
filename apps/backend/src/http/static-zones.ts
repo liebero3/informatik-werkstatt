@@ -280,10 +280,14 @@ export async function sendPrecompressedFile(
  * Registers Zone-aware static HTML entry points and immutable `/assets/*` serving
  * with strict hidden-sourcemap (`*.map` -> 404), precompression (`.br`/`.gz`),
  * opaque-origin CORS/CORP for public assets, and path-traversal protection.
+ *
+ * `sandboxOrigin` is written into `ide.html` as `<meta name="oide-sandbox-origin">`, where the
+ * web workspace reads it (`resolveSandboxUrl` in `@oide/edu-modules`).
  */
 export function registerStaticZoneRoutes(
   app: FastifyInstance,
   staticWebDir: string,
+  sandboxOrigin?: string,
 ): void {
   const rootDir = realpathSync(staticWebDir);
   const assetsDirCandidate = path.join(rootDir, "assets");
@@ -297,7 +301,13 @@ export function registerStaticZoneRoutes(
   ): Promise<FastifyReply> => {
     const filePath = path.join(rootDir, filename);
     try {
-      const content = await readFile(filePath, "utf8");
+      let content = await readFile(filePath, "utf8");
+      if (filename === "ide.html" && sandboxOrigin !== undefined) {
+        content = content.replace(
+          "</head>",
+          `<meta name="oide-sandbox-origin" content="${sandboxOrigin}" /></head>`,
+        );
+      }
       return reply
         .code(200)
         .header("Content-Type", "text/html; charset=utf-8")
