@@ -48,6 +48,41 @@ test.describe("Critical learning & regression workflows", () => {
     expect(pageErrors).toEqual([]);
   });
 
+  test("#237 Java files may have umlauts in their names and run together with Main.java", async ({
+    page,
+  }) => {
+    const pageErrors = trackPageErrors(page);
+    await page.setViewportSize({
+      width: VIEWPORTS.laptop.width,
+      height: VIEWPORTS.laptop.height,
+    });
+    await page.goto("/app/werkstatt/java", { waitUntil: "domcontentloaded" });
+    const editorContent = page.locator(".cm-editor .cm-content").first();
+    await expect(editorContent).toBeVisible();
+    await editorContent.fill(
+      "public class Main {\n  public static void main(String[] args) {\n    System.out.println(new Übung().text());\n  }\n}\n",
+    );
+
+    await page.getByRole("button", { name: "+ Neue Datei" }).click();
+    // Decomposed on purpose, as pasted from Finder on macOS.
+    await page.getByLabel("Dateiname für neue Java-Datei").fill("Übung".normalize("NFD"));
+    await page.getByRole("button", { name: "Datei anlegen" }).click();
+    await expect(editorContent).toContainText("public class Übung {");
+    await editorContent.fill(
+      'public class Übung {\n  String text() {\n    return "Grüße aus der Übung";\n  }\n}\n',
+    );
+
+    await page
+      .locator('[aria-label="Java-Steuerung"]')
+      .getByRole("button", { name: "Ausführen" })
+      .click();
+    await expect(page.locator('section[aria-label="Bühne und Inspektor"]')).toContainText(
+      "Grüße aus der Übung",
+      { timeout: 10_000 },
+    );
+    expect(pageErrors).toEqual([]);
+  });
+
   test("#97 Save network error (503) before Prüfen blocks POST /grade and shows save error", async ({
     page,
   }) => {
