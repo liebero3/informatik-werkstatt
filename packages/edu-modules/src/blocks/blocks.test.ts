@@ -12,6 +12,7 @@ import {
   validateBlockProgram,
   type BlockNode,
   type BlockProgramDocument,
+  type ExprNode,
 } from "./ast.js";
 import { BLOCKS_PRESETS, getBlocksPreset } from "./examples.js";
 import { BlocksVm, MAX_STEPS, MAX_STRING_LENGTH, runBlocksProgram } from "./vm.js";
@@ -188,6 +189,37 @@ describe("Kl. 6 Blocks Multi-Fiber AST VM & X-Ray Emitter", () => {
     expect(sanitizePythonIdentifier("9lives")).toBe("_9lives");
     expect(sanitizeJavaIdentifier("größe")).toBe("groesse");
     expect(sanitizeJavaIdentifier("public")).toBe("publicVar");
+  });
+
+  it("marks a field, notices the mark and removes it again", () => {
+    const isMarked: ExprNode = { kind: "sensor", sensor: "grid_is_marked" };
+    const doc: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "grid",
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            { id: "set", kind: "grid_mark" },
+            { id: "yes", kind: "say", text: isMarked },
+            { id: "clear", kind: "grid_unmark" },
+            { id: "no", kind: "say", text: isMarked },
+          ],
+        },
+      ],
+    };
+    const run = runBlocksProgram(JSON.stringify(doc));
+    expect(run.stdout).toEqual(["true", "false"]);
+    const java = emitBlocksToJava(doc);
+    expect(java.code).toContain(
+      "        bot.mark();\n        System.out.println(bot.isMarked());\n        bot.unmark();\n",
+    );
+    expect(java.lineToBlockId[java.code.split("\n").findIndex((l) => l.includes("unmark")) + 1]).toBe(
+      "clear",
+    );
+    // In a turtle program there is no robot: the sensor says no, the block does nothing.
+    expect(runBlocksProgram({ ...doc, mode: "turtle" }).stdout).toEqual(["false", "false"]);
   });
 
   it("preserves Beamer opt-out metadata cleanly", () => {

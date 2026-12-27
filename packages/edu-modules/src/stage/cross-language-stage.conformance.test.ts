@@ -898,6 +898,7 @@ const ALL_BLOCK_KINDS: Readonly<Record<BlockNode["kind"], true>> = {
   grid_pick_up: true,
   grid_put_down: true,
   grid_mark: true,
+  grid_unmark: true,
 };
 
 const ALL_SENSORS: Readonly<Record<SensorKind, true>> = {
@@ -906,6 +907,7 @@ const ALL_SENSORS: Readonly<Record<SensorKind, true>> = {
   grid_right_clear: true,
   grid_on_item: true,
   grid_on_goal: true,
+  grid_is_marked: true,
   turtle_x: true,
   turtle_y: true,
   turtle_heading: true,
@@ -1252,6 +1254,7 @@ const GRID_COMMANDS = [
   "grid_pick_up",
   "grid_put_down",
   "grid_mark",
+  "grid_unmark",
 ] as const;
 
 const REFERENCE_PROGRAMS: Readonly<Record<string, BlockProgramDocument>> = {
@@ -1283,6 +1286,21 @@ const REFERENCE_PROGRAMS: Readonly<Record<string, BlockProgramDocument>> = {
       block({ kind: "grid_put_down" }),
       ...GRID_COMMANDS.map((kind) => block({ kind })),
       ...Object.keys(ALL_SENSORS).map((name) => say(sensor(name as SensorKind))),
+    ]),
+  ]),
+  "asks for a mark before setting it, after setting it and after removing it": program("grid", [
+    onStart([
+      say(sensor("grid_is_marked")),
+      block({ kind: "grid_mark" }),
+      say(sensor("grid_is_marked")),
+      block({
+        kind: "if_else",
+        cond: not(sensor("grid_is_marked")),
+        thenBody: [block({ kind: "grid_turn_left" })],
+        elseBody: [block({ kind: "grid_unmark" })],
+      }),
+      say(sensor("grid_is_marked")),
+      block({ kind: "grid_unmark" }),
     ]),
   ]),
   "robot on its own level": program(
@@ -1328,7 +1346,11 @@ describe("Blocks → Python equivalence", () => {
     const namesOf = (members: readonly { readonly pythonName: string }[]): readonly string[] =>
       members.map((member) => member.pythonName);
     expect(namesOf([...turtle.methods, ...turtle.properties])).toEqual(expect.arrayContaining([...usedNames.t]));
-    expect(namesOf(gridWorld.actorMethods)).toEqual(expect.arrayContaining([...usedNames.bot]));
+    // Blocks offer the whole robot, no more and no less.
+    expect([...usedNames.bot].sort()).toEqual([...namesOf(gridWorld.actorMethods)].sort());
+    expect(gridWorld.actorMethods.map((method) => method.blocklyId).sort()).toEqual(
+      Object.keys({ ...ALL_BLOCK_KINDS, ...ALL_SENSORS }).filter((name) => name.startsWith("grid_")).sort(),
+    );
     expect([...found].sort()).toEqual(
       [
         ...Object.keys(ALL_BLOCK_KINDS),

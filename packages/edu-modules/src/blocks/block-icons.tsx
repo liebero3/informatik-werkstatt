@@ -36,6 +36,8 @@ function getIconShapes(kind: BlockNode["kind"]): ComponentChildren {
       return <path d="M12 4v10M7 9l5 5 5-5M4 20h16" />;
     case "grid_mark":
       return <path d="M6 21V4M6 4h12l-3 4 3 4H6" />;
+    case "grid_unmark":
+      return <path d="M6 21V4M6 4h12l-3 4 3 4H6M3 3l18 18" />;
     case "repeat":
       return <path d="M19 12a7 7 0 1 1-2-5M17 2v5h-5" />;
     case "while_do":

@@ -352,6 +352,10 @@ export class BlocksVm {
               if (robot === null) return false;
               stageSeq += 1;
               return robot.isOnGoal();
+            case "grid_is_marked":
+              if (robot === null) return false;
+              stageSeq += 1;
+              return robot.isMarked();
           }
         }
       }
@@ -597,6 +601,13 @@ export class BlocksVm {
           case "grid_mark": {
             if (robot !== null) {
               robot.mark();
+              stageSeq += 1;
+            }
+            break;
+          }
+          case "grid_unmark": {
+            if (robot !== null) {
+              robot.unmark();
               stageSeq += 1;
             }
             break;

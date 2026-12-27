@@ -294,6 +294,32 @@ print("HEXAGON_OK")
     expect(res.failedTests).toBe(0);
   });
 
+  it("Blocks AST-VM: grades a robot program that sets, checks and removes marks", async () => {
+    const isMarked = { kind: "sensor", sensor: "grid_is_marked" };
+    const res = await grader.grade({
+      engine: "blocks",
+      document: JSON.stringify({
+        schema: "oide.blocks.v1",
+        mode: "grid",
+        fibers: [
+          {
+            id: "main",
+            trigger: "on_start",
+            blocks: [
+              { id: "mark", kind: "grid_mark" },
+              { id: "yes", kind: "say", text: isMarked },
+              { id: "unmark", kind: "grid_unmark" },
+              { id: "no", kind: "say", text: isMarked },
+            ],
+          },
+        ],
+      }),
+      expectedStdout: "true\nfalse",
+    });
+    expect(res.ok).toBe(true);
+    expect(res.passed).toBe(true);
+  });
+
   it("Automata: passes equivalent DFA, returns shortest counterexample for wrong DFA, and redacts hidden word tests", async () => {
     const preset = getAutomataPreset("even-ones-dfa");
 
