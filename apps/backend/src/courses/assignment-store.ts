@@ -1,0 +1,472 @@
+import type { DatabaseSync } from "node:sqlite";
+import type {
+  AssignmentStarterFile,
+  AssignmentVisibility,
+  ModuleKind,
+  PedagogicalPreset,
+} from "@oide/contracts";
+import {
+  hasPathHierarchyConflict,
+  validateWorkspaceFilePath,
+} from "../routes/workspaces.js";
+
+/**
+ * Creating, changing and deleting course assignments.
+ *
+ * All functions are synchronous and expect to run inside a `writeTx`, so a caller can combine
+ * several of them (e.g. a whole course sync) into one transaction. They throw
+ * `AssignmentWriteError` before writing anything of the rejected assignment.
+ */
+
+export interface AssignmentRow {
+  id: number;
+  school_id: number;
+  course_id: number;
+  block_slug: string;
+  slug: string;
+  title: string;
+  kind: ModuleKind;
+  preset: PedagogicalPreset;
+  visibility: AssignmentVisibility;
+  template_slug_ref: string | null;
+  continue_from_slug: string | null;
+  due_at: string | null;
+  instructions_md: string;
+  config_json: string;
+  updated_at: string;
+}
+
+export const ASSIGNMENT_COLUMNS = `id, school_id, course_id, block_slug, slug, title, kind, preset,
+       visibility, template_slug_ref, continue_from_slug, due_at, instructions_md,
+       config_json, updated_at`;
+
+/**
+ * Changeable content. The slug is missing on purpose: LTI links, `continue_from_slug`, direct
+ * links and the course sync all find the assignment through it. Omitted fields keep their value, `null`
+ * clears an optional field.
+ */
+export interface AssignmentPatch {
+  readonly title?: string | undefined;
+  readonly moduleKind?: ModuleKind | undefined;
+  readonly preset?: PedagogicalPreset | undefined;
+  readonly blockId?: string | null | undefined;
+  readonly templateSlug?: string | null | undefined;
+  readonly continueFromSlug?: string | null | undefined;
+  readonly dueAt?: string | null | undefined;
+  readonly instructionsMarkdown?: string | undefined;
+  readonly starterFiles?: readonly AssignmentStarterFile[] | undefined;
+  readonly visibility?: AssignmentVisibility | undefined;
+}
+
+export interface AssignmentInput extends AssignmentPatch {
+  readonly slug: string;
+  readonly title: string;
+  readonly moduleKind: ModuleKind;
+}
+
+export interface AssignmentCourseContext {
+  readonly courseId: number;
+  readonly schoolId: number;
+  readonly actorUserId: number;
+}
+
+export type AssignmentWriteErrorCode =
+  | "invalid_starter_files"
+  | "assignment_title_empty"
+  | "assignment_slug_exists"
+  | "assignment_slug_immutable"
+  | "assignment_changed"
+  | "assignment_exam_running"
+  | "assignment_kind_locked"
+  | "assignment_has_work";
+
+/** Rejected change; `message` is German because the cockpit shows it to teachers. */
+export class AssignmentWriteError extends Error {
+  readonly code: AssignmentWriteErrorCode;
+  readonly statusCode: 400 | 409;
+
+  constructor(code: AssignmentWriteErrorCode, message: string) {
+    super(message);
+    this.name = "AssignmentWriteError";
+    this.code = code;
+    this.statusCode =
+      code === "invalid_starter_files" || code === "assignment_title_empty" ? 400 : 409;
+  }
+}
+
+export function getAssignment(
+  db: DatabaseSync,
+  assignmentId: number,
+): AssignmentRow | undefined {
+  return db
+    .prepare(`SELECT ${ASSIGNMENT_COLUMNS} FROM assignments WHERE id = ?`)
+    .get(assignmentId) as unknown as AssignmentRow | undefined;
+}
+
+function findAssignmentBySlug(
+  db: DatabaseSync,
+  courseId: number,
+  slug: string,
+): AssignmentRow | undefined {
+  return db
+    .prepare(
+      `SELECT ${ASSIGNMENT_COLUMNS} FROM assignments WHERE course_id = ? AND slug = ?`,
+    )
+    .get(courseId, slug) as unknown as AssignmentRow | undefined;
+}
+
+export function countAssignmentWorkspaces(
+  db: DatabaseSync,
+  assignmentId: number,
+): number {
+  const row = db
+    .prepare("SELECT COUNT(*) AS n FROM workspaces WHERE assignment_id = ?")
+    .get(assignmentId) as { n: number };
+  return row.n;
+}
+
+/** Plenum drafts (`assignment_briefings`), which the schema deletes along with the assignment. */
+export function countAssignmentBriefings(
+  db: DatabaseSync,
+  assignmentId: number,
+): number {
+  const row = db
+    .prepare("SELECT COUNT(*) AS n FROM assignment_briefings WHERE assignment_id = ?")
+    .get(assignmentId) as { n: number };
+  return row.n;
+}
+
+function parseConfig(configJson: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(configJson);
+  return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>)
+    : {};
+}
+
+/** Starter files set by the teacher; empty when the module defaults apply. */
+export function readStarterFiles(
+  row: Pick<AssignmentRow, "config_json">,
+): readonly AssignmentStarterFile[] {
+  const files = parseConfig(row.config_json)["starterFiles"];
+  return Array.isArray(files) ? (files as AssignmentStarterFile[]) : [];
+}
+
+/** Fixed key order, so equal files always compare equal. */
+function serializeStarterFiles(files: readonly AssignmentStarterFile[]): string {
+  return JSON.stringify(files.map(({ path, content }) => ({ path, content })));
+}
+
+/**
+ * Replaces the starter files and keeps every other setting in `config_json`. Returns the very
+ * same string when nothing changes.
+ */
+function withStarterFiles(
+  configJson: string,
+  files: readonly AssignmentStarterFile[],
+): string {
+  if (
+    serializeStarterFiles(files) ===
+    serializeStarterFiles(readStarterFiles({ config_json: configJson }))
+  ) {
+    return configJson;
+  }
+  const { starterFiles: _previous, ...rest } = parseConfig(configJson);
+  return JSON.stringify(files.length > 0 ? { ...rest, starterFiles: files } : rest);
+}
+
+/** Title without surrounding spaces; a blank one would leave an unlabelled row in every list. */
+function normalizeTitle(title: string): string {
+  const trimmed = title.trim();
+  if (trimmed.length === 0) {
+    throw new AssignmentWriteError("assignment_title_empty", "Bitte einen Titel eingeben.");
+  }
+  return trimmed;
+}
+
+function assertValidStarterFiles(files: readonly AssignmentStarterFile[]): void {
+  const seen: string[] = [];
+  for (const file of files) {
+    if (!validateWorkspaceFilePath(file.path).ok) {
+      throw new AssignmentWriteError(
+        "invalid_starter_files",
+        `Der Dateiname „${file.path}“ ist nicht erlaubt. Verwende Namen wie „Main.java“ oder „daten/werte.csv“.`,
+      );
+    }
+    if (hasPathHierarchyConflict(file.path, seen)) {
+      throw new AssignmentWriteError(
+        "invalid_starter_files",
+        `Der Dateiname „${file.path}“ kommt doppelt vor oder ist zugleich ein Ordner.`,
+      );
+    }
+    seen.push(file.path);
+  }
+}
+
+/**
+ * True while an exam of this assignment is running or being collected. Only the state of the exam
+ * counts: attempts nobody handed in stay 'writing' after the exam is closed.
+ */
+function hasRunningExam(db: DatabaseSync, assignmentId: number): boolean {
+  return (
+    db
+      .prepare(
+        `SELECT 1 AS ok
+           FROM exams e
+          WHERE e.state IN ('running', 'collecting')
+            AND (e.assignment_id = ?
+                 OR e.id IN (SELECT ea.exam_id
+                               FROM workspaces w
+                               JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
+                              WHERE w.assignment_id = ?))
+          LIMIT 1`,
+      )
+      .get(assignmentId, assignmentId) !== undefined
+  );
+}
+
+/**
+ * Writable workspaces of learners. Trial runs of course staff do not count, nor do exam attempts,
+ * which `hasRunningExam` covers.
+ */
+function hasOpenLearnerWork(db: DatabaseSync, assignmentId: number): boolean {
+  return (
+    db
+      .prepare(
+        `SELECT 1 AS ok
+           FROM workspaces w
+           JOIN users u ON u.id = w.owner_id
+           LEFT JOIN course_memberships cm
+                  ON cm.course_id = w.course_id AND cm.user_id = w.owner_id
+          WHERE w.assignment_id = ? AND w.is_readonly = 0 AND w.exam_attempt_id IS NULL
+            AND COALESCE(cm.role, u.school_role) = 'student'
+          LIMIT 1`,
+      )
+      .get(assignmentId) !== undefined
+  );
+}
+
+/**
+ * Learners may be working on the assignment right now: somebody opened it, its due date has not
+ * passed and it is not archived. Nothing ever closes a workspace of a 'Klausur' assignment, so
+ * the due date or archiving has to end it.
+ */
+function isInProgress(db: DatabaseSync, row: AssignmentRow): boolean {
+  const isOver = row.due_at !== null && Date.parse(row.due_at) <= Date.now();
+  return row.visibility !== "archived" && !isOver && hasOpenLearnerWork(db, row.id);
+}
+
+/** True while learners write this 'Klausur', which locks everything they work on. */
+export function isExamLocked(db: DatabaseSync, row: AssignmentRow): boolean {
+  return row.preset === "exam" && isInProgress(db, row);
+}
+
+/** Strictly increasing, so two changes within one millisecond never share a token. */
+function nextUpdatedAt(previous: string): string {
+  const previousMs = Date.parse(previous);
+  const nowMs = Date.now();
+  return new Date(
+    Number.isNaN(previousMs) ? nowMs : Math.max(nowMs, previousMs + 1),
+  ).toISOString();
+}
+
+function assertUnchangedSince(
+  current: AssignmentRow,
+  expectedUpdatedAt: string | undefined,
+): void {
+  if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== current.updated_at) {
+    throw new AssignmentWriteError(
+      "assignment_changed",
+      "Diese Aufgabe wurde inzwischen von jemand anderem geändert. Es wurde nichts überschrieben.",
+    );
+  }
+}
+
+function assertNoRunningExam(db: DatabaseSync, assignmentId: number): void {
+  if (hasRunningExam(db, assignmentId)) {
+    throw new AssignmentWriteError(
+      "assignment_exam_running",
+      "Zu dieser Aufgabe läuft gerade eine Prüfung. Sie lässt sich erst danach wieder ändern.",
+    );
+  }
+}
+
+export function createAssignment(
+  db: DatabaseSync,
+  ctx: AssignmentCourseContext,
+  input: AssignmentInput,
+): AssignmentRow {
+  const title = normalizeTitle(input.title);
+  const starterFiles = input.starterFiles ?? [];
+  assertValidStarterFiles(starterFiles);
+  if (findAssignmentBySlug(db, ctx.courseId, input.slug) !== undefined) {
+    throw new AssignmentWriteError(
+      "assignment_slug_exists",
+      `In diesem Kurs gibt es schon eine Aufgabe mit der Kennung „${input.slug}“.`,
+    );
+  }
+  const res = db
+    .prepare(
+      `INSERT INTO assignments (
+         school_id, course_id, block_slug, slug, title, kind,
+         preset, visibility, template_slug_ref, continue_from_slug, due_at,
+         instructions_md, config_json, created_by
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      ctx.schoolId,
+      ctx.courseId,
+      input.blockId ?? "",
+      input.slug,
+      title,
+      input.moduleKind,
+      input.preset ?? "practice",
+      input.visibility ?? "visible",
+      input.templateSlug ?? null,
+      input.continueFromSlug ?? null,
+      input.dueAt ?? null,
+      input.instructionsMarkdown ?? "",
+      withStarterFiles("{}", starterFiles),
+      ctx.actorUserId,
+    );
+  return getAssignment(db, Number(res.lastInsertRowid))!;
+}
+
+export interface AssignmentUpdateResult {
+  readonly assignment: AssignmentRow;
+  readonly changed: boolean;
+}
+
+/**
+ * Applies `patch` to an assignment. Files in already opened workspaces are never touched: starter
+ * files are only copied when somebody opens the assignment for the first time. Instructions are
+ * read from the assignment on every load, so everybody sees the new text at once.
+ *
+ * A patch that changes nothing succeeds even with an outdated token: the reply to the first save
+ * may have got lost. The locks look at the stored state, so one request cannot end a 'Klausur'
+ * and change its content.
+ */
+export function updateAssignment(
+  db: DatabaseSync,
+  current: AssignmentRow,
+  patch: AssignmentPatch,
+  options: { readonly expectedUpdatedAt?: string } = {},
+): AssignmentUpdateResult {
+  if (patch.starterFiles !== undefined) {
+    assertValidStarterFiles(patch.starterFiles);
+  }
+  const optional = (value: string | null | undefined, kept: string | null) =>
+    value === undefined ? kept : value;
+  const next: AssignmentRow = {
+    ...current,
+    title: patch.title !== undefined ? normalizeTitle(patch.title) : current.title,
+    kind: patch.moduleKind ?? current.kind,
+    preset: patch.preset ?? current.preset,
+    visibility: patch.visibility ?? current.visibility,
+    block_slug: optional(patch.blockId, current.block_slug) ?? "",
+    template_slug_ref: optional(patch.templateSlug, current.template_slug_ref),
+    continue_from_slug: optional(patch.continueFromSlug, current.continue_from_slug),
+    due_at: optional(patch.dueAt, current.due_at),
+    instructions_md: patch.instructionsMarkdown ?? current.instructions_md,
+    config_json:
+      patch.starterFiles !== undefined
+        ? withStarterFiles(current.config_json, patch.starterFiles)
+        : current.config_json,
+  };
+
+  const differs = (keys: readonly (keyof AssignmentRow)[]) =>
+    keys.some((key) => next[key] !== current[key]);
+  // What learners work on; block, due date and visibility only organise the course.
+  const contentChanged = differs([
+    "title",
+    "kind",
+    "preset",
+    "template_slug_ref",
+    "continue_from_slug",
+    "instructions_md",
+    "config_json",
+  ]);
+  if (!contentChanged && !differs(["block_slug", "due_at", "visibility"])) {
+    return { assignment: current, changed: false };
+  }
+
+  assertNoRunningExam(db, current.id);
+  if (
+    contentChanged &&
+    (current.preset === "exam" || next.preset === "exam") &&
+    isInProgress(db, current)
+  ) {
+    throw new AssignmentWriteError(
+      "assignment_exam_running",
+      current.preset === "exam"
+        ? "Lernende bearbeiten diese Klausur gerade. Titel, Auftrag, Modus und Startdateien lassen sich erst wieder ändern, wenn der Abgabetermin vorbei ist oder du die Aufgabe archivierst."
+        : "Lernende bearbeiten diese Aufgabe gerade. In eine Klausur lässt sie sich erst umwandeln, wenn der Abgabetermin vorbei ist oder du sie archivierst.",
+    );
+  }
+  assertUnchangedSince(current, options.expectedUpdatedAt);
+  if (next.kind !== current.kind && countAssignmentWorkspaces(db, current.id) > 0) {
+    throw new AssignmentWriteError(
+      "assignment_kind_locked",
+      "Die Aufgabe wurde schon geöffnet. Das Modul lässt sich deshalb nicht mehr wechseln. Lege dafür eine neue Aufgabe an.",
+    );
+  }
+
+  db.prepare(
+    `UPDATE assignments
+        SET block_slug = ?, title = ?, kind = ?, preset = ?, visibility = ?,
+            template_slug_ref = ?, continue_from_slug = ?, due_at = ?,
+            instructions_md = ?, config_json = ?, updated_at = ?
+      WHERE id = ?`,
+  ).run(
+    next.block_slug,
+    next.title,
+    next.kind,
+    next.preset,
+    next.visibility,
+    next.template_slug_ref,
+    next.continue_from_slug,
+    next.due_at,
+    next.instructions_md,
+    next.config_json,
+    nextUpdatedAt(current.updated_at),
+    current.id,
+  );
+  if (next.title !== current.title) {
+    // Workspaces carry a copy of the title. Their files, version and timestamps stay as they are.
+    db.prepare(
+      `UPDATE workspaces SET name = ?
+        WHERE assignment_id = ? AND name = ? AND exam_attempt_id IS NULL`,
+    ).run(next.title, current.id, current.title);
+  }
+  return { assignment: getAssignment(db, current.id)!, changed: true };
+}
+
+/**
+ * Deletes an assignment nobody has worked on. The schema would only detach workspaces and exams
+ * (`ON DELETE SET NULL`), which leaves learners with work that belongs to no assignment, so both
+ * block the deletion.
+ */
+export function deleteAssignment(
+  db: DatabaseSync,
+  current: AssignmentRow,
+  options: { readonly expectedUpdatedAt?: string } = {},
+): void {
+  assertUnchangedSince(current, options.expectedUpdatedAt);
+  assertNoRunningExam(db, current.id);
+  const workspaceCount = countAssignmentWorkspaces(db, current.id);
+  const exam = db
+    .prepare("SELECT 1 AS ok FROM exams WHERE assignment_id = ? LIMIT 1")
+    .get(current.id);
+  if (workspaceCount > 0 || exam !== undefined) {
+    throw new AssignmentWriteError(
+      "assignment_has_work",
+      workspaceCount > 0
+        ? `Zu dieser Aufgabe gibt es schon ${workspaceCount === 1 ? "einen Arbeitsstand" : `${workspaceCount} Arbeitsstände`}. Sie lässt sich deshalb nicht löschen. Du kannst sie archivieren: Dann kann niemand mehr neu damit anfangen, und alle Arbeitsstände bleiben erhalten.`
+        : "Zu dieser Aufgabe gehört eine Prüfung. Sie lässt sich deshalb nicht löschen. Du kannst sie archivieren.",
+    );
+  }
+  // `dock_bindings.target_id` has no foreign key; a stale row would send LMS links nowhere.
+  db.prepare(
+    "DELETE FROM dock_bindings WHERE target_type = 'assignment' AND target_id = ?",
+  ).run(current.id);
+  db.prepare("DELETE FROM assignments WHERE id = ?").run(current.id);
+}

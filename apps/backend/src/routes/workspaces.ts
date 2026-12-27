@@ -18,6 +18,7 @@ import {
   WorkspaceSnapshotRestoreRequestSchema,
   WorkspaceSnapshotRestoreResponseSchema,
   WorkspaceSummarySchema,
+  type AssignmentVisibility,
   type CreateWorkspaceFileRequest,
   type CreateWorkspaceSnapshotRequest,
   type FileSaveRequest,
@@ -38,6 +39,11 @@ import type { DatabaseManager } from "../db/database-manager.js";
 import type { CasBlobStore } from "../storage/cas-blob-store.js";
 import type { GitObjectStore } from "../storage/git-object-store.js";
 import type { RealtimeBroker } from "../realtime/broker.js";
+import {
+  assignmentNotAvailableError,
+  isLearnerInCourse,
+  readCourseRole,
+} from "../courses/assignment-access.js";
 import { sha256Hex } from "../auth/session-service.js";
 
 const FROZEN_EXAM_STATES: ReadonlySet<string> = new Set([
@@ -182,7 +188,7 @@ function isHiddenTestConventionPath(filePath: string): boolean {
   );
 }
 
-function hasPathHierarchyConflict(
+export function hasPathHierarchyConflict(
   candidatePath: string,
   existingPaths: Iterable<string>,
 ): boolean {
@@ -824,9 +830,9 @@ export function registerWorkspaceRoutes(
       if (assignmentId !== null) {
         const assignment = dbManager.read((db) => {
           return db
-            .prepare("SELECT id, course_id, school_id FROM assignments WHERE id = ?")
+            .prepare("SELECT id, course_id, visibility FROM assignments WHERE id = ?")
             .get(assignmentId) as
-            | { id: number; course_id: number; school_id: number }
+            | { id: number; course_id: number; visibility: AssignmentVisibility }
             | undefined;
         });
         if (assignment === undefined) {
@@ -842,6 +848,12 @@ export function registerWorkspaceRoutes(
           });
         }
         courseId = assignment.course_id;
+        if (
+          assignment.visibility !== "visible" &&
+          isLearnerInCourse(principal, readCourseRole(dbManager, courseId, userId))
+        ) {
+          return reply.code(403).send(assignmentNotAvailableError(assignment.visibility));
+        }
       }
 
       if (courseId !== null) {
