@@ -996,6 +996,59 @@ describe("oide ai-batch", () => {
       }
     });
 
+    it("does not start over with --redo before the setup has proved right", async () => {
+      werkstatt.add("a", code("int x;"));
+      await run();
+      const before = readFileSync(stateFile, "utf8");
+
+      llm.models = ["klein", "groß"];
+      await expect(run({ redo: true })).rejects.toThrow("--model");
+      expect(readFileSync(stateFile, "utf8")).toBe(before);
+
+      const report = await run({ redo: true, llmUrl: "http://127.0.0.1:1/v1" });
+      expect(report.stopped).toContain("antwortet nicht");
+      // Without the option there would be nothing left to do.
+      expect(formatReport(report).join("\n")).not.toContain("ohne --redo");
+      expect(readFileSync(stateFile, "utf8")).toBe(before);
+    });
+
+    it("forgets learners who object, even if there is nothing else to write", async () => {
+      werkstatt.add("a", code("int x;"));
+      werkstatt.add("b", code("int y;"));
+      await run();
+      werkstatt.aiOptOuts.add("sub_a");
+      await run({ dryRun: true });
+      expect(readFileSync(stateFile, "utf8")).toContain("sub_a");
+      await run();
+      expect(readFileSync(stateFile, "utf8")).not.toContain("sub_a");
+      expect(readFileSync(stateFile, "utf8")).toContain("sub_b");
+
+      // While the model answers.
+      werkstatt.add("b", code("int y = 1;"));
+      llm.replies = [
+        () => {
+          werkstatt.aiOptOuts.add("sub_b");
+          return answerOf(hint());
+        },
+      ];
+      await run();
+      expect(readFileSync(stateFile, "utf8")).not.toContain("sub_b");
+
+      // During a pause.
+      werkstatt.add("c", code("int z;"));
+      llm.replies = [() => answerOf(hint())];
+      await run();
+      werkstatt.add("d", code("int d;"));
+      llm.replies = [
+        () => {
+          werkstatt.aiOptOuts.add("sub_c").add("sub_d");
+          return { status: 503, body: {}, headers: { "Retry-After": "0" } };
+        },
+      ];
+      await run();
+      expect(readFileSync(stateFile, "utf8")).not.toMatch(/sub_[cd]/);
+    });
+
     it.each([
       ["is empty", ""],
       ["names only a number", "1"],
@@ -1338,6 +1391,11 @@ describe("oide ai-batch", () => {
         expect(result.stderr).toContain(reason);
       }
       rmSync(`${dir}.lock`, { force: true });
+      const state = path.join(dir, "run.json");
+      mkdirSync(`${state}.lock`);
+      const locked = await cli(["--assignment", "q1/schlange", "--llm-url", llmUrl, "--state", state]);
+      expect(locked.exitCode).toBe(1);
+      expect(locked.stderr).toContain(`${state}.lock ist ein Ordner`);
       expect(llm.requests).toHaveLength(0);
     });
 

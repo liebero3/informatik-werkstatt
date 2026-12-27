@@ -50,11 +50,13 @@ function isNodeError(err: unknown, code: string): boolean {
 /** For errors of the file system: names the file and the way out. */
 function toAccessError(file: string, err: unknown): CheckpointError {
   if (isNodeError(err, "EISDIR")) {
-    return new CheckpointError(`${file} ist ein Ordner. --state braucht eine Datei.`);
+    return new CheckpointError(
+      `${file} ist ein Ordner und keine Datei. Mit --state kannst du eine andere Fortschrittsdatei angeben.`,
+    );
   }
   const { code, message } = err as NodeJS.ErrnoException;
   return new CheckpointError(
-    `Die Fortschrittsdatei ${file} lässt sich nicht lesen oder schreiben (${code ?? message}). Mit --state kannst du eine andere angeben.`,
+    `${file} lässt sich nicht lesen oder schreiben (${code ?? message}). Mit --state kannst du eine andere Fortschrittsdatei angeben.`,
   );
 }
 
@@ -72,7 +74,7 @@ export class Checkpoint {
     this.#data = data;
   }
 
-  /** `restart` forgets what is done, but nothing is written yet; see `save`. */
+  /** `restart` forgets what is done, but nothing is written before the first change. */
   static open(file: string, scope: CheckpointScope, restart: boolean): Checkpoint {
     const fresh: CheckpointData = {
       version: 1,
@@ -132,7 +134,7 @@ export class Checkpoint {
   finish(submissionId: string, entry: FinishedSubmission): void {
     this.#data.finished[submissionId] = entry;
     this.#data.failed = this.#data.failed.filter((id) => id !== submissionId);
-    this.save();
+    this.#save();
   }
 
   /** -1 if the submission has not failed; the longer ago it has, the lower. */
@@ -145,7 +147,7 @@ export class Checkpoint {
       ...this.#data.failed.filter((id) => !submissionIds.includes(id)),
       ...submissionIds,
     ];
-    this.save();
+    this.#save();
   }
 
   get workingSetup(): string | null {
@@ -155,11 +157,11 @@ export class Checkpoint {
   confirmSetup(setup: string): void {
     if (this.#data.workingSetup !== setup) {
       this.#data.workingSetup = setup;
-      this.save();
+      this.#save();
     }
   }
 
-  /** Drops submissions that are deleted or whose learner now objects to AI feedback. */
+  /** Drops all other submissions; always writes the file. */
   retainOnly(submissionIds: ReadonlySet<string>): void {
     for (const submissionId of Object.keys(this.#data.finished)) {
       if (!submissionIds.has(submissionId)) {
@@ -167,6 +169,7 @@ export class Checkpoint {
       }
     }
     this.#data.failed = this.#data.failed.filter((id) => submissionIds.has(id));
+    this.#save();
   }
 
   get plenumBasis(): string | null {
@@ -175,10 +178,10 @@ export class Checkpoint {
 
   finishPlenum(basis: string): void {
     this.#data.plenumBasis = basis;
-    this.save();
+    this.#save();
   }
 
-  save(): void {
+  #save(): void {
     try {
       this.#write();
     } catch (err: unknown) {
@@ -253,7 +256,11 @@ export async function lockCheckpoint(file: string): Promise<() => void> {
       );
     }
     // Left behind by a run that was killed, or by a power cut: then the file may even be empty.
-    rmSync(lockFile, { force: true });
+    try {
+      rmSync(lockFile, { force: true });
+    } catch (err: unknown) {
+      throw toAccessError(lockFile, err);
+    }
   }
 }
 
@@ -266,7 +273,7 @@ function readLockOwner(lockFile: string): LockOwner | null {
     if (err instanceof SyntaxError || isNodeError(err, "ENOENT")) {
       return null;
     }
-    throw err;
+    throw toAccessError(lockFile, err);
   }
 }
 

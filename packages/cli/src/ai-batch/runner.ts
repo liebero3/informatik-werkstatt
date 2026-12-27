@@ -62,6 +62,7 @@ export interface AiBatchOptions {
 
 export interface AiBatchReport {
   readonly dryRun: boolean;
+  /** What was done before is forgotten: with `--redo` the next run would start over again. */
   readonly redo: boolean;
   readonly assignment: string;
   readonly title: string;
@@ -276,6 +277,7 @@ class AiBatchRun {
 
   #plenum: AiBatchReport["plenum"] = "skipped";
   #stopped: string | null = null;
+  #hasStartedOver = false;
   #omittedByAiOptOut: number;
   #unchangedCount: number;
   #doneBeforeCount: number;
@@ -286,7 +288,7 @@ class AiBatchRun {
   #answeredGroups = 0;
 
   constructor(input: RunInput) {
-    const { options, context, submissions, checkpoint } = input;
+    const { options, context, submissions } = input;
     this.#listedAt = input.listedAt;
     this.#omittedByAiOptOut = input.omittedByAiOptOut;
     this.#input = input;
@@ -297,7 +299,6 @@ class AiBatchRun {
     });
     this.#taskMessage = buildTaskMessage(context);
     this.#listed = this.#index(submissions);
-    checkpoint.retainOnly(new Set(this.#listed.keys()));
     this.#rememberFinished();
     const workedOn = this.#listWorkedOn();
     const open = workedOn.filter(({ submission }) => this.#findFinished(submission) === undefined);
@@ -336,16 +337,18 @@ class AiBatchRun {
   }
 
   async execute(): Promise<AiBatchReport> {
-    const { options, checkpoint } = this.#input;
+    const { options } = this.#input;
     this.#logPlan();
     if (options.dryRun) {
       return this.#report();
     }
-    if (options.redo) {
-      // From here on the run can be continued without `redo`.
-      checkpoint.save();
-    }
     try {
+      if (this.#queue.length > 0) {
+        // Until the setup has proved right, the progress file stays as it is.
+        await this.#model.connect();
+      }
+      this.#forgetWithdrawn();
+      this.#hasStartedOver = options.redo;
       if (this.#queue.length > 0) {
         await this.#answerGroups();
       }
@@ -364,6 +367,11 @@ class AiBatchRun {
       }
     }
     return this.#report();
+  }
+
+  /** Saves the progress without submissions that are deleted or whose learner objects by now. */
+  #forgetWithdrawn(): void {
+    this.#input.checkpoint.retainOnly(new Set(this.#listed.keys()));
   }
 
   #findFinished({ submissionId, contentRevision }: AgentSubmission) {
@@ -407,7 +415,6 @@ class AiBatchRun {
   // ---- Questions about submissions -------------------------------------------------------------
 
   async #answerGroups(): Promise<void> {
-    await this.#model.connect();
     await this.#readStoredHints();
     const { signal } = this.#stop;
     const running = new Set<Promise<void>>();
@@ -487,6 +494,7 @@ class AiBatchRun {
     this.#listed = this.#index(submissions);
     this.#listedAt = listedAt;
     this.#omittedByAiOptOut = omittedByAiOptOut;
+    this.#forgetWithdrawn();
     this.#rememberFinished();
     const queue = this.#queue;
     this.#queue = this.#updateQuestions(queue);
@@ -640,6 +648,7 @@ class AiBatchRun {
     if (this.#listed.delete(submissionId) && code === "ai_opt_out_enforced") {
       this.#omittedByAiOptOut += 1;
     }
+    this.#forgetWithdrawn();
   }
 
   async #readStoredHints(): Promise<void> {
@@ -843,7 +852,7 @@ class AiBatchRun {
     const { context, stateFile } = this.#input;
     return {
       dryRun: this.#options.dryRun,
-      redo: this.#options.redo,
+      redo: this.#hasStartedOver,
       assignment: context.slug,
       title: context.title,
       model: this.#model.name,
