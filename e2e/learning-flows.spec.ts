@@ -114,6 +114,64 @@ test.describe("Critical learning & regression workflows", () => {
     expect(pageErrors).toEqual([]);
   });
 
+  test("#159 Python program loads the robot level that belongs to its workspace", async ({ page }) => {
+    const pageErrors = trackPageErrors(page);
+    let authorization = "";
+    page.on("request", (request) => {
+      authorization = request.headers()["authorization"] ?? authorization;
+    });
+    await loginAsDevStudentOnHome(page);
+    await expect.poll(() => authorization).not.toBe("");
+
+    const created = await page.request.post("/api/v2/workspaces", {
+      headers: { authorization },
+      data: {
+        title: "Roboter",
+        moduleKind: "python",
+        files: [
+          {
+            path: "main.py",
+            content: [
+              "from werkstatt import GridWorld",
+              'bot = GridWorld.load("level.grid.json").robot()',
+              "while bot.is_front_clear():",
+              "    bot.move()",
+              'print("Ziel:", bot.is_on_goal())',
+            ].join("\n"),
+          },
+          {
+            path: "level.grid.json",
+            content: JSON.stringify({
+              schema: "oide.gridworld.v1",
+              cols: 3,
+              rows: 1,
+              cells: ["S.G"],
+              actors: [{ id: "bot", x: 0, y: 0, dir: "east" }],
+            }),
+          },
+        ],
+      },
+    });
+    expect(created.status()).toBe(201);
+    const { id } = (await created.json()) as { id: string };
+
+    // Navigate inside the app to keep the RAM-only Bearer token alive
+    await page.evaluate((path) => {
+      window.history.pushState(null, "", path);
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    }, `/app/workspace/${id}`);
+
+    await page
+      .locator('[aria-label="Python-Werkzeugleiste"]')
+      .getByRole("button", { name: "Ausführen" })
+      .click();
+    // A finished run with stage output switches to the stage, so wait for it before leaving.
+    await expect(page.getByRole("button", { name: "Lauf als Vergleich festhalten" })).toBeVisible();
+    await page.getByRole("tab", { name: "Konsole" }).first().click();
+    await expect(page.getByText("Ziel: True")).toBeVisible();
+    expect(pageErrors).toEqual([]);
+  });
+
   test.describe("Mobile & touch workflows", () => {
     test.use({ hasTouch: true });
 
