@@ -3417,12 +3417,16 @@ export function importLegacyDatabase(
         }
       }
       // Remove the file this run created, unless someone else filled it meanwhile.
-      if (targetDb !== null && targetIsNewFile && getTableNames(targetDb).size === 0) {
-        targetDb.close();
-        targetDb = null;
-        for (const suffix of ["", "-wal", "-shm"]) {
-          rmSync(`${targetPath}${suffix}`, { force: true });
+      try {
+        if (targetDb !== null && targetIsNewFile && getTableNames(targetDb).size === 0) {
+          targetDb.close();
+          targetDb = null;
+          for (const suffix of ["", "-wal", "-shm"]) {
+            rmSync(`${targetPath}${suffix}`, { force: true });
+          }
         }
+      } catch {
+        // e.g. locked by another process: keep the file and report the original error
       }
       return {
         ok: false,

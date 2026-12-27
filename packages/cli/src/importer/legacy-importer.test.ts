@@ -14,7 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import * as zlib from "node:zlib";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   EXIT_CODE_ACTIVE_EXAM,
   EXIT_CODE_ERROR,
@@ -811,6 +811,31 @@ describe("Deterministic 1-Shot Legacy DB Importer", () => {
       }
       expect(readFileSync(readOnlyTarget).byteLength).toBe(0);
       expect(readFileSync(file, "utf8")).toBe("x");
+    });
+
+    it("reports a target that another process creates and locks in the meantime", () => {
+      const fx = setup(SCHEMA, LEON);
+      const realExec = DatabaseSync.prototype.exec;
+      let other: DatabaseSync | undefined;
+      const spy = vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(function (
+        this: DatabaseSync,
+        sql: string,
+      ) {
+        if (other === undefined && sql.includes("journal_mode")) {
+          other = new DatabaseSync(fx.targetPath);
+          realExec.call(other, "CREATE TABLE foreign_data (id INTEGER); BEGIN EXCLUSIVE;");
+        }
+        realExec.call(this, sql);
+      });
+      try {
+        const report = fx.run();
+        expect(report.exitCode).toBe(EXIT_CODE_ERROR);
+        expect(report.errorCode).toBe("import_transaction_failed");
+      } finally {
+        spy.mockRestore();
+        other?.close();
+      }
+      expect(fx.query("SELECT name FROM sqlite_master")).toEqual([{ name: "foreign_data" }]);
     });
 
     it.each([
