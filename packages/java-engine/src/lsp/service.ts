@@ -26,6 +26,7 @@ import {
   isNumberClass,
   libraryConstantsOf,
   numberClassNamed,
+  SHADOWED_PREFIX,
   substituteTypeParams,
   typeToString,
   upperBound,
@@ -573,7 +574,7 @@ const JAVA_KEYWORDS: readonly string[] = [
 
 /** Format a `JavaType` including generic type arguments (e.g. `Queue<String>`). */
 export function formatJavaType(t: JavaType): string {
-  return describeType(t);
+  return describeType(t).replaceAll(SHADOWED_PREFIX, "");
 }
 
 /** Standard Wagner-Fischer Levenshtein edit distance (O(m*n), pure TS). */

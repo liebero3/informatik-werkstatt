@@ -459,6 +459,8 @@ public class Main {
       ["prices.keySet().", "Iterator<String> iterator()"],
       ["prices.entrySet().iterator().next().", "Double getValue()"],
       ["list.iterator().", "Integer next()"],
+      ["(number > 3 ? list : null).", "Integer get(int"],
+      ["(switch (1) { case 1 -> list; default -> null; }).", "Integer get(int"],
       ["number.", "int compareTo(Integer"],
       ["largest(list).", "int intValue()"],
       ["Double.", "double parseDouble(String"],

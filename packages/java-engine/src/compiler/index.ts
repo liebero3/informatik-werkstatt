@@ -8,7 +8,6 @@ export {
   STATICS_CLASS_ID,
   STRING_CLASS_ID,
   createJavaHostRuntime,
-  formatJavaDouble,
   type HostIdValue,
   type JavaDatabasePort,
   type JavaHostRuntime,
@@ -21,6 +20,8 @@ export {
 } from "./host-runtime.js";
 
 export { readWrapped, WRAPPER_CLASSES, type WrappedValue } from "./host-wrappers.js";
+
+export { formatJavaDouble } from "../syntax/index.js";
 
 export {
   compileToBytecode,

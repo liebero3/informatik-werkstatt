@@ -5,7 +5,6 @@
  * zero `node:*` imports.
  */
 
-import { displayThrowableName } from "./java-throwables.js";
 
 export type PrimitiveName = "byte" | "short" | "int" | "long" | "double" | "boolean" | "char";
 
@@ -291,7 +290,7 @@ export function describeType(t: JavaType): string {
   }
   if (t.kind !== "class") return typeToString(t);
   if (t.typeParam !== undefined) return typeParamName(t.typeParam);
-  const name = displayThrowableName(simpleClassName(t));
+  const name = simpleClassName(t);
   return t.typeArgs === undefined ? name : `${name}<${t.typeArgs.map(describeType).join(", ")}>`;
 }
 

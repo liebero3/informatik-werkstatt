@@ -9,7 +9,7 @@
 import type { ClassSymbol, MethodSymbol } from "./analyzer.js";
 import { erasedType, substituteTypeParams, typeToString, type ClassType, type JavaType } from "./types.js";
 
-type SubtypePredicate = (subClassName: string, superClassName: string) => boolean;
+export type SubtypePredicate = (subClassName: string, superClassName: string) => boolean;
 
 function signature(name: string, paramTypes: readonly JavaType[]): string {
   return `${name}(${paramTypes.map(typeToString).join(",")})`;
@@ -53,6 +53,17 @@ export class MethodResolver {
     return found
       .filter((m) => !found.some((o) => o !== m && this.isSubtype(o.className, m.className)))
       .sort((a, b) => Number(hasBody(b)) - Number(hasBody(a)));
+  }
+
+  /**
+   * The declarations a call of `method` on an object of type `className` stands for. That is more
+   * than one if the type inherits the abstract method from several places (JLS §8.4.8, §9.4.1.3).
+   */
+  declarationsOf(className: string, method: MethodSymbol): readonly MethodSymbol[] {
+    if (hasBody(method) || method.isStatic) return [method];
+    const inClass = this.resolveInClasses(className, method);
+    if (inClass !== null && hasBody(inClass)) return [inClass];
+    return [...(inClass !== null ? [inClass] : []), ...this.interfaceMethods(className, method)];
   }
 
   /** Like `resolve`, but without default methods. */

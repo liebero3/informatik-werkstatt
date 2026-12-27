@@ -26,7 +26,7 @@ export const SCANNER_JAVA_SOURCE = `public class Scanner {
   private int tokenStart;
   private int tokenEnd;
 
-  public Scanner(InputStream source) {
+  public Scanner(java.io.InputStream source) {
     if (source == null) {
       OideInput.throwNullPointer("source");
     }

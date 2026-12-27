@@ -17,6 +17,7 @@ import {
   type LineIndex,
   type TextSpan,
 } from "../contracts/index.js";
+import { withQualifiedNames } from "./java-interfaces.js";
 
 export interface SemanticDiagnosticInput {
   readonly code: DiagnosticCode;
@@ -48,8 +49,8 @@ export function createSemanticDiagnostic(input: SemanticDiagnosticInput): Diagno
     span: input.span,
     lineCol,
     ...(input.nodeId !== undefined ? { nodeId: input.nodeId } : {}),
-    headline: input.headline,
-    message: input.message,
+    headline: withQualifiedNames(input.headline),
+    message: withQualifiedNames(input.message),
     ...(input.explanationMarkdown !== undefined
       ? { explanationMarkdown: input.explanationMarkdown }
       : {}),
@@ -78,7 +79,7 @@ export function diagTypeMismatch(
     nodeId,
     headline: `Typfehler: '${actual}' passt nicht zu erwartetem Typ '${expected}'.`,
     message: `Hier wird ein Wert vom Typ '${expected}' erwartet, aber der Ausdruck hat den Typ '${actual}'.${
-      expected === actual ? " Beide heißen gleich, sind aber verschieden, zum Beispiel eine eigene Klasse und eine der Bibliothek." : ""
+      withQualifiedNames(expected) === withQualifiedNames(actual) ? " Beide heißen gleich, sind aber verschieden, zum Beispiel eine eigene Klasse und eine der Bibliothek." : ""
     }`,
     explanationMarkdown:
       "Java ist statisch typisiert: Werte müssen zum erwarteten Typ passen oder explizit umgewandelt (gecastet) werden.",
@@ -998,6 +999,8 @@ export type ExceptionProblem =
   | { readonly kind: "unreachable" }
   | { readonly kind: "initializerNeverEnds" }
   | { readonly kind: "genericThrowable"; readonly className: string }
+  /** At the constructor that gets all components, or with `method` at the method that returns one. */
+  | { readonly kind: "recordThrows"; readonly className: string; readonly method: string | null }
   | {
       readonly kind: "broaderThrows";
       readonly exception: string;
@@ -1099,6 +1102,14 @@ function describeExceptionProblem(problem: ExceptionProblem): ProblemText {
         headline: `Die Ausnahmeklasse '${problem.className}' darf keinen Typparameter haben.`,
         message: "Lass die spitzen Klammern hinter dem Klassennamen weg.",
         jlsRef: "JLS §8.1.2",
+      };
+    case "recordThrows":
+      return {
+        code: "J510",
+        category: "CHECKED_EXCEPTION",
+        headline: `${problem.method === null ? "Dieser Konstruktor" : `Die Methode '${problem.method}'`} von '${problem.className}' darf kein 'throws' haben.`,
+        message: `${problem.method === null ? "Er nimmt die Werte des Records entgegen." : "Sie liefert einen Wert des Records."} Lass 'throws' weg und wirf dort nur Ausnahmen, die niemand ankündigen muss, zum Beispiel IllegalArgumentException.`,
+        jlsRef: "JLS §8.10.4",
       };
     case "broaderThrows":
       return {
@@ -1343,6 +1354,107 @@ export function diagNotAStatement(uri: FileUri, span: TextSpan, lineIndex: LineI
 }
 
 /** `case x` with a value that is only known when the program runs. */
+export function diagFieldTooEarly(uri: FileUri, span: TextSpan, lineIndex: LineIndex, name: string, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J224",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `'${name}' hat hier noch keinen Wert.`,
+    message: `Java setzt die Startwerte einer Klasse von oben nach unten. Schreibe '${name}' weiter nach oben.`,
+    jlsRef: "JLS §8.3.3",
+  });
+}
+
+export function diagStaticFieldInEnum(uri: FileUri, span: TextSpan, lineIndex: LineIndex, name: string, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J225",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `'${name}' hat hier noch keinen Wert.`,
+    message: `Java erzeugt die Objekte eines Enums, bevor '${name}' seinen Startwert bekommt. Benutze '${name}' erst in einer Methode.`,
+    jlsRef: "JLS §8.9.2",
+  });
+}
+
+/** A rule of Java about where something may stand, see `declaration-rules.ts`. */
+export function diagNotAllowed(
+  uri: FileUri,
+  lineIndex: LineIndex,
+  problem: { readonly span: TextSpan; readonly nodeId: number; readonly headline: string; readonly message: string; readonly jlsRef: string },
+): Diagnostic {
+  return createSemanticDiagnostic({ code: "J226", category: "OTHER", uri, lineIndex, ...problem });
+}
+
+/** `name` belongs to an object that does not exist yet inside of `super(...)` and `this(...)`. */
+export function diagBeforeObjectExists(uri: FileUri, span: TextSpan, lineIndex: LineIndex, name: string, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J227",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `'${name}' kannst du hier noch nicht benutzen.`,
+    message:
+      "Java rechnet die Werte in den Klammern von 'super(...)' und 'this(...)' aus, bevor das Objekt fertig ist. Benutze dort nur Parameter, feste Werte und statische Methoden.",
+    jlsRef: "JLS §8.8.7.1",
+  });
+}
+
+export function diagRecursiveConstructor(uri: FileUri, span: TextSpan, lineIndex: LineIndex, className: string, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J228",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Die Konstruktoren von '${className}' rufen sich endlos gegenseitig auf.`,
+    message: "Mindestens ein Konstruktor muss ohne 'this(...)' auskommen.",
+    jlsRef: "JLS §8.8.7",
+  });
+}
+
+export function diagFinalWithoutValue(uri: FileUri, span: TextSpan, lineIndex: LineIndex, name: string, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J229",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `'${name}' bekommt nicht in jedem Fall einen Wert.`,
+    message: `Ein Feld mit 'final' braucht einen Startwert, oder jeder Konstruktor setzt es auf jedem Weg, zum Beispiel mit 'this.${name} = ...'.`,
+    jlsRef: "JLS §8.3.1.2",
+  });
+}
+
+export function diagNotEnumConstant(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  enumName: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J223",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Hinter 'case' muss eine Konstante von '${enumName}' stehen.`,
+    message: `Erlaubt sind nur die Namen, die in '${enumName}' ganz oben aufgezählt sind. Vergleiche andere Werte mit 'if'.`,
+    jlsRef: "JLS §14.11.1",
+  });
+}
+
 export function diagNotConstant(uri: FileUri, span: TextSpan, lineIndex: LineIndex, nodeId?: number): Diagnostic {
   return createSemanticDiagnostic({
     code: "J223",

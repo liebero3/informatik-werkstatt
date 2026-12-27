@@ -3,7 +3,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { isJavaOracleAvailable, WarmJavaOracle } from "../../../../tools/java-oracle/oracle-client.js";
-import { compileAndRunJavaWithStdlib } from "../stdlib/index.js";
+import { analyzeProgram } from "../semantics/index.js";
+import { compileAndRunJavaWithStdlib, getStdlibSources } from "../stdlib/index.js";
 
 /**
  * Puts every kind of expression into every place an expression can stand in. The workshop either
@@ -12,10 +13,10 @@ import { compileAndRunJavaWithStdlib } from "../stdlib/index.js";
 vi.setConfig({ testTimeout: 180_000, hookTimeout: 60_000 });
 
 const EXPRESSIONS: readonly string[] = [
-  "5", "0101", "0x1_0", "5L", "2.5", "'c'", '"text"', '"""\n  a\\n"\n  """', "true", "null", "this", "super", "System.out",
+  "5", "0101", "0x1_0", "5L", "2.5", "'c'", '"text"', '"""\n  a\\n"\n  """', "true", "null", "this", "super", "System.out", "System.in",
   "x", "l", "d", "c", "b", "s", "a", "ob", "w", "color", "FIXED", "f", "S", "this.f", "super.g", "o.v", "Item.T",
   "a.length", "Math.PI", "Integer.MAX_VALUE", "Color.RED", "a[1]", "aa[1][0]", "m()", "nothing()", "super.name()",
-  "s.charAt(0)", "new int[2]", "new int[] {1}", "new Item()", "(int) d", "(char) 65", "(Object) s", "-x", "-5", "!b", "~x",
+  "s.charAt(0)", "new int[2]", "new int[] {1}", "new Item()", "(int) d", "(char) 65", "(Object) s", "(int) five", "-x", "-5", "!b", "~x",
   "x++", "++x", "x + 1", "60 + 5", "b && x > 0", "x < 2", "s + 1", "x = 3", "x += 2", "a[0] = 4", "s = null",
   "b ? 1 : 2", "b ? 'z' : 65", "b ? s : null", "ob instanceof String", "color.ordinal()", "box.v", "Color",
   'new RuntimeException("no")',
@@ -123,9 +124,24 @@ POSITIONS[KNOWN_TYPE] = TYPED_PLACES.flatMap((place) =>
   PLACE_TYPES.filter((type) => !type.includes("<") || !place.includes("#[]")).map((type) => place.replaceAll("#", type)),
 ).filter((place) => !otherPlaces.includes(place));
 
+/** Every compound assignment to a variable of every type; an operand of each type is enough here. */
+const COMPOUND_ASSIGNMENT = "a compound assignment";
+const OPERANDS = ["5", "5L", "2.5", "'c'", "true", '"text"', "w", "ob", "null", "o", "color", "nothing()", "by", "BY", "L", "C"];
+const COMPOUND_POSITIONS = ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", ">>>"].flatMap((operator) => [
+  ...["x", "l", "d", "c", "b", "s", "w", "ob", "color", "a[1]", "this.f", "o.v", "Item.T", "box.v", "by", "BY", "L", "W[0]"].map(
+    (variable) => `${variable} ${operator}= @; return STATE;`,
+  ),
+  ...["Integer", "long", "double", "char", "String", "Object"].map(
+    (type) => `${type}[] q = {${type === "String" ? '"q"' : type === "char" ? "'q'" : "9"}}; q[0] ${operator}= @; return show(q[0]);`,
+  ),
+  `return show(x ${operator}= @);`,
+  `return show(w ${operator}= @);`,
+]);
+const ALL_POSITIONS: typeof POSITIONS = { ...POSITIONS, [COMPOUND_ASSIGNMENT]: COMPOUND_POSITIONS };
+
 const VARIABLES = `int x = 1; long l = 7L; double d = 2.5; char c = 'c'; boolean b = true; String s = "text";
 int[] a = {1, 2, 0}; int[][] aa = {{1}, {2}}; Item o = new Item(); Object ob = "obj"; Integer w = 9;
-Box<String> box = new Box<>("inside"); Color color = Color.RED; final int FIXED = 65;`.replaceAll("\n", " ");
+Box<String> box = new Box<>("inside"); Color color = Color.RED; final int FIXED = 65; Object five = 5;`.replaceAll("\n", " ");
 
 const STATE = `x + " " + l + d + c + b + s + a[0] + a[1] + aa[1][0] + o.v + ob + w + f + S + super.g + Item.T + by + BY + W[0]`;
 
@@ -174,11 +190,13 @@ interface Combination {
   readonly expression: string;
 }
 
-const combinationsAt = (position: string): readonly Combination[] =>
-  [
-    ...(POSITIONS[KNOWN_TYPE]!.includes(position) ? [] : EXPRESSIONS.flatMap((e) => [e, `(${e})`])),
-    ...OBJECTS_AND_CALLS,
-  ].map((expression) => ({ position, expression }));
+const expressionsFor = (kind: string): readonly string[] =>
+  kind === COMPOUND_ASSIGNMENT ? OPERANDS : kind === KNOWN_TYPE ? OBJECTS_AND_CALLS : [...EXPRESSIONS, ...OBJECTS_AND_CALLS];
+
+const combinationsAt = (position: string, expressions: readonly string[]): readonly Combination[] =>
+  expressions
+    .flatMap((e) => (expressions !== OPERANDS && EXPRESSIONS.includes(e) ? [e, `(${e})`] : [e]))
+    .map((expression) => ({ position, expression }));
 
 /** A class per combination, together with the combination each line belongs to. */
 function programOf(combinations: readonly Combination[]): { source: string; combinationAt: Map<number, Combination> } {
@@ -250,9 +268,14 @@ async function runWhatCompiles(
 }
 
 const runInWorkshop = async (source: string) => {
+  // The analyzer has to find every error: what only the compiler rejects is not marked in the editor.
+  const file = { uri: "ws:///Main.java", source };
+  const { diagnostics } = analyzeProgram([...getStdlibSources([file]), file]);
+  const errorLines = diagnostics.filter((d) => d.severity === "error").map((d) => d.lineCol.start.line);
+  if (errorLines.length > 0) return { errorLines, outputs: [] };
   const res = compileAndRunJavaWithStdlib(source, { stepBudget: 50_000_000 });
-  const errorLines = res.diagnostics.filter((d) => d.severity === "error").map((d) => d.lineCol.start.line);
-  if (!res.compiled) expect(errorLines, `no message, only: ${res.stderr}`).not.toEqual([]);
+  expect(res.diagnostics.filter((d) => d.severity === "error").map((d) => [d.headline, source.slice(d.span.from, d.span.to)])).toEqual([]);
+  expect(res.compiled, res.stderr).toBe(true);
   // `new int[Integer.MAX_VALUE]` needs too much memory; that ends the program and cannot be caught.
   return { errorLines, outputs: [...outputsIn(res.stdout), ...(res.exitStatus === "trap" ? ["exception"] : [])] };
 };
@@ -275,15 +298,17 @@ describe("every expression in every position runs like in Java or is reported", 
     if (IS_UPDATE) writeFileSync(EXPECTED_FILE, `${JSON.stringify(expected, null, 1)}\n`);
   });
 
-  for (const [kind, positions] of Object.entries(POSITIONS)) {
+  for (const [kind, positions] of Object.entries(ALL_POSITIONS)) {
+    const expressions = expressionsFor(kind);
     it(kind, async () => {
       if (IS_UPDATE) {
         for (const position of positions) {
-          const results = await runWhatCompiles(combinationsAt(position), runInJava);
+          const results = await runWhatCompiles(combinationsAt(position, expressions), runInJava);
           const outputOf = new Map([...results].map(([c, output]) => [c.expression, output]));
           expected[position] = Object.fromEntries(
-            [...EXPRESSIONS, ...OBJECTS_AND_CALLS].flatMap((e) => {
-              const [plain, inParentheses] = [outputOf.get(e), outputOf.get(`(${e})`)];
+            expressions.flatMap((e) => {
+              const plain = outputOf.get(e);
+              const inParentheses = expressions === OPERANDS ? plain : outputOf.get(`(${e})`);
               return [
                 ...(plain !== undefined ? [[e, plain]] : []),
                 ...(EXPRESSIONS.includes(e) && plain !== inParentheses ? [[`(${e})`, inParentheses ?? null]] : []),
@@ -292,7 +317,7 @@ describe("every expression in every position runs like in Java or is reported", 
           );
         }
       }
-      const all = positions.flatMap(combinationsAt);
+      const all = positions.flatMap((position) => combinationsAt(position, expressions));
       if (oracle !== null && !IS_UPDATE) {
         // Checks the file itself, but not again what Java refuses to compile.
         const valid = all.filter((c) => expectedOutput(c) !== null);
@@ -300,8 +325,8 @@ describe("every expression in every position runs like in Java or is reported", 
         expect(valid.filter((c) => inJava.get(c) !== expectedOutput(c))).toEqual([]);
       }
 
-      // The analyzer reports only one `System.out` per program, so these need many short programs.
-      const isReportedLast = ({ expression }: Combination): boolean => expression.includes("System.out");
+      // The analyzer reports only one `System.out` or `System.in` per program, so these need many short programs.
+      const isReportedLast = ({ expression }: Combination): boolean => expression.includes("System.");
       const chunks = [
         ...chunksOf(all.filter((c) => !isReportedLast(c)), 150),
         ...chunksOf(all.filter(isReportedLast), 5),

@@ -505,6 +505,7 @@ describe("exceptions in JUnit tests", { timeout: 30_000 }, () => {
     const one = "import static org.junit.jupiter.api.Assertions.assertThrows;";
     const cls = "import org.junit.jupiter.api.Assertions;";
     const own = "void assertThrows(int x) { }";
+    const nested = "static class Own extends RuntimeException implements Executable { public void execute() { throw this; } }";
 
     for (const [imports, members, statement] of [
       [all, "", `assertThrows${args}`],
@@ -512,6 +513,9 @@ describe("exceptions in JUnit tests", { timeout: 30_000 }, () => {
       [cls, "", `Assertions.assertThrows${args}`],
       ["", "", `org.junit.jupiter.api.Assertions.assertThrows${args}`],
       ["", "", `org.junit.jupiter.api.Assertions.assertThrows(java.lang.IllegalStateException.class, new E());`],
+      [all, nested, "assertThrows(ATest.Own.class, new Own());"],
+      [all, nested, "assertThrows(Own.class, new Own());"],
+      [all, "static class RuntimeException { }", "assertThrows(java.lang.RuntimeException.class, new E());"],
       // An own method hides only the short name.
       [cls, own, `Assertions.assertThrows${args}`],
       [all, own, `org.junit.jupiter.api.Assertions.assertThrows${args}`],
@@ -529,6 +533,12 @@ describe("exceptions in JUnit tests", { timeout: 30_000 }, () => {
       [all, "", "assertThrows(this.IllegalStateException.class, new E());"],
       [all, "", "assertThrows(foo.bar.IllegalStateException.class, new E());"],
       [all, "", "assertThrows(new E().IllegalStateException.class, new E());"],
+      [all, nested, "assertThrows(foo.ATest.Own.class, new E());"],
+      [all, nested, "assertThrows(E.Own.class, new E());"],
+      [all, nested, "assertThrows(ATest.E.class, new E());"],
+      [all, nested, "assertThrows(ATest.IllegalStateException.class, new E());"],
+      [all, "", "assertThrows(java.util.IllegalStateException.class, new E());"],
+      [all, "static class RuntimeException { }", "assertThrows(RuntimeException.class, new E());"],
     ] as const) {
       expect(errorsOf(imports, members, statement), `${imports} ${members} ${statement}`).not.toEqual([]);
     }
