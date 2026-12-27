@@ -306,12 +306,12 @@ export function markdownToText(source: string): string {
 }
 
 const FENCE_RE = /^(\s*(?:(?:[-*+]|\d{1,9}\.)\s+)*)(?:(`{3,})([^`]*)|(~{3,})(.*))$/;
-const HEADING_RE = /^\s*(#{1,6})\s+(.+)$/;
+const HEADING_RE = /^\s*(#{1,6})\s+(\S.*)$/;
 const RULE_RE = /^\s*([-*_])(?:\s*\1){2,}\s*$/;
 // `>= 50` and the Python prompt `>>>` at the start of a line are content.
 const QUOTE_RE = /^\s*>(?!=|>>)\s?(.*)$/;
-const BULLET_ITEM_RE = /^(\s*[-*+]\s+)(.+)$/;
-const ORDERED_ITEM_RE = /^(\s*\d{1,9}\.\s+)(.+)$/;
+const BULLET_ITEM_RE = /^(\s*[-*+]\s+)(\S.*)$/;
+const ORDERED_ITEM_RE = /^(\s*\d{1,9}\.\s+)(\S.*)$/;
 const SUBTASK_RE = /^\s*(?:[a-zA-Z]|\d{1,3})\)\s+\S/;
 
 type CodeBlock = Extract<MarkdownBlockNode, { readonly type: "code_block" }>;

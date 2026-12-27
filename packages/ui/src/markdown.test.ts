@@ -199,6 +199,21 @@ describe("Markdown lists", () => {
     ]);
   });
 
+  it("reads markers without text as text, however many spaces follow", () => {
+    for (const spaces of ["", " ", "   "]) {
+      for (const marker of ["#", "-", "1."]) {
+        expect(parse(marker + spaces, "", "Text")).toEqual([
+          { type: "paragraph", children: [text(marker)] },
+          { type: "paragraph", children: [text("Text")] },
+        ]);
+      }
+      expect(parse(`1.${spaces}`, "   Text", "2. Zwei")).toEqual([
+        { type: "paragraph", children: [text("1. Text")] },
+        { type: "list", ordered: true, start: 2, items: [[text("Zwei")]] },
+      ]);
+    }
+  });
+
   it("leaves unindented text after a list outside of it", () => {
     expect(parse("- a", "- b", "Text").map((b) => b.type)).toEqual(["list", "paragraph"]);
   });
