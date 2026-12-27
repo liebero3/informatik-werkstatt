@@ -166,11 +166,9 @@ import {
   resolveActiveDriverName,
 } from "./ide-integration-helpers.js";
 import {
-  describeTaskFileChanges,
-  ownCopyPath,
   findOwnFile,
   pickInitialFile,
-  planTaskFileRefresh,
+  refreshTaskFiles as carryOutTaskFileRefresh,
 } from "./task-file-refresh.js";
 import "@oide/ui/styles/tokens.css";
 import "@oide/ui/styles/workbench.css";
@@ -1761,25 +1759,12 @@ function IdeApp() {
     if (detail.frozen || activeWorkspaceIdRef.current !== wsId) {
       return;
     }
-    const server = [...detail.files];
-    const movedAside: { from: string; to: string }[] = [];
-
-    const plan = () =>
-      planTaskFileRefresh({
-        local: workspaceFilesRef.current,
-        server,
-        requestedIds,
-        readUnsavedText: (fileId) => {
-          const state = saveEngine.getFileState(wsId, fileId);
-          return state?.dirty === true ? state.content : undefined;
-        },
-      });
-    const apply = (next: ReturnType<typeof plan>) => {
+    const show = (files: readonly WorkspaceFile[], adopted: readonly WorkspaceFile[]) => {
       const activeId = activeFileIdRef.current;
-      const active = next.files.find((f) => f.id === activeId) ?? pickInitialFile(next.files, detail.moduleKind);
-      const isAdopted = next.adopted.some((f) => f.id === active?.id);
-      workspaceFilesRef.current = next.files;
-      setWorkspaceFiles(next.files);
+      const active = files.find((f) => f.id === activeId) ?? pickInitialFile(files, detail.moduleKind);
+      const isAdopted = adopted.some((f) => f.id === active?.id);
+      workspaceFilesRef.current = files;
+      setWorkspaceFiles(files);
       if (active !== null) {
         setActiveFileId(active.id);
         setActiveFilePath(active.path);
@@ -1788,7 +1773,7 @@ function IdeApp() {
           setSource(active.content);
         }
       }
-      const sharedFile = next.adopted.find((f) => f.id === collabSessionRef.current?.fileId);
+      const sharedFile = adopted.find((f) => f.id === collabSessionRef.current?.fileId);
       if (sharedFile !== undefined) {
         setCollabSession((prev) =>
           prev !== null && prev.fileId === sharedFile.id
@@ -1802,57 +1787,28 @@ function IdeApp() {
         );
       }
     };
-
-    // Lock first, so nobody goes on typing into a file that cannot be saved any more.
-    const first = plan();
-    if (first.rescue.length > 0) {
-      apply(first);
-    }
-    for (const item of first.rescue) {
-      for (let attempt = 1; attempt <= 20; attempt += 1) {
+    const notice = await carryOutTaskFileRefresh({
+      workspaceId: wsId,
+      server: detail.files,
+      requestedIds,
+      saveEngine,
+      readFiles: () => workspaceFilesRef.current,
+      show,
+      storeCopy: async (path, content) => {
         const copy = await apiFetch(`${filesUrl}/files`, {
           method: "POST",
-          body: JSON.stringify({ path: ownCopyPath(item.path, attempt), content: item.content }),
+          body: JSON.stringify({ path, content }),
         }).catch(() => null);
-        if (activeWorkspaceIdRef.current !== wsId) {
-          return;
+        if (copy?.ok !== true) {
+          return copy?.status === 409 ? "taken" : "failed";
         }
-        if (copy?.ok === true) {
-          const created = ((await copy.json()) as WorkspaceFileMutationResponse).file;
-          if (created !== undefined) {
-            server.push(created);
-            movedAside.push({ from: item.path, to: created.path });
-          }
-          saveEngine.unregisterFile(wsId, item.fileId);
-          break;
-        }
-        if (copy?.status !== 409) {
-          break;
-        }
-      }
-    }
-
-    const final = first.rescue.length > 0 ? plan() : first;
-    for (const id of final.removedIds) {
-      saveEngine.unregisterFile(wsId, id);
-    }
-    for (const file of final.adopted) {
-      saveEngine.registerFile({
-        workspaceId: wsId,
-        fileId: file.id,
-        content: file.content,
-        version: file.version,
-        priority: "practice_code",
-      });
-    }
-    apply(final);
-    const notice = describeTaskFileChanges({
-      changedPaths: [...first.changedPaths, ...final.changedPaths].filter(
-        (path, index, all) => all.indexOf(path) === index,
-      ),
-      movedAside: [...final.movedAside, ...movedAside],
-      unrescuedPaths: final.rescue.map((item) => item.path),
+        return ((await copy.json()) as WorkspaceFileMutationResponse).file ?? "failed";
+      },
+      isStillOpen: () => activeWorkspaceIdRef.current === wsId,
     });
+    if (activeWorkspaceIdRef.current !== wsId) {
+      return;
+    }
     if (notice !== null) {
       setTaskFileNotice(notice);
     }

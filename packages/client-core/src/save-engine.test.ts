@@ -36,6 +36,33 @@ describe("SaveEngine", () => {
     vi.useRealTimers();
   });
 
+  it("has nothing pending any more when it reports the last save", async () => {
+    const pending: boolean[] = [];
+    const engine: SaveEngine = new SaveEngine({
+      sharedDevice: true,
+      authClient: new AuthClient({ initialAccessToken: "oides_save_test_token_1234" }),
+      dirtyJournal: new MemoryOnlyDirtyJournal(),
+      keepaliveScheduler: new KeepaliveBudgetScheduler({ sendKeepalive: vi.fn() }),
+      fetch: async (_url, init) => {
+        const { content, expectedVersion } = JSON.parse(String(init?.body)) as FileSaveRequest;
+        if (content === "first") {
+          engine.markDirty("ws", "1", "typed while saving");
+        }
+        return jsonResponse({
+          outcome: "saved",
+          version: expectedVersion + 1,
+          contentSha256: SHA,
+          showcaseOptOut: false,
+        });
+      },
+      onSaved: () => pending.push(engine.hasPendingOrFailedChanges("ws")),
+    });
+    engine.registerFile({ workspaceId: "ws", fileId: "1", content: "", version: 1 });
+    engine.markDirty("ws", "1", "first");
+    await engine.flushFile("ws", "1");
+    expect(pending).toEqual([true, false]);
+  });
+
   it("uses 1000 ms debounce on shared devices and 2500 ms on personal devices, coalescing rapid edits with monotonic clientSeq", async () => {
     vi.useFakeTimers();
 
